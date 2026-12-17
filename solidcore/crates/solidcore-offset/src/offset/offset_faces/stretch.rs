@@ -25,7 +25,7 @@
 //! checked a valid closed solid; a move that would carry the cap into other faces fails that
 //! check.
 
-use super::{face_across, face_edges};
+use super::{face_across, face_edges, retrim_faces_across, tolerances};
 use crate::blend::identify_fillet::{identify_fillet, IdentifyFilletOptions};
 use crate::curve::curve::Curve;
 use crate::curve::line::Line;
@@ -417,8 +417,10 @@ fn retrim_and_check(k: &mut Kernel, b: &mut Brep, faces: &[FaceId]) -> Result<bo
     for &f in faces {
         crate::topology::trimming_tools::clear_uv_trim_curves(b, f)?;
     }
+    // no tolerance raised to cover a gap: every point moves exactly, so a trim that meets
+    // its vertex only within a larger tolerance is a wrong body, which the check refuses
     for &f in faces {
-        crate::topology::face::p3::create_uv_trim_curves(k, b, f, true, None)?;
+        crate::topology::face::p3::create_uv_trim_curves(k, b, f, false, None)?;
         let domain = crate::topology::face::p1::calculate_uv_domain_from_uv_trim_curves(
             k, b, f, false, false, false,
         )?
@@ -426,7 +428,12 @@ fn retrim_and_check(k: &mut Kernel, b: &mut Brep, faces: &[FaceId]) -> Result<bo
         crate::topology::face::p2::set_uv_domain(b, f, &domain)?;
         b.face_mut(f)?.rectangular_trim = crate::topology::face::p2::UNSURE;
     }
+    // the faces across the edges of `faces` lost their trims of those edges too
+    retrim_faces_across(k, b, faces, false)?;
     b.refresh_cached_topology();
+    // the check grows a tolerance to cover an edge's end off its vertex: every point moves
+    // exactly, so a gap that needs a larger tolerance is a wrong body, refused here
+    let before = tolerances(b)?;
     let valid = {
         let naming = b.naming();
         let recorded = b.geometry_owner_keys().clone();
@@ -434,6 +441,13 @@ fn retrim_and_check(k: &mut Kernel, b: &mut Brep, faces: &[FaceId]) -> Result<bo
             |e: EntityRef| crate::topology::owner_identity_of(naming, recorded.get(&e).copied(), e);
         assert_valid(k, b, None, 2, true, &keys)?
     };
+    if tolerances(b)?
+        .iter()
+        .zip(&before)
+        .any(|(now, was)| now > was)
+    {
+        return Ok(false);
+    }
     Ok(valid && crate::topology::brep::p2::is_manifold_solid(b)?)
 }
 
