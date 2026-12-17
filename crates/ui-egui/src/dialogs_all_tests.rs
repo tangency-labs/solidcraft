@@ -6933,7 +6933,7 @@ mod fillet_groups {
             click(&mut h, half);
             assert_eq!(picked(&h), 0, "a second click on a picked edge takes it off");
         }
-        assert!(pieces >= 2, "a real click took the split edge, in {pieces} piece(s)");
+        assert!(pieces >= 2, "a real click took the split edge, in {pieces} piece(s): {:?} for {half:?}", dialog(&h).inputs[0].items);
         press(&mut h, "dialog:fillet_add_group");
         click(&mut h, half);
         let d = dialog(&h);
@@ -7387,27 +7387,24 @@ mod fillet_groups {
         }
     }
 
-    /// With lost saved edges the message and its button sit no lower with groups than they do on a
-    /// plain fillet (or than the window's bottom).
+    /// With lost saved edges, more groups do not push the message and its button down: the cards
+    /// scroll past a few instead of growing the window.
     #[test]
-    fn the_lost_edge_message_is_no_lower_with_groups() {
-        let bottom = |h: &mut Harness, id: u64| {
+    fn the_lost_edge_message_does_not_sink_with_more_groups() {
+        let bottom = |radii: Option<Value>| {
+            let (mut h, id) = with_lost_edges(json!(LOST_EDGES), radii);
             h.app.edit_feature(id);
             h.frames(4);
             h.step(&json!({"widget": "OK"})).unwrap();
             h.frames(6);
-            let drop = scenario::rect_of("dialog:drop_missing_edges").map(|r| r.bottom());
-            let note = scenario::rect_of("dialog:missing_edges").map(|r| r.bottom());
-            (drop, note)
+            let drop = scenario::rect_of("dialog:drop_missing_edges").expect("the button").bottom();
+            (drop, dialog(&h).fillet_groups.len())
         };
-        let (mut plain, id) = with_lost_edges(json!(LOST_EDGES), None);
-        let (plain_drop, plain_note) = bottom(&mut plain, id);
-        let (mut many, id) = with_lost_edges(json!(LOST_EDGES), Some(json!(["1", "0.5", "1", "0.25", "1"])));
-        let (many_drop, many_note) = bottom(&mut many, id);
-        assert!(dialog(&many).fillet_groups.len() >= 3, "three radii are three groups");
-        let (Some(plain_drop), Some(many_drop)) = (plain_drop, many_drop) else { panic!("{plain_drop:?} {many_drop:?} {plain_note:?} {many_note:?}") };
-        let limit = plain_drop.max(1000.0) + 1.0;
-        assert!(many_drop <= limit, "the button is at {many_drop} with groups, {plain_drop} on a plain fillet, window 1000: {plain_note:?} {many_note:?}");
+        let (plain, one) = bottom(None);
+        let (three, n3) = bottom(Some(json!(["1", "2", "3", "3", "3"])));
+        let (five, n5) = bottom(Some(json!(["1", "2", "3", "4", "5"])));
+        assert_eq!((one, n3, n5), (1, 3, 5), "the groups of the saved radii");
+        assert!(five <= three + 1.0, "five groups put the button at {five}, three at {three} (a plain fillet {plain}): the list scrolls");
     }
 
     /// A two-group fillet made and confirmed by clicks alone: each group's edge is rounded at its own radius.

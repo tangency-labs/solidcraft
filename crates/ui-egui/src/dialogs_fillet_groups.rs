@@ -562,6 +562,9 @@ pub(crate) struct Asked {
 /// group (disabled, with why, when the window's other choices do not allow groups), and with
 /// several a card for each group with its edge count and its own radius field. `first` is the
 /// window's Radius text, the first group's. Whether Enter was pressed in a field, and what was asked.
+/// How many rows of cards show before the list scrolls.
+const CARD_ROWS: usize = 8;
+
 pub(crate) fn rows(
     session: &Session,
     host: &mut impl ToolBody,
@@ -612,7 +615,7 @@ pub(crate) fn rows(
     // With one group the window is the one it always was: why Add Group is disabled is that
     // button's help, not a line of the window.
     let help = blocked.filter(|_| !on).map_or_else(|| tip.to_string(), |id| solidcraft_ui_text::tr_by_id(id).to_string());
-    let mut fields = Vec::new();
+    let mut card_fields = Vec::new();
     for card in &mut cards {
         let children = vec![
             Field::accessory(
@@ -627,9 +630,15 @@ pub(crate) fn rows(
             ),
             Field::action(&card.pick_id, tr!("ui.fillet_group_pick_here"), !card.active, &mut card.activate).target(&card.pick_target),
         ];
-        fields.push(Field::reference_card(&card.key, &card.title, "fillet", true, children).with_card_delete(
+        card_fields.push(Field::reference_card(&card.key, &card.title, "fillet", true, children).with_card_delete(
             solidcraft_ui_intent::form::CardDelete { tooltip: &card.remove_tip, target: &card.delete_target, clicked: &mut card.removed },
         ));
+    }
+    // The cards scroll past a few: many groups do not push what follows the window (the note, the
+    // Add Group button, a refusal or the lost-edge message) out of the screen.
+    let mut fields = Vec::new();
+    if !card_fields.is_empty() {
+        fields.push(Field::accessory("fillet_group_cards", Accessory::Scroll { visible_rows: CARD_ROWS, children: card_fields }));
     }
     if let Some(note) = &note {
         fields.push(Field::hint("fillet_groups_note", note));
