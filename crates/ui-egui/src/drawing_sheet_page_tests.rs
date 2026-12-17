@@ -2631,11 +2631,12 @@ fn dimension_tool_picks_a_centre_lines_own_end() {
     let ends = &added["record"]["kind"]["centres"];
     assert_eq!(ends["a"]["line_end"], json!({"line": solidcraft_engine::doc::ids::encode(line), "end": end}), "{added}");
     assert_eq!(added["status"], "ok", "{added}");
-    // Measured from the left hole's centre, where the clicked end is: an extension line reaches it.
+    // Measured from the left hole's centre, where the clicked end is: an extension line starts
+    // there, a small gap (1 mm on paper) off it, and none starts at the right hole's centre.
     let near = |x: f64| {
         added["layout"]["extension_lines"].as_array().into_iter().flatten().flat_map(|line| line.as_array().into_iter().flatten()).any(|p| {
             let (px, py) = (p[0].as_f64().unwrap_or(f64::NAN), p[1].as_f64().unwrap_or(f64::NAN));
-            (px - x).abs() < 1.0 && (py - 180.0).abs() < 1.0
+            (px - x).abs() <= 1.5 && (py - 180.0).abs() < 1.0
         })
     };
     assert!(near(137.0) && !near(143.0), "from the left hole's centre: {added}");

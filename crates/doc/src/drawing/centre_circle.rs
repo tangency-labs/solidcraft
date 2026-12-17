@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use cad_geom::circle_points::{first_off_circle, line_ends, spread_three};
+use cad_geom::circle_points::{common_depth, first_off_circle, line_ends, spread_three};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::paper::MAX_SIDE_MM;
 use solidcraft_geom::prelude::*;
@@ -161,11 +161,12 @@ pub(super) fn whole_circle(lookup: &mut Lookup<'_>, circle: &CentreCircle, basis
 /// depths have no one centre on the part, so the plane's is given, met only on paper.
 pub(super) fn centre_on_part(lookup: &mut Lookup<'_>, circle: &CentreCircle, basis: &Plane) -> std::result::Result<(Vec3, bool, bool), Status> {
     let (found, exact) = resolve(lookup, circle, basis)?;
-    let normal = basis.x.cross(basis.y);
-    let mut depths = found.holes.iter().map(|(at, _)| (*at - found.centre).dot(normal));
-    let first = depths.next().unwrap_or(0.0);
-    let level = depths.all(|depth| (depth - first).abs() <= solidcraft_geom::LINEAR_TOL);
-    Ok(if level { (found.centre + normal * first, true, exact) } else { (found.centre, false, exact) })
+    let normal = basis.normal();
+    let holes: Vec<Vec3> = found.holes.iter().map(|(at, _)| *at).collect();
+    Ok(match common_depth(found.centre, normal, &holes, solidcraft_geom::LINEAR_TOL) {
+        Some(depth) => (found.centre + normal * depth, true, exact),
+        None => (found.centre, false, exact),
+    })
 }
 
 /// Why points have no one circle through them.

@@ -10,7 +10,9 @@
 //! make ([`hole_grid`]) where their automatic centre lines run. The rays and ends a dimension
 //! between centres reads are here as well: a radius's way out from its circle's centre
 //! ([`ray_out`]), two pieces of one radial line ([`same_ray`]), and a centre line's end carried
-//! past its point in model space ([`moved_along_3d`]).
+//! past its point in model space ([`moved_along_3d`]). A pitch circle's centre is carried to its
+//! holes' one depth ([`common_depth`]), and a hole's centre onto the centre's plane
+//! ([`onto_plane`]).
 
 use crate::prelude::*;
 use cad_values::{Vec2, Vec3};
@@ -205,6 +207,24 @@ pub fn moved_along(from: Vec2, end: Vec2, by: f64) -> Option<Vec2> {
 pub fn moved_along_3d(from: Vec3, end: Vec3, by: f64) -> Option<Vec3> {
     let way = (end - from).normalized()?;
     by.is_finite().then(|| end + way * by)
+}
+
+/// The one depth all of `points` lie at along the unit `normal`, measured from `origin`, when
+/// they lie within `tol` of it: a bolt circle's holes on one face. `None` when there are no
+/// points, when they lie at different depths, or when a depth isn't finite.
+#[must_use]
+pub fn common_depth(origin: Vec3, normal: Vec3, points: &[Vec3], tol: f64) -> Option<f64> {
+    let depth = |p: &Vec3| (*p - origin).dot(normal);
+    let (first, rest) = points.split_first()?;
+    let at = depth(first);
+    (at.is_finite() && rest.iter().all(|p| (depth(p) - at).abs() <= tol)).then_some(at)
+}
+
+/// `p` carried along the unit `normal` onto the plane through `origin`: a hole's centre brought
+/// to the plane of its pitch circle's centre, so the radius between them runs in that plane.
+#[must_use]
+pub fn onto_plane(p: Vec3, origin: Vec3, normal: Vec3) -> Vec3 {
+    p - normal * (p - origin).dot(normal)
 }
 
 /// The unit way out from `vertex` along the segment `[p, q]`, through whichever end is farther
@@ -779,6 +799,47 @@ mod tests {
         assert_eq!(
             moved_along_3d(from, Vec3::new(f64::INFINITY, 0.0, 0.0), 1.0),
             None
+        );
+    }
+
+    #[test]
+    fn holes_at_one_depth_share_it_and_others_have_none() {
+        let (origin, normal) = (Vec3::new(5.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        let face = [
+            Vec3::new(30.0, 10.0, 0.0),
+            Vec3::new(5.0, 10.0, 25.0),
+            Vec3::new(-20.0, 10.0, 0.0),
+        ];
+        assert_eq!(common_depth(origin, normal, &face, 1e-9), Some(10.0));
+        let stepped = [face[0], Vec3::new(5.0, 12.0, 25.0)];
+        assert_eq!(
+            common_depth(origin, normal, &stepped, 1e-9),
+            None,
+            "two depths"
+        );
+        assert_eq!(
+            common_depth(origin, normal, &stepped, 2.0),
+            Some(10.0),
+            "within tol"
+        );
+        assert_eq!(common_depth(origin, normal, &[], 1e-9), None, "no holes");
+        let lost = [Vec3::new(0.0, f64::NAN, 0.0)];
+        assert_eq!(
+            common_depth(origin, normal, &lost, 1e-9),
+            None,
+            "not finite"
+        );
+    }
+
+    #[test]
+    fn a_point_drops_onto_the_plane_through_the_origin() {
+        let (origin, normal) = (Vec3::new(1.0, 2.0, 3.0), Vec3::new(0.0, 0.0, 1.0));
+        let p = onto_plane(Vec3::new(7.0, -4.0, 9.0), origin, normal);
+        assert!(p.dist(Vec3::new(7.0, -4.0, 3.0)) < 1e-12, "{p:?}");
+        let on = Vec3::new(-2.0, 5.0, 3.0);
+        assert!(
+            onto_plane(on, origin, normal).dist(on) < 1e-12,
+            "already on it"
         );
     }
 

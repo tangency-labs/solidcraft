@@ -2438,8 +2438,7 @@ impl<'a> Lookup<'a> {
                 let (_, [at, ..], hole_exact) = self.whole_arc(hole, basis)?;
                 // The circle's centre lies in the view's plane and its holes face the view: the
                 // radius runs in that plane, so its true direction is the one the view draws.
-                let normal = basis.x.cross(basis.y);
-                Ok(([centre, at - normal * (at - centre).dot(normal)], circle_exact && hole_exact))
+                Ok(([centre, cad_geom::circle_points::onto_plane(at, centre, basis.normal())], circle_exact && hole_exact))
             }
         }
     }
