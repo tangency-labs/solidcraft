@@ -78,7 +78,9 @@ use solidcore::blend::fillet_solver::p5::is_concave_edge;
 use solidcore::blend::fit_search::candidate_under;
 use solidcore::blend::pinched_wall::{plan as pinched_wall_plan, PinchedWall};
 use solidcore::blend::round_room::rounds_cross;
-use solidcore::blend::seam_pieces::{chain_off_short_seam_pieces, short_seam_piece_faces};
+use solidcore::blend::seam_pieces::{
+    chain_off_short_seam_pieces, reach_past_any_piece, short_seam_piece_faces,
+};
 use solidcore::blend::touching_faces::{plan as touching_plan, round_face, TouchingRound};
 use solidcore::error::blend::BlendFailure;
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
@@ -3730,6 +3732,23 @@ fn blend_impl_in(
                     Ok(None) | Err(_) => {}
                 }
             }
+            // (#34107) a chain across a seam at a vertex, its pieces longer than the blend
+            // reaches: the seams moved off the chain whatever the pieces' length, in one turn
+            if in_turn == InTurn::No && corners == Corners::Filled && !any_swept(turn, edge_turns) {
+                let asked = Asked {
+                    order,
+                    edges,
+                    each: &each,
+                    edge_turns,
+                };
+                match crate::attempts::run_opt("ops.blend.seams_off_in_a_turn", || {
+                    seams_off_in_a_turn(body, asked, kind, options)
+                }) {
+                    Ok(Some(made)) => return Ok(made),
+                    Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+                    Ok(None) | Err(_) => {}
+                }
+            }
             Err(refused)
         }
         other => other,
@@ -4906,6 +4925,90 @@ fn full_round_in_turns(
     }
 }
 
+/// (#34107) A blend the kernel refused where its chain crosses a closed face's seam (or a seam
+/// split between two faces of one surface) at a vertex whose pieces are longer than the blend
+/// reaches, so [`off_short_seam_pieces`] left the seam where it is: built again in one turn on a
+/// copy of `body` with every such seam moved off the chain. A seam is the surface's
+/// parameterisation, not a feature of the body: where the session's Join across it fails (the
+/// cut of a ball by a cylinder, the ball's and the cylinder's seams on its rim, rounded at 6),
+/// the same blend with the seams elsewhere is the blend asked. `body` takes the result. `None`,
+/// `body` untouched, where no seam crosses the chain or the turn is refused too.
+///
+/// # Errors
+/// A turn's cancellation, and the session running out of fuel.
+fn seams_off_in_a_turn(
+    body: &Body,
+    asked: Asked<'_>,
+    kind: Blend,
+    options: BlendOptions,
+) -> Result<Option<Blended>> {
+    /// Puts the flag back however the turn ends.
+    struct AnyLength;
+    impl Drop for AnyLength {
+        fn drop(&mut self) {
+            SEAMS_AT_ANY_LENGTH.with(|f| f.set(false));
+        }
+    }
+    let Asked {
+        order,
+        edges,
+        each,
+        edge_turns,
+    } = asked;
+    let crosses = with_body("seams_off_in_a_turn", body, |k, b| {
+        let edge_order = order.map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
+        let Ok(picked) = each_once(&edge_order, edges) else {
+            return Ok(Ok::<_, Error>(false));
+        };
+        let reach = reach_past_any_piece(each);
+        if reach.len() != picked.len() || !each.iter().all(|&s| size_ok(s)) {
+            return Ok(Ok(false));
+        }
+        Ok(Ok(
+            !short_seam_piece_faces(k, b, &picked, &reach)?.is_empty()
+        ))
+    });
+    match crosses.and_then(|found| found) {
+        Ok(true) => {}
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        Ok(false) | Err(_) => return Ok(None),
+    }
+    let places = match native_places(body, order, edges) {
+        Ok(Some(places)) => places,
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        Ok(None) | Err(_) => return Ok(None),
+    };
+    let turn_of = vec![Some(0); edges.len()];
+    let turned = Turned {
+        places: &places,
+        turn_of: &turn_of,
+        build: TurnBuild::Blend {
+            kind,
+            each,
+            edge_turns,
+            options,
+        },
+        caps: None,
+        whole: false,
+    };
+    SEAMS_AT_ANY_LENGTH.with(|f| f.set(true));
+    let reset = AnyLength;
+    let turn = in_turns(body, turned, &[0]);
+    drop(reset);
+    match turn {
+        Ok(Some((out, made, _))) => {
+            body.take_from(&out);
+            Ok(Some(Blended {
+                dropped: vec![false; edges.len()],
+                holes: Vec::new(),
+                made,
+            }))
+        }
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        Ok(None) | Err(_) => Ok(None),
+    }
+}
+
 /// [`blend_impl`]'s kernel session on `body`; `crossing` as [`blend_on_body`] fills it.
 #[allow(clippy::too_many_arguments)]
 fn blend_session(
@@ -5637,6 +5740,15 @@ fn off_short_seam_pieces(
     if sizes.len() != picked.len() || !sizes.iter().all(|&s| size_ok(s)) {
         return Ok(None);
     }
+    // (#34107) after a refusal, every seam the chain crosses is moved off it, whatever the
+    // pieces' length ([`seams_off_in_a_turn`])
+    let any_length: Vec<f64>;
+    let sizes = if SEAMS_AT_ANY_LENGTH.with(std::cell::Cell::get) {
+        any_length = reach_past_any_piece(sizes);
+        any_length.as_slice()
+    } else {
+        sizes
+    };
     if short_seam_piece_faces(k, b, picked, sizes)?.is_empty() {
         return Ok(None);
     }
@@ -5669,6 +5781,12 @@ fn off_short_seam_pieces(
         // none moved, or a turn that failed: the body is blended as it is
         Ok(None) | Err(_) => Ok(None),
     }
+}
+
+thread_local! {
+    /// (#34107) [`seams_off_in_a_turn`] is running on this thread: [`off_short_seam_pieces`]
+    /// moves every seam the chain crosses off it.
+    static SEAMS_AT_ANY_LENGTH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// How far apart, in radians, two edges' wedges may be and still be one wedge

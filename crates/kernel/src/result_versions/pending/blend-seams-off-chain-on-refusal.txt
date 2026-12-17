@@ -1,0 +1,1 @@
+blend: a blend refused where its chain crosses a closed face's seam (or a seam split) at a vertex is built again with the seams moved off the chain, whatever the pieces' length (tangency-labs/solidcraft#34107)

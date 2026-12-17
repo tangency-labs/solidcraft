@@ -170,6 +170,14 @@ use crate::topology::brep::seam_turn::{
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
 
+/// (tangency-labs/solidcraft#34107) How far a blend of each size in `sizes` is taken to reach
+/// where every seam the chain crosses is to be moved off it, whatever the pieces' length: a
+/// million times its size, past any piece of a chain on a part of that scale.
+#[must_use]
+pub fn reach_past_any_piece(sizes: &[f64]) -> Vec<f64> {
+    sizes.iter().map(|s| s * 1.0e6).collect()
+}
+
 /// The most halvings a piece's certified length takes ([`Curve::proved_length_at_most`]).
 ///
 /// [`Curve::proved_length_at_most`]: crate::curve::curve::Curve::proved_length_at_most

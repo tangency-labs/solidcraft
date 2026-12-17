@@ -1,0 +1,1 @@
+offset: a Move or Offset Faces put-back blends as a fillet does where a blend refused across a seam is built with the seams moved off its chain (tangency-labs/solidcraft#34107)

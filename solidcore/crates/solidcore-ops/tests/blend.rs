@@ -27726,3 +27726,77 @@ fn a_concave_round_ending_on_a_rim_round_that_runs_into_the_end_face_builds_up_t
     let refused = blend(&b, Blend::Round, &edges, &[2.0], &[], Corners::Filled).unwrap_err();
     assert!(matches!(refused, Error::TooLarge { .. }), "{refused:?}");
 }
+
+/// tangency-labs/solidcraft#34107: a ball R25 less a cylinder R15 along y, its axis at
+/// z = 10.1, and the round of the cut's rim (its three edges). The rim crosses the ball's seam
+/// and the cylinder's seam split at vertices whose pieces are longer than the round reaches,
+/// and from about 3.72 the session's Joins across them failed: refused as too large, naming
+/// 3.715 at the seam. A seam is the surfaces' parameterisation: the same part with the
+/// cylinder turned 37 degrees about z (the ball is symmetric about z, so the part is the same
+/// part turned) puts the seams elsewhere on the rim, and there the round builds. Rounded at 6,
+/// the part as given takes off what the turned part does, to rounding, and leaves the issue's
+/// truth, 29812.24781.
+#[test]
+fn a_ball_cut_by_a_cylinder_rounds_its_rim_wherever_the_seams_lie() {
+    use solidcore_ops::{boolean::boolean, make_sphere, BooleanOp};
+    all_fixes();
+    let rounded = |turn_deg: f64, r: f64| {
+        let (sn, cs) = turn_deg.to_radians().sin_cos();
+        let ball = make_sphere([0.0; 3], 25.0).unwrap();
+        let tool = make_cylinder([0.0, -10.1, -40.0], 15.0, 80.0).unwrap();
+        // z to y, (a, b, c) to (a, c, -b), then turned about z
+        tool.transform(&[
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+        tool.transform(&[
+            [cs, sn, 0.0, 0.0],
+            [-sn, cs, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+        let b = boolean(ball, tool, BooleanOp::Subtract).unwrap().unwrap();
+        let before = volume(&b);
+        // the rim: where the ball meets the cylinder, sampled along the cylinder
+        let mut rim: Vec<usize> = Vec::new();
+        for i in 0..24 {
+            let z = -4.8 + (24.8 + 4.8) * (f64::from(i) + 0.5) / 24.0;
+            let (x2, y2): (f64, f64) = (225.0 - (z - 10.1) * (z - 10.1), 502.01 - 20.2 * z);
+            if x2 <= 0.0 || y2 <= 0.0 {
+                continue;
+            }
+            for (sx, sy) in [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)] {
+                let (x, y) = (sx * x2.sqrt(), sy * y2.sqrt());
+                let e = nearest_edge(&b, [x * cs - y * sn, x * sn + y * cs, z]);
+                if !rim.contains(&e) {
+                    rim.push(e);
+                }
+            }
+        }
+        let made = blend(
+            &b,
+            Blend::Round,
+            &rim,
+            &vec![r; rim.len()],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("turn {turn_deg}, r {r}: {e:?}"));
+        assert_eq!(made.dropped, vec![false; rim.len()]);
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "turn {turn_deg}, r {r}"
+        );
+        before - volume(&b)
+    };
+    let (given, turned) = (rounded(0.0, 6.0), rounded(37.0, 6.0));
+    assert!(rel(given, turned) < 1e-7, "{given} vs {turned}");
+    assert!(
+        rel(37611.196388683355 - given, 29812.24781) < 1e-9,
+        "{given}"
+    );
+}
