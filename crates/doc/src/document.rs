@@ -8126,6 +8126,7 @@ impl Document {
             weld_execution_class,
             bend_notes,
             visibility,
+            weld_sequence,
             drawings,
             plugin_data,
             plugin_data_omissions,
@@ -8152,6 +8153,7 @@ impl Document {
             && *annotations == other.annotations
             && *welds == other.welds
             && *weld_execution_class == other.weld_execution_class
+            && *weld_sequence == other.weld_sequence
             && *bend_notes == other.bend_notes
             && *timeline_groups == other.timeline_groups
             && *marker == other.marker
