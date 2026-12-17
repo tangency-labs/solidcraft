@@ -920,6 +920,7 @@ mod tests {
             color: None,
             exact: Some(body),
             detached_companion: false,
+            mesh_reference: false,
         });
         // Keep the context version fixed to exercise its actual retained records.
         let blocked = face_press::query_for_test(&mut app).unwrap();

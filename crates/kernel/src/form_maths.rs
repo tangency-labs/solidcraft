@@ -766,6 +766,70 @@ pub fn segment_hit(projection: Projection, pixel: [f32; 2], segment: [Vec3; 2]) 
     }
 }
 
+/// A picking ray restricted to the visible side of the active section planes.
+pub struct SectionRay {
+    #[cfg(feature = "solidcore")]
+    ray: services::forms_view_queries::SectionRay,
+}
+
+impl SectionRay {
+    /// Prepare a ray over the renderer's retained interval.
+    pub fn new(origin: Vec3, direction: Vec3, span: [f64; 2]) -> Option<Self> {
+        match which(OpKind::Query) {
+            #[cfg(feature = "solidcore")]
+            Which::Solidcore => services::forms_view_queries::SectionRay::new(origin, direction, span).map(|ray| Self { ray }),
+            #[cfg(not(feature = "solidcore"))]
+            Which::Stub => None,
+        }
+    }
+
+    /// The point where the retained ray begins.
+    pub fn origin(&self) -> Vec3 {
+        #[cfg(feature = "solidcore")]
+        return self.ray.origin();
+        #[cfg(not(feature = "solidcore"))]
+        unanswered("form_maths::SectionRay::origin", Vec3::new(f64::NAN, f64::NAN, f64::NAN))
+    }
+
+    /// Convert a retained hit to its depth along the original ray.
+    pub fn depth(&self, local: f64) -> Option<f64> {
+        #[cfg(feature = "solidcore")]
+        return self.ray.depth(local);
+        #[cfg(not(feature = "solidcore"))]
+        None
+    }
+}
+
+/// The portion of a display segment inside the section.
+pub fn section_segment(segment: [Vec3; 2], span: impl FnOnce(Vec3, Vec3) -> Option<[f64; 2]>) -> Option<[Vec3; 2]> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::forms_view_queries::section_segment(segment, span),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
+    }
+}
+
+/// Whether the entire enclosed rational control hull is outside the section.
+pub fn section_excludes_enclosed_hull(origin: Vec3, normal: Vec3, slack: f64, controls: impl ExactSizeIterator<Item = [[f64; 2]; 4]>) -> bool {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::forms_view_queries::section_excludes_enclosed_hull(origin, normal, slack, controls),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => false,
+    }
+}
+
+/// Clip a display triangle against the active section planes.
+pub fn section_triangle(triangle: [Vec3; 3], planes: impl IntoIterator<Item = (Vec3, Vec3)>, plane_limit: usize) -> Vec<Vec3> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::forms_view_queries::section_triangle(triangle, planes, plane_limit),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Vec::new(),
+    }
+}
+
 /// The depth and ray of an exact source point for its occlusion tests ([`visibility`]).
 pub struct Visibility {
     #[cfg(feature = "solidcore")]
