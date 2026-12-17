@@ -19719,6 +19719,35 @@ fn many_screws_design(count: usize) -> Document {
     doc
 }
 
+/// What a thread reads: a cosmetic one makes no body and names no face, so it reads its target
+/// alone; a modelled one also reads the bodies standing in the box its face naming looks at (the
+/// plate the screw stands in).
+#[test]
+fn a_cosmetic_thread_reads_only_its_target_and_a_modelled_one_reads_its_neighbours_too() {
+    let mut doc = many_screws_design(1);
+    let ids: Vec<u64> = doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::Thread { .. })).map(|f| f.id).collect();
+    assert_eq!(ids.len(), 2);
+    let mut model = Model::new();
+    assert!(model.evaluate_shared(&Arc::new(doc.clone())));
+    let read_bodies = |doc: &Document, model: &Model, id: u64| {
+        let st = model.state_before(id);
+        let reads = doc.feature(id).unwrap().reads(doc, &BTreeMap::new(), &st).expect("the thread knows what it reads");
+        reads.bodies.iter().map(|&i| st.bodies[i].name.to_string()).collect::<Vec<_>>()
+    };
+    for &id in &ids {
+        let modelled = read_bodies(&doc, &model, id);
+        assert!(modelled.len() >= 2, "a modelled thread reads the plate its screw stands in: {modelled:?}");
+        if let FeatureKind::Thread { modeled, .. } = &mut doc.feature_mut(id).unwrap().kind {
+            *modeled = false;
+        }
+        let mut cosmetic_model = Model::new();
+        assert!(cosmetic_model.evaluate_shared(&Arc::new(doc.clone())));
+        let cosmetic = read_bodies(&doc, &cosmetic_model, id);
+        assert_eq!(cosmetic.len(), 1, "a cosmetic thread reads its target alone: {cosmetic:?}");
+        assert!(modelled.contains(&cosmetic[0]), "{modelled:?} {cosmetic:?}");
+    }
+}
+
 /// A drive to a pose the cache serves measures a few boxes for each thread, not the box of every
 /// body of the model for each: a modelled thread looks at the box of every body to find those
 /// standing in its own, in every state it is looked up in, and a design with a thread for each
