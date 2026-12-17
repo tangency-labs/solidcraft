@@ -1,0 +1,26 @@
+{
+  "en": {
+    "parameters.export.only_dimensions_one": "No user parameters to export. This design has 1 dimension parameter (feature or sketch), which export does not write; add user parameters in the Parameters window to export them.",
+    "parameters.export.only_dimensions_many": "No user parameters to export. This design has {count} dimension parameters (feature or sketch), which export does not write; add user parameters in the Parameters window to export them."
+  },
+  "ar": {
+    "parameters.export.only_dimensions_one": "لا توجد معاملات مستخدم لتصديرها. يحتوي هذا التصميم على معامل بُعد واحد (ميزة أو رسم تخطيطي) لا يكتبه التصدير؛ أضف معاملات مستخدم في نافذة المعاملات لتصديرها.",
+    "parameters.export.only_dimensions_many": "لا توجد معاملات مستخدم لتصديرها. يحتوي هذا التصميم على {count} من معاملات الأبعاد (ميزة أو رسم تخطيطي) لا يكتبها التصدير؛ أضف معاملات مستخدم في نافذة المعاملات لتصديرها."
+  },
+  "he": {
+    "parameters.export.only_dimensions_one": "אין פרמטרים של משתמש לייצוא. בתכן הזה יש פרמטר מידה אחד (של מאפיין או סקיצה), שהייצוא אינו כותב; הוסיפו פרמטרים של משתמש בחלון הפרמטרים כדי לייצא אותם.",
+    "parameters.export.only_dimensions_many": "אין פרמטרים של משתמש לייצוא. בתכן הזה יש {count} פרמטרי מידה (של מאפיין או סקיצה), שהייצוא אינו כותב; הוסיפו פרמטרים של משתמש בחלון הפרמטרים כדי לייצא אותם."
+  },
+  "ja": {
+    "parameters.export.only_dimensions_one": "エクスポートするユーザーパラメーターがありません。このデザインには寸法パラメーター (フィーチャーまたはスケッチ) が 1 個ありますが、エクスポートでは書き出されません。エクスポートするには、パラメーターウィンドウでユーザーパラメーターを追加してください。",
+    "parameters.export.only_dimensions_many": "エクスポートするユーザーパラメーターがありません。このデザインには寸法パラメーター (フィーチャーまたはスケッチ) が {count} 個ありますが、エクスポートでは書き出されません。エクスポートするには、パラメーターウィンドウでユーザーパラメーターを追加してください。"
+  },
+  "vi": {
+    "parameters.export.only_dimensions_one": "Không có tham số người dùng nào để xuất. Thiết kế này có 1 tham số kích thước (của đặc trưng hoặc phác thảo), mà thao tác xuất không ghi ra; hãy thêm tham số người dùng trong cửa sổ Tham số để xuất chúng.",
+    "parameters.export.only_dimensions_many": "Không có tham số người dùng nào để xuất. Thiết kế này có {count} tham số kích thước (của đặc trưng hoặc phác thảo), mà thao tác xuất không ghi ra; hãy thêm tham số người dùng trong cửa sổ Tham số để xuất chúng."
+  },
+  "zh": {
+    "parameters.export.only_dimensions_one": "没有可导出的用户参数。此设计有 1 个尺寸参数（特征或草图），导出不会写入它；请在“参数”窗口中添加用户参数以导出。",
+    "parameters.export.only_dimensions_many": "没有可导出的用户参数。此设计有 {count} 个尺寸参数（特征或草图），导出不会写入它们；请在“参数”窗口中添加用户参数以导出。"
+  }
+}

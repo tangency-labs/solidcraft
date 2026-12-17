@@ -76,6 +76,7 @@ use crate::error::{ignore_status, Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::tol::ZONE_TOL_3D;
+use crate::geom::vector2d::Point2;
 use crate::math::{Point3, Vec3, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve::p1::BSplineCurve;
 use crate::nurbs::b_spline_surface::p1::{BSplineSurface, SurfParamType};
@@ -463,6 +464,79 @@ fn side_surface(a: &impl PrimitiveAccess, face: FaceRef) -> Result<&Surface> {
             "a side face the sweep made has no surface, though each is made on its swept surface",
         )
     })
+}
+
+/// Whether the faces `made` of `surface` over `domain` leave out a band of the box in u or in v
+/// (a piece the face builder dropped) across which the surface spans more than `tol`: measured
+/// along the band's middle line, between its two sides, at the middle of the other parameter
+/// and at both of its ends, the largest of the three. A band the surface crosses within `tol`
+/// everywhere measured (a profile curve shorter than the tolerance) is not counted.
+///
+/// # Errors
+///
+/// Those of the face domains and the evaluations.
+fn dropped_piece_longer_than(
+    a: &impl PrimitiveAccess,
+    brep: BrepId,
+    surface: &Surface,
+    domain: Extent2d,
+    made: &[FaceId],
+    tol: f64,
+) -> Result<bool> {
+    let mut boxes = Vec::new();
+    for &f in made {
+        boxes.push(crate::topology::face::p2::uv_domain(a.brep(brep)?, f)?);
+    }
+    let k = a.kernel(brep)?;
+    let (lo, hi) = (domain.min(), domain.max());
+    for along_u in [true, false] {
+        let (start, end) = if along_u { (lo.x, hi.x) } else { (lo.y, hi.y) };
+        let mut spans: Vec<(f64, f64)> = boxes
+            .iter()
+            .map(|b| {
+                if along_u {
+                    (b.min().x, b.max().x)
+                } else {
+                    (b.min().y, b.max().y)
+                }
+            })
+            .collect();
+        spans.sort_by(|p, q| p.0.total_cmp(&q.0));
+        // the gaps between the faces' spans, and before the first and after the last
+        let slack = 1e-9 * (end - start).abs();
+        let mut gaps = Vec::new();
+        let mut reached = start;
+        for (s0, s1) in spans {
+            if s0 > reached + slack {
+                gaps.push((reached, s0));
+            }
+            reached = reached.max(s1);
+        }
+        if end > reached + slack {
+            gaps.push((reached, end));
+        }
+        for (g0, g1) in gaps {
+            let (o0, o1) = if along_u { (lo.y, hi.y) } else { (lo.x, hi.x) };
+            let mut widest = 0.0_f64;
+            for t in [0.0, 0.5, 1.0] {
+                let o = o0 + t * (o1 - o0);
+                let at = |g: f64| {
+                    if along_u {
+                        Point2::new(g, o)
+                    } else {
+                        Point2::new(o, g)
+                    }
+                };
+                let p = surface.evaluate_point(k, at(g0))?;
+                let q = surface.evaluate_point(k, at(g1))?;
+                widest = widest.max((q - p).length());
+            }
+            if widest > tol {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Not upstream: section faces that are planes, three or more, all parallel to the first
@@ -1084,9 +1158,9 @@ impl PrimitiveCreation {
                     }
                 }
                 let (joined, breaks) = composite.make_composite_nurb_with_breaks()?;
-                if trace.is_some() && untraced.is_none() {
+                if untraced.is_none() {
                     let segments = edges.into_iter().map(Segment::Edge).collect();
-                    loop_spans.push((j, LoopSpans { breaks, segments }));
+                    loop_spans.push((j, LoopSpans::new(&composite, breaks, segments)?));
                 }
                 current_loops.push(joined.clone());
                 current_circles.push(circle);
@@ -1114,7 +1188,7 @@ impl PrimitiveCreation {
         }
         // (the trace: where each section's knots went, when asked; the surface is the same
         // either way)
-        let want_maps = trace.is_some() && untraced.is_none();
+        let want_maps = untraced.is_none();
         // Not upstream: the directions square ends leave along, every layer alike. Free ends
         // ask nothing of the sections.
         let end_tangents = if ends == [SkinEnd::Free; 2] {
@@ -1338,7 +1412,20 @@ impl PrimitiveCreation {
             // (a B-spline surface just made: never lazy)
             let domain = surface.natural_uv_domain_if_built();
             // fork c8f6a31 (WR-662): SER(CreateFacesFromSurface(..)).
-            a.surface_faces(brep, surface, domain, &mut made)?;
+            // Only joins between exact line segments get the finer angle rule.
+            // Curved and fitted section joints retain ordinary continuity splits.
+            let vertices: Vec<f64> = loop_spans
+                .iter()
+                .filter(|(l, _)| *l == layer)
+                .zip(maps.iter().flatten())
+                .flat_map(|((_, spans), map)| {
+                    spans
+                        .linear_breaks
+                        .iter()
+                        .filter_map(move |&b| map.as_ref()?.get(b))
+                })
+                .collect();
+            a.skin_faces(brep, surface, domain, &vertices, &mut made)?;
             new_faces.extend_from_slice(&made);
             if trace.is_some() && untraced.is_none() {
                 let sections: Vec<&LoopSpans> = loop_spans
@@ -1634,7 +1721,19 @@ impl PrimitiveCreation {
                 // (a B-spline surface just made: never lazy)
                 let domain = surface.natural_uv_domain_if_built();
                 let mut made = Vec::new();
+                // (kept to measure a piece the face builder drops, below)
+                let whole = surface.clone();
                 ignore_status(a.surface_faces(brep, surface, domain, &mut made))?;
+                // not upstream: the face builder drops a piece of the wall with no width (a
+                // profile curve running along the path) and makes the rest: the sweep would
+                // lack that curve's wall, a sheet with no word of it, found by SCX's truth
+                // catalogue. A dropped piece longer than the tolerance is refused.
+                if dropped_piece_longer_than(a, brep, &whole, domain, &made, tolerance)? {
+                    return Err(SolidError::invalid_input(
+                        OP,
+                        "a profile curve runs along the path: the wall it sweeps has no width",
+                    ));
+                }
                 // a corner arc whose inner radius is inside the approximation tolerance
                 // leaves a boundary close to a point. Surface test 5 refuses that, and moving
                 // the straight walls onto the bend's centre changes the volume. Refuse here;
