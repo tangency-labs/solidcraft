@@ -27161,6 +27161,105 @@ fn issue_31695_boss_foot_runs_out_over_round_disc_rim() {
     );
 }
 
+#[test]
+fn variable_sphere_rim_closed_chain() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_sphere, BooleanOp};
+    all_fixes();
+    let sphere = boolean(
+        make_sphere([0.0; 3], 25.0).unwrap(),
+        make_box([-26.0, -26.0, 15.0], [52.0, 52.0, 25.0]).unwrap(),
+        BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+
+    let mut volumes = Vec::new();
+    for radius in [1.0, 2.0] {
+        let b = sphere.copy().unwrap();
+        let e = edge_at(&b, [12.0, 16.0, 15.0]);
+        let edges = tangent_chain(&b, None, &[e], &[], 2.0_f64.to_radians())
+            .unwrap()
+            .members;
+        blend(&b, Blend::Round, &edges, &[radius], &[], Corners::Filled).unwrap();
+        b.check_solid().unwrap();
+        volumes.push(b.volume(1e-9).unwrap());
+    }
+    for (knots, radii) in [
+        (vec![0.0, 0.0, 1.0, 1.0], vec![1.0, 1.0]),
+        (vec![0.0, 0.0, 0.5, 1.0, 1.0], vec![1.0, 2.0, 1.0]),
+    ] {
+        let b = sphere.copy().unwrap();
+        let e = edge_at(&b, [12.0, 16.0, 15.0]);
+        fillet_variable_from(&b, e, [12.0, 16.0, 15.0], 1, &knots, &radii).unwrap();
+        b.check_solid().unwrap();
+        let v = b.volume(1e-9).unwrap();
+        // Partition of unity makes equal control radii constant. The peaked law's
+        // nested rolling balls remove between the two constant-radius envelopes.
+        if radii.len() == 2 {
+            assert!((v - volumes[0]).abs() < volumes[0] * 1e-8);
+        } else {
+            assert!(v > volumes[0].min(volumes[1]) && v < volumes[0].max(volumes[1]));
+        }
+    }
+}
+
+#[test]
+fn variable_sphere_rim_closed_chain_endpoint_law() {
+    use solidcore_ops::blend::fillet_variable_chain_from;
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_sphere, BooleanOp};
+    all_fixes();
+    let body = || {
+        boolean(
+            make_sphere([0.0; 3], 25.0).unwrap(),
+            make_box([-26.0, -26.0, 15.0], [52.0, 52.0, 25.0]).unwrap(),
+            BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let mut volumes = Vec::new();
+    for variable in [false, true] {
+        let b = body();
+        let e = edge_at(&b, [12.0, 16.0, 15.0]);
+        let edges = tangent_chain(&b, None, &[e], &[], 2.0_f64.to_radians())
+            .unwrap()
+            .members;
+        if variable {
+            let error = fillet_variable_chain_from(
+                &b,
+                &edges,
+                [12.0, 16.0, 15.0],
+                1,
+                &[0.0, 0.0, 1.0, 1.0],
+                &[1.0, 2.0],
+            )
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("matching start and end radii"),
+                "{error}"
+            );
+            fillet_variable_chain_from(
+                &b,
+                &edges,
+                [12.0, 16.0, 15.0],
+                1,
+                &[0.0, 0.0, 1.0, 1.0],
+                &[1.0, 1.0],
+            )
+            .unwrap();
+        } else {
+            blend(&b, Blend::Round, &edges, &[1.0], &[], Corners::Filled).unwrap();
+        }
+        b.check_solid().unwrap();
+        volumes.push(b.volume(1e-9).unwrap());
+    }
+    // Equal B-spline control radii are constant by partition of unity, including
+    // across the split at the sphere seam, hence the same removed volume.
+    assert!((volumes[0] - volumes[1]).abs() < volumes[0] * 1e-8);
+}
+
 /// tangency-labs/solidcore#3466 (T-7053): a round of a boss's foot where the boss's side
 /// touches the rim of the plate it stands on, tangent, so the plate's top beside the foot
 /// narrows to a point there. Within the round's reach of that point the top is narrower than
