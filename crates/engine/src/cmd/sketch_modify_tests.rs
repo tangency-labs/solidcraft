@@ -4326,6 +4326,29 @@ fn ellipse_radii_dimensions() {
     assert!((a - std::f64::consts::PI * 60.0).abs() < 1e-6, "{a}");
 }
 
+/// A circle given a `radius` and a `diameter` that name different sizes is refused: the radius used
+/// to win and the diameter was dropped without a word. Two that agree are one circle.
+#[test]
+fn a_circle_given_a_radius_and_a_diameter_that_disagree_is_refused() {
+    let mut s = new_sketch();
+    for (cmd, shape) in [("sketch.circle.center", json!({"center": [0, 0]})), ("sketch.polygon.inscribed", json!({"center": [0, 0], "sides": 6}))] {
+        let with = |radius: Value, diameter: Value| {
+            let mut p = shape.clone();
+            p["radius"] = radius;
+            p["diameter"] = diameter;
+            p
+        };
+        let err = s.execute(cmd, &with(json!(5), json!(20))).unwrap_err().to_string();
+        assert!(err.contains("`radius` 5 is a diameter of 10") && err.contains("`diameter` 20"), "{cmd}: {err}");
+        assert!(profiles(&s).is_empty(), "{cmd}: nothing was drawn");
+    }
+    let err = s.execute("sketch.circle.center", &json!({"center": [0, 0], "radius": "5 mm", "diameter": "20 mm"})).unwrap_err().to_string();
+    assert!(err.contains("diameter of 10") && err.contains("`diameter` 20"), "{err}");
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5, "diameter": 10}));
+    run(&mut s, "sketch.circle.center", json!({"center": [40, 0], "radius": "5 mm", "diameter": "10 mm"}));
+    assert_eq!(profiles(&s).len(), 2);
+}
+
 /// An ellipse comes with its major and minor axes as construction lines through its centre.
 /// They add no freedom (the ellipse keeps 5 degrees), follow its size, and stay when the
 /// ellipse is deleted, as a Center Rectangle's construction diagonals stay with its edges gone.
