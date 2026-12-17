@@ -1164,6 +1164,10 @@ fn finish_decode(
         d.features.iter().map(|f| f.id).chain(d.components.iter().map(|c| c.id)).chain(d.occurrences.iter().map(|o| o.id)).max().unwrap_or(0);
     let floor = largest.checked_add(1).ok_or_else(|| DocError::Invalid("damaged design: the id space is exhausted".into()))?;
     d.next_id = d.next_id.max(floor).max(1);
+    // Repair saved user parameter groups before they contribute to `next_item_id`, so bogus or
+    // exhausted group ids (such as `u64::MAX` / `u64::MAX - 1`) are dropped with a warning while
+    // valid group ids still raise the shared counter floor before `normalise` allocates new ids.
+    d.validate_user_parameter_groups();
     // These lists used to allocate independently. Keep their existing identities, but never
     // let a later deletion make them available again after loading an older design.
     d.next_id = d.next_item_id()?;
@@ -2094,6 +2098,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn namespace_legacy_unit_rename_keeps_limit_sized_expressions_readable() {
+        let mut file: Value = serde_json::from_str(&Document::new("Old").to_json()).unwrap();
+        file["format"] = Value::from("solidcraft/69");
+        file.as_object_mut().unwrap().remove("format_pending");
+        file["params"] = serde_json::json!([
+            {"name":"g","expr":"2","unit":""},
+            {"name":"total","expr":format!("g{} + 1"," ".repeat(4091)), "unit":""}
+        ]);
+        let opened = read(&file.to_string()).unwrap();
+        assert_eq!(opened.param("total").unwrap().expr, "g_param + 1");
+        assert_eq!(opened.param_values().0["total"].v, 3.0);
+        assert_eq!(read(&opened.to_json()).unwrap(), opened);
+    }
+
     /// An older design whose parameters, feature inputs and dimensions are named after what are
     /// now units (#4811) opens with them renamed, and everything that uses them reads them as the
     /// build that saved it did: the same values, nothing failing, comments that say why, and the
@@ -2150,7 +2169,7 @@ mod tests {
         doc.plastic.rules.push(housing);
         let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
         png.extend([0, 0, 0, 4, 0, 0, 0, 2, 8, 6, 0, 0, 0, 0, 0, 0, 0]);
-        let canvas = doc.allocate_id().unwrap();
+        let canvas = doc.new_object_id().unwrap();
         doc.canvases.push(crate::canvas::Canvas {
             id: canvas,
             name: "Canvas1".into(),
@@ -3939,6 +3958,14 @@ mod tests {
             });
             let mut back = read(&json).unwrap_or_else(|e| panic!("{field}: {e}"));
             assert_eq!(back.next_id, 101, "{field}");
+            if field == "canvases" {
+                // A canvas's id saves as the number it loaded as (#1017), and a text id does not load.
+                let saved: Value = serde_json::from_str(&back.to_json()).unwrap();
+                assert_eq!(saved["canvases"][0]["id"], json!(100));
+                let text = json.replace("\"id\":100", "\"id\":\"00000000000000000000000034\"");
+                assert_ne!(text, json, "the canvas's id is in the file");
+                assert!(read(&text).is_err(), "a canvas's text id is refused");
+            }
             back.browser_groups.clear();
             back.timeline_groups.clear();
             back.canvases.clear();
