@@ -1470,13 +1470,14 @@ pub(crate) fn level2_verdict(
         }
         return Ok(Level2Verdict::Passes(None));
     }
-    use solidcore::mass::enclosure::{volume_sign, VolumeSign};
-    Ok(match volume_sign(k, b)? {
-        VolumeSign::Positive(_) => Level2Verdict::Passes(Some(Outward {
-            settings: Box::new(Settings::of(k)),
-        })),
-        VolumeSign::Negative(_) => Level2Verdict::InsideOut,
-        VolumeSign::Undecided(_) => Level2Verdict::Passes(None),
+    Ok(match solidcore::mass::enclosure::volume_sign(k, b)? {
+        solidcore::mass::enclosure::VolumeSign::Positive(_) => {
+            Level2Verdict::Passes(Some(Outward {
+                settings: Box::new(Settings::of(k)),
+            }))
+        }
+        solidcore::mass::enclosure::VolumeSign::Negative(_) => Level2Verdict::InsideOut,
+        solidcore::mass::enclosure::VolumeSign::Undecided(_) => Level2Verdict::Passes(None),
     })
 }
 

@@ -194,6 +194,13 @@ fn outlines_cross_or_turn(a: &[[f64; 3]], b: &[[f64; 3]]) -> bool {
     let orient = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| {
         (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
     };
+    // one outline with points strictly inside and strictly outside the other crosses it (points
+    // on the other's outline, within its size's 1e-9, count as neither: stacked equal sections
+    // touch without crossing)
+    let near = 1e-9 * size;
+    if straddles(&pb, &pa, near) || straddles(&pa, &pb, near) {
+        return true;
+    }
     // a proper crossing of two edges, each other's ends strictly on either side; outlines that
     // only touch or run along each other (stacked equal sections) do not count
     let floor = eps * eps;
@@ -206,6 +213,51 @@ fn outlines_cross_or_turn(a: &[[f64; 3]], b: &[[f64; 3]]) -> bool {
                     return true;
                 }
             }
+        }
+    }
+    false
+}
+
+/// Whether the closed polygon `of` has points strictly inside and strictly outside the closed
+/// polygon `around` (even-odd rule); points within `near` of `around`'s edges count as neither.
+fn straddles(of: &[[f64; 2]], around: &[[f64; 2]], near: f64) -> bool {
+    let (mut inside, mut outside) = (false, false);
+    for &p in of {
+        let mut on_edge = false;
+        let mut crossings = false;
+        for e in around.windows(2) {
+            let [a, b] = e else {
+                continue;
+            };
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            let l2 = dx * dx + dy * dy;
+            let t = if l2 > 0.0 {
+                (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let (cx, cy) = (a[0] + t * dx - p[0], a[1] + t * dy - p[1]);
+            if (cx * cx + cy * cy).sqrt() <= near {
+                on_edge = true;
+                break;
+            }
+            if (a[1] > p[1]) != (b[1] > p[1]) {
+                let x = a[0] + (p[1] - a[1]) / (b[1] - a[1]) * dx;
+                if x > p[0] {
+                    crossings = !crossings;
+                }
+            }
+        }
+        if on_edge {
+            continue;
+        }
+        if crossings {
+            inside = true;
+        } else {
+            outside = true;
+        }
+        if inside && outside {
+            return true;
         }
     }
     false
