@@ -162,6 +162,24 @@ pub fn reframe_link_sketch_placements(sketch: &mut Sketch, author: &crate::Mat, 
     Ok(())
 }
 
+/// A sketch in the root reads every source at its live placement. A sketch that is moved or pasted
+/// there gives up the relationships captured in the part it came from. A link made on one placement
+/// of a part keeps reading that placement, now from the root. `author` takes the sketch's old frame
+/// to the root, and `came_along` tells the links whose source is now in the root too: that source
+/// has left the placement the link names.
+pub fn release_link_sketch_placements(sketch: &mut Sketch, author: &crate::Mat, came_along: impl Fn(&Link) -> bool) {
+    for link in &mut sketch.links {
+        // While a link holds captured frames, its geometry was last read with them.
+        let pins = std::mem::take(&mut link.sketch_placements);
+        if came_along(link) {
+            link.placement = None;
+        } else if let Some(placement) = &mut link.placement {
+            placement.author.clear();
+            placement.seen = pins.first().map(|pin| pin.placement).or(placement.seen).map(|seen| crate::mat_mul(author, &seen));
+        }
+    }
+}
+
 /// `st` is already in the author's current frame. Correct only the source planes read by this
 /// link, from their current relative placement to the one captured with the link. Their solved
 /// curves and points remain live. Each link starts from `st`, so separately picked contexts do
@@ -1563,7 +1581,7 @@ fn first_hits(
 fn joined_wires(curves: Vec<(solidcraft_kernel::api::record::brep::Curve, [f64; 2])>, tol: f64) -> Result<(Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>)> {
     let (mut wires, mut exact): (Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>) = (Vec::new(), Vec::new());
     for (curve, interval) in curves {
-        let pts = crate::kernel::piece_points(&crate::kernel::PathPiece::Spans(crate::kernel::curve_path(&curve, interval)?));
+        let pts = crate::kernel::piece_points(&crate::kernel::PointPiece::Spans(crate::kernel::curve_path(&curve, interval)?));
         if pts.is_empty() {
             continue;
         }
@@ -2912,7 +2930,7 @@ fn merge_family_lines(geom: Vec<LinkGeom>) -> Result<Vec<LinkGeom>> {
     };
     let scale = geom.iter().filter_map(&ends).flat_map(|(a, b)| [a.len(), b.len()]).fold(1., f64::max);
     let tol = scale * f64::EPSILON * 512.;
-    let stations = solidcraft_kernel::endpoint_incidence::EndpointIncidence2::new(
+    let stations = cad_geom::endpoint_incidence::EndpointIncidence2::new(
         geom.iter().enumerate().filter_map(|(index, curve)| ends(curve).map(|(a, b)| (index, [a, b]))),
         tol,
     );
@@ -3473,12 +3491,12 @@ pub(crate) fn refresh_sketch_links_with(
         // plane (#27440). A link that owns no wire is read as before, so a planar include that
         // leaves the plane still becomes 3D.
         let in_space = l.kind == LinkKind::Include && !sk.link_wires(&l.id).is_empty();
-        let resolved = if let LinkSource::Text { style, exprs, .. } = &source {
-            let outlines = sk.saved_text_source_geometry(&source);
+        let resolved = if let LinkSource::Text { font, style, exprs, .. } = &source {
+            let outlines = sk.saved_text_source_geometry_with_missing(&source);
             // A static text's stored source describes its stored curves. Explicit edits generate
             // new curves before recording a new source. Keep the old curve IDs only when this
             // refresh is for the same source and would otherwise substitute a font (#23843).
-            if let Ok((_, Some(note))) = &outlines
+            if let Ok(solidcraft_sketch::SavedTextGeometry { note: Some(note), .. }) = &outlines
                 && source == l.source
                 && style.path.is_none()
                 && exprs.is_empty()
@@ -3488,13 +3506,20 @@ pub(crate) fn refresh_sketch_links_with(
                 warn.push(format!("{}: kept saved outlines: {}", source.describe_with(&|id| doc.feature_label(id)), note.reason()));
                 continue;
             }
-            outlines.map_err(DocError::from).and_then(|(geom, note)| {
-                if geom.is_empty() {
+            outlines.map_err(DocError::from).and_then(|out| {
+                if out.geom.is_empty() {
                     return Err(DocError::Invalid(format!("the {} makes no outline", source.describe_with(&|id| doc.feature_label(id)))));
                 }
-                warn.extend(note.map(|note| format!("{}: {note}", source.describe_with(&|id| doc.feature_label(id)))));
+                warn.extend(out.note.map(|note| format!("{}: {note}", source.describe_with(&|id| doc.feature_label(id)))));
+                if !out.missing.is_empty() {
+                    let active_font = if out.used_builtin { None } else { font.as_deref() };
+                    warn.extend(
+                        solidcraft_sketch::missing_glyph_warning(active_font, &out.missing)
+                            .map(|w| format!("{}: {w}", source.describe_with(&|id| doc.feature_label(id)))),
+                    );
+                }
                 Ok(Resolved {
-                    geom,
+                    geom: out.geom,
                     wires: Vec::new(),
                     exact: Vec::new(),
                     source: source.clone(),

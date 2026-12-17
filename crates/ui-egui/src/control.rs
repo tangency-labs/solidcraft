@@ -343,6 +343,7 @@ pub(crate) fn execute(app: &mut SolveApp, id: &str, params: Value) -> Result<Val
             | "browser.expand_all"
             | "browser.collapse_all"
             | "select.mode"
+            | "select.dimensions_on_click"
     ) && !fit_id.starts_with("settings.");
     // History changes and session swaps can return to the first-body fitting window.
     let history_may_fit = app.session.undo.len() <= 2
@@ -398,7 +399,7 @@ fn step_params(step: &Value) -> Result<Value, String> {
 }
 
 /// Most steps in one `engine.batch` (as in the MCP `batch` tool).
-const MAX_BATCH: usize = 10_000;
+pub(crate) const MAX_BATCH: usize = 10_000;
 
 /// Commands that load a file: through `engine.execute` they go to the app's file loader
 /// (`file_load::control`: off the window thread, with progress and Cancel), which a batch would
@@ -522,13 +523,13 @@ fn batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
 
 /// Whether a batch's runs of `timeline.edit` steps evaluate the design once
 /// (`Session::set_defer_edit_refreshes`); `SOLIDCRAFT_BATCH_DEFER_EDITS=0` turns it off.
-fn defer_edit_runs() -> bool {
+pub(crate) fn defer_edit_runs() -> bool {
     std::env::var("SOLIDCRAFT_BATCH_DEFER_EDITS").map_or(true, |v| v.trim() != "0")
 }
 
 /// Whether step `i` is a `timeline.edit` the next step of which is one too: it leaves the design
 /// for the last edit of its run to evaluate.
-fn defers_to_next_edit(steps: &[Value], i: usize) -> bool {
+pub(crate) fn defers_to_next_edit(steps: &[Value], i: usize) -> bool {
     let edit = |i: usize| steps.get(i).is_some_and(|step| is_command(command(step), "timeline.edit"));
     edit(i) && edit(i + 1)
 }
@@ -3020,9 +3021,25 @@ fn batch_background(
             }
         }
     }
+    let answers = bg.read_answers.clone();
+    ok(batch_on(session, &q, answers.as_deref(), |session, id, params| {
+        execute_background(session, cam, big_operation, sketch_last_views, bg, id, params)
+    }))
+}
+
+/// The steps of a batch run on `session`, each by `run`, as the window runs them: a background
+/// tab's batch, and a dry run's batch on a copy of the window's design. `answers`: those of the
+/// readings computed ahead, whose times the timing rows give. The batch's result.
+pub(crate) fn batch_on(
+    session: &mut solidcraft_engine::Session,
+    q: &params::Batch,
+    answers: Option<&crate::control_job::ReadAnswers>,
+    mut run: impl FnMut(&mut solidcraft_engine::Session, &str, Value) -> Result<Value, String>,
+) -> Value {
+    let steps = &q.commands;
     let rollback = q.rollback;
     if let Some(refusal) = solidcraft_engine::batch_preflight::check(steps, session.param_check, &["view.pick"]) {
-        return ok(refusal.reply(steps.len(), rollback));
+        return refusal.reply(steps.len(), rollback);
     }
     let profile = q.profile;
     let timed = profile || q.timings;
@@ -3033,21 +3050,11 @@ fn batch_background(
     let failing_before = solidcraft_engine::batch_failing::Before::read(session);
     let mut results = Vec::with_capacity(steps.len());
     let coalesce = q.coalesce_parameters;
-    for run in batch_params::plan(steps, coalesce) {
-        let singles = match run {
+    for run_of in batch_params::plan(steps, coalesce) {
+        let singles = match run_of {
             batch_params::BatchRun::Step(i) => vec![i],
             batch_params::BatchRun::Params { steps: indices, changes } => {
-                let (r, took) = timing::time(profile, || {
-                    execute_background(
-                        session,
-                        cam,
-                        big_operation,
-                        sketch_last_views,
-                        bg,
-                        "parameters.change",
-                        batch_params::combined_params(&changes),
-                    )
-                });
+                let (r, took) = timing::time(profile, || run(session, "parameters.change", batch_params::combined_params(&changes)));
                 match r {
                     Ok(v) => {
                         if timed {
@@ -3063,10 +3070,10 @@ fn batch_background(
         for i in singles {
             let Some(step) = steps.get(i) else { continue };
             let (r, took) = timing::time(profile, || match command(step) {
-                Some(id) => step_params(step).and_then(|p| execute_background(session, cam, big_operation, sketch_last_views, bg, id, p)),
+                Some(id) => step_params(step).and_then(|p| run(session, id, p)),
                 None => Err("missing `command`".to_string()),
             });
-            let ahead = bg.read_answers.as_ref().and_then(|answers| answers.took_ahead());
+            let ahead = answers.and_then(crate::control_job::ReadAnswers::took_ahead);
             ahead_ms += ahead.map_or(0.0, |ahead| ahead.ms);
             if timed {
                 rows.push(crate::control_job::step_timing(took, ahead, profile, i, command(step).unwrap_or_default()));
@@ -3077,7 +3084,7 @@ fn batch_background(
                     let restored = checkpoint.is_some_and(|id| session.execute("edit.restore_checkpoint", &json!({"checkpoint": id})).is_ok());
                     let failed = json!({"index": i, "command": command(step), "error": e});
                     let reply = json!({"completed": i, "results": results, "failed": failed, "undone": if restored { i } else { 0 }, "rolled_back": restored});
-                    return ok(with_timings(reply, timed, rows, clock.ms() + ahead_ms));
+                    return with_timings(reply, timed, rows, clock.ms() + ahead_ms);
                 }
             }
         }
@@ -3085,12 +3092,12 @@ fn batch_background(
     if let Some(id) = checkpoint {
         let _ = session.execute("edit.restore_checkpoint", &json!({"checkpoint": id, "forget": true}));
     }
-    ok(with_timings(
+    with_timings(
         failing_before.add_to(session, json!({"completed": results.len(), "results": results, "undone": 0})),
         timed,
         rows,
         clock.ms() + ahead_ms,
-    ))
+    )
 }
 
 fn script_background(
