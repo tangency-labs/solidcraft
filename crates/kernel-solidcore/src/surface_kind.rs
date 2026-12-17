@@ -320,6 +320,11 @@ fn find_torus(eval: &RecordSurfaceEval, u0: f64, u1: f64, v0: f64, v1: f64, tol:
     if across == Some(true) && minor <= major {
         return None;
     }
+    // The ring radius is negative on the lemon, as a STEP file's torus and the exchange schema
+    // give it: the tube's circle through each point is about the ring point across the axis, so
+    // every consumer's ring point `center + out * major` (its nearest point, its normal, a hole's
+    // direction) is that one, never the one on the point's own side.
+    let major = if across == Some(true) { -major } else { major };
     Some(FaceSurface::Torus { center, axis, major, minor })
 }
 
@@ -964,7 +969,13 @@ mod tests {
 
     /// #34092: a barrel turned from an arc of radius 24 whose centre lies 10 past the axis has a
     /// lemon-shaped side, held as a rational surface of revolution: it is the torus of ring radius
-    /// 10 and tube radius 24 about the turning axis, read from the ring across the axis.
+    /// 10 and tube radius 24 about the turning axis, read from the ring across the axis, so its
+    /// ring radius is -10 and it is a well-formed analytic surface. Its nearest points are on the
+    /// lemon: off the middle, 10 above it, the side is at x = √(24² - 10²) - 10 = 11.817 and its
+    /// outward normal is (21.817, 0, 10) / 24, from the ring point (-10, 0) across the axis; a
+    /// point 2 out along it comes back to it, as does the side's own point and its widest point
+    /// (14, 0) in the middle. From the ring point on its own side, (10, 0), they went to the
+    /// torus's outer sheet, 13.8, 14.0 and 20 away.
     #[test]
     fn a_turned_barrels_side_is_a_torus_wider_than_its_ring() {
         use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
@@ -980,11 +991,21 @@ mod tests {
         let region = Region2 { outer: Loop2 { segs }, holes: vec![] };
         let plane = Plane::new(Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0)).unwrap();
         let barrel = crate::revolve(&plane, &[region], Vec2::ZERO, Vec2::new(0.0, 1.0), std::f64::consts::TAU).unwrap().pop().unwrap();
-        let tori: Vec<FaceSurface> =
-            (0..barrel.face_count()).filter_map(|f| face_surface(&barrel, f)).filter(|s| matches!(s, FaceSurface::Torus { .. })).collect();
-        let [FaceSurface::Torus { center, axis, major, minor }] = tori[..] else { panic!("{tori:?}") };
-        assert!((major - 10.0).abs() < 1e-6 && (minor - 24.0).abs() < 1e-6, "{major} {minor}");
+        let tori: Vec<(usize, FaceSurface)> = (0..barrel.face_count())
+            .filter_map(|f| face_surface(&barrel, f).map(|s| (f, s)))
+            .filter(|(_, s)| matches!(s, FaceSurface::Torus { .. }))
+            .collect();
+        let [(face, side @ FaceSurface::Torus { center, axis, major, minor })] = tori[..] else { panic!("{tori:?}") };
+        assert!((major + 10.0).abs() < 1e-6 && (minor - 24.0).abs() < 1e-6, "{major} {minor}");
         assert!(center.dist(Vec3::new(0.0, 0.0, half)) < 1e-6 && axis.vec().dot(Vec3::new(0.0, 0.0, 1.0)).abs() > 1.0 - 1e-9, "{center:?} {axis:?}");
+        assert_eq!(face_surface_kind(&barrel, face), FaceSurfaceKind::Analytic(side));
+        let off_middle = Vec3::new((radius * radius - 100.0).sqrt() + centre, 0.0, half + 10.0);
+        let out = Vec3::new((radius * radius - 100.0).sqrt() / radius, 0.0, 10.0 / radius);
+        let widest = Vec3::new(radius + centre, 0.0, half);
+        for (from, to) in [(off_middle, off_middle), (off_middle + out * 2.0, off_middle), (widest, widest)] {
+            let got = side.nearest(from);
+            assert!(got.is_some_and(|got| got.dist(to) < 1e-5), "nearest {from:?}: {got:?}, want {to:?}");
+        }
     }
 
     /// #24340: a cylinder's faces are one cylinder of its radius and two planes; a face past the

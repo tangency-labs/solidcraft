@@ -40,7 +40,11 @@ pub enum FaceSurface {
         center: Vec3,
         radius: f64,
     },
-    /// Centre of the ring, its axis, the ring (major) and tube (minor) radii.
+    /// Centre of the ring, its axis, the ring (major) and tube (minor) radii. The ring radius is
+    /// negative on the lemon-shaped inner part of a torus whose tube is wider than its ring (a
+    /// turned barrel's side, #34092), as a STEP file gives it: there the tube's circle through a
+    /// point is about the ring point across the axis, `center + out * major` with `out` the unit
+    /// way from the axis to the point, as it is on its own side for a positive one.
     Torus {
         center: Vec3,
         axis: UnitVec3,
@@ -70,7 +74,9 @@ impl FaceSurface {
 impl FaceSurface {
     /// The point of the whole surface (not only of its face) nearest `p`. `None` where every
     /// point of a ring is as near (on a cylinder's or cone's axis, at a sphere's or torus's
-    /// centre), and for a point that is not finite.
+    /// centre), and for a point that is not finite. On a torus, the point of the tube's circle
+    /// about the ring point on the side of the axis its signed ring radius names
+    /// ([`FaceSurface::Torus`]): a lemon's own sheet, never the torus's outer one.
     pub fn nearest(&self, p: Vec3) -> Option<Vec3> {
         if !p.is_finite() {
             return None;
@@ -100,8 +106,9 @@ impl FaceSurface {
 }
 
 impl FaceSurface {
-    /// Whether every number of the surface is finite and in range: a radius more than 0, a cone's
-    /// half-angle more than 0 and less than a right angle.
+    /// Whether every number of the surface is finite and in range: a radius more than 0 (a torus's
+    /// ring radius may be negative, down to more than minus its tube's), a cone's half-angle more
+    /// than 0 and less than a right angle.
     #[must_use]
     pub fn well_formed(&self) -> bool {
         let finite = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
@@ -113,7 +120,10 @@ impl FaceSurface {
                 finite(apex) && finite(axis.vec()) && positive(half_angle) && half_angle < std::f64::consts::FRAC_PI_2
             }
             FaceSurface::Sphere { center, radius } => finite(center) && positive(radius),
-            FaceSurface::Torus { center, axis, major, minor } => finite(center) && finite(axis.vec()) && positive(major) && positive(minor),
+            // A negative ring radius is a lemon: only where the tube is wider than the ring.
+            FaceSurface::Torus { center, axis, major, minor } => {
+                finite(center) && finite(axis.vec()) && positive(minor) && (positive(major) || (positive(-major) && -major < minor))
+            }
         }
     }
 }

@@ -48,7 +48,8 @@ pub fn tube_centres(
 /// square to `way`: at `major + minor`, `major - minor`, `minor - major` and `-(major + minor)`.
 /// The farthest of them on a face of the torus is where that face reaches farthest along `way`,
 /// unless its edges reach farther; a tube wider than its ring (a turned barrel's side) reaches it
-/// at `minor - major`.
+/// at `minor - major`. A negative `major` (a lemon's, its tube circles about the ring point across
+/// the axis) gives the same four points.
 ///
 /// # Errors
 /// [`NoTubeCircle::Leans`] for a `way` not square to the axis; [`NoTubeCircle::NoDirection`] for an

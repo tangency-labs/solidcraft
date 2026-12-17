@@ -3667,6 +3667,30 @@ fn hole_direction_accepts_numeric_vectors_and_the_default() {
     }
 }
 
+/// #34092: a barrel turned from an arc of radius 50 through (20, 0) and (17.69696, ±15), its
+/// centre 30 past the axis: its side is the lemon of a torus of ring radius 30 and tube radius 50.
+/// A hole placed off the barrel's middle, at (18, 0, 14) (48² + 14² = 50²), drills square into
+/// the side, against its outward normal (48, 0, 14) / 50 = (0.96, 0, 0.28) from the ring point
+/// (-30, 0, 0) across the axis. From the ring point on its own side, (30, 0, 0), the normal was
+/// (-12, 0, 14) / 18.4 turned to the facet's side, (0.65, 0, -0.76): 66° off. Its widest point,
+/// (20, 0, 0), drills along -X either way.
+#[test]
+fn a_hole_off_a_barrels_middle_drills_square_into_its_side() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Profile"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, -15], [17.69696, -15]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [17.69696, -15], "through": [20, 0], "end": [17.69696, 15]}));
+    run(&mut s, "sketch.line", json!({"points": [[17.69696, 15], [0, 15], [0, -15]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Profile", "axis": "Z", "angle": "360 deg", "operation": "new", "body_name": "Barrel"}));
+    let st = s.model.state();
+    for (at, want) in [([18.0, 0.0, 14.0], [-0.96, 0.0, -0.28]), ([18.0, 0.0, -14.0], [-0.96, 0.0, 0.28]), ([20.0, 0.0, 0.0], [-1.0, 0.0, 0.0])] {
+        let got = solidcraft_doc::hole_direction_at(&st, cad_values::Vec3::new(at[0], at[1], at[2]), &[]).unwrap();
+        let off = (got.x - want[0]).abs().max((got.y - want[1]).abs()).max((got.z - want[2]).abs());
+        assert!(off < 1e-4, "at {at:?}: drills {got:?}, want {want:?}");
+    }
+}
+
 /// Sketch-point holes ignore `direction` unless they use the Single hole mode.
 #[test]
 fn hole_direction_is_checked_for_single_sketch_holes() {
