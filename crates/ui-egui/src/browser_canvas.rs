@@ -2758,7 +2758,8 @@ mod tests {
         png.extend(200u32.to_be_bytes());
         png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
         let data = crate::scenario::image_file(&png);
-        ObjectId::from_json(&h.app.run("canvas.insert", json!({"path": data, "plane": {"face": [50, 15, 25]}, "width": 30})).unwrap()["canvas"]).unwrap()
+        ObjectId::from_json(&h.app.run("canvas.insert", json!({"path": data, "plane": {"face": [50, 15, 25]}, "width": 30})).unwrap()["canvas"])
+            .unwrap()
     }
 
     /// Opens Edit Canvas on `id` and returns the view, the canvas plane and a press point on the
