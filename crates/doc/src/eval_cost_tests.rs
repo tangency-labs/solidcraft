@@ -53,6 +53,8 @@ pub(crate) struct Counts {
     pub edge_lookups: usize,
     pub measures: usize,
     pub body_searches: usize,
+    /// Bodies walked to tell what a feature changed of them ([`crate::eval::placement_reuse`]'s proof).
+    pub placement_body_walks: usize,
     pub feature_searches: usize,
     pub cut: usize,
     pub cylinder_search: usize,
@@ -130,6 +132,7 @@ thread_local! {
             edge_lookups: 0,
             measures: 0,
             body_searches: 0,
+            placement_body_walks: 0,
             feature_searches: 0,
             cut: 0,
             cylinder_search: 0,
@@ -353,6 +356,7 @@ pub(crate) fn add(delta: Counts) {
         edge_lookups,
         measures,
         body_searches,
+        placement_body_walks,
         feature_searches,
         cut,
         cylinder_search,
@@ -406,6 +410,7 @@ pub(crate) fn add(delta: Counts) {
         c.edge_lookups += edge_lookups;
         c.measures += measures;
         c.body_searches += body_searches;
+        c.placement_body_walks += placement_body_walks;
         c.feature_searches += feature_searches;
         c.cut += cut;
         c.cylinder_search += cylinder_search;
@@ -6488,20 +6493,40 @@ fn multi_target_join_and_separate_touching_preserve_exact_results() {
     assert!((volume(&model, "B") - expected_bc).abs() < 1e-6, "{} vs {expected_bc}", volume(&model, "B"));
 }
 
-/// A single multi-tool join that warms a target's contact-mesh cache, bridges two targets while a
-/// third stays live, and then joins a later tool touching only the new bridge geometry must
-/// invalidate the remade target's cache so the later tool joins the remade target rather than
-/// missing it and falling back to the first live target.
 #[test]
-fn multi_target_join_invalidates_target_mesh_cache_after_bridge() {
+fn multi_target_join_keeps_a_target_when_contact_is_undecided() {
+    let size = Vec3::new(2.0, 3.0, 6.0);
+    let target = kernel::box_solid(Vec3::ZERO, size).unwrap();
+    let distant = kernel::box_solid(Vec3::new(20.0, 0.0, 0.0), Vec3::new(20.0, 0.0, 0.0) + size).unwrap();
+    // The box diagonal is 7 mm. The gap equals the 0.0014 mm contact reach to rounding.
+    let corner = Vec3::new(2.0014, 0.0, 0.0);
+    let tool = kernel::box_solid(corner, corner + size).unwrap();
+    let contact = target.meets(&tool).unwrap_err();
+    assert!(contact.to_string().contains("is undecided"), "{contact}");
+
+    let mut state = ModelState::default();
+    state.bodies.push(ModelBody::new("Distant".into(), distant, 1));
+    state.bodies.push(ModelBody::new("Target".into(), target, 2));
+    let joined = super::join(&mut state, vec![crate::lineage::Traced::unnamed(tool)], &[0, 1]).unwrap();
+    assert_eq!(joined.names, ["Target"]);
+    let body = &state.body("Target").unwrap().body;
+    assert_eq!((body.lumps().unwrap().len(), body.face_count(), body.edge_count()), (2, 12, 24));
+    assert!((kernel::measure(body).unwrap().volume - 72.0).abs() < 1e-9);
+    assert_eq!(state.body("Distant").unwrap().body.face_count(), 6);
+}
+
+/// A tool that touches only a newly joined bridge must meet the remade target. This checks
+/// that the join discards the old target's bounds when the bridge joins two live targets.
+#[test]
+fn multi_target_join_uses_the_remade_target_after_a_bridge() {
     let mut doc = Document::new("multi-tool bridge cache invalidation");
     // Put C first in `live` so a stale cache on A would cause tool 3 to miss A and fall back to C.
     block(&mut doc, "C", Vec3::new(100.0, 0.0, 0.0), [10.0, 10.0, 10.0]);
     block(&mut doc, "A", Vec3::new(0.0, 0.0, 0.0), [10.0, 10.0, 10.0]);
     block(&mut doc, "B", Vec3::new(20.0, 0.0, 0.0), [10.0, 10.0, 10.0]);
     // One multi-tool extrude (3 profiles in order):
-    // 1. (1..5, 1..5): touches A only -> warms `target_meshes["A"]`
-    // 2. (8..22, 1..5): bridges A and B while C stays live -> remakes A, invalidating its cache
+    // 1. (1..5, 1..5): touches A only, so the join checks A and caches its bounds.
+    // 2. (8..22, 1..5): bridges A and B while C stays live, so the join remakes A.
     // 3. (13..17, 5..9): lies strictly in the gap x=13..17 between original A (x<=10) and B
     //    (x>=20), touching only the bridge from tool 2 along y=5.
     join_rects(&mut doc, &[(1.0, 1.0, 4.0, 4.0), (8.0, 1.0, 14.0, 4.0), (13.0, 5.0, 4.0, 4.0)], 10.0);
@@ -15101,6 +15126,7 @@ fn cached_feature_replay_clones_carried_bodies_once() {
         tab_slot: None,
         living_hinge: None,
         mating: None,
+        plane_trim_pieces: None,
         pattern_left_out: None,
         moved: None,
         pattern_body_layout: None,
@@ -17010,7 +17036,9 @@ fn tapped_wall_extent_ignores_reference_triangles() {
 /// searching the timeline for every body of every state.
 mod placement_component_table {
     use super::*;
-    use crate::eval::placement_reuse::{body_component, placement_local_feature};
+    use crate::eval::placement_reuse::{
+        Diffs, Owners, body_component, face_names_owned_by, modified_or_created_bodies_owned_by, placement_local_feature, placement_local_feature_in,
+    };
 
     /// The features' component table the evaluation passes to the proof.
     fn table(doc: &Document) -> std::collections::HashMap<u64, u64> {
@@ -17086,6 +17114,359 @@ mod placement_component_table {
         assert_eq!(found, expected);
     }
 
+    /// A box that makes a new body of its own at `x` along the row of part `comp`.
+    fn lone_block(doc: &mut Document, comp: u64, x: f64) -> u64 {
+        let kind = FeatureKind::Box {
+            corner: point_expr(Vec3::new(x, 100.0 * comp as f64, 0.0)),
+            length: "10".into(),
+            width: "10".into(),
+            height: "4".into(),
+            operation: Operation::NewBody,
+            centred: false,
+            turn: None,
+        };
+        let id = doc.add_feature(kind, None).unwrap();
+        doc.feature_mut(id).unwrap().component = comp;
+        id
+    }
+
+    /// A hole of `diameter` on the top face of the block at `(x, y)` of part `comp`'s row, that
+    /// face's stored name taken from `st`; `None` when `st` names no face there.
+    fn face_hole(doc: &mut Document, st: &ModelState, comp: u64, x: f64, y: f64) -> Option<u64> {
+        let top = Vec3::new(x, y, 4.0);
+        let name = crate::naming::face_names_at(st, &[top]).pop().filter(|n| !n.is_empty())?;
+        let id = doc.add_feature(hole(top, -Vec3::Z, 2.0), None).ok()?;
+        let f = doc.feature_mut(id).unwrap();
+        f.face_names = vec![name];
+        f.component = comp;
+        Some(id)
+    }
+
+    /// #33257: a command at the end of a design keeps every feature before it, so the proof that
+    /// the design is placement-only must not look over every body again for the features before
+    /// it: each hole on a named face looked for the body with that face among all of them, and
+    /// each Fillet, Shell or Pattern compared the bodies before and after it, features x bodies, a
+    /// second of every `sketch.create` in a design of 700 bodies.
+    #[test]
+    fn a_feature_added_at_the_end_does_not_send_the_proof_over_every_body_again() {
+        for n in [8usize, 24] {
+            let mut doc = Document::new("blocks");
+            for k in 0..n {
+                block(&mut doc, &format!("B{k}"), Vec3::new(20.0 * k as f64, 0.0, 0.0), [10.0, 10.0, 4.0]);
+            }
+            let mut model = Model::new();
+            model.evaluate(&doc);
+            let state = model.state();
+            for k in 0..n {
+                let id = face_hole(&mut doc, &state, 0, 20.0 * k as f64 + 5.0, 5.0).expect("the top face has a name");
+                doc.feature_mut(id).unwrap().participants = vec![format!("B{k}")];
+            }
+            let first = counted(|| model.evaluate(&doc));
+            assert!(model.results.iter().all(|r| r.error.is_none()), "{n} blocks: {:?}", model.results.iter().find(|r| r.error.is_some()));
+            assert!(model.placement_local, "{n} blocks");
+            // Each hole looks the body of its face's name up among the n.
+            assert_eq!(first.placement_body_walks, n * n, "{n} blocks");
+            lone_block(&mut doc, 0, -20.0);
+            let work = counted(|| model.evaluate(&doc));
+            assert_eq!(model.last_recomputed, 1, "{n} blocks");
+            assert!(model.placement_local, "{n} blocks");
+            assert_eq!(work.placement_body_walks, 0, "{n} blocks: the holes before the new block are as they were");
+            // And again with nothing new at all.
+            let work = counted(|| model.evaluate(&doc));
+            assert!(model.placement_local, "{n} blocks");
+            assert_eq!(work.placement_body_walks, 0, "{n} blocks, evaluated again");
+        }
+    }
+
+    /// [`Owners`]'s `owned` as it was before the kept lookups (e6ac67a307d): the body's own part
+    /// and the part its feature or record puts it in.
+    fn old_owned(doc: &Document, comps: &std::collections::HashMap<u64, u64>, b: &ModelBody, own: u64) -> bool {
+        b.component == own && body_component(doc, comps, b) == own
+    }
+
+    /// `modified_or_created_bodies_owned_by` as it was before the kept diffs (e6ac67a307d): both
+    /// states' bodies indexed by name and compared, every time. The reference the new one is held to.
+    fn old_modified_or_created(
+        doc: &Document,
+        comps: &std::collections::HashMap<u64, u64>,
+        before: &ModelState,
+        after: &ModelState,
+        own: u64,
+        require_any: bool,
+    ) -> bool {
+        let own_body = |b: &ModelBody| old_owned(doc, comps, b, own);
+        let before_by_name: std::collections::HashMap<&str, &ModelBody> = before.bodies.iter().map(|b| (b.name.as_str(), b)).collect();
+        let after_by_name: std::collections::HashMap<&str, &ModelBody> = after.bodies.iter().map(|b| (b.name.as_str(), b)).collect();
+        if before_by_name.len() != before.bodies.len() || after_by_name.len() != after.bodies.len() {
+            return false;
+        }
+        let mut any = false;
+        for old in &before.bodies {
+            match after_by_name.get(old.name.as_str()) {
+                Some(now) if now.body.same(&old.body) => {}
+                Some(now) => {
+                    any = true;
+                    if !own_body(old) || !own_body(now) {
+                        return false;
+                    }
+                }
+                None => {
+                    any = true;
+                    if !own_body(old) {
+                        return false;
+                    }
+                }
+            }
+        }
+        for now in &after.bodies {
+            if !before_by_name.contains_key(now.name.as_str()) {
+                any = true;
+                if !own_body(now) {
+                    return false;
+                }
+            }
+        }
+        !require_any || any
+    }
+
+    /// `face_names_owned_by` as it was before the kept lookups (e6ac67a307d).
+    fn old_face_names(doc: &Document, comps: &std::collections::HashMap<u64, u64>, st: &ModelState, f: &Feature, own: u64) -> bool {
+        f.face_names.iter().filter(|n| !n.is_empty()).all(|n| crate::name_lookup::face_body(st, n).is_some_and(|b| old_owned(doc, comps, b, own)))
+    }
+
+    /// A feature of `kind` on the block `k` of part `p`'s row, in that part; `None` when `kind` does
+    /// not read as a feature.
+    fn extra_feature(doc: &mut Document, kind: usize, p: u64, k: usize, holes: &[u64]) -> Option<u64> {
+        let (x, y) = (20.0 * k as f64, 100.0 * p as f64);
+        let json = |v: serde_json::Value| serde_json::from_value::<FeatureKind>(v).ok();
+        let kind = match kind {
+            // A round, a chamfer and a shell of no named body: the bodies they changed are the proof's.
+            0 => Some(FeatureKind::Fillet {
+                faces: Vec::new(),
+                edges: vec![Position(Vec3::new(x + 10.0, y + 5.0, 4.0))],
+                radius: "1".into(),
+                body: None,
+                style: Default::default(),
+                fit: Default::default(),
+                corner: Default::default(),
+                setbacks: Vec::new(),
+                turn: Default::default(),
+                tangent_chain: false,
+                edge_radii: Vec::new(),
+                overflow: crate::FilletOverflow::RollPast,
+            }),
+            1 => json(serde_json::json!({"type": "chamfer", "edges": [[x + 10.0, y + 5.0, 4.0]], "distance": "0.5"})),
+            2 => json(serde_json::json!({"type": "shell", "faces": [[x + 5.0, y + 5.0, 4.0]], "thickness": "1"})),
+            3 => {
+                let hole = *holes.last()?;
+                json(serde_json::json!({"type": "pattern", "features": [hole], "bodies": [],
+                    "pattern": {"type": "circular", "angle": "360 deg", "axis": [0.0, 0.0, 1.0], "count": "3", "origin": [0.0, -40.0, 0.0]}}))
+            }
+            _ => {
+                let hole = *holes.last()?;
+                let plane = PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "YZ".into() }), distance: "3 mm".into() };
+                Some(FeatureKind::Mirror { features: vec![FeatureId(hole)], plane, bodies: Vec::new(), combine: false, placements: Vec::new() })
+            }
+        }?;
+        let id = doc.add_feature(kind, None).ok()?;
+        doc.feature_mut(id)?.component = p;
+        Some(id)
+    }
+
+    /// The proof of each feature over `model`'s results, three ways, held to the same answers: what
+    /// the evaluation kept, nothing kept, and the helpers the kept lookups replaced as they were
+    /// before them. `None` when a feature failed (nothing is proved of those). The kept way looks
+    /// over no body when the evaluation found every feature local.
+    fn check_proof(doc: &Document, model: &Model, label: &str) -> Option<bool> {
+        if model.results.iter().any(|r| r.error.is_some() || r.skipped || r.stale || r.unkept) {
+            return None;
+        }
+        let components = table(doc);
+        let owners = Owners::new(&components, model.placement_diffs.clone());
+        let mut prev = model.empty.clone();
+        let mut kept = Vec::new();
+        let walks = counted(|| {
+            for (f, r) in doc.features.iter().zip(&model.results) {
+                owners.at(&prev, &r.state);
+                kept.push(placement_local_feature_in(doc, f, &prev, &r.state, &owners));
+                prev = r.state.clone();
+            }
+        })
+        .placement_body_walks;
+        let mut prev = &*model.empty;
+        let mut worked_out = Vec::new();
+        for (f, r) in doc.features.iter().zip(&model.results) {
+            worked_out.push(placement_local_feature(doc, f, prev, &r.state, &components));
+            prev = &r.state;
+        }
+        assert_eq!(kept, worked_out, "{label}");
+        // The two helpers, held to their old selves: with the kept lookups and without.
+        let plain = Owners::plain(&components);
+        let mut prev = model.empty.clone();
+        for (f, r) in doc.features.iter().zip(&model.results) {
+            let own = f.component;
+            for owners in [&owners, &plain] {
+                owners.at(&prev, &r.state);
+                for require_any in [false, true] {
+                    assert_eq!(
+                        modified_or_created_bodies_owned_by(doc, owners, &prev, &r.state, own, require_any),
+                        old_modified_or_created(doc, &components, &prev, &r.state, own, require_any),
+                        "{label}: feature {} bodies, require_any {require_any}",
+                        f.id
+                    );
+                }
+                assert_eq!(
+                    face_names_owned_by(doc, owners, &prev, f, own),
+                    old_face_names(doc, &components, &prev, f, own),
+                    "{label}: feature {} face names",
+                    f.id
+                );
+            }
+            prev = r.state.clone();
+        }
+        let all = kept.iter().all(|&ok| ok);
+        if model.placement_local {
+            assert!(all, "{label}: the evaluation found every feature local");
+            assert_eq!(walks, 0, "{label}: nothing is looked over again");
+        }
+        Some(all)
+    }
+
+    /// The proof kept from one evaluation to the next is the proof worked out afresh, after any
+    /// run of edits: blocks, cuts, holes on a named face, rounds, chamfers, shells, patterns and
+    /// mirrors added; the last or a middle feature deleted; two swapped; one renamed, suppressed,
+    /// changed or moved to another part; a body moved to another part; and an edit undone, its
+    /// states coming back from the cache.
+    #[test]
+    fn the_proof_kept_across_edits_is_the_proof_worked_out_again() {
+        let mut x: u64 = 0x5eed_3325_7aaa_0001;
+        let mut next = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n as u64) as usize
+        };
+        let (mut local, mut not_local, mut compared, mut disagree, mut refused) = (0, 0, 0, 0, 0);
+        let mut added = [0usize; 5];
+        for run in 0..10 {
+            let mut doc = Document::new("edits");
+            let a = doc.add_component(Some("A"), 0).unwrap();
+            let b = doc.add_component(Some("B"), 0).unwrap();
+            let parts = [0, a, b];
+            for &p in &parts {
+                blocks_with_cuts(&mut doc, p, 3, 2);
+            }
+            let mut model = Model::new();
+            model.evaluate(&doc);
+            let mut holes: Vec<u64> = Vec::new();
+            let mut history: Vec<Document> = Vec::new();
+            for step in 0..40 {
+                history.push(doc.clone());
+                let edit = next(21);
+                let mut made = None;
+                match edit {
+                    0 | 1 => {
+                        lone_block(&mut doc, parts[next(3)], 400.0 + 20.0 * step as f64);
+                    }
+                    2 => {
+                        let p = parts[next(3)];
+                        let kind = FeatureKind::Box {
+                            corner: point_expr(Vec3::new(20.0 * next(3) as f64 + 4.0, 100.0 * p as f64 + 4.0, -1.0)),
+                            length: "2".into(),
+                            width: "2".into(),
+                            height: "6".into(),
+                            operation: Operation::Cut,
+                            centred: false,
+                            turn: None,
+                        };
+                        let id = doc.add_feature(kind, None).unwrap();
+                        doc.feature_mut(id).unwrap().component = p;
+                    }
+                    3 | 4 => {
+                        let p = parts[next(3)];
+                        let st = model.state();
+                        holes.extend(face_hole(&mut doc, &st, p, 20.0 * next(3) as f64 + 8.0, 100.0 * p as f64 + 8.0));
+                    }
+                    5 if doc.features.len() > 4 => {
+                        doc.features.pop();
+                    }
+                    6 => {
+                        let i = next(doc.features.len());
+                        if let FeatureKind::Box { height, .. } = &mut doc.features[i].kind {
+                            *height = format!("{}", 3 + next(4)).into();
+                        }
+                    }
+                    7 => {
+                        let i = next(doc.features.len());
+                        doc.features[i].component = parts[next(3)];
+                    }
+                    8 => {
+                        let state = model.state();
+                        if let Some(body) = state.bodies.get(next(state.bodies.len().max(1))).map(|b| b.name.clone()) {
+                            doc.body_components.insert(body, parts[next(3)]);
+                        }
+                    }
+                    9..=13 => {
+                        let kind = edit - 9;
+                        holes.retain(|id| doc.feature(*id).is_some());
+                        if extra_feature(&mut doc, kind, parts[next(3)], next(3), &holes).is_some() {
+                            made = Some(kind);
+                        }
+                    }
+                    14 if doc.features.len() > 6 => {
+                        // A middle feature deleted.
+                        let id = doc.features[doc.features.len() / 2].id;
+                        let _ = doc.delete_feature(id);
+                    }
+                    15 if doc.features.len() > 6 => {
+                        let i = next(doc.features.len() - 1);
+                        doc.features.swap(i, i + 1);
+                    }
+                    16 => {
+                        let i = next(doc.features.len());
+                        doc.features[i].name = format!("Renamed {step}");
+                    }
+                    17 | 18 => {
+                        let i = next(doc.features.len());
+                        doc.features[i].suppressed = !doc.features[i].suppressed;
+                    }
+                    _ => {
+                        // An edit undone: the states before it come back from the cache.
+                        if history.len() > 1 {
+                            history.pop();
+                            doc = history.pop().unwrap();
+                        }
+                    }
+                }
+                model.evaluate(&doc);
+                let label = format!("run {run} step {step} edit {edit}");
+                let Some(all) = check_proof(&doc, &model, &label) else {
+                    // A feature failed (a round with nothing to round, a shell of nothing): the edit is
+                    // taken back, and the next one starts from a design that evaluates.
+                    doc = history.pop().unwrap();
+                    model.evaluate(&doc);
+                    refused += 1;
+                    continue;
+                };
+                if let Some(kind) = made {
+                    added[kind] += 1;
+                }
+                if model.placement_local != all {
+                    disagree += 1;
+                    eprintln!("DISAGREE {label}: the evaluation says {}, the results say {all}", model.placement_local);
+                }
+                compared += 1;
+                if all {
+                    local += 1;
+                } else {
+                    not_local += 1;
+                }
+            }
+        }
+        eprintln!("compared {compared}, local {local}, not {not_local}, disagree {disagree}, refused {refused}, added {added:?}");
+        assert!(compared > 150 && local > 20 && not_local > 20, "{compared} compared, {local} local, {not_local} not: the edits cover both answers");
+    }
+
     #[test]
     fn the_table_finds_the_owner_the_timeline_search_finds() {
         let mut doc = Document::new("owners");
@@ -17132,6 +17513,71 @@ mod placement_component_table {
         }
         let twin_made = ModelBody::new("Other".into(), solid, first.id);
         assert_eq!(body_component(&doc, &components, &twin_made), first.component, "the first feature of an id");
+    }
+
+    /// #33257: what the proof costs for a design of many bodies, by kind of feature.
+    #[test]
+    #[ignore = "bench: prints the proof's time by kind of feature"]
+    fn bench_33257_placement_proof_time() {
+        let n = 350;
+        let mut doc = Document::new("blocks and holes");
+        for k in 0..n {
+            block(&mut doc, &format!("B{k}"), Vec3::new(40.0 * (k % 30) as f64, 40.0 * (k / 30) as f64, 0.0), [20.0, 20.0, 6.0]);
+        }
+        let mut holes = Vec::new();
+        for k in 0..n {
+            let x = 40.0 * (k % 30) as f64 + 10.0;
+            let y = 40.0 * (k / 30) as f64 + 10.0;
+            let id = doc.add_feature(hole(Vec3::new(x, y, 6.0), -Vec3::Z, 4.0), None).unwrap();
+            doc.feature_mut(id).unwrap().participants = vec![format!("B{k}")];
+            holes.push(id);
+        }
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()).map(|r| &r.error));
+        assert!(model.placement_local);
+        let time = |label: &str, doc: &Document| {
+            let components = table(doc);
+            let empty = ModelState::default();
+            let t = std::time::Instant::now();
+            let mut prev = &empty;
+            let mut ok = 0;
+            for (f, r) in doc.features.iter().zip(&model.results) {
+                ok += usize::from(placement_local_feature(doc, f, prev, &r.state, &components));
+                prev = &r.state;
+            }
+            let plain = t.elapsed().as_secs_f64() * 1e3;
+            // The pass the evaluation makes: first with nothing kept, then with what that kept.
+            let mut kept = Diffs::default();
+            let mut passes = Vec::new();
+            for _ in 0..2 {
+                let t = std::time::Instant::now();
+                let owners = Owners::new(&components, kept);
+                let mut prev = model.empty.clone();
+                for (f, r) in doc.features.iter().zip(&model.results) {
+                    owners.at(&prev, &r.state);
+                    placement_local_feature_in(doc, f, &prev, &r.state, &owners);
+                    prev = r.state.clone();
+                }
+                kept = owners.finish();
+                passes.push(t.elapsed().as_secs_f64() * 1e3);
+            }
+            println!(
+                "{label}: {} features ({ok} local): {plain:.1} ms from nothing, {:.1} ms the first evaluation, {:.1} ms the next with it kept",
+                doc.features.len(),
+                passes[0],
+                passes[1]
+            );
+        };
+        time("blocks + holes naming their body", &doc);
+        let mut named = doc.clone();
+        let state = model.state();
+        for (k, id) in holes.iter().enumerate() {
+            let body = state.body(&format!("B{k}")).unwrap();
+            let face = crate::naming::face_names(body)[0].clone();
+            named.feature_mut(*id).unwrap().face_names = vec![face];
+        }
+        time("same, each hole with the name of a face of its body", &named);
     }
 
     /// The timeline searches of the proof, for the table and before it, on designs of n blocks
