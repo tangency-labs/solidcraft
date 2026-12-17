@@ -13027,24 +13027,33 @@ fn hems_at_a_corner_whose_metal_cant_meet_keep_their_square_ends() {
 /// A hem beside an edge flange at a corner, made before the flange or after it: corners close
 /// only between two hems, so the two keep their ends as they are, and the order they are made in
 /// doesn't change the part. Both orders build one valid shell, with no panel's metal in another's,
-/// and hold the same volume.
+/// and hold the same volume. A flange flipped toward the material, whose sharp lies on the hem's
+/// edge's line, gives the same volume in either order too: only a contour flange's own bends stop
+/// a hem short (#29606).
 #[test]
 fn a_hem_beside_an_edge_flange_builds_alike_in_either_order() {
-    let flange = ("sheet.flange", json!({"edges": [[200, 0, 0.7]], "height": 20}));
-    let hem = ("sheet.hem", json!({"edges": [[0, 150, 0.7]], "length": 12}));
-    let mut volumes = Vec::new();
-    for (name, steps) in [("flange, then hem", [&flange, &hem]), ("hem, then flange", [&hem, &flange])] {
-        let mut s = Session::default();
-        hem_panel(&mut s);
-        for (id, p) in steps {
-            run(&mut s, id, p.clone());
+    for flip in [false, true] {
+        let flange = ("sheet.flange", json!({"edges": [[200, 0, 0.7]], "height": 20, "flip": flip}));
+        let hem = ("sheet.hem", json!({"edges": [[0, 150, 0.7]], "length": 12}));
+        let mut volumes = Vec::new();
+        for (name, steps) in [("flange, then hem", [&flange, &hem]), ("hem, then flange", [&hem, &flange])] {
+            let mut s = Session::default();
+            hem_panel(&mut s);
+            for (id, p) in steps {
+                run(&mut s, id, p.clone());
+            }
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{name}, flip {flip}: {:?}", s.model.results);
+            assert!(one_valid_shell(&s), "{name}, flip {flip}: one valid shell");
+            // With a flange flipped toward the material, the base, the flange and the hem share
+            // metal at the corner as the sheet holds them, in either order (the hem is not
+            // shortened, as before #29606): only that the order doesn't matter is checked here.
+            if !flip {
+                assert_eq!(panel_overlaps(&s, &HEM_PANEL_CORNERS, 15.0, 0.25), Vec::<String>::new(), "{name}");
+            }
+            volumes.push(volume(&mut s));
         }
-        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{name}: {:?}", s.model.results);
-        assert!(one_valid_shell(&s), "{name}: one valid shell");
-        assert_eq!(panel_overlaps(&s, &HEM_PANEL_CORNERS, 15.0, 0.25), Vec::<String>::new(), "{name}");
-        volumes.push(volume(&mut s));
+        assert!(rel(volumes[0], volumes[1]) < 1e-9, "flip {flip}: {volumes:?}");
     }
-    assert!(rel(volumes[0], volumes[1]) < 1e-9, "{volumes:?}");
 }
 
 /// solidcore#3455, as reported: on the default rule (T 2.5, R = T, K 0.44, hem gap 0.01, so each
@@ -14449,6 +14458,106 @@ fn a_ninety_degree_flange_beside_a_shallow_one_is_not_run_out_into_a_wedge() {
     }
 }
 
+/// #29606's model (T-5707): a contour flange makes a U of walls 400 high joined by R30 bends, on a
+/// rule of T 1.5 and R = T, with a hem (length 15, flipped) on `edges`.
+fn contour_u_with_hems(edges: &Value) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": "1.5 mm", "bend_radius": "1.5 mm", "active": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "U"}));
+    run(&mut s, "sketch.line", json!({"points": [[-400, 0], [-400, -350], [400, -350], [400, 0]], "ids": ["l1", "l2", "l3"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "U", "curves": ["l1", "l2", "l3"], "distance": 400, "radius": 30}));
+    run(&mut s, "sheet.hem", json!({"edges": edges, "length": 15, "flip": true}));
+    s
+}
+
+/// Where each hem of [`contour_u_with_hems`] ends beside the bend the left and back walls share, in
+/// the body's coordinates: the left wall's hem runs along y, the back wall's along x.
+fn contour_u_hem_ends(s: &Session) -> Vec<(&'static str, f64)> {
+    let sh = &s.model.state().surface_sheets[0];
+    let places = sh.folded_places().expect("the sheet folds");
+    // The contour flange's three walls come first.
+    let hems = sh.sheet.panels.iter().enumerate().skip(3);
+    hems.map(|(i, p)| {
+        let place = places.get(i).copied().flatten().unwrap_or_else(|| panic!("hem panel {i} is placed"));
+        let w: Vec<_> = p.region.outer.segs.iter().map(|g| g.start()).map(|v| place.point([v.x, v.y, 0.0].into())).collect();
+        let min = |f: fn(&cad_values::Vec3) -> f64| w.iter().map(f).fold(f64::INFINITY, f64::min);
+        let max = |f: fn(&cad_values::Vec3) -> f64| w.iter().map(f).fold(f64::NEG_INFINITY, f64::max);
+        if max(|v| v.x) - min(|v| v.x) < 20.0 { ("left", min(|v| v.y)) } else { ("back", min(|v| v.x)) }
+    })
+    .collect()
+}
+
+/// Asserts that the hems end where `want` says, in order.
+#[track_caller]
+fn assert_hem_ends(s: &Session, want: &[(&str, f64)], what: &str) {
+    let got = contour_u_hem_ends(s);
+    let same = got.len() == want.len() && got.iter().zip(want).all(|(g, w)| g.0 == w.0 && (g.1 - w.1).abs() < 1e-6);
+    assert!(same, "{what}: the hems end at {got:?}, not {want:?}");
+}
+
+/// #29606, as reported: a hem on the walls' top edges beside one bend, on both edges at once or on
+/// one alone, built straight on to the bend's sharp, 30 mm (R·tan 45°, the sheet's surface lying
+/// on the bend's inside) past where the bend starts, hanging off the part beside the bend, with no
+/// error or warning. The wall's edge as the sheet holds it runs to the sharp. Each hem ends at the
+/// bend's tangent line (y = -320 on the left wall, x = -370 on the back wall), one hem panel per
+/// edge, and the feature warns that it stops there.
+#[test]
+fn a_hem_beside_a_contour_flanges_bend_stops_where_the_bend_starts() {
+    let (left, back) = (json!([-398.5, -159.25, 400]), json!([0, -348.5, 400]));
+    let cases = [
+        ("both edges", json!([left, back]), vec![("left", -320.0), ("back", -370.0)]),
+        ("left edge", json!([left]), vec![("left", -320.0)]),
+        ("back edge", json!([back]), vec![("back", -370.0)]),
+    ];
+    for (name, edges, want) in cases {
+        let s = contour_u_with_hems(&edges);
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{name}: {:?}", s.model.results);
+        assert_hem_ends(&s, &want, name);
+        // And it says so: the hem stops short of its edge's end.
+        let warning = s.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default();
+        assert!(warning.contains(solidcraft_doc::HEM_STOPS_AT_BEND), "{name}: {warning:?}");
+    }
+}
+
+/// Opens `fixture`, [`contour_u_with_hems`] on both edges as a build from before #29606 saved it
+/// with its model, in a window: the hems run on to the bends' sharps, 30 mm past a bend at three
+/// ends (the left wall's at one, the back wall's at both).
+/// A window shows the saved bodies at once and evaluates again only the features whose
+/// fingerprints changed (a script's open evaluates them all). The rebuild beside it says the body
+/// came out differently and keeps it as saved, and Undo shows the rebuilt one, each hem ending
+/// where the bend starts.
+fn opens_hems_saved_past_a_bend(fixture: &str) {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(fixture);
+    let fresh = volume(&mut contour_u_with_hems(&json!([[-398.5, -159.25, 400], [0, -348.5, 400]])));
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = volume(&mut s);
+    // 90 mm of hem at 23.8 mm³ a mm is 2142 mm³, less what the two share where they cross.
+    assert!((2000.0..2142.0).contains(&(saved - fresh)), "shown as saved at first: {} mm³ more than rebuilt", saved - fresh);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+    assert!((volume(&mut s) - saved).abs() < 1e-6, "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(rel(volume(&mut s), fresh) < 1e-9, "rebuilt: {} mm³, not {fresh}", volume(&mut s));
+    assert_hem_ends(&s, &[("left", -320.0), ("back", -370.0)], "rebuilt");
+}
+
+/// `sheet-hem-at-bend-0.63.0.sc`, written by the 0.63.0 release CLI. That release is from before
+/// every sheet metal feature was made to rebuild once (#28481), so its hems are evaluated again
+/// whatever the hem's own salt.
+#[test]
+fn hems_saved_past_a_bend_by_0_63_0_say_they_came_out_differently() {
+    opens_hems_saved_past_a_bend("sheet-hem-at-bend-0.63.0.sc");
+}
+
+/// `sheet-hem-at-bend-before-29606.sc`, saved by a 0.64.0 build with main's `crates/doc` from just
+/// before the change: only the salt in the hem's fingerprint has it evaluated again.
+#[test]
+fn hems_saved_past_a_bend_before_29606_say_they_came_out_differently() {
+    opens_hems_saved_past_a_bend("sheet-hem-at-bend-before-29606.sc");
+}
+
 fn u_channel_with_returns(first_pos: &str, second_pos: &str, reverse_returns: bool) -> Session {
     let mut s = Session::default();
     run(
@@ -14624,6 +14733,90 @@ fn a_saved_outward_return_opens_as_saved_and_says_it_rebuilds_differently() {
     assert_eq!(in_return(&mut s), "inside", "kept as it was saved");
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(in_return(&mut s), "outside", "rebuilt, it keeps the gap");
+}
+
+#[test]
+fn old_single_flange_panel_attachment_reopens_only_on_its_verified_cap() {
+    let mut s = Session::default();
+    plate_with_flange(&mut s);
+    circle_sketch(&mut s, "Legacy", json!({"face": [50, 2.5, 12]}), [30.0, -8.0], 3.6);
+    let flange = s.doc.find_feature("EdgeFlange1").unwrap().id;
+    let mut old: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    old["format"] = json!(solidcraft_doc::format::format_string(BEFORE_SHEET_FACE_NAMES));
+    old.as_object_mut().unwrap().remove("format_pending");
+    let sketch = old["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Legacy").unwrap();
+    sketch["plane"].as_object_mut().unwrap().remove("anchor");
+    sketch["plane"]["name"] = json!(format!("sheet:Body1:F{flange}.0:top"));
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+    assert!(reopened.model.results.iter().all(|r| r.error.is_none()), "legacy sketch should rebuild");
+    let id = s.doc.find_feature("Legacy").unwrap().id;
+    assert_eq!(s.model.state().sketch(id).unwrap().plane, reopened.model.state().sketch(id).unwrap().plane);
+    assert!(matches!(reopened.doc.sketch_face_attachment(id, &reopened.model), solidcraft_doc::FaceAttachmentStatus::Legacy { plane: Some(_) }));
+    // Saving and reopening must keep the recovered frame and attachment status.
+    let saved = Session::new(solidcraft_doc::Document::from_json(&reopened.doc.to_json()).unwrap());
+    assert!(saved.model.results.iter().all(|r| r.error.is_none()));
+    assert_eq!(reopened.model.state().sketch(id).unwrap().plane, saved.model.state().sketch(id).unwrap().plane);
+    assert!(matches!(saved.doc.sketch_face_attachment(id, &saved.model), solidcraft_doc::FaceAttachmentStatus::Legacy { plane: Some(_) }));
+    // Translating the owning component leaves the saved local plane unchanged. The
+    // attachment check must use that same local frame, not the displayed placement.
+    let mut moved = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+    let made = run(&mut moved, "component.create", json!({"name": "Moved sheet", "grounded": false}));
+    let component = made["component"].as_u64().unwrap();
+    let occurrence = made["occurrence"].as_u64().unwrap();
+    run(&mut moved, "occurrence.move", json!({"occurrence": occurrence, "translate": [200, 0, 0], "capture": true}));
+    for feature in &mut moved.doc_mut().features {
+        feature.component = component;
+    }
+    let moved = Session::new(solidcraft_doc::Document::from_json(&moved.doc.to_json()).unwrap());
+    assert!(moved.model.results.iter().all(|r| r.error.is_none()), "{:?}", moved.model.results);
+    assert_eq!(moved.model.state().sketch(id).unwrap().plane, reopened.model.state().sketch(id).unwrap().plane);
+    assert!(matches!(moved.doc.sketch_face_attachment(id, &moved.model), solidcraft_doc::FaceAttachmentStatus::Legacy { plane: Some(_) }));
+    // A root sketch reads that moved sheet at world x + 200. Its saved frame and
+    // point translate by exactly 200 mm; the unframed body is still at local x.
+    let mut cross_component = (*moved.doc).clone();
+    let feature = cross_component.feature_mut(id).unwrap();
+    feature.component = 0;
+    if let solidcraft_doc::FeatureKind::Sketch { plane: solidcraft_doc::PlaneRef::Face { at, plane, .. }, .. } = &mut feature.kind {
+        at.x += 200.0;
+        plane.origin.x += 200.0;
+    } else {
+        panic!("expected a face sketch");
+    }
+    let cross_component = Session::new(cross_component);
+    assert!(cross_component.model.results.iter().all(|r| r.error.is_none()), "{:?}", cross_component.model.results);
+    let mut expected = moved.model.state().sketch(id).unwrap().plane;
+    expected.origin.x += 200.0;
+    assert_eq!(cross_component.model.state().sketch(id).unwrap().plane, expected);
+    assert!(matches!(
+        cross_component.doc.sketch_face_attachment(id, &cross_component.model),
+        solidcraft_doc::FaceAttachmentStatus::Legacy { plane: Some(_) }
+    ));
+    // The same feature number is insufficient when the saved point is no longer on its cap.
+    let sketch = old["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Legacy").unwrap();
+    sketch["plane"]["at"] = json!([500, 500, 500]);
+    let lost = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+    assert!(lost.model.results.iter().any(|r| r.error.as_ref().is_some_and(|e| e.to_string().contains("lost face attachment"))));
+    assert!(matches!(lost.doc.sketch_face_attachment(id, &lost.model), solidcraft_doc::FaceAttachmentStatus::Lost { .. }));
+}
+
+/// A Join operation does not bridge empty space between a tab and a sheet panel.
+#[test]
+fn a_flange_pick_on_a_disconnected_tab_explains_the_gap() {
+    let mut s = Session::default();
+    base(&mut s, 80.0, 50.0);
+    rectangle_tool(&mut s, "Tab", [82.0, 10.0], [92.0, 20.0]);
+    let joined = run(&mut s, "solid.extrude", json!({"sketch": "Tab", "distance": 2.5, "operation": "join"}));
+    assert!(joined["warning"].as_str().unwrap_or_default().contains("separate pieces"), "{joined}");
+    let error = s.execute("sheet.flange", &json!({"edges": [[92, 15, 2.5]], "height": 10})).unwrap_err().to_string();
+    assert!(error.contains("joined piece that is not connected to the sheet"), "{error}");
+    // An unrelated point outside both solids still gets the ordinary edge-pick diagnostic.
+    let error = s.execute("sheet.flange", &json!({"edges": [[120, 15, 2.5]], "height": 10})).unwrap_err().to_string();
+    assert!(error.contains("pick one on the sheet") && !error.contains("not connected"), "{error}");
+    // The same point cannot describe the root sheet when editing another component.
+    let other = run(&mut s, "component.create", json!({"name": "Other"}))["component"].clone();
+    run(&mut s, "component.activate", json!({"component": other}));
+    let error = s.execute("sheet.flange", &json!({"edges": [[92, 15, 2.5]], "height": 10})).unwrap_err().to_string();
+    assert!(error.contains("pick one on the sheet") && !error.contains("not connected"), "{error}");
 }
 
 /// The holes of a perforation field are not in the body, so `solid.scale` cannot scale them

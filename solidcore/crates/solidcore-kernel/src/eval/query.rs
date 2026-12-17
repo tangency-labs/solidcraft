@@ -978,6 +978,33 @@ impl Query {
         found
     }
 
+    /// Cylinder frame, radius, exact boundary extent, and inward-facing side of face `f`.
+    /// The extent is certified to `tolerance`; unreadable boundaries give no answer.
+    #[must_use]
+    pub fn cylinder_face(
+        &self,
+        f: usize,
+        tolerance: f64,
+    ) -> Option<(Vec3, Vec3, f64, [f64; 2], bool)> {
+        let face = self.record.faces.get(f)?;
+        let Surface::Cylinder { frame, radius } = face.surface.as_ref()? else {
+            return None;
+        };
+        let origin = v3(frame.origin);
+        let axis = v3(frame.x_axis).cross(v3(frame.y_axis)).normalized()?;
+        let extent = self.cylinder_axial_extent(f, tolerance)?;
+        if !extent.within_tolerance {
+            return None;
+        }
+        let [[u0, u1], [v0, v1]] = face.domain;
+        let uv = [0.5 * (u0 + u1), 0.5 * (v0 + v1)];
+        let point = self.surfaces.get(f)?.as_ref()?.point(uv)?;
+        let offset = point - origin;
+        let radial = offset - axis * offset.dot(axis);
+        let internal = self.face_normal(f, uv)?.dot(radial) < 0.0;
+        Some((origin, axis, *radius, extent.range, internal))
+    }
+
     /// Whether cylinder face `f`'s parameterisation puts the angle round its axis in `v` and its
     /// axial coordinate in `u` (as an extruded ring's bore does), rather than the standard angle
     /// in `u` and height in `v`. Checked from the NURBS form's derivatives at the domain midpoint
