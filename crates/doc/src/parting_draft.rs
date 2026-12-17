@@ -480,6 +480,47 @@ fn refusal_error(doc: &Document, mb: &ModelBody, refused: &[(usize, Why)], angle
     DocError::RefusedFaces { message, faces: Box::new(faces), code: None }
 }
 
+/// Enlarge's walls running into each other ([`refusal`]'s `message`), listed under the error,
+/// reason and advice every refusal of faces has. Where the kernel names a face of `mb` (`face`: the
+/// face whose moved outline crossed), it is listed; the kernel doesn't say which feature grows
+/// into which, so the face is one involved, not the cause: the list says at least one feature
+/// grows into another there. Where it names none, or the face isn't one of `mb`'s, the group lists
+/// no face and its advice doesn't point at one.
+fn grows_into(doc: &Document, mb: &ModelBody, face: Option<usize>, angle: f64, message: String, mb_facts: &[FaceFacts]) -> DocError {
+    let listed = face.map(|face| {
+        let names = crate::naming::face_names(mb);
+        let name = names.get(face).cloned().unwrap_or_else(|| format!("face {face}"));
+        let feature = made_by(doc, mb, &name).map(|(_, f, _)| f);
+        let kind = crate::refused_faces::kind_of(mb_facts.get(face), &name);
+        crate::RefusedFace { face, feature, kind, name }
+    });
+    let group = crate::RefusedGroup {
+        why: grows_into_why(face.map(|face| mb_facts.get(face))),
+        faces: listed.into_iter().collect(),
+        move_before: Vec::new(),
+        draw_square: Vec::new(),
+        cannot_follow: None,
+    };
+    let faces = crate::RefusedFaces { body: mb.name.clone(), head: crate::RefusedHead::Enlarge { degrees: angle.to_degrees() }, groups: vec![group] };
+    DocError::RefusedFaces { message, faces: Box::new(faces), code: None }
+}
+
+/// Why Enlarge's walls running into each other are listed: at a floor the face `listed` (its
+/// facts) is, at another face, or with no face listed (`None`).
+fn grows_into_why(listed: Option<Option<&FaceFacts>>) -> crate::RefusedWhy {
+    match listed {
+        None => crate::RefusedWhy::GrowsIntoUnlisted,
+        Some(facts) if a_floor(facts) => crate::RefusedWhy::GrowsIntoOnFloor,
+        Some(_) => crate::RefusedWhy::GrowsInto,
+    }
+}
+
+/// Whether a face (its `facts`) is a floor features stand on: a plane square to the pull, a top
+/// or a bottom, which the walls growing into each other rise from.
+fn a_floor(facts: Option<&FaceFacts>) -> bool {
+    facts.is_some_and(|f| f.lie == Lie::Across && f.shape == Shape::Plane)
+}
+
 /// Whether the face named `name` is a side of feature `f`'s profile drawn by an arc of its sketch
 /// (`F<n>:side:<arc>`, an extrude's or a revolve's): an inside round drawn in the profile, where a
 /// hole would be a whole circle or another feature's cut. Its name is compared whole with each
@@ -989,12 +1030,30 @@ pub(crate) fn evaluate(
     };
     // The walls of `cut` that `done` (its faces' treatment) drafts: not kept as drawn (Keep
     // undrafted), and not a cone that already leans away by the angle (it keeps its taper).
-    let draft_side = |cut: Traced, side: f64, which: &str, kept: &str, done: &[Done]| -> Result<Side> {
+    // `whole`: `cut` is the body itself, not cut (a flat back), so its faces are already the body's.
+    let draft_side = |cut: Traced, whole: bool, side: f64, which: &str, kept: &str, done: &[Done]| -> Result<Side> {
         let walls: Vec<usize> = done.iter().enumerate().filter(|(_, d)| **d == Done::Drafted).map(|(k, _)| k).collect();
         if walls.is_empty() {
             return Ok(Side { drafted: cut.clone(), cut, did_draft: false });
         }
-        let drafted = kernel::draft_faces(&cut.body, &walls, &neutral(side), n * side, a).map_err(|e| refusal(e, method, which, kept, a))?;
+        let drafted = kernel::draft_faces(&cut.body, &walls, &neutral(side), n * side, a).map_err(|e| {
+            // Enlarge's walls running into each other: listed, with the face whose moved
+            // outline crossed where the kernel names one (of `cut`: the body's own face for a
+            // whole body, traced back to it for a cut piece), and with none where it doesn't.
+            let crossed = match &e {
+                kernel::KernelError::Wrapper { error, .. } if error.offset == Some(kernel::OffsetCause::LoopsCross) => Some(error.face),
+                _ => None,
+            };
+            let crossed = crossed.filter(|_| method == PartingMethod::Enlarge);
+            match (crossed, refusal(e, method, which, kept, a)) {
+                (Some(face), DocError::Invalid(message)) => {
+                    let face =
+                        if whole { face.filter(|&k| k < mb.body.face_count()) } else { face.and_then(|k| from_face(cut.body.history(), k, 0)) };
+                    grows_into(doc, &mb, face, a, message, &mb_facts)
+                }
+                (_, refused) => refused,
+            }
+        })?;
         Ok(Side { drafted: Traced::step(drafted, &[&cut]), cut, did_draft: true })
     };
     let input = mb.traced();
@@ -1010,7 +1069,7 @@ pub(crate) fn evaluate(
         let faces = report(&mb, &done);
         // Nothing is cut, so every wall keeps its name.
         let kept = kept_names(doc, &mb, &done);
-        let made = draft_side(input, side, "the walls", &kept, &sorted.done)?;
+        let made = draft_side(input, true, side, "the walls", &kept, &sorted.done)?;
         st.parting_drafts.insert(f.id, faces);
         if let Some(slot) = st.bodies.get_mut(i) {
             *slot = mb.remade(made.drafted);
@@ -1062,7 +1121,8 @@ pub(crate) fn evaluate(
     // browser build), as the kernel's draft is most of the feature's time.
     let jobs = [(pos_cut, 1.0, "the walls on the normal side", pos_sorted.done), (neg_cut, -1.0, "the walls on the other side", neg_sorted.done)];
     let mut sides =
-        kernel::map_on_threads(&jobs, 2, |(cut, side, which, done)| carried(|| draft_side(cut.clone(), *side, which, &kept, done))).into_iter();
+        kernel::map_on_threads(&jobs, 2, |(cut, side, which, done)| carried(|| draft_side(cut.clone(), false, *side, which, &kept, done)))
+            .into_iter();
     let mut next_side = || {
         sides
             .next()
@@ -1174,6 +1234,32 @@ mod tests {
 
     fn facts(lie: Lie, shape: Shape, normals: [f64; 2], tangent: Vec<Tangent>, plane: Option<usize>) -> FaceFacts {
         FaceFacts { lie, shape, normals: Some(normals), catch: Catch::Free, tangent, plane, full_round: false }
+    }
+
+    /// Only a plane square to the pull (a top or a bottom) is a floor features stand on; a wall,
+    /// a round or a slanted face named by the kernel isn't.
+    #[test]
+    fn only_a_plane_across_the_pull_is_a_floor() {
+        let q = std::f64::consts::FRAC_PI_2;
+        assert!(a_floor(Some(&facts(Lie::Across, Shape::Plane, [0.0, 0.0], Vec::new(), Some(0)))));
+        assert!(!a_floor(Some(&facts(Lie::Along, Shape::Plane, [q, q], Vec::new(), Some(0)))));
+        assert!(!a_floor(Some(&facts(Lie::Along, Shape::Cylinder, [q, q], Vec::new(), None))));
+        assert!(!a_floor(Some(&facts(Lie::Other, Shape::Plane, [0.3, 0.3], Vec::new(), Some(0)))));
+        assert!(!a_floor(None));
+    }
+
+    /// Walls running into each other are listed under the floor's advice at a floor the kernel
+    /// names, the general advice at another face, and the advice that points at no face where it
+    /// names none, so the refusal always has its error, reason and advice.
+    #[test]
+    fn walls_that_run_into_each_other_are_listed_with_or_without_a_face() {
+        let q = std::f64::consts::FRAC_PI_2;
+        let floor = facts(Lie::Across, Shape::Plane, [0.0, 0.0], Vec::new(), Some(0));
+        let wall = facts(Lie::Along, Shape::Plane, [q, q], Vec::new(), Some(0));
+        assert_eq!(grows_into_why(Some(Some(&floor))), crate::RefusedWhy::GrowsIntoOnFloor);
+        assert_eq!(grows_into_why(Some(Some(&wall))), crate::RefusedWhy::GrowsInto);
+        assert_eq!(grows_into_why(Some(None)), crate::RefusedWhy::GrowsInto);
+        assert_eq!(grows_into_why(None), crate::RefusedWhy::GrowsIntoUnlisted);
     }
 
     /// A round across the pull rides two drafted planes only where it meets them along edges:

@@ -6523,6 +6523,7 @@ fn a_refused_draft_s_head_line_says_how_many_faces_at_what_angle() {
     crate::i18n::install();
     assert_eq!(crate::dialogs::refused_head(&RefusedHead::Draft { degrees: 20.0 }, 1), "Can't draft one face at 20°.");
     assert_eq!(crate::dialogs::refused_head(&RefusedHead::Draft { degrees: 2.5 }, 3), "Can't draft 3 faces at 2.5°.");
+    assert_eq!(crate::dialogs::refused_head(&RefusedHead::Enlarge { degrees: 3.0 }, 1), "Can't draft the walls at 3° with Enlarge.");
 }
 
 /// Parting Draft's advice names the features to move it before, as the agreed design shows it
@@ -6571,6 +6572,33 @@ fn parting_draft_s_advice_names_the_features_to_move_it_before() {
     assert_eq!(advice(unproved.clone()), "Draft these faces by hand.");
     unproved.move_before = names(&["Fillet1"]);
     assert_eq!(advice(unproved), "Move Parting Draft before Fillet1 in the History, so the rounds come after it.");
+}
+
+/// Enlarge's walls running into each other read the same reason with or without a face listed,
+/// and advice that points at the listed face only where there is one: the floor's, another
+/// face's, or, with none listed, what to try.
+#[test]
+fn walls_that_run_into_each_other_read_their_reason_and_advice() {
+    use solidcraft_engine::doc::{RefusedGroup, RefusedHead, RefusedWhy};
+    crate::i18n::install();
+    let head = RefusedHead::Enlarge { degrees: 3.0 };
+    let group = |why| RefusedGroup { why, faces: Vec::new(), move_before: Vec::new(), draw_square: Vec::new(), cannot_follow: None };
+    let advice = |why| crate::dialogs::refused_advice(&group(why), &head);
+    for why in [RefusedWhy::GrowsInto, RefusedWhy::GrowsIntoOnFloor, RefusedWhy::GrowsIntoUnlisted] {
+        assert_eq!(solidcraft_ui_text::tr_by_id(crate::dialogs::refused_why_ids(why).0), "Enlarged walls would run into each other");
+    }
+    assert_eq!(
+        advice(RefusedWhy::GrowsInto),
+        "At least one feature would grow into another where the listed face is. Add clearance between the features that meet, lower the \
+         angle, or use Shrink."
+    );
+    assert_eq!(
+        advice(RefusedWhy::GrowsIntoOnFloor),
+        "Features standing on the listed face would grow into each other. Add clearance between those features, lower the angle, or use \
+         Shrink."
+    );
+    assert_eq!(advice(RefusedWhy::GrowsIntoUnlisted), "Add clearance between the features, lower the angle, or use Shrink.");
+    assert_eq!(crate::dialogs::refused_head(&head, 0), "Can't draft the walls at 3° with Enlarge.");
 }
 
 /// A refused face is ringed where the model has it now: found again by its name after a later

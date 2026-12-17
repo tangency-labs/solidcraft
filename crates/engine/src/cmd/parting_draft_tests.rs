@@ -755,6 +755,69 @@ fn enlarge_walls_that_grow_into_each_other_are_refused_with_what_to_do() {
     run(&mut s, "solid.parting_draft", json!({"plane": "XY", "angle": 1.5, "method": "shrink"}));
 }
 
+/// The same cover's refusal lists the one face the kernel names, the face whose grown outline
+/// crossed, under walls that would run into each other, with its words unchanged: the kernel
+/// doesn't say which feature grows into which, so the face is one involved, as the body has it.
+#[test]
+fn enlarge_walls_that_grow_into_each_other_list_the_face_the_kernel_names() {
+    use solidcraft_doc::{RefusedHead, RefusedWhy};
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 120, "width": 80, "height": 6, "corner": [-60, -40, 0], "body_name": "Cover", "name": "Flange"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 100, "width": 60, "height": 30, "corner": [-50, -30, 6], "operation": "join", "targets": ["Cover"], "name": "Housing"}),
+    );
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 5, "height": 5, "base": [54, 34, 6], "axis": "Z", "operation": "join", "targets": ["Cover"], "name": "BoltBoss"}),
+    );
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1.5})).expect_err("refused");
+    assert!(e.to_string().contains("at 1.5° with Enlarge: enlarged walls would run into each other"), "{e}");
+    let refused = e.refused_faces().unwrap_or_else(|| panic!("no face listed: {e}"));
+    assert_eq!(refused.body, "Cover");
+    let RefusedHead::Enlarge { degrees } = refused.head else { panic!("{:?}", refused.head) };
+    assert!((degrees - 1.5).abs() < 1e-9, "{degrees}");
+    let [group] = refused.groups.as_slice() else { panic!("{refused:?}") };
+    // the kernel names the flange's top, the floor the boss and the housing stand on
+    assert_eq!(group.why, RefusedWhy::GrowsIntoOnFloor);
+    let [face] = group.faces.as_slice() else { panic!("{refused:?}") };
+    let state = s.model.state();
+    let names = solidcraft_doc::naming::face_names(state.body("Cover").expect("the cover"));
+    // found on its own, so the index isn't the one the name was read from
+    let flange_top = names.iter().position(|n| n == "F1:+z");
+    assert_eq!(Some(face.face), flange_top, "the face index is the body's: {face:?}");
+    assert_eq!((face.name.as_str(), face.feature.as_deref()), ("F1:+z", Some("Flange")), "{face:?}");
+}
+
+/// The same cover parted through its flange: the face the kernel names is a face of the cut
+/// half, traced back to the body's own face, and listed as the body has it.
+#[test]
+fn enlarge_walls_parted_through_the_flange_list_the_body_s_face() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 120, "width": 80, "height": 6, "corner": [-60, -40, -3], "body_name": "Cover", "name": "Flange"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 100, "width": 60, "height": 30, "corner": [-50, -30, 3], "operation": "join", "targets": ["Cover"], "name": "Housing"}),
+    );
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 5, "height": 5, "base": [54, 34, 3], "axis": "Z", "operation": "join", "targets": ["Cover"], "name": "BoltBoss"}),
+    );
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1.5})).expect_err("refused");
+    assert!(e.to_string().contains("with Enlarge: enlarged walls would run into each other"), "{e}");
+    let refused = e.refused_faces().unwrap_or_else(|| panic!("no list: {e}"));
+    let [group] = refused.groups.as_slice() else { panic!("{refused:?}") };
+    let [face] = group.faces.as_slice() else { panic!("{refused:?}") };
+    let state = s.model.state();
+    let names = solidcraft_doc::naming::face_names(state.body("Cover").expect("the cover"));
+    assert_eq!(Some(face.face), names.iter().position(|n| *n == face.name), "the face index is the body's: {face:?}");
+    assert_eq!(face.feature.as_deref(), Some("Flange"), "{face:?}");
+}
+
 /// Split on a plane that only touches the body makes one body, and the reply says why.
 #[test]
 fn split_on_a_flat_back_plane_says_it_made_one_body() {

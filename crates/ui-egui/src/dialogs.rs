@@ -6570,7 +6570,7 @@ struct RefusedRows {
 }
 
 /// The ids of what the dialog says about faces refused for `why`: its heading and its advice.
-fn refused_why_ids(why: solidcraft_engine::doc::RefusedWhy) -> (&'static str, &'static str) {
+pub(crate) fn refused_why_ids(why: solidcraft_engine::doc::RefusedWhy) -> (&'static str, &'static str) {
     use solidcraft_engine::doc::RefusedWhy as W;
     match why {
         W::Closes => ("refused_faces.closes", "refused_faces.closes_advice"),
@@ -6586,6 +6586,9 @@ fn refused_why_ids(why: solidcraft_engine::doc::RefusedWhy) -> (&'static str, &'
         W::NearlySquare => ("refused_faces.nearly_square", "refused_faces.nearly_square_advice"),
         W::TooLittle => ("refused_faces.too_little", "refused_faces.too_little_advice"),
         W::Unproved => ("refused_faces.unproved", "refused_faces.unproved_advice"),
+        W::GrowsInto => ("refused_faces.grows_into", "refused_faces.grows_into_advice"),
+        W::GrowsIntoOnFloor => ("refused_faces.grows_into", "refused_faces.grows_into_floor_advice"),
+        W::GrowsIntoUnlisted => ("refused_faces.grows_into", "refused_faces.grows_into_unlisted_advice"),
         _ => ("refused_faces.other", "refused_faces.other_advice"),
     }
 }
@@ -6741,6 +6744,10 @@ pub(crate) fn refused_head(head: &solidcraft_engine::doc::RefusedHead, count: us
                 let count = count.to_string();
                 tr!("refused_faces.head_draft_many", count = &count, angle = &angle).to_string()
             }
+        }
+        H::Enlarge { degrees } => {
+            let angle = refused_angle(*degrees);
+            tr!("refused_faces.head_enlarge", angle = &angle).to_string()
         }
         _ => tr!("refused_faces.head_other").to_string(),
     }

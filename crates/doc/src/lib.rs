@@ -445,6 +445,8 @@ pub struct RefusedFaces {
 pub enum RefusedHead {
     /// Draft faces by `degrees`.
     Draft { degrees: f64 },
+    /// Draft the walls by `degrees` with Enlarge (Parting Draft).
+    Enlarge { degrees: f64 },
 }
 
 /// The faces refused for one reason ([`RefusedFaces`]).
@@ -499,6 +501,15 @@ pub enum RefusedWhy {
     TooLittle,
     /// Its draft can't be checked (a surface the kernel can't bound).
     Unproved,
+    /// Enlarged walls would run into each other: the face whose moved outline crossed, one
+    /// involved (the kernel doesn't name the other).
+    GrowsInto,
+    /// As [`RefusedWhy::GrowsInto`], where that face is a floor (a top or a bottom) the
+    /// features that would grow into each other stand on.
+    GrowsIntoOnFloor,
+    /// As [`RefusedWhy::GrowsInto`], where the kernel names no face of the body: the group lists
+    /// none.
+    GrowsIntoUnlisted,
 }
 
 /// What kind of face a refused face is ([`RefusedFace`]), in the words a dialog lists it by:
