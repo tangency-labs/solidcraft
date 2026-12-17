@@ -1165,55 +1165,6 @@ pub(crate) fn prepare(
 /// interval, or puts a node farther off the edge than the tolerances allow, is an error naming
 /// the face and edge: the record is wrong there.
 #[allow(clippy::too_many_arguments)] // a boundary's face, geometry and meshing purpose
-/// A boundary node closer than this to the surface point its pcurve gives, in model units, keeps
-/// the pcurve's parameters: exact pcurves are left as they are.
-const ON_PCURVE: f64 = 1e-7;
-
-/// Gauss-Newton steps from the pcurve's parameters towards the node's point: each must at least
-/// halve the distance, so a node standing off the surface (an edge displaced along the normal,
-/// within its tolerance) stops at the first and keeps its parameters.
-const NEAREST_STEPS: usize = 8;
-
-/// The parameters of the surface point nearest the boundary node `p`, found from `q`, its
-/// pcurve's parameters, `gap` from it. A file may write a trim edge's pcurve within the edge's
-/// tolerance yet on the wrong iso-line: on a ball screw's groove face (#33085) the edge where the
-/// thread meets the journal end lies on the plane y = -15, while its pcurve is the side u = 1,
-/// 0.017 mm away, at y = -14.983. Across the groove u spans a fraction of a millimetre, so the
-/// node's true u is 0.92 to 0.95; with u = 1 the inner nodes next to the edge stood beyond it in
-/// the face's parameters, and the triangles between them folded over. The node's point stays
-/// the edge's (the neighbouring face shares it); only the parameters the face is filled in move.
-fn nearest_params(s: &poles::Face, q: [f64; 2], p: Vec3, gap: f64) -> [f64; 2] {
-    if !(gap > ON_PCURVE) {
-        return q;
-    }
-    let (mut best, mut gap) = (q, gap);
-    for _ in 0..NEAREST_STEPS {
-        let Some((at, su, sv)) = s.derivs(best[0], best[1]).map(crate::vec::k3) else {
-            break;
-        };
-        let d = p - at;
-        let (a, b, c) = (su.dot(su), su.dot(sv), sv.dot(sv));
-        let gram = a * c - b * b;
-        if !(gram > 1e-12 * a * c) {
-            break;
-        }
-        let (du, dv) = (su.dot(d), sv.dot(d));
-        let next = [best[0] + (c * du - b * dv) / gram, best[1] + (a * dv - b * du) / gram];
-        let Some(moved) = s.derivs(next[0], next[1]).map(crate::vec::k3).map(|d| d.0) else {
-            break;
-        };
-        let g = moved.dist(p);
-        if !(g <= 0.5 * gap) {
-            break;
-        }
-        (best, gap) = (next, g);
-        if !(gap > ON_PCURVE) {
-            break;
-        }
-    }
-    best
-}
-
 fn boundary(
     b: &brep::Brep,
     fi: usize,
@@ -1372,7 +1323,7 @@ fn boundary(
                         ),
                     ));
                 }
-                eq.push(nearest_params(s, q, *p, on.dist(*p)));
+                eq.push(q);
             }
             if !oe.forward {
                 ep.reverse();
