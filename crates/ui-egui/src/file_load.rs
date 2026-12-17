@@ -996,8 +996,7 @@ fn stage_zip_request(request: &mut Request) -> Result<(), String> {
         return Ok(());
     }
     let Some(entry) = request.options.get("entry").and_then(Value::as_str) else { return Ok(()) };
-    let bytes =
-        solidcraft_engine::io::vfs::read(&request.path, solidcraft_engine::io::open_zip::MAX_TOTAL_BYTES as usize).map_err(|e| e.to_string())?;
+    let bytes = solidcraft_engine::io::open_zip::read_path(&request.path)?;
     let entries = solidcraft_engine::io::open_zip::read(&bytes)?;
     let selected = entries.iter().find(|candidate| candidate.name == entry).ok_or("Zip entry not found")?;
     let (staging, path) = solidcraft_engine::io::open_zip::stage_archive(&bytes, selected)?;
@@ -1030,8 +1029,7 @@ pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), Str
         let (tx, rx) = std::sync::mpsc::channel();
         let read = move || {
             let result = solidcraft_engine::io::vfs::scoped(request.scope.clone(), || {
-                let bytes = solidcraft_engine::io::vfs::read(&request.path, solidcraft_engine::io::open_zip::MAX_TOTAL_BYTES as usize)
-                    .map_err(|e| e.to_string())?;
+                let bytes = solidcraft_engine::io::open_zip::read_path(&request.path)?;
                 solidcraft_engine::io::open_zip::read(&bytes)
             })
             .map(|entries| (request, entries));

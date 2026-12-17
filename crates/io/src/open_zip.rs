@@ -13,13 +13,33 @@ pub struct Entry {
     pub bytes: Vec<u8>,
 }
 
-/// ZIP magic alone also identifies ordinary archives; native designs have both records.
+/// ZIP magic alone also identifies ordinary archives; native designs have both records. Only the
+/// central directory is read, so a native design of any size is recognised; its size limit is the
+/// design limit, applied by [`read_path`].
 pub fn is_native_archive(bytes: &[u8]) -> bool {
-    if bytes.len() as u64 > MAX_TOTAL_BYTES {
-        return false;
-    }
     zip::ZipArchive::new(Cursor::new(bytes))
         .is_ok_and(|mut archive| archive.by_name("document.json").is_ok() && archive.by_name("container.json").is_ok())
+}
+
+/// The bytes of a `.zip` path to open: a native design saved under a `.zip` name is held to the
+/// design-size limit in force (Preferences or `--max-file-size`), an ordinary archive to
+/// [`MAX_TOTAL_BYTES`].
+pub fn read_path(path: &str) -> Result<Vec<u8>, String> {
+    read_path_within(path, MAX_TOTAL_BYTES, crate::limits::max_design_bytes() as u64)
+}
+
+pub(crate) fn read_path_within(path: &str, archive_limit: u64, design_limit: u64) -> Result<Vec<u8>, String> {
+    let cap = usize::try_from(archive_limit.max(design_limit)).unwrap_or(usize::MAX);
+    let bytes = crate::vfs::read(path, cap).map_err(|e| e.to_string())?;
+    let size = bytes.len() as u64;
+    if is_native_archive(&bytes) {
+        if size > design_limit {
+            return Err(crate::limits::too_large(crate::limits::Kind::Design, size));
+        }
+    } else if size > archive_limit {
+        return Err("Zip size exceeds the limit".into());
+    }
+    Ok(bytes)
 }
 
 pub fn read(bytes: &[u8]) -> Result<Vec<Entry>, String> {

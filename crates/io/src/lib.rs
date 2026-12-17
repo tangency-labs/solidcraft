@@ -3021,6 +3021,31 @@ mod tests {
         .unwrap();
     }
 
+    /// A native design saved under a `.zip` name is held to the design limit, not the archive
+    /// limit; an ordinary archive keeps the archive limit (#30440 review).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn open_zip_native_design_takes_the_design_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let native = crate::write_design_container(&solidcraft_doc::Document::new("Native")).unwrap();
+        let archive = crate::safe_zip::write(&[("part.step", native.as_slice())]).unwrap();
+        let native_path = dir.path().join("native.zip");
+        let archive_path = dir.path().join("parts.zip");
+        std::fs::write(&native_path, &native).unwrap();
+        std::fs::write(&archive_path, &archive).unwrap();
+        let (n, a) = (native_path.to_str().unwrap(), archive_path.to_str().unwrap());
+        let (n_size, a_size) = (native.len() as u64, archive.len() as u64);
+        // An archive limit below the design's size does not refuse it while the design limit holds it.
+        assert_eq!(crate::open_zip::read_path_within(n, n_size - 1, n_size).unwrap(), native);
+        // The design limit is the one that refuses it.
+        let error = crate::open_zip::read_path_within(n, n_size, n_size - 1).unwrap_err();
+        assert!(error.contains("too large"), "{error}");
+        // An ordinary archive is still held to the archive limit, however high the design limit.
+        let error = crate::open_zip::read_path_within(a, a_size - 1, a_size * 2).unwrap_err();
+        assert!(error.contains("Zip size exceeds the limit"), "{error}");
+        assert_eq!(crate::open_zip::read_path_within(a, a_size, 0).unwrap(), archive);
+    }
+
     #[test]
     fn open_zip_lists_supported_entries_and_nested_files() {
         let inner = crate::safe_zip::write(&[("nested.stp", b"STEP")]).unwrap();

@@ -2436,18 +2436,16 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("doc.open", NEW_TAB_NEEDS_TABS));
     }
     let path = path_arg(p, "doc.open")?;
-    if solidcraft_io::is_zip_path(path)
-        && !solidcraft_io::vfs::read(path, solidcraft_io::open_zip::MAX_TOTAL_BYTES as usize)
-            .is_ok_and(|bytes| solidcraft_io::open_zip::is_native_archive(&bytes))
-    {
-        let bytes = solidcraft_io::vfs::read(path, solidcraft_io::open_zip::MAX_TOTAL_BYTES as usize).map_err(|e| bad("doc.open", e.to_string()))?;
+    let archive =
+        if solidcraft_io::is_zip_path(path) { Some(solidcraft_io::open_zip::read_path(path).map_err(|e| bad("doc.open", e))?) } else { None };
+    if let Some(bytes) = archive.filter(|bytes| !solidcraft_io::open_zip::is_native_archive(bytes)) {
         let entries = solidcraft_io::open_zip::read(&bytes).map_err(|e| bad("doc.open", &e))?;
         let selected = match p.get("entry") {
             Some(Value::String(name)) => entries.iter().find(|entry| entry.name == *name).ok_or_else(|| bad("doc.open", "Zip entry not found"))?,
             None | Some(Value::Null) if entries.len() == 1 => entries.first().ok_or_else(|| bad("doc.open", "No supported zip entry"))?,
             _ => return Err(bad("doc.open", "Choose a zip entry with `entry`")),
         };
-        if p.get("split_to_files").and_then(Value::as_bool) == Some(true) && str_(p, "split_folder").is_none() {
+        if p.get("split_to_files").and_then(Value::as_bool) == Some(true) && str_(p, "split_folder").is_none_or(|folder| folder.trim().is_empty()) {
             return Err(bad("doc.open", "Archive split output requires a persistent split_folder"));
         }
         let mut params = p.clone();
@@ -6783,6 +6781,11 @@ mod tests {
             assert!(error.contains("outside"), "{error}");
         });
         assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+        // A blank folder would mean the staging folder, whose files are removed after the open.
+        for blank in ["", "   "] {
+            let error = session.execute("doc.open", &json!({"path": path, "split_to_files": true, "split_folder": blank})).unwrap_err().to_string();
+            assert!(error.contains("persistent split_folder"), "{error}");
+        }
     }
 
     #[test]
