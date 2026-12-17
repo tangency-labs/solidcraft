@@ -27610,3 +27610,68 @@ mod pinched_floor {
         assert!(rel(v, 3_044.572_788) < 1e-7, "{v}");
     }
 }
+
+/// tangency-labs/solidcraft#34106: a plate 60 x 40 x 1.1 with its corners rounded R8 in plan,
+/// and the round of its front top edge, the straight run between the corner arcs. Rounds past
+/// the plate's thickness (1.1) overflow its front face past the floor, and the round's ends,
+/// where the outline runs on round the corners tangentially, are cut by the corner arcs'
+/// cylinders continued: the cylinder about (-22, -12) (and (22, -12)) is tangent to the front
+/// face at the end's vertex, so it sections the round past the end in one curve that runs back
+/// across the round's own length on the far side of the tangency. From 1.15 to 1.3 that cut
+/// refused the round (`CliffEndNotCut`, then `CreaseAcrossTangentEdge`), naming 1.099, while 2
+/// built. The round takes, at height z, the band of depth w(z) = r - sqrt(r^2 - (z - 1.1 + r)^2)
+/// behind the front face: along the straight run's 44 and, past each end, inside the corner's
+/// circle R8, sqrt(64 - (8 - s)^2) wide at depth s. Integrated over z (z = 1.1 - q^2 takes off
+/// the root at the top), each radius matches it.
+#[test]
+fn a_plate_edge_round_past_its_thickness_ends_on_its_rounded_corners() {
+    all_fixes();
+    let (thick, run, corner) = (1.1_f64, 44.0_f64, 8.0_f64);
+    let taken = |r: f64| {
+        let f = |v: f64| {
+            0.5 * v * (corner * corner - v * v).max(0.0).sqrt()
+                + 0.5 * corner * corner * (v / corner).clamp(-1.0, 1.0).asin()
+        };
+        let at = |z: f64| {
+            let u = z - (thick - r);
+            let w = if u < 0.0 {
+                0.0
+            } else {
+                r - (r * r - u * u).max(0.0).sqrt()
+            };
+            run * w + 2.0 * (f(corner) - f(corner - w))
+        };
+        let n = 20_000;
+        let top = (thick - (thick - r).max(0.0)).sqrt();
+        let h = top / f64::from(n);
+        let mut sum = 0.0;
+        for i in 0..=n {
+            let q = f64::from(i) * h;
+            let weight = if i == 0 || i == n {
+                1.0
+            } else if i % 2 == 1 {
+                4.0
+            } else {
+                2.0
+            };
+            sum += weight * at(thick - q * q) * 2.0 * q;
+        }
+        sum * h / 3.0
+    };
+    for r in [1.1, 1.15, 1.2, 1.3, 2.0] {
+        let b = make_box([-30.0, -20.0, 0.0], [60.0, 40.0, thick]).unwrap();
+        let uprights: Vec<usize> = [[-30.0, -20.0], [30.0, -20.0], [30.0, 20.0], [-30.0, 20.0]]
+            .iter()
+            .map(|p| nearest_edge(&b, [p[0], p[1], 0.5]))
+            .collect();
+        blend(&b, Blend::Round, &uprights, &[corner], &[], Corners::Filled).unwrap();
+        let before = volume(&b);
+        let e = nearest_edge(&b, [0.0, -20.0, thick]);
+        let made = blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("r {r}: {e:?}"));
+        assert_eq!(made.dropped, [false], "r {r}");
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+        let (got, want) = (before - volume(&b), taken(r));
+        assert!(rel(got, want) < 1e-9, "r {r}: {got} vs {want}");
+    }
+}

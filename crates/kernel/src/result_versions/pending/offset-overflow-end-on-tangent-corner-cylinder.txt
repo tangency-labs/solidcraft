@@ -1,0 +1,1 @@
+offset: a Move or Offset Faces put-back that reblends a round past its faces ending on a rounded corner reaches the same end cut as a fillet does (tangency-labs/solidcraft#34106)

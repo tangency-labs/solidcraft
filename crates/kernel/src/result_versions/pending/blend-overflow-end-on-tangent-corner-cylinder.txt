@@ -1,0 +1,1 @@
+blend: a round past its faces whose end is cut by a rounded corner's cylinder tangent to its side face at the end builds (it was refused just past the face, naming a smaller size) (tangency-labs/solidcraft#34106)

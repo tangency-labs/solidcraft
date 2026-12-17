@@ -2791,6 +2791,25 @@ impl FilletSession<'_> {
                     // onto it, and the ball does not fit between.
                     let rolled_supports: BTreeSet<FaceId> =
                         supports.intersection(&rolled_on).copied().collect();
+                    // Not the fork's (tangency-labs/solidcraft#34106): a face whose surface
+                    // continued cut an open end off is that end's cut: a crease along it is the
+                    // cut, where the rail ends, not one it crosses (a plate's rounded corner
+                    // running on tangentially from the face the rail rolls on)
+                    let end_cut = FilletObject::Topology(FilletBody::Target, EntityRef::Face(f));
+                    let cuts_an_end = self
+                        .executive
+                        .open_ends
+                        .iter()
+                        .any(|end| !end.section && end.end_face == end_cut);
+                    if cuts_an_end {
+                        crossed += 1;
+                        only = Some(
+                            face::p2::surface(self.objects.target, f)?
+                                .ok_or_else(|| input_missing(OverflowInput::FaceSurface))?
+                                .clone_for_evaluation()?,
+                        );
+                        continue;
+                    }
                     if let Some((g, r)) = crease_across_tangent_edge(
                         k,
                         self.objects.target,

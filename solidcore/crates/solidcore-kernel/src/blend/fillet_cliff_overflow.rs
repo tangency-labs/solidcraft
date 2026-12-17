@@ -451,6 +451,72 @@ fn same(a: Point3, b: Point3, tol: f64) -> bool {
     a.distance(b) <= tol
 }
 
+/// [`cut_fillet_at_open_end`]'s rib (`rib`, its one curve) split where it comes nearest the end's
+/// vertex (`vertex_point`) where it runs on both sides of the end: its part past the end, away
+/// from the filleted edge's middle (`edge_mid`). `None` where the rib is not one curve, comes
+/// nearest the vertex at one of its ends, or lies on one side of the end only (each part's
+/// middle within `tol` of the plane through the vertex square to the way past the end, or both
+/// on one side): a section through the end, which is the rib as it is.
+///
+/// # Errors
+/// Those of the drop and the trims.
+fn rib_past_the_end(
+    k: &Kernel,
+    rib: &[Curve],
+    vertex_point: Point3,
+    edge_mid: Point3,
+    tol: f64,
+) -> Result<Option<Curve>> {
+    let [curve] = rib else {
+        return Ok(None);
+    };
+    let past = vertex_point - edge_mid;
+    let reach = past.length();
+    if reach <= EFF_ZERO {
+        return Ok(None);
+    }
+    let past = past * (1.0 / reach);
+    let ivl = curve.natural_interval();
+    let nearest = curve.drop_point(
+        k,
+        &ivl,
+        vertex_point,
+        None,
+        BIG_DOUBLE,
+        None,
+        SolverOperation::Minimize,
+    )?;
+    let slack = EFF_ZERO_SQRT * (1.0 + ivl.length());
+    if !nearest.success
+        || nearest.parameter <= ivl.min() + slack
+        || nearest.parameter >= ivl.max() - slack
+    {
+        return Ok(None);
+    }
+    let mut parts = Vec::new();
+    for (lo, hi) in [
+        (ivl.min(), nearest.parameter),
+        (nearest.parameter, ivl.max()),
+    ] {
+        let mid = curve.evaluate_point(k, 0.5 * (lo + hi))?;
+        parts.push(((mid - vertex_point).dot(past), lo, hi));
+    }
+    let (Some(&(first, a0, a1)), Some(&(second, b0, b1))) = (parts.first(), parts.get(1)) else {
+        return Ok(None);
+    };
+    let (lo, hi) = if first > tol && second < -tol {
+        (a0, a1)
+    } else if second > tol && first < -tol {
+        (b0, b1)
+    } else {
+        return Ok(None);
+    };
+    let mut part = curve.copy(k)?;
+    let mut keep = crate::geom::extent1d::Extent1d::from_min_max(lo, hi);
+    part.trim(k, &mut keep, TrimMode::Notify)?;
+    Ok(Some(part))
+}
+
 // ---- CutFilletAtOpenEnd -------------------------------------------------------------------
 
 /// The fork's `SmFilletExecutive::CutFilletAtOpenEnd`: cut the fillet off at an end its Nx1
@@ -609,9 +675,22 @@ pub fn cut_fillet_at_open_end(
             }
         }
         let mut rib_3d: Vec<Curve> = section.curves_3d.get(rib).cloned().into_iter().collect();
-        let rib_uv: Option<Vec<Option<Curve>>> = (section.uv_curves.len()
+        let mut rib_uv: Option<Vec<Option<Curve>>> = (section.uv_curves.len()
             == section.curves_3d.len())
         .then(|| vec![section.uv_curves.get(rib).cloned().flatten()]);
+        // Not the fork's (tangency-labs/solidcraft#34106): an end surface continued that is
+        // tangent to the fillet's side face at the end's vertex (a plate's rounded corner, the
+        // straight edge's end where its outline runs on round the corner) sections the fillet
+        // in one curve that runs past the end on one side of that tangency and back before it
+        // on the other. Only its run past the end cuts the fillet there; the run back lies
+        // across the fillet's own length, which the end face continued past its own extent
+        // does not bound. The rib is that run alone.
+        if !several {
+            if let Some(past) = rib_past_the_end(k, &rib_3d, vertex_point, edge_mid, tol)? {
+                rib_3d = vec![past];
+                rib_uv = None;
+            }
+        }
         let (new_faces, _) = with_kernel_callbacks(k, region, |k, b, env| {
             let serial = b.notify_serial();
             let curve_ref = |e: EdgeId, kind: i64| crate::geom::object::ObjectRef {
