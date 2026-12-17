@@ -833,6 +833,43 @@ fn the_largest_piece_of_a_cut_body_keeps_its_name() {
     assert_eq!(saved.map(|k| k.len()), Some(1), "the cut saves the piece that kept the name");
 }
 
+/// #29302: a component copied with Paste New copies its cut with an empty record, so the copy's
+/// plate keeps its name on its own largest piece (802 mm³, the post's top 16 mm³ is the cut's), as
+/// the original does, and its record names the copy's plate.
+#[test]
+fn a_copied_component_gives_its_cut_bodys_name_to_the_largest_piece() {
+    let mut s = Session::default();
+    let c = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    let cid = c["component"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 2, "body_name": "Plate", "name": "Plate"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [9, 9, 1], "length": 2, "width": 2, "height": 6, "operation": "join", "targets": ["Plate"], "name": "Post"}),
+    );
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [-5, -5, 2.5], "length": 30, "width": 30, "height": 0.5, "operation": "cut", "targets": ["Plate"], "name": "Slab"}),
+    );
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let pn = run(&mut s, "component.paste_new", json!({"component": cid, "translate": [0, -40, 0]}));
+    let copied = pn["component"].as_u64().unwrap();
+    let state = s.model.state();
+    let volumes = |feature: u64| -> Vec<f64> {
+        state.bodies.iter().filter(|b| b.feature == feature).map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect()
+    };
+    for component in [cid, copied] {
+        let features: Vec<&solidcraft_doc::Feature> = s.doc.features.iter().filter(|f| f.component == component).collect();
+        let (plate, slab) = (features.first().unwrap(), features.iter().find(|f| solidcraft_doc::names_pieces_by_size(f)).unwrap());
+        let (kept, cut) = (volumes(plate.id), volumes(slab.id));
+        assert!(kept.len() == 1 && (kept[0] - 802.0).abs() < 1e-6, "component {component}: {kept:?}");
+        assert!(cut.len() == 1 && (cut[0] - 16.0).abs() < 1e-6, "component {component}: {cut:?}");
+        let record: Vec<u64> = slab.name_kept_by.iter().flatten().map(|(id, _)| *id).collect();
+        assert_eq!(record, [plate.id], "component {component}");
+    }
+}
+
 /// #29393: an Extrude cut with `keep_removed` keeps the material it takes from the body as a new
 /// body, named by `body_name`: the part of the target inside the tool, not the whole tool. A
 /// 40 × 20 × 10 plate, a 10 × 10 square half over its end cut 10 deep: 5 × 10 × 10 = 500 mm³ is

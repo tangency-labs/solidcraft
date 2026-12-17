@@ -2158,11 +2158,11 @@ fn the_piece_a_cut_gave_the_name_keeps_it_when_its_cut_face_is_named_anew() {
     assert!(has_volume(&s, "Plate", 804.0), "{}", volume_of(&s, "Plate"));
     let slab = s.doc.features.iter().find(|f| f.name == "Slab").unwrap();
     let (slab, record) = (slab.id, slab.name_kept_by.clone().unwrap_or_default());
-    let [key] = record.as_slice() else { panic!("{record:?}") };
+    let [(_, key)] = record.as_slice() else { panic!("{record:?}") };
     assert!(key.contains("#["), "{key}");
     run(&mut s, "timeline.edit", json!({"feature": "Post1", "set": {"height": "1"}}));
     let now = s.model.state().name_kept_by(slab).to_vec();
-    assert!(now.len() == 1 && !now[0].contains("#[") && solidcraft_doc::naming::strip_piece(key) == now[0], "{key} {now:?}");
+    assert!(now.len() == 1 && !now[0].1.contains("#[") && solidcraft_doc::naming::strip_piece(key) == now[0].1, "{key} {now:?}");
     assert!(has_volume(&s, "Plate", 802.0), "{}", volume_of(&s, "Plate"));
     assert!(has_volume(&s, "Plate (1)", 16.0), "{}", volume_of(&s, "Plate (1)"));
 }
@@ -2204,7 +2204,7 @@ fn a_cut_names_the_pieces_of_a_body_it_split_later_by_their_faces_not_by_another
     );
     let slab = s.doc.features.iter().find(|f| f.name == "Slab").unwrap();
     let (slab, record) = (slab.id, slab.name_kept_by.clone().unwrap_or_default());
-    let [key] = record.as_slice() else { panic!("{record:?}") };
+    let [(_, key)] = record.as_slice() else { panic!("{record:?}") };
     assert!(key.contains("#["), "{key}");
     assert!(has_volume(&s, "Plate", 804.0), "{}", volume_of(&s, "Plate"));
     assert!(has_volume(&s, "Other", 800.0 + 4.0 * 0.2), "{}", volume_of(&s, "Other"));
@@ -2220,6 +2220,76 @@ fn a_cut_names_the_pieces_of_a_body_it_split_later_by_their_faces_not_by_another
     assert!(has_volume(&s, "Plate", 804.0), "{}", volume_of(&s, "Plate"));
     assert!(has_volume(&s, "Other", 16.0), "{}", volume_of(&s, "Other"));
     assert!(has_volume(&s, "Other (1)", 802.0), "{}", volume_of(&s, "Other (1)"));
+}
+
+/// #29302: one cut through two bodies records a piece for each, and each body is matched against
+/// its own entry only. Box `A` (x -10 to 4) and box `B` (x -4 to 10) are cut at x 0 to 1: `A`'s
+/// larger piece is its left one (10 x 10 x 10 = 1,000 mm³ against 300), `B`'s its right one (900
+/// against 400). The faces the cut made carry no `#[...]`, so `A`'s offcut holds the key recorded
+/// for `B`'s piece: matched against the whole record, `A`'s name went to its offcut.
+#[test]
+fn a_cut_through_two_bodies_keeps_each_name_on_its_own_larger_piece() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [-10, 0, 0], "length": 14, "width": 10, "height": 10, "body_name": "A", "name": "A"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [-4, 0, 0], "length": 14, "width": 10, "height": 10, "operation": "new", "body_name": "B", "name": "B"}),
+    );
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [0, -5, -5], "length": 1, "width": 20, "height": 20, "operation": "cut", "targets": ["A", "B"], "name": "Slab"}),
+    );
+    assert!(has_volume(&s, "A", 1000.0) && has_volume(&s, "B", 900.0), "{} {}", volume_of(&s, "A"), volume_of(&s, "B"));
+    let id = |name: &str| s.doc.features.iter().find(|f| f.name == name).map(|f| f.id);
+    let (a, b) = (id("A").unwrap(), id("B").unwrap());
+    let record = s.doc.features.iter().find(|f| f.name == "Slab").and_then(|f| f.name_kept_by.clone()).unwrap_or_default();
+    let mut ids: Vec<u64> = record.iter().map(|(id, _)| *id).collect();
+    ids.sort();
+    assert_eq!(ids, [a.min(b), a.max(b)], "{record:?}");
+    assert!(record.iter().all(|(_, key)| !key.contains("#[")), "{record:?}");
+    // `A` made 12 tall: the cut is evaluated again from its record.
+    run(&mut s, "timeline.edit", json!({"feature": "A", "set": {"height": "12"}}));
+    assert!(has_volume(&s, "A", 1200.0) && has_volume(&s, "B", 900.0), "{} {}", volume_of(&s, "A"), volume_of(&s, "B"));
+    let mut again = solidcraft_doc::Model::new();
+    again.no_cache = true;
+    again.evaluate(&s.doc);
+    assert!((model_volume(&again, "A") - 1200.0).abs() < 1e-6, "{}", model_volume(&again, "A"));
+    assert!((model_volume(&again, "B") - 900.0).abs() < 1e-6, "{}", model_volume(&again, "B"));
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert!(has_volume(&reopened, "A", 1200.0) && has_volume(&reopened, "B", 900.0), "{} {}", volume_of(&reopened, "A"), volume_of(&reopened, "B"));
+}
+
+/// #29302: a design saved rolled back to before a cut whose record is still empty, with a body
+/// past the marker whose name was never pinned, stores the cut's piece as it opens, with the names
+/// it pins from the whole timeline: the plate's piece (802 mm³).
+#[test]
+fn a_design_opened_rolled_back_stores_the_piece_a_cut_past_the_marker_gave_the_name() {
+    let mut s = crate::session();
+    slabbed_plate(&mut s, &[[9.0, 9.0, 1.0]]);
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [40, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new", "body_name": "Extra", "name": "Extra"}),
+    );
+    let record = s.doc.features.iter().find(|f| f.name == "Slab").and_then(|f| f.name_kept_by.clone());
+    assert_eq!(record.as_ref().map(Vec::len), Some(1), "{record:?}");
+    let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let features = file["features"].as_array_mut().unwrap();
+    let at = features.iter().position(|f| f["name"] == "Slab").unwrap();
+    for f in features.iter_mut() {
+        if f["name"] == "Slab" {
+            f["name_kept_by"] = json!([]);
+        }
+        if f["name"] == "Extra" {
+            f["body_names"] = json!([]);
+        }
+    }
+    file["marker"] = json!(at);
+    let reopened = crate::session_opened_at(solidcraft_doc::Document::from_json(&file.to_string()).unwrap(), None, None);
+    let slab = reopened.doc.features.iter().find(|f| f.name == "Slab").unwrap();
+    assert_eq!(slab.name_kept_by, record);
 }
 
 /// #21552: a feature mirror that saws a body into pieces also orders its pieces by the faces

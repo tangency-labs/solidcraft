@@ -4129,13 +4129,23 @@ impl Session {
             })
             .map(|f| (f.id, f.body_names.clone(), f.kept_names.clone(), f.pattern_names_in_order))
             .collect();
+        // The pieces a cut past the marker first gave its split bodies' names to (#29302), stored
+        // only in a record still empty here.
+        let piece_pins: Vec<(u64, Vec<(u64, String)>)> = whole
+            .doc
+            .features
+            .iter()
+            .filter(|f| self.doc.feature(f.id).is_some_and(|mine| mine.name_kept_by.as_ref().is_some_and(Vec::is_empty)))
+            .filter_map(|f| Some((f.id, f.name_kept_by.clone().filter(|keys| !keys.is_empty())?)))
+            .collect();
         let reserve: Vec<String> = whole.doc.reserved_body_names.difference(&self.doc.reserved_body_names).cloned().collect();
-        if pins.is_empty() && reserve.is_empty() && link_pins.is_empty() {
+        if pins.is_empty() && piece_pins.is_empty() && reserve.is_empty() && link_pins.is_empty() {
             return;
         }
         // As `pin_body_names` stores names: the bodies keep the names they have, so no result
         // changes and none is evaluated again.
-        let renamed: Vec<u64> = pins.iter().map(|(id, ..)| *id).chain(link_pins.iter().map(|(id, ..)| *id)).collect();
+        let renamed: Vec<u64> =
+            pins.iter().map(|(id, ..)| *id).chain(piece_pins.iter().map(|(id, _)| *id)).chain(link_pins.iter().map(|(id, ..)| *id)).collect();
         let keep = self.model.pinned_prefix(&self.doc, &renamed);
         let doc = self.doc_mut();
         for (id, names, kept, in_order) in pins {
@@ -4143,6 +4153,11 @@ impl Session {
                 f.body_names = names;
                 f.kept_names = kept;
                 f.pattern_names_in_order = in_order;
+            }
+        }
+        for (id, keys) in piece_pins {
+            if let Some(f) = doc.feature_mut(id) {
+                f.name_kept_by = Some(keys);
             }
         }
         store_link_names(doc, link_pins);
