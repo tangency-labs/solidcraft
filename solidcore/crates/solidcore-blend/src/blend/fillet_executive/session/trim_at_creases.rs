@@ -1830,13 +1830,22 @@ impl SessionObjects<'_> {
                                 all_corners.push(vertex::point(&sheet, fv)?);
                             }
                         }
+                        let base_dom = surface.natural_uv_domain_with_nurb(k)?;
+                        let partial_rot = partial_revolution_rot_dir(surface);
                         let corners = end_continuation_corners(
                             &all_corners,
                             vertex_point,
                             other_vertex_point,
                         );
                         let surface = continued_surface(k, target, end_face, &corners, solver_tol)?;
-                        continued = surface.exact;
+                        let rot_grew = match partial_rot {
+                            Some(rot) => {
+                                let cont_dom = surface.surface.natural_uv_domain_with_nurb(k)?;
+                                domain_grew_along(base_dom, cont_dom, rot)
+                            }
+                            None => false,
+                        };
+                        continued = surface.exact && !rot_grew;
                         surface.surface
                     }
                 };
@@ -3889,6 +3898,48 @@ pub(super) fn with_target_env_of<R>(
     })?
 }
 
+/// The rotation parameter direction (`0 = u`, `1 = v`) of a partial surface of revolution
+/// (`Cone`/cylinder, `Sphere`, `Torus` spanning less than a full turn), or `None` for a full
+/// turn or any other surface kind.
+fn partial_revolution_rot_dir(surface: &Surface) -> Option<usize> {
+    let rev = match surface.kind() {
+        crate::surface::surface::SurfaceKind::Cone(c) => Some(c.rev()),
+        crate::surface::surface::SurfaceKind::Sphere(s) => Some(s.base()),
+        crate::surface::surface::SurfaceKind::Torus(t) => Some(t.base()),
+        _ => None,
+    }?;
+    let full = rev.end_angle_deg() - rev.start_angle_deg() >= 360.0 - crate::math::EFF_ZERO_SQRT;
+    (!full).then(|| usize::from(rev.swap_uv()))
+}
+
+/// Whether `continued` extends strictly past `base` along parameter direction `dir` (`0 = u`,
+/// `1 = v`). For a partial surface of revolution end face, growing the rotational direction means
+/// even the near-end fillet runs past the end face's angular boundary onto a neighbouring face,
+/// so the continued surface does not bound the fillet there.
+fn domain_grew_along(
+    base: crate::geom::extent2d::Extent2d,
+    continued: crate::geom::extent2d::Extent2d,
+    dir: usize,
+) -> bool {
+    let (b_lo, b_hi, c_lo, c_hi) = if dir == 0 {
+        (
+            base.min().x,
+            base.max().x,
+            continued.min().x,
+            continued.max().x,
+        )
+    } else {
+        (
+            base.min().y,
+            base.max().y,
+            continued.min().y,
+            continued.max().y,
+        )
+    };
+    let eps = 1.0e-9 * smos_max(b_hi - b_lo, 1.0);
+    c_lo < b_lo - eps || c_hi > b_hi + eps
+}
+
 /// Fillet-face corners used to size a non-planar end face's continuation at `end_vertex` (#34106):
 /// when the filleted edge has a distinct opposite vertex `other_vertex`, keep only corners at
 /// least as close to `end_vertex` as to `other_vertex` so opposite-end corners do not pull a
@@ -4706,5 +4757,16 @@ mod tests {
             vec![far_a, far_b],
             "empty near set must fall back to all corners"
         );
+
+        // Axial-only growth keeps a partial cylinder's angular span intact (false); angular
+        // growth past either boundary is flagged (true) so narrow rounds/coves refuse cleanly.
+        let base = crate::geom::extent2d::Extent2d::from_bounds(0.0, 0.25, 1.0, 0.75);
+        let axial_only = crate::geom::extent2d::Extent2d::from_bounds(0.0, -0.25, 1.0, 1.25);
+        let angular_hi = crate::geom::extent2d::Extent2d::from_bounds(0.0, 0.25, 2.0, 0.75);
+        let angular_lo = crate::geom::extent2d::Extent2d::from_bounds(-1.0, 0.25, 1.0, 0.75);
+        assert!(!domain_grew_along(base, axial_only, 0));
+        assert!(domain_grew_along(base, axial_only, 1));
+        assert!(domain_grew_along(base, angular_hi, 0));
+        assert!(domain_grew_along(base, angular_lo, 0));
     }
 }

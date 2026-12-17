@@ -335,40 +335,58 @@ fn a_chamfer_past_a_ball_pocket_s_opening_leaves_no_wall_in_it() {
     }
 }
 
-/// The same plate's front side alone, rounded 1.3, is refused naming the radius that fits: its
-/// round would overflow the wall and run on past its ends onto the corners' cylindrical walls,
-/// which do not cut it (an open end is cut only by a plane). A radius that fits keeps its rail
-/// on the wall, so is under the thickness: the kernel's estimate is the thickness less the fit
-/// margin (a thousand of the edge's tolerances, 0.01 here), 1.09, and the size named is the
-/// one next under the thickness that a search for the largest takes (its steps are 0.001 for
-/// a round asked at 1.3), 1.099, which builds (#27832: the refusal named 1.09 and the search
-/// then built 1.099).
+/// The same plate's front side alone, rounded 1.3 past the 1.1 thickness, now builds (#34106):
+/// its R = 8 upright corner cylinders continue axially past the bottom face to cut the
+/// overflowing round while staying inside their 90-degree angular spans (historically #27832
+/// checked a refusal here when open ends were cut only by planes; the corner arc alone right
+/// below still covers #27832's fit-search refusal at 1.099).
 #[test]
-fn a_plate_s_side_alone_rounded_past_its_thickness_is_refused_naming_its_thickness() {
-    use solidcore_ops::{Error, FitKind};
+#[allow(clippy::disallowed_methods)] // analytical closed-form integral oracle in test
+fn a_plate_s_side_alone_rounded_past_its_thickness_builds() {
     session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
     let h = 1.1;
     let (b, edges) = rounded_plate(h);
     let front = edges[0];
-    let size = match blend(&b, Blend::Round, &[front], &[1.3], &[], Corners::Filled) {
-        Err(Error::TooLarge {
-            size,
-            kind: FitKind::Radius,
-            ..
-        }) => size,
-        other => panic!("{other:?}"),
-    };
-    let margin = 1000.0 * edge_tolerance(&b.to_smb(false).unwrap(), front);
-    let step = solidcore_ops::fit_step(1.3);
-    assert!(step < margin, "{step} {margin}");
-    assert!(
-        (size - (h - step)).abs() <= 1e-10,
-        "{size} against {}",
-        h - step
-    );
-    blend(&b, Blend::Round, &[front], &[size], &[], Corners::Filled).unwrap();
+    let before = b.volume(1e-10).unwrap();
+    let made = blend(&b, Blend::Round, &[front], &[1.3], &[], Corners::Filled).unwrap();
+    assert_eq!(made.dropped, vec![false]);
     assert!(b.check(CheckLevel::All).unwrap().is_valid());
     assert_eq!(b.solid_count().unwrap(), 1);
+    let taken = before - b.volume(1e-10).unwrap();
+    // Exact removed volume for r = 1.3, h = 1.1 on the 60x40 plate with R = 8 upright corners:
+    // at height z = h - r + r sin(theta) (theta in [asin((r - h)/r), pi/2]), the round cuts
+    // depth y_lim = -20 + r(1 - cos(theta)), intersecting the R = 8 corners at u1 = y_lim + 12.
+    let (r, rc, straight) = (1.3_f64, 8.0_f64, 44.0_f64);
+    let antideriv = |u: f64| -> f64 {
+        let clamped = (u / rc).clamp(-1.0, 1.0);
+        0.5 * (u * (rc * rc - u * u).max(0.0).sqrt() + rc * rc * clamped.asin())
+    };
+    let f0 = antideriv(-rc);
+    let (t0, t1) = (((r - h) / r).asin(), std::f64::consts::FRAC_PI_2);
+    let n = 1000usize;
+    let step = (t1 - t0) / n as f64;
+    let integrand = |theta: f64| -> f64 {
+        let c = theta.cos();
+        let u1 = (-8.0 + r * (1.0 - c)).min(0.0);
+        (straight * (u1 + rc) + 2.0 * (antideriv(u1) - f0)) * r * c
+    };
+    let expected: f64 = (0..=n)
+        .map(|i| {
+            let w = match i {
+                0 => 1.0,
+                _ if i == n => 1.0,
+                _ if i % 2 == 1 => 4.0,
+                _ => 2.0,
+            };
+            w * integrand(t0 + i as f64 * step)
+        })
+        .sum::<f64>()
+        * step
+        / 3.0;
+    assert!(
+        (taken - expected).abs() < 1e-4,
+        "taken={taken:.9} expected={expected:.9}"
+    );
 }
 
 /// A single corner arc on the same plate should give the usable radius when the
