@@ -802,10 +802,15 @@ impl PathScope {
             };
             let roots = if roots.is_empty() { "none".into() } else { roots.join(", ") };
             if let Some(r) = self.rejected.iter().find(|r| names_root(r)) {
-                let named = if self.assistant { "in Preferences > Assistant > Allowed folders (or with `--allow-path`)" } else { "with `--allow-path`" };
+                let named =
+                    if self.assistant { "in Preferences > Assistant > Allowed folders (or with `--allow-path`)" } else { "with `--allow-path`" };
                 return Error::new(
                     ErrorKind::PermissionDenied,
-                    format!("{path}: outside the folders this agent may use ({roots}); the folder {} was named {named} but {}, so it was left out", r.path.display(), r.reason),
+                    format!(
+                        "{path}: outside the folders this agent may use ({roots}); the folder {} was named {named} but {}, so it was left out",
+                        r.path.display(),
+                        r.reason
+                    ),
                 );
             }
             let allow = if self.assistant {

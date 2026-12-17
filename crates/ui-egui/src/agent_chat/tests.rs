@@ -937,7 +937,12 @@ fn a_bridged_request_may_save_in_the_chat_working_folder() {
     let scope = crate::control::request_scope_for_request(&session, "engine.execute", &params, true).unwrap().unwrap();
     assert!(scope.check_new(&target.to_string_lossy()).is_ok());
     let err = scope.check_new(&elsewhere.join("bracket.sc").to_string_lossy()).unwrap_err().to_string();
-    assert!(err.contains("outside the folders this agent may use") && err.contains("Preferences > Assistant > Allowed folders") && err.contains("--allow-path"), "{err}");
+    assert!(
+        err.contains("outside the folders this agent may use")
+            && err.contains("Preferences > Assistant > Allowed folders")
+            && err.contains("--allow-path"),
+        "{err}"
+    );
     // Outside a chat turn the same folders refuse with the flag alone.
     let scope = crate::control::request_scope_for_request(&session, "engine.execute", &params, false).unwrap().unwrap();
     let err = scope.check_new(&elsewhere.join("bracket.sc").to_string_lossy()).unwrap_err().to_string();
