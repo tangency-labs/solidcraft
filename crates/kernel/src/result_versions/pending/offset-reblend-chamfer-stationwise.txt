@@ -1,0 +1,1 @@
+offset: a constant-distance chamfer reblended by Move or Offset Faces holds its setbacks at every station on an open chain or single curved edge whose wedge varies (T-7073)
