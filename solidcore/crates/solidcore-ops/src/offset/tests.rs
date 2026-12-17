@@ -11091,6 +11091,97 @@ mod drafts {
         .unwrap());
     }
 
+    /// The seam edges of a body, as the helper judges them: how many edges between two
+    /// distinct faces it joins, and how many it keeps apart.
+    fn seam_verdicts(
+        brep: &mut solidcore::topology::Brep,
+        k: &solidcore::Kernel,
+    ) -> (usize, usize) {
+        let mut seen = std::collections::BTreeSet::new();
+        let (mut joined, mut apart) = (0, 0);
+        for f in solidcore::topology::brep::p1::faces(brep, None).unwrap() {
+            for e in solidcore::topology::face::p4::edges(brep, f, None, false, None).unwrap() {
+                let faces = solidcore::topology::edge::faces(brep, e, None).unwrap();
+                let [x, y] = faces.as_slice() else { continue };
+                if x == y || !seen.insert(format!("{e:?}")) {
+                    continue;
+                }
+                if solidcore::topology::edge::joins_faces_across_a_seam(k, brep, e, *x, *y).unwrap()
+                {
+                    joined += 1;
+                } else {
+                    apart += 1;
+                }
+            }
+        }
+        (joined, apart)
+    }
+
+    /// Two quarter-turn sheets of one cylinder, 0 to 90 and 90 to 180 degrees, sewn along
+    /// their shared line: the same radius and axis, the shared edge at the end of one
+    /// face's own domain and the start of the other's, yet neither surface spans a turn,
+    /// so the edge is a real split and not a seam.
+    #[test]
+    fn two_quarter_turns_of_one_cylinder_are_not_a_seam() {
+        use crate::sweep::{revolve, Curve};
+        all_fixes();
+        let quarter = |from: [f64; 3]| {
+            revolve(
+                &[Curve::Line {
+                    start: from,
+                    end: [from[0], from[1], 5.0],
+                }],
+                [0.0; 3],
+                [0.0, 0.0, 1.0],
+                PI / 2.0,
+                false,
+            )
+            .unwrap()
+        };
+        let a = quarter([3.0, 0.0, 0.0]);
+        let c = quarter([0.0, 3.0, 0.0]);
+        let sewn = crate::stitch::sew(&[&a, &c], 1e-6).unwrap();
+        let k = solidcore::Kernel::default();
+        let mut brep = sewn.body.lock();
+        let (joined, apart) = seam_verdicts(&mut brep, &k);
+        assert_eq!(joined, 0);
+        assert!(apart >= 1);
+    }
+
+    /// A whole-turn wall that holds its sweep in the NURBS v (the face's parameters swapped)
+    /// keeps its seam: the splitter's seam edge between the two pieces still joins them.
+    #[test]
+    fn a_swapped_full_turn_still_joins_across_its_seam() {
+        all_fixes();
+        let b = make_cylinder([0.0, 0.0, 0.0], 3.0, 5.0).unwrap();
+        let o = order(&b);
+        let wall = face(&b, &o, |bx| bx.max().z > 4.0 && bx.min().z < 1.0);
+        let cut = crate::split::Tool {
+            surface: solidcore_record::brep::Surface::Plane {
+                origin: [1.0, 0.0, 0.0],
+                u_axis: [0.0, 1.0, 0.0],
+                v_axis: [0.0, 0.0, 1.0],
+            },
+            domain: [[-4.0, 4.0], [-1.0, 6.0]],
+        };
+        let (b, _) = crate::split::split_faces(&b, &o, &[wall], &[cut])
+            .unwrap()
+            .unwrap();
+        let k = solidcore::Kernel::default();
+        let mut brep = b.lock();
+        let before = seam_verdicts(&mut brep, &k);
+        for f in solidcore::topology::brep::p1::faces(&brep, None).unwrap() {
+            let wall = brep.face(f).unwrap().surface.as_ref().is_some_and(|s| {
+                matches!(s.kind(), solidcore::surface::surface::SurfaceKind::Cone(_))
+            });
+            if wall {
+                solidcore::topology::face::p1::swap_uv(&k, &mut brep, f).unwrap();
+            }
+        }
+        assert_eq!(before.0, 1);
+        assert_eq!(seam_verdicts(&mut brep, &k).0, 1);
+    }
+
     /// A real split of one whole cylinder wall is not a seam: a Ø6 cylinder whose wall is cut
     /// by a plane off its axis, the two pieces holding the one stored surface (a full
     /// turn). The two cuts lie off the ends of the stored turn, so neither joins the pieces; the
