@@ -624,6 +624,7 @@ parts.fastener .at Point3
 parts.fastener .at[] Point3
 parts.fastener .picks[]<BorePick>.point Point3
 parts.fastener .point Point3
+parts.hole_size .picks[]<BorePick>.point Point3
 parts.insert .at Point3
 parts.insert .at[] Point3
 parts.insert .picks[]<BorePick>.point Point3
@@ -996,6 +997,7 @@ sketch.extend .at<SketchPickPoint> Point2
 sketch.extend .at<SketchPickPoint> Point3
 sketch.extend .at[]<SketchPickPoint> Point2
 sketch.extend .at[]<SketchPickPoint> Point3
+sketch.fillet .at Point2
 sketch.fillet .radius LengthExpr
 sketch.include_3d .ref<ProjectRefs><ProjectRef>.edge Point3
 sketch.include_3d .ref<ProjectRefs><ProjectRef>.face Point3
@@ -1044,6 +1046,8 @@ sketch.line3d .points<DrawnPoints>[]<PointExpr3>.y LengthExpr
 sketch.line3d .points<DrawnPoints>[]<PointExpr3>.z LengthExpr
 sketch.line3d .points<DrawnPoints>[]<PointExpr3>[] LengthExpr
 sketch.move .center<SketchPointOrId> Point2
+sketch.move .spatial<SpatialMoveParams>.center Point3
+sketch.move .spatial<SpatialMoveParams>.translate Move3
 sketch.move .translate Move2
 sketch.move3d .by Point3
 sketch.move3d .to Point3
@@ -1629,6 +1633,8 @@ surface.patch .continuity[].edge Point3
 surface.patch .edges[] Point3
 surface.patch .points[] Point3
 surface.patch .profiles<Profiles>[].point Point2
+surface.rebuild .faces<RebuildFaces>[] Point3
+surface.rebuild .tolerance LengthExpr
 surface.reverse_normal .faces[] Point3
 surface.revolve .axis<RevolveAxis>.edge Point3
 surface.revolve .axis<RevolveAxis>.face Point3
