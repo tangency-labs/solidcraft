@@ -304,7 +304,7 @@ fn a_round_widening_through_the_sheet_in_an_inside_corner_of_a_cut_out_is_refuse
 }
 
 /// What a sheet can't keep is refused, and the sheet stays as it was: a blind drill point and a
-/// chamfered face edge (walls not square to the sheet), a notch through a bend from the edge.
+/// chamfered face edge (walls not square to the sheet).
 #[test]
 fn cuts_a_sheet_cannot_keep_are_refused_with_the_reason() {
     let refused = |cmd: &str, p: Value| {
@@ -319,8 +319,6 @@ fn cuts_a_sheet_cannot_keep_are_refused_with_the_reason() {
     assert!(e.contains("not square to the sheet"), "{e}");
     let e = refused("solid.chamfer", json!({"edges": [[50, 60, T]], "distance": 0.5}));
     assert!(e.contains("chamfers an edge of the sheet's outline across the thickness"), "{e}");
-    let e = refused("solid.box", json!({"corner": [45, -10, -10], "length": 10, "width": 15, "height": 50, "operation": "cut"}));
-    assert!(e.contains("reaches the edge of") && e.contains("across a bend"), "{e}");
 }
 
 /// A round on an edge of the sheet's outline across the thickness (#19688), on a flat sheet,
@@ -1066,6 +1064,67 @@ fn a_notch_cut_across_a_bend_from_the_flats_edge_folds_with_the_sheet() {
     run(&mut s, "solid.box", json!({"corner": [lo.x, lo.y, -10], "length": hi.x - lo.x, "width": hi.y - lo.y, "height": 20, "operation": "cut"}));
     run(&mut s, "sheet.refold", json!({}));
     assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{} vs {want}", exact_volume(&s));
+}
+
+/// A square notch cut across a bend from the sheet's edge while it is folded — square through
+/// the plate, the bend and the flange, open past the flange's end — takes what the same notch
+/// drawn on the flat takes: the flat's outline loses the notch, open at the edge, with no new
+/// cut-out, and unfolding and folding again holds the same volume.
+#[test]
+fn a_square_notch_across_a_bend_from_the_edge_folds_with_the_flat() {
+    let f = Flanged::new();
+    let (v0, before) = f.cut(Vec::new());
+    let (want, drawn) = f.cut(vec![f.rect([45.0, 55.0], [-1.0, 100.0])]);
+    let mut s = plate();
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, T]], "height": 20}));
+    assert!((exact_volume(&s) - v0).abs() < 1e-6 * v0, "{} vs {v0}", exact_volume(&s));
+    let (outline0, cutouts0) = flat_outline(&mut s);
+    run(&mut s, "solid.box", json!({"corner": [45, -10, -10], "length": 10, "width": 15, "height": 50, "operation": "cut"}));
+    assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{} vs {want}", exact_volume(&s));
+    let (outline, cutouts) = flat_outline(&mut s);
+    assert_eq!(cutouts, cutouts0, "no new cut-out");
+    let area = |sheet: &solidcraft_doc::SurfaceSheet| sheet.regions.iter().map(|r| r.area()).sum::<f64>();
+    let lost = area(&before) - area(&drawn);
+    assert!(lost > 0.0 && (outline0 - outline - lost).abs() < 1e-6 * lost, "flat outline lost {} of {lost}", outline0 - outline);
+    run(&mut s, "sheet.unfold", json!({}));
+    run(&mut s, "sheet.refold", json!({}));
+    assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "after refold: {} vs {want}", exact_volume(&s));
+}
+
+/// A sheet doubled by a mirror combined across a plane square to its flat (two flanges, four
+/// bends in the doubled sheet) takes a square notch cut across a bend of one half as the half
+/// does: the flat keeps both halves and loses the notch from its outline, open at the edge.
+#[test]
+fn a_square_notch_across_a_bend_of_a_mirror_doubled_sheet_folds_with_the_flat() {
+    let f = Flanged::new();
+    let (v0, before) = f.cut(Vec::new());
+    let (vcut, drawn) = f.cut(vec![f.rect([45.0, 55.0], [-1.0, 100.0])]);
+    let lost_volume = v0 - vcut;
+    let area = |sheet: &solidcraft_doc::SurfaceSheet| sheet.regions.iter().map(|r| r.area()).sum::<f64>();
+    let lost = area(&before) - area(&drawn);
+    let mut one = plate();
+    run(&mut one, "sheet.flange", json!({"edges": [[50, 0, T], [50, 60, T]], "height": 20}));
+    let v_half = exact_volume(&one);
+    let mut s = plate();
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, T], [50, 60, T]], "height": 20}));
+    let body = s.model.state().surface_sheets[0].body.clone();
+    run(&mut s, "solid.mirror", json!({"bodies": [body], "plane": "YZ", "combine": true}));
+    let v_before = exact_volume(&s);
+    assert!((v_before - 2.0 * v_half).abs() < 1e-6 * v_before, "{v_before} vs twice {v_half}");
+    let (outline0, cutouts0) = flat_outline(&mut s);
+    assert_eq!(flat(&mut s)["bends"].as_array().map(Vec::len), Some(4), "four bends");
+    assert_eq!(flat(&mut s)["outline"].as_array().map(Vec::len), Some(1), "one closed outline");
+    run(&mut s, "solid.box", json!({"corner": [45, -10, -10], "length": 10, "width": 15, "height": 50, "operation": "cut"}));
+    let want = v_before - lost_volume;
+    assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{} vs {want}", exact_volume(&s));
+    let (outline, cutouts) = flat_outline(&mut s);
+    assert_eq!(cutouts, cutouts0, "no new cut-out");
+    assert!((outline0 - outline - lost).abs() < 1e-6 * lost, "flat outline lost {} of {lost}", outline0 - outline);
+    assert_eq!(flat(&mut s)["outline"].as_array().map(Vec::len), Some(1), "still one closed outline");
+    assert_eq!(flat(&mut s)["bends"].as_array().map(Vec::len), Some(5), "the cut bend splits in two");
+    run(&mut s, "sheet.unfold", json!({}));
+    run(&mut s, "sheet.refold", json!({}));
+    assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "after refold: {} vs {want}", exact_volume(&s));
 }
 
 /// A fold beside a flange whose bend a notch took away, cut while the sheet was unfolded, is
