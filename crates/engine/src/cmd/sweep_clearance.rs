@@ -20,6 +20,7 @@ use super::CommandSpec;
 use super::clearance::PairCache;
 use crate::params::{bad, direction3, num, string_list};
 use crate::schema::clearance::MAX_CLEARANCE;
+use crate::schema::motion_analysis::DeclaredPair;
 use crate::schema::sweep_clearance::{MAX_IGNORED, MAX_STEPS, SweepClearance, SweepClearanceParams, SweepPair};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -41,7 +42,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Sweep Clearance",
          ignore_after_contact?: [body, occurrence or [a, b] pair] (such pairs are not tried again after their first contact) \
          → pairs: [{a (a body of the occurrence), b, min_clearance (least distance over the positions, 0 when they overlap or touch; null when none could be measured), at (the first position where it is reached), \
          overlap_intervals: [[first, last]…] (runs of consecutive positions in contact, in sweep order), first_contact (the first position in contact, refined with contact_tolerance; null when never), unchecked_steps}] (the nearest first); \
-         steps (positions tried); pairs_tested; pairs_culled (left out: their boxes, swept over the whole travel, stay farther apart than the clearance); measurements; refinement_truncated (only when true: the measurements ran out before every first_contact reached contact_tolerance, so some are the middle of a wider interval); elapsed_ms. \
+         intended?: [{a, b, reason}] (pairs declared intended, for the session or saved in the design with assembly.intended_contact.add: not tested); steps (positions tried); pairs_tested; pairs_culled (left out: their boxes, swept over the whole travel, stay farther apart than the clearance); measurements; refinement_truncated (only when true: the measurements ran out before every first_contact reached contact_tolerance, so some are the middle of a wider interval); elapsed_ms. \
          Each position is tried on a copy: the design is not changed; contact sets do not stop a joint",
     )];
 
@@ -444,6 +445,17 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let pairs_culled = (moving.len() * candidates.len()).saturating_sub(tested.len());
+    // Pairs declared intended, for the session or saved in the design (#32248), are not tested:
+    // listed apart, with why.
+    let declared = super::interference::Declared::new(s);
+    let mut intended = Vec::new();
+    tested.retain(|(a, b)| match declared.reason(a, b) {
+        Some(reason) => {
+            intended.push(DeclaredPair { a: a.clone(), b: b.clone(), reason: reason.to_string() });
+            false
+        }
+        None => true,
+    });
     if tested.len() > MAX_PAIRS {
         return Err(bad(CMD, format!("{} pairs to test, at most {MAX_PAIRS}: narrow `against`", tested.len())));
     }
@@ -582,6 +594,7 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
     let reply = SweepClearance {
         pairs_tested: pairs.len(),
         pairs,
+        intended,
         steps: positions.len(),
         pairs_culled,
         measurements,
