@@ -138,6 +138,8 @@ pub(crate) fn inspect(app: &SolveApp) -> Value {
         "pixels_per_point": state.pixels_per_point,
         "icon": icon(app),
         "hosting": state.hosted.is_some(),
+        // The app in a window of its own, or moving there.
+        "in_window": state.hosted.as_ref().is_some_and(|hosted| hosted.host.is_undocked()),
         // How many times SolidCraft gave the app its view (`view.set`).
         "view_serial": state.hosted.as_ref().and_then(|hosted| hosted.host.with_session_ref(|session| session.view_serial())),
         // SolidCraft's own ribbon card, where the app's ribbon shows while its workspace does.
@@ -190,8 +192,11 @@ struct Hosted {
     /// closed by its user.
     in_window: bool,
     /// How the app last left a window of its own, for this frame to act on: docked back (its
-    /// workspace shows again), or closed there (it is closed here too).
+    /// workspace shows again), its window closed (it is kept, hidden), or stopped there.
     left_window: Option<LeftWindow>,
+    /// The move back the session asked of the app whose window was closed: its answer shows
+    /// nothing ([`HostEvent::UndockClosed`]).
+    closing: Option<u64>,
     /// The app's MCP tools, for SolidCraft's agents (feature `mcp`).
     agents: agents::Agents,
     /// The icon the app's session gave, not yet kept ([`keep_icon`]).
@@ -470,6 +475,7 @@ fn open(app: &mut SolveApp, which: DockApp, tool_sets: Vec<String>) -> Result<St
         panel_at: None,
         in_window: false,
         left_window: None,
+        closing: None,
         agents: agents::Agents::default(),
         given_icon: None,
     });
@@ -590,10 +596,16 @@ pub(crate) fn frame(app: &mut SolveApp, ctx: &egui::Context) {
         state.ctx = Some(ctx.clone());
     }
     // Back from a window of its own: docked, its workspace shows again with it inside; its window
-    // closed, it is closed, and the window stays in its own workspace (never an empty panel).
+    // closed, it is kept, hidden, and the window stays in its own workspace until the user
+    // chooses the app's again (never an empty panel); stopped there, it is closed.
     match state.hosted.as_mut().and_then(|hosted| hosted.left_window.take()) {
         Some(LeftWindow::Docked) => state.shown = true,
-        Some(LeftWindow::Closed) => {
+        Some(LeftWindow::Kept) => {
+            state.shown = false;
+            let text = tr!(app, "ui.dock_window_kept", app = LABEL).to_string();
+            app.set_localized_status(text, false);
+        }
+        Some(LeftWindow::Stopped) => {
             close(app);
             let text = tr!(app, "ui.dock_window_closed", app = LABEL).to_string();
             app.set_localized_status(text, false);
@@ -812,8 +824,10 @@ fn take_events(delegated: &mut solidcraft_control::Delegations, hosted: &mut Hos
 enum LeftWindow {
     /// Docked back into SolidCraft.
     Docked,
-    /// Its window was closed: it is gone.
-    Closed,
+    /// Its window was closed: it is kept, docked again and hidden.
+    Kept,
+    /// It stopped in its window: it is gone.
+    Stopped,
 }
 
 /// A move of the app's into a window of its own or back is done (`result`): the control request
@@ -860,7 +874,7 @@ fn handle_events(delegated: &mut solidcraft_control::Delegations, hosted: &mut H
                 hosted.guest_runs.clear();
                 unanswered(delegated, hosted, "stopped");
                 if hosted.in_window {
-                    hosted.left_window = Some(LeftWindow::Closed);
+                    hosted.left_window = Some(LeftWindow::Stopped);
                 }
                 hosted.stopped = Some(reason);
             }
@@ -894,9 +908,20 @@ fn handle_events(delegated: &mut solidcraft_control::Delegations, hosted: &mut H
                     said.push((tr!("ui.dock_move_failed", app = label, reason = &e.to_string()).to_string(), true));
                 }
             }
-            // The user closed the app's window of its own: the app closes, as a window's app does,
-            // and the window stays in its own workspace (on the web the page is gone already).
-            HostEvent::UndockClosed => hosted.left_window = Some(LeftWindow::Closed),
+            // The user closed the app's window of its own: the app is kept, hidden (the session docks
+            // it back, or keeps a page's state for the next), and the window stays in its own
+            // workspace.
+            HostEvent::UndockClosed { docking } => {
+                hosted.closing = docking;
+                hosted.left_window = Some(LeftWindow::Kept);
+            }
+            // The move back of a closed window's app shows nothing; it says only a refusal.
+            HostEvent::Docked { req, result } if hosted.closing == Some(req) => {
+                hosted.closing = None;
+                if let Err(failure) = result {
+                    said.push((tr!("ui.dock_move_failed", app = label, reason = &failure.to_string()).to_string(), true));
+                }
+            }
             // The answer to a control request's move completes its reply; one the window made itself
             // says only a refusal.
             HostEvent::Docked { req, result } => {
@@ -1031,6 +1056,11 @@ const DESIGN_SETTLE: Duration = Duration::from_millis(500);
 struct DesignSharing {
     given: Option<DesignKey>,
     pending: Option<(DesignKey, web_time::Instant)>,
+    /// The design being written for the app, the newest change taken while it is cancelled, and
+    /// the bodies the last design was written with (away while a worker writes one).
+    writing: Option<DesignWriting>,
+    next: Option<DesignSnapshot>,
+    encodings: Option<solidcraft_engine::io::BodyEncodings>,
 }
 
 impl DesignSharing {
@@ -1071,6 +1101,7 @@ impl DesignSharing {
 /// The design's file as SolidCraft would save it now, with its name as its tab shows it, and where
 /// it is saved when that file holds it (no unsaved changes).
 fn share_design(app: &mut SolveApp, now: bool) {
+    deliver_design(app);
     let Some(hosted) = &mut app.dock_workspace.hosted else { return };
     if !hosted.speaks(craft_dock::protocol::DESIGN) {
         return;
@@ -1082,13 +1113,247 @@ fn share_design(app: &mut SolveApp, now: bool) {
     if !hosted.design.due(&key, now, ctx.as_ref()) {
         return;
     }
+    // On the window's thread only what the design is now (its document and its model, shared with
+    // the session); the container is written by a job ([`DesignWriting`]).
+    let taken = web_time::Instant::now();
+    let parts = app.session.app_container();
     let name = crate::documents::tab_name(app, &app.session);
     let kept = app.session.path.clone().filter(|_| !key.4);
-    let bytes = app.session.design_container(solidcraft_engine::io::DesignCompression::Fast, false, false).map_err(|e| e.to_string());
     let Some(hosted) = &mut app.dock_workspace.hosted else { return };
-    let design = craft_dock::DesignId(key.1);
-    hosted.design.given = Some(key);
+    hosted.design.given = Some(key.clone());
+    let snapshot = DesignSnapshot { key, name, kept, taken, parts: parts.map_err(|e| e.to_string()) };
+    // The newest wins: one being written is cancelled, and this one written once it has stopped.
+    if let Some(encodings) = hosted.design.writing.as_mut().and_then(DesignWriting::cancel) {
+        hosted.design.encodings = Some(encodings);
+    }
+    hosted.design.next = Some(snapshot);
+    deliver_design(app);
+}
+
+/// The design as it was when it changed, for a job to write ([`DesignWriting`]).
+struct DesignSnapshot {
+    key: DesignKey,
+    name: String,
+    kept: Option<String>,
+    /// When the window took it: how long that took is the window's.
+    taken: web_time::Instant,
+    parts: Result<solidcraft_engine::AppContainer, String>,
+}
+
+/// How long one slice of a design's writing runs on the window's thread when it runs there: 4-8 ms
+/// leave a 60 Hz frame (16.7 ms) the rest for SolidCraft's own drawing. On a worker, how often it
+/// looks whether it was cancelled.
+const DESIGN_SLICE: Duration = Duration::from_millis(6);
+
+/// A design being written for the app: what it is, how long the window spent on it, and its job.
+struct DesignWriting {
+    key: DesignKey,
+    name: String,
+    kept: Option<String>,
+    began: web_time::Instant,
+    /// The window's own time on it (taking it, and every slice run here), its longest slice and
+    /// the longest frame SolidCraft drew while it was written, in milliseconds.
+    window_ms: f64,
+    longest_slice_ms: f64,
+    longest_frame_ms: f64,
+    /// Its longest step, wherever it ran, and the stage it was of.
+    longest_step: Longest,
+    job: DesignJob,
+}
+
+/// The longest step of a design's job so far, in milliseconds, and its stage
+/// ([`solidcraft_engine::io::LiveDesign::step`]).
+#[derive(Clone, Copy, Default)]
+struct Longest(f64, &'static str);
+
+impl Longest {
+    /// Run `job` while there is time before `until`, timing each step into this.
+    fn step(&mut self, job: &mut solidcraft_engine::io::LiveDesign, until: web_time::Instant) -> Option<Result<Vec<u8>, String>> {
+        let mut last = web_time::Instant::now();
+        let mut timed = *self;
+        let mut took = |ran: &'static str| {
+            let now = web_time::Instant::now();
+            let ms = now.duration_since(last).as_secs_f64() * 1000.0;
+            if ms > timed.0 {
+                timed = Longest(ms, ran);
+            }
+            last = now;
+            now
+        };
+        let bytes = job.step(&mut |ran| took(ran) < until);
+        took("finish");
+        *self = timed;
+        bytes.map(|bytes| bytes.map_err(|e| e.to_string()))
+    }
+}
+
+/// Where a design's job runs: on a worker to its end, or here a slice at a time (a page in the
+/// browser gives Rust no thread of its own). The job is the same.
+enum DesignJob {
+    Here(solidcraft_engine::io::LiveDesign),
+    Worker {
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        done: std::sync::mpsc::Receiver<(Option<Result<Vec<u8>, String>>, solidcraft_engine::io::BodyEncodings, Longest)>,
+    },
+    /// Cancelled here, or its design could not be taken: nothing to wait for.
+    Stopped,
+}
+
+impl DesignWriting {
+    /// Begin writing `snapshot` with the last design's `encodings`, on a worker when one starts,
+    /// else here; `ctx` is woken when it is done.
+    fn begin(
+        snapshot: DesignSnapshot,
+        encodings: solidcraft_engine::io::BodyEncodings,
+        ctx: Option<egui::Context>,
+    ) -> (Self, Option<solidcraft_engine::io::BodyEncodings>) {
+        let DesignSnapshot { key, name, kept, taken, parts } = snapshot;
+        let window_ms = taken.elapsed().as_secs_f64() * 1000.0;
+        let began = web_time::Instant::now();
+        let writing = |job| DesignWriting {
+            key: key.clone(),
+            name: name.clone(),
+            kept: kept.clone(),
+            began,
+            window_ms,
+            longest_slice_ms: 0.0,
+            longest_frame_ms: 0.0,
+            longest_step: Longest::default(),
+            job,
+        };
+        let container = match parts {
+            Ok(container) => container,
+            Err(reason) => {
+                log::warn!("dock: the design could not be taken for the app: {reason}");
+                return (writing(DesignJob::Stopped), Some(encodings));
+            }
+        };
+        // A refused thread drops what it was given, so the job is kept where both sides reach it.
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(container.job(encodings))));
+        let take = |slot: &std::sync::Mutex<Option<solidcraft_engine::io::LiveDesign>>| {
+            slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+        };
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, done) = std::sync::mpsc::channel();
+        let (theirs, stop) = (slot.clone(), cancel.clone());
+        let started = crate::worker::spawn("dock-design", move || {
+            let Some(mut job) = take(&theirs) else { return };
+            let mut longest = Longest::default();
+            let bytes = loop {
+                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    break None;
+                }
+                if let Some(bytes) = longest.step(&mut job, web_time::Instant::now() + DESIGN_SLICE) {
+                    break Some(bytes);
+                }
+            };
+            let _ = tx.send((bytes, job.into_encodings(), longest));
+            if let Some(ctx) = ctx {
+                ctx.request_repaint();
+            }
+        });
+        match started {
+            Ok(()) => (writing(DesignJob::Worker { cancel, done }), None),
+            Err(_) => match take(&slot) {
+                Some(job) => (writing(DesignJob::Here(job)), None),
+                None => (writing(DesignJob::Stopped), None),
+            },
+        }
+    }
+
+    /// Stop writing: a worker stops at its next look (and gives its encodings back then), a job
+    /// here at once, its encodings returned.
+    fn cancel(&mut self) -> Option<solidcraft_engine::io::BodyEncodings> {
+        match std::mem::replace(&mut self.job, DesignJob::Stopped) {
+            DesignJob::Here(job) => Some(job.into_encodings()),
+            DesignJob::Worker { cancel, done } => {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.job = DesignJob::Worker { cancel, done };
+                None
+            }
+            DesignJob::Stopped => None,
+        }
+    }
+}
+
+/// Write on the design being written for the app (a slice of it, when it is written here), and
+/// give it to the app once written, unless a newer one waits: then that one is written instead.
+fn deliver_design(app: &mut SolveApp) {
+    let frame_ms = app.frame_ms;
+    let ctx = app.dock_workspace.ctx.clone();
+    let Some(hosted) = &mut app.dock_workspace.hosted else { return };
+    let sharing = &mut hosted.design;
+    // What the job ended with, once it has: the bytes (`None` when cancelled) and the encodings.
+    let mut ended: Option<(Option<Result<Vec<u8>, String>>, Option<solidcraft_engine::io::BodyEncodings>)> = None;
+    if let Some(writing) = &mut sharing.writing {
+        writing.longest_frame_ms = writing.longest_frame_ms.max(frame_ms);
+        match &mut writing.job {
+            DesignJob::Here(job) => {
+                let start = web_time::Instant::now();
+                let bytes = writing.longest_step.step(job, start + DESIGN_SLICE);
+                let slice_ms = start.elapsed().as_secs_f64() * 1000.0;
+                writing.window_ms += slice_ms;
+                writing.longest_slice_ms = writing.longest_slice_ms.max(slice_ms);
+                match bytes {
+                    Some(bytes) => {
+                        let DesignJob::Here(job) = std::mem::replace(&mut writing.job, DesignJob::Stopped) else { return };
+                        ended = Some((Some(bytes), Some(job.into_encodings())));
+                    }
+                    None => {
+                        if let Some(ctx) = &ctx {
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+            }
+            DesignJob::Worker { done, .. } => match done.try_recv() {
+                Ok((bytes, encodings, longest)) => {
+                    writing.longest_step = longest;
+                    ended = Some((bytes, Some(encodings)));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => ended = Some((Some(Err("the worker writing it stopped".to_owned())), None)),
+            },
+            DesignJob::Stopped => ended = Some((None, None)),
+        }
+    }
+    let delivered = match ended {
+        Some((bytes, encodings)) => {
+            if let Some(encodings) = encodings {
+                sharing.encodings = Some(encodings);
+            }
+            sharing.writing.take().map(|writing| (writing, bytes))
+        }
+        None => None,
+    };
+    // The next design begins once nothing is written, with the encodings the last one left (a
+    // worker that gave none back leaves none).
+    if sharing.writing.is_none()
+        && let Some(next) = sharing.next.take()
+    {
+        let (writing, back) = DesignWriting::begin(next, sharing.encodings.take().unwrap_or_default(), ctx.clone());
+        sharing.encodings = back;
+        sharing.writing = Some(writing);
+        // An idle page draws no frame: the job written here needs the next one.
+        if let Some(ctx) = &ctx {
+            ctx.request_repaint();
+        }
+    }
+    let Some((writing, Some(bytes))) = delivered else { return };
+    // A newer design is written now: this one, overtaken, goes nowhere.
+    if sharing.writing.is_some() {
+        return;
+    }
+    let DesignWriting { key, name, kept, began, window_ms, longest_slice_ms, longest_frame_ms, longest_step: Longest(step_ms, stage), .. } = writing;
+    if let Ok(bytes) = &bytes {
+        log::info!(
+            "dock: the design written for the app in {:.0} ms: {} bytes; the window spent {window_ms:.0} ms on it, its longest slice {longest_slice_ms:.1} ms; the longest frame meanwhile {longest_frame_ms:.1} ms; its longest step {step_ms:.1} ms ({stage})",
+            began.elapsed().as_secs_f64() * 1000.0,
+            bytes.len()
+        );
+    }
     let label = hosted.known.label;
+    let design = craft_dock::DesignId(key.1);
     let given = bytes.and_then(|bytes| session(&mut hosted.host, |session| session.set_design(design, &name, &bytes, kept, Vec::new())));
     if let Err(reason) = given {
         log::warn!("dock: the design was not given to {label}: {reason}");

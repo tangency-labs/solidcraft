@@ -192,3 +192,28 @@ fn a_container_over_the_expanded_limit_reports_the_whole_total() {
     let limits = Limits { max_expanded: || 8, ..LIMITS };
     assert_eq!(Reader::new(Cursor::new(bytes), limits).err(), Some(FormatError::TooLarge { size: 11, limit: 8 }));
 }
+
+/// A deferring writer writes, over as many calls as it is given time for, the container the same
+/// parts make written one by one.
+#[test]
+fn a_deferred_container_is_the_one_written_part_by_part() {
+    let big: Vec<u8> = (0..(3 * PIECE + 17)).map(|i| (i * 7 % 251) as u8).collect();
+    let write = |writer: &mut Writer| {
+        writer.blob(&big, "big", true).unwrap();
+        writer.part("document.json", br#"{"a":1}"#, true).unwrap();
+        writer.part("empty.json", b"", false).unwrap();
+        writer.part("stored.big", &big, false).unwrap();
+    };
+    let mut direct = Writer::new(LIMITS);
+    write(&mut direct);
+    let direct = direct.finish().unwrap();
+    let mut deferred = Writer::new(LIMITS);
+    deferred.defer();
+    write(&mut deferred);
+    let mut calls = 0;
+    while !deferred.write_deferred(&mut || false).unwrap() {
+        calls += 1;
+    }
+    assert!(calls >= 6, "one piece per call: {calls}");
+    assert_eq!(deferred.finish().unwrap(), direct);
+}

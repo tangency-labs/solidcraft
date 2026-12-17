@@ -107,33 +107,28 @@ impl HostBootstrap {
 
     /// Answer the first [`Ready`] from `guest_window` at `guest`, the page session `session` moves
     /// to, with a fresh token and channel and `moving`, the move's port, beside it; `docked` gets
-    /// this side's halves and the token. The move's port goes once: the page loaded again gets
-    /// nothing.
+    /// this side's halves and the token, `loading` each of its page's progress notes. The move's
+    /// port goes once: the page loaded again gets nothing.
     pub fn resuming(
         guest_window: Window,
         guest: Origin,
         session: String,
         moving: MessagePort,
-        leaving: Window,
+        leaving: Option<Window>,
         docked: impl FnOnce(Halves, Token) + 'static,
+        loading: impl FnMut(Loaded) + 'static,
     ) -> Result<HostBootstrap> {
         let mut once = Some((session, moving, docked));
-        // A page the session moves to loads in a window of its own, which shows its own progress;
-        // the page the session leaves, `leaving`, hands it the app it compiled.
-        Self::answer(
-            guest_window.clone(),
-            guest.clone(),
-            |_| {},
-            Some(leaving),
-            move || {
-                let (session, moving, docked) = once.take()?;
-                match offer(&guest_window, &guest, |token| Bootstrap::resuming(token, session), Some(&moving)) {
-                    Ok((halves, token)) => docked(halves, token),
-                    Err(e) => log::warn!("dock: could not hand the port to {guest}: {e}"),
-                }
-                Some(())
-            },
-        )
+        // The page the session leaves, `leaving` (none for a state the host kept), hands it the
+        // app it compiled.
+        Self::answer(guest_window.clone(), guest.clone(), loading, leaving, move || {
+            let (session, moving, docked) = once.take()?;
+            match offer(&guest_window, &guest, |token| Bootstrap::resuming(token, session), Some(&moving)) {
+                Ok((halves, token)) => docked(halves, token),
+                Err(e) => log::warn!("dock: could not hand the port to {guest}: {e}"),
+            }
+            Some(())
+        })
     }
 
     /// Call `answer` at each [`Ready`] from `guest_window` at `guest`, until it says it is done

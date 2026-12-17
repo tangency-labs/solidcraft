@@ -115,7 +115,25 @@ pub struct Writer {
     open_expanded_limit: fn() -> usize,
     /// Which written parts to record for a signature, and the records so far.
     tracked: Option<(fn(&str) -> bool, Vec<PartDigest>)>,
+    /// The parts taken and not yet written, oldest first, when the writer writes in pieces
+    /// ([`Writer::defer`]); `None` writes each part as it is taken.
+    deferred: Option<std::collections::VecDeque<Deferred>>,
 }
+
+/// A part a deferring writer took and has yet to write: its entry, its bytes and how many of them
+/// are written (its entry is started once that is more than none, or the part is empty).
+struct Deferred {
+    name: String,
+    bytes: Vec<u8>,
+    compressed: bool,
+    level: i64,
+    written: Option<usize>,
+}
+
+/// The bytes a deferring writer compresses between two looks at whether it may go on
+/// ([`Writer::write_deferred`]): Deflate at level 6 takes 2-4 ms for this much in a browser page,
+/// a slice of a 60 Hz frame.
+const PIECE: usize = 1 << 16;
 
 impl Writer {
     pub fn new(limits: Limits) -> Writer {
@@ -127,6 +145,7 @@ impl Writer {
             open_expanded_limit: limits.max_expanded,
             limits,
             tracked: None,
+            deferred: None,
         }
     }
 
@@ -147,8 +166,50 @@ impl Writer {
         self.tracked.take().map(|(_, parts)| parts)
     }
 
-    /// The container's bytes.
-    pub fn finish(self) -> Result<Vec<u8>, FormatError> {
+    /// Take parts from now on without writing them: each is checked and named as it is taken (its
+    /// limits, its digest, its level), and written by [`Writer::write_deferred`] a piece at a
+    /// time, so a caller with only moments to spare at once (a browser page's frame) writes a
+    /// container over many of them. The container is the same as one written part by part.
+    pub fn defer(&mut self) {
+        self.deferred.get_or_insert_with(Default::default);
+    }
+
+    /// Write the parts taken and not yet written ([`Writer::defer`]), a piece of at most
+    /// [`PIECE`] bytes at a time, while `more` says there is time for another piece: `true` once
+    /// all are written. A writer that does not defer has none.
+    pub fn write_deferred(&mut self, more: &mut dyn FnMut() -> bool) -> Result<bool, FormatError> {
+        loop {
+            let Some(part) = self.deferred.as_mut().and_then(|queue| queue.front_mut()) else { return Ok(true) };
+            let start = match part.written {
+                Some(at) => at,
+                None => {
+                    let method = if part.compressed { zip::CompressionMethod::Deflated } else { zip::CompressionMethod::Stored };
+                    let options = zip::write::SimpleFileOptions::default()
+                        .compression_method(method)
+                        .compression_level(part.compressed.then_some(part.level))
+                        .large_file(part.bytes.len() as u64 >= u64::from(u32::MAX));
+                    self.zip.start_file(part.name.as_str(), options).map_err(invalid)?;
+                    0
+                }
+            };
+            let end = start.saturating_add(PIECE).min(part.bytes.len());
+            if self.limits.cancelled.is_some_and(|cancelled| cancelled()) {
+                return Err(FormatError::Cancelled);
+            }
+            self.zip.write_all(part.bytes.get(start..end).unwrap_or_default()).map_err(invalid)?;
+            part.written = Some(end);
+            if end >= part.bytes.len() {
+                self.deferred.as_mut().and_then(|queue| queue.pop_front());
+            }
+            if !more() {
+                return Ok(self.deferred.as_ref().is_none_or(|queue| queue.is_empty()));
+            }
+        }
+    }
+
+    /// The container's bytes, the parts still deferred written first.
+    pub fn finish(mut self) -> Result<Vec<u8>, FormatError> {
+        self.write_deferred(&mut || true)?;
         Ok(self.zip.finish().map_err(invalid)?.into_inner())
     }
 
@@ -157,14 +218,26 @@ impl Writer {
         self.part_with_digest(name, bytes, compressed, None)
     }
 
-    /// [`Writer::part`] with a digest the caller already worked out (a blob's name is its digest),
-    /// so a signed save does not hash the same bytes twice.
-    fn part_with_digest(&mut self, name: &str, bytes: &[u8], compressed: bool, digest: Option<[u8; 32]>) -> Result<(), FormatError> {
+    /// [`Writer::part`] taking the bytes, which a deferring writer ([`Writer::defer`]) then keeps
+    /// as they are instead of copying them.
+    pub fn part_owned(&mut self, name: &str, bytes: Vec<u8>, compressed: bool) -> Result<(), FormatError> {
+        if self.deferred.is_none() {
+            return self.part(name, &bytes, compressed);
+        }
+        if self.admit(name, &bytes, None)? {
+            self.defer_part(name, bytes, compressed);
+        }
+        Ok(())
+    }
+
+    /// Check a new part against the limits and take its name: `false` when a part of that name
+    /// is written already (it is written once). A tracked part is recorded with its digest.
+    fn admit(&mut self, name: &str, bytes: &[u8], digest: Option<[u8; 32]>) -> Result<bool, FormatError> {
         if bytes.len() > (self.limits.part_limit)(name) {
             return Err(invalid("part too large"));
         }
         if self.names.contains(name) {
-            return Ok(());
+            return Ok(false);
         }
         let expanded = self.expanded_with(bytes.len())?;
         self.names.insert(name.to_owned());
@@ -175,8 +248,29 @@ impl Writer {
             let digest = digest.unwrap_or_else(|| sha256(bytes));
             parts.push(PartDigest { name: name.to_owned(), len: bytes.len() as u64, digest });
         }
-        let method = if compressed { zip::CompressionMethod::Deflated } else { zip::CompressionMethod::Stored };
+        Ok(true)
+    }
+
+    /// Queue an admitted part ([`Writer::admit`]) of a deferring writer, at its level now.
+    fn defer_part(&mut self, name: &str, bytes: Vec<u8>, compressed: bool) {
         let level = (self.limits.level)(name, bytes.len());
+        if let Some(queue) = &mut self.deferred {
+            queue.push_back(Deferred { name: name.to_owned(), bytes, compressed, level, written: None });
+        }
+    }
+
+    /// [`Writer::part`] with a digest the caller already worked out (a blob's name is its digest),
+    /// so a signed save does not hash the same bytes twice.
+    fn part_with_digest(&mut self, name: &str, bytes: &[u8], compressed: bool, digest: Option<[u8; 32]>) -> Result<(), FormatError> {
+        if !self.admit(name, bytes, digest)? {
+            return Ok(());
+        }
+        if self.deferred.is_some() {
+            self.defer_part(name, bytes.to_vec(), compressed);
+            return Ok(());
+        }
+        let level = (self.limits.level)(name, bytes.len());
+        let method = if compressed { zip::CompressionMethod::Deflated } else { zip::CompressionMethod::Stored };
         // A part of 4 GiB or more (only with a raised file limit) needs a ZIP64 entry.
         let options = zip::write::SimpleFileOptions::default()
             .compression_method(method)
@@ -220,8 +314,10 @@ impl Writer {
         if self.names.len().saturating_add(entries) > self.limits.max_entries {
             return 0;
         }
-        // The bytes written so far, plus what the open compressed part may still hold back.
-        let written = self.zip.get_ref().map_or(usize::MAX, |c| c.get_ref().len()).saturating_add(1 << 20);
+        // The bytes written so far, plus what the open compressed part may still hold back and
+        // the deferred parts' bytes, which they take at most stored.
+        let pending = self.deferred.iter().flatten().fold(0usize, |n, part| n.saturating_add(part.bytes.len() - part.written.unwrap_or(0)));
+        let written = self.zip.get_ref().map_or(usize::MAX, |c| c.get_ref().len()).saturating_add(1 << 20).saturating_add(pending);
         let directory = self.names.len().saturating_add(entries).saturating_mul(256).saturating_add(65_536);
         budget.saturating_sub(written.saturating_add(directory))
     }
@@ -302,6 +398,8 @@ impl Writer {
                 return Ok(false);
             }
         }
+        // After the parts taken before it, which a deferring writer has yet to write.
+        self.write_deferred(&mut || true)?;
         let Ok(file) = reader.zip.by_name(name) else { return Ok(false) };
         self.expanded = self.expanded_with(bytes.len())?;
         if let Some((include, parts)) = &mut self.tracked

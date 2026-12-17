@@ -513,6 +513,17 @@ struct Writer {
 }
 
 impl Writer {
+    /// What is written so far, as records: the states and what they hold (the features' records
+    /// and the model's go beside them, [`Model::records_of`]). The kernel bodies stay.
+    fn records(&mut self) -> Json {
+        let take = std::mem::take::<Vec<Json>>;
+        json!({
+            "states": take(&mut self.states), "model_bodies": take(&mut self.model_bodies), "names": take(&mut self.names),
+            "sketches": take(&mut self.sketches), "surface_sheets": take(&mut self.surface_sheets), "threads": take(&mut self.threads),
+            "rounds": take(&mut self.rounds), "sketch_key_sets": take(&mut self.sketch_key_sets), "named_faces": take(&mut self.named_faces),
+        })
+    }
+
     fn named_faces(&mut self, faces: &BTreeMap<u64, Vec<Vec3>>) -> Vec<[usize; 2]> {
         let mut indices = Vec::with_capacity(faces.len());
         for (&feature, points) in faces {
@@ -961,13 +972,18 @@ impl Model {
         Some(saved)
     }
 
-    fn saved_records(&self, doc: &Document) -> Option<(SavedModel, PendingChecks)> {
+    /// Whether a model cache may keep this model for `doc`: it is `doc`'s evaluation, with a
+    /// feature that stands when any fails, and `doc` keeps no names saved before format 14.
+    fn keeps_records(&self, doc: &Document) -> bool {
         let has_errors = self.results.iter().any(|r| r.error.is_some());
-        if self.results.is_empty()
-            || (has_errors && !self.results.iter().any(|r| !r.skipped && r.error.is_none()))
-            || !self.is_current(doc)
-            || has_legacy_names(doc)
-        {
+        !self.results.is_empty()
+            && !(has_errors && !self.results.iter().any(|r| !r.skipped && r.error.is_none()))
+            && self.is_current(doc)
+            && !has_legacy_names(doc)
+    }
+
+    fn saved_records(&self, doc: &Document) -> Option<(SavedModel, PendingChecks)> {
+        if !self.keeps_records(doc) {
             return None;
         }
         kernel::guard("save the model", || {
@@ -975,99 +991,20 @@ impl Model {
             let mut features = Vec::with_capacity(self.results.len());
             let mut pending = Vec::new();
             for (k, (feature, r)) in doc.features.iter().zip(&self.results).enumerate() {
-                if let Some(error) = &r.error {
-                    let mut f = json!({
-                        "id": r.id,
-                        "fingerprint": hex(r.fingerprint),
-                        "ms": r.ms,
-                        "skipped": r.skipped,
-                        "errored": true,
-                    });
-                    // A failing feature keeps its outcome: its error, the kernel call's code, its
-                    // warning and the state it left (the one before it), so opening the design
-                    // with this build shows the same failure without running the feature again
-                    // (fast, then certified). Its fingerprint is its inputs: a design changed
-                    // since, or another build, evaluates it as before. A kernel panic and a
-                    // repair's report are not kept: those still leave the state out, and opening
-                    // evaluates them again (#18815).
-                    if r.failure_saved() {
-                        let state = w.state(&r.state).ok_or_else(|| kernel::KernelError::Invalid("not kept".into()))?;
-                        f["state"] = json!(state);
-                        f["error"] = json!(error);
-                        if let Some(code) = &r.error_code {
-                            f["error_code"] = serde_json::to_value(code).map_err(|e| kernel::KernelError::Invalid(e.to_string()))?;
-                        }
-                        if let Some(w) = &r.warning {
-                            f["warning"] = json!(w);
-                        }
-                        if let Some(report) = &r.import_report {
-                            f["import_report"] = serde_json::to_value(report.as_ref()).map_err(|e| kernel::KernelError::Invalid(e.to_string()))?;
-                        }
-                        if let Some(lost) = &r.lost_projections {
-                            f["lost_projections"] = lost_records(lost);
-                        }
-                    }
-                    features.push(f);
-                    continue;
-                }
-                if let Some(report) = r.import_report.as_ref().filter(|i| !i.checks.is_empty()) {
+                if r.error.is_none()
+                    && let Some(report) = r.import_report.as_ref().filter(|i| !i.checks.is_empty())
+                {
                     pending.push((k, self.import_digests.heal_digest(feature.id), report.clone()));
                 }
-                let state = w.state(&r.state).ok_or_else(|| kernel::KernelError::Invalid("not kept".into()))?;
-                let mut f = json!({"id": r.id, "fingerprint": hex(r.fingerprint), "ms": r.ms, "skipped": r.skipped, "state": state});
-                // The kernel families it used, with this build's number for each: another build
-                // whose numbers are the same made the same result (`result_versions`).
-                if let Some(used) = r.results {
-                    f["results"] = Json::Object(kernel::result_versions::tag(used).into_iter().map(|(n, v)| (n.to_string(), json!(v))).collect());
-                }
-                // The pose a pose-only feature was evaluated at, which its fingerprint leaves out:
-                // opening finds it the same and keeps the result (#12139).
-                if pose_only(feature)
-                    && let Some(pose) = self.poses.get(&r.id)
-                {
-                    f["pose"] = json!(hex(*pose));
-                }
-                if let Some(w) = &r.warning {
-                    f["warning"] = json!(w);
-                }
-                if let Some(report) = &r.import_report {
-                    f["import_report"] = serde_json::to_value(report.as_ref()).map_err(|e| kernel::KernelError::Invalid(e.to_string()))?;
-                }
-                features.push(f);
+                // Every state the model holds, but none for a failure whose outcome is not kept.
+                let state = if r.error.is_some() && !r.failure_saved() {
+                    None
+                } else {
+                    Some(w.state(&r.state).ok_or_else(|| kernel::KernelError::Invalid("not kept".into()))?)
+                };
+                features.push(self.feature_record(feature, r, state)?);
             }
-            // The check mode the results were evaluated under: they are another mode's results.
-            let mut records = json!({
-                "features": features, "states": w.states, "model_bodies": w.model_bodies, "names": w.names, "sketches": w.sketches,
-                "surface_sheets": w.surface_sheets, "threads": w.threads, "validation": self.validation().id(),
-                "rounds": w.rounds,
-                "sketch_key_sets": w.sketch_key_sets,
-                "named_faces": w.named_faces,
-            });
-            // Evaluated with the tolerance heal off: recorded only then, so the models saved
-            // with it on (the default) are as before.
-            if !self.heals()
-                && let Some(out) = records.as_object_mut()
-            {
-                out.insert("tolerance_heal".into(), json!(false));
-            }
-            // Healed imports' digests: recorded only when any import was healed, so models without
-            // healed imports keep the same manifest layout.
-            if !self.import_digests.heals.is_empty()
-                && let Some(out) = records.as_object_mut()
-            {
-                let mut heals: Vec<(u64, String)> = self.import_digests.heals.iter().map(|(&id, (_, h))| (id, hex(h.digest()))).collect();
-                heals.sort_by_key(|(id, _)| *id);
-                out.insert("import_heals".into(), json!(heals));
-            }
-            if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::FrameMember { .. } | FeatureKind::FrameCope { .. })) {
-                records["round_member_records"] = json!(1);
-            }
-            if has_modelled_tap(doc) {
-                records["tapped_thread_records"] = json!(1);
-            }
-            if has_move_read_by_copier(doc) {
-                records["move_records"] = json!(1);
-            }
+            let mut records = self.records_of(doc, w.records(), features);
             if !doc.has_driven_params()
                 && !doc.has_capture_position_timeline()
                 && let Some(out) = records.as_object_mut()
@@ -1080,6 +1017,176 @@ impl Model {
             Ok((SavedModel { records, bodies: w.bodies }, PendingChecks(pending)))
         })
         .ok()
+    }
+
+    /// A feature's record: its outcome, and its state's place among the written states when
+    /// `state` names one. A failing feature keeps its outcome: its error, the kernel call's code,
+    /// its warning and the state it left (the one before it), so opening the design with this
+    /// build shows the same failure without running the feature again (fast, then certified). Its
+    /// fingerprint is its inputs: a design changed since, or another build, evaluates it as
+    /// before. A kernel panic and a repair's report are not kept: those still leave the state out,
+    /// and opening evaluates them again (#18815).
+    fn feature_record(&self, feature: &Feature, r: &FeatureResult, state: Option<usize>) -> std::result::Result<Json, kernel::KernelError> {
+        let invalid = |e: serde_json::Error| kernel::KernelError::Invalid(e.to_string());
+        if let Some(error) = &r.error {
+            let mut f = json!({"id": r.id, "fingerprint": hex(r.fingerprint), "ms": r.ms, "skipped": r.skipped, "errored": true});
+            if r.failure_saved() {
+                f["error"] = json!(error);
+                if let Some(state) = state {
+                    f["state"] = json!(state);
+                }
+                if let Some(code) = &r.error_code {
+                    f["error_code"] = serde_json::to_value(code).map_err(invalid)?;
+                }
+                if let Some(w) = &r.warning {
+                    f["warning"] = json!(w);
+                }
+                if let Some(report) = &r.import_report {
+                    f["import_report"] = serde_json::to_value(report.as_ref()).map_err(invalid)?;
+                }
+                if let Some(lost) = &r.lost_projections {
+                    f["lost_projections"] = lost_records(lost);
+                }
+            }
+            return Ok(f);
+        }
+        let mut f = json!({"id": r.id, "fingerprint": hex(r.fingerprint), "ms": r.ms, "skipped": r.skipped});
+        if let Some(state) = state {
+            f["state"] = json!(state);
+        }
+        // The kernel families it used, with this build's number for each: another build whose
+        // numbers are the same made the same result (`result_versions`).
+        if let Some(used) = r.results {
+            f["results"] = Json::Object(kernel::result_versions::tag(used).into_iter().map(|(n, v)| (n.to_string(), json!(v))).collect());
+        }
+        // The pose a pose-only feature was evaluated at, which its fingerprint leaves out: opening
+        // finds it the same and keeps the result (#12139).
+        if pose_only(feature)
+            && let Some(pose) = self.poses.get(&r.id)
+        {
+            f["pose"] = json!(hex(*pose));
+        }
+        if let Some(w) = &r.warning {
+            f["warning"] = json!(w);
+        }
+        if let Some(report) = &r.import_report {
+            f["import_report"] = serde_json::to_value(report.as_ref()).map_err(invalid)?;
+        }
+        Ok(f)
+    }
+
+    /// The model's records: `features`' records, the written states and what they hold
+    /// (`written`, [`Writer::records`]), and what the model was evaluated under.
+    fn records_of(&self, doc: &Document, written: Json, features: Vec<Json>) -> Json {
+        let mut records = written;
+        records["features"] = Json::Array(features);
+        // The check mode the results were evaluated under: they are another mode's results.
+        records["validation"] = json!(self.validation().id());
+        // Evaluated with the tolerance heal off: recorded only then, so the models saved with it on
+        // (the default) are as before.
+        if !self.heals() {
+            records["tolerance_heal"] = json!(false);
+        }
+        // Healed imports' digests: recorded only when any import was healed, so models without
+        // healed imports keep the same manifest layout.
+        if !self.import_digests.heals.is_empty() {
+            let mut heals: Vec<(u64, String)> = self.import_digests.heals.iter().map(|(&id, (_, h))| (id, hex(h.digest()))).collect();
+            heals.sort_by_key(|(id, _)| *id);
+            records["import_heals"] = json!(heals);
+        }
+        if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::FrameMember { .. } | FeatureKind::FrameCope { .. })) {
+            records["round_member_records"] = json!(1);
+        }
+        if has_modelled_tap(doc) {
+            records["tapped_thread_records"] = json!(1);
+        }
+        if has_move_read_by_copier(doc) {
+            records["move_records"] = json!(1);
+        }
+        records
+    }
+
+    /// The records of this model's final state alone, written a step at a time
+    /// ([`FinalStateRecords::step`]): for a running app that sends the design it shows now
+    /// (docs/design-container.md, "A live sender's model"). The same records as
+    /// [`SavedModel::thinned`] keeping the final state only, without writing the states it leaves
+    /// out. The model is `doc`'s evaluation on the sender's word: its results are of `doc`'s
+    /// features, in order, and none stands stale (a live edit's); unlike a file's
+    /// ([`Model::saved_now`]), its fingerprints are not worked out again. `None` when it is not, with
+    /// no feature that stands, or with names saved before format 14. Marked unchecked while checks
+    /// still run ([`SavedModel::is_unchecked`]).
+    pub fn final_state_records(&self, doc: &Document) -> Option<FinalStateRecords> {
+        let has_errors = self.results.iter().any(|r| r.error.is_some());
+        let shown = !self.shown_only
+            && !self.is_stale()
+            && self.results.len() == doc.features.len()
+            && self.results.iter().zip(&doc.features).all(|(r, f)| r.id == f.id);
+        if !shown || self.results.is_empty() || (has_errors && !self.results.iter().any(|r| !r.skipped && r.error.is_none())) || has_legacy_names(doc)
+        {
+            return None;
+        }
+        // The state of the last feature that stands with a state kept: what the thinned cache keeps.
+        let state = self.results.iter().rev().find(|r| !r.skipped && (r.error.is_none() || r.failure_saved()))?.state.clone();
+        Some(FinalStateRecords { w: Writer { keep_moved: has_move_read_by_copier(doc), ..Writer::default() }, state, next: 0, at: None, features: Vec::with_capacity(self.results.len()) })
+    }
+}
+
+/// A model's final state written as a model cache keeps it, a step at a time
+/// ([`Model::final_state_records`]).
+pub struct FinalStateRecords {
+    w: Writer,
+    state: Arc<ModelState>,
+    /// The next body, then sketch, of the state to write, counted over both.
+    next: usize,
+    /// The state's place once it is written.
+    at: Option<usize>,
+    features: Vec<Json>,
+}
+
+impl FinalStateRecords {
+    /// Write the next piece of the records of `model` (the one they were begun from) for `doc`: a
+    /// body of the final state with its names, then a sketch, then the state, then a feature's
+    /// outcome. `Some(true)` while more is left, `Some(false)` once all is written, `None` when a
+    /// record cannot be written (the model then keeps no cache).
+    pub fn step(&mut self, model: &Model, doc: &Document) -> Option<bool> {
+        kernel::guard("save the model", || {
+            let bodies = self.state.bodies.len();
+            let not_kept = || kernel::KernelError::Invalid("not kept".into());
+            if let Some(body) = self.state.bodies.get(self.next) {
+                self.w.model_body(body).ok_or_else(not_kept)?;
+                self.next += 1;
+                return Ok(true);
+            }
+            if let Some(sketch) = self.next.checked_sub(bodies).and_then(|k| self.state.sketches.get(k)) {
+                self.w.sketch(sketch).ok_or_else(not_kept)?;
+                self.next += 1;
+                return Ok(true);
+            }
+            let at = match self.at {
+                Some(at) => at,
+                None => {
+                    let at = self.w.state(&self.state).ok_or_else(not_kept)?;
+                    self.at = Some(at);
+                    return Ok(true);
+                }
+            };
+            let k = self.features.len();
+            let (Some(feature), Some(r)) = (doc.features.get(k), model.results.get(k)) else { return Ok(false) };
+            let state = Arc::ptr_eq(&r.state, &self.state).then_some(at);
+            self.features.push(model.feature_record(feature, r, state)?);
+            Ok(k + 1 < model.results.len().min(doc.features.len()))
+        })
+        .ok()
+    }
+
+    /// The records written ([`Self::step`] to its end) and the bodies they refer to.
+    pub fn finish(self, model: &Model, doc: &Document) -> SavedModel {
+        let mut w = self.w;
+        let mut records = model.records_of(doc, w.records(), self.features);
+        if model.checking_features() || model.checking_imports() {
+            records["unchecked"] = json!(true);
+        }
+        SavedModel { records, bodies: w.bodies }
     }
 }
 
@@ -1985,7 +2092,7 @@ impl Model {
     /// ([`Model::validation`]). Refused (an error) unless every feature's fingerprint is the one
     /// `doc` gives it now, and every record is well formed.
     pub fn adopt(doc: &Document, saved: &SavedModel) -> Result<Model> {
-        Self::adopt_inner(doc, saved, true, false)
+        Self::adopt_inner(doc, saved, Adopting::Own)
     }
 
     /// [`Model::adopt`] of the model another build computed for exactly this document (the
@@ -1996,7 +2103,7 @@ impl Model {
     /// rebuild's to find out, not the fingerprint's. Refused unless the features are the same
     /// ones, in the same order, and every record is well formed.
     pub fn adopt_from_another_build(doc: &Document, saved: &SavedModel) -> Result<Model> {
-        Self::adopt_inner(doc, saved, false, false)
+        Self::adopt_inner(doc, saved, Adopting::AnotherBuild)
     }
 
     /// [`Model::adopt`] for read-only consumers (such as linked-design loading) that only read
@@ -2011,10 +2118,24 @@ impl Model {
     /// states (#27286). Whenever any precondition does not hold, this falls back cleanly to the
     /// full [`Model::adopt`] re-evaluation path.
     pub fn adopt_final_only(doc: &Document, saved: &SavedModel) -> Result<Model> {
-        Self::adopt_inner(doc, saved, true, true)
+        Self::adopt_inner(doc, saved, Adopting::FinalOnly)
     }
 
-    fn adopt_inner(doc: &Document, saved: &SavedModel, fingerprints_match: bool, final_only: bool) -> Result<Model> {
+    /// For a consumer of the final state reading a live sender's model: the model a running app
+    /// sent with the design it shows now ([`Model::final_state_records`]; docs/design-container.md,
+    /// "A live sender's model"), taken on the sender's word. Its final state and every saved
+    /// feature outcome are taken as they are, a failing feature without its state as it failed
+    /// (standing on the state before it); nothing is evaluated, not the states the cache left
+    /// out, not a failing feature, whatever build computed it. Refused (an error) unless the
+    /// features are the same ones in the same order, every record is well formed, and the final
+    /// state is kept. The model is never current ([`Model::is_current`]) while a state stands in.
+    pub fn adopt_final_from_live_sender(doc: &Document, saved: &SavedModel) -> Result<Model> {
+        Self::adopt_inner(doc, saved, Adopting::LiveSender)
+    }
+
+    fn adopt_inner(doc: &Document, saved: &SavedModel, adopting: Adopting) -> Result<Model> {
+        let fingerprints_match = matches!(adopting, Adopting::Own | Adopting::FinalOnly);
+        let live = adopting == Adopting::LiveSender;
         if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::FrameMember { .. } | FeatureKind::FrameCope { .. }))
             && saved.records.get("round_member_records").and_then(Json::as_u64) != Some(1)
         {
@@ -2161,7 +2282,8 @@ impl Model {
                 None => None,
             };
             // Its error without its state, or its state without its error: evaluated again.
-            let failed = errored && error.is_some() && state.is_some();
+            // A live sender's failure is its word, with its state or without.
+            let failed = errored && error.is_some() && (state.is_some() || live);
             if errored && !failed {
                 state = None;
             }
@@ -2318,18 +2440,21 @@ impl Model {
         // another pose than `doc`'s: evaluated again, with what reads none of it kept (#12139).
         // One saved with the pose `doc` gives it is `doc`'s result as it is.
         let posed = doc.features.iter().zip(&results).any(|(f, r)| !r.skipped && pose_only(f) && !poses.contains_key(&f.id));
-        let skip_unkept_eval = final_only
-            && fingerprints_match
-            && unkept > 0
-            && !posed
-            && !any_errored
-            && doc.marker.is_none_or(|m| m >= doc.features.len())
-            && !has_capture_position
-            && !doc.has_driven_params()
-            && !has_unsettled_fold(doc)
-            && skipped_matches_doc
-            && final_state_kept(&results)
-            && doc_fingerprint_matches(records, doc, &vals, &import_digests, ctx, &results);
+        if live && (unkept > 0 || posed) && !final_state_kept(&results) {
+            return Err(bad("saved model: final state"));
+        }
+        let skip_unkept_eval = (live && (unkept > 0 || posed))
+            || adopting == Adopting::FinalOnly
+                && unkept > 0
+                && !posed
+                && !any_errored
+                && doc.marker.is_none_or(|m| m >= doc.features.len())
+                && !has_capture_position
+                && !doc.has_driven_params()
+                && !has_unsettled_fold(doc)
+                && skipped_matches_doc
+                && final_state_kept(&results)
+                && doc_fingerprint_matches(records, doc, &vals, &import_digests, ctx, &results);
         let mut model = Model {
             results,
             param_errors,
@@ -2423,6 +2548,19 @@ impl Model {
         }
         Ok(model)
     }
+}
+
+/// Whose model [`Model::adopt_inner`] takes, and how far it is taken on its word.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Adopting {
+    /// This build's own ([`Model::adopt`]).
+    Own,
+    /// Another build's, for exactly this document ([`Model::adopt_from_another_build`]).
+    AnotherBuild,
+    /// This build's, read only for its final state ([`Model::adopt_final_only`]).
+    FinalOnly,
+    /// A running app's final state ([`Model::adopt_final_from_live_sender`]).
+    LiveSender,
 }
 
 /// Fill missing `feature_bodies` entries on an adopted saved state from `before` -> `state` so
@@ -3783,6 +3921,24 @@ mod tests {
         assert!(rb_fallback.last_recomputed > 0);
 
         // 7. Errored feature in thinned cache -> falls back and preserves error.
+        let err_doc = errored_test_doc();
+        let mut err_model = Model::new();
+        err_model.evaluate(&err_doc);
+        assert!(err_model.results[1].error.is_some());
+        let err_saved = err_model.saved(&err_doc).expect("partial saved");
+        let err_pieces: Vec<Vec<(usize, usize)>> = (0..err_saved.bodies.len()).map(|i| vec![(i, 1 << 20)]).collect();
+        let (err_thinned, _, _) = err_saved.thinned_without(&err_pieces, 0, &[]).expect("thin partial");
+        let err_fallback = Model::adopt_final_only(&err_doc, &err_thinned).expect("errored falls back cleanly");
+        assert!(err_fallback.last_recomputed > 0);
+        assert_eq!(err_fallback.results[1].error, err_model.results[1].error);
+
+        // 8. Another build's model (fingerprints not asked to match) never takes the final-only fast path.
+        let another_build = Model::adopt_from_another_build(&doc, &thinned).expect("another build's model falls back cleanly");
+        assert!(another_build.last_recomputed > 0);
+        assert!(!another_build.has_unkept());
+    }
+    /// Three boxes, the second of length 0, which fails.
+    fn errored_test_doc() -> Document {
         let mut err_doc = Document::new("errored thinned");
         err_doc
             .add_feature(
@@ -3826,19 +3982,68 @@ mod tests {
                 None,
             )
             .unwrap();
-        let mut err_model = Model::new();
-        err_model.evaluate(&err_doc);
-        assert!(err_model.results[1].error.is_some());
-        let err_saved = err_model.saved(&err_doc).expect("partial saved");
-        let err_pieces: Vec<Vec<(usize, usize)>> = (0..err_saved.bodies.len()).map(|i| vec![(i, 1 << 20)]).collect();
-        let (err_thinned, _, _) = err_saved.thinned_without(&err_pieces, 0, &[]).expect("thin partial");
-        let err_fallback = Model::adopt_final_only(&err_doc, &err_thinned).expect("errored falls back cleanly");
-        assert!(err_fallback.last_recomputed > 0);
-        assert_eq!(err_fallback.results[1].error, err_model.results[1].error);
+        err_doc
+    }
 
-        // 8. When fingerprints are not asked to match (`another-build` mode), the final-only fast path must refuse.
-        let another_build = Model::adopt_inner(&doc, &thinned, false, true).expect("fingerprints_match=false falls back cleanly");
-        assert!(another_build.last_recomputed > 0);
-        assert!(!another_build.has_unkept());
+    /// A model's final-state records, written step by step to their end.
+    fn final_records(model: &Model, doc: &Document) -> SavedModel {
+        let mut records = model.final_state_records(doc).expect("final state records");
+        while records.step(model, doc).expect("a record step") {}
+        records.finish(model, doc)
+    }
+
+    /// A live sender's final state is the full model's final state, taken without evaluating a
+    /// feature, and its records are the thinned cache's single state.
+    #[test]
+    fn a_live_senders_final_state_is_taken_as_it_is() {
+        let doc = thinned_test_doc();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let sent = final_records(&model, &doc);
+        assert_eq!(sent.records["states"].as_array().map(Vec::len), Some(1));
+        assert!(sent.records.get("doc_fingerprint").is_none());
+        let saved = model.saved(&doc).expect("saved model");
+        let pieces: Vec<Vec<(usize, usize)>> = (0..saved.bodies.len()).map(|i| vec![(i, 1 << 20)]).collect();
+        let (thinned, _, _) = saved.thinned_without(&pieces, 0, &[]).expect("thin to final state");
+        let with_state = |records: &Json| -> Vec<bool> { records["features"].as_array().unwrap().iter().map(|f| f.get("state").is_some()).collect() };
+        assert_eq!(with_state(&sent.records), with_state(&thinned.records), "the same features keep the state");
+        let taken = Model::adopt_final_from_live_sender(&doc, &sent).expect("live adopt");
+        assert_eq!(taken.last_recomputed, 0);
+        let (a, b) = (taken.state(), model.state());
+        assert_eq!(a.bodies.len(), b.bodies.len());
+        for (a, b) in a.bodies.iter().zip(&b.bodies) {
+            assert_eq!((&a.name, a.feature), (&b.name, b.feature));
+            assert_eq!(crate::naming::face_names(a), crate::naming::face_names(b));
+            assert_eq!(a.body.face_count(), b.body.face_count());
+            let (va, vb) = (a.body.volume_at(1e-3).unwrap_or(0.0), b.body.volume_at(1e-3).unwrap_or(0.0));
+            assert!((va - vb).abs() < 1e-6, "volume {va} vs {vb}");
+        }
+    }
+
+    /// A live sender's failing feature is taken with its error and nothing evaluated, also when
+    /// another build computed it (no fingerprint matches); a model whose structure does not fit
+    /// the document, or without its final state, is refused.
+    #[test]
+    fn a_live_senders_failure_is_taken_on_its_word() {
+        let doc = errored_test_doc();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results[1].error.is_some());
+        let mut sent = final_records(&model, &doc);
+        for f in sent.records["features"].as_array_mut().unwrap() {
+            f["fingerprint"] = json!("0000000000000000");
+        }
+        let taken = Model::adopt_final_from_live_sender(&doc, &sent).expect("live adopt");
+        assert_eq!(taken.last_recomputed, 0);
+        assert_eq!(taken.results[1].error, model.results[1].error);
+        assert_eq!(taken.results[1].error_code, model.results[1].error_code);
+        assert_eq!(taken.state().bodies.len(), model.state().bodies.len());
+
+        let mut shorter = doc.clone();
+        shorter.features.pop();
+        assert!(Model::adopt_final_from_live_sender(&shorter, &sent).is_err(), "other features");
+        let mut no_final = SavedModel { records: sent.records.clone(), bodies: sent.bodies.clone() };
+        no_final.records["features"][2].as_object_mut().unwrap().remove("state");
+        assert!(Model::adopt_final_from_live_sender(&doc, &no_final).is_err(), "no final state");
     }
 }

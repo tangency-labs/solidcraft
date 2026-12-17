@@ -1,7 +1,8 @@
 //! Feature `undock` (docs/docking-protocol.md, Undocking): the host moves the guest into a
 //! top-level window of its own (`undock.out`) and back into its surfaces (`undock.in`); the user's
 //! asks from inside the guest arrive as `undock.wanted`, and closing that window as
-//! `undock.closed`. On the desktop the guest process, its device and its state stay the same; on
+//! `undock.closed`, after which the guest is kept, docked again and hidden: a guest that goes with
+//! its window (a page) carries what it holds in that note ([`Closed`]). On the desktop the guest process, its device and its state stay the same; on
 //! the web the session moves to another page ([`crate::session::web::moving`]).
 //!
 //! The wire: [`HostRequest`] and [`GuestNote`]. The host's side is [`crate::host::Host`]'s on the
@@ -33,6 +34,31 @@ pub struct Out {
     pub rect: Option<[f32; 4]>,
 }
 
+/// `undock.closed`: the user closed the guest's own window. A guest whose app goes with its window
+/// (a page in the browser) carries what it holds, as a move does ([`KeptState`]); one that stays
+/// (a process on the desktop) carries nothing, and the host docks it back.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Closed {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept: Option<KeptState>,
+}
+
+/// What a closing guest page keeps: the guest's `state` (a JSON value it reads), and the lengths of
+/// its blobs, which travel beside the note in order.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct KeptState {
+    pub state: serde_json::Value,
+    pub blobs: Vec<u64>,
+}
+
+/// A closed guest's state as the host keeps it until the guest is shown again: its `state` and its
+/// blobs' bytes.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Kept {
+    pub state: serde_json::Value,
+    pub blobs: Vec<Vec<u8>>,
+}
+
 messages! {
     /// The host's requests of feature `undock`, each answered once the move is done.
     pub enum HostRequest {
@@ -45,7 +71,7 @@ messages! {
     /// The guest's notes of feature `undock`.
     pub enum GuestNote {
         "undock.wanted" (UNDOCK) => Wanted(Wanted),
-        "undock.closed" (UNDOCK) => Closed(Empty),
+        "undock.closed" (UNDOCK) => Closed(Closed),
     }
 }
 

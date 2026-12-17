@@ -29,6 +29,7 @@ not (
     | (package(solidcraft-kernel-solidcore) & test(=tspline::tests::hostile_tsplines_never_panic))
     | (package(solidcraft-kernel-solidcore) & binary(boolean_props))
     | (package(solidcraft-engine) & binary(atomic_commands))
+    | (package(solidcraft-io) & binary(live_design_steps))
     | (package(solidcraft-ui-egui) & binary(scenarios) & test(=acceptance_sensor_enclosure))
     | (package(solidcraft-engine) & (
         test(=cmd::drawing_revision::tests::hostile_revision_calls_are_refused)

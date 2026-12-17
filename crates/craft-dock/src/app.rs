@@ -251,17 +251,14 @@ impl<A: DockableApp> Shell<A> {
                 | HostEvent::McpCalled { .. }
                 | HostEvent::McpToolsChanged => {}
                 HostEvent::Copied(text) => ctx.copy_text(text),
-                // The user's ask from inside the partner, or its window closed: this shell agrees.
+                // The user's ask from inside the partner: this shell agrees.
                 HostEvent::UndockWanted { docked } => {
                     if let Err(e) = hosted.place(docked) {
                         self.status = format!("Could not move the docked app: {e}");
                     }
                 }
-                HostEvent::UndockClosed => {
-                    if let Err(e) = hosted.place(true) {
-                        self.status = format!("Could not dock the app: {e}");
-                    }
-                }
+                // Its window closed: the session docks it back, hidden, by itself.
+                HostEvent::UndockClosed { .. } => {}
                 HostEvent::Undocked { result: Err(failure), .. } => self.status = format!("The app stayed docked: {failure}"),
                 HostEvent::Docked { result: Err(failure), .. } => self.status = format!("The app did not dock: {failure}"),
                 HostEvent::Undocked { result: Ok(()), .. } | HostEvent::Docked { result: Ok(()), .. } => {}

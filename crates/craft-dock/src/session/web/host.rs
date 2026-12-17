@@ -129,6 +129,14 @@ struct Moving {
     req: u64,
 }
 
+/// A guest whose own window was closed, kept until it is shown again (docs/docking-protocol.md,
+/// "Session › Undocking"): its session's id, and the state its page kept (`undock.closed`); with
+/// none, it starts afresh. Bytes only: no page runs for it meanwhile.
+struct Parked {
+    id: Option<String>,
+    kept: Option<crate::undock::Kept>,
+}
+
 /// The guest's page and its session.
 struct Docked {
     hosted: Hosted,
@@ -194,6 +202,8 @@ pub struct Host {
     loaded: Rc<Cell<Option<Loaded>>>,
     /// Where the placed parts' popups are, as the session running now said.
     popups: Popups,
+    /// The guest whose window was closed, until the panel shows it again.
+    parked: Option<Parked>,
 }
 
 impl Host {
@@ -215,6 +225,7 @@ impl Host {
             serial: 0,
             loaded: Rc::new(Cell::new(None)),
             popups: Popups::default(),
+            parked: None,
         };
         let page = host.frame(None)?;
         let hosted = host.host(page, None)?;
@@ -252,8 +263,9 @@ impl Host {
     }
 
     /// Host `page`: answer its asks for the docking's port with a session, which resumes `resume`
-    /// (its id, and the move's end the page takes) when the session moves there.
-    fn host(&self, page: Page, resume: Option<(String, MessagePort, Window)>) -> Result<Hosted> {
+    /// (its id, the move's end the page takes, and the page the session leaves, none for a state
+    /// the host kept) when the session moves there.
+    fn host(&self, page: Page, resume: Option<(String, MessagePort, Option<Window>)>) -> Result<Hosted> {
         let live: Rc<RefCell<Option<Driver<Live>>>> = Rc::new(RefCell::new(None));
         let sessions = Rc::new(Cell::new(0));
         let (held, counted, config, wake, popups) =
@@ -288,9 +300,23 @@ impl Host {
                 move |halves, token| start(halves, token, None),
                 move |now| loaded.set(Some(now)),
             )?,
+            // A page loading in the host's panel says how far it is, as the first one does.
             Some((id, take, leaving)) => {
                 let resumed = id.clone();
-                HostBootstrap::resuming(window, self.origin.clone(), id, take, leaving, move |halves, token| start(halves, token, Some(resumed)))?
+                let shows_progress = leaving.is_none();
+                HostBootstrap::resuming(
+                    window,
+                    self.origin.clone(),
+                    id,
+                    take,
+                    leaving,
+                    move |halves, token| start(halves, token, Some(resumed)),
+                    move |now| {
+                        if shows_progress {
+                            loaded.set(Some(now));
+                        }
+                    },
+                )?
             }
         };
         Ok(Hosted { page, _bootstrap: bootstrap, live, sessions })
@@ -336,11 +362,6 @@ impl Host {
     pub fn poll(&mut self) -> Vec<HostEvent> {
         let mut events = std::mem::take(&mut self.events);
         let Some(mut docked) = self.docked.take() else { return events };
-        // A window of the guest's that the user closed ends its session now: liveness would say so
-        // only after its pings go unanswered.
-        if docked.hosted.page.closed() {
-            docked.hosted.with(|session| session.end("its window was closed"));
-        }
         if let Some(moving) = docked.moving.as_ref().filter(|moving| moving.to.page.closed()) {
             let req = moving.req;
             self.undo_move(&mut docked, req, Failure::refused(codes::UNDOCK_REFUSED, "its new window was closed"));
@@ -408,6 +429,20 @@ impl Host {
             Page::Frame(frame) if docked.hosted.sessions.get() < DOCKINGS => {
                 log::info!("dock: the guest's session ended ({reason}): loading its page again");
                 frame.reload();
+            }
+            // Its own window went (closed by its user): the guest is kept, with the state its page
+            // kept if it sent one, until the panel shows it again.
+            Page::Window(_) => {
+                let (kept, id) = docked.hosted.with(|session| (session.take_kept(), session.id().map(str::to_owned))).unwrap_or_default();
+                log::info!(
+                    "dock: the guest's window went ({reason}): it is kept {}",
+                    if kept.is_some() { "with its state" } else { "to start afresh" }
+                );
+                if kept.is_none() {
+                    events.push(HostEvent::UndockClosed { docking: None });
+                }
+                self.parked = Some(Parked { id, kept });
+                self.docked = None;
             }
             _ => {
                 log::info!("dock: the guest is gone: {reason}");
@@ -479,7 +514,7 @@ impl Host {
             .ok_or_else(|| Error("the guest has not said hello".to_owned()))?;
         let (offer, take) = moving::channel()?;
         let leaving = docked.hosted.page.window()?;
-        let to = self.host(to, Some((id, take, leaving)))?;
+        let to = self.host(to, Some((id, take, Some(leaving))))?;
         let req = docked.hosted.with(ask).ok_or_else(|| Error("the guest is not docked".to_owned()))??;
         if let Some(docked) = &mut self.docked {
             docked.moving = Some(Moving { to, offer: Some(offer), req });
@@ -487,22 +522,16 @@ impl Host {
         Ok(req)
     }
 
-    /// Move the guest into a browser window of its own: the browser opens one only within a
+    /// Move the guest into a browser window of its own, an ordinary one (a tab or a window, as the
+    /// browser opens a link's), never a chromeless popup: the browser opens one only within a
     /// click's activation, so call it from the user's. Its answer comes as
     /// [`HostEvent::Undocked`].
     pub fn undock(&mut self, _rect: Option<[f32; 4]>) -> Result<u64> {
         if self.is_undocked() {
             return Err(Error("the guest is in its own window already".to_owned()));
         }
-        let (width, height, scale) = {
-            let config = self.config.borrow();
-            (config.width, config.height, config.pixels_per_point)
-        };
         let window = web_sys::window().ok_or_else(|| Error("no window".to_owned()))?;
-        // The size of the panel it leaves, in CSS pixels; the browser places the window.
-        let css = |pixels: u32| (f64::from(pixels) / f64::from(scale.max(f32::EPSILON))).round();
-        let features = format!("popup,width={},height={}", css(width), css(height));
-        let opened = match window.open_with_url_and_target_and_features(&self.url, MOVE_TARGET, &features) {
+        let opened = match window.open_with_url_and_target(&self.url, MOVE_TARGET) {
             Ok(Some(opened)) => OwnWindow(opened),
             Ok(None) => return Err(Error("the browser blocked its window: allow pop-up windows for this site".to_owned())),
             Err(e) => return Err(Error(crate::js_failure("window.open", &e))),
@@ -568,7 +597,45 @@ impl Host {
         self.panel.holes = holes.iter().copied().map(PageRect::of).collect();
         self.panel.interactive = !modal;
         self.panel.scale = scale;
+        if self.docked.is_none() {
+            self.unpark();
+        }
         self.lay_out();
+    }
+
+    /// Show the guest whose window was closed again, in a new `iframe` of this page: resuming its
+    /// session with the state its page kept, which the host sends over a move's channel as the page
+    /// a session leaves does; afresh without one.
+    fn unpark(&mut self) {
+        let Some(Parked { id, kept }) = self.parked.take() else { return };
+        // Its new page says how far it has loaded from nothing.
+        self.loaded.set(None);
+        let started = (|| -> Result<Hosted> {
+            let page = self.frame(None)?;
+            let (Some(id), Some(kept)) = (id, kept) else { return self.host(page, None) };
+            let (offer, take) = moving::channel()?;
+            let hosted = self.host(page, Some((id, take, None)))?;
+            let state = moving::State { state: kept.state, blobs: kept.blobs };
+            moving::send(offer, state, |taken| match taken {
+                Ok(()) => log::info!("dock: the guest took the state its closed window kept"),
+                Err(why) => log::warn!("dock: the guest did not take the state its closed window kept: {why}"),
+            })?;
+            // The state it took cannot come again: its page is not loaded again by itself.
+            hosted.sessions.set(DOCKINGS);
+            Ok(hosted)
+        })();
+        match started {
+            Ok(hosted) => {
+                log::info!("dock: the guest whose window was closed shows again");
+                self.docked = Some(Docked { hosted, moving: None });
+            }
+            Err(e) => {
+                let reason = format!("its page did not open again: {e}");
+                log::warn!("dock: {reason}");
+                self.exited = Some(reason.clone());
+                self.events.push(HostEvent::Exited(reason));
+            }
+        }
     }
 
     /// Show part `role` on its own over `rect` of this page in CSS pixels, with the host's own

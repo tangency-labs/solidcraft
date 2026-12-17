@@ -15,6 +15,7 @@
     "ui.dock_starting": "Starting {app}…",
     "ui.dock_stopped": "{app} has stopped: {reason}",
     "ui.dock_window_closed": "{app} was closed in its own window",
+    "ui.dock_window_kept": "{app}'s window was closed: Simulation brings it back as it was",
     "ui.workspace_simulation": "Simulation",
     "ui.workspace_simulation_tabs": "Mesh · Model · Results"
   },
@@ -34,6 +35,7 @@
     "ui.dock_starting": "جارٍ تشغيل {app}…",
     "ui.dock_stopped": "توقف {app}: {reason}",
     "ui.dock_window_closed": "أُغلق {app} في نافذته الخاصة",
+    "ui.dock_window_kept": "أُغلقت نافذة {app}: تعيده المحاكاة كما كان",
     "ui.workspace_simulation": "محاكاة",
     "ui.workspace_simulation_tabs": "الشبكة · النموذج · النتائج"
   },
@@ -53,6 +55,7 @@
     "ui.dock_starting": "{app} wird gestartet…",
     "ui.dock_stopped": "{app} wurde beendet: {reason}",
     "ui.dock_window_closed": "{app} wurde in seinem eigenen Fenster geschlossen",
+    "ui.dock_window_kept": "Das Fenster von {app} wurde geschlossen: Simulation holt es zurück, wie es war",
     "ui.workspace_simulation": "Simulation",
     "ui.workspace_simulation_tabs": "Netz · Modell · Ergebnisse"
   },
@@ -72,6 +75,7 @@
     "ui.dock_starting": "מפעיל את {app}…",
     "ui.dock_stopped": "{app} הפסיק לפעול: {reason}",
     "ui.dock_window_closed": "{app} נסגר בחלון משלו",
+    "ui.dock_window_kept": "החלון של {app} נסגר: הדמיה מחזירה אותו כפי שהיה",
     "ui.workspace_simulation": "הדמיה",
     "ui.workspace_simulation_tabs": "רשת · מודל · תוצאות"
   },
@@ -91,6 +95,7 @@
     "ui.dock_starting": "{app} を起動中…",
     "ui.dock_stopped": "{app} が停止しました: {reason}",
     "ui.dock_window_closed": "{app} は自身のウィンドウで閉じられました",
+    "ui.dock_window_kept": "{app} のウィンドウを閉じました。シミュレーションで元の状態に戻ります",
     "ui.workspace_simulation": "シミュレーション",
     "ui.workspace_simulation_tabs": "メッシュ · モデル · 結果"
   },
@@ -110,6 +115,7 @@
     "ui.dock_starting": "{app} 시작하는 중…",
     "ui.dock_stopped": "{app}이(가) 중지되었습니다: {reason}",
     "ui.dock_window_closed": "{app}이(가) 자체 창에서 닫혔습니다",
+    "ui.dock_window_kept": "{app} 창이 닫혔습니다. 시뮬레이션에서 그대로 다시 열립니다",
     "ui.workspace_simulation": "시뮬레이션",
     "ui.workspace_simulation_tabs": "메시 · 모델 · 결과"
   },
@@ -129,6 +135,7 @@
     "ui.dock_starting": "Đang khởi động {app}…",
     "ui.dock_stopped": "{app} đã dừng: {reason}",
     "ui.dock_window_closed": "{app} đã được đóng trong cửa sổ riêng",
+    "ui.dock_window_kept": "Cửa sổ của {app} đã đóng: Mô phỏng sẽ mở lại đúng như trước",
     "ui.workspace_simulation": "Mô phỏng",
     "ui.workspace_simulation_tabs": "Lưới · Mô hình · Kết quả"
   },
@@ -148,6 +155,7 @@
     "ui.dock_starting": "正在启动 {app}…",
     "ui.dock_stopped": "{app} 已停止：{reason}",
     "ui.dock_window_closed": "{app} 已在其自己的窗口中关闭",
+    "ui.dock_window_kept": "{app} 的窗口已关闭：仿真会将其按原样恢复",
     "ui.workspace_simulation": "仿真",
     "ui.workspace_simulation_tabs": "网格 · 模型 · 结果"
   }

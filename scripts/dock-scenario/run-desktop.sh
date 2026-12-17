@@ -14,6 +14,6 @@ weston=$!
 trap 'kill $weston' EXIT
 for _ in $(seq 1 40); do [ -S "$run/w" ] && break; sleep 0.25; done
 rc=0
-XDG_RUNTIME_DIR="$run" WAYLAND_DISPLAY=w timeout 1800 env -u DISPLAY python3 -I "$here/desktop.py" "$2" "$3" "$out" "${SCENARIO:-$here/docking.json}" || rc=$?
+XDG_RUNTIME_DIR="$run" WAYLAND_DISPLAY=w timeout "${TIME_LIMIT:-1800}" env -u DISPLAY python3 -I "$here/desktop.py" "$2" "$3" "$out" "${SCENARIO:-$here/docking.json}" || rc=$?
 cat "$out/timing.txt" 2>/dev/null
 exit $rc

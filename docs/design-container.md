@@ -299,6 +299,42 @@ Any failure (a key or fingerprint mismatch, a malformed record, a body that does
 not decode) is a miss: the design is evaluated from its timeline as before, and
 only that.
 
+### A live sender's model
+
+The key above answers whether reopening a file may skip evaluating it: only the build that
+computed the model trusts it. A running app that sends the design it shows now (a docking host
+giving its design to the app docked in it, `docs/docking-protocol.md`, "Design") answers another
+question: these are its current bodies, and the receiver must work on exactly those.
+
+- **What it holds.** The final state only: the thinned form above with nothing but the final
+  state kept (`SavedModel::thinned` at budget 0 gives the same model), written straight from the
+  model (`Model::final_state_records`), so the sender never walks the states it leaves out. Every
+  feature keeps its outcome record: its fingerprint, time, skipped flag, families and warning, and
+  a failing feature its error, code and lost projections (`FeatureResult::failure_saved`), whose
+  state is kept only when it is the final state. No `doc_fingerprint`: no reader proves anything
+  with it here.
+- **How it is read.** `read_design_with_live_model` takes the model whenever it reads the cache's
+  format, producer and kernel encoding and the cache is of exactly the document beside it (the
+  `document` digest), whichever evaluation source or platform computed it. A signed container
+  gives no model, as on open.
+- **How it is adopted.** `Model::adopt_final_from_live_sender` takes the final state and every
+  saved outcome on the sender's word: a failing feature without its state is taken as it failed,
+  standing on the state before it; nothing is evaluated, whatever build sent it or whichever
+  features failed. Only structure is checked: the same features in the same order, every record
+  well formed, the final state kept. Anything else refuses the model, and the receiver evaluates
+  the timeline.
+- **How it is written.** As one resumable job (`solidcraft_io::LiveDesign`), whose every step is
+  small: per final-state body its record and its encoding, each encoding reused from the job before
+  when the body is the same (`BodyEncodings`: the body's identity and the kernel's comparison, as
+  duplicates are found); then each feature's outcome, `document.json` and the manifest written a
+  JSON element at a time, the payload a slice at a time, and every zip entry deflated a piece at a
+  time (`Writer::defer`). The parts are the ones a save writes, by the same functions; the cache
+  entries are deflated at the lowest level (the bytes travel in memory, never to disk), and the
+  container is not read back before it is sent: the receiver reads it. A newer design cancels the
+  job; the next one keeps the encodings made so far.
+
+Only such a sender's bytes are read this way; a file from disk keeps the build-keyed rule.
+
 ### Showing another build's model while opening
 
 A cache whose format, producer, kernel and document digest match but whose

@@ -125,8 +125,14 @@ pub enum HostEvent {
     UndockWanted {
         docked: bool,
     },
-    /// The user closed the guest's own window: the host closes the guest.
-    UndockClosed,
+    /// The user closed the guest's own window: the guest is kept, docked again and hidden, and the
+    /// host stays in its own workspace. `docking`: the move back the session asked of a guest that
+    /// stays (the desktop's process), whose [`HostEvent::Docked`] answer follows; `None` for a guest
+    /// that went with its window (a page), whose state the session keeps
+    /// ([`HostSession::take_kept`]) for the page the host shows it in next.
+    UndockClosed {
+        docking: Option<u64>,
+    },
     /// The guest's answer to a move out of the host's surfaces, request `req`: `Ok` once its window
     /// shows. On a failure the guest stays docked.
     Undocked {
@@ -284,6 +290,8 @@ pub struct HostSession<S: MessageSender> {
     move_timeout: Option<Duration>,
     /// The guest has drawn the host's surfaces once (`surface.drawn`).
     drawn: bool,
+    /// What a guest page whose window was closed kept (`undock.closed`), until the host takes it.
+    kept: Option<undock::Kept>,
 }
 
 impl<S: MessageSender> HostSession<S> {
@@ -328,12 +336,13 @@ impl<S: MessageSender> HostSession<S> {
             last_move: None,
             move_timeout,
             drawn: false,
+            kept: None,
         }
     }
 
     /// A message from the guest, as it arrived. Returns a note of the presentation (textures,
     /// frames, popups) for the platform's host; everything else becomes events.
-    pub fn receive<H>(&mut self, received: Received<Envelope, H>) -> Option<Presented<H>> {
+    pub fn receive<H: crate::transport::Blob>(&mut self, received: Received<Envelope, H>) -> Option<Presented<H>> {
         if self.exited.is_some() {
             return None;
         }
@@ -372,7 +381,7 @@ impl<S: MessageSender> HostSession<S> {
         std::mem::take(&mut self.events)
     }
 
-    fn take<H>(&mut self, inbound: Inbound<AnyGuestRequest, AnyGuestNote, Asked, H>) -> Option<Presented<H>> {
+    fn take<H: crate::transport::Blob>(&mut self, inbound: Inbound<AnyGuestRequest, AnyGuestNote, Asked, H>) -> Option<Presented<H>> {
         match inbound {
             Inbound::Hello { req, hello } => self.hello(req, hello),
             Inbound::Request { req, request: AnyGuestRequest::Commands(request), .. } => self.guest_command(req, request),
@@ -400,7 +409,7 @@ impl<S: MessageSender> HostSession<S> {
             Inbound::Note(AnyGuestNote::Undock(undock::GuestNote::Wanted(undock::Wanted { docked })), _) => {
                 self.events.push(HostEvent::UndockWanted { docked });
             }
-            Inbound::Note(AnyGuestNote::Undock(undock::GuestNote::Closed(Empty {})), _) => self.events.push(HostEvent::UndockClosed),
+            Inbound::Note(AnyGuestNote::Undock(undock::GuestNote::Closed(closed)), handles) => self.undock_closed(closed, handles),
             Inbound::Note(AnyGuestNote::Commands(commands::Note::Changed(changed)), _) => {
                 self.events.push(HostEvent::CommandsChanged { revision: changed.revision });
             }
@@ -923,6 +932,39 @@ impl<S: MessageSender> HostSession<S> {
         if let Some(camera) = self.camera {
             self.send(HostNote::Camera(camera));
         }
+    }
+
+    /// The user closed the guest's own window (`undock.closed`): the guest is kept. One that stays
+    /// is docked back at once, hidden; a page that goes with its window left its state, kept for
+    /// the page the host shows it in next ([`HostSession::take_kept`]).
+    fn undock_closed<H: crate::transport::Blob>(&mut self, closed: undock::Closed, handles: Vec<H>) {
+        let docking = match closed.kept {
+            Some(kept) => {
+                let blobs = if handles.len() == kept.blobs.len() {
+                    handles.into_iter().zip(&kept.blobs).map(|(handle, len)| handle.read(*len)).collect::<std::io::Result<Vec<_>>>()
+                } else {
+                    Err(std::io::Error::other(format!("{} blobs named, {} beside the note", kept.blobs.len(), handles.len())))
+                };
+                match blobs {
+                    Ok(blobs) => self.kept = Some(undock::Kept { state: kept.state, blobs }),
+                    Err(e) => self.events.push(HostEvent::Warning(format!("the state of the guest's closed window did not arrive: {e}"))),
+                }
+                None
+            }
+            None => match self.dock() {
+                Ok(req) => Some(req),
+                Err(e) => {
+                    self.events.push(HostEvent::Warning(format!("the guest whose window was closed was not docked back: {e}")));
+                    None
+                }
+            },
+        };
+        self.events.push(HostEvent::UndockClosed { docking });
+    }
+
+    /// What a guest page whose window was closed kept, once (`undock.closed`).
+    pub fn take_kept(&mut self) -> Option<undock::Kept> {
+        self.kept.take()
     }
 
     /// Whether the guest is in a window of its own: from [`HostSession::undock`] until
