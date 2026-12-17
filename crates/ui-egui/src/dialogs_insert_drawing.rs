@@ -452,6 +452,8 @@ pub fn preview_placement(p: &Place, cmds: &mut [(String, Value)]) {
         if let Some(map) = params.as_object_mut() {
             map.remove("group");
             map.remove("three_d");
+            // Only a 3D import reads it, and the preview is flat: Z alone must not start another run.
+            map.remove("at_z");
         }
     }
 }
@@ -1026,6 +1028,7 @@ mod tests {
         assert_eq!(shown[0].1["three_d"], json!(true));
         preview_placement(&p, &mut shown);
         assert!(shown[0].1.get("three_d").is_none(), "the preview is a flat view: {}", shown[0].1);
+        assert!(shown[0].1.get("at_z").is_none(), "and Z alone does not change it: {}", shown[0].1);
         // An SVG has no Z: no box.
         h.step(&json!({"key": "Escape"})).unwrap();
         open(&mut h.app, "sketch.insert_svg", svg_file("no-keep-z.svg"));
