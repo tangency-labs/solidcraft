@@ -27610,3 +27610,112 @@ mod pinched_floor {
         assert!(rel(v, 3_044.572_788) < 1e-7, "{v}");
     }
 }
+
+/// #34107: rounding all 3 edges of the rim of a cylindrical cut (`r = 15` along `y`, axis at
+/// `z = 10.1`) through a sphere (`R = 25` at origin) must succeed at `r = 2`, `r = 6`, and
+/// `r = 8` (instead of refusing `r = 6` and `r = 8` with `TooLarge { size: 3.714875 }` where
+/// the rolling ball touches the sphere's seam), and its volume must be invariant under rotating
+/// the sphere's seam away from the rim.
+#[test]
+#[allow(clippy::disallowed_methods)] // exact intersection-curve coordinates for edge picking
+fn issue_34107_round_cut_rim_through_sphere_past_seam() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    use solidcore_ops::{make_sphere, BooleanOp};
+    use std::f64::consts::TAU;
+
+    all_fixes();
+
+    let make_body = |rotate_sphere_z: bool| {
+        let sphere = make_sphere([0.0, 0.0, 0.0], 25.0).unwrap();
+        if rotate_sphere_z {
+            sphere
+                .transform(&[
+                    [0.0, -1.0, 0.0, 0.0],
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                ])
+                .unwrap();
+        }
+        let cyl = extrude(
+            &[Curve::Arc {
+                center: [0.0, -30.0, 10.1],
+                axis: [0.0, 1.0, 0.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: 15.0,
+                start: 0.0,
+                end: TAU,
+            }],
+            [0.0, 1.0, 0.0],
+            60.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        boolean(sphere, cyl, BooleanOp::Subtract).unwrap().unwrap()
+    };
+
+    // Exact points on the sphere-cylinder intersection curve x^2+y^2+z^2=625, x^2+(z-10.1)^2=225:
+    let rim_pt = |z: f64, sx: f64, sy: f64| -> [f64; 3] {
+        let x = sx * (225.0 - (z - 10.1) * (z - 10.1)).sqrt();
+        let y = sy * (502.01 - 20.2 * z).sqrt();
+        [x, y, z]
+    };
+
+    for r in [2.0_f64, 6.0, 8.0] {
+        let body = make_body(false);
+        let picks = [
+            rim_pt(20.0, 1.0, 1.0),
+            rim_pt(10.1, -1.0, 1.0),
+            rim_pt(20.0, 1.0, -1.0),
+        ];
+        let mut edges = solidcore_ops::pick::edges(&body, &picks, 1e-4)
+            .unwrap()
+            .unwrap();
+        edges.sort_unstable();
+        edges.dedup();
+        assert_eq!(edges.len(), 3, "r={r}: expected 3 rim edges, got {edges:?}");
+        blend(&body, Blend::Round, &edges, &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("r={r} (unrotated sphere) failed: {e:?}"));
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "r={r}: invalid body: {}", report.text);
+        assert_eq!(body.solid_count().unwrap(), 1, "r={r}: expected 1 solid");
+        let v_unrot = volume(&body);
+
+        // Rotational-invariance oracle: rotate sphere 90° about z so its seam moves to x=0, y>0.
+        let body_rot = make_body(true);
+        let picks_rot = [
+            rim_pt(20.0, 1.0, 1.0),
+            rim_pt(20.0, -1.0, 1.0),
+            rim_pt(20.0, 1.0, -1.0),
+            rim_pt(20.0, -1.0, -1.0),
+        ];
+        let mut edges_rot = solidcore_ops::pick::edges(&body_rot, &picks_rot, 1e-4)
+            .unwrap()
+            .unwrap();
+        edges_rot.sort_unstable();
+        edges_rot.dedup();
+        blend(
+            &body_rot,
+            Blend::Round,
+            &edges_rot,
+            &[r],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("r={r} (rotated sphere) failed: {e:?}"));
+        let report_rot = body_rot.check(CheckLevel::All).unwrap();
+        assert!(
+            report_rot.is_valid(),
+            "r={r} (rotated): invalid body: {}",
+            report_rot.text
+        );
+        let v_rot = volume(&body_rot);
+        assert!(
+            (v_unrot - v_rot).abs() < 1e-2,
+            "r={r}: seam-dependent volume {v_unrot:.6} vs rotated {v_rot:.6}"
+        );
+    }
+}
