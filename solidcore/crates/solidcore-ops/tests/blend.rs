@@ -25393,6 +25393,75 @@ fn chamfer_upright_edges_ending_on_narrow_strip_beside_cross_cylinders() {
     }
 }
 
+/// T-7073: the closed rim of #30528 (a sphere cut crossing from a flat top face, a 90 deg wedge,
+/// onto cylindrical rounds, about 31.8 deg at the narrowest) chamfered by two distances, 0.2 on
+/// the faces facing up more and 0.18 on the sphere: held at every station, as an equal chamfer
+/// on it is. By containment, as for #24995's notch: in each wedge the 0.2 x 0.18 triangle
+/// contains the 0.18 x 0.18 one and lies within the 0.2 x 0.2 one, so the body lies strictly
+/// between the equal chamfers of 0.18 and 0.2 on the same rim (with one pair of offsets taken at
+/// one wedge, the setbacks run with the wedge and the order breaks). Both distances keep both
+/// offsets positive all round: `0.18 > 0.2 cos(31.8 deg)`.
+#[test]
+fn a_closed_rim_chamfered_by_two_distances_lies_between_its_equal_chamfers() {
+    let centre = [0.0_f64, 0.0, 15.0];
+    let r_sphere = 5.0_f64;
+    all_fixes();
+    let part = || {
+        let block = make_box([-5.0, -10.0, -15.0], [10.0, 20.0, 30.0]).unwrap();
+        let order = block.own_order();
+        let all: Vec<usize> = (0..order.edges.len()).collect();
+        blend_ordered(
+            &block,
+            &order,
+            Blend::Round,
+            &all,
+            &[1.5],
+            &[],
+            Corners::Filled,
+            BlendOptions::default(),
+        )
+        .unwrap();
+        let ball = solidcore_ops::make_sphere(centre, r_sphere).unwrap();
+        let part = solidcore_ops::boolean::boolean(
+            block,
+            ball,
+            solidcore_ops::boolean::BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        let order = part.own_order();
+        let samples = part.edge_samples(&order, &[0.0, 0.3, 0.7, 1.0]).unwrap();
+        let rim: Vec<usize> = samples
+            .iter()
+            .enumerate()
+            .filter(|(_, pts)| {
+                !pts.is_empty()
+                    && pts.iter().all(|p| {
+                        let d = ((p[0] - centre[0]).powi(2)
+                            + (p[1] - centre[1]).powi(2)
+                            + (p[2] - centre[2]).powi(2))
+                        .sqrt();
+                        (d - r_sphere).abs() < 1e-4 && p[2] > 13.0
+                    })
+            })
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(rim.len(), 5);
+        (part, rim)
+    };
+    let (start, _) = part();
+    let before = start.volume(1e-9).unwrap();
+    let removed = |d1: f64, d2: f64| {
+        let (b, rim) = part();
+        chamfer_sides_facing(&b, &rim, d1, ChamferSecond::Distance(d2), [0.0, 0.0, 1.0])
+            .unwrap_or_else(|e| panic!("{d1} / {d2}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{d1} / {d2}");
+        before - b.volume(1e-9).unwrap()
+    };
+    let (outer, inner, two) = (removed(0.2, 0.2), removed(0.18, 0.18), removed(0.2, 0.18));
+    assert!(inner < two && two < outer, "{inner} < {two} < {outer}");
+}
+
 /// #30528: chamfering a closed rim where a sphere cut crosses from a flat top face (90 deg
 /// wedge) onto cylindrical rounds (~31.8 deg narrowest wedge) must keep the requested setback
 /// across the whole rim instead of shrinking the flat-top arcs to the narrowest round wedge's
@@ -27054,137 +27123,4 @@ fn issue_31695_boss_foot_runs_out_over_round_disc_rim() {
         failures.len(),
         failures.join("\n")
     );
-}
-
-/// T-7073: the block of [`an_open_edge_whose_wedge_varies_keeps_its_chamfer_setback_everywhere`],
-/// its rim chamfered by `chamfer`, and the setbacks measured from 19 stations along the rim
-/// (clear of its ends) to the contact lines: `(low, high)` on the top, then on the cylinder.
-fn leaning_rim_setbacks(chamfer: impl Fn(&Body, usize)) -> ([f64; 2], [f64; 2]) {
-    use solidcore_ops::boolean::boolean;
-    use solidcore_ops::BooleanOp;
-
-    all_fixes();
-    let block = make_box([-20.0, -20.0, -10.0], [40.0, 40.0, 10.0]).unwrap();
-    let cutter = make_cylinder([0.0, 20.0, -30.0], 8.0, 60.0).unwrap();
-    cutter.transform(&turn_about(1, 30.0)).unwrap();
-    let body = boolean(block, cutter, BooleanOp::Subtract)
-        .unwrap()
-        .unwrap();
-    let rim = edge_at(&body, [0.0, 12.0, 0.0]);
-    // the rim before the chamfer: stations along it, clear of its ends
-    let (k0, before) = kernel_copy(&body);
-    let rim_id = before.edge_list()[rim];
-    let curve = edge::evaluation_curve(&before, rim_id).unwrap().unwrap();
-    let ivl = before.edge(rim_id).unwrap().interval;
-    let stations: Vec<Vec3> = (1..20)
-        .map(|i| {
-            curve
-                .evaluate_point(&k0, ivl.evaluate(f64::from(i) / 20.0))
-                .unwrap()
-        })
-        .collect();
-    chamfer(&body, rim);
-    assert!(body.check(CheckLevel::All).unwrap().is_valid());
-    let (k, after) = kernel_copy(&body);
-    let order = body.own_order();
-    let samples = body.edge_samples(&order, &[0.0, 0.5, 1.0]).unwrap();
-    // the cylinder's axis: through (0, 20, 0) along (sin 30, 0, cos 30)
-    let axis = Vec3::new(0.5, 0.0, 3f64.sqrt() / 2.0);
-    let off_axis = |p: [f64; 3]| {
-        let v = Vec3::new(p[0], p[1] - 20.0, p[2]);
-        (v - axis * v.dot(axis)).length()
-    };
-    // the contact lines: edges on the top (z = 0) and on the cylinder below it, not on the
-    // block's side face y = 20
-    let on_top: Vec<usize> = (0..samples.len())
-        .filter(|&i| {
-            samples[i].iter().all(|p| p[2].abs() < 1e-7)
-                && samples[i][1][1] < 19.9
-                && samples[i][1][0].abs() < 19.9
-                && samples[i][1][1] > -19.9
-        })
-        .collect();
-    let on_wall: Vec<usize> = (0..samples.len())
-        .filter(|&i| {
-            // on the cylinder to its tolerance (a rail is fitted within it)
-            samples[i].iter().all(|p| (off_axis(*p) - 8.0).abs() < 1e-6)
-                && samples[i][1][2] < -1e-3
-                && samples[i][1][2] > -9.0
-        })
-        .collect();
-    let nearest = |ids: &[usize], p: Vec3| -> f64 {
-        ids.iter()
-            .map(|&i| {
-                edge_closest_point(&k, &after, after.edge_list()[i], p)
-                    .unwrap()
-                    .closest
-                    .distance
-            })
-            .fold(f64::INFINITY, f64::min)
-    };
-    let mut top = [f64::INFINITY, f64::NEG_INFINITY];
-    let mut wall = [f64::INFINITY, f64::NEG_INFINITY];
-    for &p in &stations {
-        let t = nearest(&on_top, p);
-        let w = nearest(&on_wall, p);
-        top = [top[0].min(t), top[1].max(t)];
-        wall = [wall[0].min(w), wall[1].max(w)];
-    }
-    (top, wall)
-}
-
-/// T-7073: an equal chamfer on an open edge whose wedge varies holds its setback at every
-/// station, not one offset measured at the edge's middle. A 40 mm block, its top at z = 0, cut
-/// by a cylinder of radius 8 whose axis passes through (0, 20, 0) on the block's side face and
-/// leans 30 degrees about y: the top's rim is half an ellipse, open, from (-9.24, 20) to (9.24,
-/// 20) on the side face, and the wedge between the top and the cylinder's wall runs from 60 to
-/// 120 degrees along it. Chamfered 1, the contact lines on the top and on the cylinder lie 1 from
-/// the rim all along it, to within the cylinder's second-order bend in the section. With one
-/// offset for the edge, the setback ran with the wedge (0.58 to 1.72 on the top).
-#[test]
-fn an_open_edge_whose_wedge_varies_keeps_its_chamfer_setback_everywhere() {
-    let (top, wall) = leaning_rim_setbacks(|body, rim| {
-        blend(body, Blend::Chamfer, &[rim], &[1.0], &[], Corners::Filled)
-            .unwrap_or_else(|e| panic!("the chamfer does not build: {e:?}"));
-    });
-    // The station solve holds the setback in the faces' tangent planes at the feet; where the
-    // cylinder bends in the section that is off the chord by second order, at most `d^2 / 2R` =
-    // 1/16.
-    let bend = 1.0 / (2.0 * 8.0);
-    for (what, [low, high]) in [("top", top), ("wall", wall)] {
-        assert!(
-            (low - 1.0).abs() < bend && (high - 1.0).abs() < bend,
-            "setback on the {what} {low} to {high}"
-        );
-    }
-}
-
-/// T-7073: as [`an_open_edge_whose_wedge_varies_keeps_its_chamfer_setback_everywhere`], with
-/// the chamfer by two distances, 1 on the top (the face facing up) and 0.75 on the cylinder: each
-/// contact line keeps its own setback all along the rim, to within the cylinder's second-order
-/// bend over the wall's setback (`0.75^2 / (2 * 8)`). The wedge stays above 60
-/// degrees, where both offsets are positive (`0.75 > cos 60`).
-#[test]
-fn an_open_edge_whose_wedge_varies_keeps_both_its_chamfer_setbacks_everywhere() {
-    let (top, wall) = leaning_rim_setbacks(|body, rim| {
-        chamfer_sides_facing(
-            body,
-            &[rim],
-            1.0,
-            ChamferSecond::Distance(0.75),
-            [0.0, 0.0, 1.0],
-        )
-        .unwrap_or_else(|e| panic!("the chamfer does not build: {e:?}"));
-    });
-    // The station solve holds both setbacks in the faces' tangent planes at the feet; the
-    // cylinder's tangent plane at its foot leaves its section by second order over the wall's
-    // setback, at most `0.75^2 / 2R`, and the edge those tangent planes meet in moves by as
-    // much, so both contact lines are within it of their setbacks from the rim.
-    let bend = 0.75 * 0.75 / (2.0 * 8.0);
-    for (what, [low, high], want) in [("top", top, 1.0), ("wall", wall, 0.75)] {
-        assert!(
-            (low - want).abs() < bend && (high - want).abs() < bend,
-            "setback on the {what} {low} to {high}, {want} asked"
-        );
-    }
 }
