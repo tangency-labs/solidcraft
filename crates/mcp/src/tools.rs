@@ -2858,6 +2858,9 @@ fn finish_dry_run(
 /// and undo/redo history are unconditionally rolled back. A batch that went through is checked
 /// against its `expect` (before rollback in `dry_run: true` mode).
 fn batch(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx: &CallContext) -> Value {
+    // A long batch is one piece of work: what it freed, its rollback's included, goes back to the
+    // system when it ends (each of its long steps already gave back its own).
+    let _heap = solidcraft_engine::heap::ReleaseAfterLongWork::begin();
     let expect = match Expect::parse(a) {
         Ok(e) => e,
         Err(e) => return text_result(&Value::String(e), true, opts),
