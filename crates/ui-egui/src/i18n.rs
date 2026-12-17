@@ -687,6 +687,11 @@ pub fn tr_engine_error(error: &str) -> String {
     if let Some(message) = revolve_axis_hint(locale, text).or_else(|| translated_detail(locale, text, "diagnostic.blend_open_rim")) {
         return message;
     }
+    for id in ["sketch.error.parallel_lines", "sketch.error.parallel_round"] {
+        if text == Locale::new(&ENGLISH).text(id) {
+            return locale.text(id).to_string();
+        }
+    }
     for (english, id) in [
         ("Boundary Fill cell points must be away from tool boundaries", "boundary_fill.error.boundary_point"),
         ("Boundary Fill needs closed solid tools; open surface and mesh tools are not supported", "boundary_fill.error.closed_tools"),
@@ -901,6 +906,27 @@ mod tests {
         assert_eq!(Locale::for_language("de").diagnostic(english), german);
         let prefix = "Turn: ";
         assert_eq!(Locale::for_language("de").diagnostic(&format!("{prefix}{english}")), format!("{prefix}{german}"));
+    }
+
+    #[test]
+    fn parallel_refuses_preselected_curves_in_the_ui_language() {
+        use serde_json::json;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.language = "ja".into();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 5, "id": "c1"})).unwrap();
+        h.app.run("sketch.circle.center", json!({"center": [20, 0], "radius": 8, "id": "c2"})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[10, 10], [20, 20]], "ids": ["l1"]})).unwrap();
+        for (second, expected) in
+            [("c2", "平行には2本の直線が必要です。「等しい」を使うと、円や円弧の半径を揃えられます。"), ("l1", "平行には2本の直線が必要です。")]
+        {
+            h.app.run("select.set", json!({"items": [{"type": "sketch_curve", "id": "c1"}, {"type": "sketch_curve", "id": second}]})).unwrap();
+            h.app.start("sketch.constraint.parallel");
+            let (text, _, error) = h.app.status.as_ref().expect("Parallel shows a status message");
+            assert!(*error);
+            assert_eq!(text, expected);
+        }
     }
 
     #[test]
