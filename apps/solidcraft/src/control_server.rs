@@ -240,6 +240,15 @@ fn listen_on_listener(
     wake: Wake,
 ) -> Option<(u16, server::Stop)> {
     let port = listener.local_addr().ok()?.port();
+    // The token file goes out only once the listener serves: a client finds the app by that file,
+    // and a listener that never started must not be found (#33948).
+    let stop = match hub(ctx, wake).listen_stoppable(listener, token.clone(), tx, patient) {
+        Ok(stop) => stop,
+        Err(e) => {
+            solidcraft_engine::note!("SolidCraft: control server not started: {e}");
+            return None;
+        }
+    };
     // Only the app's own channel marks its files, so a client looking for the app never finds the
     // chat's endpoint (`patient`).
     match APP.token_path(port) {
@@ -262,13 +271,7 @@ fn listen_on_listener(
             )
         }
     }
-    match hub(ctx, wake).listen_stoppable(listener, token, tx, patient) {
-        Ok(stop) => Some((port, stop)),
-        Err(e) => {
-            solidcraft_engine::note!("SolidCraft: control server not started: {e}");
-            None
-        }
-    }
+    Some((port, stop))
 }
 
 #[cfg(test)]
