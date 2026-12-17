@@ -106,13 +106,13 @@ fn two_posts_on_a_plate_take_curved_beads_only_with_the_switch_on() {
             edge_pick(name, e, at)
         })
         .collect();
-    // unequal legs: 3 along the plate and 5 up the posts
+    // unequal legs: 3 up the posts and 5 along the plate, as the Weld panel draws z1 and z2
     let s = fillet_around(&[("z1", 3.0), ("z2", 5.0)], "flat", line);
 
     let roots = curved_joint_roots(&s, &parts).expect("the joint is one for the curved builder");
     assert_eq!(roots.len(), 8, "four roots round each post");
     let on = build_weld_with(&s, &parts, true).unwrap();
-    let (_, cut) = straight(&parts, &roots, Size { legs: [5.0, 3.0], finish: Finish::Flat }, &s);
+    let (_, cut) = straight(&parts, &roots, Size { legs: [3.0, 5.0], finish: Finish::Flat }, &s);
     assert!(same(&volumes(&on.bodies), &volumes(&cut)), "{:?} from the app, {:?} from the builder", volumes(&on.bodies), volumes(&cut));
     // each bead: a triangle of 3 by 5 along 20 mm
     assert_eq!(on.bodies.len(), 8);

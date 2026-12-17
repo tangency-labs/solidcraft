@@ -760,7 +760,7 @@ fn probe_the_section_of_a_ring_round_a_rod() {
     }
     for degrees in [0.0_f64, 7.0, 45.0, 90.0, 97.0, 180.0, 270.0] {
         let (sin, cos) = degrees.to_radians().sin_cos();
-        let plane = solidcraft_kernel::api::Plane::new([0.0, 0.0, 8.0].into(), [cos, sin, 0.0].into(), UP.into()).unwrap();
+        let plane = solidcraft_kernel::api::Plane { origin: [0.0, 0.0, 8.0].into(), x: [cos, sin, 0.0].into(), y: UP.into() };
         for bead in &whole.bodies {
             match solidcraft_kernel::plane_section_regions(bead, &plane, 1e-6) {
                 Ok(regions) => println!("PROBE plane at {degrees} degrees: {} regions", regions.len()),

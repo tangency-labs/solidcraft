@@ -148,8 +148,9 @@ fn roots_of(parents: &[&Body], edges: &[ContactEdge]) -> Vec<Root> {
 /// The weld's legs and face as the curved builder takes them.
 fn size_of(s: &WeldSettings) -> Result<Size> {
     let (size, face) = (fillet_size(s)?, fillet_face(s));
-    // a weld's first leg lies on the part below (`weld_contact`), the builder's on the wall
-    let [seat, wall] = fillet_legs(size, face);
+    // z1 up the standing part's wall, z2 along the part below, as the Weld panel draws them and
+    // the other builders lay them (`weld_contact`'s own beads have them the other way round)
+    let [wall, seat] = fillet_legs(size, face);
     let finish = match face {
         FilletFace::Flat => Finish::Flat,
         FilletFace::Concave { depth } => Finish::Concave { depth },
