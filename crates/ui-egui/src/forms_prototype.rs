@@ -343,6 +343,10 @@ pub(crate) fn command_completed(app: &mut SolveApp, id: &str) {
     if matches!(id, "form.prototype.finish_options" | "form.prototype.detach_surface") {
         controls::load(app);
     }
+    if matches!(id, "form.prototype.undo" | "form.prototype.redo") {
+        // Undo and Redo of Make Independent Form bring back the Finish operation of that state.
+        controls::load_operation(app);
+    }
     if matches!(id, "form.prototype.close" | "form.prototype.commit") {
         *app.forms_prototype = State::default();
         app.viewport.invalidate_view_uploads();

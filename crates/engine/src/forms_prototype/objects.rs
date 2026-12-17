@@ -65,6 +65,10 @@ impl Form {
             return Err(error("select a Form Surface before detaching its guide grid"));
         }
         self.adopt_definition(definition, true)?;
+        // Undo brings back the staged operation with the attached surface.
+        if let Some(attached) = self.undo.last_mut() {
+            Arc::make_mut(attached).finish_operation = Some(self.finish_options.operation.clone());
+        }
         // A boolean staged before switching to Surface must not cut the support.
         self.update_finish_options(crate::schema::forms_prototype::FinishOptions { operation: Some("new".into()), tolerance: None });
         Ok(())

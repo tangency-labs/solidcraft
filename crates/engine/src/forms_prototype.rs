@@ -42,6 +42,9 @@ struct Snapshot {
     parameters: Parameters,
     symmetry: Option<solidcraft_feature_forms::symmetry::Symmetry>,
     hierarchy: Option<solidcraft_feature_forms::hierarchy::Hierarchy>,
+    /// The staged Finish operation Undo or Redo brings back with this state. Only the two
+    /// sides of Make Independent Form hold one: no other step changes the operation.
+    finish_operation: Option<Option<String>>,
 }
 
 #[derive(Clone)]
@@ -980,6 +983,7 @@ impl Form {
             parameters: self.parameters.clone(),
             symmetry: self.symmetry.clone(),
             hierarchy: self.hierarchy.clone(),
+            finish_operation: None,
         })
     }
     fn set_local(&mut self, indices: &[usize], positions: &[[f64; 3]], checkpoint: bool) -> Result<()> {
@@ -1240,7 +1244,11 @@ impl Form {
             .cloned()
             .ok_or_else(|| EngineError::Other("no Forms history in that direction".into()))?;
         let (surface, logical) = Self::preview(&snap.cage, snap.hierarchy.as_ref(), snap.matching.as_deref(), snap.profile.as_deref(), snap.levels)?;
-        let current = self.snapshot();
+        let mut current = self.snapshot();
+        if snap.finish_operation.is_some() {
+            // The other direction brings back the operation this state has now.
+            Arc::make_mut(&mut current).finish_operation = Some(self.finish_options.operation.clone());
+        }
         if redo {
             self.redo.pop();
             self.undo.push(current);
@@ -1270,6 +1278,12 @@ impl Form {
         self.levels = snap.levels;
         self.install_surface(surface);
         self.revision = self.revision.wrapping_add(1);
+        if let Some(operation) = snap.finish_operation
+            && operation != self.finish_options.operation
+        {
+            self.finish_options.operation = operation;
+            self.finish_revision = self.finish_revision.wrapping_add(1);
+        }
         Ok(())
     }
     /// Constant-time source-stack availability as (Undo, Redo).

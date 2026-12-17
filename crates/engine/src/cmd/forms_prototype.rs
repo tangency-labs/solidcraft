@@ -2743,6 +2743,51 @@ mod tests {
         assert_eq!(replies[0].1["isolated"], false);
         assert!(!isolated(&s));
     }
+    #[test]
+    fn undoing_an_independent_form_restores_the_finish_operation_it_replaced() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":10,"width":10,"height":2,"body_name":"Support","operation":"new"})).unwrap();
+        let base = s.model.state().bodies[0].body.clone();
+        let top = (0..base.face_count()).find(|&i| base.planar_face(i).is_some_and(|p| p.normal().z > 0.99)).unwrap();
+        let operation = |s: &Session| s.forms_prototype.as_ref().unwrap().finish_options.operation.clone();
+        s.execute("form.prototype.create", &json!({"primitive":"box","size":4})).unwrap();
+        let primitive = s.forms_prototype.as_ref().unwrap().definition();
+        s.execute("form.prototype.finish_options", &json!({"operation":"cut"})).unwrap();
+        s.execute("form.surface", &json!({"body":"Support","face":top,"segments":[2,2]})).unwrap();
+        assert_eq!(operation(&s).as_deref(), Some("cut"));
+        let free = s.execute("form.prototype.detach_surface", &json!({})).unwrap();
+        assert_eq!(free["finish_options"]["operation"], "new");
+        let attached = s.execute("form.prototype.undo", &json!({})).unwrap();
+        assert_eq!(attached["finish_options"]["operation"], "cut");
+        // The independent form stays on New Body each time it comes back, also from an autosave.
+        let free = s.execute("form.prototype.redo", &json!({})).unwrap();
+        assert_eq!(free["finish_options"]["operation"], "new");
+        let mut recovered = crate::recovery::restore_bytes(&crate::recovery::capture_bytes(&s).unwrap(), None).unwrap();
+        for s in [&mut s, &mut recovered] {
+            assert_eq!(operation(s).as_deref(), Some("new"));
+            s.execute("form.prototype.undo", &json!({})).unwrap();
+            s.execute("form.prototype.undo", &json!({})).unwrap();
+            assert_eq!(s.forms_prototype.as_ref().unwrap().definition(), primitive);
+            assert_eq!(operation(s).as_deref(), Some("cut"));
+        }
+        // Finish without an operation takes the staged one.
+        let id = s.execute("form.prototype.commit", &json!({"tolerance":0.05})).unwrap()["feature"].as_u64().unwrap();
+        assert!(matches!(s.doc.feature(id).unwrap().kind, crate::doc::FeatureKind::Form { operation: crate::doc::Operation::Cut, .. }));
+        // With no operation staged, Undo returns to none.
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":10,"width":10,"height":2,"body_name":"Support","operation":"new"})).unwrap();
+        s.execute("form.surface", &json!({"body":"Support","face":top,"segments":[2,2]})).unwrap();
+        assert_eq!(operation(&s), None);
+        s.execute("form.prototype.detach_surface", &json!({})).unwrap();
+        let mut recovered = crate::recovery::restore_bytes(&crate::recovery::capture_bytes(&s).unwrap(), None).unwrap();
+        for s in [&mut s, &mut recovered] {
+            assert_eq!(operation(s).as_deref(), Some("new"));
+            s.execute("form.prototype.undo", &json!({})).unwrap();
+            assert_eq!(operation(s), None);
+            s.execute("form.prototype.redo", &json!({})).unwrap();
+            assert_eq!(operation(s).as_deref(), Some("new"));
+        }
+    }
 
     #[test]
     fn form_surface_guides_keep_the_rim_preview_cancel_and_saved_editing() {
