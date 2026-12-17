@@ -4375,6 +4375,12 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved flanges predating a return turned outward keeping the rule's gap off the wall
         // beside (#31196) rebuild once, so a design that comes out differently says so.
         "sheet-return-gap-31196".hash(&mut h);
+        // Nor do ones beside a panel that runs on past them, which they cut back (#19758).
+        "sheet-return-beside-web-19758".hash(&mut h);
+    }
+    if matches!(f.kind, FeatureKind::SheetPath { .. }) {
+        // Saved path flanges rebuild once for the same reason (#19758).
+        "sheet-path-beside-web-19758".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::TabSlot { .. } | FeatureKind::FrameEndPlate { mating: Some(_), .. }) {
         // Saved tabs and slots, and end plates with a Mating Surface, predating a face that stands

@@ -3122,7 +3122,7 @@ fn close_body_corners(
 ) -> Result<ClosedCorners> {
     let t = model.thickness;
     let before = model.clone();
-    let (_, next) = crate::sheet_surface_features::close_corners_on(model, origins, places, gap, j, Some(body_joints), &|_, _| false)?;
+    let (_, _, next) = crate::sheet_surface_features::close_corners_on(model, origins, places, gap, j, Some(body_joints), &|_, _| false, &[])?;
     let limits: Vec<(f64, f64, usize, Vec2)> = model
         .joints
         .iter()
@@ -3135,7 +3135,7 @@ fn close_body_corners(
     // A flange end moves by `slope` for each mm of gap.
     if gap != limit && (gap - limit).abs() * slope <= tol {
         *model = before;
-        let (_, next) = crate::sheet_surface_features::close_corners_on(model, origins, places, limit, j, Some(body_joints), &|_, _| false)?;
+        let (_, _, next) = crate::sheet_surface_features::close_corners_on(model, origins, places, limit, j, Some(body_joints), &|_, _| false, &[])?;
         return Ok(ClosedCorners { origins: next, limit: Some(limit), cut: Vec::new() });
     }
     let cut = limits.iter().filter(|(l, s, ..)| gap > *l && (gap - *l) * *s > tol).map(|(_, _, panel, c)| (*panel, *c)).collect();
@@ -4238,6 +4238,10 @@ pub struct SurfaceSheet {
     /// their length). No corner is closed there.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kept_ends: Vec<(usize, bool)>,
+    /// The ends of the flanges being added that give way to a panel beside them, until
+    /// [`SurfaceSheet::clear_of_neighbours`] settles them.
+    #[serde(skip)]
+    pub stopped_ends: Vec<crate::sheet_surface_features::StoppedEnd>,
     /// Where the flat is cut along a junction of a split edge whose two stretches bend to opposite
     /// sides (see [`SurfaceSheet::junctions`]), as last laid out: each `[start, end]` in the flat,
     /// from the deeper of the two bends' lines on the panel they stand on out to the nearer of
@@ -4782,6 +4786,7 @@ impl SurfaceSheet {
             torn: Vec::new(),
             junctions: Vec::new(),
             kept_ends: Vec::new(),
+            stopped_ends: Vec::new(),
             slits: Vec::new(),
             notes: c.notes.clone(),
             // The engravings Convert keeps; Recognize reads a body's own once it is built.
@@ -5020,6 +5025,7 @@ impl SurfaceSheet {
             torn: Vec::new(),
             junctions: Vec::new(),
             kept_ends: Vec::new(),
+            stopped_ends: Vec::new(),
             slits: Vec::new(),
             notes: Vec::new(),
             recesses: Vec::new(),
