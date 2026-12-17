@@ -219,9 +219,14 @@ the last valid drawing visible with the error. A preview worker must return
 its tag and the module must check it before publishing geometry or errors.
 
 Cancel or disconnect restores the captured draft including expression text.
+Request a replacement drawing using the new preview tag for that revision.
+An acquisition without movement keeps the current drawing request valid.
 Replace the session with a new instance epoch on a mode or target change.
-Release commits to the draft only. Apply runs the existing command once
-through the session's command boundary and owns document undo.
+
+Release commits to the draft only. In the owning module's Apply handler,
+check `EditSession::can_apply()` before reading `draft()`. Run the existing
+command once through `Session::execute` and report document undo only for a
+successful document mutation.
 
 ### D8. Vocabulary governance
 Node kinds, value types, hints, roles, presenter variants and canvas kinds change only by amending this document in the same PR (label `vocabulary`, owner review). The counts are stated here (18 node kinds; their purpose sub-enums count as vocabulary too) so drift is visible.

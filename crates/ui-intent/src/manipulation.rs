@@ -135,6 +135,15 @@ impl ManipulationSet {
         Ok(set)
     }
 
+    /// Validate identities that only become available on the enclosing canvas.
+    pub(crate) fn decode_canvas(canvas: &NodeId, data: &serde_json::Value, fallback: &Node) -> Result<Self, String> {
+        let set = Self::decode(data, fallback)?;
+        if canvas == &fallback.id || fallback.children().any(|child| &child.id == canvas) || set.operations.iter().any(|op| &op.id == canvas) {
+            return Err(format!("duplicate canvas ID {canvas}"));
+        }
+        Ok(set)
+    }
+
     fn check(&self, fallback: &Node) -> Result<(), String> {
         if self.version != VERSION || !(1..=MAX_ENTRIES).contains(&self.bindings.len()) || !(1..=MAX_ENTRIES).contains(&self.operations.len()) {
             return Err("unsupported manipulation version or size".into());
