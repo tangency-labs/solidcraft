@@ -8123,6 +8123,7 @@ impl Document {
             notes,
             annotations,
             welds,
+            weld_standard,
             weld_execution_class,
             bend_notes,
             visibility,
@@ -8151,6 +8152,7 @@ impl Document {
             && *notes == other.notes
             && *annotations == other.annotations
             && *welds == other.welds
+            && *weld_standard == other.weld_standard
             && *weld_execution_class == other.weld_execution_class
             && *bend_notes == other.bend_notes
             && *timeline_groups == other.timeline_groups

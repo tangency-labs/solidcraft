@@ -35,7 +35,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("class?: EXC1|EXC2|EXC3|EXC4, sets the design's execution class to EN 1090-2; clear?: true removes it; neither: reads it → execution_class (null when none). The class is saved as given; nothing is derived from it"),
     CommandSpec::new("weld.standard", "Weld Standard", crate::checked!("weld.standard", standard))
         .icon("weld").contract(&STANDARD).output(output_schema_for::<WeldDesignStandard>)
-        .params("standard?: iso2553_2019_a|iso2553_2019_b|aws_a2_4_2020, sets the design's weld symbol standard: every weld's symbol_standard is rewritten to it in one undo step, and a new weld takes it when it names none; clear?: true removes only the design default (existing welds keep their standards, new welds then take the panel's preference); neither: reads it → standard (null when none)"),
+        .params("standard?: iso2553_2019_a|iso2553_2019_b|aws_a2_4_2020, sets the design's weld symbol standard: every weld's symbol_standard is rewritten to it in one undo step, under AWS a fillet sized by its throat a taking the equal leg z = a·√2 (refused, naming the weld, when one has no symbol under it), a new weld takes it when it names none and is refused when it names another; clear?: true removes it, only in a design with no welds; neither: reads it → standard (null when none)"),
     CommandSpec::new("weld.size_up_to", "Size Up To", crate::checked!("weld.size_up_to", size_up_to))
         .icon("weld").noundo().read_only().contract(&SIZE_UP_TO).output(output_schema_for::<WeldSizeMeasured>)
         .params("weld: weld.create's parameters (its line picks name the joint; its sizes are not read); size: z|a|z1|z2 (fillet); target: an edge, face or fixed point (a vertex) pick → value_mm, measured once, nothing saved"),
@@ -237,11 +237,21 @@ fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Opt
         };
         raw.insert("size".into(), sizes);
     }
-    // A weld that names no standard takes the design's (W42).
-    if !raw.contains_key("symbol_standard")
-        && let Some(standard) = &s.doc.weld_standard
-    {
-        raw.insert("symbol_standard".into(), Value::String(standard.clone()));
+    // A weld that names no standard takes the design's; one that names another is refused: a
+    // design has one weld standard and every weld follows it (W42, AlexanderMech's review).
+    if let Some(standard) = &s.doc.weld_standard {
+        match raw.get("symbol_standard").and_then(Value::as_str) {
+            None => {
+                raw.insert("symbol_standard".into(), Value::String(standard.clone()));
+            }
+            Some(given) if given != standard => {
+                return Err(bad(
+                    cmd,
+                    format!("the design's weld standard is {standard}: every weld follows it (weld.standard changes it for all welds)"),
+                ));
+            }
+            Some(_) => {}
+        }
     }
     if !raw.contains_key("face") && raw.get("weld_type").and_then(Value::as_str).is_some_and(|t| matches!(t, "butt" | "plug")) {
         raw.insert("face".into(), serde_json::json!("flat"));
@@ -298,9 +308,10 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
 /// The design's weld symbol standard (#24180 W42): set, cleared or read. One standard per design:
 /// setting or changing it rewrites every weld's `symbol_standard` to it, in the same undo step,
 /// because ISO 2553:2019 (4.7.2.1, Table 5) marks the side differently in system A and B, so a
-/// drawing that mixes them misreads. Clearing removes only the design default: existing welds
-/// keep their standards, and new welds fall back to the panel's preference. Setting the standard
-/// it already has, or reading it, changes nothing (no undo step).
+/// drawing that mixes them misreads. Every weld switches or none does: one whose symbol has no
+/// callout under the new standard refuses the switch, named. Clearing is allowed only in a
+/// design with no welds, so standards never mix. Setting the standard it already has, or reading
+/// it, changes nothing (no undo step).
 fn standard(s: &mut Session, p: &Value) -> Result<Value> {
     use solidcraft_doc::weld::SYMBOL_STANDARDS;
     const CMD: &str = "weld.standard";
@@ -313,14 +324,69 @@ fn standard(s: &mut Session, p: &Value) -> Result<Value> {
         (None, false) => s.doc.weld_standard.clone(),
     };
     if s.doc.weld_standard != standard {
+        // Cleared with welds in it, new welds would take the preference while the old ones keep
+        // theirs: the standards would mix.
+        if standard.is_none() && !s.doc.welds.is_empty() {
+            return Err(bad(CMD, "the weld standard is cleared only in a design with no welds: every weld follows it"));
+        }
+        // Every weld updates or none does, in this one undo step: under AWS a fillet sized by its
+        // throat takes the equal leg of that throat (AWS calls a fillet out by its leg), and one
+        // whose symbol still has no form under the new standard refuses the switch, named.
         if let Some(name) = &standard {
-            for weld in s.doc_mut().welds.iter_mut() {
+            let mut welds = s.doc.welds.clone();
+            for weld in &mut welds {
                 weld.settings.symbol_standard = name.clone();
+                if name == "aws_a2_4_2020" {
+                    // a symbol built from the settings follows them, as weld.edit's does; one the
+                    // weld was given stays
+                    let built = weld.symbol.is_some() && weld.symbol == weld.settings.symbol().ok();
+                    by_leg(&mut weld.settings);
+                    if built {
+                        weld.symbol = weld.settings.symbol().ok();
+                    }
+                }
             }
+            if let Some(why) = no_form_under(&welds, name) {
+                return Err(bad(CMD, why));
+            }
+            s.doc_mut().welds = welds;
         }
         s.doc_mut().weld_standard = standard.clone();
     }
     serde_json::to_value(WeldDesignStandard { standard, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
+}
+/// A fillet sized by its throat `a` sized instead by the equal leg the kernel builds for that
+/// throat between faces at a right angle (z = a·√2), the same bead at 90°; other welds and
+/// fillets already sized by their leg are left alone. Its own size meaning is the symbol's when the
+/// weld has none of its own.
+fn by_leg(settings: &mut solidcraft_doc::weld::WeldSettings) {
+    use solidcraft_kernel::bead::{self, Size};
+    if settings.weld_type != "fillet" || settings.size_by_leg || settings.size.contains_key("s") {
+        return;
+    }
+    let Some(&a) = settings.size.get("a") else { return };
+    let Some(([leg, _], _)) = bead::legs_and_throat(Size::Throat(a), std::f64::consts::FRAC_PI_2, 0.0) else { return };
+    settings.size.remove("a");
+    settings.size.insert("z".into(), leg);
+    settings.size_by_leg = true;
+}
+/// The first weld of `welds` whose symbol has no callout under the standard `name`, in words:
+/// its number and the drawing's reason. `None` when every weld can be drawn under it.
+fn no_form_under(welds: &[solidcraft_doc::weld::WeldRecord], name: &str) -> Option<String> {
+    use solidcraft_feature_weld::symbol_drawing::{Convention, IdentificationLine, Style};
+    let convention = match name {
+        "aws_a2_4_2020" => Convention::AwsA2_4_2020,
+        "iso2553_2019_b" => Convention::Iso2553_2019B,
+        _ => Convention::Iso2553_2019A { identification: IdentificationLine::Above },
+    };
+    welds.iter().find_map(|w| {
+        let symbol = w.symbol.clone().or_else(|| w.settings.symbol().ok())?;
+        let drawn = symbol.draw(convention, Style::default(), |v| Ok((format!("{v}"), v)), |text, h| text.chars().count() as f64 * h * 0.6);
+        drawn.err().map(|why| {
+            let label = w.label.clone().unwrap_or_else(|| format!("W{}", w.number));
+            format!("{label} has no symbol under {name} ({why}): give it a size that standard draws, then switch")
+        })
+    })
 }
 /// The manufacturing data fields [`edit`] sets or clears on several welds at once.
 const EDITABLE: &[&str] = &["process", "position", "quality", "wps", "filler", "tail_text", "ndt"];
