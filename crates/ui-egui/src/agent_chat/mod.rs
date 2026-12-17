@@ -3340,6 +3340,7 @@ fn add_chat_folders(params: &mut Value, work: &std::path::Path, allowed: &[Strin
     let Some(o) = params.as_object_mut() else { return };
     let mut add = vec![json!(work.to_string_lossy())];
     add.extend(configured_allow_paths(allowed).iter().map(|p| json!(p.to_string_lossy())));
+    let has_allow_paths = o.contains_key("allow_paths");
     match o.get_mut("allow_paths").and_then(Value::as_array_mut) {
         Some(arr) => {
             for path in add {
@@ -3349,7 +3350,7 @@ fn add_chat_folders(params: &mut Value, work: &std::path::Path, allowed: &[Strin
             }
         }
         // Not a list (or missing): a malformed one is left for the scope check to refuse.
-        None if !o.contains_key("allow_paths") => {
+        None if !has_allow_paths => {
             o.insert("allow_paths".into(), Value::Array(add));
         }
         None => {}
