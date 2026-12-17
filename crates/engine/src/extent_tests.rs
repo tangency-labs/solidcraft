@@ -3698,3 +3698,26 @@ fn revolve_to_the_cut_face_of_a_split_turns_to_it() {
     let volume = volume_of(&mut s, "Arc");
     assert!((volume - expected).abs() < 1e-3 * expected, "volume {volume}, expected {expected}");
 }
+
+/// Two Sides join, side two Through All, from a sketch at z 5 inside a 20×20×10 box (z 0..10).
+/// Side two goes down and ends on the model's far corner, z 0, so the box keeps volume
+/// 20×20×10 = 4000. The margined reach, 5×1.02+1 = 6.1, would leave a 1.1 mm pad under it,
+/// 16×16×1.1 = 281.6 more, which a design saved before the marker keeps.
+#[test]
+fn far_end_through_all_second_side_of_a_join() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 10, "body_name": "Block"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 5, "name": "Mid"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [2, 2], "p1": [18, 18]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Mid", "operation": "join", "distance": 2, "distance2": 1, "through_all2": true}));
+    let (z_min, z_max) = z_ends(&mut s, "Block");
+    let (volume, _) = block_volume_and_z_max(&mut s);
+    assert!(z_min.abs() < 1e-6 && (z_max - 10.0).abs() < 1e-6 && (volume - 4000.0).abs() < 1e-3, "z {z_min}..{z_max}, volume {volume}");
+    let mut json: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    assert_eq!(strip_key(&mut json, "through_all2_to_corner"), 1, "the new join saves its marker once");
+    let mut old = Session::new(solidcraft_doc::Document::from_json(&json.to_string()).unwrap());
+    let (z_min, _) = z_ends(&mut old, "Block");
+    let (volume, _) = block_volume_and_z_max(&mut old);
+    assert!((z_min + 1.1).abs() < 1e-6 && (volume - 4281.6).abs() < 1e-3, "old: z min {z_min}, volume {volume}");
+}

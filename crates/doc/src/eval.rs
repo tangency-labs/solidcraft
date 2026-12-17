@@ -21470,7 +21470,17 @@ fn feature_tools_with_constructor(
                 }
                 (true, None) => {
                     let start = from + extent.start_offset.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
-                    Some(SecondEnd::Reach(through_all_distance(st, &ss.plane, start, &crate::plain(targets))?))
+                    let targets = crate::plain(targets);
+                    let reach = if *operation == Operation::Join && extent.through_all2_to_corner {
+                        // It goes the other way from the first side (`extent_sides`). Nothing lying
+                        // that way leaves the second side empty.
+                        let first_negative = (d < 0.0) != (extent.direction == crate::Direction::Negative);
+                        let (neg, pos) = through_all_side_reaches(st, &ss.plane, start, &targets)?;
+                        if first_negative { pos } else { neg }
+                    } else {
+                        through_all_distance(st, &ss.plane, start, &targets)?
+                    };
+                    Some(SecondEnd::Reach(reach))
                 }
                 (false, None) => None,
             };
