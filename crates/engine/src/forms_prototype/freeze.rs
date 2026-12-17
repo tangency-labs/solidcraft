@@ -3,8 +3,8 @@
 //!
 //! An edit is compared with the source it replaces, not with where a point was frozen. That is
 //! enough: an edit of a base cage copies frozen points unchanged, and the refined solve that holds
-//! them returns them to the last bit in the tests, so edits do not add up to a drift. A Match rebound
-//! inside an edit solves towards the support, so it does not add up either.
+//! them leaves only rounding, far below [`MOVED`]. A Match rebound inside an edit solves towards the
+//! support, so it does not add up either.
 use super::*;
 use crate::doc::forms::{editable_control, frozen_closure};
 use solidcraft_feature_forms::{hierarchy::Hierarchy, symmetry::Symmetry};

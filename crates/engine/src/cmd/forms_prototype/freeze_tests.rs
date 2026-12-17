@@ -110,6 +110,23 @@ fn flattening_every_point_leaves_the_frozen_ones() {
 }
 
 #[test]
+fn straightening_a_selection_leaves_its_frozen_point() {
+    for points in ["control", "surface"] {
+        let (mut s, middle, [left, right]) = grid();
+        s.execute("form.prototype.set_vertices", &json!({"vertices":[middle],"positions":lifted(&s, &[middle], 3.0)})).unwrap();
+        s.execute("form.prototype.freeze", &json!({"vertices":[left]})).unwrap();
+        // The row runs along x through the origin. Onto a line 1 mm above it, its points keep their x.
+        let line = json!({"tool":"straighten","vertices":[left, middle, right],"points":points,"direction":[1,0,0],"origin":[0,0,1]});
+        s.execute("form.prototype.project", &line).unwrap();
+        let f = form(&s);
+        assert_eq!(f.cage.points[left], Vec3::new(-5.0, 0.0, 0.0), "{points}");
+        let moved = if points == "control" { &f.cage.points } else { &f.surface.vertices };
+        assert!(moved[middle].dist(Vec3::Z) < 1e-8, "{points}: {:?}", moved[middle]);
+        assert!(moved[right].dist(Vec3::new(5.0, 0.0, 1.0)) < 1e-8, "{points}: {:?}", moved[right]);
+    }
+}
+
+#[test]
 fn freeze_is_one_undo_step_and_survives_commit_and_edit() {
     let (mut s, middle, [left, _]) = grid();
     let history = undo(&s);
@@ -152,6 +169,92 @@ fn mirror_partners_freeze_and_unfreeze_together() {
     assert_eq!(form(&s).cage.points[right], before[right]);
     let reply = s.execute("form.prototype.freeze", &json!({"vertices":[left],"freeze":false})).unwrap();
     assert_eq!(reply["frozen"], json!([]));
+}
+
+#[test]
+fn make_symmetric_refuses_to_rebuild_a_frozen_point_and_keeps_the_frozen_ones_of_the_kept_side() {
+    let (mut s, middle, [left, right]) = grid();
+    s.execute("form.prototype.set_vertices", &json!({"vertices":[right],"positions":lifted(&s, &[right], 2.0)})).unwrap();
+    s.execute("form.prototype.freeze", &json!({"vertices":[left]})).unwrap();
+    let source = form(&s).inspect();
+    // Keeping the lifted side puts the left point at z = 2, and the average of both at z = 1.
+    for keep in ["positive", "average"] {
+        let error = message(s.execute("form.prototype.make_symmetric", &json!({"axis":0,"keep":keep})));
+        assert_eq!(error, format!("this edit would move frozen points {left}; unfreeze them first"), "{keep}");
+        assert_eq!(form(&s).inspect(), source, "{keep}");
+    }
+    // Keeping the frozen side flattens the other one. Its partner is frozen with it from now on.
+    s.execute("form.prototype.make_symmetric", &json!({"axis":0,"keep":"negative"})).unwrap();
+    assert_eq!(form(&s).cage.points[left], Vec3::new(-5.0, 0.0, 0.0));
+    assert_eq!(form(&s).cage.points[right], Vec3::new(5.0, 0.0, 0.0));
+    assert_eq!(frozen(&s), [left.min(right), left.max(right)]);
+    assert_eq!(undo(&s), source["undo"].as_u64().unwrap() + 1);
+    // A point paired with itself goes onto the plane, so a frozen one beside it is refused.
+    let (mut s, ..) = grid();
+    s.execute("form.prototype.set_vertices", &json!({"vertices":[middle],"positions":[[0.5, 0, 0]]})).unwrap();
+    s.execute("form.prototype.freeze", &json!({"vertices":[middle]})).unwrap();
+    let error = message(s.execute("form.prototype.make_symmetric", &json!({"axis":0})));
+    assert_eq!(error, format!("this edit would move frozen points {middle}; unfreeze them first"));
+    assert_eq!(form(&s).cage.points[middle], Vec3::new(0.5, 0.0, 0.0));
+}
+
+#[test]
+fn thicken_adds_a_second_skin_and_leaves_the_frozen_points() {
+    let (mut s, middle, [left, _]) = grid();
+    s.execute("form.prototype.symmetry", &json!({"axis":0})).unwrap();
+    s.execute("form.prototype.freeze", &json!({"vertices":[left, middle]})).unwrap();
+    let before = form(&s).cage.points.clone();
+    let held = frozen(&s);
+    for (distance, sharp) in [(2.0, false), (-2.0, true)] {
+        let mut thick = s.scratch();
+        thick.execute("form.prototype.topology", &json!({"tool":"thicken","distance":distance,"sharp":sharp})).unwrap();
+        let points = &form(&thick).cage.points;
+        assert_eq!(points.len(), 18);
+        assert_eq!(points[..9], before);
+        assert_eq!(frozen(&thick), held);
+        // The new skin lies beside the flat sheet, point over point.
+        for (new, old) in points[9..].iter().zip(&before) {
+            assert!(new.dist(*old + Vec3::Z * distance) < 1e-12, "{new:?} over {old:?}");
+        }
+    }
+}
+
+#[test]
+fn insert_edge_adds_points_beside_the_frozen_ones() {
+    let (mut s, middle, [left, _]) = grid();
+    s.execute("form.prototype.set_vertices", &json!({"vertices":[middle],"positions":lifted(&s, &[middle], 4.0)})).unwrap();
+    s.execute("form.prototype.freeze", &json!({"vertices":[left, middle]})).unwrap();
+    let before = form(&s).cage.points.clone();
+    let held = frozen(&s);
+    s.execute("form.prototype.insert_loop", &json!({"edge":[left, middle],"fraction":0.5})).unwrap();
+    let points = &form(&s).cage.points;
+    assert_eq!(points.len(), 12);
+    assert_eq!(points[..9], before);
+    // The new point halves the edge from (-5, 0, 0) to (0, 0, 4).
+    assert!(points[9..].contains(&Vec3::new(-2.5, 0.0, 2.0)));
+    assert_eq!(frozen(&s), held);
+}
+
+#[test]
+fn weld_refuses_a_frozen_point_and_renumbers_the_others() {
+    let (mut s, ..) = grid();
+    let points = form(&s).cage.points.clone();
+    assert_eq!([points[0], points[1], points[8]], [Vec3::new(-5.0, -5.0, 0.0), Vec3::new(0.0, -5.0, 0.0), Vec3::new(5.0, 5.0, 0.0)]);
+    let weld = json!({"tool":"weld","vertices":[0, 1]});
+    // Weld puts the first point in the middle of both and drops the other.
+    for (id, verb) in [(0, "move"), (1, "remove")] {
+        let mut held = s.scratch();
+        held.execute("form.prototype.freeze", &json!({"vertices":[id]})).unwrap();
+        let source = form(&held).inspect();
+        let error = message(held.execute("form.prototype.topology", &weld));
+        assert_eq!(error, format!("this edit would {verb} frozen points {id}; unfreeze them first"));
+        assert_eq!(form(&held).inspect(), source);
+    }
+    s.execute("form.prototype.freeze", &json!({"vertices":[8]})).unwrap();
+    s.execute("form.prototype.topology", &weld).unwrap();
+    assert_eq!(form(&s).cage.points[0], Vec3::new(-2.5, -5.0, 0.0));
+    assert_eq!(frozen(&s), [7]);
+    assert_eq!(form(&s).cage.points[7], points[8]);
 }
 
 #[test]
@@ -238,6 +341,12 @@ fn edits_that_renumber_points_carry_the_frozen_ones_along() {
     let error = message(s.execute("form.prototype.topology", &json!({"tool":"delete_faces","faces":[0]})));
     assert_eq!(error, format!("this edit would remove frozen points {corner}; unfreeze them first"));
     assert_eq!(form(&s).inspect(), snapshot);
+    // The same on a refined Form.
+    s.execute("form.prototype.refine", &json!({"faces":[3],"counts":[2,2]})).unwrap();
+    let snapshot = form(&s).inspect();
+    let error = message(s.execute("form.prototype.topology", &json!({"tool":"delete_faces","faces":[0]})));
+    assert_eq!(error, format!("this edit would remove frozen points {corner}; unfreeze them first"));
+    assert_eq!(form(&s).inspect(), snapshot);
 }
 
 #[test]
@@ -307,6 +416,8 @@ fn tools_that_would_move_frozen_points_are_refused_and_others_keep_them() {
     let shift = crate::doc::rigid(Vec3::new(0.0, 0.0, 7.0), Vec3::ZERO, Vec3::Z, 0.0);
     s.execute("form.prototype.transform", &json!({"matrix":shift})).unwrap();
     assert_eq!(form(&s).frozen.len(), 2);
+    let placed = form(&s).control_positions();
+    assert!(placed.iter().zip(&before).all(|(new, old)| new.dist(*old + Vec3::Z * 7.0) < 1e-9), "{placed:?}");
 }
 
 #[test]
@@ -410,6 +521,14 @@ fn surface_extrusion_carries_the_frozen_points_it_renumbers() {
     assert!(middle < last);
     s.execute("form.prototype.freeze", &json!({"vertices":[last]})).unwrap();
     let before = form(&s).cage.points[last];
+    // With the middle point frozen too, it is refused.
+    let mut held = s.scratch();
+    held.execute("form.prototype.freeze", &json!({"vertices":[middle]})).unwrap();
+    let source = form(&held).inspect();
+    let drag = json!({"surface":true,"faces":[0,1,2,3],"displacement":[0,0,2],"checkpoint":true});
+    let error = message(held.execute("form.prototype.extrude_drag", &drag));
+    assert_eq!(error, format!("this edit would remove frozen points {middle}; unfreeze them first"));
+    assert_eq!(form(&held).inspect(), source);
     for (height, checkpoint) in [(2.0, true), (3.0, false)] {
         let drag = json!({"surface":true,"faces":[0,1,2,3],"displacement":[0,0,height],"checkpoint":checkpoint});
         s.execute("form.prototype.extrude_drag", &drag).unwrap();

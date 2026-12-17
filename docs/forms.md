@@ -224,13 +224,16 @@ free neighbours, and an edit that adds faces at a frozen point keeps the point
 but changes the surface there.
 
 A tool that would move or remove a frozen point, such as Delete of its face, a
-Weld that merges it or a dimension change, is refused and names the point. Tools
-that leave it in place keep it frozen, also when they renumber the points:
-Delete of another face, Extrude, Insert Edge and Bridge. Unweld keeps each
-frozen point in the part it lands in, and a point on the cut stays frozen on
-both sides. Weld refuses another Form that has frozen points; unfreeze them
-there first. Refine adds a finer level; the frozen points keep their place on
-the coarser level, and the surface does not change.
+Weld that merges it, Make symmetric where it has to move it or a dimension
+change, is refused and names the point. Tools that leave it in place keep it
+frozen, also when they renumber the points: Delete of another face, Extrude,
+Insert Edge and Bridge. Thicken cannot move a frozen point, because it leaves
+the points of the sheet where they are and builds the second skin from new ones.
+Make symmetric also freezes the mirror partners of the frozen points. Unweld
+keeps each frozen point in the part it lands in, and a point on the cut stays
+frozen on both sides. Weld refuses another Form that has frozen points; unfreeze
+them there first. Refine adds a finer level; the frozen points keep their place
+on the coarser level, and the surface does not change.
 
 Moving or scaling the whole Form, by Place or by moving all its points, takes
 frozen points along, and so does a support that Match or a Form Surface follows
