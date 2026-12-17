@@ -14,9 +14,11 @@
 //! cylinder about the same axis with the wall less radius) and the floor is the closed end
 //! face's, as the general shell makes them. The cut is the kernel's boolean.
 //!
-//! **History.** Each face of the cut prism is given the application attributes (an application's
-//! provenance, ids at or above `ids::USER_1`) of the face it is the offset of, so the result's inner walls
-//! and floor carry what the general shell's carry: the face each came from.
+//! **History.** As the offset executive does, no face of the body keeps an offset role an earlier
+//! offset left on it, and each face of the cut prism is marked the offset copy of the face it is
+//! the offset of (`ids::OFFSET_ROLE_COPY`) and carries that face's tags (ops' operand tag and an
+//! application's provenance, ids at or above `ids::USER_1`): the result's inner walls and floor
+//! read as `OffsetOf` those faces, as the general shell's do.
 //!
 //! Deviations: none (no upstream counterpart). Recursion: none.
 
@@ -26,7 +28,7 @@ use super::measure;
 use super::profile::{Loop2, Region2, Seg2};
 use crate::eval::Frame;
 use crate::geom::a_object::BooleanOperation;
-use crate::geom::attribute::ids;
+use crate::geom::attribute::{ids, Attribute, Behavior};
 use crate::geom::tol::zone_tol3d;
 use crate::geom::vector3d::Vec3;
 use crate::math::{Point2, Vec2};
@@ -125,7 +127,7 @@ pub(crate) fn route(
     // of them and the route is not taken.
     let mid = (s.lo + s.hi) / 2.0;
     let inside = centre(&s.region.outer);
-    let mut sources = Vec::with_capacity(inner.segs.len() + 1);
+    let mut sources = Vec::new();
     for seg in &s.region.outer.segs {
         let Some(f) = only_face(k, b, place.at(seg.point_at(0.5), mid), tol)? else {
             return Ok(Err("a section segment on no one face"));
@@ -153,7 +155,7 @@ pub(crate) fn route(
     // Each face of the cut prism takes the provenance of the face it is the offset of.
     let level = (from + to) / 2.0;
     let inner_floor = if floor < 0.0 { from } else { to };
-    let mut targets = Vec::with_capacity(sources.len());
+    let mut targets = Vec::new();
     for seg in &inner.segs {
         let Some(g) = only_face(k, &mut tool, place.at(seg.point_at(0.5), level), tol)? else {
             return Ok(Err("an inner wall on no one face of the cut prism"));
@@ -178,16 +180,27 @@ pub(crate) fn route(
             ));
         }
     }
+    // As the offset executive marks its faces (`mark_offset_roles`): no face of the body or the
+    // result keeps the role an earlier offset left on it, and each face of the cut prism is the
+    // offset copy of its source face, carrying that face's tags (the callers' provenance and
+    // ops' own operand tag) so its history reads `OffsetOf` that face.
+    clear_offset_roles(b)?;
     for (&f, &g) in sources.iter().zip(&targets) {
         let carried: Vec<_> = b
             .entity_attributes(EntityRef::Face(f))
             .into_iter()
-            .filter(|(_, a)| a.attribute_id() >= ids::USER_1)
+            .filter(|(_, a)| {
+                a.attribute_id() >= ids::USER_1 || a.attribute_id() == ids::OPS_HISTORY
+            })
             .map(|(_, a)| a.make_copy())
             .collect();
         for a in carried {
             tool.add_attribute(EntityRef::Face(g), a)?;
         }
+        tool.add_attribute(
+            EntityRef::Face(g),
+            Attribute::long(ids::OFFSET_ROLE, ids::OFFSET_ROLE_COPY, Behavior::Copy),
+        )?;
     }
     let mut body = brep_copy(k, b)?;
     sized_tolerances(k, &mut body, &mut tool)?;
@@ -199,6 +212,23 @@ pub(crate) fn route(
         return Ok(Err("the cut is not the expected shell"));
     }
     Ok(Ok(made))
+}
+
+/// Every [`ids::OFFSET_ROLE`] on `b`'s faces removed (the executive's `clear_offset_roles`).
+fn clear_offset_roles(b: &mut Brep) -> crate::Result<()> {
+    for f in b.face_list().to_vec() {
+        let e = EntityRef::Face(f);
+        let roles: Vec<_> = b
+            .entity_attributes(e)
+            .into_iter()
+            .filter(|(_, a)| a.attribute_id() == ids::OFFSET_ROLE)
+            .map(|(h, _)| h)
+            .collect();
+        for h in roles {
+            b.remove_attribute(e, h)?;
+        }
+    }
+    Ok(())
 }
 
 /// The frame on the plane of face `f` of `b`, its normal the plane's: `None` for a face that is
