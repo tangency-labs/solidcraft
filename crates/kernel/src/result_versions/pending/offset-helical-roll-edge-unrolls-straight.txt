@@ -1,1 +1,0 @@
-offset: a rolled sheet's edge that a coil's swept wall cuts unrolls to the straight line of its helix where it was a chain of large arcs, in Sheet Recognize and Convert (#32628)

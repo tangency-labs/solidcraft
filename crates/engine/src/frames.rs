@@ -92,6 +92,8 @@ enum K {
     /// whose move is not captured goes from where the part is shown to where the design has it
     /// ([`pending_pick_frame`]).
     PendingPicks,
+    /// Ordered trim planes, each authored in the active component's frame.
+    HerePlanes,
     /// A direction `[x, y, z]` for the sketch being made or edited (an isoparametric curve's):
     /// turned into that sketch's component frame, as its `Here` points go. A direction by name
     /// (`u`, `v`, `sketch`, `curve`) stays as it is.
@@ -246,9 +248,15 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "solid.mirror" => &[("plane", HerePlane)],
         // Split Body's other surface bodies keep the names of further placements, as a combine's
         // tools do (#20040).
-        "solid.split_body" => {
-            &[("plane", Plane), ("tool", Picks), ("tool_faces", ToolPicks), ("bodies", Body), ("body", Body), ("keep_name_at", BodyPoint)]
-        }
+        "solid.split_body" => &[
+            ("plane", Plane),
+            ("trim_planes", HerePlanes),
+            ("tool", Picks),
+            ("tool_faces", ToolPicks),
+            ("bodies", Body),
+            ("body", Body),
+            ("keep_name_at", BodyPoint),
+        ],
         "plastic.boss" | "plastic.snap_fit" | "plastic.rest" => {
             &[("position", Pick), ("direction", Dir), ("hook", Dir), ("along", Dir), ("body", Body)]
         }
@@ -1457,6 +1465,51 @@ pub fn inner_undoable() -> bool {
     INNER_UNDOABLE.with(std::cell::Cell::get)
 }
 
+thread_local! {
+    /// Only the next host command maps world picks; its own nested calls use local picks.
+    static HOST_WORLD_PICKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn take_host_world_picks() -> bool {
+    HOST_WORLD_PICKS.with(|v| v.replace(false))
+}
+
+/// A host call supplies fresh world coordinates even inside `plugin.run`.
+/// Keep its mapping state separate from the command that invoked the guest.
+pub(crate) fn host_call() -> HostCall {
+    HostCall {
+        world_picks: HOST_WORLD_PICKS.with(|v| v.replace(true)),
+        mapped: MAPPED.with(|v| v.replace(false)),
+        outer_move: OUTER_MOVE.with(|v| v.replace(false)),
+        refusal: REFUSAL.with(|v| v.take()),
+        picks: PICKS.with(|v| v.take()),
+        box_names: BOX_NAMES.with(|v| v.take()),
+        copy_frames: COPY_FRAMES.with(|v| v.take()),
+    }
+}
+
+pub(crate) struct HostCall {
+    world_picks: bool,
+    mapped: bool,
+    outer_move: bool,
+    refusal: Option<String>,
+    picks: Vec<Pick>,
+    box_names: Vec<(usize, String, String)>,
+    copy_frames: Option<Value>,
+}
+
+impl Drop for HostCall {
+    fn drop(&mut self) {
+        HOST_WORLD_PICKS.with(|v| v.set(self.world_picks));
+        MAPPED.with(|v| v.set(self.mapped));
+        OUTER_MOVE.with(|v| v.set(self.outer_move));
+        REFUSAL.with(|v| v.replace(self.refusal.take()));
+        PICKS.with(|v| v.replace(std::mem::take(&mut self.picks)));
+        BOX_NAMES.with(|v| v.replace(std::mem::take(&mut self.box_names)));
+        COPY_FRAMES.with(|v| v.replace(self.copy_frames.take()));
+    }
+}
+
 /// A command running inside another (its parameters are already in component frames).
 pub struct Nested;
 
@@ -1474,7 +1527,7 @@ impl Nested {
             d.set(n + 1);
             n == 0
         });
-        if outer {
+        if outer || HOST_WORLD_PICKS.with(std::cell::Cell::get) {
             let inner = if id == "timeline.redefine" { None } else { Some(id) };
             MAPPED.with(|m| m.set(inner.is_none_or(|i| table(i).iter().any(|(_, k)| *k != PendingPicks))));
             OUTER_MOVE.with(|m| m.set(id == "solid.move"));
@@ -1663,7 +1716,7 @@ fn kept_picks<'a>(id: &str, params: &'a Value, out: &mut Vec<KeptPick<'a>>) {
     let body = given.get("body").and_then(Value::as_str);
     for (key, value) in given {
         match keys.iter().find(|(k, _)| *k == key.as_str()).map(|(_, kind)| *kind) {
-            Some(Pick | Picks | ToolFace | Plane | Body | HerePlane) => {}
+            Some(Pick | Picks | ToolFace | Plane | Body | HerePlane | HerePlanes) => {}
             Some(Here) if id.starts_with("sketch.") => match vec3(value) {
                 // A bare point is the pick itself, on the body the command names beside it.
                 Some(p) => out.push((p, body)),
@@ -2417,6 +2470,23 @@ fn map_local_with_input(
                     m.f.sketch = keep;
                     r
                 }
+                HerePlanes => v.as_array().map(|planes| {
+                    Value::Array(
+                        planes
+                            .iter()
+                            .map(|plane| {
+                                let Some(fields) = plane.as_object() else { return plane.clone() };
+                                if fields.contains_key("saved_plane") {
+                                    return plane.clone();
+                                }
+                                let mut fields = fields.clone();
+                                fields.entry("origin").or_insert_with(|| pt(Vec3::ZERO));
+                                let explicit = Value::Object(fields);
+                                m.active_plane(&explicit).unwrap_or(explicit)
+                            })
+                            .collect(),
+                    )
+                }),
                 Here | HerePlane => {
                     // A new sketch or canvas goes into the active component.
                     let keep = m.f.sketch;
