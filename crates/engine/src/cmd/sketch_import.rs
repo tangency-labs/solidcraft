@@ -618,7 +618,11 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
                     _ => None,
                 })
                 .collect();
-            if let Some((sketch, n)) = texts_into_own_sketch(s, cmd, json!("XY"), texts, angle)? {
+            // The sketch is flat, so it lies at the middle of the placed heights, where the points are,
+            // and moves with them (Place by, Z box), instead of staying at Z 0.
+            let z = solidcraft_io::bounds_3d(&geom3).map_or(0.0, |(lo, hi)| (lo[2] + hi[2]) * 0.5);
+            let plane = json!({"origin": [0.0, 0.0, z], "x_dir": [1.0, 0.0, 0.0], "y_dir": [0.0, 1.0, 0.0]});
+            if let Some((sketch, n)) = texts_into_own_sketch(s, cmd, plane, texts, angle)? {
                 skipped.retain(|(name, _)| !name.eq_ignore_ascii_case("TEXT"));
                 if let Some(map) = reply.as_object_mut() {
                     map.insert("text_sketch".into(), json!(sketch));
@@ -1621,6 +1625,20 @@ mod tests {
             let sk = super::sketch_store::read(&s.doc, own).unwrap();
             assert!(sk.points.len() > 3, "the text has outlines (three_d {three_d})");
             assert!(!r.to_string().contains("TEXT entities are not read"), "text is read: {r}");
+        }
+        // With Keep Z the Text sketch lies at the middle of the placed heights and follows `at_z`.
+        for (extra, z) in
+            [(json!({"align": "origin"}), 1990.0), (json!({"align": "origin", "at_z": -2000}), -10.0), (json!({"align": "center", "at_z": 7}), 7.0)]
+        {
+            let mut params = json!({"text": dxf, "three_d": true, "text_sketch": true});
+            if let (Some(map), Some(more)) = (params.as_object_mut(), extra.as_object()) {
+                map.extend(more.clone());
+            }
+            let mut s = Session::default();
+            let r = s.execute("sketch.insert_dxf", &params).unwrap();
+            let own = r["text_sketch"].as_u64().unwrap();
+            let height = s.world_state().unwrap().sketch(own).unwrap().plane.origin.z;
+            assert!((height - z).abs() < 1e-6, "{extra}: the Text sketch lies at {height}, not {z}");
         }
         // Left out: the text stays in the drawing's sketch (flat), or is not read (3D).
         let mut s = Session::default();
