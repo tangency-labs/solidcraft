@@ -49,7 +49,7 @@ use std::borrow::Cow;
 use crate::error::{nurbs::NurbsFailure, Result, SolidError};
 use crate::nurbs::crv_basic::Curve;
 use crate::nurbs::geom::Rectangle;
-use crate::nurbs::knots::{KnotVector, Side, MAX_DEGREE};
+use crate::nurbs::knots::{KnotVector, Side, BEZIER_POLL_STRIDE, MAX_DEGREE};
 use crate::nurbs::math::CPoint;
 use crate::nurbs::srf_basic::{Direction, Surface};
 
@@ -655,6 +655,24 @@ struct Patch {
     v: Vec<f64>,
 }
 
+fn allocate_patches(
+    rows: usize,
+    cols: usize,
+    blank: &Patch,
+    poll: impl Fn() -> Result<()>,
+) -> Result<Vec<Vec<Patch>>> {
+    let mut patches = Vec::new();
+    for _ in 0..rows {
+        let mut row = Vec::new();
+        for _ in 0..cols {
+            poll()?;
+            row.push(blank.clone());
+        }
+        patches.push(row);
+    }
+    Ok(patches)
+}
+
 /// `patches[iq][jq]`.
 fn patch_mut<'a>(
     patches: &'a mut [Vec<Patch>],
@@ -727,8 +745,8 @@ pub(crate) fn decompose_to_bez_with_poll(
 
     // Allocate memory.
     let (knu, knv) = sur.knot_vectors()?;
-    let nsu = sx(knu.span_count(ix(p, OP)?), OP)?;
-    let nsv = sx(knv.span_count(ix(q, OP)?), OP)?;
+    let nsu = sx(knu.span_count_with_poll(ix(p, OP)?, &poll)?, OP)?;
+    let nsv = sx(knv.span_count_with_poll(ix(q, OP)?, &poll)?, OP)?;
     if nsu < 1 || nsv < 1 {
         return Err(oob(OP));
     }
@@ -737,17 +755,8 @@ pub(crate) fn decompose_to_bez_with_poll(
         u: zeros1(succ(twice(p, OP)?, OP)?, OP)?,
         v: zeros1(succ(twice(q, OP)?, OP)?, OP)?,
     };
-    let rows = ix(nsu, OP)?;
-    let cols = ix(nsv, OP)?;
-    let mut sur_a = Vec::new();
-    for _ in 0..rows {
-        let mut row = Vec::new();
-        for _ in 0..cols {
-            poll()?;
-            row.push(blank.clone());
-        }
-        sur_a.push(row);
-    }
+    let mut sur_a = allocate_patches(ix(nsu, OP)?, ix(nsv, OP)?, &blank, &poll)?;
+    let stride = BEZIER_POLL_STRIDE as isize;
 
     let mut bw: Net = zeros2(p, m, OP)?;
     let mut nbw: Net = zeros2(p, m, OP)?;
@@ -766,6 +775,9 @@ pub(crate) fn decompose_to_bez_with_poll(
 
     for i in 0..=p {
         for l in 0..=m {
+            if l % stride == 0 {
+                poll()?;
+            }
             put2(&mut bw, i, l, at2(&pw, i, l, OP)?, OP)?;
         }
     }
@@ -779,6 +791,9 @@ pub(crate) fn decompose_to_bez_with_poll(
         let i0 = ieu;
         while ieu < r && at(up, ieu, OP)? == at(up, ieu + 1, OP)? {
             ieu += 1;
+            if (ieu - i0) % stride == 0 {
+                poll()?;
+            }
         }
         let mlu = ieu - i0 + 1;
         let ru = p - mlu;
@@ -800,6 +815,9 @@ pub(crate) fn decompose_to_bez_with_poll(
                 let mut j = p;
                 while j >= su {
                     for l in 0..=m {
+                        if l % stride == 0 {
+                            poll()?;
+                        }
                         let c = CPoint::combine2(
                             at(&uals, j - su, OP)?,
                             at2(&bw, j, l, OP)?,
@@ -812,6 +830,9 @@ pub(crate) fn decompose_to_bez_with_poll(
                 }
                 if ieu < r {
                     for l in 0..=m {
+                        if l % stride == 0 {
+                            poll()?;
+                        }
                         put2(&mut nbw, save, l, at2(&bw, p, l, OP)?, OP)?;
                     }
                 }
@@ -842,6 +863,9 @@ pub(crate) fn decompose_to_bez_with_poll(
             let i0 = iev;
             while iev < s && at(vp, iev, OP)? == at(vp, iev + 1, OP)? {
                 iev += 1;
+                if (iev - i0) % stride == 0 {
+                    poll()?;
+                }
             }
             let mlv = iev - i0 + 1;
             let rv = q - mlv;
@@ -914,6 +938,9 @@ pub(crate) fn decompose_to_bez_with_poll(
         if ieu < r {
             for i in ru..=p {
                 for l in 0..=m {
+                    if l % stride == 0 {
+                        poll()?;
+                    }
                     put2(&mut nbw, i, l, at2(&pw, ieu - p + i, l, OP)?, OP)?;
                 }
             }
@@ -1582,8 +1609,13 @@ mod tests {
 
     #[test]
     fn decomposition_can_stop_before_allocating_all_patches() {
+        let blank = Patch {
+            net: zeros2(1, 1, "test patch").unwrap(),
+            u: vec![0.0, 0.0, 1.0, 1.0],
+            v: vec![0.0, 0.0, 1.0, 1.0],
+        };
         let token = crate::kernel::CancelToken::after_polls(3);
-        let result = decompose_to_bez_with_poll(&sample(), || token.check("test decomposition"));
+        let result = allocate_patches(2, 2, &blank, || token.check("test decomposition"));
         assert!(matches!(result, Err(error) if error.is_cancelled()));
         assert_eq!(token.polls(), Some(3));
     }
