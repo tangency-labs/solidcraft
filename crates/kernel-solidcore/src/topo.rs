@@ -1147,7 +1147,10 @@ pub fn end_opening(b: &Body, centre: Vec3, axis: Vec3, radius: f64, bore: bool) 
                 let mut reach = f64::INFINITY;
                 for &flat in &flats {
                     let crate::FaceSurface::Plane { normal, point } = crate::face_surface(b, flat)? else { return None };
-                    if !(parallel(*normal) && cad_geom::vector::directions_aligned((*normal).into(), (*k).into(), 0.0, false) && (along(point) - rise).abs() <= tol) {
+                    if !(parallel(*normal)
+                        && cad_geom::vector::directions_aligned((*normal).into(), (*k).into(), 0.0, false)
+                        && (along(point) - rise).abs() <= tol)
+                    {
                         return None;
                     }
                     for other in crate::face_edge_indices(b, flat) {
