@@ -43,10 +43,8 @@ fn tolerance_stack_replies_with_its_schema() {
 fn the_sigma_fields_start_above_zero_as_the_command_does() {
     let schema = input_schema_for::<ToleranceStackParams>();
     let props = &schema.as_value()["properties"];
-    for key in ["rss_sigma"] {
-        assert_eq!(props[key]["exclusiveMinimum"], 0, "{key}: {props}");
-        assert_eq!(props[key]["maximum"], 12, "{key}: {props}");
-    }
+    assert_eq!(props["rss_sigma"]["exclusiveMinimum"], 0, "rss_sigma: {props}");
+    assert_eq!(props["rss_sigma"]["maximum"], 12, "rss_sigma: {props}");
     let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
     let contributors = json!([{"nominal": 10.0, "tolerance": 0.1}]);
     let e = s.execute("inspect.tolerance_stack", &json!({"contributors": contributors, "rss_sigma": 0})).unwrap_err().to_string();
