@@ -420,6 +420,7 @@ pub fn leader_series_piecewise(
 /// `sm_GnLaw` (0d43b4c): a ball whose radius varies, its law r(s) over the leader's
 /// parameter (the x of a B-spline curve), with the curve's NURBS data.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum GnLaw<'a> {
     /// A radius prescribed along the leader's parameter.
     Curve {
