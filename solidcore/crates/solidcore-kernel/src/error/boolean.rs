@@ -278,6 +278,12 @@ pub enum BooleanFailure {
     /// pair's intersection failed, so the intersection lacks that edge and no result built
     /// from it bounds the operands. The failed step's error is the cause. Class `failed`.
     IntervalEdgeNotMade,
+    /// Not upstream (#33616): the face pairs met in curves, but every interval of them ended on
+    /// two vertices, one of each operand, farther apart than their intersection tolerance, so
+    /// none was imprinted and the merge would give an operand back unchanged. Two equal balls
+    /// offset by a little more than the tolerance meet in a circle that runs within the
+    /// tolerance of both balls' poles, which lie that offset apart. Class `failed`.
+    IntersectionNotImprinted,
     /// Replacing a group of overlapping intersection curves failed after the group's
     /// curves were taken out of the intersection: what is left records neither the group
     /// nor its replacement, so no result built from it bounds the operands' overlap. The
@@ -479,6 +485,7 @@ impl BooleanFailure {
             | Self::EdgeListLimit { .. }
             | Self::CoincidentFacesNotSettled { .. }
             | Self::IntervalEdgeNotMade
+            | Self::IntersectionNotImprinted
             | Self::OverlapGroupNotReplaced
             | Self::ScrewWallEdgeRun { .. } => None,
         }
@@ -512,6 +519,7 @@ impl BooleanFailure {
             | Self::NoSurfacesToMerge
             | Self::NotRelatedPair
             | Self::IntervalEdgeNotMade
+            | Self::IntersectionNotImprinted
             | Self::OverlapGroupNotReplaced
             | Self::RelateConflict { .. }
             | Self::ResultBoundsNoMaterial
@@ -563,6 +571,7 @@ impl BooleanFailure {
             | Self::NoRadialEdgeUse
             | Self::NotRelatedPair
             | Self::IntervalEdgeNotMade
+            | Self::IntersectionNotImprinted
             | Self::OverlapGroupNotReplaced
             | Self::RelateConflict { .. }
             | Self::SelfLoopLeavesReach { .. }
@@ -707,6 +716,10 @@ impl core::fmt::Display for BooleanFailure {
             ),
             Self::IntervalEdgeNotMade => f.write_str(
                 "making the edge of an interval of a face pair's intersection failed",
+            ),
+            Self::IntersectionNotImprinted => f.write_str(
+                "the solids meet, but every piece of the curve where they meet ends on two corners \
+                 farther apart than the tolerance, so none of it could be imprinted",
             ),
             Self::ScrewWallEdgeRun { turn } => write!(
                 f,
