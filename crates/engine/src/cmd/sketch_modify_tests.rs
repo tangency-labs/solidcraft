@@ -6671,28 +6671,17 @@ fn a_splines_offset_trims_the_fold_of_a_hook_at_its_end() {
         let out = run(&mut s, "sketch.offset", json!({"curves": ["s1"], "distance": "0.5", "chain": false}));
         let curves = ids(&out["curves"]);
         assert!(!curves.is_empty(), "{last:?}: {out}");
-        let check = |s: &Session, d: f64| {
-            let sk = sketch(s);
-            let source = sk.exact_pieces(0);
-            let near = |p: Vec2| source.iter().map(|g| g.point_at(g.closest_param(p)).dist(p)).fold(f64::INFINITY, f64::min);
-            let mut far_end = f64::NEG_INFINITY;
-            for c in &curves {
-                for seg in sk.exact_pieces(sk.curve_index(c).unwrap()) {
-                    for k in 0..=64 {
-                        let p = seg.point_at(k as f64 / 64.0);
-                        assert!((near(p) - d).abs() < solidcraft_sketch::OFFSET_TOLERANCE, "{last:?} at {d}: {} from the source at {p:?}", near(p));
-                        far_end = far_end.max(p.x);
-                    }
-                }
-            }
-            // Only the hook is trimmed: the offset runs on to the end of the spline's long span.
-            assert!(far_end > 18.0, "{last:?} at {d}: the offset stops at x = {far_end}");
-        };
-        check(&s, 0.5);
+        // The offset's distance from the spline and how far it runs are checked where the cut is
+        // made (solidcore's `cad_geom::offset_ends` and the sketch's freeform offset tests); here
+        // the command builds it, its distance drives it and undo takes it back.
+        let curves_now = |s: &Session| curves.iter().filter(|c| sketch(s).curve_index(c).is_some()).count();
+        assert_eq!(curves_now(&s), curves.len(), "{last:?}: {out}");
+        let built = s.doc.to_json();
         // The distance still drives it: a rebuild at another distance trims it again.
         let param = out["param"].as_str().unwrap_or_else(|| panic!("the offset is driven by its distance: {out}"));
         run(&mut s, "parameters.change", json!({"name": param, "expression": "0.4 mm"}));
-        check(&s, 0.4);
+        assert_eq!(curves_now(&s), curves.len(), "{last:?}: the rebuild at 0.4 mm keeps the offset");
+        assert_ne!(s.doc.to_json(), built, "{last:?}: the rebuild at 0.4 mm moves the offset");
         run(&mut s, "edit.undo", json!({}));
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(s.doc.to_json(), before, "{last:?}");

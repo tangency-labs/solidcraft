@@ -826,38 +826,16 @@ fn kept_arcs(raw: &Raw, crossings: &[Crossing], us: &[f64], src: &[Vec2], ends: 
 /// Where an open plain offset that never crosses itself is cut back at its free ends, when it
 /// runs nearer to the source than the distance there: past a fold over a bend tighter than the
 /// distance right at the end, say a spline whose last control points nearly meet, its tail
-/// comes back over the source without crossing the rest of the offset (#33927). Each end is
-/// moved to the last point, found by bisection between samples, that is still the distance
-/// from all of the source. `None` when neither end is cut, the offset is closed or it crosses
-/// itself (its crossings trim it), or nothing would be left.
+/// comes back over the source without crossing the rest of the offset (#33927). The cut is
+/// solidcore's ([`cad_geom::offset_ends::cut_back_free_ends`]); this gives it the offset's
+/// samples and the source-clearance test. `None` when neither end is cut, the offset is closed
+/// or it crosses itself (its crossings trim it), or nothing would be left.
 fn free_ends(raw: &Raw, us: &[f64], src: &[Vec2], crossings: &[Crossing]) -> Option<(f64, f64)> {
-    if raw.closed || !crossings.is_empty() || us.len() < 2 {
+    if raw.closed || !crossings.is_empty() {
         return None;
     }
     let near = Nearness::new(raw, us, src);
-    let nearer = |u: f64| raw.point(u).and_then(|q| nearer_than_offset(raw, us, src, &near, q));
-    // The point between a kept parameter and a nearer one where the offset stops being kept.
-    let cut = |mut kept: f64, mut nearer_at: f64| -> Option<f64> {
-        for _ in 0..64 {
-            let mid = (kept + nearer_at) / 2.0;
-            if mid == kept || mid == nearer_at {
-                break;
-            }
-            if nearer(mid).ok()? { nearer_at = mid } else { kept = mid }
-        }
-        Some(kept)
-    };
-    let n = raw.span();
-    let (mut lo, mut hi) = (0.0, n);
-    if nearer(n).ok()? {
-        let k = (0..us.len()).rev().find(|&k| us.get(k).is_some_and(|u| !nearer(*u).unwrap_or(true)))?;
-        hi = cut(*us.get(k)?, us.get(k + 1).copied().unwrap_or(n))?;
-    }
-    if nearer(0.0).ok()? {
-        let k = (0..us.len()).find(|&k| us.get(k).is_some_and(|u| !nearer(*u).unwrap_or(true)))?;
-        lo = cut(*us.get(k)?, us.get(k.checked_sub(1)?).copied().unwrap_or(0.0))?;
-    }
-    (hi > lo && (lo > 0.0 || hi < n)).then_some((lo, hi))
+    cad_geom::offset_ends::cut_back_free_ends(raw.span(), us, |u| raw.point(u).and_then(|q| nearer_than_offset(raw, us, src, &near, q)).ok())
 }
 
 /// The plain-offset pieces a kept arc runs over: `(piece, from, to)` in local parameters.
