@@ -19341,3 +19341,144 @@ fn a_kept_neighbour_search_is_the_search_made_afresh() {
     model.evaluate(&doc);
     assert_eq!(search_matches(&model, &doc), 6);
 }
+
+/// The search kept for a thread is dropped when the bodies it measured change in any way that
+/// moves what it finds: a body added (first, last), removed, renamed (a neighbour; the target),
+/// reordered, or given other geometry under its name. Each time it finds what a fresh search
+/// finds, and searching another state in between does not leave a wrong one behind.
+#[test]
+fn a_kept_neighbour_search_follows_bodies_added_removed_renamed_and_reordered() {
+    use super::{thread_naming_box, thread_search, with_overlapping_bodies};
+    let doc = many_screws_design(3);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let (f, state) = model
+        .results
+        .iter()
+        .find_map(|r| {
+            let f = doc.feature(r.id)?;
+            matches!(&f.kind, FeatureKind::Thread { modeled: true, target_bodies, .. } if target_bodies.iter().any(|n| n.as_ref() == "SScrew0"))
+                .then(|| (f, r.state.clone()))
+        })
+        .unwrap();
+    let FeatureKind::Thread { target_bodies, .. } = &f.kind else { unreachable!() };
+    let search = |st: &ModelState| thread_search(st, f, target_bodies).map(|(_, all)| all.to_vec());
+    let fresh = |st: &ModelState| {
+        let mut read: Vec<usize> = target_bodies.iter().map(|n| st.bodies.iter().position(|b| b.name == n.as_ref())).collect::<Option<_>>()?;
+        read.sort_unstable();
+        read.dedup();
+        with_overlapping_bodies(st, read, |prev| thread_naming_box(f, prev))
+    };
+    let check = |label: &str, st: &ModelState| {
+        let want = fresh(st);
+        assert_eq!(search(st), want, "{label}");
+        assert_eq!(search(st), want, "{label}, from what was kept");
+        want
+    };
+    let base = (*state).clone();
+    let index = |st: &ModelState, name: &str| st.bodies.iter().position(|b| b.name == name).unwrap();
+    let (screw, plate) = (index(&base, "SScrew0"), index(&base, "SPlate0"));
+    let far = index(&base, "RPlate0");
+    let kept = check("as made", &base).unwrap();
+    assert!(kept.contains(&plate) && kept.contains(&screw) && !kept.contains(&far), "{kept:?}");
+
+    let mut st = base.clone();
+    st.bodies.remove(plate);
+    let removed = check("neighbour removed", &st).unwrap();
+    assert_eq!(removed.len(), kept.len() - 1);
+    assert_eq!(check("as made, again", &base).as_ref(), Some(&kept));
+
+    for (label, at) in [("neighbour added first", 0), ("neighbour added last", base.bodies.len())] {
+        let mut st = base.clone();
+        let mut extra = base.bodies[plate].clone();
+        extra.name = "Extra".to_owned();
+        st.bodies.insert(at, extra);
+        let found = check(label, &st).unwrap();
+        assert!(found.contains(&at), "{label}: {found:?}");
+        assert_eq!(check("as made, again", &base).as_ref(), Some(&kept));
+    }
+
+    let mut st = base.clone();
+    st.bodies[plate].name = "Renamed".to_owned();
+    check("neighbour renamed", &st).unwrap();
+    let mut st = base.clone();
+    st.bodies[screw].name = "Renamed".to_owned();
+    assert_eq!(check("target renamed", &st), None);
+    assert_eq!(check("as made, again", &base).as_ref(), Some(&kept));
+
+    let mut st = base.clone();
+    st.bodies.swap(plate, screw);
+    let swapped = check("neighbour and target swapped", &st).unwrap();
+    assert!(swapped.contains(&plate) && swapped.contains(&screw));
+    let mut st = base.clone();
+    st.bodies.swap(plate, far);
+    let moved = check("neighbour and a far body swapped", &st).unwrap();
+    assert_ne!(moved, kept);
+    assert_eq!(check("as made, again", &base).as_ref(), Some(&kept));
+
+    // The same name over other geometry: the neighbour's body is a far plate's.
+    let mut st = base.clone();
+    st.bodies[plate].body = base.bodies[far].body.clone();
+    let replaced = check("neighbour's geometry replaced", &st).unwrap();
+    assert!(!replaced.contains(&plate), "{replaced:?}");
+    // And the target's own.
+    let mut st = base.clone();
+    st.bodies[screw].body = base.bodies[far].body.clone();
+    check("target's geometry replaced", &st);
+    assert_eq!(check("as made, again", &base).as_ref(), Some(&kept));
+}
+
+/// A modelled thread's result stays inside the box its face naming is read in
+/// ([`super::thread_naming_box`], with the bodies standing in it read), on small shafts with
+/// threads of large pitch and of other sizes than the shaft's: the bodies the naming votes against
+/// are those whose boxes meet the result's, so they must be among those read.
+#[test]
+fn a_modelled_threads_result_stays_inside_the_box_its_naming_is_read_in() {
+    use super::thread_naming_box;
+    let mut checked = 0;
+    for (radius, designation) in [(1.0, "M6"), (1.2, "M8"), (2.2, "M5"), (2.2, "M20"), (2.9, "M6"), (3.4, "M12"), (4.7, "M24"), (6.0, "M8"), (3.0, "M30")] {
+        let mut doc = Document::new("thread box");
+        let screw = doc
+            .add_feature(
+                FeatureKind::Cylinder {
+                    base: point_expr(Vec3::ZERO),
+                    axis: crate::dir_expr(Vec3::Z),
+                    radius: radius.to_string().into(),
+                    height: "8".into(),
+                    operation: Operation::NewBody,
+                    references: Vec::new(),
+                },
+                Some("Screw"),
+            )
+            .unwrap();
+        doc.feature_mut(screw).unwrap().body_names = vec!["Screw".into()];
+        let mut kind = marking(Vec3::new(radius, 0.0, 4.0));
+        if let FeatureKind::Thread { modeled, designation: d, target_bodies, continuous_flanks, .. } = &mut kind {
+            *modeled = true;
+            *d = Some(designation.into());
+            *target_bodies = vec!["Screw".into()];
+            *continuous_flanks = true;
+        }
+        let mut seed = Model::new();
+        seed.evaluate(&doc);
+        let Ok(names) = face_point_names(&doc, &seed.state(), &kind, 0) else { continue };
+        let thread = doc.add_feature(kind, Some("Thread")).unwrap();
+        doc.feature_mut(thread).unwrap().face_names = names;
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let at = model.results.iter().position(|r| r.id == thread).unwrap();
+        if model.results[at].error.is_some() {
+            eprintln!("thread box: {designation} on radius {radius}: {:?}", model.results[at].error);
+            continue;
+        }
+        let before = model.results[at - 1].state.body("Screw").unwrap().clone();
+        let after = model.results[at].state.body("Screw").unwrap().clone();
+        let bb = thread_naming_box(doc.feature(thread).unwrap(), &before).unwrap();
+        let mb = after.mesh_bounds();
+        assert!(bb.contains(mb.min) && bb.contains(mb.max), "{designation} on radius {radius}: result {mb:?} outside the box {bb:?}");
+        let grown = (after.body.exact_bounds().unwrap().max.x - before.body.exact_bounds().unwrap().max.x).abs();
+        eprintln!("thread box: {designation} on radius {radius}: checked, radial change {grown:.3}");
+        checked += 1;
+    }
+    assert!(checked >= 4, "{checked} threads built");
+}
