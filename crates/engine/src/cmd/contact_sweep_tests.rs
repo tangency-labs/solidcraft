@@ -63,6 +63,7 @@ fn contact_depth_reads_the_solids_instead_of_their_meshes() {
             let depth = geometry.depth(0, &placed, &mut 0, usize::MAX, None).unwrap_or_else(|error| panic!("{origin}, {sin}, {x}: {error}"));
             if let Some(expected) = expected {
                 assert!(depth.lower >= expected - precision && depth.lower <= expected + 1e-8, "{origin}, {sin}, {x}: {depth:?}");
+                assert!(expected <= depth.upper && depth.upper <= expected + precision, "{origin}, {sin}, {x}: {depth:?}");
             } else {
                 assert!(depth.upper <= depth.tolerance, "{x}: {depth:?}");
             }
@@ -95,6 +96,7 @@ fn contact_depth_of_contained_spheres_uses_their_radii() {
         let depth = geometry.depth(0, &placed, &mut 0, usize::MAX, None).unwrap();
         if let Some(expected) = expected {
             assert!((depth.lower - expected).abs() < 1e-8 && depth.upper >= expected, "{offset}: {depth:?}");
+            assert!(depth.upper <= depth.lower + depth.tolerance / 8.0, "{offset}: {depth:?}");
         } else {
             assert!(depth.upper <= depth.tolerance, "{offset}: {depth:?}");
         }

@@ -2513,7 +2513,10 @@ mod tests {
     fn thin_projected_ellipse_keeps_its_minor_radius_in_the_bound() {
         let minor = 1.1e-8;
         let (lo, hi) = ellipse_2d_radius_bounds([1.0, 0.0], [0.0, minor]);
-        assert!(lo <= minor && hi >= 1.0, "radial bounds [{lo}, {hi}]");
+        assert!(
+            0.0 < lo && lo <= minor && hi >= 1.0 && hi.is_finite(),
+            "radial bounds [{lo}, {hi}]"
+        );
     }
 
     #[test]
