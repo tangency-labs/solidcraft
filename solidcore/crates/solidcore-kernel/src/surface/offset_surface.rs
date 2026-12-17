@@ -389,26 +389,15 @@ struct CollapsedSide {
 }
 
 /// The collapsed sides of `surface` within `EFF_ZERO_SQRT` of the domain of `uv`, the one
-/// across `u` then the one across `v`. A side counts where its control
-/// points are one point ([`crate::nurbs::srf_basic::Surface::clamped_collapsed_side`]) to the
-/// rounding of a knot refinement, `4 eps |P|` (9e-10 at `|P| = 1e6`, where the evaluation
-/// without this takes a side of 1e-8 for a point already): a longer side has tangents of its own.
+/// across `u` then the one across `v`. A side counts where its control points are one point
+/// ([`crate::nurbs::srf_basic::Surface::clamped_collapsed_side`], with no allowance of its own:
+/// in a narrow knot span a side however short has regular tangents).
 fn collapsed_sides_near(surface: &Surface, uv: Point2) -> [Option<CollapsedSide>; 2] {
     let SurfaceKind::BSpline(s) = surface.kind() else {
         return [None; 2];
     };
     let Some(net) = s.gw_nurb() else {
         return [None; 2];
-    };
-    let last = net.indices();
-    let rounding = |side: NetSide| {
-        let (i, j) = match side {
-            NetSide::UMin | NetSide::VMin => (0, 0),
-            NetSide::UMax => (last.n, 0),
-            NetSide::VMax => (0, last.m),
-        };
-        let first = net.cpt(i, j).ok()?.to_euclid();
-        Some(4.0 * f64::EPSILON * first.max_dimension())
     };
     let near = |t: f64, knots: &[f64], [min, max]: [NetSide; 2]| {
         let (&lo, &hi) = (knots.first()?, knots.last()?);
@@ -418,7 +407,7 @@ fn collapsed_sides_near(surface: &Surface, uv: Point2) -> [Option<CollapsedSide>
             .find_map(|(side, gap, inward)| {
                 Some(CollapsedSide {
                     side,
-                    pole: net.clamped_collapsed_side(side, None, rounding(side)?)?,
+                    pole: net.clamped_collapsed_side(side, None, 0.0)?,
                     inward,
                     gap,
                     on: gap <= 10.0 * EFF_ZERO * (1.0 + (hi - lo)),
@@ -5107,6 +5096,38 @@ mod tests {
             let want = Vec3::new(u, u * v, a * u * u * v) + normal / normal.length();
             let got = off.evaluate_point(k, Point2::new(u, v)).unwrap();
             assert!(got.distance(want) < 1e-12, "{u:e}: {got:?}, want {want:?}");
+        }
+    }
+
+    /// A short side is not a pole: `S = (1e6 + u, 1e-4 v, 1e6 u v)` over `v` in `[0, 1e-6]` has a
+    /// side of 1e-10 at `u = 0`, less than the rounding of its coordinates, and a regular normal.
+    #[test]
+    fn issue_31522_short_side_is_not_a_pole() {
+        let k = &Kernel::default();
+        let (x0, h) = (1e6, 1e-6);
+        let point = |x: f64, y: f64, z: f64| CPoint::new(x, y, z, NOW);
+        let net = [
+            vec![point(x0, 0.0, 0.0), point(x0, 1e-4 * h, 0.0)],
+            vec![
+                point(x0 + 1.0, 0.0, 0.0),
+                point(x0 + 1.0, 1e-4 * h, 1e6 * h),
+            ],
+        ];
+        let (across, along) = ([0.0, 0.0, 1.0, 1.0], [0.0, 0.0, h, h]);
+        let base = BSplineSurface::from_data(1, 1, 1, 1, 3, 3, &net, &across, &along).unwrap();
+        let off = OffsetSurface::new(k, 1.0, base.into(), true, SS_UNKNOWN).unwrap();
+        for u in [0.0, 1e-11, 1e-10, 1e-9, 1e-7] {
+            let v = 0.5 * h;
+            let normal = Vec3::new(1.0, 0.0, 1e6 * v).cross(Vec3::new(0.0, 1e-4, 1e6 * u));
+            let want = Vec3::new(x0 + u, 1e-4 * v, 1e6 * u * v) + normal / normal.length();
+            let uv = Point2::new(u, v);
+            let point = off.evaluate_point(k, uv).unwrap();
+            let simple = off
+                .evaluate_simple(k, uv, 0, 0, flags(false, true))
+                .unwrap()[0][0];
+            for got in [point, simple] {
+                assert!(got.distance(want) < 1e-9, "{u:e}: {got:?}, want {want:?}");
+            }
         }
     }
 
