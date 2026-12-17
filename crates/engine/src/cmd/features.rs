@@ -3004,15 +3004,47 @@ fn construction_axis<'a>(s: &'a Session, key: &str, cmd: &str) -> Result<Option<
     Ok(super::construct::construction_feature(s, key, "construction axis", cmd)?.filter(|f| matches!(f.kind, FeatureKind::ConstructionAxis { .. })))
 }
 
-fn radius_expr(s: &Session, p: &Value, cmd: &str) -> Result<Expr> {
+fn radius_expr(s: &mut Session, p: &Value, cmd: &str) -> Result<Expr> {
     match (optional_expr(p, "radius", cmd)?, optional_expr(p, "diameter", cmd)?) {
         (Some(r), _) => Ok(r),
-        (None, Some(d)) => {
-            let [d] = length_operands(s, [(&d, &typed_length_unit(s))]);
-            Ok(format!("({d}) / 2").into())
-        }
+        (None, Some(d)) => half_of(s, &d, cmd, "diameter"),
         _ => Err(bad(cmd, "needs `radius` or `diameter`")),
     }
+}
+
+/// The radius `(d) / 2` for a diameter field's text `d`. A diameter typed as a definition,
+/// `D = 8` (#4071), defines the parameter `D` with the diameter itself: the radius is half of
+/// it, so the definition cannot stay in the radius's own text for `Document::define_inline`
+/// to find. The same definition typed again as it was made (a redefine) names the parameter
+/// already there.
+fn half_of(s: &mut Session, d: &Expr, cmd: &str, what: &str) -> Result<Expr> {
+    use solidcraft_doc::expr::{Kind, definition};
+    let named;
+    let d = match definition(d.as_str()) {
+        None => d.as_str(),
+        Some((name, "")) => return Err(bad(cmd, format!("{what}: `{name} =` needs a value after the `=`"))),
+        Some((name, rhs)) => {
+            let unit = typed_length_unit(s);
+            let rhs = s.doc.with_design_unit(rhs, Kind::Length);
+            let again = s.doc.param(name).is_some_and(|q| !q.model && q.expr.trim() == rhs.trim() && q.unit == unit);
+            if !again {
+                if let Some(problem) = solidcraft_doc::Document::param_name_problem(name) {
+                    return Err(bad(cmd, format!("{what}: {problem}")));
+                }
+                if s.doc.param(name).is_some() {
+                    return Err(bad(
+                        cmd,
+                        format!("{what}: there is already a parameter `{name}`: type `{name}` to use it, or change it in Parameters"),
+                    ));
+                }
+                s.doc_mut().add_user_param(name, &rhs, Some(&unit), None).map_err(|e| bad(cmd, format!("{what}: {e}")))?;
+            }
+            named = name.to_string();
+            named.as_str()
+        }
+    };
+    let [d] = length_operands(s, [(d, &typed_length_unit(s))]);
+    Ok(format!("({d}) / 2").into())
 }
 
 /// The unit a bare length typed into a command means: the design's units. (A point's bare
@@ -3275,10 +3307,7 @@ fn prim_cone_body(s: &mut Session, p: &Value) -> Result<Value> {
     let radius = radius_expr(s, p, cmd)?;
     let top_radius = match (expr(p, "top_radius"), expr(p, "top_diameter")) {
         (Some(r), _) => r,
-        (None, Some(d)) => {
-            let [d] = length_operands(s, [(&d, &typed_length_unit(s))]);
-            format!("({d}) / 2").into()
-        }
+        (None, Some(d)) => half_of(s, &d, cmd, "top_diameter")?,
         // Given but unreadable (a huge number, a list): refused, never a full cone instead.
         (None, None) if p.get("top_radius").is_some() || p.get("top_diameter").is_some() => {
             return Err(bad(cmd, "`top_radius` (or `top_diameter`) must be a length expression"));

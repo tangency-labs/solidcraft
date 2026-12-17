@@ -2524,3 +2524,25 @@ fn feature_commands_read_bare_numbers_beside_a_parameter_as_the_rebuild_does() {
         assert!(s.model.results.iter().all(|r| r.error.is_none()), "{command} {params}");
     }
 }
+
+/// #34233: a diameter typed as a definition (`D1 = 8`) defines `D1` with the diameter, not the
+/// radius, and the solid follows it. The radius takes it half. A name that is taken refuses the
+/// command and leaves no parameter behind.
+#[test]
+fn a_diameter_typed_as_a_definition_defines_the_diameter() {
+    let mut s = Session::default();
+    let r = run(&mut s, "solid.cylinder", json!({"diameter": "D1 = 8", "height": 20}));
+    assert!(r.get("error").is_none(), "{r}");
+    assert_eq!(expr_of(&mut s, "D1"), "8");
+    run(&mut s, "solid.sphere", json!({"diameter": "D2 = 6"}));
+    assert_eq!(expr_of(&mut s, "D2"), "6");
+    run(&mut s, "solid.cone", json!({"diameter": "D3 = 10", "top_diameter": "D4 = 4", "height": 5}));
+    assert_eq!((expr_of(&mut s, "D3"), expr_of(&mut s, "D4")), ("10".to_string(), "4".to_string()));
+    run(&mut s, "parameters.change", json!({"changes": {"D1": "12"}}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "the rebuild follows D1");
+    let undo = s.undo.len();
+    let e = err(&mut s, "solid.cylinder", json!({"diameter": "D1 = 9", "height": 20}));
+    assert!(e.contains("there is already a parameter `D1`"), "{e}");
+    assert_eq!(s.undo.len(), undo);
+    assert_eq!(expr_of(&mut s, "D1"), "12");
+}
