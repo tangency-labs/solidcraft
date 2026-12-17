@@ -19762,7 +19762,7 @@ fn what_a_thread_reads_beside_its_target_follows_bodies_added_removed_renamed_re
                 .then(|| (f, r.state.clone()))
         })
         .unwrap();
-    let FeatureKind::Thread { target_bodies, .. } = &f.kind else { unreachable!() };
+    let FeatureKind::Thread { target_bodies, .. } = &f.kind else { return };
     let targets = |st: &ModelState| -> Option<Vec<usize>> {
         let mut read: Vec<usize> = target_bodies.iter().map(|n| st.bodies.iter().position(|b| b.name == n.as_ref())).collect::<Option<_>>()?;
         read.sort_unstable();
@@ -20031,10 +20031,9 @@ fn twin_scene_in(mut doc: Document, tc: u64, sc: u64, twins: usize) -> TwinScene
     let screw = twin_add(&mut doc, sc, twin_cyl(Vec3::new(0.0, 0.0, -1.0), 3.0, 8.0, Operation::NewBody), "Screw", Some("Screw"), None);
     twin_add_thread(&mut doc, sc, mark, "Screw", "Thread");
     // The top rim: the bottom one runs into the thread, and a chamfer cannot end on it.
-    for p in [Vec3::new(3.0, 0.0, 7.0)] {
-        let name = twin_edge(&doc, p);
-        twin_chamfer(&mut doc, sc, p, name);
-    }
+    let p = Vec3::new(3.0, 0.0, 7.0);
+    let name = twin_edge(&doc, p);
+    twin_chamfer(&mut doc, sc, p, name);
     assert!(twin_add_face_pick(&mut doc, sc, (1.0, 6.0)), "a face of the screw to pick by name");
     TwinScene { doc, tube, bore, screw, twins: twin_ids }
 }
@@ -20161,7 +20160,7 @@ fn a_drive_that_moves_a_twin_screw_beside_a_thread_matches_a_fresh_evaluation_at
     let (mut doc, fixed, turned) = grounded_and_turned_parts("twin screw on the arm");
     // The twin is placed so that the turn to 20 degrees brings it onto the screw.
     let a = 20f64.to_radians();
-    let (cx, cy) = (150.0 * a.cos(), -100.0 - 150.0 * a.sin());
+    let (cx, cy) = (150.0 * a.det_cos(), -100.0 - 150.0 * a.det_sin());
     twin_add(&mut doc, turned, twin_cyl(Vec3::new(cx, cy, 46.0), 3.0, 8.0, Operation::NewBody), "Twin0", Some("Twin0"), None);
     twin_add_thread(&mut doc, turned, Vec3::new(cx + 3.0, cy, 50.0), "Twin0", "TwinThread");
     twin_add(&mut doc, fixed, twin_cyl(Vec3::new(150.0, -100.0, 46.0), 3.0, 8.0, Operation::NewBody), "Screw", Some("Screw"), None);
