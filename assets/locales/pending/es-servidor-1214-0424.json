@@ -16,6 +16,7 @@
     "diagnostic.save_cache_reason.imports_checking": "aún se estaban comprobando las piezas de un archivo importado (un guardado posterior al fin de la comprobación las conserva)",
     "diagnostic.save_cache_reason.imports_healed": "las piezas de un archivo importado se repararon tras la evaluación (un guardado posterior a la actualización las conserva)",
     "diagnostic.save_cache_reason.legacy_names": "el diseño aún usa nombres antiguos de caras o aristas",
+    "diagnostic.save_cache_reason.no_evaluated_bodies": "no hay cuerpos evaluados que guardar en la caché",
     "diagnostic.save_cache_reason.not_evaluated": "el modelo aún no se ha evaluado",
     "diagnostic.save_cache_reason.not_up_to_date": "el modelo no estaba al día con el diseño",
     "diagnostic.save_cache_reason.sketch_being_edited": "se está editando un boceto",

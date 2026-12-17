@@ -16,6 +16,7 @@
     "diagnostic.save_cache_reason.imports_checking": "inportatutako fitxategi baten piezak egiaztatzen ari ziren oraindik (egiaztapena amaitu ondoren egindako gordetzeak mantentzen ditu)",
     "diagnostic.save_cache_reason.imports_healed": "inportatutako fitxategi baten piezak ebaluazioaren ondoren konpondu ziren (eguneratu ondoren egindako gordetzeak mantentzen ditu)",
     "diagnostic.save_cache_reason.legacy_names": "diseinuak aurpegi- edo ertz-izen zaharrak erabiltzen ditu oraindik",
+    "diagnostic.save_cache_reason.no_evaluated_bodies": "ez dago cachean gordetzeko ebaluatutako gorputzik",
     "diagnostic.save_cache_reason.not_evaluated": "eredua ez da oraindik ebaluatu",
     "diagnostic.save_cache_reason.not_up_to_date": "eredua ez zegoen diseinuarekin eguneratuta",
     "diagnostic.save_cache_reason.sketch_being_edited": "bozeto bat editatzen ari da",
