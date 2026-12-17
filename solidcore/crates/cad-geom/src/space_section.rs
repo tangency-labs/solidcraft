@@ -512,6 +512,84 @@ fn parts_in_turn(
     (!out.is_empty()).then_some(out)
 }
 
+/// The parts [`span_parts`] gives, end to end, with each run of parts that is one curve in space
+/// taken as that curve: arcs of one circle turning the same way as one arc, lines along one line
+/// running the same way as one line. Two sections' pieces are lofted point by point at equal
+/// parameters, so a piece must be parameterised as the curve it is, not by where the spans it was
+/// cut from happened to join: a circle of two arcs seamed at 37° matched to one seamed at 0° has
+/// a piece of 0° to 180° made of a part of each arc, and as two arcs joined its parameter runs
+/// round the circle otherwise than the other circle's one arc of 0° to 180° does (the loft would
+/// leave the cylinder). The next part is the same curve when it starts where the run ends and its
+/// circle or line is the run's within the join tolerance of a sketch chain ([`JOIN`]): its centre
+/// and radius (or its end's distance from the line) within it, its axis (or direction) the run's
+/// within [`PARALLEL`]. A run of arcs takes no more than a whole turn. Other parts stay as they are.
+#[must_use]
+pub fn one_curve_runs(parts: &[PathSpan]) -> Vec<PathSpan> {
+    let mut out: Vec<PathSpan> = Vec::new();
+    for part in parts {
+        let joined = out.last().and_then(|run| one_curve(run, part));
+        match (joined, out.last_mut()) {
+            (Some(j), Some(run)) => *run = j,
+            _ => out.push(*part),
+        }
+    }
+    out
+}
+
+/// `run` followed by `next` as one span, where `next` goes on along `run`'s circle or line
+/// ([`one_curve_runs`]).
+fn one_curve(run: &PathSpan, next: &PathSpan) -> Option<PathSpan> {
+    if run.end().dist(next.start()) > JOIN {
+        return None;
+    }
+    // An arc turning back is the same arc turning forward about the axis turned over.
+    let forward = |axis: Vec3, angle: f64| {
+        if angle < 0.0 {
+            (axis * -1.0, -angle)
+        } else {
+            (axis, angle)
+        }
+    };
+    match (*run, *next) {
+        (PathSpan::Line { a, b }, PathSpan::Line { a: _, b: end }) => {
+            let along = (b - a).normalized()?;
+            let on = (end - b).normalized()?;
+            let off = (end - a) - along * (end - a).dot(along);
+            (along.cross(on).len() <= PARALLEL && along.dot(on) > 0.0 && off.len() <= JOIN)
+                .then_some(PathSpan::Line { a, b: end })
+        }
+        (
+            PathSpan::Arc {
+                a,
+                center,
+                axis,
+                angle,
+            },
+            PathSpan::Arc {
+                a: a2,
+                center: c2,
+                axis: x2,
+                angle: t2,
+            },
+        ) => {
+            let ((axis, angle), (x2, t2)) = (forward(axis, angle), forward(x2, t2));
+            let radius = a.dist(center);
+            let same = center.dist(c2) <= JOIN
+                && (a2.dist(c2) - radius).abs() <= JOIN
+                && axis.cross(x2).len() <= PARALLEL
+                && axis.dot(x2) > 0.0;
+            let total = angle + t2;
+            (same && total <= std::f64::consts::TAU * (1.0 + 1e-12)).then_some(PathSpan::Arc {
+                a,
+                center,
+                axis,
+                angle: total.min(std::f64::consts::TAU),
+            })
+        }
+        _ => None,
+    }
+}
+
 /// A span as rational Bézier pieces in space, end to end: a line as one of degree 1, an arc
 /// as quadratic pieces of at most a quarter turn, a Bézier span as itself, a planar curve's
 /// span as its curve in space. `None` for a span that is not finite.

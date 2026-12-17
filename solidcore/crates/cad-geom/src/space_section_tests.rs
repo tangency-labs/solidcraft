@@ -10,8 +10,8 @@ use crate::path::{PathSpan, rotate_about};
 use crate::profile::Seg2Geom as _;
 use crate::sketch::plane_normal;
 use crate::space_section::{
-    FrameRefusal, frame_section, frame_spans, section_frame, span_beziers, span_in_frame,
-    span_part, span_parts, vector_area,
+    FrameRefusal, frame_section, frame_spans, one_curve_runs, section_frame, span_beziers,
+    span_in_frame, span_part, span_parts, vector_area,
 };
 use crate::vec_geom::{Vec2Geom as _, Vec3Geom as _};
 
@@ -522,6 +522,92 @@ fn a_piece_across_two_spans_is_cut_at_their_joint() {
     let line = span_beziers(&line([0.0, 0.0, 0.0], [3.0, 4.0, 0.0])).unwrap();
     assert_eq!(line.len(), 1);
     assert_eq!(line[0].degree(), 1);
+}
+
+/// Parts of one circle or one line are that curve ([`one_curve_runs`]): the two parts a piece of
+/// 0° to 180° takes from a circle of radius 5 seamed at 37° (its arc from 217° round to 37°, then
+/// its arc from 37°) are one arc from 0° turning π, the arc of the same piece of a circle seamed
+/// at 0°. Two lines along one line running on are one line. An arc of another circle, a line that
+/// turns, a line running back, and a run of arcs past a whole turn stay apart.
+#[test]
+fn parts_of_one_circle_or_line_are_that_curve() {
+    let c = Vec3::new(0.0, 0.0, 3.0);
+    let z = Vec3::new(0.0, 0.0, 1.0);
+    let on = |deg: f64| rotate_about(Vec3::new(5.0, 0.0, 3.0), c, z, deg.to_radians());
+    let arc = |from: f64, turn: f64| PathSpan::Arc {
+        a: on(from),
+        center: c,
+        axis: z,
+        angle: turn.to_radians(),
+    };
+    let one = one_curve_runs(&[arc(0.0, 37.0), arc(37.0, 143.0)]);
+    let [
+        PathSpan::Arc {
+            a,
+            center,
+            axis,
+            angle,
+        },
+    ] = one[..]
+    else {
+        panic!("{one:?}")
+    };
+    assert!(a.dist(on(0.0)) < 1e-12 && center.dist(c) < 1e-12 && axis.dist(z) < 1e-12);
+    assert!((angle - PI).abs() < 1e-12, "{angle}");
+    // The same arc turning back about the axis turned over goes on too.
+    let back = PathSpan::Arc {
+        a: on(37.0),
+        center: c,
+        axis: z * -1.0,
+        angle: (-143f64).to_radians(),
+    };
+    assert_eq!(one_curve_runs(&[arc(0.0, 37.0), back]).len(), 1);
+    // An arc from the same point on a circle of radius 6 (its centre 1 back from the point's
+    // radius), or one turning the other way, stays apart.
+    let wider = PathSpan::Arc {
+        a: on(37.0),
+        center: c - (on(37.0) - c) * 0.2,
+        axis: z,
+        angle: 1.0,
+    };
+    assert_eq!(one_curve_runs(&[arc(0.0, 37.0), wider]).len(), 2);
+    assert_eq!(one_curve_runs(&[arc(37.0, -37.0), arc(0.0, 90.0)]).len(), 2);
+    // Arcs past a whole turn stay apart.
+    assert_eq!(
+        one_curve_runs(&[arc(0.0, 270.0), arc(270.0, 180.0)]).len(),
+        2
+    );
+    // Lines: on along one line, turning, and back.
+    let line = |a: [f64; 3], b: [f64; 3]| PathSpan::Line {
+        a: Vec3::new(a[0], a[1], a[2]),
+        b: Vec3::new(b[0], b[1], b[2]),
+    };
+    let lines = one_curve_runs(&[
+        line([0.0, 0.0, 0.0], [2.0, 1.0, 1.0]),
+        line([2.0, 1.0, 1.0], [6.0, 3.0, 3.0]),
+    ]);
+    assert!(
+        matches!(lines[..], [PathSpan::Line { a, b }] if a.len() == 0.0 && b.dist(Vec3::new(6.0, 3.0, 3.0)) < 1e-12),
+        "{lines:?}"
+    );
+    assert_eq!(
+        one_curve_runs(&[
+            line([0.0, 0.0, 0.0], [2.0, 0.0, 0.0]),
+            line([2.0, 0.0, 0.0], [2.0, 1.0, 0.0])
+        ])
+        .len(),
+        2
+    );
+    assert_eq!(
+        one_curve_runs(&[
+            line([0.0, 0.0, 0.0], [2.0, 0.0, 0.0]),
+            line([2.0, 0.0, 0.0], [1.0, 0.0, 0.0])
+        ])
+        .len(),
+        2
+    );
+    // Parts that do not meet stay apart.
+    assert_eq!(one_curve_runs(&[arc(0.0, 30.0), arc(37.0, 30.0)]).len(), 2);
 }
 
 /// A part of no length on a full circle is refused, not read as the whole turn (its ends are
