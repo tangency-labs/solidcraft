@@ -437,6 +437,8 @@ fn against_parts(s: &Session, v: &Value, selected: &[u64], cmd: &str) -> Result<
 
 /// `exclude_pairs`: `[[a, b]…]`, occurrences by id or name (0 or `"root"` for root bodies)
 /// or individual bodies by their placed names. Existing occurrence names take precedence.
+/// A body its feature failed to build here (a cable at a pose it cannot reach) is still a body
+/// of the design: it has no pairs at this pose, so a pair that names it is skipped, not refused.
 fn excluded_pairs(s: &Session, p: &Value, cmd: &str, geometry: &ContactGeometry) -> Result<Vec<(Exclude, Exclude)>> {
     let list = match p.get("exclude_pairs") {
         None | Some(Value::Null) => return Ok(Vec::new()),
@@ -448,30 +450,33 @@ fn excluded_pairs(s: &Session, p: &Value, cmd: &str, geometry: &ContactGeometry)
     }
     let bodies = std::cell::OnceCell::new();
     let side = |v: &Value| match occurrence_id(s, Some(v), cmd) {
-        Ok(id) => Ok(Exclude::Occurrence(id)),
+        Ok(id) => Ok(Some(Exclude::Occurrence(id))),
         Err(e) => {
             let Some(name) = v.as_str() else { return Err(e) };
-            bodies
-                .get_or_init(|| geometry.body_indices(s))
-                .get(name)
-                .copied()
-                .map(Exclude::Body)
-                .ok_or_else(|| bad(cmd, format!("`exclude_pairs`: {v} names neither an occurrence nor a body in the check")))
+            match bodies.get_or_init(|| geometry.body_indices(s)).get(name) {
+                Some(index) => Ok(Some(Exclude::Body(*index))),
+                None if crate::cmd::inspect::unbuilt_body(s, name).is_some() => Ok(None),
+                None => Err(bad(cmd, format!("`exclude_pairs`: {v} names neither an occurrence nor a body in the check"))),
+            }
         }
     };
     list.iter()
-        .map(|pair| match pair.as_array().map(Vec::as_slice) {
+        .filter_map(|pair| match pair.as_array().map(Vec::as_slice) {
             Some([a, b]) => {
-                let (x, y) = (side(a)?, side(b)?);
-                if x == y && matches!(x, Exclude::Body(_)) {
-                    return Err(bad(cmd, "each of `exclude_pairs` names two different bodies"));
+                let (x, y) = match (side(a), side(b)) {
+                    (Err(e), _) | (_, Err(e)) => return Some(Err(e)),
+                    (Ok(x), Ok(y)) => (x, y),
+                };
+                if x == y && (matches!(x, Some(Exclude::Body(_))) || (x.is_none() && a == b)) {
+                    return Some(Err(bad(cmd, "each of `exclude_pairs` names two different bodies")));
                 }
-                if x == y && x != Exclude::Occurrence(0) {
-                    return Err(bad(cmd, "each of `exclude_pairs` names two different occurrences"));
+                if x == y && x.is_some_and(|x| x != Exclude::Occurrence(0)) {
+                    return Some(Err(bad(cmd, "each of `exclude_pairs` names two different occurrences")));
                 }
-                Ok((x, y))
+                // A side that is not built has no pairs at this pose.
+                Some(Ok((x?, y?)))
             }
-            _ => Err(bad(cmd, "each of `exclude_pairs` is a pair: [a, b]")),
+            _ => Some(Err(bad(cmd, "each of `exclude_pairs` is a pair: [a, b]"))),
         })
         .collect()
 }
