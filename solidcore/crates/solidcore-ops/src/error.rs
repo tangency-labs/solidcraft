@@ -2002,14 +2002,18 @@ impl std::fmt::Display for Error {
             Error::SetbackTooLong { vertex, largest } => {
                 write!(f, "the setback at vertex {vertex} does not fit: below {largest} fits")
             }
-            Error::ChamferAngleTooLarge {
-                edge,
-                angle,
-                largest,
-            } => write!(
-                f,
-                "the chamfer angle {angle} rad of edge {edge} runs past the other face: below {largest} rad fits"
-            ),
+            Error::ChamferAngleTooLarge { angle, largest, .. } => {
+                // The angle was typed in degrees (#33777), so the refusal reads in degrees too,
+                // rounded to four decimals so a typed 100° does not come back as
+                // 100.00000000000001°; the edge's index is internal, so it stays out.
+                let deg = |rad: f64| (rad.to_degrees() * 1e4).round() / 1e4;
+                write!(
+                    f,
+                    "the chamfer angle {}° runs past the other face: below {}° fits",
+                    deg(*angle),
+                    deg(*largest)
+                )
+            }
             Error::OffsetRefused { face, why } => match face {
                 Some(face) => write!(f, "the offset is refused at face {face}: {why}"),
                 None => write!(f, "the offset is refused: {why}"),

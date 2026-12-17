@@ -9616,3 +9616,16 @@ fn a_rib_reads_its_chain_however_its_curves_were_drawn_and_listed() {
         assert!((v - 1760.).abs() < 1e-3, "{curves:?}: {v}");
     }
 }
+
+#[test]
+fn a_chamfer_angle_past_the_face_reads_in_degrees() {
+    // #33777: the refusal reads the angle the user typed, in degrees, not in radians at full
+    // float precision, and names no internal edge index.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10}));
+    let error = s.execute("solid.chamfer", &json!({"edges": [[10, 0, 10]], "distance": 2, "angle": "100 deg"})).unwrap_err().to_string();
+    assert!(error.contains("the chamfer angle 100° runs past the other face"), "{error}");
+    assert!(error.contains("below 90° fits"), "{error}");
+    assert!(!error.contains("rad"), "{error}");
+    assert!(!error.contains("of edge"), "{error}");
+}
