@@ -60,6 +60,9 @@ pub struct DocSlot {
     work: DocWork,
     /// What it has computing off the window thread or waiting its turn.
     pub(crate) jobs: crate::deferred::DocJobs,
+    /// Built on the kernel the program used before it switched (Preferences' Kernel): built from
+    /// nothing, off the window thread, when it is next shown ([`crate::prefs::rebuild_open_designs`]).
+    pub(crate) kernel_rebuild_owed: bool,
     /// Which tab it is ([`next_tab`]): the same for as long as the tab is open.
     pub(crate) tab: u64,
     /// The views of the design (its sub-tabs), kept while another design is shown.
@@ -256,6 +259,7 @@ impl DocSlot {
             edit_in_place: None,
             work: DocWork::default(),
             jobs: Default::default(),
+            kernel_rebuild_owed: false,
             tab: next_tab(),
             views: ViewSet::new(),
             inspect: ViewInspect::new(),
@@ -678,8 +682,19 @@ pub(crate) fn forget_closed(app: &mut SolveApp) {
     crate::model_weld_symbols::forget_ties();
 }
 
-/// Put `slot` into the app and return what was there.
-fn swap_in(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> DocSlot {
+/// Shows design `slot`, giving back the one shown until now. One built on the kernel the program
+/// used before it switched is built again on this one, off the window thread
+/// ([`DocSlot::kernel_rebuild_owed`]).
+fn swap_in(app: &mut SolveApp, slot: DocSlot, presenting: bool) -> DocSlot {
+    let owed = slot.kernel_rebuild_owed;
+    let out = swap_in_shown(app, slot, presenting);
+    if owed {
+        crate::prefs::rebuild_open_designs_shown(app);
+    }
+    out
+}
+
+fn swap_in_shown(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> DocSlot {
     keep_look(app);
     if !presenting {
         crate::select_other::close(app);
@@ -822,6 +837,7 @@ fn swap_in(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> DocSlot {
         edit_in_place: std::mem::replace(&mut app.edit_in_place.active, slot.edit_in_place),
         work,
         jobs: app.swap_jobs(slot.jobs),
+        kernel_rebuild_owed: false,
         tab: std::mem::replace(&mut app.docs.active_tab, slot.tab),
         views: std::mem::replace(&mut app.docs.views, slot.views),
         inspect: std::mem::replace(&mut app.docs.inspect, slot.inspect),

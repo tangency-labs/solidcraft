@@ -883,11 +883,36 @@ fn polyhedra_shell_and_draft() {
     assert!(rel(measure(&cup).unwrap().volume, PI * (25.0 * 5.0 - 16.0 * 4.0)) < 1e-4, "cup");
 }
 
+#[test]
+fn an_extruded_box_shelled_closed_keeps_a_cavity_two_tolerances_thick() {
+    let b = box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 25.0)).unwrap();
+    let shelled = shell(&b, &[], 12.49999).unwrap_or_else(|e| panic!("{e}"));
+    let record = shelled.record();
+    assert_eq!(record.shells.len(), 2);
+    assert_eq!(record.faces.len(), 12);
+    assert_eq!(record.edges.len(), 24);
+    assert_eq!(record.vertices.len(), 16);
+    assert!(record.faces.iter().all(|face| matches!(face.surface, solidcore_record::brep::Surface::Plane { .. })));
+    for x in [12.49999, 47.50001] {
+        for y in [12.49999, 27.50001] {
+            for z in [12.49999, 12.50001] {
+                let present =
+                    record.vertices.iter().any(|vertex| vertex.point.into_iter().zip([x, y, z]).all(|(got, want)| (got - want).abs() < 1e-6));
+                assert!(present, "missing inset corner [{x}, {y}, {z}]");
+            }
+        }
+    }
+    assert!(shelled.validity().is_empty(), "{:?}", shelled.validity());
+    let volume = measure(&shelled).unwrap().volume;
+    let expected = 60_000.0 - 35.00002 * 15.00002 * 0.00002;
+    assert!((volume - expected).abs() < 1e-6, "{volume} vs {expected}");
+}
+
 /// #27213: a 60 x 40 x 25 block shelled closed with a wall of 12.49 keeps a sealed cavity
 /// 35.02 x 15.02 x 0.02 (it was refused as leaving no room): 60000 - 35.02 * 15.02 * 0.02 =
 /// 59989.479992, the cavity a void shell of its own. A wall of 12.5, half the height, closes the
 /// cavity: refused, saying how far in a point has to be shown to be (the wall and half the
-/// kernel's resolution, 12.50005 mm) and how far in the search found one (the middle, 12.5 mm).
+/// body's zone tolerance, 12.500005 mm) and how far in the search found one (the middle, 12.5 mm).
 #[test]
 fn a_block_shelled_closed_keeps_a_cavity_of_two_hundredths() {
     let b = box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 25.0)).unwrap();
@@ -898,7 +923,7 @@ fn a_block_shelled_closed_keeps_a_cavity_of_two_hundredths() {
     let e = shell(&b, &[], 12.5).unwrap_err().to_string();
     for words in [
         "shell: the wall may be too thick: no room for a cavity could be shown inside the body: ",
-        "a wall of 12.5 mm needs a point more than 12.50005 mm in",
+        "a wall of 12.5 mm needs a point more than 12.500005 mm in",
     ] {
         assert!(e.contains(words), "{e}");
     }
@@ -914,7 +939,7 @@ fn a_block_shelled_closed_keeps_a_cavity_of_two_hundredths() {
     let full = |found: &str| {
         format!(
             "invalid input: shell: the wall may be too thick: no room for a cavity could be shown inside the body: a wall of 2 mm needs a point more than \
-             2.00005 mm in from the faces the wall follows (the wall and half the kernel's resolution); {found}; try a thinner wall"
+             2.00005 mm in from the faces the wall follows; {found}; try a thinner wall"
         )
     };
     assert_eq!(words(Some(1.5), false), full("the deepest point the search found is 1.5 mm in"));
@@ -1439,6 +1464,82 @@ fn similar_spheres_meet() {
     for (x, meet) in [(12.0, true), (4.0, true), (20.0, true), (20.5, false)] {
         let b = sphere(Vec3::new(x, 0.0, 0.0), 10.0).unwrap();
         assert_eq!(a.meets(&b).unwrap(), meet, "centres {x} mm apart");
+    }
+}
+
+#[test]
+fn body_contact_checks_every_material_region_for_containment() {
+    let remote = box_solid(Vec3::new(-20.0, 0.0, 0.0), Vec3::new(-15.0, 5.0, 5.0)).unwrap();
+    let inner = box_solid(Vec3::new(2.0, 2.0, 2.0), Vec3::new(8.0, 8.0, 8.0)).unwrap();
+    let outer = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    // One region sits 2 mm inside the outer box. Neither boundary crosses the
+    // other body, and the remote region is wholly outside the box.
+    for (order, regions) in [[remote.clone(), inner.clone()], [inner, remote]].iter().enumerate() {
+        let pieces = join_apart(regions).unwrap().unwrap();
+        for angle in [0.0, 0.6] {
+            let pieces = transform(&pieces, Vec3::ZERO, Vec3::ZERO, Vec3::Z, angle).unwrap();
+            let outer = transform(&outer, Vec3::ZERO, Vec3::ZERO, Vec3::Z, angle).unwrap();
+            let m = measure(&pieces).unwrap();
+            assert_eq!((pieces.material_region_count(), m.faces, m.edges, m.vertices), (2, 12, 24, 16));
+            assert!(pieces.meets(&outer).unwrap(), "compound order {order} at {angle} rad");
+            assert!(outer.meets(&pieces).unwrap(), "box against compound order {order} at {angle} rad");
+        }
+    }
+}
+
+#[test]
+fn body_contact_propagates_the_stop_token() {
+    let a = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let b = box_solid(Vec3::new(8.0, 0.0, 0.0), Vec3::new(18.0, 10.0, 10.0)).unwrap();
+    let stop = Stop::new();
+    stop.stop();
+
+    let stopped = stop.within(|| a.meets(&b));
+    assert!(matches!(&stopped, Err(KernelError::Stopped(s)) if s.contains("cancelled")), "{stopped:?}");
+    assert!(a.meets(&b).unwrap());
+}
+
+#[test]
+fn body_contact_uses_the_distance_across_a_diagonal_gap() {
+    let size = Vec3::new(10.0, 10.0, 20.0);
+    let a = box_solid(Vec3::ZERO, size).unwrap();
+    for angle in [0.0, 0.6] {
+        let a = transform(&a, Vec3::ZERO, Vec3::ZERO, Vec3::Z, angle).unwrap();
+        // The closest points are on the vertical edges. The contact tolerance is
+        // 0.00490 mm at zero rotation and at most 0.00566 mm after rotation.
+        // The gaps are sqrt(2) times the axis offsets, 0.00424 and 0.00636 mm.
+        for (offset, meets) in [(0.003, true), (0.0045, false)] {
+            let min = Vec3::new(10.0 + offset, 10.0 + offset, 0.0);
+            let b = box_solid(min, min + size).unwrap();
+            let b = transform(&b, Vec3::ZERO, Vec3::ZERO, Vec3::Z, angle).unwrap();
+            assert_eq!(a.meets(&b).unwrap(), meets, "axis offset {offset}, rotation {angle} rad");
+            assert_eq!(b.meets(&a).unwrap(), meets, "swapped at offset {offset}, rotation {angle} rad");
+        }
+    }
+}
+
+#[test]
+fn body_contact_distinguishes_a_clear_bore_from_touching_and_overlap() {
+    let hole = cylinder(Vec3::new(30.0, 20.0, -1.0), Vec3::Z, 3.3, 7.0).unwrap();
+    let slab = box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 5.0)).unwrap();
+    let plate = boolean(&slab, &hole, BoolOp::Cut).unwrap().unwrap();
+    let pin = cylinder(Vec3::new(30.0, 20.0, -4.0), Vec3::Z, 3.0, 13.0).unwrap();
+    let touching = box_solid(Vec3::new(0.0, 0.0, 5.0), Vec3::new(10.0, 10.0, 15.0)).unwrap();
+    let above = box_solid(Vec3::new(12.0, 0.0, 5.02), Vec3::new(22.0, 10.0, 15.02)).unwrap();
+    let sunk = box_solid(Vec3::new(50.0, 30.0, -2.0), Vec3::new(60.0, 40.0, 8.0)).unwrap();
+    let far = box_solid(Vec3::new(200.0, 0.0, 0.0), Vec3::new(210.0, 10.0, 10.0)).unwrap();
+
+    // The pin has 0.3 mm radial clearance and the lifted cube clears the plate by
+    // 0.02 mm. Both gaps exceed the plate's 0.0145 mm contact reach.
+    for (a, b, meets) in [
+        (&plate, &pin, false),
+        (&plate, &touching, true),
+        (&plate, &above, false),
+        (&plate, &sunk, true),
+        (&plate, &far, false),
+        (&touching, &above, false),
+    ] {
+        assert_eq!(a.meets(b).unwrap(), meets);
     }
 }
 
@@ -2811,7 +2912,12 @@ fn a_cut_by_a_screwed_disc_touching_a_groove_is_refused_not_returned_unchanged()
         let disc = Region2 { outer: Loop2::circle(Vec2::new(10.0, 0.0), 1.0), holes: Vec::new() };
         let ramp = sweep_helix(&at, &disc, Vec3::ZERO, Vec3::Z, lead, turns).unwrap();
         match boolean(&cut1, &ramp, BoolOp::Cut) {
-            Err(e) => assert!(e.to_string().contains("the intersection loop is left open across the cut"), "wall {wall}: {e}"),
+            // refused by name: the disc's wall hugs the groove's cylinders past half a turn
+            // (`screw_edge_run`), or, where that rule does not read it, a loop left open
+            Err(e) => assert!(
+                e.to_string().contains("the intersection loop is left open across the cut") || e.to_string().contains("screw-swept wall"),
+                "wall {wall}: {e}"
+            ),
             Ok(r) => {
                 let v = r.map(|b| measure(&b).unwrap().volume);
                 // a built cut: the same 5e-5 nets over about 85 mm^2 of walls, 6.8e-5 relative
@@ -4087,11 +4193,11 @@ fn a_box_cut_round_a_small_hole_of_a_long_plate_keeps_the_hole() {
 fn a_stopped_job_does_not_decide_which_face_a_refusal_names() {
     let body = crate::build::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
     let why = solidcraft_smlib::Error::Argument;
-    let plain = crate::body::Refusal::of(body.record(), &why);
+    let plain = crate::body::refusal_of(body.record(), &why);
     assert_eq!(plain.face, None, "every face of a box is taken on its own");
     let stop = crate::Stop::new();
     stop.stop();
-    let stopped = stop.within(|| crate::body::Refusal::of(body.record(), &why));
+    let stopped = stop.within(|| crate::body::refusal_of(body.record(), &why));
     assert_eq!(stopped.face, plain.face);
 }
 
@@ -5163,23 +5269,6 @@ fn a_free_form_span_that_bows_out_of_plane_between_samples_has_no_plane() {
     assert_eq!(crate::build::path_plane_normal(&path(1e-3), 1e-6), None);
 }
 
-/// A drawing leader on an edge's polyline (#22195): the fraction of its length nearest a picked
-/// point, and the point a fraction along it, are each other's inverse and measure by length.
-#[test]
-fn polyline_fraction_and_point_measure_by_length() {
-    let line = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0), Vec3::new(10.0, 30.0, 0.0)];
-    let f = polyline_fraction_at(&line, Vec3::new(12.0, 10.0, 5.0)).unwrap();
-    assert!((f - 0.5).abs() < 1e-12, "{f}");
-    let p = polyline_point_at(&line, f).unwrap();
-    assert!(p.dist(Vec3::new(10.0, 10.0, 0.0)) < 1e-12, "{p:?}");
-    assert_eq!(polyline_fraction_at(&line, Vec3::new(-5.0, 1.0, 0.0)), Some(0.0));
-    assert_eq!(polyline_point_at(&line, 2.0), Some(line[2]));
-    let still = [Vec3::new(1.0, 1.0, 1.0); 2];
-    assert_eq!(polyline_fraction_at(&still, Vec3::new(0.0, 0.0, 0.0)), None);
-    assert_eq!(polyline_point_at(&still, 0.5), None);
-    assert_eq!(polyline_point_at(&line, f64::NAN), None);
-}
-
 #[test]
 fn offset_face_refusal_names_known_limits_and_smaller_distance_advice() {
     use solidcore_ops::{Error, OffsetRefusal};
@@ -5681,4 +5770,17 @@ fn bench_nurbs_heavy_ops() {
             std::fs::write(dir.join(format!("{name}.json")), serde_json::to_string(&brep_record(&body).unwrap()).unwrap()).unwrap();
         }
     }
+}
+
+/// Two radius-5 balls with centre displacement (6, 8, 0) are tangent:
+/// 6² + 8² = 100 = (5 + 5)². The exact contact answer is true.
+/// Inscribed coarse reference meshes with no vertex along (3/5, 4/5, 0)
+/// leave a gap at the tangent point; refining or rotating that tessellation
+/// changes the triangle contact result, but must not change this answer.
+#[test]
+fn exact_tangent_balls_meet_without_reference_meshes() {
+    let a = crate::sphere(Vec3::ZERO, 5.0).unwrap();
+    let b = crate::sphere(Vec3::new(6.0, 8.0, 0.0), 5.0).unwrap();
+    assert!(a.meets(&b).unwrap());
+    assert_eq!(a.meets_each(&[b]).unwrap(), vec![true]);
 }
