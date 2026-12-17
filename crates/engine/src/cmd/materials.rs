@@ -291,15 +291,36 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         None => old.name.clone(),
     };
     let density = if p.get("density_g_cm3").is_some() { density(cmd, p)? } else { old.density };
-    let appearance = match look(cmd, p, &name)? {
-        Some(l) => l,
-        // A colour named after the material keeps following its name.
-        None => old.appearance.clone().map(|mut l| {
-            if l.name == old.name {
-                l.name = name.clone();
+    // `opacity` alone keeps the material's current look and changes only how
+    // see-through it is; a material with no look, or an opaque PBR look, cannot
+    // take an opacity on its own.
+    let opacity = match p.get("opacity") {
+        Some(o) => Some(o.as_f64().filter(|x| x.is_finite() && (0.0..=1.0).contains(x)).ok_or_else(|| bad(cmd, "`opacity` must be 0…1"))?),
+        None => None,
+    };
+    let has_look_input = str_(p, "appearance").is_some() || p.get("color").is_some();
+    let appearance = if opacity.is_some() && !has_look_input {
+        match old.appearance.clone() {
+            Some(mut l) if l.pbr.is_none() => {
+                l.opacity = opacity.unwrap();
+                if l.name == old.name {
+                    l.name = name.clone();
+                }
+                Some(l)
             }
-            l
-        }),
+            _ => return Err(bad(cmd, "`opacity` needs `appearance` or `color`")),
+        }
+    } else {
+        match look(cmd, p, &name)? {
+            Some(l) => l,
+            // A colour named after the material keeps following its name.
+            None => old.appearance.clone().map(|mut l| {
+                if l.name == old.name {
+                    l.name = name.clone();
+                }
+                l
+            }),
+        }
     };
     let physical_card = physical_card(cmd, p)?.unwrap_or(old.physical_card);
     let material = UserMaterial { name: name.clone(), density, appearance, physical_card };
