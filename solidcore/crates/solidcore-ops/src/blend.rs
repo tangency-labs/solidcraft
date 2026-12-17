@@ -104,6 +104,7 @@ use crate::session::{answer, measure_body, read_body, with_body};
 use crate::tangent::Chain;
 use crate::{Error, FitKind, Result, RoomReason, Unblendable};
 
+mod attempt_features;
 mod carry_on;
 mod exact_round;
 mod past_opening;
@@ -508,6 +509,7 @@ fn each_once<T: Copy + PartialEq>(list: &[T], indices: &[usize]) -> Result<Vec<T
 
 /// A refusal of the session, or of one set-back corner it does not set back (its index among
 /// the setbacks).
+#[derive(Debug)]
 enum Refused {
     Corner(usize),
     Error(Error),
@@ -1427,23 +1429,27 @@ fn pass(
             let turns = seam_turns_for_open_round(k, b, p.edges)?;
             if !turns.is_empty() {
                 let (given, note) = (stopped.clone(), crate::session::note());
-                let first = b.with_rollback(
-                    |b| pass_on(k, b, p.clone(), stopped, &[], None),
-                    |r| matches!(r, Ok(Ok(_))),
-                )?;
+                let first = crate::attempts::run_nested("ops.pass.before_seam_turns", || {
+                    b.with_rollback(
+                        |b| pass_on(k, b, p.clone(), stopped, &[], None),
+                        |r| matches!(r, Ok(Ok(_))),
+                    )
+                })?;
                 if first.is_ok() {
                     return Ok(first);
                 }
                 *stopped = given;
                 crate::session::note_back(note);
-                return pass_turning_seams(k, b, p, stopped, turns);
+                return crate::attempts::run_nested("ops.pass.turning_seams", || {
+                    pass_turning_seams(k, b, p, stopped, turns)
+                });
             }
         }
     }
     let turns = seam_turns_off_chain(k, b, p.edges)?;
     let spheres = sphere_seam_turns_off_chain(k, b, p.edges)?;
     if turns.is_empty() && spheres.is_empty() {
-        return pass_on(k, b, p, stopped, &[], None);
+        return crate::attempts::run_nested("ops.pass", || pass_on(k, b, p, stopped, &[], None));
     }
     // the failures a turn answers: a rail across a cylinder's seam (with cylinders to turn), or
     // (#25576) a round's end on a sphere across its seam (with spheres to turn)
@@ -1451,10 +1457,12 @@ fn pass(
         (!turns.is_empty() && seam_crossing(e)) || (!spheres.is_empty() && side_face_across_seam(e))
     };
     let (given, note) = (stopped.clone(), crate::session::note());
-    let first = b.with_rollback(
-        |b| pass_on(k, b, p.clone(), stopped, &[], None),
-        |r| !matches!(r, Ok(Err(Refused::Error(e))) if answered(e)),
-    )?;
+    let first = crate::attempts::run_nested("ops.pass.before_chain_seam_turns", || {
+        b.with_rollback(
+            |b| pass_on(k, b, p.clone(), stopped, &[], None),
+            |r| !matches!(r, Ok(Err(Refused::Error(e))) if answered(e)),
+        )
+    })?;
     let failed = match &first {
         Err(Refused::Error(e)) if answered(e) => e.clone(),
         _ => return Ok(first),
@@ -1462,12 +1470,16 @@ fn pass(
     *stopped = given;
     crate::session::note_back(note);
     if !turns.is_empty() && seam_crossing(&failed) {
-        return pass_turning_seams(k, b, p, stopped, turns);
+        return crate::attempts::run_nested("ops.pass.turning_chain_seams", || {
+            pass_turning_seams(k, b, p, stopped, turns)
+        });
     }
     // a sphere turned for a round ending on it: kept only where the result is as sound as the
     // body it was given; otherwise the first pass's refusal stands, the body as it was
     let (given, note) = (stopped.clone(), crate::session::note());
-    if let Ok(made) = pass_turning_seams_sound(k, b, p, stopped, spheres)? {
+    if let Ok(made) = crate::attempts::run_nested("ops.pass.turning_sphere_seams", || {
+        pass_turning_seams_sound(k, b, p, stopped, spheres)
+    })? {
         return Ok(Ok(made));
     }
     *stopped = given;
@@ -2949,6 +2961,32 @@ fn blend_impl(
     corners: Corners,
     options: BlendOptions,
 ) -> Result<Blended> {
+    let mut op = crate::attempts::begin("ops.blend");
+    if crate::attempts::enabled() {
+        attempt_features::note_blend_features(
+            &mut op, body, order, kind, edges, sizes, edge_turns, setbacks, corners,
+        );
+    }
+    let made = blend_impl_tried(
+        body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
+    );
+    op.end(&made);
+    made
+}
+
+/// [`blend_impl`], each path it tries recorded ([`crate::attempts`]).
+#[allow(clippy::too_many_arguments)]
+fn blend_impl_tried(
+    body: &Body,
+    order: Option<&crate::Order>,
+    kind: Blend,
+    edges: &[usize],
+    sizes: &[f64],
+    edge_turns: &[EdgeTurn],
+    setbacks: &[SetBack],
+    corners: Corners,
+    options: BlendOptions,
+) -> Result<Blended> {
     // the caller's pass of the body as it comes in, taken once by its level-2 check
     // ([`blend_expect`]) and never forwarded to a blend of another body
     let _checked = EntryChecked::of(
@@ -3070,7 +3108,9 @@ fn blend_impl(
             return Err(too_large(estimate, false));
         };
         let each = vec![size; sizes.len()];
-        match blend_impl_in(
+        let mut tried = crate::attempts::begin("ops.blend.estimate_verify");
+        tried.note("size", &size);
+        let verified = blend_impl_in(
             &copy,
             mapped.as_ref(),
             kind,
@@ -3081,7 +3121,9 @@ fn blend_impl(
             corners,
             options,
             InTurn::No,
-        ) {
+        );
+        tried.end(&verified);
+        match verified {
             Ok(_) => return Err(too_large(size, true)),
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
             // not built at this size: the next, or no size
@@ -3258,7 +3300,9 @@ fn blend_impl_in(
             each: &each,
             edge_turns,
         };
-        if let Some(made) = turned_over_in_turns(body, asked, options)? {
+        if let Some(made) = crate::attempts::run_opt("ops.blend.turned_over_in_turns", || {
+            turned_over_in_turns(body, asked, options)
+        })? {
             return Ok(made);
         }
         // (not upstream, #12993) an equal chamfer of a bore's rim (or a boss's) that a modelled
@@ -3267,8 +3311,9 @@ fn blend_impl_in(
         // a point beside the groove, so there the chamfer is the cut by its cone and nothing
         // else is tried; on any other edge the plan does not apply and the blend goes on as
         // before
-        if let Some(made) = rim_cone::chamfer_by_cone(body, order, edges, &each, options.contract)?
-        {
+        if let Some(made) = crate::attempts::run_opt("ops.blend.chamfer_by_cone", || {
+            rim_cone::chamfer_by_cone(body, order, edges, &each, options.contract)
+        })? {
             return Ok(Blended {
                 dropped: vec![false; edges.len()],
                 holes: Vec::new(),
@@ -3290,7 +3335,9 @@ fn blend_impl_in(
             each: &each,
             edge_turns,
         };
-        if let Some(made) = touching_faces_first(body, asked, options)? {
+        if let Some(made) = crate::attempts::run_opt("ops.blend.touching_faces_first", || {
+            touching_faces_first(body, asked, options)
+        })? {
             return Ok(made);
         }
         // (not upstream, #29160) a constant round whose edges run tangentially into the foot of
@@ -3301,7 +3348,9 @@ fn blend_impl_in(
         // trimmed by the wall carried down, the touch points built with their tangent ends on
         // local models, and nothing else is tried; on any other edges the plan does not apply
         // and the blend goes on as before
-        if let Some(made) = wall_carried_down::round_ending_under_a_wall(body, asked, options)? {
+        if let Some(made) = crate::attempts::run_opt("ops.blend.round_ending_under_a_wall", || {
+            wall_carried_down::round_ending_under_a_wall(body, asked, options)
+        })? {
             return Ok(made);
         }
     }
@@ -3309,16 +3358,18 @@ fn blend_impl_in(
     // that turns into a curved one: the executives would cap it with a wall in that face's
     // plane, so it is carried on past the face first ([`blend_running_out`])
     if kind == Blend::Chamfer && in_turn == InTurn::No && setbacks.is_empty() {
-        match blend_running_out(
-            body,
-            order,
-            kind,
-            edges,
-            &each,
-            options.contract,
-            options.judge,
-            true,
-        ) {
+        match crate::attempts::run_opt("ops.blend.running_out_narrow", || {
+            blend_running_out(
+                body,
+                order,
+                kind,
+                edges,
+                &each,
+                options.contract,
+                options.judge,
+                true,
+            )
+        }) {
             Ok(Some(made)) => {
                 return Ok(Blended {
                     dropped: vec![false; edges.len()],
@@ -3339,20 +3390,22 @@ fn blend_impl_in(
     // whether a session came to a Turn corner, the one corner whose making reads the turns
     // ([`FilletSession::met_a_turn`])
     let met_a_turn = std::cell::Cell::new(false);
-    let first = blend_session(
-        body,
-        order,
-        kind,
-        edges,
-        &each,
-        edge_turns,
-        setbacks,
-        corners,
-        options,
-        &mut crossing,
-        &auto_turn_asked,
-        &met_a_turn,
-    );
+    let first = crate::attempts::run("ops.blend.session", || {
+        blend_session(
+            body,
+            order,
+            kind,
+            edges,
+            &each,
+            edge_turns,
+            setbacks,
+            corners,
+            options,
+            &mut crossing,
+            &auto_turn_asked,
+            &met_a_turn,
+        )
+    });
     // MitreFirst: the blend with every turn mitred ([`pass_on`] reads it as the mitre); where
     // that does not build, for any reason but a cancel (a size too large included: a swept turn
     // can leave a round more room than the mitre does), Auto's turns on the untouched `body`.
@@ -3372,23 +3425,25 @@ fn blend_impl_in(
         {
             let (auto, auto_edges) = mitre_first_as(turn, edge_turns, Turn::Auto);
             let mitre_crossing = std::mem::take(&mut crossing);
-            match blend_session(
-                body,
-                order,
-                kind,
-                edges,
-                &each,
-                &auto_edges,
-                setbacks,
-                corners,
-                BlendOptions {
-                    turn: auto,
-                    ..options
-                },
-                &mut crossing,
-                &auto_turn_asked,
-                &met_a_turn,
-            ) {
+            match crate::attempts::run("ops.blend.mitre_first_to_auto", || {
+                blend_session(
+                    body,
+                    order,
+                    kind,
+                    edges,
+                    &each,
+                    &auto_edges,
+                    setbacks,
+                    corners,
+                    BlendOptions {
+                        turn: auto,
+                        ..options
+                    },
+                    &mut crossing,
+                    &auto_turn_asked,
+                    &met_a_turn,
+                )
+            }) {
                 Ok(made) => Ok(made),
                 Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
                 Err(swept) => {
@@ -3454,7 +3509,9 @@ fn blend_impl_in(
                     })
                     .collect();
                 crossing.clear();
-                match blend_session(
+                let mut tried = crate::attempts::begin("ops.blend.auto_to_mitre");
+                tried.note("cutoff", &format_args!("{cutoff:?}"));
+                let session = blend_session(
                     body,
                     order,
                     kind,
@@ -3467,7 +3524,9 @@ fn blend_impl_in(
                     &mut crossing,
                     &std::cell::Cell::new(false),
                     &std::cell::Cell::new(false),
-                ) {
+                );
+                tried.end(&session);
+                match session {
                     ok @ Ok(_) => {
                         last = ok;
                         break;
@@ -3502,7 +3561,9 @@ fn blend_impl_in(
                 each: &each,
                 edge_turns,
             };
-            match pinched_wall_in_turns(body, asked, options) {
+            match crate::attempts::run_opt("ops.blend.pinched_wall_in_turns", || {
+                pinched_wall_in_turns(body, asked, options)
+            }) {
                 Ok(Some(made)) => return made,
                 Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
                     return Err(e)
@@ -3529,16 +3590,18 @@ fn blend_impl_in(
         {
             // a run-out that cannot be built (`body` untouched) leaves the kernel's refusal,
             // which says what to change, the answer
-            match blend_running_out(
-                body,
-                order,
-                kind,
-                edges,
-                &each,
-                options.contract,
-                options.judge,
-                false,
-            ) {
+            match crate::attempts::run_opt("ops.blend.running_out", || {
+                blend_running_out(
+                    body,
+                    order,
+                    kind,
+                    edges,
+                    &each,
+                    options.contract,
+                    options.judge,
+                    false,
+                )
+            }) {
                 Ok(Some(made)) => {
                     return Ok(Blended {
                         dropped: vec![false; edges.len()],
@@ -3565,7 +3628,9 @@ fn blend_impl_in(
                     each: &each,
                     edge_turns,
                 };
-                match crossing_in_turns(body, asked, kind, options, &crossing) {
+                match crate::attempts::run_opt("ops.blend.crossing_in_turns", || {
+                    crossing_in_turns(body, asked, kind, options, &crossing)
+                }) {
                     Ok(Some(made)) => return Ok(made),
                     Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
                     Ok(None) | Err(_) => {}
@@ -3592,7 +3657,9 @@ fn blend_impl_in(
                 // above left, as on main), put back where the attempt is given up: the refusal
                 // stands, with that note
                 let note = crate::session::note();
-                match past_opening::round_past_opening(body, order, edges, &each, options) {
+                match crate::attempts::run_opt("ops.blend.round_past_opening", || {
+                    past_opening::round_past_opening(body, order, edges, &each, options)
+                }) {
                     Ok(Some(made)) => {
                         return Ok(Blended {
                             dropped: vec![false; edges.len()],
@@ -3624,7 +3691,9 @@ fn blend_impl_in(
                     each: &each,
                     edge_turns,
                 };
-                match full_round_in_turns(body, asked, options) {
+                match crate::attempts::run_opt("ops.blend.full_round_in_turns", || {
+                    full_round_in_turns(body, asked, options)
+                }) {
                     Ok(Some(made)) => return Ok(made),
                     Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
                     Ok(None) | Err(_) => {}
@@ -4849,7 +4918,9 @@ fn blend_session(
         EDGES_KEPT.with(|n| n.set(n.get().wrapping_add(1)));
     }
     let trim = ConcaveTrim::on().overflowing(overflow);
+    let tried = crate::attempts::begin("ops.session.run");
     let built = run(crossing, &trim);
+    tried.end(&built);
     // A blend whose rail leaves its face where a seam splits its concave edge: built once more
     // with the edge whole, since the walls past the face trim one blend, not two joined there
     // (solidcraft#32172). Refused too, the larger of the two sizes is named.
@@ -4862,7 +4933,7 @@ fn blend_session(
         if split_by_seams(body, order, edges, each)? {
             let mut crossed = Vec::new();
             let trim = ConcaveTrim::on().overflowing(overflow).off_seams();
-            match run(&mut crossed, &trim) {
+            match crate::attempts::run("ops.session.edge_whole", || run(&mut crossed, &trim)) {
                 Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
                 Err(e) => whole = Some(e),
                 made => {
@@ -4879,7 +4950,9 @@ fn blend_session(
         // named size, not a bare failure).
         Err(e) if trim.taken.get() && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) => {
             crossing.clear();
-            run(crossing, &ConcaveTrim::with(false).overflowing(overflow))
+            crate::attempts::run("ops.session.untrimmed_retry", || {
+                run(crossing, &ConcaveTrim::with(false).overflowing(overflow))
+            })
         }
         other => other,
     };
@@ -5070,8 +5143,25 @@ fn blend_on_body_inner(
     // vertices of valence 4 or more with all rounded (never a 2-round sharp-side-edge turn where
     // `Turn::Auto` differs from `Turn::Mitre`), so `Turn::Auto` is semantically identical here.
     if kind == Blend::Round && !has_swept && back.is_empty() && corners == Corners::Filled {
-        if let Some((rounded, made)) = exact_round::round_on(k, b, &picked, each)? {
-            if let Ok((r, _)) = finish_under(k, rounded, expect, contract)? {
+        let tried = crate::attempts::begin("ops.session.exact_round");
+        let exact = exact_round::round_on(k, b, &picked, each);
+        let tried = match &exact {
+            Ok(Some(_)) => Some(tried),
+            other => {
+                tried.end_opt(other);
+                None
+            }
+        };
+        if let Some((rounded, made)) = exact? {
+            let finished = finish_under(k, rounded, expect, contract);
+            if let Some(tried) = tried {
+                match &finished {
+                    Ok(Ok(_)) => tried.built(),
+                    Ok(Err(e)) => tried.failed(&("finish", e)),
+                    Err(e) => tried.failed(e),
+                }
+            }
+            if let Ok((r, _)) = finished? {
                 *b = r;
                 if let Some(log) = k.blend_face_log.as_mut() {
                     log.sessions.push(
@@ -5335,7 +5425,16 @@ fn blend_on_body_inner(
         contract,
         trim,
     };
-    let made = pass(k, b, p, &mut stopped)?;
+    let mut tried = crate::attempts::begin("ops.session.first_pass");
+    tried.note("may_go_first", &may_go_first);
+    tried.note("may_be_chain", &may_be_chain);
+    let made = pass(k, b, p, &mut stopped);
+    if let Ok(Err(_)) = &made {
+        tried.note("roll_overs", &stopped.roll_overs.len());
+        tried.note("overflow", &stopped.overflow.is_some());
+    }
+    tried.end_nested(&made);
+    let made = made?;
     // the blend corner's Roll-over (#10876): the corners step refused it; it is built in two
     // passes on a copy of the untouched input; where they do not build or do not finish,
     // everything below runs as before (`b`, `made`, `stopped` and `fresh` as the first call
@@ -5346,6 +5445,7 @@ fn blend_on_body_inner(
             // put back where the passes are given up
             let log = k.blend_face_log.clone();
             let note = crate::session::note();
+            let tried = crate::attempts::begin("ops.session.roll_over");
             let rolled_input = brep_copy(k, input)?;
             let mut rolled_dropped = dropped.clone();
             let mut rolled_picks = vec![false; picked.len()];
@@ -5371,6 +5471,7 @@ fn blend_on_body_inner(
                 }
                 Err(e) => Ok(Err(e)),
             });
+            tried.end_nested(&rolled);
             match rolled {
                 Ok(Ok(rolled)) => {
                     *b = rolled;
@@ -5425,7 +5526,9 @@ fn blend_on_body_inner(
                     turn,
                     edge_turns,
                 };
-                match chain_alone(k, copy, input, alone, expect, contract, trim) {
+                match crate::attempts::run_nested("ops.session.chain_alone", || {
+                    chain_alone(k, copy, input, alone, expect, contract, trim)
+                }) {
                     Ok(Ok(rolled)) => {
                         *b = rolled;
                         return Ok(Ok(Blended {
@@ -5456,21 +5559,23 @@ fn blend_on_body_inner(
         let coupled = std::mem::take(&mut stopped.coupled);
         let overflowing = stopped.overflow.take().unwrap_or_default();
         let mut first_picks = vec![false; picked.len()];
-        return match overflow_first(
-            k,
-            b,
-            fresh,
-            &picked,
-            each,
-            section,
-            turn,
-            edge_turns,
-            &overflowing,
-            &coupled,
-            &mut first_picks,
-            contract,
-            trim,
-        )? {
+        return match crate::attempts::run_nested("ops.session.overflow_first", || {
+            overflow_first(
+                k,
+                b,
+                fresh,
+                &picked,
+                each,
+                section,
+                turn,
+                edge_turns,
+                &overflowing,
+                &coupled,
+                &mut first_picks,
+                contract,
+                trim,
+            )
+        })? {
             Ok(made) => {
                 *b = made;
                 spread_dropped(&first_picks, &places, &mut dropped);
@@ -7545,7 +7650,9 @@ fn chamfer_sides_impl(
     // (#24691) convex and concave edges that meet tangentially, folding back: in two turns, as
     // the chamfers of one distance
     if in_turn == InTurn::No
-        && sides_turned_over_in_turns(body, order, edges, along, (distance, second, contract))?
+        && crate::attempts::run("ops.chamfer_sides.turned_over_in_turns", || {
+            sides_turned_over_in_turns(body, order, edges, along, (distance, second, contract))
+        })?
     {
         return Ok(());
     }
