@@ -317,7 +317,8 @@ fn the_area(body: &Body) -> f64 {
 /// two holes where they were:
 /// - area 25·20 − π·3² − 4² (each cut line within the drop's tolerance `tol` of the true one, so
 ///   within (2π·3 + 4·4)·tol of it);
-/// - edges 4 + 1 + 4 in three loops;
+/// - the holed plate's own edges, 4 + 1 + 4 in three loops: the four sides of the 25 × 20
+///   rectangle, and each hole edge carried as one curve, so cut back as one edge;
 /// - the edges 2·(25 + 20) + 4·4 + 2π·3 long: the sides are the rebuilt plane's own lines; a cut
 ///   line within `tol` of the circle (radius 3 ± tol) is within 2π·tol of its length, and the
 ///   square's four within 2·tol each; the circle sampled at 4096 chords falls short by
@@ -339,7 +340,8 @@ fn a_match_keeps_the_faces_holes_where_they_were() {
     let area = the_area(&made);
     println!("holes kept: area {area} (want {want}), tolerance {tol:e}");
     assert!((area - want).abs() <= (6.0 * pi + 16.0) * tol + 1e-9 * want, "area {area} vs {want}");
-    assert_eq!(made.edge_count(), 9, "four sides, the circle and the square's four");
+    assert_eq!(holed.edge_count(), 9, "the plate: four sides, the circle and the square's four");
+    assert_eq!(made.edge_count(), holed.edge_count(), "four sides, the circle and the square's four");
     assert_eq!(loop_points(&made, 1).len(), 3, "the outer loop and the two holes");
     let total: f64 = loop_points(&made, 4096).iter().flatten().map(|e| length(e)).sum();
     let want_len = 90.0 + 16.0 + 6.0 * pi;
@@ -352,6 +354,7 @@ fn a_match_keeps_the_faces_holes_where_they_were() {
         _ => None,
     }) {
         let curves = loop_curves(holed.record(), edges).unwrap();
+        assert_eq!(curves.len(), edges.len(), "one curve an edge");
         let ends: Vec<(Vec3, Vec3)> = curves.iter().map(curve_ends).collect();
         for (k, (_, end)) in ends.iter().enumerate() {
             let next = ends[(k + 1) % ends.len()].0;
@@ -419,7 +422,9 @@ fn a_match_keeps_a_hole_of_a_curved_face() {
 /// A hole the rebuilt face cannot hold is refused with the reason, never dropped: a 20 × 20 plate
 /// whose edge x = 20 is matched to a sheet that leaves x = 15 downwards, so the rebuilt face ends
 /// at x = 15. A Ø4 hole at (16, 10) (x from 14 to 18) would cross that boundary, a Ø2 one at
-/// (17.5, 10) lands past it; the same plate without a hole matches.
+/// (17.5, 10) lands past it; the same plate without a hole matches. The rebuilt surface ends at
+/// x = 15, so the part of either hole beyond it drops onto no face: solidcore's drop refuses it,
+/// and the match says the hole does not fit, with that reason.
 #[test]
 fn a_match_refuses_a_hole_the_rebuilt_face_cannot_hold() {
     let s = std::f64::consts::FRAC_1_SQRT_2;
@@ -433,5 +438,6 @@ fn a_match_refuses_a_hole_the_rebuilt_face_cannot_hold() {
         let err = match_surface(&holed, &pick, &target, &picks, Continuity::G1).unwrap_err().to_string();
         println!("hole at x = {c}: {err}");
         assert!(err.contains("a hole of the face does not fit on the matched surface"), "{err}");
+        assert!(err.contains("drops onto no face"), "{err}");
     }
 }

@@ -187,34 +187,35 @@ fn keep_holes(record: &b::Brep, face: usize, far_edges: &Chain, sheet: Body, out
     }
 }
 
-/// The refusal of a hole a match cannot keep: one that does not come out a hole of the rebuilt
-/// face (it crosses the rebuilt boundary, lands off the surface or runs into another hole).
+/// The refusal of a hole a match cannot keep, with the reason: every such refusal reads "a hole
+/// of the face does not fit on the matched surface", then why.
+fn hole_does_not_fit(why: &str) -> KernelError {
+    KernelError::Invalid(format!(
+        "a hole of the face does not fit on the matched surface: {why}. Remove it with Untrim before the match, or cut it again after it"
+    ))
+}
+
+/// The refusal of a hole that does not come out a hole of the rebuilt face: it crosses the
+/// rebuilt boundary or runs into another hole.
 fn holes_do_not_fit() -> KernelError {
-    KernelError::Invalid(
-        "a hole of the face does not fit on the matched surface: dropped onto it, it crosses the surface's boundary or another hole. \
-         Remove it with Untrim before the match, or cut it again after it"
-            .into(),
-    )
+    hole_does_not_fit("dropped onto it, it crosses the surface's boundary or another hole")
 }
 
 /// A refusal of the cut that carries the holes, in the match's words: a hole that does not cut
 /// the rebuilt surface into a region of its own, and solidcore's own reason for one it cannot
-/// drop (a curve that lands on no face, or one across a closed face's seam).
+/// drop (a curve that lands on no face: a hole lying, in part or whole, beyond the rebuilt face).
 fn hole_refusal(e: solidcraft_smlib::Error) -> KernelError {
     match e {
         solidcraft_smlib::Error::Refused(solidcore_ops::Error::CurveDoesNotCut) => holes_do_not_fit(),
-        solidcraft_smlib::Error::Refused(solidcore_ops::Error::Unsupported(why)) => KernelError::Invalid(format!(
-            "a hole of the face can't be cut again on the matched surface: {why}. Remove it with Untrim before the match, or cut it again after it"
-        )),
+        solidcraft_smlib::Error::Refused(solidcore_ops::Error::Unsupported(why)) => hole_does_not_fit(&why),
         e => crate::smlib_error("SMLib match: keeping the face's holes", e),
     }
 }
 
-/// An edge loop of `record` as SMLib curves running head to tail round it, each edge exactly
-/// over its interval: the record curve as path pieces ([`crate::point_path::curve_path`]: a line,
-/// a polyline's pieces, a circle's arc, an ellipse's and a spline's rational Bézier spans), each
-/// as SMLib's curve ([`crate::smlib_sweeps::path_curve`]), the way every path and section reaches
-/// SMLib; turned round where the loop runs against the edge. A traced intersection curve is read
+/// An edge loop of `record` as SMLib curves running head to tail round it, one curve for each
+/// edge, exactly over its interval ([`crate::smlib_sweeps::edge_curve`]), so the cut gives the
+/// hole back with the edges it had (an edge given as its pieces would come back as one edge a
+/// piece); turned round where the loop runs against the edge. A traced intersection curve is read
 /// along its leader, the curve its record holds within the edge's own tolerance of it, on the
 /// same parameter.
 fn loop_curves(record: &b::Brep, edges: &[b::OrientedEdge]) -> Result<Vec<Curve>> {
@@ -225,15 +226,11 @@ fn loop_curves(record: &b::Brep, edges: &[b::OrientedEdge]) -> Result<Vec<Curve>
             b::Curve::SurfaceIntersection { leader, .. } => leader.as_ref(),
             c => c,
         };
-        let pieces = crate::point_path::curve_path(c, e.interval)?.iter().map(crate::smlib_sweeps::path_curve).collect::<Result<Vec<_>>>()?;
-        if u.forward {
-            out.extend(pieces);
-        } else {
-            out.extend(pieces.into_iter().rev().map(reversed));
-        }
+        let curve = crate::smlib_sweeps::edge_curve(c, e.interval)?;
+        out.push(if u.forward { curve } else { reversed(curve) });
         if out.len() > crate::splitface::MAX_SEGMENTS {
             return Err(KernelError::Invalid(format!(
-                "not supported yet: the face's holes have more than {} edge pieces for a match to cut again",
+                "not supported yet: the face's holes have more than {} edges for a match to cut again",
                 crate::splitface::MAX_SEGMENTS
             )));
         }
@@ -242,14 +239,15 @@ fn loop_curves(record: &b::Brep, edges: &[b::OrientedEdge]) -> Result<Vec<Curve>
 }
 
 /// `c` run the other way: a line's ends swapped, a NURBS's points in reverse on its knots
-/// reflected about the middle of its domain, an arc about the opposite axis.
+/// reversed by solidcore (`fit_projection::reversed_metadata`: the knot domain reflected, every
+/// spacing kept exactly), an arc about the opposite axis.
 fn reversed(c: Curve) -> Curve {
     match c {
         Curve::Line { start, end } => Curve::Line { start: end, end: start },
-        Curve::Nurbs { degree, mut points, knots } => {
-            points.reverse();
-            let (lo, hi) = (knots.first().copied().unwrap_or(0.0), knots.last().copied().unwrap_or(0.0));
-            Curve::Nurbs { degree, points, knots: knots.iter().rev().map(|k| lo + hi - k).collect() }
+        Curve::Nurbs { degree, points, knots } => {
+            let weights: Vec<f64> = points.iter().map(|p| p[3]).collect();
+            let (knots, _) = solidcore_ops::fit_projection::reversed_metadata(&knots, &weights);
+            Curve::Nurbs { degree, points: points.into_iter().rev().collect(), knots }
         }
         // The same points about the opposite axis are at the opposite angles.
         Curve::Arc { center, axis, reference, radius, start, end } => {
