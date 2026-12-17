@@ -1680,6 +1680,23 @@ fn warn_short_thread(warning: &mut Option<String>, short: Option<(f64, f64)>) {
     }
 }
 
+/// `(thread depth, wall length)` when a thread runs past the wall it reaches and that is worth a
+/// lasting note. A hole that leaves the part, so this is the last wall and the drill goes past
+/// it, is threaded along that whole wall and is not noted: a through hole may be given a thread
+/// longer than the plate (#34136). A thread that stops in a gap before another wall, or that is
+/// longer than a blind hole's own wall, is still noted (#30844).
+fn overrun_thread(depth: f64, first: f64, end: f64, walls: &[(f64, f64, Vec3)], reach: f64) -> Option<(f64, f64)> {
+    let wall = end - first;
+    if !(depth.is_finite() && wall.is_finite() && depth > wall + 1e-9) {
+        return None;
+    }
+    let gap_before_more = walls.iter().any(|(lo, _, _)| *lo > end + 1e-9 && *lo < reach);
+    if !gap_before_more && reach > end + 1e-6 {
+        return None;
+    }
+    Some((depth, wall))
+}
+
 /// The refusal of a sketch that makes no closed profile, saying where it is open: how many of its
 /// profile curves' ends touch nothing, and where the first of them are (two ends a hair apart
 /// show a rounding gap a coincident constraint closes), so the curves to join are found without
@@ -30631,7 +30648,7 @@ fn hole_threads(
     let ease = thread::runout(vals, ease_out)?;
     // Everything that can fail is found before anything is cut or listed, so a copy that
     // cannot take the thread is left unthreaded rather than failing the whole feature.
-    let plan = |st: &ModelState, p: Vec3, walls: Vec<(f64, f64, Vec3)>| -> Result<Tapped> {
+    let plan = |st: &ModelState, p: Vec3, walls: Vec<(f64, f64, Vec3)>, reach: f64| -> Result<Tapped> {
         if pipe && walls.is_empty() {
             return Err(DocError::Invalid("no cylindrical pipe-thread wall remains".into()));
         }
@@ -30674,12 +30691,13 @@ fn hole_threads(
             // Cut from the entry, as deep as `thread_depth` or along the whole wall:
             // at a blind hole's bottom the groove stops clear of it, or fades out
             // before it with a runout. Every piece is found before any is cut. A depth past the
-            // wall it reaches threads that whole wall and is noted for a warning (#30844).
+            // wall it reaches threads that whole wall. A blind hole, or a depth that stops in a
+            // gap, notes that (#30844). A through hole does not (#34136).
             let reached = stop.and_then(|s| walls.iter().rev().find(|w| s > w.0));
             if let (Some(depth), Some((_, end, _))) = (thread_depth, reached)
-                && depth > end - first + 1e-9
+                && let Some(note) = overrun_thread(depth, first, *end, &walls, reach)
             {
-                short.set(Some((depth, end - first)));
+                short.set(Some(note));
             }
             let mut on = Vec::new();
             for (lo, hi, wall) in &walls {
@@ -30706,8 +30724,8 @@ fn hole_threads(
         if let Some(depth) = thread_depth {
             let useful = |t: &ThreadInfo| (t.axis_point + t.axis * t.start - p).dot(dir).max((t.axis_point + t.axis * t.end - p).dot(dir));
             let available = threads.last().map_or(0.0, |t| useful(t) - first);
-            if depth > available + 1e-9 {
-                short.set(Some((depth, available)));
+            if let Some(note) = overrun_thread(depth, first, first + available, &walls, reach) {
+                short.set(Some(note));
             }
             // Stop `depth` past the first wall's start in the drilling direction,
             // independently of the wall probe's position and the cylinder surface's
@@ -30741,7 +30759,7 @@ fn hole_threads(
             if copy && walls.is_empty() {
                 continue;
             }
-            match plan(st, p, walls) {
+            match plan(st, p, walls, reach) {
                 Ok(Tapped::Cut(on)) => into.ons.extend(on),
                 _ => into.failed = true,
             }
@@ -30763,7 +30781,7 @@ fn hole_threads(
         if copy && walls.is_empty() {
             continue;
         }
-        let done = plan(st, p, walls).and_then(|t| match t {
+        let done = plan(st, p, walls, reach).and_then(|t| match t {
             Tapped::Cut(on) => on.into_iter().try_for_each(|o| {
                 let info = o.info.clone();
                 thread::cut_with_flanks(st, o, (crate::thread_forms::ThreadTip::None, None, None), continuous_flanks, false)?;

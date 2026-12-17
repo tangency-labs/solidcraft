@@ -1026,9 +1026,10 @@ fn tapped_thread_depth_rejects_invalid_or_excessive_values_atomically() {
 }
 
 /// A thread deeper than its wall still builds, cosmetic or modelled: it threads the whole wall, as
-/// a thread of the wall's own length does, and the hole warns of it (#30844). A hole across a slot
-/// has its wall at 0..10 and 15..25 mm from the entry, so a depth that ends in the slot runs past
-/// the wall it reaches.
+/// a thread of the wall's own length does. A through hole may be given a thread longer than the
+/// plate, and that is not a lasting warning (#34136). A hole across a slot has its wall at 0..10
+/// and 15..25 mm from the entry, so a depth that ends in the slot runs past the wall it reaches
+/// and the hole still says so (#30844).
 #[test]
 fn a_thread_deeper_than_its_wall_threads_the_whole_wall_with_a_warning() {
     let plate = |depth: f64, modeled: bool| {
@@ -1050,28 +1051,23 @@ fn a_thread_deeper_than_its_wall_threads_the_whole_wall_with_a_warning() {
     };
     for modeled in [false, true] {
         for (build, past, wall, warning) in [
-            (
-                &plate as &dyn Fn(f64, bool) -> (Session, Value),
-                20.0,
-                5.0,
-                "thread depth 20 mm is longer than the 5 mm wall; threaded along the whole wall",
-            ),
-            (&slotted, 12.0, 10.0, "thread depth 12 mm is longer than the 10 mm wall; threaded along the whole wall"),
+            (&plate as &dyn Fn(f64, bool) -> (Session, Value), 20.0, 5.0, None),
+            (&slotted, 12.0, 10.0, Some("thread depth 12 mm is longer than the 10 mm wall; threaded along the whole wall")),
         ] {
             let (mut deep, made) = build(past, modeled);
-            assert_eq!(made["warning"].as_str(), Some(warning), "modeled {modeled}: {made}");
+            assert_eq!(made["warning"].as_str(), warning, "modeled {modeled}: {made}");
             let (mut fits, made) = build(wall, modeled);
             assert!(made["warning"].is_null(), "modeled {modeled}: {made}");
             if modeled {
-                assert_eq!(deep.model.state().modelled_threads.values().flatten().count(), 1, "{warning}");
+                assert_eq!(deep.model.state().modelled_threads.values().flatten().count(), 1, "{warning:?}");
                 let (a, b) = (volume(&mut deep, "Part"), volume(&mut fits, "Part"));
-                assert!(a > 0.0 && (a - b).abs() < a * 1e-9, "{warning}: {a} vs {b}");
+                assert!(a > 0.0 && (a - b).abs() < a * 1e-9, "{warning:?}: {a} vs {b}");
             } else {
                 let spans = |s: &Session| s.model.state().threads.iter().map(|t| (t.start, t.end)).collect::<Vec<_>>();
                 let (a, b) = (spans(&deep), spans(&fits));
-                assert_eq!(a.len(), 1, "{warning}: {a:?}");
-                assert!(a.iter().zip(&b).all(|(x, y)| (x.0 - y.0).abs() < 1e-9 && (x.1 - y.1).abs() < 1e-9), "{warning}: {a:?} vs {b:?}");
-                assert_eq!(a.len(), b.len(), "{warning}");
+                assert_eq!(a.len(), 1, "{warning:?}: {a:?}");
+                assert!(a.iter().zip(&b).all(|(x, y)| (x.0 - y.0).abs() < 1e-9 && (x.1 - y.1).abs() < 1e-9), "{warning:?}: {a:?} vs {b:?}");
+                assert_eq!(a.len(), b.len(), "{warning:?}");
             }
         }
     }
