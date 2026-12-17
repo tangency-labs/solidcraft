@@ -74,10 +74,7 @@ fn contact_depth_reads_the_solids_instead_of_their_meshes() {
     }
 }
 
-#[test]
-fn an_unenclosed_spline_shell_keeps_the_proved_box_overlap() {
-    use solidcraft_kernel::api::record::brep::{Surface, blend::BlendDefinition};
-
+fn post_and_spline_shell_on_a_plate() -> Session {
     let mut s = Session::default();
     part(&mut s, "Base", &[block([0.0, 0.0, 0.0], [100.0, 40.0, 10.0], "new")]);
     part(&mut s, "Post", &[block([10.0, 10.0, 5.0], [20.0, 20.0, 25.0], "new")]);
@@ -95,6 +92,14 @@ fn an_unenclosed_spline_shell_keeps_the_proved_box_overlap() {
             ("solid.shell", json!({"faces": [], "thickness": 1, "body": "Wall"})),
         ],
     );
+    s
+}
+
+#[test]
+fn an_unenclosed_spline_shell_keeps_the_proved_box_overlap() {
+    use solidcraft_kernel::api::record::brep::{Surface, blend::BlendDefinition};
+
+    let s = post_and_spline_shell_on_a_plate();
     let base = occurrence(&s, "Base");
     let post = occurrence(&s, "Post");
     let shell = occurrence(&s, "Shell");
@@ -118,6 +123,29 @@ fn an_unenclosed_spline_shell_keeps_the_proved_box_overlap() {
     // The bottom of the post lies halfway through the 10 mm plate. A point at
     // its centre attains 5 mm of clearance, the most any point in the plate can reach.
     assert!((depth - 5.0).abs() < 0.001, "{depth}");
+}
+
+#[test]
+fn a_truncated_study_does_not_count_an_undecided_sample_as_checked() {
+    use super::super::analysis::{checked_pairs, interference_within};
+
+    let mut s = post_and_spline_shell_on_a_plate();
+    let at = json!({"occurrence": 0, "point": [0, 0, 0], "z": [1, 0, 0]});
+    run(&mut s, "joint.as_built", json!({"type": "slider", "a": 0, "b": "Shell", "at": at, "name": "Rail"}));
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 2, "keys": [{"joint": "Rail", "points": [[0, 0], [2, 1]]}]}));
+    let p = json!({"study": "Push", "occurrences": ["Post", "Shell"], "against": ["Base"]});
+    let geometry = checked_pairs(&s, &p, "motion.interference").unwrap();
+    let mut work = geometry.placement_work();
+    let (hits, complete) = geometry.hits(&s, &mut work, usize::MAX, true).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert!(!complete);
+
+    // Exactly enough work for the first sample, so the next one is never checked.
+    let result = interference_within(&mut s, &p, work, None).unwrap();
+    assert_eq!(result["truncated"], true, "{result}");
+    assert_eq!(result["samples"], 0, "{result}");
+    assert_eq!(result["collisions"].as_array().unwrap().len(), 1, "{result}");
+    assert!(result["checked_to"].is_null(), "{result}");
 }
 
 #[test]
