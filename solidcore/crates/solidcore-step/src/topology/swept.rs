@@ -963,7 +963,10 @@ fn map_surface_in(s: &Surface, ext: &Extent, tol: f64, depth: usize, reversed: &
             if let Some(plane) = flat_cone(position, *radius, *semi_angle, ext, tol, reversed) {
                 return Ok(plane);
             }
-            if !(*radius >= 0.0) || !(semi_angle.abs() > 1e-12 && semi_angle.abs() < FRAC_PI_2) {
+            if let Some(cyl) = round_cone(position, *radius, *semi_angle, ext, tol, reversed) {
+                return Ok(cyl);
+            }
+            if !(*radius >= 0.0) || !(semi_angle.abs() < FRAC_PI_2) {
                 return Err(unsupported(format!("a cone of radius {radius} and semi-angle {semi_angle}")));
             }
             BSurface::Cone { frame: frame(position), radius_at_origin: *radius, half_angle: *semi_angle }
@@ -1037,6 +1040,43 @@ fn flat_cone(position: &Placement, radius: f64, semi_angle: f64, ext: &Extent, t
     // The parameter radius at the widest boundary point (it keeps one sign off the apex).
     *reversed ^= (radius + h * det::tan(semi_angle)) * det::tan(semi_angle) > 0.0;
     Some(BSurface::Plane { origin: position.origin, u_axis: position.ref_direction, v_axis: position.y() })
+}
+
+/// A cone written as the cylinder it is within the file's tolerance (a semi-angle a rounding
+/// error from zero, as a writer that rounds an axis-aligned face does) as that cylinder: the
+/// cylinder of the same frame and radius. The cone's radius at height `v` over the origin is
+/// `radius + v tan a`, so its radial deviation from that cylinder is `|v tan a|`. Over a band —
+/// a face of two or more loops, its region lying between the boundary heights — that deviation
+/// is largest at the boundary heights. A face of one loop is a cap running to the apex, where
+/// the deviation is `radius` however small the angle, so a cap is kept as the cone it is (its
+/// pole seam needs the apex, which a cylinder has none of). `None` unless the deviation is
+/// within `tol`. STEP's normal there is `radius + v tan a` along the radial, the cylinder's
+/// along the same radial, so the record's is opposite STEP's where `radius + v tan a < 0`.
+fn round_cone(position: &Placement, radius: f64, semi_angle: f64, ext: &Extent, tol: f64, reversed: &mut bool) -> Option<BSurface> {
+    // One loop bounds a cap whose region reaches the apex, where the deviation is the radius;
+    // only a band of two or more loops stays within its boundary heights. (#33823)
+    if ext.walks.len() == 1 {
+        return None;
+    }
+    let (o, k) = (v3(position.origin), v3(position.axis).normalized()?);
+    let tan = det::tan(semi_angle);
+    let mut deviation: f64 = 0.0;
+    let mut widest: Option<(f64, f64)> = None;
+    for p in &ext.points {
+        let d = *p - o;
+        let h = d.dot(k);
+        deviation = deviation.max((h * tan).abs());
+        let r = (d - k * h).len();
+        if widest.is_none_or(|(w, _)| r > w) {
+            widest = Some((r, h));
+        }
+    }
+    let (_, h) = widest?;
+    if !(deviation <= tol) {
+        return None;
+    }
+    *reversed ^= (radius + h * tan) < 0.0;
+    Some(BSurface::Cylinder { frame: frame(position), radius })
 }
 
 /// The STEP parameters of `ps` and `pe` on a hyperbola or parabola.

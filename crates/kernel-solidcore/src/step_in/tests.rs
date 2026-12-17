@@ -8882,6 +8882,44 @@ fn a_shoulder_cone_flatter_than_smlib_names_a_cone_imports_closed() {
     assert_closed_solid(&shaft_with_flat_cone_shoulder(5e-5), 5, volume);
 }
 
+/// A shoulder whose cone's semi-angle is a rounding error from zero — the 3.49E-14 rad a
+/// leadscrew file writes, and the 6.9e-13 of SolidCraft's own export (#33823) — is read as the
+/// cylinder it is within the file's tolerance, and the shaft closes with its volume of
+/// revolution.
+#[test]
+fn a_shaft_shoulder_cone_rounding_error_from_a_cylinder_imports_closed() {
+    let r = 6.0_f64;
+    let volume = std::f64::consts::PI * r * r * 20.0;
+    let shaft = |semi_angle: f64| {
+        // The top ring exactly on the cone as written: r plus 10 mm of tan(semi-angle).
+        let r_top = r + 10.0 * semi_angle.det_tan();
+        let mut w = Entities::default();
+        let ring = |w: &mut Entities, r: f64, z: f64| {
+            let v = w.vertex([r, 0.0, z]);
+            let a = w.axis([0.0, 0.0, z], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+            let c = w.add(format!("CIRCLE('',#{a},{r:?})"));
+            w.add(format!("EDGE_CURVE('',#{v},#{v},#{c},.T.)"))
+        };
+        let (c0, c1, c2) = (ring(&mut w, r, 0.0), ring(&mut w, r, 10.0), ring(&mut w, r_top, 20.0));
+        let place = |w: &mut Entities, z: f64| w.axis([0.0, 0.0, z], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let down = w.axis([0.0; 3], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
+        let bottom_plane = w.add(format!("PLANE('',#{down})"));
+        let (a0, a1, a2) = (place(&mut w, 0.0), place(&mut w, 10.0), place(&mut w, 20.0));
+        let cyl_out = w.add(format!("CYLINDRICAL_SURFACE('',#{a0},{r:?})"));
+        let cone = w.add(format!("CONICAL_SURFACE('',#{a1},{r:?},{semi_angle:?})"));
+        let top_plane = w.add(format!("PLANE('',#{a2})"));
+        let faces = [
+            step_face_with_bounds(&mut w, &[&[(c0, false)]], bottom_plane, true),
+            step_face_with_bounds(&mut w, &[&[(c0, true)], &[(c1, false)]], cyl_out, true),
+            step_face_with_bounds(&mut w, &[&[(c1, true)], &[(c2, false)]], cone, true),
+            step_face_with_bounds(&mut w, &[&[(c2, true)]], top_plane, true),
+        ];
+        with_file_tolerance(w.solid(&faces))
+    };
+    assert_closed_solid(&shaft(3.49e-14), 4, volume);
+    assert_closed_solid(&shaft(6.9e-13), 4, volume);
+}
+
 type P3 = [f64; 3];
 
 fn cross3(a: P3, b: P3) -> P3 {

@@ -4966,6 +4966,35 @@ fn swept_and_offset_surfaces_are_the_files_own() {
     }
 }
 
+/// #33823: a cone whose semi-angle is a rounding error from zero is read as the cylinder it is
+/// within the file's tolerance — the same frame and radius, with STEP's normal — while a cone
+/// whose taper over the face exceeds the tolerance is kept as the cone it is written as.
+#[test]
+fn a_cone_rounding_error_from_a_cylinder_reads_as_the_cylinder_it_is() {
+    // 3.49e-14 rad (the issue's face): over the 5 mm of height the radial taper is 1.7e-13 mm.
+    let round = same_surface("#10=CONICAL_SURFACE('',#4,5.,3.49e-14);", (0.0, TAU), (0.0, 5.0));
+    assert!(matches!(round, BSurface::Cylinder { radius: 5.0, .. }), "{round:?}");
+    // A negative semi-angle tapers the same way; the cylinder is the same one.
+    let neg = same_surface("#10=CONICAL_SURFACE('',#4,5.,-3.49e-14);", (0.0, TAU), (0.0, 5.0));
+    assert!(matches!(neg, BSurface::Cylinder { radius: 5.0, .. }), "{neg:?}");
+    // A taper of 0.3 rad over 1 mm is 0.31 mm — far over any tolerance: kept as the cone.
+    let kept = same_surface("#10=CONICAL_SURFACE('',#4,5.,0.3);", (0.0, TAU), (0.0, 1.0));
+    assert!(matches!(kept, BSurface::Cone { .. }), "{kept:?}");
+    // The tolerance boundary itself: a taper of half the file's tolerance over the face's
+    // 10 mm reads as the cylinder, twice it is kept as the cone.
+    let ext = swept::Extent { points: vec![Vec3::new(5.0, 0.0, 0.0), Vec3::new(5.0, 0.0, 10.0)], seam: Vec::new(), walks: Vec::new() };
+    for (angle, want_cylinder) in [(0.5e-4, true), (2e-4, false)] {
+        let data = format!("#10=CONICAL_SURFACE('',#4,5.,{angle:?});");
+        let exch = parse(&format!(
+            "#1=CARTESIAN_POINT('',(0.,0.,0.));#2=DIRECTION('',(0.,0.,1.));#3=DIRECTION('',(1.,0.,0.));#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);{data}\n"
+        ));
+        let s = crate::read::Reader::new(&exch, crate::read::Units::default()).surface(10).unwrap();
+        let (record, _) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE).unwrap();
+        let is_cylinder = matches!(record, BSurface::Cylinder { radius: 5.0, .. });
+        assert_eq!(is_cylinder, want_cylinder, "{data}: {record:?}");
+    }
+}
+
 /// An OFFSET_SURFACE of a B-spline (a lofted sheet thickened in MitCad, written by OpenCascade:
 /// #15527, whose two offset faces were left out and the part came in open) is read as the
 /// kernel's certified offset over the spline's own (u, v): at each of the file's parameters
