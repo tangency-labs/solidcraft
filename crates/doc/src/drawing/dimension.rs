@@ -708,7 +708,7 @@ fn check_outline(outline: &ModelOutline) -> Result<()> {
     check_face(&outline.face)?;
     for (what, [x, y, z]) in [("toward", outline.toward), ("axis", outline.axis)] {
         let size = x.abs().max(y.abs()).max(z.abs());
-        require(size.is_finite() && size >= MIN_TOWARD && size <= MAX_REAL, || {
+        require((MIN_TOWARD..=MAX_REAL).contains(&size), || {
             format!("an outline's `{what}` is a direction, three finite numbers, at least {MIN_TOWARD} and at most {MAX_REAL} in its largest part")
         })?;
     }
