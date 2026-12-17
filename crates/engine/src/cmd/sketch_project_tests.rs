@@ -2902,7 +2902,7 @@ fn a_projection_from_inside_the_body_saved_by_0_65_0_says_it_came_out_differentl
     run(&mut opened, "doc.open", json!({"path": path}));
     // The Rib's extent along Y.
     let rib_y = |s: &mut Session| {
-        let m = run(s, "inspect.measure", json!({"body": "Rib"}));
+        let m = run(s, "inspect.measure", json!({"bodies": ["Rib"]}));
         let b = &m["bodies"][0]["bbox"];
         [b["min"][1].as_f64().unwrap_or(f64::NAN), b["max"][1].as_f64().unwrap_or(f64::NAN)]
     };
