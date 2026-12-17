@@ -2102,6 +2102,43 @@ fn a_loft_sheet_to_a_turned_square_is_a_band() {
     assert_eq!(all, (0..8).collect::<Vec<_>>());
 }
 
+/// A loft at degree 1 between two 40 by 40 squares 20 apart, each with a circular hole of
+/// radius 5 on the axis, is the block less the straight bore: 32000 - 500 pi. A circle has no
+/// corner, so where each is drawn from (its reference direction) or which way round it runs
+/// must not twist the bore; a top circle drawn from +y gave 30952.80 (found by SCX's truth
+/// catalogue).
+#[test]
+fn a_loft_between_holed_squares_keeps_a_straight_bore_wherever_its_circles_start() {
+    rig_fixes();
+    let truth = 32000.0 - 500.0 * PI;
+    let side = |z: f64| {
+        polygon(&[
+            [-20.0, -20.0, z],
+            [20.0, -20.0, z],
+            [20.0, 20.0, z],
+            [-20.0, 20.0, z],
+        ])
+    };
+    for (axis, reference) in [
+        ([0.0, 0.0, -1.0], [1.0, 0.0, 0.0]),
+        ([0.0, 0.0, -1.0], [0.0, 1.0, 0.0]),
+        ([0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+        ([0.0, 0.0, -1.0], [-0.6, 0.8, 0.0]),
+    ] {
+        let mut bottom = side(0.0);
+        bottom.push(circle([0.0; 3], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], 5.0));
+        let mut top = side(20.0);
+        top.push(circle([0.0, 0.0, 20.0], axis, reference, 5.0));
+        let b = loft(&[bottom, top], 1, true).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        let v = b.volume(1e-9).unwrap();
+        assert!(
+            (v - truth).abs() <= 1e-6 * truth,
+            "top circle about {axis:?} from {reference:?}: {v} against {truth}"
+        );
+    }
+}
+
 /// An L chain, (-1, 0) to (0, 0) to (0, -1) on the plane through the origin with x = X and
 /// y = (0, `off`, 1) normalised, swept open along the straight spline through (0, 0, 0),
 /// (0, 0, 5) and (0, 0, 10). The first leg, square to the path, sweeps a band of area 10; the
