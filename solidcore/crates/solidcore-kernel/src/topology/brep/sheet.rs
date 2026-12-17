@@ -181,7 +181,6 @@ pub fn preserve_side_splits(
     grown_side: BoxSide,
 ) -> Result<Vec<(crate::topology::EdgeId, crate::topology::EdgeId)>> {
     use crate::query::edge::closest_point;
-    use crate::query::vertex_meet::points_meet;
     use crate::topology::brep::p3::with_kernel_callbacks;
     use crate::topology::brep::p9::make_vertex_split_edge;
     use crate::topology::face::p4 as fp4;
@@ -269,12 +268,7 @@ pub fn preserve_side_splits(
                     continue;
                 };
                 let tol = r.edge(x)?.tolerance.max(r.tolerance()).max(on);
-                let (sv, ev) = edge::start_end_vertices(r, x)?;
-                let mut off_ends = true;
-                for v in [sv, ev].into_iter().flatten() {
-                    off_ends &= points_meet(vertex::point(r, v)?, tol, p, 0.0).is_none();
-                }
-                if c.distance <= tol && off_ends && best.is_none_or(|(_, _, d)| c.distance < d) {
+                if c.distance <= tol && best.is_none_or(|(_, _, d)| c.distance < d) {
                     best = Some((x, c.parameter, c.distance));
                 }
             }
