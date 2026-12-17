@@ -5043,8 +5043,19 @@ impl PhysicalOverride {
             && self.mass > 0.0
             && self.mass <= Self::MAX_MASS
             && self.com.is_none_or(|c| c.iter().all(|x| x.is_finite()))
-            && self.inertia.is_none_or(|i| i.iter().all(|x| x.is_finite()) && i[..3].iter().all(|x| *x > 0.0))
+            && self.inertia.is_none_or(|i| i.iter().all(|x| x.is_finite()) && i[..3].iter().all(|x| *x > 0.0) && no_negative_moment(i))
     }
+}
+
+/// Whether the inertia tensor `[xx, yy, zz, xy, xz, yz]` gives no negative moment about any axis
+/// (positive semidefinite: no principal minor below 0, within rounding). Positive diagonal terms
+/// alone are not enough: `[1, 1, 1, 2, 0, 0]` gives -1 about the axis along (1, -1, 0).
+fn no_negative_moment([xx, yy, zz, xy, xz, yz]: [f64; 6]) -> bool {
+    let scale = xx.max(yy).max(zz);
+    let tol = 1e-9 * scale * scale;
+    let minors = [xx * yy - xy * xy, xx * zz - xz * xz, yy * zz - yz * yz];
+    let det = xx * (yy * zz - yz * yz) - xy * (xy * zz - yz * xz) + xz * (xy * yz - yy * xz);
+    minors.iter().all(|m| *m >= -tol) && det >= -tol * scale
 }
 
 /// Why a body's mass is not to be trusted in a total ([`Document::mass_gaps`]).

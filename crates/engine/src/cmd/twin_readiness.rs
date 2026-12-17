@@ -447,9 +447,14 @@ fn report(s: &Session, params: &TwinReadinessParams, limits: Limits) -> Result<T
     ids.dedup();
     let index: HashMap<u64, usize> = ids.iter().enumerate().map(|(i, id)| (*id, i)).collect();
     let mut dsu = Dsu((0..ids.len()).collect());
+    // The same groups through the joints that hold alone: a part the first puts with the ground
+    // and this one does not reaches it only through a relation, which leaves it free in some
+    // directions, whatever rigid joints tie it to other parts on the way.
+    let mut firm = Dsu((0..ids.len()).collect());
     for o in doc.occurrences.iter().filter(|o| o.grounded) {
         if let Some(&i) = index.get(&o.id) {
             dsu.join(0, i);
+            firm.join(0, i);
         }
     }
     let mut touching: HashMap<u64, Vec<&Joint>> = HashMap::new();
@@ -464,26 +469,38 @@ fn report(s: &Session, params: &TwinReadinessParams, limits: Limits) -> Result<T
         }
         if let (Some(&a), Some(&b)) = (index.get(&j.a.occurrence), index.get(&j.b.occurrence)) {
             dsu.join(a, b);
+            if holds(j) {
+                firm.join(a, b);
+            }
         }
     }
     // A nested occurrence no joint places goes where its parent puts it.
     for o in doc.occurrences.iter().filter(|o| o.parent != 0 && !touching.contains_key(&o.id)) {
         if let (Some(&child), Some(&parent)) = (index.get(&o.id), first_by_comp.get(&o.parent).and_then(|p| index.get(&p.id))) {
             dsu.join(child, parent);
+            firm.join(child, parent);
         }
     }
 
     let mut floating: BTreeMap<usize, Vec<&Occurrence>> = BTreeMap::new();
+    // Each occurrence's group through the joints that hold alone (0: the ground's).
+    let firm_root: Vec<usize> = (0..ids.len()).map(|k| firm.find(k)).collect();
     // Groups rooted at an occurrence already reported as held by nothing are not reported twice.
     let mut reported: HashSet<usize> = HashSet::new();
     for o in scoped.iter().copied().filter(|o| !o.grounded) {
         let Some(&i) = index.get(&o.id) else { continue };
         let held = touching.get(&o.id);
         if dsu.find(i) == 0 {
-            if let Some(joints) = held
-                && !joints.iter().any(|j| holds(j))
-            {
-                let names: Vec<String> = joints.iter().map(|j| j.name.clone()).collect();
+            let group = firm_root.get(i).copied().unwrap_or(0);
+            if group != 0 {
+                // The relations that tie its group to the rest: its own, or those of a part it is
+                // rigidly joined to.
+                let names: Vec<String> = live
+                    .iter()
+                    .filter(|j| !holds(j))
+                    .filter(|j| [j.a.occurrence, j.b.occurrence].iter().any(|id| index.get(id).and_then(|&k| firm_root.get(k)) == Some(&group)))
+                    .map(|j| j.name.clone())
+                    .collect();
                 let mut f = ctx.found(
                     Category::Motion,
                     IssueKind::UnderconstrainedOccurrence,

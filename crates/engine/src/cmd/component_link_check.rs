@@ -35,19 +35,35 @@ use crate::{Result, Session};
 const VOLUME_TOLERANCE: f64 = 1e-5;
 /// Centres of mass closer than this (mm) are the same.
 const CENTER_TOLERANCE_MM: f64 = 1e-3;
+/// The most bodies of the file an ambiguous body names among those it fits (`child`); how many it
+/// fits is told whole.
+const MAX_NAMED_CANDIDATES: usize = 8;
 
-/// A body's volume (mm³) and centre of mass (mm), in the frame of the design file it comes from.
+/// A body's volume (mm³), centre of mass (mm), area (mm²) and box (mm), in the frame of the design
+/// file it comes from.
 #[derive(Clone, Copy, Debug)]
 struct Shape {
     volume: f64,
     center: [f64; 3],
+    area: f64,
+    bounds: [[f64; 3]; 2],
 }
 
 impl Shape {
-    /// Whether `other` is this solid: the same volume and centre of mass, within measuring noise.
+    /// Whether `other` may be this solid: the same volume and centre of mass, within measuring
+    /// noise. What pairs bodies; whether a pair's geometry changed is [`Shape::unchanged`].
     fn same(&self, other: &Shape) -> bool {
         (self.volume - other.volume).abs() <= VOLUME_TOLERANCE * (1.0 + self.volume.abs().max(other.volume.abs()))
             && self.center.iter().zip(&other.center).all(|(a, b)| (a - b).abs() <= CENTER_TOLERANCE_MM)
+    }
+
+    /// Whether `other` is this solid as the kernel measures it: [`Shape::same`], and the same area
+    /// and box, so a solid whose dimensions changed but kept its volume and centre (a 10 mm cube
+    /// made a 20 × 10 × 5 block about the same centre) is not taken as unchanged.
+    fn unchanged(&self, other: &Shape) -> bool {
+        self.same(other)
+            && (self.area - other.area).abs() <= VOLUME_TOLERANCE * (1.0 + self.area.abs().max(other.area.abs()))
+            && self.bounds.iter().flatten().zip(other.bounds.iter().flatten()).all(|(a, b)| (a - b).abs() <= CENTER_TOLERANCE_MM)
     }
 }
 
@@ -74,7 +90,12 @@ fn import_shapes(import: &solidcraft_kernel::StepImport) -> Vec<Option<Shape>> {
         .bodies
         .iter()
         .map(|b| {
-            solidcraft_kernel::measure_mass(&b.body).ok().map(|m| Shape { volume: m.volume, center: [m.centroid.x, m.centroid.y, m.centroid.z] })
+            solidcraft_kernel::measure_mass(&b.body).ok().map(|m| Shape {
+                volume: m.volume,
+                center: [m.centroid.x, m.centroid.y, m.centroid.z],
+                area: m.area,
+                bounds: [[m.bbox.min.x, m.bbox.min.y, m.bbox.min.z], [m.bbox.max.x, m.bbox.max.y, m.bbox.max.z]],
+            })
         })
         .collect()
 }
@@ -96,6 +117,13 @@ fn held_bodies(step: &str, records: Option<&solidcraft_kernel::ImportRecords>, n
 /// The bodies of an import already read, `names` giving each its name.
 fn held_of_import(import: &solidcraft_kernel::StepImport, names: Vec<String>) -> Vec<Held> {
     with_shapes(names, Some(import_shapes(import)))
+}
+
+/// The places of the bodies whose volume and centre of mass another body of `shapes` has too:
+/// nothing but their place tells them apart.
+fn lookalikes(shapes: &[Option<Shape>]) -> HashSet<usize> {
+    let fits = |i: usize, a: &Shape| shapes.iter().enumerate().any(|(k, b)| k != i && b.as_ref().is_some_and(|b| a.same(b)));
+    shapes.iter().enumerate().filter(|(i, a)| a.as_ref().is_some_and(|a| fits(*i, a))).map(|(i, _)| i).collect()
 }
 
 /// How two bodies were told to be one.
@@ -121,8 +149,11 @@ struct Pairing {
     /// `(held, file, how)`, in the file's order: one body of each, never twice.
     pairs: Vec<(usize, usize, Via)>,
     /// Bodies of `held` whose geometry fits several bodies of the file, or one that fits another
-    /// body of `held` as well: not told, and left unpaired.
-    ambiguous: Vec<(usize, Vec<usize>)>,
+    /// body of `held` as well: not told, and left unpaired. With each, how many bodies of the file
+    /// it fits and the first [`MAX_NAMED_CANDIDATES`] of them.
+    ambiguous: Vec<(usize, usize, Vec<usize>)>,
+    /// Bodies of the file an ambiguous body of `held` fits.
+    ambiguous_file: HashSet<usize>,
     /// Bodies of `held` nothing in the file is.
     unmatched_held: Vec<usize>,
     /// Bodies of the file nothing in `held` is.
@@ -166,7 +197,8 @@ fn pair_bodies(held: &[Held], file: &[Held]) -> Pairing {
         (Some(a), Some(b)) => a.same(b),
         _ => false,
     };
-    let mut ambiguous: Vec<(usize, Vec<usize>)> = Vec::new();
+    let mut ambiguous: Vec<(usize, usize, Vec<usize>)> = Vec::new();
+    let mut ambiguous_file: HashSet<usize> = HashSet::new();
     for &i in &free_held {
         let candidates: Vec<usize> = free_file.iter().copied().filter(|&j| fits(i, j)).collect();
         if candidates.len() == 1 && free_held.iter().filter(|&&k| fits(k, candidates[0])).count() == 1 {
@@ -174,17 +206,25 @@ fn pair_bodies(held: &[Held], file: &[Held]) -> Pairing {
                 *slot = Some((candidates[0], Via::Geometry));
             }
         } else if !candidates.is_empty() {
-            ambiguous.push((i, candidates));
+            // All of them are left unpaired; only a few are kept to name, so many alike bodies on
+            // each side do not keep (and report) every body of one side for each of the other.
+            ambiguous_file.extend(candidates.iter().copied());
+            ambiguous.push((i, candidates.len(), candidates.into_iter().take(MAX_NAMED_CANDIDATES).collect()));
         }
     }
     let mut pairs: Vec<(usize, usize, Via)> = found.iter().enumerate().filter_map(|(i, m)| m.map(|(j, via)| (i, j, via))).collect();
     pairs.sort_by_key(|(_, j, _)| *j);
     let matched_file: HashSet<usize> = pairs.iter().map(|(_, j, _)| *j).collect();
-    let ambiguous_held: HashSet<usize> = ambiguous.iter().map(|(i, _)| *i).collect();
-    let ambiguous_file: HashSet<usize> = ambiguous.iter().flat_map(|(_, candidates)| candidates.iter().copied()).collect();
+    let ambiguous_held: HashSet<usize> = ambiguous.iter().map(|(i, _, _)| *i).collect();
     let unmatched_held = (0..held.len()).filter(|i| found.get(*i).is_some_and(Option::is_none) && !ambiguous_held.contains(i)).collect();
     let unmatched_file = (0..file.len()).filter(|j| !matched_file.contains(j) && !ambiguous_file.contains(j)).collect();
-    Pairing { pairs, ambiguous, unmatched_held, unmatched_file }
+    Pairing { pairs, ambiguous, ambiguous_file, unmatched_held, unmatched_file }
+}
+
+/// `names`, the first of `count` names, as one text: `A, B and 3 more`.
+fn some_of(names: Vec<String>, count: usize) -> String {
+    let more = count.saturating_sub(names.len());
+    if more > 0 { format!("{} and {more} more", names.join(", ")) } else { names.join(", ") }
 }
 
 /// Whether a body of this design that has the material `parent` takes what its design file
@@ -310,6 +350,7 @@ fn compare(
     let center = |shape: Option<&Shape>| shape.map(|x| x.center);
     let pairing = pair_bodies(&held, &file_bodies);
     let (mut names, mut materials, mut geometry, mut bodies) = (false, false, false, false);
+    let mut unmeasured: Vec<String> = Vec::new();
     for &(i, j, via) in &pairing.pairs {
         let (Some(mine), Some(theirs)) = (held.get(i), file_bodies.get(j)) else { continue };
         let body = assembly(i);
@@ -324,11 +365,14 @@ fn compare(
             differs.push("material".into());
             materials = true;
         }
-        if let (Some(a), Some(b)) = (&mine.shape, &theirs.shape)
-            && !a.same(b)
-        {
-            differs.push("geometry".into());
-            geometry = true;
+        match (&mine.shape, &theirs.shape) {
+            (Some(a), Some(b)) if !a.unchanged(b) => {
+                differs.push("geometry".into());
+                geometry = true;
+            }
+            (Some(_), Some(_)) => {}
+            // Not measured on one side: not compared, which is not the same as unchanged.
+            _ => unmeasured.push(body.clone()),
         }
         if !differs.is_empty() {
             check.bodies.push(BodyDrift {
@@ -344,6 +388,11 @@ fn compare(
                 child_center_mm: center(theirs.shape.as_ref()),
             });
         }
+    }
+    if !unmeasured.is_empty() {
+        let count = unmeasured.len();
+        unmeasured.truncate(MAX_NAMED_CANDIDATES);
+        check.warnings.push(format!("the geometry of {} could not be measured on both sides, so it was not compared", some_of(unmeasured, count)));
     }
     for &i in &pairing.unmatched_held {
         let Some(mine) = held.get(i) else { continue };
@@ -362,14 +411,14 @@ fn compare(
         });
         bodies = true;
     }
-    for (i, candidates) in &pairing.ambiguous {
+    for (i, count, named) in &pairing.ambiguous {
         let Some(mine) = held.get(*i) else { continue };
         let body = assembly(*i);
-        let fitting: Vec<String> = candidates.iter().filter_map(|j| file_bodies.get(*j)).map(|b| b.name.clone()).collect();
+        let fitting: Vec<String> = named.iter().filter_map(|j| file_bodies.get(*j)).map(|b| b.name.clone()).collect();
         check.bodies.push(BodyDrift {
             material: Some(s.doc.body_material(&body)),
             body: Some(body),
-            child: Some(fitting.join(", ")),
+            child: Some(some_of(fitting, *count)),
             matched_by: None,
             differs: vec!["ambiguous".into()],
             child_material: None,
@@ -497,9 +546,9 @@ pub(super) fn identity_places(
             });
         }
     }
-    for (i, candidates) in &pairing.ambiguous {
+    for (i, _, named) in &pairing.ambiguous {
         let mut bodies: Vec<String> = old_held.get(*i).map(|b| b.name.clone()).into_iter().collect();
-        bodies.extend(candidates.iter().filter_map(|j| new_held.get(*j)).map(|b| b.name.clone()));
+        bodies.extend(named.iter().filter_map(|j| new_held.get(*j)).map(|b| b.name.clone()));
         state.events.push(Event::Refused {
             component: comp,
             name: cname.to_string(),
@@ -524,8 +573,7 @@ pub(super) fn identity_places(
                 .into(),
         });
     }
-    let ambiguous_file = pairing.ambiguous.iter().flat_map(|(_, candidates)| candidates.iter().copied());
-    for j in pairing.unmatched_file.iter().copied().chain(ambiguous_file) {
+    for j in pairing.unmatched_file.iter().copied().chain(pairing.ambiguous_file.iter().copied()) {
         state.unsettled.insert((comp, j));
     }
     Some(places)
@@ -589,7 +637,8 @@ fn alive_bodies(s: &Session, feature: u64) -> HashSet<String> {
 /// The bodies of a linked design take the names their design gives them, through the rename
 /// `body.rename` does, so the materials, looks and later features that name a body follow it. A
 /// body that cannot take its name (another body has it) keeps its name and is refused, and so does
-/// one the update could not tell from the others (`unsettled`, by place in the design).
+/// one the update could not tell from the others (`unsettled`, by place in the design), or that
+/// the design holds a lookalike of ([`lookalikes`]).
 fn rename_bodies(
     s: &mut Session,
     comp: u64,
@@ -600,24 +649,10 @@ fn rename_bodies(
     refused: &mut Vec<RealignRefusal>,
 ) {
     let file = resolve(s.path.as_deref(), &link.path).display().to_string();
-    let sources = match s.doc.feature(link.feature).map(|f| &f.kind) {
-        Some(FeatureKind::Import { step, records, .. }) => {
-            old_source_body_names(step, records.as_deref(), &file, solidcraft_io::StepNames::default(), false)
-        }
-        _ => None,
-    };
-    let Some(sources) = sources else { return };
+    let Some(FeatureKind::Import { step, records, .. }) = s.doc.feature(link.feature).map(|f| &f.kind) else { return };
+    let Some(sources) = old_source_body_names(step, records.as_deref(), &file, solidcraft_io::StepNames::default(), false) else { return };
     let (assembly, _) = feature_body_context(s, link.feature);
     let alive = alive_bodies(s, link.feature);
-    let mut blocked: Vec<(String, String, String)> = Vec::new();
-    for (slot, source) in sources.iter().enumerate() {
-        let to = source.trim();
-        let Some(from) = assembly.get(slot).filter(|n| !n.is_empty() && alive.contains(n.as_str())).cloned() else { continue };
-        if to.is_empty() || from == to || unsettled.contains(&slot) {
-            continue;
-        }
-        blocked.push((from, to.to_string(), String::new()));
-    }
     let renamed = |from: &str, to: &str| RealignChange {
         component: comp,
         name: name.to_string(),
@@ -633,6 +668,24 @@ fn rename_bodies(
         reason: format!("{from} keeps its name instead of {to}: {why}"),
         bodies: vec![from, to],
     };
+    // Measured only when some body is to take another name.
+    let mut alike: Option<HashSet<usize>> = None;
+    let mut blocked: Vec<(String, String, String)> = Vec::new();
+    for (slot, source) in sources.iter().enumerate() {
+        let to = source.trim();
+        let Some(from) = assembly.get(slot).filter(|n| !n.is_empty() && alive.contains(n.as_str())).cloned() else { continue };
+        if to.is_empty() || from == to || unsettled.contains(&slot) {
+            continue;
+        }
+        // Only its place tells such a body from its lookalike, and an update that could not tell
+        // them apart left it at the place it had: the place is no evidence of which it is, on that
+        // update or a later one that finds the file unchanged.
+        if alike.get_or_insert_with(|| lookalikes(&payload_shapes(step, records.as_deref()).unwrap_or_default())).contains(&slot) {
+            refused.push(refusal(from, to.to_string(), "the design holds a body of the same volume and centre of mass, and nothing tells which of them it is"));
+            continue;
+        }
+        blocked.push((from, to.to_string(), String::new()));
+    }
     // A name another body has now may be free once that body is renamed (a chain): go on while
     // some rename goes through.
     loop {
@@ -747,9 +800,11 @@ fn realign_materials(
     let mut baseline_changed = false;
     for (slot, source) in properties.iter().enumerate() {
         let Some(body) = assembly.get(slot).filter(|n| !n.is_empty() && alive.contains(n.as_str())).cloned() else { continue };
-        let previous = inherited.get(slot).map(|held| held.material.clone()).filter(|m| !m.is_empty());
         let known = s.doc.user_materials.len();
-        let wanted = match inherit_material(s.doc_mut(), source, previous.as_deref(), &candidates) {
+        // The design's own material, or a linked copy of that name: not the material the body
+        // took before, which an update reuses when only the name changed (`Alloy A` renamed
+        // `Alloy B`), since realigning is to take the name the design gives.
+        let wanted = match inherit_material(s.doc_mut(), source, None, &candidates) {
             Ok(material) => material,
             Err(e) => {
                 refused.push(RealignRefusal { component: comp, name: name.to_string(), bodies: vec![body], reason: e.to_string() });

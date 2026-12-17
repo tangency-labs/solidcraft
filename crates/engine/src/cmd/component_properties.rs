@@ -484,7 +484,7 @@ pub(super) fn physical_override(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(bad(
                     cmd,
                     format!(
-                        "`mass` must be above 0 and at most {}, and `com` and `inertia` usable numbers, with the inertia's first three above 0",
+                        "`mass` must be above 0 and at most {}, and `com` and `inertia` usable numbers, with the inertia's first three above 0 and no negative moment about any axis",
                         PhysicalOverride::MAX_MASS
                     ),
                 ));
@@ -527,7 +527,15 @@ pub(super) fn physical_override(s: &mut Session, p: &Value) -> Result<Value> {
                 continue;
             }
             let scale = s.doc.model_body_offset(body).map_or(1.0, solidcraft_doc::mat_volume_scale);
-            if let Some(v) = body.volume().map(|v| v * scale).filter(|v| v.is_finite() && *v > 0.0) {
+            let mut model_volume = body.volume();
+            // A sheet's perforation holes are not in the model's volume: they come off it, as the
+            // properties take them off (#732), so the density fits the mass the reports weigh.
+            if let Some(sheet) = state.surface_sheets.iter().find(|sheet| sheet.body == body.definition_name() && !sheet.perforations.is_empty()) {
+                let mut measured = body.measure()?;
+                sheet.correct_perforation_properties(&mut measured, &solidcraft_doc::IDENTITY)?;
+                model_volume = Some(measured.volume);
+            }
+            if let Some(v) = model_volume.map(|v| v * scale).filter(|v| v.is_finite() && *v > 0.0) {
                 volume += v;
                 bodies.push(body.name.to_string());
             }
@@ -865,31 +873,31 @@ fn measure_together(
     let mut mass_gaps: Vec<IncompleteMassBody> = Vec::new();
     if apply_overrides {
         let records: HashMap<u64, &Component> = doc.components.iter().map(|c| (c.id, c)).collect();
+        // Each placement's parts, sorted out in one pass: an override reads and replaces its own
+        // placement's alone, however many placements there are.
+        let mut by_placement: Vec<Vec<(f64, Vec3, Option<Tensor3>)>> = vec![Vec::new(); active_placements.len()];
+        for (part, at) in parts.drain(..).zip(&part_placement) {
+            if let Some(bucket) = by_placement.get_mut(*at) {
+                bucket.push(part);
+            }
+        }
+        let omitted: HashSet<usize> = omitted_placement.iter().copied().collect();
+        // Placements whose bodies of unknown inertia a replacing mass with a saved inertia stands for.
+        let mut stood_for: HashSet<usize> = HashSet::new();
         let mut changed = false;
-        for (at, (component, transform)) in active_placements.iter().enumerate() {
+        for (at, ((component, transform), bucket)) in active_placements.iter().zip(&mut by_placement).enumerate() {
             let Some((values, mode)) = records.get(component).copied().and_then(|c| doc.mass_values_of(c)) else { continue };
-            let own: Vec<MassBody> = parts
-                .iter()
-                .zip(&part_placement)
-                .filter(|(_, placement)| **placement == at)
-                .map(|((mass, center, spread), _)| MassBody { mass: *mass, center: *center, inertia: *spread })
-                .collect();
+            let own: Vec<MassBody> = bucket.iter().map(|(mass, center, spread)| MassBody { mass: *mass, center: *center, inertia: *spread }).collect();
             // Grams and g·mm², as every figure of this reply.
             let new = overridden(&values, mode, MassBody::combine(&own), transform, 1000.0)
                 .ok_or_else(|| bad(cmd, "mass override exceeds supported numeric range"))?;
-            let mut mine = part_placement.iter().map(|placement| *placement != at);
-            parts.retain(|_| mine.next().unwrap_or(true));
-            part_placement.retain(|placement| *placement != at);
-            parts.push((new.mass, new.center, new.inertia));
-            part_placement.push(at);
+            *bucket = vec![(new.mass, new.center, new.inertia)];
             changed = true;
             // Its bodies whose inertia is unknown: a replacing mass with a saved inertia stands for
             // them (as in `assembly.mass_properties`); otherwise the total's inertia stays unknown.
-            if omitted_placement.contains(&at) {
+            if omitted.contains(&at) {
                 if mode == OverrideMode::Replace && values.inertia.is_some() {
-                    let mut mine = omitted_placement.iter().map(|placement| *placement != at);
-                    inertia_omitted.retain(|_| mine.next().unwrap_or(true));
-                    omitted_placement.retain(|placement| *placement != at);
+                    stood_for.insert(at);
                 } else {
                     partial_unknown = true;
                 }
@@ -899,6 +907,12 @@ fn measure_together(
             if mode == OverrideMode::Replace && new.inertia.is_none() {
                 partial_unknown = true;
             }
+        }
+        // Back in placement order.
+        parts = by_placement.into_iter().flatten().collect();
+        if !stood_for.is_empty() {
+            let mut kept = omitted_placement.iter().map(|at| !stood_for.contains(at));
+            inertia_omitted.retain(|_| kept.next().unwrap_or(true));
         }
         if changed {
             mass = parts.iter().map(|part| part.0).sum();
