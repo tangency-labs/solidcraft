@@ -2122,12 +2122,12 @@ mod tests {
 #[cfg(test)]
 mod update_max_version_tests {
     #[test]
-    fn update_max_version_windows_support_starts_at_0_66() {
+    fn update_max_version_windows_support_starts_at_0_67() {
         let admx = include_str!("../../../packaging/windows/policies/solidcraft.admx");
         let policy = admx.split("<policy name=\"UpdateMaxVersion\"").nth(1).unwrap().split("</policy>").next().unwrap();
-        assert!(policy.contains("SUPPORTED_SolidCraft_0_66"));
+        assert!(policy.contains("SUPPORTED_SolidCraft_0_67"));
         let adml = include_str!("../../../packaging/windows/policies/en-US/solidcraft.adml");
-        assert!(adml.contains("id=\"SUPPORTED_SolidCraft_0_66\">SolidCraft 0.66 or later"));
+        assert!(adml.contains("id=\"SUPPORTED_SolidCraft_0_67\">SolidCraft 0.67 or later"));
     }
 
     #[test]
