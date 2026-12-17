@@ -1011,3 +1011,73 @@ fn registration_one_resolved_pick_claims_explicit_nested_inputs() {
     assert!(check(&["to.plane", "to.plane"]).is_err());
     assert!(check(&[]).is_err());
 }
+
+#[test]
+fn registration_checks_disabled_length_snapshots() {
+    use form::registration::{Input, Mode, Route};
+    use form::{Field, Numeric};
+    use manipulation::{Authority, Binding, Datum, Frame, ManipulationSet, Motion, Operation};
+
+    let check = |current: f64, upper: f64, angle: bool, enabled: bool| {
+        let mut depth = Binding::length(id("tool/depth"));
+        depth.min = Some(0.0);
+        depth.max = Some(100.0);
+        let mut result = if angle { Binding::angle(id("tool/result")) } else { Binding::length(id("tool/result")) };
+        result.authority = Authority::Result;
+        result.min = Some(0.0);
+        result.max = Some(upper);
+        let datum = Datum { reference: id("tool/base"), frame: Frame::World, origin_mm: [0.0; 3] };
+        let motion = Motion::Span { length: depth.field.clone(), direction: [0.0, 0.0, 1.0] };
+        let operation = Operation { id: id("tool/pull"), datum, motion };
+        let set = ManipulationSet::new(vec![depth, result], vec![operation]);
+        let kind = if angle { value(ValueType::Angle, ValueData::Angle(current)) } else { value(ValueType::Length, ValueData::Length(current)) };
+        let mut output = node("tool/result", kind);
+        if let NodeKind::Value(field) = &mut output.kind {
+            field.availability = Availability::Disabled(label());
+        }
+        let children = vec![node("tool/depth", value(ValueType::Length, ValueData::Length(12.0))), output];
+        let fallback = node("tool/fields", NodeKind::Group { purpose: GroupPurpose::Section, label: Some(label()), children });
+        let canvas = node("tool/handles", set.canvas(fallback).unwrap());
+        let mut draft = 12.0;
+        let mut borrowed = 5.0;
+        let fields = [
+            Field::numeric("depth", Numeric::BoundedLength("Depth", &mut draft, "mm", 2, 0.0..=100.0, 1.0)),
+            Field::numeric("result", Numeric::BoundedLength("Result", &mut borrowed, "mm", 2, 0.0..=100.0, 1.0)).enabled(enabled),
+        ];
+        let inputs = [
+            Input { parameter: Some("depth"), route: Route::Driver(id("tool/depth")) },
+            Input { parameter: None, route: Route::Derived(id("tool/result")) },
+        ];
+        Mode::bind(id("split"), &id("tool"), &fields, &inputs, Some(&canvas))
+    };
+    check(5.0, 100.0, false, false).unwrap();
+    for (current, upper, angle) in [(99.0, 100.0, false), (5.0, 90.0, false), (5.0, 100.0, true)] {
+        assert!(check(current, upper, angle, false).unwrap_err().contains("borrowed value or limits"));
+    }
+    assert!(check(5.0, 100.0, false, true).unwrap_err().contains("writable draft"));
+}
+
+#[test]
+fn registration_intersects_finite_mode_constraints() {
+    use form::Field;
+    use form::registration::{Input, Mode, Registration, Route, audit};
+
+    let definition = || {
+        let mut selected = 0;
+        let fields = [Field::choice("mode", "Mode", &mut selected, &["Split", "Full"])];
+        let inputs = [Input { parameter: Some("mode"), route: Route::Panel(id("tool/mode")) }];
+        let mode = Mode::bind(id("split"), &id("tool"), &fields, &inputs, None)?;
+        Ok(Registration::Interactive { command: "test.span", boundary: id("tool"), modes: vec![mode], inventory: None })
+    };
+    let check = |schema: serde_json::Value| audit(["test.span"], "", &[definition], |_| Some(schema.clone()), |_| true);
+    check(json!({"properties":{"mode":{"allOf":[{"enum":["split","full"]},{"enum":["split"]}]}}})).unwrap();
+    check(json!({
+        "$defs":{"modes":{"anyOf":[{"const":"split"},{"const":"full"}]}},
+        "allOf":[{"properties":{"mode":{"$ref":"#/$defs/modes"}}},{"properties":{"mode":{"const":"split"}}}]
+    }))
+    .unwrap();
+    let remaining = json!({"properties":{"mode":{"allOf":[{"type":"string"},{"enum":["full","split"]}]}}});
+    assert!(check(remaining).unwrap_err().contains("unclassified mode full"));
+    let disjoint = json!({"properties":{"mode":{"allOf":[{"const":"split"},{"const":"full"}]}}});
+    assert!(check(disjoint).unwrap_err().contains("disjoint mode constraints"));
+}

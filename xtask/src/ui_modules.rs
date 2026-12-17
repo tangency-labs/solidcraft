@@ -216,6 +216,17 @@ fn check_owners(root: &Path, entries: &BTreeSet<&str>) -> Result<(), String> {
 
 const LEGACY_COMMANDS: &str = "xtask/viewport-legacy.txt";
 
+// Only the introducing change lacks a committed inventory at its base. Pin
+// that one sorted registry snapshot, independent of checkout line endings.
+fn check_seed(source: &str) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(source.replace("\r\n", "\n").as_bytes());
+    if format!("{hash:x}") != "00dfda6c21c2400ca6b1bb4c63670ec319ac22c81fb2d60b6849869e0c175189" {
+        return Err(format!("{LEGACY_COMMANDS}: base predates the list and the initial registry snapshot has changed"));
+    }
+    Ok(())
+}
+
 fn legacy_ids(source: &str) -> Result<BTreeSet<&str>, String> {
     let ids: BTreeSet<_> = source.lines().collect();
     if !ids.iter().copied().eq(source.lines()) || ids.iter().any(|id| id.is_empty() || id.trim() != *id) {
@@ -308,11 +319,18 @@ fn viewport_inventory(root: &Path, against: Option<&str>) -> Result<Vec<Value>, 
     }
     let source = fs::read_to_string(root.join(LEGACY_COMMANDS)).map_err(|e| format!("{LEGACY_COMMANDS}: {e}"))?;
     let ids = legacy_ids(&source)?;
-    let base = crate::kernel_coupling::find_base(root, false, against)?;
-    for rev in std::iter::once("HEAD").chain(base.as_ref().map(|b| b.rev.as_str())) {
-        if let Some(previous) = previous_inventory(root, rev, LEGACY_COMMANDS)? {
-            check_legacy_ids(&ids, &previous)?;
-        }
+    let base = crate::kernel_coupling::find_base(root, false, against)?
+        .ok_or_else(|| format!("{LEGACY_COMMANDS}: fetch the base or at least two commits to check for new exemptions"))?;
+    if let Some(previous) = previous_inventory(root, "HEAD", LEGACY_COMMANDS)? {
+        check_legacy_ids(&ids, &previous)?;
+    }
+    if let Some(previous) = previous_inventory(root, &base.rev, LEGACY_COMMANDS)? {
+        check_legacy_ids(&ids, &previous)?;
+    } else {
+        check_seed(&source)?;
+        println!("{LEGACY_COMMANDS}: initial registry snapshot, no list at {}", base.rev);
+    }
+    for rev in ["HEAD", base.rev.as_str()] {
         if let Some(previous) = previous_inventory(root, rev, VIEWPORT_INVENTORY)? {
             let old: Vec<Value> = serde_json::from_str(&previous).map_err(|e| format!("{rev}:{VIEWPORT_INVENTORY}: {e}"))?;
             check_handlers(&rows, &old)?;
@@ -368,6 +386,7 @@ mod tests {
         assert!(check_legacy_ids(&legacy_ids(before).unwrap(), after).is_err());
         assert!(legacy_ids("sketch.line\nsketch.line\n").is_err());
         assert!(legacy_ids("solid.extrude\nsketch.line\n").is_err());
+        assert!(check_seed(before).is_err());
     }
 
     #[test]

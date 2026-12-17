@@ -56,7 +56,7 @@ pub struct Mode {
 #[derive(PartialEq)]
 enum Slot {
     Expression { source: String, unit: Option<Unit>, enabled: bool },
-    BoundedLength { value: f64, min: f64, max: f64 },
+    BoundedLength { value: f64, min: f64, max: f64, enabled: bool },
     Pick,
     Ordinary,
     UnspecifiedQuantity,
@@ -96,7 +96,7 @@ fn slots(parent: &NodeId, enabled: bool, fields: &[Field<'_>], out: &mut BTreeMa
                 continue;
             }
             Element::Numeric(Numeric::BoundedLength(_, current, _, _, limits, _)) => {
-                Slot::BoundedLength { value: **current, min: *limits.start(), max: *limits.end() }
+                Slot::BoundedLength { value: **current, min: *limits.start(), max: *limits.end(), enabled }
             }
             Element::Expression { value, quantity: Some(quantity @ (Quantity::Length | Quantity::Angle)), .. } => Slot::Expression {
                 source: value.to_string(),
@@ -116,7 +116,6 @@ fn slots(parent: &NodeId, enabled: bool, fields: &[Field<'_>], out: &mut BTreeMa
             | Element::Content(_) => Slot::Ordinary,
             Element::Accessory(_) | Element::Control(_) => return Err(format!("{id}: declare the component bindings of this control")),
         };
-        let slot = if !enabled && matches!(slot, Slot::BoundedLength { .. }) { Slot::Derived } else { slot };
         if out.insert(id.clone(), slot).is_some() {
             return Err(format!("duplicate field {id}"));
         }
@@ -231,14 +230,18 @@ impl Visit {
                     if b != expr.binding || !matches!(canonical, Some(NodeKind::Value(v)) if v.value == expected) {
                         return Err(format!("{key}: {} disagrees with the evaluated expression or limits", b.field));
                     }
-                } else if let Some(Slot::BoundedLength { value, min, max }) = pending.get(&b.field)
-                    && (!matches!(canonical, Some(NodeKind::Value(v)) if v.value == crate::ValueData::Length(*value))
+                } else if let Some(Slot::BoundedLength { value, min, max, .. }) = pending.get(&b.field)
+                    && (b.unit != Unit::Millimetres
+                        || !matches!(canonical, Some(NodeKind::Value(v)) if v.value == crate::ValueData::Length(*value))
                         || b.min != Some(*min)
                         || b.max != Some(*max))
                 {
                     return Err(format!("{key}: {} disagrees with the borrowed value or limits", b.field));
                 }
-                if b.authority != Authority::Input && !expressions.contains_key(&b.field) && pending.get(&b.field) != Some(&Slot::Derived) {
+                if b.authority != Authority::Input
+                    && !expressions.contains_key(&b.field)
+                    && !matches!(pending.get(&b.field), Some(Slot::Derived | Slot::BoundedLength { enabled: false, .. }))
+                {
                     return Err(format!("{key}: writable draft for dependent field {}", b.field));
                 }
                 if b.authority == Authority::Input && !drivers.contains_key(&b.field) {
@@ -291,19 +294,20 @@ impl Visit {
             };
             let slot = pending.remove(field).ok_or_else(|| format!("{}: unknown or repeated field {field}", mode.key))?;
             match (&input.route, slot) {
-                (Route::Driver(_), Slot::BoundedLength { .. }) if drivers.remove(field) == Some(Unit::Millimetres) => {}
+                (Route::Driver(_), Slot::BoundedLength { enabled: true, .. }) if drivers.remove(field) == Some(Unit::Millimetres) => {}
                 (Route::Driver(_), Slot::Expression { enabled: true, .. })
                     if mode.expressions.get(field).is_some_and(|expr| drivers.remove(field) == Some(expr.binding.unit)) => {}
-                (Route::Derived(_), Slot::Expression { enabled: false, .. }) => {}
+                (Route::Derived(_), Slot::Expression { enabled: false, .. } | Slot::BoundedLength { enabled: false, .. }) => {}
                 (Route::Pick(_) | Route::PickGroup { .. }, Slot::Pick) | (Route::Panel(_), Slot::Ordinary) | (Route::Derived(_), Slot::Derived) => {}
                 (Route::NonSpatial { reason, .. }, Slot::UnspecifiedQuantity | Slot::Expression { unit: None, .. })
                     if !reason.trim().is_empty() && !mode.expressions.contains_key(field) =>
                 {
                     mode.notes.push(format!("{}: non-spatial field {field} ({reason})", mode.key));
                 }
-                (Route::PanelOnly { reason, reviewer, .. }, Slot::Expression { .. } | Slot::BoundedLength { .. } | Slot::UnspecifiedQuantity)
-                    if !reason.trim().is_empty() && !reviewer.trim().is_empty() && !mode.expressions.contains_key(field) =>
-                {
+                (
+                    Route::PanelOnly { reason, reviewer, .. },
+                    Slot::Expression { .. } | Slot::BoundedLength { enabled: true, .. } | Slot::UnspecifiedQuantity,
+                ) if !reason.trim().is_empty() && !reviewer.trim().is_empty() && !mode.expressions.contains_key(field) => {
                     has_omission = true;
                     mode.notes.push(format!("{}: panel-only field {field} ({reason}, reviewed by {reviewer})", mode.key));
                 }
