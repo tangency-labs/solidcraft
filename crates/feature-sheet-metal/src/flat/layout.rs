@@ -486,6 +486,15 @@ fn check_joint(sheet: &Sheet, j: usize, joint: &Joint) -> Result<(), Refusal> {
             }
             let fine = match rip.lap {
                 Lap::Miter { gap } => gap >= 0.0 && gap.is_finite(),
+                Lap::Butt { gap, .. } => {
+                    gap > 0.0
+                        && gap.is_finite()
+                        && rip.turns.iter().all(|turn| turn.abs() > UNIT_TOL && turn.abs() < PI - UNIT_TOL)
+                        && rip.turns.iter().all(|turn| {
+                            let (a, b) = rip.lap.cuts(*turn, sheet.thickness);
+                            a.is_finite() && b.is_finite()
+                        })
+                }
                 Lap::Overlap { amount, gap, .. } => {
                     let overlap = amount.unwrap_or(sheet.thickness);
                     if !(gap > 0.0 && gap.is_finite() && overlap > 0.0 && overlap <= sheet.thickness && overlap.is_finite()) {

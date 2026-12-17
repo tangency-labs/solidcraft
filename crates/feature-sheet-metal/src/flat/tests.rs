@@ -777,6 +777,20 @@ fn a_mitered_rip_keeps_both_panels_off_the_plane_between_them() {
     assert!(close(Lap::Cut(1.0, 2.0).cuts(0.3, T), (1.0, 2.0)));
 }
 
+#[test]
+fn a_butt_rip_meets_one_panel_square_to_the_other() {
+    let gap = 0.5;
+    let thickness = 2.0;
+    for (turn, expected) in [(FRAC_PI_2, (thickness, thickness + gap)), (-FRAC_PI_2, (0.0, gap))] {
+        for covering_a in [true, false] {
+            let lap = Lap::Butt { covering_a, gap };
+            let want = if covering_a { expected } else { (expected.1, expected.0) };
+            let got = lap.cuts(turn, thickness);
+            assert!((got.0 - want.0).abs() < 1e-12 && (got.1 - want.1).abs() < 1e-12, "{got:?} vs {want:?}");
+        }
+    }
+}
+
 /// A lapped rip cuts each panel square to the edge on its own surface: the covering panel to
 /// `amount` past the other's near face, the covered one to `gap` short of the covering one's. At
 /// a square corner toward the material those are T - amount and T + gap; away from it the

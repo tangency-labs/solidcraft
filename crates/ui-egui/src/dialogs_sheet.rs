@@ -33,13 +33,13 @@ const HARDWARE_LABELS: [&str; 4] = ["ui.hardware_kind_nut", "ui.hardware_kind_fl
 /// What the Hardware dialog passes on to the command's own keys, and the keys it keeps to itself.
 const HARDWARE_OWN_KEYS: [&str; 5] = ["single_point", "flip", "position_exprs", "all_points", "diameter_for"];
 
-const CORNER_KINDS: [CornerJoinKind; 3] = [CornerJoinKind::Butt, CornerJoinKind::Miter, CornerJoinKind::PartialOverlap];
+const CORNER_KINDS: [CornerJoinKind; 3] = [CornerJoinKind::Butt, CornerJoinKind::PartialOverlap, CornerJoinKind::Miter];
 
 fn corner_kind_index(kind: CornerJoinKind) -> usize {
     match kind {
         CornerJoinKind::Butt => 0,
-        CornerJoinKind::Miter => 1,
-        CornerJoinKind::PartialOverlap | CornerJoinKind::FullOverlap => 2,
+        CornerJoinKind::PartialOverlap | CornerJoinKind::FullOverlap => 1,
+        CornerJoinKind::Miter => 2,
     }
 }
 
@@ -915,18 +915,18 @@ fn corner_fields<'a>(
     swap: &'a mut bool,
 ) -> Vec<Field<'a>> {
     *kind = (*kind).min(CORNER_KINDS.len() - 1);
-    let overlap_selected = *kind == 2;
+    let overlap_selected = *kind == 1;
     let icons: &[&str] = if flipped {
-        &["sheet_corner_butt", "sheet_corner_butt", "sheet_corner_overlap_flipped"]
+        &["sheet_corner_butt", "sheet_corner_overlap_flipped", "sheet_corner_butt"]
     } else {
-        &["sheet_corner_butt", "sheet_corner_butt", "sheet_corner_overlap"]
+        &["sheet_corner_butt", "sheet_corner_overlap", "sheet_corner_butt"]
     };
     let mut fields = vec![Field::control(
         "sm_corner_type",
         Control::Icons {
             label: "ui.surface_corner_type",
             selected: kind,
-            labels: &["ui.surface_corner_butt", "ui.surface_corner_miter", "ui.surface_corner_overlap"],
+            labels: &["ui.surface_corner_butt", "ui.surface_corner_overlap", "ui.surface_corner_miter"],
             icons,
             leading: can_swap.then_some(solidcraft_ui_intent::form::IconAction {
                 icon: "swap",
@@ -1046,7 +1046,7 @@ fn corner_section<'a>(rows: &'a mut [CornerRow], can_add: bool) -> Field<'a> {
         .iter_mut()
         .map(|row| {
             let corner = &mut row.corner;
-            let icon = corner_icon(corner.kind == 2, row.flipped);
+            let icon = corner_icon(corner.kind == 1, row.flipped);
             let children =
                 corner_fields(&mut corner.kind, &mut corner.overlap, &mut corner.gap, row.error.as_deref(), true, row.flipped, &mut row.swapped);
             Field::reference(&row.id, &row.label, children)
@@ -1062,7 +1062,7 @@ fn corner_section<'a>(rows: &'a mut [CornerRow], can_add: bool) -> Field<'a> {
 fn apply_corner_rows(app: &mut SolveApp, corners: &mut Vec<FlangeCorner>, rows: Vec<CornerRow>) {
     for row in rows {
         let mut corner = row.corner;
-        if row.swapped && corner.kind == 2 {
+        if row.swapped && corner.kind == 1 {
             corner.sources.swap(0, 1);
         }
         if row.hovered {

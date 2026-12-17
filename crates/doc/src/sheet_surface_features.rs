@@ -623,7 +623,8 @@ impl SurfaceSheet {
             return err(format!("the corner gap must be at least {min_gap} mm"));
         }
         let lap = match kind {
-            CornerJoinKind::Butt | CornerJoinKind::Miter => Lap::Miter { gap },
+            CornerJoinKind::Butt => Lap::Butt { covering_a, gap },
+            CornerJoinKind::Miter => Lap::Miter { gap },
             CornerJoinKind::PartialOverlap => {
                 let Some(amount) = overlap else { return err("partial overlap needs an overlap length") };
                 if !(amount.is_finite() && amount > 0.0 && amount <= self.sheet.thickness) {
@@ -5895,7 +5896,8 @@ mod tests {
                 let mut sheet = corner_sheet();
                 sheet.set_corner_join([0, 1], covering_joint, kind, Some(1.0), None).unwrap();
                 let expected = match kind {
-                    CornerJoinKind::Butt | CornerJoinKind::Miter => Lap::Miter { gap: 0.5 },
+                    CornerJoinKind::Butt => Lap::Butt { covering_a: covering_joint == 0, gap: 0.5 },
+                    CornerJoinKind::Miter => Lap::Miter { gap: 0.5 },
                     CornerJoinKind::PartialOverlap => Lap::Overlap { covering_a: covering_joint == 0, amount: Some(1.0), gap: 0.5 },
                     CornerJoinKind::FullOverlap => Lap::Overlap { covering_a: covering_joint == 0, amount: None, gap: 0.5 },
                 };
@@ -5909,7 +5911,7 @@ mod tests {
         let mut sheet = corner_sheet();
         sheet.set_corner_join([0, 1], 0, CornerJoinKind::Butt, None, Some(0.8)).unwrap();
         let JointKind::Rip(rip) = &sheet.sheet.joints[2].kind else { panic!("the corner stays a rip") };
-        assert_eq!(rip.lap, Lap::Miter { gap: 0.8 });
+        assert_eq!(rip.lap, Lap::Butt { covering_a: true, gap: 0.8 });
     }
 
     #[test]
@@ -6101,11 +6103,18 @@ mod tests {
                 for (kind, overlap, gap, cut) in [
                     (CornerJoinKind::FullOverlap, None, None, 0.0),
                     (CornerJoinKind::PartialOverlap, Some(1.0), Some(0.8), 1.0),
-                    (CornerJoinKind::Butt, None, None, 2.0 + 0.5 / 2.0_f64.sqrt()),
+                    (CornerJoinKind::Miter, None, None, 2.0 + 0.5 / 2.0_f64.sqrt()),
+                    (CornerJoinKind::Butt, None, None, 2.0),
                     (CornerJoinKind::FullOverlap, None, Some(0.8), 0.0),
                 ] {
                     sheet.set_corner_join(joints, joints[covering], kind, overlap, gap).unwrap();
-                    let cut = if kind != CornerJoinKind::Butt && taller != covering { 2.0 + gap.unwrap_or(0.5) } else { cut };
+                    let cut = if kind == CornerJoinKind::Butt {
+                        2.0 + if taller == covering { 0.0 } else { gap.unwrap_or(0.5) }
+                    } else if kind != CornerJoinKind::Miter && taller != covering {
+                        2.0 + gap.unwrap_or(0.5)
+                    } else {
+                        cut
+                    };
                     let panel = sheet.sheet.joints[joints[taller]].b.panel;
                     let corner = Vec2::new(if taller == 0 { 120.0 - cut } else { cut }, -40.0);
                     assert!(
@@ -6127,15 +6136,18 @@ mod tests {
     }
 
     #[test]
-    fn corner_join_slanted_unequal_height_modes_restore_the_original_butt_contour() {
+    fn corner_join_slanted_unequal_height_modes_restore_the_original_miter_contour() {
         for angle in [72.0_f64, 108.0] {
             for heights in [(40.0, 20.0), (20.0, 40.0)] {
                 let (mut sheet, joints) = unequal_corner(heights.0, heights.1, angle.to_radians());
                 let original = sheet.sheet.panels.clone();
                 for covering in joints {
-                    for (kind, overlap) in
-                        [(CornerJoinKind::FullOverlap, None), (CornerJoinKind::PartialOverlap, Some(1.0)), (CornerJoinKind::Butt, None)]
-                    {
+                    for (kind, overlap) in [
+                        (CornerJoinKind::FullOverlap, None),
+                        (CornerJoinKind::PartialOverlap, Some(1.0)),
+                        (CornerJoinKind::Butt, None),
+                        (CornerJoinKind::Miter, None),
+                    ] {
                         sheet.set_corner_join(joints, covering, kind, overlap, None).unwrap();
                         let folded = sheet.build().unwrap();
                         assert!(folded.face_count() > 0, "{angle} {heights:?} {covering} {kind:?}");
@@ -6145,7 +6157,7 @@ mod tests {
                         assert!((sheet.regions.iter().map(Region2::area).sum::<f64>() - area).abs() < 1e-9);
                         sheet.unfolded = false;
                         assert_eq!(sheet.build().unwrap().face_count(), folded.face_count());
-                        if kind == CornerJoinKind::Butt {
+                        if kind == CornerJoinKind::Miter {
                             for (before, after) in original.iter().zip(&sheet.sheet.panels) {
                                 assert_eq!(before.region.outer.segs.len(), after.region.outer.segs.len());
                                 for segment in &before.region.outer.segs {
