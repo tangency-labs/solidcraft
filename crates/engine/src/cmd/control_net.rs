@@ -203,7 +203,9 @@ fn refused(cmd: &str, r: &NetRefused) -> EngineError {
 fn face_near<'a>(bodies: impl Iterator<Item = &'a solidcraft_doc::ModelBody>, at: Vec3) -> Option<(&'a solidcraft_doc::ModelBody, usize)> {
     bodies
         .filter_map(|b| {
-            let (d, f) = solidcraft_doc::appearance::nearest_face(b, at)?;
+            // A B-rep body's face is found by exact distance: a curved face's display mesh lies
+            // inside its surface, so another body's mesh can lie nearer a point on the face.
+            let (d, f) = if b.body.is_mesh() { solidcraft_doc::appearance::nearest_face(b, at)? } else { b.body.nearest_face(at)? };
             (d <= solidcraft_doc::appearance::pick_tolerance(b)).then_some((d, b, f))
         })
         .min_by(|a, b| a.0.total_cmp(&b.0))

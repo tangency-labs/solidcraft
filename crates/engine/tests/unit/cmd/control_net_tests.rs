@@ -327,3 +327,43 @@ fn a_shown_net_follows_a_rename_and_leaves_the_count_with_its_body() {
     assert!(s.control_net_overlay().is_empty());
     assert!(s.status_items().iter().all(|i| i.id != StatusId::ControlNet), "no pill for a deleted body's face");
 }
+
+/// The body a point picks is decided on the exact faces, not the display meshes. A point exactly
+/// on the lens's curved wall lies off the wall's display triangles (by `sag`); a copy of the lens
+/// moved half that out along the wall's normal has its mesh nearer the point than the lens's own,
+/// but its wall does not hold the point. The net read is the lens's.
+#[test]
+fn a_point_on_a_curved_face_reads_the_net_of_its_own_body_not_of_a_nearer_mesh() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Lens sketch"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[60, 0], [70, 8], [80, 0], [70, -8]], "periodic": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Lens sketch", "distance": 20, "body_name": "Lens"}));
+    // A point on the wall between the fit points (60, 0) and (70, 8), where the mesh cuts the
+    // curve's chord, and the wall's outward normal there.
+    let (on, out, sag) = {
+        let world = s.model.state();
+        let b = world.body("Lens").unwrap();
+        let wall = solidcraft_doc::appearance::one_face_at(b, cad_values::Vec3::new(70.0, 8.0, 10.0)).unwrap();
+        let q = [63.0, 6.0, 10.0];
+        let c = b.body.closest_to_point(&[wall], &[], q).unwrap().unwrap();
+        let n = [q[0] - c.to[0], q[1] - c.to[1], q[2] - c.to[2]];
+        let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        let on = cad_values::Vec3::new(c.to[0], c.to[1], c.to[2]);
+        let (sag, _) = solidcraft_doc::appearance::nearest_face(b, on).unwrap();
+        (on, [n[0] / len, n[1] / len, n[2] / len], sag)
+    };
+    assert!(sag > 1e-5, "the point lies off the wall's display triangles: {sag}");
+    run(&mut s, "solid.extrude", json!({"sketch": "Lens sketch", "distance": 20, "operation": "new", "body_name": "Shadow"}));
+    let shift = sag / 2.0;
+    run(&mut s, "solid.move", json!({"bodies": ["Shadow"], "translate": [out[0] * shift, out[1] * shift, out[2] * shift]}));
+    {
+        let world = s.model.state();
+        let mesh = |name: &str| solidcraft_doc::appearance::nearest_face(world.body(name).unwrap(), on).unwrap().0;
+        assert!(mesh("Shadow") < mesh("Lens"), "the copy's mesh is the nearer: {} against {}", mesh("Shadow"), mesh("Lens"));
+    }
+    let r = run(&mut s, "model.control_net", json!({"face": [on.x, on.y, on.z]}));
+    assert_eq!(r["body"], json!("Lens"), "{r}");
+    run(&mut s, "inspect.control_net", json!({"faces": [[on.x, on.y, on.z]]}));
+    assert_eq!(s.control_nets.iter().map(|k| k.body.as_str()).collect::<Vec<_>>(), ["Lens"]);
+}
