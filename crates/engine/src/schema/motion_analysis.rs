@@ -16,6 +16,7 @@ use solidcraft_geom::Vec3Geom;
 
 use super::check::whole;
 use super::motion::{JointRef, PartList, require, some_study, study_ref_schema};
+use super::motion_play::UnmovedJoint;
 
 /// The most samples either command takes (`MAX_SAMPLES` in `cmd/motion_analysis.rs`).
 const MAX_SAMPLES: f64 = 1000.0;
@@ -346,6 +347,10 @@ pub struct MotionPlot {
     pub stop: StudyStop,
     /// Where two parts in a contact set touched and stopped it, or `null`.
     pub stopped_by_contact: Option<Map<String, Value>>,
+    /// The keyed joints that can move nothing, such as a chain joined to nothing grounded: their
+    /// series stand still, as `motion.play` says.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmoved: Vec<UnmovedJoint>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
