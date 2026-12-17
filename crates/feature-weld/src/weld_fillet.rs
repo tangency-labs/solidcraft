@@ -1147,7 +1147,9 @@ fn tube_beta(a: &Body, f: usize, b: &Body, g: usize) -> Option<f64> {
         return None;
     };
     // parallel axes are two tubes side by side, not a branch
-    let parallel = solidcraft_kernel::directions_parallel(u.vec(), v.vec(), solidcraft_kernel::PARALLEL_ANGLE);
+    // (within a hundredth of a degree, either way along: cad-geom's PARALLEL_ANGLE)
+    let (u, v) = (u.vec(), v.vec());
+    let parallel = solidcraft_kernel::direction_cosine([u.x, u.y, u.z], [v.x, v.y, v.z]).is_some_and(|c| c.abs() >= (0.01_f64).to_radians().cos());
     (!parallel && r1 > 0.0 && r2 > 0.0).then(|| r1.min(r2) / r1.max(r2))
 }
 

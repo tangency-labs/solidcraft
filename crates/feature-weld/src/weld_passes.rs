@@ -50,7 +50,7 @@ use solidcraft_geom::PlaneGeom;
 use solidcraft_kernel::affine::region_extent_along;
 use solidcraft_kernel::profiles;
 use solidcraft_kernel::{
-    Body, BoolOp, KernelError, PathSeg, SweepControl, affine, extrude_planar_regions, planar_regions_boolean, plane_section_regions, revolve,
+    Body, BoolOp, KernelError, PathSeg, SweepOptions, affine, extrude_planar_regions, planar_regions_boolean, plane_section_regions, revolve,
     sweep_with, transform_matrix,
 };
 
@@ -477,7 +477,7 @@ impl Section {
             }
             Run::Ring { origin, axis } => joined(revolve(&self.plane, regions, *origin, *axis, TAU)?),
             Run::Swept { path } => {
-                joined(regions.iter().map(|r| sweep_with(&self.plane, r, path, &SweepControl::default())).collect::<std::result::Result<_, _>>()?)
+                joined(regions.iter().map(|r| sweep_with(&self.plane, r, path, &SweepOptions::default())).collect::<std::result::Result<_, _>>()?)
             }
         }
     }

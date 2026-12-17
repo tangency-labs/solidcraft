@@ -1399,7 +1399,7 @@ fn fixed_points_axis(app: &SolveApp, feature: u64) -> bool {
     use solidcraft_engine::doc::construct::{AxisDef, GeoRef};
     let fixed = |g: &GeoRef| matches!(g, GeoRef::Point { .. } | GeoRef::Origin);
     app.session.doc.feature(feature).is_some_and(
-        |f| matches!(&f.kind, solidcraft_engine::doc::FeatureKind::ConstructionAxis { def: AxisDef::TwoPoints { a, b } } if fixed(a) && fixed(b)),
+        |f| matches!(&f.kind, solidcraft_engine::doc::FeatureKind::ConstructionAxis { def: AxisDef::TwoPoints { a, b }, .. } if fixed(a) && fixed(b)),
     )
 }
 
@@ -1707,6 +1707,7 @@ fn fields(d: &Dialog) -> &'static [usize] {
     match &d.kind {
         Kind::Move { mode: FREE, .. } => &[0, 1, 2, 3, 4, 5],
         Kind::Move { mode: TRANSLATE | POINT_TO_POSITION, .. } => &[0, 1, 2],
+        Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { .. }) if crate::sketch_move_ui::enabled(&d.extra) => &[0, 1, 2, 3, 4, 5],
         Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { three_d: true, .. }) => &[0, 1, 2, 5],
         Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { .. }) => &[0, 1, 5],
         _ => &[0],

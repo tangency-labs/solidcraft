@@ -2236,7 +2236,7 @@ fn shared_placements(sel: &[&solidcraft_doc::ModelBody]) -> Vec<Placed> {
         .map(|b| {
             let own = (b.body.clone(), b.body.size(), None);
             let (Some(name), key) = (b.source_name.as_ref(), b.source_key()) else { return own };
-            if key == 0 || b.body.is_mesh() || b.body.record().vertices.is_empty() {
+            if key == 0 || b.body.is_mesh() || b.body.try_record().map_or(true, |r| r.vertices.is_empty()) {
                 return own;
             }
             match leaders.get(&(name.clone(), key)) {
@@ -2263,8 +2263,11 @@ fn shared_placements(sel: &[&solidcraft_doc::ModelBody]) -> Vec<Placed> {
 /// `copy` is `original` moved by `m`: as many faces, edges and vertices, at least one vertex
 /// (so the comparison says something), each of `copy`'s vertices `original`'s moved, in the
 /// same order, within the export's weld distance ([`weld_distance`]), and so their boxes too.
+/// A body with no record to compare (the stub build's) is no match: it is exported on its own.
 fn placed_vertices_match(original: &solidcraft_kernel::Body, copy: &solidcraft_kernel::Body, m: &solidcraft_doc::Mat) -> bool {
-    let (a, b) = (original.record(), copy.record());
+    let (Ok(a), Ok(b)) = (original.try_record(), copy.try_record()) else {
+        return false;
+    };
     let eps = weld_distance(copy.size());
     let at = |q: &solidcraft_kernel::api::record::brep::Vertex| Vec3::new(q.point[0], q.point[1], q.point[2]);
     let moved: Vec<Vec3> = a.vertices.iter().map(|p| solidcraft_doc::apply_point(m, at(p))).collect();
@@ -2673,6 +2676,41 @@ fn mesh_object(b: &solidcraft_doc::ModelBody, body: &Placed, tagged: bool, quali
     Ok((object, notes))
 }
 
+/// Options for writing a STEP assembly ([`step_assembly_with_options`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StepAssemblyOptions {
+    /// Keep the `:1`, `:2`, ... occurrence index suffix on exported STEP assembly occurrence names
+    /// (default: `true`). `false` strips the trailing `:<n>` instance suffix to preserve clean base
+    /// names for downstream CAE/EM tools (#31153).
+    pub instance_suffix: bool,
+}
+
+impl Default for StepAssemblyOptions {
+    fn default() -> Self {
+        Self { instance_suffix: true }
+    }
+}
+
+/// Export name for an assembly occurrence: either its full occurrence name or, with
+/// `instance_suffix == false`, the base name with a trailing `:<digits>` index suffix stripped
+/// unless that exact string is the component's own name.
+pub(crate) fn step_occurrence_name(doc: &Document, o: &solidcraft_doc::Occurrence, instance_suffix: bool) -> String {
+    if instance_suffix {
+        return o.name.clone();
+    }
+    if doc.components.iter().any(|c| c.id == o.component && c.name == o.name) {
+        return o.name.clone();
+    }
+    if let Some((base, suffix)) = o.name.rsplit_once(':')
+        && !base.is_empty()
+        && !suffix.is_empty()
+        && suffix.bytes().all(|b| b.is_ascii_digit())
+    {
+        return base.to_string();
+    }
+    o.name.clone()
+}
+
 /// STEP assembly of a design with components: a product per component holding its bodies in
 /// the component's own frame (`local` is the model before placing occurrences), and an
 /// assembly occurrence per component occurrence. A body with an offset (an imported assembly's
@@ -2682,6 +2720,11 @@ fn mesh_object(b: &solidcraft_doc::ModelBody, body: &Placed, tagged: bool, quali
 /// Mesh bodies are left out with a note each, led by the body's name, as
 /// [`export_with_parts_noted`] leaves them out of a STEP of bodies (#24825).
 pub fn step_assembly(doc: &Document, local: &ModelState, name: &str) -> Result<(Vec<u8>, Vec<String>)> {
+    step_assembly_with_options(doc, local, name, StepAssemblyOptions::default())
+}
+
+/// [`step_assembly`] with explicit export options.
+pub fn step_assembly_with_options(doc: &Document, local: &ModelState, name: &str, options: StepAssemblyOptions) -> Result<(Vec<u8>, Vec<String>)> {
     let _span = solidcraft_profile::span("io", "step_assembly");
     use solidcraft_kernel::{ExportBody, ExportProduct};
     let mut index: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
@@ -2713,12 +2756,12 @@ pub fn step_assembly(doc: &Document, local: &ModelState, name: &str) -> Result<(
     // subassembly, or an occurrence kept for one that is flexible in its linked design) shows
     // the occurrences inside it where the poses say, and a product is one arrangement of its
     // children: such an occurrence gets products of its own.
-    let mut posed = Posed::of(doc, &index);
+    let mut posed = Posed::of(doc, &index, options.instance_suffix);
     for o in doc.active_occurrences() {
         let (Some(&parent), Some(&child)) = (index.get(&o.parent), index.get(&o.component)) else { continue };
         let child = if posed.poses.contains_key(&o.id) { posed.product(&mut products, o.component, &[o.id], 0)? } else { child };
         if let Some(p) = products.get_mut(parent) {
-            p.children.push((child, step_placement(&o.transform), o.name.clone()));
+            p.children.push((child, step_placement(&o.transform), step_occurrence_name(doc, o, options.instance_suffix)));
         }
     }
     Ok((solidcraft_kernel::step_export_products(&products, 0, &step_header(format!("{name}.step"), &doc.metadata))?.into_bytes(), notes))
@@ -2754,6 +2797,8 @@ struct Posed<'d> {
     /// Whether a component holds, at any depth, an occurrence a posed occurrence has a pose
     /// for: found once for each pair.
     holds: std::collections::HashMap<(u64, u64), bool>,
+    /// Whether exported occurrence names keep their `:n` instance suffix.
+    instance_suffix: bool,
     /// The product made for a component below the occurrences of a path that decide how it
     /// is arranged there.
     made: std::collections::HashMap<(u64, Vec<u64>), usize>,
@@ -2763,7 +2808,7 @@ impl<'d> Posed<'d> {
     /// What `doc`'s poses say, looked up once: the occurrences that have poses, with the inner
     /// occurrences they are for, and the occurrences a copy is under. The occurrences by parent are
     /// listed only when there is a pose, so a design without one pays for no more than this.
-    fn of(doc: &'d Document, index: &'d std::collections::HashMap<u64, usize>) -> Self {
+    fn of(doc: &'d Document, index: &'d std::collections::HashMap<u64, usize>, instance_suffix: bool) -> Self {
         let mut poses: std::collections::HashMap<u64, std::collections::HashSet<u64>> = std::collections::HashMap::new();
         let mut under = std::collections::HashSet::new();
         for pose in &doc.assembly.poses {
@@ -2776,7 +2821,7 @@ impl<'d> Posed<'d> {
                 children.entry(o.parent).or_default().push(o);
             }
         }
-        Posed { doc, index, children, poses, under, holds: Default::default(), made: Default::default() }
+        Posed { doc, index, children, poses, under, holds: Default::default(), instance_suffix, made: Default::default() }
     }
 
     /// Whether `component` holds, at any depth, an occurrence that `posed` has a pose for.
@@ -2843,7 +2888,7 @@ impl<'d> Posed<'d> {
             let local = self.doc.posed_local(&below, x);
             let child = self.product(products, x.component, &below, depth + 1)?;
             below.pop();
-            children.push((child, step_placement(&local), x.name.clone()));
+            children.push((child, step_placement(&local), step_occurrence_name(self.doc, x, self.instance_suffix)));
         }
         if let Some(product) = products.get_mut(at) {
             product.children = children;
