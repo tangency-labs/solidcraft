@@ -15157,7 +15157,7 @@ fn cone_united_with_tangent_rod_cut_keeps_both_solids() {
     let p0 = [0.0, 4.0 + 1.5 * d[1], 1.5 * d[2]];
     let union = |turn: f64| {
         // turned about the ruling by `turn`: x -> x cos + n sin, n -> n cos - x sin
-        let (s, c) = turn.sin_cos();
+        let (s, c) = det::sin_cos(turn);
         let x = [c, s * n[1], s * n[2]];
         let n = [-s, c * n[1], c * n[2]];
         let o = [p0[0] + n[0], p0[1] + n[1], p0[2] + n[2]];
