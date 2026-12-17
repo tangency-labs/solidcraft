@@ -1,0 +1,42 @@
+{
+  "en": {
+    "ui.align_with": "Align With",
+    "ui.target": "Target",
+    "ui.source": "Source"
+  },
+  "ar": {
+    "ui.align_with": "محاذاة مع",
+    "ui.target": "الهدف",
+    "ui.source": "المصدر"
+  },
+  "de": {
+    "ui.align_with": "Ausrichten an",
+    "ui.target": "Ziel",
+    "ui.source": "Quelle"
+  },
+  "he": {
+    "ui.align_with": "יישור לפי",
+    "ui.target": "יעד",
+    "ui.source": "מקור"
+  },
+  "ja": {
+    "ui.align_with": "揃える対象",
+    "ui.target": "ターゲット",
+    "ui.source": "ソース"
+  },
+  "ko": {
+    "ui.align_with": "정렬 기준",
+    "ui.target": "대상",
+    "ui.source": "소스"
+  },
+  "vi": {
+    "ui.align_with": "Căn chỉnh theo",
+    "ui.target": "Đích",
+    "ui.source": "Nguồn"
+  },
+  "zh": {
+    "ui.align_with": "对齐对象",
+    "ui.target": "目标",
+    "ui.source": "源"
+  }
+}

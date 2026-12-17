@@ -2582,10 +2582,10 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         let before = s.model.state_before(id);
         super::component::pin_picked_placements_in(s, &mut nf.kind, nf.component, &before);
     }
-    if !sets_path(set, "extent.from_level") {
+    if !sets_path(set, "extent.from_level") && !sets_path(set, "extent.from_alignment") {
         keep_from_level_on_the_same_face(s, &f, &mut nf);
     }
-    if !sets_path(set, "extent.from_curved_level") {
+    if !sets_path(set, "extent.from_curved_level") && !sets_path(set, "extent.from_alignment") {
         keep_from_curved_level_on_the_same_face(s, &f, &mut nf);
     }
     keep_scale_thread_records(&f, &mut nf);
@@ -5252,8 +5252,12 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         after.to_body_apart = before.to_body_apart;
     }
-    keep_from_level_on_the_same_face(s, &old, &mut new);
-    keep_from_curved_level_on_the_same_face(s, &old, &mut new);
+    if params.get("from_alignment").is_none() {
+        keep_from_level_on_the_same_face(s, &old, &mut new);
+    }
+    if params.get("from_alignment").is_none() {
+        keep_from_curved_level_on_the_same_face(s, &old, &mut new);
+    }
     keep_scale_thread_records(&old, &mut new);
     keep_pick_clamped_for_the_same_picks(&old, &mut new);
     keep_to_snapped_face_on_the_same_pick(&old, &mut new);
