@@ -1279,7 +1279,7 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
                     ("vertical", "ui.drawing_section.make_vertical", "c_vertical"),
                     ("parent_centre", "ui.drawing_section.through_view_centre", "c_midpoint"),
                 ] {
-                    let mut item = cmd(app, "drawing.view.edit", tr!(app, key)).with(json!({"view": encode(*one), "set": {"line_align": to}}));
+                    let mut item = cmd(app, "drawing.view.edit", app.tr_by_id(key)).with(json!({"view": encode(*one), "set": {"line_align": to}}));
                     item.icon = icon.into();
                     v.push(item);
                 }
