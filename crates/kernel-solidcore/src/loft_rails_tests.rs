@@ -1327,13 +1327,13 @@ fn a_fuselage_of_one_curve_a_section_along_four_rails_does_not_crease() {
 /// and a section too large for the skin are typed refusals, which a caller may build another way.
 #[test]
 fn loft_sheet_space_without_rails_follows_the_sections_exactly() {
-    use crate::{PathPiece, PointPath, SpaceLoftSection, loft_sheet_space_with_rails};
+    use crate::{PointPath, PointPiece, SpaceLoftSection, loft_sheet_space_with_rails};
 
     // Each section: (0, 0) → (10, 10) → (20, 0) in x/y, at height z. The loft between z = 0 and
     // z = 30 is two planar strips, each 30 by √200: area 2 · 30 · √200.
     let v = |z: f64| {
         SpaceLoftSection::Space(PointPath {
-            pieces: vec![PathPiece::Polyline(vec![Vec3::new(0.0, 0.0, z), Vec3::new(10.0, 10.0, z), Vec3::new(20.0, 0.0, z)])],
+            pieces: vec![PointPiece::Polyline(vec![Vec3::new(0.0, 0.0, z), Vec3::new(10.0, 10.0, z), Vec3::new(20.0, 0.0, z)])],
         })
     };
     for fit in [RailFit::Scale, RailFit::Stretch] {
@@ -1355,7 +1355,7 @@ fn loft_sheet_space_without_rails_follows_the_sections_exactly() {
     // area. Refused by its kind (curve 1 of sections 1 and 2), not by the skin failing.
     let ell = |dx: f64| {
         SpaceLoftSection::Space(PointPath {
-            pieces: vec![PathPiece::Polyline(vec![Vec3::new(dx, 0.0, 0.0), Vec3::new(dx + 10.0, 0.0, 0.0), Vec3::new(dx + 10.0, 10.0, 0.0)])],
+            pieces: vec![PointPiece::Polyline(vec![Vec3::new(dx, 0.0, 0.0), Vec3::new(dx + 10.0, 0.0, 0.0), Vec3::new(dx + 10.0, 10.0, 0.0)])],
         })
     };
     let flat = loft_sheet_space_with_rails(&[ell(0.0), ell(10.0)], &[], RailFit::Scale).unwrap_err();
@@ -1369,14 +1369,14 @@ fn loft_sheet_space_without_rails_follows_the_sections_exactly() {
     // A third section off the line: skinned at degree 2 across all three, the strip between the
     // two copies of the leg bends off it, so it has area and the loft builds.
     let lifted = SpaceLoftSection::Space(PointPath {
-        pieces: vec![PathPiece::Polyline(vec![Vec3::new(20.0, 0.0, 10.0), Vec3::new(30.0, 0.0, 10.0), Vec3::new(30.0, 10.0, 10.0)])],
+        pieces: vec![PointPiece::Polyline(vec![Vec3::new(20.0, 0.0, 10.0), Vec3::new(30.0, 0.0, 10.0), Vec3::new(30.0, 10.0, 10.0)])],
     });
     let three = loft_sheet_space_with_rails(&[ell(0.0), ell(10.0), lifted], &[], RailFit::Scale).unwrap();
     assert!(measure(&three).unwrap().area > 0.0);
     // Moved across it instead, every strip has area.
     let across = |dy: f64| {
         SpaceLoftSection::Space(PointPath {
-            pieces: vec![PathPiece::Polyline(vec![Vec3::new(0.0, dy, 0.0), Vec3::new(10.0, dy, 0.0), Vec3::new(10.0, dy + 10.0, 1.0)])],
+            pieces: vec![PointPiece::Polyline(vec![Vec3::new(0.0, dy, 0.0), Vec3::new(10.0, dy, 0.0), Vec3::new(10.0, dy + 10.0, 1.0)])],
         })
     };
     assert!(loft_sheet_space_with_rails(&[across(0.0), across(-10.0)], &[], RailFit::Scale).is_ok());
@@ -1384,7 +1384,7 @@ fn loft_sheet_space_without_rails_follows_the_sections_exactly() {
     // More pieces in a section than the exact loft takes: TooLarge, not an invalid input.
     let zigzag = |z: f64| {
         SpaceLoftSection::Space(PointPath {
-            pieces: vec![PathPiece::Polyline((0..=4097).map(|i| Vec3::new(f64::from(i), f64::from(i % 2), z)).collect())],
+            pieces: vec![PointPiece::Polyline((0..=4097).map(|i| Vec3::new(f64::from(i), f64::from(i % 2), z)).collect())],
         })
     };
     let refused = loft_sheet_space_with_rails(&[zigzag(0.0), zigzag(10.0)], &[], RailFit::Scale).unwrap_err();
