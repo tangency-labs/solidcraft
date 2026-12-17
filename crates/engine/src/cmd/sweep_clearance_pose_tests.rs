@@ -69,11 +69,11 @@ fn outcome(r: Result<Value>) -> (Outcome, u64) {
             if let Some(o) = v.as_object_mut() {
                 o.remove("elapsed_ms");
                 o.remove("measurements");
-                // What the reference does not say: the nearest points, the floors between positions.
-                o.remove("warnings");
+                // What the reference does not say: the nearest points and the note on sampling.
+                o.remove("sampling");
                 for pair in o.get_mut("pairs").and_then(Value::as_array_mut).into_iter().flatten() {
                     if let Some(pair) = pair.as_object_mut() {
-                        for k in ["from", "to", "lower_bound_mm"] {
+                        for k in ["from", "to"] {
                             pair.remove(k);
                         }
                     }
@@ -941,7 +941,6 @@ fn old_sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
             at: st.min.map(|(_, at)| at),
             from: None,
             to: None,
-            lower_bound_mm: None,
             overlap_intervals: st.intervals,
             first_contact,
             unchecked_steps: st.unchecked,
@@ -962,7 +961,7 @@ fn old_sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
         measurements,
         refinement_truncated,
         elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
-        warnings: Vec::new(),
+        sampling: String::new(),
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| bad(CMD, e.to_string()))

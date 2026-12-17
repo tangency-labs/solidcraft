@@ -1,3 +1,5 @@
+use std::f64::consts::SQRT_2;
+
 use serde_json::{Value, json};
 
 use crate::Session;
@@ -264,23 +266,25 @@ fn point(p: &Value, k: &str) -> [f64; 3] {
     [f(&p[k][0]), f(&p[k][1]), f(&p[k][2])]
 }
 
-/// Each pair says where it comes nearest, as `inspect.clearance` does: `BB` slid from 20 to 15 is
-/// 5 mm from `BA`'s face at x = 10, `from` on `BB` (a), `to` on `BA` (b). A pair that overlaps
-/// where it is nearest has no such points.
+/// Each pair says where it comes nearest, as `inspect.clearance` does. `BB` slid 15 mm along
+/// (-1, 1, 0) ends at x 9.393 to 19.393, y 10.607 to 20.607 (15 / sqrt 2 = 10.607 each way): its
+/// bottom face is 0.607 mm above `BA`'s top face at y = 10 where they overlap in x (9.393 to 10).
+/// The swept boxes cross, so the pair is tested, though the cubes never touch. `from` is on
+/// `BB` (a), `to` on `BA` (b). A pair that overlaps where it is nearest has no such points.
 #[test]
 fn a_pair_says_where_it_comes_nearest() {
     let mut s = two_blocks();
     let b = occurrence(&s, "B");
-    let r = run(&mut s, SWEEP, json!({"occurrence": b, "direction": [-1, 0, 0], "from": 0, "to": 5, "step": 5}));
+    let r = run(&mut s, SWEEP, json!({"occurrence": b, "direction": [-1, 1, 0], "from": 0, "to": 15, "step": 15}));
     let p = pair(&r, "BB", "BA");
-    assert_eq!(f(&p["at"]), 5.0, "{p}");
+    assert_eq!(f(&p["at"]), 15.0, "{p}");
+    let want = 15.0 / SQRT_2 - 10.0;
+    assert!((f(&p["min_clearance"]) - want).abs() < 1e-6, "{p}");
     let (from, to) = (point(p, "from"), point(p, "to"));
-    assert!((from[0] - 15.0).abs() < 1e-6 && (to[0] - 10.0).abs() < 1e-6, "from is on BB's face and to on BA's: {p}");
-    for q in [from, to] {
-        assert!((-1e-6..=10.0 + 1e-6).contains(&q[1]) && (-1e-6..=10.0 + 1e-6).contains(&q[2]), "on the faces: {p}");
-    }
-    let d = ((from[0] - to[0]) * (from[0] - to[0]) + (from[1] - to[1]) * (from[1] - to[1]) + (from[2] - to[2]) * (from[2] - to[2])).sqrt();
-    assert!((d - f(&p["min_clearance"])).abs() < 1e-6, "the points are min_clearance apart: {p}");
+    assert!((from[1] - 15.0 / SQRT_2).abs() < 1e-6 && (to[1] - 10.0).abs() < 1e-6, "from is on BB's bottom face and to on BA's top face: {p}");
+    let shared_x = (20.0 - 15.0 / SQRT_2 - 1e-6)..=(10.0 + 1e-6);
+    assert!(shared_x.contains(&from[0]) && (from[0] - to[0]).abs() < 1e-6, "{p}");
+    assert!((-1e-6..=10.0 + 1e-6).contains(&from[2]) && (from[2] - to[2]).abs() < 1e-6, "{p}");
     // Overlapping at 15, where the least distance (0) is first reached: no points.
     let r = run(&mut s, SWEEP, json!({"occurrence": b, "direction": [-1, 0, 0], "from": 0, "to": 30, "step": 15}));
     let p = pair(&r, "BB", "BA");
@@ -288,106 +292,16 @@ fn a_pair_says_where_it_comes_nearest() {
     assert!(p["from"].is_null() && p["to"].is_null(), "{p}");
 }
 
-/// A step that carries `BB` clean through `BA` between two positions, both clear (10 mm), is not
-/// reported as a pass: the reply says it only samples, with the floor under the distance.
+/// The reply says what was measured: only the positions tried, in the unit of the sweep.
 #[test]
-fn a_step_that_jumps_over_a_pair_is_said_to_prove_nothing() {
-    let mut s = two_blocks();
-    let b = occurrence(&s, "B");
-    let r = run(&mut s, SWEEP, json!({"occurrence": b, "direction": [-1, 0, 0], "from": 0, "to": 40, "step": 40}));
-    let p = pair(&r, "BB", "BA");
-    assert!(p["first_contact"].is_null() && intervals(p).is_empty(), "both positions are clear: {p}");
-    assert_eq!(f(&p["min_clearance"]).round(), 10.0, "{p}");
-    assert_eq!(f(&p["lower_bound_mm"]), 0.0, "the bodies travel 40 mm between two positions 10 mm apart: {p}");
-    let warnings = r["warnings"].as_array().unwrap_or_else(|| panic!("no warnings in {r}"));
-    assert_eq!(warnings.len(), 1, "{r}");
-    let text = warnings[0].as_str().unwrap_or_default();
-    assert!(text.contains("`BB`") && text.contains("`BA`") && text.contains("40.00 mm") && text.contains("smaller `step`"), "{text}");
-    // With a step that does not skip over it, the contact is found and there is nothing to warn of.
-    let r = run(&mut s, SWEEP, json!({"occurrence": b, "direction": [-1, 0, 0], "from": 0, "to": 40, "step": 5}));
-    assert!(r["warnings"].is_null(), "{r}");
-    assert!(pair(&r, "BB", "BA")["lower_bound_mm"].is_null(), "a pair in contact has no floor: {r}");
-}
-
-/// Moving away: the floor under the distance between two positions is what the travel allows,
-/// `(d0 + d1 - step) / 2` at the least: 7.5 for 10 mm and 10 mm apart 5 mm along. It warns only
-/// when that floor does not clear the `clearance`.
-#[test]
-fn the_floor_between_positions_is_what_the_travel_allows() {
-    let mut s = two_blocks();
-    let b = occurrence(&s, "B");
-    let call = |clearance: f64| json!({"occurrence": b, "direction": [0, 1, 0], "from": 0, "to": 20, "step": 5, "clearance": clearance});
-    let r = run(&mut s, SWEEP, call(0.0));
-    let floor = f(&pair(&r, "BB", "BA")["lower_bound_mm"]);
-    assert!((floor - 7.5).abs() < 1e-3, "{r}");
-    assert!(r["warnings"].is_null(), "{r}");
-    let r = run(&mut s, SWEEP, call(7.4));
-    assert!(r["warnings"].is_null(), "7.5 clears 7.4: {r}");
-    let r = run(&mut s, SWEEP, call(7.6));
-    let text = r["warnings"][0].as_str().unwrap_or_default();
-    assert!(text.contains("7.50 mm") && text.contains("7.6 mm"), "{r}");
-}
-
-/// A hinge: the floor is under the distance the bodies come to between positions, never above it
-/// (a sweep in 1 degree steps gives the nearest the pair comes), and a step of a whole turn,
-/// which the two poses cannot tell from none, proves nothing.
-#[test]
-fn a_hinge_sweep_bounds_the_pass_between_positions() {
+fn the_reply_says_only_the_positions_tried_were_measured() {
     let mut s = hinge();
     let b = occurrence(&s, "B");
-    let coarse = run(&mut s, SWEEP, json!({"occurrence": b, "joint": "Hinge", "from": 0, "to": 40, "step": 20}));
-    let fine = run(&mut s, SWEEP, json!({"occurrence": b, "joint": "Hinge", "from": 0, "to": 40, "step": 1}));
-    let floor = f(&pair(&coarse, "BB", "BA")["lower_bound_mm"]);
-    let nearest = f(&pair(&fine, "BB", "BA")["min_clearance"]);
-    assert!(floor > 2.0 && floor <= nearest + 1e-6, "floor {floor}, nearest {nearest}: {coarse}");
-    let turn = run(&mut s, SWEEP, json!({"occurrence": b, "joint": "Hinge", "from": 0, "to": 360, "step": 360}));
-    assert_eq!(f(&pair(&turn, "BB", "BA")["lower_bound_mm"]), 0.0, "{turn}");
-    assert!(turn["warnings"][0].as_str().unwrap_or_default().contains("once round"), "{turn}");
-}
-
-/// Positions a pair is ruled out at by its boxes (it is far, and was measured nearer) are not
-/// measured, but the floor between positions goes on from the gap of the boxes: `BB` slid away
-/// from `BA` 5 mm at a time is measured at the first position only, and its floor is 10 mm.
-#[test]
-fn positions_ruled_out_by_their_boxes_still_bound_the_floor() {
+    let r = run(&mut s, SWEEP, json!({"occurrence": b, "joint": "Hinge", "from": 0, "to": 40, "step": 20}));
+    let text = r["sampling"].as_str().unwrap_or_default();
+    assert!(text.contains("3 positions") && text.contains("20 degrees") && text.contains("not ruled out"), "{r}");
     let mut s = two_blocks();
     let b = occurrence(&s, "B");
-    let r = run(&mut s, SWEEP, json!({"occurrence": b, "direction": [1, 0, 0], "from": 0, "to": 40, "step": 5}));
-    assert_eq!(r["measurements"], 1, "the others were ruled out by their boxes: {r}");
-    let floor = f(&pair(&r, "BB", "BA")["lower_bound_mm"]);
-    assert!((floor - 10.0).abs() < 1e-3, "{r}");
-    assert!(r["warnings"].is_null(), "{r}");
-}
-
-/// `BB` turns on `Hinge` and `BC`, below it, on `Spin`, which a motion link makes turn 100 times
-/// as far: 3.6 degrees of the hinge are a whole turn of `BC`, which stands as it did. The poses
-/// at the two positions of that sweep say `BC` did not move; it did, so no floor is told and the
-/// reply says the joints are coupled.
-fn geared() -> Session {
-    let mut s = two_blocks();
-    let a = occurrence(&s, "A");
-    run(&mut s, "occurrence.ground", json!({"occurrence": a, "grounded": true}));
-    run(&mut s, "component.activate", json!({"component": 0}));
-    run(&mut s, "component.create", json!({"name": "C"}));
-    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, -14, 0], "body_name": "BC"}));
-    let at = |o: u64, x: f64, y: f64| json!({"occurrence": o, "point": [x, y, 0], "z": [0, 0, 1]});
-    let (b, c) = (occurrence(&s, "B"), occurrence(&s, "C"));
-    run(&mut s, "joint.create", json!({"type": "revolute", "a": at(a, 15.0, 5.0), "b": at(b, 15.0, 5.0), "name": "Hinge"}));
-    run(&mut s, "joint.create", json!({"type": "revolute", "a": at(a, 25.0, -9.0), "b": at(c, 25.0, -9.0), "name": "Spin"}));
-    run(&mut s, "joint.motion_link", json!({"a": "Hinge", "b": "Spin", "ratio": 100}));
-    s
-}
-
-#[test]
-fn coupled_joints_give_no_floor_between_positions() {
-    let mut s = geared();
-    let b = occurrence(&s, "B");
-    // 4 mm between `BB` and `BC` at both positions (the hinge turns `BB` up, away from `BC`).
-    let call = json!({"occurrence": b, "joint": "Hinge", "from": 0, "to": 3.6, "step": 3.6, "clearance": 3.9999999});
-    let r = run(&mut s, SWEEP, call);
-    let p = pair(&r, "BB", "BC");
-    assert!(p["first_contact"].is_null() && f(&p["min_clearance"]) > 3.9, "clear at both positions: {p}");
-    assert_eq!(f(&p["lower_bound_mm"]), 0.0, "{p}");
-    let text = r["warnings"][0].as_str().unwrap_or_default();
-    assert!(text.contains("`BB`") && text.contains("`BC`") && text.contains("coupled"), "{r}");
+    let r = run(&mut s, SWEEP, json!({"occurrence": b, "direction": [1, 0, 0], "from": 0, "to": 10, "step": 5}));
+    assert!(r["sampling"].as_str().unwrap_or_default().contains("5 mm"), "{r}");
 }

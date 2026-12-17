@@ -193,11 +193,9 @@ pub struct SweepClearance {
     pub refinement_truncated: bool,
     /// How long it took (ms).
     pub elapsed_ms: f64,
-    /// Present when pairs clear at every position tried may have been in contact (or closer
-    /// than `clearance`) between two of them: the sweep only samples the travel, and this names
-    /// the nearest such pair, with the floor under its distance, and says to use a smaller `step`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub warnings: Vec<String>,
+    /// What was measured, always the same in kind: only the positions tried (how many, at most
+    /// how far apart), so a closer pass between two positions is not ruled out.
+    pub sampling: String,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -222,13 +220,6 @@ pub struct SweepPair {
     /// The point on `b` that is nearest to `from`, in world coordinates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<[f64; 3]>,
-    /// For a pair never in contact at a position tried: the least it may have been apart
-    /// between two consecutive positions, in mm, from how far the two bodies travel from one
-    /// position to the next (the distance changes no faster than they move). An estimate: it
-    /// reads the travel from the bodies' poses at the two positions. Absent when the pair has
-    /// no two consecutive positions measured, or was in contact.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lower_bound_mm: Option<f64>,
     /// The runs of consecutive tried positions where they overlap or are closer than `clearance`:
     /// `[first, last]` in sweep order.
     pub overlap_intervals: Vec<[f64; 2]>,

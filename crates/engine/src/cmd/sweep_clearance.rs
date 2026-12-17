@@ -20,13 +20,9 @@ use super::CommandSpec;
 use super::clearance::PairCache;
 use crate::params::{bad, direction3, num, string_list};
 use crate::schema::clearance::MAX_CLEARANCE;
-use crate::schema::motion_analysis::DeclaredPair;
 use crate::schema::sweep_clearance::{MAX_IGNORED, MAX_STEPS, SweepClearance, SweepClearanceParams, SweepPair};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
-use between::{Dip, Placed, Unknown};
-
-mod between;
 
 const CMD: &str = "inspect.sweep_clearance";
 const CONTRACT: TypedContract<SweepClearanceParams> = TypedContract::new();
@@ -45,10 +41,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Sweep Clearance",
          ignore_after_contact?: [body, occurrence or [a, b] pair] (such pairs are not tried again after their first contact) \
          → pairs: [{a (a body of the occurrence), b, min_clearance (least distance over the positions, 0 when they overlap or touch; null when none could be measured), at (the first position where it is reached), \
          overlap_intervals: [[first, last]…] (runs of consecutive positions in contact, in sweep order), first_contact (the first position in contact, refined with contact_tolerance; null when never), unchecked_steps, \
-         from, to (where the two bodies are nearest at `at`: the point on a and on b, in world coordinates; absent when they overlap there), \
-         lower_bound_mm (only for a pair never in contact at a position tried: the least it may have been apart between two consecutive positions, from how far the bodies travel from one to the next)}] (the nearest first); \
-         warnings (only when pairs clear at every position tried may have been in contact between two of them: name them and say the step to shrink); \
-         intended?: [{a, b, reason}] (pairs declared intended, for the session or saved in the design with assembly.intended_contact.add: not tested); steps (positions tried); pairs_tested; pairs_culled (left out: their boxes, swept over the whole travel, stay farther apart than the clearance); measurements; refinement_truncated (only when true: the measurements ran out before every first_contact reached contact_tolerance, so some are the middle of a wider interval); elapsed_ms. \
+         from, to (where the two bodies are nearest at `at`: the point on a and on b, in world coordinates; absent when they overlap there)}] (the nearest first); \
+         steps (positions tried); pairs_tested; pairs_culled (left out: their boxes, swept over the whole travel, stay farther apart than the clearance); measurements; refinement_truncated (only when true: the measurements ran out before every first_contact reached contact_tolerance, so some are the middle of a wider interval); elapsed_ms; sampling (what was measured: only the positions tried, not what lies between two of them). \
          Each position is tried on a copy: the design is not changed; contact sets do not stop a joint",
     )];
 
@@ -175,8 +169,7 @@ fn measure(t: &mut Session, pairs: &[(String, String)]) -> Result<HashMap<(Strin
         if let Some(distance) = n.get("distance_mm").and_then(Value::as_f64) {
             let (a, b) = (text(n, "a"), text(n, "b"));
             // The row's points are on `a` and on `b` as it names them; kept in the order of the key.
-            let in_key_order = |p: Vec3, q: Vec3| if a <= b { [p, q] } else { [q, p] };
-            let near = point(n.get("from")).zip(point(n.get("to"))).map(|(p, q)| in_key_order(p, q));
+            let near = point(n.get("from")).zip(point(n.get("to"))).map(|(p, q)| if a <= b { [p, q] } else { [q, p] });
             seen.entry(key(&a, &b)).or_insert(Seen::Gap(Gap { distance, near }));
         }
     }
@@ -194,14 +187,9 @@ struct PairState {
     b: String,
     /// The least distance and the position it was first reached at.
     min: Option<(f64, f64)>,
-    /// The nearest points of the pair where `min` was reached, on `a` and on `b`; none when they
-    /// overlapped there or the points are not known.
+    /// The nearest points of the pair where `min` was reached, on `a` and on `b` (in the order
+    /// of the key); none when they overlapped there or the points are not known.
     near: Option<[Vec3; 2]>,
-    /// The last position and how far apart the pair was there at least (measured, or the gap of
-    /// its boxes), when it could be told.
-    prev: Option<(f64, f64)>,
-    /// The nearest the pair may have come between two consecutive positions.
-    dip: Option<Dip>,
     intervals: Vec<[f64; 2]>,
     /// The run of positions in contact being followed: its first and last.
     run: Option<(f64, f64)>,
@@ -217,21 +205,7 @@ struct PairState {
 
 impl PairState {
     fn new(a: String, b: String, ignored: bool) -> Self {
-        Self {
-            a,
-            b,
-            min: None,
-            near: None,
-            prev: None,
-            dip: None,
-            intervals: Vec::new(),
-            run: None,
-            first: None,
-            last_clear: None,
-            unchecked: 0,
-            ignored,
-            frozen: false,
-        }
+        Self { a, b, min: None, near: None, intervals: Vec::new(), run: None, first: None, last_clear: None, unchecked: 0, ignored, frozen: false }
     }
 
     fn close_run(&mut self) {
@@ -278,22 +252,6 @@ impl PairState {
     fn observe_clear(&mut self, x: f64) {
         self.close_run();
         self.last_clear = Some(x);
-    }
-}
-
-impl PairState {
-    /// Takes the step from the position before to `x`, where the pair is at least `distance`
-    /// apart (`None`: not known there): how near it may have come between the two, the bodies
-    /// travelling `travel` (infinite for `why`: not known). Called once for each position the
-    /// pair is followed at, measured or ruled out by its boxes.
-    fn step_to(&mut self, x: f64, distance: Option<f64>, travel: f64, why: Option<Unknown>) {
-        if let (Some((before, d0)), Some(d1)) = (self.prev, distance) {
-            let dip = between::dip(before, x, (d0, d1), travel, why);
-            if self.dip.is_none_or(|least| dip.floor < least.floor) {
-                self.dip = Some(dip);
-            }
-        }
-        self.prev = distance.map(|d| (x, d));
     }
 }
 
@@ -415,46 +373,6 @@ impl Scene {
     }
 }
 
-/// Whether the joints of the design move together in a way the poses cannot tell: a motion link
-/// (gears, a rack, a screw, a cam), or a closed loop of joints (more joints between some parts
-/// than a tree needs, the grounded ones taken as one). A body then goes round more than once
-/// while the joint driven goes a little.
-fn coupled(s: &Session) -> bool {
-    let asm = &s.doc.assembly;
-    if !asm.links.is_empty() {
-        return true;
-    }
-    let mut parent: HashMap<u64, u64> = HashMap::new();
-    fn find(parent: &mut HashMap<u64, u64>, x: u64) -> u64 {
-        let up = *parent.entry(x).or_insert(x);
-        if up == x {
-            return x;
-        }
-        let root = find(parent, up);
-        parent.insert(x, root);
-        root
-    }
-    // The grounded parts are one: a chain from one to another closes a loop through the ground.
-    let grounded = s.doc.occurrences.iter().filter(|o| o.grounded).map(|o| o.id);
-    let ground = u64::MAX;
-    for id in grounded {
-        parent.insert(id, ground);
-    }
-    for j in asm.joints.iter().filter(|j| !j.suppressed) {
-        let (a, b) = (find(&mut parent, j.a.occurrence), find(&mut parent, j.b.occurrence));
-        if a == b {
-            return true;
-        }
-        parent.insert(a, b);
-    }
-    false
-}
-
-/// Whether the first coordinate of the joint a sweep drives is an angle.
-fn joint_is_angle(s: &Session, motion: &Motion) -> bool {
-    matches!(motion, Motion::Joint { id } if s.doc.assembly.joints.iter().any(|j| j.id == *id && j.kind.is_angle(0)))
-}
-
 fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
     let started = web_time::Instant::now();
     let number = |k: &str| num(p, k).ok_or_else(|| bad(CMD, format!("`{k}` must be a finite number")));
@@ -561,7 +479,7 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
     let mut kept: Vec<Session> = Vec::new();
     let box_limit = kept_box_limit();
     let is_slide = matches!(motion, Motion::Slide { .. });
-    let (joint_rows, joint_travels, joint_whys): (Vec<Vec<Aabb3>>, Vec<Vec<f64>>, Vec<Option<Unknown>>) = match &motion {
+    let joint_rows: Vec<Vec<Aabb3>> = match &motion {
         Motion::Slide { direction, .. } => {
             let (lowest, highest) = positions.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &x| (lo.min(x), hi.max(x)));
             for b in scene.solid().filter(|b| relevant.contains(b.name.as_str())) {
@@ -573,18 +491,11 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
                 };
                 swept.insert(b.name.clone(), reach);
             }
-            (Vec::new(), Vec::new(), Vec::new())
+            Vec::new()
         }
         Motion::Joint { .. } => {
             let keep = MAX_KEPT_PLACEMENTS.checked_div(moving.len()).unwrap_or(0);
             let mut rows: Vec<Vec<Aabb3>> = Vec::with_capacity(positions.len().min(box_limit.checked_div(body_count).unwrap_or(0)));
-            // How far each body travels from the position before, with why that is not known
-            // when it is not (a link or a loop couples the joints, or a turn too wide to read).
-            let mut travels: Vec<Vec<f64>> = Vec::new();
-            let mut whys: Vec<Option<Unknown>> = Vec::with_capacity(positions.len());
-            let mut before: Vec<Option<Placed>> = vec![None; body_count];
-            let (linked, angular) = (coupled(s), joint_is_angle(s, &motion));
-            let mut last_x: Option<f64> = None;
             for &x in &positions {
                 if cancelled() {
                     return Err(bad(CMD, "cancelled"));
@@ -593,41 +504,23 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
                 let at = t.world_state()?;
                 let keep_row = (rows.len() + 1).saturating_mul(body_count) <= box_limit;
                 let mut row = if keep_row { vec![Aabb3::EMPTY; body_count] } else { Vec::new() };
-                let why =
-                    if linked { Some(Unknown::Coupled) } else { last_x.filter(|last| angular && (x - last).abs() >= 180.0).map(|_| Unknown::Turn) };
-                let mut travel = if keep_row { vec![f64::INFINITY; body_count] } else { Vec::new() };
                 for b in at.bodies.iter().filter(|b| !b.body.is_mesh() && relevant.contains(b.name.as_str())) {
                     let exact = b.body.exact_bounds().ok();
-                    let bx = exact.unwrap_or_else(|| b.outline_bounds());
-                    if let Some(&id) = body_index.get(&b.name) {
-                        if keep_row && let Some(eb) = exact {
-                            row[id] = eb;
-                        }
-                        let now = Placed::new(*b.source_transform, bx);
-                        if let Some(slot) = travel.get_mut(id) {
-                            *slot = match (before.get(id).copied().flatten(), why) {
-                                (Some(was), None) => was.travel_to(&now),
-                                (None, _) | (_, Some(_)) => f64::INFINITY,
-                            };
-                        }
-                        if let Some(slot) = before.get_mut(id) {
-                            *slot = Some(now);
-                        }
+                    if keep_row && let (Some(&id), Some(eb)) = (body_index.get(&b.name), exact) {
+                        row[id] = eb;
                     }
+                    let bx = exact.unwrap_or_else(|| b.outline_bounds());
                     let entry = swept.entry(b.name.clone()).or_insert(Aabb3::EMPTY);
                     *entry = entry.union(&bx);
                 }
-                last_x = Some(x);
-                whys.push(why);
                 if keep_row {
                     rows.push(row);
-                    travels.push(travel);
                 }
                 if kept.len() < keep {
                     kept.push(t);
                 }
             }
-            (rows, travels, whys)
+            rows
         }
     };
     #[cfg(test)]
@@ -643,17 +536,6 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let pairs_culled = (moving.len() * candidates.len()).saturating_sub(tested.len());
-    // Pairs declared intended, for the session or saved in the design (#32248), are not tested:
-    // listed apart, with why.
-    let declared = super::interference::Declared::new(s);
-    let mut intended = Vec::new();
-    tested.retain(|(a, b)| match declared.reason(a, b) {
-        Some(reason) => {
-            intended.push(DeclaredPair { a: a.clone(), b: b.clone(), reason: reason.to_string() });
-            false
-        }
-        None => true,
-    });
     if tested.len() > MAX_PAIRS {
         return Err(bad(CMD, format!("{} pairs to test, at most {MAX_PAIRS}: narrow `against`", tested.len())));
     }
@@ -675,22 +557,6 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
             PairState::new(a.clone(), b.clone(), ignored)
         })
         .collect();
-    // How far the two bodies of a pair travel from the position before to `x` (step `step`), and
-    // why not when that is not known: a slide moves the occurrence by the step, a joint sweep
-    // read it from the poses of the box pass.
-    let pair_travel = |step: usize, x: f64, (a, b): (usize, usize)| -> (f64, Option<Unknown>) {
-        if is_slide {
-            let before = step.checked_sub(1).and_then(|k| positions.get(k)).copied();
-            return (before.map_or(0.0, |was| (x - was).abs()), None);
-        }
-        if let Some(why) = joint_whys.get(step).copied().flatten() {
-            return (f64::INFINITY, Some(why));
-        }
-        match joint_travels.get(step).and_then(|row| Some(*row.get(a)? + *row.get(b)?)) {
-            Some(t) => (t, None),
-            None => (f64::INFINITY, Some(Unknown::Large)),
-        }
-    };
     let pair_ids: Vec<(usize, usize)> =
         tested.iter().map(|(a, b)| (*body_index.get(a).unwrap_or(&usize::MAX), *body_index.get(b).unwrap_or(&usize::MAX))).collect();
     let mut measurements = 0usize;
@@ -752,29 +618,14 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
             if st.frozen {
                 continue;
             }
-            let pair = pair_ids.get(p).copied().unwrap_or((usize::MAX, usize::MAX));
-            let (travel, why) = pair_travel(step, x, pair);
             if measure_iter.next_if_eq(&p).is_some() {
                 let observed = seen.get(&key(&st.a, &st.b)).copied().unwrap_or(Seen::Unchecked);
-                st.step_to(
-                    x,
-                    match observed {
-                        Seen::Gap(g) => Some(g.distance),
-                        Seen::Overlap => Some(0.0),
-                        Seen::Unchecked => None,
-                    },
-                    travel,
-                    why,
-                );
                 if st.observe(x, observed, threshold) && st.ignored {
                     st.close_run();
                     st.frozen = true;
                 }
             } else {
                 st.observe_clear(x);
-                // Ruled out by its boxes, which are no nearer than the bodies: the gap is a floor.
-                let gap = row_ref.and_then(|row| Some(box_gap(row.get(pair.0)?, row.get(pair.1)?)));
-                st.step_to(x, gap, travel, why);
             }
         }
     }
@@ -847,23 +698,11 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let mut pairs: Vec<SweepPair> = Vec::new();
-    // Pairs never in contact at a position tried that may have been, or come as near as `clearance`,
-    // between two positions.
-    let mut unproven: Vec<(String, String, Dip)> = Vec::new();
     for ((st, first), bracket) in states.into_iter().zip(first_contacts).zip(brackets) {
         let first_contact = match bracket {
             Some((lo, hi)) => Some((lo + hi) / 2.0),
             None => first,
         };
-        // A pair with a position that could not be measured has no floor: `unchecked_steps` says so.
-        let dip = st.dip.filter(|_| st.first.is_none() && st.unchecked == 0);
-        // Only when the floor is under the nearest position tried: otherwise nothing is hidden.
-        if let Some(d) = dip
-            && d.floor <= threshold
-            && st.min.is_some_and(|(least, _)| d.floor < least - 1e-9)
-        {
-            unproven.push((st.a.clone(), st.b.clone(), d));
-        }
         // The points are in the order of the pair's key; the reply gives them as `a` and `b`.
         let [near_a, near_b] = match st.near {
             Some([p, q]) if st.a <= st.b => [Some([p.x, p.y, p.z]), Some([q.x, q.y, q.z])],
@@ -877,13 +716,11 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
             at: st.min.map(|(_, at)| at),
             from: near_a,
             to: near_b,
-            lower_bound_mm: dip.map(|d| d.floor),
             overlap_intervals: st.intervals,
             first_contact,
             unchecked_steps: st.unchecked,
         });
     }
-    let warnings: Vec<String> = between::warning(&unproven, threshold, step).into_iter().collect();
     pairs.sort_by(|x, y| match (x.min_clearance, y.min_clearance) {
         (Some(m), Some(n)) => m.total_cmp(&n).then_with(|| (&x.a, &x.b).cmp(&(&y.a, &y.b))),
         (Some(_), None) => std::cmp::Ordering::Less,
@@ -893,13 +730,20 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
     let reply = SweepClearance {
         pairs_tested: pairs.len(),
         pairs,
-        intended,
         steps: positions.len(),
         pairs_culled,
         measurements,
         refinement_truncated,
         elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
-        warnings,
+        sampling: format!(
+            "Measured only at the {} positions tried, at most {step} {} apart: a closer pass between two positions is not ruled out.",
+            positions.len(),
+            if matches!(&motion, Motion::Joint { id } if s.doc.assembly.joints.iter().any(|j| j.id == *id && j.kind.is_angle(0))) {
+                "degrees"
+            } else {
+                "mm"
+            }
+        ),
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| bad(CMD, e.to_string()))
