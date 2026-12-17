@@ -240,7 +240,7 @@ fn entry_point(body: &Body, at: Vec3, dir: Vec3) -> Option<Vec3> {
             if body.material_sides_at(at, dir).is_ok_and(|sides| sides.positive) {
                 Some(at)
             } else {
-                let step = (body.size() * 1e-5).max(body.record().tolerance * 4.0).max(1e-5);
+                let step = (body.size() * 1e-5).max(body.tolerance() * 4.0).max(1e-5);
                 body.fire_ray(at + dir * step, dir).ok().flatten().map(|hit| hit.point)
             }
         }
