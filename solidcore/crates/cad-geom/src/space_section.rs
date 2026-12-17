@@ -542,37 +542,19 @@ pub fn span_beziers(span: &PathSpan) -> Option<Vec<SpaceBezier>> {
 
 /// The parameters on the open segment `given` of the ends of `part`, a part of it. A segment that
 /// touches itself in the frame has a point at more than one parameter, so each end's candidates
-/// are the closest point, the closest on each eighth of the segment, and the segment's own end
-/// it lies on (each within `off`). Of the pairings of those, the one whose part of `given`, run
-/// from the start's parameter to the end's, passes through `part`'s points a quarter, half and
-/// three quarters along it (within `off`, whatever either is parameterised by) and sets off and
-/// arrives the way `part` does: its tangents at both ends not against `part`'s. `None` when none
-/// does: the part cannot be placed on its span.
+/// are those of [`params_near`]. Of the pairings of those, the one whose part of `given`, run from
+/// the start's parameter to the end's, passes through `part`'s points a quarter, half and three
+/// quarters along it in that order (within `off`, whatever either is parameterised by) and sets
+/// off and arrives the way `part` does: its tangents at both ends not against `part`'s. The order
+/// matters where the part is a loop (its ends meet in the frame): the loop run backwards passes
+/// through the same points and, where it touches itself at a sharp turn, sets off and arrives
+/// nearly as the loop run forwards does; only the order it meets its inside points in tells them
+/// apart. `None` when no pairing does: the part cannot be placed on its span.
 fn open_part_params(given: &Seg2, part: &Seg2, off: f64) -> Option<(f64, f64)> {
-    let candidates = |p: Vec2| {
-        let mut ts = vec![given.closest_param(p)];
-        let mut add = |t: f64| {
-            if given.point_at(t).dist(p) <= off && !ts.iter().any(|u| (u - t).abs() <= END) {
-                ts.push(t);
-            }
-        };
-        for k in 0..8 {
-            let (a, b) = (f64::from(k) / 8.0, f64::from(k + 1) / 8.0);
-            add(param_of_part(
-                given,
-                a,
-                b,
-                given.part(a, b).closest_param(p),
-            ));
-        }
-        for (end, t) in [(given.start(), 0.0), (given.end(), 1.0)] {
-            if p.dist(end) <= off {
-                add(t);
-            }
-        }
-        ts
-    };
-    let (starts, ends) = (candidates(part.start()), candidates(part.end()));
+    let (starts, ends) = (
+        params_near(given, part.start(), off),
+        params_near(given, part.end(), off),
+    );
     let inside = [0.25, 0.5, 0.75].map(|t| part.point_at(t));
     for &t0 in &starts {
         for &t1 in &ends {
@@ -586,12 +568,48 @@ fn open_part_params(given: &Seg2, part: &Seg2, off: f64) -> Option<(f64, f64)> {
             };
             let along_way = !(along.start_tangent().dot(part.start_tangent()) < 0.0)
                 && !(along.end_tangent().dot(part.end_tangent()) < 0.0);
-            if along_way && inside.iter().all(|p| along.distance_to(*p) <= off) {
+            if along_way && passes_in_order(&along, &inside, off) {
                 return Some((t0, t1));
             }
         }
     }
     None
+}
+
+/// The parameters on `seg` of `p` (each within `off`): its closest point, the closest on each
+/// eighth of the segment, and the segment's own end it lies on. A segment that touches itself has
+/// its points there at more than one parameter, and one closest point would name only one of them.
+fn params_near(seg: &Seg2, p: Vec2, off: f64) -> Vec<f64> {
+    let mut ts = vec![seg.closest_param(p)];
+    let mut add = |t: f64| {
+        if seg.point_at(t).dist(p) <= off && !ts.iter().any(|u| (u - t).abs() <= END) {
+            ts.push(t);
+        }
+    };
+    for k in 0..8 {
+        let (a, b) = (f64::from(k) / 8.0, f64::from(k + 1) / 8.0);
+        add(param_of_part(seg, a, b, seg.part(a, b).closest_param(p)));
+    }
+    for (end, t) in [(seg.start(), 0.0), (seg.end(), 1.0)] {
+        if p.dist(end) <= off {
+            add(t);
+        }
+    }
+    ts
+}
+
+/// Whether `seg` passes through `points` (each within `off`) one after another: each at a
+/// parameter past the one before's. Where `seg` touches itself a point has several parameters
+/// ([`params_near`]), and the earliest past the one before keeps every later choice open.
+fn passes_in_order(seg: &Seg2, points: &[Vec2], off: f64) -> bool {
+    let mut last = f64::NEG_INFINITY;
+    points.iter().all(|&p| {
+        let next = params_near(seg, p, off)
+            .into_iter()
+            .filter(|&t| t > last && seg.point_at(t).dist(p) <= off)
+            .min_by(f64::total_cmp);
+        next.map(|t| last = t).is_some()
+    })
 }
 
 /// The parameter on `given` of the point at `s` on `given.part(a, b)`. A conic's part is in
