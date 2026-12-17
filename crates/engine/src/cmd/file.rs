@@ -2911,8 +2911,9 @@ fn nothing_at(path: &str) -> bool {
 /// CAD program reaches the design reader because nothing else claims it, and its words about a
 /// "design container" or an environment resource say nothing of that. An importer plugin can add
 /// support for the format (Preferences › Plugins) (#19238). A path that names no file is said to
-/// be not found, whatever its extension (#28160).
-fn unreadable_design(path: &str, reason: &str) -> EngineError {
+/// be not found, whatever its extension (#28160). The reader's words follow only where they say
+/// something of the file: not for one that is no design at all (#33751).
+fn unreadable_design(path: &str, error: &solidcraft_io::IoError) -> EngineError {
     if let Some(error) = lock_file_advice(path) {
         return error;
     }
@@ -2927,11 +2928,12 @@ fn unreadable_design(path: &str, reason: &str) -> EngineError {
     }
     let extension = std::path::Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or_default();
     if solidcraft_io::is_design_path(path) || solidcraft_io::is_drawing_path(path) {
-        return EngineError::Other(format!("{path}: {reason}"));
+        return EngineError::Other(format!("{path}: {error}"));
     }
+    let reason = if matches!(error, solidcraft_io::IoError::NotADesign(_)) { String::new() } else { format!(" ({error})") };
     let kind = if extension.is_empty() { "this file".to_string() } else { format!(".{extension} files") };
     EngineError::Other(format!(
-        "{path}: SolidCraft can't open {kind}; export STEP (or another format it opens) from the program that made it, or an importer plugin can add this format (Preferences › Plugins) ({reason})"
+        "{path}: SolidCraft can't open {kind}; export STEP (or another format it opens) from the program that made it, or an importer plugin can add this format (Preferences › Plugins){reason}"
     ))
 }
 
@@ -2942,7 +2944,7 @@ fn unreadable_design(path: &str, reason: &str) -> EngineError {
 fn read_design(s: &mut Session, path: &str, verify: bool, show: bool) -> Result<(solidcraft_io::DesignFile, Option<solidcraft_io::UnreadStale>)> {
     let preview = s.open_preview.take();
     let file = solidcraft_io::read_design_file_to_open(path, preview, verify, show);
-    let (mut file, unread) = file.map_err(|e| unreadable_design(path, &e.to_string()))?;
+    let (mut file, unread) = file.map_err(|e| unreadable_design(path, &e))?;
     if let Some(stem) = default_name_for(&file.doc.name, path) {
         file.doc.name = stem;
     }

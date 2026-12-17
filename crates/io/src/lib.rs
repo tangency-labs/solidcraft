@@ -421,6 +421,10 @@ pub enum IoError {
     Empty,
     #[error("{0}")]
     Invalid(String),
+    /// Read as a design, a file that is none at all (not text, or text that is no JSON object):
+    /// what the design reader said of it, which tells a user nothing about the file.
+    #[error("{0}")]
+    NotADesign(String),
     #[error(transparent)]
     Kernel(#[from] solidcraft_kernel::KernelError),
     #[error(transparent)]
@@ -2870,12 +2874,19 @@ pub fn read_design(bytes: &[u8]) -> Result<Document> {
             "this is a DWG file, which SolidCraft can't read: export the model as STEP and open that, or the drawing as DXF and use Insert DXF in a sketch".into(),
         ));
     }
-    let s = std::str::from_utf8(bytes).map_err(|_| IoError::Invalid("design file is not UTF-8 JSON".into()))?;
+    let s = std::str::from_utf8(bytes).map_err(|_| IoError::NotADesign("design file is not UTF-8 JSON".into()))?;
     // Only a file that isn't a design pays for asking whether it is a drawing.
     Document::from_json(s).map_err(|e| match file_kind(bytes) {
         Ok(FileKind::Drawing) => IoError::Invalid("this file is a SolidCraft drawing, not a design: open it as a drawing".into()),
+        _ if !starts_as_json_object(s) => IoError::NotADesign(e.to_string()),
         _ => e.into(),
     })
+}
+
+/// Whether text begins as a JSON object does: a brace, then a key, the closing brace or the end.
+/// A design cut short or damaged further on still does; a web page or an RTF document does not.
+fn starts_as_json_object(text: &str) -> bool {
+    text.trim_start().strip_prefix('{').is_some_and(|rest| matches!(rest.trim_start().chars().next(), None | Some('"' | '}')))
 }
 
 /// A design an importer plugin wrote from a file the user chose. It is already in memory, so the
