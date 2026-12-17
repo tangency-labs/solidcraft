@@ -47,6 +47,128 @@ use solidcore_ops::{
 };
 
 #[test]
+fn the_wall_edges_of_a_scalloped_knob_round_without_setbacks() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::{blend_with_turns, EdgeTurn};
+
+    all_fixes();
+    let options = BlendOptions {
+        edge_overflow: EdgeOverflow::RollPast,
+        ..BlendOptions::default()
+    };
+    let mut knob = make_cylinder([0.0; 3], 20.0, 15.0).unwrap();
+    let directions = [0, 1, 2, 3, 4].map(|i| det::sin_cos(f64::from(i) * (2.0 * PI / 5.0)));
+    for (sin, cos) in directions {
+        let cutter = make_cylinder([-20.0 * sin, 20.0 * cos, 2.0], 8.0, 13.0).unwrap();
+        knob = boolean(knob, cutter, BooleanOp::Subtract).unwrap().unwrap();
+        let floor = edge_at(&knob, [-12.0 * sin, 12.0 * cos, 2.0]);
+        blend_with(
+            &knob,
+            Blend::Round,
+            &[floor],
+            &[5.0],
+            &[],
+            Corners::Filled,
+            options,
+        )
+        .expect("scallop floor round");
+    }
+
+    let (k, brep) = kernel_copy(&knob);
+    let top = brep
+        .face_list()
+        .iter()
+        .copied()
+        .find(|&face| {
+            let bounds = face_bounding_box(&k, &brep, face, true).unwrap();
+            (bounds.min().z - 15.0).abs() <= brep.tolerance()
+                && (bounds.max().z - 15.0).abs() <= brep.tolerance()
+        })
+        .unwrap();
+    let rim: Vec<_> = brep
+        .edge_list()
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &e)| {
+            edge::faces(&brep, e, None)
+                .unwrap()
+                .contains(&top)
+                .then_some(i)
+        })
+        .collect();
+    let before_top = knob.to_smb(false).unwrap();
+    let wall_picks = [
+        [4.473876387913635, -19.493189325137877, 9.25],
+        [5.915690347365307, -19.10509280364259, 3.460407943693885],
+        [11.755705045849467, -16.18033988749896, 2.0],
+        [16.34197486735401, -11.529952341957259, 3.4604104363914674],
+        [17.15662089644939, -10.27863606786021, 9.25],
+    ];
+    let walls = wall_picks.map(|pick| nearest_edge(&knob, pick));
+    blend_with(
+        &knob,
+        Blend::Round,
+        &rim,
+        &[3.5],
+        &[],
+        Corners::Filled,
+        options,
+    )
+    .expect("top face round");
+
+    // The top round makes two mitre seams reached by the wall picks. The app rebuilds
+    // the corner by blending the rim and the five original wall edges together.
+    let edges: Vec<_> = rim.iter().copied().chain(walls).collect();
+    assert_eq!(
+        edges
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        edges.len()
+    );
+    let before = volume(&knob);
+    let mut turns = vec![
+        EdgeTurn {
+            turn: Turn::Mitre,
+            group: 0
+        };
+        rim.len()
+    ];
+    turns.extend(
+        [EdgeTurn {
+            turn: Turn::MitreFirst,
+            group: 1,
+        }; 5],
+    );
+    for radius in [1.0, 0.5, 0.25] {
+        let body = Body::from_smb(before_top.clone(), false).unwrap();
+        let mut radii = vec![3.5; rim.len()];
+        radii.extend([radius; 5]);
+        let made = blend_with_turns(
+            &body,
+            Blend::Round,
+            &edges,
+            &radii,
+            &turns,
+            &[],
+            Corners::Filled,
+            BlendOptions {
+                turn: Turn::MitreFirst,
+                ..BlendOptions::default()
+            },
+        )
+        .unwrap_or_else(|error| panic!("wall round R{radius}: {error:?}"));
+        assert_eq!(made.dropped, vec![false; edges.len()]);
+        body.check_solid().unwrap();
+        let check = body.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "R{radius}: {check:?}");
+        assert_eq!(body.solid_count().unwrap(), 1);
+        assert_eq!(body.to_record().unwrap().0.shells.len(), 1);
+        assert!(volume(&body) < before, "R{radius}");
+    }
+}
+
+#[test]
 fn a_slotted_sphere_with_rounded_rims_can_round_its_floor_ring() {
     use solidcore::surface::procedural_blend::exact::ExactClass;
     use solidcore::topology::face::p2 as face;
