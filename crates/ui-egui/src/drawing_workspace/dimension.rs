@@ -37,7 +37,7 @@ use crate::{
     ui_kit::{self, Button},
 };
 
-const COMMAND: &str = "drawing.dimension.add";
+pub(super) const COMMAND: &str = "drawing.dimension.add";
 /// How finely a preview's curves and letters are flattened, on paper: finer than the sheet needs at
 /// any zoom it shows a dimension being placed at.
 const PREVIEW_TOLERANCE_MM: f64 = 0.01;
@@ -115,13 +115,13 @@ pub(crate) fn set_overall(app: &mut SolveApp, on: bool) -> bool {
 }
 
 /// The dimension the picks make with the pointer at `at`, drawn as it will be placed.
-struct Preview {
-    at: Vec2,
+pub(super) struct Preview {
+    pub(super) at: Vec2,
     /// The dimension alone on its sheet, as the sheet will draw it once placed.
-    marks: Option<crate::drawing_sheet_page::Marks>,
+    pub(super) marks: Option<crate::drawing_sheet_page::Marks>,
     /// Why the engine won't place it here, when it won't (#20181): the panel says so before the
     /// click, where the preview would otherwise just be missing.
-    refused: Option<String>,
+    pub(super) refused: Option<String>,
 }
 
 /// A picked stroke [`shape_of`](super::edge_pick::shape_of) finds neither straight nor round, as round when the engine measures
@@ -415,10 +415,16 @@ fn params_for(app: &SolveApp, draft: &Draft, at: Vec2) -> Option<Value> {
 /// group from the same layout, at its paper size, so the preview is what the click places.
 fn preview(app: &mut SolveApp, draft: &Draft, at: Vec2) -> Option<Preview> {
     let params = params_for(app, draft, at)?;
-    Some(match solidcraft_engine::cmd::drawing_dimension_preview(&app.session, &params) {
+    Some(laid_out(app, &params, at))
+}
+
+/// `drawing.dimension.add`'s `params` laid out with the pointer at `at` as the placed dimension will
+/// be, adding nothing: the preview of the Dimension tool and of the Ordinate and Baseline tools.
+pub(super) fn laid_out(app: &SolveApp, params: &Value, at: Vec2) -> Preview {
+    match solidcraft_engine::cmd::drawing_dimension_preview(&app.session, params) {
         Ok(scene) => Preview { at, marks: Some(crate::drawing_sheet_page::Marks::of(&scene, 0, PREVIEW_TOLERANCE_MM)), refused: None },
         Err(error) => Preview { at, marks: None, refused: Some(reason(&error)) },
-    })
+    }
 }
 
 /// Adds the dimension the picks make with its text at `at`, as a click there does; on a refusal the

@@ -732,6 +732,8 @@ pub const SECTIONS: &[Section] = &[
             "drawing.dimension.from_model.planned",
             "drawing.hole_callout.planned",
             "drawing.dimension.chain",
+            "drawing.dimension.ordinate",
+            "drawing.dimension.baseline",
             "drawing.dimension.suggest",
         ],
     },

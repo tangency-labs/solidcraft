@@ -36,8 +36,8 @@ use crate::drawing_view::Room;
 use crate::params::bad;
 use crate::schema::drawing_dimension::{
     AddParams, ArrowResult, BendParam, CandidateResult, CornerParam, DimensionLayoutResult, DimensionResult, DimensionSet, EdgeParam, EditParams,
-    EditResult, FaceParam, FlatPlaceParam, InspectParams, KindParam, MemberResult, OverallAxis, PickParam, RepairParams, SilhouetteParam, SlotParam,
-    ToleranceParam,
+    EditResult, FaceParam, FlatPlaceParam, InspectParams, KindParam, MemberResult, OriginSet, OverallAxis, PickParam, RepairParams, SilhouetteParam,
+    SlotParam, ToleranceParam,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -106,7 +106,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&EDIT_CONTRACT)
         .output(output_schema_for::<EditResult>)
         .params(
-            "dimension: its id; set: {offset_mm?: signed, as add's, on the view's own axes (positive above or left, and a turned view turns those sides with it; an ordinate set uses the other side, or moves closer, where its own would lie over another view or off the paper), text?: centred or {at: [x, y]}, decimals?: 0..6, text_height?: the height its text is set at, in millimetres, 1 to 50, or null to set it at the drawing's again, length_format?: decimal or fractional_inch, or null to write its length as the drawing does again, fraction_denominator?: 2, 4, 8, 16, 32 or 64 (alone, the fraction of a fractional one), override_text?: its text ({value} is its measured number as it reads alone, {{ and }} \n             a brace each; without {value} it is shown instead of the number), or null to show the number again; first_end?, second_end?: as add's, each filled_arrow, closed_arrow, open_arrow, oblique, dot, open_circle or none, or null for its sheet's; tolerance?: {plus, minus}, {upper, lower}, {fit: \"H7\"}, or null to remove it; direction?, reading?: a linear or length dimension's, reading? and other_side?: an angle's, diameter?: a \n             radial dimension's, direction?: a chain's, a set's or a silhouettes one's, targets?: a set's {remove?: [numbers from 0, \n             each once], add?: [corners]}, taken out first, then added after the rest, the set kept as one dimension; a drag (not a \n             set's yet), instead of offset_mm and text: text_to_mm?: [x, y], where its text's centre goes, or line_through_mm?: [x, y], \n             a point its line, arc or leader (a baseline set's nearest line, the end of an ordinate set's leaders) passes through, each in paper mm from the sheet's lower-left corner, as inspect's layout} → \n             {dimension, changed: [fields]}. For cylinder, faces and silhouettes dimensions, a drag can refuse a line between the measured ends. If so, place it past an end. What it measures stays, a set's targets aside: to measure something else, add a new \n             one; a set its view can't measure after the change, or a target on a part the view doesn't draw, is refused. One undo \n             step, none when nothing changes; no model is evaluated.",
+            "dimension: its id; set: {offset_mm?: signed, as add's, on the view's own axes (positive above or left, and a turned view turns those sides with it; an ordinate set uses the other side, or moves closer, where its own would lie over another view or off the paper), text?: centred or {at: [x, y]}, decimals?: 0..6, text_height?: the height its text is set at, in millimetres, 1 to 50, or null to set it at the drawing's again, length_format?: decimal or fractional_inch, or null to write its length as the drawing does again, fraction_denominator?: 2, 4, 8, 16, 32 or 64 (alone, the fraction of a fractional one), override_text?: its text ({value} is its measured number as it reads alone, {{ and }} \n             a brace each; without {value} it is shown instead of the number), or null to show the number again; first_end?, second_end?: as add's, each filled_arrow, closed_arrow, open_arrow, oblique, dot, open_circle or none, or null for its sheet's; tolerance?: {plus, minus}, {upper, lower}, {fit: \"H7\"}, or null to remove it; direction?, reading?: a linear or length dimension's, reading? and other_side?: an angle's, diameter?: a \n             radial dimension's, direction?: a chain's, a set's or a silhouettes one's, targets?: a set's {remove?: [numbers from 0, \n             each once], add?: [corners]}, taken out first, then added after the rest, the set kept as one dimension; origin?: a set's, \n             {target: n} to make its target n the origin (the old origin takes its place) or a corner to move the origin onto, not with \n             targets; a drag (not a \n             set's yet), instead of offset_mm and text: text_to_mm?: [x, y], where its text's centre goes, or line_through_mm?: [x, y], \n             a point its line, arc or leader (a baseline set's nearest line, the end of an ordinate set's leaders) passes through, each in paper mm from the sheet's lower-left corner, as inspect's layout} → \n             {dimension, changed: [fields]}. For cylinder, faces and silhouettes dimensions, a drag can refuse a line between the measured ends. If so, place it past an end. What it measures stays, a set's targets aside: to measure something else, add a new \n             one; a set its view can't measure after the change, or a target on a part the view doesn't draw, is refused. One undo \n             step, none when nothing changes; no model is evaluated.",
         ),
     CommandSpec::new(REPAIR, "Repair Drawing Dimension", crate::checked!("drawing.dimension.repair", repair)).begins_edit()
         .icon("dimension")
@@ -745,22 +745,17 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
                     })?;
                 (dimension.view, kept)
             };
-            // Named as add names them, among the bodies this view draws (#25952). The drawing
-            // borrow ended above, so the view can be resolved before the picks borrow `s`.
-            let drawn = {
-                let record = s.drawing(EDIT)?;
-                record.resolve_view(view).ok()
-            }
-            .map(|resolved| crate::drawing_view::DrawnView::new(s, resolved));
-            let name = |c: &CornerParam| {
-                s.doc
-                    .corner_reference_on(&s.model, &c.pick, &c.path, drawn.as_ref().map(|d| &d.view), |body| {
-                        body_is_drawn(drawn.as_ref(), &c.path, body)
-                    })
-                    .map_err(|why| bad(EDIT, why.to_string()))
-            };
-            let added = targets.add.iter().map(name).collect::<Result<Vec<_>>>()?;
+            let added = named_corners(s, view, &targets.add)?;
             Some(kept.into_iter().chain(added).collect::<Vec<_>>())
+        }
+    };
+    // A set's origin (#33833) is its own edit, so a target's number is its number in the set as it is.
+    let (origin, targets) = match &set.origin {
+        None => (None, targets),
+        Some(_) if set.targets.is_some() => return Err(bad(EDIT, "`origin` and `targets` are separate edits")),
+        Some(given) => {
+            let (origin, targets) = new_origin(s, id, given)?;
+            (Some(origin), targets)
         }
     };
     // On a staged copy first: a set's new targets are read before they are kept, as add reads a new
@@ -770,10 +765,11 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     let drawing = s.drawing(EDIT)?;
     let view = drawing.dimension(id).ok_or_else(|| no_dimension(EDIT, id))?.view;
     let broken = drawing.view(view).is_some_and(|view| view.breaks.is_some());
-    if targets.is_some() || drag.is_some() || broken {
+    let members = targets.is_some() || origin.is_some();
+    if members || drag.is_some() || broken {
         let mut staged = Drawing::clone(s.drawing(EDIT)?);
-        change(&mut staged, id, set, targets.clone(), None, tolerance.clone())?;
-        if targets.is_some() {
+        change(&mut staged, id, set, Members { origin: origin.clone(), targets: targets.clone() }, None, tolerance.clone())?;
+        if members {
             let dimension = staged.dimension(id).ok_or_else(|| no_dimension(EDIT, id))?;
             check_drawn(s, &staged, dimension.view, dimension.kind.references(), EDIT)?;
             let read = crate::drawing_view::ViewSessions::new(s)
@@ -798,9 +794,50 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
             placed = Some(drag_on_sheet(s, &staged, id, drag, EDIT)?);
         }
     }
-    let changed = s.edit_drawing(EDIT, |d| change(d, id, set, targets, placed, tolerance))?;
+    let changed = s.edit_drawing(EDIT, |d| change(d, id, set, Members { origin, targets }, placed, tolerance))?;
     let reply = EditResult { dimension: ids::encode(id), changed, param_warnings: Vec::new() };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+}
+
+/// Corners named as add names them, among the bodies view `view` draws (#25952).
+fn named_corners(s: &Session, view: u64, corners: &[CornerParam]) -> Result<Vec<ModelPoint>> {
+    let drawn = s.drawing(EDIT)?.resolve_view(view).ok().map(|resolved| crate::drawing_view::DrawnView::new(s, resolved));
+    let name = |c: &CornerParam| {
+        s.doc
+            .corner_reference_on(&s.model, &c.pick, &c.path, drawn.as_ref().map(|d| &d.view), |body| body_is_drawn(drawn.as_ref(), &c.path, body))
+            .map_err(|why| bad(EDIT, why.to_string()))
+    };
+    corners.iter().map(name).collect()
+}
+
+/// Set `id`'s new origin as `given` names it, and its whole new list of targets when that changes too:
+/// target n as the origin, with the old origin in n's place (Make Origin), or a corner, the targets as
+/// they are.
+fn new_origin(s: &Session, id: u64, given: &OriginSet) -> Result<(ModelPoint, Option<Vec<ModelPoint>>)> {
+    let dimension = s.drawing(EDIT)?.dimension(id).ok_or_else(|| no_dimension(EDIT, id))?;
+    let (DimensionKind::Baseline { origin, targets, .. } | DimensionKind::Ordinate { origin, targets, .. }) = &dimension.kind else {
+        return Err(bad(EDIT, "`origin` is a set's"));
+    };
+    match given {
+        OriginSet::Target(number) => {
+            let last = targets.len().saturating_sub(1);
+            let mut targets = targets.clone();
+            let slot = targets.get_mut(number.target).ok_or_else(|| bad(EDIT, format!("`origin.target` numbers this set's targets, 0 to {last}")))?;
+            let made = std::mem::replace(slot, origin.clone());
+            Ok((made, Some(targets)))
+        }
+        OriginSet::Corner(corner) => {
+            let named = named_corners(s, dimension.view, std::slice::from_ref(corner))?;
+            let origin = named.into_iter().next().ok_or_else(|| bad(EDIT, "`origin` names no corner"))?;
+            Ok((origin, None))
+        }
+    }
+}
+
+/// What a set's edit makes its origin and its whole list of targets, each when it changes them.
+struct Members {
+    origin: Option<ModelPoint>,
+    targets: Option<Vec<ModelPoint>>,
 }
 
 /// Converts `param` from `units` (or degrees for an angle) into internal units and validates it for
@@ -945,14 +982,14 @@ fn outside_the_flat(s: &Session, drawing: &Drawing, view: u64, direction: Linear
     Some(if high <= -low { high * factor + DEFAULT_OFFSET_MM } else { low * factor - DEFAULT_OFFSET_MM })
 }
 
-/// `set` made on dimension `id` of `d`, `targets` being a set's whole new list of targets when it
-/// changes them (counted and named by `edit`, before this), with a drag's offset and text place when
-/// `placed`: the fields it changes, by name.
+/// `set` made on dimension `id` of `d`, `members` being a set's new origin and whole new list of
+/// targets where it changes them (counted and named by `edit`, before this), with a drag's offset and
+/// text place when `placed`: the fields it changes, by name.
 fn change(
     d: &mut Drawing,
     id: u64,
     set: &DimensionSet,
-    mut targets: Option<Vec<ModelPoint>>,
+    members: Members,
     placed: Option<(f64, TextPlace)>,
     tolerance: Option<Option<DimensionTolerance>>,
 ) -> Result<Vec<String>> {
@@ -1030,13 +1067,16 @@ fn change(
             }
             *direction = set.direction.unwrap_or(*direction);
         }
-        DimensionKind::Baseline { targets: now, direction, .. } | DimensionKind::Ordinate { targets: now, direction, .. } => {
+        DimensionKind::Baseline { origin, targets, direction } | DimensionKind::Ordinate { origin, targets, direction } => {
             if set.reading.is_some() || set.other_side.is_some() {
                 return Err(bad(EDIT, "a set has only `direction` and `targets`: it reads as the view shows it"));
             }
             *direction = set.direction.unwrap_or(*direction);
-            if let Some(new) = targets.take() {
-                *now = new;
+            if let Some(new) = members.origin {
+                *origin = new;
+            }
+            if let Some(new) = members.targets {
+                *targets = new;
             }
         }
         DimensionKind::Silhouettes { direction, .. } => {
@@ -1146,6 +1186,14 @@ fn targets_of(kind: &DimensionKind) -> &[ModelPoint] {
     }
 }
 
+/// A set's origin; none for other kinds.
+fn origin_of(kind: &DimensionKind) -> Option<&ModelPoint> {
+    match kind {
+        DimensionKind::Baseline { origin, .. } | DimensionKind::Ordinate { origin, .. } => Some(origin),
+        _ => None,
+    }
+}
+
 /// The names of the fields that differ between `a` and `b`, two states of one dimension.
 fn changed_fields(a: &Dimension, b: &Dimension) -> Vec<String> {
     let (x, y) = (kind_settings(&a.kind), kind_settings(&b.kind));
@@ -1163,6 +1211,7 @@ fn changed_fields(a: &Dimension, b: &Dimension) -> Vec<String> {
         ("reading", x.1 != y.1),
         ("other_side", x.2 != y.2),
         ("diameter", x.3 != y.3),
+        ("origin", origin_of(&a.kind) != origin_of(&b.kind)),
         ("targets", targets_of(&a.kind) != targets_of(&b.kind)),
     ];
     fields.into_iter().filter(|(_, changed)| *changed).map(|(name, _)| name.to_string()).collect()
@@ -1438,6 +1487,27 @@ pub fn picked_outline(s: &Session, view: u64, body: &str, face: usize, path: &[u
     let round = from.doc.face_round(&from.model, &face)?;
     let outline = (round == RoundFace::Cylinder).then(|| cylinder_outline(from, &face, &basis, &on, at_mm)).flatten();
     Some(PickedOutline { round, outline, ends })
+}
+
+/// The end of straight edge `edge` (its index among body `body`'s edges, placed through `path`) that
+/// view `view` draws nearest `at_mm`, a point of the sheet in paper mm from its lower-left corner, as
+/// `drawing.dimension.add` takes a corner: by the edges of its body that meet there only (#25108), else
+/// by its point. The Ordinate and Baseline tools' pick (#33833): an edge along a set's direction
+/// measures from the end clicked. None for an edge with no two ends, or a view that can't be placed.
+pub fn picked_corner(s: &Session, view: u64, body: &str, edge: usize, path: &[u64], at_mm: Vec2) -> Option<Value> {
+    let d = s.drawing(ADD).ok()?;
+    let on = crate::drawing_view::view_on_sheet(s, d, view, true, ADD).ok()?;
+    let pick = EdgePick::Index { body: body.to_owned(), index: edge };
+    let ends = s.doc.edge_line(&s.model, &pick, path).ok()?;
+    let far = |p: Vec3| (on.centre + on.frame.to_paper(p)).dist(at_mm);
+    let end = usize::from(far(ends[1]) < far(ends[0]));
+    Some(match s.doc.edge_end_corner_edges(&s.model, &pick, path, end) {
+        Ok(edges) => json!({"edges": edges.iter().map(|index| json!({"body": body, "index": index})).collect::<Vec<_>>(), "path": path}),
+        Err(_) => {
+            let p = if end == 0 { ends[0] } else { ends[1] };
+            json!({"point": [p.x, p.y, p.z], "path": path})
+        }
+    })
 }
 
 /// The outline of the cylinder `face` lies on, read on `from`, that the view through `basis`, placed

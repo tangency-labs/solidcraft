@@ -1166,6 +1166,61 @@ fn an_ordinate_set_reads_each_hole_and_follows_a_model_edit() {
     assert_eq!((crossed["status"].as_str(), read(&crossed)), (Some("ok"), vec!["15.00".to_string()]), "{crossed}");
 }
 
+/// A set's origin is edited as one undo step (#33833): `{target: n}` makes target n the origin and
+/// puts the old origin in its place (the Make Origin of other CAD programs' help), and a corner moves
+/// the origin onto it (a drag of the origin). Only a set has an origin; a number past its last
+/// target, a corner the view can't find, or `origin` with `targets` in one edit is refused, and
+/// nothing changes.
+#[test]
+fn a_sets_origin_is_made_from_a_target_or_moved_onto_a_corner() {
+    let (mut s, view) = front_view();
+    let drawing = json!({"drawing": ids::encode(s.drawing("test").unwrap().id)});
+    run(&mut s, "drawing.close", json!({}));
+    for x in [10, 30, 60] {
+        let cut =
+            json!({"radius": 3, "height": 42, "base": [x, -1, 15], "axis": "Y", "operation": "cut", "targets": ["Box"], "name": format!("H{x}")});
+        run(&mut s, "solid.cylinder", cut);
+    }
+    run(&mut s, "drawing.open", drawing);
+    let hole = |x: f64| json!({"centre": {"body": "Box", "index": round_index(&s, [x, 0.0, 15.0], 3.0)}});
+    let (h10, h30, h60) = (hole(10.0), hole(30.0), hole(60.0));
+    let set = add(&mut s, view, json!({"ordinate": {"origin": [0, 0, 0], "targets": [h10, h30, h60], "direction": "horizontal"}}));
+    let id = set["dimension"].clone();
+    let read = |s: &mut Session| {
+        let reply = run(s, INSPECT, json!({"dimension": id}));
+        let listed = reply["members"].as_array().cloned().unwrap_or_default();
+        listed.iter().map(|m| m["text"].as_str().unwrap_or("").to_string()).collect::<Vec<_>>()
+    };
+    assert_eq!(read(&mut s), ["10.00", "30.00", "60.00"]);
+
+    // Make Origin: the hole at 30 is the origin, and the corner takes its place among the targets.
+    let steps = s.undo.len();
+    let changed = edit(&mut s, &id, json!({"origin": {"target": 1}}));
+    assert_eq!(changed["changed"], json!(["origin", "targets"]), "{changed}");
+    assert_eq!(s.undo.len(), steps + 1, "one undo step");
+    assert_eq!(read(&mut s), ["-20.00", "-30.00", "30.00"]);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(read(&mut s), ["10.00", "30.00", "60.00"]);
+
+    // The origin dragged onto the hole at 10: the targets stay.
+    assert_eq!(edit(&mut s, &id, json!({"origin": h10}))["changed"], json!(["origin"]));
+    assert_eq!(read(&mut s), ["0.00", "20.00", "50.00"]);
+
+    let length = add(&mut s, view, json!({"length": {"edge": [40, 0, 30]}}))["dimension"].clone();
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    for (target, set, why) in [
+        (&id, json!({"origin": {"target": 3}}), "`origin.target` numbers this set's targets, 0 to 2"),
+        (&id, json!({"origin": [1e6, 1e6, 1e6]}), "no corner at"),
+        (&id, json!({"origin": {"target": 0}, "targets": {"remove": [1]}}), "`origin` and `targets` are separate edits"),
+        (&length, json!({"origin": {"target": 0}}), "`origin` is a set's"),
+    ] {
+        let p = json!({"dimension": target, "set": set});
+        let e = s.execute(EDIT, &p).err().map(|e| e.to_string()).unwrap_or_else(|| panic!("accepted: {p}"));
+        assert!(e.contains(why), "{p}: {e}");
+    }
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+}
+
 /// A corner 30 mm above the origin has a zero horizontal ordinate. On paper the origin's
 /// leader and 0 cover that distance, and the corner 80 mm along still gets its own leader.
 #[test]

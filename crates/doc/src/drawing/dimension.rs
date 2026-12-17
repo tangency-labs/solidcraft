@@ -933,6 +933,17 @@ impl Document {
     /// Edges of the picked edge's body that meet uniquely at one of its ends, naming that corner
     /// on that body even when another body touches the same point (#25108).
     pub fn edge_corner_edges(&self, model: &Model, pick: &EdgePick, path: &[u64]) -> Result<Vec<usize>> {
+        self.corner_edges_at(model, pick, path, None)
+    }
+
+    /// [`Document::edge_corner_edges`] at end `end` only, 0 its start and 1 its end as
+    /// [`Document::edge_line`] lists them: the corner a click nearer that end means (#33833).
+    pub fn edge_end_corner_edges(&self, model: &Model, pick: &EdgePick, path: &[u64], end: usize) -> Result<Vec<usize>> {
+        self.corner_edges_at(model, pick, path, Some(end))
+    }
+
+    /// The edges meeting uniquely at an end of the picked edge, at `end` only when given.
+    fn corner_edges_at(&self, model: &Model, pick: &EdgePick, path: &[u64], end: Option<usize>) -> Result<Vec<usize>> {
         let mut picker = Picker::new(self, model, path);
         let (body, edge) = picker.edge(pick)?;
         let (body_name, candidates) = {
@@ -949,8 +960,8 @@ impl Document {
             (b.name.clone(), candidates)
         };
         let mut last_err = DocError::Invalid(format!("edge {edge} of `{body_name}` has no corner uniquely named by its edges"));
-        for incident in candidates {
-            if incident.len() < 2 {
+        for (at, incident) in candidates.into_iter().enumerate() {
+            if incident.len() < 2 || end.is_some_and(|end| end != at) {
                 continue;
             }
             if incident.len() <= MAX_VERTEX_EDGES {
