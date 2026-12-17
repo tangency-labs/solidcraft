@@ -3185,6 +3185,184 @@ fn a_ball_on_the_corner_of_a_block_is_refused_naming_its_gap() {
     assert!(e.to_string().contains("a gap in its offset's loops"), "{e}");
 }
 
+/// The half space `n . (p - at) >= 0` as a box, `n` being `(1, 0, -lean)` turned by `turn`
+/// radians about z, `at` the point `d` from the z axis along the turned x axis at z = 10: what is
+/// cut away for a flat whose distance from the axis grows by `lean` per unit of height.
+#[allow(clippy::disallowed_methods)] // the test's own input, not ops geometry
+fn beyond_flat(turn: f64, d: f64, lean: f64) -> Body {
+    let (s, c) = det::sin_cos(turn);
+    let l = (1.0 + lean * lean).sqrt();
+    let cut = make_box([0.0, -40.0, -60.0], [80.0, 80.0, 120.0]).unwrap();
+    cut.transform(&[
+        [c / l, s / l, -lean / l, 0.0],
+        [-s, c, 0.0, 0.0],
+        [lean * c / l, lean * s / l, 1.0 / l, 0.0],
+        [d * c, d * s, 10.0, 1.0],
+    ])
+    .unwrap();
+    cut
+}
+
+/// `a` less `b`.
+fn less(a: Body, b: Body) -> Body {
+    crate::boolean::boolean(a, b, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+/// What a wall `t` leaves of the capsule with an upright flat `d` from its axis, open at the
+/// dome: the part `x < d` less its cavity, `x < d - t` within the radius q = 5 - t from z = t up
+/// to the dome. Integrated over x: at x the part's section is `2 Y 10 + pi (25 - x^2) / 2` with
+/// Y^2 = 25 - x^2, and the cavity's, with Y^2 = q^2 - x^2 and h^2 = 25 - q^2,
+/// `2 Y (10 - t) + Y h + (25 - x^2) asin(Y / sqrt(25 - x^2))`. Simpson's rule after x = r sin u,
+/// which leaves no square root's end.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn flat_capsule_left(d: f64, t: f64) -> f64 {
+    let integral = |r: f64, to: f64, section: &dyn Fn(f64) -> f64| {
+        let (a, b) = (-PI / 2.0, (to / r).clamp(-1.0, 1.0).asin());
+        let n = 4000;
+        let step = (b - a) / f64::from(n);
+        let sum: f64 = (0..=n)
+            .map(|i| {
+                let u = a + step * f64::from(i);
+                let weight = match i {
+                    0 => 1.0,
+                    i if i == n => 1.0,
+                    i if i % 2 == 1 => 4.0,
+                    _ => 2.0,
+                };
+                weight * section(r * u.sin()) * r * u.cos()
+            })
+            .sum();
+        sum * step / 3.0
+    };
+    let half = |r: f64, x: f64| (r * r - x * x).max(0.0).sqrt();
+    let q = 5.0 - t;
+    let h = half(5.0, q);
+    integral(5.0, d, &|x| 20.0 * half(5.0, x) + PI * (25.0 - x * x) / 2.0)
+        - integral(q, d - t, &|x| {
+            let y = half(q, x);
+            2.0 * y * (10.0 - t) + y * h + (25.0 - x * x) * (y / half(5.0, x)).min(1.0).asin()
+        })
+}
+
+/// The capsule with a flat down its side, through the dome, shelled inward and open at the dome
+/// (#34220). The flat's arc runs up from the ends of the edge where the dome begins, and its top,
+/// where the dome's seam splits it, lies sqrt(25 - d^2) above that edge: nearer than the inner
+/// wall's meeting with the dome, sqrt(h^2 + t^2) away, from d = sqrt(15) on for t = 1. The rim was
+/// cut off flat there, but for a strip along the flat (344.67 for d = 4 and t = 1). The flat's own
+/// inset cuts the meeting off, so the dome holds it.
+///
+/// The flat faces along x, and to other sides: so the seams of the dome and of the side fall on
+/// the edge where the dome begins, on the flat, or, opposite the flat, split the side in two.
+/// The volume is [`flat_capsule_left`]'s.
+#[test]
+fn a_capsule_with_a_flat_side_keeps_the_dome_up_to_the_inner_wall() {
+    all_fixes();
+    assert!(rel(flat_capsule_left(5.0, 1.0), 124.0 * PI) < 1e-9);
+    for (turn, d, t) in [
+        (0.0, 4.8, 1.0),
+        (0.0, 4.0, 1.0),
+        (0.0, 4.0, 2.0),
+        (0.0, 2.0, 2.0),
+        // the top of the flat's arc clear of the meeting: right before
+        (0.0, 3.0, 1.0),
+        (0.86, 4.0, 1.0),
+        (1.5, 3.0, 2.0),
+        (PI, 4.0, 1.0),
+        (PI, 3.0, 2.0),
+        (4.0, 2.5, 1.0),
+    ] {
+        let b = less(capsule([0.0; 3]), beyond_flat(turn, d, 0.0));
+        let o = order(&b);
+        let dome = on_the_dome(&b, &o);
+        if let Err(e) = shell(&b, &o, &dome, -t) {
+            panic!("turned {turn}, flat at {d}, wall {t}: {e:?}");
+        }
+        assert!(b.is_manifold_solid().unwrap(), "{turn} {d} {t}");
+        assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
+        let want = flat_capsule_left(d, t);
+        assert!(
+            rel(volume(&b), want) < 1e-9,
+            "turned {turn}, flat at {d}, wall {t}: {} {want}",
+            volume(&b)
+        );
+    }
+}
+
+/// The record indices (through `o`) of the faces of `b` on a sphere.
+fn on_the_dome(b: &Body, o: &Order) -> Vec<usize> {
+    let record = b.lock();
+    (0..o.faces.len())
+        .filter(|&i| {
+            let surface = record.face(o.faces[i]).unwrap().surface.as_ref();
+            matches!(
+                surface.unwrap().kind(),
+                solidcore::surface::surface::SurfaceKind::Sphere(_)
+            )
+        })
+        .collect()
+}
+
+/// The capsule cut by a leaning plane, shelled `t` inward and open at its dome (#34220), where
+/// the plane's inset cuts the inner wall's meeting with the dome: the cavity is the capsule
+/// within the radius 5 - t above z = t, less what lies beyond the plane moved `t` inward, here
+/// made by booleans without an offset.
+///
+/// At a lean of 0.3 the meeting is cut beyond the ends of the edge where the dome begins, on the
+/// rest of its circle; at -0.6 so far in that a piece of that edge, which a seam splits, has no
+/// part of it left.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own oracle, not ops geometry
+fn a_capsule_cut_by_a_leaning_plane_keeps_the_dome_up_to_the_inner_wall() {
+    all_fixes();
+    for (d, lean, t) in [(4.0, 0.3, 1.0), (3.5, 0.3, 2.0), (4.5, -0.6, 2.0)] {
+        let b = less(capsule([0.0; 3]), beyond_flat(0.0, d, lean));
+        let bore = make_cylinder([0.0, 0.0, t], 5.0 - t, 20.0).unwrap();
+        let cavity = crate::boolean::boolean(capsule([0.0; 3]), bore, crate::BooleanOp::Intersect)
+            .unwrap()
+            .unwrap();
+        let moved = d - t * (1.0 + lean * lean).sqrt();
+        let want = volume(&b) - volume(&less(cavity, beyond_flat(0.0, moved, lean)));
+        let o = order(&b);
+        let dome = on_the_dome(&b, &o);
+        if let Err(e) = shell(&b, &o, &dome, -t) {
+            panic!("plane at {d} leaning {lean}, wall {t}: {e:?}");
+        }
+        assert!(b.is_manifold_solid().unwrap(), "{d} {lean} {t}");
+        assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
+        assert!(
+            rel(volume(&b), want) < 1e-9,
+            "plane at {d} leaning {lean}, wall {t}: {} {want}",
+            volume(&b)
+        );
+    }
+}
+
+/// Cut capsules whose dome does not hold the inner wall's meeting with it as the cut leaves it
+/// (#34220): they keep the bridged rim, and are not refused. A plane leaning in so far that its
+/// inset cuts the whole meeting off; one that only nicks the dome's foot, whose inset cuts none of
+/// it; and a flat nearer the axis than the wall is thick, whose inset has passed the dome's pole.
+#[test]
+fn a_cut_capsule_that_does_not_hold_the_inner_walls_meeting_is_still_bridged() {
+    all_fixes();
+    for (turn, d, lean, t) in [
+        (0.0, 4.0, -2.0, 1.0),
+        (0.0, 4.5, 0.3, 1.0),
+        (0.3, 0.5, 0.0, 1.0),
+        (0.3, 1.0, 0.0, 2.0),
+    ] {
+        let b = less(capsule([0.0; 3]), beyond_flat(turn, d, lean));
+        let o = order(&b);
+        let dome = on_the_dome(&b, &o);
+        if let Err(e) = shell(&b, &o, &dome, -t) {
+            panic!("turned {turn}, at {d} leaning {lean}, wall {t}: {e:?}");
+        }
+        assert!(b.is_manifold_solid().unwrap(), "{turn} {d} {lean} {t}");
+        assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
+    }
+}
+
 /// The capsule with its dome split in two at z = 12, a band and a cap, shelled 1 inward and
 /// open at both (#13704). The side's offset run on meets the dome's sphere at z = 13,
 /// sqrt 10 from the edge, on the cap: past the band the side borders, whose other edge, the
