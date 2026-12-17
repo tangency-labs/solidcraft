@@ -1,0 +1,26 @@
+{
+  "en": {
+    "sketch.hint.trim-follows": "This piece follows the projected edge and moves with the model"
+  },
+  "ar": {
+    "sketch.hint.trim-follows": "تتبع هذه القطعة الحافة المسقطة وتتحرك مع النموذج"
+  },
+  "de": {
+    "sketch.hint.trim-follows": "Dieses Stück folgt der projizierten Kante und bewegt sich mit dem Modell"
+  },
+  "he": {
+    "sketch.hint.trim-follows": "החלק הזה עוקב אחר הקצה המוקרן ונע עם המודל"
+  },
+  "ja": {
+    "sketch.hint.trim-follows": "このピースは投影されたエッジに追従し、モデルとともに動きます"
+  },
+  "ko": {
+    "sketch.hint.trim-follows": "이 조각은 투영된 모서리를 따라 모델과 함께 움직입니다"
+  },
+  "vi": {
+    "sketch.hint.trim-follows": "Đoạn này bám theo cạnh được chiếu và di chuyển cùng mô hình"
+  },
+  "zh": {
+    "sketch.hint.trim-follows": "此片段跟随投影边，并随模型一起移动"
+  }
+}

@@ -20,6 +20,13 @@ pub struct NoteAddParams {
     /// Save the note hidden: kept with the design but not drawn.
     #[serde(default)]
     pub hidden: bool,
+    /// The component it belongs to (default: the plane's, else 0, the root).
+    #[serde(default)]
+    pub component: Option<u64>,
+    /// The annotation plane it lies on (RFC 0025): listed under the plane, hidden with it and
+    /// removed with it.
+    #[serde(default)]
+    pub plane: Option<u64>,
 }
 
 /// Change a note's text, anchor, or hidden flag.
@@ -72,6 +79,11 @@ pub struct NoteItem {
     pub anchor: [f64; 3],
     pub text: String,
     pub hidden: bool,
+    /// The component it belongs to (0 = the root).
+    pub component: u64,
+    /// The annotation plane it lies on, when it has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plane: Option<u64>,
 }
 
 /// The result of `note.list`.

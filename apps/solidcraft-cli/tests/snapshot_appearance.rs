@@ -195,6 +195,27 @@ fn body_and_tool_options_can_still_be_repeated() {
     assert!(tool_pixels(&tools) > tool_pixels(&dir.snapshot(&script, "one-tool.png", &["--tool", "Tool"])), "both tool bodies are solid");
 }
 
+/// A body whose name holds a colon is drawn by `--body`: the name is what comes before the
+/// keys, not what comes before the first colon.
+#[test]
+fn a_body_whose_name_holds_a_colon_is_drawn_by_the_option() {
+    let dir = Scratch::new();
+    let renamed = dir.script("renamed.json", &[json!({"command": "body.rename", "params": {"body": "Target", "name": "Bracket:2"}})]);
+    let solid = dir.snapshot(&renamed, "solid.png", &[]);
+    let see_through = dir.snapshot(&renamed, "see-through.png", &["--body", "Bracket:2:opacity=0.3"]);
+    assert_differs(&see_through, &solid, "--body could not address the body named `Bracket:2`");
+    // The option is still the command: a script that assigns the same appearance draws the same
+    // picture.
+    let assigned = dir.script(
+        "assigned.json",
+        &[
+            json!({"command": "body.rename", "params": {"body": "Target", "name": "Bracket:2"}}),
+            json!({"command": "appearance.assign", "params": {"bodies": ["Bracket:2"], "color": "#b0bac6", "opacity": 0.3}}),
+        ],
+    );
+    assert_same(&see_through, &dir.snapshot(&assigned, "by-script.png", &[]), "the same appearance assigned by a script");
+}
+
 /// `--tool NAME` is the whole point: the tool solid in the tool colour, every other body
 /// see-through, so the tool shows inside the material it meets. The tool's colour covers more
 /// of the picture than it does without the option, because the target no longer hides it.

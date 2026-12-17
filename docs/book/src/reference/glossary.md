@@ -629,6 +629,20 @@ its provenance, not its place.
 - **Elsewhere:** library location, library path.
 - **For translators:** a place on a disk or a drive; not a place in a design.
 
+### line group
+
+The set of line widths a drawing's lines are drawn in, named by the width of its wide line.
+
+A visible edge is a wide line; a hidden edge, a centre line and a thin line are narrow lines, half
+as wide (ISO 128). A drawing has one, and a sheet or a view may choose another.
+
+- **In SolidCraft:** `line_group` of `drawing.create`, `drawing.set`, `drawing.sheet.add`,
+  `drawing.sheet.set` and `drawing.view.edit`, one of `0.25`, `0.35`, `0.5`, `0.7`, `1`, `1.4` or
+  `2`; the Drawing Settings window's Line group row.
+- **Don't use:** line weight, pen, line thickness.
+- **Elsewhere:** line group, line width group.
+- **For translators:** a set of widths named by one number; not a group of lines on the sheet.
+
 ### Linked design
 
 A way of working where parts, assemblies and drawings are files of their own that link each other:
@@ -656,6 +670,19 @@ Each occurrence of a linked subassembly is a *rigid occurrence* or a *flexible o
 - **Don't use:** nested assembly, child assembly, linked assembly.
 - **Elsewhere:** sub-assembly, nested assembly.
 - **For translators:** see *subassembly*; this entry is the linked kind.
+
+### Make symmetric
+
+A Form edit that pairs the control points through the cage layout and mirrors one side onto the
+other about a plane, then keeps the Form symmetric about that plane.
+
+- **In SolidCraft:** `form.prototype.make_symmetric` with `axis` or `plane`, `keep` and
+  `tolerance`; `form.prototype.inspect` reports the plane as `symmetry_plane`; a Form's saved
+  `symmetry` carries `normal` for a tilted plane.
+- **Don't use:** mirror (Mirror copies bodies or features), symmetrize.
+- **Elsewhere:** symmetrize, make symmetric.
+- **For translators:** not Mirror, which makes a mirrored copy; this changes one Form so that its
+  two halves match.
 
 ### master spline
 
@@ -973,6 +1000,22 @@ dependents that were suppressed separately there in the same session.
 - **Elsewhere:** keep suppression state.
 - **For translators:** not Undo and not opening a saved version of a design.
 
+### revision tag
+
+A small triangle on a drawing sheet, placed at or near a change, that shows the revision the change
+belongs to.
+
+A tag is bound to one row of the drawing's revision table and shows that row's revision, unless
+text is typed over it. It sits on the sheet in paper millimetres. A tag whose row is deleted keeps
+showing the text it showed: the row's revision, or the text typed over it.
+
+- **In SolidCraft:** Revision Tag on the Review tab (`drawing.revision.tag.add.planned`),
+  `drawing.revision.tag.add`, `drawing.revision.tag.edit`, `drawing.revision.tag.delete`, and the
+  drawing's `revisions.tags` records.
+- **Don't use:** revision symbol, revision flag, delta (for this drawing annotation).
+- **Elsewhere:** revision triangle, revision balloon.
+- **For translators:** not a version of the design and not a label in the Browser.
+
 ### rigid occurrence
 
 An occurrence of a linked subassembly that moves as one body and shows the saved pose.
@@ -1231,6 +1274,18 @@ the profile's sketch plane.
 - **For translators:** the end of the solid, not a hint or a piece of advice; "Tangent" is the
   geometric relation, as in a tangent constraint.
 
+### triangle edges (of a mesh body)
+
+The sides of a mesh body's triangles, drawn as faint lines on that body to show how it is
+triangulated.
+
+- **In SolidCraft:** `body.triangle_edges {body | bodies, show}`, the mesh body menu's Show
+  Triangle Edges and Hide Triangle Edges, and the design file's `triangle_edge_bodies` (by body
+  name). Off unless set on the body.
+- **Don't use:** wireframe (that is a visual style for every body), mesh lines, facet lines.
+- **Elsewhere:** facet edges, mesh edges, show mesh.
+- **For translators:** not the body's edge lines (its outlines), and not a solid's edges.
+
 ### turn (of two rounds)
 
 How two rounds of a fillet continue where they turn round a sharp corner edge between them, such
@@ -1357,6 +1412,7 @@ share a catalogue entry. Each meaning below gets its own term and, in time, its 
 | | a hole sized for a bolt to pass through | clearance (hole) | the Hole dialog's Hole Tap Type, `ui.hole_clearance` |
 | | the room a Combine cut leaves round its tools | offset (Combine) | the Combine dialog's Offset, `ui.combine_offset` |
 | | the room between a tab and its slot, on each side | clearance (joint) | the Tab and Slot dialog's Clearance row, `ui.tab_slot.clearance` |
+| | the radial room a modelled thread's profile is moved by, so printed parts fit | clearance (thread) | the Thread dialog's Clearance row, `ui.thread_clearance` |
 | Fit | fit the view to the model | fit (view) | the view's Fit action, `ui.fit` |
 | | how much room a clearance hole leaves around the bolt | clearance fit | the Hole dialog's Fit, `ui.clearance_fit` |
 | Flat | a hole's flat bottom | flat bottom | the Hole dialog's tip |

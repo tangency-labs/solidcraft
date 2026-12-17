@@ -2,8 +2,8 @@
 //! Sampling estimates the area integral; it is not an exact solid-angle integral.
 //! No emitter geometry, indirect bounce or calibrated photometric units are implied.
 
+use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel_api::record::Vec3;
 
 use super::lighting::MAX_LINEAR_RADIANCE;
 use super::{MAX_COORDINATE_MM, MAX_DISTANCE_MM, Ray, Result, TraceError};

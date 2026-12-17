@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
 use solidcraft_doc::config::Column;
+use solidcraft_doc::expr::Kind;
 use solidcraft_doc::{Document, Feature, FeatureKind, Param, expr};
 
 use super::CommandSpec;
@@ -37,8 +38,15 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<ExportScriptResult>)
         .params(
         "path?: write the script to this file → script: {commands: [...]} that rebuilds the design (solidcraft-cli eval/run), \
-         steps, path (as given), absolute_path (with path: the file written as an absolute path, left out when it can't be worked out), bytes (with path: the size of the file written), omitted: what the script leaves out (appearances, folders, views, configurations a replay cannot rebuild, print-face assignments); components and assemblies \
-         are not supported yet",
+         steps, path (as given), absolute_path (with path: the file written as an absolute path, left out when it can't be worked out), bytes (with path: the size of the file written), omitted: what the script leaves out (appearances, folders, views, configurations a replay cannot rebuild, print-face assignments). \
+         Components, their placements and joints are exported. Refused as not supported yet: nested components or a nested \
+         occurrence path; bodies moved between components; a model parameter outside a sketch dimension; a timeline reordered \
+         relative to creation order in a design with components or placements; an occurrence the replay would name differently; \
+         a component whose first placement is missing or another's; a joint made as an assembly constraint; a joint whose snap \
+         the export cannot express; a motion link on a joint the design does not keep; a gear, rack-and-pinion, screw or cam \
+         coupling; a standard part whose builder output was changed or cannot be rebuilt from its library entry, or whose rebuilt \
+         features would not keep their ids; a linked design whose import feature is suppressed, missing or changed, or would not keep its id; a reference to an item the \
+         design does not have",
     ),
 ];
 
@@ -55,14 +63,21 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     // cage in a field of its own named `definition`, beside its other fields, as the design file and
     // the exported script have it (#24962). Unwrapping that field loses the cage, so a feature that
     // is refused unwrapped is read again as written, and kept when its kind holds the `definition`.
-    let feature = match recorded_feature(cmd, &step_feature(raw, true, &s.doc)) {
-        Ok(f) => f,
-        Err(e) => match recorded_feature(cmd, &step_feature(raw, false, &s.doc)) {
-            Ok(f) if raw.contains_key("definition") && serde_json::to_value(&f).is_ok_and(|v| v.get("definition").is_some()) => f,
-            _ => return Err(e),
-        },
+    let (mut feature, step_raw) = {
+        let unwrapped = step_feature(raw, true, &s.doc);
+        match recorded_feature(cmd, &unwrapped) {
+            Ok(f) => (f, unwrapped),
+            Err(e) => {
+                let verbatim = step_feature(raw, false, &s.doc);
+                match recorded_feature(cmd, &verbatim) {
+                    Ok(f) if raw.contains_key("definition") && serde_json::to_value(&f).is_ok_and(|v| v.get("definition").is_some()) => (f, verbatim),
+                    _ => return Err(e),
+                }
+            }
+        }
     };
     let params = step_params(cmd, p.get("params"))?;
+    capture_pick_names(s, &step_raw, &mut feature);
     let id = s.doc_mut().insert_feature(feature, params)?;
     s.refresh();
     let name = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
@@ -96,7 +111,38 @@ fn step_feature(raw: &Map<String, Value>, unwrap: bool, doc: &Document) -> Map<S
         raw.insert("type".into(), json!(canonical));
     }
     resolve_legacy_names(&mut raw, doc);
+    drop_legacy_reference_point_names(&mut raw);
     raw
+}
+
+/// An extrude step recorded before the point stored with a To or From construction plane or
+/// point stopped naming a face (#8527) holds a name for each set pick. Its reference points'
+/// names are taken out, exactly the way opening a saved design migrates them
+/// (`format::pending::extrude_reference_points_name_no_face`), so the names left still belong
+/// to their picks. A step this build records holds fewer names and is kept as it is.
+fn drop_legacy_reference_point_names(raw: &mut Map<String, Value>) {
+    if !matches!(raw.get("type").and_then(Value::as_str), Some("extrude" | "surface_extrude")) {
+        return;
+    }
+    let Some(extent) = raw.get("extent") else { return };
+    let has = |key: &str| extent.get(key).is_some_and(|x| !x.is_null());
+    let (to, from, to2) = (has("to"), has("from"), has("to2"));
+    // The slots of the face names, in their order: To, then From.
+    let mut gone = Vec::new();
+    if to && has("to_ref") {
+        gone.push(0);
+    }
+    if from && has("from_ref") {
+        gone.push(usize::from(to));
+    }
+    let picks = usize::from(to) + usize::from(from) + usize::from(to2);
+    let Some(Value::Array(names)) = raw.get_mut("face_names") else { return };
+    if gone.is_empty() || names.len() != picks {
+        return;
+    }
+    for i in gone.into_iter().rev() {
+        names.remove(i);
+    }
 }
 
 /// timeline.add keeps accepting legacy name-keyed pattern and mirror seeds and construction
@@ -179,6 +225,126 @@ fn recorded_feature(cmd: &str, raw: &Map<String, Value>) -> Result<Feature> {
     Ok(f)
 }
 
+fn has_edge_picks(kind: &FeatureKind) -> bool {
+    match kind {
+        FeatureKind::Fillet { edges, .. }
+        | FeatureKind::Chamfer { edges, .. }
+        | FeatureKind::Dogbone { edges, .. }
+        | FeatureKind::SheetHem { edges, .. } => !edges.is_empty(),
+        FeatureKind::SheetFlange { edges, .. } => !edges.is_empty(),
+        FeatureKind::Hole { references, .. } | FeatureKind::Cylinder { references, .. } | FeatureKind::Cone { references, .. } => {
+            !references.is_empty()
+        }
+        FeatureKind::SheetConvert { bends, .. } | FeatureKind::SheetSurfaceConvert { bends, .. } | FeatureKind::SheetRecognize { bends, .. } => {
+            !bends.is_empty()
+        }
+        _ => false,
+    }
+}
+
+/// Capture persistent face and edge names from the current model state when a `timeline.add`
+/// definition omits them (`timeline.inspect` strips `face_names`/`edge_names`/`edge_refs` as
+/// non-editable metadata, and hand-written definitions supply only coordinates; #28744).
+/// Any `face_names`, `edge_names`, or `edge_refs` explicitly present in the recorded step (and
+/// `plain_face_names: true`) are kept verbatim so exported scripts replay unchanged.
+fn capture_pick_names(s: &mut Session, step_raw: &Map<String, Value>, f: &mut Feature) {
+    let need_edge_names = !step_raw.contains_key("edge_names") && f.edge_names.is_empty();
+    let need_edge_refs = need_edge_names && !step_raw.contains_key("edge_refs") && f.edge_refs.is_empty();
+    let need_face_names = !step_raw.contains_key("face_names") && !f.plain_face_names && f.face_names.is_empty() && !f.kind.face_points().is_empty();
+    let has_edge_picks = has_edge_picks(&f.kind);
+    if !need_face_names && !(has_edge_picks && (need_edge_names || need_edge_refs)) {
+        return;
+    }
+    s.flush_deferred_edits();
+    let st = s.model.state();
+    if has_edge_picks {
+        match &f.kind {
+            FeatureKind::Fillet { edges, body, .. } | FeatureKind::Chamfer { edges, body, .. } | FeatureKind::Dogbone { edges, body, .. } => {
+                if need_edge_refs {
+                    let refs = solidcraft_doc::edge_refs(&st, body, &solidcraft_doc::plain(edges));
+                    if !refs.is_empty() {
+                        f.edge_refs = refs;
+                    }
+                }
+                if need_edge_names {
+                    let names = solidcraft_doc::edge_names_for(&st, body, &solidcraft_doc::plain(edges));
+                    if names.iter().any(|n| !n.is_empty()) {
+                        f.edge_names = names;
+                    }
+                }
+            }
+            FeatureKind::SheetFlange { edges, body, .. } if need_edge_names => {
+                let points: Vec<_> = edges.iter().map(|e| e.point).collect();
+                let names = solidcraft_doc::sheet::sheet_edge_names_for(&s.doc, &st, body, f.component, &solidcraft_doc::plain(&points));
+                if names.iter().any(|n| !n.is_empty()) {
+                    f.edge_names = names;
+                }
+            }
+            FeatureKind::SheetHem { edges, body, .. } if need_edge_names => {
+                let names = solidcraft_doc::sheet::sheet_edge_names_for(&s.doc, &st, body, f.component, &solidcraft_doc::plain(edges));
+                if names.iter().any(|n| !n.is_empty()) {
+                    f.edge_names = names;
+                }
+            }
+            FeatureKind::Hole { position, references, .. } if need_edge_names => {
+                let edges: Vec<_> = references.iter().map(|r| r.edge.0).collect();
+                let names = solidcraft_doc::hole_reference::reference_edge_names(&st, position.0, &edges);
+                if names.iter().any(|n| !n.is_empty()) {
+                    f.edge_names = names;
+                }
+            }
+            FeatureKind::Cylinder { base, references, .. } | FeatureKind::Cone { base, references, .. } if need_edge_names => {
+                let names = solidcraft_doc::hole_reference::cylinder_edge_names(&st, base, references);
+                if names.iter().any(|n| !n.is_empty()) {
+                    f.edge_names = names;
+                }
+            }
+            FeatureKind::SheetConvert { body, bends, .. }
+            | FeatureKind::SheetSurfaceConvert { body, bends, .. }
+            | FeatureKind::SheetRecognize { body, bends, .. }
+                if need_edge_names =>
+            {
+                let names = solidcraft_doc::sheet::bend_edge_names(&st, body, &solidcraft_doc::plain(bends));
+                if names.iter().any(|n| !n.is_empty()) {
+                    f.edge_names = names;
+                }
+            }
+            _ => {}
+        }
+    }
+    if need_face_names {
+        let names = match &f.kind {
+            FeatureKind::Hole { from_position: true, .. } | FeatureKind::Hole { position_in_component: true, .. } => None,
+            FeatureKind::Hole { .. } => solidcraft_doc::face_point_names(&s.doc, &st, &f.kind, f.component).ok().map(|all| {
+                if f.participants.is_empty() || f.participants.iter().any(|b| b == "*") {
+                    return all;
+                }
+                let mut scoped = solidcraft_doc::ModelState::default();
+                scoped.bodies = st.bodies.iter().filter(|b| f.participants.contains(&b.name)).cloned().collect();
+                match solidcraft_doc::face_point_names(&s.doc, &scoped, &f.kind, f.component) {
+                    Ok(own) => own.into_iter().zip(all).map(|(own, any)| if own.is_empty() { any } else { own }).collect(),
+                    Err(_) => all,
+                }
+            }),
+            FeatureKind::Emboss { face: Some(face), .. } => st.body(&face.body).and_then(|body| {
+                let frame = face.body_frame(&s.doc, body).ok()?;
+                let inverse = solidcraft_doc::mat_inverse(&frame)?;
+                let author_frame = solidcraft_doc::EmbossFace::component_frame(&s.doc, f.component, &face.author_path).ok()?;
+                let at = solidcraft_doc::apply_point(&solidcraft_doc::mat_mul(&inverse, &author_frame), face.at.0);
+                let mut scoped = solidcraft_doc::ModelState::default();
+                scoped.bodies.push(body.clone());
+                Some(solidcraft_doc::naming::face_names_at(&scoped, &[at]))
+            }),
+            _ => solidcraft_doc::face_point_names(&s.doc, &st, &f.kind, f.component).ok(),
+        };
+        if let Some(names) = names
+            && names.iter().any(|n| !n.is_empty())
+        {
+            f.face_names = names;
+        }
+    }
+}
+
 /// The model parameters of a `timeline.add` step. The reader the command's contract uses too.
 pub(crate) fn step_params(cmd: &str, v: Option<&Value>) -> Result<Vec<Param>> {
     let Some(v) = v.filter(|v| !v.is_null()) else { return Ok(Vec::new()) };
@@ -234,6 +400,22 @@ fn export_script(s: &mut Session, p: &Value) -> Result<Value> {
     let path = path.map(str::to_string);
     serde_json::to_value(ExportScriptResult { omitted, path, absolute_path, bytes, script, steps, param_warnings: Vec::new() })
         .map_err(|e| bad(cmd, e.to_string()))
+}
+
+/// A stored rule length that is a bare number is millimetres, but `sheet.manage_rules` and
+/// `plastic.manage_rules` read a bare length in the design's unit. Writing the `mm` in keeps a
+/// rule's size through a replay in an inch design, as the rule dialogs do (`length_input::stored`).
+/// Unitless fields, angles and expressions stay as stored.
+fn millimetre_lengths(p: &mut Value, fields: impl IntoIterator<Item = (&'static str, Kind)>) {
+    let Some(o) = p.as_object_mut() else { return };
+    for (name, kind) in fields {
+        if kind == Kind::Length
+            && let Some(Value::String(text)) = o.get_mut(name)
+            && expr::is_bare_number(text)
+        {
+            *text = format!("{} mm", text.trim());
+        }
+    }
 }
 
 fn step(command: &str, params: Value) -> Value {
@@ -300,6 +482,7 @@ pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, own:
     }
     for rule in &doc.sheet.rules {
         let mut p = serde_json::to_value(rule).map_err(|e| EngineError::Other(e.to_string()))?;
+        millimetre_lengths(&mut p, rule.fields().map(|(name, _, kind)| (name, kind)));
         if doc.sheet.active.as_deref() == Some(rule.name.as_str())
             && let Some(o) = p.as_object_mut()
         {
@@ -311,7 +494,9 @@ pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, own:
         out.push(step("sheet.manage_rules", json!({"name": active, "active": true})));
     }
     for rule in &doc.plastic.rules {
-        out.push(step("plastic.manage_rules", serde_json::to_value(rule).map_err(|e| EngineError::Other(e.to_string()))?));
+        let mut p = serde_json::to_value(rule).map_err(|e| EngineError::Other(e.to_string()))?;
+        millimetre_lengths(&mut p, rule.fields().map(|(name, _, kind)| (name, kind)));
+        out.push(step("plastic.manage_rules", p));
     }
     if let Some(active) = &doc.plastic.active {
         out.push(step("plastic.manage_rules", json!({"name": active, "active": true})));
@@ -456,6 +641,21 @@ pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, own:
                 // The feature keeps its id; its references follow the items to
                 // the ids the replay gives them.
                 let mut feature = serde_json::to_value(f).map_err(|e| EngineError::Other(e.to_string()))?;
+                // Preserve explicitly empty saved pick lists so replaying a script exported from
+                // an older design does not synthesize names that were absent in the original (#28744).
+                if let Some(o) = feature.as_object_mut() {
+                    if has_edge_picks(&f.kind) {
+                        if f.edge_names.is_empty() {
+                            o.insert("edge_names".into(), Value::Array(Vec::new()));
+                        }
+                        if f.edge_refs.is_empty() {
+                            o.insert("edge_refs".into(), Value::Array(Vec::new()));
+                        }
+                    }
+                    if !f.kind.face_points().is_empty() && !f.plain_face_names && f.face_names.is_empty() {
+                        o.insert("face_names".into(), Value::Array(Vec::new()));
+                    }
+                }
                 remap_replay_refs(&mut feature, &comp_map, &occ_map)?;
                 let mut params = json!({"feature": feature});
                 if let (Some(list), Some(o)) = (brings.get(&f.id), params.as_object_mut()) {
@@ -536,7 +736,21 @@ pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, own:
                     let mut o = Map::new();
                     o.insert("path".into(), json!(file.to_string_lossy()));
                     o.insert("name".into(), json!(c.name));
+                    if let Some(row) = link.configuration {
+                        o.insert("configuration".into(), json!(row));
+                        // So the replay refuses a file whose row of that id was replaced.
+                        o.insert("configuration_identity".into(), json!(link.configuration_identity));
+                    }
+                    // One command sets at most 64 parameters; merged edits can leave a link more.
+                    let values: Vec<(&String, &String)> = link.parameters.iter().collect();
+                    let mut chunks = values.chunks(64).map(|chunk| chunk.iter().copied().collect::<std::collections::BTreeMap<_, _>>());
+                    if let Some(first) = chunks.next() {
+                        o.insert("parameters".into(), json!(first));
+                    }
                     out.push(step("component.insert_design", Value::Object(o)));
+                    for more in chunks {
+                        out.push(step("component.set_link_parameters", json!({"component": c.id, "parameters": more, "merge": true})));
+                    }
                     comp_map.insert(c.id, c.id);
                     occ_map.insert(c.id.saturating_add(1), c.id.saturating_add(1));
                     sim_next = c.id.saturating_add(3);
@@ -559,7 +773,14 @@ pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, own:
                 }
                 place_occurrence(doc, c.id.saturating_add(1), &name, &mut out);
                 let (metadata, odd) = component_metadata_step(c)?;
-                if let Some(step) = metadata {
+                if let Some(mut step) = metadata {
+                    // A name two components share names neither: the replay's id does (#30666).
+                    if doc.components.iter().filter(|other| other.name == c.name).count() > 1
+                        && let Some(id) = comp_map.get(&c.id)
+                        && let Some(target) = step.pointer_mut("/params/component")
+                    {
+                        *target = json!(id);
+                    }
                     out.push(step);
                 }
                 if !odd.is_empty() {
@@ -830,8 +1051,9 @@ fn config_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, omitted: &mut V
                 json!({"param": name})
             }
             Column::Suppress(id) => {
-                // `config.column` finds the feature by name, so the name has to pick out this one.
-                let name = doc.feature(*id).map(|f| f.name.as_str()).filter(|n| doc.find_feature(n).is_some_and(|f| f.id == *id));
+                // `config.column` finds the feature by name, and the rows' cells are keyed by it, so
+                // the name has to pick out this one (the key is the name then).
+                let name = doc.feature(*id).map(|f| f.name.as_str()).filter(|n| doc.config_key(column) == format!("suppress:{n}"));
                 json!({"feature": name.ok_or("a suppression column whose feature a name does not pick out")?})
             }
             Column::SuppressJoint(id) => {
@@ -990,11 +1212,11 @@ fn joint_origin_arg(origin: &solidcraft_doc::joints::JointOrigin, doc: &Document
         [0.0, 0.0, 1.0, 0.0],
         [0.0, 0.0, 0.0, 1.0],
     ]);
-    let world = |p: solidcore_record::Vec3| -> [f64; 3] {
+    let world = |p: cad_values::Vec3| -> [f64; 3] {
         let p = solidcraft_doc::apply_point(&m, p);
         [p.x, p.y, p.z]
     };
-    let dir = |d: solidcore_record::Vec3| -> [f64; 3] {
+    let dir = |d: cad_values::Vec3| -> [f64; 3] {
         let d = solidcraft_doc::apply_vector(&m, d);
         [d.x, d.y, d.z]
     };

@@ -1,0 +1,23 @@
+# Slowdowns accepted by the speed and quality gate (#26304; xtask/src/kernel_perf.rs).
+#
+# The kernel rig runs every case on a change's build, compares it with what main recorded for the
+# same case, and fails a case the change makes dramatically slower or worse: over 2x and 0.25 s
+# slower (the fastest of four runs of the change's build), a mesh that opens up or gets twice as dense, twice the faces, twice the
+# calls into the kernel with a slower case. When that is the price of something worth more (an exact result where
+# an approximate one was, a case that used to be refused), the change accepts it here, one line
+# per case:
+#
+#   <case, as tests/kernel-cases/ names it>  <limit>  <why the slowdown is worth it, with the PR or issue>
+#
+# The limit is how many times as slow as on main the case may get, like `3x`: past it the case
+# fails again, so an acceptance of a 3x slowdown never lets a 40x one through.
+#
+# A line is a request: a maintainer decides. The PR checks fail a pull request that adds one until a
+# maintainer adds the `slowdown-accepted` label (scripts/pr-checks/pr-checks.js, checkSlowdown);
+# once the pull request adds no line, the label is taken off again (syncSlowdownLabel).
+#
+# A line counts only for the change that adds it or raises its limit (CI compares the list with the
+# base's; a raised limit needs the label too, a reworded reason does not): once it
+# is in main, main's own runs have the slowdown too, and the line stays as the record of why the case
+# got slower. A line for a case the change does not make slower or worse fails the gate.
+fillets/2852-fillet-outer-round-r30-past-inner-round-refused 15x main's 0.03 s was the app's analytic hollow shortcut, which this change deletes (one implementation in solidcore); solidcore's break-through check gives the same refusal and named size in 0.34 s, under the 1 s fillet budget
