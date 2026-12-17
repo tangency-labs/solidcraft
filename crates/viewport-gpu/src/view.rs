@@ -6523,12 +6523,11 @@ impl Renderer {
             pass.set_bind_group(0, scene_bind(mv, &res.moving_bind), &[]);
             lines(pass, &res.overlay, &mv.overlays);
         }
-        pass.set_bind_group(0, scene_bind(sk, &res.bind), &[]);
-        lines(pass, &res.overlay, &sk.overlays);
-        pass.set_bind_group(0, scene_bind(h, &res.bind), &[]);
-        lines(pass, &res.overlay, &h.overlays);
         // A picked profile or face x-rayed through the bodies covering it is not drawn over the
         // preview grown from it: the preview's faces again where they are nearest, then its edges.
+        // Before the sketch's and the highlight's lines on top: those stay over everything, the
+        // preview too. Drawn after them, the preview's faces covered the sketch an Extrude grows
+        // from as soon as its window opened (owner, 0.67).
         if h.xray.is_some() && (pv.tris.is_some() || pv.open_tris.is_some()) {
             // Their pipeline's groups again: the ground shadow and the images drawn before leave
             // their own image in group 1, and wgpu refuses the whole frame for that (#27428).
@@ -6539,6 +6538,10 @@ impl Renderer {
             tris(pass, &res.preview_over, &pv.open_tris);
             lines(pass, &res.line, &pv.lines);
         }
+        pass.set_bind_group(0, scene_bind(sk, &res.bind), &[]);
+        lines(pass, &res.overlay, &sk.overlays);
+        pass.set_bind_group(0, scene_bind(h, &res.bind), &[]);
+        lines(pass, &res.overlay, &h.overlays);
     }
 
     /// The model's see-through surfaces into the order-independent transparency's targets, then
@@ -8757,6 +8760,72 @@ mod glass_tests {
             assert_eq!(over, Some(preview_alone), "the preview covers the pick it grows from ({at})");
             assert_ne!(covered[0], covered[1], "a body in front of both still shows the pick through it ({at})");
             assert_ne!(no_preview[0], no_preview[1], "with no preview the pick shows as before ({at})");
+        }
+    }
+
+    /// The sketch an Extrude grows from, drawn on top (its lines in `overlay`), stays over the
+    /// preview of the extrude while its profile is picked and x-rayed: the preview's faces drawn
+    /// again over the pick came after the sketch's lines and covered them, so the sketch went as
+    /// soon as the window opened (owner, 0.67). The preview still covers the x-rayed fill itself.
+    /// Skipped without a GPU.
+    #[test]
+    fn a_sketch_drawn_on_top_stays_over_the_preview_of_its_x_rayed_profile() {
+        let square = |sc: &mut GpuScene, z: f32, colour: [u8; 4], xray: bool| {
+            let c = sc.color(colour);
+            let at = |x: f32, y: f32| [x, y, z];
+            for t in [[at(-9.0, -9.0), at(9.0, -9.0), at(9.0, 9.0)], [at(-9.0, -9.0), at(9.0, 9.0), at(-9.0, 9.0)]] {
+                for p in t {
+                    if xray {
+                        sc.xray_tri(p, [0.0, 0.0, 1.0], c);
+                    } else {
+                        sc.tri(p, [0.0, 0.0, 1.0], c);
+                    }
+                }
+            }
+        };
+        // The face the sketch lies on, at z 0 (the eye looks down from +z).
+        let model = || {
+            let mut sc = GpuScene::default();
+            square(&mut sc, 0.0, [128, 128, 128, 255], false);
+            sc
+        };
+        // The sketch: a thick red line across the middle, on the face, drawn on top.
+        let sketch = |line: bool| {
+            let mut sc = GpuScene::default();
+            if line {
+                let red = sc.color([255, 0, 0, 255]);
+                sc.line([-9.0, 0.0, 0.0], [9.0, 0.0, 0.0], red, 6.0, true);
+            }
+            sc
+        };
+        // The picked profile, x-rayed, just above the face, and the preview's top face 5 mm up.
+        let pick = || {
+            let mut sc = GpuScene::default();
+            square(&mut sc, 0.1, [255, 128, 0, 160], true);
+            Some(sc)
+        };
+        let preview = || {
+            let mut sc = GpuScene::default();
+            square(&mut sc, 5.0, [0, 0, 255, 255], false);
+            Some(sc)
+        };
+        let Ok(_) = crate::open_headless(crate::test_env::policy()) else {
+            crate::test_env::skip_unless_required(crate::test_env::required(), &"no GPU adapter");
+            return;
+        };
+        for oit in [false, true] {
+            let pixel = |line: bool, layers: [Option<GpuScene>; 2]| {
+                middle_pixel_with_layers(wgpu::TextureFormat::Rgba8Unorm, None, model(), sketch(line), layers, oit, 1, [0.0; 4])
+            };
+            let Some(preview_alone) = pixel(false, [pick(), preview()]) else {
+                eprintln!("skipping: no GPU adapter");
+                return;
+            };
+            let unpicked = pixel(true, [None, preview()]).expect("drawn");
+            let picked = pixel(true, [pick(), preview()]).expect("drawn");
+            assert_ne!(unpicked, preview_alone, "oit {oit}: the sketch on top shows over the preview: {unpicked:?}");
+            assert_eq!(picked, unpicked, "oit {oit}: picking its profile leaves the sketch on top of the preview: {picked:?} vs {unpicked:?}");
+            assert!(picked[0] > 200 && picked[2] < 60, "oit {oit}: the middle pixel is the sketch's red: {picked:?}");
         }
     }
 
