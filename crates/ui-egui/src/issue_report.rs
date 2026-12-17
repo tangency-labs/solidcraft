@@ -4395,28 +4395,67 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A start never moves the log another window has open (`log_file::rotate`): on Windows the
-    /// move would succeed under that window, which would go on writing to a log that later starts
-    /// push older and then delete. The log is opened as the window opens it.
-    #[cfg(windows)]
+    /// Which earlier logs a start deletes (`log_file::files_to_drop`, on every system): the oldest
+    /// that no window holds, so a held log is never deleted, and more than `KEEP` stay when all
+    /// that could go are held; the same for the size the older ones may take.
     #[test]
-    fn ticket_report_log_of_a_running_window_is_not_rotated() {
-        use crate::log_file::{FILE, KEEP, PREVIOUS, previous_name, rotate};
+    fn ticket_report_log_to_delete_is_the_oldest_not_held() {
+        use crate::log_file::{Kept, files_to_drop};
+        let k = |size: u64, held: bool| Kept { size, held };
+        // The log being moved first, then the earlier ones, newest first.
+        let free = [k(1, true), k(1, false), k(1, false), k(1, false), k(1, false), k(1, false)];
+        assert_eq!(files_to_drop(&free, 5, 100), vec![5], "the oldest");
+        let oldest_held = [k(1, true), k(1, false), k(1, false), k(1, false), k(1, false), k(1, true)];
+        assert_eq!(files_to_drop(&oldest_held, 5, 100), vec![4], "the oldest not held");
+        let all_held = [k(1, true), k(1, true), k(1, true), k(1, true), k(1, true), k(1, true)];
+        assert_eq!(files_to_drop(&all_held, 5, 100), Vec::<usize>::new(), "one more is kept");
+        let two_over = [k(1, true), k(1, false), k(1, false), k(1, true), k(1, true), k(1, true), k(1, false)];
+        assert_eq!(files_to_drop(&two_over, 5, 100), vec![6, 2], "two over: the two oldest not held");
+        // Size: past the room the older ones have, the oldest go, the held ones stay.
+        let big = [k(9, true), k(5, false), k(5, false), k(5, true), k(5, false)];
+        assert_eq!(files_to_drop(&big, 5, 11), vec![4], "the held one stays though it is over");
+        assert_eq!(files_to_drop(&big, 5, 100), Vec::<usize>::new());
+    }
+
+    /// A start moves the log of a window still running (it goes on writing to the moved file, one
+    /// file for each window) and never deletes an earlier log a window still has open: the oldest
+    /// that none holds goes instead, and when all are held one more is kept (`log_file::rotate`).
+    #[test]
+    fn ticket_report_log_of_a_running_window_is_kept() {
+        use crate::log_file::{FILE, KEEP, PREVIOUS, open_for_run, previous_name, rotate};
         let dir = temp_dir("log-held");
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join(previous_name(KEEP)), "oldest\n").unwrap();
-        let mut window = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(FILE)).unwrap();
+        let read = |name: String| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+        // A window writes to the log; a start moves it, and the window goes on writing to it.
+        let mut window = open_for_run(&dir.join(FILE)).unwrap();
         std::io::Write::write_all(&mut window, b"window\n").unwrap();
         rotate(&dir);
-        rotate(&dir);
-        assert_eq!(std::fs::read_to_string(dir.join(FILE)).unwrap(), "window\n");
-        assert!(!dir.join(PREVIOUS).exists(), "the window's log was moved under it");
-        assert_eq!(std::fs::read_to_string(dir.join(previous_name(KEEP))).unwrap(), "oldest\n", "an older log was dropped for nothing");
-        // Once the window has closed it, the next start rotates it as before.
-        drop(window);
-        rotate(&dir);
-        assert_eq!(std::fs::read_to_string(dir.join(PREVIOUS)).unwrap(), "window\n");
+        std::io::Write::write_all(&mut window, b"more\n").unwrap();
         assert!(!dir.join(FILE).exists());
+        assert_eq!(read(PREVIOUS.to_string()), "window\nmore\n");
+        // The oldest log is held by a window (the first one's too, still): the oldest of the others
+        // goes in its place.
+        for n in 2..=KEEP {
+            std::fs::write(dir.join(previous_name(n)), format!("log {n}\n")).unwrap();
+        }
+        let oldest = open_for_run(&dir.join(previous_name(KEEP))).unwrap();
+        std::fs::write(dir.join(FILE), "now\n").unwrap();
+        rotate(&dir);
+        assert_eq!(read(PREVIOUS.to_string()), "now\n");
+        assert_eq!(read(previous_name(2)), "window\nmore\n");
+        assert_eq!([3, 4, 5].map(|n| read(previous_name(n))), ["log 2\n", "log 3\n", "log 5\n"], "the held log was kept, `log 4` went");
+        assert!(!dir.join(previous_name(KEEP + 1)).exists());
+        // Every earlier log held: none is deleted, one more is kept.
+        let held: Vec<_> = (2..=KEEP).filter_map(|n| open_for_run(&dir.join(previous_name(n))).ok()).collect();
+        std::fs::write(dir.join(FILE), "again\n").unwrap();
+        rotate(&dir);
+        assert_eq!(read(PREVIOUS.to_string()), "again\n");
+        assert_eq!(read(previous_name(KEEP + 1)), format!("log {KEEP}\n"), "all {} kept", held.len());
+        // Once the windows are gone the oldest are deleted again.
+        drop((window, oldest, held));
+        std::fs::write(dir.join(FILE), "last\n").unwrap();
+        rotate(&dir);
+        assert_eq!((1..=KEEP + 2).filter(|n| dir.join(previous_name(*n)).exists()).count(), KEEP);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

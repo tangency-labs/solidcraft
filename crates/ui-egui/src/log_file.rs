@@ -1,8 +1,9 @@
 //! The app's log on disk: what SolidCraft's crates log at info and above, and other crates'
 //! warnings, one line each, in `<data folder>/logs/solidcraft.log`. Each start moves the last
 //! run's log to `solidcraft.previous.log`, and that one's to `solidcraft.previous.2.log`, keeping
-//! [`KEEP`] earlier runs within [`MAX_KEPT_BYTES`]: a report sent after a crash still has the lines
-//! of the run that crashed, even after a few more starts that failed too. A problem report attaches
+//! [`KEEP`] earlier runs within [`MAX_KEPT_BYTES`] (a log another window still has open is never
+//! deleted, so a few more may stay while several windows run): a report sent after a crash still
+//! has the lines of the run that crashed, even after a few more starts that failed too. A problem report attaches
 //! the end of the log ([`tail`]); a crash report's, the end of the crashed run's own ([`run_tail_in`]),
 //! which each log names on its first line ([`run_header`]).
 //!
@@ -94,48 +95,92 @@ pub fn previous_name(n: usize) -> String {
     if n <= 1 { PREVIOUS.to_string() } else { format!("solidcraft.previous.{n}.log") }
 }
 
-/// Move each earlier run's log one place older (the oldest of [`KEEP`] goes), this run's last
-/// one to [`PREVIOUS`], then drop the oldest until those older than [`PREVIOUS`] fit in
-/// [`MAX_KEPT_BYTES`]. Another window's process may still hold [`FILE`]: nothing then moves, this
-/// run adds to the same file, and the others stay as they are ([`held_by_another_process`]; a
-/// move alone would not do, Windows lets a file be renamed under a process that has it open).
+/// How many `solidcraft.previous.<n>.log` files are looked for: more than [`KEEP`], since a log
+/// a window still has open is never deleted, so a few more may stay while several run.
+const SCAN: usize = 32;
+
+/// An earlier run's log, as [`files_to_drop`] reads it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Kept {
+    pub size: u64,
+    /// Another process still has it open (a window that goes on writing to it).
+    pub held: bool,
+}
+
+/// Which of `kept`, the logs newest first (the first is the log being moved to [`PREVIOUS`]),
+/// to delete: the oldest until [`KEEP`] are left, then, of those older than the first, the
+/// oldest until they fit in `max_bytes`. A held log is never deleted: when all that could go are
+/// held, more than `keep` stay.
+pub fn files_to_drop(kept: &[Kept], keep: usize, max_bytes: u64) -> Vec<usize> {
+    let mut drop: Vec<usize> = Vec::new();
+    let mut over = kept.len().saturating_sub(keep);
+    for (i, k) in kept.iter().enumerate().rev() {
+        if over == 0 {
+            break;
+        }
+        if !k.held && i > 0 {
+            drop.push(i);
+            over -= 1;
+        }
+    }
+    let mut total = 0u64;
+    for (i, k) in kept.iter().enumerate().skip(1) {
+        if drop.contains(&i) {
+            continue;
+        }
+        total = total.saturating_add(k.size);
+        if total > max_bytes && !k.held {
+            drop.push(i);
+        }
+    }
+    drop
+}
+
+/// Move each earlier run's log one place older, this run's last one to [`PREVIOUS`], and drop
+/// the oldest ([`files_to_drop`]). A log another window still has open ([`held_by_another_process`])
+/// is never deleted, and [`FILE`] is never probed: it is moved even while a window writes to it,
+/// which goes on writing to the moved file, one file for each window, so a report finds each
+/// run's own lines.
 pub fn rotate(dir: &Path) {
     let path = dir.join(FILE);
-    if !path.is_file() || held_by_another_process(&path) {
+    if !path.is_file() {
         return;
     }
-    let _ = fs::remove_file(dir.join(previous_name(KEEP)));
-    for n in (1..KEEP).rev() {
-        let from = dir.join(previous_name(n));
-        if from.is_file() {
-            let _ = fs::rename(&from, dir.join(previous_name(n + 1)));
+    let found: Vec<(usize, PathBuf)> = (1..=SCAN).map(|n| (n, dir.join(previous_name(n)))).filter(|(_, p)| p.is_file()).collect();
+    // The log being moved counts as held: it is the newest and is never the one to go.
+    let moving = Kept { size: fs::metadata(&path).map_or(0, |m| m.len()), held: true };
+    let kept: Vec<Kept> = std::iter::once(moving)
+        .chain(found.iter().map(|(_, p)| Kept { size: fs::metadata(p).map_or(0, |m| m.len()), held: held_by_another_process(p) }))
+        .collect();
+    let drop = files_to_drop(&kept, KEEP, MAX_KEPT_BYTES);
+    let mut survivors: Vec<&PathBuf> = Vec::new();
+    for (k, (_, p)) in found.iter().enumerate() {
+        if drop.contains(&(k + 1)) {
+            let _ = fs::remove_file(p);
+        } else {
+            survivors.push(p);
         }
     }
-    if fs::rename(&path, dir.join(PREVIOUS)).is_err() {
-        // Held by another window: the older logs go back where they were.
-        for n in 2..=KEEP {
-            let from = dir.join(previous_name(n));
-            if from.is_file() {
-                let _ = fs::rename(&from, dir.join(previous_name(n - 1)));
-            }
+    // Each survivor to the place after its own (two steps: no log is written over another).
+    let temps: Vec<PathBuf> = (0..survivors.len()).map(|k| dir.join(format!("solidcraft.rotating.{k}.log"))).collect();
+    let moved: Vec<bool> = survivors.iter().zip(&temps).map(|(from, to)| fs::rename(from, to).is_ok()).collect();
+    for (k, ((from, temp), moved)) in survivors.iter().zip(&temps).zip(&moved).enumerate() {
+        let to = dir.join(previous_name(k + 2));
+        if *moved && (to.exists() || fs::rename(temp, &to).is_err()) {
+            let _ = fs::rename(temp, from);
         }
-        return;
     }
-    let mut total = 0;
-    for n in 2..=KEEP {
-        let file = dir.join(previous_name(n));
-        let Ok(meta) = fs::metadata(&file) else { continue };
-        total += meta.len();
-        if total > MAX_KEPT_BYTES {
-            let _ = fs::remove_file(file);
-        }
+    let first = dir.join(PREVIOUS);
+    if !first.exists() {
+        let _ = fs::rename(&path, first);
     }
 }
 
-/// Whether another process has `path` open. On Windows a file opened the way Rust opens it
-/// (shared for delete) can be renamed under its writer, which then goes on writing to the renamed
-/// file until a later start deletes it: so ask for the file with no sharing, which fails while
-/// any process holds it. Other systems keep the file's name whoever holds it.
+/// Whether another process has `path`, one of the earlier logs, open. Windows lets a file be
+/// renamed under a process that has it open, so a window that holds it is found by asking for it
+/// with no sharing, which fails while any process holds it. The other systems have a window lock
+/// its log while it runs ([`open_for_run`]) and look for that lock. A window of an earlier
+/// version, which holds no lock there, is not found.
 #[cfg(windows)]
 fn held_by_another_process(path: &Path) -> bool {
     use std::os::windows::fs::OpenOptionsExt;
@@ -145,8 +190,18 @@ fn held_by_another_process(path: &Path) -> bool {
 }
 
 #[cfg(not(windows))]
-fn held_by_another_process(_path: &Path) -> bool {
-    false
+fn held_by_another_process(path: &Path) -> bool {
+    let Ok(file) = OpenOptions::new().append(true).open(path) else { return false };
+    matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock))
+}
+
+/// The run's log file, opened for adding to; on systems other than Windows also locked (shared)
+/// for as long as the file is open, so that a later start can tell the log is in use.
+pub(crate) fn open_for_run(path: &Path) -> std::io::Result<File> {
+    let file = OpenOptions::new().create(true).append(true).open(path)?;
+    #[cfg(not(windows))]
+    let _ = file.try_lock_shared();
+    Ok(file)
 }
 
 /// The line each run's log starts with: its process and when it started, which a crash report
@@ -162,7 +217,7 @@ pub fn install(dir: &Path) -> Option<PathBuf> {
     fs::create_dir_all(dir).ok()?;
     let path = dir.join(FILE);
     rotate(dir);
-    let mut file = OpenOptions::new().create(true).append(true).open(&path).ok()?;
+    let mut file = open_for_run(&path).ok()?;
     // The crash journal's start, to the second (`crash::install` runs just after this).
     let secs = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let _ = writeln!(file, "{}", run_header(std::process::id(), &solidcraft_engine::crash::utc(secs)));
@@ -224,13 +279,13 @@ pub fn tail_in(dir: &Path, max_lines: usize, max_bytes: u64) -> Vec<String> {
 
 /// The last `max_lines` lines, at most `max_bytes`, that the run of process `pid` started at
 /// `start` (a crash report's `run`) wrote, from whichever of the kept logs holds them: this run's
-/// or one of the [`KEEP`] before. The run is found by its [`run_header`]; one started within a
+/// or one of the earlier ones kept ([`KEEP`], or more while windows hold theirs). The run is found by its [`run_header`]; one started within a
 /// few minutes of `start` counts (the log starts a moment before the crash journal). None when no
 /// kept log has it.
 pub fn run_tail_in(dir: &Path, pid: u32, start: &str, max_lines: usize, max_bytes: u64) -> Option<Vec<String>> {
     let want = parse_utc(start)?;
     let head = format!("{RUN_HEADER}{pid}, started ");
-    let files = std::iter::once(FILE.to_string()).chain((1..=KEEP).map(previous_name));
+    let files = std::iter::once(FILE.to_string()).chain((1..=SCAN).map(previous_name));
     for name in files {
         let Ok(f) = File::open(dir.join(&name)) else { continue };
         let mut text = String::new();
