@@ -4499,12 +4499,8 @@ mod tests {
             h.app.preferences.agent_off_thread = true;
             h.app.run("parameters.add", json!({"name": "w", "expression": "10 mm"})).unwrap();
             h.app.run("solid.box", json!({"length": "w", "width": 10, "height": 10, "body_name": "B1"})).unwrap();
-            let b2 = h
-                .app
-                .run("solid.box", json!({"length": 8, "width": 8, "height": 8, "corner": [40, 0, 0], "operation": "new_body", "body_name": "B2"}))
-                .unwrap()["feature"]
-                .as_u64()
-                .unwrap();
+            // Both edits are on the same box: the state between them is only in the cache when the
+            // copy evaluated it.
             let b1 = h.app.session.doc.features[0].id;
 
             let request = if use_coalesce_edits {
@@ -4513,7 +4509,7 @@ mod tests {
                     "commands": [
                         {"command": "parameters.change", "params": {"name": "w", "expression": "24 mm"}},
                         {"command": "parameters.list", "params": {}},
-                        {"command": "timeline.edit", "params": {"feature": b2, "set": {"height": "14"}}},
+                        {"command": "timeline.edit", "params": {"feature": b1, "set": {"height": "14"}}},
                     ]
                 })
             } else {
@@ -4521,7 +4517,7 @@ mod tests {
                     "commands": [
                         {"command": "timeline.edit", "params": {"feature": b1, "set": {"height": "14"}}},
                         {"command": "select.clear", "params": {}},
-                        {"command": "timeline.edit", "params": {"feature": b2, "set": {"height": "14"}}},
+                        {"command": "timeline.edit", "params": {"feature": b1, "set": {"height": "20"}}},
                     ]
                 })
             };
