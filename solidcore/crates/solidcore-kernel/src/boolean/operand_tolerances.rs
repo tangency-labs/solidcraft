@@ -254,21 +254,32 @@ fn resolve_distinct_corner_feet(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> R
     tighten_for_clearance(k, a, b, first.min(second))
 }
 
-/// Both operands must represent their own geometry at the finer resolution. Each
-/// keeps any larger tolerance its actual edge and vertex gaps require.
+/// Both operands must validate at their resulting zones before either is changed.
+/// An operand already within the clearance budget keeps its tolerances.
 fn tighten_for_clearance(k: &mut Kernel, a: &mut Brep, b: &mut Brep, clearance: f64) -> Result<()> {
     let need = zone_tolerance(FEATURE_MARGIN * clearance);
-    let zone = a.tolerance().min(b.tolerance());
-    if need > 0.0 && need < zone && valid_at_zone(k, a, need)? && valid_at_zone(k, b, need)? {
-        tightened(k, a, need)?;
-        tightened(k, b, need)?;
+    let refine_a = need < a.tolerance();
+    let refine_b = need < b.tolerance();
+    if need > 0.0
+        && (refine_a || refine_b)
+        && valid_at_zone(k, a, need)?
+        && valid_at_zone(k, b, need)?
+    {
+        if refine_a {
+            tightened(k, a, need)?;
+        }
+        if refine_b {
+            tightened(k, b, need)?;
+        }
     }
     Ok(())
 }
 
 fn valid_at_zone(k: &mut Kernel, body: &Brep, zone: f64) -> Result<bool> {
     let mut trial = brep_copy(k, body)?;
-    tightened(k, &mut trial, zone)?;
+    if zone < trial.tolerance() {
+        tightened(k, &mut trial, zone)?;
+    }
     match check_brep(k, &mut trial, CheckLevel::Level2) {
         Ok(c) => Ok(c.is_valid()),
         Err(e) if e.is_unported_or_cancelled() => Err(e),
