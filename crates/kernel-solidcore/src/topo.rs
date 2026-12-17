@@ -1079,7 +1079,12 @@ pub fn end_opening(b: &Body, centre: Vec3, axis: Vec3, radius: f64, bore: bool) 
         return None;
     }
     let k = axis.unit()?;
-    let tol = (radius * 1e-6).max(1e-6);
+    // How far a rim's circles may lie off it: the body's own tolerance, or the fit of the pieces a
+    // boolean leaves a rim in (a seam can leave one a few 1e-5 mm off its circle), by the face's
+    // radius and not the part's size.
+    let tol = b.tolerance().max(radius * 1e-4).max(1e-6);
+    // whether circle pieces of radius `r` span the whole way round, within what `tol` allows
+    let full = |spans: f64, r: f64| spans >= TAU - 1e-6 - 4.0 * tol / r;
     let parallel = |a: Vec3| a.dot(*k).abs() > 1.0 - 1e-9;
     let along = |p: Vec3| (p - centre).dot(*k);
     let on_axis = |p: Vec3| {
@@ -1122,7 +1127,7 @@ pub fn end_opening(b: &Body, centre: Vec3, axis: Vec3, radius: f64, bore: bool) 
             edges.sort_unstable();
             edges.dedup();
             // the whole way round the crest's circle
-            if circle_at(&edges, here.0, here.1).0 < TAU - 1e-6 {
+            if !full(circle_at(&edges, here.0, here.1).0, here.1) {
                 continue;
             }
             let (rise, rim_radius) = far;
@@ -1130,7 +1135,7 @@ pub fn end_opening(b: &Body, centre: Vec3, axis: Vec3, radius: f64, bore: bool) 
             // the outer rim's edges, and the faces other than the cone's along them
             let flat_to = (|| {
                 let (spans, outer) = circle_at(&edges, rise, rim_radius);
-                if spans < TAU - 1e-6 {
+                if !full(spans, rim_radius) {
                     return None;
                 }
                 let mut flats: Vec<usize> = Vec::new();
