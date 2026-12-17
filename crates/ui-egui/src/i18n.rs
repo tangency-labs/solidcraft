@@ -910,22 +910,41 @@ mod tests {
 
     #[test]
     fn parallel_refuses_preselected_curves_in_the_ui_language() {
-        use serde_json::json;
+        use serde_json::json as params;
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
         h.app.preferences.language = "ja".into();
-        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
-        h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 5, "id": "c1"})).unwrap();
-        h.app.run("sketch.circle.center", json!({"center": [20, 0], "radius": 8, "id": "c2"})).unwrap();
-        h.app.run("sketch.line", json!({"points": [[10, 10], [20, 20]], "ids": ["l1"]})).unwrap();
+        h.app.run("sketch.create", params!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.circle.center", params!({"center": [0, 0], "radius": 5, "id": "c1"})).unwrap();
+        h.app.run("sketch.circle.center", params!({"center": [20, 0], "radius": 8, "id": "c2"})).unwrap();
+        h.app.run("sketch.line", params!({"points": [[10, 10], [20, 20]], "ids": ["l1"]})).unwrap();
         for (second, expected) in
             [("c2", "平行には2本の直線が必要です。「等しい」を使うと、円や円弧の半径を揃えられます。"), ("l1", "平行には2本の直線が必要です。")]
         {
-            h.app.run("select.set", json!({"items": [{"type": "sketch_curve", "id": "c1"}, {"type": "sketch_curve", "id": second}]})).unwrap();
+            h.app.run("select.set", params!({"items": [{"type": "sketch_curve", "id": "c1"}, {"type": "sketch_curve", "id": second}]})).unwrap();
             h.app.start("sketch.constraint.parallel");
             let (text, _, error) = h.app.status.as_ref().expect("Parallel shows a status message");
             assert!(*error);
             assert_eq!(text, expected);
+        }
+    }
+
+    #[test]
+    fn parallel_refusals_show_one_command_label_in_arabic_and_hebrew() {
+        install();
+        solidcraft_engine_app::install();
+        let cmd = "sketch.constraint.parallel";
+        for language in ["ar", "he"] {
+            let _scope = scope(language);
+            let locale = Locale::for_language(language);
+            let label = locale.command(cmd, "Parallel");
+            assert_ne!(label, "Parallel");
+            for id in ["sketch.error.parallel_lines", "sketch.error.parallel_round"] {
+                let english = Locale::new(&super::ENGLISH).text(id);
+                let status = crate::friendly_error(cmd, &format!("invalid parameters for `{cmd}`: {english}"));
+                assert_eq!(status, format!("{label}: {}", locale.text(id)), "{language} {id}");
+                assert_eq!(status.matches(label).count(), 1, "{language} {id}");
+            }
         }
     }
 

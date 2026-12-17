@@ -1,7 +1,7 @@
 {
   "ar": {
-    "sketch.error.parallel_lines": "يتطلب «متوازي» خطين.",
-    "sketch.error.parallel_round": "يتطلب «متوازي» خطين. استخدم «متساوٍ» لتوحيد نصف قطر الدوائر أو الأقواس."
+    "sketch.error.parallel_lines": "يلزم تحديد خطين.",
+    "sketch.error.parallel_round": "يلزم تحديد خطين. استخدم «متساوٍ» لتوحيد نصف قطر الدوائر أو الأقواس."
   },
   "de": {
     "sketch.error.parallel_lines": "Parallel benötigt zwei Linien.",
@@ -12,8 +12,8 @@
     "sketch.error.parallel_round": "Parallel needs two lines. Use Equal to give circles or arcs the same radius."
   },
   "he": {
-    "sketch.error.parallel_lines": "לפעולה ״מקביל״ דרושים שני קווים.",
-    "sketch.error.parallel_round": "לפעולה ״מקביל״ דרושים שני קווים. כדי לתת למעגלים או לקשתות אותו רדיוס, השתמשו ב״שווה״."
+    "sketch.error.parallel_lines": "יש לבחור שני קווים.",
+    "sketch.error.parallel_round": "יש לבחור שני קווים. כדי לתת למעגלים או לקשתות אותו רדיוס, השתמשו ב״שווה״."
   },
   "ja": {
     "sketch.error.parallel_lines": "平行には2本の直線が必要です。",
