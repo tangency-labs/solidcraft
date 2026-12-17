@@ -675,15 +675,8 @@ pub fn knowing_earlier_bodies<R>(before: Vec<Option<(usize, Body)>>, run: impl F
 
 pub use solidcraft_kernel_api::op_values::Growth;
 
-/// A Delete Face that may delete more than the pick: the healed body (history over `[body]`) and
-/// the faces of the input deleted beyond the pick, with why. `added` is empty when the pick
-/// healed on its own.
-#[derive(Clone, Debug)]
-pub struct Grown {
-    pub body: Body,
-    pub added: Vec<usize>,
-    pub growth: Option<Growth>,
-}
+/// A Delete Face that may delete more than the pick, over solidcore's body: the interface's.
+pub type Grown = solidcraft_kernel_api::op_values::Grown<Body>;
 
 /// [`delete_faces`], and where it refuses, the pick grown by the first rule whose larger
 /// selection heals. The plain pick always runs first and its result is the answer, so no
