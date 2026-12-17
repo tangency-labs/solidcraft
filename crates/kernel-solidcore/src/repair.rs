@@ -2230,11 +2230,8 @@ mod tests {
             }
         }
         let want = measure(&plate).unwrap().volume;
-        let Ok(bad) = Body::from_record(r) else { return };
-        let Some(before) = crate::validation::failing_check(&bad).unwrap().into_failure() else {
-            // the record's reading put the outer loop first itself: nothing to repair here
-            return;
-        };
+        let bad = Body::from_record(r.canonical().unwrap().brep).unwrap();
+        let before = crate::validation::failing_check(&bad).unwrap().into_failure().expect("the check fails the hole listed first");
         let (fixed, report) = repair(&bad, &RepairOptions { gap: 0.2, patch_holes: false, heal_first: true }).unwrap();
         let healed = report.loop_healed.as_ref().expect("the loop heal ran");
         assert_eq!((healed.dropped_loops, healed.reordered_faces), (0, 1), "{healed:?} {before}");
