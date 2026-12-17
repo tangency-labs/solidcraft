@@ -287,7 +287,13 @@ fn a_point_past_what_is_measured_is_on_its_other_side() {
 
 /// A block under the measured edge at y = 20, from x = 0 to 40, down to `bottom`: its outline on paper.
 fn block(bottom: f64) -> Vec<Seg2> {
-    let corners = [(0.0, 20.0), (40.0, 20.0), (40.0, bottom), (0.0, bottom), (0.0, 20.0)];
+    let corners = [
+        (0.0, 20.0),
+        (40.0, 20.0),
+        (40.0, bottom),
+        (0.0, bottom),
+        (0.0, 20.0),
+    ];
     corners
         .windows(2)
         .map(|w| Seg2::Line {
@@ -358,7 +364,10 @@ fn only_the_outline_within_its_span_moves_the_part_offset() {
     });
     let at = places(&below(&outline));
     assert_eq!(at.len(), 1, "{at:?}");
-    assert!((at[0].0 + 28.5).abs() < 1e-9 && at[0].1 == SnapKind::PartOffset, "{at:?}");
+    assert!(
+        (at[0].0 + 28.5).abs() < 1e-9 && at[0].1 == SnapKind::PartOffset,
+        "{at:?}"
+    );
 }
 
 #[test]
@@ -372,7 +381,10 @@ fn a_curved_outline_is_followed_round() {
         sweep: std::f64::consts::PI,
     });
     let at = places(&below(&outline));
-    assert!((at[0].0 + 23.5).abs() < 0.02 && at[0].1 == SnapKind::PartOffset, "{at:?}");
+    assert!(
+        (at[0].0 + 23.5).abs() < 0.02 && at[0].1 == SnapKind::PartOffset,
+        "{at:?}"
+    );
 }
 
 #[test]

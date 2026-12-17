@@ -183,7 +183,8 @@ pub fn snaps(dragged: Drawn<'_>, others: &[[Vec2; 2]], distances: Distances) -> 
     // The part offset stands clear of whatever stands farthest out on the line's side within its
     // span: the part's outline there, or what is measured.
     let clear = reach.map(|r| {
-        outline_reach(dragged.outline, unit, lo, hi, side).map_or(r, |o| if side * o > side * r { o } else { r })
+        outline_reach(dragged.outline, unit, lo, hi, side)
+            .map_or(r, |o| if side * o > side * r { o } else { r })
     });
     let beside: Vec<f64> = others
         .iter()
