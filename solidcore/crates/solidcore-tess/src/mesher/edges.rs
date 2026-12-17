@@ -108,6 +108,33 @@ pub(crate) fn sample_edge_sized(b: &brep::Brep, ei: usize, rules: &Rules, h: f64
     // A closed curve's chord between its ends is empty: start it from a few segments. An open
     // one starts whole, so an arc the tolerance leaves flat stays one segment.
     let initial: u32 = if edge.vertices[0] == edge.vertices[1] { 4 } else { 1 };
+    // On a cone a straight segment in the face's (angle, height) chart bows
+    // outwards between its ends. A plane cut can be nearly straight in 3D,
+    // so curve sag alone misses this. Limit the radial gap between the chart
+    // midpoint and the chord midpoint before either face takes its shared nodes.
+    // Keep this error below 5 microns even for a coarse view. A circle
+    // around the cone already has its own chord and turn checks.
+    const MAX_TRIM_GAP: f64 = 0.005;
+    if !matches!(edge.curve, Curve::Circle { .. }) {
+        let surfaces = || edge.uses.iter().filter_map(|u| b.faces.get(u.face as usize).map(|f| &f.surface));
+        if let Some(frame) = surfaces().find_map(|s| match s {
+            brep::Surface::Cone { frame, .. } => Some(frame),
+            _ => None,
+        }) && surfaces().any(|s| matches!(s, brep::Surface::Plane { .. } | brep::Surface::PlaneThrough { .. }))
+        {
+            let v = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
+            let axis = v(frame.x_axis).cross(v(frame.y_axis));
+            let radius = |p: Vec3| (p - v(frame.origin)).cross(axis).len();
+            let local = |a: Vec3, b: Vec3| {
+                let mid = (a + b) * 0.5;
+                let side = super::size::local(h, size_at, mid);
+                let gap = 0.5 * (radius(a) + radius(b)) - radius(mid);
+                let limit = rules.tol.min(MAX_TRIM_GAP);
+                if gap > limit { side.min(a.dist(b) * (limit / gap).sqrt()) } else { side }
+            };
+            return bisect_at(&at, [t0, t1], [front, back], initial, rules, &local);
+        }
+    }
     match size_at {
         None => bisect(&at, [t0, t1], [front, back], initial, rules, h),
         Some(f) => bisect_at(&at, [t0, t1], [front, back], initial, rules, &|pa: Vec3, pb: Vec3| super::size::local(h, Some(f), (pa + pb) * 0.5)),
