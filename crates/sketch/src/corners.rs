@@ -15,9 +15,11 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use cad_values::Vec2;
+use solidcraft_geom::Ring;
+use solidcraft_geom::prelude::*;
 
 use crate::model::{ConstraintKind, CurveKind, Sketch};
-use crate::solver::{SolveReport, given_points};
+use crate::solver::{SolveReport, given_points, side_flips_from_stored};
 
 /// A corner is clear when its lines are at least this far from straight (the sine of the angle
 /// between them): nearer, the turn is noise, and a sketch that straightens a corner has not
@@ -27,7 +29,7 @@ const CLEAR: f64 = 1e-3;
 /// A point where more lines meet than this has too many pairs to read.
 const MOST_LINES_AT_A_POINT: usize = 8;
 
-/// How far a point may have moved and still count as left behind (mm).
+/// How far a point may be from where its end took it and still be there (mm).
 const LEFT_BEHIND: f64 = 1e-7;
 
 /// A corner that turned over: the point where the two lines meet, and the lines.
@@ -46,20 +48,21 @@ fn aligned(a: &Sketch, b: &Sketch) -> bool {
         && a.constraints.iter().zip(&b.constraints).all(|(c, d)| c.id == d.id)
 }
 
-/// The turn of the two lines `lines` that meet at point `at`: the sign of the cross product of the
-/// directions they leave it in, when they are clearly not straight.
+/// The turn of the two lines `lines` that meet at point `at`: the way round the triangle of their
+/// far ends and the corner runs (the sign of its area), when the lines are clearly not straight.
 fn turn(sk: &Sketch, at: usize, lines: [usize; 2]) -> Option<f64> {
     let origin = sk.point(at)?;
-    let away = |l: usize| -> Option<Vec2> {
+    let far = |l: usize| -> Option<Vec2> {
         let CurveKind::Line { a, b } = sk.curves.get(l)?.kind else { return None };
-        Some(sk.point(if a == at { b } else { a })? - origin)
+        sk.point(if a == at { b } else { a })
     };
-    let (u, v) = (away(lines[0])?, away(lines[1])?);
-    let size = u.len() * v.len();
+    let (f, g) = (far(lines[0])?, far(lines[1])?);
+    let size = (f - origin).len() * (g - origin).len();
     if !(size > 1e-12) {
         return None;
     }
-    let sine = u.cross(v) / size;
+    // Twice the area over the lengths of the two sides: the sine of the angle between them.
+    let sine = 2.0 * Ring::new(vec![f, origin, g]).signed_area() / size;
     (sine.abs() > CLEAR).then(|| sine.signum())
 }
 
@@ -156,6 +159,16 @@ pub fn carried_seed(solved: &Sketch, stored: &Sketch, held: &[usize]) -> Option<
     }
     let mut seed: Vec<Vec2> = solved.points.iter().map(|p| p.pos).collect();
     let mut carried = false;
+    // The ends of every dimension that changed: each is placed by its own dimension, so another
+    // dimension's carrying leaves them alone.
+    let ends: Vec<usize> = solved
+        .constraints
+        .iter()
+        .zip(&stored.constraints)
+        .filter(|(c, d)| !c.driven && c.kind.value() != d.kind.value())
+        .filter_map(|(c, _)| measured(solved, &c.kind))
+        .flat_map(|(p, q)| [p, q])
+        .collect();
     for (c, d) in solved.constraints.iter().zip(&stored.constraints) {
         if c.driven {
             continue;
@@ -181,7 +194,10 @@ pub fn carried_seed(solved: &Sketch, stored: &Sketch, held: &[usize]) -> Option<
                     continue;
                 }
                 seen[j] = true;
-                if moved(j).len() <= LEFT_BEHIND {
+                // A point the solve left where it was, or moved by less than the end did (the
+                // chamfer's corner in the other place, short of the end by the chamfer's size),
+                // starts where the end took it.
+                if !ends.contains(&j) && (moved(j) - shift).len() > LEFT_BEHIND {
                     seed[j] = stored.points[j].pos + shift;
                     carried = true;
                 }
@@ -194,8 +210,8 @@ pub fn carried_seed(solved: &Sketch, stored: &Sketch, held: &[usize]) -> Option<
 
 /// Solve `sk` (solved from `stored`'s points for new values, a corner of it turned over) again
 /// from the start [`carried_seed`] gives, with `solve` (the solve the caller made, on the sketch
-/// handed to it), and keep that solution when it keeps every orientation and turns fewer
-/// corners over. `None` (and `sk` as it was) when nothing turned, no start was found, or the
+/// handed to it), and keep that solution when it keeps every orientation, turns over no side of a
+/// dimension that `sk`'s solution did not, and turns fewer corners over. `None` (and `sk` as it was) when nothing turned, no start was found, or the
 /// second solve is no better: then a corner that turned stays so, as the constraints allow it.
 pub fn solve_carried(sk: &mut Sketch, stored: &Sketch, held: &[usize], solve: impl FnOnce(&mut Sketch) -> SolveReport) -> Option<SolveReport> {
     let seed = carried_seed(sk, stored, held)?;
@@ -207,7 +223,11 @@ pub fn solve_carried(sk: &mut Sketch, stored: &Sketch, held: &[usize], solve: im
         }
     }
     let report = solve(&mut trial);
-    if report.keeps_orientation() && corner_flips(&trial, stored).len() < turned {
+    // The second solve starts from points no solution put there: a side of a dimension it turned
+    // over that the first did not is a worse result, not a better one.
+    let sides = side_flips_from_stored(sk, stored);
+    let no_new_side = side_flips_from_stored(&trial, stored).iter().all(|id| sides.contains(id));
+    if report.keeps_orientation() && no_new_side && corner_flips(&trial, stored).len() < turned {
         *sk = trial;
         Some(report)
     } else {
