@@ -3254,16 +3254,14 @@ fn select_parallel_edges(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(CMD, format!("`{name}` has no edge {index}")));
     }
     let line = body.body.edge_line(index).ok_or_else(|| bad(CMD, format!("edge {index} of `{name}` is not straight")))?;
-    let items: Vec<Sel> = (0..edges)
-        .filter_map(|i| {
-            let edge = body.body.edge_line(i)?;
-            crate::kernel::directions_parallel(edge.direction, line.direction, crate::kernel::PARALLEL_ANGLE).then(|| Sel::Edge {
-                body: name.clone(),
-                index: i,
-                point: edge.start.lerp(edge.end, 0.5),
+    let items: Vec<Sel> =
+        (0..edges)
+            .filter_map(|i| {
+                let edge = body.body.edge_line(i)?;
+                cad_geom::affine::directions_parallel(edge.direction.into(), line.direction.into(), cad_geom::affine::PARALLEL_ANGLE)
+                    .then(|| Sel::Edge { body: name.clone(), index: i, point: edge.start.lerp(edge.end, 0.5) })
             })
-        })
-        .collect();
+            .collect();
     select_set(s, &json!({"items": items}))
 }
 
@@ -4582,14 +4580,16 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let FeatureKind::Split { whole_curves, sketch: Some(_), .. } = &old.kind
         && cid == "solid.split_body"
+        && params.get("trim_planes").is_none_or(Value::is_null)
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("whole_curves").or_insert_with(|| json!(whole_curves));
     }
     // Split Body's dialog omits the script's body-local name selector. Keep it when the split
-    // still targets the same body. An explicit point or null takes precedence.
+    // still targets the same body and keeps all pieces. An explicit point or null takes precedence.
     if let FeatureKind::Split { body, keep_name_at: Some(point), .. } = &old.kind
         && cid == "solid.split_body"
+        && params.get("trim_piece").is_none_or(Value::is_null)
         && str_(&params, "body") == Some(body.as_ref())
         && let Some(parameters) = params.as_object_mut()
     {
