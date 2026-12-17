@@ -61,9 +61,6 @@ impl ModelBody {
 #[derive(Debug)]
 pub(super) struct PlacedMesh {
     body: Body,
-    /// The placed body this link was made for, to detect direct in-place replacements
-    /// such as `lay_on_print_faces`.
-    placed: Body,
     mesh: Arc<OnceLock<Arc<Mesh>>>,
     /// The definition's display plans and their meshes by display quality (its own cells):
     /// each placement draws them moved, so a part is planned once however often it is placed.
@@ -104,24 +101,18 @@ impl PlacedMesh {
         if !same_triangles(&hand.source, body) {
             return None;
         }
-        Self::new(&hand.definition, copy, &crate::mat_mul(&matrix, &crate::mat_inverse(&hand.matrix)?))
+        Self::new(&hand.definition, &crate::mat_mul(&matrix, &crate::mat_inverse(&hand.matrix)?))
     }
 
     /// Share the original definition, never a chain of previously placed meshes. A source's
     /// OnceLock lives with its immutable geometry, so edits get a new source automatically.
-    pub(super) fn new(source: &ModelBody, placed: &Body, transform: &crate::Mat) -> Option<Self> {
+    pub(super) fn new(source: &ModelBody, transform: &crate::Mat) -> Option<Self> {
         if !proper_rigid(transform) {
             return None;
         }
-        let chained = source
-            .mesh_placement
-            .as_deref()
-            .filter(|original| original.placed.same_shape(&source.body))
-            .or_else(|| source.mirrored_mesh.as_deref().filter(|original| original.placed.same_shape(&source.body)));
-        Some(match chained {
+        Some(match source.mesh_placement.as_deref().or(source.mirrored_mesh.as_deref()) {
             Some(original) => Self {
                 body: original.body.clone(),
-                placed: placed.clone(),
                 mesh: original.mesh.clone(),
                 plans: original.plans.clone(),
                 plan_meshes: original.plan_meshes.clone(),
@@ -131,7 +122,6 @@ impl PlacedMesh {
             },
             None => Self {
                 body: source.body.clone(),
-                placed: placed.clone(),
                 mesh: source.mesh.clone(),
                 plans: source.plan.clone(),
                 plan_meshes: source.plan_mesh.clone(),
@@ -140,11 +130,6 @@ impl PlacedMesh {
                 tolerance: source.display_tol(),
             },
         })
-    }
-
-    /// Whether `body` still has the same geometry shape this placement link was created for.
-    pub(super) fn matches_shape(&self, body: &Body) -> bool {
-        self.placed.same_shape(body)
     }
 
     /// Identity of the definition's display cells, shared by every placement of it.
@@ -276,7 +261,7 @@ impl ModelBody {
             self.mesh_placement = old.mesh_placement.clone();
             self.mirrored_mesh = old.mirrored_mesh.clone();
         } else {
-            self.mesh_placement = PlacedMesh::new(old, &self.body, transform).map(Arc::new);
+            self.mesh_placement = PlacedMesh::new(old, transform).map(Arc::new);
         }
     }
 }
@@ -675,9 +660,9 @@ mod tests {
         let a = crate::rigid(Vec3::new(10., 20., 30.), Vec3::ZERO, Vec3::Z, 0.7);
         let b = crate::rigid(Vec3::new(3., -5., 2.), Vec3::ZERO, Vec3::X, 0.4);
         let mut first = ModelBody::new("First".into(), kernel::transform_matrix(&source.body, a).unwrap(), 1);
-        first.mesh_placement = Some(Arc::new(PlacedMesh::new(&source, &first.body, &a).unwrap()));
+        first.mesh_placement = Some(Arc::new(PlacedMesh::new(&source, &a).unwrap()));
         let mut nested = ModelBody::new("Nested".into(), kernel::transform_matrix(&first.body, b).unwrap(), 1);
-        nested.mesh_placement = Some(Arc::new(PlacedMesh::new(&first, &nested.body, &b).unwrap()));
+        nested.mesh_placement = Some(Arc::new(PlacedMesh::new(&first, &b).unwrap()));
         assert_eq!(first.display_tol(), source.display_tol());
         assert_eq!(nested.display_tol(), source.display_tol());
         assert!(source.cached_mesh().is_none());
@@ -734,7 +719,7 @@ mod tests {
                 .iter()
                 .map(|m| {
                     let mut p = ModelBody::new("Copy".into(), kernel::transform_matrix(&source.body, *m).unwrap(), 1);
-                    p.mesh_placement = Some(Arc::new(PlacedMesh::new(&source, &p.body, m).unwrap()));
+                    p.mesh_placement = Some(Arc::new(PlacedMesh::new(&source, m).unwrap()));
                     p
                 })
                 .collect();
@@ -792,7 +777,7 @@ mod tests {
                 .iter()
                 .map(|m| {
                     let mut p = ModelBody::new("Copy".into(), kernel::transform_matrix(&source.body, *m).unwrap(), 1);
-                    p.mesh_placement = Some(Arc::new(PlacedMesh::new(&source, &p.body, m).unwrap()));
+                    p.mesh_placement = Some(Arc::new(PlacedMesh::new(&source, m).unwrap()));
                     p
                 })
                 .collect();

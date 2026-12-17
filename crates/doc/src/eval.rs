@@ -1004,21 +1004,16 @@ impl ModelBody {
         self.mesh_placement.as_deref().map(placed_mesh::PlacedMesh::definition_id)
     }
 
-    /// For a rigidly placed solid eligible for export mesh sharing (`pattern_bodies`, component
-    /// placements, `body_transfer`): returns the origin definition ID (matching the origin's
-    /// [`Self::export_definition_id`]), the unmoved origin `Body`, and the rigid matrix mapping
-    /// that origin onto `self.body`. Returns `None` for sheet-surface flags, mesh bodies, or any
-    /// body whose shape changed in place after placement (e.g. `lay_on_print_faces`).
-    pub fn export_mesh_placement(&self) -> Option<(usize, &Body, &crate::Mat)> {
+    /// For a copy linked through `mesh_placement`, the origin definition's mesh cell id (matching
+    /// the origin's [`Self::definition_solid_id`]) and its transform relative to that origin.
+    pub fn placed_mesh_transform(&self) -> Option<(usize, crate::Mat)> {
         let placed = self.mesh_placement.as_deref()?;
-        if self.sheet || self.body.is_mesh() || placed.body().is_mesh() || !placed.matches_shape(&self.body) {
-            return None;
-        }
-        Some((placed.definition_id(), placed.body(), placed.transform()))
+        Some((placed.definition_id(), *placed.transform()))
     }
 
-    /// Identity of this body's own unplaced definition mesh cell for export placement grouping.
-    pub fn export_definition_id(&self) -> usize {
+    /// Identity of this body's definition mesh cell, matching [`Self::placed_mesh_transform`] for
+    /// copies linked to it.
+    pub fn definition_solid_id(&self) -> usize {
         self.solid_id()
     }
 
@@ -24490,7 +24485,7 @@ fn pattern_bodies(
             let mut mb = ModelBody::traced_new(name, copy, f.id);
             // A copy is its source moved: it is drawn from the source's triangles and display plans,
             // moved, rather than meshed and planned again for every copy.
-            mb.mesh_placement = placed_mesh::PlacedMesh::new(&p.mb, &mb.body, &local).map(Arc::new);
+            mb.mesh_placement = placed_mesh::PlacedMesh::new(&p.mb, &local).map(Arc::new);
             if let Some(c) = p.component.filter(|c| *c != f.component) {
                 // Kept in that component as a moved body is (and through later features).
                 mb.component = c;
@@ -36573,7 +36568,7 @@ impl PlacedBodies {
             kernel::place_matrix(&b.body, *m).map_err(|e| DocError::Invalid(format!("body `{}` cannot be placed: {e}", b.name)))?
         };
         let mut fresh = ModelBody::new(name, body, b.feature);
-        fresh.mesh_placement = placed_mesh::PlacedMesh::new(b, &fresh.body, m).map(Arc::new);
+        fresh.mesh_placement = placed_mesh::PlacedMesh::new(b, m).map(Arc::new);
         // The identity places the body as it is, so its measure is the definition's, unmoved.
         let measured_by = if crate::is_identity(m) { &crate::IDENTITY } else { m };
         fresh.measure_placement = placed_mesh::PlacedMeasure::new(b, &fresh.body, measured_by).map(Arc::new);
