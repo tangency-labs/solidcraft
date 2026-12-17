@@ -2356,16 +2356,17 @@ fn pattern_and_mirror_switch_from_bodies_to_features_on_feature_pick() {
     assert_eq!(d.other_objects[0], vec![Sel::Body { name: "Body1".into() }]);
 }
 
-/// The canvas names the G2 size correctly and edits the same value when the feature is reopened.
+/// The canvas names the G2 size Radius, as the field and the G1 round do (owner, 2026-12-17), and
+/// edits the same value when the feature is reopened.
 #[test]
-fn curvature_canvas_value_uses_equivalent_radius_when_created_and_reopened() {
+fn curvature_canvas_value_is_the_radius_when_created_and_reopened() {
     for style in ["curvature", "g2"] {
         let mut app = boxed();
         let e = edge(&app, Vec3::new(20.0, 0.0, 20.0));
         let mut d = start(&mut app, vec![e], "solid.fillet");
         d.extra.insert("type".into(), json!(style));
         let (label, kind, value) = d.primary().unwrap();
-        assert_eq!((label, kind), ("Equivalent Radius", ValueKind::Length));
+        assert_eq!((label, kind), ("Radius", ValueKind::Length));
         *value = "3 mm".into();
         let (command, params) = apply_commands(&app, &d).unwrap().remove(0);
         assert_eq!(params["radius"], json!("3 mm"), "the canvas edits the actual command value");
@@ -2373,7 +2374,7 @@ fn curvature_canvas_value_uses_equivalent_radius_when_created_and_reopened() {
         let feature = app.session.doc.features.last().unwrap().id;
         let mut reopened = crate::dialogs::for_feature(&app, feature, None).unwrap();
         let (label, kind, value) = reopened.primary().unwrap();
-        assert_eq!((label, kind), ("Equivalent Radius", ValueKind::Length));
+        assert_eq!((label, kind), ("Radius", ValueKind::Length));
         assert_eq!(value.as_str(), "3 mm");
     }
     for (command, label) in [("solid.fillet", "Radius"), ("solid.chamfer", "Distance")] {

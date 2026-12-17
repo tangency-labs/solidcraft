@@ -242,7 +242,6 @@ pub(super) fn fillet_option_applies(extra: &serde_json::Map<String, Value>, key:
     let constant = extra.get("type").and_then(Value::as_str).is_none_or(|t| t == "constant");
     let exact = extra.get("fit").and_then(Value::as_str).is_none_or(|fit| fit == "exact");
     match key {
-        "_fillet_size_drafts" => false,
         "radius2" | "mid" | "smooth" => extra.get("type").and_then(Value::as_str) == Some("variable"),
         "radii" | "knots" => extra.get("type").and_then(Value::as_str) == Some("spline"),
         "swap_ends" => matches!(extra.get("type").and_then(Value::as_str), Some("variable" | "spline")),
@@ -610,22 +609,16 @@ fn fillet_type(extra: &serde_json::Map<String, Value>) -> usize {
     if value == "g2" { 3 } else { FILLET_TYPES.iter().position(|(_, key)| *key == value).unwrap_or(0) }
 }
 
+/// Switch the fillet to type `index`. The size the person typed stays in the field whatever the
+/// type: Constant at Tangent (G1) or Curvature (G2), chord, variable, spline or two distances all
+/// size the round from it, and a type switch never resets or converts it (owner, 2026-12-17).
 /// Defaults are introduced only for an explicit new type choice, never for a no-op edit.
-fn choose_fillet_type(extra: &mut serde_json::Map<String, Value>, index: usize, radius: &mut String, initial: &str) {
+fn choose_fillet_type(extra: &mut serde_json::Map<String, Value>, index: usize, radius: &str) {
     let Some((_, key)) = FILLET_TYPES.get(index) else {
         return;
     };
-    let prior = fillet_type(extra);
-    let Some((_, previous)) = FILLET_TYPES.get(prior) else {
+    if fillet_type(extra) == index {
         return;
-    };
-    if previous == key {
-        return;
-    }
-    let drafts = extra.entry("_fillet_size_drafts").or_insert_with(|| json!({}));
-    if let Some(drafts) = drafts.as_object_mut() {
-        drafts.insert((*previous).into(), json!(radius));
-        *radius = drafts.get(*key).and_then(Value::as_str).unwrap_or(initial).to_owned();
     }
     if index == 0 {
         extra.remove("type");
@@ -1235,8 +1228,11 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             if start_mode != old_start {
                 *offset_start = start_mode == 1;
                 d.mode_drafts.object(&mut d.inputs, &mut d.active, FROM_OBJECT, start_mode == 2);
-                d.mode_drafts.start_offsets[old_start] = std::mem::take(start);
-                *start = std::mem::take(&mut d.mode_drafts.start_offsets[start_mode]);
+                // Offset and From Object both show the Offset row: a switch between them keeps
+                // the offset typed there. Profile Plane hides it and gets it back on return.
+                if (old_start == 0) != (start_mode == 0) {
+                    std::mem::swap(start, &mut d.mode_drafts.start_offset);
+                }
                 if start_mode == 1 && start.is_empty() {
                     *start = length_default(&app.session, "5");
                 }
@@ -1267,7 +1263,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                     rtype = if level >= 2 { FILLET_CURVATURE } else { FILLET_CONSTANT };
                 }
                 if previous != rtype {
-                    choose_fillet_type(&mut d.extra, rtype, radius, &fillet_radius_default(app));
+                    choose_fillet_type(&mut d.extra, rtype, radius);
                 }
             }
             let two_distance_fillet = !*chamfer && rtype == 5;
@@ -1277,7 +1273,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 match rtype {
                     1 => ("chord_length", "Chord length"),
                     2 => ("variable_start_radius", "Radius"),
-                    3 => ("equivalent_radius", "Equivalent Radius"),
+                    3 => ("radius", "Radius"),
                     4 => ("spline_start_radius", "Radius"),
                     5 => ("fillet_distance_1", "ui.distance_1"),
                     _ => ("radius", "Radius"),
@@ -2796,14 +2792,22 @@ mod tests {
         d.extra.insert("alignment".into(), json!("center"));
         switch_pattern_type(&mut d, &session, 1, 0);
         assert!(d.extra.get("alignment").is_none());
-        if let Kind::PatternRect { count, .. } = &mut d.kind {
+        // The Quantity typed goes with the type switch (owner, 2026-12-17); the rest is the type's own.
+        assert!(matches!(&d.kind, Kind::PatternRect { count, .. } if count == "11"));
+        if let Kind::PatternRect { count, spacing, .. } = &mut d.kind {
             *count = "17".into();
+            *spacing = "33 mm".into();
         }
         switch_pattern_type(&mut d, &session, 0, 1);
-        assert!(matches!(&d.kind,Kind::PatternCirc{count,angle} if count=="11"&&angle=="75 deg"));
+        assert!(matches!(&d.kind,Kind::PatternCirc{count,angle} if count=="17"&&angle=="75 deg"));
         assert_eq!(d.extra.get("alignment"), Some(&json!("center")));
-        switch_pattern_type(&mut d, &session, 1, 0);
-        assert!(matches!(&d.kind,Kind::PatternRect{count,..} if count=="17"));
+        switch_pattern_type(&mut d, &session, 1, 2);
+        assert!(matches!(&d.kind, Kind::PathPattern { count, .. } if count == "17"), "{:?}", d.kind);
+        if let Kind::PathPattern { spacing, .. } = &mut d.kind {
+            *spacing = "33 mm".into();
+        }
+        switch_pattern_type(&mut d, &session, 2, 0);
+        assert!(matches!(&d.kind,Kind::PatternRect{count,spacing,..} if count=="17"&&spacing=="33 mm"), "{:?}", d.kind);
     }
 
     #[test]
@@ -3803,21 +3807,40 @@ mod tests {
         }
     }
 
+    /// Owner, 2026-12-17: "when you do something then change the mode, it resets the value and
+    /// changes it from radius to equivalent radius". Every type switch keeps the size typed, and
+    /// the options of the type left stay out of the command.
     #[test]
-    fn fillet_style_switches_recover_the_authored_dimension_and_hide_inactive_options() {
+    fn fillet_type_switches_keep_the_typed_size_and_hide_inactive_options() {
         let mut extra = serde_json::Map::new();
-        let mut size = "wall_thickness".to_owned();
         extra.insert("corner".into(), json!("g2"));
-        choose_fillet_type(&mut extra, 1, &mut size, "1 mm");
-        assert_eq!(size, "1 mm");
-        assert!(!fillet_option_applies(&extra, "corner"));
-        size = "chord".into();
-        choose_fillet_type(&mut extra, 0, &mut size, "1 mm");
-        assert_eq!(size, "wall_thickness");
         assert!(fillet_option_applies(&extra, "corner"));
-        choose_fillet_type(&mut extra, 1, &mut size, "1 mm");
-        assert_eq!(size, "chord");
-        assert!(!fillet_option_applies(&extra, "_fillet_size_drafts"));
+        for index in [FILLET_CURVATURE, 1, 2, 4, 5, FILLET_CONSTANT] {
+            choose_fillet_type(&mut extra, index, "wall_thickness");
+            assert_eq!(fillet_type(&extra), index);
+            assert_eq!(fillet_option_applies(&extra, "corner"), index == FILLET_CONSTANT, "{index}");
+        }
+        assert!(extra.keys().all(|k| !k.contains("draft")), "no size kept aside per type: {extra:?}");
+    }
+
+    /// The radius typed stays in the field, labelled Radius, at Curvature (G2) and back, and
+    /// through every other type; the command gets it as typed.
+    #[test]
+    fn a_typed_radius_survives_every_type_and_continuity_switch() {
+        for label in FILLET_TYPES.map(|(label, _)| label) {
+            let mut h = fillet_harness();
+            h.step(&json!({"click":{"handle":"dialog:Radius"}})).unwrap();
+            h.step(&json!({"key":"A","cmd":true})).unwrap();
+            h.step(&json!({"text":"3.5 mm"})).unwrap();
+            h.frames(2);
+            choose_type(&mut h, label);
+            let p = parameters(&h);
+            let size = if label == FILLET_TYPES[5].0 { &p["distance"] } else { &p["radius"] };
+            assert_eq!(size, &json!("3.5 mm"), "{label}: {p}");
+            assert!(scenario::handle_at("dialog:Equivalent Radius").is_none(), "{label}");
+            choose_type(&mut h, FILLET_TYPES[FILLET_CONSTANT].0);
+            assert_eq!(parameters(&h)["radius"], json!("3.5 mm"), "back from {label}");
+        }
     }
 
     /// The three edges of the sample's corner at (10, 0, 5): top front, top right and upright.
