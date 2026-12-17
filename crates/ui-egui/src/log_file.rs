@@ -96,11 +96,12 @@ pub fn previous_name(n: usize) -> String {
 
 /// Move each earlier run's log one place older (the oldest of [`KEEP`] goes), this run's last
 /// one to [`PREVIOUS`], then drop the oldest until those older than [`PREVIOUS`] fit in
-/// [`MAX_KEPT_BYTES`]. Another window's process may still hold [`FILE`] (Windows then refuses the
-/// move): this run then adds to the same file, and the others stay as they are.
+/// [`MAX_KEPT_BYTES`]. Another window's process may still hold [`FILE`]: nothing then moves, this
+/// run adds to the same file, and the others stay as they are ([`held_by_another_process`]; a
+/// move alone would not do, Windows lets a file be renamed under a process that has it open).
 pub fn rotate(dir: &Path) {
     let path = dir.join(FILE);
-    if !path.is_file() {
+    if !path.is_file() || held_by_another_process(&path) {
         return;
     }
     let _ = fs::remove_file(dir.join(previous_name(KEEP)));
@@ -129,6 +130,23 @@ pub fn rotate(dir: &Path) {
             let _ = fs::remove_file(file);
         }
     }
+}
+
+/// Whether another process has `path` open. On Windows a file opened the way Rust opens it
+/// (shared for delete) can be renamed under its writer, which then goes on writing to the renamed
+/// file until a later start deletes it: so ask for the file with no sharing, which fails while
+/// any process holds it. Other systems keep the file's name whoever holds it.
+#[cfg(windows)]
+fn held_by_another_process(path: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    /// `ERROR_SHARING_VIOLATION`.
+    const SHARING_VIOLATION: i32 = 32;
+    OpenOptions::new().read(true).share_mode(0).open(path).is_err_and(|e| e.raw_os_error() == Some(SHARING_VIOLATION))
+}
+
+#[cfg(not(windows))]
+fn held_by_another_process(_path: &Path) -> bool {
+    false
 }
 
 /// The line each run's log starts with: its process and when it started, which a crash report

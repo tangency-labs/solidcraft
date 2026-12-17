@@ -4395,6 +4395,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A start never moves the log another window has open (`log_file::rotate`): on Windows the
+    /// move would succeed under that window, which would go on writing to a log that later starts
+    /// push older and then delete. The log is opened as the window opens it.
+    #[cfg(windows)]
+    #[test]
+    fn ticket_report_log_of_a_running_window_is_not_rotated() {
+        use crate::log_file::{FILE, KEEP, PREVIOUS, previous_name, rotate};
+        let dir = temp_dir("log-held");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(previous_name(KEEP)), "oldest\n").unwrap();
+        let mut window = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(FILE)).unwrap();
+        std::io::Write::write_all(&mut window, b"window\n").unwrap();
+        rotate(&dir);
+        rotate(&dir);
+        assert_eq!(std::fs::read_to_string(dir.join(FILE)).unwrap(), "window\n");
+        assert!(!dir.join(PREVIOUS).exists(), "the window's log was moved under it");
+        assert_eq!(std::fs::read_to_string(dir.join(previous_name(KEEP))).unwrap(), "oldest\n", "an older log was dropped for nothing");
+        // Once the window has closed it, the next start rotates it as before.
+        drop(window);
+        rotate(&dir);
+        assert_eq!(std::fs::read_to_string(dir.join(PREVIOUS)).unwrap(), "window\n");
+        assert!(!dir.join(FILE).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A crash report's log is the crashed run's own, found by the run it names, even after more
     /// starts: not this run's, nor the run before's.
     #[test]
