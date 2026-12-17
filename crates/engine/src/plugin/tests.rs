@@ -58,6 +58,48 @@ use super::*;
 use serde_json::Value;
 use solidcraft_derive::json;
 
+/// Vertices, planes, axes and components are picks a selection field can take, each only where
+/// its annotation names it, and only while it is there to take.
+#[test]
+fn selection_fields_take_vertices_planes_axes_and_components() {
+    let mut s = Session::default();
+    let created = s.execute("component.create", &json!({"name":"Part"})).unwrap();
+    let occurrence = created["occurrence"].as_u64().unwrap();
+    s.execute("solid.box", &json!({"length":2,"width":3,"height":4,"body_name":"Block","operation":"new"})).unwrap();
+    s.execute("component.activate", &json!({"component":0})).unwrap();
+    let sketch = s.execute("sketch.create", &json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    s.execute("sketch.line", &json!({"points": [[0, -20], [30, -20]]})).unwrap();
+    s.execute("sketch.circle.center", &json!({"center": [30, 10], "radius": 4})).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    let state = s.world_state().unwrap();
+    let curves = &state.sketch(sketch).unwrap().sketch.curves;
+    let curve = |line: bool| curves.iter().find(|c| matches!(c.kind, crate::sketch::CurveKind::Line { .. }) == line).map(|c| c.id.clone()).unwrap();
+    let (line, circle) = (curve(true), curve(false));
+    drop(state);
+    let body = s.occurrence_placement(&[occurrence]).unwrap().bodies[0].world.clone();
+    let field =
+        |accept: &[&str]| json!({"type":"object","properties":{"picks":{"type":"array","x-solidcraft-selection":{"version":1,"accept":accept}}}});
+    let takes = |accept: &[&str], pick: Value| form_errors(&s, &field(accept), &json!({"picks":[pick]})).is_empty();
+
+    let vertex = json!({"type":"vertex","body":body,"point":[0,0,0]});
+    assert!(takes(&["vertex"], vertex.clone()));
+    assert!(!takes(&["edge"], vertex));
+    assert!(!takes(&["vertex"], json!({"type":"vertex","body":"gone","point":[0,0,0]})));
+
+    assert!(takes(&["plane"], json!({"type":"plane","name":"XZ"})));
+    assert!(!takes(&["plane"], json!({"type":"plane","name":"Nowhere"})));
+    assert!(!takes(&["axis"], json!({"type":"plane","name":"XZ"})));
+
+    assert!(takes(&["axis"], json!({"type":"axis","name":"Z"})));
+    assert!(takes(&["axis"], json!({"type":"sketch_curve","id":line,"sketch":sketch})), "a straight sketch line is an axis");
+    assert!(!takes(&["axis"], json!({"type":"sketch_curve","id":circle,"sketch":sketch})), "a circle is not");
+    assert!(takes(&["axis", "sketch_curve"], json!({"type":"sketch_curve","id":circle,"sketch":sketch})));
+
+    assert!(takes(&["component"], json!({"type":"occurrence","path":[occurrence]})));
+    assert!(!takes(&["component"], json!({"type":"occurrence","path":[occurrence + 1000]})));
+    assert!(!takes(&["body"], json!({"type":"occurrence","path":[occurrence]})));
+}
+
 #[test]
 fn edit_form_prefill_validates_fields_and_programmatic_open_is_refused() {
     let mut s = Session::default();

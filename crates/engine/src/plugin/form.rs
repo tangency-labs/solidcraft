@@ -117,23 +117,33 @@ pub fn form_errors(session: &Session, schema: &Value, params: &Value) -> BTreeMa
                 serde_json::from_value::<crate::Sel>(item.clone()).ok()
             };
             let accepted = pick.as_ref().is_some_and(|pick| {
-                let category = match pick {
-                    crate::Sel::Body { .. } => "body",
-                    crate::Sel::Face { .. } => "face",
-                    crate::Sel::Edge { .. } => "edge",
-                    crate::Sel::Profile { .. } => "profile",
-                    crate::Sel::ExternalSketchPoint { .. } => "sketch_point",
-                    crate::Sel::SketchCurve { sketch: Some(_), .. } | crate::Sel::ExternalSketchCurve { .. } => "sketch_curve",
+                // A straight sketch line is an axis too, as the dialog's axis fields pick it.
+                let categories: &[&str] = match pick {
+                    crate::Sel::Body { .. } => &["body"],
+                    crate::Sel::Face { .. } => &["face"],
+                    crate::Sel::Edge { .. } => &["edge"],
+                    crate::Sel::Profile { .. } => &["profile"],
+                    crate::Sel::ExternalSketchPoint { .. } => &["sketch_point"],
+                    crate::Sel::SketchCurve { sketch: Some(_), .. } | crate::Sel::ExternalSketchCurve { .. } => &["sketch_curve", "axis"],
+                    crate::Sel::Vertex { .. } => &["vertex"],
+                    crate::Sel::Plane { .. } => &["plane"],
+                    crate::Sel::Axis { .. } => &["axis"],
+                    crate::Sel::Occurrence { .. } => &["component"],
                     _ => return false,
                 };
-                let takes = annotation.map_or_else(
-                    || if names { category == "body" } else { matches!(category, "body" | "face" | "edge") },
-                    |a| {
-                        a.get("version").and_then(Value::as_u64) == Some(1)
-                            && a.get("accept").and_then(Value::as_array).is_some_and(|a| a.iter().any(|v| v == category))
-                    },
-                );
-                takes && pick_exists(session, pick)
+                let takes = |category: &str| {
+                    annotation.map_or_else(
+                        || if names { category == "body" } else { matches!(category, "body" | "face" | "edge") },
+                        |a| {
+                            a.get("version").and_then(Value::as_u64) == Some(1)
+                                && a.get("accept").and_then(Value::as_array).is_some_and(|a| a.iter().any(|v| v == category))
+                        },
+                    )
+                };
+                let line_as_axis = categories.contains(&"axis") && !takes("sketch_curve");
+                categories.iter().any(|c| takes(c))
+                    && pick_exists(session, pick)
+                    && (!line_as_axis || matches!(pick, crate::Sel::Axis { .. }) || straight_sketch_line(session, pick))
             });
             if !accepted {
                 errors.insert(key.clone(), FormFieldError::MissingPick);
@@ -168,8 +178,21 @@ fn pick_exists(session: &Session, pick: &crate::Sel) -> bool {
         Sel::ExternalSketchCurve { sketch, id } | Sel::SketchCurve { sketch: Some(sketch), id } => {
             state.sketch(*sketch).is_some_and(|s| s.sketch.curve_index(id).is_some())
         }
+        Sel::Vertex { body, .. } => state.body(body).is_some_and(|b| !b.body.is_mesh()),
+        Sel::Plane { name, feature } => crate::cmd::measure_sel::plane_named(session, name, *feature).is_some(),
+        Sel::Axis { name, feature } => crate::cmd::measure_sel::axis_named(session, name, *feature).is_some(),
+        Sel::Occurrence { path } => !path.is_empty() && session.occurrence_placement(path).is_ok(),
         _ => false,
     }
+}
+
+/// Whether a sketch curve pick is a straight line, which an axis field takes as its axis.
+fn straight_sketch_line(session: &Session, pick: &crate::Sel) -> bool {
+    let (crate::Sel::ExternalSketchCurve { sketch, id } | crate::Sel::SketchCurve { sketch: Some(sketch), id }) = pick else { return false };
+    let Ok(state) = session.world_state() else { return false };
+    state.sketch(*sketch).is_some_and(|s| {
+        s.sketch.curve_index(id).and_then(|i| s.sketch.curves.get(i)).is_some_and(|c| matches!(c.kind, crate::sketch::CurveKind::Line { .. }))
+    })
 }
 
 impl SolidCraftHost {
