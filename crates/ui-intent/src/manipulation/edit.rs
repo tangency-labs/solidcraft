@@ -67,6 +67,7 @@ pub struct PreviewTag {
     host: HostInstance,
     capture: Option<Capture>,
     revision: u64,
+    request: u64,
 }
 
 /// Module-owned routing for exact entry of a Translate operation. Supply the
@@ -116,6 +117,7 @@ pub struct EditSession<D> {
     revision: u64,
     active: Option<Active<D>>,
     preview: Option<PreviewTag>,
+    preview_request: u64,
     error: Option<String>,
 }
 
@@ -138,7 +140,7 @@ impl<D: Clone> EditSession<D> {
         if canvas.id.first_segment() != instance.module || set.bindings.iter().any(|b| b.field.first_segment() != instance.module) {
             return Err("inconsistent manipulation owner".into());
         }
-        Ok(Self { instance, canvas: canvas.id.clone(), set, draft, revision, active: None, preview: None, error: None })
+        Ok(Self { instance, canvas: canvas.id.clone(), set, draft, revision, active: None, preview: None, preview_request: 0, error: None })
     }
 
     pub fn draft(&self) -> &D {
@@ -325,7 +327,11 @@ impl<D: Clone> EditSession<D> {
                     return self.invalid("invalid offset".into());
                 }
                 if !edited.iter().all(|v| *v) {
-                    self.error = None;
+                    // A correction restores the canonical draft's drawing while
+                    // this partial tuple is still staged and cannot be applied.
+                    if self.error.take().is_some() && self.preview.is_none() {
+                        self.request_preview(host, None);
+                    }
                     return Ok(wake());
                 }
                 Phase::Live
@@ -397,7 +403,16 @@ impl<D: Clone> EditSession<D> {
     }
 
     fn request_preview(&mut self, host: HostInstance, capture: Option<Capture>) {
-        self.preview = Some(PreviewTag { instance: self.instance.clone(), canvas: self.canvas.clone(), host, capture, revision: self.revision });
+        // A retry can share the previous request's host, capture and draft revision.
+        self.preview_request = self.preview_request.saturating_add(1);
+        self.preview = Some(PreviewTag {
+            instance: self.instance.clone(),
+            canvas: self.canvas.clone(),
+            host,
+            capture,
+            revision: self.revision,
+            request: self.preview_request,
+        });
     }
 
     fn start(&mut self, host: HostInstance, source: Source) {
