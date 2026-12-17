@@ -42,6 +42,12 @@ pub enum FitMeasure {
     Leg,
     /// A weld bead's sagitta: how far the arc's middle may stand off the chord.
     Sagitta,
+    /// The sagitta of the first half of a bead's face of two halves (the half from foot 1 to
+    /// the chord's middle), over its own half-chord.
+    SagittaFirstHalf,
+    /// The sagitta of the second half of a bead's face of two halves (the half from the
+    /// chord's middle to foot 2), over its own half-chord.
+    SagittaSecondHalf,
 }
 
 impl FitMeasure {
@@ -57,6 +63,8 @@ impl FitMeasure {
             Self::Distance => "distance",
             Self::Leg => "leg",
             Self::Sagitta => "sagitta",
+            Self::SagittaFirstHalf => "first half's sagitta",
+            Self::SagittaSecondHalf => "second half's sagitta",
         }
     }
 }

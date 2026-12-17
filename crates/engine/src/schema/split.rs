@@ -1,8 +1,9 @@
 //! Contracts for Split Body and Split Face in `cmd/features.rs` (#13127). Both reply with the plain
 //! feature reply, [`super::features::FeatureResult`].
 //!
-//! Each takes one cutting tool, and the handler reads the first it finds in this order: a face of
-//! a body (`tool`), a sketch, then a plane. A key that is `null` counts as not given. The
+//! Each takes a cutting tool. A plane trim supplies its own ordered list. Among the original
+//! splitting tools, the handler reads the first it finds in this order: a face of a body (`tool`),
+//! a sketch, then a plane. A key that is `null` counts as not given. The
 //! contracts check the form of every tool key a call gives, so in strict a call that gives a good
 //! `tool` and a malformed `plane` is refused, where today the plane is ignored. A call that gives
 //! no tool is the handler's to refuse, with its message for a missing `plane`; whether a body,
@@ -27,6 +28,10 @@ pub struct SplitBodyParams {
     /// The body to split, by name.
     #[serde(deserialize_with = "body")]
     pub body: String,
+    /// The world point on or inside exactly one piece. That piece keeps the original body's name.
+    /// Omit this point to use the usual piece order. Use it when keeping all pieces.
+    #[serde(default)]
+    pub keep_name_at: Option<Point3>,
     /// A face of a body to split along, its surface extended. Read when none of `sketch`, `line`
     /// and `curves` is given.
     #[serde(default)]
@@ -76,6 +81,13 @@ pub struct SplitBodyParams {
     /// then it is required.
     #[serde(default)]
     pub plane: Option<PlaneParam>,
+    /// Ordered cutting planes for a plane trim. This is separate from the single
+    /// `plane` input and the face and sketch tools.
+    #[serde(default)]
+    pub trim_planes: Option<Vec<TrimPlaneParam>>,
+    /// The piece to keep. Omit it to split into all pieces for a preview.
+    #[serde(default)]
+    pub trim_piece: Option<TrimPieceParams>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -92,6 +104,10 @@ pub struct SplitFaceParams {
     /// face it is. Default: the body each point or name finds.
     #[serde(default)]
     pub body: Option<String>,
+    /// One body name per face pick, for a split across several bodies. Omit `body` when using this.
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 1000))]
+    pub face_bodies: Option<Vec<String>>,
     /// A face of a body to split along, its surface extended.
     #[serde(default)]
     pub tool: Option<ToolFace>,
@@ -133,6 +149,28 @@ pub enum ToolSheet {
     Faces,
     /// Every face of the tool's surface body, exactly as it is.
     Body,
+}
+
+/// A new plane or the exact definition of a plane from the split being edited.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum TrimPlaneParam {
+    /// Only in `timeline.redefine`: zero-based index in the original ordered list.
+    Saved {
+        saved_plane: usize,
+    },
+    Plane(PlaneParam),
+}
+
+/// One result of splitting a solid by the trim planes.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TrimPieceParams {
+    /// One side per plane in selection order, true for the positive side.
+    pub sides: Vec<bool>,
+    /// A point in the body's frame to distinguish disconnected pieces on the same sides.
+    #[serde(default)]
+    pub at: Option<Point3>,
 }
 
 /// Split Body's `body`, with the handler's message for anything that isn't text.

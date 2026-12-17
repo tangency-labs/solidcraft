@@ -53,7 +53,9 @@ pub(super) fn analytic(brep: &b::Brep) -> R<Cow<'_, b::Brep>> {
                 }
             }
             b::Surface::RationalSpline { u_knots, v_knots, homogeneous } => {
-                let found = extruded_circle(u_knots, v_knots, homogeneous, trimmed(brep, f)?, 1e-9 * size.max(1.0));
+                // A face with a vertex loop has no trim box (`trimmed` gives none) and stays the
+                // spline it is, as any spline that is not a cylinder does.
+                let found = trimmed(brep, f)?.and_then(|trims| extruded_circle(u_knots, v_knots, homogeneous, trims, 1e-9 * size.max(1.0)));
                 // A face's trims run at most one turn round a cylinder (SMLib refuses more): one
                 // that winds further (a thread's flank) stays the spline it is, which holds any
                 // number of turns.
@@ -217,11 +219,16 @@ fn circular_spans(knots: &[f64], row: &[[f64; 4]], tol: f64) -> bool {
 /// The box in its surface's parameters round face `f`'s loops: each use's pcurve over its edge's
 /// interval, its least and greatest u and v ([`pcurve_box`]). The range the face takes of its
 /// surface, which may run on past it.
-fn trimmed(brep: &b::Brep, f: &b::Face) -> R<[[f64; 2]; 2]> {
+///
+/// `None` for a face with a vertex loop (a pole or a collapsed boundary): a vertex has no pcurve
+/// to bound, and an SMLib cylinder takes no vertex loop, so such a face is no cylinder's and
+/// stays the spline it is. SMLib's fillet leaves one where a blend closes to a point on a
+/// spline face (#30299); refusing it refused every fillet whose result had one.
+fn trimmed(brep: &b::Brep, f: &b::Face) -> R<Option<[[f64; 2]; 2]>> {
     let mut lo = [f64::INFINITY; 2];
     let mut hi = [f64::NEG_INFINITY; 2];
     for l in &f.loops {
-        let b::Loop::Edges { edges } = l else { return Err(Unsupported::Invalid("a vertex loop on a cylinder's face")) };
+        let b::Loop::Edges { edges } = l else { return Ok(None) };
         for u in edges {
             let interval = brep.edges.get(u.edge as usize).ok_or(Unsupported::Invalid("edge"))?.interval;
             let [ru, rv] = pcurve_box(&u.pcurve, interval).ok_or(Unsupported::Invalid("a pcurve that does not evaluate"))?;
@@ -234,7 +241,7 @@ fn trimmed(brep: &b::Brep, f: &b::Face) -> R<[[f64; 2]; 2]> {
     if !(lo.iter().chain(&hi).all(|x| x.is_finite()) && lo[0] <= hi[0] && lo[1] <= hi[1]) {
         return Err(Unsupported::Invalid("a face without trims"));
     }
-    Ok([[lo[0], hi[0]], [lo[1], hi[1]]])
+    Ok(Some([[lo[0], hi[0]], [lo[1], hi[1]]]))
 }
 
 /// A pcurve's least and greatest u and v over `interval`, to rounding: on each Bézier span, the

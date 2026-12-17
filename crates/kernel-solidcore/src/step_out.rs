@@ -1,8 +1,8 @@
 //! STEP (ISO 10303-21) export of SolidCraft bodies: AP242 product structure, assemblies, names,
-//! colours and layers, written by solidcore-step ([`solidcore_step::write::product`]) from each body's
-//! record and paint.
+//! colours, layers and physical materials, written by solidcore-step
+//! ([`solidcore_step::write::product`]) from each body's record, paint and material.
 
-use solidcore_step::write::product::{self, Colour, ExportError};
+use solidcore_step::write::product::{self, Colour, ExportError, Material};
 
 use solidcore_record::brep::Brep;
 
@@ -16,48 +16,10 @@ pub use pmi::{
 };
 
 /// A named, optionally coloured body to export (coordinates in its part's frame, mm).
-pub struct ExportBody<'a> {
-    pub name: String,
-    pub body: &'a Body,
-    pub color: Option<[f32; 3]>,
-}
-
+pub type ExportBody<'a> = solidcraft_kernel_api::step_export::ExportBody<'a, Body>;
 /// A part or assembly: its own bodies and placed child products.
-pub struct ExportProduct<'a> {
-    pub name: String,
-    pub bodies: Vec<ExportBody<'a>>,
-    /// (child product index, rigid placement in this product, column-major 4×4, occurrence name).
-    pub children: Vec<(usize, [[f64; 4]; 4], String)>,
-}
-
-/// Header fields.
-#[derive(Clone, Debug, Default)]
-pub struct StepHeader {
-    /// FILE_NAME name (the file's own name).
-    pub file_name: String,
-    /// FILE_NAME time stamp (ISO 8601), empty when unknown.
-    pub time_stamp: String,
-    pub author: String,
-    pub organization: String,
-    /// FILE_DESCRIPTION text; `SolidCraft model` when empty.
-    pub description: String,
-}
-
-/// STEP text and the exact written identity of each input body's faces.
-#[derive(Clone, Debug)]
-pub struct StepExport {
-    /// The complete STEP payload.
-    pub text: String,
-    /// `ADVANCED_FACE` ids indexed by input body, then source record face.
-    /// A face used by no shell has id 0.
-    pub face_ids: Vec<Vec<u64>>,
-    /// `EDGE_CURVE` ids indexed by input body, then source record edge, 0 for an edge no written
-    /// face uses.
-    pub edge_ids: Vec<Vec<u64>>,
-    /// `VERTEX_POINT` ids indexed by input body, then source record vertex, 0 for a vertex no
-    /// written edge ends at.
-    pub vertex_ids: Vec<Vec<u64>>,
-}
+pub type ExportProduct<'a> = solidcraft_kernel_api::step_export::ExportProduct<'a, Body>;
+pub use solidcraft_kernel_api::step_export::{StepExport, StepHeader};
 
 /// The header solidcore-step writes: SolidCraft as the program and system that wrote the file.
 fn product_header(h: &StepHeader) -> product::Header {
@@ -73,8 +35,8 @@ fn product_header(h: &StepHeader) -> product::Header {
 }
 
 /// The body as solidcore-step writes it: its record, its colour with the paint's opacity and
-/// name, and its faces' own colours. A colour's name is cleaned as an imported one is
-/// ([`colour_name`]).
+/// name, its faces' own colours, and its material ([`Body::material`]). A colour's name is
+/// cleaned as an imported one is ([`colour_name`]).
 fn export_body<'a>(b: &ExportBody<'a>) -> product::ExportBody<'a> {
     let paint = b.body.paint();
     let colour = |rgb: [f32; 3], opacity: f32, name: Option<&str>| Colour { rgb, opacity, name: name.and_then(colour_name).unwrap_or_default() };
@@ -84,6 +46,7 @@ fn export_body<'a>(b: &ExportBody<'a>) -> product::ExportBody<'a> {
         color: b.color.map(|c| colour(c, paint.map_or(1.0, |p| p.opacity), paint.and_then(|p| p.name.as_deref()))),
         faces: paint.map(|p| p.faces.iter().map(|f| (f.face, colour(f.color, f.opacity, f.name.as_deref()))).collect()).unwrap_or_default(),
         layer: paint.and_then(|p| p.layer.clone()).unwrap_or_default(),
+        material: b.body.material().map(|m| Material { name: m.name.clone(), density: m.density }),
     }
 }
 
@@ -96,6 +59,7 @@ fn kernel_error(e: ExportError) -> KernelError {
         | ExportError::NotRigid
         | ExportError::Colour { .. }
         | ExportError::Face { .. }
+        | ExportError::Material { .. }
         | ExportError::NotFinite { .. } => KernelError::Invalid(e.to_string()),
     }
 }

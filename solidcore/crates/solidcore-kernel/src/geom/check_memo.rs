@@ -14,6 +14,12 @@
 //! skips the geometric tests of the entities whose digests are clean, since they would
 //! pass again. Its structural tests (links, owners, counts) and the body-wide tests
 //! still run every time.
+//! The face geometry key uses the vertex positions, tolerances and UV points.
+//! Seam classification and the tolerance pass also read the vertex-to-face gap
+//! slots, so they use the key that includes them. Measuring a gap can move it to
+//! a sibling use of the same vertex and face without changing the geometry.
+//! A face lacking trims uses the full key for both checks: giving it a trim can
+//! clear a gap before the tolerance pass reads it.
 //!
 //! A digest is taken under everything else the tests read: the check scope and the kernel's
 //! inputs. The check level is not in the digest but in the key kept for it ([`at_level`]): a
@@ -57,6 +63,9 @@ pub struct CheckMemo {
     current: Option<Stars>,
     last_clean: [usize; 3],
     update_skips: usize,
+    /// The orientations the 3D walk of a face loop found (upstream's `SmOrientType` codes), by
+    /// the digest of what it reads ([`crate::topology::face::p3`]'s `loop_walk_key`).
+    walks: HashMap<ContentId, u8>,
 }
 
 impl std::fmt::Debug for CheckMemo {
@@ -101,8 +110,7 @@ impl CheckMemo {
         self.clean = Arc::clone(clean);
     }
 
-    /// How many faces, edges and vertices the last check began found clean, and so skipped
-    /// the geometric tests of.
+    /// How many face, edge and vertex geometry keys the last check found clean at its start.
     #[must_use]
     pub fn last_clean(&self) -> [usize; 3] {
         self.last_clean
@@ -128,20 +136,27 @@ impl CheckMemo {
 pub(crate) struct Stars {
     /// The level of the check the digests are for (0 to 2): the level their keys are read at.
     level: u8,
-    faces: HashMap<FaceId, ContentId>,
+    faces: HashMap<FaceId, FaceDigests>,
     edges: HashMap<EdgeId, ContentId>,
     vertices: HashMap<VertexId, ContentId>,
     loops: HashMap<LoopId, FaceId>,
     clean_faces: HashSet<FaceId>,
+    clean_face_tolerances: HashSet<FaceId>,
     clean_edges: HashSet<EdgeId>,
     clean_vertices: HashSet<VertexId>,
 }
 
 impl Stars {
     /// The digests of `b`'s entities under `salt` (what else the tests read), for a check at
-    /// `level`. An entity whose neighbourhood has no digest, or that a broken link leaves
-    /// unreadable, has none.
-    pub(crate) fn of(b: &Brep, salt: ContentId, level: u8) -> Self {
+    /// `level`. `trims_present` tells whether the validator can use the geometry key alone.
+    /// An entity whose neighbourhood has no digest, or that a broken link leaves unreadable,
+    /// has none.
+    pub(crate) fn of(
+        b: &Brep,
+        salt: ContentId,
+        level: u8,
+        trims_present: impl Fn(FaceId) -> bool,
+    ) -> Self {
         let mut out = Self {
             level,
             ..Self::default()
@@ -149,7 +164,10 @@ impl Stars {
         let salt = body_salt(b, salt);
         let parts = Parts::of(b);
         for f in b.face_list().iter().copied() {
-            if let Some(d) = face_digest(b, f, salt, &parts) {
+            if let Some(mut d) = face_digest(b, f, salt, &parts) {
+                if !trims_present(f) {
+                    d.geometry = d.tolerances;
+                }
                 out.faces.insert(f, d);
             }
             if let Ok(face) = b.face(f) {
@@ -174,12 +192,14 @@ impl Stars {
     /// Marks which entities `clean` names at this check's level.
     fn mark(&mut self, clean: &HashSet<ContentId>) {
         let level = self.level;
-        self.clean_faces = self
-            .faces
-            .iter()
-            .filter(|(_, &d)| clean.contains(&at_level(d, level)))
-            .map(|(&f, _)| f)
-            .collect();
+        for (&f, d) in &self.faces {
+            if clean.contains(&at_level(d.tolerances, level)) {
+                self.clean_face_tolerances.insert(f);
+            }
+            if clean.contains(&at_level(d.geometry, level)) {
+                self.clean_faces.insert(f);
+            }
+        }
         self.clean_edges = self
             .edges
             .iter()
@@ -199,9 +219,10 @@ impl Stars {
     fn all(&self) -> impl Iterator<Item = ContentId> + '_ {
         self.faces
             .values()
-            .chain(self.edges.values())
-            .chain(self.vertices.values())
-            .flat_map(move |&d| (0..=self.level).map(move |l| at_level(d, l)))
+            .flat_map(|d| [d.geometry, d.tolerances])
+            .chain(self.edges.values().copied())
+            .chain(self.vertices.values().copied())
+            .flat_map(move |d| (0..=self.level).map(move |l| at_level(d, l)))
     }
 }
 
@@ -214,9 +235,28 @@ pub(crate) fn salt(k: &Kernel, stitched: bool) -> Option<ContentId> {
     d.tag(0x5A18);
     d.bool(stitched);
     // the kernel inputs are plain numbers and flags; their derived form writes every one
-    let _ = std::fmt::write(&mut d, format_args!("{kernel:?}"));
+    kernel.write_debug(k, &mut d);
     d.f64(k.blend_net_tolerance.get());
     Some(d.finish())
+}
+
+/// The most loop orientations [`CheckMemo`] keeps from the 3D walk; past it the map starts
+/// again.
+const MOST_WALKS: usize = 4096;
+
+/// Not upstream: the orientation code the 3D walk of a face loop keyed `key` found before, if
+/// kept.
+pub(crate) fn loop_walk(k: &Kernel, key: ContentId) -> Option<u8> {
+    k.check_memo.borrow().walks.get(&key).copied()
+}
+
+/// Not upstream: keeps the orientation code the 3D walk of a face loop keyed `key` found.
+pub(crate) fn keep_loop_walk(k: &Kernel, key: ContentId, found: u8) {
+    let mut memo = k.check_memo.borrow_mut();
+    if memo.walks.len() >= MOST_WALKS {
+        memo.walks.clear();
+    }
+    memo.walks.insert(key, found);
 }
 
 /// The clean-set key of neighbourhood digest `d` for a check at `level`.
@@ -229,15 +269,21 @@ fn at_level(d: ContentId, level: u8) -> ContentId {
 }
 
 /// `salt` with what the tests read of the body as a whole: its tolerance (the floor of
-/// the vertex gap tests and the limit of the tolerance a check may grow), whether it is
-/// only validated and whether editing is enabled (which decide whether a trim may be raised).
+/// the vertex gap tests and the limit of the tolerance a check may grow) and whether it is
+/// only validated (which decides whether a trim the check builds may raise its edge's
+/// tolerance, `edgeuse::p1::set_uv_trim_curve`).
+///
+/// Whether editing is enabled is not in it: no test reads it. Where a check meets it, it
+/// picks a cache's path (a face's trim tree implanted or made standalone, a modified face's
+/// trim cache kept or made again), which answers as the other does. So a body checked clean
+/// with editing on is clean with it off, and the other way round: a removal checks its
+/// result with editing on and the blend after it checks the same body with editing off.
 fn body_salt(b: &Brep, salt: ContentId) -> ContentId {
     let mut d = Digest::new();
     d.tag(0xB0D7);
     d.hashed(&salt);
     d.f64(b.tolerance());
     d.bool(b.validate_only());
-    d.bool(b.editing_enabled());
     d.finish()
 }
 
@@ -276,7 +322,7 @@ pub(crate) fn end(k: &Kernel, passed: bool, after: Option<&Stars>) {
     }
 }
 
-/// Whether face `f`'s geometric tests passed on a body before (and so are skipped).
+/// Whether the tests using face `f`'s geometry key passed on a body before.
 pub(crate) fn face_clean(k: &Kernel, f: FaceId) -> bool {
     k.check_memo
         .borrow()
@@ -285,11 +331,18 @@ pub(crate) fn face_clean(k: &Kernel, f: FaceId) -> bool {
         .is_some_and(|s| s.clean_faces.contains(&f))
 }
 
-/// Not upstream: which of `faces` a check of `b` at `level` (`stitched`: the scope a stitch's
-/// body is checked at) would find clean as it begins ([`begin`], [`face_clean`]): read before
-/// the check, from the same digests ([`Stars::of`]) of those faces alone. Empty when the memo
-/// is off. A caller uses it only to leave alone what the check would skip; it decides nothing
-/// the check reads.
+/// Whether a previous clean body check recorded this face's gap-sensitive key.
+pub(crate) fn face_tolerances_clean(k: &Kernel, f: FaceId) -> bool {
+    k.check_memo
+        .borrow()
+        .current
+        .as_ref()
+        .is_some_and(|s| s.clean_face_tolerances.contains(&f))
+}
+
+/// Not upstream: which of `faces` the tolerance pass of a check of `b` at `level` would skip
+/// ([`face_tolerances_clean`]). Reads those faces' digests before the check so callers can
+/// omit gap precomputation on a hit. `stitched` selects the stitch check scope.
 pub(crate) fn clean_faces_before_check(
     k: &Kernel,
     b: &Brep,
@@ -308,7 +361,8 @@ pub(crate) fn clean_faces_before_check(
         .iter()
         .copied()
         .filter(|&f| {
-            face_digest(b, f, salt, &parts).is_some_and(|d| clean.contains(&at_level(d, level)))
+            face_digest(b, f, salt, &parts)
+                .is_some_and(|d| clean.contains(&at_level(d.tolerances, level)))
         })
         .collect()
 }
@@ -340,14 +394,30 @@ pub(crate) fn vertex_clean(k: &Kernel, v: VertexId) -> bool {
         .is_some_and(|s| s.clean_vertices.contains(&v))
 }
 
-/// The digest of face `f`'s neighbourhood: its surface, tolerance and parameter domain, and
-/// loop by loop, edge use by edge use, each use's sense and trim, its edge's curve, interval
-/// and tolerance, and the point and tolerance of the vertex it starts at.
-fn face_digest(b: &Brep, f: FaceId, salt: ContentId, parts: &Parts) -> Option<ContentId> {
+struct FaceDigests {
+    geometry: ContentId,
+    tolerances: ContentId,
+}
+
+/// The geometry digest of face `f`'s neighbourhood: its surface, tolerance and parameter
+/// domain, and for each loop and edge use, the use's sense and trim, its edge's curve, interval
+/// and tolerance, and the vertex it starts at. The tolerance key also names the
+/// vertex-to-face gap slots read by the tolerance pass and by seam classification,
+/// which enables large-gap processing.
+fn face_digest(b: &Brep, f: FaceId, salt: ContentId, parts: &Parts) -> Option<FaceDigests> {
     use crate::topology::edgeuse::p1 as eu1;
     let mut d = Digest::new();
     d.tag(0xF);
     d.hashed(&salt);
+    let mut gaps = Digest::new();
+    gaps.tag(0xF6);
+    let mut vertex = |vu, d: &mut Digest| {
+        let v = crate::topology::vertexuse::vertex(b, vu).ok()??;
+        let part = parts.vertex_digests(b, v)?;
+        d.hashed(&part.geometry);
+        gaps.hashed(&part.with_face_gaps);
+        Some(())
+    };
     // the surface, tolerance, domain and rectangular-trim flag ([`surface_id`])
     parts.surface(b, f, &mut d)?;
     let fu = crate::topology::face::p2::upward_faceuse(b, f).ok()??;
@@ -360,7 +430,7 @@ fn face_digest(b: &Brep, f: FaceId, salt: ContentId, parts: &Parts) -> Option<Co
         if edgeuses.is_empty() {
             // a vertex loop
             for vu in crate::topology::loopuse::vertexuses(b, lu, None).ok()? {
-                parts.vertex(b, crate::topology::vertexuse::vertex(b, vu?).ok()??, &mut d)?;
+                vertex(vu?, &mut d)?;
             }
         }
         for eu in edgeuses {
@@ -369,10 +439,15 @@ fn face_digest(b: &Brep, f: FaceId, salt: ContentId, parts: &Parts) -> Option<Co
             let e = eu1::edge(b, eu).ok()??;
             parts.edge(b, e, &mut d)?;
             let vu = eu1::vertexuse(b, eu).ok()??;
-            parts.vertex(b, crate::topology::vertexuse::vertex(b, vu).ok()??, &mut d)?;
+            vertex(vu, &mut d)?;
         }
     }
-    Some(d.finish())
+    let geometry = d.finish();
+    gaps.hashed(&geometry);
+    Some(FaceDigests {
+        geometry,
+        tolerances: gaps.finish(),
+    })
 }
 
 /// The digest of edge `e`'s neighbourhood, as far as its tests read: its curve, interval,
@@ -527,14 +602,14 @@ impl Ring {
     }
 }
 
-/// The digests of each edge's geometry ([`edge_geometry`]) and each vertex's point
-/// ([`vertex_point`]), taken once per [`Stars::of`]: a face, an edge and a vertex digest
+/// The digests of each edge's geometry ([`edge_geometry`]) and each vertex's data
+/// ([`vertex_digests`]), taken once per [`Stars::of`]: a face, an edge and a vertex digest
 /// each write an edge's or a vertex's digest where they wrote its content. `None` for one
 /// whose content has none.
 #[derive(Default)]
 struct Parts {
     edges: HashMap<EdgeId, Option<ContentId>>,
-    vertices: HashMap<VertexId, Option<ContentId>>,
+    vertices: HashMap<VertexId, Option<VertexDigests>>,
     surfaces: HashMap<FaceId, Option<ContentId>>,
     trims: HashMap<crate::topology::EdgeuseId, Option<ContentId>>,
 }
@@ -549,7 +624,7 @@ impl Parts {
         let vertices = b
             .vertex_list()
             .iter()
-            .map(|&v| (v, vertex_point_id(b, v)))
+            .map(|&v| (v, vertex_digests(b, v)))
             .collect();
         let surfaces = b
             .face_list()
@@ -601,18 +676,22 @@ impl Parts {
         Some(())
     }
 
-    /// Writes vertex `v`'s point digest; `None` when it has none.
+    /// Writes the vertex digest for checks that use cached face gaps.
     fn vertex(&self, b: &Brep, v: VertexId, d: &mut Digest) -> Option<()> {
-        let id = match self.vertices.get(&v) {
-            Some(id) => (*id)?,
-            None => vertex_point_id(b, v)?,
-        };
-        d.hashed(&id);
+        let part = self.vertex_digests(b, v)?;
+        d.hashed(&part.with_face_gaps);
         Some(())
+    }
+
+    fn vertex_digests(&self, b: &Brep, v: VertexId) -> Option<VertexDigests> {
+        match self.vertices.get(&v) {
+            Some(part) => *part,
+            None => vertex_digests(b, v),
+        }
     }
 }
 
-fn edge_geometry_id(b: &Brep, e: EdgeId) -> Option<ContentId> {
+pub(crate) fn edge_geometry_id(b: &Brep, e: EdgeId) -> Option<ContentId> {
     let mut d = Digest::new();
     d.tag(0xE6);
     edge_geometry(b, e, &mut d)?;
@@ -630,7 +709,7 @@ fn trim_id(b: &Brep, eu: crate::topology::EdgeuseId) -> Option<ContentId> {
 }
 
 /// Face `f`'s surface, tolerance, parameter domain and whether its domain is its trim.
-fn surface_id(b: &Brep, f: FaceId) -> Option<ContentId> {
+pub(crate) fn surface_id(b: &Brep, f: FaceId) -> Option<ContentId> {
     let mut d = Digest::new();
     d.tag(0x5F);
     let face = b.face(f).ok()?;
@@ -638,13 +717,6 @@ fn surface_id(b: &Brep, f: FaceId) -> Option<ContentId> {
     d.f64(crate::topology::face::p2::tolerance(b, f).ok()?);
     face.uv_domain.content(&mut d)?;
     d.hashed(&face.rectangular_trim);
-    Some(d.finish())
-}
-
-fn vertex_point_id(b: &Brep, v: VertexId) -> Option<ContentId> {
-    let mut d = Digest::new();
-    d.tag(0x76);
-    vertex_point(b, v, &mut d)?;
     Some(d.finish())
 }
 
@@ -675,15 +747,25 @@ fn edge_geometry(b: &Brep, e: EdgeId, d: &mut Digest) -> Option<()> {
     Some(())
 }
 
-/// Writes vertex `v`'s point and tolerance, and its uses' UV points and cached gaps.
-fn vertex_point(b: &Brep, v: VertexId, d: &mut Digest) -> Option<()> {
+#[derive(Clone, Copy)]
+struct VertexDigests {
+    geometry: ContentId,
+    with_face_gaps: ContentId,
+}
+
+/// Digests the vertex's point and tolerance and its uses' UV points and edge gaps.
+/// The second digest includes the cached vertex-to-face gaps.
+fn vertex_digests(b: &Brep, v: VertexId) -> Option<VertexDigests> {
+    let mut d = Digest::new();
+    d.tag(0x76);
+    let mut gaps = Digest::new();
+    gaps.tag(0x76F);
     let vertex = b.vertex(v).ok()?;
-    vertex.point.content(d)?;
+    vertex.point.content(&mut d)?;
     d.f64(vertex.tolerance);
-    // the UV points and the gaps cached on the vertex's uses: the check reads a set gap
-    // instead of measuring again, so the same point with other cached gaps may get
-    // another answer
+    // Checks that read a cached gap can give different answers for the same point.
     d.usize(vertex.vertexuses.len());
+    gaps.usize(vertex.vertexuses.len());
     for &vu in &vertex.vertexuses {
         let u = b.vertexuse(vu).ok()?;
         d.f64(u.uv_point.x);
@@ -693,12 +775,17 @@ fn vertex_point(b: &Brep, v: VertexId, d: &mut Digest) -> Option<()> {
         d.hashed(&e.vertexuse.map(|x| x == vu));
         d.f64(e.edge_t);
         let f = u.vertex_face_gap;
-        d.f64(f.gap_3d);
-        d.hashed(&f.vertexuse.map(|x| x == vu));
-        d.f64(f.face_uv.x);
-        d.f64(f.face_uv.y);
+        gaps.f64(f.gap_3d);
+        gaps.hashed(&f.vertexuse.map(|x| x == vu));
+        gaps.f64(f.face_uv.x);
+        gaps.f64(f.face_uv.y);
     }
-    Some(())
+    let geometry = d.finish();
+    gaps.hashed(&geometry);
+    Some(VertexDigests {
+        geometry,
+        with_face_gaps: gaps.finish(),
+    })
 }
 
 // ---- the tolerance update a boolean's result gets ---------------------------------------------

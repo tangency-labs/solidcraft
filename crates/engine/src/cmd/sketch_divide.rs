@@ -33,6 +33,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("sketch.point.divide", 
     .output(output_schema_for::<DivideResult>)
     .params(concat!(
         "curve: id | curves: [ids] (each divided on its own); segments: whole number from 2 to 500. Places points that divide each curve into `segments` pieces of equal length along it (arc length): segments − 1 points on an open curve (line, arc, spline, conic), `segments` points on a closed one (a circle from its point on sketch +X, an ellipse from its major-axis end, a closed spline from its first point). Each point is constrained to its share of the curve's length, so it stays on the curve and keeps equal spacing as the curve changes; the curve is not changed. Infinite lines are refused. Returns points: [ids], per curve in order, and constraints: [ids]",
+        sketch_target_doc!(),
         created_doc!()
     ))];
 

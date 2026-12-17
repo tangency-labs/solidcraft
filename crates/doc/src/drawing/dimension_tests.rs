@@ -61,6 +61,7 @@ fn measured() -> (Drawing, [u64; 3]) {
         breaks: None,
         label: None,
         rotation: 0.0,
+        name: String::new(),
     })]);
     let kinds = [
         DimensionKind::Linear {
@@ -87,6 +88,8 @@ fn measured() -> (Drawing, [u64; 3]) {
             tolerance: None,
             last_good: None,
             from_model: None,
+            text_height: None,
+            length_format: None,
         })]);
     }
     d.validate().unwrap();
@@ -107,6 +110,58 @@ fn refused(d: &Drawing, edit: impl FnOnce(&mut Value)) -> String {
     let mut v = file(d);
     edit(&mut v);
     Drawing::from_json(&v.to_string()).map_or_else(|e| e.to_string(), |_| "read".into())
+}
+
+/// A dimension saves its text height only when it sets one of its own; otherwise it follows the
+/// drawing's, an older dimension having no key reads the same, and anything but a height in 1 to
+/// 50 mm is refused.
+#[test]
+fn a_dimensions_text_height_is_saved_only_when_it_sets_one() {
+    let (d, added) = measured();
+    let id = ids::encode(added[0]);
+    let v = file(&d);
+    assert!(v["dimensions"][0].get("text_height").is_none(), "unset keeps the drawing's");
+    let mut taller = d.clone();
+    Arc::make_mut(&mut taller.dimensions[0]).text_height = Some(7.0);
+    let mut v = file(&taller);
+    dim(&mut v, &id)["text_height"] = json!(7.0);
+    assert_eq!(Drawing::from_json(&v.to_string()).unwrap().dimensions[0].text_height, Some(7.0));
+    for hostile in [json!(0.5), json!(50.5)] {
+        let why = refused(&d, |v| dim(v, &id)["text_height"] = hostile.clone());
+        assert_ne!(why, "read", "{hostile}");
+        assert!(why.contains("1 to 50"), "{why}");
+    }
+    for hostile in [json!("7"), json!([7.0])] {
+        assert_ne!(refused(&d, |v| dim(v, &id)["text_height"] = hostile.clone()), "read", "{hostile}");
+    }
+}
+
+/// A dimension saves its length format only when it sets one of its own (#27833), as the drawing
+/// writes its own; otherwise it follows the drawing's, an older dimension having no key reads the
+/// same, and a fraction no drawing rounds to, or anything but a format, is refused.
+#[test]
+fn a_dimensions_length_format_is_saved_only_when_it_sets_one() {
+    use crate::drawing::length_format::LengthFormat;
+    let (d, added) = measured();
+    let id = ids::encode(added[0]);
+    assert!(dim(&mut file(&d), &id).get("length_format").is_none(), "unset follows the drawing's");
+    for (format, saved) in [
+        (LengthFormat::Decimal, json!("decimal")),
+        (LengthFormat::FractionalInch { denominator: 64 }, json!({"fractional_inch": {"denominator": 64}})),
+    ] {
+        let mut own = d.clone();
+        let at = own.dimension_index(added[0]).unwrap();
+        Arc::make_mut(&mut own.dimensions[at]).length_format = Some(format);
+        let mut v = file(&own);
+        assert_eq!(dim(&mut v, &id)["length_format"], saved);
+        let read = Drawing::from_json(&v.to_string()).unwrap();
+        assert_eq!(read.dimension(added[0]).map(|d| d.length_format), Some(Some(format)));
+    }
+    let why = refused(&d, |v| dim(v, &id)["length_format"] = json!({"fractional_inch": {"denominator": 12}}));
+    assert!(why.contains("1/2, 1/4"), "{why}");
+    for hostile in [json!("thirds"), json!(16), json!({"fractional_inch": {}}), json!({"fractional_inch": {"denominator": 300}})] {
+        assert_ne!(refused(&d, |v| dim(v, &id)["length_format"] = hostile.clone()), "read", "{hostile}");
+    }
 }
 
 #[test]
@@ -219,6 +274,20 @@ fn the_dimensions_rules_are_kept_on_reading() {
     };
     let meet = rule(&linear_id, "a corner is where 2 to 16 named edges meet");
     assert_eq!([edges(0), edges(1), edges(2), edges(16), edges(17)], [meet.clone(), meet.clone(), "read".into(), "read".into(), meet]);
+    // One named edge with `end_of_first` alone: the end of it no other edge reaches (#30320).
+    let alone = |n: usize, centre: bool| {
+        refused(&d, |v| {
+            let b = &mut dim(v, &linear_id)["kind"]["linear"]["b"];
+            b["edges"] = json!((0..n).map(|i| format!("F1:e{i}")).collect::<Vec<_>>());
+            b["end_of_first"] = json!("alone");
+            if centre {
+                b["centre"] = json!(true);
+            }
+        })
+    };
+    let one = rule(&linear_id, "the end no other edge reaches is of a corner of one named edge");
+    let of_two = rule(&linear_id, "the end of the first edge is of a corner of two edges");
+    assert_eq!([alone(0, false), alone(1, false), alone(2, false), alone(1, true)], [one.clone(), "read".into(), one, of_two]);
     // A centre is of one named circle or arc, and saves as `centre`.
     let centred = |n: usize| {
         let mut v = file(&d);
@@ -329,6 +398,8 @@ fn a_radial_dimension_saves_its_edge_and_whether_it_is_a_diameter() {
         tolerance: None,
         last_good: None,
         from_model: None,
+        text_height: None,
+        length_format: None,
     })]);
     d.validate().unwrap();
     let radial_id = ids::encode(id);
@@ -370,6 +441,8 @@ fn a_chain_saves_its_points_in_order_and_keeps_its_rules() {
         tolerance: None,
         last_good: None,
         from_model: None,
+        text_height: None,
+        length_format: None,
     })]);
     d.validate().unwrap();
     let chain_id = ids::encode(id);
@@ -425,6 +498,8 @@ fn a_baseline_set_saves_its_origin_and_targets_and_keeps_its_rules() {
         tolerance: None,
         last_good: None,
         from_model: None,
+        text_height: None,
+        length_format: None,
     };
     d.add_dimensions([Arc::new(dimension)]);
     d.validate().unwrap();
@@ -485,6 +560,8 @@ fn an_ordinate_set_saves_its_origin_and_targets_and_keeps_its_rules() {
         tolerance: None,
         last_good: None,
         from_model: None,
+        text_height: None,
+        length_format: None,
     };
     d.add_dimensions([Arc::new(dimension)]);
     d.validate().unwrap();
@@ -536,6 +613,8 @@ fn a_cylinder_sphere_or_cone_dimension_saves_its_face() {
             tolerance: None,
             last_good: None,
             from_model: None,
+            text_height: None,
+            length_format: None,
         })]);
         d.validate().unwrap();
         let encoded = ids::encode(id);
@@ -678,6 +757,8 @@ fn a_silhouettes_dimension_saves_each_face_and_side() {
         tolerance: None,
         last_good: None,
         from_model: None,
+        text_height: None,
+        length_format: None,
     })]);
     d.validate().unwrap();
     let silhouettes = ids::encode(id);
@@ -988,6 +1069,118 @@ fn less(a: solidcraft_kernel::Body, b: solidcraft_kernel::Body) -> solidcraft_ke
     solidcraft_kernel::boolean(&a, &b, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap()
 }
 
+fn dimension_cylinder(cut: bool, frame: Mat) -> (Document, Model, ModelBody) {
+    let mut doc = Document::new("Face dimensions");
+    let feature = doc
+        .add_feature(
+            crate::FeatureKind::Cylinder {
+                base: crate::point_expr(Vec3::ZERO),
+                axis: crate::dir_expr(Vec3::Z),
+                radius: "5".into(),
+                height: "8".into(),
+                operation: crate::Operation::NewBody,
+                references: Vec::new(),
+            },
+            None,
+        )
+        .unwrap();
+    let mut body = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 5.0, 8.0).unwrap();
+    if cut {
+        // The chord at x = 3 leaves the round at x = -5 and a flat at x = 3.
+        let tool = solidcraft_kernel::box_solid(Vec3::new(3.0, -6.0, -1.0), Vec3::new(6.0, 6.0, 9.0)).unwrap();
+        body = less(body, tool);
+    }
+    let mut b = ModelBody::new(BODY.into(), body, feature);
+    b.names = crate::naming::NameCell::known(Arc::new((0..b.body.face_count()).map(|i| format!("F{feature}:face:{i}")).collect()));
+    doc.body_offsets.insert(BODY.into(), frame);
+    let state = crate::ModelState::default().with_bodies(vec![b.clone()]);
+    let model = Model::showing(&doc, Arc::new(state));
+    (doc, model, b)
+}
+
+fn dimension_frames() -> [Mat; 2] {
+    [crate::IDENTITY, [[0.6, 0.8, 0.0, 0.0], [-0.48, 0.36, 0.8, 0.0], [0.64, -0.48, 0.6, 0.0], [17.0, 2.0, 3.0, 1.0]]]
+}
+
+fn dimension_face(body: &ModelBody, index: usize) -> ModelFace {
+    // Model dimensions already have a saved face name when they reach the measurement code.
+    let name = face_names(body)[index].clone();
+    ModelFace { body: body.name.clone(), origin_feature: body.feature, name, path: Vec::new() }
+}
+
+fn dimension_points(found: &Found, value: f64, expected: &[Vec3]) {
+    assert!((found.measured.value - value).abs() < 1e-8, "value: {:?}", found.measured);
+    assert_eq!(found.points.len(), expected.len());
+    for point in expected {
+        assert!(found.points.iter().any(|p| p.dist(*point) < 1e-8), "expected {point:?} in {:?}", found.points);
+    }
+}
+
+#[test]
+fn exact_face_dimensions_pick_the_round_and_flat_overall_bounds() {
+    for frame in dimension_frames() {
+        let (doc, model, _) = dimension_cylinder(true, frame);
+        let basis = Plane::new(Vec3::ZERO, apply_vector(&frame, Vec3::X), apply_vector(&frame, Vec3::Z)).unwrap();
+        let DimensionKind::Faces { a, b, direction } = doc.overall_kind(&model, BODY, &[], &basis, false).unwrap() else {
+            panic!("expected a face-to-face overall dimension");
+        };
+        let got = Lookup::new(&doc, &model).faces(&a, &b, direction, &basis).unwrap();
+        let points = [(-5.0, 0.0), (-5.0, 8.0), (3.0, 0.0), (3.0, 8.0)].map(|(x, z)| apply_point(&frame, Vec3::new(x, 0.0, z)));
+        // The flat face is 8 mm tall on paper. Its two endpoint depths may be either side of the chord.
+        let on_view = |p: Vec3| Vec3::new(p.dot(basis.x), 0.0, p.dot(basis.y));
+        let got = Found { points: got.points.into_iter().map(on_view).collect(), ..got };
+        dimension_points(&got, 8.0, &points.map(on_view));
+    }
+}
+
+#[test]
+fn exact_face_dimensions_read_both_cylinder_silhouettes() {
+    for frame in dimension_frames() {
+        let (doc, model, body) = dimension_cylinder(false, frame);
+        let basis = Plane::new(Vec3::ZERO, apply_vector(&frame, Vec3::X), apply_vector(&frame, Vec3::Z)).unwrap();
+        let index = curved_of(&body).iter().position(|c| matches!(c, Some(Curved::Cylinder(_)))).unwrap();
+        let face = dimension_face(&body, index);
+        assert!(body.cached_mesh().is_none());
+        assert_eq!(doc.seen_cylinder(&model, &face, &basis).unwrap().on, [true; 2]);
+        let got = Lookup::new(&doc, &model).cylinder(&face, &basis).unwrap();
+        let points = [(-5.0, 0.0), (-5.0, 8.0), (5.0, 0.0), (5.0, 8.0)].map(|(x, z)| apply_point(&frame, Vec3::new(x, 0.0, z)));
+        dimension_points(&got, 10.0, &points);
+        assert!(body.cached_mesh().is_none(), "cylinder dimension tessellated the body");
+    }
+}
+
+#[test]
+fn exact_face_dimensions_keep_silhouettes_far_from_the_origin() {
+    let mut frame = crate::IDENTITY;
+    frame[3] = [1e12, 1e12, 0.0, 1.0];
+    let (doc, model, body) = dimension_cylinder(false, frame);
+    let basis = Plane::new(Vec3::ZERO, Vec3::new(0.28, 0.96, 0.0), Vec3::Z).unwrap();
+    let index = curved_of(&body).iter().position(|c| matches!(c, Some(Curved::Cylinder(_)))).unwrap();
+    let face = dimension_face(&body, index);
+    assert!(body.cached_mesh().is_none());
+    assert_eq!(doc.seen_cylinder(&model, &face, &basis).unwrap().on, [true; 2]);
+    assert!(body.cached_mesh().is_none(), "silhouette selection tessellated the body");
+}
+
+#[test]
+fn exact_face_dimensions_reach_the_extrema_of_round_planar_rims() {
+    for frame in dimension_frames() {
+        let (doc, model, body) = dimension_cylinder(false, frame);
+        // The view's horizontal is independent of the seam angle of the circular edges.
+        let across = Vec3::new(0.6, 0.8, 0.0);
+        let basis = Plane::new(Vec3::ZERO, apply_vector(&frame, across), apply_vector(&frame, Vec3::Z)).unwrap();
+        let faces: Vec<_> = (0..body.body.face_count()).filter(|&i| body.body.planar_face(i).is_some()).map(|i| dimension_face(&body, i)).collect();
+        let [a, b] = faces.as_slice() else {
+            panic!("expected two planar caps");
+        };
+        assert!(body.cached_mesh().is_none());
+        let got = Lookup::new(&doc, &model).faces(a, b, LinearDirection::Vertical, &basis).unwrap();
+        let points = [(-5.0, 0.0), (-5.0, 8.0), (5.0, 0.0), (5.0, 8.0)].map(|(x, z)| apply_point(&frame, across * x + Vec3::Z * z));
+        dimension_points(&got, 8.0, &points);
+        assert!(body.cached_mesh().is_none(), "flat face dimension tessellated the body");
+    }
+}
+
 /// The cone with its base of `radius` at z = 0 and its top of `top` (0: an apex) `height` above,
 /// revolved about z as a design's cone is.
 fn cone_solid(radius: f64, top: f64, height: f64) -> solidcraft_kernel::Body {
@@ -1048,7 +1241,7 @@ fn silhouette_piece(b: &solidcraft_kernel::Body, apex: Vec3, towards: Vec3) -> O
 /// where the surfaces meet.
 fn rim_tolerance(b: &solidcraft_kernel::Body, which: fn(&Curved) -> bool) -> f64 {
     let (b, _, rim) = rimmed(b, which);
-    rim.iter().filter_map(|e| b.body.record().edges.get(*e)).map(|e| e.tolerance).fold(0.0, f64::max)
+    rim.iter().filter_map(|e| b.body.try_record().unwrap().edges.get(*e)).map(|e| e.tolerance).fold(0.0, f64::max)
 }
 
 fn reads(got: Option<(f64, f64)>, want: (f64, f64), within: f64) -> bool {
@@ -1323,6 +1516,8 @@ fn a_line_intersection_point_saves_validates_and_exposes_both_references() {
         tolerance: None,
         last_good: None,
         from_model: None,
+        text_height: None,
+        length_format: None,
     })]);
     d.validate().unwrap();
     let dim_id = ids::encode(id);
@@ -1350,4 +1545,18 @@ fn a_line_intersection_point_saves_validates_and_exposes_both_references() {
         refused(&d, |v| dim(v, &dim_id)["kind"]["linear"]["a"]["extra"] = json!(1)).starts_with("damaged drawing:"),
         "unknown field beside intersection"
     );
+}
+
+/// Where one edge ends alone (#30320): a cone with its apex 20 above its base of radius 10,
+/// revolved about z as a design's cone is. Its apex is the end of the seam alone; every other
+/// end has another edge, and the base circle is closed.
+#[test]
+fn a_cones_apex_is_the_end_of_its_seam_alone() {
+    let cone = cone_solid(10.0, 0.0, 20.0);
+    let alone: Vec<(usize, Vec<Vec3>)> = (0..cone.edge_count())
+        .map(|e| (e, lone_vertices(&cone, &[e]).into_iter().filter_map(|v| cone.vertex_point(v)).collect::<Vec<_>>()))
+        .filter(|(_, ends)| !ends.is_empty())
+        .collect();
+    assert_eq!(alone.len(), 1, "only the seam ends alone: {alone:?}");
+    assert!(alone[0].1.len() == 1 && alone[0].1[0].dist(Vec3::new(0.0, 0.0, 20.0)) < 1e-9, "at the apex: {alone:?}");
 }
