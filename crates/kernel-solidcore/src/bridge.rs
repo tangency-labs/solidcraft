@@ -221,7 +221,7 @@ impl ChainLine {
             0.0
         };
         let sign = if backwards { -1.0 } else { 1.0 };
-        (0..count).map(|i| self.at(start + sign * total * i as f64 / (count.max(2) - 1) as f64)).collect()
+        even(count).iter().map(|f| self.at(start + sign * total * f)).collect()
     }
 
     /// The stations of an open chain at `fractions` of its length, run from its start or, with
@@ -229,6 +229,18 @@ impl ChainLine {
     fn stations_at(&self, fractions: &[f64], backwards: bool) -> Result<Vec<Station>> {
         let total = self.length();
         fractions.iter().map(|f| self.at(if backwards { total * (1.0 - f) } else { total * f })).collect()
+    }
+
+    /// Where the chain passes from one edge to the next, as fractions of its length from its start
+    /// (from its end when run `backwards`).
+    fn joints(&self, backwards: bool) -> Vec<f64> {
+        let total = self.length();
+        self.samples
+            .windows(2)
+            .filter_map(|w| w.first().zip(w.get(1)))
+            .filter(|(a, b)| a.edge != b.edge)
+            .map(|(_, b)| if backwards { 1.0 - b.s / total } else { b.s / total })
+            .collect()
     }
 
     /// The chain edges `p` (a station on chain edge `edge`) lies on: that edge, and the edge before
@@ -352,14 +364,7 @@ pub fn frames(body: &Body, face: usize, chain: &Chain, leave: Vec3, count: usize
 /// the other face, which holds the same point. A station with a section (`sections`, by index:
 /// the normal of its section plane and the way to the other side) leaves within the plane
 /// through it ([`section_leave`]), else as `leave` says.
-fn frames_on(
-    r: &Brep,
-    faces: &[usize],
-    stations: &[Station],
-    line: &ChainLine,
-    leave: Leave,
-    sections: &[(Vec3, Vec3)],
-) -> Result<Vec<Frame>> {
+fn frames_on(r: &Brep, faces: &[usize], stations: &[Station], line: &ChainLine, leave: Leave, sections: &[(Vec3, Vec3)]) -> Result<Vec<Frame>> {
     let (Leave::Along(direction) | Leave::Across(direction)) = leave;
     let direction =
         direction.normalized().filter(|l| l.is_finite()).ok_or_else(|| KernelError::Invalid("the leave direction must be a finite vector".into()))?;
@@ -729,14 +734,16 @@ fn section(a: &Frame, b: &Frame, orders: [Continuity; 2], n: usize, speed: [f64;
 /// cross-sections leave each boundary (0: the plain bridge, up to 3: fuller, down to -0.9:
 /// flatter), which shapes the middle without touching the conditions at either end.
 pub fn bridge(a: &[Frame], b: &[Frame], orders: [Continuity; 2], crown: [f64; 2]) -> Result<Body> {
-    bridge_round(a, b, orders, crown, false)
+    bridge_round(a, b, orders, crown, false, &even(a.len()), &[])
 }
 
 /// [`bridge`], `closed` between two closed chains: each side's last station is its first
-/// again, and the face runs on across that seam without a crease.
-fn bridge_round(a: &[Frame], b: &[Frame], orders: [Continuity; 2], crown: [f64; 2], closed: bool) -> Result<Body> {
+/// again, and the face runs on across that seam without a crease. Station `i` lies at `params[i]`
+/// (rising from 0 to 1) along the face; along an open bridge the face may change how it bends at
+/// the stations `breaks` ([`piecewise_cubic`]).
+fn bridge_round(a: &[Frame], b: &[Frame], orders: [Continuity; 2], crown: [f64; 2], closed: bool, params: &[f64], breaks: &[usize]) -> Result<Body> {
     let (Some(&crown_a), Some(&crown_b)) = (crown.first(), crown.get(1)) else { return Err(KernelError::Failed("bridge: crown".into())) };
-    if a.len() != b.len() || a.len() < 2 || a.len() > 4097 {
+    if a.len() != b.len() || a.len() < 2 || a.len() > 4097 || params.len() != a.len() {
         return Err(KernelError::Invalid("a bridge needs 2 to 4097 stations, the same on both sides".into()));
     }
     for c in [crown_a, crown_b] {
@@ -772,31 +779,30 @@ fn bridge_round(a: &[Frame], b: &[Frame], orders: [Continuity; 2], crown: [f64; 
     // station at the last: an open one leaves and returns at different slopes, a crease along
     // the seam (1.2e-3 rad between rims of radius 15 and 25, which a 3 mm shell's offset opens
     // into a gap of 3.7e-3 mm, tangency-labs/solidcore#3458).
-    let params: Vec<f64> = (0..stations).map(|i| i as f64 / (stations - 1) as f64).collect();
     let degree = if closed { 3 } else { 3.min(stations - 1) };
-    let mut knots_u: Option<Vec<f64>> = None;
-    // control points along: one per station on an open fit, the closed one's `degree` more
-    // than its distinct stations
-    let along = if closed { stations - 1 + degree } else { stations };
-    let mut ctrl = vec![Vec3::ZERO; (n + 1) * along];
-    for (j, layer) in layers.iter().enumerate() {
-        let points: Vec<[f64; 3]> = layer.iter().map(|p| [p.x, p.y, p.z]).collect();
-        let curve = if closed {
-            CurveN::<3>::interpolate_closed(&params, points.get(..stations - 1).unwrap_or_default(), degree)
-        } else {
-            CurveN::<3>::interpolate(&params, &points, degree)
-        };
-        let curve = curve.map_err(|e| KernelError::Failed(format!("bridge: {e}")))?;
-        if knots_u.is_none() {
-            knots_u = Some(curve.knots.clone());
+    let curves = layers
+        .iter()
+        .map(|layer| {
+            let points: Vec<[f64; 3]> = layer.iter().map(|p| [p.x, p.y, p.z]).collect();
+            let curve = if closed {
+                CurveN::<3>::interpolate_closed(params, points.get(..stations - 1).unwrap_or_default(), degree)
+            } else if !breaks.is_empty() {
+                return piecewise_cubic(params, &points, breaks);
+            } else {
+                CurveN::<3>::interpolate(params, &points, degree)
+            };
+            curve.map_err(|e| KernelError::Failed(format!("bridge: {e}")))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let first = curves.first().ok_or_else(|| KernelError::Failed("bridge: knots".into()))?;
+    let (degree, knots_u, along) = (first.degree, first.knots.clone(), first.ctrl.len());
+    let mut ctrl = Vec::with_capacity((n + 1) * along);
+    for curve in &curves {
+        if curve.ctrl.len() != along || curve.knots != knots_u {
+            return Err(KernelError::Failed("bridge: the cross-sections' curves disagree".into()));
         }
-        for (i, c) in curve.ctrl.iter().enumerate() {
-            if let Some(slot) = ctrl.get_mut(j * along + i) {
-                *slot = Vec3::new(c[0], c[1], c[2]);
-            }
-        }
+        ctrl.extend(curve.ctrl.iter().map(|c| Vec3::new(c[0], c[1], c[2])));
     }
-    let knots_u = knots_u.ok_or_else(|| KernelError::Failed("bridge: knots".into()))?;
     let mut knots_v = vec![0.0; n + 1];
     knots_v.extend(std::iter::repeat_n(1.0, n + 1));
     let points: Vec<HPoint> = ctrl.iter().map(|p| HPoint::weighted(*p, 1.0)).collect();
@@ -828,23 +834,269 @@ pub fn sample_grid(body: &Body, along: usize, across: usize) -> Result<Vec<Vec<V
         .collect()
 }
 
+/// The slope at `params[at]` of the cubic through four of `points`: `at` and the three after it,
+/// or the three before it when `before`.
+fn end_slope(params: &[f64], points: &[[f64; 3]], at: usize, before: bool) -> Option<[f64; 3]> {
+    let lo = if before { at.checked_sub(3)? } else { at };
+    let (xs, ys) = (params.get(lo..lo + 4)?, points.get(lo..lo + 4)?);
+    let e = at - lo;
+    let x = *xs.get(e)?;
+    let mut d = [0.0; 3];
+    for (k, (&xk, yk)) in xs.iter().zip(ys).enumerate() {
+        let w = if k == e {
+            xs.iter().enumerate().filter(|(m, _)| *m != e).map(|(_, &xm)| 1.0 / (x - xm)).sum::<f64>()
+        } else {
+            let above: f64 = xs.iter().enumerate().filter(|(m, _)| *m != k && *m != e).map(|(_, &xm)| x - xm).product();
+            let below: f64 = xs.iter().enumerate().filter(|(m, _)| *m != k).map(|(_, &xm)| xk - xm).product();
+            above / below
+        };
+        for (di, yi) in d.iter_mut().zip(yk) {
+            *di += w * yi;
+        }
+    }
+    d.iter().all(|v| v.is_finite()).then_some(d)
+}
+
+/// The cubic B-spline basis functions not zero at `x` in knot span `span` of `knots` (The NURBS
+/// Book A2.2).
+fn cubic_basis(knots: &[f64], span: usize, x: f64) -> Option<[f64; 4]> {
+    let (mut n, mut left, mut right) = ([1.0, 0.0, 0.0, 0.0], [0.0; 4], [0.0; 4]);
+    for j in 1..=3 {
+        left[j] = x - knots.get((span + 1).checked_sub(j)?)?;
+        right[j] = knots.get(span + j)? - x;
+        let mut saved = 0.0;
+        for r in 0..j {
+            let den = right[r + 1] + left[j - r];
+            let t = if den.abs() > 0.0 { n[r] / den } else { 0.0 };
+            n[r] = saved + right[r + 1] * t;
+            saved = left[j - r] * t;
+        }
+        n[j] = saved;
+    }
+    Some(n)
+}
+
+/// The clamped cubic through `points` at `params` (at least four, rising) leaving the first at
+/// slope `d0` and arriving at the last at slope `d1`: its knots (the parameters, the ends four
+/// times) and control points.
+fn clamped_cubic(params: &[f64], points: &[[f64; 3]], d0: [f64; 3], d1: [f64; 3]) -> Option<(Vec<f64>, Vec<[f64; 3]>)> {
+    let n = params.len().checked_sub(1).filter(|n| *n >= 3 && points.len() == n + 1)?;
+    let (u0, un) = (*params.first()?, *params.last()?);
+    let mut knots = vec![u0; 4];
+    knots.extend(params.get(1..n)?);
+    knots.extend([un; 4]);
+    let along = |p: [f64; 3], d: [f64; 3], h: f64| [p[0] + h * d[0], p[1] + h * d[1], p[2] + h * d[2]];
+    let (q0, qn) = (*points.first()?, *points.last()?);
+    let p1 = along(q0, d0, (params.get(1)? - u0) / 3.0);
+    let pn1 = along(qn, d1, -(un - params.get(n - 1)?) / 3.0);
+    // Row k (k = 1..n-1): a P_k + b P_k+1 + c P_k+2 = Q_k, P_1 and P_n+1 known: a tridiagonal
+    // system in P_2..P_n, swept forward then back.
+    let mut rows: Vec<(f64, [f64; 3])> = Vec::with_capacity(n - 1);
+    for k in 1..n {
+        let [a, b, c, _] = cubic_basis(&knots, k + 3, *params.get(k)?)?;
+        let mut rhs = *points.get(k)?;
+        if k == 1 {
+            rhs = [0, 1, 2].map(|i| rhs[i] - a * p1[i]);
+        }
+        if k == n - 1 {
+            rhs = [0, 1, 2].map(|i| rhs[i] - c * pn1[i]);
+        }
+        let (a, c) = (if k == 1 { 0.0 } else { a }, if k == n - 1 { 0.0 } else { c });
+        let (pc, pd) = rows.last().copied().unwrap_or((0.0, [0.0; 3]));
+        let m = b - a * pc;
+        rows.push((c / m, [0, 1, 2].map(|i| (rhs[i] - a * pd[i]) / m)));
+    }
+    let mut inner = vec![[0.0; 3]; n - 1];
+    let mut next = [0.0; 3];
+    for (slot, (cp, dp)) in inner.iter_mut().zip(&rows).rev() {
+        next = [0, 1, 2].map(|i| dp[i] - cp * next[i]);
+        *slot = next;
+    }
+    let mut ctrl = vec![q0, p1];
+    ctrl.extend(inner);
+    ctrl.extend([pn1, qn]);
+    ctrl.iter().flatten().all(|v| v.is_finite()).then_some((knots, ctrl))
+}
+
+/// The cubic through `points` at `params` (rising), free to change how it bends at the points
+/// `breaks` (indices, each stretch between them and the ends spanning at least three intervals):
+/// a clamped cubic on each stretch, its slope at each end read off the four points there (at a
+/// break the mean of the two sides' readings), so the stretches meet at one slope. They join at
+/// knots of multiplicity three.
+fn piecewise_cubic(params: &[f64], points: &[[f64; 3]], breaks: &[usize]) -> Result<CurveN<3>> {
+    let fail = || KernelError::Failed("bridge: a stretch between breaks is too short".into());
+    let last = points.len().checked_sub(1).ok_or_else(fail)?;
+    let ends: Vec<usize> = std::iter::once(0).chain(breaks.iter().copied()).chain(std::iter::once(last)).collect();
+    if params.len() != points.len() || ends.windows(2).any(|w| w.first().zip(w.get(1)).is_none_or(|(a, b)| b < &(a + 3))) {
+        return Err(fail());
+    }
+    let slope = |i: usize| -> Option<[f64; 3]> {
+        match (i == 0, i == last) {
+            (true, _) => end_slope(params, points, i, false),
+            (_, true) => end_slope(params, points, i, true),
+            _ => {
+                let (l, r) = (end_slope(params, points, i, true)?, end_slope(params, points, i, false)?);
+                Some([0, 1, 2].map(|k| 0.5 * (l[k] + r[k])))
+            }
+        }
+    };
+    let (mut knots, mut ctrl): (Vec<f64>, Vec<[f64; 3]>) = (Vec::new(), Vec::new());
+    for w in ends.windows(2) {
+        let (Some(&i0), Some(&i1)) = (w.first(), w.get(1)) else { return Err(fail()) };
+        let (k, c) = clamped_cubic(
+            params.get(i0..=i1).ok_or_else(fail)?,
+            points.get(i0..=i1).ok_or_else(fail)?,
+            slope(i0).ok_or_else(fail)?,
+            slope(i1).ok_or_else(fail)?,
+        )
+        .ok_or_else(fail)?;
+        if ctrl.is_empty() {
+            knots.extend(k.get(..k.len() - 1).unwrap_or_default());
+            ctrl.extend(c);
+        } else {
+            knots.extend(k.get(4..k.len() - 1).unwrap_or_default());
+            ctrl.extend(c.get(1..).unwrap_or_default());
+        }
+    }
+    knots.extend(params.last());
+    Ok(CurveN { degree: 3, knots, ctrl })
+}
+
+/// `fractions` (rising from 0 to 1) with a station on each of `breaks` (the fractions where a
+/// chain passes from one edge to the next). A break within a quarter of the even
+/// spacing of an end or of another break is dropped; next to a break, a station nearer it than
+/// half the way to the station beyond goes; a stretch between breaks gets at least four stations.
+/// Returns the stations and the indices of the breaks among them.
+fn with_breaks(fractions: &[f64], breaks: &[f64]) -> (Vec<f64>, Vec<usize>) {
+    let close = 0.25 / (fractions.len().max(2) - 1) as f64;
+    let mut sorted: Vec<f64> = breaks.iter().copied().filter(|b| b.is_finite() && *b > close && *b < 1.0 - close).collect();
+    sorted.sort_by(f64::total_cmp);
+    let mut kept: Vec<f64> = Vec::with_capacity(sorted.len());
+    for b in sorted {
+        if kept.last().is_none_or(|k| b - k > close) {
+            kept.push(b);
+        }
+    }
+    if kept.is_empty() {
+        return (fractions.to_vec(), Vec::new());
+    }
+    let ends: Vec<f64> = std::iter::once(0.0).chain(kept.iter().copied()).chain(std::iter::once(1.0)).collect();
+    let (mut out, mut marks) = (vec![0.0], Vec::with_capacity(kept.len()));
+    for w in ends.windows(2) {
+        let (Some(&lo), Some(&hi)) = (w.first(), w.get(1)) else { continue };
+        let mut inside: Vec<f64> = fractions.iter().copied().filter(|f| *f > lo && *f < hi).collect();
+        if lo > 0.0 && inside.len() >= 2 && inside.first().zip(inside.get(1)).is_some_and(|(a, b)| a - lo < 0.5 * (b - a)) {
+            inside.remove(0);
+        }
+        if hi < 1.0 && inside.len() >= 2 && inside.last().zip(inside.iter().rev().nth(1)).is_some_and(|(z, y)| hi - z < 0.5 * (z - y)) {
+            inside.pop();
+        }
+        if inside.len() < 2 {
+            inside = (1..3).map(|i| lo + (hi - lo) * f64::from(i) / 3.0).collect();
+        }
+        out.extend(inside);
+        out.push(hi);
+        if hi < 1.0 {
+            marks.push(out.len() - 1);
+        }
+    }
+    (out, marks)
+}
+
 /// How far a blend's boundary may stray from its chains (mm) before it is rebuilt on more stations.
 const BLEND_FIT: f64 = 1e-3;
 /// The most stations a blend is rebuilt on.
 const MAX_REFINED_STATIONS: usize = 641;
+/// The equal steps of their pairing two open chains are read in to find where they turn.
+const TURN_INTERVALS: usize = 1024;
+/// The share of a refined blend's stations spread evenly along the chains; the rest follow their
+/// turning, so no gap between stations is more than twice the even one.
+const EVEN_SHARE: f64 = 0.5;
 
-/// The largest sampled distance from the bridge boundary to the chain it was built on, sampled
-/// four times between neighbouring `stations` and at least 256 times. The first boundary runs at
-/// `v0`, the second at `v1`. Excursions between samples can be missed.
-fn boundary_gap(made: &Body, line: &ChainLine, at_end: bool, stations: usize) -> Result<f64> {
+/// `count` fractions evenly from 0 to 1.
+fn even(count: usize) -> Vec<f64> {
+    (0..count).map(|i| i as f64 / (count.max(2) - 1) as f64).collect()
+}
+
+/// `count` fractions (0 to 1, rising) of the pairing of two open chains for a blend's stations:
+/// [`EVEN_SHARE`] of them spread evenly, the rest in proportion to `turn` (how far the chains turn
+/// in each of equal steps of the pairing, smoothed over an even station spacing either side), so
+/// the stations bunch where the chains or their faces turn and stay sparse along straight runs.
+fn station_fractions(turn: &[f64], count: usize) -> Vec<f64> {
+    let m = turn.len();
+    let count = count.max(2);
+    let half = (m / (count - 1)).max(1);
+    let smoothed: Vec<f64> = (0..m)
+        .map(|j| {
+            let near = turn.iter().enumerate().skip(j.saturating_sub(half)).take(2 * half + 1);
+            near.map(|(k, t)| if t.is_finite() { t.max(0.0) * (1.0 - j.abs_diff(k) as f64 / (half + 1) as f64) } else { 0.0 }).sum::<f64>()
+        })
+        .collect();
+    let total: f64 = smoothed.iter().sum();
+    if m == 0 || !(total > 1e-12) {
+        return even(count);
+    }
+    let mut cumulative = Vec::with_capacity(m + 1);
+    let mut sum = 0.0;
+    cumulative.push(sum);
+    for t in &smoothed {
+        sum += EVEN_SHARE / m as f64 + (1.0 - EVEN_SHARE) * t / total;
+        cumulative.push(sum);
+    }
+    (0..count)
+        .map(|k| {
+            if k + 1 == count {
+                return 1.0;
+            }
+            let target = sum * k as f64 / (count - 1) as f64;
+            let j = cumulative.partition_point(|c| *c < target).clamp(1, m) - 1;
+            let (Some(c0), Some(c1)) = (cumulative.get(j), cumulative.get(j + 1)) else { return 1.0 };
+            ((j as f64 + ((target - c0) / (c1 - c0)).clamp(0.0, 1.0)) / m as f64).clamp(0.0, 1.0)
+        })
+        .collect()
+}
+
+/// How far `line` turns between each two neighbouring `points` (stations on it): its direction's
+/// turn, plus the turn of the direction it is left in (`leave`, read on `faces` of `r`) when that
+/// reads at every point.
+fn turning(r: &Brep, faces: &[usize], line: &ChainLine, points: &[Station], leave: Leave) -> Vec<f64> {
+    let angle = |a: Vec3, b: Vec3| a.cross(b).len().det_atan2(a.dot(b));
+    let mut turn = vec![0.0; points.len().saturating_sub(1)];
+    let chords: Vec<Option<Vec3>> = points.windows(2).map(|w| w.first().zip(w.get(1)).and_then(|(a, b)| (b.p - a.p).normalized())).collect();
+    for (k, w) in chords.windows(2).enumerate() {
+        if let (Some(Some(d0)), Some(Some(d1))) = (w.first(), w.get(1)) {
+            // the turn at a point is shared by the lengths either side of it
+            let half = angle(*d0, *d1) / 2.0;
+            turn.iter_mut().skip(k).take(2).for_each(|t| *t += half);
+        }
+    }
+    if let Ok(frames) = frames_on(r, faces, points, line, leave, &[]) {
+        for (t, w) in turn.iter_mut().zip(frames.windows(2)) {
+            if let (Some(a), Some(b)) = (w.first(), w.get(1)) {
+                *t += angle(a.leave, b.leave);
+            }
+        }
+    }
+    turn
+}
+
+/// The largest sampled distance from the bridge boundary to the chain it was built on: sampled
+/// four times between neighbouring stations (at `params` along the face) and at least 256 times
+/// evenly. The first boundary runs at `v0`, the second at `v1`. Excursions between samples can be
+/// missed.
+fn boundary_gap(made: &Body, line: &ChainLine, at_end: bool, params: &[f64]) -> Result<f64> {
     let (surf, [[u0, u1], [v0, v1]]) = the_face(made)?;
     let v = if at_end { v1 } else { v0 };
-    let samples = (4 * stations.saturating_sub(1)).max(256);
+    let mut at = even((4 * params.len().saturating_sub(1)).max(256) + 1);
+    at.extend(params.windows(2).flat_map(|w| {
+        let (a, b) = (w.first().copied().unwrap_or(0.0), w.get(1).copied().unwrap_or(1.0));
+        (1..4).map(move |k| a + (b - a) * f64::from(k) / 4.0)
+    }));
+    at.sort_by(f64::total_cmp);
+    at.dedup_by(|x, y| (*x - *y).abs() < 1e-12);
     let mut worst: f64 = 0.0;
-    for i in 0..=samples {
-        let q = surf
-            .point([u0 + (u1 - u0) * i as f64 / samples as f64, v])
-            .ok_or_else(|| KernelError::Failed("bridge: the surface has no point there".into()))?;
+    for f in at {
+        let q = surf.point([u0 + (u1 - u0) * f, v]).ok_or_else(|| KernelError::Failed("bridge: the surface has no point there".into()))?;
         let distance =
             line.nearest_with_distance(q).1.ok_or_else(|| KernelError::Failed("bridge: no curve point for a boundary gap sample".into()))?;
         worst = worst.max(distance);
@@ -998,21 +1250,18 @@ fn square_partners(a: &[Vec3], da: &[Vec3], sa: &[f64], b: &[Vec3], db: &[Vec3],
     out
 }
 
-/// `count` stations paired across two open chains, as fractions of each one's length: `a` and `b`
-/// are points along the chains in the order each runs. Each pair's chord runs square to the
+/// Two open chains paired across: `a` and `b` are points along the chains in the order each
+/// runs. Each pair's chord runs square to the
 /// chains' mean direction there, so a chain that turns or climbs where the other does not still
 /// meets it straight across; equal fractions pair points that drift apart along the chains. Where
 /// a chain bends tighter than the gap, its square partners fold back on the other chain: there
 /// one chain runs ahead of the other no faster than [`PAIRING_SLOPE`] allows, through the middle
 /// of the fold. The first points pair, and the last: where one chain runs on past the other, the
-/// pairs swing from square to those ends over three times the overhang. The stations are even in
-/// the longer of the two chains' steps, so neither chain's spacing passes the even one, and each
-/// chain's fractions rise strictly. "Square" is to the chains' directions averaged over
-/// [`SPINE_SPREAD`] gaps either side ([`smoothed`]): through a bend the pairs turn as a fan over
-/// the bend and about a gap beyond it, not all at once inside it. With the pairs comes each one's
-/// spine, the mean of those averaged directions, which its section plane runs square to.
-/// `None` when the chains do not run side by side.
-fn square_pairs(a: &[Vec3], b: &[Vec3], count: usize) -> Option<(Vec<[f64; 2]>, Vec<Vec3>)> {
+/// pairs swing from square to those ends over three times the overhang. "Square" is to the
+/// chains' directions averaged over [`SPINE_SPREAD`] gaps either side ([`smoothed`]): through a
+/// bend the pairs turn as a fan over the bend and about a gap beyond it, not all at once inside
+/// it. `None` when the chains do not run side by side.
+fn square_pairing(a: &[Vec3], b: &[Vec3]) -> Option<Pairing> {
     let along = |p: &[Vec3]| -> Vec<f64> {
         std::iter::once(0.0)
             .chain(p.windows(2).scan(0.0, |s, w| {
@@ -1027,7 +1276,7 @@ fn square_pairs(a: &[Vec3], b: &[Vec3], count: usize) -> Option<(Vec<[f64; 2]>, 
     let (sa, sb) = (along(a), along(b));
     let (la, lb) = (*sa.last()?, *sb.last()?);
     let (da, db) = (directions(a)?, directions(b)?);
-    if count < 2 || !(la > 0.0 && lb > 0.0) {
+    if !(la > 0.0 && lb > 0.0) {
         return None;
     }
     let mut chords: Vec<f64> =
@@ -1101,38 +1350,81 @@ fn square_pairs(a: &[Vec3], b: &[Vec3], count: usize) -> Option<(Vec<[f64; 2]>, 
         *x += e0 * (1.0 - f) + e1 * f;
     }
     // The longer of the two chains' steps along the cells, summed.
-    let w: Vec<f64> = std::iter::once(0.0)
+    let measure: Vec<f64> = std::iter::once(0.0)
         .chain(d.windows(2).scan(0.0, |w, pair| {
             let step = pair.first().zip(pair.get(1)).map_or(cell, |(x, y)| 0.5 * (y - x));
             *w += (cell - step).abs().max((cell + step).abs());
             Some(*w)
         }))
         .collect();
-    let longest = *w.last()?;
-    let mut out = Vec::with_capacity(count);
-    let mut spine = Vec::with_capacity(count);
-    let (mut prev_s, mut prev_t) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
-    for i in 0..count {
-        let target = longest * i as f64 / (count - 1) as f64;
-        let k = w.partition_point(|x| *x < target).clamp(1, n - 1);
-        let (&wa, &wb, &xa, &xb) = (w.get(k - 1)?, w.get(k)?, d.get(k - 1)?, d.get(k)?);
-        let f = if wb > wa { ((target - wa) / (wb - wa)).clamp(0.0, 1.0) } else { 0.0 };
-        let (m, x) = (cell * ((k - 1) as f64 + f), xa + (xb - xa) * f);
-        let (s, t) = if i == 0 {
-            (0.0, 0.0)
-        } else if i + 1 == count {
-            (la, lb)
-        } else {
-            ((m - 0.5 * x).clamp(0.0, la), (m + 0.5 * x).clamp(0.0, lb))
-        };
-        if !(s > prev_s && t > prev_t) {
-            return None;
-        }
-        (prev_s, prev_t) = (s, t);
-        out.push([s / la, t / lb]);
-        spine.push((point_at(&da, &sa, s)? + point_at(&db, &sb, t)?).normalized()?);
+    Some(Pairing { cell, ahead: d, measure, lengths: [la, lb], along: [sa, sb], directions: [da, db] })
+}
+
+/// Two open chains paired square across ([`square_pairing`]): how far the second runs `ahead` of
+/// the first at equal steps `cell` of their mean arclength, and the pairing's `measure` there: the
+/// longer of the two chains' steps, summed. Stations even in that measure space neither chain
+/// wider than the even spacing. With the chains' `lengths`, their points' arclengths (`along`) and
+/// averaged directions there.
+struct Pairing {
+    cell: f64,
+    ahead: Vec<f64>,
+    measure: Vec<f64>,
+    lengths: [f64; 2],
+    along: [Vec<f64>; 2],
+    directions: [Vec<Vec3>; 2],
+}
+
+impl Pairing {
+    /// The arclengths along both chains at cell `k` and `f` of the way to the next.
+    fn arclengths(&self, k: usize, f: f64) -> Option<[f64; 2]> {
+        let (xa, xb) = (*self.ahead.get(k)?, *self.ahead.get(k + 1).or(self.ahead.get(k))?);
+        let (m, x) = (self.cell * (k as f64 + f), xa + (xb - xa) * f);
+        let [la, lb] = self.lengths;
+        Some([(m - 0.5 * x).clamp(0.0, la), (m + 0.5 * x).clamp(0.0, lb)])
     }
-    Some((out, spine))
+
+    /// The pairs at `fractions` (rising from 0 to 1) of the measure, as fractions of each chain's
+    /// length, and each pair's spine: the mean of the chains' averaged directions, which its section
+    /// plane runs square to. `None` unless both chains' fractions rise strictly.
+    fn pairs(&self, fractions: &[f64]) -> Option<(Vec<[f64; 2]>, Vec<Vec3>)> {
+        let ([la, lb], w) = (self.lengths, &self.measure);
+        let (longest, n) = (*w.last()?, w.len());
+        let mut out = Vec::with_capacity(fractions.len());
+        let mut spine = Vec::with_capacity(fractions.len());
+        let (mut prev_s, mut prev_t) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for &fraction in fractions {
+            let [s, t] = if fraction <= 0.0 {
+                [0.0, 0.0]
+            } else if fraction >= 1.0 {
+                [la, lb]
+            } else {
+                let target = longest * fraction;
+                let k = w.partition_point(|x| *x < target).clamp(1, n - 1);
+                let (&wa, &wb) = (w.get(k - 1)?, w.get(k)?);
+                self.arclengths(k - 1, if wb > wa { ((target - wa) / (wb - wa)).clamp(0.0, 1.0) } else { 0.0 })?
+            };
+            if !(s > prev_s && t > prev_t) {
+                return None;
+            }
+            (prev_s, prev_t) = (s, t);
+            out.push([s / la, t / lb]);
+            let ([sa, sb], [da, db]) = (&self.along, &self.directions);
+            spine.push((point_at(da, sa, s)? + point_at(db, sb, t)?).normalized()?);
+        }
+        Some((out, spine))
+    }
+
+    /// The fraction of the measure where chain `side` (0: the first, 1: the second) reaches
+    /// `fraction` of its length.
+    fn measure_at(&self, side: usize, fraction: f64) -> Option<f64> {
+        let target = fraction * self.lengths.get(side)?;
+        let reach = |k: usize| self.arclengths(k, 0.0).and_then(|l| l.get(side).copied());
+        let n = self.measure.len();
+        let k = (1..n).find(|k| reach(*k).is_some_and(|x| x >= target)).unwrap_or(n - 1);
+        let (lo, hi, wa, wb) = (reach(k - 1)?, reach(k)?, *self.measure.get(k - 1)?, *self.measure.get(k)?);
+        let f = if hi > lo { ((target - lo) / (hi - lo)).clamp(0.0, 1.0) } else { 0.0 };
+        Some((wa + (wb - wa) * f) / self.measure.last()?)
+    }
 }
 
 /// The point at arclength `s` along the polyline `p` whose points lie at arclengths `at`.
@@ -1180,7 +1472,7 @@ fn section_leave(n: Vec3, normal: Vec3, tangent: Vec3, other: Vec3) -> Option<Ve
 /// side repeats that surface up to its requested continuity. Each side leaves its face square to
 /// the chain, on the side towards the other chain, so the blend carries the face on past its edge
 /// and its ends meet faces that run square to the chains without a corner. Two open chains pair
-/// their stations square across a spine averaged over a few gaps (`square_pairs`), end to end,
+/// their stations square across a spine averaged over a few gaps (`square_pairing`), end to end,
 /// unless `align` leans them; each side of such a station leaves its face within the plane square
 /// to that spine (`section_leave`), so a cross-section paired square lies in one plane, and
 /// through a bend the cross-sections turn as a fan. Two closed chains blend station to
@@ -1190,7 +1482,10 @@ fn section_leave(n: Vec3, normal: Vec3, tangent: Vec3, other: Vec3) -> Option<Ve
 /// the face); `crown` how full each side is; `stitch` sews the blend to its two bodies where their
 /// boundaries meet. The reply's `gap`, if any, is the largest sampled distance from the blend
 /// boundaries to the input chains. A blend whose boundary strays more than [`BLEND_FIT`] from its
-/// chains at `samples` stations is rebuilt on more, up to [`MAX_REFINED_STATIONS`].
+/// chains at `samples` even stations is rebuilt on more, up to [`MAX_REFINED_STATIONS`]: between
+/// chains paired square they bunch where the chains or their faces turn (`station_fractions`),
+/// with one on every joint between a chain's edges, where the face may change how it bends
+/// (`with_breaks`).
 #[allow(clippy::too_many_arguments)]
 pub fn blend_between(
     a: &Body,
@@ -1231,27 +1526,31 @@ pub fn blend_between(
     let leave = |direction: Vec3| if align.is_some() { Leave::Along(direction) } else { Leave::Across(direction) };
     let seam_b = seam.map(|[_, q]| q);
     // Two open chains blended square to their edges pair square across; `align` leans the pairs.
-    let square = if line_a.closed || align.is_some() {
+    let pairing = if line_a.closed || align.is_some() {
         None
     } else {
         let backwards_b = open_backwards(&line_a.stations(samples, start_a, backwards_a)?, &line_b, seam_b)?;
         let points = |line: &ChainLine, backwards: bool| -> Result<Vec<Vec3>> {
             Ok(line.stations(PAIRING_SAMPLES, 0.0, backwards)?.iter().map(|s| s.p).collect())
         };
-        Some((points(&line_a, backwards_a)?, points(&line_b, backwards_b)?, backwards_b))
+        square_pairing(&points(&line_a, backwards_a)?, &points(&line_b, backwards_b)?).map(|p| (p, backwards_b))
     };
-    let build = |count: usize| -> Result<(Body, f64)> {
-        let pairs = square.as_ref().and_then(|(pa, pb, backwards_b)| square_pairs(pa, pb, count).map(|(pairs, spine)| (pairs, spine, *backwards_b)));
-        let (stations_a, stations_b, spine) = match pairs {
-            Some((pairs, spine, backwards_b)) => (
-                line_a.stations_at(&pairs.iter().map(|[f, _]| *f).collect::<Vec<_>>(), backwards_a)?,
-                line_b.stations_at(&pairs.iter().map(|[_, f]| *f).collect::<Vec<_>>(), backwards_b)?,
-                spine,
-            ),
+    // The paired stations at `params` (fractions of the pairing), each with its spine.
+    let paired = |params: &[f64]| -> Result<Option<(Vec<Station>, Vec<Station>, Vec<Vec3>)>> {
+        let Some((pairing, backwards_b)) = &pairing else { return Ok(None) };
+        let Some((pairs, spine)) = pairing.pairs(params) else { return Ok(None) };
+        let a = line_a.stations_at(&pairs.iter().map(|[f, _]| *f).collect::<Vec<_>>(), backwards_a)?;
+        let b = line_b.stations_at(&pairs.iter().map(|[_, f]| *f).collect::<Vec<_>>(), *backwards_b)?;
+        Ok(Some((a, b, spine)))
+    };
+    // Stations not paired square are even.
+    let build = |params: &[f64], breaks: &[usize]| -> Result<(Body, f64)> {
+        let (stations_a, stations_b, spine, params, breaks) = match paired(params)? {
+            Some((a, b, spine)) => (a, b, spine, params.to_vec(), breaks),
             None => {
-                let stations_a = line_a.stations(count, start_a, backwards_a)?;
+                let stations_a = line_a.stations(params.len(), start_a, backwards_a)?;
                 let stations_b = pair_with(&stations_a, &line_b, seam_b)?;
-                (stations_a, stations_b, Vec::new())
+                (stations_a, stations_b, Vec::new(), even(params.len()), &[][..])
             }
         };
         let sections = |sign: f64| -> Vec<(Vec3, Vec3)> {
@@ -1259,21 +1558,52 @@ pub fn blend_between(
         };
         let frames_a = frames_on(record_a, &faces_a, &stations_a, &line_a, leave(leave_a), &sections(1.0))?;
         let frames_b = frames_on(record_b, &faces_b, &stations_b, &line_b, leave(leave_b), &sections(-1.0))?;
-        let made = bridge_round(&frames_a, &frames_b, orders, crown, line_a.closed)?;
-        let gap = boundary_gap(&made, &line_a, false, count)?.max(boundary_gap(&made, &line_b, true, count)?);
+        let made = bridge_round(&frames_a, &frames_b, orders, crown, line_a.closed, &params, breaks)?;
+        let gap = boundary_gap(&made, &line_a, false, &params)?.max(boundary_gap(&made, &line_b, true, &params)?);
         Ok((made, gap))
     };
     // Detail finer than the stations' spacing (a short step in a long chain) is cut across
-    // between them: rebuilt on twice the stations while that brings the boundary nearer.
-    let (mut made, mut gap) = build(samples)?;
+    // between them: rebuilt on more stations while that brings the boundary nearer.
     let mut count = samples;
-    while gap > BLEND_FIT && count < MAX_REFINED_STATIONS {
-        count = (2 * count - 1).min(MAX_REFINED_STATIONS);
-        let Ok((finer, finer_gap)) = build(count) else { break };
-        if finer_gap >= gap {
-            break;
+    let (mut made, mut gap) = build(&even(count), &[])?;
+    if gap > BLEND_FIT {
+        // Between chains paired square: how far both chains and their faces turn in equal steps
+        // of the pairing, read at partner stations, and where a chain passes from one edge to the
+        // next, where its bend may change at once.
+        let placing = match (&pairing, paired(&even(TURN_INTERVALS + 1))?) {
+            (Some((pairing, backwards_b)), Some((at_a, at_b, _))) => {
+                let turn_a = turning(record_a, &faces_a, &line_a, &at_a, leave(leave_a));
+                let turn_b = turning(record_b, &faces_b, &line_b, &at_b, leave(leave_b));
+                let joints = line_a
+                    .joints(backwards_a)
+                    .into_iter()
+                    .filter_map(|f| pairing.measure_at(0, f))
+                    .chain(line_b.joints(*backwards_b).into_iter().filter_map(|f| pairing.measure_at(1, f)))
+                    .collect::<Vec<f64>>();
+                Some((turn_a.iter().zip(&turn_b).map(|(x, y)| x + y).collect::<Vec<f64>>(), joints))
+            }
+            _ => None,
+        };
+        let spacing = |count: usize| {
+            placing.as_ref().map_or_else(|| (even(count), Vec::new()), |(turn, joints)| with_breaks(&station_fractions(turn, count), joints))
+        };
+        if placing.is_some() {
+            let (params, breaks) = spacing(count);
+            if let Ok((placed, placed_gap)) = build(&params, &breaks)
+                && placed_gap < gap
+            {
+                (made, gap) = (placed, placed_gap);
+            }
         }
-        (made, gap) = (finer, finer_gap);
+        while gap > BLEND_FIT && count < MAX_REFINED_STATIONS {
+            count = (2 * count - 1).min(MAX_REFINED_STATIONS);
+            let (params, breaks) = spacing(count);
+            let Ok((finer, finer_gap)) = build(&params, &breaks) else { break };
+            if finer_gap >= gap {
+                break;
+            }
+            (made, gap) = (finer, finer_gap);
+        }
     }
     // The blend's face is new to the operation over `[a, b]`.
     let blend = crate::surfaces::all_new(made, &[a, b])?;

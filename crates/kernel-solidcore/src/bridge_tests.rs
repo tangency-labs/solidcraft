@@ -307,7 +307,7 @@ fn a_bridge_on_a_rim_chord_reports_the_circular_gap() {
             .collect()
     };
     let sheet = bridge(&row(0.0), &row(1.0), [Continuity::G0; 2], [0.0; 2]).unwrap();
-    let gap = boundary_gap(&sheet, &rim, false, 5).unwrap();
+    let gap = boundary_gap(&sheet, &rim, false, &even(5)).unwrap();
     assert!((gap - expected).abs() < 1e-10, "boundary gap {gap}, circular sagitta {expected}");
 }
 
@@ -347,6 +347,93 @@ fn a_blend_too_coarse_for_its_rims_is_rebuilt_until_its_boundary_lies_on_them() 
             assert!((Vec3::new(p.x, p.y, 0.0).len() - 10.0).abs() < 2.0 * BLEND_FIT, "off the wall at {p:?}");
         }
     }
+}
+
+#[test]
+fn stations_spread_evenly_along_chains_that_never_turn_and_bunch_where_they_do() {
+    for count in [2, 5, 41, 641] {
+        let flat = station_fractions(&[0.0; TURN_INTERVALS], count);
+        assert_eq!(flat.len(), count);
+        for (f, e) in flat.iter().zip(even(count)) {
+            assert!((f - e).abs() < 1e-12, "{count} stations: {f} against {e}");
+        }
+    }
+    // One sharp turn a twentieth of the way along: the stations crowd round it, and no gap
+    // between them grows past twice the even one.
+    let mut turn = vec![0.0; TURN_INTERVALS];
+    turn[51] = std::f64::consts::FRAC_PI_2;
+    let placed = station_fractions(&turn, 41);
+    assert_eq!((placed.len(), placed.first().copied(), placed.last().copied()), (41, Some(0.0), Some(1.0)));
+    for w in placed.windows(2) {
+        assert!(w[1] > w[0], "rising: {placed:?}");
+        assert!(w[1] - w[0] <= 2.0 / 40.0 + 1e-12, "a gap of {} in {placed:?}", w[1] - w[0]);
+    }
+    let near = placed.iter().filter(|f| (**f - 0.05).abs() < 0.05).count();
+    assert!(near >= 10, "{near} stations within 0.05 of the turn, 4 when even: {placed:?}");
+}
+
+#[test]
+fn breaks_become_stations_with_room_either_side() {
+    let flat = even(41);
+    assert_eq!(with_breaks(&flat, &[]), (flat.clone(), vec![]));
+    let (params, breaks) = with_breaks(&flat, &[0.3, 0.3 + 1e-4, 0.511, 0.001]);
+    assert_eq!(breaks.iter().map(|b| params[*b]).collect::<Vec<_>>(), vec![0.3, 0.511]);
+    assert_eq!((params.first().copied(), params.last().copied()), (Some(0.0), Some(1.0)));
+    assert!(params.windows(2).all(|w| w[1] > w[0]), "rising: {params:?}");
+    let ends: Vec<usize> = std::iter::once(0).chain(breaks.iter().copied()).chain(std::iter::once(params.len() - 1)).collect();
+    assert!(ends.windows(2).all(|w| w[1] >= w[0] + 3), "four stations a stretch: {ends:?}");
+    // 0.511 is 0.011 past the station at 0.5, under half the 0.025 to the one before: it goes.
+    assert!(!params.contains(&0.5) && params.contains(&0.475) && params.contains(&0.525), "{params:?}");
+}
+
+#[test]
+fn a_cubic_free_to_change_its_bend_at_joints_follows_a_path_through_them() {
+    // 10 mm straight, a quarter circle of radius 1, 10 mm straight: the bend jumps at both joints.
+    let quarter = std::f64::consts::FRAC_PI_2;
+    let total = 20.0 + quarter;
+    let at = |f: f64| -> [f64; 3] {
+        let s = f * total;
+        if s <= 10.0 {
+            [s, 0.0, 0.0]
+        } else if s <= 10.0 + quarter {
+            [10.0 + (s - 10.0).det_sin(), 1.0 - (s - 10.0).det_cos(), 0.0]
+        } else {
+            [11.0, 1.0 + s - 10.0 - quarter, 0.0]
+        }
+    };
+    let gap = |p: [f64; 3], q: [f64; 3]| Vec3::new(p[0] - q[0], p[1] - q[1], p[2] - q[2]).len();
+    let miss = |c: &CurveN<3>| (0..=4000).map(|i| f64::from(i) / 4000.0).map(|f| gap(c.eval(f).unwrap().0, at(f))).fold(0.0, f64::max);
+    let flat = even(21);
+    let smooth = CurveN::<3>::interpolate(&flat, &flat.iter().map(|f| at(*f)).collect::<Vec<_>>(), 3).unwrap();
+    let (params, breaks) = with_breaks(&flat, &[10.0 / total, (10.0 + quarter) / total]);
+    assert_eq!(breaks.len(), 2);
+    let broken = piecewise_cubic(&params, &params.iter().map(|f| at(*f)).collect::<Vec<_>>(), &breaks).unwrap();
+    let (smooth_miss, broken_miss) = (miss(&smooth), miss(&broken));
+    assert!(broken_miss < smooth_miss / 10.0, "{broken_miss} on {} stations, {smooth_miss} on 21 without breaks", params.len());
+    for &b in &breaks {
+        let (l, r) = (broken.eval(params[b] - 1e-9).unwrap().1, broken.eval(params[b] + 1e-9).unwrap().1);
+        assert!(gap(l, r) < 1e-6 * total, "one slope at the joint: {l:?} against {r:?}");
+    }
+}
+
+#[test]
+fn a_blend_between_rounded_corners_places_its_stations_at_the_corners() {
+    // Two boxes, each with its top end edge rounded (radius 1), facing across a 10 mm gap. Each
+    // chain runs 39 mm along the top, a quarter circle 1.6 mm long, then 9 mm down the end. With
+    // a station on each joint the blend fits its chains on 43 control points along.
+    let low = crate::fillet(&box_solid(Vec3::ZERO, Vec3::new(40.0, 10.0, 10.0)).unwrap(), &[Vec3::new(40.0, 5.0, 10.0)], 1.0).unwrap();
+    let high =
+        crate::fillet(&box_solid(Vec3::new(0.0, 20.0, 5.0), Vec3::new(40.0, 30.0, 15.0)).unwrap(), &[Vec3::new(40.0, 25.0, 15.0)], 1.0).unwrap();
+    let corner = 1.0 - std::f64::consts::FRAC_1_SQRT_2;
+    let picks_low = [Vec3::new(20.0, 10.0, 10.0), Vec3::new(40.0 - corner, 10.0, 10.0 - corner), Vec3::new(40.0, 10.0, 5.0)];
+    let picks_high = [Vec3::new(20.0, 20.0, 15.0), Vec3::new(40.0 - corner, 20.0, 15.0 - corner), Vec3::new(40.0, 20.0, 10.0)];
+    let (made, gap) = blend_between(&low, &picks_low, &high, &picks_high, [Continuity::G1; 2], [0.0, 0.0], None, None, 9, false).unwrap();
+    assert!(gap <= BLEND_FIT, "the boundary lies on the chains: {gap}");
+    let r = made.record();
+    let Some(solidcore_record::brep::Surface::Spline { points, .. }) = r.faces.first().map(|f| &f.surface) else {
+        panic!("the blend is no B-spline")
+    };
+    assert!(points.len() <= 46, "{} control points along it", points.len());
 }
 
 #[test]
@@ -578,7 +665,7 @@ fn square_pairs_meet_straight_across_and_pin_the_ends() {
     let a = path(2049, |f| Vec3::new(100.0 * f, 0.0, 0.0));
     let b = path(2049, |f| Vec3::new(-5.0 + 103.0 * f, 3.0, 0.0));
     for (a, b) in [(&a, &b), (&b, &a)] {
-        let pairs = square_pairs(a, b, 41).unwrap().0;
+        let pairs = square_pairing(a, b).unwrap().pairs(&even(41)).unwrap().0;
         assert_eq!((pairs[0], pairs[40]), ([0.0, 0.0], [1.0, 1.0]), "the ends pair");
         assert!(pairs.windows(2).all(|w| w[1][0] > w[0][0] && w[1][1] > w[0][1]), "both chains' fractions rise strictly: {pairs:?}");
         let total = 0.5 * (100.0 + 103.0);
@@ -614,10 +701,10 @@ fn square_pairs_turn_as_a_fan_through_a_step_on_one_side() {
     // several stations, starting before the climb and ending after it; the chords lean only once
     // the second chain has climbed, under 1.5 degrees more from one station to the next.
     let (a, b) = line_and_step();
-    let even: Vec<[f64; 2]> = (0..161).map(|i| [i as f64 / 160.0; 2]).collect();
+    let equal: Vec<[f64; 2]> = even(161).iter().map(|f| [*f; 2]).collect();
     let worst = |pairs: &[[f64; 2]]| leans(&a, &b, pairs).iter().map(|(_, l)| *l).fold(0.0f64, f64::max);
-    assert!(worst(&even) > 2.0, "equal fractions lean after the step: {}°", worst(&even));
-    let (pairs, spine) = square_pairs(&a, &b, 161).unwrap();
+    assert!(worst(&equal) > 2.0, "equal fractions lean after the step: {}°", worst(&equal));
+    let (pairs, spine) = square_pairing(&a, &b).unwrap().pairs(&even(161)).unwrap();
     let chords = chords(&a, &b, &pairs);
     for ((x, c), s) in chords.iter().zip(&spine) {
         assert!(c.dot(*s).abs() < 0.02, "at x = {x} the chord runs square to its spine: {}", c.dot(*s));
@@ -634,6 +721,22 @@ fn square_pairs_turn_as_a_fan_through_a_step_on_one_side() {
     for (w, s) in chords.windows(2).zip(spine.windows(2)) {
         assert!((lean(w[0].1) - lean(w[1].1)).abs() < 1.5, "neighbouring chords at x = {} lean {}° and {}°", w[0].0, lean(w[0].1), lean(w[1].1));
         assert!(turn(s[0], s[1]) < 0.25 * most, "neighbouring spines at x = {} turn {}° of {most}°", w[0].0, turn(s[0], s[1]));
+    }
+}
+
+#[test]
+fn the_pairing_finds_where_each_chain_reaches_a_point() {
+    // Where either chain of the step pairs reaches a fraction of its length, the measure is where
+    // that pair stands: a joint on either chain maps to the station that lands on it.
+    let (a, b) = line_and_step();
+    let pairing = square_pairing(&a, &b).unwrap();
+    let at = even(41);
+    let (pairs, _) = pairing.pairs(&at).unwrap();
+    for (f, [fa, fb]) in at.iter().zip(&pairs) {
+        for (side, g) in [(0, fa), (1, fb)] {
+            let back = pairing.measure_at(side, *g).unwrap();
+            assert!((back - f).abs() < 1e-9, "chain {side} at {g} maps back to {back}, not {f}");
+        }
     }
 }
 
@@ -700,7 +803,7 @@ fn square_pairs_keep_both_chains_moving_through_a_fold() {
         let u = (x - 40.0).clamp(0.0, 1.0);
         Vec3::new(x, 3.0, 2.0 * u * u * (3.0 - 2.0 * u))
     });
-    let pairs = square_pairs(&a, &b, 161).unwrap().0;
+    let pairs = square_pairing(&a, &b).unwrap().pairs(&even(161)).unwrap().0;
     let length = |p: &[Vec3]| p.windows(2).map(|w| w[0].dist(w[1])).sum::<f64>();
     let (la, lb) = (length(&a), length(&b));
     for w in pairs.windows(2) {
