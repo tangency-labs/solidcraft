@@ -199,6 +199,9 @@ pub enum Asm {
         clearance: String,
         /// Compute's check under way (its reply lands here).
         check: Option<Check>,
+        /// The listed pair chosen to mark intended or unmark (#32248), and why, as typed.
+        pick: usize,
+        reason: String,
     },
     /// Socket Reach (#21884): a socket's space about a picked circular edge, and the parts in it.
     SocketReach {
@@ -553,7 +556,15 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         "joint.cam" => crate::dialogs_coupling::cam::start(app),
         "assembly.constraint.create" => crate::dialogs_constrain::start(app)?,
         "inspect.interference" => (
-            Asm::Interference { result: None, overlaps: Vec::new(), of: Vec::new(), clearance: "0".into(), check: None },
+            Asm::Interference {
+                result: None,
+                overlaps: Vec::new(),
+                of: Vec::new(),
+                clearance: "0".into(),
+                check: None,
+                pick: 0,
+                reason: String::new(),
+            },
             vec![SelInput::new("Bodies (all if none)", BODIES, true)],
         ),
         "inspect.socket_reach" => (
@@ -2441,7 +2452,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
         Asm::Coupling(f) => enter |= crate::dialogs_coupling::rows(app, host, f, inputs),
         Asm::Cam(f) => enter |= crate::dialogs_coupling::cam::rows(app, host, f, inputs),
         Asm::Constrain(f) => enter |= crate::dialogs_constrain::rows(app, host, f, inputs, active),
-        Asm::Interference { result, overlaps, of, clearance, check } => {
+        Asm::Interference { result, overlaps, of, clearance, check, pick, reason } => {
             let picked: Vec<Sel> = inputs.first().map(|i| i.items.clone()).unwrap_or_default();
             if let Some(c) = check.take() {
                 match c.reply.lock().map(|mut r| r.take()).map_err(|_| ()) {
@@ -2492,6 +2503,12 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                         app.clipboard_text = Some(text);
                         app.set_status(tr!("dialog.interference_csv_copied"), false);
                     }
+                }
+                // Mark a listed pair intended, or unmark one (#32248); the check runs again.
+                if intended_controls(app, host, r, pick, reason) {
+                    (*result, *overlaps) = (None, Vec::new());
+                    *check = Some(interference(app, &picked, clearance));
+                    host.request_frame_after(std::time::Duration::ZERO);
                 }
             }
         }
@@ -2903,7 +2920,9 @@ fn interference_csv(r: &Value) -> Option<String> {
     let number = |v: &Value| v.as_f64().map(|n| n.to_string()).unwrap_or_default();
     let mut out = String::from("result,body_a,body_b,volume_mm3,distance_mm,x_mm,y_mm,z_mm,reason\n");
     let mut rows = 0;
-    for (key, result, at) in [("overlaps", "interferes", "center"), ("near", "too close", "from"), ("unchecked", "not checked", "")] {
+    for (key, result, at) in
+        [("overlaps", "interferes", "center"), ("near", "too close", "from"), ("intended", "intended", ""), ("unchecked", "not checked", "")]
+    {
         for hit in r[key].as_array().into_iter().flatten() {
             let text = |k: &str| hit[k].as_str().unwrap_or_default().to_string();
             let fields = [
@@ -2925,6 +2944,98 @@ fn interference_csv(r: &Value) -> Option<String> {
     (rows > 0).then_some(out)
 }
 
+/// The most pairs the Pair choice offers: a check of many close bodies can list a great many,
+/// and the choice is read every frame.
+const MAX_PAIR_CHOICES: usize = 200;
+
+/// What a listed pair is to the Pair choice.
+enum Listed {
+    /// A clash or a near miss: it can be marked intended.
+    Clash,
+    /// Intended, with why, and the saved contact's sides to unmark it by (`None`: declared for
+    /// this session only, which is not saved and has nothing to unmark).
+    Intended { reason: String, saved: Option<(Value, Value)> },
+}
+
+/// The pairs an `inspect.clearance` reply lists that can be marked intended (`overlaps` and
+/// `near`) or unmarked (`intended`), each once, in the reply's order, at most
+/// [`MAX_PAIR_CHOICES`] of them.
+fn listed_pairs(r: &Value) -> Vec<(String, String, Listed)> {
+    let text = |v: &Value, k: &str| v[k].as_str().unwrap_or_default().to_string();
+    // A saved side as `assembly.intended_contact.remove` takes it: the body's name or the occurrence's id.
+    let side = |v: &Value| v.get("body").cloned().or_else(|| v.get("occurrence").cloned());
+    let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    let mut pairs = Vec::new();
+    for key in ["overlaps", "near", "intended"] {
+        for hit in r[key].as_array().into_iter().flatten() {
+            if pairs.len() >= MAX_PAIR_CHOICES {
+                return pairs;
+            }
+            let (a, b) = (text(hit, "a"), text(hit, "b"));
+            if !seen.insert((a.clone(), b.clone())) {
+                continue;
+            }
+            let listed = if key == "intended" {
+                let saved = hit.get("saved").and_then(|s| Some((side(&s["a"])?, side(&s["b"])?)));
+                Listed::Intended { reason: text(hit, "reason"), saved }
+            } else {
+                Listed::Clash
+            };
+            pairs.push((a, b, listed));
+        }
+    }
+    pairs
+}
+
+/// The controls that mark a listed pair intended, with why, or unmark a saved one, through
+/// `assembly.intended_contact.add` and `.remove` (one undo step each). True when one ran.
+fn intended_controls(app: &mut SolveApp, host: &mut impl ToolBody, r: &Value, pick: &mut usize, reason: &mut String) -> bool {
+    let pairs = listed_pairs(r);
+    let Some(last) = pairs.len().checked_sub(1) else { return false };
+    let labels: Vec<String> = pairs.iter().map(|(a, b, _)| format!("{a} · {b}")).collect();
+    let options: Vec<&str> = labels.iter().map(String::as_str).collect();
+    *pick = (*pick).min(last);
+    let label = tr!("dialog.intended_pair");
+    host.show([Field::choice("intended_pair", label, pick, &options)]);
+    let Some((a, b, listed)) = pairs.get(*pick) else { return false };
+    let mut clicked = false;
+    let (command, params) = match listed {
+        Listed::Intended { reason: why, saved } => {
+            host.show([Field::value("intended_saved_reason", tr!("dialog.intended_reason"), why)]);
+            let Some((sa, sb)) = saved else {
+                // Declared for this session by `inspect.interference`: nothing saved to unmark.
+                host.show([Field::hint("intended_session", tr!("dialog.intended_session"))]);
+                return false;
+            };
+            host.show([Field::action("intended_unmark", tr!("dialog.intended_unmark"), true, &mut clicked)]);
+            ("assembly.intended_contact.remove", json!({ "a": sa, "b": sb }))
+        }
+        Listed::Clash => {
+            let (field, hint) = (tr!("dialog.intended_reason"), tr!("dialog.intended_reason_hint"));
+            host.show([Field::text("intended_reason", field, reason, hint)]);
+            let ready = !reason.trim().is_empty();
+            host.show([Field::action("intended_mark", tr!("dialog.intended_mark"), ready, &mut clicked)]);
+            ("assembly.intended_contact.add", json!({ "a": a, "b": b, "reason": reason.trim() }))
+        }
+    };
+    if !clicked {
+        return false;
+    }
+    match app.run(command, params) {
+        Ok(_) => {
+            if matches!(listed, Listed::Clash) {
+                app.set_status(tr!("dialog.intended_marked", pair = &format!("{a} · {b}")), false);
+                reason.clear();
+            }
+            true
+        }
+        Err(e) => {
+            app.set_status(e.to_string(), true);
+            false
+        }
+    }
+}
+
 fn interference_rows(app: &SolveApp, host: &mut impl ToolBody, r: &Value) {
     use solidcraft_ui_intent::form::{ResultGroup, ResultRow, ResultSeverity};
     if let Some(e) = r.get("error").and_then(Value::as_str) {
@@ -2933,11 +3044,12 @@ fn interference_rows(app: &SolveApp, host: &mut impl ToolBody, r: &Value) {
     }
     host.show([Field::value("checked", "Checked", &tr!("dialog.bodies_count", count = &r["bodies"].as_u64().unwrap_or(0).to_string()))]);
     let list = |key: &str| r[key].as_array().map_or(&[][..], Vec::as_slice);
-    let (hits, unchecked, near) = (list("overlaps"), list("unchecked"), list("near"));
+    let (hits, unchecked, near, intended) = (list("overlaps"), list("unchecked"), list("near"), list("intended"));
     if hits.is_empty() && unchecked.is_empty() {
         host.show([Field::hint("no_interference", solidcraft_ui_text::tr_label("no interference"))]);
     }
-    if hits.is_empty() && unchecked.is_empty() && near.is_empty() && r["nearest"].as_object().is_none_or(|map| map.is_empty()) {
+    if hits.is_empty() && unchecked.is_empty() && near.is_empty() && intended.is_empty() && r["nearest"].as_object().is_none_or(|map| map.is_empty())
+    {
         return;
     }
     let mut groups = Vec::new();
@@ -2981,6 +3093,26 @@ fn interference_rows(app: &SolveApp, host: &mut impl ToolBody, r: &Value) {
             })
             .collect();
         groups.push(ResultGroup { key: key.to_owned(), label: heading, severity, rows });
+    }
+    // Declared intended: listed with why, apart from the clashes (#32248).
+    if !intended.is_empty() {
+        let rows = intended
+            .iter()
+            .map(|h| {
+                let reason = h["reason"].as_str().unwrap_or_default().to_owned();
+                ResultRow {
+                    label: format!("{} · {}", h["a"].as_str().unwrap_or(""), h["b"].as_str().unwrap_or("")),
+                    value: reason.clone(),
+                    help: reason,
+                }
+            })
+            .collect();
+        groups.push(ResultGroup {
+            key: "intended".to_owned(),
+            label: tr!("dialog.intended_heading").to_owned(),
+            severity: ResultSeverity::Normal,
+            rows,
+        });
     }
     host.show([Field::control(
         "interference_results",
@@ -3370,7 +3502,7 @@ fn alignment_pick(s: &Session, sel: &Sel, center: bool) -> Result<Value, String>
                     .ok_or_else(|| "alignment face has no exact persistent name".into())
             };
             let mut value = if matches!(sel, Sel::Edge { .. }) {
-                let record = b.body.record();
+                let record = b.body.try_record().map_err(|e| e.to_string())?;
                 let edge = record.edges.get(*index).ok_or("alignment edge no longer exists")?;
                 let faces: std::collections::BTreeSet<usize> = edge.uses.iter().map(|u| u.face as usize).collect();
                 let edge_name = || -> Result<String, String> {
@@ -5072,7 +5204,7 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
         let status_tip = joint_status_tip(app, id, &name, &tip, "");
         let r = node_row(
             rows,
-            Spec { key: &joint_key, ..Default::default() },
+            Spec { key: &joint_key, item: true, class: crate::browser::class::JOINT, ..Default::default() },
             Row {
                 depth: depth + 1,
                 eye: Some(visible),
@@ -5101,7 +5233,11 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
             let _ = app.run("browser.visibility", json!({ "joints": [id], "visible": !visible }));
         // The slower second click on the only selected joint renames it and keeps it selected.
         } else if r.clicked && !(r.slow_rename && app.tree.picked_joints == [id]) {
-            pick_joint(app, id, rows.ui().input(|i| i.modifiers.command || i.modifiers.ctrl));
+            if r.keyed {
+                pick_joint_by_key(app, id);
+            } else {
+                pick_joint(app, id, rows.ui().input(|i| i.modifiers.command || i.modifiers.ctrl));
+            }
         }
         if r.slow_rename {
             crate::browser::start_inline_rename(app, crate::context_menu::RenameWhat::Joint(id), r.name_at());
@@ -5127,14 +5263,15 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
         let link_key = format!("link:{index}");
         let r = node_row(
             rows,
-            Spec { key: &link_key, ..Default::default() },
+            Spec { key: &link_key, item: true, class: crate::browser::class::LINK, ..Default::default() },
             Row { depth: depth + 1, icon, label: &label, name: true, selected, dim: !folder_shown, ..Default::default() },
         );
         if let (Some(resp), Some(tip)) = (&r.resp, &tip) {
             resp.clone().backing_on_hover_text(tip.as_str());
         }
         if r.clicked {
-            pick_link(app, index, rows.ui().input(|i| i.modifiers.command || i.modifiers.ctrl));
+            // A key picks the link alone, Cmd/Ctrl held or not.
+            pick_link(app, index, !r.keyed && rows.ui().input(|i| i.modifiers.command || i.modifiers.ctrl));
         }
         if r.double {
             dialog = edit_link(app, index);
@@ -5267,6 +5404,15 @@ pub fn pick_joint(app: &mut SolveApp, id: u64, add: bool) {
     }
 }
 
+/// An arrow key moving onto a joint's Browser row: the joint becomes the pick, alone (a motion link
+/// picked before is let go too). Unlike a plain click, it never unpicks the joint already picked
+/// alone.
+pub fn pick_joint_by_key(app: &mut SolveApp, id: u64) {
+    app.tree.picked_joints.clear();
+    app.tree.picked_links.clear();
+    pick_joint(app, id, false);
+}
+
 /// A placement's Joints folders (#9130), above its Origin: the joints that attach this placement
 /// (it is one of the two they join), each beside the placement it joins this one to, in a folder
 /// per assembly they belong to, named after it: "Joints in <the open design>" for the design's
@@ -5377,7 +5523,7 @@ fn joint_group(
         let status_tip = joint_status_tip(app, id, &j.name, &tip, "");
         let r = node_row(
             rows,
-            Spec { key: &joint_key, ..Default::default() },
+            Spec { key: &joint_key, item: true, class: crate::browser::class::JOINT, ..Default::default() },
             Row {
                 depth: depth + 1,
                 eye: Some(visible),
@@ -5405,7 +5551,11 @@ fn joint_group(
             let _ = app.run("browser.visibility", json!({ "joints": [id], "visible": !visible }));
         // The slower second click on the only selected joint renames it and keeps it selected.
         } else if r.clicked && !(r.slow_rename && app.tree.picked_joints == [id]) {
-            pick_joint(app, id, rows.ui().input(|i| i.modifiers.command || i.modifiers.ctrl));
+            if r.keyed {
+                pick_joint_by_key(app, id);
+            } else {
+                pick_joint(app, id, rows.ui().input(|i| i.modifiers.command || i.modifiers.ctrl));
+            }
         }
         if r.slow_rename {
             crate::browser::start_inline_rename(app, crate::context_menu::RenameWhat::Joint(id), r.name_at());
