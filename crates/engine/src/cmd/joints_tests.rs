@@ -2781,6 +2781,32 @@ fn a_loop_through_a_ball_joint_at_rest_drives() {
     }
 }
 
+/// `joint.list` and `joint.inspect` give what they report for reading as the joints' values are
+/// given (#10747): a tilt of 30 degrees, and a link's offset of 30 degrees, read 30 and not
+/// 29.999999999999996.
+#[test]
+fn a_tilt_and_a_links_offset_are_read_back_as_they_were_typed() {
+    let mut s = Session::default();
+    part(&mut s, "Ground", [-1.0, -1.0, 0.0]);
+    let g = occ(&s, "Ground");
+    run(&mut s, "occurrence.ground", json!({"occurrence": g, "grounded": true}));
+    for (name, x) in [("Dial", 10.0), ("Rocker", 20.0), ("Lean", 30.0)] {
+        part(&mut s, name, [x - 1.0, -1.0, 0.0]);
+    }
+    pin(&mut s, "revolute", "Dial", "Ground", "Dial", Vec3::new(10.0, 0.0, 0.0), Vec3::Z);
+    pin(&mut s, "revolute", "Rocker", "Ground", "Rocker", Vec3::new(20.0, 0.0, 0.0), Vec3::Z);
+    run(&mut s, "joint.motion_link", json!({"a": "Dial", "b": "Rocker", "ratio": 0.3, "offset": 30}));
+    let at = |o: &str| json!({"occurrence": o, "point": [30, 0, 0], "z": [0, 0, 1], "x": [1, 0, 0]});
+    run(&mut s, "joint.create", json!({"type": "angle", "name": "Tilt", "a": at("Ground"), "b": at("Lean"), "angle": 30, "flip": true}));
+    let list = run(&mut s, "joint.list", json!({}));
+    assert_eq!(list["links"][0]["offset"], json!(30.0), "{list}");
+    assert_eq!(list["links"][0]["ratio"], json!(0.3), "{list}");
+    let r = run(&mut s, "joint.inspect", json!({"joint": "Tilt"}));
+    assert_eq!(r["joints"][0]["angle"], json!(30.0), "{r}");
+    let r = run(&mut s, "joint.inspect", json!({"joint": "Rocker"}));
+    assert_eq!(r["joints"][0]["links"][0]["offset"], json!(30.0), "{r}");
+}
+
 /// A link that turns the rocker 100 times as far as its dial: a small turn of the dial is a full
 /// turn of the rocker, which it can't make.
 #[test]

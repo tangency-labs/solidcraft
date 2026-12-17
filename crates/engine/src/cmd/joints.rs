@@ -4739,8 +4739,9 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
 /// units, a coupling's definition (and why it can't be worked out), a cam's lift in place of a ratio.
 fn link_info(s: &Session, st: &solidcraft_doc::ModelState, l: &MotionLink) -> LinkInfo {
     let angle = is_angle(s, l.b, l.ib);
-    let offset = if angle { l.offset.to_degrees() } else { l.offset };
-    let ratio = l.ratio / ratio_scale(s, l.a, l.ia, l.b, l.ib);
+    // Rounded for reading, as the joints' values are: a 30 degree offset reads 30.
+    let offset = expr::round_reported(if angle { l.offset.to_degrees() } else { l.offset });
+    let ratio = expr::round_reported(l.ratio / ratio_scale(s, l.a, l.ia, l.b, l.ib));
     // A cam's follower follows its table, not a ratio: its travel instead.
     let cam = l.is_cam();
     LinkInfo {
