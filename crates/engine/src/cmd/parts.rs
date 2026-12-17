@@ -118,7 +118,7 @@ const FAMILIES: &[(&str, &str, &str)] = &[
     ("set_screw_dog", "Hex socket set screw, dog point", "ISO 4028"),
     ("shoulder_screw", "Shoulder screw", "ISO 7379 (similar to)"),
     ("dowel_pin", "Parallel pin (dowel)", "ISO 8734"),
-    ("bearing", "Deep groove ball bearing (envelope)", "ISO 15 (600/6000/6200/68/69 series)"),
+    ("bearing", "Deep groove ball bearing (envelope)", "ISO 15 (600/6000/6200/68 series)"),
     ("hex_bolt_gost", "Hex head bolt", "GOST 7798-70"),
     ("socket_head_cap_screw_gost", "Socket head cap screw", "GOST 11738-84"),
     ("set_screw_gost", "Hex socket set screw, flat point", "GOST 11074-93"),
@@ -258,7 +258,8 @@ const CSK: &[(&str, f64, f64, f64, f64)] = &[
 ];
 
 /// ISO 7045 pan head screws with a type H cross recess: (size, head diameter dk, head height k,
-/// the crown's radius rf, the recess's width across m, its penetration depth). dk and k are the
+/// the crown's radius rf, the recess's width across m, its penetration depth), all from the
+/// standard's table 1 (2011 edition). dk and k are the
 /// standard's maxima (its nominal sizes), rf its approximate radius, m its reference size and the
 /// depth its type H minimum, as ISO 10642's key engagement is taken. M3.5 is the size the standard
 /// asks to avoid. The standard runs M1.6 to M10.
@@ -595,12 +596,12 @@ const BEARING_RECESS: f64 = 0.2;
 /// chamfer on each face, and how wide the land around the bore and the outside is).
 ///
 /// The 600, 6000 and 6200 series come first, as they always have (Insert Part opens on the first
-/// row). The thin-section 68 and 69 series follow: bore, outside diameter and width are ISO 15's
-/// dimension series 18 and 19 (its tables 2 and 3), the chamfer its smallest permissible r_s min,
-/// and the land 0.22 of the ring section, the share the older rows have. A shielded (`ZZ`) 68
+/// row). The thin-section 68 series follows: bore, outside diameter and width are ISO 15's
+/// dimension series 18 (its table 2, diameter series 8), the chamfer its smallest permissible
+/// r_s min, and the land 0.22 of the ring section, the share the older rows have. A shielded (`ZZ`) 68
 /// bearing below a 10 mm bore is wider than the open one, so it has its own row: its width is
-/// ISO 15's wider dimension series of the same bore and outside diameter, 38 up to 685ZZ and 28
-/// from 686ZZ, as the shielded ones are sold. Elsewhere a shielded bearing has the open one's
+/// ISO 15's wider dimension series of the same bore and outside diameter (table 2 again), 38 up
+/// to 685ZZ and 28 from 686ZZ, as the shielded ones are sold. Elsewhere a shielded bearing has the open one's
 /// envelope.
 const BEARINGS: &[(&str, f64, f64, f64, f64, f64, f64)] = &[
     ("625", 5.0, 16.0, 5.0, 0.3, 0.3, 1.39),
@@ -644,26 +645,6 @@ const BEARINGS: &[(&str, f64, f64, f64, f64, f64, f64)] = &[
     ("687ZZ", 7.0, 14.0, 5.0, 0.15, 0.15, 0.77),
     ("688ZZ", 8.0, 16.0, 5.0, 0.2, 0.2, 0.88),
     ("689ZZ", 9.0, 17.0, 5.0, 0.2, 0.2, 0.88),
-    ("691", 1.0, 4.0, 1.6, 0.1, 0.1, 0.33),
-    ("692", 2.0, 6.0, 2.3, 0.15, 0.15, 0.44),
-    ("693", 3.0, 8.0, 3.0, 0.15, 0.15, 0.55),
-    ("694", 4.0, 11.0, 4.0, 0.15, 0.15, 0.77),
-    ("695", 5.0, 13.0, 4.0, 0.2, 0.2, 0.88),
-    ("696", 6.0, 15.0, 5.0, 0.2, 0.2, 0.99),
-    ("697", 7.0, 17.0, 5.0, 0.3, 0.3, 1.1),
-    ("698", 8.0, 19.0, 6.0, 0.3, 0.3, 1.21),
-    ("699", 9.0, 20.0, 6.0, 0.3, 0.3, 1.21),
-    ("6900", 10.0, 22.0, 6.0, 0.3, 0.3, 1.32),
-    ("6901", 12.0, 24.0, 6.0, 0.3, 0.3, 1.32),
-    ("6902", 15.0, 28.0, 7.0, 0.3, 0.3, 1.43),
-    ("6903", 17.0, 30.0, 7.0, 0.3, 0.3, 1.43),
-    ("6904", 20.0, 37.0, 9.0, 0.3, 0.3, 1.87),
-    ("6905", 25.0, 42.0, 9.0, 0.3, 0.3, 1.87),
-    ("6906", 30.0, 47.0, 9.0, 0.3, 0.3, 1.87),
-    ("6907", 35.0, 55.0, 10.0, 0.6, 0.6, 2.2),
-    ("6908", 40.0, 62.0, 12.0, 0.6, 0.6, 2.42),
-    ("6909", 45.0, 68.0, 12.0, 0.6, 0.6, 2.53),
-    ("6910", 50.0, 72.0, 12.0, 0.6, 0.6, 2.42),
 ];
 
 /// GOST 7798-70 hex head bolts and GOST 5915-70 hex nuts, both product grade B, with the coarse
@@ -4769,7 +4750,7 @@ mod tests {
         assert!((hi.x - 11.0).abs() < 1e-6 && (lo.z).abs() < 1e-6 && (hi.z - 7.0).abs() < 1e-6, "{lo:?} {hi:?}");
     }
 
-    /// ISO 7045 pan head screws and the thin-section 68 and 69 series bearings. The volumes are
+    /// ISO 7045 pan head screws and the thin-section 68 series bearings. The volumes are
     /// worked out from the standards' dimensions, not from this code: a pan head is its shank with
     /// the tip chamfer, the flank up to where the crown of radius rf meets it and the crown's
     /// spherical cap up to k, less the plus-shaped recess (m across, arms m / 3 wide, the type H
