@@ -470,6 +470,36 @@ mod tests {
         assert!(starts_at(&h, Vec2::new(124.0, 146.0)), "snaps off: {:?}", h.app.drawing_workspace.section);
     }
 
+    /// A full section view's menu lines its cutting line up (#33230): Make Horizontal turns a slanted
+    /// line level on the sheet about its middle, in one undo step; Make Vertical and Through View
+    /// Center are there too. A base view's menu has none of them.
+    #[test]
+    fn a_section_views_menu_lines_its_cutting_line_up() {
+        let (mut h, _, front, _) = front_view();
+        let line = json!({"kind": "full", "points": [[-10.0, 0.0], [110.0, 20.0]], "arrows": "right"});
+        let made = h.app.run("drawing.view.section", json!({"parent": ids::encode(front), "line": line, "place": {"at": [150.0, 60.0]}})).unwrap();
+        let cut = ids::decode(made["view"].as_str().unwrap()).unwrap();
+        let drawing = h.app.session.drawing("drawing.inspect").unwrap().id;
+        let rows = |h: &mut Harness, object: u64| {
+            h.app.session.selection = vec![solidcraft_engine::Sel::Drawing { drawing, object }];
+            crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport)
+        };
+        let lines_up = ["Make Horizontal", "Make Vertical", "Through View Center"];
+        let menu = rows(&mut h, cut);
+        let row = lines_up.map(|label| menu.iter().find(|row| row.label == label).cloned());
+        assert!(row.iter().all(|row| row.as_ref().is_some_and(|row| row.enabled)), "{:?}", menu.iter().map(|row| &row.label).collect::<Vec<_>>());
+        let level = row[0].clone().unwrap();
+        let steps = h.app.session.undo.len();
+        h.app.run(&level.id, level.params.clone().unwrap()).unwrap();
+        let points = match &h.app.session.drawing("drawing.inspect").unwrap().view(cut).unwrap().kind {
+            ViewKind::Section { line, .. } => line.points().to_vec(),
+            _ => Vec::new(),
+        };
+        assert!(points.len() == 2 && (points[0].y - points[1].y).abs() < 1e-9 && (points[0].y - 10.0).abs() < 1e-9, "{points:?}");
+        assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step");
+        assert!(rows(&mut h, front).iter().all(|row| !lines_up.contains(&row.label.as_str())), "a base view has none");
+    }
+
     /// The arrows look away from the clicked side in third angle and towards it in first, whichever
     /// way the line was drawn; Shift keeps the line along the nearer paper axis.
     #[test]
