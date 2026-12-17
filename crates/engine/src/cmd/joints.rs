@@ -3176,10 +3176,14 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Array(a)) if a.len() <= MAX_REACH_JOINTS => a.iter().map(|v| start_values(s, v, cmd)).collect::<Result<Vec<_>>>()?,
         Some(_) => return Err(bad(cmd, format!("`from` must be a list of {{joint, values}}, at most {MAX_REACH_JOINTS}"))),
     };
-    // A drag's frame: the most positions the step's contact drives check, all together.
+    // A drag's frame: the most positions the step's contact drives check, all together. One past
+    // what a `usize` holds (on wasm32) is as good as no limit, not cut short.
     let frame = FrameChecks::new(match p.get("frame_checks").filter(|v| !v.is_null()) {
         None => None,
-        Some(v) => Some(v.as_u64().filter(|n| *n >= 1).ok_or_else(|| bad(cmd, "`frame_checks` must be a whole number, at least 1"))? as usize),
+        Some(v) => {
+            let n = v.as_u64().filter(|n| *n >= 1).ok_or_else(|| bad(cmd, "`frame_checks` must be a whole number, at least 1"))?;
+            Some(usize::try_from(n).unwrap_or(usize::MAX))
+        }
     });
     let before_vals: Vec<(u64, Vec<f64>, Vec<Option<String>>)> = s
         .doc
