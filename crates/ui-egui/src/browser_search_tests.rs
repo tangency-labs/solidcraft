@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::browser_find::{Kind, Pattern, find};
 use solidcraft_engine::doc::FeatureKind;
+use solidcraft_engine::doc::ids::ObjectId;
 
 use crate::scenario::{Harness, handle_at};
 
@@ -271,14 +272,17 @@ fn select_all_selects_what_was_found() {
 fn construction_axes_and_points_are_found_and_selected() {
     let mut h = Harness::new();
     h.app.home.open = false;
-    h.app.run("construct.axis.two_planes", json!({"a": "XZ", "b": "YZ", "name": "Spine"})).unwrap();
-    h.app.run("construct.point.three_planes", json!({"a": "XY", "b": "XZ", "c": "YZ", "name": "Pin"})).unwrap();
+    let spine = h.app.run("construct.axis.two_planes", json!({"a": "XZ", "b": "YZ", "name": "Spine"})).unwrap()["feature"].as_u64();
+    let pin = h.app.run("construct.point.three_planes", json!({"a": "XY", "b": "XZ", "c": "YZ", "name": "Pin"})).unwrap()["feature"].as_u64();
     h.frames(3);
     open(&mut h);
     pick_kind(&mut h, "construction");
     assert_eq!((total(&h), count("Spine"), count("Pin")), (2, 1, 1));
     click(&mut h, "browser:search:select-all");
-    assert_eq!(h.app.session.selection, [Sel::Axis { name: "Spine".into() }, Sel::ConstructionPoint { name: "Pin".into() }]);
+    assert_eq!(
+        h.app.session.selection,
+        [Sel::Axis { name: "Spine".into(), feature: spine }, Sel::ConstructionPoint { name: "Pin".into(), feature: pin }]
+    );
 }
 
 #[test]
@@ -455,7 +459,8 @@ fn hide_others_is_one_undo_step() {
 #[test]
 fn f2_renames_a_group_during_a_search() {
     let mut h = assembly();
-    let group = h.app.run("browser.group", json!({"component": 0, "folder": "sketches", "items": []})).unwrap()["group"].as_u64().unwrap();
+    let group =
+        ObjectId::from_json(&h.app.run("browser.group", json!({"component": 0, "folder": "sketches", "items": []})).unwrap()["group"]).unwrap();
     let sketch = h.app.session.doc.features.iter().find(|f| f.name == "Bolt holes").map(|f| f.id).unwrap();
     h.app.run("browser.move", json!({"component": 0, "folder": "sketches", "group": group, "items": [sketch.to_string()]})).unwrap();
     h.app.run("browser.rename_group", json!({"group": group, "name": "Holes"})).unwrap();
@@ -955,7 +960,8 @@ fn groups_do_not_drag_during_a_search() {
     ]});
     h.app.session.run_script(&script).unwrap();
     let mut group = |sketch: &str, name: &str| {
-        let id = h.app.run("browser.group", json!({"component": 0, "folder": "sketches", "items": []})).unwrap()["group"].as_u64().unwrap();
+        let id =
+            ObjectId::from_json(&h.app.run("browser.group", json!({"component": 0, "folder": "sketches", "items": []})).unwrap()["group"]).unwrap();
         let sketch = h.app.session.doc.features.iter().find(|f| f.name == sketch).map(|f| f.id).unwrap();
         h.app.run("browser.move", json!({"component": 0, "folder": "sketches", "group": id, "items": [sketch.to_string()]})).unwrap();
         h.app.run("browser.rename_group", json!({"group": id, "name": name})).unwrap();
@@ -1150,10 +1156,11 @@ fn canvases_appear_in_the_kind_list_filter_the_tree_and_select_all() {
     png.extend(200u32.to_be_bytes());
     png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
     let data = crate::scenario::image_file(&png);
-    let front =
-        h.app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 80, "name": "Front blueprint"})).unwrap()["canvas"].as_u64().unwrap();
-    let logo =
-        h.app.run("canvas.insert", json!({"path": data, "plane": "XZ", "width": 40, "name": "Logo decal"})).unwrap()["canvas"].as_u64().unwrap();
+    let insert = |h: &mut crate::scenario::Harness, p: serde_json::Value| {
+        solidcraft_engine::doc::ids::ObjectId::from_json(&h.app.run("canvas.insert", p).unwrap()["canvas"]).unwrap()
+    };
+    let front = insert(&mut h, json!({"path": data, "plane": "XY", "width": 80, "name": "Front blueprint"}));
+    let logo = insert(&mut h, json!({"path": data, "plane": "XZ", "width": 40, "name": "Logo decal"}));
     h.frames(3);
 
     open(&mut h);

@@ -464,8 +464,9 @@ pub fn sweep_along_segments(
 ///
 /// # Errors
 ///
-/// `InvalidInput` for segments not proved to make one closed path; those of the sweeps,
-/// the face copies and the stitch.
+/// `InvalidInput` for segments not proved to make one closed path, or round which the
+/// carried frame does not come back to its start ([`frame_comes_back`]); those of the
+/// sweeps, the face copies and the stitch.
 pub fn sweep_round_closed_segments(
     k: &mut Kernel,
     profile: &[Curve],
@@ -479,6 +480,12 @@ pub fn sweep_round_closed_segments(
             "segments not proved to make one closed path",
         ));
     }
+    if !frame_comes_back(segments, tol) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "the frame carried round the closed path does not come back to its start",
+        ));
+    }
     walls_along(
         k,
         profile,
@@ -489,6 +496,26 @@ pub fn sweep_round_closed_segments(
             Ends::ClosedSheet
         },
     )
+}
+
+/// How far each axis of the frame carried round a closed path may end from where it
+/// started: the closure the procedural sweep asks of a closed path's transported tangent
+/// and normal (`docs/procedural-sweep.md` §3.1).
+const FRAME_BACK: f64 = 1e-8;
+
+/// Whether the frame carried round the closed `segments` (moved along each line, turned
+/// about each arc's axis) comes back to where it starts: its origin within `tol.gap` and
+/// each axis within [`FRAME_BACK`]. Round a flat loop it does, its turns adding up to a
+/// whole turn about one axis; round a loop that is not flat it can come back turned about
+/// the path, and then the last walls would end on a section turned from the one the first
+/// start from, which no stitch closes (an open profile's sheet would keep the slit).
+fn frame_comes_back(segments: &[Segment], tol: &PathTolerances) -> bool {
+    let start = Axis2Placement::IDENTITY;
+    let end = segments.iter().fold(start, |m, g| carry(g, &m, 1.0));
+    end.origin().distance(start.origin()) <= tol.gap
+        && (end.x_axis() - start.x_axis()).length() <= FRAME_BACK
+        && (end.y_axis() - start.y_axis()).length() <= FRAME_BACK
+        && (end.z_axis() - start.z_axis()).length() <= FRAME_BACK
 }
 
 /// What the walls' ends are.
@@ -766,6 +793,107 @@ mod tests {
             },
         ];
         assert!(refused(&mut k, &apart));
+    }
+
+    /// Legs along their directions in turn, each of its own length and joined to the next by
+    /// a quarter turn of radius `r` about their cross product (the last turning back into the
+    /// first), from the origin. Each step moves its length plus `r` along its leg and `r`
+    /// along the next, so the loop closes where it started when each axis's legs, each plus
+    /// `2 r`, add up to as much one way along it as the other.
+    fn rounded_loop(legs: &[(Vec3, f64)], r: f64) -> Vec<Segment> {
+        let mut at = Point3::ZERO;
+        let mut out = Vec::new();
+        for (i, &(d, leg)) in legs.iter().enumerate() {
+            let (next, _) = legs[(i + 1) % legs.len()];
+            let end = at + d * leg;
+            out.push(Segment::Line { start: at, end });
+            let centre = end + next * r;
+            out.push(Segment::Arc {
+                start: end,
+                centre,
+                axis: d.cross(next),
+                angle: FRAC_PI_2,
+            });
+            at = centre + d * r;
+        }
+        out
+    }
+
+    /// The rectangle `0 <= y <= w`, `-h / 2 <= z <= h / 2` in the plane x = 0: off the origin
+    /// in y, so no turn about x but a whole one takes it onto itself.
+    fn rectangle(w: f64, h: f64) -> Vec<Curve> {
+        use crate::curve::line::Line;
+        let p = [
+            Point3::new(0.0, 0.0, -0.5 * h),
+            Point3::new(0.0, w, -0.5 * h),
+            Point3::new(0.0, w, 0.5 * h),
+            Point3::new(0.0, 0.0, 0.5 * h),
+        ];
+        (0..4)
+            .map(|i| Curve::from(Line::create_line_segment(3, p[i], p[(i + 1) % 4], None).unwrap()))
+            .collect()
+    }
+
+    /// Round a loop that is not flat the frame carried along it can come back turned about
+    /// the path, though the loop closes and turns smoothly everywhere. Legs along +x 6, +y 4,
+    /// +z 4, +y 4, -z 4, -y 2, -x 6 and -y 6, rounded with radius 1, close the loop (8 each
+    /// way along x, 12 along y, 6 along z) without crossing it, and bring the frame back
+    /// with its x axis on x but its y and z axes turned half a turn. A rectangle off the
+    /// path swept round it would end on a rectangle turned from the one it starts from, so
+    /// the sweep is refused before any wall is built, as a solid and as a sheet (without
+    /// the check the stitch failed on it, status 1005: the tangency-labs/solidcraft#30761
+    /// review). A rounded square in the plane z = 0, whose turns add up to one whole turn
+    /// about z, brings the frame back and sweeps a solid.
+    #[test]
+    fn a_closed_path_whose_frame_comes_back_turned_is_refused() {
+        let mut k = Kernel::default();
+        let profile = rectangle(0.5, 0.3);
+        let twisted = rounded_loop(
+            &[
+                (Vec3::X, 6.0),
+                (Vec3::Y, 4.0),
+                (Vec3::Z, 4.0),
+                (Vec3::Y, 4.0),
+                (-Vec3::Z, 4.0),
+                (-Vec3::Y, 2.0),
+                (-Vec3::X, 6.0),
+                (-Vec3::Y, 6.0),
+            ],
+            1.0,
+        );
+        assert_eq!(segments_close(&twisted, &TOL), PathShape::Is(()));
+        let end = twisted
+            .iter()
+            .fold(Axis2Placement::IDENTITY, |m, g| carry(g, &m, 1.0));
+        assert!(end.origin().distance(Point3::ZERO) < 1e-12);
+        assert!((end.x_axis() - Vec3::X).length() < 1e-12);
+        assert!(
+            (end.y_axis() + Vec3::Y).length() < 1e-12,
+            "{:?}",
+            end.y_axis()
+        );
+        assert!(!frame_comes_back(&twisted, &TOL));
+        for solid in [true, false] {
+            assert!(
+                matches!(
+                    sweep_round_closed_segments(&mut k, &profile, &twisted, solid, &TOL),
+                    Err(SolidError::InvalidInput { .. })
+                ),
+                "solid {solid}"
+            );
+        }
+        let flat = rounded_loop(
+            &[
+                (Vec3::X, 4.0),
+                (Vec3::Y, 4.0),
+                (-Vec3::X, 4.0),
+                (-Vec3::Y, 4.0),
+            ],
+            1.0,
+        );
+        assert!(frame_comes_back(&flat, &TOL));
+        let (b, _) = sweep_round_closed_segments(&mut k, &profile, &flat, true, &TOL).unwrap();
+        assert!(is_manifold_solid(&b).unwrap());
     }
 
     #[test]

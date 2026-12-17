@@ -1,8 +1,8 @@
 //! Look At on a sketch (#3198): it faces the sketch and frames its geometry, not its plane's
 //! origin, so a sketch drawn far from the origin (an imported part placed there) stays in view.
 
+use cad_values::Vec3;
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_engine::geom::prelude::*;
 
 use crate::scenario::Harness;
@@ -108,7 +108,7 @@ fn the_viewport_menu_looks_at_a_plane_under_the_cursor() {
     let items = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
     let look = items.iter().find(|i| i.id == "ui.lookAt").cloned().expect("a plane's menu has Look At");
     crate::context_menu::run_item(&mut h.app, &look, egui::Pos2::ZERO);
-    let normal = solidcore_record::Plane::named("XZ").unwrap().normal();
+    let normal = cad_values::Plane::named("XZ").unwrap().normal();
     assert!((h.app.cam.back().cross(normal)).len() < 1e-6, "facing the plane along its normal: {:?}", h.app.cam.back());
 }
 

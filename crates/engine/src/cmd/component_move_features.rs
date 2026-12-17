@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use solidcraft_doc::{Feature, FeatureKind, is_identity, mat_inverse, mat_mul};
+use solidcraft_sketch::LinkSource;
 
 use super::super::clipboard::explicit_planes;
 use super::*;
@@ -72,8 +73,11 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
         let Some(f) = doc.feature_mut(old.id) else { continue };
         f.component = dest;
         if !is_identity(&delta) {
-            if let FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } = &mut f.kind {
-                explicit_planes(plane);
+            match &mut f.kind {
+                FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } | FeatureKind::Mirror { plane, .. } => {
+                    explicit_planes(plane)
+                }
+                _ => {}
             }
             f.kind.transform_geometry(&delta);
         }
@@ -141,7 +145,19 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
                         .unwrap_or(solidcraft_doc::IDENTITY)
                 };
                 let author_delta = delta(f.id);
-                solidcraft_doc::project::reframe_link_sketch_placements(sketch, &author_delta, delta)?;
+                if authored_here && dest == 0 {
+                    // In the root the links read their sources live, so they follow the joints.
+                    solidcraft_doc::project::release_link_sketch_placements(sketch, &author_delta, |link| match &link.source {
+                        LinkSource::SketchCurve { sketch, .. } | LinkSource::SketchPoint { sketch, .. } => moving.contains(sketch),
+                        LinkSource::Body { body }
+                        | LinkSource::Face { body, .. }
+                        | LinkSource::Edge { body, .. }
+                        | LinkSource::Vertex { body, .. } => moved_bodies.contains(body),
+                        _ => false,
+                    });
+                } else {
+                    solidcraft_doc::project::reframe_link_sketch_placements(sketch, &author_delta, delta)?;
+                }
                 solidcraft_doc::reframe_plane_placements(plane, &author_delta, delta)?;
                 if let Some(anchor) = crate::cmd::sketch::face::anchor_mut(plane) {
                     let moved_body = moved_bodies.contains(&anchor.target.body);
@@ -163,6 +179,19 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
             FeatureKind::Emboss { face: Some(face), .. } => {
                 let body = face.body.as_ref().to_string();
                 rewrite(&body, &mut face.path, &mut face.author_path);
+            }
+            FeatureKind::Split { body, keep_name_at: Some(point), .. } if authored_here || moved_bodies.contains(body.as_ref()) => {
+                // Use the target body's frame even when the split lives in a different component.
+                if let Some(FeatureKind::Split { keep_name_at: Some(saved), .. }) = s.doc.feature(f.id).map(|old| &old.kind) {
+                    point.0 = saved.0;
+                    if moved_bodies.contains(body.as_ref())
+                        && let Some(target) = s.model.state_before(f.id).body(body.as_ref())
+                    {
+                        let owner = s.doc.model_body_component(target);
+                        let delta = mat_mul(&to_dest, &s.doc.component_transform(owner));
+                        point.0 = solidcraft_doc::apply_point(&delta, point.0);
+                    }
+                }
             }
             _ => {}
         }

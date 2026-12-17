@@ -62,8 +62,14 @@ pub struct Row<'a> {
     pub eye: Option<bool>,
     /// The eye between the fold arrow and the radio, as before #8718, instead of at the row's end.
     pub eye_left: bool,
+    /// Why what the row names isn't drawn although its own eye is on (its folder is hidden): a
+    /// second line of the eye's tooltip and of the row's.
+    pub eye_note: Option<&'a str>,
     pub icon: &'a str,
     pub label: &'a str,
+    /// A name at the start of the label and its important ending (e.g. size and instance
+    /// number). Shorten the prefix first when the name itself would be cut off.
+    pub keep_name_end: Option<(&'a str, &'a str)>,
     /// A stable automation identity when several rows have the same visible label.
     pub handle: Option<&'a str>,
     /// The label is a name someone gave (a body, sketch, component, …): it is shown as typed,
@@ -243,6 +249,17 @@ pub fn tree_row_rect(ui: &egui::Ui, row: &Row<'_>) -> Rect {
 }
 
 pub fn tree_row(ui: &mut egui::Ui, id: egui::Id, row: &Row) -> RowResp {
+    tree_row_with_badges(ui, id, row, |_| None, |_, _| 0.0)
+}
+
+/// Render host-supplied badge controls in the trailing space before allocating the name.
+pub(crate) fn tree_row_with_badges(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    row: &Row,
+    action_id: impl Fn(usize) -> Option<egui::Id>,
+    badges: impl FnOnce(&mut egui::Ui, Rect) -> f32,
+) -> RowResp {
     let handle = row.handle.unwrap_or(row.label);
     let t = Tokens::get();
     // Rows scrolled out of view only take their space: no widgets, no painting.
@@ -296,7 +313,9 @@ pub fn tree_row(ui: &mut egui::Ui, id: egui::Id, row: &Row) -> RowResp {
         let response = ui
             .push_id(action.target, |ui| {
                 ui.add_enabled_ui(action.reason.is_none(), |ui| {
-                    if show {
+                    if show && let Some(id) = action_id(index) {
+                        super::actions::quiet_icon_button_with_id(ui, id, rect, action.icon, action.label)
+                    } else if show {
                         super::quiet_icon_button_at(ui, rect, action.icon, action.label)
                     } else {
                         ui.interact(rect, ui.scope_id().with(action.target), Sense::hover())
@@ -478,12 +497,14 @@ pub fn tree_row(ui: &mut egui::Ui, id: egui::Id, row: &Row) -> RowResp {
         let galley = ui.painter().layout_job(job);
         ui.painter().with_clip_rect(ui.clip_rect().intersect(r)).galley(pos2(x, r.top() + ROW_H), galley, t.text_dim);
     }
+    let available = Rect::from_min_max(pos2(x.min(right), r.top()), pos2(right, r.bottom()));
+    right -= badges(ui, available).clamp(0.0, available.width());
     let room = (right - badges_width - name_action_width - x).max(0.0);
     out.label_rect = Some(Rect::from_min_max(pos2(x, r.top() + 1.0), pos2(x + room, cy + row_height / 2.0 - 1.0)));
     let emphasis = row.emphasis.clone().filter(|span| label_display == row.label && label_display.get(span.clone()).is_some());
     let mut job = match emphasis {
         Some(span) => {
-            let plain = egui::TextFormat::simple(font, col);
+            let plain = egui::TextFormat::simple(font.clone(), col);
             let strong = egui::TextFormat::simple(crate::type_face::semibold(t.font_label), col);
             let mut job = egui::text::LayoutJob::default();
             job.append(label_display.get(..span.start).unwrap_or_default(), 0.0, plain.clone());
@@ -492,14 +513,37 @@ pub fn tree_row(ui: &mut egui::Ui, id: egui::Id, row: &Row) -> RowResp {
             job.wrap.max_width = room;
             job
         }
-        None => egui::text::LayoutJob::simple(label_display.to_string(), font, col, room),
+        None => egui::text::LayoutJob::simple(label_display.to_string(), font.clone(), col, room),
     };
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;
     job.wrap.overflow_character = Some('\u{2026}');
-    let galley = ui.painter().layout_job(job);
-    let lw = galley.size().x;
+    let mut galley = ui.painter().layout_job(job);
     let elided = galley.elided;
+    // The last glyph of a shortened row is the ellipsis. If only the extra detail was
+    // shortened, the whole name is still visible and we can keep the original layout.
+    if elided
+        && let Some((name, end)) = row.keep_name_end
+        && label_display == row.label
+        && row.emphasis.is_none()
+        && !name.contains('\n')
+        && galley.rows.first().is_some_and(|line| line.glyphs.len() <= name.chars().count())
+    {
+        let remaining = room - ui.painter().layout_no_wrap(end.to_owned(), font.clone(), col).size().x;
+        let short = if let Some(prefix) = name.strip_suffix(end)
+            && remaining >= ui.fonts_mut(|fonts| fonts.glyph_width(&font, '…'))
+        {
+            let mut head = egui::text::LayoutJob::simple(prefix.to_owned(), font.clone(), col, remaining);
+            head.wrap.max_rows = 1;
+            head.wrap.break_anywhere = true;
+            let prefix = ui.painter().layout_job(head).rows.first().map(|r| r.text()).unwrap_or_default();
+            format!("{prefix}{end}")
+        } else {
+            crate::text::ellipsize_middle(ui, name, font.clone(), room)
+        };
+        galley = ui.painter().layout_no_wrap(short, font, col);
+    }
+    let lw = galley.size().x;
     solidcraft_ui_registry::publish_rect(&format!("row_label:{handle}"), Rect::from_min_size(pos2(x, cy - galley.size().y / 2.0), galley.size()));
     ui.painter().with_clip_rect(ui.painter().clip_rect().intersect(r)).galley(pos2(x, cy - galley.size().y / 2.0), galley, col);
     if row.cut {
@@ -546,6 +590,10 @@ pub fn tree_row(ui: &mut egui::Ui, id: egui::Id, row: &Row) -> RowResp {
         _ => None,
     };
     let state = row.kind_tip.map(solidcraft_ui_text::tr_by_id).or(row.tip);
+    let with_note = |text: Option<&str>| row.eye_note.map(|note| text.map_or_else(|| note.to_string(), |text| format!("{text}\n{note}")));
+    let (eye_tip, state_tip) = (with_note(tip.filter(|_| hover_on == 2)), with_note(state));
+    let tip = if hover_on == 2 { eye_tip.as_deref().or(tip) } else { tip };
+    let state = state_tip.as_deref().or(state);
     let resp = match (tip, state) {
         // The eye at the row's end shows its tip there, not under the name.
         (Some(t), _) if hover_on == 2 && eye_end => {

@@ -11,6 +11,7 @@
 
 use solidcore::geom::vector3d::Vec3;
 use solidcore::kernel::Kernel;
+use solidcore::math::det;
 use solidcore::nurbs::b_spline_surface::BSplineSurface;
 use solidcore::nurbs::math::CPoint;
 use solidcore::surface::implicit::Implicit;
@@ -225,4 +226,41 @@ fn a_free_form_is_not_recognised() {
         3,
     );
     assert!(analytic_of_form(&k, &form, 1e-3).unwrap().is_none());
+}
+
+#[test]
+fn an_extruded_non_circular_profile_is_no_torus_at_any_rotation() {
+    // #30527: a cubic Bezier profile (not a circle, curvature 1.8e-3 1/mm at its middle)
+    // extruded 100 mm and turned about z came back an exact torus of major radius 1e15 to
+    // 1e17 at some rotations and not at others, though a rigid motion changes what a surface
+    // is. It is none of the five kinds at every rotation.
+    let k = Kernel::default();
+    let profile = [[0.0, 0.0], [10.0, 30.0], [5.0, 60.0], [20.0, 90.0]];
+    for degrees in [0.0_f64, 91.0, 181.0, 268.0] {
+        let (s, c) = det::sin_cos(degrees.to_radians());
+        let rows: Vec<Vec<CPoint>> = [0.0, 100.0]
+            .iter()
+            .map(|&x| {
+                profile
+                    .iter()
+                    .map(|&[y, z]| CPoint::new(x * c - y * s, x * s + y * c, z, 1.0))
+                    .collect()
+            })
+            .collect();
+        let nurb = solidcore::nurbs::srf_basic::Surface::new(
+            rows,
+            1,
+            3,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let form = BSplineSurface::from_nurb(nurb, true);
+        let r = analytic_of_form(&k, &form, 0.0).unwrap();
+        assert!(
+            r.is_none(),
+            "turned {degrees}°: recognised as {:?}",
+            r.map(|r| r.implicit)
+        );
+    }
 }

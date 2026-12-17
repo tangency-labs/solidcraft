@@ -131,7 +131,8 @@ use crate::math::{Point3, Vec3, BIG_DOUBLE, EFF_ZERO, PI};
 use crate::query::face::p2::{
     point_classify_prepared, point_classify_requested, PointClassifyOptions,
 };
-use crate::surface::surface::p2::{surface_cache, Surface, B_SPLINE_SURFACE_TYPE};
+use crate::surface::cone::ray::CylinderRay;
+use crate::surface::surface::p2::{surface_cache, Surface, SurfaceKind, B_SPLINE_SURFACE_TYPE};
 use crate::surface::surface_cache::p1::{AltCacheKey, AltSrfCacheType};
 use crate::surface::trim_srf_cache::POINT_CLASS_UNKNOWN;
 use crate::topology::face::p2::create_curves_by_trimming_snapshot;
@@ -202,6 +203,17 @@ pub trait TopologyObjects<O> {
     /// Optional operation-local request for a UV trim needed by classification.
     fn uv_trim_preparation(&self) -> Option<&crate::query::brep::RayPreparation> {
         None
+    }
+
+    /// (not upstream, #26689) Whether `error`, from the local solve of one object pair, is
+    /// a preparation this adapter has recorded and makes before it runs the whole solve
+    /// again: the traversal then goes on to the other pairs, so one attempt records every
+    /// preparation it reaches instead of only the first. The solve may then return `Ok`
+    /// without the answers of the pairs that asked, so an adapter that says `true` must
+    /// discard that result and run the solve again. `false` (the default) ends the solve
+    /// with the error, as upstream.
+    fn defers_preparation(&self, _error: &SolidError) -> bool {
+        false
     }
 
     /// The cache associated with a B-rep handle. Adapters that expose B-reps
@@ -1610,7 +1622,26 @@ impl<'a, O: SolutionObject> LocalSolver<'a, O> {
             // pFace->GetSurface()->GlobalLineIntersect(uv_domain, point, line_vec, NULL,
             // ray_fire, tol, solutions) (SER)
             let mut context = objects.surface_solve_context();
-            let solutions = if let Some(context) = context.as_deref_mut() {
+            // (not upstream) a ray against a cylinder face that is its own surface's owner:
+            // the crossings in closed form, where they are the general solve's to rounding
+            // (`Cone::ray_crossings`); `None` runs the general solve
+            let closed = match context.as_deref_mut() {
+                Some(context) if op == SolverOperation::Rayfire => cylinder_ray_solutions(
+                    ts.kernel,
+                    objects,
+                    context,
+                    face,
+                    face_surface,
+                    &uv_domain,
+                    self.point,
+                    line_vec,
+                    tol + face_tol,
+                )?,
+                _ => None,
+            };
+            let solutions = if let Some(solutions) = closed {
+                solutions
+            } else if let Some(context) = context.as_deref_mut() {
                 objects
                     .surface(face_surface)?
                     .global_line_intersect_with_context(
@@ -2420,6 +2451,78 @@ pub(super) fn vertex_zone_tol_3d<O>(
         Some(vertex) => objects.vertex_tolerance(vertex),
         None => Ok(zone_tol_3d(k, SmallTopoType::NormalSize)),
     }
+}
+
+/// Not upstream: the ray fire's surface solutions for `face` when its surface is a
+/// cylinder it owns, from [`crate::surface::cone::Cone::ray_crossings`]; `None` where
+/// the general line solve must run.
+///
+/// The general solve lends the face's cache from `context` (building the face's trimmed
+/// cache the first time, which later solves on the face then share) and keeps the
+/// nearest crossing ahead of the ray among those that cache's point test keeps. This
+/// lends the same cache and runs the same point test on the nearest closed-form
+/// crossing: when it is kept, it is the general solve's answer. Otherwise (and when the
+/// cache cannot be lent) the general solve runs, over the cache already built.
+#[allow(clippy::too_many_arguments)]
+fn cylinder_ray_solutions<O: SolutionObject>(
+    k: &Kernel,
+    objects: &dyn TopologyObjects<O>,
+    context: &mut dyn crate::surface::surface::p1::SurfaceSolveContext<O>,
+    face: O,
+    face_surface: O,
+    uv_domain: &Extent2d,
+    point: Point3,
+    line_vec: Vec3,
+    distance_tolerance: f64,
+) -> Result<Option<SolutionArray<O>>> {
+    let surface = objects.surface(face_surface)?;
+    let SurfaceKind::Cone(cone) = surface.kind() else {
+        return Ok(None);
+    };
+    if objects.surface_owner(face_surface)? != Some(face) {
+        return Ok(None);
+    }
+    let CylinderRay::Crossings(crossings) =
+        cone.ray_crossings(k, uv_domain, point, line_vec, distance_tolerance)
+    else {
+        return Ok(None);
+    };
+    // the general solve's cache, with the side effects of lending it (the face's
+    // trimmed cache is built now, against the face's current trims, as there)
+    let cache = match context.lend_surface_cache(k, surface, Some(face_surface)) {
+        Ok(cache) => cache,
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    let Some(tree) = cache.tree() else {
+        return Ok(None);
+    };
+    let mut solutions = SolutionArray::new();
+    let Some(&(t, uv)) = crossings.first() else {
+        return Ok(Some(solutions));
+    };
+    // the leaf solve's test (`sm_IsPointValid`), in the cache's own modes as there
+    let in_face = crate::surface::surface::p1::is_point_valid_with(
+        k,
+        tree.owner(),
+        &cache,
+        cache.solve_modes(),
+        uv,
+        None,
+        context.face_queries(),
+    )?;
+    if !in_face {
+        return Ok(None);
+    }
+    let mut sol = Solution::new();
+    sol.num_variables = 3;
+    sol.solution_type = SolutionType::SingleValue;
+    *sol.start.param_mut(0)? = t;
+    *sol.start.param_mut(1)? = uv.x;
+    *sol.start.param_mut(2)? = uv.y;
+    sol.start.solution_value = 0.0;
+    solutions.add(&sol);
+    Ok(Some(solutions))
 }
 
 /// `SmTol::GetZoneTol3d(m_pCurve)` (`SM_USE_OLDTOL`): the tolerance of the curve's

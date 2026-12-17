@@ -7,6 +7,7 @@
 //! |----------------------|----------|
 //! | [`reduce_to_points`] | none     |
 //! | [`Reduction`]        | none     |
+//! | [`without_smooth_joints`] | none |
 //!
 //! Knots are taken out greedily, the one whose removal moves the curve least first, as that is
 //! judged by the removal's own bound, [`Curve::remove_knot_max_err_of`] (`N_CrvRemoveKnotMaxErr`):
@@ -31,7 +32,7 @@
 
 use crate::error::{Result, SolidError};
 use crate::nurbs::crv_basic::Curve;
-use crate::nurbs::crv_deviation::certified_distance;
+use crate::nurbs::crv_deviation::{certified_distance, certified_rational_distance_by_span};
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::CPoint;
 use std::cmp::Reverse;
@@ -449,4 +450,184 @@ fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 
 fn norm(a: [f64; 3]) -> f64 {
     (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()
+}
+
+/// `orig` (a clamped curve, rational or not) with the joints it does not need taken out, and the
+/// largest sum of the certified bounds of the removals that moved any one of its spans (0 where
+/// it moved nowhere): at each of its joints (a knot held as many times as its degree,
+/// [`crate::nurbs::knots::joints`]) copies of the knot are removed one at a time
+/// ([`Curve::remove_knot`], with no tolerance of its own) while every point of the curve stays
+/// within `tol` of where it was.
+///
+/// Each removal is certified on the part of the curve it can move, not the whole curve: the
+/// stretch between the nearest knots on either side held as many times as the degree (or the
+/// curve's ends). Such a knot cuts the curve exactly (the control point there lies on it, and the
+/// two sides share no other), so the stretch before and after the removal is the curve's own
+/// control points and knots between them, with no arithmetic; the removal is taken as kept to
+/// that stretch when every control point and knot outside it comes out the same, bit for bit
+/// (checked; else the whole curves are compared). The bound is [`certified_distance`], or for a
+/// rational curve the largest span bound of [`certified_rational_distance_by_span`]. Each span
+/// of `orig` keeps the sum of the bounds of the removals that moved it, and a removal is kept
+/// only while every span it moves stays within `tol`: each point is then within `tol` of where it
+/// was (the triangle inequality, span by span). A removal past that, one that leaves a weight
+/// that is not positive, or one the kernel refuses or cannot bound ends that joint's removals.
+///
+/// Cost: each bound is over the few spans of one stretch, so the removals cost about the number
+/// of joints times a stretch, not times the curve.
+///
+/// # Errors
+/// `InvalidInput` for a `tol` that is not finite or is negative, or a curve whose knots are not
+/// clamped.
+pub fn without_smooth_joints(orig: &Curve, tol: f64) -> Result<(Curve, f64)> {
+    const OP_JOINTS: &str = "nurbs::crv_reduce::without_smooth_joints";
+    if !tol.is_finite() || tol < 0.0 {
+        return Err(SolidError::invalid_input(
+            OP_JOINTS,
+            "a tolerance that is not finite and not negative",
+        ));
+    }
+    let p = orig.degree();
+    let (Some(&lo), Some(&hi)) = (orig.knots().first(), orig.knots().last()) else {
+        return Err(SolidError::invalid_input(
+            OP_JOINTS,
+            "a curve without knots",
+        ));
+    };
+    let clamped = |end: Option<&[f64]>, at: f64| end.is_some_and(|e| e.iter().all(|k| *k == at));
+    let last = orig.knots().len().checked_sub(p + 1);
+    if lo >= hi
+        || lo.is_nan()
+        || hi.is_nan()
+        || !clamped(orig.knots().get(..=p), lo)
+        || !clamped(last.and_then(|s| orig.knots().get(s..)), hi)
+    {
+        return Err(SolidError::invalid_input(
+            OP_JOINTS,
+            "knots that are not clamped",
+        ));
+    }
+    let at = crate::nurbs::knots::joints(orig.knots(), p, [lo, hi]);
+    // the original's spans (between its distinct knots) and what has moved each so far
+    let mut breaks: Vec<f64> = orig.knots().to_vec();
+    breaks.dedup();
+    let mut spent = vec![0.0_f64; breaks.len().saturating_sub(1)];
+    let mut out = orig.clone();
+    for &t in &at {
+        for _ in 0..p {
+            let Ok(removal) = out.remove_knot(t, 1, f64::MAX) else {
+                break;
+            };
+            if removal.removed == 0 {
+                break;
+            }
+            let next = removal.curve;
+            if out.is_rational() && !next.cpts().iter().all(|q| q.w > 0.0) {
+                break;
+            }
+            let (from, to) = stretch(&out, t, [lo, hi]);
+            let bound = match (sliced(&out, from, to), sliced(&next, from, to)) {
+                (Some(a), Some(b)) if same_outside(&out, &next, from, to) => moved_by(&a, &b),
+                _ => moved_by(&out, &next),
+            };
+            let Ok(bound) = bound else {
+                break;
+            };
+            let span = |k: usize| {
+                breaks
+                    .get(k)
+                    .zip(breaks.get(k + 1))
+                    .is_some_and(|(a, b)| *a >= from && *b <= to)
+            };
+            let fits = spent
+                .iter()
+                .enumerate()
+                .filter(|(k, _)| span(*k))
+                .all(|(_, s)| *s + bound <= tol);
+            if !bound.is_finite() || !fits {
+                break;
+            }
+            for (k, s) in spent.iter_mut().enumerate() {
+                if span(k) {
+                    *s += bound;
+                }
+            }
+            out = next;
+        }
+    }
+    Ok((out, spent.iter().copied().fold(0.0_f64, f64::max)))
+}
+
+/// The stretch of `c` a removal at its interior knot `t` can move: from the nearest knot below
+/// `t` held as many times as the degree (or more: the curve's start) to the nearest one above.
+fn stretch(c: &Curve, t: f64, [lo, hi]: [f64; 2]) -> (f64, f64) {
+    let p = c.degree();
+    let full: Vec<f64> = c
+        .knots()
+        .chunk_by(|a, b| a == b)
+        .filter_map(|run| run.first().filter(|_| run.len() >= p).copied())
+        .collect();
+    let from = full.iter().copied().filter(|k| *k < t).fold(lo, f64::max);
+    let to = full.iter().copied().filter(|k| *k > t).fold(hi, f64::min);
+    (from, to)
+}
+
+/// `c` over `[from, to]`, two of its knots held at least as many times as its degree: its own
+/// control points and knots between them, clamped there (a knot so held cuts the curve exactly),
+/// or `None` when they do not make a curve.
+fn sliced(c: &Curve, from: f64, to: f64) -> Option<Curve> {
+    let (first, last) = control_range(c, from, to)?;
+    let p = c.degree();
+    let inner = c.knots().iter().copied().filter(|k| *k > from && *k < to);
+    let knots: Vec<f64> = std::iter::repeat_n(from, p + 1)
+        .chain(inner)
+        .chain(std::iter::repeat_n(to, p + 1))
+        .collect();
+    let points: Vec<CPoint> = c.cpts().get(first..=last)?.to_vec();
+    Curve::new(points, p, knots).ok()
+}
+
+/// The indices of the first and last control points of `c` over `[from, to]`, two of its knots
+/// held at least as many times as its degree: the control point at a knot so held is the one
+/// before its first copy (the first control point at the curve's start, whose first copy is the
+/// first knot).
+fn control_range(c: &Curve, from: f64, to: f64) -> Option<(usize, usize)> {
+    let knots = c.knots();
+    let at = |u: f64| {
+        knots
+            .iter()
+            .position(|k| *k == u)
+            .map(|f| f.saturating_sub(1))
+    };
+    let (a, b) = (at(from)?, at(to)?);
+    (a < b && b < c.cpts().len()).then_some((a, b))
+}
+
+/// Whether `a` and `b` (`b` one control point and one knot fewer, a removal inside `[from, to]`)
+/// hold the same control points and knots outside that stretch, bit for bit.
+fn same_outside(a: &Curve, b: &Curve, from: f64, to: f64) -> bool {
+    let (Some((a0, a1)), Some((b0, b1))) = (control_range(a, from, to), control_range(b, from, to))
+    else {
+        return false;
+    };
+    let (pa, pb) = (a.cpts(), b.cpts());
+    let (ka, kb) = (a.knots(), b.knots());
+    let before = |k: &&f64| **k <= from;
+    let after = |k: &&f64| **k >= to;
+    a0 == b0
+        && pa.get(..=a0) == pb.get(..=b0)
+        && pa.get(a1..) == pb.get(b1..)
+        && ka.iter().filter(before).eq(kb.iter().filter(before))
+        && ka.iter().filter(after).eq(kb.iter().filter(after))
+}
+
+/// The certified bound of how far `b` is from `a` at the same parameter: [`certified_distance`],
+/// or for rational curves the largest span bound of [`certified_rational_distance_by_span`].
+fn moved_by(a: &Curve, b: &Curve) -> Result<f64> {
+    if !a.is_rational() {
+        return certified_distance(a, b);
+    }
+    Ok(certified_rational_distance_by_span(a, b)?
+        .iter()
+        .map(|s| s.bound)
+        .fold(0.0_f64, f64::max))
 }
