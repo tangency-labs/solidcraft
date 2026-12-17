@@ -1101,7 +1101,14 @@ given.
   with the radius that would pass. A crease by default with a rounded turn as an option matches the
   documented practice of most systems.
 - **Three or more rounds of unequal radii at a vertex: Setback with a certified convex fill by
-  default.** Common practice offers setback corners as an option the user sets up.
+  default.** Common practice offers setback corners as an option the user sets up. The corners
+  the two-pass planner takes (`blend_corner/mixed_saddle.rs`) are built in two passes instead.
+  One of them is a smaller round on an edge between two cylinders square to a plane whose whole
+  rim is rounded with the larger radius, the three edges of one convexity. The rim goes first;
+  its mitre above the wall leaves along the walls' common ruling and ends where the rails cross
+  on the plane, and the smaller round runs on along it. That corner needs no setback, which a
+  neighbouring mitre of the same rim could cut off (solidcore#3742). A swept turn asked for keeps
+  the Setback.
 - **Default setback: max(1.5 r, contact-line minimum + 0.25 r)**, grown automatically to the
   smallest scale that certifies; an explicit setback that does not fit is refused, naming the size.
   Common practice has the user enter it.
