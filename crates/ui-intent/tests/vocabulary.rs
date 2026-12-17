@@ -197,6 +197,10 @@ fn fallback_canvas_must_have_a_different_kind() {
     assert_eq!(validate(&node("outer", canvas(CanvasKind::Chart, chart))), Err(vec![ValidationError::SameCanvasFallback { node: id("outer") }]));
 }
 
+fn projected_group(path: &str, fallback: Node) -> Node {
+    node(path, NodeKind::Group { purpose: GroupPurpose::Section, label: None, children: vec![fallback] })
+}
+
 #[test]
 fn manipulation_projection_replaces_only_unsupported_canvases_before_serialization() {
     let wrap = |path, version, fallback| {
@@ -208,24 +212,29 @@ fn manipulation_projection_replaces_only_unsupported_canvases_before_serializati
     assert!(matches!(fallback.for_manipulation_version(None), std::borrow::Cow::Borrowed(_)));
     for version in [None, Some(0), Some(2)] {
         let wire = serde_json::to_string(&current.for_manipulation_version(version)).unwrap();
-        assert_eq!(wire, serde_json::to_string(&fallback).unwrap());
+        assert_eq!(wire, serde_json::to_string(&projected_group("current", fallback.clone())).unwrap());
     }
 
     // A supported canvas can itself have a fallback containing a future payload.
     let future = wrap("future", 2, fallback.clone());
-    assert_eq!(future.for_manipulation_version(Some(2)).as_ref(), &fallback);
+    let projected = projected_group("future", fallback);
+    assert_eq!(future.for_manipulation_version(Some(2)).as_ref(), &projected);
     let nested = node("chart", canvas(CanvasKind::Chart, future));
-    let expected = node("chart", canvas(CanvasKind::Chart, fallback));
+    let expected = node("chart", canvas(CanvasKind::Chart, projected));
     assert_eq!(wrap("current", 1, nested).for_manipulation_version(Some(1)).as_ref(), &wrap("current", 1, expected));
     assert_eq!(manipulation_schema().get("title"), Some(&json!("ManipulationSet")));
 }
 
 #[test]
 fn manipulation_projection_reaches_collection_badges_and_actions_inside_a_fallback() {
-    // Exercise every node slot with synthetic data before checking the projected action types.
+    // Synthetic canvases in action-only slots test traversal, not a valid input tree.
     let wrap = |path, fallback| node(path, canvas(CanvasKind::ManipulationSet, fallback));
     let NodeKind::Collection(mut list) = collection(0, 1, vec![row()]) else { panic!("collection fixture") };
-    let expected = node("list", NodeKind::Collection(list.clone()));
+    let mut expected = list.clone();
+    let row = &mut expected.window.rows[0];
+    row.badges[0] = projected_group("badge", row.badges[0].clone());
+    row.actions[0] = projected_group("action", row.actions[0].clone());
+    expected.selection_actions[0] = projected_group("selection", expected.selection_actions[0].clone());
     let r = &mut list.window.rows[0];
     r.badges[0] = wrap("badge", r.badges[0].clone());
     r.actions[0] = wrap("action", r.actions[0].clone());
@@ -235,8 +244,7 @@ fn manipulation_projection_reaches_collection_badges_and_actions_inside_a_fallba
     let feed = |list| node("feed", NodeKind::Feed { entries: vec![notice(list)] });
     let root = wrap("root", feed(node("list", NodeKind::Collection(list))));
     let projected = root.for_manipulation_version(None);
-    assert_eq!(projected.as_ref(), &feed(expected));
-    assert_eq!(validate(&projected), Ok(()));
+    assert_eq!(projected.as_ref(), &projected_group("root", feed(node("list", NodeKind::Collection(expected)))));
 }
 
 #[test]
@@ -249,7 +257,7 @@ fn manipulation_projection_keeps_the_split_default_addressable() {
     let projected = set.for_manipulation_version(None);
     assert_eq!(validate(&projected), Ok(()));
     let NodeKind::ActionSet { purpose, .. } = &projected.kind else { panic!("expected action set") };
-    assert_eq!(purpose, &ActionSetPurpose::Split { default: id("set/edit") });
+    assert_eq!(purpose, &ActionSetPurpose::Split { default: id("set/view") });
 }
 
 #[test]
@@ -652,9 +660,26 @@ fn manipulation_tool_round_trips_with_one_canonical_group() {
     let legacy = decoded.root.for_manipulation_version(None);
     assert_eq!(&legacy.id, source.module.as_node_id());
     let NodeKind::Group { children, .. } = &legacy.kind else { panic!("missing legacy tool") };
-    assert_eq!(&children[0], fallback.as_ref());
+    assert_eq!(children[0], projected_group("tool/spatial", fallback.as_ref().clone()));
     validate(&legacy).unwrap();
     assert!(!serde_json::to_string(&legacy).unwrap().contains("manipulation_set"));
+}
+
+#[test]
+fn manipulation_projection_preserves_module_root_and_attention_target() {
+    let NodeKind::Group { mut children, .. } = manipulation_tool().root.kind else { panic!("missing tool") };
+    let mut root = children.remove(0);
+    root.id = id("tool");
+    let NodeKind::Canvas { fallback, .. } = &mut root.kind else { panic!("missing canvas") };
+    let NodeKind::Group { children, .. } = &mut fallback.kind else { panic!("missing fields") };
+    children.push(node("tool/reveal", NodeKind::Attention { target: id("tool"), kind: AttentionKind::Reveal }));
+    validate(&root).unwrap();
+    let projected = root.for_manipulation_version(None);
+    validate(&projected).unwrap();
+    assert_eq!(projected.id, root.id);
+    let NodeKind::Group { children, .. } = &projected.kind else { panic!("missing wrapper") };
+    let NodeKind::Group { children, .. } = &children[0].kind else { panic!("missing fallback") };
+    assert!(matches!(&children.last().unwrap().kind, NodeKind::Attention { target, .. } if target == &projected.id));
 }
 
 #[test]

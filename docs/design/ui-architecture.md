@@ -158,8 +158,10 @@ writer in this version. Keep formulas outside that write set.
 
 **Compatibility.** Validate the snapshot before projecting it. The wire host
 calls `Node::for_manipulation_version` before serialization with the negotiated
-version, or `None` if absent. An unsupported kind is replaced by its fallback
-Group with the same canonical field IDs. Version 1 requires directly contained,
+version, or `None` if absent. An unsupported canvas becomes an unlabelled
+section around its fallback. The section keeps the canvas ID and hints so the
+module root, reveal and pulse targets and split defaults remain addressable.
+The fallback and its fields retain their own IDs. Version 1 requires directly contained,
 labelled Value nodes. Use `manipulation_schema()` for the canvas data schema
 and `ManipulationSet::decode` for field and operation integrity checks.
 Report fallback-only support separately from direct interaction.
