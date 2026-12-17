@@ -2298,6 +2298,35 @@ fn select_sharp_edges_takes_creases_over_the_angle_and_never_a_rounds_tangent_ed
     assert_eq!(history, (s.undo.len(), s.redo.len()));
 }
 
+/// `convexity` picks the outward corners (the edges to break) or the inward ones: a 40 x 20 x 10
+/// slab with a 20 x 20 x 10 step on it is an L-shaped prism with 18 edges at 90°, 17 turning
+/// outward and the one where the step meets the slab turning inward. Without it all 18 are taken,
+/// as before; a refused value leaves the selection as it was.
+#[test]
+fn select_sharp_edges_takes_the_outward_corners_or_the_inward_ones() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":40,"width":20,"height":10,"body_name":"Block"}));
+    run(&mut s, "solid.box", json!({"corner":[0,0,10],"length":20,"width":20,"height":10,"operation":"join","targets":["Block"]}));
+    assert_eq!(run(&mut s, "select.sharp_edges", json!({}))["selected"], 18);
+    assert_eq!(run(&mut s, "select.sharp_edges", json!({"convexity": "any"}))["selected"], 18);
+    assert_eq!(run(&mut s, "select.sharp_edges", json!({"convexity": "convex"}))["selected"], 17);
+    for sel in &s.selection {
+        let Sel::Edge { point, .. } = sel else { panic!("not an edge: {sel:?}") };
+        // The inward edge runs along y where the step (x up to 20) meets the slab's top (z = 10).
+        assert!(!((point.x - 20.0).abs() < 1e-6 && (point.z - 10.0).abs() < 1e-6), "the inward edge is taken: {point:?}");
+    }
+    assert_eq!(run(&mut s, "select.sharp_edges", json!({"convexity": "concave"}))["selected"], 1);
+    let Some(Sel::Edge { point, .. }) = s.selection.first().cloned() else { panic!("no edge: {:?}", s.selection) };
+    assert!((point.x - 20.0).abs() < 1e-6 && (point.z - 10.0).abs() < 1e-6, "{point:?}");
+    // Every edge turns 90°: above that angle none is taken, either way.
+    assert_eq!(run(&mut s, "select.sharp_edges", json!({"convexity": "convex", "angle_deg": 91}))["selected"], 0);
+    let selected = s.selection.clone();
+    for params in [json!({"convexity": "round"}), json!({"convexity": 1})] {
+        assert!(s.execute("select.sharp_edges", &params).is_err(), "{params}");
+        assert_eq!(s.selection, selected);
+    }
+}
+
 /// #18096: Select Parallel Edges takes the straight edges parallel to one, by their exact lines:
 /// the four edges of a box that run along the picked one (two of them shortened by the round). With no parameters (command search, a
 /// key, the menu) it takes the selected edge. A curved edge is refused.

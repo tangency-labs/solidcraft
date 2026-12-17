@@ -192,6 +192,22 @@ pub struct SharpEdgesParams {
     /// Add to the current selection instead of replacing it. Default: false.
     #[serde(default)]
     pub add: Option<bool>,
+    /// Which of the sharp edges: `convex` (an outward corner, the edges to break or round),
+    /// `concave` (an inward corner, where faces meet in a valley) or `any`. Default: any.
+    #[serde(default)]
+    pub convexity: Option<EdgeConvexity>,
+}
+
+/// Which side of a sharp edge the material is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeConvexity {
+    /// An outward corner: the faces' material is on the inside of the turn.
+    Convex,
+    /// An inward corner, where the faces meet in a valley.
+    Concave,
+    /// Both (the default).
+    Any,
 }
 
 /// Select the closed loop of edges around a face that holds one edge (#18094): the edges of that
