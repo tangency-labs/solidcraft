@@ -1122,7 +1122,15 @@ pub(crate) fn ribbon_buttons(app: &SolveApp) -> Vec<RibbonButton> {
             if entry.host_ui == Some(false) {
                 continue;
             }
-            if (grouped || !entry_shows_in_model_group(entry) || !listed_in_menus(plugin, entry)) && !individually_pinned(app, plugin, entry) {
+            let own_tab = plugin.ribbon_tab.as_ref().is_some_and(|tab| {
+                entry
+                    .slots
+                    .iter()
+                    .any(|slot| matches!(slot, solidcraft_engine::plugin::UiSlot::Ribbon { name, .. } if name.trim().eq_ignore_ascii_case(tab.name.trim())))
+            });
+            if (grouped || (!own_tab && !entry_shows_in_model_group(entry)) || !listed_in_menus(plugin, entry))
+                && !individually_pinned(app, plugin, entry)
+            {
                 continue;
             }
             let title = standalone_ribbon_title(plugin, entry);
@@ -4003,3 +4011,61 @@ fn selection_row(
 #[cfg(test)]
 #[path = "plugin_menu_tests.rs"]
 pub(crate) mod tests;
+
+/// Insert enabled plugin tabs only into Design's existing visible row. Hidden anchors do not
+/// become visible; absent or unknown anchors append after the last built-in tab.
+pub(crate) fn insert_tabs<'a>(app: &'a SolveApp, tabs: &mut Vec<&'a str>) {
+    let builtins = tabs.clone();
+    for anchor in builtins.iter().copied().map(Some).chain([None]) {
+        let mut at = anchor.and_then(|name| tabs.iter().position(|t| *t == name)).map_or(tabs.len(), |i| i + 1);
+        for plugin in app.plugin_menu.listed.iter().filter(|p| shown(app, p)) {
+            let Some(tab) = &plugin.ribbon_tab else { continue };
+            let requested = tab.after.as_deref().and_then(|hint| builtins.iter().copied().find(|t| t.eq_ignore_ascii_case(hint.trim())));
+            if requested == anchor && !app.preferences.hidden_toolbar_tabs.contains(&plugin.ribbon_tab_key) {
+                tabs.insert(at, &plugin.ribbon_tab_key);
+                at += 1;
+            }
+        }
+    }
+}
+
+/// Reuse the ordinary plugin command and group button path, scoped to one declared tab.
+pub(crate) fn ribbon_buttons_for_tab(app: &SolveApp, tab: &str) -> Vec<RibbonButton> {
+    ribbon_buttons(app)
+        .into_iter()
+        .filter(|button| {
+            let Some((id, entry)) =
+                button.id.strip_prefix(RIBBON_PREFIX).or_else(|| button.id.strip_prefix(RIBBON_GROUP_PREFIX)).and_then(|s| s.split_once(':'))
+            else {
+                return tab == "MODEL";
+            };
+            let Some(plugin) = app.plugin_menu.listed.iter().find(|p| p.id == id) else { return false };
+            let Some(declared) = &plugin.ribbon_tab else { return tab == "MODEL" };
+            let targets = |name: &str| {
+                plugin.entries.iter().find(|e| e.name == name).is_some_and(|e| {
+                    e.slots
+                        .iter()
+                        .any(|slot| matches!(slot, solidcraft_engine::plugin::UiSlot::Ribbon { name, .. } if name.trim().eq_ignore_ascii_case(declared.name.trim())))
+                })
+            };
+            let belongs = if button.id.starts_with(RIBBON_GROUP_PREFIX) {
+                entry.parse::<usize>().ok().and_then(|i| plugin.ribbon_groups.get(i)).is_some_and(|g| g.entries.iter().any(|e| targets(e)))
+            } else {
+                targets(entry)
+            };
+            if belongs { tab == plugin.ribbon_tab_key } else { tab == "MODEL" }
+        })
+        .collect()
+}
+
+pub(crate) fn tab_icon<'a>(app: &'a SolveApp, key: &str) -> Option<&'a str> {
+    let plugin = app.plugin_menu.listed.iter().find(|p| p.ribbon_tab_key == key && p.ribbon_tab.is_some())?;
+    Some(
+        plugin
+            .ribbon_tab
+            .as_ref()
+            .and_then(|t| t.icon.as_ref())
+            .and_then(|path| plugin.images.get(path))
+            .map_or(crate::plugin_images::GENERIC, String::as_str),
+    )
+}

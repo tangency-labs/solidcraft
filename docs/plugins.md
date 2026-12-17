@@ -399,12 +399,15 @@ items. The host draws each slot item with the plugin's name,
 a plugin badge and the entry's label (see [Button and menu labels](#button-and-menu-labels)).
 Plugins declare placement in their manifests and supply no widget, menu or ribbon code.
 
-| Declared slot | Placement (names ignore case) |
+| Declared slot or group | Placement (names ignore case) |
 |---|---|
 | `menu` named `File` or `Help` | The existing File or Help menu; each item includes the plugin's name |
 | Any other `menu` name | No host menu item; the entry remains in the Plugins menu |
-| `ribbon` named for a Design ribbon tab other than Model | A group named for the plugin in that tab |
-| `ribbon` named Model, or any other name | No button besides the entry's own in the Model tab's Plugins group, which [`model_group`](#button-and-menu-labels) can turn off |
+| `ribbon` slot naming a built-in Design tab other than Model | A group named for the plugin in that tab |
+| `ribbon` slot naming this plugin's declared tab | Its own host-drawn tab |
+| `ribbon` slot naming Model, or any other name | No button besides the entry's own in the Model tab's Plugins group, which [`model_group`](#button-and-menu-labels) can turn off |
+| `ribbon_groups` group whose entries all name this plugin's declared tab | A grouped button on its own tab |
+| Any other `ribbon_groups` group | A grouped button in the Model tab's Plugins group |
 
 The Design tab names are Model, Surface, Assemble, Insert, Inspect, Manage, View, Sketch,
 Sheet Metal and Weldments. Existing tab visibility and workspace rules still apply.
@@ -476,6 +479,34 @@ not "hidden".
 Releases before this field existed refuse a manifest that sets it, like any unknown entry field,
 so the plugin does not load there; set `min_host_version` to match. The field is meant for
 command entries: an importer or exporter keeps its File › Open or Export row.
+
+### Declaring a ribbon tab
+
+Add required capability `tools@0.1` and one optional `runtime.ribbon_tab`:
+
+```json
+{
+  "capabilities": ["commands@0.2", "tools@0.1"],
+  "runtime": {
+    "module": "plugin.wasm",
+    "commands": [],
+    "ribbon_tab": {"name": "Joinery", "after": "Weldments"},
+    "entries": [{"name": "mortise", "slots": [{"kind": "ribbon", "name": "Joinery", "label": "Mortise"}]}]
+  }
+}
+```
+
+`name` and `after` are limited to 80 printable characters. Use UK English for the label.
+`after` names a Design tab, ignoring case; omission, unknown names and hidden anchors append
+after the last visible built-in tab. Optional `icon` uses the same package-relative SVG
+rules as entry icons; missing or invalid artwork uses the plugin badge. The host shows plugin
+identity beside the label. Disabling the plugin hides its tab. Drawing and Render do not show it.
+Use `ribbon_groups` as below; do not mix entries for different tabs in one group.
+There is one tab, at most 32 groups and 32 entries per plugin. Bad declarations refuse installation.
+Without `ribbon_tab`, placement stays unchanged (this host draws fallback entries in Model’s
+Plugins group). Older hosts refuse only the plugin requiring `tools@0.1`; other plugins keep loading.
+See RFC 0015 amendment 4 and the original Joinery fixture under
+`crates/ui-egui/tests/fixtures/joinery/`.
 
 ### Buttons that run without a dialog
 

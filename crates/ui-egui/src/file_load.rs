@@ -3635,6 +3635,8 @@ mod tests {
                 entries: vec![entry],
                 declarations: Default::default(),
                 ribbon_groups: Vec::new(),
+                ribbon_tab: None,
+                ribbon_tab_key: String::new(),
                 panel_entries: Default::default(),
                 images: Default::default(),
                 swatches: Default::default(),

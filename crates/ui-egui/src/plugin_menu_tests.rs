@@ -2786,6 +2786,8 @@ pub(crate) fn listed(id: &str, entries: Vec<solidcraft_engine::plugin::Entry>) -
         groups: BTreeSet::new(),
         entries,
         ribbon_groups: Vec::new(),
+        ribbon_tab: None,
+        ribbon_tab_key: String::new(),
         panel_entries: Default::default(),
         images: Default::default(),
         declarations: Default::default(),
@@ -6398,4 +6400,83 @@ fn every_plugin_dialog_message_has_text() {
     missing.sort_unstable();
     missing.dedup();
     assert!(missing.is_empty(), "no text for {missing:?}");
+}
+
+#[test]
+fn own_tabs_follow_visible_anchors_and_disabled_plugins_disappear() {
+    let mut h = crate::scenario::Harness::new();
+    let original = crate::workspace::visible_tabs(&h.app).iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let command = entry("mortise", "edit", json!([{"kind":"ribbon","name":"Joinery"}]));
+    let mut plugin = listed("joinery", vec![command]);
+    plugin.ribbon_tab = Some(serde_json::from_value(json!({"name":"Joinery","after":"Weldments"})).unwrap());
+    plugin.ribbon_tab_key = "Joinery · joinery".into();
+    h.app.plugin_menu.listed = vec![plugin];
+    let tabs = crate::workspace::visible_tabs(&h.app);
+    let anchor = tabs.iter().position(|s| *s == "WELDMENTS").unwrap();
+    assert_eq!(tabs[anchor + 1], "Joinery · joinery");
+    assert_eq!(ribbon_buttons_for_tab(&h.app, "Joinery · joinery").len(), 1);
+    assert!(ribbon_buttons_for_tab(&h.app, "MODEL").is_empty());
+    let mut second = listed("other", Vec::new());
+    second.ribbon_tab = Some(serde_json::from_value(json!({"name":"Other"})).unwrap());
+    second.ribbon_tab_key = "Other · other".into();
+    h.app.plugin_menu.listed.push(second);
+    assert_eq!(crate::workspace::visible_tabs(&h.app).last(), Some(&"Other · other"));
+    h.app.plugin_menu.listed[1].ribbon_tab.as_mut().unwrap().after = Some("Unknown".into());
+    assert_eq!(crate::workspace::visible_tabs(&h.app).last(), Some(&"Other · other"));
+    crate::workspace::set_tab_shown(&mut h.app, "Joinery · joinery", false);
+    assert!(!crate::workspace::visible_tabs(&h.app).contains(&"Joinery · joinery"));
+    crate::workspace::set_tab_shown(&mut h.app, "Joinery · joinery", true);
+    h.app.preferences.disabled_plugins.insert("joinery".into());
+    assert!(!crate::workspace::visible_tabs(&h.app).contains(&"Joinery · joinery"));
+    h.app.plugin_menu.listed.clear();
+    assert_eq!(crate::workspace::visible_tabs(&h.app), original.iter().map(String::as_str).collect::<Vec<_>>());
+}
+
+/// Original Joinery package: its three sample joints make a rectangular blank through the
+/// existing test component. It is intentionally a command example, not joinery geometry.
+#[cfg(all(not(target_arch = "wasm32"), any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn install_joinery(h: &mut Harness) {
+    use std::io::Write;
+    let (package, version) = solidcraft_engine::plugin::API.rsplit_once('@').unwrap();
+    let wat = include_str!("plugin_menu_fixture.wat").replace("PLUGIN_PACKAGE", package).replace("PLUGIN_VERSION", version);
+    let wasm = wat::parse_str(wat).unwrap();
+    let path = h.dir.join("joinery.zip");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+    for (name, bytes) in [("plugin.json", include_bytes!("../tests/fixtures/joinery/plugin.json").as_slice()), ("plugin.wasm", wasm.as_slice())] {
+        zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(bytes).unwrap();
+    }
+    zip.finish().unwrap();
+    h.use_plugins_dir(h.dir.join("plugins"));
+    let (reply, _) = h.call_queued("engine.execute", json!({"command":"plugin.install","params":{"path":path}}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    crate::plugin_menu::refresh(&mut h.app);
+}
+
+/// The installed plugin's tab is on the ribbon, opens by its key, and leaves with its plugin.
+#[cfg(all(not(target_arch = "wasm32"), any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[test]
+fn joinery_tab_is_drawn_and_opens() {
+    const TAB: &str = "Joinery · joinery";
+    let mut h = Harness::new();
+    install_joinery(&mut h);
+    h.step(&json!({"call": "ui.home", "params": {"open": false}})).unwrap();
+    h.step(&json!({"call": "ui.set", "params": {"tab": TAB}})).unwrap();
+    h.step(&json!({"expect": {"shown_handles": [format!("tab:{TAB}")]}})).unwrap();
+    assert_eq!(h.app.ui.tab, TAB);
+    h.app.preferences.disabled_plugins.insert("joinery".into());
+    h.frames(3);
+    h.step(&json!({"expect": {"hidden_handles": [format!("tab:{TAB}")]}})).unwrap();
+    assert_ne!(h.app.ui.tab, TAB, "a hidden tab is not left open");
+}
+
+#[cfg(all(not(target_arch = "wasm32"), any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[test]
+fn joinery_entries_are_ordinary_namespaced_commands() {
+    let mut h = Harness::new();
+    install_joinery(&mut h);
+    for entry in ["mortise", "tenon", "dovetail"] {
+        let (reply, _) = h.call_queued("engine.execute", json!({"command":format!("joinery.{entry}"),"params":{"approval":h.app.plugin_menu.listed[0].approval,"params":{"length":20,"width":10,"height":3}}}));
+        assert_eq!(reply["ok"], true, "{reply}");
+    }
 }

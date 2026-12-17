@@ -91,6 +91,8 @@ pub struct Plugin {
     pub disabled: bool,
     pub groups: std::collections::BTreeSet<String>,
     pub entries: Vec<solidcraft_engine::plugin::Entry>,
+    pub ribbon_tab_key: String,
+    pub ribbon_tab: Option<solidcraft_engine::plugin::RibbonTab>,
     pub ribbon_groups: Vec<solidcraft_engine::plugin::RibbonGroup>,
     /// The entries a docked panel of its `runtime.ui` runs (buttons, form changes, list and table
     /// picks). The Plugins menu and the Model tab's Plugins group leave these out unless the entry
@@ -188,6 +190,8 @@ fn check(m: Manifest, folder: &str) -> Result<Plugin, String> {
         groups: Default::default(),
         entries: Vec::new(),
         ribbon_groups: Vec::new(),
+        ribbon_tab: None,
+        ribbon_tab_key: String::new(),
         panel_entries: Default::default(),
         images: Default::default(),
         declarations: Default::default(),
@@ -308,9 +312,15 @@ fn read_plugin(dir: &Path, folder: &str) -> Result<(Plugin, bool), String> {
         plugin.panel_entries = runtime.ui.as_ref().map(panel_entries).unwrap_or_default();
         plugin.entries = runtime.entries;
         plugin.ribbon_groups = runtime.ribbon_groups;
+        plugin.ribbon_tab_key = runtime.ribbon_tab.as_ref().map(|tab| format!("{} · {}", tab.name.trim(), plugin.id)).unwrap_or_default();
+        plugin.ribbon_tab = runtime.ribbon_tab;
         plugin.groups = runtime.permissions.command_groups;
     }
-    plugin.images = crate::plugin_images::load_all(dir, &plugin.id, &plugin.entries, &plugin.ribbon_groups, Some(&plugin.declarations));
+    let mut image_groups = plugin.ribbon_groups.clone();
+    if let Some(tab) = &plugin.ribbon_tab {
+        image_groups.push(solidcraft_engine::plugin::RibbonGroup { label: tab.name.clone(), icon: tab.icon.clone(), entries: Vec::new() });
+    }
+    plugin.images = crate::plugin_images::load_all(dir, &plugin.id, &plugin.entries, &image_groups, Some(&plugin.declarations));
     plugin.swatches = crate::plugin_images::load_swatches(dir, &plugin.entries);
     Ok((plugin, executable))
 }
@@ -2682,6 +2692,8 @@ mod tests {
             groups: Default::default(),
             entries: Vec::new(),
             ribbon_groups: Vec::new(),
+            ribbon_tab: None,
+            ribbon_tab_key: String::new(),
             panel_entries: Default::default(),
             images: Default::default(),
             declarations: Default::default(),

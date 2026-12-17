@@ -1546,12 +1546,13 @@ pub fn choosable_tabs() -> impl Iterator<Item = &'static str> {
 
 /// The person's choice. Every tab is on until explicitly hidden.
 pub fn tab_turned_on(app: &crate::SolveApp, tab: &str) -> bool {
-    choosable_tabs().any(|t| t == tab) && !app.preferences.hidden_toolbar_tabs.iter().any(|t| t == tab)
+    (choosable_tabs().any(|t| t == tab) || app.plugin_menu.listed.iter().any(|p| p.ribbon_tab.is_some() && p.ribbon_tab_key == tab))
+        && !app.preferences.hidden_toolbar_tabs.iter().any(|t| t == tab)
 }
 
 /// Show or hide a tab (kept with the preferences); names not on the list are left alone.
 pub fn set_tab_shown(app: &mut crate::SolveApp, tab: &str, shown: bool) {
-    if !choosable_tabs().any(|t| t == tab) {
+    if !choosable_tabs().any(|t| t == tab) && !app.plugin_menu.listed.iter().any(|p| p.ribbon_tab.is_some() && p.ribbon_tab_key == tab) {
         return;
     }
     app.preferences.hidden_toolbar_tabs.retain(|t| t != tab);
@@ -1561,7 +1562,7 @@ pub fn set_tab_shown(app: &mut crate::SolveApp, tab: &str, shown: bool) {
 }
 
 /// Every design tab stays hidden until the person chooses to show it again.
-pub fn visible_tabs(app: &crate::SolveApp) -> Vec<&'static str> {
+pub fn visible_tabs(app: &crate::SolveApp) -> Vec<&str> {
     if crate::drawing_workspace::active(app) || sheet_scope(app) {
         let mut tabs = DRAWING_TABS.to_vec();
         if app.session.active_sheet_sketch.as_ref().is_some_and(|entry| entry.view == Some(app.docs.views.active().id)) {
@@ -1587,6 +1588,7 @@ pub fn visible_tabs(app: &crate::SolveApp) -> Vec<&'static str> {
         tabs.push(ASSEMBLE_MODE_TAB);
     }
     tabs.extend(SPECIALTY_TABS.iter().map(|o| o.tab).filter(|tab| tab_turned_on(app, tab)));
+    crate::plugin_menu::insert_tabs(app, &mut tabs);
     tabs
 }
 
@@ -1613,7 +1615,7 @@ fn ordered_tabs(app: &crate::SolveApp, order: &[String]) -> Vec<&'static str> {
 
 /// Where the ribbon goes when the selected tab is not in the row: Model, or the first tab shown
 /// while Model is hidden; none when every tab is hidden.
-fn home_tab(app: &crate::SolveApp) -> &'static str {
+fn home_tab(app: &crate::SolveApp) -> &str {
     let tabs = visible_tabs(app);
     if tabs.contains(&"MODEL") { "MODEL" } else { tabs.first().copied().unwrap_or_default() }
 }
@@ -1810,6 +1812,8 @@ mod tests {
             entries: runtime.entries,
             panel_entries: Default::default(),
             ribbon_groups: Vec::new(),
+            ribbon_tab: None,
+            ribbon_tab_key: String::new(),
             images: Default::default(),
             declarations: runtime.ui.unwrap(),
             swatches: Default::default(),

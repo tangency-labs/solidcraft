@@ -1123,6 +1123,8 @@ pub struct Tab<'a> {
     pub id: &'a str,
     /// Its label, already translated.
     pub label: &'a str,
+    /// An icon drawn before the label, for a tab a plugin adds.
+    pub icon: Option<&'a str>,
     pub accent: TabAccent,
     /// It stands for what is being edited (a sketch): set apart and drawn loudest when selected.
     pub contextual: bool,
@@ -1213,7 +1215,7 @@ fn tab_width(ui: &egui::Ui, label: &str) -> f32 {
 pub fn tabs(ui: &mut egui::Ui, row_data: &Tabs, row: Rect) -> TabsOut {
     let t = Tokens::get();
     let h = &row_data.handles;
-    let widths: Vec<f32> = row_data.tabs.iter().map(|tab| tab_width(ui, tab.label)).collect();
+    let widths: Vec<f32> = row_data.tabs.iter().map(|tab| tab_width(ui, tab.label) + if tab.icon.is_some() { 20.0 } else { 0.0 }).collect();
     let inset = CARD_INSET;
     let add_size = TAB_ROW_HEIGHT - 2.0 * inset;
     let tabs_width: f32 = widths.iter().sum::<f32>()
@@ -1278,7 +1280,22 @@ pub fn tabs(ui: &mut egui::Ui, row_data: &Tabs, row: Rect) -> TabsOut {
                     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tab.label));
                     let style = tab_style(&t, tab.accent, tab.contextual, active, response.hovered());
                     ui.painter().rect(tr, corner, style.fill, Stroke::new(1.0, style.outline), egui::StrokeKind::Inside);
-                    text(ui, tr.center(), tab.label, t.font_button, style.ink, active || tab.contextual);
+                    if let Some(icon) = tab.icon {
+                        crate::icons::paint_icon(
+                            ui.painter(),
+                            Rect::from_center_size(pos2(tr.left() + 14.0, tr.center().y), vec2(16.0, 16.0)),
+                            icon,
+                            1.0,
+                        );
+                    }
+                    text(
+                        ui,
+                        tr.center() + vec2(if tab.icon.is_some() { 10.0 } else { 0.0 }, 0.0),
+                        tab.label,
+                        t.font_button,
+                        style.ink,
+                        active || tab.contextual,
+                    );
                     if ui.clip_rect().contains(tr.center()) {
                         // The rectangle published for picking is the strip the clip actually shows:
                         // the last partial tab stops at the clip's edge rather than reaching under

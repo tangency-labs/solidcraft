@@ -1446,6 +1446,11 @@ pub(crate) fn tab_title(app: &SolveApp, tab: &str) -> String {
 
 /// Ribbon headings use the translated labels, with normal word casing instead of registry caps.
 pub(crate) fn ribbon_label(app: &SolveApp, label: &str) -> String {
+    if let Some(plugin) = app.plugin_menu.listed.iter().find(|p| p.ribbon_tab.is_some() && p.ribbon_tab_key == label)
+        && let Some(tab) = &plugin.ribbon_tab
+    {
+        return tr!(app, "ui.plugin_tab.label", tab = tab.name.trim(), plugin = plugin.name.as_str()).to_string();
+    }
     let label = crate::workspace::word_cased(app.tr_label(crate::workspace::tab_label(label)));
     // Partial catalogs may already translate the word-cased name (for example "Model").
     app.tr_label(&label).to_string()
@@ -1477,14 +1482,15 @@ const TAB_HANDLES: ribbon::TabHandles<'static> =
 pub(crate) const RENDER_JOBS: [&str; 2] = ["render.start", "render.cancel"];
 
 /// Plugin workspaces draw a separate, manifest-owned ribbon.
-pub(crate) fn builtin_ribbon_tabs(app: &SolveApp) -> Vec<&'static str> {
+pub(crate) fn builtin_ribbon_tabs(app: &SolveApp) -> Vec<&str> {
     if crate::plugin_workspaces::active_id(app).is_some() { Vec::new() } else { crate::workspace::visible_tabs(app) }
 }
 
 /// Returns `Some(already shown)` when a tab was clicked.
 fn ribbon_tabs(app: &mut SolveApp, ui: &mut egui::Ui, row: Rect) -> Option<bool> {
     let t = Tokens::get();
-    let ids = builtin_ribbon_tabs(app);
+    let owned: Vec<String> = builtin_ribbon_tabs(app).into_iter().map(str::to_owned).collect();
+    let ids: Vec<&str> = owned.iter().map(String::as_str).collect();
     let labels: Vec<String> = ids.iter().map(|tab| tab_title(app, tab)).collect();
     let render = crate::render_workspace::active(app);
     // The application bar may hold the search field instead ([`HeaderLayout`]): the tabs then
@@ -1505,6 +1511,7 @@ fn ribbon_tabs(app: &mut SolveApp, ui: &mut egui::Ui, row: Rect) -> Option<bool>
                 .map(|(id, label)| ribbon::Tab {
                     id,
                     label,
+                    icon: crate::plugin_menu::tab_icon(app, id),
                     accent: crate::workspace::tab_accent(&t, id),
                     contextual: contextual_tab(app, id),
                     aliases: tab_aliases(id),
@@ -1978,11 +1985,14 @@ impl<'n> RibbonPanels<'n> {
         let exit = panels
             .last()
             .is_some_and(|p| children(p.section).iter().any(|s| matches!(s.kind, NodeKind::ActionSet { purpose: ActionSetPurpose::Exit, .. })));
-        let all = if tab == "MODEL" { crate::plugin_menu::ribbon_buttons(app) } else { Vec::new() };
+        let all = crate::plugin_menu::ribbon_buttons_for_tab(app, tab);
         // Declared plugin group buttons remain as upstream; only individual commands
         // use the personal unpinned list.
-        let buttons: Vec<_> =
-            all.iter().filter(|b| !b.id.starts_with(crate::plugin_menu::RIBBON_PREFIX) || app.toolbar_custom.plugin_pinned(&b.id)).cloned().collect();
+        let buttons: Vec<_> = all
+            .iter()
+            .filter(|b| !b.id.starts_with(crate::plugin_menu::RIBBON_PREFIX) || tab != "MODEL" || app.toolbar_custom.plugin_pinned(&b.id))
+            .cloned()
+            .collect();
         let plugins = (!all.is_empty()).then(|| PluginGroup {
             label: tr!(app, "ui.plugins").to_string(),
             tip: format!("{} ({})", tr!(app, "ui.plugins"), all.len()),

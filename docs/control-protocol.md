@@ -1806,3 +1806,8 @@ the close and keeps every remaining tab open, including tabs already saved succe
 `engine.execute` save commands continue to require paths and never open pickers.
 With `ui.prefs {"save_prompt_one_at_a_time":true}`, the previous individual prompts
 are used instead (default: false). One unsaved target always uses the original prompt.
+
+Plugin-owned Design ribbon tabs use `ui.set {"tab":"<label> · <plugin-id>"}`.
+The stable key is exposed by the tab handles (`tab:<key>`); the displayed label includes a
+translated plugin badge. For example, the Joinery fixture uses `Joinery · joinery`.
+This uses the existing `tab` parameter and never runs a plugin entry.

@@ -232,6 +232,7 @@ pub const CAPABILITIES: &[(&str, (u32, u32))] = &[
     ("shaders", (0, 2)),
     ("storage", (0, 1)),
     ("themes", (0, 1)),
+    ("tools", (0, 1)),
     ("ui", (0, 1)),
     ("user-storage", (0, 1)),
 ];
@@ -1018,6 +1019,9 @@ pub struct RuntimeManifest {
     /// Explicit ribbon menus. Entries not named here keep their individual buttons.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ribbon_groups: Vec<RibbonGroup>,
+    /// One host-drawn Design tab, requiring tools@0.1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ribbon_tab: Option<RibbonTab>,
     /// Opt-in notifications, under capability `design@0.1`. Missing for existing packages.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub listeners: Vec<Listener>,
@@ -1040,6 +1044,17 @@ pub struct RuntimeManifest {
     /// runtime declares no entries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screen: Option<screen::ScreenSpec>,
+}
+
+/// One host-owned tab. Artwork uses the same package SVG policy as entry icons.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RibbonTab {
+    pub name: String,
+    #[serde(default)]
+    pub after: Option<String>,
+    #[serde(default)]
+    pub icon: Option<String>,
 }
 
 /// A plugin's opt-in ribbon button and the entries its menu lists, in order.
@@ -1097,6 +1112,9 @@ impl RuntimeManifest {
     pub fn validate(&self) -> Result<()> {
         if !valid_id(self.module.strip_suffix(".wasm").unwrap_or("")) {
             return Err(invalid("runtime.module", "must be one lowercase .wasm file name"));
+        }
+        if self.ribbon_tab.is_some() && (self.screen.is_some() || self.is_importer() || self.is_exporter()) {
+            return Err(invalid("runtime.ribbon_tab", "requires ordinary command entries"));
         }
         if let Some(screen) = &self.screen {
             // A screen runs no entries and no app commands: it only draws what it is asked to.
@@ -1181,6 +1199,23 @@ impl RuntimeManifest {
             }
         }
         self.validate_ribbon_groups()?;
+        if let Some(tab) = &self.ribbon_tab {
+            if !plain(&tab.name, 80) || tab.after.as_ref().is_some_and(|v| !plain(v, 80)) {
+                return Err(invalid("runtime.ribbon_tab", "name and after require 1..80 printable characters"));
+            }
+            for group in &self.ribbon_groups {
+                let own = |entry: &Entry| {
+                    entry.slots.iter().any(|slot| matches!(slot, UiSlot::Ribbon { name, .. } if name.trim().eq_ignore_ascii_case(tab.name.trim())))
+                };
+                let count = self.entries.iter().filter(|e| group.entries.contains(&e.name) && own(e)).count();
+                if count > 0 && count != group.entries.iter().filter(|name| name.as_str() != "-").count() {
+                    return Err(invalid("runtime.ribbon_groups", "a group cannot mix own-tab entries and other placements"));
+                }
+            }
+            if tab.icon.as_deref().is_some_and(|v| !valid_icon_path(v)) {
+                return Err(invalid("runtime.ribbon_tab.icon", "requires a package-relative SVG path"));
+            }
+        }
         if self.listeners.len() > 16 {
             return Err(invalid("runtime.listeners", "at most 16 distinct listeners"));
         }
@@ -1676,6 +1711,9 @@ pub fn parse_manifest_with_layouts(
         return Err(invalid("updates.github", "must be a GitHub repository, owner/repo"));
     }
     if let Some(runtime) = &manifest.runtime {
+        if runtime.ribbon_tab.is_some() && !manifest.capabilities.iter().any(|c| c == "tools@0.1") {
+            return Err(invalid("runtime.ribbon_tab", "requires capability tools@0.1"));
+        }
         if runtime.entries.iter().any(|entry| entry.dialog_hook) && !manifest.capabilities.iter().any(|c| c.starts_with("dialog@")) {
             return Err(invalid("capabilities", "a dialog hook needs the dialog capability: dialog@0.1"));
         }
