@@ -1120,7 +1120,8 @@ given.
   One of them is a smaller round on an edge between two cylinders square to a plane whose whole
   rim is rounded with the larger radius, the three edges of one convexity. The rim goes first;
   its mitre above the wall leaves along the walls' common ruling and ends where the rails cross
-  on the plane, and the smaller round runs on along it to that point, by its definition (§2.3).
+  on the plane, and the smaller round runs on along it to that point, by its definition where the
+  two rim rounds share one profile (§2.3; where their nets do not, it is skinned as before).
   That corner needs no setback, which a neighbouring mitre of the same rim could cut off. A swept
   turn asked for keeps the Setback.
 - **Default setback: max(1.5 r, contact-line minimum + 0.25 r)**, grown automatically to the
