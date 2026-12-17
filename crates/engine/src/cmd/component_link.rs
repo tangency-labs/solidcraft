@@ -5451,10 +5451,11 @@ fn apply_evaluated_link(
     } else {
         None
     };
+    let mut next_unsettled: Option<std::collections::BTreeSet<usize>> = None;
     let identity_places = if !same && !old_names.is_empty() {
         match ctx.realign.as_deref_mut() {
             Some(r) if r.names && link.is_design() => {
-                check::identity_places(r, comp, &cname, old, &eval.import, &file.display().to_string(), &old_names, &eval.body_names)
+                check::identity_places(r, comp, &cname, old, &eval.import, &file.display().to_string(), &old_names, &eval.body_names, &link.unsettled)
             }
             _ => None,
         }
@@ -5498,6 +5499,21 @@ fn apply_evaluated_link(
                     &eval.faces,
                     identity_places.as_deref(),
                 );
+                if let Some(places) = &identity_places {
+                    next_unsettled = Some(places.iter().enumerate().filter(|(_, p)| p.is_none()).map(|(j, _)| j).collect());
+                } else if !link.unsettled.is_empty() {
+                    next_unsettled = Some(
+                        out.old_slots
+                            .iter()
+                            .enumerate()
+                            .filter(|(j, p)| match p {
+                                None => out.body_names.get(*j) != new_source_names.get(*j),
+                                Some(i) => link.unsettled.contains(i) && out.body_names.get(*j) != new_source_names.get(*j),
+                            })
+                            .map(|(j, _)| j)
+                            .collect(),
+                    );
+                }
                 f.body_names = out.body_names;
                 realigned = Some((out.inherited, out.removed));
             }
@@ -5505,6 +5521,11 @@ fn apply_evaluated_link(
         }
         // A link made before the design's face names were kept gets them here.
         f.link_faces = eval.faces;
+    }
+    if let Some(next_unsettled) = next_unsettled
+        && let Some(kept) = ctx.s.doc_mut().links.get_mut(&comp)
+    {
+        kept.unsettled = next_unsettled;
     }
     if realigned.is_some() || (!same && old_names.is_empty()) {
         ctx.realigned_features.insert(link.feature);
@@ -8446,13 +8467,20 @@ enum ListEntry {
 /// `component.links`: every linked component with its design file, whether the file is there and
 /// still what this design last read, and how the link keeps the design.
 fn list_links(s: &mut Session, _p: &Value) -> Result<Value> {
+    list_links_for(s, None)
+}
+
+pub(super) fn list_links_for(s: &mut Session, only: Option<u64>) -> Result<Value> {
     let own = s.path.as_deref();
     let comp_names: std::collections::HashMap<u64, String> = s.doc.components.iter().map(|c| (c.id, c.name.clone())).collect();
-    let mut entries: Vec<ListEntry> = Vec::with_capacity(s.doc.links.len());
+    let mut entries: Vec<ListEntry> = Vec::with_capacity(if only.is_some() { 1 } else { s.doc.links.len() });
     let mut unique_shown: Vec<String> = Vec::new();
     let mut seen_shown = std::collections::HashSet::new();
 
     for (&c, l) in &s.doc.links {
+        if only.is_some_and(|want| want != c) {
+            continue;
+        }
         let name = comp_names.get(&c).cloned();
         // A design that came from this session has no file: it is not looked for.
         if l.path.is_empty() {
@@ -8460,15 +8488,17 @@ fn list_links(s: &mut Session, _p: &Value) -> Result<Value> {
             continue;
         }
         let file = resolve(own, &l.path);
+        let kicad_board = l.importer.as_ref().is_some_and(solidcraft_doc::LinkImporter::is_kicad);
+        let target = if kicad_board { solidcraft_io::kicad_board_path(&file).unwrap_or_else(|_| file.clone()) } else { file.clone() };
         let path = stored(own, &file);
-        let shown = file.to_string_lossy().into_owned();
+        let shown = target.to_string_lossy().into_owned();
         let importer = link_source(s, l);
         // A refused path is not looked for at all: on Windows asking whether a file on
         // `\\host\share` exists already connects to the host.
-        match link_refusal(own, &l.path) {
+        match link_refusal(own, &l.path).or_else(|| if kicad_board { link_refusal(own, &shown) } else { None }) {
             None => {
                 if l.importer.is_some()
-                    && let Some(reason) = importer_file_refusal(s, &file)
+                    && let Some(reason) = importer_file_refusal(s, &file).or_else(|| kicad_board.then(|| importer_file_refusal(s, &target)).flatten())
                 {
                     // Not read, not even hashed: an importer's file outside the design's folder
                     // waits for its folder to be allowed.
@@ -8484,7 +8514,7 @@ fn list_links(s: &mut Session, _p: &Value) -> Result<Value> {
                     configuration: l.configuration,
                     importer,
                     path,
-                    abs: absolute(&file),
+                    abs: absolute(&target),
                     shown,
                     any: l.importer.is_some(),
                     kept_sha256: l.file_sha256.clone(),
@@ -8732,7 +8762,11 @@ fn list_links(s: &mut Session, _p: &Value) -> Result<Value> {
             }
         })
         .collect();
-    s.last_link_stamps = recorded_stamps;
+    if only.is_some() {
+        s.last_link_stamps.extend(recorded_stamps);
+    } else {
+        s.last_link_stamps = recorded_stamps;
+    }
     for (component, path, digest, read) in observations {
         crate::plugin::record_link_change(s, component, path, digest, read);
     }

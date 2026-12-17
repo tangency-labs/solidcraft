@@ -532,11 +532,11 @@ fn linked_bodies_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 fn dry_run_schema(_: &mut SchemaGenerator) -> Schema {
-    schemars::json_schema!({"type": "boolean"})
+    schemars::json_schema!({"type": ["boolean", "null"]})
 }
 
 fn realign_schema(_: &mut SchemaGenerator) -> Schema {
-    schemars::json_schema!({"type": "string", "enum": ["names", "materials", "all"]})
+    schemars::json_schema!({"type": ["string", "null"], "enum": ["names", "materials", "all", null]})
 }
 
 /// `component.update_links`' parameters: [`UpdateLinksKeys`], with `component` and `components`
@@ -1067,7 +1067,8 @@ pub enum LinkCheckStatus {
     /// The file is what the link last read, but a body here differs from the file's, or a
     /// material it uses is missing from this design.
     Diverged,
-    /// Not compared: the file can't be read, is not a design, or the link holds no bodies.
+    /// Not compared: the file can't be read, is not a design, the link holds no bodies, or it has
+    /// no saved file digest to verify whether the file changed.
     Unchecked,
 }
 

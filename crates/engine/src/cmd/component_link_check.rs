@@ -255,7 +255,13 @@ pub(super) fn links_check(s: &mut Session, p: &Value) -> Result<Value> {
     // A linked design saved without the bodies of its own links reads them as it opens.
     let _reading = Opening::enter(s.path.as_deref(), LinkedRead::All);
     // Which files are no longer what their link read is `component.links`' own comparison.
-    let listing = list_links(s, &json!({}))?;
+    let listing = super::list_links_for(s, only)?;
+    let changed_by_comp: std::collections::HashMap<u64, bool> = listing["links"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| Some((entry["component"].as_u64()?, entry["changed"].as_bool()?)))
+        .collect();
     let s = &*s;
     let validation = s.validation();
     let mut links = Vec::new();
@@ -266,10 +272,7 @@ pub(super) fn links_check(s: &mut Session, p: &Value) -> Result<Value> {
         if solidcraft_doc::progress::cancelled() {
             break;
         }
-        let changed = listing["links"]
-            .as_array()
-            .and_then(|all| all.iter().find(|entry| entry["component"].as_u64() == Some(*comp)))
-            .and_then(|entry| entry["changed"].as_bool());
+        let changed = changed_by_comp.get(comp).copied();
         links.push(check_link(s, *comp, link, changed, validation));
     }
     reply(cmd, LinksCheckResult { links, param_warnings: Vec::new() })
@@ -292,13 +295,16 @@ fn check_link(s: &Session, comp: u64, link: &DesignLink, changed: Option<bool>, 
     };
     match compare(s, comp, link, validation, &mut check) {
         Ok(()) => {
-            check.status = if changed == Some(true) {
-                LinkCheckStatus::Stale
-            } else if check.diverged.is_empty() && check.missing_materials.is_empty() {
-                LinkCheckStatus::Clean
+            if changed == Some(true) {
+                check.status = LinkCheckStatus::Stale;
+            } else if !check.diverged.is_empty() || !check.missing_materials.is_empty() {
+                check.status = LinkCheckStatus::Diverged;
+            } else if changed == Some(false) {
+                check.status = LinkCheckStatus::Clean;
             } else {
-                LinkCheckStatus::Diverged
-            };
+                check.status = LinkCheckStatus::Unchecked;
+                check.reason = Some("the link has no saved file digest, so whether the file changed since it was last read cannot be told".into());
+            }
         }
         Err(why) => {
             // A file that changed is stale whether or not its bodies can be compared.
@@ -511,6 +517,7 @@ pub(super) fn realign_request(p: &Value, cmd: &str) -> Result<(RealignState, boo
 /// is had in `old_names` when the link last read it, told by its name or its geometry
 /// ([`pair_bodies`]); `None` for a body nothing says. Notes what it followed and what it refused.
 /// `None` when the held bodies' names cannot be read, or are not one to each of `old_names`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn identity_places(
     state: &mut RealignState,
     comp: u64,
@@ -520,6 +527,7 @@ pub(super) fn identity_places(
     file: &str,
     old_names: &[String],
     new_names: &[String],
+    prior_unsettled: &std::collections::BTreeSet<usize>,
 ) -> Option<Vec<Option<usize>>> {
     let was = old_source_body_names(&old.0, old.1.as_deref(), file, solidcraft_io::StepNames::default(), false)?;
     if was.len() != old_names.len() {
@@ -529,22 +537,40 @@ pub(super) fn identity_places(
     let new_held = held_of_import(new_import, new_names.to_vec());
     let pairing = pair_bodies(&old_held, &new_held);
     let mut places: Vec<Option<usize>> = vec![None; new_held.len()];
+    let mut carried_unsettled: Vec<String> = Vec::new();
     for &(i, j, via) in &pairing.pairs {
+        let (Some(before), Some(after)) = (old_held.get(i), new_held.get(j)) else { continue };
+        let local = old_names.get(i).filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| before.name.clone());
+        // If an earlier update already lost this slot's assembly identity, matching the previous
+        // source payload's geometry to the new source does not prove which assembly body sits here
+        // unless the new source body matches the assembly body's own name.
+        if prior_unsettled.contains(&i) && local != after.name {
+            state.unsettled.insert((comp, j));
+            carried_unsettled.push(local);
+            carried_unsettled.push(after.name.clone());
+            continue;
+        }
         if let Some(place) = places.get_mut(j) {
             *place = Some(i);
         }
-        let (Some(before), Some(after)) = (old_held.get(i), new_held.get(j)) else { continue };
         if i != j || before.name != after.name {
-            let carried = old_names.get(i).filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| before.name.clone());
             state.events.push(Event::Followed {
                 component: comp,
                 name: cname.to_string(),
-                body: carried,
+                body: local,
                 was: before.name.clone(),
                 now: after.name.clone(),
                 via,
             });
         }
+    }
+    if !carried_unsettled.is_empty() {
+        state.events.push(Event::Refused {
+            component: comp,
+            name: cname.to_string(),
+            bodies: carried_unsettled,
+            reason: "an earlier update could not tell which body of the design these were, and nothing since tells which is which".into(),
+        });
     }
     for (i, _, named) in &pairing.ambiguous {
         let mut bodies: Vec<String> = old_held.get(*i).map(|b| b.name.clone()).into_iter().collect();
@@ -670,21 +696,47 @@ fn rename_bodies(
     };
     // Measured only when some body is to take another name.
     let mut alike: Option<HashSet<usize>> = None;
+    let mut settled_slots: Vec<usize> = Vec::new();
     let mut blocked: Vec<(String, String, String)> = Vec::new();
     for (slot, source) in sources.iter().enumerate() {
         let to = source.trim();
         let Some(from) = assembly.get(slot).filter(|n| !n.is_empty() && alive.contains(n.as_str())).cloned() else { continue };
-        if to.is_empty() || from == to || unsettled.contains(&slot) {
+        if to.is_empty() || from == to {
+            if from == to && link.unsettled.contains(&slot) {
+                settled_slots.push(slot);
+            }
+            continue;
+        }
+        if unsettled.contains(&slot) {
             continue;
         }
         // Only its place tells such a body from its lookalike, and an update that could not tell
         // them apart left it at the place it had: the place is no evidence of which it is, on that
         // update or a later one that finds the file unchanged.
         if alike.get_or_insert_with(|| lookalikes(&payload_shapes(step, records.as_deref()).unwrap_or_default())).contains(&slot) {
-            refused.push(refusal(from, to.to_string(), "the design holds a body of the same volume and centre of mass, and nothing tells which of them it is"));
+            refused.push(refusal(
+                from,
+                to.to_string(),
+                "the design holds a body of the same volume and centre of mass, and nothing tells which of them it is",
+            ));
+            continue;
+        }
+        if link.unsettled.contains(&slot) {
+            refused.push(refusal(
+                from,
+                to.to_string(),
+                "an earlier update could not tell which body of the design this is, and nothing since tells which it is",
+            ));
             continue;
         }
         blocked.push((from, to.to_string(), String::new()));
+    }
+    if !settled_slots.is_empty()
+        && let Some(kept) = s.doc_mut().links.get_mut(&comp)
+    {
+        for slot in settled_slots {
+            kept.unsettled.remove(&slot);
+        }
     }
     // A name another body has now may be free once that body is renamed (a chain): go on while
     // some rename goes through.
@@ -726,8 +778,13 @@ fn rename_bodies(
     let mark = changes.len();
     let mut staged: Vec<(String, String, String)> = Vec::new();
     let mut failure: Option<String> = None;
+    let mut reserved: HashSet<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    reserved.extend(blocked.iter().map(|(_, to, _)| to.clone()));
     for (from, to, _) in &blocked {
-        let aside = format!("{from} (renaming)");
+        let mut aside = format!("{from} (renaming)");
+        if !reserved.insert(aside.clone()) {
+            aside = (2..).map(|n| format!("{from} (renaming {n})")).find(|candidate| reserved.insert(candidate.clone())).unwrap_or(aside);
+        }
         match rename_now(s, from, &aside) {
             Ok(()) => staged.push((from.clone(), aside, to.clone())),
             Err(why) => {

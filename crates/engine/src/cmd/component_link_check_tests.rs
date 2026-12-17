@@ -223,11 +223,12 @@ fn realign_names_keeps_what_each_body_carries_when_the_child_lists_them_in_anoth
     let v1 = [("PartA", 10, 0, "Aluminum"), ("PartB", 20, 50, "Steel"), ("PartC", 30, 100, "Brass")];
     let (dir, file, mut s, component) = linked("realign-reordered", &v1);
     run(&mut s, "body.rename", json!({"body": "PartB", "name": "Bracket"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Bracket"], "material": "Copper"}));
     // Every body renamed and the list turned round: only the geometry tells which is which.
     change(&dir, &file, |p| boxes(p, &[("Gamma", 30, 100, "Brass"), ("Alpha", 10, 0, "Aluminum"), ("Beta", 20, 50, "Steel")]));
     let updated = run(&mut s, "component.update_links", json!({"realign": "names"}));
     assert_eq!(updated["refused"], Value::Null, "{updated}");
-    let want = [("Alpha", (1000, "Aluminum")), ("Beta", (8000, "Steel")), ("Gamma", (27000, "Brass"))];
+    let want = [("Alpha", (1000, "Aluminum")), ("Beta", (8000, "Copper")), ("Gamma", (27000, "Brass"))];
     assert_eq!(bodies_of(&s, component), BTreeMap::from(want.map(|(n, (v, m))| (n.to_string(), (v, m.to_string())))), "{updated}");
     assert_eq!(kinds(&updated).iter().filter(|k| *k == "name").count(), 3, "{updated}");
     let _ = std::fs::remove_dir_all(dir);
@@ -390,6 +391,125 @@ fn realign_names_resolves_a_swap_of_names() {
 }
 
 #[test]
+fn ambiguity_report_caps_named_candidates_on_large_twin_links() {
+    let dir = folder("ambiguous-cap");
+    let file = dir.join("child.sc");
+    let build = |path: &Path, prefix: &str| {
+        let mut c = Session::default();
+        for i in 1..=12 {
+            let name = format!("{prefix}{i:02}");
+            run(&mut c, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": name, "operation": "new"}));
+        }
+        run(&mut c, "file.save", json!({"path": path}));
+    };
+    build(&file, "Old");
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": file, "name": "Sub"}));
+    change(&dir, &file, |p| build(p, "New"));
+    let updated = run(&mut s, "component.update_links", json!({"realign": "names"}));
+    let refused = updated["refused"].as_array().expect("ambiguous twins refused");
+    assert!(!refused.is_empty(), "{updated}");
+    assert!(
+        refused.iter().any(|r| r["reason"].as_str().is_some_and(|why| why.contains("and 4 more"))),
+        "expected candidate summary capped at 8 (`and 4 more`): {updated}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_shape_keeping_its_volume_and_center_reports_geometry_drift() {
+    let dir = folder("same-vol-com");
+    let file = dir.join("child.sc");
+    let save_box = |path: &Path, dims: [f64; 3], corner: [f64; 3]| {
+        let mut c = Session::default();
+        run(&mut c, "solid.box", json!({"length": dims[0], "width": dims[1], "height": dims[2], "corner": corner, "body_name": "Block"}));
+        run(&mut c, "material.assign", json!({"bodies": ["Block"], "material": "Steel"}));
+        run(&mut c, "file.save", json!({"path": path}));
+    };
+    save_box(&file, [10.0, 10.0, 10.0], [-5.0, -5.0, -5.0]);
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": file, "name": "Sub"}));
+    // Exact same volume (1000 mm³) and centroid ([0, 0, 0]), but different box proportions.
+    change(&dir, &file, |p| save_box(p, [20.0, 10.0, 5.0], [-10.0, -5.0, -2.5]));
+    let checked = run(&mut s, "component.links_check", json!({}));
+    let link = &checked["links"][0];
+    assert_eq!(link["diverged"], json!(["geometry"]), "{checked}");
+    assert_eq!(link["bodies"][0]["differs"], json!(["geometry"]), "{checked}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn unsettled_twins_stay_refused_on_repeated_updates_even_when_payload_shapes_differ() {
+    let dir = folder("unsettled-repeat");
+    let file = dir.join("child.sc");
+    twins(&file, "TwinA", "TwinB");
+    let mut s = Session::default();
+    let component = run(&mut s, "component.insert_design", json!({"path": file, "name": "Sub"}))["component"].as_u64().unwrap();
+    // One twin still matches TwinA/TwinB (ambiguous) and the other becomes an unrelated size (unmatched).
+    change(&dir, &file, |p| {
+        let mut c = Session::default();
+        run(&mut c, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "NewA", "operation": "new"}));
+        run(&mut c, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "NewB", "operation": "new"}));
+        run(&mut c, "file.save", json!({"path": p}));
+    });
+    let first = run(&mut s, "component.update_links", json!({"realign": "names"}));
+    assert!(first["refused"].is_array(), "{first}");
+    assert_eq!(names_of(&s, component), ["TwinA", "TwinB"], "{first}");
+
+    // Repeating with the file unchanged must still refuse both unsettled slots.
+    let second = run(&mut s, "component.update_links", json!({"realign": "names"}));
+    let refused = second["refused"].as_array().expect("unsettled slots must stay refused");
+    assert_eq!(refused.len(), 2, "{second}");
+    assert!(!kinds(&second).iter().any(|k| k == "name"), "{second}");
+    assert_eq!(names_of(&s, component), ["TwinA", "TwinB"], "{second}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn realign_materials_adopts_a_renamed_material_with_the_same_density() {
+    let dir = folder("renamed-material");
+    let file = dir.join("child.sc");
+    defined(&file, "Plate", "Alloy A", 4.2);
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": file, "name": "Sub"}));
+    assert_eq!(s.doc.body_material("Plate"), "Alloy A");
+
+    change(&dir, &file, |p| defined(p, "Plate", "Alloy B", 4.2));
+    let updated = run(&mut s, "component.update_links", json!({"realign": "materials"}));
+    assert_eq!(updated["refused"], Value::Null, "{updated}");
+    assert_eq!(s.doc.body_material("Plate"), "Alloy B", "{updated}");
+    assert_eq!(run(&mut s, "component.links_check", json!({}))["links"][0]["status"], "clean");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn links_check_reports_unchecked_when_file_digest_is_missing() {
+    let (dir, _, mut s, component) = linked("missing-digest", &V1);
+    s.doc_mut().links.get_mut(&component).unwrap().file_sha256 = None;
+    let checked = run(&mut s, "component.links_check", json!({}));
+    assert_eq!(checked["links"][0]["status"], "unchecked", "{checked}");
+    assert!(checked["links"][0]["reason"].is_string(), "{checked}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn swap_staging_skips_taken_renaming_temporary_name() {
+    let dir = folder("swap-temp-taken");
+    let file = dir.join("child.sc");
+    boxes(&file, &V1);
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "body_name": "Plate (renaming)", "corner": [500, 0, 0]}));
+    let component = run(&mut s, "component.insert_design", json!({"path": file, "name": "Sub"}))["component"].as_u64().unwrap();
+    run(&mut s, "body.rename", json!({"body": "Plate", "name": "Tmp"}));
+    run(&mut s, "body.rename", json!({"body": "Lid", "name": "Plate"}));
+    run(&mut s, "body.rename", json!({"body": "Tmp", "name": "Lid"}));
+    let updated = run(&mut s, "component.update_links", json!({"realign": "names"}));
+    assert_eq!(updated["refused"], Value::Null, "{updated}");
+    assert_eq!(names_of(&s, component), ["Lid", "Plate"], "{updated}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn a_rename_blocked_by_a_body_that_stays_is_refused_not_stepped_aside() {
     let dir = folder("blocked");
     let file = dir.join("child.sc");
@@ -420,5 +540,124 @@ fn realign_names_follows_a_renamed_body_when_the_child_also_adds_one() {
     assert_eq!(change_of(&updated, "name")["to"], "Base", "{updated}");
     let want = [("Base", (1000, "Brass")), ("Extra", (27000, "Steel")), ("Lid", (8000, "Aluminum"))];
     assert_eq!(bodies_of(&s, component), BTreeMap::from(want.map(|(n, (v, m))| (n.to_string(), (v, m.to_string())))), "{updated}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn ambiguity_report_caps_named_candidates_on_large_twin_links() {
+    let dir = folder("ambiguous-cap");
+    let file = dir.join("child.sc");
+    let build = |path: &Path, prefix: &str| {
+        let mut c = Session::default();
+        for i in 1..=12 {
+            let name = format!("{prefix}{i:02}");
+            run(&mut c, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": name, "operation": "new"}));
+        }
+        run(&mut c, "file.save", json!({"path": path}));
+    };
+    build(&file, "Old");
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": file, "name": "Sub"}));
+    change(&dir, &file, |p| build(p, "New"));
+    let updated = run(&mut s, "component.update_links", json!({"realign": "names"}));
+    let refused = updated["refused"].as_array().expect("ambiguous twins refused");
+    assert!(!refused.is_empty(), "{updated}");
+    assert!(
+        refused.iter().any(|r| r["reason"].as_str().is_some_and(|why| why.contains("and 4 more"))),
+        "expected candidate summary capped at 8 (`and 4 more`): {updated}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_shape_keeping_its_volume_and_center_reports_geometry_drift() {
+    let dir = folder("same-vol-com");
+    let file = dir.join("child.sc");
+    let save_box = |path: &Path, dims: [f64; 3], corner: [f64; 3]| {
+        let mut c = Session::default();
+        run(&mut c, "solid.box", json!({"length": dims[0], "width": dims[1], "height": dims[2], "corner": corner, "body_name": "Block"}));
+        run(&mut c, "material.assign", json!({"bodies": ["Block"], "material": "Steel"}));
+        run(&mut c, "file.save", json!({"path": path}));
+    };
+    save_box(&file, [10.0, 10.0, 10.0], [-5.0, -5.0, -5.0]);
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": file, "name": "Sub"}));
+    // Exact same volume (1000 mm³) and centroid ([0, 0, 0]), but different box proportions.
+    change(&dir, &file, |p| save_box(p, [20.0, 10.0, 5.0], [-10.0, -5.0, -2.5]));
+    let checked = run(&mut s, "component.links_check", json!({}));
+    let link = &checked["links"][0];
+    assert_eq!(link["diverged"], json!(["geometry"]), "{checked}");
+    assert_eq!(link["bodies"][0]["differs"], json!(["geometry"]), "{checked}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn unsettled_twins_stay_refused_on_repeated_updates_even_when_payload_shapes_differ() {
+    let dir = folder("unsettled-repeat");
+    let file = dir.join("child.sc");
+    twins(&file, "TwinA", "TwinB");
+    let mut s = Session::default();
+    let component = run(&mut s, "component.insert_design", json!({"path": file, "name": "Sub"}))["component"].as_u64().unwrap();
+    // One twin still matches TwinA/TwinB (ambiguous) and the other becomes an unrelated size (unmatched).
+    change(&dir, &file, |p| {
+        let mut c = Session::default();
+        run(&mut c, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "NewA", "operation": "new"}));
+        run(&mut c, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "NewB", "operation": "new"}));
+        run(&mut c, "file.save", json!({"path": p}));
+    });
+    let first = run(&mut s, "component.update_links", json!({"realign": "names"}));
+    assert!(first["refused"].is_array(), "{first}");
+    assert_eq!(names_of(&s, component), ["TwinA", "TwinB"], "{first}");
+
+    // Repeating with the file unchanged must still refuse both unsettled slots.
+    let second = run(&mut s, "component.update_links", json!({"realign": "names"}));
+    let refused = second["refused"].as_array().expect("unsettled slots must stay refused");
+    assert_eq!(refused.len(), 2, "{second}");
+    assert!(!kinds(&second).iter().any(|k| k == "name"), "{second}");
+    assert_eq!(names_of(&s, component), ["TwinA", "TwinB"], "{second}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn realign_materials_adopts_a_renamed_material_with_the_same_density() {
+    let dir = folder("renamed-material");
+    let file = dir.join("child.sc");
+    defined(&file, "Plate", "Alloy A", 4.2);
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": file, "name": "Sub"}));
+    assert_eq!(s.doc.body_material("Plate"), "Alloy A");
+
+    change(&dir, &file, |p| defined(p, "Plate", "Alloy B", 4.2));
+    let updated = run(&mut s, "component.update_links", json!({"realign": "materials"}));
+    assert_eq!(updated["refused"], Value::Null, "{updated}");
+    assert_eq!(s.doc.body_material("Plate"), "Alloy B", "{updated}");
+    assert_eq!(run(&mut s, "component.links_check", json!({}))["links"][0]["status"], "clean");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn links_check_reports_unchecked_when_file_digest_is_missing() {
+    let (dir, _, mut s, component) = linked("missing-digest", &V1);
+    s.doc_mut().links.get_mut(&component).unwrap().file_sha256 = None;
+    let checked = run(&mut s, "component.links_check", json!({}));
+    assert_eq!(checked["links"][0]["status"], "unchecked", "{checked}");
+    assert!(checked["links"][0]["reason"].is_string(), "{checked}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn swap_staging_skips_taken_renaming_temporary_name() {
+    let dir = folder("swap-temp-taken");
+    let file = dir.join("child.sc");
+    boxes(&file, &V1);
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "body_name": "Plate (renaming)", "corner": [500, 0, 0]}));
+    let component = run(&mut s, "component.insert_design", json!({"path": file, "name": "Sub"}))["component"].as_u64().unwrap();
+    run(&mut s, "body.rename", json!({"body": "Plate", "name": "Tmp"}));
+    run(&mut s, "body.rename", json!({"body": "Lid", "name": "Plate"}));
+    run(&mut s, "body.rename", json!({"body": "Tmp", "name": "Lid"}));
+    let updated = run(&mut s, "component.update_links", json!({"realign": "names"}));
+    assert_eq!(updated["refused"], Value::Null, "{updated}");
+    assert_eq!(names_of(&s, component), ["Lid", "Plate"], "{updated}");
     let _ = std::fs::remove_dir_all(dir);
 }
