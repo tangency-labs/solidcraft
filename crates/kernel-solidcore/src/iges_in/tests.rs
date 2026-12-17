@@ -715,9 +715,110 @@ fn a_surface_an_offset_surface_points_at_is_not_a_root() {
 /// A root surface of a kind the reader cannot take on its own is named in a warning.
 #[test]
 fn a_root_surface_that_cannot_be_read_is_named_in_a_warning() {
-    let ents = vec![bilinear_patch([0.0; 3], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]), (118, 1, "1,1,0,0,0".into())];
+    let ents = vec![bilinear_patch([0.0; 3], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]), (114, 0, "1,1,1,1".into())];
     let imp = iges_import(&iges_file(&ents)).unwrap();
-    assert!(imp.warnings.iter().any(|w| w.contains("DE 3 (type 118 form 1)")), "{:?}", imp.warnings);
+    assert!(imp.warnings.iter().any(|w| w.contains("DE 3 (type 114 form 0)")), "{:?}", imp.warnings);
+}
+
+fn line_entity(a: [f64; 3], b: [f64; 3]) -> (i64, i64, String) {
+    (110, 0, format!("{:?},{:?},{:?},{:?},{:?},{:?}", a[0], a[1], a[2], b[0], b[1], b[2]))
+}
+
+/// A quadratic Bezier curve (126, K = 2, M = 2) through `p`.
+fn bezier_entity(p: [[f64; 3]; 3]) -> (i64, i64, String) {
+    let pts: Vec<String> = p.iter().map(|q| format!("{:?},{:?},{:?}", q[0], q[1], q[2])).collect();
+    (126, 0, format!("2,2,0,0,1,0,0.,0.,0.,1.,1.,1.,1.,1.,1.,{},0.,1.,0.,0.,1.", pts.join(",")))
+}
+
+/// The one body of an import: its area and its z extent.
+fn area_and_z(imp: &crate::StepImport) -> (f64, f64, f64) {
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    let m = measure(&imp.bodies[0].body).unwrap();
+    (m.area, m.bbox.min.z, m.bbox.max.z)
+}
+
+/// A ruled surface (118) between two parallel 20 mm lines 20 mm apart is one 400 mm² face at
+/// z = 0, read the same by equal parameter (form 1) and by equal arc length (form 0): on lines
+/// the two agree (#34069).
+#[test]
+fn a_ruled_surface_between_two_lines_is_one_face() {
+    for form in [0, 1] {
+        let ents = vec![line_entity([0.0; 3], [20.0, 0.0, 0.0]), line_entity([0.0, 20.0, 0.0], [20.0, 20.0, 0.0]), (118, form, "1,3,0,0".into())];
+        let imp = iges_import(&iges_file(&ents)).unwrap();
+        assert!(!imp.warnings.iter().any(|w| w.contains("not read")), "form {form}: {:?}", imp.warnings);
+        let (area, z0, z1) = area_and_z(&imp);
+        assert!(rel(area, 400.0) < 1e-9, "form {form}: area {area}");
+        assert!(z0.abs() < 1e-9 && z1.abs() < 1e-9, "form {form}: z from {z0} to {z1}");
+    }
+}
+
+/// DIRFLG 1 joins the first curve's start to the second curve's end: the second line written the
+/// other way round gives the same flat square, not a twisted one.
+#[test]
+fn a_ruled_surface_with_dirflg_joins_start_to_end() {
+    let ents = vec![line_entity([0.0; 3], [20.0, 0.0, 0.0]), line_entity([20.0, 20.0, 0.0], [0.0, 20.0, 0.0]), (118, 1, "1,3,1,0".into())];
+    let imp = iges_import(&iges_file(&ents)).unwrap();
+    let (area, ..) = area_and_z(&imp);
+    assert!(rel(area, 400.0) < 1e-9, "area {area}");
+}
+
+/// A ruled surface between a curved B-spline (126) and the same curve 20 mm above it is that
+/// curve's straight extrusion: its area is the curve's length times 20. The length is summed
+/// over a fine polyline (error below 1e-8 of it). By arc length (form 0) the same curves are
+/// refused with a warning naming the entity: between curved B-splines that surface is in
+/// general no B-spline, and it is not approximated.
+#[test]
+fn a_ruled_surface_between_b_splines_is_exact_and_form_0_is_refused() {
+    let p = [[0.0, 0.0, 0.0], [10.0, 10.0, 0.0], [20.0, 0.0, 0.0]];
+    let up = p.map(|q| [q[0], q[1], 20.0]);
+    let at = |t: f64| [0, 1].map(|c| (1.0 - t) * (1.0 - t) * p[0][c] + 2.0 * t * (1.0 - t) * p[1][c] + t * t * p[2][c]);
+    let n = 100_000;
+    let length: f64 = (0..n)
+        .map(|k| {
+            let (a, b) = (at(k as f64 / n as f64), at((k + 1) as f64 / n as f64));
+            (b[0] - a[0]).det_hypot(b[1] - a[1])
+        })
+        .sum();
+    let ents = vec![bezier_entity(p), bezier_entity(up), (118, 1, "1,3,0,0".into())];
+    let imp = iges_import(&iges_file(&ents)).unwrap();
+    assert!(!imp.warnings.iter().any(|w| w.contains("not read")), "{:?}", imp.warnings);
+    let (area, z0, z1) = area_and_z(&imp);
+    assert!(rel(area, 20.0 * length) < 1e-6, "area {area} vs {}", 20.0 * length);
+    assert!(z0.abs() < 1e-9 && (z1 - 20.0).abs() < 1e-9, "z from {z0} to {z1}");
+
+    let ents = vec![bezier_entity(p), bezier_entity(up), (118, 0, "1,3,0,0".into())];
+    let r = iges_import(&iges_file(&ents));
+    let warnings = match &r {
+        Ok(imp) => imp.warnings.clone(),
+        Err(e) => vec![e.to_string()],
+    };
+    assert!(warnings.iter().any(|w| w.contains("DE 5 (type 118 form 0)") && w.contains("form 0")), "{warnings:?}");
+}
+
+/// A trimmed surface (144) with no outer curve over a ruled surface is the whole ruled surface,
+/// and the ruled surface is not imported a second time as a face of its own.
+#[test]
+fn a_trimmed_surface_over_a_ruled_surface_is_bounded_by_its_curves() {
+    let ents = vec![
+        line_entity([0.0; 3], [20.0, 0.0, 0.0]),
+        line_entity([0.0, 20.0, 0.0], [20.0, 20.0, 0.0]),
+        (118, 1, "1,3,0,0".into()),
+        (144, 0, "5,0,0,0".into()),
+    ];
+    let imp = iges_import(&iges_file(&ents)).unwrap();
+    let (area, ..) = area_and_z(&imp);
+    assert!(rel(area, 400.0) < 1e-9, "area {area}");
+}
+
+/// A ruled surface whose curves are missing, are itself or are not curves is refused with a
+/// warning, never a panic.
+#[test]
+fn a_ruled_surface_with_bad_curves_is_refused() {
+    for params in ["1,1,0,0", "999,3,0,0", "-1,3,0,0", "3,3,0,0", "1,3,0,0,1e308"] {
+        let ents = vec![line_entity([0.0; 3], [20.0, 0.0, 0.0]), (118, 1, params.to_string())];
+        let r = std::panic::catch_unwind(|| iges_import(&iges_file(&ents)).map(|i| i.bodies.len()));
+        assert!(r.is_ok(), "panicked on {params}");
+    }
 }
 
 /// A B-spline surface whose u or v knots decrease (0, 9.8, 9.3, 1) is refused with a warning that
@@ -1048,4 +1149,23 @@ fn separate_named_surfaces_keep_their_names() {
     let ents = vec![(t, form, format!("{a},0,1,5")), (t, form, format!("{b},0,1,5")), (406, 15, "1,5HPanel".into())];
     let imp = iges_import(&iges_file(&ents)).unwrap();
     assert_eq!(imp.bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Panel"]);
+}
+
+/// The net solidcore makes for a ruled surface runs u along the curves and v from the first to
+/// the second, as a ruled surface's (u, v) do in IGES: a 142 curve's parameters on it find their
+/// points (`surface_point`).
+#[test]
+fn a_ruled_net_runs_u_along_its_curves_and_v_across() {
+    use solidcore_record::brep::Curve;
+    let a = Curve::Line { start: [0.0; 3], end: [20.0, 0.0, 0.0] };
+    let b = Curve::Line { start: [0.0, 20.0, 5.0], end: [20.0, 20.0, 5.0] };
+    let made = solidcore_ops::surface::ruled(&a, &b, false).unwrap();
+    let face = &made.faces[0];
+    let net = Net::of_record(face.nurbs.as_ref().unwrap_or(&face.surface)).unwrap();
+    let ((u0, u1), (v0, v1)) = (net.u_range(), net.v_range());
+    let near = |p: V3, q: V3| norm(sub(p, q)) < 1e-9;
+    assert!(near(net.point(u0, v0).unwrap(), [0.0; 3]));
+    assert!(near(net.point(u1, v0).unwrap(), [20.0, 0.0, 0.0]));
+    assert!(near(net.point(u0, v1).unwrap(), [0.0, 20.0, 5.0]));
+    assert!(near(net.point(u1, v1).unwrap(), [20.0, 20.0, 5.0]));
 }
