@@ -655,7 +655,7 @@ impl crate::Feature {
             K::ReplaceFace { target, .. } => checked_plane(target, 0)?,
             K::SurfaceExtend { up_to: Some(crate::ExtendTo::Plane(plane)), .. } => checked_plane(plane, 0)?,
             K::Thread { up_to: Some(crate::ThreadLimit::Plane(plane)), .. } => checked_plane(plane, 0)?,
-            K::ConstructionAxis { def } => {
+            K::ConstructionAxis { def, .. } => {
                 for r in def.refs() {
                     checked_geo(r, 0)?;
                 }
@@ -811,7 +811,7 @@ impl crate::Feature {
             K::Thread { up_to: Some(crate::ThreadLimit::Plane(plane)), .. } => {
                 remap_plane(plane, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?
             }
-            K::ConstructionAxis { def } => {
+            K::ConstructionAxis { def, .. } => {
                 for r in def.refs_mut() {
                     remap_geo(r, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;
                 }
