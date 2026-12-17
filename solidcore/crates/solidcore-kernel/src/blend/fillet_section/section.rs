@@ -1864,8 +1864,9 @@ impl GnSectionFsg {
         }
 
         // a ball of one radius on supports of one height profile closes on the profiles'
-        // parameters, so that its stations solve up to where its rails meet
-        let shared = if n == 1 && law_round.is_none() {
+        // parameters, so that its stations solve up to where its rails meet (with offsets
+        // read from the rails' standoff the two can differ, and then the heights do not agree)
+        let shared = if n == 1 && law_round.is_none() && r[0] == r[1] {
             let mut feet = Vec::new();
             for &s in &ss {
                 let (w0, w1) = (uvs[0].evaluate_point(s)?, uvs[1].evaluate_point(s)?);
