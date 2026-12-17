@@ -2864,15 +2864,21 @@ fn newell(ring: &[Vec3]) -> Option<Vec3> {
     s.normalized()
 }
 
+/// Face `face`'s distinct edges, each past the `max_edges`th an error when it is reached.
+fn face_edges(body: &Body, face: usize, max_edges: usize) -> impl Iterator<Item = Result<u32>> {
+    let mut edges: Vec<u32> = body.topology().face_edge_loops(face).unwrap_or_default().into_iter().flatten().map(|(e, _)| e).collect();
+    edges.sort_unstable();
+    edges.dedup();
+    edges
+        .into_iter()
+        .enumerate()
+        .map(move |(read, e)| if read < max_edges { Ok(e) } else { Err(fail("target boundary work limit or nonfinite geometry")) })
+}
+
 /// The span along `axis` from `o` of face `face`'s edges, from their exact bounds (a line's
 /// ends, a circle's extreme heights, a spline's control points); `None` for any other curve.
 /// A face with more edges than a target may have is refused.
 fn face_axial_bounds(body: &Body, face: usize, o: Vec3, axis: Vec3) -> Result<Option<(f64, f64)>> {
-    face_axial_bounds_within(body, face, o, axis, MAX_TARGET_EDGES)
-}
-
-/// [`face_axial_bounds`] reading at most `max_edges` distinct edges.
-fn face_axial_bounds_within(body: &Body, face: usize, o: Vec3, axis: Vec3, max_edges: usize) -> Result<Option<(f64, f64)>> {
     let mut lo = f64::INFINITY;
     let mut hi = f64::NEG_INFINITY;
     let mut add = |z0: f64, z1: f64| -> Result<()> {
@@ -2884,13 +2890,8 @@ fn face_axial_bounds_within(body: &Body, face: usize, o: Vec3, axis: Vec3, max_e
         Ok(())
     };
     let height = |p: Vec3| (p - o).dot(axis);
-    let mut edges: Vec<u32> = body.topology().face_edge_loops(face).unwrap_or_default().into_iter().flatten().map(|(e, _)| e).collect();
-    edges.sort_unstable();
-    edges.dedup();
-    for (read, e) in edges.into_iter().enumerate() {
-        if read >= max_edges {
-            return Err(fail("target boundary work limit or nonfinite geometry"));
-        }
+    for e in face_edges(body, face, MAX_TARGET_EDGES) {
+        let e = e?;
         let edge = body.edge_exact(e as usize).ok_or_else(|| fail("edge"))?;
         match &edge.curve {
             Curve::Line { .. } => {
@@ -4664,8 +4665,8 @@ mod tests {
         let block = square_block();
         let four = |f: &usize| block.topology().face_edge_loops(*f).is_some_and(|l| l.iter().map(Vec::len).sum::<usize>() == 4);
         let face = (0..block.face_count()).find(four).unwrap();
-        let at = |limit| face_axial_bounds_within(&block, face, Vec3::ZERO, Vec3::Z, limit);
-        assert_eq!(at(4).unwrap(), face_axial_bounds(&block, face, Vec3::ZERO, Vec3::Z).unwrap());
+        let at = |limit| face_edges(&block, face, limit).collect::<Result<Vec<_>>>();
+        assert_eq!(at(4).unwrap().len(), 4);
         assert!(at(3).unwrap_err().to_string().contains("work limit"));
     }
 }
