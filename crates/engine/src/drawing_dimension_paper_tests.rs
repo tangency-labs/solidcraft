@@ -1,6 +1,7 @@
 use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use solidcraft_doc::drawing::dimension::{Member, ModelEdge, ModelFace, ModelPoint, Silhouette, Status};
+use solidcraft_doc::drawing::flat_ref::FlatRef;
 use solidcraft_doc::drawing::measure::{Measured, Reading, SilhouetteSide};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::drawing_view::{NamedView, Scale};
@@ -357,6 +358,41 @@ fn text_crossed(group: &Group, vertex: Vec2, rays: [Vec2; 2]) -> (Vec2, bool) {
     (centre, lines_in || arrows_in)
 }
 
+/// On the 120° sector from 30° to 150° the arc passes the centred value horizontally.
+/// Dragging it past either arrow brings a vertical run-on into the value instead (#29390).
+#[test]
+fn an_angles_arc_and_its_run_on_leave_the_printed_value_clear() {
+    let x = 30.0 * 3f64.sqrt();
+    let rays = [Vec2::new(x, 30.0), Vec2::new(-x, 30.0)].map(|p| p / 60.0);
+    let value = "120.00°";
+    let resolved = read(&[[0.0, 0.0], [x, 30.0], [0.0, 0.0], [-x, 30.0]], value);
+    let gap = GAP_MM + 0.25 / 2.0; // the default thin stroke's round cap
+    for side in [0.0, 1.0, -1.0] {
+        let kind = DimensionKind::Angle { a: edge(), b: edge(), reading: Reading::Projected, other_side: true };
+        let place = if side == 0.0 { TextPlace::Centred } else { TextPlace::At([side * 40.0, 0.0]) };
+        let on = laid(&dimension(kind, 40.0, place), &resolved, &view_at("1:1")).unwrap();
+        let (centre, crossed) = text_crossed(&on.group, Vec2::ZERO, rays);
+        assert!(!crossed, "{side}: {:?}", on.layout);
+        assert_eq!(runs(&on.group)[0].text, value);
+        let (lines, tips) = parts(&on.group);
+        assert!(same_points(&tips, &rays.map(|ray| ray * 40.0)));
+        let arcs = &on.layout.painted_dimension_lines;
+        assert_eq!(arcs.len(), 2);
+        assert_eq!(&lines[2..], arcs.as_slice());
+        if side == 0.0 {
+            assert!(centre.dist(Vec2::new(0.0, 40.0)) < 1e-9);
+            let stop = measured(value) / 2.0 + gap;
+            assert!(close(arcs[0].last().unwrap().x, stop));
+            assert!(close(arcs[1][0].x, -stop));
+        } else {
+            assert!(centre.dist(Vec2::new(side * 40.0, 0.0)) < 1e-9);
+            let stop = TEXT_MM / 2.0 + gap;
+            assert!(arcs[1].iter().all(|p| p.y >= stop - 1e-9));
+            assert!(arcs[1].iter().any(|p| close(p.y, stop)));
+        }
+    }
+}
+
 /// A narrow angle's number that doesn't fit inside it goes outside, beyond the arrow at its
 /// counter-clockwise end, a gap past the arrow's tail along the arc's tangent, so neither the part's
 /// edges nor the dimension's own lines cross it (#13937): the issue's wedge, a 10Â° corner at 1:1 with its
@@ -538,6 +574,44 @@ fn an_ordinate_leader_on_a_turned_view_starts_past_its_outline() {
     assert!(clear.len() == 2 && near(&clear, [[0.0, 21.0], [0.0, 30.0]]) && near(&clear, [[60.0, 21.0], [60.0, 30.0]]), "{clear:?}");
     let unknown = leaders(ViewShape::default());
     assert!(unknown.len() == 2 && near(&unknown, [[0.0, 1.0], [0.0, 10.0]]) && near(&unknown, [[60.0, 1.0], [60.0, 10.0]]), "{unknown:?}");
+}
+
+/// A flat pattern dimension to a bend line starts that end's extension line past the flat's outline,
+/// as an edge's does, never across the flat from the bend line inside it. A 60 x 20 outline, a bend
+/// line at x 40 stopping at y 12, measured from the outline's top left corner, 10 above: the bend's
+/// extension line runs up from a gap past the top (y 21), the corner's from a gap past its point (also
+/// y 21). The same from a hole at (40, 12) starts a gap past the hole's centre (y 13), as before.
+#[test]
+fn a_flat_dimension_to_a_bend_line_starts_past_the_flats_outline() {
+    let corners = [[0.0, 0.0], [60.0, 0.0], [60.0, 20.0], [0.0, 20.0]].map(|[x, y]| Vec2::new(x, y));
+    let outline = Group {
+        object: 8,
+        kind: ObjectKind::View,
+        items: vec![Item::Stroke {
+            path: (0..4).map(|i| Seg2::Line { a: corners[i], b: corners[(i + 1) % 4] }).collect(),
+            closed: false,
+            width_mm: 0.5,
+            pattern: None,
+        }],
+    };
+    let shape = ViewShape { boundary: Some(corners.into_iter().collect()), lines: Some(&outline), neighbours: &[] };
+    let corner = FlatRef::Corner { at: [0.0, 20.0], away: [[-1.0, 0.0], [0.0, 1.0]] };
+    let fonts = PaperFonts::new("", "en", true);
+    // Where the upright line at x 40 starts: its lower end.
+    let start_at_40 = |other: FlatRef| {
+        let kind = DimensionKind::FlatDistance { body: "B".into(), a: corner.clone(), b: other, direction: LinearDirection::Horizontal };
+        let d = dimension(kind, 10.0, TextPlace::Centred);
+        let r = read(&[[0.0, 20.0], [40.0, 12.0]], "40");
+        let group =
+            paper_group(&d, &r, &view_at("1:1"), 0.0, None, LineGroup::DEFAULT, TextDirection::Aligned, &fonts, shape, TEXT_MM).unwrap().group;
+        let lines = parts(&group).0;
+        let up = lines.iter().find(|l| l.len() == 2 && close(l[0].x, 40.0) && close(l[1].x, 40.0));
+        up.map(|l| l[0].y.min(l[1].y)).expect("the extension line at x 40")
+    };
+    let bend = FlatRef::Bend { at: [40.0, 6.0], along: [0.0, 1.0], apart: None, made: None };
+    assert!(close(start_at_40(bend), 21.0), "{}", start_at_40(FlatRef::Bend { at: [40.0, 6.0], along: [0.0, 1.0], apart: None, made: None }));
+    let hole = FlatRef::Hole { at: [40.0, 12.0], apart: None, made: None };
+    assert!(close(start_at_40(hole.clone()), 13.0), "{}", start_at_40(hole));
 }
 
 /// On a view turned other than square, the box round the view on paper stands out past its outline on

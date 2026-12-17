@@ -429,6 +429,33 @@ fn a_template_brings_each_logo_file_in_once() {
     assert_eq!(applied.allocate_id(&mut seeded).unwrap(), applied.allocate_id(&mut once).unwrap(), "one id was taken");
 }
 
+/// A template with a logo and a format of its own shows the logo where its format takes the place of
+/// the drawing's: the logo's file is not dropped as unused before the new block shows it.
+#[test]
+fn a_logo_stays_when_a_template_replaces_the_format() {
+    use crate::drawing::template;
+
+    let (mut d, mut id_source) = with_blocks();
+    let id = d.allocate_id(&mut id_source).unwrap();
+    d.set_logo(None, "title", Some(ImageFile::from_file(id, &png(8, 8)).unwrap())).unwrap();
+    let mut saved = template::from_drawing(&d).unwrap();
+    let (frame, on) = (saved.allocate_id(&mut id_source).unwrap(), saved.sheets[0].id);
+    let sketch = solidcraft_sketch::Sketch::new();
+    saved.sketches.push(Arc::new(crate::drawing::SheetSketch {
+        id: frame,
+        owner: crate::drawing::Owner::Sheet(on),
+        name: "Frame".into(),
+        sketch,
+        format: true,
+    }));
+    template::check(&saved).unwrap();
+    let (target, _) = with_blocks();
+    let (applied, changed) = template::apply(&target, &saved, &mut IdSource::seeded(7)).unwrap();
+    assert!(changed[0].format, "{changed:?}");
+    let shown = logo_of(&applied, 0).unwrap();
+    assert_eq!(applied.images.by_id(shown).unwrap().data.to_vec(), png(8, 8));
+}
+
 /// A drawing with images keeps them, their placements and its logos in fields a release that can't
 /// read them sets aside, its logo cells showing only their text; read back, they are where they were.
 /// One that release changed around them reads all the same: a placement on a sheet it removed, or a
