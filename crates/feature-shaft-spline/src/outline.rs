@@ -1,4 +1,5 @@
 //! The outline of a toothed part: one tooth as a chain of pieces, repeated around the axis.
+use cad_geom::det::DetMath;
 use std::f64::consts::TAU;
 
 use crate::Refused;
@@ -102,13 +103,13 @@ impl Piece {
     /// line, and of its points (`chain`, with the piece's end) for another curve.
     fn radii(&self, chain: &[Point]) -> (f64, f64) {
         let of = |points: &mut dyn Iterator<Item = Point>| {
-            points.fold((f64::INFINITY, 0.0_f64), |(lo, hi), [x, y]| (lo.min(x.hypot(y)), hi.max(x.hypot(y))))
+            points.fold((f64::INFINITY, 0.0_f64), |(lo, hi), [x, y]| (lo.min(x.det_hypot(y)), hi.max(x.det_hypot(y))))
         };
         let ends = [self.start(), self.end()].into_iter().flatten();
         match self {
             Piece::Arc { centre, radius, start, sweep, .. } => {
                 let (low, high) = of(&mut ends.clone());
-                let (away, off) = (centre[1].atan2(centre[0]), centre[0].hypot(centre[1]));
+                let (away, off) = (centre[1].det_atan2(centre[0]), centre[0].det_hypot(centre[1]));
                 // The circle's farthest point from the origin lies away from it, the nearest
                 // towards it.
                 let within = |angle: f64| ((angle - start) * sweep.signum()).rem_euclid(TAU) <= sweep.abs();
@@ -125,7 +126,7 @@ impl Piece {
 /// The point of a circle at an angle.
 pub(super) fn on_circle(centre: Point, radius: f64, angle: f64) -> Point {
     let [cx, cy] = centre;
-    [cx + radius * angle.cos(), cy + radius * angle.sin()]
+    [cx + radius * angle.det_cos(), cy + radius * angle.det_sin()]
 }
 
 /// Into how many chords an arc is cut, proved: each chord between two of the points
@@ -164,7 +165,7 @@ pub(super) fn arc_steps(centre: Point, radius: f64, start: f64, sweep: f64, tole
     }
     let ratio = (tolerance / radius).clamp(1e-15, 1.0);
     // The angle of a chord that is this far from its arc in the middle: no cancellation.
-    let step = 4.0 * ((0.5 * ratio).sqrt()).asin();
+    let step = 4.0 * ((0.5 * ratio).sqrt()).det_asin();
     let steps = if step > 0.0 { (sweep.abs() / step).ceil() } else { f64::INFINITY };
     // A count in range, so the cast loses nothing.
     let mut n = if steps >= CAP as f64 {
@@ -321,7 +322,7 @@ pub(super) fn stretch_bends<'a>(degree: usize, knots: &'a [f64], control: &'a [P
 
 /// A point turned about the origin.
 pub fn rotated(p: Point, angle: f64) -> Point {
-    let (s, c) = angle.sin_cos();
+    let (s, c) = angle.det_sin_cos();
     let [x, y] = p;
     [x * c - y * s, x * s + y * c]
 }
@@ -480,7 +481,7 @@ impl Ring<'_> {
         let reach = 2.0 * root.radius + eps;
         for turns in 0..=self.teeth / 2 {
             // The teeth whose circles cannot meet the first tooth's are passed by.
-            let (s, c) = (self.pitch() * f64::from(turns)).sin_cos();
+            let (s, c) = (self.pitch() * f64::from(turns)).det_sin_cos();
             let moved = |p: Point| [p[0] * c - p[1] * s, p[0] * s + p[1] * c];
             if turns > 0 && distance(root.centre, moved(root.centre)) > reach {
                 continue;
@@ -589,7 +590,7 @@ fn chords_cross(a: &[Point], b: &[Point], i: usize, j: usize, same: bool, eps: f
     // the second pass's neighbours lies on each side of the first pass.
     if distance(p, u) <= 2.0 * eps {
         let directions = [o, q, t, v].map(|x| [x[0] - p[0], x[1] - p[1]]);
-        if directions.iter().any(|d| !(d[0].hypot(d[1]) > 2.0 * eps)) {
+        if directions.iter().any(|d| !(d[0].det_hypot(d[1]) > 2.0 * eps)) {
             return false;
         }
         let [back, ahead, other_back, other_ahead] = directions;
@@ -597,7 +598,7 @@ fn chords_cross(a: &[Point], b: &[Point], i: usize, j: usize, same: bool, eps: f
         let turn_to = |d: Point| {
             let cross = back[0] * d[1] - back[1] * d[0];
             let dot = back[0] * d[0] + back[1] * d[1];
-            cross.atan2(dot).rem_euclid(TAU)
+            cross.det_atan2(dot).rem_euclid(TAU)
         };
         let (sector, x, y) = (turn_to(ahead), turn_to(other_back), turn_to(other_ahead));
         let close = |angle: f64, to: f64| (angle - to).abs() < 1e-9 || (angle - to).abs() > TAU - 1e-9;
@@ -944,7 +945,7 @@ pub struct SpaceSection {
 fn top_arc(piece: &Piece, top: f64) -> Option<(f64, f64, f64)> {
     match piece {
         Piece::Arc { centre, radius, start, sweep, .. }
-            if centre[0].hypot(centre[1]) <= 1e-9 * (1.0 + top) && (radius - top).abs() <= 1e-6 * (1.0 + top) && *sweep > 1e-12 =>
+            if centre[0].det_hypot(centre[1]) <= 1e-9 * (1.0 + top) && (radius - top).abs() <= 1e-6 * (1.0 + top) && *sweep > 1e-12 =>
         {
             Some((*radius, *start, *sweep))
         }
@@ -1043,7 +1044,7 @@ pub(crate) fn space_section_of_typed(teeth: u32, tooth: &[Piece], top: f64, toot
             Some((k, (near_angle(middle, tooth_at) - tooth_at).abs()))
         })
         .min_by(|a, b| a.1.total_cmp(&b.1));
-    let near_point = |p: Point| (p[0].hypot(p[1]) - top).abs() <= 1e-6 * (1.0 + top);
+    let near_point = |p: Point| (p[0].det_hypot(p[1]) - top).abs() <= 1e-6 * (1.0 + top);
     let (inner, from, to, apart) = if let Some((first, _)) = nearest {
         // The last top of the run this one begins.
         let mut k = first;
@@ -1078,7 +1079,7 @@ pub(crate) fn space_section_of_typed(teeth: u32, tooth: &[Piece], top: f64, toot
         let point_start = (0..total)
             .filter_map(|k| {
                 let p = piece_at(k)?.start()?;
-                near_point(p).then(|| (k, (near_angle(p[1].atan2(p[0]), tooth_at) - tooth_at).abs()))
+                near_point(p).then(|| (k, (near_angle(p[1].det_atan2(p[0]), tooth_at) - tooth_at).abs()))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1));
         let (k, _) = point_start.ok_or(NO_TOP)?;
@@ -1099,7 +1100,7 @@ pub(crate) fn space_section_of_typed(teeth: u32, tooth: &[Piece], top: f64, toot
             }
         }
         let p1 = inner.last().and_then(Piece::end).ok_or(NO_TOP)?;
-        (inner, p0[1].atan2(p0[0]), p1[1].atan2(p1[0]), false)
+        (inner, p0[1].det_atan2(p0[0]), p1[1].det_atan2(p1[0]), false)
     };
     // The end a little less than a whole turn on from the start.
     let to = from + (to - from).rem_euclid(TAU);

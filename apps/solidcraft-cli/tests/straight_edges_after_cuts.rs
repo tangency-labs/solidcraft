@@ -19,7 +19,7 @@ fn design() -> PathBuf {
 }
 
 fn open(path: &Path) -> Session {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     s
 }

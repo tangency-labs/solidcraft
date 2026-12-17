@@ -400,6 +400,43 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     Some((Kind::SketchModify(k), i))
 }
 
+/// Move/Copy Sketch Entities opened in a 3D sketch takes the drawn 3D points selected before it
+/// in Entities, as a click in it picks them (`<wire>@<index>`), so its triad sits on them
+/// (#29821). A drawn point clicked with no tool is the 3D sketch's own selection, not the app's,
+/// and one selected as `<sketch>:<wire>:<index>` (Select 3D Curve Points) is left out of the
+/// other windows. Like that click, only while Create Copy is off.
+pub(crate) fn take_drawn_points(app: &SolveApp, d: &mut Dialog, preselection: &[Sel]) {
+    if !matches!(d.kind, Kind::SketchModify(Mod::Move { three_d: true, copy: false, .. })) {
+        return;
+    }
+    let Some(sid) = app.session.active_sketch else { return };
+    let st = crate::open_meshing::session_world(&app.session);
+    let Some(ss) = st.sketch(sid) else { return };
+    let drawn = |wire: &str, index: usize| {
+        ss.sketch
+            .wires
+            .iter()
+            .any(|w| w.id == wire && w.ink_diameter.is_none() && index < w.fit.len())
+            .then(|| Sel::SketchPoint { id: format!("{wire}@{index}") })
+    };
+    let mut picks: Vec<Sel> = preselection
+        .iter()
+        .filter_map(|sel| {
+            let Sel::SketchPoint { id } = sel else { return None };
+            let (sketch, point) = id.split_once(':')?;
+            let (wire, index) = point.rsplit_once(':')?;
+            (sketch.parse::<u64>().ok()? == sid).then(|| drawn(wire, index.parse().ok()?)).flatten()
+        })
+        .collect();
+    picks.extend(crate::sketch3d::selected(app).and_then(|(wire, index, _)| drawn(&wire, index)));
+    let Some(input) = d.inputs.first_mut() else { return };
+    for pick in picks {
+        if !input.items.contains(&pick) {
+            input.items.push(pick);
+        }
+    }
+}
+
 /// Reopen the equation curve window on curve `id` of the sketch being edited, with its formulas.
 /// OK runs `sketch.equation_curve.edit` on it.
 pub fn edit_equation(app: &mut SolveApp, id: &str) -> bool {
@@ -905,7 +942,14 @@ pub(crate) fn picks_two_parallel_lines(app: &SolveApp, inputs: &[SelInput]) -> b
     lu > 1e-12 && lv > 1e-12 && ((u.x * v.y - u.y * v.x) / (lu * lv)).abs() < 1e-9
 }
 
-pub fn rows(host: &mut impl ToolBody, k: &mut Mod, doc: &Document, two_parallel_lines: bool) -> bool {
+pub fn rows(
+    host: &mut impl ToolBody,
+    k: &mut Mod,
+    doc: &Document,
+    two_parallel_lines: bool,
+    allow_spatial: bool,
+    extra: &mut Map<String, Value>,
+) -> bool {
     let evaluate = |text: &str| doc.eval(text.trim(), ValueKind::Unitless).ok();
     match k {
         Mod::Scale { factor } => render(host, [Field::expr("factor", "Factor", factor, "")]),
@@ -932,13 +976,18 @@ pub fn rows(host: &mut impl ToolBody, k: &mut Mod, doc: &Document, two_parallel_
         }
         Mod::Mirror => false,
         Mod::Move { x, y, z, angle, copy, three_d } => {
-            let mut fields = vec![position(x, y)];
-            if *three_d {
-                fields.push(Field::expr("translation_z", "Z Distance", z, ""));
+            let (spatial, mut entered) = if allow_spatial { crate::sketch_move_ui::rows(host, extra, doc) } else { (false, false) };
+            let mut fields = Vec::new();
+            if !spatial {
+                fields.push(position(x, y));
+                if *three_d {
+                    fields.push(Field::expr("translation_z", "Z Distance", z, ""));
+                }
+                fields.push(Field::expr("rotation", "Angle", angle, ""));
             }
-            fields.push(Field::expr("rotation", "Angle", angle, ""));
             fields.push(Field::section("move_options", "Options", true, vec![Field::toggle("copy", "Create Copy", copy)]));
-            render(host, fields)
+            entered |= render(host, fields);
+            entered
         }
         Mod::Transform { x, y, factor, angle, frame } => {
             let mut entered = render(host, [position(x, y)]);
@@ -1032,11 +1081,20 @@ pub fn rows(host: &mut impl ToolBody, k: &mut Mod, doc: &Document, two_parallel_
         Mod::PatternCirc { count, angle, alignment: a, reversed } => {
             let mut centered = *a == PatternAlignment::Center;
             let previous_center = centered;
+            // The command takes more than 0 and at most 360 degrees either way: no arrow leaves that
+            // range, and a typed value outside it can still be stepped back.
+            let accepted = |text: &str| {
+                doc.eval(text.trim(), ValueKind::Angle).is_ok_and(|v| {
+                    let degrees = v.to_degrees().abs();
+                    degrees > 1e-9 && degrees <= 360.0 + 1e-9
+                })
+            };
+            let step = |text: &str, delta| crate::dialogs::angle_step(text, delta, 10.0, None).filter(|next| accepted(next) || !accepted(text));
             let entered = render(
                 host,
                 [
                     quantity("quantity", "Quantity", count, 2, MAX_COPIES as i64, &evaluate),
-                    Field::expr("total_angle", "Total angle", angle, ""),
+                    Field::step("total_angle", "Total angle", angle, "", "10 deg", &step),
                     alignment("Alignment", &mut centered, reversed),
                     pattern_hint(),
                 ],
@@ -1140,7 +1198,7 @@ pub fn rows(host: &mut impl ToolBody, k: &mut Mod, doc: &Document, two_parallel_
 /// sketch, or when the axis stands perpendicular to the sketch plane and so has no direction
 /// in it.
 fn sketch_dir(app: &SolveApp, sel: &Sel) -> Option<Vec2> {
-    let dir = crate::dialogs::axis_of(app, sel)?.1;
+    let dir = crate::dialogs::picked_axis(app, sel)?.1;
     let plane = crate::open_meshing::session_world(&app.session).sketch(app.session.active_sketch?)?.plane;
     Vec2::new(dir.dot(plane.x), dir.dot(plane.y)).normalized()
 }
@@ -1231,6 +1289,9 @@ pub(crate) fn point_to_point(app: &SolveApp, inputs: &[SelInput]) -> Option<Vec2
 /// box and the preview show the step OK will make.
 pub fn refresh_move(app: &mut SolveApp) {
     let Some(d) = app.dialog.as_ref().filter(|d| matches!(d.kind, Kind::SketchModify(Mod::Move { .. }))) else { return };
+    if app.applying.is_some() || crate::sketch_move_ui::enabled(&d.extra) {
+        return;
+    }
     let Some(step) = point_to_point(app, &d.inputs) else { return };
     // Whole nanometres: a step of 40 reads "40 mm", not "40.00000000000001 mm".
     let mm = |v: f64| format!("{} mm", (v * 1e6).round() / 1e6 + 0.0);
@@ -1601,7 +1662,7 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
             }
             let line = match items(inputs, 1).first() {
                 Some(Sel::SketchCurve { id, .. }) => json!(id),
-                Some(sel @ Sel::Axis { name }) if matches!(name.as_str(), "X" | "Y" | "Z") => {
+                Some(sel @ Sel::Axis { name, feature: None }) if matches!(name.as_str(), "X" | "Y" | "Z") => {
                     if let Some(axis) = crate::tools::sketch_axis_of(app, name) {
                         json!(axis)
                     } else if sketch_dir(app, sel).is_some() {
@@ -1611,6 +1672,16 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
                         return Err("The origin axis is perpendicular to the sketch plane, so it has no line in the plane".into());
                     }
                 }
+                // A component's origin axis by its Browser key, or a construction axis (#29270):
+                // the command brings its line into the sketch, or says it has none there.
+                // A construction axis goes by its id, so another of the same name is never taken
+                // for it.
+                Some(sel @ Sel::Axis { name, feature }) => {
+                    if crate::dialogs::picked_axis(app, sel).is_some() && sketch_dir(app, sel).is_none() {
+                        return Err("The origin axis is perpendicular to the sketch plane, so it has no line in the plane".into());
+                    }
+                    json!({"axis": Sel::pick_key(name, *feature)})
+                }
                 Some(_) => return Err("The mirror line must be a straight curve of this sketch or an origin axis in its plane".into()),
                 None => return Err("Select the mirror line".into()),
             };
@@ -1619,27 +1690,31 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
             ("sketch.mirror", json!({"entities": entities, "line": line}))
         }
         Mod::Move { x, y, z, angle, copy, three_d } => {
-            let entities = entity_ids(app, inputs, 0);
-            if entities.is_empty() {
-                return Err("Select the sketch curves or points to move first".into());
+            if crate::sketch_move_ui::enabled(extra) {
+                ("sketch.move", crate::sketch_move_ui::parameters(app, inputs, extra, *copy)?)
+            } else {
+                let entities = entity_ids(app, inputs, 0);
+                if entities.is_empty() {
+                    return Err("Select the sketch curves or points to move first".into());
+                }
+                let (dx, dy) = match point_to_point(app, inputs) {
+                    Some(d) => (d.x, d.y),
+                    None => (value(app, x, ValueKind::Length, "X Distance")?, value(app, y, ValueKind::Length, "Y Distance")?),
+                };
+                let deg = value(app, angle, ValueKind::Angle, "Angle")?.to_degrees();
+                let dz = if *three_d { value(app, z, ValueKind::Length, "Z Distance")? } else { 0.0 };
+                if dx.abs() < 1e-9 && dy.abs() < 1e-9 && dz.abs() < 1e-9 && deg.abs() < 1e-9 {
+                    return Err("Type a distance or an angle to move by".into());
+                }
+                let mut p = json!({"entities": entities, "translate": [dx, dy], "angle": deg, "copy": copy});
+                if dz.abs() >= 1e-9 {
+                    p["z"] = json!(dz);
+                }
+                if let Some(center) = items(inputs, 1).first().and_then(|sel| point_id(&app.session, sel)) {
+                    p["center"] = json!(center);
+                }
+                ("sketch.move", p)
             }
-            let (dx, dy) = match point_to_point(app, inputs) {
-                Some(d) => (d.x, d.y),
-                None => (value(app, x, ValueKind::Length, "X Distance")?, value(app, y, ValueKind::Length, "Y Distance")?),
-            };
-            let deg = value(app, angle, ValueKind::Angle, "Angle")?.to_degrees();
-            let dz = if *three_d { value(app, z, ValueKind::Length, "Z Distance")? } else { 0.0 };
-            if dx.abs() < 1e-9 && dy.abs() < 1e-9 && dz.abs() < 1e-9 && deg.abs() < 1e-9 {
-                return Err("Type a distance or an angle to move by".into());
-            }
-            let mut p = json!({"entities": entities, "translate": [dx, dy], "angle": deg, "copy": copy});
-            if dz.abs() >= 1e-9 {
-                p["z"] = json!(dz);
-            }
-            if let Some(center) = items(inputs, 1).first().and_then(|sel| point_id(&app.session, sel)) {
-                p["center"] = json!(center);
-            }
-            ("sketch.move", p)
         }
         Mod::PatternRect {
             count,
@@ -1895,7 +1970,9 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
     };
     if let Value::Object(m) = &mut params {
         for (key, value) in extra {
-            m.entry(key.clone()).or_insert_with(|| value.clone());
+            if !key.starts_with("spatial_") {
+                m.entry(key.clone()).or_insert_with(|| value.clone());
+            }
         }
     }
     Ok(vec![(cmd.to_string(), params)])

@@ -433,6 +433,21 @@ impl BodyGuard<'_> {
     }
 }
 
+/// What a [`Body`]'s B-rep is now, as a token ([`Body::stamp`]): two stamps are equal only when
+/// they are of the same B-rep with nothing written to it between them. For a caller that tells
+/// an operation something it found of the body (`crate::BlendOptions::input_checked`) and must
+/// tell it only of that body as it found it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BodyStamp(solidcore::topology::WriteStamps);
+
+impl Body {
+    /// This body's B-rep as it is now ([`BodyStamp`]).
+    #[must_use]
+    pub fn stamp(&self) -> BodyStamp {
+        BodyStamp(self.lock().write_stamps())
+    }
+}
+
 /// A temporary bridge for SolidCraft's kernel wrapper (`crates/smlib`), which still calls the
 /// kernel crate itself for the operation families not yet moved onto this crate: it makes a
 /// body from a kernel B-rep and locks a body for its B-rep. Not part of the API: no other
@@ -1101,6 +1116,10 @@ pub struct Expect {
     /// The input is a solid that passes the validity check at level 2, so the result must
     /// too ([`Expect::with_valid`]).
     valid: bool,
+    /// Who judges that the result passes the check `valid` asks for: the caller's
+    /// [`FinishJudge`] where it gave one ([`Expect::judged_by`]), else the level-2 check of
+    /// the result.
+    judge: Option<FinishJudge>,
 }
 
 impl Expect {
@@ -1138,6 +1157,7 @@ impl Expect {
                 solid,
                 touching: false,
                 valid: false,
+                judge: None,
             });
         }
         // (the trims only for a body the solid test will check: past its topology test)
@@ -1149,6 +1169,7 @@ impl Expect {
             solid,
             touching: false,
             valid: false,
+            judge: None,
         })
     }
 
@@ -1182,6 +1203,7 @@ impl Expect {
             solid,
             touching: false,
             valid: false,
+            judge: None,
         })
     }
 
@@ -1202,6 +1224,7 @@ impl Expect {
                 solid: is_manifold_solid(input)?,
                 touching: false,
                 valid: false,
+                judge: None,
             }),
             Contract::Proved => Expect::of_held(k, input, proof),
         }
@@ -1231,6 +1254,7 @@ impl Expect {
                     solid,
                     touching: false,
                     valid: false,
+                    judge: None,
                 })
             }
         }
@@ -1260,8 +1284,19 @@ impl Expect {
     /// # Errors
     /// The kernel's, from the check.
     pub(crate) fn with_valid(self, k: &mut Kernel, input: &mut Brep) -> solidcore::Result<Expect> {
+        #[cfg(test)]
+        INPUT_CHECKS.with(|c| c.set(c.get() + 1));
         let valid = self.solid && level2(k, input)?.is_some_and(|c| c.is_valid());
         Ok(Expect { valid, ..self })
+    }
+
+    /// [`Expect::with_valid`] of an input whose level-2 check its caller already passed
+    /// (`crate::BlendOptions::input_checked`): what `with_valid` gives a passing input.
+    pub(crate) fn checked_valid(self) -> Expect {
+        Expect {
+            valid: self.solid,
+            ..self
+        }
     }
 
     /// `self`, holding the result to its input's validity as `held` does
@@ -1272,8 +1307,15 @@ impl Expect {
     pub(crate) fn valid_as(self, held: Expect) -> Expect {
         Expect {
             valid: held.valid,
+            judge: held.judge,
             ..self
         }
+    }
+
+    /// `self`, its result judged by `judge` where `self` holds it to its input's validity
+    /// ([`Expect::with_valid`]); `None` keeps the level-2 check of the result.
+    pub(crate) fn judged_by(self, judge: Option<FinishJudge>) -> Expect {
+        Expect { judge, ..self }
     }
 
     /// A result that must be a solid (an operation whose every input is one).
@@ -1281,6 +1323,7 @@ impl Expect {
         solid: true,
         touching: false,
         valid: false,
+        judge: None,
     };
 
     /// A result of an operation with no solid input (a primitive, a sheet's).
@@ -1288,6 +1331,7 @@ impl Expect {
         solid: false,
         touching: false,
         valid: false,
+        judge: None,
     };
 
     /// Whether a result must be a solid: closed, manifold, valid and facing out.
@@ -1385,13 +1429,95 @@ fn level2(k: &mut Kernel, b: &mut Brep) -> solidcore::Result<Option<BrepCheck>> 
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For tests: the level-2 checks of an input this thread made ([`Expect::with_valid`]).
+    pub(crate) static INPUT_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A caller's judge of a blend's result as the caller keeps it, in place of the level-2 check
+/// of the result ([`crate::BlendOptions::judge`]). An application that keeps every result as a
+/// record and checks the body it builds from that record (SolidCraft) checks the same result
+/// twice otherwise: once here, on the B-rep the blend made, and once on the body it keeps,
+/// whose trims and curves the round trip through the record rebuilds. Judged on the kept body
+/// instead, its check is the one the application makes next, and the kernel's check memo
+/// answers that one.
+///
+/// The function gets a copy of the result, which it may take apart, and answers `Some(true)`
+/// where the body it keeps from it passes its check, `Some(false)` where it fails, and `None`
+/// where it cannot say (the level-2 check of the result decides then). It runs on a thread of
+/// its own, outside the blend's kernel call (a kernel call cannot be made from inside one),
+/// its calls run as the blend's call runs: under its stop token and fuel ([`crate::cancel`],
+/// [`crate::fuel`]), with its fixes and its "Certify geometry"
+/// ([`crate::session::certifying`]). Stopping the blend stops it, and the fuel it spends is
+/// the blend's.
+///
+/// Only `Some(true)` is taken as it is. A result it does not pass goes to the level-2 check
+/// as before, which names the test the result fails (or keeps it), so a judge can only spare
+/// a check, never refuse a result the check passes.
+#[derive(Clone, Copy)]
+pub struct FinishJudge(pub fn(Body) -> Option<bool>);
+
+impl PartialEq for FinishJudge {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::fn_addr_eq(self.0, other.0)
+    }
+}
+
+impl Eq for FinishJudge {}
+
+impl std::fmt::Debug for FinishJudge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FinishJudge")
+    }
+}
+
+/// `judge`'s verdict on a copy of `b` ([`FinishJudge`]), on a thread of its own whose calls
+/// run as `k`'s call runs: its stop token and fuel, its fixes and its "Certify geometry".
+/// `None` where it cannot say or its thread panicked.
+///
+/// # Errors
+/// The kernel's, from the copy; the blend's stop or its fuel running out
+/// ([`Kernel::check_cancelled`]) when either stopped the judge.
+fn judged(k: &mut Kernel, b: &Brep, judge: FinishJudge) -> solidcore::Result<Option<bool>> {
+    let copy = Body::from_kernel(brep_copy(k, b)?);
+    let stop = k.cancel.clone();
+    let fuel = crate::fuel::current();
+    let (fixes, certify) = (k.fixes, k.certify_geometry);
+    let verdict = std::thread::scope(|s| {
+        // A thread the system refuses (the browser build has none) is a judge that cannot say:
+        // the result goes to the level-2 check, as before there was a judge.
+        std::thread::Builder::new()
+            .spawn_scoped(s, move || {
+                let run = || {
+                    crate::session::with_thread_fixes(fixes, || {
+                        crate::session::certifying(certify, || {
+                            crate::fuel::within(fuel, || (judge.0)(copy))
+                        })
+                    })
+                };
+                match &stop {
+                    Some(token) => crate::cancel::within(token, run),
+                    None => run(),
+                }
+            })
+            .ok()?
+            .join()
+            .ok()
+            .flatten()
+    });
+    k.check_cancelled("blend finish judge")?;
+    Ok(verdict)
+}
+
 /// Where `expect` holds the result to its input's validity ([`Expect::with_valid`]), the test
 /// of the level-2 check that `b` fails: [`SolidTest::PointersInvalid`] where the pointer check
 /// fails (and `AssertValid` does not run), else [`SolidTest::Invalid`]. `None` where `b`
-/// passes, where the check cannot be run on it ([`level2`]), or where nothing is asked.
+/// passes, where the check cannot be run on it ([`level2`]), or where nothing is asked. With
+/// a judge ([`Expect::judged_by`]), a result it passes passes without the check.
 ///
 /// # Errors
-/// The kernel's, from the check.
+/// The kernel's, from the check and the judge's copy.
 fn invalid_as_held(
     k: &mut Kernel,
     b: &mut Brep,
@@ -1399,6 +1525,12 @@ fn invalid_as_held(
 ) -> solidcore::Result<Option<SolidTest>> {
     if !expect.valid {
         return Ok(None);
+    }
+    // (only where the check runs on `b`: a body that records no naming scheme passes as before)
+    if let Some(judge) = expect.judge.filter(|_| b.naming() != NamingScheme::Unknown) {
+        if judged(k, b, judge)? == Some(true) {
+            return Ok(None);
+        }
     }
     let Some(c) = level2(k, b)? else {
         return Ok(None);

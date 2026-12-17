@@ -13,13 +13,21 @@ fn plane(z: f64) -> Surface {
 /// converges), the same plane twice when it is `0.0` (the leader lies on both and always
 /// evaluates).
 fn triangle_with_intersection_edge(support_gap: f64) -> b::Brep {
-    let corners = [[0.0, 0.0, 0.5], [1.0, 0.0, 0.5], [0.5, 1.0, 0.5]];
-    let uv = [[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]];
-    let traced = Curve::SurfaceIntersection {
+    triangle_with_first_edge(Curve::SurfaceIntersection {
         surfaces: [Box::new(plane(0.5 - support_gap / 2.0)), Box::new(plane(0.5 + support_gap / 2.0))],
-        leader: Box::new(Curve::Polyline { points: vec![corners[0], corners[1]] }),
+        leader: Box::new(Curve::Polyline { points: vec![CORNERS[0], CORNERS[1]] }),
         tolerance: 0.01,
-    };
+    })
+}
+
+/// The corners of [`triangle_with_first_edge`]'s sheet.
+const CORNERS: [[f64; 3]; 3] = [[0.0, 0.0, 0.5], [1.0, 0.0, 0.5], [0.5, 1.0, 0.5]];
+
+/// A triangular sheet at z = 0.5 on [`CORNERS`] whose first edge, from the first corner to the
+/// second, is `traced`, the others straight.
+fn triangle_with_first_edge(traced: Curve) -> b::Brep {
+    let corners = CORNERS;
+    let uv = [[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]];
     let curve = |k: usize| if k == 0 { traced.clone() } else { Curve::Line { start: corners[k], end: corners[(k + 1) % 3] } };
     let edges = (0..3)
         .map(|k| b::Edge {
@@ -117,4 +125,66 @@ fn a_spline_wall_of_several_spans_meets_a_crossing_wall() {
     let xs: Vec<f64> = edges.iter().flat_map(|e| e.points.iter().map(|p| p.x)).collect();
     let (lo, hi) = xs.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), x| (l.min(*x), h.max(*x)));
     assert!(lo < 0.5 && hi > 51.5, "x {lo}..{hi}");
+}
+
+/// A cylindrical sheet cut by a radial plane gives one straight line bounded by the shorter
+/// sheet. The curved faces' display facets subdivide the line, but the line itself needs only its
+/// ends at either chord tolerance and orientation.
+#[test]
+fn crossing_sheets_give_the_trimmed_line_at_its_two_ends() {
+    use solidcore_record::{Plane, Seg2, Vec2, Vec3};
+    use solidcraft_geom::prelude::*;
+    use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
+
+    let mut point_counts = Vec::new();
+    for x in [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.6, 0.0, 0.8)] {
+        let frame = Plane { origin: Vec3::new(4.0, 6.0, 8.0), x, y: Vec3::new(0.0, 1.0, 0.0) };
+        let arc = Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: -FRAC_PI_4, sweep: FRAC_PI_2 };
+        let line = Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(20.0, 0.0) };
+        let a = crate::extrude_sheet(&frame, &[vec![arc]], -10.0, 10.0).unwrap();
+        let b = crate::extrude_sheet(&frame, &[vec![line]], -25.0, 25.0).unwrap();
+        let axis = frame.normal();
+        let middle = frame.origin + x * 10.0;
+        let low = middle - axis * 10.0;
+        let high = middle + axis * 10.0;
+        for chord in [0.01, 0.0001] {
+            let edges = crate::intersection::meeting_edges(&a, Some(&[0]), &b, None, chord).unwrap();
+            assert_eq!(edges.len(), 1, "{x:?}, chord {chord}");
+            let edge = &edges[0];
+            assert!(matches!(edge.curve, Curve::Line { .. }), "{:?}", edge.curve);
+            let [p, q] = [*edge.points.first().unwrap(), *edge.points.last().unwrap()];
+            let curve = solidcore_ops::eval_curve::ExactCurve::read(&edge.curve).unwrap();
+            for (t, point) in edge.interval.into_iter().zip([p, q]) {
+                assert!(curve.point(t).unwrap().dist(point) < 1e-10, "{t}: {point:?}");
+            }
+            assert!(p.dist(low).max(q.dist(high)).min(p.dist(high).max(q.dist(low))) < 1e-8, "{p:?} to {q:?}");
+            point_counts.push(edge.points.len());
+        }
+    }
+    assert_eq!(point_counts, [2, 2, 2, 2], "only curve ends, for each chord and orientation");
+}
+
+/// #29324: an edge solved off a sparse leader can bow far out of the leader's box. A plane
+/// z = 0.5 cut by a cylinder about (0.5, 0.25) of radius sqrt(0.3125) through the first two
+/// corners, its leader the straight line between them: the edge sags to y = 0.25 - sqrt(0.3125)
+/// (about -0.309) at x = 0.5, outside the outline box (y from 0) by more than the pick reach.
+/// A pick there finds that edge, and the box test keeps the body.
+#[test]
+fn a_pick_on_an_edge_bowed_off_its_sparse_leader_is_kept() {
+    let radius = 0.3125_f64.sqrt();
+    let cylinder = Surface::Cylinder { frame: b::Frame { origin: [0.5, 0.25, 0.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius };
+    let body = crate::Body::from_record(triangle_with_first_edge(Curve::SurfaceIntersection {
+        surfaces: [Box::new(plane(0.5)), Box::new(cylinder)],
+        leader: Box::new(Curve::Polyline { points: vec![CORNERS[0], CORNERS[1]] }),
+        tolerance: 1e-6,
+    }))
+    .unwrap();
+    let size = body.size();
+    let (tol, reach) = ((size * 1e-3).max(1e-3), size * 0.05 + 1e-3);
+    let sag = solidcore_record::Vec3::new(0.5, 0.25 - radius, 0.5);
+    let outline = body.outline_bounds();
+    assert!(!outline.inflated(reach + outline.diagonal() * 0.05).contains(sag), "{outline:?}: the pick must lie outside");
+    let (_, d) = body.nearest_edge(sag, tol).unwrap().unwrap();
+    assert!(d <= reach, "{d}");
+    assert!(body.edges_may_reach(sag, reach));
 }

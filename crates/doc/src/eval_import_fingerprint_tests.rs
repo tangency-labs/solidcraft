@@ -94,7 +94,7 @@ fn add_imported_part(doc: &mut Document, part_name: &str, body_name: &str, origi
 
 /// A box kept as B-rep records (copied from the parallel evaluation tests).
 fn records_box(origin: Vec3, size: Vec3, name: &str) -> kernel::SharedRecords {
-    let brep = kernel::box_solid(origin, origin + size).unwrap().record().clone();
+    let brep = kernel::box_solid(origin, origin + size).unwrap().try_record().unwrap().clone();
     let face_origin = (0..brep.faces.len() as u64).collect();
     kernel::SharedRecords::new(kernel::ImportRecords::new(
         vec![kernel::RecordBody {
@@ -121,6 +121,7 @@ fn records_box(origin: Vec3, size: Vec3, name: &str) -> kernel::SharedRecords {
 fn step_node(name: &str) -> kernel::StepNode {
     kernel::StepNode {
         name: name.into(),
+        occurrence: None,
         transform: crate::IDENTITY,
         metadata: Default::default(),
         bodies: vec![0],
@@ -201,7 +202,7 @@ fn an_imports_fingerprint_follows_every_field_of_it() {
         ("name", true, Box::new(|f: &mut Feature| f.name = "Other".into())),
         ("suppressed", true, Box::new(|f: &mut Feature| f.suppressed = true)),
         ("component", true, Box::new(|f: &mut Feature| f.component = 3)),
-        ("inserted", true, Box::new(|f: &mut Feature| f.inserted = true)),
+        ("made component", true, Box::new(|f: &mut Feature| f.made_component = Some(3))),
         ("link threads", true, Box::new(|f: &mut Feature| f.link_threads = vec![Vec::new()])),
         (
             "file name",

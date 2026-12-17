@@ -747,7 +747,8 @@ impl crate::Session {
     }
 }
 
-pub(crate) fn job_error(error: JobError) -> crate::EngineError {
+#[doc(hidden)]
+pub fn job_error(error: JobError) -> crate::EngineError {
     crate::EngineError::Other(error.to_string())
 }
 

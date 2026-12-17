@@ -1,0 +1,47 @@
+{
+  "ar": {
+    "browser.bodies_all_tip": "انقر مع Alt على عين المجلد (أو مع Option على macOS) للقيام بالأمر نفسه.",
+    "browser.bodies_hide_all": "إخفاء كل الأجسام",
+    "browser.bodies_show_all": "إظهار كل الأجسام"
+  },
+  "de": {
+    "browser.bodies_all_tip": "Alt-Klick auf das Auge des Ordners (Wahltaste-Klick unter macOS) bewirkt dasselbe.",
+    "browser.bodies_hide_all": "Alle Körper ausblenden",
+    "browser.bodies_show_all": "Alle Körper einblenden"
+  },
+  "en": {
+    "browser.bodies_all_tip": "Alt-click the folder's eye (Option-click on macOS) to do the same.",
+    "browser.bodies_hide_all": "Hide All Bodies",
+    "browser.bodies_show_all": "Show All Bodies"
+  },
+  "fr": {
+    "browser.bodies_all_tip": "Alt+clic sur l'œil du dossier (Option+clic sur macOS) fait la même chose.",
+    "browser.bodies_hide_all": "Masquer tous les corps",
+    "browser.bodies_show_all": "Afficher tous les corps"
+  },
+  "he": {
+    "browser.bodies_all_tip": "לחיצה עם Alt על העין של התיקייה (Option ב-macOS) עושה את אותו הדבר.",
+    "browser.bodies_hide_all": "הסתרת כל הגופים",
+    "browser.bodies_show_all": "הצגת כל הגופים"
+  },
+  "ja": {
+    "browser.bodies_all_tip": "フォルダーの目のアイコンを Alt キーを押しながらクリック（macOS では Option キー）しても同じ操作になります。",
+    "browser.bodies_hide_all": "すべてのボディを非表示",
+    "browser.bodies_show_all": "すべてのボディを表示"
+  },
+  "ko": {
+    "browser.bodies_all_tip": "폴더의 눈 아이콘을 Alt 키를 누른 채 클릭해도(macOS에서는 Option 키) 같은 동작을 합니다.",
+    "browser.bodies_hide_all": "모든 바디 숨기기",
+    "browser.bodies_show_all": "모든 바디 표시"
+  },
+  "vi": {
+    "browser.bodies_all_tip": "Alt-click vào biểu tượng mắt của thư mục (Option-click trên macOS) để làm điều tương tự.",
+    "browser.bodies_hide_all": "Ẩn tất cả thân khối",
+    "browser.bodies_show_all": "Hiển thị tất cả thân khối"
+  },
+  "zh": {
+    "browser.bodies_all_tip": "按住 Alt 单击文件夹的眼睛图标（macOS 上按住 Option）也可达到同样效果。",
+    "browser.bodies_hide_all": "隐藏所有实体",
+    "browser.bodies_show_all": "显示所有实体"
+  }
+}
