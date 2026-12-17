@@ -207,7 +207,7 @@ fn holes_do_not_fit() -> KernelError {
 fn hole_refusal(e: solidcraft_smlib::Error) -> KernelError {
     match e {
         solidcraft_smlib::Error::Refused(solidcore_ops::Error::CurveDoesNotCut) => holes_do_not_fit(),
-        solidcraft_smlib::Error::Refused(solidcore_ops::Error::Unsupported(why)) => hole_does_not_fit(&why),
+        solidcraft_smlib::Error::Refused(solidcore_ops::Error::Unsupported(why)) => hole_does_not_fit(why),
         e => crate::smlib_error("SMLib match: keeping the face's holes", e),
     }
 }

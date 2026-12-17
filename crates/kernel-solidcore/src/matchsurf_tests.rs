@@ -423,8 +423,10 @@ fn a_match_keeps_a_hole_of_a_curved_face() {
 /// whose edge x = 20 is matched to a sheet that leaves x = 15 downwards, so the rebuilt face ends
 /// at x = 15. A Ø4 hole at (16, 10) (x from 14 to 18) would cross that boundary, a Ø2 one at
 /// (17.5, 10) lands past it; the same plate without a hole matches. The rebuilt surface ends at
-/// x = 15, so the part of either hole beyond it drops onto no face: solidcore's drop refuses it,
-/// and the match says the hole does not fit, with that reason.
+/// x = 15. The first hole's circle, one curve, drops onto the face only over x < 15, so its cut
+/// runs out across the boundary and makes no hole loop of the face. The second lies wholly
+/// beyond x = 15, so it drops onto no face, and solidcore's drop refuses it. Both are refused as
+/// a hole that does not fit, each with its own reason.
 #[test]
 fn a_match_refuses_a_hole_the_rebuilt_face_cannot_hold() {
     let s = std::f64::consts::FRAC_1_SQRT_2;
@@ -433,11 +435,11 @@ fn a_match_refuses_a_hole_the_rebuilt_face_cannot_hold() {
     let picks = [Vec3::new(15.0, 10.0, 0.0)];
     let pick = [Vec3::new(2.0, 2.0, 0.0)];
     assert!(match_surface(&plate(rect(0.0, 0.0, 20.0, 20.0), vec![]), &pick, &target, &picks, Continuity::G1).is_ok());
-    for (c, r) in [(16.0, 2.0), (17.5, 1.0)] {
+    for (c, r, why) in [(16.0, 2.0, "crosses the surface's boundary"), (17.5, 1.0, "drops onto no face")] {
         let holed = plate(rect(0.0, 0.0, 20.0, 20.0), vec![Loop2::circle(Vec2::new(c, 10.0), r)]);
         let err = match_surface(&holed, &pick, &target, &picks, Continuity::G1).unwrap_err().to_string();
         println!("hole at x = {c}: {err}");
         assert!(err.contains("a hole of the face does not fit on the matched surface"), "{err}");
-        assert!(err.contains("drops onto no face"), "{err}");
+        assert!(err.contains(why), "{err}");
     }
 }
