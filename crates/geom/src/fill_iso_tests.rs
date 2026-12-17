@@ -648,6 +648,13 @@ fn a_square_g1_cap_leaves_incompatible_corner_conditions_out_and_stays_regular()
     let transition = Asked::near(1, [(Some(0), 1.5 * CLASH_SHARE), (None, 1.0)]);
     assert_eq!(transition.order(), 1);
     assert!(transition.fade > 0.0 && transition.fade < 1.0 && transition.held);
+    // Just at CLASH_SHARE the station is held again while the fade is still 0: it is asked G1,
+    // since it is checked against the angle tolerance there.
+    let edge = Asked::near(1, [(Some(0), CLASH_SHARE), (None, 1.0)]);
+    assert!(edge.held && edge.fade == 0.0);
+    assert_eq!(edge.order(), 1);
+    // A G2 station there is asked G1, not G2: orders of two and up still fade in.
+    assert_eq!(Asked::near(2, [(Some(0), CLASH_SHARE), (None, 1.0)]).order(), 1);
 }
 
 /// A fill is the same wherever the loop is: the tube end G1 (rational arcs) and a square through

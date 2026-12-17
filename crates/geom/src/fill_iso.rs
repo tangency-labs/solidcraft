@@ -1545,9 +1545,12 @@ impl Asked {
         a
     }
 
-    /// The highest order asked at all.
+    /// The highest order asked at all. A station held to the angle tolerance is asked G1 at
+    /// least, even where the fade is 0: just at [`CLASH_SHARE`] from a corner whose tangent
+    /// planes disagree it is held again, though no order above the corner's comes back yet.
     fn order(&self) -> usize {
-        if self.fade > 0.0 { self.asked } else { self.full }
+        let order = if self.fade > 0.0 { self.asked } else { self.full };
+        if self.held && self.asked >= 1 { order.max(1) } else { order }
     }
 }
 
