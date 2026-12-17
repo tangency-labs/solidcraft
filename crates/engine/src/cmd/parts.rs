@@ -13,6 +13,7 @@
 //! countersink meets the bore.
 
 use cad_geom::det::DetMath;
+use cad_geom::frame::ZFrameRefused;
 use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_doc::thread_forms::{self, ThreadItem};
@@ -2588,7 +2589,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
         // Placed at a point, its +z along `direction`.
         let dir = p.get("direction").and_then(direction3).and_then(|d| d.normalized()).unwrap_or(Vec3::Z);
         let dir = if flip { dir * -1.0 } else { dir };
-        let m = pose_at(pt, dir, None).filter(solidcraft_doc::is_placement);
+        let m = pose_at(pt, dir, None).ok().filter(solidcraft_doc::is_placement);
         let m = m.ok_or_else(|| bad(cmd, "`point` must be within 1e9 mm and `direction` finite"))?;
         if let Some(o) = s.doc_mut().occurrences.iter_mut().find(|o| o.id == occ) {
             o.transform = m;
@@ -2776,22 +2777,18 @@ fn outward_normal(s: &Session, path: &[u64], a: Vec3) -> Option<Vec3> {
 /// The most holes one insert seats a part in, and the most free poses it places one at.
 const MAX_HOLES: usize = 1000;
 
-/// A part's pose with its origin at `pt` and its +z along `dir` (a unit vector): turned about
-/// `dir` so its +x is `x_axis`'s part across `dir`, or, with none, by the shortest turn from +z.
-/// `None` when `x_axis` has no part across `dir`.
-fn pose_at(pt: Vec3, dir: Vec3, x_axis: Option<Vec3>) -> Option<solidcraft_doc::Mat> {
-    // With an x axis, the joints' own frame builder (strict: an x along `dir` is refused).
-    if let Some(x) = x_axis {
-        return solidcraft_doc::joints::frame_of_strict(pt, dir, x);
+/// A part's pose with its origin at `pt` and its +z along `dir` (any finite non-zero length):
+/// turned about `dir` so its +x is `x_axis`'s part across `dir`, or, with none, by the shortest
+/// turn from +z. The frame is solidcore's (`cad_geom::frame::z_frame`), which says why there is
+/// none.
+fn pose_at(pt: Vec3, dir: Vec3, x_axis: Option<Vec3>) -> std::result::Result<solidcraft_doc::Mat, ZFrameRefused> {
+    let axes = cad_geom::frame::z_frame(dir.into(), x_axis.map(Into::into))?;
+    let mut m = solidcraft_doc::IDENTITY;
+    for (column, v) in m.iter_mut().zip(axes) {
+        *column = [v[0], v[1], v[2], 0.0];
     }
-    let mut m = solidcraft_doc::rigid(
-        Vec3::ZERO,
-        Vec3::ZERO,
-        Vec3::Z.cross(dir).normalized().unwrap_or(Vec3::X),
-        Vec3::Z.dot(dir).clamp(-1.0, 1.0).det_acos(),
-    );
     m[3] = [pt.x, pt.y, pt.z, 1.0];
-    Some(m)
+    Ok(m)
 }
 
 /// `placements`: each item's pose in the parent component's frame, `flip` turning each part over
@@ -2835,21 +2832,19 @@ fn placement_poses(p: &Value, flip: bool, cmd: &str) -> Result<Option<Vec<solidc
                 })?
             } else {
                 let pt = given(item, "point").as_ref().and_then(vec3).ok_or_else(|| at("needs a `point` [x, y, z] or a `matrix`".into()))?;
-                let dir = match given(item, "direction") {
-                    None => Vec3::Z,
-                    Some(d) => {
-                        direction3(&d).and_then(|d| d.normalized()).ok_or_else(|| at("`direction` must be a finite, non-zero [x, y, z]".into()))?
+                let given_vector = |k: &str| match given(item, k) {
+                    None => Ok(None),
+                    Some(v) => direction3(&v).map(Some).ok_or_else(|| at(format!("`{k}` must be a finite [x, y, z]"))),
+                };
+                let dir = given_vector("direction")?.unwrap_or(Vec3::Z);
+                pose_at(pt, dir, given_vector("x_axis")?).map_err(|why| {
+                    at(match why {
+                        ZFrameRefused::NoZ => "`direction` must be a finite, non-zero [x, y, z]",
+                        ZFrameRefused::NoX => "`x_axis` must be a finite, non-zero [x, y, z]",
+                        ZFrameRefused::XAlongZ => "`x_axis` lies along `direction`: give one across it",
                     }
-                };
-                let x_axis = match given(item, "x_axis") {
-                    None => None,
-                    Some(x) => Some(
-                        direction3(&x)
-                            .filter(|x| x.normalized().is_some())
-                            .ok_or_else(|| at("`x_axis` must be a finite, non-zero [x, y, z]".into()))?,
-                    ),
-                };
-                pose_at(pt, dir, x_axis).ok_or_else(|| at("`x_axis` lies along `direction`: give one across it".into()))?
+                    .into())
+                })?
             };
             if flip {
                 // Turned over about its own x axis, whichever way the pose was given: +z and +y

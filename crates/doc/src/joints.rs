@@ -5126,13 +5126,6 @@ pub fn values_holding_poses_at(doc: &Document, st: &ModelState, j: &Joint, place
 pub fn frame_of(o: Vec3, z: Vec3, x: Option<Vec3>) -> Option<Mat> {
     frame(o, z, x)
 }
-
-/// As [`frame_of`], but `x` must have a part across `z`: `None` when it lies along it, instead
-/// of a perpendicular picked for it (public for commands).
-pub fn frame_of_strict(o: Vec3, z: Vec3, x: Vec3) -> Option<Mat> {
-    frame_with_x_policy(o, z, Some(x), true)
-}
-
 /// How far two placements differ: (translation mm, rotation rad).
 pub fn transform_mismatch(a: &Mat, b: &Mat) -> (f64, f64) {
     mismatch(a, b)
