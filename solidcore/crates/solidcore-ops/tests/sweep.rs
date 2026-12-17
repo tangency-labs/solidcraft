@@ -5821,4 +5821,34 @@ fn issue_33629_loft_sheet_refuses_self_crossing_bowtie() {
         (tri_area - 50.0).abs() < 1e-6,
         "expected triangle area 50.0, got {tri_area}"
     );
+
+    // Positive control 4: closed Ends::Joined rectangular ring whose top/bottom planar
+    // annulus faces use a legitimate seam bridge edge twice in opposite directions.
+    let ring = vec![
+        line([26.0, 0.0, -4.0], [34.0, 0.0, -4.0]),
+        line([34.0, 0.0, -4.0], [34.0, 0.0, 4.0]),
+        line([34.0, 0.0, 4.0], [26.0, 0.0, 4.0]),
+        line([26.0, 0.0, 4.0], [26.0, 0.0, -4.0]),
+    ];
+    let m = 97_usize;
+    let stations: Vec<Affine> = (0..m)
+        .map(|i| {
+            let a = TAU * (i as f64) / ((m - 1) as f64);
+            let (s, c) = a.sin_cos();
+            Affine {
+                m: [[c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, 1.0]],
+                t: [0.0, 0.0, 0.0],
+            }
+        })
+        .collect();
+    let ring_body = sweep_stations(&ring, &stations, Ends::Joined)
+        .expect("closed Ends::Joined planar annulus ring should build");
+    let chk = ring_body.check(CheckLevel::All).unwrap();
+    assert!(chk.is_valid(), "joined ring invalid:\n{}", chk.text);
+    let ring_vol = ring_body.volume(1e-9).unwrap();
+    let want_vol = 64.0 * TAU * 30.0;
+    assert!(
+        ((ring_vol - want_vol) / want_vol).abs() < 1e-5,
+        "expected joined ring volume {want_vol}, got {ring_vol}"
+    );
 }

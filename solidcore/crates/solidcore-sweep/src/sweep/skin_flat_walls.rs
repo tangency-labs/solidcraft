@@ -159,14 +159,47 @@ fn planar_face_edges_cross(k: &Kernel, b: &Brep, face: FaceId) -> Result<bool> {
     use solidcore_kernel::topology::{edge as tedge, ObjectHandle};
 
     let mut edges = Vec::new();
+    let mut prev_loop_edges = Vec::new();
     for &l in &b.face(face)?.loops {
-        for le in &b.loop_(l)?.edges {
-            if edges.contains(&le.edge) {
-                // A non-periodic planar face cannot use the same edge twice in its
-                // boundary: stitching collapsed a folded lobe onto a degenerate fin.
+        let loop_edges = &b.loop_(l)?.edges;
+        let n = loop_edges.len();
+        for (idx, le) in loop_edges.iter().enumerate() {
+            if prev_loop_edges.contains(&le.edge) {
                 return Ok(true);
             }
+            let next = loop_edges.get((idx + 1) % n.max(1));
+            if next.is_some_and(|nx| nx.edge == le.edge) {
+                // Consecutive traversal of the same edge is a zero-area spike/fin
+                // (e.g. a folded lobe collapsed onto one edge by stitching).
+                return Ok(true);
+            }
+            if edges.contains(&le.edge) {
+                // Allow a legitimate seam/bridge edge traversed once in each direction
+                // inside a single loop (e.g. a closed planar annulus from Ends::Joined),
+                // separating non-trivial outer and inner boundary chains; reject any
+                // same-sense duplicate or >2 uses.
+                let mut same_loop_fwd = 0_usize;
+                let mut same_loop_rev = 0_usize;
+                for other in loop_edges {
+                    if other.edge == le.edge {
+                        if other.forward {
+                            same_loop_fwd += 1;
+                        } else {
+                            same_loop_rev += 1;
+                        }
+                    }
+                }
+                if same_loop_fwd != 1 || same_loop_rev != 1 {
+                    return Ok(true);
+                }
+                continue;
+            }
             edges.push(le.edge);
+        }
+        for le in loop_edges {
+            if !prev_loop_edges.contains(&le.edge) {
+                prev_loop_edges.push(le.edge);
+            }
         }
     }
     let body_tol = b.tolerance();
