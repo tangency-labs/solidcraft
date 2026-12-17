@@ -882,7 +882,7 @@ impl Assembly<'_> {
             for &li in piece.winding.iter().chain(&piece.other) {
                 loops.push(orig_loops.get(li).cloned().ok_or("loop reference")?);
             }
-            built.push(super::FaceB { origin, surface: surface.clone(), loops, outer: Some(0), forward, extent: None, given: None });
+            built.push(super::FaceB { origin, surface: surface.clone(), loops, outer: Some(0), forward, extent: None, sided: false, given: None });
         }
         let mut iter = built.into_iter();
         let Some(first_face) = iter.next() else {
@@ -1460,17 +1460,7 @@ impl Assembly<'_> {
         // Each face's side in its shell, where an oriented face takes the other one.
         let sides: HashMap<usize, bool> = shells.iter().flatten().map(|&(f, side)| (f as usize, side)).collect();
         let sides = &sides;
-        // The faces each edge bounds, so a face's neighbours are found without a pass over all.
-        let mut users: HashMap<u32, Vec<usize>> = HashMap::new();
-        for (fi, f) in self.faces.iter().enumerate() {
-            for l in &f.loops {
-                if let Bound::Edges(es) = l {
-                    for (e, _) in es {
-                        users.entry(*e).or_default().push(fi);
-                    }
-                }
-            }
-        }
+        let users = self.edge_users();
         for fi in 0..self.faces.len() {
             let Some(face) = self.faces.get(fi) else { continue };
             if let BSurface::Sphere { frame, radius } = face.surface.clone() {
@@ -1570,6 +1560,181 @@ impl Assembly<'_> {
             completed += 1;
         }
         Ok(completed)
+    }
+
+    /// The faces each edge bounds, so a face's neighbours are found without a pass over all.
+    fn edge_users(&self) -> HashMap<u32, Vec<usize>> {
+        let mut users: HashMap<u32, Vec<usize>> = HashMap::new();
+        for (fi, f) in self.faces.iter().enumerate() {
+            for l in &f.loops {
+                if let Bound::Edges(es) = l {
+                    for (e, _) in es {
+                        users.entry(*e).or_default().push(fi);
+                    }
+                }
+            }
+        }
+        users
+    }
+
+    /// Settle which side of its loop each face of revolution is on that passes both poles with no
+    /// seam: a lune, up one meridian and down another. STEP has no edge at a pole, so the loop's
+    /// way round alone says which of the two lunes between its meridians the face is. From the
+    /// face alone a right file's wide lune and a narrow one written the wrong way round (its loop,
+    /// or its `same_sense`) are the same, and [`Self::face_extent`] reads both as the narrow one,
+    /// which turns the second over as it should be and made the first its own complement: a
+    /// spline turned 4.7 rad came back as the 1.58 rad left out of it. The faces beside it tell
+    /// them apart, as they do a torus's or a sphere's outside ([`Self::complete_outsides`]): the
+    /// face is taken as its loop says where every flat face and every other part of its surface
+    /// that shares an edge of the loop agrees ([`Self::lune_confirmed`]), at least one of them a
+    /// flat through the axis or such a part. Every other lune stays as it was read. Returns how
+    /// many were settled; a narrow lune written right is among them, and reads the same.
+    pub(crate) fn settle_lunes(&mut self, shells: &[Vec<(u32, bool)>], kind: super::Kind) -> R<usize> {
+        let mut users = None;
+        let mut settled = 0;
+        for (si, shell) in shells.iter().enumerate() {
+            // A void's shell is written facing either way (#3730), so its sides say nothing of
+            // which way it faces; an outer shell's faces out of the material.
+            let cavity = si > 0 && !matches!(kind, super::Kind::Model);
+            let mut sides: Option<HashMap<usize, bool>> = None;
+            for &(f, _) in shell {
+                let fi = f as usize;
+                let Some(face) = self.faces.get(fi) else { continue };
+                let Some(ax) = axis(&face.surface) else { continue };
+                let (Kind::Revolved(_), [Some(low), Some(high)]) = (&ax.kind, ax.poles) else { continue };
+                let mut lune = None;
+                for l in &face.loops {
+                    let Bound::Edges(es) = l else { continue };
+                    let (mut at_low, mut at_high) = (false, false);
+                    for u in es {
+                        let v = self.start(*u)?;
+                        at_low |= self.at(v, low)?;
+                        at_high |= self.at(v, high)?;
+                    }
+                    let seam = es.iter().enumerate().any(|(i, (e, _))| es.iter().skip(i + 1).any(|(o, _)| o == e));
+                    if at_low && at_high && !seam {
+                        lune = Some(es.clone());
+                    }
+                }
+                let Some(lune) = lune else { continue };
+                let users = users.get_or_insert_with(|| self.edge_users());
+                let sides = sides.get_or_insert_with(|| shell.iter().map(|&(g, s)| (g as usize, s)).collect());
+                // The answer only decides how the face is read: where it can't be had (a curve
+                // that can't be evaluated) nothing is settled, and the import goes on.
+                if self.lune_confirmed(fi, &lune, &ax, users, sides, cavity).unwrap_or(false)
+                    && let Some(face) = self.faces.get_mut(fi)
+                {
+                    face.sided = true;
+                    face.extent = None;
+                    settled += 1;
+                }
+            }
+        }
+        Ok(settled)
+    }
+
+    /// The faces beside `lune`, the loop of face `fi` past both poles of its surface about `ax`,
+    /// agree that it runs the right way round; `sides` is each face's side in their shell. Two faces of a closed shell run an edge they share against each other.
+    /// So each flat face beside it must run every shared edge against it, its own loops being
+    /// right ([`Self::plane_settled`]), and so must each other part of the same surface, facing
+    /// the same way. One that does not disagrees, and nothing is confirmed. A neighbour on any
+    /// other surface has no way round that is certain, and says nothing.
+    ///
+    /// That settles the loop, not the face's `same_sense`, which turns the lune into the other
+    /// one as well. A flat through the axis settles that: where it lies between the lune and the
+    /// axis, the normal of an outer shell's lune points away from the axis, or the shell is inside
+    /// out there. A flat on the lune's far side (a boss against two walls) allows either, as does
+    /// a `cavity`'s shell, which may face either way, and the file's `same_sense` stands.
+    fn lune_confirmed(
+        &self,
+        fi: usize,
+        lune: &[(u32, bool)],
+        ax: &Axis,
+        users: &HashMap<u32, Vec<usize>>,
+        sides: &HashMap<usize, bool>,
+        cavity: bool,
+    ) -> R<bool> {
+        let (Some(face), Some(&side), [Some(low), Some(high)]) = (self.faces.get(fi), sides.get(&fi), ax.poles) else { return Ok(false) };
+        let surface = SurfaceEval::new(&face.surface)?;
+        let mut confirmed = false;
+        let mut beside: Vec<usize> = Vec::new();
+        for &(e, _) in lune {
+            for &gi in users.get(&e).into_iter().flatten() {
+                if gi != fi && !beside.contains(&gi) {
+                    beside.push(gi);
+                }
+            }
+        }
+        for gi in beside {
+            let (Some(g), Some(&theirs)) = (self.faces.get(gi), sides.get(&gi)) else { continue };
+            let frame = match &g.surface {
+                BSurface::Plane { u_axis, v_axis, .. } => Some(Vec3::from(*u_axis).cross(Vec3::from(*v_axis))),
+                BSurface::PlaneThrough { .. } => SurfaceEval::new(&g.surface)?.derivs(0.0, 0.0).map(|(_, u, v)| u.cross(v)),
+                s if *s == face.surface => None,
+                _ => continue,
+            };
+            let mut shared = Vec::new();
+            for &(e, way) in lune {
+                for l in &g.loops {
+                    let Bound::Edges(es) = l else { continue };
+                    for &(_, theirs_way) in es.iter().filter(|u| u.0 == e) {
+                        if (way == side) == (theirs_way == theirs) {
+                            return Ok(false);
+                        }
+                        shared.push((e, theirs_way));
+                    }
+                }
+            }
+            let Some(normal) = frame else {
+                if g.forward != face.forward {
+                    return Ok(false);
+                }
+                confirmed = true;
+                continue;
+            };
+            if !self.plane_settled(gi) {
+                return Ok(false);
+            }
+            // The flat's inside is `normal` × the way its loop runs. Summed along the shared
+            // edges, its part away from the axis says which side of them the flat is on; at the
+            // farthest point from the axis, its part along the lune's normal, which way that one
+            // points.
+            let Some(normal) = normal.normalized() else { return Ok(false) };
+            let (mut outward, mut widest) = (0.0, None::<(f64, f64)>);
+            let mut through_axis = normal.dot(high - low).abs() <= self.tol;
+            for (e, way) in shared {
+                let edge = self.edges.get(e as usize).ok_or("edge reference")?;
+                let curve = CurveEval::new(&edge.curve).map_err(|m| m.to_string())?;
+                let [lo, hi] = if way { edge.interval } else { [edge.interval[1], edge.interval[0]] };
+                let points: Vec<Vec3> =
+                    (0..=SAMPLES).map(|k| curve.point(lo + (hi - lo) * k as f64 / SAMPLES as f64).ok_or("edge point")).collect::<Result<_, _>>()?;
+                for w in points.windows(3) {
+                    let [a, p, b] = w else { continue };
+                    let d = *p - low;
+                    let radial = d - ax.z * d.dot(ax.z);
+                    let reach = radial.len();
+                    through_axis &= d.dot(normal).abs() <= self.tol.max(edge.tolerance);
+                    let inside = normal.cross(*b - *a);
+                    if reach > self.tol {
+                        outward += inside.dot(radial) / reach;
+                    }
+                    if widest.is_none_or(|(r, _)| reach > r)
+                        && let Some((_, u, v)) = surface.project(*p, None, f64::INFINITY).and_then(|q| surface.derivs(q[0], q[1]))
+                    {
+                        widest = Some((reach, u.cross(v).dot(inside) * if side { 1.0 } else { -1.0 }));
+                    }
+                }
+            }
+            if !through_axis {
+                continue;
+            }
+            let Some((_, along)) = widest else { return Ok(false) };
+            if !cavity && outward < 0.0 && along > 0.0 {
+                return Ok(false);
+            }
+            confirmed = true;
+        }
+        Ok(confirmed)
     }
 
     /// The two full-circle seams bound one period in each direction, about the natural normal.

@@ -2322,6 +2322,74 @@ fn a_lune_between_two_poles_keeps_its_width_round_the_axis() {
     }
 }
 
+/// [`form::extent`] takes a lune between two poles as the narrower of the two its meridians
+/// bound, whichever way its loop runs. [`form::extent_by_side`], for a loop known to run the right
+/// way round, takes the one on the loop's left: `width` up the far meridian and down the near
+/// one, the rest of the turn the other way, from wherever the loop starts.
+#[test]
+fn a_lune_whose_loop_is_settled_is_as_wide_as_the_loop_says() {
+    let r = 10.0f64;
+    let sphere = Surface::Sphere {
+        frame: Frame {
+            origin: [0.; 3],
+            x_axis: [1., 0., 0.],
+            y_axis: [0., 1., 0.],
+        },
+        radius: r,
+    };
+    let meridian = |a: f64| Curve::Circle {
+        frame: Frame {
+            origin: [0.; 3],
+            x_axis: [det::cos(a), det::sin(a), 0.],
+            y_axis: [0., 0., 1.],
+        },
+        radius: r,
+    };
+    let (half, whole) = ([-FRAC_PI_2, FRAC_PI_2], TAU);
+    for near in [0.0, 1.0, -0.05, 6.2] {
+        for width in [0.2, 3.0, 3.2, 4.7, 6.2] {
+            let (a, b) = (meridian(near), meridian(near + width));
+            for (name, lune, expected) in [
+                (
+                    "up far, down near",
+                    vec![(&b, half, true), (&a, half, false)],
+                    width,
+                ),
+                (
+                    "up near, down far",
+                    vec![(&a, half, true), (&b, half, false)],
+                    whole - width,
+                ),
+                (
+                    "from the far one's middle",
+                    vec![
+                        (&b, [0., FRAC_PI_2], true),
+                        (&a, half, false),
+                        (&b, [-FRAC_PI_2, 0.], true),
+                    ],
+                    width,
+                ),
+            ] {
+                let wide = |found: [[f64; 2]; 2]| found[0][1] - found[0][0];
+                let by_side = form::extent_by_side(&sphere, std::slice::from_ref(&lune), 1e-9)
+                    .unwrap()
+                    .expect("an extent");
+                assert!(
+                    (wide(by_side) - expected).abs() < 1e-9,
+                    "{near}, {width}, {name}: {by_side:?}"
+                );
+                let nearest = form::extent(&sphere, &[lune], 1e-9)
+                    .unwrap()
+                    .expect("an extent");
+                assert!(
+                    (wide(nearest) - width.min(whole - width)).abs() < 1e-9,
+                    "{near}, {width}, {name}: {nearest:?}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn attachment_residuals_keep_derivatives_of_the_point_and_the_moving_curve() {
     use super::constraint::{self as k, Dual, Num, V};
