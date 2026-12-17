@@ -5490,7 +5490,6 @@ impl SolveApp {
         }
     }
 
-
     fn drop_one(&mut self, path: &str, alone: bool) {
         if plugin_install::available()
             && std::path::Path::new(path).extension().and_then(std::ffi::OsStr::to_str).is_some_and(|e| e.eq_ignore_ascii_case("zip"))

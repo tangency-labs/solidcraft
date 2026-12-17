@@ -4548,8 +4548,16 @@ M30
         // A rectangle (4 lines) and a triangle (3 lines), so each file's curves can be told apart.
         let path = h.dir.join("plate.SvG").to_string_lossy().into_owned();
         let other = h.dir.join("wedge.svg").to_string_lossy().into_owned();
-        std::fs::write(&path, r#"<svg xmlns="http://www.w3.org/2000/svg" width="20mm" height="10mm" viewBox="0 0 20 10"><rect width="20" height="10"/></svg>"#).unwrap();
-        std::fs::write(&other, r#"<svg xmlns="http://www.w3.org/2000/svg" width="20mm" height="10mm" viewBox="0 0 20 10"><path d="M0 0 L10 0 L5 8 Z"/></svg>"#).unwrap();
+        std::fs::write(
+            &path,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="20mm" height="10mm" viewBox="0 0 20 10"><rect width="20" height="10"/></svg>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &other,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="20mm" height="10mm" viewBox="0 0 20 10"><path d="M0 0 L10 0 L5 8 Z"/></svg>"#,
+        )
+        .unwrap();
         let placed = |h: &mut Harness, file: &str| -> Place {
             h.step(&json!({"until": {"dialog": "InsertDrawing"}})).unwrap();
             let Some(Kind::InsertDrawing(p)) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("the SVG placement window is open") };
@@ -4646,8 +4654,16 @@ M30
         h.app.home.open = false;
         let path = h.dir.join("plate.svg").to_string_lossy().into_owned();
         let other = h.dir.join("wedge.svg").to_string_lossy().into_owned();
-        std::fs::write(&path, r#"<svg xmlns="http://www.w3.org/2000/svg" width="20mm" height="10mm" viewBox="0 0 20 10"><rect width="20" height="10"/></svg>"#).unwrap();
-        std::fs::write(&other, r#"<svg xmlns="http://www.w3.org/2000/svg" width="20mm" height="10mm" viewBox="0 0 20 10"><path d="M0 0 L10 0 L5 8 Z"/></svg>"#).unwrap();
+        std::fs::write(
+            &path,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="20mm" height="10mm" viewBox="0 0 20 10"><rect width="20" height="10"/></svg>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &other,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="20mm" height="10mm" viewBox="0 0 20 10"><path d="M0 0 L10 0 L5 8 Z"/></svg>"#,
+        )
+        .unwrap();
         let placed = |h: &mut Harness, file: &str| -> Destination {
             h.step(&json!({"until": {"dialog": "InsertDrawing"}})).unwrap();
             let Some(Kind::InsertDrawing(p)) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("the SVG placement window is open") };
