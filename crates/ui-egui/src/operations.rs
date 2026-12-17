@@ -340,7 +340,7 @@ pub fn current(app: &SolveApp) -> Vec<Row> {
     for (n, (id, _, serial)) in app.deferred_queue.iter().enumerate() {
         rows.push(Row { queued: true, cancel: Some(Cancel::HistoryQueued(n)), ..Row::new(format!("history:{serial}"), command_name(id)) });
     }
-    if app.agent_computing().is_some() {
+    if app.agent_computing().is_some() && !app.agent_quiet() {
         let steps = app.agent_steps();
         let label = steps.as_ref().map(|s| s.current()).or_else(|| app.agent_computing().map(|(_, label)| label)).unwrap_or_default();
         // A batch counts its steps; one command, the features it evaluates; a plugin, what it reports.
@@ -358,6 +358,9 @@ pub fn current(app: &SolveApp) -> Vec<Row> {
     // Each design change waiting behind it is an operation of its own, named by its place in the
     // queue (1 runs next).
     for (place, (serial, name)) in app.agent_held().into_iter().enumerate() {
+        if crate::plugin_menu::quiet_panel_run(app, serial) {
+            continue;
+        }
         let label = numbered(place + 1, &name);
         rows.push(Row { queued: true, agent: true, cancel: Some(Cancel::AgentQueued(serial)), ..Row::new(format!("{HELD}{serial}"), label) });
     }

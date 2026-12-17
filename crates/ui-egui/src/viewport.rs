@@ -13859,7 +13859,7 @@ pub(crate) fn transient_messages(app: &mut SolveApp, ui: &egui::Ui, viewport: Re
     // fit must not take away the only control the toast and the chip still give.
     let panel = app.preferences.operations_panel && app.operations.rect.is_some();
     let computing_since = app.computing_since().filter(|_| !panel);
-    let agent_computing = app.agent_computing().is_some() && !panel;
+    let agent_computing = app.agent_computing().is_some() && !panel && !app.agent_quiet();
     // Nothing to show or time: an idle window skips the layout. The offer is checked too, as its clock
     // runs from the frames `due` sees.
     if !placement_hint
