@@ -2030,7 +2030,7 @@ pub fn export_named_step(
     name: &str,
     meta: &Metadata,
 ) -> Result<(Vec<u8>, Vec<String>)> {
-    export_step_bodies(&selected(state, bodies)?, name, meta, Some((names, persistent)), None).map(|(bytes, notes, _)| (bytes, notes))
+    export_step_bodies(&selected(state, bodies)?, name, meta, Some((names, persistent)), None, 0).map(|(bytes, notes, _)| (bytes, notes))
 }
 
 /// A flat STEP export of the given bodies (all when `bodies` is empty) with the model annotations'
@@ -2047,13 +2047,14 @@ pub fn export_step_with_pmi(
     meta: &Metadata,
     annotations: &solidcraft_doc::annotations::Annotations,
     units: &str,
+    model_notes: usize,
 ) -> Result<(Vec<u8>, Vec<String>, PmiReport)> {
     let none = StepFaceNames::new();
     let names = match names.filter(|n| !n.is_empty()) {
         Some(names) => Some((names, persistent)),
         None => persistent.then_some((&none, true)),
     };
-    let (bytes, notes, report) = export_step_bodies(&selected(state, bodies)?, name, meta, names, Some((annotations, units)))?;
+    let (bytes, notes, report) = export_step_bodies(&selected(state, bodies)?, name, meta, names, Some((annotations, units)), model_notes)?;
     Ok((bytes, notes, report.unwrap_or_default()))
 }
 
@@ -2063,6 +2064,7 @@ fn export_step_bodies(
     meta: &Metadata,
     names: Option<(&StepFaceNames, bool)>,
     pmi: Option<(&solidcraft_doc::annotations::Annotations, &str)>,
+    model_notes: usize,
 ) -> Result<(Vec<u8>, Vec<String>, Option<PmiReport>)> {
     let (bodies, notes) = exact_bodies(selected, "STEP")?;
     let header = step_header(format!("{name}.step"), meta);
@@ -2096,7 +2098,7 @@ fn export_step_bodies(
     }
     let (pmi, report) = match pmi {
         Some((annotations, units)) => {
-            let (pmi, report) = step_pmi::step_pmi(annotations, units, &bodies);
+            let (pmi, report) = step_pmi::step_pmi(annotations, units, &bodies, model_notes);
             (pmi, Some(report))
         }
         None => (solidcraft_kernel::StepPmi::default(), None),
@@ -2543,7 +2545,7 @@ pub fn export_with_parts_as_noted(
             (files.obj.into_bytes(), notes)
         }
         Format::Step => {
-            let (bytes, notes, _) = export_step_bodies(&sel, name, meta, None, None)?;
+            let (bytes, notes, _) = export_step_bodies(&sel, name, meta, None, None, 0)?;
             (bytes, notes)
         }
         Format::Iges => {

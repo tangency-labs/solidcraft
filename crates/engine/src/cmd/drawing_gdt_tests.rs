@@ -1255,3 +1255,24 @@ fn a_turned_views_frames_and_datums_turn_with_it() {
         assert_eq!(places(&s), want, "{rotation}");
     }
 }
+
+#[test]
+fn a_step_pmi_export_names_the_model_notes_it_leaves_out() {
+    // #34415: a model note is personal documentation, not ISO 16792 or ASME Y14.41 product
+    // data, so a PMI export leaves it out — and the reply says how many, instead of dropping
+    // the shop's manufacturing instruction silently.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10}));
+    run(&mut s, "note.add", json!({"text": "Ream after plating", "anchor": [10, 5, 10]}));
+    let dir = std::env::temp_dir().join(format!("solidcraft-pmi-notes-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Box.step");
+    let reply = run(&mut s, "file.export_step", json!({"path": path.to_string_lossy(), "pmi": true}));
+    let left = reply["pmi"]["not_written"].as_array().cloned().unwrap_or_default();
+    assert!(
+        left.iter().any(|l| l.as_str().is_some_and(|l| l.contains("1 model note not written to STEP"))),
+        "{reply}"
+    );
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("Ream after plating"), "the note's text must not reach the STEP file");
+}

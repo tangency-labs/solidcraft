@@ -331,9 +331,17 @@ fn items(bodies: &[&ModelBody], plane: &AnnotationPlane, controls: &ModelControl
 
 /// The PMI for `annotations` on the export's `bodies` (in export order), and the report of what
 /// it leaves out.
-pub(crate) fn step_pmi(annotations: &Annotations, units: &str, bodies: &[&ModelBody]) -> (StepPmi, PmiReport) {
+pub(crate) fn step_pmi(annotations: &Annotations, units: &str, bodies: &[&ModelBody], notes: usize) -> (StepPmi, PmiReport) {
     let mut pmi = StepPmi::default();
     let mut report = PmiReport::default();
+    // Model notes are personal documentation (notes.rs), not ISO 16792 or ASME Y14.41 product
+    // data, so they are not written; the report says how many were left out instead of dropping
+    // them silently (#34415).
+    if notes > 0 {
+        report
+            .not_written
+            .push(format!("{} model note{} not written to STEP: notes are personal documentation, not manufacturing data", notes, if notes == 1 { "" } else { "s" }));
+    }
     // Datums on a Ø or R dimension that is written: (plane, dimension id, letters). The dimension
     // carries them, as one size with datum feature.
     let mut on_sizes: Vec<(usize, String, String)> = Vec::new();

@@ -5605,8 +5605,17 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
             plane.sketch = fresh.sketch;
             plane.sketch.constraints.retain(|c| !fresh.lost.contains(&c.id));
         }
-        let (bytes, warnings, mut report) =
-            solidcraft_io::export_step_with_pmi(&state, &bodies, Some(&names), persistent, &name, &s.doc.metadata, &now, &s.doc.units)?;
+        let (bytes, warnings, mut report) = solidcraft_io::export_step_with_pmi(
+            &state,
+            &bodies,
+            Some(&names),
+            persistent,
+            &name,
+            &s.doc.metadata,
+            &now,
+            &s.doc.units,
+            s.doc.notes.len(),
+        )?;
         report.not_written.extend(gone);
         let (bytes, stamped) = if stamp { stamp_step(s, cmd, bytes)? } else { (bytes, None) };
         let mut reply = write_export_reply(path, Format::Step, &bytes, warnings, proof_notes, stamped)?;
