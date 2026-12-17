@@ -1472,13 +1472,13 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         if !*modeled {
             // A cosmetic thread's chamfered ends are cut all the same: the part's ends are what a
             // threaded part has, the thread itself only listed.
-            if *tip != ThreadTip::None {
-                if let Some(note) = cut_tip(st, &on, (*tip, angle, depth), *cone_tip)? {
-                    *warning = Some(match warning.take() {
-                        Some(w) => format!("{w}; {note}"),
-                        None => note,
-                    });
-                }
+            if *tip != ThreadTip::None
+                && let Some(note) = cut_tip(st, &on, (*tip, angle, depth), *cone_tip)?
+            {
+                *warning = Some(match warning.take() {
+                    Some(w) => format!("{w}; {note}"),
+                    None => note,
+                });
             }
             st.threads.push(on.info);
             continue;
@@ -2272,7 +2272,7 @@ impl TipEnd {
         // the section's margin past the foot is a share of the chamfer's distance
         match open.flat_to {
             Some(reach) if !t.internal || wide + 0.25 * chamfer.distance <= reach => {
-                chamfer.centre = chamfer.centre + self.out_dir * out;
+                chamfer.centre += self.out_dir * out;
                 Entry::Chamfer(chamfer)
             }
             _ => Entry::Kept,
