@@ -354,11 +354,14 @@ impl Shared {
                 self.restore = Some(settings);
             } else if id != ViewportId::ROOT
                 && let Some(position) = viewport.builder.position
-                && !on_a_monitor(position, self.ctx.zoom_factor(), event_loop)
+                && !on_a_monitor(position, viewport.builder.inner_size, self.ctx.zoom_factor(), event_loop)
             {
                 // A place remembered on a monitor since disconnected: the system places the
-                // window instead, so it does not open where nothing shows it.
+                // window instead, so it does not open where nothing shows it. A move to that
+                // place queued before the window existed goes too; other commands stay.
+                let (size, zoom) = (viewport.builder.inner_size, self.ctx.zoom_factor());
                 viewport.builder.position = None;
+                viewport.deferred_commands.retain(|c| !matches!(c, ViewportCommand::OuterPosition(p) if !on_a_monitor(*p, size, zoom, event_loop)));
             } else if id == ViewportId::ROOT
                 && viewport.builder.clamp_size_to_monitor_size.unwrap_or(true)
                 && let Some(size) = viewport.builder.inner_size
@@ -637,18 +640,38 @@ impl Shared {
     }
 }
 
-/// Whether the point `position`, in points, lies on a connected monitor. With no monitor reported
-/// every point counts, so a system that lists none keeps the place asked for.
-fn on_a_monitor(position: egui::Pos2, zoom: f32, event_loop: &ActiveEventLoop) -> bool {
-    let mut monitors = event_loop.available_monitors().peekable();
-    if monitors.peek().is_none() {
+/// Whether a window placed at `position` (its outer corner, in points) and `size` big shows enough
+/// on a connected monitor to be found and moved ([`usable`]).
+fn on_a_monitor(position: egui::Pos2, size: Option<egui::Vec2>, zoom: f32, event_loop: &ActiveEventLoop) -> bool {
+    let monitors: Vec<egui::Rect> = event_loop
+        .available_monitors()
+        .map(|monitor| {
+            let scale = f64::from(zoom) * monitor.scale_factor();
+            let min = monitor.position().to_logical::<f32>(scale);
+            let size = monitor.size().to_logical::<f32>(scale);
+            egui::Rect::from_min_size(egui::pos2(min.x, min.y), egui::vec2(size.width, size.height))
+        })
+        .collect();
+    usable(egui::Rect::from_min_size(position, size.unwrap_or(egui::vec2(GRAB, TITLE_BAR))), &monitors)
+}
+
+/// The part of a window's top strip that must lie on a monitor, in points: enough to grab it.
+const GRAB: f32 = 48.0;
+/// The height of that strip: the title bar.
+const TITLE_BAR: f32 = 32.0;
+
+/// Whether `window` keeps a grabbable piece of its title bar on one of `monitors`: a window a
+/// little off an edge (an Assistant window at x = -10) keeps its place, one whose title bar lies
+/// on no monitor (a monitor since disconnected) does not. With no monitor reported every place
+/// counts, so a system that lists none keeps the place asked for.
+fn usable(window: egui::Rect, monitors: &[egui::Rect]) -> bool {
+    if monitors.is_empty() {
         return true;
     }
-    monitors.any(|monitor| {
-        let scale = f64::from(zoom) * monitor.scale_factor();
-        let min = monitor.position().to_logical::<f32>(scale);
-        let size = monitor.size().to_logical::<f32>(scale);
-        egui::Rect::from_min_size(egui::pos2(min.x, min.y), egui::vec2(size.width, size.height)).contains(position)
+    let bar = egui::Rect::from_min_size(window.min, egui::vec2(window.width(), TITLE_BAR.min(window.height())));
+    monitors.iter().any(|monitor| {
+        let shown = monitor.intersect(bar);
+        shown.width() >= GRAB.min(bar.width()) && shown.height() > 0.0
     })
 }
 
@@ -1162,6 +1185,21 @@ mod tests {
     use web_time::Instant;
 
     use super::{DueRepaint, NewSurface, due_repaint, new_surface, paints_without_redraw_request, throttled_repaint_at};
+
+    /// A remembered window place keeps when a grabbable piece of its title bar lies on a monitor,
+    /// even with its corner off the screen (an Assistant window saved at x = -10), and is dropped
+    /// only when the title bar lies on none (a monitor since disconnected) (#34244 review).
+    #[test]
+    fn a_window_place_keeps_while_its_title_bar_can_be_grabbed() {
+        let monitor = [egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0))];
+        let at = |x: f32, y: f32| egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(400.0, 600.0));
+        assert!(super::usable(at(-10.0, 100.0), &monitor), "a corner a little off the left edge");
+        assert!(super::usable(at(1880.0 - 400.0 + 360.0, 500.0), &monitor), "80 points of title bar left on the right");
+        assert!(!super::usable(at(2500.0, 100.0), &monitor), "on a second monitor since disconnected");
+        assert!(!super::usable(at(1900.0, 100.0), &monitor), "20 points of title bar cannot be grabbed");
+        assert!(!super::usable(at(100.0, -200.0), &monitor), "title bar above the screen");
+        assert!(super::usable(at(2500.0, 100.0), &[]), "no monitor reported: the place keeps");
+    }
 
     /// #24651: a pop-out view window is shown deferred until its window exists, then immediate;
     /// egui still lists it as deferred, without a callback. It must stay immediate, drawn by the

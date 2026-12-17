@@ -69,6 +69,9 @@ pub(crate) struct Chords {
     pub redo: Vec<String>,
     /// The dialog's value field: Undo and Redo also work while it has the keyboard.
     pub value_focus: Option<egui::Id>,
+    /// The keys bound to Dialog OK and Pop Out Dialog: a modified Enter among them (Ctrl+Enter) is
+    /// that command's, not the dialog's Enter.
+    pub commands: Vec<String>,
 }
 
 /// Whether this build can open native windows: the web build, and a host that draws every
@@ -116,18 +119,38 @@ pub(crate) fn drop_keys(app: &mut SolveApp) {
 /// shortcuts skip them.
 pub(crate) fn run_keys(app: &mut SolveApp, ctx: &egui::Context) {
     let keys = std::mem::take(&mut app.dialog_window.keys_out);
-    let shown = app.dialog.as_ref().is_some_and(|d| shows(&app.dialog_window, d));
-    if !shown || egui::Popup::is_any_open(ctx) || crate::ui_kit::Menu::any_open(ctx) {
+    let Some(opened) = app.dialog.as_ref().filter(|d| shows(&app.dialog_window, d)).map(|d| d.opened) else {
+        return;
+    };
+    if egui::Popup::is_any_open(ctx) || crate::ui_kit::Menu::any_open(ctx) {
         return;
     }
     for key in keys {
+        // Each key meets the dialog it was pressed for: once an earlier key has closed, docked or
+        // replaced it (a design Undo can close a feature editor), the rest are dropped.
+        if !app.dialog.as_ref().is_some_and(|d| d.opened == opened && shows(&app.dialog_window, d)) {
+            break;
+        }
         let commands = crate::keymap::commands_for(app, &key);
-        if let Some(id) = ["ui.dialog_ok", "ui.dialog_pop_out", "edit.undo", "edit.redo"].into_iter().find(|id| commands.contains(id)) {
-            app.start(id);
-            // Applying or docking the dialog ends the window the rest were pressed in.
-            if matches!(id, "ui.dialog_ok" | "ui.dialog_pop_out") {
-                break;
-            }
+        let Some(id) = ["ui.dialog_ok", "ui.dialog_pop_out", "edit.undo", "edit.redo"].into_iter().find(|id| commands.contains(id)) else {
+            continue;
+        };
+        // Undo and Redo step the dialog's own drags and picks first, as in the window: an earlier
+        // key of the queue may have made the step this one finds.
+        let back = match id {
+            "edit.undo" => Some(true),
+            "edit.redo" => Some(false),
+            _ => None,
+        };
+        if let Some(back) = back
+            && app.dialog.as_mut().is_some_and(|d| crate::dialog_drag_undo::step(d, back))
+        {
+            continue;
+        }
+        app.start(id);
+        // Applying or docking the dialog ends the window the rest were pressed in.
+        if back.is_none() {
+            break;
         }
     }
 }
@@ -156,8 +179,13 @@ pub(crate) fn toggle(app: &mut SolveApp) {
 /// says why. `size` is the card's last size, for the window's first frame.
 pub(crate) fn ready(app: &mut SolveApp, ctx: &egui::Context, d: &Dialog, title: &str, size: Option<egui::Vec2>) -> bool {
     if !shows(&app.dialog_window, d) {
-        app.dialog_window.opening = None;
-        app.dialog_window.focus_next = None;
+        // With a dialog in its own window, a docked one drawn here is another design's (kept open
+        // across a tab switch): the popped dialog's opening time and focus stay; its own end or
+        // change clears them ([`end_showing`]).
+        if app.dialog_window.popped.is_none() {
+            app.dialog_window.opening = None;
+            app.dialog_window.focus_next = None;
+        }
         return false;
     }
     let text = if !available(ctx) {
@@ -258,6 +286,11 @@ pub(crate) fn show<R: Default>(
 ) -> (R, Keys) {
     let builder = builder(window, title, size.unwrap_or(FIRST_SIZE), ctx.viewport_id());
     window.placed = true;
+    // An Enter with Ctrl, Alt or Command bound to Dialog OK or Pop Out Dialog runs that command;
+    // a bare Enter and Shift+Enter stay the dialog's (#18455).
+    let command_enter = |key: egui::Key, m: egui::Modifiers| {
+        key == egui::Key::Enter && (m.ctrl || m.alt || m.command || m.mac_cmd) && chords.commands.contains(&crate::keymap::key_name(key, m))
+    };
     let mut keys = Keys::default();
     let mut close = false;
     // egui runs the window's UI once per pass: a pass a layout change discards is followed by
@@ -297,7 +330,7 @@ pub(crate) fn show<R: Default>(
             let names = ctx.input(|i| {
                 crate::keymap::chord_keys(i)
                     .into_iter()
-                    .filter(|c| c.pressed && !matches!(c.key, egui::Key::Enter | egui::Key::Escape))
+                    .filter(|c| c.pressed && (!matches!(c.key, egui::Key::Enter | egui::Key::Escape) || command_enter(c.key, c.modifiers)))
                     .map(|c| crate::keymap::key_name(c.key, c.modifiers))
                     .collect::<Vec<_>>()
             });
@@ -310,7 +343,9 @@ pub(crate) fn show<R: Default>(
         let focused = ctx.memory(|m| m.focused());
         let (enter, escape, outer, inner, closing) = ctx.input(|i| {
             let enter = i.events.iter().find_map(|e| match e {
-                egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. } => Some(modifiers.shift),
+                egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. } if !command_enter(egui::Key::Enter, *modifiers) => {
+                    Some(modifiers.shift)
+                }
                 _ => None,
             });
             let viewport = i.viewport();

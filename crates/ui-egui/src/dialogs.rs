@@ -7639,7 +7639,14 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         // for a step that exists.
         let chords = if own_window {
             crate::dialog_drag_undo::settle(&mut d);
-            crate::dialog_drag_undo::chords(app, &d)
+            let mut chords = crate::dialog_drag_undo::chords(app, &d);
+            // A modal card such as "Save changes?" holds the keyboard of the whole app: the window's
+            // Undo and Redo then change no value, as the main window's shortcuts skip them.
+            if crate::ui_kit::Container::modal_input_blocked(ctx) {
+                chords.undo.clear();
+                chords.redo.clear();
+            }
+            chords
         } else {
             crate::dialog_window::Chords::default()
         };

@@ -6055,6 +6055,14 @@ impl SolveApp {
             // command still reaches the system clipboard.
             edit_clipboard::flush(self, ctx);
         }
+        if fresh_input
+            && (self.embedded || self.issue_report.draft.is_some() || self.file_picker.is_some() || self.toolbar_custom.app_bar_customizing)
+        {
+            // The shortcuts did not run: an issue report, the file picker or the app bar's
+            // customizing holds the keyboard. A dialog window's key is dropped with them, not run
+            // once that owner closes.
+            dialog_window::drop_keys(self);
+        }
         if let Some(delay) = recovery_ui::tick(self, ctx) {
             ctx.request_repaint_after(delay);
         }
