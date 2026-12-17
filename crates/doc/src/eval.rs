@@ -4243,6 +4243,24 @@ pub(crate) fn copier_after(doc: &Document, at: usize) -> bool {
         .any(|g| matches!(&g.kind, FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. } if !features.is_empty()))
 }
 
+/// Whether copying `features` copies a Fillet or a Chamfer, also one that a copied Pattern or
+/// Mirror among them copies.
+fn copies_blend(doc: &Document, features: &[FeatureId]) -> bool {
+    let mut left = features.to_vec();
+    let mut seen = std::collections::HashSet::new();
+    while let Some(id) = left.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        match doc.feature(id.0).map(|f| &f.kind) {
+            Some(FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. }) => return true,
+            Some(FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. }) => left.extend(features.iter().copied()),
+            _ => {}
+        }
+    }
+    false
+}
+
 fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, Value>, rolled_back: bool, steps: &ImportDigests) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     prev.hash(&mut h);
@@ -4262,6 +4280,14 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     // An import whose checks healed its parts is the healed import ([`ImportDigests::heals`]).
     if let Some(digest) = steps.heal_digest(f.id) {
         digest.hash(&mut h);
+    }
+    if let FeatureKind::Pattern { features, bodies, .. } | FeatureKind::Mirror { features, bodies, .. } = &f.kind
+        && bodies.is_empty()
+        && copies_blend(doc, features)
+    {
+        // Copies of a fillet or chamfer must recheck their picks on open: a cached partial
+        // bevel from before this check is not the same result.
+        "patterned-blend-matching-edges-27935".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::Rib { .. }) {
         // Saved ribs predating an end that follows a slanted wall (#31260) rebuild once, so a
@@ -28414,11 +28440,12 @@ fn fillet_copies_together(
     st: &mut ModelState,
     picks: &PickFrames,
     found: &[Vec3],
-    mats: &[PatternPlacement],
+    mats: &[&PatternPlacement],
     preferred_body: Option<&str>,
     blend: impl Fn(&ModelBody, &[Vec3]) -> Result<Option<Traced>>,
 ) -> Result<bool> {
-    let kept: Vec<&PatternPlacement> = mats.iter().filter(|p| p.keeps(Some(&PatternMemberKey::Stable(PatternMemberIdentity::Single)))).collect();
+    let kept: Vec<&PatternPlacement> =
+        mats.iter().copied().filter(|p| p.keeps(Some(&PatternMemberKey::Stable(PatternMemberIdentity::Single)))).collect();
     if kept.len() < fillet_copies_together_min() || found.is_empty() {
         return Ok(false);
     }
@@ -28847,6 +28874,34 @@ fn record_pattern_output(names: &mut PatternOutputNames, name: &str, slot: usize
     if let Some(copy) = slot.checked_div(per_copy) {
         names.insert(name.to_string(), (copy, Some(first_member + slot % per_copy)));
     }
+}
+
+thread_local! {
+    /// How many exact single-edge distance solves the copied-edge check of a patterned fillet or
+    /// chamfer has made on this thread; a test reads it to bound the work.
+    static PATTERN_EDGE_SOLVES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The exact single-edge distance solves the copied-edge check of patterned blends made on this
+/// thread so far.
+pub fn pattern_edge_solves() -> u64 {
+    PATTERN_EDGE_SOLVES.with(std::cell::Cell::get)
+}
+
+/// Add `n` exact single-edge solves to the count.
+fn count_edge_solves(n: usize) {
+    PATTERN_EDGE_SOLVES.with(|c| c.set(c.get().saturating_add(n as u64)));
+}
+
+/// The edge of `body` nearest `point` and its distance, by the kernel's exact single-edge solves,
+/// no mesh. The kernel tries the edges nearest their exact enclosing box first and stops once the
+/// next box is farther than the best distance, so it gives what solving every edge gives, without
+/// solving the far ones. `boxes` are the body's `edge_boxes`, made once per body.
+fn nearest_edge_exact(body: &kernel::Body, boxes: &[kernel::EdgeBox], point: Vec3) -> Result<Option<(usize, f64)>> {
+    let mut solves = 0usize;
+    let found = body.nearest_edge_by_boxes(boxes, point.into(), &mut solves);
+    count_edge_solves(solves);
+    Ok(found?)
 }
 
 /// Apply a replay plan without changing its flattened face instances.
@@ -29500,48 +29555,16 @@ fn replay_planned(
             // The edges the feature blended in this evaluation (found by name), falling back to
             // its picked points.
             let found = st.blend_edges.get(&src.id).cloned().unwrap_or_else(|| crate::plain(edges));
+            let mut seed_ready = false;
+            let mut has_seed = false;
+            let mut seed_picks = Vec::new();
+            // Preflight every placement against the input topology before any blend can
+            // mutate it. Each target index is built only once for this source evaluation.
+            let mut source_boxes: std::collections::HashMap<usize, Vec<kernel::EdgeBox>> = std::collections::HashMap::new();
+            let mut target_boxes: std::collections::HashMap<usize, cad_geom::vector::BoxIndex> = std::collections::HashMap::new();
+            let mut approved = Vec::new();
             let picks = PickFrames::new(doc, st, own, src);
             let per_instance = instance_body_targets(doc, st, f.id, src.id, body, mats, true);
-            // Copies that cannot meet: blended together, not one by one (#27889), in a pattern made
-            // since (`blend_copies_together`). Its copies' rounds are named after the edges they
-            // round on either path, so a switch between them renames nothing. An older pattern
-            // blends them one by one and names them as before: by their place in the body, which
-            // a joint blend would change, so every saved pick of them finds the same face.
-            let copies_together = matches!(f.kind, FeatureKind::Pattern { blend_copies_together: true, .. });
-            let _names = crate::lineage::CopiedBlendNames::on(copies_together);
-            let together = copies_together
-                && per_instance.is_none()
-                && match (&src.kind, st.fitted.get(&src.id).cloned()) {
-                    // At the radii the original was fitted to, each copy's edge with its radius.
-                    (FeatureKind::Fillet { turn, .. }, Some(used)) => {
-                        let radii: Vec<f64> = (0..found.len()).map(|i| used.get(i).copied().unwrap_or(r)).collect();
-                        fillet_copies_together(st, &picks, &found, mats, body.as_deref(), |mb, pts| {
-                            let all: Vec<f64> = radii.iter().copied().cycle().take(pts.len()).collect();
-                            Ok(Some(mb.traced().then(kernel::fillet_each(&mb.body, pts, &all, turn.kernel())?)))
-                        })?
-                    }
-                    (FeatureKind::Fillet { turn, .. }, None) if each_r.as_ref().is_some_and(|all| all.len() == edges.len()) => {
-                        let all = each_r.as_deref().unwrap_or(&[]);
-                        let radii: Vec<f64> = (0..found.len()).map(|i| all.get(i).copied().unwrap_or(r)).collect();
-                        fillet_copies_together(st, &picks, &found, mats, body.as_deref(), |mb, pts| {
-                            let all: Vec<f64> = radii.iter().copied().cycle().take(pts.len()).collect();
-                            Ok(Some(mb.traced().then(kernel::fillet_each(&mb.body, pts, &all, turn.kernel())?)))
-                        })?
-                    }
-                    // The same blend at every copy's edges: only where the copy reads nothing from its
-                    // place (no radius law start, no corner setbacks), and it must keep the radius and
-                    // taper nothing, as one copy alone does not either.
-                    (_, None) if each_r.is_none() && copy_blend_is_the_source(src) => {
-                        fillet_copies_together(st, &picks, &found, mats, body.as_deref(), |mb, pts| {
-                            let (nb, from, used, tapered) = blend_raw(vals, src, mb, pts, r, &mut None)?;
-                            Ok((used.is_none() && tapered.is_empty()).then(|| from.then(nb)))
-                        })?
-                    }
-                    _ => false,
-                };
-            if together {
-                continue;
-            }
             for (k, placement) in mats.iter().enumerate() {
                 if !placement.keeps(Some(&PatternMemberKey::Stable(PatternMemberIdentity::Single))) {
                     continue;
@@ -29589,6 +29612,138 @@ fn replay_planned(
                         None => groups.push((ti, vec![i])),
                     }
                 }
+                // Compare against the seed's input edges, not an absolute click tolerance:
+                // interactive picks can be off the edge. Validate the whole copy atomically.
+                // The seed's side (its body, nearest edge, distance and curve per pick) is the
+                // same for every copy: found once per feature, not once per copy.
+                if !seed_ready {
+                    seed_ready = true;
+                    if let Some((_, before, _)) = inputs.history.seed_inputs(vals, src) {
+                        has_seed = true;
+                        for source_pick in &found {
+                            let source_body = blend_target(before, &None, &[*source_pick])?;
+                            let source = &before.bodies.get(source_body).ok_or_else(|| DocError::Invalid("missing blend source body".into()))?.body;
+                            let boxes = match source_boxes.entry(source_body) {
+                                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                                std::collections::hash_map::Entry::Vacant(e) => e.insert(source.edge_boxes()?),
+                            };
+                            seed_picks.push(match nearest_edge_exact(source, boxes, *source_pick)? {
+                                Some((se, sd)) => Some((source, se, sd, kernel::edge_geometry(source, &[se])?)),
+                                None => None,
+                            });
+                        }
+                    }
+                }
+                let mut missing = false;
+                if has_seed {
+                    for (ti, idx) in &groups {
+                        let target = &st.bodies.get(*ti).ok_or_else(|| DocError::Invalid("missing blend copy body".into()))?.body;
+                        for i in idx {
+                            let copy_pick = *moved_all.get(*i).ok_or_else(|| DocError::Invalid("missing blend copy pick".into()))?;
+                            let Some(Some((source, se, sd, sg))) = seed_picks.get(*i) else {
+                                missing = true;
+                                continue;
+                            };
+                            let boxes = match target_boxes.entry(*ti) {
+                                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                                std::collections::hash_map::Entry::Vacant(e) => e.insert(cad_geom::vector::BoxIndex::new(&target.edge_boxes()?)),
+                            };
+                            let tolerance = cad_geom::vector::copied_edge_tolerance(
+                                source.tolerance(),
+                                target.tolerance(),
+                                source.size().max(target.size()),
+                                copy_pick.into(),
+                            );
+                            let mut nearest: Option<(usize, f64)> = None;
+                            for edge in boxes.candidates(copy_pick.into(), sd + tolerance) {
+                                count_edge_solves(1);
+                                if let Some(hit) = target.closest_to_point(&[], &[edge], copy_pick.into())?
+                                    && nearest.is_none_or(|(e, d)| hit.distance < d || (hit.distance == d && edge < e))
+                                {
+                                    nearest = Some((edge, hit.distance));
+                                }
+                            }
+                            let Some((ce, cd)) = nearest else {
+                                missing = true;
+                                continue;
+                            };
+                            if cd > sd + tolerance {
+                                missing = true;
+                                continue;
+                            }
+                            let cg = kernel::edge_geometry(target, &[ce])?;
+                            let transform = each.get(*i).map_or(m, |(m, _)| m);
+                            // Compare geometric loci, not curve parameters: booleans can move
+                            // a circle's seam or reparameterize a copied intersection curve.
+                            // Endpoints of straight edges still enforce length and direction.
+                            let inverse = crate::mat_inverse(transform).ok_or_else(|| DocError::Invalid("invalid blend copy transform".into()))?;
+                            for fraction in [0.0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1.0] {
+                                let sp = sg.first().and_then(|g| g.at(fraction)).map(|(p, _)| crate::apply_point(transform, p));
+                                let cp = cg.first().and_then(|g| g.at(fraction)).map(|(p, _)| crate::apply_point(&inverse, p));
+                                for (body, edge, point) in [(target, ce, sp), (*source, *se, cp)] {
+                                    let Some(point) = point else {
+                                        missing = true;
+                                        continue;
+                                    };
+                                    count_edge_solves(1);
+                                    let hit = body.closest_to_point(&[], &[edge], point.into())?;
+                                    missing |= !hit.is_some_and(|hit| hit.distance <= tolerance);
+                                }
+                            }
+                        }
+                    }
+                }
+                if missing {
+                    append_warning(warning, format!("{} copy {} skipped: copied edges do not match", src.name, placement.slot.number));
+                    continue;
+                }
+                approved.push((placement, each, moved_all, groups));
+            }
+            // Batch only placements whose copied edges passed the same preflight.
+            let approved_mats: Vec<&PatternPlacement> = approved.iter().map(|(placement, ..)| *placement).collect();
+            // Copies that cannot meet: blended together, not one by one (#27889), in a pattern made
+            // since (`blend_copies_together`). Its copies' rounds are named after the edges they
+            // round on either path, so a switch between them renames nothing. An older pattern
+            // blends them one by one and names them as before: by their place in the body, which
+            // a joint blend would change, so every saved pick of them finds the same face.
+            let copies_together = matches!(f.kind, FeatureKind::Pattern { blend_copies_together: true, .. });
+            let _names = crate::lineage::CopiedBlendNames::on(copies_together);
+            let together = copies_together
+                && per_instance.is_none()
+                && match (&src.kind, st.fitted.get(&src.id).cloned()) {
+                    // At the radii the original was fitted to, each copy's edge with its radius.
+                    (FeatureKind::Fillet { turn, .. }, Some(used)) => {
+                        let radii: Vec<f64> = (0..found.len()).map(|i| used.get(i).copied().unwrap_or(r)).collect();
+                        fillet_copies_together(st, &picks, &found, &approved_mats, body.as_deref(), |mb, pts| {
+                            let all: Vec<f64> = radii.iter().copied().cycle().take(pts.len()).collect();
+                            Ok(Some(mb.traced().then(kernel::fillet_each(&mb.body, pts, &all, turn.kernel())?)))
+                        })?
+                    }
+                    (FeatureKind::Fillet { turn, .. }, None) if each_r.as_ref().is_some_and(|all| all.len() == edges.len()) => {
+                        let all = each_r.as_deref().unwrap_or(&[]);
+                        let radii: Vec<f64> = (0..found.len()).map(|i| all.get(i).copied().unwrap_or(r)).collect();
+                        fillet_copies_together(st, &picks, &found, &approved_mats, body.as_deref(), |mb, pts| {
+                            let all: Vec<f64> = radii.iter().copied().cycle().take(pts.len()).collect();
+                            Ok(Some(mb.traced().then(kernel::fillet_each(&mb.body, pts, &all, turn.kernel())?)))
+                        })?
+                    }
+                    // The same blend at every copy's edges: only where the copy reads nothing from its
+                    // place (no radius law start, no corner setbacks), and it must keep the radius and
+                    // taper nothing, as one copy alone does not either.
+                    (_, None) if each_r.is_none() && copy_blend_is_the_source(src) => {
+                        fillet_copies_together(st, &picks, &found, &approved_mats, body.as_deref(), |mb, pts| {
+                            let (nb, from, used, tapered) = blend_raw(vals, src, mb, pts, r, &mut None)?;
+                            Ok((used.is_none() && tapered.is_empty()).then(|| from.then(nb)))
+                        })?
+                    }
+                    _ => false,
+                };
+            if together {
+                continue;
+            }
+            // No mismatched placement reaches a blend, including its radius fit search.
+            for (placement, each, moved_all, groups) in approved {
+                let m = &placement.transform;
                 for (ti, idx) in groups {
                     let moved: Vec<Vec3> = idx.iter().filter_map(|i| moved_all.get(*i).copied()).collect();
                     let m = idx.first().and_then(|i| each.get(*i)).map_or(m, |(m, _)| m);

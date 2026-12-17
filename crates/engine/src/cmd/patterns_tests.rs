@@ -10867,6 +10867,173 @@ fn rectangular_pattern_zero_direction_gives_clear_error() {
     assert!(err2.contains("second pattern direction must be non-zero and finite"), "{err2}");
 }
 
+/// Four identical separated cylinders are related by rigid quarter turns. Each rim
+/// removes the same volume, so four fillets must remove four times the seed's delta.
+#[test]
+fn circular_fillet_pattern_matches_curved_rims_far_from_origin() {
+    for x in [0.0, 100000.0] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius":5,"height":10,"base":[x+20.0,0,0],"name":"Peg"}));
+        let axis = json!({"origin":[x,0,0],"dir":[0,0,1]});
+        run(&mut s, "solid.pattern.circular", json!({"features":["Peg"],"axis":axis,"count":4}));
+        let before = volume(&mut s);
+        run(&mut s, "solid.fillet", json!({"edges":[[x+25.0,0,10]],"radius":1,"name":"Rim"}));
+        let seed = volume(&mut s);
+        assert!(seed < before);
+        let result = run(&mut s, "solid.pattern.circular", json!({"features":["Rim"],"axis":axis,"count":4}));
+        assert!(result["warning"].is_null(), "{result}");
+        let expected = before - 4.0 * (before - seed);
+        assert!((volume(&mut s) - expected).abs() < 1e-6, "four congruent fillets: {expected}");
+    }
+}
+
+#[test]
+fn chamfer_pattern_requires_matching_edges() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":120,"width":80,"height":4,"corner":[0,0,0]}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Slot"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[8,10],"p1":[16,18]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Slot","profiles":[0],"distance":4,"operation":"cut","name":"Cut"}));
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"features":["Cut"],"dir1":[1,0,0],"count1":6,"spacing1":16,"dir2":[0,1,0],"count2":3,"spacing2":22}),
+    );
+    run(&mut s, "solid.chamfer", json!({"edges":[[12,10,4],[16,14,4],[12,18,4],[8,14,4]],"distance":1,"name":"Lip"}));
+    let before = volume(&mut s);
+    let result = s.execute("solid.pattern.rectangular", &json!({"features":["Lip"],"dir1":[1,0,0],"count1":3,"spacing1":20}));
+    let result = result.expect("mismatched copies must be skipped successfully");
+    assert!(result["error"].is_null(), "{result}");
+    let warning = result["warning"].as_str().expect("skipped copies must produce a warning");
+    assert!((volume(&mut s) - before).abs() < 1e-8);
+    assert!(warning.contains("Lip copy 2 skipped") && warning.contains("Lip copy 3 skipped"), "{warning}");
+}
+
+/// A 15.5 mm blend pitch misses slots placed at 184/11 mm by 1.22727 mm.
+/// The copy must be rejected by the edge preflight, before chamfer fitting.
+#[test]
+fn chamfer_pattern_fractional_pitch_skips_before_fitting() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":80,"width":40,"height":4,"corner":[0,0,0]}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Slot"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[8,10],"p1":[16,18]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Slot","profiles":[0],"distance":4,"operation":"cut","name":"Cut"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features":["Cut"],"dir1":[1,0,0],"count1":3,"spacing1":184.0/11.0}));
+    run(&mut s, "solid.chamfer", json!({"edges":[[12,10,4],[16,14,4],[12,18,4],[8,14,4]],"distance":1,"name":"Lip"}));
+    let before = volume(&mut s);
+    let result = s.execute("solid.pattern.rectangular", &json!({"features":["Lip"],"dir1":[1,0,0],"count1":3,"spacing1":15.5})).unwrap();
+    let warning = result["warning"].as_str().expect("edge preflight warning");
+    // This reason is emitted only by preflight, before either blend or radius fitting.
+    assert_eq!(warning.matches("skipped: copied edges do not match").count(), 2);
+    for copy in [2, 3] {
+        assert!(warning.contains(&format!("Lip copy {copy} skipped: copied edges do not match")), "{warning}");
+    }
+    assert!((volume(&mut s) - before).abs() < 1e-8, "only the original chamfer is kept");
+}
+
+/// Ten copies reach the batch path. The nine translated picks miss their slot edges
+/// by 0.05 through 0.45 mm (copy index times the 0.05 mm pitch difference).
+#[test]
+fn chamfer_pattern_batch_skips_mismatched_copies_before_blending() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":180,"width":40,"height":4,"corner":[0,0,0]}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Slot"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[8,10],"p1":[16,18]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Slot","profiles":[0],"distance":4,"operation":"cut","name":"Cut"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features":["Cut"],"dir1":[1,0,0],"count1":10,"spacing1":16}));
+    run(&mut s, "solid.chamfer", json!({"edges":[[12,10,4],[16,14,4],[12,18,4],[8,14,4]],"distance":1,"name":"Lip"}));
+    let before = volume(&mut s);
+    let result = s.execute("solid.pattern.rectangular", &json!({"features":["Lip"],"dir1":[1,0,0],"count1":10,"spacing1":16.05})).unwrap();
+    let warning = result["warning"].as_str().expect("edge preflight warning");
+    // This reason is emitted only by preflight, before either blend or radius fitting.
+    assert_eq!(warning.matches("skipped: copied edges do not match").count(), 9);
+    for copy in 2..=10 {
+        assert!(warning.contains(&format!("Lip copy {copy} skipped: copied edges do not match")), "{warning}");
+    }
+    assert!((volume(&mut s) - before).abs() < 1e-8, "only the original chamfer is kept");
+}
+
+#[test]
+fn chamfer_pattern_preserves_nearby_source_picks() {
+    for offset in [0.0, 0.05] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":120,"width":80,"height":4,"corner":[0,0,0]}));
+        run(&mut s, "sketch.create", json!({"plane":"XY","name":"Slot"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0":[8,10],"p1":[16,18]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch":"Slot","profiles":[0],"distance":4,"operation":"cut","name":"Cut"}));
+        run(
+            &mut s,
+            "solid.pattern.rectangular",
+            json!({"features":["Cut"],"dir1":[1,0,0],"count1":6,"spacing1":16,"dir2":[0,1,0],"count2":3,"spacing2":22}),
+        );
+        let plate = volume(&mut s);
+        run(
+            &mut s,
+            "solid.chamfer",
+            json!({"edges":[[12,10,4.0+offset],[16,14,4.0+offset],[12,18,4.0+offset],[8,14,4.0+offset]],"distance":1,"name":"Lip"}),
+        );
+        let removed = plate - volume(&mut s);
+        assert!(removed > 0.0);
+        run(&mut s, "solid.pattern.rectangular", json!({"features":["Lip"],"dir1":[1,0,0],"count1":3,"spacing1":16}));
+        assert!((volume(&mut s) - (plate - 3.0 * removed)).abs() < 1e-8);
+    }
+}
+
+/// The exact single-edge distance solves a chamfer pattern of `copies` matching copies makes while
+/// it checks them (counted where an edge's distance is solved, not where a search is called).
+fn chamfer_pattern_edge_solves(copies: usize) -> u64 {
+    let mut s = Session::default();
+    let length = 16.0 * copies as f64 + 20.0;
+    run(&mut s, "solid.box", json!({"length":length,"width":40,"height":4,"corner":[0,0,0]}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Slot"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[8,10],"p1":[16,18]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Slot","profiles":[0],"distance":4,"operation":"cut","name":"Cut"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features":["Cut"],"dir1":[1,0,0],"count1":copies,"spacing1":16}));
+    run(&mut s, "solid.chamfer", json!({"edges":[[12,10,4],[16,14,4],[12,18,4],[8,14,4]],"distance":1,"name":"Lip"}));
+    let start = solidcraft_doc::pattern_edge_solves();
+    let result = s.execute("solid.pattern.rectangular", &json!({"features":["Lip"],"dir1":[1,0,0],"count1":copies,"spacing1":16})).unwrap();
+    assert!(result["warning"].is_null(), "{result}");
+    solidcraft_doc::pattern_edge_solves() - start
+}
+
+/// Forty identical through slots have four side faces each. A 1 mm chamfer
+/// around each 8 by 8 opening adds four faces and removes 52/3 mm³:
+/// integral from 0 to 1 of ((8 + 2t)^2 - 8^2) dt.
+#[test]
+fn forty_copy_chamfer_pattern_keeps_each_copys_faces_and_volume() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":660,"width":40,"height":4,"corner":[0,0,0]}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Slot"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[8,10],"p1":[16,18]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Slot","profiles":[0],"distance":4,"operation":"cut","name":"Cut"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features":["Cut"],"dir1":[1,0,0],"count1":40,"spacing1":16}));
+    run(&mut s, "solid.chamfer", json!({"edges":[[12,10,4],[16,14,4],[12,18,4],[8,14,4]],"distance":1,"name":"Lip"}));
+    let result = run(&mut s, "solid.pattern.rectangular", json!({"features":["Lip"],"dir1":[1,0,0],"count1":40,"spacing1":16}));
+    assert!(result["error"].is_null() && result["warning"].is_null(), "{result}");
+    let expected = 660.0 * 40.0 * 4.0 - 40.0 * (8.0 * 8.0 * 4.0 + 52.0 / 3.0);
+    assert!((volume(&mut s) - expected).abs() < 1e-7);
+    let state = s.world_state().unwrap();
+    assert_eq!(state.bodies.len(), 1);
+    assert_eq!(state.bodies[0].body.face_count(), 6 + 40 * 8);
+}
+
+#[test]
+fn chamfer_pattern_edge_check_work_grows_with_the_copies() {
+    // Each copy's picks are looked up in a body that holds every copy so far, so the body's edges
+    // grow with the copies. Solving every edge per pick made the work about the cube of the copies
+    // (4x the copies, 64x the solves); the kernel solves only the edges whose box is near the pick.
+    let few = chamfer_pattern_edge_solves(10);
+    let many = chamfer_pattern_edge_solves(40);
+    assert!(few > 0, "the copied-edge check solved no edge distances");
+    assert!(many <= few * 6, "10 copies took {few} exact edge solves, 40 took {many}: more than {}x", 6);
+}
+
 /// #28849: `separate_placements` reads the design's frames and placements once, and again after
 /// each separation, instead of for every body; the answers stay the previous code's.
 mod combine_placement_reads {
@@ -11383,6 +11550,35 @@ fn delete_face_copies_on_split_sides_saved_by_0_63_0_say_they_came_out_different
     run(&mut opened, "edit.undo", json!({}));
     let (rebuilt, faces) = area_and_faces(&opened, "Block");
     assert!(rel(rebuilt, 4000.0) < 1e-9 && faces == 6, "{rebuilt} in {faces} faces");
+}
+
+/// `chamfer-copies-nearest-edges-0.65.0.sc` was saved by SolidCraft 0.65.0: a 120 x 40 x 4 plate with
+/// six 10 x 20 slots at a 16 mm pitch, a 1 mm chamfer around the first slot, and three copies of that
+/// chamfer at a 20 mm pitch, which 0.65.0 cut on whichever edges were nearest (42 faces). Opened now,
+/// the rebuild says the plate came out differently and keeps it as saved, and Undo shows it rebuilt
+/// with both copies skipped: 6 + 6 x 4 + 4 = 34 faces. The area is the slotted plate's 9920 mm^2, less
+/// the 64 mm^2 the chamfer takes off the top and the 60 mm^2 off the slot's walls, plus the bevel's
+/// sqrt(2) x 64 mm^2 (the slot's perimeter 60 + 8 t over t from 0 to 1).
+#[test]
+fn chamfer_pattern_copies_saved_by_0_65_0_on_the_nearest_edges_say_they_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-copies-nearest-edges-0.65.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let (saved, faces) = area_and_faces(&opened, "Plate");
+    assert!(rel(saved, 9820.700576850886) < 1e-9 && faces == 42, "shown as 0.65.0 saved it at first: {saved} in {faces} faces");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Plate came out differently"), "{said}");
+    let (kept, faces) = area_and_faces(&opened, "Plate");
+    assert!(rel(kept, 9820.700576850886) < 1e-9 && faces == 42, "kept as saved: {kept} in {faces} faces");
+    run(&mut opened, "edit.undo", json!({}));
+    let (rebuilt, faces) = area_and_faces(&opened, "Plate");
+    let expected = 9920.0 - 64.0 - 60.0 + 64.0 * 2.0_f64.sqrt();
+    assert!(rel(rebuilt, expected) < 1e-9 && faces == 34, "{rebuilt} in {faces} faces, expected {expected}");
+    let copies = opened.doc.features.last().unwrap().id;
+    let warning = opened.model.result(copies).unwrap().warning.clone().unwrap_or_default();
+    for copy in [2, 3] {
+        assert!(warning.contains(&format!("copy {copy} skipped: copied edges do not match")), "{warning}");
+    }
 }
 
 /// A grounded `Frame`, a `Plate` on a slider joint `Rail` along X, and a `Shaft` part whose first
