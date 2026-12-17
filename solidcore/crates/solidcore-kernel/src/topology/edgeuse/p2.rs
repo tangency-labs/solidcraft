@@ -98,6 +98,7 @@ use crate::math::{Point2, Point3, Vec2, Vec3, EFF_ZERO, EFF_ZERO_SQRT, PI};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::surface::surface::p2::DropCurveFail;
+use crate::surface::surface::p3::SurfaceNormalSection;
 use crate::surface::surface::p7::drop_points_to_tangent_plane;
 use crate::surface::surface::Surface;
 use crate::topology::edgeuse::p1::{
@@ -633,13 +634,13 @@ pub fn is_convex_radial_sector(
 /// [`BinormalEval`] pair at `param` on `eu` and its radial partner `radial_eu`.
 ///
 /// Returns `Ok(None)` when the faces do not form a knife-edge cusp (smooth 180-degree
-/// edge, non-tangent dihedral edge, osculating faces to second order, or a failing normal
-/// section evaluation), leaving the caller to apply the first-order dot test.
+/// edge, non-tangent dihedral edge, osculating faces to second order, or missing face /
+/// surface geometry), leaving the caller to apply the first-order dot test.
 ///
 /// # Errors
 ///
-/// Propagates topology lookup errors and unported/cancelled errors from normal-section
-/// evaluation.
+/// Propagates topology lookup errors and evaluation errors from [`evaluate_binormal_uv`]
+/// and [`evaluate_inward_normal_section`].
 pub fn cusp_sector_is_convex_from_eval(
     k: &Kernel,
     b: &mut Brep,
@@ -661,6 +662,33 @@ pub fn cusp_sector_is_convex_from_eval(
     cusp_sector_is_convex(k, b, eu, radial_eu, param, u_norm, u_norm2)
 }
 
+/// Evaluate `surface`'s normal section at `uv` along `direction` from the interior side
+/// of the UV domain indicated by `uv_dir` (`Side::Left` when the component is
+/// nonnegative, `Side::Right` otherwise).
+///
+/// # Errors
+///
+/// Propagates errors from [`Surface::evaluate_normal_section`].
+pub fn evaluate_inward_normal_section(
+    k: &Kernel,
+    surface: &Surface,
+    uv: Point2,
+    uv_dir: Vec2,
+    direction: Vec3,
+) -> Result<SurfaceNormalSection> {
+    let u_side = if uv_dir.x >= 0.0 {
+        Side::Left
+    } else {
+        Side::Right
+    };
+    let v_side = if uv_dir.y >= 0.0 {
+        Side::Left
+    } else {
+        Side::Right
+    };
+    surface.evaluate_normal_section(k, uv, u_side, v_side, direction)
+}
+
 /// Second-order radial-sector convexity at a knife-edge cusp (`param` on `eu` and its
 /// radial partner `radial_eu`, whose binormals point the same way and whose first-order
 /// normal/binormal dots vanish).
@@ -670,8 +698,8 @@ pub fn cusp_sector_is_convex_from_eval(
 /// `(kappa_1 N_1 - kappa_0 N_0) . norm0 > 0` (the `+norm` sector closes to 0, so
 /// `is_convex_radial_sector` is `false`), and on its `-norm0` side when `< 0` (the
 /// `+norm` sector spans a full turn, so `is_convex_radial_sector` is `true`, e.g. a
-/// concave knife edge on the material shell). Returns `None` when the faces osculate to
-/// second order or a normal-section evaluation fails.
+/// concave knife edge on the material shell). Returns `Ok(None)` when the faces osculate
+/// to second order or a face/surface lookup yields `None`; evaluation errors propagate.
 fn cusp_sector_is_convex(
     k: &Kernel,
     b: &mut Brep,
@@ -711,11 +739,7 @@ fn cusp_normal_curvature(
     let opts = BinormalOptions {
         want_uv_vector: true,
     };
-    let ev = match evaluate_binormal_uv(k, b, eu, param, false, &opts) {
-        Ok(ev) => ev,
-        Err(e) if e.is_unported_or_cancelled() => return Err(e),
-        Err(_) => return Ok(None),
-    };
+    let ev = evaluate_binormal_uv(k, b, eu, param, false, &opts)?;
     let Some(f) = face(b, eu)? else {
         return Ok(None);
     };
@@ -723,21 +747,8 @@ fn cusp_normal_curvature(
         return Ok(None);
     };
     let uv_dir = ev.uv_vector.unwrap_or(Vec2::new(0.0, 0.0));
-    let u_side = if uv_dir.x >= 0.0 {
-        Side::Left
-    } else {
-        Side::Right
-    };
-    let v_side = if uv_dir.y >= 0.0 {
-        Side::Left
-    } else {
-        Side::Right
-    };
-    match surface.evaluate_normal_section(k, ev.eval.uv, u_side, v_side, ev.eval.binormal) {
-        Ok(sec) => Ok(Some(sec.normal * sec.curvature)),
-        Err(e) if e.is_unported_or_cancelled() => Err(e),
-        Err(_) => Ok(None),
-    }
+    let sec = evaluate_inward_normal_section(k, surface, ev.eval.uv, uv_dir, ev.eval.binormal)?;
+    Ok(Some(sec.normal * sec.curvature))
 }
 
 // ---- UV trim curves -----------------------------------------------------------------------
