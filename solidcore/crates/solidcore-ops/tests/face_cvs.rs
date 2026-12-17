@@ -2001,3 +2001,259 @@ fn a_rebuild_that_breaks_a_tangent_seam_is_refused_under_keep() {
     );
     Body::from_record(&after, false).unwrap();
 }
+
+/// The displacement of an offset field at `(s, t)` on its normalised box: the sum of its
+/// vectors weighted by the products of their B-spline basis functions (NURBS Book eq. 3.1),
+/// worked out here apart from the kernel's knot insertion and degree raising.
+fn field_at(field: &solidcore::nurbs::offset_field::OffsetField, s: f64, t: f64) -> [f64; 3] {
+    let (p, q) = field.degrees;
+    let (n, m) = (field.vectors.len(), field.vectors[0].len());
+    let (ku, kv) = (&field.u_knots, &field.v_knots);
+    let (su, sv) = (
+        solidcore_nurbs::span_of(ku, p, n, s),
+        solidcore_nurbs::span_of(kv, q, m, t),
+    );
+    let (mut nu, mut nv) = ([0.0; solidcore_nurbs::W], [0.0; solidcore_nurbs::W]);
+    solidcore_nurbs::basis_funs(ku, su, p, s, &mut nu).unwrap();
+    solidcore_nurbs::basis_funs(kv, sv, q, t, &mut nv).unwrap();
+    let mut d = [0.0; 3];
+    for (a, wu) in nu.iter().take(p + 1).enumerate() {
+        for (b, wv) in nv.iter().take(q + 1).enumerate() {
+            let v = field.vectors[su - p + a][sv - q + b];
+            let w = wu * wv;
+            d[0] += w * v.x;
+            d[1] += w * v.y;
+            d[2] += w * v.z;
+        }
+    }
+    d
+}
+
+/// The point of spline face `face` of `r` at `(s, t)`, fractions of its parameter box.
+fn face_point_at(r: &Brep, face: usize, s: f64, t: f64) -> [f64; 3] {
+    let surface = &r.faces[face].surface;
+    let Surface::Spline {
+        u_knots,
+        v_knots,
+        points,
+    } = surface
+    else {
+        panic!("a spline face")
+    };
+    let span = |k: &[f64], count: usize| {
+        let degree = k.len() - count - 1;
+        [k[degree], k[count]]
+    };
+    let ([u0, u1], [v0, v1]) = (span(u_knots, points.len()), span(v_knots, points[0].len()));
+    let uv = [u0 + (u1 - u0) * s, v0 + (v1 - v0) * t];
+    solidcore_ops::pcurve::surface_points(surface, &[uv]).unwrap()[0]
+}
+
+/// Fractions of a box to sample at: the corners, the middle, and points off every knot.
+const SAMPLES: [f64; 7] = [0.0, 0.1, 0.3, 0.5, 0.62, 0.9, 1.0];
+
+/// Edit Face (`field_face`): a wavy wall's spline face bulged by an offset field made on its own,
+/// finer net, every side locked (the field's boundary rows zero). The wall moves by exactly the
+/// field at every point sampled, its edges and every other face stay exactly as they were, and
+/// the body is still a closed solid. A plane cap is refused: an analytic face is never converted
+/// to a spline to be edited.
+#[test]
+fn an_offset_field_bulges_a_spline_wall_in_place_and_leaves_its_edges() {
+    use solidcore::nurbs::offset_field::OffsetField;
+    use solidcore::Vec3;
+    let r = wavy_wall();
+    let wall = wall_face(&r);
+    // A bicubic field over the wall's box on its own knots, zero on its two outer rows and
+    // columns (a G1 lock all round), pushing the middle out along -y (away from the wave's arch
+    // is +y, so this flattens it) and up.
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0, 1.0, 1.0];
+    let vectors: Vec<Vec<Vec3>> = (0..7)
+        .map(|i| {
+            (0..7)
+                .map(|j| {
+                    if (2..=4).contains(&i) && (2..=4).contains(&j) {
+                        Vec3::new(0.0, -0.4, 0.1)
+                    } else {
+                        Vec3::new(0.0, 0.0, 0.0)
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let field = OffsetField {
+        degrees: (3, 3),
+        u_knots: knots.clone(),
+        v_knots: knots,
+        vectors,
+    };
+    let out = solidcore_ops::surface_cvs::field_face(&r, wall, &field).unwrap();
+    assert_eq!(out.faces.len(), r.faces.len());
+    assert_eq!(
+        out.edges, r.edges,
+        "no edge moved: every side of the field is still"
+    );
+    for (i, (a, b)) in r.faces.iter().zip(&out.faces).enumerate() {
+        if i != wall {
+            assert_eq!(a, b, "face {i} is not touched");
+        }
+    }
+    // The wall moved by the field and nothing else: at each sample, the new point less the old
+    // is the field's basis sum there, worked out apart from the kernel ([`field_at`]).
+    let mut largest = 0.0_f64;
+    for &s in &SAMPLES {
+        for &t in &SAMPLES {
+            let (a, b) = (
+                face_point_at(&r, wall, s, t),
+                face_point_at(&out, wall, s, t),
+            );
+            let d = field_at(&field, s, t);
+            for k in 0..3 {
+                assert!(
+                    (b[k] - a[k] - d[k]).abs() <= 1e-12,
+                    "({s}, {t}) axis {k}: moved {}, the field {}",
+                    b[k] - a[k],
+                    d[k]
+                );
+            }
+            largest = largest.max(d[1].abs());
+        }
+    }
+    assert!(largest > 0.1, "the samples see the bulge: {largest}");
+    let (body, _) = Body::from_record(&out, true).unwrap();
+    let report = body.check(CheckLevel::Geometry).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let cap = r
+        .faces
+        .iter()
+        .position(|f| !matches!(f.surface, Surface::Spline { .. }))
+        .unwrap();
+    assert!(
+        matches!(
+            solidcore_ops::surface_cvs::field_face(&r, cap, &field),
+            Err(Error::Argument)
+        ),
+        "a plane is not edited"
+    );
+}
+
+/// Edit Face with a side moved: a field on the wavy wall's own net that pushes the inner points
+/// of its top row along +y (in the top cap's plane), its corners still. The wall's top edge
+/// moves by exactly the field, the top cap follows it in its own plane, the back wall and the
+/// bottom cap stay exactly as they were, and the body is still a closed solid.
+#[test]
+fn an_offset_field_that_moves_a_side_takes_the_face_across_it_along() {
+    use solidcore::nurbs::offset_field::OffsetField;
+    use solidcore::Vec3;
+    let r = wavy_wall();
+    let wall = wall_face(&r);
+    let Surface::Spline {
+        u_knots,
+        v_knots,
+        points,
+    } = &r.faces[wall].surface
+    else {
+        panic!("a spline wall")
+    };
+    let (rows, cols) = (points.len(), points[0].len());
+    let unit = |k: &[f64], count: usize| {
+        let degree = k.len() - count - 1;
+        let (a, b) = (k[degree], k[count]);
+        (
+            degree,
+            k.iter().map(|x| (x - a) / (b - a)).collect::<Vec<f64>>(),
+        )
+    };
+    let ((p, ku), (q, kv)) = (unit(u_knots, rows), unit(v_knots, cols));
+    // the top side: the row or column of the net all at z = 2
+    let top_row = points[rows - 1].iter().all(|c| (c[2] - 2.0).abs() < 1e-9);
+    let top_col = points
+        .iter()
+        .all(|row| (row[cols - 1][2] - 2.0).abs() < 1e-9);
+    assert!(top_row != top_col, "one side of the wall is its top");
+    let push = Vec3::new(0.0, 0.5, 0.0);
+    let vectors: Vec<Vec<Vec3>> = (0..rows)
+        .map(|i| {
+            (0..cols)
+                .map(|j| {
+                    let on_top = if top_row {
+                        i == rows - 1 && j > 0 && j < cols - 1
+                    } else {
+                        j == cols - 1 && i > 0 && i < rows - 1
+                    };
+                    if on_top {
+                        push
+                    } else {
+                        Vec3::new(0.0, 0.0, 0.0)
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let field = OffsetField {
+        degrees: (p, q),
+        u_knots: ku,
+        v_knots: kv,
+        vectors,
+    };
+    let out = solidcore_ops::surface_cvs::field_face(&r, wall, &field).unwrap();
+    assert_eq!(out.faces.len(), r.faces.len());
+    assert_eq!(out.edges.len(), r.edges.len());
+    let top = face_at_height(&r, 2.0);
+    let bottom = face_at_height(&r, 0.0);
+    let back = (0..r.faces.len())
+        .find(|&i| i != wall && i != top && i != bottom)
+        .unwrap();
+    assert_eq!(out.faces[bottom], r.faces[bottom], "the bottom cap stays");
+    // The back wall stays: its plane, and each of its trims on the same points (the trim along
+    // the top edge is made again with the cap's, so its parameter may be another).
+    assert_eq!(
+        out.faces[back].surface, r.faces[back].surface,
+        "the back wall stays"
+    );
+    let trims = |f: &solidcore_record::brep::Face| -> Vec<(u32, Vec<[f64; 2]>)> {
+        let Some(Loop::Edges { edges }) = f.loops.first() else {
+            panic!("an edge loop")
+        };
+        edges
+            .iter()
+            .map(|u| match &u.pcurve {
+                Curve2::Spline { points, .. } => (u.edge, points.clone()),
+                Curve2::RationalSpline { .. } => panic!("a plain spline trim"),
+            })
+            .collect()
+    };
+    assert_eq!(
+        trims(&out.faces[back]),
+        trims(&r.faces[back]),
+        "the back wall's trims stay"
+    );
+    assert_eq!(
+        out.faces[top].surface, r.faces[top].surface,
+        "the top cap stays on its plane"
+    );
+    assert_ne!(out.faces[top], r.faces[top], "the top cap's trim follows");
+    // The wall moved by the field: its top edge out along +y, its bottom not at all.
+    let mut largest = 0.0_f64;
+    for &s in &SAMPLES {
+        for &t in &SAMPLES {
+            let (a, b) = (
+                face_point_at(&r, wall, s, t),
+                face_point_at(&out, wall, s, t),
+            );
+            let d = field_at(&field, s, t);
+            for k in 0..3 {
+                assert!(
+                    (b[k] - a[k] - d[k]).abs() <= 1e-12,
+                    "({s}, {t}) axis {k}: moved {}, the field {}",
+                    b[k] - a[k],
+                    d[k]
+                );
+            }
+            largest = largest.max(d[1]);
+        }
+    }
+    assert!(largest > 0.2, "the top edge moved out: {largest}");
+    let (body, _) = Body::from_record(&out, true).unwrap();
+    let report = body.check(CheckLevel::Geometry).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+}
