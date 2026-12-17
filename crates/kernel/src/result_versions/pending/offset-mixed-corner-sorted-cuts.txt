@@ -1,0 +1,1 @@
+offset: a Move or Offset Faces put-back that reblends a mixed corner composes its patch along every crossing in order, as the blend does (coupled with blend-mixed-corner-sorted-cuts)
