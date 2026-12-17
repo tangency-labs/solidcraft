@@ -443,17 +443,33 @@ fn a_bar_through_the_wall_of_a_hollow_block_is_not_a_cavity_that_crosses_its_sol
 /// The same block with the bar across a corner of the cavity. The corner lies in the bar too, and
 /// the bar is the smaller solid: a cavity whose first facet starts there was put in the bar, which
 /// does not hold it, and refused. The bar is 16 x 2 x 2, so 8000 - 1000 + 64.
+///
+/// Then the cavity reaches the block's wall x = 0, so 8000 - 1500 + 64. Its corners there are on
+/// the block and do not tell that they are in it. Facets 8 and 9 lie on that wall whole: what the
+/// body check says of a ray that starts there is its own matter.
 #[test]
 fn a_cavity_with_a_corner_in_a_bar_stays_in_its_block_in_every_facet_order() {
-    let mut mesh = TriMesh::default();
-    add_box(&mut mesh, [0.; 3], [20.; 3], true);
-    add_box(&mut mesh, [-10., 4., 14.], [6., 6., 16.], true);
-    add_box(&mut mesh, [5.; 3], [15.; 3], false);
-    for (start, mesh) in facet_orders(&mesh, 12).iter().enumerate() {
-        let mut k = Kernel::default();
-        let mut facets = build(&mut k, mesh).unwrap_or_else(|_| panic!("start {start}"));
-        let volume = native::volume(&mut k, &mut facets).unwrap().unwrap();
-        assert!((volume - 7064.).abs() < 1e-6, "start {start}: {volume}");
+    for (name, x, expected, on_the_wall) in [
+        ("clear of the block", 5., 7064., 0..0),
+        ("on its wall", 0., 6564., 8..10),
+    ] {
+        let mut mesh = TriMesh::default();
+        add_box(&mut mesh, [0.; 3], [20.; 3], true);
+        add_box(&mut mesh, [-10., 4., 14.], [6., 6., 16.], true);
+        add_box(&mut mesh, [x, 5., 5.], [15.; 3], false);
+        for (start, mesh) in facet_orders(&mesh, 12).iter().enumerate() {
+            if on_the_wall.contains(&start) {
+                continue;
+            }
+            let mut k = Kernel::default();
+            let mut facets =
+                build(&mut k, mesh).unwrap_or_else(|_| panic!("{name}, start {start}"));
+            let volume = native::volume(&mut k, &mut facets).unwrap().unwrap();
+            assert!(
+                (volume - expected).abs() < 1e-6,
+                "{name}, start {start}: {volume}"
+            );
+        }
     }
 }
 

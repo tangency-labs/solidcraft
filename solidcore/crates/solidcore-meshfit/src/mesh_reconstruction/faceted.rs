@@ -169,8 +169,8 @@ pub(super) fn build(
         .enumerate()
         .filter_map(|(i, &v)| (v > 0.).then_some(i))
         .collect();
-    let crossed = check_crossings(k, mesh, &outer, &volumes, &triangles)?;
-    let cavities = assign_cavities(k, mesh, &outer, &volumes, &triangles, &crossed)?;
+    let holders = check_crossings(k, mesh, &outer, &volumes, &triangles)?;
+    let cavities = assign_cavities(k, mesh, &outer, &volumes, &triangles, &holders)?;
     let mut regions = vec![Region {
         void: true,
         shells: outer.clone(),
@@ -211,8 +211,8 @@ pub(super) fn build(
 /// Refuse a cavity that crosses an outer shell and lies in no other, whatever the order of the
 /// facets. One point of a cavity finds the solid that holds it ([`assign_cavities`]), and one ray
 /// from it proves it inside in the body check ([`validate`]): either speaks for the whole cavity
-/// only when that solid's shell does not cross it. Returns the outer shells that cross each
-/// cavity: none of them is the solid that holds it.
+/// only when that solid's shell does not cross it. Returns, for each cavity that some outer shell
+/// crosses, the outer shells that hold it whole.
 fn check_crossings(
     k: &Kernel,
     mesh: &TriMesh,
@@ -243,28 +243,27 @@ fn check_crossings(
         rounding,
         || k.check_cancelled("reconstruct mesh").is_err(),
     )?;
-    let mut crossed = BTreeMap::new();
+    let mut holders = BTreeMap::new();
     for (&cavity, met) in cavities.iter().zip(&met) {
-        let crossing: BTreeSet<_> = met
-            .iter()
-            .filter_map(|(&o, beside)| beside.crosses().then_some(o))
-            .collect();
-        if crossing.is_empty() {
+        if !met.values().any(|beside| beside.crosses()) {
             continue;
         }
         // Whether another solid holds it: the side it is on where the two meet says so, or else
         // the side of its first corner.
-        let mut held = false;
+        let mut holding = BTreeSet::new();
         for &o in outer {
             k.check_cancelled("reconstruct mesh")?;
-            held |= if let Some(beside) = met.get(&o) {
+            let holds = if let Some(beside) = met.get(&o) {
                 !beside.outside
             } else {
                 let shell = triangles.get(o).map_or(&[][..], Vec::as_slice);
                 winding(mesh, shell, first_corner(mesh, triangles, cavity)?)?.abs() > 0.5
             };
+            if holds {
+                holding.insert(o);
+            }
         }
-        if !held {
+        if holding.is_empty() {
             let label = labels::BREP
                 .get(INNER_SHELL_INSIDE)
                 .ok_or_else(|| invalid("missing check label"))?;
@@ -274,9 +273,9 @@ fn check_crossings(
                 detail: Some(format!("{}: {message}: the two shells cross", label.name)),
             });
         }
-        crossed.insert(cavity, crossing);
+        holders.insert(cavity, holding);
     }
-    Ok(crossed)
+    Ok(holders)
 }
 
 /// The point that speaks for a shell: the first corner of its first triangle.
@@ -489,7 +488,7 @@ fn assign_cavities(
     outer: &[usize],
     volumes: &[f64],
     triangles: &[Vec<usize>],
-    crossed: &BTreeMap<usize, BTreeSet<usize>>,
+    holders: &BTreeMap<usize, BTreeSet<usize>>,
 ) -> Result<Vec<Vec<usize>>> {
     let mut cavities = vec![Vec::new(); volumes.len()];
     let size = |o: usize| volumes.get(o).copied().unwrap_or(f64::INFINITY);
@@ -514,14 +513,15 @@ fn assign_cavities(
         let mut found = None;
         for (visited, (&o, shell_box)) in order.iter().zip(&boxes).enumerate() {
             k.check_cancelled("reconstruct mesh")?;
-            if shell_box.as_ref().is_some_and(|b| b.excludes(q))
-                || crossed.get(&i).is_some_and(|by| by.contains(&o))
-            {
-                continue;
-            }
-            if outer.len() == 1
-                || winding(mesh, triangles.get(o).map_or(&[], Vec::as_slice), q)?.abs() > 0.5
-            {
+            let holds = if let Some(known) = holders.get(&i) {
+                known.contains(&o)
+            } else if shell_box.as_ref().is_some_and(|b| b.excludes(q)) {
+                false
+            } else {
+                outer.len() == 1
+                    || winding(mesh, triangles.get(o).map_or(&[], Vec::as_slice), q)?.abs() > 0.5
+            };
+            if holds {
                 found = Some((o, visited));
                 break;
             }
