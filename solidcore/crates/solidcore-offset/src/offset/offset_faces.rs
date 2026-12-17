@@ -3134,7 +3134,10 @@ impl OffsetFacesExecutive {
             // the analytic's own parameters. A cone an earlier offset rebuilt does not, so its
             // extension stays a B-spline beside the cone face: every edge let go here is a
             // split of one surface, and the analytic face covers the spline
-            // (`remove_splits_of_one_surface`).
+            // (`remove_splits_of_one_surface`). That call also takes out a split between two
+            // pieces of one cone, torus or surface of revolution across their sweeps
+            // (`remove_splits_of_one_sweep`): only the take-off's splits can go, because every
+            // edge from before it has MARK_BEFORE and is kept.
             let mut keep = Vec::new();
             for e in crate::topology::brep::p1::edges(b, None)? {
                 if FollowedBlendMark::has(b, Some(EntityRef::Edge(e)), MARK_BEFORE) {
