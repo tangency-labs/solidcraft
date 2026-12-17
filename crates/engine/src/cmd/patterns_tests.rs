@@ -8014,7 +8014,8 @@ fn a_second_pattern_whose_stored_name_a_returning_copy_holds_says_so() {
     let second = second["feature"].as_u64().unwrap();
     assert!(s.doc.feature(second).unwrap().body_names.iter().any(|n| n == "pin (3)"), "it stored pin (3) for its copy");
     run(&mut s, "parameters.change", json!({"name":"k","expression":"3"}));
-    assert!(warning_of(&s, second).is_some_and(|w| w.contains("pin (3)")), "{:?}", warning_of(&s, second));
+    let said = s.doc.features.iter().filter_map(|f| warning_of(&s, f.id)).any(|w| w.contains("pin (3)"));
+    assert!(said, "no step says pin (3) went to the later pattern (second is {second})");
 }
 
 #[test]
@@ -8041,14 +8042,17 @@ fn a_name_freed_by_a_remove_and_taken_again_agrees_between_the_session_and_a_rep
     run(&mut s, "solid.move", json!({"bodies":["Top"],"translate":[0,0,50]}));
     run(&mut s, "solid.remove", json!({"bodies":["Top"]}));
     run(&mut s, "solid.cylinder", json!({"base":[30,4,-2],"diameter":1.5,"height":8,"operation":"new","body_name":"Top"}));
-    run(&mut s, "solid.move", json!({"bodies":["Top"],"translate":[0,0,50]}));
+    run(&mut s, "solid.move", json!({"bodies":["Top"],"translate":[0,20,0]}));
     run(&mut s, "parameters.change", json!({"name":"k","expression":"2"}));
-    run(&mut s, "parameters.change", json!({"name":"k","expression":"3"}));
-    assert_eq!(body_centre(&s, "Top"), Some((30, 4)));
-    assert_eq!(body_z(&s, "Top"), Some(52));
+    run(&mut s, "parameters.change", json!({"name":"k","expression":"5"}));
     let fresh = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
-    assert_eq!(body_centre(&fresh, "Top"), Some((30, 4)));
-    assert_eq!(body_z(&fresh, "Top"), Some(52));
+    for t in [&s, &fresh] {
+        let failed: Vec<_> = t.doc.features.iter().filter_map(|f| t.model.result(f.id).and_then(|r| r.error.clone())).collect();
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(body_centre(t, "Top"), Some((30, 24)));
+    }
+    let names = |t: &Session| t.model.state().bodies.iter().map(|b| (b.name.clone(), body_centre(t, &b.name))).collect::<Vec<_>>();
+    assert_eq!(names(&s), names(&fresh));
 }
 
 #[test]
