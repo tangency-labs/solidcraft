@@ -126,6 +126,26 @@ fn clicking_an_icon_button_leaves_the_keyboard_free() {
     assert!(ctx.memory(|memory| memory.focused().is_none()), "the icon does not keep the keyboard");
 }
 
+/// Enter on an icon that already has the keyboard activates it and stays there, so Tab
+/// continues from that icon (#33830 review).
+#[test]
+fn enter_on_a_focused_icon_keeps_the_keyboard() {
+    let ctx = crate::test_support::context();
+    let rect = egui::Rect::from_min_size(egui::pos2(240.0, 80.0), egui::vec2(24.0, 24.0));
+    let id = std::cell::Cell::new(None);
+    frame(&ctx, vec![], |ui| {
+        id.set(Some(quiet_icon_button_at(ui, rect, "select", "Select").id));
+    });
+    let icon = id.get().expect("the icon was drawn");
+    ctx.memory_mut(|memory| memory.request_focus(icon));
+    let clicked = std::cell::Cell::new(false);
+    frame(&ctx, key(egui::Key::Enter), |ui| {
+        clicked.set(quiet_icon_button_at(ui, rect, "select", "Select").clicked());
+    });
+    assert!(clicked.get(), "Enter activates the focused icon");
+    assert!(ctx.memory(|memory| memory.has_focus(icon)), "Enter leaves the keyboard on the icon");
+}
+
 #[test]
 fn enabled_buttons_show_the_pointing_hand_and_disabled_ones_do_not() {
     for (enabled, expected) in [(true, egui::CursorIcon::PointingHand), (false, egui::CursorIcon::Default)] {

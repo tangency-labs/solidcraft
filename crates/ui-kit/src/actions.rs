@@ -219,9 +219,11 @@ fn icon_button_with_id(
 ) -> Response {
     let t = Tokens::get();
     let response = ui.interact(rect, id, egui::Sense::click());
-    if response.clicked() {
-        // The click is the action. Holding the keyboard on the icon made the next
-        // shortcut look like typing, so Isolate did nothing after Select (#33830).
+    // A pointer click is the action. Holding the keyboard on the icon made the next
+    // shortcut look like typing, so Isolate did nothing after Select (#33830).
+    // Enter or Space on an icon that already has the keyboard still keeps it, so Tab
+    // continues from that icon.
+    if response.clicked_by(egui::PointerButton::Primary) {
         ui.memory_mut(|memory| {
             if let Some(focused) = memory.focused() {
                 memory.surrender_focus(focused);
