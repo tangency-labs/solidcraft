@@ -173,10 +173,12 @@ const TRIM_PARTS: usize = 16;
 fn nurb_boxes(
     c: &crate::nurbs::crv_basic::Curve,
     for_depth: bool,
+    poll: impl Fn() -> Result<()>,
 ) -> Result<Option<Vec<[f64; 4]>>> {
     use crate::nurbs::math::NOW;
     let mut out = Vec::new();
     for seg in c.decompose_bez()? {
+        poll()?;
         let pts: Vec<[f64; 3]> = seg
             .cpts()
             .iter()
@@ -224,6 +226,7 @@ fn nurb_boxes(
         let err = gamma(3 * degree * parts + 3) * size;
         let mut rest = pts;
         for i in 0..parts {
+            poll()?;
             let t = 1.0 / (parts - i) as f64;
             let (part, next) = if i + 1 == parts {
                 (rest.clone(), Vec::new())
@@ -253,7 +256,7 @@ fn nurb_boxes(
 /// [`nurb_boxes`], or the curve's whole box where it has none); `None` where a trim curve or
 /// its box is missing.
 pub(crate) fn trim_boxes(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Vec<[f64; 4]>>> {
-    trim_boxes_impl(k, b, f, false)
+    trim_boxes_impl(k, b, f, false, || Ok(()))
 }
 
 fn trim_boxes_impl(
@@ -261,13 +264,16 @@ fn trim_boxes_impl(
     b: &Brep,
     f: FaceId,
     for_depth: bool,
+    poll: impl Fn() -> Result<()>,
 ) -> Result<Option<Vec<[f64; 4]>>> {
     let Some(fu) = b.face(f)?.faceuse else {
         return Ok(None);
     };
     let mut out = Vec::new();
     for lu in eu1::faceuse_loopuses(b, fu, false, None)? {
+        poll()?;
         for eu in loopuse::edgeuses(b, lu, None, None)? {
+            poll()?;
             // its own, or its mate's on the face's other side (the same face's parameters)
             let Some(c) = eu1::uv_trim_curve(b, eu)?.0 else {
                 return Ok(None);
@@ -281,7 +287,7 @@ fn trim_boxes_impl(
                 _ => None,
             };
             if let Some(n) = nurb {
-                if let Some(boxes) = nurb_boxes(n, for_depth)? {
+                if let Some(boxes) = nurb_boxes(n, for_depth, &poll)? {
                     out.extend(boxes);
                     continue;
                 }
@@ -347,7 +353,7 @@ impl Prepared {
             let patches = BezierPatches::of(k, &surface)?;
             let (pieces, slack) =
                 patches.pieces_about_with_poll(Some(&face.uv_domain), origin, poll)?;
-            let trims = trim_boxes_impl(k, b, f, keep_patches)?;
+            let trims = trim_boxes_impl(k, b, f, keep_patches, poll)?;
             faces.push(FacePieces {
                 face: f,
                 surface,
@@ -2681,6 +2687,22 @@ fn analytic_separating_cylinder_certifies_disjoint(
 mod tests {
     use super::*;
     use crate::primitive::api_primitives::{create_box, create_cone};
+
+    #[test]
+    fn trim_preparation_polls_inside_one_loop() {
+        use crate::topology::trimming_tools::create_uv_trim_curves;
+
+        let mut k = Kernel::default();
+        let mut body = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let face = body.face_list()[0];
+        create_uv_trim_curves(&k, &mut body, face).unwrap();
+        k.set_cancel_token(crate::kernel::CancelToken::after_polls(2));
+        let error = trim_boxes_impl(&k, &body, face, true, || {
+            k.check_cancelled("query::contact::penetration")
+        })
+        .unwrap_err();
+        assert!(error.is_cancelled(), "{error}");
+    }
 
     #[test]
     fn plane_depth_sample_encloses_rounding_after_cancellation() {
