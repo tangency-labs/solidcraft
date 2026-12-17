@@ -16,6 +16,7 @@ const MAX_ENTRIES: usize = 5_000;
 /// Largest desktop entry read.
 const MAX_DESKTOP_BYTES: u64 = 64 * 1024;
 /// Largest slicer settings file read: OrcaSlicer's and Bambu Studio's are tens of kilobytes.
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_SETTINGS_BYTES: u64 = 4 * 1024 * 1024;
 /// The file types (`MimeType=`) that make a desktop entry a program to send a mesh to: 3MF (and
 /// the name Windows software gave it) and STL.
@@ -794,21 +795,20 @@ const MAX_PLIST_BYTES: u64 = 256 * 1024;
 /// never by running the program; `None` when there is no such file, it is not an XML property list,
 /// or neither value has a version in it.
 fn bundle_version(app: &Path) -> Option<String> {
+    plist_version(&read_small_file(&app.join("Contents/Info.plist"), MAX_PLIST_BYTES)?)
+}
+
+/// The text of a file of at most `max` bytes, `None` for anything else. A link to a pipe or a
+/// device says it is empty and never ends, and opening a pipe waits for a writer: only a file is
+/// opened (the link followed), and no more of it is read than `max`.
+fn read_small_file(path: &Path, max: u64) -> Option<String> {
     use std::io::Read as _;
-    // A link to a pipe or a device says it is empty and never ends, and opening a pipe waits for a
-    // writer: only a file is opened (the link followed), and no more of it is read than a property
-    // list may take.
-    let plist = app.join("Contents/Info.plist");
-    if !std::fs::metadata(&plist).ok()?.is_file() {
+    if !std::fs::metadata(path).ok()?.is_file() {
         return None;
     }
-    let file = std::fs::File::open(plist).ok()?;
     let mut text = String::new();
-    file.take(MAX_PLIST_BYTES + 1).read_to_string(&mut text).ok()?;
-    if text.len() as u64 > MAX_PLIST_BYTES {
-        return None;
-    }
-    plist_version(&text)
+    std::fs::File::open(path).ok()?.take(max + 1).read_to_string(&mut text).ok()?;
+    (text.len() as u64 <= max).then_some(text)
 }
 
 /// [`bundle_version`] of the text of an `Info.plist`.
@@ -1022,11 +1022,9 @@ fn resolve_in(detected: Vec<Slicer>, chosen: &[String], spec: &str) -> Option<Sl
     picked.into_iter().find(|(p, s)| p.as_str() == spec || (!wanted.is_empty() && named(s))).map(|(_, s)| s)
 }
 
-/// `args` with the file added: at the end, or inside the `@@ … @@` pair of a Flatpak command, which
-/// is how Flatpak lets the application see a file (`@@u` would hand it over as a URI).
-#[cfg(not(target_arch = "wasm32"))]
 /// The user's settings folder, where slicers keep their settings: `%APPDATA%` on Windows,
 /// `~/Library/Application Support` on macOS, `$XDG_CONFIG_HOME` or `~/.config` elsewhere.
+#[cfg(not(target_arch = "wasm32"))]
 fn settings_home() -> Option<PathBuf> {
     let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     if cfg!(target_os = "windows") {
@@ -1041,12 +1039,16 @@ fn settings_home() -> Option<PathBuf> {
 /// Whether a slicer's settings file says its one-window setting is on: the `single_instance` value
 /// of its `app` section. The file is JSON followed by a checksum line, so it is read up to its
 /// last `}`. `None` when it can't be read that way or the value is not true or false.
+#[cfg(not(target_arch = "wasm32"))]
 fn one_window_in(text: &str) -> Option<bool> {
     let end = text.rfind('}')?;
     let json: serde_json::Value = serde_json::from_str(text.get(..=end)?).ok()?;
     json.get("app")?.get("single_instance")?.as_bool()
 }
 
+/// `args` with the file added: at the end, or inside the `@@ … @@` pair of a Flatpak command, which
+/// is how Flatpak lets the application see a file (`@@u` would hand it over as a URI).
+#[cfg(not(target_arch = "wasm32"))]
 fn with_file(args: &[String], path: &str) -> Vec<String> {
     let mut out: Vec<String> = args.iter().map(|a| if a == "@@u" { "@@".to_string() } else { a.clone() }).collect();
     let marks: Vec<usize> = out.iter().enumerate().filter(|(_, a)| *a == "@@").map(|(i, _)| i).collect();
@@ -1107,19 +1109,17 @@ impl Slicer {
     }
 
     /// The name of this slicer's own one-window setting when its settings file says it is off, so
-    /// a send opens a new window instead of adding the part to the open one ([`OneWindowSetting`]).
+    /// the slicer opens each file it is started with in a window of its own ([`OneWindowSetting`]).
     /// `None` when the slicer has no such setting, the setting is on, or the file can't be read.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn one_window_off(&self) -> Option<&'static str> {
         self.one_window_off_in(&settings_home()?)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn one_window_off_in(&self, home: &Path) -> Option<&'static str> {
         let setting = self.target().one_window?;
-        let path = home.join(setting.folder).join(setting.file);
-        if std::fs::metadata(&path).ok()?.len() > MAX_SETTINGS_BYTES {
-            return None;
-        }
-        let text = std::fs::read_to_string(&path).ok()?;
+        let text = read_small_file(&home.join(setting.folder).join(setting.file), MAX_SETTINGS_BYTES)?;
         (one_window_in(&text) == Some(false)).then_some(setting.label)
     }
 
@@ -1727,10 +1727,15 @@ mod tests {
         assert_eq!(slicer("custom", "OrcaSlicer").one_window_off_in(&home), Some("Allow only one OrcaSlicer instance"));
         write("OrcaSlicer", "OrcaSlicer.conf", &conf("true"));
         assert_eq!(orca.one_window_off_in(&home), None, "on: the part goes to the open window");
-        for unreadable in [conf("\"false\""), "{\"app\": {}}".into(), "not json".into(), String::new()] {
+        let big = format!("{}{}", conf("false"), " ".repeat(MAX_SETTINGS_BYTES as usize));
+        for unreadable in [conf("\"false\""), "{\"app\": {}}".into(), "not json".into(), String::new(), big] {
             write("OrcaSlicer", "OrcaSlicer.conf", &unreadable);
             assert_eq!(orca.one_window_off_in(&home), None, "{unreadable:?}");
         }
+        // Only a file is read: a folder in its place (as a pipe or a device would be) says nothing.
+        std::fs::remove_file(home.join("BambuStudio/BambuStudio.conf")).unwrap();
+        std::fs::create_dir(home.join("BambuStudio/BambuStudio.conf")).unwrap();
+        assert_eq!(bambu.one_window_off_in(&home), None);
         // Slicers with a flag, or nothing known, have no such setting, whatever files lie there.
         write("PrusaSlicer", "PrusaSlicer.ini", &conf("false"));
         assert_eq!(slicer("prusa", "PrusaSlicer").one_window_off_in(&home), None);
