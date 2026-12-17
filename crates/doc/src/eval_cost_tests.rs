@@ -20049,7 +20049,7 @@ struct TwinScene {
 
 /// Twin screws (each with the thread the screw has, in the same place) before a tube with a bore
 /// (the screw's own shaft), then the screw with a modelled thread, and later features that pick
-/// its edges and one of its faces by name.
+/// its top rim by edge name and one of its faces by face name.
 fn twin_scene(twins: usize) -> TwinScene {
     twin_scene_in(Document::new("twin screws"), 0, 0, twins)
 }
@@ -20068,7 +20068,8 @@ fn twin_scene_in(mut doc: Document, tc: u64, sc: u64, twins: usize) -> TwinScene
     let bore = twin_add(&mut doc, tc, twin_cyl(Vec3::new(0.0, 0.0, -1.0), 3.0, 12.0, Operation::Cut), "Bore", None, Some("Tube"));
     let screw = twin_add(&mut doc, sc, twin_cyl(Vec3::new(0.0, 0.0, -1.0), 3.0, 8.0, Operation::NewBody), "Screw", Some("Screw"), None);
     twin_add_thread(&mut doc, sc, mark, "Screw", "Thread");
-    for p in [Vec3::new(3.0, 0.0, 7.0), Vec3::new(3.0, 0.0, -1.0)] {
+    // The top rim: the bottom one runs into the thread, and a chamfer cannot end on it.
+    for p in [Vec3::new(3.0, 0.0, 7.0)] {
         let name = twin_edge(&doc, p);
         twin_chamfer(&mut doc, sc, p, name);
     }
