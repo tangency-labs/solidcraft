@@ -1,0 +1,82 @@
+//! Contextual environments: each one's header pieces match its engine row, and entering and
+//! leaving one opens its tab and goes back to the tab it was started from.
+use super::*;
+use crate::scenario::Harness;
+use serde_json::json;
+
+/// Every environment has an engine row, a tab with its own accent, and a Finish group on that
+/// tab holding exactly the row's Finish and Cancel, which the ribbon captions Exit.
+#[test]
+fn every_environment_has_its_row_tab_and_finish_group() {
+    for env in ENVIRONMENTS {
+        let row = mode::row(env.mode()).unwrap_or_else(|| panic!("{} has no mode row", env.tab()));
+        assert!(crate::workspace::TAB_ACCENTS.contains(env.tab()), "{} has no tab accent", env.tab());
+        let finish = crate::workspace::SECTIONS
+            .iter()
+            .find(|section| section.tab == env.tab() && section.panel == env.finish_panel())
+            .unwrap_or_else(|| panic!("{} has no {} group", env.tab(), env.finish_panel()));
+        assert_eq!(finish.ids, [row.finish, row.cancel], "{}", env.tab());
+        assert!(crate::toolbar::exit_panel(env.tab(), env.finish_panel()));
+        assert!(is_tab(env.tab()) && is_finish_panel(env.tab(), env.finish_panel()));
+        assert_eq!(of_context(env.context_key()).map(|e| e.tab()), Some(env.tab()));
+    }
+    // The tabs they are started from are not theirs.
+    for tab in ["MODEL", "ASSEMBLE", "ANNOTATE", "SHEET METAL"] {
+        assert!(!is_tab(tab), "{tab}");
+    }
+    assert!(of_context("sheet:Body1").is_none() && of_context("sheet_sketch:1:2").is_none() && of_context("frame:Body1").is_none());
+}
+
+/// Assemble mode opens its tab, styled as a contextual tab, and Finish and Cancel go back to the
+/// tab it was started from.
+#[test]
+fn assemble_opens_its_tab_and_leaving_goes_back() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    for leave in ["assemble.finish", "assemble.cancel"] {
+        h.app.ui.tab = "INSPECT".into();
+        h.frames(1);
+        h.app.run("assemble.begin", json!({})).unwrap();
+        h.frames(2);
+        assert_eq!(open(&h.app).map(|env| env.tab()), Some(crate::workspace::ASSEMBLE_MODE_TAB));
+        assert_eq!(h.app.ui.tab, crate::workspace::ASSEMBLE_MODE_TAB);
+        assert_eq!(h.app.ui.ribbon_context.as_deref(), Some("assemble"));
+        assert!(crate::toolbar::contextual_tab(&h.app, &h.app.ui.tab));
+        assert!(crate::workspace::visible_tabs(&h.app).contains(&crate::workspace::ASSEMBLE_MODE_TAB));
+        h.app.run(leave, json!({})).unwrap();
+        h.frames(2);
+        assert!(open(&h.app).is_none(), "{leave}");
+        assert_eq!(h.app.ui.tab, "INSPECT", "{leave} goes back to the tab Assemble was started from");
+        assert!(!crate::workspace::visible_tabs(&h.app).contains(&crate::workspace::ASSEMBLE_MODE_TAB));
+    }
+}
+
+/// A sketch opened inside Assemble mode finishes the mode (its row says so) and shows SKETCH; a
+/// double-click on the sketch's feature opens it again through the Sketch environment.
+#[test]
+fn a_sketch_feature_opens_in_the_sketch_environment() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.tab = "INSPECT".into();
+    h.frames(1);
+    h.app.run("assemble.begin", json!({})).unwrap();
+    h.frames(2);
+    let created = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    let id = created["sketch"].as_u64().or(h.app.session.active_sketch).unwrap();
+    h.frames(2);
+    assert!(!h.app.session.assembling(), "entering a sketch finishes Assemble mode first");
+    assert_eq!(open(&h.app).map(|env| env.tab()), Some("SKETCH"));
+    assert_eq!(h.app.ui.tab, "SKETCH");
+    assert_eq!(h.app.ui.ribbon_context, Some(format!("sketch:{id}")));
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.frames(2);
+    assert!(open(&h.app).is_none());
+    assert_eq!(h.app.ui.tab, "INSPECT", "back to the tab the first environment was started from");
+
+    let kind = h.app.session.doc.feature(id).map(|f| f.kind.clone()).unwrap();
+    assert_eq!(for_feature(&kind).map(|env| env.tab()), Some("SKETCH"));
+    h.app.edit_feature_at(id, None);
+    h.frames(2);
+    assert_eq!(h.app.session.active_sketch, Some(id));
+    assert_eq!(h.app.ui.tab, "SKETCH");
+}
