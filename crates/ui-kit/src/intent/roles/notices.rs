@@ -152,8 +152,8 @@ pub fn stack<'a>(
             let (labels, tips) = card.extras();
             let extras =
                 toast::Extras { close: card.close_handle.as_deref(), card_hint: card.card_hint.as_deref(), countdown: card.countdown, tips: &tips };
-            toast::size(ui, room, place, card.text.clone(), &labels, extras).is_some_and(|size| {
-                room.max.y -= size.y + gap;
+            toast::height(ui, room, place, card.text.clone(), &labels, extras).is_some_and(|height| {
+                room.max.y -= height + gap;
                 true
             })
         })

@@ -279,10 +279,10 @@ fn lay_out(ui: &egui::Ui, free: Rect, place: Place, text: String, actions: &[(&s
     Some(Laid { painter, galley, sizes, spots, size, row_width, gap, inset, radius })
 }
 
-/// The size a toast would have at the bottom of `free`, as [`show`] would lay it out, without
+/// The height a toast would have at the bottom of `free`, as [`show`] would lay it out, without
 /// drawing it: `None` where `free` has no room for it (where [`show`] draws none).
-pub fn size(ui: &egui::Ui, free: Rect, place: Place, text: String, actions: &[(&str, Action)], extras: Extras<'_>) -> Option<egui::Vec2> {
-    lay_out(ui, free, place, text, actions, &extras).map(|laid| laid.size)
+pub fn height(ui: &egui::Ui, free: Rect, place: Place, text: String, actions: &[(&str, Action)], extras: Extras<'_>) -> Option<f32> {
+    lay_out(ui, free, place, text, actions, &extras).map(|laid| laid.size.y)
 }
 
 /// The toast: its text in a card at the bottom of `free` (`place` says where), led by `lead`, and,
