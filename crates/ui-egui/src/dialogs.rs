@@ -2154,7 +2154,7 @@ impl Dialog {
                 fits(i.accept, sel)
                     && (as_curve.is_none() || i.accept & CURVES != 0)
                     && (i.accept != AXIS_PICKS || id != "solid.coil")
-                    && (i.multi || i.items.is_empty())
+                    && (i.multi || i.items.is_empty() || split_trim::adds_plane(&d.kind, i, sel))
                     && (planar_ok || i.accept & FACES != 0 || !matches!(sel, Sel::Face { .. }))
                     && (i.accept != AXIS_PICKS || takes_as_axis(s, sel))
                     && !i.rejects(sel)
@@ -2164,7 +2164,7 @@ impl Dialog {
                     if !inp.items.is_empty() && !matches!(sel, Sel::Plane { .. }) {
                         continue;
                     }
-                    inp.multi = matches!(sel, Sel::Plane { .. });
+                    inp.multi = !inp.items.is_empty();
                 }
                 retain_profile_list_sketch(&d.kind, inp, sel);
                 if matches!(d.kind, Kind::Fillet { .. }) {
@@ -3519,6 +3519,16 @@ impl Dialog {
         inp.items = items;
     }
 
+    /// The add key can open a list on inputs where a plain click replaces a single pick.
+    pub(crate) fn prepare_add_pick(&mut self, s: &Session, sel: &Sel) {
+        if let Some(input) = self.inputs.get_mut(self.active)
+            && split_trim::adds_plane(&self.kind, input, sel)
+        {
+            input.multi = true;
+        }
+        self.add_thread_face(s, sel);
+    }
+
     /// A pick made with the add key (Ctrl/Shift) into Thread's faces, before it is taken: a face
     /// other than the one in adds to it, so one Thread threads both (#29692). A plain pick
     /// replaces the face; so does an add pick of the first face or of the face already in, which
@@ -3565,6 +3575,12 @@ impl Dialog {
             split_trim::prepare_tool_pick(self, tool);
             if matches!(tool, Sel::Plane { .. }) {
                 sels.retain(|pick| matches!(pick, Sel::Plane { .. }));
+                if let Some(input) = self.inputs.get_mut(1) {
+                    input.multi = sels.len() > 1 || (add && matches!(input.items.first(), Some(Sel::Plane { .. })));
+                    if input.multi {
+                        input.items.retain(|pick| matches!(pick, Sel::Plane { .. }));
+                    }
+                }
             }
         }
         if let Some(key) = stored_input_reference_key(self, self.active)
@@ -11278,7 +11294,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             ("solid.bounding_solid", p)
         }
         Kind::Split { trim: true, .. } => ("solid.split_body", split_trim::params(s, d, preview)?),
-        Kind::Split { trim: false, .. } if split_trim::uses_partition(s, d) => ("solid.split_body", split_trim::setup(s, d)?),
+        Kind::Split { trim: false, .. } if split_trim::uses_partition(d) => ("solid.split_body", split_trim::setup(s, d)?),
         Kind::Split { sheet, trim: false } => {
             need(0, "the body to split")?;
             need(1, "the splitting plane")?;
@@ -15200,9 +15216,6 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     more.items = tool_bodies.iter().map(|b| Sel::Body { name: b.to_string() }).collect();
                     d.inputs.push(more);
                 }
-            }
-            if let Some(input) = d.inputs.get_mut(1) {
-                input.multi = input.items.first().is_none_or(|item| matches!(item, Sel::Plane { .. }));
             }
             d
         }

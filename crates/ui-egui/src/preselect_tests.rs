@@ -4890,6 +4890,24 @@ fn split_body_keeps_all_pieces_from_several_planes_and_reopens_the_plane_list() 
 }
 
 #[test]
+fn split_body_reselecting_the_same_crossing_planes_keeps_piece_names_in_order() {
+    let mut app = app_with(json!([
+        {"command":"solid.box","params":{"corner":[-5,-5,-5],"length":10,"width":10,"height":10,"body_name":"Target"}}
+    ]));
+    let params = json!({"body":"Target","trim_planes":["XY","XZ"]});
+    let split = app.session.execute("solid.split_body", &params).unwrap();
+    assert_eq!(app.session.model.state().bodies.len(), 4);
+    app.edit_feature(split["feature"].as_u64().unwrap());
+    let mut edit = app.dialog.take().unwrap();
+    edit.active = 1;
+    let first = edit.inputs[1].items[0].clone();
+    edit.remove_listed(&app.session, 1, 0, &first);
+    edit.pick(&app.session, first);
+    let commands = crate::dialogs::apply_commands(&app, &edit).unwrap();
+    assert_eq!(commands[0].1["params"], params);
+}
+
+#[test]
 fn split_body_a_face_pick_replaces_all_plane_tools_and_a_plane_replaces_the_face() {
     let mut app = app_with(json!([
         {"command":"solid.box","params":{"length":20,"width":10,"height":10,"body_name":"Target"}}
@@ -4907,7 +4925,12 @@ fn split_body_a_face_pick_replaces_all_plane_tools_and_a_plane_replaces_the_face
     assert_eq!(d.inputs[1].items, [face]);
     d.pick(&app.session, plane("YZ"));
     assert_eq!(d.inputs[1].items, [plane("YZ")]);
-    assert!(d.inputs[1].multi);
+    d.pick(&app.session, plane("XY"));
+    assert_eq!(d.inputs[1].items, [plane("XY")]);
+    assert!(!d.inputs[1].multi);
+    d.prepare_add_pick(&app.session, &plane("XZ"));
+    d.pick(&app.session, plane("XZ"));
+    assert_eq!(d.inputs[1].items, [plane("XY"), plane("XZ")]);
 }
 
 #[test]
@@ -5085,6 +5108,7 @@ fn split_body_panel_takes_a_whole_surface_body_as_its_tool() {
     switched.active = 1;
     let planes = ["XY", "XZ"].map(|name| Sel::Plane { name: name.into(), feature: None });
     for plane in &planes {
+        switched.prepare_add_pick(&app.session, plane);
         switched.pick(&app.session, plane.clone());
     }
     switched.pick(&app.session, Sel::Body { name: "Block".into() });

@@ -12762,12 +12762,12 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 } else if let Some((hit, Some(sel))) = cand {
                     // Ctrl+click on a point of Frame Member's path takes out its last occurrence.
                     if !(held_mods.primary && crate::dialogs_frame::take_out(app, &sel)) && !mark_picked_row(app, &sel, add && allow_toggle) {
-                        // Ctrl/Shift+click: one more face for Thread, as a box with the add key.
+                        // Ctrl/Shift+click can extend a single tool plane or thread face.
                         if add
                             && app.applying.is_none()
                             && let Some(d) = app.dialog.as_mut()
                         {
-                            d.add_thread_face(&app.session, &sel);
+                            d.prepare_add_pick(&app.session, &sel);
                         }
                         dialog_pick(app, &hit, sel);
                     }
