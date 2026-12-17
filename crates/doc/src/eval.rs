@@ -2021,9 +2021,10 @@ pub struct ModelState {
     /// How far each Hole feature moved its start along the axis onto the first face ahead of the
     /// position it was given (by feature id): absent when the start stayed.
     hole_start_moved: BTreeMap<u64, f64>,
-    /// What each cut that split a body says about the pieces (by feature id): absent when it split
-    /// none. Information, not a warning: cutting a part in two is often meant (#29302).
-    cut_splits: BTreeMap<u64, String>,
+    /// The pieces each cut split a body into (by feature id), worded with their volumes when the
+    /// note is read ([`FeatureResult::cut_split_note`]): absent when it split none. Information,
+    /// not a warning: cutting a part in two is often meant (#29302).
+    cut_splits: BTreeMap<u64, CutSplit>,
     /// How many cells each Cell Grid past [`cell_grid::SLOW_CUT_CELLS`] cut when this evaluation built it (by
     /// feature id): absent for a smaller grid. Said once, by the command that made or edited the
     /// grid, not kept as the feature's warning: a grid the user is content with has nothing to put
@@ -2720,6 +2721,24 @@ impl StampedBy {
             StampedBy::Relative => key.relative,
         }
     }
+}
+
+/// For an evaluation under [`kernel::Validation::Off`] (a live preview's), the result the same
+/// feature built on the same inputs under a mode that checks, when it built: the same bodies,
+/// checked besides, so a preview opened on a feature the window has already built takes it rather
+/// than building it again (opening a cut's or a round's window built it, and every feature
+/// before it whose result the window had, once more unchecked). Only that way round: an
+/// unchecked result never stands for a checked one, and a checked refusal is not the unchecked
+/// build's (the check may be what refused it).
+fn checked_build(cache: &mut EvalCache, key: &EvalKey, f: &Feature, ctx: u64, validation: kernel::Validation) -> Option<CachedEval<Arc<ModelState>>> {
+    if validation != kernel::Validation::Off {
+        return None;
+    }
+    let off = validation_digest(kernel::Validation::Off);
+    [kernel::Validation::EachFeature, kernel::Validation::EachStep]
+        .into_iter()
+        .find_map(|checked| cache.state(key.whole_in(f, ctx ^ off ^ validation_digest(checked))))
+        .filter(|c| c.error.is_none())
 }
 
 /// Features whose recorded preview build an `each_feature` evaluation can check and adopt
@@ -4041,7 +4060,7 @@ impl FeatureResult {
         if self.skipped || self.error.is_some() {
             return None;
         }
-        self.state.cut_splits.get(&self.id).cloned()
+        self.state.cut_splits.get(&self.id).map(|split| split.note(&self.state))
     }
 
     /// What the command that made or edited a Cell Grid says of its size: a grid of more than
@@ -6673,6 +6692,9 @@ struct EvalKey {
     /// From what it reads alone, without the names of the bodies it does not read: the key of a
     /// change that holds whatever those bodies are ([`Relative`]). Set with `reads`.
     relative: Option<u64>,
+    /// What `whole` was made of besides the context: its chain fingerprint, local digest,
+    /// reached components and input state ([`EvalKey::whole_in`]).
+    parts: (u64, u64, u64, u64),
 }
 
 /// A straight extrusion of an exact whole boundary uses the selected regions for its solid,
@@ -6843,6 +6865,7 @@ impl EvalKey {
             ^ hole_start_digest(doc, f);
         let reached = components.reachable_digest(doc, f, st);
         let whole = cache_key(f, fp, local, ctx ^ reached, st_digest);
+        let parts = (fp, local, reached, st_digest);
         let read = f.reads(doc, vals, st).or_else(|| hole_reads(vals, f, st));
         let profile_key = read.as_ref().and_then(|_| whole_extrude_sketch_key(f, st));
         let sketch_key = |id: &u64| profile_key.filter(|(s, _)| s == id).map(|(_, key)| key).or_else(|| st.sketch_keys.get(id).copied());
@@ -6943,7 +6966,13 @@ impl EvalKey {
             thread_count.hash(&mut h);
             h.finish()
         });
-        EvalKey { whole, reached, reads, relative }
+        EvalKey { whole, reached, reads, relative, parts }
+    }
+
+    /// [`EvalKey::whole`] of the same feature on the same inputs in context `ctx` instead.
+    fn whole_in(&self, f: &Feature, ctx: u64) -> u64 {
+        let (fp, local, reached, st_digest) = self.parts;
+        cache_key(f, fp, local, ctx ^ reached, st_digest)
     }
 }
 
@@ -7634,8 +7663,8 @@ struct ModelChange {
     living_hinge: Option<living_hinge::HingeReport>,
     /// The names of the pieces a join split off.
     split_off: Option<Vec<String>>,
-    /// What a cut that split a body says about the pieces.
-    cut_split: Option<String>,
+    /// The pieces a cut split a body into.
+    cut_split: Option<CutSplit>,
     /// The cell count of a Cell Grid large enough to take a while.
     slow_cut: Option<usize>,
     /// A Delete Face's faces deleted beyond its pick.
@@ -9744,7 +9773,7 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
             None if plane_reads_geometry(plane) => reads.all = true,
             None => {}
         },
-        FeatureKind::ConstructionAxis { def } => {
+        FeatureKind::ConstructionAxis { def, .. } => {
             for r in def.refs() {
                 reads.geo_with_anchor(doc, f.component, st, r, &mut h, &mut has_captured_anchor);
             }
@@ -11458,7 +11487,7 @@ impl Model {
                         .cache
                         .lock()
                         .ok()
-                        .and_then(|mut m| m.state(key.whole))
+                        .and_then(|mut m| m.state(key.whole).or_else(|| checked_build(&mut m, &key, f, ctx, validation)))
                         .or_else(|| kept.and_then(|k| k.get(key.whole)))
                         .filter(|c| c.error.is_some() || legacy_current(eval_doc, f, &state, &c.state))
                 {
@@ -17939,6 +17968,15 @@ pub(crate) fn construction_axis_in(doc: Option<&Document>, st: &ModelState, feat
     construction_axis_in_with(doc, st, feature, comp, None)
 }
 
+/// [`construction_axis_in`] the way its definition points it, before its Reverse direction
+/// (#30164). A revolve turns its own way, by its direction option, so the tick leaves it as it
+/// was: the legacy convention starts a symmetric turn and measures a To point about the signed
+/// axis, and a surface revolve sweeps about it.
+pub(crate) fn construction_axis_unreversed_in(doc: &Document, st: &ModelState, feature: crate::FeatureId, comp: u64) -> Result<(Vec3, Vec3)> {
+    let reversed = matches!(doc.feature(feature.0).map(|a| &a.kind), Some(FeatureKind::ConstructionAxis { reverse: true, .. }));
+    construction_axis_in(Some(doc), st, feature, comp).map(|(o, d)| if reversed { (o, -d) } else { (o, d) })
+}
+
 /// [`construction_axis_in`] in an explicit `frame` placing `author` in the world (for a sketch on
 /// a face or occurrence, #9324/#12075).
 pub(crate) fn construction_axis_in_frame(
@@ -20417,7 +20455,7 @@ fn revolve_profile(
         &ss,
         axis,
         &*axis_state(doc, st, f.component, axis)?,
-        &|name| construction_axis_in(Some(doc), st, name, f.component),
+        &|id| construction_axis_unreversed_in(doc, st, id, f.component),
         &|owner, curve| {
             if owner == sketch.0 {
                 return sketch_line_world(&ss, curve);
@@ -32911,27 +32949,55 @@ fn eval_feature(
     result
 }
 
-/// What a cut that split a body into pieces says (#29302): the piece that kept the body's name and
-/// the ones named `<name> (n)`, with their volumes. A script that targets the body by name then
-/// notices which piece it works on. None when no body of `before` was split.
-fn cut_split_note(before: &[String], st: &ModelState) -> Option<String> {
+/// The pieces a cut split bodies into (#29302): the piece that kept the body's name and the ones
+/// named `<name> (n)`, said with their volumes ([`CutSplit::note`]). A script that targets the
+/// body by name then notices which piece it works on. None when no body of `before` was split.
+fn cut_split_note(before: &[String], st: &ModelState) -> Option<CutSplit> {
     if st.bodies.len() <= before.len() {
         return None;
     }
     let added: Vec<&ModelBody> = st.bodies.iter().filter(|b| !before.contains(&b.name)).collect();
-    let volume = |b: &ModelBody| b.body.volume_at(0.0).map_or_else(|| "?".to_string(), |v| format!("{} mm³", v.round()));
-    let notes: Vec<String> = before
+    let splits: Vec<(String, Vec<String>)> = before
         .iter()
         .filter_map(|base| {
             let prefix = format!("{base} (");
-            let pieces: Vec<&ModelBody> = st.body(base).into_iter().chain(added.iter().copied().filter(|b| b.name.starts_with(&prefix))).collect();
-            (pieces.len() > 1).then(|| {
-                let each = pieces.iter().map(|b| format!("`{}` ({})", b.name, volume(b))).collect::<Vec<_>>().join(", ");
-                format!("the cut split `{base}` into {} bodies: {each}", pieces.len())
-            })
+            let pieces: Vec<String> =
+                st.body(base).into_iter().chain(added.iter().copied().filter(|b| b.name.starts_with(&prefix))).map(|b| b.name.clone()).collect();
+            (pieces.len() > 1).then(|| (base.clone(), pieces))
         })
         .collect();
-    (!notes.is_empty()).then(|| notes.join("; "))
+    (!splits.is_empty()).then(|| CutSplit(Arc::new(splits)))
+}
+
+/// The pieces a cut split each body into (#29302): each body's name with its pieces' names, the
+/// one that kept the name first, as [`cut_split_note`] found them. Worded only when read
+/// ([`CutSplit::note`]), from the bodies of the cut's own result: each piece's volume is an exact
+/// integration of its mass properties, a fifth of the time of a spline cut through two rounds
+/// (161 ms of 861), which every evaluation of the cut paid for a note only `timeline.inspect` and
+/// `inspect.timeline` read. Names alone, so the note keeps no body alive past the states that
+/// hold it; a piece measured for the note is measured for the others asking (its measure is
+/// kept with the body).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CutSplit(Arc<Vec<(String, Vec<String>)>>);
+
+impl CutSplit {
+    /// What the cut says: the piece that kept the body's name and the ones named `<name> (n)`,
+    /// with their volumes.
+    fn note(&self, cut: &ModelState) -> String {
+        let volume = |name: &str| {
+            #[cfg(test)]
+            cost_tests::count(|c| c.measures += 1);
+            cut.body(name).and_then(|b| b.body.volume_at(0.0)).map_or_else(|| "?".to_string(), |v| format!("{} mm³", v.round()))
+        };
+        self.0
+            .iter()
+            .map(|(base, pieces)| {
+                let each = pieces.iter().map(|name| format!("`{name}` ({})", volume(name))).collect::<Vec<_>>().join(", ");
+                format!("the cut split `{base}` into {} bodies: {each}", pieces.len())
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
 }
 
 /// The world axis was refused before any body changed. Test the suggested axis against the
@@ -33722,10 +33788,12 @@ fn eval_feature_kind(
             });
             Ok(())
         }
-        FeatureKind::ConstructionAxis { def } => {
+        FeatureKind::ConstructionAxis { def, reverse } => {
             let cst = construction_state(doc, st, f.component)?;
             let ctx = crate::construct::Ctx { doc, vals, st: &cst, depth: 0, component: f.component };
             let (origin, dir) = crate::construct::resolve_axis(&ctx, def)?;
+            // Reverse direction (#30164): what reads the axis reads it pointing the other way.
+            let dir = if *reverse { -dir } else { dir };
             let bodies = crate::construct::source_bodies(&ctx, &def.refs());
             st.construct.push(crate::construct::Construct {
                 feature: f.id,
