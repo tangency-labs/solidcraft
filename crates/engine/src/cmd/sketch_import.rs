@@ -276,6 +276,15 @@ pub(super) fn add_geometry(sk: &mut Sketch, geom: &[Geom2], f: &dyn Fn(Vec2) -> 
     Ok((curves, texts))
 }
 
+/// The points a sketch draws a free-form curve through: its extent is theirs. `None` when a sketch
+/// does not take the curve, which is then measured by its control points.
+fn drawn_points(g: &Geom2) -> Option<Vec<Vec2>> {
+    let mut sk = Sketch::new();
+    let (made, _) = add_geometry(&mut sk, std::slice::from_ref(g), &|p| p, 1.0, 1e-9).ok()?;
+    let drawn: Vec<Vec2> = made.iter().flat_map(|c| sk.polyline(*c)).collect();
+    (!drawn.is_empty()).then_some(drawn)
+}
+
 /// The box around a drawing's geometry (arcs, circles and curves by their extent).
 pub(super) fn bounds_of(geom: &[Geom2]) -> Option<(Vec2, Vec2)> {
     let mut pts: Vec<Vec2> = Vec::new();
@@ -302,12 +311,13 @@ pub(super) fn bounds_of(geom: &[Geom2]) -> Option<(Vec2, Vec2)> {
                     }
                 }
             }
-            Geom2::Ellipse { c, major, minor } => {
+            // As the sketch draws them: an ellipse reaches its two radii only along its axes, and a
+            // spline stays inside its control points' hull (weights are positive) but seldom reaches it.
+            Geom2::Ellipse { c, major, minor } => pts.extend(drawn_points(g).unwrap_or_else(|| {
                 let r = c.dist(*major).max(*minor);
-                pts.extend([*c + Vec2::new(r, r), *c - Vec2::new(r, r)]);
-            }
-            // A spline lies inside its control points' hull (weights are positive).
-            Geom2::Spline { pts: sp, .. } | Geom2::Nurbs { pts: sp, .. } => pts.extend(sp.iter().copied()),
+                vec![*c + Vec2::new(r, r), *c - Vec2::new(r, r)]
+            })),
+            Geom2::Spline { pts: sp, .. } | Geom2::Nurbs { pts: sp, .. } => pts.extend(drawn_points(g).unwrap_or_else(|| sp.clone())),
             // Points along the curve, not its apex, which can lie well outside it (an elliptical
             // arc of a DXF comes in as conics, #8155).
             Geom2::Conic { a, apex, b, rho } if *rho > 0.0 && *rho < 1.0 => {
@@ -2214,6 +2224,30 @@ EOF
         // Every point the sketch draws it with lies on the ellipse.
         let worst = sk.polyline(0).iter().map(|p| ((p.x / 10.0).det_powi(2) + (p.y / 5.0).det_powi(2) - 1.0).abs()).fold(0.0, f64::max);
         assert!(worst < 1e-9, "{worst}");
+    }
+
+    /// A drawing's size is the size of its curves: a Bézier is not measured by the box round its control
+    /// points, nor an ellipse by the square round its longer radius.
+    #[test]
+    fn a_curved_drawing_is_measured_by_its_curves_not_by_their_control_points() {
+        let near = |got: f64, want: f64, what: &str| assert!((got - want).abs() < 0.05, "{what}: {got} vs {want}");
+        // One cubic from (0, 0) to (100, 0) with both handles at height 100: the curve peaks at 75.
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="100mm" height="100mm" viewBox="0 0 100 100"><path d="M0 0 C 0 100 100 100 100 0" fill="none"/></svg>"#;
+        let b = Session::default().execute("sketch.drawing_bounds", &json!({"text": svg})).unwrap();
+        near(b["width"].as_f64().unwrap(), 100.0, "bezier width");
+        near(b["height"].as_f64().unwrap(), 75.0, "bezier height");
+        // Sized to a height of 30, the curve is 30 high.
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        s.execute("sketch.insert_svg", &json!({"text": svg, "height": 30})).unwrap();
+        let (x0, y0, x1, y1) = span(&s);
+        near(y1 - y0, 30.0, "bezier inserted at height 30");
+        near(x1 - x0, 40.0, "bezier inserted at height 30, width");
+        // A whole ellipse, 20 long and 4 wide.
+        let dxf = "0\nSECTION\n2\nENTITIES\n0\nELLIPSE\n10\n0\n20\n0\n11\n10\n21\n0\n40\n0.2\n0\nENDSEC\n0\nEOF\n";
+        let b = Session::default().execute("sketch.drawing_bounds", &json!({"text": dxf, "format": "dxf"})).unwrap();
+        near(b["width"].as_f64().unwrap(), 20.0, "ellipse width");
+        near(b["height"].as_f64().unwrap(), 4.0, "ellipse height");
     }
 
     /// Bounds count source geometry records, including text and edges collapsed by welding.
