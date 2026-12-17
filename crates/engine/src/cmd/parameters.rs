@@ -865,7 +865,10 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         (None, 0)
     } else {
         let listed = s.doc.param_rows();
-        (Some(listed.iter().filter(|r| r.source == "user").count()), listed.iter().filter(|r| matches!(r.source, "feature" | "sketch" | "driven")).count())
+        (
+            Some(listed.iter().filter(|r| r.source == "user").count()),
+            listed.iter().filter(|r| matches!(r.source, "feature" | "sketch" | "driven")).count(),
+        )
     };
     // In both formats `value` is in the parameter's own unit, rounded for reading (#10747).
     let text = match format.as_str() {
