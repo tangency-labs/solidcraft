@@ -1644,6 +1644,12 @@ fn disk_reads_re_evaluates_on_version_mismatch_and_resaved_file() {
         assert_eq!(super::EVALUATED.with(Cell::get), 1, "source commit change must re-evaluate");
     }
 
+    // The other build's read took the place of this one's: read once, and this build's is kept again.
+    super::reads_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    super::EVALUATED.with(|n| n.replace(0));
+    assert_eq!(run(&mut opened, "component.update_links", json!({}))["unchanged"], json!(["Part"]));
+    assert_eq!(super::EVALUATED.with(Cell::get), 1, "another build's entry must not be used");
+
     // 4. Missing `import_store_identity()` (untrusted source / no persistent kernel cache) and
     //    `NO_MODEL_CACHE` neither read nor write on disk.
     let none_cache_dir = dir.join("none-identity-cache");
