@@ -183,6 +183,10 @@ pub struct SweepClearance {
     /// Absent when none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub intended: Vec<super::motion_analysis::DeclaredPair>,
+    /// The bodies of the moving occurrence that `bodies` left out: they move with it, but none
+    /// of their pairs was tested. Absent when `bodies` is not given or names them all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_checked: Vec<String>,
     /// How many positions the sweep tried.
     pub steps: usize,
     /// How many pairs were tested: those whose swept boxes meet.

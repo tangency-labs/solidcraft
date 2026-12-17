@@ -168,12 +168,14 @@ fn bodies_limits_the_moving_side_to_some_bodies_of_the_occurrence() {
     assert_eq!(moving(&all), ["BB", "BX"], "{all}");
     let some = run(&mut s, SWEEP, call(Some(json!(["BB"]))));
     assert_eq!(moving(&some), ["BB"], "{some}");
+    assert_eq!(some["not_checked"], json!(["BX"]), "the body left out is named: {some}");
+    assert!(all.get("not_checked").is_none(), "nothing left out: {all}");
     assert_eq!(some["pairs"].as_array().map(Vec::len), Some(1), "BX is not a body BB is checked against: {some}");
     assert_eq!(f(&pair(&some, "BB", "BA")["min_clearance"]), f(&pair(&all, "BB", "BA")["min_clearance"]), "{some}");
     let by_occurrence = run(&mut s, SWEEP, call(Some(json!("B"))));
     assert_eq!(moving(&by_occurrence), ["BB", "BX"], "{by_occurrence}");
     // A body of another occurrence, or none at all, is refused.
-    for bodies in [json!(["BA"]), json!(["Nope"]), json!([1])] {
+    for bodies in [json!(["BA"]), json!(["Nope"]), json!([1]), json!([])] {
         assert!(s.execute(SWEEP, &call(Some(bodies.clone()))).is_err(), "{bodies}");
     }
 }

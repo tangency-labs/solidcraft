@@ -43,7 +43,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Sweep Clearance",
          → pairs: [{a (a body of the occurrence), b, min_clearance (least distance over the positions, 0 when they overlap or touch; null when none could be measured), at (the first position where it is reached), \
          overlap_intervals: [[first, last]…] (runs of consecutive positions in contact, in sweep order), first_contact (the first position in contact, refined with contact_tolerance; null when never), unchecked_steps, \
          from, to (where the two bodies are nearest at `at`: the point on a and on b, in world coordinates; absent when they overlap there)}] (the nearest first); \
-         intended?: [{a, b, reason}] (pairs declared intended, for the session or saved in the design with assembly.intended_contact.add: not tested); steps (positions tried); pairs_tested; pairs_culled (left out: their boxes, swept over the whole travel, stay farther apart than the clearance); measurements; refinement_truncated (only when true: the measurements ran out before every first_contact reached contact_tolerance, so some are the middle of a wider interval); elapsed_ms. \
+         not_checked?: [bodies of the moving occurrence that `bodies` left out: they move with it but none of their pairs was tested; omitted when none]; intended?: [{a, b, reason}] (pairs declared intended, for the session or saved in the design with assembly.intended_contact.add: not tested); steps (positions tried); pairs_tested; pairs_culled (left out: their boxes, swept over the whole travel, stay farther apart than the clearance); measurements; refinement_truncated (only when true: the measurements ran out before every first_contact reached contact_tolerance, so some are the middle of a wider interval); elapsed_ms. \
          Each position is tried on a copy: the design is not changed; contact sets do not stop a joint",
     )];
 
@@ -434,7 +434,11 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
     // move with it, and are not what it is checked against either.
     let moving: Vec<String> = if given("bodies") {
         let mut chosen: HashSet<String> = HashSet::new();
-        for token in string_list(CMD, p, "bodies")? {
+        let tokens = string_list(CMD, p, "bodies")?;
+        if tokens.is_empty() {
+            return Err(bad(CMD, "`bodies` must name at least one body of the moving occurrence: leave it out to check all of them"));
+        }
+        for token in tokens {
             let named = scene.resolve(s, &token, CMD)?;
             let inside: Vec<String> = whole.iter().filter(|b| named.contains(*b)).cloned().collect();
             if inside.is_empty() {
@@ -566,13 +570,13 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
         None => true,
     });
     if tested.len() > MAX_PAIRS {
-        return Err(bad(CMD, format!("{} pairs to test, at most {MAX_PAIRS}: narrow `against`", tested.len())));
+        return Err(bad(CMD, format!("{} pairs to test, at most {MAX_PAIRS}: narrow `against` or `bodies`", tested.len())));
     }
     if tested.len().saturating_mul(positions.len()) > MAX_MEASUREMENTS {
         return Err(bad(
             CMD,
             format!(
-                "{} pairs at {} positions is more than {MAX_MEASUREMENTS} measurements: raise `step` or narrow `against`",
+                "{} pairs at {} positions is more than {MAX_MEASUREMENTS} measurements: raise `step` or narrow `against` or `bodies`",
                 tested.len(),
                 positions.len()
             ),
@@ -756,10 +760,12 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
         (None, Some(_)) => std::cmp::Ordering::Greater,
         (None, None) => (&x.a, &x.b).cmp(&(&y.a, &y.b)),
     });
+    let not_checked: Vec<String> = whole.iter().filter(|b| !moving_set.contains(b.as_str())).cloned().collect();
     let reply = SweepClearance {
         pairs_tested: pairs.len(),
         pairs,
         intended,
+        not_checked,
         steps: positions.len(),
         pairs_culled,
         measurements,
