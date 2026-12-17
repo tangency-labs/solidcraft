@@ -5702,6 +5702,46 @@ mod tests {
     /// is 5 long, whatever its curvature) and the strip is its section swept 20 along z, so each
     /// run-off adds 5 × 20: 10 · π/2 · 20 + 100 = 414.159265, exact to 1e-6. Areas are SMLib's,
     /// integrated on the exact surfaces. Undo, redo and reopening; the default saves nothing new.
+    /// #32920: a sheet lofted through four splines, its last section's edge extended in
+    /// Curvature mode. 10 mm and 22 mm were refused as not exact ("past a pole of its surface")
+    /// where 12 mm to 20 mm built: the kernel's bound on the extension's rounding grew with
+    /// every row of the net, past a millionth of those distances.
+    #[test]
+    fn extend_a_lofted_sheet_s_edge_in_curvature_mode_at_any_distance() {
+        let lofted = || {
+            let mut s = Session::default();
+            let sections = [[0.0, 0.0, 0.0, 0.0], [0.0, 8.0, -4.0, 2.4], [0.0, -6.0, 3.0, -1.8], [0.0, 10.0, -5.0, 3.0]];
+            for (i, z) in sections.iter().enumerate() {
+                let name = format!("S{i}");
+                run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 40 * i, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": name}));
+                run(&mut s, "sketch.spline.fit_point", json!({"sketch": name, "points": [[0, z[0]], [30, z[1]], [60, z[2]], [100, z[3]]]}));
+                run(&mut s, "sketch.finish", json!({}));
+            }
+            let sections: Vec<Value> = (0..4).map(|i| json!({"sketch": format!("S{i}"), "curves": ["s1"]})).collect();
+            run(&mut s, "surface.loft", json!({"sections": sections, "name": "Loft", "body_name": "Sheet"}));
+            s
+        };
+        let mut last = area(&lofted(), "Sheet");
+        for d in [5, 10, 12, 22, 30] {
+            let mut s = lofted();
+            run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[30, 120, 10]], "distance": d, "mode": "curvature"}));
+            let got = area(&s, "Sheet");
+            assert!(got > last + 100.0, "{d} mm: {got} after {last}");
+            last = got;
+        }
+        // 12 mm builds as it did
+        let mut s = lofted();
+        run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[30, 120, 10]], "distance": 12, "mode": "curvature"}));
+        assert!((area(&s, "Sheet") - 14502.493509956439).abs() < 1e-6, "{}", area(&s, "Sheet"));
+        // The issue's other refused rows, by their areas: the side edge x = 100 at 30 mm, and
+        // the last section's edge at 1 mm.
+        for (edge, d, want) in [([100.0, 60.0, 0.5], 30, 17105.511247615), ([30.0, 120.0, 10.0], 1, 12896.927483116)] {
+            let mut s = lofted();
+            run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [edge], "distance": d, "mode": "curvature"}));
+            assert!((area(&s, "Sheet") - want).abs() < 1e-6, "{edge:?} at {d} mm: {}", area(&s, "Sheet"));
+        }
+    }
+
     #[test]
     fn extend_a_cylinder_strip_every_way() {
         let pi = std::f64::consts::PI;
