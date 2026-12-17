@@ -14,6 +14,7 @@
 
 use super::{move_faces, refuse_unsound, InputStanding};
 use crate::boolean::api_brep::{boolean_difference, boolean_intersection, boolean_union};
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::attribute::{ids, Attribute, AttributeValue, Behavior};
 use crate::geom::axis2_placement::Axis2Placement;
@@ -23,6 +24,7 @@ use crate::math::{Point3, Vec3};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::primitive::api_primitives::{create_box, create_cylinder_on, create_sphere};
+use crate::query::api_queries::edge_closest_point;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::query::face::p1::point_on_face;
 use crate::surface::implicit::AnalyticSupport;
@@ -445,19 +447,22 @@ fn same_surface(a: &AnalyticSupport, b: &AnalyticSupport, tol: f64) -> bool {
     }
 }
 
-/// How far `tools` reach from the old plane the way the faces move, where their tight boxes say
-/// it to within the body's tolerance: along an axis. `None` along any other way, also one that
-/// leans off an axis by so little that only a long tool shows it.
-fn reach_of(k: &Kernel, m: &Moved<'_>, tools: &[&Brep]) -> Result<Option<f64>> {
+/// How far `tools` reach from the old plane the way the faces move: the farthest of their points
+/// that [`farthest_points`] finds, where their tight boxes, along an axis, say that nothing of
+/// them reaches past it by more than the body's tolerance. `None` along any other way, also one
+/// that leans off an axis by so little that only a long tool shows it, and where the boxes reach
+/// farther than those points (a box may be loose where its solve fails).
+fn reach_of(k: &Kernel, m: &Moved<'_>, tools: &mut [Brep]) -> Result<Option<f64>> {
     let w = m.way;
     let mut far: Option<f64> = None;
-    for &tool in tools {
+    let mut near: Option<f64> = None;
+    for tool in tools.iter_mut() {
         let options = BoundingBoxOptions {
             tight: true,
             expand_by_zone_tol_3d: false,
             ..BoundingBoxOptions::default()
         };
-        let extent = calculate_bounding_box(k, tool, options)?;
+        let extent = calculate_bounding_box(k, &*tool, options)?;
         // The tool touches its box's side across the main axis of the way, somewhere on it: the
         // box's farthest corner lies past that point by at most its size along the other two.
         let size = extent.max() - extent.min();
@@ -477,8 +482,53 @@ fn reach_of(k: &Kernel, m: &Moved<'_>, tools: &[&Brep]) -> Result<Option<f64>> {
             let along = (c - m.origin).dot(w);
             far = Some(far.map_or(along, |f| f.max(along)));
         }
+        for p in farthest_points(k, tool, w, m.tol)? {
+            let along = (p - m.origin).dot(w);
+            near = Some(near.map_or(along, |f| f.max(along)));
+        }
     }
-    Ok(far)
+    Ok(near.filter(|&n| far.is_some_and(|f| f - n <= m.tol)))
+}
+
+/// Points of `b` among which its farthest the way `w` lies wherever it lies on a vertex, on an
+/// ellipse's or circle's edge, or on a sphere's face: its vertices, the point of each such edge
+/// nearest that curve's farthest, and the pole of each such face where it is on the face.
+fn farthest_points(k: &Kernel, b: &mut Brep, w: Vec3, tol: f64) -> Result<Vec<Point3>> {
+    let mut points = Vec::new();
+    for v in bp1::vertices(b, None)? {
+        points.push(b.vertex(v)?.point);
+    }
+    for e in bp1::edges(b, None)? {
+        let Some(CurveKind::Ellipse(ell)) = b.edge(e)?.curve.as_ref().map(Curve::kind) else {
+            continue;
+        };
+        let at = ell.position();
+        let (x, y) = (at.x_axis() * ell.radius_x, at.y_axis() * ell.radius_y);
+        let (a, c) = (x.dot(w), y.dot(w));
+        let size = crate::math::det::hypot(a, c);
+        if size <= 0.0 {
+            continue;
+        }
+        let top = at.origin() + (x * a + y * c) * (1.0 / size);
+        match edge_closest_point(k, b, e, top) {
+            Ok(found) => points.push(found.closest.point),
+            Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => {
+                return Err(e)
+            }
+            Err(_) => {}
+        }
+    }
+    for f in bp1::faces(b, None)? {
+        let Some(Some(AnalyticSupport::Sphere { placement, radius })) =
+            face_ops::surface(b, f)?.map(AnalyticSupport::of)
+        else {
+            continue;
+        };
+        if let Some(p) = point_on_face(k, b, f, placement.origin() + w * radius, tol)? {
+            points.push(p);
+        }
+    }
+    Ok(points)
 }
 
 /// What a face is to the old plane.
@@ -575,7 +625,7 @@ fn own_part(k: &mut Kernel, b: &mut Brep, m: &Moved<'_>, layer: &Brep) -> Result
         part.refresh_cached_topology();
     }
     if !cap(k, b, &pairs, &mut part)? {
-        let largest = reach_of(k, m, &[&part])?;
+        let largest = reach_of(k, m, std::slice::from_mut(&mut part))?;
         return Ok(Found::Answer(Some(FlatPast::NothingLeft { largest })));
     }
     Ok(Found::Tools(vec![part]))
@@ -886,7 +936,7 @@ fn cells_on(k: &mut Kernel, b: &mut Brep, m: &Moved<'_>, layer: Brep, reach: f64
         out.push(cell);
     }
     if !capped {
-        let largest = reach_of(k, m, &out.iter().collect::<Vec<_>>())?;
+        let largest = reach_of(k, m, &mut out)?;
         return Ok(Found::Answer(Some(FlatPast::NothingLeft { largest })));
     }
     Ok(Found::Tools(out))

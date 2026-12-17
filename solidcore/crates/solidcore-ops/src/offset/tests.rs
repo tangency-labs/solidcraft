@@ -18449,10 +18449,18 @@ fn a_flat_on_a_ball_moves_on_past_its_centre_and_out_to_its_pole() {
 /// flat's middle line: the largest move named is the one the flat could make (5.4), or none is.
 /// The limit is read off a box square to the axes: turned by 1e-6 the 40 long flat leans 4e-5
 /// along the way it moves, so that box does not say it; turned a quarter round it still does.
+/// Turned by 1e-8 the lean, 4e-7, is within the body's tolerance, but the box's far corner still
+/// lies 1e-7 past the head: the size named is that of the head's farthest point, not the box's.
 #[test]
 fn the_largest_move_named_for_a_leaning_flat_is_one_it_can_make() {
     all_fixes();
-    for (turn, named) in [(0.0, true), (PI / 2.0, true), (1e-6, false), (0.3, false)] {
+    for (turn, named) in [
+        (0.0, true),
+        (PI / 2.0, true),
+        (1e-8, true),
+        (1e-6, false),
+        (0.3, false),
+    ] {
         let b = flat_bolt(None);
         let faces = faces_at_y(&b, &order(&b), -2.1);
         b.transform(&crate::affine::rotation([0.0; 3], [1.0, 0.0, 0.0], turn).unwrap())
