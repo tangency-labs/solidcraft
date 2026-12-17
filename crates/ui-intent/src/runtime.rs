@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use crate::validate::{validate_tree, validate_window};
 use crate::{
     Act, Described, Effect, Frame, Host, HostInstance, InstanceEpoch, Intent, IntentQueue, IntentSink, Module, ModuleId, Node, NodeId, NodeKind,
-    Phase, RowWindow, UndoClass, ValidationError,
+    Phase, Rejection, RowWindow, UndoClass, ValidationError,
 };
 
 #[derive(Debug, PartialEq)]
@@ -145,7 +145,7 @@ impl<Cx> Runtime<Cx> {
         host.present(&frame, &sink);
         let effects = self.dispatch(cx, &frame.modules, false, &mut report);
         self.last_frame = frame;
-        if report.handled > 0 {
+        if report.handled > 0 || report.repaint_after_ms.is_some() {
             self.last_frame = self.describe(cx, |id| self.visible.contains(id), &mut report.invalid);
             host.present(&self.last_frame, &sink);
         }
@@ -192,10 +192,11 @@ impl<Cx> Runtime<Cx> {
             let fetched = self.fetched.get_mut().get(id).is_some_and(|(epoch, ids)| epoch == &intent.instance && ids.contains(&intent.node));
             if !fetched {
                 let nodes = targets.entry(id.clone()).or_insert_with(|| {
-                    if report.handled == 0 && report.invalid.iter().any(|(invalid, _)| invalid == id) {
+                    if report.handled == 0 && report.repaint_after_ms.is_none() && report.invalid.iter().any(|(invalid, _)| invalid == id) {
                         None
                     } else {
                         if report.handled == 0
+                            && report.repaint_after_ms.is_none()
                             && let Some(m) = modules.iter().find(|m| &m.module == id && m.instance == intent.instance)
                         {
                             let ids = node_ids(&m.root);
@@ -218,15 +219,30 @@ impl<Cx> Runtime<Cx> {
                 }
             }
             if live_set(&intent)
-                && batch
-                    .peek()
-                    .is_some_and(|next| live_set(&next.intent) && next.intent.node == intent.node && next.intent.instance == intent.instance)
+                && batch.peek().is_some_and(|next| {
+                    next.host == post.host && live_set(&next.intent) && next.intent.node == intent.node && next.intent.instance == intent.instance
+                })
             {
                 report.outcomes.insert(post.sequence, IntentOutcome::Handled(Vec::new()));
                 continue;
             }
             let epoch = intent.instance.clone();
-            let outcome = module.handle(cx, intent);
+            let outcome = match module.handle_from(cx, post.host, intent) {
+                Ok(outcome) => outcome,
+                Err(Rejection::Stale(input)) => {
+                    report.outcomes.insert(post.sequence, IntentOutcome::Stale);
+                    report.stale.push(*input);
+                    continue;
+                }
+                Err(Rejection::Invalid) => {
+                    // A rejected candidate can revoke a preview and expose a validation error.
+                    targets.clear();
+                    effects.push((module.id().clone(), Effect::WakeAfter { ms: 0 }));
+                    report.repaint_after_ms = Some(0);
+                    report.outcomes.insert(post.sequence, IntentOutcome::Invalid);
+                    continue;
+                }
+            };
             // A handler can change any module's description through the shared context.
             targets.clear();
             let id = module.id();
@@ -306,7 +322,7 @@ mod tests {
         rt.visible.insert(module.id().clone());
         rt.register(Box::new(module));
         let first = rt.post().post_tracked(preview.clone()).unwrap();
-        let second = rt.post().for_host(HostInstance(1)).post_tracked(preview).unwrap();
+        let second = rt.post().post_tracked(preview).unwrap();
         let report = rt.frame(&mut (), &mut TestHost::default());
         assert_eq!(report.handled, 1);
         assert_eq!(
