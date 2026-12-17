@@ -89,6 +89,8 @@ fn tags_and_numbers() {
     assert_eq!(FAMILY.version_of("old/3"), Some(3), "the legacy tag is read");
     assert_eq!(FAMILY.version_of("other/3"), None);
     assert_eq!(FAMILY.pending_names(), vec!["d".to_string(), "e".to_string()]);
+    let made_of_changes: Vec<u32> = (0..=7).filter(|&v| FAMILY.has_changes(v)).collect();
+    assert_eq!(made_of_changes, [4, 5, 6], "the folded formats and the pending one");
 }
 
 #[test]

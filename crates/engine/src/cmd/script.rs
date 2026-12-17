@@ -468,11 +468,34 @@ pub(crate) fn recorded_step_params(script: &Value, id: &str, params: &mut Value)
     if ["format", "format_pending"].iter().any(|k| p.get(*k).is_some_and(|f| !f.is_null())) {
         return;
     }
-    p.insert("format".into(), format.clone());
-    // As for `about.format`: a list that is no list of names is left out, as `about` was before.
-    if let Some(pending) = about.get("format_pending").filter(|v| v.as_array().is_some_and(|a| a.iter().all(Value::is_string))) {
-        p.insert("format_pending".into(), pending.clone());
+    // As for `about.format`: a list that is no list of names is left out, as `about` was before,
+    // and so is one beside a format that isn't made of changes, where it means nothing.
+    let version = format.as_str().and_then(solidcraft_doc::format::version_of).unwrap_or(0);
+    let pending = about
+        .get("format_pending")
+        .and_then(Value::as_array)
+        .filter(|a| a.iter().all(Value::is_string) && solidcraft_doc::format::DESIGN.has_changes(version));
+    let Some(pending) = pending else {
+        p.insert("format".into(), format.clone());
+        return;
+    };
+    // A list naming a change this build doesn't have is a newer build's, and such a step is read
+    // as this build's own format (`recorded_format`): it is left without one, as before. Every
+    // other name is a change this build has, given once, so what each step gets is as short as
+    // this build's history, however long the script's list is.
+    let mut names: Vec<String> = Vec::new();
+    for name in pending.iter().filter_map(Value::as_str) {
+        if names.iter().any(|n| n == name) {
+            continue;
+        }
+        let name = [name.to_string()];
+        if solidcraft_doc::format::DESIGN.newer(version, Some(&name)).is_some() {
+            return;
+        }
+        names.extend(name);
     }
+    p.insert("format".into(), format.clone());
+    p.insert("format_pending".into(), json!(names));
 }
 
 /// The model parameters of a `timeline.add` step. The reader the command's contract uses too.

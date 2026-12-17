@@ -175,6 +175,12 @@ impl<E> Family<'_, E> {
         }
     }
 
+    /// Whether format `version` is made of changes, so a file's `format_pending` beside it says
+    /// which of them the file has. Beside any other format the list means nothing.
+    pub fn has_changes(&self, version: u32) -> bool {
+        self.formats.parts(version).is_some()
+    }
+
     /// What says a file of format `version` with the changes `applied` came from a newer build:
     /// a number past this build's, or a change this build doesn't have anywhere in its history
     /// (a branch's pending change may have landed at a later number). A list beside a format that

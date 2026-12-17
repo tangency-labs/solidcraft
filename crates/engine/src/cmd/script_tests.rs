@@ -1610,6 +1610,28 @@ fn a_script_at_this_or_no_format_replays_as_before() {
     }
 }
 
+/// A script's `about.format_pending` reaches each `timeline.add` step that names no format of its
+/// own as the changes this build has, each once, so a long list costs each step no more than this
+/// build's history (#34235). A list naming a change this build doesn't have is a newer build's:
+/// the step is left without a format, which it is read as anyway. Beside a format that isn't made
+/// of changes (10, written by hand) the list means nothing and is left out; other steps are left
+/// as written.
+#[test]
+fn a_script_gives_its_steps_the_changes_it_has_once_each() {
+    use solidcraft_doc::format::format_string;
+    let known = "extrude-reference-points-name-no-face";
+    let step = json!({"command": "timeline.add", "params": {"feature": {}}});
+    let at = |format: u32, pending: Value, step: &Value| {
+        crate::script_step_params(&json!({"about": {"format": format_string(format), "format_pending": pending}}), step).unwrap()
+    };
+    let long = Value::Array(vec![json!(known); 5000]);
+    assert_eq!(at(85, long.clone(), &step), json!({"feature": {}, "format": format_string(85), "format_pending": [known]}));
+    assert_eq!(at(85, json!([known, "not-a-change-anyone-made"]), &step), json!({"feature": {}}));
+    assert_eq!(at(10, long.clone(), &step), json!({"feature": {}, "format": format_string(10)}));
+    let other = json!({"command": "solid.box", "params": {"length": 1}});
+    assert_eq!(at(85, long, &other), json!({"length": 1}));
+}
+
 /// A `timeline.add` step's own `format` wins over the script's `about.format`; a damaged one, or
 /// `format_pending` without the format it belongs to, is refused and changes nothing.
 #[test]
