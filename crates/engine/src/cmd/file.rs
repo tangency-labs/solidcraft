@@ -3980,6 +3980,9 @@ impl Session {
         final_only: bool,
         read_provenance: bool,
     ) -> (Self, Vec<String>) {
+        // Opening evaluates the timeline when the file keeps no model: given back as after a
+        // long command (`Session::execute`), for openers that are not a command.
+        let _heap = solidcraft_heap::ReleaseAfterLongWork::begin();
         // A design saved without linked bodies: what could not be read is said by its feature.
         super::component_link::resolve_design_links(&mut doc, path);
         let mut repairs = Vec::new();
