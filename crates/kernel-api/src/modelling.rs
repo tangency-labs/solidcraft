@@ -302,7 +302,11 @@ impl std::fmt::Display for OffsetKeptApart {
                 return write!(f, "{} bounds three or more of them, so which offsets meet across it is not decided", named("edge", self.edge));
             }
             Self::CLOSED_BESIDE_OPEN => {
-                return write!(f, "{} is in a closed set of them beside an open sheet of them, which are not joined as one", named("face", self.face));
+                return write!(
+                    f,
+                    "{} is in a closed set of them beside an open sheet of them, which are not joined as one",
+                    named("face", self.face)
+                );
             }
             Self::NOTHING_LEFT => return write!(f, "joined, every face's offset would be trimmed away by its neighbours'"),
             Self::JOIN_FAILED => {

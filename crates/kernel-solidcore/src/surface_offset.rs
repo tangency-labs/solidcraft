@@ -408,6 +408,53 @@ mod tests {
         );
     }
 
+    /// The walls `walls`, each extruded from a line out of the origin (so each has an edge on the
+    /// z axis, run the same way), as one open sheet whose z-axis edge all of them use. Stitch
+    /// leaves a third face on an edge open, so the record is joined by hand: the walls side by
+    /// side ([`part::compound`]), every z-axis edge and vertex made the first wall's, one shell,
+    /// then canonical order (which works each edge's uses out from the loops). A record read
+    /// from a file can hold such a sheet.
+    fn joined_on_the_z_axis(walls: &[&Body]) -> Body {
+        use solidcore_record::brep::{self as b, part};
+        let records: Vec<&b::Brep> = walls.iter().map(|w| w.record()).collect();
+        let mut r = part::compound(&records).unwrap().brep;
+        let on_axis = |p: [f64; 3]| p[0].abs() < 1e-9 && p[1].abs() < 1e-9;
+        let spines: Vec<usize> = (0..r.edges.len()).filter(|&e| r.edges[e].vertices.iter().all(|&v| on_axis(r.vertices[v as usize].point))).collect();
+        assert_eq!(spines.len(), walls.len(), "one z-axis edge per wall");
+        let keep = spines[0];
+        for &e in &spines[1..] {
+            assert_eq!((&r.edges[e].curve, r.edges[e].interval), (&r.edges[keep].curve, r.edges[keep].interval), "the z-axis edges run the same way");
+        }
+        let kept_at = |r: &b::Brep, v: usize| {
+            let z = r.vertices[v].point[2];
+            r.edges[keep].vertices.into_iter().find(|&k| (r.vertices[k as usize].point[2] - z).abs() < 1e-9).expect("a kept vertex at that height")
+        };
+        let remap: Vec<u32> =
+            (0..r.vertices.len()).map(|v| if on_axis(r.vertices[v].point) { kept_at(&r, v) } else { u32::try_from(v).unwrap() }).collect();
+        for edge in &mut r.edges {
+            for v in &mut edge.vertices {
+                *v = remap[*v as usize];
+            }
+        }
+        for face in &mut r.faces {
+            for l in &mut face.loops {
+                match l {
+                    b::Loop::Edges { edges } => {
+                        for oe in edges.iter_mut().filter(|oe| spines.contains(&(oe.edge as usize))) {
+                            oe.edge = u32::try_from(keep).unwrap();
+                        }
+                    }
+                    b::Loop::Vertex { vertex } => *vertex = remap[*vertex as usize],
+                }
+            }
+        }
+        let faces: Vec<b::OrientedFace> =
+            r.shells.iter().flat_map(|s| if let b::Shell::Faces { faces, .. } = s { faces.clone() } else { Vec::new() }).collect();
+        r.shells = vec![b::Shell::Faces { faces, wires: Vec::new() }];
+        r.regions = vec![b::Region { shells: vec![0], void: false }];
+        Body::from_record(r.canonical().unwrap().brep).unwrap()
+    }
+
     /// Row 23 (#32959): a Y of three 40 high walls 10 long from one spine has no one way its
     /// offsets meet across that edge, but each wall moved on its own is what 0.66.0 builds:
     /// extended gives apart's body, three 10 × 40 faces (1200 mm²), with one note naming the
@@ -416,7 +463,7 @@ mod tests {
     fn extended_corners_keep_three_faces_on_one_edge_apart_saying_so() {
         let wall = |x: f64, y: f64| extruded(&[vec![(0.0, 0.0), (x, y)]]);
         let (a, b, c) = (wall(10.0, 0.0), wall(-5.0, 75f64.sqrt()), wall(-5.0, -(75f64.sqrt())));
-        let y = crate::surfaces::stitch(&[&a, &b, &c], 1e-6).unwrap();
+        let y = joined_on_the_z_axis(&[&a, &b, &c]);
         let spine = (0..y.record().edges.len()).find(|&e| y.record().edges[e].uses.len() == 3).expect("the Y's spine");
         let all: Vec<usize> = (0..y.face_count()).collect();
         assert_eq!(all.len(), 3);

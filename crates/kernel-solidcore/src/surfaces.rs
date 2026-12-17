@@ -3313,19 +3313,21 @@ mod imp {
             return None;
         };
         match refusal {
-            Ops::OffsetRefused { face, why: Why::SheetNotJoined { defect, stage, cause, edge, unextended, unextended_operation } } => Some(OffsetKeptApart {
-                faces: Vec::new(),
-                defect: (*defect).to_owned(),
-                stage: Some((*stage).to_owned()),
-                cause: cause.map(|kind| kind.name().to_owned()),
-                // the failed extension's kind, and the operation it came from where named
-                unextended: unextended.map(|kind| match unextended_operation {
-                    Some(operation) => format!("{} in {operation}", kind.name()),
-                    None => kind.name().to_owned(),
-                }),
-                face: face.and_then(|f| body_face(order, one, picked, f)),
-                edge: edge.and_then(|x| body_edge(order, one, x)),
-            }),
+            Ops::OffsetRefused { face, why: Why::SheetNotJoined { defect, stage, cause, edge, unextended, unextended_operation } } => {
+                Some(OffsetKeptApart {
+                    faces: Vec::new(),
+                    defect: (*defect).to_owned(),
+                    stage: Some((*stage).to_owned()),
+                    cause: cause.map(|kind| kind.name().to_owned()),
+                    // the failed extension's kind, and the operation it came from where named
+                    unextended: unextended.map(|kind| match unextended_operation {
+                        Some(operation) => format!("{} in {operation}", kind.name()),
+                        None => kind.name().to_owned(),
+                    }),
+                    face: face.and_then(|f| body_face(order, one, picked, f)),
+                    edge: edge.and_then(|x| body_edge(order, one, x)),
+                })
+            }
             // a face the joined offset leaves nothing of (trimmed away by its neighbours', or
             // turned inside out): moved on its own it is all there, as 0.65.0 builds it, so the
             // faces move apart and the note names it

@@ -257,7 +257,7 @@ fn a_surface_offset_keeps_its_extended_corners_through_a_script() {
     let script = script(&mut s);
     assert!(script.to_string().contains(r#""corners":"extended""#), "{script:#}");
     let mut t = replay(&script);
-    let area = |s: &mut Session| run(s, "inspect.measure", json!({"body": "Joined"}))["total"]["area_mm2"].as_f64().unwrap();
+    let area = |s: &mut Session| run(s, "inspect.measure", json!({"bodies": ["Joined"]}))["total"]["area_mm2"].as_f64().unwrap();
     assert!((area(&mut t) - 7800.0).abs() < 1e-9, "{}", area(&mut t));
 }
 
