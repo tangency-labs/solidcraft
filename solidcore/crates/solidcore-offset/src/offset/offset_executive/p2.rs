@@ -2708,6 +2708,9 @@ impl OffsetExecutive {
             // (not upstream, #24625) past an edge where an open face's tangent step and
             // another neighbour part, the offsets rebuilt with the step carried on
             self.rebuild_around_open_lenses(kernel, original, notifications)?;
+            // (not upstream, #33621) a step up to an open face that a face's offset runs on
+            // through: the step cut by it, and that face carried up to the opening
+            self.rebuild_cut_open_steps(kernel, original, notifications)?;
             // (not upstream, solidcraft#18252) the recesses the move covers, closed
             self.rebuild_covered_recesses(kernel, original, notifications)?;
 
