@@ -1597,18 +1597,18 @@ pub fn chamfer_sides_flips_carrying_face(body: &Body, edges: &[Vec3], d1: f64, s
                 ChamferSide::Distance(d2) => d1.max(d2),
                 ChamferSide::Angle(_) => d1,
             };
-            if let ([pick], [flip]) = (edges, flips) {
-                let Some(first) = first_face_normal(body, *pick, *flip) else { return Err(e) };
-                if let Some(b) =
-                    concave_overflow_round(body, *pick, reach, |carried| crate::blend_smlib::chamfer_sides_along(carried, &[*pick], d1, side, first))?
-                {
-                    return Ok(b);
+            or_refused(e, || {
+                if let ([pick], [flip]) = (edges, flips) {
+                    let Some(first) = first_face_normal(body, *pick, *flip) else { return Ok(None) };
+                    if let Some(b) = concave_overflow_round(body, *pick, reach, |carried| {
+                        crate::blend_smlib::chamfer_sides_along(carried, &[*pick], d1, side, first)
+                    })? {
+                        return Ok(Some(b));
+                    }
                 }
-            }
-            let Some(firsts) = first_directions_flips(body, edges, flips) else {
-                return Err(e);
-            };
-            filled_past_rim(body, edges, reach, |carried| crate::blend_smlib::chamfer_sides_each_along(carried, edges, d1, side, &firsts))?.ok_or(e)
+                let Some(firsts) = first_directions_flips(body, edges, flips) else { return Ok(None) };
+                filled_past_rim(body, edges, reach, |carried| crate::blend_smlib::chamfer_sides_each_along(carried, edges, d1, side, &firsts))
+            })
         }
         plain => plain,
     }

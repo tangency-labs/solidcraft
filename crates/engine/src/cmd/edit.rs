@@ -2438,7 +2438,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
                     let prev = nf
                         .edge_names
                         .get(i)
-                        .filter(|name| !name.is_empty())
+                        .filter(|name| same_body && !name.is_empty())
                         .and_then(|name| f.edge_names.iter().position(|old| old == name))
                         .or_else(|| {
                             same_body.then(|| {
