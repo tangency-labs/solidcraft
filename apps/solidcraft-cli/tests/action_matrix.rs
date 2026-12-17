@@ -1398,6 +1398,23 @@ fn edge_round_actions_keep_the_picked_body() {
     }
 }
 
+// The four walls meet the circular cap along a smooth, convex rim. The creases
+// between walls must not open the shell when tangent propagation rounds the rim.
+#[test]
+fn round_the_convex_rim_of_an_offset_rectangle_to_circle_loft() {
+    let mut s = load(&root().join("tests/oracle/51-loft-rect-circle-offset/recipe.json")).unwrap();
+    let before = solidcraft_kernel::measure(&s.model.state().bodies[0].body).unwrap();
+    s.execute("solid.fillet", &json!({"body": "Loft", "edges": [[10, 20, 50]], "radius": 1.39})).unwrap();
+    check(&s, 0, &BTreeMap::new()).unwrap();
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let body = &state.bodies[0].body;
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    let after = solidcraft_kernel::measure(body).unwrap();
+    assert_eq!(after.shells, 1);
+    assert!(after.volume > 0.0 && after.volume < before.volume);
+}
+
 #[test]
 fn a_fillet_or_chamfer_on_one_edge_ending_at_a_cylinder() {
     for (cmd, size) in [("solid.fillet", "radius"), ("solid.chamfer", "distance")] {

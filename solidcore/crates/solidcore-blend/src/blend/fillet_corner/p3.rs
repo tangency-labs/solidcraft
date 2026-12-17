@@ -97,7 +97,7 @@ use crate::blend::fillet_geom::p1::{
     FilletGeomId, FilletSolverId, FilletVertex, FilletVertexType,
 };
 use crate::blend::fillet_solver::p1::{FilletSolver, FilletSolverOps, FilletSurfaceGeneratorType};
-use crate::blend::fillet_solver::p5::edge_bounds_material_linked;
+use crate::blend::fillet_solver::p5::{edge_bounds_material_linked, is_concave_edge};
 pub use crate::blend::ids::FilletCornerKind;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::blend::{BlendFailure, CornerInput, CornerPatchMiss, CornerShape, FilletSetUp};
@@ -263,8 +263,9 @@ pub struct FilletCorner {
     pub status: FilStatus,
     /// `m_bG1Case` of `SmFilletNx2Corner`.
     pub g1_case: bool,
-    /// Two constant rounds turning at a crease on a smooth rim. The rim
-    /// itself has no concave angle from which to infer the gap topology.
+    /// Two concave constant rounds meeting at a crease on a smooth rim.
+    /// Only at a foot do the rails need the wall extended across the gap.
+    /// On a convex cap that extension would leave the shell open.
     pub(crate) smooth_round_turn: bool,
     /// `m_bMitre` of `SmFilletNx2Corner` (the fork's, WR-634, tangency-labs/smlib@9ba2b12;
     /// `FALSE` from the constructor): the two blends are mitred at the common face's
@@ -1477,10 +1478,14 @@ impl FilletCorner {
                                         k,
                                         b,
                                         vertex,
-                                        edge_of(b, eu0)?,
-                                        edge_of(b, eu1_)?,
+                                        e0,
+                                        e1,
                                         rad_to_deg(crate::geom::tol::eff_zero_ang_rad()),
-                                    )?;
+                                    )?
+                                    && edge_bounds_material_linked(b, e0)?
+                                    && edge_bounds_material_linked(b, e1)?
+                                    && is_concave_edge(k, b, e0)?
+                                    && is_concave_edge(k, b, e1)?;
                                 c.blend = Some(blend);
                                 Some(c)
                             }
@@ -2972,7 +2977,6 @@ pub fn face_closes_to_a_point(
         return Ok(false);
     };
     let tan_tol_deg = rad_to_deg(tangency_tol_radians);
-    let is_concave_edge = crate::blend::fillet_solver::p5::is_concave_edge;
     let edge_of = |b: &Brep, eu: EdgeuseId| -> Result<EdgeId> {
         eu1::edge(b, eu)?.ok_or_else(|| invalid(OP_CREATE, "edge use without edge"))
     };
