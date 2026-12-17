@@ -1430,6 +1430,7 @@ mod loft_ring;
 mod loft_spacing;
 mod mirror_placed;
 mod mirror_planes;
+mod chamfer_two_distance_saved;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_cad_import;
 mod nudge_slivers;
