@@ -118,6 +118,28 @@ as an `.app` (the packaged app). Without the driver, or with its helper not runn
 
 SolidCraft does not follow 3DxWare's profile on macOS. Its default is 3DxWare's object mode.
 
+## How the cap's reading becomes motion
+
+All six axes move the view together, as in other CAD programs:
+
+- **Dead zone.** A calibrated device has only the dead zone its calibration measured (plus the
+  calibration's own **Dead zone** setting), taken off each axis on its own, and the motion eases in
+  from its edge; nothing more is taken after it. A device that is not calibrated has a dead zone of
+  20 raw units (of 350 at full deflection), and that one is round: it is taken off the length of the
+  push and of the turn as a whole, so a push a little off one axis moves in its own direction from
+  the start instead of snapping to the axis.
+- **Resting hand.** On a calibrated cap, a reading that stays put close to rest on *every* axis for a
+  quarter of a second counts as rest, so a hand leaning on the cap or a cap that sprang back slightly
+  off its rest doesn't creep the view. While any axis is in use, nothing is cut: a gentle pan held
+  through a turn keeps panning. A brief, slight drift once the hand is off is the price of that.
+  A lean that counts as rest doesn't hold the mouse wheel either, or keep the web app's page awake.
+- **Frames.** Each frame moves the view by the mean of what the device reported since the last
+  frame, and while the cap moves the view is drawn at the display's rate.
+- **spacenavd** sends nothing once the cap is back at rest, only the last small leftover. When the
+  records fall quickly towards rest (the cap let go), the leftover counts as rest after 0.1 s. A
+  reading that just stops changing is a steady hold and is kept for a second before it counts as
+  rest.
+
 ## Device apps: the navigation bridge
 
 Some homemade input devices come with a program of their own that reads the device and turns its
@@ -193,9 +215,11 @@ and `tz` down, then `rx`, `ry` and `rz` the turns about those axes (right-handed
 directly, 3DxWare's object mode applies: `rx` tilts the view, `ry` rolls it and `rz` spins it.
 **Invert** in the 3D mouse settings reverses any axis that goes the wrong way for the device.
 
-A share `s` becomes the raw reading `sign(s) × (20 + 330 × |s|)`, rounded, on a cap whose full
-deflection reads 350 and whose dead zone is ±20, so the cap reads back the share that was sent.
-Shares below about 0.0015 round to rest, and shares past ±1 count as ±1. At 1× speed with the
+The shares of each group (`tx`, `ty`, `tz`, and `rx`, `ry`, `rz`) become a raw reading along the
+same direction, placed past the round dead zone of 20 on a cap whose full deflection reads 350: a
+push `s` of length `|s|` becomes `s × (330 + 20 / |s|)`, rounded (one axis alone, `sign(s) × (20 +
+330 × |s|)`), so the cap reads back the shares that were sent. A push shorter than about 0.0015
+rounds to rest, and shares past ±1 count as ±1. At 1× speed with the
 axis's speed at 1, a share of 1 turns the view 2 radians per second, pans 0.6 view heights per
 second and zooms by a factor of e^1.5 per second. A device that measures how fast it turns, such
 as a trackball reading its ball's rotation in radians per second (`ω`), sends `ω / 2` on each turn
