@@ -1064,6 +1064,12 @@ pub struct SolveApp {
     /// dropped SVG starts Insert SVG or File Open as if it had been picked there (#34522). It is
     /// set only for that one [`Self::start`] and cleared straight after it.
     pub(crate) dropped_pick: Option<String>,
+    /// The SVG a drop is placing (read for its placement window, then placed), while it is.
+    pub(crate) dropped_placement: Option<String>,
+    /// Files dropped while [`Self::dropped_placement`] is under way, one list per drop, in order:
+    /// each waits for it, as going in at once could change the design or sketch the placement is
+    /// for and cancel it.
+    pub(crate) held_drops: std::collections::VecDeque<Vec<String>>,
     /// That drawing being measured again for a new Resolution, also on a worker.
     pub(crate) insert_remeasure: Option<dialogs_insert_drawing::Remeasure>,
     pub viewport: viewport::ViewportState,
@@ -1624,6 +1630,8 @@ impl SolveApp {
             drawing_job: None,
             insert_read: None,
             dropped_pick: None,
+            dropped_placement: None,
+            held_drops: Default::default(),
             insert_remeasure: None,
             viewport: viewport::ViewportState::default(),
             render_workspace,
@@ -5467,11 +5475,41 @@ impl SolveApp {
 
     /// The files of one drop, in order, each as [`Self::drop_path`] takes it. Only an SVG dropped
     /// on its own asks for its placement: two placements started at once would replace each
-    /// other's read, so in a drop of several files an SVG goes in as it is drawn.
+    /// other's read, so in a drop of several files an SVG goes in as it is drawn. While a dropped
+    /// SVG is being placed, the drop waits for it ([`Self::held_drops`]).
     pub fn drop_paths(&mut self, paths: &[String]) {
+        let paths: Vec<String> = paths.iter().filter(|p| !p.is_empty()).cloned().collect();
+        if paths.is_empty() {
+            return;
+        }
+        if self.dropped_svg_under_way() {
+            self.held_drops.push_back(paths);
+            return;
+        }
         let alone = paths.len() == 1;
-        for path in paths.iter().filter(|p| !p.is_empty()) {
+        for path in &paths {
             self.drop_one(path, alone);
+        }
+    }
+
+    /// Whether the SVG a drop is placing is still being read for its window, or placed in it.
+    fn dropped_svg_under_way(&self) -> bool {
+        let Some(path) = &self.dropped_placement else { return false };
+        self.insert_read.is_some() || matches!(self.dialog.as_ref().map(|d| &d.kind), Some(dialogs::Kind::InsertDrawing(p)) if &p.path == path)
+    }
+
+    /// Once the dropped SVG is placed, cancelled or replaced, the drops that waited for it go in,
+    /// in order, until one of them starts a placement of its own.
+    fn release_held_drops(&mut self) {
+        if self.dropped_svg_under_way() {
+            return;
+        }
+        self.dropped_placement = None;
+        while let Some(paths) = self.held_drops.pop_front() {
+            self.drop_paths(&paths);
+            if self.dropped_svg_under_way() {
+                break;
+            }
         }
     }
 
@@ -5497,6 +5535,7 @@ impl SolveApp {
             // Taken by the command's Open dialog: the placement window is on its way. A command
             // that stopped before asking for its file leaves it, and the file goes in as before.
             if self.dropped_pick.take().is_none() {
+                self.dropped_placement = Some(path.to_string());
                 return;
             }
         }
@@ -5513,7 +5552,8 @@ impl SolveApp {
     /// they do from the menu. `None` keeps the drop's direct import: with "Ask for a file's import
     /// options" off, in the browser, and whenever something else is under way that the command
     /// would refuse to start over, ask about first, or race with: a file loading or waiting, a
-    /// picker, save or disk question, another drawing being read or placed, any dialog, a Capture
+    /// picker, save, save-changes or disk question, another drawing being read or placed, a
+    /// dialog, a file's import questions (shown or waiting), a plugin importer's form, a Capture
     /// Position question (pending, or one the command would ask), the Drawing workspace or Form
     /// mode.
     fn drop_starts_svg_command(&self, path: &str, joins: bool) -> Option<&'static str> {
@@ -5523,6 +5563,11 @@ impl SolveApp {
             && self.file_load.idle()
             && self.insert_read.is_none()
             && self.dialog.is_none()
+            && self.mesh_units.is_none()
+            && self.import_options.is_none()
+            && self.import_options_waiting.is_empty()
+            && self.plugin_menu.dialogs.is_empty()
+            && !self.docs.save_prompt_busy()
             && self.tree.capture_prompt.is_none()
             && !browser::needs_capture(self, id)
             && !drawing_workspace::active(self)
@@ -6129,21 +6174,21 @@ impl SolveApp {
         usage_stats::tick(self, ctx);
         plugin_updates::tick(self, ctx);
         workshop::tick(self, ctx);
-        if fresh_input && self.issue_report.draft.is_none() && self.file_picker.is_none() {
-            // Files dropped on the theme Import tile are themes (#8226).
-            prefs::take_theme_drops(self, ctx);
-            // Files dropped on the agent chat attach to its next message instead.
-            agent_chat::take_drops(self, ctx);
-            // Files dropped on the tab bar open in tabs of their own there.
-            #[cfg(not(target_arch = "wasm32"))]
-            documents::take_file_drops(self, ctx);
-            let dropped: Vec<String> = ctx
-                .input_mut(|i| std::mem::take(&mut i.raw.dropped_files))
-                .iter()
-                .map(|f| f.path().to_string_lossy().to_string())
-                .filter(|p| !p.is_empty())
-                .collect();
-            self.drop_paths(&dropped);
+        if self.issue_report.draft.is_none() && self.file_picker.is_none() {
+            if fresh_input {
+                // Files dropped on the theme Import tile are themes (#8226).
+                prefs::take_theme_drops(self, ctx);
+                // Files dropped on the agent chat attach to its next message instead.
+                agent_chat::take_drops(self, ctx);
+                // Files dropped on the tab bar open in tabs of their own there.
+                #[cfg(not(target_arch = "wasm32"))]
+                documents::take_file_drops(self, ctx);
+                let dropped: Vec<String> =
+                    ctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files)).iter().map(|f| f.path().to_string_lossy().to_string()).collect();
+                self.drop_paths(&dropped);
+            }
+            // A read cancelled from the operations panel ends with no input.
+            self.release_held_drops();
         }
         let watch = self.design_watch;
         control::publish_design(self, watch);

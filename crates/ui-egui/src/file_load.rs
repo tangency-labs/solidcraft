@@ -4511,16 +4511,27 @@ M30
 
     /// A dropped SVG shows the SVG placement window first (#34522): File Open's into an empty
     /// design, Home's included, and Insert SVG's into a design it joins, the sketch being edited
-    /// included (its drawing tool ended, as the command ends it). Nothing changes before OK, and
-    /// Cancel changes nothing. The host's Open dialog never shows for a drop, and the next Insert
-    /// SVG shows it again. An SVG dropped with another file, or while another drawing is being
-    /// read, goes in as drawn, as before: two placements at once would replace each other.
+    /// included (its drawing tool ended, as the command ends it). The design is unchanged before
+    /// OK, and Cancel leaves it unchanged. The host's Open dialog never shows for a drop, and the
+    /// next Insert SVG shows it again. An SVG dropped with another file goes in as drawn, as
+    /// before: two placements at once would replace each other.
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn a_dropped_svg_is_placed_as_insert_svg_or_file_open_places_it() {
         use crate::dialogs::Kind;
         use crate::dialogs_insert_drawing::{Align, Destination, Place};
         use crate::scenario::Harness;
+
+        #[derive(Debug)]
+        struct Dropped(std::path::PathBuf);
+        impl egui::DroppedFile for Dropped {
+            fn path(&self) -> &std::path::Path {
+                &self.0
+            }
+            fn bytes(&self) -> Result<Vec<u8>, String> {
+                std::fs::read(&self.0).map_err(|e| e.to_string())
+            }
+        }
 
         let mut h = Harness::new();
         let asked = std::rc::Rc::new(std::cell::Cell::new(0));
@@ -4530,31 +4541,33 @@ M30
             Box::pin(std::future::ready(None))
         }));
         assert!(h.app.preferences.ask_import_options, "asked by default");
-        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20mm" height="10mm" viewBox="0 0 20 10"><rect width="20" height="10"/></svg>"#;
+        // A rectangle (4 lines) and a triangle (3 lines), so each file's curves can be told apart.
         let path = h.dir.join("plate.SvG").to_string_lossy().into_owned();
-        let other = h.dir.join("other.svg").to_string_lossy().into_owned();
-        std::fs::write(&path, svg).unwrap();
-        std::fs::write(&other, svg).unwrap();
-        let placed = |h: &mut Harness| -> Place {
+        let other = h.dir.join("wedge.svg").to_string_lossy().into_owned();
+        std::fs::write(&path, r#"<svg xmlns="http://www.w3.org/2000/svg" width="20mm" height="10mm" viewBox="0 0 20 10"><rect width="20" height="10"/></svg>"#).unwrap();
+        std::fs::write(&other, r#"<svg xmlns="http://www.w3.org/2000/svg" width="20mm" height="10mm" viewBox="0 0 20 10"><path d="M0 0 L10 0 L5 8 Z"/></svg>"#).unwrap();
+        let placed = |h: &mut Harness, file: &str| -> Place {
             h.step(&json!({"until": {"dialog": "InsertDrawing"}})).unwrap();
             let Some(Kind::InsertDrawing(p)) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("the SVG placement window is open") };
+            assert_eq!(p.path, file);
             p.clone()
         };
         let curves = |h: &Harness| h.app.session.active_sketch.and_then(|id| h.app.session.doc.sketch(id).ok()).map_or(0, |s| s.curves.len());
 
-        // An empty design: File Open's placement, at the file's own origin.
+        // An empty design, the file dropped on the window: File Open's placement, at the file's
+        // own origin.
         h.app.home.open = false;
-        let before = h.app.session.doc.to_json();
-        h.app.drop_path(&path);
-        let p = placed(&mut h);
+        let (before, design) = (h.app.session.doc.to_json(), h.app.session.document_id.clone());
+        h.drop_files(egui::pos2(600.0, 400.0), vec![std::sync::Arc::new(Dropped(path.clone().into())) as egui::DroppedFileHandle]);
+        let p = placed(&mut h, &path);
         assert_eq!((p.destination, p.align), (Destination::Open { from_home: false }, Align::Origin));
-        assert_eq!(h.app.session.doc.to_json(), before, "nothing changes before OK");
+        assert_eq!((h.app.session.doc.to_json(), h.app.docs.count()), (before.clone(), 1), "the design is unchanged before OK");
         h.step(&json!({"key": "Escape"})).unwrap();
         h.settle();
         assert!(h.app.dialog.is_none() && h.app.file_load.idle());
-        assert_eq!(h.app.session.doc.to_json(), before, "Cancel changes nothing");
+        assert_eq!((h.app.session.doc.to_json(), h.app.session.document_id.clone()), (before, design), "Cancel leaves it unchanged");
         h.app.drop_path(&path);
-        placed(&mut h);
+        placed(&mut h, &path);
         h.step(&json!({"key": "Enter"})).unwrap();
         h.settle();
         assert_eq!(h.app.session.doc.name, "plate");
@@ -4565,7 +4578,7 @@ M30
         h.app.run("file.new", json!({})).unwrap();
         h.app.home.open = true;
         h.app.drop_path(&path);
-        let p = placed(&mut h);
+        let p = placed(&mut h, &path);
         assert_eq!(p.destination, Destination::Open { from_home: true });
         assert!(!h.app.home.open, "the window shows over the design area");
         h.step(&json!({"key": "Escape"})).unwrap();
@@ -4580,9 +4593,9 @@ M30
         let before = h.app.session.doc.to_json();
         let features = h.app.session.doc.features.len();
         h.app.drop_path(&path);
-        let p = placed(&mut h);
+        let p = placed(&mut h, &path);
         assert_eq!((p.destination, p.align), (Destination::Insert, Align::Middle));
-        assert_eq!(h.app.session.doc.to_json(), before, "nothing changes before OK");
+        assert_eq!(h.app.session.doc.to_json(), before, "the design is unchanged before OK");
         h.step(&json!({"key": "Enter"})).unwrap();
         h.settle();
         assert_eq!(h.app.session.doc.features.len(), features + 1);
@@ -4594,31 +4607,84 @@ M30
         // that sketch.
         h.app.start("sketch.line");
         assert!(h.app.tool.is_some());
-        h.app.drop_path(&path);
-        let p = placed(&mut h);
+        h.app.drop_path(&other);
+        let p = placed(&mut h, &other);
         assert_eq!(p.destination, Destination::Insert);
         assert!(h.app.tool.is_none(), "the drop ends the drawing tool, as Insert SVG does");
         h.step(&json!({"key": "Enter"})).unwrap();
         h.settle();
-        assert_eq!((h.app.session.active_sketch, curves(&h)), (Some(id), 8));
+        assert_eq!((h.app.session.active_sketch, curves(&h)), (Some(id), 7));
 
-        // Two files in one drop, and a second drop while the first is read: each goes in as drawn.
+        // Two files in one drop: each goes in as drawn, into the sketch being edited.
         h.app.drop_paths(&[path.clone(), other.clone()]);
         h.settle();
         assert!(h.app.dialog.is_none() && h.app.insert_read.is_none(), "no placement for a drop of several files");
-        assert_eq!(curves(&h), 16);
-        h.app.drop_path(&path);
-        assert!(h.app.insert_read.is_some(), "the first file is being read for its placement");
-        h.app.drop_path(&other);
-        placed(&mut h);
-        h.step(&json!({"key": "Escape"})).unwrap();
-        h.settle();
-        assert_eq!(curves(&h), 20, "the second file went in as drawn; the first was cancelled");
+        assert_eq!((h.app.session.active_sketch, curves(&h)), (Some(id), 14));
 
         // The host's Open dialog was never shown for a drop; Insert SVG shows it again.
         assert_eq!(asked.get(), 0);
         h.app.start("sketch.insert_svg");
         assert_eq!(asked.get(), 1, "a later Insert SVG asks for its file");
+    }
+
+    /// A file dropped while an earlier dropped SVG is read for its placement window, or placed,
+    /// waits for it: going in at once, it could open a design or start a sketch and so cancel the
+    /// earlier placement. Once that is placed or cancelled, the waiting drop goes in as it would
+    /// have: here a placement of its own (#34522).
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn a_drop_waits_for_the_dropped_svg_being_placed() {
+        use crate::dialogs::Kind;
+        use crate::dialogs_insert_drawing::Destination;
+        use crate::scenario::Harness;
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        let path = h.dir.join("plate.svg").to_string_lossy().into_owned();
+        let other = h.dir.join("wedge.svg").to_string_lossy().into_owned();
+        std::fs::write(&path, r#"<svg xmlns="http://www.w3.org/2000/svg" width="20mm" height="10mm" viewBox="0 0 20 10"><rect width="20" height="10"/></svg>"#).unwrap();
+        std::fs::write(&other, r#"<svg xmlns="http://www.w3.org/2000/svg" width="20mm" height="10mm" viewBox="0 0 20 10"><path d="M0 0 L10 0 L5 8 Z"/></svg>"#).unwrap();
+        let placed = |h: &mut Harness, file: &str| -> Destination {
+            h.step(&json!({"until": {"dialog": "InsertDrawing"}})).unwrap();
+            let Some(Kind::InsertDrawing(p)) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("the SVG placement window is open") };
+            assert_eq!(p.path, file);
+            p.destination
+        };
+        let curves = |h: &Harness| h.app.session.active_sketch.and_then(|id| h.app.session.doc.sketch(id).ok()).map_or(0, |s| s.curves.len());
+
+        // An empty design: the second file waits while the first is read, and gets its own window
+        // once the first is cancelled.
+        h.app.drop_path(&path);
+        assert!(h.app.insert_read.is_some(), "the first file is being read for its placement");
+        h.app.drop_path(&other);
+        assert_eq!(h.app.held_drops.len(), 1, "the second file waits");
+        assert!(h.app.file_load.idle(), "and has not started to open");
+        assert_eq!(placed(&mut h, &path), Destination::Open { from_home: false });
+        h.step(&json!({"key": "Escape"})).unwrap();
+        assert_eq!(placed(&mut h, &other), Destination::Open { from_home: false });
+        assert!(h.app.held_drops.is_empty());
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.settle();
+        assert_eq!(h.app.session.doc.name, "wedge");
+        assert_eq!(h.app.session.world_state().unwrap().sketches[0].sketch.curves.len(), 3);
+
+        // A design with a body and no sketch: the second file waits while the first is placed, and
+        // goes into the sketch the first one's OK made.
+        h.app.run("file.new", json!({})).unwrap();
+        h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        h.settle();
+        h.app.drop_path(&path);
+        h.app.drop_path(&other);
+        assert_eq!(placed(&mut h, &path), Destination::Insert);
+        assert_eq!(h.app.held_drops.len(), 1, "the second file still waits while the first is placed");
+        assert_eq!(h.app.session.active_sketch, None);
+        h.step(&json!({"key": "Enter"})).unwrap();
+        let id = h.app.session.active_sketch;
+        assert!(id.is_some());
+        assert_eq!(placed(&mut h, &other), Destination::Insert);
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.settle();
+        assert_eq!((h.app.session.active_sketch, curves(&h)), (id, 7));
     }
 
     #[test]
