@@ -27337,3 +27337,47 @@ mod pinched_floor {
         assert!(rel(v, 3_044.572_788) < 1e-7, "{v}");
     }
 }
+
+/// Regression for #33639: chamfering an outer corner whose chamfer plane (`x + y = 5`)
+/// passes exactly through a pocket's upright edge at `(2.5, 2.5, 5..10)` leaves a
+/// non-manifold pinch along that edge and must be refused rather than returning a
+/// non-manifold body that passes validation. Clean clearances on either side (`d = 4`
+/// before the corner, `d = 6` cutting cleanly into the pocket) must still build valid
+/// manifold solids with exact closed-form volumes.
+#[test]
+fn issue_33639_chamfer_through_pocket_corner_refuses_non_manifold() {
+    all_fixes();
+    let make_body = || {
+        built(|k| {
+            let block = create_box(k, Vec3::new(0.0, 0.0, 0.0), 20.0, 20.0, 10.0)?;
+            let pocket = create_box(k, Vec3::new(2.5, 2.5, 5.0), 4.0, 4.0, 6.0)?;
+            boolean_difference(k, block, pocket)
+        })
+    };
+
+    // Exact non-manifold graze: chamfer plane x + y = 5 holds the pocket corner (2.5, 2.5).
+    let b = make_body();
+    let edge = edge_at(&b, [0.0, 0.0, 2.0]);
+    let res = blend(&b, Blend::Chamfer, &[edge], &[5.0], &[], Corners::Filled);
+    assert!(
+        res.is_err(),
+        "chamfer grazing pocket corner at (2.5, 2.5) must be refused as non-manifold, got Ok (vol={:?}, counts={:?}, check={:?})",
+        b.volume(1e-7),
+        b.counts(),
+        b.check(CheckLevel::All).map(|r| r.is_valid()),
+    );
+
+    // Positive controls on both sides of the graze:
+    // d = 4: 4000 - 80 - 0.5*16*10 = 3840.0
+    // d = 6: 4000 - 80 - 0.5*36*10 + 0.5*1*1*5 = 3742.5
+    for (d, want) in [(4.0, 3840.0), (6.0, 3742.5)] {
+        let b = make_body();
+        let edge = edge_at(&b, [0.0, 0.0, 2.0]);
+        blend(&b, Blend::Chamfer, &[edge], &[d], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("d={d}: chamfer failed: {e:?}"));
+        let chk = b.check(CheckLevel::All).unwrap();
+        assert!(chk.is_valid(), "d={d}: invalid:\n{}", chk.text);
+        let v = b.volume(1e-9).unwrap();
+        assert!(rel(v, want) < 1e-9, "d={d}: vol={v} vs want={want}");
+    }
+}
