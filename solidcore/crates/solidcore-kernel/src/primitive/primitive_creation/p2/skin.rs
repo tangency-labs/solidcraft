@@ -21,13 +21,15 @@
 //! require planar wires; an interpolated interior wire need not lie in a plane.
 //! Not upstream (tangency-labs/solidcore#3676): a capped skin's walls that lie on one line
 //! (between two sections' segments on that line) are deleted before the stitch, which glues the
-//! caps' edges there (`drop_walls_on_a_line`).
+//! caps' edges there (`drop_walls_on_a_line`); [`points_on_a_line`], its test, is public for
+//! the sheet loft's check of a strip with no area.
 
 use super::PrimitiveCreationAccess;
 use crate::curve::composite_curve::CompositeCurve;
-use crate::curve::curve::Curve;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::primitive::PrimitiveFailure;
 use crate::error::{Failure, Result, SolidError, SM_ERR_NULL_POINTER};
+use crate::geom::extent1d::Extent1d;
 use crate::math::{max2, min2, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_DEG, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::math::{NOW, NOZ};
@@ -335,14 +337,26 @@ fn skin_with_scratch(
     transferred: &mut [bool],
     ends: [SkinEnd; 2],
     matched: bool,
-    mut trace: Option<&mut SkinTrace>,
+    trace: Option<&mut SkinTrace>,
 ) -> Result<()> {
+    // Loop provenance is needed for wall construction even without a sources request.
+    let mut local_trace = SkinTrace::default();
+    let mut trace = Some(trace.unwrap_or(&mut local_trace));
     a.set_editing(scratch, true)?;
 
     let mut count = 0usize;
     let mut faces: Vec<FaceRef> = Vec::new();
     let mut profile_faces: Vec<FaceId> = Vec::new();
     let mut nurbs = Vec::new();
+
+    // The composite join retains each segment's parameter width. Give every input
+    // spline the same width as the analytic segments before joining, so a knot
+    // span chosen by the caller cannot move the corresponding section corners.
+    for curve in curves.iter_mut().flatten() {
+        if let CurveKind::BSpline(spline) = curve.kind_mut() {
+            spline.edit_parameterization(&Extent1d::from_min_max(0.0, 1.0))?;
+        }
+    }
 
     let wire_profiles = has_nonplanar_wire(a.kernel(brep)?, curves_in_each_profile, curves, tol)?;
 
@@ -478,7 +492,8 @@ fn skin_with_scratch(
                     .into_iter()
                     .map(|i| i.map_or(Segment::GapLine, |i| Segment::Curve(profile_start + i)))
                     .collect();
-                t.open_loops.push(LoopSpans { breaks, segments });
+                t.open_loops
+                    .push(LoopSpans::new(&composite, breaks, segments)?);
                 nurbs.push(joined);
             } else {
                 nurbs.push(composite.make_composite_nurb()?);
@@ -696,9 +711,27 @@ fn net_on_a_line(surface: &Surface, d: f64) -> bool {
         }
         points.push(point);
     }
+    points_on_a_line(&points, d)
+}
+
+/// Whether every one of `points` lies within `d` of the line through the first and the one
+/// farthest from it (of points within `d` of the first, that point), each distance with its
+/// rounding ([`ROUNDING`]) added: a curve or surface lies on a line exactly when its control
+/// points do (in the hull of its control points, with positive weights). No points, or a point
+/// that is not finite: no.
+#[must_use]
+pub fn points_on_a_line(points: &[Vec3], d: f64) -> bool {
     let Some(&first) = points.first() else {
         return false;
     };
+    // A coordinate that is not finite is no point on a line: the farthest point and the
+    // distances below would pass over it (a NaN compares false).
+    if !points
+        .iter()
+        .all(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite())
+    {
+        return false;
+    }
     let far = points.iter().copied().fold(first, |far, p| {
         if (p - first).length() > (far - first).length() {
             p

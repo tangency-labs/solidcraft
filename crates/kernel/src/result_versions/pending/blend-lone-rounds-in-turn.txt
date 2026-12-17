@@ -1,1 +1,0 @@
-blend: several fillet picks refused together when a lone concave edge needs the carried-face fallback now round the other picks first and each lone edge in turn, where the feature was refused (#31321)
