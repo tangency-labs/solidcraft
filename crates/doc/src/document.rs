@@ -6732,7 +6732,21 @@ impl Feature {
                     .map_or_else(|| vec![String::new(); per], <[String]>::to_vec)
             })
             .collect();
+        // A claim goes with the name it was made for.
+        let claims: Vec<String> = bodies
+            .iter()
+            .flat_map(|b| {
+                let start = old.iter().position(|o| o == b).and_then(|j| j.checked_mul(per));
+                (0..per)
+                    .map(move |i| start.and_then(|start| start.checked_add(i)))
+                    .map(|at| at.and_then(|at| self.claimed_body_names.get(at)).cloned().unwrap_or_default())
+            })
+            .collect();
         self.body_names = names;
+        self.claimed_body_names = claims;
+        while self.claimed_body_names.last().is_some_and(String::is_empty) {
+            self.claimed_body_names.pop();
+        }
     }
 }
 

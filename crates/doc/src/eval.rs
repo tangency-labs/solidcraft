@@ -13578,6 +13578,14 @@ fn claim_asked_for_name(state: &mut ModelState, doc: &Document, f: &Feature, slo
     let renamed = names.first_free(&base, 2);
     if let Some(b) = state.bodies.get_mut(held) {
         b.name.clone_from(&renamed);
+        b.names = b.names.renamed(want, &renamed);
+    }
+    // What is recorded against the body by its name goes with it: its threads and a Move's record.
+    for t in state.threads.iter_mut().chain(state.modelled_threads.values_mut().flatten()).filter(|t| t.body == *want) {
+        t.body.clone_from(&renamed);
+    }
+    for b in state.moved.values_mut().flat_map(|r| r.bodies.iter_mut()).filter(|b| *b == want) {
+        b.clone_from(&renamed);
     }
     // The name is free for the step now that the holder has another.
     names.taken.remove(want);
@@ -14911,11 +14919,12 @@ fn apply_traced_with(
             // A copy with a stored name keeps it. Once stored names number copies after the seed,
             // they keep counting on from it: a renamed copy leaves that numbering alone (#30356).
             let seed_numbers = seed.filter(|seed| stored_copy_numbers(f, seed));
+            // A step that claimed the name stored for this copy takes it whichever way the copy is named.
+            claim_asked_for_name(state, doc, f, slot, &mut copy_names);
             let name = match (seed_numbers, requested, seed) {
                 (Some(base), _, _) | (None, false, Some(base)) => pattern_copy_name(&mut copy_names, f, Some(slot), base),
                 // A pattern given its own body name, and copies counted by the name counter.
                 _ => {
-                    claim_asked_for_name(state, doc, f, slot, &mut copy_names);
                     let mut name = new_name(state, f, slot);
                     // A numbered name never takes one a later step stored for its own body.
                     while let Some(base) = disambiguated_body_name_base(&name).map(str::to_string) {
@@ -24557,7 +24566,10 @@ fn pattern_bodies(
             let name = if template.is_some() {
                 template_names.get(original_slot).cloned().ok_or_else(|| DocError::Invalid("missing pattern copy name".into()))?
             } else {
-                if let Some(slot) = slot {
+                // A copy left out (skipped) takes nothing from the body that holds the name.
+                if let Some(slot) = slot
+                    && copies.peek().is_some_and(|(index, _, _)| *index == k)
+                {
                     claim_asked_for_name(st, doc, f, slot, &mut names);
                 }
                 pattern_copy_name(&mut names, f, slot, &p.mb.name)
