@@ -19100,3 +19100,210 @@ fn a_flat_move_past_an_event_not_built_says_why() {
     let room = super::event_refused(FlatEvent::NoRoom, None, Err(Error::NoRoom), None, -2.0);
     assert_eq!(room, Error::NoRoom);
 }
+
+/// The prism of the closed polygon `pts` (y, z) along x from `x` to `x + length`.
+fn x_prism(pts: &[(f64, f64)], x: f64, length: f64) -> Body {
+    use crate::sweep::Curve as C;
+    let at = |&(y, z): &(f64, f64)| [x, y, z];
+    let curves: Vec<C> = pts
+        .iter()
+        .zip(pts.iter().cycle().skip(1))
+        .map(|(a, b)| C::Line {
+            start: at(a),
+            end: at(b),
+        })
+        .collect();
+    let corner = crate::sweep::DraftCorner::Curvature;
+    crate::sweep::extrude(&curves, [1.0, 0.0, 0.0], length, 0.0, corner, true).unwrap()
+}
+
+/// The cylinder of radius `r` about the line y = `y`, z = `z`, along x from `x` to
+/// `x + length`.
+fn x_cylinder(x: f64, y: f64, z: f64, r: f64, length: f64) -> Body {
+    let b = make_cylinder([-z, y, x], r, length).unwrap();
+    let turn = crate::affine::rotation([0.0; 3], [0.0, 1.0, 0.0], PI / 2.0).unwrap();
+    b.transform(&turn).unwrap();
+    b
+}
+
+/// `b` with its one plane face at z = `z` whose box holds (`x`, `y`) moved `d`: its volume,
+/// checked at every level, or the refusal.
+fn face_at_z_moved(b: &Body, z: f64, (x, y): (f64, f64), d: f64) -> Result<f64, Error> {
+    let o = order(b);
+    let hits: Vec<usize> = {
+        let k = Kernel::default();
+        let brep = b.lock();
+        (0..o.faces.len())
+            .filter(|&i| {
+                let e = face_bounding_box(&k, &brep, o.faces[i], true).unwrap();
+                let (lo, hi) = (e.min(), e.max());
+                (lo.z - z).abs() < 1e-6
+                    && (hi.z - z).abs() < 1e-6
+                    && (lo.x..=hi.x).contains(&x)
+                    && (lo.y..=hi.y).contains(&y)
+            })
+            .collect()
+    };
+    assert_eq!(
+        hits.len(),
+        1,
+        "faces at z = {z} through ({x}, {y}): {hits:?}"
+    );
+    offset_faces(b, &o, &hits, d)?;
+    assert!(
+        b.check(crate::CheckLevel::All).unwrap().is_valid(),
+        "moved {d}: the body fails its check"
+    );
+    Ok(volume(b))
+}
+
+/// (#33705, review) A flat moved exactly to where something of the body ends, to its
+/// tolerance, is built by the layer's Booleans like one moved past it. The flat cut at z = `h`
+/// across stepped bars along x, with a hole along them that parts it in two, one part moved in
+/// to the hole's top: a round hole (radius 3.48 at y 1.11, z -1.35, top 2.13) under round bars
+/// (3.96 and 7.49); a round hole (2.26 at y 2.03, top 2.26) under hexagonal bars with a round
+/// head (6.74); a hexagonal hole under a heptagonal bar, its top corner at 1.249928. The
+/// body's part of the layer is two pieces that touch only along the hole's top, and only the
+/// one behind the moved part is taken away (they were one piece, which stood on the part not
+/// moved too: refused). And a flat under a ball with a triangular bar out of it, moved out to
+/// the bar's lowest edge (z -7.899516): the cell inside the bar's sides and outside the ball
+/// is two pieces, the bar's and one far along the bar's line past the ball, which stands
+/// beside the flat and is not added (the cell was refused as standing on it in part only).
+/// Each volume is the body less what stands between the two planes beyond the hole (the
+/// circle segments and trapezoids of its section times the lengths), or out the body cut at
+/// the new plane at once.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_flat_moved_just_to_where_a_face_beside_it_ends_takes_only_its_own_pieces() {
+    all_fixes();
+    let op = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    let (union, cut) = (crate::BooleanOp::Union, crate::BooleanOp::Subtract);
+    let below = |h: f64| make_box([-100.0, -100.0, -200.0], [200.0, 200.0, 200.0 + h]).unwrap();
+    let joined = |parts: Vec<Body>| {
+        let mut parts = parts.into_iter();
+        let first = parts.next().unwrap();
+        parts.fold(first, |a, b| op(a, b, union))
+    };
+    // (the side of the line through `p` and `q` at the height z)
+    let side = |p: (f64, f64), q: (f64, f64), z: f64| p.0 + (q.0 - p.0) * (z - p.1) / (q.1 - p.1);
+    let wrong = std::cell::RefCell::new(Vec::new());
+    let check = |name: &str, got: Result<f64, Error>, want: f64| {
+        if !got.as_ref().is_ok_and(|v| rel(*v, want) < 1e-9) {
+            wrong
+                .borrow_mut()
+                .push(format!("{name}: {got:?}, expected {want}"));
+        }
+    };
+
+    // round bars and a round hole, the flat at 1.2 moved in 0.93
+    let bars = joined(vec![
+        x_cylinder(0.0, 0.0, 0.0, 3.96, 13.9),
+        x_cylinder(13.9, 0.0, 0.0, 7.49, 10.3),
+        x_cylinder(24.2, 0.0, 0.0, 3.96, 11.2),
+        x_cylinder(35.4, 0.0, 0.0, 7.49, 8.2),
+    ]);
+    let b = op(
+        op(bars, below(1.2), cut),
+        x_cylinder(-1.0, 1.11, -1.35, 3.48, 45.6),
+        cut,
+    );
+    let (h, top) = (1.2, 2.13);
+    let hole = 1.11 * (top - h) + 0.5 * disc_beyond(3.48, h + 1.35);
+    let beyond = |r: f64| 0.5 * (disc_beyond(r, h) - disc_beyond(r, top)) - hole;
+    let want = volume(&b) - 25.1 * beyond(3.96) - 18.5 * beyond(7.49);
+    check(
+        "round",
+        face_at_z_moved(&b, h, (19.05, 5.435674), h - top),
+        want,
+    );
+
+    // hexagonal bars with a round head, a square hole above the layer and a round one
+    let hexagon = [
+        (4.236956, 1.32733),
+        (0.968977, 4.332976),
+        (-3.267979, 3.005647),
+        (-4.236956, -1.32733),
+        (-0.968977, -4.332976),
+        (3.267979, -3.005647),
+    ];
+    let square = [
+        (0.502025, 3.498662),
+        (-0.458662, 3.542025),
+        (-0.502025, 2.581338),
+        (0.458662, 2.537975),
+    ];
+    let bars = joined(vec![
+        x_prism(&hexagon, 0.0, 11.0),
+        x_cylinder(11.0, 0.0, 0.0, 6.74, 7.9),
+        x_prism(&hexagon, 18.9, 10.4),
+        x_prism(&hexagon, 29.3, 12.2),
+    ]);
+    let b = op(bars, x_prism(&square, -1.0, 43.5), cut);
+    let b = op(
+        op(b, x_cylinder(-1.0, 2.03, 0.0, 2.26, 43.5), cut),
+        below(1.69),
+        cut,
+    );
+    let (h, top) = (1.69, 2.26);
+    let hole = 2.03 * (top - h) - 0.5 * disc_beyond(2.26, h);
+    let (p, q) = ((-3.267979, 3.005647), (-4.236956, -1.32733));
+    let hexagonal = hole - 0.5 * (top - h) * (side(p, q, h) + side(p, q, top));
+    let round = hole + 0.5 * (disc_beyond(6.74, h) - disc_beyond(6.74, top));
+    let want = volume(&b) - 33.6 * hexagonal - 7.9 * round;
+    check(
+        "hexagonal",
+        face_at_z_moved(&b, h, (14.95, -2.997592), h - top),
+        want,
+    );
+
+    // a heptagonal bar and a hexagonal hole, its top corner in the new plane
+    let heptagon = [
+        (3.206401, -6.65816),
+        (7.204717, -1.64443),
+        (5.777735, 4.60759),
+        (0.0, 7.39),
+        (-5.777735, 4.60759),
+        (-7.204717, -1.64443),
+        (-3.206401, -6.65816),
+    ];
+    let corner = (-0.274172, 1.249928);
+    let hole = [
+        corner,
+        (-1.494555, 0.863838),
+        (-1.770383, -0.38609),
+        (-0.825828, -1.249928),
+        (0.394555, -0.863838),
+        (0.670383, 0.38609),
+    ];
+    let bars = joined(vec![
+        x_prism(&heptagon, 0.0, 13.4),
+        x_prism(&heptagon, 13.4, 8.4),
+        x_prism(&heptagon, 21.8, 6.6),
+        x_prism(&heptagon, 28.4, 11.5),
+    ]);
+    let b = op(op(bars, below(1.01), cut), x_prism(&hole, -1.0, 41.9), cut);
+    let (h, top) = (1.01, corner.1);
+    let (p, q) = ((-5.777735, 4.60759), (-7.204717, -1.64443));
+    let width = |z: f64| side(corner, hole[1], z) - side(p, q, z);
+    let want = volume(&b) - 39.9 * 0.5 * (top - h) * (width(h) + width(top));
+    check(
+        "corner",
+        face_at_z_moved(&b, h, (6.7, -3.815708), h - top),
+        want,
+    );
+
+    // out: a ball with a triangular bar, the flat at -4.7 moved out to the bar's lower edge
+    let triangle = [
+        (-5.566896, 0.247618),
+        (5.123146, -7.899516),
+        (6.83375, 5.431899),
+    ];
+    let ball = || {
+        let b = make_sphere([0.0; 3], 12.22).unwrap();
+        op(b, x_prism(&triangle, 0.0, 18.7), union)
+    };
+    let want = volume(&op(ball(), below(-7.899516), cut));
+    let b = op(ball(), below(-4.7), cut);
+    check("out", face_at_z_moved(&b, -4.7, (0.0, 0.0), 3.199516), want);
+    assert!(wrong.borrow().is_empty(), "{:#?}", wrong.borrow());
+}

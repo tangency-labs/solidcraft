@@ -869,9 +869,11 @@ or askew to the plane, is a round the face runs into tangentially (a blend on it
 local operation carries), or where two surfaces only touch at a corner or at the new plane. With an
 event the move is built by Booleans with the layer between the two planes
 (`offset_flat_past_neighbours`): inward the body's own part of it is taken away, outward its cells
-on the whole surfaces beside the face are added. Without one the local operation builds it. The
-local operation is not tried after the Booleans, nor they after it: a move the chosen one cannot
-build is refused, with the Booleans' own error where they fail, else naming the distance at which
+on the whole surfaces beside the face are added, each piece of a part or a cell on its own (a
+region of it: two that touch only along an edge, a hole's top on the new plane, are two). Without
+one the local operation builds it. The local operation is not tried after the Booleans, nor they
+after it: a move the chosen one cannot build is refused, with the Booleans' own error where they
+fail, else naming the distance at which
 the surface beside it ends where that is the event (`OffsetRefusal::PastSide`). (Inside the
 Booleans, the body's own part is tried before the cells of the layer; and a whole cylinder wall
 moved as a ring, #27064, still gives way to the local operation where the ring fails once built.)

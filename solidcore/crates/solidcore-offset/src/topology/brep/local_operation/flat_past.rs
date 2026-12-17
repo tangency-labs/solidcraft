@@ -32,7 +32,7 @@ use crate::topology::brep::p5;
 use crate::topology::edge;
 use crate::topology::face::p2 as face_ops;
 use crate::topology::face::p4 as face4;
-use crate::topology::{Brep, EdgeId, FaceId};
+use crate::topology::{Brep, EdgeId, FaceId, RegionId};
 
 mod event;
 pub use event::{flat_event, FlatEvent};
@@ -254,28 +254,26 @@ fn side_solid(
     }
 }
 
-/// The faces of `b` in the pieces they make: each piece the faces joined through edges.
+/// The faces of `b` in the pieces they make: each piece the faces of one region of the solid
+/// (two that only touch along an edge, a hole's top on the new plane, are two pieces). A face
+/// with no solid on either side is a piece of its own.
 fn pieces(b: &Brep) -> Result<Vec<Vec<FaceId>>> {
-    let mut seen: Vec<FaceId> = Vec::new();
-    let mut out = Vec::new();
+    let mut regions: Vec<Option<RegionId>> = Vec::new();
+    let mut out: Vec<Vec<FaceId>> = Vec::new();
     for f in bp1::faces(b, None)? {
-        if seen.contains(&f) {
-            continue;
-        }
-        let mut piece = vec![f];
-        let mut next = 0;
-        while let Some(&at) = piece.get(next) {
-            for e in face4::edges(b, at, None, false, None)? {
-                for g in edge::faces(b, e, None)? {
-                    if !piece.contains(&g) {
-                        piece.push(g);
-                    }
-                }
+        let mut solid = None;
+        for r in face_ops::face_side_regions(b, f)?.into_iter().flatten() {
+            if b.region(r)?.is_void() == 0 {
+                solid = Some(r);
             }
-            next += 1;
         }
-        seen.extend_from_slice(&piece);
-        out.push(piece);
+        let known = solid.and_then(|r| regions.iter().position(|&x| x == Some(r)));
+        if let Some(piece) = known.and_then(|i| out.get_mut(i)) {
+            piece.push(f);
+        } else {
+            regions.push(solid);
+            out.push(vec![f]);
+        }
     }
     Ok(out)
 }
@@ -647,17 +645,38 @@ fn cells_on(k: &mut Kernel, b: &mut Brep, m: &Moved<'_>, layer: Brep, reach: f64
     for (cell, _) in &mut cells {
         let mut on: Option<FaceId> = None;
         let mut off = false;
-        for g in bp1::faces(cell, None)? {
-            if mark(cell, g) == Some(FOOT) {
-                match m.stands_on(k, b, cell, g)? {
-                    Stand::On(f) => on = on.or(Some(f)),
-                    Stand::Off | Stand::Not => off = true,
+        let mut away: Vec<FaceId> = Vec::new();
+        for piece in pieces(cell)? {
+            let (mut here, mut beside) = (None, false);
+            for &g in &piece {
+                if mark(cell, g) == Some(FOOT) {
+                    match m.stands_on(k, b, cell, g)? {
+                        Stand::On(f) => here = here.or(Some(f)),
+                        Stand::Off | Stand::Not => beside = true,
+                    }
                 }
             }
+            // a piece that stands on them in part only is not one cell of the faces beside them
+            if here.is_some() && beside {
+                return Ok(Found::Answer(None));
+            }
+            if beside {
+                away.extend_from_slice(&piece);
+            }
+            on = on.or(here);
+            off = off || beside;
         }
-        // a cell that stands on them in part only is not one cell of the faces beside them
+        // A piece of a cell that stands beside them, where another stands on them, is another
+        // place of the same surfaces (the far side of a ball that a bar on the moved face runs
+        // through): it is no part of the move, and is taken out of the cell.
         if on.is_some() && off {
-            return Ok(Found::Answer(None));
+            let editing = cell.editing_enabled();
+            cell.set_editing_enabled(true);
+            let removed = p5::remove_faces(k, cell, true, &away);
+            cell.set_editing_enabled(editing);
+            removed?;
+            cell.refresh_cached_topology();
+            off = false;
         }
         taken.push((on.is_some() || off).then_some(on));
     }
