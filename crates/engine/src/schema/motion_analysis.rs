@@ -387,6 +387,15 @@ pub struct UnbuiltCable {
     pub reason: String,
 }
 
+/// A pair of bodies declared intended (#32248): left out of a check, with why.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DeclaredPair {
+    pub a: String,
+    pub b: String,
+    /// Why the two are meant to meet, as declared.
+    pub reason: String,
+}
+
 /// What `motion.interference` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct MotionInterference {
@@ -403,6 +412,11 @@ pub struct MotionInterference {
     /// parts put their anchors: their cable was not checked there. Absent when none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unbuilt: Vec<UnbuiltCable>,
+    /// The pairs of bodies declared intended, for the session (`inspect.interference`'s
+    /// `exclude_pairs` with a reason) or saved in the design (`assembly.intended_contact.add`):
+    /// not checked, so they are never a collision. Absent when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub intended: Vec<DeclaredPair>,
     /// How many pairs of parts were checked.
     pub pairs: usize,
     /// How many samples were checked: a sample where a cable could not be built (`unbuilt`)
