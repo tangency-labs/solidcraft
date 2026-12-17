@@ -23,6 +23,7 @@
 use std::collections::BTreeMap;
 use std::f64::consts::FRAC_PI_4;
 
+use cad_geom::vec_geom::{run_along, side_on};
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_doc::drawing::hatch::Pattern;
 use solidcraft_doc::drawing::view::Cut;
@@ -552,22 +553,15 @@ pub(super) fn part_names(section: &Body) -> PartNames {
         let line = points.get(edge)?;
         let Some(flat) = section.planar_face(wall) else {
             let normal = section.face_normal_at(wall, *line.get(line.len() / 2)?).ok()??;
-            return if normal.dot(across).abs() <= SIDE_ON { part_face(wall).map(PartLine::Outline) } else { None };
+            return if side_on(normal, across, SIDE_ON) { part_face(wall).map(PartLine::Outline) } else { None };
         };
-        if flat.normal().dot(across).abs() > SIDE_ON {
+        if !side_on(flat.normal(), across, SIDE_ON) {
             return None;
         }
         let (start, end) = (*line.first()?, *line.last()?);
-        let length = (end - start).length();
-        let along = (end - start).normalized()?;
-        // How far an edge of the wall runs along the cut line, both seen along the cut face's normal.
-        let overlap = |points: &[Vec3]| {
-            let (low, high) =
-                points.iter().map(|p| (*p - start).dot(along)).fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), at| (l.min(at), h.max(at)));
-            high.min(length) - low.max(0.0)
-        };
         let walls = history.edges.iter().enumerate().filter(|(other, prov)| *other != edge && prov.faces.contains(&wall));
-        let runs = walls.filter_map(|(other, prov)| Some((overlap(points.get(other)?), piece(prov)?)));
+        // How far each edge of the wall runs along the cut line.
+        let runs = walls.filter_map(|(other, prov)| Some((run_along(start, end, points.get(other)?)?, piece(prov)?)));
         runs.filter(|(run, _)| *run > OUTLINE_MM).max_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, part)| PartLine::Edge(part))
     };
     let edges = history
