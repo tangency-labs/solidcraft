@@ -1216,8 +1216,8 @@ fn offset_face_moves_a_boss_wall_off_a_notch_corner_it_shares() {
 /// pi 51.2 / 3 (25² + 25 x 9.64 + 9.64²) + 2 x 1.2 x pi 1.2², whether the bosses stand a little
 /// over the modelling tolerance apart, at it, closer, touch, or overlap by it.
 /// #29695's own rows on a cylinder: r 20 and 60 high with two Ø4.8 x 4.8 bosses at (8, ±y), 0.00001
-/// apart or overlapping by 0.00001, the top moved up 2.4 (the bosses now 2.4 tall): pi 400 x 62.4
-/// + 2 pi 2.4² x 2.4 = 78501.01138728768 mm³.
+/// apart or overlapping by 0.00001, the top moved up 2.4 (the bosses now 2.4 tall): pi 400 x 62.4 +
+/// 2 pi 2.4² x 2.4 = 78501.01138728768 mm³.
 /// Where the bosses overlap by 0.00001 they share a lens (5.5e-8 mm³ on the cone, 1.57e-7 on the
 /// cylinder: about 1e-12 and 2e-12 of the volume), far under the 1e-9 relative bound, so these
 /// rows assert that the part builds at its volume, not the lens.

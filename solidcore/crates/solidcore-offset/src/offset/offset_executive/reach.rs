@@ -8438,7 +8438,10 @@ mod tests {
             };
             let p = Vec3::new(0.0, sqrt(3.0), z0);
             let half = radical.allowance(Dv::constant(p), tolerance).unwrap();
-            (corner_with_cylinders(p, plane, &radical, &left, tolerance), half)
+            (
+                corner_with_cylinders(p, plane, &radical, &left, tolerance),
+                half,
+            )
         };
         let (near, half) = corner(0.0);
         assert!(half < 1e-12, "near: allowance {half}");
