@@ -1,0 +1,1 @@
+exchange: a slit beside a face's other bound is left out before sphere and torus faces that are the outside of their loops are completed, so such a face is the rest of the surface, not its loop's patch turned over (#34295)
