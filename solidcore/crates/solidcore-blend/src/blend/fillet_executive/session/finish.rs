@@ -58,6 +58,10 @@ use crate::topology::brep::{p1, p3};
 use crate::topology::{Brep, BrepId, EdgeId};
 use std::collections::BTreeSet;
 
+/// (#29989) the session's lists of bands that cross past their ends, meet at free ends and
+/// run on along rails.
+type BandLists = (Vec<EdgeId>, Vec<EdgeId>, Vec<EdgeId>);
+
 mod separate_ends;
 pub(crate) use separate_ends::OP as SEPARATE_ENDS_OP;
 
@@ -120,6 +124,24 @@ fn rooted_in(mut error: SolidError, cause: SolidError) -> SolidError {
 /// says which step and why; the step's own error, where there is one, is kept as the cause.
 fn step_failed() -> SolidError {
     SolidError::blend(OP, BlendFailure::ExecutiveStepFailed)
+}
+
+/// [`step_failed`] for `stage`, the error of the step that failed: where that step, under the
+/// executive's failures that only pass it on, is the computation of a corner's edges
+/// ([`BlendFailure::CornerEdgesNotComputed`]), the session fails as that step, so its failure
+/// keeps the step's kind ([`crate::error::ErrorKind::CornerEdgesNotComputed`]).
+fn step_failed_in(stage: &SolidError) -> SolidError {
+    let mut at = Some(stage);
+    while let Some(e) = at {
+        match e.blend_failure() {
+            Some(BlendFailure::CornerEdgesNotComputed) => {
+                return SolidError::blend(OP, BlendFailure::CornerEdgesNotComputed);
+            }
+            Some(BlendFailure::ExecutiveStepFailed) => at = e.cause(),
+            _ => break,
+        }
+    }
+    step_failed()
 }
 
 /// Ordinary statuses become `None`; deferrals propagate.
@@ -1059,6 +1081,9 @@ impl FilletSession<'_> {
         k: &mut Kernel,
         error_out: Option<&mut ErrorInfo<FilletObject>>,
     ) -> (Result<()>, Result<()>) {
+        // (not upstream, #29989) the session's band lists as the filleting finds them: put
+        // back with a held rail refusal (`FilletExecutive::rail_retry`) if it is returned
+        let lists = self.band_lists();
         let status = self.do_filleting_unlogged(k, error_out);
         // The fork's SplitFilletFacesAtRadiusCorners (6eecf04): a fillet surface turns where
         // its radius has a corner; the face is split there into faces that are smooth, with
@@ -1079,11 +1104,87 @@ impl FilletSession<'_> {
             }
             (status, _) => status,
         };
+        // (not upstream, #29989) a rail refusal the creation held back while the blend was
+        // built fitted at the part's tolerance: returned as it was made, with the lists as
+        // they were, unless the result built and passes the level-2 check as the caller
+        // gets it (stitched and oriented, every blend evaluated as its definition); a stop
+        // the caller asked for is no answer on the size, and is returned as it is
+        let stopped = |r: &Result<()>| r.as_ref().is_err_and(SolidError::is_cancelled);
+        let status = match self.executive.rail_retry.take() {
+            Some(held) if !stopped(&status) && !stopped(&split) => {
+                // the held rail's refit, its check timed: `built` where it stands
+                let tried = solidcore_kernel::attempts::begin("blend.rail_refit_check");
+                let valid = if status.is_ok() && split.is_ok() {
+                    self.stitched_copy_is_valid(k)
+                } else {
+                    Ok(false)
+                };
+                match &valid {
+                    Ok(true) => tried.built(),
+                    other => tried.failed(other),
+                }
+                match valid {
+                    Ok(true) => status,
+                    Ok(false) => {
+                        let (crossing, meeting, run_ons) = lists;
+                        self.objects.bands_crossing_past_ends = crossing;
+                        self.objects.bands_meeting_at_free_ends = meeting;
+                        self.objects.run_ons_along_rails = run_ons;
+                        self.executive.refuse_held_rail(held)
+                    }
+                    Err(stop) => Err(stop),
+                }
+            }
+            _ => status,
+        };
         // (not upstream) the blend face log is read after the split, whose faces replace
         // the round's
         let logged = self.take_blend_faces(k, status.is_ok() && split.is_ok());
         let unmarked = self.remove_target_face_marks();
         (status, split.and(logged).and(unmarked))
+    }
+
+    /// (#29989) whether a copy of the target, stitched and oriented as the callers of the
+    /// fillet do next, passes the level-2 check with every blend evaluated as its definition
+    /// (the kernel's default, outside the fillet's [`NetScope`]), which the copy keeps; a copy
+    /// that cannot be made or stitched does not.
+    ///
+    /// # Errors
+    /// A stop the caller asked for ([`SolidError::is_cancelled`]).
+    fn stitched_copy_is_valid(&mut self, k: &mut Kernel) -> Result<bool> {
+        let checked = self
+            .objects
+            .target
+            .clone_standing_for_self_keeping_definitions()
+            .and_then(|mut copy| {
+                crate::topology::brep::p5::stitch_and_orient(
+                    k,
+                    &mut copy,
+                    &crate::topology::brep::p5::StitchAndOrientOptions::default(),
+                )?;
+                NetScope::within_mut(k, 0.0, |k| {
+                    crate::topology::brep::validation::check_brep(
+                        k,
+                        &mut copy,
+                        crate::topology::brep::validation::CheckLevel::Level2,
+                    )
+                })
+            });
+        match checked {
+            Ok(check) => Ok(check.lines().is_empty()),
+            Err(e) if e.is_cancelled() => Err(e),
+            Err(_) => Ok(false),
+        }
+    }
+
+    /// (#29989) the session's lists of bands that cross past their ends, meet at free ends
+    /// and run on along rails, as they are now.
+    fn band_lists(&self) -> BandLists {
+        (
+            self.objects.bands_crossing_past_ends.clone(),
+            self.objects.bands_meeting_at_free_ends.clone(),
+            self.objects.run_ons_along_rails.clone(),
+        )
     }
 
     /// WR-459 (#17169): marks each face of the target, as filleting starts, with
@@ -1282,7 +1383,7 @@ impl FilletSession<'_> {
                 if let Some(output) = error_out.as_deref_mut() {
                     output.assign(&session.executive.error);
                 }
-                return Err(keeping_cause(step_failed(), stage));
+                return Err(keeping_cause(step_failed_in(&stage), stage));
             }
             let faces = session
                 .objects
@@ -1338,6 +1439,9 @@ impl FilletSession<'_> {
             let sectioned = session.executive.open_ends.iter().any(|end| end.section);
             if open_setback || sectioned || session.executive.cliff_overflow {
                 let result = session.trim_at_creases(k);
+                // not the fork's (#27668): an overflow into the material at an end of mixed
+                // convexity that does not trim names the size that stays on its face
+                let result = session.refuse_end_overflow_not_trimmed(k, result);
                 session.objects.target.set_editing_enabled(editing);
                 if let Some(output) = error_out {
                     output.assign(&session.executive.error);
@@ -1948,6 +2052,43 @@ mod ball_fit_tests {
         assert_eq!(e.operation(), OP);
         assert_eq!(e.entity(), None);
         assert_eq!(refusable(&e), Some((OP, 1001, None)));
+    }
+
+    /// A session whose corner step could not compute a corner's edges fails as that step, with
+    /// its kind, through the executive's failures that only pass it on, and with the generic
+    /// failure's status, so the decisions that read the status are the same; any other step's
+    /// failure is the generic one.
+    #[test]
+    fn a_corner_whose_edges_are_not_computed_keeps_its_kind() {
+        use crate::error::ErrorKind;
+        let corner = || {
+            SolidError::blend(
+                "blend::fillet_executive::p3",
+                BlendFailure::CornerEdgesNotComputed,
+            )
+        };
+        let passed_on = keeping_cause(
+            SolidError::blend(
+                "blend::fillet_executive::p3",
+                BlendFailure::ExecutiveStepFailed,
+            ),
+            corner(),
+        );
+        for stage in [corner(), passed_on] {
+            let e = keeping_cause(step_failed_in(&stage), stage);
+            assert_eq!(e.kind(), ErrorKind::CornerEdgesNotComputed, "{e:?}");
+            assert_eq!(e.operation(), OP);
+            assert_eq!(refusable(&e), Some((OP, 1001, None)));
+            assert!(!e.is_defect() && !e.is_refusal(), "{e:?}");
+        }
+        let other = SolidError::blend(
+            "blend::fillet_executive::p3",
+            BlendFailure::ExecutiveStepFailed,
+        );
+        assert_eq!(
+            step_failed_in(&other).blend_failure(),
+            Some(&BlendFailure::ExecutiveStepFailed)
+        );
     }
 
     /// A fillet body whose building failed at a stage is not built, as before (the same

@@ -22,28 +22,31 @@
 // one.
 pub mod accuracy;
 #[allow(missing_docs)]
-pub mod brep;
-pub mod cell_grid;
-pub mod curve_query;
+pub mod brep {
+    //! The portable B-rep record: its types and structural validation are plain data in
+    //! `cad-values` (docs/design/kernel-layer.md §3, "The neutral crate"), re-exported here so
+    //! every `solidcore_record::brep` path stays as it was. The native file's envelope is the
+    //! record's own.
+    pub use cad_values::brep::*;
+    pub mod envelope;
+}
+/// Curve queries' answers: plain data in `cad-values`, under the record's path.
+pub use cad_values::curve_query;
 // A sheet metal part's surfaces are SolidCraft's saved-model wire format, carried over as it is:
 // each type says what it is, and its fields are the names it says.
 #[allow(missing_docs)]
-pub mod develop;
 pub mod facets;
-pub mod frame;
-pub mod hole_stacks;
 pub mod native;
 pub mod plane;
 // Profiles are SolidCraft's sketch wire format, carried over as it is: each variant says what it
 // is and its fields are the names in its formula.
 #[allow(missing_docs)]
 pub mod profile;
-pub mod projection;
-pub mod round_face;
-pub mod shaft_spline;
+/// Planar projections and outlines: plain data in `cad-values`, under the record's path.
+pub use cad_values::projection;
 pub mod step;
-pub mod threads;
-pub mod tube_cope;
+/// Screw threads of the catalogue as data: plain data in `cad-values`, under the record's path.
+pub use cad_values::threads;
 pub mod vec;
 
 pub use accuracy::CurveAccuracy;

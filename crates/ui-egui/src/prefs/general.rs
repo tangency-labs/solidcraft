@@ -3,6 +3,9 @@ use super::*;
 
 pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     ui_kit::settings_page(ui, |ui| {
+        // A long label takes the lines it needs, as on the Navigation, Pen & Touch, Sketch and
+        // 3D mouse pages: it used to end in "…" at the page's edge (#29066).
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
         let t = Tokens::get();
         let labels = t.space_24 * 6.0 + t.space_6;
         ui_kit::settings_heading_with_tag(ui, tr!(app, "prefs.general"), tr!(app, "prefs.general_note"), Some(crate::settings_profiles::tag));
@@ -45,6 +48,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 });
             });
         });
+        kernel_section(app, ui, labels);
         ui_kit::settings_section(ui, "startup", tr!(app, "ui.on_startup"), |ui| {
             ui_kit::settings_form(ui, labels, |ui| {
                 ui_kit::row(ui, tr!(app, "ui.on_startup"), |ui| {
@@ -149,6 +153,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 }
             }
             link_folders(app, ui);
+            saved_model_compression_row(app, ui, labels);
             ui.horizontal(|ui| {
                 let (single, tip) = (tr!(app, "ui.slicer_single_instance").to_string(), tr!(app, "ui.slicer_single_instance_tip").to_string());
                 let width = (ui.available_width() - t.space_16 - ui.spacing().item_spacing.x).max(0.0);
@@ -220,9 +225,12 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 .backing_on_hover_text(tr!(app, "prefs.show_discord_button_help"));
             crate::scenario::publish_target("prefs:show_discord_button", discord.rect);
         });
-        ui_kit::settings_section(ui, "updates", tr!(app, "prefs.updates"), |ui| {
-            crate::update::prefs_rows(app, ui);
-        });
+        // The Mac App Store updates the store build itself: no Updates section there.
+        if !crate::update::STORE_BUILD {
+            ui_kit::settings_section(ui, "updates", tr!(app, "prefs.updates"), |ui| {
+                crate::update::prefs_rows(app, ui);
+            });
+        }
         ui_kit::settings_section(ui, "crash_reports", tr!(app, "prefs.general.crash_reports"), |ui| {
             ui.horizontal(|ui| {
                 let count = app.crashes.saved_count();
@@ -336,4 +344,71 @@ fn link_folders(app: &mut SolveApp, ui: &mut egui::Ui) {
     if clear.clicked() {
         app.preferences.linked_file_folders.clear();
     }
+}
+
+/// "Saved model compression": how hard a save compresses the saved model (#19988). An
+/// organization's `SavedModelCompression` policy sets it; a pick in the locked row changes nothing.
+fn saved_model_compression_row(app: &mut SolveApp, ui: &mut egui::Ui, labels: f32) {
+    let t = Tokens::get();
+    let locked = app.policy.locks("saved_model_compression");
+    // The label and its help icon are wider than the page's label column: this row's is wider,
+    // so the label is not cut short.
+    ui_kit::settings_form(ui, labels + t.space_24 * 2.0, |ui| {
+        ui_kit::settings_row_help(ui, tr!(app, "prefs.saved_model_compression"), tr!(app, "prefs.saved_model_compression_tip"), |ui| {
+            crate::policy::row(ui, locked, |ui| {
+                ui_kit::settings_control_width(ui, t.space_24 * 8.0 + t.space_8, |ui| {
+                    let all = SavedModelCompression::ALL;
+                    let mut selected = all.iter().position(|c| *c == app.preferences.saved_model_compression).unwrap_or(1);
+                    let options = [
+                        tr!(app, "prefs.saved_model_compression.fastest"),
+                        tr!(app, "prefs.saved_model_compression.balanced"),
+                        tr!(app, "prefs.saved_model_compression.smallest"),
+                    ];
+                    let response = ui_kit::dropdown(ui, "pref_saved_model_compression", &mut selected, &options);
+                    crate::scenario::publish_target("prefs:saved_model_compression", response.rect);
+                    for (choice, option) in all.iter().zip(options) {
+                        if let Some(rect) = crate::scenario::rect_of(&format!("dialog:{}:{option}", tr!(app, "prefs.saved_model_compression"))) {
+                            crate::scenario::publish_target(&format!("dialog:list:{}", choice.label_id()), rect);
+                        }
+                    }
+                    if let Some(choice) = all.get(selected).filter(|_| !locked) {
+                        app.preferences.saved_model_compression = *choice;
+                    }
+                });
+            });
+        });
+    });
+}
+
+/// The kernel the designs are built on (`Prefs::kernel`): solidcore, or another kernel this build
+/// has (`solidcraft_kernel::held_kernel::offered`). Shown only in a build with more than one, so
+/// the builds we ship show no row. Choosing one switches the kernel and rebuilds the open designs ([`super::apply_kernel`]).
+fn kernel_section(app: &mut SolveApp, ui: &mut egui::Ui, labels: f32) {
+    let offered = solidcraft_engine::kernel::held_kernel::offered();
+    if offered.is_empty() {
+        return;
+    }
+    let t = Tokens::get();
+    ui_kit::settings_section(ui, "kernel", tr!(app, "prefs.kernel"), |ui| {
+        ui_kit::settings_form(ui, labels, |ui| {
+            ui_kit::row(ui, tr!(app, "prefs.kernel_build_on"), |ui| {
+                ui_kit::settings_control_width(ui, t.space_24 * 11.0 + t.space_16, |ui| {
+                    let chosen = super::kernel_shown(&app.preferences.kernel, &offered);
+                    let choice = ui_kit::dropdown_menu(ui, "pref_kernel", chosen.unwrap_or(solidcraft_engine::kernel::api::route::SOLIDCORE), |ui| {
+                        for name in std::iter::once(None).chain(offered.iter().copied().map(Some)) {
+                            let label = name.unwrap_or(solidcraft_engine::kernel::api::route::SOLIDCORE);
+                            let response = ui_kit::list_picker(ui, label, label, chosen == name);
+                            crate::scenario::publish_rect(&format!("prefs:kernel_{label}"), response.rect);
+                            if response.clicked() {
+                                app.preferences.kernel = name.unwrap_or(solidcraft_engine::kernel::api::route::SOLIDCORE).to_owned();
+                                ui.close();
+                            }
+                        }
+                    });
+                    crate::scenario::publish_rect("prefs:kernel", choice.rect);
+                });
+            });
+            ui_kit::text(ui, tr!(app, "prefs.kernel_note"), ui_kit::Text::Note("kernel"));
+        });
+    });
 }

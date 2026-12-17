@@ -7,6 +7,11 @@ use solidcraft_render::job::{
     textures::{BaseColorMode, RuntimeTextures, TextureMap, normal_direction_variance, unit_normal_texel},
 };
 use solidcraft_render::texture_input::MapRole;
+use solidcraft_viewport::surface::srgb8_to_linear;
+
+// The compact legacy lane stores source bytes plus exact f32 decode tables.
+// Its level count and sampler flags are identical to the float legacy lane.
+const COMPACT_DECODE_WORDS: usize = 2 * 256;
 use solidcraft_render::texture_sampling::{
     TextureView,
     mips::{MAX_MIP_TAIL_BYTES, MipChain},
@@ -27,6 +32,7 @@ fn pixels(
     map: Option<&TextureMap>,
     cancel: &CancelToken,
     quality: bool,
+    compact_legacy: bool,
     shared: &mut std::collections::BTreeMap<([u8; 32], u8), (u32, [u32; 2])>,
 ) -> Result<(u32, [u32; 2])> {
     let Some(map) = map else {
@@ -35,6 +41,28 @@ fn pixels(
     cancel.check()?;
     if let Some(record) = shared.get(&map.identity()) {
         return Ok(*record);
+    }
+    if compact_legacy && !quality && !map.gpu_mip_filtering() {
+        let encoded = map.decode_encoded(cancel)?;
+        let offset = bytes.len() / 4;
+        bytes.resize(bytes.len() + 8 * 4, 0);
+        let pixel_offset =
+            u32::try_from(bytes.len() / 4).map_err(|_| JobError::new(ErrorCode::LimitExceeded, "compact texture buffer offset overflow"))?;
+        let [width, height] = map.dimensions();
+        let kind = if map.role() == MapRole::BaseColor { 6 } else { 7 };
+        for (index, word) in [1, 2, 0, 0, pixel_offset, width, height, kind].into_iter().enumerate() {
+            write_word(bytes, offset + index, word)?;
+        }
+        // Copy immutable normalized source RGBA8 without generating mips or
+        // applying the quality lane's per-texel normal renormalization.
+        for chunk in encoded.rgba().chunks(64 * 1024) {
+            cancel.check()?;
+            bytes.extend_from_slice(chunk);
+        }
+        let record =
+            (u32::try_from(offset).map_err(|_| JobError::new(ErrorCode::LimitExceeded, "compact texture descriptor overflow"))?, [width, height]);
+        shared.insert(map.identity(), record);
+        return Ok(record);
     }
     let (encoded, mut rgba) = map.decode_with_source(cancel)?;
     let normal_variance = quality && map.role() == MapRole::NormalOpenGl;
@@ -116,18 +144,40 @@ fn pixels(
     shared.insert(map.identity(), record);
     Ok(record)
 }
-pub(super) fn flatten(resources: Option<&RuntimeTextures>, body_count: usize, origin: Vec3, cancel: &CancelToken) -> Result<Vec<u8>> {
+pub(crate) fn flatten(resources: Option<&RuntimeTextures>, body_count: usize, origin: Vec3, cancel: &CancelToken) -> Result<Vec<u8>> {
+    flatten_with_legacy_layout(resources, body_count, origin, cancel, false)
+}
+
+pub(crate) fn flatten_with_legacy_layout(
+    resources: Option<&RuntimeTextures>,
+    body_count: usize,
+    origin: Vec3,
+    cancel: &CancelToken,
+    compact_legacy: bool,
+) -> Result<Vec<u8>> {
     let Some(resources) = resources else {
         return Ok(vec![0; 16]);
     };
     let header = (4 + body_count + 1).next_multiple_of(4);
     let record_words = resources.bindings().len() * 24;
-    let capacity = usize::try_from(packed_bytes(resources, body_count))
+    let capacity = usize::try_from(packed_bytes_with_legacy_layout(resources, body_count, compact_legacy))
         .map_err(|_| JobError::new(ErrorCode::LimitExceeded, "GPU mip buffer capacity overflow"))?;
     let mut bytes = super::scene::reserved(capacity)?;
     bytes.resize((header + record_words) * 4, 0);
     write_word(&mut bytes, 0, (body_count + 1) as u32)?;
     write_word(&mut bytes, 1, u32::from(resources.filtering()))?;
+    if compact_legacy {
+        let table = u32::try_from(bytes.len() / 4).map_err(|_| JobError::new(ErrorCode::LimitExceeded, "compact decode table offset overflow"))?;
+        write_word(&mut bytes, 2, table)?;
+        // Use the exact same formula and f64-to-f32 boundary as
+        // TextureMap::decode_with_source, for all 256 entries of each role.
+        for i in 0..=u8::MAX {
+            bytes.extend_from_slice(&(srgb8_to_linear(i) as f32).to_le_bytes());
+        }
+        for i in 0..=u8::MAX {
+            bytes.extend_from_slice(&((f64::from(i) / 255.0) as f32).to_le_bytes());
+        }
+    }
     let mut shared = std::collections::BTreeMap::new();
     for (index, binding) in resources.bindings().iter().enumerate() {
         cancel.check()?;
@@ -144,10 +194,10 @@ pub(super) fn flatten(resources: Option<&RuntimeTextures>, body_count: usize, or
                 write_word(&mut bytes, record + offset + k, (c as f32).to_bits())?;
             }
         }
-        let (base, base_size) = pixels(&mut bytes, binding.base_color.as_ref(), cancel, resources.filtering(), &mut shared)?;
-        let (normal, normal_size) = pixels(&mut bytes, binding.normal.as_ref(), cancel, resources.filtering(), &mut shared)?;
-        let (roughness, roughness_size) = pixels(&mut bytes, binding.roughness.as_ref(), cancel, resources.filtering(), &mut shared)?;
-        let (metallic, metallic_size) = pixels(&mut bytes, binding.metallic.as_ref(), cancel, resources.filtering(), &mut shared)?;
+        let (base, base_size) = pixels(&mut bytes, binding.base_color.as_ref(), cancel, resources.filtering(), compact_legacy, &mut shared)?;
+        let (normal, normal_size) = pixels(&mut bytes, binding.normal.as_ref(), cancel, resources.filtering(), compact_legacy, &mut shared)?;
+        let (roughness, roughness_size) = pixels(&mut bytes, binding.roughness.as_ref(), cancel, resources.filtering(), compact_legacy, &mut shared)?;
+        let (metallic, metallic_size) = pixels(&mut bytes, binding.metallic.as_ref(), cancel, resources.filtering(), compact_legacy, &mut shared)?;
         let roles = if metallic != 0 {
             4
         } else if roughness != 0 {
@@ -187,10 +237,52 @@ pub(super) fn flatten(resources: Option<&RuntimeTextures>, body_count: usize, or
 
 /// Exact packed storage admission for the admitted dimensions and filtering policy.
 /// Count each content/role/policy once, including only level zero for legacy maps.
-pub(super) fn packed_bytes(resources: &RuntimeTextures, body_count: usize) -> u64 {
+pub(crate) fn packed_bytes(resources: &RuntimeTextures, body_count: usize) -> u64 {
+    packed_bytes_with_legacy_layout(resources, body_count, false)
+}
+
+pub(crate) fn packed_bytes_with_legacy_layout(resources: &RuntimeTextures, body_count: usize, compact_legacy: bool) -> u64 {
+    atlas_plan(resources, body_count, compact_legacy).packed_bytes()
+}
+
+/// Logical byte counts, not RSS or VRAM. Packing owns only one decoded image
+/// (and, for the float/quality lanes, its mip chain) at a time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AtlasPlan {
+    pub records_bytes: u64,
+    pub byte_texels: u64,
+    pub float_or_mip_texels: u64,
+    pub max_rgba8_bytes: u64,
+    pub max_prepared_map_bytes: u64,
+}
+
+impl AtlasPlan {
+    pub(crate) fn packed_bytes(self) -> u64 {
+        self.records_bytes + self.byte_texels + self.float_or_mip_texels
+    }
+
+    /// Retained source/control memory, one bounded codec and one active
+    /// prepared image, plus host Vec, mapped upload and device allocation.
+    /// The sum intentionally overcharges non-overlapping phases. Driver,
+    /// codec/allocator bookkeeping and transient metadata keep the old slack.
+    pub(crate) fn compact_working_bytes(self, resources: &RuntimeTextures) -> Result<u64> {
+        const SLACK: u64 = 10 << 20;
+        Ok(resources.captured_bytes()?
+            + TextureMap::CODEC_ALLOCATION_LIMIT
+            + self.max_prepared_map_bytes.max(self.max_rgba8_bytes)
+            + 3 * self.packed_bytes()
+            + SLACK)
+    }
+}
+
+pub(crate) fn atlas_plan(resources: &RuntimeTextures, body_count: usize, compact_legacy: bool) -> AtlasPlan {
     let bindings = resources.bindings().len() as u64;
     let quality = resources.filtering();
-    let mut bytes = 4 * ((5 + body_count as u64).next_multiple_of(4) + bindings * 24);
+    let mut plan = AtlasPlan {
+        records_bytes: 4 * ((5 + body_count as u64).next_multiple_of(4) + bindings * 24)
+            + if compact_legacy { (COMPACT_DECODE_WORDS * 4) as u64 } else { 0 },
+        ..AtlasPlan::default()
+    };
     let mut seen = std::collections::BTreeSet::new();
     for binding in resources.bindings() {
         for map in [&binding.base_color, &binding.normal, &binding.roughness, &binding.metallic].into_iter().flatten() {
@@ -199,17 +291,27 @@ pub(super) fn packed_bytes(resources: &RuntimeTextures, body_count: usize) -> u6
             }
             let [mut width, mut height] = map.dimensions().map(u64::from);
             let mut levels = 1;
-            let mut pixel_bytes = width * height * if quality { 4 } else { 16 };
+            let rgba8 = width * height * 4;
+            let compact_only = compact_legacy && !quality && !map.gpu_mip_filtering();
+            if quality || compact_only {
+                plan.byte_texels += rgba8;
+            } else {
+                plan.float_or_mip_texels += rgba8 * 4;
+            }
+            let mut prepared = rgba8 + if compact_only { 0 } else { rgba8 * 4 };
             if quality || map.gpu_mip_filtering() {
                 while width > 1 || height > 1 {
                     width = (width / 2).max(1);
                     height = (height / 2).max(1);
-                    pixel_bytes += width * height * if quality { 8 } else { 16 };
+                    plan.float_or_mip_texels += width * height * if quality { 8 } else { 16 };
+                    prepared += width * height * 16;
                     levels += 1;
                 }
             }
-            bytes += (4 + levels * 4) * 4 + pixel_bytes;
+            plan.records_bytes += (4 + levels * 4) * 4;
+            plan.max_rgba8_bytes = plan.max_rgba8_bytes.max(rgba8);
+            plan.max_prepared_map_bytes = plan.max_prepared_map_bytes.max(prepared);
         }
     }
-    bytes
+    plan
 }

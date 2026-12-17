@@ -5,14 +5,15 @@
 //! offsets were asked as.
 //!
 //! In the plane square to the edge, the supports meet at the wedge angle `alpha` (the angle
-//! of the wedge the offsets' point sits in, `0 < alpha < pi`). A point at `r_1` off support
+//! between the two setback rays, `0 < alpha < pi`). A point at signed distance `r_1` off support
 //! 1 and `r_2` off support 2 has its feet at the setbacks
 //!
 //! `d_1 = (r_2 + r_1 cos alpha) / sin alpha`, `d_2 = (r_1 + r_2 cos alpha) / sin alpha`
 //!
 //! from the edge, along supports 1 and 2, so `r_1 = (d_2 - d_1 cos alpha) / sin alpha` and
-//! `r_2 = (d_1 - d_2 cos alpha) / sin alpha`. An offset that is not positive is a chamfer
-//! whose distances fold: the chord would leave the wedge. A distance `d` along support 1 and
+//! `r_2 = (d_1 - d_2 cos alpha) / sin alpha`. Positive offsets point into the wedge.
+//! The normals at two valid feet can meet outside an acute wedge. The chord still joins
+//! the two setback rays inside the wedge. A distance `d` along support 1 and
 //! the chamfer's angle `theta` to it set `d_2 = d sin theta / sin(alpha + theta)` (the
 //! triangle of the edge and the two feet), `alpha + theta < pi`; a chord `c` has equal
 //! setbacks `d = c / (2 sin(alpha / 2))`.
@@ -22,8 +23,15 @@
 //! what the definition keeps along the edge. Edges of one size on a tangent chain are one
 //! chamfer, so one pair of offsets, and their rails meet where the edges run on into each
 //! other: its wedge is that of its edges between planes, on which the sizes then hold all
-//! along. Without one it is the narrowest at its edges' middles, whose offsets are the
-//! smallest, so a setback is nowhere much past its size; unequal sizes can fold at it, so it
+//! along. Without one it is the narrowest of its edges' wedges, whose offsets are the
+//! smallest. On a closed chain each edge's wedge is taken where it is narrowest along the
+//! edge, found by the same enclosures (`blend::chamfer_side::narrowest_wedge_station`, to
+//! within its search's gap; the middle where the faces cannot be enclosed), not at its
+//! middle, which its vertices place, and a closed face's seam places those (#25530): a
+//! setback is then nowhere much past its size. An open chain's edges are still measured at
+//! their middles, as before #25530 (its narrowest is a separate change), so a setback can
+//! run well past its size where the wedge narrows (about 4 times on the tangent bore of
+//! `fillets/14283-chamfer-tangent-bore-edges`). Unequal sizes can fold at it, so it
 //! moves up to the least wedge at which the smallest setback keeps a thousand edge tolerances
 //! at the chain's widest wedge, bounded from above by enclosures of the faces' normals along
 //! each edge (`blend::chamfer_side::widest_wedge_bound`), not by samples. The sizes drift. A rim whose wedge runs from 63.4 to
@@ -217,35 +225,63 @@ impl ChamferDefinition {
         }
     }
 
-    /// The offsets `r_1`, `r_2` of the point whose feet are the chamfer's rails.
+    /// The signed normal offsets to the intersection of the normals at the two feet.
+    /// Each offset is positive towards the other support's setback ray.
     ///
     /// # Errors
     ///
-    /// `InvalidInput` where an offset is not positive: the distances fold (the chord
-    /// would leave the wedge; a second distance at most the first's `cos(wedge)`).
+    /// `InvalidInput` for invalid sizes or a wedge outside `(0, pi)`, a computed setback
+    /// that underflows to zero, or a conversion that overflows.
     pub fn offsets(&self) -> Result<[f64; 2]> {
+        self.validate()?;
         let [d1, d2] = self.setbacks();
         let (s, c) = det::sin_cos(self.wedge);
         let r = [(d2 - d1 * c) / s, (d1 - d2 * c) / s];
-        if !(positive(r[0]) && positive(r[1])) {
+        if !(positive(d1) && positive(d2) && r[0].is_finite() && r[1].is_finite()) {
             return Err(SolidError::invalid_input(
                 OP,
-                "the chamfer's distances fold: each must be more than the other's cosine of the wedge",
+                "the chamfer needs finite offsets and positive finite setbacks",
             ));
         }
         Ok(r)
     }
 
-    /// Whether `offsets` are this chamfer's, to the rounding of computing them.
+    /// Whether the two radius lengths match this chamfer at its reference wedge.
+    /// The tracer carries the direction towards the centre separately from its radius lengths.
     #[must_use]
-    pub fn holds(&self, offsets: [f64; 2]) -> bool {
+    pub fn holds(&self, lengths: [f64; 2]) -> bool {
         let Ok(r) = self.offsets() else {
             return false;
         };
+        lengths.iter().all(|&b| b >= 0.0) && self.matches_offsets(r.map(f64::abs), lengths)
+    }
+
+    /// Retain the radius lengths the tracer actually used and sign them in the reference wedge.
+    pub(crate) fn signed_lengths(&self, lengths: [f64; 2]) -> Result<[f64; 2]> {
+        let [a, b] = self.offsets()?;
+        Ok([lengths[0].copysign(a), lengths[1].copysign(b)])
+    }
+
+    /// A stored constant-offset chord records which side of each setback ray the centre was on.
+    pub(crate) fn holds_signed(&self, offsets: [f64; 2]) -> bool {
+        let Ok(reference) = self.offsets() else {
+            return false;
+        };
+        reference
+            .iter()
+            .zip(offsets)
+            .all(|(&a, b)| a.signum() == b.signum() || (a == 0.0 && b == 0.0))
+            && self.matches_offsets(reference, offsets)
+    }
+
+    pub(super) fn matches_offsets(&self, reference: [f64; 2], measured: [f64; 2]) -> bool {
         let [d1, d2] = self.setbacks();
-        // the conversion's rounding: a few operations on the setbacks, over sin(wedge)
-        let room = 64.0 * f64::EPSILON * (d1.abs() + d2.abs()) / det::sin(self.wedge);
-        r.iter().zip(offsets).all(|(&a, b)| (a - b).abs() <= room)
+        // The conversion rounds several operations on the setbacks, then divides by sin(wedge).
+        let room = (64.0 * f64::EPSILON * d1 + 64.0 * f64::EPSILON * d2) / det::sin(self.wedge);
+        reference
+            .iter()
+            .zip(measured)
+            .all(|(&a, b)| b.is_finite() && (a - b).abs() <= room)
     }
 
     /// The chamfer scaled by `factor` (a uniform scale): its lengths scale, its angles
@@ -324,12 +360,45 @@ mod tests {
     }
 
     #[test]
-    fn distances_that_fold_are_refused() {
-        // a 60 degree wedge: the second distance must exceed half the first
-        let c = ChamferDefinition::new(ChamferSize::Distances([2.0, 0.9]), PI / 3.0).unwrap();
-        assert!(c.offsets().is_err());
-        let c = ChamferDefinition::new(ChamferSize::Distances([2.0, 1.1]), PI / 3.0).unwrap();
-        assert!(c.offsets().is_ok());
+    fn the_normals_at_valid_chamfer_feet_can_meet_outside_an_acute_wedge() {
+        let wedge = 35_f64.to_radians();
+        let (s, c) = det::sin_cos(wedge);
+        for size in [
+            ChamferSize::Distances([0.5, 0.2]),
+            ChamferSize::Distances([0.2, 0.5]),
+            ChamferSize::Distances([0.5, 0.5 * c]),
+            ChamferSize::DistanceAngle {
+                distance: 0.5,
+                angle: 15_f64.to_radians(),
+            },
+        ] {
+            let chamfer = ChamferDefinition::new(size, wedge).unwrap();
+            let [d1, d2] = chamfer.setbacks();
+            let offsets @ [r1, r2] = chamfer.offsets().unwrap();
+            // The feet are (d1 cos w, d1 sin w) and (d2, 0) in the section.
+            // Adding each face's signed inward normal must reach the same point.
+            assert!(close(d1 * c + r1 * s, d2));
+            assert!(close(d1 * s - r1 * c, r2));
+            assert!(r1 <= 0.0 || r2 <= 0.0);
+            assert!(chamfer.holds(offsets.map(f64::abs)));
+            assert!(!chamfer.holds([r1.abs(), -1.0]));
+            let [back1, back2] = ChamferDefinition::of_offsets(offsets, wedge)
+                .unwrap()
+                .setbacks();
+            assert!(close(back1, d1) && close(back2, d2));
+        }
+    }
+
+    #[test]
+    fn an_offset_changes_sign_when_the_normal_intersection_crosses_a_face() {
+        // In a 60-degree wedge with d1 = 2 the centre crosses support 1 at d2 = 1.
+        for (d2, side) in [(0.9, -1.0), (1.1, 1.0)] {
+            let chamfer =
+                ChamferDefinition::new(ChamferSize::Distances([2.0, d2]), PI / 3.0).unwrap();
+            let [r1, r2] = chamfer.offsets().unwrap();
+            assert_eq!(r1.signum(), side);
+            assert!(r2 > 0.0);
+        }
     }
 
     #[test]
@@ -350,5 +419,9 @@ mod tests {
         ] {
             assert!(ChamferDefinition::new(size, wedge).is_err(), "{size:?}");
         }
+        let mut chamfer =
+            ChamferDefinition::new(ChamferSize::Distances([1.0, 1.0]), PI / 2.0).unwrap();
+        chamfer.wedge = -chamfer.wedge;
+        assert!(chamfer.offsets().is_err());
     }
 }

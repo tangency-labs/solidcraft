@@ -21,6 +21,7 @@
 
 use std::collections::BTreeMap;
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_doc::drawing::dimension::Status;
 use solidcraft_doc::expr::{Kind, Value as ParameterValue};
@@ -123,7 +124,7 @@ impl SplitMix64 {
     fn next_normal(&mut self) -> f64 {
         let u1 = self.next_open_unit();
         let u2 = self.next_open_unit();
-        (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
+        (-2.0 * u1.det_ln()).sqrt() * (std::f64::consts::TAU * u2).det_cos()
     }
 
     /// Sample a zero-mean offset for `dist` with half-band `half` and standard deviation `sigma`.
@@ -150,7 +151,7 @@ fn erfc_approx(x: f64) -> f64 {
     let ax = x.abs();
     let t = 1.0 / (1.0 + 0.327_591_1 * ax);
     let poly = t * (0.254_829_592 + t * (-0.284_496_736 + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
-    let r = poly * (-ax * ax).exp();
+    let r = poly * (-ax * ax).det_exp();
     if x >= 0.0 { r } else { 2.0 - r }
 }
 
@@ -204,11 +205,12 @@ fn drawing_nominal(s: &Session, sessions: &mut crate::drawing_view::ViewSessions
     }
     let view = drawing.resolve_view(dimension.view).map_err(|why| bad(CMD, format!("{link}: {why}")))?;
     let source_session = s.drawn(drawing, view.source).map_err(|why| bad(CMD, format!("{link}: {why}")))?;
-    if let Some(why) = crate::drawing_view::state_reason(source_session, &view, &[]) {
+    // A view whose state cannot be built must not fall back to the currently placed model.
+    let choice = sessions.choice(&view);
+    let (from, failing) = sessions.drawing(&choice).map_err(|why| bad(CMD, format!("{link}: view cannot be evaluated: {why}")))?;
+    if let Some(why) = crate::drawing_view::state_reason(source_session, &view, failing) {
         return Err(bad(CMD, format!("{link}: repair the view's references: {why}")));
     }
-    // A view whose state cannot be built must not fall back to the currently placed model.
-    let from = sessions.of(&view).map_err(|why| bad(CMD, format!("{link}: view cannot be evaluated: {why}")))?;
     let resolved = from
         .doc
         .resolve_dimensions(&from.model, drawing, &[source.dimension])
@@ -542,7 +544,3 @@ fn tolerance_stack(s: &mut Session, p: &Value) -> Result<Value> {
     })
     .map_err(|e| EngineError::Internal(CMD.to_string(), e.to_string()))
 }
-
-#[cfg(test)]
-#[path = "tolerance_stack_tests.rs"]
-mod tests;

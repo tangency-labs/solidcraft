@@ -7,6 +7,7 @@ use crate::{
     Analysis, ConstraintKind, SolveReport, flips_from_stored, side_flips_from_stored, solve, solve_after_edit, solve_after_link_move,
     solve_after_value_edit,
 };
+use cad_geom::det::DetMath;
 
 fn source() -> LinkSource {
     LinkSource::SketchCurve { sketch: 1, curve: "rail".into() }
@@ -481,7 +482,7 @@ fn a_line_parallel_to_a_line_between_linked_points_follows_them_turned_or_swappe
     let sense = |sk: &Sketch| (sk.points[q].pos - sk.points[p].pos).dot(sk.points[l1].pos - sk.points[0].pos);
     for degrees in [30.0_f64, 100.0, 150.0, 177.0] {
         let turn = (90.0 + degrees).to_radians();
-        let at = Vec2::new(-20.0 + 40.0 * turn.cos(), 40.0 * turn.sin());
+        let at = Vec2::new(-20.0 + 40.0 * turn.det_cos(), 40.0 * turn.det_sin());
         let sk = follow(&stored, |sk| assert!(!sk.update_link(&ends[1], &[LinkGeom::Point(at)]).unwrap()));
         assert!(sense(&sk) > 0.0, "{degrees}: {:?}", sk.points[l1].pos);
     }
@@ -643,7 +644,7 @@ fn a_line_between_linked_points_turned_nearly_half_round_is_a_rotation_up_to_end
     let sense = |sk: &Sketch| (sk.points[q].pos - sk.points[p].pos).dot(sk.points[l1].pos - sk.points[0].pos);
     let turned = |degrees: f64| {
         let turn = (90.0 + degrees).to_radians();
-        Vec2::new(-20.0 + 40.0 * turn.cos(), 40.0 * turn.sin())
+        Vec2::new(-20.0 + 40.0 * turn.det_cos(), 40.0 * turn.det_sin())
     };
     // Just short of end for end: a rotation, walked there with its sense.
     let (sk, report, walked) = evaluate(&stored, |sk| assert!(!sk.update_link(&ends[1], &[LinkGeom::Point(turned(177.0))]).unwrap()));
@@ -652,7 +653,7 @@ fn a_line_between_linked_points_turned_nearly_half_round_is_a_rotation_up_to_end
     // Past it, turned or swapped askew: the source's swap, followed in place without a walk.
     let centre = Vec2::new(-20.0, 20.0);
     let askew = |skew: f64| {
-        let (s, c) = (180.0 + skew).to_radians().sin_cos();
+        let (s, c) = (180.0 + skew).to_radians().det_sin_cos();
         [Vec2::new(-20.0, 0.0), Vec2::new(-20.0, 40.0)].map(|at| {
             let d = at - centre;
             centre + Vec2::new(c * d.x - s * d.y, s * d.x + c * d.y)
@@ -685,7 +686,12 @@ fn a_circle_held_from_a_linked_circle_keeps_its_side_when_the_linked_circle_grow
             panic!("circles")
         };
         stored.add_constraint(ConstraintKind::Coincident { p: bc, q: rc }, None).unwrap();
-        stored.add_constraint(ConstraintKind::CircleCircleDistance { a: ring, b, value: 5.0, circles: crate::TwoCircles::Nested }, None).unwrap();
+        stored
+            .add_constraint(
+                ConstraintKind::CircleCircleDistance { a: ring, b, value: 5.0, circles: crate::TwoCircles::Nested, axis: crate::LinearAxis::Aligned },
+                None,
+            )
+            .unwrap();
         assert!(solve(&mut stored).ok());
         for r in [30.0, 25.0, 40.0, 20.0, 30.5, 10.5, 50.0] {
             let mut sk = stored.clone();

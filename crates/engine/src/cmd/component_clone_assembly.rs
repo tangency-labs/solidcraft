@@ -179,7 +179,7 @@ fn validate_map<K: Ord, V: Ord>(map: &BTreeMap<K, V>) -> Result<()> {
 
 /// Remap certified naming tokens, rather than replacing digit substrings (F1 must not
 /// alter F10). Body-based legacy names are remapped only through an explicit identity map.
-fn face_name(name: &str, features: &BTreeMap<u64, u64>, bodies: &BTreeMap<String, String>) -> Option<String> {
+pub(super) fn face_name(name: &str, features: &BTreeMap<u64, u64>, bodies: &BTreeMap<String, String>) -> Option<String> {
     let body = name.match_indices(':').filter_map(|(end, _)| bodies.get_key_value(name.get(..end)?)).next_back();
     // A name that reads, on no copied body's prefix (whose name may look like a feature token),
     // is remapped by its structure: every feature that made a face must map; one around a piece
@@ -298,6 +298,7 @@ fn report(messages: &mut Vec<String>, kind: &str, name: &str) {
 /// Called with a scratch document after geometry cloning. Only wholly internal records
 /// are copied; cross-boundary relationships are reported and omitted without truncation.
 /// The assembly is swapped in only after every map, allocation and aggregate check passes.
+#[cfg(test)]
 pub(super) fn clone_assembly(
     doc: &mut Document,
     source: &Document,
