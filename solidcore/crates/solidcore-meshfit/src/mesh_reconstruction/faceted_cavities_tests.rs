@@ -104,7 +104,8 @@ fn run(mesh: &TriMesh) -> Run {
         .collect();
     let k = Kernel::default();
     WINDING_COUNTS.with(|c| c.set((0, 0)));
-    let new = assign_cavities(&k, mesh, &outer, &volumes, &triangles).map_err(|e| format!("{e:?}"));
+    let new = assign_cavities(&k, mesh, &outer, &volumes, &triangles, &BTreeMap::new())
+        .map_err(|e| format!("{e:?}"));
     let new_counts = WINDING_COUNTS.with(std::cell::Cell::get);
     WINDING_COUNTS.with(|c| c.set((0, 0)));
     let old =
@@ -254,8 +255,8 @@ fn unusable_coordinates_fall_back_to_the_full_scan() {
         vec![(0..12).collect(), (12..24).collect(), (24..36).collect()];
     mesh.positions[16] = Vec3::new(nan[0], nan[1], nan[2]);
     let k = Kernel::default();
-    let new =
-        assign_cavities(&k, &mesh, &[0, 1], &volumes, &triangles).map_err(|e| format!("{e:?}"));
+    let new = assign_cavities(&k, &mesh, &[0, 1], &volumes, &triangles, &BTreeMap::new())
+        .map_err(|e| format!("{e:?}"));
     let old =
         reference_assign(&k, &mesh, &[0, 1], &volumes, &triangles).map_err(|e| format!("{e:?}"));
     assert_eq!(new, old);
@@ -437,6 +438,23 @@ fn a_bar_through_the_wall_of_a_hollow_block_is_not_a_cavity_that_crosses_its_sol
     let mut facets = build(&mut k, &mesh).unwrap();
     let volume = native::volume(&mut k, &mut facets).unwrap().unwrap();
     assert!((volume - 7080.).abs() < 1e-6, "{volume}");
+}
+
+/// The same block with the bar across a corner of the cavity. The corner lies in the bar too, and
+/// the bar is the smaller solid: a cavity whose first facet starts there was put in the bar, which
+/// does not hold it, and refused. The bar is 16 x 2 x 2, so 8000 - 1000 + 64.
+#[test]
+fn a_cavity_with_a_corner_in_a_bar_stays_in_its_block_in_every_facet_order() {
+    let mut mesh = TriMesh::default();
+    add_box(&mut mesh, [0.; 3], [20.; 3], true);
+    add_box(&mut mesh, [-10., 4., 14.], [6., 6., 16.], true);
+    add_box(&mut mesh, [5.; 3], [15.; 3], false);
+    for (start, mesh) in facet_orders(&mesh, 12).iter().enumerate() {
+        let mut k = Kernel::default();
+        let mut facets = build(&mut k, mesh).unwrap_or_else(|_| panic!("start {start}"));
+        let volume = native::volume(&mut k, &mut facets).unwrap().unwrap();
+        assert!((volume - 7064.).abs() < 1e-6, "start {start}: {volume}");
+    }
 }
 
 /// The same cavity on a wall of the notch, turned and written in single precision: as written

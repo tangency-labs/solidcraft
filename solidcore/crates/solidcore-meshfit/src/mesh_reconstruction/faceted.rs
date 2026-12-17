@@ -169,8 +169,8 @@ pub(super) fn build(
         .enumerate()
         .filter_map(|(i, &v)| (v > 0.).then_some(i))
         .collect();
-    check_crossings(k, mesh, &outer, &volumes, &triangles)?;
-    let cavities = assign_cavities(k, mesh, &outer, &volumes, &triangles)?;
+    let crossed = check_crossings(k, mesh, &outer, &volumes, &triangles)?;
+    let cavities = assign_cavities(k, mesh, &outer, &volumes, &triangles, &crossed)?;
     let mut regions = vec![Region {
         void: true,
         shells: outer.clone(),
@@ -211,14 +211,15 @@ pub(super) fn build(
 /// Refuse a cavity that crosses an outer shell and lies in no other, whatever the order of the
 /// facets. One point of a cavity finds the solid that holds it ([`assign_cavities`]), and one ray
 /// from it proves it inside in the body check ([`validate`]): either speaks for the whole cavity
-/// only when that solid's shell does not cross it.
+/// only when that solid's shell does not cross it. Returns the outer shells that cross each
+/// cavity: none of them is the solid that holds it.
 fn check_crossings(
     k: &Kernel,
     mesh: &TriMesh,
     outer: &[usize],
     volumes: &[f64],
     triangles: &[Vec<usize>],
-) -> std::result::Result<(), ReconstructionError> {
+) -> std::result::Result<BTreeMap<usize, BTreeSet<usize>>, ReconstructionError> {
     let cavities: Vec<_> = volumes
         .iter()
         .enumerate()
@@ -242,8 +243,13 @@ fn check_crossings(
         rounding,
         || k.check_cancelled("reconstruct mesh").is_err(),
     )?;
+    let mut crossed = BTreeMap::new();
     for (&cavity, met) in cavities.iter().zip(&met) {
-        if !met.values().any(|beside| beside.crosses()) {
+        let crossing: BTreeSet<_> = met
+            .iter()
+            .filter_map(|(&o, beside)| beside.crosses().then_some(o))
+            .collect();
+        if crossing.is_empty() {
             continue;
         }
         // Whether another solid holds it: the side it is on where the two meet says so, or else
@@ -268,8 +274,9 @@ fn check_crossings(
                 detail: Some(format!("{}: {message}: the two shells cross", label.name)),
             });
         }
+        crossed.insert(cavity, crossing);
     }
-    Ok(())
+    Ok(crossed)
 }
 
 /// The point that speaks for a shell: the first corner of its first triangle.
@@ -482,6 +489,7 @@ fn assign_cavities(
     outer: &[usize],
     volumes: &[f64],
     triangles: &[Vec<usize>],
+    crossed: &BTreeMap<usize, BTreeSet<usize>>,
 ) -> Result<Vec<Vec<usize>>> {
     let mut cavities = vec![Vec::new(); volumes.len()];
     let size = |o: usize| volumes.get(o).copied().unwrap_or(f64::INFINITY);
@@ -506,7 +514,9 @@ fn assign_cavities(
         let mut found = None;
         for (visited, (&o, shell_box)) in order.iter().zip(&boxes).enumerate() {
             k.check_cancelled("reconstruct mesh")?;
-            if shell_box.as_ref().is_some_and(|b| b.excludes(q)) {
+            if shell_box.as_ref().is_some_and(|b| b.excludes(q))
+                || crossed.get(&i).is_some_and(|by| by.contains(&o))
+            {
                 continue;
             }
             if outer.len() == 1
