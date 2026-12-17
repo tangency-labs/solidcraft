@@ -23,7 +23,14 @@ pub fn generator(origin: [f64; 3], axis: [f64; 3], radius: f64, way: [f64; 3]) -
 /// the wall's length (of at most 1) in from that rim. `None` when `p` is on the axis, or the wall has
 /// no length or is not finite.
 #[must_use]
-pub fn wall_point(p: [f64; 3], axis_point: [f64; 3], axis: [f64; 3], radius: f64, start: f64, end: f64) -> Option<[f64; 3]> {
+pub fn wall_point(
+    p: [f64; 3],
+    axis_point: [f64; 3],
+    axis: [f64; 3],
+    radius: f64,
+    start: f64,
+    end: f64,
+) -> Option<[f64; 3]> {
     let v = sub(p, axis_point);
     let along = dot(v, axis);
     let radial = sub(v, scaled(axis, along));
@@ -33,8 +40,15 @@ pub fn wall_point(p: [f64; 3], axis_point: [f64; 3], axis: [f64; 3], radius: f64
     }
     let margin = ((end - start) * 0.01).min(1e-3);
     let inset = (end - start).min(1.0) * 0.1;
-    let along_on = if along > start + margin && along < end - margin { along } else { along.clamp(start + inset, end - inset) };
-    Some(add(add(axis_point, scaled(axis, along_on)), scaled(radial, radius / r_len)))
+    let along_on = if along > start + margin && along < end - margin {
+        along
+    } else {
+        along.clamp(start + inset, end - inset)
+    };
+    Some(add(
+        add(axis_point, scaled(axis, along_on)),
+        scaled(radial, radius / r_len),
+    ))
 }
 
 /// How far `p` lies along the unit `axis` from `axis_point`.
@@ -47,7 +61,11 @@ pub fn station(p: [f64; 3], axis_point: [f64; 3], axis: [f64; 3]) -> f64 {
 #[must_use]
 pub fn quarter_radials(axis: [f64; 3], radius: f64) -> [[f64; 3]; 4] {
     let [x, ..] = axis;
-    let other = if x.abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+    let other = if x.abs() < 0.9 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
     let u = cross(axis, other);
     let u = scaled(u, radius / dot(u, u).sqrt());
     let v = cross(axis, u);
@@ -59,8 +77,17 @@ pub fn quarter_radials(axis: [f64; 3], radius: f64) -> [[f64; 3]; 4] {
 /// the sketch), measured along the sketch's y where `along_axis` (the text runs along the axis)
 /// and along x otherwise.
 #[must_use]
-pub fn region_half_width([cx, cy]: [f64; 2], [lox, loy]: [f64; 2], [hix, hiy]: [f64; 2], along_axis: bool) -> f64 {
-    if along_axis { (cy - loy).max(hiy - cy) } else { (cx - lox).max(hix - cx) }
+pub fn region_half_width(
+    [cx, cy]: [f64; 2],
+    [lox, loy]: [f64; 2],
+    [hix, hiy]: [f64; 2],
+    along_axis: bool,
+) -> f64 {
+    if along_axis {
+        (cy - loy).max(hiy - cy)
+    } else {
+        (cx - lox).max(hix - cx)
+    }
 }
 
 /// How deep a prism through a wall's ring (outer radius `r`, inner radius `r_in`) reaches each side
@@ -96,7 +123,12 @@ pub fn hull_round_axis(
     if points.is_empty() || !near.is_finite() {
         return None;
     }
-    let mut b = [f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY];
+    let mut b = [
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ];
     for &p in points {
         let v = sub(p, axis_point);
         let h = dot(v, axis);
@@ -129,20 +161,44 @@ mod tests {
     #[test]
     fn a_point_beside_the_wall_lands_on_it_and_a_rim_pick_moves_in() {
         // radius 2 round z from 0 to 10: a pick at radius 4, height 4, lands at radius 2, height 4
-        assert_eq!(wall_point([4.0, 0.0, 4.0], [0.0; 3], Z, 2.0, 0.0, 10.0), Some([2.0, 0.0, 4.0]));
+        assert_eq!(
+            wall_point([4.0, 0.0, 4.0], [0.0; 3], Z, 2.0, 0.0, 10.0),
+            Some([2.0, 0.0, 4.0])
+        );
         // on the bottom rim (within 1e-3) or past the top: a tenth of at most 1 in from that rim
-        assert_eq!(wall_point([0.0, 4.0, 0.0005], [0.0; 3], Z, 2.0, 0.0, 10.0), Some([0.0, 2.0, 0.1]));
-        assert_eq!(wall_point([0.0, 4.0, 12.0], [0.0; 3], Z, 2.0, 0.0, 10.0), Some([0.0, 2.0, 9.9]));
+        assert_eq!(
+            wall_point([0.0, 4.0, 0.0005], [0.0; 3], Z, 2.0, 0.0, 10.0),
+            Some([0.0, 2.0, 0.1])
+        );
+        assert_eq!(
+            wall_point([0.0, 4.0, 12.0], [0.0; 3], Z, 2.0, 0.0, 10.0),
+            Some([0.0, 2.0, 9.9])
+        );
         // a short wall of 0.5: 1% is 0.005, but at most 1e-3; the inset is 0.05
-        assert_eq!(wall_point([1.0, 0.0, 0.0], [0.0; 3], Z, 1.0, 0.0, 0.5), Some([1.0, 0.0, 0.05]));
+        assert_eq!(
+            wall_point([1.0, 0.0, 0.0], [0.0; 3], Z, 1.0, 0.0, 0.5),
+            Some([1.0, 0.0, 0.05])
+        );
     }
 
     #[test]
     fn on_the_axis_or_with_no_wall_there_is_none() {
-        assert_eq!(wall_point([0.0, 0.0, 4.0], [0.0; 3], Z, 2.0, 0.0, 10.0), None);
-        assert_eq!(wall_point([5.0, 0.0, 4.0], [0.0; 3], Z, 2.0, 3.0, 3.0), None);
-        assert_eq!(wall_point([5.0, 0.0, 4.0], [0.0; 3], Z, 2.0, f64::NAN, 3.0), None);
-        assert_eq!(wall_point([5.0, 0.0, 4.0], [0.0; 3], Z, 2.0, 0.0, f64::INFINITY), None);
+        assert_eq!(
+            wall_point([0.0, 0.0, 4.0], [0.0; 3], Z, 2.0, 0.0, 10.0),
+            None
+        );
+        assert_eq!(
+            wall_point([5.0, 0.0, 4.0], [0.0; 3], Z, 2.0, 3.0, 3.0),
+            None
+        );
+        assert_eq!(
+            wall_point([5.0, 0.0, 4.0], [0.0; 3], Z, 2.0, f64::NAN, 3.0),
+            None
+        );
+        assert_eq!(
+            wall_point([5.0, 0.0, 4.0], [0.0; 3], Z, 2.0, 0.0, f64::INFINITY),
+            None
+        );
     }
 
     #[test]
@@ -172,15 +228,24 @@ mod tests {
         // Points at 0, 45 and 90 degrees round z, heights 1 to 3: the wedge from 0 to a quarter.
         let pts = [[2.0, 0.0, 1.0], [3.0, 3.0, 3.0], [0.0, 5.0, 2.0]];
         let b = hull_round_axis(&pts, o, Z, x, y, 0.0).unwrap();
-        assert!(b[0].abs() < 1e-15 && (b[1] - quarter).abs() < 1e-15 && b[2] == 1.0 && b[3] == 3.0, "{b:?}");
+        assert!(
+            b[0].abs() < 1e-15 && (b[1] - quarter).abs() < 1e-15 && b[2] == 1.0 && b[3] == 3.0,
+            "{b:?}"
+        );
         // Taken on the turn about `near`: a whole turn on, the box is a turn on.
         let tau = std::f64::consts::TAU;
         let c = hull_round_axis(&pts, o, Z, x, y, tau).unwrap();
-        assert!((c[0] - tau).abs() < 1e-12 && (c[1] - tau - quarter).abs() < 1e-12, "{c:?}");
+        assert!(
+            (c[0] - tau).abs() < 1e-12 && (c[1] - tau - quarter).abs() < 1e-12,
+            "{c:?}"
+        );
         // Across the angle pi: one wedge about pi, not split there.
         let back = [[-1.0, 0.1, 0.0], [-1.0, -0.1, 0.0]];
         let d = hull_round_axis(&back, o, Z, x, y, std::f64::consts::PI).unwrap();
-        assert!(d[0] < std::f64::consts::PI && d[1] > std::f64::consts::PI && d[1] - d[0] < 0.3, "{d:?}");
+        assert!(
+            d[0] < std::f64::consts::PI && d[1] > std::f64::consts::PI && d[1] - d[0] < 0.3,
+            "{d:?}"
+        );
         // A wedge of a half turn or more, a point on the axis, no points or a NaN: no box.
         assert!(hull_round_axis(&[[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]], o, Z, x, y, 0.0).is_none());
         assert!(hull_round_axis(&[[1.0, 0.0, 0.0], [0.0, 0.0, 4.0]], o, Z, x, y, 0.0).is_none());
