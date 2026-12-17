@@ -1,4 +1,4 @@
-//! Valence-3 corners of constant-radius rounds between planes with one distinct third edge,
+//! Valence-3 corners of constant-radius rounds with one distinct third edge,
 //! built in two passes:
 //!
 //! 1. **Mixed-convexity corners at or past their fold radius**: two edges share one convexity
@@ -21,6 +21,9 @@
 //!    meets `A` in an arc of an ellipse tangent to both edges of the pair, and pass 2 rolls
 //!    `r` round that foot, the round a ball of `r` makes on `A` and on `odd`'s round, in
 //!    place of the torus. A leaning `odd` with `R < r` stays on `Setback`.
+//! 3. **A smaller round between cylindrical walls meeting a rounded planar rim**:
+//!    the rim goes first. Its mitre continues the wall edge to the rails' crossing.
+//!    Pass 2 rolls the smaller ball along the wall edge and that mitre together.
 //!
 //! Upstream: none. No recursion: the arc walk is an explicit breadth-first search bounded
 //! by the body's edge count.
@@ -63,12 +66,22 @@ struct SaddleCorner {
 
 /// The two-pass plan for qualifying mixed valence-3 corners.
 pub struct MixedSaddlePasses {
-    /// Original pick indices that run in pass 1 (odd-convexity edges).
+    /// Original picks that run in pass 1, each with its edge and radius.
     first: Vec<(usize, EdgeId, f64)>,
     /// Original pick indices that run in pass 2 (all remaining picked edges).
     second: Vec<(usize, EdgeId, f64)>,
-    /// Qualifying corners whose new arc edges join each pair in pass 2.
-    corners: Vec<SaddleCorner>,
+    /// Edges created by the first pass that the second pass must round.
+    corners: Vec<Join>,
+}
+
+struct Join {
+    shared_face: FaceId,
+    along: Along,
+}
+
+enum Along {
+    Arc { pair: [usize; 2], radius: f64 },
+    Mitre { wall: usize, radius: f64 },
 }
 
 /// Result of preparing pass 2 after pass 1 has modified `b`.
@@ -172,8 +185,104 @@ fn clamp_unit(x: f64) -> f64 {
     }
 }
 
-/// Plan two passes for a constant-radius round selection containing qualifying mixed-convexity
-/// valence-3 corners between planes.
+/// On a plane square to two cylindrical walls, the rim rounds are tori. At the wall
+/// their intersection leaves along the walls' common ruling. At the plane their
+/// normals agree, so a smaller ball rolling along the intersection closes up there.
+/// This builds the corner without needing a setback beyond the rail crossing, which
+/// a neighbouring mitre can cut off. The tight corner between planes uses its
+/// biquadratic patch instead: its flanks must be cylinders.
+fn curved_rim_plan(
+    k: &Kernel,
+    b: &mut Brep,
+    picked: &[EdgeId],
+    sizes: &[f64],
+) -> Result<MixedSaddlePlan> {
+    let r = sizes.iter().copied().fold(0.0, f64::max);
+    if !sizes.iter().any(|&s| s < r) || !sizes.iter().all(|&s| s.is_finite() && s > 0.0) {
+        return Ok(MixedSaddlePlan::NotApplicable);
+    }
+    let (first, second): (Vec<_>, Vec<_>) = picked
+        .iter()
+        .zip(sizes)
+        .enumerate()
+        .map(|(i, (&e, &s))| (i, e, s))
+        .partition(|&(_, _, s)| s == r);
+    let [(_, e, _), _, ..] = first.as_slice() else {
+        return Ok(MixedSaddlePlan::NotApplicable);
+    };
+    // Take the whole rim together: an unpicked wall still ends at a turn of
+    // the rim, and that turn determines where the adjacent rails stop.
+    let mut plane = None;
+    for f in edge::faces(b, *e, None)? {
+        if let Some(SurfaceKind::Plane(p)) = face2::surface(b, f)?.map(|s| s.kind()) {
+            let rim = crate::topology::face::p4::edges(b, f, None, false, None)?;
+            if rim.len() == first.len() && first.iter().all(|&(_, e, _)| rim.contains(&e)) {
+                plane = Some((f, p.is_planar().1));
+                break;
+            }
+        }
+    }
+    let Some((shared_face, normal)) = plane else {
+        return Ok(MixedSaddlePlan::NotApplicable);
+    };
+    let mut corners = Vec::new();
+    for &(wall, edge, radius) in &second {
+        k.check_cancelled(OP)?;
+        let (Some(a), Some(z)) = edge::start_end_vertices(b, edge)? else {
+            return Ok(MixedSaddlePlan::NotApplicable);
+        };
+        for v in [a, z] {
+            let pair = vertex::edges(b, v, Some(shared_face))?;
+            if pair.is_empty() {
+                continue;
+            }
+            let &[left, right] = pair.as_slice() else {
+                return Ok(MixedSaddlePlan::NotApplicable);
+            };
+            let Some(length) = edge_length(b, edge)? else {
+                return Ok(MixedSaddlePlan::NotApplicable);
+            };
+            let room = length > r + b.tolerance();
+            if left == right || vertex::edges(b, v, None)?.len() != 3 || !room {
+                return Ok(MixedSaddlePlan::NotApplicable);
+            }
+            let walls = edge::faces(b, edge, None)?;
+            if !matches!(walls.as_slice(), [f, g] if f != g) {
+                return Ok(MixedSaddlePlan::NotApplicable);
+            }
+            for f in walls {
+                let Some(SurfaceKind::Cone(c)) = face2::surface(b, f)?.map(|s| s.kind()) else {
+                    return Ok(MixedSaddlePlan::NotApplicable);
+                };
+                if !(c.is_cylinder()
+                    && c.semi_angle_deg() == 0.0
+                    && c.rev().position().z_axis().cross(normal).length()
+                        <= super::tight_spec::ORTHO_TOL * normal.length())
+                {
+                    return Ok(MixedSaddlePlan::NotApplicable);
+                }
+            }
+            let concave = is_concave_edge(k, b, edge)?;
+            if is_concave_edge(k, b, left)? != concave || is_concave_edge(k, b, right)? != concave {
+                return Ok(MixedSaddlePlan::NotApplicable);
+            }
+            corners.push(Join {
+                shared_face,
+                along: Along::Mitre { wall, radius },
+            });
+        }
+    }
+    if corners.is_empty() {
+        return Ok(MixedSaddlePlan::NotApplicable);
+    }
+    Ok(MixedSaddlePlan::Passes(MixedSaddlePasses {
+        first,
+        second,
+        corners,
+    }))
+}
+
+/// Plan two passes for a constant-radius round selection containing valence-3 corners.
 ///
 /// # Errors
 /// Cancellation, allocation or topology/geometry query errors on `b`.
@@ -394,7 +503,7 @@ pub fn mixed_saddle_plan(
     }
 
     if candidates.is_empty() {
-        return Ok(MixedSaddlePlan::NotApplicable);
+        return curved_rim_plan(k, b, picked, sizes);
     }
 
     // Filter candidate `odd` edges: every endpoint of an `odd` edge must either be a
@@ -537,7 +646,16 @@ pub fn mixed_saddle_plan(
     Ok(MixedSaddlePlan::Passes(MixedSaddlePasses {
         first,
         second,
-        corners,
+        corners: corners
+            .into_iter()
+            .map(|c| Join {
+                shared_face: c.shared_face,
+                along: Along::Arc {
+                    pair: c.pair_picks,
+                    radius: c.pair_radius,
+                },
+            })
+            .collect(),
     }))
 }
 
@@ -643,6 +761,38 @@ fn find_arc_chain(
     Ok(path)
 }
 
+/// The unique edge between two rounds of the rim, from a surviving end of
+/// the picked wall edge to the rails' crossing on the shared plane. Other
+/// mitres of the same rim stay sharp.
+fn wall_mitre(
+    b: &Brep,
+    ends: &[VertexId],
+    made: &[FaceId],
+    planes: &[FaceId],
+) -> Result<Option<EdgeId>> {
+    let mut seam = None;
+    for &v in ends {
+        for e in vertex::edges(b, v, None)? {
+            let faces = edge::faces(b, e, None)?;
+            if !matches!(faces.as_slice(), [f, g] if f != g && made.contains(f) && made.contains(g))
+            {
+                continue;
+            }
+            let (Some(a), Some(z)) = edge::start_end_vertices(b, e)? else {
+                continue;
+            };
+            let tip = if a == v { z } else { a };
+            if vertex::faces(b, tip)?.iter().any(|f| planes.contains(f)) {
+                if seam.is_some() {
+                    return Ok(None);
+                }
+                seam = Some(e);
+            }
+        }
+    }
+    Ok(seam)
+}
+
 impl MixedSaddlePasses {
     /// Pass 1 edges and their radii.
     #[must_use]
@@ -690,8 +840,8 @@ impl MixedSaddlePasses {
     }
 
     /// Strip temporary tags after pass 1 and assemble pass 2's edges, radii, provenance
-    /// mapping, and newly created corner arc edges. Returns `Ok(None)` if a corner's pass-1
-    /// arc chain could not be located on its shared face.
+    /// mapping, and newly created corner arcs or mitres. Returns `Ok(None)` if a
+    /// corner's joining edges could not be located.
     ///
     /// # Errors
     /// Cancellation, allocation, attribute removal, or topology query errors on `b`.
@@ -772,8 +922,7 @@ impl MixedSaddlePasses {
             }
         }
 
-        // For each qualifying corner, locate the new arc edge(s) on its shared face(s) joining
-        // the surviving remnants of `pair_picks[0]` and `pair_picks[1]`.
+        // Locate each join using the ends of the picks that survived pass 1.
         let vertices_of_pick = |b: &Brep, pick_idx: usize| -> Result<Vec<VertexId>> {
             let mut vs = Vec::new();
             let Some(pos) = self.second.iter().position(|&(p, _, _)| p == pick_idx) else {
@@ -796,23 +945,40 @@ impl MixedSaddlePasses {
 
         for (ci, c) in self.corners.iter().enumerate() {
             k.check_cancelled(OP)?;
-            let [p0, p1] = c.pair_picks;
-            let va = vertices_of_pick(b, p0)?;
-            let vb = vertices_of_pick(b, p1)?;
             let shared_faces = shared_faces_for
                 .get(ci)
                 .map(Vec::as_slice)
                 .unwrap_or_default();
-            let arc = find_arc_chain(k, b, &va, &vb, first_made_faces, shared_faces, &edges)?;
-            if arc.is_empty() {
+            let (join, radius, source) = match c.along {
+                Along::Arc {
+                    pair: [p0, p1],
+                    radius,
+                } => {
+                    let va = vertices_of_pick(b, p0)?;
+                    let vb = vertices_of_pick(b, p1)?;
+                    (
+                        find_arc_chain(k, b, &va, &vb, first_made_faces, shared_faces, &edges)?,
+                        radius,
+                        p0,
+                    )
+                }
+                Along::Mitre { wall, radius } => {
+                    let ends = vertices_of_pick(b, wall)?;
+                    let Some(seam) = wall_mitre(b, &ends, first_made_faces, shared_faces)? else {
+                        return Ok(None);
+                    };
+                    (vec![seam], radius, wall)
+                }
+            };
+            if join.is_empty() {
                 return Ok(None);
             }
-            for e in arc {
+            for e in join {
                 if !edges.contains(&e) {
                     edges.push(e);
-                    sizes.push(c.pair_radius);
+                    sizes.push(radius);
                     origin_pick.push(None);
-                    turn_pick.push(p0);
+                    turn_pick.push(source);
                 }
             }
         }

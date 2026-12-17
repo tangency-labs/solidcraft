@@ -123,7 +123,6 @@ use crate::nurbs::b_spline_curve::KnotType;
 use crate::nurbs::b_spline_surface::{
     BSplineSurface, BSplineSurfaceForm, CanonicalSurfaceData, SurfParamType,
 };
-use crate::surface::procedural_blend::{exact::ExactClass, BlendRef};
 use crate::surface::surface::assert_valid::grid_has_non_monotonic_points_to_rounding;
 use crate::surface::surface::{Surface, SurfaceKind};
 
@@ -1409,79 +1408,6 @@ struct RoundJets {
     q: usize,
 }
 
-/// A circular section of an exact straight round can use one rational quadratic span
-/// even when its net stores the arc in two. The centre line fixes both the section plane
-/// and the derivative by rail length, so the new rows describe the same section and jet.
-fn straight_round_jets(
-    round: &Round<'_>,
-    section: &[Hom],
-    order: usize,
-) -> core::result::Result<RoundJets, Refusal> {
-    let refused =
-        || Refusal::invalid("SmBlendSetback: a round must be one Bezier span across its rails");
-    let Some(BlendRef::Exact { round: exact, .. }) = round.surface.procedural_blend() else {
-        return Err(refused());
-    };
-    let map = exact.leader_map();
-    if exact.class() != ExactClass::Line
-        || exact.order() != 1
-        || map.along_v != (round.along == SurfParamType::V)
-    {
-        return Err(refused());
-    }
-    let leader = exact.leader().ok_or_else(refused)?;
-    let jets = leader.evaluate(
-        map.a + map.b * round.end,
-        1,
-        round.corner_above == (map.b > 0.0),
-        false,
-    )?;
-    let [centre, tangent] = jets.as_slice() else {
-        return Err(refused());
-    };
-    let axis = (*tangent * map.b).unitize()?;
-    let radius = exact.radius();
-    let tol = EFF_ZERO * (1.0 + centre.length() + radius);
-    let a = euclid(section.first().ok_or_else(refused)?) - *centre;
-    let b = euclid(section.last().ok_or_else(refused)?) - *centre;
-    let turn = a.cross(b).unitize()?;
-    // Positive weights and a section polygon inside the minor sector exclude a longer
-    // arc. The exact cylinder definition supplies the radius between the poles.
-    for h in section {
-        let radial = euclid(h) - *centre;
-        if !(h[3] > 0.0
-            && radial.dot(axis).abs() <= tol
-            && a.cross(radial).dot(turn) >= -tol * radius
-            && radial.cross(b).dot(turn) >= -tol * radius)
-        {
-            return Err(refused());
-        }
-    }
-    let one_plus_cos = 1.0 + a.dot(b) / (radius * radius);
-    if !(one_plus_cos > 0.0) {
-        return Err(refused());
-    }
-    let tip = *centre + (a + b) / one_plus_cos;
-    let mid_weight = sqrt(0.5 * one_plus_cos);
-    let weights = [1.0, mid_weight, 1.0];
-    let section = [*centre + a, tip, *centre + b]
-        .into_iter()
-        .zip(weights)
-        .map(|(p, w)| [w * p.x, w * p.y, w * p.z, w])
-        .collect();
-    let mut h = vec![section];
-    if order > 0 {
-        h.push(
-            weights
-                .into_iter()
-                .map(|w| [w * axis.x, w * axis.y, w * axis.z, 0.0])
-                .collect(),
-        );
-        h.resize(order + 1, vec![HOM_ZERO; 3]);
-    }
-    Ok(RoundJets { h, q: 2 })
-}
-
 /// `sm_SbRoundJets`: a round's homogeneous derivatives along its rails at its end section,
 /// to order `k`, by the mean arc length of its rails, and its across degree; the rows in the
 /// section's standard form across, so that they are the round's geometry's, not its
@@ -1566,6 +1492,11 @@ fn round_jets(
             &canonical.u_knots,
         )
     };
+    if across_knots.len() != 2 {
+        return Err(Refusal::invalid(
+            "SmBlendSetback: a round must be one Bezier span across its rails",
+        ));
+    }
     let ia = find_end(knots).ok_or_else(|| defect(WHY_END_KNOT))?;
     let row_of = |knot: usize| -> Result<usize> {
         if knot == 0 {
@@ -1577,11 +1508,10 @@ fn round_jets(
     let lq = s.degree(across);
     let pts = &canonical.control_points;
     let weights = &canonical.weights;
-    let along_count = s.number_control_points(along);
-    let across_count = s.number_control_points(across);
+    let along_count = pts.len() / (lq + 1);
     let at_net = |i: usize, j: usize| -> Result<Hom> {
         let idx = if along == SurfParamType::U {
-            i * across_count + j
+            i * (lq + 1) + j
         } else {
             j * along_count + i
         };
@@ -1594,12 +1524,6 @@ fn round_jets(
         Ok([pt.x * w, pt.y * w, pt.z * w, w])
     };
     let row = row_of(ia)?;
-    if across_knots.len() != 2 {
-        let section = (0..across_count)
-            .map(|j| at_net(row, j))
-            .collect::<Result<Vec<_>>>()?;
-        return straight_round_jets(round, &section, k);
-    }
     let delta = if round.corner_above {
         el(knots, ia)?
             - el(

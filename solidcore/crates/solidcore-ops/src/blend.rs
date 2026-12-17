@@ -2047,10 +2047,9 @@ fn take_first_pass_faces(b: &mut Brep) -> solidcore::Result<Vec<MadeBlendFace>> 
     Ok(found)
 }
 
-/// Mixed-convexity valence-3 corners of constant-radius rounds between planes, built in
-/// two passes ([`solidcore::blend::blend_corner::mixed_saddle`]): odd-convexity vertical
-/// edges first, then remaining edges plus the new tangent arc edges joining each pair;
-/// `None` where no qualifying mixed valence-3 corner is present.
+/// Two-pass corners of constant-radius rounds ([`solidcore::blend::blend_corner::mixed_saddle`]).
+/// The first pass leaves either arcs joining the second pass's rim edges or mitres
+/// continuing its wall edges. A rim built first keeps the caller's turns elsewhere.
 #[allow(clippy::too_many_arguments)]
 fn mixed_saddle_passes(
     k: &mut Kernel,
@@ -2069,6 +2068,12 @@ fn mixed_saddle_passes(
     };
     plan.tag_before_first(k, b)?;
     let (first_edges, first_sizes) = plan.first_pass();
+    let first_turns: Vec<_> = picked
+        .iter()
+        .zip(edge_turns)
+        .filter(|(e, _)| first_edges.contains(e))
+        .map(|(&e, &t)| (e, EdgeEndTurns::uniform(t)))
+        .collect();
     let outer_log = k.blend_face_log.take();
     if outer_log.is_some() {
         k.blend_face_log = Some(BlendFaceLog::default());
@@ -2079,8 +2084,8 @@ fn mixed_saddle_passes(
         together(
             &first_edges,
             Section::Round(&first_sizes),
-            Turn::Mitre,
-            &[],
+            options.turn,
+            &first_turns,
             &[],
             options.contract,
             trim,
