@@ -3218,23 +3218,27 @@ fn apply_feature_body_renames(
         // An unbuilt pattern's copies named after a renamed source take the new name (#22761),
         // unless a template names them itself (#23605) or another feature already names a copy.
         if !follows.is_empty() && unbuilt.contains(&f.id) && matches!(&f.kind, FeatureKind::Pattern { body_name_template: None, .. }) {
+            // The renames of one call are simultaneous (A -> B with B -> C): each copy follows its
+            // own source once, from the name it had before, so a copy of A ends as B's, not C's.
             let before = f.body_names.clone();
             for ((old, target, derived), named_elsewhere) in follows.iter().zip(&copies_named_elsewhere) {
                 if !*named_elsewhere
                     && matches!(&f.kind, FeatureKind::Pattern { bodies, body_name_template: None, .. } if bodies.iter().any(|b| b.0 == *old))
                 {
-                    let new_names: Vec<String> = f
-                        .body_names
+                    let renamed: Vec<(usize, String)> = before
                         .iter()
-                        .map(|stored| copy_number(stored, derived).map(|number| format!("{target} ({number})")).unwrap_or_else(|| stored.clone()))
+                        .enumerate()
+                        .filter_map(|(i, stored)| copy_number(stored, derived).map(|number| (i, format!("{target} ({number})"))))
                         .collect();
-                    if new_names.iter().zip(&f.body_names).all(|(new, stored)| new == stored || !taken.contains(new)) {
-                        f.body_names = new_names;
+                    if renamed.iter().all(|(i, new)| before.get(*i) == Some(new) || !taken.contains(new)) {
+                        for (i, new) in renamed {
+                            if let Some(name) = f.body_names.get_mut(i) {
+                                *name = new;
+                            }
+                        }
                     }
                 }
             }
-            // Emit one (initial, final) pair per copy so chained follow rewrites (A -> B -> C)
-            // transfer body-keyed overrides directly in `rename_body_keys_batch`.
             for (orig, final_name) in before.iter().zip(&f.body_names) {
                 if orig != final_name {
                     renamed_copies.push((orig.clone(), final_name.clone()));
@@ -8183,8 +8187,8 @@ mod tests {
 
     #[test]
     fn unbuilt_pattern_chain_and_swap_preserve_copy_overrides() {
-        // Part 1: chained follow rewrites (A -> B, B -> C) over an unbuilt pattern must emit one
-        // (initial, final) pair so body-keyed overrides on `A (2)` land under `C (2)`.
+        // Part 1: A -> B with B -> C over an unbuilt pattern of both: each copy follows its own
+        // source once, and the overrides kept under its name go with it.
         let mut s = Session::default();
         run(&mut s, "sketch.create", json!({"plane": "XY"}));
         run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}));
@@ -8199,20 +8203,23 @@ mod tests {
         let pat_id = s.doc.find_feature("Pat").unwrap().id;
         assert_eq!(s.doc.feature(pat_id).unwrap().body_names, ["A (2)"]);
 
-        // Roll back so `Pat` is unbuilt, add `"B"` as a source, and set an override on `A (2)` (#4942821809).
+        // Roll back so `Pat` is unbuilt, add `"B"` as a source with a copy of its own, and set an
+        // override on each copy.
         run(&mut s, "timeline.rollback", json!({"position": 2}));
         if let solidcraft_doc::FeatureKind::Pattern { bodies, .. } = &mut s.doc_mut().feature_mut(pat_id).unwrap().kind {
             bodies.push(solidcraft_doc::BodyName::from("B"));
         }
+        s.doc_mut().feature_mut(pat_id).unwrap().body_names.push("B (3)".into());
         s.doc_mut().materials.insert("A (2)".into(), "Aluminum".into());
+        s.doc_mut().materials.insert("B (3)".into(), "Copper".into());
         let st = s.model.state();
         let pairs = vec![("A".to_string(), "B".to_string()), ("B".to_string(), "C".to_string())];
         let renames: std::collections::BTreeMap<String, String> = pairs.iter().cloned().collect();
         super::apply_feature_body_renames(&mut s, "body.rename", ext_id, &pairs, &renames, &st).unwrap();
-        assert_eq!(s.doc.feature(pat_id).unwrap().body_names, ["C (2)"]);
-        assert_eq!(s.doc.materials.get("C (2)").map(String::as_str), Some("Aluminum"));
-        assert!(!s.doc.materials.contains_key("B (2)"));
-        assert!(!s.doc.materials.contains_key("A (2)"));
+        assert_eq!(s.doc.feature(pat_id).unwrap().body_names, ["B (2)", "C (3)"], "each copy follows its own source once");
+        assert_eq!(s.doc.materials.get("B (2)").map(String::as_str), Some("Aluminum"));
+        assert_eq!(s.doc.materials.get("C (3)").map(String::as_str), Some("Copper"));
+        assert!(!s.doc.materials.contains_key("A (2)") && !s.doc.materials.contains_key("B (3)"));
 
         // Part 2: an A <-> B relink swap keeps body-keyed overrides attached to the swapped names.
         let dir = std::env::temp_dir().join(format!("solidcraft-relink-swap-chain-{}", std::process::id()));
