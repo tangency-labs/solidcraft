@@ -331,15 +331,10 @@ fn distance_to_edge(s: &Session, sel: &Sel, at: Vec3) -> Option<f64> {
     let Sel::Edge { body, index, .. } = sel else { return None };
     let world = crate::open_meshing::session_world(s);
     let line = world.body(body)?.mesh().edges.get(*index)?.clone();
-    let near = |a: Vec3, b: Vec3| {
-        let ab = b - a;
-        let t = if ab.dot(ab) < 1e-18 { 0.0 } else { ((at - a).dot(ab) / ab.dot(ab)).clamp(0.0, 1.0) };
-        (a + ab * t).dist(at)
-    };
     match line.as_slice() {
         [] => None,
         [one] => Some(one.dist(at)),
-        many => many.windows(2).map(|w| near(w[0], w[1])).min_by(f64::total_cmp),
+        many => many.windows(2).map(|w| at.dist_to_segment(w[0], w[1])).min_by(f64::total_cmp),
     }
 }
 
