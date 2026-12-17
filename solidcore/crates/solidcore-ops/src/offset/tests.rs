@@ -18669,4 +18669,75 @@ mod full_round_follow {
             assert!(rel(got, want) < 1e-9, "{angle}: {got} vs {want}");
         }
     }
+
+    /// 6.05° and 6.1°, radians: either side of 6.072142°, where the new round's half-width at its
+    /// tangent lines, r' cos θ, equals the tip hole's r 2.
+    const JUST_INSIDE: f64 = 0.105_592_419_745_656_93;
+    const JUST_OUTSIDE: f64 = 0.106_465_084_371_654_1;
+
+    /// The rib drafted 6.05° with its round following: r' = 2.023535, half-width 2.012265, so the
+    /// hole stays inside the new round. The same sum as `RIB_FOLLOWED` at 6.05°.
+    const RIB_FOLLOWED_AT_THE_EDGE: f64 = 31_630.840_731_741_29;
+
+    /// The rib drafted 6.1° as main builds it, the round kept at r 5 and creased (r' would be
+    /// 1.995855, half-width 1.984555, narrower than the hole). The same sum as `RIB_CREASED` at
+    /// 6.1°.
+    const RIB_CREASED_AT_THE_EDGE: f64 = 31_635.359_073_425_59;
+
+    /// Either side of the tip-hole limit: at 6.05° (half-width 2.012) the round follows and the
+    /// draft builds to the closed form; at 6.1° (1.985) it is no follower and the draft builds as
+    /// main does, the round kept and creased (tangency-labs/solidcore#3754).
+    #[test]
+    fn a_round_follows_just_inside_its_tip_hole_limit_and_not_just_outside() {
+        use solidcore::offset::draft::full_round_followers;
+        all_fixes();
+        let angles = [JUST_INSIDE, JUST_OUTSIDE];
+        let probe = rib_with_a_tip_hole();
+        let o = order(&probe);
+        let walls: Vec<FaceId> = [[0.0, 5.0, 12.0], [0.0, -5.0, 12.0]]
+            .iter()
+            .map(|&p| o.faces[through(&probe, &o, p)])
+            .collect();
+        let mut found = Vec::new();
+        for angle in angles {
+            let draft = Draft::new(Vec3::ZERO, Vec3::Z, Vec3::Z, angle).unwrap();
+            with_body("LocalOperation", &probe, |k, brep| {
+                let drafted: Vec<Surface> = walls
+                    .iter()
+                    .map(|&f| draft_surface(k, brep, f, &draft).unwrap().unwrap())
+                    .collect();
+                found.push(
+                    full_round_followers(k, brep, &walls, &drafted, &draft)
+                        .unwrap()
+                        .len(),
+                );
+                Ok(false)
+            })
+            .unwrap();
+        }
+        assert_eq!(found, [1, 0]);
+        let want = [RIB_FOLLOWED_AT_THE_EDGE, RIB_CREASED_AT_THE_EDGE];
+        for (angle, want) in angles.into_iter().zip(want) {
+            let b = rib_with_a_tip_hole();
+            let o = order(&b);
+            let walls: Vec<usize> = [[0.0, 5.0, 12.0], [0.0, -5.0, 12.0]]
+                .iter()
+                .map(|&p| through(&b, &o, p))
+                .collect();
+            crate::offset::draft(
+                &b,
+                &o,
+                &walls,
+                [0.0; 3],
+                [0.0, 0.0, 1.0],
+                [0.0, 0.0, 1.0],
+                angle,
+            )
+            .unwrap();
+            let report = b.check(crate::CheckLevel::All).unwrap();
+            assert_eq!(report.failures, 0, "{angle}: {}", report.text);
+            let got = volume(&b);
+            assert!(rel(got, want) < 1e-9, "{angle}: {got} vs {want}");
+        }
+    }
 }
