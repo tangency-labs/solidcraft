@@ -3517,7 +3517,10 @@ impl OffsetFacesExecutive {
             _ => None,
         };
         let plan = match along {
-            Some((face, t)) => stretch::plan(k, b, face, t, tol)?,
+            Some((face, t)) => match stretch::plan(k, b, face, t, tol)? {
+                Some(rigid) => Some(Ok(rigid)),
+                None => stretch::pieces::try_plan(k, b, face, t, tol)?.map(Err),
+            },
             None => None,
         };
         let Some(plan) = plan else {
@@ -3532,7 +3535,11 @@ impl OffsetFacesExecutive {
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
             Err(e) => e,
         };
-        match b.with_rollback(|b| stretch::apply(k, b, &plan), |r| matches!(r, Ok(true))) {
+        let stretched = |k: &mut Kernel, b: &mut Brep| match &plan {
+            Ok(rigid) => stretch::apply(k, b, rigid),
+            Err(pieces) => stretch::pieces::apply(k, b, pieces),
+        };
+        match b.with_rollback(|b| stretched(k, b), |r| matches!(r, Ok(true))) {
             Ok(true) => {
                 self.refusal = OffsetFacesRefusal::None;
                 self.reason.clear();
@@ -3577,6 +3584,34 @@ impl OffsetFacesExecutive {
                     Err(e) if e.is_unported_or_cancelled() => return Err(e),
                     _ => {}
                 }
+            } else if let Some(pieces) = stretch::pieces::try_plan(k, b, face, t, tol)? {
+                // the stretch in pieces only where the move with the rounds taken off refuses
+                let first = b.with_rollback(
+                    |b| self.move_onto(k, b, &[face], vec![surface.clone()]),
+                    Result::is_ok,
+                );
+                let refused = match first {
+                    Ok(()) => return Ok(()),
+                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    Err(e) => e,
+                };
+                let editing = b.editing_enabled();
+                b.set_editing_enabled(true);
+                let r = b.with_rollback(
+                    |b| stretch::pieces::apply(k, b, &pieces),
+                    |r| matches!(r, Ok(true)),
+                );
+                b.set_editing_enabled(editing);
+                b.refresh_cached_topology();
+                return match r {
+                    Ok(true) => {
+                        self.refusal = OffsetFacesRefusal::None;
+                        self.reason.clear();
+                        Ok(())
+                    }
+                    Err(e) if e.is_unported_or_cancelled() => Err(e),
+                    _ => Err(refused),
+                };
             }
         }
         self.move_onto(k, b, &[face], vec![surface])
@@ -6456,6 +6491,155 @@ mod tests {
                     ((v - expected) / expected).abs() < 1e-9,
                     "{deg} deg, transform {transform}: {v} against {expected}"
                 );
+            }
+        }
+    }
+
+    /// Not in the fork: the block and the moves of
+    /// [`a_turned_top_moving_never_carries_off_a_bottom_rounded_all_round`], for a top
+    /// turned by 2, 5, 10 and 45 degrees, refused before (#33986): moving the top with its
+    /// rounds taken off fails at these turns, and the stretch in pieces moves the top, its
+    /// rim and its corner patches along the top's normal and its vertical rounds grow along
+    /// their axes. The same closed form, V0 + 2A / cos θ.
+    #[test]
+    fn a_top_turned_by_a_small_angle_or_45_degrees_moves() {
+        use crate::topology::brep::local_operation::{transformed_face_surface, FaceMotion};
+        let area = 400.0 - (4.0 - crate::math::PI) * 36.0;
+        for deg in [2.0, 5.0, 10.0, 45.0] {
+            for transform in [false, true] {
+                let (mut k, mut b) = block_rounded_top_and_bottom(20.0, 20.0, 30.0, 6.0, 4.0);
+                let faces = b.face_list().len();
+                let top = face_where(&b, |p| (p.z - 30.0).abs() < 1e-6);
+                let th = f64::to_radians(deg);
+                let turn =
+                    FaceMotion::new(Vec3::ZERO, Vec3::new(0.0, 0.0, 30.0), Vec3::X, th).unwrap();
+                let surface = transformed_face_surface(&k, &b, top, &turn)
+                    .unwrap()
+                    .unwrap();
+                OffsetFacesExecutive::new()
+                    .transform_following(&mut k, &mut b, top, &turn, surface)
+                    .unwrap();
+                let v0 = volume(&k, &mut b);
+                let top = *b
+                    .face_list()
+                    .iter()
+                    .find(|&&f| {
+                        matches!(
+                            crate::topology::face::p2::surface(&b, f).unwrap().map(Surface::kind),
+                            Some(SurfaceKind::Plane(p)) if {
+                                let n = p.evaluate_normal();
+                                (n.z.abs() - det::cos(th)).abs() < 1e-9
+                            }
+                        )
+                    })
+                    .unwrap();
+                let mut ex = OffsetFacesExecutive::new();
+                let moved = if transform {
+                    let n = Vec3::new(0.0, -det::sin(th), det::cos(th));
+                    let motion = FaceMotion::new(n * 2.0, Vec3::ZERO, Vec3::Z, 0.0).unwrap();
+                    let surface = transformed_face_surface(&k, &b, top, &motion)
+                        .unwrap()
+                        .unwrap();
+                    ex.transform_following(&mut k, &mut b, top, &motion, surface)
+                } else {
+                    ex.offset_faces(&mut k, &mut b, &[top], 2.0)
+                };
+                let lowest = b
+                    .vertices()
+                    .ids()
+                    .map(|v| vertex::point(&b, v).unwrap().z)
+                    .fold(f64::INFINITY, f64::min);
+                assert!(
+                    lowest.abs() < 1e-9,
+                    "{deg} deg: the bottom moved to {lowest}: {moved:?}"
+                );
+                assert!(moved.is_ok(), "{deg} deg, transform {transform}: {moved:?}");
+                assert!(crate::topology::brep::p2::is_manifold_solid(&b).unwrap());
+                assert_eq!(b.face_list().len(), faces, "{deg} deg");
+                let expected = v0 + 2.0 * area / det::cos(th);
+                let v = volume(&k, &mut b);
+                assert!(
+                    ((v - expected) / expected).abs() < 1e-9,
+                    "{deg} deg, transform {transform}: {v} against {expected}"
+                );
+            }
+        }
+    }
+
+    /// Not in the fork: the block of
+    /// [`a_turned_top_moving_never_carries_off_a_bottom_rounded_all_round`] (x and y from
+    /// -10 to 10), its top turned by θ about x through (0, 0, 30), so the top is the plane
+    /// z = 30 + y tan θ; then an end across the slope (y = 10 or y = -10) moved out
+    /// d = 2. The end's rounds end on corner patches, so they cannot come off. The end, its
+    /// vertical rounds and its bottom move out by d along y; its top rim and its top corner
+    /// patches move along the slope, by d along y and d tan θ along z, so that the top stays
+    /// the same plane; the vertical rounds and the end get longer or shorter. Refused before
+    /// (#33986). By sections across y, with t = tan θ and c = cos θ: the section at y, in
+    /// the straight part between the vertical rounds, is A(y) = 20 (30 + y t) - 32 (1 - pi/4)
+    /// (1 + 1/c) (the bottom corners rounded R4, the top corners cut by the rim rounds,
+    /// ellipses of half axes 4 and 4 / c). The moved end adds a slab of these sections from
+    /// y = ±4, d A(±4) ± 10 d² t; and its top moves up or down by d t over the end's section
+    /// between its vertical rounds, of area 6·8 + 2 (pi 36 / 4) = 48 + 18 pi.
+    #[test]
+    fn an_end_across_a_turned_top_moves_with_its_rounds() {
+        use crate::topology::brep::local_operation::{transformed_face_surface, FaceMotion};
+        let pi = crate::math::PI;
+        let d = 2.0;
+        for deg in [20.0, 45.0] {
+            for side in [1.0, -1.0] {
+                for transform in [false, true] {
+                    let (mut k, mut b) = block_rounded_top_and_bottom(20.0, 20.0, 30.0, 6.0, 4.0);
+                    let faces = b.face_list().len();
+                    let top = face_where(&b, |p| (p.z - 30.0).abs() < 1e-6);
+                    let th = f64::to_radians(deg);
+                    let turn = FaceMotion::new(Vec3::ZERO, Vec3::new(0.0, 0.0, 30.0), Vec3::X, th)
+                        .unwrap();
+                    let surface = transformed_face_surface(&k, &b, top, &turn)
+                        .unwrap()
+                        .unwrap();
+                    OffsetFacesExecutive::new()
+                        .transform_following(&mut k, &mut b, top, &turn, surface)
+                        .unwrap();
+                    let v0 = volume(&k, &mut b);
+                    let end = face_where(&b, |p| (p.y - 10.0 * side).abs() < 1e-6);
+                    let mut ex = OffsetFacesExecutive::new();
+                    let moved = if transform {
+                        let motion = FaceMotion::new(
+                            Vec3::new(0.0, d * side, 0.0),
+                            Vec3::ZERO,
+                            Vec3::Z,
+                            0.0,
+                        )
+                        .unwrap();
+                        let surface = transformed_face_surface(&k, &b, end, &motion)
+                            .unwrap()
+                            .unwrap();
+                        ex.transform_following(&mut k, &mut b, end, &motion, surface)
+                    } else {
+                        ex.offset_faces(&mut k, &mut b, &[end], d)
+                    };
+                    let what = format!("{deg} deg, end y = {}, transform {transform}", 10.0 * side);
+                    assert!(moved.is_ok(), "{what}: {moved:?}");
+                    let lowest = b
+                        .vertices()
+                        .ids()
+                        .map(|v| vertex::point(&b, v).unwrap().z)
+                        .fold(f64::INFINITY, f64::min);
+                    assert!(lowest.abs() < 1e-9, "{what}: the bottom moved to {lowest}");
+                    assert!(crate::topology::brep::p2::is_manifold_solid(&b).unwrap());
+                    assert_eq!(b.face_list().len(), faces, "{what}");
+                    let (t, c) = (det::tan(th), det::cos(th));
+                    let section =
+                        |y: f64| 20.0 * (30.0 + y * t) - 32.0 * (1.0 - pi / 4.0) * (1.0 + 1.0 / c);
+                    let expected = v0
+                        + d * section(4.0 * side)
+                        + side * (10.0 * d * d * t + d * t * (48.0 + 18.0 * pi));
+                    let v = volume(&k, &mut b);
+                    assert!(
+                        ((v - expected) / expected).abs() < 1e-9,
+                        "{what}: {v} against {expected}"
+                    );
+                }
             }
         }
     }

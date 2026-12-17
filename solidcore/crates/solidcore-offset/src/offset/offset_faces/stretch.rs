@@ -41,6 +41,8 @@ use crate::topology::brep::local_operation::{transformed_face_surface, FaceMotio
 use crate::topology::brep::validation::assert_valid;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
 
+pub(super) mod pieces;
+
 /// The tangency the cap's flood crosses, in degrees (as the blends that follow are found).
 const TANGENCY_TOL_DEG: f64 = super::TANGENCY_TOL_DEG;
 
@@ -402,10 +404,20 @@ pub(super) fn apply(k: &mut Kernel, b: &mut Brep, stretch: &Stretch) -> Result<b
         edge::set_interval(b, e, &Extent1d::from_min_max(0.0, 1.0))?;
     }
     let faces: Vec<FaceId> = stretch.cap.iter().chain(&stretch.ring).copied().collect();
-    for &f in &faces {
+    retrim_and_check(k, b, &faces)
+}
+
+/// The trims of the faces `faces` made again from their edges, and the body checked a
+/// valid closed solid. Returns whether it is.
+///
+/// # Errors
+///
+/// Those of the trims and the validity check.
+fn retrim_and_check(k: &mut Kernel, b: &mut Brep, faces: &[FaceId]) -> Result<bool> {
+    for &f in faces {
         crate::topology::trimming_tools::clear_uv_trim_curves(b, f)?;
     }
-    for &f in &faces {
+    for &f in faces {
         crate::topology::face::p3::create_uv_trim_curves(k, b, f, true, None)?;
         let domain = crate::topology::face::p1::calculate_uv_domain_from_uv_trim_curves(
             k, b, f, false, false, false,
@@ -436,12 +448,22 @@ pub(super) fn apply(k: &mut Kernel, b: &mut Brep, stretch: &Stretch) -> Result<b
 ///
 /// Those of the evaluations and the extension.
 fn grow_along(k: &Kernel, b: &mut Brep, f: FaceId, stretch: &Stretch) -> Result<bool> {
+    grow_toward(k, b, f, stretch.t, stretch.tol)
+}
+
+/// The face `f`'s surface extended as [`grow_along`] extends it, for a move by `t` of the
+/// face's vertices along it (`tol` the body's tolerance).
+///
+/// # Errors
+///
+/// Those of the evaluations and the extension.
+fn grow_toward(k: &Kernel, b: &mut Brep, f: FaceId, t: Vec3, tol: f64) -> Result<bool> {
     let Some(face_surface) = crate::topology::face::p2::surface(b, f)? else {
         return Ok(false);
     };
     let owner = face_surface.owner();
     let surface = face_surface.clone();
-    let Ok(along) = stretch.t.unitize() else {
+    let Ok(along) = t.unitize() else {
         return Ok(false);
     };
     let dom = b.face(f)?.uv_domain;
@@ -465,7 +487,7 @@ fn grow_along(k: &Kernel, b: &mut Brep, f: FaceId, stretch: &Stretch) -> Result<
     if sides.is_empty() {
         return Ok(true);
     }
-    let reach = stretch.t.length() * 1.01 + 10.0 * stretch.tol;
+    let reach = t.length() * 1.01 + 10.0 * tol;
     let grown = match along_its_axis(k, &surface, &dom, along, reach)? {
         Some(cylinder) => Ok(cylinder),
         None => surface
