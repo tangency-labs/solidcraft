@@ -2,200 +2,123 @@
 //! as their fit points and so exactly ([`solidcraft_geom::catmull_rom`]); curves it holds
 //! exactly as path segments (sketch curves, body edges: [`edge_path`]); and polylines (curves
 //! that reach it only as points: projected onto a face, intersection and iso curves). SMLib
-//! follows the path's segments ([`PointPath::segs`]), each free-form span exactly as a
-//! [`PathSeg::Bezier`] ([`SpaceBezier`]); [`PointPath::points`] is its polyline, for what takes
+//! follows the path's segments ([`path_segs`]), each free-form span exactly as a
+//! [`PathSeg::Bezier`] ([`SpaceBezier`]); [`point_path_points`] is its polyline, for what takes
 //! points (rails, curve networks).
 //!
 //! Reading a body edge's path as one straight line is here too ([`edge_line`]), since it is the
 //! same segments: an app that selects the edges running parallel to one asks which edge is
-//! straight and which way it runs, and whether two directions run parallel ([`directions_parallel`]).
+//! straight and which way it runs, and whether two directions run parallel
+//! ([`cad_geom::affine::directions_parallel`]).
 
+use cad_geom::affine::{PARALLEL_ANGLE, directions_parallel};
+use cad_geom::det::DetMath;
 use solidcore_record::brep;
-use solidcore_record::{MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, Plane, Region2, Vec3};
-use solidcraft_geom::bspline::{HPoint, bezier_point, segment};
+use solidcore_record::{MAX_BEZIER_DEGREE, Plane, Region2, Vec3};
+use solidcraft_geom::bspline::{HPoint, segment};
 use solidcraft_geom::catmull_rom;
 use solidcraft_geom::prelude::*;
 
 use crate::body::Body;
-use crate::{KernelError, PathSeg, Result, SweepControl};
+use crate::{KernelError, PathSeg, Result, SweepOptions};
 
-/// The point `t` of the way along polyline `line` (0 its first point, 1 its last), by length; `None`
-/// for a line of no length. A drawing leader's end on an edge (#22195).
-pub fn polyline_point_at(line: &[Vec3], t: f64) -> Option<Vec3> {
-    let total: f64 = line.windows(2).map(|w| w[0].dist(w[1])).sum();
-    if !(total > 0.0 && t.is_finite()) {
-        return None;
-    }
-    let goal = total * t.clamp(0.0, 1.0);
-    let mut acc = 0.0;
-    for w in line.windows(2) {
-        let l = w[0].dist(w[1]);
-        if l > 0.0 && acc + l >= goal {
-            return Some(w[0] + (w[1] - w[0]) * ((goal - acc) / l));
-        }
-        acc += l;
-    }
-    line.last().copied()
-}
+/// A sweep path through 3D sketch curves and its pieces: kernel-api's
+/// [`solidcraft_kernel_api::PointPath`] and [`solidcraft_kernel_api::PointPiece`] (a curve the
+/// kernel holds exactly is [`PointPiece::Spans`] of [`PathSeg`]s: a sketch curve,
+/// [`PathSeg::of_sketch`], or a body edge, [`edge_path`]).
+pub use solidcraft_kernel_api::{PointPath, PointPiece};
 
-/// How far along polyline `line` its point nearest `at` lies, as a part of its length (0 to 1);
-/// `None` when the polyline has no length. A drawing leader picked on an edge keeps this fraction
-/// so it follows the edge when the model changes (#22195).
-pub fn polyline_fraction_at(line: &[Vec3], at: Vec3) -> Option<f64> {
-    let total: f64 = line.windows(2).map(|w| w[0].dist(w[1])).sum();
-    if !(total > 0.0) {
-        return None;
-    }
-    let (mut acc, mut best) = (0.0, None::<(f64, f64)>);
-    for w in line.windows(2) {
-        let (a, d) = (w[0], w[1] - w[0]);
-        let l = a.dist(w[1]);
-        if l > 0.0 {
-            // How far along the segment the pick's foot is, by solidcore's projection.
-            let s = (solidcore_ops::affine::distance_along(a.into(), d.into(), at.into()) / (l * l)).clamp(0.0, 1.0);
-            let gap = (a + d * s).dist(at);
-            if best.is_none_or(|(g, _)| gap < g) {
-                best = Some((gap, (acc + s * l) / total));
-            }
-        }
-        acc += l;
-    }
-    best.map(|(_, f)| f.clamp(0.0, 1.0))
-}
-
-/// One curve of a [`PointPath`], in the path's direction of travel.
-#[derive(Clone, Debug, PartialEq)]
-pub enum PathPiece {
-    /// Points joined by straight lines.
-    Polyline(Vec<Vec3>),
-    /// A drawn 3D spline: the centripetal Catmull–Rom spline through `fit`, from its last fit
-    /// point back to its first when `reversed`.
-    Spline { fit: Vec<Vec3>, reversed: bool },
-    /// A curve the kernel holds exactly as path segments end to end: a sketch curve
-    /// ([`PathSeg::of_sketch`]) or a body edge ([`edge_path`]).
-    Segs(Vec<PathSeg>),
-}
-
-impl PathPiece {
-    /// The piece's points in its direction of travel: the polyline, or the spline's samples
-    /// ([`catmull_rom::samples`]).
-    pub fn points(&self) -> Vec<Vec3> {
-        match self {
-            PathPiece::Polyline(pts) => pts.clone(),
-            PathPiece::Spline { fit, reversed } => {
-                let mut pts = catmull_rom::samples(fit);
-                if *reversed {
-                    pts.reverse();
-                }
-                pts
-            }
-            PathPiece::Segs(segs) => {
-                let mut pts: Vec<Vec3> = segs.first().map(PathSeg::start).into_iter().collect();
-                for s in segs {
-                    pts.extend(s.points_after_start(1e-2));
-                }
-                pts
-            }
-        }
-    }
-
-    /// The piece the other way round.
-    pub fn reversed(self) -> PathPiece {
-        match self {
-            PathPiece::Polyline(mut pts) => {
+/// The piece's points in its direction of travel: the polyline, or the spline's samples
+/// ([`catmull_rom::samples`]).
+pub fn piece_points(piece: &PointPiece) -> Vec<Vec3> {
+    match piece {
+        PointPiece::Polyline(pts) => pts.clone(),
+        PointPiece::Spline { fit, reversed } => {
+            let mut pts = catmull_rom::samples(fit);
+            if *reversed {
                 pts.reverse();
-                PathPiece::Polyline(pts)
             }
-            PathPiece::Spline { fit, reversed } => PathPiece::Spline { fit, reversed: !reversed },
-            PathPiece::Segs(segs) => PathPiece::Segs(segs.iter().rev().map(PathSeg::reversed).collect()),
+            pts
+        }
+        PointPiece::Spans(segs) => {
+            let mut pts: Vec<Vec3> = segs.first().map(PathSeg::start).into_iter().collect();
+            for s in segs {
+                pts.extend(s.points_after_start(1e-2));
+            }
+            pts
         }
     }
+}
 
-    /// The piece's exact segments in the direction of travel: a spline of three or more fit
-    /// points as its spans ([`PathSeg::Bezier`]), a curve held exactly as its segments; `None`
-    /// for a polyline (and a spline of one or two points, a point or a line).
-    pub fn spans(&self) -> Result<Option<Vec<PathSeg>>> {
-        let (fit, reversed) = match self {
-            PathPiece::Spline { fit, reversed } => (fit, reversed),
-            PathPiece::Segs(segs) => return Ok(Some(segs.clone())),
-            PathPiece::Polyline(_) => return Ok(None),
-        };
-        let spans = catmull_rom::beziers(fit).ok_or_else(|| KernelError::Invalid("the 3D sketch spline is not finite".into()))?;
-        if spans.is_empty() {
-            return Ok(None);
-        }
-        let seg = |p: [Vec3; 4]| {
-            SpaceBezier::cubic(p).map(PathSeg::Bezier).ok_or_else(|| KernelError::Invalid("the 3D sketch spline is not finite".into()))
-        };
-        Ok(Some(if *reversed {
-            spans.into_iter().rev().map(|[a, b, c, d]| seg([d, c, b, a])).collect::<Result<_>>()?
+/// The piece's exact segments in the direction of travel: a spline of three or more fit points
+/// as its spans ([`PathSeg::Bezier`]), a curve held exactly as its segments; `None` for a
+/// polyline (and a spline of one or two points, a point or a line).
+pub fn piece_spans(piece: &PointPiece) -> Result<Option<Vec<PathSeg>>> {
+    let (fit, reversed) = match piece {
+        PointPiece::Spline { fit, reversed } => (fit, reversed),
+        PointPiece::Spans(segs) => return Ok(Some(segs.clone())),
+        PointPiece::Polyline(_) => return Ok(None),
+    };
+    let spans = catmull_rom::beziers(fit).ok_or_else(|| KernelError::Invalid("the 3D sketch spline is not finite".into()))?;
+    if spans.is_empty() {
+        return Ok(None);
+    }
+    let seg =
+        |p: [Vec3; 4]| SpaceBezier::cubic(p).map(PathSeg::Bezier).ok_or_else(|| KernelError::Invalid("the 3D sketch spline is not finite".into()));
+    Ok(Some(if *reversed {
+        spans.into_iter().rev().map(|[a, b, c, d]| seg([d, c, b, a])).collect::<Result<_>>()?
+    } else {
+        spans.into_iter().map(seg).collect::<Result<_>>()?
+    }))
+}
+
+/// The path as one polyline: the first piece's points, then each next piece's after its first
+/// (where the one before ended).
+pub fn point_path_points(path: &PointPath) -> Vec<Vec3> {
+    let mut chain: Vec<Vec3> = Vec::new();
+    for p in &path.pieces {
+        let pts = piece_points(p);
+        if chain.is_empty() {
+            chain = pts;
         } else {
-            spans.into_iter().map(seg).collect::<Result<_>>()?
-        }))
+            chain.extend(pts.into_iter().skip(1));
+        }
     }
+    chain
 }
 
-/// A sweep path through 3D sketch curves: its pieces end to end, each starting where the one
-/// before it ended.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct PointPath {
-    pub pieces: Vec<PathPiece>,
+/// The path as segments: each spline span exactly ([`PathSeg::Bezier`]), each polyline as the
+/// lines between its points, starting where the piece before it ended (as
+/// [`point_path_points`] chains them).
+pub(crate) fn path_segs(path: &PointPath) -> Result<Vec<PathSeg>> {
+    Ok(path_segs_by_piece(path)?.into_iter().map(|(s, _)| s).collect())
 }
 
-impl PointPath {
-    /// A path of one polyline.
-    pub fn polyline(pts: Vec<Vec3>) -> PointPath {
-        PointPath { pieces: vec![PathPiece::Polyline(pts)] }
-    }
-
-    /// The path as one polyline: the first piece's points, then each next piece's after its
-    /// first (where the one before ended).
-    pub fn points(&self) -> Vec<Vec3> {
-        let mut chain: Vec<Vec3> = Vec::new();
-        for p in &self.pieces {
-            let pts = p.points();
-            if chain.is_empty() {
-                chain = pts;
-            } else {
-                chain.extend(pts.into_iter().skip(1));
-            }
+/// [`path_segs`], each with the index of the piece (the drawn 3D sketch curve) it comes from.
+pub(crate) fn path_segs_by_piece(path: &PointPath) -> Result<Vec<(PathSeg, usize)>> {
+    let mut out: Vec<(PathSeg, usize)> = Vec::new();
+    for (k, piece) in path.pieces.iter().enumerate() {
+        if let Some(spans) = piece_spans(piece)? {
+            out.extend(spans.into_iter().map(|s| (s, k)));
+            continue;
         }
-        chain
-    }
-
-    /// The path as segments: each spline span exactly ([`PathSeg::Bezier`]), each polyline as the
-    /// lines between its points, starting where the piece before it ended (as [`Self::points`]
-    /// chains them).
-    pub(crate) fn segs(&self) -> Result<Vec<PathSeg>> {
-        Ok(self.segs_by_piece()?.into_iter().map(|(s, _)| s).collect())
-    }
-
-    /// [`Self::segs`], each with the index of the piece (the drawn 3D sketch curve) it comes from.
-    pub(crate) fn segs_by_piece(&self) -> Result<Vec<(PathSeg, usize)>> {
-        let mut out: Vec<(PathSeg, usize)> = Vec::new();
-        for (k, piece) in self.pieces.iter().enumerate() {
-            if let Some(spans) = piece.spans()? {
-                out.extend(spans.into_iter().map(|s| (s, k)));
-                continue;
-            }
-            let mut pts = piece.points();
-            // A point that is not finite is refused, as the points sweep refuses it: the length
-            // test below would drop the lines beside it and leave a shorter path.
-            if !pts.iter().all(|p| p.is_finite()) {
-                return Err(KernelError::Invalid("the sweep path has a bad point".into()));
-            }
-            if let (Some(end), Some(first)) = (out.last().map(|(s, _)| s.end()), pts.first_mut()) {
-                *first = end;
-            }
-            out.extend(pts.windows(2).filter(|w| w[0].dist(w[1]) > 1e-9).map(|w| (PathSeg::Line { a: w[0], b: w[1] }, k)));
+        let mut pts = piece_points(piece);
+        // A point that is not finite is refused, as the points sweep refuses it: the length
+        // test below would drop the lines beside it and leave a shorter path.
+        if !pts.iter().all(|p| p.is_finite()) {
+            return Err(KernelError::Invalid("the sweep path has a bad point".into()));
         }
-        Ok(out)
+        if let (Some(end), Some(first)) = (out.last().map(|(s, _)| s.end()), pts.first_mut()) {
+            *first = end;
+        }
+        out.extend(pts.windows(2).filter(|w| w[0].dist(w[1]) > 1e-9).map(|w| (PathSeg::Line { a: w[0], b: w[1] }, k)));
     }
+    Ok(out)
 }
 
 /// Sweep a planar region along a path through 3D sketch curves: its splines exactly, its
 /// polylines as lines (through SMLib).
-pub fn sweep_point_path_with(plane: &Plane, region: &Region2, path: &PointPath, ctl: &SweepControl) -> Result<Body> {
+pub fn sweep_point_path_with(plane: &Plane, region: &Region2, path: &PointPath, ctl: &SweepOptions) -> Result<Body> {
     ctl.check()?;
     crate::sweep_path::smlib_sweep_points(plane, region, path, ctl)
 }
@@ -261,9 +184,9 @@ pub fn project_onto_face(
 /// the face's normal there (its exact normal from the record) and `along`: SMLib's section curves
 /// on that face, as record curves on their intervals.
 pub fn face_section_along(body: &Body, face: usize, at: Vec3, along: Vec3) -> Result<Vec<(brep::Curve, [f64; 2])>> {
-    use solidcraft_kernel_services::brep::eval::SurfaceEval;
+    use solidcore_ops::eval_surface::ExactSurface;
     let f = body.record().faces.get(face).ok_or_else(|| KernelError::Invalid(format!("the body has no face {face}")))?;
-    let eval = SurfaceEval::new(f.parameters()).map_err(|e| KernelError::Failed(format!("face section: {e}")))?;
+    let eval = ExactSurface::new(f.parameters()).map_err(|e| KernelError::Failed(format!("face section: {e}")))?;
     let [[u0, u1], [v0, v1]] = f.domain;
     let size = body.size().max(1e-9);
     let uv = eval
@@ -309,14 +232,14 @@ pub fn curve_path(c: &brep::Curve, [t0, t1]: [f64; 2]) -> Result<Vec<PathSeg>> {
         }
         brep::Curve::Circle { frame, radius } => {
             let (o, x, y) = (v(frame.origin), v(frame.x_axis), v(frame.y_axis));
-            vec![PathSeg::Arc { a: o + (x * t0.cos() + y * t0.sin()) * *radius, center: o, axis: x.cross(y), angle: t1 - t0 }]
+            vec![PathSeg::Arc { a: o + (x * t0.det_cos() + y * t0.det_sin()) * *radius, center: o, axis: x.cross(y), angle: t1 - t0 }]
         }
         brep::Curve::Ellipse { frame, radii } => {
             // Each span of at most a quarter turn the affine image of a circular arc's rational
             // quadratic: ends on the ellipse, the middle point at the tangents' meeting, weight
             // cos(half the span).
             let (o, x, y) = (v(frame.origin), v(frame.x_axis) * radii[0], v(frame.y_axis) * radii[1]);
-            let at = |t: f64, r: f64| o + (x * t.cos() + y * t.sin()) * r;
+            let at = |t: f64, r: f64| o + (x * t.det_cos() + y * t.det_sin()) * r;
             let m = ((t1 - t0) / std::f64::consts::FRAC_PI_2 - 1e-9).ceil().max(1.0) as usize;
             if m > MAX_EDGE_SEGS {
                 return Err(bad("ellipse"));
@@ -325,7 +248,7 @@ pub fn curve_path(c: &brep::Curve, [t0, t1]: [f64; 2]) -> Result<Vec<PathSeg>> {
             (0..m)
                 .map(|i| {
                     let a = t0 + d * i as f64;
-                    let w = (d / 2.0).cos();
+                    let w = (d / 2.0).det_cos();
                     let ctrl =
                         [HPoint::weighted(at(a, 1.0), 1.0), HPoint::weighted(at(a + d / 2.0, 1.0 / w), w), HPoint::weighted(at(a + d, 1.0), 1.0)];
                     SpaceBezier::new(&ctrl).map(PathSeg::Bezier).ok_or_else(|| bad("ellipse"))
@@ -361,22 +284,8 @@ pub fn curve_path(c: &brep::Curve, [t0, t1]: [f64; 2]) -> Result<Vec<PathSeg>> {
     Ok(out)
 }
 
-/// Lines within this angle (radians) of each other, either way along, are one direction: a
-/// hundredth of a degree. An app comparing edges that run parallel passes it to
-/// [`directions_parallel`]; an edge's own pieces run along its line within it ([`edge_line`]).
-pub const PARALLEL_ANGLE: f64 = 0.01 * std::f64::consts::PI / 180.0;
-
-/// An edge that runs along one straight line: its ends from its start vertex to its end, and the
-/// line's unit direction in the edge's way from its start to its end.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct EdgeLine {
-    /// The edge's start.
-    pub start: Vec3,
-    /// The edge's end.
-    pub end: Vec3,
-    /// The unit direction of the line it runs along.
-    pub direction: Vec3,
-}
+/// An edge that runs along one straight line: kernel-api's value, so every build names it.
+pub use solidcraft_kernel_api::body_values::EdgeLine;
 
 /// Edge `edge` of `record` when its curve is one straight line: a line label, or straight pieces
 /// end to end along one line (a polyline). `None` for an edge the record does not have, a curved
@@ -384,10 +293,14 @@ pub struct EdgeLine {
 /// intersection curve). The direction is the kernel's unit direction ([`solidcore_ops::affine`]).
 ///
 /// An app that selects the edges running parallel to one asks this of every edge and compares the
-/// answers with [`directions_parallel`]; it keeps the selection, not the maths.
+/// answers with [`cad_geom::affine::directions_parallel`]; it keeps the selection, not the maths.
 #[must_use]
 pub fn edge_line(record: &brep::Brep, edge: usize) -> Option<EdgeLine> {
-    let e = record.edges.get(edge)?;
+    record_edge_line(record.edges.get(edge)?)
+}
+
+/// Record edge `e` when its curve is one straight line ([`edge_line`]).
+pub(crate) fn record_edge_line(e: &brep::Edge) -> Option<EdgeLine> {
     let path = curve_path(e.parameters(), e.interval).ok()?;
     let ends = |seg: &PathSeg| match seg {
         PathSeg::Line { a, b } => Some((*a, *b)),
@@ -402,19 +315,9 @@ pub fn edge_line(record: &brep::Brep, edge: usize) -> Option<EdgeLine> {
     // not finite, so a piece with no direction is one of no length, which says nothing about it.
     let on_line = |(a, b): (Vec3, Vec3)| match solidcore_ops::affine::directed_unit(arr(b - a)) {
         None => true,
-        Some(p) => directions_parallel(along, unit(p), PARALLEL_ANGLE),
+        Some(p) => directions_parallel(arr(along), p, PARALLEL_ANGLE),
     };
     path.iter().all(|seg| ends(seg).is_some_and(on_line)).then_some(EdgeLine { start, end, direction: along })
-}
-
-/// Whether the directions `a` and `b` run parallel, either way along, within `angle` radians: the
-/// kernel's cosine of the angle between them ([`solidcore_ops::affine::direction_cosine`]),
-/// against the cosine of `angle`. A direction of no length, or one with numbers that are not
-/// finite, is parallel to nothing.
-#[must_use]
-pub fn directions_parallel(a: Vec3, b: Vec3, angle: f64) -> bool {
-    let arr = |v: Vec3| [v.x, v.y, v.z];
-    solidcore_ops::affine::direction_cosine(arr(a), arr(b)).is_some_and(|c| c.abs() >= angle.cos())
 }
 
 /// A sketch segment on `plane` as the record curve that is it: kernel-api's, under the path its
@@ -444,153 +347,33 @@ fn spline_spans(knots: &[f64], ctrl: &[HPoint], t0: f64, t1: f64) -> Result<Vec<
         .collect()
 }
 
-/// A rational Bézier span in space (a [`PathSeg::Bezier`]): degree 1…[`MAX_BEZIER_DEGREE`],
-/// homogeneous control points `(x·w, y·w, z·w, w)` with positive weights, on 0…1. A drawn 3D
-/// spline's spans are cubics of weight one; an edge's NURBS curve and an ellipse are spans of
-/// their degree, exactly.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SpaceBezier {
-    n: u8,
-    p: [HPoint; MAX_BEZIER_CTRL],
+/// A rational Bézier span in space (a [`PathSeg::Bezier`]): the kernel interface's one type,
+/// with its maths in `cad-geom`.
+pub use solidcraft_kernel_api::SpaceBezier;
+
+/// The record curves of path segments, each with its interval, in order.
+///
+/// # Errors
+/// A segment [`record_curve`] refuses.
+pub fn record_curves(segs: &[PathSeg]) -> Result<Vec<(brep::Curve, [f64; 2])>> {
+    segs.iter().map(record_curve).collect()
 }
 
-/// Pieces a span's length is integrated over (8-point Gauss–Legendre on each).
-const LENGTH_PIECES: usize = 16;
-
-/// Nodes and weights of the 8-point Gauss–Legendre rule on [-1, 1].
-const GAUSS_8: [(f64, f64); 8] = [
-    (-0.960_289_856_497_536_2, 0.101_228_536_290_376_26),
-    (-0.796_666_477_413_626_7, 0.222_381_034_453_374_47),
-    (-0.525_532_409_916_329, 0.313_706_645_877_887_3),
-    (-0.183_434_642_495_649_8, 0.362_683_783_378_362),
-    (0.183_434_642_495_649_8, 0.362_683_783_378_362),
-    (0.525_532_409_916_329, 0.313_706_645_877_887_3),
-    (0.796_666_477_413_626_7, 0.222_381_034_453_374_47),
-    (0.960_289_856_497_536_2, 0.101_228_536_290_376_26),
-];
-
-impl SpaceBezier {
-    /// The span over `ctrl` (2…[`MAX_BEZIER_CTRL`] finite homogeneous points, positive weights).
-    pub fn new(ctrl: &[HPoint]) -> Option<SpaceBezier> {
-        let n = u8::try_from(ctrl.len().checked_sub(1)?).ok()?;
-        if !(1..=MAX_BEZIER_DEGREE as u8).contains(&n) || ctrl.iter().any(|q| !q.is_finite() || !(q.w > 0.0)) {
-            return None;
+/// The record curve of one path segment and its interval. An arc segment goes to the datum
+/// constructions' `arc_curve`, which takes its radius.
+pub(crate) fn record_curve(seg: &PathSeg) -> Result<(brep::Curve, [f64; 2])> {
+    let arr = |v: Vec3| [v.x, v.y, v.z];
+    match seg {
+        PathSeg::Line { a, b } => Ok((brep::Curve::Line { start: arr(*a), end: arr(*b) }, [0.0, 1.0])),
+        PathSeg::Bezier(z) => {
+            let n = z.ctrl().len().checked_sub(1).ok_or_else(|| KernelError::Invalid("a Bezier span has no control points".into()))?;
+            let knots = std::iter::repeat_n(0.0, n + 1).chain(std::iter::repeat_n(1.0, n + 1)).collect();
+            let homogeneous = z.ctrl().iter().map(|h| [h.x, h.y, h.z, h.w]).collect();
+            Ok((brep::Curve::RationalSpline { knots, homogeneous }, [0.0, 1.0]))
         }
-        let mut p = [HPoint::ZERO; MAX_BEZIER_CTRL];
-        p.get_mut(..ctrl.len())?.copy_from_slice(ctrl);
-        Some(SpaceBezier { n, p })
-    }
-
-    /// The cubic over `p` (weights one).
-    pub fn cubic(p: [Vec3; 4]) -> Option<SpaceBezier> {
-        SpaceBezier::new(&p.map(|q| HPoint::weighted(q, 1.0)))
-    }
-
-    pub fn degree(&self) -> usize {
-        usize::from(self.n)
-    }
-
-    /// The homogeneous control points.
-    pub fn ctrl(&self) -> &[HPoint] {
-        self.p.get(..=self.degree()).unwrap_or(&[])
-    }
-
-    /// The point at `x` (0…1).
-    pub fn point(&self, x: f64) -> Option<Vec3> {
-        bezier_point(self.ctrl(), x).project()
-    }
-
-    pub fn start(&self) -> Vec3 {
-        self.ctrl().first().and_then(|q| q.project()).unwrap_or_default()
-    }
-
-    pub fn end(&self) -> Vec3 {
-        self.ctrl().last().and_then(|q| q.project()).unwrap_or_default()
-    }
-
-    /// The derivative at `x`: the quotient rule on the homogeneous curve and its hodograph.
-    pub fn derivative(&self, x: f64) -> Option<Vec3> {
-        let c = self.ctrl();
-        let n = self.degree() as f64;
-        let hodograph: Vec<HPoint> = c.windows(2).map(|w| (w[1] - w[0]) * n).collect();
-        let (h, d) = (bezier_point(c, x), bezier_point(&hodograph, x));
-        (h.w.abs() > f64::MIN_POSITIVE).then(|| (d.xyz() * h.w - h.xyz() * d.w) * (1.0 / (h.w * h.w))).filter(|v| v.is_finite())
-    }
-
-    /// The span the other way round.
-    pub fn reversed(&self) -> SpaceBezier {
-        let mut r = *self;
-        if let Some(c) = r.p.get_mut(..=self.degree()) {
-            c.reverse();
+        PathSeg::Curve { plane, seg } => {
+            sketch_record_curve(plane, seg).ok_or_else(|| KernelError::Invalid("a sketch segment has numbers that are not finite".into()))
         }
-        r
-    }
-
-    /// The span carried by the affine map `f` of points (weights kept: an affine image of a
-    /// rational Bézier is the Bézier of the images of its control points).
-    pub fn mapped(&self, f: impl Fn(Vec3) -> Vec3) -> Option<SpaceBezier> {
-        let ctrl: Vec<HPoint> = self.ctrl().iter().map(|q| q.project().map(|p| HPoint::weighted(f(p), q.w))).collect::<Option<_>>()?;
-        SpaceBezier::new(&ctrl)
-    }
-
-    /// The control points as SMLib takes them: (x, y, z, weight).
-    pub(crate) fn weighted_points(&self) -> Option<Vec<[f64; 4]>> {
-        self.ctrl().iter().map(|q| q.project().map(|p| [p.x, p.y, p.z, q.w])).collect()
-    }
-
-    fn speed(&self, x: f64) -> Option<f64> {
-        self.derivative(x).map(Vec3::len)
-    }
-
-    /// The length from `a` to `b` (8-point Gauss–Legendre).
-    fn length_between(&self, a: f64, b: f64) -> Option<f64> {
-        let (mid, half) = (0.5 * (a + b), 0.5 * (b - a));
-        GAUSS_8.iter().try_fold(0.0, |sum, (x, w)| Some(sum + w * half * self.speed(mid + half * x)?))
-    }
-
-    /// The length before each of the [`LENGTH_PIECES`] pieces, and the whole length last.
-    fn lengths(&self) -> Option<Vec<f64>> {
-        let mut out = vec![0.0];
-        for i in 0..LENGTH_PIECES {
-            let (a, b) = (i as f64 / LENGTH_PIECES as f64, (i + 1) as f64 / LENGTH_PIECES as f64);
-            out.push(out.last().copied().unwrap_or(0.0) + self.length_between(a, b)?);
-        }
-        out.last().is_some_and(|t| t.is_finite()).then_some(out)
-    }
-
-    /// Its length (`None` for a span that does not evaluate).
-    pub fn length(&self) -> Option<f64> {
-        self.lengths()?.last().copied()
-    }
-
-    /// The point `f` (0…1) of the way along the span by length, and the unit direction there.
-    pub fn along(&self, f: f64) -> Option<(Vec3, Vec3)> {
-        let table = self.lengths()?;
-        let want = table.last()? * f.clamp(0.0, 1.0);
-        let k = table.partition_point(|l| *l <= want).saturating_sub(1).min(LENGTH_PIECES - 1);
-        let (a, before) = (k as f64 / LENGTH_PIECES as f64, *table.get(k)?);
-        let (mut lo, mut hi) = (a, (k + 1) as f64 / LENGTH_PIECES as f64);
-        for _ in 0..60 {
-            let x = 0.5 * (lo + hi);
-            if before + self.length_between(a, x)? < want {
-                lo = x;
-            } else {
-                hi = x;
-            }
-        }
-        let x = 0.5 * (lo + hi);
-        Some((self.point(x)?, self.derivative(x)?.normalized()?))
-    }
-
-    /// Points along the span, without its start, every chord within `tol` of it (by the bound
-    /// on the homogeneous second differences, as for a polynomial span of weight one; a rational
-    /// span's homogeneous bound over its smallest weight).
-    pub fn polyline(&self, tol: f64) -> Vec<Vec3> {
-        let c = self.ctrl();
-        let n = self.degree() as f64;
-        let wmin = c.iter().map(|q| q.w).fold(f64::INFINITY, f64::min).max(1e-12);
-        let bend = c.windows(3).map(|w| (w[0] - w[1] * 2.0 + w[2]).xyz().len()).fold(0.0, f64::max) * n * (n - 1.0).max(1.0) / wmin;
-        let k = ((bend / (8.0 * tol.max(1e-9))).sqrt().ceil() as usize).clamp(1, 512);
-        (1..=k).filter_map(|i| self.point(i as f64 / k as f64)).collect()
+        PathSeg::Arc { .. } => Err(KernelError::Invalid("an arc segment: give the arc to arc_curve, which takes its radius".into())),
     }
 }

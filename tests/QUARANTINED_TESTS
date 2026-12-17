@@ -4,4 +4,3 @@
 # KNOWN_FAILING_TESTS; the issue is `#N` and is required; the date is YYYY-MM-DD. Sorted. An entry
 # older than 14 days fails `cargo xtask lists`: fix the test and delete the line, or decide what
 # else to do with it. See "Quarantining a flaky test" in CONTRIBUTING.md.
-solidcraft-ui-egui::viewport::appearance_tests::theme_switches_refresh_cached_viewport_colours_without_remeshing #16468 2026-11-27 still flaky: failed 2 of 18 recent CI runs (viewport_appearance_tests.rs:471: the scene keys change after an unchanged theme), passed on the rest

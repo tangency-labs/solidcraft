@@ -26,6 +26,7 @@ use solidcraft_engine::{
 };
 
 use crate::SolveApp;
+pub use crate::context_menu_selection::delete;
 
 /// What a menu is about.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, serde::Deserialize)]
@@ -68,7 +69,7 @@ pub enum Target {
     },
     /// A browser group of items, under the design (`scope` `c0`) or a placement (`o:<path>`).
     Group {
-        id: u64,
+        id: solidcraft_engine::doc::ids::ObjectId,
         scope: String,
     },
     /// The Origin folder.
@@ -88,14 +89,25 @@ pub enum Target {
     },
     /// View › Visual style: the four styles, the current one marked (#8868).
     VisualStyle,
+    /// Drag scope started from command search: what a drag on a part moves, the current choice
+    /// marked (the Navigation Bar's Drag menu has the same rows).
+    DragScope,
     /// Restore Named View started from the toolbar: the views to choose from (#28025).
     RestoreView,
+    /// Set View Orientation started from the command search or a shortcut: Set as Front or Top,
+    /// or Reset (#29855).
+    SetViewOrientation,
     /// View › Navigation tool: Orbit, Pan, Zoom; the latched one marked (#8868).
     ViewTool,
     /// Selection filter: Faces, Bodies, Components; the current one marked (#11505).
     SelectionFilter,
     /// Selection mode: what a click on the model picks, the current one marked (#4255).
     SelectionMode,
+    /// Move to sheet or Copy to sheet in the Drawing ribbon: the open drawing's sheets, for the
+    /// one view selected (#19027).
+    ViewToSheet {
+        copy: bool,
+    },
     /// The mouse mappings (Preferences › Navigation), from the status bar (#7023).
     Navigation,
     /// An assembly joint.
@@ -143,7 +155,7 @@ pub enum Target {
     },
     /// A canvas (reference image).
     Canvas {
-        id: u64,
+        id: solidcraft_engine::doc::ids::ObjectId,
     },
     /// A point cloud.
     PointCloud {
@@ -191,6 +203,15 @@ pub enum Target {
     /// A frame's or datum's box on the model (RFC 0025).
     Annotation {
         id: u64,
+    },
+    /// An annotation plane's row in the Browser (RFC 0025).
+    AnnotationPlane {
+        id: u64,
+    },
+    /// An annotation plane's dimension, at its text on the model (RFC 0025; #29110).
+    PlaneDimension {
+        plane: u64,
+        id: String,
     },
 }
 
@@ -305,6 +326,9 @@ pub struct MenuState {
     pub props_measuring: Option<crate::design_properties::Measuring>,
     /// The selection the Properties window last looked at: it follows a new one.
     pub props_follows: Option<Vec<solidcraft_engine::Sel>>,
+    /// What the Properties window measured (command, params, title) and the design it measured:
+    /// the design changing measures it again.
+    pub props_of: Option<crate::design_properties::Asked>,
     /// The viewport menu opened over something: it offers Select Other.
     pub over_geometry: bool,
     /// The plane under the cursor when the viewport menu opened: it offers a sketch on it.
@@ -323,13 +347,16 @@ pub struct MenuState {
     /// The model line under the cursor when the sheet's menu opened: its view and the body that
     /// drew it, which Hide in This View leaves out of that view (#22107).
     pub drawing_line: Option<(u64, solidcraft_engine::drawing_view::Shown)>,
+    /// The title block text cell under the cursor when the sheet's menu opened: its sheet, its name
+    /// and whether it shows a logo, for Logo... and Remove Logo (#19031).
+    pub(crate) title_cell: Option<(u64, String, bool)>,
     /// The sketch of the 3D Brush stroke under the right-click.
     ink_sketch: Option<u64>,
     /// The exact point of the model under the right-click: Add Note Here anchors a note there.
     pub(crate) note_at: Option<[f64; 3]>,
     /// Where the viewport menu opened and the keys held at that click (Select Other adds with
     /// them).
-    opened: Option<(Pos2, crate::tool_modifiers::Held)>,
+    pub(crate) opened: Option<(Pos2, crate::tool_modifiers::Held)>,
     /// The viewport menu's right-click selected what was under it: where the menu opened, the
     /// selection before and the one it made. Select Other puts the one before back.
     picked: Option<MenuSelection>,
@@ -358,9 +385,9 @@ pub enum RenameWhat {
     Bodies(Vec<String>),
     Feature(u64),
     Component(u64),
-    Group(u64),
-    TimelineGroup(u64),
-    Canvas(u64),
+    Group(solidcraft_engine::doc::ids::ObjectId),
+    TimelineGroup(solidcraft_engine::doc::ids::ObjectId),
+    Canvas(solidcraft_engine::doc::ids::ObjectId),
     View(String),
     /// A named selection, by name (#18716).
     Selection(String),
@@ -498,14 +525,14 @@ fn selected_viewport_bodies(app: &SolveApp) -> Vec<String> {
 ///
 /// When every selected body maps to a placed component occurrence, isolate those occurrences
 /// so all bodies of each selected component stay visible. Otherwise isolate the bodies directly.
-fn viewport_isolate_item(app: &SolveApp, bodies: &[String]) -> Option<Item> {
+fn viewport_isolate_item(bodies: &[String], placements: &mut crate::dialogs::PlacementPaths) -> Option<Item> {
     if bodies.is_empty() {
         return None;
     }
     let mut paths: Vec<Vec<u64>> = Vec::new();
     let mut all_occurrences = true;
     for body in bodies {
-        if let Some(path) = crate::dialogs::occurrence_path_of_body(&app.session, body) {
+        if let Some(path) = placements.occurrence_path_of_body(body) {
             if !paths.contains(&path) {
                 paths.push(path);
             }
@@ -526,17 +553,19 @@ fn viewport_visibility_items(app: &SolveApp) -> Vec<Item> {
     let bodies = selected_viewport_bodies(app);
     let all_hidden = !bodies.is_empty() && bodies.iter().all(|b| app.session.visibility.hidden_bodies.contains(b));
     let mut out = vec![act(if all_hidden { "ui.show" } else { "ui.hide" }, "Show/Hide", "eye").key("V").with(json!({ "bodies": bodies }))];
-    if let Some(isolate) = viewport_isolate_item(app, &bodies) {
+    // One table of placements for both.
+    let mut placements = crate::dialogs::PlacementPaths::new(&app.session);
+    if let Some(isolate) = viewport_isolate_item(&bodies, &mut placements) {
         out.push(isolate);
     }
-    out.extend(enable_item(app, &viewport_selected_paths(app)));
+    out.extend(enable_item(app, &viewport_selected_paths(app, &mut placements)));
     out
 }
 
 /// The placements the viewport's selection stands for: the placements selected, and the placement
 /// a click on each selected body, face, edge or vertex picks ([`crate::dialogs::occurrence_path_of_body`]).
 /// Bodies of the design itself have none.
-fn viewport_selected_paths(app: &SolveApp) -> Vec<Vec<u64>> {
+fn viewport_selected_paths(app: &SolveApp, placements: &mut crate::dialogs::PlacementPaths) -> Vec<Vec<u64>> {
     let mut paths = sel_occurrence_paths(app);
     for s in &app.session.selection {
         let body = match s {
@@ -544,7 +573,7 @@ fn viewport_selected_paths(app: &SolveApp) -> Vec<Vec<u64>> {
             Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } => body,
             _ => continue,
         };
-        if let Some(path) = crate::dialogs::occurrence_path_of_body(&app.session, body)
+        if let Some(path) = placements.occurrence_path_of_body(body)
             && !paths.contains(&path)
         {
             paths.push(path);
@@ -668,11 +697,30 @@ fn isolates_nothing(app: &SolveApp, item: &Item) -> bool {
 
 /// Returns an isolation menu item for a component. While an Isolate is in effect, the menu adds
 /// Exit Isolation after it.
+///
+/// A part with no bodies yet (a new component, or one of sketches and surfaces only) is isolated
+/// as its placement, so it can be built in with the rest of the assembly out of the way (#31979).
+/// The root has no placement, and nothing to hide beside itself.
 pub fn isolate_component_item(app: &SolveApp, id: u64, bodies: &[String]) -> Option<Item> {
-    if bodies.is_empty() || id == 0 {
+    if id == 0 {
         return None;
     }
-    Some(isolate_bodies_item(app, bodies))
+    if !bodies.is_empty() {
+        return Some(isolate_bodies_item(app, bodies));
+    }
+    // The component's first placement stands in for it, as it does for its parents on the way up.
+    let doc = &app.session.doc;
+    let mut path = Vec::new();
+    let mut at = doc.occurrence_of(id);
+    for _ in 0..64 {
+        let Some(occurrence) = at else { break };
+        path.insert(0, occurrence.id);
+        if occurrence.parent == 0 {
+            break;
+        }
+        at = doc.occurrence_of(occurrence.parent);
+    }
+    (!path.is_empty() && app.session.occurrence_placement(&path).is_ok()).then(|| isolate_occurrence_item(app, &path))
 }
 
 /// The eight radial commands, clockwise from the top.
@@ -682,7 +730,7 @@ pub fn radial_items(app: &SolveApp) -> Vec<Item> {
         Some((_, label)) => act("ui.repeat", &format!("Repeat {label}"), "redo").key(&key).on(app.repeat_refusal().is_none()),
         None => act("ui.repeat", "Repeat", "redo").key(&key).on(false),
     };
-    let delete = act("ui.delete", "Delete", "delete").key("Del").on(app.session.has_selection());
+    let delete = act("ui.delete", "Delete", "delete").key("Del").on(!crate::delete::nothing_to_delete(app));
     if app.session.active_sketch.is_some() {
         return vec![
             repeat,
@@ -716,6 +764,14 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
             Item::sep(),
             act("ui.deleteAnnotation", "Delete", "delete").key("Del").with(json!({ "annotation": id })),
         ],
+        Target::AnnotationPlane { id } => vec![
+            act("ui.annotateOnPlane", "Annotate", "drawing_gdt").with(json!({ "plane": id })),
+            Item::sep(),
+            act("ui.deleteAnnotationPlane", "Delete", "delete").with(json!({ "plane": id })),
+        ],
+        Target::PlaneDimension { plane, id } => {
+            vec![act("ui.deletePlaneDimension", "Delete", "delete").key("Del").with(json!({ "plane": plane, "dimension": id }))]
+        }
         Target::Note { id } => vec![
             act("ui.editNote", "Edit Note", "edit").with(json!({ "note": id })),
             act("ui.hideNote", "Hide", "eye").with(json!({ "note": id })),
@@ -738,13 +794,24 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
             if selected.len() > 1 && selected.contains(name) {
                 let all_hidden = selected.iter().all(|b| app.session.visibility.hidden_bodies.contains(b));
                 let all_edgeless = selected.iter().all(|b| app.session.doc.edgeless_bodies.contains(b));
+                let all_locked = selected.iter().all(|b| app.session.visibility.locked_bodies.contains(b));
                 for item in &mut v {
                     match item.id.as_str() {
                         "ui.moveBodies" => {
                             item.enabled = !selected.iter().any(|b| app.session.visibility.locked_bodies.contains(b));
                             item.params = Some(json!({ "bodies": selected }));
                         }
-                        "component.from_bodies" | "ui.export" | "ui.saveMesh" | "ui.sendToSlicer" | "ui.isolate" => {
+                        "component.from_bodies"
+                        | "ui.material"
+                        | "ui.properties"
+                        | "ui.export"
+                        | "ui.saveMesh"
+                        | "ui.sendToSlicer"
+                        | "ui.isolate" => {
+                            item.params = Some(json!({ "bodies": selected }));
+                        }
+                        "ui.lock" => {
+                            item.label = if all_locked { "Unlock" } else { "Lock" }.into();
                             item.params = Some(json!({ "bodies": selected }));
                         }
                         "ui.hide" | "ui.show" => {
@@ -758,6 +825,13 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
                         _ => {}
                     }
                 }
+                // Remove takes every selected body that is not locked, as Delete leaves the locked
+                // ones (#29449).
+                let unlocked: Vec<&String> = selected.iter().filter(|b| !app.session.visibility.locked_bodies.contains(*b)).collect();
+                if let Some(item) = v.iter_mut().find(|i| i.id == "solid.remove") {
+                    item.enabled = !unlocked.is_empty();
+                    item.params = Some(json!({ "bodies": unlocked }));
+                }
                 // Remove N Tubes, when the selection is all members of this Frame Member.
                 // With a locked one among them, the row keeps Remove Tube for its own tube.
                 if let Some(item) = v.iter_mut().find(|i| i.id == "frame.remove_member")
@@ -767,6 +841,9 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
                     item.params = all.params;
                 }
             }
+            if selected.contains(name) {
+                delete_selected(app, &mut v);
+            }
             v
         }
         Target::Sketch { id } => sketch_items(app, *id, false),
@@ -775,7 +852,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         Target::OriginPlane { name } => origin_plane_items(app, name),
         Target::OriginAxis { name } => origin_axis_items(app, name),
         Target::OriginPoint { name } => origin_point_items(app, name),
-        Target::Component { id } => component_items(app, *id),
+        Target::Component { id } => component_items(app, *id, None),
         Target::Occurrence { path } => occurrence_items(app, path),
         Target::Group { id, scope } => crate::browser::group_items(app, *id, scope),
         Target::Folder { component, folder, scope } => crate::browser::folder_items(app, *component, folder, scope),
@@ -874,6 +951,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
             .map(|(label, _)| act("ui.restoreView", label, "home").with(json!({"view": label})))
             .chain(app.session.doc.named_views.iter().map(|v| act("ui.restoreView", &v.name, "camera").with(json!({"view": v.name, "saved": true}))))
             .collect(),
+        Target::SetViewOrientation => vec![set_as_item(app), act("view.frame", tr!(app, "ui.reset"), "home").with(json!({"reset": true}))],
         Target::VisualStyle => crate::navigation_slots::VISUAL_STYLES
             .iter()
             .enumerate()
@@ -884,14 +962,33 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
                 item
             })
             .collect(),
-        Target::SelectionMode => crate::navigation_slots::selection_mode_icons()
-            .map(|(mode, icon)| {
-                let label = app.tr_by_id(crate::selection_mode::label_id(mode));
-                let mut item = choice(app, "select.mode", label, json!({"mode": mode}), &json!(app.ui.pick_mode));
-                item.icon = icon.into();
+        Target::DragScope => solidcraft_engine::schema::drag_scope::DragScope::ALL
+            .into_iter()
+            .map(|scope| {
+                let current = json!(app.ui.drag_scope.name());
+                let label = app.tr_by_id(crate::drag_scope::label_id(scope));
+                let mut item = choice(app, crate::drag_scope::COMMAND, label, json!({"scope": scope.name()}), &current);
+                item.icon = crate::drag_scope::icon(scope).into();
                 item
             })
             .collect(),
+        Target::SelectionMode => {
+            let mut v: Vec<Item> = crate::navigation_slots::selection_mode_icons()
+                .map(|(mode, icon)| {
+                    let label = app.tr_by_id(crate::selection_mode::label_id(mode));
+                    let mut item = choice(app, "select.mode", label, json!({"mode": mode}), &json!(app.ui.pick_mode));
+                    item.icon = icon.into();
+                    item
+                })
+                .collect();
+            // What a plain click on a face also does: show the dimensions that made it (#6642).
+            v.push(Item::sep());
+            let on = app.preferences.dimensions_on_face_click;
+            let label = app.tr_by_id("select.dimensions_on_click");
+            let item = cmd(app, "select.dimensions_on_click", label).with(json!({ "on": !on }));
+            v.push(checked_choice(app, item, &json!(on)));
+            v
+        }
         Target::ViewTool => {
             let latched = match app.viewport.nav {
                 Some(crate::viewport::NavMode::Orbit) => "orbit",
@@ -919,6 +1016,10 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
                 .map(|(filter, label)| choice(app, "select.filter", label, json!({"mode": filter}), &json!(mode)))
                 .collect()
         }
+        Target::ViewToSheet { copy } => match crate::drawing_sheet_page::selected_drawing_view(app) {
+            Some(view) => to_sheet_rows(app, view, *copy),
+            None => Vec::new(),
+        },
     };
     if !crate::render_workspace::active(app) {
         v.extend(crate::browser::folded_folder_items(app, target));
@@ -1054,7 +1155,7 @@ fn moved_from(doc: &solidcraft_engine::doc::Document, body: &str, component: u64
 }
 
 /// A feature and its profile sketch, if it has one.
-fn feature_and_sketch(app: &SolveApp, f: Option<u64>) -> (Option<u64>, Option<u64>) {
+pub(crate) fn feature_and_sketch(app: &SolveApp, f: Option<u64>) -> (Option<u64>, Option<u64>) {
     let feature = f.and_then(|f| app.session.doc.feature(f));
     // An edge flange's profile sketch is its `profile`, not a `sketch` field (#3516).
     let sketch = feature.and_then(|f| crate::timeline::TimelineKind::of(&f.kind).profile_sketch().map(|s| s.0)).or_else(|| {
@@ -1088,18 +1189,18 @@ fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     let one = |item: Item| rule.one(item);
     let profile = act("ui.editSketch", "Edit Profile Sketch", "sketch").with(json!({"sketch": sketch.map(|s| s.0)})).on(sketch.is_some());
     let profile = crate::timeline::naming_profile_sketch(app, profile, sketch.map(|s| s.0));
-    let dimensions = act("ui.editDimensions", "Edit Dimensions", "dimension").with(json!({"sketch": sketch.map(|s| s.0)})).on(sketch.is_some());
+    let values = sketch.is_some() || !crate::feature_dims::inputs(app, id).is_empty();
+    let dimensions = act("ui.editDimensions", "Edit Dimensions", "dimension").with(json!({"sketch": sketch.map(|s| s.0), "feature": id})).on(values);
     let mut items = vec![
         one(act("ui.editFeature", "Edit Feature", "edit").with(json!({"feature":id})).on(exists)),
         // Off without a reason for a feature that has no profile sketch: selecting one feature
         // would not turn it on.
         if sketch.is_some() { one(profile) } else { profile },
-        if sketch.is_some() { one(dimensions) } else { dimensions },
+        if values { one(dimensions) } else { dimensions },
         one(act("ui.rename", "Rename", "rename").key("F2").with(json!({"feature":id})).on(exists)),
     ];
     if is_construction {
-        let name = feature.map_or("", |f| f.name.as_str());
-        items.push(act("ui.originPart", "Show/Hide", "eye").key("V").with(json!({ "keys": [name], "show": !visible })));
+        items.push(act("ui.originPart", "Show/Hide", "eye").key("V").with(json!({ "keys": [id], "show": !visible })));
     }
     items.extend([
         suppress.on(exists),
@@ -1155,22 +1256,18 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
     use solidcraft_engine::doc::ids::encode;
     let mut v = Vec::new();
     let drawing = app.session.drawing("drawing.inspect").ok();
-    let chosen: Vec<u64> = app
-        .session
-        .selection
-        .iter()
-        .filter_map(|s| match s {
-            Sel::Drawing { drawing: d, object } if drawing.is_some_and(|open| open.id == *d) => Some(*object),
-            _ => None,
-        })
-        .collect();
+    let chosen = crate::drawing_workspace::selected_objects(app);
     if let ([one], Some(drawing)) = (&chosen[..], drawing) {
         let object = json!({"object": encode(*one)});
         if drawing.view(*one).is_some() {
             v.push(act("ui.drawingEdit", "Edit View", "edit").with(object.clone()));
+            v.push(act("ui.drawingRenameView", "Rename", "rename").with(object.clone()));
             v.push(
                 tool(app, "drawing.view.projected.planned", "Projected View", drawing.can_project_from(*one).is_ok())
                     .with(json!({"parent": encode(*one)})),
+            );
+            v.push(
+                tool(app, "drawing.view.section.planned", "Section View", drawing.can_section(*one).is_ok()).with(json!({"parent": encode(*one)})),
             );
             // A right-click on one of the view's model lines leaves that line's body out of it.
             if let Some((view, shown)) = app.menu.drawing_line.as_ref().filter(|(view, _)| view == one) {
@@ -1179,10 +1276,23 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
                         .with(json!({"view": encode(*view), "path": shown.path, "body": shown.body})),
                 );
             }
+            for (copy, id, label) in [(false, MOVE_TO_SHEET, "Move View to Sheet"), (true, COPY_TO_SHEET, "Copy View to Sheet")] {
+                let mut flyout = cmd(app, id, label);
+                flyout.children = to_sheet_rows(app, *one, copy);
+                v.push(flyout);
+            }
         } else if drawing.dimension(*one).is_some() {
             v.push(act("ui.drawingEdit", "Edit Text", "edit").with(object));
         } else if drawing.notes.by_id(*one).is_some() {
             v.push(act("ui.drawingEdit", "Edit Note", "edit").with(object));
+        } else if let Some(balloon) = drawing.balloons.by_id(*one) {
+            v.push(act("ui.drawingEdit", "Edit Balloon", "edit").with(object));
+            if balloon.tip.is_some() {
+                let mut item = cmd(app, "drawing.balloon.edit", tr!(app, "ui.drawing_balloon.reset_arrow_tip"))
+                    .with(json!({"balloon": encode(*one), "set": {"tip": null}}));
+                item.icon = "restore".into();
+                v.push(item);
+            }
         }
     }
     if !chosen.is_empty() {
@@ -1190,14 +1300,112 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
         v.push(Item::sep());
     }
     if drawing.is_some() {
-        for (id, label) in [("drawing.view.base.planned", "Base View"), ("drawing.dimension", "Dimension"), ("drawing.note", "Note")] {
+        for (id, label) in [
+            ("drawing.view.base.planned", "Base View"),
+            ("drawing.dimension", "Dimension"),
+            ("drawing.centre_mark", "Center Mark"),
+            ("drawing.centre_line", "Center Line"),
+            ("drawing.note", "Note"),
+        ] {
             v.push(tool(app, id, label, true));
+        }
+        v.push(Item::sep());
+    }
+    // A title block text cell under the right-click takes a picture in place of its text (#19031).
+    if let Some((sheet, cell, logo)) = &app.menu.title_cell {
+        let at = json!({"sheet": encode(*sheet), "cell": cell});
+        v.push(act(TITLE_LOGO, "Logo\u{2026}", "drawing_image").with(at.clone()));
+        if *logo {
+            v.push(act(TITLE_LOGO_REMOVE, "Remove Logo", "delete").with(at));
         }
         v.push(Item::sep());
     }
     v.push(cmd(app, "edit.undo", "Undo").on(!app.session.undo.is_empty()));
     v.push(cmd(app, "edit.redo", "Redo").on(!app.session.redo.is_empty()));
     v
+}
+
+pub(crate) const MOVE_TO_SHEET: &str = "drawing.view.move_to_sheet";
+pub(crate) const TITLE_LOGO: &str = "ui.drawingTitleLogo";
+pub(crate) const TITLE_LOGO_REMOVE: &str = "ui.drawingTitleLogoRemove";
+
+/// The title block text cell under screen point `at` on the sheet shown: its sheet, its name and
+/// whether it shows a logo.
+fn title_cell_under(app: &SolveApp, at: Pos2) -> Option<(u64, String, bool)> {
+    use solidcraft_engine::geom::title_block::CellKind;
+    let (sheet, point) = crate::drawing_sheet_page::paper_under(app, at)?;
+    let drawing = app.session.drawing("drawing.inspect").ok()?;
+    let cell = crate::drawing_workspace::title_cell_at(drawing, sheet, point)?;
+    Some((sheet, cell.name.clone(), matches!(&cell.kind, CellKind::Text(text) if text.image.is_some())))
+}
+
+/// Logo...: the app's file dialog asks for a PNG or JPEG, which cell `p["cell"]` of sheet `p["sheet"]`
+/// then shows in place of its text; Remove Logo shows its text again. One undo step each.
+pub(crate) fn title_logo(app: &mut SolveApp, remove: bool, p: Value) {
+    let set = move |app: &mut SolveApp, file: Option<String>| {
+        let params = json!({"cell": p["cell"], "file": file, "sheets": [p["sheet"]]});
+        if let Err(error) = app.run("drawing.title_block.logo", params) {
+            app.set_status(error, true);
+        }
+    };
+    if remove {
+        return set(app, None);
+    }
+    app.pick_file(tr!("ui.drawing_image_tool.files"), &["png", "jpg", "jpeg"], move |app, file| {
+        if file.is_some() {
+            set(app, file);
+        }
+    });
+}
+pub(crate) const COPY_TO_SHEET: &str = "drawing.view.copy_to_sheet";
+
+/// One row per sheet of the open drawing: a pick moves (or copies) view `view` there. A view lined
+/// up with its parent is placed apart when it moves, and a copy takes the views lined up with it
+/// along. The sheet a view is on is off for a move.
+fn to_sheet_rows(app: &SolveApp, view: u64, copy: bool) -> Vec<Item> {
+    use solidcraft_engine::doc::ids::encode;
+    let Ok(drawing) = app.session.drawing("drawing.inspect") else { return Vec::new() };
+    let Some(on) = drawing.view(view).map(|record| record.sheet) else { return Vec::new() };
+    let here = tr!(app, "ui.drawing_view_to_sheet.here").to_string();
+    drawing
+        .sheets
+        .iter()
+        .map(|sheet| {
+            let (view, to) = (encode(view), encode(sheet.id));
+            let mut row = if copy {
+                cmd(app, COPY_TO_SHEET, &sheet.name).with(json!({"view": view, "sheet": to, "with_linked": true}))
+            } else {
+                cmd(app, MOVE_TO_SHEET, &sheet.name).with(json!({"view": view, "sheet": to, "break_alignment": true}))
+            };
+            row.icon = "".into();
+            row.off_because((!copy && sheet.id == on).then(|| here.clone()))
+        })
+        .collect()
+}
+
+/// Run a Move or Copy to sheet row, and say on the status line where the view went, which views
+/// now lie outside that sheet's drawing area, or why the drawing refused it, in its own words.
+pub(crate) fn to_sheet(app: &mut SolveApp, id: &str, p: Value) {
+    let out = match app.run(id, p) {
+        Ok(out) => out,
+        Err(error) => return app.set_status(error, true),
+    };
+    let sheet = out["sheet"].as_str().and_then(solidcraft_engine::doc::ids::decode);
+    let name = app
+        .session
+        .drawing("drawing.inspect")
+        .ok()
+        .and_then(|drawing| drawing.sheets.iter().find(|record| Some(record.id) == sheet).map(|record| record.name.clone()))
+        .unwrap_or_default();
+    let outside = out["outside"].as_array().map_or(0, Vec::len);
+    let message = if outside > 0 {
+        tr!(app, "ui.drawing_view_to_sheet.outside", sheet = &name, count = &outside.to_string())
+    } else if id == COPY_TO_SHEET {
+        tr!(app, "ui.drawing_view_to_sheet.copied", sheet = &name)
+    } else {
+        tr!(app, "ui.drawing_view_to_sheet.moved", sheet = &name)
+    };
+    app.set_status(message, false);
 }
 
 /// The sketch whose entries the menu of selected profiles offers: the sketch of the profile under
@@ -1260,9 +1468,9 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(Item::sep());
     }
     if app.session.active_sketch.is_some() {
-        // A dimension being placed on a circle or arc: the one row that is about it, at the top of
-        // the sketch's usual menu (#26649).
-        if let Some(diameter) = crate::dim_view::placing_radial(app) {
+        // A dimension, circle or arc being placed: the one row that is about it, at the top of
+        // the sketch's usual menu (#26649, #26227).
+        if let Some(diameter) = crate::tools::placing_radial_switch(app) {
             let label =
                 if diameter { tr!(app, "ui.dimension_placement.switch_to_radius") } else { tr!(app, "ui.dimension_placement.switch_to_diameter") };
             v.insert(0, act("ui.togglePlacementDiameter", label, "dimension"));
@@ -1321,10 +1529,25 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         if crate::joint_handles::selected_occurrence(app).is_some() {
             v.push(cmd(app, "occurrence.move", "Move"));
         }
-        v.push(act("ui.editFeature", "Edit Feature", "edit").with(json!({ "feature": feature })).on(feature.is_some()));
+        // A fillet's or chamfer's face: its editor opens with the arrow and value box on the edge
+        // of the face right-clicked, as a double-click there opens it (#4986), not on the
+        // feature's first edge, which can be out of view (#32697). The face under the pointer
+        // first: with several of the fillet's faces selected, that is the one right-clicked.
+        let at = app.menu.face.iter().chain(sel.iter()).find_map(|s| match s {
+            Sel::Face { body, index, point } if feature.is_some() && crate::dialogs::blend_feature(&app.session, body, *index) == feature => {
+                Some([point.x, point.y, point.z])
+            }
+            _ => None,
+        });
+        let edit = match at {
+            Some(at) => json!({ "feature": feature, "at": at }),
+            None => json!({ "feature": feature }),
+        };
+        v.push(act("ui.editFeature", "Edit Feature", "edit").with(edit).on(feature.is_some()));
         let profile = act("ui.editSketch", "Edit Profile Sketch", "sketch").with(json!({ "sketch": sketch })).on(sketch.is_some());
         v.push(crate::timeline::naming_profile_sketch(app, profile, sketch));
-        v.push(act("ui.editDimensions", "Edit Dimensions", "dimension").with(json!({ "sketch": sketch })).on(sketch.is_some()));
+        let values = sketch.is_some() || feature.is_some_and(|f| !crate::feature_dims::inputs(app, f).is_empty());
+        v.push(act("ui.editDimensions", "Edit Dimensions", "dimension").with(json!({ "sketch": sketch, "feature": feature })).on(values));
         v.push(act("ui.lookAt", "Look At", "lookat").on(sel.iter().any(|s| planar(&s))));
         let marked = matches!(sel, [Sel::Face { body, index, .. }] if crate::print_face_ui::is_print_face(app, body, *index));
         v.push(cmd(app, "body.print_face", if marked { "Clear Print Face" } else { "Print Face" }).on(one_flat));
@@ -1338,8 +1561,16 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         }
         v.push(Item::sep());
         v.push(act("ui.appearance", "Appearance", "appearance").key("A"));
-        v.push(act("ui.properties", "Properties", "measure").with(json!({ "bodies": [face] })));
-        v.push(act("ui.saveMesh", "Save As Mesh", "export").with(json!({ "bodies": [face] })));
+        // The bodies of everything selected, as Show/Hide and Opacity take them.
+        let touched = touched_bodies(app);
+        v.push(act("ui.properties", "Properties", "measure").with(json!({ "bodies": touched })));
+        v.push(act("ui.saveMesh", "Save As Mesh", "export").with(json!({ "bodies": touched })));
+        if let [Sel::Face { body, point, .. }] = sel
+            && one_flat
+            && crate::open_meshing::session_world(&app.session).body(body).is_some_and(|b| !b.body.is_mesh() && !b.is_surface())
+        {
+            v.push(act("ui.exportFaceDxf", "Export Face as DXF…", "export").with(json!({ "body": body, "point": point })));
+        }
         v.push(Item::sep());
         v.push(act("ui.delete", "Delete", "delete").key("Del"));
         // A right-click on a tube selects a face: Remove Tube for the faces' members.
@@ -1375,7 +1606,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         crate::opacity_menu::add(app, &mut v, &crate::opacity_menu::Targets::bodies(touched_bodies(app)));
         v.push(Item::sep());
         v.push(act("ui.findBrowser", "Find in Browser", "list").with(json!({ "body": body })));
-        v.push(act("ui.saveMesh", "Save As Mesh", "export").with(json!({ "bodies": [body] })));
+        v.push(act("ui.saveMesh", "Save As Mesh", "export").with(json!({ "bodies": touched_bodies(app) })));
         v.push(Item::sep());
         v.push(act("ui.tangentChain", "Select Tangent Chain", "chain"));
         v.push(cmd(app, "select.edge_loop", "Select Edge Loop"));
@@ -1385,7 +1616,8 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         let mut items = body_items(app, &sel_bodies(app), false);
         let all_bodies = selected_viewport_bodies(app);
         let all_hidden = !all_bodies.is_empty() && all_bodies.iter().all(|b| app.session.visibility.hidden_bodies.contains(b));
-        let mut isolate = viewport_isolate_item(app, &all_bodies);
+        let mut placements = crate::dialogs::PlacementPaths::new(&app.session);
+        let mut isolate = viewport_isolate_item(&all_bodies, &mut placements);
         for item in &mut items {
             match item.id.as_str() {
                 "ui.hide" | "ui.show" => {
@@ -1401,7 +1633,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
             }
         }
         // Enable/Disable beside Isolate, as on a face or an edge.
-        if let Some(enable) = enable_item(app, &viewport_selected_paths(app)) {
+        if let Some(enable) = enable_item(app, &viewport_selected_paths(app, &mut placements)) {
             let at = items.iter().position(|item| item.id == "ui.isolate" || item.id == "ui.isolateOccurrence").map_or(items.len(), |i| i + 1);
             items.insert(at, enable);
         }
@@ -1422,13 +1654,15 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.extend(sketch_items(app, sketch, true).into_iter().filter(|i| i.id != "ui.extrudeSketch" && i.id != "ui.revolveSketch"));
     } else {
         // Empty space, or a plane: both lead with Create Sketch (#3032). On a plane it sketches
-        // there, with Look At beside it; on empty space it is the toolbar's, which asks for the
-        // plane or face. A plane resized by hand offers its size back.
+        // there, with Look At and Section View (as on a face, #28448) beside it; on empty space
+        // it is the toolbar's, which asks for the plane or face. A plane resized by hand offers
+        // its size back.
         let sketch = cmd(app, "sketch.create", "Create Sketch");
         match &app.menu.plane {
             Some(plane) => {
                 v.push(sketch.with(json!({ "plane": plane })));
                 v.push(act("ui.lookAt", "Look At", "lookat").with(json!({ "plane": plane })));
+                v.push(section_view_item(plane));
             }
             None => v.push(sketch),
         }
@@ -1440,7 +1674,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         // A construction plane or axis under the pointer, or one picked, or a construction point
         // picked, has a row in its component's Construction folder (#15355).
         let picked = match sel {
-            [Sel::Plane { name } | Sel::Axis { name } | Sel::ConstructionPoint { name }] => Some(name.as_str()),
+            [Sel::Plane { name, .. } | Sel::Axis { name, .. } | Sel::ConstructionPoint { name, .. }] => Some(name.as_str()),
             _ => None,
         };
         if let Some(id) = app.menu.plane.as_deref().or(app.menu.axis.as_deref()).or(picked).and_then(|name| construction_feature(app, name)) {
@@ -1508,6 +1742,20 @@ fn construction_feature(app: &SolveApp, name: &str) -> Option<u64> {
                 )
         })
         .map(|f| f.id)
+}
+
+/// Delete on a Browser row that is part of a selection of more than one acts on the selection,
+/// with the parameters the Del key sends (#29449): locked bodies left out, a whole-body
+/// selection as its scope, picked components as their placements.
+fn delete_selected(app: &SolveApp, menu: &mut [Item]) {
+    let several = app.session.all_bodies_selected() || app.session.selection.len() + app.tree.picked_components.len() > 1;
+    if !several {
+        return;
+    }
+    if let Some(item) = menu.iter_mut().find(|i| i.id == "ui.delete") {
+        item.params = Some(crate::delete::selection_params(app));
+        item.enabled = !crate::delete::nothing_to_delete(app);
+    }
 }
 
 fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
@@ -1757,20 +2005,24 @@ fn replace_sketch_item(app: &SolveApp, id: u64) -> Item {
 /// Construction geometry's row: edit, delete, rename, show or hide; sketch on planes.
 fn plane_items(app: &SolveApp, id: u64) -> Vec<Item> {
     let Some(f) = app.session.doc.feature(id) else { return Vec::new() };
-    let visible = !app.session.visibility.hidden_origin.contains(&f.name);
+    // Delete takes every selected feature when this one is among them, as a sketch's menu does.
+    let targets = crate::timeline::menu_targets(app, id);
     let mut items = Vec::new();
     if matches!(f.kind, solidcraft_engine::doc::FeatureKind::ConstructionPlane { .. }) {
         items.push(cmd(app, "sketch.create", "Create Sketch").with(json!({ "plane": f.name })));
+        items.push(section_view_item(&f.name));
         items.push(Item::sep());
     }
     items.push(act("ui.editFeature", "Edit Feature", crate::timeline::icon_of(&f.kind)).with(json!({ "feature": id })));
     items.push(reset_plane_size(app, id, &f.name));
     items.push(Item::sep());
     items.extend([
-        act("ui.delete", "Delete", "delete").key("Del").with(json!({ "items": [{"type": "feature", "id": id}] })),
+        act("ui.delete", &crate::timeline::delete_label(targets.len()), "delete")
+            .key("Del")
+            .with(json!({ "items": targets.iter().map(|id| json!({"type": "feature", "id": id})).collect::<Vec<_>>() })),
         act("ui.rename", "Rename", "rename").key("F2").with(json!({ "feature": id })),
         Item::sep(),
-        act("ui.originPart", "Show/Hide", "eye").key("V").with(json!({ "keys": [f.name], "show": !visible })),
+        construction_visibility_item(app, id, &f.name),
         Item::sep(),
         zoom_item(vec![Sel::Feature { id }], true),
         act("ui.findTimeline", "Find in Timeline", "rollback").with(json!({ "feature": id })),
@@ -1783,11 +2035,18 @@ fn reset_plane_size(app: &SolveApp, id: u64, name: &str) -> Item {
     cmd(app, "view.plane_size", "Reset Size").with(json!({ "plane": name, "extent": null })).on(app.session.doc.plane_extents.contains_key(&id))
 }
 
-/// An origin plane's row in the browser: sketch on it, show or hide.
+/// Section View on an origin or construction plane, named as the document names it: the
+/// Section Analysis dialog on that plane, as on a planar face (#28448).
+fn section_view_item(plane: &str) -> Item {
+    act("ui.sectionView", "Section View", "section").with(json!({ "plane": plane }))
+}
+
+/// An origin plane's row in the browser: sketch on it, section on it, show or hide.
 fn origin_plane_items(app: &SolveApp, name: &str) -> Vec<Item> {
     let visible = !app.session.visibility.hidden_origin.iter().any(|h| h == name);
     vec![
         cmd(app, "sketch.create", "Create Sketch").with(json!({ "plane": name })),
+        section_view_item(name),
         Item::sep(),
         act("ui.originPart", "Show/Hide", "eye").key("V").with(json!({ "keys": [name], "show": !visible })),
     ]
@@ -1809,7 +2068,7 @@ fn origin_point_items(app: &SolveApp, name: &str) -> Vec<Item> {
 fn joint_items(app: &SolveApp, id: u64) -> Vec<Item> {
     let Some(j) = app.session.doc.assembly.joints.iter().find(|j| j.id == id) else { return Vec::new() };
     let rigid = j.kind == solidcraft_engine::doc::joints::JointKind::Rigid;
-    // Show/Hide acts on every joint picked in the browser (this one among them).
+    // Delete and Show/Hide act on every joint picked in the browser (this one among them).
     let mut joints = app.tree.picked_joints.clone();
     if !joints.contains(&id) {
         joints = vec![id];
@@ -1828,7 +2087,7 @@ fn joint_items(app: &SolveApp, id: u64) -> Vec<Item> {
         act("ui.findJoint", "Find in Window", "fit").with(json!({ "joint": id })),
         cmd(app, "joint.edit", if j.suppressed { "Unsuppress" } else { "Suppress" }).with(json!({ "joint": id, "suppressed": !j.suppressed })),
         Item::sep(),
-        act("ui.delete", "Delete", "delete").key("Del").with(json!({ "joints": [id] })),
+        act("ui.delete", "Delete", "delete").key("Del").with(json!({ "joints": joints })),
         act("ui.rename", "Rename", "rename").key("F2").with(json!({ "joint": id })),
         Item::sep(),
         // Hiding a joint hides only its glyph: it still constrains and moves the parts.
@@ -1853,8 +2112,9 @@ fn link_items(app: &SolveApp, index: usize) -> Vec<Item> {
 /// placement, and "Relink Source…" for it alone when the component is placed more than once.
 fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
     let Ok(placement) = app.session.occurrence_placement(path) else { return Vec::new() };
-    let mut entries = component_items(app, placement.component);
-    if app.session.occurrence_scope_count(path).is_ok_and(|n| n > 1) {
+    let mut entries = component_items(app, placement.component, Some(placement.occurrence));
+    let shared_child = app.session.occurrence_scope_count(path).is_ok_and(|n| n > 1);
+    if shared_child {
         entries.insert(0, Item::heading("Shared child: edits affect all copies of its parent"));
     }
     let bodies = app.session.occurrence_bodies(path, true).unwrap_or_default();
@@ -1863,6 +2123,15 @@ fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
     let has_bodies = !bodies.is_empty();
     let selected_paths = crate::browser::selected_occurrence_paths(app, path);
     let show_selected = selected_paths.iter().all(|path| app.session.occurrence_hidden(path));
+    // What Export and the mesh rows take: the bodies of every selected placement.
+    let mut selected_bodies: Vec<String> = Vec::new();
+    for path in &selected_paths {
+        for body in app.session.occurrence_bodies(path, true).unwrap_or_default() {
+            if !selected_bodies.contains(&body) {
+                selected_bodies.push(body);
+            }
+        }
+    }
     // The component's menu asks its first placement; this row may be another one.
     let movable = !placement.grounded && app.session.held_by_rigid_group(placement.occurrence).is_none();
     each_item(&mut entries, &mut |item: &mut Item| match item.id.as_str() {
@@ -1871,6 +2140,7 @@ fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
             item.enabled = app.session.active_occurrence_path.as_deref() != Some(path);
         }
         "ui.editInPlace" => item.params = Some(json!({"component": placement.component, "path": path})),
+        "ui.changeConfiguration" => item.enabled = !shared_child,
         "ui.zoomTo" => {
             item.params = Some(json!({ "items": [Sel::Occurrence { path: path.to_vec() }] }));
             item.enabled = has_bodies;
@@ -1907,17 +2177,22 @@ fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
             item.enabled = true;
         }
         // This placement's own Isolate, whatever the component's first placement shows; with
-        // more than one placement selected, Isolate keeps all of them.
-        "ui.isolate" => {
+        // more than one placement selected, Isolate keeps all of them. An empty component's
+        // entry is its first placement's (#31979), which may not be this one.
+        "ui.isolate" | "ui.isolateOccurrence" => {
             *item = isolate_occurrence_item(app, path);
             if selected_paths.len() > 1 {
                 item.params = Some(json!({"paths": selected_paths}));
             }
         }
         "ui.export" | "ui.saveMesh" | "ui.sendToSlicer" => {
-            item.params =
-                Some(if item.id == "ui.export" { json!({"bodies": bodies, "component": placement.component}) } else { json!({"bodies": bodies}) });
-            item.enabled = has_bodies && (item.id != "ui.sendToSlicer" || crate::dialogs_save_mesh::available(app));
+            // The component names the exported file only while one placement is exported.
+            item.params = Some(if item.id == "ui.export" && selected_paths.len() == 1 {
+                json!({"bodies": bodies, "component": placement.component})
+            } else {
+                json!({"bodies": selected_bodies})
+            });
+            item.enabled = !selected_bodies.is_empty() && (item.id != "ui.sendToSlicer" || crate::dialogs_save_mesh::available(app));
         }
         // The new group shows under this placement's row, which may not be the component's first.
         "ui.newGroup" => item.params = Some(json!({"component": placement.component, "path": path})),
@@ -1937,13 +2212,17 @@ fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
         }
         _ => {}
     });
+    if app.session.selection.iter().any(|s| matches!(s, Sel::Occurrence { path: p } if p.as_slice() == path)) {
+        delete_selected(app, &mut entries);
+    }
     if let Some(entry) = entries.iter_mut().find(|item| item.id == "ui.opacity") {
         *entry = crate::opacity_menu::menu(app, &crate::opacity_menu::Targets::paths(crate::browser::selected_occurrence_paths(app, path)));
     }
-    // A placement that shows bodies can be isolated even when its component owns none, as a
-    // sub-assembly of parts defined elsewhere (#22710): its own Isolate goes before Zoom to Selection.
+    // A placement can be isolated even when its component owns no body, as a sub-assembly of
+    // parts defined elsewhere (#22710), and when it shows none at all, as a part still to be
+    // built (#31979): its own Isolate goes before Zoom to Selection.
     let isolates = |item: &Item| item.id == "ui.isolate" || item.id == "ui.isolateOccurrence";
-    if has_bodies && !entries.iter().any(isolates) {
+    if !entries.iter().any(isolates) {
         let mut isolate = isolate_occurrence_item(app, path);
         if selected_paths.len() > 1 {
             isolate.params = Some(json!({"paths": selected_paths}));
@@ -1978,17 +2257,26 @@ fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
 /// view that face for this design; then the navigator's own items (its type, Axes or Custom, and
 /// Home).
 fn view_gizmo_items(app: &SolveApp) -> Vec<Item> {
+    let mut items = vec![set_as_item(app), Item::sep()];
+    items.extend(crate::view_gizmo::menu_items(app));
+    items
+}
+
+/// The Set as ▸ Front / Top entry, for the view as it is now.
+fn set_as_item(app: &SolveApp) -> Item {
+    // The view in the design's frame, as `view.frame` reads it: the camera can still be in
+    // another frame (a named view saved before the design had one, until the next frame follows
+    // it), and the item and the command must judge the same angles.
+    let cam = app.cam.in_frame(app.session.doc.view_frame);
     // Midway between two faces, a Set as is refused, so its item is off too.
     let set = |face: &str, label: &str| {
         let which = if face == "front" { solidcraft_viewport::FrameFace::Front } else { solidcraft_viewport::FrameFace::Top };
-        let ok = solidcraft_viewport::ViewFrame::set_from_view(&app.cam, which).is_some();
-        act("view.frame", label, "camera").with(json!({"set": face, "camera": app.cam})).on(ok)
+        let ok = solidcraft_viewport::ViewFrame::set_from_view(&cam, which).is_some();
+        act("view.frame", label, "camera").with(json!({"set": face, "camera": cam.captured()})).on(ok)
     };
     let mut set_as = act("ui.setAs", tr!(app, "ui.set_as"), "camera");
     set_as.children = vec![set("front", "Front"), set("top", "Top")];
-    let mut items = vec![set_as, Item::sep()];
-    items.extend(crate::view_gizmo::menu_items(app));
-    items
+    set_as
 }
 
 /// Visit every entry of a menu, each flyout's entries before the row that opens it, so a visit
@@ -2024,6 +2312,20 @@ fn bodies_hidden(app: &SolveApp) -> bool {
         || s.visibility.hidden_folders.iter().any(|k| k.ends_with("/bodies") || groups.iter().any(|g| k.ends_with(g.as_str())))
 }
 
+/// Show All Sketches would bring a sketch back: one still here whose eye is off — hidden itself,
+/// or used by a feature, which hides it until it is shown again (#9954), as the Sketches folder's
+/// own eye already reads it (#29117) — or a Sketches folder or group of sketches hidden. The id of
+/// a sketch that is gone does not count, nor one the history rolled back before: the command
+/// restores the sketches the model holds now, so one it cannot target gets no entry that would
+/// do nothing.
+fn sketches_hidden(app: &SolveApp) -> bool {
+    let s = &app.session;
+    let groups: Vec<String> = s.doc.browser_groups.iter().filter(|g| g.folder == "sketches").map(|g| format!("/g{}", g.id)).collect();
+    let held: std::collections::BTreeSet<u64> = s.model.state().sketches.iter().map(|x| x.feature).collect();
+    s.doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Sketch { .. }) && held.contains(&f.id) && !crate::browser::sketch_visible(app, f.id))
+        || s.visibility.hidden_folders.iter().any(|k| k.ends_with("/sketches") || groups.iter().any(|g| k.ends_with(g.as_str())))
+}
+
 /// A category row whose entries open in a flyout.
 fn group(label: &str, icon: &str, children: Vec<Item>) -> Item {
     let mut item = act(&format!("ui.group.{}", label.to_lowercase()), label, icon).on(children.iter().any(|c| c.enabled));
@@ -2033,7 +2335,7 @@ fn group(label: &str, icon: &str, children: Vec<Item>) -> Item {
 
 /// The everyday actions stay on the menu; the placement, what concerns the component itself,
 /// export and organising the browser tree open in category flyouts.
-fn component_items(app: &SolveApp, id: u64) -> Vec<Item> {
+fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item> {
     let doc = &app.session.doc;
     let occ = doc.occurrence_of(id);
     let active = app.session.active_component == id;
@@ -2041,6 +2343,14 @@ fn component_items(app: &SolveApp, id: u64) -> Vec<Item> {
     let visibility_bodies = crate::browser::selected_component_bodies(app, id);
     let hidden = !visibility_bodies.is_empty() && visibility_bodies.iter().all(|b| app.session.visibility.hidden_bodies.contains(b));
     let names = json!(bodies);
+    // What Physical Material and the Export rows take: on a row among several picked components,
+    // the bodies of every one of them, as Show/Hide does; otherwise this component's.
+    let picked = &app.tree.picked_components;
+    let several = id != 0 && picked.len() > 1 && picked.contains(&id);
+    // Show/Hide's list reaches every placement of each picked component; this one's alone is `bodies`.
+    let selected_bodies = if several { visibility_bodies.clone() } else { bodies.clone() };
+    let selected_names = json!(selected_bodies);
+    let has_selected_bodies = !selected_bodies.is_empty();
     // The clipboard: Copy takes the selection (the row right-clicked); Paste puts what was copied
     // inside this component (never a component inside itself or what it holds); Paste New pastes
     // copied components as independent copies.
@@ -2100,8 +2410,15 @@ fn component_items(app: &SolveApp, id: u64) -> Vec<Item> {
     if id == 0 {
         own.push(cmd(app, "component.from_bodies", "Create Components from Bodies").with(json!({ "bodies": names })).on(!bodies.is_empty()));
     }
-    if doc.links.get(&id).is_some_and(|link| link.is_design()) {
+    if let Some(link) = doc.links.get(&id).filter(|link| link.is_design()) {
         own.push(act("ui.relinkSource", "Relink Source (All Instances)…", "update").with(json!({"component": id})));
+        let configuration_target =
+            occurrence.or_else(|| occ.filter(|_| doc.occurrences.iter().filter(|o| o.component == id).take(2).count() == 1).map(|o| o.id));
+        if !link.path.is_empty()
+            && let Some(occurrence) = configuration_target
+        {
+            own.push(act("ui.changeConfiguration", "ui.change_link_configuration", "edit").with(json!({"component": id, "occurrence": occurrence})));
+        }
         own.push(cmd(app, "component.break_link", "Break Link").with(json!({ "component": id })));
         own.push(act("ui.relinkSourceNames", "Relink Source and Use Its Names…", "update").with(json!({"component": id})));
         // How the link keeps a design that has components: all in one, or as a subassembly
@@ -2133,7 +2450,7 @@ fn component_items(app: &SolveApp, id: u64) -> Vec<Item> {
             .with(if id == 0 { json!({ "bodies": names }) } else { json!({"component": id}) })
             .on(id != 0 || !bodies.is_empty()),
     );
-    own.push(act("ui.material", "Physical Material", "material").with(json!({ "bodies": names })).on(!bodies.is_empty()));
+    own.push(act("ui.material", "Physical Material", "material").with(json!({ "bodies": selected_names })).on(has_selected_bodies));
     if id != 0 {
         own.push(cmd(app, "component.cycle_color", "Cycle Component Color").with(json!({"component": id})));
         // The way back from a colour of its own, which the Browser marks the component with
@@ -2155,11 +2472,22 @@ fn component_items(app: &SolveApp, id: u64) -> Vec<Item> {
         "Export",
         "export",
         vec![
-            act("ui.export", "Export…", "export").with(json!({ "bodies": names, "component": id })).on(!bodies.is_empty()),
-            act("ui.saveMesh", "Save As Mesh", "export").with(json!({ "bodies": names })).on(!bodies.is_empty()),
+            // The component names the exported file only while it is exported alone. The top row
+            // is the whole design: no bodies named, so it writes what File > Export does, a STEP
+            // assembly where there are components (#31156).
+            act("ui.export", "Export…", "export")
+                .with(if several {
+                    json!({ "bodies": selected_names })
+                } else if id == 0 {
+                    json!({ "bodies": [], "component": id })
+                } else {
+                    json!({ "bodies": names, "component": id })
+                })
+                .on(has_selected_bodies),
+            act("ui.saveMesh", "Save As Mesh", "export").with(json!({ "bodies": selected_names })).on(has_selected_bodies),
             act("ui.sendToSlicer", "Send to Slicer", "export")
-                .with(json!({ "bodies": names }))
-                .on(!bodies.is_empty() && crate::dialogs_save_mesh::available(app)),
+                .with(json!({ "bodies": selected_names }))
+                .on(has_selected_bodies && crate::dialogs_save_mesh::available(app)),
         ],
     ));
     v.push(Item::sep());
@@ -2195,6 +2523,10 @@ fn component_items(app: &SolveApp, id: u64) -> Vec<Item> {
     }
     if id == 0 {
         v.push(cmd(app, "browser.visibility", app.tr("ui.hide_all_sketches")).with(json!({ "folder": "sketches", "visible": false })));
+        // The matching way back at the same scope, shown when a sketch is hidden (#31115).
+        if sketches_hidden(app) {
+            v.push(cmd(app, "browser.visibility", tr!(app, "ui.show_all_sketches")).with(json!({ "folder": "sketches", "visible": true })));
+        }
     }
     if let Some(item) = isolate_component_item(app, id, &bodies) {
         v.push(item);
@@ -2204,8 +2536,9 @@ fn component_items(app: &SolveApp, id: u64) -> Vec<Item> {
     // New Group makes a group for this component's bodies; no group holds components. With several
     // components selected, this one among them, it is left out: there it read as a way to group
     // the selection, and added an empty group to this component instead (#27732).
-    let picked = &app.tree.picked_components;
-    let several = id != 0 && picked.len() > 1 && picked.contains(&id);
+    if id != 0 && picked.contains(&id) {
+        delete_selected(app, &mut v);
+    }
     let mut organize = Vec::new();
     if !several {
         organize.push(act("ui.newGroup", "New Group", "folder").with(json!({ "component": id })));
@@ -2413,6 +2746,11 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
     if curves.is_empty() && points.is_empty() {
         if dims.len() == 1 {
             v.push(cmd(app, "sketch.toggle_driven", "Toggle Driven Dimension").with(json!({ "constraint": dims[0] })));
+            // A driven dimension without a name gets one here, so another sketch can use what it
+            // measures (#28554).
+            if crate::dim_view::unnamed_driven(app, &dims[0]) {
+                v.push(act("ui.nameDimension", tr!("ui.name_dimension"), "rename").with(json!({ "constraint": dims[0] })));
+            }
             // A circle's or an arc's radius or diameter switches to the other one (#7499).
             let round = |c: usize| matches!(ss.sketch.curves.get(c).map(|c| &c.kind), Some(CurveKind::Circle { .. } | CurveKind::Arc { .. }));
             // So does a distance from a construction line, centreline or axis (#20660).
@@ -2424,7 +2762,9 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
                             || c.link.as_deref().and_then(|k| ss.sketch.link(k)).is_some_and(|k| {
                                 matches!(
                                     k.source,
-                                    solidcraft_engine::sketch::LinkSource::Axis { .. } | solidcraft_engine::sketch::LinkSource::SketchAxis { .. }
+                                    solidcraft_engine::sketch::LinkSource::Axis { .. }
+                                        | solidcraft_engine::sketch::LinkSource::ConstructionAxis { .. }
+                                        | solidcraft_engine::sketch::LinkSource::SketchAxis { .. }
                                 )
                             }))
                 })
@@ -2486,6 +2826,10 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
     }
     if let Some(curve) = crate::sketch_modify_ui::selected_equation(app) {
         v.push(act("ui.editEquationCurve", "Edit Equation Curve", "equation_curve").with(json!({ "curve": curve })));
+    }
+    // An offset curve is a link of the sketch (#22414): its dialog reopens with the link's values.
+    if let Some(link) = crate::dialogs_offset_curve::selected(app) {
+        v.push(act("ui.editOffsetCurve", "Edit Offset Curve", "surface_offset_curve").with(json!({ "link": link })));
     }
     v.push(cmd(app, "sketch.move", "Move/Copy"));
     v.push(cmd(app, "sketch.transform", "Transform").key("G"));
@@ -2654,7 +2998,10 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
     if let [arc] = ents.as_slice()
         && ss.sketch.curve_index(arc).and_then(|i| ss.sketch.curves.get(i)).is_some_and(|c| matches!(c.kind, CurveKind::Arc { .. }))
     {
-        v.push(cmd(app, "sketch.dimension", "Arc Length Dimension").with(json!({ "entities": [arc], "type": "arc_length" })));
+        // D is Sketch Dimension's key, which gives the radius: this row has no key of its own (#31378).
+        let mut length = cmd(app, "sketch.dimension", "Arc Length Dimension").with(json!({ "entities": [arc], "type": "arc_length" }));
+        length.shortcut.clear();
+        v.push(length);
     }
     if curves.len() == 1
         && points.is_empty()
@@ -2809,7 +3156,11 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
     }
     let p = item.params.as_ref().unwrap_or(&Value::Null);
     let bodies = strs(p, "bodies");
-    if crate::context_menu_view::run(app, item, p, &bodies, at) || crate::context_menu_browser::run(app, item, p, &bodies, at) {
+    if crate::context_menu_view::run(app, item, p, &bodies, at)
+        || crate::context_menu_browser::run(app, item, p, &bodies, at)
+        || crate::context_menu_history::run(app, item, p, &bodies, at)
+        || crate::context_menu_selection::run(app, item, p, &bodies, at)
+    {
         return;
     }
     let p = p.clone();
@@ -2818,93 +3169,9 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
             app.start("appearance.library");
         }
         "ui.appBarEdit" => crate::app_bar_custom::run(app, &p),
-        "ui.addNoteHere" => {
-            let at = p.get("anchor").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_f64).collect::<Vec<_>>());
-            if let Some([x, y, z]) = at.as_deref() {
-                crate::model_notes::start_at(app, [*x, *y, *z]);
-            }
-        }
-        "ui.editNote" => {
-            if let Some(note) = id_of(&p, "note") {
-                crate::model_notes::edit(app, note);
-            }
-        }
-        "ui.hideNote" => {
-            if let Some(note) = id_of(&p, "note") {
-                crate::model_notes::hide(app, note);
-            }
-        }
-        "ui.deleteNote" => {
-            if let Some(note) = id_of(&p, "note") {
-                crate::model_notes::delete(app, note);
-            }
-        }
-        "ui.editAnnotation" => {
-            if let Some(id) = id_of(&p, "annotation") {
-                crate::model_gdt::edit(app, id);
-            }
-        }
-        "ui.deleteAnnotation" => {
-            if let Some(id) = id_of(&p, "annotation") {
-                crate::model_gdt::delete(app, id);
-            }
-        }
         "ui.appBarCustomize" | "ui.appBarReset" => app.start(&item.id),
         "ui.repeat" => {
             app.repeat_last();
-        }
-        "ui.selectOther" => {
-            // The list picks instead of the right-click.
-            restore_picked(app, at);
-            let held = app.menu.opened.filter(|(opened, _)| *opened == at).map(|(_, held)| held).unwrap_or_default();
-            crate::select_other::open(app, at, held);
-        }
-        "ui.delete" => delete(app),
-        "ui.removeTubes" => {
-            crate::dialogs_frame::remove_picked(app);
-        }
-        "ui.loftAddConnector" => crate::loft_handles::add_from_menu(app),
-        "ui.togglePlacementDiameter" => {
-            crate::dim_view::toggle_radial_placement(app);
-        }
-        "ui.horizontalConstraint" | "ui.verticalConstraint" => {
-            let selection = app.session.selection.clone();
-            let keep_midpoints = selection.iter().any(|s| matches!(s, Sel::SketchMidpoint { .. }));
-            if app.run("sketch.constraint.horizontal_vertical", p).is_ok() && keep_midpoints {
-                let _ = app.run("select.set", json!({"items": selection}));
-            }
-        }
-        "ui.drawingEdit" => {
-            if let Some(object) = p.get("object").and_then(Value::as_str).and_then(solidcraft_engine::doc::ids::decode) {
-                crate::drawing_workspace::edit(app, object, at);
-            }
-        }
-        "ui.drawingHideBody" => {
-            if let Some(view) = p.get("view").and_then(Value::as_str).and_then(solidcraft_engine::doc::ids::decode)
-                && let Ok(body) =
-                    serde_json::from_value::<solidcraft_engine::doc::drawing_view::HiddenBody>(json!({"path": p["path"], "body": p["body"]}))
-                && let Err(error) = crate::drawing_workspace::hide_body_in_view(app, view, body)
-            {
-                app.set_status(error, true);
-            }
-        }
-        "drawing.view.projected.planned" if item.params.is_some() => {
-            if let Some(parent) = p.get("parent").and_then(Value::as_str).and_then(solidcraft_engine::doc::ids::decode) {
-                crate::drawing_workspace::start_projected(app, parent);
-            }
-        }
-        "ui.finishSketch" => app.finish_sketch(),
-        "ui.cancelSketch" => app.cancel_sketch(),
-        "ui.pasteInPlace" => drop(crate::edit_clipboard::paste_sketch(app, None, crate::edit_clipboard::SketchPaste::InPlace)),
-        "ui.editEquationCurve" => {
-            if let Some(id) = p.get("curve").and_then(Value::as_str) {
-                crate::sketch_modify_ui::edit_equation(app, id);
-            }
-        }
-        "ui.editSketchPattern" => {
-            if let Some(id) = p.get("pattern").and_then(Value::as_str) {
-                crate::sketch_modify_ui::edit_pattern(app, id);
-            }
         }
         "ui.insertOpenDesign" => {
             let (Some(path), name) = (p.get("path").and_then(Value::as_str), p.get("name").and_then(Value::as_str).unwrap_or_default()) else {
@@ -2916,21 +3183,6 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
             crate::dialogs_insert_design::open(app, path, note);
         }
         "ui.insertBrowse" => app.pick_design_to_insert(),
-        "ui.copyMessage" => {
-            if let Some(text) = id_of(&p, "feature").and_then(|f| crate::timeline::feature_message(app, f)) {
-                crate::edit_clipboard::leave_text(app, text);
-            }
-        }
-        "ui.deleteFeatures" | "ui.deleteAfterMarker" => {
-            let ids: Vec<u64> = p.get("features").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect();
-            if !ids.is_empty() {
-                crate::timeline::delete_features(app, ids);
-            }
-        }
-        "ui.tangentChain" => tangent_chain(app),
-        "ui.clear" => drop(app.run("select.clear", json!({}))),
-        // One command for the whole selection: all fixed unless all already are.
-        "ui.fix" => drop(app.run("sketch.constraint.fix", json!({ "entities": strs(&p, "entities") }))),
         "ui.toolbarPin"
         | "ui.toolbarRemove"
         | "ui.toolbarSize"
@@ -2950,28 +3202,6 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                 app.preferences.library_sort = sort;
             }
         }
-        "ui.historyPlayButton" => {
-            if let Err(e) = crate::prefs::set(app, &json!({ "history_play_button": p["show"] })) {
-                app.set_status(e, true);
-            }
-        }
-        "ui.historyTransport" => {
-            if let Some(control) = crate::ui_kit::HistoryTransport::WITH_PLAY.into_iter().find(|c| Some(c.id()) == p["control"].as_str()) {
-                crate::timeline::run_transport(app, control);
-            }
-        }
-        "ui.historyShowHidden" => app.tree.history_show_hidden = p["show"].as_bool().unwrap_or(false),
-        "ui.historyClear" => crate::timeline::clear_history(app),
-        "ui.timeline2dCellDots" | "ui.timeline2dActivation" | "ui.timeline2dUnsuppress" => {
-            let (field, value) = match item.id.as_str() {
-                "ui.timeline2dCellDots" => ("timeline_2d_cell_dots", &p["on"]),
-                "ui.timeline2dActivation" => ("timeline_2d_component_activation", &p["on"]),
-                _ => ("timeline_2d_unsuppress_mode", &p["mode"]),
-            };
-            if let Err(e) = crate::prefs::set(app, &json!({ field: value })) {
-                app.set_status(e, true);
-            }
-        }
         id if matches!(id, "ui.workspace" | "ui.workspace.design" | "ui.workspace.render" | "ui.workspace.drawing")
             || id.starts_with("ui.workspace.plugin:") =>
         {
@@ -2980,7 +3210,6 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                 app.set_status(error, true);
             }
         }
-        "form.refined_weld.remove" if item.params.is_some() => drop(app.run_heavy(&item.id, p)),
         id if item.params.is_some() => {
             let _ = app.run(id, p);
         }
@@ -3012,11 +3241,6 @@ pub(crate) fn remove_history_report(app: &mut SolveApp, out: &Value) {
         tr!("browser.remove_history_done", removed = &count)
     };
     app.set_status(message, !broken.is_empty() || !notes.is_empty());
-}
-
-/// Delete what is selected: sketch entities, features, and bodies (a Remove feature).
-pub fn delete(app: &mut SolveApp) {
-    crate::delete::delete_selection(app);
 }
 
 /// A shortcut key pressed while a menu is open: the row of that menu or of one of its flyouts
@@ -3057,6 +3281,50 @@ pub(crate) fn show_current_keys(app: &SolveApp, list: &mut [Item]) {
     }
 }
 
+/// The construction and origin planes, axes and points in the selection, by name.
+fn selected_origin_names(app: &SolveApp) -> Vec<String> {
+    app.session
+        .selection
+        .iter()
+        .filter_map(|s| match s {
+            Sel::Plane { name, .. } | Sel::Axis { name, .. } | Sel::ConstructionPoint { name, .. } => Some(name.clone()),
+            Sel::Vertex { body, .. } if body.is_empty() => Some("O".to_string()),
+            Sel::Feature { id } => app.session.doc.feature(*id).filter(|f| f.kind.is_construction()).map(|f| f.name.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A name of [`selected_origin_names`] as `browser.visibility` takes it: a construction item goes
+/// by its feature id, as its name may also be a body's (#28152).
+fn origin_item(app: &SolveApp, name: &str) -> Value {
+    match app.session.doc.features.iter().find(|f| f.kind.is_construction() && f.name == name) {
+        Some(f) => json!(f.id),
+        None => json!(name),
+    }
+}
+
+/// Show/Hide on the menu of construction item `id`: every selected construction and origin item
+/// when this one is among them, as V takes them.
+fn construction_visibility_item(app: &SolveApp, id: u64, name: &str) -> Item {
+    let hidden = &app.session.visibility.hidden_origin;
+    let selected = selected_origin_names(app);
+    // By id for a picked feature: another component may have a plane of the same name.
+    let among = app.session.selection.iter().any(|s| match s {
+        Sel::Feature { id: picked } => *picked == id,
+        Sel::Plane { name: picked, feature } | Sel::Axis { name: picked, feature } | Sel::ConstructionPoint { name: picked, feature } => {
+            feature.map_or(picked == name, |f| f == id)
+        }
+        _ => false,
+    });
+    let (keys, show) = if among {
+        (selected.iter().map(|n| origin_item(app, n)).collect(), selected.iter().all(|n| hidden.contains(n)))
+    } else {
+        (vec![json!(id)], hidden.iter().any(|n| n == name))
+    };
+    act("ui.originPart", "Show/Hide", "eye").key("V").with(json!({ "keys": keys, "show": show }))
+}
+
 /// Show/Hide (the V key): what is selected in the viewport or picked in the browser flips its
 /// visibility (bodies, faces' and edges' bodies, sketches and profiles' sketches, construction and origin planes and
 /// axes, components' bodies, canvases, joints' glyphs). When some are shown and some hidden, all are hidden.
@@ -3074,32 +3342,46 @@ pub fn toggle_visibility(app: &mut SolveApp) {
     }
     let mut bodies: Vec<String> = touched_bodies(app);
     for c in app.tree.picked_components.clone() {
-        bodies.extend(component_bodies(app, c));
+        // The component's world bodies through every placement (#30679), as the row's eye and
+        // the menu's Show/Hide name them, not only the design-state names.
+        bodies.extend(crate::browser::bodies_of_component(app, c));
     }
-    // A picked profile stands for its sketch, as a picked face stands for its body (#13026).
+    // A picked feature row stands for the bodies it made, as its eye does (#5099): V on an
+    // Extrude or Fillet row used to do nothing. Sketches and construction items have their own.
+    let made: Vec<u64> = app
+        .session
+        .selection
+        .iter()
+        .filter_map(|s| match s {
+            Sel::Feature { id } => Some(*id),
+            _ => None,
+        })
+        .filter(|id| app.session.doc.feature(*id).is_some_and(|f| !matches!(f.kind, FeatureKind::Sketch { .. }) && !f.kind.is_construction()))
+        .collect();
+    if !made.is_empty() {
+        for name in app.session.feature_bodies(&made, None) {
+            if !bodies.contains(&name) {
+                bodies.push(name);
+            }
+        }
+    }
+    // A picked profile, curve or point stands for its sketch, as a picked face stands for its body (#13026).
     let mut sketches: Vec<u64> = app
         .session
         .selection
         .iter()
         .filter_map(|s| match s {
-            Sel::Feature { id } | Sel::Profile { sketch: id, .. } => Some(*id),
+            Sel::Feature { id }
+            | Sel::Profile { sketch: id, .. }
+            | Sel::ExternalSketchCurve { sketch: id, .. }
+            | Sel::ExternalSketchPoint { sketch: id, .. } => Some(*id),
             _ => None,
         })
         .filter(|id| app.session.doc.feature(*id).is_some_and(|f| matches!(f.kind, FeatureKind::Sketch { .. })))
         .collect();
     sketches.sort_unstable();
     sketches.dedup();
-    let origin: Vec<String> = app
-        .session
-        .selection
-        .iter()
-        .filter_map(|s| match s {
-            Sel::Plane { name } | Sel::Axis { name } | Sel::ConstructionPoint { name } => Some(name.clone()),
-            Sel::Vertex { body, .. } if body.is_empty() => Some("O".to_string()),
-            Sel::Feature { id } => app.session.doc.feature(*id).filter(|f| f.kind.is_construction()).map(|f| f.name.clone()),
-            _ => None,
-        })
-        .collect();
+    let origin = selected_origin_names(app);
     let canvases = app.tree.picked_canvases.clone();
     let joints = app.tree.picked_joints.clone();
     let any_visible = bodies.iter().any(|b| !app.session.visibility.hidden_bodies.contains(b))
@@ -3111,7 +3393,7 @@ pub fn toggle_visibility(app: &mut SolveApp) {
     // One command for the picked bodies, construction items and sketches: the same step the
     // menus run, so hiding from the viewport (V) is undone like any other hide (#2219).
     let mut items: Vec<Value> = bodies.iter().map(|b| json!(b)).collect();
-    items.extend(origin.iter().map(|o| json!(o)));
+    items.extend(origin.iter().map(|name| origin_item(app, name)));
     items.extend(sketches.iter().map(|s| json!(s)));
     if !items.is_empty() {
         let _ = app.run("browser.visibility", json!({ "items": items, "visible": !hide }));
@@ -3168,38 +3450,18 @@ pub fn rename_selection(app: &mut SolveApp, at: Pos2) -> bool {
             Ok(p) => RenameWhat::Component(p.component),
             Err(_) => return false,
         },
-        ([Sel::Plane { name } | Sel::Axis { name } | Sel::ConstructionPoint { name }], [], []) => match app.session.doc.find_feature(name) {
-            Some(f) => RenameWhat::Feature(f.id),
-            None => return false,
-        },
+        ([Sel::Plane { name, feature } | Sel::Axis { name, feature } | Sel::ConstructionPoint { name, feature }], [], []) => {
+            match app.session.doc.find_feature(&Sel::pick_key(name, *feature)) {
+                Some(f) => RenameWhat::Feature(f.id),
+                None => return false,
+            }
+        }
         ([], [c], []) => RenameWhat::Component(*c),
         ([], [], [c]) => RenameWhat::Canvas(*c),
         _ => return false,
     };
     start_rename(app, what, at);
     true
-}
-
-/// Add the edges that continue the selected edges smoothly to the selection.
-fn tangent_chain(app: &mut SolveApp) {
-    let st = crate::open_meshing::session_world(&app.session);
-    let mut out: Vec<Sel> = Vec::new();
-    for s in &app.session.selection {
-        let Sel::Edge { body, index, .. } = s else { continue };
-        let Some(b) = st.body(body) else { continue };
-        let m = b.mesh();
-        for i in m.tangent_chain(*index, solidcraft_engine::geom::TANGENT_CHAIN) {
-            let Some(e) = m.edges.get(i) else { continue };
-            let Some(mid) = e.get(e.len() / 2).copied() else { continue };
-            let x = Sel::Edge { body: body.clone(), index: i, point: mid };
-            if !out.iter().any(|y| matches!(y, Sel::Edge { body: bb, index: ii, .. } if bb == body && *ii == i)) {
-                out.push(x);
-            }
-        }
-    }
-    if !out.is_empty() {
-        let _ = app.run("select.set", json!({ "items": out }));
-    }
 }
 
 pub fn start_rename(app: &mut SolveApp, what: RenameWhat, at: Pos2) {
@@ -3327,8 +3589,10 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
             _ => false,
         };
         let line = if over_view { crate::drawing_sheet_page::line_under(app, at) } else { None };
+        let cell = title_cell_under(app, at);
         open_on_sheet(app, at, held, under);
         app.menu.drawing_line = line;
+        app.menu.title_cell = cell;
         return;
     }
     if crate::viewport::view_gizmo_at(app, at) {
@@ -3347,6 +3611,13 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
         && let Some(id) = crate::model_annotations::drawn_at(at)
     {
         return open_for(app, at, Target::Annotation { id });
+    }
+    // And an annotation plane's dimension text: its menu deletes it (#29110).
+    if app.session.active_sketch.is_none()
+        && app.dialog.is_none()
+        && let Some((plane, id)) = crate::dim_view::plane_dimension_at(at)
+    {
+        return open_for(app, at, Target::PlaneDimension { plane, id });
     }
     app.menu.opened = Some((at, held));
     app.menu.picked = None;
@@ -3368,11 +3639,11 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
     };
     // A right-click leaves a plane unselected, but the menu offers a sketch on it.
     app.menu.plane = under.as_ref().and_then(|sel| match sel {
-        Sel::Plane { name } => Some(name.clone()),
+        Sel::Plane { name, .. } => Some(name.clone()),
         _ => None,
     });
     app.menu.axis = match &under {
-        Some(Sel::Axis { name }) => Some(name.clone()),
+        Some(Sel::Axis { name, .. }) => Some(name.clone()),
         _ => None,
     };
     app.menu.ink_sketch = under.as_ref().and_then(|sel| crate::brush_3d::stroke_sketch(app, sel));
@@ -3441,6 +3712,7 @@ pub(crate) fn open_on_sheet(app: &mut SolveApp, at: Pos2, held: crate::tool_modi
     app.menu.profile_sketch = None;
     app.menu.plane = None;
     app.menu.drawing_line = None;
+    app.menu.title_cell = None;
     crate::select_other::close(app);
     if let Some(sel) = under {
         let before = app.session.selection.clone();
@@ -3452,7 +3724,7 @@ pub(crate) fn open_on_sheet(app: &mut SolveApp, at: Pos2, held: crate::tool_modi
 }
 
 /// Restore the selection made automatically when opening a right-click menu at `at`.
-fn restore_picked(app: &mut SolveApp, at: Pos2) {
+pub(crate) fn restore_picked(app: &mut SolveApp, at: Pos2) {
     if let Some(picked) = app.menu.picked.take()
         && picked.at == at
         && app.session.selection == picked.made
@@ -3595,7 +3867,9 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         | Target::InsertDesign
         | Target::EditSketch
         | Target::VisualStyle
+        | Target::DragScope
         | Target::RestoreView
+        | Target::SetViewOrientation
         | Target::ViewTool
         | Target::SelectionFilter
         | Target::SelectionMode
@@ -3619,6 +3893,8 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         Target::Annotation { id } => {
             doc.annotations.planes.iter().any(|p| p.frames.iter().any(|f| f.id == *id) || p.datums.iter().any(|d| d.id == *id))
         }
+        Target::AnnotationPlane { id } => doc.annotations.plane(*id).is_some(),
+        Target::PlaneDimension { plane, id } => doc.annotations.plane(*plane).is_some_and(|p| p.sketch.constraints.iter().any(|c| &c.id == id)),
         Target::SketchGroup { sketch, group } => doc.sketch(*sketch).is_ok_and(|sk| sk.groups.iter().any(|b| &b.id == group)),
         // Construction geometry, as the browser's Construction folder lists it.
         Target::Plane { id } => doc.feature(*id).is_some_and(|f| f.kind.is_construction()),
@@ -3656,6 +3932,8 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         Target::Analysis => !app.session.section.is_empty() || !app.session.section_hidden.is_empty() || !doc.saved_sections.is_empty(),
         Target::SavedSection { name } => doc.saved_sections.iter().any(|s| s.name == *name),
         Target::FrameTubes => matches!(app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::Frame(m)) if !m.picked_tubes.is_empty()),
+        // The list is the one selected view's: it goes with that selection.
+        Target::ViewToSheet { .. } => crate::drawing_sheet_page::selected_drawing_view(app).is_some(),
         Target::LoftOutline => crate::loft_handles::menu_valid(app),
     };
     if found {
@@ -3964,6 +4242,27 @@ fn workspace_rows(list: Vec<Item>) -> Vec<Item> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
+
+    /// #28152: Show/Hide on a construction row changes only the plane when a body has its name,
+    /// from the plane's own menu and from its Features row menu.
+    #[test]
+    fn show_hide_on_a_plane_sharing_a_bodys_name_changes_only_the_plane() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Top Plate"})).unwrap();
+        let plane = h.app.run("construct.plane.offset", json!({"base": {"face": [5, 5, 10]}, "offset": 2, "name": "Top Plate"})).unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        for menu in [plane_items(&h.app, plane), feature_items(&h.app, plane)] {
+            let item = menu.into_iter().find(|i| i.id == "ui.originPart").expect("a Show/Hide item");
+            run_item(&mut h.app, &item, Pos2::ZERO);
+            assert_eq!(h.app.session.visibility.hidden_origin, ["Top Plate"]);
+            assert!(h.app.session.body_visible("Top Plate"), "the body stays shown");
+            let item = plane_items(&h.app, plane).into_iter().find(|i| i.id == "ui.originPart").unwrap();
+            run_item(&mut h.app, &item, Pos2::ZERO);
+            assert!(h.app.session.visibility.hidden_origin.is_empty());
+        }
+    }
 
     #[test]
     fn view_family_handles_its_menu_items() {
@@ -4007,6 +4306,8 @@ mod tests {
             "ui.updateView",
             "ui.folderVisible",
             "ui.groupContentsVisible",
+            "ui.bodiesFolderVisible",
+            "ui.sketchesFolderVisible",
             "ui.originAll",
             "ui.originPart",
             "ui.lookAt",
@@ -4356,6 +4657,23 @@ mod tests {
         assert!((applied.yaw - 0.7).abs() < 1e-9 && (applied.pitch - 0.3).abs() < 1e-9, "{applied:?}");
     }
 
+    /// Set View Orientation started on its own sent `view.frame` with no options and showed its
+    /// refusal (#29855): it offers Set as and Reset instead.
+    #[test]
+    fn set_view_orientation_start_offers_its_choices_not_an_error() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.status = None;
+        h.call("ui.start", json!({"command":"view.frame"}));
+        let error = |h: &crate::scenario::Harness| h.app.status.as_ref().is_some_and(|(_, _, error)| *error);
+        assert!(!error(&h), "{:?}", h.app.status);
+        assert_eq!(h.app.menu.target, Target::SetViewOrientation);
+        let rows = items(&h.app, &Target::SetViewOrientation);
+        assert_eq!(rows.len(), 2);
+        run_item(&mut h.app, &rows[1], Pos2::ZERO);
+        assert!(!error(&h), "{:?}", h.app.status);
+    }
+
     #[test]
     fn browser_component_row_activates_its_component_through_run_item() {
         let mut h = crate::scenario::Harness::new();
@@ -4364,6 +4682,30 @@ mod tests {
         let activate = items(&h.app, &Target::Component { id: component }).into_iter().find(|item| item.id == "ui.activate").unwrap();
         run_item(&mut h.app, &activate, Pos2::ZERO);
         assert_eq!(h.app.session.active_component, component);
+    }
+
+    #[test]
+    fn viewport_clear_row_clears_the_selection_through_run_item() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let body = h.app.session.model.state().bodies[0].name.clone();
+        h.app.run("select.set", json!({"items": [Sel::Body { name: body }]})).unwrap();
+        assert!(!h.app.session.selection.is_empty());
+        let clear = items(&h.app, &Target::Viewport).into_iter().find(|item| item.id == "ui.clear").unwrap();
+        run_item(&mut h.app, &clear, Pos2::ZERO);
+        assert!(h.app.session.selection.is_empty());
+    }
+
+    #[test]
+    fn history_controls_toggle_hidden_entries_through_run_item() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("component.create", json!({"name": "Bracket", "activate": false})).unwrap();
+        h.app.run("component.hide_history", json!({"component": "Bracket"})).unwrap();
+        for show in [true, false] {
+            let toggle = items(&h.app, &Target::HistoryControls).into_iter().find(|item| item.id == "ui.historyShowHidden").unwrap();
+            run_item(&mut h.app, &toggle, Pos2::ZERO);
+            assert_eq!(h.app.tree.history_show_hidden, show);
+        }
     }
 
     /// #18263: a Browser row's menu frames that row, whichever bodies were selected before.
@@ -4515,8 +4857,10 @@ mod tests {
         assert!(!error(&h), "{:?}", h.app.status);
         assert_eq!(h.app.menu.target, Target::SelectionMode);
         let menu = describe(&h.app);
-        let labels: Vec<_> = menu["items"].as_array().unwrap().iter().map(|i| i["label"].as_str().unwrap().to_owned()).collect();
-        assert_eq!(labels, ["Faces & edges", "Bodies", "Features", "Parts", "Components", "Sketch geometry"]);
+        let labels: Vec<_> =
+            menu["items"].as_array().unwrap().iter().filter_map(|i| i["label"].as_str().filter(|l| !l.is_empty()).map(str::to_owned)).collect();
+        // The six modes, then whether a click on a face also shows its dimensions (#6642).
+        assert_eq!(labels, ["Faces & edges", "Bodies", "Features", "Parts", "Components", "Sketch geometry", "Show dimensions on click"]);
         let current = |h: &crate::scenario::Harness| {
             items(&h.app, &Target::SelectionMode).iter().filter(|i| i.checked == Some(true)).map(|i| i.label.clone()).collect::<Vec<_>>()
         };
@@ -4527,6 +4871,12 @@ mod tests {
         h.call("ui.start", json!({"command":"select.mode"}));
         assert_eq!(current(&h), ["Parts"]);
         assert!(!error(&h));
+        // The row switches it, off by default, and is ticked while it is on.
+        assert!(!h.app.preferences.dimensions_on_face_click);
+        h.call("ui.menuPick", json!({"item":"Show dimensions on click"}));
+        assert!(h.app.preferences.dimensions_on_face_click);
+        h.call("ui.start", json!({"command":"select.mode"}));
+        assert_eq!(current(&h), ["Parts", "Show dimensions on click"]);
         assert!(h.app.session.undo.is_empty(), "what a click picks is not a design edit");
     }
 
@@ -4603,7 +4953,11 @@ mod tests {
                 .map(|i| sk.curves[i].id.clone())
         }
         .expect("the box's edge along y = 0 is projected");
-        assert!(h.app.run("sketch.trim", json!({"curve":edge,"at":[cut.x,cut.y]})).is_err(), "a linked edge is not trimmed");
+        // Trim cuts a live copy of a projected edge and hides the edge itself (#8979); undo brings
+        // the edge back so Break Link below starts from the whole projection.
+        let live = h.app.run("sketch.trim", json!({"curve":edge,"at":[cut.x,cut.y]})).unwrap();
+        assert_eq!(live["result"]["follows"], json!(edge), "a linked edge is trimmed live: {live}");
+        h.app.run("edit.undo", json!({})).unwrap();
 
         h.call("ui.view", json!({"view":"top"}));
         h.app.cam.distance = 80.0;
@@ -4814,7 +5168,7 @@ mod tests {
         let [a, b] = outputs.as_slice() else { panic!("two offset lines: {offset}") };
         let corner = ids(a).into_iter().find(|p| ids(b).contains(p)).expect("the offset lines share their corner");
         let corner = sk.point(corner).unwrap();
-        assert!((corner.x - 25.0).hypot(corner.y - 5.0) > 2.0, "the offset corner is apart: {corner:?}");
+        assert!((corner.x - 25.0).det_hypot(corner.y - 5.0) > 2.0, "the offset corner is apart: {corner:?}");
         h.call("ui.view", json!({"view":"top"}));
         h.app.cam.distance = 80.0;
         h.settle();
@@ -6041,6 +6395,37 @@ mod workspace_menu_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Set as from a camera still in another frame than the design's (a named view saved before
+    /// the design had one, applied, until the next frame follows it): the menu sends the view in the
+    /// design's frame, so the face set is the one on screen, and the item judges the same view.
+    #[test]
+    fn set_as_from_a_camera_in_another_frame_sets_the_face_on_screen() {
+        use cad_values::Vec3;
+        use solidcraft_viewport::{Camera, StandardView};
+        let mut h = crate::scenario::Harness::new();
+        h.call("engine.execute", json!({"command": "solid.box", "params": {"length": 20, "width": 10, "height": 5}}));
+        let mut right = Camera::default();
+        right.set_view(StandardView::Right);
+        right.pitch = 0.2;
+        h.call("engine.execute", json!({"command": "view.frame", "params": {"set": "front", "camera": right}}));
+        let frame = h.app.session.doc.view_frame;
+        assert!(frame.is_some());
+        // Looking from +Y about the up axis, no design frame: the Back view there.
+        let mut back = Camera::default();
+        back.set_view(StandardView::Back);
+        h.app.cam = back;
+        assert!(h.app.cam.back().dist(Vec3::Y) < 1e-9 && h.app.cam.frame.is_none());
+        let rows = items(&h.app, &Target::ViewGizmo);
+        let set_as = rows.iter().find(|i| i.label == "Set as").expect("a Set as row");
+        let front = set_as.children.iter().find(|c| c.label == "Front").expect("a Front row");
+        assert!(front.enabled);
+        let params = front.params.clone().expect("the row's parameters");
+        assert_eq!(params["camera"]["frame"], serde_json::to_value(frame).unwrap(), "{params}");
+        let r = h.app.run("view.frame", params).expect("Set as Front");
+        assert_eq!(r["front"], json!([0.0, 1.0, 0.0]), "the face on screen becomes FRONT: {r}");
+    }
+
     /// #26227: selecting a circle or arc with exactly one radial dimension offers Toggle Radius /
     /// Diameter in its context menu and via shortcut/command search; 0 or 2+ radial dimensions
     /// never guess.
@@ -6158,5 +6543,21 @@ mod workspace_menu_tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #31156: the top row's Export… names no bodies, so a STEP keeps the assembly; a
+    /// component's names its own.
+    #[test]
+    fn the_top_rows_export_names_no_bodies() {
+        fn params(items: &[Item]) -> Option<Value> {
+            items.iter().find_map(|i| if i.id == "ui.export" { i.params.clone() } else { params(&i.children) })
+        }
+        let mut h = crate::scenario::Harness::new();
+        let part = h.app.run("component.create", json!({"name": "Part"})).unwrap()["component"].as_u64().unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.frames(2);
+        assert_eq!(params(&component_items(&h.app, 0, None)).unwrap()["bodies"], json!([]));
+        assert_eq!(params(&component_items(&h.app, part, None)).unwrap()["bodies"].as_array().map(Vec::len), Some(1));
     }
 }

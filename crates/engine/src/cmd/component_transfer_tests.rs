@@ -1,4 +1,5 @@
 use super::*;
+use cad_geom::det::DetMath;
 use solidcraft_derive::json;
 
 fn run(s: &mut Session, command: &str, params: Value) -> Value {
@@ -313,7 +314,7 @@ fn assert_transferred_bores(s: &Session, component: u64, centers_y: &[f64]) {
         let Some(FaceSurface::Cylinder { origin, axis, radius }) = face_surface(&plate.body, face) else { continue };
         assert!((radius - 2.0).abs() < 1e-6, "bore radius {radius}");
         assert!((axis.z.abs() - 1.0).abs() < 1e-9, "bore axis {axis:?}");
-        let at = centers_y.iter().position(|y| (origin.x - 9.0).hypot(origin.y - y) < 1e-6);
+        let at = centers_y.iter().position(|y| (origin.x - 9.0).det_hypot(origin.y - y) < 1e-6);
         found[at.unwrap_or_else(|| panic!("unexpected world bore axis at {origin:?}, expected y = {centers_y:?}"))] = true;
     }
     assert!(found.iter().all(|&present| present), "missing a world bore axis at y = {centers_y:?}: {found:?}");
@@ -632,6 +633,23 @@ fn move_features_keeps_the_world_and_the_attachment_in_the_active_component() {
     assert_eq!(anchor.map(|a| (a.component, a.path)), Some((part, s.doc.first_path(part))));
 }
 
+#[test]
+fn split_body_keeps_its_name_point_when_only_the_split_moves() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[4, -5], [4, 25]], "ids": ["cut"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let split = run(&mut s, "solid.split_body", json!({"body": "Block", "sketch": sketch, "line": "cut", "keep_name_at": [2, 2, 2]}))["feature"]
+        .as_u64()
+        .unwrap();
+    let part = run(&mut s, "component.create", json!({"name": "Destination"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": part["occurrence"], "translate": [100, 0, 0], "capture": true, "move_grounded": true}));
+    run(&mut s, "component.move_features", json!({"features": [split], "component": part["component"]}));
+    let named = s.world_state().unwrap().body("Block").unwrap().body.exact_bounds().unwrap();
+    assert!(named.min.x.abs() < 1e-6 && (named.max.x - 4.0).abs() < 1e-6, "{named:?}");
+}
+
 /// A plane built square to a line carries two picks of the model. Moving its feature into a
 /// placed component re-expresses both picks in the component's frame, so the plane keeps its
 /// place in the world (#11134).
@@ -646,6 +664,27 @@ fn move_features_re_expresses_a_square_to_line_planes_picks() {
     let after = crate::view::construction_planes(&s).into_iter().find(|(_, n, _)| n == "Ward").unwrap().2;
     assert!(after.origin.dist(before.origin) < 1e-9, "the plane moved: {before:?} -> {after:?}");
     assert!(after.normal().dist(before.normal()) < 1e-9, "the plane turned: {before:?} -> {after:?}");
+}
+
+/// A Move of bodies moved into a turned component keeps moving them the same way in the world:
+/// its distance turns into the component's axes with it, as its pivot and axis do.
+#[test]
+fn move_features_turns_a_moves_distance_into_a_turned_component() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "A", "name": "BoxA"}));
+    run(&mut s, "solid.move", json!({"bodies": ["A"], "translate": [10, 0, 0], "name": "Shift"}));
+    let part = run(&mut s, "component.create", json!({"name": "Part", "activate": false}))["component"].as_u64().unwrap();
+    let placed = s.doc.occurrence_of(part).map(|o| o.id).unwrap();
+    // Part turned a quarter turn about Z and moved 100 mm along X.
+    run(
+        &mut s,
+        "occurrence.move",
+        json!({"occurrence": placed, "translate": [100, 0, 0], "axis": [0, 0, 1], "angle": "90 deg", "capture": true, "move_grounded": true}),
+    );
+    // The 10 mm cube at the origin, moved 10 mm along X.
+    assert_eq!(world_corners(&s), [[10.0, 0.0, 0.0]]);
+    run(&mut s, "component.move_features", json!({"features": ["BoxA", "Shift"], "component": part}));
+    assert_eq!(world_corners(&s), [[10.0, 0.0, 0.0]], "the cube is where it was in the world");
 }
 
 /// Moved without its body, or with the body moved from under it, a feature would break: the move
@@ -958,7 +997,7 @@ fn a_new_box_in_a_turned_component_is_square_to_the_component() {
     let feature = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Box { .. })).unwrap();
     assert!(matches!(feature.kind, solidcraft_doc::FeatureKind::Box { turn: None, .. }), "a new box carries no turn: {:?}", feature.kind);
     let bounds = s.world_state().unwrap().body("Cube").unwrap().mesh().bounds();
-    let span = 10.0 * (30f64.to_radians().cos() + 30f64.to_radians().sin());
+    let span = 10.0 * (30f64.to_radians().det_cos() + 30f64.to_radians().det_sin());
     let (dx, dy, dz) = (bounds.max.x - bounds.min.x, bounds.max.y - bounds.min.y, bounds.max.z - bounds.min.z);
     assert!(
         (dx - 10.0).abs() < 1e-6 && (dy - span).abs() < 1e-6 && (dz - span).abs() < 1e-6,
@@ -998,6 +1037,38 @@ fn editing_a_moved_box_keeps_its_turn_and_its_bore() {
     assert_eq!(probe(45.0, 8.0), Inside, "the lengthened end is material");
 }
 
+/// Editing a wedge that was moved into a turned component keeps its turn instead of swinging it
+/// back square to the component.
+#[test]
+fn editing_a_moved_wedge_keeps_its_turn() {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "solid.wedge",
+        json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 20, "top_x_min": 0, "top_x_max": 20, "top_z_min": 0, "top_z_max": 0, "body_name": "Ramp"}),
+    );
+    let part = run(&mut s, "component.create", json!({"name": "Destination", "grounded": false}));
+    let component = part["component"].as_u64().unwrap();
+    run(&mut s, "occurrence.move", json!({"occurrence": part["occurrence"], "axis": [0, 0, 1], "angle": "30 deg"}));
+    let wedge_id = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Wedge { .. })).unwrap().id;
+    let wedge_name = s.doc.feature(wedge_id).unwrap().name.clone();
+    run(&mut s, "component.move_features", json!({"features": [wedge_id], "to": component}));
+    let turn_of = |s: &Session| match &s.doc.feature(wedge_id).unwrap().kind {
+        solidcraft_doc::FeatureKind::Wedge { turn, .. } => *turn,
+        _ => None,
+    };
+    let before = turn_of(&s);
+    assert!(before.is_some(), "moving the wedge into a turned component records its turn");
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": wedge_name, "command": "solid.wedge", "params": {"corner": [0, 0, 0], "length": 30, "width": 20, "height": 20, "top_x_min": 0, "top_x_max": 30, "top_z_min": 0, "top_z_max": 0, "body_name": "Ramp"}}),
+    );
+    assert_eq!(turn_of(&s), before, "editing the wedge keeps its turn");
+    let vol = s.world_state().unwrap().body("Ramp").unwrap().measure().unwrap().volume;
+    assert!((vol - 6000.0).abs() < 1e-6, "lengthened wedge volume: {vol}");
+}
+
 /// The step that puts a new feature's world geometry into the active component's frame
 /// (`to_active_frame_geometry`) leaves a box square to the component: its corner moves, its turn
 /// stays as it was (none for a new box). Only a move or paste turns a box.
@@ -1032,7 +1103,7 @@ fn a_box_turn_must_be_a_rotation() {
         _ => None,
     };
     let rot_x = |deg: f64| {
-        let (sin, cos) = deg.to_radians().sin_cos();
+        let (sin, cos) = deg.to_radians().det_sin_cos();
         json!([[1, 0, 0, 0], [0, cos, sin, 0], [0, -sin, cos, 0], [0, 0, 0, 1]])
     };
     let (mut s, component) = moved_bored_plate(Some(30.0), true);
@@ -1097,7 +1168,7 @@ fn a_box_turn_must_be_a_rotation() {
 }
 
 fn rot_x_matrix(deg: f64) -> solidcraft_doc::Mat {
-    let (sin, cos) = deg.to_radians().sin_cos();
+    let (sin, cos) = deg.to_radians().det_sin_cos();
     [[1.0, 0.0, 0.0, 0.0], [0.0, cos, sin, 0.0], [0.0, -sin, cos, 0.0], [0.0, 0.0, 0.0, 1.0]]
 }
 
@@ -1266,4 +1337,117 @@ fn a_box_turn_of_the_wrong_shape_is_refused_naming_turn() {
     // `null` is no turn, as older files wrote it.
     let e = solidcraft_doc::Document::from_json(&with_saved_turn(&saved, &Value::Null));
     assert!(e.is_ok(), "null is no turn: {:?}", e.err());
+}
+
+/// #29442: moving a part into another component updates placement paths held by a Mirror feature
+/// (alone or moved together with the part), keeping the mirror working and in its world place.
+#[test]
+fn reparenting_a_part_updates_mirror_placements_and_preserves_world_position() {
+    let mut s = Session::default();
+    let _made = run(
+        &mut s,
+        "solid.box",
+        json!({
+            "length": 20, "width": 10, "height": 5, "corner": [10, 0, 0],
+            "operation": "new_component", "component_name": "Part", "body_name": "PartBody"
+        }),
+    );
+    let part_occ = s.doc.occurrences.iter().find(|o| o.name.starts_with("Part")).unwrap().id;
+    let mirror = run(&mut s, "solid.mirror", json!({"bodies": ["PartBody"], "plane": "YZ", "placements": [[part_occ]]}))["feature"].as_u64().unwrap();
+    let group = run(&mut s, "component.create", json!({"name": "Group", "parent": 0, "activate": false}));
+    let (group_comp, group_occ) = (group["component"].as_u64().unwrap(), group["occurrence"].as_u64().unwrap());
+    let corners = world_corners(&s);
+
+    run(&mut s, "browser.reparent", json!({"occurrences": [[part_occ]], "component": "Group"}));
+    assert_eq!(s.doc.occurrences.iter().find(|o| o.id == part_occ).map(|o| o.parent), Some(group_comp));
+    assert!(s.model.result(mirror).is_some_and(|r| r.error.is_none()), "{:?}", s.model.result(mirror));
+    let FeatureKind::Mirror { placements, .. } = &s.doc.feature(mirror).unwrap().kind else { panic!("expected mirror") };
+    assert_eq!(placements, &vec![vec![group_occ, part_occ]]);
+    assert_eq!(world_corners(&s), corners);
+}
+
+#[test]
+fn reparenting_a_part_and_its_mirror_into_a_moved_group_keeps_mirror_in_place() {
+    let mut s = Session::default();
+    let _made = run(
+        &mut s,
+        "solid.box",
+        json!({
+            "length": 20, "width": 10, "height": 5, "corner": [10, 0, 0],
+            "operation": "new_component", "component_name": "Part", "body_name": "PartBody"
+        }),
+    );
+    let part_occ = s.doc.occurrences.iter().find(|o| o.name.starts_with("Part")).unwrap().id;
+    let mirror = run(&mut s, "solid.mirror", json!({"bodies": ["PartBody"], "plane": "YZ", "placements": [[part_occ]]}))["feature"].as_u64().unwrap();
+    let group = run(&mut s, "component.create", json!({"name": "Group", "parent": 0, "activate": false}));
+    let (group_comp, group_occ) = (group["component"].as_u64().unwrap(), group["occurrence"].as_u64().unwrap());
+    run(&mut s, "occurrence.move", json!({"occurrence": group_occ, "translate": [50, 20, 0]}));
+    let corners = world_corners(&s);
+
+    run(&mut s, "browser.reparent", json!({"occurrences": [[part_occ]], "features": ["Mirror1"], "component": "Group"}));
+    assert_eq!(s.doc.feature(mirror).map(|f| f.component), Some(group_comp));
+    let FeatureKind::Mirror { placements, .. } = &s.doc.feature(mirror).unwrap().kind else { panic!("expected mirror") };
+    assert_eq!(placements, &vec![vec![group_occ, part_occ]]);
+    assert_eq!(world_corners(&s), corners);
+}
+
+#[test]
+fn reparenting_ancestor_and_pattern_placements_and_mirror_face_plane_rebase_cleanly() {
+    let mut s = Session::default();
+    let sub = run(&mut s, "component.create", json!({"name": "Sub", "activate": true}));
+    let (sub_comp, sub_occ) = (sub["component"].as_u64().unwrap(), sub["occurrence"].as_u64().unwrap());
+    let _part = run(
+        &mut s,
+        "solid.box",
+        json!({
+            "length": 10, "width": 10, "height": 5, "corner": [10, 0, 0],
+            "operation": "new_component", "component_name": "Part", "body_name": "SeedBody"
+        }),
+    );
+    let part_occ = s.doc.occurrences.iter().find(|o| o.name.starts_with("Part")).unwrap().id;
+    run(&mut s, "component.activate", json!({"component": 0}));
+
+    // Body Mirror referencing [sub_occ, part_occ]
+    let mirror =
+        run(&mut s, "solid.mirror", json!({"bodies": ["SeedBody"], "plane": {"face": [10, 5, 2.5]}, "placements": [[sub_occ, part_occ]]}))["feature"]
+            .as_u64()
+            .unwrap();
+
+    // Body Pattern referencing [sub_occ, part_occ] with a skipped member carrying the body path
+    let mut pat_params = json!({
+        "bodies": ["SeedBody"],
+        "dir1": [0, 1, 0],
+        "count1": 3,
+        "spacing1": 20,
+        "placements": [[sub_occ, part_occ]]
+    });
+    let markers = s.pattern_markers("solid.pattern.rectangular", &pat_params).unwrap();
+    let skipped = markers
+        .iter()
+        .find(|m| matches!(m.member.2, solidcraft_doc::PatternMemberKey::Stable(solidcraft_doc::PatternMemberIdentity::Body { .. })))
+        .expect("expected body pattern marker with path identity");
+    pat_params["skip_members"] = json!([skipped.member]);
+    let pat = run(&mut s, "solid.pattern.rectangular", pat_params)["feature"].as_u64().unwrap();
+
+    let group = run(&mut s, "component.create", json!({"name": "Group", "parent": 0, "activate": false}));
+    let (group_comp, group_occ) = (group["component"].as_u64().unwrap(), group["occurrence"].as_u64().unwrap());
+    let corners = world_corners(&s);
+
+    run(&mut s, "browser.reparent", json!({"occurrences": [[sub_occ]], "component": "Group"}));
+    assert_eq!(s.doc.occurrences.iter().find(|o| o.id == sub_occ).map(|o| o.parent), Some(group_comp));
+    let _ = sub_comp;
+    assert!(s.model.result(mirror).is_some_and(|r| r.error.is_none()), "{:?}", s.model.result(mirror));
+    assert!(s.model.result(pat).is_some_and(|r| r.error.is_none()), "{:?}", s.model.result(pat));
+    let FeatureKind::Mirror { placements: m_placements, .. } = &s.doc.feature(mirror).unwrap().kind else { panic!("expected mirror") };
+    assert_eq!(m_placements, &vec![vec![group_occ, sub_occ, part_occ]]);
+    let FeatureKind::Pattern { placements: p_placements, pattern, .. } = &s.doc.feature(pat).unwrap().kind else { panic!("expected pattern") };
+    assert_eq!(p_placements, &vec![vec![group_occ, sub_occ, part_occ]]);
+    if let solidcraft_doc::PatternKind::Rectangular { skip_members, .. } = pattern {
+        for member in skip_members {
+            if let solidcraft_doc::PatternMemberKey::Stable(solidcraft_doc::PatternMemberIdentity::Body { path, .. }) = &member.2 {
+                assert_eq!(path, &vec![group_occ, sub_occ, part_occ]);
+            }
+        }
+    }
+    assert_eq!(world_corners(&s), corners);
 }

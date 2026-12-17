@@ -2,6 +2,8 @@
 //! copy of its profile, never only a name, so a later change to a built-in can't change how an
 //! old drawing reads; `differs_from_library` reports such a change and never applies it.
 
+use std::sync::LazyLock;
+
 use serde::{Deserialize, Serialize};
 
 use crate::display_units::{DecimalMarker, DimensionStyle, MAX_DECIMALS, NumberFormat};
@@ -27,6 +29,9 @@ pub struct DraftingProfile {
     /// The standard and edition it follows, or empty for a house profile.
     pub edition: String,
     pub number: NumberFormat,
+    /// Length units other than millimetres keep trailing zeros even when `number` drops them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trailing_zeros_outside_mm: bool,
     /// The decimals a new length, angle or tolerance gets (a dimension may set its own).
     pub length_decimals: u8,
     pub angle_decimals: u8,
@@ -47,6 +52,31 @@ impl Default for DraftingProfile {
 }
 
 impl DraftingProfile {
+    /// A saved or commanded profile is an object, including its nested struct records.
+    /// Serde's positional struct arrays are not this wire format: future representations must
+    /// remain unreadable and retained, rather than being silently normalized on save.
+    pub fn from_record(value: serde_json::Value) -> Result<Self> {
+        let object = value.as_object().ok_or_else(|| invalid("a drafting profile is an object"))?;
+        if object.get("number").is_some_and(|number| !number.is_object()) {
+            return Err(invalid("a drafting profile's number format is an object"));
+        }
+        if let Some(serde_json::Value::Object(tolerance)) = object.get("general_tolerance") {
+            for record in tolerance.values() {
+                let record = record.as_object().ok_or_else(|| invalid("a general tolerance record is an object"))?;
+                for key in ["linear", "ranges"] {
+                    if let Some(serde_json::Value::Array(rows)) = record.get(key)
+                        && rows.iter().any(|row| !row.is_object())
+                    {
+                        return Err(invalid("a general tolerance row is an object"));
+                    }
+                }
+            }
+        }
+        let profile: Self = serde_json::from_value(value).map_err(|e| invalid(&format!("invalid drafting profile: {e}")))?;
+        profile.validate()?;
+        Ok(profile)
+    }
+
     fn new(id: &str, name: &str, edition: &str, number: NumberFormat, repeat: Repeat) -> DraftingProfile {
         DraftingProfile {
             id: id.into(),
@@ -54,6 +84,7 @@ impl DraftingProfile {
             name: name.into(),
             edition: edition.into(),
             number,
+            trailing_zeros_outside_mm: false,
             length_decimals: 2,
             angle_decimals: 2,
             tolerance_decimals: 2,
@@ -66,12 +97,28 @@ impl DraftingProfile {
     /// comma. ASME's zero rules (millimetres: a leading zero, no trailing zeros) and `4X` are
     /// general knowledge, not read from the standard: data, no claim of conformance.
     pub fn library() -> Vec<DraftingProfile> {
-        let point = NumberFormat::default();
-        vec![
-            DraftingProfile::default(),
-            DraftingProfile::new("iso_129_1", "ISO 129-1", "ISO 129-1:2018", NumberFormat { marker: DecimalMarker::Comma, ..point }, Repeat::Times),
-            DraftingProfile::new("asme_y14_5", "ASME Y14.5", "ASME Y14.5-2018", NumberFormat { trailing_zeros: false, ..point }, Repeat::X),
-        ]
+        Self::built_ins().to_vec()
+    }
+
+    pub(crate) fn built_ins() -> &'static [DraftingProfile; 3] {
+        static PROFILES: LazyLock<[DraftingProfile; 3]> = LazyLock::new(|| {
+            let point = NumberFormat::default();
+            [
+                DraftingProfile::default(),
+                DraftingProfile::new(
+                    "iso_129_1",
+                    "ISO 129-1",
+                    "ISO 129-1:2018",
+                    NumberFormat { marker: DecimalMarker::Comma, ..point },
+                    Repeat::Times,
+                ),
+                DraftingProfile {
+                    trailing_zeros_outside_mm: true,
+                    ..DraftingProfile::new("asme_y14_5", "ASME Y14.5", "ASME Y14.5-2018", NumberFormat { trailing_zeros: false, ..point }, Repeat::X)
+                },
+            ]
+        });
+        &PROFILES
     }
 
     /// A profile read from a file or a command: what each field may hold.

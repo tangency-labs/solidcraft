@@ -20,6 +20,7 @@
 //! no option. The handles are published as `frame_anchor:<anchor>`, `frame_anchor:position`,
 //! `frame_anchor:arrow_a`, `frame_anchor:arrow_b` and `frame_anchor:rotate` for `ui.handles`.
 
+use cad_geom::det::DetMath;
 use std::cell::RefCell;
 use std::sync::{Arc, Weak};
 
@@ -420,7 +421,7 @@ impl Moved {
     const NONE: Moved = Moved { turn: 0.0, shift: [0.0, 0.0] };
 
     fn apply(&self, at: Vec2, p: Vec2) -> Vec2 {
-        let (c, s) = (self.turn.cos(), self.turn.sin());
+        let (c, s) = (self.turn.det_cos(), self.turn.det_sin());
         let (dx, dy) = (p.x - at.x, p.y - at.y);
         Vec2::new(at.x + dx * c - dy * s + self.shift[0], at.y + dx * s + dy * c + self.shift[1])
     }
@@ -493,7 +494,7 @@ fn turn_of(sh: &Shown, proj: &Proj) -> Option<Turn> {
 /// out from the circle and `t_px` along it (screen points), as [`ring`] takes it.
 fn arc_point(view: &SectionView, proj: &Proj, arc: Turn, a: f64, r_px: f32, t_px: f32) -> Option<Pos2> {
     let (r, t) = (arc.radius + f64::from(r_px) * arc.per_px, f64::from(t_px) * arc.per_px);
-    let (c, s) = (a.cos(), a.sin());
+    let (c, s) = (a.det_cos(), a.det_sin());
     proj.to_screen(view.world(Vec2::new(view.at.x + r * c - t * s, view.at.y + r * s + t * c)))
 }
 

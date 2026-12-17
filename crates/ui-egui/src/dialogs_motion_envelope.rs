@@ -3,6 +3,7 @@
 use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::time::Duration;
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_engine::doc::{
@@ -443,7 +444,7 @@ fn report(app: &SolveApp, host: &mut impl ToolBody, shown: &Shown) {
     let to = length_input::shown(&app.session.doc, shown.to);
     let range = tr!("motion_envelope.range", from = &from, to = &to);
     let (scale, unit) = crate::prefs::unit_scale(&app.session.doc.units);
-    let volume = format!("{:.3} {unit}³", shown.volume_mm3 * scale.powi(3));
+    let volume = format!("{:.3} {unit}³", shown.volume_mm3 * scale.det_powi(3));
     host.show([
         Field::status("envelope_range", &range).target("motion_envelope:result"),
         Field::value("envelope_volume", tr!("motion_envelope.volume"), &volume),

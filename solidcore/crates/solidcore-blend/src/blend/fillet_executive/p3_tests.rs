@@ -196,6 +196,7 @@ impl ExecutiveAccess<Handle> for Access {
             continued_cliffs: Vec::new(),
             wraps_past_both_ends: false,
             concave_overflow_trim: false,
+            across_cliff_join: false,
         })
     }
     fn solver_end_sections_fit(&mut self, _: &mut Kernel, _: Handle) -> Result<bool> {
@@ -808,12 +809,14 @@ fn state() -> FilletExecutive<Handle> {
         self_intersection_handler: None,
         mark_corner_patches: false,
         cliff_overflow: false,
+        end_runs: Vec::new(),
         continued_cliffs: BTreeMap::new(),
         open_ends: Vec::new(),
         overflow_first: false,
         classify_only: false,
         roll_over_pass: false,
         concave_overflow_trim: true,
+        keep_edges: true,
         took_concave_overflow_trim: false,
         overflow_edges: Vec::new(),
         mitred_edges: Vec::new(),
@@ -823,8 +826,10 @@ fn state() -> FilletExecutive<Handle> {
         fit_radius: -1.0,
         fit_edge: None,
         fit_kind: FitKind::Radius,
+        fit_open_limit: -1.0,
         fit_setback: -1.0,
         rollover_adjusting: false,
+        rail_retry: None,
     }
 }
 

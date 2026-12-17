@@ -16,11 +16,13 @@
 //! curvature. Open spline spans supply these derivatives directly, including at corners.
 //! Other supports and interior knots use the five-point stencils on the support.
 
+use cad_geom::det::DetMath;
+use solidcore_ops::eval_curve::ExactCurve;
+use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
 use solidcore_record::brep::Brep;
 use solidcraft_geom::bspline::{CurveN, HPoint, NurbsSurface};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel_services::brep::eval::{CurveEval, SurfaceEval};
 
 use crate::body::Body;
 use crate::continuity_order::Construction;
@@ -28,20 +30,7 @@ pub use crate::continuity_order::Continuity;
 use crate::surfaces::Chain;
 use crate::{KernelError, Result};
 
-/// One station of a boundary: where the bridge starts, the direction it leaves in, and what the
-/// support surface does there along that direction.
-#[derive(Clone, Copy, Debug)]
-pub struct Frame {
-    /// The point on the boundary.
-    pub p: Vec3,
-    /// Unit direction the bridge leaves *towards the other boundary*, in the tangent plane of
-    /// the support surface at `p`.
-    pub leave: Vec3,
-    /// The support surface's curvature vector along `leave` (zero on a plane).
-    pub bend: Vec3,
-    /// The arclength derivative of `bend` along `leave` (zero on a plane).
-    pub bend_change: Vec3,
-}
+pub use solidcraft_kernel_api::op_values::Frame;
 
 /// The edges of `body` picked by points on them, chained: each runs on from the last, and the
 /// chain may close. Each is an edge of the body's record (its index) with whether the chain runs
@@ -156,7 +145,7 @@ struct Station {
 /// on the edge's own curve, not on a chord. A chain that closes ends back on its first point. Each
 /// edge's curve is walked the way the chain runs along it.
 struct ChainLine {
-    curves: Vec<(CurveEval, [f64; 2])>,
+    curves: Vec<(ExactCurve, [f64; 2])>,
     samples: Vec<Sample>,
     closed: bool,
 }
@@ -175,7 +164,7 @@ impl ChainLine {
         let fail = || KernelError::Failed("bridge: an edge has no point".into());
         for (i, &(e, forward)) in chain.iter().enumerate() {
             let edge = r.edges.get(e).ok_or_else(|| KernelError::Invalid("an edge reference".into()))?;
-            let c = CurveEval::new(edge.parameters()).map_err(|err| KernelError::Failed(format!("bridge: {err}")))?;
+            let c = ExactCurve::read(edge.parameters()).map_err(|err| KernelError::Failed(format!("bridge: {err}")))?;
             let [t0, t1] = edge.interval;
             let (a, z) = if forward { (t0, t1) } else { (t1, t0) };
             for k in 0..=PER_EDGE {
@@ -451,7 +440,7 @@ pub fn frames_across(body: &Body, face: usize, stations: &[(Vec3, Vec3)], length
 /// direction without bound), whether its face is used along its natural normal, and how close a
 /// station must lie to it.
 struct Support {
-    surf: SurfaceEval,
+    surf: ExactSurface,
     range: [(f64, f64); 2],
     forward: bool,
     tol: f64,
@@ -476,7 +465,7 @@ impl Walk {
 impl Support {
     fn of(r: &Brep, face: usize, length: f64) -> Result<Support> {
         let f = r.faces.get(face).ok_or_else(|| KernelError::Invalid("no such face".into()))?;
-        let surf = SurfaceEval::new(f.parameters()).map_err(|e| KernelError::Failed(format!("bridge: {e}")))?;
+        let surf = ExactSurface::new(f.parameters()).map_err(|e| KernelError::Failed(format!("bridge: {e}")))?;
         let dom = surf.domain();
         let range = [0, 1].map(|d| match (dom.period[d], dom.range[d]) {
             (None, Some(r)) => r,
@@ -524,10 +513,7 @@ impl Support {
         let dv = (a * w.dot(sv) - b * w.dot(su)) / det;
         // At a spline corner the parameter line can run outside the box in both directions.
         // Derivatives of the boundary span still give the shape at exactly the projected UV.
-        if let SurfaceEval::Eval(spline, _) = surf
-            && let Some(jet) = spline.spline_line_derivatives([u, v], [du, dv])
-        {
-            let [d1, d2, d3] = jet.map(solidcraft_geom::tess::from_kernel);
+        if let Some([d1, d2, d3]) = surf.spline_line_derivatives([u, v], [du, dv]) {
             let (_, bend, bend_change) = shape(d1, d2, d3)?;
             return Ok((Frame { p, leave: w, bend, bend_change }, n));
         }
@@ -632,7 +618,7 @@ fn third_derivative(d1: Vec3, d2: Vec3, target: Vec3) -> Result<Vec3> {
     let tp = d2 * (1.0 / sigma) - d1 * (d1.dot(d2) / (sigma * sigma * sigma));
     let nn = d2 - t * d2.dot(t);
     let r = tp * (-d2.dot(t)) - t * d2.dot(tp);
-    let x = (target * (sigma.powi(5)) - r * (sigma * sigma) + nn * (2.0 * d1.dot(d2))) * (1.0 / (sigma * sigma));
+    let x = (target * (sigma.det_powi(5)) - r * (sigma * sigma) + nn * (2.0 * d1.dot(d2))) * (1.0 / (sigma * sigma));
     if !x.is_finite() {
         return Err(KernelError::Failed("bridge: the curvature condition is not finite".into()));
     }
@@ -799,10 +785,10 @@ fn bridge_round(a: &[Frame], b: &[Frame], orders: [Continuity; 2], crown: [f64; 
 }
 
 /// The one face of a bridge body: its surface and its parameter box.
-pub(crate) fn the_face(body: &Body) -> Result<(SurfaceEval, [[f64; 2]; 2])> {
+pub(crate) fn the_face(body: &Body) -> Result<(ExactSurface, [[f64; 2]; 2])> {
     let r = body.record();
     let face = r.faces.first().ok_or_else(|| KernelError::Failed("bridge: no face".into()))?;
-    let surf = SurfaceEval::new(face.parameters()).map_err(|e| KernelError::Failed(format!("bridge: {e}")))?;
+    let surf = ExactSurface::new(face.parameters()).map_err(|e| KernelError::Failed(format!("bridge: {e}")))?;
     Ok((surf, face.domain))
 }
 
@@ -846,14 +832,14 @@ fn support_faces(r: &Brep, chain: &Chain, leave: Vec3, size: f64) -> Result<Vec<
     let mut out = Vec::with_capacity(chain.len());
     for &(e, _) in chain {
         let edge = r.edges.get(e).ok_or_else(|| KernelError::Invalid("an edge reference".into()))?;
-        let mid = CurveEval::new(edge.parameters())
+        let mid = ExactCurve::read(edge.parameters())
             .ok()
             .and_then(|c| c.point(0.5 * (edge.interval[0] + edge.interval[1])))
             .ok_or_else(|| KernelError::Failed("bridge: an edge has no point".into()))?;
         let mut best: Option<(f64, usize)> = None;
         for u in &edge.uses {
             let face = u.face as usize;
-            let Some(surf) = r.faces.get(face).and_then(|f| SurfaceEval::new(f.parameters()).ok()) else { continue };
+            let Some(surf) = r.faces.get(face).and_then(|f| ExactSurface::new(f.parameters()).ok()) else { continue };
             let Some(uv) = surf.project(mid, None, size * 1e-6 + 1e-9) else { continue };
             let Some(n) = surf.derivs(uv[0], uv[1]).and_then(|(_, su, sv)| su.cross(sv).normalized()) else { continue };
             let score = (leave - n * leave.dot(n)).len();
