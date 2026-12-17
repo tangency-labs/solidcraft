@@ -756,6 +756,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             body,
             plane,
             keep_name_at: _,
+            plane_trim,
             tool,
             tool_plane: _,
             tool_sheet: _,
@@ -767,7 +768,9 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             extend: _,
             whole_curves: _,
         } => {
-            let tool_ok = if let Some(sk) = sketch {
+            let tool_ok = if let Some(trim) = plane_trim {
+                trim.planes.iter().all(|plane| local_plane(plane, 0))
+            } else if let Some(sk) = sketch {
                 own_sketch(doc, components, sk.0, f.component)
             } else if let Some(t) = tool {
                 body_owned_by(doc, components, before, &t.body.0, f.component)
