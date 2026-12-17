@@ -3134,6 +3134,11 @@ fn evaluate_parsed_design(
         before.change_params_atomic(&own).ok()?;
         Some(std::sync::Arc::new(before))
     });
+    // A driven dimension reads what the sketch measures as stored: store it as the values given
+    // before the build solve it, as the values given with a row are stored below.
+    if early.is_some() {
+        part.model.adopt_solved_sketches_shared(&mut part.doc);
+    }
     // A link that gives no values and no row links the design as designed: a feature failing here
     // may fall back to the bodies another build saved. A link with values is refused above instead,
     // unless failing features are allowed (`allow_failing_features`), as main's own link values are.
