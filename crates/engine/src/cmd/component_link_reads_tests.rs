@@ -1668,6 +1668,12 @@ fn disk_reads_re_evaluates_on_version_mismatch_and_resaved_file() {
     }
     assert!(super::link_reads_cache::test_cache_file_paths(&nomc_cache_dir).is_empty(), "NO_MODEL_CACHE must write nothing on disk");
 
+    // Nested guards must restore the outer disk cache so the unchanged file still hits disk before re-saving.
+    super::reads_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    super::EVALUATED.with(|n| n.replace(0));
+    assert_eq!(run(&mut opened, "component.update_links", json!({}))["unchanged"], json!(["Part"]));
+    assert_eq!(super::EVALUATED.with(Cell::get), 0, "outer disk cache must remain active after nested guards drop");
+
     // 5. Re-saving the linked file without its model changes its raw bytes and re-evaluates once.
     {
         let mut p = Session::default();
@@ -1678,6 +1684,44 @@ fn disk_reads_re_evaluates_on_version_mismatch_and_resaved_file() {
     super::EVALUATED.with(|n| n.replace(0));
     assert_eq!(run(&mut opened, "component.update_links", json!({}))["unchanged"], json!(["Part"]));
     assert_eq!(super::EVALUATED.with(Cell::get), 1, "re-saved part must re-evaluate");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn disk_reads_tightens_cache_dir_permissions_to_owner_only() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let _reads_guard = super::READS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = scratch("disk-unix-perms");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let cache_dir = dir.join("disk-reads-cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    std::fs::set_permissions(&cache_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let _disk_guard = super::link_reads_cache::DiskCacheTestGuard::new(cache_dir.clone());
+    let part_path = dir.join("part.sc");
+    let master_path = dir.join("master.sc");
+    save_box(&part_path, 10.0);
+    {
+        let mut asm = Session::default();
+        run(&mut asm, "component.insert_design", json!({"path": &part_path, "name": "Part"}));
+        run(&mut asm, "file.save", json!({"path": &master_path}));
+    }
+
+    let mode = std::fs::metadata(&cache_dir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o700, "disk READS cache folder must be owner-only (0700), got {mode:o}");
+    assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o755, "parent cache folder permissions must remain untouched");
+    assert!(!super::link_reads_cache::test_cache_file_paths(&cache_dir).is_empty(), "expected cache entry inside tightened dir");
+
+    // Entry written into the tightened cache directory is still read back on cold open.
+    super::reads_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": &master_path}));
+    super::EVALUATED.with(|n| n.replace(0));
+    assert_eq!(run(&mut opened, "component.update_links", json!({}))["unchanged"], json!(["Part"]));
+    assert_eq!(super::EVALUATED.with(Cell::get), 0, "persisted entry in 0700 cache dir must be read back");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

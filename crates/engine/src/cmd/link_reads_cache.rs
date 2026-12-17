@@ -234,7 +234,7 @@ pub(super) fn store(key: &LinkReadKey, read: &LinkRead) {
     let Some(dir) = cache_dir() else {
         return;
     };
-    if !dir_is_safe(&dir) || fs::create_dir_all(&dir).is_err() || !dir_is_safe(&dir) {
+    if !dir_is_safe(&dir) || crate::slicer_files::make_private(&dir).is_err() || !dir_is_safe(&dir) {
         return;
     }
     let disk_key = DiskReadKey::from_key(key);
@@ -315,15 +315,15 @@ pub(super) fn prune_dir(dir: &Path, max_entries: usize, max_total_bytes: u64) {
 }
 
 #[cfg(test)]
-pub(super) struct DiskCacheTestGuard;
+pub(super) struct DiskCacheTestGuard {
+    previous: Option<PathBuf>,
+}
 
 #[cfg(test)]
 impl DiskCacheTestGuard {
     pub(super) fn new(dir: PathBuf) -> Self {
-        if let Ok(mut guard) = TEST_CACHE_DIR.lock() {
-            *guard = Some(dir);
-        }
-        Self
+        let previous = TEST_CACHE_DIR.lock().ok().and_then(|mut guard| guard.replace(dir));
+        Self { previous }
     }
 }
 
@@ -331,56 +331,68 @@ impl DiskCacheTestGuard {
 impl Drop for DiskCacheTestGuard {
     fn drop(&mut self) {
         if let Ok(mut guard) = TEST_CACHE_DIR.lock() {
-            *guard = None;
+            *guard = self.previous.take();
         }
     }
 }
 
 #[cfg(test)]
-pub(super) struct TestVersionOverrideGuard;
+enum OverrideRestore {
+    AppVersion(Option<String>),
+    Commit(Option<String>),
+    StoreIdentity(Option<Option<String>>),
+    NoModelCache(bool),
+}
+
+#[cfg(test)]
+pub(super) struct TestVersionOverrideGuard(OverrideRestore);
 
 #[cfg(test)]
 impl TestVersionOverrideGuard {
     pub(super) fn app_version(version: &str) -> Self {
-        if let Ok(mut guard) = TEST_APP_VERSION_OVERRIDE.lock() {
-            *guard = Some(version.to_string());
-        }
-        Self
+        let previous = TEST_APP_VERSION_OVERRIDE.lock().ok().and_then(|mut guard| guard.replace(version.to_string()));
+        Self(OverrideRestore::AppVersion(previous))
     }
 
     pub(super) fn commit(commit: &str) -> Self {
-        if let Ok(mut guard) = TEST_COMMIT_OVERRIDE.lock() {
-            *guard = Some(commit.to_string());
-        }
-        Self
+        let previous = TEST_COMMIT_OVERRIDE.lock().ok().and_then(|mut guard| guard.replace(commit.to_string()));
+        Self(OverrideRestore::Commit(previous))
     }
 
     pub(super) fn store_identity(identity: Option<&str>) -> Self {
-        if let Ok(mut guard) = TEST_STORE_IDENTITY_OVERRIDE.lock() {
-            *guard = Some(identity.map(str::to_string));
-        }
-        Self
+        let previous = TEST_STORE_IDENTITY_OVERRIDE.lock().ok().and_then(|mut guard| guard.replace(identity.map(str::to_string)));
+        Self(OverrideRestore::StoreIdentity(previous))
     }
 
     pub(super) fn no_model_cache() -> Self {
-        TEST_NO_MODEL_CACHE.store(true, Ordering::Relaxed);
-        Self
+        let previous = TEST_NO_MODEL_CACHE.swap(true, Ordering::Relaxed);
+        Self(OverrideRestore::NoModelCache(previous))
     }
 }
 
 #[cfg(test)]
 impl Drop for TestVersionOverrideGuard {
     fn drop(&mut self) {
-        if let Ok(mut guard) = TEST_APP_VERSION_OVERRIDE.lock() {
-            *guard = None;
+        match &mut self.0 {
+            OverrideRestore::AppVersion(previous) => {
+                if let Ok(mut guard) = TEST_APP_VERSION_OVERRIDE.lock() {
+                    *guard = previous.take();
+                }
+            }
+            OverrideRestore::Commit(previous) => {
+                if let Ok(mut guard) = TEST_COMMIT_OVERRIDE.lock() {
+                    *guard = previous.take();
+                }
+            }
+            OverrideRestore::StoreIdentity(previous) => {
+                if let Ok(mut guard) = TEST_STORE_IDENTITY_OVERRIDE.lock() {
+                    *guard = previous.take();
+                }
+            }
+            OverrideRestore::NoModelCache(previous) => {
+                TEST_NO_MODEL_CACHE.store(*previous, Ordering::Relaxed);
+            }
         }
-        if let Ok(mut guard) = TEST_COMMIT_OVERRIDE.lock() {
-            *guard = None;
-        }
-        if let Ok(mut guard) = TEST_STORE_IDENTITY_OVERRIDE.lock() {
-            *guard = None;
-        }
-        TEST_NO_MODEL_CACHE.store(false, Ordering::Relaxed);
     }
 }
 
