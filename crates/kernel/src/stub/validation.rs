@@ -5,7 +5,7 @@
 // The refused checks answer without reading their arguments.
 #![allow(unused_variables)]
 
-use solidcraft_kernel_api::CheckFailure;
+use solidcraft_kernel_api::Checked;
 use solidcraft_kernel_api::validation::{Recorded, Validation};
 
 use super::NO_KERNEL;
@@ -50,7 +50,7 @@ pub fn kept_check_intact(body: &Body) -> bool {
 ///
 /// # Errors
 /// Always: no kernel.
-pub fn failing_check(body: &Body) -> Result<Option<CheckFailure>> {
+pub fn failing_check(body: &Body) -> Result<Checked> {
     unchecked("a body's check")
 }
 

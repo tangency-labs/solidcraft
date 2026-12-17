@@ -92,7 +92,9 @@ const OP: &str = "offset::construction::sheets";
 pub const MAX_ROUNDS: usize = 14;
 /// The most spans in either direction of a certified offset.
 pub const MAX_SPANS: usize = 2048;
-/// The most patches [`certify_regular`] examines.
+/// The most patches [`certify_regular`] examines past the surface's own Bezier patches: the
+/// splits its search may make, whatever the size of the net (each of its patches is examined
+/// once whole; an imported loft of 869 × 515 points has 446,152 of them).
 pub const MAX_REGULARITY_PATCHES: usize = 20_000;
 
 /// The degree of a certified offset in both directions.
@@ -3825,6 +3827,10 @@ fn certify_regular_counted(
         ));
         region.push((patch, inside));
     }
+    // the search's budget: each of the surface's patches whole, and the splits past them
+    let budget = (*examined)
+        .saturating_add(stack.len())
+        .saturating_add(MAX_REGULARITY_PATCHES);
     // the face's net, for the fold witness (none: no fold is proved)
     let net = witness_net(s).ok();
     // the point of the face where a fold is proved
@@ -3851,7 +3857,7 @@ fn certify_regular_counted(
             fold = Some([um, vm]);
             break;
         }
-        if *examined > MAX_REGULARITY_PATCHES {
+        if *examined > budget {
             // the budget spent: not certified, and no fold proved
             return Ok(Regularity::NotCertified);
         }
