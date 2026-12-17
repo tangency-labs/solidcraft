@@ -816,7 +816,7 @@ fn an_operations_heights_become_plane_views_for_the_panel() {
 }
 
 #[test]
-fn manufacturing_is_entered_from_the_workspace_switcher_and_has_no_tab_row() {
+fn manufacturing_is_entered_from_the_workspace_switcher_and_shows_its_ribbon_tab() {
     let mut h = lab();
     assert!(!crate::toolbar::TABS.contains(&"MANUFACTURE"), "no Manufacturing ribbon tab");
     let entered = h.call("ui.workspace", json!({"workspace": "manufacturing"}));
@@ -824,7 +824,12 @@ fn manufacturing_is_entered_from_the_workspace_switcher_and_has_no_tab_row() {
     assert_eq!(entered["result"]["workspace"], json!("manufacturing"));
     assert_eq!(h.app.ui.tab, crate::workspace::MANUFACTURING_TAB);
     assert!(h.app.manufacture.open, "the Manufacturing panel opens with the workspace");
-    assert!(crate::toolbar::builtin_ribbon_tabs(&h.app).is_empty(), "the workspace has no tab row");
+    // The workspace's ribbon shows its one Manufacture tab, so the CAM commands are on it.
+    assert_eq!(crate::toolbar::builtin_ribbon_tabs(&h.app), [crate::workspace::MANUFACTURING_TAB]);
+    h.frames(2);
+    let catalog = h.app.ribbon_catalog(&h.ctx).expect("the ribbon catalog");
+    let sections = crate::toolbar::tab_sections(&catalog.root, crate::workspace::MANUFACTURING_TAB);
+    assert!(!sections.is_empty(), "the ribbon has the Manufacturing panels");
 
     let left = h.call("ui.workspace", json!({"workspace": "design"}));
     assert!(left["error"].is_null(), "{left}");

@@ -1613,8 +1613,9 @@ pub fn set_tab_shown(app: &mut crate::SolveApp, tab: &str, shown: bool) {
 /// Every design tab stays hidden until the person chooses to show it again.
 pub fn visible_tabs(app: &crate::SolveApp) -> Vec<&'static str> {
     if manufacturing_active(app) {
-        // The workspace keeps its ribbon tab internally (so context syncing and command homes
-        // resolve), but the ribbon draws no tab row for it: the switcher names the workspace.
+        // The workspace has its own ribbon, with its one Manufacture tab: not part of the Design
+        // tab list or its show/hide order, which is how the design workspace's Manufacturing tab
+        // became the workspace the switcher enters.
         return vec![MANUFACTURING_TAB];
     }
     if crate::drawing_workspace::active(app) || sheet_scope(app) {

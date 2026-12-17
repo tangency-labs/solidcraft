@@ -1460,11 +1460,7 @@ pub(crate) const RENDER_JOBS: [&str; 2] = ["render.start", "render.cancel"];
 
 /// Plugin workspaces draw a separate, manifest-owned ribbon.
 pub(crate) fn builtin_ribbon_tabs(app: &SolveApp) -> Vec<&'static str> {
-    if crate::plugin_workspaces::active_id(app).is_some() || crate::workspace::manufacturing_active(app) {
-        Vec::new()
-    } else {
-        crate::workspace::visible_tabs(app)
-    }
+    if crate::plugin_workspaces::active_id(app).is_some() { Vec::new() } else { crate::workspace::visible_tabs(app) }
 }
 
 /// Returns `Some(already shown)` when a tab was clicked.
