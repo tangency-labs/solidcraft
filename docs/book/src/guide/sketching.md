@@ -143,6 +143,12 @@ In either mode, drag across several pieces to preview them and release to trim t
 undo step (`sketch.trim.path`). By default, **T** starts the last Trim mode you used. Check
 **Shortcut starts the listed tool** to make **T** start regular Trim.
 
+For scripts, check that `solidcraft-cli commands` lists `sketch.trim.construction` before
+running a conversion. Stop if it is missing. Older versions can ignore `construction: true`
+and delete the segment. Use `sketch.trim.construction` for one pick or `sketch.trim.path`
+with `construction: true` for a stroke. Run scripts with `--param-check strict` to reject
+unknown fields.
+
 Removing a whole curve
 that an offset of lines and arcs was made from releases that offset: the copy stays where it is, and
 keeps a distance dimension only to the source curves that remain. Fillet also rounds a corner

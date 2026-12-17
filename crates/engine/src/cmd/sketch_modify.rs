@@ -473,9 +473,11 @@ fn drop_implied_point_on_curve(sk: &mut Sketch, p: usize, q: usize) {
 /// a refusal names the command the caller can write, never an internal step.
 fn split_at(sk: &mut Sketch, ci: usize, ts: &[f64], cmd: &str) -> Result<(Vec<usize>, Vec<usize>)> {
     let sh = sk.shape(ci).ok_or_else(|| bad(cmd, "curve"))?;
-    let kind = sk.curves.get(ci).map(|c| c.kind.clone()).ok_or_else(|| bad(cmd, "curve"))?;
-    let construction = sk.curves.get(ci).is_some_and(|c| c.construction);
-    let cut_from = sk.curves.get(ci).and_then(|c| c.cut_from.clone());
+    let curve = sk.curves.get(ci).ok_or_else(|| bad(cmd, "curve"))?;
+    let kind = curve.kind.clone();
+    let construction = curve.construction;
+    let centerline = curve.centerline;
+    let cut_from = curve.cut_from.clone();
     let mut pts = Vec::new();
     for t in ts {
         pts.push(sk.add_point(sh.point(*t), None)?);
@@ -489,7 +491,7 @@ fn split_at(sk: &mut Sketch, ci: usize, ts: &[f64], cmd: &str) -> Result<(Vec<us
             construction,
             reversed: false,
             link: None,
-            centerline: false,
+            centerline,
             fixed: false,
             infinite: false,
             spline_handle_of: None,
@@ -1479,7 +1481,9 @@ fn trim_selected(sk: &mut Sketch, ci: usize, at: Vec2, construction: bool, cmd: 
     if cuts.is_empty() {
         let removed = sk.polyline(ci);
         if construction {
-            sk.curves.get_mut(ci).ok_or_else(|| bad(cmd, "curve"))?.construction = true;
+            let piece = sk.curves.get_mut(ci).ok_or_else(|| bad(cmd, "curve"))?;
+            piece.centerline = false;
+            piece.construction = true;
             return Ok((kept(vec![id.clone()]), removed));
         }
         sk.remove_curves(&[ci]);
@@ -1564,6 +1568,7 @@ fn trim_selected(sk: &mut Sketch, ci: usize, at: Vec2, construction: bool, cmd: 
         }
         sk.remove_points(&welds.iter().map(|&(from, _)| from).collect::<Vec<_>>());
         let piece = sk.curves.get_mut(picked).ok_or_else(|| bad(cmd, "piece"))?;
+        piece.centerline = false;
         piece.construction = true;
         let result = kept(vec![piece.id.clone()]);
         return Ok((result, sk.polyline(picked)));

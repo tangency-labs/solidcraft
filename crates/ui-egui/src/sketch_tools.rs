@@ -2033,8 +2033,8 @@ pub fn periodic_start_snap(app: &SolveApp, tool: &Tool, proj: &Proj, pos: Pos2) 
 /// tool's mode. Sketch Project goes through `project_click`.
 pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
     let Some(m) = mode(tool.cmd) else { return };
-    let hits = pick(app, proj, pos);
     let cmd = tool.cmd;
+    let hits = if cmd == "sketch.trim.construction" { crate::viewport::pick_with_tool(app, Some(tool), proj, pos) } else { pick(app, proj, pos) };
     let at = tool_point_at(app, proj, pos, Some(cmd));
     match m {
         Mode::Construction => crate::sketch_construction::on_click(app, tool, &hits, at),

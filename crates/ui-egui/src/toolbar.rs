@@ -2823,7 +2823,11 @@ pub(crate) fn menu_parts(app: &SolveApp, tab: &str, panel: &str, commands: &[&'s
                 items.push(MenuPart::Family { key: family.label, label: family.label, variants });
             }
         }
-        let mut rest = commands.iter().copied().filter(|command| crate::sketch_families::family(command.id).is_none()).peekable();
+        let mut rest = commands
+            .iter()
+            .copied()
+            .filter(|command| !crate::sketch_families::FAMILIES.iter().any(|family| family.commands.contains(&command.id)))
+            .peekable();
         if !items.is_empty() && rest.peek().is_some() {
             items.push(MenuPart::Separator);
         }
