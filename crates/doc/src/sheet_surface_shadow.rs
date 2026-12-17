@@ -1314,6 +1314,7 @@ mod tests {
 
     /// The walls a cut leaves, each outline edge sampled once per face, not once per edge of the
     /// face measured from it (#28830).
+    #[cfg(feature = "solidcore")]
     mod sampled_once {
         use super::super::{SAMPLED, walls};
         use cad_values::Vec3;
