@@ -43,6 +43,7 @@ pub mod loop_flatten;
 pub mod mass;
 pub mod mesh_qualification;
 pub mod numbered;
+pub mod paper_snap;
 pub mod path;
 pub mod placed_copy;
 pub mod placement3;
