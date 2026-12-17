@@ -6368,6 +6368,10 @@ impl Renderer {
             e.draw(pass, &p.lit_hidden, tally);
         }
         lines(pass, &res.line_hidden, &h.hidden);
+        // A preview's edges behind the model: a part a joint poses in Shaded with Hidden Edges
+        // (#32861).
+        pass.set_bind_group(0, scene_bind(pv, &res.bind), &[]);
+        lines(pass, &res.line_hidden, &pv.hidden);
         pass.set_bind_group(0, scene_bind(m, &res.bind), &[]);
         // On devices without shared edge draws, each segment costs six vertex shader
         // invocations even if its face hides it. The adaptive downscaled frame keeps the
@@ -8639,6 +8643,47 @@ mod glass_tests {
         assert_ne!(middle_pixel(scene(0.0, 5.0, false), false), Some(red), "behind a face in front");
         assert_eq!(middle_pixel(scene(0.0, 5.0, true), false), Some(red), "a hidden marker behind a face in front");
         assert_ne!(middle_pixel(scene(1.5, 0.0, true), false), Some(red), "no hidden marker where it is seen");
+    }
+
+    /// #32861: a preview's hidden lines (a part a joint poses, in Shaded with Hidden Edges) show
+    /// where a body of the model hides them, as the model's own hidden edges do. The renderer
+    /// drew only the preview's visible lines. Skipped without a GPU.
+    #[test]
+    fn a_previews_hidden_line_shows_behind_a_body() {
+        let red = [255, 0, 0, 255];
+        // A body covering the middle at z 10 (the eye looks down from +z).
+        let model = || {
+            let mut sc = GpuScene::default();
+            let c = sc.color([128, 128, 128, 255]);
+            let at = |x: f32, y: f32| [x, y, 10.0];
+            for t in [[at(-9.0, -9.0), at(9.0, -9.0), at(9.0, 9.0)], [at(-9.0, -9.0), at(9.0, 9.0), at(-9.0, 9.0)]] {
+                for p in t {
+                    sc.tri(p, [0.0, 0.0, 1.0], c);
+                }
+            }
+            sc
+        };
+        // The preview's edge across the middle, under the body.
+        let preview = |hidden: bool| {
+            let mut sc = GpuScene::default();
+            let c = sc.color(red);
+            if hidden {
+                sc.hidden_line([-9.0, 0.0, 0.0], [9.0, 0.0, 0.0], c, 6.0);
+            } else {
+                sc.line([-9.0, 0.0, 0.0], [9.0, 0.0, 0.0], c, 6.0, false);
+            }
+            Some(sc)
+        };
+        let pixel = |pv: Option<GpuScene>| {
+            middle_pixel_with_layers(wgpu::TextureFormat::Rgba8Unorm, None, model(), GpuScene::default(), [None, pv], false, 1, [0.0; 4])
+        };
+        let Some(hidden) = pixel(preview(true)) else {
+            eprintln!("skipping: no GPU adapter");
+            return;
+        };
+        assert_eq!(hidden, red, "the preview's hidden line shows through the body");
+        assert_ne!(pixel(preview(false)), Some(red), "its visible line does not");
+        assert_eq!(pixel(None), pixel(preview(false)), "the body alone looks the same");
     }
 
     /// A picked profile drawn through the bodies covering it (x-ray) shows over a body in front
