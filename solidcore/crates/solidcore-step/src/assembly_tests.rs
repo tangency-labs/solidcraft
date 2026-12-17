@@ -781,16 +781,16 @@ fn a_patch_continuation_keeps_its_shape_on_an_unclamped_start_and_its_limits_on_
     let longer = extend::extended(&s, [[0.0, 1.04], [0.0, 1.0]], 1e-6).expect("continued");
     assert!(knot_range(&longer)[0][1] >= 1.04, "{:?}", knot_range(&longer));
     same_over(&s, &longer, [[0.0, 1.0], [0.0, 1.0]]);
-    // A single span [0, 1]: each end may be continued by 5% of it as given, both together; a
+    // A single span [0, 1]: each end may be continued by 10% of it as given, both together; a
     // low end past that is refused whether or not the high end is continued first.
     let flat = BSurface::Spline {
         u_knots: vec![0.0, 0.0, 1.0, 1.0],
         v_knots: vec![0.0, 0.0, 1.0, 1.0],
         points: vec![vec![[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]], vec![[1.0, 0.0, 0.0], [1.0, 1.0, 0.0]]],
     };
-    assert!(extend::extended(&flat, [[-0.049, 1.049], [0.0, 1.0]], 1e-6).is_some());
-    assert!(extend::extended(&flat, [[-0.052, 1.0], [0.0, 1.0]], 1e-6).is_none());
-    assert!(extend::extended(&flat, [[-0.052, 1.049], [0.0, 1.0]], 1e-6).is_none());
+    assert!(extend::extended(&flat, [[-0.099, 1.099], [0.0, 1.0]], 1e-6).is_some());
+    assert!(extend::extended(&flat, [[-0.102, 1.0], [0.0, 1.0]], 1e-6).is_none());
+    assert!(extend::extended(&flat, [[-0.102, 1.099], [0.0, 1.0]], 1e-6).is_none());
 }
 
 #[test]
@@ -1843,6 +1843,34 @@ fn a_sphere_face_bounded_by_its_pole_and_holes_gets_the_spheres_seam() {
         let before = asm.faces[0].surface.clone();
         assert_eq!(asm.complete_outsides(&shells), Ok(0), "{case}: nothing completed, nothing refused");
         assert_eq!((&asm.faces[0].surface, &asm.faces[0].loops, asm.faces[0].outer), (&before, &bounds, None), "{case}: the face is kept as read");
+    }
+}
+
+/// A sphere face bounded by the sphere's own seam and by one more bound, a hole's round rim or a
+/// point the face touches something at (#31933), keeps the axis the file gives it, which the seam
+/// is a meridian of. Two round rims are latitudes of the sphere and turn its axis onto theirs;
+/// turned onto a rim beside the seam, or onto the seam's own circle, the axis left the seam lying
+/// across the sphere's parameters, and the face was refused.
+#[test]
+fn a_sphere_face_with_its_seam_and_one_more_bound_keeps_its_axis() {
+    let (north, south) = ([0.0, 0.0, 10.5], [0.0, 0.0, -10.5]);
+    let (x, y, z) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+    // The rim about +y and -y is on the axis of the seam's circle, the others are not.
+    for d in [y, [0.0, -1.0, 0.0], [-1.0, 0.0, 0.0], [-0.6, 0.8, 0.0], [-0.48, 0.6, 0.64]] {
+        let (mut asm, bounds) = ball_with_pole_loop(north, &[(d, true)]);
+        let [Bound::Vertex(top), rim] = bounds.as_slice() else { panic!("{bounds:?}") };
+        let bottom = asm.add_vertex(south).unwrap();
+        let touch = asm.add_vertex(d.map(|c| 10.5 * c)).unwrap();
+        // The meridian through +x, from the south pole (angle -π/2) to the north.
+        let circle = BCurve::Circle { frame: Frame { origin: [0.0; 3], x_axis: x, y_axis: z }, radius: 10.5 };
+        let quarter = std::f64::consts::FRAC_PI_2;
+        let (e, along) = asm.add_edge(9, circle, [-quarter, quarter], [bottom, *top]).unwrap();
+        let seam = Bound::Edges(vec![(e, along), (e, !along)]);
+        let sphere = BSurface::Sphere { frame: Frame { origin: [0.0; 3], x_axis: x, y_axis: y }, radius: 10.5 };
+        for (case, bound) in [("a rim", rim.clone()), ("a point", Bound::Vertex(touch))] {
+            let f = asm.add_face(2, sphere.clone(), vec![seam.clone(), bound], Some(0), true).unwrap();
+            assert_eq!(asm.faces[f as usize].surface, sphere, "{case} about {d:?}");
+        }
     }
 }
 
