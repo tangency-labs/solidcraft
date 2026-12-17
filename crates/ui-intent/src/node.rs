@@ -91,34 +91,23 @@ impl Node {
         !supported || data.get("version").and_then(serde_json::Value::as_u64) != Some(u64::from(crate::manipulation::VERSION))
     }
 
-    fn project_canvas(&mut self, supported: bool) {
-        while self.needs_manipulation_fallback(supported) {
-            let NodeKind::Canvas { fallback, .. } = std::mem::replace(&mut self.kind, NodeKind::Separator) else { break };
-            *self = *fallback;
-        }
-    }
-
     fn project_manipulations(&mut self, supported: bool) {
         let mut pending = vec![self];
         while let Some(node) = pending.pop() {
-            node.project_canvas(supported);
+            if node.needs_manipulation_fallback(supported)
+                && let NodeKind::Canvas { fallback, .. } = std::mem::replace(&mut node.kind, NodeKind::Separator)
+            {
+                // Preserve both the module root and targets of Attention, split
+                // defaults and external references. The depth stays unchanged.
+                node.kind = NodeKind::Group { purpose: GroupPurpose::Section, label: None, children: vec![*fallback] };
+            }
             match &mut node.kind {
                 NodeKind::Canvas { fallback, .. } => pending.push(fallback.as_mut()),
                 NodeKind::Group { children, .. }
                 | NodeKind::FocusScope { children }
                 | NodeKind::Modal { children, .. }
-                | NodeKind::Menu { children, .. } => pending.extend(children),
-                NodeKind::ActionSet { purpose, children, .. } => {
-                    // A split must still name an immediate child after projection.
-                    if let ActionSetPurpose::Split { default } = purpose
-                        && let Some(child) = children.iter_mut().find(|child| child.id == *default)
-                        && child.needs_manipulation_fallback(supported)
-                    {
-                        child.project_canvas(supported);
-                        default.clone_from(&child.id);
-                    }
-                    pending.extend(children);
-                }
+                | NodeKind::Menu { children, .. }
+                | NodeKind::ActionSet { children, .. } => pending.extend(children),
                 NodeKind::Feed { entries } => pending.extend(entries),
                 NodeKind::Notice { actions, .. } => pending.extend(actions),
                 NodeKind::Collection(collection) => {
