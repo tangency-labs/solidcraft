@@ -680,6 +680,7 @@ fn validate_mesh(mesh: &MeshData) -> Result<()> {
         || !mesh.fan_diagonals.len().is_multiple_of(2)
         || mesh.fan_diagonals.as_chunks::<2>().0.iter().any(|d| d.iter().any(|&v| v as usize >= mesh.positions.len() / 3))
         || (!mesh.corner_normals.is_empty() && mesh.triangles.len().checked_mul(3) != Some(mesh.corner_normals.len()))
+        || mesh.placement.is_some_and(|m| m.iter().flatten().any(|v| !v.is_finite() || v.abs() > 1e9))
         || mesh.corner_normals.as_chunks::<3>().0.iter().any(|n| {
             let length = n[0].det_hypot(n[1]).det_hypot(n[2]);
             !length.is_finite() || length == 0.0
@@ -769,6 +770,30 @@ fn decode_mesh(bytes: &[u8], mesh: &mut MeshData) -> Result<()> {
         .map(|&v| f64::from_le_bytes(v))
         .collect();
     validate_mesh(mesh)
+}
+
+/// The meshes one read of a design has decoded, by the blob they come from: an entry that names
+/// a blob read already shares its arrays, so the copies a link keeps of a mesh placed several
+/// times in its design ([`MeshData::placement`]) are held once, and built once (#24539).
+#[derive(Default)]
+struct ReadMeshes(std::collections::HashMap<String, MeshData>);
+
+impl ReadMeshes {
+    /// Fill `mesh`'s arrays from the blob `name` of `reader`, decoding it the first time.
+    fn decode<R: Read + Seek>(&mut self, reader: &mut PackageReader<R>, name: &str, mesh: &mut MeshData) -> Result<()> {
+        if let Some(held) = self.0.get(name) {
+            mesh.positions = held.positions.clone();
+            mesh.triangles = held.triangles.clone();
+            mesh.corner_normals = held.corner_normals.clone();
+            if mesh.fan_diagonals == held.fan_diagonals {
+                mesh.fan_diagonals = held.fan_diagonals.clone();
+            }
+            return validate_mesh(mesh);
+        }
+        decode_mesh(reader.blob_named(name, "mesh")?, mesh)?;
+        self.0.insert(name.to_string(), mesh.clone());
+        Ok(())
+    }
 }
 
 /// A point cloud's points and colours: the magic, the point count and whether there are
@@ -1112,6 +1137,7 @@ fn read_preview<R: Read + Seek>(reader: &mut PackageReader<R>) -> Result<DesignP
             color: None,
             corner_normals: Default::default(),
             fan_diagonals: Default::default(),
+            placement: None,
         };
         let bytes = data.get(offset..end).ok_or_else(|| invalid("truncated preview"))?;
         let shown_len = match decode_placed_copy(bytes) {
@@ -2176,6 +2202,7 @@ fn read_known_document<R: Read + Seek>(
         return Err(invalid("ambiguous drawings in document.json and in their own entries"));
     }
     let mut records_parts = RecordsParts::new(false, record_bodies);
+    let mut read_meshes = ReadMeshes::default();
     hydrate_plugin_data(&mut doc, reader);
     hydrate_markup_images(&mut doc, reader);
     for (index, feature) in doc.features.iter_mut().enumerate() {
@@ -2200,7 +2227,7 @@ fn read_known_document<R: Read + Seek>(
                     check_empty_mesh(mesh)?;
                     let mesh_name =
                         fref.and_then(|r| r.meshes.get(&mi)).map(String::as_str).ok_or_else(|| invalid("missing `mesh_blob` reference"))?;
-                    decode_mesh(reader.blob_named(mesh_name, "mesh")?, mesh)?;
+                    read_meshes.decode(reader, mesh_name, mesh)?;
                 }
             }
             _ => {}
@@ -2284,6 +2311,7 @@ fn read_newer_document<R: Read + Seek>(
         doc.newer_file = Some(Arc::new(file));
     }
     let mut records_parts = RecordsParts::new(doc.newer_file.is_some(), record_bodies);
+    let mut read_meshes = ReadMeshes::default();
     if doc.newer_file.is_some() {
         hydrate_newer(&mut doc, &metadata, container, reader, &mut records_parts)?;
     }
@@ -2308,7 +2336,10 @@ fn read_newer_document<R: Read + Seek>(
                 for (index, mesh) in meshes.iter_mut().enumerate() {
                     check_empty_mesh(mesh)?;
                     let value = value.get("meshes").and_then(|v| v.get(index)).ok_or_else(|| invalid("missing mesh metadata"))?;
-                    decode_mesh(reader.blob(value, "mesh_blob", "mesh")?, mesh)?;
+                    match value.get("mesh_blob").and_then(Value::as_str) {
+                        Some(name) => read_meshes.decode(reader, name, mesh)?,
+                        None => decode_mesh(reader.blob(value, "mesh_blob", "mesh")?, mesh)?,
+                    }
                 }
             }
             _ => {}
@@ -5487,6 +5518,7 @@ mod tests {
             color: Some([0.25, 0.5, 0.75]),
             corner_normals: Default::default(),
             fan_diagonals: Default::default(),
+            placement: None,
         }
     }
 
@@ -6477,6 +6509,7 @@ mod tests {
             color,
             corner_normals: Default::default(),
             fan_diagonals: Default::default(),
+            placement: None,
         };
         DesignPreview {
             meshes: vec![part, mesh(), named("Second", None), named("Third", Some([1.0, 0.0, 0.0]))],
@@ -6971,6 +7004,7 @@ mod tests {
             color: None,
             corner_normals: Default::default(),
             fan_diagonals: Default::default(),
+            placement: None,
         };
         let mut doc = Document::new("Large mesh");
         doc.add_feature(FeatureKind::MeshImport { file: "large.stl".into(), meshes: vec![mesh] }, None).unwrap();

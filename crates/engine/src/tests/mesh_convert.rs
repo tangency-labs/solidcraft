@@ -217,6 +217,7 @@ fn edits_share_an_imported_meshs_triangles_with_undo() {
         color: None,
         corner_normals: Default::default(),
         fan_diagonals: Default::default(),
+        placement: None,
     })
     .unwrap();
     assert_eq!(saved, json!({"name":"M","positions":[1.5,2.0,3.0],"triangles":[0,0,0]}));
@@ -234,6 +235,7 @@ fn fan_diagonals_round_trip_and_an_older_design_has_none() {
         color: None,
         corner_normals: Default::default(),
         fan_diagonals: vec![0, 2].into(),
+        placement: None,
     })
     .unwrap();
     assert_eq!(saved["fan_diagonals"], json!([0, 2]));
@@ -383,6 +385,7 @@ fn a_closed_nonprismatic_mesh_converts_to_a_faceted_solid() {
                 color: None,
                 corner_normals: Default::default(),
                 fan_diagonals: Default::default(),
+                placement: None,
             }],
         },
         None,
@@ -423,6 +426,7 @@ fn damaged_box() -> Session {
                 color: None,
                 corner_normals: Default::default(),
                 fan_diagonals: Default::default(),
+                placement: None,
             }],
         },
         Some("Imported mesh"),
@@ -522,6 +526,7 @@ fn cube_mesh(damage: impl Fn(&mut Vec<f64>, &mut Vec<u32>)) -> Session {
                 color: None,
                 corner_normals: Default::default(),
                 fan_diagonals: Default::default(),
+                placement: None,
             }],
         },
         Some("Imported mesh"),
@@ -1301,6 +1306,7 @@ fn open_in_easyprint_reports_a_host_that_cannot_start_and_a_model_over_the_limit
                 color: None,
                 corner_normals: Default::default(),
                 fan_diagonals: Default::default(),
+                placement: None,
             }],
         },
         Some("Imported mesh"),
@@ -1435,6 +1441,7 @@ fn perpendicular_bores_survive_conversion_undo_and_cold_reopen() {
                 color: None,
                 corner_normals: Default::default(),
                 fan_diagonals: Default::default(),
+                placement: None,
             }],
         },
         Some("Imported bracket"),
@@ -1805,6 +1812,7 @@ fn needle_block(positions: Vec<f64>) -> Session {
                 color: None,
                 corner_normals: Default::default(),
                 fan_diagonals: Default::default(),
+                placement: None,
             }],
         },
         Some("Imported mesh"),

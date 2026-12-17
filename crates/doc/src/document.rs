@@ -4854,6 +4854,13 @@ pub struct MeshData {
     pub fan_diagonals: std::sync::Arc<[u32]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<[f32; 3]>,
+    /// Where the body stands, when the triangles are not there: they are then in the frame of
+    /// the body this one is a placed copy of, and this rotation and move puts them in place.
+    /// A link keeps each copy of a mesh placed several times in its design this way, so the
+    /// copies hold the same triangles and the design file keeps them once (#24539). `None`:
+    /// the triangles are where the body stands, as in every design before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<crate::Mat>,
 }
 
 /// The same mesh: shared arrays are the same without reading them, so the dirty check and
@@ -4865,6 +4872,7 @@ impl PartialEq for MeshData {
         use std::sync::Arc;
         self.name == other.name
             && self.color == other.color
+            && self.placement == other.placement
             && (Arc::ptr_eq(&self.triangles, &other.triangles) || self.triangles == other.triangles)
             && (Arc::ptr_eq(&self.positions, &other.positions) || self.positions == other.positions)
             && (Arc::ptr_eq(&self.corner_normals, &other.corner_normals) || self.corner_normals == other.corner_normals)

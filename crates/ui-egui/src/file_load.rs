@@ -5154,6 +5154,7 @@ M30
                 color: Some([0.8, 0.2, 0.1]),
                 corner_normals: Default::default(),
                 fan_diagonals: Default::default(),
+                placement: None,
             }],
             ..Default::default()
         };
@@ -5173,6 +5174,7 @@ M30
                 color: None,
                 corner_normals: Default::default(),
                 fan_diagonals: Default::default(),
+                placement: None,
             }],
             ..Default::default()
         };

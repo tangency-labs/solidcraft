@@ -4968,6 +4968,7 @@ struct MeshDigest {
     triangles: Arc<[u32]>,
     corner_normals: Arc<[f64]>,
     fan_diagonals: Arc<[u32]>,
+    placement: Option<crate::Mat>,
     digest: u64,
 }
 
@@ -4977,6 +4978,7 @@ impl MeshDigest {
             && Arc::ptr_eq(&self.triangles, &mesh.triangles)
             && Arc::ptr_eq(&self.corner_normals, &mesh.corner_normals)
             && Arc::ptr_eq(&self.fan_diagonals, &mesh.fan_diagonals)
+            && self.placement == mesh.placement
     }
 }
 
@@ -5031,6 +5033,7 @@ impl ImportDigests {
                                 triangles: mesh.triangles.clone(),
                                 corner_normals: mesh.corner_normals.clone(),
                                 fan_diagonals: mesh.fan_diagonals.clone(),
+                                placement: mesh.placement,
                                 digest,
                             }
                         })
@@ -5087,6 +5090,12 @@ pub fn mesh_content_digest(mesh: &crate::MeshData) -> u64 {
     }
     for d in mesh.fan_diagonals.iter() {
         d.hash(&mut h);
+    }
+    // A placed copy builds where its placement puts the triangles (#24539).
+    if let Some(m) = &mesh.placement {
+        for &v in m.iter().flatten() {
+            canon(v).hash(&mut h);
+        }
     }
     h.finish()
 }
@@ -35315,9 +35324,11 @@ fn eval_feature_kind(
         }
         FeatureKind::MeshImport { meshes, .. } => {
             let mut names = BodyNames::new(st);
-            for (k, (name, b)) in mesh_bodies(meshes, prepared_meshes)?.into_iter().enumerate() {
+            for (k, (name, b, placed)) in mesh_bodies(meshes, prepared_meshes, f.id)?.into_iter().enumerate() {
                 let name = names.import_copy(&f.body_names, k, &name);
-                st.bodies.push(ModelBody::new(name, b, f.id));
+                let mut body = ModelBody::new(name, b, f.id);
+                body.mesh_placement = placed;
+                st.bodies.push(body);
             }
             Ok(())
         }
@@ -35803,19 +35814,52 @@ fn build_import_mesh(mesh: &crate::MeshData) -> Result<Body> {
     .map_err(|e| DocError::Invalid(format!("mesh `{}`: {e}", mesh.name)))
 }
 
-/// Mesh bodies of a MeshImport feature.
-fn mesh_bodies(meshes: &[crate::MeshData], prepared: Option<&PreparedMeshImport>) -> Result<Vec<(String, Body)>> {
-    meshes
-        .iter()
-        .enumerate()
-        .map(|(index, mesh)| {
-            let body = match prepared.and_then(|prepared| prepared.body(index, mesh)) {
-                Some(body) => body.clone(),
-                None => build_import_mesh(mesh)?,
-            };
-            Ok((mesh.name.clone(), body.with_color(mesh.color)))
-        })
-        .collect()
+/// Mesh bodies of a MeshImport feature `feature`, each with its name. A placed copy
+/// ([`crate::MeshData::placement`]) also brings the placement it is drawn from: copies of the
+/// same triangles share one body, built once, and each is that body placed (#24539).
+fn mesh_bodies(
+    meshes: &[crate::MeshData],
+    prepared: Option<&PreparedMeshImport>,
+    feature: u64,
+) -> Result<Vec<(String, Body, Option<Arc<placed_mesh::PlacedMesh>>)>> {
+    let mut definitions: Vec<(&crate::MeshData, ModelBody)> = Vec::new();
+    let mut bodies = Vec::with_capacity(meshes.len());
+    for (index, mesh) in meshes.iter().enumerate() {
+        let built = || match prepared.and_then(|prepared| prepared.body(index, mesh)) {
+            Some(body) => Ok(body.clone()),
+            None => build_import_mesh(mesh),
+        };
+        let Some(m) = mesh.placement else {
+            bodies.push((mesh.name.clone(), built()?.with_color(mesh.color), None));
+            continue;
+        };
+        if !placed_mesh::proper_rigid(&m) {
+            return Err(DocError::Invalid(format!("mesh `{}`: its placement is not a rotation and a move", mesh.name)));
+        }
+        let at = match definitions.iter().position(|(held, _)| same_triangles(held, mesh)) {
+            Some(at) => at,
+            None => {
+                definitions.push((mesh, ModelBody::new(mesh.name.clone(), built()?, feature)));
+                definitions.len() - 1
+            }
+        };
+        let definition = &definitions[at].1;
+        let body = kernel::place_matrix(&definition.body, m).map_err(|e| DocError::Invalid(format!("mesh `{}` cannot be placed: {e}", mesh.name)))?;
+        bodies.push((mesh.name.clone(), body.with_color(mesh.color), placed_mesh::PlacedMesh::new(definition, &m).map(Arc::new)));
+    }
+    Ok(bodies)
+}
+
+/// Whether `a` and `b` hold the same triangles, shared: a design keeps each placed copy's
+/// triangles in one place, and reading it shares them again.
+fn same_triangles(a: &crate::MeshData, b: &crate::MeshData) -> bool {
+    fn shared<T>(a: &Arc<[T]>, b: &Arc<[T]>) -> bool {
+        Arc::ptr_eq(a, b) || (a.is_empty() && b.is_empty())
+    }
+    Arc::ptr_eq(&a.positions, &b.positions)
+        && Arc::ptr_eq(&a.triangles, &b.triangles)
+        && shared(&a.corner_normals, &b.corner_normals)
+        && shared(&a.fan_diagonals, &b.fan_diagonals)
 }
 
 /// The names an Import feature gives the file's bodies, added after the bodies of `st`, in the

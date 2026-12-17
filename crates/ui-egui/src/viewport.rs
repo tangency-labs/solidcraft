@@ -20922,6 +20922,7 @@ mod tests {
             color: Some([0.8, 0.3, 0.1]),
             corner_normals: Default::default(),
             fan_diagonals: Default::default(),
+            placement: None,
         }];
         let id = doc.add_feature(FeatureKind::MeshImport { file: "small.stl".into(), meshes }, Some("Mesh")).unwrap();
         doc.feature_mut(id).unwrap().component = component;
@@ -20994,6 +20995,7 @@ mod tests {
                 color: None,
                 corner_normals: normal.map_or_else(Default::default, |n| [n.x, n.y, n.z].repeat(triangles.len()).into()),
                 fan_diagonals: Default::default(),
+                placement: None,
             })
             .collect();
         doc.add_feature(FeatureKind::MeshImport { file: "grid.obj".into(), meshes }, Some("Grid")).unwrap();
@@ -21206,6 +21208,7 @@ mod tests {
             color: None,
             corner_normals: Default::default(),
             fan_diagonals: Default::default(),
+            placement: None,
         }];
         doc.add_feature(FeatureKind::MeshImport { file: "grid.stl".into(), meshes }, Some("Grid")).unwrap();
         let mut app = SolveApp::new(solidcraft_engine::Session::new(doc), crate::Services::default());
@@ -21361,6 +21364,7 @@ mod tests {
             color: None,
             corner_normals: Default::default(),
             fan_diagonals: Default::default(),
+            placement: None,
         }];
         doc.add_feature(FeatureKind::MeshImport { file: "scan.stl".into(), meshes }, Some("Scan")).unwrap();
         let mut app = SolveApp::new(solidcraft_engine::Session::new(doc), crate::Services::default());
@@ -28310,6 +28314,7 @@ mod grid_plane_tests {
                 color: None,
                 corner_normals: Default::default(),
                 fan_diagonals: Default::default(),
+                placement: None,
             })
             .collect();
         doc.add_feature(FeatureKind::MeshImport { file: "synthetic.stl".into(), meshes }, Some("Panels")).unwrap();

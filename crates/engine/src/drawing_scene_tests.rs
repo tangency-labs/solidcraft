@@ -6790,6 +6790,7 @@ fn automatic_marks_skip_mesh_bodies_and_export_sheet_successfully() {
                 corner_normals: Default::default(),
                 fan_diagonals: Default::default(),
                 color: None,
+                placement: None,
             }],
         },
         Some("ImportMesh"),

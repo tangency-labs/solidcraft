@@ -32,6 +32,7 @@ fn mesh() -> MeshData {
         color: Some([0.25, 0.5, 0.75]),
         corner_normals: Default::default(),
         fan_diagonals: Default::default(),
+        placement: None,
     }
 }
 
