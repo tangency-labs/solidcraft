@@ -1971,10 +1971,19 @@ const NAMED_MESHES: usize = 3;
 /// to write: the error names them, the first [`NAMED_MESHES`] and a count of the rest, and says
 /// how to make them solids.
 fn exact_bodies<'a>(sel: &[&'a solidcraft_doc::ModelBody], format: &str) -> Result<(Vec<&'a solidcraft_doc::ModelBody>, Vec<String>)> {
-    let (meshes, exact): (Vec<&solidcraft_doc::ModelBody>, Vec<&solidcraft_doc::ModelBody>) = sel.iter().copied().partition(|b| b.body.is_mesh());
+    let named: Vec<(&solidcraft_doc::ModelBody, &str)> = sel.iter().map(|b| (*b, b.name.as_str())).collect();
+    exact_bodies_named(&named, format)
+}
+
+/// [`exact_bodies`] of bodies each named as the export names it: a body chosen where a component
+/// is placed is named by its world name, once for each placement (#31156).
+fn exact_bodies_named<'a>(sel: &[(&'a solidcraft_doc::ModelBody, &str)], format: &str) -> Result<(Vec<&'a solidcraft_doc::ModelBody>, Vec<String>)> {
+    let (meshes, exact): (Vec<(&solidcraft_doc::ModelBody, &str)>, Vec<(&solidcraft_doc::ModelBody, &str)>) =
+        sel.iter().copied().partition(|(b, _)| b.body.is_mesh());
+    let exact: Vec<&solidcraft_doc::ModelBody> = exact.into_iter().map(|(b, _)| b).collect();
     if exact.is_empty() && !meshes.is_empty() {
         let n = meshes.len();
-        let mut names: Vec<String> = meshes.iter().take(NAMED_MESHES).map(|b| format!("`{}`", b.name)).collect();
+        let mut names: Vec<String> = meshes.iter().take(NAMED_MESHES).map(|(_, name)| format!("`{name}`")).collect();
         let what = if n == 1 {
             format!("{} is a mesh: convert it to a solid with Convert Mesh first, or export it as STL, OBJ or 3MF", names.concat())
         } else {
@@ -1990,7 +1999,7 @@ fn exact_bodies<'a>(sel: &[&'a solidcraft_doc::ModelBody], format: &str) -> Resu
     }
     let notes = meshes
         .iter()
-        .map(|b| format!("{}: skipped: a mesh body is not written to {format}; convert it with Convert Mesh to include it", b.name))
+        .map(|(_, name)| format!("{name}: skipped: a mesh body is not written to {format}; convert it with Convert Mesh to include it"))
         .collect();
     Ok((exact, notes))
 }
@@ -2737,22 +2746,25 @@ pub type ChosenBody = (Vec<u64>, usize);
 /// does gets a product of its own, with the component's name. Each occurrence is placed where
 /// the world shows it ([`Document::posed_local`]).
 ///
-/// Mesh bodies are left out with a note each, as in [`step_assembly`]. Nothing chosen is
-/// [`IoError::Empty`], as for a STEP of bodies.
+/// `chosen` gives each chosen body's name in the design (its world name). Mesh bodies are left
+/// out with a note each, by that name, one for each placement chosen, as in [`step_assembly`].
+/// Nothing chosen is [`IoError::Empty`], as for a STEP of bodies.
 pub fn step_assembly_of(
     doc: &Document,
     local: &ModelState,
     name: &str,
-    chosen: &std::collections::HashSet<ChosenBody>,
+    chosen: &std::collections::HashMap<ChosenBody, String>,
 ) -> Result<(Vec<u8>, Vec<String>)> {
     let _span = solidcraft_profile::span("io", "step_assembly_of");
     use solidcraft_kernel::{ExportBody, ExportProduct};
-    let at: std::collections::HashSet<usize> = chosen.iter().map(|(_, i)| *i).collect();
-    let picked: Vec<&solidcraft_doc::ModelBody> = local.bodies.iter().enumerate().filter(|(i, _)| at.contains(i)).map(|(_, b)| b).collect();
+    // (by world name, so the notes come in one order whatever the map's)
+    let mut picked: Vec<(&solidcraft_doc::ModelBody, &str)> =
+        chosen.iter().filter_map(|((_, i), world)| Some((local.bodies.get(*i)?, world.as_str()))).collect();
+    picked.sort_by(|a, b| a.1.cmp(b.1));
     if picked.is_empty() {
         return Err(IoError::Empty);
     }
-    let (_, notes) = exact_bodies(&picked, "STEP")?;
+    let (_, notes) = exact_bodies_named(&picked, "STEP")?;
     let framed: Vec<Option<solidcraft_kernel::Body>> = local
         .bodies
         .iter()
@@ -2809,7 +2821,7 @@ struct ChosenTree<'d, 'a> {
     local: &'a ModelState,
     framed: &'a [Option<solidcraft_kernel::Body>],
     owners: &'d [u64],
-    chosen: &'d std::collections::HashSet<ChosenBody>,
+    chosen: &'d std::collections::HashMap<ChosenBody, String>,
     /// The active occurrences placed in each component.
     children: &'d std::collections::HashMap<u64, Vec<&'d solidcraft_doc::Occurrence>>,
     names: &'d std::collections::HashMap<u64, &'d str>,
@@ -2829,11 +2841,12 @@ impl<'a> ChosenTree<'_, 'a> {
             .owners
             .iter()
             .enumerate()
-            .filter(|(i, owner)| **owner == component && self.chosen.contains(&(path.clone(), *i)))
+            .filter(|(i, owner)| **owner == component && self.chosen.contains_key(&(path.clone(), *i)))
             .map(|(i, _)| i)
             .collect();
         let mut inner = Vec::new();
-        if depth >= solidcraft_doc::MAX_PLACEMENT_DEPTH {
+        // (a leaf at the deepest placement the design allows is written: only deeper is refused)
+        if depth > solidcraft_doc::MAX_PLACEMENT_DEPTH {
             return Err(IoError::Invalid("the design's components are placed too deep to write as a STEP assembly".into()));
         }
         let occurrences: Vec<&solidcraft_doc::Occurrence> = self.children.get(&component).cloned().unwrap_or_default();

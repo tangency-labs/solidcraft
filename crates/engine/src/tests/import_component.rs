@@ -2673,6 +2673,40 @@ fn step_export_of_chosen_bodies_keeps_their_components() {
     assert_eq!(one.matches("MANIFOLD_SOLID_BREP").count(), 1, "{one}");
 }
 
+/// #31156 (CodeRabbit on #33886): a mesh chosen in a STEP export of chosen bodies is left out
+/// with a note by the name it has where it is placed, one for each placement chosen. A component
+/// `Holder` holds a mesh and is placed twice; with a box of another component chosen beside both
+/// placements of the mesh, the reply names each placement's mesh, not the mesh's own name once.
+#[test]
+fn step_export_of_chosen_bodies_notes_each_placed_mesh_by_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let stl = dir.path().join("Scan.stl");
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Scan"}));
+    run(&mut s, "file.export", json!({"path": stl.to_string_lossy()}));
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Holder"}));
+    run(&mut s, "file.insert_mesh", json!({"path": stl.to_string_lossy()}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.copy", json!({"component": "Holder", "translate": [30, 0, 0]}));
+    run(&mut s, "component.create", json!({"name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 2, "corner": [0, 40, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let world = s.world_state().unwrap();
+    let names: Vec<String> = world.bodies.iter().map(|b| b.name.clone()).collect();
+    let meshes: Vec<String> = world.bodies.iter().filter(|b| b.body.is_mesh()).map(|b| b.name.clone()).collect();
+    assert_eq!(meshes.len(), 2, "{names:?}");
+    assert_ne!(meshes[0], meshes[1], "{names:?}");
+    let path = dir.path().join("chosen.step");
+    let reply = run(&mut s, "file.export", json!({"path": path.to_string_lossy(), "bodies": names}));
+    let text = reply.to_string();
+    for mesh in &meshes {
+        assert!(text.contains(&format!("{mesh}: skipped")), "{mesh}: {text}");
+    }
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(written.matches("MANIFOLD_SOLID_BREP").count(), 1, "{written}");
+}
+
 /// #32276: a fresh insert of a 12,000-body STEP assembly imports all 12,000 placements with no
 /// warning, while a design saved under the earlier 10,000-body cap keeps a feature warning on open
 /// and re-save saying the import was cut at insert and to insert it again to bring the rest.

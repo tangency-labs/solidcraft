@@ -4889,17 +4889,21 @@ fn component_parts(s: &Session) -> Vec<(String, Vec<String>)> {
 /// ([`solidcraft_doc::WorldNames`]), as the placements and model bodies that
 /// [`solidcraft_io::step_assembly_of`] keeps. A name that no placed body has is skipped, as a
 /// STEP of bodies skips it.
-fn chosen_placements(s: &Session, bodies: &[String]) -> std::collections::HashSet<solidcraft_io::ChosenBody> {
+fn chosen_placements(s: &Session, bodies: &[String]) -> std::collections::HashMap<solidcraft_io::ChosenBody, String> {
     let doc = &s.doc;
     let st = s.model.state();
     let owners = doc.model_body_components(&st);
     let names = solidcraft_doc::WorldNames::new(doc, &st);
     let wanted: std::collections::HashSet<&str> = bodies.iter().map(String::as_str).collect();
-    let mut chosen = std::collections::HashSet::new();
+    let mut chosen = std::collections::HashMap::new();
     for (comp, path, _) in doc.placements() {
         for (i, (b, owner)) in st.bodies.iter().zip(&owners).enumerate() {
-            if *owner == comp && wanted.contains(names.name(&b.name, comp, &path).as_str()) {
-                chosen.insert((path.clone(), i));
+            if *owner != comp {
+                continue;
+            }
+            let world = names.name(&b.name, comp, &path);
+            if wanted.contains(world.as_str()) {
+                chosen.insert((path.clone(), i), world);
             }
         }
     }
@@ -4979,9 +4983,20 @@ fn export_to_stamped(
         bytes
     } else if format == Format::Step && !s.doc.occurrences.is_empty() {
         // Chosen bodies of a design with components keep the components they are placed in, by
-        // name, as the whole design's assembly does (#31156).
+        // name, as the whole design's assembly does (#31156). The poses are those the view shows
+        // (a previewed motion's), as the bodies of a design without components are written; an
+        // occurrence moved and not captured stays where it was, with the warning below.
+        let posed;
+        let doc: &solidcraft_doc::Document = if s.pending_poses.is_some() {
+            let mut shown = (*s.doc).clone();
+            shown.assembly.poses = s.shown_poses().into_owned();
+            posed = shown;
+            &posed
+        } else {
+            &s.doc
+        };
         let bytes;
-        (bytes, warnings) = solidcraft_io::step_assembly_of(&s.doc, &s.doc.painted(&s.model.state()), &name, &chosen_placements(s, bodies))?;
+        (bytes, warnings) = solidcraft_io::step_assembly_of(doc, &s.doc.painted(&s.model.state()), &name, &chosen_placements(s, bodies))?;
         if s.moved_uncaptured() {
             warnings.push("a moved component is written where it was before the move: component.capture_position keeps the move".into());
         }
