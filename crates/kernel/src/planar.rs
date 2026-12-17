@@ -273,7 +273,10 @@ pub fn regular_polygon_on_edge(a: [f64; 2], b: [f64; 2], sides: usize) -> Option
 #[must_use]
 pub fn faces_direction(centre: [f64; 2], p: [f64; 2], dir: [f64; 2], tolerance: f64) -> Option<bool> {
     match which(OpKind::Planar) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.faces_direction(centre, p, dir, tolerance),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
     }
 }
 
