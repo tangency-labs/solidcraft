@@ -109,6 +109,7 @@ mod past_opening;
 mod resize;
 mod rim_cone;
 mod room;
+mod round_into_wall;
 mod wall_carried_down;
 pub use carry_on::{
     carry_on, carry_on_loop, fill_past_rim, Carried, CarryOnBool, CarryOnOps, StepCause,
@@ -3559,6 +3560,47 @@ fn blend_impl_in(
                 }
                 // a vertex whose plan cannot be read: the kernel's refusal stands
                 Ok(None) | Err(_) => Err(refused),
+            }
+        }
+        other => other,
+    };
+    let blended = match blended {
+        // (not upstream, tangency-labs/solidcore#3466) a convex blend refused because its
+        // contact line on a flat face runs off it into a wall standing on that face, or because
+        // the face narrows to a point where the wall's foot touches the edge: the blend on the
+        // part without the wall's solid, the part's material within the wall carried on
+        // through the face given back ([`round_into_wall::blend_into_walls`])
+        Err(refused)
+            if matches!(kind, Blend::Round | Blend::Chamfer)
+                && in_turn == InTurn::No
+                && corners == Corners::Filled
+                && setbacks.is_empty()
+                && edge_turns.is_empty()
+                && matches!(
+                    refused,
+                    Error::FaceClosesToPoint { .. }
+                        | Error::TooLarge {
+                            why: Some(RoomReason::RunsIntoMaterial),
+                            ..
+                        }
+                ) =>
+        {
+            let note = crate::session::note();
+            match round_into_wall::blend_into_walls(body, order, kind, edges, &each, options) {
+                Ok(Some(made)) => {
+                    return Ok(Blended {
+                        dropped: vec![false; edges.len()],
+                        holes: Vec::new(),
+                        made,
+                    });
+                }
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                    return Err(e)
+                }
+                Ok(None) | Err(_) => {
+                    crate::session::note_back(note);
+                    Err(refused)
+                }
             }
         }
         other => other,
