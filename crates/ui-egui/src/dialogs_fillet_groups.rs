@@ -58,6 +58,12 @@ pub(crate) struct FilletGroups {
     /// Whether Tangent Chain was on before the first group was added (it is switched off while
     /// groups are on), for going back to one group to give it back.
     chain_before: Option<bool>,
+    /// The saved edges a fillet opened with that its feature no longer finds, each with the group
+    /// its radius puts it in: a lost edge belongs to its group.
+    lost: Vec<(Vec3, usize)>,
+    /// The edges (points) of a saved fillet as it opened, each with the radius text it was saved
+    /// with, in the saved order: while the window sends the same, the saved order goes back.
+    saved: Vec<(Vec3, String)>,
 }
 
 impl FilletGroups {
@@ -73,6 +79,11 @@ impl FilletGroups {
 
     pub(crate) fn len(&self) -> usize {
         self.groups.len().max(1)
+    }
+
+    /// The group a lost saved edge at `at` belongs to.
+    pub(crate) fn lost_group(&self, at: Vec3) -> Option<usize> {
+        self.lost.iter().find(|(p, _)| p.dist(at) < 1e-9).map(|(_, g)| *g)
     }
 
     pub(crate) fn active(&self) -> usize {
@@ -230,6 +241,16 @@ pub(crate) fn remove_group(d: &mut Dialog, g: usize) {
     }
     groups.groups.remove(g);
     groups.assigned.retain(|(_, i)| *i != g);
+    // Its lost edges go with it.
+    let gone_lost: Vec<Vec3> = groups.lost.iter().filter(|(_, i)| *i == g).map(|(p, _)| *p).collect();
+    groups.lost.retain(|(_, i)| *i != g);
+    for (_, i) in &mut groups.lost {
+        if *i > g {
+            *i -= 1;
+        }
+    }
+    d.missing_edges.retain(|p| !gone_lost.iter().any(|q| q.dist(*p) < 1e-9));
+    let groups = &mut d.fillet_groups;
     for (_, i) in &mut groups.assigned {
         if *i > g {
             *i -= 1;
@@ -278,40 +299,89 @@ pub(crate) fn take_pick(d: &mut Dialog, s: &Session, sel: &Sel) -> bool {
     true
 }
 
-/// The pick a refusal names ("[pick #2/4 at (x, y, z)]", as the engine's hint to the failing edge
-/// puts it): its point.
-fn named_pick(error: &str) -> Option<Vec3> {
-    let rest = error.split_once("[pick #")?.1.split_once(" at (")?.1;
-    let mut numbers = rest.split_once(")]")?.0.split(',').map(|n| n.trim().parse::<f64>().ok());
-    Some(Vec3::new(numbers.next()??, numbers.next()??, numbers.next()??))
+/// What a refusal names of the edge that failed.
+enum Named {
+    /// One of the picks, by its point: "[pick #2/4 at (x, y, z)]" or "(failing edge: pick #2/4 at
+    /// (x, y, z))", as the engine's hint to the failing edge puts it.
+    Pick(Vec3),
+    /// A point on the edge: "at the edge at (x, y, z)", as the kernel's refusal puts it.
+    OnEdge(Vec3),
+}
+
+/// The three numbers in the brackets after `marker` in `error`.
+fn point_after(error: &str, marker: &str) -> Option<Vec3> {
+    let rest = error.get(error.find(marker)? + marker.len()..)?;
+    let mut numbers = rest.get(..rest.find(')')?)?.split(',').map(|n| n.trim().parse::<f64>().ok());
+    let at = Vec3::new(numbers.next()??, numbers.next()??, numbers.next()??);
+    (numbers.next().is_none() && at.x.is_finite() && at.y.is_finite() && at.z.is_finite()).then_some(at)
+}
+
+/// The edge a refusal names, in whichever form the engine gives it.
+fn named_edge(error: &str) -> Option<Named> {
+    if let Some(hint) = error.find("pick #")
+        && let Some(at) = point_after(error.get(hint..)?, " at (")
+    {
+        return Some(Named::Pick(at));
+    }
+    point_after(error, "at the edge at (").map(Named::OnEdge)
+}
+
+/// The distance from `at` to the picked edge `sel`, along its polyline.
+fn distance_to_edge(s: &Session, sel: &Sel, at: Vec3) -> Option<f64> {
+    let Sel::Edge { body, index, .. } = sel else { return None };
+    let world = crate::open_meshing::session_world(s);
+    let line = world.body(body)?.mesh().edges.get(*index)?.clone();
+    let near = |a: Vec3, b: Vec3| {
+        let ab = b - a;
+        let t = if ab.dot(ab) < 1e-18 { 0.0 } else { ((at - a).dot(ab) / ab.dot(ab)).clamp(0.0, 1.0) };
+        (a + ab * t).dist(at)
+    };
+    match line.as_slice() {
+        [] => None,
+        [one] => Some(one.dist(at)),
+        many => many.windows(2).map(|w| near(w[0], w[1])).min_by(f64::total_cmp),
+    }
 }
 
 /// The group a refusal that names the largest size that fits (`fit_mm`) is about: the group of the
-/// edge it names. Where it names none, the group whose radius is past that size (the active one
-/// if it is one of them, else the largest), else the active group.
-pub(crate) fn refused_group(d: &Dialog, s: &Session, error: &str, fit_mm: Option<f64>) -> usize {
+/// edge it names. Where it names none, the one group whose radius is past that size, or the active
+/// group if none is. `None` where it cannot be told: no edge is named and several groups are past
+/// the size. Nothing then offers to change a group's radius, which could be the wrong one.
+pub(crate) fn refused_group(d: &Dialog, s: &Session, error: &str, fit_mm: Option<f64>) -> Option<usize> {
     let groups = &d.fillet_groups;
     if !groups.on() {
-        return 0;
+        return Some(0);
     }
-    if let Some(at) = named_pick(error)
-        && let Some(g) = sels(d, 0).iter().find(|x| matches!(x, Sel::Edge { point, .. } if point.dist(at) < 2e-3)).and_then(|x| groups.group_of(x))
-    {
-        return g;
+    let items = sels(d, 0);
+    match named_edge(error) {
+        Some(Named::Pick(at)) => {
+            if let Some(g) = items.iter().find(|x| matches!(x, Sel::Edge { point, .. } if point.dist(at) < 2e-3)).and_then(|x| groups.group_of(x)) {
+                return Some(g);
+            }
+        }
+        Some(Named::OnEdge(at)) => {
+            let mut near: Vec<(f64, usize)> =
+                items.iter().filter_map(|x| Some((distance_to_edge(s, x, at)?, groups.group_of(x)?))).filter(|(dist, _)| *dist < 0.05).collect();
+            near.sort_by(|a, b| a.0.total_cmp(&b.0));
+            if let Some((_, g)) = near.first() {
+                return Some(*g);
+            }
+        }
+        None => {}
     }
-    let Kind::Fillet { radius: first, .. } = &d.kind else { return groups.active() };
+    let Kind::Fillet { radius: first, .. } = &d.kind else { return Some(groups.active()) };
     let size = |g: usize| crate::length_input::eval(&s.doc, groups.radius(g, first), ValueKind::Length).ok().filter(|v| v.is_finite());
-    let over: Vec<(usize, f64)> =
-        (0..groups.groups.len()).filter_map(|g| Some((g, size(g)?))).filter(|(_, v)| fit_mm.is_some_and(|f| *v > f)).collect();
-    if over.iter().any(|(g, _)| *g == groups.active()) {
-        return groups.active();
+    let over: Vec<usize> = (0..groups.groups.len()).filter(|g| groups.count(*g) > 0 && size(*g).is_some_and(|v| fit_mm.is_some_and(|f| v > f))).collect();
+    match over.as_slice() {
+        [] => Some(groups.active()),
+        [one] => Some(*one),
+        _ => None,
     }
-    over.iter().max_by(|a, b| a.1.total_cmp(&b.1)).map_or(groups.active(), |(g, _)| *g)
 }
 
-/// "Use the size that fits": the refused group's radius becomes `text`.
+/// "Use the size that fits": the refused group's radius becomes `text`, if it can be told which.
 pub(crate) fn use_fit_size(d: &mut Dialog, s: &Session, error: &str, fit_mm: Option<f64>, text: String) {
-    let g = refused_group(d, s, error, fit_mm);
+    let Some(g) = refused_group(d, s, error, fit_mm) else { return };
     if g == 0 {
         if let Some(radius) = radius_mut(&mut d.kind) {
             *radius = text;
@@ -323,11 +393,14 @@ pub(crate) fn use_fit_size(d: &mut Dialog, s: &Session, error: &str, fit_mm: Opt
 }
 
 /// The groups of a saved fillet's per-edge radii: each edge with the text of its radius as saved,
-/// grouped by that text (not by value: two expressions that differ stay two groups), the first
-/// edge's group first. Nothing for fewer than two groups: that is the window as it was.
-pub(crate) fn from_saved(d: &mut Dialog, edges: &[(Sel, String)], saved_radius: &str) {
+/// grouped by that text (not by value: two expressions that differ stay two groups), numbered by
+/// the first appearance of the text in the saved radii (an edge the feature no longer finds counts
+/// there too, and belongs to its group). Nothing for fewer than two groups: that is the window as
+/// it was. `saved` is every saved edge in the saved order: its point, its pick (none if lost) and
+/// its radius text.
+pub(crate) fn from_saved(d: &mut Dialog, saved: &[(Vec3, Option<Sel>, String)], saved_radius: &str) {
     let mut texts: Vec<&str> = Vec::new();
-    for (_, r) in edges {
+    for (_, _, r) in saved {
         if !texts.contains(&r.as_str()) {
             texts.push(r);
         }
@@ -336,31 +409,27 @@ pub(crate) fn from_saved(d: &mut Dialog, edges: &[(Sel, String)], saved_radius: 
         return;
     }
     let shown = |t: &str| crate::dialogs::shown_expr(t, ValueKind::Length);
+    let at = |r: &str| texts.iter().position(|t| *t == r);
     let groups = texts.iter().map(|t| Group { radius: shown(t), opened: Some(Opened { shown: shown(t), raw: (*t).to_string() }) }).collect();
-    let assigned = edges.iter().filter_map(|(x, r)| Some((x.clone(), texts.iter().position(|t| *t == r)?))).collect();
+    let assigned = saved.iter().filter_map(|(_, x, r)| Some((x.clone()?, at(r)?))).collect();
+    let lost = saved.iter().filter(|(_, x, _)| x.is_none()).filter_map(|(p, _, r)| Some((*p, at(r)?))).collect();
+    let kept = saved.iter().filter(|(_, x, _)| x.is_some()).map(|(p, _, r)| (*p, r.clone())).collect();
     let nominal = (saved_radius != texts[0]).then(|| Opened { shown: shown(texts[0]), raw: saved_radius.to_string() });
     if let Some(radius) = radius_mut(&mut d.kind) {
         *radius = shown(texts[0]);
     }
-    d.fillet_groups = FilletGroups { groups, active: 0, assigned, nominal, chain_before: None };
+    d.fillet_groups = FilletGroups { groups, active: 0, assigned, nominal, chain_before: None, lost, saved: kept };
 }
 
 /// What each group's radius is sent as: the text as typed, made a length of the design's unit; the
-/// text as a saved fillet had it while the field still says what it said.
+/// text as a saved fillet had it only while the field still says what it said (a field typed into
+/// is sent as typed, even where its value is the same).
 fn sent(s: &Session, g: &Group, text: &str, normalized: bool) -> String {
     let now = if normalized { text.to_string() } else { crate::length_input::expression(&s.doc, text, ValueKind::Length) };
     match &g.opened {
-        Some(o) if same_length(s, &o.shown, &now) => o.raw.clone(),
+        Some(o) if crate::length_input::expression(&s.doc, &o.shown, ValueKind::Length) == now => o.raw.clone(),
         _ => now,
     }
-}
-
-/// Whether two radius texts are the same length in the design: the same text, or the same value
-/// (a bare number a saved fillet kept as millimetres, shown with its unit).
-fn same_length(s: &Session, a: &str, b: &str) -> bool {
-    let value = |t: &str| crate::length_input::eval(&s.doc, &crate::length_input::expression(&s.doc, t, ValueKind::Length), ValueKind::Length).ok();
-    crate::length_input::expression(&s.doc, a, ValueKind::Length) == crate::length_input::expression(&s.doc, b, ValueKind::Length)
-        || value(a).zip(value(b)).is_some_and(|(x, y)| (x - y).abs() < 1e-9)
 }
 
 /// Put the groups into the fillet command's parameters `p`, whose `edges` are those of `body` (any
@@ -416,11 +485,27 @@ pub(crate) fn apply(d: &Dialog, s: &Session, p: &mut Value, body: Option<&str>) 
         p["radius"] = json!(text_of(lead));
         return Ok(());
     }
-    p["edge_radii"] = Value::Array(per_edge.iter().map(|g| json!(text_of(*g))).collect());
+    // Edges go in group order, the first group's first, so that a saved fillet reopens with the
+    // groups numbered as they were; but a fillet that opened with other radii per edge and has not
+    // changed any keeps the order it was saved in.
+    let texts: Vec<String> = per_edge.iter().map(|g| text_of(*g)).collect();
+    let unchanged = !groups.saved.is_empty()
+        && edges.iter().zip(&texts).all(|(at, t)| groups.saved.iter().any(|(q, r)| q.dist(*at) < 1e-9 && r == t));
+    let mut order: Vec<usize> = (0..per_edge.len()).collect();
+    if !unchanged {
+        order.sort_by_key(|i| per_edge[*i]);
+        if let Some(list) = p.get("edges").and_then(Value::as_array)
+            && list.len() == order.len()
+        {
+            p["edges"] = Value::Array(order.iter().map(|i| list[*i].clone()).collect());
+        }
+    }
+    p["edge_radii"] = Value::Array(order.iter().map(|i| json!(texts[*i])).collect());
+    let lead = order.first().map_or(lead, |i| per_edge[*i]);
     let lead_text = text_of(lead);
     // The radius a saved fillet kept beside its per-edge ones goes back while its group's is untouched.
     p["radius"] = match &groups.nominal {
-        Some(n) if same_length(s, &n.shown, &groups_text(groups, first, lead, s)) => json!(n.raw),
+        Some(n) if crate::length_input::expression(&s.doc, &n.shown, ValueKind::Length) == groups_text(groups, first, lead, s) => json!(n.raw),
         _ => json!(lead_text),
     };
     Ok(())
@@ -582,8 +667,33 @@ pub(crate) fn finish(d: &mut Dialog, s: &Session, asked: Asked) {
         d.fillet_groups.activate(g);
     }
     // A pick gives the keyboard to the active group's Radius, never another one's: a field
-    // that has it is the group being picked into.
+    // that has it is the group being picked into. (With that card folded away there is no field
+    // to give it to, and no other group's gets it.)
     d.value_field_hint = d.fillet_groups.on().then(|| d.fillet_groups.active());
+}
+
+/// The kit's value fields of a pass, by the id the form gave each ("fillet_group_radius_2"): how a
+/// group's own Radius field is found among those the pass drew.
+fn field_names() -> egui::Id {
+    egui::Id::unique("fillet_group_radius_fields")
+}
+
+/// Forget the fields of the last pass, before the form draws the next one.
+pub(crate) fn forget_fields(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.remove::<Vec<(String, egui::Id)>>(field_names()));
+}
+
+/// The form drew the value field `field` for the row `name`.
+pub(crate) fn note_field(ctx: &egui::Context, name: &str, field: egui::Id) {
+    if name.contains("fillet_group_radius_") {
+        ctx.data_mut(|data| data.get_temp_mut_or_default::<Vec<(String, egui::Id)>>(field_names()).push((name.to_string(), field)));
+    }
+}
+
+/// Group `g`'s Radius field, if its card drew one this pass (a folded card draws none).
+pub(crate) fn radius_field(ctx: &egui::Context, g: usize) -> Option<egui::Id> {
+    let name = format!("fillet_group_radius_{}", g + 1);
+    ctx.data(|data| data.get_temp::<Vec<(String, egui::Id)>>(field_names())).and_then(|all| all.into_iter().find(|(n, _)| n.ends_with(&name)).map(|(_, id)| id))
 }
 
 /// Group `g`'s radius text, as the window shows it, for tests.

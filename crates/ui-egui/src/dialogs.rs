@@ -956,8 +956,9 @@ pub struct Dialog {
     pub focus: bool,
     /// Last focused value editor, shared by the form and its on-canvas value box.
     value_focus: Option<egui::Id>,
-    /// The place, among the form's value fields, of the one a pick gives the keyboard to, over the
-    /// last focused: a Fillet's active group's Radius (#30473).
+    /// The group whose own Radius field a pick gives the keyboard to, over the last focused: a
+    /// Fillet's active group (#30473). Found among the form's value fields by the group, so a
+    /// folded card is no one else's field.
     pub(crate) value_field_hint: Option<usize>,
     /// Whether any widget held keyboard focus at the end of the previous frame.
     pub(crate) had_keyboard_focus: bool,
@@ -3570,10 +3571,12 @@ impl Dialog {
             if grouped {
                 let groups = &self.fillet_groups;
                 self.picked_edges.retain(|x| groups.group_of(x) != Some(active_group));
+                // A lost saved edge belongs to its group: only the active group's go with the box.
+                self.missing_edges.retain(|p| groups.lost_group(*p) != Some(active_group));
             } else {
                 self.picked_edges.clear();
+                self.missing_edges.clear();
             }
-            self.missing_edges.clear();
         }
         // As a click there: bodies boxed into Target Bodies stop the window choosing its operation.
         targets::stop_choosing(self);
@@ -6544,7 +6547,9 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
                 fields.push(Field::content("error", Content::Error(message)).with_help(&detail));
             }
             let fit_label = fit.as_ref().map(|size| tr!("ui.fillet_use_fit_size", size = size));
-            if let Some(label) = fit_label.as_ref().filter(|_| single_radius) {
+            // With groups, no button where it cannot be told which group's radius is too large.
+            let group_known = crate::dialogs_fillet_groups::refused_group(d, &app.session, &error, fit_mm).is_some();
+            if let Some(label) = fit_label.as_ref().filter(|_| single_radius && group_known) {
                 fields.push(
                     Field::action("use_fit_size", label, true, &mut apply_fit)
                         .target("dialog:use_fit_size")
@@ -7665,6 +7670,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     Kind::Section { .. } => None,
                     _ => crate::tool_form::unknown_variable(&app.session.doc, error),
                 };
+                crate::dialogs_fillet_groups::forget_fields(ctx);
                 let (accepted, fields) = crate::tool_form::value_fields(ctx, unknown, || dense::rows(app, ctx, d, ui));
                 enter |= accepted;
                 value_fields = fields;
@@ -7791,11 +7797,12 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let pointer_busy = ctx.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released());
     if d.restore_value_focus && !pointer_busy {
         d.restore_value_focus = false;
-        let target = d
-            .value_field_hint
-            .and_then(|place| value_fields.get(place))
-            .or_else(|| value_fields.iter().find(|(id, _)| Some(*id) == d.value_focus))
-            .or_else(|| value_fields.first());
+        // With fillet groups the keyboard goes to the picked group's own Radius, by the group (and
+        // to nothing if its card is folded): another group's field never takes it.
+        let target = match d.value_field_hint {
+            Some(group) => crate::dialogs_fillet_groups::radius_field(ctx, group).and_then(|id| value_fields.iter().find(|(field, _)| *field == id)),
+            None => value_fields.iter().find(|(id, _)| Some(*id) == d.value_focus).or_else(|| value_fields.first()),
+        };
         if let Some(&(id, length)) = target {
             d.focus = false;
             ctx.memory_mut(|memory| memory.request_focus(id));
@@ -13888,12 +13895,15 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 });
                 d.extra
                     .insert(KEPT_EDGE_RADII.into(), json!({"radius": shown_expr(radius, ValueKind::Length), "edges": Value::Array(kept.collect())}));
-                // Edges at more than one radius are groups, by the radius text as saved (#30473).
-                let own = edges.iter().enumerate().zip(edge_radii).filter(|((i, _), _)| !lost.contains(i));
-                let own: Vec<(Sel, String)> = own
-                    .filter_map(|((i, p), r)| match edge_pick(i, p.0)? {
-                        x @ Sel::Edge { .. } => Some((x, r.to_string())),
-                        _ => None,
+                // Edges at more than one radius are groups, by the radius text as saved (#30473),
+                // numbered by their first appearance in the saved radii, an edge now lost included.
+                let own: Vec<(Vec3, Option<Sel>, String)> = edges
+                    .iter()
+                    .enumerate()
+                    .zip(edge_radii)
+                    .map(|((i, p), r)| {
+                        let pick = if lost.contains(&i) { None } else { edge_pick(i, p.0).filter(|x| matches!(x, Sel::Edge { .. })) };
+                        (p.0, pick, r.to_string())
                     })
                     .collect();
                 crate::dialogs_fillet_groups::from_saved(&mut d, &own, radius.as_ref());

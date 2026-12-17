@@ -6904,23 +6904,26 @@ mod fillet_groups {
         ] {
             h.app.run(c, p).unwrap();
         }
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width":1400,"height":1000}));
+        h.call("ui.view", json!({"view": "right"}));
+        h.app.fit_view();
+        h.settle();
         h.step(&json!({"start":"solid.fillet"})).unwrap();
         h.frames(4);
         let half = {
             let st = h.app.session.world_state().unwrap();
             let m = st.body("Ball").unwrap().mesh();
             let i = m.edges.iter().position(|p| p.len() > 2 && p.iter().all(|q| (q.x - 5.0).abs() < 1e-6)).unwrap();
-            Sel::Edge { body: "Ball".into(), index: i, point: crate::viewport::polyline_mid(&m.edges[i]) }
+            let mid = crate::viewport::polyline_mid(&m.edges[i]);
+            [mid.x, mid.y, mid.z]
         };
-        let pick = |h: &mut Harness| {
-            let s = &h.app.session;
-            h.app.dialog.as_mut().unwrap().pick(s, half.clone());
-        };
-        pick(&mut h);
+        // A real click on the split edge (not on an unsplit one).
+        click(&mut h, half);
         let pieces = picked(&h);
-        assert!(pieces >= 2, "the edge is split by the seam: {pieces} piece(s)");
-        add_group(&mut h);
-        pick(&mut h);
+        assert!(pieces >= 2, "the click took the split edge, in {pieces} piece(s)");
+        press(&mut h, "dialog:fillet_add_group");
+        click(&mut h, half);
         let d = dialog(&h);
         assert_eq!((picked(&h), d.fillet_groups.count(0), d.fillet_groups.count(1)), (pieces, 0, pieces), "{:?}", grouped(&h));
     }
@@ -7153,6 +7156,245 @@ mod fillet_groups {
             };
             assert_eq!(explicit(saved(&h)), explicit(before), "units {units}");
         }
+    }
+
+    /// A 60 x 40 x 10 block with a 6 mm wide rib on it, and a new Fillet window, Tangent Chain off.
+    fn block_and_rib(first: &str) -> Harness {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width":1400,"height":1000}));
+        h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 10})).unwrap();
+        h.app.run("solid.box", json!({"corner": [10, 17, 10], "length": 40, "width": 6, "height": 12, "operation": "join"})).unwrap();
+        h.step(&json!({"start":"solid.fillet"})).unwrap();
+        h.frames(3);
+        let d = h.app.dialog.as_mut().unwrap();
+        let Kind::Fillet { radius, chain, .. } = &mut d.kind else { panic!("the fillet window") };
+        *radius = first.into();
+        *chain = false;
+        d.sync_fillet_chain(&h.app.session);
+        h
+    }
+
+    /// "Use the size that fits" is the radius of the group the kernel's own refusal names, in the form
+    /// the kernel gives it ("at the edge at (x, y, z)"), also when another group is the active one
+    /// and is past that size too. Where no edge is named and several groups are past it, none is
+    /// guessed.
+    #[test]
+    fn use_the_fit_size_changes_the_group_the_engines_refusal_names() {
+        let mut h = block_and_rib("8 mm");
+        pick(&mut h, [30.0, 0.0, 0.0]);
+        add_group(&mut h);
+        groups::set_radius(h.app.dialog.as_mut().unwrap(), 1, "3.5 mm");
+        pick(&mut h, [30.0, 17.0, 22.0]);
+        pick(&mut h, [30.0, 23.0, 22.0]);
+        // The block's group, at 8 mm, is the active one, and past the size the rib allows too.
+        h.app.dialog.as_mut().unwrap().fillet_groups.activate(0);
+        h.frames_after_preview(8);
+        let error = h.app.preview.error.clone().expect("3.5 mm on a 6 mm rib is refused");
+        let fit = h.app.preview.largest_fit().and_then(solidcraft_engine::kernel::BlendFit::length_mm).expect("the refusal names the size that fits");
+        assert_eq!(
+            groups::refused_group(dialog(&h), &h.app.session, "too large", Some(fit)),
+            None,
+            "two groups are past {fit} mm and no edge is named"
+        );
+        assert_eq!(groups::refused_group(dialog(&h), &h.app.session, &error, Some(fit)), Some(1), "{error}");
+        let label = tr!("ui.fillet_use_fit_size", size = crate::length_input::shown(&h.app.session.doc, fit)).to_string();
+        h.step(&json!({"widget": label})).unwrap();
+        h.frames(4);
+        assert_eq!(groups::radius_text(dialog(&h), 0), "8 mm", "the block's group is not the refused one: {error}");
+        assert_ne!(groups::radius_text(dialog(&h), 1), "3.5 mm", "the rib's group got the size that fits");
+    }
+
+    /// A radius retyped as an expression is sent as typed, though it is worth what the saved text was.
+    #[test]
+    fn a_retyped_expression_is_sent_as_typed() {
+        let (mut h, id) = scripted(json!([TOP_FRONT, TOP_BACK, TOP_LEFT]), json!(["2", "5", "2"]));
+        h.app.run("parameters.add", json!({"name": "w", "expression": "2 mm"})).unwrap();
+        h.call("ui.resize", json!({"width":1400,"height":1000}));
+        h.app.edit_feature(id);
+        h.frames(4);
+        let sent = |h: &Harness| apply_commands(&h.app, dialog(h)).unwrap()[0].1["params"]["edge_radii"].clone();
+        assert_eq!(sent(&h), json!(["2", "5", "2"]), "untouched, the saved text goes back");
+        type_radius(&mut h, 1, "w");
+        assert_eq!(sent(&h), json!(["w", "5", "w"]));
+        type_radius(&mut h, 2, "5 mm");
+        assert_eq!(sent(&h), json!(["w", "5", "w"]), "the same text typed again is the saved one");
+        type_radius(&mut h, 2, "w + 3 mm");
+        assert_eq!(sent(&h), json!(["w", "w + 3 mm", "w"]));
+    }
+
+    /// Fold a group's card by a click on its title.
+    fn fold(h: &mut Harness, n: usize) {
+        let r = scenario::rect_of(&format!("dialog:fillet_group:{n}:remove")).unwrap();
+        h.step(&json!({"click": [r.left() - 120.0, r.center().y]})).unwrap();
+        h.frames(4);
+    }
+
+    /// A pick never gives another group the keyboard because a card is folded: not when a card above
+    /// the active one is, nor the active group's own.
+    #[test]
+    fn a_folded_card_never_gives_its_neighbour_the_pick() {
+        for (folded, name) in [(1, "a card above the active one"), (2, "the active group's own")] {
+            let mut h = clicked("iso");
+            click(&mut h, TOP_FRONT);
+            press(&mut h, "dialog:fillet_add_group");
+            click(&mut h, TOP_RIGHT);
+            press(&mut h, "dialog:fillet_add_group");
+            press(&mut h, "dialog:fillet_group_pick_2");
+            assert_eq!(dialog(&h).fillet_groups.active(), 1);
+            fold(&mut h, folded);
+            assert!(scenario::rect_of(&format!("dialog:fillet_group_pick_{folded}")).is_none(), "card {folded} is folded");
+            click(&mut h, TOP_LEFT);
+            assert_eq!(dialog(&h).fillet_groups.active(), 1, "{name} is folded");
+            assert_eq!(grouped(&h), vec![Some(0), Some(1), Some(1)], "{name} is folded");
+        }
+    }
+
+    /// The 100 x 60 x 20 block with a lug, a fillet over `edges` with `radii` (none: one radius), and
+    /// the lug's rectangle then deleted: its edges (the second and third below) are lost to the fillet.
+    fn with_lost_edges(edges: Value, radii: Option<Value>) -> (Harness, u64) {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width":1400,"height":1000}));
+        h.app.home.open = false;
+        h.app.set_origin_shown(false);
+        for (c, p) in [
+            ("sketch.create", json!({"plane": "XY", "name": "BaseSketch"})),
+            ("sketch.rectangle.two_point", json!({"p0": [-50, -30], "p1": [50, 30]})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": "BaseSketch", "distance": 20, "operation": "new"})),
+            ("sketch.create", json!({"plane": "XY", "name": "LugSketch"})),
+            ("sketch.rectangle.two_point", json!({"p0": [-70, -10], "p1": [-50, 10]})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"name": "Lugs", "sketch": "LugSketch", "distance": 10, "operation": "join"})),
+        ] {
+            h.app.run(c, p).unwrap();
+        }
+        let mut params = json!({"name": "Round", "body": "Body1", "radius": 1, "edges": edges, "tangent_chain": false});
+        if let Some(radii) = radii {
+            params["edge_radii"] = radii;
+        }
+        let id = h.app.run("solid.fillet", params).unwrap()["feature"].as_u64().unwrap();
+        for (c, p) in [
+            ("sketch.edit", json!({"sketch": "LugSketch"})),
+            ("sketch.delete", json!({"entities": ["l1", "l2", "l3", "l4"]})),
+            ("sketch.finish", json!({})),
+        ] {
+            h.app.run(c, p).unwrap();
+        }
+        (h, id)
+    }
+
+    const LOST_EDGES: [[i32; 3]; 5] = [[-50, 0, 20], [-50, -10, 5], [-70, 0, 10], [0, -30, 20], [-50, -20, 0]];
+
+    /// A plain box over a saved fillet with groups clears the lost edges of the group it replaces, and
+    /// only those: a lost edge belongs to its group.
+    #[test]
+    fn a_box_keeps_the_lost_edges_of_the_groups_it_leaves() {
+        let (mut h, id) = with_lost_edges(json!(LOST_EDGES), Some(json!(["1", "0.5", "1", "0.5", "1"])));
+        h.call("ui.view", json!({"view": "top"}));
+        h.app.fit_view();
+        h.settle();
+        h.app.edit_feature(id);
+        h.frames(4);
+        let d = dialog(&h);
+        assert_eq!((d.fillet_groups.on(), d.missing_edges.len()), (true, 2), "two edges are lost");
+        assert_eq!(d.fillet_groups.active(), 0);
+        let [x, y] = h.at(&json!({"world": [50.0, 0.0, 20.0]})).unwrap();
+        h.step(&json!({"drag": [[x + 14.0, y - 14.0], [x - 14.0, y + 14.0]]})).unwrap();
+        h.frames(4);
+        let d = dialog(&h);
+        // The lost edge at 1 (the first group's) goes with the group's edges; the one at 0.5 stays.
+        assert_eq!(d.missing_edges.len(), 1, "{:?}", d.missing_edges);
+        assert_eq!(d.fillet_groups.lost_group(d.missing_edges[0]), Some(1));
+    }
+
+    /// A saved fillet's groups are numbered by the first appearance of each radius in the saved radii,
+    /// an edge it no longer finds counting: Group 1 is the first edge's, found or not.
+    #[test]
+    fn groups_are_numbered_by_the_saved_radii_lost_edges_included() {
+        let edges = json!([[-50, -10, 5], [-50, 0, 20], [-70, 0, 10], [0, -30, 20], [-50, -20, 0]]);
+        let (mut h, id) = with_lost_edges(edges, Some(json!(["0.5", "1", "0.5", "1", "1"])));
+        h.app.edit_feature(id);
+        h.frames(4);
+        let d = dialog(&h);
+        assert!(d.fillet_groups.on(), "two radii are two groups");
+        assert_eq!((groups::radius_text(d, 0), groups::radius_text(d, 1)), ("0.5 mm".to_string(), "1 mm".to_string()));
+        assert_eq!((d.fillet_groups.count(0), d.fillet_groups.count(1)), (0, 3));
+    }
+
+    /// Groups made out of order (the second group's edge picked first) are the same groups when the
+    /// fillet is opened again: the edges are saved in group order.
+    #[test]
+    fn a_fillet_reopens_with_its_groups_numbered_as_they_were() {
+        let mut h = clicked("iso");
+        click(&mut h, TOP_FRONT);
+        groups::set_radius(h.app.dialog.as_mut().unwrap(), 0, "2 mm");
+        press(&mut h, "dialog:fillet_add_group");
+        type_radius(&mut h, 2, "5 mm");
+        click(&mut h, TOP_RIGHT);
+        // Swap them: the first pick into the second group, the second into the first.
+        click(&mut h, TOP_FRONT);
+        press(&mut h, "dialog:fillet_group_pick_1");
+        click(&mut h, TOP_RIGHT);
+        assert_eq!(grouped(&h), vec![Some(1), Some(0)], "the first pick is in Group 2");
+        h.step(&json!({"widget": "Done"})).unwrap();
+        for _ in 0..300 {
+            if h.app.dialog.is_none() {
+                break;
+            }
+            h.frames(1);
+        }
+        let id = h.app.session.doc.features.last().unwrap().id;
+        h.app.edit_feature(id);
+        h.frames(4);
+        let d = dialog(&h);
+        assert_eq!((groups::radius_text(d, 0), groups::radius_text(d, 1)), ("2 mm".to_string(), "5 mm".to_string()));
+        let front = edge_sel(&h.app.session, at(TOP_FRONT)).unwrap();
+        assert_eq!(d.fillet_groups.group_of(&front), Some(1), "the edge that was in Group 2 still is");
+    }
+
+    /// The order of the edges does not change the round: what lets a window send its edges in group order.
+    #[test]
+    fn the_order_of_the_edges_does_not_change_the_round() {
+        let h = window("2 mm");
+        let volume = |order: [usize; 3]| {
+            let edges = [TOP_FRONT, TOP_LEFT, [0.0, 0.0, 10.0]];
+            let radii = ["2 mm", "5 mm", "3 mm"];
+            let mut copy = solidcraft_engine::Session::new((*h.app.session.doc).clone());
+            let params = json!({
+                "edges": order.map(|i| edges[i]),
+                "edge_radii": order.map(|i| radii[i]),
+                "radius": "2 mm",
+                "tangent_chain": false,
+            });
+            copy.execute("solid.fillet", &params).unwrap();
+            copy.execute("inspect.measure", &json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap()
+        };
+        let first = volume([0, 1, 2]);
+        for order in [[0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let got = volume(order);
+            assert!((got - first).abs() < 1e-6 * first, "{order:?}: {got} mm^3, {first} mm^3 in the first order");
+        }
+    }
+
+    /// With lost saved edges the message and its button sit no lower with groups than they do on a
+    /// plain fillet (or than the window's bottom).
+    #[test]
+    fn the_lost_edge_message_is_no_lower_with_groups() {
+        let bottom = |h: &mut Harness, id: u64| {
+            h.app.edit_feature(id);
+            h.frames(6);
+            let drop = scenario::rect_of("dialog:drop_missing_edges").map(|r| r.bottom());
+            let note = scenario::rect_of("dialog:missing_edges").map(|r| r.bottom());
+            (drop, note)
+        };
+        let (mut plain, id) = with_lost_edges(json!(LOST_EDGES), None);
+        let (plain_drop, plain_note) = bottom(&mut plain, id);
+        let (mut many, id) = with_lost_edges(json!(LOST_EDGES), Some(json!(["1", "0.5", "1", "0.25", "1"])));
+        let (many_drop, many_note) = bottom(&mut many, id);
+        assert!(dialog(&many).fillet_groups.len() >= 3, "three radii are three groups");
+        let (Some(plain_drop), Some(many_drop)) = (plain_drop, many_drop) else { panic!("{plain_drop:?} {many_drop:?} {plain_note:?} {many_note:?}") };
+        let limit = plain_drop.max(1000.0) + 1.0;
+        assert!(many_drop <= limit, "the button is at {many_drop} with groups, {plain_drop} on a plain fillet, window 1000: {plain_note:?} {many_note:?}");
     }
 
     /// A two-group fillet made and confirmed by clicks alone: each group's edge is rounded at its own radius.
