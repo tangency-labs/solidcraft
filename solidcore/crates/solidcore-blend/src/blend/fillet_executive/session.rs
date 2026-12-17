@@ -2760,6 +2760,133 @@ impl<'target> FilletSession<'target> {
         self.typed_unblendable(k, prepared)
     }
 
+    /// When a constant circular round runs into an existing same-convexity round of the same
+    /// radius (not made by an earlier pass of this same blend), loads the continuing end arc as a
+    /// matching constant-radius circular solver so the corner builds the spherical corner ball
+    /// instead of a sharp groin.
+    fn load_equal_radius_round_ends(&mut self, k: &Kernel) -> Result<()> {
+        let mut edges = Vec::new();
+        let mut radii = Vec::new();
+        let mut xsect_types = Vec::new();
+        let mut has_circular = false;
+        let mut ang_tol_rad = 20.0_f64.to_radians();
+        let mut tan_tol_rad = 10.0_f64.to_radians();
+        let mut circular_fsg = FilletSurfaceGenerator::circular(false, 0.05, false, false);
+
+        for &obj in &self.executive.solvers {
+            let FilletObject::Solver(id) = obj else {
+                continue;
+            };
+            let Some(Some(solver)) = self.objects.solvers.get(id.0 as usize) else {
+                continue;
+            };
+            let Some(eu) = solver.base().edgeuse(0)? else {
+                continue;
+            };
+            let Some(edge) = crate::topology::edgeuse::p1::edge(self.objects.target, eu)? else {
+                continue;
+            };
+            match solver {
+                SolverObject::ConstantRadius(cr)
+                    if (cr.fillet_radii[0] - cr.fillet_radii[1]).abs() <= crate::math::EFF_ZERO
+                        && matches!(cr.solver.fsg, Some(FilletSurfaceGenerator::Circular(_))) =>
+                {
+                    if !has_circular {
+                        has_circular = true;
+                        ang_tol_rad = cr.solver.ang_tol_rad;
+                        tan_tol_rad = cr.solver.tangency_tolerance;
+                        if let Some(fsg) = cr.solver.fsg {
+                            circular_fsg = fsg;
+                        }
+                    }
+                    edges.push(edge);
+                    radii.push(cr.fillet_radii[0]);
+                    xsect_types.push(FilletSurfaceGeneratorType::Circular);
+                }
+                _ => {
+                    edges.push(edge);
+                    radii.push(0.0);
+                    xsect_types.push(FilletSurfaceGeneratorType::Unknown);
+                }
+            }
+        }
+        if !has_circular {
+            return Ok(());
+        }
+
+        let earlier_pass_faces: Vec<FaceId> = self
+            .executive
+            .earlier_pass_faces
+            .iter()
+            .filter_map(|face| match face {
+                FilletObject::Topology(FilletBody::Target, EntityRef::Face(face)) => Some(*face),
+                _ => None,
+            })
+            .collect();
+        let tan_tol_deg = crate::math::rad_to_deg(tan_tol_rad);
+        let extra = crate::blend::blend_corner::end::equal_radius_round_ends(
+            k,
+            self.objects.target,
+            &edges,
+            &radii,
+            &xsect_types,
+            tan_tol_deg,
+            &earlier_pass_faces,
+        )?;
+        if extra.is_empty() {
+            return Ok(());
+        }
+
+        let extra_objs: Vec<FilletObject> = extra
+            .iter()
+            .map(|&(e, _)| FilletObject::Topology(FilletBody::Target, EntityRef::Edge(e)))
+            .collect();
+        let split_points = self.objects.parameters_split_blended_vertex_fans(
+            k,
+            FilletObject::Body(FilletBody::Target),
+            &extra_objs,
+        )?;
+        self.executive.fan_split_points.extend(split_points);
+
+        let fsg = self.objects.allocate_generator(circular_fsg)?;
+        self.executive.add_fillet_surface_generator(fsg);
+        let brep_tol = self.objects.target.tolerance();
+
+        for (e_arc, radius) in extra {
+            let Some(eu) = crate::topology::edge::blend_edgeuse(k, self.objects.target, e_arc)?
+            else {
+                continue;
+            };
+            let stored =
+                crate::topology::edgeuse::p3::fit_tolerance(k, self.objects.target, e_arc)?;
+            let accuracy = if stored <= brep_tol {
+                stored
+            } else {
+                self.objects
+                    .parameters_edge_gap(
+                        k,
+                        FilletObject::Topology(FilletBody::Target, EntityRef::Edge(e_arc)),
+                    )?
+                    .max(brep_tol)
+                    .min(stored)
+            };
+            let approx_tol = 4.0 * accuracy;
+            let id = self.objects.allocate_constant_radius_solver(
+                k,
+                eu,
+                radius,
+                approx_tol,
+                ang_tol_rad,
+                tan_tol_rad,
+                None,
+            )?;
+            self.executive
+                .load_fillet_solver(k, &mut self.objects, FilletObject::Solver(id))?;
+            self.objects.assign_generator(id, fsg)?;
+        }
+        Ok(())
+    }
+
     /// Create and retain the actual corners in native executive order.
     ///
     /// # Errors
@@ -2771,6 +2898,7 @@ impl<'target> FilletSession<'target> {
         error_info: Option<&mut ErrorInfo<FilletObject>>,
     ) -> Result<()> {
         crate::profile::profile_scope!(k, "blend::session::create_corners");
+        self.load_equal_radius_round_ends(k)?;
         // solvers loaded since the last sync (`SetFilletParameters`) read the handler
         // during the corners' traces
         self.sync_self_intersection_handler();

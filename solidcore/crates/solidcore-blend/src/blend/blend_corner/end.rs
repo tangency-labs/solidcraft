@@ -5239,6 +5239,437 @@ pub fn create_end_cap_patch(
     }
 }
 
+/// Returns a material-side edge use of `e` (bounding a non-void solid region), or `None` for
+/// open-sheet edges.
+fn material_edgeuse_of(target: &Brep, e: EdgeId) -> Result<Option<EdgeuseId>> {
+    for eu in edge::edgeuses(target, e, None, None)? {
+        let Some(shell) = eu1::shell(target, eu)? else {
+            continue;
+        };
+        let Some(region) = eu1::shell_region(target, shell)? else {
+            continue;
+        };
+        if target.region(region)?.is_void() == 0 {
+            return Ok(Some(eu));
+        }
+    }
+    Ok(None)
+}
+
+/// Collects one edge use per edge incident to `v`, substituting `preferred` for its own edge.
+fn edgeuses_at_vertex(target: &Brep, v: VertexId, preferred: EdgeuseId) -> Result<Vec<EdgeuseId>> {
+    let pref_edge = edge_of(target, preferred)?;
+    let mut out = Vec::new();
+    for e in vertex::edges(target, v, None)? {
+        if e == pref_edge {
+            out.push(preferred);
+        } else if let Some(eu) = eu1::primary_edgeuse(target, e)? {
+            out.push(eu);
+        }
+    }
+    Ok(out)
+}
+
+/// Whether `point` classifies on `face` (interior, boundary edge, or vertex).
+fn point_on_trimmed_face(
+    k: &Kernel,
+    target: &mut Brep,
+    face: FaceId,
+    point: Point3,
+) -> Result<bool> {
+    let zone = zone_tol3d(k, target.face(face)?.tolerance).max(target.tolerance());
+    let mut class = PointClassification::new(zone);
+    point_3d_classify(
+        k,
+        target,
+        face,
+        point,
+        zone,
+        true,
+        &mut class,
+        Point3dClassifyOptions::default(),
+    )?;
+    Ok(class.point_class() != PointClassType::Unknown)
+}
+
+/// Classifies `face`'s natural quadric at `mid` and offsets it by `r` toward the rolling ball's
+/// side of `eu_on_face` (`concave` places the ball in air, convex inside material).
+fn ball_side_quadric_and_offset(
+    k: &Kernel,
+    target: &mut Brep,
+    face: FaceId,
+    eu_on_face: EdgeuseId,
+    t_mid: f64,
+    mid: Point3,
+    r: f64,
+    concave: bool,
+    tol: f64,
+) -> Result<
+    Option<(
+        crate::blend::fillet_exact::BlendQuadric,
+        crate::blend::fillet_exact::BlendQuadric,
+    )>,
+> {
+    use crate::blend::fillet_exact::{BlendQuadric, QuadricKind};
+    use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
+
+    let Some(surface) = crate::topology::face::p2::surface(target, face)?.cloned() else {
+        return Ok(None);
+    };
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    let dropped = surface.drop_point::<NoObject>(k, mid, &domain, &DropPointOptions::default())?;
+    if !dropped.success {
+        return Ok(None);
+    }
+    let uv = dropped.result_uv;
+    let quadric = BlendQuadric::from_surface(k, &surface, uv, tol)?;
+    if quadric.kind == QuadricKind::None {
+        return Ok(None);
+    }
+    let ev = evaluate_binormal(
+        k,
+        target,
+        eu_on_face,
+        t_mid,
+        true,
+        &BinormalOptions::default(),
+    )?;
+    let Ok(n_mat) = ev.face_normal.unitize() else {
+        return Ok(None);
+    };
+    let Ok(n_base) = surface
+        .evaluate_normal(k, uv, Side::Left, Side::Left)?
+        .unitize()
+    else {
+        return Ok(None);
+    };
+    let ball_dir = if concave { -n_mat } else { n_mat };
+    let signed_off = if ball_dir.dot(n_base) >= 0.0 { r } else { -r };
+    let offset = quadric.offset(signed_off, tol);
+    Ok(Some((quadric, offset)))
+}
+
+/// When a constant circular round of radius `r` runs along an edge `e` into an existing
+/// same-convexity round `C` of the same radius `r` (tangent to `e`'s wall face `W` at vertex
+/// `v`, meeting `e`'s shared face `F` along a continuing end arc `e_arc`), returns each such
+/// `e_arc` with its radius `r` so the session builds the exact spherical corner ball instead of
+/// running `e`'s cylinder through `C` in a sharp groin.
+///
+/// Only includes `e_arc` when `C`'s offset by `r` collapses onto its spine (cylinder axis or
+/// torus centre circle), `F`'s offset meets that spine at a single fixed ball centre `O` that is
+/// also `e`'s ball centre at `v`, the contact arc on `C` spans strictly less than a half turn
+/// with both rail contacts and the pole on their trimmed faces, and the far end `w` of `e_arc`
+/// closes cleanly (either joining another picked circular round of radius `r` or capping smoothly
+/// at `w`).
+///
+/// # Errors
+/// Topology and geometry query errors from `target`.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn equal_radius_round_ends(
+    k: &Kernel,
+    target: &mut Brep,
+    edges: &[EdgeId],
+    radii: &[f64],
+    xsect_types: &[crate::blend::fillet_solver::p1::FilletSurfaceGeneratorType],
+    tan_tol_deg: f64,
+    earlier_pass_faces: &[FaceId],
+) -> Result<Vec<(EdgeId, f64)>> {
+    use crate::blend::fillet_exact::{fixed_centre, touches_at_one_point, QuadricKind};
+    use crate::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
+    use crate::geom::tol::approx_tol3d;
+    use crate::topology::brep::p1::is_live_topology_member;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let n = edges.len();
+    if n == 0
+        || (radii.len() != 1 && radii.len() != n)
+        || (xsect_types.len() != 1 && xsect_types.len() != n)
+    {
+        return Ok(Vec::new());
+    }
+    let radius_of = |i: usize| -> Option<f64> {
+        if radii.len() == 1 {
+            radii.first().copied()
+        } else {
+            radii.get(i).copied()
+        }
+    };
+    let xsect_of = |i: usize| -> Option<FilletSurfaceGeneratorType> {
+        if xsect_types.len() == 1 {
+            xsect_types.first().copied()
+        } else {
+            xsect_types.get(i).copied()
+        }
+    };
+
+    let mut picked_at_vertex: BTreeMap<VertexId, Vec<usize>> = BTreeMap::new();
+    for (i, &e) in edges.iter().enumerate() {
+        if !is_live_topology_member(target, Some(EntityRef::Edge(e))) {
+            continue;
+        }
+        let (s, z) = edge::start_end_vertices(target, e)?;
+        for v in [s, z].into_iter().flatten() {
+            picked_at_vertex.entry(v).or_default().push(i);
+        }
+    }
+
+    let tol = target.tolerance();
+    let approx_tol = approx_tol3d(k, 0.5 * tol).max(tol);
+    let mut taken: BTreeSet<EdgeId> = edges.iter().copied().collect();
+    let mut added: Vec<(EdgeId, f64)> = Vec::new();
+
+    for (i, &e) in edges.iter().enumerate() {
+        let Some(r) = radius_of(i) else {
+            continue;
+        };
+        if xsect_of(i) != Some(FilletSurfaceGeneratorType::Circular)
+            || !r.is_finite()
+            || r <= EFF_ZERO
+            || !is_live_topology_member(target, Some(EntityRef::Edge(e)))
+            || !edge::is_manifold(target, e)?
+            || edge::is_closed(target, e)?
+        {
+            continue;
+        }
+        let (Some(v_start), Some(v_end)) = edge::start_end_vertices(target, e)? else {
+            continue;
+        };
+        if v_start == v_end {
+            continue;
+        }
+        let Some(fil_eu) = material_edgeuse_of(target, e)? else {
+            continue;
+        };
+        let fil_radial = radial_of(target, fil_eu)?;
+        let fil_faces = [face_of(target, fil_eu)?, face_of(target, fil_radial)?];
+        if fil_faces[0] == fil_faces[1] {
+            continue;
+        }
+
+        for v in [v_start, v_end] {
+            if picked_at_vertex.get(&v).is_none_or(|list| list.len() != 1) {
+                continue;
+            }
+            let all_eus = edgeuses_at_vertex(target, v, fil_eu)?;
+            // If `e` already caps smoothly at `v`, keep that cap untouched.
+            if !continuing_edges(
+                k,
+                target,
+                v,
+                fil_eu,
+                &all_eus,
+                tan_tol_deg,
+                earlier_pass_faces,
+                true,
+                true,
+            )?
+            .is_empty()
+            {
+                continue;
+            }
+            let continues = continuing_edges(
+                k,
+                target,
+                v,
+                fil_eu,
+                &all_eus,
+                tan_tol_deg,
+                earlier_pass_faces,
+                false,
+                false,
+            )?;
+            let [e_arc] = continues.as_slice() else {
+                continue;
+            };
+            let e_arc = *e_arc;
+            if taken.contains(&e_arc)
+                || !edge::is_manifold(target, e_arc)?
+                || edge::is_closed(target, e_arc)?
+            {
+                continue;
+            }
+            let (Some(a_start), Some(a_end)) = edge::start_end_vertices(target, e_arc)? else {
+                continue;
+            };
+            let w = if a_start == v {
+                a_end
+            } else if a_end == v {
+                a_start
+            } else {
+                continue;
+            };
+            if w == v {
+                continue;
+            }
+            let Some(arc_eu) = material_edgeuse_of(target, e_arc)? else {
+                continue;
+            };
+            let arc_radial = radial_of(target, arc_eu)?;
+            let arc_faces = [face_of(target, arc_eu)?, face_of(target, arc_radial)?];
+            let (f_face, c_face, f_arc_eu, c_arc_eu) = match (
+                fil_faces.contains(&arc_faces[0]),
+                fil_faces.contains(&arc_faces[1]),
+            ) {
+                (true, false) => (arc_faces[0], arc_faces[1], arc_eu, arc_radial),
+                (false, true) => (arc_faces[1], arc_faces[0], arc_radial, arc_eu),
+                _ => continue,
+            };
+            let w_face = if fil_faces[0] == f_face {
+                fil_faces[1]
+            } else {
+                fil_faces[0]
+            };
+            if c_face == w_face || c_face == f_face {
+                continue;
+            }
+            // `C` must run tangentially out of `W` across a smooth seam at `v`.
+            let mut has_tangent_seam = false;
+            for &eu in &all_eus {
+                let sf = [face_of(target, eu)?, radial_face(target, eu)?];
+                if sf.contains(&w_face)
+                    && sf.contains(&c_face)
+                    && check_tangential_edgeuse_at_vertex(k, target, eu, v, tan_tol_deg)?
+                {
+                    has_tangent_seam = true;
+                    break;
+                }
+            }
+            if !has_tangent_seam {
+                continue;
+            }
+
+            let arc_concave = is_concave_edge(k, target, e_arc)?;
+            let arc_ivl = edge::interval(target, e_arc)?;
+            let t_mid = arc_ivl.evaluate(0.5);
+            let mid = curve_of(target, e_arc)?.evaluate_point(k, t_mid)?;
+            let Some((_q_c, q_c_off)) = ball_side_quadric_and_offset(
+                k,
+                target,
+                c_face,
+                c_arc_eu,
+                t_mid,
+                mid,
+                r,
+                arc_concave,
+                tol,
+            )?
+            else {
+                continue;
+            };
+            let Some((q_f, q_f_off)) = ball_side_quadric_and_offset(
+                k,
+                target,
+                f_face,
+                f_arc_eu,
+                t_mid,
+                mid,
+                r,
+                arc_concave,
+                tol,
+            )?
+            else {
+                continue;
+            };
+            if !matches!(q_c_off.kind, QuadricKind::Line | QuadricKind::Circle)
+                || !touches_at_one_point(&q_f_off)
+            {
+                continue;
+            }
+            let Some(centre) = fixed_centre(&q_c_off, &q_f_off, mid, approx_tol) else {
+                continue;
+            };
+
+            let v_pt = vertex::point(target, v)?;
+            let w_pt = vertex::point(target, w)?;
+            let Some(tan_e) = leaving_vertex(k, target, e, v)? else {
+                continue;
+            };
+            if (centre - v_pt).dot(tan_e).abs() > approx_tol {
+                continue;
+            }
+            let dist_w = distance_to_surface(k, target, w_face, centre)?;
+            let dist_f = distance_to_surface(k, target, f_face, centre)?;
+            if (dist_w - r).abs() > approx_tol || (dist_f - r).abs() > approx_tol {
+                continue;
+            }
+
+            // Contact circle of the ball on `C` lies square to `q_c_off`'s tangent at `centre`.
+            let spine_dir = if q_c_off.kind == QuadricKind::Line {
+                q_c_off.dir
+            } else {
+                let radial = centre - q_c_off.point;
+                let radial = radial - q_c_off.dir * radial.dot(q_c_off.dir);
+                let Ok(dir) = q_c_off.dir.cross(radial).unitize() else {
+                    continue;
+                };
+                dir
+            };
+            let proj = |p: Point3| {
+                let d = p - centre;
+                d - spine_dir * d.dot(spine_dir)
+            };
+            let (Ok(u_v), Ok(u_w)) = (proj(v_pt).unitize(), proj(w_pt).unitize()) else {
+                continue;
+            };
+            let d_mid = proj(mid);
+            // Strictly less than a half turn on the short arc so one rational ball patch covers it.
+            if u_v.dot(u_w) <= -1.0 + 1e-6
+                || u_v.cross(u_w).length() <= 1e-6
+                || d_mid.dot(u_v + u_w) <= 0.0
+            {
+                continue;
+            }
+            let p_c_v = centre + u_v * r;
+            let p_c_w = centre + u_w * r;
+            let Some(p_f) = q_f.foot(centre) else {
+                continue;
+            };
+            if !point_on_trimmed_face(k, target, c_face, p_c_v)?
+                || !point_on_trimmed_face(k, target, c_face, p_c_w)?
+                || !point_on_trimmed_face(k, target, f_face, p_f)?
+            {
+                continue;
+            }
+
+            // Verify far end `w` closes the ball zone cleanly.
+            let w_closes = if let Some(at_w) = picked_at_vertex.get(&w) {
+                at_w.iter().all(|&j| {
+                    xsect_of(j) == Some(FilletSurfaceGeneratorType::Circular)
+                        && radius_of(j).is_some_and(|rj| (rj - r).abs() <= approx_tol)
+                })
+            } else if side_edgeuse_across_seam_vertex(k, target, arc_eu, w, tan_tol_deg)?.is_some()
+            {
+                false
+            } else if let Some(tan_w) = leaving_vertex(k, target, e_arc, w)? {
+                if (centre - w_pt).dot(tan_w).abs() > approx_tol {
+                    false
+                } else {
+                    let w_eus = edgeuses_at_vertex(target, w, arc_eu)?;
+                    end_at_smooth_vertex(
+                        k,
+                        target,
+                        w,
+                        arc_eu,
+                        &w_eus,
+                        tan_tol_deg,
+                        earlier_pass_faces,
+                    )?
+                }
+            } else {
+                false
+            };
+            if !w_closes {
+                continue;
+            }
+
+            taken.insert(e_arc);
+            added.push((e_arc, r));
+        }
+    }
+
+    Ok(added)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5565,5 +5996,105 @@ mod tests {
         assert!(!on_g_mid);
         assert!(within_mid);
         assert!((rho_mid - 4.0).abs() < 1e-9, "got {rho_mid}");
+    }
+
+    #[test]
+    fn equal_radius_round_ends_matches_equal_round_and_respects_earlier_pass_faces() {
+        use crate::blend::fillet_executive::api::fillet_edges;
+        use crate::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
+        use crate::primitive::api_primitives::create_box;
+        use crate::query::api_queries::edge_closest_point;
+        use std::collections::BTreeSet;
+
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 20.0, 20.0, 20.0).unwrap();
+        let pick = |k: &Kernel, b: &Brep, q: Point3| -> EdgeId {
+            b.edge_list()
+                .iter()
+                .copied()
+                .filter_map(|e| {
+                    edge_closest_point(k, b, e, q)
+                        .ok()
+                        .map(|c| (c.closest.distance, e))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .unwrap()
+                .1
+        };
+
+        let faces_before: BTreeSet<FaceId> = b.face_list().iter().copied().collect();
+        let top_front = pick(&k, &b, Point3::new(10.0, 0.0, 20.0));
+        fillet_edges(&mut k, &mut b, &[top_front], 2.0, 1, 1, 0.0).unwrap();
+        let round_faces: Vec<FaceId> = b
+            .face_list()
+            .iter()
+            .copied()
+            .filter(|&f| {
+                !faces_before.contains(&f)
+                    && crate::topology::face::p2::surface(&b, f)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|s| {
+                            matches!(s.kind(), crate::surface::surface::SurfaceKind::Cone(_))
+                        })
+            })
+            .collect();
+        assert_eq!(round_faces.len(), 1);
+
+        let upright = pick(&k, &b, Point3::new(20.0, 0.0, 10.0));
+        // Equal radius, circular, no earlier_pass_faces -> includes the continuing end arc.
+        let got = equal_radius_round_ends(
+            &k,
+            &mut b,
+            &[upright],
+            &[2.0],
+            &[FilletSurfaceGeneratorType::Circular],
+            10.0,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(got.len(), 1);
+        assert!((got[0].1 - 2.0).abs() <= 1e-12);
+
+        // Unequal radii (smaller or larger) do not expand.
+        for r in [1.5, 3.0] {
+            let empty = equal_radius_round_ends(
+                &k,
+                &mut b,
+                &[upright],
+                &[r],
+                &[FilletSurfaceGeneratorType::Circular],
+                10.0,
+                &[],
+            )
+            .unwrap();
+            assert!(empty.is_empty(), "unexpected expansion at r={r}");
+        }
+
+        // Chamfer cross-section does not expand.
+        let linear = equal_radius_round_ends(
+            &k,
+            &mut b,
+            &[upright],
+            &[2.0],
+            &[FilletSurfaceGeneratorType::Linear],
+            10.0,
+            &[],
+        )
+        .unwrap();
+        assert!(linear.is_empty());
+
+        // Same-blend earlier pass face suppresses expansion (keeps multi-pass mitres intact).
+        let suppressed = equal_radius_round_ends(
+            &k,
+            &mut b,
+            &[upright],
+            &[2.0],
+            &[FilletSurfaceGeneratorType::Circular],
+            10.0,
+            &round_faces,
+        )
+        .unwrap();
+        assert!(suppressed.is_empty());
     }
 }

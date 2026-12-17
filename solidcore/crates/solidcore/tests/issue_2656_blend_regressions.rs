@@ -327,7 +327,10 @@ fn rim_edge_runs_on_into_the_upright_round() {
 /// SolidCraft's `robustness::fillet_into_an_earlier_round`: the 60 x
 /// 40 x 15 box's top front edge r2, then the front right upright r2 or r3 alone, which runs
 /// on into the first round's end arc: each takes off about what it would alone, 36000 - (1 -
-/// pi/4) (4 * 60 + r^2 * 15), within SolidCraft's 2, with one face more.
+/// pi/4) (4 * 60 + r^2 * 15), within SolidCraft's 2. At r = 2 (equal to the earlier round's
+/// radius, #33620), the corner closes in the eighth-sphere corner ball and its smooth cap at
+/// y = 2 (10 faces, exact closed form 36000 - (1 - pi/4) * 4 * (58 + 13) - (1 - pi/6) * 8);
+/// at r = 3 (unequal radius), the groin remains (8 faces).
 #[test]
 fn upright_runs_on_into_the_earlier_round() {
     for r in [2.0, 3.0] {
@@ -336,21 +339,33 @@ fn upright_runs_on_into_the_earlier_round() {
         blend(&mut k, &mut b, Kind::Round, &[[30.0, 0.0, 15.0]], 2.0).unwrap();
         blend(&mut k, &mut b, Kind::Round, &[[60.0, 0.0, 7.0]], r).unwrap();
         let ((faces, _, _), v) = measured(&mut k, &mut b);
-        assert_eq!(faces, 8, "r {r}");
+        if (r - 2.0).abs() < 1e-12 {
+            assert_eq!(faces, 10, "r {r}");
+            let exact = 36000.0
+                - (1.0 - FRAC_PI_4) * 4.0 * (58.0 + 13.0)
+                - (1.0 - std::f64::consts::PI / 6.0) * 8.0;
+            assert_rel(v, exact, 1e-9, "r 2 corner ball");
+        } else {
+            assert_eq!(faces, 8, "r {r}");
+        }
         let want = 36000.0 - (1.0 - FRAC_PI_4) * (4.0 * 60.0 + r * r * 15.0);
         assert!((v - want).abs() < 2.0, "r {r}: {v} vs {want}");
     }
 }
 
-/// fillets/5158 and fillets/1080 in SolidCraft's two passes (its `overflow_first`: the rounds
-/// that overflow first, then the others), with no faces handed over as the first pass's
-/// (`add_earlier_pass_face`, which SolidCraft does not call). The
-/// second rounds run on into the first ones' end arcs as before smlib#124: the plate 8
-/// faces, SolidCraft's closed form 1681.903758348 (to 1e-5 there); the notched block 13
-/// faces, 10198.718249 (the fork's two passes, 9822462; its closed form 10198.718039, 2.1e-8
-/// off) until `brep_volume` closed tolerant edges' gaps (#16735): the 2.1e-8 was the
-/// integrator's leak, and the block is now the closed form 10198.718038816 to 5.8e-12
-/// (MEASURED). Capped (#2364): 10 and 15 faces.
+/// fillets/5158 and fillets/1080 in two passes without handing the first pass's faces over via
+/// `add_earlier_pass_face`.
+/// - On 5158 (a 2 mm plate rounded r2 = thickness), the first round's end arc meets the bottom
+///   plane squarely rather than continuing smoothly, so the second pass runs on into it in a
+///   mitre: 8 faces, SolidCraft's closed form 1681.903758348 (to 1e-5 there).
+/// - On 1080 (a 40 x 30 x 10 notched block rounded r8 in two separate sessions without
+///   `add_earlier_pass_face`), the two unnotched corners (0, 0, 10) and (40, 30, 10) are equal-
+///   radius rounds running into an earlier round of the same radius (#33620), so each forms an
+///   eighth-sphere corner ball and its smooth cap (+2 faces each -> 17 faces) instead of a
+///   2-edge mitre, replacing kept volume (2/3) r^3 with (pi/6) r^3 at each corner:
+///   `10198.718038815705 - 2 * (2/3 - pi/6) * 8^3 = 10052.216518361696`.
+///   (When `add_earlier_pass_face` is passed for a single multi-pass blend as in `solidcore-ops`,
+///   1080 keeps the 13-face mitred solid `10198.718038816`.)
 #[test]
 fn second_pass_runs_on_into_the_first_without_its_faces() {
     let mut k = solidcraft_kernel();
@@ -374,8 +389,9 @@ fn second_pass_runs_on_into_the_first_without_its_faces() {
     let second = [[20.0, 30.0, 10.0], [0.0, 15.0, 10.0]];
     blend(&mut k, &mut b, Kind::Round, &second, 8.0).unwrap();
     let ((faces, _, _), v) = measured(&mut k, &mut b);
-    assert_eq!(faces, 13, "1080");
-    assert_rel(v, 10_198.718_038_816, 1e-10, "1080");
+    assert_eq!(faces, 17, "1080");
+    let ball_delta = 2.0 * (2.0 / 3.0 - std::f64::consts::PI / 6.0) * (8.0 * 8.0 * 8.0);
+    assert_rel(v, 10_198.718_038_815_705 - ball_delta, 1e-10, "1080");
 }
 
 /// fillets/every-fillet-after-fillet-curvature-front-then-side-r3-partial-chain:
