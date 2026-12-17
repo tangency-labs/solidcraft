@@ -116,7 +116,7 @@ mod tests {
         let mut b = Aabb3::EMPTY;
         hold_conic(&mut b, center, axes, radii).unwrap();
         for i in 0..64 {
-            let (s, c) = (f64::from(i) * 0.1).sin_cos();
+            let (s, c) = crate::det::sin_cos(f64::from(i) * 0.1);
             let p = center + axes[0] * (radii[0] * c) + axes[1] * (radii[1] * s);
             assert!(b.contains(p), "{p:?} in {b:?}");
         }
