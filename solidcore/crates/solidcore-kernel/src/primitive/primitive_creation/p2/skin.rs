@@ -336,8 +336,11 @@ fn skin_with_scratch(
     transferred: &mut [bool],
     ends: [SkinEnd; 2],
     matched: bool,
-    mut trace: Option<&mut SkinTrace>,
+    trace: Option<&mut SkinTrace>,
 ) -> Result<()> {
+    // Loop provenance is needed for wall construction even without a sources request.
+    let mut local_trace = SkinTrace::default();
+    let mut trace = Some(trace.unwrap_or(&mut local_trace));
     a.set_editing(scratch, true)?;
 
     let mut count = 0usize;
@@ -488,7 +491,8 @@ fn skin_with_scratch(
                     .into_iter()
                     .map(|i| i.map_or(Segment::GapLine, |i| Segment::Curve(profile_start + i)))
                     .collect();
-                t.open_loops.push(LoopSpans { breaks, segments });
+                t.open_loops
+                    .push(LoopSpans::new(&composite, breaks, segments)?);
                 nurbs.push(joined);
             } else {
                 nurbs.push(composite.make_composite_nurb()?);

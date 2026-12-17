@@ -1,0 +1,1 @@
+boolean: the curve check now finds coincident control points at a curve's end as at its start, so a body with such an edge no longer passes (#33992)

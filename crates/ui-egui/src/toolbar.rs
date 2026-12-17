@@ -305,6 +305,8 @@ pub fn app_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
             let version = format!("v{}", crate::update::current_version());
             let url = crate::update::release_notes_url(crate::update::current_version(), crate::update::release_build());
             let file_open = ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::unique("sc_file_menu")).unwrap_or(false));
+            let undo_tip = model_history_tip(app, &app.session.undo, undo_tip, shown);
+            let redo_tip = model_history_tip(app, &app.session.redo, redo_tip, shown);
             let quick_ids: Vec<_> =
                 app.toolbar_custom.quick_access.iter().filter(|id| solidcraft_engine::find_command(id).is_some()).map(String::as_str).collect();
             let action = |id, icon, tip, enabled, wide_only| app_bar::BarButton { id, icon, tip, enabled, narrow: true, wide_only };
@@ -1054,6 +1056,20 @@ pub fn design_shown(app: &SolveApp) -> bool {
     !app.home.open
 }
 
+/// App-bar clicks use committed history, even while a dialog has its own pick history.
+/// Drawing and Forms descriptions remain separate; their buttons keep the existing tooltip.
+fn model_history_tip(app: &SolveApp, steps: &[solidcraft_engine::Snapshot], base: String, shown: bool) -> String {
+    let part = app.session.history_part();
+    if !shown || part.is_some() || app.session.forms_prototype.is_some() {
+        return base;
+    }
+    let Some(step) = steps.iter().rev().find(|step| step.part == part).filter(|step| !step.label.trim().is_empty()) else {
+        return base;
+    };
+    // History retains source labels, including names of grouped commands, rather than command IDs.
+    tr!(app, "ui.model_history_tip", command = &base, action = app.tr_label(&step.label))
+}
+
 /// The parameters a save takes from Preferences. Signing is off by default; a signing key left
 /// empty asks GnuPG for its default key.
 pub(crate) fn provenance_params(app: &SolveApp) -> Value {
@@ -1290,6 +1306,8 @@ fn export_as(app: &mut SolveApp, ext: &str, format: Option<&str>) {
         with_export_writer(app, format.as_deref().unwrap_or(&path), &mut params);
         // GLB only, and not read for the other formats.
         params["hierarchy"] = json!(app.preferences.glb_export_hierarchy);
+        // STEP only, and not read for the other formats (#31153).
+        params["instance_suffix"] = json!(app.preferences.step_export_instance_suffix);
         // Written on the file worker. A refused export says why on the status line (`run`
         // reports nothing by itself).
         crate::file_load::export(app, &path, params, true);
@@ -4222,6 +4240,67 @@ mod header_report_tests {
         FileAction::Redo.run(&mut h.app);
         assert_eq!(h.app.session.undo.len(), depth);
         assert!(!FileAction::Redo.enabled(&h.app));
+    }
+
+    #[test]
+    fn application_bar_tooltips_name_the_next_model_undo_and_redo() {
+        fn contains_text(shape: &egui::Shape, expected: &str) -> bool {
+            match shape {
+                egui::Shape::Text(text) => text.galley.text() == expected,
+                egui::Shape::Vec(shapes) => shapes.iter().any(|shape| contains_text(shape, expected)),
+                _ => false,
+            }
+        }
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":2,"width":3,"height":4})).unwrap();
+        let depth = h.app.session.undo.len();
+        for language in ["en", "de"] {
+            h.call("ui.prefs", json!({"language":language}));
+            for (handle, command, caption) in [("undo", "edit.undo", "ui.undo"), ("redo", "edit.redo", "ui.redo")] {
+                h.step(&json!({"move":{"handle":format!("appbar:{handle}")}})).unwrap();
+                h.frames(100);
+                let keys = crate::keymap::keys(&h.app, command).iter().map(|key| crate::ui_kit::chord_label(key)).collect::<Vec<_>>().join(", ");
+                let action = h.app.tr_label("Box");
+                if language == "de" {
+                    assert_ne!(action, "Box", "the saved source label is translated");
+                }
+                let expected = format!("{} ({keys})\n{action}", h.app.tr_by_id(caption));
+                assert!(h.shapes.iter().any(|shape| contains_text(&shape.shape, &expected)), "the painted {handle} tooltip shows {expected:?}");
+                h.step(&json!({"click":{"handle":format!("appbar:{handle}")}})).unwrap();
+                assert_eq!(h.app.session.undo.len(), if handle == "undo" { depth - 1 } else { depth });
+            }
+        }
+    }
+
+    #[test]
+    fn model_history_tooltips_filter_ownership_and_keep_other_contexts_generic() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        let base = "Undo (custom key)".to_string();
+        assert_eq!(model_history_tip(&app, &app.session.undo, base.clone(), true), base);
+        app.run("solid.box", json!({"length":2,"width":3,"height":4})).unwrap();
+        let model_tip = model_history_tip(&app, &app.session.undo, base.clone(), true);
+        assert_eq!(model_tip, format!("{base}\n{}", app.tr_label("Box")));
+        let mut drawing = solidcraft_engine::Snapshot::of(&app.session, "Drawing-only step");
+        drawing.part = Some(42);
+        app.session.undo.push(drawing);
+        assert_eq!(model_history_tip(&app, &app.session.undo, base.clone(), true), model_tip, "skip another owner's later step");
+        app.session.open_drawing = Some(42);
+        app.session.model_focus = false;
+        assert_eq!(model_history_tip(&app, &app.session.undo, base.clone(), true), base);
+        app.session.model_focus = true;
+        assert_eq!(model_history_tip(&app, &app.session.undo, base.clone(), true), model_tip);
+        assert_eq!(model_history_tip(&app, &app.session.undo, base.clone(), false), base, "keep Home/loading text");
+        app.session.undo.push(solidcraft_engine::Snapshot::of(&app.session, "Synthetic grouped action"));
+        assert_eq!(model_history_tip(&app, &app.session.undo, base.clone(), true), format!("{base}\nSynthetic grouped action"));
+        app.session.undo.last_mut().unwrap().label.clear();
+        assert_eq!(model_history_tip(&app, &app.session.undo, base.clone(), true), base, "do not guess an unnamed action");
+        app.session.undo.last_mut().unwrap().label = "Synthetic grouped action".into();
+        app.session.open_drawing = None;
+        assert_ne!(model_history_tip(&app, &app.session.undo, base.clone(), true), base);
+        app.session.execute("form.prototype.create", &json!({"primitive":"face","segments":[1,1,1],"levels":0})).unwrap();
+        assert!(app.session.forms_prototype.is_some());
+        assert_eq!(model_history_tip(&app, &app.session.undo, base.clone(), true), base, "Forms uses its own history");
     }
 
     #[test]
