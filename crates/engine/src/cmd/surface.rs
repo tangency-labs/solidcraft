@@ -4862,11 +4862,12 @@ mod tests {
         let blended = area(&s, "L");
         assert!((blended - 1800.0).abs() > 1.0, "the blend rounds the corners: {blended}");
         run(&mut s, "surface.thicken", json!({"bodies": ["L"], "thickness": 0.5, "body_name": "T", "operation": "new"}));
-        run(&mut s, "surface.extend", json!({"body": "L", "edges": [[10, 0, 32]], "distance": 5, "body_name": "E"}));
+        run(&mut s, "surface.extend", json!({"body": "L", "edges": [[10, 0, 32]], "distance": 5}));
         run(&mut s, "solid.split_face", json!({"faces": [[10, 0, 17]], "body": "L", "sketch": "Cut"}));
         run(&mut s, "solid.fillet", json!({"edges": [[10, 0, 32]], "radius": 0.1, "body": "T"}));
         assert!(errors(&s).is_empty(), "{:?}", errors(&s));
-        let built = |s: &Session| [area(s, "L"), area(s, "E"), volume(s, "T")].map(f64::to_bits);
+        // Extend grows the sheet in place, so L is the loft extended and split.
+        let built = |s: &Session| [area(s, "L"), volume(s, "T")].map(f64::to_bits);
         let before = built(&s);
 
         // The same design as a build before #32055 saved it: no mark, and the format step not run.
@@ -4888,7 +4889,11 @@ mod tests {
         // A redefine builds what a new loft builds: exact.
         run(&mut old, "timeline.redefine", json!({"feature": "Loft", "command": "surface.loft", "params": {"sections": sections, "body_name": "L"}}));
         assert!(!sampled(&old), "a redefine drops the mark");
+        // The loft's own sheet, before the features built on it.
+        let after_loft = old.doc.features.iter().position(|f| f.name == "Loft").unwrap() + 1;
+        run(&mut old, "timeline.rollback", json!({"position": after_loft}));
         assert!((area(&old, "L") - 1800.0).abs() < 1800.0 * 1e-9, "{}", area(&old, "L"));
+        run(&mut old, "timeline.rollback", json!({"position": "end"}));
     }
 
     #[cfg(feature = "solidcore")]
