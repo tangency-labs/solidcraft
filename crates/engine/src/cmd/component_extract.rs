@@ -226,13 +226,21 @@ fn prune_params(doc: &mut Document) {
         used.extend(doc.assembly.exprs().into_iter().flat_map(|(_, _, e)| references(e)));
         used.extend(doc.occurrences.iter().flat_map(|o| &o.expressed_moves).flat_map(|m| m.exprs()).flat_map(|(_, e)| references(e)));
         used.extend(doc.params.iter().flat_map(|p| references(&p.expr)));
+        used.extend(doc.text_params.iter().filter(|p| p.built).flat_map(|p| solidcraft_doc::text_params::references(&p.text)));
         let before = doc.params.len();
         doc.params.retain(|p| used.contains(&p.name));
         if doc.params.len() == before {
             break;
         }
     }
-    let names: BTreeSet<String> = doc.params.iter().map(|p| p.name.clone()).chain(doc.features.iter().flat_map(|f| f.param_names.clone())).collect();
+    let names: BTreeSet<String> = doc
+        .params
+        .iter()
+        .map(|p| p.name.clone())
+        .chain(doc.text_params.iter().map(|p| p.name.clone()))
+        .chain(doc.features.iter().flat_map(|f| f.param_names.clone()))
+        .collect();
+    doc.user_parameter_groups.retain_members(&names);
     doc.favorites.retain(|n| names.contains(n));
     doc.param_comments.retain(|n, _| names.contains(n));
 }
@@ -2434,6 +2442,35 @@ mod tests {
         run(&mut reopened, "timeline.edit", json!({"feature":pattern,"set":{"pattern":{"count1":"4"}}}));
         assert_eq!(shapes(&reopened), expected, "instance 4 remains skipped when its saved placement returns");
         assert!(reopened.model.result(pattern).unwrap().warning.is_none());
+    }
+
+    #[test]
+    fn extracted_parameters_keep_their_namespace_paths_when_reopened() {
+        let dir = folder("parameter-paths");
+        let (mut s, _, _) = assembly();
+        let root = run(&mut s, "parameters.group.create", json!({"name":"servo","namespace":true}))["group"]["id"].clone();
+        let child = run(&mut s, "parameters.group.create", json!({"name":"mounting","parent":root}))["group"]["id"].as_u64().unwrap();
+        run(&mut s, "parameters.group.create", json!({"name":"other","namespace":true}));
+        run(&mut s, "parameters.rename", json!({"name":"plate_h","new_name":"servo.mounting.height"}));
+        run(&mut s, "parameters.rename", json!({"name":"unused","new_name":"other.unused"}));
+        run(&mut s, "parameters.add", json!({"name":"servo.code","expression":"42"}));
+        run(&mut s, "parameters.add", json!({"name":"servo.label","unit":"text","expression":"'P-' + number(servo.code, 0)","favorite":true}));
+        run(&mut s, "file.save", json!({"path":dir.join("assembly.solidcraft")}));
+        let file = dir.join("plate.solidcraft");
+        run(&mut s, "component.extract", json!({"component":"Plate","path":file}));
+        let mut part = Session::default();
+        run(&mut part, "doc.open", json!({"path":file}));
+        let groups = &part.doc.user_parameter_groups;
+        assert_eq!(groups.membership("servo.mounting.height"), Some(child));
+        assert_eq!(groups.membership("servo.label"), root.as_u64());
+        assert_eq!(groups.groups().len(), 2);
+        assert!(part.doc.param("other.unused").is_none());
+        assert!(part.doc.param("servo.code").is_some());
+        assert!(part.doc.favorites.contains("servo.label"));
+        let before = volumes(&part);
+        run(&mut part, "parameters.change", json!({"name":"servo.mounting.height","expression":"14 mm"}));
+        assert_ne!(volumes(&part), before);
+        assert!(part.model.results.iter().all(|r| r.error.is_none()));
     }
 
     #[test]

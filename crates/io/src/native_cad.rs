@@ -612,6 +612,9 @@ pub struct CadmpegOptions {
     /// OpenUSD: the colour (sRGB) of a material for each body with no look and no colour, so a
     /// viewer does not show it in a look of its own; `None` writes such a body with no material.
     pub default_colour: Option<[u8; 3]>,
+    /// STEP: omit the trailing `:1`, `:2`, ... occurrence index suffix on exported assembly
+    /// occurrence names (#31153).
+    pub omit_instance_suffix: bool,
 }
 
 pub use solidcraft_cadmpeg::{DecalPlan, OpticsPlan, SurfaceMap, SurfacePlan};
