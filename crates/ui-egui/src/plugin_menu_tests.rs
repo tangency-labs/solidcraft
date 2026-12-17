@@ -4692,7 +4692,7 @@ mod native {
         let others = format!("agent:held:{}", other.serial);
         let panels = format!("agent:held:{}", h.app.plugin_menu.panel_runs[0].serial);
         h.app.control_held.push_back(other);
-        assert_eq!(keys(&h), [others.clone()], "only the other client's command shows while both wait");
+        assert_eq!(keys(&h), std::slice::from_ref(&others), "only the other client's command shows while both wait");
         age(&mut h);
         assert_eq!(keys(&h), [panels, others], "a panel's run that waited long shows");
         h.app.control_held.pop_back();
