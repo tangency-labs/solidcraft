@@ -2214,6 +2214,15 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     resolve_feature_names(&mut v, &s.doc, f.component, cmd)?;
     let mut nf: Feature = serde_json::from_value(v.clone()).map_err(|e| bad(cmd, format!("invalid feature: {e}")))?;
     nf.id = f.id;
+    // A Coil's sizing record (#31021) says how the dialog sized it. It stays only while it still
+    // gives the coil this edit leaves: the record's centre-line height equal to turns times pitch.
+    // An edit of either given input (or of the section or diameter an overall height reads)
+    // leaves it stale, and the next dialog OK would size the coil again from the old height.
+    // The record goes; the dialog reopens on the turns and pitch the feature now has.
+    let coil_record_stale = !super::features_more::coil_sizing_holds(s, &nf.kind);
+    if coil_record_stale && let FeatureKind::Coil { sizing, .. } = &mut nf.kind {
+        *sizing = None;
+    }
     if set.get("body_names").is_some() {
         // The names a body is made with are checked as `body.rename` and the commands that make bodies check them.
         super::features::checked_body_names(&mut nf.body_names).map_err(|e| bad(cmd, e))?;

@@ -2678,6 +2678,17 @@ impl Document {
                 *e = r;
                 n += 1;
             }
+            // A Coil's sizing record (#31021) keeps the height as typed; its parameter follows
+            // the rename, as the coil's own inputs do.
+            if let FeatureKind::Coil { sizing: Some(sizing), .. } = &mut f.kind
+                && let Some(h) = &mut sizing.height
+            {
+                let r = rename(h, old, new);
+                if r != *h {
+                    *h = r.into();
+                    n += 1;
+                }
+            }
             if let FeatureKind::Sketch { sketch, .. } = &mut f.kind {
                 n += rename_param_in_sketch_with(sketch, plan)?;
             }

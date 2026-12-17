@@ -5828,6 +5828,42 @@ fn redefining_a_join_with_another_touching_choice_takes_it() {
     assert_eq!(redefined("one_body", json!({"target": "A", "tools": ["B"], "operation": "join"})), 1);
 }
 
+/// A Coil's sizing record (#31021) stays only while it still gives the coil: a timeline edit
+/// of either given input, the derived one or (for an overall height) the section size leaves the
+/// record's height apart from turns times pitch, and the record goes. An edit that keeps them
+/// equal (the diameter of a centre-line height) keeps it.
+#[test]
+fn editing_a_coil_does_not_leave_a_stale_sizing_record() {
+    let coil = |s: &mut Session, p: Value| {
+        let mut p = p;
+        p["body_name"] = json!("Coil");
+        run(s, "solid.coil", p);
+        s.doc.features.last().unwrap().id
+    };
+    let sizing_of = |s: &Session, id| match &s.doc.feature(id).unwrap().kind {
+        solidcraft_doc::FeatureKind::Coil { sizing, .. } => sizing.clone(),
+        _ => panic!("not a coil"),
+    };
+    let by_pitch = json!({"diameter": 20, "height": 30, "pitch": 5, "section_size": 2});
+    let by_turns = json!({"diameter": 20, "height": 30, "revolutions": 6, "section_size": 2});
+    let overall = json!({"diameter": 20, "height": 50, "pitch": 5, "section_size": 2, "height_measure": "overall"});
+    for (made, set, kept) in [
+        (&by_pitch, json!({"turns": 8}), false),
+        (&by_pitch, json!({"pitch": 6}), false),
+        (&by_pitch, json!({"diameter": 30}), true),
+        (&by_turns, json!({"pitch": 6}), false),
+        (&by_turns, json!({"turns": 8}), false),
+        (&overall, json!({"section_size": 3}), false),
+        (&overall, json!({"diameter": 30}), true),
+    ] {
+        let mut s = Session::default();
+        let id = coil(&mut s, made.clone());
+        assert!(sizing_of(&s, id).is_some(), "{made}");
+        run(&mut s, "timeline.edit", json!({"feature": id, "set": set}));
+        assert_eq!(sizing_of(&s, id).is_some(), kept, "{made} then {set}");
+    }
+}
+
 /// A linked design's feature keeps the design's bodies as B-rep records. `timeline.inspect` leaves
 /// them out, as it leaves out a STEP import's text: in a large assembly they made a reply of
 /// hundreds of MB, and the caller got a closed connection instead of the feature.

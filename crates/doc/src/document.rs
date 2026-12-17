@@ -3120,6 +3120,11 @@ pub enum FeatureKind {
         /// Where the wire ends; axial when absent.
         #[serde(default, skip_serializing_if = "CoilEndCut::is_axial")]
         end_cut: CoilEndCut,
+        /// How the coil was sized when it was made (#31021): the dialog's mode, the height as
+        /// typed and what it measures, so editing reopens it as it was made. The coil itself
+        /// reads only `pitch` and `turns`. Absent in older designs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sizing: Option<CoilSizing>,
         #[serde(default)]
         operation: Operation,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -5192,6 +5197,29 @@ impl CoilEndCut {
         *self == Self::Axial
     }
 }
+
+/// How a coil was sized when it was made: which two of revolutions, height and pitch the dialog
+/// took, the height as typed and what the height measures (#31021, #20674, #20736). Kept with
+/// the feature so editing reopens the coil as it was made; the built coil reads only `pitch` and
+/// `turns`. Its expressions are not inputs: they are what the dialog was given, and a walked
+/// height would name a parameter the coil does not take.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CoilSizing {
+    /// The dialog's Size by: `height_pitch` is height and pitch, `height_revolutions` is height
+    /// and revolutions; absent is revolutions and pitch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_by: Option<String>,
+    /// The height as typed, as an expression, before it worked out the turns; a parameter-driven
+    /// height keeps its parameter here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<Expr>,
+    /// What the height measures: absent or `center_line` is the helix's centre line, `overall`
+    /// the coil end to end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height_measure: Option<String>,
+}
+
+impl crate::walk::Walk for CoilSizing {}
 
 fn is_zero_i8(v: &i8) -> bool {
     *v == 0
