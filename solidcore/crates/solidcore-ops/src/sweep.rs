@@ -1511,16 +1511,17 @@ pub fn sweep_placed(
     }
 }
 
-/// A capped sweep's solid where neither end section lies inside it (not upstream): points just
-/// outside each end section, moved off it along the path (the kernel's
-/// `sweep::sweep_clearance::end_section_probes`), must not classify inside the solid. One that
-/// does lies in the tube the path brings back past that end, so the solid runs into itself and
-/// its walls cross there, though its check passes (a disc swept leaning along a path that
-/// comes back behind its start, found by SCX's truth catalogue). A path whose ends meet, or
-/// one the probes cannot be placed on, is not tested.
+/// A capped sweep's solid that does not run into itself at its ends (not upstream): probes
+/// beside each end section, each belonging inside or outside the solid (the kernel's
+/// `sweep::sweep_clearance::end_section_probes`), must classify so. Where an end section lies
+/// in the tube the path brings back past it, the solid covers its probes there twice or not at
+/// all and a probe reads the other way: its walls cross there, though its check passes (a disc
+/// swept leaning along a path that comes back behind its start, found by SCX's truth
+/// catalogue). A probe on the boundary or in a region the kernel is unsure of decides nothing;
+/// a path whose ends meet, or one the probes cannot be placed on, is not tested.
 ///
 /// # Errors
-/// [`Error::Refused`] for an end section inside the solid; the kernel's status.
+/// [`Error::Refused`] for a probe that reads against its side; the kernel's status.
 fn ends_clear(body: &Body, profile: &[Curve], path: &[Curve], placed: &[Affine; 3]) -> Result<()> {
     use crate::measure::{locate_points, Located};
     use solidcore::sweep::sweep_clearance::end_section_probes;
@@ -1541,20 +1542,21 @@ fn ends_clear(body: &Body, profile: &[Curve], path: &[Curve], placed: &[Affine; 
         else {
             return Ok(Ok(false));
         };
-        Ok(Ok(locate_points(k, b, &probes).into_iter().any(|l| {
-            matches!(
-                l,
+        let points: Vec<[f64; 3]> = probes.iter().map(|(p, _)| *p).collect();
+        Ok(Ok(locate_points(k, b, &points)
+            .into_iter()
+            .zip(&probes)
+            .any(|(l, &(_, belongs))| match l {
                 Ok(Located::InRegion {
-                    material: Some(true),
-                    ..
-                })
-            )
-        })))
+                    material: Some(m), ..
+                }) => m != belongs,
+                _ => false,
+            })))
     })??;
     if inside {
         return Err(Error::Refused {
             operation: "sweep",
-            reason: "the sweep runs into itself: an end section lies inside the tube the path brings back past it",
+            reason: "the sweep runs into itself: an end section lies in the tube the path brings back past it",
         });
     }
     Ok(())
