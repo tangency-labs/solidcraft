@@ -3165,7 +3165,7 @@ pub fn offset_on_surface_over(
         ) {
             Ok(o) => o,
             // an overrun reads as the kernel's refusal it always was
-            Err(e) => return Ok(Err(crate::error::status(e.into()))),
+            Err(e) => return Ok(Err(crate::error::status(e.into_solid_error()))),
         };
         if offset.worst > tolerance {
             return Ok(Err(Error::OffsetPastTolerance {

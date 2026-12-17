@@ -466,7 +466,7 @@ fn each_overrun_maps_to_its_variant_and_keeps_its_words() {
     ];
     for (o, said) in words {
         assert_eq!(GeodesicError::Overrun(o).to_string(), said);
-        match SolidError::from(GeodesicError::Overrun(o)) {
+        match GeodesicError::Overrun(o).into_solid_error() {
             SolidError::InvalidInput { operation, reason } => {
                 assert_eq!((operation, reason), (OP, o.reason()));
             }
@@ -484,7 +484,7 @@ fn each_overrun_maps_to_its_variant_and_keeps_its_words() {
         })
     ));
     assert_eq!(
-        SolidError::from(other).to_string(),
+        other.into_solid_error().to_string(),
         format!("another: invalid input: {LEAVES}")
     );
 }

@@ -112,10 +112,13 @@ impl Overrun {
 /// caller that extends by the distance names it as an extension too long
 /// ([`crate::surface::extend::ExtendRefusal`]) by its variant; or any other of the kernel's. As
 /// a [`SolidError`] an overrun is the `InvalidInput` of this module's operation with its reason
-/// ([`Overrun::reason`]), so it reads as it always did. A kernel refusal becomes one by
-/// `map_err(GeodesicError::Kernel)`, not by a `From<SolidError>`: a second type built from a
-/// `SolidError` would leave the error of every closure in the crate that uses `?` and ends in
-/// `Ok(())` without a type to infer.
+/// ([`Overrun::reason`], [`GeodesicError::into_solid_error`]), so it reads as it always did.
+///
+/// Neither way is a `From`: a kernel refusal becomes one by `map_err(GeodesicError::Kernel)`,
+/// and one becomes a [`SolidError`] by [`GeodesicError::into_solid_error`]. Closures in the
+/// crate that use `?` and end in `Ok(())` (`with_mark_lock`'s, for one) infer their error as
+/// the one type `SolidError` converts both to and from; a second such type would leave them
+/// none.
 #[derive(Debug)]
 pub enum GeodesicError {
     /// The distance too long for the surface.
@@ -124,9 +127,12 @@ pub enum GeodesicError {
     Kernel(SolidError),
 }
 
-impl From<GeodesicError> for SolidError {
-    fn from(e: GeodesicError) -> Self {
-        match e {
+impl GeodesicError {
+    /// The refusal as the kernel's: an overrun is the `InvalidInput` of this module's operation
+    /// with its reason, any other the kernel's own.
+    #[must_use]
+    pub fn into_solid_error(self) -> SolidError {
+        match self {
             GeodesicError::Overrun(o) => SolidError::invalid_input(OP, o.reason()),
             GeodesicError::Kernel(e) => e,
         }
