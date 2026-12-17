@@ -10473,8 +10473,9 @@ Shape { geometry Box { size 2 2 2 } }",
         let block_id = s.doc.find_feature("Block").unwrap().id;
         let round_id = s.doc.find_feature("Round").unwrap().id;
         let extra_id = s.doc.find_feature("Extra").unwrap().id;
-        assert_eq!(reopened.model.result(block_id).unwrap().ms, s.model.result(block_id).unwrap().ms);
-        assert_eq!(reopened.model.result(extra_id).unwrap().ms, s.model.result(extra_id).unwrap().ms);
+        // Taken from the file, which keeps no times (#33202): an evaluation here would have one.
+        assert_eq!(reopened.model.result(block_id).unwrap().time_ms(), None);
+        assert_eq!(reopened.model.result(extra_id).unwrap().time_ms(), None);
         assert_eq!(reopened.model.result(round_id).unwrap().error, s.model.result(round_id).unwrap().error);
 
         let disabled = s.execute("file.save", &json!({"cache":false})).unwrap();
@@ -10821,7 +10822,7 @@ Shape { geometry Box { size 2 2 2 } }",
         let mut reopened = Session::default();
         reopened.execute("doc.open", &json!({"path":path})).unwrap();
         assert_eq!(reopened.doc, session.doc);
-        assert!(reopened.model.results.iter().all(|r| r.ms == session.model.results[0].ms), "taken from the file, not evaluated");
+        assert!(reopened.model.results.iter().all(|r| r.time_ms().is_none()), "taken from the file, not evaluated");
         let measured = reopened.execute("inspect.measure", &json!({})).unwrap();
         assert!((measured["bodies"][0]["volume_mm3"].as_f64().unwrap() - 6000.).abs() < 1e-6);
         // The model of another document (a value edited in the file) is not taken: the design is
@@ -11059,7 +11060,7 @@ Shape { geometry Box { size 2 2 2 } }",
         reopened.execute("doc.open", &json!({"path": path})).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(reopened.model.results.len(), session.model.results.len());
-        assert!(reopened.model.results.iter().zip(&session.model.results).all(|(a, b)| a.ms == b.ms), "taken from the file, not evaluated");
+        assert!(reopened.model.results.iter().all(|r| r.time_ms().is_none()), "taken from the file, not evaluated");
         assert_eq!(triangles(&reopened), [4]);
         let volume = |s: &mut Session| s.execute("inspect.measure", &json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
         let (saved, opened) = (volume(&mut session), volume(&mut reopened));
@@ -11104,7 +11105,7 @@ Shape { geometry Box { size 2 2 2 } }",
         std::fs::write(&path, many.design_container(solidcraft_io::DesignCompression::Fast, false, true).unwrap()).unwrap();
         let mut reopened = Session::default();
         reopened.execute("doc.open", &json!({"path":path})).unwrap();
-        assert!(reopened.model.results.iter().zip(&many.model.results).all(|(a, b)| a.ms == b.ms), "taken from the file, not evaluated");
+        assert!(reopened.model.results.iter().all(|r| r.time_ms().is_none()), "taken from the file, not evaluated");
         assert_eq!(serde_json::to_value(&reopened.model.state().surface_sheets).unwrap(), serde_json::to_value(&sheets).unwrap());
         std::fs::remove_file(path).unwrap();
     }
@@ -11131,7 +11132,7 @@ Shape { geometry Box { size 2 2 2 } }",
         reopened.execute("doc.open", &json!({"path":path})).unwrap();
         std::fs::remove_file(path).unwrap();
         assert_eq!(reopened.model.results.len(), s.model.results.len());
-        assert!(reopened.model.results.iter().zip(&s.model.results).all(|(a, b)| a.ms == b.ms), "taken from the file, not evaluated");
+        assert!(reopened.model.results.iter().all(|r| r.time_ms().is_none()), "taken from the file, not evaluated");
         assert_eq!(serde_json::to_value(&reopened.model.state().surface_sheets).unwrap(), serde_json::to_value(&sheets).unwrap());
     }
 
@@ -11179,7 +11180,7 @@ Shape { geometry Box { size 2 2 2 } }",
         let mut reopened = Session::default();
         reopened.execute("doc.open", &json!({"path": path})).unwrap();
         assert_eq!(reopened.model.last_recomputed, 0, "taken from the file, not evaluated");
-        assert!(reopened.model.results.iter().zip(&s.model.results).all(|(a, b)| a.ms == b.ms));
+        assert!(reopened.model.results.iter().all(|r| r.time_ms().is_none()));
         std::fs::remove_file(path).unwrap();
     }
 
@@ -11232,7 +11233,7 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(reopened.model.last_recomputed, 0, "taken from the file, not evaluated");
         assert_eq!(reopened.model.results.len(), s.model.results.len());
         for (a, b) in reopened.model.results.iter().zip(&s.model.results) {
-            assert_eq!(a.ms, b.ms, "{}: taken from the file", b.name);
+            assert_eq!(a.time_ms(), None, "{}: taken from the file", b.name);
             assert_eq!(serde_json::to_string(&a.state.threads).unwrap(), serde_json::to_string(&b.state.threads).unwrap(), "{}", b.name);
             let names = |r: &solidcraft_doc::FeatureResult| r.state.bodies.iter().map(|b| (b.name.clone(), b.feature)).collect::<Vec<_>>();
             assert_eq!(names(a), names(b), "{}", b.name);
