@@ -219,8 +219,8 @@ impl BlendRefusal {
             Self::LawEndsApart { .. } => ErrorKind::InvalidInput,
             Self::RoundTooSmall { .. } => ErrorKind::StripBelowResolution,
             Self::SetbackTooLong { .. } => ErrorKind::CornersTakeWholeEdge,
-            Self::SetbackUncertifiedWithinRails { .. } => ErrorKind::CornersTakeWholeEdge,
             Self::SetbackTooShort { .. } => ErrorKind::SetbackTooShort,
+            Self::SetbackUncertifiedWithinRails { .. } => ErrorKind::CornersTakeWholeEdge,
             Self::SweptTurnPastSharpEdge { .. } => ErrorKind::FilletTooLarge,
         }
     }
