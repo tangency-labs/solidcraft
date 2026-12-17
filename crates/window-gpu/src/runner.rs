@@ -260,6 +260,14 @@ struct Viewport {
     pointer: Pointer,
 }
 
+impl Drop for Viewport {
+    /// A window that closes is never painted again, so the texture changes waiting for its next
+    /// paint are dropped on purpose (egui's development check stops the app over unhandled ones).
+    fn drop(&mut self) {
+        self.pending_delta.clear();
+    }
+}
+
 /// The pointer a window's widgets asked for: an icon, or a picture of its own.
 #[derive(Clone, Default)]
 struct Pointer {
@@ -581,7 +589,7 @@ impl Shared {
         // A pass only lists the viewports it showed; the main window always stays.
         let gone: Vec<ViewportId> = self.viewports.keys().copied().filter(|id| *id != ViewportId::ROOT && !shown.contains(id)).collect();
         for id in gone {
-            if let Some(window) = self.viewports.remove(&id).and_then(|v| v.window) {
+            if let Some(window) = self.viewports.remove(&id).and_then(|mut v| v.window.take()) {
                 self.by_window.remove(&window.id());
             }
         }
@@ -1171,6 +1179,19 @@ mod tests {
         pending.clear();
         let again = ctx.run_ui(super::windowless_input(id), |_| {});
         super::set_aside(again, None);
+    }
+
+    /// A window closed before its next paint (quitting, or closing a pop-out) still holds the
+    /// texture changes set aside for that paint. Dropping it must not trip egui's development
+    /// check for texture changes nobody handled, which ended the app with a crash report.
+    #[test]
+    fn a_window_closes_with_texture_changes_it_never_painted() {
+        use egui::{ViewportBuilder, ViewportClass, ViewportId, ViewportIdPair};
+        let mut viewport = super::Viewport::new(ViewportIdPair::ROOT, ViewportClass::Root, ViewportBuilder::default(), None);
+        let output = egui::Context::default().run_ui(super::windowless_input(ViewportId::ROOT), |_| {});
+        super::set_aside(output, Some(&mut viewport.pending_delta));
+        assert!(!viewport.pending_delta.is_empty(), "the first pass makes the font texture");
+        drop(viewport);
     }
 
     /// #25444: exercise the runner callback, not just the input constructor. Before #24651's
