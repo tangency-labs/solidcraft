@@ -157,7 +157,7 @@ fn check_expression(value: Option<&Value>) -> Result<()> {
 /// these checks, as the design opens. A rule naming no parameter fails when it is evaluated.
 fn check_parameter(value: Option<&Value>) -> Result<()> {
     let name = value.and_then(Value::as_str).ok_or_else(|| invalid("parameter name required"))?;
-    if name.len() > 64 || !expr::is_name_shaped(name) {
+    if name.len() > 64 || !expr::parameter_path(name) {
         return Err(invalid("invalid parameter name"));
     }
     Ok(())
@@ -480,15 +480,30 @@ impl ConfigRule {
         references
     }
     /// Rename parameter `old` to `new`, renaming it in expressions with `rename`
-    /// (`expr::rename_reference`, or `expr::rename_word` as an older build read them).
-    pub fn rename_parameter(&mut self, old: &str, new: &str, rename: fn(&str, &str, &str) -> String) {
+    /// (`expr::rename_reference`, or `expr::rename_word` as an older build read them), and
+    /// refusing any rewritten expression that exceeds the 4,096-byte saved-rule limit.
+    pub fn rename_parameter(&mut self, old: &str, new: &str, rename: fn(&str, &str, &str) -> String) -> Result<()> {
+        self.rename_parameters(&|name| (name == old).then_some(new), &|text| rename(text, old, new))
+    }
+
+    pub(crate) fn rename_parameters<'a>(&mut self, lookup: &dyn Fn(&str) -> Option<&'a str>, rewrite: &dyn Fn(&str) -> String) -> Result<()> {
+        let mut err = None;
         self.visit_parameters(&mut |text, expression| {
+            if err.is_some() {
+                return;
+            }
             if expression {
-                *text = rename(text, old, new);
-            } else if text == old {
+                let rewritten = rewrite(text);
+                if rewritten != *text && rewritten.len() > 4096 {
+                    err = Some(invalid("expression is empty or too long"));
+                    return;
+                }
+                *text = rewritten;
+            } else if let Some(new) = lookup(text) {
                 *text = new.to_string();
             }
         });
+        err.map_or(Ok(()), Err)
     }
     pub(super) fn clone_for_targets(&self, maps: &super::ConfigCloneMaps) -> Option<Self> {
         let mapped = match &self.effect {
