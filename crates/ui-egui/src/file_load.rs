@@ -4699,12 +4699,26 @@ M30
         h.settle();
         assert_eq!((h.app.session.active_sketch, curves(&h)), (id, 7));
 
-        // A placement started from the menu after that is not a dropped one: no drop is refused
-        // for it.
+        // With "Keep work when switching designs" on, the window put aside with its design is
+        // still the dropped one when that design is shown again.
+        h.app.preferences.keep_work_on_tab_switch = true;
+        h.app.drop_path(&path);
+        placed(&mut h, &path);
+        crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
+        h.frames(2);
+        assert!(h.app.dialog.is_none() && crate::dialogs_insert_drawing::dropped_placing(&h.app).is_none(), "the other design has none");
+        crate::documents::switch(&mut h.app, 0);
+        h.frames(2);
+        assert_eq!(placed(&mut h, &path), Destination::Insert, "the window is back with its design");
+        refused(&mut h);
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.settle();
+
+        // A placement started from the menu is not a dropped one: no drop is refused for it.
         h.step(&json!({"choose_file": other})).unwrap();
         h.app.start("sketch.insert_svg");
         assert_eq!(placed(&mut h, &other), Destination::Insert);
-        assert_eq!((h.app.dropped_placement.clone(), h.app.dropped_svg_under_way()), (None, None));
+        assert_eq!(crate::dialogs_insert_drawing::dropped_placing(&h.app), None);
     }
 
     #[test]
