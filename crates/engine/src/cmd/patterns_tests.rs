@@ -12125,4 +12125,3 @@ fn offset_faces_on_every_strip_of_a_copied_ring_follow_a_lower_count() {
         assert!(rel(volume(&mut s), want) < 1e-6, "count {count}: {} mm³, expected {want} mm³", volume(&mut s));
     }
 }
-
