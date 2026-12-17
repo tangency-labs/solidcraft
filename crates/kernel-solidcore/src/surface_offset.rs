@@ -274,6 +274,7 @@ mod tests {
         let leg_a = face_at(&l, Vec3::new(10.0, 10.0, 20.0));
         let (out, notes) = offset_surface_with(&l, &[0, 1], -21.0, 0.01, OffsetCorners::Extended).unwrap();
         let apart = offset_surface_with(&l, &[0, 1], -21.0, 0.01, OffsetCorners::Apart).unwrap().0;
+        assert!(rel(measure(&out).unwrap().area, 5200.0) < 1e-9 && edges(&out) == 8, "each face moved on its own keeps its 40 × 50 and 40 × 80");
         assert_eq!(format!("{:?}", out.record()), format!("{:?}", apart.record()));
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert_eq!(
