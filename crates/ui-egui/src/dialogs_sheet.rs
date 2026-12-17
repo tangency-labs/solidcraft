@@ -988,7 +988,9 @@ pub(crate) fn discover_flange_corners(app: &SolveApp, dialog: &mut Dialog) {
     }
     if let Ok(preview) = app.session.preview(&query.1) {
         *corner_pairs = flange_corner_sources(&preview.before, &preview.after, dialog.editing.map(|(id, _)| id));
-        corners.retain(|corner| corner_pairs.iter().any(|pair| same_corner(pair, &corner.sources)));
+        if dialog.editing.is_none() || changed_picks {
+            corners.retain(|corner| corner_pairs.iter().any(|pair| same_corner(pair, &corner.sources)));
+        }
     } else {
         if changed_picks {
             corners.clear();
