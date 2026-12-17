@@ -708,6 +708,29 @@ pub(crate) fn count_area_root(k: &Kernel) {
 }
 
 /// `++s_lLastSerial`: a new identity.
+/// The profile both `supports` share for a ball of one radius (`round`), the seeds' feet
+/// running at equal parameters of it within `bound`
+/// ([`crate::blend::fillet_section::shared_profile`]); `None` for any other definition.
+fn shared_profile_of(
+    k: &Kernel,
+    supports: [&Surface; 2],
+    sides: [f64; 2],
+    seeds: [&BSplineCurve; 2],
+    round: bool,
+    bound: f64,
+) -> Result<Option<SharedProfile>> {
+    if !round {
+        return Ok(None);
+    }
+    let [seed0, seed1] = seeds;
+    let mut feet = Vec::new();
+    for s in seed0.knots(None)?.0 {
+        let (w0, w1) = (seed0.evaluate_point(s)?, seed1.evaluate_point(s)?);
+        feet.push([w0.x, w0.y, w1.x, w1.y]);
+    }
+    SharedProfile::of(k, supports, sides, &feet, bound)
+}
+
 fn new_identity() -> Arc<DefinitionIdentity> {
     Arc::new(DefinitionIdentity::default())
 }
@@ -826,17 +849,14 @@ impl ProceduralBlend {
         let [s0, s1] = input.supports;
         let supports = [Box::new(s0.copy(k)?), Box::new(s1.copy(k)?)];
         let [seed0, seed1] = input.seeds;
-        // the profile both supports share, the seeds' feet running at equal parameters of it
-        let shared = if order == 1 && input.law.is_none() {
-            let mut feet = Vec::new();
-            for s in seed0.knots(None)?.0 {
-                let (w0, w1) = (seed0.evaluate_point(s)?, seed1.evaluate_point(s)?);
-                feet.push([w0.x, w0.y, w1.x, w1.y]);
-            }
-            SharedProfile::of(k, input.supports, input.sides, &feet, input.bound)?
-        } else {
-            None
-        };
+        let shared = shared_profile_of(
+            k,
+            input.supports,
+            input.sides,
+            input.seeds,
+            order == 1 && input.law.is_none(),
+            input.bound,
+        )?;
         let def = BlendDefinition {
             supports,
             sides: input.sides,
@@ -1979,6 +1999,7 @@ impl ProceduralBlend {
         }
         moved.def.leader.transform(&place, None)?;
         moved.net.transform(&place, None)?;
+        moved.def.shared = moved.def.shared_again(k)?;
         moved.renew();
         Ok(moved)
     }
@@ -2040,13 +2061,13 @@ impl ProceduralBlend {
             *r *= factor;
         }
         self.def.chamfer = self.def.chamfer.map(|c| c.scaled(factor));
-        self.def.shared = self.def.shared.map(|p| p.moved(rotate_n_move, factor));
         self.renew();
         self.net.transform_notifying(rotate_n_move, scale, notify)?;
         // (#2388) the bound is taken in the round's own frame, which moves with it: it
         // scales, and takes in the motion's own rounding where the round now lies
         self.def.bound = self.def.bound * factor
             + crate::blend::fillet_section::recertify::transform_rounding(&self.net)?;
+        self.def.shared = self.def.shared_again(k)?;
         Ok(())
     }
 }
@@ -2392,6 +2413,23 @@ impl<'a> BlendRef<'a> {
 }
 
 impl BlendDefinition {
+    /// The shared profile of the definition's supports as they now stand, derived as
+    /// [`ProceduralBlend::create`] derives it, so as a read of the definition's record does: a
+    /// motion derives it again rather than move it, and the moved definition evaluates bit for
+    /// bit as its record read back (docs/definitions-and-certificates.md §7, invariant 9).
+    fn shared_again(&self, k: &Kernel) -> Result<Option<SharedProfile>> {
+        let [s0, s1] = &self.supports;
+        let [seed0, seed1] = &self.seeds;
+        shared_profile_of(
+            k,
+            [&**s0, &**s1],
+            self.sides,
+            [seed0, seed1],
+            self.order == 1 && self.law.is_none(),
+            self.bound,
+        )
+    }
+
     /// The wire formats keep a chamfer's signed normal offsets to distinguish cuts whose
     /// centres lie on opposite sides of a support but stand equally far from it.
     pub(crate) fn stored_offsets(&self) -> Result<[f64; 2]> {

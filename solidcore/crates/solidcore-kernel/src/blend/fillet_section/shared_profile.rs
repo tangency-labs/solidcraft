@@ -32,7 +32,6 @@
 use super::series::{GnScalar, Ser, Trunc};
 use super::station::{as_b_spline, surface_partials, vec3, Nurbs};
 use crate::error::Result;
-use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::vector3d::Vec3;
 use crate::kernel::Kernel;
 use crate::math::Point2;
@@ -144,22 +143,6 @@ impl SharedProfile {
             }
         }
         out
-    }
-
-    /// The profile of the supports moved by `place` and scaled by `factor`: the plane's
-    /// directions turn, the parameters stay, a length scales.
-    pub(crate) fn moved(&self, place: &Axis2Placement, factor: f64) -> Self {
-        let (x, y) = (place.x_axis(), place.y_axis());
-        let z = x.cross(y);
-        let turned = |[a, b, c]: [f64; 3]| {
-            let v = x * a + y * b + z * c;
-            [v.x, v.y, v.z]
-        };
-        Self {
-            across: self.across.map(turned),
-            scale: self.scale * factor,
-            ..*self
-        }
     }
 
     /// A profile of plain numbers, for the evaluators' own tests.
@@ -520,6 +503,7 @@ mod tests {
         gn_solve_station_with, nurbs_partials, span, vec3, GnStation, StationOptions,
     };
     use super::*;
+    use crate::geom::axis2_placement::Axis2Placement;
     use crate::geom::extent2d::Extent2d;
     use crate::geom::vector3d::sqrt;
     use crate::nurbs::b_spline_curve::BSplineCurve;
@@ -751,8 +735,8 @@ mod tests {
         }
     }
 
-    /// A motion with a uniform scale carries the profile: the moved system has the moved
-    /// feet, and the moved supports read as the same one.
+    /// After a motion with a uniform scale the moved supports read as the same profile (a
+    /// motion derives it again, as a read does), and its system has the moved feet.
     #[test]
     fn a_motion_carries_the_profile() {
         let case = Case::new(1.0);
@@ -772,13 +756,14 @@ mod tests {
         }
         let mut leader = case.leader.clone();
         leader.transform(&place, by).unwrap();
-        let carried = shared.moved(&place, factor);
         let seeds = [2.0, 0.5].map(|q| case.seed(q));
         let read = SharedProfile::of(&case.k, faces.each_ref(), case.side, &seeds, 0.5)
             .unwrap()
             .expect("the moved tubes share their profile");
-        assert_eq!((read.at, read.slope), (carried.at, carried.slope));
-        for rule in [carried, read] {
+        assert_eq!((read.at, read.slope), (shared.at, shared.slope));
+        assert!((read.scale - shared.scale * factor).abs() <= 1e-12 * read.scale);
+        {
+            let rule = read;
             for q in [1.0, 1e-3, 0.0] {
                 let at = case
                     .solve(q, Some(StationRule::SharedProfile(shared)))
