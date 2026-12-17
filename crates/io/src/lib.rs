@@ -2268,8 +2268,19 @@ impl PartMesh {
 }
 
 /// The bodies of an export as they are meshed, each with the size its chord is taken from. Each
-/// placement of a component's body or rigid copy from a body pattern shows the mesh of the group's
-/// first body in `sel`, placed ([`PartMesh`]), and verified with [`placed_vertices_match`].
+/// placement of a component's body (a world state's computed placement) shows the mesh of the
+/// first placement of that body in `sel`, placed ([`PartMesh`], the first placement through it
+/// too), and takes that placement's size: every placement of one
+/// part asks for one spec, so the part is meshed once and its copies are those triangles, moved.
+/// So do the copies a body pattern makes, with the body it copies (#29829); there the first one's
+/// own mesh is written as it is.
+/// The mesh path is not the same under a move to the bit: a copy's record is the part's moved,
+/// rounded (a rational form's weighted points round as they move), and its shaping can take
+/// other points for so small a difference; nor is a copy's own size its part's (a rotated box is
+/// another box). The share's lock is held while its part is meshed, so the copies wait for that
+/// one mesh rather than make it again; other parts are meshed on other threads meanwhile. Any
+/// other body is meshed as it is at its own size, and so is a placement that is not its first
+/// placement moved ([`placed_vertices_match`]).
 fn shared_placements(sel: &[&solidcraft_doc::ModelBody]) -> Vec<Placed> {
     #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
     enum Group {
