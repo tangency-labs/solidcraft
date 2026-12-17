@@ -1,5 +1,6 @@
 //! Conservative analytic boundary roles for associative face identity.
-//! Endpoint walks exclude support centres. Crossings/touches refuse before nesting.
+//! Endpoint walks exclude support centres. Crossings refuse before nesting; two loops may touch
+//! at a shared vertex or where a round curve is tangent to a curve of the other loop.
 use super::{LCurve, curve_points};
 use crate::{Shape, intersections};
 use cad_geom::det::DetMath;
@@ -111,12 +112,55 @@ fn stable_intersections(a: &Shape, b: &Shape, tol: f64) -> Vec<Vec2> {
         _ => intersections(a, b),
     }
 }
-fn clear(a: &Shape, b: &Shape, shared: &[Vec2], tol: f64) -> bool {
+/// The one point where a round curve only touches another curve, tangent to it without
+/// crossing: a hole whose circle touches the straight outer edge of its face (#34281). `None`
+/// when the curves are not tangent or the point of tangency is off either curve's extent.
+fn tangent_point(a: &Shape, b: &Shape, tol: f64) -> Option<Vec2> {
+    let p = match (*a, *b) {
+        (Shape::Line { a, b }, Shape::Round { c, r, .. }) | (Shape::Round { c, r, .. }, Shape::Line { a, b }) => {
+            let direction = (b - a).normalized()?;
+            let foot = a + direction * (c - a).dot(direction);
+            if (foot.dist(c) - r).abs() > tol {
+                return None;
+            }
+            foot
+        }
+        (Shape::Round { c: ac, r: ar, .. }, Shape::Round { c: bc, r: br, .. }) => {
+            let delta = bc - ac;
+            let distance = delta.len();
+            // Concentric curves never touch at one point: equal ones overlap, which `clear`
+            // refuses from its sampled points.
+            if distance <= tol {
+                return None;
+            }
+            let direction = delta / distance;
+            if (distance - (ar + br)).abs() <= tol {
+                // Each outside the other.
+                ac + direction * ar
+            } else if (distance - (ar - br).abs()).abs() <= tol {
+                // One inside the other: they touch on the line through both centres, on the
+                // side the inner one lies towards.
+                if ar >= br { ac + direction * ar } else { ac - direction * ar }
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+    (on(a, p, tol) && on(b, p, tol)).then_some(p)
+}
+/// Whether curves `a` and `b` of a face's boundary neither cross nor overlap. They may meet
+/// at the points in `shared` (ends of both). `touch`: curves of two different loops, which may
+/// also meet at one point of tangency ([`tangent_point`]); around that point the two curves are
+/// less than `tol` apart, so the intersections found there decide nothing.
+fn clear(a: &Shape, b: &Shape, shared: &[Vec2], tol: f64, touch: bool) -> bool {
+    let tangent = if touch { tangent_point(a, b, tol) } else { None };
     let allowed = |p: Vec2| {
-        shared.iter().any(|q| {
-            let joint_tol = 1e-7 + 128.0 * f64::EPSILON * (1.0 + p.len().max(q.len()));
-            q.dist(p) <= joint_tol
-        })
+        tangent.is_some_and(|t| t.dist(p) <= tol)
+            || shared.iter().any(|q| {
+                let joint_tol = 1e-7 + 128.0 * f64::EPSILON * (1.0 + p.len().max(q.len()));
+                q.dist(p) <= joint_tol
+            })
     };
     // Parallel coincident lines/circles have no isolated intersections.
     // Interior overlap is nevertheless ambiguous, including duplicate boundaries.
@@ -130,7 +174,9 @@ fn clear(a: &Shape, b: &Shape, shared: &[Vec2], tol: f64) -> bool {
             }
         }
     }
-    stable_intersections(a, b, tol).into_iter().all(|p| !on(a, p, tol) || !on(b, p, tol) || allowed(p))
+    // A tangent pair meets nowhere else: a line meets a circle twice at most, two circles
+    // too, and both of those meetings lie where the curves are less than `tol` apart.
+    tangent.is_some() || stable_intersections(a, b, tol).into_iter().all(|p| !on(a, p, tol) || !on(b, p, tol) || allowed(p))
 }
 fn contains(boundary: &Boundary, p: Vec2, tol: f64) -> Option<bool> {
     let mut crossings = 0;
@@ -273,7 +319,7 @@ fn boundaries(curves: &[LCurve], pts: &[Vec2]) -> Option<Vec<Boundary>> {
                             }
                         }
                     }
-                    if !clear(a, b, &shared, tol) {
+                    if !clear(a, b, &shared, tol, i != j) {
                         return None;
                     }
                 }
