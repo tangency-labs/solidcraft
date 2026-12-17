@@ -476,6 +476,26 @@ fn coordinate_scale(p: Point3) -> f64 {
 /// which moves the perpendicular of a point `D` away by `eps s D / L`; `along` and
 /// `d - dir along` take about eight roundings on `D` (at most `2 sqrt 3 s`), and a
 /// rational point one more for its weight. 64 of each covers them with room to spare.
+/// Whether every sample of `crease` lies within `tol` of one of the sheet's `edges`: the crease
+/// runs along those edges (a rail the face it crosses holds), crossing nothing.
+fn runs_along_edges(k: &Kernel, sheet: &Brep, edges: &[EdgeId], crease: &Curve, tol: f64) -> Result<bool> {
+    let ivl = crease.natural_interval();
+    for i in 0..=4_u32 {
+        let p = crease.evaluate_point(k, ivl.evaluate(f64::from(i) / 4.0))?;
+        let mut near = false;
+        for &e in edges {
+            if crate::query::edge::closest_point(k, sheet, e, p)?.is_some_and(|c| c.distance <= tol) {
+                near = true;
+                break;
+            }
+        }
+        if !near {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn distance_to_line_bound(crease: &Curve, a: Point3, b: Point3) -> Option<f64> {
     let (points, hull_scale) = hull_points(crease)?;
     let axis = b - a;
@@ -2612,22 +2632,22 @@ impl FilletSession<'_> {
             // edges
             let mut supports: BTreeSet<FaceId> = BTreeSet::new();
             // WR-717: the supports that hold one of the edges to the trim's own tolerance
-            let mut held: BTreeSet<FaceId> = BTreeSet::new();
+            // (each with the sheet edges it holds)
+            let mut held: BTreeMap<FaceId, Vec<EdgeId>> = BTreeMap::new();
             for (&f, bx) in target_faces.iter().zip(&target_boxes) {
                 if bx.are_disjoint(&sheet_box, on_tol) {
                     continue;
                 }
                 let mut holds = false;
                 for &e in &sheet_edges {
-                    if holds {
-                        break;
-                    }
                     if !edge::is_lamina(&sheet, e)? {
                         continue;
                     }
-                    holds = edge_on_surface(k, &sheet, e, self.objects.target, f, on_tol)?;
-                    if holds && edge_on_surface(k, &sheet, e, self.objects.target, f, tol)? {
-                        held.insert(f);
+                    if edge_on_surface(k, &sheet, e, self.objects.target, f, on_tol)? {
+                        holds = true;
+                        if edge_on_surface(k, &sheet, e, self.objects.target, f, tol)? {
+                            held.entry(f).or_default().push(e);
+                        }
                     }
                 }
                 if holds {
@@ -2658,13 +2678,11 @@ impl FilletSession<'_> {
             for (&f, bx) in target_faces.iter().zip(&target_boxes) {
                 // WR-717: a face that holds a rail only to the looser `on_tol` (a rail that
                 // runs past it by less than that, beside the edge where the sheet crosses
-                // it) is still looked at for creases
+                // it) is still looked at for creases. One that holds a rail to `tol` is too,
+                // for a crossing away from that rail (below).
                 let continues = cliffs.contains_key(&f);
                 let is_obstacle = obstacle_walls.contains(&f);
-                if !continues
-                    && !is_obstacle
-                    && (bx.are_disjoint(&sheet_box, on_tol) || held.contains(&f))
-                {
+                if !continues && !is_obstacle && bx.are_disjoint(&sheet_box, on_tol) {
                     continue;
                 }
                 // fitted to a thousandth of the body's accuracy (#17673, `SECTION_FIT`), so
@@ -2755,6 +2773,27 @@ impl FilletSession<'_> {
                             &mut along,
                         )?);
                     }
+                }
+                // A face that holds a rail is creased only where the sheet crosses it away
+                // from the rails it holds: a crease along such a rail is the sheet's own
+                // boundary, never split along. The sheet of a chamfer wider than the tooth
+                // between two notches ends on the rim at one end and crosses the same rim
+                // again past the tooth; that crossing is a crease like any other.
+                if let Some(rails) = held.get(&f).filter(|_| !continues && !is_obstacle) {
+                    let mut kept = Vec::with_capacity(in_face.len());
+                    for c in in_face {
+                        if !runs_along_edges(k, &sheet, rails, &c, on_tol)? {
+                            kept.push(c);
+                        }
+                    }
+                    in_face = kept;
+                    let mut kept = Vec::with_capacity(along.len());
+                    for (c, taken) in along {
+                        if !runs_along_edges(k, &sheet, rails, &c, on_tol)? {
+                            kept.push((c, taken));
+                        }
+                    }
+                    along = kept;
                 }
                 // Not the fork's (WR-717, #2385): a crease that runs along an edge of the
                 // face, within tolerance, is that edge. The sheet is split along it as along
