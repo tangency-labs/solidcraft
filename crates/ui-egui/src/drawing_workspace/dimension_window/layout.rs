@@ -35,26 +35,6 @@ pub(super) enum Action {
     Revert,
 }
 
-/// The symbols of a dimension's text the palette puts in at the value line's caret: the dimension
-/// group, each with what it is called. Only glyphs the paper's lettering draws (its own font, and
-/// the bundled drawing symbols for ↧ ⌴ ⌵). The GD&T characteristics, which no font draws as the
-/// frame does, are their own group ([`Context::symbols`]).
-const SYMBOLS: &[(&str, &str)] = &[
-    ("Ø", "ui.diameter"),
-    ("R", "ui.radius"),
-    ("SR", "ui.drawing_dimension_window.spherical_radius"),
-    ("SØ", "ui.drawing_dimension_window.spherical_diameter"),
-    ("□", "ui.drawing_dimension_window.square"),
-    ("°", "ui.drawing_dimension_window.degrees"),
-    ("±", "ui.drawing_dimension_window.plus_minus"),
-    ("×", "ui.drawing_dimension_window.times"),
-    ("↧", "ui.depth"),
-    ("⌴", "ui.counterbore"),
-    ("⌵", "ui.countersink"),
-    ("THRU", "ui.drawing_dimension_window.through"),
-    ("EQS", "ui.drawing_dimension_window.equally_spaced"),
-];
-
 /// Text heights offered, in millimetres: ISO 3098's.
 const TEXT_HEIGHTS: [f64; 6] = [1.8, 2.5, 3.5, 5.0, 7.0, 10.0];
 /// Gaps between a text and its line offered, in millimetres: the usual 1 and a step either side.
@@ -137,7 +117,8 @@ fn text_fields(ui: &mut egui::Ui, draft: &mut Draft, context: &Context) {
     let line = context.id.with("line");
     ui.horizontal_wrapped(|ui| {
         ui_kit::text(ui, tr!("ui.drawing_dimension_window.symbols"), ui_kit::Text::Inline);
-        for &(glyph, name) in SYMBOLS {
+        // The symbols every drawing text's palette offers ([`text_symbols::SYMBOLS`]); the GD&T ones follow.
+        for &(glyph, name) in &super::super::text_symbols::SYMBOLS {
             if ui_kit::button(ui, glyph, ui_kit::Button::Small).on_hover_text(tr(name)).clicked() {
                 insert(ui.ctx(), line, &mut draft.line, glyph);
             }
