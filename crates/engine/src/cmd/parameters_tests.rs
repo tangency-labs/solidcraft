@@ -1968,6 +1968,33 @@ fn a_value_that_over_constrains_a_sketch_names_what_it_conflicts_with() {
     named.sort();
     want.sort();
     assert_eq!(named, want, "{e}: the two angles and the Parallel, not the join to the origin");
+    assert!(e.contains("`A` is already set by `B`"), "{e}");
+}
+
+/// Two lengths that vertical lines tie to one size (#34270): changing one of them alone is
+/// refused naming the other's parameter and what to do, not only constraint ids. Setting the
+/// other to the expression the message gives lets the change through.
+#[test]
+fn a_value_held_by_another_dimension_names_that_dimension() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 20], [60, 20]], "infer": true}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [60, 0]], "infer": true}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": "60", "text_at": [30, 30]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": "60", "text_at": [30, -10]}));
+    run(&mut s, "sketch.line", json!({"points": ["l1.start", "l2.start"], "infer": true}));
+    run(&mut s, "sketch.line", json!({"points": ["l1.end", "l2.end"], "infer": true}));
+    let sk = s.model.state().sketch(s.active_sketch.unwrap()).unwrap().sketch.clone();
+    let params: Vec<String> = sk.constraints.iter().filter_map(|c| c.param.clone()).collect();
+    let [a, b] = params.as_slice() else { panic!("two dimensions: {params:?}") };
+    run(&mut s, "sketch.finish", json!({}));
+    let e = err(&mut s, "parameters.change", json!({"name": a, "expression": "65"}));
+    assert!(e.contains("would conflict (") && e.contains("the values were not changed"), "{e}");
+    assert!(e.contains(&format!("`{a}` is already set by `{b}`")), "{e}: names the other dimension");
+    assert!(e.contains(&format!("set `{b}` to the expression `{a}`")), "{e}: says how to keep them equal");
+    run(&mut s, "parameters.change", json!({"name": b, "expression": a}));
+    let r = run(&mut s, "parameters.change", json!({"name": a, "expression": "65"}));
+    assert_eq!(r["errors"], json!([]), "{r}");
 }
 
 /// A finished sketch with one line (0,0)-(30,0) whose length is dimensioned to parameter `L`.

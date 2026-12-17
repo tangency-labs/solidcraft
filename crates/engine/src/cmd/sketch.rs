@@ -4078,6 +4078,48 @@ pub(crate) fn conflict_probe(sk: &Sketch, new: &[String]) -> Vec<String> {
     sk.constraints.iter().filter(|c| keep.contains(&c.id)).map(|c| c.id.clone()).collect()
 }
 
+/// For a value change that the sketch refuses: when the conflicting constraints `conflict`
+/// hold other driving dimensions than the changed ones (`changed`), a sentence that names their
+/// parameters and says what to do (#34270). Two lengths joined by vertical lines hold one size:
+/// changing `d1` alone is refused because `d2` already sets it. `None` when no other driving
+/// dimension takes part, or a changed one has no parameter to name.
+pub(crate) fn dimensions_holding(sk: &Sketch, changed: &[String], conflict: &[String]) -> Option<String> {
+    let param = |c: &solidcraft_sketch::Constraint| c.param.as_deref().filter(|_| !c.driven).map(|p| format!("`{p}`"));
+    let mut own: Vec<String> = Vec::new();
+    let mut others: Vec<String> = Vec::new();
+    for c in &sk.constraints {
+        let Some(p) = param(c) else { continue };
+        let list = if changed.contains(&c.id) {
+            &mut own
+        } else if conflict.contains(&c.id) {
+            &mut others
+        } else {
+            continue;
+        };
+        if !list.contains(&p) {
+            list.push(p);
+        }
+    }
+    if own.is_empty() || others.is_empty() {
+        return None;
+    }
+    let and = |names: &[String]| match names.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => names.concat(),
+    };
+    let (is, them) = if own.len() == 1 { ("is", "it") } else { ("are", "them") };
+    let keep_equal = match (own.as_slice(), others.as_slice()) {
+        ([a], [b]) => format!(" (set {b} to the expression {a} to keep {them} equal)"),
+        _ => String::new(),
+    };
+    Some(format!(
+        "{} {is} already set by {} through the other constraints listed; change {} as well{keep_equal}, or make one of these dimensions driven (reference)",
+        and(&own),
+        and(&others),
+        and(&others),
+    ))
+}
+
 /// The existing direction constraints (horizontal, vertical, angle, parallel …) that read one
 /// of the two lines of a just-added Parallel or Perpendicular: the solver cannot turn a line
 /// off a direction another constraint already fixed (and reads no gradient to turn with at a

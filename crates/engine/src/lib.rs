@@ -5465,7 +5465,12 @@ impl Session {
                     report.failing =
                         k.sketch.constraints.iter().filter(|c| changed.contains(&c.id) || probed.contains(&c.id)).map(|c| c.id.clone()).collect();
                 }
-                let why = report.failure(|f| format!("its constraints would conflict ({f})"));
+                // Another driving dimension in the conflict is what the person changes next (#34270).
+                let held = cmd::dimensions_holding(&k.sketch, &changed, &report.failing);
+                let why = report.failure(|f| match held {
+                    Some(held) => format!("its constraints would conflict ({f}): {held}"),
+                    None => format!("its constraints would conflict ({f})"),
+                });
                 return Err(EngineError::Other(format!("sketch `{}`: {why}; the values were not changed", r.name)));
             }
             if let Some(w) = k.report.wires.as_ref().filter(|w| !w.ok && wires_held.contains(&r.id)) {
