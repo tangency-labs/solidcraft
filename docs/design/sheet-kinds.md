@@ -572,10 +572,11 @@ This is a series of small changes, not one. Most of it is open for anyone to tak
 
 ### Taking a step
 
-A step marked **taken** has an owner. Every other step is open. Say which one you are taking in a
-comment on #6748 before you start, so no two people build the same one. Within a track, take the
-steps in order unless one says what it needs. Tracks touch different files and can go side by
-side.
+A step marked **taken** has an owner. Every other step has an issue, linked at its number. Take
+one the way `CONTRIBUTING.md` says: open a draft PR titled `<summary> (#N)` with the issue's
+number, or comment `/claim` on the issue first. The claim bot records it, and a claim lapses if no
+draft PR follows. Within a track, take the steps in order unless one says what it needs. Tracks
+touch different files and can go side by side.
 
 ### Cuts (`sheet_surface_cuts.rs`)
 
@@ -589,62 +590,92 @@ side.
 
 ### Perforation (`sheet_surface_perforation.rs`, `sheet.rs`)
 
-5. Holes in bend zones, in the 3D body, carried by the bend's map. Needs 2.
-6. Speed only: a large field built into the body fast enough to always be there, with a timing
-   test. Nothing changes result.
-7. The annotate mode goes; every field is in the body. Saved annotate fields upgrade. Needs 6.
-8. The pattern anchored on a panel face instead of the flat's corner; `from_right` goes. The
-   upgrade sets each saved field's anchor where the old corner put it, so no saved hole moves.
-9. Clearance from bends is a setting on the field, not the order the bends were made in;
-   `perforation_joints` goes. The upgrade lists the bends each saved field kept clear of.
-10. Stock perforation: the whole sheet, marked as not cut for exports.
-11. The perforated bend style, once RFC #19721 settles.
+5. [#34177][34177] Holes in bend zones, in the 3D body, carried by the bend's map. Needs 2.
+6. [#34178][34178] Speed only: a large field built into the body fast enough to always be there, with a
+   timing test. Nothing changes result.
+7. [#34179][34179] The annotate mode goes; every field is in the body. Saved annotate fields
+   upgrade. Needs 5 and 6.
+8. [#34180][34180] The pattern anchored on a panel face instead of the flat's corner; `from_right`
+   goes. The upgrade sets each saved field's anchor where the old corner put it, so no saved hole
+   moves.
+9. [#34181][34181] Clearance from bends is a setting on the field, not the order the bends were made
+   in; `perforation_joints` goes. The upgrade lists the bends each saved field kept clear of.
+10. [#34182][34182] Stock perforation: the whole sheet, marked as not cut for exports.
+11. [#34183][34183] The perforated bend style, once RFC #19721 settles.
 
 ### Exports read only (`bend_notes.rs`, `crates/engine/src/cmd/sheet.rs`)
 
-12. `angle_display` moves out of the rule into the drawing and export settings, with a format
-    upgrade.
-13. Each hole in a panel's outline remembers the feature and role that cut it. Nothing changes
-    result.
-14. Press-in hardware is read from its hole; the comparison of flats in `sheet_hardware::marks`
-    goes. Needs 13.
-15. Letters are read from their holes; `labels` goes. Needs 13.
-16. The DXF's pocket layers are read from engravings and countersinks; `pockets` goes. Needs 4.
+12. [#34184][34184] `angle_display` moves out of the rule into the drawing and export settings, with a
+    format upgrade.
+13. [#34185][34185] Each hole in a panel's outline remembers the feature and role that cut it. Nothing
+    changes result.
+14. [#34186][34186] Press-in hardware is read from its hole; the comparison of flats in
+    `sheet_hardware::marks` goes. Needs 13.
+15. [#34187][34187] Letters are read from their holes; `labels` goes. Needs 13.
+16. [#34188][34188] The DXF's pocket layers are read from engravings and countersinks; `pockets` goes.
+    Needs 4.
 
 ### One front and names (`eval_more.rs`)
 
-17. One front that every `sheet_eval` branch calls: find the sheet, read the rule, key new panels,
-    build. Nothing changes result; two or three changes, by group of branches. Where routes
-    disagree today (Tab, Perforate and CornerJoin on a sheet laid flat, Perforate taking the newest
-    sheet), each fix is a change of its own.
+17. [#34189][34189] One front that every `sheet_eval` branch calls: find the sheet, read the rule, key
+    new panels, build. Nothing changes result; two or three changes, by group of branches. Where
+    routes disagree today (Tab, Perforate and CornerJoin on a sheet laid flat, Perforate taking the
+    newest sheet), each fix is a change of its own.
 18. **Taken.** Converted panels keyed by face name, not index, with an upgrade tested from a saved
     file. Stands alone.
-19. Reliefs onto their bends. Nothing changes result.
-20. Beads onto their panels. Nothing changes result.
-21. The naming history (`recipes`, `sketch_curves`, `converted_boundaries`, `converted_rips`) onto
-    the panels and edges it describes. Nothing changes result.
+19. [#34190][34190] Reliefs onto their bends. Nothing changes result.
+20. [#34191][34191] Beads onto their panels. Nothing changes result.
+21. [#34192][34192] The naming history (`recipes`, `sketch_curves`, `converted_boundaries`,
+    `converted_rips`) onto the panels and edges it describes. Nothing changes result.
 
 ### One kind (`document.rs`, `eval_more.rs`)
 
 22. **Taken, the example.** `FeatureKind::Sheet`, the stitch into the masters, and Contour moved
     onto them, making its surfaces with the app's Extrude. Every other family follows this change's
     shape. Needs 18.
-23. Base, on the app's Patch.
-24. The edge tools: Flange, Path, Hem.
-25. The split lines: Fold, Jog.
-26. Material: Tab, Perforate, Bead.
-27. Corner joins.
-28. The body sources: Convert, SurfaceConvert, Recognize.
-29. The six placement vocabularies into three questions.
+23. [#34193][34193] Base, on the app's Patch.
+24. [#34194][34194] The edge tools: Flange, Path, Hem.
+25. [#34195][34195] The split lines: Fold, Jog.
+26. [#34196][34196] Material: Tab, Perforate, Bead.
+27. [#34197][34197] Corner joins.
+28. [#34198][34198] The body sources: Convert, SurfaceConvert, Recognize.
+29. [#34199][34199] The six placement vocabularies into three questions.
 
 Steps 23 to 28 each need 22, move one family into `Sheet` with an upgrade on open, and delete that
 family's own panel building.
 
 ### The flat view (later)
 
-30. The flat body built beside the folded one, to look at.
-31. Drawing on the flat maps back onto the masters.
-32. Unfold becomes a choice of view; no route refuses a sheet laid flat.
+30. [#34200][34200] The flat body built beside the folded one, to look at.
+31. [#34201][34201] Drawing on the flat maps back onto the masters.
+32. [#34202][34202] Unfold becomes a choice of view; no route refuses a sheet laid flat.
 
 Each step leaves every sheet that builds today building the same, except where the step says
 otherwise and tests it.
+
+[34177]: https://github.com/tangency-labs/solidcraft/issues/34177
+[34178]: https://github.com/tangency-labs/solidcraft/issues/34178
+[34179]: https://github.com/tangency-labs/solidcraft/issues/34179
+[34180]: https://github.com/tangency-labs/solidcraft/issues/34180
+[34181]: https://github.com/tangency-labs/solidcraft/issues/34181
+[34182]: https://github.com/tangency-labs/solidcraft/issues/34182
+[34183]: https://github.com/tangency-labs/solidcraft/issues/34183
+[34184]: https://github.com/tangency-labs/solidcraft/issues/34184
+[34185]: https://github.com/tangency-labs/solidcraft/issues/34185
+[34186]: https://github.com/tangency-labs/solidcraft/issues/34186
+[34187]: https://github.com/tangency-labs/solidcraft/issues/34187
+[34188]: https://github.com/tangency-labs/solidcraft/issues/34188
+[34189]: https://github.com/tangency-labs/solidcraft/issues/34189
+[34190]: https://github.com/tangency-labs/solidcraft/issues/34190
+[34191]: https://github.com/tangency-labs/solidcraft/issues/34191
+[34192]: https://github.com/tangency-labs/solidcraft/issues/34192
+[34193]: https://github.com/tangency-labs/solidcraft/issues/34193
+[34194]: https://github.com/tangency-labs/solidcraft/issues/34194
+[34195]: https://github.com/tangency-labs/solidcraft/issues/34195
+[34196]: https://github.com/tangency-labs/solidcraft/issues/34196
+[34197]: https://github.com/tangency-labs/solidcraft/issues/34197
+[34198]: https://github.com/tangency-labs/solidcraft/issues/34198
+[34199]: https://github.com/tangency-labs/solidcraft/issues/34199
+[34200]: https://github.com/tangency-labs/solidcraft/issues/34200
+[34201]: https://github.com/tangency-labs/solidcraft/issues/34201
+[34202]: https://github.com/tangency-labs/solidcraft/issues/34202
