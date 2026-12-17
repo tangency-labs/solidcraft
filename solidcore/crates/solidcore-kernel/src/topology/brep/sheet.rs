@@ -496,8 +496,8 @@ pub fn coons_patch_of_loop(sides: Vec<BSplineCurve>, tol: f64) -> Result<BSpline
 /// decided from three net points without sampling. A dart's Coons patch folds at its reflex
 /// corner, where the bilinear Jacobian `8t - 16` of the outline (0, 0), (4, 0), (t, t), (0, 4)
 /// turns negative; the interior grid misses a fold that close to the corner (t = 1.95, found
-/// by SCX's truth catalogue). A corner whose net edges are parallel within rounding (a side
-/// collapsed to a point, a three-sided patch) decides nothing here.
+/// by SCX's truth catalogue). A corner whose net edges leave it along one line (a side
+/// collapsed to a point, a three-sided patch; a side tangent to the next) decides nothing here.
 fn corner_faces_away(patch: &BSplineSurface, normal: Vec3) -> Result<bool> {
     let (nu, nv, net) = patch.control_points()?;
     if nu < 2 || nv < 2 || net.len() != nu * nv {
@@ -520,8 +520,11 @@ fn corner_faces_away(patch: &BSplineSurface, normal: Vec3) -> Result<bool> {
             at(i, j)? - at(i, j - 1)?
         };
         let along = du.cross(dv).dot(normal);
-        // rounding of the differences, the cross product and the dot stays far below this
-        let rounding = 1e-12 * du.length() * dv.length();
+        // a fold, not a corner whose two sides leave it along one line: a side collapsed to a
+        // point, or a side tangent to the next (an arc leaving square from a line, a cusp the
+        // patch has whole), whose cross product is rounding only. A sine below -1e-6 is far
+        // past rounding and still far from the dart's (-0.05 at t = 1.95).
+        let rounding = 1e-6 * du.length() * dv.length();
         if along < -rounding {
             return Ok(true);
         }
