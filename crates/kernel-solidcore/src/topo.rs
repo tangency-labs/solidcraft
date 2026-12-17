@@ -1085,12 +1085,9 @@ pub fn end_opening(b: &Body, centre: Vec3, axis: Vec3, radius: f64, bore: bool) 
     let tol = b.tolerance().max(radius * 1e-4).max(1e-6);
     // whether circle pieces of radius `r` span the whole way round, within what `tol` allows
     let full = |spans: f64, r: f64| spans >= TAU - 1e-6 - 4.0 * tol / r;
-    let parallel = |a: Vec3| a.dot(*k).abs() > 1.0 - 1e-9;
-    let along = |p: Vec3| (p - centre).dot(*k);
-    let on_axis = |p: Vec3| {
-        let d = p - centre;
-        (d - *k * d.dot(*k)).len() <= tol
-    };
+    let parallel = |a: Vec3| cad_geom::vector::directions_aligned(a.into(), (*k).into(), 1.0 - 1e-9, true);
+    let along = |p: Vec3| cad_geom::vector::distance_along(p.into(), centre.into(), (*k).into());
+    let on_axis = |p: Vec3| p.dist(centre + *k * along(p)) <= tol;
     // a circle square to the axis about it: how far along it lies, its radius, the angle it spans
     let ring = |e: usize| crate::edge_circle(b, e).filter(|c| parallel(*c.axis) && on_axis(c.center)).map(|c| (along(c.center), c.radius, c.angle));
     // the angle the edges `of` span in the circle `at` along the axis of `r` radius, and the edges
@@ -1150,7 +1147,7 @@ pub fn end_opening(b: &Body, centre: Vec3, axis: Vec3, radius: f64, bore: bool) 
                 let mut reach = f64::INFINITY;
                 for &flat in &flats {
                     let crate::FaceSurface::Plane { normal, point } = crate::face_surface(b, flat)? else { return None };
-                    if !(parallel(*normal) && (*normal).dot(*k) > 0.0 && (along(point) - rise).abs() <= tol) {
+                    if !(parallel(*normal) && cad_geom::vector::directions_aligned((*normal).into(), (*k).into(), 0.0, false) && (along(point) - rise).abs() <= tol) {
                         return None;
                     }
                     for other in crate::face_edge_indices(b, flat) {
