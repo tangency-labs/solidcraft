@@ -2537,6 +2537,34 @@ fn modelled_copper_takes_each_layers_thickness_from_the_stackup() {
     let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = imported.feature.kind else { panic!("expected a mesh import") };
     assert!(!meshes.iter().any(|mesh| mesh.name.contains("In1") || mesh.name.contains("In2")));
     assert!(imported.feature.warnings.iter().any(|w| w.contains("thinner")), "{:?}", imported.feature.warnings);
+
+    // Foils that fit together but would sit in each other where they are placed are left out too:
+    // with no dielectric thicknesses the layers are spaced evenly, and in a 0.12 mm board a 0.09 mm
+    // In1 reaches down into a 0.01 mm In2.
+    let uneven = r#"(setup (stackup
+      (layer "In1.Cu" (type "copper") (thickness 0.09))
+      (layer "dielectric 1" (type "core"))
+      (layer "In2.Cu" (type "copper") (thickness 0.01))))"#;
+    let source = FOUR_LAYERS.replacen("(gr_rect", &format!("{uneven}\n  (gr_rect"), 1);
+    let options = KicadOptions { thickness: Some(0.12), ..options };
+    let imported = read_kicad(source.as_bytes(), "uneven.kicad_pcb", &options, &mut load).unwrap();
+    let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = imported.feature.kind else { panic!("expected a mesh import") };
+    assert!(!meshes.iter().any(|mesh| mesh.name.contains("In1") || mesh.name.contains("In2")));
+
+    // One layer written two ways (`In01.Cu`, `In1.Cu`) is one layer: its first usable row counts.
+    let twice = stackup.replacen(
+        r#"(layer "In1.Cu" (type "copper") (thickness 0.0152))"#,
+        r#"(layer "In01.Cu" (type "copper") (thickness 0.02)) (layer "In1.Cu" (type "copper") (thickness 0.0152))"#,
+        1,
+    );
+    let board = parse_kicad_board(FOUR_LAYERS.replacen("(gr_rect", &format!("{twice}\n  (gr_rect"), 1).as_bytes(), "b.kicad_pcb").unwrap();
+    assert_eq!(
+        board.copper_thicknesses.iter().filter(|(name, _)| name.contains("In0") || name == "In1.Cu").count(),
+        1,
+        "{:?}",
+        board.copper_thicknesses
+    );
+    assert!(board.copper_thicknesses.contains(&("In01.Cu".to_string(), 0.02)), "{:?}", board.copper_thicknesses);
 }
 
 /// A pad in a mask opening shows the board's surface finish (`copper_finish`): gold for the gold

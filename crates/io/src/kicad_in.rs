@@ -840,18 +840,21 @@ const COPPER_THICKNESS_RANGE: std::ops::RangeInclusive<f64> = 0.001..=1.0;
 /// thickness is missing, unreadable or out of range is left out, so its layer keeps the default.
 fn stackup_copper(root: &Expr<'_>) -> (Vec<(String, f64)>, Option<String>) {
     let Some(stackup) = field(root, "setup").and_then(|setup| field(setup, "stackup")) else { return (Vec::new(), None) };
-    let mut copper: Vec<(String, f64)> = Vec::new();
+    // By the layer each row names (`In1.Cu` and `In01.Cu` are one layer), so the table holds at
+    // most one row per copper layer; the first usable row for a layer wins.
+    let mut copper: BTreeMap<CopperLayer, (String, f64)> = BTreeMap::new();
     for layer in children(stackup).iter().filter(|e| head(e) == Some("layer")) {
-        let Some(name) = children(layer).get(1).and_then(atom).filter(|name| copper_layer(name).is_some()) else { continue };
+        let Some((name, id)) = children(layer).get(1).and_then(atom).and_then(|name| Some((name, copper_layer(name)?))) else { continue };
+        if copper.contains_key(&id) {
+            continue;
+        }
         let thickness = field(layer, "thickness").and_then(|e| numbers_but(e, 1, "locked").ok()).and_then(|n| n.first().copied());
-        if let Some(thickness) = thickness.filter(|t| COPPER_THICKNESS_RANGE.contains(t))
-            && !copper.iter().any(|(seen, _)| seen == name)
-        {
-            copper.push((name.to_string(), thickness));
+        if let Some(thickness) = thickness.filter(|t| COPPER_THICKNESS_RANGE.contains(t)) {
+            copper.insert(id, (name.to_string(), thickness));
         }
     }
     let finish = field(stackup, "copper_finish").and_then(|e| children(e).get(1)).and_then(atom).map(str::to_string);
-    (copper, finish)
+    (copper.into_values().collect(), finish)
 }
 
 /// The foil thickness (mm) of one copper layer of `board`: its stackup's, else 1 oz.
@@ -4127,25 +4130,32 @@ fn copper_meshes(board: &KicadBoard, thickness: f64, mode: KicadCopper, warnings
         (thickness, thickness + foil_thickness(board, CopperLayer::Front), -foil_thickness(board, CopperLayer::Back), 0.0)
     }; // Inner layers sit inside the board, where an overlay (a look for the faces) would not show:
     // they come in only as modelled copper, each at the depth the board's stackup gives it.
-    // A board thinner than its inner foils together has no room inside it for them.
-    let thin = thickness < board.inner_layers.iter().map(|(n, _)| foil_thickness(board, CopperLayer::Inner(*n))).sum::<f64>();
+    let inner_depth: HashMap<u32, f64> = board.inner_layers.iter().copied().collect();
+    // Where an inner layer's foil sits: centred at its depth, kept inside the board.
+    let inner_heights = |n: u32| -> (f64, f64) {
+        let half = foil_thickness(board, CopperLayer::Inner(n)) / 2.0;
+        let centre = thickness * (1.0 - inner_depth.get(&n).copied().unwrap_or(0.5));
+        let centre = centre.min(thickness - half).max(half);
+        (centre - half, centre + half)
+    };
+    // A board with no room inside it for its inner foils, one beside the next, leaves them out:
+    // a foil that does not fit in the board, or two that would sit in each other.
+    let thin = {
+        let mut spans: Vec<(f64, f64)> = board.inner_layers.iter().map(|(n, _)| inner_heights(*n)).collect();
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        spans.iter().any(|(z0, z1)| *z0 < -1e-9 || *z1 > thickness + 1e-9) || spans.windows(2).any(|w| matches!(w, [a, b] if b.0 < a.1 - 1e-9))
+    };
     let modelled = mode == KicadCopper::Mesh && !thin;
     let mut inner: BTreeMap<u32, Plate> = BTreeMap::new();
     // The barrels of the vias through the board, apart from the faces' copper: a barrel meets its
     // rings only along a circle, which one body cannot do and stay manifold.
     let mut barrels = Plate::default();
     let inner_skipped = std::cell::Cell::new(false);
-    let inner_depth: HashMap<u32, f64> = board.inner_layers.iter().copied().collect();
     let heights = |layer: CopperLayer| -> (f64, f64) {
         match layer {
             CopperLayer::Front => (top, bottom),
             CopperLayer::Back => (under, under_top),
-            CopperLayer::Inner(n) => {
-                let half = foil_thickness(board, layer) / 2.0;
-                let centre = thickness * (1.0 - inner_depth.get(&n).copied().unwrap_or(0.5));
-                let centre = centre.min(thickness - half).max(half);
-                (centre - half, centre + half)
-            }
+            CopperLayer::Inner(n) => inner_heights(n),
         }
     };
     // Is this layer built? An inner layer is not when the copper is an overlay.
