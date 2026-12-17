@@ -1642,11 +1642,17 @@ fn is_tool_name(name: &str) -> bool {
 }
 
 /// The reply when a rejected command id is exactly a tool name: the recovery belongs to the
-/// tool namespace, not to a typo's closest-command suggestions.
+/// tool namespace, not to a typo's closest-command suggestions. A tool that stands for one
+/// engine command (`undo` is `edit.undo`) names that command id.
 fn tool_name_error(id: &str) -> String {
-    format!(
-        "unknown command `{id}`: `{id}` is an MCP tool, not an engine command id. Use MCP tools/list for its tool schema, or list_commands for engine command ids."
-    )
+    match solidcraft_engine::agent_tools::tool_command(id) {
+        Some(command) => format!(
+            "unknown command `{id}`: `{id}` is an MCP tool, not an engine command id. Its engine command id is `{command}` (describe_command {{\"id\": \"{command}\"}} gives its parameters), or call the `{id}` tool itself."
+        ),
+        None => format!(
+            "unknown command `{id}`: `{id}` is an MCP tool, not an engine command id. Use MCP tools/list for its tool schema, or list_commands for engine command ids."
+        ),
+    }
 }
 
 /// A `describe_command` rejection of an id that is exactly a tool name gets the namespace
