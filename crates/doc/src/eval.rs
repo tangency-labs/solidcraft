@@ -24471,8 +24471,10 @@ fn pattern_bodies(
             copy_sheet(st, &p.mb.name, &name, &local);
             let mut mb = ModelBody::traced_new(name, copy, f.id);
             // A copy is its source moved: it is drawn from the source's triangles and display plans,
-            // moved, rather than meshed and planned again for every copy.
+            // moved, rather than meshed and planned again for every copy. Its measure is the
+            // source's one measure moved (the copy's own exact box).
             mb.mesh_placement = placed_mesh::PlacedMesh::new(&p.mb, &local).map(Arc::new);
+            mb.measure_placement = placed_mesh::PlacedMeasure::new(&p.mb, &mb.body, &local).map(Arc::new);
             if let Some(c) = p.component.filter(|c| *c != f.component) {
                 // Kept in that component as a moved body is (and through later features).
                 mb.component = c;
