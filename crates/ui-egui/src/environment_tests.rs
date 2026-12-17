@@ -80,3 +80,74 @@ fn a_sketch_feature_opens_in_the_sketch_environment() {
     assert_eq!(h.app.session.active_sketch, Some(id));
     assert_eq!(h.app.ui.tab, "SKETCH");
 }
+
+/// Wait for the Form's Finish, which fits its patches beside the window.
+fn finish_form(h: &mut Harness) {
+    crate::test_support::click(h, "button:form.prototype.commit");
+    for _ in 0..600 {
+        if h.app.session.forms_prototype.is_none() {
+            break;
+        }
+        h.frames(1);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(h.app.session.forms_prototype.is_none(), "Finish Form ends the Form: {:?}", h.app.status);
+}
+
+/// Creating a Form opens Form mode: only its FORM tab in the header, with the cage tools and
+/// Finish and Cancel (the Form panel repeats them, as the sketch panel does). Finish makes a closed
+/// cage a solid, and leaving goes back to the tab Form was started from. A double-click on the
+/// Form feature opens Form mode again, and Cancel leaves the design as it was.
+#[test]
+fn a_form_opens_form_mode_and_finish_makes_a_solid() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.tab = "SURFACE".into();
+    h.frames(1);
+    h.app.run("form.prototype.create", json!({"primitive":"box","dimensions":[20,20,20],"segments":[1,1,1],"levels":0})).unwrap();
+    crate::forms_prototype::opened(&mut h.app);
+    h.frames(3);
+    assert_eq!(open(&h.app).map(|env| env.tab()), Some(FORM_TAB));
+    assert_eq!(h.app.ui.tab, FORM_TAB);
+    assert_eq!(crate::workspace::visible_tabs(&h.app), [FORM_TAB], "Form mode shows only its own tab");
+    assert!(crate::toolbar::contextual_tab(&h.app, FORM_TAB));
+    for id in ["form.prototype.insert_edge", "form.prototype.weld", "form.prototype.commit", "form.prototype.close"] {
+        assert!(crate::scenario::handle_at(&format!("button:{id}")).is_some(), "{id} is in the header");
+    }
+
+    finish_form(&mut h);
+    h.frames(2);
+    assert!(open(&h.app).is_none());
+    assert_eq!(h.app.ui.tab, "SURFACE", "Finish goes back to the tab Form was started from");
+    let state = h.app.session.model.state();
+    let body = state.bodies.iter().find(|b| !b.body.is_mesh()).expect("Finish made a body");
+    assert!(!body.body.is_surface(), "a closed cage finishes as a solid");
+    let feature = body.feature;
+    let doc = serde_json::to_value(h.app.session.doc.as_ref()).unwrap();
+
+    let kind = h.app.session.doc.feature(feature).map(|f| f.kind.clone()).unwrap();
+    assert_eq!(for_feature(&kind).map(|env| env.tab()), Some(FORM_TAB));
+    h.app.edit_feature_at(feature, None);
+    h.frames(3);
+    assert!(h.app.session.forms_prototype.as_ref().is_some_and(|f| f.editing_feature == Some(feature)));
+    assert_eq!(h.app.ui.tab, FORM_TAB);
+    crate::test_support::click(&mut h, "button:form.prototype.close");
+    h.frames(2);
+    assert!(h.app.session.forms_prototype.is_none() && open(&h.app).is_none());
+    assert_eq!(serde_json::to_value(h.app.session.doc.as_ref()).unwrap(), doc, "Cancel leaves the design as it was");
+}
+
+/// An open cage (a box with a face taken away) finishes as a surface.
+#[test]
+fn an_open_form_finishes_as_a_surface() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("form.prototype.create", json!({"primitive":"box","dimensions":[20,20,20],"segments":[1,1,1],"levels":0})).unwrap();
+    h.app.run("form.prototype.topology", json!({"tool":"delete_faces","faces":[0]})).unwrap();
+    crate::forms_prototype::opened(&mut h.app);
+    h.frames(3);
+    finish_form(&mut h);
+    let state = h.app.session.model.state();
+    let body = state.bodies.iter().find(|b| !b.body.is_mesh()).expect("Finish made a body");
+    assert!(body.body.is_surface(), "an open cage finishes as a surface");
+}
