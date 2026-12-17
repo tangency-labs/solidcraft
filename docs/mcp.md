@@ -997,8 +997,10 @@ design and are undo steps. To change what one picture shows without changing the
 To look at parts inside a housing: `screenshot {"source": "model", "hide": ["Housing"]}`, or
 `{"opacity": [{"percent": 25, "bodies": ["Housing"]}]}` to keep its outline. The picture is
 drawn from a copy: the design, what it shows and its undo history stay as they are. A name
-that names nothing is an error. The control channel's `ui.render` takes the same keys;
-an app too old to take them refuses rather than drawing the design as it is.
+that names nothing is an error. The control channel's `ui.render` takes the same keys. An app
+too old to take them ignores them, so a client checks `control.capabilities` for
+`screenshot_shown` first; the bridged MCP server does, and refuses them for such an app rather
+than drawing the design as it is.
 
 ### Resources, subscriptions, prompts, and completions
 

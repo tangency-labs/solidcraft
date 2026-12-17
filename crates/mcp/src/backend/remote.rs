@@ -201,7 +201,8 @@ impl Remote {
             return Err(CallError::Refused(super::BODY_LABELS_NOT_ADVERTISED.into()));
         }
         // An older app ignores them and would draw what the design shows.
-        if method == "ui.render" && solidcraft_engine::view::picture_shown_asked(&params) && !self.optional_capabilities()?.picture_shown {
+        let picture_shown = method == "ui.render" && solidcraft_engine::view::picture_shown_asked(&params);
+        if picture_shown && !self.optional_capabilities()?.picture_shown {
             return Err(CallError::Refused(super::PICTURE_SHOWN_NOT_ADVERTISED.into()));
         }
         let read_timeout = (method == "assistant.wait").then(|| {
@@ -226,7 +227,8 @@ impl Remote {
             read_only,
             params: Self::scoped(params),
         };
-        let reply = if body_labels {
+        // Sent on the connection whose app said it takes them, never on a new one to another app.
+        let reply = if body_labels || picture_shown {
             self.conn.exchange_on_current(request, retry_busy)?
         } else {
             self.conn.exchange_with_timeout(request, retry_busy, read_timeout)?

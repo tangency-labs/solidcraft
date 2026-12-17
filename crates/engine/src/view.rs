@@ -2353,6 +2353,10 @@ mod tests {
             let e = picture_shown(&s, &bad).err().map(|e| e.to_string()).unwrap_or_default();
             assert!(e.contains(says), "{bad}: {e}");
         }
+        // A section's plain cut faces stay plain in the copy.
+        s.section_hatch = false;
+        let copy = picture_shown(&s, &json!({"hide": ["Nut"]})).unwrap().unwrap();
+        assert!(!copy.section_hatch);
     }
 
     /// An origin axis hidden with `browser.visibility` stays out of headless renders, as it does
