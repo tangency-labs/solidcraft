@@ -46,15 +46,22 @@ mod bench_assistant;
 mod check;
 mod crashes;
 mod fuzz;
+// The kernel rig's cases and the STEP oracle run and trace the kernel's own calls: a build with no
+// kernel (`kernel-stub`) has none to run, and answers both commands with that.
+#[cfg(feature = "solidcore")]
 mod kernel_cases;
+#[cfg(feature = "solidcore")]
 mod kernel_cases_export;
 mod logger;
+#[cfg(feature = "solidcore")]
 mod oracle;
 mod plugin;
 mod preview;
 mod profiling;
 mod recipe;
 mod render;
+// The STEP oracle's mesh comparisons, used by it alone.
+#[cfg(feature = "solidcore")]
 mod spatial;
 mod textconv;
 
@@ -534,8 +541,12 @@ fn run_command(args: &[String]) -> Result<(), String> {
             let v = read_json(p)?;
             recipe::to_script(&v).map(|s| println!("{}", pretty(&s)))
         }),
+        #[cfg(feature = "solidcore")]
         Some("oracle") => oracle::run(&args[1..]),
+        #[cfg(feature = "solidcore")]
         Some("kernel-cases") => kernel_cases::run(&args[1..]),
+        #[cfg(not(feature = "solidcore"))]
+        Some(cmd @ ("oracle" | "kernel-cases")) => Err(format!("{cmd}: this build has no geometry kernel")),
         Some("fuzz") => fuzz::run(&args[1..]),
         Some("fuzz-one") => fuzz::one(&args[1..]),
         Some("mcp") => {
@@ -2811,6 +2822,7 @@ mod tests {
     #[test]
     fn a_design_saved_with_its_model_is_opened_without_evaluating() {
         // The profiler is process-wide and kernel-case tests switch it on: hold it for this test.
+        #[cfg(feature = "solidcore")]
         let _profiler = super::kernel_cases::profiler_lock();
         let path = Temp(std::env::temp_dir().join(format!("solidcraft-read-session-{}.solidcraft", std::process::id())));
         let mut built = solidcraft_engine_app::session();

@@ -6488,20 +6488,40 @@ fn multi_target_join_and_separate_touching_preserve_exact_results() {
     assert!((volume(&model, "B") - expected_bc).abs() < 1e-6, "{} vs {expected_bc}", volume(&model, "B"));
 }
 
-/// A single multi-tool join that warms a target's contact-mesh cache, bridges two targets while a
-/// third stays live, and then joins a later tool touching only the new bridge geometry must
-/// invalidate the remade target's cache so the later tool joins the remade target rather than
-/// missing it and falling back to the first live target.
 #[test]
-fn multi_target_join_invalidates_target_mesh_cache_after_bridge() {
+fn multi_target_join_keeps_a_target_when_contact_is_undecided() {
+    let size = Vec3::new(2.0, 3.0, 6.0);
+    let target = kernel::box_solid(Vec3::ZERO, size).unwrap();
+    let distant = kernel::box_solid(Vec3::new(20.0, 0.0, 0.0), Vec3::new(20.0, 0.0, 0.0) + size).unwrap();
+    // The box diagonal is 7 mm. The gap equals the 0.0014 mm contact reach to rounding.
+    let corner = Vec3::new(2.0014, 0.0, 0.0);
+    let tool = kernel::box_solid(corner, corner + size).unwrap();
+    let contact = target.meets(&tool).unwrap_err();
+    assert!(contact.to_string().contains("is undecided"), "{contact}");
+
+    let mut state = ModelState::default();
+    state.bodies.push(ModelBody::new("Distant".into(), distant, 1));
+    state.bodies.push(ModelBody::new("Target".into(), target, 2));
+    let joined = super::join(&mut state, vec![crate::lineage::Traced::unnamed(tool)], &[0, 1]).unwrap();
+    assert_eq!(joined.names, ["Target"]);
+    let body = &state.body("Target").unwrap().body;
+    assert_eq!((body.lumps().unwrap().len(), body.face_count(), body.edge_count()), (2, 12, 24));
+    assert!((kernel::measure(body).unwrap().volume - 72.0).abs() < 1e-9);
+    assert_eq!(state.body("Distant").unwrap().body.face_count(), 6);
+}
+
+/// A tool that touches only a newly joined bridge must meet the remade target. This checks
+/// that the join discards the old target's bounds when the bridge joins two live targets.
+#[test]
+fn multi_target_join_uses_the_remade_target_after_a_bridge() {
     let mut doc = Document::new("multi-tool bridge cache invalidation");
     // Put C first in `live` so a stale cache on A would cause tool 3 to miss A and fall back to C.
     block(&mut doc, "C", Vec3::new(100.0, 0.0, 0.0), [10.0, 10.0, 10.0]);
     block(&mut doc, "A", Vec3::new(0.0, 0.0, 0.0), [10.0, 10.0, 10.0]);
     block(&mut doc, "B", Vec3::new(20.0, 0.0, 0.0), [10.0, 10.0, 10.0]);
     // One multi-tool extrude (3 profiles in order):
-    // 1. (1..5, 1..5): touches A only -> warms `target_meshes["A"]`
-    // 2. (8..22, 1..5): bridges A and B while C stays live -> remakes A, invalidating its cache
+    // 1. (1..5, 1..5): touches A only, so the join checks A and caches its bounds.
+    // 2. (8..22, 1..5): bridges A and B while C stays live, so the join remakes A.
     // 3. (13..17, 5..9): lies strictly in the gap x=13..17 between original A (x<=10) and B
     //    (x>=20), touching only the bridge from tool 2 along y=5.
     join_rects(&mut doc, &[(1.0, 1.0, 4.0, 4.0), (8.0, 1.0, 14.0, 4.0), (13.0, 5.0, 4.0, 4.0)], 10.0);
@@ -18926,4 +18946,42 @@ fn cam_profile_uses_retained_curves() {
     let mut points = points;
     points.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
     assert_eq!(points, vec![Vec3::new(0.0, 0.0, 10.0), Vec3::new(0.0, 10.0, 10.0), Vec3::new(10.0, 0.0, 10.0), Vec3::new(10.0, 10.0, 10.0),]);
+}
+
+/// A modelled Thread with continuous flanks (as a new one is made) builds on a shaft and in a
+/// hole, the same solid as its flanks in half turns: the joined flank walls meet the shaft's and
+/// the hole's cylinders where the Boolean reads them right, and the screw-wall rule
+/// (`solidcore` `boolean::screw_edge_run`) refuses none of them. The half-turn layout's cut is
+/// the one measured against the closed form in `solidcore-ops`' sweep tests.
+#[test]
+fn a_default_modelled_thread_builds_as_its_half_turn_flanks_do() {
+    for designation in ["M8", "1/4-20 UNC"] {
+        let t = crate::thread_forms::read_thread(designation).unwrap();
+        let (d, p) = (t.major_diameter, t.pitch);
+        let h = 8.0 * p;
+        for internal in [false, true] {
+            let volume_with = |continuous: bool| {
+                let mut doc = Document::new("thread");
+                let pick = if internal {
+                    block(&mut doc, "Part", Vec3::ZERO, [3.0 * d, 3.0 * d, h]);
+                    doc.add_feature(cutter(Vec3::new(1.5 * d, 1.5 * d, -1.0), (d - p) / 2.0, h + 2.0), None).unwrap();
+                    Vec3::new(1.5 * d + (d - p) / 2.0, 1.5 * d, h / 2.0)
+                } else {
+                    shaft(&mut doc, "Part", Vec3::ZERO, d / 2.0, h);
+                    Vec3::new(d / 2.0, 0.0, h / 2.0)
+                };
+                let mut kind = marking(pick);
+                if let FeatureKind::Thread { designation: des, modeled, continuous_flanks, series, .. } = &mut kind {
+                    *des = Some(designation.into());
+                    *modeled = true;
+                    *continuous_flanks = continuous;
+                    *series = t.series;
+                }
+                doc.add_feature(kind, None).unwrap();
+                volume(&built(&doc), "Part")
+            };
+            let (joined, pieces) = (volume_with(true), volume_with(false));
+            assert!((joined - pieces).abs() <= 1e-9 * pieces.abs(), "{designation} internal {internal}: continuous {joined}, half turns {pieces}");
+        }
+    }
 }
