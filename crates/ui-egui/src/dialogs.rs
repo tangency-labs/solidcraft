@@ -31,6 +31,8 @@ mod auto;
 #[path = "dialogs_dense.rs"]
 mod dense;
 mod pick_list;
+#[path = "dialogs_split_trim.rs"]
+pub(crate) mod split_trim;
 #[path = "dialogs_targets.rs"]
 pub(crate) mod targets;
 pub mod tool_body;
@@ -484,6 +486,7 @@ crate::dialog_descriptor::dialog_descriptors! {
             /// cuts, as `SPLIT_SHEETS` lists it (#9305).
             Split {
                 sheet: usize,
+                trim: bool,
             },
             /// A cosmetic thread on a cylindrical face.
             Thread {
@@ -977,6 +980,7 @@ pub struct Dialog {
     repeat_after_apply: bool,
     /// Parameters the dialog doesn't show but the command needs (kept when editing).
     pub extra: serde_json::Map<String, Value>,
+    split_trim: split_trim::Draft,
     /// Picks retained by the inactive Geometry or Bodies mode of Project and Intersect.
     projection_alternate: Option<Box<SelInput>>,
     /// Retained while the active direction uses one angle.
@@ -1429,6 +1433,7 @@ impl Dialog {
             repeat_after_apply: false,
             preselection: None,
             extra: serde_json::Map::new(),
+            split_trim: Default::default(),
             projection_alternate: None,
             revolve_second_angle: None,
             mode_drafts: ModeDrafts::default(),
@@ -1713,9 +1718,8 @@ impl Dialog {
                 vec![SelInput::new("Path", CURVES | EDGES, false)],
             ),
             "solid.split_body" => Dialog::new(
-                Kind::Split { sheet: 0 },
-                // A whole surface body is a tool too, picked in the browser or with the body filter.
-                vec![SelInput::new("Body to split", BODIES, false), SelInput::new("Splitting tool", PLANES | FACES | BODIES | AXES | CURVES, false)],
+                Kind::Split { sheet: 0, trim: false },
+                vec![SelInput::new("Body to split", BODIES, false), split_trim::plane_input(false)],
             ),
             "solid.thread" => Dialog::new(
                 Kind::Thread {
@@ -2367,7 +2371,8 @@ impl Dialog {
     /// is on moves): it is not visited. A Joint side's snap between two faces is optional
     /// too, so a face pick goes on to the next face, not to the snap (#29708).
     fn advance(&mut self) {
-        let circled = (0..self.inputs.len()).any(|index| crate::hole_refs::hidden_input(self, index));
+        let count = self.visible_input_count();
+        let circled = (0..count).any(|index| crate::hole_refs::hidden_input(self, index));
         let optional = |index: usize| {
             (index == 1 && matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. }))
                 || (index == 0 && matches!(self.kind, Kind::Align { .. }))
@@ -2375,10 +2380,10 @@ impl Dialog {
                 || crate::hole_refs::hidden_input(self, index)
                 || (circled && matches!(self.kind, Kind::Hole { .. }) && self.inputs[index].label == targets::TARGETS)
         };
-        if let Some(i) = self.inputs.iter().enumerate().position(|(index, i)| i.items.is_empty() && !optional(index)) {
+        if let Some(i) = self.inputs.iter().take(count).enumerate().position(|(index, i)| i.items.is_empty() && !optional(index)) {
             self.active = i;
         } else {
-            self.active = self.active.min(self.inputs.len().saturating_sub(1));
+            self.active = self.active.min(count.saturating_sub(1));
         }
     }
 
@@ -2472,13 +2477,17 @@ impl Dialog {
 
     /// The main value (shown on the canvas too): label, kind and the expression.
     pub fn primary(&mut self) -> Option<(&'static str, ValueKind, &mut String)> {
+        if matches!(self.kind, Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { .. })) && crate::sketch_move_ui::enabled(&self.extra) {
+            // The spatial canvas box reads its own world-axis fields.
+            return None;
+        }
         let move_field = crate::dialogs_move::value_field(self);
         let through_point = offset_through_point(self).is_some();
         let pattern_reference = self.pattern_reference_input(0).is_some();
         // Quantity and Extent works out the spacing, so the canvas value is the extent (#8523).
         let pattern_extent = pattern_distance(&self.extra, 0) == PatternDistance::CountExtent;
         // A spacing list is no single length to drag or type on the canvas.
-        let pattern_list = pattern_distance(&self.extra, 0) == PatternDistance::CountList;
+        let pattern_list = matches!(pattern_distance(&self.extra, 0), PatternDistance::CountList | PatternDistance::CountTotal);
         Some(match &mut self.kind {
             Kind::Extrude { to_offset, .. } if to_object_on(&self.inputs) => ("To Offset", ValueKind::Length, to_offset),
             Kind::Extrude { distance, .. } => ("Distance", ValueKind::Length, distance),
@@ -2556,6 +2565,16 @@ impl Dialog {
             Kind::SketchModify(k) => return k.primary(move_field),
             _ => return None,
         })
+    }
+
+    /// From and To belong to sketch-relative Move. Keep their picks on toggling modes,
+    /// but leave them out of the spatial form's selection flow.
+    fn visible_input_count(&self) -> usize {
+        if matches!(self.kind, Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { .. })) && crate::sketch_move_ui::enabled(&self.extra) {
+            self.inputs.len().min(2)
+        } else {
+            self.inputs.len()
+        }
     }
 
     pub fn wants_picks(&self) -> bool {
@@ -2857,7 +2876,16 @@ impl Dialog {
         if let Some(faces) = self.shell_faces(s) {
             return faces.to_vec();
         }
-        let mut items = self.items();
+        // A tool feature's Target Bodies are lit only while that input is the one being picked:
+        // lit the rest of the time, the whole target drew blue over the sketch being extruded
+        // (owner, 0.67). The preview tints only the material the feature adds.
+        let mut items: Vec<Sel> = self
+            .inputs
+            .iter()
+            .enumerate()
+            .filter(|(n, i)| i.label != targets::TARGETS || *n == self.active)
+            .flat_map(|(_, i)| i.items.iter().cloned())
+            .collect();
         if let Some(edges) = self.path_chain_edges(s) {
             items.extend(edges.iter().cloned());
         }
@@ -3414,6 +3442,7 @@ impl Dialog {
         // A body picked into Target Bodies is a choice by hand.
         targets::stop_choosing(self);
         clear_hole_saved_targets(self, self.active);
+        let count = self.visible_input_count();
         let Some(inp) = self.inputs.get_mut(self.active) else { return };
         if is_fillet {
             self.chain_applied = chain;
@@ -3436,7 +3465,7 @@ impl Dialog {
             let keep = inp.items.split_off(inp.items.len() - 1);
             inp.items = keep;
         }
-        if !inp.multi && !inp.items.is_empty() && self.active + 1 < self.inputs.len() {
+        if !inp.multi && !inp.items.is_empty() && self.active + 1 < count {
             self.advance();
         }
         // Move by points or about an axis: once a body is in, go on to the empty From, Point or
@@ -4616,7 +4645,7 @@ fn face_plane(b: &solidcraft_engine::doc::ModelBody, face: usize) -> Option<(Vec
     if let Some(plane) = b.body.planar_face(face) {
         return Some((plane.origin, plane.normal()));
     }
-    let surface = if b.body.is_mesh() { None } else { b.body.record().faces.get(face).map(|f| &f.surface) };
+    let surface = if b.body.is_mesh() { None } else { b.body.try_record().ok().and_then(|r| r.faces.get(face)).map(|f| &f.surface) };
     match surface {
         // Exact: a plane the kernel turned down is degenerate, and a B-spline face is flat
         // only when the kernel finds it so.
@@ -5464,14 +5493,12 @@ fn pick_replaces_stored_reference(d: &Dialog, index: usize) -> bool {
     !d.inputs.get(index).is_some_and(|i| i.multi) || (index == 1 && matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::Trim { .. })))
 }
 
-/// Selection input rows: label, "N selected" (or a hint) and a clear button; clicking a row
-/// makes it the active input.
 /// Saved planes/vectors/axes are real inputs even when they have no selection chip.
 fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> {
     if matches!(d.kind, Kind::Primitive { cmd: "solid.coil", .. }) && index == 1 {
         return Some("axis");
     }
-    if matches!(d.kind, Kind::Split { .. }) && index == 1 {
+    if matches!(d.kind, Kind::Split { trim: false, .. }) && index == 1 {
         return Some("split_tool_mode");
     }
     if matches!(d.kind, Kind::OffsetPlane { .. }) {
@@ -6219,6 +6246,9 @@ pub(crate) const PATTERN_DISTANCES: [(PatternDistance, &str); 4] = [
     (PatternDistance::SpacingExtent, "ui.pattern_spacing_extent"),
     (PatternDistance::CountList, "ui.pattern_count_list"),
 ];
+
+pub(crate) const SOLID_PATTERN_DISTANCES: [(PatternDistance, &str); 5] =
+    [PATTERN_DISTANCES[0], PATTERN_DISTANCES[1], (PatternDistance::CountTotal, "ui.pattern_count_total"), PATTERN_DISTANCES[2], PATTERN_DISTANCES[3]];
 
 /// A rectangular pattern direction's distance type (`index` 0 or 1), from the dialog's extra
 /// parameters (#8523); count and spacing until one is chosen.
@@ -7478,6 +7508,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         Kind::ScaleInk { .. } | Kind::EditInk(_) => apply_commands(app, &d).is_ok(),
         Kind::Material { editor, .. } => !editor.editing() && apply_commands(app, &d).is_ok(),
         Kind::SaveMesh(k) => crate::dialogs_save_mesh::ready_for(k, &d.inputs),
+        Kind::Split { trim: true, .. } => apply_commands(app, &d).is_ok() && app.preview.error.is_none(),
         // OK waits for values the engine takes; the drawing says why it does not.
         Kind::ShaftSpline(_) => built.unwrap_or_else(|| apply_commands(app, &d).is_ok()),
         // A drawing whose Resolution was just changed is being measured again, and the Simplify
@@ -8385,8 +8416,9 @@ pub(crate) fn right_click(app: &mut SolveApp) {
         // Coil can use its own section and direction, so empty pick fields do not stop OK.
         let coil = matches!(d.kind, Kind::Primitive { cmd: "solid.coil", .. });
         let empty = |i: &usize| !coil && input_needs_pick(&d, *i);
-        let next = (d.active.saturating_add(1)..d.inputs.len()).chain(0..d.active.min(d.inputs.len())).find(empty);
-        match d.active_input().filter(|_| input_needs_pick(&d, d.active)) {
+        let count = d.visible_input_count();
+        let next = (d.active.saturating_add(1)..count).chain(0..d.active.min(count)).find(empty);
+        match d.active_input().filter(|_| d.active < count && input_needs_pick(&d, d.active)) {
             // An empty input is optional when the dialog makes its feature without it.
             Some(input) if apply_commands(app, &d).is_err() => app.set_status(pick_first(input), false),
             _ => {
@@ -9967,6 +9999,10 @@ fn ink_scale_factor(app: &SolveApp, factor: &str) -> Result<f64, &'static str> {
 
 /// The commands OK runs (an edit rebuilds its feature in place); the live preview runs the same.
 pub fn apply_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, String> {
+    commands_for_apply(app, d, false)
+}
+
+fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(String, Value)>, String> {
     // Remove Tube on every tube of an edited Frame Member: OK deletes it, as `frame.remove_member`
     // does with its last tube. (All Lines with nothing loaded is a sketch that lost its lines,
     // not tubes taken out.)
@@ -9985,7 +10021,7 @@ pub fn apply_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>
         *value = crate::length_input::expression(&app.session.doc, value, ValueKind::Length);
     }
     crate::length_input::extra(&mut normalized.extra, |e| crate::length_input::expression(&app.session.doc, e, ValueKind::Length));
-    let mut cmds = dialog_commands(app, &normalized)?;
+    let mut cmds = dialog_commands_for(app, &normalized, preview)?;
     apply_keep_removed(d, &mut cmds);
     apply_body_name(d, &mut cmds);
     crate::dialogs_new_component::apply(app, d, &mut cmds)?;
@@ -10143,7 +10179,7 @@ pub fn preview_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value
         // Point clouds preview their rigid alignment directly via `dialogs_scan_align::preview_cloud_transform`.
         return Ok(Vec::new());
     }
-    let mut cmds = apply_commands(app, d)?;
+    let mut cmds = commands_for_apply(app, d, true)?;
     // An Insert SVG/DXF window previews the drawing once, as drawn (its middle at the sketch's
     // origin), and moves that preview for each position, size and angle: importing again for
     // every value read, added and evaluated the whole drawing each time (docs/perf.md).
@@ -10300,7 +10336,11 @@ fn path_sels(
 /// The commands (id, parameters) a dialog's OK runs. A window with Target Bodies sends what the
 /// box holds with each command that takes an operation ([`targets::put`]).
 fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, String> {
-    let mut cmds = feature_commands(app, d)?;
+    dialog_commands_for(app, d, false)
+}
+
+fn dialog_commands_for(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(String, Value)>, String> {
+    let mut cmds = feature_commands(app, d, preview)?;
     if targets::input(d).is_some() {
         for (_, p) in &mut cmds {
             if p.get("operation").and_then(Value::as_str).is_some_and(|o| OPS.contains(&o)) {
@@ -10312,7 +10352,7 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
 }
 
 /// [`dialog_commands`] as each window builds them.
-fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, String> {
+fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(String, Value)>, String> {
     let s = &app.session;
     let need = |i: usize, what: &str| -> Result<(), String> { if sels(d, i).is_empty() { Err(format!("select {what} first")) } else { Ok(()) } };
     let profiles = || -> (Value, Value) {
@@ -11219,7 +11259,8 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             }
             ("solid.bounding_solid", p)
         }
-        Kind::Split { sheet } => {
+        Kind::Split { trim: true, .. } => ("solid.split_body", split_trim::params(s, d, preview)?),
+        Kind::Split { sheet, trim: false } => {
             need(0, "the body to split")?;
             need(1, "the splitting plane")?;
             let body = sels(d, 0).body_names().into_iter().next().unwrap_or_default();
@@ -11931,7 +11972,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                 continue;
             }
             // Saved selection mode is editor state, not a command parameter.
-            if matches!(d.kind, Kind::Split { .. }) && k == "split_tool_mode" {
+            if matches!(d.kind, Kind::Split { .. }) && k == "split_tool_mode"
+                || matches!(d.kind, Kind::Split { trim: true, .. }) && matches!(k.as_str(), "tool_sketch" | "tool_curves")
+            {
                 continue;
             }
             // So is an older Offset Plane's kept origin: it goes as `centred` (above).
@@ -15056,6 +15099,14 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             }
             d
         }
+        FeatureKind::Split { body, plane_trim: Some(trim), .. } => {
+            let mut d = start("solid.split_body")?;
+            if let Some(inp) = d.inputs.first_mut() {
+                inp.items = vec![Sel::Body { name: body.to_string() }];
+            }
+            split_trim::restore(s, &mut d, trim);
+            d
+        }
         FeatureKind::Split { body, plane, tool, tool_plane, tool_sheet, tool_faces, tool_bodies, sketch, line, curves, extend, .. } => {
             let mut d = start("solid.split_body")?;
             if let Some(inp) = d.inputs.first_mut() {
@@ -15112,7 +15163,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     solidcraft_engine::doc::SplitSheet::Faces => 1,
                     solidcraft_engine::doc::SplitSheet::Body => 2,
                 };
-                d.kind = Kind::Split { sheet };
+                d.kind = Kind::Split { sheet, trim: false };
                 if sheet == 1 {
                     let mut more = SelInput::new(SPLIT_TOOL_FACES, FACES, true).follows_control();
                     more.items = tool_faces
