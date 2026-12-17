@@ -2640,6 +2640,8 @@ impl Sketch {
                 && lay.lone.is_empty()
                 && lone_old.len() == points.len()
                 && (points.len() == lay.pts.len() && geometric.is_some() || only_stations_gone(&old, &fresh))
+                // Ends saved against model edges are moved only where those edges say.
+                && (self.link(id).is_none_or(|l| l.end_edges.is_empty()) || same && self.ends_hold(id, &points, &lay, &order))
             {
                 // Read with the same curves in the same order, each point where it was: the
                 // fresh reading is the same entities where the model puts them now, which a

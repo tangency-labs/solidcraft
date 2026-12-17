@@ -7744,21 +7744,27 @@ fn offset_curve_from_an_imported_ellipse_rim_lies_its_distance_away() {
 /// A wall of radius 10 from 0 to `gz` is cut by a window, and a line is tied to the wall's
 /// end at `gz`.
 fn tied_end_wall() -> Session {
+    tied_end_wall_at("12 mm", "20 mm", "10 mm - 40*(12 mm - gz)", [[14.0, -12.0], [16.0, -25.0]])
+}
+
+/// [`tied_end_wall`] with the plane at `gz`, the first extrusion `top` high, the window cut
+/// `cut` deep and the tied line from `line[0]` to `line[1]`.
+fn tied_end_wall_at(gz: &str, top: &str, cut: &str, line: [[f64; 2]; 2]) -> Session {
     let mut s = Session::default();
-    run(&mut s, "parameters.add", json!({"name":"gz","expression":"12 mm","unit":"mm"}));
+    run(&mut s, "parameters.add", json!({"name":"gz","expression":gz,"unit":"mm"}));
     run(&mut s, "sketch.create", json!({"plane":"XY","name":"S1"}));
     run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":10}));
     run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "solid.extrude", json!({"sketch":"S1","distance":"20 mm"}));
+    run(&mut s, "solid.extrude", json!({"sketch":"S1","distance":top}));
     run(&mut s, "construct.plane.offset", json!({"base":"XY","offset":"gz","name":"P"}));
     run(&mut s, "sketch.create", json!({"plane":"P","name":"S2"}));
     run(&mut s, "sketch.line", json!({"points":[[6,-5],[12,-5],[12,5],[6,5],[6,-5]]}));
     run(&mut s, "sketch.line", json!({"points":[[-12,-5],[-6,-5],[-6,5],[-12,5],[-12,-5]]}));
     run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "solid.extrude", json!({"sketch":"S2","distance":"10 mm - 40*(12 mm - gz)","operation":"cut"}));
+    run(&mut s, "solid.extrude", json!({"sketch":"S2","distance":cut,"operation":"cut"}));
     run(&mut s, "sketch.create", json!({"plane":"XZ","name":"S3"}));
     run(&mut s, "sketch.intersect", json!({"refs":[{"face":[0,10,5]}],"construction":false}));
-    run(&mut s, "sketch.line", json!({"points":[[14,-12],[16,-25]],"connect":false}));
+    run(&mut s, "sketch.line", json!({"points":line,"connect":false}));
     run(&mut s, "sketch.constraint.coincident", json!({"a":"l3.start","b":"l1.end"}));
     run(&mut s, "sketch.finish", json!({}));
     s
@@ -7806,6 +7812,15 @@ fn a_tie_to_the_end_of_a_section_stays_put_when_its_edge_goes_away() {
     run(&mut s, "timeline.suppress", json!({"feature": "Extrude2"}));
     let at = tied_line_start(&mut s);
     assert!((at[1] + 12.0).abs() < 1e-3, "the end's edge is gone: the line stays where it was, it does not jump to another end: {at:?}");
+}
+
+#[test]
+fn a_tie_to_the_end_of_a_section_stays_put_when_its_edge_goes_away_far_from_the_origin() {
+    // Far out a re-read within the nearness of a point (0.005 mm) once moved the tie by 0.004 mm.
+    let mut s = tied_end_wall_at("5000 mm", "5000.004 mm", "10 mm", [[14.0, -5000.0], [16.0, -5013.0]]);
+    run(&mut s, "timeline.suppress", json!({"feature": "Extrude2"}));
+    let at = tied_line_start(&mut s);
+    assert!((at[1] + 5000.0).abs() < 1e-6, "the line stays where it was: {at:?}");
 }
 
 #[test]
