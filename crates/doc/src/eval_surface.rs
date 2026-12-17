@@ -1113,46 +1113,39 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 if unrailed && !crown.iter().all(|c| c.is_finite() && (-0.9..=3.0).contains(c)) {
                     return Err(DocError::Invalid("a loft's crown must be between -0.9 and 3".into()));
                 }
-                let rails = crate::eval::rail_polylines(doc, st, rails, f.component, start)?;
-                let fit = crate::eval::kernel_rail_fit(*rail_fit);
-                // The pieces of one drawn curve are one curve for the loft (#17014).
-                let made = if *faced {
-                    kernel::loft_sheet_space_with_rails_joined(&secs, &joins, &rails, fit)
-                } else {
-                    kernel::loft_sheet_space_with_rails_legacy_sides(&secs, &joins, &rails, fit)
-                };
-                // Where the exact loft has no answer yet and the sampled blend built one before
-                // #32055, the blend still builds it, saying why. With rails these were always
-                // refused, and still are.
-                // The blend refuses closed sections: theirs is the exact loft's answer.
-                let note = match made {
-                    // Past its size limits: a section of more than 4096 pieces, or more curves in
-                    // all than the skin takes.
-                    Err(kernel::KernelError::TooLarge(why)) if unrailed && !closed => {
-                        format!("the sections are too large to loft through their own curves ({why})")
-                    }
-                    // A strip with no area (a section moved along its own straight piece).
-                    Err(kernel::KernelError::DegenerateStrip { section, curve, column }) if unrailed && !closed => {
-                        // A skin through three or more sections passes through the whole column.
-                        let which = if column {
-                            format!("curve {} of every section", curve.saturating_add(1))
-                        } else {
-                            format!("curve {} of sections {} and {}", curve.saturating_add(1), section.saturating_add(1), section.saturating_add(2))
-                        };
-                        format!("{which} lies on one straight line, so the loft through the sections' own curves would have a strip with no area")
-                    }
-                    made => {
-                        let name = new_name(st, f, 0);
-                        st.bodies.push(ModelBody::new(name, made?, f.id));
+                // The loft through the sections' own curves.
+                let made = (|| -> Result<_> {
+                    let rails = crate::eval::rail_polylines(doc, st, rails, f.component, start)?;
+                    let fit = crate::eval::kernel_rail_fit(*rail_fit);
+                    // The pieces of one drawn curve are one curve for the loft (#17014).
+                    Ok(if *faced {
+                        kernel::loft_sheet_space_with_rails_joined(&secs, &joins, &rails, fit)?
+                    } else {
+                        kernel::loft_sheet_space_with_rails_legacy_sides(&secs, &joins, &rails, fit)?
+                    })
+                })();
+                let body = match made {
+                    Ok(body) => body,
+                    // With rails main refused what the exact loft refuses, and still does. The
+                    // blend refuses closed sections: theirs is the exact loft's answer.
+                    Err(e) if !unrailed || closed => return Err(e),
+                    // Without rails main blended open sections: wherever the exact loft has no
+                    // answer, the blend still builds them, saying why. A stop is passed on.
+                    Err(e) => {
+                        let note = space_loft_blend_note(e)?;
+                        loft_blend(st, f, sections, *continuity, *crown, doc)?;
+                        append_warning(
+                            warning,
+                            format!(
+                                "{note}: the surface is blended through {BLEND_STATIONS} points sampled along each section and may round its corners"
+                            ),
+                        );
                         stays_a_surface(st, *stays_surface);
                         return Ok(());
                     }
                 };
-                loft_blend(st, f, sections, *continuity, *crown, doc)?;
-                append_warning(
-                    warning,
-                    format!("{note}: the surface is blended through {BLEND_STATIONS} points sampled along each section and may round its corners"),
-                );
+                let name = new_name(st, f, 0);
+                st.bodies.push(ModelBody::new(name, body, f.id));
                 stays_a_surface(st, *stays_surface);
                 return Ok(());
             }
@@ -2347,6 +2340,32 @@ pub(super) fn planar_loft_section_in(doc: &Document, raw: &SolvedSketch, compone
     Ok((ss, chain))
 }
 
+/// Why a Surface Loft through 3D sketch sections without guide rails is blended after all, as
+/// its warning says it, from the error `e` of the loft through the sections' own curves (#32055).
+/// Main blended every such loft, so any refusal of the exact loft falls back to the blend; work
+/// that was stopped (a cancel, out of fuel) is no answer about the sections and is passed on.
+fn space_loft_blend_note(e: DocError) -> Result<String> {
+    let cancelled = kernel::stop_token().is_some_and(|token| token.is_cancelled()) || kernel::watch::cancelled() || crate::progress::cancelled();
+    match e {
+        e @ DocError::Kernel(kernel::KernelError::Stopped(_)) => Err(e),
+        e if cancelled => Err(e),
+        // Past its size limits: a section of more than 4096 pieces, or more curves in all than
+        // the skin takes.
+        DocError::Kernel(kernel::KernelError::TooLarge(why)) => Ok(format!("the sections are too large to loft through their own curves ({why})")),
+        // A strip with no area (a section moved along its own straight piece).
+        DocError::Kernel(kernel::KernelError::DegenerateStrip { section, curve, column }) => {
+            // A skin through three or more sections passes through the whole column.
+            let which = if column {
+                format!("curve {} of every section", curve.saturating_add(1))
+            } else {
+                format!("curve {} of sections {} and {}", curve.saturating_add(1), section.saturating_add(1), section.saturating_add(2))
+            };
+            Ok(format!("{which} lies on one straight line, so the loft through the sections' own curves would have a strip with no area"))
+        }
+        e => Ok(format!("the loft through the sections' own curves failed ({e})")),
+    }
+}
+
 /// A multi-section blend: every section as frames, a body's end held past G0 read off the face its
 /// edge chain bounds, and the first and last leaving with `continuity` where the caller asks for it.
 fn loft_blend(
@@ -2516,6 +2535,36 @@ mod tests {
     /// Each pick a seam of its own (one edge, by its middle).
     fn one_edge_seams(picks: &[Vec3]) -> Vec<Vec<Vec3>> {
         picks.iter().map(|p| vec![*p]).collect()
+    }
+
+    /// A Surface Loft through 3D sketch sections without rails falls back to main's blend on any
+    /// refusal of its exact loft, saying why in words that end in the refusal's own (#32055), but
+    /// never on a stop: a cancelled or out-of-fuel loft is passed on as the same error, unread.
+    #[test]
+    fn a_space_loft_is_blended_on_any_refusal_but_not_on_a_stop() {
+        let stop = DocError::Kernel(kernel::KernelError::Stopped("cancelled".into()));
+        let passed = space_loft_blend_note(stop.clone()).unwrap_err();
+        assert_eq!(passed.to_string(), stop.to_string());
+        assert!(matches!(passed, DocError::Kernel(kernel::KernelError::Stopped(_))), "{passed:?}");
+        let other = space_loft_blend_note(DocError::Kernel(kernel::KernelError::Failed("solidcore failed (status 1001)".into()))).unwrap();
+        assert_eq!(other, "the loft through the sections' own curves failed (the operation failed: solidcore failed (status 1001))");
+        let invalid = space_loft_blend_note(DocError::Invalid("a loft section has no curves".into())).unwrap();
+        assert_eq!(invalid, "the loft through the sections' own curves failed (a loft section has no curves)");
+        let large = space_loft_blend_note(too_large("a loft section takes at most 4096 pieces, this one has 4491")).unwrap();
+        assert_eq!(
+            large,
+            "the sections are too large to loft through their own curves (a loft section takes at most 4096 pieces, this one has 4491)"
+        );
+        let strip = space_loft_blend_note(DocError::Kernel(kernel::KernelError::DegenerateStrip { section: 0, curve: 1, column: false })).unwrap();
+        assert_eq!(
+            strip,
+            "curve 2 of sections 1 and 2 lies on one straight line, so the loft through the sections' own curves would have a strip with no area"
+        );
+        let column = space_loft_blend_note(DocError::Kernel(kernel::KernelError::DegenerateStrip { section: 0, curve: 0, column: true })).unwrap();
+        assert_eq!(
+            column,
+            "curve 1 of every section lies on one straight line, so the loft through the sections' own curves would have a strip with no area"
+        );
     }
 
     /// Several seams that don't blend together (#24347): the refusal names the first seam whose

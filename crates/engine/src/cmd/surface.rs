@@ -105,7 +105,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_loft")
         .contract(&SURFACE_LOFT_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("sections: [{sketch, curves?: [curve ids], profiles?} | {body, edges: [[x,y,z]]}] (2…50 in order; each one chain: a profile without holes, or curves meeting end to end, planar or of a 3D sketch; all open or all closed (closed ones with a 3D sketch curve: both ends g0, no rails); a body edge chain takes the face the chain bounds as the surface the end repeats); continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g0: how much of the surface at the first and last section the loft repeats — the tangent plane, the curvature, or how that curvature changes); crown?: [number, number] (default 0: how full each end leaves, -0.9 flattest to 3 fullest); rails?, rail_fit? (as solid.loft; sketch sections, both ends g0); connectors?, leave? (as solid.loft; planar sketch sections, both ends g0; on open sections each connector also splits the sections into strips that pair); faced?: bool (default true: through sketch sections, the walls face out of the region closed sections bound, as solid.loft's faces do, and an open section's direction crossed with its sketch normal, as surface.extrude's; false: each wall along its skinned surface's normal, as surface lofts saved before it keep); sampled_ends?: bool (default false: ends above g0 through planar sketch sections leave square to their sections' planes, meeting the straight extrusion of the section with the continuity asked, exactly, as solid.loft's; true: towards the next section's centre, sampled, as surface lofts saved before it keep); sampled_sections?: bool (default false: sections drawn in a 3D sketch, both ends g0, are lofted through their own curves exactly, with or without rails, an open loft without rails past the exact loft's size limits, or with a strip of no area, blended with a warning saying why (it refuses other failures); true, open sections without rails: blended through points sampled along each section, which rounds their corners, as surface lofts saved before it keep; closed sections are always exact); name?, body_name? (a surface body: ruled between two sections, smooth through three or more; no caps); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)"),
+        .params("sections: [{sketch, curves?: [curve ids], profiles?} | {body, edges: [[x,y,z]]}] (2…50 in order; each one chain: a profile without holes, or curves meeting end to end, planar or of a 3D sketch; all open or all closed (closed ones with a 3D sketch curve: both ends g0, no rails); a body edge chain takes the face the chain bounds as the surface the end repeats); continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g0: how much of the surface at the first and last section the loft repeats — the tangent plane, the curvature, or how that curvature changes); crown?: [number, number] (default 0: how full each end leaves, -0.9 flattest to 3 fullest); rails?, rail_fit? (as solid.loft; sketch sections, both ends g0); connectors?, leave? (as solid.loft; planar sketch sections, both ends g0; on open sections each connector also splits the sections into strips that pair); faced?: bool (default true: through sketch sections, the walls face out of the region closed sections bound, as solid.loft's faces do, and an open section's direction crossed with its sketch normal, as surface.extrude's; false: each wall along its skinned surface's normal, as surface lofts saved before it keep); sampled_ends?: bool (default false: ends above g0 through planar sketch sections leave square to their sections' planes, meeting the straight extrusion of the section with the continuity asked, exactly, as solid.loft's; true: towards the next section's centre, sampled, as surface lofts saved before it keep); sampled_sections?: bool (default false: sections drawn in a 3D sketch, both ends g0, are lofted through their own curves exactly, with or without rails, an open loft without rails that the exact loft cannot build (past its size limits, a strip of no area, any other refusal) blended with a warning saying why; true, open sections without rails: blended through points sampled along each section, which rounds their corners, as surface lofts saved before it keep; closed sections are always exact); name?, body_name? (a surface body: ruled between two sections, smooth through three or more; no caps); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)"),
     CommandSpec::new("surface.offset", "Offset Surface", crate::checked!("surface.offset", offset)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_offset")
@@ -4863,11 +4863,12 @@ mod tests {
         let blended = area(&s, "L");
         assert!((blended - 1800.0).abs() > 1.0, "the blend rounds the corners: {blended}");
         run(&mut s, "surface.thicken", json!({"bodies": ["L"], "thickness": 0.5, "body_name": "T", "operation": "new"}));
-        run(&mut s, "surface.extend", json!({"body": "L", "edges": [[10, 0, 32]], "distance": 5, "body_name": "E"}));
+        run(&mut s, "surface.extend", json!({"body": "L", "edges": [[10, 0, 32]], "distance": 5}));
         run(&mut s, "solid.split_face", json!({"faces": [[10, 0, 17]], "body": "L", "sketch": "Cut"}));
         run(&mut s, "solid.fillet", json!({"edges": [[10, 0, 32]], "radius": 0.1, "body": "T"}));
         assert!(errors(&s).is_empty(), "{:?}", errors(&s));
-        let built = |s: &Session| [area(s, "L"), area(s, "E"), volume(s, "T")].map(f64::to_bits);
+        // Extend grows the sheet in place, so L is the loft extended and split.
+        let built = |s: &Session| [area(s, "L"), volume(s, "T")].map(f64::to_bits);
         let before = built(&s);
 
         // The same design as a build before #32055 saved it: no mark, and the format step not run.
@@ -4889,7 +4890,11 @@ mod tests {
         // A redefine builds what a new loft builds: exact.
         run(&mut old, "timeline.redefine", json!({"feature": "Loft", "command": "surface.loft", "params": {"sections": sections, "body_name": "L"}}));
         assert!(!sampled(&old), "a redefine drops the mark");
+        // The loft's own sheet, before the features built on it.
+        let after_loft = old.doc.features.iter().position(|f| f.name == "Loft").unwrap() + 1;
+        run(&mut old, "timeline.rollback", json!({"position": after_loft}));
         assert!((area(&old, "L") - 1800.0).abs() < 1800.0 * 1e-9, "{}", area(&old, "L"));
+        run(&mut old, "timeline.rollback", json!({"position": "end"}));
     }
 
     #[cfg(feature = "solidcore")]
@@ -4948,7 +4953,8 @@ mod tests {
     /// Surface Loft through closed 3D sketch sections (#32025), paired as a planar loft pairs
     /// closed sections, each in its mean plane, and lofted through their own curves: the issue's
     /// quad (corners alternately 4 up) to the same 30 higher is four flat strips of 20 · 30, its
-    /// walls facing out; the second quad drawn the other way round, or started at another corner,
+    /// walls facing out; through its copies 30 and 60 higher, the skin through all three, 4800;
+    /// the second quad drawn the other way round, or started at another corner,
     /// the same; a planar square drawn in a 3D sketch the same as the planar loft of it; a circle
     /// of two 3D arcs a cylinder, 600π; a half circle closed by two lines dipping 4 below it (an
     /// arc leaning to its section's mean plane) the cylinder over its outline,
@@ -4998,6 +5004,18 @@ mod tests {
             bb.min.x.abs() < 1e-9 && (bb.max.x - 20.0).abs() < 1e-9 && (bb.max.y - 20.0).abs() < 1e-9 && (bb.max.z - 34.0).abs() < 1e-9,
             "{bb:?}"
         );
+        // Three sections, the quad 30 and 60 higher too (the issue's "three or more"): the skin
+        // through every section, of degree 2, passes through each column's three corner points,
+        // which lie on one vertical line, so each wall stays the flat parallelogram of its side
+        // and (20, 0, 4) × (0, 0, 60) has length 1200: four walls of 1200, 4800, from z 0 to 64.
+        let top = space(&mut s, "Top", &[("sketch.line3d", ring([0, 1, 2, 3], 60.0))]);
+        let reply =
+            run(&mut s, "surface.loft", json!({"sections": [curves("Lo", &lo), curves("Hi", &hi), curves("Top", &top)], "body_name": "Three"}));
+        assert!(reply["warning"].is_null(), "{reply}");
+        close(area(&s, "Three"), 4800.0, "three sections");
+        assert_eq!(faces(&mut s, "Three").0, 4);
+        let bb = bbox(&s, "Three");
+        assert!(bb.min.z.abs() < 1e-9 && (bb.max.z - 64.0).abs() < 1e-9 && (bb.max.x - 20.0).abs() < 1e-9, "{bb:?}");
         // Every wall faces away from the quad's middle line.
         let st = s.world_state().unwrap();
         let walls = st.body("Quad").unwrap().body.faces(1e-6).unwrap();

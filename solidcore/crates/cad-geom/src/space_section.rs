@@ -139,11 +139,12 @@ pub fn vector_area(spans: &[PathSpan], about: Vec3) -> Option<Vec3> {
                     // In the form whose integral is exact or well conditioned: a span of two
                     // points is its line whatever its weights, one of even weights a
                     // polynomial (exact for Gauss–Legendre at these degrees), a rational
-                    // quadratic in standard form. Another rational span, which a section frame
-                    // refuses anyway, is integrated as it is.
+                    // quadratic in standard form ([`conic_vector_area`]). Another rational
+                    // span, which a section frame refuses anyway, is integrated as it is.
                     PathSpan::Bezier(b) => match standard(&b) {
                         Some(PathSpan::Line { a, b }) => (a - about).cross(b - about) * 0.5,
-                        Some(PathSpan::Bezier(even)) => even.vector_area(about)?,
+                        Some(PathSpan::Bezier(even)) => conic_vector_area(&even, about)
+                            .map_or_else(|| even.vector_area(about), Some)?,
                         _ => b.vector_area(about)?,
                     },
                     PathSpan::Curve { .. } => return None,
@@ -151,6 +152,52 @@ pub fn vector_area(spans: &[PathSpan], about: Vec3) -> Option<Vec3> {
         }
     }
     Some(sum)
+}
+
+/// The vector area ½∫ (r − `about`) × dr of `b` when it is a rational quadratic in standard form
+/// (end weights one) whose middle weight `w` lies outside [½, 2], in closed form: there the
+/// parameter crowds towards the middle or the ends and Gauss–Legendre misses the arc (with
+/// `w` = 1e20 the arc is its control polygon, and the rule measured almost none of it). In
+/// the triangle's own coordinates, r − p0 = α (p1 − p0) + β (p2 − p0) with α = 2w t(1 − t) / D,
+/// β = t² / D, D = 1 + 2(w − 1) t(1 − t), so α β′ − α′ β = 2w t² / D² and the arc sweeps
+/// ½ (p0 − `about`) × (p2 − p0) plus the share [`conic_share`] of ½ (p1 − p0) × (p2 − p0).
+/// `None` for any other span, or a point that is not finite: Gauss–Legendre is exact or well
+/// conditioned there.
+fn conic_vector_area(b: &SpaceBezier, about: Vec3) -> Option<Vec3> {
+    let [q0, q1, q2] = b.ctrl() else { return None };
+    #[allow(
+        clippy::float_cmp,
+        reason = "standard form sets the end weights to one exactly"
+    )]
+    let standard = q0.w == 1.0 && q2.w == 1.0;
+    if !standard || (0.5..=2.0).contains(&q1.w) {
+        return None;
+    }
+    let (p0, p1, p2) = (q0.project()?, q1.project()?, q2.project()?);
+    let share = conic_share(q1.w)?;
+    Some(((p0 - about).cross(p2 - p0) + (p1 - p0).cross(p2 - p0) * share) * 0.5)
+}
+
+/// The share ∫₀¹ 2w t² / D² dt, D = 1 + 2(w − 1) t(1 − t), of its control triangle's area that a
+/// conic arc in standard form with middle weight `w` encloses with its chord. Below one (an
+/// ellipse: a circular arc of half angle h has w = cos h) it is w (acos w − w s) / s³ with
+/// s = √(1 − w²), the circle's segment over its triangle; above one (a hyperbola) its
+/// continuation, r (r − acosh w / s²) with s = √(w² − 1) and r = w / s. Both are free of
+/// cancellation where [`conic_vector_area`] takes them (w outside [½, 2]): 0 as w goes to 0,
+/// 1 as w grows. `None` for a weight that is not finite and positive.
+fn conic_share(w: f64) -> Option<f64> {
+    if !(w.is_finite() && w > 0.0) {
+        return None;
+    }
+    let share = if w < 1.0 {
+        let s = ((1.0 - w) * (1.0 + w)).sqrt();
+        w * (crate::det::acos(w) - w * s) / (s * s * s)
+    } else {
+        let s = (w - 1.0).sqrt() * (w + 1.0).sqrt();
+        let r = w / s;
+        r * (r - crate::det::acosh(w) / s / s)
+    };
+    share.is_finite().then_some(share)
 }
 
 /// The frame of a closed section: through the centroid of its spans' control points, square to
@@ -670,37 +717,19 @@ pub fn span_beziers(span: &PathSpan) -> Option<Vec<SpaceBezier>> {
 
 /// The parameters on the open segment `given` of the ends of `part`, a part of it. A segment that
 /// touches itself in the frame has a point at more than one parameter, so each end's candidates
-/// are the closest point, the closest on each eighth of the segment, and the segment's own end
-/// it lies on (each within `off`). Of the pairings of those, the one whose part of `given`, run
-/// from the start's parameter to the end's, passes through `part`'s points a quarter, half and
-/// three quarters along it (within `off`, whatever either is parameterised by) and sets off and
-/// arrives the way `part` does: its tangents at both ends not against `part`'s. `None` when none
-/// does: the part cannot be placed on its span.
+/// are those of [`params_near`]. Of the pairings of those, the one whose part of `given`, run from
+/// the start's parameter to the end's, passes through `part`'s points a quarter, half and three
+/// quarters along it in that order (within `off`, whatever either is parameterised by) and sets
+/// off and arrives the way `part` does: its tangents at both ends not against `part`'s. The order
+/// matters where the part is a loop (its ends meet in the frame): the loop run backwards passes
+/// through the same points and, where it touches itself at a sharp turn, sets off and arrives
+/// nearly as the loop run forwards does; only the order it meets its inside points in tells them
+/// apart. `None` when no pairing does: the part cannot be placed on its span.
 fn open_part_params(given: &Seg2, part: &Seg2, off: f64) -> Option<(f64, f64)> {
-    let candidates = |p: Vec2| {
-        let mut ts = vec![given.closest_param(p)];
-        let mut add = |t: f64| {
-            if given.point_at(t).dist(p) <= off && !ts.iter().any(|u| (u - t).abs() <= END) {
-                ts.push(t);
-            }
-        };
-        for k in 0..8 {
-            let (a, b) = (f64::from(k) / 8.0, f64::from(k + 1) / 8.0);
-            add(param_of_part(
-                given,
-                a,
-                b,
-                given.part(a, b).closest_param(p),
-            ));
-        }
-        for (end, t) in [(given.start(), 0.0), (given.end(), 1.0)] {
-            if p.dist(end) <= off {
-                add(t);
-            }
-        }
-        ts
-    };
-    let (starts, ends) = (candidates(part.start()), candidates(part.end()));
+    let (starts, ends) = (
+        params_near(given, part.start(), off),
+        params_near(given, part.end(), off),
+    );
     let inside = [0.25, 0.5, 0.75].map(|t| part.point_at(t));
     for &t0 in &starts {
         for &t1 in &ends {
@@ -714,12 +743,48 @@ fn open_part_params(given: &Seg2, part: &Seg2, off: f64) -> Option<(f64, f64)> {
             };
             let along_way = !(along.start_tangent().dot(part.start_tangent()) < 0.0)
                 && !(along.end_tangent().dot(part.end_tangent()) < 0.0);
-            if along_way && inside.iter().all(|p| along.distance_to(*p) <= off) {
+            if along_way && passes_in_order(&along, &inside, off) {
                 return Some((t0, t1));
             }
         }
     }
     None
+}
+
+/// The parameters on `seg` of `p` (each within `off`): its closest point, the closest on each
+/// eighth of the segment, and the segment's own end it lies on. A segment that touches itself has
+/// its points there at more than one parameter, and one closest point would name only one of them.
+fn params_near(seg: &Seg2, p: Vec2, off: f64) -> Vec<f64> {
+    let mut ts = vec![seg.closest_param(p)];
+    let mut add = |t: f64| {
+        if seg.point_at(t).dist(p) <= off && !ts.iter().any(|u| (u - t).abs() <= END) {
+            ts.push(t);
+        }
+    };
+    for k in 0..8 {
+        let (a, b) = (f64::from(k) / 8.0, f64::from(k + 1) / 8.0);
+        add(param_of_part(seg, a, b, seg.part(a, b).closest_param(p)));
+    }
+    for (end, t) in [(seg.start(), 0.0), (seg.end(), 1.0)] {
+        if p.dist(end) <= off {
+            add(t);
+        }
+    }
+    ts
+}
+
+/// Whether `seg` passes through `points` (each within `off`) one after another: each at a
+/// parameter past the one before's. Where `seg` touches itself a point has several parameters
+/// ([`params_near`]), and the earliest past the one before keeps every later choice open.
+fn passes_in_order(seg: &Seg2, points: &[Vec2], off: f64) -> bool {
+    let mut last = f64::NEG_INFINITY;
+    points.iter().all(|&p| {
+        let next = params_near(seg, p, off)
+            .into_iter()
+            .filter(|&t| t > last && seg.point_at(t).dist(p) <= off)
+            .min_by(f64::total_cmp);
+        next.map(|t| last = t).is_some()
+    })
 }
 
 /// The parameter on `given` of the point at `s` on `given.part(a, b)`. A conic's part is in
