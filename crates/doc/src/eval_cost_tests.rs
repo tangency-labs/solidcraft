@@ -19774,10 +19774,8 @@ fn what_a_thread_reads_beside_its_target_follows_bodies_added_removed_renamed_re
     // What it finds with every box measured afresh, from a body of its own.
     let fresh = |st: &ModelState| {
         let target = targets(st)?;
-        let boxes: Vec<_> = target
-            .iter()
-            .map(|&i| thread_naming_box(f, &ModelBody::new(String::new(), st.bodies[i].body.clone(), 0)))
-            .collect::<Option<_>>()?;
+        let boxes: Vec<_> =
+            target.iter().map(|&i| thread_naming_box(f, &ModelBody::new(String::new(), st.bodies[i].body.clone(), 0))).collect::<Option<_>>()?;
         let mut all = target.clone();
         for (j, b) in st.bodies.iter().enumerate() {
             if b.body.is_mesh() || target.contains(&j) {
@@ -20089,7 +20087,11 @@ fn twin_step(label: &str, d: &Document, model: &mut Model) {
 fn twin_same(label: &str, d: &Document, model: &Model) {
     let cold = cold_model(d);
     let notes = |m: &Model| {
-        m.results.iter().filter(|r| r.error.is_some() || r.warning.is_some()).map(|r| (r.name.clone(), r.error.clone(), r.warning.clone())).collect::<Vec<_>>()
+        m.results
+            .iter()
+            .filter(|r| r.error.is_some() || r.warning.is_some())
+            .map(|r| (r.name.clone(), r.error.clone(), r.warning.clone()))
+            .collect::<Vec<_>>()
     };
     assert_eq!(notes(model), notes(&cold), "{label}: notes");
     assert!(full_eval_snapshot(model) == full_eval_snapshot(&cold), "{label}: the kept model differs from a fresh evaluation");
@@ -20279,7 +20281,14 @@ fn many_cosmetic_threads_edited_many_times_hold_no_body_once_the_model_is_droppe
             turn: None,
         };
         plates.push(twin_add(&mut doc, 0, kind, &plate_name, Some(plate_name.as_str()), None));
-        twin_add(&mut doc, 0, twin_cyl(at(k) + Vec3::new(0.0, 0.0, -1.0), 3.0, 8.0, Operation::NewBody), &screw_name, Some(screw_name.as_str()), None);
+        twin_add(
+            &mut doc,
+            0,
+            twin_cyl(at(k) + Vec3::new(0.0, 0.0, -1.0), 3.0, 8.0, Operation::NewBody),
+            &screw_name,
+            Some(screw_name.as_str()),
+            None,
+        );
     }
     let mut seed = Model::new();
     seed.evaluate(&doc);
