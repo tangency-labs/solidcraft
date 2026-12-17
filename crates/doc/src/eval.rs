@@ -20597,8 +20597,13 @@ struct ExtrudeConstructor {
 /// called: the kernel's own message, `end = 1000000000`, names no field (#9625).
 const MAX_EXTRUDE_REACH: f64 = 1e7;
 
-/// Refuse an extrusion whose ends lie past [`MAX_EXTRUDE_REACH`] from the sketch plane.
+/// Refuse an extrusion whose ends are not finite, or lie past [`MAX_EXTRUDE_REACH`] from the
+/// sketch plane. A NaN end passed the length check before (`NaN >= limit` is false) and reached
+/// the cap naming, where it read as a role by a coincidence of comparisons (#30008).
 fn extrude_within_reach(ends: [f64; 2]) -> Result<()> {
+    if let Some(x) = ends.into_iter().find(|x| !x.is_finite()) {
+        return Err(DocError::Invalid(format!("the extrusion's end is {x} mm from the sketch plane: the height must be a finite number")));
+    }
     match ends.into_iter().find(|x| x.abs() >= MAX_EXTRUDE_REACH) {
         Some(x) => Err(DocError::Invalid(format!(
             "the extrusion is too long: its end is {x} mm from the sketch plane, past the limit of {MAX_EXTRUDE_REACH} mm"
