@@ -94,9 +94,11 @@ mod face_dxf;
 mod fastener_rationalize;
 mod features;
 mod features_more;
+mod help_text;
 mod hole_stacks;
 mod holes;
 mod join_pieces;
+mod living_hinge;
 mod loft_handles;
 mod tab_slot;
 mod thread_engagement;
@@ -128,6 +130,7 @@ pub(crate) use construct::picked_plane_in;
 pub use construct::picked_plane_refs;
 pub(crate) use construct::picked_point_in;
 pub use construct::picked_point_refs;
+pub(crate) use construct::stored_axis_key;
 pub use construct_auto::construct_method;
 pub use construct_auto::construct_methods;
 pub use construct_auto::is_construct_tool;
@@ -170,10 +173,14 @@ pub(crate) use features::find_sketch;
 pub use features::head_counterbore;
 pub use features::head_countersink;
 pub use features::joinable_body;
+pub(crate) use features::loft_centerline_curves;
 pub(crate) use features::loft_connectors_form;
+pub(crate) use features::loft_face_form;
 pub(crate) use features::loft_handles;
 pub(crate) use features::loft_handles_of;
 pub(crate) use features::loft_leave_form;
+pub(crate) use features::loft_sections_form;
+pub(crate) use features::loft_tip_form;
 pub(crate) use features::mixed_picks as mixed_profile_picks;
 pub(crate) use features::move_matrix_params;
 pub(crate) use features::plane_name_problem;
@@ -295,6 +302,7 @@ mod libraries;
 mod limit_warnings;
 mod machinability;
 mod markups;
+pub use markups::marked_body;
 pub mod mass_properties;
 mod material_properties;
 mod materials;
@@ -302,6 +310,7 @@ mod measure_exact;
 pub(crate) mod measure_sel;
 mod measure_shape;
 mod mesh;
+pub(crate) use mesh::nearest_facet;
 mod metadata;
 pub mod mode;
 mod model_select;
@@ -310,6 +319,7 @@ pub(crate) mod motion;
 mod motion_simulate;
 pub mod motion_warm;
 mod named_selection;
+mod net_edits;
 mod notes;
 #[cfg(test)]
 mod open_kept_tests;
@@ -340,7 +350,7 @@ pub(crate) use component::matrix::tolerance as matrix_tolerance;
 pub(crate) use component::matrix::with_exprs as matrix_with_exprs;
 pub(crate) use component::move_vector;
 pub(crate) use measure_sel::measure_items;
-pub(crate) use measure_sel::shape_of;
+pub(crate) use measure_sel::{face_surface_of, shape_of};
 pub(crate) use measure_shape::Shape;
 pub(crate) use point_cloud::filters as point_cloud_filters;
 pub(crate) use script::step_params;
@@ -912,10 +922,12 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(features_more::COMMANDS.iter());
     v.extend(family("cam"));
     v.extend(cell_grid::COMMANDS.iter());
+    v.extend(living_hinge::COMMANDS.iter());
     v.extend(tab_slot::COMMANDS.iter());
     v.extend(mesh::COMMANDS.iter());
     v.extend(construct_auto::COMMANDS.iter());
     v.extend(control_net::COMMANDS.iter());
+    v.extend(net_edits::COMMANDS.iter());
     v.extend(plugin::COMMANDS.iter());
     v.extend(plugin_storage::COMMANDS.iter());
     v.extend(construct::COMMANDS.iter());
@@ -1174,6 +1186,7 @@ pub(super) fn pattern_distance_param(p: &Value, key: &str, cmd: &str) -> Result<
         Some(value) => value
             .as_str()
             .and_then(solidcraft_sketch::PatternDistance::from_word)
+            .filter(|d| *d != solidcraft_sketch::PatternDistance::CountTotal)
             .ok_or_else(|| crate::params::bad(cmd, format!("`{key}` must be count_spacing, count_extent, spacing_extent or count_list"))),
     }
 }

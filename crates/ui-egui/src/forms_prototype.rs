@@ -1466,6 +1466,7 @@ fn viewport_frame(app: &SolveApp, proj: &Proj, ppp: f32, key: u64) -> Frame {
         analysis_colors: [0.0; 44],
         access: None,
         outline: false,
+        coarse_lod_px: None,
         edge_px: solidcraft_viewport_gpu::view::EDGE_PX,
         eye: [eye.x as f32, eye.y as f32, eye.z as f32, if app.cam.fov > 0.0 { 1.0 } else { 0.0 }],
         ao_radius: 0.0,
@@ -1524,7 +1525,7 @@ mod tests {
         let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
         let frame = viewport_frame(&h.app, &proj, 1.0, 0);
         assert_eq!(frame.images.len(), 1);
-        assert_eq!(frame.images[0].id, guide);
+        assert_eq!(frame.images[0].id, crate::ref_images::gpu_key(guide));
         assert_eq!(frame.images[0].opacity, 0.5);
         assert_eq!(frame.images[0].corners[0], [-8.0, -4.0, 0.0]);
 
