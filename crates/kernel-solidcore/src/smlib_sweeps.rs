@@ -3182,6 +3182,46 @@ mod imp {
     }
 }
 
+/// The box of each knot span of a spline, from the control points that span uses (degree `p`
+/// span `[u_k, u_k+1)` uses `P_(k-p) ..= P_k`), for the seed match of an extrusion's history
+/// (T-7072: every seed was searched along every spline edge whose whole box held it, eight
+/// samples a span). `None` for a curve that is not a spline, or a rational one with a weight
+/// that is not positive, whose spans need not lie in their points' boxes.
+fn span_boxes(c: &solidcore_record::brep::Curve) -> Option<Vec<solidcraft_geom::Aabb3>> {
+    use solidcore_record::brep::Curve as RecordCurve;
+    let (knots, points): (&[f64], Vec<Vec3>) = match c {
+        RecordCurve::Spline { knots, points } => (knots, points.iter().map(|q| crate::body::v3(*q)).collect()),
+        RecordCurve::RationalSpline { knots, homogeneous } if homogeneous.iter().all(|h| h[3] > 0.0) => {
+            (knots, homogeneous.iter().map(|h| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3])).collect())
+        }
+        _ => return None,
+    };
+    let p = knots.len().checked_sub(points.len() + 1)?;
+    let mut boxes = Vec::new();
+    for k in p..points.len() {
+        let (Some(&lo), Some(&hi)) = (knots.get(k), knots.get(k + 1)) else { return None };
+        if hi <= lo {
+            continue;
+        }
+        let mut b = solidcraft_geom::Aabb3::EMPTY;
+        for q in points.get(k - p..=k)? {
+            b.add(*q);
+        }
+        boxes.push(b);
+    }
+    Some(boxes)
+}
+
+/// Whether `at` may lie within `reach` of an edge with ends `ends` whose spans' boxes, each
+/// grown by `reach`, are `spans` (`None`: not known, so it may). A point outside every grown box
+/// and farther than `reach` from both ends is farther from every point of the edge than
+/// `reach`, so no search along it can find it close enough to match: skipping it changes no
+/// match.
+fn spans_near(spans: Option<&[solidcraft_geom::Aabb3]>, [a, b]: [Vec3; 2], reach: f64, at: Vec3) -> bool {
+    let Some(spans) = spans else { return true };
+    at.dist(a) <= reach || at.dist(b) <= reach || spans.iter().any(|s| s.contains(at))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
@@ -3264,44 +3304,4 @@ mod tests {
         assert_eq!(super::union_tree(Vec::<usize>::new(), |a, _| Ok(a)).unwrap(), None);
         assert_eq!(super::union_tree(vec![7], |a, _| Ok(a)).unwrap(), Some(7));
     }
-}
-
-/// The box of each knot span of a spline, from the control points that span uses (degree `p`
-/// span `[u_k, u_k+1)` uses `P_(k-p) ..= P_k`), for the seed match of an extrusion's history
-/// (T-7072: every seed was searched along every spline edge whose whole box held it, eight
-/// samples a span). `None` for a curve that is not a spline, or a rational one with a weight
-/// that is not positive, whose spans need not lie in their points' boxes.
-fn span_boxes(c: &solidcore_record::brep::Curve) -> Option<Vec<solidcraft_geom::Aabb3>> {
-    use solidcore_record::brep::Curve as RecordCurve;
-    let (knots, points): (&[f64], Vec<Vec3>) = match c {
-        RecordCurve::Spline { knots, points } => (knots, points.iter().map(|q| crate::body::v3(*q)).collect()),
-        RecordCurve::RationalSpline { knots, homogeneous } if homogeneous.iter().all(|h| h[3] > 0.0) => {
-            (knots, homogeneous.iter().map(|h| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3])).collect())
-        }
-        _ => return None,
-    };
-    let p = knots.len().checked_sub(points.len() + 1)?;
-    let mut boxes = Vec::new();
-    for k in p..points.len() {
-        let (Some(&lo), Some(&hi)) = (knots.get(k), knots.get(k + 1)) else { return None };
-        if hi <= lo {
-            continue;
-        }
-        let mut b = solidcraft_geom::Aabb3::EMPTY;
-        for q in points.get(k - p..=k)? {
-            b.add(*q);
-        }
-        boxes.push(b);
-    }
-    Some(boxes)
-}
-
-/// Whether `at` may lie within `reach` of an edge with ends `ends` whose spans' boxes, each
-/// grown by `reach`, are `spans` (`None`: not known, so it may). A point outside every grown box
-/// and farther than `reach` from both ends is farther from every point of the edge than
-/// `reach`, so no search along it can find it close enough to match: skipping it changes no
-/// match.
-fn spans_near(spans: Option<&[solidcraft_geom::Aabb3]>, [a, b]: [Vec3; 2], reach: f64, at: Vec3) -> bool {
-    let Some(spans) = spans else { return true };
-    at.dist(a) <= reach || at.dist(b) <= reach || spans.iter().any(|s| s.contains(at))
 }
