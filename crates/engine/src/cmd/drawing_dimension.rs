@@ -13,7 +13,8 @@ use serde_json::{Value, json};
 use solidcraft_doc::display_units::unit_scale;
 use solidcraft_doc::drawing::dimension::{
     AngleLine, Candidate, CornerPick, DEFAULT_DECIMALS, Dimension, DimensionKind, DimensionTolerance, EdgePick, LinePick, ModelEdge, ModelFace,
-    ModelOutline, ModelPoint, OutlineRef, Reference, Resolved, RoundFace, SeenCylinder, SetKind, Silhouette, Status, TextPlace, check_chain_length, check_set_targets,
+    ModelOutline, ModelPoint, OutlineRef, Reference, Resolved, RoundFace, SeenCylinder, SetKind, Silhouette, Status, TextPlace, check_chain_length,
+    check_set_targets,
 };
 use solidcraft_doc::drawing::length_format::LengthFormat;
 use solidcraft_doc::drawing::line_maths::LineCoords;
@@ -33,8 +34,8 @@ use crate::drawing_scene::{NO_PLACE, moved};
 use crate::drawing_view::Room;
 use crate::params::bad;
 use crate::schema::drawing_dimension::{
-    AddParams, AngleLineParam, ArrowResult, CandidateResult, CornerParam, DimensionLayoutResult, DimensionResult, DimensionSet, EdgeParam, EditParams,
-    EditResult, FaceParam, InspectParams, KindParam, LinearEndParam, MemberResult, OutlineParam, OverallAxis, PickParam, RepairParams,
+    AddParams, AngleLineParam, ArrowResult, CandidateResult, CornerParam, DimensionLayoutResult, DimensionResult, DimensionSet, EdgeParam,
+    EditParams, EditResult, FaceParam, InspectParams, KindParam, LinearEndParam, MemberResult, OutlineParam, OverallAxis, PickParam, RepairParams,
     SilhouetteParam, SlotParam, ToleranceParam,
 };
 use crate::schema::{TypedContract, output_schema_for};

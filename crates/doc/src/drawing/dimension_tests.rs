@@ -71,7 +71,12 @@ fn measured() -> (Drawing, [u64; 3]) {
             reading: Reading::Projected,
         },
         DimensionKind::Length { edge: edge("F1:front|F1:top"), direction: LinearDirection::Aligned, reading: Reading::True },
-        DimensionKind::Angle { a: edge("F1:front|F1:top").into(), b: edge("F2:chamfer|F1:front").into(), reading: Reading::Projected, other_side: true },
+        DimensionKind::Angle {
+            a: edge("F1:front|F1:top").into(),
+            b: edge("F2:chamfer|F1:front").into(),
+            reading: Reading::Projected,
+            other_side: true,
+        },
     ];
     let texts = [TextPlace::Centred, TextPlace::At([0.0, -20.0]), TextPlace::At([12.5, 30.0])];
     let mut added = [0; 3];
@@ -271,7 +276,8 @@ fn an_outline_is_saved_as_a_face_and_a_direction_and_a_damaged_one_is_refused() 
             assert!(why.contains("`toward`"), "{key} {toward}: {why}");
         }
     }
-    let why = refused(&d, |v| dim(v, &angle_id)["kind"]["angle"]["a"] = json!({"outline": {"face": face, "toward": [0.0, 0.0, 1.0], "side": "left"}}));
+    let why =
+        refused(&d, |v| dim(v, &angle_id)["kind"]["angle"]["a"] = json!({"outline": {"face": face, "toward": [0.0, 0.0, 1.0], "side": "left"}}));
     assert_ne!(why, "read", "an outline has no `side` in a file");
     let why = refused(&d, |v| dim(v, &angle_id)["kind"]["angle"]["a"] = json!({"outline": {"toward": [0.0, 0.0, 1.0]}}));
     assert_ne!(why, "read", "an outline names its face");

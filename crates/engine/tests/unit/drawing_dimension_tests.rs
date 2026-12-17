@@ -274,8 +274,12 @@ fn an_angle_between_two_edges() {
     run(&mut f.s, "solid.chamfer", json!({"edges": [[40, 0, 30]], "distance": 10, "body": "Box"}));
     let chamfer = f.edge([80.0, 0.0, 20.0], [80.0, 10.0, 30.0]);
     let top = f.edge([80.0, 10.0, 30.0], [80.0, 40.0, 30.0]);
-    let angle =
-        |a: &ModelEdge, b: &ModelEdge, other_side| DimensionKind::Angle { a: a.clone().into(), b: b.clone().into(), reading: Reading::Projected, other_side };
+    let angle = |a: &ModelEdge, b: &ModelEdge, other_side| DimensionKind::Angle {
+        a: a.clone().into(),
+        b: b.clone().into(),
+        reading: Reading::Projected,
+        other_side,
+    };
     let (right, front) = (f.right, f.front);
     let near = f.add(right, angle(&chamfer, &top, false), None);
     let far = f.add(right, angle(&chamfer, &top, true), None);

@@ -104,8 +104,8 @@ use solidcraft_kernel::{EdgeCircle, FaceSurface, PointClass, edge_circle, face_s
 
 use crate::appearance::{face_index_at, pick_tolerance};
 pub use crate::model_ref::{
-    AngleLine, BodyPoint, Candidate, EdgeEnd, IntersectionPoint, LineIntersection, ModelEdge, ModelFace, ModelLine, ModelOutline, ModelPoint, OutlineRef,
-    Reference, Status,
+    AngleLine, BodyPoint, Candidate, EdgeEnd, IntersectionPoint, LineIntersection, ModelEdge, ModelFace, ModelLine, ModelOutline, ModelPoint,
+    OutlineRef, Reference, Status,
 };
 use crate::name_lookup::{BodyEdges, EdgeMatch, face_has_name, faces_with_stem};
 use crate::naming::{face_name_exact, face_names};
@@ -876,9 +876,10 @@ impl Document {
             )));
         }
         let toward = match facing {
-            OutlineFacing::Toward(way) => way.normalized().filter(|w| [w.x, w.y, w.z].iter().all(|c| c.is_finite())).ok_or_else(|| {
-                DocError::Invalid("an outline's `toward` is a direction, three finite numbers that are not all zero".into())
-            })?,
+            OutlineFacing::Toward(way) => way
+                .normalized()
+                .filter(|w| [w.x, w.y, w.z].iter().all(|c| c.is_finite()))
+                .ok_or_else(|| DocError::Invalid("an outline's `toward` is a direction, three finite numbers that are not all zero".into()))?,
             OutlineFacing::Left | OutlineFacing::Right => {
                 let mut lookup = Lookup::new(self, model);
                 let sides = lookup.outline_sides(&face, basis).map_err(|status| DocError::Invalid(status_text(&status)))?;
@@ -1713,7 +1714,11 @@ const OUTLINE_TIE: f64 = 1e-6;
 enum OutlineSurface {
     Cylinder(OnCylinder),
     /// A cone, with its two sides' rays from the apex, in the body's own frame.
-    Cone { on: OnSurface, cone: Cone, rays: [Vec3; 2] },
+    Cone {
+        on: OnSurface,
+        cone: Cone,
+        rays: [Vec3; 2],
+    },
 }
 
 /// The two outline lines of a cylinder or a cone on a view.
@@ -2665,12 +2670,13 @@ impl<'a> Lookup<'a> {
                 Ok(OutlineSides { ways: [way, -way], frame: on.frame, exact: on.exact, surface: OutlineSurface::Cylinder(on) })
             }
             Err(Status::Unmeasurable(_)) => {
-                let (on, cone) = self.on_surface(face, "cone", |c| if let Curved::Cone(c) = c { Some(*c) } else { None }).map_err(|why| match why {
-                    Status::Unmeasurable(_) => {
-                        Status::Unmeasurable(format!("face `{}` isn't on a cylinder or a cone: only their outlines are lines", face.name))
-                    }
-                    other => other,
-                })?;
+                let (on, cone) =
+                    self.on_surface(face, "cone", |c| if let Curved::Cone(c) = c { Some(*c) } else { None }).map_err(|why| match why {
+                        Status::Unmeasurable(_) => {
+                            Status::Unmeasurable(format!("face `{}` isn't on a cylinder or a cone: only their outlines are lines", face.name))
+                        }
+                        other => other,
+                    })?;
                 let flattens = || Status::lost("its occurrence flattens it");
                 let to_body = mat_inverse(&on.frame).ok_or_else(flattens)?;
                 let seen = Plane::new(cone.apex, apply_vector(&to_body, basis.x), apply_vector(&to_body, basis.y)).ok_or_else(flattens)?;

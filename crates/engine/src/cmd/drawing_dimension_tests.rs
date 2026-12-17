@@ -2107,7 +2107,10 @@ fn an_outline_and_an_angled_edge_read_the_angle_between_them_in_either_order() {
             assert!((added["value"].as_f64().unwrap() - 30.0).abs() < 1e-6, "{side}, outline first {outline_first}: {added}");
             let saved = &added["record"]["kind"]["angle"][if outline_first { "a" } else { "b" }];
             assert!(saved["outline"]["face"]["body"] == "Rod" && saved["outline"]["toward"].is_array(), "{saved}");
-            assert!(added["record"]["kind"]["angle"][if outline_first { "b" } else { "a" }]["body"] == "Slant", "an edge is saved as it was: {added}");
+            assert!(
+                added["record"]["kind"]["angle"][if outline_first { "b" } else { "a" }]["body"] == "Slant",
+                "an edge is saved as it was: {added}"
+            );
         }
     }
 }
