@@ -27360,34 +27360,72 @@ fn issue_33638_chamfer_under_boss_does_not_silently_drop_boss() {
     let edge = edge_at(&b, [0.0, 0.0, 5.0]);
     let err = blend(&b, Blend::Chamfer, &[edge], &[5.0], &[], Corners::Filled)
         .expect_err("chamfer undercutting boss must be refused rather than dropping the boss");
+    let chamfer_fit = match err {
+        Error::TooLarge {
+            size,
+            why: Some(solidcore_ops::RoomReason::CutsThePart),
+            ..
+        } => size,
+        other => panic!("expected TooLarge(CutsThePart) refusal, got {other:?}"),
+    };
     assert!(
-        matches!(
-            err,
-            Error::NoRoom
-                | Error::TooLarge {
-                    why: Some(solidcore_ops::RoomReason::CutsThePart),
-                    ..
-                }
-        ),
-        "expected NoRoom / CutsThePart refusal, got {err:?}"
+        (0.985..1.0).contains(&chamfer_fit),
+        "expected chamfer fit just below 1.0, got {chamfer_fit}"
     );
+    // Applying the reported fitting distance builds a valid solid keeping the boss attached.
+    let b_fit = make_body();
+    let e_fit = edge_at(&b_fit, [0.0, 0.0, 5.0]);
+    blend(
+        &b_fit,
+        Blend::Chamfer,
+        &[e_fit],
+        &[chamfer_fit],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap_or_else(|e| panic!("reported chamfer fit {chamfer_fit} should build: {e}"));
+    assert!(b_fit.check(CheckLevel::All).unwrap().is_valid());
+    let want_fit = 4005.0 - 0.5 * chamfer_fit * chamfer_fit * 10.0;
+    assert!(rel(volume(&b_fit), want_fit) < 1e-6);
 
     // Round of radius 6.0 also cuts completely underneath the boss (at (1.5, 1.5),
     // distance to (6, 6) is sqrt(40.5) > 6.0) and must not silently drop it.
     let b_round = make_body();
     let edge_round = edge_at(&b_round, [0.0, 0.0, 5.0]);
+    let round_err = blend(
+        &b_round,
+        Blend::Round,
+        &[edge_round],
+        &[6.0],
+        &[],
+        Corners::Filled,
+    )
+    .expect_err("round undercutting boss must be refused rather than dropping the boss");
+    let round_fit = match round_err {
+        Error::TooLarge {
+            size,
+            why: Some(solidcore_ops::RoomReason::CutsThePart),
+            ..
+        } => size,
+        other => panic!("expected TooLarge(CutsThePart) round refusal, got {other:?}"),
+    };
+    let want_round_open = 1.0 + std::f64::consts::FRAC_1_SQRT_2;
     assert!(
-        blend(
-            &b_round,
-            Blend::Round,
-            &[edge_round],
-            &[6.0],
-            &[],
-            Corners::Filled
-        )
-        .is_err(),
-        "round undercutting boss must be refused rather than dropping the boss"
+        (want_round_open - 0.02..want_round_open).contains(&round_fit),
+        "expected round fit just below {want_round_open}, got {round_fit}"
     );
+    let b_rfit = make_body();
+    let e_rfit = edge_at(&b_rfit, [0.0, 0.0, 5.0]);
+    blend(
+        &b_rfit,
+        Blend::Round,
+        &[e_rfit],
+        &[round_fit],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap_or_else(|e| panic!("reported round fit {round_fit} should build: {e}"));
+    assert!(b_rfit.check(CheckLevel::All).unwrap().is_valid());
 
     // Flush boss standing on the top face along y = 0 (outer-loop attachment, no inner loop):
     // chamfering (0, 0, 5) by d = 5.0 cuts completely under it and must not silently drop it.

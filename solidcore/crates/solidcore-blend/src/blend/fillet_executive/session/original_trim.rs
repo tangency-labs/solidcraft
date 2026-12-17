@@ -43,6 +43,14 @@ pub struct OriginalSurfaceDeletion {
     pub deleted: Vec<FilletObject>,
 }
 
+struct BossFit {
+    edge: crate::topology::EdgeId,
+    fit_size: f64,
+    open_limit: f64,
+    display_open_limit: f64,
+    is_chamfer: bool,
+}
+
 struct DeleteAccess<'a, 'target>(&'a mut SessionObjects<'target>);
 impl OriginalSurfaceDeletionAccess<FilletObject> for DeleteAccess<'_, '_> {
     fn original_managed_faces(&self, body: FilletObject) -> Result<Vec<FilletObject>> {
@@ -325,14 +333,52 @@ impl FilletSession<'_> {
             .map(|face| FilletObject::Topology(FilletBody::Target, EntityRef::Face(face)))
             .collect();
         selected?;
-        if self.deleted_faces_detach_boss(k, &selected_kept, &selected_deleted)? {
+        if let Some(boss_faces) =
+            self.deleted_faces_detach_boss(k, &selected_kept, &selected_deleted)?
+        {
+            use crate::blend::fillet_executive::p3::FitKind;
+            // Clear any earlier unrelated fit size before recording this refusal's own bound.
+            self.executive.note_fit_radius(-1.0, None, FitKind::Radius);
             self.executive.error.code = FilletErrorType::NoRoom as i32;
-            self.executive.error.comment =
-                "Fillet Error: the blend cuts underneath a protruding feature on a trimmed face \
-                 and would detach it from the part"
-                    .into();
             self.executive.error.no_room = Some(crate::error::blend::NoRoomReason::CutsThePart);
             self.executive.error.no_room_without_site = true;
+            match self.boss_fit_for_single_solver(k, &boss_faces)? {
+                Ok(fit) => {
+                    self.executive.note_fit_radius(
+                        fit.fit_size,
+                        Some(FilletObject::Topology(
+                            FilletBody::Target,
+                            EntityRef::Edge(fit.edge),
+                        )),
+                        FitKind::Radius,
+                    );
+                    if fit.open_limit > fit.fit_size {
+                        self.executive.fit_open_limit = fit.open_limit;
+                    }
+                    self.executive.error.comment = if fit.is_chamfer {
+                        format!(
+                            "Fillet Error: the chamfer cuts underneath a protruding feature on a \
+                             trimmed face and would detach it from the part: a chamfer distance \
+                             below {:.6} keeps it attached",
+                            fit.display_open_limit
+                        )
+                    } else {
+                        format!(
+                            "Fillet Error: the round cuts underneath a protruding feature on a \
+                             trimmed face and would detach it from the part: a radius below {:.6} \
+                             keeps it attached",
+                            fit.display_open_limit
+                        )
+                    };
+                }
+                Err(why_no_size) => {
+                    self.executive.error.comment = format!(
+                        "Fillet Error: the blend cuts underneath a protruding feature on a trimmed \
+                         face and would detach it from the part (no single fitting size exists \
+                         because {why_no_size})"
+                    );
+                }
+            }
             return Err(SolidError::blend(
                 OP_TRIM_LEAK,
                 BlendFailure::NoRoom(crate::error::blend::NoRoomReason::CutsThePart),
@@ -375,12 +421,15 @@ impl FilletSession<'_> {
     /// Checks whether deleting `deleted` from `self.objects.target` would silently discard a
     /// protruding feature (such as a boss standing on a trimmed end cap, #33638) that the
     /// blend cuts underneath rather than intersecting.
+    ///
+    /// Returns `Ok(Some(boss_faces))` containing the detached feature's faces when such a
+    /// detachment is detected, or `Ok(None)` otherwise.
     fn deleted_faces_detach_boss(
         &mut self,
         k: &mut Kernel,
         kept: &[FaceId],
         deleted: &[FaceId],
-    ) -> Result<bool> {
+    ) -> Result<Option<Vec<FaceId>>> {
         use crate::blend::fillet_solver::p5::is_concave_edge;
         use crate::geom::extent3d::Extent3d;
         use crate::topology::edgeuse::p1 as eu1;
@@ -388,7 +437,7 @@ impl FilletSession<'_> {
         use std::collections::BTreeSet;
 
         if deleted.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
 
         let mut blended_edges: Vec<EdgeId> = Vec::new();
@@ -443,9 +492,11 @@ impl FilletSession<'_> {
         let reach_tol = 10.0 * body_tol.max(sheet_tol);
 
         // 1. Check untouched inner loops on deleted faces: a boss standing on a trimmed-away
-        //    corner (even on a slanted or curved face, or with a filleted base) attaches via
-        //    an inner loop wholly inside `deleted` whose rim is concave or whose attached faces
-        //    protrude strictly on the outward-normal side of the planar face.
+        //    corner attaches via an inner loop whose connected component inside `deleted \ {f}`
+        //    is completely sealed off from the surviving body (touches no boundary or blended
+        //    edge — distinguishing a genuinely detached boss from a rolled-over adjacent face
+        //    such as a narrow annulus rolling onto a concave torus) and either has a concave
+        //    rim or protrudes past a planar `f` along `f`'s outward normal.
         for &f in deleted {
             k.check_cancelled(OP_TRIM_LEAK)?;
             let loops = face::p2::loops(self.objects.target, f, false, None)?;
@@ -464,9 +515,51 @@ impl FilletSession<'_> {
                 {
                     continue;
                 }
+                // Flood-fill the component attached to `rim` inside `deleted \ {f}`.
+                let mut front = Vec::new();
+                let mut visited = BTreeSet::new();
+                visited.insert(f);
+                let mut comp_faces = Vec::new();
+                for &e in &rim {
+                    for nb in edge::faces(self.objects.target, e, None)? {
+                        if deleted_set.contains(&nb) && visited.insert(nb) {
+                            front.push(nb);
+                            comp_faces.push(nb);
+                        }
+                    }
+                }
+                if comp_faces.is_empty() {
+                    continue;
+                }
+                let mut touches_surviving_or_blend = false;
+                while let Some(cur) = front.pop() {
+                    k.check_cancelled(OP_TRIM_LEAK)?;
+                    for ce in face::p4::edges(self.objects.target, cur, None, false, None)? {
+                        if rim.contains(&ce) {
+                            continue;
+                        }
+                        if boundary_edges.contains(&ce) || blended_edges.contains(&ce) {
+                            touches_surviving_or_blend = true;
+                            break;
+                        }
+                        for nb in edge::faces(self.objects.target, ce, None)? {
+                            if deleted_set.contains(&nb) && visited.insert(nb) {
+                                front.push(nb);
+                                comp_faces.push(nb);
+                            }
+                        }
+                    }
+                    if touches_surviving_or_blend {
+                        break;
+                    }
+                }
+                if touches_surviving_or_blend {
+                    continue;
+                }
+
                 for &e in &rim {
                     if is_concave_edge(k, self.objects.target, e)? {
-                        return Ok(true);
+                        return Ok(Some(comp_faces));
                     }
                 }
                 // Also catch bosses with smooth/filleted bases on a planar face `f`:
@@ -475,37 +568,16 @@ impl FilletSession<'_> {
                 if let Some((origin, outward_n)) =
                     planar_face_outward_normal(k, self.objects.target, f)?
                 {
-                    let mut front = Vec::new();
-                    let mut visited = BTreeSet::new();
-                    visited.insert(f);
-                    for &e in &rim {
-                        for nb in edge::faces(self.objects.target, e, None)? {
-                            if deleted_set.contains(&nb) && visited.insert(nb) {
-                                front.push(nb);
-                            }
-                        }
-                    }
                     let mut protrusion_tol = body_tol;
                     if let Ok(fd) = self.objects.target.face(f) {
                         protrusion_tol = protrusion_tol.max(fd.tolerance);
                     }
-                    while let Some(cur) = front.pop() {
-                        k.check_cancelled(OP_TRIM_LEAK)?;
+                    for &cur in &comp_faces {
                         for v in face::p4::vertices(self.objects.target, cur, None, false, None)? {
                             let vert = self.objects.target.vertex(v)?;
                             let vtol = protrusion_tol.max(vert.tolerance);
                             if (vert.point - origin).dot(outward_n) > 2.0 * vtol {
-                                return Ok(true);
-                            }
-                        }
-                        for ce in face::p4::edges(self.objects.target, cur, None, false, None)? {
-                            if rim.contains(&ce) || boundary_edges.contains(&ce) {
-                                continue;
-                            }
-                            for nb in edge::faces(self.objects.target, ce, None)? {
-                                if deleted_set.contains(&nb) && visited.insert(nb) {
-                                    front.push(nb);
-                                }
+                                return Ok(Some(comp_faces));
                             }
                         }
                     }
@@ -538,6 +610,7 @@ impl FilletSession<'_> {
             }
         }
         if reach.is_defined() {
+            let mut protruding_faces = Vec::new();
             for &f in deleted {
                 if support_faces.contains(&f) {
                     continue;
@@ -549,6 +622,7 @@ impl FilletSession<'_> {
                 {
                     continue;
                 }
+                let mut exceeds = false;
                 for &e in &f_edges {
                     if let Some(c) = edge::curve(self.objects.target, e)? {
                         let ivl = edge::interval(self.objects.target, e)?;
@@ -557,14 +631,184 @@ impl FilletSession<'_> {
                             && (!reach.contains_point(ebox.min(), reach_tol)
                                 || !reach.contains_point(ebox.max(), reach_tol))
                         {
-                            return Ok(true);
+                            exceeds = true;
+                            break;
                         }
                     }
                 }
+                if exceeds {
+                    protruding_faces.push(f);
+                }
+            }
+            if !protruding_faces.is_empty() {
+                return Ok(Some(protruding_faces));
             }
         }
 
-        Ok(false)
+        Ok(None)
+    }
+
+    /// Computes the largest equal-chamfer or constant-radius round size that keeps the detected
+    /// detached boss attached for a single straight-edge planar-corner solver directly from the
+    /// boss vertices, without rebuilding the blend. Returns `Err(reason)` when no single size
+    /// applies (e.g. multiple blended edges, curved supports, variable radius, or asymmetric
+    /// chamfer).
+    fn boss_fit_for_single_solver(
+        &self,
+        k: &Kernel,
+        boss_faces: &[FaceId],
+    ) -> Result<std::result::Result<BossFit, &'static str>> {
+        use crate::curve::curve::CurveKind;
+        use crate::topology::edgeuse::p1 as eu1;
+        use crate::topology::{edge, face};
+
+        let [FilletObject::Solver(id)] = self.executive.solvers.as_slice() else {
+            return Ok(Err("multiple edges are blended together"));
+        };
+        let base = self.objects.solver(*id)?.base();
+        let Some(eu) = base.edgeuse(0)? else {
+            return Ok(Err("the blended edge could not be resolved"));
+        };
+        let Some(e) = eu1::edge(self.objects.target, eu)? else {
+            return Ok(Err("the blended edge could not be resolved"));
+        };
+        let Some(curve) = edge::curve(self.objects.target, e)? else {
+            return Ok(Err("the blended edge has no curve"));
+        };
+        let CurveKind::Line(_) = curve.kind() else {
+            return Ok(Err("the blended edge is curved"));
+        };
+        let (Some(v0), Some(v1)) = (
+            edge::start_vertex(self.objects.target, e)?,
+            edge::end_vertex(self.objects.target, e)?,
+        ) else {
+            return Ok(Err("the blended edge has no finite endpoints"));
+        };
+        let o_e = self.objects.target.vertex(v0)?.point;
+        let p_e = self.objects.target.vertex(v1)?.point;
+        let Ok(t_e) = (p_e - o_e).unitize() else {
+            return Ok(Err("the blended edge is degenerate"));
+        };
+        let adj_faces = edge::faces(self.objects.target, e, None)?;
+        let [f1, f2] = adj_faces.as_slice() else {
+            return Ok(Err("the blended edge does not separate two faces"));
+        };
+        let (Some((o1, n1)), Some((o2, n2))) = (
+            planar_face_outward_normal(k, self.objects.target, *f1)?,
+            planar_face_outward_normal(k, self.objects.target, *f2)?,
+        ) else {
+            return Ok(Err("the blended edge meets a curved support face"));
+        };
+        let sin_alpha = n1.cross(n2).length();
+        let sum_len = (n1 + n2).length();
+        if !sin_alpha.is_finite() || sin_alpha <= 1e-6 || !sum_len.is_finite() || sum_len <= 1e-6 {
+            return Ok(Err("the support planes are nearly parallel"));
+        }
+
+        // Collect all unique vertex positions of the detached boss.
+        let mut pts = Vec::new();
+        for &bf in boss_faces {
+            for v in face::p4::vertices(self.objects.target, bf, None, false, None)? {
+                pts.push(self.objects.target.vertex(v)?.point);
+            }
+        }
+        if pts.is_empty() {
+            return Ok(Err("the detached feature has no vertices"));
+        }
+
+        let fit_margin = 1000.0 * self.objects.target.tolerance();
+        let is_knife = self.objects.knife_chamfers.contains(&e);
+        if let Some(chamfer) = base.chamfer {
+            let Ok([r1, r2]) = chamfer.offsets() else {
+                return Ok(Err("the chamfer offsets are unavailable"));
+            };
+            if !chamfer.holds([r1, r1]) || (r1 - r2).abs() > 1e-9 * r1.abs().max(r2.abs()).max(1.0)
+            {
+                return Ok(Err("the chamfer has asymmetric setbacks"));
+            }
+            let [d1, _] = chamfer.setbacks();
+            if !(d1.is_finite() && d1 > 0.0 && r1.is_finite() && r1 > 0.0) {
+                return Ok(Err("the chamfer setbacks are not positive"));
+            }
+            let mut d_open = f64::INFINITY;
+            for pt in pts {
+                let u1 = (-(pt - o1).dot(n1)).max(0.0);
+                let u2 = (-(pt - o2).dot(n2)).max(0.0);
+                let d_pt = (u1 + u2) / sin_alpha;
+                if d_pt.is_finite() && d_pt < d_open {
+                    d_open = d_pt;
+                }
+            }
+            if !(d_open.is_finite() && d_open >= 0.0) {
+                return Ok(Err("no finite chamfer distance clears the feature"));
+            }
+            let r_open = (d_open / d1) * r1;
+            let r_fit = (r_open - fit_margin).max(0.0);
+            return Ok(Ok(BossFit {
+                edge: e,
+                fit_size: r_fit,
+                open_limit: r_open,
+                display_open_limit: d_open,
+                is_chamfer: true,
+            }));
+        }
+        if is_knife {
+            let mut d_open = f64::INFINITY;
+            for pt in pts {
+                let u1 = (-(pt - o1).dot(n1)).max(0.0);
+                let u2 = (-(pt - o2).dot(n2)).max(0.0);
+                let d_pt = (u1 + u2) / sin_alpha;
+                if d_pt.is_finite() && d_pt < d_open {
+                    d_open = d_pt;
+                }
+            }
+            if !(d_open.is_finite() && d_open >= 0.0) {
+                return Ok(Err("no finite chamfer distance clears the feature"));
+            }
+            let fit_size = (d_open - fit_margin).max(0.0);
+            return Ok(Ok(BossFit {
+                edge: e,
+                fit_size,
+                open_limit: d_open,
+                display_open_limit: d_open,
+                is_chamfer: true,
+            }));
+        }
+
+        // Constant-radius round between two planar supports: rolling-ball centre sits at
+        // `o_e + r * c_dir` with `c_dir = (-n1 - n2) / (2 * sin^2(alpha / 2))`.
+        let sin_half = 0.5 * sum_len;
+        let Ok(bisector) = (-n1 - n2).unitize() else {
+            return Ok(Err("the support plane bisector is degenerate"));
+        };
+        let c_dir = bisector * (1.0 / sin_half);
+        let quad_a = c_dir.dot(c_dir) - 1.0;
+        if !(quad_a.is_finite() && quad_a > 1e-12) {
+            return Ok(Err("the support planes are nearly parallel"));
+        }
+        let mut r_open = f64::INFINITY;
+        for pt in pts {
+            let rel = pt - o_e;
+            let perp = rel - t_e * rel.dot(t_e);
+            let b_term = perp.dot(c_dir);
+            let c_term = perp.dot(perp);
+            let disc = (b_term * b_term - quad_a * c_term).max(0.0);
+            let r_pt = (b_term + disc.sqrt()) / quad_a;
+            if r_pt.is_finite() && r_pt >= 0.0 && r_pt < r_open {
+                r_open = r_pt;
+            }
+        }
+        if !(r_open.is_finite() && r_open >= 0.0) {
+            return Ok(Err("no finite round radius clears the feature"));
+        }
+        let fit_size = (r_open - fit_margin).max(0.0);
+        Ok(Ok(BossFit {
+            edge: e,
+            fit_size,
+            open_limit: r_open,
+            display_open_limit: r_open,
+            is_chamfer: false,
+        }))
     }
 
     /// `DoSurfaceFilleting`'s trimming (`SmFilletExecutive.cpp` 3875-3960): under the
@@ -828,9 +1072,13 @@ mod tests {
         let e = target_edge.unwrap();
         let err =
             crate::blend::fillet_executive::api::fillet_edges(&mut k, &mut b, &[e], 5.0, 0, 0, 0.5)
-                .expect_err("chamfer undercutting boss must be refused");
-        assert_eq!(err.kind(), crate::error::ErrorKind::CutsThePart);
-        assert_eq!(p1::num_faces(&b), 11, "refused chamfer keeps original body");
+                .expect_err("round undercutting boss must be refused");
+        assert_eq!(err.kind(), crate::error::ErrorKind::FilletTooLarge);
+        assert!(
+            err.to_string().contains("1.697"),
+            "expected round fitting radius (~1 + sqrt(2)/2 - margin) in error, got: {err}"
+        );
+        assert_eq!(p1::num_faces(&b), 11, "refused round keeps original body");
     }
 
     #[test]
