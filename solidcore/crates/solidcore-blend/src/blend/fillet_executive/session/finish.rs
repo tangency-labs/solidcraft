@@ -1104,6 +1104,20 @@ impl FilletSession<'_> {
             }
             (status, _) => status,
         };
+        // (#33639) On a closed solid, a newly built blend or chamfer face must not graze
+        // another vertex or edge of the body in its trimmed interior, which would leave a
+        // non-manifold self-touching solid whose individual edges still look manifold.
+        let status = match (status, &split) {
+            (Ok(()), Ok(())) if self.objects.open_input.boundary.is_empty() => {
+                match self.new_blend_faces() {
+                    Ok(blend_faces) => {
+                        check_blend_faces_no_interior_contact(k, self.objects.target, &blend_faces)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            (status, _) => status,
+        };
         // (not upstream, #29989) a rail refusal the creation held back while the blend was
         // built fitted at the part's tolerance: returned as it was made, with the lists as
         // they were, unless the result built and passes the level-2 check as the caller
@@ -1200,6 +1214,24 @@ impl FilletSession<'_> {
             self.objects.attributes.add_attribute(key, handle)?;
         }
         Ok(())
+    }
+
+    /// (#33639) faces on `self.objects.target` that do not carry [`ids::FILLET_TARGET_FACE`],
+    /// i.e. the faces newly created by this blend/chamfer session.
+    fn new_blend_faces(&self) -> Result<Vec<crate::topology::FaceId>> {
+        let mut out = Vec::new();
+        for face in p1::faces(self.objects.target, None)? {
+            let key = self.target_identity(EntityRef::Face(face)).key;
+            if self
+                .objects
+                .attributes
+                .find_attribute(key, ids::FILLET_TARGET_FACE)
+                .is_none()
+            {
+                out.push(face);
+            }
+        }
+        Ok(out)
     }
 
     /// Removes every target face mark ([`Self::mark_target_faces`]) when filleting ends,
@@ -1547,6 +1579,267 @@ impl FilletSession<'_> {
     }
 }
 
+/// Splits a curve interval `[lo, hi]` lying on a face's surface at every exact intersection
+/// with `boundary_edges`, and returns the midpoint of each resulting open sub-interval.
+/// Because a connected piece of `curve` in the surface that never meets the face boundary
+/// lies either wholly in the trimmed interior or wholly outside, testing these midpoints is
+/// exact without fixed-fraction sampling.
+fn range_subinterval_midpoints(
+    k: &Kernel,
+    curve: &crate::curve::curve::Curve,
+    t0: f64,
+    t1: f64,
+    boundary_edges: &[(
+        crate::curve::curve::Curve,
+        crate::geom::extent1d::Extent1d,
+        f64,
+    )],
+    etol: f64,
+) -> Result<Vec<f64>> {
+    use crate::curve::curve::p8::CurveIntersectOptions;
+    use crate::geom::extent1d::Extent1d;
+    use crate::geom::solution_array::SolutionType;
+
+    let (lo, hi) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
+    let span = hi - lo;
+    let eps = 1e-12 * span.max(1.0);
+    if span <= eps {
+        return Ok(vec![0.5 * (lo + hi)]);
+    }
+    let sub_ivl = Extent1d::from_min_max(lo, hi);
+    let mut splits = vec![lo, hi];
+    let opts = CurveIntersectOptions::<FilletObject>::default();
+    for (fe_curve, fe_ivl, fe_tol) in boundary_edges {
+        k.check_cancelled(OP)?;
+        let cc_tol = etol.max(*fe_tol);
+        let Some(cc_sols) = crate::error::ignored(
+            curve.global_curve_intersect(k, &sub_ivl, fe_curve, fe_ivl, cc_tol, &opts),
+        )?
+        else {
+            continue;
+        };
+        for s in cc_sols.as_slice() {
+            let p0 = s.start.param(0)?;
+            if p0 > lo + eps && p0 < hi - eps {
+                splits.push(p0);
+            }
+            if s.solution_type == SolutionType::RangeOfValues {
+                let p1 = s.end.param(0)?;
+                if p1 > lo + eps && p1 < hi - eps {
+                    splits.push(p1);
+                }
+            }
+        }
+    }
+    splits.sort_by(f64::total_cmp);
+    let mut mids = Vec::new();
+    let mut prev = lo;
+    for &next in splits.iter().skip(1) {
+        if next - prev > eps {
+            mids.push(0.5 * (prev + next));
+            prev = next;
+        }
+    }
+    if mids.is_empty() {
+        mids.push(0.5 * (lo + hi));
+    }
+    Ok(mids)
+}
+
+/// Refuses a blend/chamfer on a closed solid when any newly built face grazes or crosses a
+/// non-incident vertex or edge of the body in its trimmed interior, leaving a non-manifold
+/// self-touching solid (#33639).
+fn check_blend_faces_no_interior_contact(
+    k: &Kernel,
+    b: &mut Brep,
+    blend_faces: &[crate::topology::FaceId],
+) -> Result<()> {
+    use crate::geom::solution_array::SolutionType;
+    use crate::intersect::point_class::{PointClassType, PointClassification};
+    use crate::nurbs::b_spline_curve::p2::BoundingBoxRequest;
+    use crate::query::face::p1::{
+        calculate_bounding_box as face_bbox, point_3d_classify_at, Point3dClassifyOptions,
+    };
+    use crate::topology::face::{p2 as fp2, p4 as fp4};
+
+    if blend_faces.is_empty() {
+        return Ok(());
+    }
+    let body_tol = b.tolerance();
+    let all_vertices = b.vertex_list().to_vec();
+    let all_edges = b.edge_list().to_vec();
+    let bb_req = BoundingBoxRequest {
+        normal: true,
+        ..BoundingBoxRequest::default()
+    };
+
+    for &face in blend_faces {
+        k.check_cancelled(OP)?;
+        let Ok(f_data) = b.face(face) else {
+            continue;
+        };
+        let Some(surf) = f_data.surface.clone() else {
+            continue;
+        };
+        let f_tol = f_data.tolerance.max(body_tol);
+        let f_dom = fp2::uv_domain(b, face)?;
+        let Some(f_box) = crate::error::ignored(face_bbox(k, &*b, face, false))? else {
+            continue;
+        };
+        let f_edges = fp4::edges(b, face, None, false, None)?;
+        let f_verts = fp4::vertices(b, face, None, false, None)?;
+        let mut face_boundary_tol = f_tol;
+        let mut boundary_edges = Vec::new();
+        for &e in &f_edges {
+            if let Ok(ed) = b.edge(e) {
+                let et = ed.tolerance.max(f_tol);
+                face_boundary_tol = face_boundary_tol.max(et);
+                if let Some(c) = ed.curve.clone() {
+                    boundary_edges.push((c, ed.interval, et));
+                }
+            }
+        }
+        let mut f_vert_pts = Vec::new();
+        for &v in &f_verts {
+            if let Ok(vert) = b.vertex(v) {
+                face_boundary_tol = face_boundary_tol.max(vert.tolerance);
+                f_vert_pts.push((vert.point, vert.tolerance));
+            }
+        }
+
+        // 1. Check non-incident vertices against the trimmed interior of `face`.
+        for &v in &all_vertices {
+            if f_verts.contains(&v) {
+                continue;
+            }
+            k.check_cancelled(OP)?;
+            let Ok((vpt, vtol)) = b
+                .vertex(v)
+                .map(|vert| (vert.point, vert.tolerance.max(f_tol)))
+            else {
+                continue;
+            };
+            if !f_box.contains_point(vpt, 2.0 * vtol) {
+                continue;
+            }
+            let classify_tol = face_boundary_tol.max(vtol);
+            let mut pc = PointClassification::new(classify_tol);
+            if let Some(Some(uv)) = crate::error::ignored(point_3d_classify_at(
+                k,
+                b,
+                face,
+                vpt,
+                classify_tol,
+                true,
+                &mut pc,
+                Point3dClassifyOptions::default(),
+            ))? {
+                if pc.point_class() == PointClassType::Face
+                    && crate::error::ignored(surf.evaluate_point(k, uv))?
+                        .is_some_and(|sp| sp.distance(vpt) <= vtol)
+                {
+                    return Err(SolidError::blend(
+                        OP,
+                        BlendFailure::Defect {
+                            why: "the blend face touches another vertex in its interior, \
+                                  leaving a non-manifold solid",
+                        },
+                    ));
+                }
+            }
+        }
+
+        // 2. Check non-incident edges intersecting or grazing the trimmed interior of `face`.
+        for &e in &all_edges {
+            if f_edges.contains(&e) {
+                continue;
+            }
+            k.check_cancelled(OP)?;
+            let Ok(ed) = b.edge(e) else {
+                continue;
+            };
+            let Some(curve) = ed.curve.clone() else {
+                continue;
+            };
+            let ivl = ed.interval;
+            let etol = ed.tolerance.max(f_tol);
+            let Some(Some(e_box)) =
+                crate::error::ignored(curve.calculate_bounding_box(k, &ivl, bb_req, false))?
+                    .map(|bb| bb.normal)
+            else {
+                continue;
+            };
+            if e_box.are_disjoint(&f_box, 2.0 * etol) {
+                continue;
+            }
+            let Some(solutions) = crate::error::ignored(surf.global_curve_intersect_in(
+                k,
+                [None::<FilletObject>, None],
+                None,
+                &f_dom,
+                &curve,
+                &ivl,
+                etol,
+            ))?
+            else {
+                continue;
+            };
+            let classify_tol = face_boundary_tol.max(etol);
+            for sol in solutions.as_slice() {
+                let params: Vec<f64> = if sol.solution_type == SolutionType::RangeOfValues {
+                    range_subinterval_midpoints(
+                        k,
+                        &curve,
+                        sol.start.param(0)?,
+                        sol.end.param(0)?,
+                        &boundary_edges,
+                        etol,
+                    )?
+                } else {
+                    vec![sol.start.param(0)?]
+                };
+                for t in params {
+                    let Some(pt) = crate::error::ignored(curve.evaluate_point(k, t))? else {
+                        continue;
+                    };
+                    if sol.solution_type != SolutionType::RangeOfValues
+                        && f_vert_pts
+                            .iter()
+                            .any(|&(vp, vt)| pt.distance(vp) <= 2.0 * (vt.max(etol) + etol))
+                    {
+                        continue;
+                    }
+                    let mut pc = PointClassification::new(classify_tol);
+                    if let Some(Some(uv)) = crate::error::ignored(point_3d_classify_at(
+                        k,
+                        b,
+                        face,
+                        pt,
+                        classify_tol,
+                        true,
+                        &mut pc,
+                        Point3dClassifyOptions::default(),
+                    ))? {
+                        if pc.point_class() == PointClassType::Face
+                            && crate::error::ignored(surf.evaluate_point(k, uv))?
+                                .is_some_and(|sp| sp.distance(pt) <= etol)
+                        {
+                            return Err(SolidError::blend(
+                                OP,
+                                BlendFailure::Defect {
+                                    why: "the blend face touches another edge in its interior, \
+                                          leaving a non-manifold solid",
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod stitch_identity_tests {
     use super::*;
@@ -1594,6 +1887,43 @@ mod stitch_identity_tests {
                 .issued_brep_serial(session.objects.target.notify_identity_slot()),
             Some(session.objects.target_serial)
         );
+    }
+
+    #[test]
+    fn range_subinterval_midpoints_isolates_narrow_end_overlap() {
+        use crate::curve::curve::{Curve, CurveKind};
+        use crate::curve::line::Line;
+        use crate::geom::extent1d::Extent1d;
+        use crate::math::Vec3;
+
+        let k = Kernel::default();
+        // A line along x in [0, 100] that crosses a face boundary edge at x = 2.0.
+        // Fixed fractions (0.25, 0.5, 0.75) would all land in (2, 100) and miss [0, 2];
+        // exact boundary splitting isolates the [0, 2] sub-interval midpoint at x = 1.0.
+        let probe = Curve::new(CurveKind::Line(Line::infinite(
+            Point3::ZERO,
+            Vec3::X,
+            3,
+            false,
+        )));
+        let boundary = Curve::new(CurveKind::Line(Line::infinite(
+            Point3::new(2.0, -5.0, 0.0),
+            Vec3::Y,
+            3,
+            false,
+        )));
+        let mids = range_subinterval_midpoints(
+            &k,
+            &probe,
+            0.0,
+            100.0,
+            &[(boundary, Extent1d::from_min_max(0.0, 10.0), 1e-6)],
+            1e-6,
+        )
+        .unwrap();
+        assert_eq!(mids.len(), 2);
+        assert!((mids[0] - 1.0).abs() < 1e-9, "got {mids:?}");
+        assert!((mids[1] - 51.0).abs() < 1e-9, "got {mids:?}");
     }
 }
 
