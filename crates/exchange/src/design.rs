@@ -174,6 +174,7 @@ impl Design {
                             plane: solidcraft_doc::PlaneRef::Custom { plane: cut_plane },
                             square_sheet_edges: false,
                             keep_name_at: None,
+                            plane_trim: None,
                             tool: None,
                             tool_plane: false,
                             tool_sheet: solidcraft_doc::SplitSheet::default(),

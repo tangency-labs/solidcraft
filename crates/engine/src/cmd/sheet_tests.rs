@@ -5041,6 +5041,30 @@ fn crossing_only_disconnecting_cut_preserves_all_material_states() {
     assert!((volume(&mut s) - 13500.0).abs() < 1e-6);
 }
 
+/// Keep One Piece and an ordinary sheet split use different rules. Redefining
+/// the trim must not turn the replacement split into a legacy bevelled cut.
+#[test]
+fn split_body_sheet_redefined_from_plane_trim_keeps_the_named_blank() {
+    let mut s = Session::default();
+    base(&mut s, 100., 40.);
+    let trim = json!({
+        "body":"Body1", "trim_planes":[{"origin":[60,0,0],"normal":[1,0,0]}], "trim_piece":{"sides":[true]}
+    });
+    let id = run(&mut s, "solid.split_body", trim)["feature"].as_u64().unwrap();
+    assert_eq!(s.model.state().bodies.len(), 1);
+    let bounds = s.model.state().body("Body1").unwrap().body.exact_bounds().unwrap();
+    assert!((bounds.min.x - 60.0).abs() < 1e-6 && (bounds.max.x - 100.0).abs() < 1e-6);
+    let params = json!({"body":"Body1","plane":{"origin":[50,0,0],"normal":[1,0,1]},"keep_name_at":[5,10,1]});
+    run(&mut s, "timeline.redefine", json!({"feature":id,"command":"solid.split_body","params":params}));
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(reopened.model.state().bodies.len(), 2);
+    for (name, width) in [("Body1", 47.5), ("Body1 (1)", 50.0)] {
+        let flat = run(&mut reopened, "sheet.flat_pattern", json!({"body":name}));
+        assert!((flat_area(&flat) - width * 40.0).abs() < 1e-6, "{name}");
+        run(&mut reopened, "sheet.export_dxf", json!({"body":name}));
+    }
+}
+
 /// The plane x + z = 50 meets the two skins at x = 50 and x = 47.5.
 /// The two square cuts must leave that clearance through the whole gauge.
 #[test]
