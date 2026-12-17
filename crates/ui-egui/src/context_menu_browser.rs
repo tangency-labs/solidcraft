@@ -228,7 +228,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 replace_sketch_from_file(app, id, at);
             }
         }
-        "ui.editDimensions" => app.viewport.edit_dimensions = id_of(p, "sketch"),
+        "ui.editDimensions" => {
+            app.viewport.edit_dimensions = id_of(p, "sketch");
+            app.viewport.edit_feature = id_of(p, "feature");
+            crate::feature_dims::cancel();
+        }
         "ui.activate" => {
             if id_of(p, "component").is_some() {
                 let _ = app.run("component.activate", p.clone());
@@ -304,8 +308,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             }
         }
         "ui.editFeature" => {
+            // `at`: the point of a fillet's or chamfer's face right-clicked in the view, which the
+            // arrow and value box open beside (#32697).
+            let at = p.get("at").and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok()).map(|[x, y, z]| cad_values::Vec3::new(x, y, z));
             if let Some(f) = id_of(p, "feature") {
-                app.edit_feature(f);
+                app.edit_feature_at(f, at);
             }
         }
         "ui.appearance" => {

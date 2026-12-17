@@ -3188,6 +3188,41 @@ mod tests {
         assert_eq!(inspected["settings"]["occurrences"]["value"], serde_json::json!([[sub, leaf]]));
     }
 
+    /// The Base View panel listed five scales and took no other (#32932): it lists the usual
+    /// reductions and enlargements, and one typed in is placed as typed.
+    #[test]
+    fn base_view_places_at_a_listed_reduction_or_a_typed_scale() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", serde_json::json!({"length":4000,"width":2000,"height":300})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.app.run("drawing.create", serde_json::json!({})).unwrap();
+        h.frames(4);
+        let mut tool = placement::Placement::new(&h.app).unwrap();
+        let place = |h: &mut Harness, tool: &placement::Placement| {
+            let mut request = tool.request(h.app.session.drawing("drawing.inspect").unwrap())?;
+            request["sheet"] = serde_json::json!("Sheet 1");
+            let placed = h.app.run("drawing.view.base", request).unwrap();
+            let inspected = h.app.run("drawing.view.inspect", serde_json::json!({"view": placed["view"]})).unwrap();
+            Some(inspected["settings"]["scale"]["value"].clone())
+        };
+        assert_eq!(place(&mut h, &tool), Some(serde_json::json!("1:1")), "full size until another is chosen");
+        for listed in ["1:200", "1:50", "1:4", "5:1", "50:1"] {
+            assert!(tool.choose_scale(listed), "{listed} is listed");
+            assert_eq!(place(&mut h, &tool), Some(serde_json::json!(listed)));
+        }
+        assert!(!tool.choose_scale("3:1"), "3:1 is typed, not listed");
+        for (typed, placed) in [("100:1", "100:1"), ("1:75", "1:75"), (" 1 : 30 ", "1:30"), ("0.04", "1:25"), ("1/8", "1:8"), ("3", "3:1")] {
+            tool.type_scale(typed);
+            assert_eq!(place(&mut h, &tool), Some(serde_json::json!(placed)), "typed {typed:?}");
+        }
+        // Nothing is previewed or placed while what is typed is no scale.
+        for typed in ["", "1:", "big", "0", "1:0", "-2"] {
+            tool.type_scale(typed);
+            assert_eq!(place(&mut h, &tool), None, "typed {typed:?}");
+        }
+    }
+
     #[test]
     fn base_view_places_projected_views_until_escape() {
         use solidcraft_engine::doc::drawing::view::{ViewKind, ViewPlace};
