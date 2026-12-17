@@ -715,7 +715,9 @@ fn prim_block<'t>(text: &'t str, kind: &str, name: &str) -> &'t str {
 /// so PhysX's `gearing` is −ratio. Its signs are the MJCF export's (`polycoef`'s linear term is
 /// the ratio). A chain is composed down to its first driver: T2 follows K1 through T1, turning
 /// against it. Each follower without limits gets its leader's range through the coupling, widened
-/// by `follower_margin`. Same-sense gears are kept, with no warning.
+/// by `follower_margin`. Same-sense gears are kept, with no warning. Each mimic is also Newton's
+/// (`NewtonMimicAPI`: coef1 is the ratio, the leader its relationship), with MuJoCo's stiff
+/// equality parameters.
 #[test]
 fn physics_writes_motion_links_as_mimics_with_follower_limits() {
     let dir = temp_dir("mimic");
@@ -736,6 +738,14 @@ fn physics_writes_motion_links_as_mimics_with_follower_limits() {
         let reference = joint.lines().find(|l| l.contains("rel physxMimicJoint:rotZ:referenceJoint")).unwrap_or_else(|| panic!("{joint}"));
         assert!(reference.contains(&format!("/{leader}>")), "{reference}");
         assert!(joint.contains("uniform token physxMimicJoint:rotZ:referenceJointAxis = \"rotZ\""), "{joint}");
+        assert!(joint.contains("\"NewtonMimicAPI\"") && joint.contains("\"MjcEqualityJointAPI\""), "{follower}: {joint}");
+        let coef1 = value_after(joint, 0, "float newton:mimicCoef1 = ");
+        assert!((coef1[0] - ratio).abs() < 1e-6, "{follower}: {joint}");
+        assert!(value_after(joint, 0, "float newton:mimicCoef0 = ")[0].abs() < 1e-9, "{follower}: {joint}");
+        let newton_leader = joint.lines().find(|l| l.contains("rel newton:mimicJoint")).unwrap_or_else(|| panic!("{joint}"));
+        assert!(newton_leader.contains(&format!("/{leader}>")), "{newton_leader}");
+        assert!(joint.contains("uniform double[] mjc:solref = [0.005, 1]"), "{follower}: {joint}");
+        assert!(joint.contains("uniform double[] mjc:solimp = [0.9999, 0.9999, 0.001, 0.5, 2]"), "{follower}: {joint}");
         // The leader's −30..60 through the ratio, 2° wider each way.
         let (lo, hi) = if ratio > 0.0 { (-32.0, 62.0) } else { (-62.0, 32.0) };
         let (lower, upper) = (value_after(joint, 0, "float physics:lowerLimit = "), value_after(joint, 0, "float physics:upperLimit = "));
@@ -942,7 +952,9 @@ fn body_of(s: &Session, name: &str) -> String {
 /// (stiffness, damping and target, its force limited by the effort) is a `UsdPhysics` angular
 /// drive, per degree as USD's angular drives are; its armature and speed limit are
 /// `PhysxJointAPI`'s (the speed in degrees per second) and its friction torque
-/// `PhysxJointAxisAPI`'s static and dynamic friction effort; `self_collision: false` turns the
+/// `PhysxJointAxisAPI`'s static and dynamic friction effort; Newton's `NewtonJointAPI` carries the
+/// armature, passive damping, friction and speed limit too (per degree, as Newton's angular
+/// attributes are), since Newton reads its own; `self_collision: false` turns the
 /// articulation's self-collision off; and each body collides as `body.collision` says: `auto`
 /// as its mesh's convex hull, `box` and `sphere` as its bounding shapes, `none` not at all. MJCF
 /// writes the armature too.
@@ -952,7 +964,7 @@ fn physics_writes_drives_joint_dynamics_self_collision_and_colliders() {
     let mut s = Session::default();
     coupled_leg(&mut s);
     let dynamics = json!({
-        "joint": "J_K1", "effort": 0.5, "velocity": 6.0, "friction": 0.01, "armature": 2e-5,
+        "joint": "J_K1", "effort": 0.5, "velocity": 6.0, "friction": 0.01, "armature": 2e-5, "damping": 0.02,
         "drive_stiffness": 3.0, "drive_damping": 0.05, "drive_target": 0.1,
     });
     let reply = run(&mut s, "joint.dynamics", dynamics);
@@ -974,6 +986,7 @@ fn physics_writes_drives_joint_dynamics_self_collision_and_colliders() {
     let text = std::fs::read_to_string(&path).unwrap();
     let joint = prim_block(&text, "PhysicsRevoluteJoint", "J_K1");
     assert!(joint.contains("PhysicsDriveAPI:angular") && joint.contains("PhysxJointAPI") && joint.contains("PhysxJointAxisAPI:angular"), "{joint}");
+    assert!(joint.contains("\"NewtonJointAPI\""), "{joint}");
     // The saved friction is a torque, never PhysX's friction coefficient.
     assert!(!joint.contains("jointFriction"), "{joint}");
     let per_degree = std::f64::consts::PI / 180.0;
@@ -986,6 +999,10 @@ fn physics_writes_drives_joint_dynamics_self_collision_and_colliders() {
         ("float physxJointAxis:angular:staticFrictionEffort = ", 0.01),
         ("float physxJointAxis:angular:dynamicFrictionEffort = ", 0.01),
         ("float physxJoint:maxJointVelocity = ", 6.0 / per_degree),
+        ("float newton:armature = ", 2e-5),
+        ("float newton:damping = ", 0.02 * per_degree),
+        ("float newton:friction = ", 0.01),
+        ("float newton:velocityLimit = ", 6.0 / per_degree),
     ] {
         let got = value_after(joint, 0, line);
         assert!((got[0] - want).abs() <= 1e-5 * want.abs(), "{line}{got:?}, not {want}:\n{joint}");

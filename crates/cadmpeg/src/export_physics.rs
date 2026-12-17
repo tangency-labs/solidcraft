@@ -14,7 +14,10 @@
 //!
 //! Motion links: with [`crate::CouplingForm::Mimic`], each linear link (gears, a rack and pinion,
 //! a screw) is a mimic constraint on its follower joint (`PhysxMimicJointAPI`, which Newton and
-//! PhysX read), so the coupling stays inside the articulation ([`mimics`]). A chain of links is composed down to its
+//! PhysX read), so the coupling stays inside the articulation ([`mimics`]). Between two joints of
+//! one kind the mimic is also written as Newton's own (`NewtonMimicAPI`) with MuJoCo's equality
+//! parameters (`MjcEqualityJointAPI`), stiff enough that a coupling under load holds in Newton's
+//! MuJoCo solver ([`COUPLING_SOLREF`], [`COUPLING_SOLIMP`]). A chain of links is composed down to its
 //! farthest written driver, as URDF's `<mimic>` is: a mimic of a mimic is not solved. A follower
 //! without limits gets its leader's range through the coupling, widened by
 //! [`crate::Simulation::follower_margin`], since PhysX applies a mimic only to a limited joint; a
@@ -70,7 +73,8 @@ pub(crate) struct Physics {
     pub rigid_bodies: Vec<RigidBody>,
     pub articulations: Vec<Articulation>,
     pub scenes: Vec<PhysicsScene>,
-    /// Solver settings: the mimic constraints.
+    /// Solver settings: the mimic constraints, each as PhysX's and, between joints of one kind, as
+    /// Newton's with MuJoCo's equality parameters.
     pub settings: Vec<SolverSettings>,
     pub warnings: Vec<String>,
 }
@@ -168,26 +172,35 @@ fn drive(d: &JointDynamics, turns: bool) -> Option<JointDrive> {
     })
 }
 
-/// The PhysX settings of a revolute (`turns`) or slider joint's saved dynamics `d` on its written
+/// The solver settings of a revolute (`turns`) or slider joint's saved dynamics `d` on its written
 /// joint `joint`, in canonical units from SI: `PhysxJointAPI`'s armature and speed limit, and the
 /// saved friction (a torque or a force) as `PhysxJointAxisAPI`'s static and dynamic friction
-/// effort, which carry an effort, unlike `PhysxJointAPI`'s friction coefficient. Empty when it
-/// saves none of them.
+/// effort, which carry an effort, unlike `PhysxJointAPI`'s friction coefficient; and the same
+/// with the passive damping as Newton's `NewtonJointAPI`, which Newton reads in place of PhysX's
+/// attributes. Empty when it saves none of them.
 fn joint_settings(key: usize, joint: &FeatureId, d: &JointDynamics, turns: bool) -> Result<Vec<SolverSettings>, String> {
     let real = |value: f64, dimension: Quantity| FiniteReal::new(value).map(|value| SolverValue::Real { value, dimension });
-    let (armature, speed, friction) = if turns {
+    let (armature, speed, friction, damping) = if turns {
         (
             d.armature.and_then(|a| real(a * 1e6, Quantity::of(2, 1, 0, 0))),
             d.velocity.and_then(|v| real(v, Quantity::of(0, 0, 1, -1))),
             d.friction.and_then(|f| real(f * 1e6, Quantity::of(2, 1, 0, -2))),
+            d.damping.and_then(|c| real(c * 1e6, Quantity::of(2, 1, -1, -1))),
         )
     } else {
         (
             d.armature.and_then(|a| real(a, Quantity::of(0, 1, 0, 0))),
             d.velocity.and_then(|v| real(v * 1e3, Quantity::of(1, 0, 0, -1))),
             d.friction.and_then(|f| real(f * 1e3, Quantity::of(1, 1, 0, -2))),
+            d.damping.and_then(|c| real(c, Quantity::of(0, 1, 0, -1))),
         )
     };
+    let newton = vec![
+        ("newton:armature".to_owned(), armature.clone()),
+        ("newton:damping".to_owned(), damping),
+        ("newton:friction".to_owned(), friction.clone()),
+        ("newton:velocityLimit".to_owned(), speed.clone()),
+    ];
     let values = |pairs: Vec<(String, Option<SolverValue>)>| -> BTreeMap<String, SolverValue> {
         pairs.into_iter().filter_map(|(k, v)| Some((k, v?))).collect()
     };
@@ -213,8 +226,18 @@ fn joint_settings(key: usize, joint: &FeatureId, d: &JointDynamics, turns: bool)
             id: id::<SolverSettingsId>("joint-axis-settings", key)?,
             solver: "physx".into(),
             schema: format!("PhysxJointAxisAPI:{axis}"),
-            target,
+            target: target.clone(),
             values: axis_values,
+        });
+    }
+    let newton_values = values(newton);
+    if !newton_values.is_empty() {
+        out.push(SolverSettings {
+            id: id::<SolverSettingsId>("joint-newton-settings", key)?,
+            solver: "newton".into(),
+            schema: "NewtonJointAPI".into(),
+            target,
+            values: newton_values,
         });
     }
     Ok(out)
@@ -399,7 +422,10 @@ pub(crate) fn build(
             continue;
         }
         match (articulation_of(m.follower), articulation_of(m.leader)) {
-            (Some(f), Some(l)) if f == l => out.settings.push(m.settings(out.settings.len(), follower, leader)?),
+            (Some(f), Some(l)) if f == l => {
+                let settings = m.settings(out.settings.len(), follower, leader)?;
+                out.settings.extend(settings);
+            }
             _ => {
                 out.warnings.push(format!(
                     "the motion link to `{}`: its joints are not in one articulation, which a mimic needs: written as a PhysX coupling joint, where it has one",
@@ -574,6 +600,16 @@ pub(crate) fn articulations(
     Ok((out, roots))
 }
 
+/// MuJoCo's `solref` (time constant in seconds, damping ratio) of a coupling written for Newton: a
+/// stiff, critically damped equality, so a coupling under load (a pantograph carrying the robot)
+/// stays within a fraction of a degree; MuJoCo's default (0.02 s) lets such a coupling fold tens
+/// of degrees. MuJoCo raises a time constant below two timesteps to two timesteps, so a coarse
+/// timestep still holds a stable (softer) coupling.
+pub(crate) const COUPLING_SOLREF: [f64; 2] = [0.005, 1.0];
+/// MuJoCo's `solimp` (impedance at zero and full violation, its width, midpoint and power) of a
+/// coupling written for Newton: nearly hard from the start.
+pub(crate) const COUPLING_SOLIMP: [f64; 5] = [0.9999, 0.9999, 0.001, 0.5, 2.0];
+
 /// A motion link as a mimic constraint: the follower's value is `ratio · leader + offset`, in the
 /// joints' own units (radians, mm), the leader being the first driver of a chain of links.
 #[derive(Clone, Debug, PartialEq)]
@@ -597,9 +633,12 @@ pub(crate) struct Mimic {
 }
 
 impl Mimic {
-    /// The `PhysxMimicJointAPI` settings on the follower's written joint `follower`, referring to
-    /// the leader's `leader`. PhysX holds `follower + gearing · leader + offset = 0`.
-    fn settings(&self, key: usize, follower: &FeatureId, leader: &FeatureId) -> Result<SolverSettings, String> {
+    /// The mimic's settings on the follower's written joint `follower`, referring to the leader's
+    /// `leader`, their ids numbered from `key`: PhysX's `PhysxMimicJointAPI`, which holds
+    /// `follower + gearing · leader + offset = 0`; and, between two joints of one kind (Newton's
+    /// rule), Newton's `NewtonMimicAPI`, `follower = coef0 + coef1 · leader`, with the stiffness of
+    /// MuJoCo's equality (`MjcEqualityJointAPI`).
+    fn settings(&self, key: usize, follower: &FeatureId, leader: &FeatureId) -> Result<Vec<SolverSettings>, String> {
         // PhysX names a mimic's instance and reference axis rotX, rotY or rotZ whatever the joint;
         // a single-value joint's own axis is the one it acts on.
         let axis = |_turns: bool| "rotZ";
@@ -621,13 +660,42 @@ impl Mimic {
             ("physxMimicJoint:{}:gearing".replace("{}", axis(self.follower_turns)), real(-self.ratio, gearing)?),
             ("physxMimicJoint:{}:offset".replace("{}", axis(self.follower_turns)), real(-self.offset, f)?),
         ]);
-        Ok(SolverSettings {
+        let mut out = vec![SolverSettings {
             id: id::<SolverSettingsId>("mimic", key)?,
             solver: "physx".into(),
             schema: format!("PhysxMimicJointAPI:{}", axis(self.follower_turns)),
             target: joint(follower),
             values,
-        })
+        }];
+        if self.follower_turns == self.leader_turns {
+            let reals = |values: &[f64]| {
+                values
+                    .iter()
+                    .map(|&v| FiniteReal::new(v))
+                    .collect::<Option<Vec<_>>>()
+                    .map(|values| SolverValue::Reals { values, dimension: Quantity::REAL })
+                    .ok_or_else(|| format!("`{}`: its coupling is not finite", self.name))
+            };
+            out.push(SolverSettings {
+                id: id::<SolverSettingsId>("mimic", key + 1)?,
+                solver: "newton".into(),
+                schema: "NewtonMimicAPI".into(),
+                target: joint(follower),
+                values: BTreeMap::from([
+                    ("newton:mimicJoint".to_owned(), SolverValue::Targets { targets: vec![joint(leader)] }),
+                    ("newton:mimicCoef0".to_owned(), real(self.offset, f)?),
+                    ("newton:mimicCoef1".to_owned(), real(self.ratio, Quantity::REAL)?),
+                ]),
+            });
+            out.push(SolverSettings {
+                id: id::<SolverSettingsId>("mimic", key + 2)?,
+                solver: "mujoco".into(),
+                schema: "MjcEqualityJointAPI".into(),
+                target: joint(follower),
+                values: BTreeMap::from([("mjc:solref".to_owned(), reals(&COUPLING_SOLREF)?), ("mjc:solimp".to_owned(), reals(&COUPLING_SOLIMP)?)]),
+            });
+        }
+        Ok(out)
     }
 }
 
