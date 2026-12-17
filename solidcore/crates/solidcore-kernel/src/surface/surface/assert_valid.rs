@@ -1291,10 +1291,22 @@ pub fn has_internal_pole(_k: &Kernel, _s: &Surface, b: &BSplineSurface, tol: f64
 
 /// `SmBSplineSurface::HasDegenerateControlPointRow`: some interior row (or column) of
 /// control points has a box whose longest side is within `tol` (`<= 0`:
-/// `SM_ZONE_TOL_3D`). `false` without NURB.
+/// `SM_ZONE_TOL_3D`), and is not part of a pole's fan. `false` without NURB.
 ///
 /// The box's size, not [`Extent3d::max_dimension`] (its largest absolute coordinate),
 /// so the verdict does not depend on where the row sits (#33735 entry 128).
+///
+/// Not upstream: a collapsed row is part of a pole's fan, and not degenerate, when every
+/// row from it to an end of the net is collapsed too and that run is shorter than the
+/// degree. The end row is then a pole, and the rows beside it are the pole's own
+/// derivatives across it: rows `0..=k` collapsed is exactly the first `k` derivatives
+/// across the pole edge being the same for every point of it, which is how a surface
+/// leaves a cusp (all its iso lines leave the pole in one direction). A horn torus's
+/// tube meets its axis so (the tube's tangent control point is on the axis), as does a
+/// pipe whose bend radius equals its profile's, and a Duffy pole chart of a surface with
+/// `S_u = S_v` at the pole. Upstream's check, measuring the box's largest coordinate,
+/// never saw these rows away from the origin. A run reaching row `degree` collapses a
+/// whole span onto a curve, and its row there is still degenerate.
 ///
 /// # Errors
 ///
@@ -1310,47 +1322,70 @@ pub fn has_degenerate_control_point_row(b: &BSplineSurface, tol: f64) -> Result<
     let pt = |i: i64, j: i64| net_point(&net.points, net.v_count, i, j);
     let i_n = count(net.u_count)? - 1; // max 1st index in PW
     let i_m = count(net.v_count)? - 1; // max 2nd index in PW
-    let mut row_box = Extent3d::new();
+    let degree_u = count(b.degree(SurfParamType::U))?;
+    let degree_v = count(b.degree(SurfParamType::V))?;
+
+    // whether the control points `(i, j)` for `k` in `0..=last` (`at(k)` gives the
+    // index pair) all lie in a box no side of which is longer than the tolerance
+    let collapsed = |last: i64, at: &dyn Fn(i64) -> (i64, i64)| -> Result<bool> {
+        let (i, j) = at(0);
+        let mut row_box = Extent3d::new();
+        row_box.add_point(pt(i, j)?);
+        for k in 1..=last {
+            let (i, j) = at(k);
+            row_box.add_point(pt(i, j)?);
+            if row_box.size().max_dimension() > tolerance {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    let row = |ii: i64| collapsed(i_m, &|jj| (ii, jj));
+    let column = |jj: i64| collapsed(i_n, &|ii| (ii, jj));
+    // whether collapsed line `at` (of `0..=last`, degree `degree`) is part of a pole's
+    // fan: every line from it to one end of the net collapsed, the run shorter than
+    // the degree
+    let fan =
+        |at: i64, last: i64, degree: i64, line: &dyn Fn(i64) -> Result<bool>| -> Result<bool> {
+            if at < degree {
+                let mut all = true;
+                for k in 0..at {
+                    all &= line(k)?;
+                }
+                if all {
+                    return Ok(true);
+                }
+            }
+            if last - at < degree {
+                let mut all = true;
+                for k in at + 1..=last {
+                    all &= line(k)?;
+                }
+                if all {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+
+    // (as upstream, `degen` carries from one line to the next and from the rows to
+    // the columns: the scan stops at the first line that is not collapsed)
     let mut degen = true;
 
     let mut ii = 1;
     while ii < i_n && degen {
-        let p = pt(ii, 0)?;
-        degen = true;
-        row_box.init();
-        row_box.add_point(p);
-        let mut jj = 1;
-        while jj <= i_m && degen {
-            let next = pt(ii, jj)?;
-            row_box.add_point(next);
-            if row_box.size().max_dimension() > tolerance {
-                degen = false;
-            }
-            jj += 1;
-        }
-        if degen {
-            return Ok(degen);
+        degen = row(ii)?;
+        if degen && !fan(ii, i_n, degree_u, &row)? {
+            return Ok(true);
         }
         ii += 1;
     }
 
     let mut jj = 1;
     while jj < i_m && degen {
-        let p = pt(0, jj)?;
-        degen = true;
-        row_box.init();
-        row_box.add_point(p);
-        let mut ii = 1;
-        while ii <= i_n && degen {
-            let next = pt(ii, jj)?;
-            row_box.add_point(next);
-            if row_box.size().max_dimension() > tolerance {
-                degen = false;
-            }
-            ii += 1;
-        }
-        if degen {
-            return Ok(degen);
+        degen = column(jj)?;
+        if degen && !fan(jj, i_m, degree_v, &column)? {
+            return Ok(true);
         }
         jj += 1;
     }
@@ -2937,6 +2972,58 @@ mod tests {
             }
         }
         assert!(!has_degenerate_control_point_row(&biquadratic(&small), tol).unwrap());
+    }
+
+    /// The quadratic-by-quadratic patch with the control rows `rows` (each 3 points
+    /// across v), clamped uniform knots along u.
+    fn quadratic_rows(rows: &[[[f64; 3]; 3]]) -> BSplineSurface {
+        let spans = rows.len() - 2;
+        let mut ku = vec![0.0; 3];
+        ku.extend((1..spans).map(|s| s as f64 / spans as f64));
+        ku.extend([1.0; 3]);
+        let kv = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let net = rows
+            .iter()
+            .map(|r| {
+                r.iter()
+                    .map(|c| CPoint::new(c[0], c[1], c[2], NOW))
+                    .collect()
+            })
+            .collect();
+        let nurb = NlSurface::new(net, 2, 2, ku, kv).unwrap();
+        BSplineSurface::from_nurb(nurb, false)
+    }
+
+    /// A row collapsed beside a pole row is the pole's fan, not a degenerate row: the
+    /// horn torus's quarter tube from its outer top to where it touches the axis (major
+    /// = minor = 1, axis z through the origin, the sweep a quarter turn about it) has
+    /// its pole row on the axis at the origin and its middle row, the tube's tangent
+    /// control point, on the axis at (0, 0, 1). The swept turns of a round about a boss
+    /// are such tori. A run of collapsed rows through a whole span (here the first
+    /// three of four rows of a quadratic) leaves that span a curve, and stays
+    /// degenerate; so does a collapsed row with no pole beside it.
+    #[test]
+    fn a_pole_fan_is_not_a_degenerate_row() {
+        let tol = 1e-6;
+        // rows: the tube's top (ρ = 1, h = 1), its tangent point on the axis (0, 1),
+        // the pole (0, 0); across each, a quarter circle of radius ρ about z
+        let ring = |rho: f64, h: f64| [[rho, 0.0, h], [rho, rho, h], [0.0, rho, h]];
+        let horn_quarter = quadratic_rows(&[ring(1.0, 1.0), ring(0.0, 1.0), ring(0.0, 0.0)]);
+        assert!(!has_degenerate_control_point_row(&horn_quarter, tol).unwrap());
+        // the same tube run the other way: the pole row first
+        let from_pole = quadratic_rows(&[ring(0.0, 0.0), ring(0.0, 1.0), ring(1.0, 1.0)]);
+        assert!(!has_degenerate_control_point_row(&from_pole, tol).unwrap());
+        // three collapsed rows of a quadratic: the first span is a curve
+        let span = quadratic_rows(&[
+            ring(0.0, 0.0),
+            ring(0.0, 1.0),
+            ring(0.0, 2.0),
+            ring(1.0, 3.0),
+        ]);
+        assert!(has_degenerate_control_point_row(&span, tol).unwrap());
+        // a collapsed middle row between two rings: no pole beside it
+        let pinched = quadratic_rows(&[ring(1.0, 0.0), ring(0.0, 1.0), ring(1.0, 2.0)]);
+        assert!(has_degenerate_control_point_row(&pinched, tol).unwrap());
     }
 
     use crate::curve::curve::Curve;
