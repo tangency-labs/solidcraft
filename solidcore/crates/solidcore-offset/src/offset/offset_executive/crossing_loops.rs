@@ -296,6 +296,7 @@ fn loop_turns_back_at(dirs_a: &[Vec3], dirs_b: &[Vec3], normal: Vec3) -> Result<
 /// What [`cut_at_crossings_refusing_touch`] reads of `ResolveCrossingLoopsOfFace`'s
 /// locals: the face's edge uses per loop, every edge use in loop order with its loop and
 /// UV trim curve, where each loop's edge uses start, and the 3D and UV tolerances.
+#[allow(clippy::struct_excessive_bools)] // Four independent inputs, not exclusive states.
 struct CrossingInputs<'a> {
     /// (not upstream, solidcraft#16983) a face of one loop: the contacts sought are that
     /// loop's with itself, of edge uses away from the vertices they share.
