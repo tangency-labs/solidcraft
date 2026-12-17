@@ -2,7 +2,7 @@
   "area": "shell",
   "case": "stretch-transform-face-block-side-move-22-r12-rim",
   "sources": [
-    "tangency-labs/solidcraft#33549"
+    "tangency-labs/solidcraft#33985"
   ],
   "what": "Transform Face: move the side x = 21 of a 42 x 44 x 56 block whose vertical edges are rounded R12 and whose top rim is rounded R12 all round by (22, 0, 0); the local operation alone would leave the side's rounds behind, so they follow it, moved with it as one piece",
   "bodies": {

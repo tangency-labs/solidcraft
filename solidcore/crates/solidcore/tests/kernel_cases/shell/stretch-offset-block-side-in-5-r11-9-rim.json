@@ -2,7 +2,7 @@
   "area": "shell",
   "case": "stretch-offset-block-side-in-5-r11-9-rim",
   "sources": [
-    "tangency-labs/solidcraft#33549"
+    "tangency-labs/solidcraft#33985"
   ],
   "what": "Offset Face -5 on the side x = 21 of a 42 x 44 x 56 block whose vertical edges are rounded R12 and whose top rim is rounded R11.9 all round: the side's vertical rounds, its rim round and its two corner patches end on rounds that do not touch it, so they cannot come off; they move with the side as one piece and the faces round them grow along x",
   "bodies": {
