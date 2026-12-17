@@ -412,6 +412,7 @@ impl Reading {
     }
 
     /// A new value of all six axes, arrived at `now` ([`Reading::record`]).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn record_all(&mut self, axes: Axes, now: Instant) {
         let values: [i16; 6] = axes.into();
         for (axis, value) in values.into_iter().enumerate() {
