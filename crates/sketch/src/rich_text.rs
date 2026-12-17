@@ -89,6 +89,8 @@ pub enum List {
     /// Each paragraph starts with its number, counted over the paragraphs before it that number at
     /// the same indent with nothing else between.
     Number,
+    /// Each paragraph starts with its letter (a., b., … z., aa., ab.), counted as a number is.
+    Letter,
 }
 
 impl List {
@@ -467,8 +469,8 @@ fn lay(
         let styles: Vec<&RunStyle> = paragraph.runs.iter().flat_map(|r| std::iter::repeat_n(&r.style, r.content.len())).collect();
         let align = paragraph.align.unwrap_or(base.align);
         number = match (paragraph.list, previous) {
-            (List::Number, Some((List::Number, indent))) if indent == paragraph.indent => number + 1,
-            (List::Number, _) => 1,
+            (List::Number | List::Letter, Some((list, indent))) if list == paragraph.list && indent == paragraph.indent => number + 1,
+            (List::Number | List::Letter, _) => 1,
             _ => 0,
         };
         previous = Some((paragraph.list, paragraph.indent));
@@ -478,6 +480,7 @@ fn lay(
             List::None => None,
             List::Bullet => Some("\u{2022}".to_string()),
             List::Number => Some(format!("{number}.")),
+            List::Letter => Some(format!("{}.", letters(number))),
         };
         // The pieces of a line: each longest stretch of it in one style, measured.
         let mut line_pieces = |line: &Line| -> Result<Vec<(RunStyle, Measured)>> {
@@ -625,6 +628,19 @@ impl StyleKey {
             size: style.size_mm.map(f64::to_bits),
         }
     }
+}
+
+/// The letters list item `number` (from 1) is marked with: a to z, then aa, ab and on, as columns are
+/// lettered.
+fn letters(number: usize) -> String {
+    let mut out = Vec::new();
+    let mut n = number;
+    while n > 0 {
+        n -= 1;
+        out.push(char::from(b'a' + (n % 26) as u8));
+        n /= 26;
+    }
+    out.iter().rev().collect()
 }
 
 #[cfg(test)]

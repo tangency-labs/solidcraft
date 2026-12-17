@@ -316,6 +316,23 @@ fn a_list_paragraph_starts_with_its_marker() {
     assert!((along(&set.runs[4]) - 2.0 * 5.0).abs() < 1e-9 && (along(&set.runs[5]) - 3.5 * 5.0).abs() < 1e-9, "indented a step");
 }
 
+/// A lettered list counts as a numbered one does, in letters (a. to z., then aa.), restarting where
+/// another list or another indent comes between; a number list beside it keeps its own count.
+#[test]
+fn a_lettered_list_counts_in_letters() {
+    let item =
+        |text: &str, list: List, indent: u8| Paragraph { runs: vec![run(text, RunStyle::default())], align: None, list, indent, line_spacing: 1.0 };
+    let mut paragraphs: Vec<Paragraph<String>> = (0..28).map(|_| item("x", List::Letter, 0)).collect();
+    paragraphs.extend([item("n", List::Number, 0), item("again", List::Letter, 0), item("in", List::Letter, 1)]);
+    let set = rich_set(&Rich { paragraphs }, None, None, &TextStyle::default());
+    let markers: Vec<&str> = set.runs.iter().map(|r| r.text.as_str()).filter(|t| t.ends_with('.')).collect();
+    assert_eq!(&markers[..3], ["a.", "b.", "c."]);
+    assert_eq!(&markers[25..28], ["z.", "aa.", "ab."]);
+    assert_eq!(&markers[28..], ["1.", "a.", "a."], "a number between restarts the letters, and so does another indent");
+    let saved = serde_json::to_string(&item("x", List::Letter, 0)).unwrap();
+    assert!(saved.contains("\"list\":\"letter\""), "{saved}");
+}
+
 /// Random runs and styles: each is set or refused with a message, never a panic.
 #[test]
 fn hostile_rich_text_is_set_or_refused() {
@@ -343,7 +360,7 @@ fn hostile_rich_text_is_set_or_refused() {
                 };
                 runs.push(run(pieces[(next() % pieces.len() as u64) as usize], style));
             }
-            let list = [List::None, List::Bullet, List::Number][(next() % 3) as usize];
+            let list = [List::None, List::Bullet, List::Number, List::Letter][(next() % 4) as usize];
             paragraphs.push(Paragraph { runs, align: None, list, indent: (next() % 10) as u8, line_spacing: [1.0, 0.0, 2.0][(next() % 3) as usize] });
         }
         let rich = Rich { paragraphs };
