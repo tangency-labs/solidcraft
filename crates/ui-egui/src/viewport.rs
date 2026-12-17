@@ -6768,7 +6768,7 @@ fn surface_under_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, options: &Pick
         let (m, place) = b.mesh_in_place();
         let place = chain_of(chained.as_ref(), &b.name).map_or(place, |c| solidcraft_engine::doc::mat_mul(&c, &place));
         let index = app.viewport.pick_index.of(&m);
-        if scan_too_long(m.triangles.len(), index.is_some()) {
+        if scan_too_long(m.triangle_count(), index.is_some()) {
             return None;
         }
         let wanted = |face: usize| end_faces.is_none_or(|faces| faces.contains(&face));
@@ -18342,7 +18342,11 @@ mod tests {
                     assert_eq!(linear, by_pick, "{scenario}, perspective={perspective}: the surface at {pos:?}, bodies one by one");
                     points.push(surface);
                 }
-                assert!(points.iter().any(Option::is_some) && points.iter().any(Option::is_none), "{scenario}: some positions hit, some miss");
+                assert!(points.iter().any(Option::is_some), "{scenario}: some positions hit");
+                // Parallel rays all come down onto the wide roof or floor: only a perspective view misses.
+                if perspective {
+                    assert!(points.iter().any(Option::is_none), "{scenario}: some positions miss");
+                }
                 if perspective {
                     found.push((scenario, points));
                 }
