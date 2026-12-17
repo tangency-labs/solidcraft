@@ -470,6 +470,7 @@ mod sketch_link_tree;
 pub mod sketch_modify_ui;
 #[cfg(test)]
 mod sketch_modify_ui_tests;
+mod sketch_move_ui;
 #[cfg(test)]
 mod sketch_moving_click_tests;
 mod sketch_notice;
@@ -5346,7 +5347,14 @@ impl SolveApp {
     pub fn pick_open_file(&mut self) {
         self.pick_open(|app, path| {
             if let Some(path) = path {
-                app.open_chosen_file(&path);
+                if cfg!(not(target_arch = "wasm32"))
+                    && app.preferences.ask_import_options
+                    && solidcraft_engine::cmd::drawing_import_command(&path) == Some("sketch.insert_svg")
+                {
+                    dialogs_insert_drawing::start_open(app, path);
+                } else {
+                    app.open_chosen_file(&path);
+                }
             } else {
                 app.file_load.home_at_start = false;
             }
