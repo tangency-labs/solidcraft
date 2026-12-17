@@ -141,6 +141,41 @@ fn against_limits_the_pairs_to_bodies_and_occurrences() {
     let _ = pair(&by_occurrence, "BB", "BA");
 }
 
+/// `bodies` limits the moving side to some bodies of the occurrence: the others still move with it,
+/// but are neither checked nor taken as what it is checked against.
+#[test]
+fn bodies_limits_the_moving_side_to_some_bodies_of_the_occurrence() {
+    let mut s = two_blocks();
+    run(&mut s, "component.activate", json!({"component": "B"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 20, 0], "body_name": "BX"}));
+    let b = occurrence(&s, "B");
+    let call = |bodies: Option<Value>| {
+        let mut p = json!({"occurrence": b, "direction": [-1, 0, 0], "from": 0, "to": 30, "step": 5, "clearance": 15});
+        if let Some(bodies) = bodies {
+            p["bodies"] = bodies;
+        }
+        p
+    };
+    let moving = |r: &Value| -> Vec<String> {
+        let mut names: Vec<String> = r["pairs"].as_array().unwrap().iter().map(|p| p["a"].as_str().unwrap().to_string()).collect();
+        names.sort();
+        names.dedup();
+        names
+    };
+    let all = run(&mut s, SWEEP, call(None));
+    assert_eq!(moving(&all), ["BB", "BX"], "{all}");
+    let some = run(&mut s, SWEEP, call(Some(json!(["BB"]))));
+    assert_eq!(moving(&some), ["BB"], "{some}");
+    assert_eq!(some["pairs"].as_array().map(Vec::len), Some(1), "BX is not a body BB is checked against: {some}");
+    assert_eq!(f(&pair(&some, "BB", "BA")["min_clearance"]), f(&pair(&all, "BB", "BA")["min_clearance"]), "{some}");
+    let by_occurrence = run(&mut s, SWEEP, call(Some(json!("B"))));
+    assert_eq!(moving(&by_occurrence), ["BB", "BX"], "{by_occurrence}");
+    // A body of another occurrence, or none at all, is refused.
+    for bodies in [json!(["BA"]), json!(["Nope"]), json!([1])] {
+        assert!(s.execute(SWEEP, &call(Some(bodies.clone()))).is_err(), "{bodies}");
+    }
+}
+
 /// A pair in `ignore_after_contact` is not followed after its first contact.
 #[test]
 fn ignore_after_contact_stops_following_a_pair() {
@@ -232,6 +267,7 @@ fn bad_calls_are_refused() {
         ("a direction that is not a vector", with("direction", json!("x"))),
         ("an unknown against", with("against", json!(["Nope"]))),
         ("an against that is not names", with("against", json!([1]))),
+        ("a bodies list with a body that is not the occurrence's", with("bodies", json!(["BA"]))),
         ("a negative clearance", with("clearance", json!(-1))),
         ("a clearance past the largest", with("clearance", json!(2e6))),
         ("a contact tolerance of 0", with("contact_tolerance", json!(0))),

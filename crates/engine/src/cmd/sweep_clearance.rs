@@ -37,7 +37,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Sweep Clearance",
     .params(
         "occurrence: id|name (the occurrence that moves); direction?: [x,y,z] (a pure translation: from, to and step are distances along it in mm, from where the occurrence is) or joint?: id|name (drive that joint instead: from, to and step are values of its first coordinate, as joint.drive takes them, degrees or mm; exactly one of direction and joint); \
          from: number; to: number; step: number above 0 (the positions tried are from, from ± step, … and to; at most 1000); \
-         against?: [bodies or occurrences] (default: every other body); clearance?: mm (default 0: a pair is in contact when it overlaps; with a clearance, also when closer than it); \
+         bodies?: [bodies of the occurrence, or occurrences inside it] (the moving bodies checked; the rest of it moves with them and is not checked; default: all of them); against?: [bodies or occurrences] (default: every other body); clearance?: mm (default 0: a pair is in contact when it overlaps; with a clearance, also when closer than it); \
          contact_tolerance?: above 0 (refine each pair's first contact by bisection between the last clear position and the first in contact until the interval is no longer than this); \
          ignore_after_contact?: [body, occurrence or [a, b] pair] (such pairs are not tried again after their first contact) \
          → pairs: [{a (a body of the occurrence), b, min_clearance (least distance over the positions, 0 when they overlap or touch; null when none could be measured), at (the first position where it is reached), \
@@ -404,13 +404,30 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
     };
 
     let scene = Scene::of(s, CMD)?;
-    let moving = scene.under(occurrence);
-    if moving.is_empty() {
+    let whole = scene.under(occurrence);
+    if whole.is_empty() {
         return Err(bad(CMD, "the occurrence holds no solid body to sweep"));
     }
+    // The bodies checked: all of the occurrence's, or the ones `bodies` names. The others still
+    // move with it, and are not what it is checked against either.
+    let moving: Vec<String> = if given("bodies") {
+        let mut chosen: HashSet<String> = HashSet::new();
+        for token in string_list(CMD, p, "bodies")? {
+            let named = scene.resolve(s, &token, CMD)?;
+            let inside: Vec<String> = whole.iter().filter(|b| named.contains(*b)).cloned().collect();
+            if inside.is_empty() {
+                return Err(bad(CMD, format!("`bodies`: `{token}` is not a body of the moving occurrence")));
+            }
+            chosen.extend(inside);
+        }
+        whole.iter().filter(|b| chosen.contains(*b)).cloned().collect()
+    } else {
+        whole.clone()
+    };
     let moving_set: HashSet<&str> = moving.iter().map(String::as_str).collect();
+    let whole_set: HashSet<&str> = whole.iter().map(String::as_str).collect();
     let against = if given("against") { Some(string_list(CMD, p, "against")?) } else { None };
-    let candidates = scene.against(s, against, &moving_set, CMD)?;
+    let candidates = scene.against(s, against, &whole_set, CMD)?;
 
     let mut ignore = Ignore::default();
     match p.get("ignore_after_contact") {
@@ -473,7 +490,7 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
             Vec::new()
         }
         Motion::Joint { .. } => {
-            let keep = MAX_KEPT_PLACEMENTS.checked_div(moving.len()).unwrap_or(0);
+            let keep = MAX_KEPT_PLACEMENTS.checked_div(whole.len()).unwrap_or(0);
             let mut rows: Vec<Vec<Aabb3>> = Vec::with_capacity(positions.len().min(box_limit.checked_div(body_count).unwrap_or(0)));
             for &x in &positions {
                 if cancelled() {

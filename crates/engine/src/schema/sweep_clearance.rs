@@ -100,6 +100,11 @@ pub struct SweepClearanceParams {
     /// under it), by name. Default: every other body.
     #[serde(default)]
     pub against: Option<StringList>,
+    /// The bodies of the occurrence that are checked, by name, or occurrences inside it: the rest
+    /// of it moves with them and is neither checked nor an `against` body. Default: every body of
+    /// the occurrence. A few bodies of a large moving occurrence cost far fewer pairs and boxes.
+    #[serde(default)]
+    pub bodies: Option<StringList>,
     /// A pair counts as in contact when it overlaps or is closer than this, in mm: 0 to
     /// 1 000 000 (default 0: overlaps only).
     #[serde(default, deserialize_with = "clearance")]
