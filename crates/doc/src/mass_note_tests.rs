@@ -54,7 +54,11 @@ fn a_saved_inertia_with_a_negative_moment_about_an_axis_counts_as_none() {
     // Its first three are above 0, but about the axis along (1, -1, 0) it gives -1 kg m².
     let bent = decoded(r#"{"id": 11, "name": "Bent", "physical_note": {"addition": {"mass": 1.0, "inertia": [1.0, 1.0, 1.0, 2.0, 0.0, 0.0]}}}"#);
     assert_eq!(bent.mass_values(), None, "a tensor with a negative moment is no inertia a report may use");
-    let leaning = decoded(r#"{"id": 12, "name": "Leaning", "physical_note": {"addition": {"mass": 1.0, "inertia": [1.0, 1.0, 1.0, 0.5, 0.0, 0.0]}}}"#);
+    let slender_bent =
+        decoded(r#"{"id": 13, "name": "Slender", "physical_note": {"addition": {"mass": 1.0, "inertia": [1e-4, 1e-4, 100.0, 2e-4, 0.0, 0.0]}}}"#);
+    assert_eq!(slender_bent.mass_values(), None, "an anisotropic tensor with a negative minor must be rejected even when another axis is large");
+    let leaning =
+        decoded(r#"{"id": 12, "name": "Leaning", "physical_note": {"addition": {"mass": 1.0, "inertia": [1.0, 1.0, 1.0, 0.5, 0.0, 0.0]}}}"#);
     assert_eq!(leaning.mass_values().and_then(|(o, _)| o.inertia), Some([1.0, 1.0, 1.0, 0.5, 0.0, 0.0]));
 }
 

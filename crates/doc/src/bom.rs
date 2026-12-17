@@ -1355,9 +1355,10 @@ fn walk(tree: &Tree, request: &Request, members: bool) -> Result<(Vec<Entry>, Ve
                 None => (request.view, request.fold),
             };
             let numbered = tree.components.get(&component).is_some_and(|c| c.metadata.part_number().is_some());
+            let override_mass = request.mass && tree.overrides && tree.components.get(&component).and_then(|c| tree.doc.mass_values_of(c)).is_some();
             let shape = Shape {
                 contents: tree.children.contains_key(&component),
-                bodies: tree.bodies.contains_key(&component),
+                bodies: tree.bodies.contains_key(&component) || override_mass,
                 folded: folds && numbered,
                 open_purchased: request.purchased_contents,
                 off: !request.suppressed_parts && tree.switched_off(component),

@@ -5037,25 +5037,32 @@ impl PhysicalOverride {
     /// The largest mass one can hold (kg).
     pub const MAX_MASS: f64 = 1e9;
 
+    /// Whether the inertia tensor `[xx, yy, zz, xy, xz, yz]` has finite usable entries, strictly
+    /// positive principal moments, and no negative moment about any axis.
+    pub fn inertia_is_sane(i: [f64; 6]) -> bool {
+        i.iter().all(|x| x.is_finite()) && i[..3].iter().all(|x| *x > 0.0) && no_negative_moment(i)
+    }
+
     /// Whether these are numbers a command accepts, unlike what a hand-edited file could hold.
     pub fn is_sane(&self) -> bool {
         self.mass.is_finite()
             && self.mass > 0.0
             && self.mass <= Self::MAX_MASS
             && self.com.is_none_or(|c| c.iter().all(|x| x.is_finite()))
-            && self.inertia.is_none_or(|i| i.iter().all(|x| x.is_finite()) && i[..3].iter().all(|x| *x > 0.0) && no_negative_moment(i))
+            && self.inertia.is_none_or(Self::inertia_is_sane)
     }
 }
 
 /// Whether the inertia tensor `[xx, yy, zz, xy, xz, yz]` gives no negative moment about any axis
-/// (positive semidefinite: no principal minor below 0, within rounding). Positive diagonal terms
-/// alone are not enough: `[1, 1, 1, 2, 0, 0]` gives -1 about the axis along (1, -1, 0).
+/// (positive semidefinite: no principal minor below 0, within rounding). Each minor is scaled by
+/// the product of the axes it spans so anisotropic slender parts cannot hide behind a larger axis.
 fn no_negative_moment([xx, yy, zz, xy, xz, yz]: [f64; 6]) -> bool {
-    let scale = xx.max(yy).max(zz);
-    let tol = 1e-9 * scale * scale;
-    let minors = [xx * yy - xy * xy, xx * zz - xz * xz, yy * zz - yz * yz];
-    let det = xx * (yy * zz - yz * yz) - xy * (xy * zz - yz * xz) + xz * (xy * yz - yy * xz);
-    minors.iter().all(|m| *m >= -tol) && det >= -tol * scale
+    let rel = 1e-9;
+    let d_xy = xx * yy - xy * xy;
+    let d_xz = xx * zz - xz * xz;
+    let d_yz = yy * zz - yz * yz;
+    let det = xx * d_yz - xy * (xy * zz - yz * xz) + xz * (xy * yz - yy * xz);
+    d_xy >= -rel * (xx * yy) && d_xz >= -rel * (xx * zz) && d_yz >= -rel * (yy * zz) && det >= -rel * (xx * yy * zz)
 }
 
 /// Why a body's mass is not to be trusted in a total ([`Document::mass_gaps`]).
@@ -7028,6 +7035,11 @@ pub struct DesignLink {
     /// was kept, or one asked to stay flat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree: Option<LinkTree>,
+    /// 0-based Import body slots that an earlier link update could not pair with a unique body of
+    /// the source (ambiguous lookalikes or unmatched additions), so a later `realign: "names"` on
+    /// an unchanged file still refuses moving their assembly names without identity evidence.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub unsettled: std::collections::BTreeSet<usize>,
 }
 
 /// The importer a linked source was read with: enough to read the file again, or to say what is
