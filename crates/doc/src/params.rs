@@ -4211,6 +4211,8 @@ mod user_group_tests {
             name: "Study".into(),
             steps: 10,
             keys: Vec::new(),
+            duration_s: None,
+            sample_rate_hz: None,
             configs: Vec::new(),
             params: vec![
                 crate::motion::StudyParamKey { step: 0, name: "tag".into(), value: "'Part ' + servo.label + '-' + number(servo.hole, 0)".into() },
@@ -4273,6 +4275,8 @@ mod user_group_tests {
             name: "Study".into(),
             steps: 5,
             keys: Vec::new(),
+            duration_s: None,
+            sample_rate_hz: None,
             configs: Vec::new(),
             params: vec![crate::motion::StudyParamKey { step: 0, name: "a.width".into(), value: exact_4096_num.clone() }],
         });
