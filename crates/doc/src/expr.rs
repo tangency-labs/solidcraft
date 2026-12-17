@@ -1029,10 +1029,12 @@ pub fn definition(s: &str) -> Option<(&str, &str)> {
 /// is then kept as `(name) / 2`. `None` for anything else.
 pub fn halved_definition(s: &str) -> Option<(&str, &str)> {
     let inner = s.trim().strip_prefix('(')?.strip_suffix(") / 2")?;
-    // The parenthesis the text starts with is the one `) / 2` closes.
+    // The parenthesis the text starts with is the one `) / 2` closes. SolidCraft writes that
+    // wrapper in ASCII; the typed text inside may use full-width parentheses, which the lexer
+    // reads as ASCII ones (`ascii_form`), so they count here too.
     let mut depth = 0usize;
     for c in inner.chars() {
-        match c {
+        match ascii_form(c) {
             '(' => depth = depth.saturating_add(1),
             ')' => depth = depth.checked_sub(1)?,
             _ => {}
@@ -2829,6 +2831,12 @@ mod tests {
         assert_eq!(ev("(D = 8) / 2").ok(), Some(4.0));
         assert_eq!(ev("(#D = (a + 4)) / 2").ok(), Some(4.0));
         assert_eq!(halved_definition("(D = (a + 4)) / 2"), Some(("D", "(a + 4)")));
+        // Full-width parentheses inside count as the lexer reads them, and the slices stay in
+        // the text as typed.
+        assert_eq!(halved_definition("(D = (8\u{FF09}) / 2"), Some(("D", "(8\u{FF09}")));
+        assert_eq!(ev("(D = (8\u{FF09}) / 2").ok(), Some(4.0));
+        assert_eq!(halved_definition("(D = \u{FF08}8\u{FF09}) / 2"), Some(("D", "\u{FF08}8\u{FF09}")));
+        assert_eq!(ev("(D = \u{FF08}a + 4\u{FF09}) / 2").ok(), Some(4.0));
         assert_eq!(references("(D = a * 2) / 2"), ["a"]);
         assert_eq!(rename_reference("(a = a * 2) / 2", "a", "len"), "(a = len * 2) / 2");
         for bad in ["(D = 8) / 3", "(D = 8) + (1) / 2", "2 * (D = 8) / 2", "(2 = 8) / 2", "(D == 8) / 2"] {
