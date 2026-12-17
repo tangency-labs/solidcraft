@@ -4263,6 +4263,10 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     if let Some(digest) = steps.heal_digest(f.id) {
         digest.hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::Shell { .. }) {
+        // Saved shells must rebuild once: disconnected walls now become separate bodies.
+        "shell-separated-bodies-30444".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::Rib { .. }) {
         // Saved ribs predating an end that follows a slanted wall (#31260) rebuild once, so a
         // design that comes out differently says so.
@@ -15125,16 +15129,8 @@ fn apply_traced_with(
                 // Sheet metal keeps its body whole: what the cut left of the sheet is read back
                 // onto it.
                 let sheet = state.surface_sheets.iter().any(|s| s.body == mb.name);
-                let pieces = affected.get(&mb.name).filter(|_| !sheet).and_then(|&had| {
-                    let region_count = if mb.body.is_mesh() { 1 } else { mb.body.material_region_count().max(1) };
-                    if region_count <= had {
-                        return None;
-                    }
-                    let pieces = mb.body.lumps().unwrap_or_else(|_| vec![mb.body.clone()]);
-                    (pieces.len() > had).then_some(pieces)
-                });
-                let mut made = match pieces {
-                    Some(pieces) => named_pieces_of(&mb, pieces, &mut taken, f.id, &f.body_names, &mut extra),
+                let mut made = match affected.get(&mb.name).filter(|_| !sheet) {
+                    Some(&had) => newly_separated_pieces(doc, mb, had, &mut taken, f, &mut extra)?,
                     None => vec![mb],
                 };
                 // The body itself, the first piece, stays first.
@@ -15626,6 +15622,44 @@ fn groups_from_body(mb: &ModelBody, groups: &[Vec<usize>]) -> Option<Vec<bool>> 
     Some(groups.iter().map(|g| g.iter().any(|&k| holds(k))).collect())
 }
 
+/// Cuts and shells separate newly disconnected material using the same body policy.
+/// `lumps` groups inner void shells with their containing material region in solidcore.
+fn newly_separated_pieces(
+    doc: &Document,
+    mb: ModelBody,
+    had: usize,
+    taken: &mut std::collections::BTreeSet<String>,
+    f: &Feature,
+    extra: &mut usize,
+) -> Result<Vec<ModelBody>> {
+    if mb.body.is_mesh() || mb.body.material_region_count() <= had {
+        return Ok(vec![mb]);
+    }
+    let pieces = mb.body.lumps().unwrap_or_else(|_| vec![mb.body.clone()]);
+    if pieces.len() <= had {
+        return Ok(vec![mb]);
+    }
+    let mut pieces = named_pieces_of(&mb, pieces, taken, f.id, &f.body_names, extra);
+    apply_piece_offset(&mut pieces, doc.model_body_offset(&mb))?;
+    Ok(pieces)
+}
+
+// The first piece keeps the offset stored under the original name. Extra pieces
+// have no such entry and must carry it in their geometry before being transferred.
+fn apply_piece_offset(pieces: &mut [ModelBody], offset: Option<&Mat>) -> Result<()> {
+    if let Some(m) = offset.filter(|m| !crate::is_identity(m)) {
+        for piece in pieces.iter_mut().skip(1) {
+            let traced = piece.traced();
+            let split_from = piece.split_from.clone();
+            *piece = piece.remade(Traced::step(kernel::transform_matrix(&piece.body, *m)?, &[&traced]));
+            piece.split_from = split_from;
+            piece.source_transform = crate::mat_mul(m, &piece.source_transform).into();
+            piece.support_frame = piece.support_frame.as_ref().map(|frame| std::sync::Arc::new(crate::mat_mul(m, frame)));
+        }
+    }
+    Ok(())
+}
+
 /// The bodies of the material a cut that keeps what it removes took from `from` (#29393): a new
 /// body of `feature`'s, in `from`'s component and frame, as a piece of a split is. It takes the
 /// name stored for it in the feature's `kept_names` at `kept`, where one is set and free, else the
@@ -15797,7 +15831,19 @@ pub fn through_all_distance(st: &ModelState, plane: &Plane, start: f64, targets:
 /// first point.
 pub(crate) fn body_at(st: &ModelState, body: &Option<crate::BodyName>, points: &[Vec3]) -> Result<usize> {
     if let Some(n) = body {
-        return st.bodies.iter().position(|b| &b.name == n).ok_or_else(|| DocError::Unknown(format!("body `{n}`")));
+        let named = st.bodies.iter().position(|b| &b.name == n);
+        let on = |b: &ModelBody| points.iter().all(|p| matches!(b.body.face_at_point(*p), Ok(Some(_))));
+        // A saved face pick may now belong to a piece separated from its named body.
+        // The named body keeps a pick that lies on its own faces (pieces touching along a face);
+        // otherwise follow only exact hits on that body's descendants, never unrelated bodies.
+        if !points.is_empty() && !named.and_then(|i| st.bodies.get(i)).is_some_and(on) {
+            for (i, b) in st.bodies.iter().enumerate().filter(|(_, b)| b.split_from.as_deref() == Some(n.as_ref())) {
+                if on(b) {
+                    return Ok(i);
+                }
+            }
+        }
+        return named.ok_or_else(|| DocError::Unknown(format!("body `{n}`")));
     }
     let p = points.first().ok_or_else(|| DocError::Invalid("no faces selected".into()))?;
     // Only one body to choose from: its box cannot change the answer, and measuring the exact box of
@@ -33531,9 +33577,11 @@ fn eval_feature_kind(
             {
                 return Err(DocError::Invalid(format!("the shell made walls that can't be used afterwards ({e})")));
             }
-            if let Some(slot) = st.bodies.get_mut(i) {
-                *slot = mb.remade(nb);
-            }
+            let had = mb.body.material_region_count().max(1);
+            let remade = mb.remade(nb);
+            let mut taken = st.bodies.iter().map(|b| b.name.clone()).collect();
+            let bodies = newly_separated_pieces(doc, remade, had, &mut taken, f, &mut 0)?;
+            st.bodies.splice(i..i + 1, bodies);
             Ok(())
         }
         FeatureKind::Dome { face, height, shape, reverse, body } => {
@@ -38093,6 +38141,24 @@ mod body_name_tests {
         for p in &pieces {
             assert_eq!((p.component, &p.source_transform), (5, &base.source_transform), "{}", p.name);
         }
+    }
+
+    #[test]
+    fn extra_linked_pieces_take_the_stored_offset_into_geometry() {
+        let base = ModelBody::new("Link".into(), cube_at(0.0), 3);
+        let mut doc = Document::default();
+        let offset = crate::rigid(Vec3::new(100.0, 20.0, 30.0), Vec3::ZERO, Vec3::Z, 0.0);
+        doc.body_offsets.insert(base.name.clone(), offset);
+        let mut pieces = named_pieces_of(&base, vec![cube_at(0.0), cube_at(20.0)], &mut Default::default(), 9, &[], &mut 0);
+        apply_piece_offset(&mut pieces, doc.model_body_offset(&base)).unwrap();
+        // The retained piece still uses the name's stored offset; the extra uses
+        // identity placement and carries the same translation in its geometry.
+        assert!(doc.model_body_offset(&pieces[0]).is_some());
+        assert!(doc.model_body_offset(&pieces[1]).is_none());
+        assert_eq!(*pieces[1].source_transform, offset);
+        let bbox = kernel::measure(&pieces[1].body).unwrap().bbox;
+        assert_eq!(bbox.min, Vec3::new(120.0, 20.0, 30.0));
+        assert_eq!(bbox.max, Vec3::new(130.0, 30.0, 40.0));
     }
 
     /// [`unique_body_name`] as it was, searching the bodies once per number tried: the reference.
