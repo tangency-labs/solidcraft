@@ -1196,6 +1196,7 @@ fn spline_integral(
     rate: Option<f64>,
     mut f: impl FnMut(&NurbCurve, f64) -> Result<f64>,
 ) -> Result<f64> {
+    use solidcore_kernel::mass::integrator::{OdeIntegrator, OdeOptions};
     let mut sum = 0.0;
     // Integrate separately over knot spans: derivative jumps never straddle a quadrature step.
     for span in c.decompose_bez()? {
@@ -1209,7 +1210,6 @@ fn spline_integral(
                     })?;
                 continue;
             }
-            use solidcore_kernel::mass::integrator::{OdeIntegrator, OdeOptions};
             let mut value = [0.0];
             OdeIntegrator::default().integrate(
                 &mut value,
