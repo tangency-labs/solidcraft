@@ -2620,6 +2620,7 @@ pub fn flip_of(j: &Joint) -> Mat {
 
 /// Component-space frames stay fixed throughout one solve. Cache their inverses without
 /// regrouping products: reversed joints still invert the value-dependent link as before.
+#[derive(Clone)]
 struct JointFrames {
     a: Mat,
     b: Mat,
@@ -3318,6 +3319,7 @@ fn loop_dof(tree: &Tree, closing: &[u64], asm: &Assembly, vals: &Values, dof: &m
     }
     let linked_joints: BTreeSet<u64> = asm.links.iter().flat_map(|l| [l.a, l.b]).collect();
     let mut single_loops_cache: Option<Vec<SingleLoop>> = None;
+    let mut locked_cache: Option<BTreeSet<u64>> = None;
     let (mut spent, mut counted) = (0usize, 0usize);
     // A pose nearby, when one differs.
     let near = (!candidates.is_empty()).then(|| nearby_pose(tree, &groups, asm, &linked, vals)).filter(|n| n != vals);
@@ -3360,6 +3362,19 @@ fn loop_dof(tree: &Tree, closing: &[u64], asm: &Assembly, vals: &Values, dof: &m
         let need_fallback =
             full.as_ref().is_none_or(|r| r.values.len() > MAX_LOOP_VALUES) || !incident.is_empty() || path.iter().any(|k| relevant.contains(k));
         if !need_fallback {
+            continue;
+        }
+        // Parts the joints of pair after pair hold to the fixed ones don't move, however large
+        // the loop group they are in.
+        let locked = locked_cache.get_or_insert_with(|| {
+            let locked = locked_occurrences(tree, asm, vals, near.as_ref(), &mut spent, &linked);
+            for &held in locked.iter().filter(|o| tree.parent.contains_key(o)) {
+                dof.insert(held, 0);
+                recomputed.insert(held);
+            }
+            locked
+        });
+        if locked.contains(occ) {
             continue;
         }
         counted += 1;
@@ -3407,6 +3422,67 @@ fn loop_dof(tree: &Tree, closing: &[u64], asm: &Assembly, vals: &Values, dof: &m
         }
     }
     recomputed
+}
+
+/// The occurrences proven unable to move, walking out once from the fixed ones: each next one is
+/// locked when the joints between it and a locked one, alone, leave it no motion (the rank check
+/// of [`free_motion`] on just the two). Pairs with a motion link, joints that disagree, or more
+/// values than a count takes on prove nothing.
+fn locked_occurrences(
+    tree: &Tree,
+    asm: &Assembly,
+    vals: &Values,
+    near: Option<&Values>,
+    spent: &mut usize,
+    linked: &BTreeSet<(u64, usize)>,
+) -> BTreeSet<u64> {
+    let mut pairs: BTreeMap<(u64, u64), Vec<u64>> = BTreeMap::new();
+    for (&id, j) in &tree.joints {
+        let (a, b) = (j.a.occurrence, j.b.occurrence);
+        if a != b && tree.frames.contains_key(&id) {
+            // Both ways round, so each side finds the other.
+            pairs.entry((a, b)).or_default().push(id);
+            pairs.entry((b, a)).or_default().push(id);
+        }
+    }
+    let linked_joints: BTreeSet<u64> = asm.links.iter().flat_map(|l| [l.a, l.b]).collect();
+    let mut locked: BTreeSet<u64> = tree.fixed.keys().copied().collect();
+    let mut queue: Vec<u64> = locked.iter().copied().collect();
+    while let Some(from) = queue.pop() {
+        for (&(_, to), ids) in pairs.range((from, 0)..=(from, u64::MAX)) {
+            if *spent > MAX_LOOP_WORK {
+                return locked;
+            }
+            if locked.contains(&to) || ids.len() > MAX_LOOPS || ids.iter().any(|id| linked_joints.contains(id)) {
+                continue;
+            }
+            let Some((&first, closers)) = ids.split_first() else { continue };
+            let (Some(joint), Some(at)) = (tree.joints.get(&first), tree.world(from, vals)) else { continue };
+            let pair = Tree {
+                joints: ids.iter().filter_map(|id| Some((*id, *tree.joints.get(id)?))).collect(),
+                frames: ids.iter().filter_map(|id| Some((*id, tree.frames.get(id)?.clone()))).collect(),
+                fixed: BTreeMap::from([(from, at)]),
+                parent: BTreeMap::from([(to, (from, first, joint.a.occurrence == from))]),
+                order: vec![to],
+            };
+            let around: BTreeSet<u64> = ids.iter().copied().collect();
+            let values = unknowns(&pair, &around, asm, linked, &Held::new());
+            if values.len() > MAX_LOOP_VALUES {
+                continue;
+            }
+            let scale = loop_scale(&pair, &around, vals);
+            let mut gaps = Vec::with_capacity(closers.len() * 9);
+            if closure_gaps(&mut PlacementWorkspace::new(&pair), closers, vals, scale, &mut gaps).is_none() || largest(&gaps) > loose_gap(scale) {
+                continue;
+            }
+            let reach = LoopReach { values, closers: closers.to_vec(), around };
+            if free_motion(&pair, asm, vals, near, spent, &reach, scale, Watched::Occurrence(to)) == Some(0) {
+                locked.insert(to);
+                queue.push(to);
+            }
+        }
+    }
+    locked
 }
 
 /// One closing joint's single loop: `(closing_joint, joints_around, unknown_values)`.

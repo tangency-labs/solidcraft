@@ -1309,3 +1309,65 @@ fn concentric_accepts_semicircular_slot_arc_and_half_cylinder() {
     let moved = place(&s, "Ring", Vec3::new(100.0, 40.0, 5.0));
     assert!((moved.x - 30.0).abs() < 1e-5 && (moved.y - 30.0).abs() < 1e-5, "offset torus aligned: {moved:?}");
 }
+
+/// `blocks` aligned 20 x 10 x 8 blocks, 10 mm apart, the first grounded, each held to the one
+/// below by concentric, distance and parallel. All of it is fixed.
+fn block_stack(blocks: usize) -> Session {
+    let mut s = Session::default();
+    for i in 0..blocks {
+        run(&mut s, "component.create", json!({"name": format!("B{i}")}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 8, "corner": [0, 0, 10 * i]}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+    }
+    let base = occ(&s, "B0");
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    for i in 1..blocks {
+        let (a, b) = (format!("B{}", i - 1), format!("B{i}"));
+        for (kind, key, at, extra) in
+            [("concentric", "axis", "Z", json!({})), ("distance", "plane", "XY", json!({"offset": 10})), ("parallel", "plane", "XZ", json!({}))]
+        {
+            let mut p = json!({"flip": true});
+            if let (Some(p), Some(extra)) = (p.as_object_mut(), extra.as_object()) {
+                p.extend(extra.clone());
+            }
+            constrain(&mut s, kind, json!({"occurrence": a, key: at}), json!({"occurrence": b, key: at}), p);
+        }
+    }
+    s
+}
+
+#[test]
+fn a_redundant_rule_closing_a_long_loop_frees_nothing() {
+    for blocks in [6, 7, 8, 12] {
+        let mut s = block_stack(blocks);
+        let top = format!("B{}", blocks - 1);
+        let r = constrain(
+            &mut s,
+            "parallel",
+            json!({"occurrence": "B0", "plane": "XZ"}),
+            json!({"occurrence": top, "plane": "XZ"}),
+            json!({"flip": true}),
+        );
+        assert!(clean(&r), "{blocks}: {r}");
+        let free: Vec<&Value> = r["dof"].as_array().unwrap().iter().filter(|d| d["dof"] != json!(0)).collect();
+        assert!(free.is_empty(), "{blocks} blocks: {free:?}");
+    }
+}
+
+/// With the top's parallel and the closing one gone, only the top spins, and the large loops that
+/// remain elsewhere prove the rest fixed.
+#[test]
+fn a_long_stack_free_only_at_its_top_says_so() {
+    let mut s = block_stack(8);
+    let close =
+        constrain(&mut s, "parallel", json!({"occurrence": "B0", "plane": "XZ"}), json!({"occurrence": "B7", "plane": "XZ"}), json!({"flip": true}));
+    let closer = close["joint"].clone();
+    let own = s.doc.assembly.joints.iter().rev().nth(1).map(|j| j.id).unwrap();
+    run(&mut s, "joint.delete", json!({"joint": own}));
+    let r = run(&mut s, "joint.solve", json!({}));
+    let free: Vec<&Value> = r["dof"].as_array().unwrap().iter().filter(|d| d["dof"] != json!(0)).collect();
+    assert!(free.is_empty(), "the closer holds the top: {free:?}");
+    let r = run(&mut s, "joint.delete", json!({"joint": closer}));
+    let free: Vec<&Value> = r["dof"].as_array().unwrap().iter().filter(|d| d["dof"] != json!(0)).collect();
+    assert_eq!(free, [&json!({"occurrence": occ(&s, "B7"), "dof": 1})]);
+}
