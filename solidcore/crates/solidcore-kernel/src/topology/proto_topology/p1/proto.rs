@@ -3969,36 +3969,30 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         let vd = if matching.len() == 1 {
             first
         } else {
-            let eval_or_none = |r: Result<Point3>| -> Result<Option<Point3>> {
-                match r {
-                    Ok(pt) => Ok(Some(pt)),
-                    Err(e) if e.is_unported_or_cancelled() => Err(e),
-                    Err(_) => Ok(None),
-                }
-            };
             let mut near = if let Some((c, t)) = curve {
                 match geometry.curve(c) {
-                    Some(crv) => eval_or_none(crv.evaluate_point(k, t))?,
+                    Some(crv) => Some(crv.evaluate_point(k, t)?),
                     None => None,
                 }
             } else {
                 None
             };
             if near.is_none() && pc1.are_parameters_set() {
-                near = eval_or_none(pc1.find_obj_point_3d(k, geometry))?;
+                near = Some(pc1.find_obj_point_3d(k, geometry)?);
             }
             if near.is_none() && pc2.are_parameters_set() {
-                near = eval_or_none(pc2.find_obj_point_3d(k, geometry))?;
+                near = Some(pc2.find_obj_point_3d(k, geometry)?);
             }
+            let Some(target) = near else {
+                return Ok(());
+            };
             let mut chosen = first;
-            if let Some(target) = near {
-                let mut best = BIG_DOUBLE;
-                for &cand in &matching {
-                    let dist = target.distance_squared(self.vd(cand)?.position);
-                    if dist < best {
-                        best = dist;
-                        chosen = cand;
-                    }
+            let mut best = BIG_DOUBLE;
+            for &cand in &matching {
+                let dist = target.distance_squared(self.vd(cand)?.position);
+                if dist < best {
+                    best = dist;
+                    chosen = cand;
                 }
             }
             chosen

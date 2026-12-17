@@ -2673,42 +2673,33 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             } else {
                 let mut pc1_probe = *pc1;
                 let mut pc2_probe = *pc2;
-                match find_position_from_pcs(k, brep, &mut pc1_probe, &mut pc2_probe) {
-                    Ok(found) => {
-                        let new_pos = found.position;
-                        let new_tol = max3(pc1.tolerance(), pc2.tolerance(), self.raw_tolerance());
-                        let factor = if exactly_placed(brep, Some(topo1))
-                            && exactly_placed(brep, Some(topo2))
-                        {
-                            EXACT_TOL_FACTOR
-                        } else {
-                            VD_TOL_FACTOR
-                        };
-                        let limit = self.result_wide_vertex_limit();
-                        let mut closest: Option<(f64, VertexDefId)> = None;
-                        for &vd in &matching {
-                            let v = self.vd_ref(vd)?;
-                            let dist = new_pos.distance(v.position());
-                            let within_combine = dist <= factor * (v.tolerance(k) + new_tol);
-                            let within_limit =
-                                crate::geom::tol::vertex_tol_covering_gap(dist, v.position())
-                                    < limit;
-                            if (within_combine || within_limit)
-                                && closest.is_none_or(|(best, _)| dist < best)
-                            {
-                                closest = Some((dist, vd));
-                            }
-                        }
-                        if closest.is_none()
-                            && self.is_same_edge_face_crossing(k, brep, pv, pc1, pc2)?
-                        {
-                            matching.first().copied()
-                        } else {
-                            closest.map(|(_, vd)| vd)
-                        }
+                let found = find_position_from_pcs(k, brep, &mut pc1_probe, &mut pc2_probe)?;
+                let new_pos = found.position;
+                let new_tol = max3(pc1.tolerance(), pc2.tolerance(), self.raw_tolerance());
+                let factor =
+                    if exactly_placed(brep, Some(topo1)) && exactly_placed(brep, Some(topo2)) {
+                        EXACT_TOL_FACTOR
+                    } else {
+                        VD_TOL_FACTOR
+                    };
+                let limit = self.result_wide_vertex_limit();
+                let mut closest: Option<(f64, VertexDefId)> = None;
+                for &vd in &matching {
+                    let v = self.vd_ref(vd)?;
+                    let dist = new_pos.distance(v.position());
+                    let within_combine = dist <= factor * (v.tolerance(k) + new_tol);
+                    let within_limit =
+                        crate::geom::tol::vertex_tol_covering_gap(dist, v.position()) < limit;
+                    if (within_combine || within_limit)
+                        && closest.is_none_or(|(best, _)| dist < best)
+                    {
+                        closest = Some((dist, vd));
                     }
-                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                    Err(_) => matching.first().copied(),
+                }
+                if closest.is_none() && self.is_same_edge_face_crossing(k, brep, pv, pc1, pc2)? {
+                    matching.first().copied()
+                } else {
+                    closest.map(|(_, vd)| vd)
                 }
             };
             if let Some(vd) = reuse {
