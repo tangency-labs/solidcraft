@@ -182,18 +182,20 @@ fn triangle_limit() -> usize {
 /// Most faces a too-finely-meshed refusal names.
 const NAMED_FACES: usize = 3;
 
-/// Why `mesh` of body `name` (placed at `place`) is too big to check, naming its counts, the
-/// limits, the chord it was meshed to and the faces with the most triangles.
-fn too_finely_meshed(setup: BodySetup, name: &str, place: &str, mesh: &Mesh, chord: f64, limit: usize) -> crate::EngineError {
-    let (triangles, vertices) = (mesh.triangles.len(), mesh.positions.len());
+/// A body's contact mesh past the limits: its triangle and vertex counts, and its faces with
+/// the most triangles (face index, triangles), most first.
+struct MeshCounts {
+    triangles: usize,
+    vertices: usize,
+    faces: Vec<(u32, usize)>,
+}
+
+/// Why body `name` (placed at `place`), meshed to `chord`, is too big to check, naming its
+/// counts, the limits and the faces with the most triangles.
+fn too_finely_meshed(setup: BodySetup, name: &str, place: &str, counts: &MeshCounts, chord: f64, limit: usize) -> crate::EngineError {
+    let MeshCounts { triangles, vertices, faces } = counts;
     let size = vertices.saturating_add(triangles.saturating_mul(4));
-    let mut per_face: BTreeMap<u32, usize> = BTreeMap::new();
-    for face in &mesh.tri_face {
-        *per_face.entry(*face).or_default() += 1;
-    }
-    let mut faces: Vec<(u32, usize)> = per_face.into_iter().collect();
-    faces.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    let faces = faces.iter().take(NAMED_FACES).map(|(face, n)| format!("face {face}: {n}")).collect::<Vec<_>>().join(", ");
+    let faces = faces.iter().map(|(face, n)| format!("face {face}: {n}")).collect::<Vec<_>>().join(", ");
     let faces = if faces.is_empty() { String::new() } else { format!("; most triangles on {faces}") };
     let what = match setup {
         BodySetup::Sweep => "contact sweep",
@@ -212,7 +214,15 @@ fn contact_mesh(body: &solidcraft_doc::ModelBody, setup: BodySetup, place: &dyn 
     let mesh = body.body.mesh(&solidcraft_kernel::MeshTolerance::chord(tolerance))?;
     let limit = triangle_limit();
     if mesh.triangles.len() > limit || mesh.positions.len().saturating_add(mesh.triangles.len().saturating_mul(4)) > MAX_MESH_SIZE {
-        return Err(too_finely_meshed(setup, &body.name, &place(), &mesh, tolerance, limit));
+        let mut per_face: BTreeMap<u32, usize> = BTreeMap::new();
+        for face in &mesh.tri_face {
+            *per_face.entry(*face).or_default() += 1;
+        }
+        let mut faces: Vec<(u32, usize)> = per_face.into_iter().collect();
+        faces.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        faces.truncate(NAMED_FACES);
+        let counts = MeshCounts { triangles: mesh.triangles.len(), vertices: mesh.positions.len(), faces };
+        return Err(too_finely_meshed(setup, &body.name, &place(), &counts, tolerance, limit));
     }
     let extent = mesh.bounds().size();
     // Whole-body widths along bounded distinct facet normals catch tilted
