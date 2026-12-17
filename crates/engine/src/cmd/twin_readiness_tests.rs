@@ -537,3 +537,58 @@ fn a_cap_that_is_reached_is_reported() {
     assert_eq!(r["caps"], json!([]), "{r}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn rigid_group_underconstraint_flags_every_member_outside_ground() {
+    let mut s = Session::default();
+    part(&mut s, "Base", [0.0, 0.0, 0.0], "Steel");
+    part(&mut s, "Link", [20.0, 0.0, 0.0], "Steel");
+    part(&mut s, "Slider", [40.0, 0.0, 0.0], "Steel");
+    ground(&mut s, "Base");
+    pin(&mut s, "parallel", "Align", "Base", "Link", [10.0, 5.0, 5.0], [0.0, 0.0, 1.0]);
+    pin(&mut s, "rigid", "Weld", "Link", "Slider", [30.0, 5.0, 5.0], [0.0, 0.0, 1.0]);
+    let r = readiness(&mut s);
+    assert_eq!(r["ready"], false, "{r}");
+    assert_eq!(r["levels"][0]["motion"]["unconstrained_occurrences"], 2, "{r}");
+    let flagged: Vec<&str> = r["issues"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|i| i["kind"] == "underconstrained_occurrence")
+        .filter_map(|i| i["what"].as_str())
+        .collect();
+    assert_eq!(flagged.len(), 2, "{r}");
+    assert!(flagged.iter().any(|w| w.contains("Link")) && flagged.iter().any(|w| w.contains("Slider")), "{r}");
+}
+
+#[test]
+fn motion_link_hints_stop_within_pair_budget_on_many_joints() {
+    let mut s = Session::default();
+    part(&mut s, "Base", [0.0, 0.0, 0.0], "Steel");
+    part(&mut s, "Arm", [20.0, 0.0, 0.0], "Steel");
+    part(&mut s, "Slide", [40.0, 0.0, 0.0], "Steel");
+    ground(&mut s, "Base");
+    for i in 0..101 {
+        pin(&mut s, "revolute", &format!("Hinge{i}"), "Base", "Arm", [15.0, 5.0, 0.0], [0.0, 0.0, 1.0]);
+        pin(&mut s, "slider", &format!("Rail{i}"), "Base", "Slide", [35.0, 5.0, 0.0], [1.0, 0.0, 0.0]);
+    }
+    let r = serde_json::to_value(report(&s, &params(), Limits { issues: 20_000, hints: 20_000, ..LIMITS }).unwrap()).unwrap();
+    let hints: Vec<&Value> = r["caps"].as_array().unwrap().iter().filter(|c| c["kind"] == "motion_link_hints").collect();
+    assert_eq!(hints.len(), 1, "{r}");
+    assert!(hints[0]["detail"].as_str().unwrap().contains("10000"), "{r}");
+    assert_eq!(r["levels"][0]["motion"]["motion_link_hints"], 10_000, "{r}");
+    assert_eq!(r["issues"].as_array().unwrap().iter().filter(|i| i["kind"] == "missing_motion_link").count(), 10_000, "{r}");
+}
+
+#[test]
+fn a_copy_of_a_default_material_file_given_another_material_has_diverged() {
+    let dir = temp("diverged-default");
+    let path = dir.join("plate.sc");
+    save_plate(&path, 10.0, "Default");
+    let (mut s, comp) = linked(&path);
+    run(&mut s, "material.assign", json!({"bodies": ["Plate"], "material": "Copper"}));
+    let r = readiness(&mut s);
+    assert_eq!(kinds(&r, "links"), ["diverged_link"], "{r}");
+    assert_eq!(issue(&r, "diverged_link")["where"]["component"], comp, "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

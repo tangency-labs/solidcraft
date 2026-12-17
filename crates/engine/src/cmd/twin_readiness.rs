@@ -660,22 +660,30 @@ fn report(s: &Session, params: &TwinReadinessParams, limits: Limits) -> Result<T
         }
         false
     };
+    const MAX_MOTION_LINK_PAIRS: usize = 10_000;
     let mut hinted: BTreeSet<(u64, u64)> = BTreeSet::new();
     let mut hint_total = 0usize;
-    for (base, (turns, slides)) in &by_base {
+    let mut pairs_checked = 0usize;
+    let mut pairs_capped = false;
+    'pairs: for (base, (turns, slides)) in &by_base {
         for turn in turns {
             for slide in slides {
                 let (turned, slid) = (turn.b.occurrence, slide.b.occurrence);
                 let level = ctx.level_of(turned);
-                if turned == slid || !ctx.covered(level) || connected(*base, turned, slid) {
+                if turned == slid || !ctx.covered(level) {
                     continue;
                 }
-                if !hinted.insert((turn.id, slide.id)) {
+                if pairs_checked >= MAX_MOTION_LINK_PAIRS {
+                    pairs_capped = true;
+                    break 'pairs;
+                }
+                pairs_checked += 1;
+                if connected(*base, turned, slid) || !hinted.insert((turn.id, slide.id)) {
                     continue;
                 }
                 hint_total += 1;
                 if hint_total > limits.hints {
-                    continue;
+                    break 'pairs;
                 }
                 accs.entry(level).or_default().motion.motion_link_hints += 1;
                 let mut f = ctx.found(
@@ -699,13 +707,13 @@ fn report(s: &Session, params: &TwinReadinessParams, limits: Limits) -> Result<T
             }
         }
     }
-    if hint_total > limits.hints {
-        caps.push(CapReached {
-            kind: CapKind::MotionLinkHints,
-            limit: limits.hints,
-            found: hint_total,
-            detail: format!("{} more hints were not made", hint_total.saturating_sub(limits.hints)),
-        });
+    if hint_total > limits.hints || pairs_capped {
+        let detail = if pairs_capped {
+            format!("stopped after checking {MAX_MOTION_LINK_PAIRS} joint pairs")
+        } else {
+            format!("{} more hints were not made", hint_total.saturating_sub(limits.hints))
+        };
+        caps.push(CapReached { kind: CapKind::MotionLinkHints, limit: limits.hints, found: hint_total, detail });
     }
 
     // Link health: stale files, copies that differ, and the joints a linked design keeps to itself.
@@ -844,10 +852,9 @@ fn report(s: &Session, params: &TwinReadinessParams, limits: Limits) -> Result<T
             let kept = link.tree.as_ref().into_iter().flat_map(|tree| tree.components.values().copied());
             let owners_here: BTreeSet<u64> = std::iter::once(comp).chain(kept).collect();
             for body in owners_here.iter().filter_map(|owner| bodies_by_owner.get(owner)).flatten().copied() {
-                if design.materials.contains_key(body)
-                    && doc.body_material(body) != design.body_material(body)
-                    && !differing.iter().any(|d| d == body)
-                {
+                let in_file = design.materials.contains_key(body)
+                    || design.features.iter().any(|f| !f.suppressed && f.body_names.iter().chain(&f.kept_names).any(|n| n == body));
+                if in_file && doc.body_material(body) != design.body_material(body) && !differing.iter().any(|d| d == body) {
                     differing.push(body.to_string());
                 }
             }
