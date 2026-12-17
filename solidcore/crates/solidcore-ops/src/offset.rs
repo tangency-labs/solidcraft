@@ -141,6 +141,22 @@ pub fn certified_offset_net(
     }
 }
 
+/// Whether the offsets by `distance` of the B-spline `net`'s two sides meet within `tolerance`
+/// across each of its interior knots of multiplicity its degree, proved in exact Bernstein
+/// arithmetic ([`solidcore::offset::construction::sheets::c0_joints_meet`]): the net is
+/// tangent continuous there closely enough that an offset of it is one surface, not a crease.
+/// `false` for a distance that is not finite or a tolerance that is not positive.
+///
+/// # Errors
+/// The kernel's: a net whose knots or patches cannot be read.
+pub fn offset_joints_meet(
+    net: &solidcore::nurbs::srf_basic::Surface,
+    distance: f64,
+    tolerance: f64,
+) -> solidcore::Result<bool> {
+    solidcore::offset::construction::sheets::c0_joints_meet(net, distance, tolerance)
+}
+
 /// (#18568) For a shell that failed without saying why: where a face of `b` has an outline
 /// that touches itself. That is a loop that passes through one vertex twice (not a seam's end),
 /// or a vertex of one loop that is a vertex of another loop of the face too, or lies on one of
@@ -592,6 +608,9 @@ fn replace_closed(
     made: Brep,
     expect: Expect,
 ) -> solidcore::Result<Result<()>> {
+    // (a runaway offset fit raises the body's tolerance: its other faces are stated at it)
+    let mut made = made;
+    solidcore::topology::face::p3::raise_faces_to_body_tolerance(&mut made)?;
     Ok(finish_closed(k, made, expect)?.map(|r| *b = r))
 }
 
