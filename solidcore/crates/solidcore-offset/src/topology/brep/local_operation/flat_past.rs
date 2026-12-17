@@ -326,6 +326,29 @@ impl Moved<'_> {
         }
     }
 
+    /// The moved face that the cap `g` of a piece of the layer comes from, of the `feet` that
+    /// piece stands on: the only one, or where a rung joins several, the one `g` lies straight
+    /// behind (the first where it lies behind none).
+    fn foot_of(
+        &self,
+        k: &Kernel,
+        b: &mut Brep,
+        part: &mut Brep,
+        g: FaceId,
+        feet: &[FaceId],
+    ) -> Result<Option<FaceId>> {
+        if feet.len() > 1 {
+            let p = face_ops::calculate_an_internal_point(k, part, g)?;
+            let p = p - self.n * (p - self.origin).dot(self.n);
+            for &f in feet {
+                if point_on_face(k, b, f, p, self.tol)?.is_some() {
+                    return Ok(Some(f));
+                }
+            }
+        }
+        Ok(feet.first().copied())
+    }
+
     /// `b` with every face marked as itself.
     fn marked(&self, b: &Brep) -> Result<Brep> {
         let mut out = b.clone_standing_for_self()?;
@@ -424,20 +447,23 @@ enum Stand {
     Not,
 }
 
-/// Gives the far faces of `tool` (its caps) the attributes of the moved face `from`, and
-/// leaves them marked; whether it has any.
-fn cap(k: &mut Kernel, b: &Brep, from: FaceId, tool: &mut Brep) -> Result<bool> {
-    let pairs: Vec<_> = bp1::faces(tool, None)?
-        .into_iter()
-        .filter(|&g| mark(tool, g) == Some(CAP))
-        .map(|g| (EntityRef::Face(from), EntityRef::Face(g)))
+/// The far faces (caps) among the faces `of` a tool.
+fn caps(tool: &Brep, of: &[FaceId]) -> Vec<FaceId> {
+    let far = of.iter().copied();
+    far.filter(|&g| mark(tool, g) == Some(CAP)).collect()
+}
+
+/// Gives the caps of `tool`, all of them in `pairs` after the moved face each comes from, the
+/// attributes of those faces, and leaves them marked; whether it has any.
+fn cap(k: &mut Kernel, b: &Brep, pairs: &[(FaceId, FaceId)], tool: &mut Brep) -> Result<bool> {
+    let copies: Vec<_> = pairs
+        .iter()
+        .map(|&(from, g)| (EntityRef::Face(from), EntityRef::Face(g)))
         .collect();
-    crate::offset::offset_executive::p2::copy_local_sweep_attributes(k, b, &pairs, tool)?;
+    crate::offset::offset_executive::p2::copy_local_sweep_attributes(k, b, &copies, tool)?;
     // (the copy leaves the tool only what it copied: its caps are marked again)
-    for (_, cap) in &pairs {
-        if let EntityRef::Face(g) = *cap {
-            set_mark(tool, g, CAP)?;
-        }
+    for &(_, g) in pairs {
+        set_mark(tool, g, CAP)?;
     }
     Ok(!pairs.is_empty())
 }
@@ -460,14 +486,16 @@ enum Found {
 fn own_part(k: &mut Kernel, b: &mut Brep, m: &Moved<'_>, layer: &Brep) -> Result<Found> {
     let mut part = boolean_intersection(k, m.marked(b)?, layer.clone_standing_for_self()?)?;
     let mut drop: Vec<FaceId> = Vec::new();
-    let mut from = None;
+    let mut stands = false;
+    let mut pairs = Vec::new();
     for piece in pieces(&part)? {
-        let mut on = None;
+        let mut feet = Vec::new();
         let mut beyond = false;
         let mut level = false;
         for &g in &piece {
             match m.stands_on(k, b, &mut part, g)? {
-                Stand::On(f) => on = on.or(Some(f)),
+                Stand::On(f) if feet.contains(&f) => {}
+                Stand::On(f) => feet.push(f),
                 Stand::Off => beyond = true,
                 Stand::Not => {
                     level = level
@@ -477,16 +505,26 @@ fn own_part(k: &mut Kernel, b: &mut Brep, m: &Moved<'_>, layer: &Brep) -> Result
                 }
             }
         }
-        match on {
-            None => drop.extend_from_slice(&piece),
-            Some(_) if beyond => return Ok(Found::Next),
-            Some(_) if level => return Ok(Found::Answer(Some(FlatPast::RunsOver))),
-            Some(f) => from = from.or(Some(f)),
+        if feet.is_empty() {
+            drop.extend_from_slice(&piece);
+            continue;
+        }
+        if beyond {
+            return Ok(Found::Next);
+        }
+        if level {
+            return Ok(Found::Answer(Some(FlatPast::RunsOver)));
+        }
+        stands = true;
+        for g in caps(&part, &piece) {
+            if let Some(from) = m.foot_of(k, b, &mut part, g, &feet)? {
+                pairs.push((from, g));
+            }
         }
     }
-    let Some(from) = from else {
+    if !stands {
         return Ok(Found::Next);
-    };
+    }
     if !drop.is_empty() {
         let editing = part.editing_enabled();
         part.set_editing_enabled(true);
@@ -495,7 +533,7 @@ fn own_part(k: &mut Kernel, b: &mut Brep, m: &Moved<'_>, layer: &Brep) -> Result
         removed?;
         part.refresh_cached_topology();
     }
-    if !cap(k, b, from, &mut part)? {
+    if !cap(k, b, &pairs, &mut part)? {
         let largest = reach_of(k, m, &[&part])?;
         return Ok(Found::Answer(Some(FlatPast::NothingLeft { largest })));
     }
@@ -756,7 +794,9 @@ fn cells_on(k: &mut Kernel, b: &mut Brep, m: &Moved<'_>, layer: Brep, reach: f64
     let mut capped = false;
     let mut out = Vec::new();
     for (mut cell, from) in standing {
-        capped = cap(k, b, from, &mut cell)? || capped;
+        let far = caps(&cell, &bp1::faces(&cell, None)?);
+        let pairs: Vec<_> = far.into_iter().map(|g| (from, g)).collect();
+        capped = cap(k, b, &pairs, &mut cell)? || capped;
         out.push(cell);
     }
     if !capped {

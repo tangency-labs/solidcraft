@@ -18474,6 +18474,87 @@ fn the_largest_move_named_for_a_leaning_flat_is_one_it_can_make() {
     }
 }
 
+/// The `ids::MARK` attributes of the faces of `b` in the plane y = `y`, those on the side
+/// x < 0 first. With `set` each is first given its own: 1 on that side, 2 on the other.
+fn side_marks(b: &Body, y: f64, set: bool) -> Vec<(bool, Vec<Option<i64>>)> {
+    use solidcore::geom::attribute::{ids, Attribute, Behavior};
+    use solidcore::EntityRef;
+    let o = order(b);
+    let k = Kernel::default();
+    let mut out = Vec::new();
+    for i in faces_at_y(b, &o, y) {
+        let mut brep = b.lock();
+        let e = EntityRef::Face(o.faces[i]);
+        let right = face_bounding_box(&k, &brep, o.faces[i], true)
+            .unwrap()
+            .min()
+            .x
+            > 0.0;
+        if set {
+            let own = Attribute::long(ids::MARK, 1 + i64::from(right), Behavior::Copy);
+            brep.add_attribute(e, own).unwrap();
+        }
+        let marks = brep.entity_attributes(e).into_iter();
+        let marks = marks.filter(|(_, a)| a.attribute_id() == ids::MARK);
+        out.push((right, marks.map(|(_, a)| a.long_value()).collect()));
+    }
+    out.sort();
+    out
+}
+
+/// (#33705) Two legs under one bridge, each leg's bottom (y = 0) with a mark of its own, both
+/// bottoms moved in 5: each leg's new end carries the mark of its own bottom, whichever is
+/// picked first. Once each leg has a dovetail foot (bottom 10 wide, its sides leaning out to 16
+/// at y = 3), which goes with the neck's first 2; once the legs are plain and a round rung
+/// joins them inside the layer, which is then one piece with two ends.
+#[test]
+fn each_of_two_flats_moved_in_keeps_its_own_attributes() {
+    all_fixes();
+    let op = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    let leg = |at: f64, y: f64| make_box([at - 2.0, y, 0.0], [4.0, 6.0 - y, 10.0]).unwrap();
+    let on_neck = |at: f64| {
+        let mut foot = make_box([at - 8.0, 0.0, 0.0], [16.0, 3.0, 10.0]).unwrap();
+        for (side, turn) in [(5.0, -PI / 4.0), (-5.0, PI / 4.0)] {
+            let from = if side > 0.0 { side } else { side - 20.0 };
+            let cut = make_box([at + from, -10.0, -1.0], [20.0, 20.0, 12.0]).unwrap();
+            let hinge = [at + side, 0.0, 0.0];
+            cut.transform(&crate::affine::rotation(hinge, [0.0, 0.0, 1.0], turn).unwrap())
+                .unwrap();
+            foot = op(foot, cut, crate::BooleanOp::Subtract);
+        }
+        op(foot, leg(at, 3.0), crate::BooleanOp::Union)
+    };
+    let rung = || {
+        let r = make_cylinder([-5.0, 2.5, -14.0], 1.0, 28.0).unwrap();
+        r.transform(&crate::affine::rotation([0.0; 3], [0.0, 1.0, 0.0], PI / 2.0).unwrap())
+            .unwrap();
+        r
+    };
+    for (joined, swapped) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut b = make_box([-30.0, 6.0, 0.0], [60.0, 5.0, 10.0]).unwrap();
+        for at in [-15.0, 15.0] {
+            let one = if joined { leg(at, 0.0) } else { on_neck(at) };
+            b = op(b, one, crate::BooleanOp::Union);
+        }
+        if joined {
+            b = op(b, rung(), crate::BooleanOp::Union);
+        }
+        let want = vec![(false, vec![Some(1)]), (true, vec![Some(2)])];
+        assert_eq!(side_marks(&b, 0.0, true), want, "the bottoms as made");
+        let o = order(&b);
+        let mut feet = faces_at_y(&b, &o, 0.0);
+        if swapped {
+            feet.reverse();
+        }
+        offset_faces(&b, &o, &feet, -5.0).unwrap();
+        assert!(b.check(crate::CheckLevel::All).unwrap().is_valid());
+        // (the bridge, and each leg's last 1)
+        assert!(rel(volume(&b), 3000.0 + 2.0 * 40.0) < 1e-9);
+        let got = side_marks(&b, 5.0, false);
+        assert_eq!(got, want, "joined {joined}, swapped {swapped}");
+    }
+}
+
 /// (#33705) Where the general move moves a flat, the second way alone gives the same body:
 /// the bolt's flat short of the shaft and the bore, a block's side.
 #[test]
