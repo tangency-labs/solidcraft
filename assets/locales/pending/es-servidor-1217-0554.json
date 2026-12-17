@@ -13,7 +13,7 @@
     "dialog.intended_marked": "Guardado como intencionado: {pair}",
     "dialog.intended_pair": "Par",
     "dialog.intended_reason": "Por qué es intencionado",
-    "dialog.intended_reason_hint": "soldado a su pista",
+    "dialog.intended_reason_hint": "soldado a su pastilla",
     "dialog.intended_session": "Declarado intencionado solo para esta sesión (inspect.interference exclude_pairs); no se guarda en el diseño",
     "dialog.intended_unmark": "Desmarcar",
     "parameters.export.only_dimensions_many": "No hay parámetros de usuario que exportar. Este diseño tiene {count} parámetros de cota (de operación o de boceto), que la exportación no escribe; añada parámetros de usuario en la ventana Parámetros para exportarlos.",
