@@ -409,7 +409,7 @@ pub(crate) fn trace(
         x_axis: [x.x, x.y, x.z],
         y_axis: [y.x, y.y, y.z],
     };
-    let Some(mut section) = measure::section(k, b, &frame) else {
+    let Some(mut section) = measure::section_for_paired_riser(k, b, &frame) else {
         return Ok(None);
     };
     let scale = len

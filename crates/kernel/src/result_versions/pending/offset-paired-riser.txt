@@ -1,0 +1,1 @@
+offset: rebuild Move/Offset Faces put-back rounds that can consume a straight-prism riser with the paired-riser construction

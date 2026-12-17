@@ -14,8 +14,8 @@
 //!   pair of rows a translation along the direction within its hull's bound). Each wall stands
 //!   on cap edges at both levels (its support read in the frame is the cap's), its other edges
 //!   lines along the direction.
-//! - **The section:** the caps' loops matched one to one; a simple line/arc outline of
-//!   winding one with separated round holes.
+//! - **The section:** the caps' loops matched one to one; a convex straight outline or a circle
+//!   with separated round holes. The paired-riser query separately admits simple line/arc outlines.
 //! - **The volume:** the section's area interval, widened by the strip the corridor allows,
 //!   times the height's interval.
 //!
@@ -607,7 +607,20 @@ struct FaceInfo {
     walk: Walk,
 }
 
+type MaterialCheck = fn(&[CapLoop], f64, &mut usize) -> Option<()>;
+
 fn certificate(k: &Kernel, b: &Brep, size: f64, frame: &Frame, tol: f64) -> Option<Certificate> {
+    certificate_with_material(k, b, size, frame, tol, separated_material)
+}
+
+fn certificate_with_material(
+    k: &Kernel,
+    b: &Brep,
+    size: f64,
+    frame: &Frame,
+    tol: f64,
+    material: MaterialCheck,
+) -> Option<Certificate> {
     if !brep_is_manifold_solid(b).ok()? {
         return None;
     }
@@ -788,7 +801,7 @@ fn certificate(k: &Kernel, b: &Brep, size: f64, frame: &Frame, tol: f64) -> Opti
     if count > 8192 || area.lo <= 0.0 {
         return None;
     }
-    separated_material(&loops, corridor * 16.0, &mut pair_work)?;
+    material(&loops, corridor * 16.0, &mut pair_work)?;
     // each boundary's corridor adds at most a two-sided strip and four end discs
     #[allow(clippy::cast_precision_loss)]
     let strip = 2.0 * length * corridor + 4.0 * PI * count as f64 * corridor * corridor;
@@ -810,8 +823,84 @@ fn certificate(k: &Kernel, b: &Brep, size: f64, frame: &Frame, tol: f64) -> Opti
     })
 }
 
-/// One simple line/arc outer loop of winding one, with separated circular holes inside it.
+/// The material the separation proof covers: one outer loop, a convex straight outline or a
+/// circle, with separated circular holes inside it.
 fn separated_material(loops: &[CapLoop], clearance: f64, work: &mut usize) -> Option<()> {
+    let mut outers = loops.iter().filter(|l| l.area.lo > 0.0);
+    let outer = outers.next()?;
+    if outers.next().is_some() {
+        return None;
+    }
+    let outer_circle = circle(&outer.segments, clearance);
+    if outer_circle.is_none() {
+        *work = work.checked_sub(outer.segments.len().checked_mul(outer.segments.len())?)?;
+        for s in &outer.segments {
+            let Seg2::Line { a, b } = *s else { return None };
+            let delta = b - a;
+            if delta.length() <= clearance {
+                return None;
+            }
+            for t in &outer.segments {
+                if cross2(delta, t.start() - a) < -clearance * delta.length() {
+                    return None;
+                }
+            }
+        }
+        let mut turn = 0.0;
+        let mut angular_error = 0.0;
+        let next = outer.segments.iter().cycle().skip(1);
+        for (i, (s, nx)) in outer.segments.iter().zip(next).enumerate() {
+            let Seg2::Line { a, b } = *s else { return None };
+            let x = b - a;
+            let y = nx.end() - nx.start();
+            turn += det::atan2(cross2(x, y), x.dot(y));
+            angular_error += clearance * 8.0 / x.length() + 256.0 * f64::EPSILON;
+            for (j, t) in outer.segments.iter().enumerate() {
+                if i != j && a.distance(t.start()) <= clearance {
+                    return None;
+                }
+            }
+        }
+        if angular_error > 1e-3 || (turn - TAU).abs() > angular_error {
+            return None;
+        }
+    }
+    let mut holes: Vec<(Point2, f64)> = Vec::new();
+    for lp in loops {
+        if std::ptr::eq(lp, outer) {
+            continue;
+        }
+        if lp.area.hi >= 0.0 {
+            return None;
+        }
+        let (center, radius) = circle(&lp.segments, clearance)?;
+        if let Some((c, r)) = outer_circle {
+            if center.distance(c) + radius + clearance >= r {
+                return None;
+            }
+        } else {
+            *work = work.checked_sub(outer.segments.len())?;
+            for s in &outer.segments {
+                let Seg2::Line { a, b } = *s else { return None };
+                if cross2(b - a, center - a) / (b - a).length() <= radius + clearance {
+                    return None;
+                }
+            }
+        }
+        *work = work.checked_sub(holes.len())?;
+        if holes
+            .iter()
+            .any(|(c, r)| center.distance(*c) <= radius + r + clearance)
+        {
+            return None;
+        }
+        holes.push((center, radius));
+    }
+    Some(())
+}
+
+/// One simple line/arc outer loop of winding one, with separated circular holes inside it.
+fn paired_riser_material(loops: &[CapLoop], clearance: f64, work: &mut usize) -> Option<()> {
     let mut outers = loops.iter().filter(|l| l.area.lo > 0.0);
     let outer = outers.next()?;
     if outers.next().is_some() {
@@ -1634,6 +1723,22 @@ pub(crate) fn body_size(b: &Brep) -> Option<f64> {
 /// budget run out: never a guess.
 #[must_use]
 pub fn section(k: &Kernel, b: &Brep, frame: &Frame) -> Option<PrismSection> {
+    section_with_material(k, b, frame, separated_material)
+}
+
+/// A uniform prism section with a simple line/arc outline for the paired-riser construction.
+/// This does not widen the shared section or equivalence certificate.
+#[must_use]
+pub fn section_for_paired_riser(k: &Kernel, b: &Brep, frame: &Frame) -> Option<PrismSection> {
+    section_with_material(k, b, frame, paired_riser_material)
+}
+
+fn section_with_material(
+    k: &Kernel,
+    b: &Brep,
+    frame: &Frame,
+    material: MaterialCheck,
+) -> Option<PrismSection> {
     if !super::profile::frame_is_orthonormal(frame) {
         return None;
     }
@@ -1660,7 +1765,7 @@ pub fn section(k: &Kernel, b: &Brep, frame: &Frame) -> Option<PrismSection> {
         x_axis: frame.x_axis,
         y_axis: frame.y_axis,
     };
-    let c = certificate(k, b, size, &local, tol)?;
+    let c = certificate_with_material(k, b, size, &local, tol, material)?;
     let shift = to_local(frame, origin);
     let level = height(frame, origin);
     let (o, _, _, _) = axes(frame);
@@ -1847,7 +1952,7 @@ mod tests {
     }
 
     #[test]
-    fn stepped_line_and_arc_sections_have_separated_material() {
+    fn stepped_line_and_arc_sections_have_paired_riser_material() {
         let p = |x: f64, y: f64| Point2::new(x, y);
         let corners = [
             p(0.0, 0.0),
@@ -1891,8 +1996,12 @@ mod tests {
             area: Interval::enclosing(277.25 * PI / 4.0, 1e-8).unwrap(),
         };
         for outer in [planar, radial] {
+            // Each outline has a re-entrant step: it is outside the shared certificate.
             assert!(
-                separated_material(std::slice::from_ref(&outer), 1e-6, &mut 16_000_000).is_some()
+                separated_material(std::slice::from_ref(&outer), 1e-6, &mut 16_000_000).is_none()
+            );
+            assert!(
+                paired_riser_material(std::slice::from_ref(&outer), 1e-6, &mut 16_000_000).is_some()
             );
             for (center, radius, accepted) in [
                 (p(5.0, 1.5), 1.0, true),
@@ -1909,7 +2018,7 @@ mod tests {
                     area: Interval::enclosing(-PI * radius * radius, 1e-8).unwrap(),
                 };
                 assert_eq!(
-                    separated_material(&[outer.clone(), hole], 1e-6, &mut 16_000_000).is_some(),
+                    paired_riser_material(&[outer.clone(), hole], 1e-6, &mut 16_000_000).is_some(),
                     accepted
                 );
             }
