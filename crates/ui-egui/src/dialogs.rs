@@ -10655,12 +10655,23 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 }
                 if matches!(style, Some("variable" | "spline")) {
                     // The start radius goes at one end of the first edge (Swap Ends: the other).
-                    let ends = sels(d, 0).iter().find_map(|x| match x {
-                        Sel::Edge { body, index, .. } => {
-                            st.body(body).and_then(|b| b.mesh().edges.get(*index).and_then(|e| Some((*e.first()?, *e.last()?))))
-                        }
-                        _ => None,
-                    });
+                    // With faces alone picked, the first edge the first face rounds (#34073).
+                    let ends_of =
+                        |body: &str, index: usize| st.body(body).and_then(|b| b.mesh().edges.get(index).and_then(|e| Some((*e.first()?, *e.last()?))));
+                    let ends = sels(d, 0)
+                        .iter()
+                        .find_map(|x| match x {
+                            Sel::Edge { body, index, .. } => ends_of(body, *index),
+                            _ => None,
+                        })
+                        .or_else(|| {
+                            sels(d, 0).iter().find_map(|x| match x {
+                                Sel::Face { body, index, .. } => {
+                                    st.body(body).and_then(|b| face_round_edges(b, *index).into_iter().find_map(|e| ends_of(body, e)))
+                                }
+                                _ => None,
+                            })
+                        });
                     let swap = d.extra.get("swap_ends").and_then(Value::as_bool).unwrap_or(false);
                     if let Some((a, b)) = ends {
                         p["start"] = pt(if swap { b } else { a });
