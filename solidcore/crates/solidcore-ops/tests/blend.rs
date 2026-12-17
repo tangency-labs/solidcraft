@@ -27106,7 +27106,8 @@ fn leaning_rim_setbacks(chamfer: impl Fn(&Body, usize)) -> ([f64; 2], [f64; 2]) 
         .collect();
     let on_wall: Vec<usize> = (0..samples.len())
         .filter(|&i| {
-            samples[i].iter().all(|p| (off_axis(*p) - 8.0).abs() < 1e-7)
+            // on the cylinder to its tolerance (a rail is fitted within it)
+            samples[i].iter().all(|p| (off_axis(*p) - 8.0).abs() < 1e-6)
                 && samples[i][1][2] < -1e-3
                 && samples[i][1][2] > -9.0
         })

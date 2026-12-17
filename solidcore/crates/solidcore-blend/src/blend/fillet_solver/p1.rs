@@ -805,10 +805,7 @@ impl FilletSolver {
     /// offset ratio ([`FilletSolver::station_ratio`], set by the solve that found `tsect`) in
     /// its second user double, after the radius, so that setting the offsets up from the point
     /// later puts rail 1's where the solve did.
-    pub(crate) fn stamp_station_ratio(
-        &self,
-        tsect: &mut TsectPnt,
-    ) {
+    pub(crate) fn stamp_station_ratio(&self, tsect: &mut TsectPnt) {
         if self.station_setbacks().is_some_and(|[a, b]| a != b) {
             if let Some(slot) = tsect.user_doubles.get_mut(1) {
                 *slot = self.station_ratio;
@@ -818,10 +815,7 @@ impl FilletSolver {
 
     /// The station's offset ratio a point found by the solve carries
     /// ([`FilletSolver::stamp_station_ratio`]), where two different station setbacks are held.
-    pub(crate) fn station_ratio_of(
-        &self,
-        tsect: &TsectPnt,
-    ) -> Option<f64> {
+    pub(crate) fn station_ratio_of(&self, tsect: &TsectPnt) -> Option<f64> {
         if !self.station_setbacks().is_some_and(|[a, b]| a != b) {
             return None;
         }
@@ -830,26 +824,6 @@ impl FilletSolver {
             .get(1)
             .copied()
             .filter(|r| r.is_finite() && *r > 0.0)
-    }
-
-    /// Rail 1's offset over rail 0's for the station setbacks at inward unit normals whose dot
-    /// is `p` (`1` for equal setbacks or none).
-    ///
-    /// # Errors
-    ///
-    /// Those of [`crate::surface::procedural_blend::chamfer::ChamferDefinition::station_offsets`].
-    pub(crate) fn station_ratio_at(&self, p: f64) -> Result<f64> {
-        match self.station_setbacks() {
-            Some([a, b]) if a != b => {
-                let ([r1, r2], _) =
-                    crate::surface::procedural_blend::chamfer::ChamferDefinition::station_offsets(
-                        [a, b],
-                        p,
-                    )?;
-                Ok(r2 / r1)
-            }
-            _ => Ok(1.0),
-        }
     }
 
     /// Reject a Newton trial outside the equal-setback radius domain.
