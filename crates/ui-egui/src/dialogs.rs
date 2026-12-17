@@ -7752,6 +7752,15 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             app.dialog_window = state;
             app.blur = blur;
         }
+        // A modal card such as "Save changes?" keeps the keyboard of the whole app: Enter, Escape and
+        // a step pressed in the dialog's window then do nothing to the dialog, as the main window's
+        // keys do nothing to the docked card behind the card.
+        if crate::ui_kit::Container::modal_input_blocked(ctx) {
+            window_keys.enter = false;
+            window_keys.enter_shift = false;
+            window_keys.escape = false;
+            window_keys.step = None;
+        }
         // A key the dialog could not step after all goes on to the design's history, as the main
         // window's shortcuts take it for a docked card: queued, so it runs once the dialog is back
         // in the app and through the same input owners as the window's other keys.
