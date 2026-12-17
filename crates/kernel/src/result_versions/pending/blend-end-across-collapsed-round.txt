@@ -1,0 +1,1 @@
+blend: a fillet run-out fill's vertex where a collapsed face ends beside a tangent edge is the curve's crossing with that tangent edge's offset (#34111)
