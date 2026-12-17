@@ -1223,8 +1223,10 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
     // Showing all of a kind also shows the browser folders and groups that hold it.
     if visible && let Some(f) = str_(p, "folder") {
         if f == "all" {
-            // Everything includes the folders and groups themselves, and nothing is isolated.
+            // Everything includes the folders and groups themselves, every weld symbol hidden by
+            // its row's eye (#24180 W18), and nothing is isolated.
             s.visibility.hidden_folders.clear();
+            s.visibility.hidden_weld_symbols.clear();
             s.visibility.before_isolate = None;
         } else {
             let groups: Vec<String> = s.doc.browser_groups.iter().filter(|g| g.folder == f).map(|g| format!("/g{}", g.id)).collect();
@@ -1269,6 +1271,7 @@ struct OwnStates {
     joints: Vec<u64>,
     folders: Vec<String>,
     component_origins: Vec<Vec<u64>>,
+    weld_symbols: Vec<u64>,
     origin_hidden: Option<bool>,
 }
 
@@ -1283,12 +1286,14 @@ impl OwnStates {
             joints: v.hidden_joints.clone(),
             folders: v.hidden_folders.clone(),
             component_origins: v.shown_component_origins.clone(),
+            weld_symbols: v.hidden_weld_symbols.clone(),
             origin_hidden: v.origin_hidden,
         }
     }
 
     /// How many bodies, placements, construction and origin items, joints, sketches, browser
-    /// folders and groups are hidden or shown in `v` and were not before, each counted once.
+    /// folders and groups and weld symbols are hidden or shown in `v` and were not before, each
+    /// counted once.
     fn changed(&self, v: &crate::Visibility) -> usize {
         fn moved<'a, T: Eq + std::hash::Hash>(before: &'a [T], after: &'a [T]) -> HashSet<&'a T> {
             if before == after {
@@ -1306,6 +1311,7 @@ impl OwnStates {
             + moved(&self.joints, &v.hidden_joints).len()
             + moved(&self.folders, &v.hidden_folders).len()
             + moved(&self.component_origins, &v.shown_component_origins).len()
+            + moved(&self.weld_symbols, &v.hidden_weld_symbols).len()
             + usize::from(self.origin_hidden != v.origin_hidden)
     }
 }

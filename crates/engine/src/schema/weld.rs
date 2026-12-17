@@ -487,6 +487,13 @@ mod tests {
         assert_eq!(shown(&s), [true, true]);
         assert_eq!(s.visibility.hidden_weld_symbols, Vec::<u64>::new(), "showing both leaves the list empty");
         assert!(!saved(&s).contains("hidden_weld_symbols"), "a shown symbol saves nothing");
+        // Show all (the browser's) shows a weld symbol hidden by its row's eye too (CodeRabbit on
+        // #29397), counted among what it changed
+        s.execute("weld.symbol.visibility", &json!({"ids":[b],"visible":false})).unwrap();
+        let all = s.execute("browser.visibility", &json!({"folder":"all","visible":true})).unwrap();
+        assert_eq!(shown(&s), [true, true], "{all}");
+        assert_eq!(s.visibility.hidden_weld_symbols, Vec::<u64>::new());
+        assert!(all["changed"].as_u64().is_some_and(|n| n >= 1), "{all}");
         for bad in [
             json!({"ids":[],"visible":true}),
             json!({"ids":[a, a],"visible":true}),
