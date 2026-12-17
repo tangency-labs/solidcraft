@@ -55,6 +55,7 @@ use crate::query::brep::{BrepClassifier, BrepQuery};
 use crate::query::distance_bound::{plane_distance_lower_bound, BezierPatches, Piece};
 use crate::query::planar_disjoint::planar_interiors_disjoint;
 use crate::surface::implicit::AnalyticSupport;
+use crate::surface::plane::Plane;
 use crate::surface::procedural_blend::NetScope;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p2::{is_manifold_solid, ArenaNotifyState};
@@ -2131,7 +2132,7 @@ fn body_inside_cylinder(
                     return Ok(false);
                 }
             }
-            SurfaceKind::Plane(_) => {
+            SurfaceKind::Plane(plane) => {
                 if !prepare_planar_trims(k, brep, fp.face)? {
                     return Ok(false);
                 }
@@ -2142,19 +2143,8 @@ fn body_inside_cylinder(
                 for lu in eu1::faceuse_loopuses(brep, fu, false, None)? {
                     for eu in loopuse::edgeuses(brep, lu, None, None)? {
                         k.check_cancelled(OP)?;
-                        let Some(e_id) = brep.edgeuse(eu)?.edge else {
-                            return Ok(false);
-                        };
-                        let ed = brep.edge(e_id)?;
-                        let Some(curve) = ed.curve.as_ref() else {
-                            return Ok(false);
-                        };
                         edge_count += 1;
-                        let Some((_, upper)) = edge_radial_bounds(k, curve, ed.interval, cyl)?
-                        else {
-                            return Ok(false);
-                        };
-                        if !trim_within_radial_margin(k, brep, eu, limit, upper)? {
+                        if !planar_trim_certifies(k, brep, plane, eu, cyl, RadialSide::Inside)? {
                             return Ok(false);
                         }
                     }
@@ -2245,6 +2235,18 @@ fn prepare_planar_trims(k: &Kernel, body: &mut Brep, face: FaceId) -> Result<boo
     }
 }
 
+fn segment_radial_bounds(
+    [(a, a_error), (b, b_error)]: [(Point3, f64); 2],
+    cyl: &CylSpec,
+) -> (f64, f64) {
+    let pad =
+        2.0 * a_error.max(b_error) + gamma(32) * (a.length() + b.length() + cyl.origin.length());
+    (
+        origin_to_segment_2d(cyl.radial_uv(a), cyl.radial_uv(b)) - pad,
+        cyl.radial_dist(a).max(cyl.radial_dist(b)) + pad,
+    )
+}
+
 /// Bound the radius on the edge curve. The lifted trim needs its own allowance.
 fn edge_radial_bounds(
     k: &Kernel,
@@ -2254,15 +2256,10 @@ fn edge_radial_bounds(
 ) -> Result<Option<(f64, f64)>> {
     let (lower, upper) = match curve.kind() {
         CurveKind::Line(line) => {
-            let Some([(a, a_error), (b, b_error)]) = line.segment_over(&interval) else {
+            let Some(ends) = line.segment_over(&interval) else {
                 return Ok(None);
             };
-            let pad = 2.0 * a_error.max(b_error)
-                + gamma(32) * (a.length() + b.length() + cyl.origin.length());
-            (
-                origin_to_segment_2d(cyl.radial_uv(a), cyl.radial_uv(b)) - pad,
-                cyl.radial_dist(a).max(cyl.radial_dist(b)) + pad,
-            )
+            segment_radial_bounds(ends, cyl)
         }
         CurveKind::Ellipse(ellipse) => {
             let pos = ellipse.position();
@@ -2291,22 +2288,65 @@ fn edge_radial_bounds(
     Ok((lower.is_finite() && upper.is_finite()).then_some((lower.max(0.0), upper)))
 }
 
-/// Radial distance is 1-Lipschitz. An edge bound transfers to the face only
-/// when the proved gap to its lifted UV trim fits in the remaining margin.
-fn trim_within_radial_margin(
+#[derive(Clone, Copy)]
+enum RadialSide {
+    Inside,
+    Outside,
+}
+
+/// Bound the actual planar trim. An affine image of a trim line is a line.
+/// For other curves, the edge bounds its trim after allowing for the proved
+/// gap, since radial distance is 1-Lipschitz.
+fn planar_trim_certifies(
     k: &Kernel,
     body: &Brep,
+    plane: &Plane,
     edgeuse: EdgeuseId,
-    upper: f64,
-    lower: f64,
+    cyl: &CylSpec,
+    side: RadialSide,
 ) -> Result<bool> {
-    let margin = cad_geom::interval::round_down(upper - lower);
-    if !(margin.is_finite() && margin > 0.0) {
-        return Ok(false);
-    }
     let Some(trim) = eu1::uv_trim_curve(body, edgeuse)?.0 else {
         return Ok(false);
     };
+    let margin = |(lo, hi)| {
+        let slack = match side {
+            RadialSide::Inside => cyl.radius + cyl.eps - hi,
+            RadialSide::Outside => lo - (cyl.radius - cyl.eps),
+        };
+        cad_geom::interval::round_down(slack)
+    };
+    if let CurveKind::Line(line) = trim.kind() {
+        let Some(ends) = line.segment_over(&trim.natural_interval()) else {
+            return Ok(false);
+        };
+        let lifted = ends.map(|(uv, uv_error)| {
+            let [p, du, dv] = plane.first_partials(Point2::new(uv.x, uv.y));
+            let (du, dv) = (du.length(), dv.length());
+            let error = uv_error * (du + dv)
+                + gamma(16)
+                    * (plane.position().origin().length()
+                        + (uv.x.abs() + uv_error) * du
+                        + (uv.y.abs() + uv_error) * dv);
+            (p, error)
+        });
+        let slack = margin(segment_radial_bounds(lifted, cyl));
+        return Ok(slack.is_finite() && slack >= 0.0);
+    }
+
+    let Some(edge) = body.edgeuse(edgeuse)?.edge else {
+        return Ok(false);
+    };
+    let edge = body.edge(edge)?;
+    let Some(curve) = edge.curve.as_ref() else {
+        return Ok(false);
+    };
+    let Some(bounds) = edge_radial_bounds(k, curve, edge.interval, cyl)? else {
+        return Ok(false);
+    };
+    let margin = margin(bounds);
+    if !(margin.is_finite() && margin > 0.0) {
+        return Ok(false);
+    }
     Ok(crate::topology::edgeuse::p3::trim_deviation_bound(
         k,
         body,
@@ -2424,19 +2464,8 @@ fn body_outside_cylinder(
                 for lu in eu1::faceuse_loopuses(brep, fu, false, None)? {
                     for eu in loopuse::edgeuses(brep, lu, None, None)? {
                         k.check_cancelled(OP)?;
-                        let Some(e_id) = brep.edgeuse(eu)?.edge else {
-                            return Ok(false);
-                        };
-                        let ed = brep.edge(e_id)?;
-                        let Some(curve) = ed.curve.as_ref() else {
-                            return Ok(false);
-                        };
                         edge_count += 1;
-                        let Some((lower, _)) = edge_radial_bounds(k, curve, ed.interval, cyl)?
-                        else {
-                            return Ok(false);
-                        };
-                        if !trim_within_radial_margin(k, brep, eu, lower, limit)? {
+                        if !planar_trim_certifies(k, brep, plane, eu, cyl, RadialSide::Outside)? {
                             return Ok(false);
                         }
                     }
