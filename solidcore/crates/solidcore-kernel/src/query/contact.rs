@@ -165,10 +165,10 @@ fn common_origin(k: &Kernel, a: &Brep, b: &Brep) -> Result<Point3> {
 /// that no part's box meets is proved clear of the curve.
 const TRIM_PARTS: usize = 16;
 
-/// The boxes, `[u0, u1, v0, v1]`, of a UV trim curve's NURBS form: each Bézier segment cut in
-/// [`TRIM_PARTS`] by de Casteljau on its homogeneous points, each part in the box of its
-/// Euclidean points (its hull: positive weights), widened by the subdivision's rounding;
-/// `None` for a form whose weights are not positive.
+/// The boxes, `[u0, u1, v0, v1]`, of a UV trim curve's NURBS form. An axis-aligned line
+/// needs one box. Other Bézier segments are cut in [`TRIM_PARTS`] by de Casteljau on
+/// their homogeneous points. Each part's box holds its Euclidean control points and
+/// includes subdivision rounding. A form without positive weights has no bound here.
 fn nurb_boxes(c: &crate::nurbs::crv_basic::Curve) -> Result<Option<Vec<[f64; 4]>>> {
     use crate::nurbs::math::NOW;
     let mut out = Vec::new();
@@ -212,12 +212,16 @@ fn nurb_boxes(c: &crate::nurbs::crv_basic::Curve) -> Result<Option<Vec<[f64; 4]>
             (left, right)
         };
         let degree = pts.len().saturating_sub(1);
-        // TRIM_PARTS levels of convex combinations at most: their rounding, of the size
-        let err = gamma(3 * degree * TRIM_PARTS + 3) * size;
+        let parts = match pts.as_slice() {
+            [[ax, ay, aw], [bx, by, bw]] if aw == bw && (ax == bx || ay == by) => 1,
+            _ => TRIM_PARTS,
+        };
+        // At most `parts` levels of convex combinations: their rounding, of the size.
+        let err = gamma(3 * degree * parts + 3) * size;
         let mut rest = pts;
-        for i in 0..TRIM_PARTS {
-            let t = 1.0 / (TRIM_PARTS - i) as f64;
-            let (part, next) = if i + 1 == TRIM_PARTS {
+        for i in 0..parts {
+            let t = 1.0 / (parts - i) as f64;
+            let (part, next) = if i + 1 == parts {
                 (rest.clone(), Vec::new())
             } else {
                 cut(&rest, t)
