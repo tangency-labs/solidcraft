@@ -12496,6 +12496,7 @@ fn planar_surface_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
                 connectors: Vec::new(),
                 leave: [None, None],
                 sampled_ends: false,
+                sampled_sections: false,
             },
             None,
         )

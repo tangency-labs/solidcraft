@@ -1652,6 +1652,8 @@ fn sketch_scene_keys(app: &SolveApp, proj: &Proj, model_key: u64) -> (u64, Optio
     // A sketch's own colour gives way while it is edited, in any view (#18115): the view that does
     // not edit it sees which one is.
     app.session.active_sketch.hash(&mut h);
+    // The sketch a feature window builds from is drawn on top while it is open.
+    app.session.feature_edit_sketch.hash(&mut h);
     (std::sync::Arc::as_ptr(&st) as usize).hash(&mut h);
     // The open sketch follows a dimension's typed value.
     crate::dim_view::preview_solve(app).hash(&mut h);
@@ -5100,8 +5102,11 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
             strokes.push((segs, sc.color(colour), if cons { 1.2 } else { 2.0 }, haloed));
         }
         // Active sketches retain their existing through-body display. Inactive sketches
-        // can opt into the same behaviour in Preferences.
-        let through = active || app.preferences.reference_geometry_through_bodies;
+        // can opt into the same behaviour in Preferences. The sketch a feature window builds
+        // from (an Extrude's profiles) is drawn on top too while the window is open: its
+        // preview grows from the sketch's plane, and drawn depth-tested the sketch fought with
+        // the preview's faces on that plane or went under them (owner, 0.67).
+        let through = active || app.session.feature_edit_sketch == Some(sid) || app.preferences.reference_geometry_through_bodies;
         let halo = sc.color(c4(tk.sketch_halo));
         for m in &frames {
             for (segs, _, width, _) in strokes.iter().filter(|stroke| stroke.3) {
@@ -8720,9 +8725,10 @@ fn preview_row_hover(app: &mut SolveApp, ray: Option<(Vec3, Vec3)>, feedback: Op
     // Only the bodies whose box the ray meets are tried, through the view's own raycast
     // (`pick_index::raycast`) with no index: preview meshes are small and change with every
     // result, so they stay out of the model's pick indexes and start no index thread.
+    let pick_trim_piece = app.dialog.as_ref().is_some_and(|dialog| matches!(dialog.kind, crate::dialogs::Kind::Split { trim: true, .. }));
     let under = ray.and_then(|(o, d)| {
         app.preview
-            .row_bodies_boxed()
+            .row_bodies_boxed(pick_trim_piece)
             .filter(|(_, _, bb)| ray_box(o, d, bb, bb.diagonal() * 1e-6 + 1e-9).is_some())
             .filter_map(|(name, mesh, _)| Some((crate::pick_index::raycast(None, mesh, o, d)?.0, name)))
             .min_by(|a, b| a.0.total_cmp(&b.0))
@@ -12761,12 +12767,12 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 } else if let Some((hit, Some(sel))) = cand {
                     // Ctrl+click on a point of Frame Member's path takes out its last occurrence.
                     if !(held_mods.primary && crate::dialogs_frame::take_out(app, &sel)) && !mark_picked_row(app, &sel, add && allow_toggle) {
-                        // Ctrl/Shift+click: one more face for Thread, as a box with the add key.
+                        // Ctrl/Shift+click can extend a single tool plane or thread face.
                         if add
                             && app.applying.is_none()
                             && let Some(d) = app.dialog.as_mut()
                         {
-                            d.add_thread_face(&app.session, &sel);
+                            d.prepare_add_pick(&app.session, &sel);
                         }
                         dialog_pick(app, &hit, sel);
                     }
