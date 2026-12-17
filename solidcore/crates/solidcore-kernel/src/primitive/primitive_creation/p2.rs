@@ -39,6 +39,7 @@ mod taper_walls;
 
 pub use super::p1::PrimitiveCreation;
 pub use access::PrimitiveCreationAccess;
+pub use skin::points_on_a_line;
 pub use taper_walls::{CornerRefusal, TaperCornerRefusal};
 
 use crate::curve::curve::Curve;
@@ -653,5 +654,35 @@ mod tests {
             (expected.min(), expected.max())
         );
         Ok(())
+    }
+
+    /// Points on a line within the distance, each with its rounding; a point that is not finite
+    /// is on no line, in whichever place it comes.
+    #[test]
+    fn points_on_a_line_refuse_a_point_that_is_not_finite() {
+        let on = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(5.0, 0.0, 0.0),
+            Vec3::new(10.0, 0.0, 0.0),
+        ];
+        assert!(points_on_a_line(&on, 1e-6));
+        assert!(!points_on_a_line(
+            &[on[0], Vec3::new(5.0, 1e-3, 0.0), on[2]],
+            1e-6
+        ));
+        assert!(
+            points_on_a_line(&[on[0]], 1e-6),
+            "one point is on a line through it"
+        );
+        assert!(!points_on_a_line(&[], 1e-6));
+        for bad in [f64::NAN, f64::INFINITY] {
+            let odd = Vec3::new(bad, 0.0, 0.0);
+            assert!(!points_on_a_line(&[Vec3::ZERO, odd], 1e-6), "{bad} last");
+            assert!(!points_on_a_line(&[odd, Vec3::ZERO], 1e-6), "{bad} first");
+            assert!(
+                !points_on_a_line(&[on[0], odd, on[2]], 1e-6),
+                "{bad} between"
+            );
+        }
     }
 }

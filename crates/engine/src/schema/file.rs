@@ -15,7 +15,8 @@ use solidcraft_doc::point_cloud::{MAX_POINTS, UNITS};
 use solidcraft_io::Format;
 
 use super::check::whole;
-use super::types::{StringList, not_blank_pattern};
+use super::sketch_import::{AngleDegrees, DrawingAlign};
+use super::types::{Point2, StringList, not_blank_pattern};
 
 /// How closely an exported mesh follows curved faces.
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
@@ -119,8 +120,16 @@ pub(crate) fn export_writer(value: Option<&Value>, format: Format) -> Result<Opt
     Ok(Some(writer))
 }
 
-/// Export bodies as a STEP file. With no `bodies`, a design with components exports as a STEP
-/// assembly, otherwise its bodies as placed. The file is STEP whatever the path's extension.
+/// How to group the bodies of a STEP export.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum StepStructureParam {
+    /// One product per placed body under a single assembly.
+    Products,
+}
+
+/// Export bodies as a STEP file. By default a design with components and no `bodies` selection
+/// exports as an assembly, otherwise as one product. The file is STEP whatever the path's extension.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ExportStepParams {
@@ -145,6 +154,14 @@ pub struct ExportStepParams {
     /// listed in the reply's `pmi.not_written`. Default: false, no PMI.
     #[serde(default)]
     pub pmi: Option<bool>,
+    /// `products` writes each placed body as a separate product named after it under one assembly.
+    /// Face names, PMI and `instance_suffix: false` are refused with `products`.
+    #[serde(default)]
+    pub structure: Option<StepStructureParam>,
+    /// Keep the `:1`, `:2`, ... occurrence index suffix on exported STEP assembly occurrence names.
+    /// `false` strips the trailing `:n` suffix to preserve clean base names (#31153). Default: true.
+    #[serde(default)]
+    pub instance_suffix: Option<bool>,
 }
 
 /// What `file.export_step` with `pmi: true` wrote as semantic PMI.
@@ -586,6 +603,11 @@ pub struct ExportParams {
     /// SolidCraft 0.40 did). Default: true. Not read for the other formats.
     #[serde(default)]
     pub hierarchy: Option<bool>,
+    /// STEP assembly only: true, the default, keeps the `:1`, `:2`, ... occurrence index suffix on
+    /// exported occurrence names; false strips the trailing `:n` suffix to preserve clean base
+    /// names (#31153). Not read for the other formats.
+    #[serde(default)]
+    pub instance_suffix: Option<bool>,
     /// ASCII STL (`stla`) only: `face` writes one named solid for each B-rep face, as
     /// `file.export_stl` has it; refused for the other formats. Default: body.
     #[serde(default)]
@@ -830,6 +852,7 @@ impl<'de> Deserialize<'de> for ExportParams {
             flat_faces: None,
             curved_faces: None,
             hierarchy: None,
+            instance_suffix: None,
             solids: None,
             physics: None,
             render_setup: None,
@@ -1016,6 +1039,12 @@ impl<'de> Deserialize<'de> for ExportParams {
             None | Some(Value::Null) => None,
             Some(Value::Bool(b)) => Some(*b),
             Some(_) => return Err(refuse("`hierarchy` must be true or false")),
+        };
+        out.instance_suffix = match m.get("instance_suffix") {
+            _ if format != Format::Step => None,
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(b)) => Some(*b),
+            Some(_) => return Err(refuse("`instance_suffix` must be true or false")),
         };
         Ok(out)
     }
@@ -1401,12 +1430,17 @@ fn kicad_representation_schema(_: &mut SchemaGenerator) -> Schema {
 /// named after it, as `file.insert_step` and `file.insert_mesh` make), or a `.ply`, `.pcd`,
 /// `.e57`, `.xyz`, `.pts` or `.asc` point cloud (a new design holding it, as `pointcloud.insert`
 /// makes). The open design is replaced, unless it is not empty: the window opens the file in a
-/// tab of its own then, and with `new_tab` it always does.
+/// tab of its own then, and `new_tab` requests one even for an empty design. When the
+/// window reuses an existing tab the reply says `already_open: true`, `reloaded: false`,
+/// and whether the tab has unsaved changes (`dirty`).
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct OpenParams {
     /// The file to open; the kind of file is read from its extension.
     pub path: OpenPath,
+    /// For an SVG opened with SolidCraft's reader: placement in the new XY sketch.
+    #[serde(default)]
+    pub svg_placement: Option<SvgPlacement>,
     /// true opens the file in a tab of its own, after the active one, and shows it, even when the
     /// active design is empty: the design that was open stays open, as it was. A design that is
     /// already open in a tab is shown instead, as the same file opened twice is. A person at the
@@ -1543,6 +1577,24 @@ pub struct OpenParams {
     pub tab: Option<u64>,
 }
 
+/// The placement and reading options shared with `sketch.insert_svg`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SvgPlacement {
+    /// Where the anchor goes, in millimetres. Default: [0, 0].
+    pub at: Option<Point2>,
+    /// Size factor. Default: 1.
+    pub scale: Option<f64>,
+    /// Counter-clockwise rotation about the anchor, in degrees. Default: 0.
+    pub angle: Option<AngleDegrees>,
+    /// The anchor: the file's origin or the drawing's middle. Default: origin.
+    pub align: Option<DrawingAlign>,
+    /// The resolution used to interpret SVG pixels. Default: 96 dpi.
+    pub dpi: Option<f64>,
+    /// How far in millimetres simplification may deviate from the outline. Default: 0.
+    pub simplify: Option<f64>,
+}
+
 /// Another SolidCraft that has the design open, from its lock file.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct OpenElsewhere {
@@ -1556,7 +1608,29 @@ pub struct OpenElsewhere {
     pub opened: u64,
 }
 
-/// What `doc.open` returns for a design.
+/// The desktop window reused an open tab. The counts describe the design in memory.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ReusedDesign {
+    /// The file the tab has open.
+    pub path: String,
+    /// How many features the tab holds, including unsaved edits.
+    pub features: usize,
+    /// How many of them failed to evaluate.
+    pub errors: usize,
+    /// The design's name in the tab.
+    pub name: String,
+    /// True when the window found the design in an existing tab.
+    pub already_open: bool,
+    /// False when the window kept the tab's design without loading the file again.
+    pub reloaded: bool,
+    /// Whether this tab has unsaved changes. A clean tab can still differ from a file changed on disk.
+    pub dirty: bool,
+    /// True when the tab is read-only. Left out otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
+}
+
+/// What `doc.open` returns when it loads a design from its file.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct OpenedDesign {
     /// The file opened.
@@ -1825,6 +1899,8 @@ pub struct OpenedFile {
 pub enum OpenResult {
     /// A SolidCraft design.
     Design(OpenedDesign),
+    /// The desktop window reused the design already open in a tab.
+    Reused(ReusedDesign),
     /// A `.dxf` or `.svg` drawing.
     Drawing(OpenedDrawing),
     /// A point cloud.
