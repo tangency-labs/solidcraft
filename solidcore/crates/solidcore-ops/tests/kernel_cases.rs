@@ -1694,7 +1694,10 @@ fn run_case_with_records(
     // a volume, never an area).
     let area = match e["expected"].get("area_mm2").filter(|a| !a.is_null()) {
         Some(a) => Some((a, "expected")),
-        None => want.get("area_mm2").filter(|a| !a.is_null()).map(|a| (a, "rig")),
+        None => want
+            .get("area_mm2")
+            .filter(|a| !a.is_null())
+            .map(|a| (a, "rig")),
     };
     if let Some((a, from)) = area {
         let rel = tol["rel"].as_f64().unwrap_or(DEFAULT_REL);
@@ -2299,9 +2302,7 @@ fn a_sheet_of_the_right_topology_and_the_wrong_area_fails() {
             {"body_count": 1, "volume_mm3": 0.0, "area_mm2": 5200.0}}
     });
     let run = |e: &Value| run_case_with_records(e, serde_json::Map::new);
-    let fails_with = |e: &Value, end: &str| {
-        matches!(run(e), Err(Stop::Fail(why)) if why.starts_with("area 5") && why.ends_with(end))
-    };
+    let fails_with = |e: &Value, end: &str| matches!(run(e), Err(Stop::Fail(why)) if why.starts_with("area 5") && why.ends_with(end));
     assert!(run(&e).is_ok(), "{:?}", run(&e));
 
     // the rig's walls 44 high: 5720, the counts and the volume the same
@@ -2323,7 +2324,11 @@ fn a_sheet_of_the_right_topology_and_the_wrong_area_fails() {
     e["expected"]["area_mm2"] = serde_json::json!([5200.0, 5300.0]);
     assert!(run(&e).is_ok(), "{:?}", run(&e));
     e["expected"]["area_mm2"] = serde_json::json!([5201.0, 5300.0]);
-    assert!(fails_with(&e, "(expected [5201.0,5300.0])"), "{:?}", run(&e));
+    assert!(
+        fails_with(&e, "(expected [5201.0,5300.0])"),
+        "{:?}",
+        run(&e)
+    );
     e["expected"]["area_mm2"] = serde_json::json!("5200");
     assert!(
         matches!(run(&e), Err(Stop::Fail(why)) if why.contains("expected area \"5200\" is no value or range")),

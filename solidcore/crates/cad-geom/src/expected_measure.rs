@@ -48,7 +48,7 @@ impl ExpectedMeasure {
 
 #[cfg(test)]
 mod tests {
-    use super::{ExpectedMeasure, DEFAULT_REL, MEASURE_ACCURACY};
+    use super::{DEFAULT_REL, ExpectedMeasure, MEASURE_ACCURACY};
 
     /// A value is met within `rel` (and the measurement's accuracy) of its size: 5200 mm² at
     /// 1e-3 takes 5194.8 to 5205.2.
@@ -89,7 +89,10 @@ mod tests {
         assert!(r.admits(22500.0, 0.0, 0.0) && r.admits(24000.0, 0.0, 0.0));
         assert!(r.admits(23000.0, 0.0, 0.0));
         assert!(!r.admits(22499.9, 1.0, 1.0) && !r.admits(24000.1, 1.0, 1.0));
-        assert!(!ExpectedMeasure::Range([2.0, 1.0]).admits(1.5, 1.0, 1.0), "ends out of order");
+        assert!(
+            !ExpectedMeasure::Range([2.0, 1.0]).admits(1.5, 1.0, 1.0),
+            "ends out of order"
+        );
     }
 
     /// A measure that is not finite meets no expectation.
@@ -109,7 +112,10 @@ mod tests {
         let read = |s: &str| serde_json::from_str::<ExpectedMeasure>(s);
         assert_eq!(read("5200.0").unwrap(), ExpectedMeasure::Value(5200.0));
         assert_eq!(read("5200").unwrap(), ExpectedMeasure::Value(5200.0));
-        assert_eq!(read("[1.0, 2.0]").unwrap(), ExpectedMeasure::Range([1.0, 2.0]));
+        assert_eq!(
+            read("[1.0, 2.0]").unwrap(),
+            ExpectedMeasure::Range([1.0, 2.0])
+        );
         for bad in ["[1.0]", "[1.0, 2.0, 3.0]", "\"5200\"", "null", "{}"] {
             assert!(read(bad).is_err(), "{bad}");
         }
