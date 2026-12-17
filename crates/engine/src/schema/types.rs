@@ -2507,6 +2507,28 @@ pub struct PlaneCommon {
     /// construction feature changes no body, whatever this lists.
     #[serde(default)]
     pub participants: Option<StringList>,
+    /// Reverse normal (#30164): the plane, in the same place, faces the other way (its normal and
+    /// y axis reversed), so a sketch on it turns over and an offset plane from it goes to the
+    /// other side. Default false.
+    #[serde(default)]
+    pub reverse: Option<bool>,
+}
+
+/// [`ConstructionCommon`] for a construction axis, which can be reversed.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema)]
+pub struct AxisCommon {
+    /// The feature's name in the timeline.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The bodies taking part, which every feature records; each an existing body or `*`. A
+    /// construction feature changes no body, whatever this lists.
+    #[serde(default)]
+    pub participants: Option<StringList>,
+    /// Reverse direction (#30164): the axis points the other way, so a circular pattern or a
+    /// plane at an angle about it turns the other way; a revolve keeps its own direction option.
+    /// Default false.
+    #[serde(default)]
+    pub reverse: Option<bool>,
 }
 
 /// The keys `features::add_feature` reads for every feature command, whatever else it takes:

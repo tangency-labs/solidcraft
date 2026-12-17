@@ -5771,3 +5771,16 @@ fn bench_nurbs_heavy_ops() {
         }
     }
 }
+
+/// Two radius-5 balls with centre displacement (6, 8, 0) are tangent:
+/// 6² + 8² = 100 = (5 + 5)². The exact contact answer is true.
+/// Inscribed coarse reference meshes with no vertex along (3/5, 4/5, 0)
+/// leave a gap at the tangent point; refining or rotating that tessellation
+/// changes the triangle contact result, but must not change this answer.
+#[test]
+fn exact_tangent_balls_meet_without_reference_meshes() {
+    let a = crate::sphere(Vec3::ZERO, 5.0).unwrap();
+    let b = crate::sphere(Vec3::new(6.0, 8.0, 0.0), 5.0).unwrap();
+    assert!(a.meets(&b).unwrap());
+    assert_eq!(a.meets_each(&[b]).unwrap(), vec![true]);
+}
