@@ -269,15 +269,15 @@ configuration document keys (including capitalization):
 ```json
 {
   "ViewNavigator": {
-    "Url": "https://raw.githubusercontent.com/raykholo/sc-view-cube/main/Viewcube-navigator.sc",
+    "Url": "https://example.org/solidcraft/navigator.sc",
     "Sha256": "REPLACE_WITH_LOWERCASE_SHA256_FROM_SHA256SUM",
-    "Body": "Viewcube",
+    "Body": "Navigator",
     "Texture": "Modeled"
   }
 }
 ```
 
-Download the design and run `sha256sum Viewcube-navigator.sc`; replace the
+Download the design and run `sha256sum navigator.sc`; replace the
 placeholder with its 64-character lowercase hash. Update the hash whenever the
 published design changes. `Texture` accepts `Modeled` (the body's appearance)
 or `Themed` (the navigator colors).
