@@ -2102,6 +2102,94 @@ fn a_loft_sheet_to_a_turned_square_is_a_band() {
     assert_eq!(all, (0..8).collect::<Vec<_>>());
 }
 
+/// A loft at degree 1 between two 40 by 40 squares 20 apart, each with a circular hole of
+/// radius 5 on the axis, is the block less the straight bore: 32000 - 500 pi. A circle has no
+/// corner, so where each is drawn from (its reference direction) or which way round it runs
+/// must not twist the bore; a top circle drawn from +y gave 30952.80 (found by SCX's truth
+/// catalogue).
+#[test]
+fn a_loft_between_holed_squares_keeps_a_straight_bore_wherever_its_circles_start() {
+    rig_fixes();
+    let truth = 32000.0 - 500.0 * PI;
+    let side = |z: f64| {
+        polygon(&[
+            [-20.0, -20.0, z],
+            [20.0, -20.0, z],
+            [20.0, 20.0, z],
+            [-20.0, 20.0, z],
+        ])
+    };
+    for (axis, reference) in [
+        ([0.0, 0.0, -1.0], [1.0, 0.0, 0.0]),
+        ([0.0, 0.0, -1.0], [0.0, 1.0, 0.0]),
+        ([0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+        ([0.0, 0.0, -1.0], [-0.6, 0.8, 0.0]),
+    ] {
+        let mut bottom = side(0.0);
+        bottom.push(circle([0.0; 3], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], 5.0));
+        let mut top = side(20.0);
+        top.push(circle([0.0, 0.0, 20.0], axis, reference, 5.0));
+        let b = loft(&[bottom, top], 1, true).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        let v = b.volume(1e-9).unwrap();
+        assert!(
+            (v - truth).abs() <= 1e-6 * truth,
+            "top circle about {axis:?} from {reference:?}: {v} against {truth}"
+        );
+    }
+}
+
+/// An L chain, (-1, 0) to (0, 0) to (0, -1) on the plane through the origin with x = X and
+/// y = (0, `off`, 1) normalised, swept open along the straight spline through (0, 0, 0),
+/// (0, 0, 5) and (0, 0, 10). The first leg, square to the path, sweeps a band of area 10; the
+/// second runs along the path (exactly, or 1e-10 off), so its wall has no width. Both sweeps
+/// returned the first leg's band alone, the second leg dropped with no word (found by SCX's
+/// truth catalogue); now they refuse, naming the leg along the path. The first leg alone is
+/// still the band.
+#[test]
+fn a_sheet_sweep_with_a_leg_along_its_path_is_refused() {
+    rig_fixes();
+    let path = vec![Curve::Nurbs {
+        degree: 2,
+        points: vec![
+            [0.0, 0.0, 0.0, 1.0],
+            [0.0, 0.0, 5.0, 1.0],
+            [0.0, 0.0, 10.0, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+    }];
+    for off in [1e-10_f64, 0.0] {
+        let n = (1.0 + off * off).sqrt();
+        let at = |u: f64, v: f64| [u, v * off / n, v / n];
+        let chain = vec![
+            line(at(-1.0, 0.0), at(0.0, 0.0)),
+            line(at(0.0, 0.0), at(0.0, -1.0)),
+        ];
+        let refused = |r: Result<(), Error>, how: &str| match r {
+            Err(Error::Refused { reason, .. }) => {
+                assert!(
+                    reason.contains("runs along the path"),
+                    "{how} off {off}: {reason}"
+                );
+            }
+            other => panic!("{how} off {off}: the dropped leg must be refused, got {other:?}"),
+        };
+        refused(
+            curve_sweep(&chain, &path, SweepFrame::Follow, false, Contract::Closed).map(|_| ()),
+            "curve_sweep",
+        );
+        refused(
+            sweep_placed(&chain, &path, SweepFrame::Follow, false).map(|_| ()),
+            "sweep_placed",
+        );
+    }
+    let leg = vec![line([-1.0, 0.0, 0.0], [0.0, 0.0, 0.0])];
+    let (band, _) = curve_sweep(&leg, &path, SweepFrame::Follow, false, Contract::Closed).unwrap();
+    assert!(band.check(CheckLevel::All).unwrap().is_valid());
+    let area = band.area(1e-9).unwrap();
+    assert!((area - 10.0).abs() <= 1e-6, "{area}");
+}
+
 /// A loft sheet needs two sections or more, of one count of curves, and a degree of 1 to 3.
 #[test]
 fn a_loft_sheet_refuses_bad_sections() {
@@ -5711,4 +5799,90 @@ fn planar_faces_single_loop_off_origin_sliver_with_sub_tolerance_gap() {
         let chk = body.check(CheckLevel::All).unwrap();
         assert!(chk.is_valid(), "{label}: invalid:\n{}", chk.text);
     }
+}
+
+use solidcore_ops::sweep::loft_strip_without_area;
+
+/// A sheet loft's strip has no area where a curve and the matched curve of the next section lie
+/// on one straight line: an L moved along its first leg (that leg's copies both on the x axis),
+/// found as section 0, curve 0, also as a degree-1 NURBS and with the copies overlapping or
+/// apart along the line, and within the tolerance of it. Moved along z, just past the tolerance, or
+/// an arc (never on a line, even twice the same), every strip has area. Skinned at a higher
+/// degree, only a whole column on the line has none.
+#[test]
+fn loft_strip_without_area_finds_curves_on_one_line() {
+    let ell = |dx: f64| {
+        vec![
+            line([dx, 0.0, 0.0], [dx + 10.0, 0.0, 0.0]),
+            line([dx + 10.0, 0.0, 0.0], [dx + 10.0, 10.0, 0.0]),
+        ]
+    };
+    assert_eq!(
+        loft_strip_without_area(&[ell(0.0), ell(10.0)], 1, 1e-6),
+        Some((0, 0))
+    );
+    assert_eq!(
+        loft_strip_without_area(&[ell(0.0), ell(3.0)], 1, 1e-6),
+        Some((0, 0))
+    );
+    assert_eq!(
+        loft_strip_without_area(&[ell(0.0), ell(30.0)], 1, 1e-6),
+        Some((0, 0))
+    );
+    let up = |z: f64| {
+        vec![
+            line([0.0, 0.0, z], [10.0, 0.0, z]),
+            line([10.0, 0.0, z], [10.0, 10.0, z]),
+        ]
+    };
+    assert_eq!(loft_strip_without_area(&[up(0.0), up(30.0)], 1, 1e-6), None);
+    // Ruled, the second strip of three sections: sections 1 and 2. Skinned at degree 2 across
+    // all three, the first section's leg 30 above the others bends that strip off the line: it
+    // has area. Three copies of the leg on the x axis: the whole column, section 0.
+    assert_eq!(
+        loft_strip_without_area(&[up(30.0), ell(0.0), ell(10.0)], 1, 1e-6),
+        Some((1, 0))
+    );
+    assert_eq!(
+        loft_strip_without_area(&[up(30.0), ell(0.0), ell(10.0)], 2, 1e-6),
+        None
+    );
+    assert_eq!(
+        loft_strip_without_area(&[ell(0.0), ell(10.0), ell(20.0)], 2, 1e-6),
+        Some((0, 0))
+    );
+    let nurbs = |dx: f64| Curve::Nurbs {
+        degree: 1,
+        points: vec![[dx, 0.0, 0.0, 1.0], [dx + 10.0, 0.0, 0.0, 1.0]],
+        knots: vec![0.0, 0.0, 1.0, 1.0],
+    };
+    assert_eq!(
+        loft_strip_without_area(&[vec![nurbs(0.0)], vec![nurbs(10.0)]], 1, 1e-6),
+        Some((0, 0))
+    );
+    // Within the tolerance of the line, and just past it.
+    assert_eq!(
+        loft_strip_without_area(
+            &[
+                vec![line([0.0, 0.0, 0.0], [10.0, 0.0, 0.0])],
+                vec![line([10.0, 5e-7, 0.0], [20.0, 5e-7, 0.0])]
+            ],
+            1,
+            1e-6
+        ),
+        Some((0, 0))
+    );
+    assert_eq!(
+        loft_strip_without_area(
+            &[
+                vec![line([0.0, 0.0, 0.0], [10.0, 0.0, 0.0])],
+                vec![line([10.0, 4e-6, 0.0], [20.0, 4e-6, 0.0])]
+            ],
+            1,
+            1e-6
+        ),
+        None
+    );
+    let arc = || vec![arc5([1.0, 0.0, 0.0], 0.0, PI)];
+    assert_eq!(loft_strip_without_area(&[arc(), arc()], 1, 1e-6), None);
 }
