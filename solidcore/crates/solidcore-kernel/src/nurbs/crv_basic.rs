@@ -190,7 +190,7 @@ impl PartialEq for KnotStorage {
 ///
 /// The control point and knot storage are shared copy-on-write (`Arc`, written
 /// through [`Arc::make_mut`]): a clone shares them until one side writes.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Curve {
     /// Control point storage, at least `n + 1` entries.
     pw: Arc<Vec<CPoint>>,
@@ -212,6 +212,28 @@ pub struct Curve {
 /// what the curve is: equal curves are equal whatever either has worked out.
 #[derive(Debug, Clone, Default)]
 struct DigestMemo(Arc<OnceLock<Option<crate::geom::content::ContentId>>>);
+
+/// The curve as it is, without what it has worked out ([`DigestMemo`]): two equal curves read
+/// alike whether or not either has been digested (structural snapshots compare these).
+impl std::fmt::Debug for Curve {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            pw,
+            n,
+            p,
+            u,
+            m,
+            digest: _,
+        } = self;
+        f.debug_struct("Curve")
+            .field("pw", pw)
+            .field("n", n)
+            .field("p", p)
+            .field("u", u)
+            .field("m", m)
+            .finish()
+    }
+}
 
 impl PartialEq for DigestMemo {
     fn eq(&self, _: &Self) -> bool {
@@ -1619,6 +1641,12 @@ mod tests {
         let a = arc();
         let before = content_id(&a).unwrap();
         assert_eq!(content_id(&a), Some(before), "the kept digest");
+        assert_eq!(
+            format!("{a:?}"),
+            format!("{:?}", arc()),
+            "the memo shows in Debug"
+        );
+        assert_eq!(a, arc(), "the memo counts in equality");
         let mut b = a.clone();
         assert_eq!(content_id(&b), Some(before));
         b.cpts_mut()[1].z = 0.5;
