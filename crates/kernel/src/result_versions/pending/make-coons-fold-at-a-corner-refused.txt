@@ -1,0 +1,1 @@
+make: a spline edit of a flat dart-shaped face whose Coons patch folds at its reflex corner is refused, where the folded face was built (#33631)
