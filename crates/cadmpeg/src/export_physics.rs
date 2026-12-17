@@ -12,13 +12,15 @@
 //! revolute and slider joints only. A joint of another kind and a suppressed joint are left out,
 //! each with a warning. A grounded placement is fixed to the world, in every placement written.
 //!
-//! Motion links: by default each linear link (gears, a rack and pinion, a screw) is a mimic
-//! constraint on its follower joint (`PhysxMimicJointAPI`, which Newton and PhysX read), so the
-//! coupling stays inside the articulation ([`mimics`]). A chain of links is composed down to its
-//! first driver, as URDF's `<mimic>` is: a mimic of a mimic is not solved. A follower without
-//! limits gets its leader's range through the coupling, widened by
-//! [`crate::Simulation::follower_margin`], since PhysX applies a mimic only to a limited joint.
-//! With [`crate::CouplingForm::Joint`], a gear link between two revolute joints and a
+//! Motion links: with [`crate::CouplingForm::Mimic`], each linear link (gears, a rack and pinion,
+//! a screw) is a mimic constraint on its follower joint (`PhysxMimicJointAPI`, which Newton and
+//! PhysX read), so the coupling stays inside the articulation ([`mimics`]). A chain of links is composed down to its
+//! farthest written driver, as URDF's `<mimic>` is: a mimic of a mimic is not solved. A follower
+//! without limits gets its leader's range through the coupling, widened by
+//! [`crate::Simulation::follower_margin`], since PhysX applies a mimic only to a limited joint; a
+//! link whose driver has no limits, or whose joints are not in one articulation, is written as a
+//! PhysX coupling joint instead, with a warning.
+//! With [`crate::CouplingForm::Joint`], the default, a gear link between two revolute joints and a
 //! rack-and-pinion link between a revolute joint and a slider become PhysX gear and
 //! rack-and-pinion joints beside the articulation ([`coupling`]). Another link (a cam, a link
 //! with no coupling) is left out with a warning.
@@ -308,6 +310,14 @@ pub(crate) fn build(
             out.warnings.push(format!("the motion link to `{}`: its joints are not both written: left out of the physics", m.name));
             continue;
         };
+        if !m.limited {
+            out.warnings.push(format!(
+                "the motion link to `{}`: its driver `{}` has no limits, which PhysX needs for a mimic: written as a PhysX coupling joint, where it has one",
+                m.name, m.leader_name
+            ));
+            apart.insert(m.follower);
+            continue;
+        }
         match (articulation_of(m.follower), articulation_of(m.leader)) {
             (Some(f), Some(l)) if f == l => out.settings.push(m.settings(out.settings.len(), follower, leader)?),
             _ => {
@@ -482,6 +492,10 @@ pub(crate) struct Mimic {
     /// The follower's range when it has no limits of its own: its leader's through the coupling,
     /// widened by the margin; `None` when the leader has none either.
     pub limits: Option<(f64, f64)>,
+    /// The leader's name, for warnings.
+    pub leader_name: String,
+    /// The leader has limits: PhysX applies a mimic only between limited joints.
+    pub limited: bool,
 }
 
 impl Mimic {
@@ -537,8 +551,12 @@ pub(crate) fn mimics(physics: &ExportPhysics, margin: f64, warnings: &mut Vec<St
             warnings.push(format!("the motion link to `{name}`: a mimic couples revolute and slider joints: left out of the physics"));
             continue;
         };
-        // Back along the chain to the first driver: b = ratio · driver + offset.
+        // Back along the chain to the farthest written driver, as URDF's <mimic> is: b = ratio ·
+        // driver + offset. A driver past a suppressed or unwritten joint is not reached, so the
+        // nearest written one drives.
         let (mut driver, mut ratio, mut offset) = ((l.a, l.ia), l.ratio, l.offset);
+        let written_driver = |d: (u64, usize)| one_value(d.0).filter(|_| d.1 == 0);
+        let mut found = written_driver(driver).map(|j| (j, ratio, offset));
         let mut seen = std::collections::HashSet::from([(l.b, l.ib)]);
         let mut cycle = false;
         while let Some(prev) = linear.get(&driver) {
@@ -549,12 +567,15 @@ pub(crate) fn mimics(physics: &ExportPhysics, margin: f64, warnings: &mut Vec<St
             offset += ratio * prev.offset;
             ratio *= prev.ratio;
             driver = (prev.a, prev.ia);
+            if let Some(j) = written_driver(driver) {
+                found = Some((j, ratio, offset));
+            }
         }
         if cycle {
             warnings.push(format!("motion links form a cycle through `{name}`: it is left free in the physics"));
             continue;
         }
-        let Some(leader) = one_value(driver.0).filter(|_| driver.1 == 0) else {
+        let Some((leader, ratio, offset)) = found else {
             warnings.push(format!("the joint driving `{name}` is not a revolute or slider joint written: `{name}` is left free in the physics"));
             continue;
         };
@@ -567,12 +588,6 @@ pub(crate) fn mimics(physics: &ExportPhysics, margin: f64, warnings: &mut Vec<St
             let (a, b) = (ratio * lo + offset, ratio * hi + offset);
             (a.min(b) - margin, a.max(b) + margin)
         });
-        if limits.is_none() && follower.limits.first().copied().flatten().is_none() {
-            warnings.push(format!(
-                "`{name}` follows `{}`, which has no limits: PhysX applies a mimic only to a limited joint",
-                leader.name.replace('/', "_")
-            ));
-        }
         out.push(Mimic {
             follower: follower.id,
             leader: leader.id,
@@ -582,6 +597,8 @@ pub(crate) fn mimics(physics: &ExportPhysics, margin: f64, warnings: &mut Vec<St
             follower_turns: follower.kind == JointKind::Revolute,
             leader_turns: leader.kind == JointKind::Revolute,
             limits,
+            leader_name: leader.name.replace('/', "_"),
+            limited: leader.limits.first().copied().flatten().is_some(),
         });
     }
     out

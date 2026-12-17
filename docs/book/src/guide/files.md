@@ -53,18 +53,19 @@ With `physics: true`, an export of the whole design also writes OpenUSD physics 
 rigid, revolute, slider, cylindrical, planar and ball joints (revolute and slider joints keep their limits;
 the others are written without them, with a warning), each grounded placement fixed to the world, each
 placement of a component as a rigid body, each component's mass, centre of mass and principal inertia from
-its bodies' materials, and a physics scene. Each motion link between revolute or slider joints (gears,
-a rack and pinion, a screw) becomes a mimic constraint on the joint it drives, inside the articulation,
-which Newton and Isaac Sim both read: the driven joint's value is the ratio times its driver's, with the
-ratio's sign, so gears that turn the same way are coupled too. A chain of links is coupled to its first
-driver. A driven joint without limits gets its driver's range through the link, which PhysX needs before
-it applies a mimic; `follower_margin` (degrees, or mm for a slider) widens it so the driver's own limit
-stops the pair first. `couplings: joints` writes PhysX gear and rack-and-pinion joints beside the
-articulation instead, as a link whose joints are not in one articulation always is (PhysX applies
-a mimic only within one), with a warning. Cams, suppressed joints and links of other joint kinds are left out with a warning.
+its bodies' materials, and a physics scene. Gears between two revolute joints and a rack and pinion become
+PhysX gear and rack-and-pinion joints beside the articulation, which Newton does not read. With
+`couplings: mimic`, each motion link between revolute or slider joints (gears, a rack and pinion, a screw)
+becomes instead a mimic constraint on the joint it drives, inside the articulation, which Newton and Isaac
+Sim both read: the driven joint's value is the ratio times its driver's, with the ratio's sign. A chain of
+links is coupled to its farthest written driver. A driven joint without limits gets its driver's range
+through the link, which PhysX needs before it applies a mimic; `follower_margin` (degrees, or mm for a
+slider) widens it so the driver's own limit stops the pair first. A link whose driver has no limits, or
+whose joints are not in one articulation (PhysX applies a mimic only within one), stays a PhysX coupling
+joint, with a warning. Cams, suppressed joints and links of other joint kinds are left out with a warning.
 For a robot a simulator loads as it is: `floating_base: true` leaves the grounded placements free instead
 of fixed to the world (the articulation stays rooted there); `physics_scene: false` leaves the scene out,
-which a `purpose: distribution` file does by default; `name` names the root prim; and
+for an asset loaded into a simulator's own scene; `name` names the root prim; and
 `link_names: component` names each part placed once after its component (`Arm`, not `Arm_1`). The joints
 keep their names. With bodies chosen, or a placement that is not rigid, no physics is written, and a
 warning says why. With `render_setup: <name>` and a `.usdz` path, the images that render setup gives the

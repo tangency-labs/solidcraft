@@ -637,14 +637,14 @@ pub struct ExportParams {
     #[serde(default)]
     pub floating_base: Option<bool>,
     /// OpenUSD physics only: write a `PhysicsScene` (gravity) into the file. An asset loaded into
-    /// a simulator's own scene leaves it out. Default: true for interchange, false for
-    /// distribution.
+    /// a simulator's own scene leaves it out (false). Default: true.
     #[serde(default)]
     pub physics_scene: Option<bool>,
-    /// OpenUSD physics only: how motion links are written. `mimic`: a mimic constraint on the
-    /// follower joint (`PhysxMimicJointAPI`), inside the articulation, read by Newton and PhysX;
-    /// `joints`: PhysX gear and rack-and-pinion joints beside it, which Newton does not read.
-    /// Default: mimic.
+    /// OpenUSD physics only: how motion links are written. `joints`: PhysX gear and
+    /// rack-and-pinion joints beside the articulation, which Newton does not read; `mimic`: a mimic
+    /// constraint on the follower joint (`PhysxMimicJointAPI`), inside the articulation, read by
+    /// Newton and PhysX (a link whose driver has no limits, or whose joints are in different
+    /// articulations, stays a joint, with a warning). Default: joints.
     #[serde(default)]
     pub couplings: Option<UsdCouplings>,
     /// OpenUSD physics only: how far past its leader's range a follower without limits of its own

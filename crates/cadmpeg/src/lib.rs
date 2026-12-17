@@ -446,9 +446,10 @@ pub struct ExportOptions {
 pub enum CouplingForm {
     /// A mimic constraint on the follower joint (`PhysxMimicJointAPI`), which keeps the coupling
     /// inside the articulation: Newton and PhysX both read it.
-    #[default]
     Mimic,
-    /// A PhysX gear or rack-and-pinion joint beside the articulation.
+    /// A PhysX gear or rack-and-pinion joint beside the articulation, as physics exports always
+    /// wrote them.
+    #[default]
     Joint,
 }
 
@@ -470,7 +471,7 @@ pub struct Simulation {
 
 impl Default for Simulation {
     fn default() -> Self {
-        Simulation { floating_base: false, scene: true, couplings: CouplingForm::Mimic, follower_margin: 0.0 }
+        Simulation { floating_base: false, scene: true, couplings: CouplingForm::Joint, follower_margin: 0.0 }
     }
 }
 
