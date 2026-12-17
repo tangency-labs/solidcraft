@@ -1,11 +1,12 @@
 # One kind of sheet
 
-Status: proposal, 2026-12-17, written against upstream main at `080669c391`. Nothing here is
-built. It lists the fifteen sheet metal feature kinds main has and what each one does to a sheet.
-It then shows where they repeat each other, let an index decide what something is, or store
-things for an export. Last, it proposes one kind in their place, and the small changes that get
-there. Read it with [`sheet-metal-naming.md`](sheet-metal-naming.md) (names come from history,
-never from an index) and [`persistent-naming-proposal.md`](persistent-naming-proposal.md) (#7990).
+Status: proposal, 2026-12-17, written against upstream main at `080669c391`. Nothing here is built.
+It lists the fifteen sheet metal feature kinds main has and what each one does to a sheet. It then
+shows where they repeat each other, let an index decide what something is, store things for an
+export, or build one body out of many parts. Last, it proposes one kind in their place, and the
+small changes that get there. Read it with [`sheet-metal-naming.md`](sheet-metal-naming.md) (names
+come from history, never from an index) and
+[`persistent-naming-proposal.md`](persistent-naming-proposal.md) (#7990).
 
 ## The rule
 
@@ -345,6 +346,28 @@ stored, anchored or decided for the DXF instead:
 Each of these makes the export the place where the geometry is true, and the 3D body a view that
 may lack it.
 
+### 9. One body for many parts
+
+A sheet comes out as one body however many parts it makes. `SurfaceSheet` names one `body`, and the
+fold (`sheet_surface_fold::solid`) builds every piece of the flat into that one body. The
+development already knows the parts: `Development::pieces` are "the panels that bends and seams
+hold together", and a rip holds nothing together. A converted enclosure ripped at every edge is a
+dozen plates on the laser and one body in the model, and its flat lays the plates out side by
+side, left to right. That is a composite, not the parts the process makes.
+
+A cut that splits the sheet gives the same composite. `left` (`sheet_surface_cuts.rs`) keeps one
+piece as the panel: the piece that holds its joints, or the largest where none does (#31750 breaks
+a tie by the lowest left edge in the chart). The other pieces go into `loose`. They are drawn in
+the body, the flat and the DXF, but they have no edges a later feature can build on. Where the
+pieces each hold joints, the panel stays whole and the cut goes into `Sheet.cuts`
+(`Left::Apart`). The module says it outright: "A cut that leaves the sheet in several pieces says
+nothing of it." All of this came in with #9245. A panel's place in a list decides which piece keeps
+its identity, which 5 rules out.
+
+Solid bodies already work this way. Since #11658, a cut that leaves a body in pieces makes each
+piece its own body ("Body1", "Body1 (1)"), named from its faces' history (`order_lumps` in
+`lineage.rs`).
+
 ## One kind of sheet
 
 ### The sheet
@@ -367,6 +390,16 @@ letters go onto their hole. Recipes and sketch lines go onto their panel, and
 converted boundaries and rips onto their edges.
 
 Folded or flat is not state either. See "Two views, and exports that only read".
+
+**One body per part.** The masters are one sheet. The build makes one body for each part: a set of
+panels that bends and seams hold together. A rip stays an edge between two of the sheet's panels,
+with its lap or gap, but it joins no material. The panels on either side of a rip are in different
+bodies unless bends or seams join them some other way. Rip a bend and one body becomes two; turn a
+rip into a bend and two become one. A cut that splits a panel leaves two panels, each named from
+history (the panel it came from, and the cut). Neither keeps the old panel's place. If the two
+pieces are no longer joined, they are two bodies. Bodies get their names the way the pieces of any
+cut do (#11658), and a later feature that picked what was split gets every piece (#7990).
+`loose`, `Left::Apart` and the tie #31750 breaks all go.
 
 ### The feature
 
@@ -463,7 +496,7 @@ flats, or copied into flat coordinates.
 
 ### Two views, and exports that only read
 
-Every build makes two bodies from the masters: the **folded** body and, beside it, the **flat**
+Every build makes two bodies for each part: the **folded** body and, beside it, the **flat**
 body (Onshape's simultaneous flat). Both come from one development. The build lays each panel out
 in its developed chart and folds that layout, so the flat layout already exists inside every build.
 The flat body is that layout given its thickness, with the same holes, perforation, countersinks
@@ -650,6 +683,14 @@ family's own panel building.
 31. [#34201][34201] Drawing on the flat maps back onto the masters.
 32. [#34202][34202] Unfold becomes a choice of view; no route refuses a sheet laid flat.
 
+### Parts (`sheet_surface.rs`, `sheet_surface_fold.rs`, `sheet_surface_cuts.rs`)
+
+33. [#34204][34204] One body per part. The build makes a body for each piece of the development,
+    each with its own flat, so panels joined only by rips are separate bodies. A saved sheet of
+    several parts opens as several bodies and says so.
+34. [#34205][34205] A cut that splits a panel leaves two panels named from history. `loose` and
+    `Left::Apart` go, and a sheet that a cut leaves in pieces is several bodies. Needs 2 and 33.
+
 Each step leaves every sheet that builds today building the same, except where the step says
 otherwise and tests it.
 
@@ -679,3 +720,5 @@ otherwise and tests it.
 [34200]: https://github.com/tangency-labs/solidcraft/issues/34200
 [34201]: https://github.com/tangency-labs/solidcraft/issues/34201
 [34202]: https://github.com/tangency-labs/solidcraft/issues/34202
+[34204]: https://github.com/tangency-labs/solidcraft/issues/34204
+[34205]: https://github.com/tangency-labs/solidcraft/issues/34205
