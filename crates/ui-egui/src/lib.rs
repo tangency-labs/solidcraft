@@ -1828,7 +1828,6 @@ impl SolveApp {
             applied_system_fonts: false,
         };
         easyprint_ui::install(&mut app);
-        forms_prototype::startup(&mut app);
         app
     }
 
@@ -2243,7 +2242,7 @@ impl SolveApp {
         // Before a file given at start is read: whether its parts are healed (#17689).
         prefs::apply_tolerance_heal(&self.preferences);
         // Saved before the theme was a preference: the Dark/Light flag says which.
-        if v.get("preferences").and_then(|p| p.get("theme")).is_none() {
+        if v.get("preferences").and_then(|p| p.get("theme")).is_none() && v.get("theme_default").and_then(Value::as_bool) != Some(true) {
             self.preferences.theme = if self.ui.dark { "dark" } else { "light" }.into();
         }
         if let Some(g) = flag("ground_shadow") {
@@ -2262,6 +2261,7 @@ impl SolveApp {
         // Loaded preferences are the person's own; the organization's policy still sets its
         // settings. A load without preferences leaves the kept choices as they were.
         if replaced {
+            policy::load_choices(self, &v);
             policy::enforce_loaded(self);
         } else {
             policy::enforce(self);
@@ -3419,6 +3419,10 @@ impl SolveApp {
         if id == brush_3d::COMMAND && brush_3d::select_mode(self, brush_3d::Mode::Draw) {
             return;
         }
+        // Form mode's header buttons start the Form panel's own tools.
+        if forms_prototype::start_from_header(self, id) {
+            return;
+        }
         self.viewport.edit_dimensions = None;
         self.viewport.edit_feature = None;
         // A held drag of a feature value is given up, so its release changes nothing (#6642).
@@ -4383,6 +4387,7 @@ impl SolveApp {
             if let Some(sketch) = finished_sketch {
                 d.take_sketch_profile(&self.session, sketch);
             }
+            d.take_centreline_axis(&self.session, finished_sketch);
             // Not in `for_command`, which also builds the dialog an edit fills in.
             hole_presets::recall_last(self, &mut d);
             d.take_preselection(&mut self.session);
@@ -4570,7 +4575,7 @@ impl SolveApp {
         // A non-finite point (over the control channel) keeps the first edge.
         self.edit_anchor_hint = at.filter(|p| p.is_finite()).map(|p| (id, p));
         dialogs::cancel(self);
-        // A feature edited in a contextual environment (a sketch) opens it there.
+        // A feature edited in a contextual environment (a sketch, a Form) opens it there.
         if let Some(env) = self.session.doc.feature(id).and_then(|f| environment::for_feature(&f.kind)) {
             env.enter_feature(self, id);
             return;
@@ -6545,10 +6550,16 @@ impl SolveApp {
         if agent_chat::shown(self) {
             agent_chat::settings::dialog(self, ui.ctx());
         }
-        if self.session.forms_prototype.is_some() {
+        if environment::own_view(self).is_some() {
+            // Form mode: its contextual tab in the header, then its own view and panel below.
             panel_runtime::hide_app_host(self);
             dim_view::set_model_drawn(Vec::new());
+            self.shell.cards.clear();
+            if !self.embedded {
+                toolbar::toolbar(self, ui);
+            }
             ui_kit::Container::new(ui.ctx(), ui_kit::Surface::Viewport).central().show(ui, |ui| forms_prototype::show(self, ui));
+            toolbar::command_search(self, ui.ctx());
             messages::show(self, ui.ctx());
             prefs::show(self, ui.ctx());
             shortcut_box::show(self, ui.ctx());
