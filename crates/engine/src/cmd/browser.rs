@@ -3138,6 +3138,12 @@ fn apply_feature_body_renames(
         })
         .collect();
 
+    // A name given to the body is claimed as the other steps that ask for a name claim it.
+    let claimable: BTreeSet<String> = indexed
+        .iter()
+        .filter(|(_, _, target)| solidcraft_doc::body_name_claim(&s.doc, &s.model.state(), fid, target))
+        .map(|(_, _, t)| t.to_string())
+        .collect();
     let d = s.doc_mut();
     for ((id, made, kept, left_out, layout), pins) in later.iter().zip(later_pins) {
         if let Some(f) = d.feature_mut(*id) {
@@ -3185,6 +3191,9 @@ fn apply_feature_body_renames(
         for &(_, k, target) in &indexed {
             if let Some(slot) = slots.get(k) {
                 f.set_requested_body_name(*slot, target);
+                if claimable.contains(target) {
+                    f.set_claimed_body_name(*slot, target);
+                }
             }
             if let Some(stored) = slots.get(k).and_then(|slot| f.body_names.get_mut(*slot)) {
                 *stored = target.to_string();
@@ -3196,6 +3205,9 @@ fn apply_feature_body_renames(
         for &(_, k, target) in &indexed {
             if let Some(slot) = slots.get(k) {
                 f.set_requested_body_name(*slot, target);
+                if claimable.contains(target) {
+                    f.set_claimed_body_name(*slot, target);
+                }
             }
         }
         if let Some(end) = slots.last().map(|s| s + 1).filter(|end| f.body_names.len() < *end) {

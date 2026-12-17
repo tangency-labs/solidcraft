@@ -5202,6 +5202,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         suppressed,
         body_names,
         requested_body_names: _,
+        claimed_body_names,
         param_names,
         component,
         started_component,
@@ -5238,6 +5239,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *name == b.name
         && *suppressed == b.suppressed
         && *body_names == b.body_names
+        && *claimed_body_names == b.claimed_body_names
         && *param_names == b.param_names
         && *component == b.component
         && *started_component == b.started_component
@@ -13560,30 +13562,64 @@ pub fn curve_pick_error(e: solidcraft_sketch::CurvePick, ids: &[String], sketch:
     }
 }
 
-/// A step that asks for a body name by its own request keeps it from an earlier body that holds
-/// it now: that body is renamed to its next free numbered name, and the step says so. The name
-/// is free for the step when the earlier body is gone.
+/// A step that recorded a claim for its body name (`Feature::claimed_body_names`, see
+/// [`body_name_claim`]) keeps the name from an earlier body that holds it now: that body is
+/// renamed to the next free number of its own source, and the step says so.
 fn claim_asked_for_name(state: &mut ModelState, doc: &Document, f: &Feature, slot: usize, names: &mut BodyNames) {
     let Some(want) = f.body_names.get(slot).filter(|n| !n.is_empty()) else { return };
-    if f.requested_body_names.get(slot) != Some(want) {
+    if f.claimed_body_names.get(slot) != Some(want) {
         return;
     }
     let Some(held) = state.bodies.iter().position(|b| b.name == *want && b.feature != f.id) else { return };
     let owner = state.bodies.get(held).map_or(0, |b| b.feature);
-    // Only a pattern's copy gives way: its name was a rename of a copy, which a count can bring
-    // back. A name two steps both asked for stays with the first.
-    if !doc.feature(owner).is_some_and(|g| matches!(g.kind, FeatureKind::Pattern { .. })) {
-        return;
-    }
-    // The holder's own numbering: another name its step stored, else the name it holds.
-    let base =
-        doc.feature(owner).and_then(|g| g.body_names.iter().find_map(|n| disambiguated_body_name_base(n))).unwrap_or(want.as_str()).to_string();
+    // The holder's own numbering: a pattern keeps its names source by source, so the numbered
+    // names of the holder's source, else that source's name, else the name it holds.
+    let base = doc.feature(owner).map_or_else(|| want.clone(), |g| holder_numbering_base(g, want));
     let renamed = names.first_free(&base, 2);
     if let Some(b) = state.bodies.get_mut(held) {
         b.name.clone_from(&renamed);
     }
-    names.taken.insert(want.clone());
+    // The name is free for the step now that the holder has another.
+    names.taken.remove(want);
     state.body_notes.push(format!("`{want}` went to this step; the earlier body that held it is now `{renamed}`"));
+}
+
+/// The name a body of `g` that holds `held` is numbered after when it must give the name up: the
+/// first numbered name stored for the same source of a pattern of several bodies (`peg (4)`, not
+/// the first source's `pin (4)`), else that source's own name, else `held` itself.
+fn holder_numbering_base(g: &Feature, held: &str) -> String {
+    let sources = match &g.kind {
+        FeatureKind::Pattern { bodies, .. } => bodies.as_slice(),
+        _ => &[],
+    };
+    let stored = g.body_names.len();
+    let (group, slot_of_group): (&[String], Option<String>) = match (g.body_names.iter().position(|n| n == held), sources.len()) {
+        (Some(slot), n) if n > 1 && stored.is_multiple_of(n) => {
+            let per = stored / n;
+            let from = slot / per * per;
+            (g.body_names.get(from..from + per).unwrap_or(&[]), sources.get(slot / per).map(|b| b.0.clone()))
+        }
+        (_, n) => (g.body_names.as_slice(), sources.first().filter(|_| n == 1).map(|b| b.0.clone())),
+    };
+    group
+        .iter()
+        .filter(|n| n.as_str() != held)
+        .find_map(|n| disambiguated_body_name_base(n).map(str::to_string))
+        .or(slot_of_group)
+        .unwrap_or_else(|| held.to_string())
+}
+
+/// Whether a step asking for `name` as a body name claims it: no body but the step's own holds
+/// it now, and an earlier step that is not suppressed and is a pattern stores it for a copy that
+/// is gone (a count or a skip freed it). Asked for any other way (held now, or by a suppressed
+/// alternative) the first holder keeps it. Decided when the name is asked for and saved with
+/// the step, so a reopened or replayed design has the same owner.
+pub fn body_name_claim(doc: &Document, state: &ModelState, id: u64, name: &str) -> bool {
+    if name.is_empty() || state.bodies.iter().any(|b| b.name == name && b.feature != id) {
+        return false;
+    }
+    let before = doc.features.iter().position(|g| g.id == id).unwrap_or(doc.features.len());
+    doc.features.iter().take(before).any(|g| !g.suppressed && matches!(g.kind, FeatureKind::Pattern { .. }) && g.body_names.iter().any(|n| n == name))
 }
 
 pub(crate) fn new_name(state: &mut ModelState, f: &Feature, k: usize) -> String {
@@ -24521,6 +24557,9 @@ fn pattern_bodies(
             let name = if template.is_some() {
                 template_names.get(original_slot).cloned().ok_or_else(|| DocError::Invalid("missing pattern copy name".into()))?
             } else {
+                if let Some(slot) = slot {
+                    claim_asked_for_name(st, doc, f, slot, &mut names);
+                }
                 pattern_copy_name(&mut names, f, slot, &p.mb.name)
             };
             let Some((_, body, local)) = copies.next_if(|(index, _, _)| *index == k) else { continue };

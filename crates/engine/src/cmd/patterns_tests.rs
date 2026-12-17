@@ -8065,13 +8065,10 @@ fn a_later_pattern_asking_for_a_name_a_dormant_copy_held_takes_it_and_says_so() 
     let mut s = pin_rows("3");
     run(&mut s, "body.rename", json!({"body":"pin (3)","name":"Top"}));
     run(&mut s, "parameters.change", json!({"name":"k","expression":"2"}));
-    let made = run(
-        &mut s,
-        "solid.pattern.rectangular",
-        json!({"bodies":["pin"],"count1":2,"spacing1":"3 mm","dir1":[0,1,0],"body_name":"Top"}),
-    )["feature"]
-        .as_u64()
-        .unwrap();
+    let made =
+        run(&mut s, "solid.pattern.rectangular", json!({"bodies":["pin"],"count1":2,"spacing1":"3 mm","dir1":[0,1,0],"body_name":"Top"}))["feature"]
+            .as_u64()
+            .unwrap();
     run(&mut s, "solid.move", json!({"bodies":["Top"],"translate":[0,0,50]}));
     assert_eq!(body_centre(&s, "Top"), Some((0, 3)));
     run(&mut s, "parameters.change", json!({"name":"k","expression":"3"}));
