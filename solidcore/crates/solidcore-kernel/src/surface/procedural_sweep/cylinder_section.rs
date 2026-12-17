@@ -969,6 +969,43 @@ fn line_crossings(
     Ok(Some(roots))
 }
 
+/// Whether a screw-swept wall `wall` and a cylinder `cylinder` meet in closed form
+/// ([`intersect`] gives a section over their natural domains at `tolerance`): the Boolean's
+/// backstop for a joined wall read as coincident (`boolean::screw_edge_run`) passes such a pair,
+/// whose section is the exact one, and refuses the rest, whose section the general intersection
+/// traced.
+///
+/// # Errors
+///
+/// Those of [`intersect`] and of the domains' NURBs.
+pub(crate) fn takes_closed_form(
+    k: &Kernel,
+    wall: &Surface,
+    cylinder: &Surface,
+    tolerance: f64,
+) -> Result<bool> {
+    let (Some(sweep), SurfaceKind::BSpline(net), SurfaceKind::Cone(cone)) =
+        (wall.kept_sweep(), wall.kind(), cylinder.kind())
+    else {
+        return Ok(false);
+    };
+    let domain = wall.natural_uv_domain_with_nurb(k)?;
+    let other_domain = cylinder.natural_uv_domain_with_nurb(k)?;
+    Ok(intersect(
+        k,
+        (sweep, net),
+        &domain,
+        (cone, cylinder),
+        &other_domain,
+        tolerance,
+        SectionOptions {
+            wall_first: true,
+            cubic_rail_bound: None,
+        },
+    )?
+    .is_some())
+}
+
 /// Subdivisions of a Bézier piece's `[0, 1]` before a crossing that is not yet isolated is taken
 /// for a touch: a span `2^-48` of the piece, far below any profile the radius crosses at an angle.
 const ISOLATION_DEPTH: u32 = 48;
