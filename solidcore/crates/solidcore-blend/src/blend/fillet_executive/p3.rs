@@ -4455,18 +4455,22 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         if !access.geometry_bands_clear_other_rails(k, &self.solvers)? {
             let solvers = self.solvers.clone();
             let mut site = None;
-            // the event wherever bands meet, on a curved face or a plane: blends on the two
-            // edges of a narrow flat face, each fitting alone, meet in a ridge as a disc's two
-            // rims do (the plane case of #2784); the refusal and its size stand otherwise
-            let mut met = false;
+            // the event where every meeting of bands is on a curved face, or (the plane case,
+            // SolidCraft #34418) where each blend's rails stay on its own faces: blends on the
+            // two edges of a narrow flat face, each fitting it alone, meet in a ridge as a
+            // disc's two rims do. A blend that would run off its faces alone keeps the refusal.
+            let (mut met, mut all_curved) = (false, true);
             for fit in access.creation_bands_meet(k, &solvers)? {
                 met = true;
+                all_curved &= fit.curved;
                 if self.fit_radius < 0.0 || fit.size < self.fit_radius {
                     self.note_fit_radius(fit.size, Some(fit.edge), fit.kind);
                     site = Some(fit);
                 }
             }
-            self.bands_meet_apart = met && self.blends_take_material(k, access)?;
+            self.bands_meet_apart = met
+                && (all_curved || self.rails_stay_on_their_faces(k, access, &solvers)?)
+                && self.blends_take_material(k, access)?;
             let refused = self.record_no_room(
                 NoRoomReason::BandsOverlap,
                 "Fillet Error: a blend's rail runs inside the band another blend takes off a face they share (the blends are larger than the face allows)",
@@ -4482,6 +4486,48 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             return refused;
         }
         Ok(())
+    }
+
+    /// SolidCraft #34418: whether every solver's rails stay on its own faces at the size it
+    /// is asked for ([`BrepCreationAccess::creation_largest_size_on_its_faces`], within the
+    /// edge's tolerance of the bound), so that each blend alone builds without running off a
+    /// face and the bands-meet event on a plane is the intersection of blends that fit.
+    /// `false` where a solver's offsets or bound are not told (nothing bounds a rail that
+    /// runs on past its edge's end), asking nothing more.
+    ///
+    /// # Errors
+    /// Those of the searches.
+    fn rails_stay_on_their_faces(
+        &self,
+        k: &mut Kernel,
+        access: &mut impl BrepCreationAccess<O>,
+        solvers: &[O],
+    ) -> Result<bool> {
+        if !self.groups_apart {
+            return Ok(false);
+        }
+        for &solver in solvers {
+            let Some(SolverFit {
+                tolerance,
+                offsets: Some([d0, d1]),
+                ..
+            }) = access.creation_solver_fit(solver)?
+            else {
+                return Ok(false);
+            };
+            let Some(FaceFit { size: limit, .. }) =
+                access.creation_largest_size_on_its_faces(k, solver, None)?
+            else {
+                return Ok(false);
+            };
+            // short of the bound by more than the edge's tolerance: a blend at its face's
+            // far edge (a land chamfered by its whole width) keeps the refusal
+            let size = smos_max(d0.abs(), d1.abs());
+            if size.partial_cmp(&(limit - tolerance)) != Some(std::cmp::Ordering::Less) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Not upstream (#2784): with [`Self::groups_apart`], whether every blend takes material

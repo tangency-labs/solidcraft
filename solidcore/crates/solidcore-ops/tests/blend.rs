@@ -5072,13 +5072,24 @@ fn a_tangent_chain_is_one_chamfer_measured_where_no_station_folds() {
 #[test]
 fn a_round_larger_than_its_faces_is_refused_with_the_size_that_fits() {
     all_fixes();
-    // a 2 thick wall, both its top edges rounded 1.5: the two rounds' bands overlap on the top
+    // a 2 thick wall, both its top edges rounded: at 1.5 each round still fits the top alone
+    // and the two meet in a ridge (#34418), the top gone (seven faces); at the top's whole
+    // width, 2, each takes the top whole and the overlap is refused as before
     let b = make_box([0.0; 3], [30.0, 2.0, 10.0]).unwrap();
     let edges = [
         edge_at(&b, [15.0, 0.0, 10.0]),
         edge_at(&b, [15.0, 2.0, 10.0]),
     ];
-    let r = blend(&b, Blend::Round, &edges, &[1.5], &[], Corners::Filled);
+    let ridge = b.copy().unwrap();
+    blend(&ridge, Blend::Round, &edges, &[1.5], &[], Corners::Filled).unwrap();
+    assert!(ridge.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(kernel_copy(&ridge).1.face_list().len(), 7);
+    // each round alone takes 30 r^2 (1 - pi/4) off; together, more than either and less
+    // than both (their cuts overlap past the ridge)
+    let alone = 30.0 * 1.5 * 1.5 * (1.0 - std::f64::consts::FRAC_PI_4);
+    let removed = 600.0 - volume(&ridge);
+    assert!(removed > alone && removed < 2.0 * alone, "{removed} vs {alone}");
+    let r = blend(&b, Blend::Round, &edges, &[2.0], &[], Corners::Filled);
     match r {
         Err(Error::TooLarge { size, kind, at, .. }) => {
             assert_eq!(kind, FitKind::Radius);
@@ -5622,7 +5633,17 @@ fn a_chamfer_too_large_is_refused_with_the_distance_that_builds() {
         edge_at(&b, [15.0, 0.0, 10.0]),
         edge_at(&b, [15.0, 2.0, 10.0]),
     ];
-    let size = match blend(&b, Blend::Chamfer, &edges, &[1.5], &[], Corners::Filled) {
+    // past half the top's width each chamfer still fits alone and the two meet in a ridge
+    // (#34418): the top goes, the lines `z = 8.5 + y` and `z = 8.5 + 2 - y` meeting at 9.5,
+    // so the section loses the 1.5 deep strip less the two triangles under the lines, 3 - 1
+    let ridge = b.copy().unwrap();
+    let whole = volume(&ridge);
+    blend(&ridge, Blend::Chamfer, &edges, &[1.5], &[], Corners::Filled).unwrap();
+    assert!(ridge.check(CheckLevel::All).unwrap().is_valid());
+    let removed = whole - volume(&ridge);
+    assert!(rel(removed, 60.0) <= 1e-9, "{removed} vs 60");
+    // past the top's whole width neither fits alone: refused, naming where the bands meet
+    let size = match blend(&b, Blend::Chamfer, &edges, &[2.5], &[], Corners::Filled) {
         Err(Error::TooLarge { size, kind, .. }) => {
             assert_eq!(kind, FitKind::Distance);
             size

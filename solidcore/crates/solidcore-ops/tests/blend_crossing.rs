@@ -680,7 +680,17 @@ fn chamfers_consuming_a_skewed_land_are_refused_with_fit() {
     ];
     for (skew, expected_fit) in cases {
         let (part, edges) = skewed_land_part(skew, 0.0, false);
-        for d in [0.9, 1.0] {
+        // short of the land's whole width each chamfer fits it alone and the two meet in a
+        // ridge (#34418); at the whole width the bands' overlap is refused as before
+        let ridge = part.copy().unwrap();
+        blend(&ridge, Blend::Chamfer, &edges, &[0.9], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("skew={skew:e} d=0.9: {e:?}"));
+        assert!(
+            ridge.check(CheckLevel::All).unwrap().is_valid(),
+            "skew={skew:e} d=0.9 invalid"
+        );
+        assert!(volume(&ridge) < volume(&part), "skew={skew:e} d=0.9");
+        for d in [1.0] {
             let c = part.copy().unwrap();
             let err = blend(&c, Blend::Chamfer, &edges, &[d], &[], Corners::Filled).unwrap_err();
             let Error::TooLarge {
