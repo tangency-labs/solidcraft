@@ -274,16 +274,7 @@ pub(crate) fn trim_boxes(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Vec<[
                 }
             }
             let interval: Extent1d = c.natural_interval();
-            let boxes = c.calculate_bounding_box(
-                k,
-                &interval,
-                crate::nurbs::b_spline_curve::BoundingBoxRequest {
-                    normal: true,
-                    ..Default::default()
-                },
-                true,
-            )?;
-            let Some(e) = boxes.normal else {
+            let Some(e) = c.certified_bounding_box(k, &interval)? else {
                 return Ok(None);
             };
             let (l, h) = (e.min(), e.max());
