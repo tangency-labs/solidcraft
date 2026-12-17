@@ -1007,14 +1007,38 @@ pub struct FeatureInput {
 // handler's to check. A key a handler reads as text, a number or a flag, and otherwise takes as
 // absent, is a plain optional field: the contract is the stricter of the two.
 
-fn feature_and_position_required(schema: &mut Schema) {
-    require(schema, "feature");
-    require(schema, "position");
+/// A move's place: exactly one of `position`, `after` and `before` (#34381). The handler counts
+/// a key as given whatever it holds, `null` too, so each alternative needs only its key.
+fn one_place(schema: &mut Schema) {
+    let branches: Vec<Value> = ["position", "after", "before"].iter().map(|k| json!({"required": [k]})).collect();
+    schema.insert("oneOf".into(), Value::Array(branches));
 }
 
-fn features_and_position_required(schema: &mut Schema) {
+fn feature_and_place_required(schema: &mut Schema) {
+    require(schema, "feature");
+    one_place(schema);
+}
+
+fn features_and_place_required(schema: &mut Schema) {
     require(schema, "features");
-    require(schema, "position");
+    one_place(schema);
+}
+
+/// `after` and `before` read as the handler reads them: a feature by id or name, refused with
+/// the handler's message otherwise.
+fn anchor<'de, D: Deserializer<'de>>(d: D, key: &str) -> Result<Option<FeatureRef>, D::Error> {
+    match Value::deserialize(d)? {
+        v @ (Value::Number(_) | Value::String(_)) => Ok(Some(FeatureRef(v))),
+        _ => Err(D::Error::custom(whole(format!("`{key}` must be an id or name")))),
+    }
+}
+
+fn after_anchor<'de, D: Deserializer<'de>>(d: D) -> Result<Option<FeatureRef>, D::Error> {
+    anchor(d, "after")
+}
+
+fn before_anchor<'de, D: Deserializer<'de>>(d: D) -> Result<Option<FeatureRef>, D::Error> {
+    anchor(d, "before")
 }
 
 fn group_and_name_required(schema: &mut Schema) {
@@ -1033,7 +1057,7 @@ fn move_needs_an_item(schema: &mut Schema) {
 
 fn move_many_needs_an_item(schema: &mut Schema) {
     require_any(schema, &["features", "groups"]);
-    require(schema, "position");
+    one_place(schema);
 }
 
 fn ungroup_needs_a_folder(schema: &mut Schema) {
@@ -1476,10 +1500,19 @@ pub struct TimelineMoveManyParams {
     // Optional in the type and required in the schema (`move_many_needs_an_item`).
     /// Where the block goes: the insertion slot among the timeline's features, counted before
     /// the block is taken out. A number below 0 is 0, a fraction is cut to a whole number, and a
-    /// number past the end is the end.
+    /// number past the end is the end. Give exactly one of `position`, `after` and `before`.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "SlotNumber")]
     pub position: Option<SlotNumber>,
+    /// The block goes right after this feature, by id or name, found in the timeline as it is
+    /// when the command runs. It can't be a feature the call moves.
+    #[serde(default, deserialize_with = "after_anchor", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "FeatureRef")]
+    pub after: Option<FeatureRef>,
+    /// The block goes right before this feature, as `after` reads it.
+    #[serde(default, deserialize_with = "before_anchor", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "FeatureRef")]
+    pub before: Option<FeatureRef>,
     /// True: the moved features end up before the history marker. False: behind it. Other
     /// features keep their state. Default: the marker stays where it is. `null` is read as
     /// absent.
@@ -1505,7 +1538,7 @@ pub struct TimelineMoved {
     /// The folder they are in now, by id; `null` at the top level.
     #[schemars(with = "Option<u64>")]
     pub group: Option<ObjectId>,
-    /// The slot asked for, as a whole number of at least 0.
+    /// The slot asked for, as a whole number of at least 0, or the one `after` or `before` named.
     pub position: usize,
     /// With `allow_errors`: the features the move broke; empty when it broke none. Absent
     /// otherwise.
@@ -1533,18 +1566,28 @@ pub struct BrokenFeature {
 /// fail, unless `allow_errors` is true. A feature in a timeline folder must stay next to the
 /// others of its folder.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields, transform = feature_and_position_required)]
+#[schemars(deny_unknown_fields, transform = feature_and_place_required)]
 pub struct TimelineReorderParams {
-    // Optional in the type and required in the schema (`feature_and_position_required`).
+    // Optional in the type and required in the schema (`feature_and_place_required`).
     /// The feature to move, by id or name.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "FeatureRef")]
     pub feature: Option<FeatureRef>,
     /// Its new index in the timeline, from 0. A number below 0 is 0, a fraction is cut to a whole
-    /// number, and a number past the end is the last slot (the reply's `note` says so).
+    /// number, and a number past the end is the last slot (the reply's `note` says so). Give
+    /// exactly one of `position`, `after` and `before`.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "SlotNumber")]
     pub position: Option<SlotNumber>,
+    /// The feature goes right after this other feature, by id or name, found in the timeline as
+    /// it is when the command runs.
+    #[serde(default, deserialize_with = "after_anchor", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "FeatureRef")]
+    pub after: Option<FeatureRef>,
+    /// The feature goes right before this other feature, as `after` reads it.
+    #[serde(default, deserialize_with = "before_anchor", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "FeatureRef")]
+    pub before: Option<FeatureRef>,
     /// True: the feature ends up before the history marker. False: behind it. Other features keep
     /// their state. Default: the marker stays where it is. `null` is read as absent.
     #[serde(default, deserialize_with = "active_flag", skip_serializing_if = "Option::is_none")]
@@ -1588,19 +1631,28 @@ pub struct TimelineReordered {
 /// order the features have there. Refused when a feature that worked would fail, unless
 /// `allow_errors` is true.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields, transform = features_and_position_required)]
+#[schemars(deny_unknown_fields, transform = features_and_place_required)]
 pub struct TimelineReorderManyParams {
-    // Optional in the type and required in the schema (`features_and_position_required`).
+    // Optional in the type and required in the schema (`features_and_place_required`).
     /// The features to move, by id or name: at least one.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "FeatureList<true>")]
     pub features: Option<FeatureList<true>>,
     /// Where the block goes: the insertion slot among the timeline's features, counted before the
     /// block is taken out. A number below 0 is 0, a fraction is cut to a whole number, and a
-    /// number past the end is the end.
+    /// number past the end is the end. Give exactly one of `position`, `after` and `before`.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "SlotNumber")]
     pub position: Option<SlotNumber>,
+    /// The block goes right after this feature, by id or name, found in the timeline as it is
+    /// when the command runs. It can't be one of `features`.
+    #[serde(default, deserialize_with = "after_anchor", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "FeatureRef")]
+    pub after: Option<FeatureRef>,
+    /// The block goes right before this feature, as `after` reads it.
+    #[serde(default, deserialize_with = "before_anchor", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "FeatureRef")]
+    pub before: Option<FeatureRef>,
     /// True: the moved features end up before the history marker. False: behind it. Other
     /// features keep their state. Default: the marker stays where it is. `null` is read as
     /// absent.
@@ -1619,7 +1671,8 @@ pub struct TimelineReorderManyParams {
 pub struct TimelineReorderedMany {
     /// The features moved, by id, in the order they now have.
     pub features: Vec<u64>,
-    /// The slot asked for, at most the number of features the timeline holds.
+    /// The slot asked for, or the one `after` or `before` named, at most the number of features
+    /// the timeline holds.
     pub position: usize,
     /// With `allow_errors`: the features the move broke; empty when it broke none. Absent
     /// otherwise.
