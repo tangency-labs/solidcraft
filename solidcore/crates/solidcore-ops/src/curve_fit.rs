@@ -10,6 +10,7 @@
 //! same bounds ([`fit_spline_bounds`]).
 
 use solidcore::curve::from_parameters::{from_parameters, record_of as kernel_record, EdgeCurve};
+use solidcore::eval::vec::VecExt;
 use solidcore::geom::tol::{context_zone_tol_3d, SmallTopoType};
 use solidcore::kernel::Kernel;
 use solidcore::nurbs::crv_deviation::{certified_distance, interpolation_bound};
@@ -70,6 +71,112 @@ pub fn ep_curve(points: &[[f64; 3]], degree: usize) -> Result<(Curve, f64)> {
         let bound = interpolation_bound(&fit, &params, &data)?;
         Ok(record_of(&fit).map(|c| (c, bound)))
     })?
+}
+
+/// How far a cubic skin through `coarse` stations misses the stations it leaves out, averaged
+/// along the sweep: at each sample the farthest any column is from the exact point `samples`
+/// give for it, summed over the samples and divided by the number of steps between the stations
+/// all told (the coarse stations hit exactly, a miss of 0 there). For stations evenly spaced
+/// that is the trapezoid sum of the miss along the length, over the length.
+///
+/// `coarse[i][c]` is column `c` (a control point of the section) at coarse station `i`.
+/// `samples` holds `(span, share, points)`: a station between coarse stations `span` and
+/// `span + 1`, `share` of the way along that span (in `[0, 1]`), `points[c]` its column
+/// points. The sample is read against the interpolant ([`ep_curve`]'s: chord-length
+/// parameters, averaged knots) at the column's own chord-length parameter for that place, so
+/// the miss is the same-parameter distance, which is at least the distance from the skin's
+/// surface.
+///
+/// A skin is a combination of its columns with non-negative weights adding to one (a partition
+/// of unity), so a point of it is no farther from the exact surface than the column that misses
+/// most there. A solid swept from a section of boundary length `P` over a length `L` is changed
+/// in volume by at most `P` times the integral along `L` of that miss, so by at most `P L` times
+/// the returned mean; a mean of `1e-6 A / P` keeps the volume within `1e-6` of `A L`.
+///
+/// # Errors
+/// [`Error::Argument`] for fewer than two coarse stations, columns of unequal number, a
+/// coordinate not finite, a span or share out of range, or a column repeating a point; the
+/// kernel's status otherwise.
+#[allow(
+    clippy::float_arithmetic,
+    reason = "a mean of distances: checked inputs, and a result that is not a number is read as no good"
+)]
+pub fn skin_column_miss(
+    coarse: &[Vec<[f64; 3]>],
+    samples: &[(usize, f64, Vec<[f64; 3]>)],
+) -> Result<f64> {
+    let Some(first) = coarse.first() else {
+        return Err(Error::Argument);
+    };
+    let columns = first.len();
+    if coarse.len() < 2 || coarse.iter().any(|row| row.len() != columns) {
+        return Err(Error::Argument);
+    }
+    for (span, share, points) in samples {
+        if *span + 2 > coarse.len() || !(0.0..=1.0).contains(share) || points.len() != columns {
+            return Err(Error::Argument);
+        }
+        if !points.iter().all(|p| coord_ok(p)) {
+            return Err(Error::Argument);
+        }
+    }
+    let degree = (coarse.len() - 1).min(3);
+    // The farthest column at each sample.
+    let mut worst = vec![0.0_f64; samples.len()];
+    for c in 0..columns {
+        let column: Vec<[f64; 3]> = coarse
+            .iter()
+            .filter_map(|row| row.get(c).copied())
+            .collect();
+        if column.len() != coarse.len() || !column.iter().all(|p| coord_ok(p)) {
+            return Err(Error::Argument);
+        }
+        let data: Vec<Vec3> = column.iter().map(|&[x, y, z]| Vec3::new(x, y, z)).collect();
+        let still = data.windows(2).all(|w| w.first() == w.get(1));
+        if !still && data.windows(2).any(|w| w.first() == w.get(1)) {
+            return Err(Error::Argument);
+        }
+        let misses = run("curve_fit::skin_column_miss", |_| {
+            let mut out = vec![f64::INFINITY; samples.len()];
+            let exact = |(x, y, z): (f64, f64, f64)| Vec3::new(x, y, z);
+            if still {
+                // A column that does not move is its own interpolant.
+                let Some(p) = data.first() else {
+                    return Ok(out);
+                };
+                for (o, (_, _, points)) in out.iter_mut().zip(samples) {
+                    if let Some(&[x, y, z]) = points.get(c) {
+                        *o = (exact((x, y, z)) - *p).len();
+                    }
+                }
+                return Ok(out);
+            }
+            let params = param_values(&data, ParamMethod::ChordLength)?;
+            let fit = interp(&data, degree, ParamMethod::ChordLength)?;
+            for (o, (span, share, points)) in out.iter_mut().zip(samples) {
+                let (Some(&a), Some(&b), Some(&[x, y, z])) =
+                    (params.get(*span), params.get(span + 1), points.get(c))
+                else {
+                    continue;
+                };
+                #[allow(
+                    clippy::float_arithmetic,
+                    reason = "the parameter share of the way along the span"
+                )]
+                let t = a + (b - a) * share;
+                if let Some(at) = fit.derivs(t, Side::Left, 0)?.first().copied() {
+                    *o = (at - exact((x, y, z))).len();
+                }
+            }
+            Ok(out)
+        })?;
+        for (w, m) in worst.iter_mut().zip(misses) {
+            *w = w.max(m);
+        }
+    }
+    let steps = samples.len() + coarse.len() - 1;
+    let mean = worst.iter().sum::<f64>() / steps as f64;
+    Ok(if mean.is_nan() { f64::INFINITY } else { mean })
 }
 
 /// As [`ep_curve`], the points taken at evenly spaced parameters instead of by their chord

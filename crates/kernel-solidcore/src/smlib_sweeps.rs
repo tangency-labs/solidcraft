@@ -2293,6 +2293,72 @@ mod imp {
         circle.filter(|_| (turn - std::f64::consts::TAU).abs() <= 1e-9 * std::f64::consts::TAU)
     }
 
+    /// The mean miss along a sweep a skin may have, as a distance: it keeps the volume within
+    /// `1e-6` of itself, the figure the owner holds sweeps to. A sweep of length `L` over a
+    /// section of net area `A` and total boundary length `P` has volume `A L`; a surface that
+    /// strays by `d(x)` at length `x` changes the volume by at most `P` times the integral of `d`
+    /// along `L`, which is `P L` times its mean `d`, so a mean `d <= 1e-6 A / P` keeps the volume
+    /// within `1e-6`, whatever `L` is. Zero, so that the stations stay as many as the turn asks, where the
+    /// section has no area or length to measure.
+    fn station_tolerance(region: &NumberedRegion) -> f64 {
+        let length = |l: &NumberedLoop| l.lp.segs.iter().map(|s| s.length()).sum::<f64>();
+        let area = region.outer.lp.signed_area().abs() - region.holes.iter().map(|h| h.lp.signed_area().abs()).sum::<f64>();
+        let perimeter = length(&region.outer) + region.holes.iter().map(length).sum::<f64>();
+        let tol = 1e-6 * area / perimeter;
+        if tol.is_finite() && tol > 0.0 { tol } else { 0.0 }
+    }
+
+    /// The fewest evenly spaced stations, from [`MIN_STATIONS`] up to `old` (the count a station
+    /// per degree of turn gave, taken as enough), that a skin of `c` makes within `tol` of the
+    /// sweep's exact stations, the mean miss along the sweep being at most `tol` (see [`station_tolerance`]). `maps_for(m)` is the `m + 1` maps of `m` equal steps. For a count
+    /// `n` the skin goes through every fourth map of `4 n` steps, and the other three in each
+    /// span are the exact positions the skin is measured against
+    /// ([`Brep::sweep_stations_miss`]: along the sweep, the mean of the farthest any of the section's
+    /// control points is from the exact motion; the surface strays no farther there). The
+    /// miss falls as the count rises, so the fewest is found by halving.
+    fn fewest_stations(c: &[Curve], tol: f64, old: usize, maps_for: &dyn Fn(usize) -> Result<Vec<Affine>>) -> Result<usize> {
+        const FINER: usize = 4;
+        if old <= MIN_STATIONS || tol <= 0.0 {
+            return Ok(old);
+        }
+        let ok = |n: usize| -> Result<bool> {
+            // Past what a skin takes there is nothing to measure against: not shown good.
+            if n * FINER > MAX_STATIONS {
+                return Ok(false);
+            }
+            let fine = maps_for(n * FINER)?;
+            if fine.len() != n * FINER + 1 {
+                return Ok(false);
+            }
+            let coarse: Vec<Affine> = fine.iter().step_by(FINER).copied().collect();
+            let samples: Vec<(usize, f64, Affine)> =
+                fine.iter().enumerate().filter(|(i, _)| i % FINER != 0).map(|(i, m)| (i / FINER, (i % FINER) as f64 / FINER as f64, *m)).collect();
+            match Brep::sweep_stations_miss(c, &coarse, &samples) {
+                Ok(miss) => Ok(miss <= tol),
+                // A skin that cannot be measured is not shown good: the count stays.
+                Err(e) => {
+                    log::debug!(target: "smlib", "sweep stations not measured: {e}");
+                    Ok(false)
+                }
+            }
+        };
+        let (mut lo, mut hi) = (MIN_STATIONS, old);
+        if ok(lo)? {
+            log::debug!(target: "smlib", "sweep stations: {lo} of {old}");
+            return Ok(lo);
+        }
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if ok(mid)? {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        log::debug!(target: "smlib", "sweep stations: {hi} of {old}");
+        Ok(hi)
+    }
+
     /// The controlled sweep of `region` skinned through its stations, with each of `bores` (a
     /// centre and radius on the straight path's axis `straight`: its direction and length) cut
     /// from it as an exact cylinder; the stations, the sweep's size and whether the path closes.
@@ -2315,6 +2381,17 @@ mod imp {
         let step = std::f64::consts::PI / 180.0;
         let rail_points = ctl.rails.iter().map(Vec::len).max().unwrap_or(0);
         let n = ((turn / step).ceil() as usize).max(rail_points.saturating_sub(1)).clamp(MIN_STATIONS, MAX_STATIONS);
+        // ... of which only as many as the skin's measured error asks for (see `fewest_stations`).
+        let n = if rail_points == 0 {
+            fewest_stations(&c, station_tolerance(region), n, &|m| {
+                let (pts, tangents) = path_samples(path, m)?;
+                let st = crate::sweep_path::controlled_stations(plane, &pts, &tangents, &[], ctl)?;
+                let s0 = st.first().ok_or_else(|| KernelError::Invalid("sweep path".into()))?.at;
+                Ok(st.iter().map(|s| Affine { m: s.m.map(p), t: p(s.at - s.apply(s0)) }).collect())
+            })?
+        } else {
+            n
+        };
         let (pts, tangents) = path_samples(path, n)?;
         let st = crate::sweep_path::controlled_stations(plane, &pts, &tangents, &[], ctl)?;
         let s0 = st.first().ok_or_else(|| KernelError::Invalid("sweep path".into()))?.at;
@@ -2469,6 +2546,15 @@ mod imp {
             // A station per degree the section turns, with the path and the twist.
             let turn: f64 = segs.iter().map(path_turn).sum::<f64>() + run_ctl.twist.abs();
             let n = ((turn / (std::f64::consts::PI / 180.0)).ceil() as usize).clamp(MIN_STATIONS, MAX_STATIONS);
+            let n = if run_ctl.rails.is_empty() {
+                fewest_stations(&c, station_tolerance(region), n, &|m| {
+                    let (pts, tangents) = path_samples(segs, m)?;
+                    let st = crate::sweep_path::controlled_stations(&pose, &pts, &tangents, &[], &run_ctl)?;
+                    Ok(st.iter().map(|s| affine_after(&Affine { m: s.m.map(p), t: p(s.at - s.apply(a0)) }, &at_start)).collect())
+                })?
+            } else {
+                n
+            };
             let (pts, tangents) = path_samples(segs, n)?;
             let st = crate::sweep_path::controlled_stations(&pose, &pts, &tangents, &[], &run_ctl)?;
             let maps: Vec<Affine> = st

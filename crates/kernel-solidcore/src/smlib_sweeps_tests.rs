@@ -199,6 +199,40 @@ fn a_sweep_twists_scales_and_follows_rails_through_stations() {
     }
 }
 
+/// The most control points along either way of any spline face of `b`: for a twisted sweep's
+/// walls, the stations the skin was made through.
+fn widest_net(b: &Body) -> usize {
+    use solidcore_record::brep::Surface;
+    b.record()
+        .faces
+        .iter()
+        .filter_map(|f| match f.nurbs.as_ref().unwrap_or(&f.surface) {
+            Surface::Spline { points, .. } => Some(points.len().max(points.first().map_or(0, Vec::len))),
+            Surface::RationalSpline { homogeneous, .. } => Some(homogeneous.len().max(homogeneous.first().map_or(0, Vec::len))),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// A twisted sweep goes through as many stations as its skin needs to stay within a millionth
+/// of its volume, not one per degree: a square twisted two turns over 40 is 720 stations at a
+/// degree each, and a skin through a fraction of them is as near (the volume is A L whatever
+/// the number).
+#[test]
+fn a_twisted_sweep_makes_the_stations_its_fit_needs() {
+    let square = region(Loop2::polygon(&[Vec2::new(-5.0, -5.0), Vec2::new(5.0, -5.0), Vec2::new(5.0, 5.0), Vec2::new(-5.0, 5.0)]));
+    let up = [crate::PathSeg::Line { a: Vec3::ZERO, b: Vec3::new(0.0, 0.0, 40.0) }];
+    let ctl = crate::SweepOptions { twist: 4.0 * PI, ..Default::default() };
+    let b = smlib_sweeps::sweep_controlled(&Plane::XY, &numbered(&square), &up, &ctl).unwrap();
+    close(volume(&b), 4000.0, 1e-3, "twisted square, two turns");
+    let stations = widest_net(&b);
+    assert!(
+        stations > 0 && stations <= 240,
+        "{stations} control points along a wall of a two-turn twist (a third of the 720 a degree each gives, at most)"
+    );
+}
+
 /// A half turn carries the square's smooth knot across the side of the stock.
 #[test]
 fn a_twisted_sweep_cut_passes_the_decoded_body_check() {
