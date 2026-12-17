@@ -476,31 +476,26 @@ fn coordinate_scale(p: Point3) -> f64 {
 /// which moves the perpendicular of a point `D` away by `eps s D / L`; `along` and
 /// `d - dir along` take about eight roundings on `D` (at most `2 sqrt 3 s`), and a
 /// rational point one more for its weight. 64 of each covers them with room to spare.
-/// Whether every sample of `crease` lies within `tol` of one of the sheet's `edges`: the crease
-/// runs along those edges (a rail the face it crosses holds), crossing nothing.
-fn runs_along_edges(
+/// Whether the crease piece `crease` lies along the boundary of sheet face `s` its whole length:
+/// the face's classification of it ([`face::p2::classify_free_curve_on_face`]) runs over its
+/// whole interval, every run along an edge of the face. Such a piece is the sheet's own
+/// boundary (the rail a face holds), crossing nothing.
+fn runs_along_sheet_boundary(
     k: &Kernel,
-    sheet: &Brep,
-    edges: &[EdgeId],
+    sheet: &mut Brep,
+    s: FaceId,
     crease: &Curve,
     tol: f64,
 ) -> Result<bool> {
-    let ivl = crease.natural_interval();
-    for i in 0..=4_u32 {
-        let p = crease.evaluate_point(k, ivl.evaluate(f64::from(i) / 4.0))?;
-        let mut near = false;
-        for &e in edges {
-            if crate::query::edge::closest_point(k, sheet, e, p)?.is_some_and(|c| c.distance <= tol)
-            {
-                near = true;
-                break;
-            }
-        }
-        if !near {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    let natural = crease.natural_interval();
+    let runs = face::p2::classify_free_curve_on_face(k, sheet, s, crease, natural, tol, true)?;
+    let covers = runs
+        .first()
+        .is_some_and(|r| r.interval.min() <= natural.min())
+        && runs
+            .last()
+            .is_some_and(|r| r.interval.max() >= natural.max());
+    Ok(covers && runs.iter().all(|r| r.mid == PointClassType::Edge))
 }
 
 fn distance_to_line_bound(crease: &Curve, a: Point3, b: Point3) -> Option<f64> {
@@ -2639,22 +2634,22 @@ impl FilletSession<'_> {
             // edges
             let mut supports: BTreeSet<FaceId> = BTreeSet::new();
             // WR-717: the supports that hold one of the edges to the trim's own tolerance
-            // (each with the sheet edges it holds)
-            let mut held: BTreeMap<FaceId, Vec<EdgeId>> = BTreeMap::new();
+            let mut held: BTreeSet<FaceId> = BTreeSet::new();
             for (&f, bx) in target_faces.iter().zip(&target_boxes) {
                 if bx.are_disjoint(&sheet_box, on_tol) {
                     continue;
                 }
                 let mut holds = false;
                 for &e in &sheet_edges {
+                    if holds {
+                        break;
+                    }
                     if !edge::is_lamina(&sheet, e)? {
                         continue;
                     }
-                    if edge_on_surface(k, &sheet, e, self.objects.target, f, on_tol)? {
-                        holds = true;
-                        if edge_on_surface(k, &sheet, e, self.objects.target, f, tol)? {
-                            held.entry(f).or_default().push(e);
-                        }
+                    holds = edge_on_surface(k, &sheet, e, self.objects.target, f, on_tol)?;
+                    if holds && edge_on_surface(k, &sheet, e, self.objects.target, f, tol)? {
+                        held.insert(f);
                     }
                 }
                 if holds {
@@ -2782,21 +2777,22 @@ impl FilletSession<'_> {
                     }
                 }
                 // A face that holds a rail is creased only where the sheet crosses it away
-                // from the rails it holds: a crease along such a rail is the sheet's own
-                // boundary, never split along. The sheet of a chamfer wider than the tooth
-                // between two notches ends on the rim at one end and crosses the same rim
-                // again past the tooth; that crossing is a crease like any other.
-                if let Some(rails) = held.get(&f).filter(|_| !continues && !is_obstacle) {
-                    let mut kept = Vec::with_capacity(in_face.len());
+                // from its own boundary: a crease piece that lies along the sheet face's
+                // edges its whole length (the rail the face holds) is the sheet's boundary,
+                // never split along. The sheet of a chamfer wider than the tooth between two
+                // notches ends on the rim at one end and crosses the same rim again past the
+                // tooth; that crossing is a crease like any other.
+                if held.contains(&f) && !continues && !is_obstacle {
+                    let mut kept = Vec::new();
                     for c in in_face {
-                        if !runs_along_edges(k, &sheet, rails, &c, on_tol)? {
+                        if !runs_along_sheet_boundary(k, &mut sheet, s, &c, on_tol)? {
                             kept.push(c);
                         }
                     }
                     in_face = kept;
-                    let mut kept = Vec::with_capacity(along.len());
+                    let mut kept = Vec::new();
                     for (c, taken) in along {
-                        if !runs_along_edges(k, &sheet, rails, &c, on_tol)? {
+                        if !runs_along_sheet_boundary(k, &mut sheet, s, &c, on_tol)? {
                             kept.push((c, taken));
                         }
                     }

@@ -617,16 +617,45 @@ fn fold_factors_beyond(
     ]))
 }
 
-/// Whether a rail, classified against its face (`intervals`), leaves that face somewhere into the
-/// air: the middle of a run off the face lies outside the body's material.
-fn rail_leaves_face_into_air<O: crate::intersect::point_class::ClassObject>(
+/// Whether a rail, classified against its face (`intervals`), runs past the far end of its side
+/// (each end along the side's `run`) and off the face there into the air: a run off the face
+/// that leaves it across the face's boundary at such an end (that vertex, or an edge from it)
+/// and whose middle lies outside the body's material. A run off the face elsewhere (the rail
+/// continued past the part's far side) is none of this end's.
+fn rail_leaves_face_into_air_past(
     k: &Kernel,
     target: &mut Brep,
     curve: &Curve,
-    intervals: &[CurveInterval<O>],
+    intervals: &[CurveInterval<FilletClassObject>],
+    run: &[(EdgeId, VertexId)],
 ) -> Result<bool> {
     for ivl in intervals {
         if ivl.mid.point_class() != PointClassType::Unknown {
+            continue;
+        }
+        let mut at_far_end = false;
+        for pc in [&ivl.start, &ivl.end] {
+            let ends = match pc.object().map(FilletClassObject::target_entity) {
+                Some(Ok(EntityRef::Edge(e))) => {
+                    let (a, b) = edge::start_end_vertices(target, e)?;
+                    [a, b]
+                }
+                Some(Ok(EntityRef::Edgeuse(use_))) => match eu::edge(target, use_)? {
+                    Some(e) => {
+                        let (a, b) = edge::start_end_vertices(target, e)?;
+                        [a, b]
+                    }
+                    None => [None, None],
+                },
+                Some(Ok(EntityRef::Vertex(v))) => [Some(v), None],
+                _ => [None, None],
+            };
+            at_far_end |= ends
+                .into_iter()
+                .flatten()
+                .any(|v| run.iter().any(|&(_, far)| far == v));
+        }
+        if !at_far_end {
             continue;
         }
         let at = curve.evaluate_point(k, 0.5 * (ivl.interval.min() + ivl.interval.max()))?;
@@ -1093,7 +1122,9 @@ impl FilletSolver {
                             // overflow, trimmed at its creases.
                             if crossing.is_none()
                                 && !concave
-                                && rail_leaves_face_into_air(k, target, &curve, &intervals)?
+                                && rail_leaves_face_into_air_past(
+                                    k, target, &curve, &intervals, &run,
+                                )?
                             {
                                 fit = false;
                             }
