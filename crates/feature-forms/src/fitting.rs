@@ -708,9 +708,9 @@ mod tests {
     /// lowers the star-point bound.
     #[test]
     fn star_point_seams_are_only_positional_today() {
+        use cad_geom::det::DetMath;
         use cad_values::Vec3;
         use solidcraft_geom::tess::nurbs_surface;
-        use solidcraft_kernel_services::plan_glue::SurfaceJet;
         // Four spans a side: interior faces have all vertices valence 4 (regular), corners have
         // valence 3 (star points) and the seams beside them are the issue's other kinds.
         let cage = super::super::primitive("box", 2.0, 4).unwrap();
@@ -748,9 +748,7 @@ mod tests {
                 continue;
             }
             let (fa, fb) = (edge.faces[0], edge.faces[1]);
-            let (Some((ca, ra)), Some((cb, rb))) =
-                (boundary(&cage.faces[fa], edge.a, edge.b), boundary(&cage.faces[fb], edge.a, edge.b))
-            else {
+            let (Some((ca, ra)), Some((cb, rb))) = (boundary(&cage.faces[fa], edge.a, edge.b), boundary(&cage.faces[fb], edge.a, edge.b)) else {
                 panic!("an interior edge is not on both of its faces");
             };
             let kind = if topo.incident[edge.a].len() != 4 || topo.incident[edge.b].len() != 4 {
@@ -765,7 +763,7 @@ mod tests {
                 let (pa, na) = sample(&fit.patches[fa], ca, ra, t);
                 let (pb, nb) = sample(&fit.patches[fb], cb, rb, t);
                 assert!(pa.dist(pb) < 1e-6, "the seam is closed: {pa:?} versus {pb:?}");
-                let angle = na.dot(nb).clamp(-1.0, 1.0).acos().to_degrees();
+                let angle = na.dot(nb).clamp(-1.0, 1.0).det_acos().to_degrees();
                 match kind {
                     2 => star_worst = star_worst.max(angle),
                     1 => beside_worst = beside_worst.max(angle),

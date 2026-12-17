@@ -23,7 +23,6 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
-solidcraft-kernel-services = { path = "../kernel/services" }
 
 [features]
 default = ["solidcore"]
