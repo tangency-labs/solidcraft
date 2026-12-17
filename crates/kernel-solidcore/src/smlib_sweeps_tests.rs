@@ -215,6 +215,27 @@ fn widest_net(b: &Body) -> usize {
         .unwrap_or(0)
 }
 
+/// A twisted sweep of a section with an exact bore keeps its volume within the millionth the
+/// stations are chosen for, measured against the section's net area: the bore takes most of the
+/// area and none of the boundary the skin could stray from, so the stations are counted for the
+/// net, not for the section with the bore left out.
+#[test]
+fn a_twisted_sweep_of_a_thin_bored_section_keeps_its_volume() {
+    let n = 16;
+    let corners: Vec<Vec2> = (0..n)
+        .map(|i| {
+            let a = TAU * f64::from(i) / f64::from(n);
+            Vec2::new(5.0 * a.det_cos(), 5.0 * a.det_sin())
+        })
+        .collect();
+    let r = Region2 { outer: Loop2::polygon(&corners), holes: vec![Loop2::circle(Vec2::ZERO, 4.88)] };
+    let up = [crate::PathSeg::Line { a: Vec3::ZERO, b: Vec3::new(0.0, 0.0, 40.0) }];
+    let ctl = crate::SweepOptions { twist: 4.0 * PI, ..Default::default() };
+    let b = smlib_sweeps::sweep_controlled(&Plane::XY, &numbered(&r), &up, &ctl).unwrap();
+    let area = 0.5 * f64::from(n) * 25.0 * (TAU / f64::from(n)).det_sin() - PI * 4.88 * 4.88;
+    close(volume(&b), area * 40.0, 1e-6, "twisted bored 16-gon, two turns");
+}
+
 /// A twisted sweep goes through as many stations as its skin needs to stay within a millionth
 /// of its volume, not one per degree: a square twisted two turns over 40 is 720 stations at a
 /// degree each, and a skin through a fraction of them is as near (the volume is A L whatever
@@ -225,7 +246,7 @@ fn a_twisted_sweep_makes_the_stations_its_fit_needs() {
     let up = [crate::PathSeg::Line { a: Vec3::ZERO, b: Vec3::new(0.0, 0.0, 40.0) }];
     let ctl = crate::SweepOptions { twist: 4.0 * PI, ..Default::default() };
     let b = smlib_sweeps::sweep_controlled(&Plane::XY, &numbered(&square), &up, &ctl).unwrap();
-    close(volume(&b), 4000.0, 1e-3, "twisted square, two turns");
+    close(volume(&b), 4000.0, 1e-6, "twisted square, two turns");
     let stations = widest_net(&b);
     assert!(
         stations > 0 && stations <= 240,

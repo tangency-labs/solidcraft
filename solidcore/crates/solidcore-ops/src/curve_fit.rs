@@ -16,7 +16,7 @@ use solidcore::kernel::Kernel;
 use solidcore::nurbs::crv_deviation::{certified_distance, interpolation_bound};
 use solidcore::nurbs::crv_fit::end_directions::{interp_end_directions, square_to_plane};
 use solidcore::nurbs::crv_fit::p1::{approx_knots, param_values, DerivEnd, ParamMethod};
-use solidcore::nurbs::crv_fit::p2::interp;
+use solidcore::nurbs::crv_fit::p2::{interp, interp_at};
 use solidcore::nurbs::crv_fit::within::refit_within;
 use solidcore::nurbs::geom::Interval;
 use solidcore::nurbs::knots::{clamped_uniform, periodic_uniform, KnotVector, Side, MAX_DEGREE};
@@ -82,10 +82,10 @@ pub fn ep_curve(points: &[[f64; 3]], degree: usize) -> Result<(Curve, f64)> {
 /// `coarse[i][c]` is column `c` (a control point of the section) at coarse station `i`.
 /// `samples` holds `(span, share, points)`: a station between coarse stations `span` and
 /// `span + 1`, `share` of the way along that span (in `[0, 1]`), `points[c]` its column
-/// points. The sample is read against the interpolant ([`ep_curve`]'s: chord-length
-/// parameters, averaged knots) at the column's own chord-length parameter for that place, so
-/// the miss is the same-parameter distance, which is at least the distance from the skin's
-/// surface.
+/// points. Each column is fitted as the skin fits it: at the parameters all the columns share
+/// (the average of their normalised chord lengths) with the knots they average. The sample is
+/// read against that interpolant at the same share of the span, so the miss is the
+/// same-parameter distance, which is at least the distance from the skin's surface.
 ///
 /// A skin is a combination of its columns with non-negative weights adding to one (a partition
 /// of unity), so a point of it is no farther from the exact surface than the column that misses
@@ -113,7 +113,10 @@ pub fn skin_column_miss(
         return Err(Error::Argument);
     }
     for (span, share, points) in samples {
-        if *span + 2 > coarse.len() || !(0.0..=1.0).contains(share) || points.len() != columns {
+        if span.checked_add(2).is_none_or(|end| end > coarse.len())
+            || !(0.0..=1.0).contains(share)
+            || points.len() != columns
+        {
             return Err(Error::Argument);
         }
         if !points.iter().all(|p| coord_ok(p)) {
@@ -121,8 +124,8 @@ pub fn skin_column_miss(
         }
     }
     let degree = (coarse.len() - 1).min(3);
-    // The farthest column at each sample.
-    let mut worst = vec![0.0_f64; samples.len()];
+    // The sections' control points, one column each.
+    let mut data: Vec<Vec<Vec3>> = Vec::with_capacity(columns);
     for c in 0..columns {
         let column: Vec<[f64; 3]> = coarse
             .iter()
@@ -131,11 +134,52 @@ pub fn skin_column_miss(
         if column.len() != coarse.len() || !column.iter().all(|p| coord_ok(p)) {
             return Err(Error::Argument);
         }
-        let data: Vec<Vec3> = column.iter().map(|&[x, y, z]| Vec3::new(x, y, z)).collect();
-        let still = data.windows(2).all(|w| w.first() == w.get(1));
-        if !still && data.windows(2).any(|w| w.first() == w.get(1)) {
+        let points: Vec<Vec3> = column
+            .iter()
+            .map(|&[x, y, z]| Vec3::new(x, y, z))
+            .collect();
+        let still = points.windows(2).all(|w| w.first() == w.get(1));
+        if !still && points.windows(2).any(|w| w.first() == w.get(1)) {
             return Err(Error::Argument);
         }
+        data.push(points);
+    }
+    // The skin gives every column the same parameters at its sections: the average over the
+    // columns that move of each one's normalised chord lengths (a column of next to no length
+    // is left out), as the surface fit does.
+    #[allow(
+        clippy::float_arithmetic,
+        reason = "the mean of chord-length parameters over the columns that move"
+    )]
+    let shared = {
+        let mut sum = vec![0.0_f64; coarse.len()];
+        let mut moving = 0_u32;
+        for points in &data {
+            let length: f64 = points.windows(2).map(|w| match w {
+                [a, b] => (*b - *a).len(),
+                _ => 0.0,
+            }).sum();
+            if length > 1e-7 {
+                let u = run("curve_fit::skin_column_miss", |_| {
+                    param_values(points, ParamMethod::ChordLength)
+                })?;
+                for (s, u) in sum.iter_mut().zip(u) {
+                    *s += u;
+                }
+                moving += 1;
+            }
+        }
+        if moving > 0 {
+            for s in &mut sum {
+                *s /= f64::from(moving);
+            }
+        }
+        sum
+    };
+    // The farthest column at each sample.
+    let mut worst = vec![0.0_f64; samples.len()];
+    for (c, data) in data.iter().enumerate() {
+        let still = data.windows(2).all(|w| w.first() == w.get(1));
         let misses = run("curve_fit::skin_column_miss", |_| {
             let mut out = vec![f64::INFINITY; samples.len()];
             let exact = |(x, y, z): (f64, f64, f64)| Vec3::new(x, y, z);
@@ -151,11 +195,10 @@ pub fn skin_column_miss(
                 }
                 return Ok(out);
             }
-            let params = param_values(&data, ParamMethod::ChordLength)?;
-            let fit = interp(&data, degree, ParamMethod::ChordLength)?;
+            let fit = interp_at(data, degree, &shared)?;
             for (o, (span, share, points)) in out.iter_mut().zip(samples) {
                 let (Some(&a), Some(&b), Some(&[x, y, z])) =
-                    (params.get(*span), params.get(span + 1), points.get(c))
+                    (shared.get(*span), shared.get(span + 1), points.get(c))
                 else {
                     continue;
                 };
