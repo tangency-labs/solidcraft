@@ -3614,7 +3614,10 @@ fn blend_impl_in(
             if (refused.is_generic_kernel_failure()
                 || matches!(
                     refused,
-                    Error::NoRoom | Error::TooLarge { .. } | Error::BlendFailed { .. }
+                    Error::NoRoom
+                        | Error::TooLarge { .. }
+                        | Error::BlendFailed { .. }
+                        | Error::NotSolidBecause(_)
                 ))
                 && matches!(kind, Blend::Chamfer | Blend::Round)
                 && setbacks.is_empty() =>
@@ -6864,32 +6867,57 @@ fn blend_running_out(
                 _ => return Ok(Ok(None)),
             }
         }
-        let planned = if narrow_only {
+        let straight = if narrow_only {
             plan_past_narrow_ends(k, b, &picked, kind, each)?
         } else {
             plan(k, b, &picked, kind, each)?
         };
-        let Some(plans) = planned else {
-            return Ok(Ok(None));
-        };
-        let expect = blend_expect(k, b, contract)?.judged_by(judge);
-        Ok(Ok::<_, Error>(Some((plans, expect))))
+        if let Some(plans) = straight {
+            let expect = blend_expect(k, b, contract)?.judged_by(judge);
+            return Ok(Ok::<_, Error>(Some((RunOutPlans::Straight(plans), expect))));
+        }
+        if !narrow_only {
+            if let Some(plans) =
+                solidcore::blend::run_out::plan_revolved(k, b, &picked, kind, each)?
+            {
+                let expect = blend_expect(k, b, contract)?.judged_by(judge);
+                return Ok(Ok::<_, Error>(Some((RunOutPlans::Revolved(plans), expect))));
+            }
+        }
+        Ok(Ok(None))
     })??;
     let Some((plans, expect)) = planned else {
         return Ok(None);
     };
     let mut out = snapshot;
-    for p in &plans {
-        let prism = Prism::of(p);
-        let blended = if p.concave {
-            fill_running_out(&out, &prism, p)?
-        } else {
-            cut_running_out(&out, &prism, p)?
-        };
-        let Some(blended) = blended else {
-            return Ok(None);
-        };
-        out = blended;
+    let mut face_checks: Vec<(solidcore::Point3, f64)> = Vec::new();
+    match &plans {
+        RunOutPlans::Straight(plans) => {
+            for p in plans {
+                let prism = Prism::of(p);
+                let blended = if p.concave {
+                    fill_running_out(&out, &prism, p)?
+                } else {
+                    cut_running_out(&out, &prism, p)?
+                };
+                let Some(blended) = blended else {
+                    return Ok(None);
+                };
+                out = blended;
+                face_checks.push((p.face_point, p.tolerance));
+            }
+        }
+        RunOutPlans::Revolved(plans) => {
+            for p in plans {
+                let Some(blended) = cut_revolved_running_out(&out, p)? else {
+                    return Ok(None);
+                };
+                out = blended;
+                for &fp in &p.face_points {
+                    face_checks.push((fp, p.tolerance));
+                }
+            }
+        }
     }
     // the faces holding the middle of each blend's face, the contract on them and on the
     // result, then the faces' indices in the result as it is finished
@@ -6898,15 +6926,9 @@ fn blend_running_out(
             |k: &mut Kernel, b: &mut Brep| -> solidcore::Result<Vec<(usize, FaceId)>> {
                 let mut made = Vec::new();
                 for (i, &f) in b.face_list().to_vec().iter().enumerate() {
-                    for p in &plans {
-                        if solidcore::query::face::p1::point_on_face(
-                            k,
-                            b,
-                            f,
-                            p.face_point,
-                            p.tolerance,
-                        )?
-                        .is_some()
+                    for &(face_point, tol) in &face_checks {
+                        if solidcore::query::face::p1::point_on_face(k, b, f, face_point, tol)?
+                            .is_some()
                         {
                             made.push((i, f));
                             break;
@@ -6934,6 +6956,104 @@ fn blend_running_out(
         return Err(Error::ChangedMeanwhile);
     }
     Ok(Some(made))
+}
+
+/// Straight or revolved run-out plans for [`blend_running_out`].
+enum RunOutPlans {
+    Straight(Vec<solidcore::blend::run_out::RunOut>),
+    Revolved(Vec<solidcore::blend::run_out::RevolvedRunOut>),
+}
+
+/// Builds the 360-degree revolved cutter body for `p` and subtracts the connected material
+/// piece(s) of `out ∩ cutter` holding `p.insides`.
+fn cut_revolved_running_out(
+    out: &Body,
+    p: &solidcore::blend::run_out::RevolvedRunOut,
+) -> Result<Option<Body>> {
+    use crate::sweep::Curve;
+    use solidcore::blend::run_out::RevolvedRunOutSection;
+    use std::f64::consts::{FRAC_PI_2, TAU};
+
+    let pt = |rho: f64, t: f64| -> [f64; 3] {
+        let q = p.centre + p.radial * rho + p.axis * t;
+        [q.x, q.y, q.z]
+    };
+    let profile: Vec<Curve> = match p.section {
+        RevolvedRunOutSection::Triangle([a, b, c]) => {
+            let (pa, pb, pc) = (pt(a[0], a[1]), pt(b[0], b[1]), pt(c[0], c[1]));
+            vec![
+                Curve::Line { start: pa, end: pb },
+                Curve::Line { start: pb, end: pc },
+                Curve::Line { start: pc, end: pa },
+            ]
+        }
+        RevolvedRunOutSection::Round {
+            centre,
+            radius,
+            a,
+            c,
+            collar: [c0, c1, c2],
+        } => {
+            let plane_n = p.plane_normal;
+            let pa = pt(a[0], a[1]);
+            let pc = pt(c[0], c[1]);
+            let p0 = pt(c0[0], c0[1]);
+            let p1 = pt(c1[0], c1[1]);
+            let p2 = pt(c2[0], c2[1]);
+            vec![
+                Curve::Arc {
+                    center: pt(centre[0], centre[1]),
+                    axis: [plane_n.x, plane_n.y, plane_n.z],
+                    reference: [p.radial.x, p.radial.y, p.radial.z],
+                    radius,
+                    start: 0.0,
+                    end: FRAC_PI_2,
+                },
+                Curve::Line { start: pc, end: p0 },
+                Curve::Line { start: p0, end: p1 },
+                Curve::Line { start: p1, end: p2 },
+                Curve::Line { start: p2, end: pa },
+            ]
+        }
+    };
+    let cutter = crate::sweep::revolve(
+        &profile,
+        [p.centre.x, p.centre.y, p.centre.z],
+        [p.axis.x, p.axis.y, p.axis.z],
+        TAU,
+        true,
+    )?;
+    let Some(within) = crate::boolean::boolean(out.copy()?, cutter, crate::BooleanOp::Intersect)?
+    else {
+        return Ok(None);
+    };
+    let (record, _) = within.to_record()?;
+    let mut pieces = Vec::new();
+    for region in record.material_regions() {
+        let part = record.part(&[region]).map_err(|_| Error::Exception)?;
+        let (piece, _) = Body::from_record(&part.brep, true)?;
+        let mut holds = false;
+        for &inside in &p.insides {
+            if piece.classify_point([inside.x, inside.y, inside.z])? == crate::PointClass::Inside {
+                holds = true;
+                break;
+            }
+        }
+        if holds {
+            pieces.push(piece);
+        }
+    }
+    if pieces.is_empty() {
+        return Ok(None);
+    }
+    let mut result = out.copy()?;
+    for piece in pieces {
+        let Some(cut) = crate::boolean::boolean(result, piece, crate::BooleanOp::Subtract)? else {
+            return Ok(None);
+        };
+        result = cut;
+    }
+    Ok(Some(result))
 }
 
 /// A run-out's section carried along its edge's line, as the record's planar region.

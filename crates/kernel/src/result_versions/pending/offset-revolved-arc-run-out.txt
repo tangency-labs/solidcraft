@@ -1,0 +1,1 @@
+offset: carry convex circular cylinder-plane end-arc chamfers and rounds past a flat (#34350)
