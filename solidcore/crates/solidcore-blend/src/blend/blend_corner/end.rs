@@ -5362,6 +5362,9 @@ fn ball_side_quadric_and_offset(
 /// closes cleanly (either joining another picked circular round of radius `r` or capping smoothly
 /// at `w`).
 ///
+/// Returns `(e_arc, r, source_index)` for each continuing equal-radius end arc, where
+/// `source_index` is the index in `edges` of the picked edge that triggered it.
+///
 /// # Errors
 /// Topology and geometry query errors from `target`.
 #[allow(clippy::too_many_lines)]
@@ -5371,9 +5374,9 @@ pub(crate) fn equal_radius_round_ends(
     edges: &[EdgeId],
     radii: &[f64],
     xsect_types: &[crate::blend::fillet_solver::p1::FilletSurfaceGeneratorType],
-    tan_tol_deg: f64,
+    tan_tol_degs: &[f64],
     earlier_pass_faces: &[FaceId],
-) -> Result<Vec<(EdgeId, f64)>> {
+) -> Result<Vec<(EdgeId, f64, usize)>> {
     use crate::blend::fillet_exact::{fixed_centre, touches_at_one_point, QuadricKind};
     use crate::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
     use crate::geom::tol::approx_tol3d;
@@ -5384,6 +5387,7 @@ pub(crate) fn equal_radius_round_ends(
     if n == 0
         || (radii.len() != 1 && radii.len() != n)
         || (xsect_types.len() != 1 && xsect_types.len() != n)
+        || (tan_tol_degs.len() != 1 && tan_tol_degs.len() != n)
     {
         return Ok(Vec::new());
     }
@@ -5401,6 +5405,13 @@ pub(crate) fn equal_radius_round_ends(
             xsect_types.get(i).copied()
         }
     };
+    let tan_tol_of = |i: usize| -> Option<f64> {
+        if tan_tol_degs.len() == 1 {
+            tan_tol_degs.first().copied()
+        } else {
+            tan_tol_degs.get(i).copied()
+        }
+    };
 
     let mut picked_at_vertex: BTreeMap<VertexId, Vec<usize>> = BTreeMap::new();
     for (i, &e) in edges.iter().enumerate() {
@@ -5416,10 +5427,10 @@ pub(crate) fn equal_radius_round_ends(
     let tol = target.tolerance();
     let approx_tol = approx_tol3d(k, 0.5 * tol).max(tol);
     let mut taken: BTreeSet<EdgeId> = edges.iter().copied().collect();
-    let mut added: Vec<(EdgeId, f64)> = Vec::new();
+    let mut added: Vec<(EdgeId, f64, usize)> = Vec::new();
 
     for (i, &e) in edges.iter().enumerate() {
-        let Some(r) = radius_of(i) else {
+        let (Some(r), Some(tan_tol_deg)) = (radius_of(i), tan_tol_of(i)) else {
             continue;
         };
         if xsect_of(i) != Some(FilletSurfaceGeneratorType::Circular)
@@ -5663,7 +5674,7 @@ pub(crate) fn equal_radius_round_ends(
             }
 
             taken.insert(e_arc);
-            added.push((e_arc, r));
+            added.push((e_arc, r, i));
         }
     }
 
@@ -6049,12 +6060,13 @@ mod tests {
             &[upright],
             &[2.0],
             &[FilletSurfaceGeneratorType::Circular],
-            10.0,
+            &[10.0],
             &[],
         )
         .unwrap();
         assert_eq!(got.len(), 1);
         assert!((got[0].1 - 2.0).abs() <= 1e-12);
+        assert_eq!(got[0].2, 0);
 
         // Unequal radii (smaller or larger) do not expand.
         for r in [1.5, 3.0] {
@@ -6064,7 +6076,7 @@ mod tests {
                 &[upright],
                 &[r],
                 &[FilletSurfaceGeneratorType::Circular],
-                10.0,
+                &[10.0],
                 &[],
             )
             .unwrap();
@@ -6078,7 +6090,7 @@ mod tests {
             &[upright],
             &[2.0],
             &[FilletSurfaceGeneratorType::Linear],
-            10.0,
+            &[10.0],
             &[],
         )
         .unwrap();
@@ -6091,7 +6103,7 @@ mod tests {
             &[upright],
             &[2.0],
             &[FilletSurfaceGeneratorType::Circular],
-            10.0,
+            &[10.0],
             &round_faces,
         )
         .unwrap();

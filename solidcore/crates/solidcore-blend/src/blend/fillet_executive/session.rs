@@ -2768,10 +2768,10 @@ impl<'target> FilletSession<'target> {
         let mut edges = Vec::new();
         let mut radii = Vec::new();
         let mut xsect_types = Vec::new();
+        let mut tan_tol_degs = Vec::new();
+        let mut solver_settings = Vec::new();
         let mut has_circular = false;
-        let mut ang_tol_rad = 20.0_f64.to_radians();
-        let mut tan_tol_rad = 10.0_f64.to_radians();
-        let mut circular_fsg = FilletSurfaceGenerator::circular(false, 0.05, false, false);
+        let default_fsg = FilletSurfaceGenerator::circular(false, 0.05, false, false);
 
         for &obj in &self.executive.solvers {
             let FilletObject::Solver(id) = obj else {
@@ -2791,22 +2791,27 @@ impl<'target> FilletSession<'target> {
                     if (cr.fillet_radii[0] - cr.fillet_radii[1]).abs() <= crate::math::EFF_ZERO
                         && matches!(cr.solver.fsg, Some(FilletSurfaceGenerator::Circular(_))) =>
                 {
-                    if !has_circular {
-                        has_circular = true;
-                        ang_tol_rad = cr.solver.ang_tol_rad;
-                        tan_tol_rad = cr.solver.tangency_tolerance;
-                        if let Some(fsg) = cr.solver.fsg {
-                            circular_fsg = fsg;
-                        }
-                    }
+                    has_circular = true;
+                    let ang_tol_rad = cr.solver.ang_tol_rad;
+                    let tan_tol_rad = cr.solver.tangency_tolerance;
+                    let fsg = cr.solver.fsg.unwrap_or(default_fsg);
                     edges.push(edge);
                     radii.push(cr.fillet_radii[0]);
                     xsect_types.push(FilletSurfaceGeneratorType::Circular);
+                    tan_tol_degs.push(crate::math::rad_to_deg(tan_tol_rad));
+                    solver_settings.push((ang_tol_rad, tan_tol_rad, fsg));
                 }
                 _ => {
+                    let base = solver.base();
                     edges.push(edge);
                     radii.push(0.0);
                     xsect_types.push(FilletSurfaceGeneratorType::Unknown);
+                    tan_tol_degs.push(crate::math::rad_to_deg(base.tangency_tolerance));
+                    solver_settings.push((
+                        base.ang_tol_rad,
+                        base.tangency_tolerance,
+                        base.fsg.unwrap_or(default_fsg),
+                    ));
                 }
             }
         }
@@ -2823,14 +2828,13 @@ impl<'target> FilletSession<'target> {
                 _ => None,
             })
             .collect();
-        let tan_tol_deg = crate::math::rad_to_deg(tan_tol_rad);
         let extra = crate::blend::blend_corner::end::equal_radius_round_ends(
             k,
             self.objects.target,
             &edges,
             &radii,
             &xsect_types,
-            tan_tol_deg,
+            &tan_tol_degs,
             &earlier_pass_faces,
         )?;
         if extra.is_empty() {
@@ -2839,7 +2843,7 @@ impl<'target> FilletSession<'target> {
 
         let extra_objs: Vec<FilletObject> = extra
             .iter()
-            .map(|&(e, _)| FilletObject::Topology(FilletBody::Target, EntityRef::Edge(e)))
+            .map(|&(e, _, _)| FilletObject::Topology(FilletBody::Target, EntityRef::Edge(e)))
             .collect();
         let split_points = self.objects.parameters_split_blended_vertex_fans(
             k,
@@ -2848,11 +2852,14 @@ impl<'target> FilletSession<'target> {
         )?;
         self.executive.fan_split_points.extend(split_points);
 
-        let fsg = self.objects.allocate_generator(circular_fsg)?;
-        self.executive.add_fillet_surface_generator(fsg);
+        let mut allocated_fsgs: Vec<(FilletSurfaceGenerator, FilletObject)> = Vec::new();
         let brep_tol = self.objects.target.tolerance();
 
-        for (e_arc, radius) in extra {
+        for (e_arc, radius, source_idx) in extra {
+            let Some(&(ang_tol_rad, tan_tol_rad, source_fsg)) = solver_settings.get(source_idx)
+            else {
+                continue;
+            };
             let Some(eu) = crate::topology::edge::blend_edgeuse(k, self.objects.target, e_arc)?
             else {
                 continue;
@@ -2871,6 +2878,16 @@ impl<'target> FilletSession<'target> {
                     .min(stored)
             };
             let approx_tol = 4.0 * accuracy;
+            let fsg = if let Some(&(_, handle)) =
+                allocated_fsgs.iter().find(|&&(g, _)| g == source_fsg)
+            {
+                handle
+            } else {
+                let handle = self.objects.allocate_generator(source_fsg)?;
+                self.executive.add_fillet_surface_generator(handle);
+                allocated_fsgs.push((source_fsg, handle));
+                handle
+            };
             let id = self.objects.allocate_constant_radius_solver(
                 k,
                 eu,
