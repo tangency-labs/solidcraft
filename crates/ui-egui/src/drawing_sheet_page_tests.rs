@@ -3579,6 +3579,51 @@ fn a_drag_of_a_view_and_a_note_moves_the_views_lined_up_as_the_move_does() {
     }
 }
 
+/// A view dragged as the pointer goes marks again only what the move changes (#30731): the moved view
+/// and what moves with it. The sheet's borders, its title block and a note away from the view keep
+/// the marks they had on every frame of the drag. Work counted, not timed.
+#[test]
+fn a_live_view_drag_marks_again_only_what_the_move_changes() {
+    use solidcraft_engine::Sel;
+    let (mut h, front) = plate_sheet();
+    let front = solidcraft_engine::doc::ids::decode(&front).unwrap();
+    h.app.run("drawing.note.add", json!({"anchor": {"sheet": "Sheet 1"}, "at": [300, 230], "content": "DEBURR"})).unwrap();
+    settle(&mut h);
+    // The marks of each group the move leaves alone, by where they are held: a group marked again
+    // holds new marks.
+    let still = |h: &Harness| -> Vec<(ObjectKind, usize)> {
+        let marks = h.app.drawing_workspace.page.marks.as_ref().unwrap();
+        let stays =
+            |kind: ObjectKind| matches!(kind, ObjectKind::SheetBorder | ObjectKind::DrawingBorder | ObjectKind::TitleBlock | ObjectKind::Note);
+        marks
+            .groups
+            .iter()
+            .filter(|group| stays(group.kind) && !group.marks.is_empty())
+            .map(|group| (group.kind, group.marks.as_ptr() as usize))
+            .collect()
+    };
+    let generation = |h: &Harness| h.app.drawing_workspace.page.marks.as_ref().unwrap().generation;
+    let centre = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().view_centre(front).unwrap();
+    let before = still(&h);
+    assert!(before.iter().any(|(kind, _)| *kind == ObjectKind::Note), "the note is marked: {before:?}");
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap().id;
+    h.app.session.selection = vec![Sel::Drawing { drawing, object: front }];
+    let (from, by, was) = (screen_of(&mut h, front), egui::vec2(60.0, -40.0), centre(&h));
+    let press = egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE };
+    h.frame_with(vec![egui::Event::PointerMoved(from), press]);
+    let (mut last, mut marked) = (generation(&h), 0);
+    for k in 1..=30 {
+        h.frame_with(vec![egui::Event::PointerMoved(from + by * (k as f32 / 30.0))]);
+        assert_eq!(still(&h), before, "frame {k}: the borders, title block and note keep their marks");
+        let now = generation(&h);
+        marked += usize::from(now != last);
+        last = now;
+    }
+    assert!(marked > 0 && centre(&h) != was, "the view moved during the drag");
+    release(&mut h, from + by);
+    assert_eq!(still(&h), before, "and after the release");
+}
+
 /// Which meshes a sheet drag shows, by the address of its first: the same address frame after frame
 /// is the same meshes, made once and moved.
 fn dragged_mesh(h: &Harness) -> Option<usize> {
