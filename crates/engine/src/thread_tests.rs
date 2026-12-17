@@ -5076,6 +5076,7 @@ fn a_modelled_threads_groove_turns_with_the_part() {
 /// then moves its first flank exactly, as a sweep, with no approximate-flank warning (#14683). The
 /// extruded circle's thread turns with it too: threaded and then turned 90° about Z, it is the rod
 /// turned and then threaded. An imported rod's thread starts on the world axes, as an older one.
+#[cfg(feature = "solidcore")]
 #[test]
 fn a_thread_on_an_extruded_circle_or_an_imported_rod_starts_where_it_did_and_offsets_exactly() {
     const NOTE: &str = "such as a thread's flank, was moved approximately";
@@ -7104,6 +7105,7 @@ fn a_tapped_hole_wider_than_the_part_is_refused_for_leaving_no_wall() {
 /// turned, has its flank moved as a spline fitted to the offset, with a warning saying so. It takes
 /// the exact offset's volume within 1e-4 of it. Unturned, or turned and threaded with the older
 /// start (`start_on_face: false`), the flank stays exact and nothing is said.
+#[cfg(feature = "solidcore")]
 #[test]
 fn offset_face_warns_when_it_moves_a_thread_flank_approximately() {
     use solidcraft_kernel::api::record::brep::Surface;
@@ -7169,6 +7171,7 @@ fn offset_face_warns_when_it_moves_a_thread_flank_approximately() {
 /// 30° about an axis beside the rod, the copy's groove starts off the world planes, its flank is
 /// moved as a spline, and the second pattern warns. Whatever the copy, the second pattern warns
 /// exactly when the copy's flank lost its sweep, and takes the copy the volume the first took.
+#[cfg(feature = "solidcore")]
 #[test]
 fn a_pattern_of_an_offset_face_warns_when_it_moves_a_copied_flank_approximately() {
     use solidcraft_kernel::api::record::brep::Surface;
