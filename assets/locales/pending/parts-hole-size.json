@@ -1,0 +1,26 @@
+{
+  "ar": {
+    "cmd.parts_hole_size": "المقاس المناسب للثقب"
+  },
+  "de": {
+    "cmd.parts_hole_size": "Größe für ein Loch"
+  },
+  "en": {
+    "cmd.parts_hole_size": "Size for a Hole"
+  },
+  "he": {
+    "cmd.parts_hole_size": "מידה מתאימה לחור"
+  },
+  "ja": {
+    "cmd.parts_hole_size": "穴に合うサイズ"
+  },
+  "ko": {
+    "cmd.parts_hole_size": "구멍에 맞는 규격"
+  },
+  "vi": {
+    "cmd.parts_hole_size": "Cỡ phù hợp với lỗ"
+  },
+  "zh": {
+    "cmd.parts_hole_size": "适合孔的规格"
+  }
+}
