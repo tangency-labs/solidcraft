@@ -2737,6 +2737,61 @@ mod tests {
         assert!(!help.contains("fitted face may stray") && !help.contains("other faces are fitted"), "{help}");
     }
 
+    /// #32859: far from the origin, at (100000, -200000, 50000), the skin of a half ball offset
+    /// builds and passes the check, as it does at the origin. The issue's script: a half ball of
+    /// radius 0.2 offset by 0.03 and stitched with the flat ring between the two is one closed
+    /// body, of volume 2/3 π (0.23³ - 0.2³) = 1389/500000 π. Each pair of radius and distance in
+    /// the issue's table at that place builds its offset too, of area 2π (r + d)²: the half ball
+    /// of radius r + d.
+    #[test]
+    fn a_half_ball_offset_far_from_the_origin_builds_and_closes_with_its_ring() {
+        use std::f64::consts::PI;
+        let at = [100000.0, -200000.0, 50000.0];
+        let plane = json!({"origin": at, "x_dir": [1.0, 0.0, 0.0], "y_dir": [-0.0, 0.0, 1.0]});
+        let axis = json!({"origin": at, "dir": [0.0, 0.0, 1.0]});
+        // A point on the half ball of radius `r`: (0.48, 0.64, 0.6) r from its centre.
+        let on = |r: f64| [at[0] + 0.48 * r, at[1] + 0.64 * r, at[2] + 0.6 * r];
+        let half_ball = |s: &mut Session, r: f64, name: &str| {
+            run(s, "sketch.create", json!({"plane": plane, "name": format!("{name}_sk")}));
+            run(s, "sketch.arc.center_point", json!({"center": [0.0, 0.0], "start": [r, 0.0], "end": [0.0, r], "clockwise": false, "id": "c0_0"}));
+            run(s, "sketch.finish", json!({}));
+            run(
+                s,
+                "surface.revolve",
+                json!({"sketch": format!("{name}_sk"), "axis": axis, "angle": "360 deg", "curves": ["c0_0"], "name": name, "body_name": name}),
+            );
+        };
+
+        let mut s = Session::default();
+        half_ball(&mut s, 0.2, "S");
+        run(&mut s, "surface.offset", json!({"faces": [on(0.2)], "body": "S", "distance": 0.03, "name": "O", "body_name": "O"}));
+        run(&mut s, "sketch.create", json!({"plane": plane, "name": "sk2"}));
+        run(&mut s, "sketch.line", json!({"points": [[0.2, 0.0], [0.23, 0.0]], "ids": ["c2_0"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "surface.revolve",
+            json!({"sketch": "sk2", "axis": axis, "angle": "360 deg", "curves": ["c2_0"], "name": "R0", "body_name": "R0"}),
+        );
+        run(&mut s, "surface.stitch", json!({"bodies": ["S", "O", "R0"], "tolerance": 1e-05, "name": "A", "body_name": "A"}));
+        let st = s.world_state().unwrap();
+        let bodies = &st.bodies;
+        assert_eq!(bodies.len(), 1, "one body: {:?}", bodies.iter().map(|b| &b.name).collect::<Vec<_>>());
+        let a = &st.body("A").unwrap().body;
+        assert!(!a.is_surface() && a.shell_count() == 1, "one closed body");
+        assert_eq!(a.validity(), Vec::<String>::new());
+        let want = 1389.0 / 500000.0 * PI;
+        assert!((volume(&s, "A") - want).abs() <= 1e-9 * want, "{} against {want}", volume(&s, "A"));
+
+        for (r, d) in [(0.2, 0.03), (0.2, -0.03), (2.0, 0.3), (20.0, 3.0), (0.2, 0.001), (0.2, 0.3)] {
+            let mut s = Session::default();
+            half_ball(&mut s, r, "S");
+            run(&mut s, "surface.offset", json!({"faces": [on(r)], "body": "S", "distance": d, "name": "O", "body_name": "O"}));
+            let want = 2.0 * PI * (r + d) * (r + d);
+            assert!((area(&s, "O") - want).abs() <= 1e-9 * want, "r {r}, d {d}: {} against {want}", area(&s, "O"));
+        }
+    }
+
     /// As Surface Extrude's: a feature after a Surface Sweep's joined wall that picked its face (an
     /// offset of it) still finds that face when the spline changes shape. The path runs from the
     /// spline's plane to z = -20 (an XZ sketch's y is world -Z), so the wall holds (10, 5, -10).
@@ -5647,6 +5702,46 @@ mod tests {
     /// is 5 long, whatever its curvature) and the strip is its section swept 20 along z, so each
     /// run-off adds 5 × 20: 10 · π/2 · 20 + 100 = 414.159265, exact to 1e-6. Areas are SMLib's,
     /// integrated on the exact surfaces. Undo, redo and reopening; the default saves nothing new.
+    /// #32920: a sheet lofted through four splines, its last section's edge extended in
+    /// Curvature mode. 10 mm and 22 mm were refused as not exact ("past a pole of its surface")
+    /// where 12 mm to 20 mm built: the kernel's bound on the extension's rounding grew with
+    /// every row of the net, past a millionth of those distances.
+    #[test]
+    fn extend_a_lofted_sheet_s_edge_in_curvature_mode_at_any_distance() {
+        let lofted = || {
+            let mut s = Session::default();
+            let sections = [[0.0, 0.0, 0.0, 0.0], [0.0, 8.0, -4.0, 2.4], [0.0, -6.0, 3.0, -1.8], [0.0, 10.0, -5.0, 3.0]];
+            for (i, z) in sections.iter().enumerate() {
+                let name = format!("S{i}");
+                run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 40 * i, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": name}));
+                run(&mut s, "sketch.spline.fit_point", json!({"sketch": name, "points": [[0, z[0]], [30, z[1]], [60, z[2]], [100, z[3]]]}));
+                run(&mut s, "sketch.finish", json!({}));
+            }
+            let sections: Vec<Value> = (0..4).map(|i| json!({"sketch": format!("S{i}"), "curves": ["s1"]})).collect();
+            run(&mut s, "surface.loft", json!({"sections": sections, "name": "Loft", "body_name": "Sheet"}));
+            s
+        };
+        let mut last = area(&lofted(), "Sheet");
+        for d in [5, 10, 12, 22, 30] {
+            let mut s = lofted();
+            run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[30, 120, 10]], "distance": d, "mode": "curvature"}));
+            let got = area(&s, "Sheet");
+            assert!(got > last + 100.0, "{d} mm: {got} after {last}");
+            last = got;
+        }
+        // 12 mm builds as it did
+        let mut s = lofted();
+        run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[30, 120, 10]], "distance": 12, "mode": "curvature"}));
+        assert!((area(&s, "Sheet") - 14502.493509956439).abs() < 1e-6, "{}", area(&s, "Sheet"));
+        // The issue's other refused rows, by their areas: the side edge x = 100 at 30 mm, and
+        // the last section's edge at 1 mm.
+        for (edge, d, want) in [([100.0, 60.0, 0.5], 30, 17105.511247615), ([30.0, 120.0, 10.0], 1, 12896.927483116)] {
+            let mut s = lofted();
+            run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [edge], "distance": d, "mode": "curvature"}));
+            assert!((area(&s, "Sheet") - want).abs() < 1e-6, "{edge:?} at {d} mm: {}", area(&s, "Sheet"));
+        }
+    }
+
     #[test]
     fn extend_a_cylinder_strip_every_way() {
         let pi = std::f64::consts::PI;
@@ -7195,6 +7290,55 @@ mod tests {
         let lid = &st.body("Lid").unwrap().body;
         assert!(lid.is_surface() && lid.face_count() == 1);
         assert!(st.body("WallA").is_some() && st.body("WallB").is_some());
+    }
+
+    /// A 20000 square patch trimmed by a cylinder that reaches 0.00002 past its sides, the middle
+    /// kept, thickens by 2000 (#32867). The patch carried 10⁻⁶ of its size as its tolerance
+    /// (0.014), which took the 1.26 long straight pieces the circle leaves on the sides for
+    /// nothing, and the thicken's walls did not close. The disc with its four flats is
+    /// 2000 · (π r² − 4 (r² acos(h / r) − h √(r² − h²))), h = 10000 and r = h + 0.00002.
+    #[test]
+    fn a_large_patch_trimmed_just_past_its_sides_thickens() {
+        let mut s = Session::default();
+        let (h, r) = (10_000.0_f64, 10_000.000_02_f64);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [20000, 0], [20000, 20000], [0, 20000]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": "S", "body_name": "Sheet"}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, -20000], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "C"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [h, h], "radius": r}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "C", "distance": 40000, "body_name": "Tool"}));
+        run(&mut s, "surface.trim", json!({"body": "Sheet", "tool": {"body": "Tool", "point": [h + 0.6 * r, h + 0.8 * r, 0]}, "keep": [h, h, 0]}));
+        run(&mut s, "surface.thicken", json!({"bodies": ["Sheet"], "thickness": 2000, "body_name": "Slab"}));
+        let want = 2000.0 * (std::f64::consts::PI * r * r - 4.0 * (r * r * cad_geom::det::DetMath::det_acos(h / r) - h * (r * r - h * h).sqrt()));
+        let v = volume(&s, "Slab");
+        assert!((v - want).abs() < 1e-9 * want, "{v} against {want}");
+    }
+
+    /// `large-patch-trimmed-0.64.0.sc` was saved by the SolidCraft 0.64.0 release CLI: the patch
+    /// and the trim of the test above (#32867), the sheet's tolerance 0.014 then, where 0.64.0
+    /// refused the thicken ("not a closed solid"). Opened now, the patch is made again with its
+    /// working tolerance (the Make family's pending change): the rebuild says the sheet came out
+    /// differently and keeps it as saved, and Undo shows the rebuilt sheet, which thickens.
+    #[test]
+    fn a_large_patch_saved_by_0_64_0_is_made_again_and_thickens() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/large-patch-trimmed-0.64.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        let said = s.settle_recheck(true).join(" ");
+        // 0.64.0's trim kept 9 edges of the sheet, the rebuilt one 8: kept as saved until Undo.
+        assert!(said.contains("A~sheet came out differently"), "{said}");
+        assert!(
+            s.execute("surface.thicken", &json!({"bodies": ["A~sheet"], "thickness": 2000, "body_name": "Slab"})).is_err(),
+            "as saved it still does not thicken"
+        );
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "surface.thicken", json!({"bodies": ["A~sheet"], "thickness": 2000, "body_name": "Slab"}));
+        let (h, r) = (10_000.0_f64, 10_000.000_02_f64);
+        let want = 2000.0 * (std::f64::consts::PI * r * r - 4.0 * (r * r * cad_geom::det::DetMath::det_acos(h / r) - h * (r * r - h * h).sqrt()));
+        let v = volume(&s, "Slab");
+        assert!((v - want).abs() < 1e-9 * want, "{v} against {want}, after: {said}");
     }
 
     /// A rectangle patched, trimmed by a plane and thickened; a box's open top patched; a rim

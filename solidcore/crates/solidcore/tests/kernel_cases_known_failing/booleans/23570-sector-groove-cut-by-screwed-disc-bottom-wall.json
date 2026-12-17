@@ -1,5 +1,5 @@
 {
   "issue": "tangency-labs/solidcraft#23885",
-  "reason": "refused by name, a loop left open across the cut: the swept disc's and the groove's walls are nets about 4e-5 off their exact screw surfaces, which touch exactly here, so the contact comes out in pieces; building the cut, V = 479 pi / 24, is the filed follow-up (nets at 2e-6 build it: the -tight-nets case)",
-  "fails": "call 4 (boolean) refused: the intersection loop is left open across the cut: the curves where the two bodies meet do not close within a tolerance the result can carry, so the faces on either side of the gap cannot take one class"
+  "reason": "refused by name: the swept disc's wall (a circle of radius 1 about radius 10, screwed) hugs the groove's cylinders of radius 9 and 11 along its helices past half a turn, which the merge reads as coincident (`screw_edge_run`, ScrewWallEdgeRun); before that rule it was refused as a loop left open across the cut, the nets being about 4e-5 off their exact screw surfaces. Building the cut, V = 479 pi / 24, is the filed follow-up (nets at 2e-6 build it: the -tight-nets case)",
+  "fails": "call 4 (boolean) refused: boolean::screw_edge_run::refuse_coincident_screw_wall: the two bodies meet along an edge of a screw-swept wall that turns more than half a turn about its axis, the wall lying within the tolerance of the other body's face beside it, which the Boolean does not support (lay the sweep's walls out in half turns)"
 }
