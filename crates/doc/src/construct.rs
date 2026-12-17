@@ -700,7 +700,7 @@ fn sketch_curves(st: &ModelState, sketch: u64, curve: &str) -> Result<Vec<(Curve
             return Ok(vec![(c.curve.clone(), c.interval)]);
         }
         if wire.fit.len() >= 3 {
-            let spline = kernel::PathPiece::Spline { fit: wire.fit.clone(), reversed: false };
+            let spline = kernel::PointPiece::Spline { fit: wire.fit.clone(), reversed: false };
             if let Some(spans) = kernel::piece_spans(&spline)? {
                 return Ok(kernel::datum::record_curves(&spans)?);
             }

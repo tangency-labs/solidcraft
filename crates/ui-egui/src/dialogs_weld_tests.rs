@@ -468,3 +468,31 @@ fn a_concave_face_short_of_the_throat_is_worded_for_the_panel() {
     let status = app.status.as_ref().map(|(text, ..)| text.clone()).unwrap_or_default();
     assert!(status.contains("ISO 5817"), "{status}");
 }
+
+#[test]
+fn a_built_weld_s_bead_is_drawn_in_the_viewport_but_is_not_a_body() {
+    // #24180 W77: a weld's bead is display only. The viewport draws it after the bodies, while
+    // the session's bodies (Bodies list, measure, exports) stay the parts; undo and weld.delete
+    // take it out of the picture again
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length":100,"width":100,"height":10,"corner":[0,0,0],"body_name":"Base"})).unwrap();
+    h.app.run("solid.box", json!({"length":100,"width":10,"height":60,"corner":[0,45,10],"operation":"new","body_name":"Stem"})).unwrap();
+    let drawn = |h: &crate::scenario::Harness| crate::viewport::build_scene(&h.app).merged().tris.len();
+    let parts = drawn(&h);
+    assert!(parts > 0);
+    let picks = json!({"line":[{"face":[50,30,10],"body":"Base","index":0},{"face":[50,45,40],"body":"Stem","index":3}]});
+    let id = h.app.run("weld.create", json!({"weld_type":"fillet","size":{"a":"4 mm"},"face":"flat","picks":picks})).unwrap()["id"].as_u64().unwrap();
+    let names = |st: &solidcraft_engine::doc::ModelState| st.bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&crate::open_meshing::session_world(&h.app.session)), ["Base", "Stem"], "the bead is not a body");
+    assert_eq!(names(&crate::open_meshing::drawn_world(&h.app.session)), ["Base", "Stem", "W1 bead"], "the viewport draws the bead");
+    let welded = drawn(&h);
+    assert!(welded > parts, "the bead's triangles are drawn: {welded} vs {parts}");
+    // the same picture state at every frame: the bead is meshed once, not again per frame
+    assert!(std::sync::Arc::ptr_eq(&crate::open_meshing::drawn_world(&h.app.session), &crate::open_meshing::drawn_world(&h.app.session)));
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(drawn(&h), parts, "undo takes the bead out of the picture");
+    h.app.run("edit.redo", json!({})).unwrap();
+    assert_eq!(drawn(&h), welded);
+    h.app.run("weld.delete", json!({"id": id})).unwrap();
+    assert_eq!(drawn(&h), parts, "weld.delete takes it out too");
+}
