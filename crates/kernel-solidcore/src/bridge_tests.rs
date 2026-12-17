@@ -350,7 +350,7 @@ fn a_blend_too_coarse_for_its_rims_is_rebuilt_until_its_boundary_lies_on_them() 
 }
 
 #[test]
-fn stations_spread_evenly_along_chains_that_never_turn_and_bunch_where_they_do() {
+fn stations_spread_evenly_along_chains_that_never_turn_and_bunch_gradually_where_they_do() {
     for count in [2, 5, 41, 641] {
         let flat = station_fractions(&[0.0; TURN_INTERVALS], count);
         assert_eq!(flat.len(), count);
@@ -358,8 +358,8 @@ fn stations_spread_evenly_along_chains_that_never_turn_and_bunch_where_they_do()
             assert!((f - e).abs() < 1e-12, "{count} stations: {f} against {e}");
         }
     }
-    // One sharp turn a twentieth of the way along: the stations crowd round it, and no gap
-    // between them grows past twice the even one.
+    // One sharp turn a twentieth of the way along: the stations crowd round it, no gap between
+    // them grows past twice the even one, and neighbouring gaps differ by at most a quarter.
     let mut turn = vec![0.0; TURN_INTERVALS];
     turn[51] = std::f64::consts::FRAC_PI_2;
     let placed = station_fractions(&turn, 41);
@@ -370,6 +370,10 @@ fn stations_spread_evenly_along_chains_that_never_turn_and_bunch_where_they_do()
     }
     let near = placed.iter().filter(|f| (**f - 0.05).abs() < 0.05).count();
     assert!(near >= 10, "{near} stations within 0.05 of the turn, 4 when even: {placed:?}");
+    let gaps: Vec<f64> = placed.windows(2).map(|w| w[1] - w[0]).collect();
+    for g in gaps.windows(2) {
+        assert!(g[1] <= 1.25 * g[0] && g[0] <= 1.25 * g[1], "neighbouring gaps {g:?} in {placed:?}");
+    }
 }
 
 #[test]
@@ -420,7 +424,8 @@ fn a_cubic_free_to_change_its_bend_at_joints_follows_a_path_through_them() {
 fn a_blend_between_rounded_corners_places_its_stations_at_the_corners() {
     // Two boxes, each with its top end edge rounded (radius 1), facing across a 10 mm gap. Each
     // chain runs 39 mm along the top, a quarter circle 1.6 mm long, then 9 mm down the end. With
-    // a station on each joint the blend fits its chains on 43 control points along.
+    // a station on each joint the blend fits its chains on 75 control points along: the stations
+    // thin out gradually from the corners, one doubling more than packing them there (43).
     let low = crate::fillet(&box_solid(Vec3::ZERO, Vec3::new(40.0, 10.0, 10.0)).unwrap(), &[Vec3::new(40.0, 5.0, 10.0)], 1.0).unwrap();
     let high =
         crate::fillet(&box_solid(Vec3::new(0.0, 20.0, 5.0), Vec3::new(40.0, 30.0, 15.0)).unwrap(), &[Vec3::new(40.0, 25.0, 15.0)], 1.0).unwrap();
@@ -433,7 +438,7 @@ fn a_blend_between_rounded_corners_places_its_stations_at_the_corners() {
     let Some(solidcore_record::brep::Surface::Spline { points, .. }) = r.faces.first().map(|f| &f.surface) else {
         panic!("the blend is no B-spline")
     };
-    assert!(points.len() <= 46, "{} control points along it", points.len());
+    assert!(points.len() <= 78, "{} control points along it", points.len());
 }
 
 #[test]

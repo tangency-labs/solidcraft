@@ -1010,8 +1010,11 @@ const MAX_REFINED_STATIONS: usize = 641;
 /// The equal steps of their pairing two open chains are read in to find where they turn.
 const TURN_INTERVALS: usize = 1024;
 /// The share of a refined blend's stations spread evenly along the chains; the rest follow their
-/// turning, so no gap between stations is more than twice the even one.
+/// turning.
 const EVEN_SHARE: f64 = 0.5;
+/// How fast the spacing of a refined blend's stations may change, per unit of length along the
+/// pairing: neighbouring gaps differ by about this share at most.
+const STATION_GROWTH: f64 = 0.15;
 
 /// `count` fractions evenly from 0 to 1.
 fn even(count: usize) -> Vec<f64> {
@@ -1022,6 +1025,8 @@ fn even(count: usize) -> Vec<f64> {
 /// [`EVEN_SHARE`] of them spread evenly, the rest in proportion to `turn` (how far the chains turn
 /// in each of equal steps of the pairing, smoothed over an even station spacing either side), so
 /// the stations bunch where the chains or their faces turn and stay sparse along straight runs.
+/// The spacing then changes by at most [`STATION_GROWTH`] per unit of length, so the stations thin
+/// out gradually either side of a bend, and no gap is more than twice the even one.
 fn station_fractions(turn: &[f64], count: usize) -> Vec<f64> {
     let m = turn.len();
     let count = count.max(2);
@@ -1036,11 +1041,44 @@ fn station_fractions(turn: &[f64], count: usize) -> Vec<f64> {
     if m == 0 || !(total > 1e-12) {
         return even(count);
     }
+    let (cell, intervals) = (1.0 / m as f64, (count - 1) as f64);
+    // The spacing in each cell (a fraction of the whole) were the stations spread by turning alone.
+    let spacing: Vec<f64> = smoothed.iter().map(|t| 1.0 / ((EVEN_SHARE + (1.0 - EVEN_SHARE) * t * m as f64 / total) * intervals)).collect();
+    let (widest, rise) = (2.0 / intervals, STATION_GROWTH * cell);
+    let graded = |scale: f64| -> Vec<f64> {
+        let mut h: Vec<f64> = spacing.iter().map(|x| (x * scale).min(widest)).collect();
+        let mut prev = f64::INFINITY;
+        for x in h.iter_mut() {
+            *x = x.min(prev + rise);
+            prev = *x;
+        }
+        prev = f64::INFINITY;
+        for x in h.iter_mut().rev() {
+            *x = x.min(prev + rise);
+            prev = *x;
+        }
+        h
+    };
+    let gaps = |h: &[f64]| h.iter().map(|x| cell / x).sum::<f64>();
+    // The scale whose graded spacing holds `count` stations: wider spacing holds fewer.
+    let (mut lo, mut hi) = (1e-6_f64, 1e6_f64);
+    for _ in 0..100 {
+        let mid = (lo * hi).sqrt();
+        if gaps(&graded(mid)) > intervals {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let h = graded(hi);
+    if !h.iter().all(|x| x.is_finite() && *x > 0.0) {
+        return even(count);
+    }
     let mut cumulative = Vec::with_capacity(m + 1);
     let mut sum = 0.0;
     cumulative.push(sum);
-    for t in &smoothed {
-        sum += EVEN_SHARE / m as f64 + (1.0 - EVEN_SHARE) * t / total;
+    for x in &h {
+        sum += cell / x;
         cumulative.push(sum);
     }
     (0..count)
@@ -1048,7 +1086,7 @@ fn station_fractions(turn: &[f64], count: usize) -> Vec<f64> {
             if k + 1 == count {
                 return 1.0;
             }
-            let target = sum * k as f64 / (count - 1) as f64;
+            let target = sum * k as f64 / intervals;
             let j = cumulative.partition_point(|c| *c < target).clamp(1, m) - 1;
             let (Some(c0), Some(c1)) = (cumulative.get(j), cumulative.get(j + 1)) else { return 1.0 };
             ((j as f64 + ((target - c0) / (c1 - c0)).clamp(0.0, 1.0)) / m as f64).clamp(0.0, 1.0)
@@ -1483,8 +1521,8 @@ fn section_leave(n: Vec3, normal: Vec3, tangent: Vec3, other: Vec3) -> Option<Ve
 /// boundaries meet. The reply's `gap`, if any, is the largest sampled distance from the blend
 /// boundaries to the input chains. A blend whose boundary strays more than [`BLEND_FIT`] from its
 /// chains at `samples` even stations is rebuilt on more, up to [`MAX_REFINED_STATIONS`]: between
-/// chains paired square they bunch where the chains or their faces turn (`station_fractions`),
-/// with one on every joint between a chain's edges, where the face may change how it bends
+/// chains paired square they bunch where the chains or their faces turn and thin out gradually
+/// either side (`station_fractions`), with one on every joint between a chain's edges, where the face may change how it bends
 /// (`with_breaks`).
 #[allow(clippy::too_many_arguments)]
 pub fn blend_between(
