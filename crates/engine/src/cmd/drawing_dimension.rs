@@ -1265,9 +1265,19 @@ fn snaps_on_sheet(s: &Session, d: &Drawing, dimension: &Dimension) -> Result<Opt
             continue;
         };
         let (direction, text_height_mm) = (TextDirection::of(d), crate::drawing_dimension_paper::text_height_mm(d, one));
-        let Some(paper) =
-            paper_group(one, r, &on.frame, on.rotation, on.breaks.as_ref(), on.line_group, direction, &fonts, Default::default(), text_height_mm)
-        else {
+        let Some(paper) = paper_group(
+            one,
+            r,
+            &on.frame,
+            on.rotation,
+            on.breaks.as_ref(),
+            on.line_group,
+            d.dimension_ends(one),
+            direction,
+            &fonts,
+            Default::default(),
+            text_height_mm,
+        ) else {
             continue;
         };
         // Its straight lines of `role`, each its two ends, moved to its view's centre on the sheet.
