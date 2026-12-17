@@ -2298,6 +2298,59 @@ fn a_handled_refusal_does_not_hide_a_later_unexpected_refusal() {
     );
 }
 
+/// A hand-written case's volume given as an interval `[lo, hi]` (the corpus README, "Analytic
+/// volume expectations") is graded: inclusive at both ends, never widened by the tolerance, and
+/// anything but two ordered finite bounds is malformed (#33796).
+#[test]
+fn a_volume_interval_is_graded_inclusively_and_unwidened() {
+    session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
+    // the unit ball, 4π/3 = 4.18879 mm³
+    let case = |interval: Value| {
+        serde_json::json!({
+            "bodies": {},
+            "calls": [{"op": "make_sphere", "inputs": [],
+                       "params": {"center": [0, 0, 0], "radius": 1}, "outputs": ["b1"]}],
+            "result": [{"made": "b1"}],
+            "expected": {"body_count": 1, "volume_mm3": interval, "tolerance": {"rel": 0.5}}
+        })
+    };
+    let grade = |interval: Value| run_case(Path::new("unused.json"), &case(interval));
+    let ball = Slot {
+        body: Arc::new(make_sphere([0.0; 3], 1.0).unwrap()),
+        order: None,
+    };
+    let v = measure(&[ball], false, None).unwrap().volume.unwrap();
+    assert!((v - 4.0 * std::f64::consts::PI / 3.0).abs() < 1e-6, "{v}");
+
+    // inside, and at either end
+    for (lo, hi) in [(4.18, 4.2), (v, 4.2), (4.18, v), (v, v)] {
+        assert!(
+            grade(serde_json::json!([lo, hi])).is_ok(),
+            "[{lo}, {hi}] holds {v}"
+        );
+    }
+    // outside on either side, however near, although the relative tolerance 0.5 would take it
+    for (lo, hi) in [(4.0, 4.1), (4.3, 4.4), (v + 1e-9, 4.2), (4.18, v - 1e-9)] {
+        assert!(
+            matches!(grade(serde_json::json!([lo, hi])), Err(Stop::Fail(why)) if why.contains("outside")),
+            "[{lo}, {hi}] must not hold {v}"
+        );
+    }
+    // malformed intervals fail the case rather than skip its volume
+    for bad in [
+        serde_json::json!([]),
+        serde_json::json!([4.18]),
+        serde_json::json!([4.18, 4.19, 4.2]),
+        serde_json::json!([4.2, 4.18]),
+        serde_json::json!([4.18, "4.2"]),
+    ] {
+        assert!(
+            matches!(grade(bad.clone()), Err(Stop::Fail(why)) if why.contains("volume interval")),
+            "{bad}"
+        );
+    }
+}
+
 #[test]
 fn a_handled_refusal_must_actually_refuse() {
     let mut e = handled_refusal_case();
