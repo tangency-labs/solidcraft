@@ -908,10 +908,7 @@ pub fn penetration(k: &mut Kernel, a: &Brep, b: &Brep, tol: f64) -> Result<(f64,
             .map(|x| gamma(32) * x.abs())
             .sum::<f64>();
         if depth.is_finite() && round.is_finite() {
-            return Ok((
-                round_down(depth - round).max(0.0),
-                round_up(depth + round),
-            ));
+            return Ok((round_down(depth - round).max(0.0), round_up(depth + round)));
         }
     }
     let pa = Prepared::for_depth(k, &a, origin)?;
@@ -1111,6 +1108,32 @@ fn slab_point_depth(slabs: &[DepthSlab], point: Point3) -> (f64, f64) {
         upper = upper.min(hi.sub(projection).div(slab.norm).hi);
     }
     (lower, upper)
+}
+
+/// Distance between the rounded plane sample and its exact affine evaluation.
+fn plane_sample_error(plane: &Plane, uv: Point2, point: Point3) -> f64 {
+    let uv = plane
+        .evaluation_domain()
+        .map_or(uv, |domain| domain.clamp_point(uv));
+    let scale = plane.uv_scale();
+    let u = Interval::point(uv.x).scale(scale.x);
+    let v = Interval::point(uv.y).scale(scale.y);
+    let frame = plane.position();
+    let origin = frame.origin();
+    let x = frame.x_axis();
+    let y = frame.y_axis();
+    let axis_error = |origin, x, y, point| {
+        let delta = Interval::point(origin)
+            .add(u.scale(x))
+            .add(v.scale(y))
+            .sub(Interval::point(point));
+        delta.lo.abs().max(delta.hi.abs())
+    };
+    cad_geom::interval::norm3_upper([
+        axis_error(origin.x, x.x, y.x, point.x),
+        axis_error(origin.y, x.y, y.y, point.y),
+        axis_error(origin.z, x.z, y.z, point.z),
+    ])
 }
 
 /// Build the inner enclosure only where every face is proved to occupy a thin
@@ -1386,7 +1409,8 @@ fn directed_penetration(
             continue;
         }
         let (_, [u, v]) = piece.centre();
-        let point = fp.surface.evaluate_point(k, Point2::new(u, v))?;
+        let uv = Point2::new(u, v);
+        let point = fp.surface.evaluate_point(k, uv)?;
         let (lo, hi) = piece.widened_box()?;
         let p = point - from.origin;
         let radius = cad_geom::interval::norm3_upper([
@@ -1401,26 +1425,27 @@ fn directed_penetration(
             .map(|x| gamma(12) * x.abs())
             .sum::<f64>();
         let reach = radius * (1.0 + gamma(8)) + fp.slack + coord_slack;
-        let (lower, centre_upper) = if let Some(inner) = &inner {
-            let (lo, hi) = slab_point_depth(inner, point);
-            // Inside the core, its largest inscribed ball gives the lower
-            // bound. Elsewhere only the enclosing slabs bound the signed depth.
-            let lo = round_down(lo - fp.slack - coord_slack);
-            (if lo > 0.0 { lo } else { f64::NEG_INFINITY }, hi)
-        } else {
-            signed_depth_at(
-                k,
-                target,
-                to,
-                &query,
-                point,
-                class_tol,
-                radius + tol,
-                width * 0.5,
-                tol,
-                &mut tested,
-            )?
-        };
+        let (lower, centre_upper) =
+            if let (Some(inner), SurfaceKind::Plane(plane)) = (&inner, fp.surface.kind()) {
+                let (lo, hi) = slab_point_depth(inner, point);
+                // Inside the core, its largest inscribed ball gives the lower
+                // bound. Elsewhere only the enclosing slabs bound the signed depth.
+                let lo = round_down(lo - plane_sample_error(plane, uv, point));
+                (if lo > 0.0 { lo } else { f64::NEG_INFINITY }, hi)
+            } else {
+                signed_depth_at(
+                    k,
+                    target,
+                    to,
+                    &query,
+                    point,
+                    class_tol,
+                    radius + tol,
+                    width * 0.5,
+                    tol,
+                    &mut tested,
+                )?
+            };
         if on_trim == Some(true) {
             best = best.max(lower);
         }
@@ -2318,9 +2343,7 @@ fn cylindrical_overlap_bound(
         let coordinate = relative.dot(cyl.axis);
         let eps = cyl.eps + gamma(32) * (relative.length() + origin.length());
         for (axis, at, edge) in [(cyl.axis, coordinate, lo), (-cyl.axis, -coordinate, -hi)] {
-            let overlap =
-                round_up(at - edge + eps + gamma(4) * (at.abs() + edge.abs()))
-                    .max(0.0);
+            let overlap = round_up(at - edge + eps + gamma(4) * (at.abs() + edge.abs())).max(0.0);
             if overlap <= tol
                 && body_inside_cylinder(k, shaft, ps, &inner, Some((origin, axis, eps)))?
                 && body_outside_cylinder(k, bore, pb, cyl)?
@@ -2632,6 +2655,25 @@ fn analytic_separating_cylinder_certifies_disjoint(
 mod tests {
     use super::*;
     use crate::primitive::api_primitives::{create_box, create_cone};
+
+    #[test]
+    fn plane_depth_sample_encloses_rounding_after_cancellation() {
+        use crate::geom::{extent2d::Extent2d, vector2d::Vec2};
+
+        let travel = 1e12;
+        let plane = Plane::new(
+            Point3::new(-travel, 0.0, 0.0),
+            Vec3::X,
+            Vec3::Y,
+            Vec2::new(1.0 + f64::EPSILON, 1.0),
+            &Extent2d::from_bounds(0.0, 0.0, 2.0 * travel, 1.0),
+        );
+        let uv = Point2::new(travel, 0.0);
+        let evaluated = plane.evaluate_point(uv);
+        let error = plane_sample_error(&plane, uv, evaluated);
+        let displacement = (evaluated.x - travel * f64::EPSILON).abs();
+        assert!(displacement > 1e-5 && error >= displacement && error < 1e-3);
+    }
 
     #[test]
     fn slab_depth_witness_cannot_skip_an_off_centre_void() {
