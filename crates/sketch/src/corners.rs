@@ -160,7 +160,7 @@ pub fn carried_seed(solved: &Sketch, stored: &Sketch, held: &[usize]) -> Option<
     let mut seed: Vec<Vec2> = solved.points.iter().map(|p| p.pos).collect();
     let mut carried = false;
     // The ends of every dimension that changed: each is placed by its own dimension, so another
-    // dimension's carrying leaves them alone.
+    // dimension's carrying stops there.
     let ends: Vec<usize> = solved
         .constraints
         .iter()
@@ -190,14 +190,14 @@ pub fn carried_seed(solved: &Sketch, stored: &Sketch, held: &[usize]) -> Option<
         let mut queue = VecDeque::from([end]);
         while let Some(i) = queue.pop_front() {
             for &(j, l) in &next[i] {
-                if seen[j] || Some(l) == own || barrier(j) {
+                if seen[j] || Some(l) == own || barrier(j) || ends.contains(&j) {
                     continue;
                 }
                 seen[j] = true;
                 // A point the solve left where it was, or moved by less than the end did (the
                 // chamfer's corner in the other place, short of the end by the chamfer's size),
                 // starts where the end took it.
-                if !ends.contains(&j) && (moved(j) - shift).len() > LEFT_BEHIND {
+                if (moved(j) - shift).len() > LEFT_BEHIND {
                     seed[j] = stored.points[j].pos + shift;
                     carried = true;
                 }

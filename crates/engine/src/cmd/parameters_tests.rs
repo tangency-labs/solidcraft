@@ -2858,7 +2858,6 @@ fn a_dimension_keeps_the_first_point_of_an_unanchored_contour_where_it_is() {
     let right = run(&mut s, "sketch.dimension", json!({"entities": [lines[1].as_str()], "value": 20}));
     run(&mut s, "sketch.dimension", json!({"entities": [lines[2].as_str()], "value": 20}));
     run(&mut s, "sketch.dimension", json!({"entities": [lines[3].as_str()], "value": 10}));
-    run(&mut s, "sketch.dimension", json!({"entities": [lines[4].as_str()], "value": 20}));
     run(&mut s, "sketch.finish", json!({}));
     let feature = s.doc.find_feature("L").map(|f| f.id).unwrap_or_default();
     let corner = format!("{}.start", lines[1]);

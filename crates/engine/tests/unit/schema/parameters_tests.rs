@@ -541,6 +541,7 @@ fn a_switched_feature_serializes_as_the_schema_says() {
         recomputed: 2,
         restored: 0,
         errors: Vec::new(),
+        sketch_notes: Vec::new(),
         switched: vec![SwitchedFeature { feature: 3, name: Some("Hole".into()), suppressed: true }],
     };
     let reply = serde_json::to_value(ParamChanged { body, param_warnings: Vec::new() }).unwrap_or_default();

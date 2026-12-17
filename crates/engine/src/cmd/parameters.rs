@@ -596,10 +596,6 @@ fn keep_dimension_start(s: &mut Session, name: &str) -> Vec<String> {
                 let _ = solidcraft_sketch::solve_carried(&mut trial, stored, &hold.points, |t| {
                     solve_with(t, &hold, Some(&reference), Analysis::StatusOnly, None)
                 });
-                if let Some((dimensions, corners)) = solidcraft_sketch::turned_corners(&trial, stored) {
-                    let sketch = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
-                    notes.push(solidcraft_doc::turned_corners_note(&sketch, &dimensions, &corners));
-                }
             }
             kept
         } else {
@@ -614,6 +610,10 @@ fn keep_dimension_start(s: &mut Session, name: &str) -> Vec<String> {
         };
         if !solved {
             continue;
+        }
+        if let Some((dimensions, corners)) = solidcraft_sketch::turned_corners(&trial, stored) {
+            let sketch = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
+            notes.push(solidcraft_doc::turned_corners_note(&sketch, &dimensions, &corners));
         }
         if stored.points.len() == trial.points.len() {
             // Only the points move: the stored dimensions keep their own values, and the order of
