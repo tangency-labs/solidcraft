@@ -27613,19 +27613,23 @@ mod pinched_floor {
 
 /// tangency-labs/solidcraft#34106: rounding the front top edge `(0, -20, 1.1)` of a 60x40x1.1
 /// plate at `(-30, -20, 0)` whose four upright corners are rounded at `r = 8` must succeed
-/// consistently across `r = 1.2`, `1.3`, and `2.0` (instead of refusing `1.2` and `1.3` with
-/// `TooLarge { size: 1.099 }` while `2.0` builds).
+/// consistently across `r = 1.2`, `1.3`, `1.5`, `1.8`, and `2.0` (instead of refusing `1.2` and
+/// `1.3` with `TooLarge { size: 1.099 }` or `1.5` with `TakesOffPastTheSheet` while `1.8`/`2.0`
+/// build), and the removed volume must match the exact integral of the cylindrical fillet clipped
+/// by the plate thickness `h = 1.1` and the `R = 8` upright corner cylinders.
 #[test]
+#[allow(clippy::disallowed_methods)] // exact integral oracle over the cylindrical fillet cross-section
 fn issue_34106_plate_edge_round_overflows_consistently_past_thickness() {
     all_fixes();
 
-    let make_plate = || {
-        let b = make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 1.1]).unwrap();
+    let make_plate = |width: f64| {
+        let b = make_box([-0.5 * width, -20.0, 0.0], [width, 40.0, 1.1]).unwrap();
+        let hx = 0.5 * width;
         let upright_picks = [
-            [-30.0, -20.0, 0.55],
-            [30.0, -20.0, 0.55],
-            [30.0, 20.0, 0.55],
-            [-30.0, 20.0, 0.55],
+            [-hx, -20.0, 0.55],
+            [hx, -20.0, 0.55],
+            [hx, 20.0, 0.55],
+            [-hx, 20.0, 0.55],
         ];
         let uprights = solidcore_ops::pick::edges(&b, &upright_picks, 1e-4)
             .unwrap()
@@ -27635,24 +27639,80 @@ fn issue_34106_plate_edge_round_overflows_consistently_past_thickness() {
         b
     };
 
-    let mut prev_taken = 0.0_f64;
-    for r in [1.2_f64, 1.3, 2.0] {
-        let b = make_plate();
-        let before = volume(&b);
-        let front = solidcore_ops::pick::edges(&b, &[[0.0, -20.0, 1.1]], 1e-4)
-            .unwrap()
-            .unwrap();
-        assert_eq!(front.len(), 1);
-        blend(&b, Blend::Round, &front, &[r], &[], Corners::Filled)
-            .unwrap_or_else(|e| panic!("r={r} failed: {e:?}"));
-        let report = b.check(CheckLevel::All).unwrap();
-        assert!(report.is_valid(), "r={r}: invalid body: {}", report.text);
-        assert_eq!(b.solid_count().unwrap(), 1, "r={r}: expected 1 solid");
-        let taken = before - volume(&b);
+    // Exact removed volume for fillet cylinder of radius `r` centered at (y = -20 + r, z = 1.1 - r)
+    // cut across a plate of width `w`, height `h = 1.1`, and upright corner radius `R = 8`:
+    // substituting z = (h - r) + r * sin(theta) for theta in [asin((r - h) / r), pi / 2] removes
+    // the square-root endpoint singularity at z = h: dz = r * cos(theta) dtheta and
+    // y_lim(theta) = -20 + r * (1 - cos(theta)). Integrating analytically in y and by Simpson's
+    // rule in theta converges to machine precision.
+    let exact_removed_volume = |width: f64, r: f64| -> f64 {
+        let h = 1.1_f64;
+        let rc = 8.0_f64;
+        let straight = width - 2.0 * rc;
+        let antideriv = |u: f64| -> f64 {
+            let clamped = (u / rc).clamp(-1.0, 1.0);
+            0.5 * (u * (rc * rc - u * u).max(0.0).sqrt() + rc * rc * clamped.asin())
+        };
+        let u0 = -rc;
+        let f0 = antideriv(u0);
+        let theta0 = ((r - h) / r).asin();
+        let theta1 = std::f64::consts::FRAC_PI_2;
+        let integrand = |theta: f64| -> f64 {
+            let c = theta.cos();
+            let y_lim = -20.0 + r * (1.0 - c);
+            let u1 = (y_lim + 12.0).min(0.0);
+            let area = straight * (u1 - u0) + 2.0 * (antideriv(u1) - f0);
+            area * r * c
+        };
+        let simpson = |n: usize| -> f64 {
+            let step = (theta1 - theta0) / (n as f64);
+            let mut sum = integrand(theta0) + integrand(theta1);
+            for i in 1..n {
+                let coeff = if i % 2 == 0 { 2.0 } else { 4.0 };
+                sum += coeff * integrand(theta0 + (i as f64) * step);
+            }
+            sum * step / 3.0
+        };
+        let v1000 = simpson(1000);
+        let v2000 = simpson(2000);
         assert!(
-            taken > prev_taken,
-            "r={r}: expected strictly increasing taken volume, got {taken} <= {prev_taken}"
+            (v2000 - v1000).abs() < 1e-11,
+            "Simpson oracle did not converge for r={r}: {v1000} vs {v2000}"
         );
-        prev_taken = taken;
+        v2000
+    };
+
+    for (width, radii) in [
+        (60.0_f64, &[1.2_f64, 1.3, 1.5, 1.8, 2.0][..]),
+        (20.0, &[1.2, 1.3][..]),
+    ] {
+        for &r in radii {
+            let b = make_plate(width);
+            let before = volume(&b);
+            let front = solidcore_ops::pick::edges(&b, &[[0.0, -20.0, 1.1]], 1e-4)
+                .unwrap()
+                .unwrap();
+            assert_eq!(front.len(), 1);
+            blend(&b, Blend::Round, &front, &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("width={width} r={r} failed: {e:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(
+                report.is_valid(),
+                "width={width} r={r}: invalid body: {}",
+                report.text
+            );
+            assert_eq!(
+                b.solid_count().unwrap(),
+                1,
+                "width={width} r={r}: expected 1 solid"
+            );
+            let taken = before - volume(&b);
+            let expected = exact_removed_volume(width, r);
+            assert!(
+                (taken - expected).abs() < 1e-4,
+                "width={width} r={r}: taken={taken:.9} expected={expected:.9} diff={:.3e}",
+                taken - expected
+            );
+        }
     }
 }
