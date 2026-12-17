@@ -7218,6 +7218,62 @@ mod tests {
         );
     }
 
+    /// Not in the fork: the stretch in pieces of [`an_end_across_a_turned_top_moves_with_its_rounds`]
+    /// (top turned 20 degrees, the end y = 10 moved out 2) on a body checked first, so each
+    /// vertex use holds its gap to its edge as measured then, with one vertex of the end
+    /// standing off its edges by three times its tolerance. The stretch moves vertices and
+    /// curves by their own translations and keeps those cached gaps, but the check measures
+    /// each edge's ends against its vertices again from the curve: it would grow the
+    /// vertex's tolerance to cover the gap, so the stretch is refused.
+    #[test]
+    fn a_stretch_in_pieces_refuses_a_vertex_off_its_edges() {
+        use crate::topology::brep::local_operation::{transformed_face_surface, FaceMotion};
+        let (mut k, mut b) = block_rounded_top_and_bottom(20.0, 20.0, 30.0, 6.0, 4.0);
+        let top = face_where(&b, |p| (p.z - 30.0).abs() < 1e-6);
+        let turn = FaceMotion::new(
+            Vec3::ZERO,
+            Vec3::new(0.0, 0.0, 30.0),
+            Vec3::X,
+            f64::to_radians(20.0),
+        )
+        .unwrap();
+        let surface = transformed_face_surface(&k, &b, top, &turn)
+            .unwrap()
+            .unwrap();
+        OffsetFacesExecutive::new()
+            .transform_following(&mut k, &mut b, top, &turn, surface)
+            .unwrap();
+        {
+            let naming = b.naming();
+            let recorded = b.geometry_owner_keys().clone();
+            let keys = |e: EntityRef| {
+                crate::topology::owner_identity_of(naming, recorded.get(&e).copied(), e)
+            };
+            assert!(
+                assert_valid(&mut k, &mut b, None, 2, true, &keys).unwrap(),
+                "the input"
+            );
+        }
+        let end = face_where(&b, |p| (p.y - 10.0).abs() < 1e-6);
+        let tol = b.tolerance();
+        let t = Vec3::new(0.0, 2.0, 0.0);
+        assert!(
+            stretch::plan(&k, &mut b, end, t, tol).unwrap().is_none(),
+            "a rigid stretch"
+        );
+        let pieces = stretch::pieces::try_plan(&k, &mut b, end, t, tol)
+            .unwrap()
+            .unwrap();
+        let v = crate::topology::face::p4::vertices(&b, end, None, false, None).unwrap()[0];
+        let gap = 3.0 * b.vertex(v).unwrap().tolerance;
+        let p = b.vertex(v).unwrap().point;
+        b.vertex_mut(v).unwrap().point = p + Vec3::new(gap, 0.0, 0.0);
+        assert!(
+            !stretch::pieces::apply(&mut k, &mut b, &pieces).unwrap(),
+            "a vertex {gap} off its edges was accepted"
+        );
+    }
+
     /// Each vertex of `b` with its tolerance.
     fn vertex_tolerances(b: &Brep) -> std::collections::BTreeMap<VertexId, f64> {
         b.vertex_list()
