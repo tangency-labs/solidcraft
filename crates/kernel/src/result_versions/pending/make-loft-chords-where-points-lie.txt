@@ -1,0 +1,1 @@
+make: a loft's parameters across its sections are measured between the points where they lie, not between homogeneous points, so a loft through sections of other weights (a circle between squares) is the same wherever it stands (#33625)

@@ -11,6 +11,7 @@
 //! |----------------------------|-----------------------------|
 //! | [`param_values`]           | `N_FitCalcSrfParamValues`   |
 //! | [`interp_params`]          | `N_FitSrfInterpParams`      |
+//! | [`euclidean_interp_params`] | (not upstream)             |
 //! | [`interp_given_knots`]     | `N_FitSrfToPtsKnots`        |
 //! | [`lst_sq_approx`]          | `N_FitSrfLstSqApprox`       |
 //! | [`func_interp`]            | `N_FitSrfFuncInterp`        |
@@ -223,6 +224,43 @@ pub fn interp_params<P: FitPoint>(
         DataDir::V => chord_dir(&mut t, &mut dist, m, n, par, |i, j| at2(a, i, j, OP), OP)?,
     };
     Ok(t)
+}
+
+/// [`interp_params`] of a net of homogeneous control points measured between the points where
+/// they lie (not upstream): each `(w x, w y, w z, w)` taken to `(x, y, z)` first.
+///
+/// Upstream measures a rational net's chords between the homogeneous points, so where the
+/// weights along a chord differ (an arc's middle point beside a line's corner), the chord also
+/// counts how far the points lie from the global origin: the same sections placed elsewhere
+/// get other parameters across them, and the skin through them another shape (a loft from a
+/// square through a circle to a square changed its volume by 18% when moved along its axis,
+/// found by SCX's truth catalogue). Between Euclidean points the chords are the sections' own,
+/// the same wherever the sections are placed. A net of weight-1 (or non-rational) points
+/// measures exactly as before: dividing by 1 changes no bit, and the weights' difference
+/// upstream adds is 0.
+///
+/// Where the Euclidean chords give two neighbouring rows no step (rows on the same points that
+/// differ only in their weights), there is no parameter between them to interpolate at; the
+/// homogeneous chords upstream measures separate them, and are taken then.
+///
+/// # Errors
+///
+/// Those of [`interp_params`].
+pub fn euclidean_interp_params(
+    a: &[Vec<CPoint>],
+    par: ParamMethod,
+    dir: DataDir,
+) -> Result<Vec<f64>> {
+    let points: Vec<Vec<Vec3>> = a
+        .iter()
+        .map(|row| row.iter().map(|p| p.to_euclid()).collect())
+        .collect();
+    let t = interp_params(&points, par, dir)?;
+    if t.windows(2).all(|w| matches!(w, [a, b] if a < b)) {
+        Ok(t)
+    } else {
+        interp_params(a, par, dir)
+    }
 }
 
 // ---- interpolation ----------------------------------------------------------------

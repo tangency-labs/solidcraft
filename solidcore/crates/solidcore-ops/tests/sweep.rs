@@ -2102,6 +2102,60 @@ fn a_loft_sheet_to_a_turned_square_is_a_band() {
     assert_eq!(all, (0..8).collect::<Vec<_>>());
 }
 
+/// A loft through a square of half side 2, a circle of radius 2 (four quarter arcs) 10 above it
+/// and a square of half side 6 another 6 above, with the first square at `(x0, 0, z0)`.
+fn square_circle_square(x0: f64, z0: f64) -> Vec<Vec<Curve>> {
+    let square = |h: f64, z: f64| {
+        polygon(&[
+            [x0 + h, -h, z],
+            [x0 + h, h, z],
+            [x0 - h, h, z],
+            [x0 - h, -h, z],
+        ])
+    };
+    let circle = (0..4)
+        .map(|i| Curve::Arc {
+            center: [x0, 0.0, z0 + 10.0],
+            axis: Z,
+            reference: [1.0, 0.0, 0.0],
+            radius: 2.0,
+            start: f64::from(i) * FRAC_PI_2,
+            end: f64::from(i + 1) * FRAC_PI_2,
+        })
+        .collect();
+    vec![square(2.0, z0), circle, square(6.0, z0 + 16.0)]
+}
+
+/// Moving a loft's sections moves the loft: its shape is the same wherever it stands, so its
+/// volume is one number. The circle's control points carry weights below 1 and the squares'
+/// carry 1, so chords across the sections measured between homogeneous points changed with the
+/// distance from the origin (415.37 to 349.99 for the same loft moved along z, found by SCX's
+/// truth catalogue); between the points themselves they are the sections' own.
+#[test]
+fn a_loft_through_sections_of_other_weights_is_the_same_wherever_it_stands() {
+    rig_fixes();
+    let at_origin = loft(&square_circle_square(0.0, 0.0), 2, true).unwrap();
+    assert!(at_origin.check(CheckLevel::All).unwrap().is_valid());
+    let v0 = at_origin.volume(1e-9).unwrap();
+    for (x0, z0) in [
+        (0.0, 60.0),
+        (0.0, -8.0),
+        (0.0, -16.0),
+        (0.0, 1000.0),
+        (50.0, 0.0),
+    ] {
+        for degree in [2, 3] {
+            let moved = loft(&square_circle_square(x0, z0), degree, true).unwrap();
+            assert!(moved.check(CheckLevel::All).unwrap().is_valid());
+            let v = moved.volume(1e-9).unwrap();
+            assert!(
+                (v - v0).abs() <= 1e-9 * v0,
+                "degree {degree} at ({x0}, 0, {z0}): {v} against {v0} at the origin"
+            );
+        }
+    }
+}
+
 /// A loft sheet needs two sections or more, of one count of curves, and a degree of 1 to 3.
 #[test]
 fn a_loft_sheet_refuses_bad_sections() {

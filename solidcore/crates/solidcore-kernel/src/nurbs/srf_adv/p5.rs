@@ -62,7 +62,7 @@ use crate::nurbs::index;
 use crate::nurbs::knots::{KnotVector, Side};
 use crate::nurbs::math::{CPoint, RealMatrix, MODEL_TOL};
 use crate::nurbs::srf_basic::{Direction, Surface, WEIGHT_TOL};
-use crate::nurbs::srf_fit::interp_params;
+use crate::nurbs::srf_fit::{euclidean_interp_params, interp_params};
 use crate::nurbs::srf_tool::p4::remove_knots_constrained;
 
 use super::p4::{adjust_deriv_srf, adjust_weight_scale, merge_knot_vectors};
@@ -403,11 +403,60 @@ enum SkinInput {
     SweepStations,
 }
 
+/// How the chords across the sections are measured where no parameters are given.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Chords {
+    /// Between the points where they lie ([`euclidean_interp_params`]).
+    Euclidean,
+    /// Between the homogeneous points, as upstream.
+    Homogeneous,
+}
+
+/// [`skin_boundary_fit_measured`] with the chords across the sections measured between the
+/// points where they lie, the same wherever the sections are placed (not upstream). Where that
+/// fit fails (a rational interpolant whose weights come out not positive at those parameters)
+/// and the parameters were the chords', the fit is made again from the same input at the chords
+/// upstream measures, so a skin upstream builds is never refused here.
 fn skin_boundary_fit(
     cur: &mut [Curve],
     opt: &mut SkinBoundaryOptions,
     mut maps: Option<&mut [Option<KnotMap>]>,
     input: SkinInput,
+) -> Result<Surface> {
+    let measured = opt.ts.is_none() && opt.rail.is_none();
+    if !measured {
+        return skin_boundary_fit_measured(cur, opt, maps, input, Chords::Homogeneous);
+    }
+    let (cur0, opt0) = (cur.to_vec(), opt.clone());
+    let maps0: Option<Vec<Option<KnotMap>>> = maps.as_deref().map(<[_]>::to_vec);
+    match skin_boundary_fit_measured(cur, opt, maps.as_deref_mut(), input, Chords::Euclidean) {
+        Err(
+            e @ (SolidError::Unported { .. }
+            | SolidError::Cancelled { .. }
+            | SolidError::OutOfFuel { .. }),
+        ) => Err(e),
+        Err(_) => {
+            for (c, c0) in cur.iter_mut().zip(cur0) {
+                *c = c0;
+            }
+            *opt = opt0;
+            if let (Some(m), Some(m0)) = (maps.as_deref_mut(), maps0) {
+                for (x, x0) in m.iter_mut().zip(m0) {
+                    *x = x0;
+                }
+            }
+            skin_boundary_fit_measured(cur, opt, maps, input, Chords::Homogeneous)
+        }
+        made => made,
+    }
+}
+
+fn skin_boundary_fit_measured(
+    cur: &mut [Curve],
+    opt: &mut SkinBoundaryOptions,
+    mut maps: Option<&mut [Option<KnotMap>]>,
+    input: SkinInput,
+    chords: Chords,
 ) -> Result<Surface> {
     use Boundary::{Bottom, Left, Right, Top};
     let k = dec1(cur.len())?;
@@ -1273,7 +1322,12 @@ fn skin_boundary_fit(
                 put2(&mut rw, i, j, at(cw, j)?)?;
             }
         }
-        tl = interp_params(&rw, ParamMethod::ChordLength, DataDir::U)?;
+        tl = match chords {
+            Chords::Euclidean => {
+                euclidean_interp_params(&rw, ParamMethod::ChordLength, DataDir::U)?
+            }
+            Chords::Homogeneous => interp_params(&rw, ParamMethod::ChordLength, DataDir::U)?,
+        };
     } else {
         for (i, t) in tl.iter_mut().enumerate() {
             *t = tsv(i)?;
