@@ -52,7 +52,7 @@ use crate::query::api_queries::{
     edge_closest_point, face_bounding_box, face_classify_uv, surface_closest_point,
 };
 use crate::query::brep::{BrepClassifier, BrepQuery};
-use crate::query::distance_bound::{pieces_about, plane_distance_lower_bound, Piece};
+use crate::query::distance_bound::{plane_distance_lower_bound, BezierPatches, Piece};
 use crate::query::planar_disjoint::planar_interiors_disjoint;
 use crate::surface::implicit::AnalyticSupport;
 use crate::surface::procedural_blend::NetScope;
@@ -95,6 +95,8 @@ struct FacePieces {
     /// Its form's certified distance from its definition, lost from every bound.
     slack: f64,
     pieces: Vec<Piece>,
+    /// The decomposition reused for the many interior-point bounds in a depth query.
+    depth_patches: Option<BezierPatches>,
     /// The boxes of its own UV trim curves `[u0, u1, v0, v1]`; `None` when a trim curve or
     /// its box is missing (then no piece is dropped).
     trims: Option<Vec<[f64; 4]>>,
@@ -296,6 +298,14 @@ impl Prepared {
     /// `InvalidInput` for a body without faces or a face without a surface; those of the
     /// pieces ([`crate::query::distance_bound`]) and the trim curves' boxes.
     pub fn new(k: &Kernel, b: &Brep, origin: Point3) -> Result<Self> {
+        Self::prepare(k, b, origin, false)
+    }
+
+    fn for_depth(k: &Kernel, b: &Brep, origin: Point3) -> Result<Self> {
+        Self::prepare(k, b, origin, true)
+    }
+
+    fn prepare(k: &Kernel, b: &Brep, origin: Point3, keep_patches: bool) -> Result<Self> {
         let mut faces = Vec::new();
         for &f in b.face_list() {
             let face = b.face(f)?;
@@ -304,13 +314,15 @@ impl Prepared {
                 .as_ref()
                 .ok_or_else(|| SolidError::invalid_input(OP, "a face without a surface"))?
                 .clone();
-            let (pieces, slack) = pieces_about(k, &surface, Some(&face.uv_domain), origin)?;
+            let patches = BezierPatches::of(k, &surface)?;
+            let (pieces, slack) = patches.pieces_about(Some(&face.uv_domain), origin)?;
             let trims = trim_boxes(k, b, f)?;
             faces.push(FacePieces {
                 face: f,
                 surface,
                 slack,
                 pieces,
+                depth_patches: keep_patches.then_some(patches),
                 trims,
             });
         }
@@ -897,8 +909,8 @@ pub fn penetration(k: &mut Kernel, a: &Brep, b: &Brep, tol: f64) -> Result<(f64,
             ));
         }
     }
-    let pa = Prepared::new(k, &a, origin)?;
-    let pb = Prepared::new(k, &b, origin)?;
+    let pa = Prepared::for_depth(k, &a, origin)?;
+    let pb = Prepared::for_depth(k, &b, origin)?;
     let mut normals = planar_face_normals(Some(k), &a, &b)?;
     // A placed plane can be stored as an ordinary spline. The coordinate
     // directions still supply certified slabs from its Bézier pieces.
@@ -1105,7 +1117,11 @@ fn point_trim_lower(
         }
     }
     let domain = &body.face(face.face)?.uv_domain;
-    let (pieces, slack) = pieces_about(k, &face.surface, Some(domain), point)?;
+    let patches = face
+        .depth_patches
+        .as_ref()
+        .ok_or_else(|| SolidError::invalid_input(OP, "missing penetration face patches"))?;
+    let (pieces, slack) = patches.pieces_about(Some(domain), point)?;
     if pieces.is_empty() {
         return Ok(0.0);
     }
@@ -2461,7 +2477,7 @@ mod tests {
         let mut k = Kernel::default();
         let origin = Point3::new(0.0, 0.0, 0.0);
         let mut target = create_box(&mut k, origin, 10.0, 10.0, 10.0).unwrap();
-        let prepared = Prepared::new(&k, &target, origin).unwrap();
+        let prepared = Prepared::for_depth(&k, &target, origin).unwrap();
         assert_eq!(prepared.faces.len(), 6);
         let query = BrepQuery::of_brep(&target);
         let point = Point3::new(5.0, 5.0, 5.0);
