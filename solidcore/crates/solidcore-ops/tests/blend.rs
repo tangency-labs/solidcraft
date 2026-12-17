@@ -27609,4 +27609,45 @@ mod pinched_floor {
         let v = volume(&b);
         assert!(rel(v, 3_044.572_788) < 1e-7, "{v}");
     }
+
+    /// tangency-labs/solidcraft#34105: rounding all three edges meeting at a top corner of a
+    /// `10 x 10 x 3` block must succeed past the block thickness (`r = 3.5, 4, 5`) as well as
+    /// below it (`r = 2, 2.9`), with the two top cylinders and corner sphere patch clipped at
+    /// the floor `z = 0`.
+    #[test]
+    fn issue_34105_three_edges_at_thin_block_corner_round_past_thickness() {
+        all_fixes();
+
+        let exact_volume = |l: f64, h: f64, r: f64| -> f64 {
+            let pi = PI;
+            let a = (r - h).max(0.0);
+            let h_top = r - a;
+            let h_bot = (h - r).max(0.0);
+            let bot = h_bot * (l * l - (1.0 - pi / 4.0) * r * r);
+            let int_r = 0.5 * (r * r * (pi / 2.0 - (a / r).asin()) - a * (r * r - a * a).sqrt());
+            let int_r2 = r * r * h_top - (r * r * r - a * a * a) / 3.0;
+            let top = h_top * (l - r) * (l - r) + 2.0 * (l - r) * int_r + (pi / 4.0) * int_r2;
+            bot + top
+        };
+
+        for r in [2.0_f64, 2.9, 3.5, 4.0, 5.0] {
+            let b = make_box([0.0, 0.0, 0.0], [10.0, 10.0, 3.0]).unwrap();
+            let edges = [
+                edge_at(&b, [5.0, 0.0, 3.0]),
+                edge_at(&b, [0.0, 5.0, 3.0]),
+                edge_at(&b, [0.0, 0.0, 1.5]),
+            ];
+            blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("r={r} failed: {e:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "r={r}: invalid body: {}", report.text);
+            assert_eq!(b.solid_count().unwrap(), 1, "r={r}: expected 1 solid");
+            let got = volume(&b);
+            let want = exact_volume(10.0, 3.0, r);
+            assert!(
+                rel(got, want) < 1e-6,
+                "r={r}: volume {got:.9} differs from exact {want:.9}"
+            );
+        }
+    }
 }
