@@ -46,13 +46,15 @@ fn edit_flange_ui_shows_the_saved_two_edge_corner() {
         ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]})),
         ("sketch.finish", json!({})),
         ("sheet.flange", json!({"sketch": "Base"})),
-        ("sheet.flange", json!({"edges": [[50, 0, 2.5], [100, 30, 2.5]], "height": 20, "name": "Walls"})),
+        ("sheet.flange", json!({"edges": [[50, 0, 2.5], [50, 60, 2.5], [100, 30, 2.5]], "height": 20, "name": "Walls"})),
+        ("sheet.flange", json!({"edges": [[0, 30, 2.5]], "height": 10, "name": "Later wall"})),
     ] {
         h.step(&json!({"call": "engine.execute", "params": {"command": command, "params": params}})).unwrap();
     }
     h.step(&json!({"call": "ui.editFeature", "params": {"feature": "Walls"}})).unwrap();
     h.frames(4);
-    assert!(crate::scenario::rect_of("dialog:card_header:Corner 1").is_some(), "edit redraw shows the saved corner");
+    assert!(crate::scenario::rect_of("dialog:card_header:Corner 1").is_some(), "edit redraw shows the first saved corner");
+    assert!(crate::scenario::rect_of("dialog:card_header:Corner 2").is_some(), "edit redraw shows the second saved corner");
 }
 
 /// A 100 x 60 base flange on XY (2.5 mm steel).
