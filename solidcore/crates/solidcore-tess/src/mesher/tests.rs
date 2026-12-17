@@ -510,6 +510,40 @@ fn cylinder_with_displaced_boundary(offset: f64) -> brep::Brep {
     }
 }
 
+/// #33085: an edge whose pcurve is a side of the face's parameters while its curve lies a little
+/// inside the face, within its tolerance, is filled with the parameters of its points, not the
+/// side's. The cylinder's end edge at u = 1 is moved 0.03 mm along the surface (0.0075 rad), with
+/// its two vertices; its pcurve stays u = 1. On `main` its nodes kept u = 1 exactly, beyond the
+/// inner nodes next to them, as on the ball screw's groove faces where the display mesh folded.
+#[test]
+fn an_edge_inside_its_pcurves_side_is_filled_at_its_points_parameters() {
+    let mut b = cylinder_with_displaced_boundary(0.05);
+    let (radius, height, end) = (4.0_f64, 6.0, 0.5 + 0.25 * 8.0 - 0.0075);
+    let at = |z: f64| [radius * det::cos(end), radius * det::sin(end), z];
+    b.edges[1].curve = Curve::Line { start: at(0.0), end: at(height) };
+    b.vertices[1].point = at(0.0);
+    b.vertices[2].point = at(height);
+    b.validate().unwrap();
+    let (plan, stats) = plan(&b, &crate::MeshTolerance::chord(0.01), 8.0).unwrap();
+    let (mesh, refused) = plan.evaluate();
+    assert!(refused.is_empty() && stats.unmeshed.is_empty() && stats.lenient.is_empty(), "{refused:?} {stats:?}");
+    let [face] = plan.faces.as_slice() else { panic!("expected one face") };
+    let moved: Vec<f64> = face
+        .fixed
+        .iter()
+        .zip(&face.uv)
+        .filter(|(p, _)| (det::atan2(p.y, p.x) - end).abs() < 1e-9)
+        .map(|(_, uv)| uv[0])
+        .collect();
+    assert!(moved.len() >= 2, "the moved edge's nodes: {moved:?}");
+    assert!(moved.iter().all(|&u| u < 1.0 - 1e-4), "the moved edge's nodes keep the side u = 1: {moved:?}");
+    for triangle in &mesh.triangles {
+        let [a, b, c] = triangle.map(|i| kernel::vec3(mesh.positions[i as usize]));
+        let radial = a + b + c;
+        assert!((b - a).cross(c - a).dot(Vec3::new(radial.x, radial.y, 0.0)) > 0.0, "folded triangle {triangle:?}");
+    }
+}
+
 #[test]
 fn solid_mesh_cancels_only_a_same_face_exact_retrace() {
     let mut b = cylinder_with_displaced_boundary(0.0);
