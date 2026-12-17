@@ -893,6 +893,7 @@ impl PreviewState {
 
     /// Errors validate only the current inputs. Keep the last good geometry while
     /// computing new inputs, but never let an obsolete result block their Apply.
+    #[cfg(test)]
     fn poll(&mut self, key: u64, stream_key: Option<u64>) {
         self.poll_at(key, stream_key, crate::now_ms());
     }
@@ -1314,10 +1315,16 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         app.dialog.as_ref().filter(|d| d.previews() && d.preview_enabled).and_then(|d| d.command())
     };
     let revision = app.session.design_revision();
+    // A plugin preview waits until its inputs stand still (#22297); a certified retry after an
+    // unretried fast refusal waits until the drag ends and inputs stand still (#29568). Both
+    // waits, and the time the inputs were last seen to change, run on the clock the frames are
+    // drawn on, so a scripted or tested run waits the same number of frames however fast the
+    // machine is (#34316). The worker's own running time stays on the wall clock.
+    let now = app.status_now_ms();
     let pv = &mut app.preview;
     pv.set_source(source, revision);
     pv.typing = !ctx.input(|i| i.pointer.any_down());
-    pv.poll(key, stream_key);
+    pv.poll_at(key, stream_key, now);
     // The Join is in: a tool still building for these inputs (the window's operation turned to
     // Join as the check came in) is not waited for, the joined body being ready to show.
     if joined.is_some() && pv.running_tool && pv.running.as_ref().is_some_and(|(k, _)| *k != key) && pv.detached.len() < DETACHED {
@@ -1325,11 +1332,6 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
     }
     insert_preview_bounds(app);
     crate::dialogs_assembly::update_alignment_order(app);
-    // A plugin preview waits until its inputs stand still (#22297); a certified retry after an
-    // unretried fast refusal waits until the drag ends and inputs stand still (#29568). Both
-    // waits run on the clock the frames are drawn on, so a scripted or tested run waits the
-    // same number of frames however fast the machine is (#34316).
-    let now = app.status_now_ms();
     let pv = &mut app.preview;
     // The inputs are noted even when their result is the one shown: a return to them restarts
     // the wait for the next change.
@@ -1339,7 +1341,7 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
     let waiting = waiting_plugin || waiting_certify;
     if pv.running.is_none() && pv.shown_key != Some(key) && !waiting {
         let certify = pv.certify_retry.take() == Some(key);
-        pv.started = now;
+        pv.started = crate::now_ms();
         pv.running_stream_key = stream_key;
         pv.running_motion = motion_key(&cmds, app.session.revision, colors).is_some();
         pv.running_loft = shapes_loft(&cmds);

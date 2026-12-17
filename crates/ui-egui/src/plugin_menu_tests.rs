@@ -6414,8 +6414,9 @@ fn a_plugin_dialog_at_rest_stops_redrawing_on_the_frame_clock() {
     h.app.plugin_menu.loaded = true;
     open_entry(&mut h.app, 0, 0);
     h.frames(6);
+    // Each frame waits for the preview worker's answer, so only the quiet wait counts.
     let busy = (0..30).take_while(|_| {
-        h.frame();
+        h.frames_after_preview(1);
         h.app.preview.busy
     });
     assert!(busy.count() < 30, "the preview settles within 30 frames (0.5 s of frame time)");
