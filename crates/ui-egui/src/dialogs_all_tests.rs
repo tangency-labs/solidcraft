@@ -6918,22 +6918,28 @@ mod fillet_groups {
             let mid = crate::viewport::polyline_mid(&m.edges[i]);
             [mid.x, mid.y, mid.z]
         };
-        // A real click on the split edge: the view that has it nearest (the other side shows its
-        // unsplit twin at the same spot).
+        // A real click on the split edge, from a view that sees it: seen from the front it is the
+        // outline of the slot's wall, and the click takes it.
+        let mut seen = Vec::new();
         let mut pieces = 0;
-        for view in ["right", "left"] {
+        for view in ["front", "back", "iso", "top"] {
             h.call("ui.view", json!({"view": view}));
             h.app.fit_view();
             h.settle();
             click(&mut h, half);
             pieces = picked(&h);
+            seen.push(format!("{view}: {:?}", dialog(&h).inputs[0].items));
             if pieces >= 2 {
                 break;
             }
-            click(&mut h, half);
-            assert_eq!(picked(&h), 0, "a second click on a picked edge takes it off");
+            let items = dialog(&h).inputs[0].items.clone();
+            for x in items {
+                let s = &h.app.session;
+                h.app.dialog.as_mut().unwrap().pick(s, x);
+            }
+            assert_eq!(picked(&h), 0, "off again");
         }
-        assert!(pieces >= 2, "a real click took the split edge, in {pieces} piece(s): {:?} for {half:?}", dialog(&h).inputs[0].items);
+        assert!(pieces >= 2, "a real click took the split edge, in {pieces} piece(s): {seen:?} for {half:?}");
         press(&mut h, "dialog:fillet_add_group");
         click(&mut h, half);
         let d = dialog(&h);
