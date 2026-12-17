@@ -1483,6 +1483,26 @@ fn suppress(s: &mut Session, p: &Value) -> Result<Value> {
         f.suppressed = want;
     }
     super::joints::suppress_joints(s.doc_mut(), &joints, want);
+    if !want {
+        // A feature that comes back ahead of a sheet metal feature that rebuilds the body from its
+        // sheet would be lost by it, as a new feature that would lose one is refused (#18292).
+        s.refresh();
+        let back: Vec<String> = ids.iter().filter_map(|id| s.doc.feature(*id)).map(|f| f.name.clone()).collect();
+        let lost = s.model.results.iter().find_map(|r| {
+            let warning = r.warning.as_deref()?;
+            let name = back.iter().find(|n| warning.contains(&format!("what {n} changed is not kept")))?;
+            Some((name.clone(), r.name.clone()))
+        });
+        if let Some((name, later)) = lost {
+            return Err(bad(
+                cmd,
+                format!(
+                    "{later} rebuilds its body from the sheet metal features, which would lose what {name} changed (not supported yet): \
+                     keep {name} suppressed, or suppress {later} too"
+                ),
+            ));
+        }
+    }
     let changed = match ids.as_slice() {
         [id] if groups.is_empty() && p.get("features").is_none_or(Value::is_null) => SuppressChanged::One { feature: *id, suppressed: want },
         _ if groups.is_empty() => SuppressChanged::Features { features: ids, suppressed: want },
