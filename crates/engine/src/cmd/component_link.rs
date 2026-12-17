@@ -32,8 +32,8 @@ use crate::params::{bad, move3, str_};
 use crate::schema::component_link::{
     BreakLinkParams, BreakLinkResult, CopiesParams, CopiesResult, DesignInserted, ExtractParams, ExtractResult, InsertDesignParams,
     InsertDesignResult, JointDeviation, JointDiagnostic, LinkFailure, LinkInfo, LinkModeParams, LinkModeResult, LinkSource, LinksParams, LinksResult,
-    MovedOccurrence, RelinkParams, RelinkResult, ReplaceWithLinkParams, ReplaceWithLinkResult, SetLinkParametersParams, SetLinkParametersResult,
-    UpdateLinksParams, UpdateLinksResult,
+    MovedOccurrence, RelinkParams, RelinkResult, RemovedMotionLink, ReplaceWithLinkParams, ReplaceWithLinkResult, SetLinkParametersParams,
+    SetLinkParametersResult, UpdateLinksParams, UpdateLinksResult,
 };
 use crate::schema::{Contract, TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -134,7 +134,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&RELINK_CONTRACT)
         .output(output_schema_for::<RelinkResult>)
         .params(
-        "component: id or name of a linked component; path: a saved design (.sc or .json); configuration?: row name or id, null to follow the saved source state (omitted: keep the selection for the same file, otherwise follow the new file); parameters?: {name: expression} (omitted: keep the link's for the same file; null clears them) — replaces the source and linked bodies for all its occurrences, preserving identities and placements; names?: \"keep\" (default) leaves the body names as relinking always did (replaced only when the new source has another number of bodies), \"sync\" takes the new source's body names, renames what other features, materials and appearances keep under the old names with them, and gives the linked feature the source design's name when it still has its component's (component and placement names stay yours; only for the whole component, a placement relinked on its own shows a component made from the new source); occurrence?: one of its placements — when it has others, only that placement comes to show the design, as a placement of the component already linked to it or of a new one under the same parent, keeping its position and joints (component is then the one it shows, previous_component the one it showed); structure?: bool (default: as the link is; true keeps the design's own components as components inside the linked one, as component.insert_design does, false puts every body into the linked component itself; with occurrence it is for a link made new, one that is there stays as it is); flexible?: bool (default: each occurrence as it is; see component.insert_design; with occurrence: that occurrence, which comes rigid without it, since its joints and its pose were its old design's; a joint of this design that is on an occurrence inside it stays where it is, as a frame on the occurrence, and is named in warnings); returns path, previous_path, warnings, joint_errors, joint_conflicts, joint_deviations and moved_occurrences",
+        "component: id or name of a linked component; path: a saved design (.sc or .json); configuration?: row name or id, null to follow the saved source state (omitted: keep the selection for the same file, otherwise follow the new file); parameters?: {name: expression} (omitted: keep the link's for the same file; null clears them) — replaces the source and linked bodies for all its occurrences, preserving identities and placements; names?: \"keep\" (default) leaves the body names as relinking always did (replaced only when the new source has another number of bodies), \"sync\" takes the new source's body names, renames what other features, materials and appearances keep under the old names with them, and gives the linked feature the source design's name when it still has its component's (component and placement names stay yours; only for the whole component, a placement relinked on its own shows a component made from the new source); occurrence?: one of its placements — when it has others, only that placement comes to show the design, as a placement of the component already linked to it or of a new one under the same parent, keeping its position and joints (component is then the one it shows, previous_component the one it showed); structure?: bool (default: as the link is; true keeps the design's own components as components inside the linked one, as component.insert_design does, false puts every body into the linked component itself; with occurrence it is for a link made new, one that is there stays as it is); flexible?: bool (default: each occurrence as it is; see component.insert_design; with occurrence: that occurrence, which comes rigid without it, since its joints and its pose were its old design's; a joint of this design that is on an occurrence inside it stays where it is, as a frame on the occurrence, and is named in warnings); returns path, previous_path, warnings, joint_errors, joint_conflicts, joint_deviations, moved_occurrences, removed_joints and removed_motion_links (each joint and motion link the relink removed, with why)",
     ),
     CommandSpec::new(
         "component.set_link_parameters",
@@ -2711,11 +2711,10 @@ fn update_kicad_link(
     Ok((true, done.warnings))
 }
 
-/// Why an importer plugin may not read `file` for a link now, judged from its place alone: it is
-/// outside this design's own folder and its folder is not one the user allowed (Preferences,
-/// General), and the caller did not name it to Insert Design in this session. A design received
-/// from someone else names what files it likes, and none of them is read, nor any plugin run on
-/// it, until its folder is allowed. `None`: it may be read.
+/// A linked file may be read by an importer only with consent.
+/// Both the link and its resolved target must be inside the design folder or an allowed folder,
+/// unless the caller explicitly chose the file in this session. A received design can name
+/// arbitrary files, so check before reading the file or running a plugin.
 fn importer_file_refusal(s: &Session, file: &Path) -> Option<String> {
     let target = link_target(file);
     // The file the read opens, every link in its path followed, must be in a consented place too.
@@ -2727,7 +2726,9 @@ fn importer_file_refusal(s: &Session, file: &Path) -> Option<String> {
     let allowed = s.plugin_state.linked_files.contains(&target) || (consented(&target) && consented(&real));
     (!allowed).then(|| {
         format!(
-            "{}: this file is outside the design's folder and its folder is not allowed yet; allow it (Preferences, General, linked file folders) and SolidCraft reads it with the importer",
+            "{}: this file is outside the design's folder and its folder is not allowed yet. \
+             If you trust this design, use Save As to save a copy in the project folder containing the linked files, \
+             then run Update Links in the copy.",
             file.display()
         )
     })
@@ -2986,6 +2987,9 @@ fn evaluate_parsed_design(
             next.set_parameters_within_limits(values.pairs()).map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
             *part.doc_mut() = next;
             part.refresh();
+            // A driven dimension reads what the sketch measures as stored: store it as these
+            // values solve it, for the quantities and part numbers taken from this copy.
+            part.model.adopt_solved_sketches_shared(&mut part.doc);
             if !allow_failing
                 && let Some(failed) = part.model.results.iter().find(|r| r.error.is_some())
                 && let Some(e) = failed.error.clone()
@@ -3501,6 +3505,7 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
     // The root component's free properties are the linked design's, mirrored under
     // `step.properties` so Insert Design and Update Links carry them beside the metadata.
     let mut metadata = part.doc.metadata.clone();
+    part.doc.settle_part_properties([&mut metadata]);
     if metadata.get("step.properties").is_none()
         && let Some(root) = part.doc.components.iter().find(|c| c.parent == 0)
         && !root.properties.is_empty()
@@ -4372,6 +4377,36 @@ fn inherit_body_groups(
     Ok(changed)
 }
 
+/// A link made before part numbers and quantities were worked out in the linked design holds the
+/// expressions themselves: on the component the link made, or on a component of the design it
+/// keeps. This design's parameters then work them out. Such a link is read again by Update Links,
+/// also when the file is as it was, which settles them.
+fn holds_unsettled_expressions(d: &Document, top: u64, link: &DesignLink) -> bool {
+    use solidcraft_doc::metadata::PART_NUMBER_EXPRESSION;
+    let top_built = link.inherited_metadata.get(PART_NUMBER_EXPRESSION).is_some()
+        && d.components.iter().find(|c| c.id == top).is_some_and(|c| c.metadata.get(PART_NUMBER_EXPRESSION).is_some());
+    let kept = link.tree.iter().flat_map(|tree| tree.components.values());
+    top_built
+        || d.components.iter().filter(|c| kept.clone().any(|k| *k == c.id)).any(|c| {
+            c.metadata.get(PART_NUMBER_EXPRESSION).is_some()
+                || c.metadata.bom_quantity().is_some_and(|e| !solidcraft_doc::expr::references(e).is_empty())
+        })
+}
+
+/// A design saved with such links shows the values the linked designs give them when it opens,
+/// not only after Update Links: the links that hold expressions are read again here, as Update
+/// Links reads them. A link whose design cannot be read stays as it was, and Update Links says why.
+/// Neither an unsaved change nor a step to undo: the design looks as the linked designs say.
+pub(super) fn settle_old_links(s: &mut Session) {
+    let comps: Vec<u64> = s.doc.links.iter().filter(|(c, l)| holds_unsettled_expressions(&s.doc, **c, l)).map(|(c, _)| *c).collect();
+    if comps.is_empty() || comps.len() > 10_000 {
+        return;
+    }
+    if update_links(s, &json!({"components": comps})).is_ok() {
+        s.mark_saved();
+    }
+}
+
 /// Take the linked design's properties (`source`, its `metadata`, which Insert Design seeds a new
 /// component with) into `component`. A property that still has the value the link last took
 /// follows the design; one changed in this design stays, and the returned warnings name it when
@@ -4387,10 +4422,15 @@ fn inherit_metadata(s: &mut Session, component: u64, source: &solidcraft_doc::Me
     let mut after_props = before_props.clone();
     let mut warnings = Vec::new();
     let keys: std::collections::BTreeSet<&String> = source.0.keys().chain(taken.0.keys()).filter(|k| k.as_str() != "step.properties").collect();
+    // A link used to take the expression a part number is built from, and this design's parameters
+    // then rebuilt the number. Nobody set that one (setting a number drops the expression), so it
+    // follows the linked design.
+    let expression = solidcraft_doc::metadata::PART_NUMBER_EXPRESSION;
+    let built = taken.get(expression).is_some() && before.get(expression) == taken.get(expression);
     for key in keys {
         let (theirs, was) = (source.0.get(key), taken.0.get(key));
         let here = after.0.get(key);
-        if here == was {
+        if here == was || (built && key == solidcraft_doc::metadata::PART_NUMBER) {
             match theirs {
                 Some(value) => after.0.insert(key.clone(), value.clone()),
                 None => after.0.remove(key),
@@ -5067,12 +5107,12 @@ pub(super) fn flexible_inside_refusal(s: &Session, subtree: &std::collections::B
 /// name, or takes `<name> (<component>)` when this design already has an image so named. Returns
 /// what was added, as (the image's id in the linked design, its id here), which the link keeps
 /// ([`DesignLink::canvases`]).
-fn add_design_images(s: &mut Session, comp: u64, component: &str, images: Vec<solidcraft_doc::canvas::Canvas>) -> Result<Vec<(u64, u64)>> {
+fn add_design_images(s: &mut Session, comp: u64, component: &str, images: Vec<solidcraft_doc::canvas::Canvas>) -> Result<Vec<(ObjectId, ObjectId)>> {
     let mut brought = Vec::with_capacity(images.len());
     for mut image in images {
         let doc = s.doc_mut();
         let from = image.id;
-        image.id = doc.allocate_id()?;
+        image.id = doc.new_object_id()?;
         image.component = comp;
         brought.push((from, image.id));
         let taken = |n: &str| doc.canvases.iter().any(|c| c.name == n);
@@ -5099,11 +5139,11 @@ fn reconcile_design_images(s: &mut Session, comp: u64, component: &str, images: 
     let Some(brought) = s.doc.links.get(&comp).and_then(|link| link.canvases.clone()) else {
         return Ok((false, warnings));
     };
-    let now: std::collections::BTreeSet<u64> = images.iter().map(|image| image.id).collect();
+    let now: std::collections::BTreeSet<ObjectId> = images.iter().map(|image| image.id).collect();
     // What the link brought and the design still has keeps its place; the rest leaves with the
     // design.
-    let mut next: Vec<(u64, u64)> = brought.iter().copied().filter(|(source, _)| now.contains(source)).collect();
-    let gone: Vec<u64> = brought.iter().filter(|(source, _)| !now.contains(source)).map(|(_, here)| *here).collect();
+    let mut next: Vec<(ObjectId, ObjectId)> = brought.iter().copied().filter(|(source, _)| now.contains(source)).collect();
+    let gone: Vec<ObjectId> = brought.iter().filter(|(source, _)| !now.contains(source)).map(|(_, here)| *here).collect();
     let mut changed = false;
     if !gone.is_empty() {
         let doc = s.doc_mut();
@@ -5603,7 +5643,13 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
         let structured = keep.structure();
         let same_bytes = link.file_sha256.as_deref().is_some_and(|kept| sha256.matches_with_bytes(kept, bytes));
         let cacheable = link.step_names.is_some() || (!link.inherited.is_empty() && link.inherited.iter().all(|p| p.faces.is_some()));
-        let kept_faces = s.doc.feature(link.feature).filter(|_| cacheable && (!structured || same_bytes)).map(|f| digest(f.link_faces.as_slice()));
+        // An older link may have the same bodies without a record of the source's suppressions.
+        let reuse_tree = link.tree.as_ref().is_none_or(|tree| same_bytes && !tree.missing_suppressions());
+        let kept_faces = s
+            .doc
+            .feature(link.feature)
+            .filter(|_| cacheable && reuse_tree && !holds_unsettled_expressions(&s.doc, *comp, link))
+            .map(|f| digest(f.link_faces.as_slice()));
         if let Some(known) = kept_faces.and_then(|faces| {
             let meshes = link_meshes(s, *comp, link);
             unchanged_read(
@@ -5843,6 +5889,7 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
                     .doc
                     .feature(link.feature)
                     .filter(|_| link.step_names.is_some() || (!link.inherited.is_empty() && link.inherited.iter().all(|p| p.faces.is_some())))
+                    .filter(|_| !holds_unsettled_expressions(&s.doc, comp, &link))
                     .map(|f| digest(f.link_faces.as_slice()));
                 if let Some((known, properties, metadata, body_names)) = kept_faces.and_then(|faces| {
                     let meshes = link_meshes(s, comp, &link);
@@ -7133,7 +7180,10 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     // binds to the wrong face, or a placement that shifts, is named afterwards.
     let relink_joints_before = snapshot_relink_joints(s, comp, None);
     let poses_before = snapshot_occurrence_poses(s);
+    let records_before = RelinkRecords::of(s);
     let (path, geometry_changed, mut warnings, _) = take_design(s, comp, &link, &file, configuration, keep, sync, cmd)?;
+    // Every joint and motion link the relink removed is named, with why.
+    let (removed_joints, removed_motion_links) = records_before.removed(s, &mut warnings);
     // Report the solver's diagnostics and any per-joint frame deviations or occurrence pose
     // displacements caused by the relink. A resolved joint can still bind to the wrong face
     // when a new source reuses the same carried face name; the deviation check catches that.
@@ -7157,9 +7207,81 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
             joint_conflicts,
             joint_deviations,
             moved_occurrences,
+            removed_joints,
+            removed_motion_links,
             param_warnings: Vec::new(),
         },
     )
+}
+
+/// The joints and motion links of the design before a relink, read so the ones it removes can be
+/// named afterwards.
+struct RelinkRecords {
+    /// Each joint: id, name and the occurrences it needs.
+    joints: Vec<(u64, String, Vec<u64>)>,
+    /// Each motion link: its joints and the values of theirs it ties.
+    links: Vec<(u64, usize, u64, usize)>,
+    /// Each joint's values, by name (`angle`, `distance`), as its kind gives them.
+    values: std::collections::BTreeMap<u64, &'static [&'static str]>,
+    occurrences: std::collections::BTreeMap<u64, String>,
+}
+
+impl RelinkRecords {
+    fn of(s: &Session) -> Self {
+        let joints = s.doc.assembly.joints.iter().map(|j| (j.id, j.name.clone(), j.a.occurrences().chain(j.b.occurrences()).collect())).collect();
+        let links = s.doc.assembly.links.iter().map(|l| (l.a, l.ia, l.b, l.ib)).collect();
+        let values = s.doc.assembly.joints.iter().map(|j| (j.id, j.kind.dofs())).collect();
+        let occurrences = s.doc.occurrences.iter().map(|o| (o.id, o.name.clone())).collect();
+        RelinkRecords { joints, links, values, occurrences }
+    }
+
+    /// The joints and motion links that were there before and are gone now, with why. Each is
+    /// named in `warnings` too, unless a warning already says that joint went.
+    fn removed(&self, s: &Session, warnings: &mut Vec<String>) -> (Vec<JointDiagnostic>, Vec<RemovedMotionLink>) {
+        let alive: std::collections::BTreeSet<u64> = s.doc.assembly.joints.iter().map(|j| j.id).collect();
+        let placed: std::collections::BTreeSet<u64> = s.doc.occurrences.iter().map(|o| o.id).collect();
+        let mut joints = Vec::new();
+        for (id, name, needs) in self.joints.iter().filter(|(id, ..)| !alive.contains(id)) {
+            let mut gone: Vec<&str> =
+                needs.iter().filter(|o| !placed.contains(o)).map(|o| self.occurrences.get(o).map_or("an occurrence", String::as_str)).collect();
+            gone.sort_unstable();
+            gone.dedup();
+            let why = if gone.is_empty() {
+                "the linked design no longer has this joint here".to_string()
+            } else {
+                format!("the part it was on ({}) is no longer in the linked design", gone.join(", "))
+            };
+            // The sync of a link that keeps its design's components names those already.
+            let named = format!("joint {name} went with the component it was on");
+            if !warnings.iter().any(|w| w.starts_with(&named)) {
+                warnings.push(format!("joint {name} was removed: {why}"));
+            }
+            joints.push(JointDiagnostic { joint: *id, name: name.clone(), why });
+        }
+        let name_of = |id: u64| self.joints.iter().find(|(j, ..)| *j == id).map_or_else(String::new, |(_, name, _)| name.clone());
+        let now: std::collections::BTreeSet<(u64, usize, u64, usize)> = s.doc.assembly.links.iter().map(|l| (l.a, l.ia, l.b, l.ib)).collect();
+        let mut links = Vec::new();
+        for &(a, ia, b, ib) in &self.links {
+            if now.contains(&(a, ia, b, ib)) {
+                continue;
+            }
+            let (a_name, b_name) = (name_of(a), name_of(b));
+            let lost: Vec<&str> =
+                [(a, a_name.as_str()), (b, b_name.as_str())].into_iter().filter(|(id, _)| !alive.contains(id)).map(|(_, n)| n).collect();
+            let why = if lost.is_empty() {
+                "the linked design no longer has this motion link".to_string()
+            } else {
+                format!("it went with joint {}", lost.join(" and "))
+            };
+            // Two links between the same joints tie different values: name the values too.
+            let value =
+                |joint: u64, i: usize| self.values.get(&joint).and_then(|v| v.get(i)).map_or_else(|| format!("value {i}"), |v| (*v).to_string());
+            let (a_value, b_value) = (value(a, ia), value(b, ib));
+            warnings.push(format!("motion link {a_name} ({a_value}) -> {b_name} ({b_value}) was removed: {why}"));
+            links.push(RemovedMotionLink { a, ia, a_name, b, ib, b_name, why });
+        }
+        (joints, links)
+    }
 }
 
 /// `names: "sync"`: the linked bodies, by position, take the names the new source gives them,
@@ -7612,6 +7734,7 @@ fn relink_placement(
     let old = s.model.state();
     let relink_joints_before = snapshot_relink_joints(s, comp, Some(occurrence));
     let poses_before = snapshot_occurrence_poses(s);
+    let records_before = RelinkRecords::of(s);
     // A joint of this design on an occurrence inside this one is on an occurrence the old link
     // keeps, which the new design does not have: it stays where it is, as a frame on this
     // occurrence, and is named so its face can be picked again.
@@ -7775,6 +7898,7 @@ fn relink_placement(
             })
             .filter_map(|r| r.warning.as_ref().map(|w| format!("`{}` worked before this relink and now warns: {w}", r.name))),
     );
+    let (removed_joints, removed_motion_links) = records_before.removed(s, &mut warnings);
     let (mut joint_errors, joint_conflicts) = joint_diagnostics(s, &mut warnings);
     let joint_deviations = relink_joint_deviations(s, &relink_joints_before, &mut warnings, &mut joint_errors);
     let moved_occurrences = relink_moved_occurrences(s, &poses_before, &mut warnings);
@@ -7793,6 +7917,8 @@ fn relink_placement(
             joint_conflicts,
             joint_deviations,
             moved_occurrences,
+            removed_joints,
+            removed_motion_links,
             param_warnings: Vec::new(),
         },
     )
@@ -8081,6 +8207,17 @@ fn take_design(
     let (_, kept_metadata) = inherit_metadata(s, comp, &metadata);
     warnings.extend(kept_metadata);
     s.refresh();
+    // A face the new design names otherwise (its feature made again, a STEP imported again) is
+    // found again where it was, so a joint on it is not lost; a face that still has its name, or
+    // one with no face where it was, stays as it is.
+    let own: std::collections::BTreeSet<u64> = s.doc.occurrences.iter().filter(|o| s.doc.component_within(o.component, comp)).map(|o| o.id).collect();
+    let found_again = extract::recover_lost_joint_faces(s, &as_it_was, link.feature, &own);
+    if !found_again.is_empty() {
+        warnings.push(format!(
+            "{} named a face the new design calls otherwise: it is on the face at the same place now; check it",
+            found_again.join(", ")
+        ));
+    }
     Ok((path, geometry_changed, warnings, kept))
 }
 

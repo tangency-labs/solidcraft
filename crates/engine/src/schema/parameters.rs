@@ -814,7 +814,12 @@ pub enum ParameterUser {
     /// A sheet metal or plastic rule's value (`kind` says which, `field` which value).
     Rule { kind: String, name: String, field: String },
     /// The plane a canvas lies on (`input` is its label, e.g. `Offset`).
-    Canvas { canvas: u64, name: String, input: String },
+    Canvas {
+        #[schemars(with = "u64")]
+        canvas: solidcraft_doc::ids::ObjectId,
+        name: String,
+        input: String,
+    },
     /// The plane a mirrored occurrence is placed across (`input` is its label, e.g. `Offset`).
     Mirror { occurrence: u64, name: String, input: String },
     /// An occurrence moved by an expression (`input` names the axis, e.g. `translate y`).
@@ -885,14 +890,18 @@ pub struct ParamGraphResult {
     pub param_warnings: Vec<String>,
 }
 
-/// Export the user parameters as CSV or JSON text, and write it to a file when a path is
-/// given. Changes nothing in the design.
+/// Export parameters as CSV or JSON text, and write it to a file when a path is given.
+/// By default the table holds only user parameters, ready for `parameters.import`.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ParamExportParams {
     /// `csv` or `json`, ignoring case. Default: `json` when `path` ends in `.json`, else `csv`.
     #[serde(default)]
     pub format: Option<String>,
+    /// Also report sketch dimensions, named driven dimensions and feature inputs. Adds `source`,
+    /// `owner` (sketch or feature name) and `input` (input label) to each row. Default: false.
+    #[serde(default)]
+    pub include_model: Option<bool>,
     /// A file to write the text to. Default: none is written.
     #[serde(default)]
     pub path: Option<String>,
@@ -907,6 +916,13 @@ pub struct ParamExportResult {
     pub path: Option<String>,
     /// The exported text.
     pub text: String,
+    /// How many dimension parameters (a feature's inputs, a sketch's dimensions) the design has.
+    /// Export writes user parameters only, so none of these is in `text` (#28815).
+    pub not_exported: usize,
+    /// Set when no parameter was written although the design has dimension parameters: why the
+    /// export is empty and what to do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

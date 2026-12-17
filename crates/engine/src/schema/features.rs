@@ -1183,13 +1183,15 @@ pub struct OffsetPlaneParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PlaneAtAngleParams {
-    /// The plane to turn. Omitted with a body edge as `axis`: a flat face that meets the edge, so
-    /// the plane goes through the edge and `angle` is measured from that face (#20233). Omitted with
-    /// a sketch line as `axis`: the plane goes through the line, square to its sketch at 0 (#17274).
+    /// The plane to turn. Omit for an origin, construction or `{origin, dir}` axis to turn XY
+    /// brought onto the current axis (XZ when the sine of the angle to vertical is at most 1e-6).
+    /// This always goes through the axis and excludes `direction_only`. A straight edge needs an
+    /// adjacent flat face along it to measure `angle` from (#20233). A 2D sketch line alone gives
+    /// a plane through the line, square to its sketch at 0° (#17274).
     #[serde(default)]
     pub base: Option<PlaneOrFace>,
     /// The axis it turns about. A picked edge's or face's axis points the way its largest
-    /// component is positive. A sketch line `{sketch, curve}` only with no `base`.
+    /// component is positive. A sketch line `{sketch, curve}` needs `base` if the sketch is 3D.
     pub axis: PlaneAxis,
     /// How far to turn, counterclockwise looking back along `axis`'s direction.
     pub angle: AngleExpr,
@@ -1203,7 +1205,7 @@ pub struct PlaneAtAngleParams {
     pub pivot: Option<GeoRefParam>,
     /// Bring `base` onto the axis first (moved along its normal, tilted when the axis is not
     /// parallel to it), so the plane goes through the whole axis even when it is off the base.
-    /// Not with `direction_only`. Default false: `base` turns about the axis where it is.
+    /// Not with `direction_only`. With an explicit `base`, default false: turn it where it is.
     #[serde(default)]
     pub through_axis: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
@@ -1874,14 +1876,15 @@ pub struct PatternRectangularParams {
     /// What sets the first direction's copies: `count_spacing` (the default: `count1` and
     /// `spacing1`), `count_extent` (`count1` and `extent1`; the spacing is the extent divided by
     /// one less than the count) or `spacing_extent` (`spacing1` and `extent1`; as many copies as
-    /// fit, none past the extent's end) or `count_list` (`count1` and `spacing_list1`).
+    /// fit, none past the extent's end), `count_list` (`count1` and `spacing_list1`), or
+    /// `count_total` (`count1` and `extent1`, including seed width; body or feature seeds).
     #[serde(default, deserialize_with = "pattern_distance1")]
     pub distance1: Option<PatternDistanceParam>,
     /// What sets the second direction's copies, as `distance1`.
     #[serde(default, deserialize_with = "pattern_distance2")]
     pub distance2: Option<PatternDistanceParam>,
     /// The distance from the first copy to the last along the first direction, greater than
-    /// zero, for `count_extent` and `spacing_extent`.
+    /// zero, for `count_extent` and `spacing_extent`; occupied length for `count_total`.
     #[serde(default)]
     pub extent1: Option<LengthExpr>,
     /// The extent along the second direction.
@@ -1928,6 +1931,7 @@ pub struct PatternRectangularParams {
 pub enum PatternDistanceParam {
     CountSpacing,
     CountExtent,
+    CountTotal,
     SpacingExtent,
     CountList,
 }
@@ -1938,7 +1942,7 @@ fn distance_at<'de, D: Deserializer<'de>>(d: D, key: &str) -> Result<Option<Patt
         Value::Null => Ok(None),
         v => serde_json::from_value(v)
             .map(Some)
-            .map_err(|_| D::Error::custom(whole(format!("`{key}` must be count_spacing, count_extent, spacing_extent or count_list")))),
+            .map_err(|_| D::Error::custom(whole(format!("`{key}` must be count_spacing, count_extent, spacing_extent, count_list or count_total")))),
     }
 }
 
@@ -2418,7 +2422,7 @@ fn thread_extent_schema(_: &mut SchemaGenerator) -> Schema {
 /// catalogue's name for one; trimmed, any case), with the handler's message for a name it doesn't
 /// know. Blank text is left out, as the handler leaves it out; a value that isn't text, which the
 /// handler reads as left out, is refused.
-fn thread_series<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+pub(super) fn thread_series<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     match Value::deserialize(d)? {
         Value::Null => Ok(None),
         Value::String(s) if s.trim().is_empty() => Ok(None),
