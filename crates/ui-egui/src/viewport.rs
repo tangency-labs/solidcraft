@@ -1652,6 +1652,8 @@ fn sketch_scene_keys(app: &SolveApp, proj: &Proj, model_key: u64) -> (u64, Optio
     // A sketch's own colour gives way while it is edited, in any view (#18115): the view that does
     // not edit it sees which one is.
     app.session.active_sketch.hash(&mut h);
+    // The sketch a feature window builds from is drawn on top while it is open.
+    app.session.feature_edit_sketch.hash(&mut h);
     (std::sync::Arc::as_ptr(&st) as usize).hash(&mut h);
     // The open sketch follows a dimension's typed value.
     crate::dim_view::preview_solve(app).hash(&mut h);
@@ -1970,7 +1972,7 @@ pub(crate) fn frame_ghost_alpha() -> u8 {
 
 /// A see-through face's alpha for an appearance's opacity, of which the view shows `display`
 /// ([`SolveApp::display_opacity`]).
-fn glass_alpha(opacity: f64, display: f64) -> u8 {
+pub(crate) fn glass_alpha(opacity: f64, display: f64) -> u8 {
     (solidcraft_viewport::glass_alpha(opacity, display) * 255.0).round() as u8
 }
 
@@ -5100,8 +5102,11 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
             strokes.push((segs, sc.color(colour), if cons { 1.2 } else { 2.0 }, haloed));
         }
         // Active sketches retain their existing through-body display. Inactive sketches
-        // can opt into the same behaviour in Preferences.
-        let through = active || app.preferences.reference_geometry_through_bodies;
+        // can opt into the same behaviour in Preferences. The sketch a feature window builds
+        // from (an Extrude's profiles) is drawn on top too while the window is open: its
+        // preview grows from the sketch's plane, and drawn depth-tested the sketch fought with
+        // the preview's faces on that plane or went under them (owner, 0.67).
+        let through = active || app.session.feature_edit_sketch == Some(sid) || app.preferences.reference_geometry_through_bodies;
         let halo = sc.color(c4(tk.sketch_halo));
         for m in &frames {
             for (segs, _, width, _) in strokes.iter().filter(|stroke| stroke.3) {
