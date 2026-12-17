@@ -1368,7 +1368,10 @@ pub(crate) fn put_loop_first(b: &mut Brep, l: LoopId) -> Result<()> {
     let (lu_a, lu_b) = lu1::loop_loopuses(b, l)?;
     let lu_b = lu_b.ok_or_else(|| null("loop without second loop use"))?;
     for lu in [lu_a, lu_b] {
-        let fu = b.loopuse(lu)?.faceuse.ok_or_else(|| broken_link(LU_NO_FU))?;
+        let fu = b
+            .loopuse(lu)?
+            .faceuse
+            .ok_or_else(|| broken_link(LU_NO_FU))?;
         move_loopuse_first(b, fu, lu)?;
     }
     let f = b.loop_(l)?.face;

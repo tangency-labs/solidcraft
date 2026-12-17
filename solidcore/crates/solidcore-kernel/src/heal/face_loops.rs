@@ -85,7 +85,13 @@ fn orientations(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Option<Vec<(LoopI
 /// Whether the orientations are the ones the check wants: the first loop outer
 /// (counter-clockwise), the others inner (clockwise).
 fn as_checked(loops: &[(LoopId, OrientType)]) -> bool {
-    loops.iter().enumerate().all(|(ii, &(_, o))| o == if ii == 0 { OrientType::Same } else { OrientType::Opposite })
+    loops.iter().enumerate().all(|(ii, &(_, o))| {
+        o == if ii == 0 {
+            OrientType::Same
+        } else {
+            OrientType::Opposite
+        }
+    })
 }
 
 /// The edges of the zero-area loop `l` of `f`, when it is a slit: the loop runs along each of
@@ -138,7 +144,9 @@ pub fn heal_face_loops(k: &mut Kernel, b: &mut Brep) -> Result<FaceLoopsHealed> 
             continue;
         }
         let Some(loops) = orientations(k, b, f)? else {
-            healed.refused_faces.push((f, LoopRefusal::OrientationUnknown));
+            healed
+                .refused_faces
+                .push((f, LoopRefusal::OrientationUnknown));
             continue;
         };
         if as_checked(&loops) {
@@ -159,7 +167,9 @@ pub fn heal_face_loops(k: &mut Kernel, b: &mut Brep) -> Result<FaceLoopsHealed> 
             }
         }
         if shared || (!slits.is_empty() && !has_area) {
-            healed.refused_faces.push((f, LoopRefusal::ZeroAreaLoopSharesEdges));
+            healed
+                .refused_faces
+                .push((f, LoopRefusal::ZeroAreaLoopSharesEdges));
             continue;
         }
         if !slits.is_empty() {
@@ -185,17 +195,25 @@ pub fn heal_face_loops(k: &mut Kernel, b: &mut Brep) -> Result<FaceLoopsHealed> 
 
         // 2. The one outer loop, first.
         let Some(loops) = orientations(k, b, f)? else {
-            healed.refused_faces.push((f, LoopRefusal::OrientationUnknown));
+            healed
+                .refused_faces
+                .push((f, LoopRefusal::OrientationUnknown));
             continue;
         };
         if as_checked(&loops) {
             continue;
         }
         if loops.iter().any(|&(_, o)| o == OrientType::Unknown) {
-            healed.refused_faces.push((f, LoopRefusal::ZeroAreaLoopSharesEdges));
+            healed
+                .refused_faces
+                .push((f, LoopRefusal::ZeroAreaLoopSharesEdges));
             continue;
         }
-        let outer: Vec<LoopId> = loops.iter().filter(|&&(_, o)| o == OrientType::Same).map(|&(l, _)| l).collect();
+        let outer: Vec<LoopId> = loops
+            .iter()
+            .filter(|&&(_, o)| o == OrientType::Same)
+            .map(|&(l, _)| l)
+            .collect();
         let outer = match outer.as_slice() {
             [] => {
                 healed.refused_faces.push((f, LoopRefusal::NoOuterLoop));
@@ -203,7 +221,9 @@ pub fn heal_face_loops(k: &mut Kernel, b: &mut Brep) -> Result<FaceLoopsHealed> 
             }
             [one] => *one,
             _ => {
-                healed.refused_faces.push((f, LoopRefusal::SeveralOuterLoops));
+                healed
+                    .refused_faces
+                    .push((f, LoopRefusal::SeveralOuterLoops));
                 continue;
             }
         };

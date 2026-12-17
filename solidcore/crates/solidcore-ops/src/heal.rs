@@ -1297,7 +1297,9 @@ pub struct FaceLoopReport {
 
 fn loop_refusal_text(r: LoopRefusal) -> &'static str {
     match r {
-        LoopRefusal::OrientationUnknown => "the orientation of a loop of the face could not be computed",
+        LoopRefusal::OrientationUnknown => {
+            "the orientation of a loop of the face could not be computed"
+        }
         LoopRefusal::ZeroAreaLoopSharesEdges => "a loop of no area shares edges with other faces",
         LoopRefusal::NoOuterLoop => "no loop of the face runs as an outer loop",
         LoopRefusal::SeveralOuterLoops => "more than one loop of the face runs as an outer loop",
@@ -1376,7 +1378,11 @@ pub fn heal_face_loops(body: &Body, order: &Order) -> Result<(Option<HealedBody>
     };
     report.dropped_loops = healed.dropped_loops.iter().map(|&(_, n)| n).sum();
     report.reordered_faces = healed.reordered_faces.len();
-    report.refused = healed.refused_faces.iter().map(|&(_, r)| format!("face left: {}", loop_refusal_text(r))).collect();
+    report.refused = healed
+        .refused_faces
+        .iter()
+        .map(|&(_, r)| format!("face left: {}", loop_refusal_text(r)))
+        .collect();
     if !healed.edited() {
         report.why_not = Some("no face loop could be healed".into());
         return Ok((None, report));
@@ -1397,11 +1403,17 @@ pub fn heal_face_loops(body: &Body, order: &Order) -> Result<(Option<HealedBody>
         .map(|(class, _)| class)
         .collect();
     if !new.is_empty() {
-        report.why_not = Some(format!("the healed body fails more tests of a kind than the body: {}", new.join(", ")));
+        report.why_not = Some(format!(
+            "the healed body fails more tests of a kind than the body: {}",
+            new.join(", ")
+        ));
         return Ok((None, report));
     }
     if after.failures >= before.failures {
-        report.why_not = Some(format!("the healed body fails {} tests, the body {}", after.failures, before.failures));
+        report.why_not = Some(format!(
+            "the healed body fails {} tests, the body {}",
+            after.failures, before.failures
+        ));
         return Ok((None, report));
     }
     let (record, healed_order) = candidate.to_record()?;
@@ -1413,7 +1425,14 @@ pub fn heal_face_loops(body: &Body, order: &Order) -> Result<(Option<HealedBody>
         .collect::<Option<Vec<usize>>>()
         .ok_or(Error::Exception)?;
     report.kept = true;
-    Ok((Some(HealedBody { body: candidate, record, face_source }), report))
+    Ok((
+        Some(HealedBody {
+            body: candidate,
+            record,
+            face_source,
+        }),
+        report,
+    ))
 }
 
 #[cfg(test)]
