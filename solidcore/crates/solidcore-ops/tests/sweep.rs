@@ -5712,3 +5712,34 @@ fn planar_faces_single_loop_off_origin_sliver_with_sub_tolerance_gap() {
         assert!(chk.is_valid(), "{label}: invalid:\n{}", chk.text);
     }
 }
+
+/// Regression for #33724: lofting two squares with coaxial circular holes must produce a
+/// straight cylindrical hole regardless of where each circle's seam starts or which way
+/// its axis points. Exact volume: `40 * 40 * 20 - pi * 5^2 * 20 = 32000 - 500*pi`.
+#[test]
+fn issue_33724_loft_circular_hole_does_not_twist_with_rotated_seam() {
+    let want_vol = 40.0 * 40.0 * 20.0 - PI * 25.0 * 20.0;
+    let mut s0 = square(-20.0, -20.0, 40.0, 0.0);
+    s0.push(circle([0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], 5.0));
+
+    let (s37, c37) = (37.0_f64.to_radians().sin(), 37.0_f64.to_radians().cos());
+    for (label, top_axis, top_ref) in [
+        ("aligned -Z +X", [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]),
+        ("rotated -Z +Y", [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]),
+        ("rotated +Z +Y", [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+        ("rotated -Z -X", [0.0, 0.0, -1.0], [-1.0, 0.0, 0.0]),
+        ("rotated +Z 37deg", [0.0, 0.0, 1.0], [c37, s37, 0.0]),
+    ] {
+        let mut s1 = square(-20.0, -20.0, 40.0, 20.0);
+        s1.push(circle([0.0, 0.0, 20.0], top_axis, top_ref, 5.0));
+        let body = loft(&[s0.clone(), s1], 1, true)
+            .unwrap_or_else(|e| panic!("{label}: loft failed: {e:?}"));
+        let chk = body.check(CheckLevel::All).unwrap();
+        assert!(chk.is_valid(), "{label}: invalid:\n{}", chk.text);
+        let vol = body.volume(1e-7).unwrap();
+        assert!(
+            (vol - want_vol).abs() <= 1e-6 * want_vol,
+            "{label}: expected straight-hole volume {want_vol:.9}, got {vol:.9}"
+        );
+    }
+}
