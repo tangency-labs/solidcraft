@@ -19695,31 +19695,85 @@ fn smooth_end_across_sloped_step_builds_without_crossed_faces() {
     }
 }
 
+// Test change: an End square to a straight edge preserves its cross-section to the
+// end plane. For exterior turn phi, a round removes r²(tan(phi/2) - phi/2),
+// and a chamfer with setback d removes d² sin(phi)/2. The two disjoint prisms
+// have lengths 16 and 4, with turns atan(3/4) and pi/2; no mitre is needed.
 #[test]
-fn adjacent_rounds_at_four_edge_step_corner_refuse_as_corner_unsupported() {
+fn adjacent_rounds_at_four_edge_step_corner_build_independent_ends() {
+    all_fixes();
+    for mirror in [false, true] {
+        let part = make_sloped_step_part(mirror);
+        let edges = if mirror {
+            [
+                edge_at(&part, [12.0, 0.0, 0.0]),
+                edge_at(&part, [2.0, 0.0, 0.0]),
+            ]
+        } else {
+            [
+                edge_at(&part, [8.0, 0.0, 0.0]),
+                edge_at(&part, [18.0, 0.0, 0.0]),
+            ]
+        };
+        let phi = (0.75_f64).atan();
+        for kind in [Blend::Round, Blend::Chamfer] {
+            for r in [3.0, 5.0, 15.0] {
+                let area = |phi: f64| match kind {
+                    Blend::Round => r * r * ((phi / 2.0).tan() - phi / 2.0),
+                    _ => r * r * phi.sin() / 2.0,
+                };
+                let removed = 16.0 * area(phi) + 4.0 * area(PI / 2.0);
+                for reverse in [false, true] {
+                    let b = part.copy().unwrap();
+                    let picked = if reverse { [edges[1], edges[0]] } else { edges };
+                    let made = blend(&b, kind, &picked, &[r], &[], Corners::Filled).unwrap();
+                    assert_eq!(made.dropped, [false, false]);
+                    assert!(!made.made.is_empty());
+                    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+                    assert!(
+                        (volume(&part) - volume(&b) - removed).abs() < 1e-5,
+                        "mirror={mirror} kind={kind:?} r={r}: {} != {removed}",
+                        volume(&part) - volume(&b)
+                    );
+                    assert_no_crossed_planar_face_loops(&b);
+                }
+            }
+        }
+    }
+}
+
+/// The material/air dual of the sloped step: the same part is a closed cavity in a
+/// larger box. A concave round adds exactly what the convex round removes. The outer
+/// box stays clear of every selected edge, so it contributes no term to this volume.
+#[test]
+fn concave_step_corner_builds_independent_ends() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
     all_fixes();
     let part = make_sloped_step_part(false);
-    let e1 = edge_at(&part, [8.0, 0.0, 0.0]);
-    let e2 = edge_at(&part, [18.0, 0.0, 0.0]);
-    for r in [3.0, 5.0, 15.0] {
-        let b = part.copy().unwrap();
-        let err = blend(&b, Blend::Round, &[e1, e2], &[r, r], &[], Corners::Filled).unwrap_err();
-        match err {
-            Error::CornerUnsupported {
-                why: Some(why),
-                at: Some(at),
-            } => {
-                assert!(
-                    why.contains("two rounds side by side round a vertex of four edges would meet in a step there"),
-                    "r={r}: unexpected reason: {why}"
-                );
-                assert!(
-                    (at[0] - 16.0).abs() < 1e-6 && at[1].abs() < 1e-6 && at[2].abs() < 1e-6,
-                    "r={r}: unexpected location: {at:?}"
-                );
-            }
-            other => panic!("r={r}: expected CornerUnsupported, got {other:?}"),
-        }
+    let cavity = boolean(
+        make_box([-10.0, -90.0, -110.0], [40.0, 160.0, 120.0]).unwrap(),
+        part,
+        BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let edges = [
+        edge_at(&cavity, [8.0, 0.0, 0.0]),
+        edge_at(&cavity, [18.0, 0.0, 0.0]),
+    ];
+    let sizes = [3.0_f64, 1.5_f64];
+    let phi = 0.75_f64.atan();
+    for kind in [Blend::Round, Blend::Chamfer] {
+        let area = |phi: f64, size: f64| match kind {
+            Blend::Round => size * size * ((phi / 2.0).tan() - phi / 2.0),
+            _ => size * size * phi.sin() / 2.0,
+        };
+        let expected = 16.0 * area(phi, sizes[0]) + 4.0 * area(PI / 2.0, sizes[1]);
+        let b = cavity.copy().unwrap();
+        blend(&b, kind, &edges, &sizes, &[], Corners::Filled).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        assert!((volume(&b) - volume(&cavity) - expected).abs() < 1e-5);
+        assert_no_crossed_planar_face_loops(&b);
     }
 }
 
@@ -20506,9 +20560,13 @@ fn a_crease_that_leaves_a_round_before_the_face_between_is_refused_in_words() {
 /// acos(1.5 / 20.056) = 85.7 degrees. Both pieces lie on the one upright line, so on the
 /// sloped face their rounds' rails are upright lines too, r cot(175.7 / 2) = 0.04 r and
 /// r cot(85.7 / 2) = 1.08 r from it: side by side, never crossing. There is no mitre; the
-/// step between the two rounds is not built, and the refusal says so in words.
+/// step consists of two Ends in z = 2.5, with no mitre.
+/// Test change: each upright span removes its constant section up to the floor:
+/// r²(tan(phi/2) - phi/2) for a round, d² sin(phi)/2 for a chamfer.
+/// The turns are atan(0.075) below and pi/2 + atan(0.075) above;
+/// their lengths are 2.5 and 1.5. These derive the removed volume without a replay.
 #[test]
-fn rounds_running_on_into_each_other_past_a_pocket_floor_are_refused_in_words() {
+fn rounds_running_on_into_each_other_past_a_pocket_floor_build_independent_ends() {
     use solidcore_ops::{boolean::boolean, BooleanOp};
     rig_fixes();
     let outline = [
@@ -20543,16 +20601,99 @@ fn rounds_running_on_into_each_other_past_a_pocket_floor_are_refused_in_words() 
         edge_at(&body, [30.0, 15.0, 1.0]),
         edge_at(&body, [30.0, 15.0, 3.0]),
     ];
-    match blend(&body, Blend::Round, &edges, &[0.15], &[], Corners::Filled) {
-        Err(Error::CornerUnsupported {
-            why: Some(why),
-            at: Some(at),
-        }) if why.contains(
-            "two rounds side by side round a vertex of four edges would meet in a step there",
-        ) && at == [30.0, 15.0, 2.5] => {}
-        other => panic!("refused as {other:?}"),
+    for kind in [Blend::Round, Blend::Chamfer] {
+        for reverse in [false, true] {
+            let b = body.copy().unwrap();
+            let picked = if reverse { [edges[1], edges[0]] } else { edges };
+            blend(&b, kind, &picked, &[0.15], &[], Corners::Filled).unwrap();
+            let phi = (0.075_f64).atan();
+            let area = |phi: f64| match kind {
+                Blend::Round => 0.15_f64.powi(2) * ((phi / 2.0).tan() - phi / 2.0),
+                _ => 0.15_f64.powi(2) * phi.sin() / 2.0,
+            };
+            let expected = 2.5 * area(phi) + 1.5 * area(PI / 2.0 + phi);
+            assert!((before - volume(&b) - expected).abs() < 1e-7);
+            assert!(b.check(CheckLevel::All).unwrap().is_valid());
+            assert_no_crossed_planar_face_loops(&b);
+        }
     }
     assert_eq!(volume(&body), before);
+}
+
+/// A half cylinder (x >= 0, radius 10, height 4) whose upper 1.5 keeps only
+/// x + y >= 10. At (0, 10, 2.5) the two upright edges run on with the cylinder
+/// as common support and a planar floor between their different planar walls.
+#[test]
+fn step_corner_on_a_cylinder_builds_independent_ends() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    all_fixes();
+    let half = boolean(
+        make_cylinder([0.0; 3], 10.0, 4.0).unwrap(),
+        make_box([0.0, -11.0, -1.0], [11.0, 22.0, 6.0]).unwrap(),
+        BooleanOp::Intersect,
+    )
+    .unwrap()
+    .unwrap();
+    let triangle = [[0.0, -11.0, 2.5], [21.0, -11.0, 2.5], [0.0, 10.0, 2.5]];
+    let cut: Vec<Curve> = (0..3)
+        .map(|i| Curve::Line {
+            start: triangle[i],
+            end: triangle[(i + 1) % 3],
+        })
+        .collect();
+    let cut = extrude(
+        &cut,
+        [0.0, 0.0, 1.0],
+        2.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let part = boolean(half, cut, BooleanOp::Subtract).unwrap().unwrap();
+    let edges = [
+        edge_at(&part, [0.0, 10.0, 1.0]),
+        edge_at(&part, [0.0, 10.0, 3.0]),
+    ];
+    let r = 0.15;
+    // Green's theorem on V -> P (outer circle), P -> Q (round), Q -> V (wall).
+    // The ball centre is on the circle of radius 10-r and the wall offset inward by r.
+    // For x=0 it is (r, sqrt((10-r)^2-r^2)); for x+y=10 it has sum
+    // 10+sqrt(2)r and that same squared norm. P is its radial projection onto
+    // the outer circle, and Q its foot on the wall. The clockwise loop's signed
+    // area is minus the removed area, with circular arcs integrated exactly.
+    let area = |diagonal: bool| {
+        let root2 = 2.0_f64.sqrt();
+        let sum = 10.0 + root2 * r;
+        let (cx, cy, nx, ny, normal_angle) = if diagonal {
+            let t = ((10.0 - r).powi(2) - sum * sum / 2.0).sqrt();
+            (
+                (sum - root2 * t) / 2.0,
+                (sum + root2 * t) / 2.0,
+                -1.0 / root2,
+                -1.0 / root2,
+                5.0 * PI / 4.0,
+            )
+        } else {
+            (r, ((10.0 - r).powi(2) - r * r).sqrt(), -1.0, 0.0, PI)
+        };
+        let (px, py) = (10.0 * cx / (10.0 - r), 10.0 * cy / (10.0 - r));
+        let (qx, qy) = (cx + r * nx, cy + r * ny);
+        let angle = cy.atan2(cx);
+        -0.5 * (100.0 * (angle - PI / 2.0) + cx * (qy - py) - cy * (qx - px)
+            + r * r * (normal_angle - angle)
+            + 10.0 * qx)
+    };
+    let before = volume(&part);
+    let expected = 2.5 * area(false) + 1.5 * area(true);
+    for reverse in [false, true] {
+        let b = part.copy().unwrap();
+        let picked = if reverse { [edges[1], edges[0]] } else { edges };
+        blend(&b, Blend::Round, &picked, &[r], &[], Corners::Filled).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        assert!((before - volume(&b) - expected).abs() < 1e-7);
+        assert_no_crossed_planar_face_loops(&b);
+    }
 }
 
 /// The blend of radius `r` on `edges` of `body` is refused as a corner not supported, at `at`,
