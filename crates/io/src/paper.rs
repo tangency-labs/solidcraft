@@ -122,7 +122,12 @@ pub fn line_role(kind: ObjectKind, shape: Shape) -> LineRole {
         // Annotation: its lines, leaders and arrowheads, and its words. A feature control frame and
         // a datum feature symbol are annotations too, painted with the dimensions
         // ([`ObjectKind::band`]).
-        ObjectKind::Dimension | ObjectKind::Note | ObjectKind::Balloon | ObjectKind::FeatureFrame | ObjectKind::DatumFeature => match shape {
+        ObjectKind::Dimension
+        | ObjectKind::Note
+        | ObjectKind::Balloon
+        | ObjectKind::WeldSymbol
+        | ObjectKind::FeatureFrame
+        | ObjectKind::DatumFeature => match shape {
             Shape::Text => LineRole::Text,
             Shape::Stroke { .. } | Shape::Fill => LineRole::Line,
             Shape::Picture => LineRole::Ink,
