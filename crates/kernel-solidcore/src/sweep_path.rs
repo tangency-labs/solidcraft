@@ -285,10 +285,7 @@ fn railed_stations(pts: &[Vec3], tangents: &[Vec3], mitre: &[Option<(Vec3, f64)>
         let mut hits = Vec::with_capacity(rails.len());
         for (rail, cursor) in rails.iter().zip(cursors.iter_mut()) {
             let Some((q, at)) = rail_crossing(rail, *p, *t, *cursor, tol) else {
-                let done = 100.0 * i as f64 / pts.len().saturating_sub(1).max(1) as f64;
-                return Err(KernelError::Invalid(format!(
-                    "a guide rail does not reach the path's plane {done:.0}% of the way along it: the rail has to run the whole length of the path"
-                )));
+                return Err(rail_falls_short(rail, pts, tangents, i));
             };
             *cursor = at;
             hits.push(q);
@@ -327,6 +324,45 @@ fn railed_stations(pts: &[Vec3], tangents: &[Vec3], mitre: &[Option<(Vec3, f64)>
         out.push(Station { at: *anchor - st.apply(a0 - s0), m });
     }
     Ok(out)
+}
+
+/// The refusal for a rail that does not meet the plane of station `i`: where the rail ends
+/// between the planes of stations `i - 1` and `i`, how far along the path (in mm) it stops short
+/// of the path's end and how much of the path it covers, never rounded up to the whole path
+/// (solidcraft#33928); otherwise the share of the path whose planes it did reach.
+fn rail_falls_short(rail: &[Vec3], pts: &[Vec3], tangents: &[Vec3], i: usize) -> KernelError {
+    let mut run = Vec::with_capacity(pts.len());
+    let mut total = 0.0;
+    for (k, p) in pts.iter().enumerate() {
+        if let Some(prev) = k.checked_sub(1).and_then(|j| pts.get(j)) {
+            total += prev.dist(*p);
+        }
+        run.push(total);
+    }
+    let tail = "the rail has to run the whole length of the path";
+    let percent = |s: f64| if total > 0.0 { (100.0 * s / total).clamp(0.0, 99.9) } else { 0.0 };
+    // The rail's end, measured from each of the two planes along the path's direction there.
+    let ends_between = i.checked_sub(1).and_then(|h| {
+        let end = *rail.last()?;
+        let along = |k: usize| Some((end - *pts.get(k)?).dot(tangents.get(k)?.normalized()?));
+        let (a, b) = (along(h)?, along(i)?);
+        let (ra, rb) = (*run.get(h)?, *run.get(i)?);
+        (a >= 0.0 && b < 0.0).then(|| ra + (rb - ra) * a / (a - b))
+    });
+    match ends_between {
+        Some(s) => {
+            let short = format!("{:.3}", total - s);
+            let short = short.trim_end_matches('0').trim_end_matches('.');
+            KernelError::Invalid(format!(
+                "a guide rail stops {short} mm short of the path's end (it reaches the path's plane {:.1}% of the way along it): {tail}",
+                percent(s)
+            ))
+        }
+        None => {
+            let reached = i.checked_sub(1).and_then(|h| run.get(h)).copied().unwrap_or(0.0);
+            KernelError::Invalid(format!("a guide rail reaches the path's plane only {:.1}% of the way along it: {tail}", percent(reached)))
+        }
+    }
 }
 
 /// How guide rails turn and size a section (by columns): the way `along` (unit) turns onto
