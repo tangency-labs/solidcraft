@@ -5412,6 +5412,45 @@ mod importers {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// An Insert Design refused once it has run (a virtual component holds nothing, which is
+    /// checked after the command) leaves Update Links no permission for the file it named, whether
+    /// it reused a link or read the file for a new one; what was allowed before stays allowed.
+    #[test]
+    fn an_insert_refused_after_it_ran_allows_update_links_nothing() {
+        let (mut s, root) = installed("refused-consent", &[("smp", &["smp"], false)]);
+        let file = put(&root, "bracket.smp", &sized_design(10.0));
+        let other = put(&root, "other.smp", &sized_design(20.0));
+        let insert = "component.insert_design";
+        let comp = s.execute(insert, &json!({"path": file})).unwrap()["component"].as_u64().unwrap();
+        s.execute("component.create", &json!({"name": "Tape", "virtual": true})).unwrap();
+        // As after reopening the design, no file has been selected in this session.
+        s.plugin_state.linked_files.clear();
+        let design = s.doc.to_json();
+        let mut granted = Vec::new();
+        for refused in [json!({"path": file, "reuse": true, "parent": "Tape"}), json!({"path": other, "parent": "Tape"})] {
+            let why = s.execute(insert, &refused).unwrap_err().to_string();
+            assert!(why.contains("virtual component"), "{refused}: {why}");
+            assert_eq!(s.doc.to_json(), design, "{refused}");
+            granted.push(std::mem::take(&mut s.plugin_state.linked_files).len());
+        }
+        assert_eq!(granted, [0, 0], "files allowed by the refused reuse and by the refused new link");
+        std::fs::write(&file, sized_design(30.0)).unwrap();
+        for refused in [json!({"path": file, "reuse": true, "parent": "Tape"}), json!({"path": other, "parent": "Tape"})] {
+            s.execute(insert, &refused).unwrap_err();
+            let again = s.execute("component.update_links", &json!({"component": comp})).unwrap_err().to_string();
+            assert!(again.contains("outside the design's folder"), "{refused}: {again}");
+        }
+        // A file selected by an insert that went through stays allowed when a later one is refused.
+        s.execute(insert, &json!({"path": file, "reuse": true})).unwrap();
+        let allowed = s.plugin_state.linked_files.clone();
+        assert_eq!(allowed.len(), 1);
+        s.execute(insert, &json!({"path": other, "parent": "Tape"})).unwrap_err();
+        assert_eq!(s.plugin_state.linked_files, allowed);
+        let updated = s.execute("component.update_links", &json!({"component": comp})).unwrap();
+        assert_eq!(updated["updated"].as_array().map(Vec::len), Some(1), "{updated}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// A design that came from elsewhere may name any file: an importer's link outside the design's
     /// folder is not read, not even hashed, and no plugin runs, until its folder is allowed.
     #[test]
