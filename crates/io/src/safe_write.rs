@@ -460,7 +460,7 @@ fn document_portal_grant_parent(path: &Path, runtime_dir: Option<&Path>) -> bool
 /// Write `bytes` directly to `path`, for virtual filesystems like the XDG document portal
 /// that refuse creating temporary files beside the target (#23097).
 fn write_in_place(path: &Path, bytes: &[u8], report: bool) -> std::io::Result<fs::File> {
-    // Opening the portal file truncates it. This is the last safe point to cancel.
+    // Decide atomically with Cancel before opening the file, which truncates it.
     if solidcraft_kernel::watch::current().is_some_and(|watch| !watch.begin_commit()) {
         return Err(cancelled_error());
     }
@@ -877,10 +877,15 @@ pub fn create_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
     crate::vfs::check_not_read_only(&path.to_string_lossy())?;
     if is_document_portal(path) {
-        if fs::symlink_metadata(path).is_ok() {
-            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "destination already exists"));
+        // A selected-sheet export creates each file exclusively. It must finish an open
+        // file, but cancellation still applies to the remaining sheets in the same job.
+        // Never put the whole batch into the irreversible replacement state.
+        if cancelled() {
+            return Err(cancelled_error());
         }
-        return write_in_place(path, bytes, false).map(drop);
+        let mut f = OpenOptions::new().write(true).create_new(true).open(path)?;
+        write_chunks(&mut f, bytes, false, Destination::InPlace)?;
+        return flush(&f);
     }
     let tmp = temp_beside(path, "create");
     write_synced(&tmp, bytes, false, None)?;
@@ -2227,6 +2232,26 @@ mod tests {
         result.unwrap();
         assert_eq!(watch.reported.lock().unwrap().first(), Some(&("writing", CHUNK, bytes.len())));
         assert_eq!(fs::read(&path).unwrap(), bytes);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_portal_sheet_batch_can_stop_after_publishing_the_first_new_file() {
+        let directory = fresh_dir("portal-sheet-batch");
+        let first = directory.join("1.svg");
+        let second = directory.join("2.svg");
+        let progress = std::sync::Arc::new(solidcraft_doc::progress::Progress::default());
+        SIMULATE_PORTAL.with(|p| p.set(true));
+        let result = solidcraft_doc::progress::watch(progress.clone(), || {
+            create_atomic(&first, b"first sheet")?;
+            progress.cancel();
+            create_atomic(&second, b"second sheet")
+        });
+        SIMULATE_PORTAL.with(|p| p.set(false));
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+        assert!(progress.is_cancelled());
+        assert_eq!(fs::read(&first).unwrap(), b"first sheet");
+        assert!(!second.exists());
         fs::remove_dir_all(directory).unwrap();
     }
 

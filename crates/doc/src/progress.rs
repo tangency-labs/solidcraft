@@ -89,8 +89,8 @@ impl Progress {
     pub fn is_committing(&self) -> bool {
         self.state.load(Ordering::Relaxed) == COMMITTING
     }
-    /// Save All reuses one progress handle. After the previous file is complete, the next
-    /// file can be cancelled again. Never clear a cancellation that already won.
+    /// Save All and linked drawings share one progress handle across files. The next file
+    /// can be cancelled once the previous one is complete. Never clear an accepted cancel.
     pub fn next_save(&self) {
         let _ = self.state.compare_exchange(COMMITTING, RUNNING, Ordering::Relaxed, Ordering::Relaxed);
     }
