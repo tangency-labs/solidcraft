@@ -176,7 +176,15 @@ fn paragraph_settings_go_on_each_paragraph_the_selection_touches() {
 #[test]
 fn the_box_is_coloured_by_stretches_of_one_style() {
     let spans = spans(&two_lines(), &name);
-    let want = [(0..4, bold(), false), (4..6, plain(), false), (6..12, plain(), true), (12..15, plain(), false), (15..16, plain(), false), (16..22, plain(), false), (22..29, plain(), true)];
+    let want = [
+        (0..4, bold(), false),
+        (4..6, plain(), false),
+        (6..12, plain(), true),
+        (12..15, plain(), false),
+        (15..16, plain(), false),
+        (16..22, plain(), false),
+        (22..29, plain(), true),
+    ];
     let got: Vec<_> = spans.iter().map(|s| (s.chars.clone(), s.style, s.field)).collect();
     assert_eq!(got, want);
 }
