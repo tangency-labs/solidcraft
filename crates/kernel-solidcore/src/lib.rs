@@ -552,6 +552,8 @@ pub use ops::behind_planes_with;
 pub use ops::half_space;
 pub use ops::half_space_body_sized;
 pub use ops::half_space_body_sized_with;
+pub use ops::half_space_part;
+pub use ops::half_space_part_with;
 pub use ops::half_space_with;
 pub use ops::intersect_prism;
 pub use ops::join_apart;

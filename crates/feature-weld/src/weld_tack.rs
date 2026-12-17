@@ -57,7 +57,7 @@ use std::f64::consts::{FRAC_PI_2, TAU};
 use cad_values::Plane;
 use solidcraft_geom::PlaneGeom;
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
-use solidcraft_kernel::{Body, BoolOp, KernelError, PointClass, SectionNearest, affine, half_space};
+use solidcraft_kernel::{Body, BoolOp, KernelError, PointClass, SectionNearest, affine, half_space_part};
 
 use crate::weld_joints::FoundJoint;
 use crate::weld_seam::{add, len, scale, sub};
@@ -464,7 +464,7 @@ fn dome(joint: &TackJoint, path: &Path, i: usize, s: f64, length: f64, r: f64, t
         }
         // the flat face's plane; keep the side its outward normal points to
         let plane = Plane::from_normal(foot.into(), n).ok_or(TackRefusal::Invalid("a face's plane the kernel cannot make"))?;
-        body = half_space(&body, &plane, true)?.0.ok_or(TackRefusal::Buried { tack: i })?;
+        body = half_space_part(&body, &plane, true)?.ok_or(TackRefusal::Buried { tack: i })?;
     }
     let lumps = body.lumps()?;
     if lumps.len() > 1 {
