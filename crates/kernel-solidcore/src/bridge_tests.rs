@@ -536,3 +536,127 @@ fn the_solid_of_two_cylinders_joined_by_a_blend_shells() {
     let grown = crate::offset_solid(&solid, 3.0, false).unwrap_or_else(|e| panic!("outward: {e}"));
     assert_eq!((grown.face_count(), grown.edge_count(), grown.vertex_count()), (5, 7, 4), "outward");
 }
+
+/// `n` points along `f` over [0, 1].
+fn path(n: usize, f: impl Fn(f64) -> Vec3) -> Vec<Vec3> {
+    (0..n).map(|i| f(i as f64 / (n - 1) as f64)).collect()
+}
+
+/// The point a fraction `f` of the way along the polyline `p` by arclength, and the direction
+/// the polyline runs there.
+fn along_polyline(p: &[Vec3], f: f64) -> (Vec3, Vec3) {
+    let s: Vec<f64> = std::iter::once(0.0).chain(p.windows(2).scan(0.0, |s, w| Some(*s + w[0].dist(w[1])).inspect(|x| *s = *x))).collect();
+    let at = |f: f64| {
+        let target = f.clamp(0.0, 1.0) * s[s.len() - 1];
+        let k = s.partition_point(|x| *x < target).clamp(1, p.len() - 1);
+        p[k - 1] + (p[k] - p[k - 1]) * ((target - s[k - 1]) / (s[k] - s[k - 1]))
+    };
+    (at(f), (at(f + 1e-4) - at(f - 1e-4)).normalized().unwrap())
+}
+
+/// How far each pair's chord leans off square to the chains' mean direction, in degrees, with
+/// the mean arclength of the pair.
+fn leans(a: &[Vec3], b: &[Vec3], pairs: &[[f64; 2]]) -> Vec<(f64, f64)> {
+    let length = |p: &[Vec3]| p.windows(2).map(|w| w[0].dist(w[1])).sum::<f64>();
+    let (la, lb) = (length(a), length(b));
+    pairs
+        .iter()
+        .map(|[fa, fb]| {
+            let ((pa, ta), (pb, tb)) = (along_polyline(a, *fa), along_polyline(b, *fb));
+            let chord = pb - pa;
+            let off = chord.dot((ta + tb).normalized().unwrap()) / chord.len();
+            (0.5 * (fa * la + fb * lb), off.clamp(-1.0, 1.0).det_asin().to_degrees().abs())
+        })
+        .collect()
+}
+
+#[test]
+fn square_pairs_meet_straight_across_and_pin_the_ends() {
+    // Two parallel lines 3 apart, the second starting 5 before the first and ending 2 short of it
+    // (and the same with the two swapped): away from the ends the pairs run straight across,
+    // within the run-outs of three times each overhang they swing to pair the ends.
+    let a = path(2049, |f| Vec3::new(100.0 * f, 0.0, 0.0));
+    let b = path(2049, |f| Vec3::new(-5.0 + 103.0 * f, 3.0, 0.0));
+    for (a, b) in [(&a, &b), (&b, &a)] {
+        let pairs = square_pairs(a, b, 41).unwrap();
+        assert_eq!((pairs[0], pairs[40]), ([0.0, 0.0], [1.0, 1.0]), "the ends pair");
+        assert!(pairs.windows(2).all(|w| w[1][0] > w[0][0] && w[1][1] > w[0][1]), "both chains' fractions rise strictly: {pairs:?}");
+        let total = 0.5 * (100.0 + 103.0);
+        for (m, lean) in leans(a, b, &pairs) {
+            if m > 15.0 && m < total - 6.0 {
+                assert!(lean < 1e-6, "square across at {m}: {lean}° off");
+            }
+        }
+    }
+}
+
+#[test]
+fn square_pairs_meet_a_step_on_one_side_straight_across() {
+    // A line, and beside it 3 away one that climbs 2 between x = 40 and 44: the climbing chain is
+    // longer, so equal fractions pair points that drift apart along x after the step. Square
+    // pairs stay square across it.
+    let a = path(2049, |f| Vec3::new(100.0 * f, 0.0, 0.0));
+    let b = path(2049, |f| {
+        let x = 100.0 * f;
+        let u = ((x - 40.0) / 4.0).clamp(0.0, 1.0);
+        Vec3::new(x, 3.0, 2.0 * u * u * (3.0 - 2.0 * u))
+    });
+    let worst = |pairs: &[[f64; 2]]| leans(&a, &b, pairs).iter().map(|(_, l)| *l).fold(0.0f64, f64::max);
+    let even: Vec<[f64; 2]> = (0..161).map(|i| [i as f64 / 160.0; 2]).collect();
+    let square = square_pairs(&a, &b, 161).unwrap();
+    assert!(worst(&even) > 2.0, "equal fractions lean after the step: {}°", worst(&even));
+    assert!(worst(&square) < 0.5, "square pairs: {}°", worst(&square));
+}
+
+#[test]
+fn a_blend_between_rims_of_unequal_length_meets_them_straight_across() {
+    // Two boxes 3 apart in x, the second 2 lower and starting 5 further back in y: its rim is
+    // 105 long, the first's 100. Past the run-out of three times that overhang each station
+    // pairs points level in y, so every cross-section is the same S in the xz plane, chord
+    // (3, 0, -2), leaving each top face at speed (1 + 2) chord / 3 (crown 2): both ends then
+    // bend at 4 / (3 h^2) with h = chord / 3, which is 12 / 13 per mm, a roll radius of 1.083.
+    // The rims may run either way: stations 7 to 33 are clear of a run-out at either end.
+    let a = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 100.0, 10.0)).unwrap();
+    let b = box_solid(Vec3::new(13.0, -5.0, 0.0), Vec3::new(23.0, 100.0, 8.0)).unwrap();
+    let (made, gap) =
+        blend_between(&a, &[Vec3::new(10.0, 50.0, 10.0)], &b, &[Vec3::new(13.0, 50.0, 8.0)], [Continuity::G1; 2], [2.0, 2.0], None, None, 41, false)
+            .unwrap();
+    assert!(gap < 1e-9, "straight rims: {gap}");
+    let (surf, [[u0, u1], [v0, v1]]) = the_face(&made).unwrap();
+    let want = 12.0 / 13.0;
+    for k in 7..=33 {
+        let u = u0 + (u1 - u0) * k as f64 / 40.0;
+        let (pa, pb) = (surf.point([u, v0]).unwrap(), surf.point([u, v1]).unwrap());
+        assert!((pa.y - pb.y).abs() < 1e-6, "station {k} pairs y = {} with y = {}", pa.y, pb.y);
+        let (bend_a, bend_b) = (section_at(&made, u).2.len(), section_end_at(&made, u).2.len());
+        for bend in [bend_a, bend_b] {
+            assert!((bend - want).abs() < 1e-3 * want, "station {k}: the ends bend at {bend_a} and {bend_b} per mm, {want} square across");
+        }
+    }
+}
+
+#[test]
+fn square_pairs_keep_both_chains_moving_through_a_fold() {
+    // Beside a line, one 3 away that climbs 2 over 1: tighter than the gap, so a point near the
+    // climb has up to four square partners. The pairs run through the middle of the fold with each
+    // chain moving at least a quarter as fast as the other, never standing still, and straight
+    // across 2 either side of it.
+    let a = path(2049, |f| Vec3::new(100.0 * f, 0.0, 0.0));
+    let b = path(2049, |f| {
+        let x = 100.0 * f;
+        let u = (x - 40.0).clamp(0.0, 1.0);
+        Vec3::new(x, 3.0, 2.0 * u * u * (3.0 - 2.0 * u))
+    });
+    let pairs = square_pairs(&a, &b, 161).unwrap();
+    let length = |p: &[Vec3]| p.windows(2).map(|w| w[0].dist(w[1])).sum::<f64>();
+    let (la, lb) = (length(&a), length(&b));
+    for w in pairs.windows(2) {
+        let (da, db) = ((w[1][0] - w[0][0]) * la, (w[1][1] - w[0][1]) * lb);
+        assert!(da > 0.0 && db > 0.0 && da.min(db) > 0.24 * da.max(db), "both chains move: {da} and {db}");
+    }
+    for ((_, lean), [fa, _]) in leans(&a, &b, &pairs).iter().zip(&pairs) {
+        let x = 100.0 * fa;
+        let most = if (x - 40.5).abs() > 2.5 { 1e-6 } else { 15.0 };
+        assert!(*lean < most, "at x = {x}: {lean}° off square");
+    }
+}

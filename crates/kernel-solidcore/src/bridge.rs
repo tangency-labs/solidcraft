@@ -224,6 +224,13 @@ impl ChainLine {
         (0..count).map(|i| self.at(start + sign * total * i as f64 / (count.max(2) - 1) as f64)).collect()
     }
 
+    /// The stations of an open chain at `fractions` of its length, run from its start or, with
+    /// `backwards`, from its end.
+    fn stations_at(&self, fractions: &[f64], backwards: bool) -> Result<Vec<Station>> {
+        let total = self.length();
+        fractions.iter().map(|f| self.at(if backwards { total * (1.0 - f) } else { total * f })).collect()
+    }
+
     /// The chain edges `p` (a station on chain edge `edge`) lies on: that edge, and the edge before
     /// or after it when `p` is on the vertex they share.
     fn edges_at(&self, p: Vec3, edge: usize) -> [Option<usize>; 3] {
@@ -890,11 +897,7 @@ fn pair_with(a: &[Station], line: &ChainLine, seam: Option<Vec3>) -> Result<Vec<
         Ok((best.0, best.1))
     };
     if !line.closed {
-        let backwards = match seam {
-            Some(p) => line.start_at_seam(p).1,
-            None => cost(0.0, true)? < cost(0.0, false)?,
-        };
-        return line.stations(count, 0.0, backwards);
+        return line.stations(count, 0.0, open_backwards(a, line, seam)?);
     }
     let total = line.length();
     let spacing = total / (count.max(2) - 1) as f64;
@@ -940,13 +943,177 @@ fn pair_with(a: &[Station], line: &ChainLine, seam: Option<Vec3>) -> Result<Vec<
     line.stations(count, start, backwards)
 }
 
+/// Whether the open chain `line` runs backwards to pair with the first chain's `a` stations: from
+/// the end `seam` is nearer, or else the way that puts its stations nearer their partners.
+fn open_backwards(a: &[Station], line: &ChainLine, seam: Option<Vec3>) -> Result<bool> {
+    if let Some(p) = seam {
+        return Ok(line.start_at_seam(p).1);
+    }
+    let cost = |backwards: bool| -> Result<f64> { Ok(line.stations(a.len(), 0.0, backwards)?.iter().zip(a).map(|(q, p)| p.p.dist(q.p)).sum()) };
+    Ok(cost(true)? < cost(false)?)
+}
+
+/// Points along each open chain for pairing its stations, in the order the chain runs.
+const PAIRING_SAMPLES: usize = 2049;
+/// Cells of mean arclength the pairing is shaped on.
+const PAIRING_CELLS: usize = 4096;
+/// How fast one chain's arclength may run ahead of the other's, per unit of their mean: 1.2 keeps
+/// each chain moving at least a quarter as fast as the other.
+const PAIRING_SLOPE: f64 = 1.2;
+
+/// The square partner on `b` of each point of `a` that has one, as (arclength on `a`, on `b`):
+/// the point of `b` whose chord from it runs square to the two chains' mean direction there.
+/// `da`, `db` are the chains' directions at their points, `sa`, `sb` the arclengths.
+fn square_partners(a: &[Vec3], da: &[Vec3], sa: &[f64], b: &[Vec3], db: &[Vec3], sb: &[f64]) -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
+    let mut j = 0;
+    for ((p, d), &s) in a.iter().zip(da).zip(sa) {
+        let off = |k: usize| -> Option<f64> { Some((*b.get(k)? - *p).dot(*d + *db.get(k)?)) };
+        while off(j + 1).is_some_and(|x| x <= 0.0) {
+            j += 1;
+        }
+        let (Some(f0), Some(f1), Some(&t0), Some(&t1)) = (off(j), off(j + 1), sb.get(j), sb.get(j + 1)) else { continue };
+        if f0 <= 0.0 {
+            out.push((s, t0 + (t1 - t0) * f0 / (f0 - f1)));
+        }
+    }
+    out
+}
+
+/// `count` stations paired across two open chains, as fractions of each one's length: `a` and `b`
+/// are points along the chains in the order each runs. Each pair's chord runs square to the
+/// chains' mean direction there, so a chain that turns or climbs where the other does not still
+/// meets it straight across; equal fractions pair points that drift apart along the chains. Where
+/// a chain bends tighter than the gap, its square partners fold back on the other chain: there
+/// one chain runs ahead of the other no faster than [`PAIRING_SLOPE`] allows, through the middle
+/// of the fold. The first points pair, and the last: where one chain runs on past the other, the
+/// pairs swing from square to those ends over three times the overhang. The stations are even in
+/// the longer of the two chains' steps, so neither chain's spacing passes the even one, and each
+/// chain's fractions rise strictly. `None` when the chains do not run side by side.
+fn square_pairs(a: &[Vec3], b: &[Vec3], count: usize) -> Option<Vec<[f64; 2]>> {
+    let along = |p: &[Vec3]| -> Vec<f64> {
+        std::iter::once(0.0)
+            .chain(p.windows(2).scan(0.0, |s, w| {
+                *s += w.first().zip(w.get(1)).map_or(0.0, |(x, y)| x.dist(*y));
+                Some(*s)
+            }))
+            .collect()
+    };
+    let directions = |p: &[Vec3]| -> Option<Vec<Vec3>> {
+        (0..p.len()).map(|i| (*p.get((i + 1).min(p.len().saturating_sub(1)))? - *p.get(i.saturating_sub(1))?).normalized()).collect()
+    };
+    let (sa, sb) = (along(a), along(b));
+    let (la, lb) = (*sa.last()?, *sb.last()?);
+    let (da, db) = (directions(a)?, directions(b)?);
+    if count < 2 || !(la > 0.0 && lb > 0.0) {
+        return None;
+    }
+    // Square partners found from both chains, as (mean arclength, how far `b`'s arclength runs
+    // ahead of `a`'s): a fold shows as several values at one mean.
+    let mut square: Vec<(f64, f64)> = square_partners(a, &da, &sa, b, &db, &sb)
+        .into_iter()
+        .chain(square_partners(b, &db, &sb, a, &da, &sa).into_iter().map(|(t, s)| (s, t)))
+        .map(|(s, t)| (0.5 * (s + t), t - s))
+        .collect();
+    square.sort_by(|x, y| x.0.total_cmp(&y.0));
+    if square.len() < 2 {
+        return None;
+    }
+    let (&(m0, d0), &(m1, d1)) = (square.first()?, square.last()?);
+    let ahead = |m: f64| -> Option<f64> {
+        if m <= m0 {
+            return Some(d0);
+        }
+        if m >= m1 {
+            return Some(d1);
+        }
+        let k = square.partition_point(|x| x.0 < m).clamp(1, square.len() - 1);
+        let (&(ma, xa), &(mb, xb)) = (square.get(k - 1)?, square.get(k)?);
+        Some(if mb > ma { xa + (xb - xa) * (m - ma) / (mb - ma) } else { xa })
+    };
+    let total = 0.5 * (la + lb);
+    let (lead_in, lead_out) = (-d0, lb - la - d1);
+    let (run_in, run_out) = (3.0 * lead_in.abs(), 3.0 * lead_out.abs());
+    if run_in + run_out >= total {
+        return None;
+    }
+    let ease = |x: f64| {
+        let x = x.clamp(0.0, 1.0);
+        x * x * (3.0 - 2.0 * x)
+    };
+    let swing = |x: f64, run: f64| if run > 0.0 { ease(x / run) } else { 1.0 };
+    let cell = total / PAIRING_CELLS as f64;
+    let target: Vec<f64> = (0..=PAIRING_CELLS)
+        .map(|k| {
+            let m = cell * k as f64;
+            Some(ahead(m)? + lead_in * (1.0 - swing(m, run_in)) + lead_out * (1.0 - swing(total - m, run_out)))
+        })
+        .collect::<Option<_>>()?;
+    // The mean of the highest curve under the target and the lowest over it whose slope stays
+    // within the limit: the target itself where it is that gentle, the middle of a fold where not.
+    let rise = PAIRING_SLOPE * cell;
+    let (mut under, mut over) = (target.clone(), target);
+    let n = under.len();
+    for pass in [false, true] {
+        let order: Vec<usize> = if pass { (0..n - 1).rev().collect() } else { (1..n).collect() };
+        for k in order {
+            let near = if pass { k + 1 } else { k - 1 };
+            let (Some(&u), Some(&o)) = (under.get(near), over.get(near)) else { continue };
+            if let Some(x) = under.get_mut(k) {
+                *x = x.min(u + rise);
+            }
+            if let Some(x) = over.get_mut(k) {
+                *x = x.max(o - rise);
+            }
+        }
+    }
+    let mut d: Vec<f64> = under.iter().zip(&over).map(|(u, o)| 0.5 * (u + o)).collect();
+    let (e0, e1) = (-*d.first()?, lb - la - *d.last()?);
+    for (k, x) in d.iter_mut().enumerate() {
+        let f = k as f64 / PAIRING_CELLS as f64;
+        *x += e0 * (1.0 - f) + e1 * f;
+    }
+    // The longer of the two chains' steps along the cells, summed.
+    let w: Vec<f64> = std::iter::once(0.0)
+        .chain(d.windows(2).scan(0.0, |w, pair| {
+            let step = pair.first().zip(pair.get(1)).map_or(cell, |(x, y)| 0.5 * (y - x));
+            *w += (cell - step).abs().max((cell + step).abs());
+            Some(*w)
+        }))
+        .collect();
+    let longest = *w.last()?;
+    let mut out = Vec::with_capacity(count);
+    let (mut prev_s, mut prev_t) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for i in 0..count {
+        let target = longest * i as f64 / (count - 1) as f64;
+        let k = w.partition_point(|x| *x < target).clamp(1, n - 1);
+        let (&wa, &wb, &xa, &xb) = (w.get(k - 1)?, w.get(k)?, d.get(k - 1)?, d.get(k)?);
+        let f = if wb > wa { ((target - wa) / (wb - wa)).clamp(0.0, 1.0) } else { 0.0 };
+        let (m, x) = (cell * ((k - 1) as f64 + f), xa + (xb - xa) * f);
+        let (s, t) = if i == 0 {
+            (0.0, 0.0)
+        } else if i + 1 == count {
+            (la, lb)
+        } else {
+            ((m - 0.5 * x).clamp(0.0, la), (m + 0.5 * x).clamp(0.0, lb))
+        };
+        if !(s > prev_s && t > prev_t) {
+            return None;
+        }
+        (prev_s, prev_t) = (s, t);
+        out.push([s / la, t / lb]);
+    }
+    Some(out)
+}
+
 /// A blend surface between two picked edge chains of two bodies: the surfaces the blend leaves
 /// and arrives at are the faces the chains bound (along each edge, the best-facing one), and each
 /// side repeats that surface up to its requested continuity. Each side leaves its face square to
 /// the chain, on the side towards the other chain, so the blend carries the face on past its edge
-/// and its ends meet faces that run square to the chains without a corner. Two closed chains blend
-/// station to station from their seams — `seam` (a point on each chain) when given, otherwise the
-/// pairing that keeps the blend from twisting; a closed chain does not blend to an open one.
+/// and its ends meet faces that run square to the chains without a corner. Two open chains pair
+/// their stations square across (`square_pairs`), end to end, unless `align` leans them. Two closed chains blend station to
+/// station from their seams — `seam` (a point on each chain) when given, otherwise the pairing
+/// that keeps the blend from twisting; a closed chain does not blend to an open one.
 /// `align` sets the direction each side leaves in instead (points in world space, projected into
 /// the face); `crown` how full each side is; `stitch` sews the blend to its two bodies where their
 /// boundaries meet. The reply's `gap`, if any, is the largest sampled distance from the blend
@@ -990,9 +1157,30 @@ pub fn blend_between(
     let faces_b = support_faces(record_b, &chain_b, leave_b, b.size())?;
     let (start_a, backwards_a) = seam.map_or((0.0, false), |[p, _]| line_a.start_at_seam(p));
     let leave = |direction: Vec3| if align.is_some() { Leave::Along(direction) } else { Leave::Across(direction) };
+    let seam_b = seam.map(|[_, q]| q);
+    // Two open chains blended square to their edges pair square across; `align` leans the pairs.
+    let square = if line_a.closed || align.is_some() {
+        None
+    } else {
+        let backwards_b = open_backwards(&line_a.stations(samples, start_a, backwards_a)?, &line_b, seam_b)?;
+        let points = |line: &ChainLine, backwards: bool| -> Result<Vec<Vec3>> {
+            Ok(line.stations(PAIRING_SAMPLES, 0.0, backwards)?.iter().map(|s| s.p).collect())
+        };
+        Some((points(&line_a, backwards_a)?, points(&line_b, backwards_b)?, backwards_b))
+    };
     let build = |count: usize| -> Result<(Body, f64)> {
-        let stations_a = line_a.stations(count, start_a, backwards_a)?;
-        let stations_b = pair_with(&stations_a, &line_b, seam.map(|[_, q]| q))?;
+        let pairs = square.as_ref().and_then(|(pa, pb, backwards_b)| square_pairs(pa, pb, count).map(|pairs| (pairs, *backwards_b)));
+        let (stations_a, stations_b) = match pairs {
+            Some((pairs, backwards_b)) => (
+                line_a.stations_at(&pairs.iter().map(|[f, _]| *f).collect::<Vec<_>>(), backwards_a)?,
+                line_b.stations_at(&pairs.iter().map(|[_, f]| *f).collect::<Vec<_>>(), backwards_b)?,
+            ),
+            None => {
+                let stations_a = line_a.stations(count, start_a, backwards_a)?;
+                let stations_b = pair_with(&stations_a, &line_b, seam_b)?;
+                (stations_a, stations_b)
+            }
+        };
         let frames_a = frames_on(record_a, &faces_a, &stations_a, &line_a, leave(leave_a))?;
         let frames_b = frames_on(record_b, &faces_b, &stations_b, &line_b, leave(leave_b))?;
         let made = bridge_round(&frames_a, &frames_b, orders, crown, line_a.closed)?;
