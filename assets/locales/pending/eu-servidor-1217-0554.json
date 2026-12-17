@@ -7,7 +7,7 @@
     "cmd.parts_hole_size": "Zulo baterako tamaina",
     "cmd.select_dimensions_on_click": "Erakutsi kotak klik egitean",
     "cmd.surface_rebuild": "Berreraiki gainazala",
-    "diagnostic.bom_missing_suppressions": "Ez dira erregistratu `{design}` diseinu estekatuko pieza ezkutatuak. Baliteke zerrenda honek zenbatzea. Exekutatu Eguneratu estekak diseinua berriz irakurtzeko.",
+    "diagnostic.bom_missing_suppressions": "Ez dira erregistratu `{design}` diseinu estekatuko desaktibatutako piezak. Baliteke zerrenda honek zenbatzea. Exekutatu Eguneratu estekak diseinua berriz irakurtzeko.",
     "diagnostic.thread_flat_face": "Hariak zulo baten edo ardatz baten pareta biribila behar du; aurpegi honetan hariztatutako zulo bat egiteko, erabili Zuloa hariarekin.",
     "dialog.intended_heading": "Nahita",
     "dialog.intended_mark": "Markatu nahita bezala",
