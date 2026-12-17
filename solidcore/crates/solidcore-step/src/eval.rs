@@ -95,6 +95,11 @@ const FLOAT_FLOOR: f64 = 1e-12;
 /// `tolerance` is raised to [`FLOAT_FLOOR`] times the largest coordinate (at least 1).
 fn ends_meet(knots: &[f64], degree: usize, lines: &[Vec<[f64; 4]>], across: Option<(&[f64], usize)>, tolerance: f64) -> Option<Logical> {
     let n = lines.first()?.len();
+    // The bound below is a convex combination's: it needs every weight positive (ISO 10303-42's
+    // own rule for a rational B-spline, but this is public and reads what a file gives it).
+    if !lines.iter().flatten().all(|h| h[3] > 0.0) {
+        return None;
+    }
     let (lo, hi) = (*knots.get(degree)?, *knots.get(n)?);
     let size = lines.iter().flatten().filter_map(|h| from_homogeneous(*h)).flatten().fold(1.0_f64, |m, x| m.max(x.abs()));
     let floor = FLOAT_FLOOR * size;
@@ -181,10 +186,9 @@ impl BSplineSurface {
         let unknown = [Logical::Unknown; 2];
         let nu = self.points.len();
         let Some(nv) = self.points.first().map(Vec::len) else { return unknown };
-        let (Some(uk), Some(vk)) = (
-            expanded(&self.u_knots, &self.u_multiplicities, nu, self.u_degree),
-            expanded(&self.v_knots, &self.v_multiplicities, nv, self.v_degree),
-        ) else {
+        let (Some(uk), Some(vk)) =
+            (expanded(&self.u_knots, &self.u_multiplicities, nu, self.u_degree), expanded(&self.v_knots, &self.v_multiplicities, nv, self.v_degree))
+        else {
             return unknown;
         };
         // The homogeneous net by u rows, then the same by v columns.

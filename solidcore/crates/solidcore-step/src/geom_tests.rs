@@ -506,7 +506,11 @@ fn exported_spline_surfaces_say_where_they_are_closed() {
     assert_eq!(surface_flags(&rational(&circle_knots, &quadratic, lens), 0.0), ".T.,.T.,.U.");
 
     // An open bilinear patch: its opposite boundaries are 1 apart in each direction.
-    let patch = S::Spline { u_knots: line.clone(), v_knots: line.clone(), points: vec![vec![[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]], vec![[1.0, 0.0, 0.0], [1.0, 1.0, 1.0]]] };
+    let patch = S::Spline {
+        u_knots: line.clone(),
+        v_knots: line.clone(),
+        points: vec![vec![[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]], vec![[1.0, 0.0, 0.0], [1.0, 1.0, 1.0]]],
+    };
     assert_eq!(surface_flags(&patch, 0.0), ".F.,.F.,.U.");
 
     // Proportional weights: the last row is the first with every weight doubled, the same points
@@ -517,6 +521,25 @@ fn exported_spline_surfaces_say_where_they_are_closed() {
         vec![[0.0, 0.0, 0.0, 2.0], [2.0, 0.0, 0.0, 2.0]],
     ];
     assert_eq!(surface_flags(&rational(&[0.0, 0.0, 0.5, 1.0, 1.0], &line, doubled), 0.0), ".T.,.F.,.U.");
+
+    // The weight term of the bound: the last row's first weight 2 (1 + δ), δ = 1e-3, so the ratios
+    // are 1 / (2 (1 + δ)) and 1/2, ρ = 1 + δ, R = |(1, 0, 0) − (0, 0, 0)| = 1 and the bound is δ.
+    // The boundary curves are x = v and x = 2v / (2 (1 + δ)(1 − v) + 2v); at the sample v = 1/2
+    // they are 1/2 and 1 / (2 + δ), 2.4988e-4 apart (and equal at v = 0 and 1). So u is `.T.` at a
+    // tolerance of 1.1e-3 (above the bound), `.U.` at 5e-4 (the bound is above it, no sample is),
+    // and `.F.` at 2e-4 (the sample at v = 1/2 is above it).
+    let delta = 1e-3;
+    let skewed = |tolerance| {
+        let net = vec![
+            vec![[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]],
+            vec![[0.0, 1.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0]],
+            vec![[0.0, 0.0, 0.0, 2.0 * (1.0 + delta)], [2.0, 0.0, 0.0, 2.0]],
+        ];
+        surface_flags(&rational(&[0.0, 0.0, 0.5, 1.0, 1.0], &line, net), tolerance)
+    };
+    assert_eq!(skewed(1.1e-3), ".T.,.F.,.U.");
+    assert_eq!(skewed(5e-4), ".U.,.F.,.U.");
+    assert_eq!(skewed(2e-4), ".F.,.F.,.U.");
 
     // Periodic (unclamped, uniform) cubic knots 0..=10 over seven rows, the domain [3, 7]: wrapped
     // (rows 4, 5, 6 repeat rows 0, 1, 2) the ends are both `(Q0 + 4 Q1 + Q2) / 6`, closed; with
@@ -549,6 +572,31 @@ fn exported_spline_surfaces_say_where_they_are_closed() {
         vec![[0.0, 0.0, 0.0, 1.0], [2.0, 0.0, 0.0, 2.0], [12.0, 0.0, 0.0, 3.0]],
     ];
     assert_eq!(surface_flags(&rational(&line, &quadratic, same_line), 0.0), ".U.,.F.,.U.");
+}
+
+/// The closure bound holds only for positive weights: a surface read from a file with a weight of
+/// −1, whose boundary curve `−εv / (1 − 2v)` runs off to infinity at v = 1/2, is not called closed
+/// though its rows are ε apart.
+#[test]
+fn a_spline_with_a_non_positive_weight_is_not_said_to_be_closed() {
+    use crate::geom::{BSplineSurface, KnotSpec, SurfaceForm};
+    let eps = 1e-14;
+    let surface = BSplineSurface {
+        u_degree: 1,
+        v_degree: 1,
+        points: vec![vec![[0.0, 0.0, 0.0], [eps, 0.0, 0.0]], vec![[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]],
+        weights: Some(vec![vec![1.0, -1.0], vec![1.0, -1.0]]),
+        u_knots: vec![0.0, 1.0],
+        u_multiplicities: vec![2, 2],
+        v_knots: vec![0.0, 1.0],
+        v_multiplicities: vec![2, 2],
+        form: SurfaceForm::Unspecified,
+        u_closed: Logical::Unknown,
+        v_closed: Logical::Unknown,
+        self_intersect: Logical::Unknown,
+        knot_spec: KnotSpec::Unspecified,
+    };
+    assert_eq!(surface.closure(0.0), [Logical::Unknown, Logical::Unknown]);
 }
 
 /// A curve's `closed_curve` comes from the same rule: periodic knots and the model tolerance.
