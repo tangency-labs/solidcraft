@@ -2608,21 +2608,28 @@ fn variable_and_spline_fillets_on_a_picked_face_take_a_start_end() {
 /// OK on an unchanged edit keeps its start rather than moving it to the edge's other end.
 #[test]
 fn a_face_only_variable_fillet_keeps_its_swapped_start_when_edited() {
-    let mut app = boxed();
-    let top = face(&app, Vec3::new(20.0, 15.0, 20.0));
-    let mut d = start(&mut app, vec![top], "solid.fillet");
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    let top = face(&h.app, Vec3::new(20.0, 15.0, 20.0));
+    let mut d = start(&mut h.app, vec![top], "solid.fillet");
     if let Kind::Fillet { radius, .. } = &mut d.kind {
         *radius = "1 mm".into();
     }
     d.extra.insert("type".into(), json!("variable"));
     d.extra.insert("radius2".into(), json!("3 mm"));
     d.extra.insert("swap_ends".into(), json!(true));
-    let sent = apply_commands(&app, &d).unwrap().remove(0).1["start"].clone();
+    let sent = apply_commands(&h.app, &d).unwrap().remove(0).1["start"].clone();
     assert!(sent.is_array(), "{sent}");
-    let id = apply(&mut app, &d);
-    let e = crate::dialogs::for_feature(&app, id, None).unwrap();
+    h.app.dialog = None;
+    let id = apply(&mut h.app, &d);
+    // Opened as Edit opens it: rolled back to before the fillet, so the face has its own edges
+    // again (after it, the top face is the one the fillet shrank, and its edges end elsewhere).
+    h.app.edit_feature(id);
+    h.frames(3);
+    let e = h.app.dialog.clone().expect("the Fillet window opens for editing");
     assert_eq!(e.extra.get("swap_ends"), Some(&json!(true)), "the saved start is the swapped end");
-    let p = apply_commands(&app, &e).unwrap().remove(0).1;
+    let p = apply_commands(&h.app, &e).unwrap().remove(0).1;
     assert_eq!(p["params"]["start"], sent, "{p}");
 }
 
