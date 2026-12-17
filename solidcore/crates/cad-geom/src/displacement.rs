@@ -106,7 +106,7 @@ impl Sample {
 /// A directed axis and initial coordinate.
 pub struct Axis {
     origin: Triple,
-    axis: Triple,
+    direction: Triple,
     start: f64,
     closest: Closest,
 }
@@ -123,7 +123,7 @@ impl Axis {
         let start = initial.along(finite(origin).then_some(origin)?, axis, closest)?;
         Some(Self {
             origin,
-            axis,
+            direction: axis,
             start,
             closest,
         })
@@ -131,7 +131,7 @@ impl Axis {
 
     /// Signed distance from the initial coordinate.
     pub fn travel(&self, sample: Sample) -> Option<f64> {
-        let distance = sample.along(self.origin, self.axis, self.closest)? - self.start;
+        let distance = sample.along(self.origin, self.direction, self.closest)? - self.start;
         distance.is_finite().then_some(distance)
     }
 }
@@ -241,13 +241,35 @@ pub enum Snap<'a> {
     },
 }
 
+/// Select the canonical revolution for an orientation. An upper-only limit
+/// anchors the end of the revolution, so negative angles remain representable.
+pub fn orientation_base(min: Option<f64>, max: Option<f64>) -> f64 {
+    min.or_else(|| max.map(|end| end - TAU)).unwrap_or(0.0)
+}
+
 impl Snap<'_> {
     /// Absolute coordinate after travel. For a periodic angle in radians,
     /// `wrap_from` is the lower endpoint of a half-open interval of length τ.
     pub fn apply(self, start: f64, travel: f64, wrap_from: Option<f64>) -> Option<f64> {
         let wrap = |value: f64| {
             let v = match wrap_from {
-                Some(base) => base + (value - base).rem_euclid(TAU),
+                Some(base) => {
+                    let end = base + TAU;
+                    if !value.is_finite() || !base.is_finite() || end <= base {
+                        return None;
+                    }
+                    if (base..end).contains(&value) {
+                        return Some(value);
+                    }
+                    let offset = value - base;
+                    if !offset.is_finite() {
+                        return None;
+                    }
+                    let wrapped = base + offset.rem_euclid(TAU);
+                    // Both rem_euclid and the addition can round up to the
+                    // exclusive endpoint for a sample just before the seam.
+                    if wrapped >= end { base } else { wrapped }
+                }
                 None => value,
             };
             v.is_finite().then_some(v)
@@ -301,6 +323,7 @@ mod tests {
             tolerance: 0.02,
         };
         assert_eq!(snap.apply(0.0, -0.01, Some(0.0)), Some(0.0));
+        assert_eq!(Snap::Free.apply(0.0, -1e-16, Some(0.0)), Some(0.0));
         assert_eq!(Snap::Step(1.0).apply(0.25, -1.75, None), Some(-1.75));
         assert_eq!(quantise(1e20, 1.0), None);
         assert_eq!(quantise(1.0, 0.0), None);

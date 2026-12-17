@@ -125,3 +125,16 @@ fn two_turns_survive_different_sample_rates_in_either_direction() {
         }
     }
 }
+
+#[test]
+fn orientation_respects_upper_only_and_symmetric_bounds_at_rest() {
+    for min in [None, Some(-PI)] {
+        let mut set = description(Motion::Turn { angle: id("angle"), axis: Z, domain: TurnDomain::Orientation });
+        set.bindings[2].min = min;
+        set.bindings[2].max = Some(PI);
+        let start = Candidate::Turn(-FRAC_PI_2);
+        let mut resolver = Resolver::begin(&set, &id("edit"), start, Sample::Point(X)).unwrap();
+        assert_eq!(resolver.resolve(Sample::Point(X), Snap::Free), Ok(start));
+        assert_eq!(resolver.resolve(Sample::Point(X), Snap::Step(0.1)), Ok(start));
+    }
+}

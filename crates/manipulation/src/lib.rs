@@ -7,7 +7,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 use self::ResolveError::{InvalidOperation, InvalidSnap, NonFinite, Unavailable};
-use cad_geom::displacement::{Axis, Pair, Turn};
+use cad_geom::displacement::{Axis, Pair, Turn, orientation_base};
 pub use cad_geom::displacement::{Sample, Snap, Triple};
 use solidcraft_kernel::lines::line_line_closest;
 use solidcraft_ui_intent::NodeId;
@@ -115,7 +115,7 @@ impl Resolver {
             }
             Constraint::Turn { angle, turn, domain } => {
                 let wrap_from = match domain {
-                    TurnDomain::Orientation => Some(angle.binding.min.unwrap_or(0.0)),
+                    TurnDomain::Orientation => Some(orientation_base(angle.binding.min, angle.binding.max)),
                     TurnDomain::Sweep | TurnDomain::Accumulated => None,
                 };
                 let (next, travel) = turn.advance(sample).ok_or(Unavailable)?;
