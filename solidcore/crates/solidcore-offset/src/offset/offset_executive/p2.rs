@@ -4917,23 +4917,49 @@ pub(crate) fn copy_local_sweep_attributes(
     pairs: &[(EntityRef, EntityRef)],
     target: &mut Brep,
 ) -> Result<()> {
+    carry_attributes(kernel, source, pairs, target, None)
+}
+
+/// [`copy_local_sweep_attributes`], with `joined` the attributes `target` has left on it. Where
+/// several entities have one partner (two edges that have become one), the first is copied to it
+/// and each further one found lying on it, so that an application's attribute joins what all
+/// of them stand for, as their merge would; on a partner in `joined` (one that has its own
+/// already) each is.
+pub(crate) fn carry_attributes(
+    kernel: &mut Kernel,
+    source: &Brep,
+    pairs: &[(EntityRef, EntityRef)],
+    target: &mut Brep,
+    joined: Option<&[EntityRef]>,
+) -> Result<()> {
     let mut store = AttributeStore::default();
     attributes::seed_attributes(source, &attributes::original_key, &mut store)?;
+    if joined.is_some() {
+        attributes::seed_attributes(target, &attributes::result_key, &mut store)?;
+    }
     let mut records = attributes::simple_records(source);
-    for &(entity, onto) in pairs {
+    for (i, &(entity, onto)) in pairs.iter().enumerate() {
         let from = attributes::original_key(entity);
         let to = attributes::result_key(onto);
         if !records.contains_key(&to.key) {
             records.insert(to.key, Topology::new());
         }
+        let more = pairs.iter().take(i).any(|&(_, seen)| seen == onto)
+            || joined.is_some_and(|own| own.contains(&onto));
+        // a copy is told of its source with the copy, a coincidence of its target with the source
+        let (op, caller, with) = if more {
+            (NotifyOperation::Coincident, to, Some(from))
+        } else {
+            (NotifyOperation::Copy, from, None)
+        };
         crate::topology::topology::notify(
             &mut records,
             &mut store,
             Some(&mut kernel.context),
-            NotifyOperation::Copy,
-            from,
+            op,
+            caller,
             Some(to),
-            None,
+            with,
             None,
         )?;
     }

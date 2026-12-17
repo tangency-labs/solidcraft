@@ -851,6 +851,24 @@ place of a body whose faces cross. "About the same axis" holds to the body's tol
 extent; a shell of another kind, or one holding a face the same call drafts, is left to the local
 operation's check.
 
+**A flat that passes the end of a face beside it** (`flat_past.rs`, `flat_past/event.rs`, both in
+`topology/brep/local_operation/`). The local operation keeps every face beside a moved one, so it
+has no body to give where one of them ends on the way: a flat along a bolt moved out past the
+thinner shaft, which is simply round again there. Whether a plane face moved along its normal passes
+such an event is decided on the shape before either construction is begun (`flat_event`). Inward
+it is read off the body: the room test finds the layer behind the face not filled, an edge of a
+face beside it begins, ends or turns in the layer or on the new plane, or the cylinder or sphere
+beside it ends there. Not where another plane face already lies in the new plane, nor where a part
+of the body that is not behind the face reaches into the layer (a flat on a bolt's head alone, past
+the top of the shaft), which the local operation leaves standing. Outward it is read off the
+outline of the face on the surfaces beside it, whose sections are lines and circles: a surface ends,
+two of them no longer meet, a side has no length left, two sides cross. With an event the move is
+built by Booleans with the layer between the two planes (`offset_flat_past_neighbours`): inward the
+body's own part of it is taken away, outward its cells on the whole surfaces beside the face are
+added. Without one the local operation builds it. Neither is tried after the other; a move the
+chosen one cannot build is refused, naming the distance at which the surface beside it ends where
+that is the event (`OffsetRefusal::PastSide`).
+
 ## 7. Shell and thicken
 
 A shell is the solid offset [5] combined with the original by a boolean [6].

@@ -2,17 +2,19 @@
 //!
 //! The general move keeps every face beside a moved one and so stops where one of them ends:
 //! a flat along a bolt cannot pass the thinner shaft, though the shaft would simply be round
-//! again. Here the layer between the old plane and the new one is cut by the whole surfaces
-//! of the faces beside the moved ones (plane, cylinder, sphere), the cells of it that stand on
-//! the moved faces are added to the body (a move outward) or taken from it (inward), and the
-//! Boolean closes or opens what the move passes. A move inward needs no surface where the body
+//! again. Whether a move passes such a place is told by the shape before anything is built
+//! ([`event`]); where it does, it is built here, and only here. The layer between the old plane
+//! and the new one is cut by the whole surfaces of the faces beside the moved ones (plane,
+//! cylinder, sphere), the cells of it that stand on the moved faces are added to the body (a
+//! move outward) or taken from it (inward), and the Boolean closes or opens what the move passes. A move inward needs no surface where the body
 //! ends at the old plane: what it takes is the body's own part of the layer behind the faces. The
 //! result is refused where a face would have to appear that the body never had, or a face that is
-//! not beside the moved ones is covered or reached.
+//! not beside the moved ones is covered or reached. Its faces and edges carry the attributes of
+//! the body's own that they are or stand in for, as the general move's do ([`carry_edges`]).
 
 use super::{move_faces, refuse_unsound, InputStanding};
 use crate::boolean::api_brep::{boolean_difference, boolean_intersection, boolean_union};
-use crate::error::{EntityRef, Result};
+use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::attribute::{ids, Attribute, AttributeValue, Behavior};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent3d::Extent3d;
@@ -30,7 +32,10 @@ use crate::topology::brep::p5;
 use crate::topology::edge;
 use crate::topology::face::p2 as face_ops;
 use crate::topology::face::p4 as face4;
-use crate::topology::{Brep, FaceId};
+use crate::topology::{Brep, EdgeId, FaceId};
+
+mod event;
+pub use event::{flat_event, FlatEvent};
 
 /// What [`offset_flat_past_neighbours`] did.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -65,17 +70,22 @@ const MAX_CELLS: usize = 64;
 /// two Booleans with the cell that holds the rest of the layer, which grows with them: on a
 /// plate with 12, 30 and 60 holes through the moved face and its 4 sides the cells took 1.8,
 /// 4.0 and 6.9 s where its general move took 2.9, 5.8 and 9.6 s (about 0.11 s a surface), and
-/// a refusal is asked for at every step of a drag. Past this the first refusal stands.
+/// a refusal is asked for at every step of a drag. Past this the move is refused.
 const MAX_SURFACES: usize = 12;
 
-/// The mark of this move on face `f`, if it has one.
-fn mark(b: &Brep, f: FaceId) -> Option<i64> {
-    b.entity_attributes(EntityRef::Face(f))
+/// The mark of this move on `e`, if it has one.
+fn marked(b: &Brep, e: EntityRef) -> Option<i64> {
+    b.entity_attributes(e)
         .into_iter()
         .find_map(|(_, a)| match a.value() {
             AttributeValue::Long(v) if a.attribute_id() == ids::FLAT_PAST => Some(*v),
             _ => None,
         })
+}
+
+/// The mark of this move on face `f`, if it has one.
+fn mark(b: &Brep, f: FaceId) -> Option<i64> {
+    marked(b, EntityRef::Face(f))
 }
 
 /// Marks face `f` with `value`.
@@ -87,10 +97,11 @@ fn set_mark(b: &mut Brep, f: FaceId, value: i64) -> Result<()> {
     Ok(())
 }
 
-/// Takes this move's marks off every face of `b`.
+/// Takes this move's marks off every face and edge of `b`.
 fn clear_marks(b: &mut Brep) -> Result<()> {
-    for f in bp1::faces(b, None)? {
-        let e = EntityRef::Face(f);
+    let faces = bp1::faces(b, None)?.into_iter().map(EntityRef::Face);
+    let edges = bp1::edges(b, None)?.into_iter().map(EntityRef::Edge);
+    for e in faces.chain(edges).collect::<Vec<_>>() {
         let marks: Vec<_> = b
             .entity_attributes(e)
             .into_iter()
@@ -269,6 +280,15 @@ fn pieces(b: &Brep) -> Result<Vec<Vec<FaceId>>> {
     Ok(out)
 }
 
+/// A point inside the face `f`, or `None` where none is found.
+fn point_within(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Option<Point3>> {
+    match face_ops::calculate_an_internal_point(k, b, f) {
+        Ok(p) => Ok(Some(p)),
+        Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
 /// The move: its faces, their plane, and what each face of the body is to it.
 struct Moved<'a> {
     /// The moved faces.
@@ -326,34 +346,60 @@ impl Moved<'_> {
         }
     }
 
-    /// The moved face that the cap `g` of a piece of the layer comes from, of the `feet` that
-    /// piece stands on: the only one, or where a rung joins several, the one `g` lies straight
-    /// behind (the first where it lies behind none).
-    fn foot_of(
+    /// The caps `of` a piece of the layer that stands on the `feet`, each after a moved face it
+    /// comes from: every foot's is the cap straight behind it (one cap may close two, past a
+    /// hole that parted them); a cap behind none comes from the foot it lies before, or from
+    /// the first.
+    fn capped(
         &self,
         k: &Kernel,
         b: &mut Brep,
         part: &mut Brep,
-        g: FaceId,
+        of: &[FaceId],
         feet: &[FaceId],
-    ) -> Result<Option<FaceId>> {
-        if feet.len() > 1 {
-            let p = face_ops::calculate_an_internal_point(k, part, g)?;
-            let p = p - self.n * (p - self.origin).dot(self.n);
+    ) -> Result<Vec<(FaceId, FaceId)>> {
+        if let &[foot] = feet {
+            return Ok(of.iter().map(|&g| (foot, g)).collect());
+        }
+        let mut out: Vec<(FaceId, FaceId)> = Vec::new();
+        for &g in of {
+            let on = point_within(k, part, g)?;
+            let plane = outward(k, part, g)?.map(|(at, _)| (at - self.origin).dot(self.n));
+            let mut before = None;
+            let mut any = false;
             for &f in feet {
-                if point_on_face(k, b, f, p, self.tol)?.is_some() {
-                    return Ok(Some(f));
+                if let (Some(p), Some(height)) = (point_within(k, b, f)?, plane) {
+                    let p = p + self.n * (height - (p - self.origin).dot(self.n));
+                    if point_on_face(k, part, g, p, self.tol)?.is_some() {
+                        out.push((f, g));
+                        any = true;
+                    }
+                }
+                if let (None, Some(on)) = (before, on) {
+                    let on = on - self.n * (on - self.origin).dot(self.n);
+                    if point_on_face(k, b, f, on, self.tol)?.is_some() {
+                        before = Some(f);
+                    }
                 }
             }
+            if !any {
+                out.extend(before.or_else(|| feet.first().copied()).map(|f| (f, g)));
+            }
         }
-        Ok(feet.first().copied())
+        Ok(out)
     }
 
-    /// `b` with every face marked as itself.
+    /// `b` with every face marked as itself, and every edge as one of the body's.
     fn marked(&self, b: &Brep) -> Result<Brep> {
         let mut out = b.clone_standing_for_self()?;
         for (i, &f) in self.faces.iter().enumerate() {
             set_mark(&mut out, f, BODY + i64::try_from(i).unwrap_or(i64::MAX))?;
+        }
+        for e in bp1::edges(b, None)? {
+            out.add_attribute(
+                EntityRef::Edge(e),
+                Attribute::long(ids::FLAT_PAST, BODY, Behavior::Copy),
+            )?;
         }
         Ok(out)
     }
@@ -516,11 +562,8 @@ fn own_part(k: &mut Kernel, b: &mut Brep, m: &Moved<'_>, layer: &Brep) -> Result
             return Ok(Found::Answer(Some(FlatPast::RunsOver)));
         }
         stands = true;
-        for g in caps(&part, &piece) {
-            if let Some(from) = m.foot_of(k, b, &mut part, g, &feet)? {
-                pairs.push((from, g));
-            }
-        }
+        let far = caps(&part, &piece);
+        pairs.extend(m.capped(k, b, &mut part, &far, &feet)?);
     }
     if !stands {
         return Ok(Found::Next);
@@ -834,6 +877,197 @@ fn meetings(
     Ok(out)
 }
 
+/// An edge between two faces of the body, each by its mark, all the moved ones by [`CAP`].
+struct Meeting {
+    edge: EdgeId,
+    /// The two faces, the lower mark first.
+    pair: [i64; 2],
+    /// Its middle.
+    at: Point3,
+    /// Its ends.
+    ends: [Point3; 2],
+}
+
+/// The edges of `b` that part two faces `of` numbers.
+fn edges_between(k: &Kernel, b: &Brep, of: &dyn Fn(FaceId) -> Option<i64>) -> Result<Vec<Meeting>> {
+    let mut out = Vec::new();
+    for e in bp1::edges(b, None)? {
+        let Some(curve) = edge::curve(b, e)? else {
+            continue;
+        };
+        if let [x, y] = edge::faces(b, e, None)?.as_slice() {
+            if let (Some(x), Some(y)) = (of(*x), of(*y)) {
+                let interval = edge::interval(b, e)?;
+                let at = |s: f64| curve.evaluate_point(k, interval.evaluate(s));
+                out.push(Meeting {
+                    edge: e,
+                    pair: [x.min(y), x.max(y)],
+                    at: at(0.5)?,
+                    ends: [at(0.0)?, at(1.0)?],
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The edge of `among` between the two faces `pair` whose middle is nearest `at` across the move.
+fn nearest<'a>(
+    m: &Moved<'_>,
+    among: &'a [Meeting],
+    pair: [i64; 2],
+    at: Point3,
+) -> Option<&'a Meeting> {
+    let off = |o: &Meeting| {
+        let v = at - o.at;
+        (v - m.n * v.dot(m.n)).length()
+    };
+    let same = among.iter().filter(|o| o.pair == pair);
+    same.min_by(|a, b| off(a).total_cmp(&off(b)))
+}
+
+/// The edges of the body (`before`) that the edge `new` of the result stands in for: the one
+/// between the same two faces, moved; else, where the two did not meet before, the edges it
+/// passed on its way from one to the other, over faces that are `gone` (a flat's edge on a bar
+/// that has passed the corner of two of its sides is the edge it was on the first one, and that
+/// corner's). Of several such edges the nearest across the move; one that does not reach to the
+/// edge `new` and is nearer to another `made` between the same two faces is that one's, if this
+/// one came another way (a round whose far side the flat reaches first on one side).
+fn stood_for(
+    m: &Moved<'_>,
+    before: &[Meeting],
+    gone: &[i64],
+    made: &[Meeting],
+    new: &Meeting,
+) -> Vec<EdgeId> {
+    let off = |old: &Meeting| {
+        let v = new.at - old.at;
+        (v - m.n * v.dot(m.n)).length()
+    };
+    // whether an old edge and the new one touch, as seen along the move, on the lines between
+    // their ends
+    let reaches = |old: &Meeting| {
+        let flat = |v: Vec3| v - m.n * v.dot(m.n);
+        let on = |p: Point3, [a, b]: [Point3; 2]| {
+            let (along, to) = (flat(b - a), flat(p - a));
+            let at = (to.dot(along) / along.dot(along)).clamp(0.0, 1.0);
+            (to - along * at).length() <= m.tol
+        };
+        old.ends.iter().any(|&p| on(p, new.ends)) || new.ends.iter().any(|&p| on(p, old.ends))
+    };
+    let between = |x: i64, y: i64| nearest(m, before, [x.min(y), x.max(y)], new.at);
+    let [from, to] = new.pair;
+    let same = between(from, to);
+    if let Some(same) = same {
+        let nearer = nearest(m, made, new.pair, same.at).is_some_and(|o| o.edge != new.edge);
+        if !nearer || reaches(same) {
+            return vec![same.edge];
+        }
+    }
+    let other = |o: &Meeting, x: i64| {
+        let [a, b] = o.pair;
+        (a == x).then_some(b).or_else(|| (b == x).then_some(a))
+    };
+    // over a face that stays: an edge of it that reaches to the new one, and its edge with the
+    // moved faces
+    let by = |x: i64, y: i64| between(x, y).filter(|o| reaches(o));
+    let over_one = || {
+        let far = if from == CAP {
+            Some(to)
+        } else {
+            (to == CAP).then_some(from)
+        }?;
+        let mut ways: Vec<_> = before
+            .iter()
+            .filter(|o| o.pair.contains(&CAP))
+            .filter_map(|o| other(o, CAP))
+            .filter_map(|f| by(f, far).zip(between(CAP, f)))
+            .collect();
+        ways.sort_by(|a, b| off(a.0).total_cmp(&off(b.0)));
+        ways.first().map(|(a, b)| vec![a.edge, b.edge])
+    };
+    // each way: the edges so far, the face it has come to
+    let mut first: Vec<(&Meeting, i64)> = before
+        .iter()
+        .filter_map(|o| other(o, from).map(|f| (o, f)))
+        .filter(|(_, f)| gone.contains(f))
+        .collect();
+    first.sort_by(|a, b| off(a.0).total_cmp(&off(b.0)));
+    for (start, face) in first {
+        let mut ways = vec![(vec![start.edge], face)];
+        let mut seen = vec![face];
+        let mut next = 0;
+        while let Some((way, at)) = ways.get(next).cloned() {
+            if let Some(last) = between(at, to) {
+                return way.into_iter().chain([last.edge]).collect();
+            }
+            for &f in gone {
+                if !seen.contains(&f) {
+                    if let Some(over) = between(at, f) {
+                        seen.push(f);
+                        ways.push((way.iter().copied().chain([over.edge]).collect(), f));
+                    }
+                }
+            }
+            next += 1;
+        }
+    }
+    same.map(|o| vec![o.edge])
+        .or_else(over_one)
+        .unwrap_or_default()
+}
+
+/// Gives each edge of `result` that the Booleans made anew the attributes of the edges of the
+/// body it stands in for ([`stood_for`]), as the general move does, which moves the edges it has.
+fn carry_edges(k: &mut Kernel, b: &Brep, m: &Moved<'_>, result: &mut Brep) -> Result<()> {
+    let number = |f: FaceId| {
+        if m.picked.contains(&f) {
+            return Some(CAP);
+        }
+        let i = m.faces.iter().position(|&x| x == f)?;
+        i64::try_from(i).ok().map(|i| BODY + i)
+    };
+    let before = edges_between(k, b, &number)?;
+    let left = bp1::faces(result, None)?;
+    let left: Vec<i64> = left.into_iter().filter_map(|f| mark(result, f)).collect();
+    let mut gone: Vec<i64> = m.faces.iter().filter_map(|&f| number(f)).collect();
+    gone.retain(|v| !left.contains(v));
+    let made = edges_between(k, result, &|f| mark(result, f))?;
+    let mut pairs = Vec::new();
+    for new in &made {
+        // an edge that is the body's own stands for itself, and where a moved face has come just
+        // to it for that face's edge too
+        let own = marked(result, EntityRef::Edge(new.edge)).is_some();
+        if own && !new.pair.contains(&CAP) {
+            continue;
+        }
+        for old in stood_for(m, &before, &gone, &made, new) {
+            pairs.push((old, new.edge));
+        }
+    }
+    // an edge of the moved faces that closed up with another into one is that one too
+    for old in before.iter().filter(|o| o.pair.contains(&CAP)) {
+        if let Some(new) = nearest(m, &made, old.pair, old.at) {
+            if !pairs.contains(&(old.edge, new.edge)) {
+                pairs.push((old.edge, new.edge));
+            }
+        }
+    }
+    let pairs: Vec<_> = pairs
+        .into_iter()
+        .map(|(old, new)| (EntityRef::Edge(old), EntityRef::Edge(new)))
+        .collect();
+    if pairs.is_empty() {
+        return Ok(());
+    }
+    let joined: Vec<_> = made.iter().map(|new| EntityRef::Edge(new.edge)).collect();
+    let joined: Vec<_> = joined
+        .into_iter()
+        .filter(|&e| marked(result, e).is_some())
+        .collect();
+    crate::offset::offset_executive::p2::carry_attributes(k, b, &pairs, result, Some(&joined))
+}
+
 /// (#33705) The coplanar plane faces `picked` of the solid `b` moved `distance` along their
 /// outward normal (negative: into the body), past the faces beside them. Inward, where the
 /// body ends at the old plane, its own part of the layer between the old plane and the new one
@@ -842,8 +1076,8 @@ fn meetings(
 /// the moved ones, that stand on the moved faces are added to the body or taken from it.
 ///
 /// `None` where the faces are not such faces, a face beside them is not a plane, a cylinder or
-/// a sphere or only touches their plane, or no cell stands on them: the caller's own refusal
-/// stands. The body is as it was unless the answer is [`FlatPast::Moved`].
+/// a sphere or only touches their plane, or no cell stands on them: no such move is built. The
+/// body is as it was unless the answer is [`FlatPast::Moved`].
 ///
 /// # Errors
 ///
@@ -864,21 +1098,14 @@ pub fn offset_flat_past_neighbours(
     )
 }
 
-/// [`offset_flat_past_neighbours`] on `b`, which the caller rolls back.
-#[allow(
-    clippy::too_many_lines,
-    reason = "one move, read top to bottom: the plane, the layer, the tools, the Booleans, the checks"
-)]
-fn moved_past(
-    k: &mut Kernel,
-    b: &mut Brep,
-    picked: &[FaceId],
+/// The move of `picked` by `distance`; `None` where they are not faces of one plane facing one
+/// way.
+fn moved_faces<'a>(
+    k: &Kernel,
+    b: &Brep,
+    picked: &'a [FaceId],
     distance: f64,
-    own: bool,
-) -> Result<Option<FlatPast>> {
-    if !p2::is_manifold_solid(b)? {
-        return Ok(None);
-    }
+) -> Result<Option<Moved<'a>>> {
     let tol = b.tolerance();
     // the one plane of the moved faces and its outward normal
     let mut plane: Option<(Point3, Vec3)> = None;
@@ -909,7 +1136,7 @@ fn moved_past(
     let Some((origin, n)) = plane else {
         return Ok(None);
     };
-    // the faces beside them, each once, and the other plane faces that face their way
+    // the faces beside them, each once
     let faces = bp1::faces(b, None)?;
     let mut beside: Vec<FaceId> = Vec::new();
     for &f in picked {
@@ -921,31 +1148,53 @@ fn moved_past(
             }
         }
     }
-    let mut level = Vec::new();
-    for &f in &faces {
+    let adds = distance > 0.0;
+    let way = if adds { n } else { n * -1.0 };
+    Ok(Some(Moved {
+        picked,
+        beside,
+        faces,
+        level: Vec::new(),
+        origin,
+        n,
+        way,
+        adds,
+        tol,
+    }))
+}
+
+/// [`offset_flat_past_neighbours`] on `b`, which the caller rolls back.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one move, read top to bottom: the plane, the layer, the tools, the Booleans, the checks"
+)]
+fn moved_past(
+    k: &mut Kernel,
+    b: &mut Brep,
+    picked: &[FaceId],
+    distance: f64,
+    own: bool,
+) -> Result<Option<FlatPast>> {
+    if !p2::is_manifold_solid(b)? {
+        return Ok(None);
+    }
+    let Some(mut m) = moved_faces(k, b, picked, distance)? else {
+        return Ok(None);
+    };
+    for &f in &m.faces {
         if picked.contains(&f) {
             continue;
         }
         let flat = face_ops::surface(b, f)?
             .and_then(AnalyticSupport::of)
             .is_some_and(|s| matches!(s, AnalyticSupport::Plane { .. }));
-        if flat && outward(k, b, f)?.is_some_and(|(_, m)| m.dot(n) >= 1.0 - 1e-9) {
-            level.push(f);
+        if flat && outward(k, b, f)?.is_some_and(|(_, n)| n.dot(m.n) >= 1.0 - 1e-9) {
+            m.level.push(f);
         }
     }
-    let adds = distance > 0.0;
-    let way = if adds { n } else { n * -1.0 };
-    let m = Moved {
-        picked,
-        beside,
-        faces,
-        level,
-        origin,
-        n,
-        way,
-        adds,
-        tol,
-    };
+    let Moved {
+        origin, way, adds, ..
+    } = m;
     // the layer: from the old plane the way the faces move
     let extent = calculate_bounding_box(k, &*b, BoundingBoxOptions::default())?;
     let reach = 2.0 * (extent.max() - extent.min()).length() + 2.0 * distance.abs() + 1.0;
@@ -1070,6 +1319,7 @@ fn moved_past(
             return Ok(Some(FlatPast::RunsOver));
         }
     }
+    carry_edges(k, b, &m, &mut result)?;
     clear_marks(&mut result)?;
     let editing = b.editing_enabled();
     b.set_editing_enabled(true);

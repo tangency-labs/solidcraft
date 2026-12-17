@@ -44,7 +44,8 @@ use solidcore::offset::wall_room::{
 };
 use solidcore::surface::surface::{Surface, SurfaceKind};
 use solidcore::topology::brep::local_operation::{
-    offset_flat_past_neighbours, transformed_face_surface, FaceMotion, FlatPast,
+    flat_event, offset_flat_past_neighbours, transformed_face_surface, FaceMotion, FlatEvent,
+    FlatPast,
 };
 use solidcore::topology::brep::p2::is_manifold_solid;
 use solidcore::{Brep, EntityRef, FaceId, Kernel, SolidError, Vec3};
@@ -55,6 +56,7 @@ use crate::order::{self, Order};
 use crate::session::{read_body, with_body, with_body_proof};
 use crate::{Error, OffsetRefusal, RecordEntity, Result, Unsoundness};
 
+use solidcore::error::offset::LoopCrossing;
 use solidcore::offset::draft::drafted_through;
 
 /// The largest offset distance or wall the operations take.
@@ -570,6 +572,32 @@ fn room_answer(room: WallRoom, wall: f64) -> Result<()> {
     }
 }
 
+/// Why flat faces that pass `event` (#33705) were not moved past it: `answer`, what the layer's
+/// Booleans found, `room`, the room test's. Where nothing of them is left, the largest move that
+/// leaves some, where known; no room behind them stays no room.
+fn event_refused(
+    event: FlatEvent,
+    answer: Option<FlatPast>,
+    room: Result<()>,
+    face: Option<usize>,
+) -> Error {
+    if let Err(e) = room {
+        return e;
+    }
+    let why = match (answer, event) {
+        (Some(FlatPast::NothingLeft { largest: None }), _) => {
+            return Error::Unsupported("a face moved so far that nothing of it is left on the body")
+        }
+        (Some(FlatPast::NothingLeft { largest: Some(l) }), _)
+        | (_, FlatEvent::WallEnds { largest: l }) => OffsetRefusal::PastSide { largest: l },
+        (_, FlatEvent::EdgesCross) => OffsetRefusal::LoopsCross {
+            crossing: LoopCrossing::Unmerged,
+        },
+        (_, FlatEvent::EdgeEnds | FlatEvent::NoRoom) => OffsetRefusal::EdgeVanishes,
+    };
+    Error::OffsetRefused { face, why }
+}
+
 /// Puts `made` in `b`'s place once it meets `expect`, with the proof the result contract made
 /// on it put in `kept`, for the body to keep ([`with_body_proof`]).
 fn replace_keeping(
@@ -749,12 +777,10 @@ pub fn offset_faces_with(
         if !expect.solid() {
             return Ok(Err(Error::Argument));
         }
-        // What refused the move, if anything did: the flat faces among such moves are then
-        // tried the second way below (#33705). (In tests, the second way alone where asked.)
         let only = flat_past_only();
-        let mut refused: Option<Error> = (only != 0).then_some(Error::NoEffect);
         // faces moved in: the body must reach deeper than the move behind them
-        if distance < 0.0 && refused.is_none() {
+        let mut room = Ok(());
+        if distance < 0.0 && only == 0 {
             #[allow(
                 clippy::float_arithmetic,
                 reason = "the asked distance's size: a sign, not geometry"
@@ -762,11 +788,33 @@ pub fn offset_faces_with(
             let inward = -distance;
             // (Proved: the expect above proved the body, or read its proof, so it is not proved
             // again; Closed: its orientation is taken as given)
-            refused = bare(room_answer(
+            room = bare(room_answer(
                 face_offset_room_of_proved(k, b, &picked, inward)?,
                 inward,
-            ))
-            .err();
+            ));
+        }
+        // (#33705) Flat faces that pass a place where the faces of the body no longer meet as
+        // they did (one beside them ends, two of their edges meet) move by Booleans with the
+        // layer they sweep; all others move the general way. Which it is the shape says, before
+        // either is begun: neither is tried after the other.
+        let event = if only == 0 {
+            flat_event(k, b, &picked, distance, room.is_ok())?
+        } else {
+            Some(FlatEvent::EdgeEnds)
+        };
+        let past = event.is_some();
+        if let Some(event) = event {
+            let why = match offset_flat_past_neighbours(k, b, &picked, distance, only != 2) {
+                Ok(Some(FlatPast::Moved)) => None,
+                Ok(answer) => Some((answer, None)),
+                Err(e) => Some((None, ring_failed(status(e, &in_order(order))))),
+            };
+            if let Some((answer, stop)) = why {
+                let refused = || event_refused(event, answer, room, faces.first().copied());
+                return Ok(Err(stop.unwrap_or_else(refused)));
+            }
+        } else if let Err(e) = room {
+            return Ok(Err(e));
         }
         // (#27064) a whole cylinder wall between two planes square to its axis (a drilled hole,
         // a turned boss) moves by one Boolean with the ring between its radii, not by the
@@ -775,66 +823,25 @@ pub fn offset_faces_with(
         // once built (`ring_failed`): its edit is rolled back with the body, so the general move
         // starts from the body as it was, and the ring never refuses a wall the general move
         // would move. A cancelled call, or one out of fuel, stops there.
-        if refused.is_none() {
-            let ring = match picked.as_slice() {
-                [f] => match solidcore::topology::brep::local_operation::offset_complete_cylinder(
-                    k, b, *f, distance,
-                ) {
-                    Ok(found) => found.is_some(),
-                    Err(e) => match ring_failed(status(e, &in_order(order))) {
-                        Some(stop) => return Ok(Err(stop)),
-                        None => false,
-                    },
+        let ring = match picked.as_slice() {
+            _ if past => false,
+            [f] => match solidcore::topology::brep::local_operation::offset_complete_cylinder(
+                k, b, *f, distance,
+            ) {
+                Ok(found) => found.is_some(),
+                Err(e) => match ring_failed(status(e, &in_order(order))) {
+                    Some(stop) => return Ok(Err(stop)),
+                    None => false,
                 },
-                _ => false,
-            };
-            if !ring {
-                let mut exec = OffsetFacesExecutive::new();
-                // (rolled back where it refuses: the second way starts from the body as it was)
-                let general = b.with_rollback_untouched(
-                    |b| exec.offset_faces(k, b, &picked, distance),
-                    std::result::Result::is_ok,
-                );
-                if let Err(e) = general {
-                    let why =
-                        faces_move_refused(&exec).unwrap_or_else(|| status(e, &in_order(order)));
-                    if matches!(why, Error::Cancelled | Error::OutOfFuel { .. }) {
-                        return Ok(Err(why));
-                    }
-                    refused = Some(why);
-                }
-            }
-        }
-        // (#33705) Flat faces that the room test or the general move refuses to carry past the
-        // faces beside them move by Booleans with the layer they sweep, cut by those faces'
-        // whole surfaces. Where that is not such a move, or fails, the first refusal stands; a
-        // cancelled call, or one out of fuel, stops there.
-        if let Some(refused) = refused {
-            match offset_flat_past_neighbours(k, b, &picked, distance, only != 2) {
-                Ok(Some(FlatPast::Moved)) => {}
-                // (no room behind the face at all: said as it was)
-                Ok(Some(FlatPast::NothingLeft { .. })) if refused == Error::NoRoom => {
-                    return Ok(Err(refused))
-                }
-                // (nothing of the face left: the largest move that leaves some, where known)
-                Ok(Some(FlatPast::NothingLeft { largest })) => {
-                    return Ok(Err(match largest {
-                        Some(largest) => Error::OffsetRefused {
-                            face: faces.first().copied(),
-                            why: OffsetRefusal::PastSide { largest },
-                        },
-                        None if distance < 0.0 => Error::NoRoom,
-                        None => Error::Unsupported(
-                            "a face moved so far that nothing of it is left on the body",
-                        ),
-                    }))
-                }
-                Ok(_) => return Ok(Err(refused)),
-                Err(e) => {
-                    return Ok(Err(
-                        ring_failed(status(e, &in_order(order))).unwrap_or(refused)
-                    ))
-                }
+            },
+            _ => false,
+        };
+        if !past && !ring {
+            let mut exec = OffsetFacesExecutive::new();
+            if let Err(e) = exec.offset_faces(k, b, &picked, distance) {
+                return Ok(Err(
+                    faces_move_refused(&exec).unwrap_or_else(|| status(e, &in_order(order)))
+                ));
             }
         }
         let moved = std::mem::take(b);

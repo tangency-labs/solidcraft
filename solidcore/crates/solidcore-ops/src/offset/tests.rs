@@ -18684,3 +18684,229 @@ fn a_flat_moved_in_takes_only_what_stands_on_it() {
     assert!(got.is_err(), "by the cells alone: {got:?}");
     assert!(rel(volume(&b), before) < 1e-12, "the body changed");
 }
+
+/// What the flat faces of `b` at y = `y` pass when moved `d` (#33705), with the room test's word
+/// inward: what decides which of the two ways builds the move.
+fn flat_passes(
+    b: &Body,
+    y: f64,
+    d: f64,
+) -> Option<solidcore::topology::brep::local_operation::FlatEvent> {
+    let o = order(b);
+    let faces = faces_at_y(b, &o, y);
+    let faces: Vec<_> = faces.into_iter().map(|i| o.faces[i]).collect();
+    let mut k = Kernel::default();
+    let mut brep = b.lock();
+    let room = d > 0.0 || {
+        let room = super::face_offset_room_of_proved(&mut k, &mut brep, &faces, -d).unwrap();
+        super::room_answer(room, -d).is_ok()
+    };
+    super::flat_event(&k, &mut brep, &faces, d, room).unwrap()
+}
+
+/// A flat move: its name, the body, what lies beyond a height of it, the flat's height, the
+/// distance of the event.
+type FlatCase<'a> = (
+    &'a str,
+    &'a dyn Fn() -> Body,
+    &'a dyn Fn(f64) -> f64,
+    f64,
+    f64,
+);
+
+/// (#33705) Which way moves a flat is told by the shape, before either is begun: just short of
+/// each event the general way, just past it the layer's Booleans, and both give the volume of
+/// the closed form. Out, a bolt's shaft is round again at 2.9 and ends; the sides of a
+/// hexagonal one meet at 1.5. In, the
+/// bolt's cylinders have their seam at their widest place, 2.1 behind the flat, and end at 7.1
+/// and 9.6, and the hexagonal head's lower corners lie 0.25 behind it.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn the_way_a_flat_moves_is_told_by_what_it_passes() {
+    use solidcore::topology::brep::local_operation::FlatEvent;
+    all_fixes();
+    let op = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    let bolt = || flat_bolt(None);
+    let round = |h: f64| 30.0 * disc_beyond(5.0, h) + 10.0 * disc_beyond(7.5, h);
+    let hexagonal = || {
+        let b = op(
+            hexagon_bar(5.0, 0.0, 30.0),
+            hexagon_bar(6.5, -10.0, 10.0),
+            crate::BooleanOp::Union,
+        );
+        let under = make_box([-20.0, -40.0, -20.0], [40.0, 36.5, 60.0]).unwrap();
+        op(b, under, crate::BooleanOp::Subtract)
+    };
+    let angled = |h: f64| 30.0 * hexagon_beyond(5.0, h) + 10.0 * hexagon_beyond(6.5, h);
+    let cases: [FlatCase<'_>; 4] = [
+        ("shaft ends", &bolt, &round, -2.1, 2.9),
+        ("sides meet", &hexagonal, &angled, -3.5, 1.5),
+        ("seam", &bolt, &round, -2.1, -2.1),
+        ("corner", &hexagonal, &angled, -3.5, -0.25),
+    ];
+    for (name, make, area, y, at) in cases {
+        for past in [false, true] {
+            let d = at + at.signum() * if past { 0.01 } else { -0.01 };
+            let event = flat_passes(&make(), y, d);
+            let told = match event {
+                None => !past,
+                Some(FlatEvent::WallEnds { largest }) => {
+                    past && name == "shaft ends" && (largest - at).abs() < 1e-9
+                }
+                Some(FlatEvent::EdgeEnds) => past && name != "shaft ends",
+                Some(_) => false,
+            };
+            assert!(told, "{name} moved {d}: {event:?}");
+            let (got, want) = (flat_moved(&make(), y, d), area(y - d));
+            assert!(
+                got.as_ref().is_ok_and(|v| rel(*v, want) < 1e-9),
+                "{name} moved {d}: {got:?}, expected {want}"
+            );
+        }
+    }
+    // in past the shaft; and, the bolt bored, where the room test finds the layer not filled
+    let event = flat_passes(&bolt(), -2.1, -7.11);
+    assert!(
+        matches!(event, Some(FlatEvent::WallEnds { largest }) if (largest - 7.1).abs() < 1e-9),
+        "{event:?}"
+    );
+    let bored = || flat_bolt(Some(2.95));
+    assert_eq!(flat_passes(&bored(), -2.1, -9.59), Some(FlatEvent::NoRoom));
+    for (b, d, want) in [
+        (bolt(), -7.11, 10.0 * disc_beyond(7.5, 5.01)),
+        (bored(), -9.59, 10.0 * disc_beyond(7.5, 7.49)),
+    ] {
+        let got = flat_moved(&b, -2.1, d);
+        assert!(got.as_ref().is_ok_and(|v| rel(*v, want) < 1e-9), "{got:?}");
+    }
+}
+
+/// (#33705) An upright hole beside a bar's slanted side: the top, raised, narrows until the
+/// side runs into the hole, which it did not touch before. Told as two edges that cross, and
+/// not moved the general way; and a pocket's floor, or a flat on a bolt's head alone moved in
+/// past the top of the shaft, pass nothing the body ends at, and move the general way.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_flat_passes_a_hole_at_its_side_but_not_a_shaft_it_is_not_on() {
+    use solidcore::topology::brep::local_operation::FlatEvent;
+    all_fixes();
+    let op = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    // (the moved face looks along -y; the side x = 10 leans in by one for one)
+    let holed = || {
+        let bar = make_box([-10.0, 0.0, 0.0], [40.0, 10.0, 20.0]).unwrap();
+        let off = make_box([0.0, -40.0, -1.0], [40.0, 80.0, 22.0]).unwrap();
+        off.transform(&crate::affine::rotation([0.0; 3], [0.0, 0.0, 1.0], -PI / 4.0).unwrap())
+            .unwrap();
+        off.transform(&crate::affine::translation([10.0, 0.0, 0.0]).unwrap())
+            .unwrap();
+        let hole = make_cylinder([0.0, 0.0, 10.0], 2.0, 40.0).unwrap();
+        hole.transform(
+            &crate::affine::rotation([0.0, 0.0, 10.0], [1.0, 0.0, 0.0], PI / 2.0).unwrap(),
+        )
+        .unwrap();
+        hole.transform(&crate::affine::translation([0.0, 20.0, 0.0]).unwrap())
+            .unwrap();
+        let bar = op(bar, off, crate::BooleanOp::Subtract);
+        op(bar, hole, crate::BooleanOp::Subtract)
+    };
+    for (d, past) in [(7.99, false), (8.01, true)] {
+        let event = flat_passes(&holed(), 0.0, d);
+        let told = event == past.then_some(FlatEvent::EdgesCross);
+        assert!(told, "hole at the side, moved {d}: {event:?}");
+    }
+    let pocket = op(
+        make_box([-20.0, 0.0, -20.0], [40.0, 10.0, 40.0]).unwrap(),
+        make_box([-5.0, 0.0, -5.0], [10.0, 5.0, 10.0]).unwrap(),
+        crate::BooleanOp::Subtract,
+    );
+    assert_eq!(flat_passes(&pocket, 5.0, -3.0), None);
+    let want = 16000.0 - 800.0;
+    let got = flat_moved(&pocket, 5.0, -3.0);
+    assert!(got.as_ref().is_ok_and(|v| rel(*v, want) < 1e-9), "{got:?}");
+    let on_head = || {
+        let shaft = make_cylinder([0.0, 0.0, 0.0], 5.0, 30.0).unwrap();
+        let head = make_cylinder([0.0, 0.0, -10.0], 7.5, 10.0).unwrap();
+        let b = op(shaft, head, crate::BooleanOp::Union);
+        let under = make_box([-20.0, -40.0, -20.0], [40.0, 33.4, 60.0]).unwrap();
+        op(b, under, crate::BooleanOp::Subtract)
+    };
+    assert_eq!(flat_passes(&on_head(), -6.6, -9.1), None);
+    for d in [-1.0, -3.0] {
+        assert_eq!(
+            flat_passes(&on_head(), -6.6, d),
+            None,
+            "head alone, moved {d}"
+        );
+        let want = 30.0 * PI * 25.0 + 10.0 * disc_beyond(7.5, -6.6 - d);
+        let got = flat_moved(&on_head(), -6.6, d);
+        assert!(
+            got.as_ref().is_ok_and(|v| rel(*v, want) < 1e-9),
+            "head alone, moved {d}: {got:?}, expected {want}"
+        );
+    }
+}
+
+/// (#33705) A flat moved past an event keeps what names its edges: each edge of the result is
+/// one of the body's, or stands in for those it passed. Moved in past the seam at a bolt's
+/// widest place, and past a hexagonal shaft's corners, every edge of the result still comes
+/// from an edge, as it does moved short of them.
+#[test]
+fn a_flat_moved_past_an_event_carries_the_edges_it_passed() {
+    all_fixes();
+    for (make, y, d) in [
+        (flat_bolt as fn(Option<f64>) -> Body, -2.1, -2.0),
+        (flat_bolt, -2.1, -4.0),
+        (flat_bolt, -2.1, -8.0),
+    ] {
+        for bore in [None, Some(2.95)] {
+            let b = make(bore);
+            let o = order(&b);
+            let faces = faces_at_y(&b, &o, y);
+            let made = crate::history::Made::Local { moved: &faces };
+            let h =
+                crate::history::recorded(&b, &o, made, || offset_faces(&b, &o, &faces, d)).unwrap();
+            let bare = h.edges.iter().filter(|from| from.is_empty()).count();
+            assert_eq!(bare, 0, "bore {bore:?} moved {d}: {:?}", h.edges);
+        }
+    }
+}
+
+/// (#33705) A ball bored through under a flat that the bore parts in two: moved in past the
+/// bore, the two close up into the one flat of the ball's cap, and its rim is named.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn two_flats_parted_by_a_bore_close_up_into_one_past_it() {
+    all_fixes();
+    let op = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    let bored = |turn: f64| {
+        let ball = make_sphere([0.0; 3], 7.5).unwrap();
+        let bore = make_cylinder([0.0, 0.0, -20.0], 2.95, 40.0).unwrap();
+        bore.transform(&crate::affine::rotation([0.0; 3], [0.0, 1.0, 0.0], turn).unwrap())
+            .unwrap();
+        let under = make_box([-20.0, -40.0, -20.0], [40.0, 37.9, 40.0]).unwrap();
+        let b = op(ball, bore, crate::BooleanOp::Subtract);
+        op(b, under, crate::BooleanOp::Subtract)
+    };
+    for (turn, d) in [
+        (0.0, -5.06),
+        (0.0, -8.0),
+        (PI / 2.0, -5.06),
+        (PI / 2.0, -8.0),
+    ] {
+        let h = -2.1 - d;
+        let want = PI * (7.5 - h) * (7.5 - h) * (15.0 + h) / 3.0;
+        let got = flat_moved(&bored(turn), -2.1, d);
+        assert!(
+            got.as_ref().is_ok_and(|v| rel(*v, want) < 1e-9),
+            "turned {turn}, moved {d}: {got:?}, expected {want}"
+        );
+        let b = bored(turn);
+        let o = order(&b);
+        let faces = faces_at_y(&b, &o, -2.1);
+        assert_eq!(faces.len(), 2);
+        let made = crate::history::Made::Local { moved: &faces };
+        let h = crate::history::recorded(&b, &o, made, || offset_faces(&b, &o, &faces, d)).unwrap();
+        let named = h.edges.iter().all(|from| !from.is_empty());
+        assert!(named, "turned {turn}, moved {d}: {:?}", h.edges);
+    }
+}
