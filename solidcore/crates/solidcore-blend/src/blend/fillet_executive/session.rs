@@ -123,6 +123,47 @@ mod touching_rails;
 mod trace_reach;
 mod trim_at_creases;
 mod two_offsets;
+
+thread_local! {
+    /// [`with_open_chains_one_offset`] is running on this thread.
+    static OPEN_CHAINS_ONE_OFFSET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// How many open chains (or single edges) this thread has chamfered station by station
+    /// ([`open_chains_held_stationwise`]).
+    static OPEN_CHAINS_STATIONWISE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many open chains or single edges this thread has chamfered station by station (T-7073),
+/// a count that only grows. A caller whose blend failed with the count moved knows the station
+/// solve was in it, and may try the blend again with one offset for those chains
+/// ([`with_open_chains_one_offset`]).
+#[must_use]
+pub fn open_chains_held_stationwise() -> u64 {
+    OPEN_CHAINS_STATIONWISE.with(std::cell::Cell::get)
+}
+
+/// `f`, with the open chains and single edges whose wedge varies chamfered with one offset for
+/// the chain, as before T-7073, not station by station.
+pub fn with_open_chains_one_offset<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            OPEN_CHAINS_ONE_OFFSET.with(|c| c.set(before));
+        }
+    }
+    let _restore = Restore(OPEN_CHAINS_ONE_OFFSET.with(|c| c.replace(true)));
+    f()
+}
+
+/// Whether [`with_open_chains_one_offset`] is running on this thread.
+fn open_chains_one_offset() -> bool {
+    OPEN_CHAINS_ONE_OFFSET.with(std::cell::Cell::get)
+}
+
+/// Count one open chain taken station by station ([`open_chains_held_stationwise`]).
+fn note_open_chain_stationwise() {
+    OPEN_CHAINS_STATIONWISE.with(|c| c.set(c.get().wrapping_add(1)));
+}
 pub use original_trim::{OriginalSurfaceDeletion, OriginalSurfaceSelection};
 
 const OP: &str = "blend::fillet_executive::session";

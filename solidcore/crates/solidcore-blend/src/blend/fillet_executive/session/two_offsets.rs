@@ -1247,6 +1247,7 @@ impl FilletSession<'_> {
                 && equal_chamfer
                 && !varying_chain
                 && !closed_unanchored.get(index).copied().unwrap_or(false)
+                && !super::open_chains_one_offset()
             {
                 let tol = 0.5 * target.tolerance();
                 let mut low = f64::INFINITY;
@@ -1293,6 +1294,7 @@ impl FilletSession<'_> {
                     }
                 }
                 if !runs_out && low.is_finite() && high.is_finite() && high - low > tol {
+                    super::note_open_chain_stationwise();
                     varying_chain = true;
                     wedge = wedges
                         .get(index)
