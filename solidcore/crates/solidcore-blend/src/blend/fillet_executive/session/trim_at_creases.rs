@@ -5182,6 +5182,57 @@ mod tests {
             );
         }
 
+        // Circular round (code 1, r = 5 > w = 3) on the same oblique bevel step must also cap
+        // at x = -63 instead of extending the bevel plane into the shank: per side, the removed
+        // volume is 60 * r^2 * (1 - pi/4) + r^3 * (5/6 - pi/4) - sliver(r, r - w).
+        {
+            let mut k = Kernel {
+                fixes: crate::kernel::UpstreamFixes::all(),
+                ..Kernel::default()
+            };
+            let mut main_block =
+                create_box(&mut k, Point3::new(-63.0, -10.0, 0.0), 63.0, 20.0, 20.0).unwrap();
+            let e1 = find_edge(&k, &main_block, Point3::new(-63.0, -10.0, 10.0));
+            let e2 = find_edge(&k, &main_block, Point3::new(-63.0, 10.0, 10.0));
+            {
+                let mut s = FilletSession::new(&mut k, &mut main_block).unwrap();
+                s.prepare_constant_radius_edges(&mut k, &[e1, e2], 3.0, 0, 1, 1.0)
+                    .unwrap();
+                s.do_fillet(&mut k).unwrap();
+            }
+            let shank =
+                create_box(&mut k, Point3::new(-73.0, -7.0, 0.0), 13.0, 14.0, 20.0).unwrap();
+            let mut body = boolean_union(&mut k, main_block, shank).unwrap();
+            let v0 = measure_volume(&k, &mut body);
+            let c1 = find_edge(&k, &body, Point3::new(-30.0, -10.0, 0.0));
+            let c2 = find_edge(&k, &body, Point3::new(-30.0, 10.0, 0.0));
+            let r = 5.0_f64;
+            let h = r - 3.0;
+            {
+                let mut s = FilletSession::new(&mut k, &mut body).unwrap();
+                s.prepare_constant_radius_edges(&mut k, &[c1, c2], r, 1, 1, 1.0)
+                    .unwrap();
+                s.do_fillet(&mut k).unwrap();
+            }
+            assert!(
+                is_manifold_solid(&body).unwrap(),
+                "round r={r} not manifold"
+            );
+            let s = (r * r - h * h).sqrt();
+            let sliver = 0.5 * r * h * h
+                - h * (0.5 * h * s + 0.5 * r * r * crate::math::det::asin(h / r))
+                + (r * r * r - s * s * s) / 3.0;
+            let want_removed = 2.0
+                * (60.0 * r * r * (1.0 - std::f64::consts::FRAC_PI_4)
+                    + r * r * r * (5.0 / 6.0 - std::f64::consts::FRAC_PI_4)
+                    - sliver);
+            let removed = v0 - measure_volume(&k, &mut body);
+            assert!(
+                (removed - want_removed).abs() < 1e-4,
+                "round r={r}: removed={removed} want={want_removed}"
+            );
+        }
+
         // Square 90-degree step (advance == 0): stays on the existing planar end-face cut,
         // removing 2 * 60 * 12.5 = 1500.0 at d = 5.
         {
