@@ -1530,9 +1530,11 @@ impl SolveApp {
     }
 
     /// Publish this frame's tab accent from the open tab, the sketch being edited and the active
-    /// tool or dialog, the three values [`theme::publish_tab`] takes.
+    /// tool or dialog, the three values [`theme::publish_tab`] takes, and the text cursor's blink
+    /// for the renderer ([`safe_graphics::steady_cursor`]).
     pub(crate) fn publish_tab_accent(&self, ctx: &egui::Context) {
         theme::publish_tab(&self.ui.tab, self.session.active_sketch.is_some(), self.tool.is_some() || self.dialog.is_some(), ctx);
+        safe_graphics::steady_cursor(self, ctx);
     }
 
     pub fn new(mut session: Session, services: Services) -> Self {

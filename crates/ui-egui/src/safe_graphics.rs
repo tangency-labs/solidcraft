@@ -42,6 +42,18 @@ pub(crate) fn path_tracer(app: &SolveApp) -> bool {
     !app.safe_graphics
 }
 
+/// On the software renderer the text cursor stays lit rather than blinking (#27502). A blinking
+/// cursor in a focused field asks for a frame every half second, and on WARP one frame of the
+/// window costs seconds of CPU on every core, so an idle window kept the machine busy. On a GPU the
+/// cursor blinks as before. Checked each frame, as a lost device can move the session onto the
+/// software renderer, and a theme change sets the style afresh.
+pub(crate) fn steady_cursor(app: &SolveApp, ctx: &egui::Context) {
+    let blink = !app.graphics.software;
+    if ctx.global_style().visuals.text_cursor.blink != blink {
+        ctx.global_style_mut(|style| style.visuals.text_cursor.blink = blink);
+    }
+}
+
 /// What the line over the view shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Line {
@@ -141,4 +153,30 @@ fn edit(app: &SolveApp, change: impl FnOnce(&mut serde_json::Map<String, serde_j
     change(&mut record);
     object.insert(KEY.into(), serde_json::Value::Object(record));
     solidcraft_engine::io::safe_write::write_atomic(path, graphics.to_string().as_bytes(), false).map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    /// An idle window with a text field in focus (#27502): the open command search, left alone
+    /// for 10 s. On a GPU its cursor blinks, a frame every half second. On the software renderer,
+    /// where a frame of the window cost seconds of CPU on every core, it stays lit and the window
+    /// rests.
+    #[test]
+    fn an_idle_text_field_draws_no_frames_on_the_software_renderer() {
+        let mut drawn = Vec::new();
+        for software in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.graphics.software = software;
+            h.call("ui.palette", json!({}));
+            h.frames_at_rest(30.0, 0.0);
+            assert!(h.app.ui.palette_open, "the search stays open");
+            assert_eq!(h.ctx.global_style().visuals.text_cursor.blink, !software);
+            drawn.push(h.frames_at_rest(10.0, 0.0));
+        }
+        assert!(drawn[0] >= 18, "the cursor blinks on a GPU: {drawn:?} frames in 10 s");
+        assert!(drawn[1] <= 4, "the window rests on the software renderer: {drawn:?} frames in 10 s");
+    }
 }
