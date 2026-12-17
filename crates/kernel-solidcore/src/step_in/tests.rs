@@ -2594,6 +2594,144 @@ fn a_spline_edge_starting_just_past_its_first_knot_near_zero_keeps_the_solid() {
     assert_eq!(m.faces, 4);
 }
 
+/// A square prism (10 mm a side, 10 mm high) with one corner a strip: one rational Bezier patch
+/// of degree (3, 2), written as a complex entity, bounded by a line, a long spline and two short
+/// splines. The patch is stored from z = 0.75 only, while the face and its edges run from z = 0,
+/// on the patch's polynomial continuation. With unit weights its section is the parabola from
+/// (10, 8) to (8, 10) about (10, 10), which cuts c²/6 off the corner (c = 2: the control
+/// triangle's c²/2 less the parabola's two thirds of it), so V = 10 (100 − 2/3).
+fn short_patch_prism() -> String {
+    let mut t = String::from(HEAD);
+    let section = [(0.0, 0.0), (10.0, 0.0), (10.0, 8.0), (8.0, 10.0), (0.0, 10.0)];
+    // Points and vertices: #100.. and #110.. at z = 0, five more of each at z = 10.
+    for (level, z) in [0.0, 10.0].into_iter().enumerate() {
+        for (i, (x, y)) in section.iter().enumerate() {
+            let id = level * 5 + i;
+            t += &format!("#{}=CARTESIAN_POINT('',({x:?},{y:?},{z:?}));\n#{}=VERTEX_POINT('',#{});\n", 100 + id, 110 + id, 100 + id);
+        }
+    }
+    let line = |t: &mut String, edge: usize, a: usize, b: usize, d: (f64, f64, f64)| {
+        let n = 1000 + 10 * edge;
+        *t += &format!("#{}=DIRECTION('',({:?},{:?},{:?}));\n#{}=VECTOR('',#{},1.);\n", n, d.0, d.1, d.2, n + 1, n);
+        *t += &format!("#{}=LINE('',#{},#{});\n#{edge}=EDGE_CURVE('',#{},#{},#{},.T.);\n", n + 2, 100 + a, n + 1, 110 + a, 110 + b, n + 2);
+    };
+    let spline = |t: &mut String, edge: usize, a: usize, b: usize, inner: [(f64, f64, f64); 2]| {
+        let n = 1000 + 10 * edge;
+        for (k, (x, y, z)) in inner.into_iter().enumerate() {
+            *t += &format!("#{}=CARTESIAN_POINT('',({x:?},{y:?},{z:?}));\n", n + k);
+        }
+        *t += &format!(
+            "#{}=B_SPLINE_CURVE_WITH_KNOTS('',3,(#{},#{},#{},#{}),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.);\n#{edge}=EDGE_CURVE('',#{},#{},#{},.T.);\n",
+            n + 2,
+            100 + a,
+            n,
+            n + 1,
+            100 + b,
+            110 + a,
+            110 + b,
+            n + 2
+        );
+    };
+    // Edges #1 to #5 round the bottom, #6 to #10 round the top, #11 to #15 up the sides.
+    for (level, z) in [0.0, 10.0].into_iter().enumerate() {
+        let (e, p) = (level * 5 + 1, level * 5);
+        line(&mut t, e, p, p + 1, (1.0, 0.0, 0.0));
+        line(&mut t, e + 1, p + 1, p + 2, (0.0, 1.0, 0.0));
+        // The strip's end: the parabola raised to a cubic.
+        spline(&mut t, e + 2, p + 2, p + 3, [(10.0, 8.0 + 4.0 / 3.0, z), (8.0 + 4.0 / 3.0, 10.0, z)]);
+        line(&mut t, e + 3, p + 3, p + 4, (-1.0, 0.0, 0.0));
+        line(&mut t, e + 4, p + 4, p, (0.0, -1.0, 0.0));
+    }
+    for (e, p) in [(11, 0), (12, 1), (13, 2), (15, 4)] {
+        line(&mut t, e, p, p + 5, (0.0, 0.0, 1.0));
+    }
+    spline(&mut t, 14, 3, 8, [(8.0, 10.0, 10.0 / 3.0), (8.0, 10.0, 20.0 / 3.0)]);
+    // The strip's net: u up the prism from z = 0.75, v across the corner.
+    let mut rows = Vec::new();
+    for i in 0..4 {
+        let z = 0.75 + 9.25 * f64::from(i) / 3.0;
+        let mut row = Vec::new();
+        for (j, (x, y)) in [(10.0, 8.0), (10.0, 10.0), (8.0, 10.0)].into_iter().enumerate() {
+            let id = 500 + 3 * i as usize + j;
+            t += &format!("#{id}=CARTESIAN_POINT('',({x:?},{y:?},{z:?}));\n");
+            row.push(format!("#{id}"));
+        }
+        rows.push(format!("({})", row.join(",")));
+    }
+    t += &format!(
+        "#600=(BOUNDED_SURFACE()B_SPLINE_SURFACE(3,2,({}),.UNSPECIFIED.,.F.,.F.,.F.)B_SPLINE_SURFACE_WITH_KNOTS((4,4),(3,3),(0.,1.),(0.,1.),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(((1.,1.,1.),(1.,1.,1.),(1.,1.,1.),(1.,1.,1.)))REPRESENTATION_ITEM('')SURFACE());\n",
+        rows.join(",")
+    );
+    // Planes #601 to #606: a point, the outward normal and a direction in the plane.
+    let planes: [(usize, (f64, f64, f64), (f64, f64, f64)); 6] = [
+        (0, (0.0, 0.0, -1.0), (1.0, 0.0, 0.0)),
+        (5, (0.0, 0.0, 1.0), (1.0, 0.0, 0.0)),
+        (0, (0.0, -1.0, 0.0), (1.0, 0.0, 0.0)),
+        (1, (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)),
+        (3, (0.0, 1.0, 0.0), (1.0, 0.0, 0.0)),
+        (0, (-1.0, 0.0, 0.0), (0.0, 1.0, 0.0)),
+    ];
+    for (k, (p, n, x)) in planes.iter().enumerate() {
+        let id = 700 + 10 * k;
+        t += &format!(
+            "#{}=DIRECTION('',({:?},{:?},{:?}));\n#{}=DIRECTION('',({:?},{:?},{:?}));\n#{}=AXIS2_PLACEMENT_3D('',#{},#{id},#{});\n#{}=PLANE('',#{});\n",
+            id,
+            n.0,
+            n.1,
+            n.2,
+            id + 1,
+            x.0,
+            x.1,
+            x.2,
+            id + 2,
+            100 + p,
+            id + 1,
+            601 + k,
+            id + 2
+        );
+    }
+    // Faces: the surface, its same sense, and its loop (edge, forward). The strip's normal
+    // (u cross v) points into the prism.
+    let faces: [(usize, &str, &[(usize, bool)]); 7] = [
+        (601, "T", &[(5, false), (4, false), (3, false), (2, false), (1, false)]),
+        (602, "T", &[(6, true), (7, true), (8, true), (9, true), (10, true)]),
+        (603, "T", &[(1, true), (12, true), (6, false), (11, false)]),
+        (604, "T", &[(2, true), (13, true), (7, false), (12, false)]),
+        (600, "F", &[(3, true), (14, true), (8, false), (13, false)]),
+        (605, "T", &[(4, true), (15, true), (9, false), (14, false)]),
+        (606, "T", &[(5, true), (11, true), (10, false), (15, false)]),
+    ];
+    let mut next = 2000;
+    let mut shell = Vec::new();
+    for (surface, sense, uses) in faces {
+        let mut oriented = Vec::new();
+        for (edge, forward) in uses {
+            let sense = if *forward { "T" } else { "F" };
+            t += &format!("#{next}=ORIENTED_EDGE('',*,*,#{edge},.{sense}.);\n");
+            oriented.push(format!("#{next}"));
+            next += 1;
+        }
+        t += &format!("#{next}=EDGE_LOOP('',({}));\n#{}=FACE_OUTER_BOUND('',#{next},.T.);\n", oriented.join(","), next + 1);
+        t += &format!("#{}=ADVANCED_FACE('',(#{}),#{surface},.{sense}.);\n", next + 2, next + 1);
+        shell.push(format!("#{}", next + 2));
+        next += 3;
+    }
+    t += &format!("#800=CLOSED_SHELL('',({}));\n#801=MANIFOLD_SOLID_BREP('Strip',#800);\n#802=SHAPE_REPRESENTATION('',(#801),$);\n", shell.join(","));
+    t + TAIL
+}
+
+#[test]
+fn a_face_that_runs_past_its_spline_patch_imports_on_the_patch_continued() {
+    let imp = step_import(&short_patch_prism()).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    let b = &imp.bodies[0];
+    assert!(b.closed && b.refused.is_none(), "{:?}", imp.warnings);
+    crate::validation::check_kept(&b.body).unwrap_or_else(|e| panic!("{e}"));
+    let m = measure(&b.body).unwrap();
+    assert!(rel(m.volume, 10.0 * (100.0 - 2.0 / 3.0)) < 1e-6, "volume {}", m.volume);
+    assert_eq!(m.faces, 7);
+}
+
 fn context(id: u64, unit: &str) -> String {
     format!(
         "#{id}=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{}))GLOBAL_UNIT_ASSIGNED_CONTEXT((#{},#{}))REPRESENTATION_CONTEXT('',''));\n#{}=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-6),#{},'','');\n#{}={unit};\n#{}=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));\n",
@@ -4349,6 +4487,35 @@ fn a_band_whose_loop_winds_round_its_cylinder_more_than_once_gets_its_seam() {
     assert!(rel(m.area, want) < 1e-3, "area {} vs {want}", m.area);
 }
 
+/// The cube's bottom and side use separate STEP edges on the same segment. Its topology is
+/// open, but merging the duplicate edges recovers the whole unit cube before shell validation.
+/// The repair is reported; it must not label the resulting solid as surfaces.
+#[test]
+fn a_shell_the_sewing_closes_has_no_incomplete_import_note() {
+    let cube = cube_entities();
+    let edge = "#400=ORIENTED_EDGE('',*,*,#323,.F.);";
+    assert!(cube.contains(edge));
+    let mut t = String::from(HEAD);
+    t += &cube.replacen(edge, "#400=ORIENTED_EDGE('',*,*,#800,.F.);", 1);
+    // Edge #323 runs from vertex #213 to #210 on line #303. Give just its bottom-face
+    // use a distinct identity, leaving its geometry and all six faces unchanged.
+    t += "#800=EDGE_CURVE('',#213,#210,#303,.T.);\n";
+    t += &context(10, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    t += "#9=ADVANCED_BREP_SHAPE_REPRESENTATION('Box',(#101),#10);\n";
+    t += TAIL;
+    let imp = step_import(&t).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    let closed = &imp.bodies[0];
+    assert!(closed.closed && !closed.body.is_surface(), "{:?}", imp.warnings);
+    assert!(closed.refused.is_none(), "{:?}", closed.refused);
+    assert!(imp.warnings.iter().any(|w| w.contains("1 edges the file writes twice")), "{:?}", imp.warnings);
+    let m = measure(&closed.body).unwrap();
+    assert_eq!(m.faces, 6);
+    // Sewing coincident edges changes no geometry: the unit cube has volume 1 mm³.
+    assert!(rel(m.volume, 1.0) < 1e-9, "volume {}", m.volume);
+    assert!(m.notes.iter().all(|n| !n.contains("imported as surfaces") && !n.contains("faces left out")), "{:?}", m.notes);
+}
+
 /// A solid whose shell the file leaves open (a unit cube written without its top face, as a
 /// MANIFOLD_SOLID_BREP of a CLOSED_SHELL) was refused as a whole when sewing its faces did not
 /// close it. It is now read as one sheet with all five of its faces, which share the edges they
@@ -5383,6 +5550,29 @@ fn a_cylinder_whose_rim_lies_a_little_off_its_wall_keeps_its_wall() {
     // Between the cylinder's volume and that of one as wide as the upper rim.
     let (low, high) = (std::f64::consts::PI * 10.0 * 10.0 * 5.0, std::f64::consts::PI * 10.0002 * 10.0002 * 5.0);
     assert!(m.volume > low * (1.0 - 1e-6) && m.volume < high * (1.0 + 1e-6), "volume {} outside {low}..{high}", m.volume);
+}
+
+/// `bar_stepped_end_sloped` (tests/step-regressions): a round bar of radius 10 and top at z = 20
+/// whose lower end is two flat cuts meeting along a diameter, one 0.05 mm above the other, each
+/// sloping away from the diameter by 0.05 mm per mm. The wall's lower rim is two half ellipses,
+/// each one rational cubic piece going exactly half way round the axis, and the two short
+/// straight edges of the step. One piece's end angle read a rounding short of half a turn, so it
+/// was not halved: its arc was widened by the tolerance over its hull's distance from the axis,
+/// a rounding, to the whole turn, and the wall, left no angle for its seam, was left out ("a band
+/// whose other loops leave its seam no angle, and no ruling that crosses each of them once"), the
+/// part coming in open. It reads whole, with its closed-form volume.
+#[test]
+fn a_bar_whose_stepped_end_has_sloped_half_turn_spline_rims_keeps_its_wall() {
+    let text = include_str!("../../../../tests/step-regressions/bar_stepped_end_sloped.step");
+    let imp = step_import(text).unwrap_or_else(|e| panic!("{e}"));
+    assert!(!imp.warnings.iter().any(|w| w.contains("left out") || w.contains("not imported") || w.contains("as surfaces")), "{:?}", imp.warnings);
+    assert_eq!(imp.bodies.len(), 1);
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert_eq!(m.faces, 5);
+    // The bar down to z = 0, less the half disc of the step, plus the two wedges under the slopes.
+    let (r, step, slope) = (10.0_f64, 0.05, 0.05);
+    let volume = std::f64::consts::PI * r * r * (20.0 - step / 2.0) + 4.0 * slope * r * r * r / 3.0;
+    assert!(rel(m.volume, volume) < 1e-6, "volume {} vs {volume}", m.volume);
 }
 
 /// `cylinder_rim_two_edges_at_spline_seam` (tests/step-regressions): a cylinder of radius 10
