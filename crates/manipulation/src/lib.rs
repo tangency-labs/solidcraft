@@ -38,6 +38,14 @@ impl Field {
             return Err(InvalidSnap);
         }
         let value = snap.apply(self.start, travel, wrap_from).ok_or(InvalidSnap)?;
+        // With two limits the canonical revolution starts at min. Only the
+        // excluded arc above max needs projection. Use the same circular
+        // distance as named targets, keeping the upper bound on a tie.
+        if let (Some(_), Some(min), Some(max)) = (wrap_from, self.binding.min, self.binding.max)
+            && value > max
+        {
+            return Snap::Targets { values: &[max, min], tolerance: f64::MAX }.apply(value, 0.0, wrap_from).ok_or(InvalidSnap);
+        }
         // A valid starting value guarantees ordered bounds without NaNs.
         Ok(value.clamp(self.binding.min.unwrap_or(f64::NEG_INFINITY), self.binding.max.unwrap_or(f64::INFINITY)))
     }

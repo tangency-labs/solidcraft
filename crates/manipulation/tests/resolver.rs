@@ -138,3 +138,25 @@ fn orientation_respects_upper_only_and_symmetric_bounds_at_rest() {
         assert_eq!(resolver.resolve(Sample::Point(X), Snap::Step(0.1)), Ok(start));
     }
 }
+
+#[test]
+fn orientation_projects_the_excluded_arc_to_the_nearest_endpoint() {
+    let mut set = description(Motion::Turn { angle: id("angle"), axis: Z, domain: TurnDomain::Orientation });
+    set.bindings[2].min = Some(-FRAC_PI_2);
+    set.bindings[2].max = Some(FRAC_PI_2);
+    for sign in [-1.0, 1.0] {
+        let start = sign * FRAC_PI_2;
+        let mut resolver = Resolver::begin(&set, &id("edit"), Candidate::Turn(start), Sample::Point(X)).unwrap();
+        let (sin, cos) = cad_geom::det::sin_cos(sign * 0.1);
+        // Outward travel is 0.1 from this endpoint and PI - 0.1 from the other.
+        for snap in [Snap::Free, Snap::Step(0.1), Snap::Targets { values: &[0.0], tolerance: 0.01 }] {
+            assert_eq!(resolver.resolve(ray(cos, sin), snap), Ok(Candidate::Turn(start)));
+        }
+        // Crossing the excluded arc's midpoint makes the other end closer.
+        let (far_sin, far_cos) = cad_geom::det::sin_cos(sign * 2.0);
+        assert_eq!(resolver.resolve(ray(far_cos, far_sin), Snap::Free), Ok(Candidate::Turn(-start)));
+        // Back inside the legal arc the unmodified value is available again.
+        let Candidate::Turn(value) = resolver.resolve(ray(cos, -sin), Snap::Free).unwrap() else { panic!() };
+        close(value, start - sign * 0.1);
+    }
+}
