@@ -7928,6 +7928,32 @@ fn a_two_body_pattern_with_a_skipped_copy_keeps_the_names_of_copies_it_stops_mak
 }
 
 #[test]
+fn a_two_body_pattern_with_a_skipped_instance_keeps_the_names_of_copies_it_stops_making() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"k","expression":"5","unit":""}));
+    run(&mut s, "solid.cylinder", json!({"base":[0,0,-2],"diameter":1.5,"height":8,"operation":"new","body_name":"pin"}));
+    run(&mut s, "solid.cylinder", json!({"base":[0,-4,-2],"diameter":1.5,"height":8,"operation":"new","body_name":"peg"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies":["pin","peg"],"count1":"k","spacing1":"5 mm","dir1":[1,0,0],"skip":[2]}));
+    // The pin at the far end, whatever it is called.
+    let far = {
+        let st = s.model.state();
+        st.bodies
+            .iter()
+            .find(|b| {
+                b.name.starts_with("pin") && b.body.exact_bounds().is_ok_and(|e| (e.center().x - 20.0).abs() < 1e-6 && e.center().y.abs() < 1e-6)
+            })
+            .map(|b| b.name.clone())
+            .unwrap()
+    };
+    run(&mut s, "solid.move", json!({"bodies":[far.clone()],"translate":[0,0,50]}));
+    assert_eq!(body_centre(&s, &far), Some((20, 0)));
+    run(&mut s, "parameters.change", json!({"name":"k","expression":"3"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies":["pin"],"count1":2,"spacing1":"3 mm","dir1":[0,1,0]}));
+    run(&mut s, "parameters.change", json!({"name":"k","expression":"5"}));
+    assert_eq!(body_centre(&s, &far), Some((20, 0)), "the lifted pin is still the one at the far end");
+}
+
+#[test]
 fn pattern_member_numbers_start_with_two_in_every_command() {
     for (command, params) in [
         ("solid.pattern.rectangular", json!({"features":["Seed"],"dir1":[1,0,0],"count1":2,"spacing1":30})),
