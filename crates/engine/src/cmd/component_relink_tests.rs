@@ -406,6 +406,14 @@ fn update_links_follows_the_canvases_a_linked_design_brings() {
         updated["updated"].as_array().is_some_and(|u| u.len() == 1) && updated["unchanged"].as_array().is_some_and(|u| u.is_empty()),
         "a change in the design's images is an update: {updated}"
     );
+    // The link saves each pair of canvas ids as two numbers (#1017), and a text id there does not load.
+    let link = &s.doc.links[&component];
+    let saved = serde_json::to_value(link).unwrap();
+    let pairs = saved["canvases"].as_array().unwrap();
+    assert!(!pairs.is_empty() && pairs.iter().all(|p| p.as_array().is_some_and(|p| p.len() == 2 && p.iter().all(|id| id.is_u64()))), "{saved}");
+    let mut text = saved.clone();
+    text["canvases"][0][0] = json!("00000000000000000000000034");
+    assert!(serde_json::from_value::<solidcraft_doc::DesignLink>(text).is_err(), "a text canvas id in a link is refused");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -4626,6 +4634,95 @@ fn move_can_break_an_existing_link_cycle_when_the_source_path_disappears() {
 }
 
 #[test]
+fn update_links_split_face_follows_each_stored_pick() {
+    let dir = folder("split-face-picks");
+    let source = dir.join("part.sc");
+    let mut part = Session::default();
+    run(&mut part, "sketch.create", json!({"plane":"XY"}));
+    run(&mut part, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,30]}));
+    run(&mut part, "sketch.finish", json!({}));
+    run(&mut part, "solid.extrude", json!({"distance":10}));
+    run(&mut part, "file.save", json!({"path":source}));
+    let mut assembly = Session::default();
+    run(&mut assembly, "component.insert_design", json!({"path":source,"name":"linked"}));
+    run(&mut assembly, "component.create", json!({"name":"block","activate":true}));
+    run(&mut assembly, "solid.box", json!({"length":10,"width":10,"height":5,"corner":[100,0,0]}));
+    run(&mut assembly, "component.activate", json!({"component":"root"}));
+    run(&mut assembly, "sketch.create", json!({"name":"Attached","plane":{"face":[30,15,10]}}));
+    run(&mut assembly, "sketch.finish", json!({}));
+    run(&mut assembly, "sketch.create", json!({"name":"Removed","plane":{"face":[20,15,10]}}));
+    run(&mut assembly, "sketch.finish", json!({}));
+    run(
+        &mut assembly,
+        "joint.create",
+        json!({"name":"Seat","type":"rigid",
+        "a":{"occurrence":"linked","face":[5,25,10]},"b":{"occurrence":"block","face":[105,5,0]}}),
+    );
+    run(&mut assembly, "joint.origin", json!({"name":"RightSeat","occurrence":"linked","face":[30,15,10]}));
+    let attached = assembly.doc.features.iter().find(|f| f.name == "Attached").unwrap();
+    let solidcraft_doc::FeatureKind::Sketch { plane, .. } = &attached.kind else { panic!("not a sketch") };
+    let mut whole_face = solidcraft_doc::face_anchor::plane_face_anchor(plane).unwrap().target.clone();
+    // The slot removes this stored point, but the lineage still covers both remaining pieces.
+    whole_face.point = crate::Vec3::new(20., 15., 10.);
+    assembly.doc_mut().print_faces.insert(whole_face.body.clone(), whole_face.clone());
+    assembly.doc_mut().configs.columns.push(solidcraft_doc::config::Column::FaceAppearance(whole_face.clone()));
+    assembly.doc_mut().appearances.faces.push(solidcraft_doc::appearance::FaceLook {
+        body: whole_face.body.clone(),
+        point: whole_face.point,
+        look: solidcraft_doc::appearance::Look::custom([190, 20, 30], 1.0),
+        name: Some(whole_face.name.clone()),
+        strict_name: true,
+        certificate: whole_face.certificate.clone(),
+    });
+    let names = assembly.doc.to_json();
+    run(&mut assembly, "component.update_links", json!({}));
+    assert_eq!(assembly.doc.to_json(), names, "a no-op update must keep face names");
+    run(&mut part, "sketch.create", json!({"plane":{"face":[20,15,10]}}));
+    run(&mut part, "sketch.rectangle.two_point", json!({"p0":[18,-5],"p1":[22,35]}));
+    run(&mut part, "sketch.finish", json!({}));
+    run(&mut part, "solid.extrude", json!({"distance":2,"operation":"cut","direction":"flip"}));
+    run(&mut part, "file.save", json!({"path":source}));
+    let reply = run(&mut assembly, "component.update_links", json!({}));
+    let warnings = reply["warnings"].as_array().unwrap();
+    assert!(!warnings.iter().any(|w| w.as_str().unwrap().contains("feature Attached:")), "{reply}");
+    assert!(warnings.iter().any(|w| w.as_str().unwrap().contains("feature Removed:")), "{reply}");
+    let joints = run(&mut assembly, "joint.list", json!({}));
+    assert_eq!(joints["errors"], json!([]), "{joints}");
+    let x = joints["joints"][0]["frame_a"]["origin"][0].as_f64().unwrap();
+    assert!(x < 18., "{joints}");
+    let sketch = assembly.doc.features.iter().find(|f| f.name == "Attached").unwrap().id;
+    assert_eq!(assembly.model.result(sketch).unwrap().error, None);
+    let solidcraft_doc::FeatureKind::Sketch { plane, .. } = &assembly.doc.feature(sketch).unwrap().kind else { panic!("not a sketch") };
+    let anchor = solidcraft_doc::face_anchor::plane_face_anchor(plane).unwrap();
+    let state = assembly.model.state();
+    let body = state.bodies.iter().find(|b| b.definition_name() == anchor.target.body).unwrap();
+    let indices = assembly.doc.configuration_face_indices(body, &anchor.target).unwrap();
+    assert_eq!(indices.len(), 1);
+    assert!(body.body.point_lies_on_face(indices[0], crate::Vec3::new(30., 15., 10.), 1e-6).unwrap().is_some());
+    let named = assembly.doc.assembly.origins.iter().find(|o| o.name == "RightSeat").unwrap();
+    let frame = solidcraft_doc::joints::resolve_origin(&assembly.doc, &state, &named.origin).unwrap();
+    assert!(solidcraft_doc::apply_point(&frame, crate::Vec3::ZERO).x > 22., "the named origin follows the right piece beyond the slot");
+    let print = assembly.doc.print_faces.get(&whole_face.body).unwrap();
+    let solidcraft_doc::config::Column::FaceAppearance(configured) = assembly.doc.configs.columns.last().unwrap() else {
+        panic!("not a face column")
+    };
+    let appearance = assembly.doc.appearances.faces.iter().find(|f| f.look.color == [190, 20, 30]).unwrap();
+    let painted = solidcraft_doc::config::ConfigFaceTarget {
+        name: appearance.name.clone().unwrap(),
+        certificate: appearance.certificate.clone(),
+        ..whole_face.clone()
+    };
+    for target in [print, configured, &painted] {
+        let pieces = assembly.doc.configuration_face_indices(body, target).unwrap();
+        assert_eq!(pieces.len(), 2, "the 18..22 slot leaves two pieces of the original top face");
+        for x in [5., 30.] {
+            assert!(pieces.iter().any(|&i| body.body.point_lies_on_face(i, crate::Vec3::new(x, 15., 10.), 1e-6).unwrap().is_some()));
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn save_as_says_when_the_link_check_stops_at_its_limit_as_opening_the_copy_does() {
     let dir = folder("save-as-link-check-limit");
     let source = dir.join("assembly.sc");
@@ -4936,6 +5033,128 @@ fn relink_sync_names_batch_updates_placed_combine_tool_after_freeing_label() {
     let res = s.model.result(comb).unwrap();
     assert!(res.error.is_none(), "Combine should stay valid: {:?}", res.error);
 
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A linked part whose block is made again (a new feature, the same box) names its faces
+/// otherwise. A relink finds the face a joint was on where it was, so the joint keeps working and
+/// nothing moves; the reply says the joint's face was found again. A block made again 1 mm taller
+/// has no face where the joint's face was: its top is near, but it is not that face, so the joint
+/// stays in error and nothing moves.
+#[test]
+fn relink_finds_again_a_joint_face_whose_feature_was_made_again() {
+    let dir = folder("remade-block-joint-face");
+    let (before, after, taller, cap_file) = (dir.join("block-v1.sc"), dir.join("block-v2.sc"), dir.join("block-v2-taller.sc"), dir.join("cap.sc"));
+    let block = |height: f64| json!({"length": 100, "width": 40, "height": height, "corner": [0, 0, 0], "body_name": "Block"});
+    let mut part_doc = Session::default();
+    run(&mut part_doc, "solid.box", block(20.0));
+    run(&mut part_doc, "file.save", json!({"path": before}));
+    let box_id = part_doc.doc.features.first().unwrap().id;
+    run(&mut part_doc, "timeline.delete", json!({"feature": box_id}));
+    run(&mut part_doc, "solid.box", block(20.0));
+    run(&mut part_doc, "file.save", json!({"path": after}));
+    let box_id = part_doc.doc.features.first().unwrap().id;
+    run(&mut part_doc, "timeline.delete", json!({"feature": box_id}));
+    run(&mut part_doc, "solid.box", block(21.0));
+    run(&mut part_doc, "file.save", json!({"path": taller}));
+    part(&cap_file, 10);
+
+    let faces = |s: &Session| -> Vec<String> {
+        s.doc.assembly.joints.iter().find(|j| j.name == "TopSeat").map(|j| j.a.snap.face_names().into_iter().cloned().collect()).unwrap_or_default()
+    };
+    // The block as it was, grounded, and a cap seated on its top by a rigid joint.
+    let assembly = || -> (Session, u64) {
+        let mut asm = Session::default();
+        let inserted = run(&mut asm, "component.insert_design", json!({"path": before, "name": "Block"}));
+        let comp = inserted["component"].as_u64().unwrap();
+        let occurrence = inserted["occurrence"].as_u64().unwrap();
+        run(&mut asm, "occurrence.ground", json!({"occurrence": occurrence, "grounded": true}));
+        let cap = run(&mut asm, "component.insert_design", json!({"path": cap_file, "name": "Cap", "translate": [45, 10, 20]}));
+        let cap_occurrence = cap["occurrence"].as_u64().unwrap();
+        run(&mut asm, "occurrence.ground", json!({"occurrence": cap_occurrence, "grounded": false}));
+        let created = run(
+            &mut asm,
+            "joint.create",
+            json!({"name": "TopSeat", "type": "rigid",
+                "a": {"occurrence": occurrence, "face": [50, 20, 20]},
+                "b": {"occurrence": cap_occurrence, "face": [5, 10, 0]}}),
+        );
+        assert_eq!(created["errors"], json!([]), "{created}");
+        (asm, comp)
+    };
+
+    let (mut asm, comp) = assembly();
+    let picked = faces(&asm);
+    assert!(picked.iter().any(|f| f.contains(":link:")), "{picked:?}");
+    let relinked = run(&mut asm, "component.relink", json!({"component": comp, "path": after}));
+    assert_eq!(relinked["joint_errors"], json!([]), "{relinked}");
+    assert_eq!(relinked["moved_occurrences"], json!([]), "{relinked}");
+    let listed = run(&mut asm, "joint.list", json!({}));
+    assert_eq!(listed["errors"], json!([]), "{listed}");
+    // The face was named otherwise: the joint names it as it is called now.
+    assert_ne!(faces(&asm), picked, "{relinked}");
+    let warnings: Vec<&str> = relinked["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(warnings.iter().any(|w| w.starts_with("joint TopSeat named a face the new design calls otherwise")), "{warnings:?}");
+
+    // 1 mm taller: the top is 1 mm above where the joint's face was. It is not taken.
+    let (mut asm, comp) = assembly();
+    let picked = faces(&asm);
+    let relinked = run(&mut asm, "component.relink", json!({"component": comp, "path": taller}));
+    let errors: Vec<&str> = relinked["joint_errors"].as_array().unwrap().iter().filter_map(|e| e["name"].as_str()).collect();
+    assert!(errors.contains(&"TopSeat") && errors.iter().all(|n| *n == "TopSeat"), "the joint stays in error: {relinked}");
+    assert_eq!(relinked["moved_occurrences"], json!([]), "{relinked}");
+    assert_eq!(faces(&asm), picked, "the joint keeps the face it named: {relinked}");
+    let warnings: Vec<&str> = relinked["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(!warnings.iter().any(|w| w.contains("calls otherwise")), "{warnings:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A gear's pitch circle picked on a linked wheel names the wheel's round face. When the wheel is
+/// made again (a new feature, the same cylinder), a relink finds that face again where it was,
+/// and the warning names the motion link it did that for, as it names a joint.
+#[test]
+fn relink_names_a_motion_link_whose_gear_circle_was_found_again() {
+    let dir = folder("remade-wheel-gear-circle");
+    let (before, after) = (dir.join("wheel-v1.sc"), dir.join("wheel-v2.sc"));
+    let wheel = json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 10, "height": 5, "body_name": "Wheel"});
+    let mut part_doc = Session::default();
+    run(&mut part_doc, "solid.cylinder", wheel.clone());
+    run(&mut part_doc, "file.save", json!({"path": before}));
+    let made = part_doc.doc.features.first().unwrap().id;
+    run(&mut part_doc, "timeline.delete", json!({"feature": made}));
+    run(&mut part_doc, "solid.cylinder", wheel);
+    run(&mut part_doc, "file.save", json!({"path": after}));
+
+    let mut asm = Session::default();
+    run(&mut asm, "component.create", json!({"name": "Base"}));
+    run(&mut asm, "solid.box", json!({"length": 80, "width": 60, "height": 5, "corner": [-20, -30, -10]}));
+    run(&mut asm, "component.activate", json!({"component": "root"}));
+    run(&mut asm, "occurrence.ground", json!({"occurrence": "Base", "grounded": true}));
+    run(&mut asm, "component.create", json!({"name": "Mate", "grounded": false}));
+    run(&mut asm, "solid.cylinder", json!({"base": [30, 0, 0], "axis": [0, 0, 1], "radius": 20, "height": 5}));
+    run(&mut asm, "component.activate", json!({"component": "root"}));
+    let inserted = run(&mut asm, "component.insert_design", json!({"path": before, "name": "Wheel"}));
+    let (comp, wheel) = (inserted["component"].as_u64().unwrap(), inserted["occurrence"].as_u64().unwrap());
+    run(&mut asm, "occurrence.ground", json!({"occurrence": wheel, "grounded": false}));
+    // `flip`: b's z along a's, so the wheel and the mate stay as they are (not turned over onto
+    // z < 0, where the gear's circle is picked on nothing).
+    let axis = |occurrence: Value, x: f64| json!({"occurrence": occurrence, "point": [x, 0, 0], "z": [0, 0, 1]});
+    for (name, b, x) in [("Drive", json!(wheel), 0.0), ("Driven", json!("Mate"), 30.0)] {
+        run(&mut asm, "joint.create", json!({"type": "revolute", "name": name, "flip": true, "a": axis(json!("Base"), x), "b": axis(b, x)}));
+    }
+    let gear = run(&mut asm, "joint.gear", json!({"a": "Drive", "b": "Driven", "ra": {"occurrence": wheel, "circle": [10, 0, 2.5]}, "rb": 20}));
+    assert_eq!(gear["link"], json!(0), "{gear}");
+    let coupling = |s: &Session| s.doc.assembly.links.first().and_then(|l| l.coupling.clone());
+    let picked = coupling(&asm);
+
+    let relinked = run(&mut asm, "component.relink", json!({"component": comp, "path": after}));
+    // The circle names the wheel's round face as it is called now, and the link still works.
+    assert_ne!(coupling(&asm), picked, "{relinked}");
+    let listed = run(&mut asm, "joint.list", json!({}));
+    assert!(listed["links"][0].get("error").is_none_or(Value::is_null), "{listed}");
+    let warnings: Vec<&str> = relinked["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    let named = |w: &&str| w.contains("motion link Drive -> Driven") && w.contains("named a face the new design calls otherwise");
+    assert!(warnings.iter().any(named), "{warnings:?}");
     let _ = std::fs::remove_dir_all(dir);
 }
 

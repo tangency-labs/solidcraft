@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use solidcore_record::Vec3;
 use solidcore_record::brep::{Brep, Loop};
 use solidcraft_geom::{Mesh, UnitVec3};
-use solidcraft_kernel_api::{EdgeExact, FaceExact};
+use solidcraft_kernel_api::{EdgeExact, FaceExact, Queries};
 
 use crate::Result;
 use crate::body::Body;
@@ -874,13 +874,12 @@ pub fn merged_topology(b: &Body) -> Result<TopoCounts> {
 
 pub use solidcraft_kernel_api::picks::CylinderFace;
 
-/// A face's cylinder (its axis pointing the one way for every face of that cylinder), if it
-/// lies on one.
-fn cylinder_of(faces: &Faces, face: usize) -> Option<(UnitVec3, Vec3, f64, bool)> {
+/// A face's cylinder and whether its canonical axis reverses the surface frame's axis.
+fn cylinder_of(faces: &Faces, face: usize) -> Option<(UnitVec3, Vec3, f64, bool, bool)> {
     let Some(Surf::Cylinder { o, a, r, convex }) = faces.surf(face) else { return None };
     let a = a.unit()?;
-    let a = if a.x + a.y * 1e-3 + a.z * 1e-6 < 0.0 { -a } else { a };
-    Some((a, *o, *r, !*convex))
+    let reversed = a.x + a.y * 1e-3 + a.z * 1e-6 < 0.0;
+    Some((if reversed { -a } else { a }, *o, *r, !*convex, reversed))
 }
 
 /// Face `face` of a body another kernel holds as a cylinder, as [`cylinder_of`] reads a record's
@@ -939,9 +938,8 @@ pub fn cylinder_face_at(b: &Body, p: Vec3) -> Option<CylinderFace> {
     let mut best: Option<(f64, Option<CylinderFace>)> = None;
     for (face, d) in candidates {
         let cylinder = match &faces {
-            Some(faces) => {
-                cylinder_of(faces, face as usize).map(|(axis, o, r, internal)| CylinderFace { internal, ..cylinder_extent(&mesh, face, axis, o, r) })
-            }
+            Some(faces) => cylinder_of(faces, face as usize)
+                .map(|(axis, o, r, internal, _)| CylinderFace { internal, ..cylinder_extent(&mesh, face, axis, o, r) }),
             None => held_cylinder(b, &mesh, face),
         };
         let (off, cyl) = match cylinder {
@@ -962,6 +960,16 @@ pub fn cylinder_face(b: &Body, mesh: &Mesh, face: usize) -> Option<CylinderFace>
     let crate::FaceSurface::Cylinder { origin, axis, radius } = crate::face_surface(b, face)? else { return None };
     let c = cylinder_extent(mesh, u32::try_from(face).ok()?, axis, origin, radius);
     (c.start.is_finite() && c.end.is_finite()).then_some(c)
+}
+
+/// A cylindrical face's extent and side from its exact B-rep, without tessellation.
+pub fn exact_cylinder_face(b: &Body, face: usize) -> Option<CylinderFace> {
+    if b.is_mesh() {
+        return None;
+    }
+    let query = solidcore_ops::query::Query::new(b.kernel_record());
+    let (axis_point, axis, radius, [start, end], internal) = query.cylinder_face(face, b.tolerance())?;
+    Some(CylinderFace { axis_point, axis: axis.unit()?, radius, start, end, internal })
 }
 
 /// Face `face` of a body as a cone from exact B-rep topology: its apex (`axis_point`), unit axis
@@ -1056,25 +1064,46 @@ pub fn material_in_ring(b: &Body, c: &CylinderFace, r_in: f64, r_out: f64, along
     Ok(crate::boolean(b, &ring, crate::BoolOp::Intersect)?.is_some())
 }
 
-/// The cylindrical face one of whose end circles is centred at `p` (a circle given by its
-/// centre, where no face lies), the nearest when several are.
+/// The cylindrical face whose axial end is centred at `p`, the nearest when several are.
+/// The ends are the extrema of the face's trimmed boundary projected onto the cylinder axis.
 pub fn cylinder_end_at(b: &Body, p: Vec3) -> Option<CylinderFace> {
-    let size = b.size();
-    let tol = (size * 1e-3).max(1e-3);
-    let mesh = b.mesh(&crate::MeshTolerance::chord(tol)).ok()?;
-    let faces = Faces::of(b, (size * 1e-4).max(1e-6) * 10.0);
+    if b.is_mesh() || !p.is_finite() || crate::watch::cancelled() {
+        return None;
+    }
+    let tol = (b.size() * 1e-3).max(1e-3);
+    // Keep the boundary query's error small relative to the pick tolerance.
+    let extent_tol = tol * 1e-3;
+    let held = b.held_query();
+    let faces = if held.is_some() { Faces::of(b, 0.0) } else { Faces::new(b, b.record(), 0.0) };
+    let solidcore = crate::backend::Solidcore;
+    let record_query = OnceCell::new();
     let mut best: Option<(f64, CylinderFace)> = None;
     for face in 0..faces.face_count() {
-        let Some((axis, o, r, internal)) = cylinder_of(&faces, face) else { continue };
-        let c = CylinderFace { internal, ..cylinder_extent(&mesh, u32::try_from(face).ok()?, axis, o, r) };
-        let v = p - c.axis_point;
-        let along = v.dot(c.axis);
-        let off = (v - c.axis * along).len() + (along - c.start).abs().min((c.end - along).abs());
+        if crate::watch::cancelled() {
+            return None;
+        }
+        let Some((axis, axis_point, radius, internal, reversed)) = cylinder_of(&faces, face) else { continue };
+        let radial = cad_geom::surf::off_cylinder_face(axis_point, *axis, 0.0, [f64::NEG_INFINITY, f64::INFINITY], p);
+        if !radial.is_finite() || radial > tol {
+            continue;
+        }
+        let extent = match &faces.shape {
+            Shape::Record(record) => solidcore.query_cylinder_axial_extent(record_query.get_or_init(|| solidcore.query(record)), face, extent_tol),
+            Shape::Held(_) => held.as_ref().and_then(|query| query.cylinder_axial_extent(face, extent_tol)),
+        };
+        let Some(extent) = extent.filter(|e| e.within_tolerance) else { continue };
+        let [lo, hi] = extent.range;
+        if !(lo.is_finite() && hi.is_finite() && lo < hi) {
+            continue;
+        }
+        let [start, end] = if reversed { [-hi, -lo] } else { [lo, hi] };
+        let along = cad_geom::affine::distance_along(axis_point.into(), axis.vec().into(), p.into());
+        let off = radial + (along - start).abs().min((end - along).abs());
         if off <= tol && best.is_none_or(|(bo, _)| off < bo) {
-            best = Some((off, c));
+            best = Some((off, CylinderFace { axis_point, axis, radius, start, end, internal }));
         }
     }
-    best.map(|(_, c)| c)
+    best.map(|(_, c)| c).filter(|_| !crate::watch::cancelled())
 }
 
 /// The extent along its axis of a cylindrical face of a tessellated body, and its side as the

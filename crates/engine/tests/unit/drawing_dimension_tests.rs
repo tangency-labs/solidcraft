@@ -170,6 +170,8 @@ impl Fixture {
             from_model: None,
             text_height: None,
             length_format: None,
+            first_end: None,
+            second_end: None,
         })]);
         self.d.validate().unwrap();
         id
