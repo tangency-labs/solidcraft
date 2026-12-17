@@ -409,7 +409,12 @@ fn one_ask_reads_each_outline_piece_and_each_line_beside_it_once() {
     for copies in [1usize, 10, 100] {
         let outline: Vec<Seg2> = (0..copies).flat_map(|_| block(-10.0)).collect();
         let others: Vec<[Vec2; 2]> = (0..copies * 3)
-            .map(|i| [Vec2::new(0.0, -40.0 - i as f64), Vec2::new(40.0, -40.0 - i as f64)])
+            .map(|i| {
+                [
+                    Vec2::new(0.0, -40.0 - i as f64),
+                    Vec2::new(40.0, -40.0 - i as f64),
+                ]
+            })
             .collect();
         let dragged = Drawn {
             line: [Vec2::new(0.0, -25.0), Vec2::new(40.0, -25.0)],
@@ -419,6 +424,13 @@ fn one_ask_reads_each_outline_piece_and_each_line_beside_it_once() {
         };
         let (snaps, work) = snaps_counted(dragged, &others, DISTANCES);
         assert!(snaps.is_some());
-        assert_eq!(work, Work { pieces: 4 * copies, beside: 3 * copies }, "{copies}");
+        assert_eq!(
+            work,
+            Work {
+                pieces: 4 * copies,
+                beside: 3 * copies
+            },
+            "{copies}"
+        );
     }
 }

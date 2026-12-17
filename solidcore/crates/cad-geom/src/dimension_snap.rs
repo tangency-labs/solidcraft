@@ -140,13 +140,22 @@ pub struct Work {
 }
 
 /// [`snaps`], with the [`Work`] it did.
-pub fn snaps_counted(dragged: Drawn<'_>, others: &[[Vec2; 2]], distances: Distances) -> (Option<Snaps>, Work) {
+pub fn snaps_counted(
+    dragged: Drawn<'_>,
+    others: &[[Vec2; 2]],
+    distances: Distances,
+) -> (Option<Snaps>, Work) {
     let mut work = Work::default();
     let snaps = snaps_working(dragged, others, distances, &mut work);
     (snaps, work)
 }
 
-fn snaps_working(dragged: Drawn<'_>, others: &[[Vec2; 2]], distances: Distances, work: &mut Work) -> Option<Snaps> {
+fn snaps_working(
+    dragged: Drawn<'_>,
+    others: &[[Vec2; 2]],
+    distances: Distances,
+    work: &mut Work,
+) -> Option<Snaps> {
     let [a, b] = dragged.line;
     let unit = (b - a).normalized()?;
     let normal = unit.perp();
@@ -288,7 +297,14 @@ pub fn across_snaps(
 /// How far across a line along `unit` (along `unit.perp()`) the pieces of `outline` reach on `side`
 /// (1 or -1), within the span `lo..=hi` along it: each straight piece cut to the span, a curved one
 /// followed by chords ([`OUTLINE_CHORD_MM`]). None when no piece with finite ends lies in the span.
-fn outline_reach(outline: &[Seg2], unit: Vec2, lo: f64, hi: f64, side: f64, pieces: &mut usize) -> Option<f64> {
+fn outline_reach(
+    outline: &[Seg2],
+    unit: Vec2,
+    lo: f64,
+    hi: f64,
+    side: f64,
+    pieces: &mut usize,
+) -> Option<f64> {
     let normal = unit.perp();
     let mut best: Option<f64> = None;
     for seg in outline {
