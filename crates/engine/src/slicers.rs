@@ -1167,11 +1167,14 @@ impl Slicer {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn one_window_off_in(&self, home: &Path) -> Option<&'static str> {
-        // A Flatpak keeps its settings in a folder of its own, and `--datadir` points the slicer
-        // at another one, so the user's settings folder may hold another configuration's: say
-        // nothing rather than report the wrong one.
-        if self.command.first().is_some_and(|c| file_name(Path::new(c)) == "flatpak")
+        // A Flatpak keeps its settings in a folder of its own, `--datadir` points the slicer at
+        // another one, and a portable install keeps them in a `data_dir` folder beside the
+        // program, so the user's settings folder may hold another configuration's: say nothing
+        // rather than report the wrong one.
+        let program = self.command.first().map(Path::new);
+        if program.is_some_and(|p| file_name(p) == "flatpak")
             || self.command.iter().any(|a| a == "--datadir" || a.starts_with("--datadir="))
+            || program.and_then(Path::parent).is_some_and(|dir| dir.join("data_dir").is_dir())
         {
             return None;
         }
@@ -1807,6 +1810,14 @@ mod tests {
             let own = Slicer { command: [vec!["/x/prog".to_string()], datadir].concat(), ..orca.clone() };
             assert_eq!(own.one_window_off_in(&home), None, "{:?}", own.command);
         }
+        // So does a portable install, which keeps its settings in `data_dir` beside the program;
+        // the same program without that folder is an ordinary install and its setting is read.
+        let portable = home.join("portable");
+        std::fs::create_dir_all(portable.join("data_dir")).unwrap();
+        let own = Slicer { command: vec![portable.join("orca-slicer.exe").to_string_lossy().into_owned()], ..orca.clone() };
+        assert_eq!(own.one_window_off_in(&home), None, "portable: its own settings are not read");
+        std::fs::remove_dir(portable.join("data_dir")).unwrap();
+        assert_eq!(own.one_window_off_in(&home), Some("Allow only one OrcaSlicer instance"), "installed: the user's folder is read");
         // Neither is given a flag, with the setting off or on.
         assert_eq!(orca.args("/t/a.3mf", true), ["/t/a.3mf"]);
         assert_eq!(bambu.args("/t/a.3mf", true), ["/t/a.3mf"]);
