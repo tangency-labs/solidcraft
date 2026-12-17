@@ -3,6 +3,7 @@ use super::*;
 
 mod curve;
 mod loop_preview;
+pub(crate) use curve::{can_undo_insert_point, undo_insert_point};
 
 #[derive(Clone, Copy, Default, PartialEq)]
 enum Mode {
@@ -71,6 +72,18 @@ pub(super) fn commit_face(app: &mut SolveApp, ctx: &egui::Context, face: usize, 
         apply_edit(app, ctx, "form.prototype.insert_edge", json!({"face":face,"axis":key.axis}));
     }
 }
+/// Insert Edge or Insert Points on or off, from the panel's switch or the FORM tab.
+fn toggle(app: &mut SolveApp, mode: Mode) {
+    app.forms_prototype.tools.mode = if app.forms_prototype.tools.mode == mode { Mode::None } else { mode };
+    app.forms_prototype.tools.chain.clear();
+    app.forms_prototype.tools.curve = Default::default();
+    loop_preview::cancel(app);
+    clear_selection(app);
+}
+/// The FORM tab's Insert Form Edge (`points` false) or Insert Form Points button.
+pub(super) fn toggle_insert(app: &mut SolveApp, points: bool) {
+    toggle(app, if points { Mode::Points } else { Mode::Edge });
+}
 pub(super) fn show_switches(app: &mut SolveApp, ui: &mut egui::Ui, compact: bool) {
     ui.horizontal_wrapped(|ui| {
         for (mode, key, handle) in
@@ -83,11 +96,7 @@ pub(super) fn show_switches(app: &mut SolveApp, ui: &mut egui::Ui, compact: bool
             );
             crate::scenario::publish_handle(handle, r.rect.center());
             if r.clicked() {
-                app.forms_prototype.tools.mode = if app.forms_prototype.tools.mode == mode { Mode::None } else { mode };
-                app.forms_prototype.tools.chain.clear();
-                app.forms_prototype.tools.curve = Default::default();
-                loop_preview::cancel(app);
-                clear_selection(app);
+                toggle(app, mode);
             }
         }
         if compact && active(app) {
@@ -575,6 +584,58 @@ mod tests {
         }
         assert_eq!(app.session.forms_prototype.as_ref().unwrap().inspect(), original);
         assert_eq!(solidcraft_engine::recovery::capture_bytes(&app.session).unwrap(), recovery);
+    }
+    #[test]
+    fn undo_insert_points_removes_the_latest_pending_click_then_the_latest_ready_point() {
+        let (mut app, descriptors, projection, a, b) = fixture();
+        let ctx = egui::Context::default();
+        let original = app.session.forms_prototype.as_ref().unwrap().inspect();
+        app.forms_prototype.tools.mode = Mode::Points;
+        curve::point(&mut app, &ctx, &projection, a, true);
+        let first = app.forms_prototype.tools.chain.clone();
+        assert_eq!(first.len(), 1);
+        let pending = curves::pending_for_test(&mut app);
+        curve::queue_for_test(&mut app, projection, b);
+        curve::queue_for_test(&mut app, projection, a);
+        assert!(curve::defer_commit(&mut app));
+
+        app.home.open = false;
+        assert!(crate::toolbar::FileAction::Undo.enabled(&app));
+        assert_eq!(app.run("edit.undo", json!({})).unwrap(), original);
+        pending.send(Ok(descriptors)).unwrap();
+        curve::tick(&mut app, &ctx);
+        assert!(app.forms_prototype.pending.is_none());
+        assert_eq!(app.forms_prototype.tools.chain.len(), 2);
+        assert_eq!(app.forms_prototype.tools.chain.last().unwrap().0, curves::nearest(&app, &projection, b).unwrap().0);
+
+        assert!(undo_insert_point_key(&mut app, egui::Key::Backspace, egui::Modifiers::NONE));
+        assert_eq!(app.forms_prototype.tools.chain, first);
+        assert!(undo_insert_point_key(&mut app, egui::Key::Z, egui::Modifiers::COMMAND));
+        assert!(curve::empty(&app));
+        assert!(active(&app));
+        assert!(!undo_insert_point(&mut app));
+        assert_eq!(app.session.forms_prototype.as_ref().unwrap().inspect(), original);
+    }
+    #[test]
+    fn undo_last_unresolved_insert_survives_a_stale_curve_reply() {
+        let (mut app, descriptors, projection, a, _) = fixture();
+        let ctx = egui::Context::default();
+        app.forms_prototype.tools.mode = Mode::Points;
+        let pending = curves::pending_for_test(&mut app);
+        curve::queue_for_test(&mut app, projection, a);
+        assert!(curve::defer_commit(&mut app));
+        assert!(undo_insert_point(&mut app));
+        app.session.execute("form.prototype.quality", &json!({"levels":3})).unwrap();
+        let changed = app.session.forms_prototype.as_ref().unwrap().inspect();
+        pending.send(Ok(descriptors)).unwrap();
+        curve::tick(&mut app, &ctx);
+        assert!(curve::empty(&app));
+        assert!(app.forms_prototype.pending.is_none());
+        assert_eq!(app.session.forms_prototype.as_ref().unwrap().inspect(), changed);
+        cancel(&mut app);
+        assert!(!undo_insert_point(&mut app));
+        let restored = app.run("edit.undo", json!({})).unwrap();
+        assert_ne!(restored["levels"], changed["levels"]);
     }
     #[test]
     fn deferred_insertion_commit_is_cancelled_by_failed_stale_or_cancelled_prefix() {

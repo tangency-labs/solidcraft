@@ -33,7 +33,6 @@
   "prefs.context_menu_ring": "Menu contestuale · tieni premuto per il menu radiale",
   "prefs.cpu": "CPU (software)",
   "prefs.curved_surfaces": "Superfici curve",
-  "prefs.cut_preview_tint_help": "Un'anteprima riempie il materiale che una lavorazione rimuove, e la forma che sostituisce, con un fantasma rosso semitrasparente. Se disattivato, questi riempimenti sono completamente trasparenti e vengono disegnati solo i loro contorni.",
   "prefs.dark_parts_shading_help": "Ombreggia la vista in luce lineare con un morbido riempimento di luce dal cielo, così le facce scure mantengono una sfumatura invece di diventare nere",
   "prefs.design_reopen_views": "Riapri le viste di un progetto alla sua prossima apertura",
   "prefs.design_reopen_views_note": "Un progetto si apre con le viste che aveva quando lo hai chiuso. Disattivato: si apre solo con la vista Modello.",

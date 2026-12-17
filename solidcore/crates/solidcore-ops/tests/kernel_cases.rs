@@ -43,7 +43,9 @@
 //! - `KERNEL_CASES_REPORT`: a file to write the per-area table and the lists to;
 //! - `KERNEL_CASES_REPORT_ONLY`: set, the test reports without failing;
 //! - `KERNEL_CASES_SMB`: a directory to write each run case's bodies to as `<case>.smb`, for
-//!   its render (`solidcore-diag`): the final bodies, or the inputs of the refusal that ends it.
+//!   its render (`solidcore-diag`): the final bodies, or the inputs of the refusal that ends it;
+//! - `KERNEL_CASES_ATTEMPTS`: with the feature `attempts`, a directory to write the paths each
+//!   case's blends tried to, as `<area>__<case>.jsonl` (`solidcore_ops::attempts`).
 //!
 //! One entry from outside the corpus (a reported failure's case, `docs/failure-codes-and-reproduction.md`
 //! 3.4) replays with `KERNEL_CASES_ENTRY=<path to its .json>` (its records beside it) through
@@ -1080,6 +1082,7 @@ fn call_with_copy(
                 None | Some(Some("mitre")) => Turn::Mitre,
                 Some(Some("swept")) => Turn::Swept,
                 Some(Some("auto")) => Turn::Auto,
+                Some(Some("mitre_first")) => Turn::MitreFirst,
                 Some(_) => return Err(bad("turn")),
             };
             let kind = match p["kind"].as_str() {
@@ -1173,17 +1176,64 @@ struct Measured {
     volume: Option<f64>,
 }
 
-fn measure(result: &[Slot]) -> Result<Measured, String> {
+fn measure(
+    result: &[Slot],
+    valid_after_reimport: bool,
+    expected_chamfers: Option<u64>,
+) -> Result<Measured, String> {
     let mut m = Measured {
         bodies: result.len(),
         ..Measured::default()
     };
     let mut volume = Some(0.0);
+    let mut chamfers = 0;
     for s in result {
         // Counted as the record writes the body, the rig's convention (`outcome.raw_counts`): a
         // line where the body touches itself is one edge in the kernel's list and one per pair
         // of faces in the record.
         let (record, _) = s.body.to_record().map_err(|e| format!("record: {e}"))?;
+        if valid_after_reimport || expected_chamfers.is_some() {
+            use solidcore::surface::procedural_blend::BlendRef;
+            use solidcore::topology::brep::validation::{check_brep, CheckLevel};
+            use solidcore_record::brep::{blend::BlendDefinition, Surface};
+
+            // A saved part must also open in a kernel without the writer's cached proofs.
+            let mut kernel = solidcore::Kernel {
+                fixes: solidcraft_fixes::solidcraft_fixes(),
+                ..Default::default()
+            };
+            let (mut body, order) = solidcore_convert::brep::to_kernel(&mut kernel, &record, true)
+                .map_err(|e| format!("reimport: {e:?}"))?;
+            if expected_chamfers.is_some() {
+                for (face, id) in record.faces.iter().zip(order.faces) {
+                    let Surface::Blend { definition } = &face.surface else {
+                        continue;
+                    };
+                    if matches!(definition.as_ref(), BlendDefinition::Procedural(d) if d.chamfer.is_some())
+                    {
+                        let kept = body
+                            .face(id)
+                            .map_err(|e| e.to_string())?
+                            .surface
+                            .as_ref()
+                            .and_then(solidcore::surface::surface::Surface::procedural_blend);
+                        if !matches!(kept, Some(BlendRef::Procedural(pb)) if pb.chamfer().is_some())
+                        {
+                            return Err(format!("reimport lost the procedural chamfer on {id:?}"));
+                        }
+                        chamfers += 1;
+                    }
+                }
+            }
+            let report = check_brep(&mut kernel, &mut body, CheckLevel::Level2)
+                .map_err(|e| format!("reimport validation: {e}"))?;
+            if !report.is_valid() {
+                return Err(format!(
+                    "invalid after reimport: {}",
+                    report.lines().join("\n")
+                ));
+            }
+        }
         let c = [
             record.faces.len(),
             record.edges.len(),
@@ -1196,6 +1246,13 @@ fn measure(result: &[Slot]) -> Result<Measured, String> {
             (Some(v), Ok(x)) => Some(v + x),
             _ => None,
         };
+    }
+    if let Some(expected) = expected_chamfers {
+        if chamfers != expected {
+            return Err(format!(
+                "record has {chamfers} procedural chamfers, expected {expected}"
+            ));
+        }
     }
     m.volume = volume;
     Ok(m)
@@ -1374,7 +1431,31 @@ fn write_smb_to(dir: &Path, e: &Value, bodies: &[Slot]) -> Result<(), String> {
 /// Runs a case's calls and grades the result against `rig` (or, for a hand-written case
 /// without one, `expected`): `Ok(deviation)` for a match.
 fn run_case(entry: &Path, e: &Value) -> Result<Option<f64>, Stop> {
-    run_case_with_records(e, || records(entry, e))
+    let _ = solidcore_ops::attempts::take_jsonl();
+    let graded = run_case_with_records(e, || records(entry, e));
+    write_attempts(e);
+    graded
+}
+
+/// With `KERNEL_CASES_ATTEMPTS` set (and the feature `attempts` on), writes the paths the
+/// case's blends tried there as `<area>__<case>.jsonl` ([`solidcore_ops::attempts`]); a failed
+/// write is printed, not graded.
+fn write_attempts(e: &Value) {
+    let tried = solidcore_ops::attempts::take_jsonl();
+    let (Some(dir), Some(case)) = (
+        std::env::var_os("KERNEL_CASES_ATTEMPTS"),
+        e["case"].as_str(),
+    ) else {
+        return;
+    };
+    if tried.is_empty() {
+        return;
+    }
+    let area = e["area"].as_str().unwrap_or("").replace('/', "-");
+    let path = Path::new(&dir).join(format!("{area}__{case}.jsonl"));
+    if let Err(x) = std::fs::write(&path, tried) {
+        println!("KERNEL_CASES_ATTEMPTS: {}: {x}", path.display());
+    }
 }
 
 /// Loads named operand records, binds each call's outputs in order, and grades the selected
@@ -1383,6 +1464,22 @@ fn run_case_with_records(
     e: &Value,
     records: impl FnOnce() -> serde_json::Map<String, Value>,
 ) -> Result<Option<f64>, Stop> {
+    let valid_after_reimport = match e["expected"].get("valid_after_reimport") {
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| Stop::Fail("valid_after_reimport must be a boolean".into()))?,
+        None => false,
+    };
+    let expected_chamfers = e["expected"]
+        .get("procedural_chamfers_after_reimport")
+        .map(|value| {
+            value.as_u64().ok_or_else(|| {
+                Stop::Fail(
+                    "procedural_chamfers_after_reimport must be a nonnegative integer".into(),
+                )
+            })
+        })
+        .transpose()?;
     let calls = e["calls"].as_array().unwrap();
     // Check the entire trace before a terminal refusal or an unsupported import can
     // stop replay. A later malformed marker must not turn into an unchecked pass.
@@ -1517,7 +1614,7 @@ fn run_case_with_records(
         );
     }
     write_smb(e, &result);
-    let got = measure(&result).map_err(Stop::Fail)?;
+    let got = measure(&result, valid_after_reimport, expected_chamfers).map_err(Stop::Fail)?;
     if let Some(seams) = e["expected"].get("seams") {
         grade_seams(&result, seams)?;
     }
@@ -1577,6 +1674,47 @@ fn run_case_with_records(
                 }
             }
             None => diffs.push(format!("volume not measured (rig {v})")),
+        }
+    }
+    let expected = &e["expected"];
+    match (
+        expected.get("volume_increase_over"),
+        expected.get("volume_increase_upper_mm3"),
+    ) {
+        (None, None) => {}
+        (Some(Value::String(baseline_name)), Some(Value::Number(upper))) => {
+            let upper = upper.as_f64().ok_or_else(|| {
+                Stop::Fail("volume_increase_upper_mm3 must be finite and positive".into())
+            })?;
+            if !upper.is_finite() || upper <= 0.0 {
+                return Err(Stop::Fail(
+                    "volume_increase_upper_mm3 must be finite and positive".into(),
+                ));
+            }
+            let baseline = bodies
+                .get(baseline_name)
+                .ok_or_else(|| Stop::Fail(format!("no volume baseline body {baseline_name}")))?;
+            let baseline = measure(std::slice::from_ref(baseline), false, None)
+                .map_err(Stop::Fail)?
+                .volume
+                .ok_or_else(|| Stop::Fail(format!("volume not measured for {baseline_name}")))?;
+            match got.volume {
+                Some(volume) => {
+                    let increase = volume - baseline;
+                    if !(increase > 0.0 && increase <= upper) {
+                        diffs.push(format!(
+                        "volume increase {increase} over {baseline_name} must be positive and at most {upper} mm³"
+                    ));
+                    }
+                }
+                None => diffs.push("volume increase not measured".into()),
+            }
+        }
+        _ => {
+            return Err(Stop::Fail(
+                "volume_increase_over and volume_increase_upper_mm3 must be provided together"
+                    .into(),
+            ));
         }
     }
     if diffs.is_empty() {
@@ -2056,6 +2194,57 @@ fn handled_refusal_case() -> Value {
 }
 
 #[test]
+fn relative_volume_expectation_requires_a_positive_bounded_increase() {
+    session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
+    let baseline = solidcore_ops::make_box([0.0; 3], [10.0; 3])
+        .unwrap()
+        .to_record()
+        .unwrap()
+        .0;
+    let result = solidcore_ops::make_box([0.0; 3], [11.0, 10.0, 10.0])
+        .unwrap()
+        .to_record()
+        .unwrap()
+        .0;
+    let mut records = serde_json::Map::new();
+    records.insert("baseline".into(), serde_json::to_value(baseline).unwrap());
+    records.insert("result".into(), serde_json::to_value(result).unwrap());
+    let mut e = serde_json::json!({
+        "bodies": {"baseline": {"trusted": true}, "result": {"trusted": true}},
+        "calls": [],
+        "result": [{"made": "result"}],
+        "expected": {
+            "body_count": 1,
+            "faces": 6,
+            "volume_increase_over": "baseline",
+            "volume_increase_upper_mm3": 100.0
+        }
+    });
+    let run = |e: &Value| run_case_with_records(e, || records.clone());
+
+    assert!(run(&e).unwrap().is_none());
+
+    e["expected"]["volume_increase_upper_mm3"] = serde_json::json!(0.0);
+    assert!(matches!(run(&e), Err(Stop::Fail(why)) if why.contains("must be finite and positive")));
+
+    e["expected"]["volume_increase_upper_mm3"] = serde_json::json!(99.0);
+    assert!(
+        matches!(run(&e), Err(Stop::Fail(why)) if why.contains("volume increase 100") && why.contains("at most 99"))
+    );
+
+    e["result"] = serde_json::json!([{"made": "baseline"}]);
+    assert!(
+        matches!(run(&e), Err(Stop::Fail(why)) if why.contains("volume increase 0") && why.contains("must be positive"))
+    );
+
+    e["expected"]
+        .as_object_mut()
+        .unwrap()
+        .remove("volume_increase_upper_mm3");
+    assert!(matches!(run(&e), Err(Stop::Fail(why)) if why.contains("must be provided together")));
+}
+
+#[test]
 fn a_named_refusal_kind_must_match_the_replayed_error() {
     let mut e = handled_refusal_case();
     let calls = e["calls"].as_array_mut().unwrap();
@@ -2156,6 +2345,15 @@ fn a_final_handled_refusal_still_grades_the_retained_body() {
 
 #[test]
 fn a_terminal_refusal_cannot_hide_later_invalid_markers() {
+    let mut e = handled_refusal_case();
+    e["calls"][0].as_object_mut().unwrap().remove("continued");
+    for name in ["valid_after_reimport", "procedural_chamfers_after_reimport"] {
+        e["expected"][name] = serde_json::json!("true");
+        assert!(
+            matches!(run_case(Path::new("unused.json"), &e), Err(Stop::Fail(why)) if why.contains(name))
+        );
+        e["expected"].as_object_mut().unwrap().remove(name);
+    }
     for marker in [
         serde_json::json!("true"),
         serde_json::json!(true),
@@ -4626,6 +4824,169 @@ fn replay_entry(entry: &Path, e: &Value) -> Value {
     })
 }
 
+fn reimport_thread_offset_case(entry: &str) -> Record {
+    use solidcore_ops::CheckLevel;
+
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let entry = corpus().join(entry);
+    let case: Value = serde_json::from_slice(&std::fs::read(&entry).unwrap()).unwrap();
+    let source = records(&entry, &case);
+    let source = serde_json::from_value(source["b1"].clone()).unwrap();
+    let (body, order) = Body::from_record(&source, true).unwrap();
+    let input = Slot {
+        body: Arc::new(body),
+        order: Some(order),
+    };
+    let result = call(&case["calls"][0], &mut [input]).unwrap().unwrap();
+    let (record, _) = result.body.to_record().unwrap();
+    let (reopened, _) = Body::from_record(&record, true).unwrap();
+    assert_eq!(reopened.check(CheckLevel::All).unwrap().failures, 0);
+    let (record, _) = reopened.to_record().unwrap();
+    record
+}
+
+/// Moving the cap and flanks also keeps the exact circular transition when
+/// the result is written as a B-rep and read by a fresh kernel.
+#[test]
+fn tilted_thread_offset_keeps_the_round_with_a_moved_cap() {
+    use solidcore_ops::datum::{face_analytic, Analytic};
+    use solidcore_record::brep::blend::{BlendDefinition, ExactClassRecord};
+    use solidcore_record::brep::Surface;
+
+    let reopened =
+        reimport_thread_offset_case("shell/31237-offset-tilted-rounded-thread-moved-cap.json");
+    assert_thread_offset_lands_and_planes(&reopened, -0.2, 169.8);
+    assert!(
+        reopened.faces.iter().enumerate().any(|(index, face)| {
+            matches!(
+                &face.surface,
+                Surface::Blend { definition }
+                    if matches!(definition.as_ref(), BlendDefinition::ExactRound(round)
+                        if round.class == ExactClassRecord::Circle)
+            ) && matches!(
+                face_analytic(&reopened, index),
+                Ok(Analytic::Torus { centre, major, minor, .. })
+                    if (centre[2] - 168.0).abs() < 1e-5
+                    && (major - 8.0).abs() < 1e-5 && (minor - 1.8).abs() < 1e-5
+            )
+        }),
+        "the exact round at the moved cap did not survive reimport"
+    );
+}
+
+/// Reimport must preserve both signed land offsets and the stationary shoulder.
+fn assert_thread_offset_lands_and_planes(reopened: &Record, offset: f64, cap_height: f64) {
+    use solidcore_ops::datum::{face_analytic, Analytic};
+
+    let surfaces: Vec<_> = (0..reopened.faces.len())
+        .filter_map(|index| face_analytic(reopened, index).ok())
+        .collect();
+    // Both fixtures start with a 10 mm crest and an 8.646835306586814 mm root.
+    for input_radius in [10.0, 8.646835306586814] {
+        let expected = input_radius + offset;
+        assert!(
+            surfaces.iter().any(|surface| matches!(surface,
+                Analytic::Cylinder { radius, .. } if (radius - expected).abs() < 1e-5
+            )),
+            "the reimported thread is missing land radius {expected} mm at offset {offset} mm"
+        );
+    }
+    for height in [155.0, cap_height] {
+        assert!(
+            surfaces.iter().any(|surface| matches!(surface,
+                Analytic::Plane { point, normal } if (point[2] - height).abs() < 1e-5
+                    && normal[0].abs() < 1e-5 && normal[1].abs() < 1e-5
+            )),
+            "the reimported result is missing the plane at {height} mm"
+        );
+    }
+}
+
+#[test]
+fn tilted_thread_offset_keeps_the_unrounded_cap_stationary_when_unselected() {
+    let reopened = reimport_thread_offset_case("shell/31237-offset-tilted-thread-fixed-cap.json");
+    assert_thread_offset_lands_and_planes(&reopened, -0.2, 170.0);
+}
+
+#[test]
+fn tilted_thread_offset_moves_the_selected_unrounded_cap() {
+    let reopened =
+        reimport_thread_offset_case("shell/31237-offset-tilted-thread-unrounded-moved-cap.json");
+    assert_thread_offset_lands_and_planes(&reopened, -0.2, 169.8);
+}
+
+#[test]
+fn tilted_thread_offset_keeps_the_rounded_cap_stationary_when_unselected() {
+    let reopened = reimport_thread_offset_case(
+        "shell/31237-offset-tilted-rounded-thread-fixed-cap-inward.json",
+    );
+    assert_thread_offset_lands_and_planes(&reopened, -0.2, 170.0);
+}
+
+#[test]
+fn tilted_thread_offset_expands_both_lands_with_a_fixed_cap() {
+    let reopened = reimport_thread_offset_case(
+        "shell/31237-offset-tilted-rounded-thread-fixed-cap-outward.json",
+    );
+    assert_thread_offset_lands_and_planes(&reopened, 0.05, 170.0);
+}
+
+/// Two bands on one torus can have different trims and identical surface charts. A rim's
+/// new chart must stay distinct from the other band's so the shell can restore each seam.
+#[test]
+fn a_notched_torus_band_leaves_another_bands_seam_in_place() {
+    use solidcore::offset::shell_seams::{placement, Leave, Placement};
+    use solidcore::topology::brep::seam_turn::turn_seam;
+
+    let entry = corpus().join("shell/25115-shell-half-torus-notched-at-its-seam.json");
+    let e = serde_json::from_str(&std::fs::read_to_string(&entry).unwrap()).unwrap();
+    let record: Record =
+        serde_json::from_value(records(&entry, &e).remove("b12").unwrap()).unwrap();
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let (body, order) = Body::from_record(&record, true).unwrap();
+    // The plane clears the top of the notch at 0.25, producing intact bands beside it.
+    let plane = Tool {
+        surface: RecordSurface::Plane {
+            origin: [0.0, 0.0, 0.30],
+            u_axis: [1.0, 0.0, 0.0],
+            v_axis: [0.0, 1.0, 0.0],
+        },
+        domain: [[-502.0, 502.0]; 2],
+    };
+    let (bands, _) = split_faces(&body, &order, &[0], &[plane]).unwrap().unwrap();
+    let (record, _) = bands.to_record().unwrap();
+    let mut k = solidcore::Kernel {
+        fixes: solidcraft_fixes::solidcraft_fixes(),
+        ..Default::default()
+    };
+    let (mut b, order) = solidcore_convert::brep::to_kernel(&mut k, &record, true).unwrap();
+    let mut notched = None;
+    let mut intact = None;
+    for f in order.faces {
+        match placement(&k, &mut b, f).unwrap() {
+            Placement::Turn(preferred) => notched = Some((f, preferred)),
+            Placement::Leave(Leave::NoHole)
+                if matches!(
+                    b.face(f).unwrap().surface.as_ref().unwrap().kind(),
+                    solidcore::surface::surface::SurfaceKind::Torus(_)
+                ) =>
+            {
+                intact = Some(f);
+            }
+            Placement::Leave(_) => {}
+        }
+    }
+    let (f, occupied) = notched.unwrap();
+    turn_seam(&mut k, &mut b, intact.unwrap(), *occupied.clone()).unwrap();
+    let Placement::Turn(clear) = placement(&k, &mut b, f).unwrap() else {
+        panic!("the notched rim still has room for a meridian");
+    };
+    assert!(!clear.approx_eq(&k, &occupied).unwrap());
+    assert!(!clear
+        .approx_eq(&k, b.face(f).unwrap().surface.as_ref().unwrap())
+        .unwrap());
+}
+
 /// #655 / #710: the tangent bore seam's two chamfers (the corpus case
 /// `fillets/14283-chamfer-tangent-bore-edges`, #20026) build and grade. Their rails share the
 /// seam's end vertices, which is what sets them apart from the square-to-circle loft's creases:
@@ -4640,6 +5001,41 @@ fn the_tangent_bore_seam_chamfers_still_build() {
     if let Err(stop) = run_case(&entry, &e) {
         panic!("the bore seam case is refused: {stop:?}");
     }
+}
+
+/// #25613: rounding across a cylinder's split must keep the rig's existing build.
+#[test]
+fn round_cylinder_wall_edge_across_the_cylinders_split_still_builds() {
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let entry =
+        corpus().join("fillets/15934-round-cylinder-wall-edge-across-the-cylinders-split.json");
+    let text = std::fs::read_to_string(&entry).unwrap();
+    let e: Value = serde_json::from_str(&text).unwrap();
+    if let Err(stop) = run_case(&entry, &e) {
+        panic!("the cylinder split case is refused: {stop:?}");
+    }
+}
+
+/// #31708: under deterministic maths, `booleans/23570-sector-groove-cut-by-screwed-disc-top-wall`
+/// is refused by `solid_result_holds` (every region void though faces are left). It must surface
+/// that named cause (`ResultBoundsNoMaterial`) rather than the bare `solidcore failed (status 1001)`.
+#[test]
+fn issue_31708_23570_top_wall_refuses_by_name_not_bare_status() {
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let entry = corpus().join("booleans/23570-sector-groove-cut-by-screwed-disc-top-wall.json");
+    let text = std::fs::read_to_string(&entry).unwrap();
+    let e: Value = serde_json::from_str(&text).unwrap();
+    let Err(Stop::Fail(msg)) = run_case(&entry, &e) else {
+        panic!("expected known-failing refusal on 23570 top wall");
+    };
+    assert!(
+        !msg.contains("status 1001"),
+        "expected a named cause instead of bare status 1001, got: {msg}"
+    );
+    assert!(
+        msg.contains("keeps faces that bound no material"),
+        "expected ResultBoundsNoMaterial message, got: {msg}"
+    );
 }
 
 /// `KERNEL_CASES_ENTRY`: one entry from outside the corpus, replayed against its failure code
@@ -5244,9 +5640,15 @@ fn the_disk_joined_with_its_lofted_blades_passes_the_check() {
     assert!(report.is_valid(), "{}", report.text);
 }
 
-/// A bounded cliff does not excuse a separate material-adding blend on the same plate.
+/// A bounded cliff and a separate material-adding blend on the same plate build together
+/// (tangency-labs/solidcore#3466): the cliff trims only the blend that crosses it, and the
+/// other blend fits its faces. The two chamfers' bands (out to 3.75 from the tangent
+/// cylinder's axis, 1.75 from the inset's, whose axes are 6 apart) stay 0.5 apart, so each
+/// adds what it adds alone: the volume is the operand's plus both chamfers' alone, to 1e-9.
+/// (This was asserted refused, `NoRoom`, while the blend refused any overflow beside a blend
+/// that adds material; each chamfer alone built, as it still does.)
 #[test]
-fn tangent_cliff_still_checks_a_separate_concave_blend() {
+fn tangent_cliff_and_a_separate_concave_blend_build_together() {
     use solidcore_ops::blend::blend_with;
     use solidcore_ops::{make_box, make_cylinder, pick};
     session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
@@ -5268,14 +5670,22 @@ fn tangent_cliff_still_checks_a_separate_concave_blend() {
             BlendOptions::default(),
         )
     };
+    let before = body.volume(1e-10).unwrap();
+    let mut alone = 0.0;
     for point in points {
         let copy = body.copy().unwrap();
         let pick = pick::edges(&copy, &[point], 1e-4).unwrap().unwrap();
         apply(&copy, &pick).unwrap();
         copy.check_solid().unwrap();
+        alone += copy.volume(1e-10).unwrap() - before;
     }
-    let error = apply(&body, &picks).unwrap_err();
-    assert_eq!(error, solidcore_ops::Error::NoRoom);
+    apply(&body, &picks).unwrap();
+    body.check_solid().unwrap();
+    let both = body.volume(1e-10).unwrap() - before;
+    assert!(
+        (both - alone).abs() <= 1e-9 * before,
+        "together {both}, alone {alone}"
+    );
 }
 
 /// The exact cone, the original tangent walls and the upper rail survive clipping.
@@ -5329,4 +5739,15 @@ fn tangent_cliff_chamfers_keep_the_walls_and_upper_rail() {
             }
         }
     }
+}
+
+/// #24852's stored body preserves its original geometry, picks and tolerances.
+/// All three formerly refused walls must build; the 1.5 mm result is graded
+/// against the independently derived plate-minus-cavity volume in the entry.
+#[test]
+fn a_round_ended_plate_record_shells_with_an_edge_tube() {
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let entry = corpus().join("shell/24852-shell-round-ended-plate-open-past-its-arc.json");
+    let e: Value = serde_json::from_str(&std::fs::read_to_string(&entry).unwrap()).unwrap();
+    run_case(&entry, &e).unwrap();
 }

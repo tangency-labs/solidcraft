@@ -138,15 +138,15 @@ pub struct SweptFaces {
     pub walls: Vec<(usize, usize)>,
 }
 
-fn v3(p: [f64; 3]) -> Vec3 {
+pub(super) fn v3(p: [f64; 3]) -> Vec3 {
     Vec3::new(p[0], p[1], p[2])
 }
 
-fn p3(v: Vec3) -> [f64; 3] {
+pub(super) fn p3(v: Vec3) -> [f64; 3] {
     [v.x, v.y, v.z]
 }
 
-fn kernel_piece(p: &Piece) -> KPiece {
+pub(super) fn kernel_piece(p: &Piece) -> KPiece {
     match *p {
         Piece::Line { a, b } => KPiece::Line { a: v3(a), b: v3(b) },
         Piece::Arc {

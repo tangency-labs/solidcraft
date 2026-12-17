@@ -1,0 +1,1 @@
+| assets/locales/pending/profile-gone-loop.json | SolidCraft contributors | Original wording of the profile note for a picked loop whose curves were all deleted, and its translations | MIT OR Apache-2.0 |

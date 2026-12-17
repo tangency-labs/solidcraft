@@ -136,6 +136,7 @@ fn inset_past_face_2s_radius_is_refused_naming_its_largest_wall() {
         face,
         distance,
         largest,
+        ..
     } = offset_failure(&e)
     else {
         panic!("{e}");

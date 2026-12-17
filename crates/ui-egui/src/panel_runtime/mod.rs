@@ -11,6 +11,8 @@ pub use app::*;
 pub use fixtures::*;
 pub(crate) use plugin::instance_for as plugin_instance;
 pub(crate) use plugin::queue_selection;
+#[cfg(test)]
+pub(crate) use plugin::{draw_with_images as draw_plugin_panel_with_images, resolve_icon as resolve_plugin_panel_icon};
 pub(crate) use preferences::PanelLayoutSnapshot;
 pub(crate) use preferences::panel_layout_matches;
 pub(crate) use preferences::panel_layout_snapshot;
@@ -20,6 +22,7 @@ pub(crate) use production::apply_placement_command;
 pub(crate) use production::place_assistant;
 pub(crate) use production::refresh_production;
 pub(crate) use production::register_content_focus;
+pub(crate) use production::reopen_history_panel;
 pub(crate) use production::report_content_composer_height;
 pub(crate) use production::report_content_extent;
 pub(crate) use production::shared_content_composer_height;

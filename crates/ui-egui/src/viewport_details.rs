@@ -37,6 +37,24 @@ fn axis(value: [f64; 3]) -> DetailValue {
     };
     DetailValue::Axis { value, current }
 }
+const BUILD_AXES: [([f64; 3], &str); 6] = [
+    ([1.0, 0.0, 0.0], "+X"),
+    ([-1.0, 0.0, 0.0], "−X"),
+    ([0.0, 1.0, 0.0], "+Y"),
+    ([0.0, -1.0, 0.0], "−Y"),
+    ([0.0, 0.0, 1.0], "+Z"),
+    ([0.0, 0.0, -1.0], "−Z"),
+];
+
+fn build_direction(direction: [f64; 3]) -> DetailValue {
+    let mut options: Vec<String> = BUILD_AXES.iter().map(|(_, name)| (*name).to_owned()).collect();
+    let selected = BUILD_AXES.iter().position(|(axis, _)| *axis == direction).unwrap_or_else(|| {
+        options.push(crate::viewport_status::direction(direction));
+        BUILD_AXES.len()
+    });
+    DetailValue::Choice { selected, options }
+}
+
 fn record_id(row: &ContinuityDetail) -> String {
     json!([row.body, row.edge]).to_string()
 }
@@ -49,14 +67,15 @@ fn selected<'a>(app: &SolveApp, rows: &'a [ContinuityDetail]) -> Option<&'a Cont
 
 pub(crate) fn primary(effect: &StatusItem) -> &'static str {
     match effect.setting {
-        StatusSetting::Draft { .. } => "angle",
+        StatusSetting::Draft { .. } | StatusSetting::Overhang { .. } => "angle",
         StatusSetting::Zebra { .. } => "stripes",
         StatusSetting::Accessibility { .. } => "direction",
         StatusSetting::Curvature { .. } => "radius",
+        StatusSetting::Thickness { .. } => "min",
         StatusSetting::Section { .. } => "offset",
         StatusSetting::Continuity { .. } => "record",
         StatusSetting::Isolate { .. } => "show",
-        StatusSetting::Environment => "",
+        StatusSetting::Environment | StatusSetting::ControlNet { .. } => "",
     }
 }
 
@@ -66,6 +85,13 @@ pub(crate) fn description(app: &SolveApp, effect: &StatusItem) -> Details {
         StatusSetting::Draft { pull, angle_deg } => {
             details.caption = Some(tr(msg!("ui.details_draft_caption")));
             details.settings = vec![field("pull", "ui.details_pull", axis(pull)), field("angle", "ui.details_angle", DetailValue::Angle(angle_deg))];
+        }
+        StatusSetting::Overhang { direction, angle_deg, .. } => {
+            details.caption = Some(tr(msg!("ui.details_overhang_caption")));
+            details.settings = vec![
+                field("direction", "ui.details_build_direction", build_direction(direction)),
+                field("angle", "ui.details_overhang_limit", number(angle_deg, 0.0, 90.0, "°")),
+            ];
         }
         StatusSetting::Zebra { stripes } => {
             details.caption = Some(tr(msg!("ui.details_zebra_caption")));
@@ -79,15 +105,94 @@ pub(crate) fn description(app: &SolveApp, effect: &StatusItem) -> Details {
             details.caption = Some(tr(msg!("ui.details_curvature_caption")));
             details.settings.push(field("radius", "ui.details_radius", length(app, radius_mm)));
         }
+        StatusSetting::Thickness { min_mm, max_mm, method, focus, edge_margin_mm } => {
+            details.caption = Some(match method {
+                solidcraft_engine::ThicknessMethod::Ray => tr(msg!("ui.details_thickness_caption")),
+                solidcraft_engine::ThicknessMethod::Ball => tr(msg!("ui.details_thickness_sharp_edge_note")),
+            });
+            let method_idx = usize::from(method == solidcraft_engine::ThicknessMethod::Ball);
+            let method_options = vec![tr(msg!("ui.details_thickness_method_ray")), tr(msg!("ui.details_thickness_method_ball"))];
+            // Without a thickest wall, the field shows where the colours end (twice the thinnest);
+            // typing one sets it, and the check takes it away again.
+            details.settings = vec![
+                field("min", "ui.details_thinnest", length(app, min_mm)),
+                field("limit", "ui.details_thickest_limit", DetailValue::Check(max_mm.is_some())),
+                field("max", "ui.details_thickest", length(app, solidcraft_engine::thickness_far(min_mm, max_mm))),
+                field("method", "ui.details_thickness_method", DetailValue::Choice { selected: method_idx, options: method_options }),
+                field("focus", "ui.details_thickness_focus", DetailValue::Check(focus)),
+                field("edge_margin", "ui.details_thickness_edge_margin", length(app, edge_margin_mm)),
+            ];
+            let t = solidcraft_theme::Tokens::get();
+            let a = &t.analysis;
+            let col = solidcraft_theme::srgb;
+            let mm = |v: f64| crate::prefs::show_mm(app, v, 1);
+            let far = solidcraft_engine::thickness_far(min_mm, max_mm);
+            let (below_count, above_count) = thickness_clipped_counts(app, min_mm, max_mm);
+            details.key.push(DetailKey {
+                colour: col(a.thickness_clip[0]),
+                numeric: true,
+                label: format!("< {}", mm(min_mm)),
+                pattern: true,
+                value: below_count.map_or_else(String::new, |n| n.to_string()),
+                pattern_colour: Some(col(a.thickness_clip[1])),
+            });
+            for (colour, label) in [
+                (col(a.curvature[2]), mm(min_mm)),
+                (col(a.curvature[1]), mm(0.5 * (min_mm + far))),
+                (col(a.curvature[0]), if max_mm.is_some() { mm(far) } else { format!("≥ {}", mm(far)) }),
+            ] {
+                details.key.push(DetailKey { colour, numeric: true, label, pattern: false, value: String::new(), pattern_colour: None });
+            }
+            if let Some(max) = max_mm {
+                details.key.push(DetailKey {
+                    colour: col(a.thickness_clip[1]),
+                    numeric: true,
+                    label: format!("> {}", mm(max)),
+                    pattern: true,
+                    value: above_count.map_or_else(String::new, |n| n.to_string()),
+                    pattern_colour: Some(col(a.thickness_clip[0])),
+                });
+            }
+        }
+        // The plane on show, as the Section Analysis dialog sets it: its origin plane, distance,
+        // X and Y Angle, side and hatch lines.
         StatusSetting::Section { origin_mm, normal, hatch } => {
-            if let Some((_, offset, n)) = crate::viewport_status::section_coordinates(origin_mm, normal) {
+            if let Some((_, offset, n)) = crate::viewport_status::section_coordinates(origin_mm, normal)
+                && let Some((i, [a, b])) = crate::viewport_status::section_turn(n)
+            {
                 let flip = normal.iter().zip(n).map(|(a, b)| a * b).sum::<f64>() < 0.0;
+                let angle = |id: &str, label: &str, value: f64| DetailSetting {
+                    id: id.into(),
+                    label: solidcraft_ui_text::tr_label(label).to_owned(),
+                    value: DetailValue::Angle(value),
+                    enabled: true,
+                    stacked: false,
+                };
+                if let Some(plane) = app.session.section.first() {
+                    details.caption = Some(match crate::dialogs::saved_section_of(app, plane) {
+                        Some(name) => name,
+                        None => msg!("section.plane_row", n = &plane.id.to_string()).tr().to_string(),
+                    });
+                }
                 details.settings = vec![
-                    field("plane", "ui.details_plane", axis(n)),
-                    field("offset", "ui.details_offset", length(app, offset)),
+                    field("plane", "ui.details_plane", axis(std::array::from_fn(|k| if k == i { 1.0 } else { 0.0 }))),
+                    field("offset", "ui.distance", length(app, offset)),
+                    angle("angle_x", "X Angle", a),
+                    angle("angle_y", "Y Angle", b),
                     field("flip", "ui.details_flip", DetailValue::Check(flip)),
-                    field("hatch", "ui.details_hatch", DetailValue::Check(hatch)),
+                    field("hatch", "section.hatch_lines", DetailValue::Check(hatch)),
                 ];
+                // A slice: its thickness (0: just the cut).
+                if let Some(&t) = app.session.section.first().and_then(|plane| app.session.section_slices.get(&plane.id)) {
+                    details.settings.push(DetailSetting {
+                        id: "thickness".into(),
+                        label: solidcraft_ui_text::tr_label("Thickness").to_owned(),
+                        value: length(app, t),
+                        enabled: true,
+                        stacked: false,
+                    });
+                }
+                details.actions.push(("section_edit".into(), tr(msg!("ui.edit_section_analysis"))));
             }
         }
         StatusSetting::Continuity { .. } => continuity_description(app, &mut details),
@@ -104,9 +209,10 @@ pub(crate) fn description(app: &SolveApp, effect: &StatusItem) -> Details {
                 details.settings.push(DetailSetting { stacked: true, ..field("pick", "ui.isolate_pick", DetailValue::Choice { selected, options }) });
             }
         }
-        StatusSetting::Environment => {}
+        StatusSetting::Environment | StatusSetting::ControlNet { .. } => {}
     }
     if effect.command != "inspect.continuity"
+        && effect.command != "inspect.thickness"
         && effect.has_key
         && let Some((_, _, rows)) = crate::viewport::analysis_legend_data(app)
     {
@@ -189,9 +295,76 @@ pub(crate) fn edit_params(app: &SolveApp, effect: &StatusItem, id: &str, value: 
         StatusSetting::Draft { pull, angle_deg } => {
             Some(json!({"pull":if id=="pull" { axis_value(value)? } else {pull},"angle":if id=="angle"{scalar(value)?}else{angle_deg}}))
         }
+        StatusSetting::Overhang { direction, angle_deg, angle_tolerance_deg } => {
+            let (direction, angle) = match (id, value) {
+                ("direction", DetailValue::Choice { selected, .. }) => (BUILD_AXES.get(*selected).map_or(direction, |(axis, _)| *axis), angle_deg),
+                ("angle", value) => (direction, scalar(value)?),
+                _ => return None,
+            };
+            Some(json!({"direction":direction,"angle":angle,"angle_tolerance_deg":angle_tolerance_deg}))
+        }
         StatusSetting::Zebra { stripes } => Some(json!({"stripes":if id=="stripes"{scalar(value)?}else{stripes}})),
         StatusSetting::Accessibility { direction } => Some(json!({"direction":if id=="direction"{axis_value(value)?}else{direction}})),
         StatusSetting::Curvature { radius_mm } => Some(json!({"radius":if id=="radius"{scalar(value)?}else{radius_mm}})),
+        // Lengths in mm, said so: a bare number would be read in the design's unit.
+        StatusSetting::Thickness { min_mm, max_mm, method, focus, edge_margin_mm } => {
+            let min = if id == "min" { scalar(value)? } else { min_mm };
+            let max = match id {
+                "max" => Some(scalar(value)?),
+                // On: the end the colours have now becomes the thickest wall; off: none.
+                "limit" => check(value)?.then(|| solidcraft_engine::thickness_far(min_mm, max_mm)),
+                _ => max_mm,
+            };
+            let method = match (id, value) {
+                ("method", DetailValue::Choice { selected, .. }) => {
+                    if *selected == 1 {
+                        solidcraft_engine::ThicknessMethod::Ball
+                    } else {
+                        solidcraft_engine::ThicknessMethod::Ray
+                    }
+                }
+                _ => method,
+            };
+            let focus = if id == "focus" { check(value)? } else { focus };
+            let edge_margin = if id == "edge_margin" { scalar(value)?.max(0.0) } else { edge_margin_mm };
+            let mut params = json!({ "min": format!("{min} mm") });
+            if let Some(max) = max {
+                params["max"] = json!(format!("{max} mm"));
+            }
+            if method == solidcraft_engine::ThicknessMethod::Ball {
+                params["method"] = json!("ball");
+            }
+            if focus {
+                params["focus"] = json!(true);
+            }
+            if edge_margin > 0.0 {
+                params["edge_margin"] = json!(format!("{edge_margin} mm"));
+            }
+            Some(params)
+        }
+        // An angle turns the plane about its origin plane's axes, at the same distance.
+        StatusSetting::Section { origin_mm, normal, hatch } if id == "angle_x" || id == "angle_y" => {
+            let (_, offset, n) = crate::viewport_status::section_coordinates(origin_mm, normal)?;
+            let (i, mut turn) = crate::viewport_status::section_turn(n)?;
+            turn[usize::from(id == "angle_y")] = scalar(value)?;
+            let after = crate::viewport_status::turned_normal(i, turn)?;
+            // Turned the way the canonical normal points, so the distance keeps its sign.
+            let s = if after.iter().zip(n).map(|(a, b)| a * b).sum::<f64>() < 0.0 { -1.0 } else { 1.0 };
+            let after = after.map(|v| v * s);
+            let flip = normal.iter().zip(n).map(|(a, b)| a * b).sum::<f64>() < 0.0;
+            let mut params = json!({"plane":{"origin":after.map(|v| v * offset),"normal":after},"flip":flip,"hatch":hatch});
+            if let Some(plane) = app.session.section.first() {
+                params["replace"] = json!(plane.id);
+                // A saved section keeps the plane where the edit leaves it; a slice stays one.
+                if let Some(name) = crate::dialogs::saved_section_of(app, plane) {
+                    params["save"] = json!(name);
+                }
+                if let Some(t) = app.session.section_slices.get(&plane.id) {
+                    params["slice"] = json!(t);
+                }
+            }
+            Some(params)
+        }
         StatusSetting::Section { origin_mm, normal, hatch } => {
             let (_, old_offset, n) = crate::viewport_status::section_coordinates(origin_mm, normal)?;
             let mut base = origin_mm.into_iter().zip(n).map(|(o, n)| o - n * old_offset).collect::<Vec<_>>();
@@ -210,6 +383,14 @@ pub(crate) fn edit_params(app: &SolveApp, effect: &StatusItem, id: &str, value: 
                 "flip":if id=="flip"{check(value)?}else{flip},"hatch":if id=="hatch"{check(value)?}else{hatch}});
             if let Some(plane) = app.session.section.first() {
                 params["replace"] = json!(plane.id);
+                // A saved section keeps the plane where the edit leaves it; a slice stays one,
+                // its thickness as edited.
+                if let Some(name) = crate::dialogs::saved_section_of(app, plane) {
+                    params["save"] = json!(name);
+                }
+                if let Some(t) = app.session.section_slices.get(&plane.id) {
+                    params["slice"] = json!(if id == "thickness" { scalar(value)?.max(0.0) } else { *t });
+                }
             }
             Some(params)
         }
@@ -223,7 +404,7 @@ pub(crate) fn edit_params(app: &SolveApp, effect: &StatusItem, id: &str, value: 
                 "angle_tolerance_deg":if id=="angle"{scalar(value)?}else{row.angle_tolerance_deg},
                 "curvature_tolerance_per_mm":if id=="curvature"{scalar(value)?*scale}else{row.curvature_tolerance_per_mm}}))
         }
-        StatusSetting::Environment | StatusSetting::Isolate { .. } => None,
+        StatusSetting::Environment | StatusSetting::Isolate { .. } | StatusSetting::ControlNet { .. } => None,
     }
 }
 fn scalar(value: &DetailValue) -> Option<f64> {
@@ -296,6 +477,10 @@ pub(crate) fn dispatch(app: &mut SolveApp, ctx: &egui::Context, owner: &str, eve
                 app.clipboard_text = Some(text);
             }
         }
+        DetailEvent::Action(id) if id == "section_edit" && effect.command == "inspect.section" => {
+            let plane = app.session.section.first().map(|plane| plane.id);
+            crate::dialogs::edit_section_plane(app, plane);
+        }
         DetailEvent::Action(_) | DetailEvent::Target(_) => {}
     }
 }
@@ -304,25 +489,70 @@ pub(crate) fn legacy_description(app: &SolveApp) -> Details {
     let mut details = Details::default();
     if let Some((title, along, rows)) = crate::viewport::analysis_legend_data(app) {
         details.caption = Some(along.map_or_else(|| title.to_owned(), |along| format!("{title}\n{along}")));
+        let t = solidcraft_theme::Tokens::get();
+        let col = solidcraft_theme::srgb;
+        let clip_black = col(t.analysis.thickness_clip[0]);
+        let clip_white = col(t.analysis.thickness_clip[1]);
         details.key = rows
             .into_iter()
-            .map(|(colour, label, pattern)| DetailKey {
-                colour,
-                numeric: label.chars().any(|c| c.is_ascii_digit()),
-                label,
-                pattern,
-                value: String::new(),
-                pattern_colour: None,
+            .map(|(colour, label, pattern)| {
+                let pattern_colour = if pattern && colour == clip_black {
+                    Some(clip_white)
+                } else if pattern && colour == clip_white {
+                    Some(clip_black)
+                } else {
+                    None
+                };
+                DetailKey { colour, numeric: label.chars().any(|c| c.is_ascii_digit()), label, pattern, value: String::new(), pattern_colour }
             })
             .collect();
     }
     details
 }
 
+/// Counts of measured points below `min_mm` and (when given) above `max_mm` across all shown
+/// bodies that have finished measuring.
+fn thickness_clipped_counts(app: &SolveApp, min_mm: f64, max_mm: Option<f64>) -> (Option<usize>, Option<usize>) {
+    let Ok(st) = app.session.world_state() else { return (None, None) };
+    let mut any = false;
+    let mut below = 0usize;
+    let mut above = 0usize;
+    for b in &st.bodies {
+        if !app.body_drawn(&b.name) {
+            continue;
+        }
+        let Some(m) = app.session.thickness_kept(b) else { continue };
+        if m.skipped.is_some() {
+            continue;
+        }
+        for &t in &m.thickness {
+            if t.is_finite() {
+                any = true;
+                if t < min_mm {
+                    below += 1;
+                }
+                if let Some(max) = max_mm
+                    && t > max
+                {
+                    above += 1;
+                }
+            }
+        }
+    }
+    if !any {
+        return (None, None);
+    }
+    (Some(below), max_mm.map(|_| above))
+}
+
 /// Compatibility placement uses the same description and renderer, never a second painter.
 /// Returns the rects the legends take, so the scale bar keeps clear of them (#375).
 pub(crate) fn legacy_legends(app: &SolveApp, ui: &mut egui::Ui, viewport: egui::Rect) -> Vec<egui::Rect> {
     let mut descriptions = Vec::new();
+    // The Surface Types view's colours, whatever else the view shows (`inspect.surface_types`).
+    if let Some(legend) = crate::surface_types_view::legend(app) {
+        descriptions.push(("surface_types:legend", legend));
+    }
     if !app.preferences.viewport_analysis_status {
         descriptions.push(("analysis:legend", legacy_description(app)));
     }

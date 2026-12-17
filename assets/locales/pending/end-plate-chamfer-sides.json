@@ -1,0 +1,47 @@
+{
+  "ar": {
+    "ui.end_plate.profile_top_member": "الأعلى، مقابل العضو",
+    "ui.end_plate.profile_top_plate": "الأعلى، مقابل لوح الطرف",
+    "ui.end_plate.profile_bottom_outer": "الأسفل، الوجه الخارجي"
+  },
+  "de": {
+    "ui.end_plate.profile_top_member": "oben, am Profil",
+    "ui.end_plate.profile_top_plate": "oben, an der Kopfplatte",
+    "ui.end_plate.profile_bottom_outer": "unten, Außenseite"
+  },
+  "en": {
+    "ui.end_plate.profile_top_member": "top, against the member",
+    "ui.end_plate.profile_top_plate": "top, against the end plate",
+    "ui.end_plate.profile_bottom_outer": "bottom, outer face"
+  },
+  "fr": {
+    "ui.end_plate.profile_top_member": "dessus, contre l’élément",
+    "ui.end_plate.profile_top_plate": "dessus, contre la platine d’about",
+    "ui.end_plate.profile_bottom_outer": "dessous, face extérieure"
+  },
+  "he": {
+    "ui.end_plate.profile_top_member": "עליון, צמוד לרכיב",
+    "ui.end_plate.profile_top_plate": "עליון, צמוד ללוח הקצה",
+    "ui.end_plate.profile_bottom_outer": "תחתון, הפנים החיצוניות"
+  },
+  "ja": {
+    "ui.end_plate.profile_top_member": "上面、部材に接する面",
+    "ui.end_plate.profile_top_plate": "上面、エンドプレートに接する面",
+    "ui.end_plate.profile_bottom_outer": "下面、外側の面"
+  },
+  "ko": {
+    "ui.end_plate.profile_top_member": "윗면, 부재에 닿는 면",
+    "ui.end_plate.profile_top_plate": "윗면, 엔드 플레이트에 닿는 면",
+    "ui.end_plate.profile_bottom_outer": "아랫면, 바깥 면"
+  },
+  "vi": {
+    "ui.end_plate.profile_top_member": "trên, áp vào thanh",
+    "ui.end_plate.profile_top_plate": "trên, áp vào bản đầu",
+    "ui.end_plate.profile_bottom_outer": "dưới, mặt ngoài"
+  },
+  "zh": {
+    "ui.end_plate.profile_top_member": "顶面，贴着构件",
+    "ui.end_plate.profile_top_plate": "顶面，贴着端板",
+    "ui.end_plate.profile_bottom_outer": "底面，外侧面"
+  }
+}

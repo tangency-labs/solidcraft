@@ -12,11 +12,13 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use solidcraft_doc::MAX_PLACEMENT_DEPTH;
-use solidcraft_doc::drawing::dimension::{CornerPick, EdgePick, MAX_CHAIN_POINTS, MAX_SET_TARGETS, TextPlace};
+use solidcraft_doc::drawing::dimension::{CornerPick, EdgePick, LinePick, MAX_CHAIN_POINTS, MAX_SET_TARGETS, TextPlace};
 use solidcraft_doc::drawing::measure::{LinearDirection, Reading, SilhouetteSide};
+use solidcraft_geom::paper::annotate::EndStyle;
 
 use super::Point2;
-use super::drawing_view::ViewIdParam;
+use super::drawing_view::{EndStyleParam, ViewIdParam};
+use crate::drawing_dimension_paper::LineEnd;
 use crate::params;
 
 /// The most edges a corner given by its edges may list before it is refused unread.
@@ -24,7 +26,10 @@ const MAX_LISTED_EDGES: usize = 64;
 
 const EDGE: &str = "an edge is a point on it [x, y, z], or {point} or {body, index}, with path?";
 const FACE: &str = "a face is a point on it [x, y, z], or {point} or {body, index}, with path?";
-const CORNER: &str = "a corner is a point [x, y, z], or {point} or {edges: [edges]} or {centre: a circle or an arc}, with path?";
+const LINE: &str = "a line is {edge: an edge} or {axis: a cylinder or cone face}";
+const INTERSECTION: &str = "an intersection is {a: line, b: line}, each line {edge} or {axis}";
+const CORNER: &str =
+    "a corner is a point [x, y, z], or {point}, {edges: [edges]}, {centre: a circle or an arc} or {intersection: {a, b}}, with path?";
 const PICK: &str = "a pick is {edge: an edge}, {corner: a corner} or {face: a face}; a candidate of the slot's kind passes as it stands";
 const SLOT: &str = "a slot is `a`, `b`, `edge`, `face`, `origin`, or a chain's point or a set's target by its number from 0";
 /// The most numbered slots a dimension has: a chain's points or a set's targets.
@@ -125,18 +130,48 @@ fn edge_param(v: &Value) -> Result<EdgeParam, String> {
     Ok(EdgeParam { pick: edge_pick(v)?, path })
 }
 
-fn corner_param(v: &Value) -> Result<CornerParam, String> {
+fn line_pick(v: &Value, default_path: &[u64], has_outer_path: bool, for_repair: bool) -> Result<LinePick, String> {
+    let o = keys(v, &["edge", "axis"], LINE)?;
+    match (o.get("edge"), o.get("axis")) {
+        (Some(inner), None) => {
+            let own = inner.get("path").is_some();
+            if for_repair && own {
+                return Err("a repair's pick has no `path`: it keeps the reference's own (for another part, add a new one)".into());
+            }
+            if has_outer_path && own {
+                return Err("give `path` either on the intersection or on each line, not both".into());
+            }
+            let line_path = if own { path(inner.get("path"))? } else { default_path.to_vec() };
+            Ok(LinePick::Edge { pick: edge_pick(inner)?, path: line_path })
+        }
+        (None, Some(inner)) => {
+            let own = inner.get("path").is_some();
+            if for_repair && own {
+                return Err("a repair's pick has no `path`: it keeps the reference's own (for another part, add a new one)".into());
+            }
+            if has_outer_path && own {
+                return Err("give `path` either on the intersection or on each line, not both".into());
+            }
+            let line_path = if own { path(inner.get("path"))? } else { default_path.to_vec() };
+            Ok(LinePick::Axis { pick: pick(inner, "a face", FACE)?, path: line_path })
+        }
+        _ => Err(LINE.to_string()),
+    }
+}
+
+fn corner_param_inner(v: &Value, for_repair: bool) -> Result<CornerParam, String> {
     if let Some(p) = params::vec3(v) {
         return Ok(CornerParam { pick: CornerPick::Point(p), path: Vec::new() });
     }
-    let o = keys(v, &["point", "edges", "centre", "path"], CORNER)?;
+    let o = keys(v, &["point", "edges", "centre", "intersection", "path"], CORNER)?;
+    let has_outer_path = o.get("path").is_some();
     let path = path(o.get("path"))?;
-    let pick = match (o.get("point"), o.get("edges"), o.get("centre")) {
-        (Some(p), None, None) => CornerPick::Point(params::vec3(p).ok_or(CORNER)?),
+    let pick = match (o.get("point"), o.get("edges"), o.get("centre"), o.get("intersection")) {
+        (Some(p), None, None, None) => CornerPick::Point(params::vec3(p).ok_or(CORNER)?),
         // The centre's edge is on the point's body, so it has no path of its own.
-        (None, None, Some(edge)) if edge.get("path").is_none() => CornerPick::Centre(edge_pick(edge)?),
-        (None, Some(edges), None) => {
-            let listed = || format!("a corner's `edges` lists 2 to {MAX_LISTED_EDGES} edges, each without a path of its own");
+        (None, None, Some(edge), None) if edge.get("path").is_none() => CornerPick::Centre(edge_pick(edge)?),
+        (None, Some(edges), None, None) => {
+            let listed = || format!("a corner's `edges` lists 1 to {MAX_LISTED_EDGES} edges, each without a path of its own");
             let edges = edges.as_array().filter(|l| l.len() <= MAX_LISTED_EDGES).ok_or_else(listed)?;
             let own_path = edges.iter().any(|e| e.get("path").is_some());
             if own_path {
@@ -144,9 +179,20 @@ fn corner_param(v: &Value) -> Result<CornerParam, String> {
             }
             CornerPick::Edges(edges.iter().map(edge_pick).collect::<Result<_, _>>()?)
         }
+        (None, None, None, Some(int)) => {
+            let int_obj = keys(int, &["a", "b"], INTERSECTION)?;
+            let (Some(a), Some(b)) = (int_obj.get("a"), int_obj.get("b")) else {
+                return Err(INTERSECTION.to_string());
+            };
+            CornerPick::Intersection { a: line_pick(a, &path, has_outer_path, for_repair)?, b: line_pick(b, &path, has_outer_path, for_repair)? }
+        }
         _ => return Err(CORNER.to_string()),
     };
     Ok(CornerParam { pick, path })
+}
+
+fn corner_param(v: &Value) -> Result<CornerParam, String> {
+    corner_param_inner(v, false)
 }
 
 fn pick_param(v: &Value) -> Result<PickParam, String> {
@@ -158,7 +204,7 @@ fn pick_param(v: &Value) -> Result<PickParam, String> {
     }
     match kind.as_str() {
         "edge" => edge_pick(inner).map(PickParam::Edge),
-        "corner" => corner_param(inner).map(|c| PickParam::Corner(c.pick)),
+        "corner" => corner_param_inner(inner, true).map(|c| PickParam::Corner(c.pick)),
         "face" => pick(inner, "a face", FACE).map(PickParam::Face),
         _ => Err(PICK.to_string()),
     }
@@ -240,7 +286,7 @@ impl JsonSchema for CornerParam {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "A corner: a point [x, y, z] in the design's frame, or {point} or {edges: [2 to 16 edges that meet there]}, or {centre: an edge that is a circle or an arc} for its centre (a hole's), with path? as an edge's.",
+            "description": "A corner: a point [x, y, z] in the design's frame, or {point}, {edges: [2 to 16 edges that meet there, or one edge: its end that no other edge reaches, as a dome's tip on its axis]}, {centre: an edge that is a circle or an arc} for its centre (a hole's), or {intersection: {a, b}} for the virtual sharp where two lines meet (each line {edge: an edge} or {axis: a cylinder or cone face}, with its own path?), with path? as an edge's.",
             "anyOf": [{"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}, {"type": "object"}]
         })
     }
@@ -334,7 +380,7 @@ pub enum KindParam {
         #[schemars(with = "String")]
         reading: Option<Reading>,
     },
-    /// The angle between two straight edges' lines.
+    /// The angle between two edges' lines (straight edges, or round edges the view sees edge-on).
     Angle {
         a: EdgeParam,
         b: EdgeParam,
@@ -371,6 +417,12 @@ pub enum KindParam {
         /// A face on the cone.
         face: FaceParam,
     },
+    /// The radius of a torus's tube, the round of a round part's edge, on a view square to its
+    /// axis: R on the arc of its outline in the view that is on the torus.
+    Torus {
+        /// A face on the torus.
+        face: FaceParam,
+    },
     /// The distance between a silhouette of one cylinder and a silhouette of another, as the view
     /// shows them; two of one cylinder make its `cylinder` dimension.
     Silhouettes {
@@ -381,7 +433,8 @@ pub enum KindParam {
         #[schemars(with = "Value")]
         direction: Option<LinearDirection>,
     },
-    /// The distance between two flat, parallel faces, on a view that sees both edge-on.
+    /// The distance between two flat, parallel faces seen edge-on, or to the tangent of an outside
+    /// cylinder or sphere.
     Faces {
         a: FaceParam,
         b: FaceParam,
@@ -390,9 +443,9 @@ pub enum KindParam {
         #[schemars(with = "Value")]
         direction: Option<LinearDirection>,
     },
-    /// A body's overall width or height in the view, rounded corners included: between the two
-    /// flat faces that bound it along the view's horizontal or vertical (saved as a `faces`
-    /// dimension).
+    /// A body's full width or height in the view, saved as a `faces` dimension between the flat
+    /// faces or cylinder or sphere tangents that bound it. If one whole cylinder or circle bounds
+    /// both sides, its diameter gives the overall size.
     Overall {
         /// The body's name.
         body: String,
@@ -438,6 +491,95 @@ pub enum KindParam {
         #[schemars(with = "Value")]
         direction: Option<LinearDirection>,
     },
+    /// On a flat pattern view: the distance between two places of its body's flat, a corner or a
+    /// hole's centre to another, a point to a line square to it, or across two parallel lines.
+    FlatDistance {
+        a: FlatPlaceParam,
+        b: FlatPlaceParam,
+        /// As a linear dimension's; `aligned` (the default) is square to lines.
+        #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "Value")]
+        direction: Option<LinearDirection>,
+    },
+    /// On a flat pattern view: the length of a straight edge or a bend line of its body's flat.
+    FlatLength {
+        /// An edge or a bend.
+        line: FlatPlaceParam,
+        /// As a linear dimension's.
+        #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "Value")]
+        direction: Option<LinearDirection>,
+    },
+    /// On a flat pattern view: a round cut-out's diameter, or its radius.
+    FlatRadial {
+        /// A hole.
+        hole: FlatPlaceParam,
+        /// Its diameter (the default), or with `false` its radius.
+        #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "bool")]
+        diameter: Option<bool>,
+    },
+}
+
+/// A place on a flat pattern view's flat, by a point in the flat's own millimetres (as
+/// `sheet.flat_pattern` reports them, before the view's turn): the nearest of its kind.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum FlatPlaceParam {
+    /// A straight edge of the outline or of a cut-out that isn't round: a point on it.
+    Edge([f64; 2]),
+    /// A bend line: its number in the bend table, or a point on it.
+    Bend(BendParam),
+    /// Where two straight edges meet.
+    Corner([f64; 2]),
+    /// A round cut-out: its centre.
+    Hole([f64; 2]),
+}
+
+/// A bend line by its number in the bend table, or by a point on it.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum BendParam {
+    Number(usize),
+    At([f64; 2]),
+}
+
+/// Symmetric or asymmetric deviations from the nominal, in the drawing's units (degrees for an angle).
+#[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct PlusMinusToleranceParam {
+    /// Upper deviation above nominal (`+plus`).
+    pub plus: f64,
+    /// Lower deviation below nominal (`-minus`, e.g. `0.1` for `±0.1`).
+    pub minus: f64,
+}
+
+/// Absolute upper and lower limits, in the drawing's units (degrees for an angle).
+#[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct LimitsToleranceParam {
+    pub upper: f64,
+    pub lower: f64,
+}
+
+/// An ISO 286 fit code, e.g. `"H7"`.
+#[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct FitToleranceParam {
+    pub fit: String,
+}
+
+/// Tolerance or fit code on a single drawing dimension: `{plus, minus}` deviations,
+/// `{upper, lower}` limits, or `{fit: "H7"}`.
+#[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ToleranceParam {
+    PlusMinus(PlusMinusToleranceParam),
+    Limits(LimitsToleranceParam),
+    Fit(FitToleranceParam),
 }
 
 /// What `drawing.dimension.add` takes.
@@ -461,18 +603,47 @@ pub struct AddParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "u8")]
     pub decimals: Option<u8>,
+    /// The height its text is set at, in millimetres, 1 to 50; the drawing's when not given.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "f64")]
+    pub text_height: Option<f64>,
+    /// How it writes its length, `decimal` (with its own `decimals`) or `fractional_inch` (where the
+    /// drawing's unit is the inch); the drawing's when not given.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub length_format: Option<String>,
+    /// For `fractional_inch`: 2, 4, 8, 16, 32 or 64, the fraction its length is rounded to (16 when
+    /// not given, or the drawing's when the drawing is fractional too).
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "u8")]
+    pub fraction_denominator: Option<u8>,
     /// Shown instead of the number, which is still worked out.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub override_text: Option<String>,
+    /// Tolerance or ISO 286 fit code: `{plus, minus}` deviations, `{upper, lower}` limits (in the
+    /// drawing's units, or degrees for an angle), or `{fit: "H7"}`.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "ToleranceParam")]
+    pub tolerance: Option<ToleranceParam>,
+    /// How its dimension lines end at the first thing it measures from, over its sheet's: by default
+    /// as its sheet's do. A diameter's first end is the rim nearest its text.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "EndStyleParam")]
+    pub first_end: Option<EndStyleParam>,
+    /// How its dimension lines end at the other end, over its sheet's. A radius has none.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "EndStyleParam")]
+    pub second_end: Option<EndStyleParam>,
     /// Where its text's centre goes, in paper mm from the sheet's lower-left corner, as edit's drag
     /// takes it: it sets `offset_mm` and `text`, so the Dimension tool places a new one where the
-    /// pointer is.
+    /// pointer is. For `cylinder`, `faces` and `silhouettes` dimensions, a drag can refuse a line
+    /// between the measured ends.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Point2")]
     pub text_to_mm: Option<Point2>,
     /// A point its dimension line, arc or leader passes through, as `text_to_mm` and as edit's drag
-    /// takes it: it sets `offset_mm`, or a radial one's `text`.
+    /// takes it: it sets `offset_mm`, or a radial one's `text`. The same placement limits apply.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Point2")]
     pub line_through_mm: Option<Point2>,
@@ -518,6 +689,31 @@ pub struct DimensionSet {
     /// Text shown instead of the number, or `null` to show the number again.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     pub override_text: Option<Option<String>>,
+    /// The height its text is set at, in millimetres, 1 to 50, or `null` to set it at the drawing's
+    /// text height again.
+    #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "f64")]
+    pub text_height: Option<Option<f64>>,
+    /// How it writes its length, `decimal` or `fractional_inch`, or `null` to write it as the
+    /// drawing does again.
+    #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    pub length_format: Option<Option<String>>,
+    /// For `fractional_inch`: 2, 4, 8, 16, 32 or 64. Given alone, it changes the fraction of a
+    /// dimension that is written as fractional inches.
+    #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "u8")]
+    pub fraction_denominator: Option<u8>,
+    /// Tolerance or ISO 286 fit code (`{plus, minus}`, `{upper, lower}`, or `{fit: "H7"}`), or
+    /// `null` to remove it.
+    #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    pub tolerance: Option<Option<ToleranceParam>>,
+    /// How its dimension lines end at the first thing it measures from, or `null` to end them there
+    /// as its sheet's do.
+    #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    pub first_end: Option<Option<EndStyleParam>>,
+    /// How its dimension lines end at the other end, or `null` to end them there as its sheet's do.
+    #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    pub second_end: Option<Option<EndStyleParam>>,
     /// A linear, length, chain or set dimension's.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Value")]
@@ -534,12 +730,14 @@ pub struct DimensionSet {
     #[schemars(with = "bool")]
     pub diameter: Option<bool>,
     /// A drag: where the text's centre goes, in paper mm from the sheet's lower-left corner. It sets
-    /// `offset_mm` and `text`.
+    /// `offset_mm` and `text`. For `cylinder`, `faces` and `silhouettes` dimensions, a drag can
+    /// refuse a line between the measured ends.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Point2")]
     pub text_to_mm: Option<Point2>,
-    /// A drag: a point the dimension line passes through, as `text_to_mm`. It sets `offset_mm`, or a
-    /// radial one's `text`, which turns with its leader.
+    /// A drag: a point the dimension line passes through, as `text_to_mm` (a baseline set's nearest
+    /// line, or the end of an ordinate set's leaders). It sets `offset_mm`, or a radial one's `text`,
+    /// which turns with its leader. The same placement limits apply.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Point2")]
     pub line_through_mm: Option<Point2>,
@@ -597,7 +795,7 @@ pub enum CandidateResult {
 /// One of a chain's or a set's members as the model has it now.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct MemberResult {
-    /// Model millimetres.
+    /// Model millimetres: an ordinate set's negative for a target before its origin.
     pub value: f64,
     pub text: String,
 }
@@ -609,6 +807,10 @@ pub struct ArrowResult {
     pub tip: [f64; 2],
     /// The unit direction it points in.
     pub points: [f64; 2],
+    /// The end of its dimension line it is at, whose style is the dimension's `first_end` or
+    /// `second_end`; none for a note's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end: Option<LineEnd>,
 }
 
 /// Where a dimension's parts sit on its view's sheet, in paper millimetres from the sheet's lower-left
@@ -634,12 +836,19 @@ pub struct DimensionResult {
     pub view: String,
     /// The record, as the drawing saves it.
     pub record: Value,
+    /// How its dimension lines end at the first thing it measures from: its own end style there,
+    /// else its sheet's.
+    #[schemars(with = "EndStyleParam")]
+    pub first_end: EndStyle,
+    /// How its dimension lines end at the other end: its own end style there, else its sheet's.
+    #[schemars(with = "EndStyleParam")]
+    pub second_end: EndStyle,
     /// `ok`, `overridden`, `ambiguous`, `suppressed`, `failed`, `lost` or `unmeasurable`.
     pub status: String,
     /// Why it failed, is lost or is unmeasurable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
-    /// What it reads: model millimetres, or degrees for an angle; a chain's overall, a set's farthest target.
+    /// What it reads: model millimetres, or degrees for an angle; a chain's overall, how far a set's farthest target is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<f64>,
     /// Whether a measured line leaves the view's plane, so the view shows it shorter.

@@ -29,6 +29,11 @@ use crate::SolveApp;
 use crate::ui_kit;
 use solidcraft_theme::Tokens;
 
+/// The Mac App Store build (the `mas` cargo feature, issue #26091): the store updates the app, so
+/// it never checks, offers, downloads or installs an update, and Help and Preferences leave the
+/// update entries out (App Review guideline 2.4.5(vii)). Every other build leaves it false.
+pub const STORE_BUILD: bool = cfg!(feature = "mas");
+
 /// The repository releases come from.
 pub const REPO: &str = "tangency-labs/solidcraft";
 /// The one request an update check makes.
@@ -48,6 +53,14 @@ fn is_release_url(url: &str) -> bool {
 
 /// While the app stays open, automatic checks run once a day (every start checks too).
 pub const CHECK_INTERVAL_S: f64 = 24.0 * 3600.0;
+/// Seconds between automatic checks while the app stays open: the policy's hours
+/// (`UpdateCheckInterval`, 1 to 168), else [`CHECK_INTERVAL_S`]. Any other number counts as unset.
+pub fn check_interval_s(policy_hours: Option<u32>) -> f64 {
+    match policy_hours {
+        Some(h) if (crate::policy::MIN_CHECK_HOURS..=crate::policy::MAX_CHECK_HOURS).contains(&h) => f64::from(h) * 3600.0,
+        _ => CHECK_INTERVAL_S,
+    }
+}
 /// Remind me later hides the button for three days.
 pub const REMIND_DELAY_S: f64 = 3.0 * 24.0 * 3600.0;
 /// Check now can't be pressed more often than this (GitHub allows 60 anonymous requests an hour).
@@ -141,7 +154,11 @@ pub enum InstallKind {
     Snap {
         store: bool,
     },
-    Deb,
+    /// A `.deb`: installed from SolidCraft's apt repository (`repo`: its source is in
+    /// /etc/apt/sources.list.d, so `apt upgrade` updates it), or from a downloaded file.
+    Deb {
+        repo: bool,
+    },
     Rpm,
     /// The plain `.tar.gz`, unpacked somewhere.
     LinuxTarball,
@@ -201,7 +218,10 @@ pub fn detect(p: &Probe) -> InstallKind {
             if exe.starts_with("/usr") {
                 // nfpm installs both packages under /usr; dpkg keeps a file list per package.
                 if (p.exists)(Path::new("/var/lib/dpkg/info/solidcraft.list")) {
-                    return InstallKind::Deb;
+                    // The source file the install instructions add (one-line or deb822 format).
+                    let repo = (p.exists)(Path::new("/etc/apt/sources.list.d/solidcraft.list"))
+                        || (p.exists)(Path::new("/etc/apt/sources.list.d/solidcraft.sources"));
+                    return InstallKind::Deb { repo };
                 }
                 if (p.exists)(Path::new("/var/lib/rpm")) || (p.exists)(Path::new("/usr/lib/sysimage/rpm")) {
                     return InstallKind::Rpm;
@@ -402,7 +422,7 @@ fn this_managed_by(_kind: &InstallKind) -> Option<String> {
 impl InstallKind {
     /// The package manager updates it: Download isn't the way (the window shows the command).
     pub fn system_managed(&self) -> bool {
-        matches!(self, InstallKind::Flatpak(_) | InstallKind::Snap { store: true })
+        matches!(self, InstallKind::Flatpak(_) | InstallKind::Snap { store: true } | InstallKind::Deb { repo: true })
     }
 
     /// A short name for Preferences and docs.
@@ -414,7 +434,7 @@ impl InstallKind {
             InstallKind::Flatpak(_) => "Flatpak",
             InstallKind::Snap { store: true } => "Snap",
             InstallKind::Snap { store: false } => "Snap (installed from a file)",
-            InstallKind::Deb => ".deb package",
+            InstallKind::Deb { .. } => ".deb package",
             InstallKind::Rpm => ".rpm package",
             InstallKind::LinuxTarball => ".tar.gz",
             InstallKind::WindowsMsi => "Windows installer (.msi)",
@@ -440,7 +460,8 @@ impl InstallKind {
             InstallKind::Snap { store: false } => {
                 Some(format!("sudo snap install --dangerous ./{}", asset.unwrap_or("solidcraft-linux-x86_64.snap")))
             }
-            InstallKind::Deb => Some(format!("sudo apt install ./{}", asset.unwrap_or("solidcraft-linux-x86_64.deb"))),
+            InstallKind::Deb { repo: true } => Some("sudo apt update && sudo apt upgrade".into()),
+            InstallKind::Deb { repo: false } => Some(format!("sudo apt install ./{}", asset.unwrap_or("solidcraft-linux-x86_64.deb"))),
             InstallKind::Rpm => Some(format!("sudo dnf install ./{}", asset.unwrap_or("solidcraft-linux-x86_64.rpm"))),
             _ => None,
         }
@@ -451,7 +472,7 @@ impl InstallKind {
 /// (docs/releasing.md: `solidcraft-windows-x64.msi`, `solidcraft-linux-x86_64.AppImage`, …), or
 /// the versioned name for the packages without one. `arch` is `std::env::consts::ARCH`.
 pub fn asset_name(kind: &InstallKind, arch: &str, version: &str) -> Option<String> {
-    let linux = match arch {
+    let unix = match arch {
         "x86_64" | "aarch64" => Some(arch),
         _ => None,
     };
@@ -463,19 +484,19 @@ pub fn asset_name(kind: &InstallKind, arch: &str, version: &str) -> Option<Strin
     };
     let version = version.trim_start_matches('v');
     Some(match kind {
-        InstallKind::AppImage(_) => format!("solidcraft-linux-{}.AppImage", linux?),
-        InstallKind::Flatpak(_) => format!("solidcraft-linux-{}.flatpak", linux?),
-        InstallKind::Snap { .. } => format!("solidcraft-linux-{}.snap", linux?),
-        InstallKind::Deb => format!("solidcraft-linux-{}.deb", linux?),
-        InstallKind::Rpm => format!("solidcraft-linux-{}.rpm", linux?),
-        InstallKind::LinuxTarball => format!("solidcraft-{version}-linux-{}.tar.gz", linux?),
+        InstallKind::AppImage(_) => format!("solidcraft-linux-{}.AppImage", unix?),
+        InstallKind::Flatpak(_) => format!("solidcraft-linux-{}.flatpak", unix?),
+        InstallKind::Snap { .. } => format!("solidcraft-linux-{}.snap", unix?),
+        InstallKind::Deb { .. } => format!("solidcraft-linux-{}.deb", unix?),
+        InstallKind::Rpm => format!("solidcraft-linux-{}.rpm", unix?),
+        InstallKind::LinuxTarball => format!("solidcraft-{version}-linux-{}.tar.gz", unix?),
         InstallKind::WindowsMsi | InstallKind::WindowsMsiPerUser => format!("solidcraft-windows-{}.msi", windows?),
         InstallKind::WindowsPortable => format!("solidcraft-windows-{}-portable.zip", windows?),
         // The lone .exe updates from the portable zip: the same solidcraft.exe, compressed (the
         // raw x64 .exe is 2-3 times the download). Releases without the zip fall back to the .exe
         // (`Release::asset_for`).
         InstallKind::WindowsExe => format!("solidcraft-windows-{}-portable.zip", windows?),
-        InstallKind::MacApp(_) => "solidcraft-macos-universal.dmg".into(),
+        InstallKind::MacApp(_) => format!("solidcraft-macos-{}.dmg", unix?),
         InstallKind::Dev | InstallKind::Web | InstallKind::Other => return None,
     })
 }
@@ -499,12 +520,31 @@ pub struct Release {
     /// The release's page.
     pub page: String,
     pub assets: Vec<Asset>,
+    /// Answered by the organization's update feed (policy `UpdateFeedUrl`), not by GitHub.
+    pub from_feed: bool,
 }
 
 impl Release {
     /// A `releases/latest` answer. Drafts and prereleases are refused (GitHub never returns them
     /// there, but the answer comes from the network).
     pub fn parse(json: &[u8]) -> Result<Release, FetchError> {
+        Self::parse_as(json, false)
+    }
+
+    /// The answer of an organization's own update feed (policy `UpdateFeedUrl`): the same shape,
+    /// but its pages and assets may live on any https server, and it must list `SHA256SUMS.txt`
+    /// (nothing is installed without it).
+    pub fn parse_feed(json: &[u8]) -> Result<Release, FetchError> {
+        let mut release = Self::parse_as(json, true)?;
+        if !release.assets.iter().any(|a| a.name == install::SUMS) {
+            return Err(FetchError::Failed(format!("the feed's release lists no {}", install::SUMS)));
+        }
+        release.from_feed = true;
+        Ok(release)
+    }
+
+    fn parse_as(json: &[u8], custom: bool) -> Result<Release, FetchError> {
+        let ours = |url: &str| if custom { url.get(..8).is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://")) } else { is_release_url(url) };
         if json.len() > MAX_RELEASE_BYTES {
             return Err(FetchError::Failed("release response is too large".into()));
         }
@@ -526,7 +566,7 @@ impl Release {
             notes.truncate(cut);
             notes.push_str("\n\n…");
         }
-        let page = Some(s("html_url")).filter(|u| is_release_url(u)).unwrap_or_else(|| RELEASES_PAGE.to_string());
+        let page = Some(s("html_url")).filter(|u| ours(u)).unwrap_or_else(|| RELEASES_PAGE.to_string());
         let assets = v
             .get("assets")
             .and_then(Value::as_array)
@@ -536,7 +576,7 @@ impl Release {
             .filter_map(|a| {
                 let name = a.get("name")?.as_str()?.to_string();
                 let url = a.get("browser_download_url")?.as_str()?.to_string();
-                is_release_url(&url).then(|| Asset { name, url, size: a.get("size").and_then(Value::as_u64).unwrap_or(0) })
+                ours(&url).then(|| Asset { name, url, size: a.get("size").and_then(Value::as_u64).unwrap_or(0) })
             })
             .collect();
         Ok(Release {
@@ -545,6 +585,7 @@ impl Release {
             notes,
             page,
             assets,
+            from_feed: false,
         })
     }
 
@@ -598,8 +639,13 @@ impl Memo {
     /// this morning hears about today's release at the next start). GitHub's rate limit always
     /// holds. A clock set back by more than a day counts as due.
     pub fn due(&self, now: f64, launch: bool) -> bool {
+        self.due_every(now, launch, CHECK_INTERVAL_S)
+    }
+
+    /// [`Memo::due`] with `interval_s` between checks (see [`check_interval_s`]).
+    pub fn due_every(&self, now: f64, launch: bool, interval_s: f64) -> bool {
         let limited = now < self.rate_limited_until && self.rate_limited_until - now <= CHECK_INTERVAL_S;
-        !limited && (launch || now >= self.next_check || self.next_check - now > CHECK_INTERVAL_S)
+        !limited && (launch || now >= self.next_check || self.next_check - now > interval_s)
     }
 
     /// The Update button shows for `release`.
@@ -618,10 +664,15 @@ impl Memo {
     /// A check finished: the next one is a day later after a success, an hour after a failure,
     /// and after a rate limit as long as GitHub said (at least a minute, at most a day).
     pub fn checked(&mut self, now: f64, result: &Result<Release, FetchError>) {
+        self.checked_every(now, result, CHECK_INTERVAL_S);
+    }
+
+    /// [`Memo::checked`] with `interval_s` after a success; a failure and a rate limit wait as before.
+    pub fn checked_every(&mut self, now: f64, result: &Result<Release, FetchError>, interval_s: f64) {
         self.last_check = now;
         self.next_check = now
             + match result {
-                Ok(_) => CHECK_INTERVAL_S,
+                Ok(_) => interval_s,
                 Err(FetchError::Failed(_)) => RETRY_AFTER_FAILURE_S,
                 Err(FetchError::RateLimited { retry_after_s }) => (*retry_after_s as f64).clamp(60.0, CHECK_INTERVAL_S),
             };
@@ -709,7 +760,8 @@ pub fn offered(app: &SolveApp) -> Option<&Release> {
 /// Checks may run here: a release build with the host's HTTP client, or a test feed, unless the
 /// organization's policy turned checks off.
 pub fn available(app: &mut SolveApp) -> bool {
-    !app.updater.off
+    !STORE_BUILD
+        && !app.updater.off
         && app.policy.mandatory.check_for_updates() != Some(false)
         && (app.updater.feed.is_some() || (app.services.http_get.is_some() && app.updater.kind().checks()))
 }
@@ -717,6 +769,9 @@ pub fn available(app: &mut SolveApp) -> bool {
 /// Per frame: the first frame of each launch starts an automatic check, the open app checks
 /// again once a day (an hour after a failure), and a finished check is collected.
 pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
+    if STORE_BUILD {
+        return;
+    }
     poll_install(app);
     // Quitting to restart or install was cancelled (a "save changes?" answered Cancel).
     if app.updater.launch.is_some() && app.docs.quitting.is_none() && !app.quit_requested {
@@ -741,7 +796,7 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     if app.updater.job.is_none()
         && app.updater.rx.is_none()
         && crate::policy::check_updates(app)
-        && app.preferences.update.due(now, launch)
+        && app.preferences.update.due_every(now, launch, check_interval_s(app.policy.mandatory.update_check_hours()))
         && available(app)
     {
         app.updater.launch_checked = true;
@@ -752,6 +807,9 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
 /// Check now (Help or Preferences): show progress and the result, ignoring the daily interval,
 /// but not GitHub's rate limit. A check already in flight serves the manual request too.
 pub fn check_now(app: &mut SolveApp, ctx: &egui::Context) {
+    if STORE_BUILD {
+        return;
+    }
     app.updater.open = true;
     // Keep a download or a completed installation on screen without starting another check.
     if app.updater.job.is_some() || app.updater.installed.as_ref().is_some_and(Result::is_ok) || !available(app) {
@@ -775,8 +833,16 @@ pub fn check_now(app: &mut SolveApp, ctx: &egui::Context) {
     start(app, ctx, true);
 }
 
-/// Fetch the same bounded feed for automatic checks and an explicit installation.
-fn fetch_latest(feed: Option<&Path>, http: Option<&HttpGet>) -> Result<Release, FetchError> {
+/// Fetch the same bounded feed for automatic checks and an explicit installation. With the
+/// organization's `feed_url` (policy `UpdateFeedUrl`) only that feed is asked; when it fails for
+/// any reason (down, unusable answer, no `SHA256SUMS.txt`) the check fails with one log line and
+/// GitHub is never asked. The next check tries the feed again.
+fn fetch_latest(feed: Option<&Path>, http: Option<&HttpGet>, feed_url: Option<&str>) -> Result<Release, FetchError> {
+    if let (None, Some(url), Some(get)) = (feed, feed_url, http) {
+        return get(url)
+            .and_then(|body| Release::parse_feed(&body))
+            .inspect_err(|e| log::warn!("update feed {url} failed ({e}); this check fails and is retried at the next check"));
+    }
     use std::io::Read;
     let body = match (feed, http) {
         (Some(path), _) => {
@@ -797,7 +863,8 @@ fn start(app: &mut SolveApp, ctx: &egui::Context, manual: bool) {
     app.updater.rx = Some((rx, manual));
     let feed = app.updater.feed.clone();
     let http = app.services.http_get.clone();
-    let fetch = move || fetch_latest(feed.as_deref(), http.as_ref());
+    let feed_url = app.policy.update_feed_url().map(str::to_string);
+    let fetch = move || fetch_latest(feed.as_deref(), http.as_ref(), feed_url.as_deref());
     #[cfg(not(target_arch = "wasm32"))]
     {
         let ctx = ctx.clone();
@@ -827,7 +894,8 @@ fn poll(app: &mut SolveApp) {
         Err(TryRecvError::Disconnected) => Err(FetchError::Failed("the check stopped".into())),
     };
     app.updater.rx = None;
-    app.preferences.update.checked(unix_now(), &result);
+    let interval = check_interval_s(app.policy.mandatory.update_check_hours());
+    app.preferences.update.checked_every(unix_now(), &result, interval);
     match result {
         Ok(release) => {
             let newer = is_newer(&release.tag, current_version());
@@ -838,7 +906,13 @@ fn poll(app: &mut SolveApp) {
                 app.preferences.update.skipped.clear();
                 app.preferences.update.remind_after = 0.0;
             }
-            if app.updater.job.is_none() && app.updater.release.as_ref().is_none_or(|known| !is_newer(&known.tag, &release.tag)) {
+            // The verified DMG belongs to the release selected when it was downloaded.
+            // A later automatic check must not replace its version or notes while the
+            // Quit and update action still opens that older prepared image (#18844).
+            if app.updater.job.is_none()
+                && !matches!(&app.updater.installed, Some(Ok(install::Outcome::DmgReady(_))))
+                && app.updater.release.as_ref().is_none_or(|known| !is_newer(&known.tag, &release.tag))
+            {
                 app.updater.release = Some(release);
             }
         }
@@ -853,6 +927,9 @@ fn poll(app: &mut SolveApp) {
 
 /// How this installation updates in place, when the host can download (None: Download only).
 pub fn install_method(app: &mut SolveApp) -> Option<install::Method> {
+    if STORE_BUILD {
+        return None;
+    }
     // A launcher updates its copies itself: no Update now, no replacing the AppImage under it.
     if app.updater.managed_by().is_some() {
         return None;
@@ -883,6 +960,7 @@ pub fn start_install(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let kind = app.updater.kind().clone();
     let feed = app.updater.feed.clone();
+    let feed_url = app.policy.update_feed_url().map(str::to_string);
     let progress = Arc::new(install::Progress::default());
     let (tx, rx) = std::sync::mpsc::channel();
     app.updater.installed = None;
@@ -891,7 +969,7 @@ pub fn start_install(app: &mut SolveApp, ctx: &egui::Context) {
     {
         let ctx = ctx.clone();
         let staging = std::env::temp_dir().join("solidcraft-update");
-        let net = install::Net { get, download, feed };
+        let net = install::Net { get, download, feed, feed_url };
         let spawned = std::thread::Builder::new().name("update-install".into()).spawn(move || {
             let result = install::run(&release, &kind, &method, std::env::consts::ARCH, &net, &staging, &progress);
             let _ = tx.send(result);
@@ -904,7 +982,7 @@ pub fn start_install(app: &mut SolveApp, ctx: &egui::Context) {
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = (ctx, tx, release, method, get, download, kind, feed);
+        let _ = (ctx, tx, release, method, get, download, kind, feed, feed_url);
         app.updater.job = None;
     }
 }
@@ -939,17 +1017,30 @@ fn poll_install(app: &mut SolveApp) {
             app.updater.graphics_restart = false;
             crate::documents::request_quit(app);
         }
-        Ok(install::Outcome::Opened(dmg)) => {
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                let _ = std::process::Command::new("open").arg(dmg).spawn();
-            }
-            let _ = dmg;
-        }
+        // A verified macOS disk image waits for an explicit Quit and update action.
+        // Starting Finder while the old app is running makes dragging the new bundle fail.
+        Ok(install::Outcome::DmgReady(_)) => {}
         Ok(install::Outcome::Restart(_)) => {}
         Err(e) => log::warn!("update: {e}"),
     }
     app.updater.installed = Some(result);
+}
+
+/// Quit using the normal save/Discard/Cancel prompts and open the verified macOS disk
+/// image only after the old executable has fully exited (#18844). Cancellation clears the
+/// pending launch, while the verified DMG remains available for a later attempt.
+pub fn quit_and_open_dmg(app: &mut SolveApp) {
+    if let Some(Ok(install::Outcome::DmgReady(dmg))) = &app.updater.installed {
+        if !dmg.is_file() {
+            // The staged image can disappear while the Update window is open.
+            // Never quit the app for an installer that is no longer available.
+            app.updater.installed = None;
+            return;
+        }
+        app.updater.launch = Some(install::open_dmg_after_exit(dmg, std::process::id()));
+        app.updater.graphics_restart = false;
+        crate::documents::request_quit(app);
+    }
 }
 
 /// Restart now: close (asking about unsaved designs), then start the new version.
@@ -998,10 +1089,20 @@ pub fn button(app: &mut SolveApp, ui: &mut egui::Ui, span: egui::Rect, labeled: 
     Some(rect)
 }
 
+/// How often the Update card shows how far the download is. Each time draws the whole window: on
+/// the software renderer ten times a second took every core for as long as it lasted (#30323).
+const PROGRESS_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// The Update card.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     if !app.updater.open {
         return;
+    }
+    // Two app instances may share a staging directory. A different instance's
+    // cleanup can remove our verified DMG; offer a fresh download instead of
+    // promising a Quit and update action that cannot open anything (#18844).
+    if matches!(&app.updater.installed, Some(Ok(install::Outcome::DmgReady(path))) if !path.is_file()) {
+        app.updater.installed = None;
     }
     if app.updater.job.is_none()
         && !app.updater.installed.as_ref().is_some_and(Result::is_ok)
@@ -1021,12 +1122,13 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let state = match &app.updater.installed {
         _ if downloading => State::Downloading,
         Some(Ok(install::Outcome::Restart(_))) => State::Restart,
-        Some(Ok(install::Outcome::Installer(..) | install::Outcome::Opened(_))) => State::Started,
+        Some(Ok(install::Outcome::Installer(..))) => State::Started,
+        Some(Ok(install::Outcome::DmgReady(_))) => State::ReadyDmg,
         _ => State::Offer,
     };
     let primary = match (&install, one_click) {
         (Some(install::Method::Msi { .. }), true) => tr!("update.install_msi"),
-        (Some(install::Method::Dmg), true) => tr!("update.download_open"),
+        (Some(install::Method::Dmg), true) => tr!("update.prepare_dmg"),
         (Some(_), true) => tr!("update.update_now"),
         _ if kind.system_managed() => tr!("update.release_page"),
         _ => tr!("update.download"),
@@ -1035,6 +1137,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let (ok, cancel, apply) = match state {
         State::Downloading => ("", tr!("ui.cancel"), None),
         State::Restart => (tr!("update.restart"), tr!("update.restart_later"), None),
+        State::ReadyDmg => (tr!("update.quit_and_update"), tr!("ui.close"), None),
         State::Started => ("", tr!("ui.close"), None),
         // Managed: nothing here installs or downloads; the launcher does.
         State::Offer if managed.is_some() => ("", tr!("update.later"), Some(tr!("update.skip"))),
@@ -1061,7 +1164,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 ui_kit::text(ui, &tr!("update.managed", manager = manager), ui_kit::Text::Report("managed", false));
             } else if let Some(cmd) = kind.update_command(asset.as_deref()) {
                 let how = match kind {
-                    InstallKind::Deb | InstallKind::Rpm | InstallKind::Snap { store: false } => "update.package_hint",
+                    InstallKind::Deb { repo: false } | InstallKind::Rpm | InstallKind::Snap { store: false } => "update.package_hint",
                     _ => "update.system_hint",
                 };
                 ui_kit::text(ui, &solidcraft_ui_text::format(how, &[("kind", kind.label())]), ui_kit::Text::Report("how", false));
@@ -1081,7 +1184,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     let mb = |b: u64| format!("{:.1}", b as f64 / 1_048_576.0);
                     ui_kit::text(ui, &tr!("update.downloading", done = &mb(done), total = &mb(total)), ui_kit::Text::Report("downloading", false));
                     ui_kit::progress(ui, "download", done as f32 / total as f32);
-                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                    ui.ctx().request_repaint_after(PROGRESS_EVERY);
                 }
                 (State::Restart, ..) => {
                     ui_kit::text(ui, &tr!("update.installed", version = release.version()), ui_kit::Text::Report("installed", false));
@@ -1089,8 +1192,17 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 (_, Some(Ok(install::Outcome::Installer(..))), _) => {
                     ui_kit::text(ui, tr!("update.installer_started"), ui_kit::Text::Report("installer", false));
                 }
-                (_, Some(Ok(install::Outcome::Opened(_))), _) => {
-                    ui_kit::text(ui, tr!("update.dmg_opened"), ui_kit::Text::Report("dmg", false));
+                (State::ReadyDmg, Some(Ok(install::Outcome::DmgReady(_))), _) => {
+                    // The disk image stays closed until the app has quit. Show the actual
+                    // order of operations, with the first step as the primary button.
+                    ui_kit::text(ui, tr!("update.dmg_ready"), ui_kit::Text::Report("dmg_ready", false));
+                    for (text, name) in [
+                        (tr!("update.dmg_step_quit"), "dmg_step_quit"),
+                        (tr!("update.dmg_step_copy"), "dmg_step_copy"),
+                        (tr!("update.dmg_step_reopen"), "dmg_step_reopen"),
+                    ] {
+                        ui_kit::text(ui, text, ui_kit::Text::Note(name));
+                    }
                 }
                 (_, Some(Err(e)), _) => {
                     ui_kit::text(ui, &tr!("update.install_failed", error = e), ui_kit::Text::Report("failed", true));
@@ -1112,7 +1224,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         (State::Offer, ui_kit::Action::Cancel) => Some("later"),
         (State::Offer, _) if also_download => Some("download"),
         (State::Restart, ui_kit::Action::Ok) => Some("restart"),
-        (State::Restart | State::Started, ui_kit::Action::Cancel) => Some("close"),
+        (State::ReadyDmg, ui_kit::Action::Ok) => Some("quit_dmg"),
+        (State::Restart | State::ReadyDmg | State::Started, ui_kit::Action::Cancel) => Some("close"),
         (State::Downloading, ui_kit::Action::Cancel) => Some("cancel_download"),
         _ => None,
     };
@@ -1133,6 +1246,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         }
         Some("install") => start_install(app, ctx),
         Some("restart") => restart(app),
+        Some("quit_dmg") => quit_and_open_dmg(app),
         Some("close") => app.updater.open = false,
         Some("cancel_download") => {
             // Drop the job from the UI at once so Cancel leaves "Downloading" immediately; the
@@ -1184,8 +1298,10 @@ enum State {
     Downloading,
     /// The update is installed and waits for a restart.
     Restart,
-    /// An installer or disk image was started; nothing is left to do here.
+    /// An installer is waiting for SolidCraft to close.
     Started,
+    /// A verified macOS disk image waits for Quit and update before Finder opens.
+    ReadyDmg,
 }
 
 /// Preferences ▸ General: the automatic check and Check now.
@@ -1306,7 +1422,8 @@ pub enum Block {
 
 /// The Markdown GitHub release notes use, enough to read them: headings, paragraphs (soft line
 /// breaks joined), `-`/`*` lists, `|` tables, `**strong**`, `` `code` ``, `[links](…)` and bare
-/// pull-request URLs (shown as `#123`, linking to them). Anything else shows as written.
+/// pull-request URLs (shown as `#123`, linking to them). Disclosure tags are displayed as
+/// an expanded section, with the summary as a heading. Other HTML shows as written.
 pub fn parse_markdown(src: &str) -> Vec<Block> {
     let mut blocks = Vec::new();
     let mut para = String::new();
@@ -1323,8 +1440,11 @@ pub fn parse_markdown(src: &str) -> Vec<Block> {
     for line in src.lines() {
         let trimmed = line.trim_start();
         let indent = line.len() - trimmed.len();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || matches!(trimmed.trim_end(), "<details>" | "</details>") {
             flush(&mut blocks, &mut para, &mut item);
+        } else if let Some(s) = trimmed.trim_end().strip_prefix("<summary>").and_then(|s| s.strip_suffix("</summary>")) {
+            flush(&mut blocks, &mut para, &mut item);
+            blocks.push(Block::Heading(inline(s.trim())));
         } else if let Some(row) = trimmed.strip_prefix('|') {
             flush(&mut blocks, &mut para, &mut item);
             let row = row.trim_end().strip_suffix('|').unwrap_or(row);
@@ -1555,5 +1675,11 @@ pub mod install;
 
 #[cfg(test)]
 mod install_tests;
+// The updater's behaviour, in a build that has it: the store build (`mas`) leaves it out.
+// (Two attributes: clippy counts a module as tests only under a plain `cfg(test)`.)
 #[cfg(test)]
+#[cfg(not(feature = "mas"))]
 mod tests;
+// What the store build leaves out, and that every other build keeps it.
+#[cfg(test)]
+mod store_tests;

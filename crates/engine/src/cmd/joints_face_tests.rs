@@ -1,10 +1,11 @@
 //! Joint origins found by their face's name: a part jointed to a hole stays on it, on the same
 //! side and turned the same way, as the design's parameters change.
 
-use serde_json::{Value, json};
-use solidcore_record::Vec3;
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_doc::joints::{Snap, XRef};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::Vec3;
 
 use super::tests::{occ, place, run};
 use crate::Session;
@@ -1622,6 +1623,79 @@ fn center_rule_centers_a_round_part_by_its_axis() {
     assert!(near(place(&s, "Pin", Vec3::new(100.0, 10.0, 5.0)), Vec3::new(20.0, 10.0, 5.0)));
 }
 
+/// Between two faces on a plain cylinder's two ends puts the origin on its axis, halfway along,
+/// wherever on the ends the picks land; a slot's walls keep the picks' midpoint (#29653).
+#[test]
+fn between_faces_on_a_cylinders_ends_sits_on_its_axis() {
+    let mut s = slot();
+    run(&mut s, "component.create", json!({"name": "Pin"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 20, "base": [100, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let frame = |s: &Session, p: Value| {
+        let origin = s.joint_origin_for_alignment(&p).expect("origin");
+        (origin.snap.clone(), s.doc.origin_world(&s.model.state(), &origin).expect("frame"))
+    };
+    let at = |s: &Session, p: Value| {
+        let (snap, m) = frame(s, p);
+        (snap, Vec3::new(m[3][0], m[3][1], m[3][2]), m[2][2].abs())
+    };
+    let (snap, origin, z) = at(&s, json!({"occurrence": "Pin:1", "faces": [[103, 1, 0], [98, -4, 20]]}));
+    assert!(matches!(snap, Snap::BetweenFaces { snap: Some(_), .. }), "{snap:?}");
+    assert!(near(origin, Vec3::new(100.0, 0.0, 10.0)), "{origin:?}");
+    assert!((z - 1.0).abs() < 1e-9, "z along the axis: {z}");
+    // The other pick order gives the very same frame, turn about the axis included.
+    let (_, forward) = frame(&s, json!({"occurrence": "Pin:1", "faces": [[103, 1, 0], [98, -4, 20]]}));
+    let (_, reversed) = frame(&s, json!({"occurrence": "Pin:1", "faces": [[98, -4, 20], [103, 1, 0]]}));
+    for (f, r) in forward.iter().flatten().zip(reversed.iter().flatten()) {
+        assert!((f - r).abs() < 1e-9, "{forward:?} != {reversed:?}");
+    }
+    let (snap, origin, _) = at(&s, json!({"occurrence": "Slot:1", "faces": [[10, 4, 2], [30, 8, 6]]}));
+    assert!(matches!(snap, Snap::BetweenFaces { snap: None, .. }), "{snap:?}");
+    assert!(near(origin, Vec3::new(20.0, 6.0, 4.0)), "{origin:?}");
+}
+
+/// Between two faces on the two flat ends of an extruded profile that is not round puts the
+/// origin at their centre, halfway along, wherever on the ends the picks land (#32214); a plate's
+/// two faces around a hole keep the picks' midpoint.
+#[test]
+fn between_faces_on_a_prisms_ends_sits_at_their_centre() {
+    let mut s = slot();
+    run(&mut s, "component.create", json!({"name": "Bar"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+    // A D: three lines and a half circle, 40 long and 20 wide with the round end at x = 240.
+    run(&mut s, "sketch.line", json!({"points": [[240, 20], [200, 20], [200, 0], [240, 0]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [240, 10], "start": [240, 0], "end": [240, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Profile", "distance": 10}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let frame = |s: &Session, p: Value| {
+        let origin = s.joint_origin_for_alignment(&p).expect("origin");
+        (origin.snap.clone(), s.doc.origin_world(&s.model.state(), &origin).expect("frame"))
+    };
+    // The centre a face-centre pick on the D's end gives, halfway up the extrusion.
+    let (_, centre) = frame(&s, json!({"occurrence": "Bar:1", "face": [205, 3, 0]}));
+    let centre = Vec3::new(centre[3][0], centre[3][1], 5.0);
+    assert!(centre.x > 221.0 && near(Vec3::new(0.0, centre.y, 0.0), Vec3::new(0.0, 10.0, 0.0)), "{centre:?}");
+    let picks = [json!([205, 3, 0]), json!([245, 15, 10])];
+    let (snap, forward) = frame(&s, json!({"occurrence": "Bar:1", "faces": [picks[0], picks[1]]}));
+    assert!(matches!(snap, Snap::BetweenFaces { snap: Some(_), .. }), "{snap:?}");
+    let origin = Vec3::new(forward[3][0], forward[3][1], forward[3][2]);
+    assert!(near(origin, centre), "{origin:?}, the ends' centre {centre:?}");
+    assert!((forward[2][2].abs() - 1.0).abs() < 1e-9, "z along the extrusion: {forward:?}");
+    let (_, reversed) = frame(&s, json!({"occurrence": "Bar:1", "faces": [picks[1], picks[0]]}));
+    for (f, r) in forward.iter().flatten().zip(reversed.iter().flatten()) {
+        assert!((f - r).abs() < 1e-9, "{forward:?} != {reversed:?}");
+    }
+
+    run(&mut s, "component.create", json!({"name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 4, "corner": [300, 0, 0]}));
+    run(&mut s, "solid.hole", json!({"position": [310, 10, 4], "direction": [0, 0, -1], "diameter": 4, "depth": 4}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let (snap, m) = frame(&s, json!({"occurrence": "Plate:1", "faces": [[312, 12, 0], [316, 12, 4]]}));
+    assert!(matches!(snap, Snap::BetweenFaces { snap: None, .. }), "{snap:?}");
+    assert!(near(Vec3::new(m[3][0], m[3][1], m[3][2]), Vec3::new(314.0, 12.0, 2.0)), "{m:?}");
+}
+
 /// What the rule does not take is refused, with the design left as it was.
 #[test]
 fn center_rule_refuses_what_it_does_not_take() {
@@ -1844,4 +1918,43 @@ fn midplane_origin_with_snap_refuses_invalid_inputs_and_reports_missing_face() {
     let errs = solved["errors"].as_array().unwrap();
     assert_eq!(errs.len(), 1, "{solved}");
     assert!(errs[0]["why"].as_str().unwrap().contains("no longer exists"), "{solved}");
+}
+
+/// A `circle` picked on a hole's rim or wall with a `z` is the centre of that end of the hole,
+/// kept by the wall's name so it follows the hole, as it is without `z`: `z` only says which way
+/// the frame points. It was kept as a point at the pick, on the rim, with no warning.
+#[test]
+fn a_circle_picked_on_the_rim_with_z_is_the_holes_centre_and_follows_it() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "HX", "expression": "30 mm"}));
+    run(&mut s, "component.create", json!({"name": "Plate", "grounded": true}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0]}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 10, "height": 100, "base": ["HX", 20, -50], "operation": "cut"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Pin"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 10, "height": 20, "base": [100, 20, 0], "operation": "new"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let (plate, pin) = (occ(&s, "Plate"), occ(&s, "Pin"));
+    // The top rim, the wall nearer the top, and the top centre (as the joint dialog sends it).
+    for (name, pick) in [("Rim", [35, 20, 10]), ("Wall", [30, 25, 6]), ("Centre", [30, 20, 10])] {
+        run(&mut s, "joint.origin", json!({"occurrence": plate, "circle": pick, "z": [0, 0, 1], "name": name}));
+    }
+    // joint.edit reads a side the same way.
+    let pin_end = json!({"occurrence": pin, "circle": [100, 20, 0], "z": [0, 0, -1]});
+    let r = run(&mut s, "joint.create", json!({"type": "rigid", "name": "Seat", "a": {"occurrence": plate, "face": [5, 5, 10]}, "b": pin_end}));
+    assert_eq!(r["errors"], json!([]), "{r}");
+    let r = run(&mut s, "joint.edit", json!({"joint": "Seat", "a": {"occurrence": plate, "circle": [35, 20, 10], "z": [0, 0, 1]}}));
+    assert_eq!(r["errors"], json!([]), "{r}");
+    for hx in [30.0, 22.0] {
+        run(&mut s, "parameters.change", json!({"name": "HX", "expression": format!("{hx} mm")}));
+        let named = |n: &'static str| s.doc.assembly.origins.iter().find(|o| o.name == n).map(|o| (n, o.origin.clone()));
+        let seat = s.doc.assembly.joints.iter().find(|j| j.name == "Seat").map(|j| ("Seat", j.a.clone()));
+        for (name, o) in [named("Rim"), named("Wall"), named("Centre"), seat].into_iter().flatten() {
+            assert!(matches!(o.snap, Snap::CircleCenter { face: Some(_), .. }), "HX {hx}, {name}: kept by the hole's wall: {:?}", o.snap);
+            let m = solidcraft_doc::joints::resolve_origin(&s.doc, &s.model.state(), &o).unwrap();
+            let (at, z) = (solidcraft_doc::apply_point(&m, Vec3::ZERO), solidcraft_doc::apply_vector(&m, Vec3::Z));
+            assert!(near(at, Vec3::new(hx, 20.0, 10.0)) && near(z, Vec3::Z), "HX {hx}, {name}: {at:?} {z:?}");
+        }
+        assert!(near(place(&s, "Pin", Vec3::new(100.0, 20.0, 0.0)), Vec3::new(hx, 20.0, 10.0)), "HX {hx}: the pin sits on the hole");
+    }
 }
