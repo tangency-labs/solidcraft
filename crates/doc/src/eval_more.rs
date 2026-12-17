@@ -1415,13 +1415,38 @@ fn surface_sheet_at(
         .or_else(|| st.surface_sheets.iter().position(|s| within(s) && !matches!(s.free_edge_at(p), Ok(None))))
 }
 
+/// The sheet made from surfaces an edge flange `f` takes its first edge, at `pick`, on: the one
+/// [`surface_sheet_at`] finds, else the one [`cut_edge_sheet_at`] finds.
+fn flange_sheet_at(doc: &Document, st: &ModelState, body: &Option<crate::BodyName>, f: &Feature, pick: Option<Vec3>) -> Option<usize> {
+    surface_sheet_at(doc, st, body, f.edge_names.first().map(String::as_str), pick, f.component)
+        .or_else(|| cut_edge_sheet_at(doc, st, body, pick, f.component))
+}
+
+/// The sheet made from surfaces an edge flange takes the edge at `pick` on where no free edge of
+/// any sheet's outlines lies there (see [`surface_sheet_at`]): the one with an edge there that a
+/// cut across a joint left inside a panel, which the flange makes one of the panel's outline
+/// first (see [`crate::SurfaceSheet::take_cuts_into_panel_at`], #25042). Owned by `owner` as
+/// `surface_sheet_at` reads it.
+fn cut_edge_sheet_at(doc: &Document, st: &ModelState, body: &Option<crate::BodyName>, pick: Option<Vec3>, owner: u64) -> Option<usize> {
+    if body.is_some() {
+        return None;
+    }
+    let p = pick?;
+    let at = |s: &crate::SurfaceSheet| s.clone().take_cuts_into_panel_at(p).is_ok_and(|i| i.is_some());
+    st.surface_sheets
+        .iter()
+        .position(|s| sheet_in_exact_component(doc, st, s, owner) && at(s))
+        .or_else(|| st.surface_sheets.iter().position(|s| sheet_within_component(doc, st, s, owner) && at(s)))
+}
+
 /// The sheet made from surfaces an edge flange on `edges` works on: the one [`surface_sheet_at`]
-/// finds at its first pick; else, where no body is named and the first edge is split into
-/// segments, the one with a curved edge at that pick, so that the split is refused for what it
-/// is (a curved edge is no free edge, by which `surface_sheet_at` finds a sheet).
+/// finds at its first pick, or [`cut_edge_sheet_at`]; else, where no body is named and the first
+/// edge is split into segments, the one with a curved edge at that pick, so that the split is
+/// refused for what it is (a curved edge is no free edge, by which `surface_sheet_at` finds a
+/// sheet).
 fn surface_flange_sheet(doc: &Document, st: &ModelState, body: &Option<crate::BodyName>, f: &Feature, edges: &[crate::FlangeEdge]) -> Option<usize> {
     let first = edges.first();
-    surface_sheet_at(doc, st, body, f.edge_names.first().map(String::as_str), first.map(|e| e.point.0), f.component).or_else(|| {
+    flange_sheet_at(doc, st, body, f, first.map(|e| e.point.0)).or_else(|| {
         let p = first.filter(|e| body.is_none() && !e.segments.is_empty())?.point.0;
         st.surface_sheets
             .iter()
@@ -1741,7 +1766,8 @@ impl Document {
     /// `component`. `None` where the build finds no sheet either (it says why).
     pub fn flange_sheet_rule(&self, st: &ModelState, body: Option<&str>, edges: &[crate::FlangeEdge], component: u64) -> Option<String> {
         let body = body.map(|b| crate::BodyName(b.to_owned()));
-        let at = surface_sheet_at(self, st, &body, None, edges.first().map(|e| e.point.0), component)?;
+        let pick = edges.first().map(|e| e.point.0);
+        let at = surface_sheet_at(self, st, &body, None, pick, component).or_else(|| cut_edge_sheet_at(self, st, &body, pick, component))?;
         st.surface_sheets.get(at).map(|sheet| sheet.rule.clone())
     }
 
@@ -2082,7 +2108,7 @@ pub(super) fn sheet_eval(
             // The sheet with a free edge at the first pick; else, for an edge split into
             // segments, the one with a curved edge there, where the split is refused for what it
             // is (see `surface_flange_sheet`).
-            let at_free = surface_sheet_at(doc, st, body, f.edge_names.first().map(String::as_str), edges.first().map(|e| e.point.0), f.component);
+            let at_free = flange_sheet_at(doc, st, body, f, edges.first().map(|e| e.point.0));
             let i = at_free.or_else(|| surface_flange_sheet(doc, st, body, f, edges)).ok_or_else(|| DocError::Invalid("sheet".into()))?;
             let (h, a) = (val(vals, height, Kind::Length)?, val(vals, angle, Kind::Angle)?);
             let sk = st.surface_sheets.get(i).ok_or_else(|| DocError::Invalid("sheet".into()))?;
@@ -2130,8 +2156,13 @@ pub(super) fn sheet_eval(
                 };
                 runs_of.push(segment_runs(k, e, vals, (height, angle, *flip), &least)?);
             }
-            // Every edge is found on the sheet as it was before any of them.
+            // Every edge is found on the sheet as it was before any of them. An edge that a cut
+            // across a joint left inside a panel is first made one of the panel's outline (#25042).
             let mut sk = sk.clone();
+            let mut took = Vec::new();
+            for e in edges {
+                took.extend(sk.take_cuts_into_panel_at(e.point.0)?);
+            }
             let before = sk.clone();
             let mut picks = Vec::with_capacity(edges.len());
             for (k, (e, runs)) in edges.iter().zip(runs_of).enumerate() {
@@ -2313,6 +2344,8 @@ pub(super) fn sheet_eval(
             }
             let made: Vec<usize> = made.into_iter().flatten().collect();
             sk.clear_of_neighbours(&made)?;
+            // The cuts those edges were left by don't take the flanges on them.
+            sk.give_back_cuts(&before, &took)?;
             tag_panels(&mut sk, Some(&before), n0, f.id, PanelsBy::Bends(&[], offset.abs()));
             // The profile's holes are its panel's: their walls are named after the profile's
             // curves, as a cut's are (see `SurfaceSheet::name_hole`), under the flange and the key
