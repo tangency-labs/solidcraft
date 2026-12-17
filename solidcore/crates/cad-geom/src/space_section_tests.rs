@@ -7,7 +7,7 @@ use cad_values::{Plane, Seg2, Vec2, Vec3};
 
 use crate::bezier::{HPoint, SpaceBezier};
 use crate::path::{PathSpan, rotate_about};
-use crate::profile::Seg2Geom as _;
+use crate::profile::Seg2Geom;
 use crate::sketch::plane_normal;
 use crate::space_section::{
     FrameRefusal, frame_section, frame_spans, one_curve_runs, section_frame, span_beziers,
@@ -362,7 +362,7 @@ fn a_sections_frame_is_square_to_the_area_its_curves_enclose() {
         "{:?}",
         f.frame
     );
-    let enclosed: f64 = f.segs.iter().map(|s| s.area_term()).sum();
+    let enclosed: f64 = f.segs.iter().map(Seg2Geom::area_term).sum();
     assert!((enclosed - 45.0).abs() < 1e-9, "{enclosed}");
 
     let s = std::f64::consts::FRAC_1_SQRT_2;
@@ -587,7 +587,7 @@ fn parts_of_one_circle_or_line_are_that_curve() {
         line([2.0, 1.0, 1.0], [6.0, 3.0, 3.0]),
     ]);
     assert!(
-        matches!(lines[..], [PathSpan::Line { a, b }] if a.len() == 0.0 && b.dist(Vec3::new(6.0, 3.0, 3.0)) < 1e-12),
+        matches!(lines[..], [PathSpan::Line { a, b }] if a.len() < 1e-12 && b.dist(Vec3::new(6.0, 3.0, 3.0)) < 1e-12),
         "{lines:?}"
     );
     assert_eq!(
@@ -666,7 +666,7 @@ fn a_sections_area_does_not_hang_on_its_spans_weights() {
     assert!(plane_normal(&frame).dist(Vec3::new(0.0, 0.0, 1.0)) < 1e-12);
 }
 
-/// Nor on how far a conic's middle weight is from one (CodeRabbit on #33009): two rational
+/// Nor on how far a conic's middle weight is from one (from the review of #33009): two rational
 /// quadratics (0,0) (5,5) (10,0) and back by (5,−5), each with weights 1, 1e20, 1, are their
 /// control polygons to rounding, so the loop encloses 50 and has its frame (Gauss–Legendre
 /// measured about 6e-16). With middle weights 1e-20 each arc is its chord: no area, no frame.
@@ -740,7 +740,7 @@ fn xy() -> Plane {
 
 /// A cubic closed at a corner, (0,0) (3,4) (−3,4) (0,0) in the frame, run backwards is its part
 /// backwards: at its seam its two ends leave different ways, so each end of the part is compared
-/// with the side of the seam it leaves or reaches (CodeRabbit on #33026). Run forwards it is
+/// with the side of the seam it leaves or reaches (from the review of #33026). Run forwards it is
 /// itself.
 #[test]
 fn a_cubic_closed_at_a_corner_runs_the_way_its_part_does() {
@@ -768,7 +768,7 @@ fn a_cubic_closed_at_a_corner_runs_the_way_its_part_does() {
     }
 }
 
-/// A whole turn that sets off inside a span comes round to it again (CodeRabbit on #33026): the
+/// A whole turn that sets off inside a span comes round to it again (from the review of #33026): the
 /// circle of radius 5 as two half circles, from the top of the first round to the top again, is
 /// the first's tail, the whole second, and the first's head; the other way round, the same
 /// three backwards.
@@ -819,7 +819,7 @@ fn a_whole_turn_from_inside_a_span_comes_round_to_it_again() {
 }
 
 /// A conic's part is in standard form, its parameter not a linear one of the conic's, so a point
-/// found on an eighth of it is placed back on the conic through that form (CodeRabbit on
+/// found on an eighth of it is placed back on the conic through that form (from the review of
 /// #33026). The conic (0,0,0) (10,0,4) (−1,0,8), weights 1, 2, 1, projects onto the frame's x
 /// axis out to x ≈ 6.5 and back: x = 1 at t ≈ 0.027 going out and t ≈ 0.947 coming back. The
 /// piece from x = 1 to x = −1 is the coming back one, from z ≈ 7.2534 to the end.
@@ -851,7 +851,7 @@ fn a_part_on_a_conics_returning_branch_is_found() {
 }
 
 /// An arc may turn either way: −2π about z is 2π about −z, as Bézier spans too, and frames as a
-/// section; a quarter turn back ends a quarter turn back (CodeRabbit on #33026).
+/// section; a quarter turn back ends a quarter turn back (from the review of #33026).
 #[test]
 fn an_arc_turning_back_is_the_arc_about_its_axis_turned_over() {
     let a = Vec3::new(5.0, 0.0, 0.0);

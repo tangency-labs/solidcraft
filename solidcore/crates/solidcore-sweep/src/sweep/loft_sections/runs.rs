@@ -55,7 +55,7 @@
 //! Deviations: none. Sizes are bounded by [`MAX_DEGREE`] and [`MAX_SPANS`].
 
 use crate::error::{Result, SolidError};
-use crate::math::{det, Vec3};
+use crate::math::{Vec3, det};
 use crate::nurbs::crv_basic::Curve as NCurve;
 use crate::nurbs::math::{CPoint, NOW};
 
@@ -510,11 +510,7 @@ fn speed(s: &[H], t: f64) -> f64 {
         (point(m) - point(a)) * (a[3] / m[3] * p / t)
     };
     let v = d.length();
-    if v.is_finite() {
-        v
-    } else {
-        0.0
-    }
+    if v.is_finite() { v } else { 0.0 }
 }
 
 /// A Bézier span split at `t` by de Casteljau's construction on its homogeneous points.
@@ -705,7 +701,7 @@ pub fn joined_any_degree(pieces: &[Vec<[f64; 4]>]) -> Result<WeightedCurve> {
             d.filter(|d| (1..=MAX_DEGREE).contains(d)).map(|d| m.max(d))
         })
         .ok_or_else(bad)?;
-    let mut raised: Vec<Vec<[f64; 4]>> = Vec::with_capacity(pieces.len());
+    let mut raised: Vec<Vec<[f64; 4]>> = Vec::new();
     for p in pieces {
         if p.iter()
             .any(|h| !(h.iter().all(|v| v.is_finite()) && h[3] > 0.0))

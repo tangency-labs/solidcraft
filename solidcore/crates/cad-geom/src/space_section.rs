@@ -104,38 +104,36 @@ pub fn vector_area(spans: &[PathSpan], about: Vec3) -> Option<Vec3> {
             return None;
         }
         for piece in in_space(s)? {
-            sum = sum
-                + match piece {
-                    PathSpan::Line { a, b } => (a - about).cross(b - about) * 0.5,
-                    PathSpan::Arc {
-                        a,
-                        center,
-                        axis,
-                        angle,
-                    } => {
-                        // About the axis the radius sweeps r² per radian; its part along the
-                        // axis, and the way from `about` to the centre, sweep the chord.
-                        let v = a - center;
-                        let along = axis * v.dot(axis);
-                        let across = v - along;
-                        let end = rotate_about(a, center, axis, angle);
-                        ((center - about + along).cross(end - a)
-                            + axis * (across.dot(across) * angle))
-                            * 0.5
-                    }
-                    // In the form whose integral is exact or well conditioned: a span of two
-                    // points is its line whatever its weights, one of even weights a
-                    // polynomial (exact for Gauss–Legendre at these degrees), a rational
-                    // quadratic in standard form ([`conic_vector_area`]). Another rational
-                    // span, which a section frame refuses anyway, is integrated as it is.
-                    PathSpan::Bezier(b) => match standard(&b) {
-                        Some(PathSpan::Line { a, b }) => (a - about).cross(b - about) * 0.5,
-                        Some(PathSpan::Bezier(even)) => conic_vector_area(&even, about)
-                            .map_or_else(|| even.vector_area(about), Some)?,
-                        _ => b.vector_area(about)?,
-                    },
-                    PathSpan::Curve { .. } => return None,
-                };
+            sum += match piece {
+                PathSpan::Line { a, b } => (a - about).cross(b - about) * 0.5,
+                PathSpan::Arc {
+                    a,
+                    center,
+                    axis,
+                    angle,
+                } => {
+                    // About the axis the radius sweeps r² per radian; its part along the
+                    // axis, and the way from `about` to the centre, sweep the chord.
+                    let v = a - center;
+                    let along = axis * v.dot(axis);
+                    let across = v - along;
+                    let end = rotate_about(a, center, axis, angle);
+                    ((center - about + along).cross(end - a) + axis * (across.dot(across) * angle))
+                        * 0.5
+                }
+                // In the form whose integral is exact or well conditioned: a span of two
+                // points is its line whatever its weights, one of even weights a
+                // polynomial (exact for Gauss–Legendre at these degrees), a rational
+                // quadratic in standard form ([`conic_vector_area`]). Another rational
+                // span, which a section frame refuses anyway, is integrated as it is.
+                PathSpan::Bezier(b) => match standard(&b) {
+                    Some(PathSpan::Line { a, b }) => (a - about).cross(b - about) * 0.5,
+                    Some(PathSpan::Bezier(even)) => conic_vector_area(&even, about)
+                        .map_or_else(|| even.vector_area(about), Some)?,
+                    _ => b.vector_area(about)?,
+                },
+                PathSpan::Curve { .. } => return None,
+            };
         }
     }
     Some(sum)
@@ -229,7 +227,8 @@ pub fn section_frame(spans: &[PathSpan]) -> Option<Plane> {
     let area = vector_area(spans, origin)?;
     let size = ring.iter().map(|p| (*p - origin).len()).fold(0.0, f64::max);
     let len = area.len();
-    if !(len > AREA * (1.0 + size * size)) {
+    // Not over the least area (a NaN is not either).
+    if len.is_nan() || len <= AREA * (1.0 + size * size) {
         return None;
     }
     let normal = area * (1.0 / len);
@@ -347,7 +346,7 @@ pub fn span_part(span: &PathSpan, given: &Seg2, part: &Seg2) -> Option<PathSpan>
     let closed = given.start().dist(given.end()) <= 1e-9 * (1.0 + given.length());
     // A part of no length says nothing of where on a closed span it is (its equal ends would
     // read as the whole turn), and an open span's would be refused below.
-    if closed && !(part.length() > JOIN) {
+    if closed && (part.length().is_nan() || part.length() <= JOIN) {
         return None;
     }
     let (t0, t1) = if closed {
@@ -644,8 +643,12 @@ fn open_part_params(given: &Seg2, part: &Seg2, off: f64) -> Option<(f64, f64)> {
             } else {
                 given.part(t1, t0).reversed()
             };
-            let along_way = !(along.start_tangent().dot(part.start_tangent()) < 0.0)
-                && !(along.end_tangent().dot(part.end_tangent()) < 0.0);
+            // Not against (a NaN dot is not against either).
+            let not_against = |u: Vec2, v: Vec2| {
+                !matches!(u.dot(v).partial_cmp(&0.0), Some(std::cmp::Ordering::Less))
+            };
+            let along_way = not_against(along.start_tangent(), part.start_tangent())
+                && not_against(along.end_tangent(), part.end_tangent());
             if along_way && passes_in_order(&along, &inside, off) {
                 return Some((t0, t1));
             }
