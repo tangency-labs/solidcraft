@@ -628,6 +628,38 @@ fn face_regularity(
     })
 }
 
+/// A face's fold ([`face_fold`]): the largest wall that works on it and the point where it folds.
+type FaceFold = Option<(f64, Option<[f64; 3]>)>;
+
+/// Not upstream (T-5017): the fold of the offset surface `offset` of `face`, if it folds:
+/// the largest wall that works on it and the point where it folds; `None` where it does
+/// not fold, is not certified either way, or has no NURB base. The test is
+/// [`refuse_singular_or_folding_offset`]'s.
+fn face_fold(
+    kernel: &Kernel,
+    original: &Brep,
+    face: FaceId,
+    offset: &crate::surface::offset_surface::OffsetSurface,
+) -> Result<FaceFold> {
+    use crate::offset::construction::sheets::{least_wall, Regularity};
+    let Some(nurb) = crate::topology::brep::p3::with_nurb(kernel, offset.base_surface())? else {
+        return Ok(None);
+    };
+    let Some(base) = nurb.gw_nurb() else {
+        return Ok(None);
+    };
+    let domain = crate::topology::face::p2::uv_domain(original, face)?;
+    let uv_box = [domain.min.x, domain.max.x, domain.min.y, domain.max.y];
+    let distance = offset.offset_distance();
+    let least = least_wall(base, distance, Some(uv_box))?;
+    Ok(
+        match face_regularity(kernel, original, face, base, distance, uv_box, least)? {
+            Regularity::Folds { largest, at } => Some((largest, at)),
+            Regularity::Regular | Regularity::NotCertified => None,
+        },
+    )
+}
+
 /// Not upstream (#18239): refuses an inset of `wall` of the closed solid `original` (its
 /// faces `open` left open) where two of its planar faces face each other across material
 /// exactly twice the wall apart, so that their offsets meet on one plane (a square boss
@@ -2831,12 +2863,26 @@ impl OffsetExecutive {
                 }
             }
 
+            // (not upstream, #32412) a local operation's moved face that breaks out through the
+            // interior of a non-neighbour face without crossing any loop edge is merged so the
+            // penetrated wall opens cleanly and material regions are selected by winding number.
+            let breakthrough = self.operation() == OffsetOperation::LocalOperation
+                && !self.merge_results()
+                && notifications.merge_identities.is_some()
+                && brep_is_manifold_solid(original)?
+                && super::breakthrough::moved_breaks_through_non_neighbour(self, kernel, original)?;
+            if breakthrough {
+                super::breakthrough::mark_void_side_orientations(self, original, notifications)?;
+                self.set_merge_results(true);
+            }
+
             let mut result = self.piecewise_merge(kernel, original, Some(&mut *notifications))?;
             // (WR-341: this also runs for a solid input whatever `m_bCreateOffsetSolid`
             // says: a sheet's side walls, built for an offset solid, run from the sheet
-            // itself and would be taken for excess; a solid has none)
-            let remove_after_merge =
-                !self.create_offset_solid() || brep_is_manifold_solid(original)?;
+            // itself and would be taken for excess; a solid has none. A local operation has no
+            // uniform offset distance, so excess faces are pruned by winding number below.)
+            let remove_after_merge = self.operation() != OffsetOperation::LocalOperation
+                && (!self.create_offset_solid() || brep_is_manifold_solid(original)?);
             if remove_after_merge {
                 self.remove_excess_faces(kernel, original, &mut result)?;
             }
@@ -2900,9 +2946,16 @@ impl OffsetExecutive {
             // among them, which filled the cavity in. The regions kept are the material
             // ones, read from the faces ([`p5::alternating_void_flags`]); the cavity's
             // walls stay, between a kept region and one that is not.
-            let material: Vec<RegionId> =
-                if !select && self.operation() == OffsetOperation::LocalOperation {
-                    crate::topology::brep::p5::alternating_void_flags(&result)?
+            let (material, has_winding) = if !select
+                && self.operation() == OffsetOperation::LocalOperation
+            {
+                if breakthrough {
+                    let winding =
+                        super::breakthrough::material_regions_by_winding(&result, notifications);
+                    super::breakthrough::clear_void_side_orientations(&result, notifications)?;
+                    (winding?, true)
+                } else {
+                    let alt = crate::topology::brep::p5::alternating_void_flags(&result)?
                         .filter(|flags| flags.values().filter(|&&v| v).count() > 1)
                         .map(|flags| {
                             flags
@@ -2911,28 +2964,39 @@ impl OffsetExecutive {
                                 .map(|(r, _)| r)
                                 .collect()
                         })
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
+                        .unwrap_or_default();
+                    (alt, false)
+                }
+            } else {
+                (Vec::new(), false)
+            };
             let keep = if select {
                 Some(cavities.as_slice())
-            } else if material.is_empty() {
-                None
-            } else {
+            } else if has_winding || !material.is_empty() {
                 Some(material.as_slice())
+            } else {
+                None
             };
             // MakeManifold exists in p5, but its remaining metadata/topology
             // adapters must still propagate Unported even though native ignores
             // ordinary errors. Do not turn that partial path into empty success.
-            if crate::error::ignored(crate::topology::brep::p5::make_manifold(
-                kernel,
-                &mut result,
-                keep,
-                false,
-            ))?
-            .is_some()
-            {
+            let manifold_ok = if has_winding {
+                // On the breakthrough winding path, propagate every `make_manifold` error
+                // (empty material selection as `NoRegionsToKeepGiven`, or any extraction
+                // failure on a nonempty selection) so region labelling runs only after
+                // extraction succeeds.
+                crate::topology::brep::p5::make_manifold(kernel, &mut result, keep, false)?;
+                true
+            } else {
+                crate::error::ignored(crate::topology::brep::p5::make_manifold(
+                    kernel,
+                    &mut result,
+                    keep,
+                    false,
+                ))?
+                .is_some()
+            };
+            if manifold_ok {
                 if bp1::regions(&result, None)?.len() > 1 {
                     let previous = result.editing_enabled();
                     result.set_editing_enabled(false);
@@ -3630,6 +3694,110 @@ impl OffsetExecutive {
         Ok(true)
     }
 
+    /// Not upstream (T-5017): `refused`, the fold refusal of face `id`'s offset, naming the
+    /// least largest wall over every face this offset offsets, not only over `id`'s, so that the
+    /// wall it names is the one the body allows: the first face found folding is not always the
+    /// one that curves tightest (two strips of apex radii 10 and 2.5, found in that order: a wall
+    /// of 3 is under the first's 10 and still folds the second). The faces before `id` in the
+    /// B-rep's face order passed the same test at this distance (each is offset in that order,
+    /// and one that folds refuses), so none of them folds below it: only the faces after `id` are
+    /// tested, with the test [`refuse_singular_or_folding_offset`] makes, each on a kernel of its
+    /// own beside the others ([`solidcore_kernel::work_out_beside`]; one after another where the kernel
+    /// works alone): their tests are independent, so the refusal costs about one face's test
+    /// more on a body of many folding faces (T-5017's vase: 64 flutes, the first found at a
+    /// radius of 0.6747 mm, another at 0.6686 mm). The least is taken in face order, the first of
+    /// equals kept, as when they are tested one after another. Any other refusal is returned as
+    /// it is; a face whose offset cannot be built or tested here is passed over (it would be
+    /// refused for its own reason).
+    fn least_fold_of_faces(
+        &self,
+        kernel: &Kernel,
+        original: &Brep,
+        id: FaceId,
+        extended: bool,
+        refused: SolidError,
+    ) -> Result<SolidError> {
+        let Some(crate::error::Reason::Offset(OffsetFailure::Folds {
+            distance, largest, ..
+        })) = refused.failure().map(|f| &f.reason)
+        else {
+            return Ok(refused);
+        };
+        let (distance, mut least) = (*distance, *largest);
+        let operation = if extended { OP_EXTENDED } else { OP_SOLID };
+        let creator = crate::offset::offset_geometry_creation::OffsetGeometryCreation::new(
+            self.offset_distance(),
+            self.approximation_tol_3d(),
+        );
+        let inset = self.inset();
+        let unmoved = self.shell_faces();
+        let faces = bp1::faces(original, None)?;
+        let after = faces.iter().position(|&f| f == id).map_or(0, |i| i + 1);
+        let rest: Vec<FaceId> = faces
+            .get(after..)
+            .unwrap_or_default()
+            .iter()
+            .copied()
+            .filter(|f| !unmoved.contains(f))
+            .collect();
+        // the fold of face `f`'s offset, on kernel `k`; `None` where it does not fold or cannot
+        // be built or tested here
+        let fold = |k: &Kernel, f: FaceId| -> Result<FaceFold> {
+            k.check_cancelled(operation)?;
+            let Ok(faceuse) = select_offset_faceuse(original, f, extended, inset, operation) else {
+                return Ok(None);
+            };
+            let surface = match super::face::build(k, &creator, original, faceuse, true) {
+                Ok((surface, _)) => surface,
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => return Ok(None),
+            };
+            let Some(crate::surface::surface::SurfaceKind::OffsetSurface(offset)) =
+                surface.as_ref().map(crate::surface::surface::Surface::kind)
+            else {
+                return Ok(None);
+            };
+            match face_fold(k, original, f, offset) {
+                Ok(found) => Ok(found),
+                Err(e) if e.is_unported_or_cancelled() => Err(e),
+                Err(_) => Ok(None),
+            }
+        };
+        let beside = if solidcore_kernel::works_alone(kernel) {
+            None
+        } else {
+            solidcore_kernel::work_out_beside(kernel, rest.len(), |k, i| {
+                rest.get(i).map_or(Ok(None), |&f| fold(k, f))
+            })
+        };
+        let found: Vec<Result<FaceFold>> = match beside {
+            Some(made) => made.into_iter().map(|answer| answer.take(kernel)).collect(),
+            None => rest.iter().map(|&f| fold(kernel, f)).collect(),
+        };
+        let mut tightest = None;
+        for (&f, answer) in rest.iter().zip(found) {
+            if let Some((largest, at)) = answer? {
+                if largest < least {
+                    least = largest;
+                    tightest = Some((f, at));
+                }
+            }
+        }
+        let Some((face, at)) = tightest else {
+            return Ok(refused);
+        };
+        Ok(Failure::new(
+            operation,
+            OffsetFailure::Folds {
+                face,
+                distance,
+                largest: least,
+                at,
+            },
+        )
+        .into_error())
+    }
+
     fn offset_face_prefix(
         &mut self,
         kernel: &mut Kernel,
@@ -3704,17 +3872,11 @@ impl OffsetExecutive {
             if let Some(crate::surface::surface::SurfaceKind::OffsetSurface(offset)) =
                 surface.as_ref().map(crate::surface::surface::Surface::kind)
             {
-                // Not upstream (T-5017): the first face whose offset folds refuses, naming its own
-                // least radius as the bound the wall must be under (sampled at points of the face
-                // where its trims can be bounded, [`face_regularity`]; over its parameter box, as
-                // its fold test, where they cannot). That is a true necessary condition however
-                // loose: a sample on the face is the radius at a point of it, so it is at or over
-                // the least radius over every face, and every wall at or past that folds. The other
-                // faces are not
-                // searched for a smaller one (a pass over every face's fold test cost T-5017's
-                // vase 2.0 s for the same rounded bound): the refusal states a bound, not a wall
-                // that builds, and a looser bound is still true.
-                refuse_singular_or_folding_offset(kernel, original, id, offset, operation)?;
+                if let Err(e) =
+                    refuse_singular_or_folding_offset(kernel, original, id, offset, operation)
+                {
+                    return Err(self.least_fold_of_faces(kernel, original, id, extended, e)?);
+                }
             }
         }
         // Not upstream (WR-346, tangency-labs/solidcore#397): an inset face whose offset

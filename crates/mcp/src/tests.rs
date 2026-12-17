@@ -7540,7 +7540,10 @@ fn completion_suggests_bodies_sketches_features_commands_skills_and_prompt_args(
     let skills = complete(&mut s, json!({"type": "ref/resource", "uri": "solidcraft://skill/{skill}/{file}"}), "skill", "solidcraft-m");
     assert_eq!(skills, ["solidcraft-mechanisms", "solidcraft-modeling"]);
     let all_files = complete(&mut s, json!({"type": "ref/resource", "uri": "solidcraft://skill/{skill}/{file}"}), "file", "");
-    assert_eq!(all_files, ["SKILL.md", "reference.md", "reference/check-loop.md", "reference/porting.md", "reference/report-template.md"]);
+    assert_eq!(
+        all_files,
+        ["SKILL.md", "code-mode.md", "reference.md", "reference/check-loop.md", "reference/porting.md", "reference/report-template.md"]
+    );
     let scoped_files = complete(&mut s, json!({"type": "ref/resource", "uri": "solidcraft://skill/solidcraft-checking/{file}"}), "file", "ref");
     assert_eq!(scoped_files, ["reference/check-loop.md", "reference/porting.md"]);
 
@@ -10227,4 +10230,27 @@ fn run_script_dry_run_refuses_every_command_that_writes_a_file() {
     assert!(r.to_string().contains("dry_run"), "{r}");
     assert!(!std::path::Path::new(&path).exists());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The examples in `skills/solidcraft-modeling/code-mode.md` are what agents copy: each runs through
+/// `run_script` and gives what the guide says it gives.
+#[test]
+fn run_script_guide_examples_run_as_documented() {
+    let doc = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-modeling/code-mode.md"));
+    let blocks: Vec<&str> = doc.split("```ts\n").skip(1).filter_map(|b| b.split("\n```").next()).collect();
+    assert_eq!(blocks.len(), 3, "the guide's TypeScript examples");
+    let mut s = server();
+    let r = tool(&mut s, "run_script", json!({"source": blocks[0]}));
+    assert_eq!(r["value"]["holes"], 4, "{r}");
+    assert!((r["value"]["volume"].as_f64().unwrap() - 23335.2).abs() < 0.05, "{r}");
+    assert!(r["steps"].as_array().is_some_and(|s| s.iter().all(|s| s["delta"]["valid"] == true)), "{r}");
+    // The longer plate, tried and not kept.
+    let r = tool(&mut s, "run_script", json!({"source": blocks[1], "dry_run": true}));
+    let mut xs: Vec<i64> = r["value"].as_array().unwrap().iter().map(|x| (x.as_f64().unwrap() * 1000.0).round() as i64).collect();
+    xs.sort_unstable();
+    assert_eq!(xs, vec![-52000, -52000, 52000, 52000], "{r}");
+    assert!((volume(&mut s) - 23335.2).abs() < 0.05, "L is back at 80");
+    let r = tool(&mut server(), "run_script", json!({"source": blocks[2]}));
+    assert_eq!(r["value"], 6, "{r}");
+    assert_eq!(r["steps"].as_array().map(Vec::len), Some(7), "{r}");
 }
