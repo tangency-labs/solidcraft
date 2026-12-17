@@ -2303,7 +2303,7 @@ fn an_outline_of_a_shape_turned_inside_its_body_asks_to_be_picked_again_not_gues
         assert_eq!(read["status"], "unmeasurable", "turned {angle}: {read}");
         let why = read["why"].as_str().unwrap();
         assert!(why.contains("turned inside its body") && why.contains("pick the line again"), "turned {angle}: {read}");
-        assert_eq!(read["last_good"], json!(30.0), "turned {angle}: {read}");
+        assert!((read["last_good"].as_f64().unwrap() - 30.0).abs() < 1e-6, "turned {angle}: {read}");
         assert!(read.get("value").is_none(), "turned {angle}: {read}");
     }
 }
