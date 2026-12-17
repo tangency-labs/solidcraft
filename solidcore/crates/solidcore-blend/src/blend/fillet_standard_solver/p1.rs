@@ -1308,17 +1308,9 @@ impl ConstantDistanceFs {
             .ok_or_else(|| SolidError::invalid_input(OP, "no user doubles"))?;
 
         // Not upstream (T-7073): two different station setbacks put rail 1's offset at the
-        // ratio the point's normals give (their dot is the same for the offset surfaces')
-        if self.solver.station_setbacks().is_some_and(|[a, b]| a != b) {
-            let [n0, n1] = [0, 1].map(|s| tsect_pnt.surface_pv[s][2][2]);
-            let p = n0.unitize().ok().zip(n1.unitize().ok()).map(|(a, b)| {
-                self.solver.orientation(0).unwrap_or(1.0)
-                    * self.solver.orientation(1).unwrap_or(1.0)
-                    * a.dot(b)
-            });
-            if let Some(p) = p {
-                self.solver.station_ratio = self.solver.station_ratio_at(p)?;
-            }
+        // ratio the solve that found the point stamped on it
+        if let Some(ratio) = self.solver.station_ratio_of(tsect_pnt) {
+            self.solver.station_ratio = ratio;
         }
         // save fillet radius and set OffsetSurface Offset distances
         self.solver.set_offsets(radius)?;

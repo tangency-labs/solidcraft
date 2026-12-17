@@ -503,6 +503,7 @@ impl FilletSolver {
                     *next.uv_pos_mut(SrfIndex::First) = uv[0];
                     *next.uv_pos_mut(SrfIndex::Second) = uv[1];
                     next.user_doubles[0] = radius_found;
+                    ops.solver().stamp_station_ratio(next);
                 }
             } else {
                 // explicit radius functions
@@ -783,6 +784,7 @@ impl FilletSolver {
                     *slot = v;
                 }
             }
+            ops.solver().stamp_station_ratio(next);
         }
 
         Ok(())

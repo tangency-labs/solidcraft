@@ -801,6 +801,37 @@ impl FilletSolver {
         )
     }
 
+    /// Not upstream (T-7073): where two different station setbacks are held, keep the station's
+    /// offset ratio ([`FilletSolver::station_ratio`], set by the solve that found `tsect`) in
+    /// its second user double, after the radius, so that setting the offsets up from the point
+    /// later puts rail 1's where the solve did.
+    pub(crate) fn stamp_station_ratio(
+        &self,
+        tsect: &mut crate::intersect::surface_intersector::p1::TsectPnt,
+    ) {
+        if self.station_setbacks().is_some_and(|[a, b]| a != b) {
+            if let Some(slot) = tsect.user_doubles.get_mut(1) {
+                *slot = self.station_ratio;
+            }
+        }
+    }
+
+    /// The station's offset ratio a point found by the solve carries
+    /// ([`FilletSolver::stamp_station_ratio`]), where two different station setbacks are held.
+    pub(crate) fn station_ratio_of(
+        &self,
+        tsect: &crate::intersect::surface_intersector::p1::TsectPnt,
+    ) -> Option<f64> {
+        if !self.station_setbacks().is_some_and(|[a, b]| a != b) {
+            return None;
+        }
+        tsect
+            .user_doubles
+            .get(1)
+            .copied()
+            .filter(|r| r.is_finite() && *r > 0.0)
+    }
+
     /// Rail 1's offset over rail 0's for the station setbacks at inward unit normals whose dot
     /// is `p` (`1` for equal setbacks or none).
     ///
