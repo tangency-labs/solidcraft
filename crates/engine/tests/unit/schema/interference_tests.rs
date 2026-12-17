@@ -119,12 +119,18 @@ fn interference_replies_with_its_schema() {
         "slowest",
         "ms",
     ]);
-    for p in [json!({}), json!({"bodies": "C1"}), json!({"bodies": ["C1", "C2"], "budget_s": 60}), json!({"bodies": ["C1", "Far"]})] {
+    for p in [json!({}), json!({"bodies": ["C1", "C2"], "budget_s": 60}), json!({"bodies": ["C1", "Far"]})] {
         let r = s.execute("inspect.interference", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
         assert!(conforms(schema, schema, &r), "{p}: {r} doesn't match {schema}");
         assert!(r.get("param_warnings").is_none(), "{p}: {r}");
         assert_eq!(keys(&r), reply_keys, "{p}: {r}");
     }
+    // One body and no `against` makes no pair: the reply says so, and still conforms to its schema.
+    let alone = s.execute("inspect.interference", &json!({"bodies": "C1"})).unwrap_or_default();
+    assert!(conforms(schema, schema, &alone), "{alone} doesn't match {schema}");
+    let mut with_note = reply_keys.clone();
+    with_note.insert("note");
+    assert_eq!(keys(&alone), with_note, "{alone}");
     // With `against` and `skip_within`: the same reply, with the same keys.
     for p in [json!({"bodies": ["C1"], "against": ["C2"]}), json!({"against": "C2", "skip_within": "component"})] {
         let r = s.execute("inspect.interference", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
