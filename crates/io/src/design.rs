@@ -7981,7 +7981,7 @@ mod tests {
     #[test]
     fn reopens_skips_blob_inflation_for_step_records_and_mesh_while_round_tripping() {
         let doc = doc_with_step_records_and_mesh();
-        let preview = DesignPreview { meshes: vec![mesh()] };
+        let preview = DesignPreview { meshes: vec![mesh()], ..Default::default() };
         let png = test_thumbnail_png();
 
         for compression in [DesignCompression::Fast, DesignCompression::Compact] {
