@@ -165,6 +165,9 @@ pub struct State {
     pending: Option<finish::Pending>,
     /// Finish pressed in the header: started on the next frame, which has the window context.
     finish_requested: bool,
+    /// The timeline strip as last measured (before this frame's shell is drawn): the Form panel
+    /// ends above it.
+    history: Option<egui::Rect>,
     #[cfg(all(test, not(target_arch = "wasm32")))]
     finish_worker_gate: std::sync::Arc<std::sync::atomic::AtomicBool>,
     interchange: Option<interchange::Pending>,
@@ -219,6 +222,7 @@ impl Default for State {
             controls: Default::default(),
             pending: None,
             finish_requested: false,
+            history: None,
             #[cfg(all(test, not(target_arch = "wasm32")))]
             finish_worker_gate: Default::default(),
             interchange: None,
@@ -278,6 +282,26 @@ pub(crate) fn start_from_header(app: &mut SolveApp, id: &str) -> bool {
         _ => return false,
     }
     true
+}
+
+/// A tool started while a Form is open that would change the design waits for the Form, with a
+/// status saying so: the design is in view and every tab is there, but the view's picks belong
+/// to the cage until Finish or Cancel. `false` when no Form is open or the tool changes nothing.
+pub(crate) fn waits_for_form(app: &mut SolveApp, id: &str) -> bool {
+    if app.session.forms_prototype.is_none() || !changes_the_design(id) {
+        return false;
+    }
+    app.set_status(tr!(app, "forms.prototype.finish_first").to_owned(), true);
+    true
+}
+
+/// Whether command `id`, started from the ribbon, a key or command search, changes the design:
+/// one outside the Form family that makes an undo step or begins an edit.
+fn changes_the_design(id: &str) -> bool {
+    !id.starts_with("form.")
+        && solidcraft_engine::find_command(id).is_some_and(|spec| {
+            (spec.undoable || !matches!(spec.edit_start, solidcraft_engine::EditStart::Preserve)) && spec.effect == craft_plugin::Effect::Edit
+        })
 }
 pub(crate) fn enter(app: &mut SolveApp, id: u64) {
     if app.session.active_sketch.is_some() {
@@ -456,6 +480,7 @@ pub(crate) fn source_curves_busy(app: &SolveApp) -> bool {
     curves::busy(app)
 }
 pub(crate) fn background_tick(app: &mut SolveApp, ctx: &egui::Context) {
+    app.forms_prototype.history = app.shell.history;
     selection::drain_region(app);
     repair_entry_tick(app);
     interchange::tick(app, ctx);
@@ -585,7 +610,14 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         combine_preview::tick(app, ui.ctx());
     }
     context::tick(app, ui.ctx());
-    panel::show(app, ui);
+    // The Form panel at the right, below the ribbon and above the timeline, as a sketch's panel;
+    // the view is the rest of the main view, the browser and timeline drawn over it as usual.
+    let domain = ui.available_rect_before_wrap();
+    let column = panel_column(app, domain);
+    let mut panel_ui = ui.new_child(egui::UiBuilder::new().id_salt("forms_panel_column").max_rect(column));
+    panel::show(app, &mut panel_ui);
+    let beside = panel_ui.available_rect_before_wrap();
+    crate::shell::register_panel(app, "forms:panel", Some(egui::Rect::from_min_max(egui::pos2(beside.right(), column.top()), column.max)));
     live_cad::restore_fixed_profile_handles(app);
     if app.session.forms_prototype.is_none() {
         ui.ctx().request_repaint();
@@ -597,7 +629,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         || transform_job::released(app)
         || app.session.forms_prototype.as_ref().is_some_and(|f| f.repair.is_some());
     let token = Tokens::get();
-    let rect = ui.available_rect_before_wrap();
+    let rect = egui::Rect::from_min_max(domain.min, egui::pos2(beside.right().clamp(domain.left(), domain.right()), domain.bottom()));
     // Keep all viewport painting, including tool previews and the CPU renderer,
     // inside the space left by the panel without changing the panel's own clip.
     let mut viewport_ui = ui.new_child(egui::UiBuilder::new().id_salt("forms_viewport").max_rect(rect));
@@ -759,7 +791,16 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     if insertion_active && !busy {
         tools::pointer(app, ui, &proj, &input);
     }
-    crate::viewport::axis_view(app, ui, rect, true);
+    // The navigator and the view's controls are the main view's own (`viewport::show_host_controls`).
+}
+/// Where the Form panel goes in the main view: below the ribbon and above a timeline along the
+/// bottom, at the right.
+fn panel_column(app: &SolveApp, domain: egui::Rect) -> egui::Rect {
+    let mut column = crate::shell::panel_bounds(app, domain);
+    if let Some(history) = app.shell.history.or(app.forms_prototype.history).filter(|h| h.top() > column.center().y) {
+        column.max.y = history.top().clamp(column.top(), column.bottom());
+    }
+    column
 }
 fn cancel_transform_gesture(app: &mut SolveApp, ctx: &egui::Context, id: egui::Id) {
     transform_feedback::clear(app);
@@ -1585,10 +1626,10 @@ mod tests {
         h.frames(3);
         // Form mode draws the ribbon (its FORM tab), which places the search box in its own row:
         // the stale place is gone and the box is above the Form panel and view, never over them.
-        let view = h.app.viewport.rect.unwrap();
+        let panel = h.app.shell.workspace_panels.get("forms:panel").copied().unwrap();
         let search = h.ctx.data(|d| d.get_temp::<egui::Rect>(slot));
         assert!(search.is_none_or(|search| search != egui::Rect::from_min_size(egui::pos2(900.0, 4.0), egui::vec2(200.0, 24.0))), "stale slot");
-        assert!(search.is_none_or(|search| search.bottom() <= view.top()), "the search box {search:?} is above the Form panel and view {view:?}");
+        assert!(search.is_none_or(|search| search.bottom() <= panel.top()), "the search box {search:?} is above the Form panel {panel:?}");
     }
 
     #[test]

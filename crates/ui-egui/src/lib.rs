@@ -4062,6 +4062,11 @@ impl SolveApp {
             }
             return;
         }
+        // Form mode: a tool that would change the design waits until the Form is finished.
+        if forms_prototype::waits_for_form(self, id) {
+            self.restore_command_tab();
+            return;
+        }
         if id == "sketch.inspect" {
             sketch_report::open(self);
             return;
@@ -6554,21 +6559,6 @@ impl SolveApp {
         if agent_chat::shown(self) {
             agent_chat::settings::dialog(self, ui.ctx());
         }
-        if environment::own_view(self).is_some() {
-            // Form mode: its contextual tab in the header, then its own view and panel below.
-            panel_runtime::hide_app_host(self);
-            dim_view::set_model_drawn(Vec::new());
-            self.shell.cards.clear();
-            if !self.embedded {
-                toolbar::toolbar(self, ui);
-            }
-            ui_kit::Container::new(ui.ctx(), ui_kit::Surface::Viewport).central().show(ui, |ui| forms_prototype::show(self, ui));
-            toolbar::command_search(self, ui.ctx());
-            messages::show(self, ui.ctx());
-            prefs::show(self, ui.ctx());
-            shortcut_box::show(self, ui.ctx());
-            return;
-        }
         if self.home.open {
             let workspace = ui.available_rect_before_wrap();
             panel_runtime::hide_app_host(self);
@@ -6709,6 +6699,11 @@ impl SolveApp {
             // The model view is not drawn, so no shown dimension can be double-clicked.
             dim_view::set_model_drawn(Vec::new());
             render_workspace::show(self, ui);
+        } else if self.session.forms_prototype.is_some() {
+            // Form mode draws the cage with the design around it in the main view, with the
+            // ribbon, browser and timeline as they are in a sketch.
+            dim_view::set_model_drawn(Vec::new());
+            forms_prototype::show(self, ui);
         } else {
             viewport::show(self, ui);
         }
