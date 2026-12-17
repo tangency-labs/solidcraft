@@ -7,7 +7,7 @@ description: Use when authoring, packaging or testing a SolidCraft command plugi
 
 Read [Writing a plugin](../../docs/book/src/dev/plugins.md) for Rust instructions,
 [Plugins](../../docs/plugins.md) for packaging and importers, and
-[the runtime reference](../../docs/plugin-runtime.md) for approval, permissions, installed programs and limits.
+[the runtime reference](../../docs/plugin-runtime.md) for approval, permissions, programs, limits.
 Use [WIT](../../crates/craft-plugin/wit/plugin.wit) and generated command schemas
 from `solidcraft-cli commands` or `engine.describe`.
 Keep plugin algorithms and packages outside this repository. More: `reference/`.
