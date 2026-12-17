@@ -49,6 +49,7 @@ pub(crate) fn plate() -> Drawing {
         documents: Some(SheetComponent { source: plate_id, component: 0 }),
         excluded: Excluded { count: false, print: true },
         line_group: None,
+        terminator: None,
         scale: None,
     }));
     Arc::make_mut(&mut d.sheets[0]).documents = Some(SheetComponent { source: plate_id, component: 7 });
@@ -120,6 +121,8 @@ pub(crate) fn plate() -> Drawing {
             from_model: None,
             text_height: None,
             length_format: None,
+            first_end: None,
+            second_end: None,
         })]);
     }
     let id = d.allocate_id(&mut id_source).unwrap();
