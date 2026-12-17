@@ -333,7 +333,7 @@ pub enum SilhouetteSide {
 /// are, there is no way toward the other, so `across` itself names them: a near and a far
 /// silhouette then lie on one side of the axis, two near or two far on opposite sides.
 pub fn toward_axis(across: Vec3, from: Vec3, to: Vec3) -> Vec3 {
-    if (to - from).dot(across) < -EPS { -across } else { across }
+    cad_geom::vec_geom::toward(across, from, to)
 }
 
 /// The distance between silhouette `a_side` of cylinder `a` and silhouette `b_side` of cylinder
