@@ -15224,7 +15224,10 @@ fn issue_33617_tilted_grazing_cylinder_cut_produces_valid_solid() {
         sum * dz / 3.0
     };
 
-    for t in [0.0_f64, -1e-7, 1e-7, 1e-6, 1e-5] {
+    for t in [
+        0.0_f64, -1e-7, 1e-10, 1e-9, 1e-8, 3e-8, 4e-8, 5e-8, 7e-8, 1e-7, 2e-7, 5e-7, 1e-6, 2e-6,
+        5e-6, 1e-5,
+    ] {
         let block = make_box([0.0, 0.0, 0.0], [31.0, 29.0, 10.0]).unwrap();
         let cyl = solidcore_ops::make_cylinder([0.0, 0.0, 0.0], 25.0, 12.0).unwrap();
         let (sn, cs) = (det::sin(t), det::cos(t));

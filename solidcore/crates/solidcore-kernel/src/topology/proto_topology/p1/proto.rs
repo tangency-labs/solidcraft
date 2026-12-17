@@ -2722,6 +2722,7 @@ pub struct ProtoTopologyManager<O> {
     /// Not upstream: tighter of the two operand B-reps' tolerances, for bounding the
     /// vertex tolerance that `same_contact` combining may introduce (`Test #82`).
     min_brep_tol: f64,
+    max_brep_tol: f64,
     /// `m_dCaptureDistance`.
     capture_distance: f64,
     /// `m_sPVs`.
@@ -2986,6 +2987,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             ti,
             tol,
             min_brep_tol: min2(b1.tolerance(), b2.tolerance()),
+            max_brep_tol: max2(b1.tolerance(), b2.tolerance()),
             capture_distance,
             pvs: Vec::new(),
             pes: Vec::new(),
@@ -3909,6 +3911,27 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         Ok(None)
     }
 
+    /// All vertex definitions at `pv` whose source topology objects are `topo1` and `topo2`.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::InvalidInput`] for deleted objects.
+    pub(crate) fn matching_vertex_definitions(
+        &self,
+        pv: ProtoVertexId,
+        topo1: Option<O>,
+        topo2: Option<O>,
+    ) -> Result<Vec<VertexDefId>> {
+        let mut out = Vec::new();
+        for &vd in &self.pv(Some(pv))?.vertex_defs {
+            let v = self.vd(vd)?;
+            if v.src_topo(1) == topo1 && v.src_topo(2) == topo2 {
+                out.push(vd);
+            }
+        }
+        Ok(out)
+    }
+
     /// Not upstream (WR-410, tangency-labs/solidcore#1059; the SolidCraft fork's
     /// `SmProtoVertex::AddCrossing`): an intersection curve crosses an edge at `pv`
     /// (`pc1`, `pc2`, the crossing's classifications, with their parameters set, at angle
@@ -3939,8 +3962,46 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         }
         let topo1 = as_topology(pc1.object());
         let topo2 = as_topology(pc2.object());
-        let Some(vd) = self.find_matching_vertex_definition(pv, topo1, topo2)? else {
+        let matching = self.matching_vertex_definitions(pv, topo1, topo2)?;
+        let Some(&first) = matching.first() else {
             return Ok(());
+        };
+        let vd = if matching.len() == 1 {
+            first
+        } else {
+            let eval_or_none = |r: Result<Point3>| -> Result<Option<Point3>> {
+                match r {
+                    Ok(pt) => Ok(Some(pt)),
+                    Err(e) if e.is_unported_or_cancelled() => Err(e),
+                    Err(_) => Ok(None),
+                }
+            };
+            let mut near = if let Some((c, t)) = curve {
+                match geometry.curve(c) {
+                    Some(crv) => eval_or_none(crv.evaluate_point(k, t))?,
+                    None => None,
+                }
+            } else {
+                None
+            };
+            if near.is_none() && pc1.are_parameters_set() {
+                near = eval_or_none(pc1.find_obj_point_3d(k, geometry))?;
+            }
+            if near.is_none() && pc2.are_parameters_set() {
+                near = eval_or_none(pc2.find_obj_point_3d(k, geometry))?;
+            }
+            let mut chosen = first;
+            if let Some(target) = near {
+                let mut best = BIG_DOUBLE;
+                for &cand in &matching {
+                    let dist = target.distance_squared(self.vd(cand)?.position);
+                    if dist < best {
+                        best = dist;
+                        chosen = cand;
+                    }
+                }
+            }
+            chosen
         };
 
         // Placed again by a crossing that fixes it more closely, it moves this
@@ -4521,6 +4582,14 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     #[must_use]
     pub(crate) fn wide_vertex_limit(&self) -> f64 {
         crate::geom::tol::LARGE_SMALL_SIZE_RATIO * self.min_brep_tol
+    }
+
+    /// Not upstream: `Test #82`'s ratio limit at the coarser operand's tolerance
+    /// (`LARGE_SMALL_SIZE_RATIO * max(tol1, tol2)`), used when deciding whether a second
+    /// crossing on the same source topology can still reuse an existing vertex definition.
+    #[must_use]
+    pub(crate) fn result_wide_vertex_limit(&self) -> f64 {
+        crate::geom::tol::LARGE_SMALL_SIZE_RATIO * self.max_brep_tol
     }
 
     /// Not upstream: whether `pv` has any self-loop proto edge (`start == end == pv`),
