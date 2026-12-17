@@ -31,7 +31,7 @@ mod run;
 mod run;
 mod strip;
 
-#[cfg(all(test, not(any(all(target_os = "windows", target_arch = "x86"), target_os = "freebsd"))))]
+#[cfg(test)]
 mod tests;
 
 pub use run::TsRuntime;

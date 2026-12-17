@@ -1,5 +1,7 @@
 //! The TypeScript runtime's sandbox, limits and errors, including the code-mode evaluation's probes
 //! (runaway loop, deep recursion, one huge allocation) as tests.
+// These run scripts, so only where QuickJS is built (see mod.rs).
+#![cfg(not(any(all(target_os = "windows", target_arch = "x86"), target_os = "freebsd")))]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
