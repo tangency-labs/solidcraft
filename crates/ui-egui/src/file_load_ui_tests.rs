@@ -3281,6 +3281,26 @@ fn a_window_frame_runs_from_its_logic_to_the_end_of_its_ui() {
     }
 }
 
+/// What ran after the viewport's scene is named in the frame's steps, so a slow frame says whether
+/// it was the view's overlays, the panels or the rest: with a design open (not the start page),
+/// the panels end before the rest of the frame, and the view's overlays before the panels.
+#[test]
+fn a_frame_names_the_view_overlays_and_the_panels() {
+    let mut w = Win::new();
+    w.app.home.open = false;
+    w.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    for _ in 0..3 {
+        w.frame(vec![]);
+    }
+    let names: Vec<&str> = w.app.frame_watch.steps().iter().map(|(n, _)| *n).collect();
+    let at = |name: &str| names.iter().position(|n| *n == name);
+    let (Some(panels), Some(rest)) = (at("panels"), at("the rest of the frame")) else { panic!("{names:?}") };
+    assert!(panels < rest, "{names:?}");
+    if let Some(overlays) = at("viewport overlays") {
+        assert!(overlays < panels, "{names:?}");
+    }
+}
+
 /// Measurement (#29140), run with `--include-ignored`: a frame held past the time is written down
 /// while it is held, by the app's own watcher times; a frame that ends pays the watcher's
 /// bookkeeping only. Alternates frames without and with a watcher, so both sides see the same

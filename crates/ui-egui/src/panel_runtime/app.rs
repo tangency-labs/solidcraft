@@ -1925,6 +1925,7 @@ impl crate::SolveApp {
                     self.panel_runtime = Some(integration);
                 }
             });
+        crate::frame_watch::step(self, "panels");
         // Legacy drawing chrome needs the measured ribbon and Browser bounds.
         if crate::drawing_workspace::active(self)
             && self.preferences.drawing_sheets_visibility == "legacy"

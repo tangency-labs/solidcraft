@@ -408,6 +408,15 @@ pub(crate) fn record_step(app: &mut SolveApp, id: &str, r: &Result<Value, String
     }
 }
 
+/// The command that ends a gesture ran as `continuous`, as every frame of the gesture did, so
+/// [`record_step`] left it out. Write it down once as a step and a line of the log: a drag then
+/// shows in a report and the log as the one command it applied, not as a frame that ran with
+/// no command.
+pub(crate) fn record_released(app: &mut SolveApp, id: &str, params: &Value, r: &Result<Value, String>) {
+    record_step(app, id, &r.as_ref().map(|_| Value::Null).map_err(String::clone));
+    step_params(app, id, params);
+}
+
 /// A command's line of the log ([`record_step`]); `place` says where it ran when not on the
 /// shown design, as for a background tab's commands. A gesture's frames have none.
 pub(crate) fn log_command(id: &str, r: &Result<Value, String>, place: &str) {
