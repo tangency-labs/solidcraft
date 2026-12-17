@@ -15360,6 +15360,82 @@ fn plugin_panels_text_draft_keeps_deletion_while_an_older_ack_is_pending() {
     assert_eq!(actions.last().unwrap().1.value, Some(UiValue::Text("b".into())), "the next edit starts from the newer empty draft");
 }
 
+/// A number keeps its own newest value while the plugin still works on an older one (#33497): the
+/// next step or digit goes on from what the field shows. Leaving the field shows the plugin's value.
+#[test]
+fn plugin_panels_number_draft_steps_and_types_on_while_an_older_ack_is_pending() {
+    use solidcraft_engine::plugin::ui::*;
+    let mut panel = plugin_table_snapshot();
+    panel.panel.layout.nodes = vec![Node {
+        widget: Widget::Form(FormSpec {
+            bind: "/settings".into(),
+            fields: vec![Field {
+                key: "depth".into(),
+                label: "Depth".into(),
+                kind: FieldKind::Length,
+                choices: Vec::new(),
+                on_change: Some("set-depth".into()),
+            }],
+        }),
+    }];
+    let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    let text = |text: &str| egui::Event::Text(text.into());
+    // Edits from 1 in (25.4 mm) with the plugin answering `ack` after the first; returns what was
+    // sent, in inches, and the field's text once it is left.
+    let mut edit = |inputs: Vec<egui::Event>, ack: Option<f64>| {
+        let mut answer = |inches: f64| {
+            panel.data.set_data(&[Datum { path: "/settings/depth".into(), value: UiValue::Number(inches * 25.4) }]).unwrap();
+            panel.data.merge_frame();
+            panel.clone()
+        };
+        let mut panel = answer(1.0);
+        let ctx = crate::fonts::test_context();
+        let mut actions = Vec::new();
+        let mut frame = |panel: &solidcraft_engine::plugin::PanelSnapshot, events| {
+            crate::test_support::frame(&ctx, egui::RawInput { events, ..Default::default() }, |ui| {
+                super::plugin::draw(ui, panel, 0, &mut actions, "in", 0)
+            })
+        };
+        frame(&panel, Vec::new());
+        let at = crate::scenario::rect_of("dialog:widget:Depth").unwrap().center();
+        frame(&panel, crate::test_support::pointer(at, true));
+        frame(&panel, crate::test_support::pointer(at, false));
+        frame(&panel, Vec::new());
+        assert!(ctx.memory(|memory| memory.focused().is_some()), "the click puts the keyboard in the field");
+        for (index, input) in inputs.into_iter().enumerate() {
+            frame(&panel, vec![input]);
+            if let (0, Some(inches)) = (index, ack) {
+                panel = answer(inches);
+                frame(&panel, Vec::new());
+            }
+        }
+        frame(&panel, vec![key(egui::Key::Enter)]);
+        for _ in 0..3 {
+            frame(&panel, Vec::new());
+        }
+        let output = frame(&panel, Vec::new());
+        assert!(ctx.memory(|memory| memory.focused().is_none()), "Enter leaves the field");
+        let shown: Vec<_> = crate::test_support::text_shapes(&output).map(|shape| shape.galley.job.text.clone()).collect();
+        let sent: Vec<_> = actions
+            .iter()
+            .map(|(_, event)| match event.value {
+                Some(UiValue::Number(value)) => (value / 25.4 * 1e6).round() / 1e6,
+                _ => panic!("a number field sends numbers"),
+            })
+            .collect();
+        (sent, shown)
+    };
+    let up = || vec![key(egui::Key::ArrowUp); 3];
+    assert_eq!(edit(up(), None).0, [1.1, 1.2, 1.3], "steps add up while nothing is answered");
+    assert_eq!(edit(up(), Some(1.1)).0, [1.1, 1.2, 1.3], "and after the first answer");
+    let typed = || vec![text("0"), text("."), text("3"), text("0"), text("5")];
+    assert_eq!(edit(typed(), None).0, [0.0, 0.3, 0.305], "typing goes on from the typed text");
+    assert_eq!(edit(typed(), Some(0.0)).0, [0.0, 0.3, 0.305], "and after the first answer");
+    let (sent, shown) = edit(vec![text("9"), text("9")], Some(5.0));
+    assert_eq!(sent, [9.0, 99.0]);
+    assert!(shown.iter().any(|text| text.starts_with('5')), "a field left shows the value the plugin set: {shown:?}");
+}
+
 #[test]
 fn plugin_panels_choice_field_emits_change_when_option_is_picked() {
     use solidcraft_engine::plugin::ui::*;
