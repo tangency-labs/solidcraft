@@ -2043,3 +2043,7 @@ pub fn plane_raised(sketch: &Plane, plane: &Plane, by: f64) -> Result<Plane> {
 pub fn slab_sides(travel: Vec3, from: &Plane, to: &Plane) -> Result<(bool, bool)> {
     solidcore_ops::prism::slab_sides(travel, from, to).map_err(|e| KernelError::Invalid(e.to_string()))
 }
+
+#[cfg(test)]
+#[path = "build_prism_tests.rs"]
+mod prism_tests;
