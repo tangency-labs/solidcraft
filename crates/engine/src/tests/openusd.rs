@@ -742,6 +742,35 @@ fn physics_writes_motion_links_as_mimics_with_follower_limits() {
     assert!(!text.contains("PhysxMimicJointAPI"), "{text}");
 }
 
+/// PhysX applies a mimic only between two joints of one articulation: a gear between hinges of
+/// two separately grounded assemblies is written as a PhysX gear joint beside them instead, with
+/// a warning, while the links inside one articulation stay mimics.
+#[test]
+fn a_link_between_two_articulations_is_a_gear_joint() {
+    let dir = temp_dir("mimic-apart");
+    let mut s = Session::default();
+    coupled_leg(&mut s);
+    for (name, x) in [("Base2", 0.0), ("P2", 20.0)] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name, "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 40.0, 0]}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let base = s.doc.occurrence_of(s.doc.find_component("Base2").unwrap()).unwrap().id;
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    let at = |o: &str| json!({"occurrence": o, "point": [15.0, 45.0, 5.0], "z": [0.0, 1.0, 0.0]});
+    run(&mut s, "joint.create", json!({"type": "revolute", "a": at("Base2"), "b": at("P2"), "flip": true, "name": "J_P2"}));
+    run(&mut s, "joint.gear", json!({"a": "J_K1", "b": "J_P2", "ra": 5, "rb": 5}));
+    let path = dir.join("apart.usda");
+    let reply = run(&mut s, "file.export", json!({"path": path.to_string_lossy(), "physics": true}));
+    let warnings: Vec<String> = serde_json::from_value(reply["warnings"].clone()).unwrap_or_default();
+    assert!(warnings.iter().any(|w| w.contains("`J_P2`") && w.contains("not in one articulation")), "{warnings:?}");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(text.matches("def PhysxPhysicsGearJoint").count(), 1, "{text}");
+    assert!(!prim_block(&text, "PhysicsRevoluteJoint", "J_P2").contains("PhysxMimicJointAPI"), "{text}");
+    assert_eq!(text.matches("PhysxMimicJointAPI:rotZ\"").count(), 3, "{text}");
+}
+
 /// A robot for a simulator: `floating_base` leaves the grounded base free (no fixed joint to the
 /// world) and keeps the articulation rooted there; a distribution file has no scene unless asked;
 /// `name` names the root prim and `link_names: component` names each part placed once after its

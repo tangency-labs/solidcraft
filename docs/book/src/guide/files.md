@@ -60,7 +60,8 @@ ratio's sign, so gears that turn the same way are coupled too. A chain of links 
 driver. A driven joint without limits gets its driver's range through the link, which PhysX needs before
 it applies a mimic; `follower_margin` (degrees, or mm for a slider) widens it so the driver's own limit
 stops the pair first. `couplings: joints` writes PhysX gear and rack-and-pinion joints beside the
-articulation instead. Cams, suppressed joints and links of other joint kinds are left out with a warning.
+articulation instead, as a link whose joints are not in one articulation always is (PhysX applies
+a mimic only within one), with a warning. Cams, suppressed joints and links of other joint kinds are left out with a warning.
 For a robot a simulator loads as it is: `floating_base: true` leaves the grounded placements free instead
 of fixed to the world (the articulation stays rooted there); `physics_scene: false` leaves the scene out,
 which a `purpose: distribution` file does by default; `name` names the root prim; and

@@ -189,6 +189,8 @@ pub(crate) fn build(
     let mut edges: Vec<(Option<OccurrenceId>, Option<OccurrenceId>, String)> = Vec::new();
     // Each written joint's feature and kind, by the design's joint, for the motion links.
     let mut written: HashMap<u64, (FeatureId, JointKind)> = HashMap::new();
+    // Each written joint's place in `edges`, to find its articulation.
+    let mut edge_of: HashMap<u64, usize> = HashMap::new();
     for e in all.iter() {
         let j = &e.joint;
         if j.suppressed {
@@ -226,52 +228,8 @@ pub(crate) fn build(
         let joint = feature(out.joints.len(), root, j.name.clone(), kind, connectors)?;
         written.insert(j.id, (joint.id.clone(), j.kind));
         out.joints.push(joint);
+        edge_of.insert(j.id, edges.len());
         edges.push((a, b, j.name.clone()));
-    }
-    // Each coupling joins the parts its two joints turn or slide: each joint's moving side (the
-    // side not grounded, as the assembly solver moves it). It runs outside the articulations, so
-    // it adds no edge.
-    for m in &mimics {
-        let (Some((follower, _)), Some((leader, _))) = (written.get(&m.follower), written.get(&m.leader)) else {
-            out.warnings.push(format!("the motion link to `{}`: its joints are not both written: left out of the physics", m.name));
-            continue;
-        };
-        out.settings.push(m.settings(out.settings.len(), follower, leader)?);
-    }
-    let coupled_joints = simulation.couplings == CouplingForm::Joint;
-    for (n, link) in physics.links.iter().enumerate().filter(|_| coupled_joints) {
-        let name = |id: u64| all.iter().find(|e| e.joint.id == id).map_or_else(|| format!("#{id}"), |e| e.joint.name.replace('/', "_"));
-        let what = format!("motion link {} between `{}` and `{}`", n + 1, name(link.a), name(link.b));
-        let (coupled, joints) = match coupling(link, &written) {
-            Ok(found) => found,
-            Err(reason) => {
-                out.warnings.push(format!("{what}: {reason}: left out of the physics"));
-                continue;
-            }
-        };
-        // The part each joint moves, as the assembly solver takes it: not the grounded side.
-        let moving =
-            |id: u64| all.iter().find(|e| e.joint.id == id).and_then(|e| end(&e.moving)).and_then(|path| connector(path, Transform::identity()));
-        let (Some(a), Some(b)) = (moving(joints[0]), moving(joints[1])) else {
-            out.warnings.push(format!("{what}: its parts are not written: left out of the physics"));
-            continue;
-        };
-        let picks = joints
-            .iter()
-            .filter_map(|j| written.get(j))
-            .map(|(feature, _)| Picked {
-                target: PickTarget::Feature(feature.clone()),
-                context: None,
-                native: None,
-                domain: None,
-                witness: None,
-                resolved: None,
-            })
-            .collect();
-        let selection = Members::new(picks).ok().map(|members| Selection { at: Anchor::Current, picks: Picks::Named(members), native: None });
-        let kind = DesignKind::Coupling { coupling: coupled, joints: selection };
-        let joint = feature(out.joints.len(), root, format!("{}_{}", name(link.a), name(link.b)), kind, [a, b])?;
-        out.joints.push(joint);
     }
     // Every written placement of a grounded occurrence is fixed where it is: a subassembly placed
     // twice grounds its grounded part in both, as the design does. The world's frame is the
@@ -335,7 +293,67 @@ pub(crate) fn build(
             material: None,
         });
     }
-    out.articulations = articulations(&edges, &anchored, &mut out.warnings)?;
+    let (found, roots) = articulations(&edges, &anchored, simulation.floating_base, &mut out.warnings)?;
+    out.articulations = found;
+    // Each coupling joint joins the parts its two joints turn or slide: each joint's moving side
+    // (the side not grounded, as the assembly solver moves it). It runs outside the
+    // articulations, so it adds no edge.
+    // A mimic holds only between two joints of one articulation (PhysX's rule): a link whose
+    // joints are in different articulations, or in none, is written as a PhysX coupling joint
+    // beside them instead, where it has one.
+    let articulation_of = |joint: u64| edge_of.get(&joint).and_then(|&k| roots.get(k)).cloned().flatten();
+    let mut apart: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    for m in &mimics {
+        let (Some((follower, _)), Some((leader, _))) = (written.get(&m.follower), written.get(&m.leader)) else {
+            out.warnings.push(format!("the motion link to `{}`: its joints are not both written: left out of the physics", m.name));
+            continue;
+        };
+        match (articulation_of(m.follower), articulation_of(m.leader)) {
+            (Some(f), Some(l)) if f == l => out.settings.push(m.settings(out.settings.len(), follower, leader)?),
+            _ => {
+                out.warnings.push(format!(
+                    "the motion link to `{}`: its joints are not in one articulation, which a mimic needs: written as a PhysX coupling joint, where it has one",
+                    m.name
+                ));
+                apart.insert(m.follower);
+            }
+        }
+    }
+    let coupled_joints = simulation.couplings == CouplingForm::Joint;
+    for (n, link) in physics.links.iter().enumerate().filter(|(_, l)| coupled_joints || apart.contains(&l.b)) {
+        let name = |id: u64| all.iter().find(|e| e.joint.id == id).map_or_else(|| format!("#{id}"), |e| e.joint.name.replace('/', "_"));
+        let what = format!("motion link {} between `{}` and `{}`", n + 1, name(link.a), name(link.b));
+        let (coupled, joints) = match coupling(link, &written) {
+            Ok(found) => found,
+            Err(reason) => {
+                out.warnings.push(format!("{what}: {reason}: left out of the physics"));
+                continue;
+            }
+        };
+        // The part each joint moves, as the assembly solver takes it: not the grounded side.
+        let moving =
+            |id: u64| all.iter().find(|e| e.joint.id == id).and_then(|e| end(&e.moving)).and_then(|path| connector(path, Transform::identity()));
+        let (Some(a), Some(b)) = (moving(joints[0]), moving(joints[1])) else {
+            out.warnings.push(format!("{what}: its parts are not written: left out of the physics"));
+            continue;
+        };
+        let picks = joints
+            .iter()
+            .filter_map(|j| written.get(j))
+            .map(|(feature, _)| Picked {
+                target: PickTarget::Feature(feature.clone()),
+                context: None,
+                native: None,
+                domain: None,
+                witness: None,
+                resolved: None,
+            })
+            .collect();
+        let selection = Members::new(picks).ok().map(|members| Selection { at: Anchor::Current, picks: Picks::Named(members), native: None });
+        let kind = DesignKind::Coupling { coupling: coupled, joints: selection };
+        let joint = feature(out.joints.len(), root, format!("{}_{}", name(link.a), name(link.b)), kind, [a, b])?;
+        out.joints.push(joint);
+    }
     if !simulation.scene {
         return Ok(out);
     }
@@ -353,12 +371,15 @@ pub(crate) fn build(
 /// joints connect that forms a tree. Its root is the group's anchor (a placement fixed to the world
 /// or jointed to it), else the first joint's A side, as URDF export anchors a floating group. A
 /// group with a closed loop, through two anchors and the world included, has no articulation, with
-/// a warning: PhysX would solve its joints apart.
+/// a warning: PhysX would solve its joints apart. With `floating`, the anchored placements are not
+/// fixed to anything: they only choose their group's root. Also returns each edge's articulation
+/// root, `None` for an edge in no articulation.
 pub(crate) fn articulations(
     edges: &[(Option<OccurrenceId>, Option<OccurrenceId>, String)],
     anchored: &[OccurrenceId],
+    floating: bool,
     warnings: &mut Vec<String>,
-) -> Result<Vec<Articulation>, String> {
+) -> Result<(Vec<Articulation>, Vec<Option<OccurrenceId>>), String> {
     // Union-find over the placements the joints touch, in the order the joints first touch them,
     // halving each path it walks, so a long chain of unions is walked once.
     let mut order: Vec<OccurrenceId> = Vec::new();
@@ -406,10 +427,12 @@ pub(crate) fn articulations(
             g.members.push(o.clone());
         }
     }
+    // Each edge's group, by its place in `groups`.
+    let mut edge_group: Vec<Option<usize>> = Vec::with_capacity(edges.len());
     for (a, b, name) in edges {
-        let Some(side) = a.as_ref().or(b.as_ref()) else { continue };
-        let root = find(&mut parent, side.clone());
-        let Some(g) = group_of.get(&root).and_then(|k| groups.get_mut(*k)) else { continue };
+        let k = a.as_ref().or(b.as_ref()).and_then(|side| group_of.get(&find(&mut parent, side.clone())).copied());
+        edge_group.push(k);
+        let Some(g) = k.and_then(|k| groups.get_mut(k)) else { continue };
         g.joints.push(name.as_str());
         match (a, b) {
             (Some(_), Some(_)) => g.internal += 1,
@@ -419,22 +442,28 @@ pub(crate) fn articulations(
     }
     let anchored: std::collections::HashSet<&OccurrenceId> = anchored.iter().collect();
     let mut out = Vec::new();
+    // Each group's articulation root, `None` for a group with no articulation.
+    let mut rooted: Vec<Option<OccurrenceId>> = Vec::with_capacity(groups.len());
     for g in groups {
         let fixed: Vec<&OccurrenceId> = g.members.iter().filter(|m| anchored.contains(m)).collect();
-        if g.internal + 1 != g.members.len() || g.to_world.len() + fixed.len() > 1 {
+        let fixing = if floating { 0 } else { fixed.len() };
+        if g.internal + 1 != g.members.len() || g.to_world.len() + fixing > 1 {
             warnings.push(format!(
                 "joints `{}` close a loop (two fixed or world-jointed parts close one through the world): written without an articulation, so PhysX solves them as separate joints",
                 g.joints.join("`, `")
             ));
+            rooted.push(None);
             continue;
         }
         let root = fixed.first().map(|m| (*m).clone()).or_else(|| g.to_world.first().cloned()).unwrap_or(g.first);
+        rooted.push(Some(root.clone()));
         out.push(Articulation {
             id: id::<ArticulationId>("articulation", out.len())?,
             root: InstanceTarget::new(PhysicsTarget::Occurrence { occurrence: root }),
         });
     }
-    Ok(out)
+    let roots = edge_group.into_iter().map(|k| k.and_then(|k| rooted.get(k).cloned().flatten())).collect();
+    Ok((out, roots))
 }
 
 /// A motion link as a mimic constraint: the follower's value is `ratio · leader + offset`, in the
@@ -459,7 +488,9 @@ impl Mimic {
     /// The `PhysxMimicJointAPI` settings on the follower's written joint `follower`, referring to
     /// the leader's `leader`. PhysX holds `follower + gearing · leader + offset = 0`.
     fn settings(&self, key: usize, follower: &FeatureId, leader: &FeatureId) -> Result<SolverSettings, String> {
-        let axis = |turns: bool| if turns { "rotZ" } else { "transZ" };
+        // PhysX names a mimic's instance and reference axis rotX, rotY or rotZ whatever the joint;
+        // a single-value joint's own axis is the one it acts on.
+        let axis = |_turns: bool| "rotZ";
         let real = |value: f64, dimension: Quantity| {
             FiniteReal::new(value)
                 .map(|value| SolverValue::Real { value, dimension })
@@ -669,7 +700,7 @@ mod tests {
     fn roots(edges: &[(Option<OccurrenceId>, Option<OccurrenceId>, String)], anchored: &[&str]) -> (Vec<OccurrenceId>, Vec<String>) {
         let anchored: Vec<OccurrenceId> = anchored.iter().map(|a| occ(a)).collect();
         let mut warnings = Vec::new();
-        let found = articulations(edges, &anchored, &mut warnings).unwrap();
+        let (found, _) = articulations(edges, &anchored, false, &mut warnings).unwrap();
         let roots = found
             .into_iter()
             .map(|a| match a.root.entity {
@@ -708,6 +739,30 @@ mod tests {
         assert!(warnings.is_empty() && found[0] == occ("a0") && found[49_999] == occ("a49999"));
         let chain: Vec<_> = (0..50_000).map(|k| edge(Some(&format!("c{}", k + 1)), Some(&format!("c{k}")), &format!("j{k}"))).collect();
         assert_eq!(roots(&chain, &["c0"]), (vec![occ("c0")], vec![]));
+    }
+
+    /// With a floating base, two grounded parts of one tree only choose its root: the tree keeps
+    /// its articulation, rooted at the first.
+    #[test]
+    fn a_floating_tree_with_two_grounded_parts_keeps_its_articulation() {
+        let edges = [edge(Some("a"), Some("b"), "j1"), edge(Some("b"), Some("c"), "j2")];
+        let anchored = [occ("a"), occ("c")];
+        let mut warnings = Vec::new();
+        let (found, roots) = articulations(&edges, &anchored, true, &mut warnings).unwrap();
+        assert_eq!(found.len(), 1, "{warnings:?}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(roots, vec![Some(occ("a")), Some(occ("a"))]);
+        // Fixed to the world, the same two close a loop through it.
+        let (found, roots) = articulations(&edges, &anchored, false, &mut warnings).unwrap();
+        assert!(found.is_empty() && roots == vec![None, None] && warnings.len() == 1, "{warnings:?}");
+    }
+
+    /// Each edge reports its own group's root.
+    #[test]
+    fn each_edge_names_its_articulation_root() {
+        let edges = [edge(Some("a"), Some("b"), "j1"), edge(Some("c"), Some("d"), "j2")];
+        let (_, roots) = articulations(&edges, &[occ("d")], false, &mut Vec::new()).unwrap();
+        assert_eq!(roots, vec![Some(occ("a")), Some(occ("d"))]);
     }
 
     /// A closed loop has no articulation, with a warning naming its joints; two anchors close one
