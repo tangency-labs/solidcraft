@@ -312,6 +312,7 @@ In the Send to Slicer dialog the setting shows as set by the organization. The p
       <string id="Slicer_creality">Creality Print</string>
       <string id="Slicer_elegoo">ElegooSlicer</string>
       <string id="Slicer_anycubic">AnycubicSlicerNext</string>
+      <string id="Slicer_flashforge">Flash Studio</string>
       <string id="Slicer_ideamaker">ideaMaker</string>
       <string id="Slicer_lychee">Lychee Slicer</string>
       <string id="Slicer_qidi">QIDI Studio</string>
