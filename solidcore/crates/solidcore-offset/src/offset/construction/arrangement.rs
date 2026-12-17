@@ -706,7 +706,7 @@ pub(super) fn repair_periodic_seam_uv_trims(k: &Kernel, brep: &mut Brep) -> Resu
                 if eus.len() < 3 {
                     continue;
                 }
-                let mut ends: Vec<Option<(Point3, Point3)>> = Vec::with_capacity(eus.len());
+                let mut ends: Vec<Option<(Point3, Point3)>> = Vec::new();
                 for &eu in &eus {
                     if let (Some(uvc), _) = eu1::uv_trim_curve(brep, eu)? {
                         let iv = uvc.natural_interval();
