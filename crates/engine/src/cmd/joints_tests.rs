@@ -7663,6 +7663,33 @@ fn joint_edit_keep_in_place_tolerates_solver_noise_on_constraints_and_reports_re
 }
 
 #[test]
+fn joint_edit_keep_in_place_refusal_shows_a_microradian_tilt_and_its_limit() {
+    // A new origin on B tilted by 5e-6 rad, about B's own origin: parallel enough for a rigid
+    // joint (1e-5 rad), but the parts would turn by more than the 1e-6 rad keep_in_place holds
+    // them to. The refusal gave "off by 0.0000 mm and 0.000°".
+    let mut s = two_cubes();
+    run(&mut s, "joint.create", json!({"type": "rigid", "name": "Stack", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}}));
+    let before_doc = s.doc.clone();
+    let b_origin = place(&s, "B", Vec3::new(0.0, 0.0, 0.0));
+    let err = s
+        .execute(
+            "joint.edit",
+            &json!({
+                "joint": "Stack",
+                "b": {"occurrence": "B", "point": [b_origin.x, b_origin.y, b_origin.z], "z": [0, 5e-6, 1], "x": [1, 0, 0]},
+                "keep_in_place": true
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(!err.contains("0.000°") && !err.contains("0.0000 mm"), "{err}");
+    assert!(err.contains("cannot hold the parts in place"), "{err}");
+    assert!(err.contains("by 5.00e-6 rad") && err.contains("over the 1e-6 rad limit"), "{err}");
+    assert!(err.contains("within the 1e-4 mm limit"), "{err}");
+    assert_eq!(s.doc, before_doc);
+}
+
+#[test]
 fn joint_edit_keep_in_place_refuses_incompatible_origins_overrides_and_expressions_atomically() {
     // 1. Perpendicular axis on Revolute refuses without mutating s.doc.
     {
