@@ -906,7 +906,7 @@ mod tests {
         h.frames_at_rest(2.0, 0.01);
         assert_eq!(h.app.agent.shown(h.app.now), 0.0, "gone after the minute and the fade");
         assert_eq!(h.app.agent.pos, Some(pos2(420.0, 380.0)), "it keeps its place");
-        assert_eq!(h.app.ui.agent_cursor.show, true, "the setting stays on");
+        assert!(h.app.ui.agent_cursor.show, "the setting stays on");
 
         h.call("ui.click", json!({"x": 500, "y": 400}));
         h.frames(4);
