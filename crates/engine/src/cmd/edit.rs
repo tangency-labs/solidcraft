@@ -3550,24 +3550,26 @@ fn newly_broken_in_history_with_left_out(
     if (before_doc.marker.is_none() && after_doc.marker.is_none()) || only_constraints_changed(before_doc, before, after_doc, after) {
         return newly_broken(before, after, &include_left_out);
     }
-    let whole = |doc: &solidcraft_doc::Document, model: &solidcraft_doc::Model| {
-        let mut doc = doc.clone();
-        doc.marker = None;
-        // A copy keeps nothing on its own: it keeps what the model keeps, so a delete checked
-        // ahead finds this build there when it runs (#9917).
-        let mut copy = model.clone();
-        copy.keep(model.kept());
-        copy.evaluate(&doc);
-        copy
-    };
     // Only a feature that fails after the change can be newly broken: when none does, the
     // history before it needn't be built again (#9917: each build ran every boolean after the
     // marker, half a minute on a large design).
-    let after = whole(after_doc, after);
+    let after = whole_history(after_doc, after);
     if after.results.iter().all(|r| r.error.is_none() && (!include_left_out(r.id) || r.state.pattern_left_out(r.id).is_empty())) {
         return Vec::new();
     }
-    newly_broken(&whole(before_doc, before), &after, &include_left_out)
+    newly_broken(&whole_history(before_doc, before), &after, &include_left_out)
+}
+
+/// `doc` built to the end of its history, the marker left out, on a copy of `model`.
+fn whole_history(doc: &solidcraft_doc::Document, model: &solidcraft_doc::Model) -> solidcraft_doc::Model {
+    let mut doc = doc.clone();
+    doc.marker = None;
+    // A copy keeps nothing on its own: it keeps what the model keeps, so a delete checked
+    // ahead finds this build there when it runs (#9917).
+    let mut copy = model.clone();
+    copy.keep(model.kept());
+    copy.evaluate(&doc);
+    copy
 }
 
 /// Whether `after_doc` differs from `before_doc` only in sketch constraints and dimensions (and
@@ -3658,6 +3660,47 @@ fn blend_across_join(old: &Document, next: &mut Document, after: &solidcraft_doc
     Some(())
 }
 
+/// `next` with the chamfer or fillet `id`, moved from `from` to `to`, on the body that owns its
+/// named edges there ([`blend_across_join`]), and `next`'s model rebuilt with it: when the blend
+/// built before the move, fails after it, and builds on that body. Judged over the whole history,
+/// as the move's check is, so a history marker that skips the blend changes nothing. `None` keeps
+/// the move as asked, the blend on the body it had: a transfer that does not build is never kept,
+/// even by a move made with `allow_errors`.
+fn blend_moved_across_join(
+    s: &Session,
+    next: &Document,
+    after: &solidcraft_doc::Model,
+    id: u64,
+    from: usize,
+    to: usize,
+) -> Option<(Document, solidcraft_doc::Model)> {
+    if !matches!(next.features.get(to)?.kind, FeatureKind::Chamfer { .. } | FeatureKind::Fillet { .. }) {
+        return None;
+    }
+    let rolled = s.doc.marker.is_some() || next.marker.is_some();
+    let builds = |m: &solidcraft_doc::Model| m.result(id).is_some_and(|r| r.error.is_none() && !r.skipped);
+    let whole;
+    let moved_whole = if rolled {
+        whole = whole_history(next, after);
+        &whole
+    } else {
+        after
+    };
+    if !moved_whole.result(id).is_some_and(|r| r.error.is_some()) {
+        return None;
+    }
+    let built = if rolled { builds(&whole_history(&s.doc, &s.model)) } else { builds(&s.model) };
+    if !built {
+        return None;
+    }
+    let mut moved = next.clone();
+    blend_across_join(&s.doc, &mut moved, moved_whole, from, to)?;
+    let mut rebuilt = after.clone();
+    rebuilt.evaluate(&moved);
+    let builds_now = if rolled { builds(&whole_history(&moved, &rebuilt)) } else { builds(&rebuilt) };
+    builds_now.then_some((moved, rebuilt))
+}
+
 pub(super) fn reorder(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "timeline.reorder";
     let id = feature_id(s, p.get("feature"), cmd)?;
@@ -3685,11 +3728,8 @@ pub(super) fn reorder(s: &mut Session, p: &Value) -> Result<Value> {
     // Everything in the history that evaluated before must still evaluate.
     let mut after = s.model.clone();
     after.evaluate(&next);
-    if after.result(id).is_some_and(|r| r.error.is_some())
-        && s.model.result(id).is_some_and(|r| r.error.is_none() && !r.skipped)
-        && blend_across_join(&s.doc, &mut next, &after, from, to).is_some()
-    {
-        after.evaluate(&next);
+    if let Some((moved, rebuilt)) = blend_moved_across_join(s, &next, &after, id, from, to) {
+        (next, after) = (moved, rebuilt);
     }
     let broken = newly_broken_in_history_with_left_out(&s.doc, &s.model, &next, &after, true);
     // `allow_errors`: made anyway, with what it broke said (#5962).
