@@ -17658,15 +17658,18 @@ fn left_sharp_note(blended: &Body, beyond: &kernel::Result<Vec<Vec<Vec3>>>, pick
         Ok(classes) => classes,
         Err(e) => return Some(unchecked(&e)),
     };
-    // For each edge still sharp, a point of it that lies on the result's boundary: the way to pick
-    // it in another blend without reading the whole topology.
+    // For each edge still sharp, the point of it on the result's boundary nearest the middle of its
+    // samples (the samples at its ends are the ones next to a vertex, where other edges are as
+    // near): the way to pick it in another blend without reading the whole topology.
     let mut start = 0;
     let mut sharp: Vec<Vec3> = Vec::new();
     for edge in beyond {
         let end = start + edge.len();
         let on_edge = classes.get(start..end).unwrap_or_default();
         start = end;
-        if let Some((at, _)) = edge.iter().zip(on_edge).find(|(_, c)| matches!(c, kernel::PointClass::OnBoundary)) {
+        let middle = edge.len() / 2;
+        let sharp_at = edge.iter().zip(on_edge).enumerate().filter(|(_, (_, c))| matches!(c, kernel::PointClass::OnBoundary));
+        if let Some((_, (at, _))) = sharp_at.min_by_key(|(k, _)| k.abs_diff(middle)) {
             sharp.push(*at);
         }
     }
@@ -37999,11 +38002,11 @@ mod chain_tests {
         );
         // A point on each edge left sharp, on the socket's rim (radius 3 about (20, 0, 5), in the plane y = 0), to pick it by.
         let points: Vec<Vec<f64>> =
-            points.split("; ").map(|p| p.trim_matches(|c| c == '(' || c == ')').split(", ").filter_map(|v| v.parse().ok()).collect()).collect();
+            points.split("; ").map(|p| p.trim_matches(['(', ')']).split(", ").filter_map(|v| v.parse().ok()).collect()).collect();
         assert_eq!(points.len(), 2, "{warning}");
         for p in &points {
             assert_eq!(p.len(), 3, "{warning}");
-            assert!(p[1].abs() < 1e-3 && ((p[0] - 20.0).hypot(p[2] - 5.0) - 3.0).abs() < 5e-3, "{p:?} is not on the rim: {warning}");
+            assert!(p[1].abs() < 1e-3 && ((p[0] - 20.0).det_hypot(p[2] - 5.0) - 3.0).abs() < 5e-3, "{p:?} is not on the rim: {warning}");
         }
         // A quarter of the rim rounded: about a quarter of the 1.05 mm³ the whole rim's round takes.
         assert!(removed < -0.15 && removed > -0.4, "{removed}");
