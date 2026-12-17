@@ -130,6 +130,26 @@ pub fn distance_along(origin: [f64; 3], direction: [f64; 3], point: [f64; 3]) ->
     vector::distance_along(point, origin, direction)
 }
 
+/// A chord of the line through `on` along `axis` that spans the projection of the box onto
+/// that line, with its midpoint nearest the box's centre.
+#[must_use]
+pub fn line_covering_box(
+    on: [f64; 3],
+    axis: [f64; 3],
+    low: [f64; 3],
+    high: [f64; 3],
+) -> Option<[[f64; 3]; 3]> {
+    let axis = directed_unit(axis)?;
+    let size = vector::sub(high, low);
+    let reach = vector::length(size);
+    let center = vector::add(low, vector::scaled(size, 0.5));
+    let middle = vector::add(on, vector::scaled(axis, distance_along(on, axis, center)));
+    let offset = vector::scaled(axis, reach);
+    let start = vector::sub(middle, offset);
+    let end = vector::add(middle, offset);
+    (reach > 0.0 && finite3(start) && finite3(end) && start != end).then_some([start, middle, end])
+}
+
 /// Whether `to` places a body as `from` does but for a turn about the line through `on` along
 /// `dir` (any length), both in the body's own frame: two points of that line `reach` apart stay
 /// within `tol` of where `from` put them, and a point `reach` off it stays as far from each of

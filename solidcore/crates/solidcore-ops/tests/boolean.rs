@@ -15129,3 +15129,83 @@ fn issue_32272_torus_cut_near_seam_meridian_at_scale_1000() {
         failures.join("\n")
     );
 }
+
+/// tangency-labs/solidcraft#33627: two pins of radius 0.07, 0.14 apart (tangent along a line),
+/// through the bottom of a 4 x 4 x 1 block, and a box 5e-6 off the side of one pin. Each pair
+/// unites into a valid body, but the union of all of them cuts the block's bottom face with
+/// three hole loops that touch: the pins' circles at their tangent point, the box's edge within
+/// the tolerance of one circle. In exact geometry that union is not a manifold body (the pins
+/// meet along a line); it came back with the right volume and the check failing (Face test 38,
+/// loops not disjoint). It is refused by name, never returned invalid, and the pairs still
+/// build.
+#[test]
+fn a_union_whose_face_loops_would_touch_is_refused_not_returned_invalid() {
+    let scene = || {
+        let block = make_box([-2.0, -2.0, 0.0], [4.0, 4.0, 1.0]).unwrap();
+        let p1 = solidcore_ops::make_cylinder([1.5, -0.07, -0.14], 0.07, 0.3).unwrap();
+        let p2 = solidcore_ops::make_cylinder([1.5, 0.07, -0.14], 0.07, 0.3).unwrap();
+        let q = make_box([1.5 + 0.07 + 5e-6, -0.12, -0.14], [0.1, 0.1, 0.3]).unwrap();
+        (block, p1, p2, q)
+    };
+    let valid = |b: &Body| b.check(CheckLevel::All).unwrap().is_valid();
+    let u = |a: Body, b: Body| boolean(a, b, BooleanOp::Union);
+    // every pair builds a valid body
+    let (block, p1, p2, q) = scene();
+    let pq = u(p1, q).unwrap().unwrap();
+    assert!(valid(&pq));
+    let bp = u(block, p2).unwrap().unwrap();
+    assert!(valid(&bp));
+    // the union of all is refused, or a valid body
+    match u(bp, pq) {
+        Err(Error::Refused { reason, .. }) => {
+            assert!(reason.contains("two loops touching"), "{reason}");
+        }
+        Ok(Some(r)) => assert!(valid(&r), "a union returned invalid"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The cube (-5,-5,-10)-(5,5,0) less the half-space below the plane z = s·y (a block turned
+/// atan(s) about the x axis): the wedge under the half of the top where y < 0, of volume
+/// 10 · 5 · 5s / 2 = 125 s, 5s thick at its end. The top lies within the tolerance of the
+/// plane over its whole face at these slopes, which the coincident-strip rule took for a
+/// coincident pair with the plane and gave no curve for their crossing. The cube's sides meet
+/// the plane in curves that end on that crossing, so they were left ending in nothing: at
+/// s = 2e-6 the cut was refused as an intersection loop left open, at 3e-6 the 1.5e-5-thick
+/// wedge came back empty. A strip is a coincident pair only between an edge of each face;
+/// a face lying in the other plane by itself keeps the crossing. Up to 2e-6 the wedge is
+/// no thicker than a zone tolerance and may be empty; from 3e-6 on it is built.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test operands, not ops computing geometry
+fn a_wedge_a_hair_steep_is_cut_or_empty_never_refused() {
+    all_fixes();
+    for s in [1e-6_f64, 2e-6, 3e-6, 4e-6, 6e-6, 1e-5, 1e-4, 1e-3] {
+        let cube = make_box([-5.0, -5.0, -10.0], [10.0, 10.0, 10.0]).unwrap();
+        let below = make_box([-20.0, -20.0, -30.0], [40.0, 40.0, 30.0]).unwrap();
+        let (sn, cs) = (det::sin(det::atan(s)), det::cos(det::atan(s)));
+        // rows: the images of x, y and z under the turn about x; row 3: no translation
+        below
+            .transform(&[
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, cs, sn, 0.0],
+                [0.0, -sn, cs, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ])
+            .unwrap();
+        let wedge = 125.0 * s;
+        match boolean(cube, below, BooleanOp::Subtract).unwrap() {
+            None => assert!(
+                s <= 2e-6,
+                "slope {s:e}: the wedge {wedge:e} came back empty"
+            ),
+            Some(w) => {
+                assert!(w.is_manifold_solid().unwrap(), "slope {s:e}");
+                let v = w.volume(1e-12).unwrap();
+                assert!(
+                    (v - wedge).abs() <= 1e-6 * wedge,
+                    "slope {s:e}: {v:e} against {wedge:e}"
+                );
+            }
+        }
+    }
+}

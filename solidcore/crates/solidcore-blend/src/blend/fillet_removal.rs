@@ -42,6 +42,11 @@
 //!   corner is where that edge's curve crosses the other tangent surface
 //!   (`corner_on_touching_side`), not the srf/srf/srf intersection, which is singular there
 //!   and finds no corner.
+//! - **A circular side edge running on (not upstream).** A side edge that is an arc and
+//!   stops short of the new corner runs on along its own circle where the corner lies on
+//!   it (a bottom round's arc on a wall, cut short by an upright round in a pocket's
+//!   corner), instead of the end and tangent faces' fitted intersection, which upstream
+//!   joins to the arc and the port cannot join to a circle.
 //! - **Ring fillets (not upstream).** [`delete_fillet_face`] hands a ring fillet to
 //!   [`ring::RingFilletRemoval`] (WR-605, the SolidCraft fork's tangency-labs/smlib
 //!   52bfef0; formerly `Kernel::fixes.fillet_removal_takes_ring_fillets`); upstream
@@ -281,6 +286,68 @@ fn null(what: &'static str) -> SolidError {
     SolidError::invalid_input(OP, what)
 }
 
+/// The side curve `side_curve` continued past its end at the corner (its high end when
+/// `high_end`) far enough to reach `corner`, its end span continued (the old part keeps its
+/// parameters: a line stays the line, a rational arc stays on its circle), and the drop of
+/// `corner` onto it.
+fn run_on_curve(
+    k: &Kernel,
+    side_curve: &Curve,
+    high_end: bool,
+    corner: Point3,
+    tol: f64,
+) -> Result<(Curve, Result<DroppedPoint>)> {
+    let curve_ivl = side_curve.natural_interval();
+    let end = if high_end {
+        curve_ivl.max()
+    } else {
+        curve_ivl.min()
+    };
+    let pv = side_curve.evaluate(k, end, 1, true, false)?;
+    let [p0, d1, ..] = pv.as_slice() else {
+        return Err(null("short evaluation"));
+    };
+    let (p0, d1) = (*p0, *d1);
+    let speed = d1.length();
+    // (`!(dSpeed > SM_EFF_ZERO)`: a NaN speed fails too)
+    if speed.is_nan() || speed <= EFF_ZERO {
+        return Err(stopped(RemovalStop::RunOnEndHasNoSpeed));
+    }
+    let side_part = own(
+        bspline_part_with_nurb(side_curve)?,
+        "the side curve's B-spline part was checked by the caller",
+    )?;
+    // The chord over the end speed reaches a line's corner at once; an arc's parameter
+    // slows as it runs on round its circle, so the reach doubles while the corner drops
+    // onto the run-on's very end (it lies farther on), a few times at most.
+    let mut reach = (p0.distance(corner) + 10.0 * tol) / speed;
+    let mut tries = 0;
+    loop {
+        let far = if high_end { end + reach } else { end - reach };
+        let Some(longer) = side_part.create_extended_curve(far, ContinuityType::CInfinity, true)?
+        else {
+            return Err(stopped(RemovalStop::CurveNotExtended));
+        };
+        let longer = Curve::from(longer);
+        let drop = longer.drop_point(
+            k,
+            &longer.natural_interval(),
+            corner,
+            None,
+            tol * 10.0,
+            Some(far),
+            SolverOperation::Minimize,
+        );
+        tries += 1;
+        let short = matches!(&drop, Ok(d) if d.success && d.distance > tol
+            && (d.parameter - far).abs() <= EFF_ZERO_SQRT * (1.0 + far.abs()));
+        if !short || tries >= 4 {
+            return Ok((longer, drop));
+        }
+        reach *= 2.0;
+    }
+}
+
 /// The corner dropped onto the side edge's run-on line (exact only, WR-606): the drop when it
 /// converged within `tol`; [`R::CornerOffSideLine`] when it converged farther away; a stop
 /// when the drop stopped or failed, which proves nothing about the line (#15034 rule 5; a
@@ -483,6 +550,12 @@ impl FilletRemoval {
         // Collect the two tangent edges, two end edges,
         // and the Faces across those edges.
         self.collect_fillet_topology(k, b)?;
+
+        // Not upstream: two planar tangent faces that are parallel (a round of half a turn
+        // between two walls, the end of a slot) never meet, so there is no sharp edge to put
+        // back; refused as such before the corner solve, which otherwise fails to find a
+        // corner that does not exist.
+        self.refuse_parallel_supports(k, b)?;
 
         // For both ends:
         for which_end in 0..2 {
@@ -814,6 +887,37 @@ impl FilletRemoval {
         Ok(())
     }
 
+    /// Not upstream: [`R::TangentSurfacesDoNotMeet`] where both tangent faces are planes that
+    /// are parallel within the removal's tolerance: across the whole body (the diagonal of its
+    /// vertices' box) one plane leans off the other by no more than the tolerance. The round
+    /// turns half a turn between them and no sharp edge exists. Planes that lean more meet,
+    /// however far off, and go on to the corner solve as before.
+    fn refuse_parallel_supports(&self, k: &Kernel, b: &Brep) -> Result<()> {
+        let tol = self.tol_3d;
+        let planes = [
+            face_surface(b, self.tan_face(0)?)?.is_planar(k, tol)?,
+            face_surface(b, self.tan_face(1)?)?.is_planar(k, tol)?,
+        ];
+        if !planes.iter().all(|p| p.is_planar) {
+            return Ok(());
+        }
+        let [Ok(n0), Ok(n1)] = planes.map(|p| p.normal.unitize()) else {
+            return Ok(());
+        };
+        let mut lo = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+        let mut hi = Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for &v in b.vertex_list() {
+            let p = b.vertex(v)?.point;
+            lo = Point3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
+            hi = Point3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
+        }
+        let size = lo.distance(hi);
+        if size.is_finite() && n0.cross(n1).length() * size <= tol {
+            return Err(refused(R::TangentSurfacesDoNotMeet));
+        }
+        Ok(())
+    }
+
     /// `CalcNewCornerVertices(lWhichEnd)`: the srf/srf/srf intersection of the end face
     /// with the two tangent faces at `which_end` (the surfaces evaluated out of bounds,
     /// their domains expanded): the new corner, its tolerance and its UV positions.
@@ -1090,50 +1194,52 @@ impl FilletRemoval {
                 self.not_exact = decided;
                 return Err(curved_side_edge(decided, drop_err));
             }
-            let curve_ivl = side_curve.natural_interval();
-            let end = if high_end {
-                curve_ivl.max()
-            } else {
-                curve_ivl.min()
-            };
-            let pv = side_curve.evaluate(k, end, 1, true, false)?;
-            let [p0, d1, ..] = pv.as_slice() else {
-                return Err(null("short evaluation"));
-            };
-            let (p0, d1) = (*p0, *d1);
-            let speed = d1.length();
-            // (`!(dSpeed > SM_EFF_ZERO)`: a NaN speed fails too)
-            if speed.is_nan() || speed <= EFF_ZERO {
-                return Err(stopped(RemovalStop::RunOnEndHasNoSpeed));
-            }
-            let reach = (p0.distance(new_vtx_pt) + 10.0 * tol) / speed;
-            let far = if high_end { end + reach } else { end - reach };
-            let side_part = own(
-                bspline_part_with_nurb(&side_curve)?,
-                "the side curve's B-spline part was checked above",
-            )?;
-            let Some(longer) =
-                side_part.create_extended_curve(far, ContinuityType::CInfinity, true)?
-            else {
-                return Err(stopped(RemovalStop::CurveNotExtended));
-            };
-            let longer = Curve::from(longer);
-            let guess = far;
-            let drop = longer.drop_point(
-                k,
-                &longer.natural_interval(),
-                new_vtx_pt,
-                None,
-                tol * 10.0,
-                Some(guess),
-                SolverOperation::Minimize,
-            );
+            let (longer, drop) = run_on_curve(k, &side_curve, high_end, new_vtx_pt, tol)?;
             self.corner_mut(which_end, which_side)?.new_side_curve = Some(longer);
             let d = run_on_drop(drop, tol)?;
             stat_ok = true;
             success = d.success;
             crv_param = d.parameter;
             crv_dist = d.distance;
+        }
+
+        // Not upstream: a circular side edge too short to reach the new corner runs on along
+        // its own circle where the corner lies on it (a round's arc on a wall, cut short by
+        // the round removed here, whose end face touches the other tangent face). The end
+        // and tangent faces' intersection would be a fitted curve that cannot be joined to
+        // the arc; the circle itself is exact. Its UV trims are made anew at the end of
+        // DoRemoval. A corner off the circle takes the intersection as before.
+        if !(self.exact_only || (stat_ok && success && crv_dist <= tol)) {
+            if let Some(side) = side_edge {
+                let side_curve = edge_curve(b, side)?.clone();
+                if bspline_part(&side_curve).is_some()
+                    && crate::curve::ellipse::Ellipse::is_nurb_curve_circle(k, &side_curve, None)?
+                        .is_some()
+                {
+                    let (longer, drop) = run_on_curve(k, &side_curve, high_end, new_vtx_pt, tol)?;
+                    match drop {
+                        Ok(d) if d.success && d.distance <= tol => {
+                            let ivl = edge::interval(b, side)?;
+                            let (t0, t1) = if high_end {
+                                (ivl.min(), d.parameter)
+                            } else {
+                                (d.parameter, ivl.max())
+                            };
+                            if !(t0.is_finite() && t1.is_finite() && t0 < t1) {
+                                return Err(stopped(RemovalStop::SideEdgeDropStopped));
+                            }
+                            let corner = self.corner_mut(which_end, which_side)?;
+                            corner.new_side_curve = Some(longer);
+                            corner.new_side_edge_param = d.parameter;
+                            corner.new_side_edge_extension_3d = None;
+                            corner.rebuild_side_uvs = true;
+                            return Ok(());
+                        }
+                        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                        _ => {}
+                    }
+                }
+            }
         }
 
         if stat_ok && success && crv_dist <= tol {
