@@ -162,6 +162,24 @@ pub fn reframe_link_sketch_placements(sketch: &mut Sketch, author: &crate::Mat, 
     Ok(())
 }
 
+/// A sketch in the root reads every source at its live placement. A sketch that is moved or pasted
+/// there gives up the relationships captured in the part it came from. A link made on one placement
+/// of a part keeps reading that placement, now from the root. `author` takes the sketch's old frame
+/// to the root, and `came_along` tells the links whose source is now in the root too: that source
+/// has left the placement the link names.
+pub fn release_link_sketch_placements(sketch: &mut Sketch, author: &crate::Mat, came_along: impl Fn(&Link) -> bool) {
+    for link in &mut sketch.links {
+        // While a link holds captured frames, its geometry was last read with them.
+        let pins = std::mem::take(&mut link.sketch_placements);
+        if came_along(link) {
+            link.placement = None;
+        } else if let Some(placement) = &mut link.placement {
+            placement.author.clear();
+            placement.seen = pins.first().map(|pin| pin.placement).or(placement.seen).map(|seen| crate::mat_mul(author, &seen));
+        }
+    }
+}
+
 /// `st` is already in the author's current frame. Correct only the source planes read by this
 /// link, from their current relative placement to the one captured with the link. Their solved
 /// curves and points remain live. Each link starts from `st`, so separately picked contexts do
@@ -1563,7 +1581,7 @@ fn first_hits(
 fn joined_wires(curves: Vec<(solidcraft_kernel::api::record::brep::Curve, [f64; 2])>, tol: f64) -> Result<(Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>)> {
     let (mut wires, mut exact): (Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>) = (Vec::new(), Vec::new());
     for (curve, interval) in curves {
-        let pts = crate::kernel::piece_points(&crate::kernel::PathPiece::Spans(crate::kernel::curve_path(&curve, interval)?));
+        let pts = crate::kernel::piece_points(&crate::kernel::PointPiece::Spans(crate::kernel::curve_path(&curve, interval)?));
         if pts.is_empty() {
             continue;
         }
@@ -2912,7 +2930,7 @@ fn merge_family_lines(geom: Vec<LinkGeom>) -> Result<Vec<LinkGeom>> {
     };
     let scale = geom.iter().filter_map(&ends).flat_map(|(a, b)| [a.len(), b.len()]).fold(1., f64::max);
     let tol = scale * f64::EPSILON * 512.;
-    let stations = solidcraft_kernel::endpoint_incidence::EndpointIncidence2::new(
+    let stations = cad_geom::endpoint_incidence::EndpointIncidence2::new(
         geom.iter().enumerate().filter_map(|(index, curve)| ends(curve).map(|(a, b)| (index, [a, b]))),
         tol,
     );
