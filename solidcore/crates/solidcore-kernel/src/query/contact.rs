@@ -1170,6 +1170,12 @@ fn signed_depth_at(
         if *tested >= MAX_PAIRS {
             break;
         }
+        // A trimmed plane cannot supply a closer witness than its support.
+        if matches!(face.surface.kind(), SurfaceKind::Plane(plane)
+            if plane_distance_lower_bound(plane, point).is_some_and(|lower| lower >= upper))
+        {
+            continue;
+        }
         *tested += 1;
         if let Some((near, _)) = closest_on(k, target, face, point, false)? {
             upper = upper.min(depth_distance_up(point, near));
