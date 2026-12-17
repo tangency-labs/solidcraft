@@ -1,0 +1,1 @@
+make: a face a region split leaves unconnected to the new shell is placed by a point of it clear of that shell, not by one within the tolerance of it (#33626: a touching ball's material lost)
