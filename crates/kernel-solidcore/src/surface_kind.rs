@@ -290,6 +290,10 @@ fn find_torus(eval: &RecordSurfaceEval, u0: f64, u1: f64, v0: f64, v1: f64, tol:
     if !(major.is_finite() && minor.is_finite() && major > 0.0 && minor > 0.0) {
         return None;
     }
+    // Each point is the tube's radius from the ring on its own side of the axis, or, on a tube
+    // wider than its ring (a turned barrel's lemon-shaped side, #34092), from the ring across the
+    // axis: one or the other for every point of the face.
+    let mut across: Option<bool> = None;
     for i in 0..=3 {
         let s = s0 + (s1 - s0) * (i as f64) / 3.0;
         for j in 0..=3 {
@@ -299,11 +303,22 @@ fn find_torus(eval: &RecordSurfaceEval, u0: f64, u1: f64, v0: f64, v1: f64, tol:
             let h = to_axis.dot(axis);
             let radial = to_axis - axis * h;
             let d = radial.len();
-            let dist = ((d - major).det_powi(2) + h.det_powi(2)).sqrt();
-            if (dist - minor).abs() > tol * 5.0 {
+            let near = ((d - major).det_powi(2) + h.det_powi(2)).sqrt();
+            let far = ((d + major).det_powi(2) + h.det_powi(2)).sqrt();
+            let on = |dist: f64| (dist - minor).abs() <= tol * 5.0;
+            let this = match (on(near), on(far)) {
+                (true, false) => false,
+                (false, true) => true,
+                (true, true) => continue,
+                (false, false) => return None,
+            };
+            if *across.get_or_insert(this) != this {
                 return None;
             }
         }
+    }
+    if across == Some(true) && minor <= major {
+        return None;
     }
     Some(FaceSurface::Torus { center, axis, major, minor })
 }
@@ -945,6 +960,31 @@ mod tests {
         assert_eq!(tori.len(), 1, "found: {tori:?}");
         assert!((tori[0].0 - 3.0).abs() < 1e-3, "major radius: {:?}", tori[0].0);
         assert!((tori[0].1 - 2.0).abs() < 1e-3, "minor radius: {:?}", tori[0].1);
+    }
+
+    /// #34092: a barrel turned from an arc of radius 24 whose centre lies 10 past the axis has a
+    /// lemon-shaped side, held as a rational surface of revolution: it is the torus of ring radius
+    /// 10 and tube radius 24 about the turning axis, read from the ring across the axis.
+    #[test]
+    fn a_turned_barrels_side_is_a_torus_wider_than_its_ring() {
+        use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+        let (radius, centre, half) = (24.0_f64, -10.0_f64, 13.4_f64);
+        let angle = (half / radius).det_asin();
+        let end = centre + radius * angle.det_cos();
+        let segs = vec![
+            Seg2::Line { a: Vec2::ZERO, b: Vec2::new(end, 0.0) },
+            Seg2::Arc { center: Vec2::new(centre, half), radius, start: -angle, sweep: 2.0 * angle },
+            Seg2::Line { a: Vec2::new(end, 2.0 * half), b: Vec2::new(0.0, 2.0 * half) },
+            Seg2::Line { a: Vec2::new(0.0, 2.0 * half), b: Vec2::ZERO },
+        ];
+        let region = Region2 { outer: Loop2 { segs }, holes: vec![] };
+        let plane = Plane::new(Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0)).unwrap();
+        let barrel = crate::revolve(&plane, &[region], Vec2::ZERO, Vec2::new(0.0, 1.0), std::f64::consts::TAU).unwrap().pop().unwrap();
+        let tori: Vec<FaceSurface> =
+            (0..barrel.face_count()).filter_map(|f| face_surface(&barrel, f)).filter(|s| matches!(s, FaceSurface::Torus { .. })).collect();
+        let [FaceSurface::Torus { center, axis, major, minor }] = tori[..] else { panic!("{tori:?}") };
+        assert!((major - 10.0).abs() < 1e-6 && (minor - 24.0).abs() < 1e-6, "{major} {minor}");
+        assert!(center.dist(Vec3::new(0.0, 0.0, half)) < 1e-6 && axis.vec().dot(Vec3::new(0.0, 0.0, 1.0)).abs() > 1.0 - 1e-9, "{center:?} {axis:?}");
     }
 
     /// #24340: a cylinder's faces are one cylinder of its radius and two planes; a face past the
