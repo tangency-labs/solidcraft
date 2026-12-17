@@ -3910,7 +3910,7 @@ const VERTEX_TOLERANCE: f64 = 1e-6;
 /// A picked face's edges but its seams and its smooth joins with a round, which leave nothing to
 /// fillet. The Fillet dialog asks at every frame, so which edges are smooth is remembered with the
 /// body ([`solidcraft_engine::doc::ModelBody::smooth_edges`]).
-fn face_round_edges(b: &solidcraft_engine::doc::ModelBody, face: usize) -> Vec<usize> {
+pub(crate) fn face_round_edges(b: &solidcraft_engine::doc::ModelBody, face: usize) -> Vec<usize> {
     let m = b.mesh();
     let edges: Vec<usize> = m
         .face_edges(u32::try_from(face).unwrap_or(u32::MAX))
@@ -13904,6 +13904,21 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                         input.items.push(sel);
                     }
                 }
+            }
+            // Faces alone: the start was at an end of the first edge the first face rounds, as
+            // the dialog sends it, and at its last point with the ends swapped (#34073). Without
+            // this, OK on an unchanged edit would move a swapped start to the other end.
+            let first_face_end = sels(&d, 0).iter().find_map(|x| match x {
+                Sel::Face { body, index, .. } => crate::open_meshing::session_world(s)
+                    .body(body)
+                    .and_then(|b| face_round_edges(b, *index).into_iter().find_map(|e| b.mesh().edges.get(e).and_then(|p| p.last().copied()))),
+                _ => None,
+            });
+            if let FeatureKind::Fillet { style: FilletStyle::Variable { start, .. } | FilletStyle::Spline { start, .. }, .. } = &f.kind
+                && edges.is_empty()
+                && let Some(last) = first_face_end
+            {
+                d.extra.insert("swap_ends".into(), json!(last.dist(start.0) < 1e-6));
             }
             d.chain_applied = false;
             d

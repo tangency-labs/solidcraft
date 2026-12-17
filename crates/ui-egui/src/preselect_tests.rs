@@ -2604,6 +2604,28 @@ fn variable_and_spline_fillets_on_a_picked_face_take_a_start_end() {
     }
 }
 
+/// #34073: a face-only variable fillet saved with its ends swapped opens with Swap Ends on, so
+/// OK on an unchanged edit keeps its start rather than moving it to the edge's other end.
+#[test]
+fn a_face_only_variable_fillet_keeps_its_swapped_start_when_edited() {
+    let mut app = boxed();
+    let top = face(&app, Vec3::new(20.0, 15.0, 20.0));
+    let mut d = start(&mut app, vec![top], "solid.fillet");
+    if let Kind::Fillet { radius, .. } = &mut d.kind {
+        *radius = "1 mm".into();
+    }
+    d.extra.insert("type".into(), json!("variable"));
+    d.extra.insert("radius2".into(), json!("3 mm"));
+    d.extra.insert("swap_ends".into(), json!(true));
+    let sent = apply_commands(&app, &d).unwrap().remove(0).1["start"].clone();
+    assert!(sent.is_array(), "{sent}");
+    let id = apply(&mut app, &d);
+    let e = crate::dialogs::for_feature(&app, id, None).unwrap();
+    assert_eq!(e.extra.get("swap_ends"), Some(&json!(true)), "the saved start is the swapped end");
+    let p = apply_commands(&app, &e).unwrap().remove(0).1;
+    assert_eq!(p["params"]["start"], sent, "{p}");
+}
+
 /// Use an actual mesh point, as a viewport pick does; analytic cylinder points need not lie
 /// on the display mesh's facets.
 pub(crate) fn thread_face(app: &SolveApp, body: &str) -> Sel {
