@@ -13,7 +13,7 @@ use solidcore::geom::tol::{brep_zone_tol_3d, size_estimate_to_zone_tol_3d, Small
 use solidcore::geom::vector3d::Point3;
 use solidcore::kernel::Kernel;
 use solidcore::mass::integrator::properties::region_material;
-use solidcore::query::brep::{face_hits, BrepClassifier, Ray};
+use solidcore::query::brep::{face_hits_kept, BrepClassifier, KeptRays, Ray};
 use solidcore::query::face::p1 as face_p1;
 use solidcore::surface::surface::SurfaceKind;
 use solidcore::topology::{Brep, FaceId};
@@ -50,6 +50,8 @@ pub struct Probe<'s> {
     order: &'s Order,
     index: Option<HashMap<FaceId, usize>>,
     rays: usize,
+    /// The body's queries the rays share ([`KeptRays`]): its cache is built once a session.
+    kept: KeptRays,
 }
 
 fn p3(p: [f64; 3]) -> Point3 {
@@ -74,7 +76,7 @@ impl Probe<'_> {
     pub fn ray_hits(&mut self, origin: [f64; 3], direction: [f64; 3]) -> Option<Vec<ProbeHit>> {
         self.rays = self.rays.saturating_add(1);
         let ray = Ray::new(p3(origin), p3(direction)).ok()?;
-        let hits = face_hits(self.k, self.b, ray).ok()?;
+        let hits = face_hits_kept(self.k, self.b, ray, &mut self.kept).ok()?;
         let order = self.order;
         let index = self.index.get_or_insert_with(|| {
             order
@@ -239,6 +241,7 @@ impl Body {
                 order,
                 index: None,
                 rays: 0,
+                kept: KeptRays::default(),
             }));
             Ok(())
         })?;
