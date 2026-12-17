@@ -26,7 +26,7 @@ use crate::schema::edit::{DimensionsOnClick, DimensionsOnClickParams};
 use crate::schema::select::{
     EdgeConvexity, EdgeLoopParams, EdgeLoopResult, ParallelEdgesParams, PartialPick, SameLookParams, SelectAllParams, SelectClearParams,
     SelectClearResult, SelectFilterParams, SelectFilterResult, SelectInvertParams, SelectItem, SelectMode, SelectSetParams, SelectSetResult,
-    SharpEdgesParams, read_item,
+    SharpEdgesParams, SharpEdgesResult, UnclassifiedEdge, read_item,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, PickMode, Result, Sel, Session, Snapshot};
@@ -313,8 +313,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .doc_only()
         .contract(&SHARP_EDGES_CONTRACT)
-        .output(output_schema_for::<SelectSetResult>)
-        .params("angle_deg?: 1…179 (default 30), body?: solid body name (default: every shown solid body), add?: bool, convexity?: convex | concave | any (default any: convex takes the outward corners only, the edges to break or round, concave the inward ones) → selects the edges whose faces' normals turn by more than angle_deg, measured on the exact surfaces; tangent edges never"),
+        .output(output_schema_for::<SharpEdgesResult>)
+        .params("angle_deg?: 1…179 (default 30), body?: solid body name (default: every shown solid body), add?: bool, convexity?: convex | concave | any (default any: convex takes the outward corners only, the edges to break or round, concave the inward ones; sharp edges that bound no two distinct faces are in neither and come back as unclassified: [{body, edge}]) → selects the edges whose faces' normals turn by more than angle_deg, measured on the exact surfaces; tangent edges never"),
     CommandSpec::new("select.edge_loop", "Select Edge Loop", crate::checked!("select.edge_loop", select_edge_loop))
         .icon("select")
         .noundo()
@@ -3038,25 +3038,35 @@ fn select_sharp_edges(s: &mut Session, p: &Value) -> Result<Value> {
     let tolerances = crate::kernel::ContinuityTolerances { angle_deg: TANGENT_DEG, ..Default::default() };
     let convexity = request.convexity.unwrap_or(EdgeConvexity::Any);
     let mut items = Vec::new();
+    let mut unclassified = Vec::new();
     for body in bodies {
         let report = crate::kernel::seam_diagnostics(&body.body, &[], crate::kernel::DEFAULT_SAMPLES, tolerances)?;
-        // The edges that turn outward by more than the threshold, from the exact faces: the sharp
-        // edges that are not among them are the inward ones.
-        let outward: Option<std::collections::HashSet<usize>> = (convexity != EdgeConvexity::Any).then(|| {
+        // The edges that turn outward, from the exact faces, at the least angle that is no tangent
+        // (the threshold itself is applied to `worst` below, on the continuity analysis's points):
+        // the sharp edges that are not among them are the inward ones.
+        let query = (convexity != EdgeConvexity::Any).then(|| solidcraft_kernel::query::Query::of(&body.body));
+        let outward: Option<std::collections::HashSet<usize>> = query.as_ref().map(|q| {
             let accept = (body.body.ray_tolerance().max(body.body.size() * 1e-9) * 10.0).max(1e-9);
-            solidcraft_kernel::query::Query::of(&body.body)
-                .sharp_convex_edges(angle.max(TANGENT_DEG).to_radians(), accept)
-                .into_iter()
-                .map(|(edge, _)| edge)
-                .collect()
+            q.sharp_convex_edges(TANGENT_DEG.to_radians(), accept).into_iter().map(|(edge, _)| edge).collect()
         });
         for seam in &report.seams {
             let worst = seam.normal_angle_deg.value;
             if seam.order.is_none() || !(worst > angle.max(TANGENT_DEG)) {
                 continue;
             }
-            if outward.as_ref().is_some_and(|set| set.contains(&seam.edge) != (convexity == EdgeConvexity::Convex)) {
-                continue;
+            if let (Some(set), Some(q)) = (&outward, &query) {
+                let outward = set.contains(&seam.edge);
+                // An edge not between two distinct faces is neither outward nor inward.
+                let mut faces = q.edge_faces(seam.edge);
+                faces.sort_unstable();
+                faces.dedup();
+                if !outward && faces.len() != 2 {
+                    unclassified.push(UnclassifiedEdge { body: body.name.clone(), edge: seam.edge });
+                    continue;
+                }
+                if outward != (convexity == EdgeConvexity::Convex) {
+                    continue;
+                }
             }
             let Some(point) = seam.points.get(seam.points.len() / 2) else { continue };
             items.push(Sel::Edge { body: body.name.clone(), index: seam.edge, point: *point });
@@ -3073,7 +3083,13 @@ fn select_sharp_edges(s: &mut Session, p: &Value) -> Result<Value> {
             |body: &str, index: usize| s.selection.iter().any(|x| matches!(x, Sel::Edge { body: b, index: i, .. } if b == body && *i == index));
         items.retain(|x| !matches!(x, Sel::Edge { body, index, .. } if picked(body, *index)));
     }
-    select_set(s, &json!({"items": items, "add": add}))
+    let mut reply = select_set(s, &json!({"items": items, "add": add}))?;
+    if !unclassified.is_empty()
+        && let Some(map) = reply.as_object_mut()
+    {
+        map.insert("unclassified".into(), serde_json::to_value(&unclassified).map_err(|e| bad(CMD, e.to_string()))?);
+    }
+    Ok(reply)
 }
 
 /// `select.edge_loop`: the loop of edges around one of an edge's faces, from the body's exact
