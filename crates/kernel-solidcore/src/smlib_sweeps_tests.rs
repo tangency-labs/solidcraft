@@ -287,6 +287,32 @@ fn a_twist_past_what_the_stations_follow_is_refused() {
     let ctl = crate::SweepOptions { twist: 12.0 * PI, ..Default::default() };
     let b = smlib_sweeps::sweep_controlled(&plane(25.0), &numbered(&square(4.0)), &quarter(25.0), &ctl).unwrap();
     close(volume(&b), 64.0 * 25.0 * FRAC_PI_2, 1e-6, "twisted six turns at the most stations");
+    // 2048 whole turns in 40: a few stations would each see the square as drawn.
+    let up = [crate::PathSeg::Line { a: Vec3::ZERO, b: Vec3::new(0.0, 0.0, 40.0) }];
+    let ctl = crate::SweepOptions { twist: 2048.0 * TAU, ..Default::default() };
+    assert!(smlib_sweeps::sweep_controlled(&Plane::XY, &numbered(&square(2.0)), &up, &ctl).is_err());
+}
+
+/// A path that turns more than the most stations give a degree each is no twist: a square held
+/// parallel along 32 arcs of 75 degrees, to and fro, does not turn at all.
+#[test]
+fn a_parallel_sweep_along_a_long_winding_path_still_builds() {
+    let (r, turn) = (10.0, 75f64.to_radians());
+    let (mut at, mut heading) = (Vec3::ZERO, 0.0f64);
+    let mut path = Vec::new();
+    for i in 0..32 {
+        // Heading off -Z towards +X, then back.
+        let sense = if i % 2 == 0 { 1.0 } else { -1.0 };
+        let toward = Vec3::new(heading.det_cos(), 0.0, heading.det_sin()) * sense;
+        let center = at + toward * r;
+        path.push(crate::PathSeg::Arc { a: at, center, axis: -Vec3::Y * sense, angle: turn });
+        heading += sense * turn;
+        at = center + Vec3::new(-heading.det_cos(), 0.0, -heading.det_sin()) * (sense * r);
+    }
+    let square = region(Loop2::polygon(&[Vec2::new(-2.0, -2.0), Vec2::new(2.0, -2.0), Vec2::new(2.0, 2.0), Vec2::new(-2.0, 2.0)]));
+    let ctl = crate::SweepOptions { orientation: crate::SweepOrientation::Parallel, scale: 1.01, ..Default::default() };
+    let b = smlib_sweeps::sweep_controlled(&Plane::XY, &numbered(&square), &path, &ctl).unwrap();
+    close(volume(&b), 4995.160523479151, 1e-6, "parallel, along the winding path");
 }
 
 /// A half turn carries the square's smooth knot across the side of the stock.

@@ -2378,31 +2378,36 @@ mod imp {
         Ok(Some(hi))
     }
 
-    /// Refuses a sweep that turns its section (`turn`: the path's turning and the `twist`, in
-    /// radians) too fast for [`MAX_STATIONS`] stations to keep its volume within a millionth (see
-    /// [`station_tolerance`]). Half a turn or more from one station to the next says nothing of
-    /// what lies between them; short of that the skin through the most stations is measured half
-    /// way along each span, where `maps_for` gives the exact stations (not for rails, `None`).
+    /// Whether `twist` (in radians) alone asks for more stations, one a degree, than a sweep
+    /// takes. The path's own turning does not count: a section held parallel does not turn
+    /// with it.
+    fn twist_past_the_cap(twist: f64) -> bool {
+        twist.abs() > MAX_STATIONS as f64 * std::f64::consts::PI / 180.0
+    }
+
+    /// Refuses a sweep whose `twist` turns its section too fast for [`MAX_STATIONS`] stations to
+    /// keep its volume within a millionth (see [`station_tolerance`]). Half a turn or more from
+    /// one station to the next says nothing of what lies between them; short of that the skin
+    /// through the most stations is measured half way along each span, where `maps_for` gives the
+    /// exact stations (not for rails, `None`). `asked` is the whole sweep's twist, to name.
     fn within_stations(
         c: &[Curve],
         loops: &[usize],
         tol: f64,
-        turn: f64,
         twist: f64,
+        asked: f64,
         maps_for: Option<&dyn Fn(usize) -> Result<Vec<Affine>>>,
     ) -> Result<()> {
-        let most = MAX_STATIONS as f64;
-        if turn <= most * std::f64::consts::PI / 180.0 {
+        if !twist_past_the_cap(twist) {
             return Ok(());
         }
         let refused = || {
             KernelError::Invalid(format!(
-                "can't sweep: the section turns {:.0}° along the path (a twist of {:.0}°), too fast to follow to a millionth of the volume; twist it less",
-                turn.to_degrees(),
-                twist.to_degrees()
+                "can't sweep: a twist of {:.0}° turns the section too fast to follow to a millionth of the volume; twist it less",
+                asked.to_degrees()
             ))
         };
-        if !(turn < most * std::f64::consts::PI) {
+        if !(twist.abs() < MAX_STATIONS as f64 * std::f64::consts::PI) {
             return Err(refused());
         }
         let Some(maps_for) = maps_for.filter(|_| tol > 0.0) else { return Ok(()) };
@@ -2452,10 +2457,12 @@ mod imp {
             let s0 = st.first().ok_or_else(|| KernelError::Invalid("sweep path".into()))?.at;
             Ok(st.iter().map(|s| Affine { m: s.m.map(p), t: p(s.at - s.apply(s0)) }).collect())
         };
-        let chosen = if rail_points == 0 { fewest_stations(&c, &loops, tol, n, &exact)? } else { None };
+        // A twist past the cap can turn whole turns between the stations of a lower count, which
+        // then measures as good: no fewer are tried.
+        let chosen = if rail_points == 0 && !twist_past_the_cap(ctl.twist) { fewest_stations(&c, &loops, tol, n, &exact)? } else { None };
         if chosen.is_none() {
             let exact: Option<&dyn Fn(usize) -> Result<Vec<Affine>>> = if rail_points == 0 { Some(&exact) } else { None };
-            within_stations(&c, &loops, tol, turn, ctl.twist, exact)?;
+            within_stations(&c, &loops, tol, ctl.twist, ctl.twist, exact)?;
         }
         // The stations the count was measured on, or the count the turn asks.
         let (pts, tangents) = path_samples(path, chosen.map_or(n, |m| m * FINER))?;
@@ -2619,10 +2626,11 @@ mod imp {
                 let st = crate::sweep_path::controlled_stations(&pose, &pts, &tangents, &[], &run_ctl)?;
                 Ok(st.iter().map(|s| affine_after(&Affine { m: s.m.map(p), t: p(s.at - s.apply(a0)) }, &at_start)).collect())
             };
-            let chosen = if run_ctl.rails.is_empty() { fewest_stations(&c, &loops, tol, n, &exact)? } else { None };
+            let fewer = run_ctl.rails.is_empty() && !twist_past_the_cap(run_ctl.twist);
+            let chosen = if fewer { fewest_stations(&c, &loops, tol, n, &exact)? } else { None };
             if chosen.is_none() {
                 let exact: Option<&dyn Fn(usize) -> Result<Vec<Affine>>> = if run_ctl.rails.is_empty() { Some(&exact) } else { None };
-                within_stations(&c, &loops, tol, turn, ctl.twist, exact)?;
+                within_stations(&c, &loops, tol, run_ctl.twist, ctl.twist, exact)?;
             }
             let (pts, tangents) = path_samples(segs, chosen.map_or(n, |m| m * FINER))?;
             let st = crate::sweep_path::controlled_stations(&pose, &pts, &tangents, &[], &run_ctl)?;
