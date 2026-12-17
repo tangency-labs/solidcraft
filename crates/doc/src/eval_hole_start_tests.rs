@@ -602,6 +602,8 @@ fn hole_reference_frame_ignores_display_tessellation() {
     assert_eq!(exact.place(at, &[3.0, 2.0]).unwrap(), Vec3::new(2.0, 3.0, 10.0));
 }
 
+// The loft is built by the shipped kernel, which the kernel stub build leaves out.
+#[cfg(feature = "solidcore")]
 #[test]
 fn hole_reference_frame_straight_spline_on_loft() {
     let outline = Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(20.0, 0.0), Vec2::new(20.0, 16.0), Vec2::new(0.0, 16.0)]);
