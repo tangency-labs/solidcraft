@@ -25,7 +25,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("selection.delete", "De
     .contract(&DELETE_CONTRACT)
     .output(output_schema_for::<SelectionDeleteResult>)
     .params(
-        "items?: [selection items]; components?, occurrences?, canvases?, point_clouds?, joints?: [ids or names] (an occurrence goes alone while its component has others; a component's last occurrence takes the component with it, with its subcomponents, occurrences and features, as component.delete does);preserve_projection_link?: bool (default false, passed to sketch.delete including dry_run); dry_run?: bool → deleted, emptied_ink_sketches (if any), deleted_occurrences (if any: [{occurrence, name}], those asked for and those their component took), deleted_joints, would_fail, skipped (one undo step). With a drawing open, items are its views, annotations (feature control frames and datum features too), tables, placed symbols and placed images ({type: drawing, drawing, object}); each view takes its annotations and placed symbols with it; a view with views projected or cut from it is refused, naming them, unless they are in items or contents: delete takes them too → views, dimensions, balloons, notes, tables, centre_marks, centre_lines, centre_circles, tags, placed_symbols, sketches, fills, images?, feature_frames?, datum_features?: [the ids that went], deleted: the names of the views that went with those asked for",
+        "items?: [selection items]; components?, occurrences?, canvases?, point_clouds?, joints?: [ids or names] (an occurrence goes alone while its component has others; a component's last occurrence takes the component with it, with its subcomponents, occurrences and features, as component.delete does);preserve_projection_link?: bool (default false, passed to sketch.delete including dry_run); dry_run?: bool → deleted, emptied_ink_sketches (if any), deleted_occurrences (if any: [{occurrence, name}], those asked for and those their component took), deleted_joints, would_fail, would_fail_joints (if any: names of joints and mates that solved and now cannot, a lost face or origin), skipped (one undo step). With a drawing open, items are its views, annotations (feature control frames and datum features too), tables, placed symbols and placed images ({type: drawing, drawing, object}); each view takes its annotations and placed symbols with it; a view with views projected or cut from it is refused, naming them, unless they are in items or contents: delete takes them too → views, dimensions, balloons, notes, tables, centre_marks, centre_lines, centre_circles, tags, placed_symbols, sketches, fills, images?, feature_frames?, datum_features?: [the ids that went], deleted: the names of the views that went with those asked for",
     )];
 
 /// Run another command's body inside this one (so the whole delete is one undo step).
@@ -121,6 +121,7 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
             deleted_joints: Vec::new(),
             bodies: Vec::new(),
             would_fail: Vec::new(),
+            would_fail_joints: Vec::new(),
             skipped: Vec::new(),
             views: None,
             dimensions: None,
@@ -277,6 +278,7 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
         deleted_joints: Vec::new(),
         bodies: Vec::new(),
         would_fail: Vec::new(),
+        would_fail_joints: Vec::new(),
         skipped: Vec::new(),
         views: Some(listed(&gone.views)),
         dimensions: Some(listed(&gone.dimensions)),
@@ -376,6 +378,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         .collect();
     let before = s.model.clone();
     let before_doc = s.doc.clone();
+    let joints_failing = super::failing_joint_ids(s);
     let mut joints = p
         .get("joints")
         .and_then(Value::as_array)
@@ -638,6 +641,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         super::edit::newly_broken_in_history(&before_doc, &before, &s.doc, &s.model)
     };
     let would_fail: Vec<String> = broken.into_iter().map(|(name, _)| name).collect();
+    let would_fail_joints: Vec<String> = super::newly_failing_joints(s, &joints_failing).into_iter().map(|j| j.name).collect();
     let reply = SelectionDeleteResult {
         deleted,
         emptied_ink_sketches,
@@ -645,6 +649,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         deleted_joints: joints,
         bodies,
         would_fail,
+        would_fail_joints,
         skipped,
         views: None,
         dimensions: None,

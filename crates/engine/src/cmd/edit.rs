@@ -150,7 +150,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .key("Delete")
         .contract(&DELETE_CONTRACT)
         .output(crate::schema::output_schema_for::<TimelineDeleteResult>)
-        .params("feature: id|name | features: [id|name] | groups: [timeline folder ids] (a folder goes with all its features, joints and nested folders; one undo step; a sketch takes its dependent features with it) → deleted: [feature ids]; joints?: [joint ids]; groups?: [folder ids deleted]; failing?: [{feature, error}] (later features that worked and now fail)"),
+        .params("feature: id|name | features: [id|name] | groups: [timeline folder ids] (a folder goes with all its features, joints and nested folders; one undo step; a sketch takes its dependent features with it) → deleted: [feature ids]; joints?: [joint ids]; groups?: [folder ids deleted]; failing?: [{feature, error}] (later features that worked and now fail); failing_joints?: [{joint, name, why}] (joints and mates that solved and now cannot, a lost face or origin)"),
     CommandSpec::new("timeline.rename", "Rename", crate::checked!("timeline.rename", rename))
         .icon("rename")
         .contract(&RENAME_CONTRACT)
@@ -780,6 +780,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     // Features that work now; any of them failing after the delete is reported (a later
     // feature that names a deleted body, #267).
     let worked = super::working_features(s);
+    let joints_failing = super::failing_joint_ids(s);
     // With the history rolled back, the features after the marker are not built, so they are
     // checked on the whole history (#3471, as `selection.delete` checks them).
     let rolled_back = s.doc.marker.is_some().then(|| (s.doc.clone(), s.model.clone()));
@@ -838,11 +839,13 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         Some((before_doc, before)) => super::newly_failing_in_history(s, before_doc, before),
         None => super::newly_failing_features(s, &worked),
     };
+    let failing_joints = super::newly_failing_joints(s, &joints_failing);
     let out = TimelineDeleteResult {
         deleted: gone,
         joints: (!joints.is_empty()).then_some(joints),
         groups: (!folders.is_empty()).then(|| folders.into_iter().collect()),
         failing: (!failing.is_empty()).then_some(failing),
+        failing_joints: Some(failing_joints).filter(|f| !f.is_empty()),
         param_warnings: Vec::new(),
     };
     reply(cmd, out)
