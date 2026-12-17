@@ -45,6 +45,8 @@ use crate::surface::surface::{Surface, SurfaceKind};
 /// rounding two equal profiles may differ by is `gamma` of it at the supports' size.
 const PROFILE_OPS: usize = 64;
 
+const OP: &str = "blend::fillet_section::SharedProfile::of";
+
 /// How a station closes the ball's centre on its two supports, where the general system
 /// (offsets of fixed lengths, `V1 - V2 = 0`) is not the one to solve.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -209,6 +211,8 @@ impl SharedProfile {
         };
         let (n0, n1) = (Nurbs::of(&b0)?, Nurbs::of(&b1)?);
         for (d0, d1) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+            // (each pairing reads and proves both nets whole)
+            k.check_cancelled(OP)?;
             let (Some(t0), Some(t1)) = (Tube::read(&n0, d0), Tube::read(&n1, d1)) else {
                 continue;
             };
