@@ -864,8 +864,10 @@ mod tests {
     }
 
     /// A drawing's built-in paper words (#19884): the engine's English is the catalog's, every
-    /// language a label needs has each word, and a word whose English a label already had leaves
-    /// that label as it was: [`Locale::label`] still shows the older message's text.
+    /// language a drawing can be written in (Drawing Settings offers every catalog) has each word, so
+    /// none prints a word of English left over, and a word whose English a label already had leaves
+    /// that label as it was: [`Locale::label`] still shows the older message's text. English and its
+    /// regional forms print the English, through their base language.
     #[test]
     fn the_paper_words_are_in_every_label_language_and_take_over_no_label() {
         use solidcraft_engine::paper_words::MESSAGES;
@@ -878,8 +880,8 @@ mod tests {
                 .filter(|(other, said)| said.as_str() == *text && !other.starts_with("drawing.paper."))
                 .map(|(other, _)| other.as_str())
                 .collect();
-            for language in ["ar", "de", "fr", "he", "ja", "ko", "ru", "vi", "zh", "zh-TW"] {
-                let locale = Locale::for_language(language);
+            for catalog in LOCALES.iter().filter(|catalog| catalog.id.split('-').next() != Some("en")) {
+                let (language, locale) = (catalog.id, Locale::new(catalog));
                 assert!(locale.catalog().messages().contains_key(*id), "{language} has no {id}");
                 let label = locale.label(text);
                 assert!(
