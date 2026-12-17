@@ -176,6 +176,16 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                 }
             }
+            // A body pattern or mirror copies each body where the placement it was picked at
+            // shows it. A moved body is shown by the target component's placement now (the move
+            // keeps it in place in the world), so the copies stay the same (#33878).
+            FeatureKind::Pattern { bodies, placements, .. } | FeatureKind::Mirror { bodies, placements, .. } => {
+                for (body, path) in bodies.iter().zip(placements.iter_mut()) {
+                    if moved_bodies.contains(body.as_ref()) {
+                        *path = dest_path.clone();
+                    }
+                }
+            }
             FeatureKind::Emboss { face: Some(face), .. } => {
                 let body = face.body.as_ref().to_string();
                 rewrite(&body, &mut face.path, &mut face.author_path);

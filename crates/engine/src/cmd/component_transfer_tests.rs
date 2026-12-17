@@ -687,6 +687,60 @@ fn move_features_turns_a_moves_distance_into_a_turned_component() {
     assert_eq!(world_corners(&s), [[10.0, 0.0, 0.0]], "the cube is where it was in the world");
 }
 
+/// Every body in the world, by name: its component, volume and exact world bounds (rounded to µm).
+fn world_bodies(s: &Session) -> std::collections::BTreeMap<String, (u64, i64, [i64; 6])> {
+    let um = |v: f64| (v * 1000.0).round() as i64;
+    s.world_state()
+        .unwrap()
+        .bodies
+        .iter()
+        .map(|b| {
+            let bb = b.body.exact_bounds().unwrap();
+            let volume = b.measure().unwrap().volume;
+            (b.name.clone(), (b.component, um(volume), [bb.min.x, bb.min.y, bb.min.z, bb.max.x, bb.max.y, bb.max.z].map(um)))
+        })
+        .collect()
+}
+
+/// A body pattern made in another component copies `Bar` from the root placement. Moving the
+/// box that makes `Bar` into `Dest` (alone or with the pattern) keeps the pattern copying it
+/// where `Dest` shows it: the move goes through and every body stays where it was in the world,
+/// the copies joining `Dest` with their source (#33878).
+#[test]
+fn move_features_carries_a_body_patterns_placement_of_a_moved_body() {
+    let cases = [["Box1"].as_slice(), &["Box1", "RectangularPattern1"]].into_iter().flat_map(|moves| [(moves, false), (moves, true)]);
+    for (moves, turned) in cases {
+        let what = format!("moving {moves:?}, Dest turned {turned}");
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "body_name": "Bar"}));
+        run(&mut s, "component.create", json!({"name": "Other", "activate": true}));
+        run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Bar"], "count1": 2, "spacing1": 30, "dir1": [0, 0, 1]}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let dest = run(&mut s, "component.create", json!({"name": "Dest", "activate": false}));
+        if turned {
+            let mut turn = json!({"translate": [7, -3, 11], "axis": [0, 0, 1], "angle": "90 deg", "capture": true, "move_grounded": true});
+            turn["occurrence"] = dest["occurrence"].clone();
+            run(&mut s, "occurrence.move", turn);
+        }
+        let dest = dest["component"].as_u64().unwrap();
+        let before = world_bodies(&s);
+        assert_eq!(before.len(), 2, "{what}: {before:?}");
+        let r = s.execute("browser.reparent", &json!({"features": moves, "component": dest}));
+        assert!(r.is_ok(), "{what}: {r:?}");
+        let after = world_bodies(&s);
+        assert_eq!(after.len(), 2, "{what}: {after:?}");
+        for (name, (component, volume, bounds)) in &after {
+            let (_, v0, b0) = &before[name];
+            assert_eq!((volume, bounds), (v0, b0), "{what}: {name} kept its volume and place in the world");
+            assert_eq!(*component, dest, "{what}: {name} is in Dest");
+        }
+        assert!(s.doc.features.iter().all(|f| s.model.result(f.id).is_some_and(|r| r.error.is_none())), "{what}");
+        let mut reopened = Session { doc: solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap().into(), ..Session::default() };
+        reopened.refresh();
+        assert_eq!(world_bodies(&reopened), after, "{what}: reopened");
+    }
+}
+
 /// Moved without its body, or with the body moved from under it, a feature would break: the move
 /// is refused and nothing changes.
 #[test]
