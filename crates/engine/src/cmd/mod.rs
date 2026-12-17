@@ -289,6 +289,7 @@ pub mod frame;
 mod frame_end_cap;
 mod frame_end_plate;
 mod frame_gusset;
+pub mod frame_profile_file;
 mod frame_rotate_member;
 mod free_occurrences;
 mod gear_profile;

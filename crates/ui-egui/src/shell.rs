@@ -116,7 +116,12 @@ pub(crate) fn navigator_clears(app: &SolveApp) -> Vec<Rect> {
     if !app.dialog.as_ref().is_some_and(|d| crate::dialogs::takes_full_height(&d.kind)) {
         return Vec::new();
     }
-    app.viewport.dialog_rect.into_iter().chain(crate::end_plate_canvas::window_rect(app)).collect()
+    app.viewport
+        .dialog_rect
+        .into_iter()
+        .chain(crate::end_plate_canvas::window_rect(app))
+        .chain(crate::frame_section_picker::window_rect(app))
+        .collect()
 }
 
 fn occluding_rects(app: &SolveApp, fitting: bool, input: bool, include_confirm: bool) -> Vec<Rect> {
@@ -142,6 +147,7 @@ fn occluding_rects(app: &SolveApp, fitting: bool, input: bool, include_confirm: 
     if !fitting {
         rects.extend(app.viewport.dialog_rect);
         rects.extend(crate::end_plate_canvas::window_rect(app));
+        rects.extend(crate::frame_section_picker::window_rect(app));
     }
     if include_confirm {
         rects.extend(crate::view_confirm::rect(app));
