@@ -7386,6 +7386,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcraft-manipulation"
+version = "0.67.1"
+dependencies = [
+ "cad-geom",
+ "solidcraft-kernel",
+ "solidcraft-ui-intent",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "solidcraft-math"
 version = "0.67.1"
 dependencies = [

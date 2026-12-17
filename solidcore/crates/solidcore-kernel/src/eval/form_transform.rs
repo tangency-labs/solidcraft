@@ -102,13 +102,8 @@ impl Frame {
 
     /// Quantise displacement along each axis, retaining the constraint.
     pub fn quantise(&self, delta: Vec3, step: f64) -> Option<Vec3> {
-        if !step.is_finite() || step <= 0.0 {
-            return None;
-        }
         let snap = |axis: Vec3| {
-            let count = delta.dot(axis) / step;
-            // Beyond 2^52 adjacent integer increments cannot be represented reliably.
-            (count.abs() <= 4_503_599_627_370_496.0).then(|| axis * (count.round() * step))
+            cad_geom::displacement::quantise(delta.dot(axis), step).map(|distance| axis * distance)
         };
         let out = match self.0 {
             Axes::Axis(axis) => snap(axis)?,

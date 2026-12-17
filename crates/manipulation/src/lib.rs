@@ -1,0 +1,128 @@
+//! Resolve geometric samples against an evaluated manipulation description.
+//!
+//! The caller resolves the datum's reference at the current revision, then passes
+//! all samples in that same coordinate system. Keep one capture until release or
+//! cancellation. Only its absolute candidates may be coalesced. Exact input
+//! bypasses projection and goes straight to the same semantic edit reducer.
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+
+use self::ResolveError::{InvalidOperation, InvalidSnap, NonFinite, Unavailable};
+use cad_geom::displacement::{Axis, Pair, Turn};
+pub use cad_geom::displacement::{Sample, Snap, Triple};
+use solidcraft_kernel::lines::line_line_closest;
+use solidcraft_ui_intent::NodeId;
+use solidcraft_ui_intent::manipulation::{Binding, Candidate, Datum, ManipulationSet, Motion, TurnDomain, Unit};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ResolveError {
+    #[error("operation, binding or starting value is invalid")]
+    InvalidOperation,
+    #[error("the sample is not finite")]
+    NonFinite,
+    #[error("the constraint cannot be resolved from this sample")]
+    Unavailable,
+    #[error("the snap policy cannot represent this input")]
+    InvalidSnap,
+}
+
+struct Field {
+    binding: Binding,
+    start: f64,
+}
+
+impl Field {
+    fn resolve(&self, travel: f64, snap: Snap<'_>, wrap_from: Option<f64>) -> Result<f64, ResolveError> {
+        if let Snap::Targets { values, .. } = snap
+            && (values.len() > 256 || values.iter().any(|&value| !self.binding.accepts(value)))
+        {
+            return Err(InvalidSnap);
+        }
+        let value = snap.apply(self.start, travel, wrap_from).ok_or(InvalidSnap)?;
+        // A valid starting value guarantees ordered bounds without NaNs.
+        Ok(value.clamp(self.binding.min.unwrap_or(f64::NEG_INFINITY), self.binding.max.unwrap_or(f64::INFINITY)))
+    }
+}
+
+enum Constraint {
+    Span { length: Field, axis: Axis },
+    Translate { offsets: [Field; 2], plane: Pair },
+    Turn { angle: Field, domain: TurnDomain, turn: Turn },
+}
+
+/// A frozen datum and grab. Changes to a travelling preview never feed back
+/// into the start of the next sample. View frames keep their capture depth.
+pub struct Resolver {
+    datum: Datum,
+    constraint: Constraint,
+}
+
+impl Resolver {
+    /// Start from a validated set and the current canonical values. The named
+    /// operation determines the write set. The host supplies no field IDs.
+    pub fn begin(set: &ManipulationSet, id: &NodeId, initial: Candidate, grab: Sample) -> Result<Self, ResolveError> {
+        if !grab.is_finite() {
+            return Err(NonFinite);
+        }
+        let op = set.operations.iter().find(|op| &op.id == id).ok_or(InvalidOperation)?;
+        let origin = op.datum.origin_mm;
+        let field = |key: &NodeId, unit, start| -> Result<Field, ResolveError> {
+            let binding = set.driver(key, unit).filter(|b| b.accepts(start)).ok_or(InvalidOperation)?;
+            Ok(Field { binding: binding.clone(), start })
+        };
+        let constraint = match &op.motion {
+            Motion::Span { length, direction } => {
+                let Candidate::Span(start) = initial else { return Err(InvalidOperation) };
+                let length = field(length, Unit::Millimetres, start)?;
+                let axis = Axis::new(origin, *direction, grab, line_line_closest).ok_or(Unavailable)?;
+                Constraint::Span { length, axis }
+            }
+            Motion::Translate { offsets: [a, b], directions } => {
+                let Candidate::Translate([x, y]) = initial else { return Err(InvalidOperation) };
+                let offsets = [field(a, Unit::Millimetres, x)?, field(b, Unit::Millimetres, y)?];
+                let plane = Pair::new(origin, *directions, grab, line_line_closest).ok_or(Unavailable)?;
+                Constraint::Translate { offsets, plane }
+            }
+            Motion::Turn { angle, axis, domain } => {
+                let Candidate::Turn(start) = initial else { return Err(InvalidOperation) };
+                let angle = field(angle, Unit::Radians, start)?;
+                let turn = Turn::new(origin, *axis, grab).ok_or(Unavailable)?;
+                Constraint::Turn { angle, domain: *domain, turn }
+            }
+        };
+        Ok(Self { datum: op.datum.clone(), constraint })
+    }
+
+    /// The reference and frame provenance remain available to the owner.
+    pub fn datum(&self) -> &Datum {
+        &self.datum
+    }
+
+    /// Resolve every ordered sample before coalescing intermediate updates.
+    /// Angular travel between samples must be below half a revolution for an
+    /// unambiguous winding. A rejected sample never advances the capture.
+    pub fn resolve(&mut self, sample: Sample, snap: Snap<'_>) -> Result<Candidate, ResolveError> {
+        if !sample.is_finite() {
+            return Err(NonFinite);
+        }
+        match &mut self.constraint {
+            Constraint::Span { length, axis } => {
+                let travel = axis.travel(sample).ok_or(Unavailable)?;
+                Ok(Candidate::Span(length.resolve(travel, snap, None)?))
+            }
+            Constraint::Translate { offsets: [a, b], plane } => {
+                let [u, v] = plane.travel(sample).ok_or(Unavailable)?;
+                Ok(Candidate::Translate([a.resolve(u, snap, None)?, b.resolve(v, snap, None)?]))
+            }
+            Constraint::Turn { angle, turn, domain } => {
+                let wrap_from = match domain {
+                    TurnDomain::Orientation => Some(angle.binding.min.unwrap_or(0.0)),
+                    TurnDomain::Sweep | TurnDomain::Accumulated => None,
+                };
+                let (next, travel) = turn.advance(sample).ok_or(Unavailable)?;
+                let value = angle.resolve(travel, snap, wrap_from)?;
+                *turn = next;
+                Ok(Candidate::Turn(value))
+            }
+        }
+    }
+}
