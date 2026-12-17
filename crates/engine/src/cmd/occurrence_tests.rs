@@ -1732,6 +1732,37 @@ fn pasted_bodies_go_into_the_component_where_the_body_is() {
     assert!(s.model.state().body(&copy).is_none());
 }
 
+/// #34353: a body with an offset of its own (as a STEP import places a body in its part) is
+/// pasted where it is shown, offset included, both into its own component and into another one.
+/// The part's 20 mm cube is offset up 100, so it and both copies span z 100…120; without the
+/// offset the copies sat at z 0…20.
+#[test]
+fn pasted_bodies_keep_the_bodys_own_offset() {
+    let mut s = Session::default();
+    let (part, _) = created(&mut s, "Part");
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Cube"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let (other, other_at) = created(&mut s, "Other");
+    run(&mut s, "occurrence.move", json!({"occurrence": other_at, "translate": [0,50,0]}));
+    let mut up = solidcraft_doc::IDENTITY;
+    up[3][2] = 100.0;
+    s.doc_mut().body_offsets.insert("Cube".into(), up);
+    s.refresh();
+    run(&mut s, "component.activate", json!({"component": part}));
+    let copy = |s: &mut Session, p: Value| run(s, "component.copy_bodies", p)["bodies"][0].as_str().unwrap().to_string();
+    let beside = copy(&mut s, json!({"bodies": ["Cube"]}));
+    let elsewhere = copy(&mut s, json!({"bodies": ["Cube"], "component": other}));
+    let world = s.world_state().unwrap();
+    let shown = world.body("Cube").unwrap().mesh().bounds();
+    assert!((shown.min.z - 100.0).abs() < 1e-6 && (shown.max.z - 120.0).abs() < 1e-6, "{shown:?}");
+    for (name, component) in [(&beside, part), (&elsewhere, other)] {
+        let copied = world.body(name).unwrap().mesh().bounds();
+        assert!(shown.min.dist(copied.min) < 1e-6 && shown.max.dist(copied.max) < 1e-6, "{name}: {shown:?} vs {copied:?}");
+        let state = s.model.state();
+        assert_eq!(s.doc.model_body_component(state.body(name).unwrap()), component, "{name}");
+    }
+}
+
 /// A component pasted into another component, as an instance or as a new copy, sits where the
 /// copied placement is in the world; a new copy can't go inside the component itself.
 #[test]
