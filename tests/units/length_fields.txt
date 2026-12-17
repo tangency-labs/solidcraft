@@ -997,6 +997,7 @@ sketch.extend .at<SketchPickPoint> Point2
 sketch.extend .at<SketchPickPoint> Point3
 sketch.extend .at[]<SketchPickPoint> Point2
 sketch.extend .at[]<SketchPickPoint> Point3
+sketch.fillet .at Point2
 sketch.fillet .radius LengthExpr
 sketch.include_3d .ref<ProjectRefs><ProjectRef>.edge Point3
 sketch.include_3d .ref<ProjectRefs><ProjectRef>.face Point3
