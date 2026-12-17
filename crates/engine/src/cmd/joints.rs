@@ -4021,11 +4021,48 @@ fn local_shift(s: &Session, j: &Joint, world: Vec3, cmd: &str) -> Result<Vec3> {
     Ok(local)
 }
 
+/// The expression and the shift in `(expression) + 5 mm` (or `- 5 mm`), the form [`shifted_expression`]
+/// writes: `None` for an expression written any other way, which is never read as one.
+fn split_shift(expr: &str) -> Option<(&str, f64)> {
+    let rest = expr.strip_suffix(" mm")?;
+    let (head, number) = rest.rsplit_once(' ')?;
+    let (inner, sign) = head.rsplit_once(' ')?;
+    if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return None;
+    }
+    let magnitude: f64 = number.parse().ok().filter(|m: &f64| m.is_finite())?;
+    let inner = inner.strip_prefix('(')?.strip_suffix(')')?;
+    // The first bracket closes at the last one: `(a) + (b)` is not `(…)` around one expression.
+    let mut depth = 0_i64;
+    for c in inner.chars() {
+        depth += i64::from(c == '(') - i64::from(c == ')');
+        if depth < 0 {
+            return None;
+        }
+    }
+    (depth == 0).then_some(())?;
+    match sign {
+        "+" => Some((inner, magnitude)),
+        "-" => Some((inner, -magnitude)),
+        _ => None,
+    }
+}
+
 /// `expr` with `shift` mm added: the expression a number follows keeps its parameters and gains
 /// the shift, so the joint holds the part where it went and still follows them when they change.
+/// A shift this function wrote before is added to, not wrapped again (the parser stops at 64
+/// brackets deep), and a total of nothing gives the expression back as it was.
 fn shifted_expression(expr: &str, shift: f64) -> String {
-    let sign = if shift < 0.0 { '-' } else { '+' };
-    format!("({}) {sign} {} mm", expr.trim(), shift.abs())
+    let expr = solidcraft_doc::expr::without_formula_marker(expr).trim();
+    let (base, total) = match split_shift(expr) {
+        Some((base, before)) => (base.trim(), before + shift),
+        None => (expr, shift),
+    };
+    if total.abs() < 1e-9 && base != expr {
+        return base.to_string();
+    }
+    let sign = if total < 0.0 { '-' } else { '+' };
+    format!("({base}) {sign} {} mm", total.abs())
 }
 
 /// Adds `by` mm to one number of a joint's pose and to the expression it follows, if any. A part

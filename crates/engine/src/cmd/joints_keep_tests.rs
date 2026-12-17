@@ -286,8 +286,8 @@ fn a_pair_with_nothing_grounded_keeps_its_joint_as_the_solver_fixes_side_a() {
 }
 
 /// A free part held by a rigid joint whose offsets follow the parameter `span`: `offset_x` is
-/// `span`, `offset` is `span / 2`.
-fn held_by_a_parameter() -> (Session, u64) {
+/// `x`, `offset` is `span / 2`.
+fn held_by_a_parameter_as(x: &str) -> (Session, u64) {
     let mut s = Session::default();
     let a = part(&mut s, "HoldA", true);
     let b = part(&mut s, "HoldB", false);
@@ -296,10 +296,14 @@ fn held_by_a_parameter() -> (Session, u64) {
     let r = run(
         &mut s,
         "joint.create",
-        json!({"type": "rigid", "name": "Hold", "a": frame(a, z), "b": frame(b, z), "flip": true, "offset_x": "span", "offset": "span / 2"}),
+        json!({"type": "rigid", "name": "Hold", "a": frame(a, z), "b": frame(b, z), "flip": true, "offset_x": x, "offset": "span / 2"}),
     );
     assert_eq!(r["conflicts"].as_array().map(Vec::len), Some(0), "{r}");
     (s, b)
+}
+
+fn held_by_a_parameter() -> (Session, u64) {
+    held_by_a_parameter_as("span")
 }
 
 #[test]
@@ -331,4 +335,59 @@ fn a_kept_joint_keeps_the_expressions_its_offsets_follow() {
     let exprs = edited.doc.assembly.joints[0].exprs.clone();
     assert!(exprs.offset_x.as_deref().is_some_and(|e| e.contains("span")), "{exprs:?}");
     assert!(near(at(&edited, eb), shifted(control_before, by)), "{:?}", at(&edited, eb));
+}
+
+#[test]
+fn a_formula_marker_is_not_carried_into_the_shifted_expression() {
+    let (mut s, b) = held_by_a_parameter_as("=span");
+    let before = at(&s, b);
+    let by = [3.0, 0.0, 25.0];
+    let r = run(&mut s, "occurrence.move", json!({"occurrence": b, "translate": by, "space": "world", "keep_joints": true}));
+    assert!(!reverted(&r), "{r}");
+    assert!(near(at(&s, b), shifted(before, by)), "{:?}", at(&s, b));
+    let solved = run(&mut s, "joint.solve", json!({}));
+    assert_eq!(solved["errors"].as_array().map(Vec::len), Some(0), "{solved}");
+    let exprs = s.doc.assembly.joints[0].exprs.clone();
+    assert!(exprs.offset_x.as_deref().is_some_and(|e| e.contains("span") && !e.contains('=')), "{exprs:?}");
+    let (mut control, cb) = held_by_a_parameter_as("=span");
+    for session in [&mut s, &mut control] {
+        run(session, "parameters.change", json!({"name": "span", "expression": "20 mm"}));
+    }
+    let want = shifted(at(&control, cb), by);
+    assert!(near(at(&s, b), want), "{:?} {want:?}", at(&s, b));
+}
+
+#[test]
+fn many_moves_fold_into_one_shift_and_a_total_of_nothing_gives_the_expression_back() {
+    let (mut s, b) = held_by_a_parameter();
+    let before = at(&s, b);
+    let step = [0.5, 0.0, 0.0];
+    for _ in 0..70 {
+        let r = run(&mut s, "occurrence.move", json!({"occurrence": b, "translate": step, "space": "world", "keep_joints": true}));
+        assert!(!reverted(&r), "{r}");
+    }
+    let exprs = s.doc.assembly.joints[0].exprs.clone();
+    assert!(exprs.offset_x.as_deref().is_some_and(|e| e.matches('(').count() == 1), "{exprs:?}");
+    let net = [35.0, 0.0, 0.0];
+    assert!(near(at(&s, b), shifted(before, net)), "{:?}", at(&s, b));
+    let (mut control, cb) = held_by_a_parameter();
+    for session in [&mut s, &mut control] {
+        run(session, "parameters.change", json!({"name": "span", "expression": "20 mm"}));
+    }
+    let want = shifted(at(&control, cb), net);
+    assert!(near(at(&s, b), want), "{:?} {want:?}", at(&s, b));
+    for _ in 0..70 {
+        run(&mut s, "occurrence.move", json!({"occurrence": b, "translate": [-0.5, 0.0, 0.0], "space": "world", "keep_joints": true}));
+    }
+    assert_eq!(s.doc.assembly.joints[0].exprs.offset_x.as_deref(), Some("span"));
+    assert!(near(at(&s, b), shifted(at(&control, cb), [0.0; 3])), "{:?}", at(&s, b));
+}
+
+#[test]
+fn an_expression_written_with_its_own_trailing_term_is_not_taken_for_a_shift() {
+    // `(span) + (span) + 5 mm`: the first bracket does not close at the last one.
+    let (mut s, b) = held_by_a_parameter_as("(span) + (span) + 5 mm");
+    run(&mut s, "occurrence.move", json!({"occurrence": b, "translate": [2.0, 0.0, 0.0], "space": "world", "keep_joints": true}));
+    let x = s.doc.assembly.joints[0].exprs.offset_x.clone().unwrap_or_default();
+    assert!(x.starts_with("((span) + (span) + 5 mm)"), "{x}");
 }
