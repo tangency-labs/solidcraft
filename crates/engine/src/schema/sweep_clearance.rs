@@ -198,6 +198,9 @@ pub struct SweepClearance {
     pub refinement_truncated: bool,
     /// How long it took (ms).
     pub elapsed_ms: f64,
+    /// What was measured, always the same in kind: only the positions tried (how many, at most
+    /// how far apart), so a closer pass between two positions is not ruled out.
+    pub sampling: String,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -215,6 +218,13 @@ pub struct SweepPair {
     pub min_clearance: Option<f64>,
     /// The first position, along the sweep, where `min_clearance` is reached.
     pub at: Option<f64>,
+    /// Where the two bodies are nearest at `at`: the point on `a`, in world coordinates (as
+    /// `inspect.clearance`'s `near[].from`). Absent when they overlap there or it is not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<[f64; 3]>,
+    /// The point on `b` that is nearest to `from`, in world coordinates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<[f64; 3]>,
     /// The runs of consecutive tried positions where they overlap or are closer than `clearance`:
     /// `[first, last]` in sweep order.
     pub overlap_intervals: Vec<[f64; 2]>,
