@@ -15144,7 +15144,9 @@ fn issue_32272_torus_cut_near_seam_meridian_at_scale_1000() {
 /// (5e-5 off at its ends) and missed the cap's segment on the wall's seam; the boolean still took
 /// its loop as closed and returned the annulus untouched, a valid solid 0.218 too large. A result
 /// whose boundary misses an operand vertex it must pass through (here the tooth's crest, inside
-/// the annulus) is now refused, `Error::BoundaryRefuted`, never returned.
+/// the annulus) is now refused, `Error::BoundaryRefuted`, never returned. Main's screw-wall backstop
+/// (`screw_edge_run`) refuses this joined cut by name before the boundary is read; either
+/// refusal passes, a wrong body never does.
 #[test]
 #[allow(clippy::disallowed_methods)] // the test's profile and closed form, not ops computing geometry
 fn a_cut_whose_boundary_misses_the_tools_crest_is_refused_not_returned() {
@@ -15239,6 +15241,9 @@ fn a_cut_whose_boundary_misses_the_tools_crest_is_refused_not_returned() {
                 "refuted at {at:?}, not at the crest"
             );
         }
+        // refused first by the screw-wall backstop (`screw_edge_run`, #33794): a joined wall
+        // over more than half a turn meeting the inner wall along its helix, named, never a body
+        Err(Error::Refused { operation, .. }) if operation.contains("screw_edge_run") => {}
         other => panic!("neither the cut nor its refusal: {other:?}"),
     }
 }
