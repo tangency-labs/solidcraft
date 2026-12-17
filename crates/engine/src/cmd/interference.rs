@@ -1,7 +1,7 @@
 //! Interference (`inspect.interference`): the pairs of bodies that share volume, and how much.
 //!
-//! Pairs are pruned before anything exact runs. Their exact boxes first (sort and sweep), then
-//! their exact contact: bodies whose boundaries stay apart and neither encloses the other are
+//! Pairs are pruned by exact boxes first (sort and sweep), then by certified contact:
+//! bodies whose boundaries stay apart and neither encloses the other are
 //! clear without a boolean. The pairs left are intersected exactly and measured, in parallel on
 //! desktop (one after another in the browser), the slowest first, under a time budget: pairs not
 //! finished when it runs out are listed as not checked rather than holding the call. The shared
@@ -75,6 +75,13 @@ struct Done {
     outcome: Outcome,
     ms: f64,
     kernel: KernelTimes,
+}
+
+enum Contact {
+    Apart,
+    Meets,
+    Undecided,
+    TimedOut,
 }
 
 /// Most pairs [`PairCache`] keeps; it starts over when full.
@@ -165,8 +172,7 @@ impl Shared {
     }
 }
 
-/// An intersected pair's answer in one call: checked now (`None`: not within the time budget), or
-/// taken from [`PairCache`].
+/// A pair's intersection answer, or `None` when the time budget left the pair unchecked.
 enum Answered {
     Now(Option<Done>),
     Before(Intersection, Took),
@@ -287,35 +293,51 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
     let unknown: Vec<(usize, usize)> = pairs.iter().zip(&known).filter(|(_, cached)| cached.is_none()).map(|(&pair, _)| pair).collect();
     #[cfg(test)]
     let contact_tests = unknown.len();
-    // A body in several pairs is meshed for them once, not once per pair.
-    let contact = solidcraft_kernel::ContactMeshes::new(bodies.iter().map(|b| &b.body).collect(), &unknown);
-    let mut need_exact = solidcraft_kernel::map_with_local_pools(&unknown, usize::MAX, |&(i, j)| {
-        let (Some(a), Some(b)) = (bodies.get(i), bodies.get(j)) else {
-            return Ok(true);
-        };
-        if solidcraft_kernel::apart(&a.body, &b.body).unwrap_or(false) {
-            contact.skip(i, j);
-            return Ok(false);
-        }
-        contact.meets(i, j)
-    })
-    .into_iter();
-    drop(contact);
+    let contacts = if unknown.is_empty() {
+        Vec::new()
+    } else {
+        super::compare::within_time(budget.saturating_sub(started.elapsed()), || {
+            solidcraft_kernel::map_on_threads(&unknown, usize::MAX, |&(i, j)| {
+                if started.elapsed() >= budget {
+                    return Contact::TimedOut;
+                }
+                let (Some(a), Some(b)) = (bodies.get(i), bodies.get(j)) else {
+                    return Contact::Undecided;
+                };
+                let contact = if solidcraft_kernel::apart(&a.body, &b.body).unwrap_or(false) {
+                    Contact::Apart
+                } else {
+                    match a.body.meets(&b.body) {
+                        Ok(false) => Contact::Apart,
+                        Ok(true) => Contact::Meets,
+                        Err(_) => Contact::Undecided,
+                    }
+                };
+                if started.elapsed() >= budget {
+                    return Contact::TimedOut;
+                }
+                contact
+            })
+        })
+        .0
+    };
+    let mut contacts = contacts.into_iter().map(|result| result.unwrap_or(Contact::Undecided));
     let mut jobs = Vec::new();
     let mut cleared = 0usize;
     // Pairs with an open body (a surface body, an open shell): the intersection of solids
     // measures a volume, which such a body does not enclose, so an empty result proves nothing.
     let mut open_pairs: Vec<(String, String)> = Vec::new();
+    let mut contact_timeouts = Vec::new();
     // The pairs intersected by an earlier call, with their names, what the two share and the
     // time their check took.
     let mut reused: Vec<(usize, (String, String), Intersection, Took)> = Vec::new();
     // The answers this call completes, by pair, kept for the next call.
     let mut fresh: Vec<(usize, Answer)> = Vec::new();
     for (k, (&(i, j), cached)) in pairs.iter().zip(&known).enumerate() {
-        // `need_exact` answers the pairs not known, in pair order.
-        let exact = if cached.is_some() { None } else { need_exact.next() };
+        // `contacts` answers the pairs not known, in pair order.
+        let contact = if cached.is_some() { None } else { contacts.next() };
         let (Some(a), Some(b)) = (bodies.get(i), bodies.get(j)) else { continue };
-        let exact = match (cached, exact) {
+        let contact = match (cached, contact) {
             (Some(Answer::Apart), _) => {
                 cleared += 1;
                 continue;
@@ -328,34 +350,28 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
                 reused.push((k, (a.name.clone(), b.name.clone()), *shared, *took));
                 continue;
             }
-            (None, Some(exact)) => exact,
+            (None, Some(contact)) => contact,
             (None, None) => continue,
         };
-        if a.is_surface() || b.is_surface() {
-            // Only a pair the exact contact test says does not meet (no triangle contact, no
-            // containment either way) is clear.
-            match exact {
-                Ok(false) => {
-                    cleared += 1;
-                    fresh.push((k, Answer::Apart));
-                }
-                Ok(true) => {
-                    fresh.push((k, Answer::Open));
-                    open_pairs.push((a.name.clone(), b.name.clone()));
-                }
-                Err(_) => open_pairs.push((a.name.clone(), b.name.clone())),
-            }
-            continue;
-        }
-        let meets = exact.ok();
-        if !meets.unwrap_or(true) {
+        if matches!(contact, Contact::Apart) {
             cleared += 1;
             fresh.push((k, Answer::Apart));
             continue;
         }
+        if matches!(contact, Contact::TimedOut) {
+            contact_timeouts.push((k, (a.name.clone(), b.name.clone()), Answered::Now(None)));
+            continue;
+        }
+        if a.is_surface() || b.is_surface() {
+            if matches!(contact, Contact::Meets) {
+                fresh.push((k, Answer::Open));
+            }
+            open_pairs.push((a.name.clone(), b.name.clone()));
+            continue;
+        }
         // A pair whose contact test failed is intersected, but its answer is not kept: the
         // test is tried again next time.
-        if meets.is_none()
+        if !matches!(contact, Contact::Meets)
             && let Some(key) = keys.get_mut(k)
         {
             *key = None;
@@ -387,12 +403,13 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
     let waited = web_time::Instant::now();
     let (done, threads) = run_jobs(jobs, masses, left);
     let waited_ms = waited.elapsed().as_secs_f64() * 1000.0;
-    // The answers checked now and those taken from the cache, in pair order.
+    // The intersection answers and the pairs left by the time budget, in pair order.
     let mut answered: Vec<(usize, (String, String), Answered)> = ran
         .into_iter()
         .zip(done)
         .map(|(k, (names, d))| (k, names, Answered::Now(d)))
         .chain(reused.into_iter().map(|(k, names, shared, took)| (k, names, Answered::Before(shared, took))))
+        .chain(contact_timeouts)
         .collect();
     answered.sort_unstable_by_key(|x| x.0);
 
