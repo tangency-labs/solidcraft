@@ -389,3 +389,15 @@ impl<B> ImportHeals<B> {
         }
     }
 }
+
+/// Where a kernel keeps the imports it converted between runs, and who computed them: the
+/// application's store (the folder of its cached imports and the model cache's identity), which
+/// the kernel asks for bytes by key. Plain bytes in and out, so a build with no kernel names it too.
+pub trait ImportStore: Send + Sync {
+    /// Who computes what this store keeps: an entry is found only by the same identity.
+    fn identity(&self) -> &str;
+    /// The bytes kept under `key` (64 lowercase hex digits), if any.
+    fn read(&self, key: &str) -> Option<Vec<u8>>;
+    /// Keep `bytes` under `key`; a failure is only an import read again next time.
+    fn write(&self, key: &str, bytes: &[u8]);
+}
