@@ -10,4 +10,11 @@
 //! Which line is meant follows the occurrences the body is placed through when they are moved or
 //! turned, and the view when it is turned. A move or rotate feature, or a sketch edit, that turns
 //! the surface's axis inside its body is noticed by comparing the saved axis, and the dimension
-//! then asks for the line to be picked again; a turn about the surface's own axis is not noticed.
+//! then asks for the line to be picked again; a cylinder's axis is compared up to its sign, as its
+//! two lines are the same either way round, a cone's is not. A turn about the surface's own axis is
+//! not noticed, and for a cone it swaps the values of its two lines.
+//!
+//! The last release (0.66.0) has no outline line: run on a drawing that holds one (its format number
+//! raised by hand), it opened the drawing without a warning and kept the dimension through a save,
+//! without ever reading it. Run on one still marked with the older format number, it refused to
+//! open the whole design (`unknown field outline`).

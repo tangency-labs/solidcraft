@@ -302,7 +302,7 @@ fn an_outline_as_a_point_is_refused_by_validation_saying_only_an_angle_takes_one
         *b = outline();
     }
     let why = d.validate().unwrap_err().to_string();
-    assert!(why.contains("only an angle takes one"), "{why}");
+    assert!(why.contains("only be a line of an angle dimension"), "{why}");
     let (mut d, _) = measured();
     let (view, id) = (d.views[0].id, d.allocate_id(&mut IdSource::seeded(SEED + 1)).unwrap());
     let points = vec![corner(&["F1:front|F1:bottom", "F1:front|F1:left"]), outline(), corner(&["F1:front|F1:top", "F1:front|F1:left"])];
@@ -323,7 +323,7 @@ fn an_outline_as_a_point_is_refused_by_validation_saying_only_an_angle_takes_one
     };
     d.add_dimensions([Arc::new(one)]);
     let why = d.validate().unwrap_err().to_string();
-    assert!(why.contains("only an angle takes one"), "{why}");
+    assert!(why.contains("only be a line of an angle dimension"), "{why}");
 }
 
 /// What reading refuses, each rule by name, on both sides of every cap: the view a dimension is

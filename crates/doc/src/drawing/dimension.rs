@@ -696,7 +696,7 @@ pub(crate) fn check_face(face: &ModelFace) -> Result<()> {
 
 /// Why an outline isn't a point: it is a line of a view, so only an angle's lines can be one.
 const OUTLINE_NOT_A_POINT: &str =
-    "an outline is a line of a view: only an angle takes one (a linear dimension can't end on an outline yet; use an edge or a point)";
+    "an outline can only be a line of an angle dimension";
 
 /// The smallest a saved `toward` may be (its largest part): below it no direction can be read off it.
 const MIN_TOWARD: f64 = 1e-9;
@@ -2892,7 +2892,13 @@ impl<'a> Lookup<'a> {
         // The shape turned inside its body (a move or rotate feature): which line was picked can't be told.
         let saved =
             Vec3::from(outline.axis).normalized().ok_or_else(|| Status::Unmeasurable("this outline's saved axis is not a direction".into()))?;
-        if saved.dot(sides.axis) < 1.0 - AXIS_SAME {
+        // A cylinder's two lines are the same either way round, so a rod rebuilt from its other end (axis
+        // reversed, same shape) is the same shape; a cone's reversed taper is not, and asks again.
+        let same = match &sides.surface {
+            OutlineSurface::Cylinder(_) => saved.dot(sides.axis).abs(),
+            OutlineSurface::Cone { .. } => saved.dot(sides.axis),
+        };
+        if same < 1.0 - AXIS_SAME {
             return Err(Status::Unmeasurable(
                 "the shape was turned inside its body since this outline was picked (a move or rotate feature, or a sketch edit), so which of its \
                  two lines was picked can't be told. Delete this dimension and pick the line again (a repair can't re-aim it)"

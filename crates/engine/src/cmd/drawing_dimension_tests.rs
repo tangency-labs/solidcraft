@@ -2303,27 +2303,53 @@ fn an_outline_follows_the_view_aimed_from_the_other_side_and_says_why_when_it_ca
     assert!((end_on["last_good"].as_f64().unwrap() - value).abs() < 1e-6, "{end_on}");
 }
 
-/// A shape turned inside its body (a move feature turning the rod and the bar half a turn about Y, a
-/// move turning the rod alone a quarter turn) turns the surface's axis in the body's own frame, where
-/// the saved direction is not turned with it: which line was picked can't be told, so the dimension
-/// says so, says to pick it again and keeps the angle it last read, rather than read the other line.
+/// A shape turned inside its body so its axis points another way is not guessed at: the dimension
+/// says so and keeps its last value. A cylinder is the same either way round, so a rod turned
+/// end for end (or rebuilt from its other end) keeps reading; a cone is not, so its flip asks again.
 #[test]
 fn an_outline_of_a_shape_turned_inside_its_body_asks_to_be_picked_again_not_guessed() {
-    for (moved, angle) in [(json!(["Rod", "Slant"]), 180), (json!(["Rod"]), 90)] {
-        let (mut s, view, rod, edge) = rod_and_slant();
-        let drawing = ids::encode(s.drawing("test").unwrap().id);
-        let added = add(&mut s, view, json!({"angle": {"a": outline_line(rod, "left"), "b": edge.clone()}}));
-        reads_angle(&added, 30.0, "as picked");
-        run(&mut s, "drawing.close", json!({}));
-        run(&mut s, "solid.move", json!({"bodies": moved, "origin": [0, 0, 0], "axis": [0, 1, 0], "angle": angle}));
-        run(&mut s, "drawing.open", json!({"drawing": drawing}));
-        let read = run(&mut s, INSPECT, json!({"dimension": added["dimension"]}));
-        assert_eq!(read["status"], "unmeasurable", "turned {angle}: {read}");
-        let why = read["why"].as_str().unwrap();
-        assert!(why.contains("turned inside its body") && why.contains("pick the line again"), "turned {angle}: {read}");
-        assert!((read["last_good"].as_f64().unwrap() - 30.0).abs() < 1e-6, "turned {angle}: {read}");
-        assert!(read.get("value").is_none(), "turned {angle}: {read}");
-    }
+    let (mut s, view, rod, edge) = rod_and_slant();
+    let drawing = ids::encode(s.drawing("test").unwrap().id);
+    let added = add(&mut s, view, json!({"angle": {"a": outline_line(rod, "left"), "b": edge.clone()}}));
+    reads_angle(&added, 30.0, "as picked");
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "solid.move", json!({"bodies": ["Rod"], "origin": [0, 0, 0], "axis": [0, 1, 0], "angle": 90}));
+    run(&mut s, "drawing.open", json!({"drawing": drawing}));
+    let read = run(&mut s, INSPECT, json!({"dimension": added["dimension"]}));
+    assert_eq!(read["status"], "unmeasurable", "{read}");
+    let why = read["why"].as_str().unwrap();
+    assert!(why.contains("turned inside its body") && why.contains("pick the line again"), "{read}");
+    assert!((read["last_good"].as_f64().unwrap() - 30.0).abs() < 1e-6, "{read}");
+    assert!(read.get("value").is_none(), "{read}");
+
+    let (mut s, view, ends, face, edge) = cone_and_slant();
+    let drawing = ids::encode(s.drawing("test").unwrap().id);
+    let added = add(&mut s, view, json!({"angle": {"a": outline_line(face, "left"), "b": edge}}));
+    reads_angle(&added, cone_angle(6.0, 100.0, "left", ends), "the cone as picked");
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "solid.move", json!({"bodies": ["Cone", "Slant"], "origin": [0, 0, 0], "axis": [0, 1, 0], "angle": 180}));
+    run(&mut s, "drawing.open", json!({"drawing": drawing}));
+    let read = run(&mut s, INSPECT, json!({"dimension": added["dimension"]}));
+    assert_eq!(read["status"], "unmeasurable", "{read}");
+    assert!(read["why"].as_str().unwrap().contains("turned inside its body"), "{read}");
+}
+
+/// A rod turned end for end inside its body, or rebuilt from its other end with its axis reversed
+/// and the same shape, is the same rod: its outline reads as it did, with no warning.
+#[test]
+fn an_outline_of_a_rod_built_the_other_way_round_still_reads() {
+    let (mut s, view, rod, edge) = rod_and_slant();
+    let drawing = ids::encode(s.drawing("test").unwrap().id);
+    let added = add(&mut s, view, json!({"angle": {"a": outline_line(rod, "left"), "b": edge.clone()}}));
+    reads_angle(&added, 30.0, "as picked");
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "timeline.edit", json!({"feature": "RodFeature", "set": {"axis": [-1, 0, 0], "base": [50, 40, -24]}}));
+    run(&mut s, "drawing.open", json!({"drawing": drawing}));
+    reads_angle(&run(&mut s, INSPECT, json!({"dimension": added["dimension"]})), 30.0, "rebuilt from its other end");
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "solid.move", json!({"bodies": ["Rod", "Slant"], "origin": [0, 0, 0], "axis": [0, 1, 0], "angle": 180}));
+    run(&mut s, "drawing.open", json!({"drawing": drawing}));
+    reads_angle(&run(&mut s, INSPECT, json!({"dimension": added["dimension"]})), 30.0, "turned end for end");
 }
 
 /// A face that is gone leaves the dimension lost; repaired onto the face of another rod it reads
@@ -2437,7 +2463,7 @@ fn a_bad_outline_is_refused_saying_why() {
         json!({"outline": o})
     };
     let side = face(json!({"side": "left"}));
-    let only_angle = "only an angle's `a` and `b` take one";
+    let only_angle = "can only be a line of an angle dimension";
     let cases = [
         (angle(json!({"outline": {"face": [50, -10, 25], "side": "left"}})), "isn't on a cylinder or a cone"),
         (angle(face(json!({"toward": [0, 0, 0]}))), "`toward`"),
@@ -2449,7 +2475,7 @@ fn a_bad_outline_is_refused_saying_why() {
         (angle(face(json!({}))), "`side` or `toward`"),
         (angle(face(json!({"side": "up"}))), "`side` is left or right"),
         (angle(face(json!({"side": "left", "extra": 1}))), "an outline is"),
-        (json!({"view": v, "kind": {"linear": {"a": side, "b": [0, -10, 20], "direction": "vertical"}}}), "can't end on an outline yet"),
+        (json!({"view": v, "kind": {"linear": {"a": side, "b": [0, -10, 20], "direction": "vertical"}}}), "can only be a line of an angle dimension"),
         (json!({"view": v, "kind": {"linear": {"a": [0, -10, 20], "b": side, "direction": "vertical"}}}), only_angle),
         (json!({"view": v, "kind": {"chain": {"points": [side, [0, -10, 20], [100, -10, 20]]}}}), only_angle),
         (json!({"view": v, "kind": {"baseline": {"origin": [0, -10, 20], "targets": [side, [100, -10, 20]]}}}), only_angle),

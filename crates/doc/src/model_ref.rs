@@ -113,7 +113,9 @@ pub struct ModelOutline {
     /// The direction of the surface's axis in the body's own frame as it was when the line was
     /// picked, a vector kept with its sign. When the axis is read in another direction (a move or
     /// rotate feature, or a sketch edit, turned the shape inside its body) which line was picked
-    /// can't be told, and the dimension says so. A turn about the axis itself is not detected.
+    /// can't be told, and the dimension says so. A cylinder's axis is compared up to its sign (the same
+    /// rod built from the other end is the same shape); a cone's is not. A turn about the axis itself
+    /// is not detected, and for a cone it swaps the values of its two lines.
     #[serde(deserialize_with = "axis")]
     pub axis: [f64; 3],
 }
