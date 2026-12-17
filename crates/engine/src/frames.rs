@@ -146,6 +146,7 @@ pub(crate) const BODY_NAME_KEYS: &[&str] = &[
     "bodies",
     "body",
     "exclude_pairs",
+    "face_bodies",
     "face_body",
     "ignore",
     "keep_body",
@@ -218,7 +219,9 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // faces (a tool on a part placed apart is refused, as it was, rather than cutting where
         // that part was made). The sketch it may split with is read in the sketch's own
         // component.
-        "solid.split_face" => &[("faces", Picks), ("plane", Plane), ("tool", ToolFace), ("direction", ActiveDir), ("body", Body)],
+        "solid.split_face" => {
+            &[("faces", Picks), ("face_bodies", Body), ("plane", Plane), ("tool", ToolFace), ("direction", ActiveDir), ("body", Body)]
+        }
         TRANSFORM_FACE => &[("face", Pick), ("body", Body), ("translate", Delta), ("axis", Dir), ("origin", Moved)],
         "solid.thread" => &[("face", Pick), ("faces", Picks), ("from", Plane), ("up_to", Plane)],
         "shaft_spline.insert" => &[("shaft_face", Pick), ("shaft_start", Pick), ("bore_face", Pick), ("bore_start", Pick)],
@@ -2302,6 +2305,30 @@ fn map_local_with_input(
             m.changed = true;
         }
     }
+    let split_face_bodies = (id == "solid.split_face").then(|| obj.get("face_bodies")?.as_array()).flatten().filter(|bodies| !bodies.is_empty());
+    if let Some(targets) = split_face_bodies {
+        if obj.get("faces").and_then(Value::as_array).is_some_and(|faces| {
+            faces
+                .iter()
+                .zip(targets)
+                .any(|(face, target)| face.get("body").and_then(Value::as_str).is_some_and(|embedded| Some(embedded) != target.as_str()))
+        }) {
+            refuse("a face pick's body must match its entry in `face_bodies`");
+            return None;
+        }
+        let cutter = obj.get("tool").and_then(|tool| tool.get("body")).and_then(Value::as_str);
+        let bodies = m.f.bodies(s);
+        for name in targets.iter().filter_map(Value::as_str).chain(cutter) {
+            // Only the canonical placement uses the definition's name. Tree traversal can
+            // enumerate a nested copy first, while evaluation still uses the canonical path.
+            if let Some((world, definition, _)) = bodies.iter().find(|(world, _, _)| world == name)
+                && world != definition
+            {
+                refuse(format!("Split Face on several bodies cannot use `{name}`: select `{definition}` instead"));
+                return None;
+            }
+        }
+    }
     let box_done = id == "solid.box" && m.world_box(obj, &mut out);
     if id == "solid.move" && obj.get("copy").and_then(Value::as_bool) == Some(true) {
         let copies = match saved_copies {
@@ -2353,6 +2380,15 @@ fn map_local_with_input(
                     local
                 }
                 Pick => m.pick(v, body.as_deref()),
+                Picks
+                    if let Some(bodies) = split_face_bodies
+                        && let Some(faces) = v.as_array()
+                        && faces.len() == bodies.len() =>
+                {
+                    Some(Value::Array(
+                        faces.iter().zip(bodies).map(|(face, name)| m.picks(face, name.as_str()).unwrap_or_else(|| face.clone())).collect(),
+                    ))
+                }
                 Picks => m.picks(v, body.as_deref()),
                 ToolPicks => m.picks(v, obj.get("tool").and_then(|t| t.get("body")).and_then(Value::as_str)),
                 ActiveTool => m.active_tool(v),
@@ -2444,6 +2480,20 @@ fn map_local_with_input(
                     } else {
                         None
                     }
+                }
+                // A shared plane is authored once, in the feature frame. A shared tool-face
+                // point is likewise kept in its own body's frame for each target's evaluation.
+                Plane if split_face_bodies.is_some() => {
+                    let first = m.first.replace(m.f.active);
+                    let plane = m.limit(v, None);
+                    m.first = first;
+                    plane
+                }
+                ToolFace if split_face_bodies.is_some() => {
+                    let first = m.first.take();
+                    let tool = m.tool_face(v, v.get("body").and_then(Value::as_str));
+                    m.first = first;
+                    tool
                 }
                 Plane => m.limit(v, body.as_deref()),
                 ToolFace => m.tool_face(v, body.as_deref()),
