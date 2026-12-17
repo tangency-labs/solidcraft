@@ -25462,6 +25462,120 @@ fn a_closed_rim_chamfered_by_two_distances_lies_between_its_equal_chamfers() {
     assert!(inner < two && two < outer, "{inner} < {two} < {outer}");
 }
 
+/// T-7073: #30528's closed rim chamfered 0.2 on the faces facing up more and 0.18 on the
+/// sphere holds both setbacks: from stations on the rim's two flat-top arcs (clear of their
+/// ends, where the rim runs onto the rounds), the chamfer's contact line on the top (z = 15)
+/// lies 0.2 off the rim and its contact line on the sphere 0.18. The station solve holds them
+/// in the faces' tangent planes; the sphere (radius 5) bends off its tangent plane by
+/// `d^2 / 2R` over the setback, 0.0032, and the line the tangent planes meet in moves off the
+/// rim by as much, so both are held to 0.01. (A band of 0.19 on both faces, which the
+/// containment test alone lets through, misses one or the other by 0.01.)
+#[test]
+fn a_closed_rim_chamfered_by_two_distances_holds_each_setback_on_its_face() {
+    let centre = Vec3::new(0.0, 0.0, 15.0);
+    let r_sphere = 5.0_f64;
+    all_fixes();
+    let block = make_box([-5.0, -10.0, -15.0], [10.0, 20.0, 30.0]).unwrap();
+    let order = block.own_order();
+    let all: Vec<usize> = (0..order.edges.len()).collect();
+    blend_ordered(
+        &block,
+        &order,
+        Blend::Round,
+        &all,
+        &[1.5],
+        &[],
+        Corners::Filled,
+        BlendOptions::default(),
+    )
+    .unwrap();
+    let ball = solidcore_ops::make_sphere([0.0, 0.0, 15.0], r_sphere).unwrap();
+    let part =
+        solidcore_ops::boolean::boolean(block, ball, solidcore_ops::boolean::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+    let on_sphere = |p: [f64; 3]| (Vec3::new(p[0], p[1], p[2]) - centre).length() - r_sphere;
+    let order = part.own_order();
+    let samples = part.edge_samples(&order, &[0.0, 0.3, 0.7, 1.0]).unwrap();
+    let rim: Vec<usize> = (0..samples.len())
+        .filter(|&i| {
+            samples[i]
+                .iter()
+                .all(|p| on_sphere(*p).abs() < 1e-4 && p[2] > 13.0)
+        })
+        .collect();
+    assert_eq!(rim.len(), 5);
+    let top_arcs: Vec<usize> = rim
+        .iter()
+        .copied()
+        .filter(|&e| samples[e].iter().all(|p| (p[2] - 15.0).abs() < 1e-9))
+        .collect();
+    assert_eq!(top_arcs.len(), 2);
+    // stations on the flat-top arcs, clear of their ends
+    let (k0, before) = kernel_copy(&part);
+    let mut stations = Vec::new();
+    for &e in &top_arcs {
+        let id = before.edge_list()[e];
+        let curve = edge::evaluation_curve(&before, id).unwrap().unwrap();
+        let ivl = before.edge(id).unwrap().interval;
+        for i in 2..=8 {
+            stations.push(
+                curve
+                    .evaluate_point(&k0, ivl.evaluate(f64::from(i) / 10.0))
+                    .unwrap(),
+            );
+        }
+    }
+    chamfer_sides_facing(
+        &part,
+        &rim,
+        0.2,
+        ChamferSecond::Distance(0.18),
+        [0.0, 0.0, 1.0],
+    )
+    .unwrap_or_else(|e| panic!("the chamfer does not build: {e:?}"));
+    assert!(part.check(CheckLevel::All).unwrap().is_valid());
+    let (k, after) = kernel_copy(&part);
+    let order = part.own_order();
+    let samples = part.edge_samples(&order, &[0.0, 0.5, 1.0]).unwrap();
+    let on_top: Vec<usize> = (0..samples.len())
+        .filter(|&i| {
+            samples[i].iter().all(|p| (p[2] - 15.0).abs() < 1e-7)
+                && samples[i][1][0].abs() < 4.9
+                && samples[i][1][1].abs() < 9.9
+        })
+        .collect();
+    let on_ball: Vec<usize> = (0..samples.len())
+        .filter(|&i| {
+            samples[i].iter().all(|p| on_sphere(*p).abs() < 1e-6)
+                && samples[i][1][2] < 15.0 - 1e-3
+                && samples[i][1][2] > 13.0
+        })
+        .collect();
+    let nearest = |ids: &[usize], p: Vec3| -> f64 {
+        ids.iter()
+            .map(|&i| {
+                edge_closest_point(&k, &after, after.edge_list()[i], p)
+                    .unwrap()
+                    .closest
+                    .distance
+            })
+            .fold(f64::INFINITY, f64::min)
+    };
+    for p in &stations {
+        let top = nearest(&on_top, *p);
+        let ball = nearest(&on_ball, *p);
+        assert!(
+            (top - 0.2).abs() < 0.01,
+            "setback on the top {top} at {p:?}"
+        );
+        assert!(
+            (ball - 0.18).abs() < 0.01,
+            "setback on the sphere {ball} at {p:?}"
+        );
+    }
+}
+
 /// #30528: chamfering a closed rim where a sphere cut crosses from a flat top face (90 deg
 /// wedge) onto cylindrical rounds (~31.8 deg narrowest wedge) must keep the requested setback
 /// across the whole rim instead of shrinking the flat-top arcs to the narrowest round wedge's

@@ -2852,7 +2852,7 @@ impl FilletSolver {
                     .ok_or_else(|| invalid("more solution values than user doubles"))?;
                 *slot = sol_at(x, i)?;
             }
-            ops.solver().stamp_station_ratio(tsect);
+            ops.solver_mut().stamp_station_ratio(k, tsect)?;
         }
         Ok(sol.found)
     }
@@ -3113,7 +3113,7 @@ impl FilletSolver {
                 *slot = sol_at(x, i)?;
             }
         }
-        ops.solver().stamp_station_ratio(tsect);
+        ops.solver_mut().stamp_station_ratio(k, tsect)?;
         Ok(Some(edgeuse_parameter))
     }
 

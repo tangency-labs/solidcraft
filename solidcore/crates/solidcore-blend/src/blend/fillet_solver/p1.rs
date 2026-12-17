@@ -801,16 +801,53 @@ impl FilletSolver {
         )
     }
 
-    /// Not upstream (T-7073): where two different station setbacks are held, keep the station's
-    /// offset ratio ([`FilletSolver::station_ratio`], set by the solve that found `tsect`) in
-    /// its second user double, after the radius, so that setting the offsets up from the point
-    /// later puts rail 1's where the solve did.
-    pub(crate) fn stamp_station_ratio(&self, tsect: &mut TsectPnt) {
-        if self.station_setbacks().is_some_and(|[a, b]| a != b) {
-            if let Some(slot) = tsect.user_doubles.get_mut(1) {
-                *slot = self.station_ratio;
-            }
+    /// Not upstream (T-7073): where the chamfer holds two different setbacks at every station,
+    /// the station's offset ratio at the point `tsect` (rail 1's offset over rail 0's, from the
+    /// dot of the rails' surfaces' inward normals at its two (u, v)), kept in its second user
+    /// double after the radius and made the solver's [`FilletSolver::station_ratio`]. It is read
+    /// from the point itself, not from the solve's last evaluation: a solve can evaluate a trial
+    /// it then rejects for another candidate (`LocalSolveNd`'s clamped step), and setting the
+    /// offsets up from the point later must put rail 1's where the point's own normals do.
+    ///
+    /// # Errors
+    ///
+    /// Those of the normals' evaluations.
+    pub(crate) fn stamp_station_ratio(&mut self, k: &Kernel, tsect: &mut TsectPnt) -> Result<()> {
+        use crate::intersect::surface_intersector::p1::SrfIndex;
+        let Some(setbacks @ [a, b]) = self.station_setbacks() else {
+            return Ok(());
+        };
+        if a == b {
+            return Ok(());
         }
+        let mut inward = [Vec3::ZERO; 2];
+        for (rail, (normal, at)) in inward
+            .iter_mut()
+            .zip([
+                tsect.uv_pos(SrfIndex::First),
+                tsect.uv_pos(SrfIndex::Second),
+            ])
+            .enumerate()
+        {
+            let orientation = self.orientation(rail)?;
+            let surface = &mut self
+                .surface_mut(rail)?
+                .ok_or_else(|| invalid("no offset surface"))?
+                .surface
+                .surface;
+            *normal =
+                orientation * surface.evaluate_normal_extending(k, at, Side::Left, Side::Left)?;
+        }
+        let p = inward[0].dot(inward[1]);
+        let ([r1, r2], _) =
+            crate::surface::procedural_blend::chamfer::ChamferDefinition::station_offsets(
+                setbacks, p,
+            )?;
+        self.station_ratio = r2 / r1;
+        if let Some(slot) = tsect.user_doubles.get_mut(1) {
+            *slot = self.station_ratio;
+        }
+        Ok(())
     }
 
     /// The station's offset ratio a point found by the solve carries
