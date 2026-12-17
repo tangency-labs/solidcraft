@@ -572,11 +572,27 @@ pub(crate) fn picked_point_in(s: &Session, cmd: &str, p: &Value, st: &solidcraft
 }
 
 /// Whether the picks of `construct.point.edge_plane` in `p`, given in the world, cross at two
-/// points, so that `other_side` chooses between them (#33741).
-pub fn point_has_other_side(s: &Session, p: &Value) -> bool {
-    let Ok(world) = s.world_state() else { return false };
-    let def = picked_point_in(s, "construct.point.edge_plane", p, &world);
-    def.ok().flatten().is_some_and(|def| solidcraft_doc::construct::has_other_side(&s.placed_document(), &world, &def))
+/// points, so that `other_side` chooses between them (#33741). `component` is the point's own: the
+/// picks go into its frame, as they do when the point is made, so a plane by name is its plane.
+pub fn point_has_other_side(s: &Session, p: &Value, component: u64) -> bool {
+    crossing_twice(s, p, component).unwrap_or(false)
+}
+
+fn crossing_twice(s: &Session, p: &Value, component: u64) -> Option<bool> {
+    use solidcraft_doc::construct::has_other_side;
+    let world = s.world_state().ok()?;
+    let def = picked_point_in(s, "construct.point.edge_plane", p, &world).ok()??;
+    let doc = s.placed_document();
+    if component == 0 {
+        return Some(has_other_side(&doc, &world, 0, &def));
+    }
+    let frame = if component == s.active_component { s.active_component_frame() } else { doc.component_transform(component) };
+    let mut kind = FeatureKind::ConstructionPoint { def };
+    kind.transform_geometry(&solidcraft_doc::mat_inverse(&frame)?);
+    let FeatureKind::ConstructionPoint { def } = &kind else { return None };
+    let model = s.model.state();
+    let seen = solidcraft_doc::state_in_frame_at(&doc, &model, component, frame).ok()?;
+    Some(has_other_side(&doc, &seen, component, def))
 }
 
 /// A point made of picks as its command and saved references, each under the parameter of the

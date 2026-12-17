@@ -1109,6 +1109,8 @@ struct PathChain {
 #[derive(Clone, Debug)]
 struct TwoCrossings {
     revision: u64,
+    /// The point's component and where it is shown.
+    component: (u64, solidcraft_engine::doc::Mat),
     picks: Value,
     found: bool,
 }
@@ -1125,11 +1127,14 @@ pub(crate) fn shows_other_side(app: &SolveApp, d: &mut Dialog) -> bool {
         picks.remove("other_side");
     }
     let revision = app.session.revision;
+    let s = &app.session;
+    let own = d.editing.and_then(|(id, _)| s.doc.feature(id)).map_or(s.active_component, |f| f.component);
+    let component = (own, feature_frame(s, own));
     let found = match &d.two_crossings {
-        Some(kept) if kept.revision == revision && kept.picks == picks => kept.found,
+        Some(kept) if kept.revision == revision && kept.component == component && kept.picks == picks => kept.found,
         _ => {
-            let found = solidcraft_engine::cmd::point_has_other_side(&app.session, &picks);
-            d.two_crossings = Some(TwoCrossings { revision, picks, found });
+            let found = solidcraft_engine::cmd::point_has_other_side(s, &picks, own);
+            d.two_crossings = Some(TwoCrossings { revision, component, picks, found });
             found
         }
     };

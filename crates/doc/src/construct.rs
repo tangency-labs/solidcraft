@@ -1979,12 +1979,13 @@ fn is_round_edge(st: &ModelState, g: &GeoRef) -> bool {
     edge_pick(st, *at, name).is_ok_and(|(b, i, _)| kernel::datum::edge_circle(&b.body, i).is_ok())
 }
 
-/// Whether `def` is a point at an edge and a plane with two crossings to choose from, read in the
-/// world model `st`: whether a dialog shows Other side (#33741).
-pub fn has_other_side(doc: &Document, st: &ModelState, def: &PointDef) -> bool {
+/// Whether `def` is a point at an edge and a plane with two crossings to choose from: whether a
+/// dialog shows Other side (#33741). `def` and `st` are in the frame of `component`, the point's
+/// own, where YZ is the component's plane.
+pub fn has_other_side(doc: &Document, st: &ModelState, component: u64, def: &PointDef) -> bool {
     let PointDef::EdgeAndPlane { edge, plane, .. } = def else { return false };
     let (vals, _) = doc.param_values();
-    edge_plane_points(&Ctx { doc, vals: &vals, st, depth: 0, component: 0 }, edge, plane).is_ok_and(|points| points.len() == 2)
+    edge_plane_points(&Ctx { doc, vals: &vals, st, depth: 0, component }, edge, plane).is_ok_and(|points| points.len() == 2)
 }
 
 /// Where a curve crosses or touches a plane. The two points of a `circle` (centre, axis) are in

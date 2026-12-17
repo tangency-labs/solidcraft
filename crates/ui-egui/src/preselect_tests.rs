@@ -6851,6 +6851,37 @@ fn point_at_edge_and_plane_chooses_between_two_crossings() {
     assert!(now.x.abs() < 1e-6 && (now.y + other.y).abs() < 1e-6, "unticked, the point is on the first side: {now:?}");
 }
 
+/// #33788 review: in a moved component, YZ is the component's own plane, so its round edge crosses
+/// it at two points and Other side shows, while the point is made and while it is edited from the
+/// root.
+#[test]
+fn point_at_edge_and_plane_in_a_moved_component_shows_other_side() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0]})).unwrap();
+    h.app.run("solid.cylinder", json!({"base": [100, 0, 0], "radius": 23, "height": 20})).unwrap();
+    h.settle();
+    h.app.start("construct.point.edge_plane");
+    let round = crate::dialogs::edge_sel(&h.app.session, Vec3::new(123.0, 0.0, 20.0)).unwrap();
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![round];
+    d.inputs[1].items = vec![Sel::Plane { name: "YZ".into(), feature: None }];
+    wait_feature_preview(&mut h);
+    let shown = || crate::scenario::handle_at("dialog:Other side").is_some();
+    assert!(shown(), "two crossings");
+    let Kind::Construct { other_side, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!() };
+    *other_side = Some(true);
+    h.frames(2);
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog);
+    let id = h.app.session.doc.features.last().unwrap().id;
+    assert!(h.app.session.doc.to_json().contains("\"other_side\""), "the choice is saved");
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    h.app.edit_feature(id);
+    h.frames(3);
+    assert!(shown(), "editing it from the root shows the check box");
+}
+
 /// #17154 review: a point along a model edge reopens on its saved edge, and picking another edge
 /// while editing moves the point there: the saved edge gives way to the new pick.
 #[test]

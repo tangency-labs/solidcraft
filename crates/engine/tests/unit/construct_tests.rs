@@ -852,6 +852,26 @@ fn point_where_a_round_edge_crosses_a_plane() {
     assert!(straight.contains("parallel") || straight.contains("in the plane"), "{straight}");
 }
 
+/// In a moved component YZ is the component's own plane: the check for a second point reads the
+/// picks where the point is made, so it agrees with the points, whichever component is active.
+#[test]
+fn point_where_a_round_edge_crosses_a_plane_in_a_moved_component() {
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0]}));
+    run(&mut s, "solid.cylinder", json!({"base": [100, 0, 0], "radius": 23, "height": 20}));
+    let part = s.active_component;
+    let picks = json!({"edge": {"edge": [123, 0, 20]}, "plane": "YZ"});
+    run(&mut s, "construct.point.edge_plane", json!({"edge": picks["edge"], "plane": "YZ", "name": "P"}));
+    run(&mut s, "construct.point.edge_plane", json!({"edge": picks["edge"], "plane": "YZ", "other_side": true, "name": "Q"}));
+    assert_two_sides([point(&s, "P"), point(&s, "Q")], Vec3::new(100.0, 23.0, 20.0), Vec3::new(100.0, -23.0, 20.0));
+    let twice = |s: &Session, component: u64| crate::cmd::point_has_other_side(s, &picks, component);
+    assert!(twice(&s, part), "made in the component");
+    run(&mut s, "component.activate", json!({"component": 0}));
+    assert!(twice(&s, part), "edited from the root");
+    assert!(!twice(&s, 0), "the root's YZ is 100 mm away");
+}
+
 /// An arc edge that crosses the plane once gives that point (#33741).
 #[test]
 fn point_where_an_arc_edge_crosses_a_plane_once() {
