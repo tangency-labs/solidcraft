@@ -385,8 +385,8 @@ mod tests {
     /// Row 22 (#32959): an L whose legs face different ways cannot be joined (a thicken refuses
     /// it), but each leg moved on its own is what 0.66.0 builds: extended gives apart's body,
     /// the two 40 × 50 and 40 × 80 faces each moved 5 along its own normal (5200 mm², 8
-    /// edges), with one note naming the turned face and the edge it shares, and no option the
-    /// window lacks.
+    /// edges), with one note naming the edge they share (either leg may be the turned one), and
+    /// no option the window lacks.
     #[test]
     fn extended_corners_keep_faces_facing_different_ways_apart_saying_so() {
         let l = l_sheet(90.0);
@@ -398,10 +398,14 @@ mod tests {
         let [note] = notes.as_slice() else { panic!("one note: {notes:?}") };
         assert_eq!((note.faces.as_slice(), note.defect.as_str()), (&[0, 1][..], OffsetKeptApart::FACING_APART), "{note}");
         let shared = (0..turned.record().edges.len()).find(|&e| turned.record().edges[e].uses.len() == 2).expect("the corner edge");
-        assert_eq!(note.edge, Some(shared), "{note}");
-        assert!(note.face.is_some_and(|f| f < 2), "{note}");
-        let words = note.to_string();
-        assert!(words.contains("faces the other way") && words.contains("Reverse Normal") && !words.contains("apart\""), "{words}");
+        assert_eq!((note.edge, note.face), (Some(shared), None), "{note}");
+        assert_eq!(
+            note.to_string(),
+            format!(
+                "faces 0, 1 kept apart: the faces either side of edge {shared} face different ways, so their offsets cannot be joined \
+                 there; Reverse Normal on one of them joins them"
+            )
+        );
     }
 
     /// Row 23 (#32959): a Y of three 40 high walls 10 long from one spine has no one way its

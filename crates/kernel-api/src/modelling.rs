@@ -267,8 +267,8 @@ impl OffsetKeptApart {
     /// [`Self::defect`] for a face its neighbours' offsets would leave nothing of (the
     /// construction's `SheetFaceVanishes`).
     pub const FACE_VANISHES: &'static str = "SheetFaceVanishes";
-    /// [`Self::defect`] for neighbours that face different ways across the edge they share:
-    /// [`Self::face`] is the one turned against its neighbour, [`Self::edge`] that edge.
+    /// [`Self::defect`] for neighbours that face different ways across the edge they share
+    /// ([`Self::edge`]); which of the two is turned is the user's to say, so no face is named.
     pub const FACING_APART: &'static str = "FacesFacingApart";
     /// [`Self::defect`] for an edge ([`Self::edge`]) three or more of the faces share (the
     /// construction's `SheetNonManifold`), so which offsets meet across it is not decided.
@@ -292,11 +292,11 @@ impl std::fmt::Display for OffsetKeptApart {
         match self.defect.as_str() {
             Self::FACE_VANISHES => return write!(f, "joined, nothing of {}'s offset would be left", named("face", self.face)),
             Self::FACING_APART => {
-                write!(f, "{} faces the other way from its neighbour", named("face", self.face))?;
-                if let Some(edge) = self.edge {
-                    write!(f, " across edge {edge}")?;
+                return match self.edge {
+                    Some(edge) => write!(f, "the faces either side of edge {edge} face different ways"),
+                    None => write!(f, "two neighbouring faces face different ways"),
                 }
-                return write!(f, ", so their offsets cannot be joined there; Reverse Normal turns it to join them");
+                .and_then(|()| write!(f, ", so their offsets cannot be joined there; Reverse Normal on one of them joins them"));
             }
             Self::EDGE_OF_THREE => {
                 return write!(f, "{} bounds three or more of them, so which offsets meet across it is not decided", named("edge", self.edge));
@@ -647,9 +647,9 @@ mod tests {
             .to_string()
         };
         assert_eq!(
-            note(OffsetKeptApart::FACING_APART, Some(1), Some(3), None),
-            "faces 0, 1, 2 kept apart: face 1 faces the other way from its neighbour across edge 3, so their offsets cannot be \
-             joined there; Reverse Normal turns it to join them"
+            note(OffsetKeptApart::FACING_APART, None, Some(3), None),
+            "faces 0, 1, 2 kept apart: the faces either side of edge 3 face different ways, so their offsets cannot be joined \
+             there; Reverse Normal on one of them joins them"
         );
         assert_eq!(
             note(OffsetKeptApart::EDGE_OF_THREE, None, Some(4), None),

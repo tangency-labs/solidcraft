@@ -1495,10 +1495,8 @@ pub fn offset_faces_joined(body: &Body, picked: &[usize], distance: f64, toleran
                 continue;
             }
             Ok(Err(note)) => note,
-            // a stop or cancel is no answer: passed on
-            Err(e @ KernelError::Stopped(_)) => return Err(e),
-            // any other error of the joined offset moves the faces apart, its words said
-            Err(e) => Some(imp::join_failed(&e)),
+            // any error of the joined offset but a stop moves the faces apart, its words said
+            Err(e) => Some(unless_stopped(e)?),
         };
         // the faces move apart, as `corners: "apart"` moves them, and the caller is told
         if let Some(mut note) = note {
@@ -1533,12 +1531,18 @@ pub fn offset_faces_joined(body: &Body, picked: &[usize], distance: f64, toleran
 /// offset of them stopped on `e` outside any one component: one note for all of them with `e`'s
 /// words. A stop or cancel passes through.
 fn apart_after(e: KernelError, body: &Body, picked: &[usize], distance: f64, tolerance: f64) -> Result<(Body, Vec<OffsetKeptApart>)> {
-    if matches!(e, KernelError::Stopped(_)) {
-        return Err(e);
-    }
-    let mut note = imp::join_failed(&e);
+    let mut note = unless_stopped(e)?;
     note.faces = picked.to_vec();
     Ok((offset_faces(body, picked, distance, tolerance)?, vec![note]))
+}
+
+/// The joined offset's error `e` as the note for faces moved apart ([`OffsetKeptApart::JOIN_FAILED`],
+/// its words kept); a stop or cancel ([`KernelError::Stopped`]) is no answer and is passed on.
+fn unless_stopped(e: KernelError) -> Result<OffsetKeptApart> {
+    match e {
+        KernelError::Stopped(_) => Err(e),
+        e => Ok(imp::join_failed(&e)),
+    }
 }
 
 /// A planar surface extended: the chosen straight edges (picked by points on them) move outward in
@@ -3200,9 +3204,10 @@ mod imp {
         Made(Brep, Option<Vec<FaceProv>>),
         /// Faces that meet only smoothly, which the caller offsets face by face.
         Smooth,
-        /// Faces whose joined offset the construction could not close (SMLib's
-        /// `SheetNotJoined`): the caller moves them apart, saying so with this note (its
-        /// `faces` the caller's to fill).
+        /// Faces the joined offset cannot be made of (the construction could not close it,
+        /// would leave a face out, or cannot take the faces as they are: [`not_joined`] and the
+        /// faces facing different ways): the caller moves them apart, saying so with this note
+        /// (its `faces` the caller's to fill).
         Apart(OffsetKeptApart),
     }
 
@@ -3228,6 +3233,7 @@ mod imp {
         let picked_face = |canonical: usize| one.faces.get(canonical).and_then(|part| picked.get(*part).copied());
         // neighbours facing different ways: a thicken refuses them; moved apart, each face's
         // offset is on its own side, as the face-by-face offset makes it
+        // (the note names their edge, not a face: which of the two is turned is the user's to say)
         if let Some([a, b]) = solidcore_ops::record_check::faces_facing_apart(&one.brep) {
             let shared = one.brep.edges.iter().position(|e| match e.uses.as_slice() {
                 [x, y] => (x.face.min(y.face), x.face.max(y.face)) == (a, b),
@@ -3239,7 +3245,7 @@ mod imp {
                 stage: None,
                 cause: None,
                 unextended: None,
-                face: picked_face(b as usize),
+                face: None,
                 edge: shared.and_then(|c| one.edges.get(c).copied()),
             }));
         }
@@ -3372,7 +3378,7 @@ mod imp {
     /// ([`OffsetKeptApart::JOIN_FAILED`]). A face whose own offset cannot be made (one that
     /// folds) is then refused by the face-by-face offset, in its words, as 0.66.0 refuses it.
     /// So the joined offset never refuses what the face-by-face offset builds (#32959).
-    fn not_joined(
+    pub(super) fn not_joined(
         e: solidcraft_smlib::Error,
         order: Option<&solidcraft_smlib::history::Order>,
         one: &Canonical,
@@ -3824,6 +3830,27 @@ mod tests {
 
     fn rel(a: f64, b: f64) -> f64 {
         (a - b).abs() / b.abs().max(1e-9)
+    }
+
+    /// A stop or cancel in the joined offset (#32959) is passed on as a stop, never turned into
+    /// faces moved apart with a note: SMLib's cancel of the joined construction, and a stop met
+    /// grouping the faces or putting the components together. Any other error is a note with its
+    /// words.
+    #[test]
+    fn a_stop_in_the_joined_offset_is_passed_on_not_kept_apart() {
+        use solidcore_record::{Plane, Seg2, Vec2};
+        let words = "SMLib offset: cancelled".to_owned();
+        assert_eq!(unless_stopped(KernelError::Stopped(words.clone())).unwrap_err(), KernelError::Stopped(words));
+        let note = unless_stopped(KernelError::Failed("x".into())).unwrap();
+        assert_eq!((note.defect.as_str(), note.cause.as_deref()), (OffsetKeptApart::JOIN_FAILED, Some("the operation failed: x")));
+        let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Y };
+        let l = vec![Seg2::Line { a: Vec2::new(0.0, 50.0), b: Vec2::new(0.0, 0.0) }, Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(80.0, 0.0) }];
+        let l = extrude_sheet(&plane, &[l], 0.0, 40.0).unwrap();
+        let one = Parts::of(l.record(), &[(0, false), (1, false)]).unwrap().canonical().unwrap();
+        let stopped = imp::not_joined(solidcraft_smlib::Error::Cancelled("offset"), None, &one, &[0, 1]);
+        assert!(matches!(stopped, Err(KernelError::Stopped(_))));
+        let body = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        assert!(matches!(apart_after(KernelError::Stopped("stopped".into()), &body, &[0], 1.0, 0.01), Err(KernelError::Stopped(_))));
     }
 
     /// Morph's kernel call runs under `Contract::Closed`: the result is tested by topology alone
