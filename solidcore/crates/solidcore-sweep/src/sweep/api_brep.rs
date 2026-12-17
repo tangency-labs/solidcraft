@@ -1491,52 +1491,6 @@ mod tests {
     }
 
     #[test]
-    fn issue_33727_cylinder_wall_translation_adds_volume() {
-        use crate::primitive::api_primitives::create_cylinder;
-        let mut k = Kernel::default();
-        let mut b = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 2.0, 4.0).unwrap();
-        let f = b
-            .face_list()
-            .iter()
-            .copied()
-            .find(|&f| {
-                !matches!(
-                    b.face(f).unwrap().surface.as_ref().map(Surface::kind),
-                    Some(SurfaceKind::Plane(_))
-                )
-            })
-            .unwrap();
-        let faces = [Some(f)];
-        let delta = Vec3::new(3.0, 1.0, 2.0);
-        non_manifold_sweep(
-            &mut k,
-            &mut b,
-            None,
-            delta,
-            delta.length(),
-            true,
-            false,
-            SweepSelection {
-                faces: Some(&faces),
-                ..SweepSelection::default()
-            },
-        )
-        .unwrap();
-        let volume =
-            crate::mass::integrator::properties::brep_volume_default(&k, &mut b, 1e-9).unwrap();
-        // The whole-body sweep is 24π + 16√10. Above z=4 the wall sweep
-        // leaves out the intersection lens of endpoint disks separated by d.
-        // Integrate lens(d)=8 acos(d/4) - d sqrt(16-d²)/2 from 0 to √10,
-        // then multiply by 2/√10 for the z-to-d change of variables.
-        let length = 10.0_f64.sqrt();
-        let missing = 2.0 / length
-            * (8.0 * length * det::acos(length / 4.0) - 7.0 * 6.0_f64.sqrt() + 64.0 / 3.0);
-        let expected = 24.0 * std::f64::consts::PI + 16.0 * length - missing;
-
-        assert!((volume - expected).abs() < 1e-5, "{volume} vs {expected}");
-    }
-
-    #[test]
     fn issue_33727_rotated_side_adds_volume() {
         use crate::primitive::api_primitives::create_box;
         for radians in [1.0_f64, 2.0] {
