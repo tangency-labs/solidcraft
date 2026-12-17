@@ -3518,6 +3518,29 @@ fn a_pipe_and_a_sweep_along_a_body_edge_find_it_where_the_part_is_shown() {
     }
 }
 
+/// Which body a point lies on is measured on the exact faces: a box 20 on a side has the diagonal
+/// 20√3 ≈ 34.64, so a point up to a thousandth of that, 0.0346, off its top is on it, and 0.04 is
+/// not; a point on a cylinder's wall is 0 from it, where the display mesh's chords lie inside.
+#[test]
+fn the_body_under_a_point_is_measured_on_its_exact_faces() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "operation": "new", "body_name": "Cube"}));
+    run(&mut s, "solid.cylinder", json!({"base": [50, 0, 0], "axis": [0, 0, 1], "radius": 7, "height": 10, "operation": "new", "body_name": "Rod"}));
+    let st = s.model.state();
+    let cube = st.body("Cube").unwrap();
+    assert_eq!(super::body_distance(cube, Vec3::new(10.0, 10.0, 20.0)), Some(0.0));
+    let d = super::body_distance(cube, Vec3::new(10.0, 10.0, 20.03)).unwrap();
+    assert!((d - 0.03).abs() < 1e-9, "{d}");
+    assert_eq!(super::body_distance(cube, Vec3::new(10.0, 10.0, 20.04)), None);
+    assert_eq!(super::body_distance(cube, Vec3::new(f64::NAN, 10.0, 20.0)), None);
+    let rod = st.body("Rod").unwrap();
+    // 7 along the 30° direction from the axis: on the wall, between the mesh's vertices.
+    let (c, sn) = (3.0_f64.sqrt() / 2.0, 0.5);
+    let d = super::body_distance(rod, Vec3::new(50.0 + 7.0 * c, 7.0 * sn, 5.0)).unwrap();
+    assert!(d < 1e-9, "{d}");
+    assert_eq!(super::body_distance(rod, Vec3::new(10.0, 10.0, 20.0)), None, "the cube's top is off the rod");
+}
+
 #[test]
 fn every_body_key_of_the_frames_table_is_looked_up_without_its_spaces() {
     use crate::frames::{BODY_NAME_KEYS, K, table};

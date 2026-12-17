@@ -14,8 +14,8 @@ use solidcraft_kernel_api::record::Vec3;
 use solidcraft_kernel_api::{BackendError, HeldBody, HeldKernel};
 
 use crate::{Body, Continuity, Result};
+use solidcraft_kernel_api::op_values::MorphOptions;
 use solidcraft_kernel_solidcore as adapter;
-use solidcraft_kernel_solidcore::services::morph::MorphOptions;
 use solidcraft_kernel_solidcore::{adopt, checks};
 
 /// What the kernel interface gives back for one body made.

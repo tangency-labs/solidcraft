@@ -50,6 +50,8 @@
 //!   block, outside the data / parameter / knot slices, or to entries upstream never
 //!   initialised (a [`cpts_from_srf_data`] matrix larger than the extracted row or
 //!   column) return [`SolidError::InvalidInput`] instead of undefined behaviour.
+//! - [`approx_knots`] with two control points fits the line through the first and the
+//!   last point, as its contract says; upstream's branch for it takes the first two.
 //! - The `NL_STACKS` arguments and the routine-name strings have no counterpart.
 //! - Work arrays that cannot be reserved return [`NurbsFailure::Memory`] (upstream's
 //!   `NL_MEM_ERR` from a failed `N_Malloc`) instead of aborting. Index arithmetic on
@@ -804,8 +806,11 @@ pub fn interp_first_derivs_and_knots<P: FitPoint>(
 
 /// Least-squares approximation of the points `a[0..=m]` at the parameters `u` by a
 /// curve with control points `0..=n`, degree `p` and knot vector `knt`, through the
-/// first and last point (upstream `N_FitCrvApproxKnots`). For `n < 2` the result is
-/// the line between `a[0]` and `a[1]`.
+/// first and last point (upstream `N_FitCrvApproxKnots`). For `n < 2` (two control
+/// points) the result is the line from the first point `a[0]` to the last `a[m]`: the
+/// only curve of two control points through both. Upstream's branch for it took the
+/// first two points, `a[0]` and `a[1]`, which leaves the last point off the curve
+/// whenever there are more than two.
 ///
 /// # Errors
 ///
@@ -836,19 +841,17 @@ pub fn approx_knots<P: FitPoint>(
     let uc = copy_knots(knt, mc, OP)?;
     let mut pw = alloc(n, CPoint::default(), OP)?;
 
-    if n < 2 {
-        // Just a line between 2 points.
-        put(&mut pw, 0, at(a, 0, OP)?.to_cpoint(), OP)?;
-        put(&mut pw, 1, at(a, 1, OP)?.to_cpoint(), OP)?;
-        return curve(pw, p, uc, OP);
+    // Check error, before either branch: a two-point fit of one sample is refused too.
+    if mk != mc || p > n || m < n {
+        return Err(SolidError::nurbs(OP, NurbsFailure::Input));
     }
 
-    // Check error.
-    if mk != mc {
-        return Err(SolidError::nurbs(OP, NurbsFailure::Input));
-    }
-    if n < 2 || p > n || m < n {
-        return Err(SolidError::nurbs(OP, NurbsFailure::Input));
+    if n < 2 {
+        // The line through the first and the last point: with two control points, the
+        // end interpolation fixes both.
+        put(&mut pw, 0, at(a, 0, OP)?.to_cpoint(), OP)?;
+        put(&mut pw, 1, at(a, m, OP)?.to_cpoint(), OP)?;
+        return curve(pw, p, uc, OP);
     }
 
     // Compute coefficient matrix.
@@ -1162,7 +1165,56 @@ mod tests {
             assert!((eval(&c, *t) - *q).length() < 1e-9);
         }
         let line = approx_knots(&a, &u, &KnotVector::from_slice(&[0.0; 4]).unwrap(), 1, 1).unwrap();
-        assert_eq!(line.cpts()[1], CPoint::from_point(a[1]));
+        assert_eq!(
+            line.cpts()[1],
+            CPoint::from_point(a[10]),
+            "the line runs to the last point"
+        );
+    }
+
+    /// Two control points: the fit is the line through the first and the last point, as the
+    /// contract says, whatever lies between them (five points on a line here, and the same
+    /// ends with the middle points off it). Before, it was the line through the first two
+    /// points, which a rebuild of a two-section loft's straight direction met.
+    #[test]
+    fn two_control_points_fit_the_line_through_the_first_and_last_point() {
+        let on_line: Vec<Vec3> = (0..=4)
+            .map(|i| Vec3::new(f64::from(i), 2.0 * f64::from(i), -1.0))
+            .collect();
+        let u = [0.0, 0.25, 0.5, 0.75, 1.0];
+        let knt = KnotVector::from_slice(&[0.0, 0.0, 1.0, 1.0]).unwrap();
+        let line = approx_knots(&on_line, &u, &knt, 1, 1).unwrap();
+        assert_eq!(
+            line.cpts(),
+            &[
+                CPoint::from_point(on_line[0]),
+                CPoint::from_point(on_line[4])
+            ][..]
+        );
+        for (q, t) in on_line.iter().zip(&u) {
+            assert!((eval(&line, *t) - *q).length() < 1e-12, "{q:?} at {t}");
+        }
+        let mut bent = on_line.clone();
+        bent[2] = Vec3::new(2.0, 9.0, 3.0);
+        let ends = approx_knots(&bent, &u, &knt, 1, 1).unwrap();
+        assert_eq!(
+            ends.cpts(),
+            &[CPoint::from_point(bent[0]), CPoint::from_point(bent[4])][..]
+        );
+    }
+
+    /// solidcraft#32946's review: one sample is fewer than a two-point fit takes (`m < n`), and
+    /// is refused as the contract says, not fitted as a constant curve.
+    #[test]
+    fn a_two_point_fit_of_one_sample_is_refused() {
+        let one = [Vec3::new(1.0, 2.0, 3.0)];
+        let knt = KnotVector::from_slice(&[0.0, 0.0, 1.0, 1.0]).unwrap();
+        let refused = approx_knots(&one, &[0.0], &knt, 1, 1);
+        assert!(
+            matches!(refused, Err(ref e) if matches!(e.nurbs_failure(), Some(NurbsFailure::Input))),
+            "{:?}",
+            refused.map(|c| c.cpts().to_vec())
+        );
     }
 
     #[test]

@@ -1519,6 +1519,7 @@ fn build_to(
             scratch.doc_mut().add_feature_in(FeatureKind::Remove { bodies: moved_out.into_iter().map(BodyName).collect() }, Some(&name), root)?;
         new_ids.push(id);
     }
+    let mut left_out_face_appearances = BTreeSet::new();
     for face in &source.appearances.faces {
         if let Some(new) = bodies.get(&face.body) {
             if frozen.contains(&face.body) && state.body(&face.body).is_none() {
@@ -1529,11 +1530,21 @@ fn build_to(
                 if face.strict_name {
                     return Err(bad(CMD, "cannot copy strict face paint through uncertified foreign re-export"));
                 }
+                let Some(source_body) = state.body(&face.body) else {
+                    continue;
+                };
                 if let Some(name) = &face.name {
-                    face.point = solidcraft_doc::naming::point_on_face(&state, name, face.point)
-                        .ok_or_else(|| bad(CMD, "source frozen face appearance lost its identity"))?;
+                    let Some(hit) = solidcraft_doc::naming::locate_face_on_body(&state, Some(&face.body), name, face.point)
+                        .filter(|hit| state.bodies.get(hit.body).is_some_and(|body| body.name == face.body))
+                    else {
+                        left_out_face_appearances.insert(face.body.clone());
+                        continue;
+                    };
+                    face.point = hit.point;
+                } else if solidcraft_doc::appearance::face_index_at(source_body, face.point).is_none() {
+                    left_out_face_appearances.insert(face.body.clone());
+                    continue;
                 }
-                let source_body = state.body(&face.body).ok_or_else(|| bad(CMD, "source frozen face appearance lost its body"))?;
                 face.point = solidcraft_doc::apply_point(source.model_body_offset(source_body).unwrap_or(&solidcraft_doc::IDENTITY), face.point);
                 face.name = None;
             } else if let Some(name) = &mut face.name {
@@ -1585,7 +1596,7 @@ fn build_to(
         })();
         match copy {
             Ok(mut copy) => {
-                copy.id = scratch.doc_mut().allocate_id()?;
+                copy.id = scratch.doc_mut().new_object_id()?;
                 copy.name = unique(&image.name, &mut used_images, origin.other_design);
                 scratch.doc_mut().canvases.push(copy);
             }
@@ -1634,6 +1645,11 @@ fn build_to(
         scratch.doc_mut().clone_joint_configs(&joint_map)?;
     }
     notices.extend(left_out_images.into_iter().map(|name| format!("image {name} stays with the original: what it is placed on could not be copied")));
+    notices.extend(
+        left_out_face_appearances
+            .into_iter()
+            .map(|body| format!("a face appearance on {body} was left out because its face is no longer on the body")),
+    );
     let cloned_feature_ids: BTreeSet<u64> = features.values().copied().collect();
     for feature in &mut scratch.doc_mut().features {
         if cloned_feature_ids.contains(&feature.id)
@@ -1911,12 +1927,18 @@ fn build_to(
     // verified new geometry once, rather than weakening strict persistent-name semantics.
     let resolved = scratch.model.state();
     let mut face_updates = Vec::new();
+    let mut dropped_faces = Vec::new();
     for (index, face) in scratch.doc.appearances.faces.iter().enumerate() {
-        if bodies.iter().any(|(old, new)| frozen.contains(old) && *new == face.body) {
+        if let Some((old, _)) = bodies.iter().find(|&(old, new)| frozen.contains(old) && *new == face.body) {
             let body = resolved.body(&face.body).ok_or_else(|| bad(CMD, "missing frozen face body"))?;
-            let face_index =
-                solidcraft_doc::appearance::face_index_at(body, face.point).ok_or_else(|| bad(CMD, "cannot reproduce frozen face appearance"))?;
-            let name = solidcraft_doc::naming::face_names(body).get(face_index).cloned().ok_or_else(|| bad(CMD, "missing frozen face identity"))?;
+            let Some(face_index) = solidcraft_doc::appearance::face_index_at(body, face.point) else {
+                dropped_faces.push((index, old.clone()));
+                continue;
+            };
+            let Some(name) = solidcraft_doc::naming::face_names(body).get(face_index).cloned() else {
+                dropped_faces.push((index, old.clone()));
+                continue;
+            };
             face_updates.push((index, name));
         }
     }
@@ -1924,6 +1946,16 @@ fn build_to(
         if let Some(face) = scratch.doc_mut().appearances.faces.get_mut(index) {
             face.name = Some(name);
         }
+    }
+    if !dropped_faces.is_empty() {
+        for (index, old) in dropped_faces.into_iter().rev() {
+            if index < scratch.doc.appearances.faces.len() {
+                scratch.doc_mut().appearances.faces.remove(index);
+            }
+            notices.push(format!("a face appearance on {old} was left out because its face is no longer on the body"));
+        }
+        notices.sort();
+        notices.dedup();
     }
     for id in &new_ids {
         if let Some(error) = scratch.model.result(*id).and_then(|r| r.error.as_ref()) {

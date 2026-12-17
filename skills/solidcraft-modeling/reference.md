@@ -1,6 +1,8 @@
 # SolidCraft command reference for agents
 
-These are the shapes of the commands a part build needs, so an agent rarely has to call `list_commands`. The worked example at the end runs in CI (`skill_reference_example_builds_as_documented` in `crates/mcp/src/tests.rs`).
+Over MCP, build a part as one `run_script` program (TypeScript; each command below is a function taking the same parameters, `solid.box({...})`): see `code-mode.md` next to this file. The command shapes here are the same in a script, a `batch` and `call_command`.
+
+These are the shapes of the commands a part build needs, so an agent rarely has to call `find_commands`. The worked example at the end runs in CI (`skill_reference_example_builds_as_documented` in `crates/mcp/src/tests.rs`).
 
 - Lengths are in mm.
 - Lengths take a unit suffix, in parameters and in feature fields: `"16 in"` is 406.4 mm, and `length:"1 in"` works in `solid.box`. `measure` still reports mm.
@@ -104,7 +106,7 @@ Distances are unsigned. Draw the geometry on the correct side first, and the dim
   2. Repeat it with `solid.pattern.circular {"features":["BoltHole"],"axis":"Z","count":"n"}`.
 
   Both the radius and the count follow their parameters.
-- **Parameter changes:** for one change, call `set_parameter {"name":"L","value":"120 mm"}`. For several, use one `batch` of `parameters.change` steps instead of one `set_parameter` call each.
+- **Parameter changes:** for one change, call `call_command parameters.change {"name":"L","expression":"120 mm"}`. For several, use one `batch` of `parameters.change` steps instead of one call each.
 - **Primitive booleans:** a `solid.box` or `solid.cylinder` cut that touches curved faces of the target can fail with `the exact fallback ... takes planar faces only`. Use a sketch profile and an extrude cut instead, for example a slot sketch rather than a box plus 2 cylinders.
 
 ## Worked example: parametric plate with 4 counterbored holes (1 batch)
@@ -173,7 +175,7 @@ solidcraft-cli commands --id solid.extrude                      # one command's 
 | `inspect_design {"measure":false,"sketches":false}` | 4 KB for one part: parameters, timeline errors, bodies. About 65 B more per body (14 KB at 210 bodies) |
 | `sketch.inspect` | 5 KB per small sketch |
 | `parameters.list {"filter":"feature"}` | 3 KB |
-| `measure {}` | about 0.9 KB per body: volume, bbox, COM, face/edge/vertex counts. On a large design, `execute inspect.measure {"bodies":[...]}` measures only the listed bodies |
+| `measure {}` | about 0.9 KB per body: volume, bbox, COM, face/edge/vertex counts. On a large design, `call_command inspect.measure {"bodies":[...]}` measures only the listed bodies |
 | `sketch.solve` | under 100 B: dof, status, profile count |
 | `screenshot {"source":"model","width":480,"height":320}` | one small image. Without `source`, a bridged server returns the whole app window and ignores the size. |
 

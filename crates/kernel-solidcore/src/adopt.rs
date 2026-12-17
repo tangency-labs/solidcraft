@@ -89,8 +89,8 @@ pub fn joined_pieces(made: Arc<dyn HeldBody>, bodies: &[&Body], with_history: bo
 
 /// A morph's options as the kernel interface spells them, `faces` the kernel's ids of the target
 /// faces it moves (none: every face).
-pub fn held_morph(options: &solidcore_ops::morph::MorphOptions, faces: Option<Vec<u64>>) -> solidcraft_kernel_api::HeldMorph {
-    use solidcore_ops::morph::{MorphMapMode, MorphProjection};
+pub fn held_morph(options: &solidcraft_kernel_api::op_values::MorphOptions, faces: Option<Vec<u64>>) -> solidcraft_kernel_api::HeldMorph {
+    use solidcraft_kernel_api::op_values::{MorphMapMode, MorphProjection};
     solidcraft_kernel_api::HeldMorph {
         along: match options.projection {
             MorphProjection::Normal => None,
@@ -431,11 +431,6 @@ pub fn sweep_path(path: &[crate::PathSeg]) -> Vec<solidcraft_kernel_api::PathSpa
     crate::sweep_api::spans(path)
 }
 
-/// Sweep options as the kernel interface's plain data, field for field, to ask a kernel with.
-pub fn sweep_options(ctl: &crate::SweepControl) -> solidcraft_kernel_api::SweepOptions {
-    crate::sweep_api::options(ctl)
-}
-
 /// A path through 3D sketch curves as the kernel interface's plain data, piece for piece, to ask
 /// a kernel with.
 pub fn point_path(path: &crate::PointPath) -> solidcraft_kernel_api::PointPath {
@@ -448,7 +443,7 @@ pub fn point_path(path: &crate::PointPath) -> solidcraft_kernel_api::PointPath {
 /// # Errors
 /// A path with no segment, or one that is not finite.
 pub fn point_path_segs(path: &crate::PointPath) -> crate::Result<Vec<crate::PathSeg>> {
-    path.segs()
+    crate::point_path::path_segs(path)
 }
 
 /// The lines a sweep follows along a 3D polyline through `points`, repeated points dropped.

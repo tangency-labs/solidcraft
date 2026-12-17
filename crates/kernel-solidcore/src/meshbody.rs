@@ -11,8 +11,8 @@ use solidcraft_geom::Mesh;
 use crate::body::Body;
 use crate::{KernelError, Result};
 
-/// Most triangles in one mesh body.
-pub const MAX_TRIANGLES: usize = 20_000_000;
+/// Most triangles in one mesh body: kernel-api's, so every build names it.
+pub use solidcraft_kernel_api::op_values::MAX_TRIANGLES;
 
 /// Indexed triangles with shared vertices, wound counter-clockwise seen from outside.
 #[derive(Clone, Debug, Default)]
@@ -116,10 +116,14 @@ pub fn mesh_body(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<Body> {
 }
 
 /// Create a reduced copy using SolidCore's checked connectivity, without import-time welding.
-/// Exact repeated facets are removed before simplification; closed results repaired by duplicate
-/// removal use the outward-winding convention. Returns the mesh and its achieved triangle count;
-/// it may exceed the target.
+/// Exact duplicates and proven zero-area facets are removed before simplification.
+/// Returns the mesh and its achieved triangle count.
 pub fn reduce_mesh(body: &Body, target: usize) -> Result<(Body, usize)> {
+    reduce_mesh_with_cleanup(body, target).map(|(mesh, achieved, _)| (mesh, achieved))
+}
+
+/// Like `reduce_mesh`, also returning how many exact zero-area facets were dropped.
+pub fn reduce_mesh_with_cleanup(body: &Body, target: usize) -> Result<(Body, usize, usize)> {
     let (positions, triangles) = body.triangle_mesh().ok_or_else(|| KernelError::Invalid("select a mesh body".into()))?;
     let points: Vec<[f64; 3]> = positions.iter().map(|p| [p.x, p.y, p.z]).collect();
     let normals: Vec<[f64; 3]> = body.triangle_corner_normals().unwrap_or_default().iter().flatten().map(|n| [n.x, n.y, n.z]).collect();
@@ -129,7 +133,9 @@ pub fn reduce_mesh(body: &Body, target: usize) -> Result<(Body, usize)> {
         None => run(),
     }
     .map_err(|e| match e {
-        e @ solidcore_ops::Error::Refused { .. } => KernelError::Invalid(format!("mesh reduction failed: {e}")),
+        e @ (solidcore_ops::Error::Refused { .. }
+        | solidcore_ops::Error::MeshReductionTriangleUncertain { .. }
+        | solidcore_ops::Error::MeshReductionBoundarySeal { .. }) => KernelError::Invalid(format!("mesh reduction failed: {e}")),
         solidcore_ops::Error::Internal(m) => KernelError::Internal(format!("mesh reduction: {m}")),
         e => KernelError::Failed(format!("mesh reduction failed: {e}")),
     })?;
@@ -139,10 +145,14 @@ pub fn reduce_mesh(body: &Body, target: usize) -> Result<(Body, usize)> {
         corner_normals: reduction.corner_normals.as_deref().unwrap_or_default().as_chunks::<3>().0.iter().map(|n| n.map(Vec3::from)).collect(),
         // Reduction re-topologizes the mesh: a marked diagonal no longer names one of its sides.
         fan_diagonals: Vec::new(),
-        // Duplicate cleanup can repair closure; the Ops workflow restores its winding.
-        closed: if reduction.removed_duplicate_triangles > 0 { reduction.closed } else { body.is_closed_mesh() },
+        // Facet cleanup can repair closure; Ops restores its winding.
+        closed: if reduction.removed_duplicate_triangles > 0 || reduction.removed_degenerate_triangles > 0 {
+            reduction.closed
+        } else {
+            body.is_closed_mesh()
+        },
     };
-    Ok((Body::of_mesh(mesh).with_color(body.color()), reduction.reduced_triangles))
+    Ok((Body::of_mesh(mesh).with_color(body.color()), reduction.reduced_triangles, reduction.removed_degenerate_triangles))
 }
 
 /// A mesh with optional independent, finite nonzero shading normals per triangle corner.

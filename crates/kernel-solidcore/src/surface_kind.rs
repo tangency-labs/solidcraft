@@ -8,6 +8,7 @@ use solidcore_ops::axial_section::Revolved;
 use solidcore_ops::eval_surface::ExactSurface as RecordSurfaceEval;
 use solidcore_ops::face_surface::{Exact, FaceSurface as ExactSurface};
 use solidcore_record::Vec3;
+use solidcore_record::brep::blend::{BlendDefinition, ExactClassRecord};
 use solidcore_record::brep::{Brep, Curve, Face, Surface};
 use solidcraft_geom::UnitVec3;
 use solidcraft_geom::prelude::*;
@@ -53,42 +54,26 @@ pub(crate) fn held_label(b: &Body, face: usize) -> HeldSurface {
 }
 
 /// What kind of surface a face lies on, with the defining data of an analytic one
-/// ([`face_surface_kind`]). Unlike [`crate::SurfaceKind`] (a refused face's kind in a refusal
-/// report), a torus held as a spline is a torus here and a spline is told from other kinds.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum FaceSurfaceKind {
-    /// A plane, cylinder, cone, sphere or torus ([`face_surface`]).
-    Analytic(FaceSurface),
-    /// A B-spline or NURBS surface in which [`face_surface`] finds no analytic surface. A flat
-    /// face held as a B-spline is one too: the record's label is read, not the face's shape.
-    Spline,
-    /// Any other face: a blend or sweep held by its definition that is not a torus, a profile
-    /// revolved and placed (even one whose profile is a line or an arc: such a face is not read
-    /// as a cone, cylinder, sphere or torus), a plane, cylinder, cone, sphere or torus face whose
-    /// outward side or numbers the kernel could not read, a face of a mesh body, or an index
-    /// past the body's faces.
-    Other,
-}
+/// ([`face_surface_kind`]): kernel-api's value, so every build names it.
+pub use solidcraft_kernel_api::face_surface::FaceSurfaceKind;
 
-impl FaceSurfaceKind {
-    /// The kind of face `face` of `b`, given what [`face_surface`] found for it (so a caller that
-    /// already asked it does not ask again): [`FaceSurfaceKind::Analytic`] for a surface whose
-    /// numbers are all finite and in range (a radius more than 0, a cone's half-angle more than
-    /// 0 and less than a right angle), [`FaceSurfaceKind::Other`] for one that is not; when it
-    /// found none, [`FaceSurfaceKind::Spline`] for a face the record holds as a B-spline or NURBS
-    /// surface, else [`FaceSurfaceKind::Other`].
-    #[must_use]
-    pub fn of_found(b: &Body, face: usize, found: Option<FaceSurface>) -> FaceSurfaceKind {
-        match found {
-            Some(surface) if well_formed(&surface) => FaceSurfaceKind::Analytic(surface),
+/// The kind of face `face` of `b`, given what [`face_surface`] found for it (so a caller that
+/// already asked it does not ask again): [`FaceSurfaceKind::Analytic`] for a surface whose
+/// numbers are all finite and in range (a radius more than 0, a cone's half-angle more than
+/// 0 and less than a right angle), [`FaceSurfaceKind::Other`] for one that is not; when it
+/// found none, [`FaceSurfaceKind::Spline`] for a face the record holds as a B-spline or NURBS
+/// surface, else [`FaceSurfaceKind::Other`].
+#[must_use]
+pub fn face_surface_kind_of_found(b: &Body, face: usize, found: Option<FaceSurface>) -> FaceSurfaceKind {
+    match found {
+        Some(surface) if surface.well_formed() => FaceSurfaceKind::Analytic(surface),
+        Some(_) => FaceSurfaceKind::Other,
+        None if b.is_mesh() => FaceSurfaceKind::Other,
+        None => match b.held_face_surface(face) {
+            Some(HeldSurface::Spline) => FaceSurfaceKind::Spline,
             Some(_) => FaceSurfaceKind::Other,
-            None if b.is_mesh() => FaceSurfaceKind::Other,
-            None => match b.held_face_surface(face) {
-                Some(HeldSurface::Spline) => FaceSurfaceKind::Spline,
-                Some(_) => FaceSurfaceKind::Other,
-                None => b.record().faces.get(face).map_or(FaceSurfaceKind::Other, |f| label_kind(&f.surface)),
-            },
-        }
+            None => b.record().faces.get(face).map_or(FaceSurfaceKind::Other, |f| label_kind(&f.surface)),
+        },
     }
 }
 
@@ -133,23 +118,6 @@ pub fn face_label(b: &Body, face: usize) -> FaceLabel {
     }
 }
 
-/// Whether every number of `s` is finite and in its range: a radius more than 0, a cone's
-/// half-angle more than 0 and less than a right angle. A record is not checked for these, and a
-/// number that is not finite would be written as `null` where a reply promises a number.
-fn well_formed(s: &FaceSurface) -> bool {
-    let finite = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
-    let positive = |r: f64| r.is_finite() && r > 0.0;
-    match *s {
-        FaceSurface::Plane { normal, point } => finite(normal.vec()) && finite(point),
-        FaceSurface::Cylinder { origin, axis, radius } => finite(origin) && finite(axis.vec()) && positive(radius),
-        FaceSurface::Cone { apex, axis, half_angle } => {
-            finite(apex) && finite(axis.vec()) && positive(half_angle) && half_angle < std::f64::consts::FRAC_PI_2
-        }
-        FaceSurface::Sphere { center, radius } => finite(center) && positive(radius),
-        FaceSurface::Torus { center, axis, major, minor } => finite(center) && finite(axis.vec()) && positive(major) && positive(minor),
-    }
-}
-
 /// What kind of surface face `face` (in face order) of `b` lies on ([`FaceSurfaceKind`]).
 #[must_use]
 pub fn face_surface_kind(b: &Body, face: usize) -> FaceSurfaceKind {
@@ -157,12 +125,12 @@ pub fn face_surface_kind(b: &Body, face: usize) -> FaceSurfaceKind {
     // surface.
     if let Some(held) = (!b.is_mesh()).then(|| b.held_face_surface(face)).flatten() {
         return match (FaceSurface::from_held(held), held) {
-            (Some(surface), _) if well_formed(&surface) => FaceSurfaceKind::Analytic(surface),
+            (Some(surface), _) if surface.well_formed() => FaceSurfaceKind::Analytic(surface),
             (None, HeldSurface::Spline) => FaceSurfaceKind::Spline,
             _ => FaceSurfaceKind::Other,
         };
     }
-    FaceSurfaceKind::of_found(b, face, face_surface(b, face))
+    face_surface_kind_of_found(b, face, face_surface(b, face))
 }
 
 /// Whether `a` and `b` are one surface within `tol` inside `region`, the box of the faces
@@ -343,7 +311,16 @@ fn find_torus(eval: &RecordSurfaceEval, u0: f64, u1: f64, v0: f64, v1: f64, tol:
 /// The analytic surface of face `face` of the record `b`, as the record holds it; a round kept
 /// as its definition is the torus that definition gives, when it is one.
 pub(crate) fn surface_of(b: &Brep, face: usize) -> Option<FaceSurface> {
-    if matches!(b.faces.get(face)?.surface, Surface::Blend { .. }) {
+    if let Surface::Blend { definition } = &b.faces.get(face)?.surface {
+        // Only a round of the exact circle class is ever a torus
+        // (`solidcore::surface::face_evaluation::circle_round_torus`). Any other blend has no
+        // analytic surface, and building it only to say so proves its net against its definition
+        // again, seconds of work for a complex fillet (#30787).
+        if !matches!(definition.as_ref(), BlendDefinition::ExactRound(round) if round.class == ExactClassRecord::Circle) {
+            return None;
+        }
+        #[cfg(test)]
+        tests::BLENDS_BUILT.with(|n| n.set(n.get() + 1));
         return match *ExactSurface::of(b, face).ok()?.exact() {
             Exact::Torus { centre, axis, major, minor } => {
                 Some(FaceSurface::Torus { center: Vec3::from(centre), axis: Vec3::from(axis).unit()?, major, minor })
@@ -497,9 +474,9 @@ pub fn revolution_axis(b: &Body) -> Result<Option<([f64; 3], [f64; 3])>> {
     Ok(solidcore_ops::axial_section::whole_revolution(&faces, !b.is_surface(), tol))
 }
 
-/// A whole round hole or boss of a body: solidcore's
+/// A whole round hole or boss of a body: kernel-api's plain value of solidcore's
 /// [`solidcore_ops::like_features::RoundFeature`], its faces the body's face indices.
-pub use solidcore_ops::like_features::RoundFeature;
+pub use solidcraft_kernel_api::step_export::RoundFeature;
 
 /// The whole round holes and bosses of `b`, grouped into like features (same way, radius and
 /// length within the body's tolerance): solidcore's [`solidcore_ops::like_features::like_features`],
@@ -513,7 +490,15 @@ pub fn like_features(b: &Body) -> Result<Vec<Vec<RoundFeature>>> {
     if b.is_mesh() {
         return Err(KernelError::Failed("like features: a mesh body".into()));
     }
-    solidcore_ops::like_features::like_features(b.record()).map_err(|e| KernelError::Failed(format!("like features: {e}")))
+    let groups = solidcore_ops::like_features::like_features(b.record()).map_err(|e| KernelError::Failed(format!("like features: {e}")))?;
+    Ok(groups
+        .into_iter()
+        .map(|g| {
+            g.into_iter()
+                .map(|f| RoundFeature { faces: f.faces, origin: f.origin, axis: f.axis, radius: f.radius, length: f.length, inward: f.inward })
+                .collect()
+        })
+        .collect())
 }
 
 /// A face's analytic surface as ops' surface of revolution (a plane included).
@@ -602,14 +587,8 @@ pub fn edge_circle(b: &Body, edge: usize) -> Option<EdgeCircle> {
     circle_through(&samples, tol)
 }
 
-/// A circular edge with its axis out of the body ([`rim_circle`]).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct RimCircle {
-    pub center: Vec3,
-    /// The circle's axis, pointing out of the body the edge bounds.
-    pub axis: UnitVec3,
-    pub radius: f64,
-}
+/// A circular edge with its axis out of the body ([`rim_circle`]): kernel-api's value.
+pub use solidcraft_kernel_api::body_values::RimCircle;
 
 /// The circular edge of `b` (in the order of [`Body::edges`]) point `p` picks, of the edges in
 /// `among` (every edge when it is empty), with its distance: on the edge or at its circle's
@@ -793,6 +772,45 @@ fn carried_levels(surface: &FaceSurface, plane: &solidcore_record::Plane, points
 mod tests {
     use super::*;
     use cad_geom::det::DetMath;
+
+    thread_local! {
+        /// How many blends [`surface_of`] built from their definitions on this thread.
+        pub(super) static BLENDS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Asking a fillet's surface builds it only where it can be a torus (#30787): a round between
+    /// crossing cylinders, whose ball's centre runs on no circle, has no analytic surface, and
+    /// building it proves its net against its definition again. The answer is the one building
+    /// every blend gives.
+    #[test]
+    fn only_a_round_that_can_be_a_torus_is_built_to_name_its_surface() {
+        let pipe = crate::cylinder(Vec3::new(-30.0, 0.0, 0.0), Vec3::X, 10.0, 60.0).unwrap();
+        let boss = crate::cylinder(Vec3::ZERO, Vec3::Z, 5.0, 25.0).unwrap();
+        let joined = crate::boolean(&pipe, &boss, crate::BoolOp::Union).unwrap().unwrap();
+        let crossing = crate::fillet(&joined, &[Vec3::new(5.0, 0.0, 10.0)], 1.0).unwrap();
+        let body = crate::fillet(&crossing, &[Vec3::new(5.0, 0.0, 25.0)], 1.0).unwrap();
+        let record = body.record();
+        let (mut tori, mut others) = (0, 0);
+        for face in 0..record.faces.len() {
+            let Surface::Blend { definition } = &record.faces[face].surface else { continue };
+            let built = match ExactSurface::of(record, face).ok().map(|s| s.exact().clone()) {
+                Some(Exact::Torus { centre, axis, major, minor }) => {
+                    Some(FaceSurface::Torus { center: Vec3::from(centre), axis: Vec3::from(axis).unit().unwrap(), major, minor })
+                }
+                _ => None,
+            };
+            let before = BLENDS_BUILT.with(std::cell::Cell::get);
+            assert_eq!(face_surface(&body, face), built, "face {face}: {definition:?}");
+            let made = BLENDS_BUILT.with(std::cell::Cell::get) - before;
+            assert_eq!(made, usize::from(built.is_some()), "face {face}: {definition:?}");
+            if built.is_some() {
+                tori += 1;
+            } else {
+                others += 1;
+            }
+        }
+        assert!(tori > 0 && others > 0, "{tori} tori, {others} other blends");
+    }
 
     fn near(a: Option<Vec3>, b: Vec3) -> bool {
         a.is_some_and(|a| a.dist(b) < 1e-12)
@@ -985,7 +1003,7 @@ mod tests {
     #[test]
     fn an_analytic_surface_with_a_bad_number_is_other() {
         let cyl = crate::cylinder(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 5.0, 10.0).unwrap();
-        let kind = |s: FaceSurface| FaceSurfaceKind::of_found(&cyl, 0, Some(s));
+        let kind = |s: FaceSurface| face_surface_kind_of_found(&cyl, 0, Some(s));
         let cone = |apex: Vec3, half_angle: f64| FaceSurface::Cone { apex, axis: UnitVec3::Z, half_angle };
         let good = [
             cone(Vec3::new(0.0, 0.0, 15.0), 0.5),
