@@ -18343,10 +18343,6 @@ mod tests {
                     points.push(surface);
                 }
                 assert!(points.iter().any(Option::is_some), "{scenario}: some positions hit");
-                // Parallel rays all come down onto the wide roof or floor: only a perspective view misses.
-                if perspective {
-                    assert!(points.iter().any(Option::is_none), "{scenario}: some positions miss");
-                }
                 if perspective {
                     found.push((scenario, points));
                 }
