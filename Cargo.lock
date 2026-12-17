@@ -6927,6 +6927,7 @@ dependencies = [
  "solidcraft-feature-sheet-metal",
  "solidcraft-feature-weld",
  "solidcraft-geom",
+ "solidcraft-heap",
  "solidcraft-icon-svg",
  "solidcraft-io",
  "solidcraft-kernel",
@@ -7216,6 +7217,13 @@ dependencies = [
  "solidcraft-viewport-gpu",
  "thiserror 2.0.21",
  "wgpu",
+]
+
+[[package]]
+name = "solidcraft-heap"
+version = "0.67.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

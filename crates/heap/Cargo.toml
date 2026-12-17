@@ -1,0 +1,24 @@
+[package]
+name = "solidcraft-heap"
+description = "Gives the heap memory a long piece of work freed back to the system (glibc on Linux; nothing elsewhere)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# The workspace lints, except unsafe_code: denied, not forbidden, so that src/lib.rs can allow it
+# in the one function that calls glibc's malloc_trim, which has no safe API. Keep the rest in sync
+# with [workspace.lints].
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+too_many_arguments = "allow"
+type_complexity = "allow"
+neg_cmp_op_on_partial_ord = "allow"
+print_stderr = "deny"
+
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+# glibc's malloc_trim (src/lib.rs); already in the tree through many crates (MIT OR Apache-2.0).
+libc = "0.2"
