@@ -3892,23 +3892,33 @@ fn rename_key<T>(map: &mut std::collections::HashMap<String, T>, old: &str, new:
 /// published one's. Whether the scene was published this way, else it must be built.
 fn patch_edge_steps(app: &mut SolveApp, key: u64) -> bool {
     let changed = app.viewport.lod_patch.take().unwrap_or_default();
-    if scene_key_base(app) != app.viewport.key_base {
+    let (base, thin) = scene_key_parts(app);
+    if base != app.viewport.key_base {
         return false;
     }
     let Some(mut published) = app.viewport.published.lock().ok().and_then(|mut p| p.take()) else { return false };
-    let patched = queue_blocks(app, &mut published, &changed, key) && patch_blocks(app, &mut published, key);
+    let patched = queue_blocks(app, &mut published, &changed, key, thin) && patch_blocks(app, &mut published, key);
     if let Ok(mut p) = app.viewport.published.lock() {
         *p = Some(published);
     }
     patched
 }
 
+/// Whether blocks a camera move changed are still to rebuild ([`patch_blocks`]). The scene key
+/// may have come back to the published one meanwhile (a zoom back before they were done).
+fn patch_pending(app: &SolveApp) -> bool {
+    app.viewport.published.lock().is_ok_and(|p| p.as_ref().is_some_and(|p| !p.pending.is_empty()))
+}
+
 /// Add to the blocks to rebuild for the scene keyed `key` those of the bodies whose edge step
-/// changed (`changed`) or that the thin-body mask now marks otherwise. Whether rebuilding the
-/// blocks queued reaches that scene.
-fn queue_blocks(app: &SolveApp, published: &mut PublishedBlocks, changed: &[usize], key: u64) -> bool {
+/// changed (`changed`) or that the thin-body mask, whose key in `key` is `thin`, marks otherwise.
+/// Whether rebuilding the blocks queued reaches that scene.
+fn queue_blocks(app: &SolveApp, published: &mut PublishedBlocks, changed: &[usize], key: u64, thin: u64) -> bool {
     let world = crate::open_meshing::shown_world(app);
-    let (thin, thin_bodies) = thin_edges(app, &world);
+    let (mask, thin_bodies) = thin_edges(app, &world);
+    if mask != thin {
+        return false; // The mask followed the view since the key was taken: a build.
+    }
     let lod = lod_generation(app);
     if changed.is_empty() {
         // A body drawn at another step draws other triangles: the scene is built.
@@ -10325,16 +10335,8 @@ fn highlight_block_tris(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody) -
     if crate::render_workspace::active(app) || app.preview.effective_replaced().contains(&b.name) {
         return None;
     }
-    let tris = app.viewport.body_tris.lock().ok()?.get(&b.name).cloned()?;
-    lit_block(app, tris.block);
-    Some(tris)
-}
-
-/// Note that the highlight draws from model block `key` ([`ViewportState::hl_blocks`]).
-fn lit_block(app: &SolveApp, key: u64) {
-    if let Ok(mut lit) = app.viewport.hl_blocks.lock() {
-        lit.insert(key);
-    }
+    let map = app.viewport.body_tris.lock().ok()?;
+    map.get(&b.name).cloned()
 }
 
 /// A whole lit body's edges drawn again from the model's own edge lines, in `colours` at
@@ -10374,9 +10376,7 @@ fn body_edge_lines(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody) -> Opt
     if crate::render_workspace::active(app) || app.preview.effective_replaced().contains(&b.name) {
         return None;
     }
-    let lines = app.viewport.body_lines.lock().ok()?.get(&b.name).cloned()?;
-    lit_block(app, lines.0);
-    Some(lines)
+    app.viewport.body_lines.lock().ok()?.get(&b.name).cloned()
 }
 
 /// The world's bodies by name, the map made at the first lookup: [`ModelState::body`] looks along
@@ -11923,8 +11923,9 @@ impl ViewportState {
         self.sketch_key = 0;
         self.hl_key = 0;
         self.lod_patch = None;
-        if let Ok(Some(published)) = self.published.get_mut() {
-            published.pending.clear();
+        // Blocks a camera move left are dropped with the blocks they would patch: a build follows.
+        if let Ok(published) = self.published.get_mut() {
+            *published = None;
         }
         self.sketch_hold.coarse = None;
         self.sketch_hold.stale = false;
@@ -12341,19 +12342,19 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         } else {
             app.preview.moving_layer()
         };
-        if !layered && key != app.viewport.key {
+        if !layered && (key != app.viewport.key || patch_pending(app)) {
             // A camera move changes only how the bodies' edges are simplified: their blocks are
             // rebuilt, and the scene is not built again (a large assembly's whole scene costs a
             // frame). Anything else the key covers builds it.
             if !patch_edge_steps(app, key) {
                 publish_model_scene(app, key);
                 drag_layer::whole_scene_built(app);
-            } else if app.viewport.key == key {
-                // A drag drawn as a layer starts from the thin-body mask the scene now has.
-                drag_layer::whole_scene_built(app);
-            } else {
+            } else if patch_pending(app) {
                 // Blocks are left for the next frames.
                 ui.ctx().request_repaint();
+            } else {
+                // A drag drawn as a layer starts from the thin-body mask the scene now has.
+                drag_layer::whole_scene_built(app);
             }
             app.viewport.build_ms = crate::now_ms() - t0;
             crate::frame_watch::step(app, "model scene");
@@ -12368,6 +12369,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         let hk = highlight_key_with_projection_and_scene(app, key, &routes, || proj);
         if hk != app.viewport.hl_key {
             let hl = build_highlight_with_projection(app, &routes, || proj);
+            // The model blocks it draws whole bodies from: rebuilding one builds it again.
+            if let Ok(mut lit) = app.viewport.hl_blocks.lock() {
+                let edges = hl.lit_edges.iter().map(|e| e.block);
+                *lit = hl.hover_blocks.iter().chain(&hl.selected_blocks).map(|t| t.block).chain(edges).collect();
+            }
             app.viewport.hover_body = hl.hover_body.clone();
             if let Ok(mut slot) = app.viewport.hl_slot.lock() {
                 *slot = Some(hl);
@@ -23451,32 +23457,74 @@ mod tests {
         assert_built_blocks(&app, &scene);
     }
 
-    /// A zoom that changes which bodies are too thin for their edges ([`thin_edges`]) rebuilds the
-    /// blocks of those bodies, not the whole model scene, and the body gets its edge lines back.
-    #[test]
-    fn a_zoom_that_changes_the_thin_edge_mask_patches_the_scene() {
+    /// A board and `n` thin strokes on it, one over the other, seen from 75 mm: too thin there for
+    /// their edges ([`thin_edges`]), not from 7.5 mm.
+    fn thin_strokes(n: usize) -> SolveApp {
         let mut app = SolveApp::new(solidcraft_engine_app::session(), crate::Services::default());
         app.set_origin_shown(false);
         app.ui.ground_shadow = false;
         app.run("solid.box", json!({"length": 55, "width": 25, "height": 1.6, "body_name": "Board", "operation": "new"})).unwrap();
-        app.run("solid.box", json!({"length": 20, "width": 0.1, "height": 0.01, "corner": [15,12,1.6], "body_name": "Ink", "operation": "new"}))
-            .unwrap();
+        for i in 0..n {
+            let name = if i == 0 { "Ink".to_owned() } else { format!("Ink{i}") };
+            let corner = [15.0, 12.0, 1.6 + 0.02 * i as f64];
+            app.run("solid.box", json!({"length": 20, "width": 0.1, "height": 0.01, "corner": corner, "body_name": name, "operation": "new"}))
+                .unwrap();
+        }
         app.viewport.rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0)));
         app.cam.target = Vec3::new(25.0, 12.05, 1.61);
         app.cam.pitch = std::f64::consts::FRAC_PI_2;
         app.cam.roll = std::f64::consts::FRAC_PI_4;
         app.cam.distance = 75.0;
+        app
+    }
+
+    /// The camera at `distance`, stood still long enough for the thin-body mask to follow it.
+    fn rested_at(app: &mut SolveApp, distance: f64) {
+        app.cam.distance = distance;
+        app.viewport.lod_rest.moved_at = crate::now_ms() - REFINE_STILL_MS - 1.0;
+    }
+
+    /// A zoom that changes which bodies are too thin for their edges ([`thin_edges`]) rebuilds the
+    /// blocks of those bodies, not the whole model scene, and the body gets its edge lines back.
+    #[test]
+    fn a_zoom_that_changes_the_thin_edge_mask_patches_the_scene() {
+        let mut app = thin_strokes(1);
         let key = scene_key(&app);
         publish_model_scene(&mut app, key);
         assert!(!app.viewport.body_lines.lock().unwrap().contains_key("Ink"), "far off, the stroke draws no edges");
-        // Up close, the camera rested: the stroke has its edges.
-        app.cam.distance = 7.5;
-        app.viewport.lod_rest.moved_at = crate::now_ms() - REFINE_STILL_MS - 1.0;
+        rested_at(&mut app, 7.5);
         let after = scene_key(&app);
         assert_ne!(after, key, "the mask changes the scene's key");
         assert!(patch_edge_steps(&mut app, after), "patched, not built again");
         assert_eq!((app.viewport.key, app.viewport.scenes_built), (after, 1));
         assert!(app.viewport.body_lines.lock().unwrap().contains_key("Ink"), "up close it draws its edges");
+        let patched = app.viewport.last_scene.lock().unwrap().clone().unwrap();
+        assert_built_blocks(&app, &patched);
+    }
+
+    /// A zoom back before a zoom's blocks are all rebuilt brings the scene key back to the
+    /// published one: the blocks left are still rebuilt, and those done go back to the mask.
+    #[test]
+    fn a_zoom_back_before_the_blocks_are_done_finishes_them() {
+        // More bodies than a block holds: at least two blocks.
+        let mut app = thin_strokes(70);
+        let key = scene_key(&app);
+        publish_model_scene(&mut app, key);
+        rested_at(&mut app, 7.5);
+        let close = scene_key(&app);
+        app.viewport.patch_budget_ms = Some(0.0);
+        assert!(patch_edge_steps(&mut app, close));
+        assert!(patch_pending(&app), "blocks are left");
+        rested_at(&mut app, 75.0);
+        assert_eq!(scene_key(&app), app.viewport.key, "the key is the published one again");
+        let mut frames = 0;
+        while patch_pending(&app) && frames < 100 {
+            assert!(patch_edge_steps(&mut app, key), "patched, not built");
+            frames += 1;
+        }
+        assert!(!patch_pending(&app));
+        assert_eq!((app.viewport.key, app.viewport.scenes_built), (key, 1));
+        assert!(!app.viewport.body_lines.lock().unwrap().contains_key("Ink"), "far off again, no edges");
         let patched = app.viewport.last_scene.lock().unwrap().clone().unwrap();
         assert_built_blocks(&app, &patched);
     }
