@@ -5935,8 +5935,15 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         let mut tolerance = access.finish_tolerance(k, target)?;
         let mut lamina = 0;
         for attempt in 0..5 {
+            let mut tried = solidcore_kernel::attempts::begin("blend.stitch");
+            tried.note("try", &attempt);
             let stitch =
                 access.finish_do_stitching(k, target, tolerance, StitchSettings::default())?;
+            match &stitch.status {
+                None if stitch.lamina == 0 => tried.built(),
+                None => tried.failed(&("lamina", stitch.lamina)),
+                Some(error) => tried.failed(error),
+            }
             lamina = stitch.lamina;
             if stitch.status.is_none() && stitch.lamina == 0 {
                 break;
