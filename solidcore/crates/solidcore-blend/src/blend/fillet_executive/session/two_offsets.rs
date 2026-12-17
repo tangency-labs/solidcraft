@@ -1222,21 +1222,22 @@ impl FilletSession<'_> {
                 let tol = 0.5 * target.tolerance();
                 let mut low = f64::INFINITY;
                 let mut high = f64::NEG_INFINITY;
-                // a wedge the size has no offsets at (the faces tangent, or folded flat): the
-                // chain runs out into a tangent end, where no setback can be held (its offsets
-                // grow without bound there), so it keeps its one offset and runs out as before
+                // a wedge the size has no positive offsets at: the faces tangent (the chain runs
+                // out into a tangent end, where no setback can be held: its offsets grow
+                // without bound there), or, for two setbacks that differ, a wedge so sharp that
+                // the offsets' meeting point lies on a face (#31223: no ball touches both feet).
+                // The chain keeps its one offset there, as before.
                 let mut runs_out = false;
                 for &other in &on_chain {
                     if planes(&other) {
                         // a planar edge's wedge is its middle's all along it
                         if let Some(w) = wedges.get(other).copied() {
-                            if let Ok([r, _]) =
-                                ChamferDefinition::new(size, w).and_then(|c| c.offsets())
-                            {
-                                low = low.min(r);
-                                high = high.max(r);
-                            } else {
-                                runs_out = true;
+                            match ChamferDefinition::new(size, w).and_then(|c| c.offsets()) {
+                                Ok([r, r2]) if r > 0.0 && r2 > 0.0 => {
+                                    low = low.min(r);
+                                    high = high.max(r);
+                                }
+                                _ => runs_out = true,
                             }
                         }
                         continue;
@@ -1245,13 +1246,12 @@ impl FilletSession<'_> {
                         defect(OP_ALONG, "the chain's members are indices of the edges")
                     })?;
                     for w in wedge_samples(k, target, id, size, wedges.get(other).copied())? {
-                        if let Ok([r, _]) =
-                            ChamferDefinition::new(size, w).and_then(|c| c.offsets())
-                        {
-                            low = low.min(r);
-                            high = high.max(r);
-                        } else {
-                            runs_out = true;
+                        match ChamferDefinition::new(size, w).and_then(|c| c.offsets()) {
+                            Ok([r, r2]) if r > 0.0 && r2 > 0.0 => {
+                                low = low.min(r);
+                                high = high.max(r);
+                            }
+                            _ => runs_out = true,
                         }
                     }
                 }

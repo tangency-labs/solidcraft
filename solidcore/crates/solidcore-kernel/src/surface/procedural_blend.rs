@@ -537,6 +537,7 @@ fn copy_curve(curve: &BSplineCurve) -> BSplineCurve {
 /// | 1 | offsets, a distance and an angle | the distance, the angle, the wedge |
 /// | 2 | offsets, a chord | the chord, 0, the wedge |
 /// | 3 | offsets, an equal setback in the local wedge at every station | `d`, 0, the wedge |
+/// | 7 | offsets, two setbacks in the local wedge at every station (T-7073) | `d_1`, `d_2`, the wedge |
 /// | 4 | setbacks held at every station, two distances | `d_1`, `d_2`, 0 |
 /// | 5 | setbacks, a distance and an angle: reserved, refused (not defined yet) | |
 /// | 6 | setbacks, a chord | the chord, 0, 0 |
@@ -556,7 +557,9 @@ fn copy_curve(curve: &BSplineCurve) -> BSplineCurve {
 pub fn chamfer_record_of_db(code: i64, sizes: [f64; 3]) -> Result<ChamferRecord> {
     let [a, b, wedge] = sizes;
     let (size, kind) = match code {
-        0 => (
+        // 7: two setbacks that differ, held at every station (T-7073); its record is a chamfer
+        // of offsets `[d_1, d_2]`, as code 3's
+        0 | 7 => (
             ChamferSizeRecord::Distances([a, b]),
             ChamferKindRecord::Offsets,
         ),
@@ -570,10 +573,6 @@ pub fn chamfer_record_of_db(code: i64, sizes: [f64; 3]) -> Result<ChamferRecord>
         2 => (ChamferSizeRecord::Chord(a), ChamferKindRecord::Offsets),
         3 => (
             ChamferSizeRecord::Distances([a; 2]),
-            ChamferKindRecord::Offsets,
-        ),
-        7 => (
-            ChamferSizeRecord::Distances([a, b]),
             ChamferKindRecord::Offsets,
         ),
         4 => (
