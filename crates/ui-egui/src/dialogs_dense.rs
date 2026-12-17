@@ -855,6 +855,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     }
     placement_row(d, host, app);
     delete_mode_row(app, d, host);
+    split_trim::mode(host, d);
     crate::dialogs_sweep::grow_loft_rails(d);
     if crate::hole_refs::takes(d) {
         // Each reference edge with its distance (#37, #6380).
@@ -917,13 +918,14 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         let range = 0..d.inputs.len();
         picks_range(host, d, &app.session, range, PickLayout::Group);
     } else {
-        let range = 0..d.inputs.len();
+        let range = 0..d.visible_input_count();
         if !range.is_empty() {
             picks_range(host, d, &app.session, range, PickLayout::Group);
         }
         crate::command_sketch::offer_row(app, d, host);
     }
     host.advance_focus(d);
+    split_trim::piece_row(app, d, host);
     d.sync_material(&app.session);
     // The pick boxes a control shows, each presented right under the field that reveals it.
     let picks = crate::dialogs::PickSlots::new(d, &app.session, app.preferences.origin_plane_names.facing(&app.cam), host.keyboard_elsewhere());
@@ -1011,7 +1013,12 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         }
         Kind::SketchModify(k) => {
             let two_parallel_lines = crate::sketch_modify_ui::picks_two_parallel_lines(app, &d.inputs);
-            enter |= crate::sketch_modify_ui::rows(host, k, &app.session.doc, two_parallel_lines);
+            let allow_spatial = !app.session.sheet_sketching();
+            enter |= crate::sketch_modify_ui::rows(host, k, &app.session.doc, two_parallel_lines, allow_spatial, &mut d.extra);
+            if matches!(k, crate::sketch_modify_ui::Mod::Move { .. }) && crate::sketch_move_ui::enabled(&d.extra) && d.active > 1 {
+                d.active = 0;
+                d.awaiting_pick = false;
+            }
         }
         Kind::Text(k) => enter |= crate::sketch_text::rows(host, k, &mut d.inputs, &mut d.active),
         Kind::TextMove(k) => enter |= crate::sketch_text_move::rows(host, k),
@@ -2023,8 +2030,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         }
         // A face tool cuts with that face extended, with the picked faces as they are, or with
         // the whole surface body (#9305). The choice shows once a face is the tool.
-        Kind::Split { sheet } => {
-            let face_tool = d.inputs.get(1).and_then(|inp| inp.items.first()).is_some_and(|sel| matches!(sel, Sel::Face { .. }));
+        Kind::Split { sheet, trim } => {
+            let face_tool = !*trim && d.inputs.get(1).and_then(|inp| inp.items.first()).is_some_and(|sel| matches!(sel, Sel::Face { .. }));
             if face_tool {
                 let options = SPLIT_SHEETS.map(solidcraft_ui_text::tr_by_id);
                 render(

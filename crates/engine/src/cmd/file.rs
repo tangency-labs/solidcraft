@@ -258,7 +258,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&EXPORT_STEP_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::file::ExportResult>)
-        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); structure?: products (one product per placed body under one assembly, without face names or PMI); face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); with named faces, a design with components and several bodies lists the placed bodies for flat export; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply) → {path, bytes, format, warnings?, skipped?}: STEP, whatever the path's extension"),
+        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); structure?: products (one product per placed body under one assembly, without face names, PMI or instance_suffix: false); face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); with named faces, a design with components and several bodies lists the placed bodies for flat export; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply); instance_suffix?: bool (default true: keep :1, :2 occurrence index suffixes in STEP assembly exports; false: omit the :n suffix to preserve clean base names) → {path, bytes, format, warnings?, skipped?}: STEP, whatever the path's extension"),
     CommandSpec::new("file.stl_to_step", "Convert STL to STEP", crate::checked!("file.stl_to_step", stl_to_step))
         .any_part()
         .icon("export")
@@ -4895,7 +4895,7 @@ fn export_to(
     quality: solidcraft_io::MeshOptions,
     hierarchy: bool,
 ) -> Result<Value> {
-    export_to_stamped(s, cmd, path, format, bodies, parts, quality, hierarchy, false)
+    export_to_stamped(s, cmd, path, format, bodies, parts, quality, hierarchy, false, true)
 }
 
 /// The STEP text `bytes` with the design's provenance stamp in its FILE_DESCRIPTION
@@ -4923,6 +4923,7 @@ fn export_to_stamped(
     quality: solidcraft_io::MeshOptions,
     hierarchy: bool,
     stamp: bool,
+    instance_suffix: bool,
 ) -> Result<Value> {
     if format == Format::Obj {
         // The colours of the bodies go in a material library beside the mesh file.
@@ -4951,7 +4952,12 @@ fn export_to_stamped(
         solidcraft_io::write_design(&s.design()).map_err(|e| EngineError::Other(format!("{path}: {e}")))?
     } else if format == Format::Step && !s.doc.occurrences.is_empty() && bodies.is_empty() {
         let bytes;
-        (bytes, warnings) = solidcraft_io::step_assembly(&s.doc, &s.doc.painted(&s.model.state()), &name)?;
+        (bytes, warnings) = solidcraft_io::step_assembly_with_options(
+            &s.doc,
+            &s.doc.painted(&s.model.state()),
+            &name,
+            solidcraft_io::StepAssemblyOptions { instance_suffix },
+        )?;
         if s.moved_uncaptured() {
             warnings.push("a moved component is written where it was before the move: component.capture_position keeps the move".into());
         }
@@ -5001,9 +5007,28 @@ fn write_export_reply(
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
+/// The folder `path` is written into, made when it is missing: an export to `out/new/part.step`
+/// makes `out/new` instead of failing with "No such file or directory" (#31724). It is
+/// authorized as a new destination ([`solidcraft_io::vfs::create_new_dir_all`]), so a folder
+/// outside the folders an agent may use is refused, as a file there is.
+fn make_export_folder(path: &str) -> Result<()> {
+    let Some(folder) = std::path::Path::new(path).parent().filter(|folder| !folder.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    let at = folder.to_string_lossy();
+    // Authorize the folder before asking the filesystem about it: on Windows a UNC path
+    // would connect to the host before the VFS refuses it.
+    solidcraft_io::vfs::check_new(&at).map_err(|e| EngineError::Other(format!("{at}: {e}")))?;
+    if folder.is_dir() {
+        return Ok(());
+    }
+    solidcraft_io::vfs::create_new_dir_all(&at).map_err(|e| EngineError::Other(format!("{at}: {e}")))
+}
+
 /// A cancelled mesh worker may have produced only some bodies. Check before replacing the file.
 fn write_export_file(path: &str, bytes: &[u8]) -> Result<()> {
     refuse_cancelled_export()?;
+    make_export_folder(path)?;
     solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     solidcraft_io::write_atomic(std::path::Path::new(path), bytes, false).map_err(|e| {
         if e.kind() == std::io::ErrorKind::Interrupted && solidcraft_kernel::watch::cancelled() {
@@ -5421,11 +5446,20 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     // STEP and IGES: SolidCraft's own writer unless `writer: cadmpeg` asks for cadmpeg's.
     let writer = crate::schema::file::export_writer(p.get("writer"), format).map_err(|e| bad(cmd, e))?;
     let stamp = crate::schema::file::step_stamp(p.get("stamp"), format, writer).map_err(|e| bad(cmd, e))?.unwrap_or(false);
+    let instance_suffix = step_instance_suffix(p, cmd, format)?;
     // Refused before URDF, MJCF and SDF go their own way, so none writes its file unlaid.
     let lay = lay_on_print_faces(p, cmd, format)?;
     if writer == Some(crate::schema::file::ExportWriter::Cadmpeg) {
         mesh_parts(s, p, cmd, format)?;
-        return export_cadmpeg(s, cmd, path, &named_bodies(s, cmd, p)?, mesh_quality(p, cmd)?, format, CadmpegChoices::default());
+        return export_cadmpeg(
+            s,
+            cmd,
+            path,
+            &named_bodies(s, cmd, p)?,
+            mesh_quality(p, cmd)?,
+            format,
+            CadmpegChoices { omit_instance_suffix: !instance_suffix, ..CadmpegChoices::default() },
+        );
     }
     if format == Format::Urdf {
         if !string_list(cmd, p, "bodies")?.is_empty() {
@@ -5456,9 +5490,17 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let images = format == Format::Usd && usd_flag("images")?.unwrap_or(distribution);
     let meshes_only = format == Format::Usd && !exact_brep.unwrap_or(!distribution);
     if written_by_cadmpeg(format) {
-        return export_cadmpeg(s, cmd, path, &bodies, quality, format, CadmpegChoices { physics, setup, images, meshes_only });
+        return export_cadmpeg(
+            s,
+            cmd,
+            path,
+            &bodies,
+            quality,
+            format,
+            CadmpegChoices { physics, setup, images, meshes_only, omit_instance_suffix: !instance_suffix },
+        );
     }
-    export_to_stamped(s, cmd, path, format, &bodies, &parts, quality, hierarchy(p, cmd, format)?, stamp)
+    export_to_stamped(s, cmd, path, format, &bodies, &parts, quality, hierarchy(p, cmd, format)?, stamp, instance_suffix)
 }
 
 /// `hierarchy` (GLB only, not read for the other formats): true, the default, writes each
@@ -5470,6 +5512,18 @@ fn hierarchy(p: &Value, cmd: &str, format: Format) -> Result<bool> {
         None | Some(Value::Null) => Ok(true),
         Some(Value::Bool(b)) => Ok(*b),
         Some(_) => Err(bad(cmd, "`hierarchy` must be true or false")),
+    }
+}
+
+/// `instance_suffix` (STEP only, not read for the other formats): true, the default, keeps the
+/// `:1`, `:2`, ... index suffix on exported assembly occurrence names; false omits the trailing
+/// `:n` suffix so downstream tools see clean base names (#31153).
+fn step_instance_suffix(p: &Value, cmd: &str, format: Format) -> Result<bool> {
+    match p.get("instance_suffix") {
+        _ if format != Format::Step => Ok(true),
+        None | Some(Value::Null) => Ok(true),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(bad(cmd, "`instance_suffix` must be true or false")),
     }
 }
 
@@ -5515,6 +5569,10 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
     if products && (pmi || persistent || !names.is_empty()) {
         return Err(bad(cmd, "`structure: products` cannot be combined with `pmi`, `face_names` or `persistent_face_names`"));
     }
+    let instance_suffix = step_instance_suffix(p, cmd, Format::Step)?;
+    if products && !instance_suffix {
+        return Err(bad(cmd, "`structure: products` cannot be combined with `instance_suffix: false`"));
+    }
     if pmi {
         if bodies.is_empty() && !s.doc.occurrences.is_empty() {
             return Err(bad(cmd, "supply bodies to export PMI in a flat STEP file for an assembly"));
@@ -5547,7 +5605,8 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(reply);
     }
     if !products && names.is_empty() && !persistent {
-        return export_to_stamped(s, cmd, path, Format::Step, &bodies, &[], solidcraft_io::MeshQuality::default().into(), true, stamp);
+        let quality = solidcraft_io::MeshQuality::default().into();
+        return export_to_stamped(s, cmd, path, Format::Step, &bodies, &[], quality, true, stamp, instance_suffix);
     }
     // Named faces are written in a flat file. A design with components otherwise exports as an
     // assembly, so with several bodies the caller says which placed bodies the flat file holds;
@@ -5615,6 +5674,7 @@ fn stl_solids(p: &Value, cmd: &str, format: Format) -> Result<bool> {
 /// each B-rep face, from the same mesh as the plain STL export. With `lay` each body with a print
 /// face is laid on it, as [`write_laid`] does.
 fn export_face_solids(s: &Session, path: &str, bodies: &[String], quality: solidcraft_io::MeshOptions, lay: bool) -> Result<Value> {
+    make_export_folder(path)?;
     solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     let mut state = s.doc.painted(&*s.world_state()?);
     let laid = if lay { print_face::lay_on_print_faces(s, &mut state, bodies, &[]) } else { print_face::Laid::default() };
@@ -5691,6 +5751,7 @@ fn export_obj(s: &Session, path: &str, bodies: &[String], quality: solidcraft_io
     }
     targets.push((path.to_string(), files.obj.as_bytes()));
     for (t, _) in &targets {
+        make_export_folder(t)?;
         solidcraft_io::vfs::check(t).map_err(|e| EngineError::Other(format!("{t}: {e}")))?;
     }
     let mut written: Vec<String> = Vec::new();
@@ -5836,6 +5897,7 @@ struct CadmpegChoices<'a> {
     setup: Option<&'a str>,
     images: bool,
     meshes_only: bool,
+    omit_instance_suffix: bool,
 }
 
 /// The design's shown decals for an OpenUSD export, each in its component's frame and the world.
@@ -6071,7 +6133,7 @@ fn export_cadmpeg(
     format: Format,
     choices: CadmpegChoices<'_>,
 ) -> Result<Value> {
-    let CadmpegChoices { physics, setup, images, meshes_only } = choices;
+    let CadmpegChoices { physics, setup, images, meshes_only, omit_instance_suffix } = choices;
     solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     let world = s.world_state()?;
     // The placements the world has, uncaptured moves included, so the assembly is written where
@@ -6097,7 +6159,7 @@ fn export_cadmpeg(
         None => (Vec::new(), Vec::new()),
     };
     let decals = if images { usd_decals(&doc, &s.model.state(), &mut warnings) } else { Vec::new() };
-    let options = solidcraft_io::CadmpegOptions { hidden, physics, surfaces, decals, optics, meshes_only };
+    let options = solidcraft_io::CadmpegOptions { hidden, physics, surfaces, decals, optics, meshes_only, omit_instance_suffix };
     let (bytes, written) =
         solidcraft_io::cadmpeg_export(&doc, &s.model.state(), &world, bodies, &options, path, quality.quality, format).map_err(EngineError::Other)?;
     warnings.extend(written);
@@ -6750,6 +6812,28 @@ mod tests {
         assert!(!has_thumbnail(&mut s, "part.stl"), "STL has no place for a picture");
     }
 
+    /// #31724: an export to a folder that is not there makes the folder, by `file.export` and by
+    /// the STL and OBJ commands, and writes its file; a folder that is there is left as it is.
+    #[test]
+    fn an_export_makes_the_folder_it_writes_into() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-export-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let at = |n: &str| dir.join(n).to_string_lossy().to_string();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"})).unwrap();
+        s.execute("appearance.assign", &json!({"bodies": ["Box"], "color": "#ff0000", "opacity": 1.0})).unwrap();
+        for (cmd, path) in
+            [("file.export", at("one/two/part.step")), ("file.export_stl", at("three/four/part.stl")), ("file.export_obj", at("five/six/part.obj"))]
+        {
+            let folder = std::path::Path::new(&path).parent().unwrap();
+            assert!(!folder.exists(), "{cmd}: the folder is not there yet");
+            let reply = s.execute(cmd, &json!({"path": path})).unwrap();
+            assert!(folder.is_dir() && std::path::Path::new(&path).is_file(), "{cmd} makes the folder and writes the file: {reply}");
+        }
+        assert!(std::path::Path::new(&at("five/six/part.mtl")).is_file(), "the OBJ's material library is beside it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// File > Revert to Saved without a dialog (#16629): the design is read again from its file,
     /// changes since the last save are gone, and a design with no file or a file that is gone is
     /// refused with the design left as it was.
@@ -7210,6 +7294,7 @@ Shape { geometry Box { size 2 2 2 } }",
             json!({"structure": "products", "pmi": true}),
             json!({"structure": "products", "persistent_face_names": true}),
             json!({"structure": "products", "face_names": {"Part": {"F2:top": "inlet"}}}),
+            json!({"structure": "products", "instance_suffix": false}),
         ] {
             params["path"] = json!(path);
             let error = s.execute("file.export_step", &params).unwrap_err().to_string();
