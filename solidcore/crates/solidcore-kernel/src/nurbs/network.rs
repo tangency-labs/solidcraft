@@ -4683,6 +4683,23 @@ fn orientations(checks: &[FoldCheck]) -> Vec<(bool, f64)> {
     out
 }
 
+/// The surface at strength 1 that [`check_folds`] compares with, from `at_one`'s step. A
+/// refusal of strength 1's geometry leaves `first`'s strength not proved; a failed fit of the
+/// spline space ([`NetworkSurfaceRefusal::FitFailed`]) is the cause and passes on with its
+/// reason (#34253 review), as a failure of the kernel does.
+fn compared_with(one: Step<Made>, first: &FoldCheck) -> Step<Made> {
+    match one {
+        Err(Stop::Refused(r)) if !matches!(r, NetworkSurfaceRefusal::FitFailed { .. }) => {
+            refuse(NetworkSurfaceRefusal::StrengthNotProved {
+                curve: first.curve,
+                strength: first.strength,
+                largest: 1.0,
+            })
+        }
+        other => other,
+    }
+}
+
 /// A tangent strength above 1 that folds the built surface is refused (see the module
 /// documentation for the derivation): [`NetworkSurfaceRefusal::StrengthFolds`] where the
 /// surface is shown to fold at the requested strengths and to be regular at strength 1, with
@@ -4731,11 +4748,7 @@ fn check_folds(
         return Ok(());
     }
     // Against strength 1, both surfaces in one space so that their patches are the same.
-    let one = match at_one() {
-        Ok(m) => m,
-        Err(Stop::Refused(_)) => return not_proved(first, 1.0),
-        Err(e) => return Err(e),
-    };
+    let one = compared_with(at_one(), first)?;
     let (Ok(cu), Ok(cv)) = (
         Space::new(
             made.su.degree(),
@@ -9155,5 +9168,50 @@ mod tests {
         );
         let r = fit_failed(Stop::Failed(bad("not the spline space")), what);
         assert!(matches!(r, Stop::Failed(_)), "{r:?}");
+    }
+
+    /// A failed fit of strength 1's surface, which the fold check compares with, is refused
+    /// with its reason (#34253 review): it was taken for a strength not proved, whose advice is
+    /// a lower strength. A refusal of strength 1's geometry still leaves the strength not
+    /// proved, and a failure of the kernel passes on.
+    #[test]
+    fn a_failed_fit_at_strength_one_passes_through_the_fold_check() {
+        let first = FoldCheck {
+            curve: u_id(0),
+            strength: 2.5,
+            along_u: true,
+            end: 0,
+            tol: 1e-6,
+        };
+        let failed = NetworkSurfaceRefusal::FitFailed {
+            what: None,
+            failure: NurbsFailure::Singular,
+        };
+        let r = compared_with(Err(Stop::Refused(failed)), &first).err();
+        assert!(
+            matches!(
+                r,
+                Some(Stop::Refused(NetworkSurfaceRefusal::FitFailed {
+                    what: None,
+                    failure: NurbsFailure::Singular,
+                }))
+            ),
+            "{r:?}"
+        );
+        let turns = NetworkSurfaceRefusal::TangentTurnsBack { curve: v_id(1) };
+        let r = compared_with(Err(Stop::Refused(turns)), &first).err();
+        assert!(
+            matches!(
+                r,
+                Some(Stop::Refused(NetworkSurfaceRefusal::StrengthNotProved {
+                    curve,
+                    strength,
+                    largest,
+                })) if curve == u_id(0) && strength == 2.5 && largest == 1.0
+            ),
+            "{r:?}"
+        );
+        let r = compared_with(Err(Stop::Failed(bad("not the spline space"))), &first).err();
+        assert!(matches!(r, Some(Stop::Failed(_))), "{r:?}");
     }
 }
