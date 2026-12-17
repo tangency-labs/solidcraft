@@ -453,6 +453,10 @@ pub struct PreviewState {
     /// The bodies and plane ([`mirror_key`]) the Mirror dialog last set its operation for: an
     /// operation picked by hand afterwards stays until they change.
     pub mirror_decided: Option<u64>,
+    /// The bodies and plane ([`mirror_key`]) for which OK set the Mirror dialog's operation to
+    /// one the row did not show, and that operation (Join: `true`): the window stays open saying
+    /// why, and the next OK applies it (#34433).
+    pub mirror_ok_set: Option<(u64, bool)>,
     /// The members of the previewed Frame Member, for Remove Tube in its dialog.
     pub centrelines: Vec<crate::dialogs_frame::Centreline>,
     /// The sampled lines of a joint preview (including an empty set if none resolve).
@@ -706,6 +710,7 @@ impl PreviewState {
         self.grown = None;
         self.mirror_meets = None;
         self.mirror_decided = None;
+        self.mirror_ok_set = None;
         self.points.clear();
         self.centrelines.clear();
         self.flange_corners.clear();
@@ -884,6 +889,7 @@ impl PreviewState {
                 self.grown = None;
                 self.mirror_meets = None;
                 self.mirror_decided = None;
+                self.mirror_ok_set = None;
                 self.points.clear();
                 self.pose = None;
                 self.centrelines.clear();
@@ -1685,8 +1691,17 @@ fn compute_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Wor
             .map_err(|_| "the preview failed".to_string()),
         );
     }
-    // Joints and drives move occurrences: shown on the placed model.
+    // Joints and drives move occurrences: shown on the placed model. A Mirror of bodies in a
+    // design with components placed away from their frames is shown here too, and still says
+    // whether a copy meets its body: without it the dialog never set its operation, and OK set
+    // it unseen (#34433).
     if let Some(job) = crate::dialogs_assembly::world_preview(s, cmds, colors) {
+        let job = job.map(|mut b| {
+            if let Some(p) = mirror_of(cmds) {
+                b.mirror_meets = s.mirror_meets(p).ok().flatten().map(|meets| (mirror_key(p), meets));
+            }
+            b
+        });
         return WorkerResult::settled(job);
     }
     if let Some(p) = mirror_of(cmds) {
@@ -1972,21 +1987,45 @@ pub(crate) fn mirror_operation_picked(app: &mut SolveApp, d: &crate::dialogs::Di
     if let Some(p) = dialog_mirror(app, d) {
         app.preview.mirror_decided = Some(mirror_key(&p));
     }
+    app.preview.mirror_ok_set = None;
 }
 
 /// OK on a Mirror whose operation is not set yet for its bodies and plane (the preview has not
 /// said whether a copy meets its body): set it now, on the same exact check the preview makes.
 /// OK then makes the same Mirror however soon after the picks it comes (#17377).
-pub(crate) fn decide_mirror_operation(app: &mut SolveApp, d: &mut crate::dialogs::Dialog) {
-    let Some(p) = dialog_mirror(app, d) else { return };
+///
+/// `true` when that changed the operation the Operation row showed: OK must not apply it unseen
+/// (#34433), so the window stays open with the row showing it and a note saying why
+/// ([`mirror_ok_note`]); the next OK applies it, unless New Body or Join is picked by hand first.
+pub(crate) fn decide_mirror_operation(app: &mut SolveApp, d: &mut crate::dialogs::Dialog) -> bool {
+    let Some(p) = dialog_mirror(app, d) else { return false };
     let key = mirror_key(&p);
     if app.preview.mirror_decided == Some(key) {
-        return;
+        return false;
     }
-    if let Ok(Some(meets)) = app.session.mirror_meets(&p) {
-        d.extra.insert("combine".into(), Value::Bool(meets));
-        app.preview.mirror_decided = Some(key);
+    let Ok(Some(meets)) = app.session.mirror_meets(&p) else { return false };
+    let shown = d.extra.get("combine").and_then(Value::as_bool).unwrap_or(false);
+    d.extra.insert("combine".into(), Value::Bool(meets));
+    app.preview.mirror_decided = Some(key);
+    if meets == shown {
+        return false;
     }
+    app.preview.mirror_ok_set = Some((key, meets));
+    true
+}
+
+/// The note under the Mirror dialog's Operation row after OK set the operation the row now shows
+/// (#34433): Join because a copy touches its body, New Body because the copies are apart. `None`
+/// once the bodies, the plane or the operation change.
+pub(crate) fn mirror_ok_note(app: &SolveApp, d: &crate::dialogs::Dialog) -> Option<&'static str> {
+    let (key, join) = app.preview.mirror_ok_set?;
+    if d.extra.get("combine").and_then(Value::as_bool).unwrap_or(false) != join {
+        return None;
+    }
+    if dialog_mirror(app, d).map(|p| mirror_key(&p)) != Some(key) {
+        return None;
+    }
+    Some(if join { tr!("ui.mirror_ok_joins") } else { tr!("ui.mirror_ok_new_body") })
 }
 
 /// The bodies and plane of a Mirror's parameters, apart from its operation: what the dialog's
@@ -4177,24 +4216,27 @@ mod tests {
         h.app.run("construct.plane.offset", json!({"base": "YZ", "offset": 10, "name": "Face"})).unwrap();
         h.app.start("solid.mirror");
         let combine = |h: &Harness| h.app.dialog.as_ref().and_then(|d| d.extra.get("combine")).and_then(Value::as_bool);
-        // Picks made and OK pressed with no frame in between: the preview has set nothing.
+        // Picks made and OK pressed with no frame in between: the preview has set nothing. Whether
+        // OK changed what the row showed (#34433: then it shows it before applying).
         let ok_now = |h: &mut Harness, plane: &str| {
             let mut d = h.app.dialog.take().unwrap();
             d.inputs[0].items = vec![Sel::Body { name: "Block".into() }];
             d.inputs[1].items = vec![Sel::Plane { name: plane.into(), feature: None }];
-            decide_mirror_operation(&mut h.app, &mut d);
+            let changed = decide_mirror_operation(&mut h.app, &mut d);
             h.app.dialog = Some(d);
+            changed
         };
-        ok_now(&mut h, "Face");
+        assert!(ok_now(&mut h, "Face"), "the row showed New Body");
         assert_eq!(combine(&h), Some(true), "about its own face: Join, as the preview sets it");
-        ok_now(&mut h, "Far");
+        assert!(ok_now(&mut h, "Far"), "the row showed Join");
         assert_eq!(combine(&h), Some(false), "apart: New Body");
+        assert!(!ok_now(&mut h, "Far"), "set already: OK applies what the row shows");
         // About the face again, New Body picked by hand before any preview: OK keeps it.
         let mut d = h.app.dialog.take().unwrap();
         d.inputs[1].items = vec![Sel::Plane { name: "Face".into(), feature: None }];
         d.extra.insert("combine".into(), json!(false));
         mirror_operation_picked(&mut h.app, &d);
-        decide_mirror_operation(&mut h.app, &mut d);
+        assert!(!decide_mirror_operation(&mut h.app, &mut d), "picked by hand: nothing to show first");
         h.app.dialog = Some(d);
         assert_eq!(combine(&h), Some(false), "picked by hand: OK keeps New Body");
         // The preview comes in afterwards and says the copy meets the block: the pick still stays.
@@ -4207,6 +4249,110 @@ mod tests {
         h.frames(2);
         assert_eq!(h.app.preview.mirror_meets.map(|(_, meets)| meets), Some(true));
         assert_eq!(combine(&h), Some(false), "picked by hand: the preview's choice does not replace it");
+    }
+
+    /// #34433: a Mirror of a box about its own side face, the Operation row showing New Body (not
+    /// clicked), applied a Join the row never showed. What OK applies is now always what the row
+    /// shows:
+    /// - OK before the preview came in sets the row to Join (the copy touches the box) and keeps
+    ///   the window open with a note saying why, applying nothing; the next OK applies that Join.
+    /// - Once the preview is in, the row shows the operation the preview set, also in a design
+    ///   with a component placed away from its frame (whose preview never set it), and OK applies
+    ///   that one.
+    /// - New Body picked by hand is applied at the first OK.
+    #[test]
+    fn a_mirror_ok_applies_the_operation_its_row_shows() {
+        use crate::scenario::Harness;
+        use solidcraft_engine::Sel;
+        use solidcraft_engine::doc::FeatureKind;
+        // A 10 mm box picked as the body and its own face at x = 10 (+ 50 when placed) as the plane.
+        let open = |placed: bool| {
+            let mut h = Harness::new();
+            let occurrence = placed.then(|| {
+                let created = h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+                created["occurrence"].as_u64().unwrap()
+            });
+            h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"})).unwrap();
+            let x = if let Some(occurrence) = occurrence {
+                h.app.run("component.activate", json!({"component": 0})).unwrap();
+                h.app.run("occurrence.move", json!({"occurrence": occurrence, "translate": [50, 0, 0]})).unwrap();
+                60.0
+            } else {
+                10.0
+            };
+            let face = crate::dialogs::face_sel(&h.app.session, Vec3::new(x, 5.0, 5.0)).unwrap();
+            let Sel::Face { body, .. } = &face else { panic!("the box's side face: {face:?}") };
+            let body = body.clone();
+            h.app.start("solid.mirror");
+            let mut d = h.app.dialog.take().unwrap();
+            d.inputs[0].items = vec![Sel::Body { name: body }];
+            d.inputs[1].items = vec![face];
+            h.app.dialog = Some(d);
+            h
+        };
+        let combine = |h: &Harness| h.app.dialog.as_ref().and_then(|d| d.extra.get("combine")).and_then(Value::as_bool);
+        let bodies = |h: &Harness| h.app.session.model.state().bodies.len();
+        let ok = |h: &mut Harness| {
+            if let Some(d) = h.app.dialog.as_mut() {
+                d.confirm = true;
+            }
+        };
+        let closed = |h: &mut Harness| {
+            let began = std::time::Instant::now();
+            while h.app.dialog.is_some() {
+                assert!(began.elapsed() < std::time::Duration::from_secs(60), "OK did not apply");
+                h.frame();
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            h.settle();
+        };
+        let last_mirror = |h: &Harness| match h.app.session.doc.features.last().map(|f| &f.kind) {
+            Some(FeatureKind::Mirror { combine, .. }) => Some(*combine),
+            _ => None,
+        };
+
+        // The picks and OK in one frame, the row showing New Body: the preview has said nothing.
+        let mut h = open(false);
+        let features = h.app.session.doc.features.len();
+        assert!(!combine(&h).unwrap_or(false), "the row shows New Body");
+        ok(&mut h);
+        h.frame();
+        assert!(h.app.dialog.is_some(), "OK keeps the window open: it shows the Join before applying it");
+        assert_eq!(combine(&h), Some(true), "the row now shows Join");
+        let note = h.app.dialog.as_ref().and_then(|d| mirror_ok_note(&h.app, d));
+        assert_eq!(note, Some(tr!("ui.mirror_ok_joins")), "the window says why");
+        assert_eq!(h.app.session.doc.features.len(), features, "nothing was applied");
+        assert_eq!(bodies(&h), 1);
+        // The second OK applies what the row shows: one body, the copy joined to it.
+        h.frames(2);
+        ok(&mut h);
+        closed(&mut h);
+        assert_eq!(last_mirror(&h), Some(true), "a joined Mirror");
+        assert_eq!(bodies(&h), 1, "the box and its copy, one body");
+
+        // The preview in first, then OK with no click: OK applies what the row shows, at once.
+        for placed in [false, true] {
+            let mut h = open(placed);
+            h.frames_after_preview(6);
+            assert!(!h.app.preview.busy, "placed {placed}: the preview is in");
+            assert_eq!(h.app.preview.mirror_meets.map(|(_, meets)| meets), Some(true), "placed {placed}: the copy touches the box");
+            let shown = combine(&h).unwrap_or(false);
+            assert!(shown, "placed {placed}: the preview set the row to Join");
+            ok(&mut h);
+            closed(&mut h);
+            assert_eq!(last_mirror(&h), Some(shown), "placed {placed}: OK applied the operation the row showed");
+        }
+
+        // New Body picked by hand before any preview: the first OK applies it.
+        let mut h = open(false);
+        let mut d = h.app.dialog.take().unwrap();
+        d.extra.insert("combine".into(), json!(false));
+        mirror_operation_picked(&mut h.app, &d);
+        h.app.dialog = Some(d);
+        ok(&mut h);
+        closed(&mut h);
+        assert_eq!(last_mirror(&h), Some(false), "a New Body Mirror");
+        assert_eq!(bodies(&h), 2, "the box and its copy, apart");
     }
 
     /// #17154: the preview of a point along a path in a moved component marks where the point
