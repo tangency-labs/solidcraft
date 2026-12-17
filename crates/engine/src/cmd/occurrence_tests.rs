@@ -179,7 +179,7 @@ fn bare_datum_keys_name_their_item_in_construct_refs() {
         s.doc.features.iter().find(|f| f.name == name).map(|f| &f.kind).unwrap()
     }
     match saved(&s, "From O") {
-        FeatureKind::ConstructionAxis { def } => match def {
+        FeatureKind::ConstructionAxis { def, .. } => match def {
             AxisDef::TwoPoints { a, .. } => match a {
                 GeoRef::Datum { datum } => {
                     assert_eq!(datum.path, path, "the datum names the nested placement");
@@ -192,7 +192,7 @@ fn bare_datum_keys_name_their_item_in_construct_refs() {
         other => panic!("expected a construction axis, got {other:?}"),
     }
     match saved(&s, "On X") {
-        FeatureKind::ConstructionAxis { def } => match def {
+        FeatureKind::ConstructionAxis { def, .. } => match def {
             AxisDef::Edge { edge } => match edge {
                 GeoRef::Datum { datum } => assert_eq!(datum.item, DatumItem::X),
                 other => panic!("expected the X datum, got {other:?}"),
