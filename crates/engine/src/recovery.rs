@@ -550,7 +550,9 @@ pub struct Autosaver {
     pub id: String,
     /// Autosave this often while there are unsaved changes.
     pub interval: Duration,
-    lock: Option<File>,
+    lock: Arc<EntryLock>,
+    /// One deadline for every tab and every attempt to collect its writer during shutdown.
+    close_deadline: Option<Instant>,
     /// The design and editor source at the last autosave.
     last: Option<SavedSource>,
     /// The last document comparison against `last`. The window asks again on every frame.
@@ -565,14 +567,35 @@ pub struct Autosaver {
     requested: bool,
 }
 
-/// An autosaver going away with a write still running (the app quit without closing it) lets the
-/// write end first, so the entry it leaves is whole.
+/// The writer shares the lock until its last filesystem operation. If the window stops waiting,
+/// a late write can neither appear as an orphan while in progress nor undo a requested discard.
+struct EntryLock {
+    file: File,
+    discard: std::sync::OnceLock<(PathBuf, String)>,
+}
+
+impl Drop for EntryLock {
+    fn drop(&mut self) {
+        if let Some((dir, id)) = self.discard.get() {
+            for ext in ["json", DRAWINGS_EXT].into_iter().chain(solidcraft_io::DESIGN_EXTS) {
+                let _ = fs::remove_file(file(dir, id, ext));
+            }
+        }
+        // Closing our handle alone leaves the lock held by any copy inherited by a child.
+        let _ = self.file.unlock();
+        if let Some((dir, id)) = self.discard.get() {
+            let _ = fs::remove_file(file(dir, id, "lock"));
+        }
+    }
+}
+
 impl Drop for Autosaver {
     fn drop(&mut self) {
-        if let Some(w) = self.writing.take() {
-            let _ = w.done.recv();
+        if let Some(w) = self.writing.take()
+            && w.wait(self.close_deadline()).is_none()
+        {
+            log::warn!("autosave: writer still busy at close for {}", self.id);
         }
-        self.release_lock();
     }
 }
 
@@ -580,6 +603,22 @@ impl Drop for Autosaver {
 struct Writing {
     source: SavedSource,
     done: std::sync::mpsc::Receiver<Result<Vec<String>>>,
+}
+
+impl Writing {
+    /// None means the worker still owns the entry. A disconnected sender has stopped for good.
+    fn wait(&self, deadline: Option<Instant>) -> Option<Result<Vec<String>>> {
+        let result = if let Some(until) = deadline {
+            match self.done.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                Ok(result) => Some(result),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return None,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
+            }
+        } else {
+            self.done.recv().ok()
+        };
+        Some(result.unwrap_or_else(|| Err(EngineError::Other("autosave: the writer stopped".into()))))
+    }
 }
 
 #[derive(Clone)]
@@ -698,11 +737,17 @@ impl Snapshot {
 }
 
 impl Autosaver {
-    fn release_lock(&mut self) {
-        // Closing our handle alone leaves the lock held by any copy inherited by a child.
-        if let Some(lock) = self.lock.take() {
-            let _ = lock.unlock();
-        }
+    /// Maximum time macOS quit spends collecting in-flight recovery writes across all tabs.
+    pub const CLOSE_WAIT: Duration = Duration::from_secs(10);
+
+    /// Share the window's remaining shutdown time across saves, discards and the final drop.
+    pub fn set_close_deadline(&mut self, deadline: Instant) {
+        self.close_deadline = Some(deadline);
+    }
+
+    /// Closing a single tab outside the window's shutdown also has to let go of a stuck worker.
+    fn close_deadline(&self) -> Option<Instant> {
+        self.close_deadline.or_else(|| cfg!(target_os = "macos").then(|| Instant::now() + Self::CLOSE_WAIT))
     }
 
     /// Start autosaving into `dir` (created if needed), holding this design's lock.
@@ -728,7 +773,8 @@ impl Autosaver {
             dir: dir.to_path_buf(),
             id,
             interval,
-            lock: Some(lock),
+            lock: Arc::new(EntryLock { file: lock, discard: Default::default() }),
+            close_deadline: None,
             last: None,
             last_match: Mutex::default(),
             last_at: Instant::now(),
@@ -834,11 +880,14 @@ impl Autosaver {
         {
             let (tx, rx) = std::sync::mpsc::channel();
             let source = snapshot.source.clone();
+            let lock = self.lock.clone();
             let started = std::thread::Builder::new().name("autosave".into()).spawn(move || {
                 // Drop the sender before waking, so even an unwind is visible to the next tick.
                 let _wake = WakeAfterWrite(Some(wake));
                 let sender = tx;
-                let _ = sender.send(snapshot.write());
+                let outcome = snapshot.write();
+                drop(lock);
+                let _ = sender.send(outcome);
             });
             match started {
                 Ok(_) => {
@@ -888,7 +937,12 @@ impl Autosaver {
     fn finish(&mut self, s: &Session, wait: bool) -> Result<bool> {
         let Some(w) = self.writing.take() else { return Ok(true) };
         let outcome = if wait {
-            w.done.recv().unwrap_or_else(|_| Err(EngineError::Other("autosave: the writer stopped".into())))
+            let Some(result) = w.wait(self.close_deadline) else {
+                // A retry must not start a second writer on the same files.
+                self.writing = Some(w);
+                return Err(EngineError::Other("autosave: writer still busy at shutdown".into()));
+            };
+            result
         } else {
             match w.done.try_recv() {
                 Ok(r) => r,
@@ -920,27 +974,27 @@ impl Autosaver {
         if left_out.is_empty() { Ok(()) } else { Err(EngineError::Other(left_out.join("; "))) }
     }
 
-    /// The user closed this design (saving it or choosing Don't Save): discard only its entry.
-    pub fn discard(mut self) {
-        // A write still running would recreate the entry, without a lock, after it is removed:
-        // the next launch would offer a design the user closed.
-        if let Some(w) = self.writing.take() {
-            let _ = w.done.recv();
-        }
-        for ext in ["json", DRAWINGS_EXT].into_iter().chain(solidcraft_io::DESIGN_EXTS) {
-            let _ = fs::remove_file(file(&self.dir, &self.id, ext));
-        }
-        self.release_lock();
-        let _ = fs::remove_file(file(&self.dir, &self.id, "lock"));
+    /// A clean tab no longer needs its recovery copy. Rebase before retiring it, even when
+    /// the worker writing the now obsolete copy has not finished.
+    pub fn discard_saved(self, s: &Session) {
+        crate::crash::rebased(s, s.path.as_deref().map(Path::new), false);
+        self.discard();
     }
 
-    /// Closing the app: with nothing unsaved the entry goes; otherwise it stays for the next
-    /// launch to offer. The lock is released either way.
+    /// The user closed this design (saving it or choosing Don't Save): discard only its entry.
+    pub fn discard(self) {
+        let _ = self.lock.discard.set((self.dir.clone(), self.id.clone()));
+    }
+
+    /// Closing the app: with nothing unsaved the entry goes. Otherwise it stays for the next
+    /// launch to offer. Never remove a lock while a timed-out writer still uses it.
     pub fn close(mut self, s: &Session) {
+        self.close_deadline = self.close_deadline();
         let _ = self.save(s);
-        self.release_lock();
-        if !self.has_entry {
-            let _ = fs::remove_file(file(&self.dir, &self.id, "lock"));
+        if !self.has_entry && self.writing.is_none() {
+            let path = file(&self.dir, &self.id, "lock");
+            drop(self);
+            let _ = fs::remove_file(path);
         }
     }
 }
@@ -1077,7 +1131,7 @@ mod tests {
             let mut a = Autosaver::new(&d, Duration::ZERO).unwrap();
             assert!(a.save(&s).unwrap());
             let id = a.id.clone();
-            let copy = a.lock.as_ref().unwrap().try_clone().unwrap();
+            let copy = a.lock.file.try_clone().unwrap();
             assert!(orphans(&d).is_empty(), "a live autosave stays hidden");
             if close {
                 a.close(&s);
@@ -1453,6 +1507,66 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(load(&d, &found[0].id).unwrap().0, *s.doc, "dropping the autosaver lets its write end");
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_stalled_autosave_keeps_its_lock_and_cannot_race_a_retry_or_a_discard() {
+        for discard in [false, true] {
+            let d = dir(if discard { "late-discard" } else { "late-keep" });
+            let mut s = Session::default();
+            s.execute("parameters.add", &json!({"name": "length", "expression": "10 mm"})).unwrap();
+            let mut a = Autosaver::new(&d, Duration::ZERO).unwrap();
+            a.save(&s).unwrap();
+            let id = a.id.clone();
+            let previous = s.doc.clone();
+            s.execute("parameters.change", &json!({"name": "length", "expression": "20 mm"})).unwrap();
+            let snapshot = a.begin(&s).unwrap();
+            let lock = a.lock.clone();
+            let (complete, done) = std::sync::mpsc::channel();
+            a.writing = Some(Writing { source: snapshot.source.clone(), done });
+            a.set_close_deadline(Instant::now());
+            assert!(a.save(&s).is_err());
+            assert!(a.has_pending_write());
+            if discard {
+                a.discard();
+            } else {
+                a.close(&s);
+            }
+            assert!(orphans(&d).is_empty(), "the writer still holds the entry");
+            assert_eq!(load(&d, &id).unwrap().0, *previous, "a retry did not overwrite the previous copy");
+
+            let result = snapshot.write();
+            assert!(result.is_ok());
+            drop(lock);
+            assert!(complete.send(result).is_err(), "close already returned");
+            if discard {
+                assert!(orphans(&d).is_empty());
+                assert!(!file(&d, &id, "json").exists());
+                assert!(!design_file(&d, &id).exists());
+                assert!(!file(&d, &id, "lock").exists());
+            } else {
+                assert_eq!(orphans(&d).len(), 1);
+                assert_eq!(load(&d, &id).unwrap().0, *s.doc);
+            }
+            fs::remove_dir_all(d).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_close_with_no_time_left_still_collects_a_completed_write() {
+        let d = dir("close-complete");
+        let mut s = Session::default();
+        s.execute("parameters.add", &json!({"name": "length", "expression": "10 mm"})).unwrap();
+        let mut a = Autosaver::new(&d, Duration::ZERO).unwrap();
+        let snapshot = a.begin(&s).unwrap();
+        let (complete, done) = std::sync::mpsc::channel();
+        a.writing = Some(Writing { source: snapshot.source.clone(), done });
+        complete.send(snapshot.write()).unwrap();
+        a.set_close_deadline(Instant::now());
+        assert!(!a.save(&s).unwrap());
+        assert!(a.caught_up(&s));
+        a.discard();
+        fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

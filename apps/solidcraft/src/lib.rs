@@ -1922,9 +1922,18 @@ fn cli_exit(code: std::process::ExitCode) -> ! {
     std::process::exit(if code == std::process::ExitCode::SUCCESS { 0 } else { 1 })
 }
 
+/// The session and settings are already on disk. On macOS, exit directly without running
+/// thread-local destructors or native exit handlers. Waiting on the window thread for another
+/// thread to run those handlers can deadlock if one needs the main queue.
+#[cfg(target_os = "macos")]
+fn end_process() -> ! {
+    signal_hook::low_level::exit(0)
+}
+
 /// Ends the process successfully without freeing its memory first. `process::exit` runs the
 /// thread-local destructors of the thread that calls it, and the window thread's keep models
 /// alive; a new thread has none.
+#[cfg(not(target_os = "macos"))]
 fn end_process() -> ! {
     if let Ok(end) = std::thread::Builder::new().name("solidcraft-end".into()).spawn(|| std::process::exit(0)) {
         let _ = end.join();
@@ -3423,14 +3432,27 @@ mod end_process_tests {
     #[test]
     fn ending_the_process_does_not_free_the_threads_memory_first() {
         let marker = std::env::temp_dir().join(format!("solidcraft-end-process-{}", std::process::id()));
-        let ended = std::process::Command::new(std::env::current_exe().unwrap())
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "end_process_tests::ending", "--test-threads=1"])
             .env(MARKER_ENV, &marker)
-            .output()
+            .spawn()
             .unwrap();
+        let start = std::time::Instant::now();
+        let ended = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if start.elapsed() >= std::time::Duration::from_secs(15) {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = std::fs::remove_file(&marker);
+                panic!("the process did not exit");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
         let said = std::fs::read_to_string(&marker).unwrap_or_default();
         let _ = std::fs::remove_file(&marker);
-        assert!(ended.status.success(), "{ended:?}");
+        assert!(ended.success(), "{ended:?}");
         assert_eq!(said, "held", "{ended:?}");
     }
 }

@@ -45,7 +45,7 @@ enum Job {
     /// Remove this app's lock on the design at the path; another app's lock stays.
     Remove(String),
     /// Answer once every job before this one is done.
-    #[cfg(test)]
+    #[cfg(any(target_os = "macos", test))]
     Settled(std::sync::mpsc::Sender<()>),
 }
 
@@ -60,7 +60,7 @@ impl Job {
                 }
             }
             Job::Remove(path) => design_lock::remove(std::path::Path::new(&path)),
-            #[cfg(test)]
+            #[cfg(any(target_os = "macos", test))]
             Job::Settled(done) => {
                 let _ = done.send(());
             }
@@ -89,11 +89,22 @@ impl Locks {
         job.run();
     }
 
-    /// Wait for every job handed over so far, then end the thread.
+    /// End the thread after the queued removals. On macOS a lock on an unresponsive volume
+    /// must not hold up quit. The locks expire even if the volume never comes back.
     fn finish(&mut self) {
         if let Some(Writer { jobs, thread }) = self.writer.take() {
-            drop(jobs);
-            let _ = thread.join();
+            #[cfg(target_os = "macos")]
+            {
+                drop(thread);
+                if !drain(jobs, std::time::Duration::from_secs(2)) {
+                    log::warn!("design locks: still waiting for the folder at quit");
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                drop(jobs);
+                let _ = thread.join();
+            }
         }
     }
 
@@ -104,6 +115,15 @@ impl Locks {
         self.send(Job::Settled(done));
         let _ = wait.recv();
     }
+}
+
+/// Wait for the last removal, without joining a thread that may still be in the filesystem.
+#[cfg(any(target_os = "macos", test))]
+fn drain(jobs: std::sync::mpsc::Sender<Job>, wait: std::time::Duration) -> bool {
+    let (done, settled) = std::sync::mpsc::channel();
+    let _ = jobs.send(Job::Settled(done));
+    drop(jobs);
+    settled.recv_timeout(wait).is_ok()
 }
 
 /// An Open waiting for the answer to "open elsewhere".
@@ -339,6 +359,17 @@ mod tests {
     use super::*;
     use solidcraft_engine::Session;
     use std::path::PathBuf;
+
+    #[test]
+    fn a_stalled_lock_writer_can_finish_in_order_after_the_wait_expires() {
+        let (jobs, queue) = std::sync::mpsc::channel();
+        let (done, settled) = std::sync::mpsc::channel();
+        jobs.send(Job::Settled(done)).unwrap();
+        assert!(!drain(jobs, std::time::Duration::ZERO));
+        assert!(settled.try_recv().is_err());
+        queue.into_iter().for_each(Job::run);
+        settled.try_recv().unwrap();
+    }
 
     /// A folder of its own for one test, and the design files in it (never created: a lock is
     /// written next to its design whether the file is there or not).

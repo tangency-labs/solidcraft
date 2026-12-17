@@ -168,10 +168,8 @@ impl Autosaves {
 fn save_slot(dir: &Path, slot: &mut Option<Autosaver>, session: &Session, due: bool, ctx: Option<&egui::Context>) -> EngineResult<bool> {
     // Clean tabs need no serialization or entry, even between scheduled saves.
     if !session.is_dirty() {
-        if let Some(mut a) = slot.take() {
-            // Rebase the active crash journal before deleting the autosave it may refer to.
-            a.save(session)?;
-            a.discard();
+        if let Some(a) = slot.take() {
+            a.discard_saved(session);
         }
         return Ok(false);
     }
@@ -310,6 +308,15 @@ pub fn close(app: &mut SolveApp) -> Vec<String> {
         }
         return unkept;
     };
+    // A folder that stopped responding gets one wait across all tabs, including the retry in
+    // Autosaver::close and the final drop. Explicit file saves have already finished.
+    #[cfg(target_os = "macos")]
+    {
+        let deadline = Instant::now() + Autosaver::CLOSE_WAIT;
+        for saver in app.docs.background_mut().filter_map(|slot| slot.autosave.as_mut()).chain(a.active.as_mut()) {
+            saver.set_close_deadline(deadline);
+        }
+    }
     // A quit asks nothing about an import only looked at: its file holds it all, so no copy of it
     // is kept, as when its tab is closed (#15111). A close the host forces keeps it.
     let quit = app.docs.quit_chosen;
