@@ -9,7 +9,6 @@
 # add each REGRESSION line with its cause, from the test's failure message.
 solidcraft-cli::naming_corpus::corpus_designs_name_alike_every_build_and_fail_where_a_reference_is_gone regressions/fuzz_seed_158_shell does not load (#24551): step 8's shell is refused as 'a gap in its offset's loops cannot be bridged' where two cylinders cross under the open face (solidcore#3454; never built)
 solidcraft-engine::integration::unit::boolean_regression_tests::crossed_hollow_twisted_vanes_join Both Shells build; SMLib's final check refuses the join with 12 Bad CurveCusp warnings on the intersection curves (T-69, #14150)
-solidcraft-engine::step_export_regressions::shelled_revolve_with_a_sphere_cut_exports one edge of the shelled body lies 8.4e-5 mm off one face (proved; 20 000 samples agree), past the 3.9e-5 mm the body states, so the read-back notes it; the 17 samples the reader used saw 1.6e-5 (#32903)
 solidcraft-engine::tests::fillet_fit_taper_closes_to_a_point fillet status 1001 on the taper fit (radius 16 closing to 0), as on C++
 solidcraft-kernel-solidcore::blend::corner_tests::a_round_ending_in_an_earlier_round_matches_both_together fillet status 1001 on the round that ends in the earlier one, as on C++
 solidcraft-kernel-solidcore::blend_corner::tests::issue2422_vertical_after_separate_bottom_rounds the vertical edge after the separate bottom rounds is refused as smooth ("its faces meet tangentially, so there is nothing to round"): the rounds leave it tangent at solidcore 8ddce9016
