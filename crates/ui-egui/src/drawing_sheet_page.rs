@@ -832,7 +832,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     let pen_scale = line_width_scale(page.line_width_scale);
     set_ideal_pen(ideal.then(|| true_size_now(app, ui.ctx()) * pen_scale));
     if let Some(marks) = &page.marks {
-        marks.paint(&painter, &at, visible, colours, ppp as f32, &page.pictures);
+        marks.paint_with(&painter, &at, visible, colours, ppp as f32, &page.pictures, app.mesh_pictures.as_ref());
     }
     crate::scenario::publish_rect("sheet:paper", sheet_rect);
     if app.drawing_workspace.page_view != 0 {
@@ -1531,7 +1531,8 @@ struct KeptInk {
     /// The meshes of the runs made so far, as [`MadeRun::lines`] and [`MadeRun::fills`] index them:
     /// for a key not [`InkKey::tessellated`], the shapes as stroked, fills already meshes.
     meshes: Vec<egui::Shape>,
-    /// A drag's marks drawn as one picture ([`Marks::paint_picture`]).
+    /// The marks drawn as one picture ([`Marks::paint_picture`]): a drag's, or the still sheet's
+    /// where the window's GPU draws it.
     picture: Option<InkPicture>,
 }
 
@@ -1540,7 +1541,34 @@ struct KeptInk {
 struct InkPicture {
     origin: [i32; 2],
     size: [usize; 2],
-    texture: egui::TextureHandle,
+    texture: PictureTexture,
+}
+
+/// Where an [`InkPicture`] was drawn: on the CPU ([`picture_of`]) and uploaded, or on the window's GPU
+/// (#32723).
+enum PictureTexture {
+    Cpu(egui::TextureHandle),
+    Gpu(crate::gpu::mesh_picture::MeshPicture),
+}
+
+impl PictureTexture {
+    fn id(&self) -> egui::TextureId {
+        match self {
+            PictureTexture::Cpu(texture) => texture.id(),
+            PictureTexture::Gpu(picture) => picture.id,
+        }
+    }
+
+    /// Whether it is what `gpu` (a GPU maker, or none) shows: drawn on the CPU when there is none, and
+    /// else by this maker, the draw last asked for done. A picture from a lost device's maker, or one
+    /// whose frame was dropped before the window prepared it, is drawn again.
+    fn shown_by(&self, gpu: Option<&crate::gpu::mesh_picture::MeshPictures>) -> bool {
+        match (self, gpu) {
+            (PictureTexture::Cpu(_), None) => true,
+            (PictureTexture::Gpu(picture), Some(maker)) => maker.owns(picture) && picture.landed(),
+            _ => false,
+        }
+    }
 }
 
 /// The most pixels a drag's picture holds (64 MiB): a larger one paints the meshes instead.
@@ -1771,11 +1799,27 @@ impl Marks {
     /// tessellated once for where the sheet is on screen, then the same meshes each frame until it
     /// moves, zooms or changes ([`Marks::ink`]).
     fn paint(&self, painter: &egui::Painter, at: &OnScreen, visible: Aabb2, colours: [Color32; 5], ppp: f32, pictures: &PictureTextures) {
+        self.paint_with(painter, at, visible, colours, ppp, pictures, None);
+    }
+
+    /// [`Marks::paint`], the kept meshes drawn once into a picture by `gpu`, the window's GPU, when
+    /// it is given and takes them: each frame then sends the picture's four corners (#32723).
+    #[allow(clippy::too_many_arguments)]
+    fn paint_with(
+        &self,
+        painter: &egui::Painter,
+        at: &OnScreen,
+        visible: Aabb2,
+        colours: [Color32; 5],
+        ppp: f32,
+        pictures: &PictureTextures,
+        gpu: Option<&crate::gpu::mesh_picture::MeshPictures>,
+    ) {
         let Some(mut kept) = (!self.pictured(None)).then(|| self.ink.lock().ok()).flatten() else {
             self.paint_some(painter, at, visible, colours, ppp, pictures, &[], None, false);
             return;
         };
-        self.paint_kept(&mut kept, painter, at, visible, colours, ppp, None, false, KeptAs::Meshes);
+        self.paint_kept(&mut kept, painter, at, visible, colours, ppp, None, false, KeptAs::Meshes, gpu);
     }
 
     /// Whether any group `only` picks (any group without it) holds a picture. Pictures are painted
@@ -1788,7 +1832,8 @@ impl Marks {
     /// for other marks, another scale, colours, pixels a point or tessellation options: the runs that
     /// meet `visible`, each made the first time it shows, moved as far as the sheet has moved since.
     /// Every run's lines go before every run's fills, the order [`Marks::paint_some`] paints them in.
-    /// `kept_as` says whether the runs are kept tessellated, and painted as one picture ([`KeptAs`]).
+    /// `kept_as` says whether the runs are kept tessellated, and painted as one picture ([`KeptAs`]);
+    /// tessellated runs are painted as one picture drawn by `gpu` too, when it is given.
     #[allow(clippy::too_many_arguments)]
     fn paint_kept(
         &self,
@@ -1801,6 +1846,7 @@ impl Marks {
         only: Option<Only<'_>>,
         skip_callouts: bool,
         kept_as: KeptAs,
+        gpu: Option<&crate::gpu::mesh_picture::MeshPictures>,
     ) {
         let key = InkKey::new(painter, at, colours, ppp, only, kept_as);
         let options = key.options;
@@ -1812,8 +1858,8 @@ impl Marks {
         // Whole physical pixels, so lines the tessellator put on pixels stay on them.
         let by = ((at.screen(Vec2::ZERO) - ink.made_at.screen(Vec2::ZERO)) * ppp).round() / ppp;
         let clip = painter.clip_rect().translate(-by);
-        if kept_as == KeptAs::Picture {
-            if self.paint_picture(ink, painter, clip, by, colours, ppp, options) {
+        if kept_as == KeptAs::Picture || (kept_as == KeptAs::Meshes && gpu.is_some()) {
+            if self.paint_picture(ink, painter, clip, by, colours, ppp, options, gpu) {
                 return;
             }
             ink.picture = None;
@@ -1878,10 +1924,10 @@ impl Marks {
     }
 
     /// Paints `ink` as one textured rectangle moved `by`, so each frame of a drag sends four corners
-    /// rather than every mesh (#30733). The picture is drawn from the runs' meshes as the GPU draws
-    /// them ([`picture_of`]), over the ink that `clip` shows grown a quarter of the clip each way, and
-    /// drawn again once the drag shows ink outside it. False, painting nothing, when the GPU or
-    /// [`PICTURE_PIXELS`] takes no picture of even what `clip` shows.
+    /// rather than every mesh (#30733). The picture is drawn from the runs' meshes, by `gpu` when it is
+    /// given (#32723) and else as the GPU draws them ([`picture_of`]), over the ink that `clip` shows
+    /// grown a quarter of the clip each way, and drawn again once the drag shows ink outside it. False,
+    /// painting nothing, when the GPU or [`PICTURE_PIXELS`] takes no picture of even what `clip` shows.
     #[allow(clippy::too_many_arguments)]
     fn paint_picture(
         &self,
@@ -1892,6 +1938,7 @@ impl Marks {
         colours: [Color32; 5],
         ppp: f32,
         options: egui::epaint::TessellationOptions,
+        gpu: Option<&crate::gpu::mesh_picture::MeshPictures>,
     ) -> bool {
         let Some(bounds) = ink.runs.iter().map(|run| run.area).reduce(|a, b| a.union(b)) else { return true };
         let need = bounds.intersect(clip);
@@ -1900,14 +1947,31 @@ impl Marks {
         }
         let max_side = painter.ctx().input(|i| i.max_texture_side);
         let Some(needed) = pixel_window(need, ppp, max_side) else { return false };
-        if ink.picture.as_ref().is_none_or(|picture| !holds(picture.origin, picture.size, needed)) {
+        if ink.picture.as_ref().is_none_or(|picture| !holds(picture.origin, picture.size, needed) || !picture.texture.shown_by(gpu)) {
             let grown = need.expand2(clip.size() * 0.25).intersect(bounds);
             let (origin, size) = pixel_window(grown, ppp, max_side).unwrap_or(needed);
             let area = picture_area(origin, size, ppp);
             let shown = self.made_runs(ink, area, area, colours, ppp, options);
             let meshes = in_order(&ink.meshes, &shown).filter_map(|shape| if let egui::Shape::Mesh(mesh) = shape { Some(&**mesh) } else { None });
-            let image = egui::ColorImage::new(size, picture_of(meshes, origin, size, ppp));
-            let texture = painter.ctx().load_texture("sheet-drag-picture", image, egui::TextureOptions::NEAREST);
+            let texture = match gpu {
+                Some(maker) => {
+                    // The texture is kept while the picture's size stays.
+                    let mut slot = ink.picture.take().and_then(|picture| match picture.texture {
+                        PictureTexture::Gpu(picture) => Some(picture),
+                        PictureTexture::Cpu(_) => None,
+                    });
+                    let pixels = size.map(|side| u32::try_from(side).unwrap_or(u32::MAX));
+                    // The draw goes before the picture's mesh: the window prepares it first.
+                    let Some(draw) = maker.draw(&mut slot, meshes, origin, pixels, ppp) else { return false };
+                    painter.add(draw);
+                    let Some(picture) = slot else { return false };
+                    PictureTexture::Gpu(picture)
+                }
+                None => {
+                    let image = egui::ColorImage::new(size, picture_of(meshes, origin, size, ppp));
+                    PictureTexture::Cpu(painter.ctx().load_texture("sheet-drag-picture", image, egui::TextureOptions::NEAREST))
+                }
+            };
             ink.picture = Some(InkPicture { origin, size, texture });
         }
         if let Some(picture) = &ink.picture {
@@ -2029,7 +2093,7 @@ impl Marks {
         if let Ok(mut before) = self.lit_before.lock() {
             reuse_kept(&mut kept, &mut before, &InkKey::new(painter, at, [accent; 5], ppp, Some(only), KeptAs::Shapes));
         }
-        self.paint_kept(&mut kept, painter, at, visible, [accent; 5], ppp, Some(only), false, KeptAs::Shapes);
+        self.paint_kept(&mut kept, painter, at, visible, [accent; 5], ppp, Some(only), false, KeptAs::Shapes, None);
         drop(kept);
         self.paint_boxes(painter, at, objects, only, accent);
     }
@@ -2072,7 +2136,7 @@ impl Marks {
             self.paint_some(painter, at, visible, [accent; 5], ppp, pictures, objects, Some(only), true);
             return;
         };
-        self.paint_kept(&mut kept, painter, at, visible, [accent; 5], ppp, Some(only), true, KeptAs::Picture);
+        self.paint_kept(&mut kept, painter, at, visible, [accent; 5], ppp, Some(only), true, KeptAs::Picture, None);
     }
 
     /// Every mark, or with `only` the marks of those objects, each in its role's colour of `colours`

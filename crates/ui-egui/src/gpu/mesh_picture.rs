@@ -28,9 +28,11 @@ pub(crate) struct MeshPictures {
     max_buffer: u64,
     /// The most pixels a picture may have: halved each time the device refuses one.
     max_pixels: AtomicU64,
-    /// How many textures were made, for the tests that a picture keeps its texture.
+    /// How many textures were made and draws asked for, for the tests that count them.
     #[cfg(test)]
     textures_made: AtomicU64,
+    #[cfg(test)]
+    asks: AtomicU64,
 }
 
 /// A picture of some meshes: its texture, registered with the window's renderer as `id`, and how far
@@ -92,12 +94,23 @@ impl MeshPictures {
             max_pixels: AtomicU64::new(MAX_PIXELS),
             #[cfg(test)]
             textures_made: AtomicU64::new(0),
+            #[cfg(test)]
+            asks: AtomicU64::new(0),
         })
+    }
+
+    /// Whether `picture` is this maker's: its id names a texture in this window's renderer. A picture
+    /// kept from a lost device's maker is not, and is drawn again.
+    pub(crate) fn owns(&self, picture: &MeshPicture) -> bool {
+        // The picture's weak reference keeps the old renderer's allocation, so its address is never
+        // reused by a later renderer while the picture lives.
+        std::ptr::eq(picture.window.as_ptr(), Arc::as_ptr(&self.window))
     }
 
     /// Asks for `meshes` (in points on screen, `ppp` pixels to the point) to be drawn into the pixels
     /// from `origin` of `size`, reusing `slot`'s texture while its size stays. The answer is the callback
-    /// that draws them, for the caller to add to the frame; None, asking nothing, when the size is over
+    /// that draws them, for the caller to add to the frame before the picture's own mesh: the window
+    /// prepares it first, so the picture is drawn by then. None, asking nothing, when the size is over
     /// the device's side or the pixel cap, the meshes over its buffer size, or the device refuses the
     /// texture.
     pub(crate) fn draw<'a>(
@@ -115,28 +128,31 @@ impl MeshPictures {
         {
             return None;
         }
+        let meshes: Vec<&egui::Mesh> = meshes.into_iter().collect();
+        // egui-wgpu can't take more than one buffer of each: checked here, before anything is copied.
+        let bytes = |each: fn(&egui::Mesh) -> usize| meshes.iter().map(|mesh| each(mesh) as u64).sum::<u64>();
+        let vertex_bytes = bytes(|mesh| mesh.vertices.len() * size_of::<Vertex>());
+        let index_bytes = bytes(|mesh| mesh.indices.len() * size_of::<u32>());
+        if vertex_bytes.max(index_bytes) > self.max_buffer {
+            return None;
+        }
         let shift = egui::vec2(-(origin[0] as f32), -(origin[1] as f32)) / ppp;
         let clip = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size[0] as f32, size[1] as f32) / ppp);
-        let (mut vertex_bytes, mut index_bytes) = (0u64, 0u64);
         let jobs: Arc<[ClippedPrimitive]> = meshes
             .into_iter()
             .map(|mesh| {
                 let mut moved = mesh.clone();
                 moved.translate(shift);
-                vertex_bytes += (moved.vertices.len() * size_of::<Vertex>()) as u64;
-                index_bytes += (moved.indices.len() * size_of::<u32>()) as u64;
                 ClippedPrimitive { clip_rect: clip, primitive: Primitive::Mesh(moved) }
             })
             .collect();
-        // egui-wgpu can't take more than one buffer of each: checked here, before it is asked.
-        if vertex_bytes.max(index_bytes) > self.max_buffer {
-            return None;
-        }
-        let mut picture = match slot.take() {
+        let mut picture = match slot.take().filter(|kept| self.owns(kept)) {
             Some(kept) if kept.size == size => kept,
             old => self.texture(size, old)?,
         };
         picture.asked += 1;
+        #[cfg(test)]
+        self.asks.fetch_add(1, Ordering::Relaxed);
         let draw =
             Draw { jobs, view: picture.view.clone(), size, ppp, generation: picture.asked, drawn: Arc::clone(&picture.drawn), options: self.options };
         *slot = Some(picture);
@@ -183,6 +199,11 @@ impl MeshPictures {
     #[cfg(test)]
     pub(crate) fn textures_made(&self) -> u64 {
         self.textures_made.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn asks(&self) -> u64 {
+        self.asks.load(Ordering::Relaxed)
     }
 }
 
@@ -248,40 +269,50 @@ impl egui_wgpu::CallbackTrait for Draw {
     fn paint(&self, _info: egui::epaint::PaintCallbackInfo, _pass: &mut wgpu::RenderPass<'static>, _resources: &egui_wgpu::CallbackResources) {}
 }
 
+/// A window renderer and its device for tests: it draws into a non-sRGB target, as egui prefers,
+/// with texel (0, 0) of its font texture white, as egui's atlas has it.
 #[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests {
+pub(crate) mod test_window {
     use super::super::offscreen_device;
     use super::super::test_support::read_egui_pixels;
     use super::*;
 
-    /// A window renderer drawing into a non-sRGB target, as egui prefers, and its device.
-    struct Window {
-        device: wgpu::Device,
-        queue: wgpu::Queue,
-        renderer: Arc<RwLock<egui_wgpu::Renderer>>,
-    }
+    pub(crate) const OPTIONS: egui_wgpu::RendererOptions = egui_wgpu::RendererOptions::PREDICTABLE;
 
-    const OPTIONS: egui_wgpu::RendererOptions = egui_wgpu::RendererOptions::PREDICTABLE;
-
-    fn window() -> Option<Window> {
-        let Some((_, device, queue)) = offscreen_device() else {
-            assert!(std::env::var_os("SOLIDCRAFT_REQUIRE_GPU").is_none(), "GPU adapter required");
-            eprintln!("skipped: no admitted adapter/device");
-            return None;
-        };
-        let renderer = Arc::new(RwLock::new(egui_wgpu::Renderer::new(&device, FORMAT, OPTIONS)));
-        Some(Window { device, queue, renderer })
+    pub(crate) struct Window {
+        pub(crate) device: wgpu::Device,
+        pub(crate) queue: wgpu::Queue,
+        pub(crate) renderer: Arc<RwLock<egui_wgpu::Renderer>>,
     }
 
     impl Window {
-        fn pictures(&self) -> MeshPictures {
-            MeshPictures::from_parts(&self.device, &self.queue, &self.renderer, FORMAT, OPTIONS).unwrap()
+        /// None, the test skipping, on a machine without a GPU adapter.
+        pub(crate) fn new() -> Option<Self> {
+            let Some((_, device, queue)) = offscreen_device() else {
+                assert!(std::env::var_os("SOLIDCRAFT_REQUIRE_GPU").is_none(), "GPU adapter required");
+                eprintln!("skipped: no admitted adapter/device");
+                return None;
+            };
+            let mut renderer = egui_wgpu::Renderer::new(&device, FORMAT, OPTIONS);
+            let white = egui::ImageData::Color(Arc::new(egui::ColorImage::filled([1, 1], egui::Color32::WHITE)));
+            renderer.update_texture(
+                &device,
+                &queue,
+                egui::TextureId::default(),
+                &egui::epaint::ImageDelta::full(white, egui::TextureOptions::NEAREST),
+            );
+            Some(Self { device, queue, renderer: Arc::new(RwLock::new(renderer)) })
+        }
+
+        /// A maker for this window.
+        pub(crate) fn pictures(&self) -> Option<MeshPictures> {
+            MeshPictures::from_parts(&self.device, &self.queue, &self.renderer, FORMAT, OPTIONS)
         }
 
         /// `jobs` painted by the window into a fresh target of `size`, cleared to opaque black, its
         /// callbacks prepared first (as the runners do), read back. `submit` false drops the frame's
         /// encoder unsubmitted after the callbacks were prepared.
-        fn paint(&self, jobs: &[ClippedPrimitive], size: [u32; 2], ppp: f32, submit: bool) -> Vec<u8> {
+        pub(crate) fn paint(&self, jobs: &[ClippedPrimitive], size: [u32; 2], ppp: f32, submit: bool) -> Vec<u8> {
             let target = self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("test window"),
                 size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
@@ -323,6 +354,13 @@ mod tests {
             read_egui_pixels(&self.device, &self.queue, &target)
         }
     }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::super::test_support::read_egui_pixels;
+    use super::test_window::{OPTIONS, Window};
+    use super::*;
 
     /// Feathered lines, round ends and filled triangles, as a drawing sheet's kept ink is made: with a
     /// 1×1 atlas, so they sample only its white texel.
@@ -375,8 +413,8 @@ mod tests {
     /// the screen (part of the meshes off it).
     #[test]
     fn a_mesh_picture_is_what_egui_draws_of_the_same_meshes() {
-        let Some(window) = window() else { return };
-        let pictures = window.pictures();
+        let Some(window) = Window::new() else { return };
+        let pictures = window.pictures().unwrap();
         for ppp in [1.0, 1.25, 2.0] {
             let screen = [160u32, 120];
             let meshes = ink(ppp);
@@ -398,8 +436,8 @@ mod tests {
     /// its callbacks were prepared.
     #[test]
     fn a_mesh_picture_lands_even_when_the_frame_is_dropped() {
-        let Some(window) = window() else { return };
-        let pictures = window.pictures();
+        let Some(window) = Window::new() else { return };
+        let pictures = window.pictures().unwrap();
         let mut slot = None;
         let draw = pictures.draw(&mut slot, &ink(1.0), [0, 0], [64, 64], 1.0).unwrap();
         window.paint(&[callback_job(draw)], [64, 64], 1.0, false);
@@ -413,8 +451,8 @@ mod tests {
     /// device's buffer size is refused: nothing is asked, nothing panics, and the slot stays empty.
     #[test]
     fn a_mesh_picture_too_large_for_the_device_is_refused() {
-        let Some(window) = window() else { return };
-        let pictures = window.pictures();
+        let Some(window) = Window::new() else { return };
+        let pictures = window.pictures().unwrap();
         let side = window.device.limits().max_texture_dimension_2d;
         let mut slot = None;
         for size in [[side + 1, 4], [4, side + 1], [0, 10], [5000, 5000]] {
@@ -422,7 +460,7 @@ mod tests {
         }
         assert!(pictures.draw(&mut slot, &ink(1.0), [0, 0], [8, 8], f32::NAN).is_none(), "a pixel scale that isn't a number");
         // A small buffer limit stands in for a device's: a real one would need gigabytes of vertices.
-        let mut small = window.pictures();
+        let mut small = window.pictures().unwrap();
         small.max_buffer = 10 * size_of::<Vertex>() as u64;
         let vertex = Vertex { pos: egui::Pos2::ZERO, uv: egui::Pos2::ZERO, color: egui::Color32::WHITE };
         let eleven = egui::Mesh { vertices: vec![vertex; 11], ..Default::default() };
@@ -434,7 +472,7 @@ mod tests {
     /// A window whose target is sRGB gets no pictures: egui blends there in another space.
     #[test]
     fn an_srgb_window_gets_no_mesh_pictures() {
-        let Some(window) = window() else { return };
+        let Some(window) = Window::new() else { return };
         let maker = MeshPictures::from_parts(&window.device, &window.queue, &window.renderer, wgpu::TextureFormat::Rgba8UnormSrgb, OPTIONS);
         assert!(maker.is_none());
     }
@@ -443,8 +481,8 @@ mod tests {
     /// texture, under the same id, when its size changes.
     #[test]
     fn a_mesh_picture_drawn_again_keeps_its_texture_while_its_size_stays() {
-        let Some(window) = window() else { return };
-        let pictures = window.pictures();
+        let Some(window) = Window::new() else { return };
+        let pictures = window.pictures().unwrap();
         let mut slot = None;
         for _ in 0..3 {
             pictures.draw(&mut slot, &ink(1.0), [0, 0], [64, 48], 1.0).unwrap();
