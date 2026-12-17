@@ -66,6 +66,9 @@ fn contact_depth_reads_the_solids_instead_of_their_meshes() {
                 assert!(expected <= depth.upper && depth.upper <= expected + precision, "{origin}, {sin}, {x}: {depth:?}");
             } else {
                 assert!(depth.upper <= depth.tolerance, "{x}: {depth:?}");
+                if origin == 0.0 && sin == 0.0 && x > 10.0 {
+                    assert_eq!(depth.upper, 0.0, "the cube boxes are separated: {depth:?}");
+                }
             }
         }
     }
