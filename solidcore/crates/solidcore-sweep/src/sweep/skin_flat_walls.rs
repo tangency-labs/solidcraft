@@ -81,7 +81,7 @@ pub fn flat_walls_as_planes(k: &mut Kernel, b: &mut Brep, faces: &[FaceId]) -> R
     k.work_counters.add_flat_wall_snapshot();
     let all = b.with_rollback(
         |b| {
-            let mut made = Vec::with_capacity(planes.len());
+            let mut made = Vec::new();
             for (f, plane) in &planes {
                 replace_wall(k, b, *f, plane.clone())?;
                 made.push(*f);
