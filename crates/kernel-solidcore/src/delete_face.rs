@@ -177,9 +177,7 @@ fn face_in_words(body: &Body, rec: &Brep, f: usize) -> String {
                 .into_iter()
                 .find(|(c, ..)| c.abs() > 1.0 - 1e-9)
                 .map(|(c, name, up, down)| if c > 0.0 { format!("+{name}{up}") } else { format!("-{name}{down}") });
-            let facing = axis.unwrap_or_else(|| {
-                format!("({}, {}, {})", number_in_words(n.x), number_in_words(n.y), number_in_words(n.z))
-            });
+            let facing = axis.unwrap_or_else(|| format!("({}, {}, {})", number_in_words(n.x), number_in_words(n.y), number_in_words(n.z)));
             format!("the flat face facing {facing}")
         }
         Some(Surf::Cylinder { .. }) => "the cylindrical face".to_string(),
@@ -198,7 +196,7 @@ fn face_in_words(body: &Body, rec: &Brep, f: usize) -> String {
                 Loop::Edges { edges } => edges.iter().filter_map(|u| rec.edges.get(u.edge as usize)?.vertices.first().copied()).collect(),
                 Loop::Vertex { vertex } => vec![*vertex],
             })
-            .filter_map(|v| rec.vertices.get(v as usize).map(|p| p.point))
+            .filter_map(|v| rec.vertices.get(v as usize).map(|p| Vec3::from(p.point)))
             .collect();
         (!points.is_empty()).then(|| points.iter().fold(Vec3::ZERO, |s, p| s + *p) / points.len() as f64)
     };
@@ -217,21 +215,21 @@ fn loses_its_boundary(body: &Body, rec: &Brep, del: &BTreeSet<usize>, fi: usize)
             && !del.contains(&f)
             && rec.faces.get(f).is_some_and(|face| {
                 face.loops.iter().all(|l| match l {
-                    Loop::Edges { edges } => edges.iter().all(|u| {
-                        rec.edges.get(u.edge as usize).is_some_and(|e| faces_of(e).all(|g| g == f || del.contains(&g)))
-                    }),
+                    Loop::Edges { edges } => edges
+                        .iter()
+                        .all(|u| rec.edges.get(u.edge as usize).is_some_and(|e| faces_of(e).into_iter().all(|g| g == f || del.contains(&g)))),
                     Loop::Vertex { .. } => false,
                 })
             })
     });
     let faces: Vec<String> = std::iter::once(fi).chain(stranded).map(|f| face_in_words(body, rec, f)).collect();
-    let (named, them, it) = match faces.as_slice() {
-        [one] => (one.clone(), "that face", "it"),
-        [rest @ .., last] => (format!("{} and {last}", rest.join(", ")), "those faces", "them"),
-        [] => (String::new(), "that face", "it"),
+    let (named, them, it, it_is) = match faces.as_slice() {
+        [one] => (one.clone(), "that face", "it", "it is"),
+        [rest @ .., last] => (format!("{} and {last}", rest.join(", ")), "those faces", "them", "they are"),
+        [] => (String::new(), "that face", "it", "it is"),
     };
     fail(format!(
-        "{named} would be left with no edges, because every face around {it} is deleted and {it} is not. \
+        "{named} would be left with no edges, because every face around {it} is deleted and {it_is} not. \
          Add {them} to the selection, keep a face next to {it}, or delete the whole body instead"
     ))
 }
@@ -3024,7 +3022,7 @@ mod tests {
         assert_eq!(sides.len(), 4);
         let why = delete_faces(&cube, &sides).unwrap_err().to_string();
         assert!(!why.contains("lose its boundary"), "{why}");
-        assert!(why.contains("would be left with no edges"), "{why}");
+        assert!(why.contains("would be left with no edges") && why.contains("they are not"), "{why}");
         assert!(why.contains("Add those faces to the selection") && why.contains("delete the whole body"), "{why}");
         let top = point_after(&why, "the flat face facing +Z (up) at (");
         let bottom = point_after(&why, "the flat face facing -Z (down) at (");
