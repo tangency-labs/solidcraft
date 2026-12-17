@@ -285,25 +285,50 @@ fn two_parabola_sheet(k: &mut Kernel, heights: [f64; 2]) -> Brep {
     b
 }
 
-/// T-5017: a fold refusal names the first folding face's own least radius as the bound the wall
-/// must be under, a true bound however loose, without searching the other faces for a smaller
-/// one. Two strips fold at t11 towards their centres: the first found (apex radius 10, the
-/// `parabola_fold` test's) and the one after it (apex radius 50 / 20 = 2.5). The refusal names the
-/// first, 10: every wall at or past 2.5 folds on the second, so "thinner than 10" holds.
+/// T-5017: a fold refusal names the least largest wall over every face the offset offsets, not
+/// the first folding face's. Two strips fold at t11 towards their centres, the first found (apex
+/// radius 10, the `parabola_fold` test's) and the one after it (apex radius 50 / 20 = 2.5): the
+/// wall that works on both is under 2.5, and the refusal names that face. Under the bound it names
+/// the wall builds (2.4), and a wall under the first strip's 10 but over 2.5 (3) folds the
+/// second: naming 10 would send the user to a wall that is refused again.
 #[test]
-fn a_fold_names_the_first_folding_faces_bound() {
-    let mut k = Kernel::default();
-    let sheet = two_parabola_sheet(&mut k, [5.0, 20.0]);
-    let faces = sheet.face_list().to_vec();
-    assert_eq!(faces.len(), 2);
-    let err = thicken(&mut k, sheet, 11.0).unwrap_err();
-    let Some(&Reason::Offset(OffsetFailure::Folds { face, largest, .. })) =
-        err.failure().map(|f| &f.reason)
-    else {
-        panic!("t11 towards the centres: {err:?}");
-    };
-    assert!((largest - 10.0).abs() < 1e-9, "{largest}");
-    assert_eq!(face, faces[0]);
+fn a_fold_names_the_least_wall_over_every_face() {
+    for heights in [[5.0, 20.0], [20.0, 5.0]] {
+        let mut k = Kernel::default();
+        let sheet = two_parabola_sheet(&mut k, heights);
+        let faces = sheet.face_list().to_vec();
+        assert_eq!(faces.len(), 2);
+        let tight = if heights[0] > heights[1] {
+            faces[0]
+        } else {
+            faces[1]
+        };
+        let err = thicken(&mut k, sheet, 11.0).unwrap_err();
+        let Some(&Reason::Offset(OffsetFailure::Folds { face, largest, .. })) =
+            err.failure().map(|f| &f.reason)
+        else {
+            panic!("t11 towards the centres: {err:?}");
+        };
+        // the second strip's apex radius, 50 / 20 = 2.5, as the sampled least radius finds it
+        assert!((largest - 2.5).abs() < 1e-9, "{heights:?}: {largest}");
+        assert_eq!(face, tight, "{heights:?}");
+        // a wall of 3, under the first strip's 10, still folds on the second
+        let mut k = Kernel::default();
+        let sheet = two_parabola_sheet(&mut k, heights);
+        let err = thicken(&mut k, sheet, 3.0).unwrap_err();
+        assert!(
+            matches!(
+                err.failure().map(|f| &f.reason),
+                Some(Reason::Offset(OffsetFailure::Folds { largest, .. })) if (largest - 2.5).abs() < 1e-9
+            ),
+            "{heights:?}: t3 {err:?}"
+        );
+        // a wall under the bound named builds
+        let mut k = Kernel::default();
+        let sheet = two_parabola_sheet(&mut k, heights);
+        let thick = thicken(&mut k, sheet, 2.4);
+        assert!(thick.is_ok(), "{heights:?}: t2.4 {:?}", thick.err());
+    }
 }
 
 /// §3.1's closed-form shells on analytic faces, which S1 leaves to their exact offsets:
