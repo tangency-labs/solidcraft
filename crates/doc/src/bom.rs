@@ -686,12 +686,12 @@ fn switched_off_assemblies(
     let linked =
         suppressed_links(doc).flat_map(|(top, link)| std::iter::once(top).chain(link.tree.iter().flat_map(|tree| tree.components.values().copied())));
     let mut off: HashSet<u64> = linked.filter(|id| children.contains_key(id) && !bodies.contains_key(id)).collect();
-    let mut parents: HashMap<u64, Vec<u64>> = HashMap::new();
+    let mut parents: HashMap<u64, HashSet<u64>> = HashMap::new();
     let mut counted: Vec<u64> = Vec::new();
     for &id in &off {
         for placed in children.get(&id).into_iter().flatten() {
             let part = placed.member.component;
-            parents.entry(part).or_default().push(id);
+            parents.entry(part).or_default().insert(id);
             let part_off = !children.contains_key(&part) && !bodies.contains_key(&part) && suppressing.contains(&part);
             if !part_off && !off.contains(&part) {
                 counted.push(part);
