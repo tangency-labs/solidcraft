@@ -1195,15 +1195,20 @@ fn surface_edge_pick(st: &ModelState, sk: &crate::SurfaceSheet, name: Option<&St
 /// said. The middle is read only where the body's edge of that index passes through the point the
 /// name found (the mesh's edges are the B-rep's, in its order).
 fn named_free_edge(st: &ModelState, sk: &crate::SurfaceSheet, name: &str, near: Vec3) -> Option<crate::sheet_surface_features::FreeEdge> {
+    let (mid, at) = named_edge_at(st, sk, name, near)?;
+    mid.and_then(|mid| sk.free_edge_at(mid).ok().flatten()).or_else(|| sk.free_edge_at(at).ok().flatten())
+}
+
+/// Where the model's edge name `name` finds the edge of sheet `sk`'s body nearest `near` (see
+/// [`named_free_edge`]): the edge's middle, where the body's edge of that index passes through
+/// the point the name found, and that point.
+fn named_edge_at(st: &ModelState, sk: &crate::SurfaceSheet, name: &str, near: Vec3) -> Option<(Option<Vec3>, Vec3)> {
     let body = st.body(&sk.body)?;
     let hit = crate::naming::locate_edge(body, name, near).ok()?;
     let reach = crate::name_lookup::pick_reach(body);
     let on_it = solidcraft_kernel::edge_distance(&body.body, hit.edge, hit.point).ok().flatten().is_some_and(|d| d <= reach);
-    on_it
-        .then(|| solidcraft_kernel::edge_middle(&body.body, hit.edge).ok().flatten())
-        .flatten()
-        .and_then(|mid| sk.free_edge_at(mid).ok().flatten())
-        .or_else(|| sk.free_edge_at(hit.point).ok().flatten())
+    let mid = on_it.then(|| solidcraft_kernel::edge_middle(&body.body, hit.edge).ok().flatten()).flatten();
+    Some((mid, hit.point))
 }
 
 /// Rebuild a sheet body's solid from its model.
@@ -1432,7 +1437,7 @@ fn cut_edge_sheet_at(doc: &Document, st: &ModelState, body: &Option<crate::BodyN
         return None;
     }
     let p = pick?;
-    let at = |s: &crate::SurfaceSheet| s.clone().take_cuts_into_panel_at(p).is_ok_and(|i| i.is_some());
+    let at = |s: &crate::SurfaceSheet| s.clone().take_cuts_into_panel_at(p).is_some();
     st.surface_sheets
         .iter()
         .position(|s| sheet_in_exact_component(doc, st, s, owner) && at(s))
@@ -2157,11 +2162,13 @@ pub(super) fn sheet_eval(
                 runs_of.push(segment_runs(k, e, vals, (height, angle, *flip), &least)?);
             }
             // Every edge is found on the sheet as it was before any of them. An edge that a cut
-            // across a joint left inside a panel is first made one of the panel's outline (#25042).
+            // across a joint left inside a panel is first made one of the panel's outline (#25042),
+            // where its name finds it now, as `surface_edge_pick` reads it.
             let mut sk = sk.clone();
             let mut took = Vec::new();
-            for e in edges {
-                took.extend(sk.take_cuts_into_panel_at(e.point.0)?);
+            for (k, e) in edges.iter().enumerate() {
+                let named = f.edge_names.get(k).filter(|n| !n.is_empty()).and_then(|n| named_edge_at(st, &sk, n, e.point.0));
+                took.extend(sk.take_cuts_into_panel_at(named.map_or(e.point.0, |(mid, at)| mid.unwrap_or(at))));
             }
             let before = sk.clone();
             let mut picks = Vec::with_capacity(edges.len());

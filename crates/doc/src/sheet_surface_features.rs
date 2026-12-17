@@ -3838,17 +3838,38 @@ impl SurfaceSheet {
         Ok(FreeEdge { a: a + d * lo, b: a + d * hi, ..edge })
     }
 
-    /// Where no free edge of the panels' outlines lies at `p` (the body's coordinates, see
-    /// [`SurfaceSheet::free_edge_at`]) but an edge that the sheet's cuts across joints leave
-    /// inside a flat panel does (see [`Cut`]: no panel's outline shows them), takes what those
-    /// cuts take from that panel into its outline, so that the edge is one of the outline's, and
-    /// returns the panel. The sheet builds the same: the cuts still take that material from the
-    /// flat. None where no such edge lies at `p`, or the cuts would part the panel in pieces
-    /// (#25042).
-    pub fn take_cuts_into_panel_at(&mut self, p: Vec3) -> Result<Option<usize>> {
-        if self.sheet.cuts.is_empty() || !matches!(self.free_edge_at(p), Ok(None)) {
-            return Ok(None);
+    /// Where an edge that the sheet's cuts across joints leave inside a flat panel (see [`Cut`]:
+    /// no panel's outline shows them) is the free edge nearest `p` (the body's coordinates, see
+    /// [`SurfaceSheet::free_edge_at`]), takes what those cuts take from that panel into its
+    /// outline, so that the edge is one of the outline's, and returns the panel. The sheet builds
+    /// the same: the cuts still take that material from the flat. None where the nearest edge is
+    /// one of the outline as it is (or a part of one), or the cuts would part the panel in pieces
+    /// (#25042). An outline edge a cut runs through still runs on in the outline, so a pick on
+    /// the cut's edge near its end can lie nearer that edge than the reach; the edge the cut left
+    /// is the one there.
+    /// Where the cuts can't be read in the flat, nothing is taken: the edge is looked for in the
+    /// outline as it is.
+    pub fn take_cuts_into_panel_at(&mut self, p: Vec3) -> Option<usize> {
+        if self.sheet.cuts.is_empty() {
+            return None;
         }
+        let found = self.free_edge_at(p).ok()?;
+        self.take_cuts_into_panel_near(p, found).ok().flatten()
+    }
+
+    /// [`SurfaceSheet::take_cuts_into_panel_at`] at `p`, where `found` is the free edge of the
+    /// outline as it is nearest `p`.
+    fn take_cuts_into_panel_near(&mut self, p: Vec3, found: Option<FreeEdge>) -> Result<Option<usize>> {
+        // Whether the edge `e` of panel `i` lies on the edge found before: taking cuts in only
+        // shortens an outline's edges.
+        let along = |i: usize, e: &FreeEdge| {
+            found.is_some_and(|f| {
+                let s = Seg2::Line { a: f.a, b: f.b };
+                let tol = AT_CORNER.max(1e-9 * f.a.dist(f.b));
+                let on = |q: Vec2| s.point_at(s.closest_param(q)).dist(q) <= tol;
+                f.panel == i && on(e.a) && on(e.b)
+            })
+        };
         let dev = self.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
         let folded = crate::sheet_surface_convert::fold_onto(&self.sheet, &dev, &self.places)?;
         let t = self.sheet.thickness;
@@ -3887,7 +3908,7 @@ impl SurfaceSheet {
             }
             let mut taken = self.clone();
             taken.set_panel_region(i, region, source)?;
-            if taken.free_edge_at(p).ok().flatten().is_some_and(|e| e.panel == i) {
+            if taken.free_edge_at(p).ok().flatten().is_some_and(|e| e.panel == i && !along(i, &e)) {
                 *self = taken;
                 return Ok(Some(i));
             }
@@ -3912,10 +3933,16 @@ impl SurfaceSheet {
         // What is new, in the flat: the new panels and bends, and the strips the panels that
         // took the cuts in gained.
         let placed = |d: &Development, i: usize| d.panels.get(i).cloned().flatten().map(|f| f.region);
+        // What `before`'s flat holds of panel `i`'s piece, where this flat lays that piece: the
+        // two may lay a piece out from different panels (see `develop`).
+        let moved = |i: usize, r: Region2| {
+            let (Some(was), Some(now)) = (old.placements.get(i).copied().flatten(), dev.placements.get(i).copied().flatten()) else { return None };
+            Some(was.inverse().then(&now).region(&r))
+        };
         let mut cover: Vec<Region2> = (n0..self.sheet.panels.len()).filter_map(|i| placed(&dev, i)).collect();
         cover.extend(dev.zones.iter().filter(|z| z.joint >= j0).map(|z| z.region.clone()));
         for &i in panels {
-            let (Some(now), Some(was)) = (placed(&dev, i), placed(&old, i)) else { continue };
+            let (Some(now), Some(was)) = (placed(&dev, i), placed(&old, i).and_then(|r| moved(i, r))) else { continue };
             cover.extend(solidcraft_kernel::planar_regions_boolean(&[now], &[was], BoolOp::Cut, 1e-9)?);
         }
         let cover: Vec<Region2> = cover.into_iter().filter(|r| width(r) > SLIVER).map(ccw_region).collect();
@@ -3925,8 +3952,8 @@ impl SurfaceSheet {
         let mut work = crate::sheet::FlatWork::new();
         let cover = crate::sheet_surface::planar_union(crate::sheet_surface::Regions::unknown(cover), &mut work)?.geometry;
         // The flat of what was there before, other than the panels whose outlines took the cuts in.
-        let mut there: Vec<Region2> = (0..n0).filter(|i| !panels.contains(i)).filter_map(|i| placed(&old, i)).collect();
-        there.extend(old.zones.iter().map(|z| z.region.clone()));
+        let mut there: Vec<Region2> = (0..n0).filter(|i| !panels.contains(i)).filter_map(|i| placed(&old, i).and_then(|r| moved(i, r))).collect();
+        there.extend(old.zones.iter().filter_map(|z| moved(before.sheet.joints.get(z.joint)?.a.panel, z.region.clone())));
         let mut cuts = Vec::with_capacity(self.sheet.cuts.len());
         for c in &self.sheet.cuts {
             let Some(at) = dev.placements.get(c.panel).copied().flatten() else {
