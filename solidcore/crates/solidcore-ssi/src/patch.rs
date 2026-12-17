@@ -700,7 +700,7 @@ mod tests {
             assert!(e < 1e-12, "{name}: {e:e} apart");
         }
     }
-    /// On this affine patch, H_x at the lower U edge is exactly 1 + 6*a.
+    /// On this affine patch, `H_x` at the lower U edge is exactly `1 + 6*a`.
     /// For a=the binary64 value 0.1 this lies strictly between two floats:
     /// the old rounded split followed by unit-weight extraction had zero error.
     #[test]
@@ -765,7 +765,7 @@ mod tests {
         let (_, surface) = surfaces(&k).remove(0);
         let d = surface.natural_uv_domain_if_built();
         let (lo, hi) = (d.min(), d.max());
-        let near = lo.x + (hi.x - lo.x) * 2_f64.powi(-42);
+        let near = lo.x + (hi.x - lo.x) * det::powi(2.0, -42);
         let midpoint = f64::midpoint(lo.x, hi.x);
         let request = Extent2d::from_bounds(near, lo.y, midpoint, hi.y);
         let (patch, exact) = patch_with_exact(&k, &surface, &request).unwrap();
