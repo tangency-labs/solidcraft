@@ -11,7 +11,7 @@
 //! Deviations: none (new code). It reads each section as a polygon of points on its curves and
 //! decides nothing about the skin itself: `true` is a reason to check, never a refusal.
 
-use crate::curve::curve::Curve as KCurve;
+use crate::curve::curve::{Curve as KCurve, CurveKind};
 use crate::kernel::Kernel;
 use crate::Result;
 
@@ -71,7 +71,14 @@ fn section_points(k: &Kernel, section: &[KCurve]) -> Result<Option<Vec<[f64; 3]>
     let mut points: Vec<[f64; 3]> = Vec::new();
     let mut joins = Vec::new();
     for c in section {
-        let domain = c.natural_interval();
+        // an analytic curve's own stretch (a line's natural interval is unbounded)
+        let domain = match c.kind() {
+            CurveKind::Line(l) => l.step_interval(),
+            CurveKind::Ellipse(e) => e.step_interval(),
+            CurveKind::Hyperbola(h) => h.step_interval(),
+            CurveKind::Parabola(p) => p.step_interval(),
+            _ => c.natural_interval(),
+        };
         let (t0, t1) = (domain.min(), domain.max());
         for i in 0..=STEPS {
             let t = t0 + (t1 - t0) * (i as f64 / STEPS as f64);
@@ -155,8 +162,8 @@ fn outlines_cross_or_turn(a: &[[f64; 3]], b: &[[f64; 3]]) -> bool {
         }
     }
     let len = norm(n);
-    // written so that a NaN length is suspect
-    if !(len > 1e-12 * size * size) {
+    // a NaN length is suspect too
+    if len.is_nan() || len <= 1e-12 * size * size {
         return true;
     }
     let n = n.map(|x| x / len);
