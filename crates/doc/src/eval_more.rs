@@ -512,6 +512,9 @@ fn rib_tool(
     // the bodies' meshes' own answer, each ray testing only the triangles whose boxes it may meet,
     // not every triangle of every body for every point (#28136).
     let insides: Vec<_> = meshes.iter().map(|m| m.inside_index()).collect();
+    // The rays below cross each mesh hundreds of times: through its triangles' index, the same
+    // nearest hit (ties included) as the plain scan of every triangle.
+    let indexes: Vec<_> = meshes.iter().map(|m| solidcraft_geom::MeshIndex::new(m)).collect();
     let inside = |q: Vec2, off: f64| {
         let w = ss.plane.to_world(q) + normal * off;
         insides.iter().any(|m| m.contains(w))
@@ -524,10 +527,10 @@ fn rib_tool(
     let entry = |q: Vec2, d: Vec2, limit: f64, off: f64| -> Option<(f64, f64)> {
         let (o, dir) = (ss.plane.to_world(q) + normal * off, ss.plane.dir_to_world(d));
         let mut cuts = Vec::new();
-        for m in &meshes {
+        for (m, index) in meshes.iter().zip(&indexes) {
             let mut from = 0.0;
             while cuts.len() < 4096 {
-                let Some((s, _)) = m.raycast(o + dir * from, dir) else { break };
+                let Some((s, _)) = index.raycast(m, o + dir * from, dir) else { break };
                 from += s;
                 cuts.push(from);
                 if !(from <= limit) {
@@ -925,6 +928,8 @@ fn rib_tool_normal(
     let reach = meshes.iter().map(|m| m.bounds()).fold(0.0f64, |acc, bb| acc.max((bb.max - bb.min).len()));
     let tol = 1e-7 * (1.0 + reach);
     let inside = |q: Vec3| meshes.iter().any(|m| m.contains(q));
+    // As in [`rib_tool`]: the rays through each mesh's triangle index.
+    let indexes: Vec<_> = meshes.iter().map(|m| solidcraft_geom::MeshIndex::new(m)).collect();
     // Where the body begins from each point of the curves, along `sign` × the sketch normal:
     // the ray's crossings of the bodies' surfaces, each span between two tested at its middle,
     // so no thin wall is stepped over (#16874).
@@ -935,10 +940,10 @@ fn rib_tool_normal(
         let mut out = Vec::new();
         for q in &along {
             let mut cuts = Vec::new();
-            for m in &meshes {
+            for (m, index) in meshes.iter().zip(&indexes) {
                 let mut from = 0.0;
                 while cuts.len() < 4096 {
-                    let Some((s, _)) = m.raycast(*q + dir * from, dir) else { break };
+                    let Some((s, _)) = index.raycast(m, *q + dir * from, dir) else { break };
                     from += s;
                     cuts.push(from);
                     if !(from <= limit) {
@@ -1558,12 +1563,29 @@ fn no_sheet(body: &Option<crate::BodyName>) -> DocError {
 /// Why a feature on a sheet's edge found no sheet made from surfaces to work on: as
 /// [`no_sheet`] where it names a body or there is no sheet, else no sheet holds a free edge at
 /// its pick.
-fn no_free_edge(st: &ModelState, body: &Option<crate::BodyName>, pick: Option<Vec3>) -> DocError {
+fn no_free_edge(doc: &Document, st: &ModelState, body: &Option<crate::BodyName>, pick: Option<Vec3>, owner: u64) -> DocError {
     if body.is_some() || st.surface_sheets.is_empty() {
         return no_sheet(body);
     }
     match pick {
-        Some(p) => DocError::Invalid(format!("no free edge of the sheet lies at ({:.3}, {:.3}, {:.3}): pick one on the sheet", p.x, p.y, p.z)),
+        Some(p) => {
+            // A generic join can leave a separate solid in the sheet's body. Its edges are
+            // real body edges, but are not edges of any sheet panel.
+            let disconnected = st.surface_sheets.iter().any(|sheet| {
+                (sheet_in_exact_component(doc, st, sheet, owner) || sheet_within_component(doc, st, sheet, owner))
+                    && sheet.altered_by.is_some()
+                    && st.body(&sheet.body).is_some_and(|mb| {
+                        mb.body.lumps().is_ok_and(|pieces| pieces.len() > 1)
+                            && mb.body.classify_point(p).is_ok_and(|class| class != kernel::PointClass::Outside)
+                    })
+            });
+            let hint = if disconnected {
+                "the body includes a joined piece that is not connected to the sheet: pick a free edge on the sheet"
+            } else {
+                "pick one on the sheet"
+            };
+            DocError::Invalid(format!("no free edge of the sheet lies at ({:.3}, {:.3}, {:.3}): {hint}", p.x, p.y, p.z))
+        }
         None => DocError::Invalid("pick a free edge of the sheet".into()),
     }
 }
@@ -2122,7 +2144,7 @@ pub(super) fn sheet_eval(
                     }
                     // The sheet was found only by a curved edge at the first pick: no free edge
                     // lies there.
-                    Err(_) if at_free.is_none() => return Err(no_free_edge(st, body, edges.first().map(|e| e.point.0))),
+                    Err(_) if at_free.is_none() => return Err(no_free_edge(doc, st, body, edges.first().map(|e| e.point.0), f.component)),
                     Err(why) => return Err(why),
                 };
                 picks.push((edge, runs));
@@ -2339,7 +2361,7 @@ pub(super) fn sheet_eval(
             }
             Ok(())
         }
-        FeatureKind::SheetFlange { edges, body, .. } => Err(no_free_edge(st, body, edges.first().map(|e| e.point.0))),
+        FeatureKind::SheetFlange { edges, body, .. } => Err(no_free_edge(doc, st, body, edges.first().map(|e| e.point.0), f.component)),
         FeatureKind::SheetPath { edge, sketch, curves, radius, body }
             if surface_sheet_at(doc, st, body, None, Some(edge.0), f.component).is_some() =>
         {
@@ -2374,7 +2396,7 @@ pub(super) fn sheet_eval(
             }
             rebuild_surface_sheet(st, i)
         }
-        FeatureKind::SheetPath { edge, body, .. } => Err(no_free_edge(st, body, Some(edge.0))),
+        FeatureKind::SheetPath { edge, body, .. } => Err(no_free_edge(doc, st, body, Some(edge.0), f.component)),
         FeatureKind::SheetPerforate { diameter, pitch, margin, pattern, body, sketch, profiles, cut } => {
             // Without a body name the field goes on the newest sheet.
             let i = match body {
@@ -2485,7 +2507,7 @@ pub(super) fn sheet_eval(
             st.surface_sheets.set(i, sk);
             rebuild_surface_sheet(st, i)
         }
-        FeatureKind::SheetHem { edges, body, .. } => Err(no_free_edge(st, body, edges.first().map(|p| p.0))),
+        FeatureKind::SheetHem { edges, body, .. } => Err(no_free_edge(doc, st, body, edges.first().map(|p| p.0), f.component)),
         FeatureKind::SheetFold { sketch, curve, a, b, angle, radius, position, flip, fixed, stays, body }
             if surface_fold_sheet(doc, st, body, sketch, curve, a, b, f.component).is_some() =>
         {
@@ -3746,118 +3768,6 @@ pub(super) fn failed_cut(body: &str) -> DocError {
     DocError::Invalid(format!("the cut failed: it would remove all of `{body}`, which the tools do not cover"))
 }
 
-/// The face that [`FaceSlice::loops`], [`FaceSlice::outline`] and [`FaceSlice::recesses`] measure:
-/// the mesh, the plane the outline's coordinates live in, the point `at` and normal `n` that levels
-/// are measured from, and the tolerance. Callers build it once and pass it on unchanged.
-/// (`n` stays a `Vec3` until #2675 lands `UnitVec3` upstream.)
-struct FaceSlice<'a> {
-    mesh: &'a Mesh,
-    plane: Plane,
-    at: Vec3,
-    n: Vec3,
-    tol: f64,
-}
-
-impl FaceSlice<'_> {
-    /// Outline loops (in `plane` coordinates) of the mesh triangles lying in the plane at distance
-    /// `level` from `at` along `n`: the edges used by one of them only, chained.
-    fn loops(&self, level: f64) -> Vec<Ring<Vec2>> {
-        self.outline(level).into_iter().map(|l| l.into_iter().map(|(p, _)| p).collect()).collect()
-    }
-
-    /// [`FaceSlice::loops`] with each point's B-rep face across the outline from it to the next
-    /// point (the wall the outline runs along there): the face off the plane that meets both points.
-    fn outline(&self, level: f64) -> Vec<Vec<(Vec2, Option<u32>)>> {
-        let (mesh, plane, at, n, tol) = (self.mesh, &self.plane, self.at, self.n, self.tol);
-        let on_plane = |t: &[u32; 3]| t.iter().all(|k| mesh.positions.get(*k as usize).is_some_and(|p| ((*p - at).dot(n) - level).abs() < tol));
-        let on: Vec<[u32; 3]> = mesh.triangles.iter().copied().filter(on_plane).collect();
-        let pos = |k: u32| mesh.positions.get(k as usize).copied().unwrap_or_default();
-        let q = |p: Vec3| ((p.x * 1e6).round() as i64, (p.y * 1e6).round() as i64, (p.z * 1e6).round() as i64);
-        // The faces off the plane at each point on it, by position to a millionth of a millimetre
-        // either way (a neighbouring face's mesh may round a shared point differently).
-        let mut touch: std::collections::HashMap<(i64, i64, i64), Vec<u32>> = Default::default();
-        for (t, f) in mesh.triangles.iter().zip(&mesh.tri_face).filter(|(t, _)| !on_plane(t)) {
-            for p in t.iter().map(|k| pos(*k)).filter(|p| ((*p - at).dot(n) - level).abs() < tol) {
-                let faces = touch.entry(q(p)).or_default();
-                if !faces.contains(f) {
-                    faces.push(*f);
-                }
-            }
-        }
-        let near = |p: Vec3| {
-            let (x, y, z) = q(p);
-            let cells = (-1..=1).flat_map(|i| (-1..=1).flat_map(move |j| (-1..=1).map(move |k| (x + i, y + j, z + k))));
-            let mut faces: Vec<u32> = cells.filter_map(|c| touch.get(&c)).flatten().copied().collect();
-            faces.sort_unstable();
-            faces.dedup();
-            faces
-        };
-        let across = |a: Vec3, b: Vec3| {
-            let at_b = near(b);
-            near(a).into_iter().find(|f| at_b.contains(f))
-        };
-        chain_loops(mesh, plane, &on, across)
-    }
-}
-
-/// The loops (in `plane` coordinates) that bound the triangles `on` of the mesh, each point with
-/// `across(it, next)`: the face the outline runs along from it to the next point.
-fn chain_loops(
-    mesh: &solidcraft_geom::Mesh,
-    plane: &Plane,
-    on: &[[u32; 3]],
-    across: impl Fn(Vec3, Vec3) -> Option<u32>,
-) -> Vec<Vec<(Vec2, Option<u32>)>> {
-    // Boundary edges by position (meshes may repeat vertices per triangle).
-    let pos = |k: u32| mesh.positions.get(k as usize).copied().unwrap_or_default();
-    let q = |p: Vec3| ((p.x * 1e6).round() as i64, (p.y * 1e6).round() as i64, (p.z * 1e6).round() as i64);
-    let key = |a: Vec3, b: Vec3| {
-        let (ka, kb) = (q(a), q(b));
-        (ka.min(kb), ka.max(kb))
-    };
-    let mut count: std::collections::HashMap<((i64, i64, i64), (i64, i64, i64)), i32> = Default::default();
-    let edges: Vec<(Vec3, Vec3)> = on.iter().flat_map(|t| [(pos(t[0]), pos(t[1])), (pos(t[1]), pos(t[2])), (pos(t[2]), pos(t[0]))]).collect();
-    for (a, b) in &edges {
-        *count.entry(key(*a, *b)).or_insert(0) += 1;
-    }
-    let mut boundary: Vec<(Vec3, Vec3)> = edges.into_iter().filter(|(a, b)| count.get(&key(*a, *b)) == Some(&1)).collect();
-    // Chain into loops (plane coordinates).
-    let mut loops: Vec<Vec<(Vec2, Option<u32>)>> = Vec::new();
-    for _ in 0..10_000 {
-        let Some((s0, mut cur)) = boundary.pop() else { break };
-        let mut lp = vec![(s0, across(s0, cur))];
-        for _ in 0..boundary.len() + 1 {
-            if q(cur) == q(s0) {
-                break;
-            }
-            match boundary.iter().position(|(a, _)| q(*a) == q(cur)) {
-                Some(k) => {
-                    let b = boundary.remove(k).1;
-                    lp.push((cur, across(cur, b)));
-                    cur = b;
-                }
-                None => {
-                    lp.push((cur, None));
-                    break;
-                }
-            }
-        }
-        let raw: Vec<(Vec2, Option<u32>)> = lp.iter().map(|(p, f)| (plane.to_local(*p), *f)).collect();
-        // Drop points in the middle of straight runs.
-        let m = raw.len();
-        let pts: Vec<(Vec2, Option<u32>)> = (0..m)
-            .filter_map(|i| {
-                let (p, c, n) = (raw.get((i + m - 1) % m)?.0, *raw.get(i)?, raw.get((i + 1) % m)?.0);
-                ((c.0 - p).cross(n - c.0).abs() > 1e-9 * (c.0 - p).len().max(1e-9) * (n - c.0).len().max(1e-9)).then_some(c)
-            })
-            .collect();
-        if pts.len() >= 3 {
-            loops.push(pts);
-        }
-    }
-    loops
-}
-
 /// The body a placed plastic feature joins: by name, else the one under the point.
 fn body_under(st: &ModelState, body: &Option<crate::BodyName>, p: Vec3) -> Result<String> {
     let i = body_at(st, body, &[p])?;
@@ -4043,27 +3953,14 @@ pub(super) fn plastic_eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &F
             }
             let plane = Plane::from_normal(face.0, n).ok_or_else(|| DocError::Invalid("rim plane".into()))?;
             let tol = (mb.body.size() * 1e-3).max(1e-3);
-            let mesh = mb.body.mesh(&solidcraft_kernel::MeshTolerance::chord(tol))?;
-            let slice = FaceSlice { mesh: &mesh, plane, at: face.0, n, tol };
-            let mut loops = slice.loops(0.0);
-            loops.sort_by(|a, b| b.signed_area().abs().total_cmp(&a.signed_area().abs()));
-            let ccw = |l: &Ring<Vec2>| if l.signed_area() < 0.0 { l.iter().rev().copied().collect::<Ring<_>>() } else { l.clone() };
-            // The inner edge is an opening (the cavity under a rim): not the foot of a boss or a
-            // wall standing on the face, whose side the band would run against.
-            let opening = |l: &Ring<Vec2>| {
-                let eps = (tol * 4.0).max(1e-3);
-                l.edges().filter_map(|(a, b)| Some(((*a + *b) * 0.5, (*b - *a).normalized()?))).take(3).any(|(m, t)| {
-                    // Just over the face, inside the loop (to the left of a ccw loop's edges).
-                    let q = plane.to_world(m + Vec2::new(-t.y, t.x) * eps) + n * eps;
-                    !mesh.contains(q)
-                })
-            };
-            let outer = loops.first().map(ccw);
-            let openings: Vec<Ring<Vec2>> = loops.iter().skip(1).map(ccw).filter(|l| opening(l)).collect();
+            let fi = mb.body.face_within(face.0, tol)?.ok_or_else(|| DocError::Invalid("pick the planar rim face".into()))?;
+            let loops = mb.body.planar_boundary_openings(fi, &plane, (tol * 4.0).max(1e-3))?;
+            let outer = loops.first();
+            let openings: Vec<f64> = loops.iter().skip(1).filter_map(|(area, opening)| opening.then_some(*area)).collect();
             // A rim runs round one opening, the cavity; smaller ones (a screw hole) may sit in it.
             // Openings alike in size (a plate's holes) leave no edge that is the rim's.
             let alike = match openings.as_slice() {
-                [a, b, ..] => b.signed_area().abs() > 0.5 * a.signed_area().abs(),
+                [a, b, ..] => *b > 0.5 * *a,
                 _ => false,
             };
             let (Some(_), Some(_), false) = (outer, openings.first(), alike) else {

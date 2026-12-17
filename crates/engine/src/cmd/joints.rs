@@ -2966,6 +2966,22 @@ pub(super) fn coupling_words(l: &MotionLink) -> &'static str {
     }
 }
 
+/// Why value `i` of joint `j` can't be set from outside, when a motion link sets it.
+pub(crate) fn link_sets(s: &Session, j: &Joint, i: usize) -> Option<(String, (u64, usize))> {
+    let active = s.doc.active_assembly();
+    let l = active.assembly.links.iter().find(|l| l.b == j.id && l.ib == i)?;
+    let name = j.kind.dofs().get(i).copied().unwrap_or("value");
+    let coupling = coupling_words(l);
+    let from = s.doc.assembly.joints.iter().find(|o| o.id == l.a);
+    let coordinate = from.and_then(|o| o.kind.dofs().get(l.ia).copied()).unwrap_or("value");
+    let why = if l.a == j.id {
+        format!("{name} follows its {coordinate} through a motion link{coupling}")
+    } else {
+        format!("{name} follows {}'s {coordinate} through a motion link{coupling}", from.map_or("another joint", |o| o.name.as_str()))
+    };
+    Some((why, (l.a, l.ia)))
+}
+
 /// The driven values of `j` that ended up other than `requested`, each with why: a motion link
 /// sets it from another coordinate (a screw's travel follows its turn), a limit holds it, or
 /// contact or a closed loop stopped the motion short. Degrees and mm, as `values` (#9742).
@@ -2982,15 +2998,8 @@ fn held_values(s: &Session, j: &Joint, requested: &[f64], driven: &[usize], r: &
         let angle = j.kind.is_angle(i);
         let shown = |v: f64| expr::round_reported(if angle { v.to_degrees() } else { v });
         let name = names.get(i).copied().unwrap_or("value");
-        let why = if let Some(l) = active.assembly.links.iter().find(|l| l.b == j.id && l.ib == i) {
-            let coupling = coupling_words(l);
-            let from = s.doc.assembly.joints.iter().find(|o| o.id == l.a);
-            let coordinate = from.and_then(|o| o.kind.dofs().get(l.ia).copied()).unwrap_or("value");
-            if l.a == j.id {
-                format!("{name} follows its {coordinate} through a motion link{coupling}")
-            } else {
-                format!("{name} follows {}'s {coordinate} through a motion link{coupling}", from.map_or("another joint", |o| o.name.as_str()))
-            }
+        let why = if let Some((why, _)) = link_sets(s, j, i) {
+            why
         } else if let Some(Some((lo, hi))) = j.limits.get(i)
             && (want < lo.min(*hi) || want > hi.max(*lo))
         {
