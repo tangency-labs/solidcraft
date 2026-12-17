@@ -28,7 +28,7 @@
 use crate::blend::blend_corner::mixed::leaving;
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::error::topology::TopologyFailure;
-use crate::error::{EntityRef, Failure, Result, SolidError};
+use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::attribute::{ids, Attribute, AttributeHandlers, Behavior};
 use crate::kernel::Kernel;
 use crate::math::det;
@@ -135,12 +135,10 @@ fn edge_length(b: &Brep, e: EdgeId) -> Result<Option<f64>> {
     let pt = b.vertex(t)?.point;
     let len = ps.distance(pt);
     if !len.is_finite() {
-        return Err(Failure::new(
-            OP,
-            TopologyFailure::InvalidValue("edge length is not finite"),
-        )
-        .at(EntityRef::Edge(e))
-        .into_error());
+        return Err(SolidError::Degenerate {
+            operation: OP,
+            entity: Some(EntityRef::Edge(e)),
+        });
     }
     Ok(Some(len))
 }
