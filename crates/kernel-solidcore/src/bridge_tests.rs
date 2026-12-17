@@ -386,8 +386,11 @@ fn breaks_become_stations_with_room_either_side() {
     assert!(params.windows(2).all(|w| w[1] > w[0]), "rising: {params:?}");
     let ends: Vec<usize> = std::iter::once(0).chain(breaks.iter().copied()).chain(std::iter::once(params.len() - 1)).collect();
     assert!(ends.windows(2).all(|w| w[1] >= w[0] + 3), "four stations a stretch: {ends:?}");
-    // 0.511 is 0.011 past the station at 0.5, under half the 0.025 to the one before: it goes.
-    assert!(!params.contains(&0.5) && params.contains(&0.475) && params.contains(&0.525), "{params:?}");
+    // The station at 0.5 moves to 0.511 and its neighbours stretch with it: the spacing stays even
+    // to within a tenth, where dropping it left a gap half the size of the one beside it.
+    assert_eq!(params.len(), 41);
+    let gaps: Vec<f64> = params.windows(2).map(|w| w[1] - w[0]).collect();
+    assert!(gaps.windows(2).all(|g| g[1] <= 1.1 * g[0] && g[0] <= 1.1 * g[1]), "{gaps:?}");
 }
 
 #[test]

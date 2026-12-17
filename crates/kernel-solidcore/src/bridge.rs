@@ -964,8 +964,9 @@ fn piecewise_cubic(params: &[f64], points: &[[f64; 3]], breaks: &[usize]) -> Res
 
 /// `fractions` (rising from 0 to 1) with a station on each of `breaks` (the fractions where a
 /// chain passes from one edge to the next). A break within a quarter of the even
-/// spacing of an end or of another break is dropped; next to a break, a station nearer it than
-/// half the way to the station beyond goes; a stretch between breaks gets at least four stations.
+/// spacing of an end or of another break is dropped. The station nearest each break moves onto
+/// it, and the stations between two that moved stretch evenly with them, so the spacing changes
+/// as gradually as before; a stretch between breaks gets at least four stations.
 /// Returns the stations and the indices of the breaks among them.
 fn with_breaks(fractions: &[f64], breaks: &[f64]) -> (Vec<f64>, Vec<usize>) {
     let close = 0.25 / (fractions.len().max(2) - 1) as f64;
@@ -977,28 +978,37 @@ fn with_breaks(fractions: &[f64], breaks: &[f64]) -> (Vec<f64>, Vec<usize>) {
             kept.push(b);
         }
     }
-    if kept.is_empty() {
+    let last = fractions.len().saturating_sub(1);
+    if kept.is_empty() || last < 1 {
         return (fractions.to_vec(), Vec::new());
     }
-    let ends: Vec<f64> = std::iter::once(0.0).chain(kept.iter().copied()).chain(std::iter::once(1.0)).collect();
+    let ends: Vec<f64> = kept.iter().copied().chain(std::iter::once(1.0)).collect();
     let (mut out, mut marks) = (vec![0.0], Vec::with_capacity(kept.len()));
-    for w in ends.windows(2) {
-        let (Some(&lo), Some(&hi)) = (w.first(), w.get(1)) else { continue };
-        let mut inside: Vec<f64> = fractions.iter().copied().filter(|f| *f > lo && *f < hi).collect();
-        if lo > 0.0 && inside.len() >= 2 && inside.first().zip(inside.get(1)).is_some_and(|(a, b)| a - lo < 0.5 * (b - a)) {
-            inside.remove(0);
-        }
-        if hi < 1.0 && inside.len() >= 2 && inside.last().zip(inside.iter().rev().nth(1)).is_some_and(|(z, y)| hi - z < 0.5 * (z - y)) {
-            inside.pop();
-        }
-        if inside.len() < 2 {
-            inside = (1..3).map(|i| lo + (hi - lo) * f64::from(i) / 3.0).collect();
-        }
-        out.extend(inside);
+    // The stretch so far ends on input station `from`, moved to `lo`.
+    let (mut from, mut lo) = (0, 0.0);
+    for &hi in &ends {
+        let to = if hi < 1.0 {
+            let j = fractions.partition_point(|f| *f < hi);
+            [j.saturating_sub(1), j]
+                .into_iter()
+                .filter(|i| *i > from && *i < last)
+                .min_by(|x, y| fractions.get(*x).map_or(f64::INFINITY, |f| (f - hi).abs()).total_cmp(&fractions.get(*y).map_or(f64::INFINITY, |f| (f - hi).abs())))
+        } else {
+            Some(last)
+        };
+        let stretched: Option<Vec<f64>> = to.filter(|t| *t >= from + 3).and_then(|t| {
+            let (&f0, &f1) = (fractions.get(from)?, fractions.get(t)?);
+            (f1 > f0).then(|| fractions.get(from + 1..t).unwrap_or_default().iter().map(|f| lo + (f - f0) * (hi - lo) / (f1 - f0)).collect())
+        });
+        out.extend(stretched.unwrap_or_else(|| (1..3).map(|i| lo + (hi - lo) * f64::from(i) / 3.0).collect()));
         out.push(hi);
         if hi < 1.0 {
             marks.push(out.len() - 1);
         }
+        if let Some(t) = to {
+            from = t;
+        }
+        lo = hi;
     }
     (out, marks)
 }
