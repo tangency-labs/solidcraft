@@ -827,7 +827,14 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
             row("pointcloud.insert", tr!(app, "file_menu.point_cloud"), &key("pointcloud.insert"), "import", shown),
         ],
     ));
+    // Kept as last ticked; the menu stays open, so a format can be picked next.
+    let visible_only = Item::action(EXPORT_VISIBLE_ONLY, tr!(app, "file_menu.visible_bodies_only"), "eye")
+        .checked(app.preferences.export_visible_only)
+        .keep_open(true)
+        .on_if(shown);
     let mut exports = vec![
+        visible_only,
+        Item::sep(),
         sub(
             "file.menu.cad_2d",
             tr!(app, "file_menu.cad_2d"),
@@ -956,6 +963,10 @@ pub(crate) fn file_menu_row(id: &str) -> Option<&'static str> {
     })
 }
 
+/// The File › Export row that ticks Visible bodies only ([`SolveApp::preferences`]'s
+/// `export_visible_only`, #26619).
+pub(crate) const EXPORT_VISIBLE_ONLY: &str = "export_visible_only";
+
 /// The File menu row of an export slot: this, then its `plugin_id.entry`.
 const PLUGIN_EXPORT: &str = "plugin_export:";
 
@@ -1021,6 +1032,7 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
         "export_glb" => FileAction::Export("glb").run(app),
         "export_usd" => FileAction::Export("usd").run(app),
         "export_json" => FileAction::Export("json").run(app),
+        EXPORT_VISIBLE_ONLY => app.preferences.export_visible_only = !app.preferences.export_visible_only,
         "install" => {
             if let Some(offer) = crate::install::offered(app) {
                 crate::install::start(app, offer);
@@ -1301,16 +1313,27 @@ fn export_as(app: &mut SolveApp, ext: &str, format: Option<&str>) {
         params["hierarchy"] = json!(app.preferences.glb_export_hierarchy);
         // STEP only, and not read for the other formats (#31153).
         params["instance_suffix"] = json!(app.preferences.step_export_instance_suffix);
+        if app.preferences.export_visible_only && takes_visible_only(format.as_deref().unwrap_or(&path)) {
+            params["visible_only"] = json!(true);
+        }
         // Written on the file worker. A refused export says why on the status line (`run`
         // reports nothing by itself).
         crate::file_load::export(app, &path, params, true);
     });
 }
 
+/// Whether File › Export's Visible bodies only applies to a file `name` (a path or a format): every
+/// format `file.export` writes bodies of, not URDF, MJCF, SDF and design JSON, which write the
+/// whole design and refuse `visible_only`.
+fn takes_visible_only(name: &str) -> bool {
+    use solidcraft_engine::io::Format;
+    Format::from_name(name).is_ok_and(|format| !matches!(format, Format::Design | Format::Urdf | Format::Mjcf | Format::Sdf))
+}
+
 /// The status line after an export: where the file went, with the bodies the exporter skipped and
 /// the first warning its writer gave. Each warning is kept in Messages, so what the file leaves out
 /// stays readable after the chip fades.
-pub(crate) fn exported(app: &mut SolveApp, path: &str, result: &Value) {
+pub(crate) fn exported(app: &mut SolveApp, path: &str, result: &Value, visible_only: bool) {
     use crate::i18n::LocaleNames as _;
 
     let listed = |key: &str| -> Vec<String> {
@@ -1331,6 +1354,10 @@ pub(crate) fn exported(app: &mut SolveApp, path: &str, result: &Value) {
     let skipped = listed("skipped");
     if !skipped.is_empty() {
         line.push_str(&tr!(language, "ui.exported_skipped", items = &skipped.join(", ")));
+    }
+    // The tick is kept from one export to the next: say it was on, so a forgotten tick is seen.
+    if visible_only {
+        line.push_str(tr!(language, "ui.exported_visible_only"));
     }
     app.set_localized_status(line, false);
 }
@@ -4527,6 +4554,67 @@ mod header_report_tests {
         assert_eq!(text.lines().next().and_then(|line| line.chars().nth(72)), Some('S'), "an IGES file is written: {text}");
     }
 
+    /// File › Export › Visible bodies only (#26619): off by default, a tick that keeps the menu open
+    /// and stays as last ticked. Ticked, STEP from the File menu leaves the hidden body out and the
+    /// status line says so; design JSON, which writes the whole design, still exports; Export STL
+    /// opens Save As Mesh with the visible body in Bodies. Unticked, STEP writes every body.
+    #[test]
+    fn file_menu_exports_only_the_visible_bodies_while_ticked() {
+        use crate::selection::SelectionExt as _;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let target = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+        let chosen = target.clone();
+        h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(chosen.borrow().clone())))));
+        for (name, x) in [("Shown", 0), ("Hidden", 10)] {
+            h.app
+                .run("solid.box", json!({"body_name": name, "length": 2, "width": 3, "height": 4, "corner": [x, 0, 0], "operation": "new"}))
+                .unwrap();
+        }
+        h.app.run("browser.visibility", json!({"visible": false, "items": ["Hidden"]})).unwrap();
+        let tick = |app: &SolveApp| {
+            let rows = file_rows(app);
+            let export = rows.iter().find(|row| row.id == "file.menu.export").expect("File has Export");
+            export.children.iter().find(|row| row.id == EXPORT_VISIBLE_ONLY).cloned().expect("Export has the tick")
+        };
+        // Exports from the File menu to `file`, and the solids the STEP file holds.
+        let export = |h: &mut crate::scenario::Harness, row: &str, file: &str| {
+            let path = h.dir.join(file);
+            *target.borrow_mut() = path.to_string_lossy().into_owned();
+            run_file_row(&mut h.app, row);
+            h.frames(3);
+            h.settle();
+            std::fs::read_to_string(path).unwrap().matches("MANIFOLD_SOLID_BREP(").count()
+        };
+        assert!(!h.app.preferences.export_visible_only, "off by default");
+        let row = tick(&h.app);
+        assert_eq!(row.checked, Some(false));
+        assert!(row.keep_open && row.enabled, "a tick that leaves the menu open");
+        assert_eq!(export(&mut h, "file.export_step", "all.step"), 2, "unticked: every body, as before");
+        let line = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        assert!(!line.contains("visible bodies only"), "{line}");
+
+        run_file_row(&mut h.app, EXPORT_VISIBLE_ONLY);
+        assert!(h.app.preferences.export_visible_only && tick(&h.app).checked == Some(true), "ticked, and kept");
+        assert_eq!(export(&mut h, "file.export_step", "visible.step"), 1, "ticked: the hidden body is left out");
+        let line = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        assert!(line.ends_with("(visible bodies only)"), "the status line says the tick was on: {line}");
+        // Design JSON refuses `visible_only`: the tick leaves it out, and the export still runs.
+        *target.borrow_mut() = h.dir.join("design.json").to_string_lossy().into_owned();
+        run_file_row(&mut h.app, "export_json");
+        h.frames(3);
+        h.settle();
+        assert!(h.dir.join("design.json").is_file(), "design JSON is written whole");
+        run_file_row(&mut h.app, "file.export_stl");
+        let dialog = h.app.dialog.as_ref().expect("Export STL opens Save As Mesh");
+        assert_eq!(crate::selection::items(&dialog.inputs, 0).body_names(), ["Shown"], "Bodies starts with the visible body");
+        crate::dialogs::cancel(&mut h.app);
+
+        run_file_row(&mut h.app, EXPORT_VISIBLE_ONLY);
+        assert!(!h.app.preferences.export_visible_only);
+        assert_eq!(export(&mut h, "file.export_step", "again.step"), 2, "unticked again: every body");
+    }
+
     /// File › Export SDF Model… first asks whether gravity pulls on the links (on unless unticked),
     /// then offers the model's name with no `.sdf` ending and no file type: the name given is the
     /// model's folder, with `model.sdf` and `model.config` in it and the meshes in its `meshes/`
@@ -4589,7 +4677,7 @@ mod header_report_tests {
             "warnings": ["Pin: written as its mesh, without its name or colour", "Loose: written as its mesh"],
             "skipped": ["Hidden"]
         });
-        exported(&mut h.app, "part.3dm", &result);
+        exported(&mut h.app, "part.3dm", &result, false);
         let (line, _, error) = h.app.status.clone().expect("a status line");
         let language = solidcraft_ui_text::Locale::for_language(&h.app.preferences.language);
         let skipped = tr!(language, "ui.exported_skipped", items = "Hidden");
@@ -4606,7 +4694,7 @@ mod header_report_tests {
         assert!(messages.iter().any(|m| m.contains("Pin: written as its mesh")), "{messages:?}");
         assert!(messages.iter().any(|m| m.contains("Loose: written as its mesh")), "{messages:?}");
 
-        exported(&mut h.app, "part.step", &json!({"path": "part.step"}));
+        exported(&mut h.app, "part.step", &json!({"path": "part.step"}), false);
         assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some("Exported part.step"));
     }
 
@@ -4624,10 +4712,10 @@ mod header_report_tests {
         let stitch = crate::i18n::tr_diagnostic(sentence);
         assert_ne!(stitch, sentence, "the sample is a known engine sentence");
         let path = format!("/work/{sentence}step");
-        exported(&mut h.app, &path, &json!({"path": path}));
+        exported(&mut h.app, &path, &json!({"path": path}), false);
         let line = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
         assert_eq!(line, format!("Exported {path}"));
-        exported(&mut h.app, &path, &json!({"path": path, "warnings": [sentence], "skipped": ["Hidden"]}));
+        exported(&mut h.app, &path, &json!({"path": path, "warnings": [sentence], "skipped": ["Hidden"]}), false);
         let line = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
         let language = solidcraft_ui_text::Locale::for_language(&h.app.preferences.language);
         let skipped = tr!(language, "ui.exported_skipped", items = "Hidden");
@@ -5652,7 +5740,7 @@ mod header_report_tests {
     fn export_on_the_window(h: &mut crate::scenario::Harness, path: &str) {
         let params = json!({"path": path, "hierarchy": h.app.preferences.glb_export_hierarchy});
         match h.app.run("file.export", params) {
-            Ok(result) => exported(&mut h.app, path, &result),
+            Ok(result) => exported(&mut h.app, path, &result, false),
             Err(e) => h.app.set_status(e, true),
         }
     }
