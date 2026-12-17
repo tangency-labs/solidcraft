@@ -748,7 +748,7 @@ pub fn volume_sign(k: &Kernel, b: &mut Brep) -> Result<VolumeSign> {
 /// not closed (an edge whose face sides do not pair in opposite senses) or a face's sides are
 /// not one material region and one void.
 pub fn faces_volume_sign(k: &Kernel, b: &mut Brep, faces: &[FaceId]) -> Result<VolumeSign> {
-    crate::profile::profile_scope!(k, "mass::enclosure::volume_sign");
+    crate::profile::profile_scope!(k, "mass::enclosure::faces_volume_sign");
     k.work_counters.add_volume_sign_decision();
     sign_of(k, b, Some(faces), usize::MAX, None)
 }
