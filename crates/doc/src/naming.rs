@@ -922,10 +922,7 @@ pub(crate) fn try_detach_for_cache(b: &ModelBody) -> Option<NameCell> {
         return None;
     }
     if let Some(o) = b.names.origin.as_ref()
-        && matches!(
-            o.feature.kind,
-            FeatureKind::FrameMember { .. } | FeatureKind::Align { .. } | FeatureKind::Move { copy: false, .. }
-        )
+        && matches!(o.feature.kind, FeatureKind::FrameMember { .. } | FeatureKind::Align { .. } | FeatureKind::Move { copy: false, .. })
     {
         return None;
     }

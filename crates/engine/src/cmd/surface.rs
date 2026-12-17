@@ -1647,11 +1647,7 @@ mod tests {
         let mut s = Session::default();
         // The box's top coincides with the cylinder's top, and its bottom with
         // the cylinder's bottom. A separate solid still owns all three faces.
-        run(
-            &mut s,
-            "solid.box",
-            json!({"corner": [-20, -20, 0], "length": 40, "width": 40, "height": 20, "body_name": "Plate"}),
-        );
+        run(&mut s, "solid.box", json!({"corner": [-20, -20, 0], "length": 40, "width": 40, "height": 20, "body_name": "Plate"}));
         run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 20, "body_name": "Pin", "name": "Pin"}));
         let id = s.doc.find_feature("Pin").unwrap().id;
         let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
