@@ -24,6 +24,11 @@
 //! face use in its own B-rep and the curve to measure along, for the seam where two separate
 //! sheets meet (one sheet's edge over the part the other's runs with it).
 //!
+//! A face closed on itself has its seam inside one face, which no pair of face uses reaches:
+//! [`closed_seam_along`] measures it the same way, between the two halves of the face's surface
+//! that meet there (the surface split across its middle, each half meeting the seam on one side
+//! only, so each drop lands on its own side of it).
+//!
 //! What is not proved: the drops find the nearest point of each surface from the given guess
 //! (a gap is never smaller than the true one only where the drop found the nearest foot), and
 //! the values are evaluated in floating point with no bound on their error.
@@ -39,8 +44,14 @@ use crate::geom::extent1d::Extent1d;
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::{Point2, Point3, Vec3, EFF_ZERO};
+use crate::nurbs::b_spline_curve::BSplineCurve;
+use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface_n_lib::p2::{EvaluateFlags, OrientType};
+use crate::nurbs::crv_basic::Curve as NurbCurve;
 use crate::nurbs::knots::Side as Span;
+use crate::nurbs::math::CPoint;
+use crate::nurbs::srf_basic::{Direction, Surface as NurbSurface};
+use crate::nurbs::srf_tool::p1::split;
 use crate::query::brep as qbrep;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
@@ -272,6 +283,27 @@ pub fn principal_curvatures(
     }
     let fu = crate::topology::face::p2::upward_faceuse(b, f)?
         .ok_or_else(|| SolidError::invalid_input(OP, "a face without a face use"))?;
+    principal_curvatures_on_use(k, b, f, fu, p)
+}
+
+/// [`principal_curvatures`] read against face use `fu` of `f` instead of the upward one:
+/// convex positive against that use's normal (a solid's outer use: positive round the
+/// material).
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for a point not finite, a face without a surface or a use of
+/// another face; the rest as [`principal_curvatures`].
+pub fn principal_curvatures_on_use(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    fu: FaceuseId,
+    p: Point3,
+) -> Result<Option<Principal>> {
+    if !finite(p) {
+        return Err(SolidError::invalid_input(OP, "a point that is not finite"));
+    }
     let sign = sense(b, fu, f)?;
     let s = surface_of(b, f)?;
     let Some(one) = side(k, s, sign, p, None)? else {
@@ -649,6 +681,78 @@ pub fn continuity_over_surfaces(
     Ok(out)
 }
 
+/// The seam of the B-spline surface `surface` closed in `closes` (its boundary rows at both ends
+/// of that parameter one curve: a clamped closed net, as a closed face's record holds it),
+/// measured as [`continuity_over_surfaces`] measures an edge at `stations` even steps of the
+/// seam's parameter, its ends included: between the surface's two halves split across the middle
+/// of `closes` ([`split`]), each in the surface's own sense, along the first half's boundary row
+/// at the start of `closes`. Each half meets the seam on one side only, so the drop of a seam
+/// point lands on that side: the first half at its start, the second at its end.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for a rational surface, [`Direction::UV`], knots that do
+/// not fit the net, or a domain of no length; those of the split and of
+/// [`continuity_over_surfaces`].
+pub fn closed_seam_along(
+    k: &Kernel,
+    surface: &NurbSurface,
+    closes: Direction,
+    stations: usize,
+) -> Result<Vec<ContinuityStation>> {
+    if surface.is_rational() {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a rational surface's closed seam",
+        ));
+    }
+    let (closing, running, degree) = match closes {
+        Direction::U => (surface.u_knots(), surface.v_knots(), surface.q()),
+        Direction::V => (surface.v_knots(), surface.u_knots(), surface.p()),
+        Direction::UV => {
+            return Err(SolidError::invalid_input(
+                OP,
+                "a seam along both parameters",
+            ))
+        }
+    };
+    let (Some(&a), Some(&b)) = (closing.first(), closing.last()) else {
+        return Err(SolidError::invalid_input(OP, "a closed seam of no knots"));
+    };
+    let (Some(&c), Some(&d)) = (running.first(), running.last()) else {
+        return Err(SolidError::invalid_input(OP, "a closed seam of no knots"));
+    };
+    if !(a < b && c < d) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a closed seam on a domain of no length",
+        ));
+    }
+    let (first, second) = split(surface, a + (b - a) * 0.5, closes)?;
+    // the seam: the first half's boundary row at the start of `closes`
+    let row: Vec<CPoint> = match closes {
+        Direction::U => first.row(0)?.to_vec(),
+        _ => (0..=first.n())
+            .map(|i| first.cpt(i, 0))
+            .collect::<Result<_>>()?,
+    };
+    let seam = NurbCurve::new(row, degree, running.to_vec())?;
+    let curve = Curve::from(BSplineCurve::from_gw_nurb(3, &seam));
+    let halves = [
+        Surface::from(BSplineSurface::from_gw_nurb(&first)),
+        Surface::from(BSplineSurface::from_gw_nurb(&second)),
+    ];
+    let [h0, h1] = &halves;
+    continuity_over_surfaces(
+        k,
+        &curve,
+        Extent1d::from_min_max(c, d),
+        [0.0, 1.0],
+        [(h0, 1.0), (h1, 1.0)],
+        stations,
+    )
+}
+
 /// The parts of a seam that [`seam_normal_angle`] reads (fractions of its interval), each
 /// with its stations: 257 even stations over the whole, and 129 over each end's 1/32, where a
 /// corner patch's kink sits.
@@ -717,6 +821,50 @@ pub fn seam_normal_angle(
         }
     }
     Ok((stations >= SEAM_MIN_STATIONS).then_some(worst))
+}
+
+/// Whether [`seam_normal_angle`] reads at most `limit`: the same stations in the same order,
+/// from the same guesses, given up at the first station whose angle is past `limit`. That
+/// station's angle is a lower bound of the reading, or the reading is `None` (a later angle
+/// not finite, too few stations), so either way the answer is no, and the stations after it
+/// need not be read. `Some(reading)` (as [`seam_normal_angle`]'s) where it is at most `limit`;
+/// `None` where it is not, or reads nothing.
+///
+/// # Errors
+///
+/// Those of [`continuity_on_surfaces`] at the stations read.
+pub fn seam_normal_angle_within(
+    k: &Kernel,
+    curve: &Curve,
+    interval: Extent1d,
+    sides: [(&Surface, f64); 2],
+    limit: f64,
+) -> Result<Option<f64>> {
+    let mut worst = 0.0_f64;
+    let mut stations = 0_usize;
+    for ([f0, f1], n) in SEAM_PARTS {
+        // continuity_over_surfaces, a station at a time
+        let mut guess: [Option<Point2>; 2] = [None, None];
+        for step in fractions(n, false) {
+            let f = f0 + (f1 - f0) * step;
+            let Some(m) = continuity_on_surfaces(k, curve, interval.evaluate(f), sides, guess)?
+            else {
+                continue;
+            };
+            guess = [Some(m.uv[0]), Some(m.uv[1])];
+            let t = m.normal_angle;
+            if !t.is_finite() {
+                return Ok(None);
+            }
+            let t = t.min(std::f64::consts::PI - t);
+            if !(t <= limit) {
+                return Ok(None);
+            }
+            worst = worst.max(t);
+            stations += 1;
+        }
+    }
+    Ok((stations >= SEAM_MIN_STATIONS && worst <= limit).then_some(worst))
 }
 
 /// [`seam_normal_angle`] of edge `e` of `b` between its two faces (each in the sense of its
@@ -925,5 +1073,51 @@ mod tests {
             (pr.k1 - 1.0).abs() < 1e-9 && (pr.k2 + 1.0).abs() < 1e-9,
             "{pr:?}"
         );
+    }
+
+    /// A clamped surface closed in u: the uniform periodic cubic tube on four points made
+    /// clamped ([`crate::nurbs::iges::clamp_surface`]), C2 at its seam; and the square tube of
+    /// degree 1, creased there.
+    fn closed_tube(degree: usize) -> NurbSurface {
+        let square = [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]];
+        let around = 4 + degree;
+        let rows: Vec<Vec<CPoint>> = (0..around)
+            .map(|i| {
+                let [x, y] = square[i % 4];
+                vec![
+                    CPoint::new(x, y, 0.0, crate::nurbs::math::NOW),
+                    CPoint::new(x, y, 2.0, crate::nurbs::math::NOW),
+                ]
+            })
+            .collect();
+        let knots: Vec<f64> = (0..=around + degree).map(|k| k as f64).collect();
+        let mut s = NurbSurface::new(rows, degree, 1, knots, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+        crate::nurbs::iges::clamp_surface(&mut s, [degree as f64, (4 + degree) as f64], [0.0, 1.0])
+            .unwrap();
+        s
+    }
+
+    /// The seam of a closed cubic tube meets with no gap, no angle and no curvature jump; the
+    /// square tube's meets at a right angle.
+    #[test]
+    fn a_closed_face_seam_is_measured_between_its_halves() {
+        let k = Kernel::new(&KernelOptions::default());
+        let smooth = closed_seam_along(&k, &closed_tube(3), Direction::U, 9).unwrap();
+        assert_eq!(smooth.len(), 9);
+        for st in &smooth {
+            assert!(st.measure.gap < 1e-9, "{st:?}");
+            assert!(st.measure.normal_angle < 1e-9, "{st:?}");
+            assert!(st.measure.jumps[0].abs() < 1e-6, "{st:?}");
+        }
+        let creased = closed_seam_along(&k, &closed_tube(1), Direction::U, 5).unwrap();
+        assert!(!creased.is_empty());
+        for st in &creased {
+            assert!(st.measure.gap < 1e-9, "{st:?}");
+            assert!(
+                (st.measure.normal_angle - std::f64::consts::FRAC_PI_2).abs() < 1e-6,
+                "{st:?}"
+            );
+        }
+        assert!(closed_seam_along(&k, &closed_tube(3), Direction::UV, 9).is_err());
     }
 }

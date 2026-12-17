@@ -6,6 +6,7 @@
 //! its surface's whole parameter box: a 10 mm square, or a quarter of a cylinder of radius 10 and
 //! height 10.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
 use super::trim::{extend_sheet, untrim_face};
@@ -300,7 +301,7 @@ fn a_sub_resolution_extension_is_not_reported_as_a_changed_sheet() {
     let sheet = Sheet::Square.core();
     let was = native(&to_arrays(&sheet).unwrap()).unwrap().0;
     for how in [Continuation::Natural, Continuation::Tangent, Continuation::Curvature] {
-        assert_eq!(extend_sheet(&sheet, [10.0, 5.0, 0.0], TOL, 1e-14, how).err(), Some(Error::NotExact));
+        assert_eq!(extend_sheet(&sheet, [10.0, 5.0, 0.0], TOL, 1e-14, how).err(), Some(Error::NoEffect));
         assert_eq!(native(&to_arrays(&sheet).unwrap()).unwrap().0, was);
     }
 }
@@ -317,7 +318,8 @@ fn hostile_extend_arguments_are_refused() {
         assert_eq!(extend_sheet(&s, p, TOL, t, Continuation::Natural).err(), Some(Error::Argument), "distance {t}");
     }
     let cube = make_box([0.0; 3], [10.0; 3]).unwrap();
-    assert_eq!(extend_sheet(&cube, p, TOL, 5.0, Continuation::Natural).err(), Some(Error::Unsupported));
+    // solidcore-ops' reason is carried, not dropped (#30989)
+    assert_eq!(extend_sheet(&cube, p, TOL, 5.0, Continuation::Natural).err(), Some(Error::Unported("plane faces that do not merge into one")));
 }
 
 /// A plane face that is not its plane's whole box, a 20 mm square with a 3 mm hole, grows its trim
@@ -375,7 +377,7 @@ fn face_points_lie_inside_every_face_of_a_box_and_holed_plate() {
         assert!(pt.iter().all(|x| x.is_finite()), "{pt:?}");
         assert_eq!(super::classify_point(&p, pt).unwrap(), crate::measure::PointClass::OnBoundary, "{pt:?}");
         let [x, y, z] = pt;
-        let r = (x - 10.0).hypot(y - 10.0);
+        let r = (x - 10.0).det_hypot(y - 10.0);
         let in_x = x > 1e-6 && x < 20.0 - 1e-6;
         let in_y = y > 1e-6 && y < 20.0 - 1e-6;
         let in_z = z > 1e-6 && z < 5.0 - 1e-6;

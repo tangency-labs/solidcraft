@@ -4,8 +4,9 @@
 //! radius. Both sides are then cut back to their tangent points exactly and in place. A conic
 //! stays the conic it was (the rest of the same rational quadratic, its apex moved). A control
 //! point spline keeps its degree, its knots and its weights past the cut: the cut parameter is
-//! inserted as a knot until the spline splits there, and the cut-away part goes. Each side keeps
-//! its id.
+//! inserted as a knot until the spline splits there, and the cut-away part goes. A fit point
+//! spline is first made the control point spline it is, exactly, and cut the same way. Each side
+//! keeps its id.
 
 use serde_json::Value;
 use solidcraft_geom::bspline::{self, HPoint};
@@ -88,6 +89,7 @@ pub(super) fn round_freeform_corner(sk: &mut Sketch, p: &Value, r: f64, cmd: &st
     }
     for c in [ca, cb] {
         if freeform(sk, c) {
+            as_control(sk, c, q, cmd)?;
             refuse_side(sk, c, q, cmd)?;
             refuse_curve_holds(sk, c, q, cmd)?;
         }
@@ -119,6 +121,148 @@ pub(super) fn round_freeform_corner(sk: &mut Sketch, p: &Value, r: f64, cmd: &st
     Ok(Some((arc, cons)))
 }
 
+/// What the command does to a corner, for its messages: "fillet" or "chamfer".
+fn op(cmd: &str) -> &'static str {
+    if cmd.starts_with("sketch.chamfer") { "chamfer" } else { "fillet" }
+}
+
+/// What became of the corner, for its messages: "rounded" or "cut".
+fn done(cmd: &str) -> &'static str {
+    if cmd.starts_with("sketch.chamfer") { "cut" } else { "rounded" }
+}
+
+/// Chamfer a corner with an arc, a conic or a spline as a side: each side is cut back, exactly
+/// and in place as a fillet cuts it ([`cut_back`]), to its point at straight distance `da` (side
+/// `a`, the first the corner names) or `db` from the corner, the nearest such point along the
+/// side, and a line joins the two cut ends. The corner goes, as a fillet's does: no line runs
+/// through it to keep it, so nothing dimensions the cut from it. None when both sides are lines
+/// (the caller cuts that corner) or the corner is not of that kind.
+pub(super) fn chamfer_freeform_corner(sk: &mut Sketch, p: &Value, da: f64, db: f64, cmd: &str) -> Result<Option<usize>> {
+    if !curved_corner(sk, p) {
+        return Ok(None);
+    }
+    let Some((ca, cb, q)) = sides(sk, p) else { return Ok(None) };
+    for c in [ca, cb] {
+        if sk.curves.get(c).is_some_and(|x| x.kind.is_freeform()) {
+            as_control(sk, c, q, cmd)?;
+            refuse_side(sk, c, q, cmd)?;
+            refuse_curve_holds(sk, c, q, cmd)?;
+        }
+    }
+    refuse_kept_corner(sk, q, [ca, cb], cmd)?;
+    refuse_line_relations(sk, [ca, cb], cmd)?;
+    refuse_arc_extent(sk, [ca, cb], cmd)?;
+    let Some(pc) = sk.point(q) else { return Ok(None) };
+    let side = |c: usize| Side::new(sk, c, q).ok_or_else(|| bad(cmd, format!("`{}` has no shape", id_of(sk, c))));
+    let (sa, sb) = (side(ca)?, side(cb)?);
+    let ua = setback(&sa, pc, da, &id_of(sk, ca), cmd)?;
+    let ub = setback(&sb, pc, db, &id_of(sk, cb), cmd)?;
+    let (na, nb) = (sk.add_point(sa.at(ua), None)?, sk.add_point(sb.at(ub), None)?);
+    let mut gone = vec![q];
+    gone.extend(cut_back(sk, ca, &sa, ua, q, na, cmd)?);
+    gone.extend(cut_back(sk, cb, &sb, ub, q, nb, cmd)?);
+    let chamfer = sk.add_line_pts(na, nb, None)?;
+    let chamfer_id = id_of(sk, chamfer);
+    // The corner and the points a cut-back side no longer uses go, unless another curve uses
+    // them (never the origin).
+    gone.retain(|p| *p != 0 && !sk.curves.iter().any(|c| c.kind.uses(*p)));
+    gone.sort_unstable();
+    gone.dedup();
+    sk.remove_points(&gone);
+    sk.curve_index(&chamfer_id).map(Some).ok_or_else(|| bad(cmd, "the chamfer line is gone"))
+}
+
+/// Whether `p` names a corner of two curves with ends, lines, arcs, conics or open splines, at
+/// least one of them not a line: the corners [`chamfer_freeform_corner`] cuts.
+pub(super) fn curved_corner(sk: &Sketch, p: &Value) -> bool {
+    let Some((ca, cb, _)) = sides(sk, p) else { return false };
+    let curved = |c: usize| {
+        sk.curves
+            .get(c)
+            .is_some_and(|c| matches!(c.kind, CurveKind::Arc { .. } | CurveKind::Conic { .. } | CurveKind::Spline { periodic: false, .. }))
+    };
+    let line = |c: usize| sk.curves.get(c).is_some_and(|c| matches!(c.kind, CurveKind::Line { .. }));
+    (curved(ca) || curved(cb)) && [ca, cb].into_iter().all(|c| curved(c) || line(c))
+}
+
+/// The position along `side` of its point at straight distance `d` from the corner `pc`: where
+/// the circle of radius `d` about the corner first crosses the side, going out from the corner
+/// (exact roots on each piece, `support::hits_for`). Refused when the side ends
+/// first, or the point is the side's far end.
+fn setback(side: &Side, pc: Vec2, d: f64, id: &str, cmd: &str) -> Result<f64> {
+    if !(d.is_finite() && d > NEAR) {
+        return Err(bad(cmd, "the chamfer distance must be positive"));
+    }
+    let circle = solidcraft_sketch::Shape::Round { c: pc, r: d, start: 0.0, sweep: std::f64::consts::TAU };
+    let mut budget = 1_000_000usize;
+    let pieces: Vec<usize> = if side.at_start { (0..side.segs.len()).collect() } else { (0..side.segs.len()).rev().collect() };
+    for i in pieces {
+        let Some(seg) = side.segs.get(i) else { continue };
+        let mut found: Vec<f64> = super::sketch_modify::support::hits_for(cmd, &circle, seg, &mut budget)?
+            .into_iter()
+            .map(|h| i as f64 + seg.closest_param(h))
+            .filter(|u| (u - side.corner_u()).abs() > NEAR)
+            .collect();
+        found.sort_by(|a, b| (a - side.corner_u()).abs().total_cmp(&(b - side.corner_u()).abs()));
+        if let Some(u) = found.first().copied() {
+            if side.at(u).dist(side.far) <= NEAR {
+                break;
+            }
+            return Ok(u);
+        }
+    }
+    Err(bad(cmd, format!("the chamfer distance {d} is longer than `{id}` reaches from the corner")))
+}
+
+/// A fit point spline side becomes the control point spline it is, exactly, so the cut can keep
+/// the rest of it: its cubic spans joined at knots of full multiplicity. The fit points stay, as
+/// the joints of the spans (they lie on the curve); each span's two inner control points are new
+/// points. A spline shaped by tangent handles is refused, as a fillet at a handle's line is.
+/// Anything else is left as it is.
+fn as_control(sk: &mut Sketch, c: usize, q: usize, cmd: &str) -> Result<()> {
+    let Some(CurveKind::Spline { pts, control: false, periodic: false, handles, .. }) = sk.curves.get(c).map(|x| x.kind.clone()) else {
+        return Ok(());
+    };
+    let id = id_of(sk, c);
+    if ends(sk, c).is_some_and(|(a, b)| a == q && b == q) {
+        return Ok(());
+    }
+    if !handles.is_empty() {
+        return Err(bad(cmd, format!("`{id}` has tangent handles: reset them first (sketch.spline.reset_handles)")));
+    }
+    let not_exact =
+        || bad(cmd, format!("not supported yet: a {} on `{id}`, a fit point spline whose spans do not run from fit point to fit point", op(cmd)));
+    let segs = sk.exact_segs(c).ok_or_else(not_exact)?;
+    if segs.is_empty() || segs.len() + 1 != pts.len() {
+        return Err(not_exact());
+    }
+    let mut controls = Vec::with_capacity(3 * segs.len() + 1);
+    controls.extend(pts.first().copied());
+    for (seg, joint) in segs.iter().zip(pts.iter().skip(1)) {
+        let Seg2::Cubic { p1, p2, p3, .. } = *seg else { return Err(not_exact()) };
+        let at = sk.point(*joint).ok_or_else(not_exact)?;
+        if at.dist(p3) > 1e-9 * (1.0 + at.len()) {
+            return Err(not_exact());
+        }
+        controls.push(sk.add_point(p1, None)?);
+        controls.push(sk.add_point(p2, None)?);
+        controls.push(*joint);
+    }
+    let n = segs.len();
+    let mut knots = vec![0.0; 4];
+    for k in 1..n {
+        knots.extend([k as f64; 3]);
+    }
+    knots.extend([n as f64; 4]);
+    let nurbs = Nurbs { knots, weights: Vec::new() };
+    nurbs.check(controls.len(), 3).map_err(|e| bad(cmd, format!("`{id}`: {e}")))?;
+    if let Some(cu) = sk.curves.get_mut(c) {
+        cu.kind =
+            CurveKind::Spline { pts: controls, control: true, degree: 3, periodic: false, nurbs: (n > 1).then_some(nurbs), handles: Vec::new() };
+    }
+    Ok(())
+}
+
 /// What a free-form side of such a corner must be: a conic whose apex point nothing else holds
 /// (the apex moves with the cut), or a control point spline with exact pieces. Neither may start
 /// and end at the corner.
@@ -126,16 +270,16 @@ fn refuse_side(sk: &Sketch, c: usize, q: usize, cmd: &str) -> Result<()> {
     let id = id_of(sk, c);
     let Some(curve) = sk.curves.get(c) else { return Ok(()) };
     if ends(sk, c).is_some_and(|(a, b)| a == q && b == q) {
-        return Err(bad(cmd, format!("not supported yet: a fillet where `{id}` starts and ends at the corner")));
+        return Err(bad(cmd, format!("not supported yet: a {} where `{id}` starts and ends at the corner", op(cmd))));
     }
     match &curve.kind {
         CurveKind::Conic { apex, .. } => {
             if let Some(why) = held_by(sk, *apex, &[c]) {
-                return Err(bad(cmd, format!("`{id}`'s apex point moves when the corner is rounded, and {why}")));
+                return Err(bad(cmd, format!("`{id}`'s apex point moves when the corner is {}, and {why}", done(cmd))));
             }
         }
         CurveKind::Spline { control: false, .. } => {
-            return Err(bad(cmd, format!("not supported yet: a fillet on `{id}`, a fit point spline")));
+            return Err(bad(cmd, format!("not supported yet: a {} on `{id}`, a fit point spline", op(cmd))));
         }
         CurveKind::Spline { degree, nurbs, .. } if sk.exact_segs(c).is_none() => {
             let rational = nurbs.as_ref().is_some_and(|n| n.weights.iter().zip(n.weights.iter().skip(1)).any(|(u, v)| u != v));
@@ -146,14 +290,39 @@ fn refuse_side(sk: &Sketch, c: usize, q: usize, cmd: &str) -> Result<()> {
             } else {
                 "a spline whose points or knots give it no exact shape".to_string()
             };
-            return Err(bad(cmd, format!("not supported yet: a fillet on `{id}`, {why}")));
+            return Err(bad(cmd, format!("not supported yet: a {} on `{id}`, {why}", op(cmd))));
         }
         // A rational span's exact conic runs on a parameter of its own once its end weights
         // differ, so a cut placed by that parameter would miss the tangent point on the knots.
         CurveKind::Spline { nurbs: Some(n), .. } if n.weights.windows(2).any(|w| matches!(w, [u, v] if u != v)) => {
-            return Err(bad(cmd, format!("not supported yet: a fillet on `{id}`, a rational spline whose weights differ")));
+            return Err(bad(cmd, format!("not supported yet: a {} on `{id}`, a rational spline whose weights differ", op(cmd))));
         }
         _ => {}
+    }
+    Ok(())
+}
+
+/// An arc side is cut short on its own circle, so what holds its circle (its radius, centre, a
+/// tangency, a point on it) still holds; a dimension or relation of how far it runs (its length,
+/// its sweep, its midpoint, a point a fraction along it, a slot's overall length) would measure the shorter arc.
+fn refuse_arc_extent(sk: &Sketch, sides: [usize; 2], cmd: &str) -> Result<()> {
+    for c in sides {
+        if !matches!(sk.curves.get(c).map(|x| &x.kind), Some(CurveKind::Arc { .. })) {
+            continue;
+        }
+        let measures = |k: &ConstraintKind| match *k {
+            ConstraintKind::ArcLength { c: x, .. } | ConstraintKind::ArcSweep { c: x, .. } | ConstraintKind::PointAlong { c: x, .. } => x == c,
+            ConstraintKind::Length { l, .. } | ConstraintKind::Midpoint { l, .. } => l == c,
+            ConstraintKind::SlotOverallLength { a, b, .. } => a == c || b == c,
+            _ => false,
+        };
+        if let Some(k) = sk.constraints.iter().find(|k| measures(&k.kind)) {
+            let id = id_of(sk, c);
+            return Err(bad(
+                cmd,
+                format!("`{}` measures how far `{id}` runs, and the {} shortens `{id}`, which would change what it measures", k.id, op(cmd)),
+            ));
+        }
     }
     Ok(())
 }
@@ -174,7 +343,10 @@ fn refuse_curve_holds(sk: &Sketch, c: usize, q: usize, cmd: &str) -> Result<()> 
             }
         }
         let id = id_of(sk, c);
-        return Err(bad(cmd, format!("`{}` holds something on `{id}`, and the fillet cuts `{id}` back, which would change what it holds", k.id)));
+        return Err(bad(
+            cmd,
+            format!("`{}` holds something on `{id}`, and the {} cuts `{id}` back, which would change what it holds", k.id, op(cmd)),
+        ));
     }
     Ok(())
 }
@@ -194,7 +366,11 @@ fn refuse_line_relations(sk: &Sketch, sides: [usize; 2], cmd: &str) -> Result<()
             let id = id_of(sk, c);
             return Err(bad(
                 cmd,
-                format!("`{}` measures the length or midpoint of `{id}`, and the fillet shortens `{id}`, which would change what it measures", k.id),
+                format!(
+                    "`{}` measures the length or midpoint of `{id}`, and the {} shortens `{id}`, which would change what it measures",
+                    k.id,
+                    op(cmd)
+                ),
             ));
         }
     }
@@ -203,7 +379,7 @@ fn refuse_line_relations(sk: &Sketch, sides: [usize; 2], cmd: &str) -> Result<()
 
 /// What holds point `p` besides the curves `own`: a constraint or dimension on it, a fixed or
 /// expression-driven position, or another curve using it. The cause, or None.
-fn held_by(sk: &Sketch, p: usize, own: &[usize]) -> Option<String> {
+pub(super) fn held_by(sk: &Sketch, p: usize, own: &[usize]) -> Option<String> {
     if let Some(k) = sk.constraints.iter().find(|k| k.kind.refers_to_point(p)) {
         return Some(format!("`{}` holds or measures to it", k.id));
     }
@@ -238,7 +414,10 @@ fn refuse_kept_corner(sk: &Sketch, q: usize, own: [usize; 2], cmd: &str) -> Resu
         })
     };
     match why {
-        Some(why) => Err(bad(cmd, format!("a corner of a conic or spline cannot stay as a virtual sharp corner, and this one would have to: {why}"))),
+        Some(why) => Err(bad(
+            cmd,
+            format!("a corner with an arc, conic or spline side cannot stay as a virtual sharp corner, and this one would have to: {why}"),
+        )),
         None => Ok(()),
     }
 }
@@ -513,7 +692,8 @@ fn cut_spline(
         return Err(bad(
             cmd,
             format!(
-                "not supported yet: a fillet on `{id}`, whose kept part needs {} control points (at most {})",
+                "not supported yet: a {} on `{id}`, whose kept part needs {} control points (at most {})",
+                op(cmd),
                 kept.len(),
                 solidcraft_sketch::MAX_SPLINE_POINTS
             ),
@@ -526,7 +706,7 @@ fn cut_spline(
     for p in &pool {
         if let Some(why) = held_by(sk, *p, &[c]) {
             let name = sk.points.get(*p).map(|x| x.id.clone()).unwrap_or_default();
-            return Err(bad(cmd, format!("`{id}`'s control point `{name}` moves or goes when the corner is rounded, and {why}")));
+            return Err(bad(cmd, format!("`{id}`'s control point `{name}` moves or goes when the corner is {}, and {why}", done(cmd))));
         }
     }
     let mut reuse = pool.into_iter();

@@ -411,6 +411,171 @@ fn scan_control_cells(
     Ok(best)
 }
 
+/// The most extra starts a minimize takes from the control net (#22991).
+pub(crate) const MAX_NET_STARTS: usize = 8;
+
+/// The control points a net has from which its starts are pruned by span ([`cells_within`]).
+const PRUNED_NET: usize = 256;
+
+/// The knot spans, in each direction, whose control points [`cells_within`] boxes together.
+const SPAN_BLOCK: usize = 16;
+
+/// The cells of the control net no farther from `query` than any of their eight neighbours
+/// (#22991), in scan order; of neighbouring cells at the same distance, the first only. With
+/// `alive`, only those cells are measured ([`cells_within`]).
+fn local_minimum_cells(
+    net: Net<'_>,
+    query: Point3,
+    alive: Option<&[bool]>,
+) -> Result<Vec<CellHit>> {
+    let (cells_u, cells_v) = (net.u.saturating_sub(1), net.v.saturating_sub(1));
+    let index = |i: usize, j: usize| {
+        if i >= cells_u || j >= cells_v {
+            return None;
+        }
+        i.checked_mul(cells_v).and_then(|r| r.checked_add(j))
+    };
+    let mut dist = Vec::new();
+    for i in 0..cells_u {
+        for j in 0..cells_v {
+            let measured =
+                alive.is_none_or(|a| index(i, j).and_then(|x| a.get(x)).copied().unwrap_or(false));
+            dist.push(if measured {
+                triangles_dist(query, net.points, net.rational, i, j, net.u, net.v)?
+            } else {
+                (f64::INFINITY, 0.0, 0.0)
+            });
+        }
+    }
+    let at = |i: usize, j: usize| index(i, j).and_then(|x| dist.get(x));
+    let mut minima = Vec::new();
+    for i in 0..cells_u {
+        for j in 0..cells_v {
+            let Some(&(distance, lu, lv)) = at(i, j) else {
+                continue;
+            };
+            if !distance.is_finite() {
+                continue;
+            }
+            let nearer = (i.saturating_sub(1)..=i.saturating_add(1)).any(|ni| {
+                (j.saturating_sub(1)..=j.saturating_add(1)).any(|nj| {
+                    (ni, nj) != (i, j)
+                        && at(ni, nj).is_some_and(|n| {
+                            n.0 < distance || (n.0 == distance && (ni, nj) < (i, j))
+                        })
+                })
+            });
+            if !nearer {
+                minima.push(CellHit {
+                    cell: (i, j),
+                    distance,
+                    local: (lu, lv),
+                });
+            }
+        }
+    }
+    Ok(minima)
+}
+
+/// For a net of [`PRUNED_NET`] control points or more, which cells may hold a point of the
+/// surface nearer `query` than `within`: the cells of each block of [`SPAN_BLOCK`] by
+/// [`SPAN_BLOCK`] knot spans whose control points' box is nearer than that (the spans'
+/// patches lie in their hull). `None` for a smaller net
+/// or one without knots.
+fn cells_within(
+    bspl: &BSplineSurface,
+    net: Net<'_>,
+    query: Point3,
+    within: f64,
+) -> Result<Option<Vec<bool>>> {
+    if net.u.saturating_mul(net.v) < PRUNED_NET {
+        return Ok(None);
+    }
+    let Some(nurb) = bspl.gw_nurb() else {
+        return Ok(None);
+    };
+    let (p, q) = nurb.degrees();
+    let spans = |knots: &[f64], deg: usize, n: usize| -> Vec<usize> {
+        (deg..n)
+            .filter(|&s| matches!((knots.get(s), knots.get(s + 1)), (Some(a), Some(b)) if a < b))
+            .collect()
+    };
+    let (cells_u, cells_v) = (net.u.saturating_sub(1), net.v.saturating_sub(1));
+    let mut alive = vec![false; cells_u.saturating_mul(cells_v)];
+    let blocks = |spans: Vec<usize>| -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        let mut at = 0usize;
+        while let Some(&first) = spans.get(at) {
+            let last = spans
+                .get(at.saturating_add(SPAN_BLOCK - 1))
+                .or_else(|| spans.last())
+                .copied()
+                .unwrap_or(first);
+            out.push((first, last));
+            at = at.saturating_add(SPAN_BLOCK);
+        }
+        out
+    };
+    let v_blocks = blocks(spans(nurb.v_knots(), q, net.v));
+    for (u0, u1) in blocks(spans(nurb.u_knots(), p, net.u)) {
+        for &(v0, v1) in &v_blocks {
+            let mut lo = Point3::new(f64::MAX, f64::MAX, f64::MAX);
+            let mut hi = Point3::new(f64::MIN, f64::MIN, f64::MIN);
+            for i in u0.saturating_sub(p)..=u1 {
+                for j in v0.saturating_sub(q)..=v1 {
+                    let c = control_point(net.points, net.v, i, j, net.rational)?;
+                    lo = Point3::new(lo.x.min(c.x), lo.y.min(c.y), lo.z.min(c.z));
+                    hi = Point3::new(hi.x.max(c.x), hi.y.max(c.y), hi.z.max(c.z));
+                }
+            }
+            let gap = Point3::new(
+                (lo.x - query.x).max(query.x - hi.x).max(0.0),
+                (lo.y - query.y).max(query.y - hi.y).max(0.0),
+                (lo.z - query.z).max(query.z - hi.z).max(0.0),
+            );
+            if gap.length() >= within {
+                continue;
+            }
+            for i in u0.saturating_sub(p)..u1.min(cells_u) {
+                for j in v0.saturating_sub(q)..v1.min(cells_v) {
+                    if let Some(a) = i
+                        .checked_mul(cells_v)
+                        .and_then(|r| r.checked_add(j))
+                        .and_then(|x| alive.get_mut(x))
+                    {
+                        *a = true;
+                    }
+                }
+            }
+        }
+    }
+    Ok(Some(alive))
+}
+
+/// The UV of the point `local` across control-net square `cell`: the Greville abscissae of
+/// its lower corner, moved towards the next ones by `local` (`FindPolygonTriangleGuess`).
+fn cell_guess(
+    bspl: &BSplineSurface,
+    cell: (usize, usize),
+    local: (f64, f64),
+    (num_u, num_v): (usize, usize),
+) -> Result<Point2> {
+    let (i, j) = cell;
+    let mut uv = Point2::new(
+        bspl.greville_abscissa(SurfParamType::U, i)?,
+        bspl.greville_abscissa(SurfParamType::V, j)?,
+    );
+    if local.0 > EFF_ZERO_SQRT && i + 1 < num_u {
+        let next_greville = bspl.greville_abscissa(SurfParamType::U, i + 1)?;
+        uv.x = uv.x + local.0 * (next_greville - uv.x);
+    }
+    if local.1 > EFF_ZERO_SQRT && j + 1 < num_v {
+        let next_greville = bspl.greville_abscissa(SurfParamType::V, j + 1)?;
+        uv.y = uv.y + local.1 * (next_greville - uv.y);
+    }
+    Ok(uv)
+}
+
 /// Whether the control net is well behaved around control point `(ii, jj)`, so that
 /// the control-net triangle guess cannot be fooled (`WellBehavedControlNet`): no sharp
 /// turn in u or v (cosine below `-0.61`), no coincident interior points, and the u and
@@ -745,23 +910,14 @@ impl<'s> SurfPtGlobalSolver<'s> {
         best_idx_u = iu;
         best_idx_v = iv;
 
-        // Use the Greville abscissae for the control point indices.
-        let mut uv = Point2::new(
-            bspl.greville_abscissa(SurfParamType::U, best_idx_u)?,
-            bspl.greville_abscissa(SurfParamType::V, best_idx_v)?,
-        );
-
-        // Refine according to the local triangle position.
-        if b.solver_op != SolverOperation::Signed3dDirectedMaximize {
-            if best_local_u > EFF_ZERO_SQRT && best_idx_u < num_u - 1 {
-                let next_greville = bspl.greville_abscissa(SurfParamType::U, best_idx_u + 1)?;
-                uv.x = uv.x + best_local_u * (next_greville - uv.x);
-            }
-            if best_local_v > EFF_ZERO_SQRT && best_idx_v < num_v - 1 {
-                let next_greville = bspl.greville_abscissa(SurfParamType::V, best_idx_v + 1)?;
-                uv.y = uv.y + best_local_v * (next_greville - uv.y);
-            }
-        }
+        // Use the Greville abscissae for the control point indices, refined according to
+        // the local triangle position.
+        let local = if b.solver_op == SolverOperation::Signed3dDirectedMaximize {
+            (0.0, 0.0)
+        } else {
+            (best_local_u, best_local_v)
+        };
+        let uv = cell_guess(bspl, (best_idx_u, best_idx_v), local, (num_u, num_v))?;
 
         Ok(PolygonTriangleGuess {
             uv: b.domain.clamp_point(uv),
@@ -771,6 +927,37 @@ impl<'s> SurfPtGlobalSolver<'s> {
             ave_cpt_dist: shape.average_spacing,
             suspicious: shape.suspicious,
         })
+    }
+
+    /// A start in each local minimum of the control net's distance to the test point
+    /// (#22991), placed in its cell as [`Self::find_polygon_triangle_guess`] places its one
+    /// and clamped to the domain, nearest first ([`local_minimum_cells`]); on a large net,
+    /// only in spans that may hold a point nearer than `within` ([`cells_within`]). On a
+    /// tightly wound surface the nearest cell can lie on the next turn; the others are the
+    /// turns' own. Empty without a B-spline net.
+    pub(crate) fn net_minimum_guesses(&self, within: f64) -> Result<Vec<Point2>> {
+        let b = &self.base;
+        let Some(bspl) = b.b_spline else {
+            return Ok(Vec::new());
+        };
+        let (num_u, num_v, cpts) = bspl
+            .control_points()
+            .map_err(|e| chained(OP_TRI, SurfaceFailure::NoControlPoints, e))?;
+        let net = Net {
+            points: &cpts,
+            u: num_u,
+            v: num_v,
+            rational: bspl.is_rational(),
+        };
+        let alive = cells_within(bspl, net, b.test_pt, within)?;
+        let mut hits = local_minimum_cells(net, b.test_pt, alive.as_deref())?;
+        hits.sort_by(|x, y| x.distance.total_cmp(&y.distance));
+        hits.into_iter()
+            .map(|hit| {
+                Ok(b.domain
+                    .clamp_point(cell_guess(bspl, hit.cell, hit.local, (num_u, num_v))?))
+            })
+            .collect()
     }
 
     /// Refines the guess of the closest control point `(best_idx_u, best_idx_v)` by

@@ -17,7 +17,6 @@
   "prefs.context_menu_ring": "Kontekstni izbornik · držite za radijalni izbornik",
   "prefs.cpu": "CPU (programski)",
   "prefs.curved_surfaces": "Zakrivljene plohe",
-  "prefs.cut_preview_tint_help": "Pregled ispunjava materijal koji značajka uklanja i oblik koji zamjenjuje crvenom prozirnom sjenom. Kada je isključeno, te su ispune potpuno prozirne i crtaju se samo njihovi obrisi.",
   "prefs.dark_parts_shading_help": "Sjenča prikaz u linearnom svjetlu uz meko dopunsko svjetlo neba, tako da tamna lica zadrže gradijent umjesto da pocrne",
   "prefs.dialog_buttons": "Gumbi dijaloga",
   "prefs.dialogs": "Dijalozi",

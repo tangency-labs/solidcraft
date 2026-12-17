@@ -18,6 +18,10 @@
 //! and the launch opens the link itself. The running instance only passes on text that looks like
 //! a Workshop link; the window parses it strictly and asks before it opens or installs anything.
 //!
+//! A launch with neither a file nor a link, which is what a taskbar or dock icon runs, asks the
+//! running window to come forward and ends: `raise` in place of `files`, answered `ok raise`. An
+//! instance from before the request refuses it, and this launch starts normally.
+//!
 //! A launch that gets no answer within [`ANSWER_WITHIN`] (a stale socket, a window that hangs) starts
 //! normally, so the channel can never keep SolidCraft from opening. `--new-instance` skips the hand-off.
 
@@ -46,6 +50,8 @@ const OK: &str = "ok";
 const OK_READ_ONLY: &str = "ok read-only";
 /// The reply to accepted Workshop links: an instance from before them never sends it.
 const OK_LINKS: &str = "ok links";
+/// The reply to a raise request: an instance from before it never sends it.
+const OK_RAISE: &str = "ok raise";
 
 /// What a request hands over.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +60,8 @@ pub enum Handed {
     Files(Vec<String>, bool),
     /// `solidcraft://` links for the window to look up and ask about.
     Links(Vec<String>),
+    /// Ask the running window to come forward; nothing is opened.
+    Raise,
 }
 
 impl Handed {
@@ -62,6 +70,7 @@ impl Handed {
             Handed::Files(_, false) => OK,
             Handed::Files(_, true) => OK_READ_ONLY,
             Handed::Links(_) => OK_LINKS,
+            Handed::Raise => OK_RAISE,
         }
     }
 }
@@ -140,6 +149,16 @@ pub fn parse_request(line: &str, token: &str) -> Result<Handed, &'static str> {
     if !solidcraft_control::auth::tokens_match(given, token) {
         return Err("wrong token");
     }
+    // A bare launch asks the window to come forward: no file and no link travels with it.
+    if let Some(raise) = value.get("raise") {
+        if raise != &Value::Bool(true) {
+            return Err("not a request");
+        }
+        if value.get("files").is_some() || value.get("read_only_files").is_some() || value.get("links").is_some() {
+            return Err("a raise names no files");
+        }
+        return Ok(Handed::Raise);
+    }
     let (files, kind) = match (value.get("files"), value.get("read_only_files"), value.get("links")) {
         (Some(files), None, None) => (files, 0),
         (None, Some(files), None) => (files, 1),
@@ -188,6 +207,25 @@ pub fn forward_links(endpoint: &Endpoint, links: &[String]) -> bool {
     send(endpoint, Handed::Links(links.to_vec()))
 }
 
+/// Ask the instance listening at `endpoint` to bring its window forward. `true` when it took the
+/// request and this launch should end; `false` when nobody answered in time, or it is an instance
+/// from before the request, and this launch starts normally.
+pub fn forward_raise(endpoint: &Endpoint) -> bool {
+    send(endpoint, Handed::Raise)
+}
+
+/// Whether a launch has files or links to hand to a running instance. A launch with an option of
+/// its own (`--view`, `--theme-file`, ...) and nothing to hand over opens its own window (#25693).
+pub fn hands_over(files: &[String], links: &[String]) -> bool {
+    !files.is_empty() || !links.is_empty()
+}
+
+/// Whether a launch is a bare launcher click (no option of its own, nothing to hand over), which
+/// asks a running window to come forward.
+pub fn is_bare(per_run: bool, files: &[String], links: &[String]) -> bool {
+    !per_run && !hands_over(files, links)
+}
+
 fn send(endpoint: &Endpoint, handed: Handed) -> bool {
     let Ok(token) = std::fs::read_to_string(&endpoint.token) else { return false };
     let request = request_line(token.trim(), &handed);
@@ -209,6 +247,7 @@ fn request_line(token: &str, handed: &Handed) -> String {
         Handed::Files(files, false) => json!({ "token": token, "files": files }),
         Handed::Files(files, true) => json!({ "token": token, "read_only_files": files }),
         Handed::Links(links) => json!({ "token": token, "links": links }),
+        Handed::Raise => json!({ "token": token, "raise": true }),
     }
     .to_string()
 }
@@ -311,6 +350,7 @@ fn serve(stream: Stream, token: &str, sink: &Sink, open: &AtomicBool) {
                 let handed = match handed {
                     Handed::Files(files, read_only) => Handed::Files(valid_files(&files), read_only),
                     Handed::Links(links) => Handed::Links(valid_links(&links)),
+                    Handed::Raise => Handed::Raise,
                 };
                 if !matches!(&handed, Handed::Files(list, _) | Handed::Links(list) if list.is_empty()) {
                     sink(handed);
@@ -374,6 +414,7 @@ pub fn start(settings: Option<&Path>, ctx: &egui::Context) {
         match handed {
             Handed::Files(files, read_only) => hold(files, read_only),
             Handed::Links(links) => hold_links(links),
+            Handed::Raise => {}
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -708,6 +749,7 @@ mod tests {
         let sink: Sink = Arc::new(move |handed: Handed| match handed {
             Handed::Links(links) => sink_got.lock().unwrap().extend(links),
             Handed::Files(..) => panic!("a link arrived as a file"),
+            Handed::Raise => panic!("a link arrived as a raise"),
         });
         assert!(listen(&endpoint, sink));
         let link = "solidcraft://workshop/model/bherbruck/wall-mount-shelf-bracket@1.2.0".to_string();
@@ -719,6 +761,76 @@ mod tests {
         );
         assert_eq!(parse_request(r#"{"token":"t","links":["a"],"files":["/a.sc"]}"#, "t"), Err("files and links together"));
         assert_eq!(valid_links(&[link.clone(), "https://workshop.solidcraft.io/model/a/b".into()]), vec![link]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_bare_launch_raises_the_running_instance() {
+        let dir = temp("raise");
+        let endpoint = Endpoint::in_settings(&dir).unwrap();
+        let seen: Arc<Mutex<Vec<Handed>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink_seen = seen.clone();
+        let sink: Sink = Arc::new(move |handed: Handed| sink_seen.lock().unwrap().push(handed));
+        assert!(listen(&endpoint, sink));
+        assert!(forward_raise(&endpoint), "a bare launch must reach the running instance");
+        for _ in 0..200 {
+            if !seen.lock().unwrap().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(*seen.lock().unwrap(), vec![Handed::Raise], "the window takes the raise and opens nothing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_raise_request_names_no_files() {
+        assert_eq!(parse_request(r#"{"token":"t","raise":true}"#, "t"), Ok(Handed::Raise));
+        assert_eq!(parse_request(r#"{"token":"x","raise":true}"#, "t"), Err("wrong token"));
+        assert_eq!(parse_request(r#"{"token":"t","raise":true,"files":["/a.sc"]}"#, "t"), Err("a raise names no files"));
+        assert_eq!(parse_request(r#"{"token":"t","raise":"yes"}"#, "t"), Err("not a request"));
+        assert_eq!(parse_request(&request_line("t", &Handed::Raise), "t"), Ok(Handed::Raise));
+        let raised: Value = serde_json::from_str(&request_line("t", &Handed::Raise)).unwrap();
+        assert_eq!(raised, json!({"token": "t", "raise": true}));
+        assert!(accepted("ok raise\n", OK_RAISE));
+        assert!(!accepted("ok\n", OK_RAISE), "an older instance's plain answer takes no raise");
+        assert!(!accepted("refused: no files\n", OK_RAISE));
+    }
+
+    #[test]
+    fn a_launch_with_an_option_and_no_file_opens_its_own_window() {
+        // `solidcraft --view sketch`: neither a raise nor a hand-off, so the launch never ends early.
+        let none: Vec<String> = Vec::new();
+        assert!(!is_bare(true, &none, &none));
+        assert!(!hands_over(&none, &none));
+        // A bare launcher click asks for a raise; a file or a link is handed over.
+        assert!(is_bare(false, &none, &none));
+        assert!(hands_over(&["a.sc".to_string()], &none));
+        assert!(hands_over(&none, &["solidcraft://workshop/model/a/b@1.0.0".to_string()]));
+        assert!(!is_bare(false, &["a.sc".to_string()], &none));
+    }
+
+    #[test]
+    fn a_bare_launch_with_no_instance_starts_normally() {
+        use interprocess::local_socket::{ListenerOptions, prelude::*};
+        let dir = temp("raise-nobody");
+        let endpoint = Endpoint::in_settings(&dir).unwrap();
+        let started = std::time::Instant::now();
+        assert!(!forward_raise(&endpoint), "no token and no socket");
+        assert!(started.elapsed() < ANSWER_WITHIN);
+        // `serve` as it was before the raise request asks for files, so it refuses and this launch
+        // starts a window of its own.
+        std::fs::write(&endpoint.token, "t").unwrap();
+        let listener = ListenerOptions::new().name(endpoint.name().unwrap()).try_overwrite(true).create_sync().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line);
+                let _ = writeln!(reader.get_mut(), "refused: no files");
+            }
+        });
+        assert!(!forward_raise(&endpoint), "an instance from before the request refuses it");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

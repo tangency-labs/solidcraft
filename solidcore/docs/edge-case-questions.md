@@ -77,7 +77,7 @@ spline's top loop (`blend.rs::chamfer_sides_impl`, #23818), roll-over corners
 
 **Who answers it on their own.**
 - Three copies of the widest gap: `blend/seam_pieces.rs::widest_gap_middle`,
-  `offset/shell_seams.rs::widest_gap` and `solidcore-step/src/topology/swept.rs::widest_gap`.
+  `topology/brep/seam_turn.rs::widest_gap` and `solidcore-step/src/topology/swept.rs::widest_gap`.
 - Booleans fix near-seam cases inside proto-topology instead of turning the seam:
   `topology/proto_topology/p2.rs::combine_proto_edge` (#19638),
   `p3.rs::split_intersecting_proto_edges_with_boxes` (#23047),
