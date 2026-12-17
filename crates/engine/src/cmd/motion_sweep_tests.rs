@@ -119,13 +119,18 @@ fn parts_touching_at_the_start_stop_it_only_passing_into_each_other() {
     assert!(num(&r["stopped_at"]).abs() < 0.01, "{r}");
 }
 
-#[test]
-fn an_undecided_midpoint_keeps_the_proved_sweep_contact() {
+fn a_slider_touching_its_wall() -> Session {
     let mut s = Session::default();
     block(&mut s, "Wall", [0.0, 0.0, 0.0], [100.0, 100.0, 100.0]);
     block(&mut s, "Slide", [100.0, 20.0, 20.0], [100.0, 100.0, 100.0]);
     let at = json!({"occurrence": 0, "point": [0, 0, 0], "z": [1, 0, 0]});
     run(&mut s, "joint.as_built", json!({"type": "slider", "a": 0, "b": "Slide", "at": at, "name": "Rail"}));
+    s
+}
+
+#[test]
+fn an_undecided_midpoint_keeps_the_proved_sweep_contact() {
+    let mut s = a_slider_touching_its_wall();
     // At the flush start the depth bracket is [0, touch]. The two boxes'
     // depth equals their x overlap. At 3 * touch it definitely grew by more
     // than touch. At the midpoint it lies inside the possible margin.
@@ -138,6 +143,13 @@ fn an_undecided_midpoint_keeps_the_proved_sweep_contact() {
     assert_eq!(fine["stopped_by"], coarse["stopped_by"], "{fine}");
     assert_eq!(fine["stopped_at"], 0.0, "{fine}");
     assert_eq!(fine["budget_ran_out"], "bisections", "{fine}");
+}
+
+#[test]
+fn find_limits_refuses_a_contact_it_cannot_refine() {
+    let mut s = a_slider_touching_its_wall();
+    let error = s.execute("joint.find_limits", &json!({"joint": "Rail", "step": 10, "refine": 1e-6})).unwrap_err();
+    assert!(error.to_string().contains("the contact depth bounds do not decide whether the overlap increased"), "{error}");
 }
 
 /// A limit stops the door well short of `to`: the samples are still as fine as the motion up to
