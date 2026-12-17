@@ -586,7 +586,10 @@ pub(crate) fn certificate_faces<'a>(
             // or a G^n section, takes more: "a face that is a blend by its definition:
             // only a round of one radius is certified on it, and only on a round of one
             // radius between NURBS faces" (WR-714)
-            let enclosed = order == 1 && !has_law && definition_enclosable(face);
+            // (T-7073) a chamfer's chord (order 0) takes fewer of the face's partials than a
+            // round of one radius, and a chamfer held at every station (its offsets set by the
+            // feet's normals, no law curve) is certified on it too
+            let enclosed = order <= 1 && !has_law && definition_enclosable(face);
             if !enclosed {
                 return Err(SolidError::blend(
                     OP,
@@ -2259,7 +2262,9 @@ impl GnSectionFsg {
         };
         let mut sampled_before: std::collections::HashMap<u64, GnStation> =
             std::collections::HashMap::new();
-        let ([n0, n1], mut defs) = certificate_faces(k, faces, self.order, law.is_some())?;
+        // a radius law along the leader, not the setbacks held at the feet (T-7073)
+        let curve_law = matches!(law, Some(GnLaw::Curve { .. }));
+        let ([n0, n1], mut defs) = certificate_faces(k, faces, self.order, curve_law)?;
         let any_defs = defs.faces.iter().any(Option::is_some);
         let face_n = [&n0, &n1];
         let leader = NurbsCurve::of(center)?;

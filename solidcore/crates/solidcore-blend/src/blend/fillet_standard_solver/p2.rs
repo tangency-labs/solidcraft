@@ -3759,7 +3759,10 @@ impl super::p1::LinearCrossSectionFsg {
                 | SurfaceKind::SurfOfExtrusion(_)
                 | SurfaceKind::Cone(_)
                 | SurfaceKind::Sphere(_)
-                | SurfaceKind::Torus(_) => planes = false,
+                | SurfaceKind::Torus(_)
+                // (T-7073) a round's face by its definition: certified as a support of a
+                // chamfer's chord (`certificate_faces`)
+                | SurfaceKind::ProceduralBlend(_) => planes = false,
                 _ => return Ok(None),
             }
         }

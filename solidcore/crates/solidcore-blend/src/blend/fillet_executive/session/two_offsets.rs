@@ -621,7 +621,8 @@ fn shares_a_face_with_another(
 
 /// Whether both faces of edge `id` are of a kind a chamfer held station by station is built
 /// between (`LinearCrossSectionFsg::definition_surface`'s supports: planes, B-splines,
-/// revolved and extruded surfaces, cones, spheres and tori). A face with no surface is not.
+/// revolved and extruded surfaces, cones, spheres, tori and rounds' faces by their
+/// definitions). A face with no surface is not.
 ///
 /// # Errors
 ///
@@ -641,6 +642,7 @@ fn station_supports(b: &crate::Brep, id: EdgeId) -> Result<bool> {
                 | SurfaceKind::Cone(_)
                 | SurfaceKind::Sphere(_)
                 | SurfaceKind::Torus(_)
+                | SurfaceKind::ProceduralBlend(_)
         ) {
             return Ok(false);
         }
@@ -1320,8 +1322,8 @@ impl FilletSession<'_> {
                     })?;
                     // the station-by-station chamfer's surface is built only between faces the
                     // section's definition takes (`definition_surface`: planes, B-splines,
-                    // revolved, extruded, cones, spheres and tori); on any other (a round's
-                    // face) the chain keeps its one offset, as before
+                    // revolved, extruded, cones, spheres, tori and rounds' faces); on any other
+                    // the chain keeps its one offset, as before
                     if !station_supports(target, id)? {
                         runs_out = true;
                         break;
