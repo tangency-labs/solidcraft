@@ -6,7 +6,7 @@
 //! Starting any `pipe_route.*` command from the ribbon or the command search opens it.
 
 use serde_json::{Value, json};
-use solidcraft_panel_layout::form::CardDelete;
+use solidcraft_ui_intent::form::CardDelete;
 
 use crate::SolveApp;
 use crate::dialogs::tool_body::ToolBody;
