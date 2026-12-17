@@ -149,12 +149,70 @@ impl BodySetup {
     }
 }
 
-/// Tessellate `body` for contact checks and measure how thin it is.
-fn contact_mesh(body: &solidcraft_doc::ModelBody, setup: BodySetup) -> Result<ContactMesh> {
+/// Most vertices plus four per triangle in one body's contact mesh.
+const MAX_MESH_SIZE: usize = 200_000;
+
+/// Words every refusal of a body too finely meshed to check starts its reason with, after the
+/// body's name and place; the callers that add their own advice leave these alone, since the
+/// message already says what to change on that body.
+pub(super) const TOO_FINELY_MESHED: &str = "is too finely meshed for a ";
+
+#[cfg(test)]
+thread_local! {
+    /// The triangle limit, lowered by tests to refuse a small body.
+    static TRIANGLE_LIMIT: Cell<usize> = const { Cell::new(MAX_TRIANGLES) };
+}
+
+/// Lowers the triangle limit on this thread for `f`.
+#[cfg(test)]
+pub(super) fn with_triangle_limit<T>(limit: usize, f: impl FnOnce() -> T) -> T {
+    let old = TRIANGLE_LIMIT.with(|l| l.replace(limit));
+    let out = f();
+    TRIANGLE_LIMIT.with(|l| l.set(old));
+    out
+}
+
+fn triangle_limit() -> usize {
+    #[cfg(test)]
+    return TRIANGLE_LIMIT.with(Cell::get);
+    #[cfg(not(test))]
+    MAX_TRIANGLES
+}
+
+/// Most faces a too-finely-meshed refusal names.
+const NAMED_FACES: usize = 3;
+
+/// Why `mesh` of body `name` (placed at `place`) is too big to check, naming its counts, the
+/// limits, the chord it was meshed to and the faces with the most triangles.
+fn too_finely_meshed(setup: BodySetup, name: &str, place: &str, mesh: &Mesh, chord: f64, limit: usize) -> crate::EngineError {
+    let (triangles, vertices) = (mesh.triangles.len(), mesh.positions.len());
+    let size = vertices.saturating_add(triangles.saturating_mul(4));
+    let mut per_face: BTreeMap<u32, usize> = BTreeMap::new();
+    for face in &mesh.tri_face {
+        *per_face.entry(*face).or_default() += 1;
+    }
+    let mut faces: Vec<(u32, usize)> = per_face.into_iter().collect();
+    faces.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let faces = faces.iter().take(NAMED_FACES).map(|(face, n)| format!("face {face}: {n}")).collect::<Vec<_>>().join(", ");
+    let faces = if faces.is_empty() { String::new() } else { format!("; most triangles on {faces}") };
+    let what = match setup {
+        BodySetup::Sweep => "contact sweep",
+        BodySetup::Route => "route check",
+    };
+    let msg = format!(
+        "body `{name}` in {place} {TOO_FINELY_MESHED}{what}: meshed to a chord of {chord:.4} mm it has {triangles} triangles (at most {limit}) and {vertices} vertices (vertices plus 4 per triangle: {size}, at most {MAX_MESH_SIZE}){faces}. A sliver or very small feature on this body is the usual cause, such as a part poking a fraction of a millimetre through a face: make it flush or cut it back, or leave this part out of the {what}"
+    );
+    setup.refused(&msg, &msg)
+}
+
+/// Tessellate `body` (placed at `place`, for messages) for contact checks and measure how thin
+/// it is.
+fn contact_mesh(body: &solidcraft_doc::ModelBody, setup: BodySetup, place: &dyn Fn() -> String) -> Result<ContactMesh> {
     let tolerance = (body.body.size() * 1e-3).max(1e-3);
     let mesh = body.body.mesh(&solidcraft_kernel::MeshTolerance::chord(tolerance))?;
-    if mesh.triangles.len() > MAX_TRIANGLES || mesh.positions.len().saturating_add(mesh.triangles.len().saturating_mul(4)) > 200_000 {
-        return Err(setup.refused("body exceeds contact sweep tessellation budget", "body exceeds the route check tessellation budget"));
+    let limit = triangle_limit();
+    if mesh.triangles.len() > limit || mesh.positions.len().saturating_add(mesh.triangles.len().saturating_mul(4)) > MAX_MESH_SIZE {
+        return Err(too_finely_meshed(setup, &body.name, &place(), &mesh, tolerance, limit));
     }
     let extent = mesh.bounds().size();
     // Whole-body widths along bounded distinct facet normals catch tilted
@@ -379,7 +437,11 @@ fn bodies_under(s: &Session, members: &BTreeSet<u64>, step: &mut f64, setup: Bod
                 let made = match known {
                     Some(made) => made,
                     None => {
-                        let made = contact_mesh(body, setup)?;
+                        let place = || match path.as_slice() {
+                            [] => "the root component".to_string(),
+                            path => format!("`{}`", solidcraft_doc::project::path_label(&doc, path)),
+                        };
+                        let made = contact_mesh(body, setup, &place)?;
                         if let (Some(k), Ok(mut cache)) = (key, s.contact_meshes.lock()) {
                             if cache.0.len() >= MAX_CACHED_MESHES {
                                 cache.0.clear();
