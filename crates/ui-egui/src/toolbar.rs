@@ -717,6 +717,11 @@ impl FileAction {
             Self::Command(command) => app.start(command),
             Self::OpenRecent(path) => crate::home::open_recent(app, path),
             Self::ClearRecent => {
+                // Forgotten one by one, as "Remove from list" does: the web build lists its stored
+                // designs again after each reload unless the user removed them.
+                for path in app.home.recent.clone() {
+                    app.home.forget(&path);
+                }
                 app.home.recent.clear();
                 app.home.opened_at.clear();
             }
@@ -4676,6 +4681,19 @@ mod header_report_tests {
         h.app.issue_report.draft = None;
         assert!(FileAction::Undo.enabled(&h.app) && FileAction::Settings.enabled(&h.app) && FileAction::Quit.enabled(&h.app));
         assert!(crate::help::available(&h.app, "shortcuts"));
+    }
+
+    /// A host that lists its stored designs again after a reload (the web build) must not list the
+    /// ones the user cleared: each is remembered as removed, as "Remove from list" does.
+    #[test]
+    fn clearing_the_recent_designs_removes_each_for_good_like_remove_from_list() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.recent = vec!["/opfs/a.sc".into(), "/opfs/b.sc".into()];
+        FileAction::ClearRecent.run(&mut h.app);
+        assert!(h.app.home.recent.is_empty());
+        assert!(h.app.home.forgotten.contains("/opfs/a.sc") && h.app.home.forgotten.contains("/opfs/b.sc"), "{:?}", h.app.home.forgotten);
+        h.app.home.add_recent("/opfs/a.sc");
+        assert!(!h.app.home.forgotten.contains("/opfs/a.sc") && h.app.home.forgotten.contains("/opfs/b.sc"));
     }
 
     #[test]
