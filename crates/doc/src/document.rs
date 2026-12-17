@@ -6431,7 +6431,8 @@ pub struct Feature {
     /// first splits a body: the largest piece keeps the name, and the next command that pins body
     /// names (not a drag or deferred evaluation) stores its key here, after which the name stays on
     /// that piece. `None` on older cuts and other features, and for a body split only after the
-    /// record was stored: their pieces are ordered by their faces alone.
+    /// record was stored: their pieces are ordered by their faces alone. So are those of a body
+    /// whose entry the record could not tell apart from another body's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name_kept_by: Option<Vec<(u64, String)>>,
     /// A Frame Member's tube faces are named by the section segment or cap each was built from

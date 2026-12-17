@@ -2249,6 +2249,17 @@ fn a_cut_through_two_bodies_keeps_each_name_on_its_own_larger_piece() {
     ids.sort();
     assert_eq!(ids, [a.min(b), a.max(b)], "{record:?}");
     assert!(record.iter().all(|(_, key)| !key.contains("#[")), "{record:?}");
+    // The two keys differ, and each body's pieces hold both: matched against the whole record,
+    // either body could take the other's key.
+    let [(_, first), (_, second)] = record.as_slice() else { panic!("{record:?}") };
+    assert_ne!(first, second);
+    let faces = |names: [&str; 2]| -> Vec<String> {
+        names.iter().flat_map(|n| solidcraft_doc::naming::face_names(s.model.state().body(n).unwrap()).iter().cloned().collect::<Vec<_>>()).collect()
+    };
+    for family in [["A", "A (1)"], ["B", "B (1)"]] {
+        let held = faces(family);
+        assert!(held.contains(first) && held.contains(second), "{family:?}: {record:?} {held:?}");
+    }
     // `A` made 12 tall: the cut is evaluated again from its record.
     run(&mut s, "timeline.edit", json!({"feature": "A", "set": {"height": "12"}}));
     assert!(has_volume(&s, "A", 1200.0) && has_volume(&s, "B", 900.0), "{} {}", volume_of(&s, "A"), volume_of(&s, "B"));
@@ -2259,6 +2270,53 @@ fn a_cut_through_two_bodies_keeps_each_name_on_its_own_larger_piece() {
     assert!((model_volume(&again, "B") - 900.0).abs() < 1e-6, "{}", model_volume(&again, "B"));
     let reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     assert!(has_volume(&reopened, "A", 1200.0) && has_volume(&reopened, "B", 900.0), "{} {}", volume_of(&reopened, "A"), volume_of(&reopened, "B"));
+}
+
+/// #29302: two bodies one feature made, cut alike, cannot be told apart by the record. A first cut
+/// (`Slab1`, z 5 to 6) takes the tops off a plate's two posts, so `Plate (1)` and `Plate (2)` are
+/// both its bodies; a second cut (`Slab2`, z 17 to 18) splits each top into a 6 x 10 x 11 = 660 mm³
+/// piece and a 6 x 10 x 2 = 120 mm³ one, and the faces it made on the two tops have the same
+/// names. Both tops keep the face order (the 120 mm³ piece, `+z` before `-z`) and record nothing,
+/// so the names stay where they are after an upstream edit and evaluated again without the cache.
+/// Choosing by size first, the next evaluation fell back to the face order and moved the names.
+#[test]
+fn bodies_a_cut_cannot_tell_apart_by_its_record_keep_the_face_order() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 10, "height": 2, "body_name": "Plate", "name": "Plate"}));
+    for (k, x) in [2, 22].into_iter().enumerate() {
+        let name = format!("Post{}", k + 1);
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [x, 0, 1], "length": 6, "width": 10, "height": 19, "operation": "join", "targets": ["Plate"], "name": name}),
+        );
+    }
+    for (name, z) in [("Slab1", 5), ("Slab2", 17)] {
+        let targets = if name == "Slab1" { json!(["Plate"]) } else { json!(["Plate (1)", "Plate (2)"]) };
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [-5, -5, z], "length": 40, "width": 20, "height": 1, "operation": "cut", "targets": targets, "name": name}),
+        );
+    }
+    let tops = |s: &Session| [volume_of(s, "Plate (1)"), volume_of(s, "Plate (2)")];
+    // 30 x 10 x 2 + 2 x (6 x 10 x 3) = 960 mm³.
+    assert!(has_volume(&s, "Plate", 960.0), "{}", volume_of(&s, "Plate"));
+    assert!(has_volume(&s, "Plate (1)", 120.0) && has_volume(&s, "Plate (2)", 120.0), "{:?}", tops(&s));
+    let record = s.doc.features.iter().find(|f| f.name == "Slab2").and_then(|f| f.name_kept_by.clone());
+    assert_eq!(record, Some(vec![]));
+    // The plate made 3 thick: 900 + 2 x (6 x 10 x 2) = 1,140 mm³; both cuts are evaluated again.
+    run(&mut s, "timeline.edit", json!({"feature": "Plate", "set": {"height": "3"}}));
+    assert!(has_volume(&s, "Plate", 1140.0), "{}", volume_of(&s, "Plate"));
+    assert!(has_volume(&s, "Plate (1)", 120.0) && has_volume(&s, "Plate (2)", 120.0), "{:?}", tops(&s));
+    let mut again = solidcraft_doc::Model::new();
+    again.no_cache = true;
+    again.evaluate(&s.doc);
+    for name in ["Plate (1)", "Plate (2)"] {
+        assert!((model_volume(&again, name) - 120.0).abs() < 1e-6, "{name}: {}", model_volume(&again, name));
+    }
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert!(has_volume(&reopened, "Plate (1)", 120.0) && has_volume(&reopened, "Plate (2)", 120.0), "{:?}", tops(&reopened));
 }
 
 /// #29302: a design saved rolled back to before a cut whose record is still empty, with a body
