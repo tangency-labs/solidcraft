@@ -81,6 +81,8 @@ pub(crate) struct Counts {
     /// Kernel intersection booleans run by [`super::hole_run_on_clearing`].
     pub run_on_intersects: usize,
     pub tight_boxes: usize,
+    /// Measurements of the bodies beside a modelled thread ([`super::with_overlapping_bodies`]).
+    pub thread_searches: usize,
     pub blends: usize,
     pub fit_searches: usize,
     pub classifications: usize,
@@ -153,6 +155,7 @@ thread_local! {
             run_on_frames: 0,
             run_on_intersects: 0,
             tight_boxes: 0,
+            thread_searches: 0,
             blends: 0,
             fit_searches: 0,
             classifications: 0,
@@ -376,6 +379,7 @@ pub(crate) fn add(delta: Counts) {
         run_on_frames,
         run_on_intersects,
         tight_boxes,
+        thread_searches,
         blends,
         fit_searches,
         classifications,
@@ -429,6 +433,7 @@ pub(crate) fn add(delta: Counts) {
         c.run_on_frames += run_on_frames;
         c.run_on_intersects += run_on_intersects;
         c.tight_boxes += tight_boxes;
+        c.thread_searches += thread_searches;
         c.blends += blends;
         c.fit_searches += fit_searches;
         c.classifications += classifications;
@@ -19273,94 +19278,26 @@ fn many_screws_design(count: usize) -> Document {
     doc
 }
 
-/// Run by hand (`--ignored --nocapture`): the drives of a design with many modelled threads, as a
-/// production assembly has them. A still part and a turned part each carry plates with screws
-/// standing in them; the root part cuts into the turned part, drills the plates and tapers the
-/// screws' threads, all after the parts they read. Prints, per drive, what was built again.
+/// A modelled thread measures the bodies beside it once for the bodies it measured: a drive to a
+/// pose it has been at, which the cache serves, measures none again. The measurement is made
+/// where a thread is fingerprinted, keyed and has its placements read, and was made at each of
+/// them for every thread, so that a design with a thread for each screw cost its threads times its
+/// bodies on every drive, however much of it the cache served.
 #[test]
-#[ignore]
-fn probe_33792_many_screws_in_plates() {
-    let doc = many_screws_design(6);
-    let screws = 12;
-    let doc = Arc::new(doc);
-    for run in 0..3 {
-        let mut doc = doc.clone();
-        let mut model = Model::new();
-        let first = counted(|| assert!(model.evaluate_shared(&doc)));
-        let errs = model.results.iter().filter(|r| r.error.is_some()).count();
-        eprintln!("PROBE run {run}: first evaluation: threads cut {}, errors {errs}, features {}", first.thread_cuts, model.results.len());
-        for deg in [20.0, 45.0, 0.0, 20.0, 45.0, 0.0] {
-            let before: Vec<_> = model.results.iter().map(|r| (r.id, Arc::as_ptr(&r.state))).collect();
-            let t = std::time::Instant::now();
-            let work = counted(|| assert!(turn_joint(&mut doc, &mut model, deg)));
-            let ms = t.elapsed().as_secs_f64() * 1e3;
-            let (mut changed, mut threads) = (0, 0);
-            for (r, (id, p)) in model.results.iter().zip(&before) {
-                if r.id != *id || Arc::as_ptr(&r.state) != *p {
-                    changed += 1;
-                    if doc.feature(r.id).is_some_and(|f| matches!(f.kind, FeatureKind::Thread { .. })) {
-                        threads += 1;
-                    }
-                }
-            }
-            eprintln!(
-                "PROBE run {run} deg {deg}: {ms:.1} ms, thread cuts {}, states changed {changed} (threads {threads} of {}), recomputed {}, restored {}",
-                work.thread_cuts,
-                screws,
-                model.last_recomputed,
-                model.last_restored
-            );
-        }
+fn a_drive_to_a_pose_the_cache_serves_measures_no_thread_neighbours_again() {
+    let mut doc = Arc::new(many_screws_design(3));
+    let mut model = Model::new();
+    assert!(model.evaluate_shared(&doc));
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    let threads = doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::Thread { .. })).count();
+    assert_eq!(threads, 6);
+    for deg in [20.0, 45.0, 0.0] {
+        assert!(turn_joint(&mut doc, &mut model, deg));
     }
-}
-
-/// Run by hand: what a fully cached drive costs as the design grows, and what the neighbour search
-/// of a modelled thread costs on its own.
-#[test]
-#[ignore]
-fn probe_33792_neighbour_cost() {
-    for n in [3, 6, 12, 24] {
-        let doc = Arc::new(many_screws_design(n));
-        let mut doc = doc;
-        let mut model = Model::new();
-        assert!(model.evaluate_shared(&doc));
-        let st = model.state();
-        let thread = doc.features.iter().find(|f| matches!(f.kind, FeatureKind::Thread { .. })).unwrap();
-        let FeatureKind::Thread { target_bodies, designation, .. } = &thread.kind else { unreachable!() };
-        let time = |label: &str, reps: u32, mut f: Box<dyn FnMut()>| {
-            let t = std::time::Instant::now();
-            for _ in 0..reps {
-                f();
-            }
-            eprintln!("PROBE n={n} bodies={} {label}: {:.4} ms each", st.bodies.len(), t.elapsed().as_secs_f64() * 1e3 / f64::from(reps));
-        };
-        {
-            let (st, thread, targets) = (st.clone(), thread.clone(), target_bodies.clone());
-            time("thread_neighbours", 200, Box::new(move || {
-                std::hint::black_box(thread_neighbours(&st, &thread, &targets));
-            }));
-        }
-        {
-            let d = designation.clone().unwrap();
-            time("read_thread+span", 200, Box::new(move || {
-                std::hint::black_box(crate::read_thread(&d).ok().and_then(|t| t.span(false).ok()));
-            }));
-        }
-        for deg in [20.0, 45.0, 0.0] {
-            assert!(turn_joint(&mut doc, &mut model, deg));
-        }
-        for round in 0..3 {
-            for deg in [20.0, 45.0, 0.0] {
-                let t = std::time::Instant::now();
-                let work = counted(|| assert!(turn_joint(&mut doc, &mut model, deg)));
-                eprintln!(
-                    "PROBE n={n} round {round} deg {deg}: {:.1} ms, tight boxes {}, thread cuts {}, recomputed {}",
-                    t.elapsed().as_secs_f64() * 1e3,
-                    work.tight_boxes,
-                    work.thread_cuts,
-                    model.last_recomputed
-                );
-            }
-        }
+    for deg in [20.0, 45.0, 0.0, 45.0, 20.0] {
+        let work = counted(|| assert!(turn_joint(&mut doc, &mut model, deg)));
+        assert_eq!(work.thread_cuts, 0, "deg={deg}: {work:?}");
+        assert_eq!(work.thread_searches, 0, "deg={deg}: a pose the cache serves measures no thread's neighbours again: {work:?}");
+        assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold_model(&doc)), "deg={deg}");
     }
 }

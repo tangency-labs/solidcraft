@@ -7976,6 +7976,8 @@ fn with_overlapping_bodies(
     mut read: Vec<usize>,
     naming_box: impl Fn(&ModelBody) -> Option<solidcraft_geom::Aabb3>,
 ) -> Option<Vec<usize>> {
+    #[cfg(test)]
+    cost_tests::count(|c| c.thread_searches += 1);
     let boxes = read.iter().map(|&i| st.bodies.get(i).and_then(&naming_box)).collect::<Option<Vec<_>>>()?;
     let target_count = read.len();
     for (j, b) in st.bodies.iter().enumerate() {
