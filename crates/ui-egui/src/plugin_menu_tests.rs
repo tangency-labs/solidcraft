@@ -6413,7 +6413,13 @@ fn a_plugin_dialog_at_rest_stops_redrawing_on_the_frame_clock() {
     h.app.plugin_menu.listed = vec![listed("cam", vec![form])];
     h.app.plugin_menu.loaded = true;
     open_entry(&mut h.app, 0, 0);
-    h.frames(6);
+    // The form previews, so the dialog first waits for its inputs to stand still: without that
+    // wait the settle check below would pass with nothing to settle.
+    let waiting = (0..6).filter(|_| {
+        h.frame();
+        h.app.preview.busy
+    });
+    assert!(waiting.count() > 0, "the plugin preview waits for its inputs to stand still");
     // Each frame waits for the preview worker's answer, so only the quiet wait counts.
     let busy = (0..30).take_while(|_| {
         h.frames_after_preview(1);
