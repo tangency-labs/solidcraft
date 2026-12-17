@@ -2731,6 +2731,49 @@ fn draft_editor_keeps_a_fixed_plane_in_a_turned_component() {
     assert_eq!(shown(&mut h), before, "OK without a change moved the turned component's draft");
 }
 
+/// The root owns the trim, but the moved sheet owns its fixed plane (#32940). A move of the part
+/// that is not captured yet (`nudged`) places the plane too: the trim read it where the sheet is shown.
+#[test]
+fn trim_editor_keeps_a_fixed_plane_on_a_sheet_in_another_component() {
+    use solidcraft_engine::doc::{apply_point, apply_vector};
+
+    for (turned, nudged) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut h = Harness::new();
+        h.app.run("component.create", json!({"name":"Part","grounded":false})).unwrap();
+        h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"corner":[0,0,0],"body_name":"Block"})).unwrap();
+        h.app.run("surface.offset", json!({"faces":[[20,15,20]],"body":"Block","distance":5,"body_name":"Sheet"})).unwrap();
+        h.app.run("occurrence.move", json!({"occurrence":"Part:1","translate":[50,0,0],"capture":true})).unwrap();
+        if turned {
+            h.app.run("occurrence.move", json!({"occurrence":"Part:1","axis":[0,0,1],"angle":"90 deg","capture":true})).unwrap();
+        }
+        if nudged {
+            h.app.run("occurrence.move", json!({"occurrence":"Part:1","translate":[4,4,0],"capture":false})).unwrap();
+        }
+        let frame = h.app.session.active_component_frame();
+        h.app.run("component.activate", json!({"component":"root"})).unwrap();
+        let origin = apply_point(&frame, Vec3::new(5.0, 0.0, 0.0));
+        let normal = apply_vector(&frame, Vec3::new(1.0, 0.0, 0.0));
+        let keep = apply_point(&frame, Vec3::new(20.0, 15.0, 25.0));
+        let plane = json!({"origin":pt(origin),"normal":pt(normal)});
+        let id = h.app.run("surface.trim", json!({"body":"Sheet","keep":pt(keep),"plane":plane})).unwrap()["feature"].as_u64().unwrap();
+        let area = |h: &mut Harness| {
+            let measured = h.app.run("inspect.measure", json!({})).unwrap();
+            let sheet = measured["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "Sheet").unwrap();
+            sheet["area_mm2"].as_f64().unwrap()
+        };
+        assert!((area(&mut h) - 1050.0).abs() < 1e-5, "new trim: turned {turned}, nudged {nudged}");
+        assert_eq!(!h.app.session.uncaptured_moves().is_empty(), nudged, "turned {turned}: only the nudge is uncaptured");
+        h.app.edit_feature(id);
+        let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        crate::dialogs::roll_marker(&mut h.app, None).unwrap();
+        for (name, sent) in commands {
+            h.app.run(&name, sent.clone()).unwrap_or_else(|e| panic!("{name} {sent}: {e:?}"));
+        }
+        let after = area(&mut h);
+        assert!((after - 1050.0).abs() < 1e-5, "turned {turned}, nudged {nudged}: {after} mm2 after OK");
+    }
+}
+
 /// Trim's kept fixed plane is dropped when another tool is picked, by a click or a box, so
 /// deselecting the replacement does not bring the old plane back.
 #[test]
@@ -3727,6 +3770,37 @@ fn editing_a_coil_in_a_moved_component_uses_the_picked_world_plane() {
         assert!((apply_vector(&frame, local_axis) - Vec3::Z).len() < 1e-9, "the applied axis follows world XY, turned={turned}");
         assert_eq!(h.app.session.world_state().unwrap().bodies[0].mesh().bounds(), bounds, "OK matches the actual world preview");
     }
+}
+
+/// Total length is a solid pattern choice and keeps its value when reopened.
+#[test]
+fn rectangular_pattern_total_length_sends_and_reopens() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"})).unwrap();
+    let mut d = Dialog::for_command(&h.app, "solid.pattern.rectangular").unwrap();
+    d.inputs[0].items = vec![Sel::Body { name: "Block".into() }];
+    d.inputs[1].items = vec![Sel::Axis { name: "X".into(), feature: None }];
+    d.extra.insert("distance1".into(), json!("count_total"));
+    if let Kind::PatternRect { count, extent, .. } = &mut d.kind {
+        *count = "3".into();
+        *extent = "59.74 mm".into();
+    }
+    let commands = apply_commands(&h.app, &d).unwrap();
+    let (id, p) = &commands[0];
+    assert_eq!(p["distance1"], "count_total");
+    assert_eq!(p["extent1"], "59.74 mm");
+    assert!(p.get("spacing1").is_none());
+    h.app.dialog = Some(d);
+    h.settle();
+    assert!(scenario::rect_of("dialog:extent1").is_some());
+    h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+    h.app.run(id, p.clone()).unwrap();
+    let name = h.app.session.doc.features.last().unwrap().name.clone();
+    h.call("ui.editFeature", json!({"feature": name}));
+    h.settle();
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.extra.get("distance1"), Some(&json!("count_total")));
+    assert!(matches!(&d.kind, Kind::PatternRect { count, extent, .. } if count == "3" && extent == "59.74 mm"));
 }
 
 /// Each direction's Distance Type (#8523): the dialog shows the rows that type takes and sends
@@ -6497,4 +6571,21 @@ fn edit_feature_shows_a_plane_at_angles_construction_axis() {
     let id = h.app.session.doc.features.last().unwrap().id;
     let d = crate::dialogs::for_feature(&h.app, id, None).expect("the plane opens for editing");
     assert!(matches!(d.inputs[1].items.as_slice(), [Sel::Axis { .. }]), "{:?}", d.inputs[1].items);
+}
+
+#[test]
+fn rectangular_pattern_total_length_fields_have_distinct_ids() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Block"})).unwrap();
+    let mut d = Dialog::for_command(&h.app, "solid.pattern.rectangular").unwrap();
+    d.inputs[0].items = vec![Sel::Body { name: "Block".into() }];
+    d.inputs[1].items = vec![Sel::Axis { name: "X".into(), feature: None }];
+    d.inputs[2].items = vec![Sel::Axis { name: "Y".into(), feature: None }];
+    d.extra.insert("distance1".into(), json!("count_total"));
+    d.extra.insert("distance2".into(), json!("count_total"));
+    h.app.dialog = Some(d);
+    h.settle();
+    let first = scenario::rect_of("dialog:extent1").unwrap();
+    let second = scenario::rect_of("dialog:extent2").unwrap();
+    assert_ne!(first, second);
 }

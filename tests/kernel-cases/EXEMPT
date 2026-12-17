@@ -47,6 +47,9 @@ assembly.bom.renumber             the bill of materials: its tests in crates/eng
 assembly.constraint.create        assembly placement: tested in joints_relations_tests.rs
 assembly.constraint.edit          assembly placement: tested in joints_relations_tests.rs
 assembly.drag_scope               the window's choice of what a drag moves: no geometry, tested in crates/engine/src/cmd/drag_scope.rs and crates/ui-egui/src/joint_drag.rs
+assembly.intended_contact.add     saved intended contacts: no geometry, tested in crates/engine/src/cmd/interference_tests.rs
+assembly.intended_contact.list    saved intended contacts: no geometry, tested in crates/engine/src/cmd/interference_tests.rs
+assembly.intended_contact.remove  saved intended contacts: no geometry, tested in crates/engine/src/cmd/interference_tests.rs
 assembly.propagate                updates linked designs on disk, no geometry of its own: crates/engine/src/cmd/where_used_tests.rs
 assembly.stability                 read-only statics over the mass properties; closed-form chassis, payload and study cases in crates/engine/tests/unit/cmd/assembly_stability_tests.rs
 bend_note.delete                  bend notes: no geometry, tested in crates/engine/src/cmd/sheet_tests.rs
@@ -261,6 +264,7 @@ edit.restore_checkpoint           undo, redo and checkpoints: an earlier state r
 edit.undo                         undo, redo and checkpoints: an earlier state restored, no new geometry
 engine.commands                   the command registry itself
 engine.describe                   the command registry itself
+engine.script_types               the command registry itself, as TypeScript declarations: crates/engine/src/script_api_tests.rs::script_types_answers_for_named_commands_and_refuses_unknown_ones
 explode.delete                    exploded views: display offsets
 explode.list                      exploded views: display offsets
 expr.evaluate                     expression evaluation
@@ -470,12 +474,17 @@ parameters.delete                 parameter bookkeeping; a value change that reb
 parameters.export                 parameter bookkeeping; a value change that rebuilds is parameters.change, which cases use
 parameters.favorite               parameter bookkeeping; a value change that rebuilds is parameters.change, which cases use
 parameters.graph                  parameter bookkeeping; a value change that rebuilds is parameters.change, which cases use
+parameters.group.assign           parameter organization; parameter_groups_keep_values_and_geometry_through_history in engine tests
+parameters.group.create           parameter organization; parameter_groups_keep_values_and_geometry_through_history in engine tests
+parameters.group.delete           parameter organization; parameter_groups_keep_values_and_geometry_through_history in engine tests
+parameters.group.rename           parameter organization; parameter_groups_keep_values_and_geometry_through_history in engine tests
 parameters.import                 parameter bookkeeping; a value change that rebuilds is parameters.change, which cases use
 parameters.list                   parameter bookkeeping; a value change that rebuilds is parameters.change, which cases use
 parameters.move                   parameter bookkeeping; a value change that rebuilds is parameters.change, which cases use
 parameters.name_driven            parameter bookkeeping: names a driven dimension; tested in crates/engine/src/cmd/parameters_tests.rs
 parameters.rename                 parameter bookkeeping; a value change that rebuilds is parameters.change, which cases use
 parameters.users                  parameter bookkeeping; a value change that rebuilds is parameters.change, which cases use
+parts.hole_size                   a read-only size for a hole in a family, tested in crates/engine/src/cmd/parts.rs
 parts.library                     a listing of the parts library
 parts.seats                       read-only bore seat frames from the current model
 plugin.check                      plugins: checks a package's manifest and component without running it, no geometry; crates/engine/src/plugin/tests.rs
@@ -866,7 +875,7 @@ view.toolbar_reset_all            toolbar preferences: crates/ui-egui/src/toolba
 view.top                          the view: camera, layout, display
 view.visual_style                 the view: camera, layout, display
 view.zoom_mode                    the view: camera only: crates/ui-egui/src/nav_mode_tests.rs
-weld.create                       a weld record; its beads are built by the weld builders, graded in crates/feature-weld/src/weld_*_tests.rs, and laid on the model in crates/engine/src/tests.rs
+weld.create                       a weld record; its beads are built by the weld builders, graded in crates/feature-weld/src/weld_*_tests.rs, and shown apart from the model's bodies in crates/engine/src/tests.rs
 weld.delete                       removes a weld graphic record: crates/engine/src/tests.rs
 weld.edit                         sets the manufacturing data of weld records, no geometry: crates/engine/src/schema/weld.rs::tests::weld_edit_sets_the_data_of_several_welds_at_once
 weld.execution_class              the design's EN 1090-2 class, a record, no geometry: crates/engine/src/schema/weld.rs::tests::weld_execution_class_is_set_read_undone_cleared_and_saved
