@@ -37,7 +37,7 @@ Declare docked panels through `runtime.ui` and return the same declarations from
 component's describe export. Both a `button` and each `toolbar` item may set `enabled` to
 `true`, `false`, or a panel-data binding such as `{"bind": "/picked"}`. Omission keeps
 existing buttons enabled. A binding enables the button only when its value is boolean
-`true`; missing values, other types and invalid paths disable it. Disabled buttons use
+`true`; anything else disables it. Disabled buttons use
 the host's disabled style and clicks run no entry. Set `/picked` with `ui.set-data` using
 `flag(true)` or `flag(false)` as the selection changes. Set `min_host_version` to a host
 that supports the field; older hosts refuse it. For typed declarations, use the current WIT's
