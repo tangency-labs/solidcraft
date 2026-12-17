@@ -3400,6 +3400,31 @@ fn motion_study_easings_and_step_t_curve_formulas_drive_and_round_trip() {
 }
 
 #[test]
+fn shortening_a_study_below_its_configuration_or_parameter_keys_is_refused() {
+    let mut s = slider_and_hinge_with_params();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "parameters.add", json!({"name": "len", "expression": "10 mm"}));
+    run(&mut s, "config.configure", json!({"params": ["stroke", "len"]}));
+    run(&mut s, "config.row", json!({"name": "Compact", "values": {"param:stroke": "12 mm", "param:len": "10 mm"}}));
+    run(&mut s, "config.row", json!({"name": "Extended", "values": {"param:stroke": "40 mm", "param:len": "20 mm"}}));
+    run(
+        &mut s,
+        "motion.study",
+        json!({"name": "Modes", "steps": 10, "configs": [{"step": 0, "config": "Compact"}, {"step": 6, "config": "Extended"}],
+            "params": [{"step": 8, "name": "len", "value": "30 mm"}]}),
+    );
+    // A new study may not key a step past its end; neither may a shorter one keep such a key.
+    let e = s.execute("motion.study", &json!({"study": "Modes", "steps": 7})).unwrap_err().to_string();
+    assert!(e.contains("parameter key step 8 exceeds study steps (7)"), "{e}");
+    let e = s.execute("motion.study", &json!({"study": "Modes", "steps": 4})).unwrap_err().to_string();
+    assert!(e.contains("exceeds study steps (4)"), "{e}");
+    assert_eq!(s.doc.assembly.studies[0].steps, 10);
+    // Dropping the keys together with the new length is fine.
+    run(&mut s, "motion.study", json!({"study": "Modes", "steps": 4, "configs": [{"step": 0, "config": "Compact"}], "params": []}));
+    assert_eq!(s.doc.assembly.studies[0].steps, 4);
+}
+
+#[test]
 fn motion_study_config_and_param_keys_drive_models_export_and_preserve_doc() {
     let mut s = slider_and_hinge_with_params();
     run(&mut s, "component.activate", json!({"component": "root"}));
