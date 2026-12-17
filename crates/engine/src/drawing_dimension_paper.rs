@@ -336,7 +336,7 @@ pub fn paper_group(
 ) -> Option<OnPaper> {
     let set = |text: Option<&str>| Text::set(text, text_height_mm, lettering, &TextStyle::default());
     let text = || set_dimension_text(resolved, lettering, text_height_mm);
-    laid_out(dimension, resolved, frame, rotation, breaks, group, text_direction, shape, text_height_mm, &set, &text)
+    laid_out(dimension, resolved, frame, rotation, breaks, group, ends, text_direction, shape, text_height_mm, &set, &text)
 }
 
 /// [`paper_group`] with its texts from `set` (a chain's or a set's members', an ordinate set's numbers)
@@ -349,6 +349,7 @@ pub(crate) fn laid_out(
     rotation: f64,
     breaks: Option<&BreakMap>,
     group: LineGroup,
+    ends: [EndStyle; 2],
     text_direction: TextDirection,
     shape: ViewShape<'_>,
     text_height_mm: f64,

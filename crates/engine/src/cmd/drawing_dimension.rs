@@ -861,6 +861,8 @@ struct Ready {
     lettering: PaperFonts,
     text_height_mm: f64,
     direction: TextDirection,
+    /// What its lines end in, as the sheet draws them ([`Drawing::dimension_ends`]).
+    ends: [EndStyle; 2],
 }
 
 impl Ready {
@@ -885,6 +887,7 @@ impl Ready {
             lettering: PaperFonts::new(&d.font, &d.language, false),
             text_height_mm: crate::drawing_dimension_paper::text_height_mm(d, dimension),
             direction: TextDirection::of(d),
+            ends: d.dimension_ends(dimension),
         })
     }
 
@@ -1212,7 +1215,20 @@ impl DimensionDrag {
         };
         let text = || self.text.clone();
         let (on, shape) = (&r.on, ShapeNow::shape(r.shape.as_ref()));
-        laid_out(dimension, &r.read, &on.frame, on.rotation, on.breaks.as_ref(), on.line_group, r.direction, shape, r.text_height_mm, &set, &text)
+        laid_out(
+            dimension,
+            &r.read,
+            &on.frame,
+            on.rotation,
+            on.breaks.as_ref(),
+            on.line_group,
+            r.ends,
+            r.direction,
+            shape,
+            r.text_height_mm,
+            &set,
+            &text,
+        )
     }
 
     /// Where a drag holds it on the sheet as it is laid out now, or why it has nothing to hold, as
