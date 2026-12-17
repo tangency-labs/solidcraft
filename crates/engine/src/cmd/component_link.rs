@@ -8728,6 +8728,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #33535: a file whose saved model holds a body in another component than the design
+    /// records is shown as saved, by every way a file is opened: nothing is evaluated for it
+    /// (`provisional_from` says it shows a model "without evaluating anything"). The next
+    /// evaluation puts the model right, and a later default-scope cut works as on a fresh one.
+    #[test]
+    fn opening_a_file_with_stale_component_stamps_evaluates_nothing_until_the_next_evaluation() {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "P", "parent": "root", "activate": false}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "One"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [6, 0, 0], "body_name": "Two"}));
+        let part = s.doc.components.iter().find(|c| c.name == "P").map(|c| c.id).unwrap();
+        let mut file = s.model.saved(&s.doc).expect("the model is saved");
+        for body in file.records["model_bodies"].as_array_mut().unwrap() {
+            if body["name"] == "Two" {
+                body["component"] = json!(part);
+            }
+        }
+        let doc = (*s.doc).clone();
+        let opened = [
+            ("provisional_from", Session::provisional_from(doc.clone(), &file).expect("shown")),
+            ("opened", Session::opened(doc.clone(), Some(&file))),
+        ];
+        for (how, mut opened) in opened {
+            assert_eq!(opened.model.last_recomputed, 0, "{how}: nothing is evaluated to show the saved model");
+            assert!(!opened.model.is_current(&opened.doc), "{how}: the stale model does not stand");
+            assert!(opened.model.state().bodies.iter().any(|b| b.name == "Two" && b.component == part), "{how}: shown as saved");
+            let doc = opened.doc.clone();
+            opened.model.evaluate(&doc);
+            assert_eq!(as_fresh(&opened, how), stamped(&opened.model, &doc), "{how}");
+            assert!(opened.model.is_current(&doc), "{how}");
+        }
+    }
+
     fn save_box(path: &Path, height: f64) {
         let mut part = Session::default();
         run(&mut part, "solid.box", json!({"length": 10, "width": 20, "height": height, "body_name": "Plate"}));

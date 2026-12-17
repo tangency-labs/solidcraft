@@ -16974,10 +16974,12 @@ mod recorded_component_moves {
     }
 
     /// A saved model holding a body in another component than the design records (as one saved
-    /// from stale results did) is put right as it is loaded, also where only its final state was
-    /// kept and a linked design's loader takes it.
+    /// from stale results did) is adopted as it is, in every way a file is taken: opening a
+    /// design evaluates nothing for that. It does not stand as the design's model, and the next
+    /// evaluation puts it right from the first stale state, so a default-scope Cut added after
+    /// works on what a fresh evaluation gives it.
     #[test]
-    fn a_saved_model_with_a_stale_component_is_evaluated_again() {
+    fn a_saved_model_with_a_stale_component_is_shown_as_saved_and_put_right_by_the_next_evaluation() {
         let mut doc = Document::new("stale");
         let part = doc.add_component(Some("A"), 0).unwrap();
         add(&mut doc, (0.0, 0.0, 0.0), "10", Operation::NewBody, 0);
@@ -16987,16 +16989,33 @@ mod recorded_component_moves {
         let pieces: Vec<Vec<(usize, usize)>> = (0..saved.bodies.len()).map(|i| vec![(i, 1 << 20)]).collect();
         let (thinned, _, _) = saved.thinned_without(&pieces, 0, &[]).unwrap();
         assert!(Model::adopt_final_only(&doc, &thinned).unwrap().has_unkept(), "a sound file is taken as it is");
+        type Take = fn(&Document, &SavedModel) -> Option<Model>;
+        let ways: [(&str, Take); 3] = [
+            ("adopt", |d, f| Model::adopt(d, f).ok()),
+            ("adopt_from_another_build", |d, f| Model::adopt_from_another_build(d, f).ok()),
+            ("adopt_final_only", |d, f| Model::adopt_final_only(d, f).ok()),
+        ];
         for (kept, mut file) in [("every state", saved), ("the final state", thinned)] {
             for body in file.records["model_bodies"].as_array_mut().unwrap() {
                 if body["name"] == "Body2" {
                     body["component"] = serde_json::json!(part);
                 }
             }
-            for model in [Model::adopt(&doc, &file), Model::adopt_final_only(&doc, &file)] {
-                let model = model.unwrap();
-                assert_eq!(shown(&model, &doc), shown(&fresh(&doc), &doc), "{kept}");
-                assert!(model.is_current(&doc), "{kept}");
+            for (how, take) in ways {
+                let case = format!("{kept}, {how}");
+                let mut model = take(&doc, &file).expect(&case);
+                assert_eq!(model.last_recomputed, 0, "{case}: opening evaluates nothing for stale components");
+                assert!(!model.is_current(&doc), "{case}: the saved model does not stand");
+                let before = shown(&model, &doc);
+                assert!(before.iter().any(|b| b.0 == "Body2" && b.3 == part), "{case}: shown as saved {before:?}");
+                model.evaluate(&doc);
+                assert_eq!(shown(&model, &doc), shown(&fresh(&doc), &doc), "{case}");
+                assert!(model.is_current(&doc), "{case}");
+                // A default-scope Cut after the open works on what a fresh evaluation gives it.
+                let mut later = doc.clone();
+                add(&mut later, (4.0, 2.0, 5.0), "4", Operation::Cut, 0);
+                model.evaluate(&later);
+                assert_eq!(shown(&model, &later), shown(&fresh(&later), &later), "{case}, cut after");
             }
         }
     }
