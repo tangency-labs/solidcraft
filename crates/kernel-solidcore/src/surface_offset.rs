@@ -392,4 +392,110 @@ mod tests {
         assert!(e.contains("face different ways") && e.contains("Reverse Normal"), "{e}");
         assert!(offset_surface_with(&turned, &[0, 1], 5.0, 0.01, OffsetCorners::Apart).is_ok());
     }
+
+    // ---- apart never welds (tangency-labs/solidcraft#33587) --------------------------------
+
+    /// Whether every edge of `b` has at most two uses and every shell's faces are joined through
+    /// edges two of them share: no faces welded at a vertex or cut where another's corner lands
+    /// (#33587's invariant). With it, the free edges: those of one use.
+    fn sewn_soundly(b: &Body) -> (bool, usize) {
+        fn root(up: &[usize], mut k: usize) -> usize {
+            while up[k] != k {
+                k = up[k];
+            }
+            k
+        }
+        let r = b.record();
+        let mut up: Vec<usize> = (0..r.faces.len()).collect();
+        let mut sound = true;
+        let mut free = 0;
+        for e in &r.edges {
+            match e.uses.as_slice() {
+                [_] => free += 1,
+                [u, v] => {
+                    let (a, z) = (root(&up, u.face as usize), root(&up, v.face as usize));
+                    up[a.max(z)] = a.min(z);
+                }
+                _ => sound = false,
+            }
+        }
+        for s in &r.shells {
+            let solidcore_record::brep::Shell::Faces { faces, .. } = s else { continue };
+            let first = root(&up, faces[0].face as usize);
+            sound &= faces.iter().all(|f| root(&up, f.face as usize) == first);
+        }
+        (sound, free)
+    }
+
+    /// The issue's L (leg a 50 at 45°, leg b 80, 40 high) moved apart into its wedge. Leg b goes
+    /// to y = |d|; leg a's free end edge goes |d| along (1, −1)/√2 from (50/√2, 50/√2), to
+    /// y = 50/√2 − |d|/√2, which lies in leg b's moved plane where 50/√2 − |d|(1 + 1/√2) = 0,
+    /// |d| = 50 tan 22.5° = 20.7107 (there x = 50): within the stitch's 0.01, from −20.705 to
+    /// −20.716, its corners land on leg b's moved top and bottom edges. The two faces share no edge there (they meet across a sharp one), so at every
+    /// distance they are two open shells of 4 free edges each, 40·(50 + 80) = 5200, and no edge
+    /// is cut or used three times. The joined path's fallback at −20.7107 gives the same body.
+    #[test]
+    fn apart_faces_are_never_sewn_where_one_lands_on_another() {
+        let l = l_sheet(45.0);
+        for d in [-20.7, -20.704, -20.705, -20.7107, -20.716, -20.717, -21.0] {
+            let out = offset_surface(&l, &[0, 1], d, 0.01).unwrap();
+            assert!(rel(measure(&out).unwrap().area, 5200.0) < 1e-9, "d {d}");
+            assert_eq!((out.face_count(), out.shell_count(), edges(&out)), (2, 2, 8), "d {d}");
+            assert_eq!(sewn_soundly(&out), (true, 8), "d {d}");
+            offsets_of(&out, &[0, 1]);
+        }
+        let (joined, notes) = offset_surface_with(&l, &[0, 1], -20.7107, 0.01, OffsetCorners::Extended).unwrap();
+        let apart = offset_surface(&l, &[0, 1], -20.7107, 0.01).unwrap();
+        assert_eq!(format!("{:?}", joined.record()), format!("{:?}", apart.record()));
+        assert_eq!(notes.len(), 1, "{notes:?}");
+    }
+
+    /// A box's top and bottom (100 × 60, 20 apart) moved in by 10 both land on z = 10 with one
+    /// outline: their offsets coincide edge for edge, but the faces share no edge in the box, so
+    /// they are not sewn: two shells of 4 free edges, 2 · 6000 = 12000.
+    #[test]
+    fn faces_that_share_no_edge_are_not_sewn_where_their_offsets_coincide() {
+        let b = box_solid(Vec3::ZERO, Vec3::new(100.0, 60.0, 20.0)).unwrap();
+        let faces = [face_at(&b, Vec3::new(50.0, 30.0, 20.0)), face_at(&b, Vec3::new(50.0, 30.0, 0.0))];
+        let out = offset_surface(&b, &faces, -10.0, 0.01).unwrap();
+        assert!(rel(measure(&out).unwrap().area, 12000.0) < 1e-9);
+        assert_eq!((out.face_count(), out.shell_count(), edges(&out)), (2, 2, 8));
+        assert_eq!(sewn_soundly(&out), (true, 8));
+        offsets_of(&out, &faces);
+    }
+
+    /// A smooth spiral sheet, 10 high: a line (0, 0)–(20, 0), a half turn of radius 5 round
+    /// (20, 5), a line back to (5, 10), a quarter turn of radius 5 round (5, 5) and a line down
+    /// to (0, 1), each tangent to the next, the normals outward. Moved in by 1, the last line's
+    /// end edge goes to x = 1, y = 1, inside the first line's offset (y = 1, x 0…20), its corners
+    /// on that face's top and bottom edges. That weld is refused even inside a sheet whose faces
+    /// meet smoothly; the faces come apart (the smooth seams with them, a known limit), each its
+    /// own offset: 10 · (20 + 4π + 15 + 2π + 4) = 10 · (39 + 6π), radii 4.
+    #[test]
+    fn a_smooth_sheet_whose_offset_meets_itself_is_not_welded() {
+        use solidcore_record::{Plane, Seg2, Vec2};
+        use std::f64::consts::{FRAC_PI_2, PI};
+        let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Y };
+        let segs = vec![
+            Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(20.0, 0.0) },
+            Seg2::Arc { center: Vec2::new(20.0, 5.0), radius: 5.0, start: -FRAC_PI_2, sweep: PI },
+            Seg2::Line { a: Vec2::new(20.0, 10.0), b: Vec2::new(5.0, 10.0) },
+            Seg2::Arc { center: Vec2::new(5.0, 5.0), radius: 5.0, start: FRAC_PI_2, sweep: FRAC_PI_2 },
+            Seg2::Line { a: Vec2::new(0.0, 5.0), b: Vec2::new(0.0, 1.0) },
+        ];
+        let spiral = crate::surfaces::extrude_sheet(&plane, &[segs], 0.0, 10.0).unwrap();
+        let all: Vec<usize> = (0..spiral.face_count()).collect();
+        assert_eq!(all.len(), 5);
+        let out = offset_surface(&spiral, &all, -1.0, 0.01).unwrap();
+        let want = 10.0 * (39.0 + 6.0 * PI);
+        assert!(rel(measure(&out).unwrap().area, want) < 1e-3, "{} vs {want}", measure(&out).unwrap().area); // (measured on meshes)
+        let (sound, _) = sewn_soundly(&out);
+        assert!(sound);
+        assert_eq!((out.face_count(), out.shell_count()), (5, 5));
+        offsets_of(&out, &all);
+        // Moved out by 1 nothing lands anywhere: the smooth seams stay sewn, one shell.
+        let out = offset_surface(&spiral, &all, 1.0, 0.01).unwrap();
+        assert_eq!((out.face_count(), out.shell_count()), (5, 1));
+        assert_eq!(sewn_soundly(&out), (true, 12));
+    }
 }

@@ -1426,7 +1426,18 @@ pub fn thicken_opposite_sides(body: &Body, thickness: f64) -> Result<(Body, Hist
 /// within `tolerance` (neighbours meeting smoothly stay joined; across a sharp edge they come
 /// apart): see [`crate::offset_surface`]. A distance of zero copies the faces. Each face is the
 /// offset of the one it came from.
+///
+/// Two offsets are sewn only where the faces they came from share an edge, along a whole edge
+/// (#33587): one whose moved edge or corner only lands on another's is not welded to it
+/// ([`Sewing`]). Where the stitch sews otherwise, the faces are stitched again in the groups its
+/// sound seams join, put side by side unsewn.
 pub fn offset_faces(body: &Body, picked: &[usize], distance: f64, tolerance: f64) -> Result<Body> {
+    offset_faces_sewn(body, picked, distance, tolerance, true)
+}
+
+/// [`offset_faces`]; a stitch that sews faces their sources do not join is stitched again in the
+/// groups of its sound seams when `regroup`, else face by face.
+fn offset_faces_sewn(body: &Body, picked: &[usize], distance: f64, tolerance: f64, regroup: bool) -> Result<Body> {
     let r = body.record();
     if distance == 0.0 {
         return taken(body, r, &picked.iter().map(|f| (*f, false)).collect::<Vec<_>>());
@@ -1436,6 +1447,13 @@ pub fn offset_faces(body: &Body, picked: &[usize], distance: f64, tolerance: f64
     let (parts, offsets) = Parts::joined(&moved.iter().collect::<Vec<_>>())?;
     let c = parts.canonical()?;
     let (result, h) = imp::stitched_offsets(&c.brep, tolerance.max(c.brep.tolerance))?;
+    if picked.len() > 1 {
+        let sewing = Sewing::of(r, picked, &c, &offsets, result.record(), h.as_ref());
+        if !sewing.faithful {
+            let groups = if regroup { sewing.groups(picked.len()) } else { (0..picked.len()).map(|k| vec![k]).collect() };
+            return offsets_apart(body, picked, &groups, distance, tolerance);
+        }
+    }
     let offset = |k: usize, _: usize| FaceOrigin::Offset { operand: 0, face: picked.get(k).copied().unwrap_or(0) };
     let faces = h
         .and_then(|h| carried(&h, &c, &offsets, 1, offset))
@@ -1443,6 +1461,132 @@ pub fn offset_faces(body: &Body, picked: &[usize], distance: f64, tolerance: f64
     let rec = result.record();
     let h = faces.map(|faces| record_history(rec, 1, faces, |_, between, faces| record::meeting(between, faces)));
     Ok(result.with_checked_history(h, &record::counts(&[body])))
+}
+
+/// The offsets of the faces of `picked` in `groups` (positions in `picked`), each group stitched
+/// on its own ([`offset_faces_sewn`], face by face where that stitch sews what the sources do not
+/// join either), and the groups put side by side unsewn: no group's faces share an edge with
+/// another's in `body` along which they were sewn soundly.
+fn offsets_apart(body: &Body, picked: &[usize], groups: &[Vec<usize>], distance: f64, tolerance: f64) -> Result<Body> {
+    let mut made = groups
+        .iter()
+        .map(|g| {
+            let faces: Vec<usize> = g.iter().filter_map(|k| picked.get(*k).copied()).collect();
+            offset_faces_sewn(body, &faces, distance, tolerance, false)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if made.len() == 1 {
+        return made.pop().ok_or_else(|| failed("offset: no faces were offset"));
+    }
+    let pieces = made.iter().map(|m| (m.record().clone(), m.history().map(|h| h.faces.clone()).unwrap_or_default())).collect();
+    sheet_of(pieces, false, &[body])
+}
+
+/// How SMLib's stitch sewed the moved faces of [`offset_faces`], against the faces they were
+/// moved from (#33587). A face-by-face offset joins two moved faces only along a whole edge that
+/// is the image of an edge their sources share, where they met smoothly; any other coincidence
+/// (a moved free edge lying on another face, a moved corner on another's edge) is the distance's
+/// accident, which the stitch, sewing whatever lies within its tolerance, would weld.
+///
+/// The stitch is faithful when it did no more: it cut no moved edge (the record's edge uses did
+/// not grow: a whole-edge seam makes one use on each of two edges two uses of one edge, a cut
+/// adds a use), gave no edge more than two uses, sewed no two faces whose sources share no edge
+/// (where its history names the faces; without one that is not told), and joined no faces into
+/// a shell at a vertex alone (each shell's faces are connected through its seams). No tolerance of
+/// its own: what coincides is the stitch's call; the check only refuses what the sources'
+/// topology does not join. Linear in the records' edges and faces.
+struct Sewing {
+    faithful: bool,
+    /// The pairs of moved faces (positions in `picked`, ascending) sewn along an edge whose
+    /// sources share an edge: the sound seams, ascending, each once.
+    joined: Vec<[usize; 2]>,
+}
+
+impl Sewing {
+    /// The stitch `sewn` (with its history `h` over `c`) of the faces `picked` of `r` moved,
+    /// joined in `c` (each moved record's parts where `offsets` says).
+    fn of(r: &Brep, picked: &[usize], c: &Canonical, offsets: &Offsets, sewn: &Brep, h: Option<&History>) -> Sewing {
+        let uses = |rec: &Brep| -> usize {
+            rec.faces
+                .iter()
+                .flat_map(|f| &f.loops)
+                .map(|l| match l {
+                    b::Loop::Edges { edges } => edges.len(),
+                    b::Loop::Vertex { .. } => 0,
+                })
+                .sum()
+        };
+        let mut faithful = uses(sewn) <= uses(&c.brep);
+        // Each sewn face's moved face (its position in `picked`), as the stitch's history says.
+        let moved = |f: usize| -> Option<usize> {
+            match h?.faces.get(f)?.origins.as_slice() {
+                [FaceOrigin::Face { face, .. }] => c.faces.get(*face).and_then(|p| owner(offsets, *p, 0)).map(|(k, _)| k),
+                _ => None,
+            }
+        };
+        // The pairs of the body's faces that share an edge.
+        let mut neighbours: BTreeSet<(usize, usize)> = BTreeSet::new();
+        for e in &r.edges {
+            for (i, u) in e.uses.iter().enumerate() {
+                for v in e.uses.iter().skip(i + 1) {
+                    let (a, z) = (u.face.min(v.face) as usize, u.face.max(v.face) as usize);
+                    if a != z {
+                        neighbours.insert((a, z));
+                    }
+                }
+            }
+        }
+        let sources_meet = |a: usize, z: usize| match (picked.get(a), picked.get(z)) {
+            (Some(&x), Some(&y)) => neighbours.contains(&(x.min(y), x.max(y))),
+            _ => false,
+        };
+        let mut up: Vec<usize> = (0..sewn.faces.len()).collect();
+        let mut joined = Vec::new();
+        for e in &sewn.edges {
+            match e.uses.as_slice() {
+                [u, v] if u.face != v.face => {
+                    join(&mut up, u.face as usize, v.face as usize);
+                    match (moved(u.face as usize), moved(v.face as usize)) {
+                        (Some(a), Some(z)) if a == z => {}
+                        (Some(a), Some(z)) if sources_meet(a, z) => joined.push([a.min(z), a.max(z)]),
+                        (Some(_), Some(_)) => faithful = false,
+                        _ => {}
+                    }
+                }
+                many if many.len() > 2 => faithful = false,
+                _ => {}
+            }
+        }
+        for s in &sewn.shells {
+            let b::Shell::Faces { faces, .. } = s else { continue };
+            let Some(first) = faces.first().map(|f| root(&mut up, f.face as usize)) else { continue };
+            if faces.iter().any(|f| root(&mut up, f.face as usize) != first) {
+                faithful = false;
+            }
+        }
+        joined.sort_unstable();
+        joined.dedup();
+        Sewing { faithful, joined }
+    }
+
+    /// The `n` moved faces in the groups the sound seams join, each group in ascending order, the
+    /// groups in the order of their first face.
+    fn groups(&self, n: usize) -> Vec<Vec<usize>> {
+        let mut up: Vec<usize> = (0..n).collect();
+        for &[a, z] in &self.joined {
+            join(&mut up, a, z);
+        }
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        let mut group_of: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+        for k in 0..n {
+            let at = *group_of.entry(root(&mut up, k)).or_insert(groups.len());
+            match groups.get_mut(at) {
+                Some(g) => g.push(k),
+                None => groups.push(vec![k]),
+            }
+        }
+        groups
+    }
 }
 
 /// The faces `picked` of `body` (indices in its face order) offset by `distance` along their

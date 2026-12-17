@@ -1,0 +1,1 @@
+offset: Surface Offset sews two moved faces only where the faces they came from share an edge, so a face whose moved edge or corner lands on another face it shares no edge with stays apart from it instead of being welded to it (#33587)
