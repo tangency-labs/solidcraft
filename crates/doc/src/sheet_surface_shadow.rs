@@ -1479,6 +1479,20 @@ mod tests {
             fn cylinder_axial_extent(&self, face: u64, tolerance: f64) -> Option<AxialExtent> {
                 self.0.cylinder_axial_extent(ix(face)?, tolerance)
             }
+            fn face_point(&self, face: u64, uv: [f64; 2]) -> Option<[f64; 3]> {
+                self.0.face_point(ix(face)?, uv).map(arr)
+            }
+            fn closest_in_ball_known(&self, center: [f64; 3], radius: f64, accept: f64) -> (Option<(f64, u64, [f64; 3])>, Vec<u64>) {
+                let (closest, untested) = self.0.closest_in_ball_known(v(center), radius, accept);
+                (closest.map(|(d, f, p)| (d, f as u64, arr(p))), untested.into_iter().map(|f| f as u64).collect())
+            }
+            fn sharp_convex_edges(&self, min_angle_rad: f64, accept: f64) -> Vec<(u64, [f64; 2])> {
+                self.0.sharp_convex_edges(min_angle_rad, accept).into_iter().map(|(e, span)| (e as u64, span)).collect()
+            }
+            fn point_near_edges(&self, edges: &[(u64, [f64; 2])], p: [f64; 3], margin: f64) -> bool {
+                let mapped: Vec<(usize, [f64; 2])> = edges.iter().filter_map(|&(e, span)| Some((ix(e)?, span))).collect();
+                !mapped.is_empty() && self.0.point_near_edges(&mapped, v(p), margin)
+            }
         }
 
         /// A 2 mm plate with a row of eight holes, then eight more beside them: the walls found are
