@@ -763,8 +763,11 @@ pub struct DocumentInspectParams {
     #[serde(default)]
     pub sketch_counts: Option<bool>,
     /// Also name the undo and redo steps, as `undo_history` and `redo_history`: what `edit.undo`
-    /// and `edit.redo` would take next, the next one first, without undoing anything. Default:
-    /// false (only how many there are).
+    /// and `edit.redo` would take next, the next one first, without undoing anything. Only the
+    /// steps of the part they act on are listed (the open drawing's, else the model's), while
+    /// `undo` and `redo` count all parts. In a sketch opened and not yet changed, `edit.undo`
+    /// closes the sketch instead of taking the first label. Default: false (only how many
+    /// there are).
     #[serde(default)]
     pub history: Option<bool>,
     /// How much of the timeline to give: true (the default) each feature with its state and
