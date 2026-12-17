@@ -419,6 +419,7 @@ mod revolve_edit_tests;
 #[cfg(test)]
 mod revolve_manipulator_tests;
 pub use solidcraft_ui_kit::ribbon;
+pub(crate) mod rich_editor;
 #[cfg(test)]
 mod round_pick_tests;
 mod row_rename;
