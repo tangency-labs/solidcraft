@@ -7745,15 +7745,17 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             app.dialog_window = state;
             app.blur = blur;
         }
-        if window_keys.typed {
-            crate::dialog_drag_undo::forget(&mut d);
-        }
         // A key the dialog could not step after all goes on to the design's history, as the main
-        // window's shortcuts take it for a docked card.
+        // window's shortcuts take it for a docked card: queued, so it runs once the dialog is back
+        // in the app and through the same input owners as the window's other keys.
         if let Some(back) = window_keys.step
             && !crate::dialog_drag_undo::step(&mut d, back)
+            && let Some(key) = (if back { chords.undo.first() } else { chords.redo.first() })
         {
-            app.start(if back { "edit.undo" } else { "edit.redo" });
+            app.dialog_window.keys_out.push(key.clone());
+        }
+        if window_keys.typed {
+            crate::dialog_drag_undo::forget(&mut d);
         }
         if window_pressed.get() {
             crate::dialog_window::flip(&mut app.dialog_window, d.opened);

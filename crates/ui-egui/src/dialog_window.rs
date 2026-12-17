@@ -35,7 +35,7 @@ pub(crate) struct DialogWindow {
     /// Keys pressed in the window with no field holding the keyboard, by their key names: the app
     /// runs the dialog commands bound to them in its next frame ([`run_keys`]), as the main
     /// window's shortcuts run them for a docked card.
-    keys_out: Vec<String>,
+    pub(crate) keys_out: Vec<String>,
 }
 
 /// How long the system may take to open the window before the dialog docks back.
@@ -124,6 +124,10 @@ pub(crate) fn run_keys(app: &mut SolveApp, ctx: &egui::Context) {
         let commands = crate::keymap::commands_for(app, &key);
         if let Some(id) = ["ui.dialog_ok", "ui.dialog_pop_out", "edit.undo", "edit.redo"].into_iter().find(|id| commands.contains(id)) {
             app.start(id);
+            // Applying or docking the dialog ends the window the rest were pressed in.
+            if matches!(id, "ui.dialog_ok" | "ui.dialog_pop_out") {
+                break;
+            }
         }
     }
 }
@@ -267,6 +271,9 @@ pub(crate) fn show<R: Default>(
             select_field(&ctx, id, length);
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
+        // The window's fields take completion keys (Ctrl+Space, Enter on a suggestion) from its own
+        // input, as the main window's fields do from theirs.
+        crate::expression_complete::begin_frame(&ctx);
         // Typing forgets the handle drags before Undo is read, as the main window's tracker does.
         let typed = crate::dialog_drag_undo::typed(&ctx);
         // Undo and Redo first, as the main window takes them before its fields (#22838).

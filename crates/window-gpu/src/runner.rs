@@ -352,6 +352,13 @@ impl Shared {
                 settings.clamp_position_to_monitors(zoom, event_loop);
                 viewport.builder = settings.initialize_viewport_builder(zoom, viewport.builder.clone());
                 self.restore = Some(settings);
+            } else if id != ViewportId::ROOT
+                && let Some(position) = viewport.builder.position
+                && !on_a_monitor(position, self.ctx.zoom_factor(), event_loop)
+            {
+                // A place remembered on a monitor since disconnected: the system places the
+                // window instead, so it does not open where nothing shows it.
+                viewport.builder.position = None;
             } else if id == ViewportId::ROOT
                 && viewport.builder.clamp_size_to_monitor_size.unwrap_or(true)
                 && let Some(size) = viewport.builder.inner_size
@@ -628,6 +635,21 @@ impl Shared {
             }
         }
     }
+}
+
+/// Whether the point `position`, in points, lies on a connected monitor. With no monitor reported
+/// every point counts, so a system that lists none keeps the place asked for.
+fn on_a_monitor(position: egui::Pos2, zoom: f32, event_loop: &ActiveEventLoop) -> bool {
+    let mut monitors = event_loop.available_monitors().peekable();
+    if monitors.peek().is_none() {
+        return true;
+    }
+    monitors.any(|monitor| {
+        let scale = f64::from(zoom) * monitor.scale_factor();
+        let min = monitor.position().to_logical::<f32>(scale);
+        let size = monitor.size().to_logical::<f32>(scale);
+        egui::Rect::from_min_size(egui::pos2(min.x, min.y), egui::vec2(size.width, size.height)).contains(position)
+    })
 }
 
 /// The largest monitor's size in points (16000 a side if there is none), as eframe clamps a
