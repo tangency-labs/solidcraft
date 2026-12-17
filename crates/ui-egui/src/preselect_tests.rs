@@ -315,6 +315,36 @@ fn a_selected_sketch_circle_is_not_a_circular_patterns_axis() {
     assert!(axis.items.is_empty(), "{:?}", axis.items);
 }
 
+/// A straight line of a finished sketch selected before Offset Axis or Axis at Angle opens is its
+/// Axis, as it is when clicked with the window open. A circle of a sketch is not.
+#[test]
+fn an_axis_from_an_axis_starts_with_the_selected_sketch_line() {
+    for command in ["construct.axis.offset", "construct.axis.at_angle"] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY","name":"Lines"})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[0,5],[30,5]]})).unwrap();
+        h.app.run("sketch.circle.center", json!({"center":[40,0],"diameter":10})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let sketch = h.app.session.doc.find_feature("Lines").unwrap().id;
+        let circle = h.app.session.doc.sketch(sketch).unwrap().curves.last().unwrap().id.clone();
+        h.app.session.selection = vec![Sel::ExternalSketchCurve { sketch, id: circle }];
+        h.app.start(command);
+        h.frames(1);
+        let axis = &h.app.dialog.as_ref().unwrap().inputs[0];
+        assert!(axis.items.is_empty(), "{command}: {:?}", axis.items);
+        h.app.dialog = None;
+        h.app.session.selection = vec![Sel::ExternalSketchCurve { sketch, id: "l1".into() }];
+        h.app.start(command);
+        h.frames(1);
+        let axis = &h.app.dialog.as_ref().unwrap().inputs[0];
+        assert_eq!(axis.items, vec![Sel::SketchCurve { id: "l1".into(), sketch: Some(sketch) }], "{command}");
+        h.frames(2);
+        h.step(&json!({"key": "Enter"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{command}: {:?}", h.app.dialog);
+        assert_eq!(solidcraft_engine::view::construction_axes(&h.app.session).len(), 1, "{command}");
+    }
+}
+
 /// #31406: a line of a finished sketch selected in the view before Rib or Web opens is the
 /// window's curve.
 #[test]

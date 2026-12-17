@@ -3,9 +3,11 @@
 //! Where the handles stand and which way they go is the engine's answer
 //! (`solidcraft_engine::cmd::axis_basis`), so they cannot point another way than the axis built.
 
-use super::{BoxPlace, Proj, SolveApp, arrow_grab, box_place, drag_arrow, own_box_drag, rotation_handle, take_focus, value_box_in};
+use super::{
+    BoxPlace, Proj, SolveApp, arrow_grab, box_place, box_takes_keyboard, drag_arrow, own_box_drag, rotation_handle, take_focus, value_box_in,
+};
 use crate::dialogs::{Dialog, Kind};
-use cad_geom::det::DetMath;
+use cad_geom::torus_view::circle_point;
 use cad_values::Vec3;
 use egui::{Pos2, Stroke, vec2};
 use solidcraft_engine::kernel::datum::{AxisFrame, axis_directions, line_at_angle, line_offset};
@@ -59,7 +61,7 @@ fn basis(app: &SolveApp, ctx: &egui::Context, d: &Dialog) -> Option<(AxisFrame, 
 
 /// Whether the window places an axis from another one.
 pub(super) fn applies(d: &Dialog) -> bool {
-    matches!(&d.kind, Kind::Construct { values, .. } if !values.is_empty())
+    crate::dialogs::axis_values::measures(&d.kind)
 }
 
 /// A handle's value box: its value, and where the box goes.
@@ -67,6 +69,22 @@ struct Beside {
     key: &'static str,
     at: Pos2,
     dragged: bool,
+    handle: egui::Id,
+}
+
+/// Where the value box of `key` goes: beside its handle at `tip`. A handle behind the eye
+/// (perspective) has no place in the view: the box stays where it last was, or in the middle, so
+/// the value can still be typed there.
+fn box_at(ctx: &egui::Context, proj: &Proj, opened: u64, key: &'static str, tip: Option<Pos2>) -> Pos2 {
+    let slot = egui::Id::unique(("sc_axis_box_at", opened, key));
+    match tip {
+        Some(tip) => {
+            let at = tip + vec2(16.0, -30.0);
+            ctx.data_mut(|m| m.insert_temp(slot, at));
+            at
+        }
+        None => ctx.data(|m| m.get_temp(slot)).unwrap_or_else(|| proj.rect.center()),
+    }
 }
 
 pub(super) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog) {
@@ -85,7 +103,7 @@ pub(super) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
     let now = |ui: &egui::Ui, values: &[crate::dialogs::axis_values::AxisValue], key: &'static str| {
         let slot = egui::Id::unique(("sc_axis_value", opened, key));
         let read = values.iter().find(|v| v.key == key).and_then(|v| {
-            if v.text.trim().is_empty() { Some(0.0) } else { crate::length_input::eval(doc, &v.text, v.kind).ok().filter(|n| n.is_finite()) }
+            if v.text.trim().is_empty() { Some(0.0) } else { crate::length_input::eval_built(doc, &v.text, v.kind).ok().filter(|n| n.is_finite()) }
         });
         match read {
             Some(n) => {
@@ -99,24 +117,29 @@ pub(super) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
     let mut boxes: Vec<Beside> = Vec::new();
     // An arrow that drags the length `key` from `base` along `n`.
     let mut arrow = |ui: &mut egui::Ui, values: &mut [crate::dialogs::axis_values::AxisValue], key, id: &'static str, base: Vec3, n: Vec3| {
-        let Some(bs) = proj.to_screen(base) else { return };
         let l = now(ui, values, key);
         let Some(v) = values.iter_mut().find(|v| v.key == key) else { return };
         let before = v.text.clone();
-        if let Some(tip) = drag_arrow(doc, ui, painter, proj, base, bs, n, l, true, egui::Id::unique(id), half_height, 0.0, decimals, &mut v.text) {
+        let handle = egui::Id::unique(id);
+        let stem = proj.to_screen(base);
+        let tip = stem.and_then(|bs| drag_arrow(doc, ui, painter, proj, base, bs, n, l, true, handle, half_height, 0.0, decimals, &mut v.text));
+        if let (Some(bs), Some(tip)) = (stem, tip) {
             handles.push(arrow_grab(bs, tip));
-            boxes.push(Beside { key, at: tip + vec2(16.0, -30.0), dragged: v.text != before });
         }
+        boxes.push(Beside { key, at: box_at(ui.ctx(), proj, opened, key, tip), dragged: v.text != before, handle });
     };
     let made = if *command == "construct.axis.offset" {
         arrow(ui, values, "across", "sc_manipulator", zero, across);
         let a = now(ui, values, "across");
-        arrow(ui, values, "out", "sc_manipulator2", zero + across * a, out);
-        let o = now(ui, values, "out");
-        line_offset(&frame, a, o).ok().map(|(_, dir)| (zero + across * a + out * o, dir))
+        // The same offset as the axis made, from where its arrows start.
+        let from = AxisFrame { axis: (zero, frame.axis.1), ..frame };
+        if let Ok((base, _)) = line_offset(&from, a, 0.0) {
+            arrow(ui, values, "out", "sc_manipulator2", base, out);
+        }
+        line_offset(&from, a, now(ui, values, "out")).ok()
     } else {
         arrow(ui, values, "distance", "sc_manipulator2", zero, along);
-        let centre = zero + along * now(ui, values, "distance");
+        let Ok((centre, _)) = line_at_angle(&frame, &starts, now(ui, values, "distance"), 0.0, 0.0) else { return };
         let turn = now(ui, values, "turn");
         // A quarter turn from the axis is the other side of the angle the tilt sweeps.
         // A quarter turn further about the axis is square to both: what the tilt turns about.
@@ -132,11 +155,10 @@ pub(super) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
                 let Some(v) = values.iter_mut().find(|v| v.key == key) else { continue };
                 let before = v.text.clone();
                 let full = std::f64::consts::TAU;
-                if let Some(end) = rotation_handle(ui, painter, proj, centre, e1, e2, axis, radius, angle, 1.0, 0.0, (-full, full), name, &mut v.text)
-                {
-                    handles.push(egui::Rect::from_center_size(end, vec2(28.0, 28.0)));
-                    boxes.push(Beside { key, at: end + vec2(16.0, -30.0), dragged: v.text != before });
-                }
+                let end = rotation_handle(ui, painter, proj, centre, e1, e2, axis, radius, angle, 1.0, 0.0, (-full, full), name, &mut v.text);
+                handles.extend(end.map(|end| egui::Rect::from_center_size(end, vec2(28.0, 28.0))));
+                let handle = egui::Id::unique(("sc_rotator", name));
+                boxes.push(Beside { key, at: box_at(ui.ctx(), proj, opened, key, end), dragged: v.text != before, handle });
             }
         }
         line_at_angle(&frame, &starts, now(ui, values, "distance"), now(ui, values, "angle"), now(ui, values, "turn")).ok()
@@ -150,6 +172,8 @@ pub(super) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
     }
     own_box_drag(ui.ctx(), opened);
     let place = box_place(app, proj);
+    // The box whose handle is held or was let go just now, and whether it was let go.
+    let mut held = None;
     // In the window's order, so Tab goes through the boxes as it goes through the fields.
     for (i, v) in values.iter_mut().enumerate() {
         let Some(beside) = boxes.iter().find(|b| b.key == v.key) else { continue };
@@ -158,11 +182,19 @@ pub(super) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
         } else {
             (egui::Id::unique(("sc_canvas_area_axis", v.key)), egui::Id::unique(("sc_canvas_value_axis", v.key)))
         };
+        if ui.ctx().drag_stopped_id() == Some(beside.handle) {
+            held = Some((ids.1, true));
+        } else if beside.dragged || ui.ctx().is_being_dragged(beside.handle) {
+            held = Some((ids.1, false));
+        }
         let label = v.label_from(letter);
         let place = BoxPlace { handle_obstacles: &handles, ..place };
         value_box_in(ui, ids, label, &mut v.text, (beside.at, egui::Align2::LEFT_TOP), (i == 0 && focus) || beside.dragged, false, place);
         // The next boxes keep clear of this one as they do of the handles.
         handles.extend(ui.ctx().memory(|m| m.area_rect(ids.0)));
+    }
+    if let Some((field, released)) = held {
+        box_takes_keyboard(ui.ctx(), d, field, !released, released);
     }
 }
 
@@ -170,8 +202,8 @@ pub(super) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
 fn draw_ring(painter: &egui::Painter, proj: &Proj, centre: Vec3, e1: Vec3, e2: Vec3, radius: f64) {
     let points: Vec<Pos2> = (0..=48)
         .filter_map(|i| {
-            let a = f64::from(i) * std::f64::consts::TAU / 48.0;
-            proj.to_screen(centre + (e1 * a.det_cos() + e2 * a.det_sin()) * radius)
+            let angle = f64::from(i) * std::f64::consts::TAU / 48.0;
+            proj.to_screen(circle_point(centre, e1, e2, radius, angle))
         })
         .collect();
     if points.len() > 1 {

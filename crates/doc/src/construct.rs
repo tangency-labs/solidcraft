@@ -1943,8 +1943,9 @@ pub(crate) fn resolve_axis(ctx: &Ctx, d: &AxisDef) -> Result<(Vec3, Vec3)> {
         }
         AxisDef::Offset { axis, plane, facing, across, out } => {
             let frame = axis_frame(ctx, axis, plane.as_ref(), *facing)?;
-            let across = Document::eval_in(ctx.vals, across, Kind::Length)?;
-            let out = Document::eval_in(ctx.vals, out, Kind::Length)?;
+            // A bare number beside a parameter is in the design's unit, as the command checked it.
+            let across = Document::eval_as_features(ctx.vals, across, Kind::Length)?;
+            let out = Document::eval_as_features(ctx.vals, out, Kind::Length)?;
             kernel::datum::line_offset(&frame, across, out).map_err(|e| worded(Asked::AxisFrame, e))
         }
         AxisDef::AtAngle { axis, plane, facing, point: from, distance, angle, turn } => {
@@ -1953,7 +1954,7 @@ pub(crate) fn resolve_axis(ctx: &Ctx, d: &AxisDef) -> Result<(Vec3, Vec3)> {
                 Some(p) => vec![point(ctx, p)?],
                 None => axis_starts(ctx, axis)?,
             };
-            let distance = Document::eval_in(ctx.vals, distance, Kind::Length)?;
+            let distance = Document::eval_as_features(ctx.vals, distance, Kind::Length)?;
             let angle = Document::eval_in(ctx.vals, angle, Kind::Angle)?;
             let turn = Document::eval_in(ctx.vals, turn, Kind::Angle)?;
             kernel::datum::line_at_angle(&frame, &starts, distance, angle, turn).map_err(|e| worded(Asked::AxisFrame, e))
@@ -2045,11 +2046,12 @@ fn sense_by_names(st: &ModelState, axis: &GeoRef) -> Option<Vec3> {
                 all.dedup();
                 all
             };
-            match named(low).cmp(&named(high)) {
-                std::cmp::Ordering::Less => Some(*hi - *lo),
-                std::cmp::Ordering::Greater => Some(*lo - *hi),
-                std::cmp::Ordering::Equal => None,
-            }
+            let (from, to) = match named(low).cmp(&named(high)) {
+                std::cmp::Ordering::Less => (*lo, *hi),
+                std::cmp::Ordering::Greater => (*hi, *lo),
+                std::cmp::Ordering::Equal => return None,
+            };
+            kernel::datum::line_through_points(from, to).ok().map(|(_, d)| d)
         }
         _ => None,
     }
@@ -2086,7 +2088,8 @@ pub fn axis_basis(doc: &Document, st: &ModelState, component: u64, def: &AxisDef
 
 /// The plane an axis built from `axis` is measured from when none is picked: the plane of a
 /// sketch line's sketch, or a flat face along a straight edge, with its name. An origin axis needs
-/// none. An error says to pick one, where nothing singles one out.
+/// none. An error says to pick one, where nothing singles one out, and for an edge kept with its
+/// placement ([`GeoRef::PlacedEdge`]): no reference keeps a face with its placement.
 pub fn axis_plane(st: &ModelState, axis: &GeoRef) -> Result<AxisPlane> {
     let face = match axis {
         GeoRef::World { .. } | GeoRef::Datum { .. } => return Ok(AxisPlane::Origin),

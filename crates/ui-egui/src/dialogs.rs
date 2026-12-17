@@ -2143,7 +2143,8 @@ impl Dialog {
             }
             // A curve of a finished sketch, as a click in the view selects it, is a curve pick in a
             // window that takes sketch curves, as Rib and Web do (#31406). Only an input of curves
-            // takes it: a circle is no axis.
+            // takes it, and the Axis an axis is measured from takes a straight one: a circle is no
+            // axis.
             let as_curve = (!d.inputs.iter().any(|i| fits(i.accept, sel)))
                 .then(|| match sel {
                     Sel::ExternalSketchCurve { sketch, id } => Some(selection::curve_pick(id, *sketch, s.active_sketch)),
@@ -2159,7 +2160,9 @@ impl Dialog {
             };
             let takes = |i: &SelInput| {
                 fits(i.accept, sel)
-                    && (as_curve.is_none() || i.accept & CURVES != 0)
+                    && (as_curve.is_none()
+                        || i.accept & CURVES != 0
+                        || (i.accept == AXIS_PICKS && axis_values::measures(&d.kind) && is_sketch_line(s, sel)))
                     && (i.accept != AXIS_PICKS || id != "solid.coil")
                     && (i.multi || i.items.is_empty() || split_trim::adds_plane(&d.kind, i, sel))
                     && (planar_ok || i.accept & FACES != 0 || !matches!(sel, Sel::Face { .. }))
@@ -12482,6 +12485,14 @@ pub(crate) fn takes_as_axis(s: &Session, sel: &Sel) -> bool {
     }
 }
 
+/// Whether `sel` is a straight line of a sketch, which gives an axis.
+fn is_sketch_line(s: &Session, sel: &Sel) -> bool {
+    use solidcraft_engine::doc::construct::{GeoRef, model_axis_in};
+    let Sel::SketchCurve { id, sketch: Some(sketch) } = sel else { return false };
+    let line = GeoRef::SketchCurve { sketch: *sketch, curve: id.clone() };
+    model_axis_in(Some(&s.doc), &s.model.state(), &line, s.active_component).is_ok()
+}
+
 /// What the Coil's Axis takes: any axis, and a flat end face, which starts the coil at the face's
 /// centre along its outward normal (`construct::coil_end_face`).
 pub(crate) fn coil_takes_as_axis(s: &Session, sel: &Sel) -> bool {
@@ -13090,7 +13101,8 @@ pub(crate) fn construct_references(app: &SolveApp, d: &Dialog, keys: &[&'static 
 /// `{plane}`, `{axis}` or `{sketch, point|curve}`).
 pub(crate) fn construct_ref(app: &SolveApp, sel: &Sel) -> Result<Value, String> {
     Ok(match sel {
-        Sel::Face { point, .. } => json!({"face": pt(*point)}),
+        // With its body: the cut faces of a split body lie at one point, under one name.
+        Sel::Face { body, point, .. } => json!({"face": pt(*point), "body": body}),
         Sel::Edge { point, .. } => json!({"edge": pt(*point)}),
         Sel::Vertex { body, point } if is_mesh_body(&app.session, body) => json!({"point": pt(*point)}),
         Sel::PointCloudPoint { point, .. } => json!({"point": pt(*point)}),

@@ -87,7 +87,7 @@ pub struct AxisOffsetParams {
     pub axis: GeoRefParam,
     /// The plane or planar face that gives the directions, not square to `axis`. Default: none
     /// for an origin axis, a sketch line's own plane, a flat face along a straight edge. Required
-    /// for a construction axis and for a round edge or face.
+    /// for a construction axis, for a round edge or face and for an edge given as `placed_edge`.
     #[serde(default)]
     pub plane: Option<GeoRefParam>,
     /// How far to move it across itself, in the plane (negative: the other way). Give this, `out`

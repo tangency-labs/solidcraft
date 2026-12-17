@@ -738,7 +738,7 @@ The values are measured along three directions: along the reference, *across* it
   they are Z and X; from Z they are X and Y. No plane is needed.
 - **From anything else**, across lies in a plane and out leaves it on the side the plane faces. A
   sketch line uses its sketch and a straight edge a flat face beside it, unless you pick a plane.
-  A construction axis or a round edge or face needs one.
+  A construction axis, a round edge or face, or an edge given as `placed_edge` needs one.
 
 Offset Axis moves the axis by `across` and `out`. Axis at Angle crosses the reference at `distance`
 along it, tilted by `angle` towards across; `turn` then turns that tilt about the reference, 90°
@@ -746,8 +746,8 @@ being towards out. The distance starts at the origin, at the start of an edge or
 the `point` you give. In the window, the arrows and rings in the view drag the same values.
 
 ```json
-{"cmd": "construct.axis.offset", "params": {"axis": "X", "across": "spacing - 3 mm", "out": "thickness / 2"}}
-{"cmd": "construct.axis.at_angle", "params": {"axis": "Z", "angle": "tilt", "distance": "height / 2"}}
+{"command": "construct.axis.offset", "params": {"axis": "X", "across": "spacing - 3 mm", "out": "thickness / 2"}}
+{"command": "construct.axis.at_angle", "params": {"axis": "Z", "angle": "tilt", "distance": "height / 2"}}
 ```
 
 `timeline.inspect {feature}` returns a feature's `definition`: the fields `timeline.edit` changes,

@@ -3337,3 +3337,61 @@ fn the_axis_tool_builds_an_offset_or_an_angle_from_its_values() {
     // The methods listed before these two still come first, and the first of them takes an edge.
     assert_eq!(made["method"], "construct.axis.through_cylinder", "an edge alone is still an axis through it");
 }
+
+/// In an inch design a bare number beside a parameter is in inches when the axis is built, as it
+/// is when the command checks it, and a written unit is kept.
+#[test]
+fn a_measured_axis_reads_a_number_beside_a_parameter_in_the_designs_unit() {
+    let mut s = crate::session();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.add", json!({"name": "spacing", "expression": "2 in"}));
+    for (text, name) in [("spacing - 1", "Bare"), ("spacing - 1 in", "Written")] {
+        run(&mut s, "construct.axis.offset", json!({"axis": "X", "across": text, "out": text, "name": name}));
+        let (o, _) = axis(&s, name);
+        assert!(o.dist(Vec3::new(0.0, 25.4, 25.4)) < 1e-9, "{text}: {o:?}");
+        let tilted = format!("{name} tilted");
+        run(&mut s, "construct.axis.at_angle", json!({"axis": "X", "angle": "90 deg", "distance": text, "name": tilted}));
+        let (o, _) = axis(&s, &tilted);
+        assert!(o.dist(Vec3::new(25.4, 0.0, 0.0)) < 1e-9, "{text}: {o:?}");
+    }
+}
+
+/// An edit of an axis reads its picks on the model before the axis: a body that a later feature
+/// removes is still there for it, in a moved component too.
+#[test]
+fn an_axis_is_redefined_on_a_body_a_later_feature_removes() {
+    for cmd in ["construct.axis.offset", "construct.axis.at_angle", "construct.axis.edge"] {
+        let mut s = crate::session();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "axis": [0, 0, 1], "angle": "90 deg", "translate": [100, 0, 0]}));
+        // The edge along the part's X at y = 0, z = 0, then the one at z = 20.
+        let params = |z: f64| match cmd {
+            "construct.axis.offset" => json!({"axis": {"edge": [100, 20, z]}, "across": 0, "out": 0, "name": "Kept"}),
+            "construct.axis.at_angle" => json!({"axis": {"edge": [100, 20, z]}, "angle": 0, "name": "Kept"}),
+            _ => json!({"edge": {"edge": [100, 20, z]}, "name": "Kept"}),
+        };
+        let made = run(&mut s, cmd, params(0.0));
+        run(&mut s, "solid.remove", json!({"bodies": ["Block"]}));
+        run(&mut s, "timeline.redefine", json!({"feature": made["feature"], "command": cmd, "params": params(20.0)}));
+        let (o, d) = axis(&s, "Kept");
+        assert!(parallel(d, Vec3::Y) && (o.x - 100.0).abs() < 1e-9 && (o.z - 20.0).abs() < 1e-9, "{cmd}: {o:?} {d:?}");
+    }
+}
+
+/// An edge kept with its placement (`placed_edge`) has no plane found for it: the refusal asks for
+/// one, and with one the axis is built from the edge where that placement is.
+#[test]
+fn an_axis_from_a_placements_edge_asks_for_a_plane() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}));
+    let state = s.model.state();
+    let at = Vec3::new(20.0, 0.0, 0.0);
+    let name = solidcraft_doc::naming::edge_names_at(state.body("Block").unwrap(), &[at]).remove(0);
+    let edge = json!({"type": "placed_edge", "body": "Block", "path": [], "at": [20, 0, 0], "name": name});
+    let error = refusal(&mut s, "construct.axis.offset", json!({"axis": edge.clone(), "out": 5}));
+    assert!(error.contains("pick a plane"), "{error}");
+    run(&mut s, "construct.axis.offset", json!({"axis": edge, "plane": "XY", "out": 5, "name": "Above"}));
+    let (o, d) = axis(&s, "Above");
+    assert!(parallel(d, Vec3::X) && o.y.abs() < 1e-9 && (o.z - 5.0).abs() < 1e-9, "{o:?} {d:?}");
+}

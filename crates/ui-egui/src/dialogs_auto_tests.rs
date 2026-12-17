@@ -526,6 +526,117 @@ fn the_value_boxes_of_an_axis_at_an_angle_do_not_overlap() {
     }
 }
 
+/// A number typed straight after a drag edits the value dragged, not the one that had the keyboard
+/// before: the turn after its ring, the distance out after its arrow.
+#[test]
+fn a_dragged_axis_value_keeps_the_keyboard() {
+    for (command, handle, to, dragged, first) in [
+        ("construct.axis.at_angle", "axis_turn", [0, 0, 20], "turn", "angle"),
+        ("construct.axis.at_angle", "arrow2", [30, 0, 0], "distance", "angle"),
+        ("construct.axis.offset", "arrow2", [0, 10, 25], "out", "across"),
+    ] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        h.settle();
+        h.call("ui.view", json!({"view": "home"}));
+        h.call("ui.view", json!({"view": "fit"}));
+        h.app.start(command);
+        h.frames(1);
+        h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Axis { name: "X".into(), feature: None }];
+        h.frames(4);
+        let before = axis_value(&mut h, first).clone();
+        // The first value has the keyboard, as after a click in its box.
+        h.ctx.memory_mut(|m| m.request_focus(egui::Id::unique("sc_canvas_value")));
+        h.frames(2);
+        h.step(&json!({"drag": [{"handle": handle}, {"world": to}]})).unwrap();
+        h.frames(4);
+        let focused = h.ctx.memory(|m| m.focused());
+        assert_eq!(focused, Some(egui::Id::unique(("sc_canvas_value_axis", dragged))), "{command}: the box of `{dragged}` has the keyboard");
+        h.step(&json!({"text": "45"})).unwrap();
+        h.frames(2);
+        assert_eq!(axis_value(&mut h, dragged), "45", "{command}");
+        assert_eq!(*axis_value(&mut h, first), before, "{command}: `{first}` is left as it was");
+    }
+}
+
+/// The handles read a value as the axis is built from it: a bare number beside a parameter is in
+/// the design's unit, a written unit is kept.
+#[test]
+fn an_axis_handle_stands_where_an_inch_design_builds_the_axis() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("document.units", json!({"units": "in"})).unwrap();
+    h.app.run("parameters.add", json!({"name": "spacing", "expression": "2 in"})).unwrap();
+    for text in ["spacing - 1", "spacing - 1 in", "1"] {
+        let read = crate::length_input::eval_built(&h.app.session.doc, text, super::super::ValueKind::Length).unwrap();
+        assert!((read - 25.4).abs() < 1e-9, "{text}: {read}");
+    }
+}
+
+/// In perspective a value can put its handle behind the eye. Its box stays in the view, so the
+/// value can still be typed there.
+#[test]
+fn an_axis_value_box_stays_when_its_handle_is_behind_the_eye() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    h.settle();
+    h.app.ui.perspective = true;
+    h.call("ui.view", json!({"view": "iso"}));
+    h.call("ui.view", json!({"view": "fit"}));
+    let drawn = |h: &crate::scenario::Harness, area: egui::Id| h.ctx.memory(|m| m.areas().visible_layer_ids().iter().any(|l| l.id == area));
+    for (command, key, area) in [
+        ("construct.axis.offset", "across", egui::Id::unique("sc_canvas_area")),
+        ("construct.axis.offset", "out", egui::Id::unique(("sc_canvas_area_axis", "out"))),
+        ("construct.axis.at_angle", "distance", egui::Id::unique(("sc_canvas_area_axis", "distance"))),
+        // The rings stand round the point the distance gives, so they go behind the eye with it.
+        ("construct.axis.at_angle", "distance", egui::Id::unique("sc_canvas_area")),
+        ("construct.axis.at_angle", "distance", egui::Id::unique(("sc_canvas_area_axis", "turn"))),
+    ] {
+        // One of the two ways along the value is towards the eye.
+        for far in ["100 m", "-100 m"] {
+            h.app.start(command);
+            h.frames(1);
+            h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Axis { name: "X".into(), feature: None }];
+            h.frames(3);
+            assert!(drawn(&h, area), "{command}: the box is there to begin with");
+            *axis_value(&mut h, key) = far.into();
+            h.frames(3);
+            assert!(drawn(&h, area), "{command}: `{key}` at {far} keeps the box");
+            h.app.dialog = None;
+            h.frames(2);
+        }
+    }
+}
+
+/// A flat face picked as the plane is the face of the body it was picked on: the two halves of a
+/// split body hold the cut face at one point, and each half's face looks its own way.
+#[test]
+fn an_axis_measured_from_a_cut_face_keeps_the_half_picked() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 27, "width": 35, "height": 11, "operation": "new"})).unwrap();
+    h.app.run("solid.split_body", json!({"body": "Body1", "plane": {"origin": [10, 0, 0], "normal": [1, 0, 0]}})).unwrap();
+    h.settle();
+    let point = Vec3::new(10.0, 17.5, 5.5);
+    let mut sides = Vec::new();
+    for body in ["Body1", "Body1 (1)"] {
+        let index = (0..12)
+            .find(|f| crate::dialogs::planar_face(&h.app.session, body, *f).is_some_and(|(at, n)| n.x.abs() > 0.999 && (at.x - 10.0).abs() < 1e-6))
+            .expect("the half has the cut face");
+        h.app.start("construct.axis.offset");
+        h.frames(1);
+        let d = h.app.dialog.as_mut().unwrap();
+        d.inputs[0].items = vec![Sel::Axis { name: "Z".into(), feature: None }];
+        d.inputs[1].items = vec![Sel::Face { body: body.into(), index, point }];
+        *axis_value(&mut h, "across") = "0 mm".into();
+        *axis_value(&mut h, "out") = "5 mm".into();
+        h.frames(2);
+        h.step(&json!({"key": "Enter"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{body}: {:?}", h.app.dialog);
+        sides.push(solidcraft_engine::view::construction_axes(&h.app.session).last().unwrap().2.x);
+    }
+    sides.sort_by(f64::total_cmp);
+    assert!((sides[0] + 5.0).abs() < 1e-9 && (sides[1] - 5.0).abs() < 1e-9, "each half's face looks away from it: {sides:?}");
+}
+
 /// A construction axis has no plane to measure from: OK keeps the window open and says what to pick.
 #[test]
 fn offset_axis_from_a_construction_axis_asks_for_a_plane() {

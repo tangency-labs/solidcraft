@@ -56,11 +56,16 @@ pub(crate) fn origin_letter(d: &Dialog) -> Option<char> {
     letters.next().filter(|c| matches!(c, 'X' | 'Y' | 'Z') && letters.next().is_none())
 }
 
+/// Whether the window places an axis by values measured from another one.
+pub(crate) fn measures(kind: &Kind) -> bool {
+    matches!(kind, Kind::Construct { values, .. } if !values.is_empty())
+}
+
 /// Whether the window's input `index` may stay empty: the plane (an origin axis, a sketch line
 /// and an edge of a flat face have one) and the point a distance starts from. Where there is no
 /// plane to take, the command's error asks for one.
 pub(super) fn input_is_optional(d: &Dialog, index: usize) -> bool {
-    index > 0 && matches!(d.kind, Kind::Construct { command: "construct.axis.offset" | "construct.axis.at_angle", .. })
+    index > 0 && measures(&d.kind)
 }
 
 /// The window's fields.
