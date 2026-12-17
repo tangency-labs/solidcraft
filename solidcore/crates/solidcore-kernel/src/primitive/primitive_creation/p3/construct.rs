@@ -255,8 +255,21 @@ fn integrated_centroid(a: &mut impl PrimitiveAccess, face: FaceRef) -> Result<Po
     .1)
 }
 
-/// The closed loop `composite` (one curve) started again at its point nearest the start of
-/// `previous` (not upstream): the curve cut there and its two pieces joined the other way
+/// The centre of a loop that is one full circle (one segment, a circle of a whole turn); `None`
+/// for any other loop.
+fn loop_circle_centre(composite: &CompositeCurve) -> Option<Point3> {
+    let [segment] = composite.segments() else {
+        return None;
+    };
+    let crate::curve::curve::CurveKind::Ellipse(e) = segment.curve.kind() else {
+        return None;
+    };
+    let turn = e.step_interval();
+    (e.is_circle() && (turn.max() - turn.min() - 360.0).abs() < 1e-9).then(|| e.position().origin())
+}
+
+/// The closed loop `composite` (one curve) started again at its point nearest `target` (not
+/// upstream): the curve cut there and its two pieces joined the other way
 /// round, the same points in the same order. `None` where its own start is already that point
 /// to `tol` (it is kept as it is) or the nearest point is not found. The nearest point is the
 /// best of 64 even steps of the parameter, refined by golden-section search between that
@@ -268,7 +281,7 @@ fn integrated_centroid(a: &mut impl PrimitiveAccess, face: FaceRef) -> Result<Po
 fn restarted_nearest(
     k: &crate::kernel::Kernel,
     composite: &CompositeCurve,
-    previous: &BSplineCurve,
+    target: Point3,
     tol: f64,
 ) -> Result<Option<CompositeCurve>> {
     const STEPS: usize = 64;
@@ -276,10 +289,9 @@ fn restarted_nearest(
     let domain = joined.natural_interval();
     let (lo, hi) = (domain.min(), domain.max());
     let width = hi - lo;
-    if !(width.is_finite() && width > 0.0) {
+    if !width.is_finite() || width <= 0.0 {
         return Ok(None);
     }
-    let target = previous.evaluate_point(previous.natural_interval().min())?;
     let gap = |t: f64| -> Result<f64> { Ok((joined.evaluate_point(t)? - target).length()) };
     let mut best = (gap(lo)?, 0usize);
     for i in 1..STEPS {
@@ -312,7 +324,9 @@ fn restarted_nearest(
     }
     let t = wrap(0.5 * (x0 + x1));
     let start_gap = gap(lo)?.min(gap(hi)?);
-    if !(gap(t)? + tol < start_gap) {
+    let near = gap(t)?;
+    // (a NaN keeps the loop as it is)
+    if near.is_nan() || near + tol >= start_gap {
         return Ok(None);
     }
     let edge = width * 1e-9;
@@ -980,8 +994,8 @@ impl PrimitiveCreation {
         let mut untraced: Option<NotTraced> = None;
         let mut previous_section: Option<(Point3, Vec3)> = None;
         let mut previous_loops: Vec<BSplineCurve> = Vec::new();
-        // (whether each of those loops is one closed curve)
-        let mut previous_single: Vec<bool> = Vec::new();
+        // (the centre of each of those loops that is one full circle)
+        let mut previous_circles: Vec<Option<Point3>> = Vec::new();
         // (the ends: each section's plane as its faces give it, before any turning)
         let mut section_planes: Vec<Option<(Point3, Vec3)>> = Vec::new();
         // (not upstream: how far each section's centroid may be from its point, 0 where it is
@@ -1078,9 +1092,9 @@ impl PrimitiveCreation {
                 ));
             }
             let mut current_loops = Vec::new();
-            let mut current_single = Vec::new();
+            let mut current_circles = Vec::new();
             for (j, (mut composite, mut edges)) in composites.into_iter().enumerate() {
-                let single = composite.num_segments() == 1;
+                let circle = loop_circle_centre(&composite);
                 // Matched sections are wound and started as the match pairs them: kept.
                 if align && !matched {
                     if let Some(previous) = previous_loops.get(j) {
@@ -1092,19 +1106,22 @@ impl PrimitiveCreation {
                             reverse,
                         )?;
                     }
-                } else if !matched && single && previous_single.get(j) == Some(&true) {
-                    // (not upstream) a loop of one closed curve after another (a circle after a
-                    // circle) has no corner to pair: where it starts is only where its curve was
-                    // drawn from. Started elsewhere than the loop before, its wall would twist
-                    // (a bore between two circles drawn from +x and +y, found by SCX's truth
-                    // catalogue), so it is started again
-                    // at the point of its curve nearest the loop before's start
-                    // (`restarted_nearest`). A loop started there already keeps its curve as it
-                    // is.
+                } else if let (false, Some(centre), Some(Some(previous_centre))) =
+                    (matched, circle, previous_circles.get(j))
+                {
+                    // (not upstream) a circle after a circle has no corner to pair: where it
+                    // starts is only where it was drawn from. Started at another angle than the
+                    // circle before, its wall would twist (a bore between two circles drawn from
+                    // +x and +y, found by SCX's truth catalogue), so it is started again at the
+                    // angle the circle before starts at (`restarted_nearest`, nearest the circle
+                    // before's start moved by the step between the centres). A circle started
+                    // there already keeps its curve as it is.
                     if let Some(previous) = previous_loops.get(j) {
+                        let from = previous.evaluate_point(previous.natural_interval().min())?;
+                        let target = centre + (from - *previous_centre);
                         let tol = a.brep(brep)?.tolerance();
                         if let Some(moved) =
-                            restarted_nearest(a.kernel(brep)?, &composite, previous, tol)?
+                            restarted_nearest(a.kernel(brep)?, &composite, target, tol)?
                         {
                             composite = moved;
                             if let Some(&edge) = edges.first() {
@@ -1119,14 +1136,14 @@ impl PrimitiveCreation {
                     loop_spans.push((j, LoopSpans { breaks, segments }));
                 }
                 current_loops.push(joined.clone());
-                current_single.push(single);
+                current_circles.push(circle);
                 skin_curves.push(joined);
                 layers.push(j);
             }
             previous_section = section;
             previous_radius = radius;
             previous_loops = current_loops;
-            previous_single = current_single;
+            previous_circles = current_circles;
         }
         if faces.is_empty() {
             skin_curves.extend_from_slice(profiles);
