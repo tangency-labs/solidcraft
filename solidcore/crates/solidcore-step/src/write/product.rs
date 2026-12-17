@@ -543,12 +543,15 @@ fn head(header: &Header) -> String {
     text
 }
 
-/// A body's accuracy: its own model tolerance, at least [`MIN_UNCERTAINTY`]. An edge or a vertex
-/// that lies off its faces already carries that gap as its own tolerance. STEP keeps no tolerance
-/// per edge (#11997), and writing the widest of those gaps as the file's distance accuracy made
-/// every face in the file as coarse as the worst edge.
+/// A body's accuracy: the loosest tolerance of its record, edges and vertices, at least
+/// [`MIN_UNCERTAINTY`]. STEP keeps no tolerance per edge, so an edge that lies off its faces (an
+/// intersection curve fitted within its tolerance) is only as good as its context says (#11997).
 fn accuracy(r: &Brep) -> f64 {
-    if r.tolerance.is_finite() { r.tolerance.max(MIN_UNCERTAINTY) } else { MIN_UNCERTAINTY }
+    std::iter::once(r.tolerance)
+        .chain(r.edges.iter().map(|e| e.tolerance))
+        .chain(r.vertices.iter().map(|v| v.tolerance))
+        .filter(|t| t.is_finite())
+        .fold(MIN_UNCERTAINTY, f64::max)
 }
 
 /// A geometric representation context `Context #number` in millimetres, radians and steradians
@@ -1069,30 +1072,26 @@ mod tests {
             .collect()
     }
 
-    /// Each body is written in a context that states its own model tolerance, not the loosest of
-    /// the bodies beside it and not the widest gap an edge already carries as its own tolerance.
-    /// A box of tolerance 0.3 mm beside tighter ones is the coarse context. An edge 0.3 mm off
-    /// its faces is not: that gap is already the edge's tolerance, and publishing it as the
-    /// file's distance accuracy reads every face only that well (an Insert Design of the two
-    /// read the first back at 0.3 mm). The file's context still states the loosest model
-    /// tolerance, runs of bodies as accurate share a context, and a file whose bodies are all as
-    /// accurate has the one context it had.
+    /// Each body is written in a context that states its own accuracy, not the loosest of the
+    /// bodies beside it: a box beside a box with an edge 0.3 mm off its faces was written as good
+    /// to 0.3 mm, and a reader took both as only that good (an Insert Design of the two read the
+    /// first back at 0.3 mm). The file's context still states the loosest, runs of bodies as
+    /// accurate share a context, and a file whose bodies are all as accurate has the one context
+    /// it had.
     #[test]
     fn each_body_is_written_in_a_context_of_its_own_accuracy() {
         let tight = box_record();
         let own = accuracy(&tight);
         let mut loose = box_record();
-        loose.tolerance = 0.3;
-        let mut gappy = box_record();
-        gappy.edges[0].tolerance = 0.3;
+        loose.edges[0].tolerance = 0.3;
         let text =
-            bodies(vec![body("Tight", &tight), body("Loose", &loose), body("Twin", &tight), body("Gappy", &gappy)], &Header::default()).unwrap();
-        // Runs of bodies, each in the context of its model tolerance, written last run first (the
-        // order SolidCraft's reader meets them in is the reverse). The edge gap is not a run.
+            bodies(vec![body("Tight", &tight), body("Loose", &loose), body("Twin", &tight), body("Third", &tight)], &Header::default()).unwrap();
+        // Runs of bodies, each in the context of its accuracy, written last run first (the order
+        // SolidCraft's reader meets them in is the reverse); the two tight runs share a context.
         let strings = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
         assert_eq!(
             solids_by_context(&text),
-            vec![(Some(own), strings(&["Twin", "Gappy"])), (Some(0.3), strings(&["Loose"])), (Some(own), strings(&["Tight"]))],
+            vec![(Some(own), strings(&["Twin", "Third"])), (Some(0.3), strings(&["Loose"])), (Some(own), strings(&["Tight"]))],
             "{text}"
         );
         assert_eq!(text.matches("GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT(").count(), 2, "{text}");
@@ -1103,32 +1102,6 @@ mod tests {
         let text = bodies(vec![body("Tight", &tight), body("Twin", &tight)], &Header::default()).unwrap();
         assert_eq!(solids_by_context(&text), vec![(Some(own), strings(&["Tight", "Twin"]))]);
         assert_eq!(text.matches("GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT(").count(), 1, "{text}");
-    }
-
-    /// An edge that lies off its faces already carries that gap as its own tolerance. The file's
-    /// distance accuracy is the model's tolerance, so one loose edge does not make every face in
-    /// the file as coarse as that gap (a 0.06 mm cylinder strip read under a 0.07 mm file
-    /// tolerance is left out). A body whose own model tolerance is coarser still has the file
-    /// state that, and a finer neighbour keeps a context of its own.
-    #[test]
-    fn an_edge_gap_is_not_written_as_the_file_tolerance() {
-        let tight = box_record();
-        let own = accuracy(&tight);
-        let mut loose = box_record();
-        loose.edges[0].tolerance = 0.3;
-        loose.vertices[0].tolerance = 0.2;
-        let text = bodies(vec![body("Tight", &tight), body("Loose", &loose)], &Header::default()).unwrap();
-        let strings = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
-        assert_eq!(solids_by_context(&text), vec![(Some(own), strings(&["Tight", "Loose"]))], "{text}");
-        assert_eq!(text.matches("GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT(").count(), 1, "{text}");
-        let ex = p21::parse(&text).unwrap();
-        let shape = ex.entities.values().find(|e| e.name() == "SHAPE_REPRESENTATION").unwrap();
-        assert_eq!(crate::units::context(&ex, shape.params()[2].as_ref_id().unwrap()).uncertainty, Some(own));
-        let mut coarse = box_record();
-        coarse.tolerance = 0.3;
-        let text = bodies(vec![body("Tight", &tight), body("Coarse", &coarse)], &Header::default()).unwrap();
-        assert_eq!(solids_by_context(&text), vec![(Some(0.3), strings(&["Coarse"])), (Some(own), strings(&["Tight"]))], "{text}");
-        assert_eq!(text.matches("GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT(").count(), 2, "{text}");
     }
 
     /// `levels` products in a chain, each placing the next twice (a shared child), the last

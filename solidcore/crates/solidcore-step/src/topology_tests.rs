@@ -8153,7 +8153,9 @@ fn narrow_strip_plate_volume(r: f64, h: f64, alpha: f64, width: f64) -> f64 {
 fn a_narrow_cylinder_strip_keeps_its_face_when_its_axis_opposes_its_circles() {
     let (r, h, alpha, width, uncertainty) = (10.0, 3.0, 0.4, 0.06, 0.07);
     let volume = narrow_strip_plate_volume(r, h, alpha, width);
-    let shortest = r * det::sin(width / r);
+    // The short edge joins the arc's ends, so it is the chord 2 r sin(Δ/2), Δ = width / r.
+    // r sin(Δ) is that chord times cos(Δ/2), not the edge.
+    let shortest = 2.0 * r * det::sin(0.5 * width / r);
     let fine = 0.25 * shortest;
     let note = format!("edges as short as {shortest:.3e} mm: read at {fine:.3e} mm");
     for axis_down in [false, true] {
