@@ -2361,6 +2361,40 @@ fn an_automatic_extrude_down_to_a_construction_plane_inside_a_block_cuts() {
     assert_block(&mut s, "Block", (20.0 * 10.0 * 30.0 - 10.0 * 6.0 * 10.0, 0.0, 30.0));
 }
 
+/// `operation: auto` for Two Sides reads the second side too (#27060): a block 30 mm tall, a
+/// profile on its top face, the first side going up (away from the block) and the second one down
+/// into it, by Distance 2, Through All 2 or To Object 2, for either way round of the sketch's
+/// normal, and with the first side To Object.
+#[test]
+fn an_automatic_two_sided_extrude_cuts_when_its_second_side_goes_into_the_block() {
+    // (sketch normal is +Z when `up`, else -Z; extra params; expected)
+    let cases: [(bool, Value, &str); 10] = [
+        (true, json!({"distance": "5 mm"}), "join"),
+        (true, json!({"distance": "5 mm", "distance2": "10 mm"}), "cut"),
+        (true, json!({"distance": "5 mm", "through_all2": true}), "cut"),
+        (true, json!({"distance": "5 mm", "to2": [0, 0, 20]}), "cut"),
+        (true, json!({"distance": "5 mm", "to2": [0, 0, 40]}), "join"),
+        (false, json!({"distance": "5 mm", "direction": "negative"}), "join"),
+        (false, json!({"distance": "5 mm", "direction": "negative", "distance2": "10 mm"}), "cut"),
+        (false, json!({"distance": "5 mm", "direction": "negative", "through_all2": true}), "cut"),
+        (true, json!({"to": [0, 0, 40], "distance2": "10 mm"}), "cut"),
+        (true, json!({"to": [0, 0, 40]}), "join"),
+    ];
+    for (up, extra, expected) in cases {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 10, "height": 30, "body_name": "Block"}));
+        let y_dir = if up { json!([0, 1, 0]) } else { json!([0, -1, 0]) };
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 30], "x_dir": [1, 0, 0], "y_dir": y_dir}, "name": "Top"}));
+        // The flipped sketch's v axis runs toward -Y: the same rectangle on the block.
+        let (v0, v1) = if up { (2, 8) } else { (-8, -2) };
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, v0], "p1": [15, v1]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut params = json!({"sketch": "Top"});
+        params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        assert_eq!(crate::auto_operation(&s, &params).unwrap(), Some(expected), "{up} {params}");
+    }
+}
+
 /// The Extrude dialog reopens a To plane as the point stored with it and sends that point back.
 /// An edit that sends the same point keeps the plane, so the extrude still follows it; an edit
 /// that sends another point ends there instead (#8527).

@@ -3322,3 +3322,34 @@ fn extrude_from_the_parent_onto_a_moved_parts_face_joins_it() {
     assert_eq!(h.app.session.model.state().bodies.len(), 1, "no new body");
     assert!((volume(&h, "Body2") - want).abs() < 1e-3 * want, "{}", volume(&h, "Body2"));
 }
+
+/// #27060: editing an extrude keeps the operation it was saved with, however its direction or
+/// extent is changed in the window.
+#[test]
+fn editing_an_extrude_keeps_its_saved_operation_through_a_flip_and_all() {
+    for saved in ["new", "join", "cut"] {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0],"body_name":"Box"})).unwrap();
+        h.app.run("sketch.create", json!({"plane":{"origin":[0,0,10],"x_dir":[1,0,0],"y_dir":[0,1,0]},"name":"Top"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[5,5],"p1":[15,15]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app
+            .run(
+                "solid.extrude",
+                json!({"sketch":"Top","distance":"4 mm","direction":"negative","operation":saved,"name":"Depth","body_name":"Other"}),
+            )
+            .unwrap();
+        h.frames(4);
+        let wanted = ["new", "join", "cut"].iter().position(|o| *o == saved).unwrap();
+        open(&mut h);
+        assert_eq!(operation_shown(&h), wanted, "{saved}: as saved");
+        h.step(&json!({"widget":"Reverse Direction"})).unwrap();
+        h.frames(4);
+        assert_eq!(operation_shown(&h), wanted, "{saved}: after a flip");
+        h.step(&json!({"click": {"handle": "dialog:Extent Type"}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click": {"handle": "dialog:Extent Type:All"}})).unwrap();
+        h.frames(4);
+        assert_eq!(operation_shown(&h), wanted, "{saved}: after Extent All");
+    }
+}
