@@ -544,8 +544,9 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
     // box, a second pass recomputes exact bounds for only those surviving bodies (keeping their
     // kernel forms for measurement) so `tested` matches exact-box culling without paying to convert
     // bodies already culled by the broad pass.
-    // Each body's box at each position is kept as well (exact for every body of a tested pair) so far pairs are skipped at positions that
-    // cannot be in contact or beat the least distance already measured for the pair.
+    // Each body's box at each position is kept as well, exact for every body of a tested pair: a
+    // pair is skipped at the positions where it cannot be in contact nor beat the least distance
+    // already measured for it.
     let relevant: HashSet<&str> = moving.iter().chain(&candidates).map(String::as_str).collect();
     let mut body_index: HashMap<String, usize> = HashMap::with_capacity(moving.len() + candidates.len());
     for name in moving.iter().chain(&candidates) {
