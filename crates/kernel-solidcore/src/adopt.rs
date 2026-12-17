@@ -53,10 +53,44 @@ pub fn made_of(made: Arc<dyn HeldBody>, bodies: &[&Body]) -> Result<Body> {
     }
 }
 
+/// Another kernel's join of `bodies` (apart from each other) into one body of several pieces
+/// (`made`), adopted as [`made_of`], with what solidcore's join keeps on its result: each face's
+/// construction source, from the face of the piece it is (by the history), and the pieces'
+/// regularization protection. `with_history` keeps the history after, as solidcore's join of a
+/// union keeps it ([`crate::join_apart`]); solidcore's plain join of pieces keeps none
+/// ([`crate::ops::join_pieces`]), so the result names its faces as solidcore's does.
+///
+/// # Errors
+/// The history the kernel gives does not check.
+pub fn joined_pieces(made: Arc<dyn HeldBody>, bodies: &[&Body], with_history: bool) -> Result<Body> {
+    use crate::history::FaceOrigin;
+    let mut body = made_of(made, bodies)?;
+    body.regularization_protected = bodies.iter().any(|b| b.regularization_protected);
+    if bodies.iter().any(|b| b.face_sources().is_some()) {
+        let sources = body.history().map(|history| {
+            let source = |f: usize| match history.faces.get(f).map(|p| p.origins.as_slice()) {
+                Some([FaceOrigin::Face { operand, face }]) => bodies.get(*operand)?.face_sources()?.get(*face)?.clone(),
+                _ => None,
+            };
+            (0..body.face_count()).map(source).collect::<Vec<_>>()
+        });
+        match sources {
+            Some(sources) if sources.iter().any(Option::is_some) => body = body.with_face_sources(Some(Arc::new(sources))),
+            Some(_) => {}
+            None => log::warn!("join pieces: the registered kernel gives no history; the faces have no construction sources"),
+        }
+    }
+    if !with_history {
+        body.history = None;
+        body.rounds = None;
+    }
+    Ok(body)
+}
+
 /// A morph's options as the kernel interface spells them, `faces` the kernel's ids of the target
 /// faces it moves (none: every face).
-pub fn held_morph(options: &solidcore_ops::morph::MorphOptions, faces: Option<Vec<u64>>) -> solidcraft_kernel_api::HeldMorph {
-    use solidcore_ops::morph::{MorphMapMode, MorphProjection};
+pub fn held_morph(options: &solidcraft_kernel_api::op_values::MorphOptions, faces: Option<Vec<u64>>) -> solidcraft_kernel_api::HeldMorph {
+    use solidcraft_kernel_api::op_values::{MorphMapMode, MorphProjection};
     solidcraft_kernel_api::HeldMorph {
         along: match options.projection {
             MorphProjection::Normal => None,
@@ -318,6 +352,15 @@ pub fn boolean(a: &Body, b: &Body, op: BoolOp, made: Option<Arc<dyn HeldBody>>) 
     crate::ops::with_operand_roles(a, b, op, Ok(Some(body)))
 }
 
+/// Another kernel's union of `bodies` in one operation (`made`), adopted as [`made_of`], with
+/// what solidcore's union keeps on its result beside the shape (`ops::with_union_roles`).
+///
+/// # Errors
+/// The history the kernel gives does not check.
+pub fn union_all(made: Arc<dyn HeldBody>, bodies: &[&Body]) -> Result<Body> {
+    crate::ops::with_union_roles(made_of(made, bodies)?, bodies)
+}
+
 /// Another kernel's primitive `p`, adopted: with the history the kernel gives, renumbered and
 /// checked over no operands as any body it makes from nothing, and named as solidcore names its
 /// own.
@@ -388,11 +431,6 @@ pub fn sweep_path(path: &[crate::PathSeg]) -> Vec<solidcraft_kernel_api::PathSpa
     crate::sweep_api::spans(path)
 }
 
-/// Sweep options as the kernel interface's plain data, field for field, to ask a kernel with.
-pub fn sweep_options(ctl: &crate::SweepControl) -> solidcraft_kernel_api::SweepOptions {
-    crate::sweep_api::options(ctl)
-}
-
 /// A path through 3D sketch curves as the kernel interface's plain data, piece for piece, to ask
 /// a kernel with.
 pub fn point_path(path: &crate::PointPath) -> solidcraft_kernel_api::PointPath {
@@ -405,7 +443,7 @@ pub fn point_path(path: &crate::PointPath) -> solidcraft_kernel_api::PointPath {
 /// # Errors
 /// A path with no segment, or one that is not finite.
 pub fn point_path_segs(path: &crate::PointPath) -> crate::Result<Vec<crate::PathSeg>> {
-    path.segs()
+    crate::point_path::path_segs(path)
 }
 
 /// The lines a sweep follows along a 3D polyline through `points`, repeated points dropped.

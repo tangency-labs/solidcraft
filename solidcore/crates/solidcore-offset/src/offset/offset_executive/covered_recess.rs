@@ -107,7 +107,7 @@ fn missing(why: &'static str) -> SolidError {
 }
 
 /// The edges of face `f`, each with the faces across it (not `f`).
-fn edges_across(b: &Brep, f: FaceId) -> Result<Vec<(EdgeId, Vec<FaceId>)>> {
+pub(super) fn edges_across(b: &Brep, f: FaceId) -> Result<Vec<(EdgeId, Vec<FaceId>)>> {
     let mut out = Vec::new();
     for e in face4::edges(b, f, None, false, None)? {
         let across: Vec<FaceId> = edge::faces(b, e, None)?
@@ -128,7 +128,7 @@ fn edges_with(all: &[(EdgeId, Vec<FaceId>)], g: FaceId) -> Vec<EdgeId> {
 }
 
 /// The number of loops of face `f`.
-fn loop_count(b: &Brep, f: FaceId) -> Result<usize> {
+pub(super) fn loop_count(b: &Brep, f: FaceId) -> Result<usize> {
     let Some(fu) = face2::outer_faceuse(b, f)? else {
         return Ok(0);
     };
@@ -137,7 +137,7 @@ fn loop_count(b: &Brep, f: FaceId) -> Result<usize> {
 
 /// A point of face `f`'s surface at the middle of its parameters and the face's outward
 /// normal there; `None` without a use or a normal.
-fn outward_normal(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<(Vec3, Vec3)>> {
+pub(super) fn outward_normal(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<(Vec3, Vec3)>> {
     let Some(surface) = face2::surface(b, f)? else {
         return Ok(None);
     };

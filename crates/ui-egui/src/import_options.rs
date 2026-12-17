@@ -620,8 +620,9 @@ mod tests {
         path
     }
 
-    /// Opened from the window, a STEP file shows its options at their defaults; Cancel reads
-    /// nothing; a changed choice reaches the command; a control-channel open never asks.
+    /// Opened from the window, a STEP file shows its options at their defaults (the body names
+    /// at the command's own, Automatic); Cancel reads nothing; a changed choice reaches the
+    /// command, the solid's own name too; a control-channel open never asks.
     #[test]
     fn a_step_file_opened_from_the_window_asks_and_passes_the_choice_on() {
         let path = step_file("open");
@@ -632,7 +633,7 @@ mod tests {
         let ask = h.app.import_options.clone().expect("the options are asked");
         assert_eq!(ask.values.fields[0].value, Choice::Choice(0), "the table's default");
         assert!(h.widget("Body names").is_some(), "the option's row is drawn");
-        assert!(h.widget("The solid's own name").is_some(), "the default choice is shown");
+        assert!(h.widget("Automatic").is_some(), "the default choice is shown");
         assert!(crate::scenario::handle_at("import_options:ok").is_some());
 
         // Cancel imports nothing.
@@ -663,6 +664,22 @@ mod tests {
         // The file's solid is `Body1` in a product named after the file: named after the part.
         let names: Vec<String> = h.app.session.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
         assert_eq!(names, ["open"], "the chosen names did not reach the import");
+
+        // The solid's own name is a choice of its own, not the default: it is sent, and the
+        // body keeps the solid's placeholder name, where Automatic gives the part's.
+        h.app.open_chosen_file(&p);
+        h.frames(2);
+        h.step(&json!({"click": {"handle": "import_options:names"}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click": {"handle": "dialog:Body names:The solid's own name"}})).unwrap();
+        h.frames(2);
+        let held = h.app.import_options.clone().expect("still open");
+        assert_eq!(Value::Object(request(&h.app, &held).options), json!({"names": "solid"}));
+        h.step(&json!({"click": {"handle": "import_options:ok"}})).unwrap();
+        h.settle();
+        assert!(h.app.import_options.is_none());
+        let names: Vec<String> = h.app.session.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+        assert_eq!(names, ["Body1"], "the solid's own name did not reach the import");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

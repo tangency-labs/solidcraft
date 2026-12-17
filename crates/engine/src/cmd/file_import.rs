@@ -527,7 +527,7 @@ pub(crate) fn realign_imports(doc: &mut solidcraft_doc::Document) -> Vec<std::sy
             let FeatureKind::Import { step, records, .. } = &doc.features[idx].kind else { continue };
             let (key, payload) = match records {
                 Some(r) => {
-                    let (hash, len) = r.digest().map_or((0, 0), |d| (d.hash, d.bytes));
+                    let (hash, len) = solidcraft_doc::kernel::records_digest(r).map_or((0, 0), |d| (d.hash, d.bytes));
                     ((1u8, hash, len), RealignPayload::Records(r.clone()))
                 }
                 None => {
@@ -647,8 +647,9 @@ pub(crate) fn file_stem_name(path: &std::path::Path) -> Option<String> {
 
 /// Add an import feature `kind` (named `feature_name`, with the file's `body_names`) inside a
 /// new component named `name`, and for a STEP assembly (`imp`) the components of its tree.
-/// By body, `hidden` says which start hidden and `layers` which folder of the Bodies folder each
-/// goes into (the file's layer). Evaluates the design. Returns the feature and the component.
+/// By body, `hidden` says which start hidden, `layers` which folder of the Bodies folder each
+/// goes into (the file's layer) and `materials` the physical material the file states for it
+/// ([`assign_materials`]). Evaluates the design. Returns the feature and the component.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn add_in_component(
     s: &mut Session,
@@ -657,6 +658,7 @@ pub(crate) fn add_in_component(
     body_names: Vec<String>,
     hidden: &[bool],
     layers: &[Option<String>],
+    materials: &[Option<solidcraft_kernel::FileMaterial>],
     name: &str,
     tree: Tree<'_>,
     seed_metadata: bool,
@@ -669,7 +671,7 @@ pub(crate) fn add_in_component(
     {
         seed_component_metadata(s.doc_mut(), top, &root.metadata);
     }
-    add_into_component(s, top, top_occ, kind, feature_name, body_names, hidden, layers, tree, seed_metadata)
+    add_into_component(s, top, top_occ, kind, feature_name, body_names, hidden, layers, materials, tree, seed_metadata)
 }
 
 /// [`add_in_component`] into the component `top` that already exists (placed by `top_occ`), empty
@@ -684,6 +686,7 @@ pub(crate) fn add_into_component(
     body_names: Vec<String>,
     hidden: &[bool],
     layers: &[Option<String>],
+    materials: &[Option<solidcraft_kernel::FileMaterial>],
     tree: Tree<'_>,
     seed_metadata: bool,
 ) -> Result<(u64, Placed)> {
@@ -760,6 +763,10 @@ pub(crate) fn add_into_component(
         f.made_component = Some(top);
     }
     let moves: Vec<(usize, u64, Mat)> = plan.bodies.iter().filter_map(|(b, slot, offset)| comps.get(*slot).map(|c| (*b, *c, *offset))).collect();
+    // A mesh body's forecast name may be an earlier body's (the same file inserted again): what
+    // that body has is put back if this one is built under another name.
+    let earlier: Vec<(String, Option<u64>, Option<Mat>)> =
+        names.iter().flatten().map(|n| (n.clone(), s.doc.body_components.get(n).copied(), s.doc.body_offsets.get(n).copied())).collect();
     put_bodies(s, &names, &moves);
     let rigid_group = if plan.places.is_empty() { None } else { Some(add_rigid_group(s, top, made)?) };
     s.active_sketch = None;
@@ -779,9 +786,16 @@ pub(crate) fn add_into_component(
         if built != forecast {
             let mut it = built.into_iter();
             let actual: Vec<Option<String>> = names.iter().map(|n| n.as_ref().and_then(|_| it.next())).collect();
-            for n in forecast {
-                s.doc_mut().body_components.remove(&n);
-                s.doc_mut().body_offsets.remove(&n);
+            let d = s.doc_mut();
+            for (n, component, offset) in earlier {
+                match component {
+                    Some(c) => d.body_components.insert(n.clone(), c),
+                    None => d.body_components.remove(&n),
+                };
+                match offset {
+                    Some(m) => d.body_offsets.insert(n, m),
+                    None => d.body_offsets.remove(&n),
+                };
             }
             put_bodies(s, &actual, &moves);
             s.refresh();
@@ -802,8 +816,83 @@ pub(crate) fn add_into_component(
     }
     let layered: Vec<(&str, &str)> = built_names.iter().zip(layers).filter_map(|(name, layer)| Some((name.as_deref()?, layer.as_deref()?))).collect();
     put_in_folders(s, id, &layered)?;
+    let stated: Vec<(&str, &solidcraft_kernel::FileMaterial)> =
+        built_names.iter().zip(materials).filter_map(|(name, m)| Some((name.as_deref()?, m.as_ref()?))).collect();
+    assign_materials(s, id, &stated);
     let name = s.doc.components.iter().find(|c| c.id == top).map(|c| c.name.clone()).unwrap_or_default();
     Ok((id, Placed { component: top, occurrence: top_occ, name, components: comps.len(), rigid_group }))
+}
+
+/// Give each of the feature's bodies named in `stated` the physical material its file states
+/// (#25169), as [`file_material`] finds or makes it in the design. A body whose material is the
+/// default, or for which none can be found or made, is left with the default. Each material is
+/// noted as the file's (`file_materials`), so that the body's file colour shows over its look
+/// until another material is assigned; a body of the feature the file gives none has no such note.
+fn assign_materials(s: &mut Session, feature: u64, stated: &[(&str, &solidcraft_kernel::FileMaterial)]) {
+    let built: Vec<String> = s.model.state().bodies.iter().filter(|b| b.feature == feature).map(|b| b.name.clone()).collect();
+    for name in &built {
+        if s.doc.file_materials.contains_key(name) {
+            s.doc_mut().file_materials.remove(name);
+        }
+    }
+    for (name, m) in stated {
+        if !built.iter().any(|b| b == name) {
+            continue;
+        }
+        if let Some(material) = file_material(s.doc_mut(), m).filter(|m| m != solidcraft_doc::DEFAULT_MATERIAL) {
+            s.doc_mut().materials.insert((*name).to_string(), material.clone());
+            s.doc_mut().file_materials.insert((*name).to_string(), material);
+        }
+    }
+}
+
+/// The design's material for one a STEP file states, by name and density (g/cm³):
+/// - with a name and a density: the built-in material of that name when its density is the
+///   file's, else this design's material of that name, or a copy named `<name> (imported N)` for
+///   that very name, with the file's density; else a new design material with the file's name
+///   and density, named `<name> (imported N)` (the first N free) when the name is taken by a
+///   material of another density;
+/// - with a name alone: the built-in or design material of that name, if there is one;
+/// - with a density alone, or a density no material may have: none (nothing names it).
+///
+/// Names are compared without regard to ASCII case; a name is cut to 128 characters, and trimmed
+/// again after the cut, as the design trims a name it looks up ([`solidcraft_doc::Document::user_material`]).
+fn file_material(doc: &mut solidcraft_doc::Document, m: &solidcraft_kernel::FileMaterial) -> Option<String> {
+    let cut: String = m.name.as_deref()?.trim().chars().take(128).collect();
+    let name = cut.trim_end().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let Some(density) = m.density else { return doc.material_name(&name) };
+    if !solidcraft_doc::valid_density(density) {
+        return None;
+    }
+    // A copy keeps the whole name, so a copy made for one name is never taken for another that
+    // begins the same way.
+    let copy = |n: &str| {
+        n.get(..name.len())
+            .filter(|head| head.eq_ignore_ascii_case(&name))
+            .and_then(|_| n.get(name.len()..))
+            .and_then(|rest| rest.strip_prefix(" (imported "))
+            .and_then(|rest| rest.strip_suffix(')'))
+            .is_some_and(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()))
+    };
+    if solidcraft_doc::material_density(&name) == Some(density) {
+        return doc.material_name(&name);
+    }
+    if let Some(same) = doc.user_materials.iter().find(|u| (u.name.eq_ignore_ascii_case(&name) || copy(&u.name)) && u.density == density) {
+        return Some(same.name.clone());
+    }
+    if doc.user_materials.len() >= solidcraft_doc::MAX_USER_MATERIALS {
+        return None;
+    }
+    let new = if doc.material_name(&name).is_none() {
+        name
+    } else {
+        (1..=solidcraft_doc::MAX_USER_MATERIALS + 1).map(|k| format!("{name} (imported {k})")).find(|n| doc.material_name(n).is_none())?
+    };
+    doc.user_materials.push(solidcraft_doc::UserMaterial { name: new.clone(), density, appearance: None, physical_card: None });
+    Some(new)
 }
 
 /// Seed a component with the product metadata the STEP file gave it: SolidCraft's known keys in
@@ -864,7 +953,7 @@ fn put_in_folders(s: &mut Session, feature: u64, layered: &[(&str, &str)]) -> Re
                 Some(id) => id,
                 None => {
                     let d = s.doc_mut();
-                    let id = d.allocate_id()?;
+                    let id = d.new_object_id()?;
                     d.browser_groups.push(solidcraft_doc::BrowserGroup {
                         id,
                         name: part,
