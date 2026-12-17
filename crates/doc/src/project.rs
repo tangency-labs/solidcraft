@@ -246,6 +246,11 @@ pub struct Resolved {
     /// one for edges. The link records them ([`Link::curve_edges`]) and is matched by them when
     /// it is read again (#18711).
     pub edge_names: Vec<String>,
+    /// For the section of one face by the sketch plane, the persistent name of the model edge
+    /// each end of each piece of `geom` lies on (empty where no one edge owns it): one pair per
+    /// piece, or empty when the pieces are not known one for one. The link saves them at its
+    /// pick ([`solidcraft_sketch::Link::end_edges`]).
+    pub end_edges: Vec<[String; 2]>,
 }
 
 /// Resolutions of body-based references, keyed by the query, the sketch plane, and the O(1)
@@ -1005,6 +1010,7 @@ fn resolve_uncached(
     let mut edge_index = None;
     let mut vertex_index = None;
     let mut edge_names = Vec::new();
+    let mut end_edges: Vec<[String; 2]> = Vec::new();
     let mut source = src.clone();
     let mut wires: Vec<Vec<Vec3>> = Vec::new();
     let mut exact: Vec<Vec<WireCurve>> = Vec::new();
@@ -1046,7 +1052,10 @@ fn resolve_uncached(
             source = LinkSource::Face { body: name, at: q };
             match kind {
                 LinkKind::Intersect => match st.bodies.get(bi).map(|b| axial_section(b, plane, f)).transpose()?.flatten() {
-                    Some(exact) => exact,
+                    Some((exact, ends)) => {
+                        end_edges = ends;
+                        exact
+                    }
                     None => section(plane, &mesh, Some(f), st.bodies.get(bi).is_some_and(shaded_flat)),
                 },
                 _ => {
@@ -1336,7 +1345,9 @@ fn resolve_uncached(
     } else {
         edge_names
     };
-    Ok(Resolved { geom: merge_split_circles(geom), wires, exact, source, moved, face_index, edge_index, vertex_index, edge_names })
+    let geom = merge_split_circles(geom);
+    let end_edges = if end_edges.len() == geom.len() { end_edges } else { Vec::new() };
+    Ok(Resolved { geom, wires, exact, source, moved, face_index, edge_index, vertex_index, edge_names, end_edges })
 }
 
 /// An origin axis (`X`, `Y`, `Z`) or a component origin's axis by its datum key (#15086), where
@@ -2508,6 +2519,7 @@ fn resolve_named_edge(st: &ModelState, plane: &Plane, kind: LinkKind, body: &str
         edge_index: Some(index),
         vertex_index: None,
         edge_names: Vec::new(),
+        end_edges: Vec::new(),
     };
     cache_insert(&lookup, resolved.clone());
     Ok(resolved)
@@ -2530,6 +2542,7 @@ fn resolve_named_vertex(plane: &Plane, kind: LinkKind, body: &str, index: usize,
         edge_index: None,
         vertex_index: Some(index),
         edge_names: Vec::new(),
+        end_edges: Vec::new(),
     })
 }
 
@@ -2563,11 +2576,15 @@ fn resolve_named_face(
     let face_index = Some(index);
     let index = u32::try_from(index).map_err(|_| DocError::Invalid("named projection face index exceeds limit".into()))?;
     let mut edge_names = Vec::new();
+    let mut end_edges: Vec<[String; 2]> = Vec::new();
     let mut wires = Vec::new();
     let mut exact = Vec::new();
     let geom = if kind == LinkKind::Intersect {
         match axial_section(target, plane, index)? {
-            Some(exact) => exact,
+            Some((exact, ends)) => {
+                end_edges = ends;
+                exact
+            }
             None => section(plane, &mesh, Some(index), shaded_flat(target)),
         }
     } else {
@@ -2601,6 +2618,7 @@ fn resolve_named_face(
         edge_index: None,
         vertex_index: None,
         edge_names,
+        end_edges,
     };
     cache_insert(&lookup, resolved.clone());
     Ok(resolved)
@@ -2744,7 +2762,7 @@ pub fn resolve_face_indices(
         for index in indices {
             let index = u32::try_from(*index).map_err(|_| DocError::Invalid("anchored face index exceeds format bounds".into()))?;
             match axial_section(body, plane, index)? {
-                Some(exact) => geometry.extend(exact),
+                Some((exact, _)) => geometry.extend(exact),
                 None => geometry.extend(section(plane, &mesh, Some(index), shaded_flat(body))),
             }
         }
@@ -2844,6 +2862,7 @@ pub fn resolve_face_indices(
         edge_index: None,
         vertex_index: None,
         edge_names,
+        end_edges: Vec::new(),
     };
     if let Some(lookup) = &lookup {
         cache_insert(lookup, resolved.clone());
@@ -3528,6 +3547,7 @@ pub(crate) fn refresh_sketch_links_with(
                     edge_index: None,
                     vertex_index: None,
                     edge_names: Vec::new(),
+                    end_edges: Vec::new(),
                 })
             })
         } else if l.auto_face {
@@ -5339,11 +5359,33 @@ fn axial_pieces_to_link_geom(pieces: Vec<solidcraft_kernel::AxialPiece>, plane: 
 /// one of revolution (a cylinder, cone, sphere or torus) and the plane holds its axis: lines
 /// and circles from the kernel, trimmed at the face's edges ([`solidcraft_kernel::axial_face_section`],
 /// #17496, #17498, #17499, #17500). `None` for any other face or plane, which [`section`] cuts.
-fn axial_section(body: &crate::ModelBody, plane: &Plane, face: u32) -> Result<Option<Vec<LinkGeom>>> {
+fn axial_section(body: &crate::ModelBody, plane: &Plane, face: u32) -> Result<Option<(Vec<LinkGeom>, Vec<[String; 2]>)>> {
     let Some(pieces) = solidcraft_kernel::axial_face_section(&body.body, face as usize, plane).map_err(|e| DocError::Invalid(e.to_string()))? else {
         return Ok(None);
     };
-    Ok(Some(axial_pieces_to_link_geom(pieces, plane)))
+    let ends = section_end_edges(body, plane, face, &pieces);
+    Ok(Some((axial_pieces_to_link_geom(pieces, plane), ends)))
+}
+
+/// The persistent name of the model edge each end of `pieces`, the section of face `face` of
+/// `body` by `plane`, lies on, one pair per piece: the kernel's own reading of the same section
+/// says which edge ([`solidcraft_kernel::revolved_face_section_edges`]), and is used only when it
+/// gives these very pieces. An end no one edge owns (a corner, a circle, an edge the plane holds)
+/// or an edge no name follows exactly gives an empty name. Empty for a mesh body, or when the
+/// two readings differ.
+fn section_end_edges(body: &crate::ModelBody, plane: &Plane, face: u32, pieces: &[solidcraft_kernel::AxialPiece]) -> Vec<[String; 2]> {
+    if body.body.is_mesh() {
+        return Vec::new();
+    }
+    let Ok(Some(owned)) = solidcraft_kernel::revolved_face_section_edges(&body.body, face as usize, plane) else {
+        return Vec::new();
+    };
+    if owned.len() != pieces.len() || owned.iter().zip(pieces).any(|((piece, _), given)| piece != given) {
+        return Vec::new();
+    }
+    let names = crate::naming::edge_name_index(body);
+    let name = |edge: Option<usize>| edge.and_then(|e| names.names.get(e).cloned()).unwrap_or_default();
+    owned.iter().map(|(_, ends)| [name(ends[0]), name(ends[1])]).collect()
 }
 
 /// The section of face `face` of `body` by the sketch plane, exactly, when the face's surface is
@@ -7087,6 +7129,7 @@ mod projection_cache_tests {
             edge_index: None,
             vertex_index: None,
             edge_names: Vec::new(),
+            end_edges: Vec::new(),
         };
 
         let sample = make_resolved(128, 1.0);

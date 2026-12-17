@@ -396,6 +396,32 @@ pub struct Link {
     /// name no edge has any more makes the link lost.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub omit_edges: Vec<String>,
+    /// For an `Intersect` link of one face's section: the model edge each end of the section's
+    /// pieces lay on when the face was picked, saved against the stable id of the link's point
+    /// there. A tie made to such a point follows its edge when the section is read again, however
+    /// many pieces the section has then ([`EndEdge`]). Empty for a link saved before, a pick whose
+    /// ends no one edge owns, or a section of other faces: those are matched by their geometry.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub end_edges: Vec<EndEdge>,
+    /// The edge each end of the pieces of the reading about to be matched lies on, one pair per
+    /// piece in the order given, as the document read them (empty: none known). Set just before
+    /// an update and cleared by it; never saved.
+    #[serde(skip)]
+    pub fresh_ends: Vec<[String; 2]>,
+}
+
+/// Where one point of an `Intersect` link lay when its face was picked: on the model edge named
+/// `edge`, the `rank`-th (by place in the sketch, `x` then `y`) of the `of` ends of the section
+/// that lie on edges of that name. An end is found again only as the end with this same name,
+/// rank and count: two ends that lie on edges of one name (the two sides of a tube) are told
+/// apart by their place, and a count that changed leaves every one of them unproved.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EndEdge {
+    pub point: String,
+    pub edge: String,
+    pub rank: u32,
+    pub of: u32,
 }
 
 /// Most members one link may leave out.
@@ -462,6 +488,8 @@ impl Link {
             frozen: false,
             hidden: false,
             omit_edges: Vec::new(),
+            end_edges: Vec::new(),
+            fresh_ends: Vec::new(),
         }
     }
 }
