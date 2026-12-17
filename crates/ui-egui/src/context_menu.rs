@@ -1515,6 +1515,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         } else {
             v.push(cmd(app, "solid.press_pull", "Press Pull"));
         }
+        v.push(cmd(app, "solid.move", "Move/Copy"));
         if matches!(sel, [Sel::Face { .. }]) {
             v.push(cmd(app, "solid.transform_face", "Transform Face"));
         }
@@ -1676,6 +1677,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         if !app.copied_ink.is_empty() {
             v.push(act("ui.paste", "Paste", "paste").key(&crate::ui_kit::chord_label("Ctrl+V")));
         }
+        v.push(cmd(app, "solid.move", "Move/Copy"));
         v.push(Item::sep());
         v.push(act("ui.nav", "Pan", "pan").with(json!({ "mode": "pan" })));
         v.push(act("ui.nav", "Zoom", "zoom").with(json!({ "mode": "zoom" })));
