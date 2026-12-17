@@ -475,27 +475,32 @@ fn event(panel: &PanelSnapshot, kind: model::EventKind, path: &str, row: Option<
 }
 pub(super) type Actions = Vec<(String, model::UiEvent)>;
 
+/// The edits of a field a [`Draft`] waits for.
+const MAX_PENDING_EDITS: usize = 64;
+
 /// What a form field shows while the plugin has yet to answer its newest edit. The next edit goes on
 /// from this, not from the older value still in the panel's data.
 #[derive(Clone)]
 struct Draft<T> {
     observed_source: T,
     value: T,
-    submitted: Option<T>,
+    /// The source values that will acknowledge the edits not answered yet, oldest first.
+    submitted: Vec<T>,
 }
 
 impl<T: Clone + PartialEq + Send + Sync + 'static> Draft<T> {
     /// The field's draft, brought up to date with the panel's `source` value.
     fn load(ui: &egui::Ui, id: egui::Id, source: T) -> Self {
         let Some(mut draft) = ui.ctx().data_mut(|data| data.get_temp::<Self>(id)) else {
-            return Self { observed_source: source.clone(), value: source, submitted: None };
+            return Self { observed_source: source.clone(), value: source, submitted: Vec::new() };
         };
         if draft.observed_source != source {
-            // Only an observed acknowledgement of the latest edit ends its pending state. It leaves
+            // Only an observed acknowledgement of the latest edit ends its pending state: one of an
+            // older edit, also an equal one (up, up, down), leaves the newer ones pending. It keeps
             // the value as it was typed: one converted between units may differ in its last bit.
-            if draft.submitted.as_ref() == Some(&source) {
-                draft.submitted = None;
-            } else if draft.submitted.is_none() {
+            if let Some(at) = draft.submitted.iter().position(|submitted| *submitted == source) {
+                draft.submitted.drain(..=at);
+            } else if draft.submitted.is_empty() {
                 draft.value.clone_from(&source);
             }
             draft.observed_source = source;
@@ -506,11 +511,12 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> Draft<T> {
     /// Keep the draft after its control drew. `submitted` is the source value that will
     /// acknowledge an edit made in this frame; a `finished` edit goes back to following the panel.
     fn store(mut self, ui: &egui::Ui, id: egui::Id, submitted: Option<T>, finished: bool) {
-        if submitted.is_some() {
-            self.submitted = submitted;
-        }
+        self.submitted.extend(submitted);
+        // The plugin may answer only some of the edits: the oldest are forgotten.
+        let forgotten = self.submitted.len().saturating_sub(MAX_PENDING_EDITS);
+        self.submitted.drain(..forgotten);
         if finished {
-            self.submitted = None;
+            self.submitted.clear();
             self.value.clone_from(&self.observed_source);
         }
         ui.ctx().data_mut(|data| data.insert_temp(id, self));
@@ -912,7 +918,8 @@ fn form(ui: &mut egui::Ui, panel: &PanelSnapshot, spec: &model::FormSpec, action
                     model::FieldKind::Angle => "°".into(),
                     _ => String::new(),
                 };
-                let id = ui.scope_id().with(&path);
+                // A draft is in the unit it was typed in: another unit starts from the panel's value.
+                let id = ui.scope_id().with((&path, &suffix));
                 let mut draft = Draft::load(ui, id, source * scale);
                 let response = crate::ui_kit::row(ui, &field.label, |ui| {
                     crate::ui_kit::number_field(ui, &mut draft.value, f64::NEG_INFINITY..=f64::INFINITY, 0.1, &suffix)
