@@ -323,7 +323,7 @@ pub enum EventKind {
     },
     /// E7: two faces come to lie on one plane.
     Cosurface {
-        /// The faces.
+        /// The faces: the moved one, then the neighbour.
         faces: [FaceId; 2],
     },
 }
@@ -372,6 +372,12 @@ pub enum Unclassified {
     OutOfRange {
         /// The vertex.
         vertex: VertexId,
+    },
+    /// A moved plane and a neighbour's plane whose exact coefficients leave the range of
+    /// doubles, so whether they become one plane is not decided.
+    OutOfRangeFaces {
+        /// The moved face and the neighbour.
+        faces: [FaceId; 2],
     },
 }
 
@@ -512,7 +518,9 @@ fn trig_roots(c: [Ivl; 3], angle: f64) -> Vec<(Ivl, Decision)> {
 
 /// The topology events of moving the planar faces `faces` of `b` by `motion`, without
 /// building anything: each edge at a moved vertex whose length reaches zero in `(0, 1]` of
-/// the move (E1), and what could not be decided.
+/// the move (E1), each face whose edges vanish together, so it closes to an edge or a point
+/// (E3, E4), each moved plane that comes to lie on a neighbour's plane (E7), and what could
+/// not be decided.
 ///
 /// # Errors
 ///
@@ -621,6 +629,9 @@ pub fn classify_planar(
             edges.extend(vertex::edges(b, v, None)?);
         }
     }
+    // the scaled length of each edge event, beside it: how a face's edges are proven to vanish
+    // at one fraction
+    let mut roots: Vec<Option<Wave>> = Vec::new();
     for e in edges {
         k.check_cancelled(OP)?;
         let ends = edge::vertices(b, e, None)?;
@@ -681,6 +692,7 @@ pub fn classify_planar(
                 at,
                 decided,
             });
+            roots.push(Some(length.clone()));
         }
         // a length that ends within tolerance of zero is decided as zero (§3.4): the exact
         // signs above are those of the rounded planes and points
@@ -694,6 +706,58 @@ pub fn classify_planar(
                     at: Ivl::from(1.0),
                     decided: Decision::Ambiguous,
                 });
+                roots.push(None);
+            }
+        }
+    }
+
+    // E3 and E4: a face whose edges vanish at one fraction of the move
+    let closures = face_closures(b, &report.events, &roots, path.basis)?;
+    report.events.extend(closures);
+
+    // E7: a moved plane that comes to lie on a neighbour's plane, the neighbours counted
+    // across a face that closes between them
+    let closed: BTreeSet<FaceId> = report
+        .events
+        .iter()
+        .filter_map(|e| match e.kind {
+            EventKind::FaceToEdge { face } | EventKind::FaceToPoint { face } => Some(face),
+            _ => None,
+        })
+        .collect();
+    for &m in &moved {
+        // a moved face that is not a plane is named at its vertices already
+        let Some(wave) = (match face_plane(b, m)? {
+            Some((n, q)) => PlaneWave::moved(n, q, &path),
+            None => continue,
+        }) else {
+            continue;
+        };
+        let near = neighbours(b, m)?;
+        let mut candidates = near.clone();
+        for &c in near.intersection(&closed) {
+            candidates.extend(neighbours(b, c)?);
+        }
+        for g in candidates {
+            if moved.contains(&g) {
+                continue;
+            }
+            k.check_cancelled(OP)?;
+            let Some((n, q)) = face_plane(b, g)? else {
+                continue;
+            };
+            let Some(found) = coplanar(&wave, n, q, path.basis) else {
+                report
+                    .unclassified
+                    .push(Unclassified::OutOfRangeFaces { faces: [m, g] });
+                continue;
+            };
+            for (at, decided) in found {
+                report.events.push(LocalEvent {
+                    kind: EventKind::Cosurface { faces: [m, g] },
+                    at,
+                    decided,
+                });
             }
         }
     }
@@ -703,6 +767,199 @@ pub fn classify_planar(
             .then_with(|| event_key(&a.kind).cmp(&event_key(&b.kind)))
     });
     Ok(report)
+}
+
+/// How two edge events stand in time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Together {
+    /// Their scaled lengths are exactly proportional, so their zeros are the same.
+    Proven,
+    /// Their enclosures overlap, and nothing proves them equal.
+    Maybe,
+    /// Apart.
+    Apart,
+}
+
+/// Whether events `a` and `b`, with the scaled lengths whose zeros they are (where they have
+/// them), are at one fraction of the move. Lengths exactly proportional have the same zeros;
+/// under a translation a length is `c0 + c1 t`, so lengths that are not have different ones.
+fn together(
+    a: (&LocalEvent, &Option<Wave>),
+    b: (&LocalEvent, &Option<Wave>),
+    basis: Basis,
+) -> Together {
+    let (x, y) = (a.0.at, b.0.at);
+    let overlap = x.lo <= y.hi && y.lo <= x.hi;
+    if !overlap {
+        return Together::Apart;
+    }
+    if let (Some(w), Some(v)) = (a.1, b.1) {
+        let minor = |i: usize, j: usize| -> Option<bool> {
+            let [wi, wj, vi, vj] = [w.0.get(i)?, w.0.get(j)?, v.0.get(i)?, v.0.get(j)?];
+            Some(ex::is_zero(&ex::sub(&mul(wi, vj)?, &mul(wj, vi)?)))
+        };
+        match [minor(0, 1), minor(0, 2), minor(1, 2)] {
+            [Some(true), Some(true), Some(true)] => return Together::Proven,
+            [Some(_), Some(_), Some(_)] if basis == Basis::Translation => return Together::Apart,
+            _ => {}
+        }
+    }
+    Together::Maybe
+}
+
+/// The weaker of two decisions.
+fn weaker(a: Decision, b: Decision) -> Decision {
+    let rank = |d: Decision| match d {
+        Decision::Exact => 0,
+        Decision::Certified => 1,
+        Decision::Ambiguous => 2,
+    };
+    if rank(a) >= rank(b) {
+        a
+    } else {
+        b
+    }
+}
+
+/// The faces across an edge from `f`.
+fn neighbours(b: &Brep, f: FaceId) -> Result<BTreeSet<FaceId>> {
+    let mut out = BTreeSet::new();
+    for e in face4::edges(b, f, None, false, None)? {
+        out.extend(edge::faces(b, e, None)?.into_iter().filter(|&g| g != f));
+    }
+    Ok(out)
+}
+
+/// The faces of one loop that close at one fraction of the move (§3.2): to a point (E4)
+/// when every edge of the loop vanishes there, and to an edge (E3) when every edge but two
+/// that share no vertex does, so that those two meet. A closure is decided as the weakest of
+/// its edges' events when their fractions are proven equal (their scaled lengths are exactly
+/// proportional), and [`Decision::Ambiguous`] when only their enclosures overlap.
+///
+/// # Errors
+///
+/// Those of the face and edge reads.
+fn face_closures(
+    b: &Brep,
+    events: &[LocalEvent],
+    roots: &[Option<Wave>],
+    basis: Basis,
+) -> Result<Vec<LocalEvent>> {
+    let vanishing = |i: usize| match events.get(i).map(|e| e.kind) {
+        Some(EventKind::EdgeVanishes { edge }) => Some(edge),
+        _ => None,
+    };
+    let mut faces = BTreeSet::new();
+    for i in 0..events.len() {
+        if let Some(e) = vanishing(i) {
+            faces.extend(edge::faces(b, e, None)?);
+        }
+    }
+    let mut out = Vec::new();
+    for f in faces {
+        if face4::upward_loopuses(b, f, false, None)?.len() != 1 {
+            continue;
+        }
+        let loop_edges: BTreeSet<EdgeId> =
+            face4::edges(b, f, None, false, None)?.into_iter().collect();
+        let mine: Vec<usize> = (0..events.len())
+            .filter(|&i| vanishing(i).is_some_and(|e| loop_edges.contains(&e)))
+            .collect();
+        let mut used: BTreeSet<usize> = BTreeSet::new();
+        for &i in &mine {
+            let (Some(anchor), Some(anchor_root)) = (events.get(i), roots.get(i)) else {
+                continue;
+            };
+            if used.contains(&i) {
+                continue;
+            }
+            let mut members = vec![i];
+            let mut proven = true;
+            for &j in &mine {
+                let (Some(other), Some(other_root)) = (events.get(j), roots.get(j)) else {
+                    continue;
+                };
+                if j == i {
+                    continue;
+                }
+                match together((anchor, anchor_root), (other, other_root), basis) {
+                    Together::Proven => members.push(j),
+                    Together::Maybe => {
+                        members.push(j);
+                        proven = false;
+                    }
+                    Together::Apart => {}
+                }
+            }
+            let covered: BTreeSet<EdgeId> = members.iter().filter_map(|&j| vanishing(j)).collect();
+            let rest: Vec<EdgeId> = loop_edges.difference(&covered).copied().collect();
+            let kind = match rest[..] {
+                [] => EventKind::FaceToPoint { face: f },
+                [e1, e2] => {
+                    let ends1 = edge::vertices(b, e1, None)?;
+                    let ends2 = edge::vertices(b, e2, None)?;
+                    if ends1.iter().flatten().any(|v| ends2.contains(&Some(*v))) {
+                        continue;
+                    }
+                    EventKind::FaceToEdge { face: f }
+                }
+                _ => continue,
+            };
+            let mut at = anchor.at;
+            let mut decided = anchor.decided;
+            for e in members.iter().filter_map(|&j| events.get(j)) {
+                at = Ivl::new(at.lo.min(e.at.lo), at.hi.max(e.at.hi));
+                decided = weaker(decided, e.decided);
+            }
+            if !proven {
+                decided = Decision::Ambiguous;
+            }
+            used.extend(members);
+            out.push(LocalEvent { kind, at, decided });
+        }
+    }
+    Ok(out)
+}
+
+/// The fractions at which the moved plane `moved` and the fixed plane with normal `n` through
+/// `q` become one plane, normals the same way (E7): exact under a translation, where the
+/// normals stay and are parallel by exact signs or never; [`Decision::Ambiguous`] under a turn,
+/// where a zero of the gap between them is kept when the normals' cross product's enclosures
+/// all hold zero there (two conditions at once, which one sign change cannot certify). None
+/// where an exact product leaves its range.
+fn coplanar(moved: &PlaneWave, n: Vec3, q: Vec3, basis: Basis) -> Option<Vec<(Ivl, Decision)>> {
+    let fixed = constant_vec(n);
+    let nn = Wave::constant(ex::dot(n, n)?);
+    let d = Wave::constant(ex::dot(n, q)?);
+    let across = cross(&moved.normal, &fixed)?;
+    let along = dot(&moved.normal, &fixed)?;
+    // N = s n and O = s d for one s > 0 exactly when N x n = 0, N.n > 0 and O (n.n) = d (N.n)
+    let gap = moved.offset.mul(&nn)?.sub(&along.mul(&d)?);
+    if gap.is_constant() {
+        return Some(Vec::new());
+    }
+    Some(match basis {
+        Basis::Translation => {
+            if !across
+                .iter()
+                .all(|w| w.is_constant() && ex::is_zero(&w.0[0]))
+                || ex::sign(&along.0[0]) <= 0
+            {
+                return Some(Vec::new());
+            }
+            sign_changes(&gap, basis)
+        }
+        Basis::Turn { .. } => sign_changes(&gap, basis)
+            .into_iter()
+            .filter(|&(at, _)| {
+                across.iter().all(|w| {
+                    let v = w.at(basis, at);
+                    v.lo <= 0.0 && 0.0 <= v.hi
+                }) && along.at(basis, at).hi > 0.0
+            })
+            .map(|(at, _)| (at, Decision::Ambiguous))
+            .collect(),
+    })
 }
 
 /// Whether the edge's true length at the end of the move, `length / (D1 D2 |dir|)`, may be
@@ -827,9 +1084,9 @@ mod tests {
         let mut got: Vec<EdgeId> = report
             .events
             .iter()
-            .map(|e| match e.kind {
-                EventKind::EdgeVanishes { edge } => edge,
-                ref other => panic!("unexpected event {other:?}"),
+            .filter_map(|e| match e.kind {
+                EventKind::EdgeVanishes { edge } => Some(edge),
+                _ => None,
             })
             .collect();
         got.sort();
@@ -843,11 +1100,37 @@ mod tests {
         }
     }
 
+    /// The faces of `report` that close to an edge, sorted.
+    fn closing_to_edges(report: &EventReport) -> Vec<FaceId> {
+        let mut out: Vec<FaceId> = report
+            .events
+            .iter()
+            .filter_map(|e| match e.kind {
+                EventKind::FaceToEdge { face } => Some(face),
+                _ => None,
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// The 10 x 10 x 15 box's four sides, sorted.
+    fn box_sides(b: &Brep) -> Vec<FaceId> {
+        let mut out: Vec<FaceId> = [(10.0, 5.0), (0.0, 5.0), (5.0, 0.0), (5.0, 10.0)]
+            .into_iter()
+            .map(|(x, y)| face_plane_at(b, Point3::new(x, y, 7.5)).0)
+            .collect();
+        out.sort();
+        out
+    }
+
     #[test]
     fn a_box_top_moved_past_the_bottom_makes_its_side_edges_vanish() {
         let (b, report) = box_top_moved(-20.0);
         assert_vanish_at(&report, &vertical_edges(&b), 0.75);
         assert!(report.unclassified.is_empty(), "{report:?}");
+        // each side loses both its vertical edges there: its top and bottom edges meet
+        assert_eq!(closing_to_edges(&report), box_sides(&b), "{report:?}");
     }
 
     #[test]
@@ -863,6 +1146,7 @@ mod tests {
     fn an_event_at_the_end_of_the_move_is_reported() {
         let (b, report) = box_top_moved(-15.0);
         assert_vanish_at(&report, &vertical_edges(&b), 1.0);
+        assert_eq!(closing_to_edges(&report), box_sides(&b), "{report:?}");
     }
 
     #[test]
@@ -931,9 +1215,9 @@ mod tests {
         let mut out: Vec<_> = report
             .events
             .iter()
-            .map(|e| match e.kind {
-                EventKind::EdgeVanishes { edge } => (edge, e.at, e.decided),
-                ref other => panic!("unexpected event {other:?}"),
+            .filter_map(|e| match e.kind {
+                EventKind::EdgeVanishes { edge } => Some((edge, e.at, e.decided)),
+                _ => None,
             })
             .collect();
         out.sort_by_key(|x| x.0);
@@ -964,6 +1248,21 @@ mod tests {
                 "{at:?} misses {want}"
             );
             assert_eq!(decided, Decision::Certified);
+        }
+        // the side at x = 10 loses both its vertical edges at one fraction (their scaled
+        // lengths are the same wave): its top edge comes down onto its bottom edge
+        let east = face_plane_at(&b, Point3::new(10.0, 5.0, 7.5)).0;
+        assert_eq!(closing_to_edges(&report), vec![east], "{report:?}");
+        for e in report
+            .events
+            .iter()
+            .filter(|e| e.kind == (EventKind::FaceToEdge { face: east }))
+        {
+            assert!(
+                e.at.lo <= want && want <= e.at.hi && e.at.hi - e.at.lo <= 1e-12,
+                "{e:?}"
+            );
+            assert_eq!(e.decided, Decision::Certified, "{e:?}");
         }
     }
 
@@ -1058,7 +1357,14 @@ mod tests {
         let m =
             FaceMotion::new(Vec3::new(0.0, 0.0, -(1.1 - 0.1)), Vec3::ZERO, Vec3::Z, 0.0).unwrap();
         let report = classify_planar(&k, &b, &[top], &m).unwrap();
-        assert_eq!(report.events.len(), 4, "{report:?}");
+        let edges = report
+            .events
+            .iter()
+            .filter(|e| matches!(e.kind, EventKind::EdgeVanishes { .. }))
+            .count();
+        assert_eq!(edges, 4, "{report:?}");
+        // the four sides close to an edge with them, as undecided as their edges
+        assert_eq!(closing_to_edges(&report).len(), 4, "{report:?}");
         for e in &report.events {
             assert!(e.at.hi >= 1.0 - 1e-9, "{e:?}");
         }
@@ -1078,5 +1384,211 @@ mod tests {
             "{at:?}"
         );
         assert_eq!(decided, Decision::Certified);
+    }
+
+    /// The events of `report` as (kind, enclosure, decision), sorted by kind.
+    fn kinds(report: &EventReport) -> Vec<(EventKind, Ivl, Decision)> {
+        let mut out: Vec<_> = report
+            .events
+            .iter()
+            .map(|e| (e.kind, e.at, e.decided))
+            .collect();
+        out.sort_by_key(|(kind, _, _)| event_key(kind));
+        out
+    }
+
+    /// The edges of `f` whose two ends have the same `coord`.
+    fn edges_level_in(b: &Brep, f: FaceId, coord: fn(&Point3) -> f64) -> Vec<EdgeId> {
+        let mut out: Vec<EdgeId> = face4::edges(b, f, None, false, None)
+            .unwrap()
+            .into_iter()
+            .filter(|&e| {
+                let vs = edge::vertices(b, e, None).unwrap();
+                let [Some(v), Some(w)] = vs[..] else {
+                    return false;
+                };
+                coord(&vertex::point(b, v).unwrap()) == coord(&vertex::point(b, w).unwrap())
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// Every event is exactly at `t` and decided exactly.
+    fn assert_all_exact_at(report: &EventReport, t: f64) {
+        for e in &report.events {
+            assert!(
+                e.at.lo <= t && t <= e.at.hi && e.at.hi - e.at.lo <= 1e-12,
+                "{e:?}"
+            );
+            assert_eq!(e.decided, Decision::Exact, "{e:?}");
+        }
+    }
+
+    /// A prism 20 long in z whose section is the trapezoid with base x in [0, 10] at y = 0
+    /// and top x in [4, 6] at y = 4: its band at y = 4 is 2 wide, between sides at 45 degrees.
+    /// The right side moved 4 in -x moves the band's right edge 4 in -x, so its two long
+    /// edges meet half way: the band closes to an edge, and its two short edges vanish.
+    #[test]
+    fn a_wedge_band_closes_to_an_edge() {
+        let mut k = Kernel::default();
+        let b = crate::primitive::api_primitives::create_wedge(
+            &mut k,
+            Point3::new(0.0, 0.0, 0.0),
+            [10.0, 4.0, 20.0],
+            [4.0, 6.0],
+            [0.0, 20.0],
+        )
+        .unwrap();
+        let band = face_plane_at(&b, Point3::new(5.0, 4.0, 10.0)).0;
+        let right = face_plane_at(&b, Point3::new(8.0, 2.0, 10.0)).0;
+        let motion = FaceMotion::new(Vec3::new(-4.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0).unwrap();
+        let report = classify_planar(&k, &b, &[right], &motion).unwrap();
+        let short = edges_level_in(&b, band, |p| p.z);
+        assert_eq!(short.len(), 2);
+        let got: Vec<EventKind> = kinds(&report)
+            .into_iter()
+            .map(|(kind, _, _)| kind)
+            .collect();
+        let mut want: Vec<EventKind> = short
+            .iter()
+            .map(|&edge| EventKind::EdgeVanishes { edge })
+            .collect();
+        want.push(EventKind::FaceToEdge { face: band });
+        assert_eq!(got, want, "{report:?}");
+        assert_all_exact_at(&report, 0.5);
+        assert!(report.unclassified.is_empty(), "{report:?}");
+    }
+
+    /// The frustum with base x and z in [0, 10] at y = 0 and top x and z in [4, 6] at y = 4:
+    /// its top is 2 by 2 and its sides are at 45 degrees, so each unit of rise takes 1 off the
+    /// top's half width. The top moved up 2 closes to a point half way.
+    #[test]
+    fn a_pyramid_frustum_top_closes_to_a_point() {
+        let mut k = Kernel::default();
+        let b = crate::primitive::api_primitives::create_wedge(
+            &mut k,
+            Point3::new(0.0, 0.0, 0.0),
+            [10.0, 4.0, 10.0],
+            [4.0, 6.0],
+            [4.0, 6.0],
+        )
+        .unwrap();
+        let top = face_plane_at(&b, Point3::new(5.0, 4.0, 5.0)).0;
+        let motion = FaceMotion::new(Vec3::new(0.0, 2.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0).unwrap();
+        let report = classify_planar(&k, &b, &[top], &motion).unwrap();
+        let mut edges = face4::edges(&b, top, None, false, None).unwrap();
+        edges.sort();
+        let got: Vec<EventKind> = kinds(&report)
+            .into_iter()
+            .map(|(kind, _, _)| kind)
+            .collect();
+        let mut want: Vec<EventKind> = edges
+            .iter()
+            .map(|&edge| EventKind::EdgeVanishes { edge })
+            .collect();
+        want.push(EventKind::FaceToPoint { face: top });
+        assert_eq!(got, want, "{report:?}");
+        assert_all_exact_at(&report, 0.5);
+        assert!(report.unclassified.is_empty(), "{report:?}");
+    }
+
+    /// An L block 20 by 10 (x by y) with a lower step at z = 10 over x in [10, 20] and an
+    /// upper top at z = 15 over x in [0, 10]. The lower step moved up 5 lies on the upper
+    /// top's plane at the end of the move; the riser between them closes to an edge there.
+    /// An L block 20 by 10 (x by y) with a lower step at z = 10 over x in [10, 20] and an
+    /// upper top at z = 15 over x in [0, 10], the riser between them at x = 10.
+    fn l_block(k: &mut Kernel) -> Brep {
+        use crate::curve::curve::Curve;
+        use crate::primitive::api_curves::create_line_segment;
+        let section = [
+            (0.0, 0.0),
+            (20.0, 0.0),
+            (20.0, 10.0),
+            (10.0, 10.0),
+            (10.0, 15.0),
+            (0.0, 15.0),
+        ];
+        let curves: Vec<Curve> = (0..section.len())
+            .map(|i| {
+                let (ax, az) = section[i];
+                let (bx, bz) = section[(i + 1) % section.len()];
+                Curve::from(
+                    create_line_segment(Vec3::new(ax, 0.0, az), Vec3::new(bx, 0.0, bz)).unwrap(),
+                )
+            })
+            .collect();
+        let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+        crate::sweep::api_brep::create_linear_sweep(k, &refs, Vec3::Y, 10.0, true).unwrap()
+    }
+
+    #[test]
+    fn a_step_face_moved_flush_becomes_one_plane_with_its_neighbour() {
+        let mut k = Kernel::default();
+        let b = l_block(&mut k);
+        let step = face_plane_at(&b, Point3::new(15.0, 5.0, 10.0)).0;
+        let upper = face_plane_at(&b, Point3::new(5.0, 5.0, 15.0)).0;
+        let riser = face_plane_at(&b, Point3::new(10.0, 5.0, 12.5)).0;
+        let motion = FaceMotion::new(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::Z, 0.0).unwrap();
+        let report = classify_planar(&k, &b, &[step], &motion).unwrap();
+        let got: Vec<EventKind> = kinds(&report)
+            .into_iter()
+            .map(|(kind, _, _)| kind)
+            .collect();
+        let mut want: Vec<EventKind> = edges_level_in(&b, riser, |p| p.x)
+            .into_iter()
+            .filter(|&e| {
+                let vs = edge::vertices(&b, e, None).unwrap();
+                let [Some(v), Some(w)] = vs[..] else {
+                    return false;
+                };
+                vertex::point(&b, v).unwrap().y == vertex::point(&b, w).unwrap().y
+            })
+            .map(|edge| EventKind::EdgeVanishes { edge })
+            .collect();
+        assert_eq!(want.len(), 2);
+        want.push(EventKind::FaceToEdge { face: riser });
+        want.push(EventKind::Cosurface {
+            faces: [step, upper],
+        });
+        assert_eq!(got, want, "{report:?}");
+        assert_all_exact_at(&report, 1.0);
+        assert!(report.unclassified.is_empty(), "{report:?}");
+    }
+
+    /// The L block's riser turned by -2 about the line x = 10, z = 10 (along y), where it
+    /// meets the step. Its normal +x turns to (cos phi, 0, -sin phi), and its plane holds the
+    /// line, as the step's plane z = 10 does: the gap between the planes is 10 cos phi, zero at
+    /// phi = -pi / 2, a fraction pi / 4 of the turn, the normals both +z there. Two conditions
+    /// at once under a turn are not certified by one sign change: the event is ambiguous.
+    #[test]
+    fn a_riser_turned_onto_its_step_becomes_one_plane_with_it() {
+        let mut k = Kernel::default();
+        let b = l_block(&mut k);
+        let step = face_plane_at(&b, Point3::new(15.0, 5.0, 10.0)).0;
+        let riser = face_plane_at(&b, Point3::new(10.0, 5.0, 12.5)).0;
+        let motion =
+            FaceMotion::new(Vec3::ZERO, Point3::new(10.0, 0.0, 10.0), Vec3::Y, -2.0).unwrap();
+        let report = classify_planar(&k, &b, &[riser], &motion).unwrap();
+        let want = std::f64::consts::FRAC_PI_4;
+        let found: Vec<&LocalEvent> = report
+            .events
+            .iter()
+            .filter(|e| matches!(e.kind, EventKind::Cosurface { .. }))
+            .collect();
+        assert_eq!(found.len(), 1, "{report:?}");
+        for e in found {
+            assert_eq!(
+                e.kind,
+                EventKind::Cosurface {
+                    faces: [riser, step]
+                }
+            );
+            assert!(
+                e.at.lo <= want && want <= e.at.hi && e.at.hi - e.at.lo <= 1e-9,
+                "{e:?}"
+            );
+            assert_eq!(e.decided, Decision::Ambiguous, "{e:?}");
+        }
     }
 }

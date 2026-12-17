@@ -924,8 +924,12 @@ pub fn transform_face_with(
 /// the motion each one needs, without building the result (solidcore #3608, step L2).
 ///
 /// Only planar faces are followed: a vertex of a moved face where three planes meet moves on a
-/// closed-form path, and an edge there whose length reaches zero is an event. The rest is named
-/// in [`LocalEvents::unclassified`]. The body is only read.
+/// closed-form path, and an edge there whose length reaches zero is an event. A face whose
+/// edges all reach zero together closes to a point, and one whose edges all but two that do
+/// not touch reach zero together closes to an edge. A moved face whose plane comes to lie on a
+/// neighbour's plane, the normals the same way, is an event too; a face that closes between
+/// them makes two faces neighbours. The rest is named in [`LocalEvents::unclassified`]. The
+/// body is only read.
 ///
 /// ```
 /// use solidcore_ops::make_box;
@@ -939,10 +943,12 @@ pub fn transform_face_with(
 ///     .unwrap();
 /// let down = Motion { translate: [0.0, 0.0, -20.0], origin: [0.0; 3], axis: [0.0, 0.0, 1.0], angle: 0.0 };
 /// let found = local_events(&b, &order, &[top], down).unwrap();
-/// // the four side edges shrink to points three quarters of the way down
-/// assert_eq!(found.events.len(), 4);
-/// assert!(found.events.iter().all(|e| matches!(e.kind, EventKind::EdgeVanishes { .. })
-///     && e.t[0] <= 0.75 && 0.75 <= e.t[1]));
+/// // three quarters of the way down the four side edges shrink to points, and so each side
+/// // closes to an edge (its top edge meets its bottom edge)
+/// let edges = found.events.iter().filter(|e| matches!(e.kind, EventKind::EdgeVanishes { .. }));
+/// let sides = found.events.iter().filter(|e| matches!(e.kind, EventKind::FaceToEdge { .. }));
+/// assert_eq!((edges.count(), sides.count()), (4, 4));
+/// assert!(found.events.iter().all(|e| e.t[0] <= 0.75 && 0.75 <= e.t[1]));
 /// ```
 ///
 /// # Errors
@@ -1025,7 +1031,7 @@ pub enum EventKind {
     },
     /// Two record faces come to lie on one plane.
     Cosurface {
-        /// The record faces.
+        /// The record faces: the moved one, then the neighbour.
         faces: [usize; 2],
     },
 }
@@ -1072,6 +1078,12 @@ pub enum Unclassified {
     OutOfRange {
         /// The record vertex.
         vertex: usize,
+    },
+    /// A moved face and a neighbour whose exact arithmetic leaves the range of doubles, so
+    /// whether they come to lie on one plane is not decided.
+    OutOfRangeFaces {
+        /// The record faces: the moved one, then the neighbour.
+        faces: [usize; 2],
     },
 }
 
@@ -1144,6 +1156,11 @@ impl LocalEvents {
                     LocalUnclassified::Motion => Unclassified::Motion,
                     LocalUnclassified::OutOfRange { vertex: x } => {
                         Unclassified::OutOfRange { vertex: vertex(x)? }
+                    }
+                    LocalUnclassified::OutOfRangeFaces { faces: [x, y] } => {
+                        Unclassified::OutOfRangeFaces {
+                            faces: [face(x)?, face(y)?],
+                        }
                     }
                 })
             })
