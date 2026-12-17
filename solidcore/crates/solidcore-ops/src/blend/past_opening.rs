@@ -223,20 +223,24 @@ pub(super) fn round_past_opening(
     let mut tools = Vec::with_capacity(plans.len());
     for p in &plans {
         let col = column(p)?;
-        // the end lies on the opening's wall: a step past it is in the opening
+        // the end lies on the opening's wall: a step past it is in the opening; (T-7369) an end
+        // the plan reads as an opening's that is none (a closed corner of the part, the step
+        // past it in the part) is left to the round as it is
         if snapshot.classify_point(a3(p.beyond))? != PointClass::Outside
             || col.classify_point(a3(p.beyond))? != PointClass::Inside
         {
-            return Ok(None);
+            continue;
         }
-        for s in p.supports {
+        'support: for s in p.supports {
+            // (T-7369) a face whose material the column does not reach (the wall a pocket's
+            // rim only touches) fills nothing
             let Some(mut fill) = within(&col, s)? else {
-                return Ok(None);
+                continue;
             };
             // below the part's top over the opening
             for &lid in &p.lids {
                 let Some(under) = within(&fill, lid)? else {
-                    return Ok(None);
+                    continue 'support;
                 };
                 fill = under;
             }
@@ -252,6 +256,9 @@ pub(super) fn round_past_opening(
         };
         columns.push(col);
         tools.push(tool);
+    }
+    if columns.is_empty() {
+        return Ok(None);
     }
     // the part's curves the fill cut at the columns' sides, joined again
     let points = with_body("round_past_opening", &filled, |_, b| {
@@ -370,6 +377,14 @@ pub(super) fn round_past_opening(
             return Ok(None);
         };
         out = cut;
+    }
+    // (T-7369) where the opening's rim touches the chain, its wall and the round both run
+    // tangent to the round's other face at the touch, and the curve they meet in turns sharply
+    // there: the edge is split at that turn, exactly ([`crate::heal::heal_curve_cusps`], which
+    // keeps the body where it passes the check or nothing is better)
+    let (_, cut_order) = out.to_record()?;
+    if let (Some(healed), _) = crate::heal::heal_curve_cusps(&out, &cut_order)? {
+        out = healed.body;
     }
     let made = with_body("round_past_opening", &out, |k, b| {
         if let Err(e) = done(k, b, expect, options.contract)? {
