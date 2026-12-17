@@ -913,11 +913,13 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                     pc.point_class(),
                     PointClassType::Vertex | PointClassType::Edge | PointClassType::Face
                 );
-                if on_boundary && !are_connected(&*geometry, Some(src), pc.object())? {
+                if on_boundary && pc.object() != Some(src) {
                     if let Some(on_src) =
                         geometry.source_point_3d_classify(k, src, crv_pt, tol_3d)?
                     {
-                        *pc = on_src;
+                        if !are_connected(&*geometry, Some(src), pc.object())? {
+                            *pc = on_src;
+                        }
                     }
                 }
             }
