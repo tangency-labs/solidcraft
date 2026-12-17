@@ -245,6 +245,23 @@ impl Aabb3 {
             max: self.max + d,
         }
     }
+
+    /// Grow every bound outward, including rounding of the expansion.
+    #[must_use]
+    pub fn inflated_outward(&self, by: f64) -> Aabb3 {
+        if self.is_empty() || by == 0.0 {
+            return *self;
+        }
+        let grown = self.inflated(by);
+        let [x0, y0, z0]: [f64; 3] = grown.min.into();
+        let [x1, y1, z1]: [f64; 3] = grown.max.into();
+        let down = crate::interval::next_down;
+        let up = crate::interval::next_up;
+        Aabb3 {
+            min: Vec3::new(down(x0), down(y0), down(z0)),
+            max: Vec3::new(up(x1), up(y1), up(z1)),
+        }
+    }
     /// Whether `p` lies in the box, its sides included (never in an empty box, never for NaN).
     pub fn contains(&self, p: Vec3) -> bool {
         p.x >= self.min.x

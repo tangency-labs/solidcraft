@@ -614,29 +614,20 @@ pub fn interiors_disjoint(a: &Body, b: &Body) -> Option<bool> {
 
 /// Bound the penetration of two placed solids. The box check distinguishes
 /// separation from shallow overlap before moving either solid.
-pub fn penetration_at(
-    a: &Body,
-    a_frame: &[[f64; 4]; 4],
-    b: &Body,
-    b_frame: &[[f64; 4]; 4],
-    tol: f64,
-    remaining: &mut usize,
-) -> Result<Penetration> {
+pub fn penetration_at(a: &Body, a_frame: &[[f64; 4]; 4], b: &Body, b_frame: &[[f64; 4]; 4], tol: f64, remaining: &mut usize) -> Result<Penetration> {
     if !(tol.is_finite() && tol > 0.0) {
         return Err(KernelError::Invalid("contact tolerance must be finite and positive".into()));
     }
     // Cancel their common translation before moving the solids. At a distant
     // placement the rounded world coordinates can lose a small clearance.
-    let [x, y, z, _] = a_frame[3];
-    let local = solidcore_ops::affine::translation_between([x, y, z], [0.0; 3]).map_err(|e| failed(&e))?;
-    let a_frame = solidcore_ops::affine::then(a_frame, &local).map_err(|e| failed(&e))?;
-    let b_frame = solidcore_ops::affine::then(b_frame, &local).map_err(|e| failed(&e))?;
+    let ([a_frame, b_frame], rounding) =
+        cad_geom::affine::recenter_pair(a_frame, b_frame).map_err(|_| KernelError::Failed("measure: invalid argument".into()))?;
     let bounds = |body: &Body, frame| -> Result<Aabb3> {
         let b = body.exact_bounds()?;
         let (lo, hi) = solidcore_ops::affine::transformed_box(frame, b.min.into(), b.max.into()).map_err(|e| failed(&e))?;
         Ok(Aabb3 { min: Vec3::from(lo), max: Vec3::from(hi) }.inflated(2.0 * body.tolerance()))
     };
-    let (aabb, bbb) = (bounds(a, &a_frame)?, bounds(b, &b_frame)?);
+    let (aabb, bbb) = (bounds(a, &a_frame)?, bounds(b, &b_frame)?.inflated_outward(rounding));
     if !aabb.meets(&bbb) {
         return Ok(Penetration::Bracket([0.0, 0.0]));
     }
@@ -645,7 +636,16 @@ pub fn penetration_at(
     }
     let a = crate::transform_matrix(a, a_frame)?;
     let b = crate::transform_matrix(b, b_frame)?;
-    penetration(&a, &b, tol, remaining)
+    let depth = penetration(&a, &b, tol, remaining)?;
+    // Boundary depth changes by at most the unrepresented translation.
+    if let Penetration::Bracket([lo, hi]) = depth
+        && rounding > 0.0
+    {
+        use cad_geom::interval::Interval;
+        let bound = Interval { lo, hi }.add(Interval { lo: -rounding, hi: rounding });
+        return Ok(Penetration::Bracket([bound.lo.max(0.0), bound.hi]));
+    }
+    Ok(depth)
 }
 
 /// Deepest penetration of either boundary inside the other body, on the trimmed faces.
