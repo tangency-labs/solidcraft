@@ -9,6 +9,7 @@
 //! what its view draws ([`ViewShape`]).
 
 use cad_geom::det::DetMath;
+use cad_geom::vec_geom::in_frame;
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
@@ -482,15 +483,14 @@ pub(crate) fn text_box(centre: Vec2, dir: Vec2, half: Vec2) -> [Vec2; 4] {
 /// `runs` of a text `half` in size, its capitals `cap_mm` high, centred on `centre` and running along
 /// `dir`.
 pub(crate) fn placed(runs: Vec<TextRun>, half: Vec2, cap_mm: f64, centre: Vec2, dir: Vec2) -> impl Iterator<Item = Item> {
-    let up = dir.perp();
     let start = text_start(half, cap_mm, centre, dir);
-    runs.into_iter().map(move |run| Item::Text(TextRun { origin: start + dir * run.origin.x + up * run.origin.y, angle: dir.angle(), ..run }))
+    runs.into_iter().map(move |run| Item::Text(TextRun { origin: in_frame(start, dir, run.origin), angle: dir.angle(), ..run }))
 }
 
 /// Where [`placed`] puts the origin of a text's own frame (its first baseline's start): for one line,
 /// the first corner of its box ([`text_box`]).
 fn text_start(half: Vec2, cap_mm: f64, centre: Vec2, dir: Vec2) -> Vec2 {
-    centre - dir * half.x + dir.perp() * (half.y - cap_mm)
+    in_frame(centre, dir, Vec2::new(-half.x, half.y - cap_mm))
 }
 
 /// Sets a dimension's text at `cap_mm` (the drawing's or the dimension's text height), laying out

@@ -841,7 +841,7 @@ pub fn painted_button(ui: &mut Ui, name: &str, icon: super::SearchIcon<'_>, opti
     let side = vec2(t.control_height, t.control_height);
     let enabled = !matches!(options, Button::Enabled(false));
     let response = ui.add_enabled_ui(enabled, |ui| ui.add_sized(side, button_widget(egui::WidgetText::default(), options))).inner;
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, name));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, name));
     if !matches!(options, Button::Ghost) {
         t.button_bevel(ui, &response, matches!(options, Button::SmallSelected));
     }

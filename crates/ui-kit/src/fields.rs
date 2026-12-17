@@ -3046,7 +3046,7 @@ fn token_bytes(text: &str, tokens: TokenNames) -> Vec<std::ops::Range<usize>> {
 }
 
 /// The longest head of `text` within `max_bytes` that splits none of its tokens.
-fn head_within<'t>(text: &'t str, max_bytes: usize, tokens: TokenNames) -> &'t str {
+fn head_within(text: &str, max_bytes: usize, tokens: TokenNames) -> &str {
     if text.len() <= max_bytes {
         return text;
     }

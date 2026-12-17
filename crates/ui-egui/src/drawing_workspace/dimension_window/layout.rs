@@ -39,7 +39,7 @@ pub(super) enum Action {
 /// group, each with what it is called. Only glyphs the paper's lettering draws (its own font, and
 /// the bundled drawing symbols for ↧ ⌴ ⌵). The GD&T characteristics, which no font draws as the
 /// frame does, are their own group ([`Context::symbols`]).
-const SYMBOLS: [(&str, &str); 13] = [
+const SYMBOLS: &[(&str, &str)] = &[
     ("Ø", "ui.diameter"),
     ("R", "ui.radius"),
     ("SR", "ui.drawing_dimension_window.spherical_radius"),
@@ -137,7 +137,7 @@ fn text_fields(ui: &mut egui::Ui, draft: &mut Draft, context: &Context) {
     let line = context.id.with("line");
     ui.horizontal_wrapped(|ui| {
         ui_kit::text(ui, tr!("ui.drawing_dimension_window.symbols"), ui_kit::Text::Inline);
-        for (glyph, name) in SYMBOLS {
+        for &(glyph, name) in SYMBOLS {
             if ui_kit::button(ui, glyph, ui_kit::Button::Small).on_hover_text(tr(name)).clicked() {
                 insert(ui.ctx(), line, &mut draft.line, glyph);
             }

@@ -324,9 +324,32 @@ pub fn end_directions(points: &[Vec2], chord: Vec2) -> (Vec2, Vec2) {
     (first.unwrap_or(chord * -1.0), last.unwrap_or(chord))
 }
 
+/// The point `local` in the frame at `origin` whose x runs along `along` and whose y runs along
+/// `along`'s left perpendicular ([`Vec2Geom::perp`]): where a run of text, laid out on its own axes,
+/// lies on paper.
+#[must_use]
+pub fn in_frame(origin: Vec2, along: Vec2, local: Vec2) -> Vec2 {
+    origin + along * local.x + along.perp() * local.y
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A frame turned a quarter: its x runs up the paper and its y to the left.
+    #[test]
+    fn a_point_in_a_turned_frame() {
+        let p = in_frame(
+            Vec2::new(10.0, 5.0),
+            Vec2::new(0.0, 1.0),
+            Vec2::new(3.0, 2.0),
+        );
+        assert_eq!(p, Vec2::new(8.0, 8.0));
+        assert_eq!(
+            in_frame(Vec2::ZERO, Vec2::new(1.0, 0.0), Vec2::new(-4.0, 1.5)),
+            Vec2::new(-4.0, 1.5)
+        );
+    }
 
     /// A point 3 off the z axis is 3 from it whatever the direction's length, and a direction of
     /// no length leaves the start as the foot.
