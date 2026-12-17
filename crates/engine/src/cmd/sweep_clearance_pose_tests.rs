@@ -890,13 +890,13 @@ fn hinge_sweep_exact_bounds_bench() {
         release_all_forms(s);
         let mark_cold = solidcraft_profile::mark();
         let t0 = std::time::Instant::now();
-        let out_cold = outcome(super::sweep_clearance(s, p_cold));
+        let (out_cold, _) = outcome(super::sweep_clearance(s, p_cold));
         let ms_cold = t0.elapsed().as_secs_f64() * 1000.0;
         let rep_cold = mark_cold.report();
 
         let mark_warm = solidcraft_profile::mark();
         let t1 = std::time::Instant::now();
-        let out_warm = outcome(super::sweep_clearance(s, p_warm));
+        let (out_warm, _) = outcome(super::sweep_clearance(s, p_warm));
         let ms_warm = t1.elapsed().as_secs_f64() * 1000.0;
         let rep_warm = mark_warm.report();
 
