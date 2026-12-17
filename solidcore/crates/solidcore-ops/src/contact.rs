@@ -266,6 +266,16 @@ mod tests {
         assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
     }
 
+    #[test]
+    fn a_local_depth_budget_stop_does_not_spend_an_extra_caller_poll() {
+        let a = make_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]).unwrap();
+        let b = make_box([8.0, 2.0, 2.0], [10.0, 10.0, 10.0]).unwrap();
+        let caller = crate::cancel::CancelToken::with_fuel(1);
+        let result = crate::cancel::within(&caller, || a.penetration(&b, 0.001, &mut 0));
+        assert!(matches!(result, Err(Error::OutOfFuel { .. })), "{result:?}");
+        assert_eq!(caller.polls(), Some(1));
+    }
+
     /// Two 10 mm cubes that share the plane y = 10: the tool's bottom face is
     /// back-to-back on the target's top, and the contact is that face's centroid.
     #[test]
