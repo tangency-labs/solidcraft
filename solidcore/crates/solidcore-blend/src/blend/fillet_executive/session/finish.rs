@@ -1579,6 +1579,78 @@ impl FilletSession<'_> {
     }
 }
 
+/// Returns `(origin, unit_normal)` of an exact plane containing every point of `curve`,
+/// proven analytically (`Ellipse`) or by the convex-hull property of all B-spline control
+/// points (positive weights, all within `1e-9` of the plane).
+fn curve_exact_plane(
+    curve: &crate::curve::curve::Curve,
+) -> Option<(crate::math::Vec3, crate::math::Vec3)> {
+    use crate::curve::curve::CurveKind;
+    use crate::math::Vec3;
+    use crate::nurbs::math::NOW;
+
+    match curve.kind() {
+        CurveKind::Ellipse(el) => Some((el.position.origin(), el.position.z_axis())),
+        CurveKind::BSpline(bc) => {
+            let nurb = bc.gw_nurb()?;
+            let cpts = nurb.cpts();
+            if cpts.len() < 3 {
+                return None;
+            }
+            let mut pts = Vec::new();
+            for cp in cpts {
+                let p = if cp.w == NOW {
+                    Vec3::new(cp.x, cp.y, cp.z)
+                } else if cp.w.is_finite() && cp.w > 0.0 {
+                    Vec3::new(cp.x / cp.w, cp.y / cp.w, cp.z / cp.w)
+                } else {
+                    return None;
+                };
+                if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
+                    return None;
+                }
+                pts.push(p);
+            }
+            let &p0 = pts.first()?;
+            let mut best_d1 = 0.0_f64;
+            let mut p1 = p0;
+            for &p in pts.iter().skip(1) {
+                let d = p.distance(p0);
+                if d > best_d1 {
+                    best_d1 = d;
+                    p1 = p;
+                }
+            }
+            if best_d1 <= 1e-12 {
+                return None;
+            }
+            let e1 = p1 - p0;
+            let mut best_area = 0.0_f64;
+            let mut best_n = Vec3::ZERO;
+            for &p in pts.iter().skip(1) {
+                let c = e1.cross(p - p0);
+                let area = c.length();
+                if area > best_area {
+                    best_area = area;
+                    best_n = c;
+                }
+            }
+            if best_area <= 1e-12 * best_d1 * best_d1 {
+                return None;
+            }
+            let Ok(normal) = best_n.unitize() else {
+                return None;
+            };
+            if pts.iter().all(|&p| (p - p0).dot(normal).abs() <= 1e-9) {
+                Some((p0, normal))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Splits a curve interval `[lo, hi]` lying on a face's surface at every exact intersection
 /// with `boundary_edges`, and returns the midpoint of each resulting open sub-interval.
 /// Because a connected piece of `curve` in the surface that never meets the face boundary
@@ -1607,11 +1679,54 @@ fn range_subinterval_midpoints(
         return Ok(vec![0.5 * (lo + hi)]);
     }
     let sub_ivl = Extent1d::from_min_max(lo, hi);
+    let bb_req = crate::nurbs::b_spline_curve::p2::BoundingBoxRequest {
+        normal: true,
+        ..crate::nurbs::b_spline_curve::p2::BoundingBoxRequest::default()
+    };
+    let sub_box = curve
+        .calculate_bounding_box(k, &sub_ivl, bb_req, false)?
+        .normal;
+    let is_straight = matches!(curve.kind(), crate::curve::curve::CurveKind::Line(_))
+        || matches!(
+            curve.kind(),
+            crate::curve::curve::CurveKind::BSpline(bc)
+                if bc.gw_nurb().is_some_and(|n| n.degree() == 1 && n.cpts().len() == 2)
+        );
+    let line_ends = if is_straight {
+        Some((curve.evaluate_point(k, lo)?, curve.evaluate_point(k, hi)?))
+    } else {
+        None
+    };
     let mut splits = vec![lo, hi];
     let opts = CurveIntersectOptions::<FilletObject>::default();
     for (fe_curve, fe_ivl, fe_tol) in boundary_edges {
-        k.check_cancelled(OP)?;
         let cc_tol = etol.max(*fe_tol);
+        if let (Some(sb), Some(fb)) = (
+            sub_box,
+            fe_curve
+                .calculate_bounding_box(k, fe_ivl, bb_req, false)?
+                .normal,
+        ) {
+            if sb.are_disjoint(&fb, 2.0 * cc_tol) {
+                continue;
+            }
+        }
+        if let (Some((p0, p1)), Some((plane_o, normal))) = (line_ends, curve_exact_plane(fe_curve))
+        {
+            let seg = p1 - p0;
+            let denom = seg.dot(normal);
+            if denom.is_finite() && denom.abs() > 1e-12 * seg.length() {
+                let s = (plane_o - p0).dot(normal) / denom;
+                if s.is_finite() && s > 0.0 && s < 1.0 {
+                    let t_cross = lo + s * span;
+                    if t_cross > lo + eps && t_cross < hi - eps {
+                        splits.push(t_cross);
+                    }
+                }
+                continue;
+            }
+        }
+        k.check_cancelled(OP)?;
         let cc_sols = curve.global_curve_intersect(k, &sub_ivl, fe_curve, fe_ivl, cc_tol, &opts)?;
         for s in cc_sols.as_slice() {
             let p0 = s.start.param(0)?;
@@ -1913,7 +2028,7 @@ fn extract_local_bspline_patch(
     use crate::nurbs::srf_tool::p1::extract_patch;
     use crate::surface::surface::{Surface, SurfaceKind};
 
-    if surf.procedural_definition().is_some() {
+    if surf.net_is_fitted() {
         return Ok(None);
     }
     let SurfaceKind::BSpline(bs) = surf.kind() else {
@@ -1959,6 +2074,286 @@ fn extract_local_bspline_patch(
     let patch_dom = Extent2d::from_bounds(pu0, pv0, pu1, pv1);
     let patch_surf = Surface::from(BSplineSurface::from_nurb(patch_nurb, false));
     Ok(Some((patch_surf, patch_dom)))
+}
+
+/// Returns `(p0, p1, max_dev)` when `curve` over `ivl` is provably a straight line segment
+/// within `max_dev <= tol_cap` (either an analytic `Line` with `max_dev == 0.0`, or a
+/// `BSpline` whose exact piece convex hull over `ivl` lies within `max_dev` of the line
+/// through its endpoints).
+fn curve_exact_line_segment(
+    k: &Kernel,
+    curve: &crate::curve::curve::Curve,
+    ivl: &crate::geom::extent1d::Extent1d,
+    tol_cap: f64,
+) -> Result<Option<(crate::math::Vec3, crate::math::Vec3, f64)>> {
+    use crate::curve::curve::CurveKind;
+
+    match curve.kind() {
+        CurveKind::Line(_) => Ok(Some((
+            curve.evaluate_point(k, ivl.min())?,
+            curve.evaluate_point(k, ivl.max())?,
+            0.0,
+        ))),
+        CurveKind::BSpline(_) => {
+            let Some(hull) = curve.piece_hull_points(ivl) else {
+                return Ok(None);
+            };
+            if hull.len() < 2 {
+                return Ok(None);
+            }
+            let p0 = curve.evaluate_point(k, ivl.min())?;
+            let p1 = curve.evaluate_point(k, ivl.max())?;
+            let seg = p1 - p0;
+            let seg_len = seg.length();
+            if !(seg_len.is_finite() && seg_len > 1e-12) {
+                return Ok(None);
+            }
+            let dir = seg / seg_len;
+            let bound = tol_cap.min(1e-9);
+            let mut max_dev = 0.0_f64;
+            let mut min_proj = 0.0_f64;
+            let mut max_proj = seg_len;
+            for (p, slack) in hull {
+                if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite() && slack.is_finite()) {
+                    return Ok(None);
+                }
+                let rel = p - p0;
+                let proj = rel.dot(dir);
+                let perp = (rel - dir * proj).length() + slack.max(0.0);
+                if !(perp.is_finite() && perp <= bound) {
+                    return Ok(None);
+                }
+                max_dev = max_dev.max(perp);
+                min_proj = min_proj.min(proj - slack.max(0.0));
+                max_proj = max_proj.max(proj + slack.max(0.0));
+            }
+            Ok(Some((p0 + dir * min_proj, p0 + dir * max_proj, max_dev)))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Returns `(implicit, surf_err)` when `surf` has an exact implicit analytic support within
+/// certified bound `surf_err`:
+/// - an analytic surface (`Plane`, `Cone`, `Sphere`, `Torus`) with `surf_err == 0.0`,
+/// - a non-fitted surface whose NURBS form is algebraically proven (`exact == true` via
+///   `lies_on`) to lie on that implicit surface (`surf_err == 0.0`), or
+/// - a constant-radius circular (`order == 1`, no law/chamfer) `ProceduralBlend` rolling
+///   between two non-parallel planes, whose exact rolling-ball surface is the cylinder along
+///   the intersection of the two offset planes (with `surf_err = pb.bound().max(0.0)` for
+///   queries evaluated against its certified net).
+fn exact_implicit_support(
+    k: &Kernel,
+    surf: &crate::surface::surface::Surface,
+) -> Result<Option<(crate::surface::implicit::Implicit, f64)>> {
+    use crate::blend::fillet_section::station::as_b_spline;
+    use crate::math::Point2;
+    use crate::nurbs::knots::Side;
+    use crate::surface::implicit::Implicit;
+    use crate::surface::recognise::{analytic_of, analytic_of_form};
+    use crate::surface::surface::SurfaceKind;
+
+    if let SurfaceKind::ProceduralBlend(pb) = surf.kind() {
+        if pb.order() == 1 && pb.law().is_none() && pb.chamfer().is_none() {
+            if let (Some(r0), Some(r1), Some(s0), Some(s1), Some(sup0), Some(sup1)) = (
+                pb.offset(0),
+                pb.offset(1),
+                pb.side(0),
+                pb.side(1),
+                pb.support(0),
+                pb.support(1),
+            ) {
+                if r0.is_finite()
+                    && r1.is_finite()
+                    && r0 > 0.0
+                    && (r0 - r1).abs() <= 1e-12 * r0
+                    && s0.is_finite()
+                    && s1.is_finite()
+                {
+                    if let (SurfaceKind::Plane(p0), SurfaceKind::Plane(p1)) =
+                        (sup0.kind(), sup1.kind())
+                    {
+                        let n0 = sup0
+                            .evaluate_normal(k, Point2::new(0.0, 0.0), Side::Left, Side::Left)?
+                            .unitize()?;
+                        let n1 = sup1
+                            .evaluate_normal(k, Point2::new(0.0, 0.0), Side::Left, Side::Left)?
+                            .unitize()?;
+                        let c = n0.dot(n1);
+                        let denom = 1.0 - c * c;
+                        if denom.is_finite() && denom > 1e-12 {
+                            if let Ok(axis) = n0.cross(n1).unitize() {
+                                let d0 = p0.position().origin().dot(n0) + s0 * r0;
+                                let d1 = p1.position().origin().dot(n1) + s1 * r1;
+                                let origin = (n0 * (d0 - d1 * c) + n1 * (d1 - d0 * c)) / denom;
+                                let bound = pb.bound();
+                                if origin.x.is_finite()
+                                    && origin.y.is_finite()
+                                    && origin.z.is_finite()
+                                    && bound.is_finite()
+                                {
+                                    return Ok(Some((
+                                        Implicit::Cone {
+                                            origin,
+                                            axis,
+                                            radius: r0,
+                                            tan_angle: 0.0,
+                                        },
+                                        bound.max(0.0),
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if surf.net_is_fitted() {
+        return Ok(None);
+    }
+    if let SurfaceKind::Cone(c) = surf.kind() {
+        let placement = c.rev.position;
+        let (x, y) = (placement.x_axis(), placement.y_axis());
+        let axis = x.cross(y);
+        let ortho = c.rev.planar_generator()
+            && (x.length() - 1.0).abs() < 1e-12
+            && (y.length() - 1.0).abs() < 1e-12
+            && x.dot(y).abs() < 1e-12
+            && (axis.length() - 1.0).abs() < 1e-12;
+        if !ortho {
+            let Some(form) = as_b_spline(k, surf)? else {
+                return Ok(None);
+            };
+            let Some(rec) = analytic_of_form(k, &form, 0.0)? else {
+                return Ok(None);
+            };
+            return Ok(rec.exact.then_some((rec.implicit, 0.0)));
+        }
+    }
+    let Some(rec) = analytic_of(k, surf, 0.0)? else {
+        return Ok(None);
+    };
+    Ok(rec.exact.then_some((rec.implicit, 0.0)))
+}
+
+/// Returns `true` when `pt` is provably farther than `tol` from `implicit` (`Plane`,
+/// cylinder `Cone` with `tan_angle == 0`, `Sphere`, `Torus`), avoiding UV trim-loop
+/// classification on vertices or candidate points that do not lie on the surface.
+fn point_clears_implicit(
+    implicit: Option<&crate::surface::implicit::Implicit>,
+    pt: crate::math::Vec3,
+    tol: f64,
+) -> bool {
+    use crate::surface::implicit::Implicit;
+
+    let Some(implicit) = implicit else {
+        return false;
+    };
+    let dist = match *implicit {
+        Implicit::Plane { origin, normal } => {
+            let Ok(n) = normal.unitize() else {
+                return false;
+            };
+            (pt - origin).dot(n).abs()
+        }
+        Implicit::Cone {
+            origin,
+            axis,
+            radius,
+            tan_angle,
+        } if tan_angle.abs() < 1e-12 => {
+            let Ok(a) = axis.unitize() else {
+                return false;
+            };
+            let rel = pt - origin;
+            let radial = (rel - a * rel.dot(a)).length();
+            (radial - radius).abs()
+        }
+        Implicit::Sphere { centre, radius } => (pt.distance(centre) - radius).abs(),
+        Implicit::Torus {
+            centre,
+            axis,
+            major,
+            minor,
+        } => {
+            let Ok(a) = axis.unitize() else {
+                return false;
+            };
+            let rel = pt - centre;
+            let h = rel.dot(a);
+            let r = (rel - a * h).length();
+            let dr = r - major;
+            ((dr * dr + h * h).sqrt() - minor).abs()
+        }
+        Implicit::Cone { .. } => return false,
+    };
+    dist.is_finite() && dist > tol
+}
+
+/// Exact closed-form contact points of the line segment `[p0, p1]` with the infinite cylinder
+/// `(origin, axis, radius)` within distance tolerance `etol`.
+///
+/// Returns `None` when the segment is parallel to `axis` (a cylinder ruling, which may share an
+/// entire `RangeOfValues` along the surface and falls back to general intersection).
+/// Otherwise returns `Some(points)` containing the 0, 1 (grazing/tangent), or 2 (piercing)
+/// exact contact points on `[p0, p1]`, avoiding curved-trim `RangeOfValues` splits and cached
+/// curve-curve intersections on tangent adjacent rails (#33639).
+fn analytic_line_cylinder_contacts(
+    origin: crate::math::Vec3,
+    axis: crate::math::Vec3,
+    radius: f64,
+    p0: crate::math::Vec3,
+    p1: crate::math::Vec3,
+    etol: f64,
+) -> Option<Vec<crate::math::Vec3>> {
+    let seg = p1 - p0;
+    let rel0 = p0 - origin;
+    let q0 = rel0 - axis * rel0.dot(axis);
+    let dq = seg - axis * seg.dot(axis);
+    let a = dq.dot(dq);
+    let seg_len_sq = seg.dot(seg);
+    if !a.is_finite() || !seg_len_sq.is_finite() || seg_len_sq <= 0.0 || a <= 1e-24 * seg_len_sq {
+        // Ruling (parallel to cylinder axis) or degenerate segment: let general solver handle it.
+        return None;
+    }
+    let s_min = -q0.dot(dq) / a;
+    if !s_min.is_finite() {
+        return None;
+    }
+    let q_min = q0 + dq * s_min;
+    let d_min_sq = q_min.dot(q_min);
+    let d_min = d_min_sq.max(0.0).sqrt();
+    if d_min > radius + etol {
+        return Some(Vec::new());
+    }
+    let mut pts = Vec::new();
+    if d_min >= radius - etol {
+        // Grazing / tangent line: closest approach is unique at `s_min` (clamped to `[0, 1]`).
+        let s = s_min.clamp(0.0, 1.0);
+        let qs = q0 + dq * s;
+        if (qs.length() - radius).abs() <= etol {
+            pts.push(p0 + seg * s);
+        }
+        return Some(pts);
+    }
+    // Transversal piercing line: two exact roots `s_min +/- sqrt(r^2 - d_min^2) / sqrt(a)`.
+    let half = ((radius * radius - d_min_sq).max(0.0) / a).sqrt();
+    let s_tol = if a > 0.0 {
+        (etol / a.sqrt()).min(1.0)
+    } else {
+        0.0
+    };
+    for s_root in [s_min - half, s_min + half] {
+        if s_root >= -s_tol && s_root <= 1.0 + s_tol {
+            let s = s_root.clamp(0.0, 1.0);
+            let qs = q0 + dq * s;
+            if (qs.length() - radius).abs() <= etol {
+                pts.push(p0 + seg * s);
+            }
+        }
+    }
+    Some(pts)
 }
 
 /// Refuses a blend/chamfer on a closed solid when any newly built face grazes or crosses a
@@ -2018,7 +2413,11 @@ fn check_blend_faces_no_interior_contact(
         let f_tol = f_data.tolerance.max(body_tol);
         let f_dom = fp2::uv_domain(b, face)?;
         let surf_nat_dom = surf.natural_uv_domain_with_nurb(k)?;
-        let f_box = face_bbox(k, &*b, face, false)?;
+        let raw_f_box = face_bbox(k, &*b, face, false)?;
+        let f_box = match surf.certified_bounding_box(k, &f_dom)? {
+            Some(cb) if !raw_f_box.are_disjoint(&cb, 0.0) => raw_f_box.intersect(&cb)?,
+            _ => raw_f_box,
+        };
         let f_edges = fp4::edges(b, face, None, false, None)?;
         let f_verts = fp4::vertices(b, face, None, false, None)?;
         let mut face_boundary_tol = f_tol;
@@ -2040,13 +2439,21 @@ fn check_blend_faces_no_interior_contact(
             }
         }
 
+        let implicit_support = exact_implicit_support(k, &surf)?;
+        let (implicit_only, implicit_err) = match implicit_support {
+            Some((imp, err)) => (Some(imp), err),
+            None => (None, 0.0),
+        };
+
         // 1. Check non-incident vertices against the trimmed interior of `face`.
         for &(v, vpt, v_base_tol) in &all_vertices {
             if f_verts.contains(&v) {
                 continue;
             }
             let vtol = v_base_tol.max(f_tol);
-            if !f_box.contains_point(vpt, 2.0 * vtol) {
+            if !f_box.contains_point(vpt, 2.0 * vtol)
+                || point_clears_implicit(implicit_only.as_ref(), vpt, 2.0 * vtol + implicit_err)
+            {
                 continue;
             }
             let classify_tol = face_boundary_tol.max(vtol);
@@ -2077,6 +2484,32 @@ fn check_blend_faces_no_interior_contact(
 
         // 2. Check non-incident edges intersecting or grazing the trimmed interior of `face`.
         let is_plane = matches!(surf.kind(), SurfaceKind::Plane(_));
+        let cylinder_support = match implicit_only {
+            Some(crate::surface::implicit::Implicit::Cone {
+                origin,
+                axis,
+                radius,
+                tan_angle,
+            }) if tan_angle.abs() < 1e-12 => axis.unitize().ok().map(|a| (origin, a, radius)),
+            _ => None,
+        };
+        let cylinder_axial_bounds = if let Some((cyl_origin, cyl_axis, _)) = cylinder_support {
+            surf.certified_hull(k, &f_dom)?.and_then(|(rows, bound)| {
+                let mut a_min = f64::INFINITY;
+                let mut a_max = f64::NEG_INFINITY;
+                for row in rows {
+                    for p in row {
+                        let a = (p - cyl_origin).dot(cyl_axis);
+                        a_min = a_min.min(a);
+                        a_max = a_max.max(a);
+                    }
+                }
+                (a_min.is_finite() && a_max.is_finite() && bound.is_finite())
+                    .then_some((a_min - bound.max(0.0), a_max + bound.max(0.0)))
+            })
+        } else {
+            None
+        };
         for &(e, ref curve, ivl, e_base_tol, e_box) in &all_edges {
             if f_edges.contains(&e) {
                 continue;
@@ -2084,6 +2517,78 @@ fn check_blend_faces_no_interior_contact(
             let etol = e_base_tol.max(f_tol);
             if e_box.are_disjoint(&f_box, 2.0 * etol) {
                 continue;
+            }
+            if let (Some((cyl_origin, cyl_axis, _)), Some((a_min, a_max))) =
+                (cylinder_support, cylinder_axial_bounds)
+            {
+                if let Some(hull) = curve.piece_hull_points(&ivl) {
+                    let mut c_min = f64::INFINITY;
+                    let mut c_max = f64::NEG_INFINITY;
+                    for (p, slack) in hull {
+                        let a = (p - cyl_origin).dot(cyl_axis);
+                        let s = slack.max(0.0);
+                        c_min = c_min.min(a - s);
+                        c_max = c_max.max(a + s);
+                    }
+                    if c_max.is_finite()
+                        && c_min.is_finite()
+                        && (c_max < a_min - etol || c_min > a_max + etol)
+                    {
+                        continue;
+                    }
+                }
+            }
+            let classify_tol = face_boundary_tol.max(etol);
+            if let Some((cyl_origin, cyl_axis, cyl_radius)) = cylinder_support {
+                if let Some((p0, p1, line_dev)) =
+                    curve_exact_line_segment(k, curve, &ivl, 1e-3 * etol)?
+                {
+                    if let Some(pts) = analytic_line_cylinder_contacts(
+                        cyl_origin,
+                        cyl_axis,
+                        cyl_radius,
+                        p0,
+                        p1,
+                        etol + line_dev + implicit_err,
+                    ) {
+                        let contact_tol = etol + line_dev + implicit_err;
+                        for pt in pts {
+                            if !f_box.contains_point(pt, 2.0 * contact_tol) {
+                                continue;
+                            }
+                            if f_vert_pts.iter().any(|&(vp, vt)| {
+                                pt.distance(vp) <= 2.0 * (vt.max(etol) + contact_tol)
+                            }) {
+                                continue;
+                            }
+                            let mut pc = PointClassification::new(classify_tol);
+                            if let Some(uv) = point_3d_classify_at(
+                                k,
+                                b,
+                                face,
+                                pt,
+                                classify_tol,
+                                true,
+                                &mut pc,
+                                Point3dClassifyOptions::default(),
+                            )? {
+                                if pc.point_class() == PointClassType::Face
+                                    && surf.evaluate_point(k, uv)?.distance(pt) <= contact_tol
+                                {
+                                    return Err(SolidError::blend(
+                                        OP,
+                                        BlendFailure::Defect {
+                                            why:
+                                                "the blend face touches another edge in its interior, \
+                                                  leaving a non-manifold solid",
+                                        },
+                                    ));
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
             }
             let subregions = if is_plane {
                 vec![(ivl, f_dom)]
@@ -2103,7 +2608,6 @@ fn check_blend_faces_no_interior_contact(
                 continue;
             }
             k.check_cancelled(OP)?;
-            let classify_tol = face_boundary_tol.max(etol);
             for (c_ivl, s_dom) in subregions {
                 let solutions = if let Some((patch_surf, patch_dom)) =
                     extract_local_bspline_patch(&surf, &surf_nat_dom, &s_dom)?
@@ -2147,6 +2651,15 @@ fn check_blend_faces_no_interior_contact(
                     };
                     for t in params {
                         let pt = curve.evaluate_point(k, t)?;
+                        if !f_box.contains_point(pt, 2.0 * etol)
+                            || point_clears_implicit(
+                                implicit_only.as_ref(),
+                                pt,
+                                2.0 * etol + implicit_err,
+                            )
+                        {
+                            continue;
+                        }
                         if sol.solution_type != SolutionType::RangeOfValues
                             && f_vert_pts
                                 .iter()
@@ -2379,6 +2892,66 @@ mod stitch_identity_tests {
             hit_pt.distance(Vec3::new(5.0, 5.0, 0.0)) < 1e-6,
             "got {hit_pt:?}"
         );
+    }
+
+    #[test]
+    fn analytic_line_cylinder_contacts_handles_tangent_piercing_and_ruling() {
+        use crate::math::Vec3;
+
+        let origin = Vec3::ZERO;
+        let axis = Vec3::Z;
+        let radius = 1.0;
+        let tol = 1e-6;
+
+        // 1. Ruling parallel to axis returns None (falls back to general RangeOfValues).
+        assert!(analytic_line_cylinder_contacts(
+            origin,
+            axis,
+            radius,
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 5.0),
+            tol
+        )
+        .is_none());
+
+        // 2. Tangent line leaving (1, 0, 0) at a shallow angle returns only the tangency point.
+        let tangent = analytic_line_cylinder_contacts(
+            origin,
+            axis,
+            radius,
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.1, 2.0),
+            tol,
+        )
+        .unwrap();
+        assert_eq!(tangent.len(), 1);
+        assert!(tangent[0].distance(Vec3::new(1.0, 0.0, 0.0)) < 1e-9);
+
+        // 3. Transversal piercing line returns both exact crossings.
+        let pierced = analytic_line_cylinder_contacts(
+            origin,
+            axis,
+            radius,
+            Vec3::new(-2.0, 0.0, 1.0),
+            Vec3::new(2.0, 0.0, 1.0),
+            tol,
+        )
+        .unwrap();
+        assert_eq!(pierced.len(), 2);
+        assert!(pierced[0].distance(Vec3::new(-1.0, 0.0, 1.0)) < 1e-9);
+        assert!(pierced[1].distance(Vec3::new(1.0, 0.0, 1.0)) < 1e-9);
+
+        // 4. Exterior non-touching line returns empty.
+        let missed = analytic_line_cylinder_contacts(
+            origin,
+            axis,
+            radius,
+            Vec3::new(2.0, -1.0, 0.0),
+            Vec3::new(2.0, 1.0, 0.0),
+            tol,
+        )
+        .unwrap();
+        assert!(missed.is_empty());
     }
 }
 
