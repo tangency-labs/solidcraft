@@ -296,7 +296,7 @@ fn circle_turned_to(
     let start = joined.evaluate_point(joined.natural_interval().min())?;
     let flat = |v: Vec3| v - axis * axis.dot(v);
     let (u, w) = (flat(start - centre), flat(target - centre));
-    let angle = axis.dot(u.cross(w)).atan2(u.dot(w));
+    let angle = crate::math::det::atan2(axis.dot(u.cross(w)), u.dot(w));
     // (a NaN angle keeps the loop as it is)
     if angle.is_nan() || angle.abs() * radius <= tol {
         return Ok(None);
