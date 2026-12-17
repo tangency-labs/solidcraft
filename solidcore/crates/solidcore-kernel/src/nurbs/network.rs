@@ -2009,7 +2009,10 @@ fn fit_direction(
                 })
                 .collect::<Step<_>>()?;
             let what = Some(tg.what);
-            let ctrl = fit.interp.fit(&data).map_err(|e| fit_failed(e.into(), what))?;
+            let ctrl = fit
+                .interp
+                .fit(&data)
+                .map_err(|e| fit_failed(e.into(), what))?;
             let responses = lean_responses(fit, tg).map_err(|e| fit_failed(e, what))?;
             for s in 0..spans {
                 let h = br(s + 1) - br(s);
