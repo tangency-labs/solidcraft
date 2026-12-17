@@ -236,6 +236,20 @@ fn a_twisted_sweep_of_a_thin_bored_section_keeps_its_volume() {
     close(volume(&b), area * 40.0, 1e-6, "twisted bored 16-gon, two turns");
 }
 
+/// A twisted, growing sweep of a square with a square hole in it: each loop is skinned at its
+/// own parameters, and the stations chosen for the pair keep the volume within the millionth
+/// they are chosen for. The volume is `A L` times the mean of the square of the scale, which
+/// grows from 1 to 1.01 along the length.
+#[test]
+fn a_twisted_sweep_of_nested_squares_keeps_its_volume() {
+    let square = |h: f64| Loop2::polygon(&[Vec2::new(-h, -h), Vec2::new(h, -h), Vec2::new(h, h), Vec2::new(-h, h)]);
+    let r = Region2 { outer: square(5.0), holes: vec![square(1.0)] };
+    let up = [crate::PathSeg::Line { a: Vec3::ZERO, b: Vec3::new(0.0, 0.0, 40.0) }];
+    let ctl = crate::SweepOptions { twist: TAU, scale: 1.01, ..Default::default() };
+    let b = smlib_sweeps::sweep_controlled(&Plane::XY, &numbered(&r), &up, &ctl).unwrap();
+    close(volume(&b), 96.0 * 40.0 * (1.0 + 0.01 + 0.0001 / 3.0), 1e-6, "twisted growing nested squares");
+}
+
 /// A twisted sweep goes through as many stations as its skin needs to stay within a millionth
 /// of its volume, not one per degree: a square twisted two turns over 40 is 720 stations at a
 /// degree each, and a skin through a fraction of them is as near (the volume is A L whatever

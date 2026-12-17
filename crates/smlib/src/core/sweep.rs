@@ -860,14 +860,14 @@ fn placed(c: &BSplineCurve, s: &Affine) -> Out<Curve> {
     called(BSplineCurve::create_canonical(&data)).map(Curve::from)
 }
 
-/// `smlib_sweep_station_miss`: how far, on average along the sweep, a cubic skin through the `coarse` stations misses the
+/// `smlib_sweep_station_miss` (`loops`: how many of the profile's curves make each loop): how far, on average along the sweep, a cubic skin through the `coarse` stations misses the
 /// `samples`, stations the skin leaves out
 /// ([`solidcore_ops::curve_fit::skin_column_miss`]). A `sweep_stations` skin carries every
 /// control point of the profile from station to station, so its columns are those points under
 /// each station's map; a sample is `(span, share, map)`: the map `share` of the way from coarse
 /// station `span` to the next.
-pub(crate) fn sweep_station_miss(profile: &[Profile], coarse: &[Affine], samples: &[(usize, f64, Affine)]) -> Result<f64> {
-    if !(2..=MAX_STATIONS).contains(&coarse.len()) || samples.len() > MAX_STATIONS {
+pub(crate) fn sweep_station_miss(profile: &[Profile], loops: &[usize], coarse: &[Affine], samples: &[(usize, f64, Affine)]) -> Result<f64> {
+    if !(2..=MAX_STATIONS).contains(&coarse.len()) || samples.len() > MAX_STATIONS || loops.iter().sum::<usize>() != profile.len() {
         return Err(Error::Argument);
     }
     let points = run("smlib_sweep_station_points", |k| {
@@ -878,17 +878,33 @@ pub(crate) fn sweep_station_miss(profile: &[Profile], coarse: &[Affine], samples
             Ok(c) => c,
             Err(e) => return Ok(Err(e)),
         };
+        // The control points of each loop, its curves one after another, a curve's first point
+        // left out where it is the last of the one before (the loop's joined curve has it once).
         let mut points: Vec<[f64; 3]> = Vec::new();
-        for c in &curves {
-            let Some(b) = bspline(c)? else { return Ok(Err(Error::Argument)) };
-            let Ok(can) = b.canonical() else { return Ok(Err(Error::Argument)) };
-            if can.dim != 3 {
-                return Ok(Err(Error::Argument));
+        let mut columns: Vec<usize> = Vec::new();
+        let mut curves = curves.iter();
+        for &count in loops {
+            let before = points.len();
+            for c in curves.by_ref().take(count) {
+                let Some(b) = bspline(c)? else { return Ok(Err(Error::Argument)) };
+                let Ok(can) = b.canonical() else { return Ok(Err(Error::Argument)) };
+                if can.dim != 3 {
+                    return Ok(Err(Error::Argument));
+                }
+                let mut next = can.control_points.iter().map(|p| [p.x, p.y, p.z]);
+                if points.len() > before
+                    && let (Some(last), Some(first)) = (points.last().copied(), can.control_points.first().map(|p| [p.x, p.y, p.z]))
+                    && last.iter().zip(first).all(|(a, b)| (a - b).abs() <= 1e-9)
+                {
+                    next.next();
+                }
+                points.extend(next);
             }
-            points.extend(can.control_points.iter().map(|p| [p.x, p.y, p.z]));
+            columns.push(points.len() - before);
         }
-        Ok(Ok(points))
+        Ok(Ok((points, columns)))
     })??;
+    let (points, columns) = points;
     if points.is_empty() || (points.len() as f64) * (coarse.len() + samples.len()) as f64 > MAX_STATION_CURVES as f64 * 64.0 {
         return Err(Error::Argument);
     }
@@ -907,7 +923,7 @@ pub(crate) fn sweep_station_miss(profile: &[Profile], coarse: &[Affine], samples
     };
     let rows: Vec<Vec<[f64; 3]>> = coarse.iter().map(at).collect();
     let sampled: Vec<(usize, f64, Vec<[f64; 3]>)> = samples.iter().map(|(span, share, a)| (*span, *share, at(a))).collect();
-    super::call::ops_as("smlib_sweep_station_miss", &[], sweep_error, || solidcore_ops::curve_fit::skin_column_miss(&rows, &sampled))
+    super::call::ops_as("smlib_sweep_station_miss", &[], sweep_error, || solidcore_ops::curve_fit::skin_column_miss(&rows, &columns, &sampled))
 }
 
 /// `smlib_sweep_stations`: the profile placed by each station, its sections skinned through
