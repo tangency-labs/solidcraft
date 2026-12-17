@@ -5800,3 +5800,89 @@ fn planar_faces_single_loop_off_origin_sliver_with_sub_tolerance_gap() {
         assert!(chk.is_valid(), "{label}: invalid:\n{}", chk.text);
     }
 }
+
+use solidcore_ops::sweep::loft_strip_without_area;
+
+/// A sheet loft's strip has no area where a curve and the matched curve of the next section lie
+/// on one straight line: an L moved along its first leg (that leg's copies both on the x axis),
+/// found as section 0, curve 0, also as a degree-1 NURBS and with the copies overlapping or
+/// apart along the line, and within the tolerance of it. Moved along z, just past the tolerance, or
+/// an arc (never on a line, even twice the same), every strip has area. Skinned at a higher
+/// degree, only a whole column on the line has none.
+#[test]
+fn loft_strip_without_area_finds_curves_on_one_line() {
+    let ell = |dx: f64| {
+        vec![
+            line([dx, 0.0, 0.0], [dx + 10.0, 0.0, 0.0]),
+            line([dx + 10.0, 0.0, 0.0], [dx + 10.0, 10.0, 0.0]),
+        ]
+    };
+    assert_eq!(
+        loft_strip_without_area(&[ell(0.0), ell(10.0)], 1, 1e-6),
+        Some((0, 0))
+    );
+    assert_eq!(
+        loft_strip_without_area(&[ell(0.0), ell(3.0)], 1, 1e-6),
+        Some((0, 0))
+    );
+    assert_eq!(
+        loft_strip_without_area(&[ell(0.0), ell(30.0)], 1, 1e-6),
+        Some((0, 0))
+    );
+    let up = |z: f64| {
+        vec![
+            line([0.0, 0.0, z], [10.0, 0.0, z]),
+            line([10.0, 0.0, z], [10.0, 10.0, z]),
+        ]
+    };
+    assert_eq!(loft_strip_without_area(&[up(0.0), up(30.0)], 1, 1e-6), None);
+    // Ruled, the second strip of three sections: sections 1 and 2. Skinned at degree 2 across
+    // all three, the first section's leg 30 above the others bends that strip off the line: it
+    // has area. Three copies of the leg on the x axis: the whole column, section 0.
+    assert_eq!(
+        loft_strip_without_area(&[up(30.0), ell(0.0), ell(10.0)], 1, 1e-6),
+        Some((1, 0))
+    );
+    assert_eq!(
+        loft_strip_without_area(&[up(30.0), ell(0.0), ell(10.0)], 2, 1e-6),
+        None
+    );
+    assert_eq!(
+        loft_strip_without_area(&[ell(0.0), ell(10.0), ell(20.0)], 2, 1e-6),
+        Some((0, 0))
+    );
+    let nurbs = |dx: f64| Curve::Nurbs {
+        degree: 1,
+        points: vec![[dx, 0.0, 0.0, 1.0], [dx + 10.0, 0.0, 0.0, 1.0]],
+        knots: vec![0.0, 0.0, 1.0, 1.0],
+    };
+    assert_eq!(
+        loft_strip_without_area(&[vec![nurbs(0.0)], vec![nurbs(10.0)]], 1, 1e-6),
+        Some((0, 0))
+    );
+    // Within the tolerance of the line, and just past it.
+    assert_eq!(
+        loft_strip_without_area(
+            &[
+                vec![line([0.0, 0.0, 0.0], [10.0, 0.0, 0.0])],
+                vec![line([10.0, 5e-7, 0.0], [20.0, 5e-7, 0.0])]
+            ],
+            1,
+            1e-6
+        ),
+        Some((0, 0))
+    );
+    assert_eq!(
+        loft_strip_without_area(
+            &[
+                vec![line([0.0, 0.0, 0.0], [10.0, 0.0, 0.0])],
+                vec![line([10.0, 4e-6, 0.0], [20.0, 4e-6, 0.0])]
+            ],
+            1,
+            1e-6
+        ),
+        None
+    );
+    let arc = || vec![arc5([1.0, 0.0, 0.0], 0.0, PI)];
+    assert_eq!(loft_strip_without_area(&[arc(), arc()], 1, 1e-6), None);
+}
