@@ -826,6 +826,43 @@ fn slider_mimics_use_physx_rot_tokens() {
     assert!(!text.contains("GearJoint") && !text.contains("RackAndPinionJoint"), "{text}");
 }
 
+/// A screw between a revolute joint and a slider whose turning driver has no limits gets no mimic:
+/// it is written as PhysX's rack and pinion of the same travel per turn, with a warning, rather
+/// than left out.
+#[test]
+fn a_screw_with_an_unlimited_driver_is_a_rack_and_pinion_joint() {
+    let dir = temp_dir("mimic-screw");
+    let mut s = Session::default();
+    for (name, x) in [("Base", 0.0), ("Spindle", 20.0), ("Nut", 40.0)] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name, "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let base = s.doc.occurrence_of(s.doc.find_component("Base").unwrap()).unwrap().id;
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    let pin = |s: &mut Session, kind: &str, name: &str, b: &str, x: f64| {
+        let at = |o: &str| json!({"occurrence": o, "point": [x, 5.0, 5.0], "z": [1.0, 0.0, 0.0]});
+        run(s, "joint.create", json!({"type": kind, "a": at("Base"), "b": at(b), "flip": true, "name": name}));
+    };
+    pin(&mut s, "revolute", "Turn", "Spindle", 25.0);
+    pin(&mut s, "slider", "Feed", "Nut", 45.0);
+    run(&mut s, "joint.screw", json!({"a": "Turn", "b": "Feed", "pitch": 2}));
+    let path = dir.join("screw.usda");
+    let reply = run(&mut s, "file.export", json!({"path": path.to_string_lossy(), "physics": true, "couplings": "mimic"}));
+    let warnings: Vec<String> = serde_json::from_value(reply["warnings"].clone()).unwrap_or_default();
+    assert!(warnings.iter().any(|w| w.contains("`Feed`") && w.contains("has no limits")), "{warnings:?}");
+    assert!(!warnings.iter().any(|w| w.contains("left out")), "{warnings:?}");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(text.matches("def PhysxPhysicsRackAndPinionJoint").count(), 1, "{text}");
+    assert!(!text.contains("PhysxMimicJointAPI"), "{text}");
+    // 2 mm a turn is 2/(2π) mm per radian: the rack's ratio is the pinion's radians per mm, which
+    // the stage writes in degrees per metre.
+    let rack = text.find("def PhysxPhysicsRackAndPinionJoint").unwrap();
+    let want = std::f64::consts::TAU / 2.0 * 1000.0 * 180.0 / std::f64::consts::PI;
+    assert!((value_after(&text, rack, "float physics:ratio = ")[0].abs() - want).abs() < 1e-3 * want, "{text}");
+}
+
 /// A chain of links stops at its farthest written driver: with K1 suppressed, T2 follows T1 (the
 /// link between them) rather than being left free. A driver with no limits gets no mimic, which
 /// PhysX would not apply: its link is a PhysX gear joint, with a warning naming it.

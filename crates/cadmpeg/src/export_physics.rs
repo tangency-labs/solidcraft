@@ -333,7 +333,11 @@ pub(crate) fn build(
     for (n, link) in physics.links.iter().enumerate().filter(|(_, l)| coupled_joints || apart.contains(&l.b)) {
         let name = |id: u64| all.iter().find(|e| e.joint.id == id).map_or_else(|| format!("#{id}"), |e| e.joint.name.replace('/', "_"));
         let what = format!("motion link {} between `{}` and `{}`", n + 1, name(link.a), name(link.b));
-        let (coupled, joints) = match coupling(link, &written) {
+        // A link that fell back from a mimic keeps a coupling joint whatever its kind: a screw
+        // between a revolute joint and a slider is PhysX's rack and pinion, one ratio of travel
+        // per turn, as the rack's is.
+        let found = if apart.contains(&link.b) { fallback_coupling(link, &written) } else { coupling(link, &written) };
+        let (coupled, joints) = match found {
             Ok(found) => found,
             Err(reason) => {
                 out.warnings.push(format!("{what}: {reason}: left out of the physics"));
@@ -636,6 +640,21 @@ pub(crate) fn coupling(link: &MotionLink, written: &HashMap<u64, (FeatureId, Joi
         Some(Coupling::Screw { .. }) => Err("a screw has no OpenUSD physics form".into()),
         Some(Coupling::Cam(_)) => Err("a cam has no OpenUSD physics form".into()),
         None => Err("a link with no gear or rack has no OpenUSD physics form".into()),
+    }
+}
+
+/// [`coupling`] for a link that could not be a mimic: a screw between a revolute joint and a slider
+/// is written as the rack and pinion of the same ratio, travel per radian, which PhysX has.
+fn fallback_coupling(link: &MotionLink, written: &HashMap<u64, (FeatureId, JointKind)>) -> Result<(Coupled, [u64; 2]), String> {
+    match &link.coupling {
+        Some(Coupling::Screw { reverse, .. }) => {
+            let as_rack = MotionLink {
+                coupling: Some(Coupling::RackPinion { radius: solidcraft_doc::joints::Size::Length(0.0), reverse: *reverse }),
+                ..link.clone()
+            };
+            coupling(&as_rack, written)
+        }
+        _ => coupling(link, written),
     }
 }
 
