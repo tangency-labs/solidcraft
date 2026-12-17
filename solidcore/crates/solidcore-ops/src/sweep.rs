@@ -43,6 +43,7 @@ use solidcore::nurbs::b_spline_surface::{
     BSplineSurface, BSplineSurfaceForm, CanonicalSurfaceData,
 };
 use solidcore::nurbs::b_spline_surface_n_lib::p2::SkinnedSurfaceOptions;
+use solidcore::primitive::primitive_creation::p2::points_on_a_line;
 use solidcore::primitive::primitive_creation::p3::join_collinear_path_lines;
 use solidcore::primitive::primitive_creation::SweepOptions;
 use solidcore::prism::profile as kp;
@@ -2675,6 +2676,54 @@ fn square_ends(ends: [LoftEnd; 2]) -> Result<[SkinEnd; 2]> {
         };
     }
     Ok(kernel_ends)
+}
+
+/// The first strip of a sheet loft through `sections` (each its curves, matched one to one as
+/// [`loft_sheet`] takes them), skinned across them at `degree`, that has no area:
+/// `Some((section, curve))` naming curve `curve` of sections `section` and `section + 1`. A ruled
+/// skin (degree 1) has a strip between each two sections' matched curves, of no area where both
+/// lie on one straight line. A skin of higher degree interpolates each column of matched curves
+/// across every section, so a strip of it lies on a line only where the whole column does
+/// (`section` 0 then); two sections of it on a line between others off it make a strip that
+/// bends off the line. A curve lies on a line exactly when its control points do (the kernel's
+/// [`points_on_a_line`], within `tol`); an arc never does. Such a strip is a line, not a
+/// surface, so the skin through it is refused; a caller can say so before skinning.
+#[must_use]
+pub fn loft_strip_without_area(
+    sections: &[Vec<Curve>],
+    degree: u32,
+    tol: f64,
+) -> Option<(usize, usize)> {
+    let points = |c: &Curve| -> Option<Vec<Vec3>> {
+        match c {
+            Curve::Line { start, end } => Some(vec![Vec3::from(*start), Vec3::from(*end)]),
+            Curve::Arc { .. } => None,
+            Curve::Nurbs { points, .. } => {
+                Some(points.iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect())
+            }
+        }
+    };
+    // The points of curve `j` of each of `rows`, `None` where one is an arc.
+    let column = |rows: &[Vec<Curve>], j: usize| -> Option<Vec<Vec3>> {
+        let mut pts = Vec::new();
+        for row in rows {
+            pts.extend(points(row.get(j)?)?);
+        }
+        Some(pts)
+    };
+    let curves = sections.first().map_or(0, Vec::len);
+    let on_a_line = |rows: &[Vec<Curve>], j: usize| {
+        column(rows, j).is_some_and(|pts| points_on_a_line(&pts, tol))
+    };
+    if degree > 1 {
+        return (0..curves)
+            .find(|j| on_a_line(sections, *j))
+            .map(|j| (0, j));
+    }
+    sections
+        .windows(2)
+        .enumerate()
+        .find_map(|(k, pair)| (0..curves).find(|j| on_a_line(pair, *j)).map(|j| (k, j)))
 }
 
 /// The skin of [`loft_sheet`], [`loft_sheet_leaving`] and [`loft_sheet_with_ends`]: `matched`

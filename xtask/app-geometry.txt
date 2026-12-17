@@ -1120,7 +1120,6 @@ crates/feature-plastic/src/emboss/wall.rs:ellipse_on_wall dot=4
 crates/feature-plastic/src/emboss/wall.rs:line_along_axis cross=1
 crates/feature-plastic/src/emboss/wall.rs:wall_frame cross=2,dot=2
 crates/feature-plastic/src/lip.rs:Piece::at cross=1
-crates/feature-plastic/src/lip.rs:face_at cross=2,dot=3,normalized=1,triangles=1
 crates/feature-plastic/src/lip.rs:piece_edge cross=1,normalized=1
 crates/feature-plastic/src/lip.rs:pieces cross=2,dot=1
 crates/feature-plastic/src/lip.rs:raise_band cross=1
