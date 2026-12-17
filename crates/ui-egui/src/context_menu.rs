@@ -354,6 +354,10 @@ pub struct MenuState {
     ink_sketch: Option<u64>,
     /// The exact point of the model under the right-click: Add Note Here anchors a note there.
     pub(crate) note_at: Option<[f64; 3]>,
+    /// The body that point is on, when the right-click was on one (Move/Copy starts its pivot there).
+    pub(crate) note_body: Option<String>,
+    /// [`Self::note_at`] snapped to the model's points in reach, for Move/Copy's pivot.
+    pub(crate) move_point: Option<[f64; 3]>,
     /// Where the viewport menu opened and the keys held at that click (Select Other adds with
     /// them).
     pub(crate) opened: Option<(Pos2, crate::tool_modifiers::Held)>,
@@ -3199,6 +3203,10 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                 app.set_status(error, true);
             }
         }
+        "solid.move" => {
+            app.start("solid.move");
+            crate::dialogs_move::start_at_menu_point(app);
+        }
         id if item.params.is_some() => {
             let _ = app.run(id, p);
         }
@@ -3619,6 +3627,15 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
             ) if app.session.active_sketch.is_none() && point.is_finite() => Some([point.x, point.y, point.z]),
             _ => None,
         };
+    app.menu.move_point = None;
+    app.menu.note_body = match &app.viewport.hover {
+        Some(crate::viewport::Hit::Face { body, .. } | crate::viewport::Hit::Edge { body, .. } | crate::viewport::Hit::Vertex { body, .. })
+            if app.session.active_sketch.is_none() && !body.is_empty() =>
+        {
+            Some(body.clone())
+        }
+        _ => None,
+    };
     app.menu.section_plane = crate::view_pick::section_plane_at(app, at).map(|c| c.id);
     let (hit, under) = app.viewport.hover.as_ref().and_then(|hit| crate::viewport::candidate(app, std::slice::from_ref(hit))).unzip();
     app.menu.face = under.as_ref().filter(|s| matches!(s, Sel::Face { .. })).cloned();

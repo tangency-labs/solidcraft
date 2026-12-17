@@ -5072,7 +5072,7 @@ fn placement_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody, app: &Solv
     if matches!(d.kind, Kind::Align { .. }) {
         return;
     }
-    if matches!(d.kind, Kind::Move { .. }) {
+    if matches!(d.kind, Kind::Move { .. }) || crate::dialogs_move::moving_faces(d) {
         crate::dialogs_move::object_row(app, d, host);
         return;
     }
@@ -11907,6 +11907,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             }
             // The coil's size choice and height are put in the parameters by the command's own rows.
             if k == "size_by" || k == "coil_height" || k == "height_measure" {
+                continue;
+            }
+            if k == crate::dialogs_move::FROM_MOVE {
                 continue;
             }
             // Edit state of a Revolve's face To Object, sent as `to` above.

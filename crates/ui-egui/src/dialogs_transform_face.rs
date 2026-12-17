@@ -93,7 +93,7 @@ thread_local! {
 /// A curved face's display triangle can be off its exact surface. Project only onto the face
 /// picked, and never let a point on a shared boundary silently choose the other face. The OK
 /// button and the preview both ask on every frame; a pick needs only one exact query pass.
-pub(super) fn pick_point(s: &Session, pick: &Sel) -> Option<Vec3> {
+pub(crate) fn pick_point(s: &Session, pick: &Sel) -> Option<Vec3> {
     let Sel::Face { body, index, point } = pick else { return None };
     let world = crate::open_meshing::session_world(s);
     CHECKED_PICK.with_borrow_mut(|cached| {
