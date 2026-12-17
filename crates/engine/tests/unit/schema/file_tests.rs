@@ -15,7 +15,10 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
 #[test]
 fn schemas_and_the_key_check_agree() {
-    assert_keys(input_schema_for::<ExportStepParams>(), &["bodies", "face_names", "path", "persistent_face_names", "pmi", "stamp", "structure"]);
+    assert_keys(
+        input_schema_for::<ExportStepParams>(),
+        &["bodies", "face_names", "instance_suffix", "path", "persistent_face_names", "pmi", "stamp", "structure"],
+    );
     assert_keys(input_schema_for::<ExportMeshParams>(), &["bodies", "chord", "curved_faces", "flat_faces", "path", "quality"]);
     assert_keys(
         input_schema_for::<ExportStlParams>(),
@@ -48,6 +51,7 @@ fn schemas_and_the_key_check_agree() {
             "gravity",
             "hierarchy",
             "images",
+            "instance_suffix",
             "kinematics",
             "lay_on_print_faces",
             "mesh_prefix",

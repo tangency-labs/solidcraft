@@ -970,6 +970,44 @@ fn paste_new_of_a_mesh_import_with_one_label_on_all_objects_moves_the_copy_of_ea
     assert_eq!(corners(&s, copied), lifted(), "{:?}", body_names(&s));
 }
 
+#[test]
+fn split_body_plane_trim_clones_its_nested_datum_planes() {
+    use solidcraft_doc::{FeatureKind, PlaneRef};
+
+    let mut s = Session::default();
+    let parent = component(&mut s, "Parent");
+    run(&mut s, "component.create", json!({"name": "Child", "parent": "Parent"}));
+    let parent_occ = s.doc.occurrence_of(parent).unwrap().id;
+    let child_occ = s.doc.occurrences.iter().find(|o| o.parent == parent).unwrap().id;
+    run(&mut s, "component.activate", json!({"component": parent}));
+    run(&mut s, "solid.box", json!({"corner": [-1, -1, -1], "length": 2, "width": 2, "height": 2, "body_name": "Cube"}));
+    run(
+        &mut s,
+        "solid.split_body",
+        json!({
+            "body": "Cube",
+            "trim_planes": [format!("o:{parent_occ}/{child_occ}/origin/XY"), format!("o:{parent_occ}/{child_occ}/origin/YZ")],
+            "trim_piece": {"sides": [true, true]}
+        }),
+    );
+    let copy = run(&mut s, "component.paste_new", json!({"component": parent, "translate": [20, 0, 20]}));
+    let new_comp = copy["component"].as_u64().unwrap();
+    let new_parent = copy["occurrence"].as_u64().unwrap();
+    let new_child = s.doc.occurrences.iter().find(|o| o.parent == new_comp).unwrap().id;
+    let trim = s
+        .doc
+        .features
+        .iter()
+        .find_map(|f| match &f.kind {
+            FeatureKind::Split { plane_trim: Some(trim), .. } if f.component == new_comp => Some(trim),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(trim.planes.len(), 2);
+    assert!(trim.planes.iter().all(|plane| matches!(plane, PlaneRef::Datum { datum } if datum.path == [new_parent, new_child])));
+    near(volume(&mut s, new_comp), 2.0);
+}
+
 /// A construction axis through a nested placement's origin datum is copied with its datum path
 /// rebuilt through the copy. References to another tree in the same document keep that tree's
 /// datum paths.
@@ -2691,4 +2729,25 @@ fn paste_new_recovers_positional_face_name_on_frozen_body() {
     assert_eq!(copied_faces.len(), 1, "{copied_faces:?}");
     assert_eq!(copied_faces[0].look.color, [0x00, 0xff, 0x00]);
     assert!(copied_faces[0].name.is_some());
+}
+
+#[test]
+fn namespace_component_copy_avoids_existing_text_names() {
+    let mut source = solidcraft_doc::Document::new("source");
+    source.create_parameter_group("servo", None, true).unwrap();
+    source.set_param("servo.width", "4 mm", None, None).unwrap();
+    source.set_param("span", "servo.width * 2", None, None).unwrap();
+    let mut target = Session::default();
+    target.doc_mut().set_text_param("servo_width", "existing", None).unwrap();
+    let mut names = std::collections::BTreeMap::new();
+    super::copy_user_parameters(&mut target, &source, &[], vec!["span".to_string()], &mut names).unwrap();
+    assert_eq!(names["servo.width"], "servo_width_2");
+    assert_eq!(target.doc.param("span").unwrap().expr, "servo_width_2 * 2");
+    assert_eq!(target.doc.param_values().0["span"].v, 8.0);
+    let mut table = solidcraft_doc::config::ConfigTable::default();
+    table.columns.push(solidcraft_doc::config::Column::Param("servo.width".into()));
+    table.clone_targets(&solidcraft_doc::config::ConfigCloneMaps { parameters: names, ..Default::default() }).unwrap();
+    assert!(table.columns.contains(&solidcraft_doc::config::Column::Param("servo_width_2".into())));
+    let reopened = solidcraft_doc::Document::from_json(&target.doc.to_json()).unwrap();
+    assert!(reopened.load_warnings.is_empty(), "{:?}", reopened.load_warnings);
 }
