@@ -7953,6 +7953,104 @@ fn a_two_body_pattern_with_a_skipped_instance_keeps_the_names_of_copies_it_stops
     assert_eq!(body_centre(&s, &far), Some((20, 0)), "the lifted pin is still the one at the far end");
 }
 
+/// Two pins and a peg row, three along X 5 apart: the second row of pins is named `pin (2)`,
+/// `pin (3)`. Returns the session.
+fn pin_rows(k: &str) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"k","expression":k,"unit":""}));
+    run(&mut s, "solid.cylinder", json!({"base":[0,0,-2],"diameter":1.5,"height":8,"operation":"new","body_name":"pin"}));
+    run(&mut s, "solid.cylinder", json!({"base":[0,-4,-2],"diameter":1.5,"height":8,"operation":"new","body_name":"peg"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies":["pin","peg"],"count1":"k","spacing1":"5 mm","dir1":[1,0,0]}));
+    s
+}
+
+fn body_z(s: &Session, name: &str) -> Option<i64> {
+    let b = s.model.state().bodies.iter().find(|b| b.name == name)?.body.exact_bounds().ok()?.center();
+    Some(b.z.round() as i64)
+}
+
+fn warning_of(s: &Session, id: u64) -> Option<String> {
+    s.model.result(id).and_then(|r| r.warning.clone())
+}
+
+#[test]
+fn a_later_step_asking_for_a_name_a_dormant_copy_held_takes_it_and_says_so() {
+    let mut s = pin_rows("3");
+    run(&mut s, "body.rename", json!({"body":"pin (3)","name":"Top"}));
+    run(&mut s, "parameters.change", json!({"name":"k","expression":"2"}));
+    let made = run(&mut s, "solid.cylinder", json!({"base":[30,4,-2],"diameter":1.5,"height":8,"operation":"new","body_name":"Top"}));
+    let made = made["feature"].as_u64().unwrap();
+    run(&mut s, "solid.move", json!({"bodies":["Top"],"translate":[0,0,50]}));
+    assert_eq!(body_z(&s, "Top"), Some(52), "the cylinder is lifted at count 2");
+    run(&mut s, "parameters.change", json!({"name":"k","expression":"3"}));
+    assert_eq!(body_centre(&s, "Top"), Some((30, 4)), "the later step keeps the name it asked for");
+    assert_eq!(body_z(&s, "Top"), Some(52), "and its Move still lifts it");
+    let pin = s.model.state().bodies.iter().find(|b| b.name != "Top" && b.name.starts_with("Top")).map(|b| b.name.clone());
+    assert!(pin.is_some(), "the pattern's copy took the next free name");
+    assert_eq!(body_z(&s, &pin.unwrap()), Some(2), "and is not lifted");
+    assert!(warning_of(&s, made).is_some_and(|w| w.contains("Top")), "the step says the name changed hands: {:?}", warning_of(&s, made));
+}
+
+#[test]
+fn a_name_freed_by_a_remove_is_free_for_a_later_step_without_a_note() {
+    let mut s = pin_rows("3");
+    run(&mut s, "body.rename", json!({"body":"pin (3)","name":"Top"}));
+    run(&mut s, "solid.move", json!({"bodies":["Top"],"translate":[0,0,50]}));
+    run(&mut s, "solid.remove", json!({"bodies":["Top"]}));
+    let made = run(&mut s, "solid.cylinder", json!({"base":[30,4,-2],"diameter":1.5,"height":8,"operation":"new","body_name":"Top"}));
+    let made = made["feature"].as_u64().unwrap();
+    run(&mut s, "solid.move", json!({"bodies":["Top"],"translate":[0,0,50]}));
+    run(&mut s, "parameters.change", json!({"name":"k","expression":"4"}));
+    assert_eq!(body_centre(&s, "Top"), Some((30, 4)));
+    assert_eq!(body_z(&s, "Top"), Some(52));
+    assert!(warning_of(&s, made).is_none(), "{:?}", warning_of(&s, made));
+}
+
+#[test]
+fn a_second_pattern_whose_stored_name_a_returning_copy_holds_says_so() {
+    let mut s = pin_rows("3");
+    run(&mut s, "parameters.change", json!({"name":"k","expression":"2"}));
+    let second = run(&mut s, "solid.pattern.rectangular", json!({"bodies":["pin"],"count1":2,"spacing1":"3 mm","dir1":[0,1,0]}));
+    let second = second["feature"].as_u64().unwrap();
+    assert!(s.doc.feature(second).unwrap().body_names.iter().any(|n| n == "pin (3)"), "it stored pin (3) for its copy");
+    run(&mut s, "parameters.change", json!({"name":"k","expression":"3"}));
+    assert!(warning_of(&s, second).is_some_and(|w| w.contains("pin (3)")), "{:?}", warning_of(&s, second));
+}
+
+#[test]
+fn a_one_source_pattern_gives_a_later_steps_asked_for_name_to_that_step_and_says_so() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"k","expression":"3","unit":""}));
+    run(&mut s, "solid.cylinder", json!({"base":[0,0,-2],"diameter":1.5,"height":8,"operation":"new","body_name":"pin"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies":["pin"],"count1":"k","spacing1":"5 mm","dir1":[1,0,0]}));
+    run(&mut s, "body.rename", json!({"body":"pin (3)","name":"Top"}));
+    run(&mut s, "parameters.change", json!({"name":"k","expression":"2"}));
+    let made = run(&mut s, "solid.cylinder", json!({"base":[30,4,-2],"diameter":1.5,"height":8,"operation":"new","body_name":"Top"}));
+    let made = made["feature"].as_u64().unwrap();
+    run(&mut s, "solid.move", json!({"bodies":["Top"],"translate":[0,0,50]}));
+    run(&mut s, "parameters.change", json!({"name":"k","expression":"3"}));
+    assert_eq!(body_centre(&s, "Top"), Some((30, 4)));
+    assert_eq!(body_z(&s, "Top"), Some(52));
+    assert!(warning_of(&s, made).is_some_and(|w| w.contains("Top")), "{:?}", warning_of(&s, made));
+}
+
+#[test]
+fn a_name_freed_by_a_remove_and_taken_again_agrees_between_the_session_and_a_replay() {
+    let mut s = pin_rows("3");
+    run(&mut s, "body.rename", json!({"body":"pin (3)","name":"Top"}));
+    run(&mut s, "solid.move", json!({"bodies":["Top"],"translate":[0,0,50]}));
+    run(&mut s, "solid.remove", json!({"bodies":["Top"]}));
+    run(&mut s, "solid.cylinder", json!({"base":[30,4,-2],"diameter":1.5,"height":8,"operation":"new","body_name":"Top"}));
+    run(&mut s, "solid.move", json!({"bodies":["Top"],"translate":[0,0,50]}));
+    run(&mut s, "parameters.change", json!({"name":"k","expression":"2"}));
+    run(&mut s, "parameters.change", json!({"name":"k","expression":"3"}));
+    assert_eq!(body_centre(&s, "Top"), Some((30, 4)));
+    assert_eq!(body_z(&s, "Top"), Some(52));
+    let fresh = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(body_centre(&fresh, "Top"), Some((30, 4)));
+    assert_eq!(body_z(&fresh, "Top"), Some(52));
+}
+
 #[test]
 fn pattern_member_numbers_start_with_two_in_every_command() {
     for (command, params) in [
