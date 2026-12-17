@@ -1,0 +1,1 @@
+offset: a face moved past its target surface's bounded extent (a revolved face moved in, run on to its caps) is recognised on that surface and moved, where it was refused as having done nothing (#34110)

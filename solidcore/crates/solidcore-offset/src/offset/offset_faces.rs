@@ -1247,8 +1247,39 @@ fn on_target(k: &Kernel, b: &Brep, f: FaceId, targets: &[Surface], tol: f64) -> 
         if all {
             return Ok(true);
         }
+        // not upstream (SCX catalogue 73, #34110): a face the move grew past the target's
+        // bounded extent (a revolved profile's face moved in, run on to meet the caps) has
+        // points where a drop onto the bounded target stops at its edge. Its surface is then
+        // the target run on: the target's own points lie on it, which is asked the other way
+        // round, the target's 3 x 3 points dropped onto the face's surface.
+        if target_lies_on(k, t, &t_domain, s, tol)? {
+            return Ok(true);
+        }
     }
     Ok(false)
+}
+
+/// Whether the 3 x 3 points of `target` over `t_domain` lie within `tol` of `s` (over its
+/// natural domain): `s` holds the target's patch, as a surface the target was run on to does.
+fn target_lies_on(
+    k: &Kernel,
+    target: &Surface,
+    t_domain: &crate::geom::extent2d::Extent2d,
+    s: &Surface,
+    tol: f64,
+) -> Result<bool> {
+    let s_domain = s.natural_uv_domain_with_nurb(k)?;
+    for i in 0..3u32 {
+        for j in 0..3u32 {
+            let uv = t_domain.evaluate(f64::from(i) / 2.0, f64::from(j) / 2.0);
+            let p = target.evaluate_point(k, uv)?;
+            let d = s.drop_point::<NoObject>(k, p, &s_domain, &DropPointOptions::default())?;
+            if !(d.success && d.gap <= tol) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Whether the surface `s` is proved to lie on the implicit offset surface `target`, the
