@@ -85,7 +85,7 @@ fn two_sided_revolves_use_the_canonical_negative_and_positive_limits() {
     for sign in [-1.0, 1.0] {
         let mut s = crate::session();
         profile(&mut s, false);
-        turn(&mut s, sign, json!({"direction":"positive","angle":"60 deg","angle2":"30 deg"}));
+        turn(&mut s, sign, json!({"direction":null,"angle":"60 deg","angle2":"30 deg"}));
         let state = s.model.state();
         let body = &state.bodies[0].body;
         let bounds = body.mesh(&solidcraft_kernel::MeshTolerance::chord(1e-4)).unwrap().bounds();
@@ -243,7 +243,7 @@ fn one_sided_and_full_revolves_keep_the_existing_material() {
             for convention in ["legacy_axis_start", "sketch_normal"] {
                 let mut s = crate::session();
                 profile(&mut s, false);
-                turn(&mut s, sign, json!({"angle":angle,"direction":"positive","convention":convention}));
+                turn(&mut s, sign, json!({"angle":angle,"direction":null,"convention":convention}));
                 let state = s.model.state();
                 let body = &state.bodies[0].body;
                 assert_eq!(body.classify_point(Vec3::new(3.0 / SQRT_2, 5.0, 3.0 / SQRT_2)).unwrap(), solidcraft_kernel::PointClass::Inside);
