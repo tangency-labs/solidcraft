@@ -1,0 +1,5 @@
+{
+  "en": {
+    "error.emboss_plane_orientation": "the sketch plane must face the selected wall: parallel to the axis and outside it"
+  }
+}

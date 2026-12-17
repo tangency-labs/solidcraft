@@ -5943,6 +5943,32 @@ fn an_emboss_that_changes_nothing_says_so() {
     assert!(rel(volume(&mut s), before) < 1e-9);
 }
 
+/// The XY prism is entirely inside r=100, z=-150..150: union adds no material.
+#[test]
+fn an_emboss_enclosed_by_a_cylinder_warns_without_refusing() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 100, "height": 300, "base": [0, 0, -150]}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[-20, -7], [20, -7], [20, 7], [-20, 7]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    let reply = run(&mut s, "solid.emboss", json!({"sketch": "Sketch1", "depth": "1 mm"}));
+    assert!(reply["warning"].as_str().is_some_and(|w| w.contains("emboss changed nothing")), "{reply}");
+    let expected = std::f64::consts::PI * 100.0 * 100.0 * 300.0;
+    assert!(rel(volume(&mut s), expected) < 1e-9);
+}
+
+#[test]
+fn an_emboss_plane_crossing_the_cylinder_axis_names_the_orientation() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 100, "height": 300, "base": [0, 0, -150]}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[-20, -7], [20, -7], [20, 7], [-20, 7]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    let error = s.execute("solid.emboss", &json!({"sketch": "Sketch1", "depth": "1 mm", "face": [100, 0, 0]})).unwrap_err().to_string();
+    assert!(error.contains("sketch plane must face the selected wall") && error.contains("parallel to the axis"), "{error}");
+    assert!(!error.contains("scale"), "{error}");
+}
+
 #[test]
 fn an_emboss_that_works_has_no_warning() {
     let mut s = Session::default();
