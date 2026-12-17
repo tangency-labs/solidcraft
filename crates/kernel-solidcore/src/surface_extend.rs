@@ -4501,4 +4501,113 @@ mod tests {
         let behind = SplitTool::Plane(Plane::from_normal(Vec3::new(-5.0, 0.0, 0.0), Vec3::X).unwrap());
         assert!(extend_surface(&s, &at, &with(ExtendMode::Natural, ExtendLimit::UpTo(&behind), true)).is_err());
     }
+
+    /// Issue #34349: an imported STEP full-turn cylinder wall whose opposite rim vertex lies at a
+    /// different angle from its free rim vertex gets its seam inserted across the opposite rim,
+    /// splitting that rim into two edges (4 edges on the cylinder face instead of 3). Extending
+    /// the free rim by 1 mm must succeed both when an unrelated face sits in the same surface
+    /// body and when stitched to a cap on the split opposite rim, growing the area by
+    /// `2 * pi * r * d`.
+    #[test]
+    fn issue_34349_full_turn_cylinder_with_split_opposite_rim_extends_in_multi_face_body() {
+        // STEP open shell: full-turn cylinder r = 5 over z in [0, 10] stitched to a top cap at
+        // z = 10, with the bottom free rim's vertex at (-5, 0, 0) and the top rim's vertex at
+        // (5, 0, 10). Seam insertion starts at (-5, 0, 0) and splits the top rim into two edges
+        // (4 edges on the cylinder face).
+        let step = concat!(
+            "ISO-10303-21;\nHEADER;\n",
+            "FILE_DESCRIPTION((''),'2;1');\n",
+            "FILE_NAME('hole.step','2026-01-01',(''),(''),'','','');\n",
+            "FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\n",
+            "ENDSEC;\nDATA;\n",
+            "#1=CARTESIAN_POINT('',(0.,0.,0.));\n",
+            "#2=DIRECTION('',(0.,0.,1.));\n",
+            "#3=DIRECTION('',(1.,0.,0.));\n",
+            "#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n",
+            "#5=CYLINDRICAL_SURFACE('',#4,5.);\n",
+            "#6=CARTESIAN_POINT('',(0.,0.,10.));\n",
+            "#7=AXIS2_PLACEMENT_3D('',#6,#2,#3);\n",
+            "#8=PLANE('',#7);\n",
+            "#11=CARTESIAN_POINT('',(5.,0.,10.));\n",
+            "#12=VERTEX_POINT('',#11);\n",
+            "#13=CARTESIAN_POINT('',(-5.,0.,0.));\n",
+            "#14=VERTEX_POINT('',#13);\n",
+            "#15=CIRCLE('',#7,5.);\n",
+            "#16=CIRCLE('',#4,5.);\n",
+            "#17=EDGE_CURVE('',#12,#12,#15,.T.);\n",
+            "#18=EDGE_CURVE('',#14,#14,#16,.T.);\n",
+            "#19=ORIENTED_EDGE('',*,*,#17,.F.);\n",
+            "#20=EDGE_LOOP('',(#19));\n",
+            "#21=FACE_BOUND('',#20,.T.);\n",
+            "#22=ORIENTED_EDGE('',*,*,#18,.T.);\n",
+            "#23=EDGE_LOOP('',(#22));\n",
+            "#24=FACE_BOUND('',#23,.T.);\n",
+            "#25=ADVANCED_FACE('',(#21,#24),#5,.T.);\n",
+            "#26=ORIENTED_EDGE('',*,*,#17,.T.);\n",
+            "#27=EDGE_LOOP('',(#26));\n",
+            "#28=FACE_OUTER_BOUND('',#27,.T.);\n",
+            "#29=ADVANCED_FACE('',(#28),#8,.T.);\n",
+            "#30=OPEN_SHELL('',(#25,#29));\n",
+            "#31=SHELL_BASED_SURFACE_MODEL('Hole',(#30));\n",
+            "#32=MANIFOLD_SURFACE_SHAPE_REPRESENTATION('',(#31),#40);\n",
+            "#40=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#41))GLOBAL_UNIT_ASSIGNED_CONTEXT((#42,#43,#44))REPRESENTATION_CONTEXT('',''));\n",
+            "#41=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-6),#42,'','');\n",
+            "#42=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n",
+            "#43=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));\n",
+            "#44=(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT());\n",
+            "ENDSEC;\nEND-ISO-10303-21;\n",
+        );
+        let imp = crate::step_import(step).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+        let stitched = &imp.bodies[0].body;
+        assert_eq!(stitched.face_count(), 2);
+
+        let cyl_face = stitched.face_at(Vec3::new(0.0, 5.0, 5.0), 1e-4).unwrap();
+        let alone = crate::surfaces::taken(stitched, stitched.record(), &[(cyl_face, false)]).unwrap();
+        assert_eq!(alone.edge_count(), 4, "STEP seam insertion should split the opposite rim");
+        let free_rim = Vec3::new(0.0, 5.0, 0.0);
+
+        // Control: unstitched alone succeeds.
+        let grown_alone = extend_surface(&alone, &[free_rim], &natural(1.0)).unwrap();
+        assert!(rel(area(&grown_alone) - area(&alone), 10.0 * PI) < 1e-3);
+
+        // 1. Disconnected body: the imported cylinder plus an unrelated planar face.
+        let other = crate::extrude_sheet(&Plane::XY, &[vec![Seg2::Line { a: Vec2::new(20.0, 0.0), b: Vec2::new(30.0, 0.0) }]], 0.0, 10.0).unwrap();
+        let with_unrelated = crate::surfaces::sheet_of(
+            vec![
+                (alone.record().clone(), vec![record::from_face(0, 0, Change::Kept)]),
+                (other.record().clone(), vec![record::from_face(1, 0, Change::Kept)]),
+            ],
+            false,
+            &[&alone, &other],
+        )
+        .unwrap();
+        for opts in
+            [natural(1.0), with(ExtendMode::Natural, ExtendLimit::Distance(0.1), false), with(ExtendMode::Tangent, ExtendLimit::Distance(1.0), false)]
+        {
+            let d = match opts.limit {
+                ExtendLimit::Distance(d) => d,
+                _ => unreachable!(),
+            };
+            let out = extend_surface(&with_unrelated, &[free_rim], &opts).unwrap_or_else(|e| panic!("unrelated-face extend ({opts:?}) failed: {e}"));
+            assert!(crate::validity(&out).ok(), "{:?}", crate::validity(&out));
+            assert_eq!(out.face_count(), 2);
+            assert!(rel(area(&out) - area(&with_unrelated), 10.0 * PI * d) < 1e-3);
+        }
+
+        // 2. Connected body: the imported cylinder stitched to its split top cap at z = 10.
+        let out = extend_surface(stitched, &[free_rim], &natural(1.0)).unwrap_or_else(|e| panic!("stitched-cap extend failed: {e}"));
+        assert!(crate::validity(&out).ok(), "{:?}", crate::validity(&out));
+        assert_eq!(out.face_count(), 2);
+        assert!(rel(area(&out) - area(stitched), 10.0 * PI) < 1e-3);
+        // Top rim at z = 10 must remain sewn to the cap (no free boundary at z = 10).
+        let free_top = out
+            .record()
+            .edges
+            .iter()
+            .filter(|e| e.uses.len() == 1)
+            .filter(|e| e.vertices.iter().filter_map(|&v| out.record().vertices.get(v as usize)).all(|v| (v.point[2] - 10.0).abs() < 1e-6))
+            .count();
+        assert_eq!(free_top, 0, "split top rim parted from its cap");
+    }
 }
