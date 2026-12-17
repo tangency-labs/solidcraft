@@ -143,10 +143,15 @@ fn an_edge_flange_takes_an_edge_that_a_flat_cut_across_a_bend_leaves() {
     assert!(lengths.len() == 2 && (lengths[0] - 50.0).abs() < 1e-9 && (lengths[1] - 150.0).abs() < 1e-9, "{bends:?}");
     // The new bend adds its two round faces, inside and outside.
     assert_eq!(cylinders(&mut s), c0.map(|c| c + 2));
-    // Inside, the flange's outer face stays on the edge's line: the base gives up the bend's
-    // outside setback, (R + T) tan 45° = 4, and the flange adds its bend's allowance,
-    // π/2 (R + K T), and its leg, 15 - (R + T), each 50 long and T thick.
-    let want = v0 + T * 50.0 * (PI / 2.0 * (2.0 + 0.44 * T) + 15.0 - 4.0 - 4.0);
+    // Inside, the flange's outer face stays on the edge's line, so along its 50 the base gives
+    // up the bend's outside setback, (R + T) tan 45° = 4, and the flange adds its leg,
+    // 15 - (R + T) = 11, T thick, and its bend, a quarter of the ring between R and R + T. The
+    // base runs on past the bend's end at (150, 80), so the rule's bend relief (a slot T wide,
+    // T / 2 deep) cuts from it, T thick, a slot from T / 2 inside the bend's start out past the
+    // bend's allowance π/2 (R + K T) and the leg to the slot's width beyond the flange's far edge.
+    let (r, leg, ba) = (2.0, 15.0 - 4.0, PI / 2.0 * (2.0 + 0.44 * T));
+    let slot = T * (T / 2.0 + ba + leg + T);
+    let want = v0 + T * 50.0 * (leg - 4.0) + 50.0 * PI / 4.0 * ((r + T) * (r + T) - r * r) - T * slot;
     assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{} vs {want}", exact_volume(&s));
 }
 
