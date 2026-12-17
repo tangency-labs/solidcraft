@@ -1232,25 +1232,32 @@ fn knot_line_crossing(
     Ok(None)
 }
 
-/// Whether the UV tangent at the point `at` of a start on a side of `domain` runs off that
-/// side: the side is the nearest one, and the tangent has a component across it, however
-/// shallow (the domain flags call only a turn of 30 degrees or more leaving or entering, and
-/// the fix-up of the flushed polygon moves the control points beside the knot onto the side
-/// whatever the angle). A tangent with none, to rounding, runs along the side. At a corner of
-/// the domain (two sides equally near) any component runs off one of them.
-fn runs_across(tangent: Vec2, at: Point2, domain: &Extent2d) -> bool {
+/// Whether the curve at `start` runs off the side of `domain` the start is on, decided in
+/// space, so that skew axes and rescaled parameters change nothing: the side is the one
+/// nearest in space (the distance in `u` or `v` times the length of `Su` or `Sv`), and the
+/// curve's derivative has a component across that side's own direction (`Sv` along a `u`
+/// side, `Su` along a `v` side), however shallow (the domain flags call only a turn of 30
+/// degrees or more leaving or entering, and the fix-up of the flushed polygon moves the
+/// control points beside the knot onto the side whatever the angle). A derivative with none,
+/// to rounding, runs along the side. At a corner of the domain (two sides equally near) any
+/// derivative runs off one of them, as it does where the surface has no direction to run
+/// along (a pole).
+fn runs_across(k: &Kernel, surface: &Surface, start: &DropPt, domain: &Extent2d) -> Result<bool> {
+    let at = start.uv_pd[0];
+    let (_, su, sv) = surface.evaluate_1st_derivatives(k, at, true, true)?;
     let (u, v) = (domain.u_interval(), domain.v_interval());
-    let to_u = (at.x - u.min()).abs().min((at.x - u.max()).abs());
-    let to_v = (at.y - v.min()).abs().min((at.y - v.max()).abs());
-    let (x, y) = (tangent.x.abs(), tangent.y.abs());
-    let across = if to_u < to_v {
-        x
+    let to_u = (at.x - u.min()).abs().min((at.x - u.max()).abs()) * su.length();
+    let to_v = (at.y - v.min()).abs().min((at.y - v.max()).abs()) * sv.length();
+    let along = if to_u < to_v {
+        sv
     } else if to_v < to_u {
-        y
+        su
     } else {
-        max2(x, y)
+        return Ok(true);
     };
-    across > EFF_ZERO * max2(x, y)
+    let t = start.crv_pd[1];
+    let (t_len, a_len) = (t.length(), along.length());
+    Ok(a_len * t_len <= EFF_ZERO || t.cross(along).length() > EFF_ZERO * t_len * a_len)
 }
 
 /// Not upstream (#29195): whether the piece of the dropped curve a knot-line crossing at
@@ -2832,11 +2839,7 @@ impl Surface {
                                         if again.on_boundary == Some(true)
                                             && (again.entering_domain != Some(false)
                                                 || again.leaving_domain != Some(false)
-                                                || runs_across(
-                                                    again.uv_pd[1],
-                                                    again.uv_pd[0],
-                                                    &s_uv_domain,
-                                                )) => {}
+                                                || runs_across(k, this, &again, &s_uv_domain)?) => {}
                                     Ok(_) => start.uv_pd[1] = again.uv_pd[1],
                                     Err(e) if e.is_unported_or_cancelled() => return Err(e),
                                     Err(_) => {}
@@ -5834,6 +5837,50 @@ mod tests {
             bezier_pieces(1, &points, &[0.0, 3.0]),
             Point3::ZERO,
             Vec3::new(0.0, 0.0, 1.0),
+            domain,
+            false,
+        )
+        .unwrap();
+        extrusion.make_nurb(&k).unwrap();
+        let surface = Surface::from(extrusion);
+        let interval = Extent1d::from_min_max(0.0, 2.0);
+        let points = [(0.0, 0.0), (1.0, 0.0), (2.0, 0.25)].map(|(x, z)| Point3::new(x, 0.0, z));
+        let curve = bezier_pieces(1, &points, &[0.0, 0.5, 2.0]);
+        let tol = 1e-3;
+        let dropped = surface
+            .drop_curve::<NoObject>(&k, &domain, &curve, &interval, tol, true, None, true)
+            .unwrap();
+        assert_eq!(dropped.uv_curves.len(), 1, "{dropped:?}");
+        let uv = &dropped.uv_curves[0];
+        let mut worst = (0.0_f64, 0.0);
+        for i in 0..=40_000 {
+            let t = f64::from(i) * 5e-5;
+            let p = uv.evaluate_point(&k, t).unwrap();
+            let c = curve.evaluate_point(&k, t).unwrap();
+            let s = surface.evaluate_point(&k, Point2::new(p.x, p.y)).unwrap();
+            if s.distance(c) > worst.0 {
+                worst = (s.distance(c), t);
+            }
+        }
+        assert!(worst.0 <= tol, "{} off the curve at {}", worst.0, worst.1);
+    }
+
+    /// The shallow turn again, with the surface's parameters rescaled: the generator runs
+    /// over `[0, 3a]` and the extrusion axis is `(0, 0, a)`, `a = 2^19`, so the same 3D
+    /// surface has `dv/du = 2^-40` for the same 14 degree turn (Otto's case). The turn is
+    /// decided in space, so the answer is the one of the unscaled surface.
+    #[test]
+    fn a_drop_turning_shallowly_off_a_rescaled_extrusion_stays_within_the_tolerance() {
+        use crate::surface::surf_of_extrusion::SurfOfExtrusion;
+        let k = Kernel::default();
+        let a = 524_288.0_f64;
+        let points = [0.0, 3.0].map(|x| Point3::new(x, 0.0, 0.0));
+        let domain = Extent2d::from_bounds(0.0, 0.0, 3.0 * a, 2.0 / a);
+        let mut extrusion = SurfOfExtrusion::new(
+            &k,
+            bezier_pieces(1, &points, &[0.0, 3.0 * a]),
+            Point3::ZERO,
+            Vec3::new(0.0, 0.0, a),
             domain,
             false,
         )
