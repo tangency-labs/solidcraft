@@ -18,6 +18,11 @@ const MAX_DESKTOP_BYTES: u64 = 64 * 1024;
 /// Largest slicer settings file read: OrcaSlicer's and Bambu Studio's are tens of kilobytes.
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_SETTINGS_BYTES: u64 = 4 * 1024 * 1024;
+/// How long a send waits for a slicer's settings file before it answers without the note: a local
+/// file is read in well under a millisecond, while a settings folder on a stalled network share
+/// could hold the caller until the system gives up.
+#[cfg(not(target_arch = "wasm32"))]
+const SETTINGS_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 /// The file types (`MimeType=`) that make a desktop entry a program to send a mesh to: 3MF (and
 /// the name Windows software gave it) and STL.
 const MESH_TYPES: &[&str] = &["model/3mf", "application/vnd.ms-3mfdocument", "model/stl", "application/sla"];
@@ -586,6 +591,15 @@ fn entries(dir: &Path) -> Vec<PathBuf> {
     std::fs::read_dir(dir).map(|rd| rd.filter_map(|e| e.ok().map(|e| e.path())).take(MAX_ENTRIES).collect()).unwrap_or_default()
 }
 
+/// What `ask` gives, when it gives it within `limit`; `None` when it takes longer. `ask` runs on a
+/// thread of its own, which is left to finish on its own when it is late.
+#[cfg(not(target_arch = "wasm32"))]
+fn within<T: Send + 'static>(limit: std::time::Duration, ask: impl FnOnce() -> Option<T> + Send + 'static) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new().name("slicer-settings".into()).spawn(move || tx.send(ask())).ok()?;
+    rx.recv_timeout(limit).ok().flatten()
+}
+
 fn file_name(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
@@ -1110,14 +1124,22 @@ impl Slicer {
 
     /// The name of this slicer's own one-window setting when its settings file says it is off, so
     /// the slicer opens each file it is started with in a window of its own ([`OneWindowSetting`]).
-    /// `None` when the slicer has no such setting, the setting is on, or the file can't be read.
+    /// `None` when the slicer has no such setting, the setting is on, the file can't be read, or
+    /// reading it takes longer than [`SETTINGS_WAIT`]: it is read on a thread of its own, so a
+    /// stalled folder delays the send's answer by that much at most.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn one_window_off(&self) -> Option<&'static str> {
-        self.one_window_off_in(&settings_home()?)
+        let (me, home) = (self.clone(), settings_home()?);
+        within(SETTINGS_WAIT, move || me.one_window_off_in(&home))
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn one_window_off_in(&self, home: &Path) -> Option<&'static str> {
+        // A Flatpak keeps its settings in a folder of its own, so the user's settings folder may
+        // hold another installation's: say nothing rather than report the wrong one.
+        if self.command.first().is_some_and(|c| file_name(Path::new(c)) == "flatpak") {
+            return None;
+        }
         let setting = self.target().one_window?;
         let text = read_small_file(&home.join(setting.folder).join(setting.file), MAX_SETTINGS_BYTES)?;
         (one_window_in(&text) == Some(false)).then_some(setting.label)
@@ -1740,10 +1762,29 @@ mod tests {
         write("PrusaSlicer", "PrusaSlicer.ini", &conf("false"));
         assert_eq!(slicer("prusa", "PrusaSlicer").one_window_off_in(&home), None);
         assert_eq!(slicer("custom", "Mycura").one_window_off_in(&home), None);
+        // A Flatpak of OrcaSlicer keeps its settings elsewhere: the user's folder is not read for it.
+        write("OrcaSlicer", "OrcaSlicer.conf", &conf("false"));
+        let flatpak = Slicer { command: vec!["flatpak".into(), "run".into(), "io.github.softfever.OrcaSlicer".into()], ..orca.clone() };
+        assert_eq!(orca.one_window_off_in(&home), Some("Allow only one OrcaSlicer instance"));
+        assert_eq!(flatpak.one_window_off_in(&home), None);
         // Neither is given a flag, with the setting off or on.
         assert_eq!(orca.args("/t/a.3mf", true), ["/t/a.3mf"]);
         assert_eq!(bambu.args("/t/a.3mf", true), ["/t/a.3mf"]);
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    /// A settings read that is late gives no answer instead of holding the send (#22558): the
+    /// limit is kept, and a read in time gives its answer.
+    #[test]
+    fn a_late_settings_read_is_not_waited_for() {
+        let late = std::time::Instant::now();
+        let got = within(std::time::Duration::from_millis(20), || {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            Some(1)
+        });
+        assert_eq!(got, None);
+        assert!(late.elapsed() < std::time::Duration::from_millis(400), "{:?}", late.elapsed());
+        assert_eq!(within(std::time::Duration::from_secs(5), || Some(2)), Some(2));
     }
 
     #[cfg(unix)]
