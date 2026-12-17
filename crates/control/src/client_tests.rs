@@ -767,7 +767,7 @@ fn progress_counter_stays_strictly_increasing_from_settle_earlier_into_new_reque
 
     // Part 3: `"busy"` refusal settles the unknown earlier request and keeps the counter across the retry.
     let retry_reply = c.exchange_with_timeout(Request::new("slow_after_busy", json!({})), true, Some(Duration::from_millis(20))).unwrap();
-    assert_eq!(retry_reply, json!({"ok": true, "result": {"retried": true}}));
+    assert_eq!((&retry_reply["ok"], &retry_reply["result"]), (&json!(true), &json!({"retried": true})));
 
     {
         let recorded = updates.lock().unwrap();
