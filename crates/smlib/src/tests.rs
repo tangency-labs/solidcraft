@@ -136,7 +136,7 @@ fn in_own_process(test: &str, f: impl FnOnce()) {
 }
 
 /// Entry points that ask no kernel, so have nothing to say here.
-const NO_KERNEL: [&str; 19] = [
+const NO_KERNEL: [&str; 21] = [
     "inertia_tensor",
     "is_valid",
     "failed_tests",
@@ -157,6 +157,10 @@ const NO_KERNEL: [&str; 19] = [
     // a thread's blend overflow (#30466): a setting the next blend reads, no kernel call
     "overflow_scope",
     "overflow",
+    // whether a blend since the scope kept edges: a thread-local count, no kernel call
+    "kept_edges",
+    // the body told checked for the next blend of it (its stamp read under its lock), no kernel call
+    "with_input_checked",
 ];
 
 const ANSWERING: &[&str] = &[
@@ -961,7 +965,7 @@ fn every_call_starts_clean_on_any_kernel() {
 /// `#[cfg(test)]` item of another kind, or a `mod name;` declaration, hides no code).
 #[test]
 fn status_sites_only_shrink() {
-    const SITES: &[(&str, usize)] = &[("core/blend.rs", 6), ("core/measure.rs", 1), ("core/ssi.rs", 1), ("core/sweep.rs", 3)];
+    const SITES: &[(&str, usize)] = &[("core/blend.rs", 2), ("core/measure.rs", 1), ("core/ssi.rs", 1), ("core/sweep.rs", 3)];
     /// The lines of `text` outside its top-level inline test modules (rustfmt closes one with a
     /// `}` alone at the start of a line).
     fn code_lines(text: &str) -> Vec<&str> {

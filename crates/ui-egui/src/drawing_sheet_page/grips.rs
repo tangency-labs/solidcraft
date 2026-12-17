@@ -88,6 +88,16 @@ pub(super) enum Live {
     Symbol(Drag<symbol_grips::Placed>),
 }
 
+impl Live {
+    /// A balloon tip's drag, as the sheet drags it: the balloon, its tip from its view's centre and
+    /// the press on paper. None for every other grip.
+    pub(super) fn balloon_tip(&self) -> Option<(u64, Vec2, Vec2)> {
+        let Live::Tip(drag) = self else { return None };
+        let (balloon, tip) = drag.from.from_view();
+        Some((balloon, tip, drag.pointer))
+    }
+}
+
 /// The grips shown, of the record selected alone.
 #[derive(Clone, Debug, PartialEq)]
 enum Shown {

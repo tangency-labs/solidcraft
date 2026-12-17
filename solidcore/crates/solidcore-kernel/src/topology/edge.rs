@@ -1012,14 +1012,12 @@ fn sector_at_edge(
     Ok(None)
 }
 
-/// Not upstream (#20838): the side of the face of the lamina edge `e` that the face of
-/// `classify_eu` (in `other`) leaves the edge on: `Some(true)` the side the face use of
-/// `lamina_eu` faces, `Some(false)` its mate's. A lamina edge's one sector is the whole turn
-/// round the edge, from one side of its face to the other, so the sector
-/// [`find_radial_sector_between`] finds there tells no side. Read from the binormals at the
-/// first of its points where the classified face leaves the edge at least 10° off the lamina
-/// face (`lamina_side_classify_at_edge`); `None` where a point was read and none decides that
-/// way: the face lies back on the lamina face or runs on past its edge all along it.
+/// The side of a lamina edge's face that the wall of `classify_eu` borders:
+/// `Some(true)` on the side the face use of `lamina_eu` faces, `Some(false)` on
+/// its mate's. Read at the first point of [`find_radial_sector_between`] where
+/// [`lamina_side_classify_at_edge`] decides, from the material sector the
+/// sheet divides or, without one, from the half-space the wall leaves into.
+/// `None` if a point was read but none decided.
 ///
 /// # Errors
 ///

@@ -795,3 +795,32 @@ fn saved_055_holes_still_evaluate_without_error() {
     let errors: Vec<_> = model.results.iter().filter_map(|r| r.error.as_ref().map(|e| (r.id, e.as_str()))).collect();
     assert!(errors.is_empty(), "saved 0.55 holes must keep evaluating without error: {errors:?}");
 }
+
+/// #32696: a hole a pocket wall cuts open stays where it is after a fillet elsewhere on the
+/// body (the report's own steps; 0.64.0 put it at z = -264.6).
+#[test]
+fn a_hole_cut_open_by_a_pocket_wall_keeps_its_place_and_depth() {
+    let mut s = Session::default();
+    for (command, params) in [
+        ("solid.box", json!({"name": "Plate", "body_name": "P", "length": "120 mm", "width": "80 mm", "height": "8 mm", "center": [0, 0, 4]})),
+        ("sketch.create", json!({"plane": "XY", "offset": "8 mm", "name": "PocketSketch"})),
+        ("sketch.rectangle.two_point", json!({"p0": [-50, -15], "p1": [-30, 15]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"distance": "4 mm", "operation": "cut", "direction": "negative", "name": "Pocket"})),
+        ("solid.hole", json!({"position": [28, 0, 8], "clearance": "M5", "name": "BoltHole"})),
+        ("solid.hole", json!({"position": [-28, 0, 8], "clearance": "M5", "name": "BoltHole2"})),
+        ("solid.fillet", json!({"edges": [[60, 40, 4]], "radius": "8 mm", "name": "Corner"})),
+    ] {
+        run(&mut s, command, params);
+    }
+    let out = run(&mut s, "inspect.holes", json!({}));
+    let holes = out["holes"].as_array().unwrap();
+    assert_eq!(holes.len(), 2, "{out}");
+    for (x, name) in [(28.0, "BoltHole"), (-28.0, "BoltHole2")] {
+        let at = |h: &&serde_json::Value| (h["center"][0].as_f64().unwrap() - x).abs() < 1e-6 && h["center"][1].as_f64().unwrap().abs() < 1e-6;
+        let hole = holes.iter().find(at).unwrap_or_else(|| panic!("no hole at x = {x}: {out}"));
+        assert!((hole["center"][2].as_f64().unwrap() - 8.0).abs() < 1e-6, "{out}");
+        assert!((hole["depth"].as_f64().unwrap() - 8.0).abs() < 1e-6, "{out}");
+        assert_eq!(hole["source_feature"]["name"], name, "{out}");
+    }
+}
