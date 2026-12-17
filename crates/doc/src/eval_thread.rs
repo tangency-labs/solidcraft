@@ -2919,7 +2919,10 @@ mod tests {
             for depth in [0.5, 1.5, 1.9] {
                 for angle in ANGLES {
                     let (got, base) = (void_radius(&with, 20.0 - depth, angle), void_radius(&without, 20.0 - depth, angle));
-                    assert!((got - base).abs() < 2e-3, "modelled {modelled}, depth {depth}, angle {angle}: radius {got}, without chamfered ends {base}");
+                    assert!(
+                        (got - base).abs() < 2e-3,
+                        "modelled {modelled}, depth {depth}, angle {angle}: radius {got}, without chamfered ends {base}"
+                    );
                 }
             }
         }
