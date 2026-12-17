@@ -835,6 +835,27 @@ fn warm_chain(b: &ModelBody, ready: fn(&ModelBody) -> bool, name: fn(&ModelBody)
     }
 }
 
+/// One step towards `b`'s names, for work done a step at a time: the names of the farthest of the
+/// bodies they are worked out from that have none ([`predecessor`]), at most [`WARM_STEP`] of them.
+/// `false` once none is left: [`names`] of `b` is then one body's work.
+pub(crate) fn warm_step(b: &ModelBody) -> bool {
+    if b.names.names.get().is_some() {
+        return false;
+    }
+    let mut chain: Vec<&ModelBody> = Vec::new();
+    let mut at = b;
+    while chain.len() < MAX_CHAIN
+        && let Some(p) = predecessor(at)
+        && p.names.names.get().is_none()
+    {
+        chain.push(p);
+        at = p;
+    }
+    let Some(p) = chain.get(chain.len().saturating_sub(WARM_STEP)) else { return false };
+    let _ = names(p);
+    true
+}
+
 /// Materializes `b`'s exact face names without meshing, caching them into `b.names.names`.
 fn resolve_names_no_mesh(b: &ModelBody, limit: usize) -> Option<Arc<Names>> {
     if let Some(known) = b.names.names.get() {
