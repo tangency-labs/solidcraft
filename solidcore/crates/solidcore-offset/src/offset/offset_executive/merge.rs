@@ -214,10 +214,11 @@ pub(crate) fn merge_offset(
 ///
 /// # Errors
 ///
-/// Those of the topology queries, the evaluations and the point solves.
+/// Those of the topology queries, the evaluations and the point solves, and the cancel token.
 pub(super) fn leaves_doubled_edge(kernel: &Kernel, result: &Brep, tol: f64) -> Result<bool> {
     let mut seen: Vec<(EdgeId, [Point3; 2])> = Vec::new();
     for e in bp1::edges(result, None)? {
+        kernel.check_cancelled(OP)?;
         let record = result.edge(e)?;
         let Some(curve) = record.curve.as_ref() else {
             continue;
