@@ -120,6 +120,8 @@ struct Swept {
     turning: Vec<[String; 2]>,
     /// The budget that ran out (`time`, `samples`, `bisections`, `intersections`, `work`).
     ran_out: Option<&'static str>,
+    /// A proved contact whose bracket still contains an undecided depth probe.
+    refinement_undecided: bool,
     /// Pairs of parts passing into each other at the start deeper than a touch: (a, b, mm).
     overlapping: Vec<(String, String, f64)>,
     pairs: usize,
@@ -350,7 +352,11 @@ pub(super) fn find_limits(s: &mut Session, p: &Value) -> Result<Value> {
                 return Ok(None);
             }
             let sweep = Sweep { id, index, from: c, to, step, refine, report_gaps: false, budget: FIND_WORK, deadline: None, free: true };
-            Ok::<_, EngineError>(Some(run(s, geometry.clone(), sweep, cmd)?))
+            let result = run(s, geometry.clone(), sweep, cmd)?;
+            if result.refinement_undecided {
+                return Err(bad(cmd, CONTACT_DEPTH_UNDECIDED));
+            }
+            Ok(Some(result))
         };
         // (value, what stopped it) for each side; `None` value: no limit that side. An angle is
         // searched a turn up, then down to a turn below where that stopped: a span of at most a
@@ -679,6 +685,7 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
     let mut stop: Option<(f64, Stop)> = None;
     // Where the exact search moved the stop to (`exact_onset`).
     let mut refined_to: Option<f64> = None;
+    let mut refinement_undecided = false;
     // The sweep's direction: an earlier value is one `sign` puts lower.
     let sign = (to - from).signum();
     let budget_stop = |v: f64| Some((v, Stop::Other(Why::Budget)));
@@ -721,6 +728,7 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
                         // The midpoint cannot replace either end of the bracket.
                         // Report the contact we proved, with refinement incomplete.
                         ran = Some("bisections");
+                        refinement_undecided = true;
                         break;
                     }
                     match within(probe, &mut ran)? {
@@ -905,6 +913,7 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
         touching_parts,
         turning,
         ran_out: ran,
+        refinement_undecided: refinement_undecided && refined_to.is_none(),
         overlapping: overlapping.into_values().collect(),
         pairs,
         chord: geometry.chord(),
@@ -936,6 +945,7 @@ fn unchecked(from: f64, ran: Option<&'static str>, geometry: &ContactGeometry, d
         touching_parts: Vec::new(),
         turning: Vec::new(),
         ran_out: ran,
+        refinement_undecided: false,
         overlapping: Vec::new(),
         pairs: geometry.pair_count(),
         chord: geometry.chord(),
