@@ -1465,6 +1465,51 @@ pub fn inner_undoable() -> bool {
     INNER_UNDOABLE.with(std::cell::Cell::get)
 }
 
+thread_local! {
+    /// Only the next host command maps world picks; its own nested calls use local picks.
+    static HOST_WORLD_PICKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn take_host_world_picks() -> bool {
+    HOST_WORLD_PICKS.with(|v| v.replace(false))
+}
+
+/// A host call supplies fresh world coordinates even inside `plugin.run`.
+/// Keep its mapping state separate from the command that invoked the guest.
+pub(crate) fn host_call() -> HostCall {
+    HostCall {
+        world_picks: HOST_WORLD_PICKS.with(|v| v.replace(true)),
+        mapped: MAPPED.with(|v| v.replace(false)),
+        outer_move: OUTER_MOVE.with(|v| v.replace(false)),
+        refusal: REFUSAL.with(|v| v.take()),
+        picks: PICKS.with(|v| v.take()),
+        box_names: BOX_NAMES.with(|v| v.take()),
+        copy_frames: COPY_FRAMES.with(|v| v.take()),
+    }
+}
+
+pub(crate) struct HostCall {
+    world_picks: bool,
+    mapped: bool,
+    outer_move: bool,
+    refusal: Option<String>,
+    picks: Vec<Pick>,
+    box_names: Vec<(usize, String, String)>,
+    copy_frames: Option<Value>,
+}
+
+impl Drop for HostCall {
+    fn drop(&mut self) {
+        HOST_WORLD_PICKS.with(|v| v.set(self.world_picks));
+        MAPPED.with(|v| v.set(self.mapped));
+        OUTER_MOVE.with(|v| v.set(self.outer_move));
+        REFUSAL.with(|v| v.replace(self.refusal.take()));
+        PICKS.with(|v| v.replace(std::mem::take(&mut self.picks)));
+        BOX_NAMES.with(|v| v.replace(std::mem::take(&mut self.box_names)));
+        COPY_FRAMES.with(|v| v.replace(self.copy_frames.take()));
+    }
+}
+
 /// A command running inside another (its parameters are already in component frames).
 pub struct Nested;
 
@@ -1482,7 +1527,7 @@ impl Nested {
             d.set(n + 1);
             n == 0
         });
-        if outer {
+        if outer || HOST_WORLD_PICKS.with(std::cell::Cell::get) {
             let inner = if id == "timeline.redefine" { None } else { Some(id) };
             MAPPED.with(|m| m.set(inner.is_none_or(|i| table(i).iter().any(|(_, k)| *k != PendingPicks))));
             OUTER_MOVE.with(|m| m.set(id == "solid.move"));
