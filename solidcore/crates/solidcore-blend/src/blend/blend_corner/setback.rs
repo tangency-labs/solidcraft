@@ -1789,6 +1789,8 @@ enum Gathered {
         /// reach from the vertex, less the fit margin: a setback that with its ease is no
         /// longer fits.
         reach: f64,
+        /// Each round's reach in the corner's edge order, before subtracting the ease.
+        reaches: Vec<f64>,
     },
 }
 
@@ -2044,7 +2046,7 @@ fn gather_ends(
         reaches.push(edge_reach);
     }
     if past {
-        return Ok(Gathered::PastRails { reach });
+        return Ok(Gathered::PastRails { reach, reaches });
     }
     Ok(Gathered::Ends(surfaces, sides, reaches))
 }
@@ -2154,15 +2156,15 @@ impl Growth<'_> {
             dist = smax(dist, *s);
         }
         corner.set_back_dist = dist;
-        for i in 0..self.base.len() {
-            let s = *corner
-                .vertices
-                .get(3 * i + 2)
-                .ok_or_else(|| missing_defect(OP_FILL, WHY_VERTICES_CHECKED))?;
-            solvers.calc_set_back_vert(self.k, self.target, pseudo, corner, s)?;
-            if !pseudo.fillet_vertex(s)?.is_processed() {
-                return Ok(None);
-            }
+        if !place_setback_vertices(
+            self.k,
+            self.target,
+            pseudo,
+            corner,
+            solvers,
+            self.base.len(),
+        )? {
+            return Ok(None);
         }
         match gather_ends(
             self.k,
@@ -2219,6 +2221,28 @@ impl Growth<'_> {
     fn certifies(&self, ends: &Ends) -> Result<bool> {
         trial_certifies(self.k, &self.planes.planes, self.tol, ends)
     }
+}
+
+/// Place the setback vertices at the distances stored in the corner.
+fn place_setback_vertices<S: SetbackSolvers>(
+    k: &Kernel,
+    target: &Brep,
+    pseudo: &mut FilletBrep,
+    corner: &FilletCorner,
+    solvers: &mut S,
+    n: usize,
+) -> Result<bool> {
+    for i in 0..n {
+        let s = *corner
+            .vertices
+            .get(3 * i + 2)
+            .ok_or_else(|| missing_defect(OP_FILL, WHY_VERTICES_CHECKED))?;
+        solvers.calc_set_back_vert(k, target, pseudo, corner, s)?;
+        if !pseudo.fillet_vertex(s)?.is_processed() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Whether the fill on the blends' ends a growth trial placed (`Growth::place`) is certified
@@ -3055,7 +3079,7 @@ fn overlap_or_past_rails(
 ) -> SetbackRefusal {
     let reach = match gathered {
         Gathered::Ends(_, _, reaches) => reaches.iter().fold(BIG_DOUBLE, |m, &r| smin(m, r)),
-        Gathered::PastRails { reach } => *reach,
+        Gathered::PastRails { reach, .. } => *reach,
         Gathered::Refused(_) | Gathered::Unplaced => BIG_DOUBLE,
     };
     if over + asked.ease > reach + tol {
@@ -3063,6 +3087,37 @@ fn overlap_or_past_rails(
     } else {
         overlap_refusal(vtx, asked.setback, over)
     }
+}
+
+/// Bound the automatic setbacks by the traced rails, just as `set_backs` bounds them by
+/// the available edge lengths before the rails exist. An edge still needs a section past
+/// the crossing of its two neighbouring rails.
+fn limit_automatic_setbacks(corner: &mut FilletCorner, reaches: &[f64]) -> Result<bool> {
+    let ease = corner.ease_dist;
+    let sb = corner
+        .setback
+        .as_mut()
+        .ok_or_else(|| defect(OP_FILL, WHY_CHECKED))?;
+    if reaches.len() != sb.setbacks.len() || sb.least.len() != sb.setbacks.len() {
+        return Err(bad_input(OP_FILL, CornerInput::EventMalformed, None));
+    }
+    let mut fraction = 1.0;
+    for ((&setback, &reach), &least) in sb.setbacks.iter().zip(reaches).zip(&sb.least) {
+        let limit = reach - ease;
+        if setback > limit {
+            if limit <= least {
+                return Ok(false);
+            }
+            fraction = smin(fraction, (limit - least) / (setback - least));
+        }
+    }
+    // Keep the relative clearances past the contact-line crossings. Cutting back
+    // only one end can force its neighbours' spring curves against that rail.
+    for ((setback, &reach), &least) in sb.setbacks.iter_mut().zip(reaches).zip(&sb.least) {
+        *setback = smin(least + fraction * (*setback - least), reach - ease);
+    }
+    corner.set_back_dist = sb.setbacks.iter().copied().fold(0.0, smax);
+    Ok(true)
 }
 
 /// Whether a second thread can take the growth's first trial beside the named fill
@@ -3237,9 +3292,19 @@ pub fn build_setback_fill<S: SetbackSolvers>(
     };
 
     // each blend at its end section
-    let gathered = gather_ends(k, target, pseudo, corner, &*solvers, &planes.faces, tol)?;
+    let asked = set_back_fill_of(fills, vtx);
+    let mut gathered = gather_ends(k, target, pseudo, corner, &*solvers, &planes.faces, tol)?;
+    if let (true, None, Gathered::PastRails { reaches, .. }) = (curved, asked, &gathered) {
+        if limit_automatic_setbacks(corner, reaches)? {
+            gathered = if place_setback_vertices(k, target, pseudo, corner, solvers, n)? {
+                gather_ends(k, target, pseudo, corner, &*solvers, &planes.faces, tol)?
+            } else {
+                Gathered::Unplaced
+            };
+        }
+    }
     if let Some(over) = asked_overlap {
-        let asked = set_back_fill_of(fills, vtx).ok_or_else(|| defect(OP_FILL, WHY_CHECKED))?;
+        let asked = asked.ok_or_else(|| defect(OP_FILL, WHY_CHECKED))?;
         return Ok(Err(overlap_or_past_rails(asked, vtx, over, &gathered, tol)));
     }
     let (surfaces, sides, rail_reaches) = match gathered {
@@ -3251,9 +3316,7 @@ pub fn build_setback_fill<S: SetbackSolvers>(
                 BlendFailure::EaseNotBuilt(EaseStop::SetbackVertexOffRail),
             ))
         }
-        Gathered::PastRails { reach } => {
-            return Ok(Err(past_rails(set_back_fill_of(fills, vtx), vtx, reach)))
-        }
+        Gathered::PastRails { reach, .. } => return Ok(Err(past_rails(asked, vtx, reach))),
     };
     // A corner left open is the Setback's hole, not filled (the fork's ef57570). G1: its face
     // curves are the spring curves, in closed form whatever a fill's heights: no fill is made
