@@ -1877,7 +1877,8 @@ fn a_diameter_typed_as_a_definition_defines_the_parameter() {
     assert!(rel(volume(&mut s), PI * 25.0 * 20.0) < 1e-6, "{}", volume(&mut s));
 
     // Redefining the cylinder with a new diameter definition makes that parameter too.
-    let r = run(&mut s, "timeline.redefine", json!({"feature": "Post", "command": "solid.cylinder", "params": {"diameter": "D2 = 12", "height": 20}}));
+    let r =
+        run(&mut s, "timeline.redefine", json!({"feature": "Post", "command": "solid.cylinder", "params": {"diameter": "D2 = 12", "height": 20}}));
     assert_eq!(r["defined"], "D2", "{r}");
     assert_eq!(radius_of(&s, "Post"), "(D2) / 2");
     assert!(rel(volume(&mut s), PI * 36.0 * 20.0) < 1e-6, "{}", volume(&mut s));
