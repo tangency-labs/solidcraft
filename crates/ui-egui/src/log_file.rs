@@ -137,7 +137,7 @@ pub fn files_to_drop(kept: &[Kept], keep: usize, max_bytes: u64) -> Vec<usize> {
 }
 
 /// Move each earlier run's log one place older, this run's last one to [`PREVIOUS`], and drop
-/// the oldest ([`files_to_drop`]). A log another window still has open ([`held_by_another_process`])
+/// the oldest ([`files_to_drop`]). A log another window still has open (`held_by_another_process`)
 /// is never deleted, and [`FILE`] is never probed: it is moved even while a window writes to it,
 /// which goes on writing to the moved file, one file for each window, so a report finds each
 /// run's own lines.
