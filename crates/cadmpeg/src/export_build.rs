@@ -259,6 +259,8 @@ struct Builder<'a> {
     /// Each placement of a component placed once named after the component
     /// ([`crate::ExportOptions::component_names`]).
     component_names: bool,
+    /// The physics material written for each design material, by the material's name.
+    physics_materials: HashMap<String, cadmpeg_ir::ids::PhysicalMaterialId>,
     /// The appearances with optics made, by plain appearance (`None`: a body's colour) and
     /// optics.
     optical: HashMap<(Option<AppearanceId>, String), AppearanceId>,
@@ -302,6 +304,7 @@ impl<'a> Builder<'a> {
             meshes_only: options.meshes_only,
             simulation: options.simulation.clone(),
             component_names: options.component_names,
+            physics_materials: HashMap::new(),
             optical: HashMap::new(),
             texture_assets: crate::export_textures::Assets::default(),
             textured: HashMap::new(),
@@ -432,10 +435,12 @@ impl<'a> Builder<'a> {
     /// The physics material of material `name` with contact properties `c`, made the first time.
     fn physics_material(&mut self, name: &str, c: &solidcraft_doc::ContactProperties) -> Result<cadmpeg_ir::ids::PhysicalMaterialId, String> {
         use cadmpeg_ir::scalar::NonNegativeReal;
-        if let Some(m) = self.ir.model.physical_materials.iter().find(|m| m.name.as_deref() == Some(name)) {
-            return Ok(m.id.clone());
+        // By the design's own name: two names that clean to the same text are two materials.
+        if let Some(id) = self.physics_materials.get(name) {
+            return Ok(id.clone());
         }
         let id: cadmpeg_ir::ids::PhysicalMaterialId = id("physics-material", self.ir.model.physical_materials.len())?;
+        self.physics_materials.insert(name.to_string(), id.clone());
         self.ir.model.physical_materials.push(cadmpeg_ir::physics::PhysicalMaterial {
             id: id.clone(),
             name: clean(name),
