@@ -2279,6 +2279,38 @@ fn trial_certifies(
     }
 }
 
+/// Bound the growth of a rail-limited automatic corner by its spring curves. One edge
+/// can stop growing at its rail cut while the others grow on, until their end tangents
+/// no longer cross towards the corner. A fill's search needs an upper end with springs.
+fn spring_growth_limit<S: SetbackSolvers>(
+    growth: &Growth<'_>,
+    pseudo: &mut FilletBrep,
+    corner: &mut FilletCorner,
+    solvers: &mut S,
+    hi_scale: f64,
+) -> Result<f64> {
+    let mut clear = |scale: f64| -> Result<bool> {
+        if growth.place(pseudo, corner, solvers, scale)?.is_none() {
+            return Ok(false);
+        }
+        Ok(springs_on_faces(
+            growth.k,
+            growth.target,
+            pseudo,
+            corner,
+            growth.planes,
+            growth.tol,
+        )? == Springs::Clear)
+    };
+    if clear(hi_scale)? || !clear(1.0)? {
+        return Ok(hi_scale);
+    }
+    let first_outside = bisect_thousandths(1000, (hi_scale * 1000.0) as i32, |i| {
+        clear(f64::from(i) / 1000.0).map(|inside| !inside)
+    })?;
+    Ok(f64::from(first_outside - 1) / 1000.0)
+}
+
 /// The fork's growth in `BuildSetBackFill` (37c9e1d; #85 C, the owner's section 28): beside
 /// a curved face, the rule's setbacks, or the one asked for, grow to the least scale at which
 /// the fill is certified, with the real rounds: each trial moves the setback vertices
@@ -2286,9 +2318,10 @@ fn trial_certifies(
 /// its room less a quarter radius, and its rails' certified reach less the ease where a far
 /// corner cuts them, #13647) and fills the hole from the least degree up. Where the model's
 /// rounds grew them already (`Growth::model_grown`), their next thousandth first, the answer
-/// where it certifies. Else twice them, then the planar search's bisection on the grid of
-/// thousandths (`certified_scale`, the fork's 20b1c01, where 37c9e1d bisected to `1e-2`): the
-/// smallest certifying scale whose neighbour below fails, in at most 11 trials (12 where the
+/// where it certifies. Else twice them (or the limit of their spring curves), then the planar
+/// search's bisection on the grid of thousandths (`certified_scale`, the fork's 20b1c01, where
+/// 37c9e1d bisected to `1e-2`): the smallest certifying scale whose neighbour below fails,
+/// in at most 11 trials (12 where the
 /// next thousandth was asked first). A trial is certified only by more than its
 /// certificate's rounding bound (`Probe::rounding_margin`, #2243), so that the corner built
 /// afresh there, as the caller builds it or a caller asking that setback would, is certified
@@ -2305,7 +2338,7 @@ fn grow_curved<S: SetbackSolvers>(
     solvers: &mut S,
     asked: Option<SetBackFill>,
     curved: bool,
-    hi_scale: f64,
+    (hi_scale, end_scale): (f64, f64),
     next_done: Option<Result<bool>>,
 ) -> Result<core::result::Result<Ends, SetbackRefusal>> {
     // The equal-radius planar G1 corner's setbacks were grown on the model's rounds
@@ -2320,7 +2353,7 @@ fn grow_curved<S: SetbackSolvers>(
             Some(done) => done?,
             None => growth.trial(pseudo, corner, solvers, 1.001)?,
         };
-    if !next && !growth.trial(pseudo, corner, solvers, 2.0)? {
+    if !next && !growth.trial(pseudo, corner, solvers, end_scale)? {
         if let Some(reach) = growth.rail_bound {
             let why = if let Some(a) = asked {
                 format!(
@@ -2333,7 +2366,7 @@ fn grow_curved<S: SetbackSolvers>(
                     .base
                     .iter()
                     .zip(&growth.most)
-                    .map(|(&b, &m)| fmt_g(smin(2.0 * b, m)))
+                    .map(|(&b, &m)| fmt_g(smin(end_scale * b, m)))
                     .collect();
                 format!(
                     "Fillet Error: no setbacks within the rounds' rail reach of {} (where a far corner cuts a round; tried up to: {}) keep the setback corner's fill no more concave than its faces",
@@ -2361,8 +2394,8 @@ fn grow_curved<S: SetbackSolvers>(
     }
     // The planar search's (`certified_scale`, #2382, the fork's 20b1c01): the smallest
     // certifying scale on the grid of thousandths whose neighbour below fails, by bisection
-    // from 1 (the fill at the setbacks themselves, refused) and 2. Each trial holds every
-    // setback at its `most`, so a scale past the rails' reach tries the fill at that reach.
+    // from 1 (the fill at the setbacks themselves, refused) to the search bound. Each trial
+    // holds every setback at its `most`, so a scale past the rails' reach tries the fill there.
     let top = (hi_scale * 1000.0) as i32;
     let hi = if next {
         1001
@@ -3294,8 +3327,10 @@ pub fn build_setback_fill<S: SetbackSolvers>(
     // each blend at its end section
     let asked = set_back_fill_of(fills, vtx);
     let mut gathered = gather_ends(k, target, pseudo, corner, &*solvers, &planes.faces, tol)?;
+    let mut rail_limited = false;
     if let (true, None, Gathered::PastRails { reaches, .. }) = (curved, asked, &gathered) {
         if limit_automatic_setbacks(corner, reaches)? {
+            rail_limited = true;
             gathered = if place_setback_vertices(k, target, pseudo, corner, solvers, n)? {
                 gather_ends(k, target, pseudo, corner, &*solvers, &planes.faces, tol)?
             } else {
@@ -3507,8 +3542,14 @@ pub fn build_setback_fill<S: SetbackSolvers>(
                 )?;
                 (growth, hi_scale, None)
             };
+            let scales = if rail_limited {
+                let limit = spring_growth_limit(&growth, pseudo, corner, solvers, hi_scale)?;
+                (limit, limit)
+            } else {
+                (hi_scale, 2.0)
+            };
             match grow_curved(
-                &growth, pseudo, corner, solvers, asked, curved, hi_scale, next_done,
+                &growth, pseudo, corner, solvers, asked, curved, scales, next_done,
             )? {
                 // the fill where the grown setbacks put the blends' ends, made as a corner
                 // asked for those setbacks would make it
