@@ -498,7 +498,7 @@ mod tests {
             vec![Vec::<usize>::new(), vec![0]],
             "the apex has no cut"
         );
-        // A second cut a hair from the apex, found on another edge: not the apex's owner.
+        // A second cut a hair from the apex (an edge ending there): merged, but not the apex's owner.
         let near_apex = [1e-9, 0.0, 1e-9];
         let found = axial_section_owned::<()>(
             &cone,
@@ -518,8 +518,8 @@ mod tests {
             "the end at the cut: {ends:?}"
         );
         assert!(
-            ends.iter().any(|e| e == &vec![1]),
-            "the apex merged with the cut next to it: {ends:?}"
+            ends.iter().any(Vec::is_empty),
+            "a cut within the tolerance of the apex does not own it: {ends:?}"
         );
     }
 

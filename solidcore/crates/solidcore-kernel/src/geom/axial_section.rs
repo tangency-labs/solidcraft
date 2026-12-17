@@ -861,6 +861,19 @@ pub fn axial_section_owned<E>(
             }
             same
         });
+        // The base of a meridian from the apex is the apex itself, where every meridian meets: a
+        // cut within the tolerance of it merged into it, but the end is no one edge's crossing.
+        if let (
+            Meridian::Line {
+                from_base: true, ..
+            },
+            Some(first),
+        ) = (m, ts.first_mut())
+        {
+            if first.0 == 0.0 {
+                first.1.clear();
+            }
+        }
         if let (Meridian::Circle { .. }, Some(first), Some(last)) = (m, ts.first(), ts.last()) {
             if ts.len() > 1 && m.length(last.0, first.0 + 2.0 * PI) <= tol {
                 if let Some(mut last) = ts.pop() {
