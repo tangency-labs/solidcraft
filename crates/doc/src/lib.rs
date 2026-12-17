@@ -358,6 +358,8 @@ pub use names::copy_name;
 pub use params::DrivenParam;
 pub use params::ParamRow;
 pub use params::ParamUser;
+pub use params::UserParameterGroup;
+pub use params::UserParameterGroups;
 pub use params::cycles;
 pub use params::name_words_match;
 pub use points::Dir;
