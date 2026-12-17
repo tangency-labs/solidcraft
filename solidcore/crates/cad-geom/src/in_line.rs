@@ -129,6 +129,58 @@ mod tests {
         assert_eq!(in_line_reach(p, u, &std::iter::empty::<&Seg2>()), None);
     }
 
+    /// The work an extension line costs, counted, not timed: the segments read. One pass reads every
+    /// line of the view, so a lone edge in line costs two passes (one finds it, one finds nothing
+    /// more) and a point on no edge one. A chain of `k` links met farthest first, the worst order,
+    /// costs `k + 1`, and no chain more than [`MOST_PASSES`]: 200 strokes off the line stand for the
+    /// rest of a busy view.
+    #[test]
+    fn in_line_reach_reads_each_line_once_a_pass() {
+        let reads = std::cell::Cell::new(0_usize);
+        let off_line = (0..200).map(|i| line([0.0, 1.0 + f64::from(i)], [5.0, 1.0 + f64::from(i)]));
+        let view = |chain: Vec<Seg2>| {
+            chain
+                .into_iter()
+                .chain(off_line.clone())
+                .collect::<Vec<_>>()
+        };
+        let count = |p: Vec2, lines: &[Seg2]| {
+            reads.set(0);
+            let counted = lines.iter().inspect(|_| reads.set(reads.get() + 1));
+            let found = in_line_reach(p, Vec2::new(1.0, 0.0), &counted);
+            (found.map(|(_, ahead)| ahead.x), reads.get() / lines.len())
+        };
+        // Link `i` runs from x = i to x = i + 1 on y = 0; listed farthest first.
+        let chain = |k: u32| {
+            (0..k)
+                .rev()
+                .map(|i| line([f64::from(i), 0.0], [f64::from(i) + 1.0, 0.0]))
+                .collect::<Vec<_>>()
+        };
+        let at = Vec2::new(0.5, 0.0);
+        assert_eq!(
+            count(at, &view(chain(1))),
+            (Some(1.0), 2),
+            "a lone edge: two passes"
+        );
+        assert_eq!(
+            count(Vec2::new(0.5, 0.5), &view(chain(1))),
+            (None, 1),
+            "on no edge: one pass"
+        );
+        assert_eq!(
+            count(at, &view(chain(4))),
+            (Some(4.0), 5),
+            "four links met farthest first"
+        );
+        let most = u32::try_from(MOST_PASSES).unwrap();
+        assert_eq!(
+            count(at, &view(chain(100))),
+            (Some(f64::from(most)), MOST_PASSES),
+            "capped"
+        );
+    }
+
     /// The segment's ends from the point along the ray, in its own order, only for a straight
     /// segment along the ray's line: parallel within 1e-9 and each end within `ALONG_MM` of it.
     #[test]
