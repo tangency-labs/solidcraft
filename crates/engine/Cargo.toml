@@ -32,6 +32,7 @@ bundled-render-library = []
 raytrace-cpu = ["solidcraft-render/raytrace-cpu"]
 # Solidcore's own profiler, dumped as JSON Lines through `kernel::write_kernel_profiles`.
 solidcore-profile = ["solidcraft-kernel/solidcore-profile"]
+solidcore-attempts = ["solidcraft-kernel/solidcore-attempts"]
 # solidcore held as if it were another kernel (`SOLIDCRAFT_KERNEL=loopback`), for measurement only
 # (solidcraft-kernel's `backend-loopback`); no build we ship turns it on.
 kernel-loopback = ["solidcraft-kernel/backend-loopback"]
@@ -127,6 +128,9 @@ log = { workspace = true }
 web-time = { workspace = true }
 
 [dev-dependencies]
+# CpuClock: a test that bounds how long work takes counts the thread's CPU time, which a busy
+# machine doesn't stretch.
+solidcraft-testkit = { workspace = true }
 # Every command family (crates/engine-*), installed when a test binary loads (engine-app's
 # `test-support`), so no test has to call solidcraft_engine_app::install() itself.
 solidcraft-engine-app = { workspace = true, features = ["test-support"] }

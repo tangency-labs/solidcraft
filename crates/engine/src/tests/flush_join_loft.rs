@@ -99,3 +99,49 @@ fn a_flange_flush_with_the_end_of_a_bent_tapered_tube_joins() {
     let beyond = mesh.positions.iter().map(|p| (*p - origin).dot(normal)).fold(f64::MIN, f64::max);
     assert!(beyond < 1e-3, "the join reaches {beyond} mm past the end plane");
 }
+
+/// A loft from a circle of radius 100 to a slot 600 x 80 lifted 300 mm, then the loft's circular end extruded 600 mm with a 6
+/// degree taper.
+fn loft_with_tapered_end(s: &mut Session, operation: &str) {
+    run(s, "sketch.create", json!({"plane": "XY"}));
+    run(s, "sketch.circle.center", json!({"center": [0, 0], "radius": 100.0}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "construct.plane.offset", json!({"base": "XY", "offset": "300 mm", "name": "P1"}));
+    run(s, "sketch.create", json!({"plane": "P1"}));
+    run(s, "sketch.slot.center_to_center", json!({"p0": [-300, 0], "p1": [300, 0], "width": 80}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.loft", json!({"sections": [{"sketch": "Sketch1"}, {"sketch": "Sketch2"}]}));
+    let mut extrude = json!({"face": [40, -30, 0], "taper": "-6 deg", "distance": "-600 mm", "direction": "positive", "face_body": "Body1", "operation": operation});
+    if operation != "new" {
+        extrude["targets"] = json!(["Body1"]);
+    }
+    run(s, "solid.extrude", extrude);
+}
+
+/// tangency-labs/solidcore#3718: the tapered wall extruded from a loft's circular end meets the loft's side along that circle,
+/// where the two surfaces are tangent. Their intersection's trace crept two steps along the circle inside the tolerance band
+/// instead of ending on it, the circle was split there into a stub edge, and the join failed in `make_faceuse`. The joined body is
+/// one valid piece, and its volume is the two bodies' apart less their common part (the extrude runs into the loft), the common
+/// part taken by the extrude's intersect: `join + intersect = loft + extrude`.
+#[test]
+fn a_tapered_join_on_a_lofts_circular_end_is_one_body() {
+    let mut s = Session::default();
+    loft_with_tapered_end(&mut s, "new");
+    let apart = volume(&mut s);
+    assert_eq!(s.model.state().bodies.len(), 2);
+
+    let mut s = Session::default();
+    loft_with_tapered_end(&mut s, "intersect");
+    let common = volume(&mut s);
+    assert!(common > 0.0 && common < apart, "{common} of {apart}");
+
+    let mut s = Session::default();
+    loft_with_tapered_end(&mut s, "join");
+    let v = volume(&mut s);
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let body = &state.bodies[0].body;
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    assert_eq!(body.lumps().unwrap().len(), 1);
+    assert!(rel(v + common, apart) < 1e-6, "{v} + {common} against {apart}");
+}
