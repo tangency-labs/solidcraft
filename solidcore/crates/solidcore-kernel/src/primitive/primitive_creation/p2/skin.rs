@@ -27,13 +27,11 @@ use super::PrimitiveCreationAccess;
 use crate::curve::composite_curve::CompositeCurve;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::primitive::PrimitiveFailure;
-use crate::error::sweep::SweepFailure;
 use crate::error::{Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::extent1d::Extent1d;
 use crate::math::{max2, min2, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_DEG, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::math::{NOW, NOZ};
-use crate::offset::construction::sheets::{certify_regular, Regularity};
 use crate::primitive::primitive_creation::p1::PrimitiveCreation;
 use crate::primitive::primitive_creation::p3::skin_sources::{
     LoopSpans, Segment, SkinSources, SkinTrace,
@@ -42,7 +40,7 @@ use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::Surface;
 use crate::sweep::skin_ends::SkinEnd;
 use crate::sweep::topology_sweep::access::FaceRef;
-use crate::topology::{Brep, BrepId, FaceId};
+use crate::topology::{BrepId, FaceId};
 
 const OP: &str = "primitive::primitive_creation::p2::skin";
 
@@ -622,46 +620,9 @@ fn skin_with_scratch(
         drop_walls_on_a_line(a, brep, side_faces, trace)?;
     }
 
-    // Refuse any surviving side face that folds or crosses itself in its interior (e.g. a
-    // bowtie loft sheet between opposite-running sections).
-    for &face in side_faces.iter() {
-        check_skin_face_regular(a.kernel(brep)?, a.brep(brep)?, face)?;
-    }
-
     // stitch all the faces into a solid (not upstream: the walls and caps share their
     // curves, so two edges on one curve keep either without measuring)
     a.stitch_faces_on_shared_curves(brep, approx_tol)
-}
-
-/// Verifies that a skinned face is proved regular over its parameter box.
-///
-/// Uses the exact Bernstein regularity proof [`certify_regular`] at distance 0 (which also
-/// factors smooth polar caps and exact bilinear triangles). Any surviving side face whose
-/// reduced normal vanishes or cannot be proved non-vanishing (such as a self-crossing
-/// bowtie or folded loft wall) is refused with [`SweepFailure::LoftWallsFold`].
-fn check_skin_face_regular(k: &crate::kernel::Kernel, b: &Brep, face: FaceId) -> Result<()> {
-    let Some(surface) = b.face(face)?.surface.as_ref() else {
-        return Ok(());
-    };
-    let SurfaceKind::BSpline(bs) = surface.kind() else {
-        return Ok(());
-    };
-    let Some(nurb) = bs.gw_nurb() else {
-        return Ok(());
-    };
-    let dom = crate::topology::face::p2::uv_domain(b, face)?;
-    let (u0, u1, v0, v1) = (dom.u_min(), dom.u_max(), dom.v_min(), dom.v_max());
-    let (du, dv) = (u1 - u0, v1 - v0);
-    if !(du.is_finite() && dv.is_finite() && du > 0.0 && dv > 0.0) {
-        return Ok(());
-    }
-    if certify_regular(k, nurb, 0.0, Some([u0, u1, v0, v1]))? != Regularity::Regular {
-        return Err(SolidError::sweep(
-            OP,
-            SweepFailure::LoftWallsFold { section: 0 },
-        ));
-    }
-    Ok(())
 }
 
 /// The share of the B-rep's tolerance a wall's control net may stand off one line for the wall

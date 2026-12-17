@@ -5772,6 +5772,31 @@ fn issue_33629_loft_sheet_refuses_self_crossing_bowtie() {
         2,
     );
 
+    // Non-planar ruled loft between opposite-running parabolas folds along v = 0.5.
+    let para_a = vec![Curve::Nurbs {
+        degree: 2,
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        points: vec![
+            [0.0, 0.0, 0.0, 1.0],
+            [5.0, 2.0, 0.0, 1.0],
+            [10.0, 0.0, 0.0, 1.0],
+        ],
+    }];
+    let para_b_opp = vec![Curve::Nurbs {
+        degree: 2,
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        points: vec![
+            [10.0, 0.0, 5.0, 1.0],
+            [5.0, 2.0, 5.0, 1.0],
+            [0.0, 0.0, 5.0, 1.0],
+        ],
+    }];
+    assert_fold_refused(
+        "non-planar opposite parabolas folding at midpoint",
+        &[para_a, para_b_opp],
+        1,
+    );
+
     // Positive control 1: parallel same-direction lines build a valid 10 x 5 = 50 rectangle.
     let b_same = vec![line([0.0, 0.0, 5.0], [10.0, 0.0, 5.0])];
     let (rect, _) = loft_sheet(&[a.clone(), b_same], 1).expect("parallel lines should loft");

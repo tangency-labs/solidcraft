@@ -4404,6 +4404,438 @@ fn wall_from(region: &[(Patch, bool)], side: f64, face: &dyn FaceRegion, fold: [
     descend(&nets, patch, *inside, face, side, (r, s, t))
 }
 
+/// Maximum number of subdivided patches or spans explored per face by [`surface_folds`].
+const MAX_FOLD_SUBDIVISIONS: usize = 256;
+
+/// Angular sine tolerance (radians) within which two opposite ruling normals count as
+/// antiparallel (half a turn), matching `loft_sections::folds::HALF_TURN_TOL`.
+const ANTIPARALLEL_SIN_TOL: f64 = 1e-9;
+
+/// Extracts row `row_u` (`0` for `u = 0`, `du` for `u = 1`) of a bounded 2D Bernstein
+/// polynomial as a `deg_u = 0` bounded polynomial in `v`.
+fn slice_u_bounded(b: &Bounded, row_u: usize) -> Result<Bounded> {
+    let (du, dv) = b.f.degrees();
+    if row_u > du {
+        return Err(invalid("Bernstein u-row out of range"));
+    }
+    let stride = dv.saturating_add(1);
+    let start = row_u.saturating_mul(stride);
+    let end = start.saturating_add(stride);
+    let slice =
+        b.f.coefficients()
+            .get(start..end)
+            .ok_or_else(|| invalid("Bernstein coefficient slice out of range"))?;
+    let f = Bernstein2::new(0, dv, slice.to_vec())?;
+    Ok(Bounded { f, err: b.err })
+}
+
+/// Extracts row `row_u` of each component of a bounded 3-vector Bernstein polynomial.
+fn slice_u_bounded3(v: &Bounded3, row_u: usize) -> Result<Bounded3> {
+    let [x, y, z] = v;
+    Ok([
+        slice_u_bounded(x, row_u)?,
+        slice_u_bounded(y, row_u)?,
+        slice_u_bounded(z, row_u)?,
+    ])
+}
+
+/// The four corner coefficients of a 2D Bernstein polynomial (exact boundary evaluations).
+fn corners_of(f: &Bernstein2) -> Option<[f64; 4]> {
+    let (du, dv) = f.degrees();
+    let c = f.coefficients();
+    let stride = dv.saturating_add(1);
+    let c00 = *c.first()?;
+    let c01 = *c.get(dv)?;
+    let c10 = *c.get(du.saturating_mul(stride))?;
+    let c11 = *c.last()?;
+    Some([c00, c01, c10, c11])
+}
+
+/// Endpoint vector (`at_end == false` for `v = 0`, `true` for `v = 1`) of a `deg_u = 0`
+/// bounded 3-vector polynomial, together with the maximum component error bound.
+fn end_vec3(v: &Bounded3, at_end: bool) -> Option<(Vec3, f64)> {
+    let pick = |b: &Bounded| {
+        if at_end {
+            b.f.coefficients().last().copied()
+        } else {
+            b.f.coefficients().first().copied()
+        }
+    };
+    let [bx, by, bz] = v;
+    let x = pick(bx)?;
+    let y = pick(by)?;
+    let z = pick(bz)?;
+    let err = bx.err.max(by.err).max(bz.err);
+    Some((Vec3::new(x, y, z), err))
+}
+
+/// Checks whether a planar patch's signed normal projection `f = e . (A_u x A_v)` proves
+/// positive and/or negative values across `[0, 1]^2`, updating `saw_pos` and `saw_neg`.
+/// Returns `Ok(true)` as soon as both strictly positive and strictly negative values are proved.
+fn planar_patch_folds(
+    k: &Kernel,
+    f: Bounded,
+    saw_pos: &mut bool,
+    saw_neg: &mut bool,
+) -> Result<bool> {
+    let mut stack = vec![f];
+    let mut examined = 0usize;
+    while let Some(g) = stack.pop() {
+        k.check_cancelled(OP)?;
+        if !g.is_finite() {
+            continue;
+        }
+        if let Some(corners) = corners_of(&g.f) {
+            for c in corners {
+                if c > g.err {
+                    *saw_pos = true;
+                } else if c < -g.err {
+                    *saw_neg = true;
+                }
+            }
+        }
+        if *saw_pos && *saw_neg {
+            return Ok(true);
+        }
+        let min_c = g.f.min_coefficient();
+        let max_c = g.f.max_coefficient();
+        if min_c > g.err {
+            *saw_pos = true;
+            if *saw_neg {
+                return Ok(true);
+            }
+            continue;
+        }
+        if max_c < -g.err {
+            *saw_neg = true;
+            if *saw_pos {
+                return Ok(true);
+            }
+            continue;
+        }
+        // Convex hull of Bernstein coefficients: a descendant can only prove a sign if
+        // at least one coefficient exceeds the parent's rounding bound in that sign.
+        let need_pos = !*saw_pos && max_c > g.err;
+        let need_neg = !*saw_neg && min_c < -g.err;
+        if !(need_pos || need_neg) || examined >= MAX_FOLD_SUBDIVISIONS {
+            continue;
+        }
+        examined = examined.saturating_add(1);
+        for (upper_u, upper_v) in [(false, false), (false, true), (true, false), (true, true)] {
+            stack.push(g.quarter(upper_u, upper_v));
+        }
+    }
+    Ok(*saw_pos && *saw_neg)
+}
+
+/// Checks whether a degree-1-in-`u` ruled Bezier patch folds along any ruling `v in [0, 1]`.
+///
+/// For a ruled rational or polynomial patch `S(u, v)` between `u = 0` and `u = 1`, the
+/// homogeneous normal `N(u, v) = A_u(v) x A_v(u, v)` is a strictly positive linear
+/// combination of `N_0(v) = N(0, v)` and `N_1(v) = N(1, v)`, both orthogonal to `A_u(v)`.
+/// Thus `N(u, v)` vanishes at an interior `u in (0, 1)` if and only if `N_0(v)` and `N_1(v)`
+/// are both nonzero and antiparallel: `p(v) = N_0 . N_1 < 0` and `q(v) = A_u . (N_0 x N_1) = 0`.
+fn ruled_patch_folds(k: &Kernel, au: &Bounded3, n: &Bounded3, b: &Binomials) -> Result<bool> {
+    let [nx, _, _] = n;
+    let n_du = nx.f.degrees().0;
+    let n0 = slice_u_bounded3(n, 0)?;
+    let n1 = slice_u_bounded3(n, n_du)?;
+    let d = slice_u_bounded3(au, 0)?;
+    let Ok(p_dot) = dot_bounded(&n0, &n1, b) else {
+        return Ok(false);
+    };
+    let Ok(cross01) = cross_bounded(&n0, &n1, b) else {
+        return Ok(false);
+    };
+    let Ok(q_det) = dot_bounded(&d, &cross01, b) else {
+        return Ok(false);
+    };
+
+    let mut stack = vec![(p_dot, q_det, n0, n1)];
+    let mut examined = 0usize;
+    while let Some((p, q, v0, v1)) = stack.pop() {
+        k.check_cancelled(OP)?;
+        if !p.is_finite() || !q.is_finite() {
+            continue;
+        }
+        // `n0 . n1 >= 0` everywhere on this span: angle stays within 90 degrees, no fold.
+        if p.f.min_coefficient() >= -p.err {
+            continue;
+        }
+        // `A_u . (n0 x n1)` never vanishes on this span: ruling normals never turn antiparallel.
+        if q.f.min_coefficient() > q.err || q.f.max_coefficient() < -q.err {
+            continue;
+        }
+        // Check exact endpoints for antiparallel ruling normals (`p < 0` and `|n0 x n1| <= tol |n0| |n1|`).
+        for at_end in [false, true] {
+            let p_end = if at_end {
+                p.f.coefficients().last().copied()
+            } else {
+                p.f.coefficients().first().copied()
+            };
+            if let (Some(pe), Some((a_vec, a_err)), Some((b_vec, b_err))) =
+                (p_end, end_vec3(&v0, at_end), end_vec3(&v1, at_end))
+            {
+                let la = a_vec.length();
+                let lb = b_vec.length();
+                if pe < -p.err
+                    && la > 2.0 * a_err
+                    && lb > 2.0 * b_err
+                    && a_vec.dot(b_vec) < 0.0
+                    && a_vec.cross(b_vec).length() <= ANTIPARALLEL_SIN_TOL * la * lb
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        // Strictly `p < 0` on the entire span and `q` strictly changes sign across endpoints:
+        // by IVT there is an exact `v*` with `p(v*) < 0` and `q(v*) = 0`.
+        if p.f.max_coefficient() < -p.err {
+            if let (Some(&q0), Some(&q1)) = (q.f.coefficients().first(), q.f.coefficients().last())
+            {
+                if (q0 < -q.err && q1 > q.err) || (q0 > q.err && q1 < -q.err) {
+                    return Ok(true);
+                }
+            }
+        }
+        if examined >= MAX_FOLD_SUBDIVISIONS {
+            continue;
+        }
+        examined = examined.saturating_add(1);
+        let [v0x, v0y, v0z] = v0;
+        let [v1x, v1y, v1z] = v1;
+        for upper in [false, true] {
+            stack.push((
+                p.half_v(upper),
+                q.half_v(upper),
+                [v0x.half_v(upper), v0y.half_v(upper), v0z.half_v(upper)],
+                [v1x.half_v(upper), v1y.half_v(upper), v1z.half_v(upper)],
+            ));
+        }
+    }
+    Ok(false)
+}
+
+/// Proves whether a B-spline surface `s` folds or reverses its normal orientation over
+/// `uv_box` (`None`: the whole domain).
+///
+/// Unlike [`certify_regular`] (which requires a strict positive lower bound on `|N|^2` over
+/// the closed box and therefore rejects valid surfaces with tangent boundary corners or tiny
+/// tips), this function returns `Ok(true)` **only** when a genuine fold is proved:
+/// - For a planar surface (`plane_normal = Some(e)`), the exact signed normal projection
+///   `e . (A_u x A_v)` takes both strictly positive and strictly negative values (e.g. a
+///   planar bowtie or multi-section fold-back).
+/// - For a non-planar ruled surface (`u_order == 2`), the ruling end normals `N(0, v)` and
+///   `N(1, v)` are proved antiparallel at some `v` (`N_0 . N_1 < 0` and `A_u . (N_0 x N_1) = 0`).
+///
+/// # Errors
+///
+/// Cancellation or Bezier decomposition errors.
+pub fn surface_folds(
+    k: &Kernel,
+    s: &Nurb,
+    uv_box: Option<[f64; 4]>,
+    plane_normal: Option<Vec3>,
+) -> Result<bool> {
+    let is_ruled_u = s.p() == 1;
+    let plane_normal = plane_normal.and_then(|n| n.unitize().ok());
+    if plane_normal.is_none() && !is_ruled_u {
+        return Ok(false);
+    }
+    let ps = patches_in(s, uv_box)?;
+    if ps.is_empty() {
+        return Ok(false);
+    }
+    let b = Binomials::new();
+    let e_const = plane_normal.map(|e| {
+        [
+            Bounded::exact(Bernstein2::constant(e.x)),
+            Bounded::exact(Bernstein2::constant(e.y)),
+            Bounded::exact(Bernstein2::constant(e.z)),
+        ]
+    });
+    let mut saw_pos = false;
+    let mut saw_neg = false;
+    for patch in &ps {
+        k.check_cancelled(OP)?;
+        let (p, w) = own_frame(patch)?;
+        let (au, av) = homogeneous_tangents_bounded(&p, w.as_ref(), &b)?;
+        let n = cross_bounded(&au, &av, &b)?;
+        if let Some(ref e) = e_const {
+            let f = dot_bounded(&n, e, &b)?;
+            if planar_patch_folds(k, f, &mut saw_pos, &mut saw_neg)? {
+                return Ok(true);
+            }
+        } else {
+            let [px, _, _] = &patch.p;
+            if px.degrees().0 == 1 && ruled_patch_folds(k, &au, &n, &b)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Checks whether any two distinct boundary edges of a planar face intersect away from
+/// their shared vertices (a self-crossing boundary loop such as a planar bowtie).
+fn planar_face_edges_cross(
+    k: &Kernel,
+    b: &crate::topology::Brep,
+    face: crate::topology::FaceId,
+) -> Result<bool> {
+    use crate::curve::curve::p8::CurveIntersectOptions;
+    use crate::geom::solution_array::SolutionType;
+    use crate::topology::{edge as tedge, ObjectHandle};
+
+    let mut edges = Vec::new();
+    for &l in &b.face(face)?.loops {
+        for le in &b.loop_(l)?.edges {
+            if edges.contains(&le.edge) {
+                // A non-periodic planar face cannot use the same edge twice in its
+                // boundary: stitching collapsed a folded lobe onto a degenerate fin.
+                return Ok(true);
+            }
+            edges.push(le.edge);
+        }
+    }
+    let body_tol = b.tolerance();
+    for (ii, &e1) in edges.iter().enumerate() {
+        k.check_cancelled(OP)?;
+        let ed1 = b.edge(e1)?;
+        let Some(c1) = ed1.curve.as_ref() else {
+            continue;
+        };
+        let i1 = ed1.interval;
+        let t1 = ed1.tolerance;
+        let v1s = tedge::start_vertex(b, e1)?;
+        let v1e = tedge::end_vertex(b, e1)?;
+        for &e2 in edges.get(ii.saturating_add(1)..).unwrap_or(&[]) {
+            k.check_cancelled(OP)?;
+            let ed2 = b.edge(e2)?;
+            let Some(c2) = ed2.curve.as_ref() else {
+                continue;
+            };
+            let i2 = ed2.interval;
+            let t2 = ed2.tolerance;
+            let tol = t1.max(t2).max(body_tol);
+            let v2s = tedge::start_vertex(b, e2)?;
+            let v2e = tedge::end_vertex(b, e2)?;
+            let mut shared = Vec::new();
+            for v in [v1s, v1e].into_iter().flatten() {
+                if (v2s == Some(v) || v2e == Some(v)) && !shared.contains(&v) {
+                    shared.push(v);
+                }
+            }
+            let Some(found) = crate::error::ignored(c1.global_curve_intersect::<ObjectHandle>(
+                k,
+                &i1,
+                c2,
+                &i2,
+                tol,
+                &CurveIntersectOptions::default(),
+            ))?
+            else {
+                continue;
+            };
+            for sol in found.as_slice() {
+                if sol.solution_type == SolutionType::RangeOfValues {
+                    let s1 = sol.start.param(0)?;
+                    let e1_p = sol.end.param(0)?;
+                    let Some(p_start) = crate::error::ignored(c1.evaluate_point(k, s1))? else {
+                        continue;
+                    };
+                    let Some(p_end) = crate::error::ignored(c1.evaluate_point(k, e1_p))? else {
+                        continue;
+                    };
+                    if p_start.distance(p_end) > 2.0 * tol {
+                        return Ok(true);
+                    }
+                    continue;
+                }
+                let s1 = sol.start.param(0)?;
+                let s2 = sol.start.param(1)?;
+                let Some(p1) = crate::error::ignored(c1.evaluate_point(k, s1))? else {
+                    continue;
+                };
+                let Some(p2) = crate::error::ignored(c2.evaluate_point(k, s2))? else {
+                    continue;
+                };
+                if p1.distance(p2) > 2.0 * tol {
+                    continue;
+                }
+                let at_shared_vertex = shared.iter().any(|&v| {
+                    b.vertex(v).is_ok_and(|vert| {
+                        let vtol = vert.tolerance.max(tol);
+                        p1.distance(vert.point) <= 2.0 * (vtol + tol)
+                    })
+                });
+                if !at_shared_vertex {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Refuses a skinned side face that is proved to fold or cross itself (a self-crossing
+/// planar boundary loop after flattening, or a B-spline face whose normal reverses over its
+/// parameter box) with [`crate::error::sweep::SweepFailure::LoftWallsFold`].
+///
+/// # Errors
+///
+/// [`crate::error::sweep::SweepFailure::LoftWallsFold`] when a fold or self-crossing is
+/// proved; cancellation or topology/surface query errors.
+pub fn check_skin_face_unfolded(
+    k: &Kernel,
+    b: &crate::topology::Brep,
+    face: crate::topology::FaceId,
+) -> Result<()> {
+    use crate::error::sweep::SweepFailure;
+    use crate::surface::surface::p2::SurfaceKind;
+
+    let Ok(f) = b.face(face) else {
+        return Ok(());
+    };
+    let Some(surface) = f.surface.as_ref() else {
+        return Ok(());
+    };
+    match surface.kind() {
+        SurfaceKind::Plane(_) => {
+            if planar_face_edges_cross(k, b, face)? {
+                return Err(SolidError::sweep(
+                    OP,
+                    SweepFailure::LoftWallsFold { section: 0 },
+                ));
+            }
+        }
+        SurfaceKind::BSpline(bs) => {
+            let Some(nurb) = bs.gw_nurb() else {
+                return Ok(());
+            };
+            let dom = crate::topology::face::p2::uv_domain(b, face)?;
+            let (u0, u1, v0, v1) = (dom.u_min(), dom.u_max(), dom.v_min(), dom.v_max());
+            let (du, dv) = (u1 - u0, v1 - v0);
+            if !(du.is_finite() && dv.is_finite() && du > 0.0 && dv > 0.0) {
+                return Ok(());
+            }
+            let plane_normal = surface
+                .is_planar(k, b.tolerance())
+                .ok()
+                .filter(|p| p.is_planar)
+                .and_then(|p| p.normal.unitize().ok());
+            if surface_folds(k, nurb, Some([u0, u1, v0, v1]), plane_normal)? {
+                return Err(SolidError::sweep(
+                    OP,
+                    SweepFailure::LoftWallsFold { section: 0 },
+                ));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6296,5 +6728,70 @@ mod tests {
                 "{label}: expected inward Folds, got {inward:?}"
             );
         }
+    }
+
+    #[test]
+    fn surface_folds_distinguishes_bowties_from_valid_skins() {
+        let k = Kernel::default();
+        let pt = |x: f64, y: f64, z: f64| CPoint::new(x, y, z, NOW);
+        let k1 = vec![0.0, 0.0, 1.0, 1.0];
+
+        // Planar bowtie: (0,0,0)-(10,0,0) lofted to (10,0,5)-(0,0,5).
+        let bowtie = Nurb::new(
+            vec![
+                vec![pt(0.0, 0.0, 0.0), pt(10.0, 0.0, 0.0)],
+                vec![pt(10.0, 0.0, 5.0), pt(0.0, 0.0, 5.0)],
+            ],
+            1,
+            1,
+            k1.clone(),
+            k1.clone(),
+        )
+        .unwrap();
+        assert!(surface_folds(&k, &bowtie, None, Some(Vec3::new(0.0, 1.0, 0.0))).unwrap());
+
+        // Planar triangle (collapsed corner, never reverses sign): must not fold.
+        let tri = Nurb::new(
+            vec![
+                vec![pt(0.0, 0.0, 0.0), pt(10.0, 0.0, 0.0)],
+                vec![pt(0.0, 0.0, 0.0), pt(0.0, 10.0, 0.0)],
+            ],
+            1,
+            1,
+            k1.clone(),
+            k1.clone(),
+        )
+        .unwrap();
+        assert!(!surface_folds(&k, &tri, None, Some(Vec3::new(0.0, 0.0, 1.0))).unwrap());
+
+        // Non-planar 90-degree skew saddle: must not fold.
+        let saddle = Nurb::new(
+            vec![
+                vec![pt(0.0, 0.0, 0.0), pt(10.0, 0.0, 0.0)],
+                vec![pt(0.0, 0.0, 5.0), pt(0.0, 10.0, 5.0)],
+            ],
+            1,
+            1,
+            k1.clone(),
+            k1.clone(),
+        )
+        .unwrap();
+        assert!(!surface_folds(&k, &saddle, None, None).unwrap());
+
+        // Non-planar ruled surface between two opposite-running parabolas (curves in z = 0
+        // and z = 5 with out-of-plane bow): antiparallel ruling at midpoint v = 0.5 folds.
+        let k2 = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let twisted_bowtie = Nurb::new(
+            vec![
+                vec![pt(0.0, 0.0, 0.0), pt(5.0, 2.0, 0.0), pt(10.0, 0.0, 0.0)],
+                vec![pt(10.0, 0.0, 5.0), pt(5.0, 2.0, 5.0), pt(0.0, 0.0, 5.0)],
+            ],
+            1,
+            2,
+            k1,
+            k2,
+        )
+        .unwrap();
+        assert!(surface_folds(&k, &twisted_bowtie, None, None).unwrap());
     }
 }
