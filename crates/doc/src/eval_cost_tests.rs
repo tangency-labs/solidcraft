@@ -1133,7 +1133,7 @@ fn body_pattern_measure_isolates_edits_nesting_placements_saved_and_nonrigid_cop
         doc.feature_mut(id).unwrap().component = comp;
         let p1 = body_pattern_rect(&mut doc, "Seed", 2, 30.0, None, false);
         doc.feature_mut(p1).unwrap().component = comp;
-        // Pattern of the pattern copy `Seed (2)` (`PlacedMeasure::new` rejects chained source cleanly).
+        // Pattern of the pattern copy `Seed (2)` (`PlacedMeasure::new` chains one hop to `Seed`).
         let p2 = body_pattern_rect(&mut doc, "Seed (2)", 2, 0.0, None, false);
         // Move p2 along Y so copies sit apart.
         if let FeatureKind::Pattern { pattern: PatternKind::Rectangular { dir1, spacing1, .. }, .. } = &mut doc.feature_mut(p2).unwrap().kind {
@@ -1148,13 +1148,25 @@ fn body_pattern_measure_isolates_edits_nesting_placements_saved_and_nonrigid_cop
         assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
         let world = world_state(&doc, &model.state()).unwrap();
         assert_eq!(world.bodies.len(), 6, "3 bodies across 2 component occurrences");
-        let _ = assert_measures_match_kernel(&world.bodies);
+        assert_eq!(assert_measures_match_kernel(&world.bodies), 1, "nested pattern and component occurrences share the seed's single measure");
 
-        // Saved model reopen reads cached measures or falls back cleanly with identical results.
-        let saved = model.saved(&doc).unwrap();
+        // Freshly saved & reopened model (no prior kernel::measure in RAM, no serialized
+        // `measure_placement`): each of the 3 definitions integrates once across its 2 occurrences
+        // and agrees with the evaluated model within `#27248` placement tolerances.
+        let mut model_to_save = Model::new();
+        model_to_save.evaluate(&doc);
+        let saved = model_to_save.saved(&doc).unwrap();
         let reopened = Model::adopt(&doc, &saved).unwrap();
         let reopened_world = world_state(&doc, &reopened.state()).unwrap();
-        assert_measures_match_kernel(&reopened_world.bodies);
+        assert_eq!(assert_measures_match_kernel(&reopened_world.bodies), 3, "reopened model shares each definition's measure across occurrences");
+        for (eval_b, open_b) in world.bodies.iter().zip(&reopened_world.bodies) {
+            let em = eval_b.measure().unwrap();
+            let om = open_b.measure().unwrap();
+            assert!((em.volume - om.volume).abs() <= 1e-9 * em.volume.max(1.0));
+            assert!((em.area - om.area).abs() <= 1e-9 * em.area.max(1.0));
+            assert!(em.centroid.dist(om.centroid) <= 1e-9);
+            assert_eq!((em.bbox.min, em.bbox.max), (om.bbox.min, om.bbox.max));
+        }
     }
 
     // 4. Touching joined pattern (`join: true`) & Mirror (`internal_placement` not shared).
@@ -1177,6 +1189,111 @@ fn body_pattern_measure_isolates_edits_nesting_placements_saved_and_nonrigid_cop
         let state = model.state();
         assert_eq!(state.bodies.len(), 3, "joined cube + MirSrc + MirSrc copy");
         assert_eq!(assert_measures_match_kernel(&state.bodies), 3, "joined body and mirror copy measure independently");
+    }
+
+    // 5. Stale measure_placement link falls back to sharing `source`'s own measure; saved
+    //    `cached_measure_bits` on `source` takes precedence over following an older link.
+    {
+        let seed = ModelBody::new("Seed".into(), kernel::box_solid(Vec3::ZERO, Vec3::new(20.0, 10.0, 10.0)).unwrap(), 1);
+        let mut holder = ModelBody::new("Copy".into(), kernel::box_solid(Vec3::new(50.0, 0.0, 0.0), Vec3::new(70.0, 10.0, 10.0)).unwrap(), 2);
+        let link_tf = rigid(Vec3::new(50.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0);
+        holder.measure_placement = super::placed_mesh::PlacedMeasure::new(&seed, &holder.body, &link_tf).map(Arc::new);
+        assert!(holder.measure_placement.is_some());
+        // Replace `holder.body` in place so its link is now stale (`!link.placed.same(&holder.body)`).
+        holder.body = kernel::box_solid(Vec3::ZERO, Vec3::new(7.0, 7.0, 7.0)).unwrap();
+        let move_tf = rigid(Vec3::new(0.0, 20.0, 0.0), Vec3::ZERO, Vec3::Z, 0.5);
+        let moved_body = kernel::place_matrix(&holder.body, move_tf).unwrap();
+        let mut moved = ModelBody::new("Moved".into(), moved_body, 3);
+        moved.measure_placement = super::placed_mesh::PlacedMeasure::new(&holder, &moved.body, &move_tf).map(Arc::new);
+        assert!(moved.measure_placement.is_some(), "stale source link behaves like an unlinked source");
+        let stale_pair = [holder, moved];
+        assert_eq!(assert_measures_match_kernel(&stale_pair), 1, "stale source and its placement share one measure of the new geometry");
+        assert!((stale_pair[1].measure().unwrap().volume - 343.0).abs() < 1e-6);
+
+        let mut cached_copy =
+            ModelBody::new("CachedCopy".into(), kernel::box_solid(Vec3::new(50.0, 0.0, 0.0), Vec3::new(70.0, 10.0, 10.0)).unwrap(), 4);
+        cached_copy.measure_placement = super::placed_mesh::PlacedMeasure::new(&seed, &cached_copy.body, &link_tf).map(Arc::new);
+        if cached_copy
+            .body
+            .seed_cached_measure_bits(Some([1999.0f64.to_bits(), 999.0f64.to_bits(), 60.0f64.to_bits(), 5.0f64.to_bits(), 5.0f64.to_bits()]), None)
+        {
+            let placed_body = kernel::place_matrix(&cached_copy.body, move_tf).unwrap();
+            let mut placed = ModelBody::new("PlacedCached".into(), placed_body, 5);
+            placed.measure_placement = super::placed_mesh::PlacedMeasure::new(&cached_copy, &placed.body, &move_tf).map(Arc::new);
+            let m = placed.measure().unwrap();
+            assert!((m.volume - 1999.0).abs() < 1e-9, "saved measure bits on source take priority over chained link: {}", m.volume);
+        }
+    }
+}
+
+#[test]
+fn body_pattern_in_multi_occurrence_component_never_regresses_against_main() {
+    let mut doc = Document::new("rack component with part and 9 copies placed 4 times");
+    let rack = doc.add_component(Some("Rack"), 0).unwrap();
+    let plate_id = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::ZERO),
+                length: "30".into(),
+                width: "20".into(),
+                height: "10".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            None,
+        )
+        .unwrap();
+    doc.feature_mut(plate_id).unwrap().body_names = vec!["Plate".into()];
+    doc.feature_mut(plate_id).unwrap().component = rack;
+
+    let fillet: FeatureKind = serde_json::from_value(serde_json::json!({
+        "type": "fillet",
+        "edges": [[30.0, 0.0, 5.0]],
+        "radius": "2 mm",
+        "body": "Plate",
+    }))
+    .unwrap();
+    let fillet_id = doc.add_feature(fillet, None).unwrap();
+    doc.feature_mut(fillet_id).unwrap().component = rack;
+
+    let cut_id = doc.add_feature(cutter(Vec3::new(10.0, 10.0, -2.0), 3.0, 14.0), None).unwrap();
+    doc.feature_mut(cut_id).unwrap().component = rack;
+
+    // 5 x 2 = 10 bodies total in `Rack` (1 seed + 9 pattern copies).
+    let pat_id = body_pattern_rect(&mut doc, "Plate", 5, 45.0, Some((2, 35.0)), false);
+    doc.feature_mut(pat_id).unwrap().component = rack;
+
+    for k in 1..4 {
+        doc.add_occurrence(rack, 0, rigid(Vec3::new(0.0, 100.0 * k as f64, 15.0 * k as f64), Vec3::ZERO, Vec3::Z, 0.3 * k as f64)).unwrap();
+    }
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    let world = world_state(&doc, &model.state()).unwrap();
+    assert_eq!(world.bodies.len(), 40, "10 bodies per component across 4 occurrences");
+    // On `main`, the 10 definitions measured once each (10). Without chaining in `PlacedMeasure::new`,
+    // `ac79136216` regressed to 1 + 9 * 4 = 37. Chaining to the seed brings all 40 bodies to 1.
+    let measures = assert_measures_match_kernel(&world.bodies);
+    assert!(measures <= 10, "must never exceed main's 10 integrations (got {measures})");
+    assert_eq!(measures, 1, "one seed integration shared across all pattern copies and occurrences");
+
+    // Cleanly reopened model (no serialized measure_placement) shares each of the 10 definitions once.
+    let mut model_to_save = Model::new();
+    model_to_save.evaluate(&doc);
+    let saved = model_to_save.saved(&doc).unwrap();
+    let reopened = Model::adopt(&doc, &saved).unwrap();
+    let reopened_world = world_state(&doc, &reopened.state()).unwrap();
+    let reopened_measures = assert_measures_match_kernel(&reopened_world.bodies);
+    assert_eq!(reopened_measures, 10, "reopened model measures each of the 10 component definitions once");
+    for (eval_b, open_b) in world.bodies.iter().zip(&reopened_world.bodies) {
+        let em = eval_b.measure().unwrap();
+        let om = open_b.measure().unwrap();
+        assert!((em.volume - om.volume).abs() <= 1e-9 * em.volume.max(1.0));
+        assert!((em.area - om.area).abs() <= 1e-9 * em.area.max(1.0));
+        assert!(em.centroid.dist(om.centroid) <= 1e-9);
+        assert_eq!((em.bbox.min, em.bbox.max), (om.bbox.min, om.bbox.max));
     }
 }
 
