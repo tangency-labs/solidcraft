@@ -642,6 +642,25 @@ fn hidden(a: &[(String, String)]) -> bool {
             .is_some_and(|s| s.split(';').filter_map(|d| d.split_once(':')).any(|(k, v)| k.trim().eq_ignore_ascii_case("display") && none(v)))
 }
 
+/// What an element says of its own `visibility` (SVG 1.1, 11.5), as an attribute or in `style`
+/// (the style wins): `Some(false)` for `hidden` and `collapse`, `Some(true)` for `visible`, and
+/// `None` for anything else, which leaves the value inherited from the parent.
+fn own_visibility(a: &[(String, String)]) -> Option<bool> {
+    let of = |v: &str| match v.trim().trim_end_matches("!important").trim().to_ascii_lowercase().as_str() {
+        "hidden" | "collapse" => Some(false),
+        "visible" => Some(true),
+        _ => None,
+    };
+    let styled = attr(a, "style").and_then(|s| {
+        s.split(';')
+            .filter_map(|d| d.split_once(':'))
+            .filter(|(k, _)| k.trim().eq_ignore_ascii_case("visibility"))
+            .filter_map(|(_, v)| of(v))
+            .next_back()
+    });
+    styled.or_else(|| attr(a, "visibility").and_then(of))
+}
+
 /// Whether an element's contents are only drawn through a reference (#11039): the contents of
 /// `defs`, `clipPath`, `mask`, `symbol`, `marker` and `pattern` are not drawn where they stand.
 fn defined_only(name: &str) -> bool {
@@ -861,6 +880,8 @@ struct Reference {
     size: Viewport,
     /// The viewport the reference stands in, in user units.
     containing: Viewport,
+    /// Whether the reference's own `visibility` is hidden: what it points at inherits that.
+    hidden: bool,
 }
 
 /// The state of reading an SVG document: the file, the elements its references point at, and the
@@ -896,6 +917,8 @@ impl SvgReader<'_> {
         let mut rd = Reader::from_reader(part.as_bytes());
         let mut buf = Vec::new();
         let mut stack: Vec<Tf> = Vec::new();
+        // The `visibility` in force inside each open element, in step with `stack`.
+        let mut shown: Vec<bool> = Vec::new();
         let mut root: Option<Tf> = None;
         // The viewport the elements of this range stand in, in user units: the one the reference
         // that points at them stands in, else the one the root element establishes.
@@ -922,6 +945,7 @@ impl SvgReader<'_> {
                 Event::Empty(e) => (Some(e.clone()), true),
                 Event::End(_) => {
                     stack.pop();
+                    shown.pop();
                     if after_text.is_some_and(|d| stack.len() <= d) {
                         after_text = None;
                     }
@@ -999,6 +1023,9 @@ impl SvgReader<'_> {
             // A `symbol` or `svg` a reference points at is drawn in the box the reference gives it,
             // not where it is defined (#15538).
             let referenced = first && target.is_some() && matches!(name.as_str(), "symbol" | "svg");
+            // `visibility` is inherited, and a descendant may show again what its parent hides
+            // (SVG 1.1, 11.5): a hidden element draws nothing itself but its contents are read.
+            let visible = own_visibility(&a).unwrap_or_else(|| shown.last().copied().unwrap_or(!target.is_some_and(|r| r.hidden)));
             first = false;
             if depth > 0 {
                 // A reference multiplies the work: the same element can be drawn many times over.
@@ -1022,16 +1049,18 @@ impl SvgReader<'_> {
                 }
             } else if nested_svg {
                 let at = Lengths { a: &a, px_mm: self.px_mm, viewport: containing };
-                match reference_tf(&a, self.px_mm, Reference { size: Viewport::default(), containing }) {
+                match reference_tf(&a, self.px_mm, Reference { size: Viewport::default(), containing, hidden: false }) {
                     Ref::Draw(t, inside) => pointed = Some((Tf::translate(at.x("x"), at.y("y")).mul(t), inside)),
                     Ref::Nothing => nothing = true,
                 }
             }
-            if skip_from.is_some() || nothing || not_drawn(&name, &a, referenced) {
+            // A hidden `text` is left out with what it holds.
+            if skip_from.is_some() || nothing || not_drawn(&name, &a, referenced) || (name == "text" && !visible) {
                 // Keep the stack in step with the end tags; draw nothing until this element closes.
                 if !empty {
                     skip_from = skip_from.or(Some(stack.len()));
                     stack.push(parent);
+                    shown.push(visible);
                     if stack.len() > MAX_DEPTH {
                         return Err(IoError::Invalid("SVG nested too deeply".into()));
                     }
@@ -1065,6 +1094,7 @@ impl SvgReader<'_> {
             // What the element gives as coordinates and lengths, in user units.
             let l = Lengths { a: &a, px_mm: self.px_mm, viewport: containing };
             match name.as_str() {
+                _ if !visible && name != "use" => {}
                 "path" => path(&mut self.out, tf, attr(&a, "d").unwrap_or(""))?,
                 "line" => self.out.line(tf, Vec2::new(l.x("x1"), l.y("y1")), Vec2::new(l.x("x2"), l.y("y2")))?,
                 "rect" => {
@@ -1142,7 +1172,7 @@ impl SvgReader<'_> {
                         };
                         // The reference's own placement, appended to its transformation.
                         let at = tf.mul(Tf::translate(l.x("x"), l.y("y")));
-                        self.read_reference(id, at, depth, Reference { size, containing })?;
+                        self.read_reference(id, at, depth, Reference { size, containing, hidden: !visible })?;
                     }
                 }
                 _ => {}
@@ -1165,6 +1195,7 @@ impl SvgReader<'_> {
                     containing = inside;
                 }
                 stack.push(tf);
+                shown.push(visible);
                 if stack.len() > MAX_DEPTH {
                     return Err(IoError::Invalid("SVG nested too deeply".into()));
                 }
@@ -1738,6 +1769,35 @@ mod tests {
         // What follows a skipped part still reads, and a shape that is merely styled still draws.
         let g = read_svg(&doc(r#"<defs><circle r="1"/></defs><g style="display:inline"><circle cx="20" cy="20" r="10"/></g>"#)).unwrap();
         assert_eq!(g.len(), 5, "{g:?}");
+    }
+
+    /// `visibility` hides an element's own drawing but not its contents, and a descendant can show
+    /// again what its parent hides (SVG 1.1, 11.5); a reference inherits the reference's value.
+    #[test]
+    fn hidden_visibility_is_not_imported_and_a_descendant_can_show_again() {
+        let doc = |body: &str| {
+            format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="40mm" height="40mm" viewBox="0 0 40 40"><rect x="5" y="5" width="30" height="30"/><defs><circle id="d" cx="20" cy="20" r="3"/></defs>{body}</svg>"##
+            )
+        };
+        for body in [
+            r#"<circle cx="20" cy="20" r="10" visibility="hidden"/>"#,
+            r#"<circle cx="20" cy="20" r="10" style="fill: red; visibility : collapse"/>"#,
+            r#"<g visibility="hidden"><circle cx="20" cy="20" r="10"/><g><line x1="0" y1="0" x2="5" y2="5"/></g></g>"#,
+            r#"<circle cx="20" cy="20" r="10" visibility="visible" style="visibility:hidden"/>"#,
+            r##"<use href="#d" visibility="hidden"/>"##,
+            r#"<text x="1" y="1" visibility="hidden">A</text>"#,
+        ] {
+            assert_eq!(read_svg(&doc(body)).unwrap().len(), 4, "{body}");
+        }
+        for body in [
+            r#"<g visibility="hidden"><circle cx="20" cy="20" r="10" visibility="visible"/></g>"#,
+            r#"<circle cx="20" cy="20" r="10" visibility="inherit"/>"#,
+            r##"<g visibility="hidden"><use href="#d" visibility="visible"/></g>"##,
+            r#"<g style="visibility:hidden"><g><circle cx="20" cy="20" r="10" style="visibility:visible"/></g></g>"#,
+        ] {
+            assert_eq!(read_svg(&doc(body)).unwrap().len(), 5, "{body}");
+        }
     }
 
     /// A `text` element's characters are all of its character data. XML hands a reference in it
