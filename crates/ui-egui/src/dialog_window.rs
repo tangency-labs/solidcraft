@@ -120,7 +120,7 @@ fn resize_to(card: egui::Vec2, inner: Option<egui::Vec2>) -> Option<egui::Vec2> 
 /// (the window's) and returns its rect there. `size` is the card's last size, for the first frame.
 /// Returns what `draw` returned and the keys pressed in the window.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn show<R>(
+pub(crate) fn show<R: Default>(
     window: &mut DialogWindow,
     blur: &mut crate::blur::State,
     ctx: &egui::Context,
@@ -130,7 +130,13 @@ pub(crate) fn show<R>(
 ) -> (R, Keys) {
     let builder = builder(window, title, size.unwrap_or(FIRST_SIZE), ctx.viewport_id());
     window.placed = true;
+    // egui runs the window's UI once per frame, through an `FnMut`: the card is drawn by the first
+    // call, and a second, which egui never makes, would draw nothing.
+    let mut draw = Some(draw);
     let (out, keys, close) = ctx.show_viewport_immediate(egui::ViewportId::from_hash_of(VIEWPORT), builder, |ui, class| {
+        let Some(draw) = draw.take() else {
+            return (R::default(), Keys::default(), false);
+        };
         // A window drawn inside the main one shares its frame; a native one begins its own.
         let _blur = (class != egui::ViewportClass::EmbeddedWindow).then(|| blur.begin(ui.ctx()));
         let ctx = ui.ctx().clone();
