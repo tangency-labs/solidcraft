@@ -966,6 +966,23 @@ fn a_study_leaves_a_suppressed_joint_as_it_was() {
     assert!((b_x(&s) - 40.0).abs() < 1e-6, "{}", b_x(&s));
 }
 
+/// Two keys for one joint value used to be taken, the later winning without a word, however the
+/// joint was named. The refusal names the study and the two keys, and a saved study stays as it was.
+#[test]
+fn a_study_refuses_two_keys_for_one_joint_value() {
+    let mut s = rail();
+    let id = s.doc.assembly.joints.iter().find(|j| j.name == "Rail").map(|j| j.id).unwrap_or(0);
+    let keys = json!([{"joint": "Rail", "points": [[0, 10], [10, 30]]}, {"joint": id, "index": 0, "points": [[0, 0], [10, 5]]}]);
+    let e = s.execute("motion.study", &json!({"name": "Push", "steps": 10, "keys": keys.clone()})).unwrap_err().to_string();
+    assert!(e.contains("`Push`") && e.contains("keys 1 and 2") && e.contains("`Rail`"), "{e}");
+    assert!(s.doc.assembly.studies.is_empty(), "a refused study is not saved");
+    // Editing a saved study names it too, and leaves it as it was.
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 10], [10, 30]]}]}));
+    let e = s.execute("motion.study", &json!({"study": "Push", "keys": keys})).unwrap_err().to_string();
+    assert!(e.contains("`Push`") && e.contains("keys 1 and 2"), "{e}");
+    assert_eq!(s.doc.assembly.studies.first().map(|m| m.keys.len()), Some(1));
+}
+
 /// A part kept at the mirror image of a moving part follows it through a study wherever the study
 /// is sampled, as it does when the study is played. B slides 20 mm along x, and its mirror image
 /// across XZ slides with it: exported, traced, plotted and previewed, it used to stay put.
