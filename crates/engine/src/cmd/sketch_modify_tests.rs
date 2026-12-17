@@ -4252,6 +4252,138 @@ fn a_fillet_refusal_names_the_construction_lines_it_left_out() {
 }
 
 #[test]
+fn fillet_circle_and_radial_line() {
+    let mut s = new_sketch();
+    let circle = ids(&run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":10}))["curves"])[0].clone();
+    let line = ids(&run(&mut s, "sketch.line", json!({"points":[[5,0],[20,0]]}))["curves"])[0].clone();
+    let f = run(&mut s, "sketch.fillet", json!({"a":circle,"b":line,"radius":2}));
+    let sk = sketch(&s);
+    let ci = sk.curve_index(&circle).unwrap();
+    let li = sk.curve_index(&line).unwrap();
+    let fi = sk.curve_index(f["curves"][0].as_str().unwrap()).unwrap();
+    // The supporting line crosses at x = ±10, but only +10 is in [5,20].
+    // External tangency: |C| = 10 + 2, Cy = 2, hence Cx² = 140.
+    let x = 140.0_f64.sqrt();
+    let center = sk.center(fi).unwrap();
+    assert!(center.dist(Vec2::new(x, 2.0)) < 1e-6, "{center:?}");
+    assert!((sk.radius(fi).unwrap() - 2.0).abs() < 1e-7);
+    assert!(matches!(sk.curves[ci].kind, CurveKind::Arc { .. }));
+    let on_circle = Vec2::new(x * 10.0 / 12.0, 20.0 / 12.0);
+    let on_line = Vec2::new(x, 0.0);
+    for (curve, point) in [(ci, on_circle), (li, on_line), (fi, on_circle), (fi, on_line)] {
+        let (a, b) = sk.curves[curve].kind.ends().unwrap();
+        assert!(sk.point(a).unwrap().dist(point).min(sk.point(b).unwrap().dist(point)) < 1e-6);
+    }
+    run(&mut s, "edit.undo", json!({}));
+    assert!(matches!(sketch(&s).curves[sketch(&s).curve_index(&circle).unwrap()].kind, CurveKind::Circle { .. }));
+}
+
+#[test]
+fn fillet_patterned_circle_and_radial_line_round_trips() {
+    let mut s = new_sketch();
+    let seed = ids(&run(&mut s, "sketch.circle.center", json!({"center":[-40,0],"radius":10}))["curves"])[0].clone();
+    let copies = run(&mut s, "sketch.pattern.rectangular", json!({"entities":[seed],"count":2,"spacing":40}));
+    let circle = ids(&copies["curves"])[0].clone();
+    let ci = sketch(&s).curve_index(&circle).unwrap();
+    assert!(sketch(&s).constraints.iter().any(|k| matches!(k.kind, ConstraintKind::PatternRadius { a, b } if a == ci || b == ci)));
+    let line = ids(&run(&mut s, "sketch.line", json!({"points":[[5,0],[20,0]]}))["curves"])[0].clone();
+    let f = run(&mut s, "sketch.fillet", json!({"a":circle,"b":line,"radius":2}));
+    let sketch_id = s.active_sketch.unwrap();
+    let check = |session: &Session| {
+        // Reopening preserves the sketch, but does not enter sketch edit mode.
+        let state = session.model.state();
+        let sk = &state.sketch(sketch_id).unwrap().sketch;
+        let ci = sk.curve_index(&circle).unwrap();
+        assert!(matches!(sk.curves[ci].kind, CurveKind::Arc { .. }));
+        for constraint in &sk.constraints {
+            sk.validate(&constraint.kind).unwrap();
+            assert!(!matches!(constraint.kind, ConstraintKind::PatternRadius { a, b } if a == ci || b == ci));
+        }
+        // External tangency gives |C| = 12 and Cy = 2, hence Cx² = 140.
+        let fi = sk.curve_index(f["curves"][0].as_str().unwrap()).unwrap();
+        assert!(sk.center(fi).unwrap().dist(Vec2::new(140.0_f64.sqrt(), 2.0)) < 1e-6);
+    };
+    check(&s);
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    check(&reopened);
+}
+
+#[test]
+fn fillet_circle_and_non_meeting_line_is_refused() {
+    // Both supporting-line crossings, x = ±10, lie outside [15,20].
+    let mut s = new_sketch();
+    let circle = ids(&run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":10}))["curves"])[0].clone();
+    let line = ids(&run(&mut s, "sketch.line", json!({"points":[[15,0],[20,0]]}))["curves"])[0].clone();
+    let error = s.execute("sketch.fillet", &json!({"a":circle,"b":line,"radius":2})).unwrap_err().to_string();
+    assert!(error.contains("do not meet"), "{error}");
+}
+
+#[test]
+fn fillet_circle_and_radial_line_keeps_picked_side() {
+    use solidcraft_sketch::Shape;
+    use std::f64::consts::{FRAC_PI_2, TAU};
+    // Radius 10, fillet radius 2: external centre (sqrt(140), ±2),
+    // contact angle alpha = asin(2/12). Keeping the upper side cuts
+    // the circle's start to +alpha; keeping the lower side cuts its end
+    // to -alpha. Both retained sweeps are 2pi-alpha. The fillet itself
+    // sweeps pi/2-alpha between the downward/upward line normal and
+    // the inward circle normal. Reversing a/b must not change this.
+    let x = 140.0_f64.sqrt();
+    let alpha = (1.0_f64 / 6.0).det_asin();
+    for sign in [1.0, -1.0] {
+        for reverse in [false, true] {
+            for (end, line_start) in [("start", 5), ("end", 10)] {
+                let mut s = new_sketch();
+                let circle = ids(&run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":10}))["curves"])[0].clone();
+                let line = ids(&run(&mut s, "sketch.line", json!({"points":[[line_start,0],[20,0]]}))["curves"])[0].clone();
+                let (a, b) = if reverse { (&line, &circle) } else { (&circle, &line) };
+                let f = run(&mut s, "sketch.fillet", json!({"a":a,"b":b,"at":[0,sign*10.0],"radius":2,"end":end}));
+                let sk = sketch(&s);
+                let ci = sk.curve_index(&circle).unwrap();
+                let fi = sk.curve_index(f["curves"][0].as_str().unwrap()).unwrap();
+                assert!(sk.center(fi).unwrap().dist(Vec2::new(x, sign * 2.0)) < 1e-6);
+                let Some(Shape::Round { start, sweep, .. }) = sk.shape(ci) else { panic!("circle was not opened") };
+                let expected_start = if sign > 0.0 { alpha } else { 0.0 };
+                assert!((start - expected_start).rem_euclid(TAU).min((expected_start - start).rem_euclid(TAU)) < 1e-6);
+                assert!((sweep - (TAU - alpha)).abs() < 1e-6, "{sweep}");
+                let Some(Shape::Round { sweep, .. }) = sk.shape(fi) else { panic!("missing fillet") };
+                assert!((sweep - (FRAC_PI_2 - alpha)).abs() < 1e-6);
+                run(&mut s, "edit.undo", json!({}));
+                let sk = sketch(&s);
+                assert!(matches!(sk.curves[sk.curve_index(&circle).unwrap()].kind, CurveKind::Circle { .. }));
+                assert!((sk.radius(sk.curve_index(&circle).unwrap()).unwrap() - 10.0).abs() < 1e-9);
+            }
+        }
+    }
+}
+
+#[test]
+fn fillet_circle_and_tangent_line_is_refused() {
+    let mut s = new_sketch();
+    let circle = ids(&run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":10}))["curves"])[0].clone();
+    let line = ids(&run(&mut s, "sketch.line", json!({"points":[[-20,10],[20,10]]}))["curves"])[0].clone();
+    for (a, b) in [(&circle, &line), (&line, &circle)] {
+        let error = s.execute("sketch.fillet", &json!({"a":a,"b":b,"radius":2})).unwrap_err().to_string();
+        assert!(error.contains("line is tangent to the circle"), "{error}");
+        let sk = sketch(&s);
+        assert!(matches!(sk.curves[sk.curve_index(&circle).unwrap()].kind, CurveKind::Circle { .. }));
+    }
+}
+
+#[test]
+fn fillet_circle_and_arc_is_refused() {
+    let mut s = new_sketch();
+    let circle = ids(&run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":10}))["curves"])[0].clone();
+    let arc = ids(&run(&mut s, "sketch.arc.center_point", json!({"center":[10,0],"start":[15,0],"end":[5,0],"connect":false}))["curves"])[0].clone();
+    for (a, b) in [(&circle, &arc), (&arc, &circle)] {
+        let error = s.execute("sketch.fillet", &json!({"a":a,"b":b,"radius":2})).unwrap_err().to_string();
+        assert!(error.contains("not supported yet: filleting a circle and an arc"), "{error}");
+        let sk = sketch(&s);
+        assert!(matches!(sk.curves[sk.curve_index(&circle).unwrap()].kind, CurveKind::Circle { .. }));
+    }
+}
+
+#[test]
 fn fillet_a_line_and_an_arc() {
     let mut s = new_sketch();
     // A line into a quarter arc meeting at a sharp corner.
