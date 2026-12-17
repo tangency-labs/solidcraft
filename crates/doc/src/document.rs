@@ -2236,6 +2236,9 @@ pub enum FeatureKind {
         faces: Vec<FacePick>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         body: Option<BodyName>,
+        /// One body per face pick, used for a split across several bodies.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        face_bodies: Vec<BodyName>,
         plane: PlaneRef,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tool: Option<FaceAt>,
@@ -3892,6 +3895,14 @@ pub enum FeatureKind {
         /// sections' planes, exactly, as a solid loft's.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sampled_ends: bool,
+        /// Sections on 3D sketch curves, with both ends g0 and no guide rails, are sampled at
+        /// stations into one blended face, as designs saved before #32055 built them, so their
+        /// result and what refers to its faces and edges stay as they were
+        /// (`format/pending/surface-loft-sampled-sections.rs`). Off for a new surface loft and
+        /// after any redefine: the loft then runs through the sections' own curves, exactly, as
+        /// one with guide rails always did.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        sampled_sections: bool,
     },
     /// The faces at `faces` copied out at a signed `distance` along their normals as a new
     /// surface body (0 copies them); `chain` takes each pick's whole smooth chain of faces;
@@ -7106,6 +7117,13 @@ pub struct Document {
     /// Named texts the words of sketch texts can be built from ([`crate::text_params`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub text_params: Vec<crate::text_params::TextParam>,
+    /// Named user parameter groups and their members. Expressions do not read this section.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::params::UserParameterGroups::is_empty",
+        deserialize_with = "crate::params::deserialize_user_parameter_groups"
+    )]
+    pub user_parameter_groups: crate::params::UserParameterGroups,
     #[serde(deserialize_with = "crate::format::deserialize_features")]
     pub features: Vec<Feature>,
     /// Timeline marker: features at or after this index are rolled back (not evaluated).
@@ -7671,6 +7689,7 @@ impl Document {
             .iter()
             .filter_map(|g| g.id.number())
             .chain(self.timeline_groups.iter().filter_map(|g| g.id.number()))
+            .chain(self.user_parameter_groups.groups().iter().map(|g| g.id))
             .chain(self.canvases.iter().filter_map(|c| c.id.number()))
             .chain(self.point_clouds.iter().map(|c| c.id))
             .chain(self.notes.iter().map(|n| n.id))
@@ -7688,6 +7707,36 @@ impl Document {
             .unwrap_or(0);
         let floor = largest.checked_add(1).ok_or_else(|| DocError::Invalid("too many items in the design".into()))?;
         Ok(self.next_id.max(floor).max(1))
+    }
+
+    /// Whether `id` is already held by any feature, component, occurrence or auxiliary item.
+    pub(crate) fn item_id_used(&self, id: u64) -> bool {
+        self.item_ids().any(|used| used == id)
+    }
+
+    pub(crate) fn item_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        let a = &self.assembly;
+        self.features
+            .iter()
+            .map(|f| f.id)
+            .chain(self.components.iter().map(|c| c.id))
+            .chain(self.occurrences.iter().map(|o| o.id))
+            .chain(self.browser_groups.iter().filter_map(|g| g.id.number()))
+            .chain(self.timeline_groups.iter().filter_map(|g| g.id.number()))
+            .chain(self.user_parameter_groups.groups().iter().map(|g| g.id))
+            .chain(self.canvases.iter().filter_map(|c| c.id.number()))
+            .chain(self.point_clouds.iter().map(|c| c.id))
+            .chain(self.notes.iter().map(|n| n.id))
+            .chain(self.annotations.ids())
+            .chain(self.welds.iter().map(|w| w.id))
+            .chain(self.bend_notes.iter().map(|n| n.id))
+            .chain(a.joints.iter().map(|j| j.id))
+            .chain(a.contact_sets.iter().map(|c| c.id))
+            .chain(a.studies.iter().map(|s| s.id))
+            .chain(a.exploded.iter().map(|v| v.id))
+            .chain(a.rigid_groups.iter().map(|g| g.id))
+            .chain(self.cable_routes.iter().map(|r| r.id))
+            .chain(self.configs.rows.iter().map(|r| r.id))
     }
 
     /// Reserve an identity in the saved counter. Removing an item never rewinds this counter.
@@ -7739,6 +7788,7 @@ impl Document {
             metadata: Default::default(),
             params: Vec::new(),
             text_params: Vec::new(),
+            user_parameter_groups: Default::default(),
             features: Vec::new(),
             marker: None,
             next_id: 1,
@@ -8106,6 +8156,7 @@ impl Document {
             kernel,
             metadata,
             params,
+            user_parameter_groups,
             text_params,
             features,
             marker,
@@ -8224,6 +8275,7 @@ impl Document {
             && *plugin_data_omissions == other.plugin_data_omissions
             && *markup_images == other.markup_images
             && *params == other.params
+            && *user_parameter_groups == other.user_parameter_groups
             && *text_params == other.text_params
             && *assembly == other.assembly
             && *occurrences == other.occurrences
@@ -9274,7 +9326,7 @@ impl Document {
             f.id = self.next_model_id();
         } else if f.id > MAX_FEATURE_ID {
             return Err(DocError::Invalid(format!("feature id {} is out of range", f.id)));
-        } else if self.feature(f.id).is_some() {
+        } else if self.feature(f.id).is_some() || self.user_parameter_groups.groups().iter().any(|group| group.id == f.id) {
             return Err(DocError::Invalid(format!("feature id {} is already used", f.id)));
         }
         f.name = f.name.trim().to_string();
@@ -9580,9 +9632,7 @@ impl Document {
             (Some(false), true) => return Err(DocError::Invalid(format!("`{name}` is a text parameter"))),
             _ => {}
         }
-        if let Some(p) = Self::param_name_problem(name) {
-            return Err(DocError::Invalid(p));
-        }
+        let namespace = self.user_parameter_namespace(name)?;
         if expr_s.len() > 4096 {
             return Err(DocError::Expr("expression too long".into()));
         }
@@ -9629,6 +9679,7 @@ impl Document {
                 })
             }
         }
+        next.user_parameter_groups.bind(name, namespace);
         let (_, errors) = next.param_values();
         if let Some(e) = errors.get(name) {
             return Err(DocError::Expr(e.clone()));
@@ -9765,6 +9816,9 @@ impl Document {
         let length = |e: &str| crate::eval::val(vals, e, Kind::Length);
         match p {
             PlaneRef::Origin { name } => Plane::named(name).ok_or_else(|| DocError::Unknown(format!("plane `{name}`"))),
+            PlaneRef::Face { plane, at, name: Some(name), anchor: None, .. } if crate::sheet::split_sheet_face_name(name).is_some() => {
+                st.and_then(|st| crate::sheet::recover_face_plane(st, name, plane, *at)).ok_or_else(|| crate::eval::lost_sheet_face(p))
+            }
             PlaneRef::Custom { plane } | PlaneRef::Face { plane, .. } => {
                 Plane::new(plane.origin, plane.x, plane.y).ok_or_else(|| DocError::Invalid("degenerate plane".into()))
             }

@@ -2730,3 +2730,24 @@ fn paste_new_recovers_positional_face_name_on_frozen_body() {
     assert_eq!(copied_faces[0].look.color, [0x00, 0xff, 0x00]);
     assert!(copied_faces[0].name.is_some());
 }
+
+#[test]
+fn namespace_component_copy_avoids_existing_text_names() {
+    let mut source = solidcraft_doc::Document::new("source");
+    source.create_parameter_group("servo", None, true).unwrap();
+    source.set_param("servo.width", "4 mm", None, None).unwrap();
+    source.set_param("span", "servo.width * 2", None, None).unwrap();
+    let mut target = Session::default();
+    target.doc_mut().set_text_param("servo_width", "existing", None).unwrap();
+    let mut names = std::collections::BTreeMap::new();
+    super::copy_user_parameters(&mut target, &source, &[], vec!["span".to_string()], &mut names).unwrap();
+    assert_eq!(names["servo.width"], "servo_width_2");
+    assert_eq!(target.doc.param("span").unwrap().expr, "servo_width_2 * 2");
+    assert_eq!(target.doc.param_values().0["span"].v, 8.0);
+    let mut table = solidcraft_doc::config::ConfigTable::default();
+    table.columns.push(solidcraft_doc::config::Column::Param("servo.width".into()));
+    table.clone_targets(&solidcraft_doc::config::ConfigCloneMaps { parameters: names, ..Default::default() }).unwrap();
+    assert!(table.columns.contains(&solidcraft_doc::config::Column::Param("servo_width_2".into())));
+    let reopened = solidcraft_doc::Document::from_json(&target.doc.to_json()).unwrap();
+    assert!(reopened.load_warnings.is_empty(), "{:?}", reopened.load_warnings);
+}
