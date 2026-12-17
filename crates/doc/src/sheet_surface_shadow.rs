@@ -1410,7 +1410,7 @@ fn close_open_chains(
             b_loops.push(h.ccw().reversed().segs);
         }
     }
-    let max_snap = (r.tol * 100.0).max(r.sag * 10.0).max(1e-2);
+    let max_snap = (r.tol * 100.0).max(r.sag * 2.0);
     let project = |pt: Vec2| -> Result<(usize, usize, f64, Vec2), String> {
         let mut best: Option<(f64, usize, usize, f64, Vec2)> = None;
         for (li, segs) in b_loops.iter().enumerate() {
