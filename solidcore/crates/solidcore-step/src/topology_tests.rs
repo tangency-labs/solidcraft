@@ -4995,6 +4995,40 @@ fn a_cone_rounding_error_from_a_cylinder_reads_as_the_cylinder_it_is() {
     }
 }
 
+/// #33823 review: an OFFSET_SURFACE of a cone is its cylinder only once the offset has composed.
+/// The offset shifts a cone's reference radius by d / cos a — a shift the basis cone's taper over
+/// the face cannot see — so the composed geometry, not the basis, is what the cylinder test reads.
+#[test]
+fn an_offset_cone_is_its_cylinder_only_once_composed() {
+    // tan of the semi-angle, over boundary heights ±0.01: at 0.01 the basis taper is 0.0001,
+    // within the file's 0.001 tolerance, but offset by 100 the reference radius shifts by
+    // 100 (sec a − 1) ≈ 0.005 more — the cylinder is the composed one, radius 1 + 100/cos a.
+    // At 0.15 the composed cone's own taper over the heights is 0.0015, over the tolerance:
+    // kept as the composed cone, at its composed reference radius.
+    for (tan, want_cylinder) in [(0.01_f64, true), (0.15, false)] {
+        let angle = det::atan(tan);
+        let r_top = 1.0 + 0.01 * tan;
+        let ext =
+            swept::Extent { points: vec![Vec3::new(r_top, 0.0, 0.01), Vec3::new(2.0 - r_top, 0.0, -0.01)], seam: Vec::new(), walks: Vec::new() };
+        let data = format!("#11=CONICAL_SURFACE('',#4,1.,{angle:?});#10=OFFSET_SURFACE('',#11,100.,.F.);");
+        let exch = parse(&format!(
+            "#1=CARTESIAN_POINT('',(0.,0.,0.));#2=DIRECTION('',(0.,0.,1.));#3=DIRECTION('',(1.,0.,0.));#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);{data}\n"
+        ));
+        let s = crate::read::Reader::new(&exch, crate::read::Units::default()).surface(10).unwrap();
+        let (record, _) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE).unwrap();
+        let composed = 1.0 + 100.0 / det::cos(angle);
+        if want_cylinder {
+            assert!(matches!(record, BSurface::Cylinder { radius, .. } if (radius - composed).abs() < 1e-12), "{data}: {record:?}");
+        } else {
+            assert!(
+                matches!(record, BSurface::Cone { radius_at_origin, half_angle, .. }
+                    if (radius_at_origin - composed).abs() < 1e-12 && (half_angle - angle).abs() < 1e-15),
+                "{data}: {record:?}"
+            );
+        }
+    }
+}
+
 /// An OFFSET_SURFACE of a B-spline (a lofted sheet thickened in MitCad, written by OpenCascade:
 /// #15527, whose two offset faces were left out and the part came in open) is read as the
 /// kernel's certified offset over the spline's own (u, v): at each of the file's parameters

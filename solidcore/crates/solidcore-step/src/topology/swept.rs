@@ -712,11 +712,12 @@ fn spline_offset(s: &BSurface, d: f64, tol: f64) -> R<BSurface> {
 /// A face's surface as a schema surface, and whether the record's natural normal is opposite
 /// STEP's surface normal (an extruded circle or revolved circle read as a cylinder or torus,
 /// whose natural normals point away from their axes); `ext` bounds swept surfaces' profiles,
-/// and a cone that stays within `tol` (the file's distance uncertainty) of its limit plane
-/// over `ext` is read as that plane.
+/// and a cone that stays within `tol` (the file's distance uncertainty) of its limit plane, or
+/// of its cylinder, over `ext` is read as that.
 pub(super) fn map_surface(s: &Surface, ext: &Extent, tol: f64) -> R<(BSurface, bool)> {
     let mut reversed = false;
-    let s = map_surface_in(s, ext, tol, 0, &mut reversed, true)?;
+    // The face's own surface: nothing composes on top of it, so a cone may simplify here.
+    let s = map_surface_in(s, ext, tol, 0, &mut reversed, true, false)?;
     Ok((s, reversed))
 }
 
@@ -949,7 +950,10 @@ fn canonical(s: &Surface, reversed: &mut bool) -> Option<BSurface> {
     }
 }
 
-fn map_surface_in(s: &Surface, ext: &Extent, tol: f64, depth: usize, reversed: &mut bool, recognise_bspline: bool) -> R<BSurface> {
+/// `composed` says the mapped surface is an OFFSET_SURFACE's basis, composed on top of it: a
+/// cone basis is not simplified to its cylinder here, for the composed surface — not the basis —
+/// is what must stay within `tol` of its cylinder, and the Offset branch tests the composed cone.
+fn map_surface_in(s: &Surface, ext: &Extent, tol: f64, depth: usize, reversed: &mut bool, recognise_bspline: bool, composed: bool) -> R<BSurface> {
     if depth > MAX_NESTING {
         return Err("surfaces nested too deeply".into());
     }
@@ -963,7 +967,10 @@ fn map_surface_in(s: &Surface, ext: &Extent, tol: f64, depth: usize, reversed: &
             if let Some(plane) = flat_cone(position, *radius, *semi_angle, ext, tol, reversed) {
                 return Ok(plane);
             }
-            if let Some(cyl) = round_cone(position, *radius, *semi_angle, ext, tol, reversed) {
+            // A cone an offset composes on is not simplified here: the offset shifts the cone's
+            // reference radius by d / cos a, so the composed surface — not this cone — is what
+            // must stay within tol of its cylinder. The Offset branch tests the composed cone.
+            if !composed && let Some(cyl) = round_cone(position, *radius, *semi_angle, ext, tol, reversed) {
                 return Ok(cyl);
             }
             if !(*radius >= 0.0) || semi_angle.abs() >= FRAC_PI_2 {
@@ -990,22 +997,36 @@ fn map_surface_in(s: &Surface, ext: &Extent, tol: f64, depth: usize, reversed: &
                 mapped
             }
         }
-        Surface::RectangularTrimmed { basis, .. } => map_surface_in(basis, ext, tol, depth + 1, reversed, recognise_bspline)?,
+        Surface::RectangularTrimmed { basis, .. } => map_surface_in(basis, ext, tol, depth + 1, reversed, recognise_bspline, composed)?,
         Surface::Revolution { profile, axis } => revolution(profile, axis, ext)?,
         Surface::Extrusion { profile, direction, magnitude } => extrusion(profile, *direction, *magnitude, ext)?,
         Surface::Offset { basis, distance, .. } => {
             // Along STEP's normal: the record's, or its opposite. If a rational B-spline basis
             // recognised as `PlacedRevolution` is offset by a non-zero distance, fall back to
             // offsetting the original B-spline so previously-supported offsets are never refused.
+            // The basis is mapped composed: whatever it simplifies to, this offset composes on it.
             let mut rev = *reversed;
-            let b = map_surface_in(basis, ext, tol, depth + 1, &mut rev, recognise_bspline)?;
+            let b = map_surface_in(basis, ext, tol, depth + 1, &mut rev, recognise_bspline, true)?;
             let d = if rev { -*distance } else { *distance };
             if recognise_bspline && d != 0.0 && matches!(b, BSurface::PlacedRevolution { .. }) {
-                let raw = map_surface_in(basis, ext, tol, depth + 1, reversed, false)?;
+                let raw = map_surface_in(basis, ext, tol, depth + 1, reversed, false, true)?;
                 offset(raw, if *reversed { -*distance } else { *distance }, tol)?
             } else {
                 *reversed = rev;
-                offset(b, d, tol)?
+                let moved = offset(b, d, tol)?;
+                // The composed surface is what must stay within tol of its cylinder, not the
+                // basis: the offset shifted a cone's reference radius by d / cos a, which the
+                // basis cone's taper over the face cannot see. An offset that is itself an
+                // offset's basis is not simplified here either — an offset above it composes on
+                // the result, so only the fully composed geometry is ever tested.
+                if !composed
+                    && let BSurface::Cone { frame, radius_at_origin, half_angle } = &moved
+                    && let Ok(pos) = placement(frame)
+                    && let Some(cyl) = round_cone(&pos, *radius_at_origin, *half_angle, ext, tol, reversed)
+                {
+                    return Ok(cyl);
+                }
+                moved
             }
         }
     })
