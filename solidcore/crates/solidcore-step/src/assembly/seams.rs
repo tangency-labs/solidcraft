@@ -30,7 +30,7 @@
 //! bound, clear of its loops, which are its holes ([`Assembly::complete_outsides`]).
 
 use crate::vec::Vec3Geom as _;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use crate::kernel::{CurveEval, Starts, SurfaceEval};
@@ -419,6 +419,14 @@ fn restarted(surface: &BSurface, s: f64, period: f64, require_exact: bool) -> Op
         },
         _ => BSurface::RationalSpline { u_knots, v_knots: v_knots.clone(), homogeneous: rows },
     })
+}
+
+/// What [`Assembly::settle_lunes`] asks of the faces beside a lune.
+struct Beside {
+    /// [`Assembly::edge_users`].
+    users: HashMap<u32, Vec<(usize, bool)>>,
+    /// [`Assembly::plane_settled`] of each flat asked so far: one flat can lie beside many lunes.
+    settled: HashMap<usize, bool>,
 }
 
 impl Assembly<'_> {
@@ -1562,14 +1570,15 @@ impl Assembly<'_> {
         Ok(completed)
     }
 
-    /// The faces each edge bounds, so a face's neighbours are found without a pass over all.
-    fn edge_users(&self) -> HashMap<u32, Vec<usize>> {
-        let mut users: HashMap<u32, Vec<usize>> = HashMap::new();
+    /// The faces each edge bounds and the way each runs it, so a face's neighbours are found
+    /// without a pass over all faces, or over a neighbour's own loops.
+    fn edge_users(&self) -> HashMap<u32, Vec<(usize, bool)>> {
+        let mut users: HashMap<u32, Vec<(usize, bool)>> = HashMap::new();
         for (fi, f) in self.faces.iter().enumerate() {
             for l in &f.loops {
                 if let Bound::Edges(es) = l {
-                    for (e, _) in es {
-                        users.entry(*e).or_default().push(fi);
+                    for (e, way) in es {
+                        users.entry(*e).or_default().push((fi, *way));
                     }
                 }
             }
@@ -1590,7 +1599,7 @@ impl Assembly<'_> {
     /// flat through the axis or such a part. Every other lune stays as it was read. Returns how
     /// many were settled; a narrow lune written right is among them, and reads the same.
     pub(crate) fn settle_lunes(&mut self, shells: &[Vec<(u32, bool)>], kind: super::Kind) -> R<usize> {
-        let mut users = None;
+        let mut beside = None;
         let mut settled = 0;
         for (si, shell) in shells.iter().enumerate() {
             // A void's shell is written facing either way (#3730), so its sides say nothing of
@@ -1611,17 +1620,21 @@ impl Assembly<'_> {
                         at_low |= self.at(v, low)?;
                         at_high |= self.at(v, high)?;
                     }
-                    let seam = es.iter().enumerate().any(|(i, (e, _))| es.iter().skip(i + 1).any(|(o, _)| o == e));
-                    if at_low && at_high && !seam {
+                    if !(at_low && at_high) {
+                        continue;
+                    }
+                    // A loop that runs an edge twice has a seam.
+                    let mut run = HashSet::with_capacity(es.len());
+                    if es.iter().all(|(e, _)| run.insert(*e)) {
                         lune = Some(es.clone());
                     }
                 }
                 let Some(lune) = lune else { continue };
-                let users = users.get_or_insert_with(|| self.edge_users());
+                let beside = beside.get_or_insert_with(|| Beside { users: self.edge_users(), settled: HashMap::new() });
                 let sides = sides.get_or_insert_with(|| shell.iter().map(|&(g, s)| (g as usize, s)).collect());
                 // The answer only decides how the face is read: where it can't be had (a curve
                 // that can't be evaluated) nothing is settled, and the import goes on.
-                if self.lune_confirmed(fi, &lune, &ax, users, sides, cavity).unwrap_or(false)
+                if self.lune_confirmed(fi, &lune, &ax, beside, sides, cavity).unwrap_or(false)
                     && let Some(face) = self.faces.get_mut(fi)
                 {
                     face.sided = true;
@@ -1634,10 +1647,11 @@ impl Assembly<'_> {
     }
 
     /// The faces beside `lune`, the loop of face `fi` past both poles of its surface about `ax`,
-    /// agree that it runs the right way round; `sides` is each face's side in their shell. Two faces of a closed shell run an edge they share against each other.
-    /// So each flat face beside it must run every shared edge against it, its own loops being
-    /// right ([`Self::plane_settled`]), and so must each other part of the same surface, facing
-    /// the same way. One that does not disagrees, and nothing is confirmed. A neighbour on any
+    /// agree that it runs the right way round; `sides` is each face's side in their shell. Two
+    /// faces of a closed shell run an edge they share against each other. So each flat face
+    /// beside it must run every shared edge against it, its own loops being right
+    /// ([`Self::plane_settled`]), and so must each other part of the same surface, facing the
+    /// same way. One that does not disagrees, and nothing is confirmed. A neighbour on any
     /// other surface has no way round that is certain, and says nothing.
     ///
     /// That settles the loop, not the face's `same_sense`, which turns the lune into the other
@@ -1645,61 +1659,45 @@ impl Assembly<'_> {
     /// axis, the normal of an outer shell's lune points away from the axis, or the shell is inside
     /// out there. A flat on the lune's far side (a boss against two walls) allows either, as does
     /// a `cavity`'s shell, which may face either way, and the file's `same_sense` stands.
-    fn lune_confirmed(
-        &self,
-        fi: usize,
-        lune: &[(u32, bool)],
-        ax: &Axis,
-        users: &HashMap<u32, Vec<usize>>,
-        sides: &HashMap<usize, bool>,
-        cavity: bool,
-    ) -> R<bool> {
+    fn lune_confirmed(&self, fi: usize, lune: &[(u32, bool)], ax: &Axis, beside: &mut Beside, sides: &HashMap<usize, bool>, cavity: bool) -> R<bool> {
         let (Some(face), Some(&side), [Some(low), Some(high)]) = (self.faces.get(fi), sides.get(&fi), ax.poles) else { return Ok(false) };
         let surface = SurfaceEval::new(&face.surface)?;
         let mut confirmed = false;
-        let mut beside: Vec<usize> = Vec::new();
-        for &(e, _) in lune {
-            for &gi in users.get(&e).into_iter().flatten() {
-                if gi != fi && !beside.contains(&gi) {
-                    beside.push(gi);
+        // Each flat beside the lune, with the edges they share and the way the flat runs them.
+        let mut flats: BTreeMap<usize, Vec<(u32, bool)>> = BTreeMap::new();
+        // Whether each neighbour is another part of the lune's surface, compared once.
+        let mut parts: HashMap<usize, bool> = HashMap::new();
+        for &(e, way) in lune {
+            for &(gi, theirs_way) in beside.users.get(&e).into_iter().flatten().filter(|u| u.0 != fi) {
+                let (Some(g), Some(&theirs)) = (self.faces.get(gi), sides.get(&gi)) else { continue };
+                let flat = matches!(g.surface, BSurface::Plane { .. } | BSurface::PlaneThrough { .. });
+                if !flat && !*parts.entry(gi).or_insert_with(|| g.surface == face.surface) {
+                    continue;
+                }
+                if (way == side) == (theirs_way == theirs) || (!flat && g.forward != face.forward) {
+                    return Ok(false);
+                }
+                if flat {
+                    flats.entry(gi).or_default().push((e, theirs_way));
+                } else {
+                    confirmed = true;
                 }
             }
         }
-        for gi in beside {
-            let (Some(g), Some(&theirs)) = (self.faces.get(gi), sides.get(&gi)) else { continue };
-            let frame = match &g.surface {
-                BSurface::Plane { u_axis, v_axis, .. } => Some(Vec3::from(*u_axis).cross(Vec3::from(*v_axis))),
-                BSurface::PlaneThrough { .. } => SurfaceEval::new(&g.surface)?.derivs(0.0, 0.0).map(|(_, u, v)| u.cross(v)),
-                s if *s == face.surface => None,
-                _ => continue,
+        for (gi, shared) in flats {
+            let normal = match self.faces.get(gi).map(|g| &g.surface) {
+                Some(BSurface::Plane { u_axis, v_axis, .. }) => Some(Vec3::from(*u_axis).cross(Vec3::from(*v_axis))),
+                Some(s) => SurfaceEval::new(s)?.derivs(0.0, 0.0).map(|(_, u, v)| u.cross(v)),
+                None => None,
             };
-            let mut shared = Vec::new();
-            for &(e, way) in lune {
-                for l in &g.loops {
-                    let Bound::Edges(es) = l else { continue };
-                    for &(_, theirs_way) in es.iter().filter(|u| u.0 == e) {
-                        if (way == side) == (theirs_way == theirs) {
-                            return Ok(false);
-                        }
-                        shared.push((e, theirs_way));
-                    }
-                }
-            }
-            let Some(normal) = frame else {
-                if g.forward != face.forward {
-                    return Ok(false);
-                }
-                confirmed = true;
-                continue;
-            };
-            if !self.plane_settled(gi) {
+            if !*beside.settled.entry(gi).or_insert_with(|| self.plane_settled(gi)) {
                 return Ok(false);
             }
             // The flat's inside is `normal` × the way its loop runs. Summed along the shared
             // edges, its part away from the axis says which side of them the flat is on; at the
             // farthest point from the axis, its part along the lune's normal, which way that one
             // points.
-            let Some(normal) = normal.normalized() else { return Ok(false) };
+            let Some(normal) = normal.and_then(|n| n.normalized()) else { return Ok(false) };
             let (mut outward, mut widest) = (0.0, None::<(f64, f64)>);
             let mut through_axis = normal.dot(high - low).abs() <= self.tol;
             for (e, way) in shared {
@@ -1850,14 +1848,14 @@ impl Assembly<'_> {
         &self,
         fi: usize,
         loops: &[Vec<(u32, bool)>],
-        users: &HashMap<u32, Vec<usize>>,
+        users: &HashMap<u32, Vec<(usize, bool)>>,
         sides: &HashMap<usize, bool>,
         same: impl Fn(&BSurface) -> bool,
     ) -> bool {
         let Some(forward) = self.faces.get(fi).map(|f| f.forward) else { return false };
         let mut planes: Vec<usize> = Vec::new();
         for &(e, _) in loops.iter().flatten() {
-            for &gi in users.get(&e).into_iter().flatten() {
+            for &(gi, _) in users.get(&e).into_iter().flatten() {
                 let Some(g) = self.faces.get(gi).filter(|_| gi != fi) else { continue };
                 if g.forward == forward && same(&g.surface) {
                     return true;
@@ -1966,7 +1964,7 @@ impl Assembly<'_> {
         fi: usize,
         frame: &Frame,
         radius: f64,
-        users: &HashMap<u32, Vec<usize>>,
+        users: &HashMap<u32, Vec<(usize, bool)>>,
         sides: &HashMap<usize, bool>,
     ) -> R<bool> {
         let Some(face) = self.faces.get(fi) else { return Ok(false) };
