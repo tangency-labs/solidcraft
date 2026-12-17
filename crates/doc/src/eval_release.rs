@@ -302,6 +302,9 @@ impl Model {
     /// use, which costs that use the time and changes nothing else, and is let go again by the
     /// next call.
     ///
+    /// It first charges the results the cache keeps for the meshes they hold
+    /// ([`Model::charge_display`]).
+    ///
     /// No form is let go and no body looked at unless something happened since the last call:
     /// the model holds other states, a state was noted, or a body that was asked to let its
     /// forms go made one again. Each noted solid keeps a witness state known to contain it, so
@@ -309,6 +312,7 @@ impl Model {
     /// only solids whose witness left the model scan held states to re-verify or release them.
     pub fn release_left(&self) {
         let _span = solidcraft_profile::span("doc", "release");
+        self.charge_display();
         let shown = self.state();
         let shown_stale = self.results.iter().rev().find(|r| !r.skipped).is_some_and(|r| r.stale);
         let held_now = self.held_now(&shown);
@@ -385,6 +389,36 @@ impl Model {
                     entry.witness = Some(witness);
                 }
             }
+        }
+    }
+
+    /// Charges the results the cache keeps for the display cells their bodies filled (meshes,
+    /// display plans and edge polylines) that no state of this model holds (#34467). A view or
+    /// a check (Clearance, Interference) meshes the bodies of the result it shows after the
+    /// cache has kept it, charged for its record alone; once the design moves on, those meshes
+    /// stay alive only through the cache, and the cache's budgets did not count them, so a
+    /// session that tried many values kept many times what the budgets allow. The cells this
+    /// model's states hold are not charged: dropping a result does not free them.
+    ///
+    /// Each call notes the display units of the bodies this model's states hold, which costs a
+    /// look at each of those bodies; the cache then looks only at the units that joined or left
+    /// them since the last call.
+    pub(super) fn charge_display(&self) {
+        // Worked out without the cache's lock: copies of the model share the cache.
+        let mut live = HashSet::new();
+        let mut states = HashSet::new();
+        for state in self.all_states() {
+            if !states.insert(Arc::as_ptr(state) as usize) {
+                continue;
+            }
+            for b in &state.bodies {
+                b.display_unit_ids(|id| {
+                    live.insert(id);
+                });
+            }
+        }
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.charge_display(live);
         }
     }
 

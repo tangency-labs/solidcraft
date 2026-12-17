@@ -266,6 +266,93 @@ impl ModelBody {
     }
 }
 
+/// A set of display cells kept together, held apart from the body that fills them: a body's own
+/// cells (its reference mesh, its display plans and their meshes at each quality, its edge
+/// polylines), or the definition cells a placed or mirrored copy shares with the other copies of
+/// its definition. A result the evaluation cache keeps pays for the units of its bodies once they
+/// are filled and no state of the design holds them ([`super::EvalCache`]): they are filled
+/// after the result is kept, when a view or a check (Clearance, Interference) meshes the body,
+/// and every clone of the body shares them.
+#[derive(Clone, Debug)]
+pub(super) enum DisplayUnit {
+    Own {
+        mesh: Arc<OnceLock<Arc<Mesh>>>,
+        plan: Arc<[OnceLock<Option<Arc<TessPlan>>>; 4]>,
+        plan_mesh: Arc<[OnceLock<Option<Arc<Mesh>>>; 4]>,
+        edge_lines: Arc<OnceLock<kernel::EdgeLines>>,
+    },
+    Placed(Arc<PlacedMesh>),
+}
+
+impl DisplayUnit {
+    /// What tells this unit apart while it lives: the address of its reference mesh cell, which
+    /// every holder of the unit shares.
+    pub(super) fn id(&self) -> usize {
+        match self {
+            DisplayUnit::Own { mesh, .. } => Arc::as_ptr(mesh) as usize,
+            DisplayUnit::Placed(placed) => Arc::as_ptr(&placed.mesh) as usize,
+        }
+    }
+
+    /// The bytes its filled cells hold.
+    pub(super) fn filled_bytes(&self) -> usize {
+        match self {
+            DisplayUnit::Own { mesh, plan, plan_mesh, edge_lines } => filled_bytes(mesh, plan, plan_mesh, Some(edge_lines)),
+            DisplayUnit::Placed(placed) => filled_bytes(&placed.mesh, &placed.plans, &placed.plan_meshes, None),
+        }
+    }
+}
+
+/// The bytes the filled cells of one unit hold: a plan mesh that is the reference mesh itself
+/// (Normal quality's) holds none of its own.
+fn filled_bytes(
+    mesh: &OnceLock<Arc<Mesh>>,
+    plans: &[OnceLock<Option<Arc<TessPlan>>>; 4],
+    plan_meshes: &[OnceLock<Option<Arc<Mesh>>>; 4],
+    edge_lines: Option<&OnceLock<kernel::EdgeLines>>,
+) -> usize {
+    let reference = mesh.get();
+    let mut bytes = reference.map_or(0, |m| m.heap_bytes());
+    for cell in plans {
+        if let Some(Some(plan)) = cell.get() {
+            bytes = bytes.saturating_add(plan.heap_bytes());
+        }
+    }
+    for cell in plan_meshes {
+        if let Some(Some(m)) = cell.get()
+            && !reference.is_some_and(|r| Arc::ptr_eq(r, m))
+        {
+            bytes = bytes.saturating_add(m.heap_bytes());
+        }
+    }
+    if let Some(lines) = edge_lines.and_then(OnceLock::get) {
+        bytes = bytes.saturating_add(lines.heap_bytes());
+    }
+    bytes
+}
+
+impl ModelBody {
+    /// This body's display units: its own cells, and its definition's when it is a placed or
+    /// mirrored copy ([`DisplayUnit`]).
+    pub(super) fn display_units(&self, out: &mut Vec<DisplayUnit>) {
+        out.push(DisplayUnit::Own {
+            mesh: self.mesh.clone(),
+            plan: self.plan.clone(),
+            plan_mesh: self.plan_mesh.clone(),
+            edge_lines: self.edge_lines.clone(),
+        });
+        out.extend([&self.mesh_placement, &self.mirrored_mesh].into_iter().flatten().cloned().map(DisplayUnit::Placed));
+    }
+
+    /// The [`DisplayUnit::id`] of each of this body's display units, without holding them.
+    pub(super) fn display_unit_ids(&self, mut out: impl FnMut(usize)) {
+        out(self.mesh_cell_id());
+        for placed in [&self.mesh_placement, &self.mirrored_mesh].into_iter().flatten() {
+            out(Arc::as_ptr(&placed.mesh) as usize);
+        }
+    }
+}
+
 /// The display plan of a definition `body` at quality `q`, made once in `cell`.
 pub(super) fn definition_plan(
     body: &Body,
