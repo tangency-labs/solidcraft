@@ -2542,6 +2542,7 @@ fn explode_show(s: &mut Session, p: &Value) -> Result<Value> {
     s.pending_move_records.retain(|r| own.contains_key(&r.occurrence));
     // Shown only: `exploded` marks these as the view's, so the design's placements leave them out.
     s.exploded.clone_from(&moves);
+    s.exploded_view = Some(v.id);
     own.extend(moves);
     s.pending_moves = own;
     s.revision += 1;
@@ -2610,9 +2611,26 @@ fn placements_at(moves: impl Iterator<Item = (u64, Mat, Vec3)>, amount: f64) -> 
 
 fn explode_list(s: &mut Session, _p: &Value) -> Result<Value> {
     let views = s.doc.assembly.exploded.iter().map(ExplodedViewInfo::from).collect();
-    typed_reply("explode.list", ExplodeViews { views, param_warnings: Vec::new() })
+    typed_reply("explode.list", ExplodeViews { views, shown: shown_exploded_view(s), param_warnings: Vec::new() })
 }
 
+/// The exploded view shown now, by id, while the placements it put there are still pending
+/// (moves of the user's beside them don't matter). Of views that move the same way it is the one
+/// `explode.show` showed last. None once the assembled placement is back, the view was deleted
+/// (its placements stay shown) or a part it moved was moved since. Undo can bring back another
+/// view's placements: then it is the first view they match.
+pub fn shown_exploded_view(s: &Session) -> Option<u64> {
+    if s.exploded.is_empty() || s.exploded.iter().any(|(id, m)| s.pending_moves.get(id) != Some(m)) {
+        return None;
+    }
+    let views = &s.doc.assembly.exploded;
+    let shows = |v: &&ExplodedView| exploded_at(&explode_moves(s, v), 1.0) == s.exploded;
+    let last = match s.exploded_view {
+        Some(id) => Some(views.iter().find(|v| v.id == id)?),
+        None => None,
+    };
+    last.filter(shows).or_else(|| views.iter().find(shows)).map(|v| v.id)
+}
 fn explode_delete(s: &mut Session, p: &Value) -> Result<Value> {
     let i = view_index(s, p, "explode.delete")?;
     let v = s.doc_mut().assembly.exploded.remove(i);
