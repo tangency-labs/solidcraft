@@ -460,6 +460,12 @@ fn route_sites(
         warnings.push(format!("tendons: no route is named `{name}`"));
     }
     let mut names = Names::default();
+    // Site names are one namespace in MJCF: the frames' sites (a joint origin written as a
+    // frame) keep theirs, and each anchor's site takes a name none of them has.
+    let mut site_names = Names::default();
+    for frame in model.links.iter().filter(|l| is_frame(l)) {
+        site_names.take(&frame.name);
+    }
     for route in doc.cable_routes.iter().filter(|r| wanted.is_empty() || wanted.iter().any(|n| n == &r.name)) {
         let on: Option<Vec<(usize, Vec3)>> = route
             .anchors
@@ -485,7 +491,7 @@ fn route_sites(
         let tendon = names.take(&sanitise(&route.name, false));
         let mut list = Vec::with_capacity(on.len());
         for (k, (link, at)) in on.into_iter().enumerate() {
-            let site = format!("{tendon}_{k}");
+            let site = site_names.take(&format!("{tendon}_{k}"));
             sites.entry(link).or_default().push((site.clone(), at));
             list.push(site);
         }

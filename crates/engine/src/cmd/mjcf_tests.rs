@@ -525,6 +525,31 @@ fn checker_a_route_is_a_tendon_through_sites_on_its_parts() {
     assert!(p.warnings.iter().any(|w| w.contains("`Tendon`") && w.contains("broken")), "{:?}", p.warnings);
 }
 
+/// Site names are one namespace: a route named `Cable` beside a frame named `Cable_0` gives its
+/// anchors sites of other names, and the tendon names its own sites.
+#[test]
+fn a_tendons_sites_keep_clear_of_frame_site_names() {
+    let mut s = two_cubes();
+    joint(&mut s, "revolute", "Turn", json!([]));
+    let b = occ(&s, "B");
+    run(&mut s, "joint.origin", json!({"name": "Cable_0", "occurrence": b, "face": [5, 5, 20], "export_frame": true}));
+    run(
+        &mut s,
+        "route.create",
+        json!({"name": "Cable", "anchors": [{"occurrence": "A", "point": [1, 1, 1]}, {"occurrence": "B", "point": [2, 2, 2]}]}),
+    );
+    let options = solidcraft_io::MjcfOptions { tendons: Some(Vec::new()), ..Default::default() };
+    let p = solidcraft_io::mjcf_with(&s.doc, &s.doc.painted(&s.model.state()), "t", &options).unwrap();
+    let m = Model::read(&p.xml);
+    let sites: Vec<&str> = m.all("site").map(|e| e.get("name")).filter(|n| !n.is_empty()).collect();
+    let unique: std::collections::BTreeSet<&&str> = sites.iter().collect();
+    assert_eq!(unique.len(), sites.len(), "{}", p.xml);
+    assert!(sites.contains(&"Cable_0"), "{sites:?}");
+    let refs: Vec<&str> = m.within("spatial", "site").iter().map(|e| e.get("site")).collect();
+    assert_eq!(refs.len(), 2, "{}", p.xml);
+    assert!(refs.iter().all(|r| sites.contains(r) && *r != "Cable_0"), "{refs:?} {sites:?}");
+}
+
 #[test]
 fn mjcf_writes_a_frame_as_a_site() {
     let m = Model::of(&tool_frame());
