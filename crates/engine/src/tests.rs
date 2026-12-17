@@ -5963,6 +5963,116 @@ fn iges_export_and_open() {
     assert_eq!(st.bodies[1].body.color(), Some([1.0, 0.0, 0.0]));
 }
 
+#[test]
+fn split_body_plane_trim_keeps_the_chosen_piece_in_one_feature() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 4, "height": 5, "body_name": "Block"}));
+    run(&mut s, "parameters.add", json!({"name": "trim_end", "expression": "7 mm"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": 2, "name": "Start"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": "trim_end", "name": "End"}));
+    let planes = json!(["Start", "End"]);
+    let before = s.doc.features.len();
+    let preview = s.preview(&[("solid.split_body".into(), json!({"body": "Block", "trim_planes": planes}))]).unwrap();
+    assert_eq!(preview.after.bodies.len(), 3);
+    let candidates: Vec<_> = preview.after.plane_trim_pieces.values().flatten().map(|(_, piece)| piece.sides.as_slice()).collect();
+    assert_eq!(candidates.len(), 3);
+    assert!(candidates.contains(&[true, false].as_slice()));
+
+    let named_preview =
+        s.preview(&[("solid.split_body".into(), json!({"body": "Block", "trim_planes": planes, "keep_name_at": [9, 2, 2.5]}))]).unwrap();
+    let bounds = named_preview.after.body("Block").unwrap().body.exact_bounds().unwrap();
+    assert!((bounds.min.x - 7.0).abs() < 1e-6 && (bounds.max.x - 10.0).abs() < 1e-6, "{bounds:?}");
+    let named_piece = named_preview.after.plane_trim_pieces.values().flatten().find(|(name, _)| name == "Block").unwrap();
+    assert_eq!(named_piece.1.sides, [true, true]);
+
+    assert_eq!(s.doc.features.len(), before);
+    assert_eq!(s.model.state().bodies.len(), 1);
+
+    let result = run(
+        &mut s,
+        "solid.split_body",
+        json!({
+            "body": "Block", "trim_planes": planes, "trim_piece": {"sides": [true, false]}
+        }),
+    );
+    assert_eq!(s.doc.features.len(), before + 1);
+    assert_eq!(result["bodies"], json!(["Block"]));
+    assert_eq!(s.model.state().bodies.len(), 1);
+    assert!(rel(volume(&mut s), 100.0) < 1e-9);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(rel(volume(&mut s), 200.0) < 1e-9);
+    run(&mut s, "edit.redo", json!({}));
+    assert!(rel(volume(&mut s), 100.0) < 1e-9);
+
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(reopened.model.state().bodies.len(), 1);
+    assert!(reopened.model.state().body("Block").is_some());
+    assert!(rel(volume(&mut reopened), 100.0) < 1e-9);
+    run(&mut reopened, "parameters.change", json!({"name": "trim_end", "expression": "8 mm"}));
+    assert!(rel(volume(&mut reopened), 120.0) < 1e-9);
+}
+
+#[test]
+fn split_body_plane_trim_can_replace_a_sketch_split_with_a_name_selector() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[4, -5], [4, 25]], "ids": ["cut"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let split = run(&mut s, "solid.split_body", json!({"body": "Block", "sketch": sketch, "line": "cut", "keep_name_at": [2, 2, 2]}))["feature"]
+        .as_u64()
+        .unwrap();
+    let before = s.doc.features.len();
+    let result = run(
+        &mut s,
+        "timeline.redefine",
+        json!({
+            "feature": split,
+            "command": "solid.split_body",
+            "params": {
+                "body": "Block",
+                "trim_planes": [{"origin": [6, 0, 0], "normal": [1, 0, 0]}],
+                "trim_piece": {"sides": [true]}
+            }
+        }),
+    );
+    assert_eq!(result["feature"], split);
+    assert_eq!(s.doc.features.len(), before);
+    assert_eq!(s.model.state().bodies.len(), 1);
+    let bounds = s.model.state().body("Block").unwrap().body.exact_bounds().unwrap();
+    assert!((bounds.min.x - 6.0).abs() < 1e-6 && (bounds.max.x - 10.0).abs() < 1e-6, "{bounds:?}");
+}
+
+#[test]
+fn split_body_plane_trim_can_keep_either_side_and_refuses_an_invalid_piece() {
+    for (positive, expected) in [(true, 140.0), (false, 60.0)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 4, "height": 5, "body_name": "Block"}));
+        let planes = json!([{"origin": [3, 0, 0], "normal": [1, 0, 0]}]);
+        let before = s.doc.features.len();
+        assert!(
+            s.execute(
+                "solid.split_body",
+                &json!({
+                    "body": "Block", "trim_planes": planes, "trim_piece": {"sides": [true, false]}
+                })
+            )
+            .is_err()
+        );
+        assert_eq!(s.doc.features.len(), before);
+        assert!(rel(volume(&mut s), 200.0) < 1e-9);
+        run(
+            &mut s,
+            "solid.split_body",
+            json!({
+                "body": "Block", "trim_planes": planes, "trim_piece": {"sides": [positive]}
+            }),
+        );
+        assert_eq!(s.doc.features.len(), before + 1);
+        assert!(rel(volume(&mut s), expected) < 1e-9);
+    }
+}
+
 /// Split Body by a face of another body (its surface extended): a box cut by a cylinder's
 /// side into the core and the rest; volumes add up exactly.
 #[test]
@@ -6397,6 +6507,71 @@ fn split_body_redefine_resolves_the_active_components_split_name() {
     assert!((named.min.x - 34.0).abs() < 1e-6 && (named.max.x - 40.0).abs() < 1e-6, "{named:?}");
 }
 
+#[test]
+fn split_body_saved_planes_only_refer_to_the_trim_being_edited() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 4, "height": 5, "body_name": "Block"}));
+    let reuse = json!({"body": "Block", "trim_planes": [{"saved_plane": 0}]});
+    assert!(s.execute("solid.split_body", &reuse).is_err());
+    let trim = run(
+        &mut s,
+        "solid.split_body",
+        json!({"body": "Block", "trim_planes": [{"origin": [3,0,0], "normal": [1,0,0]}], "trim_piece": {"sides": [true]}}),
+    );
+    let before = s.doc.to_json();
+    for invalid in [json!({"saved_plane": 1}), json!({"saved_plane": -1}), json!({"saved_plane": 0, "normal": [1,0,0]})] {
+        let params = json!({"body": "Block", "trim_planes": [invalid]});
+        let edit = json!({"feature": trim["feature"], "command": "solid.split_body", "params": params});
+        assert!(s.execute("timeline.redefine", &edit).is_err());
+        assert_eq!(s.doc.to_json(), before);
+    }
+}
+
+#[test]
+fn split_body_plane_trim_resolves_world_planes_on_a_placed_part() {
+    for edit_in_part in [false, true] {
+        let mut s = Session::default();
+        let (component, occurrence) = block_in_component(&mut s);
+        run(&mut s, "occurrence.ground", json!({"occurrence": occurrence, "grounded": false}));
+        run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "translate": [30, 0, 0], "capture": true}));
+        if edit_in_part {
+            run(&mut s, "component.activate", json!({"component": component}));
+        }
+        let split = run(
+            &mut s,
+            "solid.split_body",
+            json!({
+                "body": "Block", "trim_planes": [{"origin": [34, 0, 0], "normal": [1, 0, 0]}], "trim_piece": {"sides": [true]}
+            }),
+        );
+        let params = json!({"body": "Block", "trim_planes": [{"saved_plane": 0}], "trim_piece": {"sides": [true]}});
+        run(&mut s, "timeline.redefine", json!({"feature": split["feature"], "command": "solid.split_body", "params": params}));
+        assert_eq!(body_components(&s), [("Block".to_string(), component)]);
+        let world = s.world_state().unwrap();
+        let bounds = world.body("Block").unwrap().mesh().bounds();
+        assert!((bounds.min.x - 34.0).abs() < 1e-6 && (bounds.max.x - 40.0).abs() < 1e-6, "{bounds:?}");
+    }
+}
+
+#[test]
+fn split_body_plane_trim_maps_object_expression_origins() {
+    let mut s = Session::default();
+    let (component, occurrence) = block_in_component(&mut s);
+    run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "translate": [30, 0, 0], "capture": true, "move_grounded": true}));
+    run(&mut s, "component.activate", json!({"component": component}));
+    run(
+        &mut s,
+        "solid.split_body",
+        json!({
+            "body": "Block",
+            "trim_planes": [{"origin": {"x": "34 mm", "y": "0 mm", "z": "0 mm"}, "normal": [1, 0, 0]}],
+            "trim_piece": {"sides": [true]}
+        }),
+    );
+    let kept = s.world_state().unwrap().body("Block").unwrap().body.exact_bounds().unwrap();
+    assert!((kept.min.x - 34.0).abs() < 1e-6 && (kept.max.x - 40.0).abs() < 1e-6, "{kept:?}");
+}
+
 /// #29393: a cut made in the root that keeps what it takes from a body of a placed part, in two
 /// pieces: each piece is a body of the part, shown where the material was. The 10 mm block is
 /// shown at x 30..40; two 2 × 2 holes through it, at x 31..33 and 36..38, keep 2 × 2 × 10 = 40 mm³
@@ -6705,6 +6880,67 @@ fn components_export_as_step_assembly() {
         .collect();
     assert_eq!(xs.len(), 2);
     assert!(((xs[0] - xs[1]).abs() - 20.0).abs() < 1e-6, "{xs:?}");
+}
+
+#[cfg(feature = "solidcore")]
+/// #31153: `instance_suffix: false` omits the `:1`, `:2` occurrence index suffix on exported STEP
+/// assembly occurrence names while preserving clean base names (including component names that
+/// themselves contain `:n`), keeping `:n` as the default.
+#[test]
+fn step_assembly_export_can_omit_occurrence_instance_suffix() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 5, "name": "Plate"}));
+    run(&mut s, "component.create", json!({"name": "Pin"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 10, "base": [5, 5, 5]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.copy", json!({"component": "Pin", "translate": [20, 0, 0]}));
+    run(&mut s, "component.create", json!({"name": "Ratio 2:1"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4}));
+
+    let dir = tempfile::tempdir().unwrap();
+    let default_path = dir.path().join("default.step");
+    let clean_path = dir.path().join("clean.step");
+    let via_export = dir.path().join("via-export.step");
+
+    run(&mut s, "file.export_step", json!({"path": default_path}));
+    let default_text = std::fs::read_to_string(&default_path).unwrap();
+    assert!(default_text.contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE('Pin:1','Pin:1',"), "{default_text}");
+    assert!(default_text.contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE('Pin:2','Pin:2',"), "{default_text}");
+    assert!(default_text.contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE('Ratio 2:1:1','Ratio 2:1:1',"), "{default_text}");
+
+    run(&mut s, "file.export_step", json!({"path": clean_path, "instance_suffix": false}));
+    let clean_text = std::fs::read_to_string(&clean_path).unwrap();
+    assert_eq!(clean_text.matches("NEXT_ASSEMBLY_USAGE_OCCURRENCE('Pin','Pin',").count(), 2, "{clean_text}");
+    assert!(!clean_text.contains("Pin:1") && !clean_text.contains("Pin:2"), "{clean_text}");
+    assert!(clean_text.contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE('Ratio 2:1','Ratio 2:1',"), "{clean_text}");
+    assert!(!clean_text.contains("Ratio 2:1:1"), "{clean_text}");
+
+    // `file.export` honours `instance_suffix` for STEP (both native and cadmpeg writers) and ignores it for non-STEP formats.
+    run(&mut s, "file.export", json!({"path": via_export, "instance_suffix": false}));
+    let export_text = std::fs::read_to_string(&via_export).unwrap();
+    assert_eq!(export_text.matches("NEXT_ASSEMBLY_USAGE_OCCURRENCE('Pin','Pin',").count(), 2, "{export_text}");
+    let cadmpeg_default = dir.path().join("cadmpeg-default.step");
+    let cadmpeg_clean = dir.path().join("cadmpeg-clean.step");
+    run(&mut s, "file.export", json!({"path": cadmpeg_default, "writer": "cadmpeg"}));
+    let cadmpeg_default_text = std::fs::read_to_string(&cadmpeg_default).unwrap();
+    assert!(cadmpeg_default_text.contains("Pin:1") && cadmpeg_default_text.contains("Pin:2"), "{cadmpeg_default_text}");
+    run(&mut s, "file.export", json!({"path": cadmpeg_clean, "writer": "cadmpeg", "instance_suffix": false}));
+    let cadmpeg_clean_text = std::fs::read_to_string(&cadmpeg_clean).unwrap();
+    assert!(!cadmpeg_clean_text.contains("Pin:1") && !cadmpeg_clean_text.contains("Pin:2"), "{cadmpeg_clean_text}");
+    assert!(cadmpeg_clean_text.contains("Ratio 2:1") && !cadmpeg_clean_text.contains("Ratio 2:1:1"), "{cadmpeg_clean_text}");
+    let bad_err = s.execute("file.export_step", &json!({"path": clean_path, "instance_suffix": "no"})).unwrap_err().to_string();
+    assert!(bad_err.contains("instance_suffix"), "{bad_err}");
+    let products_path = dir.path().join("products-refused.step");
+    std::fs::write(&products_path, b"keep").unwrap();
+    let products_params = json!({"path": products_path, "structure": "products", "instance_suffix": false});
+    let products_err = s.execute("file.export_step", &products_params).unwrap_err().to_string();
+    assert!(products_err.contains("structure") && products_err.contains("instance_suffix"), "{products_err}");
+    assert_eq!(std::fs::read(&products_path).unwrap(), b"keep");
+    run(&mut s, "file.export", json!({"path": dir.path().join("part.obj"), "instance_suffix": "no"}));
+
+    // The clean STEP assembly still round-trips with every body and both placements intact.
+    let imp = solidcraft_kernel::step_import(&clean_text).unwrap();
+    assert_eq!(imp.bodies.len(), 4);
 }
 
 #[cfg(feature = "solidcore")]
