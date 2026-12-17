@@ -61,6 +61,7 @@ use serde_json::Value;
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::cell::Projection;
 use solidcraft_geom::drawing_sheet::{self, DrawingBorderProfile};
+use solidcraft_geom::drawing_view::Scale;
 use solidcraft_geom::paper::line::LineGroup;
 use solidcraft_geom::revision::{RevisionRecord, Tag};
 use solidcraft_geom::title_block::{TitleBlock, TitleBlockLayout};
@@ -82,6 +83,7 @@ pub mod cutting_line;
 pub mod dimension;
 pub mod fields;
 mod fill;
+pub mod flat_ref;
 pub mod fold;
 pub mod gdt;
 pub mod hardware_callout;
@@ -382,6 +384,10 @@ pub struct Sheet {
     /// The resolution its pictures (its shaded views) are rendered at, in dots per inch.
     #[serde(default = "default_dpi")]
     pub dpi: f64,
+    /// The scale its views draw at, each that has none of its own ([`Drawing::resolve_view`]): with
+    /// none, each base and flat pattern view on it has its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<Scale>,
     /// The component the sheet documents, which its title block reads.
     pub documents: Option<SheetComponent>,
     #[serde(default)]
@@ -570,6 +576,7 @@ impl Drawing {
             title_block: None,
             title_block_overrides: BTreeMap::new(),
             dpi: DEFAULT_DPI,
+            scale: None,
             documents: None,
             excluded: Excluded::default(),
             line_group: None,
@@ -1592,7 +1599,7 @@ impl Drawing {
                         point(p, old, new);
                     }
                 }
-                K::Cylinder { face } | K::Sphere { face } | K::Cone { face } => name(&mut face.body, old, new),
+                K::Cylinder { face } | K::Sphere { face } | K::Cone { face } | K::Torus { face } => name(&mut face.body, old, new),
                 K::Faces { a, b, .. } => {
                     name(&mut a.body, old, new);
                     name(&mut b.body, old, new);
@@ -1601,6 +1608,7 @@ impl Drawing {
                     name(&mut a.face.body, old, new);
                     name(&mut b.face.body, old, new);
                 }
+                K::FlatDistance { body, .. } | K::FlatLength { body, .. } | K::FlatRadial { body, .. } => name(body, old, new),
             }
         }
         for b in self.balloons.iter_mut() {
