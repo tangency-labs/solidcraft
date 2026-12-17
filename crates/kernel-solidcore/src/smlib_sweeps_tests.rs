@@ -268,6 +268,27 @@ fn a_twisted_sweep_makes_the_stations_its_fit_needs() {
     );
 }
 
+/// A twist too fast for the most stations a sweep takes is refused, naming the twist, rather
+/// than built short of its volume: a billion radians (half turns between stations), and 400
+/// radians (which the stations follow, but not to a millionth). Six turns, also at the most
+/// stations, still build.
+#[test]
+fn a_twist_past_what_the_stations_follow_is_refused() {
+    let quarter = |r: f64| [crate::PathSeg::Arc { center: Vec3::ZERO, axis: Vec3::Z, a: Vec3::new(r, 0.0, 0.0), angle: FRAC_PI_2 }];
+    // The plane square to the path's start, at it.
+    let plane = |r: f64| Plane { origin: Vec3::new(r, 0.0, 0.0), x: Vec3::X, y: Vec3::Z };
+    let square = |h: f64| region(Loop2::polygon(&[Vec2::new(-h, -h), Vec2::new(h, -h), Vec2::new(h, h), Vec2::new(-h, h)]));
+    for twist in [1e9, 400.0] {
+        let ctl = crate::SweepOptions { twist, ..Default::default() };
+        let err = smlib_sweeps::sweep_controlled(&plane(30.0), &numbered(&square(2.0)), &quarter(30.0), &ctl).map(|_| ()).unwrap_err();
+        let degrees = format!("a twist of {:.0}°", f64::to_degrees(twist));
+        assert!(err.to_string().contains(&degrees), "{twist}: {err}");
+    }
+    let ctl = crate::SweepOptions { twist: 12.0 * PI, ..Default::default() };
+    let b = smlib_sweeps::sweep_controlled(&plane(25.0), &numbered(&square(4.0)), &quarter(25.0), &ctl).unwrap();
+    close(volume(&b), 64.0 * 25.0 * FRAC_PI_2, 1e-6, "twisted six turns at the most stations");
+}
+
 /// A half turn carries the square's smooth knot across the side of the stock.
 #[test]
 fn a_twisted_sweep_cut_passes_the_decoded_body_check() {
