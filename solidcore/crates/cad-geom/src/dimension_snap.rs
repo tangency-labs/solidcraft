@@ -276,8 +276,7 @@ fn outline_reach(outline: &[Seg2], unit: Vec2, lo: f64, hi: f64, side: f64) -> O
             Seg2::Line { a, b } => vec![a, b],
             _ => crate::sketch::seg_polyline(seg, OUTLINE_CHORD_MM),
         };
-        for pair in points.windows(2) {
-            let (p, q) = (pair[0], pair[1]);
+        for (&p, &q) in points.iter().zip(points.iter().skip(1)) {
             let (u, v) = (p.dot(unit), q.dot(unit));
             if !(p.is_finite() && q.is_finite()) {
                 continue;
