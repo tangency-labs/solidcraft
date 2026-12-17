@@ -1043,15 +1043,12 @@ impl ContactGeometry {
             *work += cost;
             return Ok(depth);
         }
-        let Some((pa, pb)) = solidcraft_kernel::penetration_pair(&ba.body, fa, &bb.body, fb, tol)? else {
-            return Ok(ContactDepth { lower: 0.0, upper: tol, tolerance: tol });
-        };
         let allowed = budget.saturating_sub(*work);
         let mut remaining = allowed;
-        #[cfg(test)]
-        MEASURED.with(|c| c.set(c.get() + usize::from(allowed > 0)));
-        let depth = solidcraft_kernel::penetration(&pa, &pb, tol, &mut remaining);
+        let depth = solidcraft_kernel::penetration_at(&ba.body, fa, &bb.body, fb, tol, &mut remaining);
         let cost = allowed.saturating_sub(remaining);
+        #[cfg(test)]
+        MEASURED.with(|c| c.set(c.get() + usize::from(cost > 0)));
         *work += cost;
         let depth = match depth? {
             Penetration::Bracket([lower, upper]) => ContactDepth { lower, upper, tolerance: tol },

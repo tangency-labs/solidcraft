@@ -838,13 +838,15 @@ pub fn apart(_a: &Body, _b: &Body) -> Result<bool> {
     refused("apart")
 }
 
-/// Depth of B-rep overlap. The stub kernel refuses the measurement.
-pub fn penetration(_a: &Body, _b: &Body, _tol: f64, _remaining: &mut usize) -> Result<Penetration> {
-    refused("penetration")
-}
-
-/// Place two bodies for a depth query. The stub kernel refuses the measurement.
-pub fn penetration_pair(_a: &Body, _a_frame: &[[f64; 4]; 4], _b: &Body, _b_frame: &[[f64; 4]; 4], _tol: f64) -> Result<Option<(Body, Body)>> {
+/// Depth of overlap of two placed B-reps. The stub kernel refuses the measurement.
+pub fn penetration_at(
+    _a: &Body,
+    _a_frame: &[[f64; 4]; 4],
+    _b: &Body,
+    _b_frame: &[[f64; 4]; 4],
+    _tol: f64,
+    _remaining: &mut usize,
+) -> Result<Penetration> {
     refused("penetration")
 }
 

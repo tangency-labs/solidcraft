@@ -612,9 +612,19 @@ pub fn interiors_disjoint(a: &Body, b: &Body) -> Option<bool> {
     ops_a.interiors_disjoint(ops_b).ok().flatten()
 }
 
-/// Place solids for a penetration query if their conservative boxes meet.
-/// Refuses a placement whose bounds cannot be represented.
-pub fn penetration_pair(a: &Body, a_frame: &[[f64; 4]; 4], b: &Body, b_frame: &[[f64; 4]; 4], tol: f64) -> Result<Option<(Body, Body)>> {
+/// Bound the penetration of two placed solids. The box check distinguishes
+/// separation from shallow overlap before moving either solid.
+pub fn penetration_at(
+    a: &Body,
+    a_frame: &[[f64; 4]; 4],
+    b: &Body,
+    b_frame: &[[f64; 4]; 4],
+    tol: f64,
+    remaining: &mut usize,
+) -> Result<Penetration> {
+    if !(tol.is_finite() && tol > 0.0) {
+        return Err(KernelError::Invalid("contact tolerance must be finite and positive".into()));
+    }
     // Cancel their common translation before moving the solids. At a distant
     // placement the rounded world coordinates can lose a small clearance.
     let [x, y, z, _] = a_frame[3];
@@ -627,15 +637,20 @@ pub fn penetration_pair(a: &Body, a_frame: &[[f64; 4]; 4], b: &Body, b_frame: &[
         Ok(Aabb3 { min: Vec3::from(lo), max: Vec3::from(hi) }.inflated(2.0 * body.tolerance()))
     };
     let (aabb, bbb) = (bounds(a, &a_frame)?, bounds(b, &b_frame)?);
-    if !aabb.meets(&bbb) || !aabb.may_penetrate(&bbb, tol) {
-        return Ok(None);
+    if !aabb.meets(&bbb) {
+        return Ok(Penetration::Bracket([0.0, 0.0]));
     }
-    Ok(Some((crate::transform_matrix(a, a_frame)?, crate::transform_matrix(b, b_frame)?)))
+    if !aabb.may_penetrate(&bbb, tol) {
+        return Ok(Penetration::Bracket([0.0, tol]));
+    }
+    let a = crate::transform_matrix(a, a_frame)?;
+    let b = crate::transform_matrix(b, b_frame)?;
+    penetration(&a, &b, tol, remaining)
 }
 
 /// Deepest penetration of either boundary inside the other body, on the trimmed faces.
 /// The caller interprets the returned bracket at its tolerance. A mesh body returns an error.
-pub fn penetration(a: &Body, b: &Body, tol: f64, remaining: &mut usize) -> Result<Penetration> {
+fn penetration(a: &Body, b: &Body, tol: f64, remaining: &mut usize) -> Result<Penetration> {
     crate::guard("penetration", || {
         if let (Some(ha), Some(hb)) = (a.held_body(), b.held_body())
             && ha.backend() == hb.backend()
