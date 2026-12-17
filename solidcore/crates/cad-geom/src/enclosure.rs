@@ -38,6 +38,22 @@ pub fn hold_ball(b: &mut Aabb3, center: Vec3, radius: f64) -> Option<()> {
     hold_point(b, center + reach)
 }
 
+/// Grows `b` by the torus about `center`, its axis any way round: it lies in the ball whose radius
+/// is the sum of its two radii.
+#[must_use]
+pub fn hold_torus(b: &mut Aabb3, center: Vec3, major: f64, minor: f64) -> Option<()> {
+    hold_ball(b, center, major.abs() + minor.abs())
+}
+
+/// Grows `b` by the line `start + (end - start) t` for `t` from `lo` to `hi`: each coordinate runs
+/// between its values at the two.
+#[must_use]
+pub fn hold_line(b: &mut Aabb3, [start, end]: [Vec3; 2], lo: f64, hi: f64) -> Option<()> {
+    let d = end - start;
+    hold_point(b, start + d * lo)?;
+    hold_point(b, start + d * hi)
+}
+
 /// Grows `b` by the conic `center + r0 cos t x + r1 sin t y`: coordinate `i` is within
 /// `|x_i| |r0| + |y_i| |r1|` of the centre's, and within `max(|r0|, |r1|)` once `x` and `y` are
 /// orthonormal (a rigid move makes them so); the box takes the larger of the two.
@@ -150,5 +166,17 @@ mod tests {
         assert_eq!(b.min, Vec3::new(-1.0, -2.0, -2.0));
         assert_eq!(b.max, Vec3::new(3.0, 2.0, 2.0));
         assert_eq!(hold_ball(&mut b, Vec3::ZERO, f64::INFINITY), None);
+    }
+
+    #[test]
+    fn a_line_is_held_past_its_ends_and_a_torus_by_its_outer_ball() {
+        let mut b = Aabb3::EMPTY;
+        let ends = [Vec3::new(1.0, 0.0, 0.0), Vec3::new(3.0, 0.0, -1.0)];
+        hold_line(&mut b, ends, -0.5, 2.0).unwrap();
+        assert_eq!(b.min, Vec3::new(0.0, 0.0, -2.0));
+        assert_eq!(b.max, Vec3::new(5.0, 0.0, 0.5));
+        let mut b = Aabb3::EMPTY;
+        hold_torus(&mut b, Vec3::ZERO, 8.0, -2.0).unwrap();
+        assert_eq!(b.max, Vec3::new(10.0, 10.0, 10.0));
     }
 }

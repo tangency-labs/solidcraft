@@ -5,7 +5,8 @@
 //! ([`cad_geom::enclosure`]).
 
 use cad_geom::enclosure::{
-    hold_ball, hold_box, hold_conic, hold_point, hold_weighted, slack, within_domain,
+    hold_ball, hold_box, hold_conic, hold_line, hold_point, hold_torus, hold_weighted, slack,
+    within_domain,
 };
 use cad_geom::Aabb3;
 use solidcore_record::brep::blend::BlendDefinition;
@@ -111,7 +112,7 @@ pub fn stored_form_bound(surface: &Surface) -> Option<f64> {
             BlendDefinition::ExactRound(_) => Some(0.0),
             BlendDefinition::Procedural(r) => stored(r.bound),
             BlendDefinition::Offset(r) => stored(r.bound),
-            _ => None,
+            BlendDefinition::BlendOffset(_) => None,
         },
         Surface::Sweep { definition } => stored(definition.bound),
         _ => Some(0.0),
@@ -173,7 +174,7 @@ fn hold_face(face: &Face, b: &mut Aabb3) -> Option<()> {
             major_radius,
             minor_radius,
             ..
-        } => hold_ball(b, v3(frame.origin), major_radius.abs() + minor_radius.abs()),
+        } => hold_torus(b, v3(frame.origin), *major_radius, *minor_radius),
         Surface::Spline { .. } | Surface::RationalSpline { .. } => {
             hold_box(b, &spline_box(&face.surface, face.domain)?)
         }
@@ -221,11 +222,7 @@ fn hold_curve(c: &Curve, [t0, t1]: [f64; 2], b: &mut Aabb3) -> Option<()> {
     let (lo, hi) = (t0.min(t1), t0.max(t1));
     let axes = |frame: &Frame| [v3(frame.x_axis), v3(frame.y_axis)];
     match c {
-        Curve::Line { start, end } => {
-            let (s, d) = (v3(*start), v3(*end) - v3(*start));
-            hold_point(b, s + d * lo)?;
-            hold_point(b, s + d * hi)
-        }
+        Curve::Line { start, end } => hold_line(b, [v3(*start), v3(*end)], lo, hi),
         Curve::Circle { frame, radius } => {
             hold_conic(b, v3(frame.origin), axes(frame), [*radius, *radius])
         }
