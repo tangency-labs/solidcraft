@@ -18,6 +18,7 @@ use crate::curve::curve::{Curve, CurveKind};
 use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::attribute::{ids, Attribute, AttributeValue, Behavior};
 use crate::geom::axis2_placement::Axis2Placement;
+use crate::geom::certified;
 use crate::geom::extent3d::Extent3d;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
@@ -451,11 +452,17 @@ fn same_surface(a: &AnalyticSupport, b: &AnalyticSupport, tol: f64) -> bool {
 /// that [`farthest_points`] finds, where their tight boxes, along an axis, say that nothing of
 /// them reaches past it by more than the body's tolerance. `None` along any other way, also one
 /// that leans off an axis by so little that only a long tool shows it, and where the boxes reach
-/// farther than those points (a box may be loose where its solve fails).
+/// farther than those points (a box may be loose where its solve fails). Both tests count the
+/// rounding of their own sums, so a size named is one the exact values also give.
 fn reach_of(k: &Kernel, m: &Moved<'_>, tools: &mut [Brep]) -> Result<Option<f64>> {
     let w = m.way;
+    // The rounding of `(p - origin) . w` for a unit `w`: the difference rounds by one unit in
+    // each component, the dot by `gamma_3` of its terms, within `gamma_5` of their size.
+    let size_of = |p: Point3| p.x.abs() + p.y.abs() + p.z.abs();
+    let along_rounding = |p: Point3| certified::gamma(5) * (size_of(p) + size_of(m.origin));
     let mut far: Option<f64> = None;
     let mut near: Option<f64> = None;
+    let mut rounding = 0.0_f64;
     for tool in tools.iter_mut() {
         let options = BoundingBoxOptions {
             tight: true,
@@ -465,29 +472,42 @@ fn reach_of(k: &Kernel, m: &Moved<'_>, tools: &mut [Brep]) -> Result<Option<f64>
         let extent = calculate_bounding_box(k, &*tool, options)?;
         // The tool touches its box's side across the main axis of the way, somewhere on it: the
         // box's farthest corner lies past that point by at most its size along the other two.
-        let size = extent.max() - extent.min();
+        let (lo, hi) = (extent.min(), extent.max());
+        let size = hi - lo;
+        // Each side rounds by one unit of its ends, the sum of two products by `gamma_2` more.
+        let span = Vec3::new(
+            lo.x.abs() + hi.x.abs(),
+            lo.y.abs() + hi.y.abs(),
+            lo.z.abs() + hi.z.abs(),
+        );
         let (x, y, z) = (w.x.abs(), w.y.abs(), w.z.abs());
-        let past = if x >= y && x >= z {
-            y * size.y + z * size.z
+        let (past, reach) = if x >= y && x >= z {
+            (y * size.y + z * size.z, y * span.y + z * span.z)
         } else if y >= z {
-            x * size.x + z * size.z
+            (x * size.x + z * size.z, x * span.x + z * span.z)
         } else {
-            x * size.x + y * size.y
+            (x * size.x + y * size.y, x * span.x + y * span.y)
         };
-        let told = past <= m.tol;
+        let told = past + certified::gamma(4) * reach <= m.tol;
         if !told {
             return Ok(None);
         }
         for c in extent.corners() {
             let along = (c - m.origin).dot(w);
+            rounding = rounding.max(along_rounding(c));
             far = Some(far.map_or(along, |f| f.max(along)));
         }
         for p in farthest_points(k, tool, w, m.tol)? {
             let along = (p - m.origin).dot(w);
+            rounding = rounding.max(along_rounding(p));
             near = Some(near.map_or(along, |f| f.max(along)));
         }
     }
-    Ok(near.filter(|&n| far.is_some_and(|f| f - n <= m.tol)))
+    // Both ends may be off by `rounding`, their difference by one unit more.
+    let within = |f: f64, n: f64| {
+        f - n + 2.0 * rounding + certified::gamma(1) * (f.abs() + n.abs()) <= m.tol
+    };
+    Ok(near.filter(|&n| far.is_some_and(|f| within(f, n))))
 }
 
 /// Points of `b` among which its farthest the way `w` lies wherever it lies on a vertex, on an
