@@ -204,7 +204,8 @@ impl TrackpadCoast {
 /// horizontal pans). Only point input brackets; line/page input always zooms.
 /// With `scroll` telling the two gestures apart (Shift + two fingers orbits in
 /// Fusion, bare two fingers orbit in Blender), `coast` ends the inertia when
-/// the modifiers change.
+/// the modifiers change. `level_key` (#29141) is held beside the gesture's own modifier, not
+/// instead of it: Shift + Alt + two fingers still orbits in Fusion when Alt keeps the view level.
 pub(crate) fn immediate_wheel(
     input: &egui::InputState,
     options: egui::InputOptions,
@@ -214,6 +215,7 @@ pub(crate) fn immediate_wheel(
     coast: &mut TrackpadCoast,
     scroll: crate::prefs::TrackpadScroll,
     zoom_modifier: Option<egui::Modifiers>,
+    level_key: crate::prefs::FreeOrbitKey,
 ) -> RawWheel {
     let mut out = RawWheel {
         zoom: 0.0,
@@ -285,7 +287,8 @@ pub(crate) fn immediate_wheel(
             out.modifier_zoom += points.y;
             continue;
         }
-        let shift = modifiers.shift && !modifiers.ctrl && !modifiers.command && !modifiers.alt;
+        let own = level_key.released(*modifiers);
+        let shift = own.shift && !own.ctrl && !own.command && !own.alt;
         // The gesture the preset gives this scroll: orbiting or panning.
         let orbit = scroll.orbits(shift);
         if point && *gesture && !coast.moves(orbit) && scroll.modes_differ() {
@@ -1140,6 +1143,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     let scroll_mode = if trackpad_pan { app.preferences.trackpad_scroll() } else { crate::prefs::TrackpadScroll::Pans };
     let trackpad_orbit = scroll_mode.modes_differ();
     let zoom_modifier = app.preferences.trackpad_zoom_modifier.modifiers();
+    let level_key = crate::prefs::level_key::active(app);
     let viewport = &mut app.viewport;
     let raw = ui.input(|i| {
         immediate_wheel(
@@ -1151,6 +1155,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
             &mut viewport.trackpad_coast,
             scroll_mode,
             zoom_modifier,
+            level_key.modifier(),
         )
     });
     if raw.modifier_scroll {
@@ -1231,7 +1236,10 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
         app.cancel_view_animation();
         app.viewport.orbit_free = None;
         let sign = crate::prefs::orbit_sign(app);
+        // The Keep level key works in a two-finger orbit as in a mouse drag (#29141).
+        app.viewport.orbit_level = !ui.ctx().text_edit_focused() && level_key.held(app, ui.input(|i| i.modifiers));
         orbit(app, rect, sign * f64::from(orbit_points.x), sign * f64::from(orbit_points.y), hover);
+        app.viewport.orbit_level = false;
     }
     // A two-finger twist on the trackpad turns the view about the world's up axis (#6286).
     // The OS does not send a rotation on every frame of a slow twist, so the twist's cursor pivot
@@ -1583,7 +1591,8 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
             };
         decide_orbit_flip(app, button, mods);
         decide_orbit_roll(app, button, mods);
-        decide_orbit_level(app, button, mods);
+        let level_held = !ui.ctx().text_edit_focused() && level_key.held(app, ui.input(|i| i.modifiers));
+        decide_orbit_level(app, level_key, level_held, button, mods);
         if app.viewport.orbit_roll == Some(true) {
             // A dial: the cursor isn't wrapped, which would jump it across the centre.
             let now = ui.input(|i| i.pointer.latest_pos());
@@ -3030,13 +3039,16 @@ fn decide_orbit_roll(app: &mut SolveApp, button: Option<crate::prefs::NavButton>
 /// Decides, at every frame of a mouse orbit drag, whether the `level_key` is held now (#29141):
 /// while it is, a free orbit keeps the horizon level ([`orbit_camera_styled`]); let go, the drag
 /// is a free orbit again. Unlike the free-orbit and Roll keys this follows the key at each moment,
-/// whatever `nav_drag_keeps_mode` says. A key the binding needs for the orbit does nothing, and so
-/// does a Keep level key that is also the free-orbit or the Roll key.
-fn decide_orbit_level(app: &mut SolveApp, button: Option<crate::prefs::NavButton>, mods: egui::Modifiers) {
-    use crate::prefs::FreeOrbitKey;
-    let key = FreeOrbitKey::level_of(app);
-    let taken = key == FreeOrbitKey::of(app) || key == FreeOrbitKey::roll_of(app);
-    app.viewport.orbit_level = !taken && spare_orbit_key(app, key, button, mods);
+/// whatever `nav_drag_keeps_mode` says. A modifier the binding needs for the orbit does nothing.
+fn decide_orbit_level(
+    app: &mut SolveApp,
+    key: crate::prefs::level_key::LevelKey,
+    held: bool,
+    button: Option<crate::prefs::NavButton>,
+    mods: egui::Modifiers,
+) {
+    let modifier = key.modifier();
+    app.viewport.orbit_level = held && (modifier == crate::prefs::FreeOrbitKey::Off || spare_orbit_key(app, modifier, button, mods));
 }
 
 /// Pointer travel (points) from the roll's centre inside which a roll drag turns nothing: so close,
@@ -3240,6 +3252,7 @@ mod tests {
                 &mut Default::default(),
                 crate::prefs::TrackpadScroll::Pans,
                 Some(egui::Modifiers::COMMAND),
+                crate::prefs::FreeOrbitKey::Off,
             ),
             events,
         )
@@ -3262,12 +3275,31 @@ mod tests {
         let mut coast = super::TrackpadCoast::default();
         let mut input = egui::InputState::default();
         input.events = vec![event(egui::TouchPhase::Start, egui::MouseWheelUnit::Point), event(egui::TouchPhase::Move, egui::MouseWheelUnit::Point)];
-        super::immediate_wheel(&input, options, 600.0, &mut gesture, &mut bracketed, &mut coast, crate::prefs::TrackpadScroll::ShiftOrbits, None);
+        super::immediate_wheel(
+            &input,
+            options,
+            600.0,
+            &mut gesture,
+            &mut bracketed,
+            &mut coast,
+            crate::prefs::TrackpadScroll::ShiftOrbits,
+            None,
+            crate::prefs::FreeOrbitKey::Off,
+        );
         assert!(gesture && bracketed, "the pixel scroll opened a bracket");
         let mut input = egui::InputState::default();
         input.events = vec![event(egui::TouchPhase::Move, egui::MouseWheelUnit::Line)];
-        let raw =
-            super::immediate_wheel(&input, options, 600.0, &mut gesture, &mut bracketed, &mut coast, crate::prefs::TrackpadScroll::ShiftOrbits, None);
+        let raw = super::immediate_wheel(
+            &input,
+            options,
+            600.0,
+            &mut gesture,
+            &mut bracketed,
+            &mut coast,
+            crate::prefs::TrackpadScroll::ShiftOrbits,
+            None,
+            crate::prefs::FreeOrbitKey::Off,
+        );
         assert!(!gesture && !bracketed, "the wheel's notch closes it");
         assert_ne!(raw.zoom, 0.0, "and still zooms");
     }
@@ -3290,19 +3322,49 @@ mod tests {
 
         let mut input = egui::InputState::default();
         input.events = vec![event(egui::TouchPhase::Start, egui::MouseWheelSource::Trackpad)];
-        super::immediate_wheel(&input, options, 600.0, &mut gesture, &mut bracketed, &mut coast, crate::prefs::TrackpadScroll::ShiftOrbits, None);
+        super::immediate_wheel(
+            &input,
+            options,
+            600.0,
+            &mut gesture,
+            &mut bracketed,
+            &mut coast,
+            crate::prefs::TrackpadScroll::ShiftOrbits,
+            None,
+            crate::prefs::FreeOrbitKey::Off,
+        );
         assert!(gesture && bracketed, "the gesture starts inside its bracket");
 
         // A move in the middle of the gesture keeps the bracket open.
         let mut input = egui::InputState::default();
         input.events = vec![event(egui::TouchPhase::Move, egui::MouseWheelSource::Trackpad)];
-        super::immediate_wheel(&input, options, 600.0, &mut gesture, &mut bracketed, &mut coast, crate::prefs::TrackpadScroll::ShiftOrbits, None);
+        super::immediate_wheel(
+            &input,
+            options,
+            600.0,
+            &mut gesture,
+            &mut bracketed,
+            &mut coast,
+            crate::prefs::TrackpadScroll::ShiftOrbits,
+            None,
+            crate::prefs::FreeOrbitKey::Off,
+        );
         assert!(bracketed, "the bracket stays open between the moves");
 
         // Its End closes the gesture and the bracket.
         let mut input = egui::InputState::default();
         input.events = vec![event(egui::TouchPhase::End, egui::MouseWheelSource::Trackpad)];
-        super::immediate_wheel(&input, options, 600.0, &mut gesture, &mut bracketed, &mut coast, crate::prefs::TrackpadScroll::ShiftOrbits, None);
+        super::immediate_wheel(
+            &input,
+            options,
+            600.0,
+            &mut gesture,
+            &mut bracketed,
+            &mut coast,
+            crate::prefs::TrackpadScroll::ShiftOrbits,
+            None,
+            crate::prefs::FreeOrbitKey::Off,
+        );
         assert!(!gesture && !bracketed, "the End closes the gesture and its bracket");
     }
 
@@ -3325,7 +3387,17 @@ mod tests {
             let ctx = egui::Context::default();
             let mut input = egui::InputState::default();
             input.events = vec![event(egui::TouchPhase::Start, egui::Modifiers::NONE)];
-            super::immediate_wheel(&input, options, 600.0, &mut gesture, &mut bracketed, &mut coast, crate::prefs::TrackpadScroll::ShiftOrbits, None);
+            super::immediate_wheel(
+                &input,
+                options,
+                600.0,
+                &mut gesture,
+                &mut bracketed,
+                &mut coast,
+                crate::prefs::TrackpadScroll::ShiftOrbits,
+                None,
+                crate::prefs::FreeOrbitKey::Off,
+            );
             assert!(gesture && bracketed);
             let raw = egui::RawInput {
                 events: vec![event(egui::TouchPhase::Move, end_mods), event(egui::TouchPhase::End, end_mods)],
@@ -3359,6 +3431,7 @@ mod tests {
                 &mut coast,
                 crate::prefs::TrackpadScroll::ShiftOrbits,
                 None,
+                crate::prefs::FreeOrbitKey::Off,
             );
             assert!(!gesture && !bracketed, "the End closes the gesture (claimed: {claimed})");
             assert_eq!(raw.pan, egui::Vec2::ZERO, "a claimed wheel moves nothing");
@@ -3402,6 +3475,7 @@ mod tests {
                             &mut Default::default(),
                             crate::prefs::TrackpadScroll::ShiftOrbits,
                             chosen,
+                            crate::prefs::FreeOrbitKey::Off,
                         );
                         let expected = match chosen {
                             Some(m) if m == M::COMMAND => [M::COMMAND, M::CTRL | M::COMMAND, M::MAC_CMD | M::COMMAND].contains(&held),
@@ -3454,6 +3528,7 @@ mod tests {
                     &mut Default::default(),
                     crate::prefs::TrackpadScroll::Pans,
                     Some(Modifiers::COMMAND),
+                    crate::prefs::FreeOrbitKey::Off,
                 );
                 assert_eq!(wheel.zoom != 0.0, zooms, "{mode:?} {modifiers:?}");
                 assert_eq!(gesture, !zooms, "{mode:?} {modifiers:?}");
@@ -4721,6 +4796,63 @@ mod tests {
         assert!((plain.app.cam.roll - h.app.cam.roll).abs() < 1e-12, "and keeps its roll as before");
     }
 
+    /// #29141: the Keep level key works in a trackpad orbit too. In Fusion, Shift + two fingers orbits
+    /// and the key is held beside Shift; it used to turn the orbit into a pan. In Blender bare two
+    /// fingers orbit. With no key chosen, Shift + Alt + two fingers pans as before.
+    #[test]
+    fn the_level_key_keeps_a_two_finger_orbit_level_and_does_not_pan_it() {
+        use egui::{Event, Modifiers, MouseWheelUnit, TouchPhase, vec2};
+        let rolled = solidcraft_viewport::Camera { yaw: 0.3, pitch: 0.4, roll: 0.5, ..Default::default() };
+        let swipe = |nav: &str, key: &str, modifiers: Modifiers, letter: Option<egui::Key>| {
+            let mut h = crate::scenario::Harness::new();
+            h.app.preferences.nav = nav.into();
+            h.app.preferences.free_orbit = true;
+            h.app.preferences.level_key = key.into();
+            h.app.home.open = false;
+            h.frames(2);
+            h.app.cam = rolled;
+            let at = h.app.viewport.rect.map_or(egui::pos2(600.0, 400.0), |r| r.center());
+            let wheel =
+                |phase, delta| Event::MouseWheel { source: egui::MouseWheelSource::Trackpad, unit: MouseWheelUnit::Point, delta, modifiers, phase };
+            if let Some(letter) = letter {
+                h.frame_with(vec![Event::Key {
+                    key: if letter == egui::Key::Num1 { egui::Key::Exclamationmark } else { letter },
+                    physical_key: Some(letter),
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }]);
+            }
+            h.frame_with(vec![Event::ModifiersChanged(modifiers), Event::PointerMoved(at), wheel(TouchPhase::Start, vec2(0.0, 0.0))]);
+            for _ in 0..24 {
+                h.frame_with(vec![wheel(TouchPhase::Move, vec2(12.0, 9.0))]);
+            }
+            h.frame_with(vec![wheel(TouchPhase::End, vec2(0.0, 0.0)), Event::ModifiersChanged(Modifiers::NONE)]);
+            assert!(!h.app.viewport.orbit_level, "nothing is left set after the swipe");
+            h.app.cam
+        };
+        let turned = |cam: &solidcraft_viewport::Camera| cam.back().dist(rolled.back()) > 1e-3;
+        let shift_alt = Modifiers::SHIFT | Modifiers::ALT;
+        for (nav, mods) in [("fusion", shift_alt), ("blender", Modifiers::ALT)] {
+            let cam = swipe(nav, "alt", mods, None);
+            assert!(turned(&cam), "{nav}: the swipe orbits: {cam:?}");
+            assert!(tilt_of_horizon(&cam) < 1e-9, "{nav}: and ends level: {cam:?}");
+        }
+        let cam = swipe("fusion", "K", Modifiers::SHIFT, Some(egui::Key::K));
+        assert!(turned(&cam) && tilt_of_horizon(&cam) < 1e-9, "Shift + K: orbits and ends level: {cam:?}");
+        // Shift + 1 reports ! on this layout; the key's place on the keyboard still says 1.
+        let cam = swipe("fusion", "1", Modifiers::SHIFT, Some(egui::Key::Num1));
+        assert!(turned(&cam) && tilt_of_horizon(&cam) < 1e-9, "Shift + 1: orbits and ends level: {cam:?}");
+        let free = swipe("fusion", "K", Modifiers::SHIFT, None);
+        assert!(turned(&free) && tilt_of_horizon(&free) > 1e-3, "K not held: a free orbit: {free:?}");
+        let free = swipe("fusion", "alt", Modifiers::SHIFT, None);
+        assert!(turned(&free) && tilt_of_horizon(&free) > 1e-3, "without the key it is a free orbit: {free:?}");
+        for (key, mods) in [("none", shift_alt), ("alt", Modifiers::ALT)] {
+            let cam = swipe("fusion", key, mods, None);
+            assert!(!turned(&cam) && cam.target.dist(rolled.target) > 1e-3, "{key} with {mods:?}: pans as before: {cam:?}");
+        }
+    }
+
     /// #29141: the Keep level key works while it is held. Let go in the middle of the drag, the drag
     /// is a free orbit again, so sideways motion of a pitched view tilts the horizon once more.
     #[test]
@@ -4747,7 +4879,8 @@ mod tests {
             h.app.preferences.level_key = key.into();
             h.app.preferences.free_orbit_key = free_key.into();
             h.app.preferences.roll_key = roll_key.into();
-            super::decide_orbit_level(&mut h.app, button, mods);
+            let key = crate::prefs::level_key::active(&h.app);
+            super::decide_orbit_level(&mut h.app, key, key.modifier().held(mods), button, mods);
             h.app.viewport.orbit_level
         };
         assert!(level("fusion", "alt", "none", "none", Some(NavButton::Right), Modifiers::ALT));
@@ -4764,16 +4897,88 @@ mod tests {
     #[test]
     fn a_bad_level_key_is_refused_and_a_good_one_is_kept() {
         let mut h = crate::scenario::Harness::new();
-        for bad in ["shift", "meta", ""] {
+        for bad in ["shift", "meta", "", "Escape", "Enter", "CapsLock", "Ctrl+K", "é"] {
             let reply = h.call("ui.prefs", serde_json::json!({"level_key": bad}));
             assert_eq!(reply["ok"], false, "{bad}: {reply}");
         }
         assert_eq!(h.app.preferences.level_key, "none");
-        for good in ["alt", "ctrl", "none"] {
+        for good in ["alt", "ctrl", "K", "7", "Space", "Slash", "none"] {
             let reply = h.call("ui.prefs", serde_json::json!({"level_key": good}));
             assert_eq!(reply["ok"], true, "{good}: {reply}");
             assert_eq!(h.app.preferences.level_key, good);
         }
+    }
+
+    /// #29141: a key that something else has is refused with an error naming it, and one taken
+    /// after it was chosen does nothing.
+    #[test]
+    fn a_level_key_something_else_has_is_refused_by_name() {
+        use crate::prefs::level_key::{LevelKey, active};
+        let mut h = crate::scenario::Harness::new();
+        let refused = |h: &mut crate::scenario::Harness, key: &str, names: &str| {
+            let before = h.app.preferences.level_key.clone();
+            let reply = h.call("ui.prefs", serde_json::json!({"level_key": key}));
+            assert_eq!(reply["ok"], false, "{key}: {reply}");
+            let error = reply["error"].as_str().unwrap_or_default();
+            assert!(error.contains(names), "{key}: the error names {names}: {error}");
+            assert_eq!(h.app.preferences.level_key, before, "{key}: the old key stays");
+        };
+        // E is Extrude; R alone or with Shift runs a command; F2 renames.
+        refused(&mut h, "E", "Extrude");
+        refused(&mut h, "R", "shortcut");
+        refused(&mut h, "F2", "F2");
+        h.app.preferences.roll_key = "alt".into();
+        refused(&mut h, "alt", "Roll while holding");
+        h.app.preferences.roll_key = "none".into();
+        // Alt+left is the Maya orbit itself.
+        h.app.preferences.nav = "maya".into();
+        refused(&mut h, "alt", "mouse settings");
+        h.app.preferences.nav = "fusion".into();
+
+        assert_eq!(h.call("ui.prefs", serde_json::json!({"level_key": "K"}))["ok"], true);
+        assert_eq!(active(&h.app), LevelKey::Plain(egui::Key::K));
+        crate::keymap::bind(&mut h.app, "solid.box", "Shift+K", false).unwrap();
+        assert_eq!(active(&h.app), LevelKey::Off, "a shortcut took the key later: Shift+K now runs Box");
+    }
+
+    /// #29141: the row in Preferences takes the next key pressed, refuses one that is taken and says
+    /// why, and its cross goes back to no key. The key pressed runs no command.
+    #[test]
+    fn the_level_key_row_records_a_key_and_refuses_a_taken_one() {
+        use egui::{Event, Key, Modifiers};
+        let mut h = crate::scenario::Harness::new();
+        crate::prefs::open_at(&mut h.app, crate::prefs::PAGE_NAVIGATION);
+        h.frames(4);
+        let press = |h: &mut crate::scenario::Harness, key: Key, modifiers: Modifiers| {
+            crate::prefs::reveal_preference(h, "prefs:level_key");
+            let at = crate::scenario::rect_of("prefs:level_key").unwrap().center();
+            h.call("ui.click", serde_json::json!({"x": at.x, "y": at.y}));
+            h.frames(2);
+            assert!(crate::keymap::capturing(&h.app), "the row waits for a key");
+            for pressed in [true, false] {
+                h.frame_with(vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }]);
+            }
+            h.frames(2);
+            assert!(!crate::keymap::capturing(&h.app), "one key ends it");
+        };
+        press(&mut h, Key::K, Modifiers::NONE);
+        assert_eq!(h.app.preferences.level_key, "K");
+        assert!(crate::scenario::rect_of("prefs:level_key:message").is_none());
+        press(&mut h, Key::E, Modifiers::NONE);
+        assert_eq!(h.app.preferences.level_key, "K", "E is Extrude, so K stays");
+        assert!(crate::scenario::rect_of("prefs:level_key:message").is_some(), "and the row says why");
+        assert!(h.app.tool.is_none() && h.app.dialog.is_none(), "E started nothing");
+        press(&mut h, Key::ShiftLeft, Modifiers::SHIFT);
+        assert_eq!(h.app.preferences.level_key, "K", "the trackpad orbit needs Shift");
+        press(&mut h, Key::AltLeft, Modifiers::ALT);
+        assert_eq!(h.app.preferences.level_key, "alt");
+        press(&mut h, Key::Escape, Modifiers::NONE);
+        assert_eq!(h.app.preferences.level_key, "alt", "Escape keeps the key");
+        assert!(h.app.prefs_window.shell.open, "and Preferences");
+        let at = crate::scenario::rect_of("prefs:level_key:clear").unwrap().center();
+        h.call("ui.click", serde_json::json!({"x": at.x, "y": at.y}));
+        h.frames(2);
+        assert_eq!(h.app.preferences.level_key, "none");
     }
 
     /// Hostile rolls and travels never leave a roll that is not a number, and never overshoot level.

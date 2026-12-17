@@ -45,11 +45,11 @@ macro_rules! navigation_preferences {
             invert_navigator_arrows: bool = false, PAGE_NAVIGATION;
             /// The face under the pointer keeps its highlight while the view moves under it (#2130).
             keep_hover_while_navigating: bool = true, PAGE_NAVIGATION;
-            /// A key that, held during a free orbit mouse drag, keeps the horizon level while it is
-            /// held: sideways motion turns about the world's up axis and the view does not roll; up and
-            /// down still go on over the top (#29141). `none` (default), `alt` or `ctrl`. While it is
-            /// the same key as `free_orbit_key` or `roll_key`, that one wins and this does nothing. A
-            /// key the mouse mapping already needs for that orbit does nothing.
+            /// A key that, held during a free orbit drag or two-finger orbit, keeps the horizon level
+            /// while it is held: sideways motion turns about the world's up axis and the view does not
+            /// roll; up and down still go on over the top (#29141). `none` (default), `alt`, `ctrl` or a
+            /// key's name. A key the mouse mapping, a shortcut, `free_orbit_key` or
+            /// `roll_key` has is refused when chosen; one taken later does nothing.
             level_key: String = "none".into(), PAGE_NAVIGATION;
             /// View changes (axis view, Look At, Home) animate; `look_at_speed` scales how fast.
             look_at_anim: bool = true, PAGE_NAVIGATION => check("Animate view changes", "ui.look_at_anim_desc");

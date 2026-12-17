@@ -279,7 +279,7 @@ fn orbit(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
             });
         });
         roll_key_row(app, ui, t);
-        level_key_row(app, ui, t);
+        level_key::row(app, ui, t);
     });
 }
 
@@ -307,35 +307,6 @@ fn roll_key_row(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
                     }
                 });
                 crate::scenario::publish_target("prefs:roll_key", response.rect);
-            });
-        });
-    });
-}
-
-/// The Keep level key (#29141): held during a free orbit mouse drag, the horizon stays level. The
-/// free-orbit key's choices, less the keys the free-orbit and Roll keys already use.
-fn level_key_row(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
-    let label = tr!(app, "nav.level_key.label");
-    let width = ui_kit::ContentWidth::label(ui, label) + t.space_16 + t.space_4;
-    ui_kit::settings_form(ui, width, |ui| {
-        ui_kit::settings_row_help(ui, label, tr!(app, "nav.level_key.help"), |ui| {
-            let current = FreeOrbitKey::level_of(app);
-            let taken = [FreeOrbitKey::of(app), FreeOrbitKey::roll_of(app)];
-            let name = |key: FreeOrbitKey| match key {
-                FreeOrbitKey::Off => tr!("nav.buttons.no_key"),
-                FreeOrbitKey::Alt => "Alt/Option",
-                FreeOrbitKey::Ctrl => "Ctrl/Cmd",
-            };
-            ui_kit::settings_control_width(ui, t.space_24 * 4.0, |ui| {
-                let response = ui_kit::dropdown_menu(ui, "pref_level_key", name(current), |ui| {
-                    for &(key, id) in FreeOrbitKey::ALL {
-                        let free = key == FreeOrbitKey::Off || !taken.contains(&key);
-                        if ui.add_enabled_ui(free, |ui| ui_kit::list_picker(ui, id, name(key), current == key)).inner.clicked() {
-                            app.preferences.level_key = id.into();
-                        }
-                    }
-                });
-                crate::scenario::publish_target("prefs:level_key", response.rect);
             });
         });
     });
