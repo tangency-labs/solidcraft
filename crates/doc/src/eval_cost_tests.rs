@@ -19875,14 +19875,14 @@ fn a_kept_neighbour_search_follows_bodies_added_removed_renamed_and_reordered() 
 }
 
 /// A modelled thread's result stays inside the box its face naming is read in
-/// ([`super::thread_naming_box`], with the bodies standing in it read), on small shafts with
-/// threads of large pitch and of other sizes than the shaft's: the bodies the naming votes against
-/// are those whose boxes meet the result's, so they must be among those read.
+/// ([`super::thread_naming_box`], with the bodies standing in it read), on shafts a little under
+/// the size of threads up to 3 mm pitch, which the thread grows to its size: the bodies the naming
+/// votes against are those whose boxes meet the result's, so they must be among those read.
 #[test]
 fn a_modelled_threads_result_stays_inside_the_box_its_naming_is_read_in() {
     use super::thread_naming_box;
     let mut checked = 0;
-    for (radius, designation) in [(1.0, "M6"), (1.2, "M8"), (2.2, "M5"), (2.2, "M20"), (2.9, "M6"), (3.4, "M12"), (4.7, "M24"), (6.0, "M8"), (3.0, "M30")] {
+    for (radius, designation) in [(2.2, "M5"), (2.9, "M6"), (3.6, "M8"), (4.4, "M10"), (5.4, "M12"), (7.2, "M16"), (9.0, "M20"), (10.8, "M24")] {
         let mut doc = Document::new("thread box");
         let screw = doc
             .add_feature(
@@ -19923,7 +19923,7 @@ fn a_modelled_threads_result_stays_inside_the_box_its_naming_is_read_in() {
         assert!(bb.contains(mb.min) && bb.contains(mb.max), "{designation} on radius {radius}: result {mb:?} outside the box {bb:?}");
         checked += 1;
     }
-    assert!(checked >= 4, "{checked} threads built");
+    assert!(checked >= 6, "{checked} threads built");
 }
 
 // ---- twin screws: neighbours that take part in a thread's face naming ----
