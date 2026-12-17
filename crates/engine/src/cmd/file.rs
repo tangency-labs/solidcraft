@@ -250,7 +250,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&EXPORT_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::file::FileExportResult>)
-        .params("path; format?: stl|stla|obj|step|3mf|3mf-tagged|glb|usd|3dm|urdf|mjcf|sdf|json, or plugin_id.entry for an installed exporter plugin (plugin.list exporters), which writes the whole design with options?: the slot's declared options (output files: a .zip path keeps the archive, otherwise path is a folder; overwrite?: bool, default false, permits replacing files in that folder; reply files lists written paths; default from extension; an extension SolidCraft doesn't write goes to the exporter plugin that claims it; mjcf: the whole assembly as a MuJoCo model, as file.export_mjcf, named by format (a `.xml` path alone is not MJCF); sdf: a Gazebo model folder (model.config, model.sdf, meshes/, textures/), as file.export_sdf (the path is the folder, a `.sdf` ending dropped; name?, static?, gravity?, model_uris?, quality?); docs/sdf.md; 3mf-tagged: 3MF whose triangles carry their B-rep face, at full precision, for meshing and analysis tools; docs/formats/3mf-face-tags.md; obj: the colours of the bodies go in a material library (`.mtl`) written next to the mesh file; glb: binary glTF in metres with Y up, each body placed and named, its colours, metallic, roughness and opacity as materials (a look that is not opaque is alpha blended), and the Glass a render setup gives a body as glTF transmission; Glass with subsurface scattering, Glass two setups give a body differently, or a body a render setup gives an image texture, is refused; urdf: the whole assembly as a robot, with STL meshes written next to it, or where mesh_prefix points with place_meshes; docs/urdf.md; 3dm: Rhino 8, written by cadmpeg: each body where the design shows it (no components), named and in its colour, as its exact shape when every face is planar and every edge straight, else as its mesh, with warnings for what the file leaves out; fcstd is refused, as cadmpeg cannot write a new FreeCAD file yet); bodies?: [names] (JSON, URDF and MJCF export the complete design); writer?: solidcraft|cadmpeg (STEP and IGES only, refused for the other formats; default solidcraft: SolidCraft's own writers; cadmpeg: written from the design by cadmpeg, STEP AP242 with the components and colours but no solid names, IGES 5.3 with each body where the design shows it, named and coloured; warnings say what the file leaves out); urdf only: mesh_prefix? (before each mesh file name, e.g. package://robot/meshes/), place_meshes? (default false: the meshes next to the .urdf whatever mesh_prefix says; true: written where mesh_prefix points, its folder made), effort? (default 1000), velocity? (default 10), mimic? (default false; true: motion links as <mimic>), images?: bool (URDF and OpenUSD, default false, true for OpenUSD with purpose: distribution; true: each shown canvas and decal is written as a textured quad, its image next to the URDF or, for OpenUSD, in the .usdz package, a .usda or .usdc file leaving them out with a warning; an OpenUSD export of chosen bodies writes none, with a warning); quality?: standard|fine|finest (STL, OBJ, 3MF, GLB, OpenUSD, Rhino, URDF and SDF: how closely the mesh follows curved faces, a chord tolerance of 2e-4, 5e-5 or 1e-5 of each body's size; default standard); chord?: mm, 0.001 to 1000 (instead of quality, for the same formats: one chord tolerance for every body; coarser gives fewer triangles); objects?: body|component (3MF only: one object per body, the default, or one object for each placed component with two or more bodies, with those bodies as its parts, so a slicer loads them as one object with parts); lay_on_print_faces?: bool (STL and 3MF only, default false: each body with a print face (body.print_face) is written laid on it, as a slicer export lays it → print_faces: the bodies laid, warnings: each body that has a print face but was written as it lies); solids?: body|face (ASCII STL, format stla only, default body: face writes one `solid <name>` block per B-rep face, named by the face's persistent name, for CFD meshers; docs/formats/stl-face-solids.md); physics?: bool (OpenUSD only, default false: true also writes the joints, gears and racks as PhysX couplings of their joints, the grounded placements, each placement as a rigid body and each component's mass as OpenUSD physics, for a simulator, for the whole design with its components only, else none with a warning; a jointed placement moved without capturing the move is written where its joints place it, with a warning); render_setup?: name (OpenUSD only, default none: the saved render setup whose image textures (base colour, roughness, metallic, and a normal map the file can show as the renderer does) a .usdz package holds on each body's mesh; a .usda or .usdc file is written without them, with a warning; and the optics it gives bodies, written as glass in every encoding: the index of refraction, and full transmission on the MaterialX OpenPBR shader); purpose?: interchange|distribution (OpenUSD only, default interchange: each body's exact shape beside its mesh, for another CAD program; distribution: meshes only, with the pictures shown on the model, for a viewer or a game engine); exact_brep?: bool (OpenUSD only, default true for interchange, false for distribution: each body's exact shape beside its mesh); a given images or exact_brep overrides the purpose's default; urdf, mjcf and sdf: expand_linked?: bool (default false: each linked component stays one welded block; true: the links, joints, motion links, joint dynamics and mass overrides of the designs linked components name are read through the folders you may use and put in the robot, every element named behind its placement path, a design that cannot be read, links back to one being expanded or is nested more than 8 levels deep staying welded with its reason in report; SDF: implies kinematics), pose?: current|reference (default current: the file's joints as the design has them now; reference: every joint at its zero moved into its limits; a URDF always has its joints at their zero, so it is the same file), stamp?: bool (STEP with SolidCraft's own writer only, default false: true adds the design's provenance stamp to the header's FILE_DESCRIPTION, for file.verify_export; the reply then holds stamp: {design, design_hash, provenance_head?, signer?, signer_fingerprint?, version}); model_threads?: none|all|[thread or tapped hole feature names] (default none: the cosmetic threads named, or all of them, are written modelled into the file only, from a scratch copy of the design, which keeps them cosmetic; a thread that cannot be modelled stays cosmetic in the file with a warning; refused for json → modelled_threads: how many thread features were modelled in the copy, those on bodies `bodies` leaves out included: a thread does not always record its body); kinematics?: bool (sdf only, default false: true writes every link and joint of the assembly, limits and dynamics, in model.sdf instead of one link, each copy of a sub-assembly with joints of its own, each mesh once, the decals on their links, as File > Export SDF Model does; static then defaults to false; not with bodies) → report: {expanded, skipped, welded}: the joints that came out of expanded linked designs, the joints left out with their reasons, and the components held as one welded block"),
+        .params("path; format?: stl|stla|obj|step|3mf|3mf-tagged|glb|usd|3dm|urdf|mjcf|sdf|json, or plugin_id.entry for an installed exporter plugin (plugin.list exporters), which writes the whole design with options?: the slot's declared options (output files: a .zip path keeps the archive, otherwise path is a folder; overwrite?: bool, default false, permits replacing files in that folder; reply files lists written paths; default from extension; an extension SolidCraft doesn't write goes to the exporter plugin that claims it; mjcf: the whole assembly as a MuJoCo model, as file.export_mjcf, named by format (a `.xml` path alone is not MJCF); sdf: a Gazebo model folder (model.config, model.sdf, meshes/, textures/), as file.export_sdf (the path is the folder, a `.sdf` ending dropped; name?, static?, gravity?, model_uris?, quality?); docs/sdf.md; 3mf-tagged: 3MF whose triangles carry their B-rep face, at full precision, for meshing and analysis tools; docs/formats/3mf-face-tags.md; obj: the colours of the bodies go in a material library (`.mtl`) written next to the mesh file; glb: binary glTF in metres with Y up, each body placed and named, its colours, metallic, roughness and opacity as materials (a look that is not opaque is alpha blended), and the Glass a render setup gives a body as glTF transmission; Glass with subsurface scattering, Glass two setups give a body differently, or a body a render setup gives an image texture, is refused; urdf: the whole assembly as a robot, with STL meshes written next to it, or where mesh_prefix points with place_meshes; docs/urdf.md; 3dm: Rhino 8, written by cadmpeg: each body where the design shows it (no components), named and in its colour, as its exact shape when every face is planar and every edge straight, else as its mesh, with warnings for what the file leaves out; fcstd is refused, as cadmpeg cannot write a new FreeCAD file yet); bodies?: [names] (JSON, URDF and MJCF export the complete design); writer?: solidcraft|cadmpeg (STEP and IGES only, refused for the other formats; default solidcraft: SolidCraft's own writers; cadmpeg: written from the design by cadmpeg, STEP AP242 with the components and colours but no solid names, IGES 5.3 with each body where the design shows it, named and coloured; warnings say what the file leaves out); manifest?: bool (STEP and IGES only, default false; true writes a companion `<stem>.manifest.json` sidecar with component hierarchy, names, part numbers, materials, and arbitrary metadata including `vendor.*` keys); urdf only: mesh_prefix? (before each mesh file name, e.g. package://robot/meshes/), place_meshes? (default false: the meshes next to the .urdf whatever mesh_prefix says; true: written where mesh_prefix points, its folder made), effort? (default 1000), velocity? (default 10), mimic? (default false; true: motion links as <mimic>), images?: bool (URDF and OpenUSD, default false, true for OpenUSD with purpose: distribution; true: each shown canvas and decal is written as a textured quad, its image next to the URDF or, for OpenUSD, in the .usdz package, a .usda or .usdc file leaving them out with a warning; an OpenUSD export of chosen bodies writes none, with a warning); quality?: standard|fine|finest (STL, OBJ, 3MF, GLB, OpenUSD, Rhino, URDF and SDF: how closely the mesh follows curved faces, a chord tolerance of 2e-4, 5e-5 or 1e-5 of each body's size; default standard); chord?: mm, 0.001 to 1000 (instead of quality, for the same formats: one chord tolerance for every body; coarser gives fewer triangles); objects?: body|component (3MF only: one object per body, the default, or one object for each placed component with two or more bodies, with those bodies as its parts, so a slicer loads them as one object with parts); lay_on_print_faces?: bool (STL and 3MF only, default false: each body with a print face (body.print_face) is written laid on it, as a slicer export lays it → print_faces: the bodies laid, warnings: each body that has a print face but was written as it lies); solids?: body|face (ASCII STL, format stla only, default body: face writes one `solid <name>` block per B-rep face, named by the face's persistent name, for CFD meshers; docs/formats/stl-face-solids.md); physics?: bool (OpenUSD only, default false: true also writes the joints, gears and racks as PhysX couplings of their joints, the grounded placements, each placement as a rigid body and each component's mass as OpenUSD physics, for a simulator, for the whole design with its components only, else none with a warning; a jointed placement moved without capturing the move is written where its joints place it, with a warning); render_setup?: name (OpenUSD only, default none: the saved render setup whose image textures (base colour, roughness, metallic, and a normal map the file can show as the renderer does) a .usdz package holds on each body's mesh; a .usda or .usdc file is written without them, with a warning; and the optics it gives bodies, written as glass in every encoding: the index of refraction, and full transmission on the MaterialX OpenPBR shader); purpose?: interchange|distribution (OpenUSD only, default interchange: each body's exact shape beside its mesh, for another CAD program; distribution: meshes only, with the pictures shown on the model, for a viewer or a game engine); exact_brep?: bool (OpenUSD only, default true for interchange, false for distribution: each body's exact shape beside its mesh); a given images or exact_brep overrides the purpose's default; urdf, mjcf and sdf: expand_linked?: bool (default false: each linked component stays one welded block; true: the links, joints, motion links, joint dynamics and mass overrides of the designs linked components name are read through the folders you may use and put in the robot, every element named behind its placement path, a design that cannot be read, links back to one being expanded or is nested more than 8 levels deep staying welded with its reason in report; SDF: implies kinematics), pose?: current|reference (default current: the file's joints as the design has them now; reference: every joint at its zero moved into its limits; a URDF always has its joints at their zero, so it is the same file), stamp?: bool (STEP with SolidCraft's own writer only, default false: true adds the design's provenance stamp to the header's FILE_DESCRIPTION, for file.verify_export; the reply then holds stamp: {design, design_hash, provenance_head?, signer?, signer_fingerprint?, version}); model_threads?: none|all|[thread or tapped hole feature names] (default none: the cosmetic threads named, or all of them, are written modelled into the file only, from a scratch copy of the design, which keeps them cosmetic; a thread that cannot be modelled stays cosmetic in the file with a warning; refused for json → modelled_threads: how many thread features were modelled in the copy, those on bodies `bodies` leaves out included: a thread does not always record its body); kinematics?: bool (sdf only, default false: true writes every link and joint of the assembly, limits and dynamics, in model.sdf instead of one link, each copy of a sub-assembly with joints of its own, each mesh once, the decals on their links, as File > Export SDF Model does; static then defaults to false; not with bodies) → report: {expanded, skipped, welded}: the joints that came out of expanded linked designs, the joints left out with their reasons, and the components held as one welded block"),
     // One command per format, so each File › Export item can have a key of its own; started
     // from a key or command search, the app opens the save picker (the mesh dialog for STL and
     // 3MF). Each takes `file.export`'s parameters for its format, without `format`.
@@ -259,7 +259,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&EXPORT_STEP_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::file::ExportResult>)
-        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); structure?: products (one product per placed body under one assembly, without face names, PMI or instance_suffix: false); face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); with named faces, a design with components and several bodies lists the placed bodies for flat export; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply); instance_suffix?: bool (default true: keep :1, :2 occurrence index suffixes in STEP assembly exports; false: omit the :n suffix to preserve clean base names) → {path, bytes, format, warnings?, skipped?}: STEP, whatever the path's extension"),
+        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); structure?: products (one product per placed body under one assembly, without face names, PMI or instance_suffix: false); face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); with named faces, a design with components and several bodies lists the placed bodies for flat export; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply); instance_suffix?: bool (default true: keep :1, :2 occurrence index suffixes in STEP assembly exports; false: omit the :n suffix to preserve clean base names); manifest?: bool (default false; true writes a companion `<stem>.manifest.json` sidecar with component hierarchy, names, part numbers, materials, and arbitrary metadata including `vendor.*` keys) → {path, bytes, format, manifest?, files?, warnings?, skipped?}: STEP, whatever the path's extension"),
     CommandSpec::new("file.stl_to_step", "Convert STL to STEP", crate::checked!("file.stl_to_step", stl_to_step))
         .any_part()
         .icon("export")
@@ -4909,8 +4909,9 @@ fn export_to(
     parts: &[(String, Vec<String>)],
     quality: solidcraft_io::MeshOptions,
     hierarchy: bool,
+    manifest: bool,
 ) -> Result<Value> {
-    export_to_stamped(s, cmd, path, format, bodies, parts, quality, hierarchy, false, true)
+    export_to_stamped(s, cmd, path, format, bodies, parts, quality, hierarchy, false, true, manifest)
 }
 
 /// The STEP text `bytes` with the design's provenance stamp in its FILE_DESCRIPTION
@@ -4939,6 +4940,7 @@ fn export_to_stamped(
     hierarchy: bool,
     stamp: bool,
     instance_suffix: bool,
+    manifest: bool,
 ) -> Result<Value> {
     if format == Format::Obj {
         // The colours of the bodies go in a material library beside the mesh file.
@@ -4948,8 +4950,9 @@ fn export_to_stamped(
         return export_glb(s, cmd, path, bodies, quality, hierarchy);
     }
     if written_by_cadmpeg(format) {
-        return export_cadmpeg(s, cmd, path, bodies, quality, format, CadmpegChoices::default());
+        return export_cadmpeg(s, cmd, path, bodies, quality, format, CadmpegChoices { manifest, ..CadmpegChoices::default() });
     }
+    let sidecar = prepare_manifest(s, path, format, bodies, manifest, false, false)?;
     let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
     // What meshing the bodies reported (STL and 3MF): each face the mesh path left short of the
     // smallest angle or the chord tolerance, as the reply's warnings.
@@ -4994,7 +4997,50 @@ fn export_to_stamped(
         bytes
     };
     let (bytes, stamped) = if stamp && format == Format::Step { stamp_step(s, cmd, bytes)? } else { (bytes, None) };
-    write_export_reply(path, format, &bytes, warnings, proof_notes, stamped)
+    write_export_reply(path, format, &bytes, warnings, proof_notes, stamped, sidecar)
+}
+
+/// Prepare `<stem>.manifest.json` sidecar bytes and check its path before writing anything.
+fn prepare_manifest(
+    s: &Session,
+    path: &str,
+    format: Format,
+    bodies: &[String],
+    manifest: bool,
+    cadmpeg: bool,
+    flat: bool,
+) -> Result<Option<(String, Vec<u8>)>> {
+    if !manifest {
+        return Ok(None);
+    }
+    let sidecar = solidcraft_io::manifest::sidecar_path(path);
+    solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    solidcraft_io::vfs::check(&sidecar).map_err(|e| EngineError::Other(format!("{sidecar}: {e}")))?;
+    // The manifest describes what the CAD writer writes. A whole STEP design with components is a
+    // STEP assembly: each component's bodies once, placed as the design stores them
+    // (`solidcraft_io::step_assembly`, which warns about an uncaptured move), or as cadmpeg places
+    // them. Every other export (`flat` STEP ones: `structure: products`, named faces, PMI) writes
+    // the bodies the world places, uncaptured moves included.
+    let assembly = !flat && format == Format::Step && bodies.is_empty() && !s.doc.occurrences.is_empty();
+    let bytes = if assembly && !cadmpeg {
+        let state = s.model.state();
+        solidcraft_io::manifest::encode_manifest(&s.doc, &state, None, bodies, path, format)?
+    } else if assembly {
+        let state = s.model.state();
+        solidcraft_io::manifest::encode_manifest(&s.placed_document(), &state, None, bodies, path, format)?
+    } else {
+        let world = s.world_state()?;
+        solidcraft_io::manifest::encode_manifest(&s.placed_document(), &world, Some(&s.model.state()), bodies, path, format)?
+    };
+    Ok(Some((sidecar, bytes)))
+}
+
+fn write_sidecar(path: &str, sidecar: Option<(String, Vec<u8>)>) -> Result<(Option<String>, Vec<String>)> {
+    let Some((manifest_path, manifest_bytes)) = sidecar else {
+        return Ok((None, Vec::new()));
+    };
+    write_export_file(&manifest_path, &manifest_bytes)?;
+    Ok((Some(manifest_path.clone()), vec![manifest_path, path.to_string()]))
 }
 
 /// Writes the file and replies; `proof_notes` are the blends an exact export could not prove
@@ -5006,14 +5052,19 @@ fn write_export_reply(
     mut warnings: Vec<String>,
     proof_notes: Vec<String>,
     stamp: Option<crate::schema::export_stamp::StampReport>,
+    sidecar: Option<(String, Vec<u8>)>,
 ) -> Result<Value> {
+    // The CAD file first: a failed write leaves the previous file and its manifest as they were.
     write_export_file(path, bytes)?;
+    let (manifest, files) = write_sidecar(path, sidecar)?;
     let skipped = skipped_from_warnings(&warnings);
     warnings.extend(proof_notes);
     let reply = ExportResult {
         path: path.to_string(),
         bytes: bytes.len(),
         format: format!("{format:?}"),
+        files,
+        manifest,
         skipped,
         warnings,
         stamp,
@@ -5213,6 +5264,17 @@ fn export_laid_to(
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+}
+
+/// `manifest` as `file.export` and `file.export_step` read it: true writes a companion
+/// `<stem>.manifest.json` sidecar alongside STEP and IGES exports. Default: false.
+fn manifest_flag(p: &Value, cmd: &str, format: Format) -> Result<bool> {
+    match p.get("manifest") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => Ok(false),
+        Some(Value::Bool(true)) if matches!(format, Format::Step | Format::Iges) => Ok(true),
+        Some(Value::Bool(true)) => Err(bad(cmd, "`manifest` is for STEP and IGES exports")),
+        Some(_) => Err(bad(cmd, "`manifest` must be true or false")),
+    }
 }
 
 /// The cosmetic threads and tapped holes `which` names, by feature name: every one for `All`.
@@ -5462,6 +5524,7 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let writer = crate::schema::file::export_writer(p.get("writer"), format).map_err(|e| bad(cmd, e))?;
     let stamp = crate::schema::file::step_stamp(p.get("stamp"), format, writer).map_err(|e| bad(cmd, e))?.unwrap_or(false);
     let instance_suffix = step_instance_suffix(p, cmd, format)?;
+    let manifest = manifest_flag(p, cmd, format)?;
     // Refused before URDF, MJCF and SDF go their own way, so none writes its file unlaid.
     let lay = lay_on_print_faces(p, cmd, format)?;
     if writer == Some(crate::schema::file::ExportWriter::Cadmpeg) {
@@ -5473,7 +5536,7 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
             &named_bodies(s, cmd, p)?,
             mesh_quality(p, cmd)?,
             format,
-            CadmpegChoices { omit_instance_suffix: !instance_suffix, ..CadmpegChoices::default() },
+            CadmpegChoices { omit_instance_suffix: !instance_suffix, manifest, ..CadmpegChoices::default() },
         );
     }
     if format == Format::Urdf {
@@ -5512,10 +5575,10 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
             &bodies,
             quality,
             format,
-            CadmpegChoices { physics, setup, images, meshes_only, omit_instance_suffix: !instance_suffix },
+            CadmpegChoices { physics, setup, images, meshes_only, omit_instance_suffix: !instance_suffix, manifest },
         );
     }
-    export_to_stamped(s, cmd, path, format, &bodies, &parts, quality, hierarchy(p, cmd, format)?, stamp, instance_suffix)
+    export_to_stamped(s, cmd, path, format, &bodies, &parts, quality, hierarchy(p, cmd, format)?, stamp, instance_suffix, manifest)
 }
 
 /// `hierarchy` (GLB only, not read for the other formats): true, the default, writes each
@@ -5544,6 +5607,13 @@ fn step_instance_suffix(p: &Value, cmd: &str, format: Format) -> Result<bool> {
 
 /// `file.export` through an exporter plugin: the whole design, with the slot's options.
 fn export_with_plugin(s: &mut Session, cmd: &str, path: &str, exporter: &crate::plugin::FormatSlot, p: &Value) -> Result<Value> {
+    match p.get("manifest") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+        Some(Value::Bool(true)) => {
+            return Err(bad(cmd, "`manifest` is for SolidCraft's own STEP and IGES exports; an exporter plugin writes the files it writes"));
+        }
+        Some(_) => return Err(bad(cmd, "`manifest` must be true or false")),
+    }
     for key in ["bodies", "quality", "chord", "flat_faces", "curved_faces", "objects", "lay_on_print_faces", "mesh_prefix", "effort", "velocity"] {
         if p.get(key).is_some_and(|v| !v.is_null()) {
             return Err(bad(cmd, format!("`{key}` is for SolidCraft's own formats; an exporter plugin writes the whole design with its `options`")));
@@ -5563,6 +5633,7 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
     let path = path_arg(p, cmd)?;
     let bodies = named_bodies(s, cmd, p)?;
     let stamp = crate::schema::file::step_stamp(p.get("stamp"), Format::Step, None).map_err(|e| bad(cmd, e))?.unwrap_or(false);
+    let manifest = manifest_flag(p, cmd, Format::Step)?;
     let pmi = match p.get("pmi") {
         None | Some(Value::Null) => false,
         Some(value) => value.as_bool().ok_or_else(|| bad(cmd, "`pmi` must be true or false"))?,
@@ -5609,7 +5680,8 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
             solidcraft_io::export_step_with_pmi(&state, &bodies, Some(&names), persistent, &name, &s.doc.metadata, &now, &s.doc.units)?;
         report.not_written.extend(gone);
         let (bytes, stamped) = if stamp { stamp_step(s, cmd, bytes)? } else { (bytes, None) };
-        let mut reply = write_export_reply(path, Format::Step, &bytes, warnings, proof_notes, stamped)?;
+        let sidecar = prepare_manifest(s, path, Format::Step, &bodies, manifest, false, true)?;
+        let mut reply = write_export_reply(path, Format::Step, &bytes, warnings, proof_notes, stamped, sidecar)?;
         reply["pmi"] = serde_json::to_value(crate::schema::file::PmiWritten {
             datums: report.datums,
             tolerances: report.tolerances,
@@ -5621,7 +5693,7 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if !products && names.is_empty() && !persistent {
         let quality = solidcraft_io::MeshQuality::default().into();
-        return export_to_stamped(s, cmd, path, Format::Step, &bodies, &[], quality, true, stamp, instance_suffix);
+        return export_to_stamped(s, cmd, path, Format::Step, &bodies, &[], quality, true, stamp, instance_suffix, manifest);
     }
     // Named faces are written in a flat file. A design with components otherwise exports as an
     // assembly, so with several bodies the caller says which placed bodies the flat file holds;
@@ -5648,7 +5720,8 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
         solidcraft_io::export_named_step(&state, &bodies, &names, persistent, &name, &s.doc.metadata)?
     };
     let (bytes, stamped) = if stamp { stamp_step(s, cmd, bytes)? } else { (bytes, None) };
-    write_export_reply(path, Format::Step, &bytes, warnings, proof_notes, stamped)
+    let sidecar = prepare_manifest(s, path, Format::Step, &bodies, manifest, false, true)?;
+    write_export_reply(path, Format::Step, &bytes, warnings, proof_notes, stamped, sidecar)
 }
 
 fn export_stl(s: &mut Session, p: &Value) -> Result<Value> {
@@ -5667,7 +5740,7 @@ fn export_stl(s: &mut Session, p: &Value) -> Result<Value> {
     if lay {
         return export_laid(s, path, format, &bodies, &[], quality);
     }
-    export_to(s, cmd, path, format, &bodies, &[], quality, true)
+    export_to(s, cmd, path, format, &bodies, &[], quality, true, false)
 }
 
 /// `solids` as the STL exports read it: `body` (the default) writes one solid for the file, `face`
@@ -5718,13 +5791,13 @@ fn export_3mf(s: &mut Session, p: &Value) -> Result<Value> {
     if lay_on_print_faces(p, cmd, Format::ThreeMf)? {
         return export_laid(s, path, Format::ThreeMf, &bodies, &parts, quality);
     }
-    export_to(s, cmd, path, Format::ThreeMf, &bodies, &parts, quality, true)
+    export_to(s, cmd, path, Format::ThreeMf, &bodies, &parts, quality, true, false)
 }
 
 fn export_obj_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "file.export_obj";
     let path = path_arg(p, cmd)?;
-    export_to(s, cmd, path, Format::Obj, &named_bodies(s, cmd, p)?, &[], mesh_quality(p, cmd)?, true)
+    export_to(s, cmd, path, Format::Obj, &named_bodies(s, cmd, p)?, &[], mesh_quality(p, cmd)?, true, false)
 }
 
 fn export_urdf_cmd(s: &mut Session, p: &Value) -> Result<Value> {
@@ -5913,6 +5986,7 @@ struct CadmpegChoices<'a> {
     images: bool,
     meshes_only: bool,
     omit_instance_suffix: bool,
+    manifest: bool,
 }
 
 /// The design's shown decals for an OpenUSD export, each in its component's frame and the world.
@@ -6148,8 +6222,9 @@ fn export_cadmpeg(
     format: Format,
     choices: CadmpegChoices<'_>,
 ) -> Result<Value> {
-    let CadmpegChoices { physics, setup, images, meshes_only, omit_instance_suffix } = choices;
+    let CadmpegChoices { physics, setup, images, meshes_only, omit_instance_suffix, manifest } = choices;
     solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    let sidecar = prepare_manifest(s, path, format, bodies, manifest, true, false)?;
     let world = s.world_state()?;
     // The placements the world has, uncaptured moves included, so the assembly is written where
     // the design shows it, as chosen bodies are; with physics written, as URDF has them, a
@@ -6201,7 +6276,16 @@ fn export_cadmpeg(
         }
     }
     solidcraft_io::write_atomic(std::path::Path::new(path), &bytes, false).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
-    let reply = ExportResult { path: path.to_string(), bytes: bytes.len(), format: format!("{format:?}"), warnings, ..ExportResult::default() };
+    let (manifest_path, files) = write_sidecar(path, sidecar)?;
+    let reply = ExportResult {
+        path: path.to_string(),
+        bytes: bytes.len(),
+        format: format!("{format:?}"),
+        files,
+        manifest: manifest_path,
+        warnings,
+        ..ExportResult::default()
+    };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
@@ -6470,7 +6554,7 @@ fn save_mesh(s: &mut Session, p: &Value) -> Result<Value> {
     if lay {
         return export_laid_to(s, path, format, &bodies, &parts, quality);
     }
-    export_to(s, cmd, path, format, &bodies, &parts, quality, true)
+    export_to(s, cmd, path, format, &bodies, &parts, quality, true, false)
 }
 
 /// The browser build can't start a program.
@@ -12032,6 +12116,236 @@ Shape { geometry Box { size 2 2 2 } }",
         let longer = open(&design(41.0));
         assert_eq!(store.hits.load(Ordering::SeqCst), 1, "changed bytes are imported again");
         assert_ne!(bodies(&longer), read);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #23622: `manifest: true` on STEP / IGES exports writes `<stem>.manifest.json` alongside the
+    /// exported CAD file with component hierarchy, names, part numbers, materials, and arbitrary
+    /// `metadata` (`vendor.*` namespaced keys), while leaving default exports (`manifest` omitted
+    /// or `false`) untouched.
+    #[test]
+    fn step_export_writes_manifest_sidecar_only_when_opted_in() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-step-manifest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut s = Session::default();
+        s.execute("document.metadata.set", &json!({"values": {"part_number": "ASM-001", "vendor.acme.sim": {"solver": "calculix"}}})).unwrap();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        s.execute("component.create", &json!({"name": "Rail"})).unwrap();
+        s.execute("solid.box", &json!({"length": 100, "width": 15, "height": 12, "body_name": "RailBody"})).unwrap();
+        s.execute("material.assign", &json!({"bodies": ["RailBody"], "material": "Aluminum"})).unwrap();
+        s.execute(
+            "component.metadata.set",
+            &json!({
+                "component": "Rail",
+                "part_number": "HSR15",
+                "values": {"vendor.thk": {"dynamic_c_n": 10900, "preload": "Z1"}},
+                "properties": {"supplier": "THK"}
+            }),
+        )
+        .unwrap();
+
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        s.execute("component.create", &json!({"name": "Carriage"})).unwrap();
+        s.execute("solid.box", &json!({"length": 30, "width": 34, "height": 18, "corner": [10, -9, 12], "body_name": "CarriageBody"})).unwrap();
+        s.execute(
+            "component.metadata.set",
+            &json!({
+                "component": "Carriage",
+                "part_number": "HSR15A",
+                "material": "Bearing Steel",
+                "values": {"vendor.thk": {"friction": 0.003}}
+            }),
+        )
+        .unwrap();
+
+        // Default (`manifest` omitted) and `manifest: false`: no sidecar is written.
+        let plain_step = dir.join("plain.step");
+        let plain_reply = s.execute("file.export", &json!({"path": plain_step})).unwrap();
+        assert!(plain_step.is_file());
+        assert!(!dir.join("plain.manifest.json").exists(), "manifest is opt-in by default");
+        assert!(plain_reply.get("manifest").is_none() && plain_reply.get("files").is_none(), "{plain_reply}");
+
+        let false_step = dir.join("opted_out.step");
+        s.execute("file.export", &json!({"path": false_step, "manifest": false})).unwrap();
+        assert!(false_step.is_file());
+        assert!(!dir.join("opted_out.manifest.json").exists());
+
+        // `manifest: true` via `file.export`: writes `<stem>.manifest.json` beside the STEP file.
+        let step_path = dir.join("assembly.step");
+        let reply = s.execute("file.export", &json!({"path": step_path, "manifest": true})).unwrap();
+        let sidecar = dir.join("assembly.manifest.json");
+        assert!(step_path.is_file() && sidecar.is_file(), "{reply}");
+        assert_eq!(reply["manifest"], sidecar.to_string_lossy().as_ref());
+        assert_eq!(reply["files"], json!([sidecar.to_string_lossy(), step_path.to_string_lossy()]));
+
+        let manifest: Value = serde_json::from_slice(&std::fs::read(&sidecar).unwrap()).unwrap();
+        assert_eq!(manifest["format"], solidcraft_io::manifest::MANIFEST_FORMAT);
+        assert_eq!(manifest["export"]["file"], "assembly.step");
+        assert_eq!(manifest["design"]["part_number"], "ASM-001");
+        assert_eq!(manifest["design"]["metadata"]["vendor.acme.sim"]["solver"], "calculix");
+
+        let comps = manifest["components"].as_array().unwrap();
+        assert_eq!(comps.len(), 2, "{manifest}");
+        let rail = comps.iter().find(|c| c["name"] == "Rail").unwrap();
+        assert_eq!(rail["part_number"], "HSR15");
+        assert_eq!(rail["materials"], json!(["Aluminum"]));
+        assert_eq!(rail["properties"]["supplier"], "THK");
+        assert_eq!(rail["metadata"]["vendor.thk"]["dynamic_c_n"], 10900);
+        let carriage = comps.iter().find(|c| c["name"] == "Carriage").unwrap();
+        assert_eq!(carriage["part_number"], "HSR15A");
+        assert_eq!(carriage["material"], "Bearing Steel");
+        assert_eq!(carriage["materials"], json!(["Bearing Steel"]));
+        assert_eq!(carriage["metadata"]["vendor.thk"]["friction"], 0.003);
+
+        let children = manifest["hierarchy"]["children"].as_array().unwrap();
+        assert_eq!(children.len(), 2, "{manifest}");
+        assert!(children.iter().any(|n| n["component_name"] == "Rail" && n["metadata"]["vendor.thk"]["preload"] == "Z1"));
+        assert!(children.iter().any(|n| n["component_name"] == "Carriage" && n["part_number"] == "HSR15A"));
+
+        // `file.export_step` also honors `manifest: true`.
+        let direct_step = dir.join("direct.stp");
+        let direct_reply = s.execute("file.export_step", &json!({"path": direct_step, "manifest": true})).unwrap();
+        let direct_sidecar = dir.join("direct.manifest.json");
+        assert!(direct_step.is_file() && direct_sidecar.is_file(), "{direct_reply}");
+        assert_eq!(direct_reply["manifest"], direct_sidecar.to_string_lossy().as_ref());
+
+        // IGES CAD export also honors `manifest: true`.
+        let iges_path = dir.join("part.igs");
+        let iges_reply = s.execute("file.export", &json!({"path": iges_path, "manifest": true})).unwrap();
+        let iges_sidecar = dir.join("part.manifest.json");
+        assert!(iges_path.is_file() && iges_sidecar.is_file(), "{iges_reply}");
+        assert_eq!(iges_reply["manifest"], iges_sidecar.to_string_lossy().as_ref());
+
+        // Non-CAD formats refuse `manifest: true`.
+        let err = s.execute("file.export", &json!({"path": dir.join("mesh.stl"), "manifest": true})).unwrap_err().to_string();
+        assert!(err.contains("manifest"), "{err}");
+        assert!(!dir.join("mesh.manifest.json").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn manifest_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("solidcraft-manifest-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn read_manifest(path: &std::path::Path) -> Value {
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    /// The native IGES writer writes the bodies the world places: a component placed twice is
+    /// written twice. Its manifest lists both copies, not the component's bodies once.
+    #[test]
+    fn an_iges_manifest_lists_every_placed_copy_of_a_component() {
+        let dir = manifest_dir("iges-copies");
+        let mut s = Session::default();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        s.execute("component.create", &json!({"name": "Rail"})).unwrap();
+        s.execute("solid.box", &json!({"length": 100, "width": 15, "height": 12, "body_name": "RailBody"})).unwrap();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        s.execute("occurrence.copy", &json!({"component": "Rail", "translate": [0, 40, 0]})).unwrap();
+        let placed = s.world_state().unwrap().bodies.iter().filter(|b| !b.body.is_mesh()).count();
+        assert_eq!(placed, 2, "the world places the rail twice");
+        s.execute("file.export", &json!({"path": dir.join("rails.igs"), "manifest": true})).unwrap();
+        let manifest = read_manifest(&dir.join("rails.manifest.json"));
+        assert_eq!(manifest["bodies"].as_array().map(Vec::len), Some(placed), "{manifest}");
+        let held: Vec<usize> = manifest["hierarchy"]["children"].as_array().unwrap().iter().map(|n| n["bodies"].as_array().unwrap().len()).collect();
+        assert_eq!(held, [1, 1], "each placement holds its own copy: {manifest}");
+        // `structure: products` writes the placed bodies too.
+        s.execute("file.export_step", &json!({"path": dir.join("products.step"), "structure": "products", "manifest": true})).unwrap();
+        let manifest = read_manifest(&dir.join("products.manifest.json"));
+        assert_eq!(manifest["bodies"].as_array().map(Vec::len), Some(placed), "{manifest}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An uncaptured move places the component where it was moved in the IGES file; the manifest
+    /// gives the same placement.
+    #[test]
+    fn an_iges_manifest_places_a_moved_component_where_the_file_has_it() {
+        let dir = manifest_dir("iges-moved");
+        let mut s = Session::default();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        s.execute("component.create", &json!({"name": "Rail"})).unwrap();
+        s.execute("solid.box", &json!({"length": 100, "width": 15, "height": 12, "body_name": "RailBody"})).unwrap();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        let occurrence = s.doc.occurrences[0].id;
+        s.execute("occurrence.move", &json!({"occurrence": occurrence, "translate": [50, 0, 0], "capture": false, "move_grounded": true})).unwrap();
+        assert!(s.moved_uncaptured(), "the move is not captured");
+        s.execute("file.export", &json!({"path": dir.join("moved.igs"), "manifest": true})).unwrap();
+        let manifest = read_manifest(&dir.join("moved.manifest.json"));
+        let x = manifest["hierarchy"]["children"][0]["transform"][3][0].as_f64().unwrap();
+        assert!((x - 50.0).abs() < 1e-9, "the manifest places the rail at x = {x}: {manifest}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A selected export keeps the components above each exported body: every component listed is
+    /// reachable from `hierarchy` and every `parent` names a listed component.
+    #[test]
+    fn a_selected_step_manifest_reaches_each_listed_component_from_its_hierarchy() {
+        let dir = manifest_dir("selected");
+        let mut s = Session::default();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        s.execute("component.create", &json!({"name": "Frame"})).unwrap();
+        s.execute("component.create", &json!({"name": "Bolt", "parent": "Frame"})).unwrap();
+        s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 20, "body_name": "BoltBody"})).unwrap();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        s.execute("component.create", &json!({"name": "Other"})).unwrap();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "body_name": "OtherBody"})).unwrap();
+        s.execute("file.export", &json!({"path": dir.join("bolt.step"), "bodies": ["BoltBody"], "manifest": true})).unwrap();
+        let manifest = read_manifest(&dir.join("bolt.manifest.json"));
+        let comps = manifest["components"].as_array().unwrap();
+        let mut names: Vec<&str> = comps.iter().filter_map(|c| c["name"].as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["Bolt", "Frame"], "{manifest}");
+        let ids: Vec<&Value> = comps.iter().map(|c| &c["id"]).collect();
+        for c in comps {
+            assert!(c["parent"] == json!(0) || ids.contains(&&c["parent"]), "parent of {} is not listed: {manifest}", c["name"]);
+        }
+        let frame = &manifest["hierarchy"]["children"][0];
+        assert_eq!(frame["component_name"], "Frame", "{manifest}");
+        assert_eq!(frame["children"][0]["component_name"], "Bolt", "{manifest}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A chosen copy is listed under the placement that was written, not where its component was made.
+    #[test]
+    fn a_selected_copy_is_listed_under_its_own_placement() {
+        let dir = manifest_dir("selected-copy");
+        let mut s = Session::default();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        s.execute("component.create", &json!({"name": "Frame"})).unwrap();
+        s.execute("component.create", &json!({"name": "Bolt", "parent": "Frame"})).unwrap();
+        s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 20, "body_name": "BoltBody"})).unwrap();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        s.execute("component.create", &json!({"name": "Sub"})).unwrap();
+        s.execute("occurrence.copy", &json!({"component": "Bolt", "parent": "Sub", "translate": [40, 0, 0]})).unwrap();
+        let world = s.world_state().unwrap();
+        let copy = world.bodies.iter().map(|b| b.name.clone()).find(|n| n != "BoltBody").unwrap();
+        s.execute("file.export", &json!({"path": dir.join("copy.step"), "bodies": [copy], "manifest": true})).unwrap();
+        let manifest = read_manifest(&dir.join("copy.manifest.json"));
+        let children = &manifest["hierarchy"]["children"];
+        assert_eq!(children[0]["component_name"], "Sub", "{manifest}");
+        assert_eq!(children[0]["children"][0]["bodies"][0]["name"], copy.as_str(), "{manifest}");
+        assert_eq!(children.as_array().map(Vec::len), Some(1), "only the written placement: {manifest}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The CAD file is written before its manifest: a CAD write that fails leaves no new manifest
+    /// beside the previous file.
+    #[test]
+    fn a_failed_cad_write_leaves_no_new_manifest() {
+        let dir = manifest_dir("failed-write");
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"})).unwrap();
+        // A folder where the IGES file should go: the CAD write cannot replace it.
+        let target = dir.join("busy.igs");
+        std::fs::create_dir_all(&target).unwrap();
+        let err = s.execute("file.export", &json!({"path": target, "manifest": true})).unwrap_err().to_string();
+        assert!(!dir.join("busy.manifest.json").exists(), "a manifest was written for a failed export: {err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

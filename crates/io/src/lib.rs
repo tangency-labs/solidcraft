@@ -110,6 +110,7 @@ mod legacy_dir;
 pub mod library;
 pub mod library_files;
 pub mod limits;
+pub mod manifest;
 pub mod markups;
 pub mod mjcf;
 #[cfg(test)]

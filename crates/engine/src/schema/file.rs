@@ -149,6 +149,11 @@ pub struct ExportStepParams {
     /// `file.verify_export`. Default: false, the header as before.
     #[serde(default)]
     pub stamp: Option<bool>,
+    /// True writes a companion `<stem>.manifest.json` sidecar alongside the exported STEP file
+    /// with component hierarchy, names, part numbers, materials, and arbitrary `metadata`
+    /// (`vendor.*` namespaced keys). Default: false.
+    #[serde(default)]
+    pub manifest: Option<bool>,
     /// Write the model annotations' datums, geometric tolerances and dimensions as AP242 semantic
     /// PMI on the faces and edges they control (a flat export: an assembly needs `bodies`). What can't be written yet is
     /// listed in the reply's `pmi.not_written`. Default: false, no PMI.
@@ -636,6 +641,11 @@ pub struct ExportParams {
     /// it leaves out. Refused for the other formats.
     #[serde(default)]
     pub writer: Option<ExportWriter>,
+    /// STEP and IGES only: true writes a companion `<stem>.manifest.json` sidecar alongside the
+    /// exported CAD file containing component hierarchy, names, part numbers, materials, and
+    /// arbitrary `metadata` (`vendor.*` namespaced keys). Default: false.
+    #[serde(default)]
+    pub manifest: Option<bool>,
     /// SDF only: the model's name. Default: the folder's name.
     #[serde(default)]
     pub name: Option<String>,
@@ -859,6 +869,7 @@ impl<'de> Deserialize<'de> for ExportParams {
             purpose: None,
             exact_brep: None,
             writer: None,
+            manifest: None,
             name: None,
             is_static: None,
             gravity: None,
@@ -933,6 +944,13 @@ impl<'de> Deserialize<'de> for ExportParams {
         };
         out.writer = export_writer(m.get("writer"), format).map_err(refuse::<D::Error>)?;
         out.stamp = step_stamp(m.get("stamp"), format, out.writer).map_err(refuse::<D::Error>)?;
+        out.manifest = match m.get("manifest") {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(false)) => Some(false),
+            Some(Value::Bool(true)) if matches!(format, Format::Step | Format::Iges) => Some(true),
+            Some(Value::Bool(true)) => return Err(refuse("`manifest` is for STEP and IGES exports")),
+            Some(_) => return Err(refuse("`manifest` must be true or false")),
+        };
         // Read before MJCF, URDF and SDF return, so none of them takes `chord` silently, as the
         // handler refuses it for them.
         out.curved_faces = match m.get("curved_faces") {
@@ -1061,9 +1079,14 @@ pub struct ExportResult {
     /// `file.save_mesh` also StlAscii or ThreeMfTagged, and for `file.export` also Design, Glb, Usd
     /// and Rhino).
     pub format: String,
-    /// OBJ only: every file written, the material library first and the mesh file last.
+    /// OBJ (with `.mtl`) and STEP/IGES with `manifest: true` (with `<stem>.manifest.json`): every
+    /// file written.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
+    /// STEP/IGES with `manifest: true`: path to the `<stem>.manifest.json` sidecar written
+    /// alongside the CAD file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest: Option<String>,
     /// With `lay_on_print_faces` only: the bodies that were written laid on their print face.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub print_faces: Vec<String>,

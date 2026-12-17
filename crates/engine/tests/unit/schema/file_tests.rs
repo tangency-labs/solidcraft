@@ -17,7 +17,7 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<ExportStepParams>(),
-        &["bodies", "face_names", "instance_suffix", "path", "persistent_face_names", "pmi", "stamp", "structure"],
+        &["bodies", "face_names", "instance_suffix", "manifest", "path", "persistent_face_names", "pmi", "stamp", "structure"],
     );
     assert_keys(input_schema_for::<ExportMeshParams>(), &["bodies", "chord", "curved_faces", "flat_faces", "path", "quality"]);
     assert_keys(
@@ -54,6 +54,7 @@ fn schemas_and_the_key_check_agree() {
             "instance_suffix",
             "kinematics",
             "lay_on_print_faces",
+            "manifest",
             "mesh_prefix",
             "mimic",
             "model_threads",
@@ -418,6 +419,8 @@ fn strict_keeps_todays_errors() {
         ("file.export", json!({"path": at("a.urdf"), "velocity": "fast"})),
         ("file.export", json!({"path": at("a"), "format": "urdf", "velocity": 1e9})),
         ("file.export", json!({"path": at("a.step"), "lay_on_print_faces": true})),
+        ("file.export", json!({"path": at("a.stl"), "manifest": true})),
+        ("file.export", json!({"path": at("a.step"), "manifest": "yes"})),
         ("file.export", json!({"path": at("a.obj"), "lay_on_print_faces": true})),
         ("file.export", json!({"path": at("a.stl"), "lay_on_print_faces": "yes"})),
         ("file.export", json!({"path": at("a.3mf"), "lay_on_print_faces": 1})),
@@ -493,6 +496,11 @@ fn the_export_type_reads_each_key_only_for_its_format() {
     assert_eq!(ok(json!({"path": "a.usda", "purpose": "distribution"})).purpose, Some(UsdPurpose::Distribution));
     let e = read(json!({"path": "a.usda", "purpose": "viewer"})).expect_err("a purpose OpenUSD does not have");
     assert!(e.contains("`purpose` must be interchange or distribution"), "{e}");
+    assert_eq!(ok(json!({"path": "a.step", "manifest": true})).manifest, Some(true));
+    assert_eq!(ok(json!({"path": "a.igs", "manifest": true})).manifest, Some(true));
+    assert_eq!(ok(json!({"path": "a.stl", "manifest": false})).manifest, Some(false));
+    assert!(read(json!({"path": "a.stl", "manifest": true})).is_err());
+    assert!(read(json!({"path": "a.step", "manifest": "yes"})).is_err());
 }
 
 /// OpenUSD's `purpose` and `exact_brep` are refused for every other format, URDF, SDF and laid-out
@@ -578,6 +586,7 @@ fn export_replies_match_the_output_schema() {
         json!({"path": at("b.stl"), "format": "stla", "quality": "finest"}),
         json!({"path": at("c.obj"), "quality": "fine"}),
         json!({"path": at("d.step")}),
+        json!({"path": at("d-with-manifest.step"), "manifest": true}),
         json!({"path": at("e.3mf"), "objects": "component"}),
         json!({"path": at("f.bin"), "format": "3mf-tagged"}),
         json!({"path": at("g.json")}),
