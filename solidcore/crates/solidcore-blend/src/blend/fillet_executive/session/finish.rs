@@ -1673,6 +1673,294 @@ impl crate::geom::solution_array::SolutionObject for InteriorContactOperand {
     }
 }
 
+/// Returns `true` when every point inside `bbox` lies within `radius` of `pt`.
+fn box_contained_in_ball(
+    bbox: &crate::geom::extent3d::Extent3d,
+    pt: crate::math::Vec3,
+    radius: f64,
+) -> bool {
+    let lo = bbox.min();
+    let hi = bbox.max();
+    let dx = (pt.x - lo.x).abs().max((hi.x - pt.x).abs());
+    let dy = (pt.y - lo.y).abs().max((hi.y - pt.y).abs());
+    let dz = (pt.z - lo.z).abs().max((hi.z - pt.z).abs());
+    dx.is_finite()
+        && dy.is_finite()
+        && dz.is_finite()
+        && crate::math::Vec3::new(dx, dy, dz).length() <= radius
+}
+
+/// Returns `true` when every point inside `bbox` is strictly farther than `radius` from `pt`.
+fn box_disjoint_from_ball(
+    bbox: &crate::geom::extent3d::Extent3d,
+    pt: crate::math::Vec3,
+    radius: f64,
+) -> bool {
+    let lo = bbox.min();
+    let hi = bbox.max();
+    let axis_gap = |v: f64, a: f64, b: f64| {
+        if v < a {
+            a - v
+        } else if v > b {
+            v - b
+        } else {
+            0.0
+        }
+    };
+    let dx = axis_gap(pt.x, lo.x, hi.x);
+    let dy = axis_gap(pt.y, lo.y, hi.y);
+    let dz = axis_gap(pt.z, lo.z, hi.z);
+    dx.is_finite()
+        && dy.is_finite()
+        && dz.is_finite()
+        && crate::math::Vec3::new(dx, dy, dz).length() > radius
+}
+
+/// Uses exact certified curve and surface bounding boxes to discard curve/surface sub-regions
+/// that are provably separated by more than `etol` or lie wholly inside the tolerance ball of a
+/// vertex already on `face`. Every remaining sub-region is returned for exact intersection.
+///
+/// Phase 1 bisects only the 1D curve interval to peel away everything outside `f_box` and
+/// everything inside shared-vertex tolerance balls without touching the surface net.
+/// Phase 2 then separates the remaining curve pieces from the curved surface using certified
+/// surface boxes, avoiding whole-surface cache builds unless a genuine near-contact remains.
+#[allow(clippy::too_many_arguments)]
+fn certified_overlap_subintervals(
+    k: &Kernel,
+    surf: &crate::surface::surface::Surface,
+    f_dom: &crate::geom::extent2d::Extent2d,
+    f_box: &crate::geom::extent3d::Extent3d,
+    f_vert_pts: &[(crate::math::Vec3, f64)],
+    curve: &crate::curve::curve::Curve,
+    ivl: &crate::geom::extent1d::Extent1d,
+    etol: f64,
+) -> Result<
+    Vec<(
+        crate::geom::extent1d::Extent1d,
+        crate::geom::extent2d::Extent2d,
+    )>,
+> {
+    use crate::geom::extent1d::Extent1d;
+    use crate::geom::extent2d::Extent2d;
+
+    const MAX_CURVE_STEPS: usize = 128;
+    const MAX_PAIR_STEPS: usize = 256;
+
+    // Phase 1: 1D curve pruning against `f_box` and `f_vert_pts`.
+    let mut curve_work = vec![*ivl];
+    let mut curve_pieces = Vec::new();
+    let mut curve_steps = 0_usize;
+    while let Some(c_ivl) = curve_work.pop() {
+        let Some(c_box) = curve.certified_bounding_box(k, &c_ivl)? else {
+            curve_pieces.push(c_ivl);
+            continue;
+        };
+        if c_box.are_disjoint(f_box, etol) {
+            continue;
+        }
+        if f_vert_pts
+            .iter()
+            .any(|&(vp, vt)| box_contained_in_ball(&c_box, vp, 2.0 * (vt.max(etol) + etol)))
+        {
+            continue;
+        }
+        let straddles_f_box = !c_box.is_contained_by(f_box, etol);
+        let hits_vert_ball = f_vert_pts
+            .iter()
+            .any(|&(vp, vt)| !box_disjoint_from_ball(&c_box, vp, 2.0 * (vt.max(etol) + etol)));
+        if (straddles_f_box || hits_vert_ball) && curve_steps < MAX_CURVE_STEPS {
+            let (lo, hi) = (c_ivl.min(), c_ivl.max());
+            let mid = 0.5 * (lo + hi);
+            let c_diag = c_box.min().distance(c_box.max());
+            if c_diag > etol && lo.is_finite() && hi.is_finite() && lo < mid && mid < hi {
+                curve_steps += 1;
+                curve_work.push(Extent1d::from_min_max(lo, mid));
+                curve_work.push(Extent1d::from_min_max(mid, hi));
+                continue;
+            }
+        }
+        curve_pieces.push(c_ivl);
+    }
+
+    if curve_pieces.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Merge contiguous 1D curve pieces left by Phase 1 so Phase 2 shrinks `s_dom`
+    // around each compact overlapping segment instead of splitting the budget across
+    // many abutting fragments.
+    curve_pieces.sort_by(|a, b| a.min().total_cmp(&b.min()));
+    let mut merged_pieces: Vec<Extent1d> = Vec::new();
+    for piece in curve_pieces {
+        if let Some(last) = merged_pieces.last_mut() {
+            let gap_tol = 1e-12 * (1.0 + last.max().abs().max(piece.min().abs()));
+            if piece.min() <= last.max() + gap_tol {
+                *last = Extent1d::from_min_max(last.min(), last.max().max(piece.max()));
+                continue;
+            }
+        }
+        merged_pieces.push(piece);
+    }
+
+    // Phase 2: separate surviving interior curve pieces against certified surface sub-boxes.
+    let f_u_span = (f_dom.max().x - f_dom.min().x).abs().max(f64::EPSILON);
+    let f_v_span = (f_dom.max().y - f_dom.min().y).abs().max(f64::EPSILON);
+    let mut survivors = Vec::new();
+
+    for c_piece in merged_pieces {
+        let mut work = vec![(c_piece, *f_dom)];
+        let mut steps = 0_usize;
+
+        while let Some((c_ivl, s_dom)) = work.pop() {
+            let Some(c_box) = curve.certified_bounding_box(k, &c_ivl)? else {
+                survivors.push((c_ivl, s_dom));
+                continue;
+            };
+            if c_box.are_disjoint(f_box, etol) {
+                continue;
+            }
+            if f_vert_pts
+                .iter()
+                .any(|&(vp, vt)| box_contained_in_ball(&c_box, vp, 2.0 * (vt.max(etol) + etol)))
+            {
+                continue;
+            }
+            let s_box = surf.certified_bounding_box(k, &s_dom)?;
+            if let Some(sb) = s_box {
+                if c_box.are_disjoint(&sb, etol) {
+                    continue;
+                }
+            }
+            if steps >= MAX_PAIR_STEPS {
+                survivors.push((c_ivl, s_dom));
+                continue;
+            }
+            let c_diag = c_box.min().distance(c_box.max());
+            let s_diag = s_box.map_or(0.0, |sb| sb.min().distance(sb.max()));
+            if s_box.is_some() && s_diag >= c_diag && s_diag > etol {
+                let (lo, hi) = (s_dom.min(), s_dom.max());
+                let u_rel = (hi.x - lo.x).abs() / f_u_span;
+                let v_rel = (hi.y - lo.y).abs() / f_v_span;
+                if u_rel >= v_rel {
+                    let mid_u = 0.5 * (lo.x + hi.x);
+                    if lo.x.is_finite() && hi.x.is_finite() && lo.x < mid_u && mid_u < hi.x {
+                        steps += 1;
+                        work.push((c_ivl, Extent2d::from_bounds(lo.x, lo.y, mid_u, hi.y)));
+                        work.push((c_ivl, Extent2d::from_bounds(mid_u, lo.y, hi.x, hi.y)));
+                        continue;
+                    }
+                } else {
+                    let mid_v = 0.5 * (lo.y + hi.y);
+                    if lo.y.is_finite() && hi.y.is_finite() && lo.y < mid_v && mid_v < hi.y {
+                        steps += 1;
+                        work.push((c_ivl, Extent2d::from_bounds(lo.x, lo.y, hi.x, mid_v)));
+                        work.push((c_ivl, Extent2d::from_bounds(lo.x, mid_v, hi.x, hi.y)));
+                        continue;
+                    }
+                }
+            } else {
+                let (lo, hi) = (c_ivl.min(), c_ivl.max());
+                let mid = 0.5 * (lo + hi);
+                if c_diag > etol && lo.is_finite() && hi.is_finite() && lo < mid && mid < hi {
+                    steps += 1;
+                    work.push((Extent1d::from_min_max(lo, mid), s_dom));
+                    work.push((Extent1d::from_min_max(mid, hi), s_dom));
+                    continue;
+                }
+            }
+            survivors.push((c_ivl, s_dom));
+        }
+    }
+
+    if survivors.len() > 4 {
+        let mut iter = survivors.into_iter();
+        if let Some((mut c_union, mut s_union)) = iter.next() {
+            for (ci, sd) in iter {
+                c_union = Extent1d::from_min_max(
+                    c_union.min().min(ci.min()),
+                    c_union.max().max(ci.max()),
+                );
+                s_union = Extent2d::from_bounds(
+                    s_union.min().x.min(sd.min().x),
+                    s_union.min().y.min(sd.min().y),
+                    s_union.max().x.max(sd.max().x),
+                    s_union.max().y.max(sd.max().y),
+                );
+            }
+            return Ok(vec![(c_union, s_union)]);
+        }
+        return Ok(Vec::new());
+    }
+    Ok(survivors)
+}
+
+/// Extracts an exact local NURBS sub-patch of a pure B-spline surface covering `s_dom` when
+/// `s_dom` is a strict sub-region of `surf_nat_dom`, avoiding whole-surface cache tree builds
+/// over dense corner patches.
+fn extract_local_bspline_patch(
+    surf: &crate::surface::surface::Surface,
+    surf_nat_dom: &crate::geom::extent2d::Extent2d,
+    s_dom: &crate::geom::extent2d::Extent2d,
+) -> Result<
+    Option<(
+        crate::surface::surface::Surface,
+        crate::geom::extent2d::Extent2d,
+    )>,
+> {
+    use crate::geom::extent2d::Extent2d;
+    use crate::nurbs::b_spline_surface::p1::BSplineSurface;
+    use crate::nurbs::geom::Rectangle;
+    use crate::nurbs::srf_tool::p1::extract_patch;
+    use crate::surface::surface::{Surface, SurfaceKind};
+
+    if surf.procedural_definition().is_some() {
+        return Ok(None);
+    }
+    let SurfaceKind::BSpline(bs) = surf.kind() else {
+        return Ok(None);
+    };
+    let Some(nurb) = bs.gw_nurb() else {
+        return Ok(None);
+    };
+    let (nu0, nu1) = (surf_nat_dom.min().x, surf_nat_dom.max().x);
+    let (nv0, nv1) = (surf_nat_dom.min().y, surf_nat_dom.max().y);
+    let nat_u = nu1 - nu0;
+    let nat_v = nv1 - nv0;
+    if !(nat_u.is_finite() && nat_v.is_finite() && nat_u > 0.0 && nat_v > 0.0) {
+        return Ok(None);
+    }
+    let pad_axis = |lo: f64, hi: f64, a: f64, b: f64, span: f64| -> (f64, f64) {
+        let mut p0 = lo.max(a).min(b);
+        let mut p1 = hi.max(a).min(b);
+        let min_w = (1e-5 * span).max(1e-6);
+        if p1 - p0 < min_w {
+            let mid = 0.5 * (p0 + p1);
+            p0 = (mid - 0.5 * min_w).max(a);
+            p1 = (mid + 0.5 * min_w).min(b);
+            if p1 - p0 < min_w {
+                if (p0 - a).abs() <= (b - p1).abs() {
+                    p1 = (p0 + min_w).min(b);
+                } else {
+                    p0 = (p1 - min_w).max(a);
+                }
+            }
+        }
+        (p0, p1)
+    };
+    let (pu0, pu1) = pad_axis(s_dom.min().x, s_dom.max().x, nu0, nu1, nat_u);
+    let (pv0, pv1) = pad_axis(s_dom.min().y, s_dom.max().y, nv0, nv1, nat_v);
+    if !(pu1 > pu0 && pv1 > pv0) {
+        return Ok(None);
+    }
+    if (pu1 - pu0) * (pv1 - pv0) >= 0.75 * nat_u * nat_v {
+        return Ok(None);
+    }
+    let patch_nurb = extract_patch(nurb, Rectangle::new(pu0, pu1, pv0, pv1))?;
+    let patch_dom = Extent2d::from_bounds(pu0, pv0, pu1, pv1);
+    let patch_surf = Surface::from(BSplineSurface::from_nurb(patch_nurb, false));
+    Ok(Some((patch_surf, patch_dom)))
+}
+
 /// Refuses a blend/chamfer on a closed solid when any newly built face grazes or crosses a
 /// non-incident vertex or edge of the body in its trimmed interior, leaving a non-manifold
 /// self-touching solid (#33639).
@@ -1687,18 +1975,37 @@ fn check_blend_faces_no_interior_contact(
     use crate::query::face::p1::{
         calculate_bounding_box as face_bbox, point_3d_classify_at, Point3dClassifyOptions,
     };
+    use crate::surface::surface::SurfaceKind;
     use crate::topology::face::{p2 as fp2, p4 as fp4};
 
     if blend_faces.is_empty() {
         return Ok(());
     }
     let body_tol = b.tolerance();
-    let all_vertices = b.vertex_list().to_vec();
-    let all_edges = b.edge_list().to_vec();
     let bb_req = BoundingBoxRequest {
         normal: true,
         ..BoundingBoxRequest::default()
     };
+    let mut all_vertices = Vec::new();
+    for &v in b.vertex_list() {
+        if let Ok(vert) = b.vertex(v) {
+            all_vertices.push((v, vert.point, vert.tolerance));
+        }
+    }
+    let mut all_edges = Vec::new();
+    for &e in b.edge_list() {
+        let Ok(ed) = b.edge(e) else {
+            continue;
+        };
+        let Some(curve) = ed.curve.clone() else {
+            continue;
+        };
+        let ivl = ed.interval;
+        let Some(e_box) = curve.calculate_bounding_box(k, &ivl, bb_req, false)?.normal else {
+            continue;
+        };
+        all_edges.push((e, curve, ivl, ed.tolerance, e_box));
+    }
 
     for &face in blend_faces {
         k.check_cancelled(OP)?;
@@ -1734,17 +2041,11 @@ fn check_blend_faces_no_interior_contact(
         }
 
         // 1. Check non-incident vertices against the trimmed interior of `face`.
-        for &v in &all_vertices {
+        for &(v, vpt, v_base_tol) in &all_vertices {
             if f_verts.contains(&v) {
                 continue;
             }
-            k.check_cancelled(OP)?;
-            let Ok((vpt, vtol)) = b
-                .vertex(v)
-                .map(|vert| (vert.point, vert.tolerance.max(f_tol)))
-            else {
-                continue;
-            };
+            let vtol = v_base_tol.max(f_tol);
             if !f_box.contains_point(vpt, 2.0 * vtol) {
                 continue;
             }
@@ -1775,80 +2076,107 @@ fn check_blend_faces_no_interior_contact(
         }
 
         // 2. Check non-incident edges intersecting or grazing the trimmed interior of `face`.
-        for &e in &all_edges {
+        let is_plane = matches!(surf.kind(), SurfaceKind::Plane(_));
+        for &(e, ref curve, ivl, e_base_tol, e_box) in &all_edges {
             if f_edges.contains(&e) {
                 continue;
             }
-            k.check_cancelled(OP)?;
-            let Ok(ed) = b.edge(e) else {
-                continue;
-            };
-            let Some(curve) = ed.curve.clone() else {
-                continue;
-            };
-            let ivl = ed.interval;
-            let etol = ed.tolerance.max(f_tol);
-            let Some(e_box) = curve.calculate_bounding_box(k, &ivl, bb_req, false)?.normal else {
-                continue;
-            };
+            let etol = e_base_tol.max(f_tol);
             if e_box.are_disjoint(&f_box, 2.0 * etol) {
                 continue;
             }
-            let solutions = surf.global_curve_intersect(
-                k,
-                [
-                    InteriorContactOperand::Curve(curve.natural_interval()),
-                    InteriorContactOperand::Surface(surf_nat_dom),
-                ],
-                &f_dom,
-                &curve,
-                &ivl,
-                etol,
-            )?;
+            let subregions = if is_plane {
+                vec![(ivl, f_dom)]
+            } else {
+                certified_overlap_subintervals(
+                    k,
+                    &surf,
+                    &f_dom,
+                    &f_box,
+                    &f_vert_pts,
+                    curve,
+                    &ivl,
+                    etol,
+                )?
+            };
+            if subregions.is_empty() {
+                continue;
+            }
+            k.check_cancelled(OP)?;
             let classify_tol = face_boundary_tol.max(etol);
-            for sol in solutions.as_slice() {
-                let params: Vec<f64> = if sol.solution_type == SolutionType::RangeOfValues {
-                    range_subinterval_midpoints(
+            for (c_ivl, s_dom) in subregions {
+                let solutions = if let Some((patch_surf, patch_dom)) =
+                    extract_local_bspline_patch(&surf, &surf_nat_dom, &s_dom)?
+                {
+                    patch_surf.global_curve_intersect(
                         k,
-                        &curve,
-                        sol.start.param(0)?,
-                        sol.end.param(0)?,
-                        &boundary_edges,
+                        [
+                            InteriorContactOperand::Curve(curve.natural_interval()),
+                            InteriorContactOperand::Surface(patch_dom),
+                        ],
+                        &patch_dom,
+                        curve,
+                        &c_ivl,
                         etol,
                     )?
                 } else {
-                    vec![sol.start.param(0)?]
-                };
-                for t in params {
-                    let pt = curve.evaluate_point(k, t)?;
-                    if sol.solution_type != SolutionType::RangeOfValues
-                        && f_vert_pts
-                            .iter()
-                            .any(|&(vp, vt)| pt.distance(vp) <= 2.0 * (vt.max(etol) + etol))
-                    {
-                        continue;
-                    }
-                    let mut pc = PointClassification::new(classify_tol);
-                    if let Some(uv) = point_3d_classify_at(
+                    surf.global_curve_intersect(
                         k,
-                        b,
-                        face,
-                        pt,
-                        classify_tol,
-                        true,
-                        &mut pc,
-                        Point3dClassifyOptions::default(),
-                    )? {
-                        if pc.point_class() == PointClassType::Face
-                            && surf.evaluate_point(k, uv)?.distance(pt) <= etol
+                        [
+                            InteriorContactOperand::Curve(curve.natural_interval()),
+                            InteriorContactOperand::Surface(surf_nat_dom),
+                        ],
+                        &s_dom,
+                        curve,
+                        &c_ivl,
+                        etol,
+                    )?
+                };
+                for sol in solutions.as_slice() {
+                    let params: Vec<f64> = if sol.solution_type == SolutionType::RangeOfValues {
+                        range_subinterval_midpoints(
+                            k,
+                            curve,
+                            sol.start.param(0)?,
+                            sol.end.param(0)?,
+                            &boundary_edges,
+                            etol,
+                        )?
+                    } else {
+                        vec![sol.start.param(0)?]
+                    };
+                    for t in params {
+                        let pt = curve.evaluate_point(k, t)?;
+                        if sol.solution_type != SolutionType::RangeOfValues
+                            && f_vert_pts
+                                .iter()
+                                .any(|&(vp, vt)| pt.distance(vp) <= 2.0 * (vt.max(etol) + etol))
                         {
-                            return Err(SolidError::blend(
-                                OP,
-                                BlendFailure::Defect {
-                                    why: "the blend face touches another edge in its interior, \
-                                          leaving a non-manifold solid",
-                                },
-                            ));
+                            continue;
+                        }
+                        let mut pc = PointClassification::new(classify_tol);
+                        if let Some(uv) = point_3d_classify_at(
+                            k,
+                            b,
+                            face,
+                            pt,
+                            classify_tol,
+                            true,
+                            &mut pc,
+                            Point3dClassifyOptions::default(),
+                        )? {
+                            if pc.point_class() == PointClassType::Face
+                                && surf.evaluate_point(k, uv)?.distance(pt) <= etol
+                            {
+                                return Err(SolidError::blend(
+                                    OP,
+                                    BlendFailure::Defect {
+                                        why:
+                                            "the blend face touches another edge in its interior, \
+                                              leaving a non-manifold solid",
+                                    },
+                                ));
+                            }
                         }
                     }
                 }
@@ -1942,6 +2270,115 @@ mod stitch_identity_tests {
         assert_eq!(mids.len(), 2);
         assert!((mids[0] - 1.0).abs() < 1e-9, "got {mids:?}");
         assert!((mids[1] - 51.0).abs() < 1e-9, "got {mids:?}");
+    }
+
+    #[test]
+    fn certified_overlap_prunes_shared_vertex_and_keeps_interior_hit() {
+        use crate::curve::curve::{Curve, CurveKind};
+        use crate::curve::line::Line;
+        use crate::geom::extent1d::Extent1d;
+        use crate::geom::extent2d::Extent2d;
+        use crate::geom::extent3d::Extent3d;
+        use crate::math::Vec3;
+        use crate::nurbs::b_spline_surface::p1::BSplineSurface;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+        use crate::surface::surface::Surface;
+
+        let k = Kernel::default();
+        // Bilinear B-spline patch [0, 10] x [0, 10] in z = 0, u in [0, 1], v in [0, 1].
+        let nurb = NurbSurface::new(
+            vec![
+                vec![
+                    CPoint::new(0.0, 0.0, 0.0, NOW),
+                    CPoint::new(0.0, 10.0, 0.0, NOW),
+                ],
+                vec![
+                    CPoint::new(10.0, 0.0, 0.0, NOW),
+                    CPoint::new(10.0, 10.0, 0.0, NOW),
+                ],
+            ],
+            1,
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let surf = Surface::from(BSplineSurface::from_nurb(nurb, false));
+        let f_dom = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let f_box = Extent3d::from_bounds(0.0, 0.0, 0.0, 10.0, 10.0, 0.0);
+        let verts = [
+            (Vec3::new(0.0, 0.0, 0.0), 1e-6),
+            (Vec3::new(10.0, 0.0, 0.0), 1e-6),
+            (Vec3::new(10.0, 10.0, 0.0), 1e-6),
+            (Vec3::new(0.0, 10.0, 0.0), 1e-6),
+        ];
+
+        // 1. Outward line leaving shared corner vertex (0, 0, 0) along -X must be pruned completely.
+        let leaving = Curve::new(CurveKind::Line(Line::infinite(
+            Point3::ZERO,
+            -Vec3::X,
+            3,
+            false,
+        )));
+        let out_subs = certified_overlap_subintervals(
+            &k,
+            &surf,
+            &f_dom,
+            &f_box,
+            &verts,
+            &leaving,
+            &Extent1d::from_min_max(0.0, 5.0),
+            1e-6,
+        )
+        .unwrap();
+        assert!(out_subs.is_empty(), "expected empty, got {out_subs:?}");
+
+        // 2. Interior piercing line at (5, 5, -2..+2) must survive in a tight sub-domain and
+        //    extract an exact local sub-patch that still intersects at z = 0 (t = 2).
+        let piercing = Curve::new(CurveKind::Line(Line::infinite(
+            Point3::new(5.0, 5.0, -2.0),
+            Vec3::Z,
+            3,
+            false,
+        )));
+        let hit_subs = certified_overlap_subintervals(
+            &k,
+            &surf,
+            &f_dom,
+            &f_box,
+            &verts,
+            &piercing,
+            &Extent1d::from_min_max(0.0, 4.0),
+            1e-6,
+        )
+        .unwrap();
+        assert!(!hit_subs.is_empty(), "interior piercing line must survive");
+        let (c_ivl, s_dom) = hit_subs[0];
+        let (patch_surf, patch_dom) = extract_local_bspline_patch(&surf, &f_dom, &s_dom)
+            .unwrap()
+            .expect("interior hit should extract a strict local sub-patch");
+        let sols = patch_surf
+            .global_curve_intersect(
+                &k,
+                [
+                    InteriorContactOperand::Curve(piercing.natural_interval()),
+                    InteriorContactOperand::Surface(patch_dom),
+                ],
+                &patch_dom,
+                &piercing,
+                &c_ivl,
+                1e-6,
+            )
+            .unwrap();
+        assert_eq!(sols.as_slice().len(), 1, "expected 1 hit, got {sols:?}");
+        let hit_pt = piercing
+            .evaluate_point(&k, sols.as_slice()[0].start.param(0).unwrap())
+            .unwrap();
+        assert!(
+            hit_pt.distance(Vec3::new(5.0, 5.0, 0.0)) < 1e-6,
+            "got {hit_pt:?}"
+        );
     }
 }
 
