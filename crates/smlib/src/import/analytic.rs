@@ -715,12 +715,8 @@ mod tests {
                 [7.0 * mid.det_cos(), 7.0 * mid.det_sin(), 0.0, w],
                 [7.0 * b.det_cos(), 7.0 * b.det_sin(), 0.0, 1.0],
             ];
-            let mut cubic = [
-                p[0],
-                std::array::from_fn(|k| (p[0][k] + 2.0 * p[1][k]) / 3.0),
-                std::array::from_fn(|k| (2.0 * p[1][k] + p[2][k]) / 3.0),
-                p[2],
-            ];
+            let mut cubic =
+                [p[0], std::array::from_fn(|k| (p[0][k] + 2.0 * p[1][k]) / 3.0), std::array::from_fn(|k| (2.0 * p[1][k] + p[2][k]) / 3.0), p[2]];
             if i == 1 {
                 // At the span's midpoint the Bernstein inner coefficients sum to
                 // 3/4. Add a radial displacement of at least 7.5e-6 mm there.
@@ -741,10 +737,7 @@ mod tests {
         assert!(bump.len() - 7.0 > 7e-6);
         let net: Vec<_> = row.into_iter().map(|p @ [x, y, z, w]| vec![p, [x, y, z + 3.0 * w, w]]).collect();
         let record = b::Surface::RationalSpline { u_knots: knots.clone(), v_knots: vec![0.0, 0.0, 1.0, 1.0], homogeneous: net.clone() };
-        let cylinder = b::Surface::Cylinder {
-            frame: b::Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] },
-            radius: 7.0,
-        };
+        let cylinder = b::Surface::Cylinder { frame: b::Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: 7.0 };
         assert!(agree(0, (&record, [[0.0, 1.0]; 2]), (&cylinder, [[0.0, FRAC_PI_2], [0.0, 3.0]]), 1e-8).is_ok());
         // Without the new per-span membership checks this returns a cylinder.
         assert!(extruded_circle(&knots, &[0.0, 0.0, 1.0, 1.0], &net, [[0.0, 1.0]; 2], 1e-8).is_none());
