@@ -312,6 +312,8 @@ impl FilletSession<'_> {
             &mut selection.kept,
             &mut selection.deleted,
         );
+        let selected_deleted = selection.deleted.clone();
+        let selected_kept = selection.kept.clone();
         output.kept = selection
             .kept
             .into_iter()
@@ -323,6 +325,19 @@ impl FilletSession<'_> {
             .map(|face| FilletObject::Topology(FilletBody::Target, EntityRef::Face(face)))
             .collect();
         selected?;
+        if self.deleted_faces_detach_boss(k, &selected_kept, &selected_deleted)? {
+            self.executive.error.code = FilletErrorType::NoRoom as i32;
+            self.executive.error.comment =
+                "Fillet Error: the blend cuts underneath a protruding feature on a trimmed face \
+                 and would detach it from the part"
+                    .into();
+            self.executive.error.no_room = Some(crate::error::blend::NoRoomReason::CutsThePart);
+            self.executive.error.no_room_without_site = true;
+            return Err(SolidError::blend(
+                OP_TRIM_LEAK,
+                BlendFailure::NoRoom(crate::error::blend::NoRoomReason::CutsThePart),
+            ));
+        }
         // An End whose sides do not lie on the same extended face builds a free cap
         // bounded by its end rib and side edges. Its own trimmed face is part of the
         // blend even when the strip and the cap still have separate uses of the rib.
@@ -355,6 +370,201 @@ impl FilletSession<'_> {
             &output.kept,
             &mut output.deleted,
         )
+    }
+
+    /// Checks whether deleting `deleted` from `self.objects.target` would silently discard a
+    /// protruding feature (such as a boss standing on a trimmed end cap, #33638) that the
+    /// blend cuts underneath rather than intersecting.
+    fn deleted_faces_detach_boss(
+        &mut self,
+        k: &mut Kernel,
+        kept: &[FaceId],
+        deleted: &[FaceId],
+    ) -> Result<bool> {
+        use crate::blend::fillet_solver::p5::is_concave_edge;
+        use crate::geom::extent3d::Extent3d;
+        use crate::topology::edgeuse::p1 as eu1;
+        use crate::topology::{edge, face, loopuse, EdgeId};
+        use std::collections::BTreeSet;
+
+        if deleted.is_empty() {
+            return Ok(false);
+        }
+
+        let mut blended_edges: Vec<EdgeId> = Vec::new();
+        let mut support_faces: BTreeSet<FaceId> = BTreeSet::new();
+        for &solver in &self.executive.solvers {
+            let FilletObject::Solver(id) = solver else {
+                continue;
+            };
+            let base = self.objects.solver(id)?.base();
+            if let Some(eu) = base.edgeuse(0)? {
+                if let Some(e) = eu1::edge(self.objects.target, eu)? {
+                    if !blended_edges.contains(&e) {
+                        blended_edges.push(e);
+                    }
+                }
+            }
+            for &g in &base.fillet_geoms {
+                let geom = self.objects.pseudo.geom(g)?;
+                for ii in 0..2 {
+                    let Some(rail) = geom.rail(ii) else {
+                        continue;
+                    };
+                    let rec = self.objects.pseudo.fillet_edge(rail)?;
+                    if let Some(f) = rec.original_face() {
+                        support_faces.insert(f);
+                    }
+                    for &sf in rec.split_faces() {
+                        support_faces.insert(sf);
+                    }
+                }
+            }
+        }
+
+        let deleted_set: BTreeSet<FaceId> = deleted.iter().copied().collect();
+        // Edges separating the deleted region from the surviving body (or open lamina edges).
+        let mut boundary_edges: BTreeSet<EdgeId> = BTreeSet::new();
+        for &f in deleted {
+            for e in face::p4::edges(self.objects.target, f, None, false, None)? {
+                let adj = edge::faces(self.objects.target, e, None)?;
+                if adj.len() < 2 || adj.iter().any(|nb| !deleted_set.contains(nb)) {
+                    boundary_edges.insert(e);
+                }
+            }
+        }
+
+        let body_tol = self.objects.target.tolerance();
+        let sheet_tol = self
+            .objects
+            .intermediate
+            .as_ref()
+            .map_or(body_tol, crate::topology::Brep::tolerance);
+        let reach_tol = 10.0 * body_tol.max(sheet_tol);
+
+        // 1. Check untouched inner loops on deleted faces: a boss standing on a trimmed-away
+        //    corner (even on a slanted or curved face, or with a filleted base) attaches via
+        //    an inner loop wholly inside `deleted` whose rim is concave or whose attached faces
+        //    protrude strictly on the outward-normal side of the planar face.
+        for &f in deleted {
+            k.check_cancelled(OP_TRIM_LEAK)?;
+            let loops = face::p2::loops(self.objects.target, f, false, None)?;
+            for l in loops {
+                if loopuse::is_outer_loop(self.objects.target, l)? {
+                    continue;
+                }
+                let rim: Vec<EdgeId> = loopuse::loop_edges(self.objects.target, l)?
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                if rim.is_empty()
+                    || rim
+                        .iter()
+                        .any(|e| boundary_edges.contains(e) || blended_edges.contains(e))
+                {
+                    continue;
+                }
+                for &e in &rim {
+                    if is_concave_edge(k, self.objects.target, e)? {
+                        return Ok(true);
+                    }
+                }
+                // Also catch bosses with smooth/filleted bases on a planar face `f`:
+                // their attached faces inside `deleted` protrude past `f` along `f`'s
+                // outward normal, unlike a blind pocket sunk into the removed corner.
+                if let Some((origin, outward_n)) =
+                    planar_face_outward_normal(k, self.objects.target, f)?
+                {
+                    let mut front = Vec::new();
+                    let mut visited = BTreeSet::new();
+                    visited.insert(f);
+                    for &e in &rim {
+                        for nb in edge::faces(self.objects.target, e, None)? {
+                            if deleted_set.contains(&nb) && visited.insert(nb) {
+                                front.push(nb);
+                            }
+                        }
+                    }
+                    let mut protrusion_tol = body_tol;
+                    if let Ok(fd) = self.objects.target.face(f) {
+                        protrusion_tol = protrusion_tol.max(fd.tolerance);
+                    }
+                    while let Some(cur) = front.pop() {
+                        k.check_cancelled(OP_TRIM_LEAK)?;
+                        for v in face::p4::vertices(self.objects.target, cur, None, false, None)? {
+                            let vert = self.objects.target.vertex(v)?;
+                            let vtol = protrusion_tol.max(vert.tolerance);
+                            if (vert.point - origin).dot(outward_n) > 2.0 * vtol {
+                                return Ok(true);
+                            }
+                        }
+                        for ce in face::p4::edges(self.objects.target, cur, None, false, None)? {
+                            if rim.contains(&ce) || boundary_edges.contains(&ce) {
+                                continue;
+                            }
+                            for nb in edge::faces(self.objects.target, ce, None)? {
+                                if deleted_set.contains(&nb) && visited.insert(nb) {
+                                    front.push(nb);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Check non-cut deleted faces (such as a boss flush with a side wall, attached via
+        //    an outer loop rather than an inner loop) whose exact edge bounding box extends
+        //    past the union of the kept blend sheet and blended edges (same invariant as
+        //    `trim_at_creases::takes_off_past_the_sheet`).
+        let mut reach = Extent3d::new();
+        for &e in &blended_edges {
+            if let Some(c) = edge::curve(self.objects.target, e)? {
+                let ivl = edge::interval(self.objects.target, e)?;
+                reach = reach.union(&c.calculate_tight_bounding_box(k, &ivl)?);
+            }
+        }
+        if let Some(sheet) = self.objects.intermediate.as_ref() {
+            for &kf in kept {
+                if sheet.face(kf).is_err() {
+                    continue;
+                }
+                for e in face::p4::edges(sheet, kf, None, false, None)? {
+                    if let Some(c) = edge::curve(sheet, e)? {
+                        let ivl = edge::interval(sheet, e)?;
+                        reach = reach.union(&c.calculate_tight_bounding_box(k, &ivl)?);
+                    }
+                }
+            }
+        }
+        if reach.is_defined() {
+            for &f in deleted {
+                if support_faces.contains(&f) {
+                    continue;
+                }
+                let f_edges = face::p4::edges(self.objects.target, f, None, false, None)?;
+                if f_edges
+                    .iter()
+                    .any(|e| boundary_edges.contains(e) || blended_edges.contains(e))
+                {
+                    continue;
+                }
+                for &e in &f_edges {
+                    if let Some(c) = edge::curve(self.objects.target, e)? {
+                        let ivl = edge::interval(self.objects.target, e)?;
+                        let ebox = c.calculate_tight_bounding_box(k, &ivl)?;
+                        if ebox.is_defined()
+                            && (!reach.contains_point(ebox.min(), reach_tol)
+                                || !reach.contains_point(ebox.max(), reach_tol))
+                        {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(false)
     }
 
     /// `DoSurfaceFilleting`'s trimming (`SmFilletExecutive.cpp` 3875-3960): under the
@@ -518,10 +728,110 @@ impl FilletSession<'_> {
     }
 }
 
+/// Returns `(origin, outward_normal)` for a planar face `f` bounding a solid region
+/// (`outward_normal` pointing into the void/air region), or `Ok(None)` if `f` is non-planar
+/// or has no distinct void/material orientation.
+fn planar_face_outward_normal(
+    k: &Kernel,
+    target: &crate::topology::Brep,
+    f: FaceId,
+) -> Result<Option<(crate::math::Point3, crate::math::Vec3)>> {
+    use crate::blend::fillet_cliff_overflow::plane_of;
+    use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+    use crate::topology::{face, shell};
+
+    let Some(surf) = face::p2::surface(target, f)? else {
+        return Ok(None);
+    };
+    let Some(frame) = plane_of(k, surf)? else {
+        return Ok(None);
+    };
+    let Some(up_fu) = target.face(f)?.faceuse else {
+        return Ok(None);
+    };
+    let fu = target.faceuse(up_fu)?;
+    let Some(sh) = fu.shell else {
+        return Ok(None);
+    };
+    let Some(reg) = shell::shell_region(target, sh)? else {
+        return Ok(None);
+    };
+    let up_is_void = target.region(reg)?.is_void() != 0;
+    let same_dir = fu.orientation == OrientType::Same;
+    let outward = if same_dir == up_is_void {
+        frame.z
+    } else {
+        -frame.z
+    };
+    Ok(Some((frame.origin, outward)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::math::Point3;
+
+    #[test]
+    fn planar_face_outward_normal_points_out_of_all_six_box_faces() {
+        let mut k = Kernel::default();
+        let target = crate::primitive::api_primitives::create_box(
+            &mut k,
+            Point3::new(0., 0., 0.),
+            10.,
+            20.,
+            30.,
+        )
+        .unwrap();
+        let center = Point3::new(5., 10., 15.);
+        let faces = p1::faces(&target, None).unwrap();
+        assert_eq!(faces.len(), 6);
+        for f in faces {
+            let (origin, outward) = planar_face_outward_normal(&k, &target, f)
+                .unwrap()
+                .expect("box face is planar");
+            assert!(
+                (origin - center).dot(outward) > 1.0,
+                "face {f:?} outward normal {outward:?} should point away from box center"
+            );
+        }
+    }
+
+    #[test]
+    fn chamfer_under_boss_is_refused_with_cuts_the_part() {
+        let mut k = Kernel::default();
+        let block = crate::primitive::api_primitives::create_box(
+            &mut k,
+            Point3::new(0.0, 0.0, 0.0),
+            20.0,
+            20.0,
+            10.0,
+        )
+        .unwrap();
+        let boss = crate::primitive::api_primitives::create_box(
+            &mut k,
+            Point3::new(0.5, 0.5, 10.0),
+            1.0,
+            1.0,
+            5.0,
+        )
+        .unwrap();
+        let mut b = crate::boolean::api_brep::boolean_union(&mut k, block, boss).unwrap();
+        let mut target_edge = None;
+        for e in p1::edges(&b, None).unwrap() {
+            let c = crate::topology::edge::curve(&b, e).unwrap().unwrap();
+            let ivl = crate::topology::edge::interval(&b, e).unwrap();
+            let mid = c.evaluate_point(&k, ivl.evaluate(0.5)).unwrap();
+            if mid.distance(Point3::new(0.0, 0.0, 5.0)) < 1e-3 {
+                target_edge = Some(e);
+            }
+        }
+        let e = target_edge.unwrap();
+        let err =
+            crate::blend::fillet_executive::api::fillet_edges(&mut k, &mut b, &[e], 5.0, 0, 0, 0.5)
+                .expect_err("chamfer undercutting boss must be refused");
+        assert_eq!(err.kind(), crate::error::ErrorKind::CutsThePart);
+        assert_eq!(p1::num_faces(&b), 11, "refused chamfer keeps original body");
+    }
 
     #[test]
     fn actual_box_selection_uses_retained_mates_and_releases_marks() {

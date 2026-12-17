@@ -27358,19 +27358,79 @@ fn issue_33638_chamfer_under_boss_does_not_silently_drop_boss() {
     let b = make_body();
     assert!(rel(volume(&b), 4005.0) < 1e-9);
     let edge = edge_at(&b, [0.0, 0.0, 5.0]);
-    match blend(&b, Blend::Chamfer, &[edge], &[5.0], &[], Corners::Filled) {
-        Err(_) => {}
-        Ok(_) => {
-            let v = volume(&b);
-            let solids = b.solid_count().unwrap();
-            assert!(
-                solids == 2
-                    && rel(v, 3880.0) < 1e-6
-                    && b.check(CheckLevel::All).unwrap().is_valid(),
-                "chamfer under boss silently dropped material: vol={v}, solids={solids}"
-            );
-        }
-    }
+    let err = blend(&b, Blend::Chamfer, &[edge], &[5.0], &[], Corners::Filled)
+        .expect_err("chamfer undercutting boss must be refused rather than dropping the boss");
+    assert!(
+        matches!(
+            err,
+            Error::NoRoom
+                | Error::TooLarge {
+                    why: Some(solidcore_ops::RoomReason::CutsThePart),
+                    ..
+                }
+        ),
+        "expected NoRoom / CutsThePart refusal, got {err:?}"
+    );
+
+    // Round of radius 6.0 also cuts completely underneath the boss (at (1.5, 1.5),
+    // distance to (6, 6) is sqrt(40.5) > 6.0) and must not silently drop it.
+    let b_round = make_body();
+    let edge_round = edge_at(&b_round, [0.0, 0.0, 5.0]);
+    assert!(
+        blend(
+            &b_round,
+            Blend::Round,
+            &[edge_round],
+            &[6.0],
+            &[],
+            Corners::Filled
+        )
+        .is_err(),
+        "round undercutting boss must be refused rather than dropping the boss"
+    );
+
+    // Flush boss standing on the top face along y = 0 (outer-loop attachment, no inner loop):
+    // chamfering (0, 0, 5) by d = 5.0 cuts completely under it and must not silently drop it.
+    let flush = built(|k| {
+        let block = create_box(k, Vec3::new(0.0, 0.0, 0.0), 20.0, 20.0, 10.0)?;
+        let boss = create_box(k, Vec3::new(0.5, 0.0, 10.0), 1.0, 1.0, 5.0)?;
+        boolean_union(k, block, boss)
+    });
+    let flush_edge = edge_at(&flush, [0.0, 0.0, 5.0]);
+    assert!(
+        blend(
+            &flush,
+            Blend::Chamfer,
+            &[flush_edge],
+            &[5.0],
+            &[],
+            Corners::Filled
+        )
+        .is_err(),
+        "chamfer undercutting flush boss must be refused rather than dropping it"
+    );
+
+    // Positive control: a shallow blind pocket completely inside the removed corner
+    // (0.5..1.5, 0.5..1.5, 8..10) is legitimately cut away by the d = 5.0 chamfer,
+    // leaving 4000 - 0.5 * 25 * 10 = 3875.0.
+    let pocketed = built(|k| {
+        let block = create_box(k, Vec3::new(0.0, 0.0, 0.0), 20.0, 20.0, 10.0)?;
+        let pocket = create_box(k, Vec3::new(0.5, 0.5, 8.0), 1.0, 1.0, 3.0)?;
+        boolean_difference(k, block, pocket)
+    });
+    let pocket_edge = edge_at(&pocketed, [0.0, 0.0, 5.0]);
+    blend(
+        &pocketed,
+        Blend::Chamfer,
+        &[pocket_edge],
+        &[5.0],
+        &[],
+        Corners::Filled,
+    )
+    .expect("blind pocket wholly inside removed corner should still chamfer cleanly");
+    assert!(pocketed.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(pocketed.solid_count().unwrap(), 1);
+    assert!(rel(volume(&pocketed), 3875.0) < 1e-6);
 
     // Positive controls clearing the boss (x + y < 1.0):
     // d = 0.5: 4005 - 0.5 * 0.25 * 10 = 4003.75
