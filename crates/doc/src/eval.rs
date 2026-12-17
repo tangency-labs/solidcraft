@@ -39356,6 +39356,24 @@ mod blend_reference_hardening_tests {
 }
 
 #[cfg(test)]
+mod extrude_within_reach_tests {
+    use super::extrude_within_reach;
+
+    /// #30008: a NaN end passed the length check (`NaN >= limit` is false) and reached the cap
+    /// naming, where it read as a role by a coincidence of comparisons; the guard refuses a
+    /// non-finite end by name instead. The expression layer already refuses a division by zero,
+    /// so this guards programmatic callers of the document crate.
+    #[test]
+    fn a_non_finite_end_is_refused_and_a_finite_one_is_fine() {
+        for end in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let e = extrude_within_reach([0.0, end]).unwrap_err().to_string();
+            assert!(e.contains("must be a finite number"), "{end}: {e}");
+        }
+        assert!(extrude_within_reach([0.0, 100.0]).is_ok());
+    }
+}
+
+#[cfg(test)]
 mod blend_failing_edge_diagnostic_tests {
     use super::*;
 

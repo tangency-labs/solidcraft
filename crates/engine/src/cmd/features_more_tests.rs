@@ -9616,17 +9616,3 @@ fn a_rib_reads_its_chain_however_its_curves_were_drawn_and_listed() {
         assert!((v - 1760.).abs() < 1e-3, "{curves:?}: {v}");
     }
 }
-
-#[test]
-fn an_extrude_height_that_is_not_finite_is_refused_by_name() {
-    // #30008: a NaN or infinite height passed the reach check (`NaN >= limit` is false) and
-    // reached the cap naming, where it read as a role by a coincidence of comparisons.
-    let mut s = Session::default();
-    run(&mut s, "sketch.create", json!({"plane": "XY"}));
-    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}));
-    run(&mut s, "sketch.finish", json!({}));
-    for height in ["0/0", "1/0"] {
-        let error = s.execute("solid.extrude", &json!({"distance": height})).unwrap_err().to_string();
-        assert!(error.contains("must be a finite number"), "{height}: {error}");
-    }
-}
