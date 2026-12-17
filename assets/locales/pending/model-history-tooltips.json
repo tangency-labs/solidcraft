@@ -1,0 +1,10 @@
+{
+  "ar": { "ui.model_history_tip": "{command}\n{action}" },
+  "de": { "ui.model_history_tip": "{command}\n{action}" },
+  "en": { "ui.model_history_tip": "{command}\n{action}" },
+  "he": { "ui.model_history_tip": "{command}\n{action}" },
+  "ja": { "ui.model_history_tip": "{command}\n{action}" },
+  "ko": { "ui.model_history_tip": "{command}\n{action}" },
+  "vi": { "ui.model_history_tip": "{command}\n{action}" },
+  "zh": { "ui.model_history_tip": "{command}\n{action}" }
+}

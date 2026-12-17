@@ -1,4 +1,4 @@
-//! T-spline sheets: a T-spline surface (`solidcraft_geom::tspline`) as a surface body of NURBS
+//! T-spline sheets: a T-spline surface (`solidcore_nurbs::tspline`) as a surface body of NURBS
 //! faces. A T-mesh without T-junctions becomes one clamped tensor face; otherwise each Bézier
 //! element is a face, and the faces share their edges and vertices — a side that meets two
 //! neighbours is split at the T-point between them — so the sheet is one sewn open shell.
@@ -9,9 +9,9 @@
 use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use solidcore_nurbs::tspline::{BezierPatch, TSpline};
 use solidcore_record::brep as b;
-use solidcraft_geom::bspline::{BezierPatch, HPoint, NurbsSurface, SplineError, bezier_segment};
-use solidcraft_geom::tspline::TSpline;
+use solidcraft_geom::bspline::{HPoint, NurbsSurface, SplineError, bezier_segment};
 
 use crate::body::Body;
 use crate::surfaces::{Parts, spline_curve, spline_surface, surface_body, uv_line};
@@ -21,10 +21,11 @@ use crate::{KernelError, Result};
 /// `∂S/∂s × ∂S/∂t`).
 pub fn tspline_sheet(ts: &TSpline) -> Result<Body> {
     if ts.mesh().is_regular() {
-        let n = ts.to_nurbs().and_then(|n| n.clamped()).map_err(spline_err)?;
+        let t = ts.to_tensor().and_then(|t| t.clamped()).map_err(tspline_err)?;
+        let n = NurbsSurface::from_homogeneous(t.degree, t.knots, t.ctrl).map_err(spline_err)?;
         return crate::surfaces::tensor_sheet(&n);
     }
-    let patches = ts.bezier_elements().map_err(spline_err)?;
+    let patches = ts.bezier_elements().map_err(tspline_err)?;
     surface_body(&patch_faces(&patches)?.canonical()?.brep)
 }
 
@@ -177,6 +178,10 @@ fn spline_err(e: SplineError) -> KernelError {
     KernelError::Invalid(format!("t-spline: {e}"))
 }
 
+fn tspline_err(e: solidcore_nurbs::tspline::SplineError) -> KernelError {
+    KernelError::Invalid(format!("t-spline: {e}"))
+}
+
 fn fail(m: impl std::fmt::Display) -> KernelError {
     KernelError::Failed(format!("t-spline sheet: {m}"))
 }
@@ -302,10 +307,10 @@ fn patch_faces(patches: &[BezierPatch]) -> Result<Parts> {
 
 #[cfg(test)]
 mod tests {
+    use solidcore_nurbs::tspline::{Cut, TSpline, Tensor};
     use solidcore_record::Vec3;
-    use solidcraft_geom::bspline::NurbsSurface;
+    use solidcraft_geom::bspline::{HPoint, NurbsSurface};
     use solidcraft_geom::prelude::*;
-    use solidcraft_geom::tspline::{Cut, TSpline};
 
     use super::tspline_sheet;
     use crate::fuzz::Rng;
@@ -323,7 +328,8 @@ mod tests {
             }
         }
         let w: Vec<f64> = (0..pts.len()).map(|_| 0.7 + 0.6 * rng.unit()).collect();
-        TSpline::from_nurbs(&NurbsSurface::new([3, 3], [ku, kv], &pts, &w).unwrap()).unwrap()
+        let ctrl = pts.iter().zip(&w).map(|(p, w)| HPoint::weighted(*p, *w)).collect();
+        TSpline::from_tensor(&Tensor { degree: [3, 3], knots: [ku, kv], ctrl }).unwrap()
     }
 
     /// Distance from `p` to the T-spline: nearest of a sample grid, then Gauss–Newton.
