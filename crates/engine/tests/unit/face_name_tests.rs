@@ -1289,3 +1289,32 @@ fn a_faces_centroid_is_of_its_exact_area() {
     s.execute("solid.move", &json!({"bodies": ["Plate"], "translate": [200, 0, 0]})).unwrap();
     check(&mut s, 200.0);
 }
+
+/// A point on the exact surface of a thin conical wall names that wall's face, not the wall on
+/// its other side. The cup's wall is 0.4 mm thick. Near its narrow rim the display mesh of the
+/// inner wall lies farther from a point on the inner surface than the outer wall's mesh does, so
+/// the pick went by the mesh and named the outer wall.
+#[test]
+fn a_point_on_the_inner_wall_of_a_thin_cone_picks_the_inner_wall() {
+    let mut s = crate::session();
+    run(&mut s, "solid.cone", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 100, "top_radius": 60, "height": 40, "body_name": "Cup"}));
+    run(&mut s, "solid.cone", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 99.6, "top_radius": 59.6, "height": 40, "operation": "cut"}));
+    let st = s.model.state();
+    let cup = &st.bodies[0];
+    let mut wrong = Vec::new();
+    for (name, radius_at_floor) in [("outer", 100.0), ("inner", 99.6)] {
+        for step in 0..500 {
+            let azimuth = f64::from(step) * 0.72_f64.to_radians() + 0.0137;
+            for z in [3.0, 20.0, 35.0, 37.7, 39.0] {
+                let r = radius_at_floor - z;
+                let p = Vec3::new(r * azimuth.det_cos(), r * azimuth.det_sin(), z);
+                let exact = solidcraft_doc::appearance::faces_within(cup, p, 1e-6);
+                assert_eq!(exact.len(), 1, "{name} wall at {p:?}: {exact:?}");
+                if solidcraft_doc::appearance::face_index_at(cup, p) != Some(exact[0]) {
+                    wrong.push((name, azimuth.to_degrees().round(), z));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} picks named the other wall: {wrong:?}", wrong.len());
+}

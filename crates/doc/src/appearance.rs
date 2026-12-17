@@ -750,9 +750,13 @@ fn joined(b: &crate::ModelBody, hits: &[usize], mut group: Vec<usize>) -> Vec<us
     group
 }
 
-/// The B-rep face of a body nearest a point (within 5% of the body's size).
+/// The B-rep face of a body nearest a point (within 5% of the body's size). A B-rep body's face is
+/// found by the exact distance to its trimmed faces, as the engine's picks find it, never by its
+/// display mesh: a curved face's mesh lies inside the surface, so beside a thin wall the mesh of
+/// the wall's other side can lie nearer a point on the exact surface than the wall's own mesh. A
+/// mesh body has no exact faces, so its nearest facet answers.
 pub fn face_index_at(b: &crate::ModelBody, p: Vec3) -> Option<usize> {
-    let (d, f) = nearest_face(b, p)?;
+    let (d, f) = if b.body.is_mesh() { nearest_face(b, p)? } else { b.body.nearest_face(p)? };
     (d <= pick_tolerance(b)).then_some(f)
 }
 
