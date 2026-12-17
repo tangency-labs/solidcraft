@@ -1,0 +1,1 @@
+blend: a concave 0-degree knife-edge cusp between tangent faces is classified as concave and builds a fillet into the air cusp instead of failing with NoRoom(OverflowKeepsNothing)
