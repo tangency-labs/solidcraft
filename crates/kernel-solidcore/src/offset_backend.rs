@@ -22,7 +22,7 @@ use solidcraft_smlib::{Brep, CheckLevel, Error as SmError};
 
 use crate::body::Body;
 use crate::history::{Change, EdgeOrigin, FaceOrigin, History};
-use crate::native::{body_from_smlib_ordered, smlib_body_ordered};
+use crate::native::{body_from_smlib_ordered, smlib_operand_ordered};
 use crate::{KernelError, Result, record};
 
 fn failed(op: &str, what: &str, e: impl crate::Cause) -> KernelError {
@@ -90,7 +90,8 @@ pub(crate) fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
             refusal: solidcore_ops::Error::OffsetRefused { why: solidcore_ops::OffsetRefusal::PastSide { largest }, .. },
             ..
         } if op == "offset faces" => KernelError::Invalid(format!(
-            "{op}: the face would move past the curved face beside it; keep the distance below {largest} mm in magnitude"
+            "{op}: the face would move past the curved face beside it; keep the distance below {} mm in magnitude",
+            crate::blend::trimmed_mm(largest)
         )),
         SmError::Refused(solidcore_ops::Error::OffsetRefused { why: solidcore_ops::OffsetRefusal::FaceCloses { largest }, .. })
         | SmError::RefusedWithDiagnostic {
@@ -137,10 +138,9 @@ pub(crate) fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
 }
 
 /// The refusal of `op`'s wall of `wall` mm that leaves no cavity: how far in from the faces it
-/// is offset from a point of the body had to be shown to be (`needs`: the wall and half the
-/// kernel's resolution) and what the kernel's search found (`deepest`, not a proof; `unproved`:
-/// a point that deep found whose distance the kernel could not prove), in mm. The kernel decides
-/// which; this only words it. The heading is the same for all three: the search not showing a
+/// is offset from a point of the body had to be shown to be (`needs`) and how far the search
+/// reached (`deepest`), in mm. `unproved` means the search found a point that deep and its
+/// distance could not be certified. The heading is the same for all three: the search not showing a
 /// cavity is no proof that there is none (solidcore's own words: the room test could not certify
 /// a cavity), so the wall only may be too thick, and a thinner wall is what to try.
 fn no_room_words(op: &str, wall: f64, needs: f64, deepest: Option<f64>, unproved: bool) -> String {
@@ -152,7 +152,7 @@ fn no_room_words(op: &str, wall: f64, needs: f64, deepest: Option<f64>, unproved
     };
     format!(
         "{op}: the wall may be too thick: no room for a cavity could be shown inside the body: a wall of {} mm needs a point \
-         more than {} mm in from the faces the wall follows (the wall and half the kernel's resolution){found}; try a thinner wall",
+         more than {} mm in from the faces the wall follows{found}; try a thinner wall",
         mm(wall),
         mm(needs)
     )
@@ -192,13 +192,14 @@ pub(crate) fn run_ordered(
     op: impl FnOnce(&Brep, Option<&Order>) -> std::result::Result<Brep, SmError>,
 ) -> Result<(Body, Option<History>)> {
     b.require_brep(name)?;
-    let (sb, ob) = smlib_body_ordered(b)?;
+    let (sb, ob) = smlib_operand_ordered(b)?;
     let tagged = sb.tagged(0).map_err(|e| failed(name, "tag", e))?;
     let r = op(&tagged, ob.as_ref()).map_err(|e| refused(name, wall, e))?;
     finish_run(name, b, &sb, ob, r)
 }
 
-/// Bring a tagged operation's result back, with its checked geometry and native origins.
+/// Bring a tagged operation's result back, with its checked geometry and native origins. `sb`
+/// is the SMLib form `b` keeps ([`smlib_operand_ordered`]).
 fn finish_run(name: &str, b: &Body, sb: &Brep, ob: Option<Order>, r: Brep) -> Result<(Body, Option<History>)> {
     use crate::validation::Step;
     let step = crate::validation::step();
@@ -213,7 +214,8 @@ fn finish_run(name: &str, b: &Body, sb: &Brep, ob: Option<Order>, r: Brep) -> Re
     if step == Step::Check
         && let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {name}"), body.kernel_record())?
     {
-        let input = sb.check(CheckLevel::All);
+        // on a copy, as the boolean checks its operands: `sb` is the body's kept form, which later operations share
+        let input = sb.try_clone().and_then(|c| c.check(CheckLevel::All));
         // With its history, so what the step carried over untouched may keep the warnings its
         // input came with (solidcore#3653).
         let with_history = history.is_some().then(|| body.clone().with_checked_history(history.clone(), &crate::record::counts(&[b])));
@@ -237,8 +239,8 @@ struct PickedFaces {
 /// The faces of `b` picked at `at`: each point resolved once, to the face nearest it by exact
 /// distance to the trimmed faces, then handed to SMLib by index. With `whole_surface`, the faces
 /// on one surface with a picked face join it, so a round wall stored in pieces moves or opens
-/// whole, including when the pick falls on its seam. `sb` is SMLib's form of `b` and `order` its
-/// numbering ([`smlib_body_ordered`]).
+/// whole, including when the pick falls on its seam. `sb` is the SMLib form `b` keeps, only read here,
+/// and `order` its numbering ([`smlib_operand_ordered`]).
 ///
 /// SMLib is never given a point to pick again: a point inside a face that ends in a tangent tip
 /// can lie on the face's edge, which SMLib's pick refuses as equally near two faces.
@@ -289,7 +291,7 @@ pub(crate) fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
         return Err(KernelError::Invalid("shell thickness must be positive".into()));
     }
     b.require_brep("shell")?;
-    let (sb, order) = smlib_body_ordered(b)?;
+    let (sb, order) = smlib_operand_ordered(b)?;
     let opened = picked_faces("shell", b, &sb, order.as_ref(), open, true)?.smlib;
     let tagged = sb.tagged(0).map_err(|e| failed("shell", "tag", e))?;
     let seen = std::cell::RefCell::new(None);
@@ -435,6 +437,11 @@ fn shell_refusal_cause(failure: &SmError) -> String {
                 "the wall reaches half the width between two opposite faces (of a boss, for example); a wall there must be thinner than {} mm",
                 mm(*largest)
             ),
+            Why::BossInsetsPart { below, .. } => format!(
+                "the wall parts the insets of two bosses whose sides cross, so the walls do not meet where the sides do; \
+                 a wall there must be thinner than {} mm",
+                mm(*below)
+            ),
             Why::LoopsCross { crossing } => format!("the outlines of a face's offset cross in a way the shell cannot resolve: {crossing}"),
             // the kernel's statement only in words: its own, never a cause read into it
             Why::Phrase { .. } => "the kernel cannot offset this body's faces into that wall".into(),
@@ -450,7 +457,7 @@ fn shell_refusal_cause(failure: &SmError) -> String {
 pub(crate) fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<(Body, Vec<usize>)> {
     const NAME: &str = "offset faces";
     b.require_brep(NAME)?;
-    let (sb, order) = smlib_body_ordered(b)?;
+    let (sb, order) = smlib_operand_ordered(b)?;
     let picked = picked_faces(NAME, b, &sb, order.as_ref(), at, true)?;
     let tagged = sb.tagged(0).map_err(|e| failed(NAME, "tag", e))?;
     let r = tagged.offset_faces_by_index(&picked.smlib, distance).map_err(|e| refused(NAME, None, e))?;
@@ -478,7 +485,7 @@ pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: V
     b.require_brep(NAME)?;
     let tolerance = exact_pick_reach(b);
     let chosen = b.face_within(at, tolerance)?.ok_or_else(|| KernelError::Invalid(format!("no face at {at}")))?;
-    let (sb, ob) = smlib_body_ordered(b)?;
+    let (sb, ob) = smlib_operand_ordered(b)?;
     let order = ob.ok_or_else(|| KernelError::Failed("transform face: cannot match the body's face order".into()))?;
     let index = if order.faces.is_empty() {
         chosen
@@ -611,7 +618,7 @@ pub(crate) fn draft(b: &Body, at: &[Vec3], neutral: &solidcore_record::Plane, pu
     }
     const NAME: &str = "draft";
     b.require_brep(NAME)?;
-    let (sb, order) = smlib_body_ordered(b)?;
+    let (sb, order) = smlib_operand_ordered(b)?;
     let picked = picked_faces(NAME, b, &sb, order.as_ref(), at, false)?;
     let tagged = sb.tagged(0).map_err(|e| failed(NAME, "tag", e))?;
     let o = neutral.origin;

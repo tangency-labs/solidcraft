@@ -61,7 +61,7 @@ print_stderr = "deny"
 # does nothing in any other build.
 solidcraft-bookmarks = { workspace = true }
 # The CLI, linked in so every desktop package ships one copy of the engine: `solidcraft-cli`
-# starts this same executable with `--cli` (src/main.rs, packaging/*/package.*).
+# starts this same executable with `--cli` (src/lib.rs, packaging/*/package.*).
 # Without its default features: this package's own turn on the same ones (its features only
 # forward to the engine), so a `--no-default-features` build of the app leaves them out too.
 solidcraft-cli = { path = "../solidcraft-cli", default-features = false }
@@ -153,7 +153,7 @@ solidcraft-3dx-client = { workspace = true }
 # driver does not shut the app out.
 hidapi = { version = "2.6.7", default-features = false, features = ["macos-shared-device"] }
 # Files opened from Finder and the Dock (src/open_documents.rs), and the full-screen title bar's
-# window (src/main.rs); all already come with eframe and rfd.
+# window (src/lib.rs); all already come with eframe and rfd.
 objc2 = "0.6"
 # The main window's view for src/native_titlebar_macos.rs (already in the tree through eframe and winit).
 raw-window-handle = "0.6"
@@ -172,10 +172,11 @@ signal-hook = { version = "0.4.5", default-features = false, features = ["iterat
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 winit = { version = "0.30", default-features = false, features = ["x11"] }
 # Bringing the window forward on X11 when a close asks about unsaved designs (src/come_forward.rs):
-# the window's id, and the window manager request winit doesn't send (MIT OR Apache-2.0; both
-# already in the tree through eframe and winit).
+# the window's id, and the window manager request winit doesn't send; the pen and mouse devices
+# through XInput2 (src/x11_pointers.rs) (MIT OR Apache-2.0; both already in the tree through eframe
+# and winit, which uses x11rb's xinput too).
 raw-window-handle = "0.6"
-x11rb = { version = "0.13", default-features = false }
+x11rb = { version = "0.13", default-features = false, features = ["xinput"] }
 # The crash watchdog passes a stop signal on to the app it runs (src/watchdog.rs), through a safe
 # API (no unsafe); already in the tree through crates/io (MIT OR Apache-2.0).
 rustix = { version = "1", default-features = false, features = ["std", "process"] }

@@ -22,7 +22,7 @@ use solidcraft_doc::frame::{
 use solidcraft_doc::{Feature, FeatureKind, ModelState, SketchId};
 use solidcraft_sketch::Sketch;
 
-use super::features::{add_feature, check_expr, sketch_id};
+use super::features::{add_feature, built_length, check_expr, sketch_id};
 use super::sketch::edit;
 use super::{CommandSpec, in_sketch, not_in_sketch};
 use crate::params::{bad, bool_, expr, num, str_, string_list, vec2};
@@ -126,7 +126,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<ProfileInsertResult>)
         .params(concat!(
         profile_doc!(),
-        "; at?: [x,y] (sketch mm, default the origin); anchor?: origin|center|centroid|top_left|top|top_right|left|right|bottom_left|bottom|bottom_right (the profile point placed on `at`: its origin, the default and a built-in profile's centre, its bounding box's centre, its centroid, or a corner or edge middle of its bounding box); angle?: radians, counter-clockwise; fixed?: bool (default true: the curves are locked, so solving the sketch keeps the shape); sketch?: id|name (default: the sketch being edited). Returns the section as frame.profile.properties does",
+        "; at?: [x,y] (sketch mm, default the origin); anchor?: origin|center|centroid|top_left|top|top_right|left|right|bottom_left|bottom|bottom_right (the profile point placed on `at`: its origin, the default and a built-in profile's centre, its bounding box's centre, its centroid, or a corner or edge middle of its bounding box); angle?: radians, counter-clockwise; fixed?: bool (default true: the curves are locked, so solving the sketch keeps the shape)",
+        sketch_target_doc!(),
+        ". Returns the section as frame.profile.properties does",
         created_doc!()
     )),
     // Reached from menus and scripts: no ribbon button.
@@ -943,7 +945,7 @@ fn no_piece(lines: &[String], ids: &[String], later: &frame::LaterPieces) -> std
 /// design, as a new feature's input is), then checked within 0…[`frame::MAX_GAP`] mm, `what` naming it.
 fn design_gap(s: &Session, e: &str, cmd: &str, what: &str) -> Result<String> {
     let e = s.doc.with_design_unit(e, solidcraft_doc::expr::Kind::Length);
-    let g = s.doc.eval(&e, solidcraft_doc::expr::Kind::Length).map_err(|err| bad(cmd, format!("{what}: {err}")))?;
+    let g = built_length(s, &e).map_err(|err| bad(cmd, format!("{what}: {err}")))?;
     frame::checked_gap(g, what).map_err(|e| bad(cmd, e.to_string()))?;
     Ok(e)
 }
@@ -1321,7 +1323,7 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => None,
         Some(_) => {
             let e = expr(p, "gap").ok_or_else(|| bad(cmd, "`gap` must be a length expression"))?;
-            let g = s.doc.eval(&s.doc.with_design_unit(&e, Kind::Length), Kind::Length).map_err(|err| bad(cmd, format!("gap: {err}")))?;
+            let g = built_length(s, &s.doc.with_design_unit(&e, Kind::Length)).map_err(|err| bad(cmd, format!("gap: {err}")))?;
             if !(0.0..=frame::MAX_TRIM_GAP).contains(&g) {
                 return Err(bad(cmd, format!("`gap` must be 0…{} mm", frame::MAX_TRIM_GAP)));
             }

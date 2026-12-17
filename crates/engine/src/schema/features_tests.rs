@@ -288,6 +288,7 @@ fn schemas_and_the_key_check_agree() {
             "knots",
             "mid",
             "name",
+            "overflow",
             "participants",
             "radii",
             "radius",
@@ -335,6 +336,7 @@ fn combine_schema_and_the_key_check_agree() {
             "chamfer_angle",
             "chamfer_depth",
             "class",
+            "clearance",
             "cone_tip",
             "continuous_flanks",
             "designation",
@@ -1090,6 +1092,7 @@ fn feature_result_serializes_like_the_old_reply() {
             component: None,
             notice: None,
             note: None,
+            picks: vec![],
         };
         assert_eq!(serde_json::to_value(&new).ok(), Some(old));
     }
@@ -1152,7 +1155,8 @@ fn fillet_replies_match_its_output_schema() {
     );
     run(json!({"edges": boss, "radius": "1 mm", "turn": "Swept"}));
     run(json!({"edges": boss, "radius": 1, "turn": "swept", "fit": "reduce"}));
-    let reduced = run(json!({"edges": [[20, 0, 10]], "radius": 15, "fit": "reduce"}));
+    // the boss's four top edges at 6, wider than its 5 high sides and 10 wide top: reduced
+    let reduced = run(json!({"edges": [[20, 10, 15], [25, 15, 15], [20, 20, 15], [15, 15, 15]], "radius": 6, "fit": "reduce"}));
     assert!(reduced.get("radius_applied").is_some_and(Value::is_number) && reduced.get("radii_applied").is_some_and(Value::is_array), "{reduced}");
     run(json!({"edges": [[20, 0, 10]], "radius": 1, "type": "chord"}));
     run(json!({"edges": [[20, 0, 10]], "type": "two_distance", "distance": 1, "distance2": "2 mm", "flip": true}));
@@ -1202,12 +1206,13 @@ fn chamfer_check_takes_what_the_schema_allows() {
 
 /// #12884: Chamfer replies with `FeatureResult`, with the keys it gave before, in each of its
 /// forms: one distance, two, a distance and an angle, flipped, an edge by index, and every
-/// optional key `null`. In Warn, without warnings, so its contract takes each call.
+/// optional key `null`. In Warn, without warnings, so its contract takes each call. Since #31962
+/// the reply also has `picks`, the edge each pick took.
 #[test]
 fn chamfer_replies_with_feature_result() {
     let schema = output_schema_for::<FeatureResult>();
     let schema = schema.as_value();
-    let before = BTreeSet::from(["feature", "name", "bodies", "created_bodies", "changed_bodies", "removed_bodies", "warning", "ms"]);
+    let before = BTreeSet::from(["feature", "name", "bodies", "created_bodies", "changed_bodies", "removed_bodies", "warning", "ms", "picks"]);
     // A 40 x 30 x 10 plate with a 10 x 10 x 5 boss on it, whose top edges `boss` are.
     let run = |p: Value| {
         let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
@@ -1441,7 +1446,8 @@ fn revolve_replies_match_the_output_schema_and_forms_are_accepted() {
     }
     // Warn reports what the contract refuses and runs the call anyway.
     let typo = s.execute("solid.revolve", &json!({"axis": "y", "angel": 10})).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(typo["param_warnings"], json!(["unknown key `angel`"]));
+    // `angel` is `angle` with two neighbours swapped: one edit, so the check names it.
+    assert_eq!(typo["param_warnings"], json!(["unknown key `angel`; did you mean `angle`?"]));
     assert!(conforms(schema, schema, &typo), "{typo}");
 }
 
@@ -1520,6 +1526,46 @@ fn revolve_to_a_plane_or_a_construction_point_passes_the_strict_check() {
         assert!(conforms(schema, schema, &p), "{p}");
         let r = s.execute("solid.revolve", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
         assert!(r.get("param_warnings").is_none(), "{p}: {r}");
+    }
+}
+
+/// The target `timeline.inspect` shows as `to_ref` (a reference as saved, `{type: plane, plane:
+/// {type: construction | face, ...}}`) is a `to` the input schema describes and the strict
+/// check takes: sent again it builds the same solid, and an edit that keeps it, or keeps the
+/// point `to` beside it, passes the strict check and leaves the solid as it was.
+#[test]
+fn revolve_to_the_saved_plane_inspect_shows_passes_the_strict_check() {
+    let schema = input_schema_for::<super::RevolveParams>();
+    let schema = schema.as_value();
+    let volume = |s: &mut Session, name: &str| {
+        let m = s.execute("inspect.measure", &json!({"bodies": [name]})).unwrap_or_else(|e| panic!("{e}"));
+        m["bodies"][0]["volume_mm3"].as_f64().unwrap_or(f64::NAN)
+    };
+    // z = 1, a plane away from the axis; the Block's z = 0 face, a plane through it.
+    for (to, kind) in [(json!({"plane": "Stop"}), "construction"), (json!({"face": [22, 2, 0]}), "face")] {
+        let mut s = revolve_rig(ParamCheck::Strict);
+        s.execute("construct.plane.offset", &json!({"base": "XY", "offset": 1, "name": "Stop"})).unwrap_or_else(|e| panic!("{e}"));
+        let first = json!({"sketch": "Profile", "axis": "y", "to": to, "body_name": "A"});
+        let id = s.execute("solid.revolve", &first).unwrap_or_else(|e| panic!("{first}: {e}"))["feature"].clone();
+        let want = volume(&mut s, "A");
+        assert!(want > 0.0, "{kind}: {want}");
+        let definition = s.execute("timeline.inspect", &json!({"feature": id})).unwrap_or_else(|e| panic!("{e}"))["definition"].clone();
+        let shown = definition["to_ref"].clone();
+        assert_eq!((&shown["type"], &shown["plane"]["type"]), (&json!("plane"), &json!(kind)), "{shown}");
+        let again = json!({"sketch": "Profile", "axis": "y", "to": shown, "body_name": "B"});
+        assert!(conforms(schema, schema, &again), "{kind}: {again}");
+        let r = s.execute("solid.revolve", &again).unwrap_or_else(|e| panic!("{again}: {e}"));
+        assert!(r.get("param_warnings").is_none(), "{kind}: {r}");
+        let got = volume(&mut s, "B");
+        assert!((got - want).abs() < want * 1e-9, "{kind}: replayed {got}, first {want}");
+        for kept in [shown.clone(), definition["to"].clone()] {
+            let params = json!({"sketch": "Profile", "axis": "y", "to": kept, "body_name": "A"});
+            assert!(conforms(schema, schema, &params), "{kind}: {params}");
+            s.execute("timeline.redefine", &json!({"feature": id, "command": "solid.revolve", "params": params}))
+                .unwrap_or_else(|e| panic!("{kind}: redefine keeping {kept}: {e}"));
+            let got = volume(&mut s, "A");
+            assert!((got - want).abs() < want * 1e-9, "{kind}: redefined {got}, first {want}");
+        }
     }
 }
 
@@ -1749,6 +1795,7 @@ fn pattern_schemas_and_the_key_check_agree() {
             "skip",
             "skip_members",
             "spacing",
+            "spacing_measured",
             "start",
             "start_fraction",
         ],
@@ -1886,6 +1933,7 @@ fn the_pattern_checks_take_what_the_schemas_allow() {
         (with(row(), json!({"dir2": [0, 1, 0], "count2": 2, "spacing2": 8, "alignment2": "center", "reversed2": true})), true),
         (with(row(), json!({"dir2": null, "count2": null, "spacing2": null})), true),
         (with(without(row(), "spacing1"), json!({"distance1": "count_extent", "extent1": "80 mm"})), true),
+        (with(without(row(), "spacing1"), json!({"distance1": "count_total", "extent1": "59.74 mm"})), true),
         (with(without(row(), "count1"), json!({"distance1": "spacing_extent", "extent1": 80, "copy_at_end1": true})), true),
         (with(row(), json!({"dir2": [0, 1, 0], "distance2": "spacing_extent", "spacing2": 8, "extent2": 30, "copy_at_end2": false})), true),
         (with(row(), json!({"distance1": null, "distance2": null, "extent1": null, "copy_at_end1": null})), true),
@@ -2105,7 +2153,7 @@ fn strict_keeps_the_shell_and_draft_errors() {
         ("solid.shell", json!({"faces": null, "thickness": 1})),
         ("solid.shell", json!({"faces": 5, "thickness": 1})),
         ("solid.shell", json!({"faces": [true], "thickness": 1})),
-        ("solid.shell", json!({"faces": vec![[0, 0, 0]; 1001], "thickness": 1})),
+        ("solid.shell", json!({"faces": vec![[0, 0, 0]; crate::schema::MAX_FACE_PICKS + 1], "thickness": 1})),
         ("solid.draft", json!({"angle": 3, "neutral": "XY"})),
         ("solid.draft", json!({"faces": [], "angle": 3, "neutral": "XY"})),
         ("solid.draft", json!({"faces": [[1, 2]], "angle": 3, "neutral": "XY"})),
@@ -2125,6 +2173,62 @@ fn strict_keeps_the_shell_and_draft_errors() {
         assert!(off.is_some(), "{id} {p} should fail today");
         assert_eq!(cube(ParamCheck::Strict).execute(id, &p).err().map(|e| e.to_string()), off, "{id} {p}");
     }
+}
+
+/// #28161: a finely faceted body has thousands of small faces in the region the user opens, and
+/// the report sent 2306 picks. Shell takes them: here 2306 different points on the cube's top
+/// face, with the check off and in strict. A list over the limit is refused with the number sent.
+#[test]
+fn shell_takes_the_2306_picked_faces_of_the_report() {
+    let picks: Vec<Value> = (0..2306).map(|i| json!([1.0 + f64::from(i % 50) * 0.36, 1.0 + f64::from(i / 50) * 0.36, 20])).collect();
+    assert!(picks.len() > 1000);
+    let p = json!({"faces": picks, "thickness": 2});
+    for level in [ParamCheck::Off, ParamCheck::Strict] {
+        cube(level).execute("solid.shell", &p).unwrap_or_else(|e| panic!("{level:?}: {e}"));
+    }
+    let sent = crate::schema::MAX_FACE_PICKS + 1;
+    let too_many = json!({"faces": vec![[10, 10, 20]; sent], "thickness": 2});
+    for level in [ParamCheck::Off, ParamCheck::Strict] {
+        let error = cube(level).execute("solid.shell", &too_many).err().map(|e| e.to_string());
+        assert_eq!(error.as_deref(), Some("invalid parameters for `solid.shell`: select 1…4096 faces, not 4097"), "{level:?}");
+    }
+}
+
+/// #28161: the face limit holds for distinct faces too, so the kernel never meets a longer list.
+/// A 5 mm slab whose front is a sawtooth of 4098 teeth has more than 4097 side faces; a pick on
+/// each of 4097 of them is refused by Shell and Offset Face with the engine's own message, before
+/// the rebuild. 4096 of those picks pass the `faces` check (the schema here: the rebuild of a
+/// shell of 4096 faces would take minutes).
+#[test]
+fn shell_and_offset_face_refuse_more_distinct_faces_than_the_kernel_takes() {
+    let teeth = 4098;
+    let mut outline: Vec<Value> = (0..=teeth).map(|i| json!([f64::from(i), f64::from(i % 2)])).collect();
+    outline.extend([json!([f64::from(teeth), 10]), json!([0, 10])]);
+    let mut s = Session { param_check: ParamCheck::Off, ..Session::default() };
+    for (id, p) in [
+        ("sketch.create", json!({"plane": "XY"})),
+        ("sketch.line", json!({"points": outline, "closed": true})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"distance": 5, "operation": "new", "body_name": "Saw"})),
+    ] {
+        s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+    }
+    let faces = s.model.state().body("Saw").map(|b| b.body.face_count());
+    assert!(faces.is_some_and(|n| n > crate::schema::MAX_FACE_PICKS + 1), "{faces:?}");
+    // The middle of each tooth's flank: a different face for each pick.
+    let picks = |n: usize| -> Vec<Value> { (0u32..).take(n).map(|i| json!([f64::from(i) + 0.5, 0.5, 2.5])).collect() };
+    let sent = crate::schema::MAX_FACE_PICKS + 1;
+    for (id, rest) in [("solid.shell", json!({"thickness": 0.2})), ("solid.offset_face", json!({"distance": 0.2}))] {
+        let mut p = rest.clone();
+        p["faces"] = Value::Array(picks(sent));
+        for level in [ParamCheck::Off, ParamCheck::Strict] {
+            s.param_check = level;
+            let error = s.execute(id, &p).err().map(|e| e.to_string());
+            assert_eq!(error, Some(format!("invalid parameters for `{id}`: select 1…4096 faces, not 4097")), "{id} {level:?}");
+        }
+    }
+    let most = serde_json::from_value::<crate::schema::types::FaceRefs>(Value::Array(picks(crate::schema::MAX_FACE_PICKS)));
+    assert_eq!(most.err().map(|e| e.to_string()), None);
 }
 
 /// #12752: keys of the wrong type that Shell and Draft ignore today (a `tangent_chain` that isn't

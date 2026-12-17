@@ -1509,6 +1509,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 // anything is split or combined.
                 let (t11, t12) = (sol.start.param(0)?, sol.end.param(0)?);
                 let (t21, t22) = (sol.start.param(1)?, sol.end.param(1)?);
+
                 let collapses = self.overlap_collapses_to_an_end(k, &*geometry, pe1, t11, t12)?
                     || self.overlap_collapses_to_an_end(k, &*geometry, pe2, t21, t22)?;
                 // Not upstream (#22813): two proto edges that meet at a proto vertex are
@@ -1544,6 +1545,77 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                         }
                     }
                     continue;
+                }
+                // Not upstream (#30355): when one disjoint proto edge is a self-loop whose
+                // entire curve is certified inside its single proto vertex's tolerance ball
+                // (`speck_on_vertex`) and the other is not, their range overlap is
+                // geometrically a single-point contact at that vertex. Split the longer edge
+                // once at the overlap midpoint, combine that vertex with the speck's proto
+                // vertex (widened to cover the speck), and remove the redundant self-loop
+                // speck so it neither fails with `OverlapBelowSplitResolution` nor combines
+                // a full edge into a collapsed loop.
+                let speck_info =
+                    |pe: ProtoEdgeId| -> Result<Option<(ProtoVertexId, f64, Point3, Point3)>> {
+                        let e = self
+                            .proto_edge(pe)
+                            .ok_or(dangling("proto edge is deleted"))?;
+                        let (Some(s), Some(t)) = (e.start_proto_vertex(), e.end_proto_vertex())
+                        else {
+                            return Ok(None);
+                        };
+                        if s != t {
+                            return Ok(None);
+                        }
+                        let Some(&first_ed) = e.edge_definitions().first() else {
+                            return Ok(None);
+                        };
+                        let Some(pv) = self.proto_vertex(s) else {
+                            return Ok(None);
+                        };
+                        let ivl = e.xsect_interval();
+                        let speck_tol = pv.tolerance(k) + e.tolerance(k);
+                        let crv_handle = self
+                            .edge_def(first_ed)
+                            .ok_or(dangling("edge definition is deleted"))?
+                            .xsect_curve_3d();
+                        let crv = curve_of(&*geometry, crv_handle)?;
+                        Ok(
+                            super::p2::speck_on_vertex(k, crv, ivl, pv.position(), speck_tol)?
+                                .map(|(gap, p0, p1)| (s, gap, p0, p1)),
+                        )
+                    };
+                match (speck_info(pe1)?, speck_info(pe2)?) {
+                    (Some((spv, gap, p0, p1)), None) => {
+                        let t_mid = 0.5 * (t21 + t22);
+                        let (npv, _npe) = self.proto_edge_split(k, geometry, pe2, t_mid)?;
+                        let lpv = self.which_pv_to_combine(k, &*geometry, pe2, t_mid, npv)?;
+                        self.combine_and_delete_pvs(Some(spv), lpv)?;
+                        if let Some(pv_mut) = self.proto_vertex_mut(spv) {
+                            pv_mut.absorb(&[p0, p1], true);
+                            pv_mut.set_raw_tolerance(max2(pv_mut.raw_tolerance(), gap));
+                            pv_mut.set_position(pv_mut.position());
+                        }
+                        self.remove_proto_edge(pe1)?;
+                        self.forget_proto_edge(pe1);
+                        deleted.extend(self.delete_proto_edge_object(pe1));
+                        return Ok(deleted);
+                    }
+                    (None, Some((spv, gap, p0, p1))) => {
+                        let t_mid = 0.5 * (t11 + t12);
+                        let (npv, _npe) = self.proto_edge_split(k, geometry, pe1, t_mid)?;
+                        let lpv = self.which_pv_to_combine(k, &*geometry, pe1, t_mid, npv)?;
+                        self.combine_and_delete_pvs(Some(spv), lpv)?;
+                        if let Some(pv_mut) = self.proto_vertex_mut(spv) {
+                            pv_mut.absorb(&[p0, p1], true);
+                            pv_mut.set_raw_tolerance(max2(pv_mut.raw_tolerance(), gap));
+                            pv_mut.set_position(pv_mut.position());
+                        }
+                        self.remove_proto_edge(pe2)?;
+                        self.forget_proto_edge(pe2);
+                        deleted.extend(self.delete_proto_edge_object(pe2));
+                        return Ok(deleted);
+                    }
+                    _ => {}
                 }
                 if collapses {
                     return Err(SolidError::topology(
@@ -2416,29 +2488,22 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         refusal
     }
 
-    /// The part of `SmProtoTopologyManager::ResolveOverlappingProtoEdges()` that replaces
-    /// one overlapping proto edge `group` whose lowest source topologies are `topos`: takes
-    /// the group out of the proto faces' coincident lists, deletes its proto edges, their
-    /// edge definitions and the proto vertices left without proto edges, classifies the
-    /// coincident curve against the source faces and makes the proto edges of the
-    /// classification. The curves deleted are added to `deleted_curves`.
+    /// The part of `SmProtoTopologyManager::ResolveOverlappingProtoEdges()` that takes the proto
+    /// edges of `group` out: out of the proto faces' coincident lists, their edge definitions
+    /// and the proto edges deleted, and the proto vertices left without proto edges with them.
+    /// The curves deleted are added to `deleted_curves`. Returns every proto face that listed
+    /// a proto edge of the group as coincident.
     ///
     /// # Errors
     ///
-    /// The first failing step's error; the caller refuses on it (#18927).
-    fn replace_overlap_group(
+    /// [`SolidError::InvalidInput`] for a deleted object.
+    fn take_out_proto_edges(
         &mut self,
-        k: &Kernel,
-        geometry: &mut impl ProtoBrep<O>,
-        ti_approx_tol_3d: f64,
-        tol: f64,
         group: &[ProtoEdgeId],
-        (topo1, topo2): (Option<O>, Option<O>),
         deleted_curves: &mut Vec<O>,
-    ) -> Result<()> {
+    ) -> Result<Vec<ProtoFaceId>> {
         // PFs keep a list of coincident PEs. Check every ProtoFace: the group can be
         // coincident with more than one, and its PEs are deleted below.
-        let mut replace_coin_pe = false;
         // every ProtoFace that listed a PE of the group
         let mut replace_pfs: Vec<ProtoFaceId> = Vec::new();
         let pfs: Vec<ProtoFaceId> = self.proto_faces().to_vec();
@@ -2450,7 +2515,6 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             let size = list.len();
             list.retain(|p| !group.contains(p));
             if list.len() != size {
-                replace_coin_pe = true;
                 replace_pfs.push(pf);
             }
         }
@@ -2527,6 +2591,31 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 }
             }
         }
+        Ok(replace_pfs)
+    }
+
+    /// The part of `SmProtoTopologyManager::ResolveOverlappingProtoEdges()` that replaces
+    /// one overlapping proto edge `group` whose lowest source topologies are `topos`: takes
+    /// the group out of the proto faces' coincident lists, deletes its proto edges, their
+    /// edge definitions and the proto vertices left without proto edges, classifies the
+    /// coincident curve against the source faces and makes the proto edges of the
+    /// classification. The curves deleted are added to `deleted_curves`.
+    ///
+    /// # Errors
+    ///
+    /// The first failing step's error; the caller refuses on it (#18927).
+    fn replace_overlap_group(
+        &mut self,
+        k: &Kernel,
+        geometry: &mut impl ProtoBrep<O>,
+        ti_approx_tol_3d: f64,
+        tol: f64,
+        group: &[ProtoEdgeId],
+        (topo1, topo2): (Option<O>, Option<O>),
+        deleted_curves: &mut Vec<O>,
+    ) -> Result<()> {
+        let replace_pfs = self.take_out_proto_edges(group, deleted_curves)?;
+        let replace_coin_pe = !replace_pfs.is_empty();
 
         // classify the Edge->Curve against the SrcFaces
         let e1 = as_kind(topo1, ClassObjectKind::Edge);
@@ -2793,6 +2882,143 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             }
         }
         Ok(())
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#30859): deletes every spur of the intersection
+    /// loop that lies on an edge of one B-rep and in a face of the other (each of its
+    /// definitions comes from one such edge and face). A spur ends at a
+    /// proto vertex no other proto edge reaches, and starts at one the loop runs through
+    /// without it: an even number of other proto edges, at least two. A face pair's curve that
+    /// runs within the edge's tolerance of an edge of its face is classified on that edge
+    /// there, and where its gap to the edge grows past the tolerance it leaves the edge
+    /// outward: off the face, it ends. The edge's other face meets the face in a curve of its
+    /// own, which reaches the edge only where it crosses or touches it, not where the first
+    /// curve's gap reached the tolerance. So the piece's end there joins nothing, and imprinted
+    /// it left the loop open (a tube's hole rim up to 0.0095 under an M4 thread's flank, at its
+    /// tolerance of 0.01: the flank's curve in the hole's wall ran on the rim from -13° to -54°
+    /// about the hole and stopped there, while the flank's curve in the tube's outside meets
+    /// the rim at -15° and -82° only, and goes on through -15°). A piece with both ends loose
+    /// (two bodies touching along a line), or one that continues a chain (one other proto edge
+    /// at its other end), may be what the merge closes the loop with, and stays; so does a piece
+    /// coincident with a proto face, an edge a coincident face pair copies whole onto the
+    /// other body's face of the same surface (a bore recut coaxially at its own radius), and a
+    /// piece whose loose end is on a vertex of its edge or on the boundary of its face: there
+    /// the edge or the face ends, so the piece is the whole of a line the bodies touch along,
+    /// not a curve that left the edge, which ends inside both (a channel wall's seam on the
+    /// line where a column standing in the channel is tangent to the wall, up to the column's
+    /// top circle, which touches the seam in that one point). One pass
+    /// finds them all: deleting a spur leaves its loose proto vertex without proto edges and an
+    /// odd number of others at its other one, so it makes no new spur, and a spur found before
+    /// is checked again before it goes. The caller runs it only where both B-reps are closed
+    /// and manifold: other bodies' curves may end on an open boundary, where such a piece is
+    /// the loop's own end (the shell an offset rounds an inset with keeps its pieces). Returns
+    /// the curves deleted.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::InvalidInput`] for a deleted object; [`SolidError::Cancelled`].
+    pub(crate) fn drop_loose_edge_in_face_pieces(&mut self, k: &Kernel) -> Result<Vec<O>> {
+        let mut spurs = Vec::new();
+        for &pe in self.proto_edges() {
+            k.check_cancelled("topology::proto_topology::p3::drop_loose_edge_in_face_pieces")?;
+            if self.is_loose_edge_in_face_piece(pe)? {
+                spurs.push(pe);
+            }
+        }
+        let mut deleted_curves = Vec::new();
+        for pe in spurs {
+            k.check_cancelled("topology::proto_topology::p3::drop_loose_edge_in_face_pieces")?;
+            if self.proto_edge(pe).is_some() && self.is_loose_edge_in_face_piece(pe)? {
+                self.take_out_proto_edges(&[pe], &mut deleted_curves)?;
+            }
+        }
+        Ok(deleted_curves)
+    }
+
+    /// Whether `pe` lies on an edge of one B-rep and in a face of the other, by every one of
+    /// its definitions, and is a spur of the loop: one of its two (distinct) proto vertices has
+    /// no other proto edge, the other an even number of others, at least two; it coincides with
+    /// no proto face, and its loose end lies inside its edge and inside its face
+    /// ([`Self::drop_loose_edge_in_face_pieces`]).
+    fn is_loose_edge_in_face_piece(&self, pe: ProtoEdgeId) -> Result<bool> {
+        let e = self
+            .proto_edge(pe)
+            .ok_or(dangling("proto edge is deleted"))?;
+        let (Some(start), Some(end)) = (e.start_proto_vertex(), e.end_proto_vertex()) else {
+            return Ok(false);
+        };
+        if start == end {
+            return Ok(false);
+        }
+        let eds = e.edge_definitions();
+        let Some(&first) = eds.first() else {
+            return Ok(false);
+        };
+        let d = self
+            .edge_def(first)
+            .ok_or(dangling("edge definition is deleted"))?;
+        let topos = (as_topology(d.src_topo(1)), as_topology(d.src_topo(2)));
+        let edge_in_face = |(t1, t2): (Option<O>, Option<O>)| {
+            (as_kind(t1, ClassObjectKind::Edge).is_some()
+                && as_kind(t2, ClassObjectKind::Face).is_some())
+                || (as_kind(t1, ClassObjectKind::Face).is_some()
+                    && as_kind(t2, ClassObjectKind::Edge).is_some())
+        };
+        if !edge_in_face(topos) {
+            return Ok(false);
+        }
+        for &ed in eds {
+            let d = self
+                .edge_def(ed)
+                .ok_or(dangling("edge definition is deleted"))?;
+            if (as_topology(d.src_topo(1)), as_topology(d.src_topo(2))) != topos {
+                return Ok(false);
+            }
+        }
+        let count = |pv: ProtoVertexId| -> Result<usize> {
+            Ok(self
+                .proto_vertex(pv)
+                .ok_or(dangling("proto vertex is deleted"))?
+                .num_proto_edges())
+        };
+        let (at_start, at_end) = (count(start)?, count(end)?);
+        // one end reaches no other proto edge; the other is on a loop without this one: an even
+        // number of others, at least two, run through it
+        let on_loop = |n: usize| n >= 3 && (n - 1) % 2 == 0;
+        let loose = if at_start == 1 && on_loop(at_end) {
+            start
+        } else if at_end == 1 && on_loop(at_start) {
+            end
+        } else {
+            return Ok(false);
+        };
+        // a piece that coincides with a proto face is a copy of an edge onto a face of the same
+        // surface, which coincident face pairs place whole: it is no curve's spur
+        if !e.coinc_proto_faces().is_empty() {
+            return Ok(false);
+        }
+        // a curve that left the edge's tolerance ends inside the edge and inside the face; a
+        // loose end on the edge's vertex or on the face's boundary is where the edge or the face
+        // ends, so the piece is a whole line of contact there
+        let (edge_side, face_side) = if as_kind(topos.0, ClassObjectKind::Edge).is_some() {
+            (1, 2)
+        } else {
+            (2, 1)
+        };
+        let vds = self
+            .proto_vertex(loose)
+            .ok_or(dangling("proto vertex is deleted"))?
+            .vertex_definitions();
+        let mut inside = !vds.is_empty();
+        for &vd in vds {
+            let v = self
+                .vertex_def(vd)
+                .ok_or(dangling("vertex definition is deleted"))?;
+            inside = inside
+                && v.src_topo_type(edge_side) == PointClassType::Edge
+                && v.src_topo_type(face_side) == PointClassType::Face;
+        }
+        Ok(inside)
     }
 }
 

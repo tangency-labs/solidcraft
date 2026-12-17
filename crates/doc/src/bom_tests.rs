@@ -909,6 +909,57 @@ fn a_rows_quantity_adds_up_its_placements() {
     assert_eq!(of(&q, "Pack"), Some(Quantity::Pieces(16.0)));
 }
 
+/// The quantity column of a parts list is what one of the row above holds, as it is for a part
+/// without a typed quantity.
+#[test]
+fn a_parts_list_gives_a_typed_quantity_in_one_of_the_row_above() {
+    let mut doc = Document::default();
+    let (kit, _) = add(&mut doc, "Kit", 0);
+    place(&mut doc, kit, 0);
+    let (pack, _) = add(&mut doc, "Pack", kit);
+    set(&mut doc, pack, "bom_quantity", "4");
+    let (cable, _) = add(&mut doc, "Cable", kit);
+    set(&mut doc, cable, "bom_quantity", "1.5 m");
+    // Of one part number: a box of 4 and a loose one.
+    let (boxed, _) = add(&mut doc, "Box", kit);
+    let (loose, _) = add(&mut doc, "Loose", kit);
+    number(&mut doc, boxed, "K-1");
+    number(&mut doc, loose, "K-1");
+    set(&mut doc, boxed, "bom_quantity", "4");
+    let shown = |doc: &Document| -> Vec<(String, Option<String>)> {
+        let list = listed(doc, view(View::AllLevels)).unwrap();
+        let parts = crate::drawing::table::PartsList {
+            of: crate::drawing::SheetComponent::UNBOUND,
+            view: View::AllLevels,
+            group: Group::default(),
+            fold: false,
+            purchased_contents: false,
+            mass: Default::default(),
+            hardware: false,
+        };
+        parts.rows(&list, "mm").into_iter().map(|r| (r.fields["name"].clone(), r.fields.get("quantity").cloned())).collect()
+    };
+    let one = |name: &str, quantity: &str| (name.to_string(), Some(quantity.to_string()));
+    assert_eq!(shown(&doc), [one("Kit", "2"), one("Box; Loose", "5"), one("Cable", "1500.00 mm"), one("Pack", "4")]);
+}
+
+/// Two assemblies of one part number whose cables are different lengths have no one quantity.
+#[test]
+fn a_parts_list_leaves_out_a_quantity_that_differs_between_the_rows_above() {
+    let mut doc = Document::default();
+    for (name, length) in [("A", "1 m"), ("B", "2 m")] {
+        let (frame, _) = add(&mut doc, name, 0);
+        number(&mut doc, frame, "F-1");
+        let (cable, _) = add(&mut doc, &format!("Cable {name}"), frame);
+        number(&mut doc, cable, "C-1");
+        set(&mut doc, cable, "bom_quantity", length);
+    }
+    let list = listed(&doc, view(View::AllLevels)).unwrap();
+    let rows = list.rows_deep();
+    let cable = rows.iter().find(|(_, r)| r.part_number == "C-1").map(|(_, r)| (r.count, r.each, r.quantity, r.each_quantity));
+    assert_eq!(cable, Some((2, 1, Quantity::Length(3000.0), Some(Quantity::Unknown(Uncounted::Mixed)))));
+}
+
 #[test]
 fn a_virtual_component_holding_something_is_named() {
     let mut doc = Document::default();

@@ -243,6 +243,39 @@ fn finger_joint_only_defaults_invalid_or_negative_values_when_they_are_absent_or
     }
 }
 
+/// #31877: a plate with an enclosed cavity, or whose body holds a second piece, is a closed solid:
+/// the refusal names what it is, the body it is, and leaves the design as it was.
+#[test]
+fn finger_joint_names_an_enclosed_cavity_and_a_second_piece() {
+    let plates = || {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", &json!({"length":150,"width":50,"height":5,"corner":[0,0,0],"body_name":"PlateA"}));
+        run(&mut s, "solid.box", &json!({"length":5,"width":50,"height":100,"corner":[70,0,0],"body_name":"PlateB"}));
+        s
+    };
+    let refused = |s: &mut Session, bodies: Value| {
+        let before = s.doc.clone();
+        let error = s.execute("solid.finger_joint", &json!({"bodies":bodies,"count":5})).unwrap_err().to_string();
+        assert_eq!(s.doc, before, "a refused joint leaves the design as it was");
+        error
+    };
+    // A cut wholly inside PlateB leaves a closed cavity.
+    let mut s = plates();
+    run(&mut s, "solid.box", &json!({"length":2,"width":15,"height":35,"corner":[71.5,15,50],"operation":"cut","targets":["PlateB"]}));
+    let error = refused(&mut s, json!(["PlateA", "PlateB"]));
+    assert!(error.contains("the second body has an enclosed cavity"), "{error}");
+    let error = refused(&mut s, json!(["PlateB", "PlateA"]));
+    assert!(error.contains("the first body has an enclosed cavity"), "{error}");
+    // A box joined into PlateB without touching it: one body, two pieces.
+    let mut s = plates();
+    run(&mut s, "solid.box", &json!({"length":5,"width":5,"height":5,"corner":[70,25,150],"operation":"join","targets":["PlateB"]}));
+    let error = refused(&mut s, json!(["PlateA", "PlateB"]));
+    assert!(error.contains("the second body is made of 2 separate pieces"), "{error}");
+    // The plain plates join.
+    let mut s = plates();
+    run(&mut s, "solid.finger_joint", &json!({"bodies":["PlateA","PlateB"],"count":5}));
+}
+
 fn assert_bad_finger_joint_params(s: &mut Session, params: &Value) {
     let feature_count = s.doc.features.len();
     let error = s.execute("solid.finger_joint", params).unwrap_err();

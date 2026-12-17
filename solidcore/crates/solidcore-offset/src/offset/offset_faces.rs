@@ -24,6 +24,7 @@
 //! | [`OffsetFacesExecutive::take_off`]    | `OffsetFaces` step 3 (the blends taken off)       |
 //! | [`OffsetFacesExecutive::offset_faces`] | `OffsetFaces`                                    |
 //! | [`OffsetFacesExecutive::move_onto`]   | (not in the fork) `OffsetFaces` with step 4 a move onto given surfaces |
+//! | [`OffsetFacesExecutive::move_draft_onto`] | (not in the fork) Draft rim-transition dispatch |
 //!
 //! Deviations:
 //! - **Moves onto given surfaces** (not in the fork): a draft's faces go onto the surfaces it
@@ -170,6 +171,8 @@ use crate::topology::edgeuse::p3::normalized_evaluate;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, FaceuseId, VertexId};
 
 mod holes;
+pub mod lumps;
+mod pockets;
 
 pub use crate::error::offset::OffsetFacesRefusal;
 
@@ -1388,6 +1391,622 @@ fn passed_features(
     Ok(found)
 }
 
+// One boundary can have two shells: each owns one use of every face.
+fn draft_single_boundary(b: &Brep) -> Result<bool> {
+    use crate::topology::face::p2::faceuses;
+    use crate::topology::shell::shell_region;
+
+    if b.shells().len() == 1 {
+        return Ok(true);
+    }
+    if b.shells().len() != 2 {
+        return Ok(false);
+    }
+    let (mut inside, mut outside) = (None, None);
+    for (id, shell) in b.shells().iter() {
+        let Some(region) = shell_region(b, id)? else {
+            return Ok(false);
+        };
+        let uses = shell.get_faceuses()?;
+        if uses.len() != b.face_list().len() {
+            return Ok(false);
+        }
+        let slot = if Some(region) == b.infinite_region() {
+            &mut outside
+        } else {
+            &mut inside
+        };
+        if slot.replace(uses).is_some() {
+            return Ok(false);
+        }
+    }
+    let (Some(inside), Some(outside)) = (inside, outside) else {
+        return Ok(false);
+    };
+    for &f in b.face_list() {
+        let (Some(a), Some(z)) = faceuses(b, f)? else {
+            return Ok(false);
+        };
+        if a == z
+            || !((inside.contains(&a) && outside.contains(&z))
+                || (inside.contains(&z) && outside.contains(&a)))
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+// A cap/flat edge is eligible only if it is an entire, bounded line segment.
+fn draft_chord_endpoints(
+    b: &Brep,
+    edge: EdgeId,
+    tol: f64,
+) -> Result<Option<[crate::math::Vec3; 2]>> {
+    if !matches!(
+        edge::curve(b, edge)?.map(crate::curve::curve::Curve::kind),
+        Some(CurveKind::Line(_))
+    ) {
+        return Ok(None);
+    }
+    let (Some(a), Some(z)) = edge::start_end_vertices(b, edge)? else {
+        return Ok(None);
+    };
+    let (a, z) = (vertex::point(b, a)?, vertex::point(b, z)?);
+    Ok(((a - z).length() > tol).then_some([a, z]))
+}
+
+/// Exact cylindrical stock and the side of its flat to fill. Selected
+/// before editing, only for an unbroken cylindrical wall and two plain caps.
+struct DraftCylinderCompletion {
+    frame: crate::geom::axis2_placement::Axis2Placement,
+    radius: f64,
+    height: f64,
+    flat_out: crate::math::Vec3,
+}
+
+impl DraftCylinderCompletion {
+    fn add_missing_segment(
+        self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        chord_point: crate::math::Vec3,
+    ) -> Result<bool> {
+        use crate::boolean::api_brep::{boolean_union, boolean_with_options};
+        use crate::boolean::merge::MergeOptions;
+        use crate::geom::a_object::BooleanOperation;
+        use crate::primitive::api_primitives::create_cylinder_on;
+        use crate::query::api_queries::brep_bounding_box;
+        use crate::topology::brep::planar_section::create_plane_from_bbox;
+        use crate::topology::brep::sheet::sheet_on;
+
+        let tol = b.tolerance();
+        let stock = create_cylinder_on(k, &self.frame, self.radius, self.height)?;
+        let bbox = brep_bounding_box(k, &stock, true)?;
+        let Some(tool) = create_plane_from_bbox(k, &bbox, chord_point, self.flat_out, tol)? else {
+            return Ok(false);
+        };
+        let (sheet, _) = sheet_on(k, tool, tol)?;
+        // Keep only stock on the removed side of the original flat. Union
+        // it onto the original, so its cap and wall ancestry can be carried.
+        let options = MergeOptions::new(false, false, false, false, false);
+        let segment =
+            boolean_with_options(k, stock, sheet, BooleanOperation::Slice, options)?.result;
+        *b = boolean_union(k, std::mem::take(b), segment)?;
+        Ok(true)
+    }
+}
+
+/// The topology required to restore the selected wall and its neutral chord after slicing.
+struct DraftRim {
+    normal: crate::math::Vec3,
+    walls: Vec<FaceId>,
+    chord: EdgeId,
+    cap: FaceId,
+    ends: [crate::math::Vec3; 2],
+    completion: Option<DraftCylinderCompletion>,
+}
+
+/// Select the slice route before editing: one cap's cylinder section is entirely
+/// kept, and the tilted plane crosses the other along the original neutral chord.
+/// A cap within the tolerance band is not classified as having lost its corner.
+fn draft_rim(
+    k: &Kernel,
+    b: &Brep,
+    face: FaceId,
+    point: crate::math::Vec3,
+    raw_normal: crate::math::Vec3,
+) -> Result<Option<DraftRim>> {
+    use crate::blend::fillet_section::interval::Ivl;
+    use crate::geom::interval_vector::{cross, dot, norm};
+    use crate::query::api_queries::{brep_bounding_box, face_bounding_box};
+    use crate::query::same_surface::{same_surface, Analytic};
+    use crate::topology::brep::p2::is_manifold_solid;
+    use crate::topology::face::p2::{loops, surface};
+
+    if !matches!(
+        surface(b, face)?.as_ref().map(|s| s.kind()),
+        Some(SurfaceKind::Plane(_))
+    ) || loops(b, face, false, None)?.len() != 1
+    {
+        return Ok(None);
+    }
+    let Some((_, old_out)) = outward_normal(k, b, face)? else {
+        return Ok(None);
+    };
+    let normal = if raw_normal.dot(old_out) > 0.0 {
+        raw_normal
+    } else {
+        -raw_normal
+    };
+    let around = neighbours(b, face)?;
+    let mut caps = Vec::new();
+    let mut walls = Vec::new();
+    let mut cylinders = Vec::new();
+    for &side in &around {
+        match surface(b, side)?.as_ref().map(|s| s.kind()) {
+            Some(SurfaceKind::Plane(p)) => {
+                let Some((_, cap_normal)) = outward_normal(k, b, side)? else {
+                    return Ok(None);
+                };
+                caps.push((side, p.position().origin(), cap_normal));
+            }
+            Some(SurfaceKind::Cone(c)) if c.is_cylinder() => {
+                let pos = c.rev().position();
+                let Ok(axis) = pos.z_axis().unitize() else {
+                    return Ok(None);
+                };
+                walls.push(side);
+                cylinders.push(Analytic::Cylinder {
+                    origin: pos.origin(),
+                    axis,
+                    radius: c.base_radius(),
+                });
+            }
+            _ => return Ok(None),
+        }
+    }
+    let [first, second] = caps.as_slice() else {
+        return Ok(None);
+    };
+    let Some(reference) = cylinders.first() else {
+        return Ok(None);
+    };
+    let ivl = |v: crate::math::Vec3| [Ivl::from(v.x), Ivl::from(v.y), Ivl::from(v.z)];
+    let sub = |[ax, ay, az]: [Ivl; 3], [bx, by, bz]: [Ivl; 3]| [ax - bx, ay - by, az - bz];
+    let tol = b.tolerance();
+    let bounds = brep_bounding_box(k, b, true)?;
+    let scale = norm(sub(ivl(bounds.max()), ivl(bounds.min())));
+    let parallel = |a, b| (norm(cross(ivl(a), ivl(b))) * scale).hi <= tol;
+    if !parallel(first.2, second.2) || dot(ivl(first.2), ivl(second.2)).hi >= 0.0 {
+        return Ok(None);
+    }
+    let mut neutral_cap = None;
+    for cylinder in &cylinders {
+        if !same_surface(reference, cylinder, tol, &bounds)? {
+            return Ok(None);
+        }
+        let Analytic::Cylinder {
+            origin,
+            axis,
+            radius,
+        } = *cylinder
+        else {
+            return Ok(None);
+        };
+        let lean = dot(ivl(old_out), ivl(axis)) * scale;
+        if !(lean.lo >= -tol && lean.hi <= tol) {
+            return Ok(None);
+        }
+        // Signed extent of the cap's full cylinder section against the draft
+        // plane. Project the normal along the cylinder's axis onto the cap:
+        // that accounts for the cap plane's small residual tilt as well.
+        let extent =
+            |(_, cap_point, cap_normal): (FaceId, crate::math::Vec3, crate::math::Vec3)| {
+                let n = ivl(cap_normal);
+                let a = ivl(axis);
+                let axial = dot(n, a);
+                if !parallel(cap_normal, axis) || (axial.lo <= 0.0 && axial.hi >= 0.0) {
+                    return None;
+                }
+                let p = ivl(normal);
+                let ratio = dot(p, a) / axial;
+                let middle = dot(sub(ivl(origin), ivl(point)), p)
+                    + dot(sub(ivl(cap_point), ivl(origin)), n) * ratio;
+                let radial = sub(p, n.map(|component| component * ratio));
+                let reach = Ivl::from(radius) * norm(radial);
+                let (lo, hi) = (middle - reach, middle + reach);
+                (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
+            };
+        let (Some((a_lo, a_hi)), Some((b_lo, b_hi))) = (extent(*first), extent(*second)) else {
+            return Ok(None);
+        };
+        let cap = if a_hi.hi < -tol && b_lo.hi < -tol && b_hi.lo > tol {
+            second.0
+        } else if b_hi.hi < -tol && a_lo.hi < -tol && a_hi.lo > tol {
+            first.0
+        } else {
+            return Ok(None);
+        };
+        if neutral_cap.replace(cap).is_some_and(|other| other != cap) {
+            return Ok(None);
+        }
+    }
+    let Some(cap) = neutral_cap else {
+        return Ok(None);
+    };
+    if !draft_single_boundary(b)? || !is_manifold_solid(b)? {
+        return Ok(None);
+    }
+    // Other faces must be disjoint from the cut and cylindrical (e.g. a
+    // through-bore). A second flat is not handled by this specialized route.
+    for &other in b.face_list() {
+        if other == face || around.contains(&other) {
+            continue;
+        }
+        if !matches!(surface(b, other)?.as_ref().map(|s| s.kind()), Some(SurfaceKind::Cone(c)) if c.is_cylinder())
+            || !face_bounding_box(k, b, other, true)?
+                .corners()
+                .iter()
+                .all(|&p| (p - point).dot(normal) < -tol)
+        {
+            return Ok(None);
+        }
+    }
+    let mut neutral_chord = None;
+    for chord in face_edges(b, face)? {
+        if face_across(b, chord, face)? != Some(cap) {
+            continue;
+        }
+        let Some(ends) = draft_chord_endpoints(b, chord, tol)? else {
+            continue;
+        };
+        if ends.iter().all(|&p| (p - point).dot(normal).abs() <= tol)
+            && neutral_chord.replace((chord, ends)).is_some()
+        {
+            return Ok(None);
+        }
+    }
+    // One continuous cylindrical skin and two simply bounded caps, with
+    // no other faces, define a plain cylinder clipped by the selected
+    // plane. The cap/axis and cylinder tests above certify its supports.
+    // Do not construct stock for a split skin, an internal bore, or other
+    // faces: those continue to use the existing feature-repair route.
+    let completion = if let (
+        [wall],
+        Analytic::Cylinder {
+            origin,
+            axis,
+            radius,
+        },
+    ) = (walls.as_slice(), *reference)
+    {
+        if b.face_list()
+            .iter()
+            .all(|f| [face, *wall, first.0, second.0].contains(f))
+            && loops(b, first.0, false, None)?.len() == 1
+            && loops(b, second.0, false, None)?.len() == 1
+        {
+            let lo = (first.1 - origin).dot(axis);
+            let hi = (second.1 - origin).dot(axis);
+            let height = (hi - lo).abs();
+            // Put the temporary stock's seam on the kept side. The missing
+            // segment then contributes no seam of its own to the cylindrical wall.
+            let radial = axis * old_out.dot(axis) - old_out;
+            if let Ok(x) = radial.unitize() {
+                (height > tol).then(|| DraftCylinderCompletion {
+                    frame: crate::geom::axis2_placement::Axis2Placement::new(
+                        origin + axis * lo.min(hi),
+                        x,
+                        axis.cross(x),
+                    ),
+                    radius,
+                    height,
+                    flat_out: old_out,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Ok(neutral_chord.map(|(chord, ends)| DraftRim {
+        normal,
+        walls,
+        chord,
+        cap,
+        ends,
+        completion,
+    }))
+}
+
+fn recut_drafted_flat(
+    k: &mut Kernel,
+    b: &mut Brep,
+    face: FaceId,
+    point: crate::math::Vec3,
+    plan: DraftRim,
+    definition: Option<&crate::offset::draft::definition::DraftDefinition>,
+) -> Result<bool> {
+    use crate::boolean::api_brep::boolean_with_options;
+    use crate::boolean::merge::MergeOptions;
+    use crate::geom::a_object::BooleanOperation;
+    use crate::query::api_queries::brep_bounding_box;
+    use crate::query::same_surface::{same_surface, Analytic};
+    use crate::topology::brep::p2::is_manifold_solid;
+    use crate::topology::brep::planar_section::create_plane_from_bbox;
+    use crate::topology::brep::sheet::sheet_on;
+    use crate::topology::face::p2::surface;
+
+    // The chord uses a negative code and faces use unique positive codes.
+    // This temporary namespace is used only when no FollowedBlend marks exist.
+    const CHORD_MARK: i64 = -100_000;
+    const FIRST_FACE_MARK: i64 = 100_000;
+    let DraftRim {
+        normal,
+        walls,
+        chord,
+        cap,
+        ends: [a, z],
+        completion,
+    } = plan;
+    let tol = b.tolerance();
+    let chord_attributes = keep(b, EntityRef::Edge(chord));
+
+    // Keep the selected wall's attributes, including its draft and history marks.
+    let wall_attributes: Vec<_> = b
+        .entity_attributes(EntityRef::Face(face))
+        .into_iter()
+        .map(|(_, a)| a.clone())
+        .collect();
+    let original: Vec<_> = b
+        .face_list()
+        .iter()
+        .copied()
+        .filter(|&f| f != face)
+        .collect();
+    // Reuse the kernel's merge-aware, temporary face marks to prove ancestry
+    // even for callers that haven't requested ops history. Never overwrite
+    // an existing mark; rollback discards our marks on any refusal.
+    if b.attributed_entities().into_iter().any(|e| {
+        b.entity_attributes(e)
+            .into_iter()
+            .any(|(_, a)| a.attribute_id() == ids::FOLLOWED_BLEND)
+    }) {
+        return Ok(false);
+    }
+    FollowedBlendMark::add(b, Some(EntityRef::Edge(chord)), CHORD_MARK)?;
+    let mut cap_code = None;
+    let mut wall = Vec::new();
+    let mut other = Vec::new();
+    for (&f, code) in original.iter().zip(FIRST_FACE_MARK..) {
+        FollowedBlendMark::add(b, Some(EntityRef::Face(f)), code)?;
+        if f == cap {
+            cap_code = Some(code);
+        }
+        if walls.contains(&f) {
+            wall.push(code);
+        } else {
+            other.push(code);
+        }
+    }
+    // Healing may merge co-cylindrical pieces but may not lose or duplicate
+    // an origin. Caps and unrelated faces must remain one-to-one.
+    let carried_groups = |body: &Brep, exclude: Option<FaceId>| {
+        let mut groups = Vec::new();
+        let mut seen = Vec::new();
+        for &f in body.face_list() {
+            if Some(f) == exclude {
+                continue;
+            }
+            let (_, mark) = FollowedBlendMark::on(body, EntityRef::Face(f))?;
+            let mut codes = mark.codes.clone();
+            codes.sort_unstable();
+            let valid = match codes.as_slice() {
+                [id] => other.contains(id) || wall.contains(id),
+                [] => false,
+                ids => ids.iter().all(|id| wall.contains(id)),
+            };
+            if !valid {
+                return None;
+            }
+            seen.extend(codes.iter().copied());
+            groups.push(codes);
+        }
+        seen.sort_unstable();
+        if !seen
+            .into_iter()
+            .eq(FIRST_FACE_MARK..FIRST_FACE_MARK + i64::try_from(original.len()).ok()?)
+        {
+            return None;
+        }
+        groups.sort_unstable();
+        Some(groups)
+    };
+    let analytic_completion = completion.is_some();
+    if let Some(completion) = completion {
+        if !completion.add_missing_segment(k, b, a)? {
+            return Ok(false);
+        }
+    } else {
+        let mut heal = FeatureExecutive::new(k, b)?;
+        let Some(index) = heal.add_feature(
+            k,
+            &[face],
+            RebuildBrepType::ExtendSurface,
+            RebuildBrepType::FromOtherBrep,
+        )?
+        else {
+            return Ok(false);
+        };
+        if !heal
+            .features()
+            .get(index)
+            .is_some_and(|f| f.loops.len() == 1 && f.faces.as_slice() == [face])
+            || !heal.do_defeature(k)?.is_empty()
+        {
+            return Ok(false);
+        }
+        drop(heal);
+        let patches: Vec<_> = b
+            .face_list()
+            .iter()
+            .copied()
+            .filter(|f| !original.contains(f))
+            .collect();
+        remove_patch_rims(k, b, &original, &patches)?;
+    }
+    let Some(expected_groups) = carried_groups(b, None) else {
+        return Ok(false);
+    };
+    if !is_manifold_solid(b)? {
+        return Ok(false);
+    }
+    let bbox = brep_bounding_box(k, b, true)?;
+    // Slice keeps the front of its sheet; point its normal into the kept side.
+    let Some(tool) = create_plane_from_bbox(k, &bbox, point, -normal, tol)? else {
+        return Ok(false);
+    };
+    let (sheet, _) = sheet_on(k, tool, tol)?;
+    let options = MergeOptions::new(false, false, false, false, false);
+    let mut result = boolean_with_options(
+        k,
+        std::mem::take(b),
+        sheet,
+        BooleanOperation::Slice,
+        options,
+    )?
+    .result;
+    if !draft_single_boundary(&result)? || !is_manifold_solid(&result)? {
+        return Ok(false);
+    }
+    let target = Analytic::Plane { point, normal };
+    let mut section = None;
+    for &f in result.face_list() {
+        let Some(s) = surface(&result, f)? else {
+            return Ok(false);
+        };
+        let SurfaceKind::Plane(p) = s.kind() else {
+            continue;
+        };
+        let candidate = Analytic::Plane {
+            point: p.position().origin(),
+            normal: p.evaluate_normal(),
+        };
+        if !same_surface(&target, &candidate, tol, &bbox)? {
+            continue;
+        }
+        let Some((_, out)) = outward_normal(k, &result, f)? else {
+            return Ok(false);
+        };
+        if out.dot(normal) <= 0.0 || section.replace(f).is_some() {
+            return Ok(false);
+        }
+    }
+    let Some(section) = section else {
+        return Ok(false);
+    };
+    if FollowedBlendMark::on(&result, EntityRef::Face(section)).is_some()
+        || carried_groups(&result, Some(section)).as_ref() != Some(&expected_groups)
+    {
+        return Ok(false);
+    }
+
+    // Prove that the rebuilt chord joins the replacement section to the
+    // original cap and covers the same bounded segment, in either orientation.
+    let Some(cap_code) = cap_code else {
+        return Ok(false);
+    };
+    let mut replacement = None;
+    for e in face_edges(&result, section)? {
+        let Some(cap) = face_across(&result, e, section)? else {
+            continue;
+        };
+        if FollowedBlendMark::on(&result, EntityRef::Face(cap))
+            .is_none_or(|(_, mark)| mark.codes.as_slice() != [cap_code])
+        {
+            continue;
+        }
+        let Some([start, end]) = draft_chord_endpoints(&result, e, tol)? else {
+            continue;
+        };
+        let near = |u: crate::math::Vec3, v: crate::math::Vec3| (u - v).length() <= tol;
+        if ((near(a, start) && near(z, end)) || (near(a, end) && near(z, start)))
+            && replacement.replace(e).is_some()
+        {
+            return Ok(false);
+        }
+    }
+    let Some(replacement) = replacement else {
+        return Ok(false);
+    };
+    let target = EntityRef::Edge(replacement);
+    let mut already_carried = false;
+    for &e in result.edge_list() {
+        if FollowedBlendMark::has(&result, Some(EntityRef::Edge(e)), CHORD_MARK) {
+            if e != replacement {
+                return Ok(false);
+            }
+            already_carried = true;
+        }
+    }
+    if !already_carried {
+        // Never overwrite history belonging to a different original edge.
+        if result
+            .entity_attributes(target)
+            .into_iter()
+            .any(|(_, old)| {
+                chord_attributes
+                    .iter()
+                    .any(|attr| attr.attribute_id() == old.attribute_id())
+            })
+        {
+            return Ok(false);
+        }
+        put(&mut result, &chord_attributes, Some(target))?;
+    }
+    FollowedBlendMark::remove_from_topology(&mut result)?;
+    for a in wall_attributes {
+        result.add_attribute(EntityRef::Face(section), a)?;
+    }
+    if let Some(definition) = definition {
+        let face = result.face_mut(section)?;
+        let Some(surface) = face.surface.as_mut() else {
+            return Ok(false);
+        };
+        definition.recertify(k, surface)?;
+        surface.set_draft_definition(definition.clone());
+    }
+    if analytic_completion {
+        crate::topology::brep::seam_turn::store_exact_seam_curves(k, &mut result)?;
+    }
+    *b = result;
+    Ok(true)
+}
+
+/// Keep the certified rim edit only after all geometry and ancestry checks pass.
+fn apply_draft_rim(
+    k: &mut Kernel,
+    b: &mut Brep,
+    face: FaceId,
+    point: crate::math::Vec3,
+    plan: DraftRim,
+    definition: Option<&crate::offset::draft::definition::DraftDefinition>,
+) -> Result<()> {
+    if b.with_rollback_untouched(
+        |b| recut_drafted_flat(k, b, face, point, plan, definition),
+        |r| matches!(r, Ok(true)),
+    )? {
+        Ok(())
+    } else {
+        Err(Failure::new(OP, OffsetFailure::ReachUncertified { face }).into_error())
+    }
+}
+
 /// The faces of `b` that share an edge with face `f` (not `f`).
 fn neighbours(b: &Brep, f: FaceId) -> Result<Vec<FaceId>> {
     let mut out = Vec::new();
@@ -1899,37 +2518,8 @@ impl OffsetFacesExecutive {
     fn move_by(&mut self, k: &mut Kernel, b: &mut Brep, distance: f64, tol: f64) -> Result<()> {
         let moved = marked_moved(b)?;
         let make = OffsetGeometryCreation::new(distance.abs(), tol);
-        let exact = super::screw_reach::prepare_offset(k, b, &moved, distance, |id| {
-            ordinary_face_offset(k, b, &make, id, distance)
-        });
-        match exact {
-            Ok(Some(replacements)) => {
-                let targets = replacements
-                    .iter()
-                    .filter(|(id, _)| moved.contains(id))
-                    .map(|(_, surface)| surface.clone())
-                    .collect::<Vec<_>>();
-                let (faces, surfaces): (Vec<_>, Vec<_>) = replacements.into_iter().unzip();
-                let refusal = self.refusal;
-                let reason = self.reason.clone();
-                let result = b.with_rollback(
-                    |body| {
-                        local_operation_simple(k, body, &faces, surfaces)?;
-                        self.join_across_closed_walls(k, body, &targets, tol)
-                    },
-                    Result::is_ok,
-                );
-                match result {
-                    Ok(()) => return Ok(()),
-                    Err(e) if super::screw_reach::refuses_move(&e) => return Err(e),
-                    Err(_) => {
-                        self.refusal = refusal;
-                        self.reason = reason;
-                    }
-                }
-            }
-            Err(e) if super::screw_reach::refuses_move(&e) => return Err(e),
-            Ok(None) | Err(_) => {}
+        if self.try_prepared_screw_offset(k, b, &moved, distance, tol)? {
+            return Ok(());
         }
         let mut faces = Vec::new();
         let mut surfaces = Vec::new();
@@ -1943,6 +2533,145 @@ impl OffsetFacesExecutive {
         local_operation_simple(k, b, &faces, surfaces)?;
 
         self.join_across_closed_walls(k, b, &targets, tol)
+    }
+
+    /// Try the prepared screw operation transactionally. A refusal leaves the
+    /// existing face-offset algorithms a body in its original state.
+    fn try_prepared_screw_offset(
+        &mut self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        moved: &[FaceId],
+        distance: f64,
+        tol: f64,
+    ) -> Result<bool> {
+        let geometry = OffsetGeometryCreation::new(distance.abs(), tol);
+        let make = &geometry;
+        let exact = super::screw_reach::prepare_offset(k, b, moved, distance, |id| {
+            ordinary_face_offset(k, b, make, id, distance)
+        });
+        match exact {
+            Ok(Some(replacements)) => {
+                let seam =
+                    crate::error::ignored(super::screw_reach::rounded_seam::RoundedSeam::crossed(
+                        k,
+                        b,
+                        moved,
+                        &replacements,
+                    ))?
+                    .flatten();
+                let refusal = self.refusal;
+                let reason = self.reason.clone();
+                if let Some(seam) = seam {
+                    let rejoined = b.with_rollback(
+                        |body| self.offset_across_rounded_seam(k, body, seam, moved, distance, tol),
+                        |result| matches!(result, Ok(true)),
+                    );
+                    match rejoined {
+                        Ok(true) => return Ok(true),
+                        Ok(false) => {
+                            self.refusal = refusal;
+                            self.reason.clone_from(&reason);
+                        }
+                        Err(error) => {
+                            self.refusal = refusal;
+                            self.reason = reason;
+                            return Err(error);
+                        }
+                    }
+                }
+                let result = b.with_rollback(
+                    |body| self.apply_prepared_screw(k, body, replacements, moved, tol, false),
+                    Result::is_ok,
+                );
+                match result {
+                    Ok(()) => return Ok(true),
+                    Err(e) if super::screw_reach::refuses_move(&e) => return Err(e),
+                    Err(_) => {
+                        self.refusal = refusal;
+                        self.reason = reason;
+                    }
+                }
+            }
+            Err(e) if super::screw_reach::refuses_move(&e) => return Err(e),
+            Ok(None) | Err(_) => {}
+        }
+        Ok(false)
+    }
+
+    fn offset_across_rounded_seam(
+        &mut self,
+        k: &mut Kernel,
+        body: &mut Brep,
+        seam: super::screw_reach::rounded_seam::RoundedSeam,
+        moved: &[FaceId],
+        distance: f64,
+        tol: f64,
+    ) -> Result<bool> {
+        const PICKED: i64 = -6;
+        let Some(&first_moved) = moved.first() else {
+            return Ok(false);
+        };
+        for &face in moved {
+            FollowedBlendMark::add(body, Some(EntityRef::Face(face)), PICKED)?;
+        }
+        let joined = seam.joins_charts();
+        if !seam.rechart(k, body)? {
+            return Ok(false);
+        }
+        let mut selected = Vec::new();
+        for face in crate::topology::brep::p1::faces(body, None)? {
+            let id = EntityRef::Face(face);
+            let Some((handle, mark)) = FollowedBlendMark::on(body, id) else {
+                continue;
+            };
+            if mark.codes.contains(&PICKED) {
+                let mut codes = mark.codes.clone();
+                codes.retain(|&code| code != PICKED);
+                body.remove_attribute(id, handle)?;
+                if !codes.is_empty() {
+                    body.add_attribute(id, FollowedBlendMark::attribute(codes))?;
+                }
+                selected.push(face);
+            }
+        }
+        let geometry = OffsetGeometryCreation::new(distance.abs(), tol);
+        let Some(replacements) =
+            super::screw_reach::prepare_offset(k, body, &selected, distance, |id| {
+                ordinary_face_offset(k, body, &geometry, id, distance)
+            })?
+        else {
+            return Err(failed(OffsetFailure::ReachUncertified {
+                face: first_moved,
+            }));
+        };
+        self.apply_prepared_screw(k, body, replacements, &selected, tol, joined)?;
+        Ok(true)
+    }
+
+    fn apply_prepared_screw(
+        &mut self,
+        k: &mut Kernel,
+        body: &mut Brep,
+        replacements: Vec<(FaceId, Surface)>,
+        moved: &[FaceId],
+        tol: f64,
+        rounded_seam_joined: bool,
+    ) -> Result<()> {
+        let targets = replacements
+            .iter()
+            .filter(|(id, _)| moved.contains(id))
+            .map(|(_, surface)| surface.clone())
+            .collect::<Vec<_>>();
+        let (faces, surfaces): (Vec<_>, Vec<_>) = replacements.into_iter().unzip();
+        super::offset_executive::p2::local_operation_simple_for_thread(
+            k,
+            body,
+            &faces,
+            surfaces,
+            rounded_seam_joined,
+        )?;
+        self.join_across_closed_walls(k, body, &targets, tol)
     }
 
     /// The end of step 4 (fork 9504880, WR-566 addendum): the faces on the new surfaces collected, and the
@@ -2660,6 +3389,98 @@ impl OffsetFacesExecutive {
         r
     }
 
+    /// Move Draft faces onto their new surfaces. A certified capped-cylinder
+    /// rim transition is rebuilt by slicing instead of extending the old corner.
+    ///
+    /// (not in the fork, #32349) A draft that refuses is made again from the body as it was,
+    /// with the plain pockets opening on a face beside the drafted faces filled first and cut
+    /// again after ([`pockets`]): drafted faces leaning in past such a pocket's walls close off
+    /// the face it opens on, which the local operation cannot take away. That failing too,
+    /// the first refusal stands.
+    ///
+    /// # Errors
+    ///
+    /// The selected route's error, or a reach refusal if slicing cannot preserve
+    /// the input face ancestry and the neutral chord.
+    pub fn move_draft_onto(
+        &mut self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        faces: &[FaceId],
+        surfaces: Vec<Surface>,
+    ) -> Result<()> {
+        // without a pocket to fill, the draft as it always was (and the body as it came in on
+        // an error, untouched)
+        let tol = b.tolerance();
+        let pockets = match Self::closed_pockets(k, b, faces, tol) {
+            Ok(found) => !found.is_empty(),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => false,
+        };
+        if !pockets {
+            return self.move_draft_onto_once(k, b, faces, surfaces);
+        }
+        let tried = b.with_rollback(
+            |b| self.move_draft_onto_once(k, b, faces, surfaces.clone()),
+            Result::is_ok,
+        );
+        let first = match tried {
+            Ok(()) => return Ok(()),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(e) => e,
+        };
+        let (refusal, reason, followed) = (self.refusal, self.reason.clone(), self.followed);
+        self.refusal = OffsetFacesRefusal::None;
+        self.reason.clear();
+        self.followed = 0;
+        match b.with_rollback(
+            |b| self.draft_without_pockets(k, b, faces, &surfaces, tol),
+            Result::is_ok,
+        ) {
+            Ok(()) => Ok(()),
+            Err(e) if e.is_unported_or_cancelled() => Err(e),
+            Err(_) => {
+                self.refusal = refusal;
+                self.reason = reason;
+                self.followed = followed;
+                Err(first)
+            }
+        }
+    }
+
+    /// [`Self::move_draft_onto`] once, the pockets left as they are: one plane face with a
+    /// certified rim transition by slicing ([`draft_rim`]), any other by [`Self::move_onto`].
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::move_draft_onto`].
+    fn move_draft_onto_once(
+        &mut self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        faces: &[FaceId],
+        surfaces: Vec<Surface>,
+    ) -> Result<()> {
+        let ([face], [surface]) = (faces, surfaces.as_slice()) else {
+            return self.move_onto(k, b, faces, surfaces);
+        };
+        let SurfaceKind::Plane(plane) = surface.kind() else {
+            return self.move_onto(k, b, faces, surfaces);
+        };
+        self.refusal = OffsetFacesRefusal::None;
+        self.reason.clear();
+        self.followed = 0;
+        let point = plane.position().origin();
+        let Some(plan) = draft_rim(k, b, *face, point, plane.evaluate_normal())? else {
+            return self.move_onto(k, b, faces, surfaces);
+        };
+        let definition = match surface.procedural_blend() {
+            Some(crate::surface::procedural_blend::BlendRef::Draft { draft, .. }) => Some(draft),
+            _ => None,
+        };
+        apply_draft_rim(k, b, *face, point, plan, definition)
+    }
+
     /// [`Self::move_onto`] with `feature`, which the move passes whole
     /// ([`passed_features`]), taken off first and left off: its faces defeatured, the void
     /// filled by its neighbours run on across it ([`RebuildBrepType::ExtendSurface`]), the
@@ -2807,6 +3628,23 @@ impl OffsetFacesExecutive {
         distance: f64,
     ) -> Result<()> {
         let tol = b.tolerance();
+        // A circular thread end can retain its round directly on the two
+        // supporting surfaces. Its trimmed faces need not be taken off first.
+        let mut picked_round = false;
+        let mut picked_screw = false;
+        for &face in faces {
+            if let Some(surface) = b.face(face)?.surface.as_ref() {
+                picked_screw |= surface.kept_sweep().is_some();
+                picked_round |=
+                    crate::surface::procedural_blend::exact::circle_round_torus(surface)?.is_some();
+            }
+        }
+        if picked_round
+            && picked_screw
+            && self.try_prepared_screw_offset(k, b, faces, distance, tol)?
+        {
+            return Ok(());
+        }
 
         // (not in the fork, solidcraft#23043) a picked face that is a clean round is no face
         // to move: it is taken off and put back at a new radius; every other picked face moves
@@ -3925,6 +4763,116 @@ mod tests {
             .unwrap();
         fillet_edges(k, &mut b, &[foot], 2.0, 1, 1, 1.0).unwrap();
         b
+    }
+
+    fn draft_rim_fixture() -> (Kernel, Brep, FaceId, Surface) {
+        use crate::boolean::api_brep::boolean_difference;
+        use crate::kernel::UpstreamFixes;
+        use crate::offset::draft::{draft_surface, Draft};
+        use crate::query::api_queries::face_bounding_box;
+
+        let mut k = Kernel::default();
+        for name in UpstreamFixes::NAMES {
+            *k.fixes.flag_mut(name).unwrap() = true;
+        }
+        let cylinder = create_cylinder(&mut k, Vec3::ZERO, 20.5, 36.0).unwrap();
+        let cutter = create_box(&mut k, Point3::new(-30.0, 11.0, -5.0), 60.0, 20.0, 50.0).unwrap();
+        let b = boolean_difference(&mut k, cylinder, cutter).unwrap();
+        let face = *b
+            .face_list()
+            .iter()
+            .find(|&&face| {
+                let bounds = face_bounding_box(&k, &b, face, true).unwrap();
+                (bounds.min().y - 11.0).abs() <= b.tolerance()
+                    && (bounds.max().y - 11.0).abs() <= b.tolerance()
+            })
+            .unwrap();
+        let draft = Draft::new(
+            Vec3::new(0.0, 0.0, 36.0),
+            Vec3::Z,
+            Vec3::Z,
+            std::f64::consts::PI / 9.0,
+        )
+        .unwrap();
+        let surface = draft_surface(&k, &b, face, &draft).unwrap().unwrap();
+        (k, b, face, surface)
+    }
+
+    #[test]
+    fn draft_rim_classification_error_clears_previous_diagnostics() {
+        let (mut k, mut b, _, surface) = draft_rim_fixture();
+        let mut executive = OffsetFacesExecutive::new();
+        let _ = executive.refuse(OffsetFacesRefusal::Unsupported, "previous refusal", None);
+        executive.followed = 1;
+        let stamps = b.write_stamps();
+        assert!(executive
+            .move_draft_onto(&mut k, &mut b, &[FaceId::from_index(999)], vec![surface])
+            .is_err());
+        assert_eq!(executive.refusal(), OffsetFacesRefusal::None);
+        assert!(executive.reason().is_empty());
+        assert_eq!(executive.followed_blends(), 0);
+        assert_eq!(b.write_stamps(), stamps);
+    }
+
+    #[test]
+    fn draft_rim_keeps_a_certified_definition_on_the_recut_face() {
+        use crate::surface::procedural_blend::convert::{draft_rebuild, draft_to_record};
+
+        let (mut k, mut b, face, surface) = draft_rim_fixture();
+        let original = draft_to_record(&k, &surface).unwrap();
+        OffsetFacesExecutive::new()
+            .move_draft_onto(&mut k, &mut b, &[face], vec![surface])
+            .unwrap();
+        let mut records = b.face_list().iter().filter_map(|&f| {
+            let s = crate::topology::face::p2::surface(&b, f).unwrap()?;
+            s.procedural_blend()
+                .map(|_| draft_to_record(&k, s).unwrap())
+        });
+        let actual = records
+            .next()
+            .expect("the recut face lost its Draft definition");
+        assert!(records.next().is_none());
+        assert_eq!(actual.source, original.source);
+        assert_eq!(actual.outward, original.outward);
+        assert_eq!(actual.angle, original.angle);
+        assert_eq!(actual.neutral_origin, original.neutral_origin);
+        assert_eq!(actual.neutral_normal, original.neutral_normal);
+        assert_eq!(actual.pull, original.pull);
+        let rebuilt = draft_rebuild(&k, &actual).unwrap();
+        assert_eq!(draft_to_record(&k, &rebuilt).unwrap(), actual);
+    }
+
+    #[test]
+    fn a_certified_draft_rim_restores_the_body_on_late_chord_refusal() {
+        let (mut k, mut b, face, surface) = draft_rim_fixture();
+        let SurfaceKind::Plane(plane) = surface.kind() else {
+            panic!("the drafted flat must remain planar");
+        };
+        let point = plane.position().origin();
+        let normal = plane.evaluate_normal();
+        let mut trial = Brep::default();
+        trial.restore(b.snapshot().unwrap());
+        let mut plan = draft_rim(&k, &trial, face, point, normal).unwrap().unwrap();
+        // Force only the final chord check to refuse: keep the certified slice plane, but
+        // ask for a chord endpoint off the cap. The unwrapped edit must reach Slice, which
+        // takes its input B-rep; an earlier gate would leave the trial's faces in place.
+        plan.ends[0].z -= 1.0;
+        assert!(!recut_drafted_flat(&mut k, &mut trial, face, point, plan, None).unwrap());
+        assert!(trial.face_list().is_empty(), "refused before slicing");
+
+        let mut plan = draft_rim(&k, &b, face, point, normal).unwrap().unwrap();
+        plan.ends[0].z -= 1.0;
+        let stamps = b.write_stamps();
+        let refusal = apply_draft_rim(&mut k, &mut b, face, point, plan, None).unwrap_err();
+        assert!(matches!(
+            refusal.offset_failure(),
+            Some(OffsetFailure::ReachUncertified { face: refused }) if *refused == face
+        ));
+        assert_eq!(
+            b.write_stamps(),
+            stamps,
+            "late refusal changed the original body"
+        );
     }
 
     #[test]

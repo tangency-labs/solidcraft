@@ -49,6 +49,7 @@ pub(crate) fn plate() -> Drawing {
         documents: Some(SheetComponent { source: plate_id, component: 0 }),
         excluded: Excluded { count: false, print: true },
         line_group: None,
+        scale: None,
     }));
     Arc::make_mut(&mut d.sheets[0]).documents = Some(SheetComponent { source: plate_id, component: 7 });
     Arc::make_mut(&mut d.properties).set(crate::metadata::Owner::Design, "author", json!("Jane Doe")).unwrap();
@@ -67,6 +68,7 @@ pub(crate) fn plate() -> Drawing {
             breaks: None,
             label: None,
             rotation: 0.0,
+            name: String::new(),
         })]);
         id
     };
@@ -116,6 +118,8 @@ pub(crate) fn plate() -> Drawing {
             tolerance: None,
             last_good: None,
             from_model: None,
+            text_height: None,
+            length_format: None,
         })]);
     }
     let id = d.allocate_id(&mut id_source).unwrap();
@@ -386,6 +390,24 @@ fn a_drawings_line_group_is_always_saved_and_an_older_one_reads_0_5() {
     }
 }
 
+/// A drawing always saves its dimension text height, so a later default never changes it, and an
+/// older drawing, which saved none, reads 3.5; anything but a height in 1 to 50 mm is refused.
+#[test]
+fn a_drawings_text_height_is_always_saved_and_an_older_one_reads_3_5() {
+    let d = bare();
+    let v = file(&d);
+    assert_eq!(v["text_height"], json!(3.5));
+    let mut older = v.clone();
+    older.as_object_mut().unwrap().remove("text_height");
+    assert_eq!(read(&older).unwrap().text_height, 3.5);
+    let mut taller = v;
+    taller["text_height"] = json!(7.0);
+    assert_eq!(read(&taller).unwrap().text_height, 7.0);
+    for hostile in [json!(0.5), json!(50.5), json!(null), json!("3.5"), json!([3.5])] {
+        assert_ne!(refused(&d, |v| v["text_height"] = hostile.clone()), "read", "{hostile}");
+    }
+}
+
 /// A sheet saves a line group only when it sets one of its own; otherwise it follows the drawing's.
 #[test]
 fn a_sheets_line_group_is_saved_only_when_it_sets_one() {
@@ -597,7 +619,7 @@ fn damaged_files_are_refused_and_never_patched() {
     let unknown: [fn(&mut Value); 8] = [
         |v| v["annotations"] = json!([]),
         |v| v["sources"][0]["name"] = json!("Plate"),
-        |v| v["sheets"][0]["scale"] = json!(1),
+        |v| v["sheets"][0]["zoom"] = json!(1),
         |v| v["sheets"][0]["sheet"]["colour"] = json!("white"),
         |v| v["sheets"][0]["border"]["style"] = json!("iso"),
         |v| v["sheets"][0]["documents"]["view"] = json!(1),
@@ -1039,6 +1061,49 @@ fn a_newer_builds_drawing_opens_and_keeps_what_it_cant_read() {
     assert!(said.iter().any(|what| what.contains("parts/bolt.sc")), "{said:?}");
     let again: Value = serde_json::from_str(&opened.to_json().unwrap()).unwrap();
     assert_eq!(again["sources"].as_array().unwrap().last(), Some(&bolt));
+}
+
+#[test]
+fn a_newer_drawing_loads_its_saved_drafting_profile() {
+    let profile = crate::drafting_profile::DraftingProfile::library().into_iter().find(|p| p.id == "asme_y14_5").unwrap();
+    let profile = serde_json::to_value(profile).unwrap();
+    let mut saved = file(&bare());
+    saved["format"] = json!(DRAWING.format_string(DRAWING.current() + 1));
+    saved["drafting_profile"] = profile.clone();
+
+    let opened = read(&saved).unwrap();
+    assert!(opened.newer_file.is_some(), "the drawing opens through the newer-file reader");
+    // Serialize the editable drawing directly, before the file writer restores unreadable fields.
+    let editable = serde_json::to_value(&opened).unwrap();
+    assert_eq!(editable.get("drafting_profile"), Some(&profile), "the newer-file reader loads the saved drafting profile");
+}
+
+#[test]
+fn a_custom_drafting_profile_keeps_trailing_zeros_outside_mm() {
+    let mut profile = crate::drafting_profile::DraftingProfile {
+        id: "shop_rules".into(),
+        trailing_zeros_outside_mm: true,
+        ..crate::drafting_profile::DraftingProfile::default()
+    };
+    profile.number.trailing_zeros = false;
+    let mut saved = file(&bare());
+    saved["drafting_profile"] = serde_json::to_value(profile).unwrap();
+    let drawing = read(&saved).unwrap();
+
+    assert!(!drawing.dimension_number_format("mm").trailing_zeros);
+    assert!(drawing.dimension_number_format("in").trailing_zeros);
+
+    saved["drafting_profile"]["trailing_zeros_outside_mm"] = json!(false);
+    assert!(!read(&saved).unwrap().dimension_number_format("in").trailing_zeros);
+
+    // An older saved profile without the opt-in still follows its own number format.
+    saved["drafting_profile"].as_object_mut().unwrap().remove("trailing_zeros_outside_mm");
+    assert!(!read(&saved).unwrap().dimension_number_format("in").trailing_zeros);
+
+    let mut built_in = bare();
+    built_in.gdt_standard = Some(solidcraft_geom::gdt::Standard::AsmeY14_5_2018);
+    assert!(!built_in.dimension_number_format("mm").trailing_zeros);
+    assert!(built_in.dimension_number_format("in").trailing_zeros);
 }
 
 #[test]
@@ -2139,6 +2204,52 @@ fn sheet_fill_records_keep_sorted_snapshots_global_ids_and_sheet_ownership() {
     assert_eq!(file(&reopened), value);
 }
 
+/// A template's format sketches bring their fills, on the copies, and a hatch's pattern once: the
+/// drawing's own when it has one just like it. The same format, its sketches in another order or
+/// read back from a file, changes nothing; another fill is another format.
+#[test]
+fn a_templates_format_brings_its_fills_and_compares_in_any_order() {
+    use crate::drawing::template;
+    use crate::ids::IdSource;
+    let (doc, id, _) = w38d_record_fixture(false);
+    let source = (**doc.drawing(id).unwrap()).clone();
+    let mut chosen = template::built_in("iso-a3-part").unwrap().unwrap();
+    let on = chosen.sheets[0].id;
+    let framed = SheetSketch { id: 41, owner: Owner::Sheet(on), format: true, ..(*source.sketches[0]).clone() };
+    let other = SheetSketch { id: 42, name: "Second frame".into(), ..framed.clone() };
+    chosen.sketches.extend([Arc::new(framed), Arc::new(other)]);
+    chosen.patterns.push(source.patterns[0].clone());
+    let solid = (*source.fills[0]).clone();
+    let hatched = SketchFill { id: 73, paint: FillPaint::Hatch { pattern: 71, pen_width_mm: 0.25 }, ..solid.clone() };
+    let second = SketchFill { id: 74, sketch: 42, ..hatched.clone() };
+    chosen.fills.extend([solid, hatched, second].map(Arc::new));
+    template::check(&chosen).unwrap();
+    let target =
+        template::instantiate(&template::built_in("iso-a3-part").unwrap().unwrap(), "Filled", &BTreeSet::new(), &mut IdSource::seeded(1)).unwrap();
+    let mut ids = IdSource::seeded(2);
+    let (applied, changed) = template::apply(&target, &chosen, &mut ids).unwrap();
+    assert!(changed[0].format, "{changed:?}");
+    assert_eq!((applied.sketches.len(), applied.fills.len(), applied.patterns.len()), (2, 3, 1), "one pattern for both hatches");
+    let copies: BTreeSet<u64> = applied.sketches.iter().map(|s| s.id).collect();
+    assert!(applied.fills.iter().all(|f| copies.contains(&f.sketch) && ![70, 73, 74].contains(&f.id)), "{:?}", applied.fills);
+    let pattern = applied.patterns[0].id;
+    let hatches = applied.fills.iter().filter(|f| matches!(f.paint, FillPaint::Hatch { .. }));
+    assert!(hatches.clone().count() == 2 && hatches.into_iter().all(|f| f.paint == FillPaint::Hatch { pattern, pen_width_mm: 0.25 }));
+    let mut turned = applied.clone();
+    turned.sketches.reverse();
+    let reopened = read(&file(&applied)).unwrap();
+    for d in [&applied, &turned, &reopened] {
+        let (again, changed) = template::apply(d, &chosen, &mut ids).unwrap();
+        assert!(changed.is_empty(), "{changed:?}");
+        assert_eq!(again.patterns.len(), 1);
+    }
+    let mut refilled = chosen.clone();
+    Arc::make_mut(&mut refilled.fills[0]).paint = FillPaint::Hatch { pattern: 71, pen_width_mm: 0.5 };
+    let (again, changed) = template::apply(&applied, &refilled, &mut ids).unwrap();
+    assert!(changed[0].format, "{changed:?}");
+    assert_eq!((again.fills.len(), again.patterns.len()), (3, 1), "the old fills go, and the pattern is the one it has");
+}
+
 /// A fill's region is in its sketch's units and goes on paper as it is. A view sketch's are model
 /// millimetres in its view, so a fill on one is refused until fills are placed through their view.
 #[test]
@@ -2380,12 +2491,13 @@ fn sheet_fill_profile_search_refuses_shared_conic_clamping_and_tiny_arc_widening
 }
 
 #[test]
-fn sheet_sketch_unsupported_equations_and_centerlines_are_refused_before_solving_or_saving() {
+fn sheet_sketch_equations_and_construction_centerlines_are_refused_before_solving_or_saving() {
     for centerline in [false, true] {
         let mut drawing = read(&paper_sketch_file()).unwrap();
         let record = Arc::make_mut(&mut drawing.sketches[0]);
         let expected = if centerline {
             record.sketch.curves[0].centerline = true;
+            record.sketch.curves[0].construction = true;
             "centerline"
         } else {
             record.sketch.equations.push(solidcraft_sketch::EquationCurve {
@@ -2534,4 +2646,28 @@ fn the_streamed_reader_reads_every_field_a_drawing_saves() {
     wire.sort_unstable();
     record.sort_unstable();
     assert_eq!(wire, record, "DrawingWire reads exactly RECORD_FIELDS");
+}
+
+/// A design whose drawings alone changed is told from one that changed more by one field-by-field
+/// compare that leaves the named parts out (#30731), with no copy of either design.
+#[test]
+fn a_design_differs_only_in_its_drawings_when_nothing_else_changed() {
+    use crate::DesignPart;
+    let mut before = crate::Document::new("Plate");
+    before.drawings = vec![Arc::new(plate())];
+    let mut after = before.clone();
+    after.drawings = vec![Arc::new(Drawing { name: "Details".into(), ..plate() })];
+    assert!(after.differs_only_in_drawings(&before));
+    assert!(after.same_apart_from(&before, &[DesignPart::Drawings]));
+    assert!(after != before && !after.same_apart_from(&before, &[]), "the drawings differ");
+    assert!(!after.same_apart_from(&before, &[DesignPart::Render]), "only the parts named are left out");
+    let mut more = after.clone();
+    more.name = "Plate 2".into();
+    assert!(!more.differs_only_in_drawings(&before), "its name changed too");
+    assert!(!more.same_apart_from(&before, &[DesignPart::Drawings]));
+    let mut id = before.clone();
+    id.next_id += 1;
+    assert!(id.same_apart_from(&before, &[DesignPart::Browser]), "a new browser group takes an id");
+    assert!(!id.same_apart_from(&before, &[DesignPart::Drawings]));
+    assert!(before.clone() == before, "a copy is the same design");
 }

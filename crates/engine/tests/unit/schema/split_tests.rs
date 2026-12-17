@@ -20,6 +20,7 @@ fn schemas_and_the_key_check_agree() {
             "body_names",
             "curves",
             "extend",
+            "keep_name_at",
             "line",
             "name",
             "participants",
@@ -30,6 +31,8 @@ fn schemas_and_the_key_check_agree() {
             "tool_faces",
             "tool_plane",
             "tool_sheet",
+            "trim_piece",
+            "trim_planes",
             "whole_curves",
         ],
     );
@@ -145,6 +148,9 @@ fn the_check_takes_what_the_schema_allows() {
     for (id, schema, p, takes) in [
         ("solid.split_body", &body, json!({"body": "B", "plane": "XY"}), true),
         ("solid.split_body", &body, json!({"body": "B", "plane": 3}), true),
+        ("solid.split_body", &body, json!({"body": "B", "trim_planes": ["Mid", {"saved_plane": 0}]}), true),
+        ("solid.split_body", &body, json!({"body": "B", "trim_planes": [{"saved_plane": -1}]}), false),
+        ("solid.split_body", &body, json!({"body": "B", "trim_planes": [{"saved_plane": "0"}]}), false),
         (
             "solid.split_body",
             &body,

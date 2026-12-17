@@ -70,6 +70,85 @@ fn wire_frame_second_occurrence_world_inputs_move_and_reopen() {
 }
 
 #[test]
+fn spatial_move_copy_uses_world_axes_in_a_rotated_occurrence_and_preserves_legacy_world_wires() {
+    let (mut s, _, _, second) = second_frame();
+    let sketch = s.active_sketch.unwrap();
+    let line = run(&mut s, "sketch.line3d", json!({"points":[[17,32,45],[17,32,55]]}))["curves"][0].as_str().unwrap().to_owned();
+    run(&mut s, "occurrence.move", json!({"occurrence":second,"translate":[5,0,0],"capture":false}));
+    run(
+        &mut s,
+        "sketch.move",
+        json!({
+            "entities":[line],"spatial":{"rotation":[90,0,0],"center":[22,32,45],"translate":[2,3,4]}
+        }),
+    );
+    let local = &s.doc.sketch(sketch).unwrap().wires[0];
+    assert_eq!(local.space, WireSpace::Component);
+    near(local.fit[0], Vec3::new(5.0, 1.0, 9.0));
+    near(local.fit[1], Vec3::new(-5.0, 1.0, 9.0));
+    let state = s.world_state().unwrap();
+    let world = &state.sketch(sketch).unwrap().sketch.wires[0];
+    near(world.fit[0], Vec3::new(24.0, 35.0, 49.0));
+    near(world.fit[1], Vec3::new(24.0, 25.0, 49.0));
+    let legacy = s.doc_mut().sketch_mut(sketch).unwrap().add_drawn_wire(&[Vec3::new(1.0, 2.0, 3.0)]).unwrap();
+    run(&mut s, "sketch.move", json!({"entities":[legacy],"spatial":{"rotation":[0,0,90],"translate":[1,2,3]}}));
+    let wire = s.doc.sketch(sketch).unwrap().wires.iter().find(|wire| wire.id == legacy).unwrap();
+    assert_eq!(wire.space, WireSpace::World);
+    near(wire.fit[0], Vec3::new(-1.0, 3.0, 6.0));
+    let originals = s.doc.sketch(sketch).unwrap().wires.clone();
+    let copied = run(&mut s, "sketch.move", json!({"entities":[line,legacy],"copy":true,"spatial":{"translate":[1,0,0]}}));
+    let copies = copied["curves"].as_array().unwrap();
+    assert_eq!(copies.len(), 2);
+    let sk = s.doc.sketch(sketch).unwrap();
+    for original in &originals {
+        assert_eq!(&sk.wires[sk.wire_index(&original.id).unwrap()], original);
+    }
+    let local_copy = &sk.wires[sk.wire_index(copies[0].as_str().unwrap()).unwrap()];
+    assert_eq!(local_copy.space, WireSpace::Component);
+    near(local_copy.fit[0], Vec3::new(5.0, 0.0, 9.0));
+    let world_copy = &sk.wires[sk.wire_index(copies[1].as_str().unwrap()).unwrap()];
+    assert_eq!(world_copy.space, WireSpace::World);
+    near(world_copy.fit[0], Vec3::new(0.0, 3.0, 6.0));
+    let state = s.world_state().unwrap();
+    near(state.sketch(sketch).unwrap().sketch.wires.iter().find(|wire| wire.id == local_copy.id).unwrap().fit[0], Vec3::new(25.0, 35.0, 49.0));
+}
+
+#[test]
+fn spatial_drawn_point_moves_joined_ends_once_in_world_rotation_order() {
+    let (mut s, sketch) = plane_3d_sketch();
+    let created = run(&mut s, "sketch.line3d", json!({"points":[[0,0,5],[2,3,4],[5,5,6]]}));
+    let (a, b) = (created["curves"][0].as_str().unwrap(), created["curves"][1].as_str().unwrap());
+    let p = json!({"entities":[format!("{a}@1")],"spatial":{"center":[1,1,1],"rotation":[90,90,90],"translate":[10,20,30]}});
+    let before = s.doc.to_json();
+    let undo = s.undo.len();
+    let reply = run(&mut s, "sketch.move", p.clone());
+    assert_eq!(reply["curves"], json!([a]));
+    assert_eq!(reply["promoted"], json!([]));
+    assert_eq!(s.undo.len(), undo + 1);
+    let sk = s.doc.sketch(sketch).unwrap();
+    let fit = |id: &str| &sk.wires[sk.wire_index(id).unwrap()].fit;
+    near(fit(a)[0], Vec3::new(0.0, 0.0, 5.0));
+    // Relative [1,2,3] becomes [1,-3,2], then [2,-3,-1], then [3,2,-1].
+    near(fit(a)[1], Vec3::new(14.0, 23.0, 30.0));
+    near(fit(b)[0], Vec3::new(14.0, 23.0, 30.0));
+    near(fit(b)[1], Vec3::new(5.0, 5.0, 6.0));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before);
+
+    let mut copy = p.clone();
+    copy["copy"] = json!(true);
+    let e = s.execute("sketch.move", &copy).unwrap_err().to_string();
+    assert!(e.contains("copying drawn 3D points"), "{e}");
+    assert_eq!(s.doc.to_json(), before);
+
+    run(&mut s, "sketch.constraint.fix", json!({"entity":format!("{b}.start")}));
+    let fixed = s.doc.to_json();
+    let e = s.execute("sketch.move", &p).unwrap_err().to_string();
+    assert!(e.contains("fixed"), "{e}");
+    assert_eq!(s.doc.to_json(), fixed);
+}
+
+#[test]
 fn wire_frame_pending_moves_other_owner_and_legacy_world_do_not_join() {
     let (mut s, _, _, second) = second_frame();
     let sketch = s.active_sketch.unwrap();
@@ -427,6 +506,28 @@ fn arc3d_pipes_along_the_arc() {
     let measure = solidcraft_kernel::measure(&body.body).unwrap();
     let quarter = 20.0 * std::f64::consts::FRAC_PI_2;
     assert!((measure.volume - 4.0 * std::f64::consts::PI * quarter).abs() < 0.5, "{}", measure.volume);
+}
+
+#[test]
+fn a_pipe_that_starts_on_a_3d_curve_stands_square_to_the_curve() {
+    // The section was taken square to the chord to the curve's first drawn point, so it leaned:
+    // the end faces stood off their planes and the tube was thinner than its diameter.
+    let pipe = |draw: &str, p: Value| {
+        let (mut s, sketch) = sketch_3d();
+        let wire = run(&mut s, draw, p)["curves"][0].as_str().unwrap().to_string();
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.pipe", json!({"path_sketch":sketch,"path":[wire],"diameter":2}));
+        run(&mut s, "inspect.measure", json!({}))["bodies"][0].clone()
+    };
+    // A half turn of radius 4 from +X to -X: both ends are flat in the XZ plane.
+    let arc = pipe("sketch.arc3d", json!({"start":[4,0,0],"through":[0,4,0],"end":[-4,0,0]}));
+    let area = std::f64::consts::PI;
+    let along = area * 4.0 * std::f64::consts::PI;
+    assert!((arc["volume_mm3"].as_f64().unwrap() - along).abs() < 1e-3, "{arc}");
+    assert!(arc["bbox"]["min"][1].as_f64().unwrap().abs() < 1e-6, "{arc}");
+    // A control point spline leaves its first point towards its second: straight up here.
+    let spline = pipe(CONTROL, json!({"points":[[0,0,0],[0,0,4],[4,0,8],[10,0,8]]}));
+    assert!(spline["bbox"]["min"][2].as_f64().unwrap().abs() < 1e-6, "{spline}");
 }
 
 #[test]
@@ -933,6 +1034,12 @@ fn a_motion_trace_curve_takes_no_constraints_and_counts_no_freedoms() {
     s.set_doc(doc);
     let e = s.execute("sketch.constraint.fix", &json!({"entity": format!("{t}.start")})).unwrap_err().to_string();
     assert!(e.contains("motion trace"), "{e}");
+    let before = s.doc.to_json();
+    for pick in [t.clone(), format!("{t}@0")] {
+        let e = s.execute("sketch.move", &json!({"entities": [pick], "spatial": {"translate": [0,0,2]}})).unwrap_err().to_string();
+        assert!(e.contains("motion trace"), "{e}");
+        assert_eq!(s.doc.to_json(), before);
+    }
     // Its fit points are no freedoms to take away: a line drawn beside it adds its own 6 only.
     let r = run(&mut s, "sketch.line3d", json!({"points":[[0,20,0],[10,20,5]]}));
     assert_eq!(r["sketch"]["dof"], 6, "{r}");
@@ -1878,8 +1985,9 @@ fn relations_3d_square_up_a_frame_corner_and_hold_it_to_the_origin_planes() {
     assert_eq!(h["type"], "plane_distance", "{h}");
     assert!((fit(&s, &z, 1).z - 50.0).abs() < 1e-6);
     assert!(s.execute("sketch.dimension", &json!({"entities": [format!("{far}.end"), "xy"], "value": 25})).is_err());
-    let e = s.execute("sketch.constraint.perpendicular", &json!({"a": x, "b": "xy"})).unwrap_err().to_string();
-    assert!(e.contains("only Parallel takes a plane") && e.contains("along_axis"), "{e}");
+    let e = s.execute("sketch.constraint.collinear", &json!({"a": x, "b": "xy"})).unwrap_err().to_string();
+    assert!(e.contains("Parallel, Perpendicular and Tangent take a plane") && e.contains("along_axis"), "{e}");
+    assert!(s.execute("sketch.constraint.perpendicular", &json!({"a": x, "b": "xy"})).is_err());
 }
 
 #[test]
@@ -2922,4 +3030,230 @@ fn blend_curve3d_needs_a_3d_sketch_and_two_curve_ends_and_changes_nothing_when_r
     }
     // The free ends of the two lines can be joined: it closes the path.
     run(&mut s, BLEND, json!({"a": format!("{b}.end"), "b": format!("{a}.start")}));
+}
+
+/// #31004: a point of a drawn 3D curve is named with `@` as with `.`, and one out of range gets
+/// the 3D refusal, not the planar "unknown entity".
+#[test]
+fn fix_reads_the_at_form_of_a_3d_point_and_refuses_one_out_of_range_as_3d() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d":true}));
+    let a = run(&mut s, "sketch.line3d", json!({"points":[[0,0,0],[10,0,0]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.fix", json!({"entity": format!("{a}@0")}));
+    let err = s.execute("sketch.constraint.fix", &json!({"entity": format!("{a}@99")})).unwrap_err().to_string();
+    assert!(err.contains("is not a drawn 3D curve or point"), "{err}");
+}
+
+#[test]
+fn perpendicular_3d_line_to_origin_plane_construction_plane_and_planar_face() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "h", "expression": "10 mm"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": "h"}));
+    run(&mut s, "construct.plane.at_angle", json!({"base": "XY", "axis": "X", "angle": "30 deg", "name": "Tilted"}));
+    let sketch = sketch_3d_on_xy(&mut s);
+
+    let l_xy = run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 0], [10, 0, 0]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.fix", json!({"entity": format!("{l_xy}.start")}));
+    run(&mut s, "sketch.constraint.perpendicular", json!({"a": l_xy, "b": "xy"}));
+    let d = fit(&s, &l_xy, 1) - fit(&s, &l_xy, 0);
+    assert!(d.x.abs() < 1e-6 && d.y.abs() < 1e-6 && d.z.abs() > 1.0, "{d:?}");
+
+    let l_face = run(&mut s, "sketch.line3d", json!({"points": [[5, 5, 10], [15, 10, 20]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.fix", json!({"entity": format!("{l_face}.start")}));
+    run(&mut s, "sketch.constraint.perpendicular", json!({"a": l_face, "b": {"body": "Body1", "face": [20, 10, 10]}}));
+    let d = fit(&s, &l_face, 1) - fit(&s, &l_face, 0);
+    assert!(d.x.abs() < 1e-6 && d.y.abs() < 1e-6 && d.z.abs() > 1.0, "{d:?}");
+
+    let l_plane = run(&mut s, "sketch.line3d", json!({"points": [[0, 20, 0], [0, 30, 5]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.fix", json!({"entity": format!("{l_plane}.start")}));
+    run(&mut s, "sketch.constraint.perpendicular", json!({"a": l_plane, "b": "Tilted"}));
+    let d = fit(&s, &l_plane, 1) - fit(&s, &l_plane, 0);
+    let expected = Vec3::new(0.0, -0.5, 0.75_f64.sqrt());
+    assert!(d.cross(expected).len() < 1e-5 * d.len(), "perpendicular to Tilted plane: {d:?}");
+
+    // Save and reopen, then update parameter driving the face.
+    run(&mut s, "sketch.finish", json!({}));
+    let mut reopened = Session::new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+    run(&mut reopened, "parameters.change", json!({"name": "h", "expression": "22 mm"}));
+    let d = solved_fit(&reopened, sketch, &l_face, 1) - solved_fit(&reopened, sketch, &l_face, 0);
+    assert!(d.x.abs() < 1e-6 && d.y.abs() < 1e-6 && d.z.abs() > 1.0, "{d:?}");
+}
+
+#[test]
+fn tangent_3d_to_2d_curves_model_edges_and_planar_faces() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "d", "expression": "20 mm"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": "d", "height": 10}));
+    let sketch = sketch_3d_on_xy(&mut s);
+
+    let c2 = run(&mut s, "sketch.circle.center", json!({"center": [30, 0], "radius": 8}))["curves"][0].as_str().unwrap().to_string();
+    let l2 = run(&mut s, "sketch.line", json!({"points": [[0, 25], [20, 25]]}))["curves"][0].as_str().unwrap().to_string();
+
+    // 1. 3D line tangent to 2D circle.
+    let w_line = run(&mut s, "sketch.line3d", json!({"points": [[24, 12, 3], [38, 11, 5]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.tangent", json!({"a": w_line, "b": c2}));
+    let (ls, le) = (fit(&s, &w_line, 0), fit(&s, &w_line, 1));
+    assert!(ls.z.abs() < 1e-6 && le.z.abs() < 1e-6, "{ls:?} {le:?}");
+    let dir = (le - ls).normalized().unwrap();
+    assert!(((ls - Vec3::new(30.0, 0.0, 0.0)).cross(dir).len() - 8.0).abs() < 1e-5, "{ls:?} {le:?}");
+
+    // 2. 3D arc tangent to 2D line.
+    let w_arc = run(&mut s, "sketch.arc3d", json!({"start": [5, 22, 4], "through": [10, 22, 9], "end": [15, 22, 4]}))["curves"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    run(&mut s, "sketch.constraint.tangent", json!({"a": w_arc, "b": l2}));
+    let arc_start = fit(&s, &w_arc, 0);
+    assert!((arc_start.y - 25.0).abs() < 1e-6 && arc_start.z.abs() < 1e-6, "arc on 2D line: {arc_start:?}");
+    let arc_tan = arc_end_tangent(&s, &w_arc, false);
+    assert!(arc_tan.cross(Vec3::X).len() < 1e-6, "arc tangent parallel to l2: {arc_tan:?}");
+
+    // 2b. 3D arc tangent to 2D circle.
+    let w_arc_c2 = run(&mut s, "sketch.arc3d", json!({"start": [39, 0.5, 2], "through": [43, 0.5, 7], "end": [48, 0.5, 2]}))["curves"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    run(&mut s, "sketch.constraint.tangent", json!({"a": w_arc_c2, "b": c2}));
+    let arc_c2_start = fit(&s, &w_arc_c2, 0);
+    let c2_center = Vec3::new(30.0, 0.0, 0.0);
+    assert!(arc_c2_start.z.abs() < 1e-6 && ((arc_c2_start - c2_center).len() - 8.0).abs() < 1e-5, "arc on 2D circle: {arc_c2_start:?}");
+    let arc_c2_tan = arc_end_tangent(&s, &w_arc_c2, false);
+    let c2_tan = Vec3::Z.cross(arc_c2_start - c2_center).normalized().unwrap();
+    assert!(arc_c2_tan.cross(c2_tan).len() < 1e-6, "arc tangent parallel to c2: {arc_c2_tan:?} {c2_tan:?}");
+
+    // 3. 3D line and 3D arc tangent to circular model edge (auto-included at Z=10).
+    let w_cyl = run(&mut s, "sketch.line3d", json!({"points": [[10, -5, 10], [10, 12, 14]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.tangent", json!({"a": w_cyl, "b": {"body": "Body1", "edge": [10, 0, 10]}}));
+    let (cs, ce) = (fit(&s, &w_cyl, 0), fit(&s, &w_cyl, 1));
+    assert!((cs.z - 10.0).abs() < 1e-6 && (ce.z - 10.0).abs() < 1e-6, "tangent line on top rim Z=10: {cs:?} {ce:?}");
+    let cdir = (ce - cs).normalized().unwrap();
+    assert!(((cs - Vec3::new(0.0, 0.0, 10.0)).cross(cdir).len() - 10.0).abs() < 1e-5, "{cs:?} {ce:?}");
+
+    let w_arc_cyl = run(&mut s, "sketch.arc3d", json!({"start": [11, 0.5, 12], "through": [15, 0.5, 17], "end": [20, 0.5, 12]}))["curves"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    run(&mut s, "sketch.constraint.tangent", json!({"a": w_arc_cyl, "b": {"body": "Body1", "edge": [10, 0, 10]}}));
+    let arc_cyl_start = fit(&s, &w_arc_cyl, 0);
+    let cyl_center = Vec3::new(0.0, 0.0, 10.0);
+    assert!(
+        (arc_cyl_start.z - 10.0).abs() < 1e-6 && ((arc_cyl_start - cyl_center).len() - 10.0).abs() < 1e-5,
+        "arc on model rim Z=10: {arc_cyl_start:?}"
+    );
+    let arc_cyl_tan = arc_end_tangent(&s, &w_arc_cyl, false);
+    let cyl_tan = Vec3::Z.cross(arc_cyl_start - cyl_center).normalized().unwrap();
+    assert!(arc_cyl_tan.cross(cyl_tan).len() < 1e-6, "arc tangent parallel to rim: {arc_cyl_tan:?} {cyl_tan:?}");
+
+    // 4. 3D control-point spline tangent to 2D line, and 3D arc tangent to top planar face.
+    let sp = run(&mut s, "sketch.spline3d.control_point", json!({"points": [[2, 23, 2], [8, 28, 4], [14, 34, 8], [20, 40, 12]]}))["curves"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    run(&mut s, "sketch.constraint.tangent", json!({"a": format!("{sp}.start"), "b": l2}));
+    let (sp0, sp1) = (fit(&s, &sp, 0), fit(&s, &sp, 1));
+    assert!((sp0.y - 25.0).abs() < 1e-6 && sp0.z.abs() < 1e-6 && (sp1.y - 25.0).abs() < 1e-6 && sp1.z.abs() < 1e-6, "{sp0:?} {sp1:?}");
+    let sp_tan = (sp1 - sp0).normalized().unwrap();
+    assert!(sp_tan.cross(Vec3::X).len() < 1e-6, "spline start leg parallel to l2: {sp_tan:?}");
+
+    let face_arc = run(&mut s, "sketch.arc3d", json!({"start": [-5, -5, 12], "through": [0, -5, 17], "end": [5, -5, 12]}))["curves"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    run(&mut s, "sketch.constraint.tangent", json!({"a": face_arc, "b": {"body": "Body1", "face": [0, 0, 10]}}));
+    assert!((fit(&s, &face_arc, 0).z - 10.0).abs() < 1e-6);
+    assert!(arc_end_tangent(&s, &face_arc, false).z.abs() < 1e-6, "face arc tangent in face plane");
+
+    // Changing cylinder diameter updates the tangent line on reopen.
+    run(&mut s, "sketch.finish", json!({}));
+    let mut reopened = Session::new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+    run(&mut reopened, "parameters.change", json!({"name": "d", "expression": "30 mm"}));
+    let (rs, re) = (solved_fit(&reopened, sketch, &w_cyl, 0), solved_fit(&reopened, sketch, &w_cyl, 1));
+    let rdir = (re - rs).normalized().unwrap();
+    assert!(((rs - Vec3::new(0.0, 0.0, 10.0)).cross(rdir).len() - 15.0).abs() < 1e-5, "{rs:?} {re:?}");
+}
+
+/// Regression for the 0.63.0 uninitialized-frame bug (#25294): constraining a 3D line to a
+/// 2D line of the same sketch must work on the very first constraint and after reopening a saved
+/// design, when `Sketch::frame` has not been populated yet.
+#[test]
+fn first_3d_to_2d_constraints_work_without_intermediate_edits_or_after_reopen() {
+    let mut s = Session::default();
+    let sketch = sketch_3d_on_xy(&mut s);
+    let l2 = run(&mut s, "sketch.line", json!({"points": [[0, 10], [20, 10]]}))["curves"][0].as_str().unwrap().to_string();
+    let w1 = run(&mut s, "sketch.line3d", json!({"points": [[2, 4, 5], [8, 18, 12]]}))["curves"][0].as_str().unwrap().to_string();
+    // Immediately constrain `w1` to `l2` with no other 3D edits in between.
+    run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{w1}.end"), "b": l2}));
+    let end = fit(&s, &w1, 1);
+    assert!((end.y - 10.0).abs() < 1e-6 && end.z.abs() < 1e-6, "{end:?}");
+
+    // Reopen the saved design and immediately add 3D-to-2D Perpendicular and Parallel on fresh lines.
+    run(&mut s, "sketch.finish", json!({}));
+    let mut reopened = Session::new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+    run(&mut reopened, "sketch.edit", json!({"sketch": sketch}));
+    let w2 = run(&mut reopened, "sketch.line3d", json!({"points": [[0, 0, 5], [10, 5, 10]]}))["curves"][0].as_str().unwrap().to_string();
+    let w3 = run(&mut reopened, "sketch.line3d", json!({"points": [[0, 20, 5], [5, 30, 12]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut reopened, "sketch.constraint.perpendicular", json!({"a": w2, "b": l2}));
+    run(&mut reopened, "sketch.constraint.parallel", json!({"a": w3, "b": l2}));
+    let d2 = fit(&reopened, &w2, 1) - fit(&reopened, &w2, 0);
+    let d3 = fit(&reopened, &w3, 1) - fit(&reopened, &w3, 0);
+    assert!(d2.x.abs() < 1e-6, "perpendicular to X-aligned 2D line: {d2:?}");
+    assert!(d3.y.abs() < 1e-6 && d3.z.abs() < 1e-6, "parallel to X-aligned 2D line: {d3:?}");
+}
+
+/// A mixed-space component sketch (containing both `WireSpace::Component` and `WireSpace::World`
+/// wires) reopened at a moved occurrence must resolve transient `sk.frame` in component-local
+/// coordinates when computing closer endpoints for a `WireSpace::Component` curve.
+#[test]
+fn tangent_in_reopened_mixed_space_component_sketch_picks_local_closer_end() {
+    let (mut s, component, _first, second) = second_frame();
+    let sketch = s.active_sketch.unwrap();
+    let l2 = run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}))["curves"][0].as_str().unwrap().to_string();
+    // Start (0, 1, 0) is distance 1 from local l2 (y = 0, z = 0), whereas end (15, 35, 0) would
+    // be closer to world-transformed l2 (x = 20, y = 30..50, z = 40).
+    let sp = s
+        .doc_mut()
+        .sketch_mut(sketch)
+        .unwrap()
+        .add_drawn_control_in(
+            &[Vec3::new(0.0, 1.0, 0.0), Vec3::new(5.0, 10.0, 0.0), Vec3::new(10.0, 20.0, 0.0), Vec3::new(15.0, 35.0, 0.0)],
+            3,
+            WireSpace::Component,
+        )
+        .unwrap();
+    // Unrelated world-space wire in the same sketch.
+    let _world_arc = s
+        .doc_mut()
+        .sketch_mut(sketch)
+        .unwrap()
+        .add_drawn_arc_in(&[Vec3::new(20.0, 40.0, 45.0), Vec3::new(10.0, 30.0, 45.0), Vec3::new(20.0, 20.0, 45.0)], WireSpace::World)
+        .unwrap();
+    s.refresh();
+    run(&mut s, "sketch.finish", json!({}));
+
+    let mut reopened = Session::new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+    run(&mut reopened, "component.activate", json!({"component": component, "occurrence": second, "path": [second]}));
+    run(&mut reopened, "sketch.edit", json!({"sketch": sketch}));
+    assert!(reopened.doc.sketch(sketch).unwrap().frame.0.is_none());
+
+    run(&mut reopened, "sketch.constraint.tangent", json!({"a": sp, "b": l2}));
+    let sk = reopened.doc.sketch(sketch).unwrap();
+    assert!(
+        sk.wire_constraints.iter().any(|c| matches!(
+            &c.kind,
+            solidcraft_sketch::WireConstraintKind::TangentCurve { curve, target, end: Some(0), .. } if curve == &sp && target == &l2
+        )),
+        "expected TangentCurve on start end (index 0): {:?}",
+        sk.wire_constraints
+    );
+    let (sp0, sp1) = (fit(&reopened, &sp, 0), fit(&reopened, &sp, 1));
+    assert!(sp0.y.abs() < 1e-6 && sp0.z.abs() < 1e-6 && sp1.y.abs() < 1e-6 && sp1.z.abs() < 1e-6, "{sp0:?} {sp1:?}");
+}
+
+fn arc_end_tangent(s: &Session, id: &str, at_end: bool) -> Vec3 {
+    let sk = s.doc.sketch(s.active_sketch.unwrap()).unwrap();
+    let w = sk.wires.iter().find(|w| w.id == id).unwrap();
+    let arc = w.arc.as_ref().unwrap();
+    let pt = if at_end { arc.end } else { arc.start };
+    arc.normal.cross(pt - arc.center).normalized().unwrap()
 }
