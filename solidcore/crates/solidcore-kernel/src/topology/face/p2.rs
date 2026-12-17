@@ -156,7 +156,9 @@ use crate::curve::crv_on_surf::CrvOnSurf;
 use crate::curve::curve::p2::CurveKind;
 use crate::curve::curve::Curve;
 use crate::error::topology::TopologyFailure;
-use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER};
+use crate::error::{
+    EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER, SM_FALSE, SM_TRUE,
+};
 use crate::geom::a_object;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
@@ -317,8 +319,12 @@ pub fn upward_faceuse(b: &Brep, f: FaceId) -> Result<Option<FaceuseId>> {
 }
 
 /// `sm_OuterFaceuse` (the fork's offset faces, and SolidCraft's `outer_faceuse`): the face
-/// use of `f` on the outside of its body, the one bounding the infinite region (the upward
-/// one when it does, else its mate); `None` without face use.
+/// use of `f` on the outside of its body: the upward one when it bounds the infinite region,
+/// or a void region with material on the other side (a face standing in a closed cavity), else
+/// its mate; `None` without face use.
+///
+/// The cavity is not upstream: there neither use bounds the infinite region, and the fork
+/// takes the mate, the material's side of a pin joined into the cavity.
 ///
 /// # Errors
 ///
@@ -331,10 +337,21 @@ pub fn outer_faceuse(b: &Brep, f: FaceId) -> Result<Option<FaceuseId>> {
         Some(shell) => b.shell(shell)?.region == b.infinite_region(),
         None => false,
     };
-    Ok(if outside {
+    Ok(if outside || in_cavity(b, f)? {
         Some(fu)
     } else {
         b.faceuse(fu)?.mate
+    })
+}
+
+/// Whether the upward side of face `f` is void and the other one material. A region the kernel
+/// is unsure of is neither.
+fn in_cavity(b: &Brep, f: FaceId) -> Result<bool> {
+    Ok(match face_side_regions(b, f)? {
+        [Some(up), Some(down)] => {
+            b.region(up)?.is_void() == SM_TRUE && b.region(down)?.is_void() == SM_FALSE
+        }
+        _ => false,
     })
 }
 
@@ -3966,13 +3983,27 @@ fn keep_trim_covered(
     // "Certify geometry" off (`Kernel::uncertified`): an edited trim whose sampled distance from
     // the edge curve is within half the tolerance raises nothing, and is not proved. Twice what
     // is seen is the distance taken, as the setting takes a blend's sampled error (#25181). A
-    // trim seen past half the tolerance, or not sampled, is proved as with the setting on, so
-    // every raise is still the proved one; a raise never lowers a tolerance either way.
+    // trim not sampled is proved as with the setting on; a raise never lowers a tolerance.
     if k.uncertified() {
         let seen =
             crate::topology::edgeuse::p3::sampled_trim_gap(k, b, eu, held_curve(b, holder)?)?;
         if seen.is_some_and(|seen| 2.0 * seen <= tolerance) {
             return Ok(());
+        }
+        // Seen past half the tolerance: the tolerance is raised to twice what is seen, where the
+        // trim before the edit is seen covered by its own tolerance the same way (as the proof
+        // raises only a tolerance that covered the trim before), and the raise is one the B-rep
+        // check takes. A trim not sampled, before or after, is proved as with the setting on.
+        if let Some(seen) = seen {
+            let need = 2.0 * seen;
+            let before_seen =
+                crate::topology::edgeuse::p3::sampled_trim_gap(k, b, eu, &before.trim)?;
+            if before_seen.is_some_and(|s| 2.0 * s <= before.tolerance)
+                && crate::topology::edgeuse::p3::within_edge_tolerance_limit(b, need)
+            {
+                crate::topology::edge::set_tolerance(b, e, need, true, true)?;
+                return Ok(());
+            }
         }
     }
     let fit = crate::topology::edgeuse::p3::fit_tolerance(k, b, e)?;
@@ -4328,6 +4359,68 @@ mod tests {
             loops(&b, f, true, Some(&[l1, l0, l1])).unwrap(),
             vec![l1, l0, l1]
         );
+    }
+
+    /// The outer use of every face of a block with a closed cavity and a smaller block joined
+    /// to the cavity's floor is the one on empty space (#32517): the block's own sides, the
+    /// cavity's walls (their mate) and the joined block's faces (their upward use, though it
+    /// bounds no infinite region; the mate, the material's side, used to be taken). An open
+    /// sheet keeps its upward use. Where the cavity is not known empty with material round it,
+    /// its faces keep the mate.
+    #[test]
+    fn outer_faceuse_is_on_empty_space_in_a_closed_cavity() {
+        use crate::boolean::api_brep::{boolean_difference, boolean_union};
+        use crate::primitive::api_primitives::{create_box, create_plane};
+        let mut k = Kernel::default();
+        let at = |c: f64| Point3::new(c, c, c);
+        let outside = create_box(&mut k, at(0.0), 40.0, 40.0, 20.0).unwrap();
+        let inside = create_box(&mut k, at(5.0), 30.0, 30.0, 10.0).unwrap();
+        let hollow = boolean_difference(&mut k, outside, inside).unwrap();
+        let island = create_box(&mut k, Point3::new(16.0, 16.0, 4.0), 8.0, 8.0, 6.0).unwrap();
+        let mut b = boolean_union(&mut k, hollow, island).unwrap();
+
+        let infinite = b.infinite_region().unwrap();
+        let void = |b: &Brep, r: RegionId| b.region(r).unwrap().is_void();
+        // (on the outside, in the cavity with its upward use, in the cavity with its mate)
+        let (mut sides, mut islands, mut walls) = (0, Vec::new(), Vec::new());
+        for f in b.face_list().to_vec() {
+            let outer = outer_faceuse(&b, f).unwrap().unwrap();
+            let (up, mate) = faceuses(&b, f).unwrap();
+            let [above, below] = face_side_regions(&b, f).unwrap().map(Option::unwrap);
+            let (on, behind) = if Some(outer) == up {
+                (above, below)
+            } else {
+                assert_eq!(Some(outer), mate);
+                (below, above)
+            };
+            assert_eq!((void(&b, on), void(&b, behind)), (1, 0), "{f:?}");
+            match on == infinite {
+                true => sides += 1,
+                false if Some(outer) == up => islands.push(f),
+                false => walls.push(f),
+            }
+        }
+        // the cavity's six walls and the island's top and four sides
+        assert_eq!((sides, islands.len(), walls.len()), (6, 5, 6));
+
+        let f = islands[0];
+        let (up, mate) = faceuses(&b, f).unwrap();
+        let [cavity, solid] = face_side_regions(&b, f).unwrap().map(Option::unwrap);
+        // material on both sides, a cavity the kernel is unsure of, empty on both sides
+        for flags in [(0, 0), (2, 0), (1, 1), (1, 2), (0, 1)] {
+            b.region_mut(cavity).unwrap().set_is_void(flags.0);
+            b.region_mut(solid).unwrap().set_is_void(flags.1);
+            assert_eq!(outer_faceuse(&b, f).unwrap(), mate, "{flags:?}");
+        }
+        b.region_mut(cavity).unwrap().set_is_void(1);
+        b.region_mut(solid).unwrap().set_is_void(0);
+        assert_eq!(outer_faceuse(&b, f).unwrap(), up);
+
+        let sheet = create_plane(&mut k, at(0.0), 1.0, 1.0).unwrap();
+        let f = sheet.face_list()[0];
+        let up = upward_faceuse(&sheet, f).unwrap();
+        assert!(up.is_some());
+        assert_eq!(outer_faceuse(&sheet, f).unwrap(), up);
     }
 
     #[test]
@@ -5004,6 +5097,43 @@ mod tests {
             bounds: k.work_counters.trim_deviation_bounds() - bounds,
             edited,
             was,
+        }
+    }
+
+    /// With "Certify geometry" off, a trim edited to bow `1e-3` off its edge (far past the box's
+    /// tolerance) from one on it is seen past half the tolerance: the edge is raised to twice the
+    /// gap seen, with no interval bound taken. The raise covers the trim (at least the bow, the
+    /// quadratic's largest distance, which the samples see at its middle) and is at most twice
+    /// it; certified, the edge is raised to the proved bound, about the bow itself.
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn an_uncertified_raise_covers_a_bowed_trim_from_its_samples() {
+        let bow = 1e-3;
+        for certify in [true, false] {
+            let k = &mut Kernel::default();
+            k.certify_geometry = certify;
+            let (mut b, eu, trim) = box_trims(k);
+            *held_curve_mut(&mut b, eu).unwrap() = trim(0.0, 0.0);
+            let before = trim_before(k, &mut b, eu, eu).unwrap();
+            *held_curve_mut(&mut b, eu).unwrap() = trim(bow, 0.0);
+            let e = eu1::edge(&b, eu).unwrap().unwrap();
+            let tolerance = b.edge(e).unwrap().tolerance;
+            assert!(2.0 * tolerance < bow, "{tolerance:e}");
+            let bounds = k.work_counters.trim_deviation_bounds();
+            keep_trim_covered(k, &mut b, eu, eu, before).unwrap();
+            let raised = b.edge(e).unwrap().tolerance;
+            let proofs = k.work_counters.trim_deviation_bounds() - bounds;
+            assert!(
+                raised >= bow * (1.0 - 1e-9),
+                "certify {certify}: {raised:e} covers {bow:e}"
+            );
+            assert!(
+                raised <= 2.0 * bow * (1.0 + 1e-9),
+                "certify {certify}: {raised:e}"
+            );
+            if !certify {
+                assert_eq!(proofs, 0, "the raise from the samples alone");
+            }
         }
     }
 
