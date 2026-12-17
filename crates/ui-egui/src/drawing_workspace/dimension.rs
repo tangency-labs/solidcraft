@@ -40,7 +40,7 @@ use solidcraft_engine::{
 use solidcraft_theme::Tokens;
 
 use super::close_panel;
-use super::edge_pick::{Of, Picked, RELAYOUT_PX, Shape, at_scale, hovered_with_flat, paint_pick, pick_with_flat, with_outline};
+use super::edge_pick::{Of, Picked, RELAYOUT_PX, Shape, at_scale, hovered, hovered_with_flat, paint_pick, pick, pick_with_flat, with_outline};
 use crate::{
     SolveApp,
     drawing_sheet_page::OnScreen,
