@@ -104,6 +104,9 @@ pub(crate) struct ChatJobs {
     pub(crate) held: std::collections::VecDeque<crate::control::ControlRequest>,
     pub(crate) job: Option<crate::control_job::ControlJob>,
     pub(crate) answering: Vec<crate::control_job::ControlJob>,
+    /// On a tab in the background, the first held request waits for the SMLib checks its design
+    /// left running ([`crate::control_job::background_checks_hold`]).
+    pub(crate) checks_waiting: bool,
 }
 
 impl ChatJobs {
@@ -117,6 +120,18 @@ impl ChatJobs {
         self.job.as_ref().is_some_and(crate::control_job::ControlJob::is_chat)
             || self.answering.iter().any(crate::control_job::ControlJob::is_chat)
             || self.held.iter().any(|r| r.chat_turn.is_some())
+    }
+
+    /// The agent chat call still on this tab, as a refusal names it: the running one's label, else
+    /// the command (or method) of the first one waiting. `None` exactly when [`Self::has_chat_work`] is false.
+    pub(crate) fn chat_work_label(&self) -> Option<String> {
+        let running = self.job.iter().chain(&self.answering).find(|job| job.is_chat()).map(|job| job.label.clone());
+        running.or_else(|| {
+            self.held.iter().find(|r| r.chat_turn.is_some()).map(|r| {
+                let command = r.params.get("command").or_else(|| r.params.get("id")).and_then(Value::as_str);
+                command.unwrap_or(&r.method).to_string()
+            })
+        })
     }
 
     /// Cancel and refuse queued or in-flight agent chat requests (`chat_turn.is_some()`), leaving
@@ -235,7 +250,7 @@ impl Drop for Deferred {
 pub(crate) enum AfterCheck {
     /// The timeline's Delete of these features (a `timeline.dependents` report for each), and
     /// of the timeline folders that go with them.
-    Timeline { features: Vec<u64>, groups: Vec<u64> },
+    Timeline { features: Vec<u64>, groups: Vec<solidcraft_engine::doc::ids::ObjectId> },
     /// Delete with these `selection.delete` parameters (the report of its dry run).
     Selection(Value),
 }
@@ -246,7 +261,7 @@ impl AfterCheck {
         match self {
             AfterCheck::Timeline { features, groups } => {
                 let ids: Vec<u64> = features.into_iter().filter(|id| app.session.doc.feature(*id).is_some()).collect();
-                let groups: Vec<u64> = groups.into_iter().filter(|id| app.session.doc.timeline_groups.iter().any(|g| g.id == *id)).collect();
+                let groups: Vec<_> = groups.into_iter().filter(|id| app.session.doc.timeline_groups.iter().any(|g| g.id == *id)).collect();
                 if !groups.is_empty() {
                     crate::timeline::delete_folders(app, groups, ids);
                 } else if !ids.is_empty() {

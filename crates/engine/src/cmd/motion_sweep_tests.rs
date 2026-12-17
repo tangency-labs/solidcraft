@@ -358,6 +358,85 @@ fn a_contact_drive_stops_at_its_budget_only_when_asked() {
     assert_eq!(r["moved"], true, "{r}");
 }
 
+/// A 120 x 120 x 20 plate with a 40 mm bore and 48 small holes round it, and a 40 mm hub in the
+/// bore, sliding on it all round, on a revolute joint about Z through `pivot`.
+fn hub_in_plate(pivot: [f64; 3]) -> Session {
+    let mut s = Session::default();
+    block(&mut s, "Base", [-60.0, -60.0, 0.0], [120.0, 120.0, 20.0]);
+    run(&mut s, "solid.hole", json!({"position": [0, 0, 20], "diameter": 40}));
+    for (ring, radius) in [(0, 45.0f64), (1, 53.0)] {
+        for k in 0..24 {
+            let a = (f64::from(k) + 0.5 * f64::from(ring)) * 15f64.to_radians();
+            let (sin, cos) = a.det_sin_cos();
+            let at = [radius * cos, radius * sin, 20.0];
+            run(&mut s, "solid.hole", json!({"position": at, "diameter": 3}));
+        }
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Hub", "grounded": false}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 20, "height": 20}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let base = occ(&s, "Base");
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    let at = |o: &str| json!({"occurrence": o, "point": pivot, "z": [0, 0, 1]});
+    run(&mut s, "joint.create", json!({"type": "revolute", "a": at("Base"), "b": at("Hub"), "flip": true, "name": "Turn"}));
+    s
+}
+
+/// A hub turning in the bore it slides on stands as it started: a whole turn is swept, the pair
+/// named in `turning_in_place`, instead of the work cap running out within the first part of it on
+/// measuring the two round parts at every sample. Turned about a pivot 5 mm off the bore's axis,
+/// the hub goes into the plate within a few degrees and is stopped.
+#[test]
+fn a_hub_turning_in_its_bore_is_not_measured() {
+    let mut s = hub_in_plate([0.0, 0.0, 0.0]);
+    let r = run(&mut s, "joint.sweep", json!({"joint": "Turn", "from": 0, "to": 360}));
+    assert!(r["stopped_by"].is_null() && r["stopped_at"].is_null(), "a whole turn: {r}");
+    assert_eq!((&r["budget_exceeded"], &r["budget_ran_out"]), (&json!(false), &Value::Null), "{r}");
+    let pair = |v: &Value| v.as_array().is_some_and(|p| p.contains(&json!("Hub:1")) && p.contains(&json!("Base:1")));
+    let touching = r["touching_at_start"].as_array().cloned().unwrap_or_default();
+    assert!(touching.len() == 1 && pair(&touching[0]), "{r}");
+    let turning = r["turning_in_place"].as_array().cloned().unwrap_or_default();
+    assert!(turning.len() == 1 && pair(&turning[0]), "{r}");
+
+    let mut s = hub_in_plate([5.0, 0.0, 0.0]);
+    let r = run(&mut s, "joint.sweep", json!({"joint": "Turn", "from": 0, "to": 360}));
+    assert!(by_parts(&r["stopped_by"], "Hub:1", "Base:1"), "{r}");
+    assert!((0.0..10.0).contains(&num(&r["stopped_at"])), "{r}");
+    assert_eq!(r["turning_in_place"], json!([]), "{r}");
+}
+
+/// A half hub (the half y >= 0 of a 40 mm cylinder, 30 tall) in the 40 mm bore of a 120 x 120 x
+/// 20 plate, turning about the bore's axis, with a 10 x 20 x 10 stop joined on the plate over the
+/// bore's other half (x -5..5, y -30..-10). Turning about its own axis still moves what it fills:
+/// the pair is measured, not named in `turning_in_place`, and the hub's flat meets the stop's
+/// inner corner after atan(10 / 5) - 90° = 63.4° either way round. Left out, it would turn
+/// through the stop.
+#[test]
+fn a_half_hub_turning_in_its_bore_is_still_measured() {
+    let mut s = Session::default();
+    block(&mut s, "Base", [-60.0, -60.0, 0.0], [120.0, 120.0, 20.0]);
+    run(&mut s, "solid.hole", json!({"position": [0, 0, 20], "diameter": 40}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 10, "corner": [-5, -30, 20], "operation": "join"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Hub", "grounded": false}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 20, "height": 30}));
+    run(&mut s, "solid.box", json!({"length": 50, "width": 25, "height": 32, "corner": [-25, -25, -1], "operation": "cut"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let base = occ(&s, "Base");
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    let at = |o: &str| json!({"occurrence": o, "point": [0, 0, 0], "z": [0, 0, 1]});
+    run(&mut s, "joint.create", json!({"type": "revolute", "a": at("Base"), "b": at("Hub"), "flip": true, "name": "Turn"}));
+
+    let r = run(&mut s, "joint.sweep", json!({"joint": "Turn", "from": 0, "to": 360}));
+    let pair = |v: &Value| v.as_array().is_some_and(|p| p.contains(&json!("Hub:1")) && p.contains(&json!("Base:1")));
+    let touching = r["touching_at_start"].as_array().cloned().unwrap_or_default();
+    assert!(touching.len() == 1 && pair(&touching[0]), "{r}");
+    assert_eq!(r["turning_in_place"], json!([]), "{r}");
+    assert!(by_parts(&r["stopped_by"], "Hub:1", "Base:1"), "{r}");
+    assert!((60.0..68.0).contains(&num(&r["stopped_at"])), "{r}");
+}
+
 /// A point turned about `c` by `a` radians in the XY plane.
 fn turn(p: Vec3, c: Vec3, a: f64) -> Vec3 {
     let (sin, cos) = a.det_sin_cos();
@@ -582,7 +661,7 @@ fn bolt_on_block(side: f64) -> Session {
     let mut s = Session::default();
     run(&mut s, "component.create", json!({"name": "Base"}));
     run(&mut s, "solid.box", json!({"length": side, "width": side, "height": 10, "center": [0, 0, 5]}));
-    run(&mut s, "solid.hole", json!({"faces": [[0, 0, 10]], "position": [0, 0, 10], "diameter": 10, "extent": "all"}));
+    run(&mut s, "solid.hole", json!({"position": [0, 0, 10], "diameter": 10}));
     run(&mut s, "component.activate.parent", json!({}));
     run(&mut s, "component.create", json!({"name": "Bolt"}));
     run(&mut s, "solid.cylinder", json!({"diameter": 20, "height": 5, "base": [0, 0, 10]}));
@@ -646,7 +725,7 @@ fn slider_between_bumps(cap: bool) -> Session {
         run(&mut s, "solid.box", json!({"length": 9.94, "width": 40, "height": 10, "corner": corner}));
     }
     block(&mut s, "Slider", [0.0, -10.0, 10.0], [20.0, 20.0, 10.0]);
-    run(&mut s, "solid.hole", json!({"faces": [[10, 0, 20]], "position": [10, 0, 20], "diameter": 8, "extent": "all"}));
+    run(&mut s, "solid.hole", json!({"position": [10, 0, 20], "diameter": 8}));
     let base = occ(&s, "Base");
     run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
     let at = |o: &str| json!({"occurrence": o, "point": [0, 0, 0], "z": [1, 0, 0]});
@@ -877,4 +956,24 @@ fn joint_sweep_same_value_after_cp1_creates_cp2_and_prevents_expr_resurrection()
     run(&mut s, "timeline.suppress", json!({"feature": cp2, "suppressed": true}));
     assert_eq!(s.doc.assembly.joints[0].exprs.value(0), Some("gap"));
     assert!((s.doc.assembly.joints[0].values[0] - 20.0).abs() < 1e-6);
+}
+
+/// A value a motion link sets cannot be driven: a sweep of it reported clear all the way, and a
+/// limit search a full turn, with nothing moving.
+#[test]
+fn a_value_that_follows_a_motion_link_is_not_swept() {
+    let mut s = door();
+    block(&mut s, "Wheel", [-40.0, -40.0, 0.0], [10.0, 10.0, 10.0]);
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "revolute", "a": {"occurrence": 0, "point": [-35, -35, 0]}, "b": {"occurrence": "Wheel", "point": [-35, -35, 0]}, "flip": true, "name": "Turn"}),
+    );
+    run(&mut s, "joint.motion_link", json!({"a": "Turn", "b": "Hinge", "ratio": 2}));
+    for (cmd, params) in [("joint.sweep", json!({"joint": "Hinge", "from": 0, "to": 90})), ("joint.find_limits", json!({"joint": "Hinge"}))] {
+        let e = s.execute(cmd, &params).expect_err(cmd).to_string();
+        assert!(e.contains("Hinge's angle follows Turn's angle through a motion link"), "{e}");
+    }
+    let r = run(&mut s, "joint.find_limits", json!({"joint": "Turn"}));
+    assert_eq!(r["values"].as_array().map(Vec::len), Some(1), "{r}");
 }

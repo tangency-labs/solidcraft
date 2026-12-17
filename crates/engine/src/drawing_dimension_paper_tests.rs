@@ -1,6 +1,7 @@
 use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use solidcraft_doc::drawing::dimension::{Member, ModelEdge, ModelFace, ModelPoint, Silhouette, Status};
+use solidcraft_doc::drawing::flat_ref::FlatRef;
 use solidcraft_doc::drawing::measure::{Measured, Reading, SilhouetteSide};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::drawing_view::{NamedView, Scale};
@@ -66,6 +67,7 @@ fn read(points: &[[f64; 2]], text: &str) -> Resolved {
         exact: true,
         // Front view: x along X and y along Z.
         points: points.iter().map(|[x, y]| Vec3::new(*x, 0.0, *y)).collect(),
+        reach: [None, None],
     }
 }
 
@@ -356,6 +358,41 @@ fn text_crossed(group: &Group, vertex: Vec2, rays: [Vec2; 2]) -> (Vec2, bool) {
     (centre, lines_in || arrows_in)
 }
 
+/// On the 120° sector from 30° to 150° the arc passes the centred value horizontally.
+/// Dragging it past either arrow brings a vertical run-on into the value instead (#29390).
+#[test]
+fn an_angles_arc_and_its_run_on_leave_the_printed_value_clear() {
+    let x = 30.0 * 3f64.sqrt();
+    let rays = [Vec2::new(x, 30.0), Vec2::new(-x, 30.0)].map(|p| p / 60.0);
+    let value = "120.00°";
+    let resolved = read(&[[0.0, 0.0], [x, 30.0], [0.0, 0.0], [-x, 30.0]], value);
+    let gap = GAP_MM + 0.25 / 2.0; // the default thin stroke's round cap
+    for side in [0.0, 1.0, -1.0] {
+        let kind = DimensionKind::Angle { a: edge(), b: edge(), reading: Reading::Projected, other_side: true };
+        let place = if side == 0.0 { TextPlace::Centred } else { TextPlace::At([side * 40.0, 0.0]) };
+        let on = laid(&dimension(kind, 40.0, place), &resolved, &view_at("1:1")).unwrap();
+        let (centre, crossed) = text_crossed(&on.group, Vec2::ZERO, rays);
+        assert!(!crossed, "{side}: {:?}", on.layout);
+        assert_eq!(runs(&on.group)[0].text, value);
+        let (lines, tips) = parts(&on.group);
+        assert!(same_points(&tips, &rays.map(|ray| ray * 40.0)));
+        let arcs = &on.layout.painted_dimension_lines;
+        assert_eq!(arcs.len(), 2);
+        assert_eq!(&lines[2..], arcs.as_slice());
+        if side == 0.0 {
+            assert!(centre.dist(Vec2::new(0.0, 40.0)) < 1e-9);
+            let stop = measured(value) / 2.0 + gap;
+            assert!(close(arcs[0].last().unwrap().x, stop));
+            assert!(close(arcs[1][0].x, -stop));
+        } else {
+            assert!(centre.dist(Vec2::new(side * 40.0, 0.0)) < 1e-9);
+            let stop = TEXT_MM / 2.0 + gap;
+            assert!(arcs[1].iter().all(|p| p.y >= stop - 1e-9));
+            assert!(arcs[1].iter().any(|p| close(p.y, stop)));
+        }
+    }
+}
+
 /// A narrow angle's number that doesn't fit inside it goes outside, beyond the arrow at its
 /// counter-clockwise end, a gap past the arrow's tail along the arc's tangent, so neither the part's
 /// edges nor the dimension's own lines cross it (#13937): the issue's wedge, a 10Â° corner at 1:1 with its
@@ -537,6 +574,44 @@ fn an_ordinate_leader_on_a_turned_view_starts_past_its_outline() {
     assert!(clear.len() == 2 && near(&clear, [[0.0, 21.0], [0.0, 30.0]]) && near(&clear, [[60.0, 21.0], [60.0, 30.0]]), "{clear:?}");
     let unknown = leaders(ViewShape::default());
     assert!(unknown.len() == 2 && near(&unknown, [[0.0, 1.0], [0.0, 10.0]]) && near(&unknown, [[60.0, 1.0], [60.0, 10.0]]), "{unknown:?}");
+}
+
+/// A flat pattern dimension to a bend line starts that end's extension line past the flat's outline,
+/// as an edge's does, never across the flat from the bend line inside it. A 60 x 20 outline, a bend
+/// line at x 40 stopping at y 12, measured from the outline's top left corner, 10 above: the bend's
+/// extension line runs up from a gap past the top (y 21), the corner's from a gap past its point (also
+/// y 21). The same from a hole at (40, 12) starts a gap past the hole's centre (y 13), as before.
+#[test]
+fn a_flat_dimension_to_a_bend_line_starts_past_the_flats_outline() {
+    let corners = [[0.0, 0.0], [60.0, 0.0], [60.0, 20.0], [0.0, 20.0]].map(|[x, y]| Vec2::new(x, y));
+    let outline = Group {
+        object: 8,
+        kind: ObjectKind::View,
+        items: vec![Item::Stroke {
+            path: (0..4).map(|i| Seg2::Line { a: corners[i], b: corners[(i + 1) % 4] }).collect(),
+            closed: false,
+            width_mm: 0.5,
+            pattern: None,
+        }],
+    };
+    let shape = ViewShape { boundary: Some(corners.into_iter().collect()), lines: Some(&outline), neighbours: &[] };
+    let corner = FlatRef::Corner { at: [0.0, 20.0], away: [[-1.0, 0.0], [0.0, 1.0]] };
+    let fonts = PaperFonts::new("", "en", true);
+    // Where the upright line at x 40 starts: its lower end.
+    let start_at_40 = |other: FlatRef| {
+        let kind = DimensionKind::FlatDistance { body: "B".into(), a: corner.clone(), b: other, direction: LinearDirection::Horizontal };
+        let d = dimension(kind, 10.0, TextPlace::Centred);
+        let r = read(&[[0.0, 20.0], [40.0, 12.0]], "40");
+        let group =
+            paper_group(&d, &r, &view_at("1:1"), 0.0, None, LineGroup::DEFAULT, TextDirection::Aligned, &fonts, shape, TEXT_MM).unwrap().group;
+        let lines = parts(&group).0;
+        let up = lines.iter().find(|l| l.len() == 2 && close(l[0].x, 40.0) && close(l[1].x, 40.0));
+        up.map(|l| l[0].y.min(l[1].y)).expect("the extension line at x 40")
+    };
+    let bend = FlatRef::Bend { at: [40.0, 6.0], along: [0.0, 1.0], apart: None, made: None };
+    assert!(close(start_at_40(bend), 21.0), "{}", start_at_40(FlatRef::Bend { at: [40.0, 6.0], along: [0.0, 1.0], apart: None, made: None }));
+    let hole = FlatRef::Hole { at: [40.0, 12.0], apart: None, made: None };
+    assert!(close(start_at_40(hole.clone()), 13.0), "{}", start_at_40(hole));
 }
 
 /// On a view turned other than square, the box round the view on paper stands out past its outline on
@@ -1419,4 +1494,71 @@ fn a_dimensions_text_and_set_spacing_follow_the_text_height() {
     assert!(close(width(&big), 2.0 * width(&small)), "{} vs {}", width(&big), width(&small));
     assert!((width(&small) - measured("40.00")).abs() < 1e-6, "{} vs {}", width(&small), measured("40.00"));
     assert!(close(stack_mm_for(2.0 * TEXT_MM), 2.0 * stack_mm_for(TEXT_MM)));
+}
+
+/// Linear extension lines for edge-on circular rims start `SIZES.gap` past the outer rim endpoint
+/// on the dimension's side instead of from the circle's centre inside the part, on both
+/// unturned and rotated views (aligned ISO and unidirectional ASME text); a reach segment that is
+/// not perpendicular to the measurement direction is ignored.
+#[test]
+fn linear_extension_lines_clear_edge_on_rim_reach_with_gap() {
+    let linear_kind = DimensionKind::Linear {
+        a: solidcraft_doc::drawing::dimension::ModelPoint::Body(solidcraft_doc::drawing::dimension::BodyPoint {
+            body: "Shaft".into(),
+            origin_feature: 1,
+            edges: vec!["F1:rim_a".into()],
+            centre: true,
+            end_of_first: None,
+            path: Vec::new(),
+        }),
+        b: solidcraft_doc::drawing::dimension::ModelPoint::Body(solidcraft_doc::drawing::dimension::BodyPoint {
+            body: "Shaft".into(),
+            origin_feature: 1,
+            edges: vec!["F1:rim_b".into()],
+            centre: true,
+            end_of_first: None,
+            path: Vec::new(),
+        }),
+        direction: LinearDirection::Horizontal,
+        reading: Reading::Projected,
+    };
+    let mut r = read(&[[-20.0, 0.0], [0.0, 0.0]], "20.00");
+    // Left rim R10 at x = -20 (z in [-10, 10]), right rim R6 at x = 0 (z in [-6, 6]).
+    r.reach = [Some([Vec3::new(-20.0, 0.0, -10.0), Vec3::new(-20.0, 0.0, 10.0)]), Some([Vec3::new(0.0, 0.0, -6.0), Vec3::new(0.0, 0.0, 6.0)])];
+    let fonts = PaperFonts::new("", "en", true);
+    let view = view_at("1:1");
+
+    for (offset, sign) in [(20.0, 1.0), (-20.0, -1.0)] {
+        let d = dimension(linear_kind.clone(), offset, TextPlace::Centred);
+        let on = paper_group(&d, &r, &view, 0.0, None, LineGroup::DEFAULT, TextDirection::Aligned, &fonts, ViewShape::default(), TEXT_MM).unwrap();
+        let exts: Vec<&Vec<Vec2>> = on.layout.lines.iter().filter(|(role, _)| *role == LineRole::Extension).map(|(_, l)| l).collect();
+        assert_eq!(exts.len(), 2, "two extension lines at offset {offset}");
+        assert!(close(exts[0][0].x, -20.0) && close(exts[0][0].y, sign * (10.0 + SIZES.gap)), "left ext start {:?}", exts[0][0]);
+        assert!(close(exts[1][0].x, 0.0) && close(exts[1][0].y, sign * (6.0 + SIZES.gap)), "right ext start {:?}", exts[1][0]);
+    }
+
+    // On a 90°-turned view (`turn.back` maps into view-local axes and `paper_group` turns back
+    // onto paper), both ISO aligned and ASME unidirectional text keep the rim gap.
+    let aligned_kind = match linear_kind.clone() {
+        DimensionKind::Linear { a, b, reading, .. } => DimensionKind::Linear { a, b, direction: LinearDirection::Aligned, reading },
+        other => other,
+    };
+    for text_dir in [TextDirection::Aligned, TextDirection::Unidirectional] {
+        let d = dimension(aligned_kind.clone(), 20.0, TextPlace::Centred);
+        let on = paper_group(&d, &r, &view, 90.0, None, LineGroup::DEFAULT, text_dir, &fonts, ViewShape::default(), TEXT_MM).unwrap();
+        let exts: Vec<&Vec<Vec2>> = on.layout.lines.iter().filter(|(role, _)| *role == LineRole::Extension).map(|(_, l)| l).collect();
+        assert_eq!(exts.len(), 2, "rotated {text_dir:?}");
+        // `turn.back` rotates (-20,0)->(0,20), so `LineCoords::forward` runs +Y and +offset sits
+        // at -X in view-local coords, which turns back to -Y on paper (below the rims).
+        assert!(close(exts[0][0].x, -20.0) && close(exts[0][0].y, -(10.0 + SIZES.gap)), "rotated left {text_dir:?}: {:?}", exts[0][0]);
+        assert!(close(exts[1][0].x, 0.0) && close(exts[1][0].y, -(6.0 + SIZES.gap)), "rotated right {text_dir:?}: {:?}", exts[1][0]);
+    }
+
+    // A reach segment parallel to the measurement direction is ignored (starts at centre + gap).
+    let mut parallel = read(&[[-20.0, 0.0], [0.0, 0.0]], "20.00");
+    parallel.reach = [Some([Vec3::new(-30.0, 0.0, 0.0), Vec3::new(-10.0, 0.0, 0.0)]), None];
+    let d = dimension(linear_kind, 20.0, TextPlace::Centred);
+    let on = paper_group(&d, &parallel, &view, 0.0, None, LineGroup::DEFAULT, TextDirection::Aligned, &fonts, ViewShape::default(), TEXT_MM).unwrap();
+    let exts: Vec<&Vec<Vec2>> = on.layout.lines.iter().filter(|(role, _)| *role == LineRole::Extension).map(|(_, l)| l).collect();
+    assert!(close(exts[0][0].y, SIZES.gap), "parallel reach ignored: {:?}", exts[0][0]);
 }

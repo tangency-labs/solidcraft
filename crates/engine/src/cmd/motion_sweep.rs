@@ -11,11 +11,12 @@ use std::sync::Arc;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_doc::Document;
-use solidcraft_doc::joints::JointKind;
+use solidcraft_doc::joints::{Joint, JointKind};
 
 use super::analysis::{MAX_BUDGET_S, checked_pairs, part_place};
 use super::contact_sweep::{ContactGeometry, Gap, MemberKey, member_pair, ran_out};
 use super::{drive_with_contact, joint_id, value};
+use crate::cmd::joints::coupling_words;
 use crate::params::{bad, bool_, num};
 use crate::schema::joint_sweep::{NearestGap, SampleGap, SweepResult, SweepSample};
 use crate::schema::motion::{FindLimitsResult, FoundLimits, Overlap, PartPlace, Stop, Why};
@@ -38,14 +39,16 @@ pub const SWEEP_DOC: &str = "joint: id|name; from, to: its value the sweep runs 
      (\"mesh\": distances between the tessellations), gap_tolerance_mm (how far those can be off: 0 when every face is flat), \
      pairs (checked), touching_at_start: [[a, b]] (pairs already touching at `from`, such as parts joined face to face or a door \
      on its frame: these stop it only once they pass into each other deeper than they start), touching_parts (where their \
-     bodies sit), budget_s, budget_exceeded, budget_ran_out: \"time\" | \"samples\" | \"bisections\" (a contact reported \
+     bodies sit), turning_in_place: [[a, b]] (pairs of touching_at_start with bodies that only turned about their own axis of \
+     revolution, such as a shaft in its bearing: those bodies were not measured, as such a turn cannot take them further into \
+     each other), budget_s, budget_exceeded, budget_ran_out: \"time\" | \"samples\" | \"bisections\" (a contact reported \
      less refined than `refine`) | \"intersections\" | \"work\" | null (with any stop, time, samples, intersections or work can also \
      mean a pair touching at the start was not checked exactly and may go in before it), applied. The parts are tested at the samples and through the bisection; the motion is on a copy (closed loops \
      follow, contact sets do not stop it)";
 
 pub const FIND_LIMITS_DOC: &str = "joint: id|name; index? (one value; default every value); refine?, step?, occurrences?, \
      against?, contact_sets?, exclude_pairs? (as joint.sweep) → values: [{index, dof, unit, value (now), min, max, min_by, max_by, range}], \
-     each value swept both ways from where it is, its own limits ignored, closed loops following; each side stops at the \
+     each value swept both ways from where it is (a value a motion link sets is left out, and refused when it is the only one asked for), its own limits ignored, closed loops following; each side stops at the \
      first contact (bisected to `refine`), where a loop cannot close, or at another limit (another value's, or another joint's through a motion link): min_by/max_by {a, b, at} | \
      \"loop\" | \"limit\" | \"budget\" (its work ran out: the last value checked clear) | \"turn\" (an angle with no contact within a turn: a turn from the other side, or ±180° from \
      now when nothing is met at all) | \"range\" (a distance with no contact within the parts' reach: min/max null); \
@@ -112,6 +115,9 @@ struct Swept {
     nearest: BTreeMap<String, Nearest>,
     touching: Vec<[String; 2]>,
     touching_parts: Vec<[PartPlace; 2]>,
+    /// Pairs of `touching` with bodies left unmeasured at every sample, as one only turned about
+    /// its own axis of revolution.
+    turning: Vec<[String; 2]>,
     /// The budget that ran out (`time`, `samples`, `bisections`, `intersections`, `work`).
     ran_out: Option<&'static str>,
     /// Pairs of parts passing into each other at the start deeper than a touch: (a, b, mm).
@@ -129,7 +135,33 @@ fn swept_joint(s: &Session, p: &Value, cmd: &str) -> Result<(u64, String, JointK
     if joint.kind.dofs().is_empty() {
         return Err(bad(cmd, "a rigid joint does not move"));
     }
+    // A suppressed joint places nothing and keeps its value, so there is nothing to sweep.
+    if super::keeps_value(&s.doc, id) {
+        return Err(bad(cmd, format!("{} is suppressed: it moves nothing (joint.edit with suppressed: false turns it back on)", joint.name)));
+    }
     Ok((id, joint.name.clone(), joint.kind))
+}
+
+/// Why value `index` of joint `id` has nothing to sweep: a motion link sets it, so driving it
+/// moves nothing, which a sweep would report as clear all the way.
+fn followed(s: &Session, id: u64, index: usize) -> Option<String> {
+    let active = s.doc.active_assembly();
+    let asm = &active.assembly;
+    let link = asm.links.iter().find(|l| l.b == id && l.ib == index)?;
+    if super::keeps_value(&s.doc, link.a) {
+        return None;
+    }
+    let joint = |id: u64| asm.joints.iter().find(|j| j.id == id);
+    let (follower, driver) = (joint(id)?, joint(link.a)?);
+    let dof = |j: &Joint, i: usize| j.kind.dofs().get(i).copied().unwrap_or("value");
+    let from = if link.a == id { "its".to_string() } else { format!("{}'s", driver.name) };
+    Some(format!(
+        "{}'s {} follows {from} {} through a motion link{}: sweep that value instead",
+        follower.name,
+        dof(follower, index),
+        dof(driver, link.ia),
+        coupling_words(link)
+    ))
 }
 
 /// `index`, below `dofs` (`None`: not given).
@@ -170,6 +202,9 @@ pub(super) fn sweep(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "joint.sweep";
     let (id, name, kind) = swept_joint(s, p, cmd)?;
     let index = value_index(p, kind.dofs().len(), cmd)?.unwrap_or(0);
+    if let Some(why) = followed(s, id, index) {
+        return Err(bad(cmd, why));
+    }
     let angle = kind.is_angle(index);
     // Shown in degrees for angles, mm for distances.
     let shown = |v: f64| if angle { v.to_degrees() } else { v };
@@ -252,6 +287,7 @@ pub(super) fn sweep(s: &mut Session, p: &Value) -> Result<Value> {
         pairs: r.pairs,
         touching_at_start: r.touching,
         touching_parts: r.touching_parts,
+        turning_in_place: r.turning,
         budget_s,
         budget_exceeded: r.ran_out.is_some(),
         budget_ran_out: r.ran_out,
@@ -267,10 +303,17 @@ pub(super) fn find_limits(s: &mut Session, p: &Value) -> Result<Value> {
     // Every search is on a copy: the design is only read.
     let s: &Session = s;
     let (id, name, kind) = swept_joint(s, p, cmd)?;
-    let indices: Vec<usize> = match value_index(p, kind.dofs().len(), cmd)? {
+    // Every value asked for, but those a motion link sets (the one named is refused).
+    let asked: Vec<usize> = match value_index(p, kind.dofs().len(), cmd)? {
         Some(i) => vec![i],
         None => (0..kind.dofs().len()).collect(),
     };
+    let indices: Vec<usize> = asked.iter().copied().filter(|i| followed(s, id, *i).is_none()).collect();
+    if indices.is_empty()
+        && let Some(why) = asked.iter().find_map(|i| followed(s, id, *i))
+    {
+        return Err(bad(cmd, why));
+    }
     let refine = positive(p, "refine", 1e3, cmd)?.unwrap_or(0.01);
     let step = positive(p, "step", 1e9, cmd)?;
     // No two parts to check (the joint turns the only part with bodies): nothing can be met, but
@@ -421,6 +464,19 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
     };
     // A pair of bodies' own margin: flat faces against flat faces are exact.
     let margin = |i: usize| touch.max(2.0 * resting.pair_chord(i));
+    // A pair of bodies one of which only turns about its own axis of revolution (a shaft in its
+    // bearing) stands as it started, so it is not measured: measuring two round parts sliding on
+    // each other at every sample used up the work cap within a few degrees. For each such pair,
+    // whether it was left out at every sample so far.
+    let start_doc = t.doc.clone();
+    let left_out: std::cell::RefCell<BTreeMap<usize, bool>> = std::cell::RefCell::default();
+    let unchanged = |i: usize, doc: &Document| {
+        let turned = resting.turned_in_place(i, &start_doc, doc, touch);
+        let mut seen = left_out.borrow_mut();
+        let every = seen.entry(i).or_insert(turned);
+        *every &= turned;
+        turned
+    };
     // Parts already passing into each other, deeper than a touch: the deepest of their bodies.
     let mut overlapping: BTreeMap<(MemberKey, MemberKey), (String, String, f64)> = BTreeMap::new();
     for (i, depth) in rest_depth.iter().enumerate() {
@@ -497,8 +553,9 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
         if !resting.has_pairs() {
             return Ok(None);
         }
-        let depths = resting.depths(t, work, budget)?;
-        let deeper = depths.iter().enumerate().find(|(i, d)| **d > rest_depth.get(*i).copied().unwrap_or(0.0) + margin(*i)).map(|(i, _)| i);
+        let depths = resting.depths_but(t, work, budget, |i| unchanged(i, &t.doc))?;
+        let deeper =
+            depths.iter().enumerate().find(|(i, d)| d.is_some_and(|d| d > rest_depth.get(*i).copied().unwrap_or(0.0) + margin(*i))).map(|(i, _)| i);
         let Some((i, (a, b))) = deeper.and_then(|i| resting.members(i).map(|m| (i, m))) else { return Ok(None) };
         // Where: the nearest points of those bodies (passing into each other, at no gap).
         let at = resting.only(i).gaps(t, touch, work, budget)?.into_iter().next().map_or((Vec3::ZERO, Vec3::ZERO), |g| g.at);
@@ -538,7 +595,8 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
     let mut booleans = MAX_EXACT_BOOLEANS;
     let mut exact_onset = |t: &mut Session, i: usize, steps: &[(Arc<Document>, f64)], gap: Option<usize>| -> Result<Option<Onset>> {
         let (Some((a, b)), Some(first), Some(last)) = (resting.members(i), steps.first(), steps.last()) else { return Ok(None) };
-        if resting.pair_chord(i) <= 0.0 {
+        // As it started: its exact volume is the same at both ends.
+        if resting.pair_chord(i) <= 0.0 || resting.turned_in_place(i, &first.0, &last.0, touch) {
             return Ok(None);
         }
         let pair = resting.only(i);
@@ -762,12 +820,14 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
     // or work cap that leaves a pair unchecked is reported: the sweep's end was not checked against
     // every pair.
     let checks_end = keep_steps && refined_to.is_none() && matches!(stop, None | Some((_, Stop::Other(Why::Limit | Why::Loop))));
-    let depths = if checks_end { within(resting.depths(&t, &mut work, budget), &mut ran)? } else { None };
+    let depths = if checks_end { within(resting.depths_but(&t, &mut work, budget, |i| unchanged(i, &t.doc)), &mut ran)? } else { None };
     if let Some(depths) = depths {
         let end = (t.doc.clone(), reached(&t));
         let (placements, gap) = reached_steps(&early, &late, let_go, end);
         let candidates: Vec<usize> = (0..rest_depth.len())
-            .filter(|&i| depths.get(i).is_some_and(|d| *d > rest_depth.get(i).copied().unwrap_or(0.0) + touch) && resting.pair_chord(i) > 0.0)
+            .filter(|&i| {
+                depths.get(i).copied().flatten().is_some_and(|d| d > rest_depth.get(i).copied().unwrap_or(0.0) + touch) && resting.pair_chord(i) > 0.0
+            })
             .collect();
         // Of those, the one whose exact onset comes first in the sweep's direction stops it.
         let mut onset: Option<(usize, Onset)> = None;
@@ -811,12 +871,19 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
         samples.retain(|x| (x.value - end) * sign <= 1e-9);
     }
     let pairs = geometry.pair_count() + resting.pair_count();
+    let mut turning: Vec<[String; 2]> = Vec::new();
+    for (a, b) in left_out.into_inner().into_iter().filter(|(_, every)| *every).filter_map(|(i, _)| resting.members(i)) {
+        if !turning.iter().any(|[x, y]| (*x == a.1 && *y == b.1) || (*x == b.1 && *y == a.1)) {
+            turning.push([a.1, b.1]);
+        }
+    }
     Ok(Swept {
         stop,
         samples,
         nearest,
         touching: touching_names,
         touching_parts,
+        turning,
         ran_out: ran,
         overlapping: overlapping.into_values().collect(),
         pairs,
@@ -847,6 +914,7 @@ fn unchecked(from: f64, ran: Option<&'static str>, geometry: &ContactGeometry, d
         nearest: BTreeMap::new(),
         touching: Vec::new(),
         touching_parts: Vec::new(),
+        turning: Vec::new(),
         ran_out: ran,
         overlapping: Vec::new(),
         pairs: geometry.pair_count(),

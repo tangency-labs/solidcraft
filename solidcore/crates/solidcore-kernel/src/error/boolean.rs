@@ -283,6 +283,15 @@ pub enum BooleanFailure {
     /// nor its replacement, so no result built from it bounds the operands' overlap. The
     /// failed step's error is the cause. Class `failed`.
     OverlapGroupNotReplaced,
+    /// The radial sector at a common edge reads a screw-swept wall that turns more than half a
+    /// turn about the screw's axis there as coincident with a face on a plane or a quadric (a
+    /// joined wall hugging a cylinder beside its helix): the merge was measured to classify
+    /// such a case wrong, a result off its closed form that the check passes, so the Boolean is
+    /// refused (`boolean::screw_edge_run`). Class `unsupported`.
+    ScrewWallEdgeRun {
+        /// The angle the edge turns about the screw's axis, radians.
+        turn: f64,
+    },
     /// The intersector was asked to relate `entity`, of `side`, to `asked`, but `entity` is
     /// already related to `mate` (upstream `SmTopologyIntersector::Relate`'s `SM_ERR`; the
     /// mates are one to one). The stage before asked for one entity to have two mates: the
@@ -298,6 +307,10 @@ pub enum BooleanFailure {
         /// The entity of the other operand it was asked to be related to.
         asked: PlacedEntity,
     },
+    /// The union, intersection or difference of two manifold solids kept faces that bound
+    /// no material: every region of the result is void, so its volume is 0 though faces are
+    /// left (solidcraft#31708). A defect ([`ErrorKind::StageFailed`]); status `SM_ERR`.
+    ResultBoundsNoMaterial,
     /// An intersection curve from a vertex back to it leaves the reach of its ends (the
     /// vertex definition's tolerance, the proto edge's and the distance to its ends), so it
     /// can be neither split onto the vertex nor dropped (WR-214). Class `failed`.
@@ -406,6 +419,19 @@ impl BooleanFailure {
         cut: the curves where the two bodies meet do not close within a tolerance the result \
         can carry, so the faces on either side of the gap cannot take one class";
 
+    /// Not upstream: the message of [`Self::ScrewWallEdgeRun`], shared with `solidcore-ops`,
+    /// which refuses by it.
+    pub const SCREW_WALL_EDGE_RUN: &'static str = "the two bodies meet along an edge of a \
+        screw-swept wall that turns more than half a turn about its axis, the wall lying within \
+        the tolerance of the other body's face beside it, which the Boolean does not support \
+        (lay the sweep's walls out in half turns)";
+
+    /// Not upstream (#31708): the message of [`Self::ResultBoundsNoMaterial`], shared with
+    /// `solidcore-ops` so the kernel and its callers report the same named cause.
+    pub const RESULT_BOUNDS_NO_MATERIAL: &'static str = "the result of two solids keeps faces \
+        that bound no material: every region of it is void, so its volume is 0 though faces \
+        are left";
+
     /// The entity the failure names, if any.
     #[must_use]
     pub fn entity(&self) -> Option<EntityRef> {
@@ -414,6 +440,7 @@ impl BooleanFailure {
             Self::StageFailed { .. }
             | Self::EntityMissing { .. }
             | Self::RelateConflict { .. }
+            | Self::ResultBoundsNoMaterial
             | Self::MergedVertexReaches { .. }
             | Self::SelfLoopSplitReachesVertex { .. }
             | Self::AbsorbedCoverReachesVertex { .. }
@@ -452,7 +479,8 @@ impl BooleanFailure {
             | Self::EdgeListLimit { .. }
             | Self::CoincidentFacesNotSettled { .. }
             | Self::IntervalEdgeNotMade
-            | Self::OverlapGroupNotReplaced => None,
+            | Self::OverlapGroupNotReplaced
+            | Self::ScrewWallEdgeRun { .. } => None,
         }
     }
 
@@ -486,6 +514,8 @@ impl BooleanFailure {
             | Self::IntervalEdgeNotMade
             | Self::OverlapGroupNotReplaced
             | Self::RelateConflict { .. }
+            | Self::ResultBoundsNoMaterial
+            | Self::ScrewWallEdgeRun { .. }
             | Self::SelfLoopLeavesReach { .. }
             | Self::SelfLoopSplitReachesVertex { .. }
             | Self::SliceNeedsSheet
@@ -541,11 +571,12 @@ impl BooleanFailure {
             | Self::StageFailed { .. }
             | Self::TreeBooleanFailed
             | Self::VertexInNoRegion => ErrorKind::Failed,
-            Self::Defect { .. } => ErrorKind::StageFailed,
+            Self::Defect { .. } | Self::ResultBoundsNoMaterial => ErrorKind::StageFailed,
             Self::DegenerateCurveOnEdges
             | Self::EdgeListLimit { .. }
             | Self::FaceListLimit { .. }
-            | Self::IntersectionCurveNotCopyable => ErrorKind::Unsupported,
+            | Self::IntersectionCurveNotCopyable
+            | Self::ScrewWallEdgeRun { .. } => ErrorKind::Unsupported,
             Self::EdgeWithoutCurve
             | Self::FaceWithoutSurface
             | Self::MergeWithoutOperands
@@ -677,6 +708,12 @@ impl core::fmt::Display for BooleanFailure {
             Self::IntervalEdgeNotMade => f.write_str(
                 "making the edge of an interval of a face pair's intersection failed",
             ),
+            Self::ScrewWallEdgeRun { turn } => write!(
+                f,
+                "{} (it turns {:.3} half turns)",
+                Self::SCREW_WALL_EDGE_RUN,
+                turn / core::f64::consts::PI
+            ),
             Self::OverlapGroupNotReplaced => f.write_str(
                 "replacing a group of overlapping intersection curves failed after the group was taken out of the intersection",
             ),
@@ -691,6 +728,7 @@ impl core::fmt::Display for BooleanFailure {
                  another entity is already related to the other one",
                 BooleanStage::Relate
             ),
+            Self::ResultBoundsNoMaterial => f.write_str(Self::RESULT_BOUNDS_NO_MATERIAL),
             Self::SelfLoopLeavesReach { reach } => write!(
                 f,
                 "{} failed: an intersection curve from a vertex back to it leaves the reach \
@@ -982,6 +1020,16 @@ mod tests {
             assert_eq!(e.sm_status(), Some(status), "{e:?}");
             assert!(e.to_string().ends_with(why), "{e}");
         }
+        // named defect cause (#31708): keeps SM_ERR and StageFailed (is_defect)
+        let void_result = SolidError::boolean("boolean::op", F::ResultBoundsNoMaterial);
+        assert!(void_result.is_defect(), "{void_result:?}");
+        assert_eq!(void_result.sm_status(), Some(SM_ERR));
+        assert_eq!(void_result.kind(), K::StageFailed);
+        assert_eq!(void_result.entity(), None);
+        assert_eq!(
+            void_result.to_string(),
+            format!("boolean::op: {}", F::RESULT_BOUNDS_NO_MATERIAL)
+        );
     }
 
     /// The sites that build a Boolean phrase cause only fall:

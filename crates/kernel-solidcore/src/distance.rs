@@ -248,9 +248,17 @@ fn settle(a: &DistanceShape, fa: Feature, b: &DistanceShape, fb: Feature, pb: Ve
 pub fn body_distance(a: &DistanceShape, b: &DistanceShape, limit: f64) -> Result<Option<BodyDistance>> {
     let slack = 2.0 * (a.chord + b.chord);
     let Some(m) = a.mesh_closest(b, if limit.is_finite() { limit + slack } else { f64::INFINITY }) else { return Ok(None) };
+    body_distance_from_mesh(a, b, m).map(Some)
+}
+
+/// [`body_distance`] once its mesh query has found `m`, for a caller that already holds it: `m`
+/// is what `a.mesh_closest(b, limit + 2 * (a.chord() + b.chord()))` returned (`f64::INFINITY`
+/// for any limit), so the meshes are not walked again for the nearest pair.
+pub fn body_distance_from_mesh(a: &DistanceShape, b: &DistanceShape, m: MeshClosest) -> Result<BodyDistance> {
+    let slack = 2.0 * (a.chord + b.chord);
     let mesh = BodyDistance { distance: m.distance, from: m.a, to: m.b, exact: false };
     if a.body.is_mesh() || b.body.is_mesh() {
-        return Ok(Some(mesh));
+        return Ok(mesh);
     }
     // The face pairs near the nearest mesh points, each with its nearest triangle pair.
     let mut seeds: HashMap<(u32, u32), MeshClosest> = HashMap::new();
@@ -292,10 +300,10 @@ pub fn body_distance(a: &DistanceShape, b: &DistanceShape, limit: f64) -> Result
     })?;
     // The exact minimum lies within the chords of the mesh's; an answer outside that went astray.
     let chords = a.chord + b.chord + 1e-9 * a.body.size().max(b.body.size()).max(1.0);
-    Ok(Some(match best {
+    Ok(match best {
         Some(e) if e.distance <= m.distance + chords && e.distance >= m.distance - chords => e,
         _ => mesh,
-    }))
+    })
 }
 
 /// Exact point witness proving two closed solids share interior volume, for catching a boolean
@@ -548,6 +556,12 @@ pub fn faces_closest(a: &Body, faces: &[usize], b: &Body, to: &[usize]) -> Resul
 /// [`KernelError::Failed`] for a B-rep body the kernel can't take, and when the kernel finds no
 /// closest point or refuses the solve.
 pub fn point_closest(p: Vec3, b: &Body, to: Members) -> Result<Option<BodyDistance>> {
+    // A body another kernel holds: its kernel's nearest point, when it gives one, so no record
+    // is made.
+    if let Some(given) = b.held_closest_to_point(p, to) {
+        let found = given?.ok_or_else(|| KernelError::Failed("measure: the kernel found no closest point".into()))?;
+        return Ok(Some(BodyDistance { distance: found.1, from: p, to: found.0, exact: true }));
+    }
     let Some(form_b) = exact_body(b)? else { return Ok(None) };
     let (ops_b, order_b) = &*form_b;
     let (faces, edges) = members(to);
@@ -578,6 +592,17 @@ pub fn segment_closest(start: Vec3, end: Vec3, body: &Body, to: Members) -> Resu
 /// `Some(false)` when real interior overlap is proved, and `None` for mesh bodies, conversion
 /// errors, or undecided geometry.
 pub fn interiors_disjoint(a: &Body, b: &Body) -> Option<bool> {
+    // Two bodies one other kernel holds: its answer, when it gives one, so no record is made.
+    if let (Some(ha), Some(hb)) = (a.held_body(), b.held_body())
+        && ha.backend() == hb.backend()
+        && let Some(given) = crate::guard("interiors disjoint", || ha.interiors_disjoint(hb).transpose().map_err(crate::KernelError::from))
+            .unwrap_or_else(|e| {
+                log::warn!("the bodies {} holds give no interference answer ({e}); their records answer", ha.backend());
+                None
+            })
+    {
+        return given;
+    }
     let (Some(form_a), Some(form_b)) = (exact_body(a).ok()?, exact_body(b).ok()?) else {
         return None;
     };

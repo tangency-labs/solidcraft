@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use serde_json::json;
 
 use super::*;
-use crate::FeatureId;
+use crate::{FeatureId, PlaneTrim};
 
 fn add(doc: &mut Document, kind: serde_json::Value, name: &str) -> u64 {
     let kind: FeatureKind = serde_json::from_value(kind).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -77,6 +77,48 @@ fn planes_name_the_plane_they_are_built_on_and_the_origin() {
     assert_eq!(parents(&r, on), vec![(base, kinds(&[RelationKind::Construction]))]);
     assert_eq!(r.origin_parents(base).collect::<Vec<_>>(), vec!["XY"]);
     assert_eq!(r.origin_parents(on).count(), 0, "the second plane is on the first, not on the origin");
+}
+
+/// A body trimmed by planes has each of its planes as a parent, as a split by one plane has its
+/// plane.
+#[test]
+fn a_trim_by_planes_is_a_child_of_each_of_its_planes() {
+    let mut doc = Document::new("trim");
+    let body = block(&mut doc, "Body1", 0.0);
+    doc.feature_mut(body).unwrap().body_names = vec!["Body1".into()];
+    let plane = |doc: &mut Document, name: &str, distance: &str| {
+        add(
+            doc,
+            json!({"type": "construction_plane", "plane": {"type": "offset", "base": {"type": "origin", "name": "XY"}, "distance": distance}}),
+            name,
+        )
+    };
+    let (low, high) = (plane(&mut doc, "Low", "3"), plane(&mut doc, "High", "7"));
+    let on = |id: u64| PlaneRef::Construction { feature: FeatureId(id), placement: None };
+    let split = doc
+        .add_feature(
+            FeatureKind::Split {
+                body: "Body1".into(),
+                plane: on(low),
+                keep_name_at: None,
+                plane_trim: Some(PlaneTrim { planes: vec![on(low), on(high)], keep_piece: None }),
+                tool: None,
+                tool_plane: false,
+                tool_sheet: Default::default(),
+                tool_faces: Vec::new(),
+                tool_bodies: Vec::new(),
+                sketch: None,
+                line: None,
+                curves: Vec::new(),
+                extend: true,
+                whole_curves: false,
+            },
+            Some("Trim"),
+        )
+        .unwrap();
+    let r = Relations::of(&doc);
+    let ids: Vec<u64> = parents(&r, split).into_iter().map(|(p, _)| p).collect();
+    assert_eq!(ids, vec![body, low, high], "{:?}", parents(&r, split));
 }
 
 /// A plane that names itself is not its own parent, and a feature that is not in the design is
