@@ -55,7 +55,7 @@
 //! Deviations: none. Sizes are bounded by [`MAX_DEGREE`] and [`MAX_SPANS`].
 
 use crate::error::{Result, SolidError};
-use crate::math::{Vec3, det};
+use crate::math::{det, Vec3};
 use crate::nurbs::crv_basic::Curve as NCurve;
 use crate::nurbs::math::{CPoint, NOW};
 
@@ -510,7 +510,11 @@ fn speed(s: &[H], t: f64) -> f64 {
         (point(m) - point(a)) * (a[3] / m[3] * p / t)
     };
     let v = d.length();
-    if v.is_finite() { v } else { 0.0 }
+    if v.is_finite() {
+        v
+    } else {
+        0.0
+    }
 }
 
 /// A Bézier span split at `t` by de Casteljau's construction on its homogeneous points.
