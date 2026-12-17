@@ -1,0 +1,1 @@
+split: a result whose face would have two loops touching within the tolerance (an exact tangency of the operands) is refused (FaceLoopsTouch), not returned invalid (#33627)

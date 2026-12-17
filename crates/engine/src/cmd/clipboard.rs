@@ -247,7 +247,15 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if let FeatureKind::Sketch { plane, sketch } = &mut kind {
             // Same-design pasted sketch links keep referring to their original definitions.
-            solidcraft_doc::project::reframe_link_sketch_placements(sketch, &m, |_| solidcraft_doc::IDENTITY)?;
+            // A copy in the root reads them live, like any root sketch. Only the border of a face
+            // that was copied too is read from the copy (below).
+            if comp == 0 {
+                solidcraft_doc::project::release_link_sketch_placements(sketch, &m, |link| {
+                    link.auto_face && matches!(&link.source, solidcraft_sketch::LinkSource::Face { body, .. } if bodies.contains_key(body))
+                });
+            } else {
+                solidcraft_doc::project::reframe_link_sketch_placements(sketch, &m, |_| solidcraft_doc::IDENTITY)?;
+            }
             // Construction planes copied earlier in the selection have already been remapped.
             // Their definitions move too, unlike the external sources of sketch links.
             solidcraft_doc::reframe_plane_placements(plane, &m, |id| {
@@ -1030,7 +1038,8 @@ mod tests {
                 json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new_body", "name": name, "body_name": body}),
             );
         }
-        let group = run(&mut s, "timeline.group", json!({"name": "Pair", "features": ["First", "Second"]}))["group"].as_u64().unwrap();
+        let made = run(&mut s, "timeline.group", json!({"name": "Pair", "features": ["First", "Second"]}));
+        let group = solidcraft_doc::ids::ObjectId::from_json(&made["group"]).unwrap();
         run(&mut s, "timeline.copy", json!({"features": ["Source"]}));
         run(&mut s, "timeline.roll_to", json!({"position": 1}));
 

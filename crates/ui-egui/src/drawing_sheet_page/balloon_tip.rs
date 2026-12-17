@@ -36,6 +36,11 @@ impl Tip {
         let view_centre = sheet.drawing.view_centre(view).ok()?;
         Some(Tip { balloon, tip: drawn.tip_mm?, circle: drawn.circle_mm, view_centre })
     }
+
+    /// The balloon and its tip from its view's centre, as a sheet drag moves it.
+    pub(super) fn from_view(&self) -> (u64, Vec2) {
+        (self.balloon, self.tip - self.view_centre)
+    }
 }
 
 /// Whether `screen` is on the tip at `tip` on paper: within [`GRAB_PX`] of it across and up, the
