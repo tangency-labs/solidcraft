@@ -425,10 +425,12 @@ pub fn placed(q: Vec2, p: &Place) -> Vec2 {
 }
 
 /// A point of a Keep Z drawing, as the preview has it (placed at the origin, at scale 1), where
-/// [`Place`] puts it: across by the similarity, up by the Z box after the scale, as the import does.
+/// [`Place`] puts it: scaled, turned about Z and moved by X, Y and the Z box, as the import does.
 pub fn placed_3d(q: cad_values::Vec3, p: &Place) -> cad_values::Vec3 {
-    let xy = placed(Vec2::new(q.x, q.y), p);
-    cad_values::Vec3::new(xy.x, xy.y, q.z * p.scale + p.z)
+    // The import's own placement (solidcore's `place_points`), with the drawing's anchor at the origin.
+    let mut at = q;
+    cad_geom::placement3::place_points([&mut at], [0.0; 3], p.scale, p.angle.to_radians(), [p.x, p.y, p.z]);
+    at
 }
 
 /// A piece of the drawing, as the preview has it, where [`Place`] puts it: the similarity keeps
