@@ -612,7 +612,7 @@ constraint in one undo step. Both constraints can be selected and deleted indepe
 either keeps the point. After a fillet or chamfer, its Midpoint constraint refers to the original
 full side, retained as construction geometry, just like a manually constrained midpoint.
 
-Before starting a tool, select two or more points to align them together. To select a line's
+Before starting a tool, select two to 200 points to align them together. To select a line's
 midpoint, hover over its middle until **MID** appears, then click. Shift-click to add more
 midpoints or ordinary points. Choose **Horizontal Constraint** or **Vertical Constraint** from
 the right-click menu. Every selected point shares the same height or the same x coordinate.
