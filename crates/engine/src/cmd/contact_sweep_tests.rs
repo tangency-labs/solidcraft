@@ -75,6 +75,52 @@ fn contact_depth_reads_the_solids_instead_of_their_meshes() {
 }
 
 #[test]
+fn an_unenclosed_spline_shell_keeps_the_proved_box_overlap() {
+    use solidcraft_kernel::api::record::brep::{Surface, blend::BlendDefinition};
+
+    let mut s = Session::default();
+    part(&mut s, "Base", &[block([0.0, 0.0, 0.0], [100.0, 40.0, 10.0], "new")]);
+    part(&mut s, "Post", &[block([10.0, 10.0, 5.0], [20.0, 20.0, 25.0], "new")]);
+    part(
+        &mut s,
+        "Shell",
+        &[
+            ("sketch.create", json!({"plane": "XY", "name": "Outline"})),
+            (
+                "sketch.spline.fit_point",
+                json!({"periodic": true, "points": [[125, 20], [112.9, 27.57], [75, 29], [37.1, 27.57], [25, 20], [42.1, 13.43], [75, 9], [107.9, 13.43]]}),
+            ),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": "Outline", "distance": 10, "operation": "new", "body_name": "Wall"})),
+            ("solid.shell", json!({"faces": [], "thickness": 1, "body": "Wall"})),
+        ],
+    );
+    let base = occurrence(&s, "Base");
+    let post = occurrence(&s, "Post");
+    let shell = occurrence(&s, "Shell");
+    let mut geometry = ContactGeometry::of_sets(&s, &[vec![base, post], vec![base, shell]]).unwrap();
+    geometry.pairs.sort_by_key(|(_, _, a, b)| a.0 == MemberKey::Occurrence(shell) || b.0 == MemberKey::Occurrence(shell));
+    assert_eq!(geometry.pairs.len(), 2);
+    let shell_body = &geometry.bodies.iter().find(|body| body.path == [shell]).unwrap().body;
+    assert_eq!(shell_body.shell_count(), 2);
+    assert!(
+        shell_body
+            .record()
+            .faces
+            .iter()
+            .any(|face| { matches!(&face.surface, Surface::Blend { definition } if matches!(definition.as_ref(), BlendDefinition::Offset(_))) })
+    );
+
+    let (hits, complete) = geometry.hits(&s, &mut 0, usize::MAX, true).unwrap();
+    assert!(!complete);
+    let [(a, b, depth)] = hits.as_slice() else { panic!("expected one proved hit: {hits:?}") };
+    assert_eq!(member_pair(&a.0, &b.0), member_pair(&MemberKey::Occurrence(base), &MemberKey::Occurrence(post)));
+    // The bottom of the post lies halfway through the 10 mm plate. A point at
+    // its centre attains 5 mm of clearance, the most any point in the plate can reach.
+    assert!((depth - 5.0).abs() < 0.001, "{depth}");
+}
+
+#[test]
 fn contact_depth_of_contained_spheres_uses_their_radii() {
     let s = slider();
     let mut geometry = ContactGeometry::new(&s).unwrap();
