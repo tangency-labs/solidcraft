@@ -20,6 +20,9 @@ pub struct SavedModel {
     pub bodies: Vec<Body>,
 }
 
+/// The fields of a state's record past its bodies and sketches ([`Writer::state_field`]).
+const STATE_FIELDS: usize = 17;
+
 /// Records refer to these at most.
 const MAX_ITEMS: usize = 1_000_000;
 /// Bodies, sketches, surface sheets, sketch keys, named face points and pattern slots all states
@@ -786,88 +789,108 @@ impl Writer {
         if let Some(i) = self.state_index.get(&id) {
             return Some(*i);
         }
+        let mut fields = Vec::with_capacity(STATE_FIELDS);
+        for k in 0..STATE_FIELDS {
+            fields.extend(self.state_field(st, k)?);
+        }
+        self.state_with(st, fields)
+    }
+
+    /// Field `k` of `st`'s record past its bodies and sketches (`None`: it cannot be written;
+    /// `Some(None)`: the state has none). Each is worked out on its own: a large model's state
+    /// takes many times a frame to write whole ([`FinalStateRecords::step`]). In this order: the
+    /// sheets and markings shared with the states before it are found as they are written.
+    fn state_field(&mut self, st: &Arc<ModelState>, k: usize) -> Option<Option<(&'static str, Json)>> {
+        let value = |v: serde_json::Result<Json>| v.ok().map(Some);
+        let field = |name: &'static str, v: Option<Json>| v.map(|v| Some((name, v)));
+        match k {
+            0 => field("surface_sheets", self.surface_sheets(st).map(|s| json!(s))),
+            1 => field("threads", self.threads(st).map(|t| json!(runs(&t)))),
+            2 => {
+                // Shape identity is process-local. Persist the decision in each timeline state,
+                // then restore its shared shape from that state's body after decoding the cache.
+                let body_by_name: HashMap<&str, &ModelBody> = if st.frame_members.is_empty() {
+                    HashMap::new()
+                } else {
+                    let mut map = HashMap::with_capacity(st.bodies.len());
+                    for b in &st.bodies {
+                        map.entry(b.name.as_str()).or_insert(b);
+                    }
+                    map
+                };
+                let members = st
+                    .frame_members
+                    .iter()
+                    .map(|m| {
+                        let mut record = serde_json::to_value(m).ok()?;
+                        record["unmodified"] = json!(
+                            body_by_name.get(m.body.as_str()).is_some_and(|b| b.feature == m.feature && !b.transferred && m.is_unchanged(&b.body))
+                        );
+                        Some(record)
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                field("frame_members", Some(json!(members)))
+            }
+            3 => field("sketch_key_set", Some(json!(self.sketch_key_set(&st.sketch_keys)))),
+            4 => field("named_faces", Some(json!(self.named_faces(&st.named_faces)))),
+            5 => field("construct", value(serde_json::to_value(&st.construct))?),
+            6 => field("blend_edges", value(serde_json::to_value(&st.blend_edges))?),
+            7 => field("fitted", value(serde_json::to_value(&st.fitted))?),
+            8 => field("tapered", value(serde_json::to_value(&st.tapered))?),
+            9 => field("pattern_left_out", value(serde_json::to_value(&st.pattern_left_out))?),
+            10 => {
+                // Only record `feature_bodies` entries that are not already implied by `b.feature == fid`
+                // (i.e. modifying features like Combine/Shell/Fillet/Move, or features whose bodies were
+                // later consumed), keeping pure body-creating states compact.
+                let extra_feature_bodies: BTreeMap<u64, &Vec<String>> = st
+                    .feature_bodies
+                    .iter()
+                    .filter(|(fid, names)| {
+                        let mut created = st.bodies.iter().filter(|b| b.feature == **fid && !b.envelope).map(|b| b.name.as_str());
+                        let same = names.iter().all(|n| created.next() == Some(n.as_str())) && created.next().is_none();
+                        !same
+                    })
+                    .map(|(fid, names)| (*fid, names))
+                    .collect();
+                if extra_feature_bodies.is_empty() {
+                    Some(None)
+                } else {
+                    field("feature_bodies", value(serde_json::to_value(&extra_feature_bodies))?)
+                }
+            }
+            11 if !st.pattern_body_layouts.is_empty() => field("pattern_body_layouts", value(serde_json::to_value(&st.pattern_body_layouts))?),
+            // Only a state after a Frame Member has ends to keep: the rest stay as small as before.
+            12 if !st.member_ends.is_empty() => field("member_ends", value(serde_json::to_value(&st.member_ends))?),
+            // The pieces a join split off, so a rename of one finds the join that names it (#30840).
+            13 if !st.split_off.is_empty() => field("split_off", value(serde_json::to_value(&st.split_off))?),
+            // A modelled thread is the body's groove, not a cosmetic marking: keep its record so
+            // `model.threads` lists it after the design is opened again (#26387).
+            14 if !st.modelled_threads.is_empty() => field("modelled_threads", value(serde_json::to_value(&st.modelled_threads))?),
+            // Each Rebuild Surface's report, its faces' certified bounds with it: a reopened design
+            // reads them as they were proved, not proved again.
+            15 if !st.net_edits.is_empty() => field("net_edits", value(serde_json::to_value(&st.net_edits))?),
+            // The in-place Moves so far, which carry later copies of earlier features (#32379). Kept
+            // only when a copier reads them: a copier added later changes the Move's fingerprint, so
+            // the Move is evaluated again and makes its record then.
+            16 if self.keep_moved && !st.moved.is_empty() => field("moved", value(serde_json::to_value(&st.moved))?),
+            _ => Some(None),
+        }
+    }
+
+    /// `st`'s record, of its bodies and sketches (written already, or now) and its `fields`
+    /// ([`Writer::state_field`]), and its place among the states.
+    fn state_with(&mut self, st: &Arc<ModelState>, fields: Vec<(&'static str, Json)>) -> Option<usize> {
         let bodies = st.bodies.iter().map(|b| self.model_body(b)).collect::<Option<Vec<_>>>()?;
         let sketches = st.sketches.iter().map(|s| self.sketch(s)).collect::<Option<Vec<_>>>()?;
-        let surface_sheets = self.surface_sheets(st)?;
-        let threads = self.threads(st)?;
-        // Shape identity is process-local. Persist the decision in each timeline state,
-        // then restore its shared shape from that state's body after decoding the cache.
-        let body_by_name: HashMap<&str, &ModelBody> = if st.frame_members.is_empty() {
-            HashMap::new()
-        } else {
-            let mut map = HashMap::with_capacity(st.bodies.len());
-            for b in &st.bodies {
-                map.entry(b.name.as_str()).or_insert(b);
-            }
-            map
-        };
-        let members = st
-            .frame_members
-            .iter()
-            .map(|m| {
-                let mut record = serde_json::to_value(m).ok()?;
-                record["unmodified"] =
-                    json!(body_by_name.get(m.body.as_str()).is_some_and(|b| b.feature == m.feature && !b.transferred && m.is_unchanged(&b.body)));
-                Some(record)
-            })
-            .collect::<Option<Vec<_>>>()?;
         let mut r = json!({
             "bodies": runs(&bodies), "sketches": runs(&sketches), "body_counter": st.body_counter,
             "reserved_body_names": st.reserved_body_names.iter().collect::<Vec<_>>(),
-            "surface_sheets": surface_sheets, "construct": serde_json::to_value(&st.construct).ok()?,
-            "threads": runs(&threads),
-            "frame_members": members,
-            "sketch_key_set": self.sketch_key_set(&st.sketch_keys),
-            "named_faces": self.named_faces(&st.named_faces),
-            "blend_edges": serde_json::to_value(&st.blend_edges).ok()?, "fitted": serde_json::to_value(&st.fitted).ok()?,
-            "tapered": serde_json::to_value(&st.tapered).ok()?,
-            "pattern_left_out": serde_json::to_value(&st.pattern_left_out).ok()?,
         });
-        // Only record `feature_bodies` entries that are not already implied by `b.feature == fid`
-        // (i.e. modifying features like Combine/Shell/Fillet/Move, or features whose bodies were
-        // later consumed), keeping pure body-creating states compact.
-        let extra_feature_bodies: BTreeMap<u64, &Vec<String>> = st
-            .feature_bodies
-            .iter()
-            .filter(|(fid, names)| {
-                let mut created = st.bodies.iter().filter(|b| b.feature == **fid && !b.envelope).map(|b| b.name.as_str());
-                let same = names.iter().all(|n| created.next() == Some(n.as_str())) && created.next().is_none();
-                !same
-            })
-            .map(|(fid, names)| (*fid, names))
-            .collect();
-        if !extra_feature_bodies.is_empty() {
-            r["feature_bodies"] = serde_json::to_value(&extra_feature_bodies).ok()?;
-        }
-        if !st.pattern_body_layouts.is_empty() {
-            r["pattern_body_layouts"] = serde_json::to_value(&st.pattern_body_layouts).ok()?;
-        }
-        // Only a state after a Frame Member has ends to keep: the rest stay as small as before.
-        if !st.member_ends.is_empty() {
-            r["member_ends"] = serde_json::to_value(&st.member_ends).ok()?;
-        }
-        // The pieces a join split off, so a rename of one finds the join that names it (#30840).
-        if !st.split_off.is_empty() {
-            r["split_off"] = serde_json::to_value(&st.split_off).ok()?;
-        }
-        // A modelled thread is the body's groove, not a cosmetic marking: keep its record so
-        // `model.threads` lists it after the design is opened again (#26387).
-        if !st.modelled_threads.is_empty() {
-            r["modelled_threads"] = serde_json::to_value(&st.modelled_threads).ok()?;
-        }
-        // Each Rebuild Surface's report, its faces' certified bounds with it: a reopened design
-        // reads them as they were proved, not proved again.
-        if !st.net_edits.is_empty() {
-            r["net_edits"] = serde_json::to_value(&st.net_edits).ok()?;
-        }
-        // The in-place Moves so far, which carry later copies of earlier features (#32379). Kept
-        // only when a copier reads them: a copier added later changes the Move's fingerprint, so
-        // the Move is evaluated again and makes its record then.
-        if self.keep_moved && !st.moved.is_empty() {
-            r["moved"] = serde_json::to_value(&st.moved).ok()?;
+        for (name, value) in fields {
+            r[name] = value;
         }
         self.states.push(r);
-        self.state_index.insert(id, self.states.len() - 1);
+        self.state_index.insert(Arc::as_ptr(st) as usize, self.states.len() - 1);
         Some(self.states.len() - 1)
     }
 }
@@ -1127,7 +1150,14 @@ impl Model {
         }
         // The state of the last feature that stands with a state kept: what the thinned cache keeps.
         let state = self.results.iter().rev().find(|r| !r.skipped && (r.error.is_none() || r.failure_saved()))?.state.clone();
-        Some(FinalStateRecords { w: Writer { keep_moved: has_move_read_by_copier(doc), ..Writer::default() }, state, next: 0, at: None, features: Vec::with_capacity(self.results.len()) })
+        Some(FinalStateRecords {
+            w: Writer { keep_moved: has_move_read_by_copier(doc), ..Writer::default() },
+            state,
+            next: 0,
+            fields: Vec::new(),
+            at: None,
+            features: Vec::with_capacity(self.results.len()),
+        })
     }
 }
 
@@ -1138,7 +1168,9 @@ pub struct FinalStateRecords {
     state: Arc<ModelState>,
     /// The next body, then sketch, of the state to write, counted over both.
     next: usize,
-    /// The state's place once it is written.
+    /// The fields of the state's record worked out so far ([`Writer::state_field`]), and the
+    /// state's place once it is written.
+    fields: Vec<Option<(&'static str, Json)>>,
     at: Option<usize>,
     features: Vec<Json>,
 }
@@ -1153,6 +1185,11 @@ impl FinalStateRecords {
             let bodies = self.state.bodies.len();
             let not_kept = || kernel::KernelError::Invalid("not kept".into());
             if let Some(body) = self.state.bodies.get(self.next) {
+                // A body whose names are not worked out yet: the bodies they come from first, a
+                // few at a time (one body's chain can take many times a frame).
+                if crate::naming::warm_step(body) {
+                    return Ok(true);
+                }
                 self.w.model_body(body).ok_or_else(not_kept)?;
                 self.next += 1;
                 return Ok(true);
@@ -1162,10 +1199,16 @@ impl FinalStateRecords {
                 self.next += 1;
                 return Ok(true);
             }
+            if self.at.is_none() && self.fields.len() < STATE_FIELDS {
+                let field = self.w.state_field(&self.state, self.fields.len()).ok_or_else(not_kept)?;
+                self.fields.push(field);
+                return Ok(true);
+            }
             let at = match self.at {
                 Some(at) => at,
                 None => {
-                    let at = self.w.state(&self.state).ok_or_else(not_kept)?;
+                    let fields = std::mem::take(&mut self.fields).into_iter().flatten().collect();
+                    let at = self.w.state_with(&self.state, fields).ok_or_else(not_kept)?;
                     self.at = Some(at);
                     return Ok(true);
                 }

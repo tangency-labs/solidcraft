@@ -1,11 +1,18 @@
 //! A JSON value written out a piece at a time: the bytes `serde_json::to_vec` gives, over as many
-//! calls as the caller has time for. Arrays and objects with many members are opened and written a
-//! member at a time; any other value is one piece.
+//! calls as the caller has time for. Arrays and objects with many members, or with members that
+//! are arrays or objects themselves, are opened and written a member at a time; any other value is
+//! one piece.
 
 use serde_json::Value;
 
-/// Members past which an array or object is written a member at a time rather than at once.
+/// Members past which an array or object of plain values is written a member at a time rather
+/// than at once.
 const WHOLE: usize = 16;
+
+/// Whether an array or object of these `members` is written a member at a time.
+fn opened<'a>(count: usize, mut members: impl Iterator<Item = &'a Value>) -> bool {
+    count > WHOLE || members.any(|v| matches!(v, Value::Array(a) if !a.is_empty()) || matches!(v, Value::Object(o) if !o.is_empty()))
+}
 
 /// An array's or object's members still to write, and whether one is written already (a comma
 /// goes before the next).
@@ -73,11 +80,11 @@ impl JsonPieces {
     /// Write `value` whole when it is small, else open it.
     fn begin(&mut self, value: Value, out: &mut Vec<u8>) -> serde_json::Result<()> {
         match value {
-            Value::Array(members) if members.len() > WHOLE => {
+            Value::Array(members) if opened(members.len(), members.iter()) => {
                 out.push(b'[');
                 self.open.push(Open::Array(members.into_iter(), true));
             }
-            Value::Object(members) if members.len() > WHOLE => {
+            Value::Object(members) if opened(members.len(), members.values()) => {
                 out.push(b'{');
                 self.open.push(Open::Object(members.into_iter(), true));
             }
