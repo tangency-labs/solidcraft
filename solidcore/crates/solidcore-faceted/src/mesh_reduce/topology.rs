@@ -36,6 +36,9 @@ pub(super) fn same_normal_direction(a: [f64; 3], b: [f64; 3]) -> bool {
 }
 
 /// Normalized topology. Retained facet slots keep their original order and winding.
+/// Indices and, when given, corner normals after zero-area seals were retiled.
+pub(super) type Retiled = (Vec<u32>, Option<Vec<[f64; 3]>>);
+
 #[derive(Debug)]
 pub(super) struct PreparedTopology {
     /// Vertices that never move: on a boundary, a normal seam, an uncertain edge,
@@ -47,7 +50,7 @@ pub(super) struct PreparedTopology {
     pub retained: Vec<bool>,
     /// The input's indices and corner normals after zero-area seals were
     /// retiled, when any was; retained slots index into these.
-    pub retiled: Option<(Vec<u32>, Option<Vec<[f64; 3]>>)>,
+    pub retiled: Option<Retiled>,
     pub triangles: usize,
     pub removed_duplicate_triangles: usize,
     pub removed_degenerate_triangles: usize,
@@ -527,7 +530,10 @@ pub(super) fn validate_with_cancel(
 /// The undirected key of edge `from`-`to` and its direction bit.
 fn edge_key(from: u32, to: u32) -> (u64, usize) {
     let (lo, hi) = if from < to { (from, to) } else { (to, from) };
-    ((u64::from(lo) << 32) | u64::from(hi), usize::from(from < to))
+    (
+        (u64::from(lo) << 32) | u64::from(hi),
+        usize::from(from < to),
+    )
 }
 
 fn triangle_edge_records(face: usize, [a, b, c]: [u32; 3]) -> [(u64, usize); 3] {
@@ -654,22 +660,23 @@ fn split_seal(
         return None;
     }
     let other = triangle_at(indices, neighbour)?;
-    let start = (0..3).find(|&j| {
-        other.get(j) == Some(&b) && other.get((j + 1) % 3) == Some(&a)
-    })?;
+    let start = (0..3).find(|&j| other.get(j) == Some(&b) && other.get((j + 1) % 3) == Some(&a))?;
     let d = *other.get((start + 2) % 3)?;
     if d == m || uses.others(edge_key(d, m).0, usize::MAX).0 != 0 {
         return None;
     }
     // m is strictly inside a-b, so the widest axis of a-b has a nonzero span.
     let span = |i: usize| -> Option<f64> { Some((pb.get(i)? - pa.get(i)?).abs()) };
-    let axis = [1, 2].into_iter().fold(0, |best, axis| {
-        if span(axis) > span(best) {
-            axis
-        } else {
-            best
-        }
-    });
+    let axis = [1, 2].into_iter().fold(
+        0,
+        |best, axis| {
+            if span(axis) > span(best) {
+                axis
+            } else {
+                best
+            }
+        },
+    );
     // Only a span that overflows makes this non-finite; such a seal is left
     // to the refusal rather than given an invented corner normal.
     let t = (pm.get(axis)? - pa.get(axis)?) / (pb.get(axis)? - pa.get(axis)?);
@@ -773,7 +780,9 @@ fn retile_split_seals(
             };
             let (nb, na, nd) = (corner(0)?, corner(1)?, corner(2)?);
             // m is on a-b: its shading normal is the neighbour's, interpolated there.
-            let nm = [0, 1, 2].map(|i| na[i] + (nb[i] - na[i]) * t);
+            let [ax, ay, az] = na;
+            let [bx, by, bz] = nb;
+            let nm = [ax + (bx - ax) * t, ay + (by - ay) * t, az + (bz - az) * t];
             for (slot, values) in [(neighbour, [na, nd, nm]), (face, [nd, nb, nm])] {
                 let first = slot
                     .checked_mul(3)
