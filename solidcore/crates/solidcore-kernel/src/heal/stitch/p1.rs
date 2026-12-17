@@ -88,7 +88,7 @@
 use crate::boolean::merge::p1::MergeState;
 use crate::boolean::merge::p2::MergeOperand;
 use crate::boolean::topology_intersector::p1::TopologyIntersector;
-use crate::curve::curve::Curve;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::heal::HealFailure;
 use crate::error::{ignore_status, ignored, EntityRef, Failure, SM_ERR_NULL_POINTER};
 use crate::geom::attribute::{AttributeStore, ObjectKey};
@@ -508,28 +508,101 @@ pub fn select_topology_to_keep<C: StitchCallback + ?Sized>(
 
         // Otherwise just do the standard simple selection of the best edge defined as
         // the edge with the most faces or the curve with the fewest knots
-        if faces2.len() > faces1.len() {
-            out.keep_first = false;
-            return Ok(out);
-        }
-        if faces1.len() > faces2.len() {
-            return Ok(out);
-        }
-
-        // knot counts (statuses ignored upstream, where a failing call leaves its list
-        // empty; passed on here, WR-658)
-        let knots1 = curve_of(b, edge1)?.knots(k, None)?.0.len();
-        let knots2 = curve_of(b, edge2)?.knots(k, None)?.0.len();
-
-        // when knot counts vary - keep the smallest count
-        if knots2 != knots1 {
-            out.keep_first = knots1 < knots2;
-        }
-        return Ok(out);
+        return simple_edge_choice(k, b, edge1, edge2, faces1.len(), faces2.len(), out);
     }
 
     // all done
     Ok(out)
+}
+
+/// The tail of [`select_topology_to_keep`] for two edges: the one with the most faces (of
+/// `faces1` and `faces2`), else the curve with the fewest knots, else `out` as it is.
+fn simple_edge_choice(
+    k: &Kernel,
+    b: &Brep,
+    edge1: EdgeId,
+    edge2: EdgeId,
+    faces1: usize,
+    faces2: usize,
+    mut out: KeepChoice,
+) -> Result<KeepChoice> {
+    if faces2 > faces1 {
+        out.keep_first = false;
+        return Ok(out);
+    }
+    if faces1 > faces2 {
+        return Ok(out);
+    }
+
+    // knot counts (statuses ignored upstream, where a failing call leaves its list
+    // empty; passed on here, WR-658)
+    let knots1 = curve_of(b, edge1)?.knots(k, None)?.0.len();
+    let knots2 = curve_of(b, edge2)?.knots(k, None)?.0.len();
+
+    // when knot counts vary - keep the smallest count
+    if knots2 != knots1 {
+        out.keep_first = knots1 < knots2;
+    }
+    Ok(out)
+}
+
+/// Not upstream: the keep choice of a stitch whose faces were built on shared curves (a
+/// skin's walls and caps: each cap edge is its wall's iso curve, and neighbouring walls
+/// share their boundary rows). Two edges on the same B-spline (equal degree, knots,
+/// control points and weights) over the same interval are one curve: the drop distances
+/// [`select_topology_to_keep`] measures from each to the other's faces then only weigh
+/// rounding against rounding, and keeping either glues the same geometry, so the choice is
+/// its simple selection (more faces, then fewer knots, then the first) without measuring,
+/// at a distance of 0. Every other pair is [`select_topology_to_keep`]'s.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SharedCurveStitchCallback;
+
+impl StitchCallback for SharedCurveStitchCallback {
+    fn select_topology_to_keep(
+        &mut self,
+        k: &Kernel,
+        b: &Brep,
+        first: EntityRef,
+        second: EntityRef,
+        dist_between: f64,
+    ) -> Result<KeepChoice> {
+        if let (EntityRef::Edge(edge1), EntityRef::Edge(edge2)) = (first, second) {
+            if one_curve(b, edge1, edge2)? {
+                let faces1 = edge::faces(b, edge1, None)?.len();
+                let faces2 = edge::faces(b, edge2, None)?.len();
+                let out = KeepChoice {
+                    max_distance: 0.0,
+                    keep_first: true,
+                };
+                return simple_edge_choice(k, b, edge1, edge2, faces1, faces2, out);
+            }
+        }
+        select_topology_to_keep(self, k, b, first, second, dist_between)
+    }
+}
+
+/// Whether edges `edge1` and `edge2` lie on the same B-spline over the same interval, to
+/// the bit.
+fn one_curve(b: &Brep, edge1: EdgeId, edge2: EdgeId) -> Result<bool> {
+    let (i1, i2) = (edge::interval(b, edge1)?, edge::interval(b, edge2)?);
+    if i1.min() != i2.min() || i1.max() != i2.max() {
+        return Ok(false);
+    }
+    let (Some(c1), Some(c2)) = (edge::curve(b, edge1)?, edge::curve(b, edge2)?) else {
+        return Ok(false);
+    };
+    let (CurveKind::BSpline(s1), CurveKind::BSpline(s2)) = (c1.kind(), c2.kind()) else {
+        return Ok(false);
+    };
+    let (Ok(a), Ok(z)) = (s1.canonical(), s2.canonical()) else {
+        return Ok(false);
+    };
+    Ok(a.dim == z.dim
+        && a.degree == z.degree
+        && a.knot_multiplicities == z.knot_multiplicities
+        && a.knots == z.knots
+        && a.weights == z.weights
+        && a.control_points == z.control_points)
 }
 
 // ---- file-static helpers -------------------------------------------------------------
@@ -987,6 +1060,12 @@ pub struct Stitch<'c> {
     /// When true, vertex/edge matching uses `tol_3d` directly instead of widening to
     /// `max(tol_3d, tol_a + tol_b)` (for sweeps whose walls and caps share exact curves).
     pub(crate) strict_tolerance: bool,
+    /// Not upstream: a pair of vertices within their two tolerances added and not within
+    /// `tol_3d`, where an edge longer than its own tolerance runs from the place of one to the
+    /// place of the other, is not glued (`edge_joins`; default `FALSE`, and only where small
+    /// edges are not squeezed). For sheets that are each the image of a face of one valid
+    /// body (the offset executive's), whose vertices an edge joins are two by construction.
+    pub(crate) keep_edge_ends: bool,
     /// When `Some`, the stitch records what it closed: the entities, the gap it
     /// enclosed, and the tolerance growth its editing applied (not upstream,
     /// solidcore#2975). Nothing else changes.
@@ -1246,11 +1325,15 @@ impl<'c> Stitch<'c> {
                 }
             }
         }
+        // (not upstream: the faces' bounds the covers take, worked out ahead beside each other
+        // on the B-rep as the covers start; a cover takes one only where its edge's tolerance
+        // and fit are still those it was taken at, so it takes the bound it would work out)
+        let mut ahead = crate::topology::edgeuse::p3::JoinedBoundsAhead::new(k, b, &edges);
         // (a cover that fails keeps the raises it made before the failure, each to a proved
         // bound, and leaves the rest as upstream leaves it)
         for (e, faces) in &edges {
             ignored(crate::topology::edgeuse::p3::cover_joined_faces(
-                k, b, *e, faces,
+                k, b, *e, faces, &mut ahead,
             ))?;
         }
         outcome
@@ -1363,6 +1446,7 @@ impl<'c> Stitch<'c> {
             making_manifold_solid: true,
             remove_laminar_slivers: false,
             strict_tolerance: false,
+            keep_edge_ends: false,
             report_gaps: None,
             pending_covers: Vec::new(),
         }
@@ -2164,13 +2248,23 @@ impl<'c> Stitch<'c> {
                     .ok_or_else(past)?;
             }
 
-            // Now glue pVtx1 and pVtx2ToGlue; pVtx2ToGlue will be deleted. First set the
-            // surviving vertex to the midpoint, if they are far enough apart.
+            // Now glue `vtx1` and `vtx2_to_glue`; `vtx2_to_glue` will be deleted. First set
+            // the surviving vertex to the midpoint, if they are far enough apart — unless
+            // exactly one of the two sits on a closed face's singular pole, in which case
+            // keep the pole position so gluing does not expose an unedged seam stub.
             let mut check_gaps = false;
             let tol2 = vertex::tolerance(b, vtx2_to_glue)?;
-            if min_dist > (tol2 + tol2) / 4.0 {
-                let mid = (vertex::point(b, vtx1)? + point2) * 0.5;
-                self.edit_set_point(k, b, vtx1, mid)?;
+            let point1 = vertex::point(b, vtx1)?;
+            let pole1 = !vertex::poles_at(k, b, vtx1, point1)?.is_empty();
+            let pole2 = !vertex::poles_at(k, b, vtx2_to_glue, point2)?.is_empty();
+            if pole2 && !pole1 {
+                self.edit_set_point(k, b, vtx1, point2)?;
+                check_gaps = true;
+            } else if min_dist > (tol2 + tol2) / 4.0 {
+                if !pole1 || pole2 {
+                    let mid = (point1 + point2) * 0.5;
+                    self.edit_set_point(k, b, vtx1, mid)?;
+                }
                 check_gaps = true;
             }
 
@@ -3695,5 +3789,50 @@ mod tests {
             "{result:?}"
         );
         assert!(k.context.user_notify_callback().is_some());
+    }
+
+    #[test]
+    fn stitch_vertex_pairs_preserves_closed_sphere_pole() {
+        use crate::primitive::api_primitives::create_sphere;
+        use crate::topology::brep::p2::make_shell_vertex_topology;
+
+        let center = Point3::new(50.0, 0.0, 0.0);
+        let r = 2.5;
+        let north = Point3::new(50.0, 0.0, r);
+        let off_pole = Point3::new(50.0 + 3.74e-6, 1.0e-8, r - 2.8e-12);
+
+        for pole_in_keep_list in [true, false] {
+            let mut k = Kernel::default();
+            let mut b = create_sphere(&mut k, center, r).unwrap();
+            b.set_editing_enabled(true);
+            let pole_v = b
+                .vertex_list()
+                .iter()
+                .copied()
+                .find(|&v| b.vertex(v).unwrap().point.distance(north) < 1e-9)
+                .expect("north pole vertex");
+            let inf = b.infinite_region();
+            let (_, off_v) = make_shell_vertex_topology(&mut b, inf).unwrap();
+            b.vertex_mut(off_v).unwrap().point = off_pole;
+            b.vertex_mut(off_v).unwrap().tolerance = 1e-6;
+
+            let mut callback = DefaultStitchCallback::new();
+            let mut stitch = Stitch::new(&mut callback, 1e-4, false, false);
+            let (mut list1, mut list2) = if pole_in_keep_list {
+                (vec![Some(pole_v)], vec![Some(off_v)])
+            } else {
+                (vec![Some(off_v)], vec![Some(pole_v)])
+            };
+            let out = stitch
+                .stitch_vertex_pairs(&mut k, &mut b, &mut list1, &mut list2)
+                .unwrap();
+            assert_eq!(out.processed.len(), 1);
+            let survivor = out.processed[0];
+            assert!(
+                b.vertex(survivor).unwrap().point.distance(north) < 1e-12,
+                "pole_in_keep_list={pole_in_keep_list}: survivor moved to {:?}",
+                b.vertex(survivor).unwrap().point
+            );
+        }
     }
 }

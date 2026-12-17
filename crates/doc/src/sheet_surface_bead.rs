@@ -16,8 +16,8 @@
 //! and what each face is (see [`face_role`]), never by where it lies or the order it was made in
 //! (#7990).
 
+use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
 use solidcraft_feature_sheet_metal::{
     Bead, BeadAgainst, BeadFace, BeadOutline, BeadPart, BeadRefusal, BeadSection, Fold, FormEdge, FormSurface, Surface,
 };

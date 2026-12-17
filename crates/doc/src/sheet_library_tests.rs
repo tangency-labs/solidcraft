@@ -1,6 +1,7 @@
 use super::*;
 use crate::Document;
 use crate::sheet::RuleValues;
+use cad_geom::det::DetMath;
 
 fn values(rule: &SheetRule) -> RuleValues {
     match Document::default().rule_values(&std::collections::BTreeMap::new(), rule) {
@@ -114,7 +115,7 @@ fn aluminium_copper_and_brass_gauges_are_brown_and_sharpe() {
         assert!(rows.len() >= 8, "{material}");
         for r in rows {
             let n = gauge_number(r);
-            assert_eq!(inches(r), rounded4(0.005 * 92f64.powf(f64::from(36 - n) / 39.0)), "{}", r.rule.name);
+            assert_eq!(inches(r), rounded4(0.005 * 92f64.det_powf(f64::from(36 - n) / 39.0)), "{}", r.rule.name);
         }
     }
     // The values the tables print: 16 ga is 0.0508 in, 10 ga 0.1019 in.

@@ -38,7 +38,9 @@
 //! evaluation is `None`, [`SolidError::Unported`] is passed on). The solver's
 //! residual has at most 10 rows and is kept in `Vec`s. Every loop is bounded as in
 //! the fork (200 iterations of 12 tries, 20000 march steps or 5000 points, 20 node
-//! passes, 24 probe directions); there is no recursion.
+//! passes, 24 probe directions); there is no recursion. `Step` drops the
+//! predictor component that leaves a domain by no more than the tolerance from within
+//! the tolerance of the bound (#31011, not the fork's).
 
 use crate::math::det;
 use std::cell::{Cell, RefCell};
@@ -200,6 +202,15 @@ struct ResidualEval {
     j: Vec<[f64; 4]>,
     e: [TcSrfEval; 2],
 }
+
+/// Not the fork's (T-4885): [`TangentTracer::solve`] stops a solve that cuts its cost by
+/// less than this ratio per step when that rate cannot bring it to an accepted point in the
+/// iterations left (`STALL_MARGIN`), after at least `STALL_MIN_ITS` iterations.
+const STALL_RATIO: f64 = 0.5;
+/// How far above the largest accepted cost the extrapolated cost must stay.
+const STALL_MARGIN: f64 = 1e4;
+/// Iterations a solve always runs before the stall test.
+const STALL_MIN_ITS: usize = 20;
 
 /// The tracer (`TcTracer`) over two surfaces and their domains.
 #[derive(Debug, Clone)]
@@ -611,6 +622,7 @@ impl<'a> TangentTracer<'a> {
             }
             let mut stepped = false;
             let mut converged = false;
+            let mut stalled = false;
             for _tries in 0..12 {
                 let mut bm = a;
                 let mut nb = [0.0_f64; 4];
@@ -638,9 +650,25 @@ impl<'a> TangentTracer<'a> {
                         + (xt[1] - x[1]).abs()
                         + (xt[2] - x[2]).abs()
                         + (xt[3] - x[3]).abs();
+                    let ratio = cost_t / cost;
                     *x = xt;
                     cur = trial;
                     cost = cost_t;
+                    // Not the fork's (T-4885): a solve settling on a minimum where the
+                    // surfaces do not meet cuts the cost by a near-constant ratio per step
+                    // and runs all 200 iterations (about 330 residual evaluations) to be
+                    // refused. Once the cost, cut at this step's ratio for every iteration
+                    // left, still stays above `STALL_MARGIN` times the largest cost a point
+                    // the judge accepts can have, the solve stops.
+                    if ratio > STALL_RATIO && it >= STALL_MIN_ITS {
+                        let left = 200 - it - 1;
+                        let reach =
+                            cost * det::powi(ratio, i32::try_from(left).unwrap_or(i32::MAX));
+                        if reach > STALL_MARGIN * self.accepted_cost(&cur.e, mode, i_fix, d_fix)? {
+                            stalled = true;
+                            break;
+                        }
+                    }
                     lambda = smax(lambda / 4.0, 1e-12);
                     stepped = true;
                     if step < 1e-15 {
@@ -650,7 +678,7 @@ impl<'a> TangentTracer<'a> {
                 }
                 lambda *= 8.0;
             }
-            if !stepped || converged {
+            if !stepped || converged || stalled {
                 break;
             }
             it += 1;
@@ -688,6 +716,44 @@ impl<'a> TangentTracer<'a> {
             gap,
             ang: det::asin(smin(1.0, len(e0.n.cross(e1.n)))),
         }))
+    }
+
+    /// The largest cost [`Self::solve`]'s residual can have at a point its judge accepts:
+    /// a gap of a tenth of the tolerance, normals `1e-8` apart (weighted by `l`), in plane
+    /// mode the first point a tenth of the tolerance off the plane and the second that plus
+    /// the gap, and each held parameter `1e-9` relative off its value, weighted by its
+    /// partial at `e`.
+    ///
+    /// # Errors
+    ///
+    /// An index out of range.
+    fn accepted_cost(
+        &self,
+        e: &[TcSrfEval; 2],
+        mode: SolveMode,
+        i_fix: Option<usize>,
+        d_fix: f64,
+    ) -> Result<f64> {
+        let gap = 0.1 * self.tol;
+        let mut c = gap * gap;
+        if self.tangent {
+            let dn = self.l * 1e-8;
+            c += dn * dn;
+        }
+        if mode.plane() {
+            c += gap * gap + (2.0 * gap) * (2.0 * gap);
+        }
+        let mut fix_cost = |i: usize, d: f64| {
+            let r = smax(len(Self::fix_partial(e, i)), 1e-12) * 1e-9 * (1.0 + d.abs());
+            c += r * r;
+        };
+        if mode.fix() {
+            fix_cost(i_fix.ok_or_else(oob)?, d_fix);
+        }
+        if let Some((i2, d2)) = self.fix2.get() {
+            fix_cost(i2, d2);
+        }
+        Ok(c)
     }
 
     /// `DropDir`: a 3D tangent vector dropped into both parameter spaces; `None` where
@@ -751,6 +817,16 @@ impl<'a> TangentTracer<'a> {
     /// `Step`: one predictor/corrector step from `from` along `t` with step `h`:
     /// 1 a point found, 2 an end point on a domain boundary found, 3 on the boundary
     /// heading out, 0 failed.
+    ///
+    /// Not the fork's (#31011): a predictor that leaves the domain from a point within
+    /// the tolerance, in space, of a bound, to a point no further than the tolerance
+    /// past it, runs along the bound within the tolerance and does not cross it. Its
+    /// component across the bound is dropped and the parameter stays free in the solve,
+    /// which keeps it where the contact is. The fork looked for an end point on the
+    /// bound, which is refused when the contact lies beside the bound, and the march
+    /// halved its step until the predictor stayed inside (a screwed frustum's groove:
+    /// 2 300 steps of 1.3e-4 for a contact 1.2 long). A predictor that leaves by more
+    /// than the tolerance still ends on the bound.
     fn step(&self, k: &Kernel, from: &TcPt, t: Vec3, h: f64) -> Result<(i32, Option<TcPt>)> {
         let Some(duv) = self.drop_dir(k, &from.x, t)? else {
             return Ok((0, None));
@@ -772,6 +848,23 @@ impl<'a> TangentTracer<'a> {
             let (xi, dxi) = (at(&from.x, i)?, at(&dx, i)?);
             let out = (xi >= hi - eps && dxi > 0.0) || (xi <= lo + eps && dxi < 0.0);
             if !out {
+                let past = if dxi > 0.0 {
+                    xi + dxi - hi
+                } else {
+                    lo - xi - dxi
+                };
+                if past > 0.0 {
+                    let Some(e) =
+                        self.eval(k, ls, at(&from.x, 2 * ls)?, at(&from.x, 2 * ls + 1)?)?
+                    else {
+                        return Ok((0, None));
+                    };
+                    let gap = if dxi > 0.0 { hi - xi } else { xi - lo };
+                    let across = len(if i % 2 == 1 { e.sv } else { e.su });
+                    if across * gap <= self.tol && across * past <= self.tol {
+                        *at_mut(&mut dx, i)? = 0.0;
+                    }
+                }
                 continue;
             }
             let (d0, d1) = (at(&dx, 2 * ls)?, at(&dx, 2 * ls + 1)?);
@@ -1334,6 +1427,8 @@ mod tests {
     use super::*;
     use crate::geom::axis2_placement::Axis2Placement;
     use crate::nurbs::b_spline_surface::BSplineSurface;
+    use crate::nurbs::math::CPoint;
+    use crate::nurbs::srf_basic::Surface as NurbSurface;
     use crate::surface::sphere::Sphere;
 
     fn plane_z(z: f64) -> Surface {
@@ -1483,6 +1578,120 @@ mod tests {
         let beside = next_up(mid.x);
         assert!(tr.eval(&k, 0, beside, mid.y).unwrap().is_some());
         assert_eq!(evaluations(), n + 3);
+    }
+
+    /// `z = (x - shear y)^2` over `[-1, 1]^2`: it touches the plane `z = 0` along the
+    /// line `x = shear y`.
+    fn parabolic_cylinder(shear: f64) -> Surface {
+        let net = [[-1.0, 1.0], [0.0, -1.0], [1.0, 1.0]]
+            .iter()
+            .map(|&[x, z]| {
+                vec![
+                    CPoint::new(x - shear, -1.0, z, 1.0),
+                    CPoint::new(x + shear, 1.0, z, 1.0),
+                ]
+            })
+            .collect();
+        let knots = |p: usize| [vec![0.0; p + 1], vec![1.0; p + 1]].concat();
+        let nurb = NurbSurface::new(net, 2, 1, knots(2), knots(1)).unwrap();
+        Surface::from(BSplineSurface::from_nurb(nurb, false))
+    }
+
+    /// #31011: a parabolic cylinder touches a plane along the line `x = 0`, and the plane
+    /// ends at `x = 5e-7`, half the tolerance past the contact. A step of 0.05 whose
+    /// tangent leans `2e-5` rad toward that edge has its predictor leave the plane's
+    /// domain by 5e-7, within the tolerance: it is stepped along the contact. It was
+    /// refused, the surfaces not touching on the edge itself. A march started with that
+    /// tangent runs to the plane's far end, and a contact that leaves through the edge
+    /// 1e-5 further on (its predictor 2.5e-3 past it) still ends on it.
+    #[test]
+    fn a_contact_just_inside_an_edge_is_stepped_along_it() {
+        let k = Kernel::default();
+        let trough = parabolic_cylinder(0.0);
+        let edged = || {
+            Surface::from(Plane::new(
+                Vec3::ZERO,
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Point2::new(1.0, 1.0),
+                &Extent2d::from_bounds(-1.0, -1.0, 5e-7, 1.0),
+            ))
+        };
+        let plane = edged();
+        let doms = [
+            trough.natural_uv_domain_with_nurb(&k).unwrap(),
+            plane.natural_uv_domain_with_nurb(&k).unwrap(),
+        ];
+        let tr = TangentTracer::new([&trough, &plane], doms, 1e-6, 2.0);
+        let mut x = [0.5, 0.5, 0.0, 0.0];
+        let from = tr
+            .solve(
+                &k,
+                &mut x,
+                SolveMode::Free,
+                Vec3::ZERO,
+                Vec3::ZERO,
+                None,
+                0.0,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            from.p.x.abs() < 1e-9 && from.p.y.abs() < 1e-9,
+            "{:?}",
+            from.p
+        );
+        let t = unit(Vec3::new(2e-5, 1.0, 0.0));
+        let (res, next) = tr.step(&k, &from, t, 0.05).unwrap();
+        let next = next.unwrap();
+        assert_eq!(res, 1, "{next:?}");
+        assert!(next.p.x.abs() < 1e-9, "{:?}", next.p);
+        assert!((next.p.y - 0.05).abs() < 1e-6, "{:?}", next.p);
+        assert!(next.x[2] <= 5e-7, "{:?}", next.x);
+
+        let mut pts = Vec::new();
+        assert!(!tr.march(&k, &from, t, &from, &mut pts, None).unwrap());
+        let last = pts.last().unwrap();
+        assert!(
+            (last.p.y - 1.0).abs() < 1e-6 && last.p.x.abs() < 1e-6,
+            "{:?}",
+            last.p
+        );
+        // h from h0 = 0.004 times 1.5 a step: 8 steps cover 0.197. The chord rule
+        // mirrors the tangent's lean at each step, so every other step leans 2e-5 toward
+        // the edge and stays within the tolerance of it only up to h = 0.075: no step
+        // after the eighth is shorter than 0.05, so at most 17 more reach the end
+        assert!(pts.len() <= 25, "{} points", pts.len());
+
+        // a contact that does leave through the edge, at 0.05 rad to it, 1e-5 further
+        // on, still ends on the edge
+        let sheared = parabolic_cylinder(0.05);
+        let tr = TangentTracer::new([&sheared, &plane], doms, 1e-6, 2.0);
+        let mut x = [0.5, 0.5, 0.0, 0.0];
+        let from = tr
+            .solve(
+                &k,
+                &mut x,
+                SolveMode::Plane,
+                Vec3::ZERO,
+                Vec3::new(0.0, 1.0, 0.0),
+                None,
+                0.0,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            from.p.x.abs() < 1e-9 && from.p.y.abs() < 1e-9,
+            "{:?}",
+            from.p
+        );
+        let (res, end) = tr
+            .step(&k, &from, unit(Vec3::new(0.05, 1.0, 0.0)), 0.05)
+            .unwrap();
+        let end = end.unwrap();
+        assert_eq!(res, 2, "{end:?}");
+        assert_eq!(end.x[2], 5e-7);
+        assert!((end.p.y - 1e-5).abs() < 1e-7, "{:?}", end.p);
     }
 
     /// The parabola tangents of three points, the polyline distance and the near test.

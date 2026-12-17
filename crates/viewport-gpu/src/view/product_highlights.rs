@@ -2,7 +2,7 @@
 //! The offscreen target contains only highlights; product colour is never drawn into it.
 use super::*;
 
-const DEPTH_SHADER: &str = r#"
+pub(super) const DEPTH_SHADER: &str = r#"
 struct U { vp: mat4x4<f32> };
 @group(0) @binding(0) var<uniform> u: U;
 // As viewport.wgsl's `FACE_PUSH` and `face_pushed` (`split_push`).
@@ -75,9 +75,10 @@ impl DepthPipelines {
         };
         // Whole-body feedback keeps its shared mesh and placements on the GPU.
         // Its palette may be translucent, unlike ordinary opaque model instances.
+        let viewport = gl_shader::viewport_shader(device.adapter_info().backend);
         let feedback_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sc_product_highlight_instanced"),
-            source: wgpu::ShaderSource::Wgsl(format!("{SHADER}\n{}", pbr::SOURCE).into()),
+            source: wgpu::ShaderSource::Wgsl(format!("{viewport}\n{}", pbr::SOURCE).into()),
         });
         let feedback = |source: TriSource| {
             let fragment = source.fragment("fs_tri");
