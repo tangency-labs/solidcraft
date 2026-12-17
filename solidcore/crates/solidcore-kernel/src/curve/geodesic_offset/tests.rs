@@ -192,7 +192,7 @@ fn an_offset_past_the_curves_radius_folds_and_is_refused() {
     let e = geodesic_offset(&k, &s, &dom, &circle, &ivl, 6.0, inward, 1e-5).unwrap_err();
     assert!(e.to_string().contains("folds over itself"), "{e}");
     // told by its kind, for an extension that names it too long
-    assert_eq!(overrun(&e), Some(Overrun::Folds));
+    assert!(matches!(e, GeodesicError::Overrun(Overrun::Folds)), "{e:?}");
 }
 
 /// On a cylinder of radius 1 the helix `(cos θ, sin θ, θ/2 − 1)`, θ in [π + 0.2, 3π/2 + 0.2],
@@ -319,7 +319,10 @@ fn a_knot_lookup_past_2_to_the_20_turns_is_refused_and_ends() {
     for x1 in [-1e17, 1e17, -9_007_199_254_740_992.0, f64::MAX] {
         let r = knot_on_way(0.0, x1, 1.0, &[0.0], 1.0);
         assert!(
-            matches!(r, Err(SolidError::InvalidInput { .. })),
+            matches!(
+                r,
+                Err(GeodesicError::Kernel(SolidError::InvalidInput { .. }))
+            ),
             "{x1}: {r:?}"
         );
     }
@@ -393,14 +396,12 @@ fn an_offset_off_the_surface_and_bad_inputs_are_refused() {
     assert!(
         matches!(
             (&left, &right),
-            (Err(SolidError::InvalidInput { .. }), Ok(_))
-                | (Ok(_), Err(SolidError::InvalidInput { .. }))
+            (Err(GeodesicError::Overrun(Overrun::Leaves)), Ok(_))
+                | (Ok(_), Err(GeodesicError::Overrun(Overrun::Leaves)))
         ),
         "{left:?} {right:?}"
     );
-    // the side that leaves is told by its kind; a refused input is no overrun
-    let left_or_right = left.as_ref().err().or_else(|| right.as_ref().err());
-    assert_eq!(left_or_right.and_then(overrun), Some(Overrun::Leaves));
+    // the side that leaves is told by its kind (above); a refused input is no overrun (below)
     let line = through(5, |t| Vec3::new(2.0 + 16.0 * t, 5.0, 0.0));
     for (d, tol) in [
         (0.0, 1e-6),
@@ -420,13 +421,13 @@ fn an_offset_off_the_surface_and_bad_inputs_are_refused() {
                 Side::Left,
                 tol
             ),
-            Err(SolidError::InvalidInput { .. })
+            Err(GeodesicError::Kernel(SolidError::InvalidInput { .. }))
         ));
     }
     let point = Extent1d::from_value(0.5);
     assert!(matches!(
         geodesic_offset(&k, &s, &dom, &line, &point, 1.0, Side::Left, 1e-6),
-        Err(SolidError::InvalidInput { .. })
+        Err(GeodesicError::Kernel(SolidError::InvalidInput { .. }))
     ));
     let refused = geodesic_offset(
         &k,
@@ -439,8 +440,53 @@ fn an_offset_off_the_surface_and_bad_inputs_are_refused() {
         1e-6,
     )
     .unwrap_err();
-    assert_eq!(overrun(&refused), None);
-    assert_eq!(overrun(&SolidError::invalid_input("another", LEAVES)), None);
+    assert!(
+        matches!(
+            refused,
+            GeodesicError::Kernel(SolidError::InvalidInput { .. })
+        ),
+        "{refused:?}"
+    );
+}
+
+/// Each overrun is its own variant, and as a kernel error reads as it always did: the
+/// `InvalidInput` of this module's operation with its reason, word for word; any other refusal
+/// passes through unchanged.
+#[test]
+fn each_overrun_maps_to_its_variant_and_keeps_its_words() {
+    let words = [
+        (
+            Overrun::Folds,
+            "curve::geodesic_offset: invalid input: the offset folds over itself: the distance is past the curve's radius of curvature on the surface",
+        ),
+        (
+            Overrun::Leaves,
+            "curve::geodesic_offset: invalid input: the offset leaves the surface: a geodesic runs out of its parameter box",
+        ),
+    ];
+    for (o, said) in words {
+        assert_eq!(GeodesicError::Overrun(o).to_string(), said);
+        match SolidError::from(GeodesicError::Overrun(o)) {
+            SolidError::InvalidInput { operation, reason } => {
+                assert_eq!((operation, reason), (OP, o.reason()));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(leaves().to_string(), words[1].1);
+    // another refusal is no overrun, whatever its words
+    let other = GeodesicError::from(SolidError::invalid_input("another", LEAVES));
+    assert!(matches!(
+        &other,
+        GeodesicError::Kernel(SolidError::InvalidInput {
+            operation: "another",
+            ..
+        })
+    ));
+    assert_eq!(
+        SolidError::from(other).to_string(),
+        format!("another: invalid input: {LEAVES}")
+    );
 }
 
 /// The wall of the cylinder of radius 5 about z (10 high) and its parameter box.
@@ -634,11 +680,17 @@ fn the_march_polls_cancellation_and_fuel() {
     let polls = count.polls().unwrap();
     assert!(polls >= 48, "{polls}");
     k.set_cancel_token(CancelToken::with_fuel(polls / 2));
-    assert!(matches!(shoot(&k), Err(SolidError::OutOfFuel { .. })));
+    assert!(matches!(
+        shoot(&k),
+        Err(GeodesicError::Kernel(SolidError::OutOfFuel { .. }))
+    ));
     let stop = CancelToken::new();
     stop.cancel();
     k.set_cancel_token(stop);
-    assert!(matches!(shoot(&k), Err(SolidError::Cancelled { .. })));
+    assert!(matches!(
+        shoot(&k),
+        Err(GeodesicError::Kernel(SolidError::Cancelled { .. }))
+    ));
 }
 
 /// The same sliver asked 10^12 long: its first steps are 6.25e10 long, so the length left after
@@ -752,7 +804,7 @@ fn a_geodesic_drifting_off_a_side_within_the_settling_is_held_on_it() {
     }
     let out = geodesic_from(&k, &s, &dom, from, Vec3::new(1.0, -1.0, 0.0), 1.0, 0.2);
     assert!(
-        matches!(&out, Err(e @ SolidError::InvalidInput { .. }) if format!("{e:?}").contains("at its start")),
+        matches!(&out, Err(GeodesicError::Kernel(e @ SolidError::InvalidInput { .. })) if format!("{e:?}").contains("at its start")),
         "{out:?}"
     );
 }

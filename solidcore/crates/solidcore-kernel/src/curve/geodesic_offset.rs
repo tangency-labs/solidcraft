@@ -40,7 +40,7 @@
 //! one geodesic from a point along a direction, as a curve, built the same way.
 
 use crate::curve::curve::Curve;
-use crate::error::{Result, SolidError};
+use crate::error::SolidError;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::kernel::Kernel;
@@ -83,11 +83,11 @@ const FOLDS: &str =
     "the offset folds over itself: the distance is past the curve's radius of curvature on the surface";
 
 /// A geodesic leaving the surface's parameter box.
-fn leaves() -> SolidError {
-    invalid(LEAVES)
+fn leaves() -> GeodesicError {
+    GeodesicError::Overrun(Overrun::Leaves)
 }
 
-/// How an offset ran too far for its surface ([`overrun`]): a shorter distance may not.
+/// How an offset ran too far for its surface: a shorter distance may not.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Overrun {
     /// The distance is past the curve's radius of curvature on the surface: the offset folds
@@ -97,28 +97,63 @@ pub enum Overrun {
     Leaves,
 }
 
-/// Which overrun `e`, an error of this module's offsets and geodesics, is: `None` for any other
-/// error. The two are this module's own refusals, told by the reasons it gives them (its
-/// operation and the constants above, never words of another's), so a caller that extends by
-/// the distance can name them as an extension too long ([`crate::surface::extend::ExtendRefusal`]).
-#[must_use]
-pub fn overrun(e: &SolidError) -> Option<Overrun> {
-    match e {
-        SolidError::InvalidInput { operation, reason } if *operation == OP => {
-            if *reason == FOLDS {
-                Some(Overrun::Folds)
-            } else if *reason == LEAVES {
-                Some(Overrun::Leaves)
-            } else {
-                None
-            }
+impl Overrun {
+    /// The reason this module gives the overrun, in the kernel's words.
+    #[must_use]
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Overrun::Folds => FOLDS,
+            Overrun::Leaves => LEAVES,
         }
-        _ => None,
     }
 }
 
-fn invalid(reason: &'static str) -> SolidError {
-    SolidError::invalid_input(OP, reason)
+/// The refusal of this module's offsets and geodesics: one of its own overruns, typed, so a
+/// caller that extends by the distance names it as an extension too long
+/// ([`crate::surface::extend::ExtendRefusal`]) by its variant; or any other of the kernel's. As
+/// a [`SolidError`] an overrun is the `InvalidInput` of this module's operation with its reason
+/// ([`Overrun::reason`]), so it reads as it always did.
+#[derive(Debug)]
+pub enum GeodesicError {
+    /// The distance too long for the surface.
+    Overrun(Overrun),
+    /// Any other refusal: bad input, a singular surface, no convergence, a cancelled run.
+    Kernel(SolidError),
+}
+
+impl From<SolidError> for GeodesicError {
+    fn from(e: SolidError) -> Self {
+        GeodesicError::Kernel(e)
+    }
+}
+
+impl From<GeodesicError> for SolidError {
+    fn from(e: GeodesicError) -> Self {
+        match e {
+            GeodesicError::Overrun(o) => SolidError::invalid_input(OP, o.reason()),
+            GeodesicError::Kernel(e) => e,
+        }
+    }
+}
+
+impl std::fmt::Display for GeodesicError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GeodesicError::Overrun(o) => {
+                std::fmt::Display::fmt(&SolidError::invalid_input(OP, o.reason()), f)
+            }
+            GeodesicError::Kernel(e) => std::fmt::Display::fmt(e, f),
+        }
+    }
+}
+
+impl std::error::Error for GeodesicError {}
+
+/// The results of this module: its refusals typed ([`GeodesicError`]).
+pub type Result<T> = std::result::Result<T, GeodesicError>;
+
+fn invalid(reason: &'static str) -> GeodesicError {
+    GeodesicError::Kernel(SolidError::invalid_input(OP, reason))
 }
 
 /// Which side of a curve on a surface the offset lies on, about the surface's own normal
@@ -147,12 +182,14 @@ pub struct GeodesicOffset {
 /// within `tolerance` where the measure allows (module notes).
 ///
 /// # Errors
-/// `InvalidInput` for a distance or a tolerance not finite and positive, a station whose foot is
-/// not found or where the surface is singular, a curve with no tangent at a station, a
-/// geodesic leaving the surface's parameter box, or ends that run back against the curve (the
-/// distance past its radius of curvature on the surface, where the offset folds over itself), or
-/// a geodesic winding more than 2^20 times round a periodic surface; `NotConverged` when a geodesic's end does not
-/// settle within [`MAX_STEPS`] steps; those of the evaluations, the drops and the fit.
+/// [`GeodesicError::Overrun`] for a geodesic leaving the surface's parameter box
+/// ([`Overrun::Leaves`]) or ends that run back against the curve (the distance past its radius
+/// of curvature on the surface, where the offset folds over itself: [`Overrun::Folds`]); else
+/// [`GeodesicError::Kernel`]: `InvalidInput` for a distance or a tolerance not finite and
+/// positive, a station whose foot is not found or where the surface is singular, a curve with no
+/// tangent at a station, or a geodesic winding more than 2^20 times round a periodic surface;
+/// `NotConverged` when a geodesic's end does not settle within [`MAX_STEPS`] steps; those of the
+/// evaluations, the drops and the fit.
 pub fn geodesic_offset(
     k: &Kernel,
     surface: &Surface,
@@ -195,7 +232,7 @@ pub fn geodesic_offset(
                     _ => false,
                 });
             if back {
-                return Err(invalid(FOLDS));
+                return Err(GeodesicError::Overrun(Overrun::Folds));
             }
             Ok((params, ends))
         },
@@ -337,7 +374,8 @@ pub fn geodesic_end(
 /// `InvalidInput` for a length or a tolerance not finite and positive, a point with no foot, a
 /// direction with no part along the surface or pointing out of the box from its side, or a
 /// surface singular on the way; `NotConverged` where a station or the length does not settle;
-/// those of the fit.
+/// those of the fit (each [`GeodesicError::Kernel`]); [`Overrun::Leaves`] for a station past the
+/// side the geodesic stops at.
 pub fn geodesic_from(
     k: &Kernel,
     surface: &Surface,
@@ -389,7 +427,8 @@ pub fn geodesic_from(
         Err(SolidError::NotConverged {
             operation: OP,
             iterations: u32::try_from(MAX_STEPS).unwrap_or(u32::MAX),
-        })
+        }
+        .into())
     };
     // the length on the surface: all of it, or up to the side it meets. A geodesic stopping
     // short of half its length was integrated in steps longer than the part it ran (the last
@@ -1062,7 +1101,8 @@ impl Shoot<'_> {
         Err(SolidError::NotConverged {
             operation: OP,
             iterations: u32::try_from(MAX_STEPS).unwrap_or(u32::MAX),
-        })
+        }
+        .into())
     }
 }
 
