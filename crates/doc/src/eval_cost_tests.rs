@@ -83,8 +83,6 @@ pub(crate) struct Counts {
     /// Kernel intersection booleans run by [`super::hole_run_on_clearing`].
     pub run_on_intersects: usize,
     pub tight_boxes: usize,
-    /// Measurements of the bodies beside a modelled thread ([`super::with_overlapping_bodies`]).
-    pub thread_searches: usize,
     pub blends: usize,
     pub fit_searches: usize,
     pub classifications: usize,
@@ -158,7 +156,6 @@ thread_local! {
             run_on_frames: 0,
             run_on_intersects: 0,
             tight_boxes: 0,
-            thread_searches: 0,
             blends: 0,
             fit_searches: 0,
             classifications: 0,
@@ -383,7 +380,6 @@ pub(crate) fn add(delta: Counts) {
         run_on_frames,
         run_on_intersects,
         tight_boxes,
-        thread_searches,
         blends,
         fit_searches,
         classifications,
@@ -438,7 +434,6 @@ pub(crate) fn add(delta: Counts) {
         c.run_on_frames += run_on_frames;
         c.run_on_intersects += run_on_intersects;
         c.tight_boxes += tight_boxes;
-        c.thread_searches += thread_searches;
         c.blends += blends;
         c.fit_searches += fit_searches;
         c.classifications += classifications;
@@ -19724,13 +19719,12 @@ fn many_screws_design(count: usize) -> Document {
     doc
 }
 
-/// A modelled thread measures the bodies beside it once for the bodies it measured: a drive to a
-/// pose it has been at, which the cache serves, measures none again. The measurement is made
-/// where a thread is fingerprinted, keyed and has its placements read, and was made at each of
-/// them for every thread, so that a design with a thread for each screw cost its threads times its
-/// bodies on every drive, however much of it the cache served.
+/// A drive to a pose the cache serves measures no box again: a modelled thread looks at the box
+/// of every body of the model to find those standing in its own, in every state it is looked up
+/// in, and a design with a thread for each screw measured them all, for each thread, on every
+/// drive however much of it the cache served.
 #[test]
-fn a_drive_to_a_pose_the_cache_serves_measures_no_thread_neighbours_again() {
+fn a_drive_to_a_pose_the_cache_serves_measures_no_boxes_again() {
     let mut doc = Arc::new(many_screws_design(3));
     let mut model = Model::new();
     assert!(model.evaluate_shared(&doc));
@@ -19743,58 +19737,18 @@ fn a_drive_to_a_pose_the_cache_serves_measures_no_thread_neighbours_again() {
     for deg in [20.0, 45.0, 0.0, 45.0, 20.0] {
         let work = counted(|| assert!(turn_joint(&mut doc, &mut model, deg)));
         assert_eq!(work.thread_cuts, 0, "deg={deg}: {work:?}");
-        assert_eq!(work.thread_searches, 0, "deg={deg}: a pose the cache serves measures no thread's neighbours again: {work:?}");
+        assert_eq!(work.tight_boxes, 0, "deg={deg}: a pose the cache serves measures no box again: {work:?}");
         assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold_model(&doc)), "deg={deg}");
     }
 }
 
-/// What is kept of a thread's neighbour search is what the search finds afresh, for the bodies it
-/// was made for and for the bodies after they change: so the keys a thread is read by (its reads
-/// and its placement digest) are the ones the search gave before it was kept.
+/// What a thread reads beside its target is the bodies whose boxes meet the box its face naming
+/// looks at, as a fresh measurement of every body finds them, whatever happens to the bodies after
+/// their boxes were measured: one added (first, last), removed, renamed (a neighbour; the target),
+/// reordered, or given other geometry under its name.
 #[test]
-fn a_kept_neighbour_search_is_the_search_made_afresh() {
-    use super::{thread_naming_box, thread_search, with_overlapping_bodies};
-    let search_matches = |model: &Model, doc: &Document| -> usize {
-        let mut checked = 0;
-        for r in &model.results {
-            let Some(f) = doc.feature(r.id) else { continue };
-            let FeatureKind::Thread { target_bodies, modeled: true, .. } = &f.kind else { continue };
-            let mut read: Vec<usize> = target_bodies.iter().map(|n| r.state.bodies.iter().position(|b| b.name == n.as_ref()).unwrap()).collect();
-            read.sort_unstable();
-            read.dedup();
-            let fresh = with_overlapping_bodies(&r.state, read.clone(), |prev| thread_naming_box(f, prev));
-            let (first_read, first) = thread_search(&r.state, f, target_bodies).unwrap();
-            let (again_read, again) = thread_search(&r.state, f, target_bodies).unwrap();
-            assert_eq!(fresh.as_deref(), Some(&first[..]), "{}", f.name);
-            assert_eq!(&first[..], &again[..], "{}", f.name);
-            assert_eq!((&first_read, &again_read), (&read, &read));
-            checked += 1;
-        }
-        checked
-    };
-    let doc = many_screws_design(3);
-    let mut model = Model::new();
-    model.evaluate(&doc);
-    assert_eq!(search_matches(&model, &doc), 6);
-    // The plates the screws stand in thinner, a pad moved: the bodies change, the names stay.
-    let mut edited = doc.clone();
-    let plate = edited.features.iter().find(|f| f.body_names.iter().any(|n| n == "SPlate0")).map(|f| f.id).unwrap();
-    if let FeatureKind::Box { height, .. } = &mut edited.feature_mut(plate).unwrap().kind {
-        *height = "1".into();
-    }
-    model.evaluate(&edited);
-    assert_eq!(search_matches(&model, &edited), 6);
-    model.evaluate(&doc);
-    assert_eq!(search_matches(&model, &doc), 6);
-}
-
-/// The search kept for a thread is dropped when the bodies it measured change in any way that
-/// moves what it finds: a body added (first, last), removed, renamed (a neighbour; the target),
-/// reordered, or given other geometry under its name. Each time it finds what a fresh search
-/// finds, and searching another state in between does not leave a wrong one behind.
-#[test]
-fn a_kept_neighbour_search_follows_bodies_added_removed_renamed_and_reordered() {
-    use super::{thread_naming_box, thread_search, with_overlapping_bodies};
+fn what_a_thread_reads_beside_its_target_follows_bodies_added_removed_renamed_reordered_and_replaced() {
+    use super::{more, thread_naming_box, with_overlapping_bodies};
     let doc = many_screws_design(3);
     let mut model = Model::new();
     model.evaluate(&doc);
@@ -19808,66 +19762,75 @@ fn a_kept_neighbour_search_follows_bodies_added_removed_renamed_and_reordered() 
         })
         .unwrap();
     let FeatureKind::Thread { target_bodies, .. } = &f.kind else { unreachable!() };
-    let search = |st: &ModelState| thread_search(st, f, target_bodies).map(|(_, all)| all.to_vec());
-    let fresh = |st: &ModelState| {
+    let targets = |st: &ModelState| -> Option<Vec<usize>> {
         let mut read: Vec<usize> = target_bodies.iter().map(|n| st.bodies.iter().position(|b| b.name == n.as_ref())).collect::<Option<_>>()?;
         read.sort_unstable();
         read.dedup();
-        with_overlapping_bodies(st, read, |prev| thread_naming_box(f, prev))
+        Some(read)
+    };
+    // What the search finds with the boxes the bodies keep once measured.
+    let found = |st: &ModelState| with_overlapping_bodies(st, targets(st)?, |prev| thread_naming_box(f, prev));
+    // What it finds with every box measured afresh, from a body of its own.
+    let fresh = |st: &ModelState| {
+        let target = targets(st)?;
+        let boxes: Vec<_> = target
+            .iter()
+            .map(|&i| thread_naming_box(f, &ModelBody::new(String::new(), st.bodies[i].body.clone(), 0)))
+            .collect::<Option<_>>()?;
+        let mut all = target.clone();
+        for (j, b) in st.bodies.iter().enumerate() {
+            if b.body.is_mesh() || target.contains(&j) {
+                continue;
+            }
+            let near = match more::exact_box(&b.body) {
+                Some(bx) => boxes.iter().any(|bb| !more::boxes_apart(&Some(*bb), &Some(bx))),
+                None => true,
+            };
+            if near {
+                all.push(j);
+            }
+        }
+        all.sort_unstable();
+        Some(all)
     };
     let check = |label: &str, st: &ModelState| {
         let want = fresh(st);
-        assert_eq!(search(st), want, "{label}");
-        assert_eq!(search(st), want, "{label}, from what was kept");
+        assert_eq!(found(st), want, "{label}");
+        assert_eq!(found(st), want, "{label}, again");
         want
     };
     let base = (*state).clone();
     let index = |st: &ModelState, name: &str| st.bodies.iter().position(|b| b.name == name).unwrap();
-    let (screw, plate) = (index(&base, "SScrew0"), index(&base, "SPlate0"));
-    let far = index(&base, "RPlate0");
+    let (screw, plate, far) = (index(&base, "SScrew0"), index(&base, "SPlate0"), index(&base, "RPlate0"));
     let kept = check("as made", &base).unwrap();
     assert!(kept.contains(&plate) && kept.contains(&screw) && !kept.contains(&far), "{kept:?}");
 
     let mut st = base.clone();
     st.bodies.remove(plate);
-    let removed = check("neighbour removed", &st).unwrap();
-    assert_eq!(removed.len(), kept.len() - 1);
-    assert_eq!(check("as made, again", &base).as_ref(), Some(&kept));
-
+    assert_eq!(check("neighbour removed", &st).unwrap().len(), kept.len() - 1);
     for (label, at) in [("neighbour added first", 0), ("neighbour added last", base.bodies.len())] {
         let mut st = base.clone();
         let mut extra = base.bodies[plate].clone();
         extra.name = "Extra".to_owned();
         st.bodies.insert(at, extra);
-        let found = check(label, &st).unwrap();
-        assert!(found.contains(&at), "{label}: {found:?}");
-        assert_eq!(check("as made, again", &base).as_ref(), Some(&kept));
+        assert!(check(label, &st).unwrap().contains(&at), "{label}");
     }
-
     let mut st = base.clone();
     st.bodies[plate].name = "Renamed".to_owned();
     check("neighbour renamed", &st).unwrap();
     let mut st = base.clone();
     st.bodies[screw].name = "Renamed".to_owned();
     assert_eq!(check("target renamed", &st), None);
-    assert_eq!(check("as made, again", &base).as_ref(), Some(&kept));
-
     let mut st = base.clone();
     st.bodies.swap(plate, screw);
-    let swapped = check("neighbour and target swapped", &st).unwrap();
-    assert!(swapped.contains(&plate) && swapped.contains(&screw));
+    check("neighbour and target swapped", &st).unwrap();
     let mut st = base.clone();
     st.bodies.swap(plate, far);
-    let moved = check("neighbour and a far body swapped", &st).unwrap();
-    assert_ne!(moved, kept);
-    assert_eq!(check("as made, again", &base).as_ref(), Some(&kept));
-
-    // The same name over other geometry: the neighbour's body is a far plate's.
+    assert_ne!(check("neighbour and a far body swapped", &st).unwrap(), kept);
+    // The same name over other geometry: the neighbour's body is a far plate's; the target's too.
     let mut st = base.clone();
     st.bodies[plate].body = base.bodies[far].body.clone();
-    let replaced = check("neighbour's geometry replaced", &st).unwrap();
-    assert!(!replaced.contains(&plate), "{replaced:?}");
-    // And the target's own.
+    assert!(!check("neighbour's geometry replaced", &st).unwrap().contains(&plate));
     let mut st = base.clone();
     st.bodies[screw].body = base.bodies[far].body.clone();
     check("target's geometry replaced", &st);
@@ -20226,4 +20189,126 @@ fn a_drive_that_moves_a_twin_screw_beside_a_thread_matches_a_fresh_evaluation_at
         assert!(turn_joint(&mut doc, &mut model, deg), "deg={deg}: the cut makes the drive evaluate");
         twin_same(&format!("deg {deg}"), &doc, &model);
     }
+}
+
+/// Moving the part that holds the bodies beside a modelled thread leaves the thread alone: the
+/// bodies are named in the frames they are stored in, which a joint does not change, so what the
+/// thread's faces are named from is the same wherever the parts stand. Screws in the still part
+/// are threaded from the root part and stand in plates of the turned part; the joint turns, an
+/// unrelated feature is edited and the joint turns again, with another feature making each drive
+/// evaluate: no thread is cut again, and every pose is the model a fresh evaluation makes.
+#[test]
+fn moving_the_part_that_holds_the_plates_cuts_no_thread_again() {
+    let (mut doc, fixed, turned) = grounded_and_turned_parts("plates in the turned part");
+    let plate = |at: Vec3| FeatureKind::Box {
+        corner: point_expr(at),
+        length: "12".into(),
+        width: "12".into(),
+        height: "2".into(),
+        operation: Operation::NewBody,
+        centred: false,
+        turn: None,
+    };
+    for (k, x) in [300.0, 330.0].into_iter().enumerate() {
+        let (plate_name, screw_name) = (format!("Plate{k}"), format!("Screw{k}"));
+        twin_add(&mut doc, turned, plate(Vec3::new(x - 6.0, -6.0, 0.0)), &plate_name, Some(plate_name.as_str()), None);
+        twin_add(&mut doc, fixed, twin_cyl(Vec3::new(x, 0.0, -1.0), 3.0, 8.0, Operation::NewBody), &screw_name, Some(screw_name.as_str()), None);
+    }
+    let mut seed = Model::new();
+    seed.evaluate(&doc);
+    let arm = seed.state().bodies.iter().find(|b| doc.model_body_component(b) == turned).map(|b| b.name.clone()).unwrap();
+    // The root part's cut into the arm reads where the arm is: every drive evaluates.
+    let pocket = |size: &str| FeatureKind::Box {
+        corner: point_expr(Vec3::new(50.0, -103.0, 47.0)),
+        length: size.into(),
+        width: "4".into(),
+        height: "4".into(),
+        operation: Operation::Cut,
+        centred: false,
+        turn: None,
+    };
+    let cut = twin_add(&mut doc, 0, pocket("4"), "Pocket", None, Some(&arm));
+    for (k, x) in [300.0, 330.0].into_iter().enumerate() {
+        twin_add_thread(&mut doc, 0, Vec3::new(x + 3.0, 0.0, 3.0), &format!("Screw{k}"), &format!("Thread{k}"));
+    }
+    let mut doc = Arc::new(doc);
+    let mut model = Model::new();
+    let first = counted(|| assert!(model.evaluate_shared(&doc)));
+    assert_eq!(first.thread_cuts, 2, "{first:?}");
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    for deg in [20.0, 45.0] {
+        let work = counted(|| assert!(turn_joint(&mut doc, &mut model, deg)));
+        assert_eq!(work.thread_cuts, 0, "deg={deg}: {work:?}");
+        twin_same(&format!("deg {deg}"), &doc, &model);
+    }
+    // An unrelated feature edited, then the joint turned again.
+    let edited = Arc::make_mut(&mut doc);
+    if let FeatureKind::Box { length, .. } = &mut edited.feature_mut(cut).unwrap().kind {
+        *length = "5".into();
+    }
+    let work = counted(|| {
+        model.evaluate_shared(&doc);
+    });
+    assert_eq!(work.thread_cuts, 0, "the cut edited: {work:?}");
+    twin_same("the cut edited", &doc, &model);
+    for deg in [10.0, 0.0, 20.0] {
+        let work = counted(|| assert!(turn_joint(&mut doc, &mut model, deg)));
+        assert_eq!(work.thread_cuts, 0, "deg={deg}, after the edit: {work:?}");
+        twin_same(&format!("deg {deg}, after the edit"), &doc, &model);
+    }
+}
+
+/// A design with a cosmetic thread on each of many screws, edited many times, keeps nothing of its
+/// bodies once it is dropped: a cosmetic thread makes no body and reads none beside its target,
+/// and what a modelled one reads is worked out from the boxes the bodies keep, not kept itself.
+#[test]
+fn many_cosmetic_threads_edited_many_times_hold_no_body_once_the_model_is_dropped() {
+    let mut doc = Document::new("cosmetic threads");
+    let at = |k: usize| Vec3::new(20.0 * (k % 10) as f64, 20.0 * (k / 10) as f64, 0.0);
+    let mut plates = Vec::new();
+    for k in 0..100 {
+        let (plate_name, screw_name) = (format!("Plate{k}"), format!("Screw{k}"));
+        let kind = FeatureKind::Box {
+            corner: point_expr(at(k) + Vec3::new(-6.0, -6.0, 0.0)),
+            length: "12".into(),
+            width: "12".into(),
+            height: "2".into(),
+            operation: Operation::NewBody,
+            centred: false,
+            turn: None,
+        };
+        plates.push(twin_add(&mut doc, 0, kind, &plate_name, Some(plate_name.as_str()), None));
+        twin_add(&mut doc, 0, twin_cyl(at(k) + Vec3::new(0.0, 0.0, -1.0), 3.0, 8.0, Operation::NewBody), &screw_name, Some(screw_name.as_str()), None);
+    }
+    let mut seed = Model::new();
+    seed.evaluate(&doc);
+    for k in 0..100 {
+        let mut kind = marking(at(k) + Vec3::new(3.0, 0.0, 3.0));
+        if let FeatureKind::Thread { target_bodies, .. } = &mut kind {
+            *target_bodies = vec![format!("Screw{k}").as_str().into()];
+        }
+        let names = face_point_names(&doc, &seed.state(), &kind, 0).unwrap();
+        let id = twin_add(&mut doc, 0, kind, &format!("Thread{k}"), None, None);
+        doc.feature_mut(id).unwrap().face_names = names;
+    }
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    let mut seen: Vec<kernel::WeakBodyIdentity> = model.state().bodies.iter().map(|b| b.body.weak_identity()).collect();
+    for i in 0..20 {
+        let mut edited = doc.clone();
+        if let FeatureKind::Box { height, .. } = &mut edited.feature_mut(plates[(i * 7) % 100]).unwrap().kind {
+            *height = (3 + i % 3).to_string().into();
+        }
+        model.evaluate(&edited);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "edit {i}");
+        seen.extend(model.state().bodies.iter().map(|b| b.body.weak_identity()));
+        doc = edited;
+    }
+    assert!(seen.iter().any(|w| w.is_alive()));
+    drop(model);
+    drop(seed);
+    drop(doc);
+    let held = seen.iter().filter(|w| w.is_alive()).count();
+    assert_eq!(held, 0, "{held} of {} bodies are still held after the model and the design are dropped", seen.len());
 }

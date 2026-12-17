@@ -158,6 +158,9 @@ pub struct ModelBody {
     /// every pick and size (T-4536: over half a second each on a spline rim). Shared by
     /// snapshots of this geometry; the body's shape guards direct replacement.
     blend_edge_lines: Arc<OnceLock<(Body, Option<Arc<Vec<kernel::EdgeInfo>>>)>>,
+    /// The body's exact box ([`ModelBody::exact_box`]), measured once. Shared by snapshots of this
+    /// geometry; the body guards direct replacement.
+    exact: Arc<OnceLock<(Body, Option<solidcraft_geom::Aabb3>)>>,
     /// For a mirrored copy: its faces as a world state shows them, a rigid move of the source's
     /// [`placed_mesh::OppositeHand`]. Display only: the model reads the copy's own triangles.
     mirrored_mesh: Option<Arc<placed_mesh::PlacedMesh>>,
@@ -532,6 +535,7 @@ impl ModelBody {
             edge_lines: Arc::new(OnceLock::new()),
             running_on: Arc::new(std::sync::Mutex::new(None)),
             blend_edge_lines: Arc::new(OnceLock::new()),
+            exact: Arc::new(OnceLock::new()),
             mirrored_mesh: None,
             opposite_hand: Arc::new(OnceLock::new()),
             plan: Arc::new(Default::default()),
@@ -855,6 +859,15 @@ impl ModelBody {
     /// body's exact faces, so pickers ask for it only where it changes the answer).
     pub fn running_on_ready(&self) -> bool {
         self.kept_running_on().is_some()
+    }
+
+    /// The exact box of the body ([`more::exact_box`]), measured once and shared by the snapshots
+    /// of this geometry. A modelled thread looks at the box of every body of the model, in every
+    /// state it is looked up in, and a design with a thread for each screw asks for them all many
+    /// times over; a body that replaced this one's is measured on its own.
+    pub(crate) fn exact_box(&self) -> Option<solidcraft_geom::Aabb3> {
+        let (body, measured) = self.exact.get_or_init(|| (self.body.clone(), more::exact_box(&self.body)));
+        if body.same(&self.body) { *measured } else { more::exact_box(&self.body) }
     }
 
     /// The body's edges as polylines with a chord of a thousandth of its size (at least 1 µm),
@@ -7444,7 +7457,16 @@ impl Feature {
                         return None;
                     }
                     thread_target_bodies(doc, st, &self.kind).ok()??;
-                    return bodies(thread_search(st, self, target_bodies)?.1.to_vec());
+                    let mut read: Vec<usize> =
+                        target_bodies.iter().map(|n| st.bodies.iter().position(|b| b.name == n.as_ref())).collect::<Option<_>>()?;
+                    read.sort_unstable();
+                    read.dedup();
+                    // A modelled thread names its faces from the bodies standing in its box; a
+                    // cosmetic one makes no body.
+                    if matches!(self.kind, FeatureKind::Thread { modeled: true, .. }) {
+                        read = with_overlapping_bodies(st, read, |prev| thread_naming_box(self, prev))?;
+                    }
+                    return bodies(read);
                 }
                 if !no_face_names(self) {
                     return None;
@@ -7973,7 +7995,7 @@ fn naming_bounds(f: &Feature, before_body: Option<&ModelBody>, after: &ModelBody
 /// The box [`naming_bounds`] gives a Thread on the body `prev` (as it is before the thread): the
 /// body's exact box grown as far as the thread may build it up. `None` when the body has none.
 fn thread_naming_box(f: &Feature, prev: &ModelBody) -> Option<solidcraft_geom::Aabb3> {
-    let bb = more::exact_box(&prev.body)?;
+    let bb = prev.exact_box()?;
     // A shaft takes a thread whose span (its root to its major radius) it lies in, or the size of
     // the series whose major diameter is nearest it (the thread service's rule), so a modelled
     // one grows by at most the named thread's depth, or by half the step to the next size: under
@@ -8012,8 +8034,6 @@ fn with_overlapping_bodies(
     mut read: Vec<usize>,
     naming_box: impl Fn(&ModelBody) -> Option<solidcraft_geom::Aabb3>,
 ) -> Option<Vec<usize>> {
-    #[cfg(test)]
-    cost_tests::count(|c| c.thread_searches += 1);
     let boxes = read.iter().map(|&i| st.bodies.get(i).and_then(&naming_box)).collect::<Option<Vec<_>>>()?;
     let target_count = read.len();
     for (j, b) in st.bodies.iter().enumerate() {
@@ -8021,7 +8041,7 @@ fn with_overlapping_bodies(
             continue;
         }
         // The same test as [`unread_bodies_clear`]: a body without a box is taken as overlapping.
-        let near = match more::exact_box(&b.body) {
+        let near = match b.exact_box() {
             Some(bx) => boxes.iter().any(|bb| !more::boxes_apart(&Some(*bb), &Some(bx))),
             None => true,
         };
@@ -8032,80 +8052,6 @@ fn with_overlapping_bodies(
     read.sort_unstable();
     read.dedup();
     Some(read)
-}
-
-/// What a thread's search for the bodies beside it found ([`thread_search`]), with what it was
-/// made from.
-struct ThreadSearch {
-    resized: bool,
-    designation: Option<String>,
-    targets: Vec<usize>,
-    /// Each body of the state searched, by name and identity: the search measures their boxes.
-    bodies: Vec<(String, kernel::WeakBodyIdentity)>,
-    read: Arc<[usize]>,
-}
-
-/// How many states the search of one thread is kept for ([`THREAD_SEARCHES`]).
-const THREAD_SEARCHES_PER_FEATURE: usize = 16;
-
-thread_local! {
-    /// The last searches of each modelled thread, by feature: one for each of the states it was
-    /// recently looked up in (a drive back and forth between poses meets each of them again). The
-    /// search measures every body of the state against the thread's box, and a thread asks for it
-    /// when it is fingerprinted, when it is keyed, and when its placements are read: made again
-    /// each time, a design with a thread for each screw cost its threads times its bodies on every
-    /// evaluation, one served from the cache as well.
-    static THREAD_SEARCHES: std::cell::RefCell<std::collections::HashMap<u64, Vec<ThreadSearch>>> = std::cell::RefCell::default();
-}
-
-/// The bodies a modelled thread with `targets` reads in `st`: the indices of the targets, and the
-/// indices of those and of every other non-mesh body standing in the box its face naming looks at
-/// ([`with_overlapping_bodies`]), both in order; `None` when a target is missing or a box can't be
-/// told. Worked out once for the same thread over the same bodies.
-fn thread_search(st: &ModelState, f: &Feature, targets: &[crate::names::BodyName]) -> Option<(Vec<usize>, Arc<[usize]>)> {
-    let mut read: Vec<usize> = targets.iter().map(|n| st.bodies.iter().position(|b| b.name == n.as_ref())).collect::<Option<_>>()?;
-    read.sort_unstable();
-    read.dedup();
-    // What the box depends on besides the bodies ([`thread_naming_box`]).
-    let (resized, designation) = match &f.kind {
-        FeatureKind::Thread { designation, modeled: true, face_as_drawn: false, .. } => (true, designation.clone()),
-        _ => (false, None),
-    };
-    let found = THREAD_SEARCHES.with(|searches| {
-        let searches = searches.borrow();
-        searches.get(&f.id)?.iter().find_map(|s| {
-            let same = s.resized == resized
-                && s.designation == designation
-                && s.targets == read
-                && s.bodies.len() == st.bodies.len()
-                && s.bodies.iter().zip(&st.bodies).all(|((name, identity), b)| *name == b.name && identity.matches(&b.body));
-            same.then(|| s.read.clone())
-        })
-    });
-    if let Some(all) = found {
-        return Some((read, all));
-    }
-    let all: Arc<[usize]> = with_overlapping_bodies(st, read.clone(), |prev| thread_naming_box(f, prev))?.into();
-    THREAD_SEARCHES.with(|searches| {
-        let mut searches = searches.borrow_mut();
-        if searches.len() >= 1024 {
-            searches.clear();
-        }
-        let bodies = st.bodies.iter().map(|b| (b.name.clone(), b.body.weak_identity())).collect();
-        let kept = searches.entry(f.id).or_default();
-        if kept.len() >= THREAD_SEARCHES_PER_FEATURE {
-            kept.remove(0);
-        }
-        kept.push(ThreadSearch { resized, designation, targets: read.clone(), bodies, read: all.clone() });
-    });
-    Some((read, all))
-}
-
-/// The names of the bodies other than a thread's `targets` that stand in the box its face naming
-/// looks at (see [`with_overlapping_bodies`]); `None` when a target is missing or a box can't be told.
-fn thread_neighbours(st: &ModelState, f: &Feature, targets: &[crate::names::BodyName]) -> Option<Vec<String>> {
-    let (read, all) = thread_search(st, f, targets)?;
-    Some(all.iter().filter(|j| !read.contains(j)).filter_map(|&j| st.bodies.get(j).map(|b| b.name.clone())).collect())
 }
 
 /// Whether every unread non-mesh body in `bodies` is strictly outside every box in `clear_of`.
@@ -9635,20 +9581,6 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
             }
             if *operation != Operation::NewBody {
                 reads.drawn_targets(st, f);
-            }
-        }
-        // A thread's face naming looks at the bodies that stand in its target's box
-        // ([`Feature::reads`]): each is read where it is placed from the target's frame, so a
-        // neighbour that moves with the target leaves the thread alone, and one that moves
-        // against it builds it again.
-        FeatureKind::Thread { target_bodies, modeled: true, .. } if !target_bodies.is_empty() => {
-            if let Some(st) = st
-                && let Some(near) = thread_neighbours(st, f, target_bodies)
-            {
-                frame = st.body(&target_bodies[0]).map(|b| body_world(doc, b));
-                for name in near {
-                    reads.placed_body(Some(st), &name);
-                }
             }
         }
         // Joins, cuts and intersects meet their targets where those are placed (#3383).
