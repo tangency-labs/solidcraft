@@ -28,7 +28,7 @@
 use crate::blend::blend_corner::mixed::leaving;
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::error::topology::TopologyFailure;
-use crate::error::{EntityRef, Result, SolidError};
+use crate::error::{EntityRef, Failure, Result, SolidError};
 use crate::geom::attribute::{ids, Attribute, AttributeHandlers, Behavior};
 use crate::kernel::Kernel;
 use crate::math::det;
@@ -133,7 +133,16 @@ fn edge_length(b: &Brep, e: EdgeId) -> Result<Option<f64>> {
     }
     let ps = b.vertex(s)?.point;
     let pt = b.vertex(t)?.point;
-    Ok(Some(ps.distance(pt)))
+    let len = ps.distance(pt);
+    if !len.is_finite() {
+        return Err(Failure::new(
+            OP,
+            TopologyFailure::InvalidValue("edge length is not finite"),
+        )
+        .at(EntityRef::Edge(e))
+        .into_error());
+    }
+    Ok(Some(len))
 }
 
 fn planar_face_pair(b: &Brep, e: EdgeId) -> Result<Option<[FaceId; 2]>> {
@@ -198,7 +207,7 @@ fn overflowing_equal_odd_slot(
         let Some(len) = edge_length(b, edge_id)? else {
             continue;
         };
-        if len > radius + 10.0 * tol {
+        if !(len.is_finite() && len <= radius + 10.0 * tol) {
             continue;
         }
         let [p0, p1] = match slot {
@@ -568,10 +577,11 @@ pub fn mixed_saddle_plan(
             }
         }
         if reach > 0.0 {
+            let len = edge_length(b, e)?;
             let single_overflow = corners_on_odd.get(idx).copied().unwrap_or(0) == 1
                 && corners.iter().any(|c| c.odd_pick == idx && c.overflows_odd);
             if !single_overflow {
-                let fits = edge_length(b, e)?.is_some_and(|len| reach + 10.0 * tol < len);
+                let fits = len.is_some_and(|l| l.is_finite() && reach + 10.0 * tol < l);
                 if !fits {
                     if let Some(flag) = odd_consumed.get_mut(idx) {
                         *flag = true;
@@ -1058,5 +1068,12 @@ mod tests {
         let both_sizes = vec![3.5; both_ends.len()];
         let both = mixed_saddle_plan(&k, &mut b, &both_ends, &both_sizes).unwrap();
         assert!(matches!(both, MixedSaddlePlan::NotApplicable));
+
+        // A non-finite endpoint on the upright edge must return a typed refusal naming that edge.
+        b.vertex_mut(bot_corner).unwrap().point.z = f64::NAN;
+        let err = mixed_saddle_plan(&k, &mut b, &inc, &[3.5, 3.5, 3.5])
+            .err()
+            .expect("non-finite edge length must be refused");
+        assert_eq!(err.entity(), Some(crate::error::EntityRef::Edge(upright)));
     }
 }
