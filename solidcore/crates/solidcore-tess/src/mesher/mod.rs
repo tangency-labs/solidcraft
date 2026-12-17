@@ -3723,8 +3723,7 @@ fn cap_fan(
     // exactly once: a triangle turning the other way (a run bending toward the ring past what its
     // share of the ring can see) means an overlap, and the cap is not fanned. A step between two
     // copies has no area in 3D and is left out of the plan, so where one turns the other way the
-    // overlap is only of the step itself, between two copies within the reach of the pole: the
-    // triangles that remain still cover the cap in 3D once.
+    // overlap is limited to that step, within the reach of the pole.
     let polygon: Vec<usize> = ring
         .iter()
         .copied()
