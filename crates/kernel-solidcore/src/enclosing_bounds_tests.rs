@@ -1,5 +1,7 @@
 //! [`Body::enclosing_bounds`]: a box known without measuring the exact one holds it.
 
+use solidcore_ops::record_bounds::{control_box, enclosing_bounds};
+
 use super::*;
 use crate::{BoolOp, boolean, box_solid, cylinder, decode_native_body, encode_native_body, sphere, torus, transform_matrix};
 
@@ -78,11 +80,9 @@ fn mesh_enclosing_bounds_caches_exact_bounds() {
     assert_eq!(enc, m.exact_bounds().unwrap());
 }
 
-/// The box of a face's stored net ([`surface_hull`]).
+/// The box of a face's stored net.
 fn net_hull(face: &brep::Face) -> Aabb3 {
-    let mut h = Aabb3::EMPTY;
-    surface_hull(face.nurbs.as_ref().expect("a net"), face.domain, &mut h).expect("a valid net");
-    h
+    control_box(face.nurbs.as_ref().expect("a net")).expect("a valid net")
 }
 
 /// A procedural blend's surface lies within its definition's bound of its net, not on it: the box
@@ -98,7 +98,7 @@ fn a_procedural_blends_box_takes_in_its_bound() {
     let rounded = crate::fillet(&tee, &[Vec3::new(4.0, 0.0, 13.0)], 1.0).unwrap();
     let mut record = rounded.record().clone();
     // As built: a box is proved, and it holds the exact one.
-    let built = record_enclosure(&record).expect("a box is proved");
+    let built = enclosing_bounds(&record).expect("a box is proved");
     assert!(holds(&built, &rounded.exact_bounds().unwrap()));
     let set = |record: &mut Brep, bound: f64| -> Option<Aabb3> {
         let mut hull = None;
@@ -114,10 +114,10 @@ fn a_procedural_blends_box_takes_in_its_bound() {
     };
     // Far past the body, so that nothing else in the box covers it.
     let hull = set(&mut record, 50.0).expect("a procedural blend");
-    let grown = record_enclosure(&record).expect("a box is proved");
+    let grown = enclosing_bounds(&record).expect("a box is proved");
     assert!(holds(&grown, &hull.inflated(50.0)), "{grown:?} holds {hull:?} grown by 50");
     set(&mut record, f64::NAN);
-    assert_eq!(record_enclosure(&record), None, "no bound, no box");
+    assert_eq!(enclosing_bounds(&record), None, "no bound, no box");
 }
 
 /// So does a screw-swept wall's.
@@ -135,6 +135,6 @@ fn a_screw_sweeps_box_takes_in_its_bound() {
         }
     }
     let hull = hull.expect("a swept wall by its definition");
-    let grown = record_enclosure(&record).expect("a box is proved");
+    let grown = enclosing_bounds(&record).expect("a box is proved");
     assert!(holds(&grown, &hull.inflated(50.0)), "{grown:?} holds {hull:?} grown by 50");
 }

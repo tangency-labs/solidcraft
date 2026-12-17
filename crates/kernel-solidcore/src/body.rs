@@ -3318,12 +3318,12 @@ impl Body {
 
     /// Two boxes, one of which holds every point [`Body::edges`] and [`Body::edge_polylines`]
     /// give, up to the rounding of evaluating them, read from the record's curves without
-    /// sampling them or moving the record (#28212; `record_edge_bounds` says why a record's box
+    /// sampling them or moving the record (#28212; `record_bounds::edge_bounds` says why a record's box
     /// holds them). The same box twice, but for a body placed lazily and not moved yet: its edges
     /// are then its part's moved by the placement (a circle's frame made orthonormal again, which
     /// the part's box allows for), in the part's box moved by it, or the part's own, in the
     /// part's box, should the move fail; the record is not moved for either. `None` where no box
-    /// is proved: a mesh body, a body another kernel holds, and the curves `record_edge_bounds`
+    /// is proved: a mesh body, a body another kernel holds, and the curves `record_bounds::edge_bounds`
     /// refuses. A body with no edge has empty boxes.
     pub fn edge_point_bounds(&self) -> Option<[Aabb3; 2]> {
         if self.mesh.is_some() {
@@ -3332,7 +3332,7 @@ impl Body {
         match &self.record {
             RecordCell::Held(_) => None,
             RecordCell::Moved(lazy) if lazy.made.get().is_none() => {
-                let part = record_edge_bounds(lazy.source())?;
+                let part = solidcore_ops::record_bounds::edge_bounds(lazy.source())?;
                 if part.is_empty() {
                     return Some([part, part]);
                 }
@@ -3341,14 +3341,14 @@ impl Body {
                         .ok()?;
                 Some([Aabb3 { min: v3(lo), max: v3(hi) }, part])
             }
-            RecordCell::Ready(_) | RecordCell::Moved(_) => record_edge_bounds(self.record()).map(|b| [b, b]),
+            RecordCell::Ready(_) | RecordCell::Moved(_) => solidcore_ops::record_bounds::edge_bounds(self.record()).map(|b| [b, b]),
         }
     }
 
     /// A box that holds the body's exact box ([`Body::exact_bounds`]), known without measuring
     /// it: the exact box itself when it is known (measured, a mesh body's, another kernel's), else
-    /// one proved from the record without building its kernel form ([`record_enclosure`]). For a
-    /// body placed lazily and not moved yet, its part's box (measured or proved) moved by the
+    /// one proved from the record without building its kernel form
+    /// ([`solidcore_ops::record_bounds::enclosing_bounds`]). For a body placed lazily and not moved yet, its part's box (measured or proved) moved by the
     /// placement; the record is not moved (this does not cover [`LazyMove::record`]'s last resort
     /// of keeping the unmoved source record when both `moved` and `mapped` fail, as
     /// [`Body::outline_bounds`] assumes too). `None` where no box is proved. A query about a point
@@ -3364,23 +3364,14 @@ impl Body {
         if let Some(b) = self.cached_bounds() {
             return Some(b);
         }
-        let b = match &self.record {
-            RecordCell::Held(_) => return None,
+        match &self.record {
+            RecordCell::Held(_) => None,
             RecordCell::Moved(lazy) if lazy.made.get().is_none() => {
                 let measured = lazy.source_bounds().lock().ok().and_then(|g| *g);
-                let part = match measured {
-                    Some(b) => b.inflated(record_slack(lazy.source(), &b)),
-                    None => record_enclosure(lazy.source())?,
-                };
-                let (lo, hi) =
-                    solidcore_ops::affine::transformed_box(&lazy.matrix, [part.min.x, part.min.y, part.min.z], [part.max.x, part.max.y, part.max.z])
-                        .ok()?;
-                let moved = Aabb3 { min: v3(lo), max: v3(hi) };
-                moved.inflated(record_slack(lazy.source(), &moved))
+                solidcore_ops::record_bounds::placed_enclosing_bounds(lazy.source(), measured, &lazy.matrix)
             }
-            RecordCell::Ready(_) | RecordCell::Moved(_) => record_enclosure(self.record())?,
-        };
-        (!b.is_empty() && b.min.is_finite() && b.max.is_finite()).then_some(b)
+            RecordCell::Ready(_) | RecordCell::Moved(_) => solidcore_ops::record_bounds::enclosing_bounds(self.record()),
+        }
     }
 
     /// The box of a body another kernel holds: the one kept for it, else the one its kernel gives
@@ -6465,196 +6456,6 @@ fn record_outline(record: &Brep) -> Aabb3 {
         curve_hull(e.parameters(), e.interval, &mut b);
     }
     b
-}
-
-/// The box of every point [`edge_points`] samples a record's edges at ([`Body::edge_point_bounds`]):
-/// each edge's curve (`parameters()`, as it samples it) at parameters within its interval,
-/// evaluated by `CurveEval::point`. `None` when an edge's curve gives no such box, or a number in
-/// it is not finite.
-///
-/// Why it holds them, in exact arithmetic (the rounding of the evaluation is the caller's margin):
-/// - a line, `start + (end - start) t`: each coordinate runs between its values at the
-///   interval's ends;
-/// - a circle or an ellipse, `origin + r0 cos t x + r1 sin t y`: coordinate `i` is within
-///   `|x_i| |r0| + |y_i| |r1|` of the origin's, and within `max(|r0|, |r1|)` once its axes are
-///   orthonormal (a rigid move makes them so: [`crate::placement::moved`]); the box takes the
-///   larger of the two;
-/// - a polyline: on a segment between two of its points, or its first or last point;
-/// - a spline: with the interval within its domain `[knots[p], knots[n]]` (degree `p` at least
-///   1, `n` points, knots finite and not decreasing) the basis functions there are at least zero
-///   and sum to one, and with every weight above zero each point is a convex combination of the
-///   control points (their homogeneous coordinates divided by their weights). An interval past
-///   the domain (where it continues as its end span's polynomial) or a weight that is not above
-///   zero gives no box;
-/// - an intersection curve is solved off its leader, by any amount: no box.
-fn record_edge_bounds(record: &Brep) -> Option<Aabb3> {
-    let mut b = Aabb3::EMPTY;
-    for e in &record.edges {
-        edge_curve_bounds(e.parameters(), e.interval, &mut b)?;
-    }
-    Some(b)
-}
-
-/// A box holding every point of a record's vertices, edges and faces, so its exact box (the
-/// extrema of each on its exact curve or surface), proved from the record alone
-/// ([`Body::enclosing_bounds`]): its vertices, its edges' box ([`record_edge_bounds`]) and, for each
-/// face, a box holding what its surface reaches past its edges ([`face_reach`]), grown by
-/// [`record_slack`]. `None` where an edge or a face is not bounded so, or a number is not finite.
-fn record_enclosure(record: &Brep) -> Option<Aabb3> {
-    let mut b = record_edge_bounds(record)?;
-    for v in &record.vertices {
-        hold_point(&mut b, v3(v.point))?;
-    }
-    for f in &record.faces {
-        face_reach(f, &mut b)?;
-    }
-    if b.is_empty() {
-        return None;
-    }
-    Some(b.inflated(record_slack(record, &b)))
-}
-
-/// How far a record's exact box may stand past the box of its exact curves and surfaces: four
-/// times its largest tolerance (a face is trimmed by curves in its own parameters, which lie
-/// within its edges' tolerance of the edges), and a millionth of the box's reach from the origin
-/// and of its size, for the rounding of the kernel's extrema and of a move.
-fn record_slack(record: &Brep, b: &Aabb3) -> f64 {
-    let tol = record.vertices.iter().map(|v| v.tolerance).chain(record.edges.iter().map(|e| e.tolerance)).fold(record.tolerance, f64::max);
-    let mut origin = Aabb3::EMPTY;
-    origin.add(Vec3::new(0.0, 0.0, 0.0));
-    4.0 * tol.max(0.0) + 1e-6 * (1.0 + b.union(&origin).diagonal())
-}
-
-/// Grows `b` by a box holding the points of `face` that the box of its edges may not hold
-/// ([`record_enclosure`]). Why it holds them, in exact arithmetic:
-/// - a face on a plane lies within the hull of its edges;
-/// - a face on a cylinder or a cone too: its surface is a straight line along `v` at each `u`, and
-///   at each `u` the face spans pieces of that line whose ends lie on its edges (or are its
-///   apex, a vertex);
-/// - a face on a sphere or a ball patch lies in the sphere's box, and one on a torus in the box of
-///   the sphere about its centre with the radii's sum for radius;
-/// - a face on a spline, with its domain within the knots' (degree at least 1, knots finite and
-///   not decreasing) and every weight above zero, is a convex combination of the control points
-///   there;
-/// - a face with a stored NURBS form (`face.nurbs`, including a procedural blend or sweep) lies
-///   within the net's hull grown by the definition's stored deviation bound
-///   ([`crate::cylinder_clear::face_nurbs_extra_bound`]); `None` when the bound is not stored
-///   (such as a blend offset), which falls back to measuring the exact box.
-///
-/// A revolution, or a blend or a sweep without a NURBS form, or a spline that fails those checks
-/// gives no box.
-fn face_reach(face: &brep::Face, b: &mut Aabb3) -> Option<()> {
-    if let Some(form) = &face.nurbs {
-        let extra = crate::cylinder_clear::face_nurbs_extra_bound(&face.surface)?;
-        let mut hull = Aabb3::EMPTY;
-        surface_hull(form, face.domain, &mut hull)?;
-        let grown = hull.inflated(extra);
-        hold_point(b, grown.min)?;
-        return hold_point(b, grown.max);
-    }
-    match &face.surface {
-        Surface::Plane { .. } | Surface::PlaneThrough { .. } | Surface::Cylinder { .. } | Surface::Cone { .. } => Some(()),
-        Surface::Sphere { frame, radius } => hold_ball(b, frame.origin, *radius),
-        Surface::BallPatch { center, radius } => hold_ball(b, *center, *radius),
-        Surface::Torus { frame, major_radius, minor_radius, .. } => hold_ball(b, frame.origin, major_radius.abs() + minor_radius.abs()),
-        Surface::Spline { .. } | Surface::RationalSpline { .. } => surface_hull(&face.surface, face.domain, b),
-        Surface::PlacedRevolution { .. } | Surface::Blend { .. } | Surface::Sweep { .. } => None,
-    }
-}
-
-/// Grows `b` by the box of the ball of `radius` about `center` ([`face_reach`]).
-fn hold_ball(b: &mut Aabb3, center: [f64; 3], radius: f64) -> Option<()> {
-    let r = radius.abs();
-    if !r.is_finite() {
-        return None;
-    }
-    let reach = Vec3::new(r, r, r);
-    hold_point(b, v3(center) - reach)?;
-    hold_point(b, v3(center) + reach)
-}
-
-/// Grows `b` by the control points of a spline surface over `domain` (`[[u0, u1], [v0, v1]]`),
-/// as [`face_reach`] says; `None` for any other surface, or one that fails its checks.
-fn surface_hull(surface: &Surface, [[u0, u1], [v0, v1]]: [[f64; 2]; 2], b: &mut Aabb3) -> Option<()> {
-    let (u_knots, v_knots, rows, columns, equal_rows) = match surface {
-        Surface::Spline { u_knots, v_knots, points } => {
-            let cols = points.first().map(Vec::len)?;
-            (u_knots, v_knots, points.len(), cols, points.iter().all(|row| row.len() == cols))
-        }
-        Surface::RationalSpline { u_knots, v_knots, homogeneous } => {
-            let cols = homogeneous.first().map(Vec::len)?;
-            (u_knots, v_knots, homogeneous.len(), cols, homogeneous.iter().all(|row| row.len() == cols))
-        }
-        _ => return None,
-    };
-    if !equal_rows || !(u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite()) {
-        return None;
-    }
-    within_knots(u_knots, rows, u0.min(u1), u0.max(u1))?;
-    within_knots(v_knots, columns, v0.min(v1), v0.max(v1))?;
-    let hull = crate::cylinder_clear::nurbs_surface_aabb(surface)?;
-    hold_point(b, hull.min)?;
-    hold_point(b, hull.max)
-}
-
-/// Grows `b` by a box holding `c` at parameters within `interval` ([`record_edge_bounds`]).
-fn edge_curve_bounds(c: &Curve, [t0, t1]: [f64; 2], b: &mut Aabb3) -> Option<()> {
-    if !(t0.is_finite() && t1.is_finite()) {
-        return None;
-    }
-    let (lo, hi) = (t0.min(t1), t0.max(t1));
-    match c {
-        Curve::Line { start, end } => {
-            let (s, d) = (v3(*start), v3(*end) - v3(*start));
-            hold_point(b, s + d * lo)?;
-            hold_point(b, s + d * hi)
-        }
-        Curve::Circle { frame, radius } => hold_conic(b, frame, [*radius, *radius]),
-        Curve::Ellipse { frame, radii } => hold_conic(b, frame, *radii),
-        Curve::Polyline { points } => points.iter().try_for_each(|p| hold_point(b, v3(*p))),
-        Curve::Spline { knots, points } => {
-            within_knots(knots, points.len(), lo, hi)?;
-            points.iter().try_for_each(|p| hold_point(b, v3(*p)))
-        }
-        Curve::RationalSpline { knots, homogeneous } => {
-            within_knots(knots, homogeneous.len(), lo, hi)?;
-            homogeneous.iter().try_for_each(|h| {
-                let w = h[3];
-                if !(w > 0.0) {
-                    return None;
-                }
-                hold_point(b, Vec3::new(h[0] / w, h[1] / w, h[2] / w))
-            })
-        }
-        Curve::SurfaceIntersection { .. } => None,
-    }
-}
-
-/// Grows `b` by `p`; `None` for a point that is not finite.
-fn hold_point(b: &mut Aabb3, p: Vec3) -> Option<()> {
-    if !p.is_finite() {
-        return None;
-    }
-    b.add(p);
-    Some(())
-}
-
-/// Grows `b` by the box of a conic on `frame` with radii `r0` and `r1` ([`record_edge_bounds`]).
-fn hold_conic(b: &mut Aabb3, frame: &brep::Frame, [r0, r1]: [f64; 2]) -> Option<()> {
-    let ([x0, x1, x2], [y0, y1, y2]) = (frame.x_axis, frame.y_axis);
-    let round = r0.abs().max(r1.abs());
-    let half = |x: f64, y: f64| (x.abs() * r0.abs() + y.abs() * r1.abs()).max(round);
-    let reach = Vec3::new(half(x0, y0), half(x1, y1), half(x2, y2));
-    hold_point(b, v3(frame.origin) - reach)?;
-    hold_point(b, v3(frame.origin) + reach)
-}
-
-/// `Some` when `[lo, hi]` lies within the domain `[knots[p], knots[n]]` of a spline with `n`
-/// points, its degree `p` at least 1 and its knots finite and not decreasing.
-fn within_knots(knots: &[f64], n: usize, lo: f64, hi: f64) -> Option<()> {
-    let p = knots.len().checked_sub(n + 1).filter(|&p| p >= 1)?;
-    let rising = knots.iter().all(|k| k.is_finite()) && knots.windows(2).all(|w| matches!(w, [a, b] if a <= b));
-    (rising && *knots.get(p)? <= lo && hi <= *knots.get(n)?).then_some(())
 }
 
 /// solidcore-ops' error of a query: an argument it refuses is the caller's input, anything else

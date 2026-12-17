@@ -2,8 +2,8 @@
 //! surfaces and edges (never its mesh): the proof a hole callout takes to skip measuring the
 //! material in a hole's space (`solidcraft-doc`, `drawing::hole_callout`).
 
+use solidcore_ops::record_bounds::{control_box, stored_form_bound};
 use solidcore_record::Vec3;
-use solidcore_record::brep::blend::BlendDefinition;
 use solidcore_record::brep::{Brep, Curve, Face, Loop, Surface};
 use solidcraft_geom::Aabb3;
 
@@ -299,66 +299,6 @@ fn aabb_clear_of_run_on(aabb: Aabb3, extra_bound: f64, record_tol: f64, col: &Ru
     top_dot.is_finite() && top_dot <= col.plane_limit
 }
 
-/// Extra deviation bound between a face's stored `nurbs` net and its procedural definition, or
-/// `None` when the net's deviation is not directly stored on the record.
-pub(crate) fn face_nurbs_extra_bound(surface: &Surface) -> Option<f64> {
-    match surface {
-        Surface::Blend { definition } => match definition.as_ref() {
-            BlendDefinition::ExactRound(_) => Some(0.0),
-            BlendDefinition::Procedural(r) if r.bound.is_finite() && r.bound >= 0.0 => Some(r.bound),
-            BlendDefinition::Offset(r) if r.bound.is_finite() && r.bound >= 0.0 => Some(r.bound),
-            _ => None,
-        },
-        Surface::Sweep { definition } => (definition.bound.is_finite() && definition.bound >= 0.0).then_some(definition.bound),
-        _ => Some(0.0),
-    }
-}
-
-/// Certified convex-hull AABB of a B-spline or positive-weight rational B-spline surface.
-pub(crate) fn nurbs_surface_aabb(surface: &Surface) -> Option<Aabb3> {
-    let mut bb = Aabb3::EMPTY;
-    match surface {
-        Surface::Spline { points, .. } => {
-            if points.is_empty() {
-                return None;
-            }
-            for row in points {
-                if row.is_empty() {
-                    return None;
-                }
-                for &[x, y, z] in row {
-                    if !(x.is_finite() && y.is_finite() && z.is_finite()) {
-                        return None;
-                    }
-                    bb.add(Vec3::new(x, y, z));
-                }
-            }
-        }
-        Surface::RationalSpline { homogeneous, .. } => {
-            if homogeneous.is_empty() {
-                return None;
-            }
-            for row in homogeneous {
-                if row.is_empty() {
-                    return None;
-                }
-                for &[xw, yw, zw, w] in row {
-                    if !(xw.is_finite() && yw.is_finite() && zw.is_finite() && w.is_finite() && w > 0.0) {
-                        return None;
-                    }
-                    let p = Vec3::new(xw / w, yw / w, zw / w);
-                    if !vec3_finite(p) {
-                        return None;
-                    }
-                    bb.add(p);
-                }
-            }
-        }
-        _ => return None,
-    }
-    (!bb.is_empty() && vec3_finite(bb.min) && vec3_finite(bb.max)).then_some(bb)
-}
-
 /// Certified AABB of a 3D record curve over `interval`.
 fn curve_aabb(curve: &Curve, interval: [f64; 2], depth: usize) -> Option<Aabb3> {
     if depth > 4 {
@@ -566,8 +506,8 @@ fn face_clear_of_run_on(record: &Brep, face: &Face, col: &RunOnColumn) -> bool {
     }
     // 2. Certified NURBS control-point convex-hull AABB (covers blends, fillets, sweeps,
     // splines, and analytic faces that carry a NURBS form).
-    if let Some(extra) = face_nurbs_extra_bound(&face.surface)
-        && let Some(bb) = face.nurbs.as_ref().and_then(nurbs_surface_aabb).or_else(|| nurbs_surface_aabb(&face.surface))
+    if let Some(extra) = stored_form_bound(&face.surface)
+        && let Some(bb) = face.nurbs.as_ref().and_then(control_box).or_else(|| control_box(&face.surface))
         && aabb_clear_of_run_on(bb, extra, record.tolerance, col)
     {
         return true;
