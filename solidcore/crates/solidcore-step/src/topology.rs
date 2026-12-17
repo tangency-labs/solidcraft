@@ -734,13 +734,15 @@ fn read_at_joined<'a>(
     b.asm.beside = beside;
     // The file's faces, edges, vertices and their geometry read into the builder.
     let (ids, kind) = item_shells(ex, item)?;
-    let mut shells = Vec::with_capacity(ids.len());
     let mut skipped = false;
-    for s in ids {
-        let (faces, any) = b.shell(s, left_out)?;
-        skipped |= any;
-        shells.push(faces);
-    }
+    let shells = ids
+        .into_iter()
+        .map(|s| {
+            let (faces, any) = b.shell(s, left_out)?;
+            skipped |= any;
+            Ok(faces)
+        })
+        .collect::<R<Vec<_>>>()?;
     let solid = b.finish(item, name, shells, if skipped || sheets { Kind::Open { voids: kind == Kind::Voids, outer: true } } else { kind }, joined);
     if solidcore_ops::cancel::is_cancelled() {
         return Err("STEP import cancelled".into());
