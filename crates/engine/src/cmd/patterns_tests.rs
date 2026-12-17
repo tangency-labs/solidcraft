@@ -8055,6 +8055,93 @@ fn a_name_freed_by_a_remove_and_taken_again_agrees_between_the_session_and_a_rep
     assert_eq!(names(&s), names(&fresh));
 }
 
+/// The body at `(x, y)`, by its name.
+fn name_at(s: &Session, x: i64, y: i64) -> Option<String> {
+    s.model.state().bodies.iter().find(|b| body_centre(s, &b.name) == Some((x, y))).map(|b| b.name.clone())
+}
+
+#[test]
+fn a_later_pattern_asking_for_a_name_a_dormant_copy_held_takes_it_and_says_so() {
+    let mut s = pin_rows("3");
+    run(&mut s, "body.rename", json!({"body":"pin (3)","name":"Top"}));
+    run(&mut s, "parameters.change", json!({"name":"k","expression":"2"}));
+    let made = run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"bodies":["pin"],"count1":2,"spacing1":"3 mm","dir1":[0,1,0],"body_name":"Top"}),
+    )["feature"]
+        .as_u64()
+        .unwrap();
+    run(&mut s, "solid.move", json!({"bodies":["Top"],"translate":[0,0,50]}));
+    assert_eq!(body_centre(&s, "Top"), Some((0, 3)));
+    run(&mut s, "parameters.change", json!({"name":"k","expression":"3"}));
+    assert_eq!(body_centre(&s, "Top"), Some((0, 3)), "the later pattern keeps the name it asked for");
+    assert_eq!(body_z(&s, "Top"), Some(52), "and its Move still lifts its copy");
+    assert!(name_at(&s, 10, 0).is_some_and(|n| n.starts_with("pin (")), "{:?}", name_at(&s, 10, 0));
+    assert!(warning_of(&s, made).is_some_and(|w| w.contains("Top")), "{:?}", warning_of(&s, made));
+}
+
+#[test]
+fn a_name_a_pattern_copy_holds_the_whole_time_stays_with_it_against_a_later_step() {
+    let mut s = pin_rows("3");
+    run(&mut s, "body.rename", json!({"body":"pin (3)","name":"Top"}));
+    run(&mut s, "solid.cylinder", json!({"base":[30,4,-2],"diameter":1.5,"height":8,"operation":"new","body_name":"Top"}));
+    assert_eq!(name_at(&s, 10, 0).as_deref(), Some("Top"), "the first holder keeps the name");
+    assert_eq!(name_at(&s, 30, 4).as_deref(), Some("Body1"));
+    let fresh = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(name_at(&fresh, 10, 0).as_deref(), Some("Top"));
+}
+
+#[test]
+fn a_displaced_copy_is_numbered_after_its_own_source() {
+    let mut s = pin_rows("3");
+    run(&mut s, "body.rename", json!({"body":"peg (3)","name":"Top"}));
+    run(&mut s, "parameters.change", json!({"name":"k","expression":"2"}));
+    run(&mut s, "solid.cylinder", json!({"base":[30,4,-2],"diameter":1.5,"height":8,"operation":"new","body_name":"Top"}));
+    run(&mut s, "parameters.change", json!({"name":"k","expression":"3"}));
+    assert_eq!(name_at(&s, 30, 4).as_deref(), Some("Top"));
+    assert!(name_at(&s, 10, -4).is_some_and(|n| n.starts_with("peg (")), "{:?}", name_at(&s, 10, -4));
+}
+
+#[test]
+fn deleting_the_step_that_claimed_a_name_gives_it_back_to_the_copy_without_a_note() {
+    let mut s = pin_rows("3");
+    run(&mut s, "body.rename", json!({"body":"pin (3)","name":"Top"}));
+    run(&mut s, "parameters.change", json!({"name":"k","expression":"2"}));
+    run(&mut s, "solid.cylinder", json!({"name":"Asker","base":[30,4,-2],"diameter":1.5,"height":8,"operation":"new","body_name":"Top"}));
+    run(&mut s, "parameters.change", json!({"name":"k","expression":"3"}));
+    assert_eq!(name_at(&s, 30, 4).as_deref(), Some("Top"));
+    run(&mut s, "timeline.delete", json!({"feature":"Asker"}));
+    assert_eq!(name_at(&s, 10, 0).as_deref(), Some("Top"), "the copy has its name back");
+    let noted: Vec<_> = s.doc.features.iter().filter_map(|f| warning_of(&s, f.id)).collect();
+    assert!(noted.is_empty(), "{noted:?}");
+}
+
+#[test]
+fn a_claim_is_kept_when_the_design_is_saved_and_opened() {
+    let mut s = pin_rows("3");
+    run(&mut s, "body.rename", json!({"body":"pin (3)","name":"Top"}));
+    run(&mut s, "parameters.change", json!({"name":"k","expression":"2"}));
+    run(&mut s, "solid.cylinder", json!({"base":[30,4,-2],"diameter":1.5,"height":8,"operation":"new","body_name":"Top"}));
+    run(&mut s, "parameters.change", json!({"name":"k","expression":"3"}));
+    let fresh = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(name_at(&fresh, 30, 4).as_deref(), Some("Top"), "the same owner after opening");
+}
+
+#[test]
+fn renaming_a_body_to_a_name_a_dormant_copy_holds_claims_it_and_another_name_does_not() {
+    let mut s = pin_rows("3");
+    run(&mut s, "body.rename", json!({"body":"pin (3)","name":"Top"}));
+    run(&mut s, "parameters.change", json!({"name":"k","expression":"2"}));
+    run(&mut s, "solid.cylinder", json!({"base":[30,4,-2],"diameter":1.5,"height":8,"operation":"new"}));
+    run(&mut s, "body.rename", json!({"body":"Body1","name":"Top"}));
+    run(&mut s, "parameters.change", json!({"name":"k","expression":"3"}));
+    assert_eq!(name_at(&s, 30, 4).as_deref(), Some("Top"));
+    run(&mut s, "body.rename", json!({"body":"Top","name":"Lid"}));
+    assert_eq!(name_at(&s, 30, 4).as_deref(), Some("Lid"));
+    assert_eq!(name_at(&s, 10, 0).as_deref(), Some("Top"), "a changed name takes no claim along");
+}
+
 #[test]
 fn pattern_member_numbers_start_with_two_in_every_command() {
     for (command, params) in [
