@@ -700,7 +700,16 @@ pub fn shell_with(
                 return Ok(Err(e));
             }
         }
+        // (solidcraft#29727) an inward wall with no face open bounds a cavity of its own, a
+        // region more than the solid had: without one the offset's walls were lost
+        let closed_inset = thickness < 0.0 && open.is_empty() && expect.solid();
+        let regions = b.regions().iter().count();
         match shell_brep_full(k, b, thickness, &open) {
+            Ok(made) if closed_inset && made.regions().iter().count() <= regions => {
+                Ok(Err(Error::Internal(
+                    "SmApiShellBrepFull: the closed shell came out with no cavity".into(),
+                )))
+            }
             Ok(made) => match contract {
                 Contract::Proved => replace_keeping(k, b, made, expect, kept),
                 Contract::Closed => replace_closed(k, b, made, expect),
@@ -1410,6 +1419,9 @@ pub fn draft_with(
             return Ok(Err(Error::Argument));
         }
         complete_uv_trims(k, b)?;
+        // (solidcraft#33728) the lumps the draft does not touch: apart for the draft, joined
+        // back after, so a side drafted into another lump makes one solid with it
+        let rest = solidcore::offset::offset_faces::lumps::other_lumps_apart(k, b, &picked)?;
         let mut surfaces = Vec::new();
         for &f in &picked {
             match draft_surface(k, b, f, &the_draft) {
@@ -1483,7 +1495,13 @@ pub fn draft_with(
         if !moved_faces(b)? {
             return Ok(Err(Error::NoEffect));
         }
-        let drafted = std::mem::take(b);
+        let mut drafted = std::mem::take(b);
+        if let Some(rest) = rest {
+            drafted = match solidcore::boolean::api_brep::boolean_union(k, drafted, rest) {
+                Ok(joined) => joined,
+                Err(e) => return Ok(Err(status(e, &in_order(order)))),
+            };
+        }
         Ok(
             finish_under(k, drafted, expect, contract)?.map(|(r, outward)| {
                 *b = r;

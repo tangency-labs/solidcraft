@@ -2220,6 +2220,32 @@ mod tests {
         assert!(flat.iter().all(|n| n.get("matrix").is_none() && n["name"] != "Bracket:1"), "{flat:?}");
     }
 
+    /// #31153: the STEP tile keeps `:1`, `:2` occurrence suffixes by default; with
+    /// `step_export_instance_suffix` off it writes clean base occurrence names.
+    #[test]
+    fn the_step_tile_follows_the_instance_suffix_preference() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("component.create", serde_json::json!({"name":"Bracket"})).unwrap();
+        h.app.run("solid.box", serde_json::json!({"length":10,"width":12,"height":14})).unwrap();
+        h.app.run("component.activate", serde_json::json!({"component":"root"})).unwrap();
+        h.app.run("occurrence.copy", serde_json::json!({"component":"Bracket","translate":[0,40,0]})).unwrap();
+        let export_step = |h: &mut crate::scenario::Harness| -> String {
+            h.app.home.show(0);
+            click_file(h, "home:export");
+            click_file(h, "home:export:step");
+            h.settle();
+            std::fs::read_to_string(h.dir.join(format!("{}.step", h.app.session.doc.name))).unwrap()
+        };
+        assert!(h.app.preferences.step_export_instance_suffix, "on by default");
+        let with_suffix = export_step(&mut h);
+        assert!(with_suffix.contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE('Bracket:1','Bracket:1',"), "{with_suffix}");
+        assert!(with_suffix.contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE('Bracket:2','Bracket:2',"), "{with_suffix}");
+        h.app.preferences.step_export_instance_suffix = false;
+        let clean = export_step(&mut h);
+        assert_eq!(clean.matches("NEXT_ASSEMBLY_USAGE_OCCURRENCE('Bracket','Bracket',").count(), 2, "{clean}");
+        assert!(!clean.contains("Bracket:1") && !clean.contains("Bracket:2"), "{clean}");
+    }
+
     #[test]
     fn file_view_recovery_reuses_dirty_design_protection_and_keeps_the_entry() {
         let mut h = crate::scenario::Harness::new();

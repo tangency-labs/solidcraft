@@ -285,25 +285,50 @@ fn two_parabola_sheet(k: &mut Kernel, heights: [f64; 2]) -> Brep {
     b
 }
 
-/// T-5017: a fold refusal names the first folding face's own least radius as the bound the wall
-/// must be under, a true bound however loose, without searching the other faces for a smaller
-/// one. Two strips fold at t11 towards their centres: the first found (apex radius 10, the
-/// `parabola_fold` test's) and the one after it (apex radius 50 / 20 = 2.5). The refusal names the
-/// first, 10: every wall at or past 2.5 folds on the second, so "thinner than 10" holds.
+/// T-5017: a fold refusal names the least largest wall over every face the offset offsets, not
+/// the first folding face's. Two strips fold at t11 towards their centres, the first found (apex
+/// radius 10, the `parabola_fold` test's) and the one after it (apex radius 50 / 20 = 2.5): the
+/// wall that works on both is under 2.5, and the refusal names that face. Under the bound it names
+/// the wall builds (2.4), and a wall under the first strip's 10 but over 2.5 (3) folds the
+/// second: naming 10 would send the user to a wall that is refused again.
 #[test]
-fn a_fold_names_the_first_folding_faces_bound() {
-    let mut k = Kernel::default();
-    let sheet = two_parabola_sheet(&mut k, [5.0, 20.0]);
-    let faces = sheet.face_list().to_vec();
-    assert_eq!(faces.len(), 2);
-    let err = thicken(&mut k, sheet, 11.0).unwrap_err();
-    let Some(&Reason::Offset(OffsetFailure::Folds { face, largest, .. })) =
-        err.failure().map(|f| &f.reason)
-    else {
-        panic!("t11 towards the centres: {err:?}");
-    };
-    assert!((largest - 10.0).abs() < 1e-9, "{largest}");
-    assert_eq!(face, faces[0]);
+fn a_fold_names_the_least_wall_over_every_face() {
+    for heights in [[5.0, 20.0], [20.0, 5.0]] {
+        let mut k = Kernel::default();
+        let sheet = two_parabola_sheet(&mut k, heights);
+        let faces = sheet.face_list().to_vec();
+        assert_eq!(faces.len(), 2);
+        let tight = if heights[0] > heights[1] {
+            faces[0]
+        } else {
+            faces[1]
+        };
+        let err = thicken(&mut k, sheet, 11.0).unwrap_err();
+        let Some(&Reason::Offset(OffsetFailure::Folds { face, largest, .. })) =
+            err.failure().map(|f| &f.reason)
+        else {
+            panic!("t11 towards the centres: {err:?}");
+        };
+        // the second strip's apex radius, 50 / 20 = 2.5, as the sampled least radius finds it
+        assert!((largest - 2.5).abs() < 1e-9, "{heights:?}: {largest}");
+        assert_eq!(face, tight, "{heights:?}");
+        // a wall of 3, under the first strip's 10, still folds on the second
+        let mut k = Kernel::default();
+        let sheet = two_parabola_sheet(&mut k, heights);
+        let err = thicken(&mut k, sheet, 3.0).unwrap_err();
+        assert!(
+            matches!(
+                err.failure().map(|f| &f.reason),
+                Some(Reason::Offset(OffsetFailure::Folds { largest, .. })) if (largest - 2.5).abs() < 1e-9
+            ),
+            "{heights:?}: t3 {err:?}"
+        );
+        // a wall under the bound named builds
+        let mut k = Kernel::default();
+        let sheet = two_parabola_sheet(&mut k, heights);
+        let thick = thicken(&mut k, sheet, 2.4);
+        assert!(thick.is_ok(), "{heights:?}: t2.4 {:?}", thick.err());
+    }
 }
 
 /// §3.1's closed-form shells on analytic faces, which S1 leaves to their exact offsets:
@@ -2223,6 +2248,72 @@ fn s2b_plane_intersections_global_closest_point_and_strict_branch_selection() {
             "the arc between two crossings 3 tol apart is the short one, not the loop: {:?}",
             closed.kind()
         );
+    }
+
+    // 9. The same short arc across the seam (review of #32958): each piece of it on the closed
+    //    NURB is under the parameter bound, which alone dropped both and returned the loop. Both
+    //    pieces longer than tol are kept, ends exact; a piece within tol is left out (the arc
+    //    ends at the seam, within tol of its point); two pieces each within tol give the longer,
+    //    never the loop. Both directions, on the circle and on its NURB.
+    let on_circle = |turns_of_tol: f64| {
+        let a = turns_of_tol * tol / r;
+        Point3::new(r * det::cos(a), r * det::sin(a), 0.0)
+    };
+    let seam = Point3::new(r, 0.0, 0.0);
+    assert!(
+        closed_nurb
+            .evaluate_point(&k, nurb_ivl.min())
+            .unwrap()
+            .distance(seam)
+            < 1e-9
+    );
+    let param_tol = 1e-6 * (1.0 + nurb_ivl.length());
+    let (t_before, _, _) =
+        closest_param_on_curve(&k, &closed_nurb, nurb_ivl, on_circle(-1.5), tol).unwrap();
+    let (t_after, _, _) =
+        closest_param_on_curve(&k, &closed_nurb, nurb_ivl, on_circle(1.5), tol).unwrap();
+    assert!(
+        nurb_ivl.max() - t_before <= param_tol,
+        "{t_before} in {nurb_ivl:?}"
+    );
+    assert!(
+        t_after - nurb_ivl.min() <= param_tol,
+        "{t_after} in {nurb_ivl:?}"
+    );
+    // (point before the seam, point after it, how near each end must be, how far from the seam
+    // the arc may go)
+    for (before, after, end_tol, reach) in [
+        (-1.5, 1.5, 1e-9, 1.5),
+        (-0.4, 2.6, 0.4 * tol, 2.6),
+        (-2.6, 0.4, 0.4 * tol, 2.6),
+        (-0.6, 0.6, 0.6 * tol, 0.6),
+    ] {
+        let (p_before, p_after) = (on_circle(before), on_circle(after));
+        for (from, to) in [(p_before, p_after), (p_after, p_before)] {
+            for closed in [&full_circle, &closed_nurb] {
+                let case = format!("{before} to {after} tol, {:?}", closed.kind());
+                let (arc, arc_ivl) = trim_curve_between_points(
+                    &k,
+                    closed,
+                    closed.natural_interval(),
+                    from,
+                    to,
+                    None,
+                    tol,
+                )
+                .unwrap();
+                let at = |s: f64| arc.evaluate_point(&k, arc_ivl.evaluate(s)).unwrap();
+                assert!(at(0.0).distance(from) <= end_tol, "start, {case}");
+                assert!(at(1.0).distance(to) <= end_tol, "end, {case}");
+                for i in 0..=10 {
+                    let q = at(f64::from(i) / 10.0);
+                    assert!(
+                        q.distance(seam) <= reach * tol * (1.0 + 1e-6),
+                        "the seam-crossing arc is the short one, not the loop: {q:?}, {case}"
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -5734,6 +5825,60 @@ fn s2c_a_flat_trapezoid_step_wall_is_a_plane_and_a_twisted_one_is_not() {
             "at x = {x}"
         );
     }
+}
+
+/// A flat step wall over a rational rail records the rounding of its net's division by the
+/// weights (review of #32958): the rail's last point (0.1, 0.1, 1e5) with weight 0.1 divides
+/// to z = 1e6 exactly in floating point, the other three points are at z = 1e6, but the true
+/// point is about 5.55e-11 below. The plane z = 1e6 is still within `tol`, and the wall's
+/// bound must reach that point, where the frame's rounding alone gave about 2.8e-14.
+#[test]
+fn s2c_a_flat_step_wall_bound_holds_its_rational_rails_rounding() {
+    use solidcore::curve::curve::Curve;
+    use solidcore::nurbs::b_spline_curve::p1::BSplineCurve;
+    use solidcore::offset::construction::mitres::edges::build_step_wall_surface;
+    use solidcore::surface::surface::p2::SurfaceKind;
+    let k = Kernel::default();
+    let tol = 1e-6;
+    let knots = [0.0, 0.0, 1.0, 1.0];
+    let rail = |a: CPoint, b: CPoint| {
+        Curve::from(BSplineCurve::from_data(3, 1, 3, 1, &[a, b], &knots).unwrap())
+    };
+    let w = 0.1;
+    let ra = rail(
+        CPoint::new(0.0, 0.0, 1e6, 1.0),
+        CPoint::new(2.0, 0.0, 1e6, 1.0),
+    );
+    let rb = rail(
+        CPoint::new(0.0, 1.0, 1e6, 1.0),
+        CPoint::new(0.1, 0.1, 1e5, w),
+    );
+    assert_eq!(1e5 / w, 1e6, "the division rounds onto the plane");
+    // 1e6 - 1e5 / w, exactly (1e6 w - 1e5) / w; the product's remainder from one fused step
+    let below = w.mul_add(1e6, -1e5) / w;
+    assert!((5.5e-11..5.6e-11).contains(&below), "{below}");
+    let wall = build_step_wall_surface(
+        &k,
+        &ra,
+        ra.natural_interval(),
+        &rb,
+        rb.natural_interval(),
+        tol,
+    )
+    .unwrap();
+    let SurfaceKind::Plane(plane) = wall.surface.kind() else {
+        panic!(
+            "a net within tol of a plane is that plane: {:?}",
+            wall.surface.kind()
+        );
+    };
+    let (o, n) = (plane.position().origin(), plane.position().z_axis());
+    assert!(o.z == 1e6 && n.x == 0.0 && n.y == 0.0, "{o:?}, {n:?}");
+    assert!(
+        (below..=tol).contains(&wall.tolerance),
+        "the bound {} must reach the true point {below} below the plane",
+        wall.tolerance
+    );
 }
 
 /// A corner step whose rail has a negative weight keeps its ruled surface: the curve need not
