@@ -72,12 +72,10 @@ fn section_points(k: &Kernel, section: &[KCurve]) -> Result<Option<Vec<[f64; 3]>
     let mut points: Vec<[f64; 3]> = Vec::new();
     let mut joins = Vec::new();
     for c in section {
-        // an analytic curve's own stretch (a line's natural interval is unbounded)
+        // a line's own stretch (its natural interval is unbounded); a conic's step interval is
+        // in degrees, so it is read on its natural interval
         let domain = match c.kind() {
             CurveKind::Line(l) => l.step_interval(),
-            CurveKind::Ellipse(e) => e.step_interval(),
-            CurveKind::Hyperbola(h) => h.step_interval(),
-            CurveKind::Parabola(p) => p.step_interval(),
             _ => c.natural_interval(),
         };
         let (t0, t1) = (domain.min(), domain.max());
