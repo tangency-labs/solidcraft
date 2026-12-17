@@ -31,8 +31,7 @@ const CORNER: &str =
 const PICK: &str = "a pick is {edge: an edge}, {corner: a corner} or {face: a face}; a candidate of the slot's kind passes as it stands";
 const OUTLINE: &str =
     "an outline is {outline: {face: a cylinder's or a cone's face, and side: left or right, or toward: [x, y, z]}}, with path? in the face";
-const OUTLINE_NOT_A_CORNER: &str =
-    "an outline can only be a line of an angle dimension";
+const OUTLINE_NOT_A_CORNER: &str = "an outline can only be a line of an angle dimension";
 const SLOT: &str = "a slot is `a`, `b`, `edge`, `face`, `origin`, or a chain's point or a set's target by its number from 0";
 /// The most numbered slots a dimension has: a chain's points or a set's targets.
 const NUMBERED_SLOTS: usize = if MAX_CHAIN_POINTS > MAX_SET_TARGETS { MAX_CHAIN_POINTS } else { MAX_SET_TARGETS };
