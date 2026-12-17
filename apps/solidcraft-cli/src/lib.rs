@@ -2769,6 +2769,7 @@ mod tests {
     /// `doc.open` can take that evaluation without changing the source file (#29965).
     #[test]
     fn a_design_without_a_model_reuses_the_cli_rebuild() {
+        #[cfg(feature = "solidcore")]
         let _profiler = super::kernel_cases::profiler_lock();
         solidcraft_engine::use_import_cache_dir(std::env::temp_dir().join(format!("solidcraft-cli-test-imports-{}", std::process::id())));
         let file = Temp(std::env::temp_dir().join(format!("solidcraft-rebuild-{}.sc", std::process::id())));
