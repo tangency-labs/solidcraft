@@ -11,6 +11,7 @@
 use serde_json::json;
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_kernel::api::Vec3;
 
 use crate::dialogs::{Kind, apply_commands};
 use crate::scenario::Harness;
@@ -142,6 +143,408 @@ fn rectangle() -> Harness {
     h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]})).unwrap();
     h.settle();
     h
+}
+
+/// The optional spatial command previews without committing, survives Cancel, and applies real 3D geometry.
+#[test]
+fn spatial_move_dialog_applies_all_axes_and_cancel_preserves_the_sketch() {
+    let mut h = rectangle();
+    let ids = curve_ids(&h);
+    h.app.session.selection = ids.iter().map(|id| Sel::SketchCurve { id: id.clone(), sketch: None }).collect();
+    h.step(&json!({"start":"sketch.move"})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(!crate::sketch_move_ui::enabled(&d.extra), "the ordinary planar mode stays available");
+    let before = h.app.session.doc.to_json();
+    {
+        let d = h.app.dialog.as_mut().unwrap();
+        d.extra.insert("spatial_mode".into(), json!(true));
+        d.extra.insert("spatial_translate".into(), json!(["0 mm", "0 mm", "5 mm"]));
+        d.extra.insert("spatial_rotation".into(), json!(["90 deg", "0 deg", "0 deg"]));
+        d.extra.insert("spatial_center".into(), json!([0.0, 0.0, 0.0]));
+    }
+    h.frames(3);
+    assert_eq!(h.app.session.doc.to_json(), before, "previewing the manipulator does not commit geometry");
+    let command = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(command[0].0, "sketch.move");
+    assert_eq!(command[0].1["entities"], json!(ids));
+    assert_eq!(command[0].1["spatial"]["translate"], json!([0.0, 0.0, 5.0]));
+    assert_eq!(command[0].1["spatial"]["rotation"], json!([90.0, 0.0, 0.0]));
+    assert!(command[0].1.get("spatial_mode").is_none(), "dialog-only state stays out of the engine contract");
+    h.step(&json!({"key":"Escape"})).unwrap();
+    assert_eq!(h.app.session.doc.to_json(), before, "Cancel leaves planar geometry and constraints intact");
+    h.app.run(&command[0].0, command[0].1.clone()).unwrap();
+    let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+    assert!(sk.curves.is_empty());
+    assert_eq!(sk.wires.len(), 4);
+    assert!(sk.wires.iter().flat_map(|wire| &wire.fit).all(|p| p.y.abs() < 1e-7 && p.z >= 5.0 - 1e-7));
+}
+
+/// A single selected line can leave the sketch plane without needing a two-dimensional selection box.
+#[test]
+fn spatial_move_dialog_accepts_a_single_line_without_a_planar_box() {
+    let mut h = rectangle();
+    let id = curve_ids(&h)[0].clone();
+    h.app.session.selection = vec![Sel::SketchCurve { id: id.clone(), sketch: None }];
+    h.step(&json!({"start":"sketch.move"})).unwrap();
+    {
+        let d = h.app.dialog.as_mut().unwrap();
+        d.extra.insert("spatial_mode".into(), json!(true));
+        d.extra.insert("spatial_translate".into(), json!(["0 mm", "0 mm", "3 mm"]));
+    }
+    h.frames(3);
+    let command = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(command[0].1["entities"], json!([id]));
+    h.app.run(&command[0].0, command[0].1.clone()).unwrap();
+    let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+    assert_eq!(sk.curves.len(), 3, "unselected sides stay planar");
+    assert_eq!(sk.wires.len(), 1);
+    assert!(sk.wires[0].fit.iter().all(|p| (p.z - 3.0).abs() < 1e-7));
+}
+
+/// Each arrow changes only its own coordinate and follows the sketch Snap setting.
+#[test]
+fn spatial_move_axis_arrows_lock_the_other_coordinates_and_obey_snap() {
+    for snap in [false, true] {
+        for (axis, direction) in [(0, Vec3::X), (1, Vec3::Y), (2, Vec3::Z)] {
+            let mut h = rectangle();
+            h.app.run("sketch.options", json!({"snap":snap})).unwrap();
+            h.app.session.selection = curve_ids(&h).into_iter().map(|id| Sel::SketchCurve { id, sketch: None }).collect();
+            h.step(&json!({"start":"sketch.move"})).unwrap();
+            h.app.dialog.as_mut().unwrap().extra.insert("spatial_mode".into(), json!(true));
+            h.call("ui.view", json!({"view":"iso"}));
+            h.frames(4);
+            let name = ["x", "y", "z"][axis];
+            let from = crate::gizmo::handle_point(name, Vec3::ZERO, 0.0).unwrap();
+            let step = solidcraft_engine::view::grid_step(h.app.cam.half_height()).0 / 10.0;
+            let end = from + direction * (step * 12.4);
+            // Project the known displacement in the orthographic sketch view, then apply
+            // it at the published arrow grip. The visible shaft starts away from the pivot.
+            let [from_x, from_y] = h.at(&json!({"world":[from.x,from.y,from.z]})).unwrap();
+            let [end_x, end_y] = h.at(&json!({"world":[end.x,end.y,end.z]})).unwrap();
+            let [grip_x, grip_y] = h.at(&json!({"handle":format!("move_{name}")})).unwrap();
+            let target = [grip_x + end_x - from_x, grip_y + end_y - from_y];
+            h.step(&json!({"drag":[[grip_x,grip_y],target],"steps":12})).unwrap();
+            let command = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+            let translate = command[0].1["spatial"]["translate"].as_array().unwrap();
+            for (i, component) in translate.iter().enumerate() {
+                let value = component.as_f64().unwrap();
+                if i == axis {
+                    let expected = step * if snap { 12.0 } else { 12.4 };
+                    assert!((value - expected).abs() < step * 0.01, "axis {axis}, snap {snap}: {value} != {expected}");
+                } else {
+                    assert!(value.abs() < 1e-8, "axis {axis} changed coordinate {i}: {value}");
+                }
+            }
+        }
+    }
+}
+
+/// Each ring rotates about its world axis and follows the sketch Snap setting.
+#[test]
+fn spatial_move_rotation_rings_turn_about_each_world_axis() {
+    for (snap, turn, ring_tolerance) in [(false, 32.0, 0.01), (true, 30.0, 1e-5)] {
+        for (axis, name) in [(0, "rx"), (1, "ry"), (2, "rz")] {
+            let mut h = rectangle();
+            h.app.run("sketch.options", json!({"snap":snap})).unwrap();
+            h.app.session.selection = curve_ids(&h).into_iter().map(|id| Sel::SketchCurve { id, sketch: None }).collect();
+            h.step(&json!({"start":"sketch.move"})).unwrap();
+            h.app.dialog.as_mut().unwrap().extra.insert("spatial_mode".into(), json!(true));
+            h.call("ui.view", json!({"view":"iso"}));
+            h.frames(4);
+            // The published grip starts at 60 degrees. Drag across 32 degrees to
+            // distinguish a free angle from the nearest five-degree step.
+            let end = crate::gizmo::handle_point(name, Vec3::ZERO, 92.0).unwrap();
+            h.step(&json!({"drag":[{"handle":format!("move_{name}")},{"world":[end.x,end.y,end.z]}],"steps":15})).unwrap();
+            let command = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+            let angles = command[0].1["spatial"]["rotation"].as_array().unwrap();
+            for (i, angle) in angles.iter().enumerate() {
+                let expected = if i == axis { turn } else { 0.0 };
+                let tolerance = if i == axis { ring_tolerance } else { 1e-5 };
+                assert!((angle.as_f64().unwrap() - expected).abs() < tolerance, "ring {name}, snap {snap}: {angles:?}");
+            }
+            assert_eq!(command[0].1["spatial"]["translate"], json!([0.0, 0.0, 0.0]));
+        }
+    }
+}
+
+/// Placing the anchor at an exact line endpoint preserves both geometry and the selected entities.
+#[test]
+fn spatial_move_anchor_click_snaps_to_a_line_end_without_moving_geometry() {
+    let mut h = rectangle();
+    h.app.session.selection = curve_ids(&h).into_iter().map(|id| Sel::SketchCurve { id, sketch: None }).collect();
+    h.step(&json!({"start":"sketch.move"})).unwrap();
+    {
+        let d = h.app.dialog.as_mut().unwrap();
+        d.extra.insert("spatial_mode".into(), json!(true));
+        d.extra.insert("spatial_anchor_mode".into(), json!(true));
+    }
+    h.call("ui.view", json!({"view":"iso"}));
+    h.frames(4);
+    let before = h.app.session.doc.to_json();
+    let selection = h.app.dialog.as_ref().unwrap().inputs[0].items.clone();
+    h.step(&json!({"click":{"world":[0,0,0]}})).unwrap();
+    let d = h.app.dialog.as_ref().unwrap();
+    let command = apply_commands(&h.app, d).unwrap();
+    assert_eq!(command[0].1["spatial"]["center"], json!([0.0, 0.0, 0.0]));
+    assert_eq!(command[0].1["spatial"]["translate"], json!([0.0, 0.0, 0.0]));
+    assert_eq!(d.inputs[0].items, selection, "anchor placement must not deselect a line");
+    assert_eq!(h.app.session.doc.to_json(), before);
+}
+
+/// Pending application freezes anchor picking and pointer-driven movement in both anchor modes.
+#[test]
+fn spatial_move_holds_anchor_picks_and_axis_drags_while_applying() {
+    for anchor_mode in [false, true] {
+        let mut h = rectangle();
+        h.app.session.selection = curve_ids(&h).into_iter().map(|id| Sel::SketchCurve { id, sketch: None }).collect();
+        h.step(&json!({"start":"sketch.move"})).unwrap();
+        {
+            let d = h.app.dialog.as_mut().unwrap();
+            d.extra.insert("spatial_mode".into(), json!(true));
+            d.extra.insert("spatial_anchor_mode".into(), json!(anchor_mode));
+            d.extra.insert("spatial_translate".into(), json!(["2 mm", "3 mm", "4 mm"]));
+            d.extra.insert("spatial_rotation".into(), json!(["15 deg", "25 deg", "35 deg"]));
+        }
+        h.call("ui.view", json!({"view":"iso"}));
+        h.frames(4);
+        let anchor_at = h.at(&json!({"world":[0,0,0]})).unwrap();
+        let arrow_at = h.at(&json!({"handle":"move_x"})).unwrap();
+        let arrow_end = crate::gizmo::handle_point("x", Vec3::X * 5.0, 0.0).unwrap();
+        let arrow_to = h.at(&json!({"world":[arrow_end.x,arrow_end.y,arrow_end.z]})).unwrap();
+        let document = h.app.session.doc.to_json();
+        let parameters = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        let selection = h.app.session.selection.clone();
+        let inputs: Vec<_> = h.app.dialog.as_ref().unwrap().inputs.iter().map(|input| input.items.clone()).collect();
+        let (pending, done) = std::sync::mpsc::channel();
+        h.app.applying = Some(crate::dialogs::Applying {
+            done,
+            ready: None,
+            started: crate::now_ms(),
+            cmds: parameters.clone(),
+            seen: true,
+            progress: Default::default(),
+            quality: Default::default(),
+        });
+
+        let projection = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        assert_eq!(
+            crate::sketch_move_ui::anchor_click(&mut h.app, &projection, egui::pos2(anchor_at[0] as f32, anchor_at[1] as f32)),
+            anchor_mode,
+            "anchor mode consumes its click while computation holds the inputs"
+        );
+        for action in [json!({"click":anchor_at}), json!({"drag":[arrow_at,arrow_to],"steps":12})] {
+            h.step(&action).unwrap();
+            let d = h.app.dialog.as_ref().unwrap();
+            assert!(h.app.applying.is_some(), "the pending computation is still in progress");
+            assert_eq!(apply_commands(&h.app, d).unwrap(), parameters, "anchor mode {anchor_mode}: pending Move/Copy values must stay fixed");
+            assert_eq!(d.inputs.iter().map(|input| input.items.clone()).collect::<Vec<_>>(), inputs);
+            assert_eq!(h.app.session.selection, selection);
+            assert_eq!(h.app.session.doc.to_json(), document);
+        }
+        h.app.applying = None;
+        drop(pending);
+    }
+}
+
+/// Enter and OK must validate the visible anchor input, not reuse its last valid centre.
+#[test]
+fn spatial_move_rejects_invalid_visible_anchor_fields_before_applying() {
+    let mut h = rectangle();
+    h.app.session.selection = curve_ids(&h).into_iter().map(|id| Sel::SketchCurve { id, sketch: None }).collect();
+    h.step(&json!({"start":"sketch.move"})).unwrap();
+    {
+        let d = h.app.dialog.as_mut().unwrap();
+        d.extra.insert("spatial_mode".into(), json!(true));
+        d.extra.insert("spatial_anchor_mode".into(), json!(true));
+        d.extra.insert("spatial_center".into(), json!([0.0, 0.0, 0.0]));
+        d.extra.insert("spatial_translate".into(), json!(["2 mm", "3 mm", "4 mm"]));
+    }
+    h.frames(3);
+    let before = h.app.session.doc.to_json();
+    for axis in 0..3 {
+        for invalid in ["bad", "1/0"] {
+            let mut fields = ["2 mm", "3 mm", "4 mm"];
+            fields[axis] = invalid;
+            h.app.dialog.as_mut().unwrap().extra.insert("spatial_anchor_fields".into(), json!(fields));
+            let d = h.app.dialog.as_ref().unwrap();
+            assert!(apply_commands(&h.app, d).is_err(), "anchor coordinate {axis}: {invalid}");
+            assert_eq!(d.extra["spatial_anchor_fields"], json!(fields), "validation keeps the visible expression");
+            assert_eq!(h.app.session.doc.to_json(), before);
+        }
+    }
+}
+
+/// A valid last-frame anchor edit changes the pivot without changing the staged rigid motion.
+#[test]
+fn spatial_move_uses_a_valid_visible_anchor_and_preserves_the_staged_transform() {
+    let mut h = rectangle();
+    h.app.session.selection = curve_ids(&h).into_iter().map(|id| Sel::SketchCurve { id, sketch: None }).collect();
+    h.step(&json!({"start":"sketch.move"})).unwrap();
+    {
+        let d = h.app.dialog.as_mut().unwrap();
+        d.extra.insert("spatial_mode".into(), json!(true));
+        d.extra.insert("spatial_center".into(), json!([0.0, 0.0, 0.0]));
+        d.extra.insert("spatial_translate".into(), json!(["2 mm", "3 mm", "4 mm"]));
+        d.extra.insert("spatial_rotation".into(), json!(["17 deg", "31 deg", "-42 deg"]));
+    }
+    let before = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    {
+        let d = h.app.dialog.as_mut().unwrap();
+        d.extra.insert("spatial_anchor_mode".into(), json!(true));
+        d.extra.insert("spatial_anchor_fields".into(), json!(["12 mm", "-7 mm", "8 mm"]));
+    }
+    let document = h.app.session.doc.to_json();
+    let after = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    let vector = |params: &serde_json::Value, key: &str| {
+        let v = params["spatial"][key].as_array().unwrap();
+        Vec3::new(v[0].as_f64().unwrap(), v[1].as_f64().unwrap(), v[2].as_f64().unwrap())
+    };
+    let moved = |params: &serde_json::Value, point| {
+        let center = vector(params, "center");
+        let angles = vector(params, "rotation");
+        let rotation = crate::gizmo::turn_of([angles.x.to_radians(), angles.y.to_radians(), angles.z.to_radians()], crate::gizmo::ANGLE_ORDER);
+        center + vector(params, "translate") + crate::gizmo::apply(&rotation, point - center)
+    };
+    assert!((vector(&after[0].1, "center") + vector(&after[0].1, "translate")).dist(Vec3::new(12.0, -7.0, 8.0)) < 1e-7);
+    for point in [Vec3::ZERO, Vec3::new(20.0, 10.0, 0.0)] {
+        assert!(moved(&before[0].1, point).dist(moved(&after[0].1, point)) < 1e-7);
+    }
+    assert_eq!(h.app.session.doc.to_json(), document);
+    assert_eq!(h.app.dialog.as_ref().unwrap().extra["spatial_center"], json!([0.0, 0.0, 0.0]));
+}
+
+/// The world-space form keeps the Copy checkbox and leaves the planar source intact.
+#[test]
+fn spatial_move_copy_preserves_the_original_and_sends_copy_to_the_engine() {
+    let mut h = rectangle();
+    let ids = curve_ids(&h);
+    h.app.session.selection = ids.iter().map(|id| Sel::SketchCurve { id: id.clone(), sketch: None }).collect();
+    h.step(&json!({"start":"sketch.move"})).unwrap();
+    {
+        let d = h.app.dialog.as_mut().unwrap();
+        let Kind::SketchModify(Mod::Move { copy, .. }) = &mut d.kind else { panic!("Move/Copy dialog") };
+        *copy = true;
+        d.extra.insert("spatial_mode".into(), json!(true));
+        d.extra.insert("spatial_translate".into(), json!(["0 mm", "0 mm", "5 mm"]));
+    }
+    h.frames(3);
+    let command = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(command[0].0, "sketch.move");
+    assert_eq!(command[0].1["copy"], json!(true));
+    assert_eq!(command[0].1["spatial"]["translate"], json!([0.0, 0.0, 5.0]));
+    h.app.run(&command[0].0, command[0].1.clone()).unwrap();
+    let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+    assert_eq!(sk.curves.len(), 4);
+    assert!(ids.iter().all(|id| sk.curve_index(id).is_some()));
+    assert_eq!(sk.wires.len(), 4);
+    assert!(sk.wires.iter().all(|wire| !ids.contains(&wire.id)));
+    assert!(sk.wires.iter().flat_map(|wire| &wire.fit).all(|point| (point.z - 5.0).abs() < 1e-7));
+}
+
+/// Copy previews leave their sources available as exact anchor targets.
+#[test]
+fn spatial_move_copy_anchor_can_snap_to_the_unmoved_source_line() {
+    let mut h = rectangle();
+    h.app.run("sketch.options", json!({"snap":true})).unwrap();
+    h.app.session.selection = curve_ids(&h).into_iter().map(|id| Sel::SketchCurve { id, sketch: None }).collect();
+    h.step(&json!({"start":"sketch.move"})).unwrap();
+    {
+        let d = h.app.dialog.as_mut().unwrap();
+        let Kind::SketchModify(Mod::Move { copy, .. }) = &mut d.kind else { panic!("Move/Copy dialog") };
+        *copy = true;
+        d.extra.insert("spatial_mode".into(), json!(true));
+        d.extra.insert("spatial_anchor_mode".into(), json!(true));
+        d.extra.insert("spatial_translate".into(), json!(["0 mm", "30 mm", "3 mm"]));
+    }
+    h.frames(3);
+    let before = h.app.session.doc.to_json();
+    h.step(&json!({"click":{"world":[0,0,0]}})).unwrap();
+    let command = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    let center = command[0].1["spatial"]["center"].as_array().unwrap();
+    let translate = command[0].1["spatial"]["translate"].as_array().unwrap();
+    for axis in 0..3 {
+        assert!((center[axis].as_f64().unwrap() + translate[axis].as_f64().unwrap()).abs() < 1e-7);
+    }
+    assert_eq!(h.app.session.doc.to_json(), before);
+    assert_eq!(command[0].1["copy"], json!(true));
+}
+
+/// The 3D mode still uses the sketch's drawn-point id and the document's default units.
+#[test]
+fn spatial_move_accepts_a_drawn_point_and_reads_bare_distances_in_inches() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.options", json!({"sketch_3d":true})).unwrap();
+    let result = h.app.run("sketch.line3d", json!({"points":[[0,0,5],[20,0,5]]})).unwrap();
+    let point = format!("{}@0", result["curves"][0].as_str().unwrap());
+    h.app.run("document.units", json!({"units":"in"})).unwrap();
+    h.step(&json!({"start":"sketch.move"})).unwrap();
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![Sel::SketchPoint { id: point.clone() }];
+    d.extra.insert("spatial_mode".into(), json!(true));
+    d.extra.insert("spatial_translate".into(), json!(["1", "0 mm", "0 mm"]));
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(commands[0].1["entities"], json!([point]));
+    assert_eq!(commands[0].1["spatial"]["center"], json!([0.0, 0.0, 5.0]));
+    assert_eq!(commands[0].1["spatial"]["translate"], json!([25.4, 0.0, 0.0]));
+    assert!(commands[0].1.get("z").is_none());
+}
+
+#[test]
+fn spatial_move_retries_a_center_pick_after_an_invalid_expression_is_fixed() {
+    let mut h = rectangle();
+    h.app.session.selection = curve_ids(&h).into_iter().map(|id| Sel::SketchCurve { id, sketch: None }).collect();
+    h.step(&json!({"start":"sketch.move"})).unwrap();
+    let d = h.app.dialog.as_mut().unwrap();
+    d.extra.insert("spatial_mode".into(), json!(true));
+    d.extra.insert("spatial_center".into(), json!([10.0, 5.0, 0.0]));
+    d.extra.insert("spatial_translate".into(), json!(["invalid", "0 mm", "0 mm"]));
+    d.inputs[1].items = vec![Sel::SketchPoint { id: "origin".into() }];
+
+    crate::sketch_move_ui::refresh(&mut h.app);
+    let d = h.app.dialog.as_mut().unwrap();
+    assert!(d.extra.get("spatial_center_pick").is_none());
+    assert_eq!(d.extra["spatial_center"], json!([10.0, 5.0, 0.0]));
+    assert_eq!(d.extra["spatial_translate"][0], json!("invalid"));
+
+    d.extra.insert("spatial_translate".into(), json!(["2 mm", "0 mm", "0 mm"]));
+    crate::sketch_move_ui::refresh(&mut h.app);
+    let d = h.app.dialog.as_ref().unwrap();
+    let command = apply_commands(&h.app, d).unwrap();
+    assert_eq!(d.extra["spatial_center_pick"], json!("origin"));
+    assert_eq!(command[0].1["spatial"]["center"], json!([-2.0, 0.0, 0.0]));
+    assert_eq!(command[0].1["spatial"]["translate"], json!([2.0, 0.0, 0.0]));
+}
+
+#[test]
+fn spatial_move_anchor_snaps_to_a_drawn_line_with_one_staged_endpoint() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.options", json!({"sketch_3d":true,"snap":true})).unwrap();
+    let result = h.app.run("sketch.line3d", json!({"points":[[0,0,8],[40,0,8]]})).unwrap();
+    let point = format!("{}@0", result["curves"][0].as_str().unwrap());
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.camera", json!({"target":[20,20,0],"distance":180}));
+    h.step(&json!({"start":"sketch.move"})).unwrap();
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![Sel::SketchPoint { id: point.clone() }];
+    d.extra.insert("spatial_mode".into(), json!(true));
+    d.extra.insert("spatial_anchor_mode".into(), json!(true));
+    d.extra.insert("spatial_translate".into(), json!(["0 mm", "40 mm", "0 mm"]));
+    h.frames(4);
+
+    // The segment on screen joins the moved endpoint [0,40,8] to [40,0,8].
+    // The old segment is far from its new midpoint, and neither lies on the XY grid.
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let midpoint = Vec3::new(20.0, 20.0, 8.0);
+    let pixel = proj.to_screen(midpoint).unwrap();
+    assert!(crate::sketch_move_ui::anchor_click(&mut h.app, &proj, pixel));
+    let d = h.app.dialog.as_ref().unwrap();
+    let command = apply_commands(&h.app, d).unwrap();
+    assert_eq!(command[0].1["entities"], json!([point]));
+    assert_eq!(command[0].1["spatial"]["center"], json!([20.0, -20.0, 8.0]));
+    assert_eq!(command[0].1["spatial"]["translate"], json!([0.0, 40.0, 0.0]));
 }
 
 fn curve_ids(h: &Harness) -> Vec<String> {
