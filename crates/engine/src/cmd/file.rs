@@ -2897,6 +2897,22 @@ fn lock_file_advice(path: &str) -> Option<EngineError> {
     Some(EngineError::Other(format!("{path}: this is SolidCraft's lock file for {name}{holder}. Open {name} instead.")))
 }
 
+/// For an OBJ's material file (`.mtl`, written beside every OBJ export): what it is and that the
+/// `.obj` is the file to open, naming the `.obj` of the same name beside it when the caller may
+/// see it (#34300). Exporting STEP from another program is no advice for a file SolidCraft wrote.
+fn obj_material_advice(path: &str) -> EngineError {
+    let file = std::path::Path::new(path);
+    let sibling = ["obj", "OBJ"]
+        .into_iter()
+        .map(|ext| file.with_extension(ext))
+        .find(|obj| obj.to_str().is_some_and(|obj| solidcraft_io::vfs::check(obj).is_ok() && !nothing_at(obj)));
+    let open = match sibling.as_deref().and_then(std::path::Path::file_name).and_then(|name| name.to_str()) {
+        Some(name) => format!("Open {name} instead."),
+        None => "Open the .obj file it belongs to instead.".to_string(),
+    };
+    EngineError::Other(format!("{path}: this is the material file of an OBJ model; it holds only the model's materials. {open}"))
+}
+
 /// Whether `path`, one the caller may read, names nothing at all: not a file that is there and
 /// cannot be reached.
 fn nothing_at(path: &str) -> bool {
@@ -2911,7 +2927,7 @@ fn nothing_at(path: &str) -> bool {
 /// CAD program reaches the design reader because nothing else claims it, and its words about a
 /// "design container" or an environment resource say nothing of that. An importer plugin can add
 /// support for the format (Preferences › Plugins) (#19238). A path that names no file is said to
-/// be not found, whatever its extension (#28160).
+/// be not found, whatever its extension (#28160). An OBJ's material file points to its `.obj` (#34300).
 fn unreadable_design(path: &str, reason: &str) -> EngineError {
     if let Some(error) = lock_file_advice(path) {
         return error;
@@ -2928,6 +2944,9 @@ fn unreadable_design(path: &str, reason: &str) -> EngineError {
     let extension = std::path::Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or_default();
     if solidcraft_io::is_design_path(path) || solidcraft_io::is_drawing_path(path) {
         return EngineError::Other(format!("{path}: {reason}"));
+    }
+    if extension.eq_ignore_ascii_case("mtl") {
+        return obj_material_advice(path);
     }
     let kind = if extension.is_empty() { "this file".to_string() } else { format!(".{extension} files") };
     EngineError::Other(format!(

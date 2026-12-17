@@ -1702,6 +1702,30 @@ fn open_names_an_unsupported_file_instead_of_the_design_readers_complaint() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// #34300: an OBJ's material file (`.mtl`, which OBJ export writes beside the model) is said to
+/// be one, with the `.obj` beside it named as the file to open, not as a format to export STEP from.
+#[test]
+fn open_an_obj_material_file_names_the_obj_to_open() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-open-mtl-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mtl = dir.join("plane.mtl");
+    std::fs::write(&mtl, b"newmtl body\nKd 0.5 0.5 0.5\n").unwrap();
+    let open = |path: &std::path::Path| Session::default().execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap_err().to_string();
+    let error = open(&mtl);
+    assert!(error.contains("material file of an OBJ model") && error.contains("Open the .obj file it belongs to instead"), "{error}");
+    assert!(!error.contains("export STEP") && !error.contains("importer plugin"), "{error}");
+    std::fs::write(dir.join("plane.obj"), b"mtllib plane.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+    let error = open(&mtl);
+    assert!(error.contains("material file of an OBJ model") && error.contains("Open plane.obj instead"), "{error}");
+    // Outside the folders the caller may use, the folder is not looked in for the model.
+    let refused = solidcraft_io::vfs::scoped(Some(Default::default()), || open(&mtl));
+    assert!(!refused.contains("plane.obj"), "{refused}");
+    // A material file that is not there is not found, like any other file.
+    let missing = dir.join("gone.mtl");
+    assert_eq!(open(&missing), format!("{}: file not found", missing.to_string_lossy()));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// The imported 10 x 20 x 30 mm mesh box with the solid `Block` beside it, x 20..40, and a
 /// rectangle from `p0` to `p1` sketched at z = 20, to cut 15 mm down (to z = 5).
 fn mesh_beside_block(p0: [f64; 2], p1: [f64; 2]) -> Session {
