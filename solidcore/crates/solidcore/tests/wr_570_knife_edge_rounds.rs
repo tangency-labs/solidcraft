@@ -289,7 +289,7 @@ fn is_convex_radial_sector_classifies_concave_convex_and_smooth_tangent_edges() 
 
     // 3. Smooth 180-degree tangent edge (stadium profile: line tangent to semicircle).
     let r = 10.0;
-    let stadium_curves = vec![
+    let stadium_curves = [
         line((0.0, -r), (20.0, -r)),
         Curve::from(create_arc(Vec3::new(20.0, 0.0, 0.0), r, -90.0, 90.0).unwrap()),
         line((20.0, r), (0.0, r)),
@@ -317,7 +317,7 @@ fn two_symmetric_concave_knife_edges_round_together() {
     let before = (x_back * 2.0 * w + 2.0 * l * (w - rad) + 0.5 * PI * rad * rad) * H;
 
     let build = |k: &mut Kernel| -> Brep {
-        let curves = vec![
+        let curves = [
             line((-l, rad), (0.0, rad)),
             Curve::from(create_arc(Vec3::ZERO, rad, 90.0, 270.0).unwrap()),
             line((0.0, -rad), (-l, -rad)),
@@ -379,7 +379,7 @@ fn two_tangent_cylinders_concave_knife_edge_rounds() {
     for r in [0.5, 1.0, 2.0] {
         let mut k = Kernel::default();
         k.fixes.fillet_knife_edge_rounds = true;
-        let curves = vec![
+        let curves = [
             Curve::from(create_arc(Vec3::new(0.0, rad, 0.0), rad, 90.0, 270.0).unwrap()),
             Curve::from(create_arc(Vec3::new(0.0, -rad, 0.0), rad, 90.0, 270.0).unwrap()),
             line((0.0, -2.0 * rad), (x_back, -2.0 * rad)),
