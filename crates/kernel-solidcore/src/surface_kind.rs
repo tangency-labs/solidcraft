@@ -424,9 +424,10 @@ pub fn revolved_face_section_edges(b: &Body, face: usize, plane: &solidcore_reco
             solidcore_ops::curve::PlaneSection::Meets { points, in_plane } => (points, !in_plane.is_empty()),
         };
         // An edge lying in the plane (all or a part of it) gives no crossing, but it still meets
-        // the section where it ends: it is a rival for the ends there, unless it is a seam, which
-        // no other face shares.
-        if lies_in && crate::history::faces_of(edge).into_iter().any(|f| f != face) {
+        // the section where it ends: it is a rival for the ends there, unless it is a seam (used
+        // twice, by this face alone). A free edge of an open sheet, used once, is a rival.
+        let seam = edge.uses.len() > 1 && edge.uses.iter().all(|u| u.face as usize == face);
+        if lies_in && !seam {
             in_plane_edges.push(index);
         }
         cut_edges.extend(hits.iter().map(|_| index));
@@ -442,30 +443,29 @@ pub fn revolved_face_section_edges(b: &Body, face: usize, plane: &solidcore_reco
         }
     }
     let on_face = |[x, y, z]: [f64; 3]| b.point_lies_on_face(face, Vec3::new(x, y, z), tol).map(|found| found.is_some());
-    let Some(pieces) = solidcore_ops::axial_section::axial_section(&on, origin, normal, &corners, tol, &cuts, on_face)? else {
+    let Some(pieces) = solidcore_ops::axial_section::axial_section_owned(&on, origin, normal, &corners, tol, &cuts, on_face)? else {
         return Ok(None);
     };
-    // An end belongs to the edge whose crossing it is, when exactly one edge has a crossing there.
+    // An end belongs to an edge when every crossing it is made of is that edge's, by the
+    // crossings' identity ([`solidcore_ops::axial_section::axial_section_owned`]). An end no
+    // crossing made (a cone's base) has none. An edge lying in the plane has no crossings, and
+    // is a rival for the ends within a few tolerances of its own ends: that only refuses.
     let reach = SECTION_WELD * tol;
-    let owner = |end: [f64; 3]| {
-        let mut found: Option<usize> = None;
-        for (cut, edge) in cuts.iter().zip(&cut_edges).chain(rivals.iter().map(|(p, e)| (p, e))) {
-            let apart = Vec3::new(cut[0], cut[1], cut[2]).dist(Vec3::new(end[0], end[1], end[2]));
-            if apart <= reach {
-                match found {
-                    Some(other) if other != *edge => return None,
-                    _ => found = Some(*edge),
-                }
-            }
+    let owner = |end: [f64; 3], made_of: &[usize]| {
+        let edges: Option<Vec<usize>> = made_of.iter().map(|c| cut_edges.get(*c).copied()).collect();
+        let first = *edges.as_ref()?.first()?;
+        if edges.as_ref()?.iter().any(|e| *e != first) {
+            return None;
         }
-        found
+        let near = |p: &[f64; 3]| Vec3::new(p[0], p[1], p[2]).dist(Vec3::new(end[0], end[1], end[2])) <= reach;
+        (!rivals.iter().any(|(p, _)| near(p))).then_some(first)
     };
     Ok(Some(
         pieces
             .into_iter()
-            .map(|piece| {
+            .map(|(piece, made)| {
                 let ends = match piece {
-                    AxialPiece::Line { start, end } | AxialPiece::Arc { start, end, .. } => [owner(start), owner(end)],
+                    AxialPiece::Line { start, end } | AxialPiece::Arc { start, end, .. } => [owner(start, &made[0]), owner(end, &made[1])],
                     AxialPiece::Circle { .. } => [None, None],
                 };
                 (piece, ends)
@@ -935,6 +935,23 @@ mod tests {
         let plane = solidcore_record::Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
         let found = revolved_face_section_edges(&block, bottom, &plane).unwrap().expect("a plane face the plane holds the normal of");
         assert!(!found.is_empty(), "the section runs along the edge");
+        for (piece, ends) in &found {
+            assert_eq!(*ends, [None, None], "{piece:?}");
+        }
+    }
+
+    /// The same on an open sheet: a rectangle whose free edge (one use, by this face) lies in the
+    /// plane is not a seam, and its corners have no owner either.
+    #[test]
+    fn an_end_at_a_corner_of_an_open_sheets_free_edge_has_no_owner() {
+        use solidcore_record::{Loop2, Region2, Vec2};
+        let plane = solidcore_record::Plane::named("XY").unwrap();
+        let corners = [Vec2::ZERO, Vec2::new(20.0, 0.0), Vec2::new(20.0, 10.0), Vec2::new(0.0, 10.0)];
+        let region = Region2 { outer: Loop2::polygon(&corners), holes: vec![] };
+        let sheet = Body::from_record(crate::planar_face_record(&plane, &region).unwrap()).unwrap();
+        let cut = solidcore_record::Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
+        let found = revolved_face_section_edges(&sheet, 0, &cut).unwrap().expect("a plane face the plane holds the normal of");
+        assert!(!found.is_empty(), "the section runs along the free edge");
         for (piece, ends) in &found {
             assert_eq!(*ends, [None, None], "{piece:?}");
         }

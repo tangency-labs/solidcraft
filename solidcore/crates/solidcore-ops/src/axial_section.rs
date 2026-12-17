@@ -332,6 +332,43 @@ pub fn axial_section<E>(
     Ok(made.map(|pieces| pieces.into_iter().map(piece).collect()))
 }
 
+/// A piece of a section with the indices into the cuts of the points each of its ends is made of.
+pub type OwnedPiece = (AxialPiece, [Vec<usize>; 2]);
+
+/// [`axial_section`], each piece with the indices into `cuts` of the points each of its two ends
+/// `[start, end]` is made of ([`k::axial_section_owned`]): none for an end no cut made.
+///
+/// # Errors
+///
+/// `on_face`'s error.
+pub fn axial_section_owned<E>(
+    on: &Revolved,
+    plane_point: [f64; 3],
+    plane_normal: [f64; 3],
+    extent: &[[f64; 3]],
+    tol: f64,
+    cuts: &[[f64; 3]],
+    mut on_face: impl FnMut([f64; 3]) -> Result<bool, E>,
+) -> Result<Option<Vec<OwnedPiece>>, E> {
+    let cuts: Vec<Vec3> = cuts.iter().map(|p| vec(*p)).collect();
+    let extent: Vec<Vec3> = extent.iter().map(|p| vec(*p)).collect();
+    let made = k::axial_section_owned(
+        &surface(on),
+        vec(plane_point),
+        vec(plane_normal),
+        &extent,
+        tol,
+        &cuts,
+        |p| on_face(p.to_array()),
+    )?;
+    Ok(made.map(|pieces| {
+        pieces
+            .into_iter()
+            .map(|(p, ends)| (piece(p), ends))
+            .collect()
+    }))
+}
+
 /// The axis a set of faces share ([`k::CommonAxis`] in records' numbers), as [`common_axis`]
 /// finds it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -428,6 +465,62 @@ mod tests {
 
     fn plane(point: [f64; 3], normal: [f64; 3]) -> Revolved {
         Revolved::Plane { point, normal }
+    }
+
+    /// A cone's section starts at its apex though no cut is there, and that end is made of none;
+    /// the end at the cut is made of that cut, by its place in the list, whatever lies near it.
+    #[test]
+    fn a_cones_apex_end_is_made_of_no_cut() {
+        use super::axial_section_owned;
+        let half_angle: f64 = 0.5;
+        let cone = Revolved::Cone {
+            apex: [0.0, 0.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            half_angle,
+        };
+        let cut = [5.463_024_898_437_905, 0.0, 10.0]; // 10 * tan(0.5)
+        let plain = axial_section_owned::<()>(
+            &cone,
+            [0.0; 3],
+            [0.0, 1.0, 0.0],
+            &corners(),
+            1e-6,
+            &[cut],
+            |_| Ok(true),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(plain.len(), 1, "{plain:?}");
+        let mut plain_ends = plain[0].1.to_vec();
+        plain_ends.sort();
+        assert_eq!(
+            plain_ends,
+            vec![Vec::<usize>::new(), vec![0]],
+            "the apex has no cut"
+        );
+        // A second cut a hair from the apex, found on another edge: not the apex's owner.
+        let near_apex = [1e-9, 0.0, 1e-9];
+        let found = axial_section_owned::<()>(
+            &cone,
+            [0.0; 3],
+            [0.0, 1.0, 0.0],
+            &corners(),
+            1e-6,
+            &[cut, near_apex],
+            |_| Ok(true),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        let ends = &found[0].1;
+        assert!(
+            ends.iter().any(|e| e == &vec![0]),
+            "the end at the cut: {ends:?}"
+        );
+        assert!(
+            ends.iter().any(|e| e == &vec![1]),
+            "the apex merged with the cut next to it: {ends:?}"
+        );
     }
 
     /// A whole cylinder is whole about its axis; a half one (its cut a plane through the axis),

@@ -287,67 +287,100 @@ fn meridians(
     })
 }
 
-/// The pieces of one meridian between `cuts` (parameters, sorted), each with whether it lies
-/// on the face (`on_face` at its middle), joined where neighbours both do.
+/// The cuts that end a piece: the indices into the `cuts` given to [`axial_section_owned`] of
+/// the points that were merged into the end, none for an end made by the meridian itself (the
+/// base of a line from its base, a whole circle).
+pub type EndCuts = Vec<usize>;
+
+/// A piece of a section with the cuts each of its two ends is made of.
+pub type OwnedPiece = (AxialPiece, [EndCuts; 2]);
+
+/// The pieces of one meridian between `cuts` (parameters, sorted, each with the indices of the
+/// points merged into it), each with whether it lies on the face (`on_face` at its middle),
+/// joined where neighbours both do.
 fn trimmed<E>(
     m: &Meridian,
-    cuts: &[f64],
+    cuts: &[(f64, EndCuts)],
     on_face: &mut impl FnMut(Point3) -> Result<bool, E>,
-) -> Result<Vec<AxialPiece>, E> {
+) -> Result<Vec<OwnedPiece>, E> {
+    const NONE: usize = usize::MAX;
+    let ends = |i: usize| cuts.get(i).map(|c| c.1.clone()).unwrap_or_default();
     // The spans between the cuts: on a line, between neighbours (a face is bounded, so it ends
     // at a cut each way); on a circle, round it from each to the next.
-    let mut spans: Vec<(f64, f64)> = cuts
+    let mut spans: Vec<(f64, f64, usize, usize)> = cuts
         .windows(2)
-        .filter_map(|w| match w {
-            [a, b] => Some((*a, *b)),
+        .enumerate()
+        .filter_map(|(i, w)| match w {
+            [a, b] => Some((a.0, b.0, i, i + 1)),
             _ => None,
         })
         .collect();
     let circle = matches!(m, Meridian::Circle { .. });
     if circle {
         match (cuts.first(), cuts.last()) {
-            (Some(first), Some(last)) => spans.push((*last, *first + 2.0 * PI)),
-            _ => spans.push((0.0, 2.0 * PI)),
+            (Some(first), Some(last)) => {
+                spans.push((last.0, first.0 + 2.0 * PI, cuts.len() - 1, 0));
+            }
+            _ => spans.push((0.0, 2.0 * PI, NONE, NONE)),
         }
     }
     let mut kept = Vec::new();
-    for &(a, b) in &spans {
+    for &(a, b, _, _) in &spans {
         kept.push(on_face(m.at(0.5 * (a + b)))?);
     }
     // Joined runs of kept spans; on a circle a run may wrap past the last cut to the first.
-    let mut runs: Vec<(f64, f64)> = Vec::new();
-    let mut open: Option<(f64, f64)> = None;
-    for (&(a, b), &keep) in spans.iter().zip(&kept) {
+    let mut runs: Vec<(f64, f64, usize, usize)> = Vec::new();
+    let mut open: Option<(f64, f64, usize, usize)> = None;
+    for (&(a, b, ia, ib), &keep) in spans.iter().zip(&kept) {
         match (keep, open.as_mut()) {
-            (true, Some(run)) => run.1 = b,
-            (true, None) => open = Some((a, b)),
+            (true, Some(run)) => {
+                run.1 = b;
+                run.3 = ib;
+            }
+            (true, None) => open = Some((a, b, ia, ib)),
             (false, _) => runs.extend(open.take()),
         }
     }
     let whole = circle && !kept.is_empty() && kept.iter().all(|k| *k);
     if let Some(run) = open {
         match runs.first_mut() {
-            Some(first) if circle && kept.first() == Some(&true) => first.0 = run.0 - 2.0 * PI,
+            Some(first) if circle && kept.first() == Some(&true) => {
+                first.0 = run.0 - 2.0 * PI;
+                first.2 = run.2;
+            }
             _ => runs.push(run),
         }
     }
     Ok(match *m {
         Meridian::Circle { centre, radius, .. } if whole => {
-            vec![AxialPiece::Circle { centre, radius }]
+            vec![(
+                AxialPiece::Circle { centre, radius },
+                [Vec::new(), Vec::new()],
+            )]
         }
         Meridian::Circle { centre, .. } => runs
             .into_iter()
-            .map(|(a, b)| AxialPiece::Arc {
-                centre,
-                start: m.at(a),
-                end: m.at(b),
+            .map(|(a, b, ia, ib)| {
+                (
+                    AxialPiece::Arc {
+                        centre,
+                        start: m.at(a),
+                        end: m.at(b),
+                    },
+                    [ends(ia), ends(ib)],
+                )
             })
             .collect(),
         Meridian::Line { .. } => runs
             .into_iter()
-            .map(|(a, b)| AxialPiece::Line {
-                start: m.at(a),
-                end: m.at(b),
+            .map(|(a, b, ia, ib)| {
+                (
+                    AxialPiece::Line {
+                        start: m.at(a),
+                        end: m.at(b),
+                    },
+                    [ends(ia), ends(ib)],
+                )
             })
             .collect(),
     })
@@ -750,8 +783,37 @@ pub fn axial_section<E>(
     extent: &[Point3],
     tol: f64,
     cuts: &[Point3],
-    mut on_face: impl FnMut(Point3) -> Result<bool, E>,
+    on_face: impl FnMut(Point3) -> Result<bool, E>,
 ) -> Result<Option<Vec<AxialPiece>>, E> {
+    Ok(axial_section_owned(
+        surface,
+        plane_point,
+        plane_normal,
+        extent,
+        tol,
+        cuts,
+        on_face,
+    )?
+    .map(|found| found.into_iter().map(|(piece, _)| piece).collect()))
+}
+
+/// [`axial_section`], each piece with, for each of its ends `[start, end]`, the indices into
+/// `cuts` of the points that end is made of (the cuts within `tol` of each other along their
+/// meridian are one end): by the cuts' identity, not by where they are. An end no cut made (the
+/// base of a cone, whole circles) has none.
+///
+/// # Errors
+///
+/// `on_face`'s error.
+pub fn axial_section_owned<E>(
+    surface: &Revolved,
+    plane_point: Point3,
+    plane_normal: Vec3,
+    extent: &[Point3],
+    tol: f64,
+    cuts: &[Point3],
+    mut on_face: impl FnMut(Point3) -> Result<bool, E>,
+) -> Result<Option<Vec<OwnedPiece>>, E> {
     if !(usable(surface, plane_point, extent, tol) && usable(surface, plane_point, cuts, tol)) {
         return Ok(None);
     }
@@ -768,8 +830,8 @@ pub fn axial_section<E>(
     }
     // Each cut on the meridian it lies on (the nearest: every point of the boundary is on the
     // surface, so where it crosses the plane is on a meridian).
-    let mut on: Vec<Vec<f64>> = vec![Vec::new(); lines.len()];
-    for p in cuts {
+    let mut on: Vec<Vec<(f64, EndCuts)>> = vec![Vec::new(); lines.len()];
+    for (index, p) in cuts.iter().enumerate() {
         let nearest = lines
             .iter()
             .map(|m| m.foot(*p))
@@ -777,7 +839,7 @@ pub fn axial_section<E>(
             .min_by(|(_, a), (_, b)| a.0.total_cmp(&b.0));
         if let Some((i, (_, t))) = nearest {
             if let Some(ts) = on.get_mut(i) {
-                ts.push(t);
+                ts.push((t, vec![index]));
             }
         }
     }
@@ -787,15 +849,25 @@ pub fn axial_section<E>(
             from_base: true, ..
         } = m
         {
-            ts.push(0.0);
+            ts.push((0.0, Vec::new()));
         }
-        ts.sort_by(f64::total_cmp);
+        ts.sort_by(|a, b| a.0.total_cmp(&b.0));
         // Cuts within the tolerance of each other along the meridian are one (an edge's end
         // and its neighbour's start, a vertex).
-        ts.dedup_by(|b, a| m.length(*a, *b) <= tol);
+        ts.dedup_by(|b, a| {
+            let same = m.length(a.0, b.0) <= tol;
+            if same {
+                a.1.append(&mut b.1);
+            }
+            same
+        });
         if let (Meridian::Circle { .. }, Some(first), Some(last)) = (m, ts.first(), ts.last()) {
-            if ts.len() > 1 && m.length(*last, *first + 2.0 * PI) <= tol {
-                ts.pop();
+            if ts.len() > 1 && m.length(last.0, first.0 + 2.0 * PI) <= tol {
+                if let Some(mut last) = ts.pop() {
+                    if let Some(first) = ts.first_mut() {
+                        first.1.append(&mut last.1);
+                    }
+                }
             }
         }
         out.extend(trimmed(m, ts, &mut on_face)?);
