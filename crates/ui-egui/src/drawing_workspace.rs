@@ -1777,7 +1777,16 @@ pub(crate) fn inspector_title(app: &SolveApp) -> &str {
 pub(crate) fn inspector_contents(app: &mut SolveApp, ui: &mut egui::Ui) {
     let top = ui.next_widget_position().y;
     let body = egui::ScrollArea::vertical().id_salt("drawing_inspector").min_scrolled_height(0.0).show(ui, |ui| panel_fields(app, ui));
+    publish_body(&body);
     crate::panel_runtime::report_content_extent(ui, top, body.content_size.y, false);
+}
+
+/// The panel's scrolling body, for scenarios: a click on a Sheet Settings handle scrolled out of it
+/// scrolls it into view first (`scenario::Harness::step`).
+fn publish_body<R>(body: &egui::scroll_area::ScrollAreaOutput<R>) {
+    crate::scenario::publish_rect("drawing:panel:body", body.inner_rect);
+    crate::scenario::publish_count("drawing:panel:body:scroll_y", f64::from(body.state.clamped_offset().y));
+    crate::scenario::publish_count("drawing:panel:body:content_height", f64::from(body.content_size.y));
 }
 
 fn panel_body(app: &mut SolveApp, ui: &mut egui::Ui) {
@@ -1798,7 +1807,8 @@ fn panel_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         });
     }
     ui.separator();
-    egui::ScrollArea::vertical().show(ui, |ui| panel_fields(app, ui));
+    let body = egui::ScrollArea::vertical().show(ui, |ui| panel_fields(app, ui));
+    publish_body(&body);
 }
 
 /// `add` inset by the panel's standard margin, without a frame of its own (the panel draws it).
