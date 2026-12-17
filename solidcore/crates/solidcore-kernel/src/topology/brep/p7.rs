@@ -3111,10 +3111,11 @@ pub fn merge_self_intersection_curves(
                 {
                     for use_id in uses {
                         if b.edgeuse(use_id).is_ok() {
+                            let trim = clipped_preimage(k, preimage, ed::interval(b, e1)?)?;
                             let _ = eu1::set_uv_trim_curve(
                                 b,
                                 use_id,
-                                eu1::UvTrimCurveArg::New(Box::new(preimage.clone())),
+                                eu1::UvTrimCurveArg::New(Box::new(trim)),
                                 tol,
                                 true,
                                 None,
@@ -3129,6 +3130,16 @@ pub fn merge_self_intersection_curves(
     Ok(new_edges)
 }
 
+fn clipped_preimage(k: &Kernel, preimage: &Curve, mut interval: Extent1d) -> Result<Curve> {
+    let mut trim = preimage.clone();
+    trim.trim(
+        k,
+        &mut interval,
+        crate::nurbs::b_spline_curve_n_lib::TrimMode::Notify,
+    )?;
+    Ok(trim)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3137,6 +3148,27 @@ mod tests {
     use crate::math::Vec3;
     use crate::surface::plane::Plane;
     use crate::topology::Region;
+
+    #[test]
+    fn clipped_seam_preimage_ends_match_the_surviving_interval() {
+        let k = Kernel::default();
+        let preimage = Curve::from(crate::curve::line::Line::from_points(
+            Vec3::ZERO,
+            Vec3::new(1.0, 2.0, 0.0),
+            3,
+        ));
+        let interval = Extent1d::from_min_max(0.25, 0.625);
+        let trim = clipped_preimage(&k, &preimage, interval).unwrap();
+        assert_eq!(trim.natural_interval(), interval);
+        for t in [0.25, 0.625] {
+            assert!(
+                trim.evaluate_point(&k, t)
+                    .unwrap()
+                    .distance(preimage.evaluate_point(&k, t).unwrap())
+                    < 1e-12
+            );
+        }
+    }
 
     fn key_of(_e: EntityRef) -> ObjectRef {
         ObjectRef {

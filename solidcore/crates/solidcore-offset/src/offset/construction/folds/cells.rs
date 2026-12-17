@@ -329,13 +329,7 @@ fn certify_extrusion(
     if !target_squared.is_finite() {
         return Ok(false);
     }
-    let mut nonsmooth: Vec<_> = net
-        .u
-        .iter()
-        .copied()
-        .filter(|&knot| net.u.iter().filter(|&&k| k == knot).count() >= net.p)
-        .collect();
-    nonsmooth.dedup();
+    let nonsmooth = nonsmooth_knots(kernel, &net.u, net.p)?;
     let mut count = 0;
     while let Some((ua, ub, ta, tb, depth)) = stack.pop() {
         kernel.check_cancelled(OP)?;
@@ -362,7 +356,7 @@ fn certify_extrusion(
                     let curvature = length(pf.at(2, 0));
                     let coefficient = Ivl::from(slope.lo).square() / Ivl::from(norm.hi)
                         - Ivl::from(distance.abs()) * Ivl::from(curvature.hi);
-                    if coefficient.is_finite() && coefficient.lo >= 0.0 {
+                    if coefficient.is_finite() && coefficient.lo > 0.0 {
                         continue;
                     }
                 }
@@ -411,4 +405,68 @@ fn certify_extrusion(
         }
     }
     Ok(true)
+}
+
+fn nonsmooth_knots(kernel: &Kernel, knots: &[f64], degree: usize) -> Result<Vec<f64>> {
+    let mut nonsmooth = Vec::new();
+    let mut previous = None;
+    let mut run = 0;
+    for &knot in knots {
+        kernel.check_cancelled(OP)?;
+        if previous == Some(knot) {
+            run += 1;
+        } else {
+            if let Some(last) = previous.filter(|_| run >= degree) {
+                nonsmooth.push(last);
+            }
+            previous = Some(knot);
+            run = 1;
+        }
+    }
+    if let Some(last) = previous.filter(|_| run >= degree) {
+        nonsmooth.push(last);
+    }
+    Ok(nonsmooth)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nonsmooth_knots_counts_each_sorted_run_once() {
+        let k = Kernel::default();
+        assert_eq!(
+            nonsmooth_knots(&k, &[0., 0., 0., 0.25, 0.5, 0.5, 1., 1., 1.], 2).unwrap(),
+            vec![0., 0.5, 1.],
+        );
+        let knots = vec![0.; 20_000];
+        assert_eq!(nonsmooth_knots(&k, &knots, 2).unwrap(), vec![0.]);
+    }
+
+    #[test]
+    fn parabolic_extrusion_at_curvature_radius_is_not_certified() {
+        // S(u,v) = (u, u²/2, v). At u=0 its speed and curvature
+        // numerator are both 1, hence its curvature radius is exactly 1.
+        // Quadratic Bezier controls on [-1,1]: (-1,1/2), (0,-1/2), (1,1/2).
+        let mut pw = Vec::new();
+        for (x, y) in [(-1., 0.5), (0., -0.5), (1., 0.5)] {
+            for z in [0., 1.] {
+                pw.extend_from_slice(&[x, y, z, 1.]);
+            }
+        }
+        let net = Nurbs {
+            p: 2,
+            q: 1,
+            nu: 3,
+            nv: 2,
+            u: vec![-1., -1., -1., 1., 1., 1.],
+            v: vec![0., 0., 1., 1.],
+            pw,
+        };
+        let k = Kernel::default();
+        let domain = Extent2d::from_bounds(-0.125, 0., 0.125, 1.);
+        assert!(!certify_extrusion(&k, &net, &domain, &domain, -1., 1.).unwrap());
+        assert!(certify_extrusion(&k, &net, &domain, &domain, -0.5, 0.5).unwrap());
+    }
 }

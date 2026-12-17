@@ -256,6 +256,7 @@ pub struct OffsetExecutive {
     pub(super) recharted_shell_triangles: bool,
     offset_brep: Option<Brep>,
     closing_faces: Vec<FaceId>,
+    pub(super) certified_fold_faces: Vec<FaceId>,
     pub(super) faceuse_to_faces: Relation<FaceuseId, FaceId>,
     pub(super) edgeuse_to_edgeuses: Relation<EdgeuseId, EdgeuseId>,
     pub(super) edge_to_faces: Relation<EdgeId, FaceId>,
@@ -425,6 +426,7 @@ impl OffsetExecutive {
             recharted_shell_triangles: false,
             offset_brep: None,
             closing_faces: Vec::new(),
+            certified_fold_faces: Vec::new(),
             faceuse_to_faces: Relation::default(),
             edgeuse_to_edgeuses: Relation::default(),
             edge_to_faces: Relation::default(),
@@ -1662,6 +1664,10 @@ impl OffsetExecutive {
                 self.blend_to_faces.relate_pair(blend, new)?;
             }
         }
+        if self.certified_fold_faces.contains(&old) {
+            self.certified_fold_faces.retain(|&f| f != old);
+            self.certified_fold_faces.extend_from_slice(fragments);
+        }
         if self.closing_faces.contains(&old) {
             self.closing_faces.retain(|&f| f != old);
             self.closing_faces.extend_from_slice(fragments);
@@ -1673,6 +1679,7 @@ impl OffsetExecutive {
     /// `m_vVToF` and `m_vBlendToFaces` forget the pairs whose second is gone, and
     /// `m_vBlendToFaces` also those whose first is gone.
     pub(super) fn forget_faces(&mut self, gone: &BTreeSet<FaceId>) -> Result<()> {
+        self.certified_fold_faces.retain(|f| !gone.contains(f));
         forget_seconds(&mut self.faceuse_to_faces, gone, None)?;
         forget_seconds(&mut self.edge_to_faces, gone, None)?;
         forget_seconds(&mut self.vertex_to_faces, gone, None)?;
@@ -3648,7 +3655,10 @@ impl OffsetExecutive {
                 Ok(Some(retained))
             })();
             return match result {
-                Ok(Some(retained)) => Ok(retained),
+                Ok(Some(retained)) => {
+                    self.certified_fold_faces.extend_from_slice(&retained);
+                    Ok(retained)
+                }
                 Ok(None) => Err(failed(OffsetFailure::NotCertified {
                     face: face_id,
                     distance: self.offset_distance,

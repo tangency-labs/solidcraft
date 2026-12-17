@@ -104,6 +104,7 @@ pub fn imprint_fold_seams(
             uv_curve_2: second.clone(),
         });
     }
+    let existing_faces = crate::topology::brep::p1::faces(scratch, None)?;
     let seams = merge_self_intersection_curves(
         kernel,
         scratch,
@@ -116,7 +117,7 @@ pub fn imprint_fold_seams(
     // Splitting a boundary can leave its new uses without pcurves. The fold
     // preimages above are explicit; fill only missing boundary curves before S4.
     scratch.refresh_cached_topology();
-    crate::topology::brep::p2::create_missing_uv_trim_curves(kernel, scratch)?;
+    fill_arrangement_trims(kernel, scratch, face, &existing_faces)?;
     Ok(seams)
 }
 
@@ -157,4 +158,58 @@ fn paired_seams(result: SurfaceIntersection, tolerance: f64) -> Result<Vec<FoldS
         });
     }
     Ok(seams)
+}
+
+fn fill_arrangement_trims(
+    kernel: &Kernel,
+    scratch: &mut Brep,
+    face: FaceId,
+    existing_faces: &[FaceId],
+) -> Result<()> {
+    for use_id in crate::topology::brep::p2::edgeuses(scratch, None)? {
+        let Some(owner) = crate::topology::edgeuse::p1::face(scratch, use_id)? else {
+            continue;
+        };
+        if owner != face && existing_faces.contains(&owner) {
+            continue;
+        }
+        if crate::topology::edgeuse::p1::uv_trim_curve_pointer(scratch, use_id)?.is_none() {
+            crate::topology::edgeuse::p3::get_or_create_uv_trim_curve(
+                kernel, scratch, use_id, false, false, true,
+            )?
+            .status?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arrangement_trims_leave_unrelated_faces_untouched() {
+        let mut k = Kernel::default();
+        let mut b = crate::primitive::api_primitives::create_box(
+            &mut k,
+            crate::math::Vec3::ZERO,
+            1.,
+            1.,
+            1.,
+        )
+        .unwrap();
+        b.set_editing_enabled(true);
+        let faces = crate::topology::brep::p1::faces(&b, None).unwrap();
+        let uses = crate::topology::brep::p2::edgeuses(&b, None).unwrap();
+        for &eu in &uses {
+            b.edgeuse_mut(eu).unwrap().uv_trim_curve = None;
+        }
+        fill_arrangement_trims(&k, &mut b, faces[0], &faces).unwrap();
+        for eu in uses {
+            let owner = crate::topology::edgeuse::p1::face(&b, eu).unwrap();
+            if owner != Some(faces[0]) {
+                assert!(b.edgeuse(eu).unwrap().uv_trim_curve.is_none());
+            }
+        }
+    }
 }

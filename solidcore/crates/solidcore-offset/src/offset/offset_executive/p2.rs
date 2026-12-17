@@ -4453,7 +4453,12 @@ impl OffsetExecutive {
                 // (not upstream, #27064) a kept face of a local operation lies on its own
                 // surface within its own trims, its edges and vertices those of the input:
                 // nothing meets it past its rim, so it is not extended and keeps its trims.
-                if self.closing_faces().contains(&id) || self.is_kept_offset_face(id) {
+                // Certified fold supports already cover their final trims. Replacing
+                // them would discard the selected SSI preimages.
+                if self.closing_faces().contains(&id)
+                    || self.is_kept_offset_face(id)
+                    || self.certified_fold_faces.contains(&id)
+                {
                     continue;
                 }
                 record.mark(Some(&kernel.context), mark_type);
@@ -8126,6 +8131,33 @@ mod tests {
             exec.inverted_faces.insert(face);
         };
         assert_eq!(run(&inverted).0, unsure);
+    }
+
+    #[test]
+    fn certified_fold_face_keeps_its_support_through_extension() {
+        let mut kernel = Kernel::default();
+        let (mut result, face_id) = one_face(true);
+        result.face_mut(face_id).unwrap().rectangular_trim = 1;
+        let key = result_key(EntityRef::Face(face_id));
+        let original_domain = result.face(face_id).unwrap().uv_domain;
+        let mut fixture = NotificationFixture::new(&source_brep());
+        let mut exec = executive();
+        exec.certified_fold_faces.push(face_id);
+        exec.insert_extended_surface(
+            key.key.0,
+            Surface::from(Plane::from_normal(Vec3::Z, Vec3::Z)),
+        );
+        exec.set_offset_brep(result);
+        exec.extend_result_faces_prefix(&mut kernel, MarkType::Mark, &mut fixture.context())
+            .unwrap();
+        let face = exec.offset_brep().unwrap().face(face_id).unwrap();
+        assert_eq!(face.rectangular_trim, 1);
+        assert_eq!(face.uv_domain, original_domain);
+        assert!(!fixture
+            .records
+            .get(&key.key)
+            .unwrap()
+            .is_marked(&kernel.context, MarkType::Mark));
     }
 
     #[test]
