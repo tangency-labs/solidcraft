@@ -1,1 +1,1 @@
-blend: a Join whose rail misses a seam edge on a face beside the chain retries with that seam moved off the chain (#34107)
+blend: a cylinder seam or seam split proved in closed form to lie inside the rolling-ball band is moved off the chain before blending (#34107)
