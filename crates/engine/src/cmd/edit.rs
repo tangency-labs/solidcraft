@@ -22,6 +22,7 @@ use crate::schema::edit::{
     TimelineReorderManyParams, TimelineReorderParams, TimelineReordered, TimelineReorderedMany, TimelineRollToParams, TimelineRollbackParams,
     TimelineStepParams, TimelineSuppressParams, TimelineSuppressResult, TimelineUngroupParams, TimelineUngrouped,
 };
+use crate::schema::edit::{DimensionsOnClick, DimensionsOnClickParams};
 use crate::schema::select::{
     EdgeLoopParams, EdgeLoopResult, ParallelEdgesParams, PartialPick, SameLookParams, SelectAllParams, SelectClearParams, SelectClearResult,
     SelectFilterParams, SelectFilterResult, SelectInvertParams, SelectItem, SelectMode, SelectSetParams, SelectSetResult, SharpEdgesParams,
@@ -344,6 +345,16 @@ pub static COMMANDS: &[CommandSpec] = &[
          the face's whole body, the feature that made it, the innermost placement or the top-level component holding it, or \
          sketch geometry only. A window setting: the design is untouched",
     ),
+    CommandSpec::new("select.dimensions_on_click", "Show Dimensions on Click", crate::checked!("select.dimensions_on_click", dimensions_on_click))
+        .icon("select")
+        .noundo()
+        .doc_only()
+        .contract(&DIMENSIONS_ON_CLICK_CONTRACT)
+        .output(output_schema_for::<DimensionsOnClick>)
+        .params(
+            "on?: bool (omitted: switch) → on?; a plain click on a face also shows the dimensions that made it, to drag or type \
+             (window setting, off by default)",
+        ),
     CommandSpec::new("select.parallel_edges", "Select Parallel Edges", crate::checked!("select.parallel_edges", select_parallel_edges))
         .icon("select")
         .noundo()
@@ -385,6 +396,7 @@ const REORDER_CONTRACT: TypedContract<TimelineReorderParams> = TypedContract::ne
 const REORDER_MANY_CONTRACT: TypedContract<TimelineReorderManyParams> = TypedContract::new();
 const REDEFINE_CONTRACT: TypedContract<TimelineRedefineParams> = TypedContract::new();
 const SELECT_MODE_CONTRACT: TypedContract<SelectModeParams> = TypedContract::new();
+const DIMENSIONS_ON_CLICK_CONTRACT: TypedContract<DimensionsOnClickParams> = TypedContract::new();
 const PLAY_CONTRACT: crate::schema::TypedContract<crate::schema::edit::TimelinePlayParams> = crate::schema::TypedContract::new();
 
 fn play(_s: &mut Session, p: &Value) -> Result<Value> {
@@ -3199,6 +3211,19 @@ fn select_mode(_s: &mut Session, p: &Value) -> Result<Value> {
     reply("select.mode", SelectModeResult { mode, param_warnings: Vec::new() })
 }
 
+/// `select.dimensions_on_click`: check the request and echo it. The window applies it to its
+/// preference; the session and the design are not changed.
+fn dimensions_on_click(_s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "select.dimensions_on_click";
+    let p = match p {
+        Value::Null => json!({}),
+        Value::Object(_) => p.clone(),
+        _ => return Err(bad(CMD, "parameters must be an object")),
+    };
+    let request: DimensionsOnClickParams = serde_json::from_value(p).map_err(|e| bad(CMD, e.to_string()))?;
+    reply(CMD, DimensionsOnClick { on: request.on, param_warnings: Vec::new() })
+}
+
 /// `select.mode`'s `mode`, with the handler's message for anything else.
 pub(crate) fn pick_mode(v: &Value) -> std::result::Result<PickMode, String> {
     PickMode::deserialize(v).map_err(|_| "mode must be faces, bodies, features, parts, components or sketch".to_string())
@@ -3232,16 +3257,14 @@ fn select_parallel_edges(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(CMD, format!("`{name}` has no edge {index}")));
     }
     let line = body.body.edge_line(index).ok_or_else(|| bad(CMD, format!("edge {index} of `{name}` is not straight")))?;
-    let items: Vec<Sel> = (0..edges)
-        .filter_map(|i| {
-            let edge = body.body.edge_line(i)?;
-            crate::kernel::directions_parallel(edge.direction, line.direction, crate::kernel::PARALLEL_ANGLE).then(|| Sel::Edge {
-                body: name.clone(),
-                index: i,
-                point: edge.start.lerp(edge.end, 0.5),
+    let items: Vec<Sel> =
+        (0..edges)
+            .filter_map(|i| {
+                let edge = body.body.edge_line(i)?;
+                cad_geom::affine::directions_parallel(edge.direction.into(), line.direction.into(), cad_geom::affine::PARALLEL_ANGLE)
+                    .then(|| Sel::Edge { body: name.clone(), index: i, point: edge.start.lerp(edge.end, 0.5) })
             })
-        })
-        .collect();
+            .collect();
     select_set(s, &json!({"items": items}))
 }
 
@@ -4560,14 +4583,16 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let FeatureKind::Split { whole_curves, sketch: Some(_), .. } = &old.kind
         && cid == "solid.split_body"
+        && params.get("trim_planes").is_none_or(Value::is_null)
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("whole_curves").or_insert_with(|| json!(whole_curves));
     }
     // Split Body's dialog omits the script's body-local name selector. Keep it when the split
-    // still targets the same body. An explicit point or null takes precedence.
+    // still targets the same body and keeps all pieces. An explicit point or null takes precedence.
     if let FeatureKind::Split { body, keep_name_at: Some(point), .. } = &old.kind
         && cid == "solid.split_body"
+        && params.get("trim_piece").is_none_or(Value::is_null)
         && str_(&params, "body") == Some(body.as_ref())
         && let Some(parameters) = params.as_object_mut()
     {

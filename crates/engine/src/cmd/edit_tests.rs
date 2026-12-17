@@ -5711,7 +5711,8 @@ fn roll_forward_recovers_a_numbered_inner_wall_fillet() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"distance": 8, "direction": "negative", "operation": "cut"}));
     run(&mut s, "solid.shell", json!({"faces": [[15, 15, 10]], "thickness": 0.5}));
-    let edges = run(&mut s, "model.edges", json!({"body": "Body1"}));
+    // The pocket liner is disconnected from the outer wall after opening the top.
+    let edges = run(&mut s, "model.edges", json!({"body": "Body1 (1)"}));
     assert!(edges["edges"].as_array().unwrap().iter().any(|e| e["name"] == "F5:inner(F4:bottom)|F5:inner(F4:side:c1)"), "{edges}");
     run(&mut s, "solid.fillet", json!({"edges": [[0, 3, 1.5]], "radius": 0.2, "name": "Round"}));
     let before = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
