@@ -69,6 +69,12 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         apply_emboss_pieces(mb.traced(), pieces, signed)?
                     }
                 };
+                // Each raised piece overlaps the picked face, so it meets the body; checked all the
+                // same, as an Emboss with no picked face is below.
+                let pieces = |b: &Body| b.lumps().map_or(1, |l| l.len());
+                if !*deboss && traced.body.shell_count() > mb.body.shell_count() && pieces(&traced.body) > pieces(&mb.body) {
+                    return Err(emboss_apart(&mb.name, pieces(&traced.body)));
+                }
                 if let Some(slot) = st.bodies.get_mut(i) {
                     *slot = mb.remade(traced);
                 }
@@ -83,7 +89,13 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // side of the material, a depth that stops short) used to report success and change
             // nothing. Say so: the body is compared before and after, as the command's reply does.
             let before: Vec<Body> = st.bodies.iter().map(|b| b.body.clone()).collect();
+            let before_state = (!*deboss).then(|| ModelState { bodies: st.bodies.clone(), ..ModelState::default() });
             apply_op(doc, st, f, tools, if *deboss { Operation::Cut } else { Operation::Join }, &crate::plain(targets))?;
+            if let Some(before_state) = &before_state
+                && let Some((name, n)) = super::join_pieces_added(before_state, st).first()
+            {
+                return Err(emboss_apart(name, *n));
+            }
             let unchanged = st.bodies.len() == before.len() && st.bodies.iter().zip(&before).all(|(b, old)| old.same(&b.body));
             if unchanged {
                 let what = if *deboss { "deboss" } else { "emboss" };
@@ -4208,6 +4220,17 @@ fn tag_panels(sk: &mut crate::SurfaceSheet, before: Option<&crate::SurfaceSheet>
         sk.recipes.retain(|(k, _)| *k != key);
         sk.recipes.push((key, recipe));
     }
+}
+
+/// Why an Emboss is refused whose raised material stands apart from body `name`, leaving it in
+/// `n` pieces (#34357): a plate raised from a sketch plane clear of the body, or over a body other
+/// than its target. Unlike an Extrude Join, an Emboss has no New Body for a separate piece, so it
+/// is never what was meant.
+fn emboss_apart(name: &str, n: usize) -> DocError {
+    DocError::Invalid(format!(
+        "emboss: the raised profile doesn't touch `{name}` and would leave it in {n} separate pieces; \
+         draw the profile over the body, or pick a Target Face to raise it onto"
+    ))
 }
 
 /// Join (`depth > 0`) or cut projected emboss pieces onto `body`, keeping kernel lineage across

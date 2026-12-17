@@ -13990,8 +13990,9 @@ fn track_altered_sheets(before: &ModelState, after: &mut ModelState, f: &Feature
 }
 
 /// A Join whose material meets none of its targets still joins it, to the first target as a
-/// separate piece (see `apply_traced`), and so do an Emboss (#23375), a Rib, a Mirror of a Rib and
-/// a raised Cell Grid, which join with no operation to pick (#23673): a valid body in several
+/// separate piece (see `apply_traced`), and so do a Rib, a Mirror of a Rib, a raised Cell Grid and
+/// a copy of an Emboss, which join with no operation to pick (#23673; an Emboss itself is refused
+/// there, #34357): a valid body in several
 /// pieces, but rarely what was meant
 /// when Join was left on by mistake. Says so when a feature's Join leaves the bodies it changed
 /// in more pieces than they had (#4434). Combine also names the separate pieces it
