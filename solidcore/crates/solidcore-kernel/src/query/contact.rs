@@ -1123,7 +1123,9 @@ fn point_trim_lower(
         .depth_patches
         .as_ref()
         .ok_or_else(|| SolidError::invalid_input(OP, "missing penetration face patches"))?;
-    let (pieces, slack) = patches.pieces_about(Some(domain), point)?;
+    let (pieces, slack) = patches.pieces_about_with_poll(Some(domain), point, || {
+        k.check_cancelled("query::contact::penetration")
+    })?;
     if pieces.is_empty() {
         return Ok(0.0);
     }

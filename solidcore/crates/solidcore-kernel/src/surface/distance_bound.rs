@@ -778,6 +778,16 @@ impl BezierPatches {
     ///
     /// As [`pieces_about`]'s for the box and the point.
     pub fn pieces_about(&self, uv_box: Option<&Extent2d>, p: Point3) -> Result<(Vec<Piece>, f64)> {
+        self.pieces_about_with_poll(uv_box, p, || Ok(()))
+    }
+
+    /// Also poll the caller's work limit before reading each patch.
+    pub(crate) fn pieces_about_with_poll(
+        &self,
+        uv_box: Option<&Extent2d>,
+        p: Point3,
+        mut poll: impl FnMut() -> Result<()>,
+    ) -> Result<(Vec<Piece>, f64)> {
         if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
             return Err(SolidError::invalid_input(OP, "point not finite"));
         }
@@ -808,6 +818,7 @@ impl BezierPatches {
         let mut pieces = Vec::new();
         let _ = pieces.try_reserve_exact(patches.iter().map(Vec::len).sum());
         for patch in patches.iter().flatten() {
+            poll()?;
             let [u0, u1, v0, v1] = knots_of(patch)?;
             // the part of the patch inside the UV box, in the patch's [0, 1]^2
             let mut part = WHOLE;
