@@ -2049,7 +2049,9 @@ fn take_first_pass_faces(b: &mut Brep) -> solidcore::Result<Vec<MadeBlendFace>> 
 
 /// Two-pass corners of constant-radius rounds ([`solidcore::blend::blend_corner::mixed_saddle`]).
 /// The first pass leaves either arcs joining the second pass's rim edges or mitres
-/// continuing its wall edges. A rim built first keeps the caller's turns elsewhere.
+/// continuing its wall edges. A rim built first keeps the caller's turns at its other
+/// corners; a swept turn asked anywhere keeps the single pass, as a swept rim corner at a
+/// picked wall leaves no mitre to continue. Arc plans mitre their isolated first edges.
 #[allow(clippy::too_many_arguments)]
 fn mixed_saddle_passes(
     k: &mut Kernel,
@@ -2066,14 +2068,23 @@ fn mixed_saddle_passes(
     let MixedSaddlePlan::Passes(plan) = mixed_saddle_plan(k, b, picked, sizes)? else {
         return Ok(None);
     };
+    let mitres = plan.continues_mitres();
+    if mitres && any_swept(options.turn, edge_turns) {
+        return Ok(None);
+    }
     plan.tag_before_first(k, b)?;
     let (first_edges, first_sizes) = plan.first_pass();
-    let first_turns: Vec<_> = picked
-        .iter()
-        .zip(edge_turns)
-        .filter(|(e, _)| first_edges.contains(e))
-        .map(|(&e, &t)| (e, EdgeEndTurns::uniform(t)))
-        .collect();
+    let (first_turn, first_turns) = if mitres {
+        let turns: Vec<_> = picked
+            .iter()
+            .zip(edge_turns)
+            .filter(|(e, _)| first_edges.contains(e))
+            .map(|(&e, &t)| (e, EdgeEndTurns::uniform(t)))
+            .collect();
+        (options.turn, turns)
+    } else {
+        (Turn::Mitre, Vec::new())
+    };
     let outer_log = k.blend_face_log.take();
     if outer_log.is_some() {
         k.blend_face_log = Some(BlendFaceLog::default());
@@ -2084,7 +2095,7 @@ fn mixed_saddle_passes(
         together(
             &first_edges,
             Section::Round(&first_sizes),
-            options.turn,
+            first_turn,
             &first_turns,
             &[],
             options.contract,
@@ -2109,12 +2120,14 @@ fn mixed_saddle_passes(
     let mut pass2_sizes = Vec::new();
     let mut pass2_origin = Vec::new();
     let mut pass2_turns = Vec::new();
-    for (((&e, &size), &origin), &turn_src) in second
+    let mut pass2_continues = Vec::new();
+    for ((((&e, &size), &origin), &turn_src), &continues) in second
         .edges
         .iter()
         .zip(&second.sizes)
         .zip(&second.origin_pick)
         .zip(&second.turn_pick)
+        .zip(&second.continues_pick)
     {
         let Some(pos) = edge_list.iter().position(|&x| x == e) else {
             return Ok(Some(Err(Error::Exception)));
@@ -2122,6 +2135,7 @@ fn mixed_saddle_passes(
         pass2_indices.push(pos);
         pass2_sizes.push(size);
         pass2_origin.push(origin);
+        pass2_continues.push(continues);
         if !edge_turns.is_empty() {
             if let Some(&et) = edge_turns.get(turn_src) {
                 pass2_turns.push(et);
@@ -2184,9 +2198,15 @@ fn mixed_saddle_passes(
             log.sessions.extend(p2.sessions);
         }
     }
-    for (&was_dropped, &origin) in pass2_blended.dropped.iter().zip(&pass2_origin) {
+    for ((&was_dropped, &origin), &continues) in pass2_blended
+        .dropped
+        .iter()
+        .zip(&pass2_origin)
+        .zip(&pass2_continues)
+    {
         if was_dropped {
-            if let Some(pick_idx) = origin {
+            // A wall round that stops short of its mitre is not whole either.
+            if let Some(pick_idx) = origin.or(continues) {
                 if let Some(flag) = dropped.get_mut(pick_idx) {
                     *flag = true;
                 }

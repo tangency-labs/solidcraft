@@ -42,12 +42,13 @@ use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
 
 const OP: &str = "blend::blend_corner::mixed_saddle";
 
-/// How to build a constant-radius round selection containing mixed valence-3 corners.
+/// How to build a constant-radius round selection containing two-pass corners.
 pub enum MixedSaddlePlan {
-    /// No qualifying mixed valence-3 corner: use the single-pass construction.
+    /// No qualifying corner: use the single-pass construction.
     NotApplicable,
-    /// Two passes: odd-convexity vertical edges first, then remaining edges plus the new
-    /// tangent arc edges linking each pair.
+    /// Two passes: odd-convexity vertical edges, or a whole planar rim, first; then the
+    /// remaining edges plus the edges pass 1 made to join them (tangent arcs linking each
+    /// pair, or the rim's mitres continuing each wall edge).
     Passes(MixedSaddlePasses),
 }
 
@@ -86,14 +87,17 @@ enum Along {
 
 /// Result of preparing pass 2 after pass 1 has modified `b`.
 pub struct MixedSaddleSecondPass {
-    /// Edges for pass 2 (surviving second-pass remnants followed by new corner arcs).
+    /// Edges for pass 2 (surviving second-pass remnants followed by the new joining edges).
     pub edges: Vec<EdgeId>,
     /// Radius for each edge in `edges`.
     pub sizes: Vec<f64>,
-    /// Original pick index for each edge in `edges`, or `None` for a new corner arc.
+    /// Original pick index for each edge in `edges`, or `None` for a new joining edge.
     pub origin_pick: Vec<Option<usize>>,
     /// Source pick index whose turn metadata each edge in `edges` inherits.
     pub turn_pick: Vec<usize>,
+    /// For a rim mitre, the wall pick whose round runs on along it: that round is not
+    /// whole where pass 2 drops the mitre. `None` for every other edge.
+    pub continues_pick: Vec<Option<usize>>,
     /// Indices in the caller's original `picked` slice consumed whole by pass 1.
     pub dropped_picks: Vec<usize>,
 }
@@ -794,6 +798,16 @@ fn wall_mitre(
 }
 
 impl MixedSaddlePasses {
+    /// Whether pass 2 runs on along mitres pass 1 leaves (the rim plan). Those mitres
+    /// exist only where pass 1 mitres the rim at each picked wall; a swept turn there
+    /// leaves a corner face instead.
+    #[must_use]
+    pub fn continues_mitres(&self) -> bool {
+        self.corners
+            .iter()
+            .any(|c| matches!(c.along, Along::Mitre { .. }))
+    }
+
     /// Pass 1 edges and their radii.
     #[must_use]
     pub fn first_pass(&self) -> (Vec<EdgeId>, Vec<f64>) {
@@ -905,6 +919,7 @@ impl MixedSaddlePasses {
         let mut sizes = Vec::new();
         let mut origin_pick = Vec::new();
         let mut turn_pick = Vec::new();
+        let mut continues_pick = Vec::new();
         let mut dropped_picks = Vec::new();
         for (pos, &(pick_idx, _, size)) in self.second.iter().enumerate() {
             let list = remnants.get(pos).map(Vec::as_slice).unwrap_or_default();
@@ -918,6 +933,7 @@ impl MixedSaddlePasses {
                     sizes.push(size);
                     origin_pick.push(Some(pick_idx));
                     turn_pick.push(pick_idx);
+                    continues_pick.push(None);
                 }
             }
         }
@@ -949,7 +965,7 @@ impl MixedSaddlePasses {
                 .get(ci)
                 .map(Vec::as_slice)
                 .unwrap_or_default();
-            let (join, radius, source) = match c.along {
+            let (join, radius, source, continues) = match c.along {
                 Along::Arc {
                     pair: [p0, p1],
                     radius,
@@ -960,6 +976,7 @@ impl MixedSaddlePasses {
                         find_arc_chain(k, b, &va, &vb, first_made_faces, shared_faces, &edges)?,
                         radius,
                         p0,
+                        None,
                     )
                 }
                 Along::Mitre { wall, radius } => {
@@ -967,7 +984,7 @@ impl MixedSaddlePasses {
                     let Some(seam) = wall_mitre(b, &ends, first_made_faces, shared_faces)? else {
                         return Ok(None);
                     };
-                    (vec![seam], radius, wall)
+                    (vec![seam], radius, wall, Some(wall))
                 }
             };
             if join.is_empty() {
@@ -979,6 +996,7 @@ impl MixedSaddlePasses {
                     sizes.push(radius);
                     origin_pick.push(None);
                     turn_pick.push(source);
+                    continues_pick.push(continues);
                 }
             }
         }
@@ -988,6 +1006,7 @@ impl MixedSaddlePasses {
             sizes,
             origin_pick,
             turn_pick,
+            continues_pick,
             dropped_picks,
         }))
     }
