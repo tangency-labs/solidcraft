@@ -2102,6 +2102,65 @@ fn a_loft_sheet_to_a_turned_square_is_a_band() {
     assert_eq!(all, (0..8).collect::<Vec<_>>());
 }
 
+/// A loft sheet between two lines running opposite ways is a bow tie: every ruling passes
+/// through (5, 0, 2.5), so its signed area is 0 and it is no face. It was returned as one face
+/// whose own check fails (found by SCX's truth catalogue); now it is refused. The same lines
+/// running the same way give the 10 by 5 rectangle.
+#[test]
+fn a_loft_sheet_between_lines_running_opposite_ways_is_refused() {
+    rig_fixes();
+    let bow_tie = [
+        vec![line([0.0; 3], [10.0, 0.0, 0.0])],
+        vec![line([10.0, 0.0, 5.0], [0.0, 0.0, 5.0])],
+    ];
+    match loft_sheet(&bow_tie, 1) {
+        Err(Error::Refused { operation, reason }) => {
+            assert_eq!(operation, "loft");
+            assert!(reason.contains("folds or crosses itself"), "{reason}");
+        }
+        other => panic!("the bow tie must be refused, got {:?}", other.map(|_| ())),
+    }
+    let (rectangle, _) = loft_sheet(
+        &[
+            vec![line([0.0; 3], [10.0, 0.0, 0.0])],
+            vec![line([0.0, 0.0, 5.0], [10.0, 0.0, 5.0])],
+        ],
+        1,
+    )
+    .unwrap();
+    assert!(rectangle.check(CheckLevel::All).unwrap().is_valid());
+}
+
+/// Four squares, each (x, y, side, z) by its low corner: (0, 0, 10, 0), (8, 1, 8, 2),
+/// (8, 0, 10, 10), (20, 0, 10, 11), at degree 3. The second is far to the side and close above
+/// the first, the last close above the third: the walls rise above the last plane and come back
+/// down through the last square, and the body was returned with its own check reporting
+/// edge-surface gaps of 0.018 against 1e-5 (found by SCX's truth catalogue). Now it is refused;
+/// the first three alone (#29644) still build, valid.
+#[test]
+fn a_loft_whose_walls_come_back_through_its_end_is_refused() {
+    rig_fixes();
+    let three = vec![
+        square(0.0, 0.0, 10.0, 0.0),
+        square(8.0, 1.0, 8.0, 2.0),
+        square(8.0, 0.0, 10.0, 10.0),
+    ];
+    let b = loft(&three, 3, true).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let mut four = three;
+    four.push(square(20.0, 0.0, 10.0, 11.0));
+    match loft(&four, 3, true) {
+        Err(Error::Refused { operation, reason }) => {
+            assert_eq!(operation, "loft");
+            assert!(reason.contains("validity check"), "{reason}");
+        }
+        other => panic!(
+            "the crossed loft must be refused, got {:?}",
+            other.map(|_| ())
+        ),
+    }
+}
+
 /// A loft sheet needs two sections or more, of one count of curves, and a degree of 1 to 3.
 #[test]
 fn a_loft_sheet_refuses_bad_sections() {

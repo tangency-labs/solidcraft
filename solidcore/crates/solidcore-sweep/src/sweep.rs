@@ -13,6 +13,7 @@ pub mod canal;
 pub mod cornered;
 pub mod directed;
 pub mod extrude;
+pub mod loft_crossing;
 pub mod loft_end_frames;
 pub mod loft_rails;
 pub mod loft_sections;
