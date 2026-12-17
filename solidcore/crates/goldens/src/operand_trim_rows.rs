@@ -1231,12 +1231,14 @@ mod local_operation {
 ///
 /// #31571 moves more values in all four `extrusion.smb` rows, which now list 144
 /// (`add_by_faces_extrusion`, `attributes_add_by_faces_extrusion`), 104
-/// (`multi_feature_adv_extrusion`) and 152 (`multi_feature_extrusion`). In the base and
-/// `feature2` bodies the samples of the intersection edge on the free-form face come onto
-/// the box's coordinates (7.999822058350876 to 8.0, 8.999911029175438 to
-/// 8.999999999999998), that edge's natural interval [37.1362072, 39.1362072] moves by
-/// 5.0e-5 and keeps its length 2, and 64 to 82 more values per row move by at most 5 ulps.
-/// `multi_feature_adv_extrusion`'s 10 values from #30942 are main's again.
+/// (`multi_feature_adv_extrusion`) and 152 (`multi_feature_extrusion`). In each of the base and
+/// `feature2` bodies 16 values move by more than rounding: one face's domain [6.897082456191727,
+/// 7.897171427016291] (width 1.0000890) narrows to [6.897082456191728, 7.897082456191729], width 1
+/// to within an ulp of its bounds; a coordinate of six of that face's nine samples comes onto 8
+/// (from 7.999822058350876) or to within an ulp of 9 (from 8.999911029175438); and an edge's
+/// interval [37.1362072, 39.1362072] moves by 5.0e-5 and keeps its length 2. 64 to 80 more values
+/// per row move by at most 5 ulps. `multi_feature_adv_extrusion`'s 10 values from #30942 are main's
+/// again.
 mod feature_executive {
     use super::{certify_body, plain_digest, Class, FALSE_POSITIVES};
     use crate::units::blend_feature_executive::{result_breps, Runner};
