@@ -16,7 +16,9 @@ use super::{drive_with_contact, joint_id, keyed, occurrences_with_root, path_wor
 use crate::cmd::joints::{active_joint_values, occurrence_id};
 use crate::params::{bad, bool_, num};
 use crate::schema::motion::PartPlace;
-use crate::schema::motion_analysis::{CollidingPair, MotionInterference, MotionPlot, PlotSeries, PlottedPoint, StudyStop, UnbuiltCable};
+use crate::schema::motion_analysis::{
+    CollidingPair, DeclaredPair, MotionInterference, MotionPlot, PlotSeries, PlottedPoint, StudyStop, UnbuiltCable,
+};
 use crate::{EngineError, Result, Session};
 
 pub const PLOT_DOC: &str = "study: id|name; joints?: [id|name] (default: every joint that moves); occurrence? and point? (a point \
@@ -34,7 +36,7 @@ pub const INTERFERENCE_DOC: &str = "study: id|name; occurrences?: [ids or names]
      as an arm against the parts it must miss), or contact_sets?: true (the pairs of the design's contact sets); exclude_pairs?: [[a, b]] (occurrences by id or name: \
      pairs of bodies under a and b are not checked); samples? \
      (2…1000, default the study's steps + 1); budget_s?: seconds (above 0, at most 86400; default a fixed work budget): the \
-     time the check may take instead, looked at between samples, for a mechanism such as a gear train that needs longer → collisions: [{a, b, first_step, last_step, steps: [[from, to]…] (the step ranges where they overlap), \
+     time the check may take instead, looked at between samples, for a mechanism such as a gear train that needs longer → intended?: [{a, b, reason}] (pairs of bodies declared intended, for the session or saved in the design with assembly.intended_contact.add: not checked, never a collision); collisions: [{a, b, first_step, last_step, steps: [[from, to]…] (the step ranges where they overlap), \
      volume_mm3 (the most volume they share at a sample, worked out exactly from the bodies), deepest_step (the first sample \
      sharing that volume), not_measured (null, or why the volume was not worked out at every sample they overlap, such as \
      a budget it ran past: then volume_mm3 and deepest_step are null, never an estimate), depth_mm (how far into each \
@@ -467,6 +469,26 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
 /// `motion.interference` with at most `budget` collision work (see `ContactGeometry::hits`), or,
 /// given `seconds`, with that time instead: the work is then not counted against a budget, and
 /// the time is looked at before each sample, so the last one may run past it (#7855).
+/// Leaves out of `geometry` the pairs of bodies declared intended in `s` (for the session, or saved
+/// in the design, #32248), and returns them as the reply lists them.
+fn set_aside_intended(s: &Session, geometry: &mut ContactGeometry) -> Vec<DeclaredPair> {
+    let declared = crate::cmd::interference::Declared::new(s);
+    let st = s.model.state();
+    let world = |name: &str, path: &[u64]| {
+        let component = path.last().and_then(|id| s.doc.occurrences.iter().find(|o| o.id == *id)).map_or(0, |o| o.component);
+        s.doc.world_body_name(&st, name, component, path)
+    };
+    geometry
+        .set_aside(|(an, ap), (bn, bp)| {
+            let (a, b) = (world(an, ap), world(bn, bp));
+            let reason = declared.reason(&a, &b)?.to_string();
+            Some((a, b, reason))
+        })
+        .into_iter()
+        .map(|(a, b, reason)| DeclaredPair { a, b, reason })
+        .collect()
+}
+
 pub(super) fn interference_within(s: &mut Session, p: &Value, budget: usize, seconds: Option<f64>) -> Result<Value> {
     let cmd = "motion.interference";
     let deadline = seconds.and_then(|v| std::time::Duration::try_from_secs_f64(v).ok()).and_then(|d| web_time::Instant::now().checked_add(d));
@@ -475,6 +497,9 @@ pub(super) fn interference_within(s: &mut Session, p: &Value, budget: usize, sec
     let m = if m.has_model_keys() { m } else { super::resolve_study(s, &m, cmd)? };
     let n = samples(p, &m, 2, cmd)?;
     let mut geometry = checked_pairs(s, p, cmd)?;
+    // Pairs declared intended, for the session or saved in the design (#32248), are not checked:
+    // listed apart, with why.
+    let intended = set_aside_intended(s, &mut geometry);
     let mut found: BTreeMap<(MemberKey, MemberKey), Collision> = BTreeMap::new();
     let (mut work, mut checked, mut truncated) = (0usize, 0usize, false);
     let mut booleans = MAX_BOOLEANS;
@@ -493,6 +518,7 @@ pub(super) fn interference_within(s: &mut Session, p: &Value, budget: usize, sec
         }
         if rebuilt || (k == 0 && m.has_model_keys()) || follows {
             geometry = checked_pairs(t, p, cmd)?;
+            set_aside_intended(t, &mut geometry);
         }
         if follows {
             for f in t.doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::CableBody { .. }) && !f.suppressed) {
@@ -591,6 +617,7 @@ pub(super) fn interference_within(s: &mut Session, p: &Value, budget: usize, sec
         clear,
         collisions,
         unbuilt,
+        intended,
         pairs: geometry.pair_count(),
         // A sample the budget stopped at was recorded before it was checked: only those below
         // `checked` are taken off.
