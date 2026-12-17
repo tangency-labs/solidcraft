@@ -1502,7 +1502,7 @@ pub fn sweep_placed(
     match (body, exact) {
         (Ok(body), _) => {
             if cap {
-                ends_clear(&body, profile, path, &placed)?;
+                ends_clear(&body)?;
             }
             Ok((body, placed, route))
         }
@@ -1511,52 +1511,26 @@ pub fn sweep_placed(
     }
 }
 
-/// A capped sweep's solid that does not run into itself at its ends (not upstream): probes
-/// beside each end section, each belonging inside or outside the solid (the kernel's
-/// `sweep::sweep_clearance::end_section_probes`), must classify so. Where an end section lies
-/// in the tube the path brings back past it, the solid covers its probes there twice or not at
-/// all and a probe reads the other way: its walls cross there, though its check passes (a disc
-/// swept leaning along a path that comes back behind its start, found by SCX's truth
-/// catalogue). A probe on the boundary or in a region the kernel is unsure of decides nothing;
-/// a path whose ends meet, or one the probes cannot be placed on, is not tested.
+/// A capped sweep's solid whose faces do not cross (not upstream): no edge of it meets a face
+/// it does not bound away from its own ends (the kernel's
+/// `sweep::sweep_clearance::an_edge_pierces_a_face`, on a copy). A sweep whose path comes back
+/// past its start can carry its start section into the returning tube: its walls cross there,
+/// though each face is sound and its check passes (a disc swept leaning along a path that comes
+/// back behind its start, found by SCX's truth catalogue).
 ///
 /// # Errors
-/// [`Error::Refused`] for a probe that reads against its side; the kernel's status.
-fn ends_clear(body: &Body, profile: &[Curve], path: &[Curve], placed: &[Affine; 3]) -> Result<()> {
-    use crate::measure::{locate_points, Located};
-    use solidcore::sweep::sweep_clearance::end_section_probes;
-    let [start, _, end] = placed;
+/// [`Error::Refused`] for faces that cross; the kernel's status.
+fn ends_clear(body: &Body) -> Result<()> {
+    use solidcore::sweep::sweep_clearance::an_edge_pierces_a_face;
     let inside = read_body("sweep clearance", body, |k, b| {
-        let (made, along) = match (parse(k, profile), parse(k, path)) {
-            (Ok(c), Ok(p)) => (c, p),
-            (Err(e), _) | (_, Err(e)) => return Ok(Err(e)),
-        };
-        let Some(probes) = end_section_probes(
-            k,
-            &made.curves,
-            &along.curves,
-            &start.transform(),
-            &end.transform(),
-            b.tolerance(),
-        )?
-        else {
-            return Ok(Ok(false));
-        };
-        let points: Vec<[f64; 3]> = probes.iter().map(|(p, _)| *p).collect();
-        Ok(Ok(locate_points(k, b, &points)
-            .into_iter()
-            .zip(&probes)
-            .any(|(l, &(_, belongs))| match l {
-                Ok(Located::InRegion {
-                    material: Some(m), ..
-                }) => m != belongs,
-                _ => false,
-            })))
-    })??;
+        let mut copy = solidcore::topology::brep::p3::brep_copy(k, b)?;
+        an_edge_pierces_a_face(k, &mut copy)
+    })?;
     if inside {
         return Err(Error::Refused {
             operation: "sweep",
-            reason: "the sweep runs into itself: an end section lies in the tube the path brings back past it",
+            reason:
+                "the sweep runs into itself: its walls cross where the path comes back past them",
         });
     }
     Ok(())
@@ -1719,7 +1693,7 @@ pub fn curve_sweep(
         )
     })?;
     if cap {
-        ends_clear(&body, profile, path, &placed)?;
+        ends_clear(&body)?;
     }
     Ok((body, placed))
 }
