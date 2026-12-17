@@ -928,3 +928,33 @@ fn a_nested_mirror_and_pattern_markers_track_per_body_moves_after_inner_mirror()
     centres.sort_by(f64::total_cmp);
     assert!((centres[0] - 6.0).abs() < 1e-6 && (centres[1] - 26.0).abs() < 1e-6, "expected outer Mirror centres at [6, 26], got {centres:?}");
 }
+
+/// `nested-mirror-after-seed-move-0.65.0.sc` was saved by SolidCraft 0.65.0 (which includes
+/// #32381) from the design in
+/// [`a_mirror_of_a_mirror_of_a_body_pattern_ignores_a_later_move_of_the_seed_alone`] (#32727),
+/// when the outer Mirror replayed the body Pattern after the seed-only Move of Body1 (+10) and
+/// shifted the outer copy of Body1 to x = 20 (leaving the outer copies at x = 20 and 30). Opened
+/// now, the saved model is shown as it was, the rebuild beside the window says the shifted outer
+/// copy came out differently and keeps it as saved, and Undo gives the new placement at [10, 30].
+#[test]
+fn a_nested_mirror_after_a_seed_move_saved_by_0_65_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/nested-mirror-after-seed-move-0.65.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let outer_centres = |s: &Session| -> Vec<f64> {
+        let st = s.model.state();
+        assert_eq!(st.bodies.len(), 6, "expected 6 bodies");
+        let mut xs: Vec<f64> = st.bodies[4..].iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().centroid.x).collect();
+        xs.sort_by(f64::total_cmp);
+        xs
+    };
+    let saved = outer_centres(&opened);
+    assert!((saved[0] - 20.0).abs() < 1e-6 && (saved[1] - 30.0).abs() < 1e-6, "shown as 0.65.0 saved it at first: {saved:?}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    let kept = outer_centres(&opened);
+    assert!((kept[0] - saved[0]).abs() < 1e-6 && (kept[1] - saved[1]).abs() < 1e-6, "kept as saved: {kept:?} vs {saved:?}");
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = outer_centres(&opened);
+    assert!((rebuilt[0] - 10.0).abs() < 1e-6 && (rebuilt[1] - 30.0).abs() < 1e-6, "after Undo, outer copies sit at [10, 30]: {rebuilt:?}");
+}
