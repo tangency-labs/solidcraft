@@ -626,8 +626,10 @@ fn pure_addition_does_not_mark_added_body_unsettled_for_later_rename() {
 
     change(&dir, &file, |p| boxes(p, &[("Plate", 10, 0, "Steel"), ("Lid", 20, 50, "Aluminum"), ("Extra", 30, 100, "Steel")]));
     let added = run(&mut s, "component.update_links", json!({"realign": "names"}));
-    assert_eq!(added["refused"], Value::Null, "{added}");
-    assert!(names_of(&s, component).iter().any(|n| n.starts_with("Extra")), "{added}");
+    // Only the taken name is in the way: the added body is not a doubtful pairing.
+    let reason = added["refused"][0]["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("another body is called `Extra`"), "{added}");
+    assert!(names_of(&s, component).contains(&"Extra (2)".to_string()), "{added}");
     assert!(s.doc.links[&component].unsettled.is_empty(), "pure addition must not leave unsettled slots: {:?}", s.doc.links[&component].unsettled);
 
     run(&mut s, "body.rename", json!({"body": "Extra", "name": "Owned"}));
