@@ -1182,7 +1182,8 @@ still succeeds. Combine numeric and visual checks after each stage:
   server). In scripts and CI, add `--require-allow-path` so a missing or misspelled path fails at
   startup instead of silently falling back to default roots. Avoid `--allow-any-path` unless you
   explicitly trust every prompt and tool call.
-- **In-app Assistant:** add extra folders under **Preferences → Assistant → Allowed folders** and
+- **In-app Assistant:** its own working folder (`<data folder>/agent-chat/work`) is always
+  allowed; add extra folders under **Preferences → Assistant → Allowed folders** and
   pick a per-agent approval level (**Ask every time**, **Auto-allow model edits**, or
   **Allow everything**); reconnect or start a **New chat** after changing allowed folders so the
   bridged CLI picks up the updated `--allow-path` flags.

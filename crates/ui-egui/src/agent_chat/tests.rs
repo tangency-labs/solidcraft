@@ -918,6 +918,37 @@ fn file_actions_wait_for_the_user() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #34299: a request from the bridged MCP server names its own folders (recovery, scratch), yet
+/// the Assistant may still save into a subfolder of its working folder; a save elsewhere is still
+/// refused, and the refusal names Preferences > Assistant > Allowed folders as well as the flag.
+#[test]
+fn a_bridged_request_may_save_in_the_chat_working_folder() {
+    let base = solidcraft_engine::io::vfs::temp_dir().join(format!("sc-agent-chat-work-{}", std::process::id()));
+    let (work, own, elsewhere) = (base.join("work"), base.join("recovery"), base.join("elsewhere"));
+    for d in [work.join("p").join("project"), own.clone(), elsewhere.clone()] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let target = work.join("p").join("project").join("bracket.sc");
+    let mut params = json!({"command": "file.save", "params": {"path": target.to_string_lossy()}, "allow_paths": [own.to_string_lossy()]});
+    add_chat_folders(&mut params, &work, &[" ".into()]);
+    add_chat_folders(&mut params, &work, &[]);
+    assert_eq!(params["allow_paths"], json!([own.to_string_lossy(), work.to_string_lossy()]), "kept, added once, blanks skipped");
+    let session = solidcraft_engine::Session::default();
+    let scope = crate::control::request_scope_for_request(&session, "engine.execute", &params, true).unwrap().unwrap();
+    assert!(scope.check_new(&target.to_string_lossy()).is_ok());
+    let err = scope.check_new(&elsewhere.join("bracket.sc").to_string_lossy()).unwrap_err().to_string();
+    assert!(err.contains("outside the folders this agent may use") && err.contains("Preferences > Assistant > Allowed folders") && err.contains("--allow-path"), "{err}");
+    // Outside a chat turn the same folders refuse with the flag alone.
+    let scope = crate::control::request_scope_for_request(&session, "engine.execute", &params, false).unwrap().unwrap();
+    let err = scope.check_new(&elsewhere.join("bracket.sc").to_string_lossy()).unwrap_err().to_string();
+    assert!(err.contains("--allow-path") && !err.contains("Preferences"), "{err}");
+    // A request without folders of its own gets the working folder and the configured ones.
+    let mut bare = json!({"command": "file.save", "params": {}});
+    add_chat_folders(&mut bare, &work, &[elsewhere.to_string_lossy().into_owned()]);
+    assert_eq!(bare["allow_paths"], json!([work.to_string_lossy(), elsewhere.to_string_lossy()]));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// Crash reports and app methods never run for the agent, requests outside a message don't
 /// either, and a message stops taking changes at the limit.
 #[test]
