@@ -4948,7 +4948,8 @@ mod tests {
     /// Surface Loft through closed 3D sketch sections (#32025), paired as a planar loft pairs
     /// closed sections, each in its mean plane, and lofted through their own curves: the issue's
     /// quad (corners alternately 4 up) to the same 30 higher is four flat strips of 20 · 30, its
-    /// walls facing out; the second quad drawn the other way round, or started at another corner,
+    /// walls facing out; through its copies 30 and 60 higher, the skin through all three, 4800;
+    /// the second quad drawn the other way round, or started at another corner,
     /// the same; a planar square drawn in a 3D sketch the same as the planar loft of it; a circle
     /// of two 3D arcs a cylinder, 600π; a half circle closed by two lines dipping 4 below it (an
     /// arc leaning to its section's mean plane) the cylinder over its outline,
@@ -4998,6 +4999,18 @@ mod tests {
             bb.min.x.abs() < 1e-9 && (bb.max.x - 20.0).abs() < 1e-9 && (bb.max.y - 20.0).abs() < 1e-9 && (bb.max.z - 34.0).abs() < 1e-9,
             "{bb:?}"
         );
+        // Three sections, the quad 30 and 60 higher too (the issue's "three or more"): the skin
+        // through every section, of degree 2, passes through each column's three corner points,
+        // which lie on one vertical line, so each wall stays the flat parallelogram of its side
+        // and (20, 0, 4) × (0, 0, 60) has length 1200: four walls of 1200, 4800, from z 0 to 64.
+        let top = space(&mut s, "Top", &[("sketch.line3d", ring([0, 1, 2, 3], 60.0))]);
+        let reply =
+            run(&mut s, "surface.loft", json!({"sections": [curves("Lo", &lo), curves("Hi", &hi), curves("Top", &top)], "body_name": "Three"}));
+        assert!(reply["warning"].is_null(), "{reply}");
+        close(area(&s, "Three"), 4800.0, "three sections");
+        assert_eq!(faces(&mut s, "Three").0, 4);
+        let bb = bbox(&s, "Three");
+        assert!(bb.min.z.abs() < 1e-9 && (bb.max.z - 64.0).abs() < 1e-9 && (bb.max.x - 20.0).abs() < 1e-9, "{bb:?}");
         // Every wall faces away from the quad's middle line.
         let st = s.world_state().unwrap();
         let walls = st.body("Quad").unwrap().body.faces(1e-6).unwrap();
