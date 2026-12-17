@@ -14669,6 +14669,111 @@ fn resize_blend_refuses_what_is_no_round() {
     ));
 }
 
+/// The round end of a slot (a 20 x 10 x 5 block with a half cylinder of radius 5 on its end, the
+/// cylinder's seam inside the block so the end is one face) is
+/// a round of half a turn between two parallel walls: they never meet, so there is no sharp
+/// edge to put back. The removal refuses it as `TangentSurfacesDoNotMeet`, decided before the
+/// corner solve, where it used to stop as a corner the solve could not find (status 1001).
+#[test]
+fn delete_fillet_chain_refuses_a_slot_end_between_parallel_walls_as_supports_that_never_meet() {
+    use solidcore_record::brep::Surface as S;
+    all_fixes();
+    let block = make_box([0.0, -5.0, 0.0], [20.0, 10.0, 5.0]).unwrap();
+    let end = make_cylinder([0.0, 0.0, 0.0], 5.0, 5.0).unwrap();
+    let b = solidcore_ops::boolean::boolean(block, end, solidcore_ops::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let (record, order) = b.to_record().unwrap();
+    let round: Vec<usize> = (0..record.faces.len())
+        .filter(|&i| {
+            !matches!(
+                record.faces[i].surface,
+                S::Plane { .. } | S::PlaneThrough { .. }
+            )
+        })
+        .collect();
+    assert_eq!(round.len(), 1, "{round:?}");
+    let e = blend::delete_fillet_chain(&b, &order, &round).unwrap_err();
+    assert!(e.to_string().contains("TangentSurfacesDoNotMeet"), "{e}");
+}
+
+/// A tapered slot's round end: the walls lean in by `taper` degrees each (1, 2 and 3), so they
+/// meet, far past the end but at a finite line, and taking the round off has a sharp corner to
+/// go to. The walls are `y = +-(5 - x tan(taper))`, the round's centre at x = 20 and its radius
+/// `(5 - 20 tan(taper)) cos(taper)`, tangent to both. The removal is not refused as walls that
+/// never meet: it goes on to the corner solve, and either builds (a valid body) or stops where
+/// it stops on main, the corner solve finding no corner (for these three it stops there).
+#[test]
+fn delete_fillet_chain_takes_a_tapered_slot_end_to_the_corner_solve() {
+    use solidcore_record::brep::Surface as S;
+    all_fixes();
+    for taper in [1.0_f64, 2.0, 3.0] {
+        let (w, cx) = (5.0, 20.0);
+        let a = taper.to_radians();
+        let t = det::tan(a);
+        let r = (w - t * cx) * det::cos(a);
+        // the tangent points: the centre moved r along each wall's outward normal
+        let (nx, ny) = (det::sin(a), det::cos(a));
+        let up = [cx + r * nx, r * ny, 0.0];
+        let down = [cx + r * nx, -r * ny, 0.0];
+        let half = PI / 2.0 - a;
+        let profile = [
+            Curve::Line {
+                start: [0.0, -w, 0.0],
+                end: down,
+            },
+            Curve::Arc {
+                center: [cx, 0.0, 0.0],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: r,
+                start: -half,
+                end: half,
+            },
+            Curve::Line {
+                start: up,
+                end: [0.0, w, 0.0],
+            },
+            Curve::Line {
+                start: [0.0, w, 0.0],
+                end: [0.0, -w, 0.0],
+            },
+        ];
+        let b = extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            5.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap_or_else(|e| panic!("taper {taper}: {e}"));
+        let (record, order) = b.to_record().unwrap();
+        let round: Vec<usize> = (0..record.faces.len())
+            .filter(|&i| {
+                !matches!(
+                    record.faces[i].surface,
+                    S::Plane { .. } | S::PlaneThrough { .. }
+                )
+            })
+            .collect();
+        assert_eq!(round.len(), 1, "taper {taper}: {round:?}");
+        match blend::delete_fillet_chain(&b, &order, &round) {
+            Ok(Some(removed)) => {
+                let (back, _) = Body::from_record(&removed.record, true).unwrap();
+                let report = back.check(CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "taper {taper}: {}", report.text);
+            }
+            Ok(None) => panic!("taper {taper}: no removable round"),
+            // as on main: the corner, past the end at the far meeting line, is not found
+            Err(e) => assert!(
+                e.to_string().contains("finds no new corner"),
+                "taper {taper}: {e}"
+            ),
+        }
+    }
+}
+
 /// The record faces of `b` that `keep` takes, with the record and its order.
 fn record_faces_where(
     b: &Body,
@@ -16850,17 +16955,21 @@ fn tight_corner_testfillet01_r4_and_seam_continuity_report() {
     }
 }
 
-/// #24997: a round of a block's top front edge that a boss on the top face stands too near is
-/// refused, naming the face it runs off and the point where its rail meets the boss, not only
-/// the edge's middle (which, on a closed rim, can be the far side of the part). The block is
-/// 40 x 20 x 10, the boss a cylinder R2, 3 tall, about (8, 2.7) on the top, so its base circle
-/// comes within 2.7 - 2 = 0.7 of the front face at (8, 0.7, 10). An R1 round's rail on the
-/// top runs 1 in from the edge, so it meets the boss: a ball touching the front face and the
-/// top at the circle's nearest point has radius 0.7, the largest that fits (open, so less the
-/// fit margin), and that point limits it. The round's own middle is (20, 0, 10). At the size
-/// named the round builds, removing (1 - pi/4) r^2 along the 40-long edge.
+/// #24997: a round of a block's top front edge that a boss on the top face stands too near.
+/// The block is 40 x 20 x 10, the boss a cylinder R2, 3 tall, about (8, 2.7) on the top, so its
+/// base circle comes within 2.7 - 2 = 0.7 of the front face at (8, 0.7, 10). An R1 round's
+/// rail on the top runs 1 in from the edge, so it meets the boss. This was refused, naming the
+/// largest radius that fits (0.7, open) and the boss circle's nearest point; since
+/// tangency-labs/solidcore#3466 the round keeps its radius and the boss's wall, carried on
+/// down into the block, cuts it off: the boss stays whole.
+///
+/// The volume: the round takes off `(1 - pi/4) r^2` along the 40-long edge, less what lies in
+/// the boss's column, where at the distance `y` from the front face (`y < r`) it takes the
+/// height `r - sqrt(r^2 - (r - y)^2)` over the boss's chord there, `2 sqrt(4 - (y - 2.7)^2)`.
+/// With `y = 2.7 - 2 cos(phi)` (no endpoint singularity at the circle's nearest point) that is
+/// an integral over `phi` in `[0, acos(1.7 / 2)]`, Simpson on 2000 intervals: 0.0045003.
 #[test]
-fn a_round_running_into_a_boss_names_where_it_meets_the_boss() {
+fn a_round_running_into_a_boss_is_cut_off_by_its_wall() {
     use solidcore_ops::{boolean::boolean, BooleanOp};
 
     all_fixes();
@@ -16869,39 +16978,33 @@ fn a_round_running_into_a_boss_names_where_it_meets_the_boss() {
     let body = boolean(block, boss, BooleanOp::Union).unwrap().unwrap();
     let edge = edge_at(&body, [20.0, 0.0, 10.0]);
     let before = 8_000.0 + PI * 4.0 * 3.0;
-    let refused = blend(&body, Blend::Round, &[edge], &[1.0], &[], Corners::Filled);
-    let Err(Error::TooLarge {
-        size,
-        kind: FitKind::Radius,
-        at: Some(at),
-        face: Some(face),
-        ..
-    }) = refused
-    else {
-        panic!("{refused:?}");
-    };
-    assert!(size > 0.68 && size < 0.7, "{size}");
-    assert!(
-        (at[0] - 20.0).abs() < 1e-6 && at[1].abs() < 1e-6 && (at[2] - 10.0).abs() < 1e-6,
-        "{at:?}"
-    );
-    // the boss circle's point nearest the front face, within the search's resolution
-    assert!(
-        (face[0] - 8.0).abs() < 1e-3
-            && (face[1] - 0.7).abs() < 1e-6
-            && (face[2] - 10.0).abs() < 1e-9,
-        "{face:?}"
-    );
     assert!(rel(volume(&body), before) < 1e-7);
-    let made = blend(&body, Blend::Round, &[edge], &[size], &[], Corners::Filled).unwrap();
+    let r = 1.0_f64;
+    let made = blend(&body, Blend::Round, &[edge], &[r], &[], Corners::Filled).unwrap();
     assert_eq!(made.dropped, [false]);
     assert!(body.check(CheckLevel::All).unwrap().is_valid());
-    assert!(
-        rel(
-            volume(&body),
-            before - 40.0 * (1.0 - PI / 4.0) * size * size
-        ) < 1e-7
-    );
+    assert_eq!(body.solid_count().unwrap(), 1);
+    let top = (1.7_f64 / 2.0).acos();
+    let n = 2000_u32;
+    let mut sum = 0.0;
+    for i in 0..=n {
+        let phi = top * f64::from(i) / f64::from(n);
+        let y = 2.7 - 2.0 * phi.cos();
+        let height = r - (r * r - (r - y) * (r - y)).max(0.0).sqrt();
+        let f = height * 4.0 * phi.sin() * 2.0 * phi.sin();
+        let w = if i == 0 || i == n {
+            1.0
+        } else if i % 2 == 1 {
+            4.0
+        } else {
+            2.0
+        };
+        sum += w * f;
+    }
+    let kept = sum * top / f64::from(n) / 3.0;
+    let expected = before - 40.0 * (1.0 - PI / 4.0) * r * r + kept;
+    let v = volume(&body);
+    assert!(rel(v, expected) < 1e-7, "{v} vs {expected}");
 }
 
 // core#3429: a chamfer on a corner of an open square tube that shares its sheet body with a
@@ -27054,4 +27157,456 @@ fn issue_31695_boss_foot_runs_out_over_round_disc_rim() {
         failures.len(),
         failures.join("\n")
     );
+}
+
+/// tangency-labs/solidcore#3466 (T-6921): a round of a disc's bottom rim where a boss stands on
+/// the bottom face near the rim. Where the face between the rim and the boss's foot is
+/// narrower than the round, the round's contact line on it would lie inside the boss's foot:
+/// refused as running into the material, and where the foot touches the rim, as a face that
+/// narrows to a point. The round is built on the disc as if the boss were not there and cut off
+/// by the boss's wall carried on up into the disc: the boss stays whole.
+mod round_into_wall {
+    use super::*;
+    use solidcore_ops::blend::{blend, Blend, Corners};
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_cylinder, BooleanOp, CheckLevel};
+
+    /// The disc's radius (5 thick, z 0 to 5) and the boss's (3 tall, under the disc).
+    const DISC: f64 = 10.0;
+    const BOSS: f64 = 5.0;
+
+    /// A disc of radius [`DISC`] from z = 0 to 5 with a boss of radius [`BOSS`] from z = -3
+    /// to 0 under it, the boss's axis `off` along x from the disc's. At `off` = 5 the boss's
+    /// foot touches the rim at (10, 0, 0).
+    fn boss_under_disc(off: f64) -> Body {
+        let disc = make_cylinder([0.0, 0.0, 0.0], DISC, 5.0).unwrap();
+        let boss = make_cylinder([off, 0.0, -3.0], BOSS, 3.0).unwrap();
+        boolean(disc, boss, BooleanOp::Union).unwrap().unwrap()
+    }
+
+    /// The volume a blend of the disc's bottom rim takes off, less what lies within the boss's
+    /// cylinder carried on up. About the disc's axis the blend's section is `height` tall above
+    /// the bottom at the distance `rho` from it; its points lie outside the boss's cylinder over
+    /// the angles `phi` (from the side facing the boss) with
+    /// `rho^2 - 2 off rho cos(phi) + off^2 > BOSS^2`, exactly. `section(t)` gives, for `t` in
+    /// [0, 1], `(rho, d rho / d t, height)`; the integral in `t` is the midpoint rule on 400000
+    /// points (the angle has a square-root kink where the cut begins).
+    fn taken(off: f64, section: impl Fn(f64) -> (f64, f64, f64)) -> f64 {
+        let angle = |rho: f64| {
+            let c = (rho * rho + off * off - BOSS * BOSS) / (2.0 * off * rho);
+            if c >= 1.0 {
+                std::f64::consts::TAU
+            } else if c <= -1.0 {
+                0.0
+            } else {
+                std::f64::consts::TAU - 2.0 * c.acos()
+            }
+        };
+        let n = 400_000_u32;
+        let mut sum = 0.0;
+        for i in 0..n {
+            let (rho, drho, height) = section((f64::from(i) + 0.5) / f64::from(n));
+            sum += rho * angle(rho) * height * drho.abs();
+        }
+        sum / f64::from(n)
+    }
+
+    /// A round's section at the rim: the square of side `r` in the corner less the ball's
+    /// quarter disc, through the ball's angle `theta = t pi / 2`: at
+    /// `rho = DISC - r (1 - sin theta)` it is `r (1 - cos theta)` tall.
+    fn round_section(r: f64) -> impl Fn(f64) -> (f64, f64, f64) {
+        move |t: f64| {
+            let theta = t * std::f64::consts::FRAC_PI_2;
+            (
+                DISC - r * (1.0 - theta.sin()),
+                r * theta.cos() * std::f64::consts::FRAC_PI_2,
+                r * (1.0 - theta.cos()),
+            )
+        }
+    }
+
+    /// An equal chamfer's section at the rim: the right triangle of legs `d` in the corner.
+    fn chamfer_section(d: f64) -> impl Fn(f64) -> (f64, f64, f64) {
+        move |t: f64| (DISC - d * t, d, d * (1.0 - t))
+    }
+
+    /// The blend of the disc's bottom rim on [`boss_under_disc`] at `off`: built, valid, one
+    /// solid, and what it takes off within 1e-7 relative of `expect`.
+    fn rim_blend_takes(off: f64, kind: Blend, size: f64, expect: f64) {
+        let at = format!("off {off} {kind:?} {size}");
+        let b = boss_under_disc(off);
+        let before = volume(&b);
+        let rim = edge_at(&b, [-DISC, 0.0, 0.0]);
+        blend(&b, kind, &[rim], &[size], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{at}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{at}");
+        assert_eq!(b.solid_count().unwrap(), 1, "{at}");
+        let got = before - volume(&b);
+        assert!(
+            rel(got, expect) < 1e-7,
+            "{at}: took {got}, the round cut by the boss's wall {expect}"
+        );
+    }
+
+    #[test]
+    fn a_rim_round_into_a_boss_touching_the_rim_dies_out_at_the_touch() {
+        all_fixes();
+        for r in [1.0, 0.2] {
+            rim_blend_takes(BOSS, Blend::Round, r, taken(BOSS, round_section(r)));
+        }
+    }
+
+    #[test]
+    fn a_rim_round_into_a_boss_short_of_the_rim_stops_on_its_wall() {
+        all_fixes();
+        rim_blend_takes(4.9, Blend::Round, 1.0, taken(4.9, round_section(1.0)));
+    }
+
+    #[test]
+    fn a_rim_chamfer_into_a_boss_touching_the_rim_dies_out_at_the_touch() {
+        all_fixes();
+        rim_blend_takes(BOSS, Blend::Chamfer, 1.0, taken(BOSS, chamfer_section(1.0)));
+    }
+
+    /// Where the bottom face is wider than the round everywhere, the round is the whole ring's,
+    /// as before (the oracle there is Pappus's: the section `(1 - pi/4) r^2` about its centroid
+    /// `r (5/6 - pi/4) / (1 - pi/4)` in from the rim).
+    #[test]
+    fn a_rim_round_clear_of_the_boss_is_the_whole_ring() {
+        all_fixes();
+        let r = 1.0;
+        let area = (1.0 - std::f64::consts::FRAC_PI_4) * r * r;
+        let centroid = DISC
+            - r * (5.0 / 6.0 - std::f64::consts::FRAC_PI_4) / (1.0 - std::f64::consts::FRAC_PI_4);
+        let ring = std::f64::consts::TAU * centroid * area;
+        assert!(rel(taken(4.0, round_section(r)), ring) < 1e-9);
+        rim_blend_takes(4.0, Blend::Round, r, ring);
+    }
+
+    /// A disc as [`boss_under_disc`]'s with, under it, the elliptic boss of semi-axes 6 (x)
+    /// and 4 (y) about (4, 0), 3 tall: its wall a surface of extrusion of the ellipse (a
+    /// rational spline). The ellipse's end at (10, 0) touches the rim from inside: its
+    /// curvature there, 6 / 4^2, is more than the rim's 1 / 10, and
+    /// `x^2 + y^2 = 32 + 48 cos t + 20 cos^2 t <= 100` all round.
+    fn elliptic_boss_under_disc() -> Body {
+        let disc = make_cylinder([0.0, 0.0, 0.0], DISC, 5.0).unwrap();
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        let unit = [
+            (1.0, 0.0, 1.0),
+            (1.0, 1.0, h),
+            (0.0, 1.0, 1.0),
+            (-1.0, 1.0, h),
+            (-1.0, 0.0, 1.0),
+            (-1.0, -1.0, h),
+            (0.0, -1.0, 1.0),
+            (1.0, -1.0, h),
+            (1.0, 0.0, 1.0),
+        ];
+        let ellipse = Curve::Nurbs {
+            degree: 2,
+            points: unit
+                .iter()
+                .map(|&(x, y, w)| [4.0 + 6.0 * x, 4.0 * y, -3.0, w])
+                .collect(),
+            knots: vec![
+                0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+            ],
+        };
+        let boss = extrude(
+            &[ellipse],
+            [0.0, 0.0, 1.0],
+            3.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        boolean(disc, boss, BooleanOp::Union).unwrap().unwrap()
+    }
+
+    /// [`taken`] outside the elliptic boss's wall carried on: at radius `rho` the circle
+    /// meets the ellipse `(x - 4)^2 / 36 + y^2 / 16 = 1` where
+    /// `5 rho^2 c^2 + 32 rho c - (9 rho^2 - 80) = 0`, `c = cos(phi)`; inside it for `c` past the
+    /// larger root.
+    fn taken_by_ellipse(section: impl Fn(f64) -> (f64, f64, f64)) -> f64 {
+        let angle = |rho: f64| {
+            let disc = 1024.0 * rho * rho + 20.0 * rho * rho * (9.0 * rho * rho - 80.0);
+            if disc < 0.0 {
+                return std::f64::consts::TAU;
+            }
+            let c = (-32.0 * rho + disc.sqrt()) / (10.0 * rho * rho);
+            if c >= 1.0 {
+                std::f64::consts::TAU
+            } else if c <= -1.0 {
+                0.0
+            } else {
+                std::f64::consts::TAU - 2.0 * c.acos()
+            }
+        };
+        let n = 400_000_u32;
+        let mut sum = 0.0;
+        for i in 0..n {
+            let (rho, drho, height) = section((f64::from(i) + 0.5) / f64::from(n));
+            sum += rho * angle(rho) * height * drho.abs();
+        }
+        sum / f64::from(n)
+    }
+
+    /// T-6921's shape: the boss's wall a spline (an extruded ellipse) touching the rim.
+    #[test]
+    fn a_rim_round_into_an_elliptic_boss_touching_the_rim_dies_out_at_the_touch() {
+        all_fixes();
+        let b = elliptic_boss_under_disc();
+        let before = volume(&b);
+        let rim = edge_at(&b, [-DISC, 0.0, 0.0]);
+        blend(&b, Blend::Round, &[rim], &[1.0], &[], Corners::Filled).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        assert_eq!(b.solid_count().unwrap(), 1);
+        let got = before - volume(&b);
+        let expect = taken_by_ellipse(round_section(1.0));
+        assert!(rel(got, expect) < 1e-7, "took {got}, expected {expect}");
+    }
+}
+
+/// A round too large for its face is refused naming the size a fillet's reduce-to-fit then
+/// builds (#27832's second part, pinned there on a ridge whose round now builds cut off by the
+/// ridge, tangency-labs/solidcore#3466; pinned here on a refusal that stays). A block 80 x 15 x
+/// 20 whose narrow end's two upright edges are rounded together: their bands meet across the
+/// 15-wide end at a radius of 7.5, so a round of 7.6 is refused as too large (`BandsOverlap`).
+/// The size the refusal names builds, and a search for the largest size that builds, as
+/// `fit: reduce` runs it from the kernel's estimate, ends on that size.
+#[test]
+fn a_refused_round_names_the_size_a_search_for_the_largest_builds() {
+    use solidcore_ops::{
+        largest_that_fits, with_estimated_sizes, FitRefusal, RoomReason, FIT_CANDIDATES,
+    };
+    all_fixes();
+    let asked = 7.6;
+    let round = |r: f64| {
+        let b = make_box([0.0; 3], [80.0, 15.0, 20.0]).unwrap();
+        let edges = [
+            nearest_edge(&b, [80.0, 0.0, 10.0]),
+            nearest_edge(&b, [80.0, 15.0, 10.0]),
+        ];
+        blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled).map(|_| ())
+    };
+    let refused = round(asked).unwrap_err();
+    let Error::TooLarge {
+        size,
+        builds: true,
+        why: Some(RoomReason::BandsOverlap),
+        ..
+    } = refused
+    else {
+        panic!("{refused:?}")
+    };
+    assert!(size > 7.4 && size <= 7.5, "{size}");
+    round(size).unwrap();
+    let estimated = with_estimated_sizes(|| round(asked)).unwrap_err();
+    let Error::TooLarge {
+        size: estimate,
+        builds: false,
+        ..
+    } = estimated
+    else {
+        panic!("{estimated:?}")
+    };
+    let search = largest_that_fits(
+        asked,
+        Some(estimate),
+        FIT_CANDIDATES,
+        |r| with_estimated_sizes(|| round(r)),
+        |e| match e {
+            Error::TooLarge { size, .. } => FitRefusal::TooLarge {
+                named: (*size > 0.0).then_some(*size),
+            },
+            _ => FitRefusal::Failed,
+        },
+    )
+    .unwrap();
+    // the kernel names its fit to its rounding (7.4999999999997 here), the search its own
+    // step (7.5): one size to a billionth, as a message prints it
+    let found = search.found.map(|(found, ())| found).unwrap();
+    assert!(
+        (found - size).abs() < 1e-9,
+        "after {} blends: {found} vs {size}",
+        search.tried
+    );
+}
+
+/// tangency-labs/solidcore#3466 (T-7053): a round of a boss's foot where the boss's side
+/// touches the rim of the plate it stands on, tangent, so the plate's top beside the foot
+/// narrows to a point there. Within the round's reach of that point the top is narrower than
+/// the round: the round keeps its radius, and the plate's side, carried on up past its rim,
+/// trims what it adds, so it dies out at the point. This was refused as "a face beside the
+/// blend's edge narrows to a point ... no blend of any size fits there".
+mod pinched_floor {
+    use super::*;
+    use solidcore_ops::blend::{blend, Blend, Corners};
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_cylinder, Body, BooleanOp, CheckLevel};
+
+    /// The plate's radius (a disc 5 thick about the z axis) and the boss's (3 high on its top).
+    const PLATE: f64 = 10.0;
+    const BOSS: f64 = 5.0;
+
+    /// A disc of radius [`PLATE`] from z = 0 to 5, with a boss of radius [`BOSS`] from z = 5 to 8
+    /// on its top, the boss's axis `off` along x from the disc's. At `off` = 5 the boss's side
+    /// touches the disc's from inside at (10, 0, 5).
+    fn boss_on_disc(off: f64) -> Body {
+        let disc = make_cylinder([0.0, 0.0, 0.0], PLATE, 5.0).unwrap();
+        let boss = make_cylinder([off, 0.0, 5.0], BOSS, 3.0).unwrap();
+        boolean(disc, boss, BooleanOp::Union).unwrap().unwrap()
+    }
+
+    /// The volume a blend of the boss's foot adds, less what lies outside the disc's side carried
+    /// on past its rim. About the boss's axis the blend's section is `height` tall above the top
+    /// at the distance `rho` from it; that section's points lie within the disc's cylinder over
+    /// the angles `phi` (from the side facing the touch) with
+    /// `rho^2 + 2 off rho cos(phi) + off^2 <= PLATE^2`, exactly. `section(t)` gives, for `t` in
+    /// [0, 1], `(rho, d rho / d t, height)`; the integral in `t` is the midpoint rule on 400000
+    /// points (the angle has a square-root kink where the trim begins, so a higher-order rule
+    /// gains nothing; this one is within 1e-9 of the volume there).
+    fn added(off: f64, section: impl Fn(f64) -> (f64, f64, f64)) -> f64 {
+        let angle = |rho: f64| {
+            let c = (PLATE * PLATE - rho * rho - off * off) / (2.0 * off * rho);
+            if c >= 1.0 {
+                std::f64::consts::TAU
+            } else if c <= -1.0 {
+                0.0
+            } else {
+                std::f64::consts::TAU - 2.0 * c.acos()
+            }
+        };
+        let n = 400_000_u32;
+        let mut sum = 0.0;
+        for i in 0..n {
+            let (rho, drho, height) = section((f64::from(i) + 0.5) / f64::from(n));
+            sum += rho * angle(rho) * height * drho.abs();
+        }
+        sum / f64::from(n)
+    }
+
+    /// A round's section: the square of side `r` in the corner less the ball's quarter disc,
+    /// through the ball's angle `theta = t pi / 2`: at `rho = BOSS + r (1 - sin theta)` it is
+    /// `r (1 - cos theta)` tall.
+    fn round_section(r: f64) -> impl Fn(f64) -> (f64, f64, f64) {
+        move |t: f64| {
+            let theta = t * std::f64::consts::FRAC_PI_2;
+            (
+                BOSS + r * (1.0 - theta.sin()),
+                r * theta.cos() * std::f64::consts::FRAC_PI_2,
+                r * (1.0 - theta.cos()),
+            )
+        }
+    }
+
+    /// An equal chamfer's section: the right triangle of legs `d` in the corner.
+    fn chamfer_section(d: f64) -> impl Fn(f64) -> (f64, f64, f64) {
+        move |t: f64| (BOSS + d * t, d, d * (1.0 - t))
+    }
+
+    /// The blend of the boss's foot on [`boss_on_disc`] at `off`: built, valid and one solid, its
+    /// added volume within 1e-7 relative of [`added`].
+    fn foot_blend_adds(off: f64, kind: Blend, size: f64, expect: f64) {
+        let at = format!("off {off} {kind:?} {size}");
+        let b = boss_on_disc(off);
+        let before = volume(&b);
+        let foot = edge_at(&b, [off - BOSS, 0.0, 5.0]);
+        blend(&b, kind, &[foot], &[size], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{at}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{at}");
+        assert_eq!(b.solid_count().unwrap(), 1, "{at}");
+        let got = volume(&b) - before;
+        assert!(
+            rel(got, expect) < 1e-7,
+            "{at}: added {got}, the trimmed blend's {expect}"
+        );
+    }
+
+    #[test]
+    fn a_round_of_a_boss_foot_touching_the_plate_rim_dies_out_at_the_touch() {
+        all_fixes();
+        for r in [1.0, 0.2] {
+            foot_blend_adds(BOSS, Blend::Round, r, added(BOSS, round_section(r)));
+        }
+    }
+
+    /// The same trim as a boss just short of the rim, where the top is narrower than the round but
+    /// never closes (built before the fix as now): the round at the touch is that one's limit.
+    #[test]
+    fn a_round_of_a_boss_foot_just_short_of_the_rim_is_trimmed_the_same_way() {
+        all_fixes();
+        for off in [4.9, 5.0 - 1e-6] {
+            foot_blend_adds(off, Blend::Round, 1.0, added(off, round_section(1.0)));
+        }
+    }
+
+    #[test]
+    fn a_chamfer_of_a_boss_foot_touching_the_plate_rim_dies_out_at_the_touch() {
+        all_fixes();
+        let d = 1.0;
+        foot_blend_adds(BOSS, Blend::Chamfer, d, added(BOSS, chamfer_section(d)));
+    }
+
+    /// The oracle itself: away from the rim nothing is trimmed, and the whole round's ring is
+    /// Pappus's, the section `(1 - pi/4) r^2` about its centroid `r (5/6 - pi/4) / (1 - pi/4)` out
+    /// from the boss's side.
+    #[test]
+    fn the_trimmed_volume_oracle_is_pappus_where_nothing_is_trimmed() {
+        let r = 1.0;
+        let area = (1.0 - std::f64::consts::FRAC_PI_4) * r * r;
+        let centroid = BOSS
+            + r * (5.0 / 6.0 - std::f64::consts::FRAC_PI_4) / (1.0 - std::f64::consts::FRAC_PI_4);
+        let ring = std::f64::consts::TAU * centroid * area;
+        assert!(rel(added(3.0, round_section(r)), ring) < 1e-9);
+        assert!(added(BOSS, round_section(r)) < ring - 0.8);
+    }
+
+    /// The operand of the kernel case `7053-fillet-boss-foot-touching-its-plate-rim` (T-7053,
+    /// a public test case) and its four picked edges: the boss's foot arcs and its slanted
+    /// sides, either side of x = 0.
+    fn ticket_7053() -> (Body, Vec<usize>) {
+        let case = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../solidcore/tests/kernel_cases/fillets/",
+            "7053-fillet-boss-foot-touching-its-plate-rim.bodies.json.gz"
+        );
+        let mut text = String::new();
+        flate2::read::GzDecoder::new(std::fs::File::open(case).unwrap())
+            .read_to_string(&mut text)
+            .unwrap();
+        let records: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let record: Record = serde_json::from_value(records["b455"].clone()).unwrap();
+        let (b, _) = Body::from_record(&record, true).unwrap();
+        let edges = [
+            [3.244_925_209_057_934, 0.0, 12.804_005_834_330_479],
+            [-3.244_925_209_057_934, 0.0, 12.804_005_834_330_479],
+            [5.718_742_884_527_305, 0.0, 4.894_092_083_269_706],
+            [-5.718_742_884_527_305, 0.0, 4.894_092_083_269_706],
+        ]
+        .iter()
+        .map(|&p| edge_at(&b, p))
+        .collect();
+        (b, edges)
+    }
+
+    /// T-7053: the round of the boss's foot, arcs and slanted sides, builds, trimmed by the
+    /// plate's cylinder carried on up past its rim; its volume is the kernel case's (the
+    /// derivation in its `method`).
+    #[test]
+    fn the_ticket_7053_round_of_the_mirrored_boss_foot_builds_trimmed() {
+        all_fixes();
+        let (b, edges) = ticket_7053();
+        let before = volume(&b);
+        assert!(
+            rel(before, 3_037.995_108_023_375) < 1e-9,
+            "operand {before}"
+        );
+        blend(&b, Blend::Round, &edges, &[1.0], &[], Corners::Filled).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        assert_eq!(b.solid_count().unwrap(), 1);
+        let v = volume(&b);
+        assert!(rel(v, 3_044.572_788) < 1e-7, "{v}");
+    }
 }
