@@ -10,7 +10,11 @@ use crate::{HostInstance, IdError, InstanceEpoch, Intent, Node, NodeId, Outcome,
 #[derive(Debug, PartialEq)]
 pub enum Rejection {
     Stale(Box<Intent>),
+    /// Reject the input without changing the set of fetched targets.
     Invalid,
+    /// Reject the input and revoke previously fetched fill or row IDs that
+    /// disappeared from this module. List every removed target, including descendants.
+    Invalidated(Vec<NodeId>),
 }
 
 /// The single path segment shared by the module root and all of its descendants.

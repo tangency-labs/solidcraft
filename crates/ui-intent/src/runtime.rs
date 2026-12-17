@@ -234,7 +234,15 @@ impl<Cx> Runtime<Cx> {
                     report.stale.push(*input);
                     continue;
                 }
-                Err(Rejection::Invalid) => {
+                Err(rejection @ (Rejection::Invalid | Rejection::Invalidated(_))) => {
+                    if let Rejection::Invalidated(removed) = rejection
+                        && let Some((epoch, ids)) = self.fetched.get_mut().get_mut(module.id())
+                        && *epoch == module.instance()
+                    {
+                        for target in removed {
+                            ids.remove(&target);
+                        }
+                    }
                     // A rejected candidate can revoke a preview and expose a validation error.
                     targets.clear();
                     effects.push((module.id().clone(), Effect::WakeAfter { ms: 0 }));

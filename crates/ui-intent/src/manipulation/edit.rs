@@ -78,6 +78,16 @@ pub struct PairEdit {
     pub current: [f64; 2],
 }
 
+impl PairEdit {
+    /// Put these two IDs on the fallback's accept and cancel actions. Use the
+    /// session's attempt_revision, or the initial revision for its first description.
+    /// Hosts activate the IDs they saw, even when sending after a later refresh.
+    pub fn actions(&self, attempt_revision: u64) -> Result<[NodeId; 2], crate::IdError> {
+        let attempt = attempt_revision.to_string();
+        Ok([self.accept.child(&attempt)?, self.cancel.child(&attempt)?])
+    }
+}
+
 fn wake() -> Outcome {
     Outcome { effects: vec![Effect::WakeAfter { ms: 0 }], ..Outcome::default() }
 }
@@ -92,6 +102,7 @@ struct Active<D> {
     host: HostInstance,
     source: Source,
     before: D,
+    revision: u64,
 }
 
 /// One write lock covers the whole coupled draft, including expressions and
@@ -115,7 +126,7 @@ impl<D: Clone> EditSession<D> {
         let NodeKind::Canvas { kind: CanvasKind::ManipulationSet, data, fallback } = &canvas.kind else {
             return Err("expected a manipulation canvas".into());
         };
-        let set = ManipulationSet::decode(data, fallback)?;
+        let set = ManipulationSet::decode_canvas(&canvas.id, data, fallback)?;
         let NodeKind::Group { children, .. } = &fallback.kind else { return Err("missing fallback group".into()) };
         let revision = children
             .iter()
@@ -124,13 +135,8 @@ impl<D: Clone> EditSession<D> {
                 set.bindings.iter().any(|b| b.field == child.id && b.authority == Authority::Input).then_some(value.revision)
             })
             .ok_or("missing driver revision")?;
-        if canvas.id == fallback.id
-            || children.iter().any(|child| child.id == canvas.id)
-            || set.operations.iter().any(|op| op.id == canvas.id)
-            || canvas.id.first_segment() != instance.module
-            || set.bindings.iter().any(|b| b.field.first_segment() != instance.module)
-        {
-            return Err("inconsistent manipulation owner or duplicate canvas ID".into());
+        if canvas.id.first_segment() != instance.module || set.bindings.iter().any(|b| b.field.first_segment() != instance.module) {
+            return Err("inconsistent manipulation owner".into());
         }
         Ok(Self { instance, canvas: canvas.id.clone(), set, draft, revision, active: None, preview: None, error: None })
     }
@@ -141,6 +147,12 @@ impl<D: Clone> EditSession<D> {
 
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Stable through live previews. Completion and cancellation both advance
+    /// the revision before a new attempt can be acquired on the same host.
+    pub fn attempt_revision(&self) -> u64 {
+        self.active.as_ref().map_or(self.revision, |active| active.revision)
     }
 
     pub fn can_apply(&self) -> bool {
@@ -171,7 +183,7 @@ impl<D: Clone> EditSession<D> {
         let Some(active) = self.active.take() else { return false };
         self.draft = active.before;
         self.revision = self.revision.saturating_add(1);
-        self.preview = None;
+        self.request_preview(host, None);
         self.error = None;
         true
     }
@@ -260,6 +272,9 @@ impl<D: Clone> EditSession<D> {
     /// Route the two fallback fields and their accept/cancel actions here.
     /// A field commit stages that component. Only the pair action commits both.
     /// Defer coupled validation until both fields are staged or the user accepts.
+    /// Both values are checked. The reducer receives only authored writes, so
+    /// it can validate the resulting draft without replacing untouched expressions.
+    /// Send the attempt's cancel action on capture loss, or disconnect the host.
     pub fn handle_pair(
         &mut self,
         host: HostInstance,
@@ -278,18 +293,21 @@ impl<D: Clone> EditSession<D> {
         let op = self.set.operations.iter().find(|op| op.id == pair.operation).ok_or(Rejection::Invalid)?;
         let Motion::Translate { offsets, .. } = &op.motion else { return Err(Rejection::Invalid) };
         let fields = offsets.clone();
-        if pair.accept == pair.cancel || fields.contains(&pair.accept) || fields.contains(&pair.cancel) {
+        let [accept, cancel] = pair.actions(self.attempt_revision()).map_err(|_| Rejection::Invalid)?;
+        if accept == cancel || fields.contains(&accept) || fields.contains(&cancel) {
             return Err(Rejection::Invalid);
         }
         let phase = match &intent.act {
-            Act::Activate if intent.phase == Phase::Commit && intent.node == pair.cancel => {
+            Act::Activate if intent.phase == Phase::Commit && intent.node == cancel => {
                 return self.disconnect(host).then(wake).ok_or_else(stale);
             }
-            Act::Activate if intent.phase == Phase::Commit && intent.node == pair.accept => Phase::Commit,
+            Act::Activate if intent.phase == Phase::Commit && intent.node == accept => Phase::Commit,
+            Act::Activate if intent.phase == Phase::Commit => return Err(stale()),
             Act::Set(value) => {
                 let index = fields.iter().position(|field| field == &intent.node).ok_or(Rejection::Invalid)?;
+                // A field's stable ID cannot identify which pair to cancel.
                 if intent.phase == Phase::Cancel {
-                    return self.disconnect(host).then(wake).ok_or_else(stale);
+                    return Err(stale());
                 }
                 if self.active.is_none() {
                     if self.revision == u64::MAX {
@@ -314,10 +332,20 @@ impl<D: Clone> EditSession<D> {
             }
             _ => return Err(Rejection::Invalid),
         };
-        let Some(Active { source: Source::Pair { values, .. }, .. }) = &self.active else { return Err(stale()) };
+        let Some(Active { source: Source::Pair { values, edited, .. }, .. }) = &self.active else { return Err(stale()) };
         let [Some(x), Some(y)] = *values else { return Err(Rejection::Invalid) };
         let [a, b] = fields;
-        self.submit(host, None, phase, &[(a, ValueData::Length(x)), (b, ValueData::Length(y))], reduce)
+        let edited = *edited;
+        let candidate = [(a, ValueData::Length(x)), (b, ValueData::Length(y))];
+        self.submit(host, None, phase, &candidate, |next, both| {
+            let writes = match edited {
+                [true, true] => both,
+                [true, false] => &both[..1],
+                [false, true] => &both[1..],
+                [false, false] => return Err("no edited offsets".into()),
+            };
+            reduce(next, writes)
+        })
     }
 
     /// The fallback can show a valid staged component before its partner is entered.
@@ -361,15 +389,19 @@ impl<D: Clone> EditSession<D> {
         self.draft = next;
         self.revision = revision;
         self.error = None;
-        self.preview = Some(PreviewTag { instance: self.instance.clone(), canvas: self.canvas.clone(), host, capture, revision });
+        self.request_preview(host, capture);
         if phase == Phase::Commit {
             self.active = None;
         }
         Ok(wake())
     }
 
+    fn request_preview(&mut self, host: HostInstance, capture: Option<Capture>) {
+        self.preview = Some(PreviewTag { instance: self.instance.clone(), canvas: self.canvas.clone(), host, capture, revision: self.revision });
+    }
+
     fn start(&mut self, host: HostInstance, source: Source) {
-        self.preview = None;
-        self.active = Some(Active { host, source, before: self.draft.clone() });
+        // Acquisition alone leaves any outstanding drawing of this draft current.
+        self.active = Some(Active { host, source, before: self.draft.clone(), revision: self.revision });
     }
 }
