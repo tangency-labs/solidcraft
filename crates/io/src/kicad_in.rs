@@ -4682,7 +4682,15 @@ fn approximated_pad_warnings(board: &KicadBoard) -> Vec<String> {
             _ => other += 1,
         }
     }
-    let line = |n: usize, kind: &str| (n > 0).then(|| format!("{n} {kind} pad{} drawn as a plain rectangle of {} size", if n == 1 { " is" } else { "s are" }, if n == 1 { "its" } else { "their" }));
+    let line = |n: usize, kind: &str| {
+        (n > 0).then(|| {
+            format!(
+                "{n} {kind} pad{} drawn as a plain rectangle of {} size",
+                if n == 1 { " is" } else { "s are" },
+                if n == 1 { "its" } else { "their" }
+            )
+        })
+    };
     [line(trapezoid, "trapezoid"), line(custom, "custom"), line(other, "other-shaped")].into_iter().flatten().collect()
 }
 
