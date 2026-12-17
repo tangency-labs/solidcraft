@@ -27610,3 +27610,49 @@ mod pinched_floor {
         assert!(rel(v, 3_044.572_788) < 1e-7, "{v}");
     }
 }
+
+/// tangency-labs/solidcraft#34106: rounding the front top edge `(0, -20, 1.1)` of a 60x40x1.1
+/// plate at `(-30, -20, 0)` whose four upright corners are rounded at `r = 8` must succeed
+/// consistently across `r = 1.2`, `1.3`, and `2.0` (instead of refusing `1.2` and `1.3` with
+/// `TooLarge { size: 1.099 }` while `2.0` builds).
+#[test]
+fn issue_34106_plate_edge_round_overflows_consistently_past_thickness() {
+    all_fixes();
+
+    let make_plate = || {
+        let b = make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 1.1]).unwrap();
+        let upright_picks = [
+            [-30.0, -20.0, 0.55],
+            [30.0, -20.0, 0.55],
+            [30.0, 20.0, 0.55],
+            [-30.0, 20.0, 0.55],
+        ];
+        let uprights = solidcore_ops::pick::edges(&b, &upright_picks, 1e-4)
+            .unwrap()
+            .unwrap();
+        assert_eq!(uprights.len(), 4);
+        blend(&b, Blend::Round, &uprights, &[8.0], &[], Corners::Filled).unwrap();
+        b
+    };
+
+    let mut prev_taken = 0.0_f64;
+    for r in [1.2_f64, 1.3, 2.0] {
+        let b = make_plate();
+        let before = volume(&b);
+        let front = solidcore_ops::pick::edges(&b, &[[0.0, -20.0, 1.1]], 1e-4)
+            .unwrap()
+            .unwrap();
+        assert_eq!(front.len(), 1);
+        blend(&b, Blend::Round, &front, &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("r={r} failed: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "r={r}: invalid body: {}", report.text);
+        assert_eq!(b.solid_count().unwrap(), 1, "r={r}: expected 1 solid");
+        let taken = before - volume(&b);
+        assert!(
+            taken > prev_taken,
+            "r={r}: expected strictly increasing taken volume, got {taken} <= {prev_taken}"
+        );
+        prev_taken = taken;
+    }
+}
