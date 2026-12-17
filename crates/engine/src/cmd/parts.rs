@@ -1902,6 +1902,9 @@ fn build_shape(s: &mut Session, family: &str, sh: &Shape, mode: ThreadMode, body
                     let (a, r) = (dk / 2.0, d / 2.0);
                     let rise = rf * rf - a * a;
                     let mut pts = vec![(0.0, k), (0.0, -len), (r - tip, -len), (r, -len + tip), (r, 0.0), (a, 0.0)];
+                    // A screw no longer than its tip chamfer puts two points on one spot, and a
+                    // sketch cannot hold a zero-length line.
+                    pts.dedup_by(|p, q| (p.0 - q.0).abs() <= 1e-9 && (p.1 - q.1).abs() <= 1e-9);
                     if rf > a && rise > 0.0 {
                         let c = k - rf + rise.sqrt();
                         pts.push((a, c));
@@ -4782,6 +4785,11 @@ mod tests {
             let got = volume(&mut s);
             assert!((got - expected).abs() < 1e-2, "pan head {size}x{len}: {got} against {expected}");
         }
+        // A screw no longer than its tip chamfer (0.61 at M6) still builds: a head on a cone.
+        let mut s = Session::default();
+        let out = run(&mut s, "parts.insert", json!({"family": "pan_head_screw", "size": "M6", "length": 0.61}));
+        let (lo, hi) = bbox(&s, out["name"].as_str().unwrap_or_default());
+        assert!((lo.z + 0.61).abs() < 1e-6 && (hi.x - lo.x - 12.0).abs() < 1e-6, "{lo:?} {hi:?}");
         // Every bearing builds at its envelope: the outside diameter across, the width high.
         for &(size, _, outer, width, ..) in super::BEARINGS {
             let mut s = Session::default();
