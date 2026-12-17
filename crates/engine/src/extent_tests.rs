@@ -2378,6 +2378,51 @@ fn from_and_to_objects_can_both_align_with_the_source_profile() {
     assert_block(&mut reopened, "Post", (20.0 * 10.0 * 20.0, 5.0, 25.0));
 }
 
+/// Source alignment on an irregular pair of ends: From on a cylinder's curved face and To on a
+/// slanted plane. Both ends stay parallel to the profile, at their level through the profile's
+/// middle (10, 5): the start is where the cylinder's underside is under it, z = 30 − √(100 − 5²)
+/// = 30 − √75 ≈ 21.339746, and the end is the plane z = 40 + x / 2 there, z = 45. So the body is
+/// 200 × (45 − 21.339746) ≈ 4732.051 mm³ between two flat caps, and no face of it is tilted (#34126).
+#[test]
+fn source_alignment_keeps_both_ends_flat_for_a_curved_from_and_a_slanted_to() {
+    use solidcraft_geom::PlaneGeom;
+
+    let mut s = base_rectangle();
+    run(&mut s, "solid.cylinder", json!({"base": [-20, 0, 30], "axis": [1, 0, 0], "radius": 10, "height": 40, "body_name": "Bar"}));
+    run(
+        &mut s,
+        "construct.plane.three_points",
+        json!({"a": {"point": [0, 0, 40]}, "b": {"point": [20, 0, 50]}, "c": {"point": [0, 10, 40]}, "name": "Slope"}),
+    );
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({
+            "sketch": "Base",
+            "from": [5, 3, 30.0 - (100.0_f64 - 9.0).sqrt()],
+            "from_alignment": "source",
+            "to": {"plane": "Slope"},
+            "to_alignment": "source",
+            "operation": "new_body",
+            "body_name": "Post"
+        }),
+    );
+    assert_block(&mut s, "Post", (200.0 * (45.0 - (30.0 - 75.0_f64.sqrt())), 30.0 - 75.0_f64.sqrt(), 45.0));
+
+    let state = s.model.state();
+    let post = &state.body("Post").unwrap().body;
+    let mut caps = 0;
+    for i in 0..post.face_count() {
+        let Some(face) = post.planar_face(i) else { continue };
+        let nz = face.normal().z.abs();
+        assert!(nz < EXACT || nz > 1.0 - EXACT, "a tilted end: normal z = {nz}");
+        if nz > 1.0 - EXACT {
+            caps += 1;
+        }
+    }
+    assert_eq!(caps, 2, "the two ends are flat caps");
+}
+
 /// Renaming the construction plane an extrude runs to keeps the extrude on it (#8527).
 #[test]
 fn extrude_to_a_renamed_construction_plane_still_follows_it() {
