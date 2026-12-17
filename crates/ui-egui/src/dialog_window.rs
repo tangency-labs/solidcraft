@@ -91,19 +91,27 @@ pub(crate) fn flip(window: &mut DialogWindow, opened: u64) {
     end_showing(window);
 }
 
-/// Forgets what belonged to the window's showing that ends: its place given, a field it was to
-/// focus, and keys not run yet.
-fn end_showing(window: &mut DialogWindow) {
+/// Forgets what belonged to the window's showing that ends: its place given, its opening time (a
+/// later attempt gets the whole timeout), a field it was to focus, and keys not run yet.
+pub(crate) fn end_showing(window: &mut DialogWindow) {
     window.placed = false;
+    window.opening = None;
     window.focus_next = None;
     window.keys_out.clear();
 }
 
 /// Runs the dialog commands bound to keys pressed in the dialog's window (Dialog OK, Undo and
 /// Redo of the design), once the dialog is back in the app: a key the main window would have
-/// run for the docked card does the same from the window.
-pub(crate) fn run_keys(app: &mut SolveApp) {
-    for key in std::mem::take(&mut app.dialog_window.keys_out) {
+/// run for the docked card does the same from the window. Keys whose dialog has closed or left
+/// the window since, or that meet an open popup or menu, are dropped, as the main window's
+/// shortcuts skip them.
+pub(crate) fn run_keys(app: &mut SolveApp, ctx: &egui::Context) {
+    let keys = std::mem::take(&mut app.dialog_window.keys_out);
+    let shown = app.dialog.as_ref().is_some_and(|d| shows(&app.dialog_window, d));
+    if !shown || egui::Popup::is_any_open(ctx) || crate::ui_kit::Menu::any_open(ctx) {
+        return;
+    }
+    for key in keys {
         let commands = crate::keymap::commands_for(app, &key);
         if let Some(id) = ["ui.dialog_ok", "edit.undo", "edit.redo"].into_iter().find(|id| commands.contains(id)) {
             app.start(id);
@@ -266,8 +274,10 @@ pub(crate) fn show<R: Default>(
                 })
             })
             .flatten();
-        // The other keys, while no field has the keyboard, are the app's shortcuts' to run.
-        if ctx.memory(|m| m.focused().is_none()) {
+        // The other keys, while no field or popup has the keyboard, are the app's shortcuts' to
+        // run, in the main window's next frame, which is asked for here: the press and release
+        // may both be handled before it, and nothing else would wake it.
+        if ctx.memory(|m| m.focused().is_none()) && !egui::Popup::is_any_open(&ctx) {
             let names = ctx.input(|i| {
                 crate::keymap::chord_keys(i)
                     .into_iter()
@@ -275,6 +285,9 @@ pub(crate) fn show<R: Default>(
                     .map(|c| crate::keymap::key_name(c.key, c.modifiers))
                     .collect::<Vec<_>>()
             });
+            if !names.is_empty() {
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
             window.keys_out.extend(names);
         }
         let (out, card) = draw(&ctx);
@@ -564,8 +577,9 @@ mod tests {
         flip(&mut window, 3);
         focus_field(&mut window, egui::Id::unique("value"), 2);
         window.keys_out.push("F9".into());
+        window.opening = Some(1.9);
         flip(&mut window, 3);
-        assert_eq!((window.popped, window.focus_next, window.keys_out.len()), (None, None, 0));
+        assert_eq!((window.popped, window.focus_next, window.keys_out.len(), window.opening), (None, None, 0, None));
     }
 
     /// Text typed in the window forgets the dialog's drags before Undo is read (#34244 review):
@@ -589,6 +603,19 @@ mod tests {
         let (_, keys) = in_window(&host(), &events, &Chords::default(), &mut window, |_| ((), None));
         assert_eq!(window.keys_out, vec![crate::keymap::key_name(egui::Key::F9, egui::Modifiers::NONE)]);
         assert!(keys.enter);
+    }
+
+    /// Keys queued by a window whose dialog has closed since (Esc in the same batch as a bound
+    /// Dialog OK, say) are dropped, not run against what is open next (#34244 review).
+    #[test]
+    fn keys_left_by_a_closed_dialog_run_nothing() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", serde_json::json!({"length": 20, "width": 20, "height": 20})).expect("a box");
+        let undo_depth = h.app.session.undo.len();
+        h.app.dialog_window.keys_out.push(crate::keymap::key_name(egui::Key::Z, egui::Modifiers::COMMAND));
+        h.frames(2);
+        assert_eq!((h.app.session.undo.len(), h.app.dialog_window.keys_out.len()), (undo_depth, 0));
     }
 
     /// A rebound Dialog OK pressed in the window applies the dialog, and with nothing of the

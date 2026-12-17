@@ -109,7 +109,7 @@ impl DragUndo {
 /// Decide what the last click without a handle drag was: one that picked something, or changed
 /// which components count whole, goes back with Undo; one that did neither (a choice in the dialog,
 /// a click on empty space) forgets the drags and picks. A pick outside any click forgets them too, as the values before it are not known.
-fn settle(d: &mut Dialog) {
+pub(crate) fn settle(d: &mut Dialog) {
     let track = &mut d.drag_undo;
     match track.clicked.take() {
         Some(before) if std::mem::take(&mut track.picked) => {

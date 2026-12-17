@@ -7635,7 +7635,14 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     } else {
         // Taken out while the card is drawn: its body borrows the whole app.
         let last_card = placed_around.map(|r| r.size());
-        let chords = if own_window { crate::dialog_drag_undo::chords(app, &d) } else { crate::dialog_window::Chords::default() };
+        // A pick still waiting to settle is settled first, so the window takes Undo or Redo only
+        // for a step that exists.
+        let chords = if own_window {
+            crate::dialog_drag_undo::settle(&mut d);
+            crate::dialog_drag_undo::chords(app, &d)
+        } else {
+            crate::dialog_window::Chords::default()
+        };
         let mut own = own_window.then(|| (std::mem::take(&mut app.dialog_window), std::mem::take(&mut app.blur)));
         // Drawn once docked; in its own window once per pass of that window's frame.
         let mut draw = |ctx: &egui::Context| {
@@ -7741,8 +7748,12 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         if window_keys.typed {
             crate::dialog_drag_undo::forget(&mut d);
         }
-        if let Some(back) = window_keys.step {
-            crate::dialog_drag_undo::step(&mut d, back);
+        // A key the dialog could not step after all goes on to the design's history, as the main
+        // window's shortcuts take it for a docked card.
+        if let Some(back) = window_keys.step
+            && !crate::dialog_drag_undo::step(&mut d, back)
+        {
+            app.start(if back { "edit.undo" } else { "edit.redo" });
         }
         if window_pressed.get() {
             crate::dialog_window::flip(&mut app.dialog_window, d.opened);
