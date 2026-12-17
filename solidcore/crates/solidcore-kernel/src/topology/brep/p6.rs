@@ -2134,6 +2134,40 @@ fn edge_zone_tol_3d(brep: &Brep, edge: EdgeId) -> Result<f64> {
     crate::topology::edge::tolerance(brep, edge)
 }
 
+/// Not upstream (tangency-labs/solidcraft#33626): whether a point stepped off one of
+/// `edgeuses` into its face, at 0.4567 of the edge and spread along it, satisfies `clear`.
+///
+/// # Errors
+///
+/// Those of the step-offs.
+fn face_point_clear_of(
+    k: &Kernel,
+    brep: &mut Brep,
+    edgeuses: &[EdgeuseId],
+    clear: impl Fn(Point3) -> bool,
+) -> Result<bool> {
+    for &edgeuse in edgeuses {
+        let edge = split_link(brep.edgeuse(edgeuse)?.edge)?;
+        let step_dist = 20.0 * edge_zone_tol_3d(brep, edge)?;
+        for at in [0.4567, 0.1, 0.3, 0.7, 0.9] {
+            let parameter = brep.edge(edge)?.interval.evaluate(at);
+            if let Ok(stepped) = eu2::evaluate_binormal_step_off_or_left_face(
+                k,
+                brep,
+                edgeuse,
+                parameter,
+                step_dist,
+                &StepOffOptions::default(),
+            )? {
+                if clear(stepped.point) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 // Distribute the old shell's faceuses joined to the split only by a vertex. Classify
 // against the boundary that closed this split, before adding any of these pieces:
 // adding one side of a cavity makes that face a boundary of the destination shell,
@@ -2172,6 +2206,16 @@ fn distribute_faceuses(
         let edge = split_link(brep.edgeuse(first_eu)?.edge)?;
         let edge_zone_tol = edge_zone_tol_3d(brep, edge)?;
 
+        // Not upstream (tangency-labs/solidcraft#33626): a point of the face outside the
+        // inner shell's box puts the face outside the inner shell, with no ray: the faces the
+        // split separates do not cross it. The first edge use can be a short edge within the
+        // tolerance of the inner shell (a ball's tiny loop where it touches the other ball),
+        // whose stepped point a ray reads inside it.
+        let brep_tol = brep.tolerance();
+        let clear = face_point_clear_of(k, brep, &edgeuses, |p| {
+            !target.may_contain(p, nest_cull_margin(p, brep_tol))
+        })?;
+
         // classification point locals
         let mut step_dist = 20.0 * edge_zone_tol;
         // the last native failure of a step or a ray fire, the cause if no point is placed
@@ -2184,8 +2228,9 @@ fn distribute_faceuses(
 
         // find a point to classify somewhere on the current face, for 100 iterations
         // with increasing stepOff distances, until the 1st successful rayfire (usually
-        // the 1st iteration) or until we step off a sliver surface (error)
-        for jj in 0..100 {
+        // the 1st iteration) or until we step off a sliver surface (error); none for a
+        // face clear of the inner shell, which no ray needs to place
+        for jj in 0..if clear { 0 } else { 100 } {
             let mut last_try = false;
             // pick a point on the Face (close to the edge)
             let parameter = brep.edge(edge)?.interval.evaluate(0.4567);

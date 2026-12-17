@@ -15129,3 +15129,76 @@ fn issue_32272_torus_cut_near_seam_meridian_at_scale_1000() {
         failures.join("\n")
     );
 }
+
+/// tangency-labs/solidcraft#33626: two balls of radius R overlapping by o (3e-6 or 5e-6, under
+/// the tolerance), placed in a tilted frame so that the touch lies just beside the pole of the
+/// first ball's parametrisation, are united. Within the tolerance the balls only touch, so the
+/// second ball's whole face is made in the first's outside and closes a new region. The split
+/// placed the first ball's face by one point stepped off its first edge: the tiny loop at the
+/// touch, a point within the tolerance of the second ball, which a ray read inside it. The first
+/// ball went into the second ball's region, its outside made material, and `a ∪ b` came back as
+/// one ball's volume with a clean check while `b ∪ a` was right. The union is both balls less
+/// their lens, `2 · 4/3 π R³ − π (2R − d)² (d² + 4dR) / (12 d)`, `d = 2R − o` (two equal
+/// spheres' lens), in either order, a valid body whose every face bounds material on one side.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's frames and closed form, not ops computing geometry
+fn two_balls_touching_beside_a_pole_unite_to_both_balls_in_either_order() {
+    use std::f64::consts::PI;
+    let unit = |v: [f64; 3]| {
+        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        [v[0] / l, v[1] / l, v[2] / l]
+    };
+    let cross = |a: [f64; 3], b: [f64; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    // a ball of radius r about c whose own z axis is `z` and x axis `x`
+    let framed = |c: [f64; 3], r: f64, z: [f64; 3], x: [f64; 3]| {
+        let y = cross(z, x);
+        let b = make_sphere([0.0; 3], r).unwrap();
+        b.transform(&[
+            [x[0], x[1], x[2], 0.0],
+            [y[0], y[1], y[2], 0.0],
+            [z[0], z[1], z[2], 0.0],
+            [c[0], c[1], c[2], 1.0],
+        ])
+        .unwrap();
+        b
+    };
+    let za = unit([0.3, -0.5, 0.81]);
+    let xa = unit(cross([0.0, 0.0, 1.0], za));
+    let base = [731.3, -412.7, 255.9];
+    for rr in [0.5f64, 5.0, 20.0] {
+        for o in [3e-6f64, 5e-6] {
+            let d = 2.0 * rr - o;
+            let lens = PI * (2.0 * rr - d).powi(2) * (d * d + 4.0 * d * rr) / (12.0 * d);
+            let want = 8.0 / 3.0 * PI * rr.powi(3) - lens;
+            // the second ball's centre leaves the first's pole by just over the touch's reach
+            let th = 1.002 * (rr * (1e-5 + o)).sqrt() / rr;
+            let dir = [0, 1, 2].map(|i| xa[i] * th.sin() + za[i] * th.cos());
+            for first in [true, false] {
+                let a = framed(base, rr, za, xa);
+                let b = framed([0, 1, 2].map(|i| base[i] + dir[i] * d), rr, xa, za);
+                let (u, v) = if first { (a, b) } else { (b, a) };
+                let r = boolean(u, v, BooleanOp::Union).unwrap().unwrap();
+                let got = r.volume(1e-10).unwrap();
+                assert!(
+                    (got - want).abs() <= 1e-8 * want,
+                    "R {rr} o {o} first {first}: volume {got}, want {want}"
+                );
+                let report = r.check(CheckLevel::All).unwrap();
+                assert!(
+                    report.is_valid(),
+                    "R {rr} o {o} first {first}: {}",
+                    report.text
+                );
+                // every face bounds material on one side only
+                r.to_record()
+                    .unwrap_or_else(|e| panic!("R {rr} o {o} first {first}: {e:?}"));
+            }
+        }
+    }
+}
