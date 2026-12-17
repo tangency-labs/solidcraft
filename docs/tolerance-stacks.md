@@ -55,9 +55,12 @@ When a parameter, drawing, dimension or its geometry disappears, the command ref
 the calculation and names the contributor index, contributor name and source reference.
 It never substitutes the drawing's historical `last_good` value or a nearby face.
 Suppressed, failed, ambiguous and unmeasurable dimensions also refuse the calculation.
-An inferred geometry reference requires inspection before it can supply a contributor.
+If `drawing.dimension.inspect` reports `exact: false`, the stack cannot use that
+measurement. Inspection only reports the problem. Restore the exact reference or
+add a dimension with `drawing.dimension.add` and update the contributor's dimension
+ID. Check that the replacement reports `exact: true` before running the stack again.
 
-For a lost geometry reference, open the named drawing, inspect the dimension with
+For a lost or ambiguous reference, open the named drawing, inspect the dimension with
 `drawing.dimension.inspect`, and use `drawing.dimension.repair` to select its replacement.
 For a deleted parameter or dimension, restore the source or update that contributor's
 reference. Running the unchanged chain again then measures the repaired geometry.

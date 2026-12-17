@@ -235,7 +235,10 @@ fn drawing_nominal(s: &Session, sessions: &mut crate::drawing_view::ViewSessions
         ));
     }
     if !resolved.exact {
-        return Err(bad(CMD, format!("{link}: unverified geometry reference; inspect the dimension before using this contributor")));
+        return Err(bad(
+            CMD,
+            format!("{link}: unverified geometry reference. Restore an exact reference or add a new dimension and relink this contributor"),
+        ));
     }
     let measured = match source.member {
         Some(member) => {
