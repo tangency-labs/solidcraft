@@ -2,6 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use crate::Session;
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -785,4 +786,35 @@ fn inward_face_joins_preserve_the_existing_box() {
     assert!((measure.volume - 26.0 * 26.0 * 10.0).abs() < 1e-6, "{measure:?}");
     assert!(measure.bbox.min.dist(Vec3::new(-10.0, -10.0, 0.0)) < 1e-6);
     assert!(measure.bbox.max.dist(Vec3::new(16.0, 16.0, 10.0)) < 1e-6);
+}
+
+/// An extrude that runs To Object ends on the face the picked point is exactly nearest, not the
+/// face whose display mesh is nearest. The cup's conical wall is 0.4 mm thick: near its narrow rim
+/// the outer wall's mesh lies nearer a point on the inner wall than the inner wall's own mesh, so
+/// the extrude ended on the outer wall, 0.4 mm too high.
+#[test]
+fn an_extrude_to_a_point_on_the_inner_wall_of_a_thin_cone_ends_on_the_inner_wall() {
+    let mut wrong = Vec::new();
+    for step in 0..24 {
+        let azimuth = f64::from(step) * 7.31_f64.to_radians() + 0.0137;
+        let mut s = crate::session();
+        run(&mut s, "solid.cone", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 100, "top_radius": 60, "height": 40, "body_name": "Cup"}));
+        run(
+            &mut s,
+            "solid.cone",
+            json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 99.6, "top_radius": 59.6, "height": 40, "operation": "cut"}),
+        );
+        // Near the narrow rim: the inner wall at radius 61 is at height 38.6. The rod's circle reaches
+        // in to radius 60, where the inner wall is at 39.6 and the outer wall at 40.
+        let (x, y) = (61.0 * azimuth.det_cos(), 61.0 * azimuth.det_sin());
+        let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.circle.center", json!({"center": [x, y], "radius": 1}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": sketch, "to": [x, y, 38.6], "operation": "new", "body_name": "Rod"}));
+        let top = s.model.state().body("Rod").unwrap().mesh().bounds().max.z;
+        if (top - 39.6).abs() > 0.15 {
+            wrong.push((azimuth.to_degrees().round(), top));
+        }
+    }
+    assert!(wrong.is_empty(), "{} extrudes did not end on the inner wall (top 39.6): {wrong:?}", wrong.len());
 }

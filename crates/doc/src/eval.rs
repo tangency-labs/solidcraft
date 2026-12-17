@@ -31098,7 +31098,7 @@ fn face_at(st: &ModelState, p: Vec3, normal: Option<Vec3>) -> Option<(usize, usi
 /// past the whole body and try to trim it, even when the tool never intersects that body.
 /// Only settle a distance tie; a nearby plane must not steal a pick on another face.
 fn nearest_object_face(b: &ModelBody, p: Vec3, normal: Option<Vec3>) -> Option<(f64, usize)> {
-    let nearest = crate::appearance::nearest_face(b, p)?;
+    let nearest = b.body.nearest_face(p)?;
     let Some(n) = normal else { return Some(nearest) };
     if nearest.0 > crate::appearance::pick_tolerance(b) {
         return Some(nearest);
@@ -31111,15 +31111,10 @@ fn nearest_object_face(b: &ModelBody, p: Vec3, normal: Option<Vec3>) -> Option<(
         return Some(nearest);
     }
     let tie = (b.body.size() * 1e-9).max(1e-7);
-    let mesh = b.mesh();
-    mesh.triangles
-        .iter()
-        .zip(&mesh.tri_face)
-        .filter(|(_, fi)| caps.contains(&(**fi as usize)))
-        .filter_map(|(tri, fi)| {
-            let [a, b, c] = mesh.tri(tri)?;
-            let d = crate::appearance::closest_on_triangle(p, a, b, c).dist(p);
-            (d <= nearest.0 + tie).then_some((d, *fi as usize))
+    caps.iter()
+        .filter_map(|&face| {
+            let d = b.body.closest_to_point(&[face], &[], [p.x, p.y, p.z]).ok().flatten()?.distance;
+            (d <= nearest.0 + tie).then_some((d, face))
         })
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .or(Some(nearest))
