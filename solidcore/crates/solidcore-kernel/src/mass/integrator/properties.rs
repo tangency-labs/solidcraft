@@ -3000,6 +3000,11 @@ fn summands_beside(
 /// small, and thinner ones negative.
 const CANCELLING: f64 = 100.0;
 
+/// The most the area's least spread may be, against its middle one, for a cancelling body to
+/// be measured turned ([`cancelling_turn`]): the body is thin along that one direction. A
+/// thin ring 30000 across and 0.001 thick has about (0.001 / 30000)^2; a shelled box about 1.
+const THIN_ALONG_ONE: f64 = 1e-2;
+
 /// Not upstream (#33013): a rotation, by its rows, that a body is measured turned by.
 /// Upstream integrates the volume along z (the integrand `z n_z`), whose summands on a body
 /// thin along another direction are its extent times its area, far above its volume, which
@@ -3072,7 +3077,8 @@ impl Turn {
 
 /// Not upstream (#33013): the rotation [`properties_in_box`] measures the body again turned
 /// by, for a `total` whose face summands' volumes add up, by magnitude, to `spread`: `None`
-/// unless that is over [`CANCELLING`] times the volume. It turns to z the direction the
+/// unless that is over [`CANCELLING`] times the volume and the body is thin along one
+/// direction ([`THIN_ALONG_ONE`]). It turns to z the direction the
 /// faces' area is least spread along (the smallest principal axis of the area's second
 /// moments about its centroid, which no cancellation spoils), the one a thin body is thin
 /// in, taken as the face direction in `axes` it is closest to where one is within `SNAP`:
@@ -3102,7 +3108,16 @@ fn cancelling_turn(total: &PreciseProperties, spread: f64, axes: &[Vec3]) -> Opt
     let mut spread_of_area =
         Matrix::from_row_major(3, 3, vec![xx, xy, zx, xy, yy, yz, zx, yz, zz]).ok()?;
     // (eigenvalues ascending)
-    let (_, [least, ..]) = spread_of_area.compute_3x3_eigen_vectors().ok()?;
+    let ([least_spread, middle_spread, _], [least, ..]) =
+        spread_of_area.compute_3x3_eigen_vectors().ok()?;
+    // Only a body thin along one direction is helped by the turn. One thin in every
+    // direction (a shelled box, sheet metal) cancels as much along any direction, and its
+    // area spreads about as far every way, so it keeps the single pass.
+    // (a NaN spread is not thin)
+    let thin_along_one = least_spread < THIN_ALONG_ONE * middle_spread;
+    if !thin_along_one {
+        return None;
+    }
     let mut thin = least.unitize().ok()?;
     if let Some(exact) = axes
         .iter()
@@ -3208,6 +3223,7 @@ fn properties_in_box(
     };
     let (total, recorded) = match turn {
         Some(turn) => {
+            k.work_counters.add_mass_turned_pass();
             let mut second = terms.as_ref().map(|_| Vec::new());
             let turned = turned_pass(
                 k,
@@ -4849,6 +4865,65 @@ mod tests {
         .unwrap();
         assert_eq!(p.volume, 20_000.0, "{p:?}");
         assert_eq!(p.area, 20_800.0, "{p:?}");
+    }
+
+    /// #33013's turn is only for a body thin along one direction. A box 200 x 400 x 300
+    /// shelled to a 0.5 wall is thin in every direction: about the middle of its box its face
+    /// summands add up, by magnitude, to about 185 times its volume, as a thin ring's do, but
+    /// its area spreads about as far every way. It is measured in one pass, as before the
+    /// turn, both square (its least spread is along x, which the turn would take to z) and
+    /// turned about x by the 3-4-5 rotation, and its volume is `200 400 300 - 199 399 299`.
+    #[test]
+    fn a_shelled_box_is_measured_in_one_pass_square_or_turned() {
+        let exact = 200.0 * 400.0 * 300.0 - 199.0 * 399.0 * 299.0;
+        for turned in [false, true] {
+            let mut k = Kernel::default();
+            let corner = Point3::new(-30.0, -35.0, 10.0);
+            let outer =
+                crate::primitive::api_primitives::create_box(&mut k, corner, 200.0, 400.0, 300.0)
+                    .unwrap();
+            let inner = crate::primitive::api_primitives::create_box(
+                &mut k,
+                corner + Vec3::new(0.5, 0.5, 0.5),
+                199.0,
+                399.0,
+                299.0,
+            )
+            .unwrap();
+            let mut b = crate::boolean::api_brep::boolean_difference(&mut k, outer, inner).unwrap();
+            if turned {
+                let about_x = [
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.6, -0.8, 0.0],
+                    [0.0, 0.8, 0.6, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                ];
+                transform_matrix(&mut k, &mut b, &about_x, false).unwrap();
+            }
+            let bbox = crate::query::api_queries::brep_bounding_box(&k, &b, true).unwrap();
+            let store = no_attributes();
+            let attrs = PropertyAttributes {
+                store: &store,
+                key_of: &|_| ObjectKey(0),
+            };
+            k.work_counters.reset();
+            let p = brep_properties_in_box(
+                &k,
+                &mut b,
+                1e-8,
+                bbox.mid(),
+                MassPropertyBehavior::default(),
+                &attrs,
+                &bbox,
+            )
+            .unwrap();
+            assert_eq!(k.work_counters.mass_turned_passes(), 0, "turned {turned}");
+            assert!(
+                (p.volume - exact).abs() <= 1e-6 * exact,
+                "turned {turned}: volume {} where it is {exact}",
+                p.volume
+            );
+        }
     }
 
     /// #27205: a cylinder of radius 0.0075 and height 0.015 based at (1e5, -2e5, 5e4), 1.5e7
