@@ -415,11 +415,31 @@ pub fn revolved_face_section_edges(b: &Body, face: usize, plane: &solidcore_reco
     let mut cuts = Vec::new();
     // The record edge each cut was found on, in step with `cuts`.
     let mut cut_edges: Vec<usize> = Vec::new();
+    let mut in_plane_edges: Vec<usize> = Vec::new();
     for (index, edge) in face_edge_indices(b, face).into_iter().filter_map(|e| record.edges.get(e).map(|edge| (e, edge))) {
-        let hits = solidcore_ops::curve::plane_crossings(edge.parameters(), edge.interval, plane)
-            .map_err(|err| KernelError::Failed(format!("where an edge of face {face} crosses the sketch plane: {err}")))?;
+        let (hits, lies_in) = match solidcore_ops::curve::plane_section(edge.parameters(), edge.interval, plane)
+            .map_err(|err| KernelError::Failed(format!("where an edge of face {face} crosses the sketch plane: {err}")))?
+        {
+            solidcore_ops::curve::PlaneSection::InPlane => (Vec::new(), true),
+            solidcore_ops::curve::PlaneSection::Meets { points, in_plane } => (points, !in_plane.is_empty()),
+        };
+        // An edge lying in the plane (all or a part of it) gives no crossing, but it still meets
+        // the section where it ends: it is a rival for the ends there, unless it is a seam, which
+        // no other face shares.
+        if lies_in && crate::history::faces_of(edge).into_iter().any(|f| f != face) {
+            in_plane_edges.push(index);
+        }
         cut_edges.extend(hits.iter().map(|_| index));
         cuts.extend(hits.into_iter().map(|p| arr(plane.to_world(p))));
+    }
+    let mut rivals: Vec<([f64; 3], usize)> = Vec::new();
+    if !in_plane_edges.is_empty() {
+        let ends = b.edge_ends(tol)?;
+        for index in in_plane_edges {
+            for end in ends.get(index).into_iter().flatten() {
+                rivals.push(([end.x, end.y, end.z], index));
+            }
+        }
     }
     let on_face = |[x, y, z]: [f64; 3]| b.point_lies_on_face(face, Vec3::new(x, y, z), tol).map(|found| found.is_some());
     let Some(pieces) = solidcore_ops::axial_section::axial_section(&on, origin, normal, &corners, tol, &cuts, on_face)? else {
@@ -429,7 +449,7 @@ pub fn revolved_face_section_edges(b: &Body, face: usize, plane: &solidcore_reco
     let reach = SECTION_WELD * tol;
     let owner = |end: [f64; 3]| {
         let mut found: Option<usize> = None;
-        for (cut, edge) in cuts.iter().zip(&cut_edges) {
+        for (cut, edge) in cuts.iter().zip(&cut_edges).chain(rivals.iter().map(|(p, e)| (p, e))) {
             let apart = Vec3::new(cut[0], cut[1], cut[2]).dist(Vec3::new(end[0], end[1], end[2]));
             if apart <= reach {
                 match found {
@@ -883,8 +903,41 @@ mod tests {
                 assert_eq!(faces.len(), 1, "edge {e} is shared with one end face");
             }
         }
-        // The same edges for the same end on the other side of the axis.
-        assert_eq!(found[0].1.iter().collect::<std::collections::BTreeSet<_>>().len(), 2);
+        // Each line has one end on each rim: the end at the lower height is on the lower rim, on
+        // both sides of the axis, and the two lines name the same two edges.
+        let rim_of = |piece: &AxialPiece, low: bool| {
+            let AxialPiece::Line { start, end } = *piece else { panic!("a line: {piece:?}") };
+            let (low_end, high_end) = if start[2] < end[2] { (0, 1) } else { (1, 0) };
+            (if low { low_end } else { high_end }, start[2].min(end[2]))
+        };
+        let [first, second] = [&found[0], &found[1]];
+        for low in [true, false] {
+            let (a, _) = rim_of(&first.0, low);
+            let (b, _) = rim_of(&second.0, low);
+            assert_eq!(first.1[a], second.1[b], "the same rim on both sides, low: {low}");
+        }
+        let (a, _) = rim_of(&first.0, true);
+        let (b, _) = rim_of(&first.0, false);
+        assert_ne!(first.1[a], first.1[b]);
+    }
+
+    /// A plane that holds a boundary edge of a face gives no crossing on that edge: the section
+    /// runs along it, and its ends are where the face's other edges meet it, which that edge ends
+    /// at too. No single edge owns those ends.
+    #[test]
+    fn an_end_at_a_corner_where_the_plane_holds_an_edge_has_no_owner() {
+        let block = crate::box_solid(Vec3::ZERO, Vec3::new(20.0, 10.0, 6.0)).unwrap();
+        let record = block.record();
+        let bottom = (0..record.faces.len())
+            .find(|f| matches!(face_surface(&block, *f), Some(FaceSurface::Plane { normal, point }) if normal.z.abs() > 0.5 && point.z.abs() < 1e-9))
+            .unwrap();
+        // y = 0 holds the bottom's edge along x.
+        let plane = solidcore_record::Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
+        let found = revolved_face_section_edges(&block, bottom, &plane).unwrap().expect("a plane face the plane holds the normal of");
+        assert!(!found.is_empty(), "the section runs along the edge");
+        for (piece, ends) in &found {
+            assert_eq!(*ends, [None, None], "{piece:?}");
+        }
     }
 
     fn near(a: Option<Vec3>, b: Vec3) -> bool {
