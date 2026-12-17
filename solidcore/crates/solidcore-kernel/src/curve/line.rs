@@ -2018,9 +2018,9 @@ impl Line {
         // Get a tolerance to use.
         let tol = gap_tolerance.unwrap_or(this_len * EFF_ZERO_SQRT * 1000.0);
         if !tol.is_finite() || tol < 0.0 {
-            return Err(SolidError::invalid_input(
+            return Err(SolidError::curve(
                 OP_JOIN,
-                "join tolerance must be finite and non-negative",
+                CurveFailure::JoinToleranceInvalid { tolerance: tol },
             ));
         }
 
@@ -2034,9 +2034,9 @@ impl Line {
             .into_iter()
             .all(point_is_finite)
         {
-            return Err(SolidError::invalid_input(
+            return Err(SolidError::curve(
                 OP_JOIN,
-                "non-finite endpoint on joined curve",
+                CurveFailure::JoinEndpointNonFinite,
             ));
         }
 
@@ -2074,15 +2074,17 @@ impl Line {
         // unit direction. Validate everything before mutating `self`.
         let whole_line_vec = other_end - this_end;
         let Some((whole_len, whole_unit)) = rescaled_length_and_unit(whole_line_vec) else {
-            return Err(SolidError::invalid_input(
+            return Err(SolidError::curve(
                 OP_JOIN,
-                "joined outer endpoints coincide or overflow",
+                CurveFailure::JoinChordDegenerate {
+                    length: rescaled_distance(this_end, other_end),
+                },
             ));
         };
         if whole_len <= EFF_ZERO {
-            return Err(SolidError::invalid_input(
+            return Err(SolidError::curve(
                 OP_JOIN,
-                "joined outer endpoints coincide",
+                CurveFailure::JoinChordDegenerate { length: whole_len },
             ));
         }
         let dist_to_chord = |pt: Point3| -> f64 {
@@ -2123,9 +2125,13 @@ impl Line {
             || !step_len.is_finite()
             || step_len <= EFF_ZERO
         {
-            return Err(SolidError::invalid_input(
+            return Err(SolidError::curve(
                 OP_JOIN,
-                "degenerate or non-finite segment length",
+                CurveFailure::JoinSegmentLengthInvalid {
+                    this_len,
+                    other_len,
+                    step_len,
+                },
             ));
         }
         let delta_param = step_len * (other_len / this_len);
@@ -2134,9 +2140,12 @@ impl Line {
             || !expected_domain_len.is_finite()
             || expected_domain_len <= EFF_ZERO
         {
-            return Err(SolidError::invalid_input(
+            return Err(SolidError::curve(
                 OP_JOIN,
-                "non-finite joined parameter interval",
+                CurveFailure::JoinIntervalInvalid {
+                    delta_param,
+                    domain_len: expected_domain_len,
+                },
             ));
         }
 
@@ -2204,9 +2213,9 @@ impl Line {
             let reanchored = Extent1d::from_min_max(0.0, expected_domain_len);
             let scale = whole_len / expected_domain_len;
             if !scale.is_finite() || scale <= 0.0 {
-                return Err(SolidError::invalid_input(
+                return Err(SolidError::curve(
                     OP_JOIN,
-                    "non-finite joined line scale",
+                    CurveFailure::JoinScaleInvalid { scale },
                 ));
             }
             (reanchored, scale, anchor)
@@ -3316,14 +3325,28 @@ mod tests {
         let mut fold = Line::from_points(p(0.0, 0.0), p(6e-6, 0.0), 3);
         let before_ivl = fold.step_interval();
         let back = Curve::from(Line::from_points(p(6e-6, 0.0), p(5e-13, 0.0), 3));
-        assert!(fold.join_with(1, &back, 0, Some(tol)).is_err());
+        let fold_err = fold.join_with(1, &back, 0, Some(tol)).unwrap_err();
+        assert!(
+            matches!(
+                fold_err.curve_failure(),
+                Some(CurveFailure::JoinChordDegenerate { .. })
+            ),
+            "expected degenerate chord refusal, got {fold_err:?}"
+        );
         assert_eq!(fold.step_interval(), before_ivl);
 
         // A NaN tolerance must be refused without mutating `self`.
         let mut nan_line = Line::from_points(p(0.0, 0.0), p(5.0, 0.0), 3);
         let before_nan_ivl = nan_line.step_interval();
         let cont = Curve::from(Line::from_points(p(5.0, 0.0), p(10.0, 0.0), 3));
-        assert!(nan_line.join_with(1, &cont, 0, Some(f64::NAN)).is_err());
+        let nan_err = nan_line.join_with(1, &cont, 0, Some(f64::NAN)).unwrap_err();
+        assert!(
+            matches!(
+                nan_err.curve_failure(),
+                Some(CurveFailure::JoinToleranceInvalid { .. })
+            ),
+            "expected invalid tolerance refusal, got {nan_err:?}"
+        );
         assert_eq!(nan_line.step_interval(), before_nan_ivl);
     }
 }
