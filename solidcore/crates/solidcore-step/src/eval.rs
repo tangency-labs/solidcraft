@@ -234,7 +234,7 @@ impl BSplineSurface {
             return unknown;
         };
         // The homogeneous net by u rows; every weight positive and finite (the bound's convex hull).
-        let mut rows: Vec<Vec<[f64; 4]>> = Vec::with_capacity(nu);
+        let mut rows: Vec<Vec<[f64; 4]>> = Vec::new();
         for (i, row) in self.points.iter().enumerate() {
             let weights = match &self.weights {
                 Some(w) => match w.get(i).filter(|w| w.len() == nv) {
