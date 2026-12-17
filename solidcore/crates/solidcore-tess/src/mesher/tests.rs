@@ -620,6 +620,38 @@ fn triangles_standing_across_a_curved_sheet_are_flipped_along_it() {
 
 /// A flat face asks for no size: a box's faces are meshed as their boundary alone, two
 /// triangles each (#13266), at the display and the export tolerance alike.
+/// #33085: a flank turned round its axis (a cone near flat, its normal near the axis) bounded
+/// outside by a circle of radius 3. A side of 0.4 rad of that circle has its chord 3 (1 - cos 0.2)
+/// = 0.060 mm inside the circle, across the face, so a node inside the face closer to the circle
+/// than that lies beyond the chord, and the triangle on the side turns over against the surface
+/// (the ball screw's journal end: a node 0.017 mm inside a sag of 0.041 mm). That side, and only
+/// it, is asked to be halved; with the node clear of the chord (0.1 mm in), nothing is.
+#[test]
+fn a_boundary_side_whose_chord_passes_a_node_inside_is_asked_to_be_halved() {
+    let face = poles::Face::new(
+        EvalSurface::Revolved {
+            profile: solidcore::eval::plan::EvalCurve { degree: 1, knots: vec![0.0, 0.0, 1.0, 1.0], ctrl: vec![[2.0, 0.0, 0.0, 1.0], [3.0, 0.0, 0.05, 1.0]] },
+            origin: (Vec3::ZERO).into(),
+            axis: (Vec3::Z).into(),
+            transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+            swap: false,
+        },
+        1e-6,
+    );
+    // u along the profile (radius 2 + u), v the angle; the side from angle 0 to 0.4 on radius 3.
+    let point = |u: f64, v: f64| face.derivs(u, v).expect("evaluates").0;
+    let (a, b) = (point(1.0, 0.0), point(1.0, 0.4));
+    let plan = |inner: f64| FacePlan { uv: vec![[1.0, 0.0], [1.0, 0.4], [inner, 0.2]], fixed: vec![a.into(), b.into()], triangles: vec![[0, 1, 2]], ..Default::default() };
+    // Radius 2.99, beyond the chord at 3 cos 0.2 = 2.940: the side is asked to be halved.
+    let sides = turned_sides(&face, &plan(0.99));
+    assert_eq!(sides.len(), 1, "one side asked for");
+    let side = sides.first().expect("a side");
+    assert!((side.from, side.to) == (a, b) || (side.from, side.to) == (b, a), "the boundary side");
+    assert_eq!(side.at, vec![0.5]);
+    // Radius 2.9, short of the chord: the triangle keeps its turn, and nothing is asked.
+    assert!(turned_sides(&face, &plan(0.9)).is_empty());
+}
+
 #[test]
 fn a_box_is_two_triangles_a_face() {
     for name in ["box_40x30x20", "box_2x3x4"] {

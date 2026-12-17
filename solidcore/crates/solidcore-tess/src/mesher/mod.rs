@@ -339,7 +339,7 @@ fn plan_with_stations(
         .count();
     // One face for `purpose`: its plan, oriented, with its poles of higher order; or the boundary
     // sides the mesh path's shaping split.
-    let plan_one = |fi: usize, purpose, boundaries: &[Boundary]| -> Result<(Planned, PlanStats)> {
+    let plan_one = |fi: usize, purpose, boundaries: &[Boundary], may_split: bool| -> Result<(Planned, PlanStats)> {
         if let Some(Some(e)) = why.get(fi) {
             return Err(e.clone());
         }
@@ -378,6 +378,16 @@ fn plan_with_stations(
             (Planned::Face(fp), stats) => (fp, stats),
             split => return Ok(split),
         };
+        // A display triangle turned over on a boundary side: the side's chord passes beyond a node
+        // inside the face (a strip narrower than the chord's sag, #33085), which no flip mends,
+        // since a boundary side has one triangle. The side is halved on its edge, so both faces
+        // take the node, as Ruppert refinement splits a side a point encroaches on.
+        if may_split && matches!(purpose, Purpose::Display) {
+            let sides = turned_sides(eval, &fp);
+            if !sides.is_empty() {
+                return Ok((Planned::Split(sides), stats));
+            }
+        }
         let fwd = forward.get(fi).copied().unwrap_or(true);
         let mut fp = FacePlan {
             flip: !fwd,
@@ -435,7 +445,13 @@ fn plan_with_stations(
                     }
                     None => Purpose::Display,
                 };
-                plan_one(fi, purpose, &boundaries)
+                // A display face may halve its turned sides until the rounds run out or a side it
+                // asked for lay on no edge (`kept`) or an edge refused a node (`capped`).
+                let may_split = shape.is_none()
+                    && !last
+                    && !kept.get(fi).copied().unwrap_or(true)
+                    && capped.get(fi) != Some(&true);
+                plan_one(fi, purpose, &boundaries, may_split)
             },
         );
         // The new nodes of each edge (curve parameters), in edge order.
@@ -743,7 +759,7 @@ fn plan_with_stations(
                         }),
                         None => Purpose::Display,
                     };
-                    plan_one(fi, purpose, &boundaries)
+                    plan_one(fi, purpose, &boundaries, false)
                 },
             );
             for (&fi, r) in affected.iter().zip(redone) {
@@ -842,6 +858,50 @@ fn plan_with_stations(
         })
         .collect();
     Ok((plan, stats))
+}
+
+/// The boundary sides of display plan `fp` on `s` under a triangle turned over against the
+/// surface: its facet faces away from the surface's normal at its middle, by its winding in
+/// (u, v). Each side between two of its boundary nodes is asked to be halved ([`plan_at`] keeps
+/// only those on an edge); a triangle with fewer than two boundary nodes asks for none.
+fn turned_sides(s: &poles::Face, fp: &FacePlan) -> Vec<SplitSide> {
+    let nb = fp.fixed.len();
+    let at = |i: u32| {
+        fp.fixed.get(i as usize).map(|&p| Vec3::from(p)).or_else(|| {
+            let q = fp.uv.get(i as usize)?;
+            s.derivs(q[0], q[1]).map(crate::vec::k3).map(|d| d.0)
+        })
+    };
+    let mut sides: Vec<SplitSide> = Vec::new();
+    for t in &fp.triangles {
+        if t.iter().filter(|&&i| (i as usize) < nb).count() < 2 {
+            continue;
+        }
+        let (Some(a), Some(b), Some(c)) = (fp.uv.get(t[0] as usize), fp.uv.get(t[1] as usize), fp.uv.get(t[2] as usize)) else {
+            continue;
+        };
+        let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        let middle = [(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0];
+        let (Some(pa), Some(pb), Some(pc)) = (at(t[0]), at(t[1]), at(t[2])) else {
+            continue;
+        };
+        let Some((_, su, sv)) = s.derivs(middle[0], middle[1]).map(crate::vec::k3) else {
+            continue;
+        };
+        if (pb - pa).cross(pc - pa).dot(su.cross(sv)) * area >= 0.0 {
+            continue;
+        }
+        for (i, j) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+            if let (Some(&from), Some(&to)) = (fp.fixed.get(i as usize), fp.fixed.get(j as usize)) {
+                let (from, to) = (Vec3::from(from), Vec3::from(to));
+                let seen = sides.iter().any(|x| (x.from == from && x.to == to) || (x.from == to && x.to == from));
+                if from != to && !seen {
+                    sides.push(SplitSide { from, to, at: vec![0.5] });
+                }
+            }
+        }
+    }
+    sides
 }
 
 /// The curve parameters on face `f`'s edges where its shaping split boundary sides `sides`:
