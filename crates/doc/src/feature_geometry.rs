@@ -51,20 +51,19 @@ impl FeatureKind {
     /// The points that pick faces (shell, draft, offset and replace faces, a hole's placement and
     /// `to`, an extrude's `to` and `from`…), in the order of the feature's persistent face names.
     pub fn face_points_mut(&mut self) -> Vec<&mut Vec3> {
-        match self {
-            FeatureKind::SplitFace { faces, face_bodies, tool: Some(tool), .. } if !face_bodies.is_empty() => {
-                faces.iter_mut().map(|face| &mut face.0).chain(std::iter::once(&mut tool.point.0)).collect()
-            }
-            kind => {
-                let mut v = Vec::new();
-                kind.walk_geometry_mut(&mut |g| {
-                    if let Geo::Pick(p) | Geo::Pinned(p) = g {
-                        v.push(p);
-                    }
-                });
-                v
-            }
+        // Decide first, then borrow: a borrow returned from one match arm would stay live in the
+        // fall-through arm too (E0505).
+        if matches!(self, FeatureKind::SplitFace { face_bodies, tool: Some(_), .. } if !face_bodies.is_empty()) {
+            let FeatureKind::SplitFace { faces, tool: Some(tool), .. } = self else { return Vec::new() };
+            return faces.iter_mut().map(|face| &mut face.0).chain(std::iter::once(&mut tool.point.0)).collect();
         }
+        let mut v = Vec::new();
+        self.walk_geometry_mut(&mut |g| {
+            if let Geo::Pick(p) | Geo::Pinned(p) = g {
+                v.push(p);
+            }
+        });
+        v
     }
 
     /// Read-only view of [`FeatureKind::face_points_mut`].
