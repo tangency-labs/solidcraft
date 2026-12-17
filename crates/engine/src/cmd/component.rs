@@ -901,7 +901,18 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.delete";
     let id = component(s, p, "component", cmd)?;
-    reply(delete_components(s, &[id], cmd)?)
+    // What built before and fails now is named in the reply, as `timeline.delete` names it: a plane
+    // made on the component's origin, and what was built on that plane, are left failing.
+    let worked = super::working_features(s);
+    let rolled_back = s.doc.marker.is_some().then(|| (s.doc.clone(), s.model.clone()));
+    let mut deleted = delete_components(s, &[id], cmd)?;
+    s.refresh();
+    let failing = match &rolled_back {
+        Some((before_doc, before)) => super::newly_failing_in_history(s, before_doc, before),
+        None => super::newly_failing_features(s, &worked),
+    };
+    deleted.failing = (!failing.is_empty()).then_some(failing);
+    reply(deleted)
 }
 
 /// Removes the components `ids` in turn, each with its subcomponents, occurrences and features,
@@ -1024,7 +1035,7 @@ pub(super) fn delete_components(s: &mut Session, ids: &[u64], cmd: &str) -> Resu
     if gone.contains(&s.active_component) {
         s.active_component = 0;
     }
-    Ok(DeleteResult { deleted: gone, features: removed.features, param_warnings: Vec::new() })
+    Ok(DeleteResult { deleted: gone, features: removed.features, failing: None, param_warnings: Vec::new() })
 }
 
 /// Removes the timeline folders a deletion emptied (#24529): each of `held` (the folders that held
