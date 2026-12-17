@@ -1,0 +1,1 @@
+split: single-face mutual trims classify contact from B-rep boundary curves rather than display vertices

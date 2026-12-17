@@ -5,6 +5,7 @@ use cad_values::Vec3;
 use egui::pos2;
 use serde_json::json;
 use solidcraft_engine::Session;
+use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_engine::geom::prelude::*;
 
 use crate::context_menu::{self, Target};
@@ -430,17 +431,43 @@ fn face_menu_lists_only_what_acts_on_the_faces() {
         items.into_iter().map(|i| i.label).collect::<Vec<_>>()
     };
     let one = labels(&mut app, vec![face(flat[0])]);
-    for l in ["Create Sketch", "Extrude", "Offset Plane", "Look At", "Print Face", "Press Pull"] {
+    for l in ["Create Sketch", "Extrude", "Offset Plane", "Look At", "Print Face", "Press Pull", "Export Face as DXF…"] {
         assert!(one.iter().any(|x| x == l), "no `{l}` for a flat face in {one:?}");
     }
     for faces in [vec![face(curved)], vec![face(flat[0]), face(flat[1])]] {
         let got = labels(&mut app, faces);
-        for l in ["Create Sketch", "Extrude", "Offset Plane", "Print Face"] {
+        for l in ["Create Sketch", "Extrude", "Offset Plane", "Print Face", "Export Face as DXF…"] {
             assert!(!got.iter().any(|x| x == l), "`{l}` in {got:?}");
         }
         assert_eq!(got.iter().filter(|x| *x == "Press Pull").count(), 1, "{got:?}");
         assert!(got.iter().position(|x| x == "Press Pull") < got.iter().position(|x| x == "Shell"), "{got:?}");
     }
+}
+
+/// #21776: Export Face as DXF offers the body's name, then writes the right-clicked face.
+#[test]
+fn export_face_as_dxf_writes_the_face_to_the_file_picked() {
+    let mut h = crate::scenario::Harness::new();
+    let offered = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let (seen, dir) = (offered.clone(), h.dir.clone());
+    h.app.services.pick_save = Some(Box::new(move |name, _| {
+        seen.borrow_mut().push(name.to_string());
+        Box::pin(std::future::ready(Some(dir.join(name).to_string_lossy().into_owned())))
+    }));
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Plate"})).unwrap();
+    h.app.run("select.set", json!({"items": [{"type": "face", "body": "Plate", "point": [20, 15, 20]}]})).unwrap();
+    let items = context_menu::items(&h.app, &Target::Viewport);
+    context_menu::run_item(&mut h.app, &find(&items, "Export Face as DXF…"), pos2(0.0, 0.0));
+    h.frames(3);
+    assert_eq!(*offered.borrow(), ["Plate.dxf"]);
+    let text = std::fs::read_to_string(h.dir.join("Plate.dxf")).unwrap();
+    assert_eq!(solidcraft_engine::io::read_dxf(&text).unwrap().len(), 4);
+    // With its top taken off the box is a surface body, which has no such export.
+    h.app.run("face.delete", json!({"faces": [[20, 15, 20]], "heal": false})).unwrap();
+    h.app.run("select.set", json!({"items": [{"type": "face", "body": "Plate", "point": [20, 0, 10]}]})).unwrap();
+    let items = context_menu::items(&h.app, &Target::Viewport);
+    assert!(items.iter().any(|i| i.label == "Create Sketch"), "a flat face is selected");
+    assert!(!items.iter().any(|i| i.label == "Export Face as DXF…"), "offered for a surface body");
 }
 
 #[test]
@@ -708,6 +735,9 @@ fn a_selected_arc_offers_an_arc_length_dimension() {
     select(&mut app, &ids[0]);
     let item = find(&context_menu::items(&app, &Target::Viewport), "Arc Length Dimension");
     assert!(item.enabled);
+    // #31378: D is Sketch Dimension's key, which makes a radius, so the row shows no key
+    assert!(item.shortcut.is_empty(), "{:?}", item.shortcut);
+    assert!(!find(&context_menu::items(&app, &Target::Viewport), "Sketch Dimension").shortcut.is_empty());
     context_menu::run_item(&mut app, &item, pos2(0.0, 0.0));
     let st = app.session.model.state();
     let ss = st.sketch(app.session.active_sketch.unwrap()).unwrap();
@@ -972,6 +1002,46 @@ fn placement_export_and_mesh_take_every_selected_placement() {
     assert_eq!(seen, [both.clone(), both.clone(), both, own.clone(), own.clone(), own]);
 }
 
+/// Physical Material, Export, Save As Mesh and Send to Slicer on a component row among several
+/// picked components take the bodies of every picked component, as Show/Hide does; a row outside
+/// the selection takes its own, and Export names the file after the component only then.
+#[test]
+fn component_material_and_export_take_every_picked_component() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    for (name, x) in [("Base", 0), ("Lid", 25), ("Pin", 50)] {
+        app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[x,0,0],"operation":"new_body","body_name":name})).unwrap();
+    }
+    for name in ["Base", "Lid", "Pin"] {
+        app.run("component.from_bodies", json!({"bodies":[name]})).unwrap();
+    }
+    let ids: Vec<u64> = app.session.doc.components.iter().map(|c| c.id).collect();
+    app.tree.picked_components = ids[..2].to_vec();
+    let mut seen = Vec::new();
+    for row in [0, 2] {
+        let menu = context_menu::entries(&app, &Target::Component { id: ids[row] });
+        for id in ["ui.material", "ui.export", "ui.saveMesh", "ui.sendToSlicer"] {
+            let item = menu.iter().flat_map(|i| std::iter::once(i).chain(&i.children)).find(|i| i.id == id).unwrap();
+            seen.push(item.params.clone().unwrap());
+        }
+    }
+    let (both, own) = (json!({"bodies": ["Base", "Lid"]}), json!({"bodies": ["Pin"]}));
+    let own_export = json!({"bodies": ["Pin"], "component": ids[2]});
+    assert_eq!(seen, [both.clone(), both.clone(), both.clone(), both, own.clone(), own_export, own.clone(), own]);
+
+    // Base placed a second time: the picked rows take the bodies of that placement too, as
+    // Show/Hide does, so none is left out of the exported file.
+    let base = app.session.doc.components.iter().find(|c| c.id == ids[0]).unwrap().name.clone();
+    app.run("occurrence.copy", json!({"component": base, "translate": [0, 30, 0]})).unwrap();
+    app.tree.picked_components = ids[..2].to_vec();
+    let shown = crate::browser::selected_component_bodies(&app, ids[0]);
+    assert!(shown.len() > 2, "{shown:?}");
+    let menu = context_menu::entries(&app, &Target::Component { id: ids[0] });
+    for id in ["ui.material", "ui.export", "ui.saveMesh", "ui.sendToSlicer"] {
+        let item = menu.iter().flat_map(|i| std::iter::once(i).chain(&i.children)).find(|i| i.id == id).unwrap();
+        assert_eq!(item.params.as_ref().unwrap()["bodies"], json!(shown), "{id}");
+    }
+}
+
 /// #27732: New Group on a component's menu makes a group for that component's bodies; no group
 /// holds components. So the menu of a row in a selection of several components or placements
 /// leaves New Group out, where it read as a way to group the selection and added an empty group
@@ -1205,6 +1275,46 @@ fn hide_all_sketches_from_the_design_menu_is_one_undo_step() {
     assert_eq!(app.session.undo.len(), undo + 1);
 }
 
+/// #31115 review: an Extrude hides the sketch it consumes (#9954) without touching the hidden
+/// lists, yet Show All Sketches brings it back — the design menu offers the way back whenever a
+/// sketch's eye is off, as the Sketches folder's own eye already reads it (#29117).
+#[test]
+fn show_all_sketches_returns_the_sketch_an_extrude_consumed() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 5})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    let sketch = app.session.doc.features.last().unwrap().id;
+    app.run("solid.extrude", json!({"sketch": sketch, "distance": 5})).unwrap();
+    assert!(!solidcraft_engine::view::sketch_shown(&app.session, sketch), "the consumed sketch is hidden");
+    let root = Target::Component { id: 0 };
+    assert!(context_menu::entries(&app, &root).iter().any(|i| i.label == "Show All Sketches"));
+    act(&mut app, &root, "Show All Sketches");
+    assert!(solidcraft_engine::view::sketch_shown(&app.session, sketch), "Show All Sketches brings it back");
+}
+
+/// #31623 review: the history rolled back before the sketch leaves the model without it, and the
+/// command restores only what the model holds — so the menu keeps Show All Sketches away instead of
+/// offering an entry that succeeds without changing anything. Rolled forward again, the consumed
+/// sketch is targetable and the way back comes.
+#[test]
+fn show_all_sketches_skips_a_sketch_the_history_rolled_back_before() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 5})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    let sketch = app.session.doc.features.last().unwrap().id;
+    app.run("solid.extrude", json!({"sketch": sketch, "distance": 5})).unwrap();
+    let root = Target::Component { id: 0 };
+    app.run("timeline.roll_to", json!({"position": 0})).unwrap();
+    assert!(app.session.model.state().sketches.is_empty(), "the rolled-back model holds no sketches");
+    assert!(!context_menu::entries(&app, &root).iter().any(|i| i.label == "Show All Sketches"));
+    app.run("timeline.roll_to", json!({"position": "end"})).unwrap();
+    assert!(context_menu::entries(&app, &root).iter().any(|i| i.label == "Show All Sketches"));
+    act(&mut app, &root, "Show All Sketches");
+    assert!(solidcraft_engine::view::sketch_shown(&app.session, sketch), "Show All Sketches brings it back");
+}
+
 #[test]
 fn delete_key_handles_every_kind_and_asks_about_dependents() {
     use solidcraft_engine::Sel;
@@ -1398,7 +1508,8 @@ fn a_refused_ui_rename_selects_the_name_for_the_next_keystrokes() {
 fn a_refused_browser_group_rename_keeps_the_box_open() {
     let mut h = crate::scenario::Harness::new();
     h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"})).unwrap();
-    let group = h.app.run("browser.group", json!({"folder": "bodies", "items": ["Block"], "name": "Held"})).unwrap()["group"].as_u64().unwrap();
+    let group =
+        ObjectId::from_json(&h.app.run("browser.group", json!({"folder": "bodies", "items": ["Block"], "name": "Held"})).unwrap()["group"]).unwrap();
     context_menu::start_rename(&mut h.app, context_menu::RenameWhat::Group(group), pos2(300.0, 200.0));
     h.frames(2);
     h.step(&json!({"text": "x".repeat(200)})).unwrap();
@@ -1420,7 +1531,7 @@ fn a_refused_group_rename_is_given_up_with_its_design() {
     let mut h = crate::scenario::Harness::new();
     let make = |h: &mut crate::scenario::Harness| {
         h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"})).unwrap();
-        h.app.run("browser.group", json!({"folder": "bodies", "items": ["Block"], "name": "Held"})).unwrap()["group"].as_u64().unwrap()
+        ObjectId::from_json(&h.app.run("browser.group", json!({"folder": "bodies", "items": ["Block"], "name": "Held"})).unwrap()["group"]).unwrap()
     };
     let group = make(&mut h);
     crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
@@ -1581,7 +1692,7 @@ fn canvas_menu_hides_renames_calibrates_and_deletes() {
     png.extend(200u32.to_be_bytes());
     png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
     let data = crate::scenario::image_file(&png);
-    let id = app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 80})).unwrap()["canvas"].as_u64().unwrap();
+    let id = ObjectId::from_json(&app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 80})).unwrap()["canvas"]).unwrap();
     let t = Target::Canvas { id };
     act(&mut app, &t, "Show/Hide");
     assert!(!app.session.doc.canvases[0].visible);
@@ -1629,8 +1740,8 @@ fn deleting_sketch_entities_ignores_a_canvas_removed_by_undo() {
         png.extend(2u32.to_be_bytes());
         png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
         let data = crate::scenario::image_file(&png);
-        let kept = app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 40})).unwrap()["canvas"].as_u64().unwrap();
-        let removed = app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 40})).unwrap()["canvas"].as_u64().unwrap();
+        let kept = ObjectId::from_json(&app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 40})).unwrap()["canvas"]).unwrap();
+        let removed = ObjectId::from_json(&app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 40})).unwrap()["canvas"]).unwrap();
         // A Browser selection is UI state, so Undo leaves the removed canvas picked.
         app.tree.picked_canvases = vec![removed];
         app.run("edit.undo", json!({})).unwrap();
@@ -1670,8 +1781,8 @@ fn edit_canvas_from_the_toolbar_edits_the_picked_canvas() {
     png.extend(200u32.to_be_bytes());
     png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
     let data = crate::scenario::image_file(&png);
-    let first = app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 80})).unwrap()["canvas"].as_u64().unwrap();
-    let second = app.run("canvas.insert", json!({"path": data, "plane": "XZ", "width": 80})).unwrap()["canvas"].as_u64().unwrap();
+    let first = ObjectId::from_json(&app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 80})).unwrap()["canvas"]).unwrap();
+    let second = ObjectId::from_json(&app.run("canvas.insert", json!({"path": data, "plane": "XZ", "width": 80})).unwrap()["canvas"]).unwrap();
     app.tree.picked_canvases = vec![second];
     assert!(!crate::sketch_tools::start_hook(&mut app, "canvas.edit"));
     let panel = app.tree.canvas_panel.clone().unwrap();
@@ -1781,9 +1892,9 @@ fn show_hide_and_lock_take_every_selected_canvas_and_construction_row() {
     let png = crate::scenario::image_file(&[
         0x89, b'P', b'N', b'G', 13, 10, 26, 10, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0, 0, 2, 0, 0, 0, 2, 8, 6, 0, 0, 0, 0, 0, 0, 0,
     ]);
-    let canvases: Vec<u64> = ["XY", "XZ", "YZ"]
+    let canvases: Vec<ObjectId> = ["XY", "XZ", "YZ"]
         .iter()
-        .map(|plane| app.run("canvas.insert", json!({"path": png, "plane": plane, "width": 40})).unwrap()["canvas"].as_u64().unwrap())
+        .map(|plane| ObjectId::from_json(&app.run("canvas.insert", json!({"path": png, "plane": plane, "width": 40})).unwrap()["canvas"]).unwrap())
         .collect();
     app.tree.picked_canvases = canvases[..2].to_vec();
     let state = |app: &SolveApp| app.session.doc.canvases.iter().map(|c| (c.visible, c.locked)).collect::<Vec<_>>();
@@ -2184,13 +2295,14 @@ fn rename_shows_f2_and_f2_with_a_menu_open_renames_what_the_menu_is_for() {
     let plane = h.app.session.doc.features.last().unwrap().id;
     let part = h.app.run("component.create", json!({"name": "Menu part"})).unwrap()["component"].as_u64().unwrap();
     let occurrence = h.app.session.doc.occurrence_of(part).unwrap().id;
-    let group = h.app.run("browser.group", json!({"component": 0, "folder": "bodies", "items": [b]})).unwrap()["group"].as_u64().unwrap();
+    let group =
+        ObjectId::from_json(&h.app.run("browser.group", json!({"component": 0, "folder": "bodies", "items": [b]})).unwrap()["group"]).unwrap();
     let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
     png.extend(400u32.to_be_bytes());
     png.extend(200u32.to_be_bytes());
     png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
     let data = crate::scenario::image_file(&png);
-    let canvas = h.app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 80})).unwrap()["canvas"].as_u64().unwrap();
+    let canvas = ObjectId::from_json(&h.app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 80})).unwrap()["canvas"]).unwrap();
     let rename_key = |app: &SolveApp, target: &Target| {
         context_menu::entries(app, target)
             .into_iter()
@@ -2899,7 +3011,8 @@ fn every_context_target_has_identified_icon_rows_including_submenus() {
     let plane = app.session.doc.features.last().unwrap().id;
     let part = app.run("component.create", json!({"name":"Menu part"})).unwrap()["component"].as_u64().unwrap();
     let occurrence = app.session.doc.occurrence_of(part).unwrap().id;
-    let group_id = app.run("browser.group", json!({"component":0,"folder":"bodies","items":[body(&app)]})).unwrap()["group"].as_u64().unwrap();
+    let group_id =
+        ObjectId::from_json(&app.run("browser.group", json!({"component":0,"folder":"bodies","items":[body(&app)]})).unwrap()["group"]).unwrap();
     for target in [
         Target::Viewport,
         Target::Body { name: body(&app) },
@@ -2923,7 +3036,7 @@ fn every_context_target_has_identified_icon_rows_including_submenus() {
         Target::NamedViews,
         Target::ViewGizmo,
         Target::NamedView { name: "Top".into() },
-        Target::Canvas { id: 1 },
+        Target::Canvas { id: ObjectId::numbered(1) },
         Target::Section { plane: 1 },
         Target::Analysis,
         Target::Folder { component: 0, folder: "bodies".into(), scope: "c0".into() },
@@ -3208,9 +3321,9 @@ fn browser_plane_canvas_and_joint_delete_take_every_selected_row() {
     let png = crate::scenario::image_file(&[
         0x89, b'P', b'N', b'G', 13, 10, 26, 10, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0, 0, 2, 0, 0, 0, 2, 8, 6, 0, 0, 0, 0, 0, 0, 0,
     ]);
-    let canvases: Vec<u64> = ["XY", "XZ", "YZ"]
+    let canvases: Vec<ObjectId> = ["XY", "XZ", "YZ"]
         .iter()
-        .map(|plane| h.app.run("canvas.insert", json!({"path": png, "plane": plane, "width": 40})).unwrap()["canvas"].as_u64().unwrap())
+        .map(|plane| ObjectId::from_json(&h.app.run("canvas.insert", json!({"path": png, "plane": plane, "width": 40})).unwrap()["canvas"]).unwrap())
         .collect();
     h.app.tree.picked_canvases = canvases[..2].to_vec();
     delete_from_menu(&mut h, &Target::Canvas { id: canvases[0] });

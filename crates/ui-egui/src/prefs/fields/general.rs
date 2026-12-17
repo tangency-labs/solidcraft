@@ -9,8 +9,8 @@ macro_rules! general_preferences {
     ($next:ident $(, $rest:ident)* ; $($fields:tt)*) => {
         $next! { $($rest),* ; $($fields)*
             /// Opening, inserting or dropping a file whose format has import options (STEP, IGES,
-            /// FreeCAD, Rhino, glTF) asks them first (`import_options`); off imports at once with the defaults,
-            /// as before.
+            /// FreeCAD, Rhino, glTF) asks them first (`import_options`). Desktop File › Open also
+            /// asks for SVG placement options. Off imports with defaults.
             ask_import_options: bool = true, PAGE_GENERAL => check_id("settings.ask_import_options");
             /// Import with cadmpeg: a STEP, IGES, FreeCAD or Rhino file is read from cadmpeg's model
             /// straight into B-rep records: a STEP or IGES file decoded by cadmpeg's STEP or IGES decoder
@@ -43,6 +43,12 @@ macro_rules! general_preferences {
             /// private storage, so closing or reloading the tab doesn't ask through the browser's own
             /// "leave site?" box; the next visit offers them back. Off: the browser asks, as before.
             keep_unsaved_in_browser: bool = false, PAGE_GENERAL;
+            /// The kernel the designs are built on, by name: empty (the default) or `solidcore` for
+            /// solidcore, the kernel we ship. Only a build with more than one kernel shows the row
+            /// (General › Kernel) and can switch; choosing another rebuilds the open designs on it,
+            /// and what it does not make still runs on solidcore. A saved name this build has no
+            /// kernel for runs on solidcore.
+            kernel: String = String::new(), PAGE_GENERAL;
             /// Interface language: a registered locale ID, or `system` to follow the system's language
             /// on every start (#10138). A saved language keeps winning, so existing users don't change.
             language: String = "system".into(), 0;

@@ -646,6 +646,150 @@ fn a_result_warmed_for_a_new_display_quality_is_adopted_while_another_window_dra
     h.step(&json!({"expect":{"bodies":1,"volume":13000}})).unwrap();
 }
 
+/// The open design in tab `tab`.
+fn slot(h: &mut Harness, tab: u64) -> &mut crate::documents::DocSlot {
+    h.app.docs.slot_for_tab_mut(tab).expect("the first design's tab")
+}
+
+/// The desktop app, an agent's design change running here, with a 10 mm box in a tab that went
+/// to the background with its SMLib checks running. Its document id, tab and revision, the closure
+/// that ends the checks, and the channel the agent's requests come on. Only the test ends the
+/// checks: a frame that waits for them on the window thread hangs, and the test runner's timeout
+/// fails the test.
+fn a_background_design_being_checked()
+-> (Harness, String, u64, serde_json::Value, Box<dyn FnOnce() + Send>, std::sync::mpsc::Sender<crate::ControlRequest>) {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.preferences.agent_off_thread = false;
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    h.app.session.settle_feature_checks(true);
+    h.frames(1);
+    let doc_a = h.app.session.document_id.clone();
+    let tab_a = h.app.docs.current_tab();
+    crate::documents::new_tab(&mut h.app);
+    h.frames(1);
+    assert_ne!(h.app.session.document_id, doc_a);
+    let before = slot(&mut h, tab_a).session.execute("document.revision", &json!({})).unwrap();
+    // Boxed: the closure is `'static`, but it comes from a borrow of the harness, which an
+    // `impl FnOnce` returned from here could not name.
+    let end: Box<dyn FnOnce() + Send> = Box::new(slot(&mut h, tab_a).session.model.running_feature_checks_for_tests(Duration::ZERO));
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.control_rx = Some(rx);
+    (h, doc_a, tab_a, before, end, tx)
+}
+
+/// An agent's design change on the background design `doc`: a second, separate 5 mm box.
+fn second_box(doc: &str) -> (crate::ControlRequest, std::sync::mpsc::Receiver<serde_json::Value>) {
+    crate::ControlRequest::new(
+        "engine.execute",
+        json!({
+            "document": doc,
+            "command": "solid.box",
+            "params": {"corner": [20, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new_body"}
+        }),
+    )
+}
+
+/// Frames until `reply` comes.
+fn frames_until_answered(h: &mut Harness, reply: &std::sync::mpsc::Receiver<serde_json::Value>) -> serde_json::Value {
+    for _ in 0..3000 {
+        h.frames(1);
+        if let Ok(got) = reply.try_recv() {
+            return got;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("not answered once the check ended")
+}
+
+/// Like #29136, for a design in a tab in the background: the agent's requests on it that come
+/// while that design's SMLib checks run (it went to the background with them running) wait for
+/// them held in its tab's queue, not on the window thread. Frames return with the check still
+/// running and nothing answered; once it ends, the requests run in the order they came, with the
+/// answers they got when the window waited, every feature checked.
+#[test]
+fn requests_for_a_background_tab_wait_held_for_its_running_feature_checks() {
+    let (mut h, doc_a, tab_a, before, end, tx) = a_background_design_being_checked();
+    let revision = || json!({"document": doc_a, "command": "document.revision", "params": {}});
+    let (first_read, first_reply) = crate::ControlRequest::new("engine.execute", revision());
+    let (change, change_reply) = second_box(&doc_a);
+    let (read, read_reply) = crate::ControlRequest::new("engine.execute", revision());
+    for req in [first_read, change, read] {
+        tx.send(req).unwrap();
+    }
+    h.frames(2);
+    assert!(slot(&mut h, tab_a).session.model.checking_features(), "no frame waited for the background design's check");
+    assert!(
+        first_reply.try_recv().is_err() && change_reply.try_recv().is_err() && read_reply.try_recv().is_err(),
+        "nothing answered before the check ends"
+    );
+    assert_eq!(slot(&mut h, tab_a).jobs.chat_jobs.held.len(), 3, "the requests wait held in the tab's queue");
+    assert_eq!(slot(&mut h, tab_a).session.model.state().bodies.len(), 1, "the design is as it was");
+    end();
+    let read_got = frames_until_answered(&mut h, &read_reply);
+    let first_got = first_reply.try_recv().expect("the first read was answered");
+    let change_got = change_reply.try_recv().expect("the design change was answered");
+    assert!(!slot(&mut h, tab_a).session.model.checking_features());
+    assert!(slot(&mut h, tab_a).jobs.chat_jobs.held.is_empty());
+    assert_eq!(first_got["ok"], true, "{first_got}");
+    assert_eq!(first_got["result"], before, "the first read came before the change");
+    assert_eq!(change_got["ok"], true, "{change_got}");
+    assert_eq!(slot(&mut h, tab_a).session.model.state().bodies.len(), 2);
+    let after = slot(&mut h, tab_a).session.execute("document.revision", &json!({})).unwrap();
+    assert_ne!(after, before);
+    assert_eq!(read_got["ok"], true, "{read_got}");
+    assert_eq!(read_got["result"], after, "the read came after the change and read it");
+    assert_ne!(h.app.session.document_id, doc_a, "the shown tab stayed");
+}
+
+/// A design change held for a background design's checks, the checks ended before a frame has run
+/// it, then the agent's read `command` on that design. The app, the design's tab, its revision
+/// before the change and the read's answer, the change answered before it.
+fn a_read_after_a_change_held_for_the_checks(command: &str, params: serde_json::Value) -> (Harness, u64, serde_json::Value, serde_json::Value) {
+    let (mut h, doc_a, tab_a, before, end, tx) = a_background_design_being_checked();
+    let (change, change_reply) = second_box(&doc_a);
+    tx.send(change).unwrap();
+    h.frames(2);
+    assert!(change_reply.try_recv().is_err(), "the design change waits for the check");
+    assert_eq!(slot(&mut h, tab_a).jobs.chat_jobs.held.len(), 1);
+    // The checks end, as a frame finds them, before the read comes.
+    end();
+    slot(&mut h, tab_a).session.settle_feature_checks(true);
+    assert!(!slot(&mut h, tab_a).session.model.checking_features());
+    assert_eq!(slot(&mut h, tab_a).jobs.chat_jobs.held.len(), 1, "no frame has run the design change yet");
+    let (read, read_reply) = crate::ControlRequest::new("engine.execute", json!({"document": doc_a, "command": command, "params": params}));
+    tx.send(read).unwrap();
+    let read_got = frames_until_answered(&mut h, &read_reply);
+    let change_got = change_reply.try_recv().expect("the design change was answered before the read");
+    assert_eq!(change_got["ok"], true, "{change_got}");
+    assert_eq!(slot(&mut h, tab_a).session.model.state().bodies.len(), 2, "the second box is in");
+    (h, tab_a, before, read_got)
+}
+
+/// A design change held for a background design's checks keeps its place once they end: a read
+/// that comes before a frame has run it waits behind it in the tab's queue and reads the design
+/// changed, as when the window waited for the checks.
+#[test]
+fn a_read_after_a_change_held_for_a_background_tabs_checks_reads_the_change() {
+    let (mut h, tab_a, before, read_got) = a_read_after_a_change_held_for_the_checks("document.revision", json!({}));
+    let after = slot(&mut h, tab_a).session.execute("document.revision", &json!({})).unwrap();
+    assert_ne!(after, before);
+    assert_eq!(read_got["ok"], true, "{read_got}");
+    assert_eq!(read_got["result"], after, "the read came after the change and read it");
+}
+
+/// The same for a read answered on a copy of the design (`model.faces`): it waits behind the held
+/// change too, so the copy it reads has the second box.
+#[test]
+fn a_read_on_a_copy_after_a_change_held_for_a_background_tabs_checks_reads_the_change() {
+    let (_h, _tab_a, _before, read_got) = a_read_after_a_change_held_for_the_checks("model.faces", json!({"body": "Body2"}));
+    assert_eq!(read_got["ok"], true, "the read found the second box's body: {read_got}");
+    assert_eq!(read_got["result"]["body"], "Body2", "{read_got}");
+    let areas: Vec<f64> = read_got["result"]["faces"].as_array().expect("its faces").iter().filter_map(|f| f["area"].as_f64()).collect();
+    assert!(areas.len() == 6 && areas.iter().all(|a| (a - 25.0).abs() < 1e-6), "the six 5 x 5 faces of the second box: {areas:?}");
+}
+
 /// #2698: Section Stack fits a sketch for every plane, which takes seconds on a large scan, so OK
 /// computes it beside the window though the dialog has no live preview, and adopts it as one
 /// undo step.
@@ -852,7 +996,7 @@ fn ok_refuses_the_previews_round_with_the_words_building_it_gives() {
     let dir = std::env::temp_dir().join(format!("solidcraft-27101-ui-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("block.step");
-    std::fs::write(&path, solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE).unwrap();
+    std::fs::copy(solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE_PATH, &path).unwrap();
     let mut h = Harness::new();
     h.app.home.open = false;
     h.app.apply_off_thread = Some(Duration::ZERO);
@@ -878,4 +1022,624 @@ fn ok_refuses_the_previews_round_with_the_words_building_it_gives() {
     assert_eq!(result(&h).err(), Some(refused));
     assert!(built(&h) >= 1, "built without the preview");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Frames until the reply to a request computing off the window thread comes (its worker's
+/// answer is in: a few seconds at most).
+fn answered(h: &mut Harness, reply: &std::sync::mpsc::Receiver<serde_json::Value>) -> serde_json::Value {
+    for _ in 0..3000 {
+        h.app.poll_control_jobs(&h.ctx);
+        if let Ok(v) = reply.try_recv() {
+            return v;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    reply.try_recv().expect("answered")
+}
+
+/// A reply without its times (`ms`, `*_ms`), which differ from one run to the next.
+fn untimed(v: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match v {
+        Value::Object(o) => {
+            Value::Object(o.iter().filter(|(k, _)| *k != "ms" && !k.ends_with("_ms")).map(|(k, v)| (k.clone(), untimed(v))).collect())
+        }
+        Value::Array(a) => Value::Array(a.iter().map(untimed).collect()),
+        _ => v.clone(),
+    }
+}
+
+/// An agent checking an assembly sends its readings in one batch: the clearance at a gap, the
+/// free occurrences, the centre of mass. Sent alone, each was read on a copy; in a batch they all
+/// ran on the window thread, which froze for three to nine minutes on an assembly of about a
+/// thousand bodies. They are now answered ahead on a copy, and the window's run of the batch takes
+/// those answers: the clearance check says it reused no pair, though a check run here then finds
+/// every pair measured (by the copy, whose pair cache the session shares), so the window measured
+/// none. The reply, the design and its history are those of the batch run at once on the window
+/// thread. The mass properties and the centre of mass sent alone are read on a copy too, and
+/// answer as on the window.
+#[test]
+fn a_batch_that_only_reads_is_answered_beside_the_window() {
+    let step = |command: &str, params: serde_json::Value| json!({"command": command, "params": params});
+    let clearance = json!({"clearance": 50});
+    let request = json!({"commands": [
+        step("inspect.clearance", clearance.clone()),
+        step("inspect.free_occurrences", json!({})),
+        step("inspect.center_of_mass", json!({})),
+    ]});
+    let send = |h: &mut Harness, method: &str, params: &serde_json::Value| {
+        let (req, reply) = crate::control::ControlRequest::new(method, params.clone());
+        assert!(req.ticket.take());
+        (h.app.offload_control_into(&h.ctx, req, crate::control_job::JobTarget::App), reply)
+    };
+
+    let (mut h, ..) = crate::control::tests::joint_drive_design();
+    h.app.home.open = false;
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.preferences.agent_off_thread = true;
+    let base = h.app.session.doc.clone();
+    let (left, reply) = send(&mut h, "engine.batch", &request);
+    assert!(left.is_none(), "the batch leaves the window thread");
+    assert!(std::sync::Arc::ptr_eq(&base, &h.app.session.doc), "nothing runs while it computes");
+    let beside = answered(&mut h, &reply);
+    assert_eq!(beside["result"]["completed"], 3, "{beside}");
+    let check = &beside["result"]["results"][0];
+    let tested = check["pairs_tested"].as_u64().unwrap_or_default();
+    assert!(tested > 0, "the clearance check tests pairs: {check}");
+    assert_eq!(check["pairs_reused"].as_u64(), Some(0), "measured once, on the copy: {check}");
+    let (doc, history) = (h.app.session.doc.clone(), h.app.session.undo.len());
+    let here = h.app.run("inspect.clearance", clearance).unwrap();
+    assert_eq!(here["pairs_reused"].as_u64(), Some(tested), "the window's own check finds every pair measured: {here}");
+
+    let (mut twin, ..) = crate::control::tests::joint_drive_design();
+    twin.app.home.open = false;
+    twin.app.apply_off_thread = None;
+    assert!(*base == *twin.app.session.doc, "the design the batch was sent for");
+    let (req, at_once) = send(&mut twin, "engine.batch", &request);
+    twin.app.run_control(&twin.ctx, req.expect("runs at once"));
+    let at_once = at_once.try_recv().expect("answered at once");
+    assert_eq!(untimed(&beside), untimed(&at_once));
+    assert!(*doc == *twin.app.session.doc, "the same design");
+    assert_eq!(history, twin.app.session.undo.len(), "the same history");
+
+    for command in ["assembly.mass_properties", "inspect.center_of_mass"] {
+        let request = json!({"command": command, "params": {}});
+        let (probe, _) = crate::control::ControlRequest::new("engine.execute", request.clone());
+        assert!(crate::control_job::copy_read_for(&h.app.session, &probe).is_some(), "{command} only reads the design");
+        let (left, reply) = send(&mut h, "engine.execute", &request);
+        assert!(left.is_none(), "{command} is read on a copy");
+        let beside = answered(&mut h, &reply);
+        let here = h.app.run(command, json!({})).unwrap();
+        assert_eq!(untimed(&beside["result"]), untimed(&here), "{command}");
+    }
+}
+
+/// With a motion preview active (`drag_preview`), `inspect.center_of_mass` and
+/// `assembly.mass_properties` sent alone read the parts where the preview shows them, matching the
+/// window.
+#[test]
+fn center_of_mass_sent_alone_reflects_motion_preview() {
+    let send = |h: &mut Harness, method: &str, params: &serde_json::Value| {
+        let (req, reply) = crate::control::ControlRequest::new(method, params.clone());
+        assert!(req.ticket.take());
+        (h.app.offload_control_into(&h.ctx, req, crate::control_job::JobTarget::App), reply)
+    };
+    let (mut h, ..) = crate::control::tests::joint_drive_design();
+    h.app.home.open = false;
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.preferences.agent_off_thread = true;
+
+    let before = h.app.run("inspect.center_of_mass", json!({})).unwrap();
+    let occ = h.app.session.doc.occurrences.last().cloned().expect("moving occurrence");
+    let mut moved = occ.transform;
+    moved[3][0] += 50.0;
+    h.app.session.drag_preview =
+        Some(solidcraft_engine::DragPreview { design: std::sync::Arc::clone(&h.app.session.doc), moves: [(occ.id, moved)].into_iter().collect() });
+    let here_com = h.app.run("inspect.center_of_mass", json!({})).unwrap();
+    assert_ne!(untimed(&here_com), untimed(&before), "preview shifted the centre of mass");
+
+    for command in ["inspect.center_of_mass", "assembly.mass_properties"] {
+        let request = json!({"command": command, "params": {}});
+        let (left, reply) = send(&mut h, "engine.execute", &request);
+        assert!(left.is_none(), "{command} is read on a copy");
+        let beside = answered(&mut h, &reply);
+        let here = h.app.run(command, json!({})).unwrap();
+        assert_eq!(untimed(&beside["result"]), untimed(&here), "{command}");
+    }
+}
+
+/// `inspect.where_used` and `assembly.propagate` read the designs under a folder (a real
+/// propagation saves those above the changed one), never the design open here: on a large folder
+/// each call held the window thread 14 to 21 s. They run on a copy, answer as they do here, and the
+/// copy still leaves the design open here alone.
+#[test]
+fn where_used_and_propagate_run_beside_the_window() {
+    let send = |h: &mut Harness, params: &serde_json::Value| {
+        let (req, reply) = crate::control::ControlRequest::new("engine.execute", params.clone());
+        assert!(req.ticket.take());
+        (h.app.offload_control_into(&h.ctx, req, crate::control_job::JobTarget::App), reply)
+    };
+    let dir = std::env::temp_dir().join(format!("solidcraft-where-used-ui-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (child, sub, master) = (dir.join("child.sc"), dir.join("sub.sc"), dir.join("master.sc"));
+    let save = |path: &std::path::Path, id: &str, params: serde_json::Value| {
+        let mut s = solidcraft_engine::Session::default();
+        s.execute(id, &params).unwrap();
+        s.execute("file.save", &json!({"path": path})).unwrap();
+    };
+    save(&child, "solid.box", json!({"length": 10, "width": 20, "height": 30}));
+    save(&sub, "component.insert_design", json!({"path": child}));
+    save(&master, "component.insert_design", json!({"path": sub}));
+    // The child gets taller; nothing above it knows yet.
+    save(&child, "solid.box", json!({"length": 10, "width": 20, "height": 45}));
+
+    let mut h = Harness::new();
+    h.app.open_path(&master.to_string_lossy());
+    assert!(h.app.session.path.is_some(), "the master is open here");
+    h.app.home.open = false;
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.preferences.agent_off_thread = true;
+    let master_before = std::fs::read(&master).unwrap();
+
+    for (command, params) in
+        [("inspect.where_used", json!({"path": child, "root": dir})), ("assembly.propagate", json!({"path": child, "root": dir}))]
+    {
+        let (left, reply) = send(&mut h, &json!({"command": command, "params": params}));
+        assert!(left.is_none(), "{command} runs beside the window");
+        let beside = answered(&mut h, &reply);
+        let here = h.app.run(command, params).unwrap();
+        assert_eq!(untimed(&beside["result"]), untimed(&here), "{command}: {beside}");
+    }
+
+    let base = h.app.session.doc.clone();
+    let (left, reply) = send(&mut h, &json!({"command": "assembly.propagate", "params": {"path": child, "root": dir, "dry_run": false}}));
+    assert!(left.is_none(), "a real propagation runs beside the window too");
+    let r = answered(&mut h, &reply);
+    let steps = r["result"]["steps"].as_array().cloned().unwrap_or_default();
+    let statuses: Vec<&str> = steps.iter().map(|step| step["status"].as_str().unwrap_or_default()).collect();
+    assert_eq!(statuses, ["updated", "skipped"], "{r}");
+    assert!(steps[1]["error"].as_str().is_some_and(|e| e.contains("open in the session")), "{r}");
+    assert_eq!(std::fs::read(&master).unwrap(), master_before, "the design open here is not written");
+    assert!(*base == *h.app.session.doc, "the design open here is unchanged");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// When the first reading of a batch fails on the copy, `ReadAnswers::compute` and the ahead
+/// evaluation after it stop right there without running later steps, and the window produces the
+/// same failure reply as a synchronous run.
+#[test]
+fn a_batch_whose_first_reading_fails_stops_copy_work_and_matches_the_window() {
+    let step = |command: &str, params: serde_json::Value| json!({"command": command, "params": params});
+    let clearance = json!({"clearance": 50});
+    let request = json!({"commands": [
+        step("inspect.center_of_mass", json!({"bodies": ["NoSuchBody"]})),
+        step("inspect.clearance", clearance.clone()),
+        step("solid.box", json!({"length": 5, "width": 5, "height": 5})),
+    ]});
+    let send = |h: &mut Harness, method: &str, params: &serde_json::Value| {
+        let (req, reply) = crate::control::ControlRequest::new(method, params.clone());
+        assert!(req.ticket.take());
+        (h.app.offload_control_into(&h.ctx, req, crate::control_job::JobTarget::App), reply)
+    };
+
+    let (mut h, ..) = crate::control::tests::joint_drive_design();
+    h.app.home.open = false;
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.preferences.agent_off_thread = true;
+    let base = h.app.session.doc.clone();
+    let (left, reply) = send(&mut h, "engine.batch", &request);
+    assert!(left.is_none(), "the batch leaves the window thread");
+    let beside = answered(&mut h, &reply);
+    assert_eq!(beside["result"]["completed"], json!(0), "{beside}");
+    assert_eq!(beside["result"]["failed"]["index"], json!(0), "{beside}");
+    assert_eq!(beside["result"]["failed"]["command"], json!("inspect.center_of_mass"), "{beside}");
+
+    // Neither `ReadAnswers::compute` nor `ahead.evaluate_counting` ran step 1 on the copy, so the
+    // shared clearance pair cache stayed cold.
+    let here = h.app.run("inspect.clearance", clearance).unwrap();
+    let tested = here["pairs_tested"].as_u64().unwrap_or_default();
+    assert!(tested > 0, "the clearance check tests pairs: {here}");
+    assert_eq!(here["pairs_reused"].as_u64(), Some(0), "copy must not have measured pairs after step 0 failed: {here}");
+
+    let (mut twin, ..) = crate::control::tests::joint_drive_design();
+    twin.app.home.open = false;
+    twin.app.apply_off_thread = None;
+    assert!(*base == *twin.app.session.doc);
+    let (req, at_once) = send(&mut twin, "engine.batch", &request);
+    twin.app.run_control(&twin.ctx, req.expect("runs at once"));
+    let at_once = at_once.try_recv().expect("answered at once");
+    assert_eq!(untimed(&beside), untimed(&at_once));
+    assert_eq!(h.app.session.undo.len(), twin.app.session.undo.len());
+}
+
+/// The readings of an agent's batch, the batch's own checkpoint first: a checkpoint, the free
+/// occurrences and the clearance at a gap.
+fn readings_batch() -> Vec<serde_json::Value> {
+    let step = |command: &str, params: serde_json::Value| json!({"command": command, "params": params});
+    vec![step("edit.checkpoint", json!({})), step("inspect.free_occurrences", json!({})), step("inspect.clearance", json!({"clearance": 50}))]
+}
+
+/// The mechanism of `joint_drive_design` in a tab behind a new design that is shown, its
+/// requests coming over the control channel; `off_thread`: the app computes beside the window.
+fn mechanism_behind(off_thread: bool) -> (Harness, std::sync::mpsc::Sender<crate::control::ControlRequest>, String) {
+    let (mut h, ..) = crate::control::tests::joint_drive_design();
+    h.app.home.open = false;
+    h.app.apply_off_thread = off_thread.then_some(Duration::ZERO);
+    h.app.preferences.agent_off_thread = true;
+    let document = h.app.session.document_id.clone();
+    crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
+    assert_eq!((h.app.docs.count(), h.app.docs.active), (2, 1), "the mechanism is in the tab behind");
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.control_rx = Some(rx);
+    (h, tx, document)
+}
+
+/// A second agent checks the design of a tab behind the shown one (`document`), with its readings
+/// in one batch: unlike a batch on the shown design, its readings ran on the window thread, which
+/// froze for every tab and every agent until they were done. They are now answered ahead on a
+/// copy as there: the clearance step says it reused no pair, though a check of that tab's design
+/// then finds every pair measured (by the copy), so the window measured none. The reply, the
+/// design and its history are those of the batch computed at once on the window thread.
+#[test]
+fn a_batch_of_readings_sent_to_a_tab_behind_is_answered_beside_the_window() {
+    let (mut h, tx, document) = mechanism_behind(true);
+    let base = h.app.docs.slot(0).unwrap().session.doc.clone();
+    let (req, reply) = crate::control::ControlRequest::new("engine.batch", json!({"document": document, "commands": readings_batch()}));
+    tx.send(req).unwrap();
+    h.app.drain_control(&h.ctx);
+    let slot = h.app.docs.slot(0).unwrap();
+    assert!(slot.jobs.chat_jobs.job.is_some(), "the batch leaves the window thread");
+    assert!(std::sync::Arc::ptr_eq(&base, &slot.session.doc), "nothing runs while it computes");
+    let beside = answered(&mut h, &reply);
+    assert_eq!(beside["ok"], true, "{beside}");
+    assert_eq!(beside["result"]["completed"], 3, "{beside}");
+    let check = &beside["result"]["results"][2];
+    let tested = check["pairs_tested"].as_u64().unwrap_or_default();
+    assert!(tested > 0, "the clearance check tests pairs: {check}");
+    assert_eq!(check["pairs_reused"].as_u64(), Some(0), "measured once, on the copy: {check}");
+    assert_eq!(h.app.docs.active, 1, "the shown design stays shown");
+    let slot = h.app.docs.slot_mut(0).unwrap();
+    let (doc, history) = (slot.session.doc.clone(), slot.session.undo.len());
+    let here = slot.session.execute("inspect.clearance", &json!({"clearance": 50})).unwrap();
+    assert_eq!(here["pairs_reused"].as_u64(), Some(tested), "the tab's own check finds every pair measured: {here}");
+
+    let (mut twin, tx, document) = mechanism_behind(false);
+    assert!(*base == *twin.app.docs.slot(0).unwrap().session.doc, "the design the batch was sent for");
+    let (req, at_once) = crate::control::ControlRequest::new("engine.batch", json!({"document": document, "commands": readings_batch()}));
+    tx.send(req).unwrap();
+    twin.app.drain_control(&twin.ctx);
+    let at_once = at_once.try_recv().expect("answered at once");
+    assert_eq!(untimed(&beside["result"]), untimed(&at_once["result"]));
+    let slot = twin.app.docs.slot(0).unwrap();
+    assert!(*doc == *slot.session.doc, "the same design");
+    assert_eq!(history, slot.session.undo.len(), "the same history");
+}
+
+/// A batch of readings with its times asked for (`flag`: `timings` or `profile`), in the design
+/// of [`crate::control::tests::joint_drive_design`]: a sweep of the arm (`sweep`), then the
+/// clearance at a gap.
+fn timed_readings(sweep: serde_json::Value, flag: &str) -> serde_json::Value {
+    let step = |command: &str, params: serde_json::Value| json!({"command": command, "params": params});
+    let mut request = json!({"commands": [
+        step("inspect.sweep_clearance", sweep),
+        step("inspect.clearance", json!({"clearance": 50})),
+    ]});
+    request[flag] = json!(true);
+    request
+}
+
+/// Whether a timed batch's `total_ms` is at least the sum of its rows' `ms` (to their rounding).
+fn counts_every_row(v: &serde_json::Value) -> bool {
+    let sum: f64 = v["result"]["timings"].as_array().into_iter().flatten().filter_map(|row| row["ms"].as_f64()).sum();
+    v["result"]["total_ms"].as_f64().is_some_and(|total| total + 0.01 >= sum)
+}
+
+/// A timed batch's reply without its timing rows, and those rows' steps (`index`, `command`).
+fn without_rows(v: &serde_json::Value) -> (serde_json::Value, Vec<serde_json::Value>) {
+    let mut v = v.clone();
+    let rows = v["result"].as_object_mut().and_then(|o| o.remove("timings")).and_then(|rows| rows.as_array().cloned()).unwrap_or_default();
+    (untimed(&v), rows.iter().map(|row| json!([row["index"], row["command"]])).collect())
+}
+
+/// An agent looking for its slow steps sends its readings with `"timings": true` (or `profile`):
+/// such a batch of one `inspect.sweep_clearance` ran on the window thread, and held it for ten
+/// minutes on a large assembly (#32483), while the same batch without times was answered on a
+/// copy. Its readings are now answered ahead on a copy too: the batch leaves the window thread,
+/// the clearance check says it reused no pair, though a check run here then finds every pair
+/// measured (by the copy), so the window measured none; each reading's timing row is the copy's
+/// time, which `total_ms` counts. The reply but for its times, the design and its history are
+/// those of the batch run at once on the window thread.
+#[test]
+fn a_timed_batch_of_readings_is_answered_beside_the_window() {
+    for flag in ["timings", "profile"] {
+        let send = |h: &mut Harness, request: &serde_json::Value| {
+            let (req, reply) = crate::control::ControlRequest::new("engine.batch", request.clone());
+            assert!(req.ticket.take());
+            (h.app.offload_control_into(&h.ctx, req, crate::control_job::JobTarget::App), reply)
+        };
+        let (mut h, arm, _) = crate::control::tests::joint_drive_design();
+        h.app.home.open = false;
+        h.app.apply_off_thread = Some(Duration::ZERO);
+        h.app.preferences.agent_off_thread = true;
+        let request = timed_readings(json!({"occurrence": "Arm:1", "joint": arm, "from": 0, "to": 90, "step": 30}), flag);
+        let base = h.app.session.doc.clone();
+        let (left, reply) = send(&mut h, &request);
+        assert!(left.is_none(), "{flag}: the batch leaves the window thread");
+        assert!(std::sync::Arc::ptr_eq(&base, &h.app.session.doc), "{flag}: nothing runs while it computes");
+        let beside = answered(&mut h, &reply);
+        assert_eq!(beside["result"]["completed"], 2, "{flag}: {beside}");
+        let check = &beside["result"]["results"][1];
+        let tested = check["pairs_tested"].as_u64().unwrap_or_default();
+        assert!(tested > 0, "{flag}: the clearance check tests pairs: {check}");
+        assert_eq!(check["pairs_reused"].as_u64(), Some(0), "{flag}: measured once, on the copy: {check}");
+        let rows = beside["result"]["timings"].as_array().cloned().unwrap_or_default();
+        assert_eq!(rows.len(), 2, "{flag}: {beside}");
+        for row in &rows {
+            assert!(row["ms"].as_f64().is_some_and(|ms| ms >= 0.0), "{flag}: {row}");
+            assert_eq!(row["profile"].is_object(), flag == "profile", "{flag}: {row}");
+        }
+        assert!(counts_every_row(&beside), "{flag}: total_ms counts the copy's time too: {beside}");
+        let (doc, history) = (h.app.session.doc.clone(), h.app.session.undo.len());
+        let here = h.app.run("inspect.clearance", json!({"clearance": 50})).unwrap();
+        assert_eq!(here["pairs_reused"].as_u64(), Some(tested), "{flag}: the window's own check finds every pair measured: {here}");
+
+        let (mut twin, ..) = crate::control::tests::joint_drive_design();
+        twin.app.home.open = false;
+        twin.app.apply_off_thread = None;
+        assert!(*base == *twin.app.session.doc, "the design the batch was sent for");
+        let (req, at_once) = send(&mut twin, &request);
+        twin.app.run_control(&twin.ctx, req.expect("runs at once"));
+        let at_once = at_once.try_recv().expect("answered at once");
+        assert_eq!(without_rows(&beside), without_rows(&at_once), "{flag}");
+        assert!(*doc == *twin.app.session.doc, "{flag}: the same design");
+        assert_eq!(history, twin.app.session.undo.len(), "{flag}: the same history");
+    }
+}
+
+/// The same timed batch of readings sent to a tab behind the shown one is answered beside the
+/// window too, as there.
+#[test]
+fn a_timed_batch_of_readings_sent_to_a_tab_behind_is_answered_beside_the_window() {
+    let request = |document: &str| {
+        let slide = json!({"occurrence": "Arm:1", "direction": [0, 1, 0], "from": 0, "to": 20, "step": 10});
+        let mut request = timed_readings(slide, "timings");
+        request["document"] = json!(document);
+        request
+    };
+    let (mut h, tx, document) = mechanism_behind(true);
+    let base = h.app.docs.slot(0).unwrap().session.doc.clone();
+    let (req, reply) = crate::control::ControlRequest::new("engine.batch", request(&document));
+    tx.send(req).unwrap();
+    h.app.drain_control(&h.ctx);
+    let slot = h.app.docs.slot(0).unwrap();
+    assert!(slot.jobs.chat_jobs.job.is_some(), "the batch leaves the window thread");
+    assert!(std::sync::Arc::ptr_eq(&base, &slot.session.doc), "nothing runs while it computes");
+    let beside = answered(&mut h, &reply);
+    assert_eq!(beside["ok"], true, "{beside}");
+    assert_eq!(beside["result"]["completed"], 2, "{beside}");
+    let check = &beside["result"]["results"][1];
+    let tested = check["pairs_tested"].as_u64().unwrap_or_default();
+    assert!(tested > 0, "the clearance check tests pairs: {check}");
+    assert_eq!(check["pairs_reused"].as_u64(), Some(0), "measured once, on the copy: {check}");
+    assert_eq!(beside["result"]["timings"].as_array().map(Vec::len), Some(2), "{beside}");
+    assert!(counts_every_row(&beside), "total_ms counts the copy's time too: {beside}");
+    let slot = h.app.docs.slot_mut(0).unwrap();
+    let (doc, history) = (slot.session.doc.clone(), slot.session.undo.len());
+    let here = slot.session.execute("inspect.clearance", &json!({"clearance": 50})).unwrap();
+    assert_eq!(here["pairs_reused"].as_u64(), Some(tested), "the tab's own check finds every pair measured: {here}");
+
+    let (mut twin, tx, document) = mechanism_behind(false);
+    assert!(*base == *twin.app.docs.slot(0).unwrap().session.doc, "the design the batch was sent for");
+    let (req, at_once) = crate::control::ControlRequest::new("engine.batch", request(&document));
+    tx.send(req).unwrap();
+    twin.app.drain_control(&twin.ctx);
+    let at_once = at_once.try_recv().expect("answered at once");
+    assert_eq!(without_rows(&beside), without_rows(&at_once));
+    let slot = twin.app.docs.slot(0).unwrap();
+    assert!(*doc == *slot.session.doc, "the same design");
+    assert_eq!(history, slot.session.undo.len(), "the same history");
+}
+
+/// With the agent cursor shown, a batch the pointer acts out had only its design changes
+/// computed ahead: the readings it starts with ran on the window thread once the pointer was
+/// there. They are now answered ahead on a copy, as with the pointer hidden, and the reply is the
+/// one the batch gives computed at once on the window thread.
+#[test]
+fn a_batch_of_readings_the_agent_cursor_acts_out_is_answered_beside_the_window() {
+    let batch = || {
+        let mut steps = readings_batch();
+        steps.push(json!({"command": "solid.box", "params": {"corner": [0, 40, 0], "length": 5, "width": 5, "height": 5}}));
+        json!({"commands": steps})
+    };
+    let (mut h, ..) = crate::control::tests::joint_drive_design();
+    h.app.home.open = false;
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.preferences.agent_off_thread = true;
+    h.app.ui.agent_cursor = crate::agent_cursor::Settings { show: true, speed: crate::agent_cursor::Speed::Times(5.0), follow_camera: false };
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.control_rx = Some(rx);
+    h.frames(2);
+    let (req, reply) = crate::control::ControlRequest::new("engine.batch", batch());
+    tx.send(req).unwrap();
+    h.frames(1);
+    assert!(h.app.agent.busy(), "the pointer acts the batch out");
+    let mut acted = None;
+    for _ in 0..1000 {
+        if let Ok(v) = reply.try_recv() {
+            acted = Some(v);
+            break;
+        }
+        h.frames(1);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let acted = acted.expect("answered");
+    assert_eq!(acted["ok"], true, "{acted}");
+    assert_eq!(acted["result"]["completed"], 4, "{acted}");
+    let check = &acted["result"]["results"][2];
+    assert!(check["pairs_tested"].as_u64().unwrap_or_default() > 0, "the clearance check tests pairs: {check}");
+    assert_eq!(check["pairs_reused"].as_u64(), Some(0), "measured once, on the copy: {check}");
+
+    let (mut twin, ..) = crate::control::tests::joint_drive_design();
+    twin.app.home.open = false;
+    twin.app.apply_off_thread = None;
+    let (req, at_once) = crate::control::ControlRequest::new("engine.batch", batch());
+    assert!(req.ticket.take());
+    twin.app.run_control(&twin.ctx, req);
+    let at_once = at_once.try_recv().expect("answered at once");
+    assert_eq!(untimed(&acted["result"]), untimed(&at_once["result"]));
+    assert!(*h.app.session.doc == *twin.app.session.doc, "the same design");
+    assert_eq!(h.app.session.undo.len(), twin.app.session.undo.len(), "the same history");
+}
+
+/// A model render (`ui.render`) of the active design, with its bodies labelled or not, and of a
+/// design in a background tab: the desktop app draws it beside the window. The frames that take
+/// it answer nothing, the render waiting beside the window; its answer, once in, is the one the
+/// window gave drawing it itself, and so is its picture.
+#[test]
+fn a_model_render_is_drawn_beside_the_window_as_the_window_drew_it() {
+    use std::sync::{Arc, Mutex};
+
+    use serde_json::Value;
+
+    use crate::control::ControlRequest;
+
+    crate::gpu::install_cpu_picture_renderer();
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 20})).unwrap();
+    h.app.session.settle_feature_checks(true);
+    h.frames(1);
+    let design = h.app.session.document_id.clone();
+    let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-render-beside-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.control_rx = Some(rx);
+    // The reply without the file it names.
+    let unnamed = |mut v: Value| {
+        if let Some(r) = v.get_mut("result").and_then(Value::as_object_mut) {
+            r.remove("path");
+        }
+        if let Some(o) = v.as_object_mut() {
+            o.remove("path");
+        }
+        v
+    };
+    // Other tests install their renderers for the whole process: a case drawn by two is drawn again.
+    let renderer = || solidcraft_engine::capture::installed().map(|r| Arc::as_ptr(&r).cast::<()>().addr());
+    for (case, extra) in [("active", json!({})), ("labelled", json!({"labels": "bodies"})), ("background", json!({"document": design}))] {
+        if case == "background" {
+            crate::documents::new_tab(&mut h.app);
+            h.frames(1);
+            assert_ne!(h.app.session.document_id, design);
+        }
+        let ask = |name: &str| {
+            let mut p = json!({"path": dir.join(format!("{case}-{name}.png")).to_string_lossy(), "width": 32, "height": 32});
+            for (k, v) in extra.as_object().into_iter().flatten() {
+                p[k.as_str()] = v.clone();
+            }
+            p
+        };
+        for attempt in 0.. {
+            let drawn_by = renderer();
+            // Drawn on the window's thread, in the frame that takes it, as before.
+            h.app.apply_off_thread = None;
+            h.app.apply_gate = None;
+            let (req, reply) = ControlRequest::new("ui.render", ask("here"));
+            tx.send(req).unwrap();
+            h.frames(1);
+            let here = reply.try_recv().unwrap_or_else(|_| panic!("{case}: not answered in the frame"));
+            // The desktop app, the render held beside the window until the test lets it go on.
+            h.app.apply_off_thread = Some(Duration::ZERO);
+            let (go_on, gate) = std::sync::mpsc::channel();
+            h.app.apply_gate = Some(Arc::new(Mutex::new(gate)));
+            let (req, reply) = ControlRequest::new("ui.render", ask("beside"));
+            tx.send(req).unwrap();
+            h.frames(2);
+            assert!(reply.try_recv().is_err(), "{case}: the window drew the render itself");
+            let waiting = h.app.control_answering.len() + h.app.docs.background_slots().map(|s| s.jobs.chat_jobs.answering.len()).sum::<usize>();
+            assert_eq!(waiting, 1, "{case}: the render waits beside the window");
+            go_on.send(()).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            let beside = loop {
+                h.frames(1);
+                if let Ok(v) = reply.try_recv() {
+                    break v;
+                }
+                assert!(std::time::Instant::now() < deadline, "{case}: no answer from beside the window");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            h.app.apply_gate = None;
+            if renderer() != drawn_by && attempt < 5 {
+                continue;
+            }
+            assert_eq!(here["ok"], true, "{case}: {here}");
+            assert_eq!(beside["ok"], true, "{case}: {beside}");
+            assert_eq!(unnamed(beside.clone()), unnamed(here.clone()), "{case}: another answer beside the window");
+            let picture = |name: &str| std::fs::read(dir.join(format!("{case}-{name}.png"))).unwrap();
+            assert!(picture("beside") == picture("here"), "{case}: another picture beside the window");
+            break;
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Cancelling a `ui.render` waiting beside the window (active design or background tab): when the
+/// request names a `path`, the stopped reply warns that its file may still be written; without a
+/// `path`, it reports that nothing was applied.
+#[test]
+fn a_cancelled_gated_model_render_with_path_says_file_may_be_written() {
+    use std::sync::{Arc, Mutex};
+
+    use crate::control::ControlRequest;
+    use crate::control_job::Cancel;
+
+    crate::gpu::install_cpu_picture_renderer();
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 20})).unwrap();
+    h.app.session.settle_feature_checks(true);
+    h.frames(1);
+    let design = h.app.session.document_id.clone();
+    let dir = h.dir.join("render-beside-cancel");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.control_rx = Some(rx);
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    for (case, writes_file, params) in [
+        ("active-path", true, json!({"path": dir.join("active.png").to_string_lossy(), "width": 32, "height": 32})),
+        ("active-inline", false, json!({"width": 32, "height": 32})),
+        ("background-path", true, json!({"document": design, "path": dir.join("background.png").to_string_lossy(), "width": 32, "height": 32})),
+        ("background-inline", false, json!({"document": design, "width": 32, "height": 32})),
+    ] {
+        if case == "background-path" {
+            crate::documents::new_tab(&mut h.app);
+            h.frames(1);
+            assert_ne!(h.app.session.document_id, design);
+        }
+        let (go_on, gate) = std::sync::mpsc::channel();
+        h.app.apply_gate = Some(Arc::new(Mutex::new(gate)));
+        let (req, reply) = ControlRequest::new("ui.render", params);
+        let ticket = req.ticket.clone();
+        tx.send(req).unwrap();
+        h.frames(2);
+        assert!(reply.try_recv().is_err(), "{case}: the window drew the render itself");
+        let waiting = h.app.control_answering.len() + h.app.docs.background_slots().map(|s| s.jobs.chat_jobs.answering.len()).sum::<usize>();
+        assert_eq!(waiting, 1, "{case}: the render waits beside the window");
+        assert_eq!(ticket.cancel(), Cancel::Stopped { writes_file }, "{case}: ticket cancel");
+        h.frames(1);
+        let stopped = reply.try_recv().unwrap_or_else(|_| panic!("{case}: cancelled render was not answered"));
+        assert_eq!(stopped["ok"], false, "{case}: {stopped}");
+        assert_eq!(stopped["stopped"], true, "{case}: {stopped}");
+        let err = stopped["error"].as_str().unwrap_or("");
+        if writes_file {
+            assert!(err.contains("file may still be written"), "{case}: {stopped}");
+            assert!(!err.contains("nothing was applied"), "{case}: {stopped}");
+        } else {
+            assert!(err.contains("nothing was applied"), "{case}: {stopped}");
+            assert!(!err.contains("file may still be written"), "{case}: {stopped}");
+        }
+        let _ = go_on.send(());
+        h.app.apply_gate = None;
+    }
 }
