@@ -2772,6 +2772,9 @@ mod tests {
             raw.events.len() == 1
         };
         let ms = |n| Duration::from_millis(n);
+        // A frame before the lean, as the app runs them from the moment a device connects: the
+        // frame is where the filter learns the device's calibration.
+        mouse.tick_at(&mut app, &ctx, t0);
         // The device repeats the lean, so it never goes stale, frame after frame. Fresh, it is a
         // push: a calibrated device adds no dead zone, so its 1 is motion until it has held still.
         let mut at = t0 + ms(16);
