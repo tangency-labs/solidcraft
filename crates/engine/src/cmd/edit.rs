@@ -5396,6 +5396,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             } else {
                 slot.body_names = new.body_names.clone();
                 slot.requested_body_names = new.requested_body_names.clone();
+                slot.claimed_body_names = new.claimed_body_names.clone();
             }
         }
         if let Some((names, _)) = cap_names {

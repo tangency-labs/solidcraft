@@ -4928,6 +4928,12 @@ impl Session {
         let doc = self.doc_mut();
         for (id, names) in pins {
             if let Some(f) = doc.feature_mut(id) {
+                // A claim is for a name, not a place: it goes where its name goes.
+                let claimed = std::mem::take(&mut f.claimed_body_names);
+                f.claimed_body_names = names.iter().map(|n| if !n.is_empty() && claimed.contains(n) { n.clone() } else { String::new() }).collect();
+                while f.claimed_body_names.last().is_some_and(String::is_empty) {
+                    f.claimed_body_names.pop();
+                }
                 f.body_names = names;
                 // Stored as the copies have them now: read source by source from here on (#12114).
                 f.pattern_names_in_order = false;
