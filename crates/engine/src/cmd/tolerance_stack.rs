@@ -28,6 +28,7 @@ use solidcraft_doc::expr::{Kind, Value as ParameterValue};
 
 use super::CommandSpec;
 use crate::params::bad;
+use crate::schema::parameters::FailedFeature;
 use crate::schema::tolerance_stack::{
     CoatingEffect, DrawingDimensionReference, MonteCarloSummary, RssSummary, StackContributorInput, StackContributorReport, ToleranceDistribution,
     ToleranceStackParams, ToleranceStackReply, WorstCaseSummary,
@@ -206,10 +207,15 @@ fn drawing_nominal(s: &Session, sessions: &mut crate::drawing_view::ViewSessions
     let view = drawing.resolve_view(dimension.view).map_err(|why| bad(CMD, format!("{link}: {why}")))?;
     let source_session = s.drawn(drawing, view.source).map_err(|why| bad(CMD, format!("{link}: {why}")))?;
     // A view whose state cannot be built must not fall back to the currently placed model.
-    let choice = sessions.choice(&view);
-    let (from, failing) = sessions.drawing(&choice).map_err(|why| bad(CMD, format!("{link}: view cannot be evaluated: {why}")))?;
-    if let Some(why) = crate::drawing_view::state_reason(source_session, &view, failing) {
+    let from = sessions.of(&view).map_err(|why| bad(CMD, format!("{link}: view cannot be evaluated: {why}")))?;
+    // View copies only report failures added by the row. A placed model or a failed sketch
+    // can still retain measurable geometry, so inspect the complete resolved rebuild.
+    let failing: Vec<_> = FailedFeature::of(&from.model.results).into_iter().map(|f| f.feature).collect();
+    if let Some(why) = crate::drawing_view::state_reason(source_session, &view, &failing) {
         return Err(bad(CMD, format!("{link}: repair the view's references: {why}")));
+    }
+    if let Some(name) = failing.first() {
+        return Err(bad(CMD, format!("{link}: repair the failing feature `{name}` before measuring this view")));
     }
     let resolved = from
         .doc

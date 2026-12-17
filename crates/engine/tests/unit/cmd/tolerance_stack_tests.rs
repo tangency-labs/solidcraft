@@ -333,7 +333,7 @@ fn a_drawing_chain_requires_and_reads_the_selected_member() {
     linked["contributors"][0]["drawing_dimension"]["member"] = json!(0);
     let reply = run(&mut s, "inspect.tolerance_stack", linked.clone());
     // Along the first-to-last diagonal (80, 30), the 80 mm horizontal member projects to 80² / sqrt(80² + 30²).
-    let expected = 6400.0 / 7300.0_f64.sqrt();
+    let expected = 74.906_334_205_523_56;
     assert!((reply["nominal"].as_f64().unwrap() - expected).abs() < 1e-10);
     linked["contributors"][0]["drawing_dimension"] = json!({"drawing": source["drawing"], "dimension": angle["dimension"]});
     let error = s.execute("inspect.tolerance_stack", &linked).unwrap_err().to_string();
@@ -359,6 +359,15 @@ fn a_stack_reads_the_views_row_and_refuses_a_partially_rebuilt_row() {
     run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"configuration": "Broken"}}));
     let error = s.execute("inspect.tolerance_stack", &request).unwrap_err().to_string();
     assert!(error.contains("Housing span") && error.contains("Broken") && error.contains("failing feature"), "{error}");
+
+    // The active row uses the placed model. No new errors are added by a view copy.
+    let activated = run(&mut s, "config.activate", json!({"row": "Broken"}));
+    assert_eq!(activated["errors"].as_array().unwrap().len(), 1, "{activated}");
+    let error = s.execute("inspect.tolerance_stack", &request).unwrap_err().to_string();
+    assert!(error.contains("Housing span") && error.contains("Broken") && error.contains("failing feature"), "{error}");
+    // A healthy saved row can still be measured while the placed model is broken.
+    run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"configuration": "Long"}}));
+    assert_eq!(run(&mut s, "inspect.tolerance_stack", request)["nominal"], 3.0);
 }
 
 #[test]
