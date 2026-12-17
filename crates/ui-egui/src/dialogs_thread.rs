@@ -930,9 +930,9 @@ pub struct CustomRows {
     /// differ from it only by an edit here, so only then is the size offered to be overwritten;
     /// a change made to the size elsewhere (another tab) fills rows not edited here instead.
     pub(crate) saved_as: Option<String>,
-    /// The saved sizes library's deletions when `saved_as` was taken: after another one, the
-    /// size's name may hold another size, which the rows never follow without a new pick.
-    pub(crate) saved_seen: u64,
+    /// The stamp of the saved size `saved_as` came from: a size saved again under a deleted
+    /// size's name has another, and the rows never follow it without a new pick.
+    pub(crate) saved_stamp: u64,
 }
 
 impl CustomRows {
@@ -955,7 +955,7 @@ impl CustomRows {
             refusal: None,
             saved: Default::default(),
             saved_as: None,
-            saved_seen: 0,
+            saved_stamp: 0,
         }
     }
 
@@ -998,7 +998,7 @@ impl CustomRows {
             refusal: None,
             saved: Default::default(),
             saved_as: None,
-            saved_seen: 0,
+            saved_stamp: 0,
         })
     }
 
@@ -1407,7 +1407,7 @@ fn custom_rows(
             // New rows, the same Saved sizes section: its pick, prompt and error carry over.
             read.saved = rows.as_mut().map(|r| std::mem::take(&mut r.saved)).unwrap_or_default();
             read.saved_as = rows.as_mut().and_then(|r| r.saved_as.take());
-            read.saved_seen = rows.as_ref().map_or(0, |r| r.saved_seen);
+            read.saved_stamp = rows.as_ref().map_or(0, |r| r.saved_stamp);
             let evaluated = evaluated_designation(doc, designation);
             if thread(&evaluated).is_none() {
                 read.refusal = threads::read_thread(&evaluated).err();

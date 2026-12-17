@@ -31,6 +31,11 @@ const NAME_EXISTS: &str = "thread.saved_sizes.name_exists";
 struct Size {
     name: String,
     designation: String,
+    /// Which size this is, kept when it is overwritten or renamed and new when a size is saved
+    /// again under a deleted size's name. Stored with the size, so a tab that reloads the
+    /// preference still tells the two apart (#6134 review); 0 for a size stored without one.
+    #[serde(default)]
+    stamp: u64,
     /// Values a newer version saved. They survive renaming and are never dropped silently: a size
     /// that has them can't be picked or overwritten here.
     #[serde(flatten)]
@@ -67,14 +72,7 @@ impl Size {
 /// rows; the rows and every string are bounded.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(transparent)]
-pub struct Library(
-    Vec<Size>,
-    /// Sizes deleted in this session. Rows filled before a deletion never follow a size saved
-    /// later under the same name: that is another size, which needs a new pick (#6134 review).
-    /// Held in memory only, so the preference stays an array an older version reads.
-    #[serde(skip)]
-    u64,
-);
+pub struct Library(Vec<Size>);
 
 impl<'de> Deserialize<'de> for Library {
     fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -119,6 +117,23 @@ impl Library {
         self.find(name).and_then(|index| self.0.get(index))
     }
 
+    /// The stamp of the size `name`, for rows filled from it or saved as it.
+    fn stamp(&self, name: &str) -> u64 {
+        self.get(name).map_or(0, |size| size.stamp)
+    }
+
+    /// A stamp no size here has: hashed from the time, the name and a per-process random key, so
+    /// two tabs saving the same name at once still differ.
+    fn fresh_stamp(&self, name: &str) -> u64 {
+        use std::hash::BuildHasher;
+        let keys = std::collections::hash_map::RandomState::new();
+        let now = crate::now_ms().to_bits();
+        (0u64..64)
+            .map(|salt| keys.hash_one((now, name, salt)))
+            .find(|stamp| *stamp != 0 && self.0.iter().all(|size| size.stamp != *stamp))
+            .unwrap_or_else(|| self.0.iter().map(|size| size.stamp).max().unwrap_or(0).wrapping_add(1).max(1))
+    }
+
     pub(crate) fn save(&mut self, name: &str, designation: Option<String>) -> Result<(), &'static str> {
         let name = name.trim();
         if self.find(name).is_some() {
@@ -127,7 +142,8 @@ impl Library {
         if self.0.len() >= MAX_SIZES {
             return Err("thread.saved_sizes.full");
         }
-        let size = Size { name: name.into(), designation: designation.ok_or(INVALID_VALUES)?, unknown: BTreeMap::new() };
+        let stamp = self.fresh_stamp(name);
+        let size = Size { name: name.into(), designation: designation.ok_or(INVALID_VALUES)?, stamp, unknown: BTreeMap::new() };
         size.validate()?;
         self.0.push(size);
         Ok(())
@@ -137,7 +153,6 @@ impl Library {
     pub(crate) fn remove(&mut self, name: &str) -> bool {
         let Some(index) = self.find(name) else { return false };
         self.0.remove(index);
-        self.1 = self.1.saturating_add(1);
         true
     }
 
@@ -196,8 +211,8 @@ pub(crate) fn rows(
     let now = r.portable(doc);
     // The value the rows were filled from or saved as, as the thread service writes it.
     let mut saved_as = r.saved_as.take();
-    // The library's deletions when the rows were filled or saved.
-    let mut seen = r.saved_seen;
+    // The stamp of the size the rows were filled from or saved as.
+    let mut stamp = r.saved_stamp;
     // Whether the rows and the Designation are still what they were filled with: judged on what
     // is typed, so a parameter put in a row, or a Designation typed that the rows can't show, is
     // an edit even while the rows have the same values (#6134 review).
@@ -207,10 +222,11 @@ pub(crate) fn rows(
     // The size picked was changed elsewhere (another tab saved over it) while the rows here are
     // still the ones it filled: take its new value, so the rows never offer to write the older
     // one back. Checked with the section collapsed too, since OK applies the rows either way.
-    // After a deletion the name may hold another size, so only a new pick fills the rows then.
+    // A size deleted and saved again under the name is another size (another stamp), so only a
+    // new pick fills the rows then.
     let newer = library
         .get(&r.saved.selected)
-        .filter(|size| size.unknown.is_empty() && untouched && seen == library.1)
+        .filter(|size| size.unknown.is_empty() && untouched && size.stamp == stamp)
         .and_then(|size| Some((size.designation.clone(), crate::dialogs_thread::canonical(&size.designation)?)))
         .filter(|(_, value)| Some(value) != saved_as.as_ref());
     let mut picked = false;
@@ -221,7 +237,7 @@ pub(crate) fn rows(
         picked = true;
     }
     if !open {
-        refill(r, designation, picked, (saved_as, seen));
+        refill(r, designation, picked, (saved_as, stamp));
         return picked;
     }
     let state = &mut r.saved;
@@ -254,7 +270,7 @@ pub(crate) fn rows(
                     designation.clear();
                     designation.push_str(saved);
                     saved_as = crate::dialogs_thread::canonical(saved);
-                    seen = library.1;
+                    stamp = library.stamp(&state.selected);
                     picked = true;
                 }
                 Err(why) => state.error = Some(why),
@@ -267,7 +283,7 @@ pub(crate) fn rows(
         state.error = library.overwrite(&state.selected, now.clone()).err();
         if state.error.is_none() {
             saved_as = now;
-            seen = library.1;
+            stamp = library.stamp(&state.selected);
         }
         state.confirming_delete = false;
     }
@@ -287,20 +303,20 @@ pub(crate) fn rows(
     } else if intent.cancel {
         state.confirming_delete = false;
     }
-    refill(r, designation, picked, (saved_as, seen));
+    refill(r, designation, picked, (saved_as, stamp));
     picked
 }
 
 /// The rows read again from the size picked, even when the designation did not change (a row
 /// edit that failed leaves it as it was), keeping the section's own state; and the value they
-/// now hold, with the library's deletions when they took it.
-fn refill(r: &mut CustomRows, designation: &str, picked: bool, (saved_as, seen): (Option<String>, u64)) {
+/// now hold, with the stamp of the size it came from.
+fn refill(r: &mut CustomRows, designation: &str, picked: bool, (saved_as, stamp): (Option<String>, u64)) {
     if picked && let Some(mut fresh) = CustomRows::of(designation) {
         fresh.saved = std::mem::take(&mut r.saved);
         *r = fresh;
     }
     r.saved_as = saved_as;
-    r.saved_seen = seen;
+    r.saved_stamp = stamp;
 }
 
 /// The custom rows of the open Thread dialog or of a new Hole's tapped thread, when the Custom
@@ -357,7 +373,7 @@ pub(crate) fn name_prompt(ctx: &egui::Context, d: &mut Dialog, library: &mut Lib
             state.selected = prompt.name.trim().into();
             if !prompt.renaming {
                 r.saved_as = now;
-                r.saved_seen = library.1;
+                r.saved_stamp = library.stamp(&state.selected);
             }
         } else {
             state.prompt = Some(prompt);

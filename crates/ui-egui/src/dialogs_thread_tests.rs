@@ -2099,6 +2099,48 @@ fn a_size_saved_again_after_a_delete_needs_a_new_pick() {
     assert_eq!(custom_rows_of(&h).diameter, "12 mm", "a new pick takes the new size");
 }
 
+/// Another tab deletes the size picked here and saves a different one under its name; this tab
+/// reloads the preference. The rows keep the size they were filled from: the new size has another
+/// stamp, which the reload keeps (with the round-4 counter held in memory, the reload reset it
+/// and the rows took 12 x 1.75).
+#[test]
+fn a_size_saved_again_in_another_tab_is_not_followed_after_a_reload() {
+    let mut h = ten_picked("Custom 10x1.5x60");
+    let mut other: crate::thread_sizes::Library = serde_json::from_value(serde_json::to_value(&h.app.preferences.thread_sizes).unwrap()).unwrap();
+    assert!(other.remove("Ten"));
+    other.save("Ten", Some("Custom 12x1.75x60".into())).unwrap();
+    h.app.preferences.thread_sizes = serde_json::from_value(serde_json::to_value(&other).unwrap()).unwrap();
+    h.frames(2);
+    assert_eq!(custom_rows_of(&h).diameter, "10 mm", "the rows keep the size they were filled from");
+    choose(&mut h, "thread.saved_sizes.size", "Ten");
+    h.frames(2);
+    assert_eq!(custom_rows_of(&h).diameter, "12 mm", "a new pick takes the new size");
+}
+
+/// A size picked after an unrelated deletion here still follows an overwrite made in another tab
+/// and reloaded (with the round-4 counter, the pick remembered one deletion, the reload reset the
+/// library's count to none, and the rows never took the new value).
+#[test]
+fn a_size_picked_after_a_deletion_follows_an_overwrite_after_a_reload() {
+    let mut h = tapped_hole();
+    h.app.preferences.thread_sizes = serde_json::from_value(json!([
+        {"name": "Ten", "designation": "Custom 10x1.5x60"},
+        {"name": "Eight", "designation": "Custom 8x1.25x60"}
+    ]))
+    .unwrap();
+    assert!(h.app.preferences.thread_sizes.remove("Eight"));
+    choose_listed(&mut h, "thread.series", "thread.series.custom");
+    click(&mut h, &["dialog:section:thread.saved_sizes.title"]);
+    choose(&mut h, "thread.saved_sizes.size", "Ten");
+    h.frames(2);
+    assert_eq!(custom_rows_of(&h).diameter, "10 mm");
+    let mut stored = serde_json::to_value(&h.app.preferences.thread_sizes).unwrap();
+    stored[0]["designation"] = json!("Custom 12x1.75x60");
+    h.app.preferences.thread_sizes = serde_json::from_value(stored).unwrap();
+    h.frames(2);
+    assert_eq!(custom_rows_of(&h).diameter, "12 mm", "the overwrite made elsewhere is taken");
+}
+
 /// With Saved sizes collapsed, a size changed elsewhere still fills untouched rows, so OK applies
 /// the newer thread (before the fix the collapsed section returned before the check).
 #[test]
