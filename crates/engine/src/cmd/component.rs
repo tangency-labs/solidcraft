@@ -122,7 +122,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("component")
         .contract(&FROM_BODIES_CONTRACT)
         .output(output_schema_for::<FromBodiesResult>)
-        .params("bodies: [names] → one new component per body, named after it"),
+        .params(
+            "bodies: [names] → one new component per body in the active component, named after it; a Body Transfer feature \
+             moves each body into its component and keeps it where it is in the world. All or none, in one undo step; refused \
+             while the timeline is rolled back → components: [{component, body, feature}] in the order of bodies",
+        ),
     CommandSpec::new("component.activate", "Activate Component", crate::checked!("component.activate", activate))
         .icon("activate")
         .noundo()
@@ -211,12 +215,21 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("rename")
         .contract(&RENAME_CONTRACT)
         .output(output_schema_for::<RenameResult>)
-        .params("component, name"),
+        .params(
+            "component: id or name (0 or \"root\" for the design); name: 1 to 128 characters, trimmed. Placements still named \
+             after it follow. Refused for a component a linked design keeps → component, name",
+        ),
     CommandSpec::new("component.delete", "Delete Component", crate::checked!("component.delete", delete))
         .icon("delete")
         .contract(&DELETE_CONTRACT)
         .output(output_schema_for::<DeleteResult>)
-        .params("component: deletes it, its subcomponents, occurrences and features"),
+        .params(
+            "component: deletes it, its subcomponents, their placements and features, the joints and motion records on those \
+             placements, and the components' images and decals; a part that a component outside it still places stays. Timeline \
+             folders it empties go too, and the design becomes active when the active component went. Refused for the design \
+             itself, for a component a linked design keeps, and for one that supplies a body transfer recorded outside it → \
+             deleted: component ids, features: feature ids",
+        ),
     CommandSpec::new("component.unlock", "Unlock Contents", crate::checked!("component.unlock", unlock))
         .icon("rigid_group")
         .contract(&UNLOCK_CONTRACT)
@@ -338,7 +351,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("ground")
         .contract(&GROUND_CONTRACT)
         .output(output_schema_for::<GroundResult>)
-        .params("occurrence; grounded?: bool (default toggles) → grounded; transform: placement within its parent; moved: names of occurrences whose world placement changed; errors, conflicts: joint issues in the assembly solve"),
+        .params("occurrence; path?: exact placement (only checked); grounded?: bool (default toggles) → grounded; transform: placement within its parent; moved: names of occurrences whose world placement changed; errors, conflicts: joint issues in the assembly solve"),
     CommandSpec::new("occurrence.reparent", "Move to Component", reparent::reparent).icon("move").params(
         "occurrence; path?: exact placement; parent: component id or name (0 or \"root\" for the design); parent_path?: the parent's \
          placement to place it by (default: its only one, else the active one; every instance of the parent gets it). The placement \
