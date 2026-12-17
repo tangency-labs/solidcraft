@@ -158,6 +158,7 @@ use crate::query::edge::{
 use crate::surface::implicit::AnalyticSupport;
 use crate::surface::surface::p2::PLANE_TYPE;
 use crate::surface::surface::Surface;
+use crate::surface::surface::SurfaceKind;
 use crate::topology::brep::p2::{self as brep_p2, NotifyArg as BrepNotifyArg};
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p2 as eu2;
@@ -2002,14 +2003,35 @@ pub fn is_seam_of_surface(
     Ok(false)
 }
 
-/// Whether `e` joins the face `f` to the face `g` across a seam of one closed analytic
-/// surface: both faces hold the same surface (placement and all), a wrapping parameter
-/// (u, and v of a torus), and the first edge use on each lies on opposite boundaries of
-/// the surface's natural domain in it. Exact: no tolerance, no sampled gap.
+/// A cylinder's or cone's turn as stored: its analytic support, whether the sweep is the
+/// NURBS v, and the sweep's start and end in degrees.
+fn revolved_turn(b: &Brep, face: FaceId) -> Result<Option<(AnalyticSupport, bool, f64, f64)>> {
+    let Some(surface) = b.face(face)?.surface.as_ref() else {
+        return Ok(None);
+    };
+    let SurfaceKind::Cone(c) = surface.kind() else {
+        return Ok(None);
+    };
+    Ok(AnalyticSupport::of(surface).map(|a| {
+        (
+            a,
+            c.rev.swap_uv(),
+            c.rev.start_angle_deg(),
+            c.rev.end_angle_deg(),
+        )
+    }))
+}
+
+/// Whether `e` joins the face `f` to the face `g` across a seam of one cylinder or cone:
+/// both faces hold the same support, sweep and `swap_uv`, the sweep is exactly one full
+/// turn (360 degrees, as stored), and the first edge use on each has a UV trim that lies
+/// exactly (the whole line or rational curve, no sampling) on the opposite ends of its own
+/// surface's natural NURBS bounds in the sweep parameter (u, or v when swapped). Sphere,
+/// torus, planes and everything else: no. A missing trim is no proof, so no join.
 ///
 /// # Errors
 ///
-/// Those of the edge-use evaluation.
+/// Those of the surface bounds and edge-use queries.
 pub fn joins_faces_across_a_seam(
     k: &Kernel,
     b: &mut Brep,
@@ -2017,50 +2039,55 @@ pub fn joins_faces_across_a_seam(
     f: FaceId,
     g: FaceId,
 ) -> Result<bool> {
-    // one analytic surface, placement and all, on both faces (not just its equation)
-    let form = |b: &Brep, face: FaceId| -> Result<Option<AnalyticSupport>> {
-        Ok(b.face(face)?.surface.as_ref().and_then(AnalyticSupport::of))
+    let (Some(tf), Some(tg)) = (revolved_turn(b, f)?, revolved_turn(b, g)?) else {
+        return Ok(false);
     };
-    let (sf, sg) = (form(b, f)?, form(b, g)?);
-    if sf.is_none() || sf != sg {
+    if tf != tg || tf.3 - tf.2 != 360.0 {
         return Ok(false);
     }
-    // which parameters wrap: u on every closed analytic surface, v on a torus; a plane
-    // wraps in neither, so flat patches of any parameter scales are never a seam
-    let (wraps_u, wraps_v) = match sf {
-        Some(
-            AnalyticSupport::Cylinder { .. }
-            | AnalyticSupport::Cone { .. }
-            | AnalyticSupport::Sphere { .. },
-        ) => (true, false),
-        Some(AnalyticSupport::Torus { .. }) => (true, true),
-        _ => return Ok(false),
+    let direction = if tf.1 {
+        SurfParamType::V
+    } else {
+        SurfParamType::U
     };
-    let surface = b
-        .face(f)?
-        .surface
-        .as_ref()
-        .ok_or_else(|| null("joins_faces_across_a_seam: face without surface"))?;
-    let dom = surface.natural_uv_domain_with_nurb(k)?;
-    let mut uses = Vec::new();
+    // each face's trim on its own surface's bounds: (low, high) of the sweep parameter
+    let mut ends = Vec::new();
     for face in [f, g] {
+        let Some(surface) = b.face(face)?.surface.as_ref() else {
+            return Ok(false);
+        };
+        let dom = surface.natural_uv_domain_with_nurb(k)?;
+        let bounds = if tf.1 {
+            (dom.min.y, dom.max.y)
+        } else {
+            (dom.min.x, dom.max.x)
+        };
+        let mut found = None;
         for eu in edgeuses(b, e, None, None)? {
             if eu1::face(b, eu)? == Some(face) {
-                uses.push(eu);
+                found = Some(eu);
                 break;
             }
         }
+        let Some(eu) = found else {
+            return Ok(false);
+        };
+        let (Some(trim), _) = eu1::uv_trim_curve(b, eu)? else {
+            return Ok(false);
+        };
+        ends.push((
+            face2_trim_on_seam(trim, direction, bounds.0),
+            face2_trim_on_seam(trim, direction, bounds.1),
+        ));
     }
-    let [a, c] = uses.as_slice() else {
-        return Ok(false);
-    };
-    let uv1 = normalized_evaluate_uv(k, b, *a, 0.5)?;
-    let uv2 = normalized_evaluate_uv(k, b, *c, 0.5)?;
-    // a seam: the edge lies on one boundary of a wrapping parameter on one face and on
-    // the opposite boundary on the other (exact: the trim's own stored values)
-    let opposite = |p: f64, q: f64, lo: f64, hi: f64| (p == lo && q == hi) || (p == hi && q == lo);
-    Ok((wraps_u && opposite(uv1.x, uv2.x, dom.min.x, dom.max.x))
-        || (wraps_v && opposite(uv1.y, uv2.y, dom.min.y, dom.max.y)))
+    Ok(matches!(
+        ends.as_slice(),
+        [(true, false), (false, true)] | [(false, true), (true, false)]
+    ))
+}
+
+fn face2_trim_on_seam(trim: &Curve, direction: SurfParamType, fixed: f64) -> bool {
+    crate::topology::face::p4::trim_on_seam(trim, direction, fixed)
 }
 
 /// The result of [`is_topological`].

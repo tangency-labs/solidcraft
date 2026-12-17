@@ -11091,6 +11091,54 @@ mod drafts {
         .unwrap());
     }
 
+    /// A real split of one whole cylinder wall is not a seam: a Ø6 cylinder whose wall is cut
+    /// by a plane off its axis, the two pieces holding the one stored surface (a full
+    /// turn). The two cuts lie off the ends of the stored turn, so neither joins the pieces; the
+    /// splitter also leaves the wall's own seam between two faces, and that one edge does.
+    #[test]
+    fn a_real_split_of_a_whole_wall_is_not_a_seam() {
+        all_fixes();
+        let b = make_cylinder([0.0, 0.0, 0.0], 3.0, 5.0).unwrap();
+        let o = order(&b);
+        let wall = face(&b, &o, |bx| bx.max().z > 4.0 && bx.min().z < 1.0);
+        let cut = crate::split::Tool {
+            surface: solidcore_record::brep::Surface::Plane {
+                origin: [1.0, 0.0, 0.0],
+                u_axis: [0.0, 1.0, 0.0],
+                v_axis: [0.0, 0.0, 1.0],
+            },
+            domain: [[-4.0, 4.0], [-1.0, 6.0]],
+        };
+        let (b, _) = crate::split::split_faces(&b, &o, &[wall], &[cut])
+            .unwrap()
+            .unwrap();
+        let k = solidcore::Kernel::default();
+        let mut brep = b.lock();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut joined = 0;
+        let mut kept_apart = 0;
+        for f in solidcore::topology::brep::p1::faces(&brep, None).unwrap() {
+            for e in solidcore::topology::face::p4::edges(&brep, f, None, false, None).unwrap() {
+                let faces = solidcore::topology::edge::faces(&brep, e, None).unwrap();
+                let [x, y] = faces.as_slice() else { continue };
+                if x == y || !seen.insert(format!("{e:?}")) {
+                    continue;
+                }
+                if solidcore::topology::edge::joins_faces_across_a_seam(&k, &mut brep, e, *x, *y)
+                    .unwrap()
+                {
+                    joined += 1;
+                } else {
+                    kept_apart += 1;
+                }
+            }
+        }
+        // the splitter cut the wall at its stored seam as well: that one edge joins; the
+        // two cuts and the cap rims do not
+        assert_eq!(joined, 1);
+        assert!(kept_apart >= 2);
+    }
+
     /// A 60 x 60 x 5 plate with two through holes of radius 3, their axes 3 apart (x = 15 and
     /// x = 18, y = 30). The second hole's wall is the arc the first leaves, with the second's
     /// seam inside it: the kernel holds it as two faces, one each side of the seam.

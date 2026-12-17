@@ -2260,7 +2260,7 @@ fn covered_seam_span(lines: &[Curve; 2], direction: SurfParamType) -> Option<(f6
 /// Whole-curve identity in parameter space. A line has a constant coordinate;
 /// every homogeneous control coefficient of a rational trim satisfies X = c W
 /// (or Y = c W). Expansion arithmetic proves the equality without rounding it.
-fn trim_on_seam(trim: &Curve, direction: SurfParamType, fixed: f64) -> bool {
+pub(crate) fn trim_on_seam(trim: &Curve, direction: SurfParamType, fixed: f64) -> bool {
     let axis = usize::from(direction != SurfParamType::U);
     trim_has_constant_coordinate(trim, axis, fixed)
 }
