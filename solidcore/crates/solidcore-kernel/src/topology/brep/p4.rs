@@ -118,8 +118,10 @@ use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::query::face::p2 as query_face2;
-use crate::surface::surface::assert_valid::{fails_internal_pole_test, fails_net_fold_test};
-use crate::surface::surface::SurfaceKind;
+use crate::surface::surface::assert_valid::{
+    fails_internal_pole_test, fails_net_fold_test, opposite_boundaries_coincide, surface_approx_tol,
+};
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p1::{self as brep1, LockBrepBox};
 use crate::topology::brep::p2::{self as brep2, NotifyArg};
 use crate::topology::edge::{self, NotifyEnv};
@@ -2393,6 +2395,7 @@ pub fn shrink_geometry(k: &Kernel, b: &mut Brep) -> Result<()> {
                 }
             }
         }
+        keep_plane_strip_boundaries_apart(k, surface, &surf_domain, &mut min, &mut max)?;
         let new_domain = Extent2d::from_points(min, max);
         face2::set_uv_domain(b, f, &new_domain)?;
     }
@@ -2423,6 +2426,55 @@ pub fn shrink_geometry(k: &Kernel, b: &mut Brep) -> Result<()> {
         if let Some(c) = b.edge_mut(e)?.curve.as_mut() {
             // may snap ivl by tol to existing knots
             c.trim(k, &mut ivl, TrimMode::Notify)?;
+        }
+    }
+    Ok(())
+}
+
+/// (not upstream, solidcraft#32125) A plane that [`shrink_geometry`] would trim to a face
+/// narrower than the intersection tolerance in one direction keeps its own bounds in that
+/// direction. Trimmed to such a face, its opposite natural boundaries are two parallel
+/// lines within the tolerance of each other, which `SmSurface` test #6 reads as a closure
+/// without a seam and refuses ([`opposite_boundaries_coincide`]); the face itself, with its
+/// edges a tolerance apart or more, passes its own tests. A closed shell's sealed cavity two
+/// tolerances thick has four such side faces: whether the trimmed width came out just over
+/// or just under the tolerance went by the rounding of the block's placement, so the same
+/// cavity was kept at one corner and refused at another. The surface trimmed to `min`..`max`
+/// is tested as the check tests it; a direction it fails in where the untrimmed plane passes
+/// is given back the plane's bounds from `surf_domain`. The face only gains surface; its
+/// trims stay as they are. Other kinds of surface are left as upstream trims them.
+///
+/// # Errors
+///
+/// Those of the surface's copy, the boundary test and the approximation tolerance.
+fn keep_plane_strip_boundaries_apart(
+    k: &Kernel,
+    surface: &Surface,
+    surf_domain: &Extent2d,
+    min: &mut Point2,
+    max: &mut Point2,
+) -> Result<()> {
+    if !matches!(surface.kind(), SurfaceKind::Plane(_)) {
+        return Ok(());
+    }
+    let mut domain = surf_domain.intersect(&Extent2d::from_points(*min, *max))?;
+    if surf_domain.are_equal(&domain, EFF_ZERO) {
+        return Ok(());
+    }
+    let mut trimmed = surface.copy(k)?;
+    if ignored(trimmed.trim_with_domain(k, &mut domain))?.is_none() {
+        return Ok(());
+    }
+    let a_tol = surface_approx_tol(k, surface)?;
+    for dir in [SurfParamType::U, SurfParamType::V] {
+        if opposite_boundaries_coincide(k, &trimmed, dir, a_tol)? == Some(true)
+            && opposite_boundaries_coincide(k, surface, dir, a_tol)? == Some(false)
+        {
+            if dir == SurfParamType::U {
+                (min.x, max.x) = (surf_domain.min().x, surf_domain.max().x);
+            } else {
+                (min.y, max.y) = (surf_domain.min().y, surf_domain.max().y);
+            }
         }
     }
     Ok(())
@@ -2754,7 +2806,7 @@ mod tests {
             crate::topology::brep::p8::create_face_from_surface(
                 &mut k,
                 &mut b,
-                Some(crate::surface::surface::Surface::from(plane)),
+                Some(Surface::from(plane)),
                 &domain,
                 &mut fenv,
             )
