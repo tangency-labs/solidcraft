@@ -342,15 +342,24 @@ pub fn frames(body: &Body, face: usize, chain: &Chain, leave: Vec3, count: usize
     let line = ChainLine::of(body, chain)?;
     let stations = line.stations(count, 0.0, false)?;
     let r = body.record();
-    frames_on(r, &vec![face; chain.len()], &stations, &line, Leave::Along(leave))
+    frames_on(r, &vec![face; chain.len()], &stations, &line, Leave::Along(leave), &[])
 }
 
 /// The frames at `stations` (on `line`), each read on the support face of its own edge (`faces`, faces of `r`, one per chain edge): a
 /// chain may run along the boundaries of several faces, a tube's rim along the halves of its wall.
 /// A station on the vertex where two of those faces meet sits at a corner of one face's
 /// parameters, where the shape may not be readable along the leave direction; it is then read on
-/// the other face, which holds the same point.
-fn frames_on(r: &Brep, faces: &[usize], stations: &[Station], line: &ChainLine, leave: Leave) -> Result<Vec<Frame>> {
+/// the other face, which holds the same point. A station with a section (`sections`, by index:
+/// the normal of its section plane and the way to the other side) leaves within the plane
+/// through it ([`section_leave`]), else as `leave` says.
+fn frames_on(
+    r: &Brep,
+    faces: &[usize],
+    stations: &[Station],
+    line: &ChainLine,
+    leave: Leave,
+    sections: &[(Vec3, Vec3)],
+) -> Result<Vec<Frame>> {
     let (Leave::Along(direction) | Leave::Across(direction)) = leave;
     let direction =
         direction.normalized().filter(|l| l.is_finite()).ok_or_else(|| KernelError::Invalid("the leave direction must be a finite vector".into()))?;
@@ -364,8 +373,9 @@ fn frames_on(r: &Brep, faces: &[usize], stations: &[Station], line: &ChainLine, 
     // another surface).
     let mut supports: Vec<(usize, Support, Walk)> = Vec::new();
     let mut out = Vec::with_capacity(stations.len());
-    'stations: for station in stations {
+    'stations: for (k, station) in stations.iter().enumerate() {
         let Station { p, edge, .. } = station;
+        let section = sections.get(k).copied();
         let tangent = match leave {
             Leave::Along(_) => None,
             Leave::Across(_) => Some(line.tangent(station)?),
@@ -373,6 +383,9 @@ fn frames_on(r: &Brep, faces: &[usize], stations: &[Station], line: &ChainLine, 
         let along = |n: Vec3| -> Result<Vec3> {
             let towards = projected(n)?;
             let Some(t) = tangent else { return Ok(towards) };
+            if let Some(w) = section.and_then(|(normal, other)| section_leave(n, normal, t, other)) {
+                return Ok(w);
+            }
             let across = n
                 .cross(t)
                 .normalized()
@@ -960,6 +973,11 @@ const PAIRING_CELLS: usize = 4096;
 /// How fast one chain's arclength may run ahead of the other's, per unit of their mean: 1.2 keeps
 /// each chain moving at least a quarter as fast as the other.
 const PAIRING_SLOPE: f64 = 1.2;
+/// How far either side the chains' directions are averaged for pairing, in gaps between them.
+const SPINE_SPREAD: f64 = 1.5;
+/// A section plane must cross the chain at least this steeply (sin 30 degrees) to set how a
+/// side leaves: flatter, the side leaves square to the chain.
+const SECTION_ACROSS: f64 = 0.5;
 
 /// The square partner on `b` of each point of `a` that has one, as (arclength on `a`, on `b`):
 /// the point of `b` whose chord from it runs square to the two chains' mean direction there.
@@ -989,8 +1007,12 @@ fn square_partners(a: &[Vec3], da: &[Vec3], sa: &[f64], b: &[Vec3], db: &[Vec3],
 /// of the fold. The first points pair, and the last: where one chain runs on past the other, the
 /// pairs swing from square to those ends over three times the overhang. The stations are even in
 /// the longer of the two chains' steps, so neither chain's spacing passes the even one, and each
-/// chain's fractions rise strictly. `None` when the chains do not run side by side.
-fn square_pairs(a: &[Vec3], b: &[Vec3], count: usize) -> Option<Vec<[f64; 2]>> {
+/// chain's fractions rise strictly. "Square" is to the chains' directions averaged over
+/// [`SPINE_SPREAD`] gaps either side ([`smoothed`]): through a bend the pairs turn as a fan over
+/// the bend and about a gap beyond it, not all at once inside it. With the pairs comes each one's
+/// spine, the mean of those averaged directions, which its section plane runs square to.
+/// `None` when the chains do not run side by side.
+fn square_pairs(a: &[Vec3], b: &[Vec3], count: usize) -> Option<(Vec<[f64; 2]>, Vec<Vec3>)> {
     let along = |p: &[Vec3]| -> Vec<f64> {
         std::iter::once(0.0)
             .chain(p.windows(2).scan(0.0, |s, w| {
@@ -1008,6 +1030,11 @@ fn square_pairs(a: &[Vec3], b: &[Vec3], count: usize) -> Option<Vec<[f64; 2]>> {
     if count < 2 || !(la > 0.0 && lb > 0.0) {
         return None;
     }
+    let mut chords: Vec<f64> =
+        square_partners(a, &da, &sa, b, &db, &sb).into_iter().filter_map(|(s, t)| Some(point_at(a, &sa, s)?.dist(point_at(b, &sb, t)?))).collect();
+    chords.sort_by(f64::total_cmp);
+    let gap = *chords.get(chords.len() / 2)?;
+    let (da, db) = (smoothed(&da, &sa, SPINE_SPREAD * gap)?, smoothed(&db, &sb, SPINE_SPREAD * gap)?);
     // Square partners found from both chains, as (mean arclength, how far `b`'s arclength runs
     // ahead of `a`'s): a fold shows as several values at one mean.
     let mut square: Vec<(f64, f64)> = square_partners(a, &da, &sa, b, &db, &sb)
@@ -1083,6 +1110,7 @@ fn square_pairs(a: &[Vec3], b: &[Vec3], count: usize) -> Option<Vec<[f64; 2]>> {
         .collect();
     let longest = *w.last()?;
     let mut out = Vec::with_capacity(count);
+    let mut spine = Vec::with_capacity(count);
     let (mut prev_s, mut prev_t) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
     for i in 0..count {
         let target = longest * i as f64 / (count - 1) as f64;
@@ -1102,8 +1130,49 @@ fn square_pairs(a: &[Vec3], b: &[Vec3], count: usize) -> Option<Vec<[f64; 2]>> {
         }
         (prev_s, prev_t) = (s, t);
         out.push([s / la, t / lb]);
+        spine.push((point_at(&da, &sa, s)? + point_at(&db, &sb, t)?).normalized()?);
     }
-    Some(out)
+    Some((out, spine))
+}
+
+/// The point at arclength `s` along the polyline `p` whose points lie at arclengths `at`.
+fn point_at(p: &[Vec3], at: &[f64], s: f64) -> Option<Vec3> {
+    let k = at.partition_point(|x| *x < s).clamp(1, p.len().max(2) - 1);
+    let (&s0, &s1, &p0, &p1) = (at.get(k - 1)?, at.get(k)?, p.get(k - 1)?, p.get(k)?);
+    let f = if s1 > s0 { ((s - s0) / (s1 - s0)).clamp(0.0, 1.0) } else { 0.0 };
+    Some(p0 + (p1 - p0) * f)
+}
+
+/// Each of the directions `d` (at arclengths `at`) averaged with those within `reach` of it,
+/// weighed down linearly with the distance.
+fn smoothed(d: &[Vec3], at: &[f64], reach: f64) -> Option<Vec<Vec3>> {
+    if !(reach > 0.0) {
+        return Some(d.to_vec());
+    }
+    let (mut lo, mut hi) = (0, 0);
+    at.iter()
+        .map(|&x| {
+            while at.get(lo).is_some_and(|y| *y < x - reach) {
+                lo += 1;
+            }
+            while at.get(hi).is_some_and(|y| *y <= x + reach) {
+                hi += 1;
+            }
+            (lo..hi).filter_map(|k| Some(*d.get(k)? * (1.0 - (at.get(k)? - x).abs() / reach))).fold(Vec3::ZERO, |sum, v| sum + v).normalized()
+        })
+        .collect()
+}
+
+/// How a side leaves its face (unit normal `n`) within the section plane `normal`: along the
+/// line the face's tangent plane shares with it, on the side `other` points to. `None` when the
+/// section plane lies within 30 degrees of the chain's direction `tangent`, where that line
+/// would run nearly along the chain.
+fn section_leave(n: Vec3, normal: Vec3, tangent: Vec3, other: Vec3) -> Option<Vec3> {
+    if tangent.dot(normal).abs() < SECTION_ACROSS {
+        return None;
+    }
+    let w = n.cross(normal).normalized()?;
+    Some(if w.dot(other) < 0.0 { w * -1.0 } else { w })
 }
 
 /// A blend surface between two picked edge chains of two bodies: the surfaces the blend leaves
@@ -1111,7 +1180,10 @@ fn square_pairs(a: &[Vec3], b: &[Vec3], count: usize) -> Option<Vec<[f64; 2]>> {
 /// side repeats that surface up to its requested continuity. Each side leaves its face square to
 /// the chain, on the side towards the other chain, so the blend carries the face on past its edge
 /// and its ends meet faces that run square to the chains without a corner. Two open chains pair
-/// their stations square across (`square_pairs`), end to end, unless `align` leans them. Two closed chains blend station to
+/// their stations square across a spine averaged over a few gaps (`square_pairs`), end to end,
+/// unless `align` leans them; each side of such a station leaves its face within the plane square
+/// to that spine (`section_leave`), so a cross-section paired square lies in one plane, and
+/// through a bend the cross-sections turn as a fan. Two closed chains blend station to
 /// station from their seams — `seam` (a point on each chain) when given, otherwise the pairing
 /// that keeps the blend from twisting; a closed chain does not blend to an open one.
 /// `align` sets the direction each side leaves in instead (points in world space, projected into
@@ -1169,20 +1241,24 @@ pub fn blend_between(
         Some((points(&line_a, backwards_a)?, points(&line_b, backwards_b)?, backwards_b))
     };
     let build = |count: usize| -> Result<(Body, f64)> {
-        let pairs = square.as_ref().and_then(|(pa, pb, backwards_b)| square_pairs(pa, pb, count).map(|pairs| (pairs, *backwards_b)));
-        let (stations_a, stations_b) = match pairs {
-            Some((pairs, backwards_b)) => (
+        let pairs = square.as_ref().and_then(|(pa, pb, backwards_b)| square_pairs(pa, pb, count).map(|(pairs, spine)| (pairs, spine, *backwards_b)));
+        let (stations_a, stations_b, spine) = match pairs {
+            Some((pairs, spine, backwards_b)) => (
                 line_a.stations_at(&pairs.iter().map(|[f, _]| *f).collect::<Vec<_>>(), backwards_a)?,
                 line_b.stations_at(&pairs.iter().map(|[_, f]| *f).collect::<Vec<_>>(), backwards_b)?,
+                spine,
             ),
             None => {
                 let stations_a = line_a.stations(count, start_a, backwards_a)?;
                 let stations_b = pair_with(&stations_a, &line_b, seam_b)?;
-                (stations_a, stations_b)
+                (stations_a, stations_b, Vec::new())
             }
         };
-        let frames_a = frames_on(record_a, &faces_a, &stations_a, &line_a, leave(leave_a))?;
-        let frames_b = frames_on(record_b, &faces_b, &stations_b, &line_b, leave(leave_b))?;
+        let sections = |sign: f64| -> Vec<(Vec3, Vec3)> {
+            spine.iter().zip(stations_a.iter().zip(&stations_b)).map(|(s, (p, q))| (*s, (q.p - p.p) * sign)).collect()
+        };
+        let frames_a = frames_on(record_a, &faces_a, &stations_a, &line_a, leave(leave_a), &sections(1.0))?;
+        let frames_b = frames_on(record_b, &faces_b, &stations_b, &line_b, leave(leave_b), &sections(-1.0))?;
         let made = bridge_round(&frames_a, &frames_b, orders, crown, line_a.closed)?;
         let gap = boundary_gap(&made, &line_a, false, count)?.max(boundary_gap(&made, &line_b, true, count)?);
         Ok((made, gap))

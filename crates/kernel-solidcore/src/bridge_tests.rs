@@ -578,7 +578,7 @@ fn square_pairs_meet_straight_across_and_pin_the_ends() {
     let a = path(2049, |f| Vec3::new(100.0 * f, 0.0, 0.0));
     let b = path(2049, |f| Vec3::new(-5.0 + 103.0 * f, 3.0, 0.0));
     for (a, b) in [(&a, &b), (&b, &a)] {
-        let pairs = square_pairs(a, b, 41).unwrap();
+        let pairs = square_pairs(a, b, 41).unwrap().0;
         assert_eq!((pairs[0], pairs[40]), ([0.0, 0.0], [1.0, 1.0]), "the ends pair");
         assert!(pairs.windows(2).all(|w| w[1][0] > w[0][0] && w[1][1] > w[0][1]), "both chains' fractions rise strictly: {pairs:?}");
         let total = 0.5 * (100.0 + 103.0);
@@ -590,22 +590,75 @@ fn square_pairs_meet_straight_across_and_pin_the_ends() {
     }
 }
 
-#[test]
-fn square_pairs_meet_a_step_on_one_side_straight_across() {
-    // A line, and beside it 3 away one that climbs 2 between x = 40 and 44: the climbing chain is
-    // longer, so equal fractions pair points that drift apart along x after the step. Square
-    // pairs stay square across it.
+/// A line, and 3 beside it one that climbs 2 between x = 40 and 44.
+fn line_and_step() -> (Vec<Vec3>, Vec<Vec3>) {
     let a = path(2049, |f| Vec3::new(100.0 * f, 0.0, 0.0));
     let b = path(2049, |f| {
         let x = 100.0 * f;
         let u = ((x - 40.0) / 4.0).clamp(0.0, 1.0);
         Vec3::new(x, 3.0, 2.0 * u * u * (3.0 - 2.0 * u))
     });
-    let worst = |pairs: &[[f64; 2]]| leans(&a, &b, pairs).iter().map(|(_, l)| *l).fold(0.0f64, f64::max);
+    (a, b)
+}
+
+/// Each pair's chord direction, with where it starts along the first chain.
+fn chords(a: &[Vec3], b: &[Vec3], pairs: &[[f64; 2]]) -> Vec<(f64, Vec3)> {
+    pairs.iter().map(|[fa, fb]| (along_polyline(a, *fa).0.x, (along_polyline(b, *fb).0 - along_polyline(a, *fa).0).normalized().unwrap())).collect()
+}
+
+#[test]
+fn square_pairs_turn_as_a_fan_through_a_step_on_one_side() {
+    // The climbing chain is longer, so equal fractions pair points that drift apart along x after
+    // the step. Square pairs meet straight across clear of it, each chord square to its spine.
+    // The spine (the section planes' normal, averaged over 1.5 gaps either side) tilts over
+    // several stations, starting before the climb and ending after it; the chords lean only once
+    // the second chain has climbed, under 1.5 degrees more from one station to the next.
+    let (a, b) = line_and_step();
     let even: Vec<[f64; 2]> = (0..161).map(|i| [i as f64 / 160.0; 2]).collect();
-    let square = square_pairs(&a, &b, 161).unwrap();
+    let worst = |pairs: &[[f64; 2]]| leans(&a, &b, pairs).iter().map(|(_, l)| *l).fold(0.0f64, f64::max);
     assert!(worst(&even) > 2.0, "equal fractions lean after the step: {}°", worst(&even));
-    assert!(worst(&square) < 0.5, "square pairs: {}°", worst(&square));
+    let (pairs, spine) = square_pairs(&a, &b, 161).unwrap();
+    let chords = chords(&a, &b, &pairs);
+    for ((x, c), s) in chords.iter().zip(&spine) {
+        assert!(c.dot(*s).abs() < 0.02, "at x = {x} the chord runs square to its spine: {}", c.dot(*s));
+        if (x - 42.0).abs() > 9.0 {
+            assert!(c.x.abs() < 1e-6 && s.z.abs() < 1e-6, "straight across at x = {x}: chord {c:?}, spine {s:?}");
+        }
+    }
+    let tilted = |lo: f64, hi: f64| chords.iter().zip(&spine).any(|((x, _), s)| *x > lo && *x < hi && s.z.abs() > 1e-3);
+    assert!(tilted(36.0, 40.0) && tilted(44.0, 48.0), "the spine tilts before and after the climb: {spine:?}");
+    let turn = |p: Vec3, q: Vec3| p.dot(q).clamp(-1.0, 1.0).det_acos().to_degrees();
+    let most = spine.iter().map(|s| turn(*s, Vec3::X)).fold(0.0f64, f64::max);
+    assert!(most > 5.0, "the spine tilts {most}°");
+    let lean = |c: Vec3| c.x.clamp(-1.0, 1.0).det_asin().to_degrees();
+    for (w, s) in chords.windows(2).zip(spine.windows(2)) {
+        assert!((lean(w[0].1) - lean(w[1].1)).abs() < 1.5, "neighbouring chords at x = {} lean {}° and {}°", w[0].0, lean(w[0].1), lean(w[1].1));
+        assert!(turn(s[0], s[1]) < 0.25 * most, "neighbouring spines at x = {} turn {}° of {most}°", w[0].0, turn(s[0], s[1]));
+    }
+}
+
+#[test]
+fn a_section_leaves_both_faces_within_its_plane() {
+    // One face climbs along y at 37 degrees, the other is flat; the chord crosses 2.4 in x and
+    // drops 4 to the flat one, square to the mean of the two directions. The section plane square
+    // to that mean holds the chord and meets both chains equally far off square; each side leaves its face within it, towards the other,
+    // so the cross-section's four control points lie in one plane. A section plane within 30
+    // degrees of a chain's direction leaves that side square to its chain instead.
+    let (c, s) = (0.8, 0.6);
+    let (ta, na, tb, nb) = (Vec3::new(0.0, c, s), Vec3::new(0.0, -s, c), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+    let chord = Vec3::new(2.4, 4.0 * s / (1.0 + c), -4.0);
+    let normal = (ta + tb).normalized().unwrap();
+    assert!(chord.dot(normal).abs() < 1e-12, "the plane holds the chord");
+    assert!((chord.dot(ta).abs() - chord.dot(tb).abs()).abs() < 1e-12, "both off square alike");
+    let la = section_leave(na, normal, ta, chord).unwrap();
+    let lb = section_leave(nb, normal, tb, chord * -1.0).unwrap();
+    for (l, n, towards) in [(la, na, chord), (lb, nb, chord * -1.0)] {
+        assert!(l.dot(n).abs() < 1e-12 && l.dot(normal).abs() < 1e-12 && l.dot(towards) > 0.0, "{l:?} in the face and the plane, towards the other");
+    }
+    let (p1, p2) = (la, chord + lb);
+    assert!(p2.dot(p1.cross(chord)).abs() < 1e-12, "the control points P0 = 0, {p1:?}, {p2:?}, P3 = {chord:?} lie in one plane");
+    let shallow = Vec3::new(0.0, 0.3, 1.0).normalized().unwrap();
+    assert!(section_leave(nb, shallow, tb, chord).is_none(), "a plane 17 degrees off the chain leaves square to it");
 }
 
 #[test]
@@ -640,14 +693,14 @@ fn square_pairs_keep_both_chains_moving_through_a_fold() {
     // Beside a line, one 3 away that climbs 2 over 1: tighter than the gap, so a point near the
     // climb has up to four square partners. The pairs run through the middle of the fold with each
     // chain moving at least a quarter as fast as the other, never standing still, and straight
-    // across 2 either side of it.
+    // across clear of the spine's averaging (1.5 gaps) either side of it.
     let a = path(2049, |f| Vec3::new(100.0 * f, 0.0, 0.0));
     let b = path(2049, |f| {
         let x = 100.0 * f;
         let u = (x - 40.0).clamp(0.0, 1.0);
         Vec3::new(x, 3.0, 2.0 * u * u * (3.0 - 2.0 * u))
     });
-    let pairs = square_pairs(&a, &b, 161).unwrap();
+    let pairs = square_pairs(&a, &b, 161).unwrap().0;
     let length = |p: &[Vec3]| p.windows(2).map(|w| w[0].dist(w[1])).sum::<f64>();
     let (la, lb) = (length(&a), length(&b));
     for w in pairs.windows(2) {
@@ -656,7 +709,7 @@ fn square_pairs_keep_both_chains_moving_through_a_fold() {
     }
     for ((_, lean), [fa, _]) in leans(&a, &b, &pairs).iter().zip(&pairs) {
         let x = 100.0 * fa;
-        let most = if (x - 40.5).abs() > 2.5 { 1e-6 } else { 15.0 };
+        let most = if (x - 40.5).abs() > 7.0 { 1e-6 } else { 20.0 };
         assert!(*lean < most, "at x = {x}: {lean}° off square");
     }
 }
