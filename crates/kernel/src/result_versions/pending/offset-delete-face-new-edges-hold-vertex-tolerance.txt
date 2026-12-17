@@ -1,0 +1,1 @@
+offset: Delete Face's new edges take the tolerance of the vertices they join, so a strip between faces joined within their tolerance heals (#34472)
