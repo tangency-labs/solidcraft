@@ -615,8 +615,8 @@ touch different files and can go side by side.
 
 1. **Taken, open as #20684.** A hole or notch drawn under a bend is cut on through the bend.
 2. **Taken, open as #34206.** The rest of `Sheet.cuts` moves into the panels' outlines.
-3. **Taken.** A countersink is kept only where its faces carry a countersunk Hole's `csink` role.
-   Any other cone is shadowed through.
+3. **Taken.** A countersink is kept only where its faces carry a countersunk Hole's `csink` or
+   `far_csink` role. Any other cone is shadowed through.
 4. **Taken.** A cut that stops inside the thickness is shadowed through. A recess comes only from
    Convert's picked engravings. Saved designs whose cuts made a recess rebuild with the shadow and
    say so.
@@ -654,8 +654,8 @@ touch different files and can go side by side.
     new panels, build. Nothing changes result; two or three changes, by group of branches. Where
     routes disagree today (Tab, Perforate and CornerJoin on a sheet laid flat, Perforate taking the
     newest sheet), each fix is a change of its own.
-18. **Taken.** Converted panels keyed by face name, not index, with an upgrade tested from a saved
-    file. Stands alone.
+18. **Taken, open as #34323.** Converted panels keyed by face name, not index, with an upgrade
+    tested from a saved file. Stands alone.
 19. [#34190][34190] Reliefs onto their bends. Nothing changes result.
 20. [#34191][34191] Beads onto their panels. Nothing changes result.
 21. [#34192][34192] The naming history (`recipes`, `sketch_curves`, `converted_boundaries`,
