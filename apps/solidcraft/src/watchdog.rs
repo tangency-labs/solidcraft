@@ -849,10 +849,10 @@ mod tests {
     #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn a_ctrl_c_that_reaches_app_and_watchdog_lets_a_slow_close_finish() {
-        let stop = stop();
+        let quit = stop();
         let watcher = {
-            let stop = stop.clone();
-            std::thread::spawn(move || watch("slow-quit", "slow_quit", &stop))
+            let quit = quit.clone();
+            std::thread::spawn(move || watch("slow-quit", "slow_quit", &quit))
         };
         let dir = std::env::temp_dir().join(format!("solidcraft-watchdog-slow-quit-{}", std::process::id()));
         let ready = || std::fs::read_to_string(dir.join("out.txt")).is_ok_and(|l| l.contains("ready"));
@@ -863,10 +863,10 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         assert!(ready(), "the fake app started");
-        let pid = stop.child.lock().unwrap().as_ref().unwrap().0;
+        let pid = quit.child.lock().unwrap().as_ref().unwrap().0;
         let pid = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
         rustix::process::kill_process(pid, rustix::process::Signal::INT).unwrap();
-        stop.received(signal_hook::consts::SIGINT);
+        quit.received(signal_hook::consts::SIGINT);
         let (code, log, starts) = watcher.join().unwrap();
         assert_eq!((code, starts), (Some(0), 1), "{log:?}");
         assert_eq!(log.last().map(String::as_str), Some("closed"), "{log:?}");
