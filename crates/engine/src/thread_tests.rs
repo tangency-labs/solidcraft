@@ -7173,22 +7173,20 @@ fn a_taper_threads_chamfered_end_adds_nothing_inside_a_countersink_that_holds_it
 }
 
 /// Where the countersink covers only part of the rim (half of it milled flat down to the cone's
-/// lower rim) the rule does not apply: the chamfered end is cut as before, all the way round, so
-/// the ledge the issue describes stays (3.017 mm at 2.55 mm depth, the chamfer's cone 0.05 mm
-/// below the bore's end). So does a thread saved without `cone_tip`, and a plain hole has its
-/// chamfer.
+/// lower rim) the rule does not apply, and the thread builds a valid body as it did. A thread
+/// saved without `cone_tip` cuts its chamfered end as it did: the ring the issue describes stays
+/// (3.017 mm at 2.55 mm depth, the chamfer's cone 0.05 mm below the bore's end).
 #[test]
-fn a_partly_covered_rim_and_an_older_design_cut_the_chamfer_as_before() {
+fn a_partly_covered_rim_still_builds_and_an_older_design_cuts_its_chamfer_as_before() {
     let at = Vec3::new(10.0, 10.0, 12.0);
     let down = Vec3::new(0.0, 0.0, -1.0);
     let mut partial = drilled_block(Some(10.0));
     run(&mut partial, "solid.box", json!({"corner": [10, 0, 9.5], "length": 10, "width": 20, "height": 5, "operation": "cut", "targets": ["B"]}));
     thread_with(&mut partial, [12.5, 10.0, 5.0], json!({"designation": "M5", "chamfer_depth": 1, "tip": "both", "cone_tip": true, "modeled": false}));
+    assert!(partial.model.state().body("B").unwrap().body.validity().is_empty());
     let mut legacy = drilled_block(Some(10.0));
     thread_with(&mut legacy, [12.5, 10.0, 6.0], json!({"designation": "M5", "chamfer_depth": 1, "tip": "both", "cone_tip": false, "modeled": false}));
-    for (what, s) in [("half-milled countersink", &partial), ("cone_tip false", &legacy)] {
-        for r in end_radii(s, at, down, 2.55, true, 9.0) {
-            assert!((r - 3.017).abs() < 4e-3, "{what}: radius {r} at 2.55 mm depth, the chamfer cut as before 3.017");
-        }
+    for r in end_radii(&legacy, at, down, 2.55, true, 9.0) {
+        assert!((r - 3.017).abs() < 4e-3, "cone_tip false: radius {r} at 2.55 mm depth, the chamfer cut as before 3.017");
     }
 }

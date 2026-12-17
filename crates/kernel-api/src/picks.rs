@@ -21,7 +21,8 @@ pub struct EndOpening {
     /// How fast the cone's radius changes along the axis: the tangent of its angle to it.
     pub slope: f64,
     /// Where the outer rim lies on a flat face square to the axis with air beyond it: the radius
-    /// that face stays flat out to (`f64::INFINITY` for a free end). `None` where it does not (the
+    /// that face stays flat out to, by its coaxial circles beyond the rim only (a straight edge or
+    /// a step wall nearer the axis is not seen; `f64::INFINITY` for a free end). `None` where it does not (the
     /// part goes on past the rim, the face is slanted or curved, or another cone follows).
     pub flat_to: Option<f64>,
 }

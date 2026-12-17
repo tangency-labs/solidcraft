@@ -2059,12 +2059,12 @@ fn with_openings(body: &Body, t: &ThreadInfo, span: (f64, f64), radius: f64, tip
     let k = *t.axis;
     tips.into_iter()
         .map(|end| {
-            // asked at the face's own end (where its countersink's lower rim is), which the
-            // thread's end (an eased or shifted one, or the face's far side) need not be
-            let at_start = end.at == t.start;
-            let (face_end, lift) = if at_start { (span.0, end.at - span.0) } else { (span.1, span.1 - end.at) };
+            // Asked at the face's own end, where its countersink's lower rim lies: a tip is cut
+            // only at a free end, which the thread reaches within a thousandth of a pitch of it,
+            // and the query's tolerance can be tighter than that.
+            let face_end = if end.at == t.start { span.0 } else { span.1 };
             let opening = kernel::end_opening(body, t.axis_point + k * face_end, end.out_dir, radius, t.internal);
-            TipEnd { opening, lift, ..end }
+            TipEnd { opening, ..end }
         })
         .collect()
 }
@@ -2183,7 +2183,6 @@ fn tip_ends(
             crest_slope: if length > 0.0 { (major(1 - side) - here) / (2.0 * length) } else { 0.0 },
             slope: a.det_tan(),
             opening: None,
-            lift: 0.0,
         });
     }
     if !any_free {
@@ -2214,8 +2213,6 @@ struct TipEnd {
     slope: f64,
     /// The cone the end already runs out into, where the model has one ([`with_openings`]).
     opening: Option<kernel::EndOpening>,
-    /// How far out along the axis the threaded face's own end lies from `at`, where `opening` was asked.
-    lift: f64,
 }
 
 /// What a chamfered end comes to ([`TipEnd::entry`]).
@@ -2236,13 +2233,14 @@ impl TipEnd {
     /// of that plane and the profile is the wider of the two at each depth, with no step. Where
     /// the chamfer is nowhere wider (a hole) or narrower (a shaft) than the existing cone it cuts
     /// nothing. The outer rim must lie on a flat face with air beyond it, flat as far as the
-    /// chamfer's foot (and its margin) reaches; otherwise (the part goes on past the rim, a
+    /// chamfer's foot (and its margin) reaches by the coaxial circles on that face (a straight edge
+    /// or a step wall nearer the axis is not seen); otherwise (the part goes on past the rim, a
     /// slanted or curved face, another cone) the existing cone is kept as it is. The wall's
     /// length and a taper's crest are taken at that plane.
     fn entry(&self, t: &ThreadInfo, radius: f64, modelled: bool) -> Entry {
         let Some(open) = self.opening else { return self.shared(t, radius, modelled).map_or(Entry::Nothing, Entry::Chamfer) };
         // the outer rim's plane out from the end the chamfer is measured from
-        let out = open.rise + self.lift;
+        let out = open.rise;
         let along = if modelled { self.crest_slope * out } else { 0.0 };
         let moved = TipEnd {
             at: self.at,
@@ -2254,7 +2252,6 @@ impl TipEnd {
             crest_slope: self.crest_slope,
             slope: self.slope,
             opening: None,
-            lift: 0.0,
         };
         let Some(mut chamfer) = moved.shared(t, radius, modelled) else { return Entry::Nothing };
         let (side, wide) = if t.internal { (1.0, chamfer.radius + chamfer.distance) } else { (-1.0, chamfer.radius - chamfer.distance) };
