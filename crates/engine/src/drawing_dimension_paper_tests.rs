@@ -311,11 +311,11 @@ fn every_link_of_a_set_has_its_own_first_and_second_end() {
 fn a_diameters_first_end_is_the_rim_nearest_its_text() {
     let points = [[0.0, 0.0], [20.0, 0.0], [-20.0, 0.0], [20.0, 0.0]];
     let centre = view_at("1:1").to_paper(Vec3::new(0.0, 0.0, 0.0));
-    let across = ended(DimensionKind::Radial { edge: edge(), diameter: true }, &points, 0.0, &[]);
+    let across = ended(DimensionKind::Radial { edge: edge(), diameter: true, linear: None }, &points, 0.0, &[]);
     let (first, second) = (tips_at(&across, LineEnd::First), tips_at(&across, LineEnd::Second));
     assert_eq!((first.len(), second.len()), (1, 1));
     assert!(first[0].x > centre.x && second[0].x < centre.x, "an unplaced text is up and to the right: {first:?} {second:?}");
-    let radius = ended(DimensionKind::Radial { edge: edge(), diameter: false }, &points, 0.0, &[]);
+    let radius = ended(DimensionKind::Radial { edge: edge(), diameter: false, linear: None }, &points, 0.0, &[]);
     assert_eq!((tips_at(&radius, LineEnd::First).len(), tips_at(&radius, LineEnd::Second).len()), (1, 0));
 }
 
