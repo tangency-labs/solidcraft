@@ -612,6 +612,9 @@ pub struct CadmpegOptions {
     pub root_name: Option<String>,
     /// OpenUSD: each placement of a component placed once is named after the component.
     pub component_names: bool,
+    /// STEP: omit the trailing `:1`, `:2`, ... occurrence index suffix on exported assembly
+    /// occurrence names (#31153).
+    pub omit_instance_suffix: bool,
 }
 
 pub use solidcraft_cadmpeg::{CouplingForm, DecalPlan, OpticsPlan, Simulation, SurfaceMap, SurfacePlan};
