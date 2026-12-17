@@ -2840,7 +2840,8 @@ impl Surface {
                                         if again.on_boundary == Some(true)
                                             && (again.entering_domain != Some(false)
                                                 || again.leaving_domain != Some(false)
-                                                || runs_across(k, this, &again, &s_uv_domain)?) => {}
+                                                || runs_across(k, this, &again, &s_uv_domain)?) => {
+                                    }
                                     Ok(_) => start.uv_pd[1] = again.uv_pd[1],
                                     Err(e) if e.is_unported_or_cancelled() => return Err(e),
                                     Err(_) => {}
@@ -5910,7 +5911,7 @@ mod tests {
         assert!(worst.0 <= tol, "{} off the curve at {}", worst.0, worst.1);
     }
 
-    /// A curve that runs exactly along the side `v = 0` and slows to a fifth of its speed at a
+    /// A curve that runs exactly along the side `v = 0` and slows to a tenth of its speed at a
     /// knot, on a surface whose `u` is rescaled so that `|Su| = 2^-19`: nothing runs across the
     /// side whatever the parameters' scale, so the span after the knot takes the tangent ahead
     /// (Otto's case). Kept at the incoming speed, its cubic runs back along itself.
@@ -5918,7 +5919,7 @@ mod tests {
     fn a_drop_slowing_along_the_side_of_a_rescaled_extrusion_takes_the_speed_ahead() {
         use crate::surface::surf_of_extrusion::SurfOfExtrusion;
         let k = Kernel::default();
-        // `|Su| = 2^-19` and curve speeds of `5 * 2^-22` then `2^-22`
+        // `|Su| = 2^-19` and curve speeds of `5 * 2^-22` then `2^-23`
         let a = 524_288.0_f64;
         let slow = 4_194_304.0_f64;
         let points = [0.0, 3.0].map(|x| Point3::new(x, 0.0, 0.0));
