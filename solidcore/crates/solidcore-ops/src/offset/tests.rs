@@ -19309,15 +19309,15 @@ fn a_flat_moved_just_to_where_a_face_beside_it_ends_takes_only_its_own_pieces() 
 }
 
 /// (#33705, review) Out past where two side surfaces of the moved flat cross, the cell of the
-/// layer beyond the crossing does not reach the old plane, and the rules tell how it stands,
-/// not a far piece of the same cell that stands beside the flat. Stepped round bars along x,
-/// cut flat at z = -1.59, with a hole along them that parts the flat in two, one part moved out
+/// layer beyond the crossing does not reach the old plane, and has the sides of a piece far on
+/// the other side of the bars that stands beside the flat. Stepped round bars along x, cut flat
+/// at z = -1.59, with a hole along them that parts the flat in two, one part moved out
 /// 0.815660544 to just past where the two bars' cylinders cross (z -2.396). And a round bar and
 /// triangular bars cut flat at -0.36, the part moved out 0.731, past where the triangle's side
-/// crosses the round bar's cylinder (z -0.616). The piece past the crossing stands, and ends at
-/// the step between the bars in a face the step's face beside the flat is not (it faces the
-/// other way): a face not beside the moved ones would be reached, and the move is refused. It
-/// was built without that piece (a sliver of volume and a face missing).
+/// crosses the round bar's cylinder (z -0.616). The other cells tell that the piece past the
+/// crossing stands, the far piece that it does not: the move is refused (the piece would end
+/// at the step in a face that is not beside the moved ones). It was built without that piece
+/// (a sliver of volume and a face missing).
 #[test]
 fn a_flat_moved_out_past_where_its_sides_cross_into_another_face_is_refused() {
     all_fixes();
