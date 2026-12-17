@@ -122,10 +122,9 @@ fn a_pocket_a_tolerance_short_of_a_blocks_side_is_cut_on_both_sides_of_the_toler
         let drop = [0.6, y, 0.25];
         assert!(
             !record.vertices.iter().any(|v| (0..3)
-                .map(|i| (v.point[i] - drop[i]).powi(2))
+                .map(|i| (v.point[i] - drop[i]) * (v.point[i] - drop[i]))
                 .sum::<f64>()
-                .sqrt()
-                < w / 2.0),
+                < w * w / 4.0),
             "w = {w}: the block's top edge is split at y = {y}"
         );
     }
@@ -138,15 +137,17 @@ fn a_pocket_a_tolerance_short_of_a_blocks_side_is_cut_on_both_sides_of_the_toler
     // A wall kept: the block (6 faces, 12 edges, 8 vertices) and the pocket's 5 faces, 12 edges
     // and 8 vertices, its rim an inner loop of the top. Merged into the side: the top a U, the
     // pocket's 4 faces, its rim's 2 outer corners and floor's 2 on the block's top edge and the
-    // side's (V - E + F = 2). An extra split of an edge adds a vertex and an edge to either.
-    let (kept_counts, merged_counts) = ([11, 24, 16], [10, 24, 16]);
+    // side's (V - E + F = 2). An extra split of an edge adds a vertex and an edge to either. At
+    // the tolerance itself the wall is kept and the rim's 2 outer corners, within the tolerance of
+    // the block's top edge, split it: 2 more edges and 2 more vertices.
+    let (kept_counts, merged_counts, split_counts) = ([11, 24, 16], [10, 24, 16], [11, 26, 18]);
     let mut counts = vec![(w, cut.counts().unwrap(), kept_counts)];
-    for (w, kept) in [
-        (0.00001, false),
-        (0.000019999, false),
-        (0.00002, true),
-        (0.00004, true),
-        (0.0001, true),
+    for (w, kept, split) in [
+        (0.00001, false, false),
+        (0.000019999, false, false),
+        (0.00002, true, true),
+        (0.00004, true, false),
+        (0.0001, true, false),
     ] {
         let cut = boolean(
             made([0.0, 0.0, 0.6, 0.4], 0.0, 0.25),
@@ -165,7 +166,11 @@ fn a_pocket_a_tolerance_short_of_a_blocks_side_is_cut_on_both_sides_of_the_toler
             (got - want).abs() <= 1e-12,
             "w = {w}: volume {got:.15} != {want:.15}"
         );
-        let expected = if kept { kept_counts } else { merged_counts };
+        let expected = match (kept, split) {
+            (true, true) => split_counts,
+            (true, false) => kept_counts,
+            (false, _) => merged_counts,
+        };
         counts.push((w, cut.counts().unwrap(), expected));
     }
     assert!(
