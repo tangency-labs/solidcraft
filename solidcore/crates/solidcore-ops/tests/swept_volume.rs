@@ -298,8 +298,8 @@ fn a_square_bar_on_its_edge_swung() {
 /// (the slice truth of tangency-labs/scx's catalogue, `creased-bar-turned-refused`).
 #[test]
 fn a_creased_bar_turned_280_degrees() {
-    let t = degrees(2.0).tan();
-    let (s, c) = degrees(20.0).sin_cos();
+    let t = det::tan(degrees(2.0));
+    let (s, c) = det::sin_cos(degrees(20.0));
     let rectangle = |h: f64| {
         let d = h.abs() * t;
         let corner = |a: f64, b: f64| [a, b * c + h * s, -b * s + h * c];
