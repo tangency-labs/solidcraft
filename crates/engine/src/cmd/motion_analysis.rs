@@ -503,8 +503,8 @@ pub(super) fn interference_within(s: &mut Session, p: &Value, budget: usize, sec
                 }
             }
         }
-        // Placing the meshes is work too, also where nothing comes near.
-        work = work.saturating_add(geometry.vertex_count());
+        // Charge for placing the bodies and checking their bounds even when they are apart.
+        work = work.saturating_add(geometry.placement_work());
         if work > budget {
             truncated = true;
             return Ok(false);

@@ -589,9 +589,9 @@ impl ContactGeometry {
         Ok(self.bounds(s)?.size().len())
     }
 
-    /// How many mesh points are placed for each check.
-    pub(super) fn vertex_count(&self) -> usize {
-        self.bodies.iter().map(|b| b.mesh.positions.len()).fold(0, usize::saturating_add)
+    /// The frame placements and broad-phase pair checks at a motion sample.
+    pub(super) fn placement_work(&self) -> usize {
+        self.bodies.len().saturating_add(self.pairs.len())
     }
 
     /// How many pairs of set members are checked against each other.
