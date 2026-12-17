@@ -4133,6 +4133,94 @@ fn a_box_and_a_cylinder_touching_at_a_rim_point_intersect_to_nothing() {
     }
 }
 
+/// #33591: a tube (bore 7.5, outside 15, z from -27.5 to 0) whose bore's bottom edge has a round
+/// of radius 1, and a box whose side y = 7.5 touches the bore along the line x = 0. The round's
+/// torus (radii 8.5 and 1 about z = -26.5) is a saddle at its inner equator, so that side also
+/// meets the round in two branches that start at P = (0, 7.5, -26.5), the end of the touching
+/// line, at atan √(1/7.5) = 20.1° to the equator. The trace runs through P from one branch to
+/// the other, and both pieces left P along the equator: the hook's control point lay 5.6e-6 off
+/// its branch, past the tolerance 5e-6, though the curve itself only 2.5e-6, so it was not
+/// turned onto the branch. Where the hook stood past the round's domain the split at P was put
+/// back too, P became no vertex, and the boolean was refused (no radial sector); elsewhere the
+/// result had a near kink there, which the check refuses. Which of the two came out changed from
+/// one height of the box to the next.
+///
+/// The section of the common at the bore radius ρ is the box's, 2.5 wide, less its part in the
+/// disc of radius ρ. ρ is 7.5 above the round and 8.5 - cos θ at z = -26.5 - sin θ on it. The
+/// round takes 1 - π/4 of the profile away, its centroid (1/2 - π/4 + 1/3) / (1 - π/4) from the
+/// bore (Pappus).
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operands and closed form, not ops computing geometry
+fn a_box_side_tangent_to_a_bore_where_its_round_starts_joins_cuts_and_intersects() {
+    all_fixes();
+    let tube = || {
+        let corners = [[7.5, 0.0], [15.0, 0.0], [15.0, -27.5], [7.5, -27.5]];
+        let at = |i: usize| [corners[i % 4][0], 0.0, corners[i % 4][1]];
+        let profile: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: at(i),
+                end: at(i + 1),
+            })
+            .collect();
+        let tube = revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], TAU, true).unwrap();
+        let rim = common::edge_at(&tube, [-7.5, 0.0, -27.5]);
+        blend(&tube, Blend::Round, &[rim], &[1.0], &[], Corners::Filled).unwrap();
+        through_record(&tube)
+    };
+    let cut_corner = 1.0 - PI / 4.0;
+    let centroid = (0.5 - PI / 4.0 + 1.0 / 3.0) / cut_corner;
+    let tube_volume = PI * (15.0 * 15.0 - 7.5 * 7.5) * 27.5 - TAU * (7.5 + centroid) * cut_corner;
+    // the disc of radius `rho` over 0..x and y in 5..7.5, odd in x: under y = 7.5 up to where the
+    // circle comes down to it, then under the circle until it reaches y = 5
+    let disc = |rho: f64, x: f64| {
+        let under =
+            |x: f64| 0.5 * (x * (rho * rho - x * x).sqrt() + rho * rho * det::asin(x / rho));
+        let flat = (rho * rho - 7.5 * 7.5).max(0.0).sqrt().min(x.abs());
+        let far = (rho * rho - 25.0).sqrt().min(x.abs());
+        (2.5 * flat + under(far) - under(flat) - 5.0 * (far - flat)).copysign(x)
+    };
+    // the box's corner x and z; it is 10 x 2.5 x 10
+    for (x, z) in [
+        (-7.5_f64, -28.0_f64),
+        (-7.5, -28.5),
+        (-7.5, -27.5),
+        (-7.5, -27.0),
+        (-5.0, -28.0),
+    ] {
+        let section = |rho: f64| 25.0 - disc(rho, x + 10.0) + disc(rho, x);
+        let on_round = |t: f64| section(8.5 - det::cos(t)) * det::cos(t);
+        let deepest = det::asin((-26.5 - z).min(1.0));
+        let shared = section(7.5) * (z + 10.0 + 26.5) + simpson(on_round, 0.0, deepest, 20_000);
+        let block = || through_record(&make_box([x, 5.0, z], [10.0, 2.5, 10.0]).unwrap());
+        for (a, b, op, want) in [
+            (
+                tube(),
+                block(),
+                BooleanOp::Union,
+                tube_volume + 250.0 - shared,
+            ),
+            (tube(), block(), BooleanOp::Subtract, tube_volume - shared),
+            (block(), tube(), BooleanOp::Subtract, 250.0 - shared),
+            (tube(), block(), BooleanOp::Intersect, shared),
+        ] {
+            let r = boolean(a, b, op)
+                .unwrap_or_else(|e| panic!("box at ({x}, {z}), {op:?}: {e}"))
+                .unwrap();
+            let report = r.check(CheckLevel::All).unwrap();
+            assert!(
+                report.is_valid(),
+                "box at ({x}, {z}), {op:?}: {}",
+                report.text
+            );
+            let v = volume(&r);
+            assert!(
+                near(v, want),
+                "box at ({x}, {z}), {op:?}: {v}, closed form {want}"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_refused_empty_cut_names_a_vertex_of_the_body_outside_the_tool() {
     all_fixes();
