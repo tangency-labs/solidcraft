@@ -203,9 +203,11 @@ Evaluation solves one station per point (Newton from the seeds, then derivatives
 the implicit function theorem) and the section in closed form along it. The Jacobian is singular
 exactly at the events of §3, so a definition never evaluates through an event silently.
 
-One such event is reached by the definition itself: the point where the two contacts merge, on
-supports that share one height profile over a plane (the rounds of one radius along two edges of a
-planar face's rim, as tori or cylinders, whose mitre is rounded in turn). There the normals agree and
+One such event is reached by the definition itself: the point where the two contacts merge, for a
+ball of one radius with no law on two supports that are not blends and share one height profile over
+a plane: two tubes, tori or cylinders, whose centre lines lie in one plane and whose circles run on
+one parameter, such as the rounds of one radius along two edges of a planar face's rim, whose mitre
+is rounded in turn. There the normals agree and
 `V1 = V2` is singular: the offset points' height is stationary in the tube's parameter. On such a
 pair the height of `V` is one function of that parameter on both supports, so the station takes the
 equality of the two parameters in place of the equality of the heights. It has the same roots on the
