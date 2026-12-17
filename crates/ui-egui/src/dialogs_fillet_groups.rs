@@ -349,9 +349,17 @@ pub(crate) fn from_saved(d: &mut Dialog, edges: &[(Sel, String)], saved_radius: 
 fn sent(s: &Session, g: &Group, text: &str, normalized: bool) -> String {
     let now = if normalized { text.to_string() } else { crate::length_input::expression(&s.doc, text, ValueKind::Length) };
     match &g.opened {
-        Some(o) if crate::length_input::expression(&s.doc, &o.shown, ValueKind::Length) == now => o.raw.clone(),
+        Some(o) if same_length(s, &o.shown, &now) => o.raw.clone(),
         _ => now,
     }
+}
+
+/// Whether two radius texts are the same length in the design: the same text, or the same value
+/// (a bare number a saved fillet kept as millimetres, shown with its unit).
+fn same_length(s: &Session, a: &str, b: &str) -> bool {
+    let value = |t: &str| crate::length_input::eval(&s.doc, &crate::length_input::expression(&s.doc, t, ValueKind::Length), ValueKind::Length).ok();
+    crate::length_input::expression(&s.doc, a, ValueKind::Length) == crate::length_input::expression(&s.doc, b, ValueKind::Length)
+        || value(a).zip(value(b)).is_some_and(|(x, y)| (x - y).abs() < 1e-9)
 }
 
 /// Put the groups into the fillet command's parameters `p`, whose `edges` are those of `body` (any
@@ -411,7 +419,7 @@ pub(crate) fn apply(d: &Dialog, s: &Session, p: &mut Value, body: Option<&str>) 
     let lead_text = text_of(lead);
     // The radius a saved fillet kept beside its per-edge ones goes back while its group's is untouched.
     p["radius"] = match &groups.nominal {
-        Some(n) if crate::length_input::expression(&s.doc, &n.shown, ValueKind::Length) == groups_text(groups, first, lead, s) => json!(n.raw),
+        Some(n) if same_length(s, &n.shown, &groups_text(groups, first, lead, s)) => json!(n.raw),
         _ => json!(lead_text),
     };
     Ok(())

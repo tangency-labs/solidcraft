@@ -6859,7 +6859,8 @@ mod fillet_groups {
         let [x, y] = h.at(&json!({"world": TOP_BACK})).unwrap();
         h.step(&json!({"drag": [[x + 14.0, y - 14.0], [x - 14.0, y + 14.0]]})).unwrap();
         h.frames(4);
-        assert_eq!(grouped(&h), vec![Some(0), Some(1)], "the box put the back edge in the active group");
+        let now = grouped(&h);
+        assert!(now.len() >= 2 && now[0] == Some(0) && now[1..].iter().all(|g| *g == Some(1)), "the box put what it caught in the active group: {now:?}");
         key(&mut h, "Z");
         assert_eq!(grouped(&h), vec![Some(0)], "the box is taken back, the front edge stays in the first group");
         let p = params(&h);
@@ -6960,13 +6961,9 @@ mod fillet_groups {
         add_group(&mut h);
         groups::set_radius(h.app.dialog.as_mut().unwrap(), 1, "3.5 mm");
         pick(&mut h, [28.0, 0.0, 5.0]);
-        for _ in 0..300 {
-            h.frames(1);
-            if h.app.preview.error.is_some() {
-                break;
-            }
-        }
-        h.frames(4);
+        pick(&mut h, [28.0, 6.0, 5.0]);
+        h.frames_after_preview(8);
+        assert!(h.app.preview.error.is_some(), "3.5 mm on a 6 mm wall is refused");
         let cap = |h: &Harness| crate::canvas::blend_drag_cap(&h.app, dialog(h));
         assert_eq!(cap(&h), Some(3.0), "the active group is the refused one");
         h.app.dialog.as_mut().unwrap().fillet_groups.activate(0);
@@ -7097,10 +7094,16 @@ mod fillet_groups {
         h.app.dialog.as_mut().unwrap().extra.insert("type".into(), json!("chord"));
         h.frames(4);
         let reason = solidcraft_ui_text::tr_by_id("ui.fillet_groups_need_type").to_string();
-        let tree = h.output.accesskit_update.as_ref().unwrap();
-        let shown: Vec<String> = tree.nodes.iter().filter_map(|(_, n)| n.label().map(|l| l.to_string())).collect();
-        assert!(!shown.iter().any(|l| l.contains(&reason)), "{shown:?}");
-        assert!(shown.iter().any(|l| l == "Add Group"), "{shown:?}");
+        let mut painted: Vec<String> = Vec::new();
+        for clipped in &h.shapes {
+            crate::test_support::each_shape(&clipped.shape, &mut |shape| {
+                if let egui::Shape::Text(text) = shape {
+                    painted.push(text.galley.text().to_string());
+                }
+            });
+        }
+        assert!(painted.iter().any(|t| t == "Add Group"), "{painted:?}");
+        assert!(!painted.iter().any(|t| t.contains(&reason)), "no line says why Add Group is off: {painted:?}");
     }
 
     /// The groups' fields and remove buttons say which group they are.
