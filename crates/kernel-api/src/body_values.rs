@@ -47,6 +47,8 @@ pub struct BodyDistance {
 pub enum Penetration {
     /// The witnessed lower bound and the certified upper bound, in millimetres.
     Bracket([f64; 2]),
+    /// An exact surface definition has no depth enclosure.
+    Undecided,
     /// The search spent its work allowance before it reached an answer.
     WorkLimit,
 }

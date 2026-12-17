@@ -665,7 +665,8 @@ fn penetration(a: &Body, b: &Body, tol: f64, remaining: &mut usize) -> Result<Pe
             return Err(KernelError::Failed("penetration requires two B-rep bodies".into()));
         };
         match a.0.penetration(&b.0, tol, remaining) {
-            Ok((lower, upper)) => Ok(Penetration::Bracket([lower, upper])),
+            Ok(Some((lower, upper))) => Ok(Penetration::Bracket([lower, upper])),
+            Ok(None) => Ok(Penetration::Undecided),
             Err(solidcore_ops::Error::OutOfFuel { .. }) => Ok(Penetration::WorkLimit),
             Err(solidcore_ops::Error::Cancelled) => Err(KernelError::Stopped("penetration cancelled".into())),
             Err(e) => Err(failed(&e)),

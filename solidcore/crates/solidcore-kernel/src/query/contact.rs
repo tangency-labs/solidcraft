@@ -998,8 +998,9 @@ fn penetration_decided(lower: f64, upper: f64, tol: f64) -> bool {
 ///
 /// # Errors
 ///
-/// Invalid tolerance, unsupported surface definition, an operand that is not a closed manifold
-/// solid, cancellation or failure to prepare the faces.
+/// `Unsupported` for a surface definition with no exact depth enclosure. Invalid tolerance,
+/// an operand that is not a closed manifold solid, cancellation or failure to prepare the faces
+/// are reported separately.
 pub fn penetration(k: &mut Kernel, a: &Brep, b: &Brep, tol: f64) -> Result<(f64, f64)> {
     const OP: &str = "query::contact::penetration";
     if !(tol.is_finite() && tol > 0.0) {
@@ -1021,10 +1022,10 @@ pub fn penetration(k: &mut Kernel, a: &Brep, b: &Brep, tol: f64) -> Result<(f64,
             if body.face(face)?.surface.as_ref().is_some_and(|s| {
                 matches!(s.kind(), SurfaceKind::BSpline(_)) && s.procedural_definition().is_some()
             }) {
-                return Err(SolidError::invalid_input(
-                    OP,
-                    "the surface definition needs an exact depth enclosure",
-                ));
+                return Err(SolidError::Unsupported {
+                    operation: OP,
+                    reason: "the surface definition needs an exact depth enclosure",
+                });
             }
         }
     }

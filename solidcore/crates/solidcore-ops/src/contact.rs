@@ -21,7 +21,6 @@ impl Answer for Contact {}
 impl Answer for Vec<Contact> {}
 impl Answer for Vec<Point3> {}
 impl Answer for Verdict {}
-impl Answer for (f64, f64) {}
 
 /// The bracket of the distance between two bodies' boundaries, at most the width asked.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -77,11 +76,17 @@ impl Body {
     /// Enclose the greatest boundary penetration of either body inside the other.
     /// The kernel refines the bracket relative to `tol`. The caller decides how to
     /// use both bounds if the geometric search reaches its work limit.
+    /// Returns `None` if an exact surface definition has no depth enclosure.
     ///
     /// # Errors
     /// Invalid operands, cancellation or exhausted caller fuel, and failures of
     /// the exact contact query.
-    pub fn penetration(&self, other: &Body, tol: f64, remaining: &mut usize) -> Result<(f64, f64)> {
+    pub fn penetration(
+        &self,
+        other: &Body,
+        tol: f64,
+        remaining: &mut usize,
+    ) -> Result<Option<(f64, f64)>> {
         const CALL: &str = "contact::penetration";
 
         poisoned(&[self, other])?;
@@ -96,7 +101,13 @@ impl Body {
             run_on(CALL, &[("a", self), ("b", other)], |k| {
                 let a = copy_of(k, self)?;
                 let b = copy_of(k, other)?;
-                c::penetration(k, &a, &b, tol)
+                match c::penetration(k, &a, &b, tol) {
+                    Err(solidcore::SolidError::Unsupported {
+                        operation: "query::contact::penetration",
+                        ..
+                    }) => Ok(None),
+                    depth => depth.map(Some),
+                }
             })
         });
         *remaining = remaining

@@ -1075,6 +1075,8 @@ impl ContactGeometry {
         *work += cost;
         let depth = match depth? {
             Penetration::Bracket([lower, upper]) => ContactDepth { lower, upper, tolerance: tol },
+            // No depth can be ruled in or out from this pair's geometry.
+            Penetration::Undecided => ContactDepth { lower: 0.0, upper: f64::INFINITY, tolerance: tol },
             Penetration::WorkLimit => {
                 *work = budget.saturating_add(1);
                 return Err(limit(OUT_OF_COLLISION_WORK));
