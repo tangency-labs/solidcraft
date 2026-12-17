@@ -952,7 +952,7 @@ impl<'a> Reader<'a> {
                 let semi_angle = self.angle(p.get(3), "semi angle")?;
                 // ISO 10303-42 rules only the cone's radius (>= 0): a zero semi-angle is the
                 // cylinder the same formula gives, so it is read as written (#33823).
-                if radius < 0.0 || !(semi_angle.abs() < MAX_SEMI_ANGLE) {
+                if radius < 0.0 || semi_angle.abs() >= MAX_SEMI_ANGLE {
                     return Err(
                         "cone with a negative radius or a semi angle outside (-90°, 90°)".into(),
                     );
