@@ -2971,10 +2971,7 @@ mod tests {
                 let got = void_radius(&cosmetic, depth, angle);
                 assert!((got - want).abs() < 2e-3, "cosmetic, depth {depth}: radius {got}, the countersink alone {want}");
                 let (got, base) = (void_radius(&with, depth, angle), void_radius(&without, depth, angle));
-                assert!(
-                    (got - base).abs() < 2e-3,
-                    "modelled, depth {depth}, angle {angle}: radius {got}, without chamfered ends {base}"
-                );
+                assert!((got - base).abs() < 2e-3, "modelled, depth {depth}, angle {angle}: radius {got}, without chamfered ends {base}");
             }
         }
     }
