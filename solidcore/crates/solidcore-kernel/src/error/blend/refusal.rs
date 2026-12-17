@@ -215,13 +215,11 @@ impl BlendRefusal {
             Self::ChamferAngleTooLarge { .. } => ErrorKind::FilletTooLarge,
             Self::ContinuesInto { .. } => ErrorKind::TangentContinuationEnd,
             Self::EdgeNotBlendable { .. } => ErrorKind::InvalidInput,
-            Self::LawCornerWhereItCloses { .. } | Self::LawEndsApart { .. } => {
-                ErrorKind::InvalidInput
-            }
+            Self::LawCornerWhereItCloses { .. } => ErrorKind::InvalidInput,
+            Self::LawEndsApart { .. } => ErrorKind::InvalidInput,
             Self::RoundTooSmall { .. } => ErrorKind::StripBelowResolution,
-            Self::SetbackTooLong { .. } | Self::SetbackUncertifiedWithinRails { .. } => {
-                ErrorKind::CornersTakeWholeEdge
-            }
+            Self::SetbackTooLong { .. } => ErrorKind::CornersTakeWholeEdge,
+            Self::SetbackUncertifiedWithinRails { .. } => ErrorKind::CornersTakeWholeEdge,
             Self::SetbackTooShort { .. } => ErrorKind::SetbackTooShort,
             Self::SweptTurnPastSharpEdge { .. } => ErrorKind::FilletTooLarge,
         }
