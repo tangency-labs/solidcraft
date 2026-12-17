@@ -396,3 +396,29 @@ fn an_outline_with_no_numbers_leaves_the_part_offset_on_what_is_measured() {
     // Measured from the edge alone: 20 - 10, plus the lift.
     assert_eq!(places(&below(&outline)), [(11.5, SnapKind::PartOffset)]);
 }
+
+/// The work of one ask is the outline's pieces once each and the lines beside it once each, so a
+/// part with ten times the outline, or a sheet with ten times the dimensions, costs ten times the
+/// work, not more (no wall time is asserted).
+#[test]
+fn one_ask_reads_each_outline_piece_and_each_line_beside_it_once() {
+    let extensions = [
+        [Vec2::new(0.0, 19.0), Vec2::new(0.0, -27.0)],
+        [Vec2::new(40.0, 19.0), Vec2::new(40.0, -27.0)],
+    ];
+    for copies in [1usize, 10, 100] {
+        let outline: Vec<Seg2> = (0..copies).flat_map(|_| block(-10.0)).collect();
+        let others: Vec<[Vec2; 2]> = (0..copies * 3)
+            .map(|i| [Vec2::new(0.0, -40.0 - i as f64), Vec2::new(40.0, -40.0 - i as f64)])
+            .collect();
+        let dragged = Drawn {
+            line: [Vec2::new(0.0, -25.0), Vec2::new(40.0, -25.0)],
+            extensions: &extensions,
+            outline: &outline,
+            text: Vec2::new(20.0, -23.5),
+        };
+        let (snaps, work) = snaps_counted(dragged, &others, DISTANCES);
+        assert!(snaps.is_some());
+        assert_eq!(work, Work { pieces: 4 * copies, beside: 3 * copies }, "{copies}");
+    }
+}

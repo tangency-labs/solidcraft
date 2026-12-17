@@ -5761,6 +5761,34 @@ fn a_chain_has_no_snaps_and_a_bad_request_is_refused() {
     }
 }
 
+/// An angle's text isn't dragged along a line: it asks for snaps and is given none (a radial or
+/// an ordinate one is left as it was in the same way).
+#[test]
+fn an_angle_has_no_snaps() {
+    let (mut s, view) = front_view();
+    let angle = add(&mut s, view, json!({"angle": {"a": [40, 0, 30], "b": [0, 0, 15]}}))["dimension"].clone();
+    let snaps = snaps_of(&mut s, &angle);
+    assert_eq!((snaps["across"].as_array().map(Vec::len), snaps["along"].as_array().map(Vec::len)), (Some(0), Some(0)), "{snaps}");
+}
+
+/// On a flat pattern view, at 1:1 and 1:2, the part offset a dragged dimension snaps to is where
+/// placing it puts it ([`a_flat_dimension_goes_outside_the_flat`]): 10 mm on paper past the flat's
+/// outline. Its bend lines, drawn across the flat, are not part of the outline.
+#[test]
+fn on_a_flat_pattern_the_part_offset_snap_is_where_placing_puts_it() {
+    for (scale, factor) in [("1:1", 1.0), ("1:2", 0.5)] {
+        let (mut s, view, _) = flat_plate(scale, 0);
+        let o = flat_oracle(&mut s);
+        let blank = add_flat(&mut s, view, json!({"flat_distance": {"a": {"edge": [50, o.low]}, "b": {"edge": [50, o.high]}}}));
+        let placed = blank["record"]["offset_mm"].as_f64().unwrap_or_else(|| panic!("{blank}"));
+        let id = blank["dimension"].clone();
+        let snaps = snaps_of(&mut s, &id);
+        let snapped = offset_dragged_to(&mut s, &id, snap_point(&snaps, "part_offset", None));
+        assert!((snapped - placed).abs() < 1e-6, "{scale}: snapped {snapped}, placed {placed}: {snaps}");
+        assert!((snapped.abs() - (50.0 * factor + 10.0)).abs() < 1e-6, "{scale}: {snapped}");
+    }
+}
+
 #[test]
 fn repair_refuses_missing_occurrence_without_changing_the_sheet() {
     for deferred in [false, true] {

@@ -128,6 +128,25 @@ pub struct Distances {
 ///
 /// All of them are for the text's centre: its lift above the line is added across.
 pub fn snaps(dragged: Drawn<'_>, others: &[[Vec2; 2]], distances: Distances) -> Option<Snaps> {
+    snaps_counted(dragged, others, distances).0
+}
+
+/// The work one [`snaps`] does: the straight pieces of the outline it reads (a curve's chords
+/// each), and the lines beside it it reads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Work {
+    pub pieces: usize,
+    pub beside: usize,
+}
+
+/// [`snaps`], with the [`Work`] it did.
+pub fn snaps_counted(dragged: Drawn<'_>, others: &[[Vec2; 2]], distances: Distances) -> (Option<Snaps>, Work) {
+    let mut work = Work::default();
+    let snaps = snaps_working(dragged, others, distances, &mut work);
+    (snaps, work)
+}
+
+fn snaps_working(dragged: Drawn<'_>, others: &[[Vec2; 2]], distances: Distances, work: &mut Work) -> Option<Snaps> {
     let [a, b] = dragged.line;
     let unit = (b - a).normalized()?;
     let normal = unit.perp();
@@ -183,9 +202,10 @@ pub fn snaps(dragged: Drawn<'_>, others: &[[Vec2; 2]], distances: Distances) -> 
     // The part offset stands clear of whatever stands farthest out on the line's side within its
     // span: the part's outline there, or what is measured.
     let clear = reach.map(|r| {
-        outline_reach(dragged.outline, unit, lo, hi, side)
+        outline_reach(dragged.outline, unit, lo, hi, side, &mut work.pieces)
             .map_or(r, |o| if side * o > side * r { o } else { r })
     });
+    work.beside += others.len();
     let beside: Vec<f64> = others
         .iter()
         .filter_map(|&[p, q]| {
@@ -268,7 +288,7 @@ pub fn across_snaps(
 /// How far across a line along `unit` (along `unit.perp()`) the pieces of `outline` reach on `side`
 /// (1 or -1), within the span `lo..=hi` along it: each straight piece cut to the span, a curved one
 /// followed by chords ([`OUTLINE_CHORD_MM`]). None when no piece with finite ends lies in the span.
-fn outline_reach(outline: &[Seg2], unit: Vec2, lo: f64, hi: f64, side: f64) -> Option<f64> {
+fn outline_reach(outline: &[Seg2], unit: Vec2, lo: f64, hi: f64, side: f64, pieces: &mut usize) -> Option<f64> {
     let normal = unit.perp();
     let mut best: Option<f64> = None;
     for seg in outline {
@@ -277,6 +297,7 @@ fn outline_reach(outline: &[Seg2], unit: Vec2, lo: f64, hi: f64, side: f64) -> O
             _ => crate::sketch::seg_polyline(seg, OUTLINE_CHORD_MM),
         };
         for (&p, &q) in points.iter().zip(points.iter().skip(1)) {
+            *pieces += 1;
             let (u, v) = (p.dot(unit), q.dot(unit));
             if !(p.is_finite() && q.is_finite()) {
                 continue;
