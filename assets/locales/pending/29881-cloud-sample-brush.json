@@ -1,0 +1,92 @@
+{
+  "en": {
+    "ui.point_cloud_brush": "Brush",
+    "ui.point_cloud_brush_add": "Add",
+    "ui.point_cloud_brush_mode": "Mode",
+    "ui.point_cloud_brush_size": "Brush Size",
+    "ui.point_cloud_brush_subtract": "Subtract",
+    "ui.point_cloud_clear_selection": "Clear",
+    "ui.point_cloud_select_samples": "Select Samples",
+    "ui.point_cloud_selected": "Selected"
+  },
+  "es": {
+    "ui.point_cloud_brush": "Pincel",
+    "ui.point_cloud_brush_add": "Añadir",
+    "ui.point_cloud_brush_mode": "Modo",
+    "ui.point_cloud_brush_size": "Tamaño del pincel",
+    "ui.point_cloud_brush_subtract": "Quitar",
+    "ui.point_cloud_clear_selection": "Borrar",
+    "ui.point_cloud_select_samples": "Seleccionar muestras",
+    "ui.point_cloud_selected": "Seleccionadas"
+  },
+  "ar": {
+    "ui.point_cloud_brush": "فرشاة",
+    "ui.point_cloud_brush_add": "إضافة",
+    "ui.point_cloud_brush_mode": "الوضع",
+    "ui.point_cloud_brush_size": "حجم الفرشاة",
+    "ui.point_cloud_brush_subtract": "طرح",
+    "ui.point_cloud_clear_selection": "مسح",
+    "ui.point_cloud_select_samples": "تحديد العينات",
+    "ui.point_cloud_selected": "المحددة"
+  },
+  "de": {
+    "ui.point_cloud_brush": "Pinsel",
+    "ui.point_cloud_brush_add": "Hinzufügen",
+    "ui.point_cloud_brush_mode": "Modus",
+    "ui.point_cloud_brush_size": "Pinselgröße",
+    "ui.point_cloud_brush_subtract": "Abziehen",
+    "ui.point_cloud_clear_selection": "Leeren",
+    "ui.point_cloud_select_samples": "Punkte auswählen",
+    "ui.point_cloud_selected": "Ausgewählt"
+  },
+  "he": {
+    "ui.point_cloud_brush": "מברשת",
+    "ui.point_cloud_brush_add": "הוספה",
+    "ui.point_cloud_brush_mode": "מצב",
+    "ui.point_cloud_brush_size": "גודל מברשת",
+    "ui.point_cloud_brush_subtract": "חיסור",
+    "ui.point_cloud_clear_selection": "ניקוי",
+    "ui.point_cloud_select_samples": "בחירת דגימות",
+    "ui.point_cloud_selected": "נבחרות"
+  },
+  "ja": {
+    "ui.point_cloud_brush": "ブラシ",
+    "ui.point_cloud_brush_add": "追加",
+    "ui.point_cloud_brush_mode": "モード",
+    "ui.point_cloud_brush_size": "ブラシサイズ",
+    "ui.point_cloud_brush_subtract": "減算",
+    "ui.point_cloud_clear_selection": "クリア",
+    "ui.point_cloud_select_samples": "サンプルを選択",
+    "ui.point_cloud_selected": "選択済み"
+  },
+  "ko": {
+    "ui.point_cloud_brush": "브러시",
+    "ui.point_cloud_brush_add": "추가",
+    "ui.point_cloud_brush_mode": "모드",
+    "ui.point_cloud_brush_size": "브러시 크기",
+    "ui.point_cloud_brush_subtract": "빼기",
+    "ui.point_cloud_clear_selection": "지우기",
+    "ui.point_cloud_select_samples": "샘플 선택",
+    "ui.point_cloud_selected": "선택됨"
+  },
+  "vi": {
+    "ui.point_cloud_brush": "Cọ",
+    "ui.point_cloud_brush_add": "Thêm",
+    "ui.point_cloud_brush_mode": "Chế độ",
+    "ui.point_cloud_brush_size": "Kích thước cọ",
+    "ui.point_cloud_brush_subtract": "Trừ",
+    "ui.point_cloud_clear_selection": "Xóa",
+    "ui.point_cloud_select_samples": "Chọn mẫu",
+    "ui.point_cloud_selected": "Đã chọn"
+  },
+  "zh": {
+    "ui.point_cloud_brush": "画笔",
+    "ui.point_cloud_brush_add": "添加",
+    "ui.point_cloud_brush_mode": "模式",
+    "ui.point_cloud_brush_size": "画笔大小",
+    "ui.point_cloud_brush_subtract": "减去",
+    "ui.point_cloud_clear_selection": "清除",
+    "ui.point_cloud_select_samples": "选择采样点",
+    "ui.point_cloud_selected": "已选"
+  }
+}

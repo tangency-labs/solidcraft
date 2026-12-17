@@ -4,10 +4,11 @@
 //! on a track, or the palette of a label, with its legend), and its filters (a range on a track,
 //! played with ▶ or Space, or the values of a label picked in its legend). Each track shows how
 //! much of the cloud lies at each value, over what the other filters keep. The live edits of
-//! one opening are one undo step.
+//! one opening are one undo step. Its brush selects samples of the cloud (`cloud_brush`, #14351).
 
 use serde_json::{Value, json};
 use solidcraft_engine::doc::point_cloud::{COORDINATES, ColorBy, Filter, Keep, MAX_FILTERS, Names, PLAIN, PointCloud, UNITS, Up, byte, label_color};
+use solidcraft_engine::point_cloud_select::SampleSelection;
 use solidcraft_engine::view::POINT_CLOUDS_FOLDER;
 
 use super::{Actions, Row, Rows, Spec, is_open, node_row, rows_start_open, toggle, toggle_folder};
@@ -28,7 +29,7 @@ pub const DRAWN_FILTERS: usize = solidcraft_viewport_gpu::view::FILTERS;
 
 /// The Edit Point Cloud card: the cloud, the undo depth when it opened, what it worked out once
 /// for the cloud's data (the automatic height range, the number of dots), its tracks' bars, and
-/// a filter playing.
+/// a filter playing, and its sample brush.
 #[derive(Clone, Debug)]
 pub struct CloudPanel {
     pub cloud: u64,
@@ -37,6 +38,7 @@ pub struct CloudPanel {
     dots: Option<([usize; 3], usize)>,
     tracks: Tracks,
     pub play: Option<Play>,
+    pub(crate) brush: crate::cloud_brush::Brush,
 }
 
 /// A range filter moving on its own: the part of it touched last moves forward (its upper end
@@ -100,7 +102,7 @@ impl Play {
 
 impl CloudPanel {
     pub fn new(app: &SolveApp, cloud: u64) -> Self {
-        CloudPanel { cloud, depth: app.session.undo.len(), auto: None, dots: None, tracks: Tracks::default(), play: None }
+        CloudPanel { cloud, depth: app.session.undo.len(), auto: None, dots: None, tracks: Tracks::default(), play: None, brush: Default::default() }
     }
     /// The cloud's automatic height range, worked out again only when its points or placement
     /// change.
@@ -205,6 +207,26 @@ fn legend(ui: &mut egui::Ui, c: &PointCloud, names: &Names) -> Option<i32> {
     clicked
 }
 
+/// The card's Select Samples rows: the brush on or off, its size, whether it adds or takes out,
+/// and how many samples of this cloud are selected, with Clear. Whether Clear was pressed.
+fn select_samples(ui: &mut egui::Ui, m: &mut CloudPanel, c: &PointCloud, selection: Option<&SampleSelection>) -> bool {
+    ui.separator();
+    ui.label(egui::RichText::new(tr!("ui.point_cloud_select_samples")).strong());
+    m.brush.on = ui_kit::checkbox_row(ui, "point_cloud_brush", tr!("ui.point_cloud_brush"), m.brush.on) != m.brush.on;
+    ui_kit::row(ui, tr!("ui.point_cloud_brush_size"), |ui| ui_kit::slider(ui, &mut m.brush.radius, crate::cloud_brush::RADIUS, Default::default()));
+    let labels = [tr!("ui.point_cloud_brush_add"), tr!("ui.point_cloud_brush_subtract")];
+    let mut mode = usize::from(m.brush.subtract);
+    ui_kit::row(ui, tr!("ui.point_cloud_brush_mode"), |ui| ui_kit::dropdown(ui, "point_cloud_brush_mode", &mut mode, &labels));
+    m.brush.subtract = mode == 1;
+    let count = selection.filter(|s| s.cloud() == c.id).map_or(0, SampleSelection::count);
+    let mut clear = false;
+    ui_kit::row(ui, tr!("ui.point_cloud_selected"), |ui| {
+        ui.label(count.to_string());
+        clear = count > 0 && ui_kit::button(ui, tr!("ui.point_cloud_clear_selection"), ui_kit::Button::Small).clicked();
+    });
+    clear
+}
+
 pub(super) fn rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut Actions) {
     let clouds: Vec<(u64, String, bool)> = app.session.doc.point_clouds.iter().map(|c| (c.id, c.name.clone(), c.visible)).collect();
     if clouds.is_empty() {
@@ -270,6 +292,7 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
     };
     let mut edit: Option<Value> = None;
     let mut reload = false;
+    let mut clear_selection = false;
     let title = tr!("browser.edit_point_cloud_title", name = &c.name);
     let auto = if c.color_by == ColorBy::Height { m.auto_range(&c) } else { None };
     let dots = m.dots(&c);
@@ -554,6 +577,7 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
             if changed {
                 edit = Some(json!({ "cloud": c.id, "filters": filters_json(&filters) }));
             }
+            clear_selection |= select_samples(ui, &mut m, &c, crate::cloud_brush::selection(app));
             if !c.source.is_empty() && ui_kit::button(ui, tr!("ui.point_cloud_reload"), ui_kit::Button::Normal).clicked() {
                 reload = true;
             }
@@ -570,6 +594,9 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
             }
             edit = Some(e);
         }
+    }
+    if clear_selection {
+        app.tree.cloud_selection = None;
     }
     if reload {
         crate::network_prompt::reload_cloud(app, c.id, &c.source);
