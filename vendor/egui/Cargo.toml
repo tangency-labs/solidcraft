@@ -116,6 +116,7 @@ block2 = "0.6.2"
 objc2 = "0.6.4"
 objc2-app-kit = { version = "0.3.2", default-features = false }
 objc2-foundation = { version = "0.3.2", default-features = false }
+objc2-quartz-core = { version = "0.3.2", default-features = false } # SolidCraft: egui-wgpu live resize
 objc2-ui-kit = { version = "0.3.2", default-features = false }
 open = "5.4"
 parking_lot = "0.12.5"

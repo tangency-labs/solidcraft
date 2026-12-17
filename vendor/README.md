@@ -165,6 +165,13 @@ separate copy at `vendor/egui-wgpu` before egui was vendored as a whole):
   view's tile and product-highlight pictures by wrapping their callbacks in one that delegates to
   them (`crates/viewport-egui/src/rounded.rs`), and tests count the kinds of paint callbacks a
   frame emitted (`crates/ui-egui/src/gpu.rs`). egui-wgpu keeps a callback's contents private.
+- `Cargo.toml`, `src/winit.rs` (`set_live_resize_presentation`), and `objc2-quartz-core` in egui's
+  workspace `Cargo.toml`: on macOS, while a window is live-resized, its Metal layer presents with
+  the Core Animation transaction (egui's own `macos-window-resize-jitter-fix`, now a public
+  function so our runner's painter in `crates/window-gpu`, which may not use `unsafe`, calls it
+  too) and anchors a frame of the old size to the window's top left (`contentsGravity`) instead
+  of stretching it to the new bounds. The content wobbled while the edge was dragged. Needs the
+  winit display-pass change below. Related: emilk/egui#903.
 
 ## winit 0.30.13 (Apache-2.0, © The winit contributors, https://github.com/rust-windowing/winit)
 
@@ -303,6 +310,12 @@ SolidCraft changes:
   any other screen the pointer jumped far away between the press and its release, so egui saw no
   click and the application bar's tabs, their close buttons and its other buttons did nothing
   there. Test: `a_mouse_moved_event_this_process_posted_reports_where_the_pointer_is`.
+- `src/platform_impl/macos/view.rs`: the view draws in AppKit's display pass (`wantsUpdateLayer`,
+  `updateLayer`, asked for by `frameDidChange:` and the `NSViewLayerContentsRedrawDuringViewResize`
+  policy), so during a live resize each frame commits with the window's new size. Drawn at the
+  run loop's end, as in winit 0.30, the content stretched and shifted while the edge was dragged.
+  Goes with the egui-wgpu layer change above. rust-windowing/winit#4588 (master) redraws from
+  `frameDidChange:` instead, which still wobbles.
 
 ## occt-capi (MIT OR Apache-2.0; Open CASCADE itself LGPL-2.1-only WITH OCCT-exception-1.0)
 
