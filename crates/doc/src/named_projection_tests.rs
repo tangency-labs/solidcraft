@@ -824,7 +824,7 @@ fn an_edge_saved_with_faces_named_by_index_in_its_qualifiers_is_found_at_its_pic
     // replaces the edge with two plus one across each end, and splits each end's vertex in two.
     let state = saved.state();
     let after = state.body("Body1").unwrap();
-    let (rb, ra) = (before.body.record(), after.body.record());
+    let (rb, ra) = (before.body.try_record().unwrap(), after.body.try_record().unwrap());
     assert_eq!(
         (ra.faces.len(), ra.edges.len(), ra.vertices.len()),
         (rb.faces.len() + 1, rb.edges.len() + 3, rb.vertices.len() + 2),
@@ -1152,6 +1152,51 @@ fn numbered_arc_projections_keep_the_pieces_that_an_offset_uses() {
 }
 
 #[test]
+fn numbered_revolve_arcs_reopen_after_motion_normal_to_the_projection_plane() {
+    // Independent annular section: R=20, r=10, height=5, hence V=1500*pi.
+    let mut doc = ring();
+    let mut sketch = Sketch::new();
+    let at = |turn: f64| {
+        let angle = turn * std::f64::consts::TAU;
+        Vec2::new(angle.det_cos(), angle.det_sin()) * 20.
+    };
+    for piece in 0..3 {
+        let start = f64::from(piece) / 3.;
+        let end = f64::from(piece + 1) / 3.;
+        let pick = at((start + end) / 2.);
+        let source = LinkSource::Edge { body: "Ring".into(), at: Vec3::new(pick.x, pick.y, 7.) };
+        sketch.add_link(LinkKind::Project, source, &[LinkGeom::Arc { c: Vec2::ZERO, a: at(start), b: at(end) }]).unwrap();
+        sketch.links.last_mut().unwrap().edge_name = Some(format!("F2:side:l2#{}|F2:side:l3#{}", piece + 1, piece + 1));
+    }
+    let projected = doc.add_feature(crate::FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch }, None).unwrap();
+    let reopened = crate::format::read(&doc.to_json()).unwrap();
+    let mut model = crate::Model::new();
+    model.evaluate(&reopened);
+    assert!(model.result(projected).unwrap().error.is_none(), "{:?}", model.result(projected));
+    let state = model.state();
+    let body = state.body("Ring").unwrap();
+    assert!((body.volume().unwrap() - 1500. * std::f64::consts::PI).abs() < 1e-7);
+    let solved = &state.sketches.iter().find(|s| s.feature == projected).unwrap().sketch;
+    for (piece, link) in solved.links.iter().enumerate() {
+        assert!(!link.lost);
+        let curves = solved.link_curves(&link.id);
+        assert_eq!(curves.len(), 1);
+        let LinkGeom::Arc { c, a, b } = solved.curve_link_geom(curves[0]).unwrap() else { panic!("saved arc must remain an arc") };
+        assert!(c.dist(Vec2::ZERO) < 1e-8);
+        assert!(a.dist(at(piece as f64 / 3.)) < 1e-8);
+        assert!(b.dist(at((piece + 1) as f64 / 3.)) < 1e-8);
+    }
+    // A radial edit changes the projected carrier, so matching a stem cannot recover it.
+    let mut changed = reopened;
+    let crate::FeatureKind::Sketch { sketch, .. } = &mut changed.feature_mut(projected).unwrap().kind else { panic!("sketch") };
+    let LinkSource::Edge { at, .. } = &mut sketch.links[0].source else { panic!("edge") };
+    at.x *= 0.9;
+    at.y *= 0.9;
+    model.evaluate(&changed);
+    assert!(model.result(projected).unwrap().error.is_some());
+}
+
+#[test]
 fn old_extruded_rim_projections_keep_their_arcs_and_offsets() {
     let mut doc = Document::default();
     let mut section = Sketch::new();
@@ -1332,7 +1377,7 @@ fn lens_body(radius: f64, height: f64) -> ModelBody {
 fn vertex_names_disambiguate_shared_incident_faces_with_tilde() {
     let body = lens_body(12.0, 5.0);
     let names = crate::naming::vertex_names(&body);
-    let record = body.body.record();
+    let record = body.body.try_record().unwrap();
     let numbered: Vec<(usize, &str)> = names.iter().enumerate().filter(|(_, n)| n.contains('~')).map(|(i, n)| (i, n.as_str())).collect();
     assert_eq!(numbered.len(), 4, "two top and two bottom vertices share identical face sets: {names:?}");
     for &(i, name) in &numbered {
@@ -1457,8 +1502,8 @@ fn a_projected_plane_of_another_component_lands_where_the_two_planes_meet() {
         .add_feature(
             crate::FeatureKind::ConstructionPlane {
                 plane: PlaneRef::Midplane {
-                    a: Box::new(crate::construct::GeoRef::Face { at: face_at(0.), name: None }),
-                    b: Box::new(crate::construct::GeoRef::Face { at: face_at(20.), name: None }),
+                    a: Box::new(crate::construct::GeoRef::Face { at: face_at(0.), name: None, body: None }),
+                    b: Box::new(crate::construct::GeoRef::Face { at: face_at(20.), name: None, body: None }),
                     old_frame: false,
                 },
             },
@@ -1720,6 +1765,6 @@ fn a_planar_pick_checks_face_trims_before_testing_plane_ambiguity() {
     assert_eq!(body, "L");
     assert!((plane.origin.z - 10.0).abs() < 1e-9 && plane.normal().z.abs() > 1.0 - 1e-9);
     let (index, _) = crate::naming::face_on_body(&state.bodies[0], &name, pick).unwrap();
-    assert!(solidcraft_kernel::query::Query::new(state.bodies[0].body.record()).face_contains(index, pick, 1e-6));
+    assert!(solidcraft_kernel::query::Query::new(state.bodies[0].body.try_record().unwrap()).face_contains(index, pick, 1e-6));
     assert!(crate::project::pick_planar_face(&state, Some("L"), Vec3::new(20.0, 15.0, 10.0)).unwrap_err().contains("different planes meet"));
 }

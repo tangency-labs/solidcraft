@@ -82,6 +82,18 @@ thread_local! {
 #[derive(Debug)]
 pub struct OverflowScope {
     before: Overflow,
+    /// [`solidcore_ops::edges_kept`] when the scope was made.
+    kept_at: u64,
+}
+
+impl OverflowScope {
+    /// Whether a blend made on this thread since the scope was made kept edges
+    /// ([`solidcore_ops::edges_kept`]). Where none did, every blend made meanwhile ran as it runs
+    /// with [`Overflow::RollPast`]: [`Overflow::KeepEdges`] changed nothing.
+    #[must_use]
+    pub fn kept_edges(&self) -> bool {
+        solidcore_ops::edges_kept() != self.kept_at
+    }
 }
 
 impl Drop for OverflowScope {
@@ -92,7 +104,7 @@ impl Drop for OverflowScope {
 
 /// This thread's blends take `overflow` until the returned scope is dropped.
 pub fn overflow_scope(overflow: Overflow) -> OverflowScope {
-    OverflowScope { before: OVERFLOW.with(|o| o.replace(overflow)) }
+    OverflowScope { before: OVERFLOW.with(|o| o.replace(overflow)), kept_at: solidcore_ops::edges_kept() }
 }
 
 /// The [`Overflow`] this thread's blends take now.
