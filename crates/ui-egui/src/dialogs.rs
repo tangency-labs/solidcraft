@@ -12721,7 +12721,7 @@ pub(crate) fn profile_indices(ss: &solidcraft_engine::doc::SolvedSketch, sel: &P
         ProfileSel::SidedCurves { .. } | ProfileSel::Mixed { .. } => {
             solidcraft_engine::doc::profile_selection_indices_lenient(ss, sel).map(|(found, _)| found).unwrap_or_default()
         }
-        ProfileSel::Curves { loops, sides } => loops
+        ProfileSel::Curves { loops, sides, before_two_parts } => loops
             .iter()
             .enumerate()
             .flat_map(|(k, l)| {
@@ -12729,7 +12729,10 @@ pub(crate) fn profile_indices(ss: &solidcraft_engine::doc::SolvedSketch, sel: &P
                 // twin bounded by the same curves (#23291).
                 let sides = if sides.len() == loops.len() { sides.get(k).cloned().into_iter().collect() } else { Vec::new() };
                 // A loop no region has exactly any more shows what the feature builds from it (#29098).
-                match solidcraft_engine::doc::profile_selection_indices_lenient(ss, &ProfileSel::Curves { loops: vec![l.clone()], sides }) {
+                match solidcraft_engine::doc::profile_selection_indices_lenient(
+                    ss,
+                    &ProfileSel::Curves { loops: vec![l.clone()], sides, before_two_parts: *before_two_parts },
+                ) {
                     Ok((found, notes)) if notes.is_empty() => found.into_iter().take(1).collect(),
                     Ok((found, _)) => found,
                     Err(_) => Vec::new(),

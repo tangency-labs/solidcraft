@@ -6070,9 +6070,9 @@ fn freeze_offset_profiles(doc: &mut solidcraft_doc::Document, sketch: u64, bound
                         }
                         loops.push(roles.clone());
                     }
-                    *selection = ProfileSel::Curves { loops, sides: Vec::new() };
+                    *selection = ProfileSel::Curves { loops, sides: Vec::new(), before_two_parts: false };
                 }
-                ProfileSel::Curves { loops, sides } => {
+                ProfileSel::Curves { loops, sides, .. } => {
                     for (k, ids) in loops.iter_mut().enumerate() {
                         work = work.saturating_add(ids.len());
                         if work > 1_000_000 {

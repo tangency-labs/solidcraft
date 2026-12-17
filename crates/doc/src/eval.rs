@@ -35808,6 +35808,29 @@ fn eval_sketch(
         // The solve may have moved the curve a text runs along.
         warns.extend(crate::project::relay_path_texts(&mut sk));
     }
+    // A size that turned a line round: the edit is kept, the sketch should be looked at. Only for
+    // a sketch that solved: a failed one's warning is its failure, and a configuration switch
+    // compares those texts (a new one there would refuse a switch that works).
+    // A line that went back to the way the picks of the sketch saved it (past a corner before, not
+    // now) is as it was drawn: the way out said it turned, the way back has nothing to check.
+    if report.ok() {
+        let back: Vec<String> = report
+            .turned_lines
+            .iter()
+            .filter(|line| {
+                let asked: Vec<Option<bool>> = doc
+                    .features
+                    .iter()
+                    .flat_map(|g| g.kind.profile_sels())
+                    .filter(|(picked, _)| *picked == f.id)
+                    .map(|(_, sel)| crate::pick_shows_turn_undone(sketch, &sk, sel, line))
+                    .collect();
+                asked.iter().any(Option::is_some) && asked.iter().flatten().all(|undone| *undone)
+            })
+            .map(|line| solidcraft_sketch::SolveReport::turned_warning(line))
+            .collect();
+        warns.extend(report.turned.iter().filter(|text| !back.contains(text)).cloned());
+    }
     // 3D constraints that fail leave the 3D curves where they were (#10608).
     if let Some(w) = report.wires.as_ref().filter(|w| !w.ok) {
         warns.push(w.failure(|f| format!("the 3D sketch constraints conflict ({f})")));

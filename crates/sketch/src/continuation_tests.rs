@@ -9,7 +9,9 @@ use solidcraft_geom::prelude::*;
 
 use crate::construct::switch;
 use crate::model::{ConstraintKind, CurveKind, Sketch};
-use crate::solver::{DrivingValues, edit_work_override, lm_work, solve, solve_after_value_edit};
+use crate::solver::{
+    DrivingValues, edit_work_override, follow_override, followed_points, lm_work, reach_probe, soft_sides_of, solve, solve_after_value_edit,
+};
 
 struct Lcg(u64);
 impl Lcg {
@@ -612,5 +614,773 @@ fn a_small_edit_on_a_large_sketch_still_solves() {
             let measured = sk.points[base + a].pos.dist(sk.points[base + b].pos);
             assert!((measured - d).abs() < 1e-6, "k={k} {a}-{b}: {measured} for {d}");
         }
+    }
+}
+
+// --- A line that shrinks through zero and grows again the other way (the turning line) ---
+//
+// Each test says whether today's main gets it wrong (it must fail there at an assertion) or
+// is a control (right today, and must stay right). Shapes are made up; the expected positions
+// are worked out by hand in the helper that builds each shape.
+
+/// The tangent line's angle to the x axis: 40 degrees, downwards.
+const TANGENT_ANGLE: f64 = 40.0;
+
+/// Helper height at which the tangent line is exactly zero long.
+fn tangent_zero_height() -> f64 {
+    let t = TANGENT_ANGLE.to_radians();
+    30.0 * t.det_tan() - 5.0 / t.det_cos()
+}
+
+/// For helper height `h`: the x of the line's start on the x axis, and the line's signed length
+/// along its first direction (negative past zero).
+fn tangent_exact(h: f64) -> (f64, f64) {
+    let t = TANGENT_ANGLE.to_radians();
+    let x = (5.0 + h * t.det_cos()) / t.det_sin();
+    let b = x * t.det_cos();
+    (x, -b + (b * b - x * x + 900.0).sqrt())
+}
+
+/// A circle of radius 30 about the fixed origin; a helper circle of radius 5 at height `h` on
+/// the y axis; a line at 40 degrees down, touching the helper circle, from the x axis to the big
+/// circle. The line is zero long at `tangent_zero_height()` (about 18.65). Returns the sketch,
+/// the tangent line and the index of the height dimension.
+fn tangent_through_zero(h: f64) -> (Sketch, usize, usize) {
+    let t = TANGENT_ANGLE.to_radians();
+    let d = Vec2::new(t.det_cos(), -t.det_sin());
+    let (x, s) = tangent_exact(h);
+    let mut sk = Sketch::new();
+    let o = sk.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+    sk.add_constraint(ConstraintKind::Fix { p: o }, None).unwrap();
+    let big = sk.add_circle(Vec2::new(0.0, 0.0), 30.0, Some(o), None).unwrap();
+    sk.add_constraint(ConstraintKind::Radius { c: big, value: 30.0 }, None).unwrap();
+    let hc = sk.add_point(Vec2::new(0.0, h), None).unwrap();
+    let small = sk.add_circle(Vec2::new(0.0, h), 5.0, Some(hc), None).unwrap();
+    sk.add_constraint(ConstraintKind::Radius { c: small, value: 5.0 }, None).unwrap();
+    let axis_up = sk.add_line_pts(o, hc, None).unwrap();
+    sk.add_constraint(ConstraintKind::Vertical { l: axis_up }, None).unwrap();
+    let base = sk.add_line(Vec2::new(-30.0, 0.0), Vec2::new(x, 0.0), None, None, None).unwrap();
+    let tangent = sk.add_line(Vec2::new(x, 0.0), Vec2::new(x, 0.0) + d * s, None, None, None).unwrap();
+    let guide = sk.add_line(Vec2::new(0.0, 0.0), d * 20.0, Some(o), None, None).unwrap();
+    let ends = |sk: &Sketch, l: usize| sk.curves[l].kind.ends().unwrap();
+    let ((m0, m1), (p, e)) = (ends(&sk, base), ends(&sk, tangent));
+    for k in [
+        ConstraintKind::Length { l: guide, value: 20.0 },
+        ConstraintKind::Horizontal { l: base },
+        ConstraintKind::Coincident { p: m1, q: p },
+        ConstraintKind::PointOnCurve { p: o, c: base },
+        ConstraintKind::PointOnCurve { p: m0, c: big },
+        ConstraintKind::PointOnCurve { p: e, c: big },
+        ConstraintKind::Angle { a: base, b: guide, value: -t, flip: false },
+        ConstraintKind::Parallel { a: tangent, b: guide },
+        ConstraintKind::Tangent { a: small, b: tangent },
+    ] {
+        sk.add_constraint(k, None).unwrap();
+    }
+    let k = sk.constraints.len();
+    sk.add_constraint(ConstraintKind::Length { l: axis_up, value: h }, None).unwrap();
+    let rep = solve(&mut sk);
+    assert!(rep.ok(), "{rep:?}");
+    (sk, tangent, k)
+}
+
+/// Sets the helper height to `h` as one edit; returns whether the edit was accepted with its
+/// sides kept, and the start x and signed length the line got.
+fn tangent_edit(sk: &mut Sketch, tangent: usize, k: usize, h: f64) -> (bool, f64, f64) {
+    let old = sk.driving_values();
+    let keep = sk.clone();
+    sk.constraints[k].kind.set_value(h);
+    let rep = solve_after_value_edit(sk, &old);
+    let t = TANGENT_ANGLE.to_radians();
+    let (a, b) = sk.curves[tangent].kind.ends().unwrap();
+    let signed = (sk.points[b].pos - sk.points[a].pos).dot(Vec2::new(t.det_cos(), -t.det_sin()));
+    let (accepted, x) = (rep.keeps_orientation(), sk.points[a].pos.x);
+    if !accepted {
+        *sk = keep;
+    }
+    (accepted, x, signed)
+}
+
+/// Rule 1 to 7: the tangent line shrinks through zero and grows the other way. The helper
+/// circle stays on the same side of the line, counted along the line as it turns. Today: refused
+/// ("would flip the sketch over"). Fails on main.
+#[test]
+fn a_tangent_line_shrunk_through_zero_grows_the_other_way() {
+    let zero = tangent_zero_height();
+    for path in [vec![18.7], vec![19.0], vec![22.0], vec![26.0], vec![19.0, 10.0], vec![26.0, 18.0, 22.0, 10.0], vec![zero - 2e-6, zero + 2e-6, 19.0]]
+    {
+        let (mut sk, tangent, k) = tangent_through_zero(10.0);
+        for &h in &path {
+            let (accepted, x, signed) = tangent_edit(&mut sk, tangent, k, h);
+            let (want_x, want_signed) = tangent_exact(h);
+            let near_zero = (h - zero).abs() < 1e-4;
+            if near_zero {
+                // A step this close to zero may be refused (rule "exactly zero"); the next one decides.
+                continue;
+            }
+            assert!(
+                accepted && (x - want_x).abs() < 1e-5 && (signed - want_signed).abs() < 1e-5,
+                "{path:?} at {h}: accepted {accepted}, start x {x} for {want_x}, signed length {signed} for {want_signed}"
+            );
+        }
+    }
+}
+
+/// Control: edits on one side of zero, right today. Drawn at 10, set to 18.6; drawn at 22 or 26,
+/// set to the other; and exactly zero, which stays refused.
+#[test]
+fn a_tangent_line_edited_on_one_side_of_zero_stays_right() {
+    for (from, to) in [(10.0, 18.6), (22.0, 26.0), (26.0, 22.0), (26.0, 19.0)] {
+        let (mut sk, tangent, k) = tangent_through_zero(from);
+        let (accepted, x, signed) = tangent_edit(&mut sk, tangent, k, to);
+        let (want_x, want_signed) = tangent_exact(to);
+        assert!(
+            accepted && (x - want_x).abs() < 1e-5 && (signed - want_signed).abs() < 1e-5,
+            "{from} to {to}: accepted {accepted}, {x} for {want_x}, {signed} for {want_signed}"
+        );
+    }
+    let (mut sk, tangent, k) = tangent_through_zero(10.0);
+    let (accepted, _, _) = tangent_edit(&mut sk, tangent, k, tangent_zero_height());
+    assert!(!accepted, "a line of exactly zero length is refused");
+}
+
+/// Rule 3, third bar, and rule 1's wider trigger: a line passes zero while it turns about 82
+/// degrees in one edit, so its first and last directions are not opposite. F is fixed at
+/// (-50, 0); Q lies on a circle of radius 10 about the origin with Q.x = F.x + `h`; P lies on
+/// y = 10 with P.x = F.x + `h` / 2 + 25, so P.x = Q.x / 2. At `h` = 50 both are at (0, 10).
+/// R is 6 from Q and 2 from the line, drawn left of P to Q and beyond Q; it goes round with the
+/// line. Today: R at its mirror place, accepted, no message (run on the command line program
+/// built on 1725bc44d9: from 58.66 to 41.34, R at (-10.852, -0.585)). Fails on main.
+#[test]
+fn a_line_that_passes_zero_while_it_turns_takes_its_point_round() {
+    let made = |h: f64| {
+        let (qx, px) = (h - 50.0, (h - 50.0) / 2.0);
+        let q = Vec2::new(qx, (100.0 - qx * qx).sqrt());
+        let p = Vec2::new(px, 10.0);
+        let mut sk = Sketch::new();
+        let o = sk.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+        let f = sk.add_point(Vec2::new(-50.0, 0.0), None).unwrap();
+        for p in [o, f] {
+            sk.add_constraint(ConstraintKind::Fix { p }, None).unwrap();
+        }
+        let c = sk.add_circle(Vec2::new(0.0, 0.0), 10.0, Some(o), None).unwrap();
+        sk.add_constraint(ConstraintKind::Radius { c, value: 10.0 }, None).unwrap();
+        let l = sk.add_line(p, q, None, None, None).unwrap();
+        let (pi, qi) = sk.curves[l].kind.ends().unwrap();
+        let u = (q - p).normalized().unwrap();
+        let along = 32.0_f64.sqrt();
+        let r = sk.add_point(q + u * along + Vec2::new(-u.y, u.x) * 2.0, None).unwrap();
+        for k in [
+            ConstraintKind::PointOnCurve { p: qi, c },
+            ConstraintKind::DistanceY { p: o, q: pi, value: 10.0 },
+            ConstraintKind::Distance { p: qi, q: r, value: 6.0 },
+            ConstraintKind::PointLineDistance { p: r, l, value: 2.0 },
+        ] {
+            sk.add_constraint(k, None).unwrap();
+        }
+        let kq = sk.constraints.len();
+        sk.add_constraint(ConstraintKind::DistanceX { p: f, q: qi, value: h }, None).unwrap();
+        sk.add_constraint(ConstraintKind::DistanceX { p: f, q: pi, value: h / 2.0 + 25.0 }, None).unwrap();
+        assert!(solve(&mut sk).ok());
+        (sk, r, kq, l)
+    };
+    // Where R belongs at `h`: beyond Q along the line's direction as it was drawn, which turns
+    // over once the line has passed zero (`h` below 50), and 2 to the left of that direction.
+    let truth = |h: f64| {
+        let qx = h - 50.0;
+        let (q, p) = (Vec2::new(qx, (100.0 - qx * qx).sqrt()), Vec2::new(qx / 2.0, 10.0));
+        let u = (q - p).normalized().unwrap() * if h < 50.0 { -1.0 } else { 1.0 };
+        q + u * 32.0_f64.sqrt() + Vec2::new(-u.y, u.x) * 2.0
+    };
+    for path in [vec![41.34], vec![45.0], vec![48.0], vec![41.34, 58.66], vec![52.0]] {
+        let (mut sk, r, kq, l) = made(58.66);
+        let name = format!("{} turned round; check the sketch", sk.curves[l].id);
+        let mut was = 58.66;
+        for &h in &path {
+            let old = sk.driving_values();
+            sk.constraints[kq].kind.set_value(h);
+            sk.constraints[kq + 1].kind.set_value(h / 2.0 + 25.0);
+            let rep = solve_after_value_edit(&mut sk, &old);
+            let at = sk.points[r].pos;
+            // Refused is allowed (rule 7 keeps today's result with a warning where the walk does
+            // not arrive); accepted with R at its mirror place is not.
+            assert!(!rep.keeps_orientation() || at.dist(truth(h)) < 1e-5, "{path:?} at {h}: R at {at:?}, belongs at {:?}; {rep:?}", truth(h));
+            // Rule 7: an edit that took the line through zero names it, whatever the line's first
+            // and last directions are; one that did not says nothing.
+            let through = (was - 50.0) * (h - 50.0) < 0.0;
+            assert_eq!(rep.turned.contains(&name), through, "{path:?} at {h}: {:?}", rep.turned);
+            was = h;
+        }
+    }
+}
+
+/// Rule 8, Soren's 2 mm jump: a point on the line x = 0, 1 mm from a level line whose height
+/// goes from 5 (or 0.001) to 100 and back. It stays on the side it was drawn on. Control: right
+/// today (main records the side; command line program: 101, and 99 when drawn below; back at 5:
+/// 6 and 4). The new walk must keep it.
+#[test]
+fn a_point_one_away_from_a_level_line_moved_far_keeps_its_side() {
+    for (h0, below) in [(5.0, false), (5.0, true), (0.001, false), (0.001, true)] {
+        let side = if below { -1.0 } else { 1.0 };
+        let mut sk = Sketch::new();
+        let o = sk.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+        sk.add_constraint(ConstraintKind::Fix { p: o }, None).unwrap();
+        let level = sk.add_line(Vec2::new(-50.0, h0), Vec2::new(50.0, h0), None, None, None).unwrap();
+        let (start, _) = sk.curves[level].kind.ends().unwrap();
+        let p = sk.add_point(Vec2::new(0.0, h0 + side), None).unwrap();
+        for k in [
+            ConstraintKind::Horizontal { l: level },
+            ConstraintKind::Length { l: level, value: 100.0 },
+            ConstraintKind::DistanceX { p: o, q: start, value: 50.0 },
+            ConstraintKind::VerticalPoints { p: o, q: p },
+            ConstraintKind::PointLineDistance { p, l: level, value: 1.0 },
+        ] {
+            sk.add_constraint(k, None).unwrap();
+        }
+        let k = sk.constraints.len();
+        sk.add_constraint(ConstraintKind::DistanceY { p: o, q: start, value: h0 }, None).unwrap();
+        assert!(solve(&mut sk).ok());
+        for h in [100.0, 5.0] {
+            let old = sk.driving_values();
+            sk.constraints[k].kind.set_value(h);
+            let rep = solve_after_value_edit(&mut sk, &old);
+            let at = sk.points[p].pos;
+            assert!(rep.keeps_orientation() && at.dist(Vec2::new(0.0, h + side)) < 1e-6, "drawn at {h0}, below {below}, set to {h}: {at:?} {rep:?}");
+        }
+    }
+}
+
+/// A line from P, which slides along y = `miss`, to the fixed point Q at `at`. It never gets
+/// shorter than `miss`: it swings half round. R is 20 from Q and 4 from the line, beyond Q and
+/// on the line's left. Returns the line, R and the index of the dimension that places P.
+fn add_near_miss(sk: &mut Sketch, at: Vec2, p0: f64, miss: f64) -> (usize, usize, usize) {
+    let q = sk.add_point(at, None).unwrap();
+    let w = sk.add_point(at + Vec2::new(-100.0, miss), None).unwrap();
+    for p in [q, w] {
+        sk.add_constraint(ConstraintKind::Fix { p }, None).unwrap();
+    }
+    let p = sk.add_point(at + Vec2::new(p0, miss), None).unwrap();
+    let rail = sk.add_line_pts(w, p, None).unwrap();
+    sk.add_constraint(ConstraintKind::Horizontal { l: rail }, None).unwrap();
+    let l = sk.add_line_pts(p, q, None).unwrap();
+    let dir = Vec2::new(-p0, -miss).normalized().unwrap();
+    let along = (400.0_f64 - 16.0).sqrt();
+    let r = sk.add_point(at + dir * along + Vec2::new(-dir.y, dir.x) * 4.0, None).unwrap();
+    sk.add_constraint(ConstraintKind::Distance { p: q, q: r, value: 20.0 }, None).unwrap();
+    sk.add_constraint(ConstraintKind::PointLineDistance { p: r, l, value: 4.0 }, None).unwrap();
+    let k = sk.constraints.len();
+    sk.add_constraint(ConstraintKind::Length { l: rail, value: 100.0 + p0 }, None).unwrap();
+    (l, r, k)
+}
+
+/// Where R of `add_near_miss` belongs with P at `p`: it swings with the line.
+fn near_miss_truth(at: Vec2, p: f64, miss: f64) -> Vec2 {
+    let dir = Vec2::new(-p, -miss).normalized().unwrap();
+    at + dir * (400.0_f64 - 16.0).sqrt() + Vec2::new(-dir.y, dir.x) * 4.0
+}
+
+/// Control: a line that only comes close to zero swings half round, and R swings with it. Right
+/// today for every miss from 3 down to 0.001 mm; the trial walk got 0.1 mm (16 to -5) wrong, which
+/// rule 8 must prevent. Below 0.001 mm a swing cannot be told from a pass and is not tested.
+#[test]
+fn a_line_that_only_comes_close_to_zero_swings_its_point_round() {
+    for miss in [3.0, 1.0, 0.5, 0.2, 0.1, 0.05, 0.01, 1e-3] {
+        for (from, to) in [(16.0, -16.0), (16.0, -5.0), (16.0, -0.5), (3.0, -16.0)] {
+            let mut sk = Sketch::new();
+            let (_, r, k) = add_near_miss(&mut sk, Vec2::new(0.0, 0.0), from, miss);
+            assert!(solve(&mut sk).ok());
+            let old = sk.driving_values();
+            sk.constraints[k].kind.set_value(100.0 + to);
+            let rep = solve_after_value_edit(&mut sk, &old);
+            let (at, want) = (sk.points[r].pos, near_miss_truth(Vec2::new(0.0, 0.0), to, miss));
+            assert!(rep.keeps_orientation() && at.dist(want) < 1e-5, "miss {miss}, P from {from} to {to}: R at {at:?}, belongs at {want:?}; {rep:?}");
+        }
+    }
+}
+
+/// Rule 8 and rule 1: the tangent shape and a near miss in one sketch, both changed by one edit
+/// (helper height 10 to 32, P from 16 to -0.5). Today: miss 0.4 is accepted with R at its mirror
+/// place and no message (command line program, 14 December); miss 0.3 is refused. The tangent
+/// line must come out right, and R must swing (refused is allowed, a wrong R is not). Fails on
+/// main.
+#[test]
+fn a_turning_line_and_a_near_miss_in_one_edit_keep_every_point() {
+    for (h, miss) in [(32.0, 0.4), (32.0, 0.3), (19.0, 0.3), (26.0, 0.3)] {
+        let (mut sk, tangent, kh) = tangent_through_zero(10.0);
+        let at = Vec2::new(200.0, 0.0);
+        let (_, r, kp) = add_near_miss(&mut sk, at, 16.0, miss);
+        assert!(solve(&mut sk).ok());
+        let old = sk.driving_values();
+        sk.constraints[kh].kind.set_value(h);
+        sk.constraints[kp].kind.set_value(100.0 - 0.5);
+        let rep = solve_after_value_edit(&mut sk, &old);
+        let (rat, want) = (sk.points[r].pos, near_miss_truth(at, -0.5, miss));
+        assert!(!rep.keeps_orientation() || rat.dist(want) < 1e-5, "H {h}, miss {miss}: R at {rat:?}, belongs at {want:?}; {rep:?}");
+        if rep.keeps_orientation() {
+            let t = TANGENT_ANGLE.to_radians();
+            let (a, b) = sk.curves[tangent].kind.ends().unwrap();
+            let signed = (sk.points[b].pos - sk.points[a].pos).dot(Vec2::new(t.det_cos(), -t.det_sin()));
+            assert!((signed - tangent_exact(h).1).abs() < 1e-5, "H {h}, miss {miss}: tangent signed length {signed}");
+        }
+    }
+}
+
+/// The report names a line the edit turned round (its name, then "turned round; check the
+/// sketch"), and says nothing of an edit that turned none. It does not refuse the edit.
+#[test]
+fn the_report_names_a_line_the_edit_turned_round() {
+    let edit = |h: f64| {
+        let (mut sk, _, k) = tangent_through_zero(10.0);
+        assert!(solve(&mut sk).ok());
+        let old = sk.driving_values();
+        sk.constraints[k].kind.set_value(h);
+        solve_after_value_edit(&mut sk, &old)
+    };
+    let past = edit(30.0);
+    assert!(past.keeps_orientation() && past.turned == ["l3 turned round; check the sketch"], "{past:?}");
+    let short = edit(12.0);
+    assert!(short.keeps_orientation() && short.turned.is_empty(), "{short:?}");
+    // A line that swings half round past a fixed point is named too, with the name it has in the sketch.
+    let mut sk = Sketch::new();
+    let (_, _, k) = add_near_miss(&mut sk, Vec2::new(0.0, 0.0), 16.0, 3.0);
+    assert!(solve(&mut sk).ok());
+    let old = sk.driving_values();
+    sk.constraints[k].kind.set_value(100.0 - 5.0);
+    let swung = solve_after_value_edit(&mut sk, &old);
+    assert!(swung.keeps_orientation() && swung.turned == ["l2 turned round; check the sketch"], "{swung:?}");
+}
+
+/// The report also carries the bare ids of the lines turned round (`turned_lines`) and whether the
+/// walk was needed to keep them (`walk_saved`: the plain way would have put one on its other side),
+/// for a pick that has to show the turn. An edit that turned none carries neither. Where the walk
+/// does save a line, the engine's chord test (`profile_fallback_tests`) covers it: that edit is
+/// refused only because `walk_saved` is set.
+#[test]
+fn the_report_says_which_lines_turned_and_whether_the_walk_kept_them() {
+    let edit = |h: f64| {
+        let (mut sk, _, k) = tangent_through_zero(10.0);
+        assert!(solve(&mut sk).ok());
+        let old = sk.driving_values();
+        sk.constraints[k].kind.set_value(h);
+        solve_after_value_edit(&mut sk, &old)
+    };
+    let past = edit(30.0);
+    assert_eq!(past.turned_lines, ["l3"], "{past:?}");
+    // `walk_saved` is what the solve refused before the walk. The tangent keeps its circle on one
+    // side of a line that turns round, so the walk carries that side's sign over: the way before
+    // the walk is judged by the sign as stored, under which 18.7 and 30 were refused and 32 taken.
+    for (h, refused_then) in [(18.7, true), (30.0, true), (32.0, false)] {
+        let report = edit(h);
+        assert_eq!(report.walk_saved, refused_then, "H {h}: {report:?}");
+    }
+    let short = edit(12.0);
+    assert!(short.turned_lines.is_empty() && !short.walk_saved, "{short:?}");
+    // A line that swings half round past a fixed point is named with the name it has in the sketch.
+    let mut sk = Sketch::new();
+    let (_, _, k) = add_near_miss(&mut sk, Vec2::new(0.0, 0.0), 16.0, 3.0);
+    assert!(solve(&mut sk).ok());
+    let old = sk.driving_values();
+    sk.constraints[k].kind.set_value(100.0 - 5.0);
+    let swung = solve_after_value_edit(&mut sk, &old);
+    assert_eq!(swung.turned_lines, ["l2"], "{swung:?}");
+    assert!(!swung.walk_saved, "the plain way keeps this turn too: {swung:?}");
+    // A report read from an older save has neither.
+    let plain = solve(&mut tangent_through_zero(10.0).0);
+    assert!(plain.turned_lines.is_empty() && !plain.walk_saved, "{plain:?}");
+}
+
+/// Rule 3, "only for covered points": a point at the crossing of a known line and a known circle
+/// has two places, so it is followed only where its side along the line is recorded. A point
+/// that stands alone on both (no line end, no offset) has its side recorded all the same; one
+/// right under the centre (no side to speak of) has none and is not followed.
+#[test]
+fn a_point_on_a_known_line_and_a_known_circle_is_followed_only_with_its_side_recorded() {
+    let crossing = |x: f64, radius: f64| {
+        let mut sk = Sketch::new();
+        let o = sk.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+        let (a, b) = (sk.add_point(Vec2::new(-10.0, 4.0), None).unwrap(), sk.add_point(Vec2::new(10.0, 4.0), None).unwrap());
+        for p in [o, a, b] {
+            sk.add_constraint(ConstraintKind::Fix { p }, None).unwrap();
+        }
+        let line = sk.add_line_pts(a, b, None).unwrap();
+        let c = sk.add_circle(Vec2::new(0.0, 0.0), radius, Some(o), None).unwrap();
+        sk.add_constraint(ConstraintKind::Radius { c, value: radius }, None).unwrap();
+        let p = sk.add_point(Vec2::new(x, 4.0), None).unwrap();
+        sk.add_constraint(ConstraintKind::PointOnCurve { p, c: line }, None).unwrap();
+        sk.add_constraint(ConstraintKind::PointOnCurve { p, c }, None).unwrap();
+        (sk, p)
+    };
+    let (sk, p) = crossing(3.0, 5.0);
+    assert!(followed_points(&sk)[p], "the other crossing is (-3, 4): the side along the line is the choice");
+    let (sk, p) = crossing(0.0, 4.0);
+    assert!(!followed_points(&sk)[p], "tangent: no side to keep, so not followed");
+}
+
+/// Rule 3 and the recording clearance: a side that is a hair from nothing at the size of the sketch
+/// is no side to keep, so the point is not followed; the same crossing at a clear offset is. And
+/// two lines along one another are no pair: a point on both is still anywhere along them.
+#[test]
+fn a_side_under_the_clearance_and_a_condition_given_twice_do_not_cover_a_point() {
+    let crossing = |x: f64, radius: f64| {
+        let h = (radius * radius - x * x).sqrt();
+        let mut sk = Sketch::new();
+        let o = sk.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+        let (a, b) = (sk.add_point(Vec2::new(-radius, h), None).unwrap(), sk.add_point(Vec2::new(radius, h), None).unwrap());
+        for p in [o, a, b] {
+            sk.add_constraint(ConstraintKind::Fix { p }, None).unwrap();
+        }
+        let line = sk.add_line_pts(a, b, None).unwrap();
+        let c = sk.add_circle(Vec2::new(0.0, 0.0), radius, Some(o), None).unwrap();
+        sk.add_constraint(ConstraintKind::Radius { c, value: radius }, None).unwrap();
+        let p = sk.add_point(Vec2::new(x, h), None).unwrap();
+        sk.add_constraint(ConstraintKind::PointOnCurve { p, c: line }, None).unwrap();
+        sk.add_constraint(ConstraintKind::PointOnCurve { p, c }, None).unwrap();
+        (sk, p)
+    };
+    let (sk, p) = crossing(300.0, 1000.0);
+    assert!(followed_points(&sk)[p], "a clear side along the line is recorded");
+    let (sk, p) = crossing(0.01, 1000.0);
+    assert!(!followed_points(&sk)[p], "0.01 at a size of 1000 is no side to keep");
+    // Two lines that lie along one another place nothing, however many are given: the point is
+    // on both, and still anywhere along them.
+    let mut sk = Sketch::new();
+    let mut lines = Vec::new();
+    for reach in [10.0, 20.0] {
+        let (a, b) = (sk.add_point(Vec2::new(-reach, 4.0), None).unwrap(), sk.add_point(Vec2::new(reach, 4.0), None).unwrap());
+        for p in [a, b] {
+            sk.add_constraint(ConstraintKind::Fix { p }, None).unwrap();
+        }
+        lines.push(sk.add_line_pts(a, b, None).unwrap());
+    }
+    assert_ne!(lines[0], lines[1], "two lines of their own, not one given twice");
+    let p = sk.add_point(Vec2::new(3.0, 4.0), None).unwrap();
+    for &c in &lines {
+        sk.add_constraint(ConstraintKind::PointOnCurve { p, c }, None).unwrap();
+    }
+    assert!(!followed_points(&sk)[p], "two lines along one another do not place a point");
+    // Lines that cross do.
+    let mut sk = Sketch::new();
+    let mut lines = Vec::new();
+    for ((x0, y0), (x1, y1)) in [((-10.0, 4.0), (10.0, 4.0)), ((3.0, -9.0), (3.0, 9.0))] {
+        let (a, b) = (sk.add_point(Vec2::new(x0, y0), None).unwrap(), sk.add_point(Vec2::new(x1, y1), None).unwrap());
+        for p in [a, b] {
+            sk.add_constraint(ConstraintKind::Fix { p }, None).unwrap();
+        }
+        lines.push(sk.add_line_pts(a, b, None).unwrap());
+    }
+    let p = sk.add_point(Vec2::new(3.0, 4.0), None).unwrap();
+    for &c in &lines {
+        sk.add_constraint(ConstraintKind::PointOnCurve { p, c }, None).unwrap();
+    }
+    assert!(followed_points(&sk)[p], "two lines that cross place a point");
+}
+
+/// A point is placed by one pair of its conditions, and followed only when that pair's own
+/// two-way choice has a side recorded. A point two circles meet in has the turn of its two
+/// centres; a side recorded for something else about it (here the way it lies up from one centre)
+/// does not make up for a turn that is not listed, and the list stops at its cap.
+#[test]
+fn a_point_is_followed_only_through_the_side_of_its_own_locating_pair() {
+    let build = |fillers: usize| {
+        let mut sk = Sketch::new();
+        let fixed = |sk: &mut Sketch, x: f64, y: f64| {
+            let p = sk.add_point(Vec2::new(x, y), None).unwrap();
+            sk.add_constraint(ConstraintKind::Fix { p }, None).unwrap();
+            p
+        };
+        let (a, b) = (fixed(&mut sk, 0.0, 0.0), fixed(&mut sk, 0.0, 8.0));
+        let p = sk.add_point(Vec2::new(3.0, 4.0), None).unwrap();
+        // Each filler is a point on a line of its own, at a distance from `p`: the way along its
+        // line is one more side, and a connected one, listed before `p`'s turn.
+        for i in 0..fillers {
+            let reach = 500.0 + i as f64;
+            let (u, v) = (fixed(&mut sk, -reach, 10.0), fixed(&mut sk, reach, 10.0));
+            let line = sk.add_line_pts(u, v, None).unwrap();
+            let q = sk.add_point(Vec2::new(13.0 + i as f64, 10.0), None).unwrap();
+            sk.add_constraint(ConstraintKind::PointOnCurve { p: q, c: line }, None).unwrap();
+            let far = (10.0 + i as f64).det_hypot(6.0);
+            sk.add_constraint(ConstraintKind::Distance { p, q, value: far }, None).unwrap();
+        }
+        sk.add_constraint(ConstraintKind::Distance { p: a, q: p, value: 5.0 }, None).unwrap();
+        sk.add_constraint(ConstraintKind::Distance { p: b, q: p, value: 5.0 }, None).unwrap();
+        sk.add_constraint(ConstraintKind::DistanceY { p: a, q: p, value: 4.0 }, None).unwrap();
+        (sk, p)
+    };
+    let (sk, p) = build(0);
+    assert!(followed_points(&sk)[p], "with room in the list, the turn of the two centres is recorded and the point followed");
+    let (sk, p) = build(256);
+    assert!(soft_sides_of(&sk) >= 256, "the list is full of the fillers' sides");
+    assert!(!followed_points(&sk)[p], "the turn is not listed, and the way up from one centre is another choice");
+}
+
+/// Rule 7, nothing accepted today becomes refused: the walk that follows the lines spends its
+/// own allowance, and where it does not arrive the way before it starts with the allowance it
+/// would have had without the walk. The walk is given a few iterations (enough to spend work,
+/// not to arrive); the allowance the way before it starts with is read, and must be the one
+/// before the walk, not what the walk left of it.
+#[test]
+fn a_walk_that_does_not_arrive_leaves_the_way_before_it_its_whole_budget() {
+    let (mut sk, _, k) = tangent_through_zero(10.0);
+    assert!(solve(&mut sk).ok());
+    let old = sk.driving_values();
+    sk.constraints[k].kind.set_value(30.0);
+    follow_override::take_fallbacks();
+    follow_override::set(Some(5));
+    edit_work_override::set(Some(4_000_000_000));
+    let report = switch::without_differential(|| solve_after_value_edit(&mut sk, &old));
+    edit_work_override::set(None);
+    follow_override::set(None);
+    let falls = follow_override::take_fallbacks();
+    assert!(report.ok(), "{report:?}");
+    assert!(!falls.is_empty(), "the walk was to run out before it arrived");
+    for (before, start) in falls {
+        assert!(before.is_some() && before == start, "the way before the walk started with {start:?} of the {before:?} it had");
+    }
+}
+
+/// A walk that does not arrive names the lines it was asked about, though the way before it leaves
+/// every line the way it began: the warning is for the unfinished walk, not for a line that
+/// came out turned. Short of the height where the line is zero long, the line is the same way
+/// round at the end, so only the unfinished walk can name it.
+#[test]
+fn an_unfinished_walk_names_its_lines_though_none_ends_turned() {
+    let (mut sk, tangent, k) = tangent_through_zero(10.0);
+    assert!(solve(&mut sk).ok());
+    let old = sk.driving_values();
+    let ends = |sk: &Sketch| {
+        let (a, b) = sk.curves[tangent].kind.ends().unwrap();
+        sk.points[b].pos - sk.points[a].pos
+    };
+    let before = ends(&sk);
+    sk.constraints[k].kind.set_value(15.0);
+    follow_override::take_walks();
+    follow_override::set(Some(5));
+    edit_work_override::set(Some(4_000_000_000));
+    let report = switch::without_differential(|| solve_after_value_edit(&mut sk, &old));
+    edit_work_override::set(None);
+    follow_override::set(None);
+    let walks = follow_override::take_walks();
+    assert!(report.ok(), "{report:?}");
+    assert!(walks.iter().any(|w| !w.arrived), "the walk was to run out before it arrived: {walks:?}");
+    assert!(before.dot(ends(&sk)) > 0.0, "the line ends the way round it began");
+    assert!(report.turned.iter().any(|t| t.contains("turned round")), "the unfinished walk is named: {report:?}");
+}
+
+/// Rule 7 for the components after it: the walk that follows the lines spends an allowance of its
+/// own whether it arrives or not, whether the one-jump result held or not, and leaves the edit's
+/// allowance as it found it, so the next component starts with all of it. Edits to several
+/// heights, with the walk allowed its whole length and then a few iterations, make walks that
+/// arrive and walks that do not; each is asked for the work it spent and what it left.
+#[test]
+fn a_walk_never_takes_from_the_edits_allowance_whether_or_not_it_arrives() {
+    let mut walks = Vec::new();
+    for limit in [None, Some(5)] {
+        for h in [15.0, 22.0, 30.0, 40.0] {
+            let (mut sk, _, k) = tangent_through_zero(10.0);
+            assert!(solve(&mut sk).ok());
+            let old = sk.driving_values();
+            sk.constraints[k].kind.set_value(h);
+            follow_override::take_walks();
+            follow_override::set(limit);
+            edit_work_override::set(Some(4_000_000_000));
+            switch::without_differential(|| solve_after_value_edit(&mut sk, &old));
+            edit_work_override::set(None);
+            follow_override::set(None);
+            walks.extend(follow_override::take_walks().into_iter().map(|w| (limit, h, w)));
+        }
+    }
+    assert!(walks.iter().any(|(_, _, w)| w.arrived && w.spent > 0), "a walk that arrived and did work: {walks:?}");
+    assert!(walks.iter().any(|(_, _, w)| !w.arrived && !w.held && w.spent > 0), "a walk that did not arrive and did work: {walks:?}");
+    assert!(
+        walks.iter().any(|(_, _, w)| !w.arrived && w.held && w.spent > 0),
+        "a walk that did not arrive, with the one-jump result held: {walks:?}"
+    );
+    for (limit, h, w) in &walks {
+        assert!(
+            w.edit_before.is_some() && w.edit_before == w.edit_after,
+            "limit {limit:?}, height {h}: the walk took from the edit's allowance: {w:?}"
+        );
+    }
+}
+
+/// Rule 7 at the edge of what the edit may spend: an edit that the way before the walk solves with
+/// the least allowance it solves with (the walk given no iterations) is solved with the same
+/// allowance when the walk is asked for first, whether the walk arrives or not, and the walk did
+/// work of its own.
+#[test]
+fn an_edit_the_old_way_solves_with_its_least_allowance_is_solved_with_the_walk_too() {
+    let edit = |work: u64, limit: Option<usize>| {
+        let (mut sk, _, k) = tangent_through_zero(10.0);
+        assert!(solve(&mut sk).ok());
+        let old = sk.driving_values();
+        sk.constraints[k].kind.set_value(30.0);
+        follow_override::take_walks();
+        follow_override::set(limit);
+        edit_work_override::set(Some(work as usize));
+        let report = switch::without_differential(|| solve_after_value_edit(&mut sk, &old));
+        edit_work_override::set(None);
+        follow_override::set(None);
+        (report.ok(), follow_override::take_walks())
+    };
+    let mut work = 1_000u64;
+    while work < 4_000_000_000 && !edit(work, Some(0)).0 {
+        work *= 2;
+    }
+    assert!(work < 4_000_000_000 && edit(work, Some(0)).0, "the old way solves it with some allowance");
+    // The doubling gives a pass and the fail before it; the least allowance is found between them
+    // to a hundredth, and the walk is compared at the passing end of that pair.
+    let grid = work;
+    let (mut lo, mut hi) = (work / 2, work);
+    while hi - lo > hi / 100 {
+        let mid = lo + (hi - lo) / 2;
+        if edit(mid, Some(0)).0 {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    assert!(!edit(lo, Some(0)).0 && edit(hi, Some(0)).0, "an adjacent fail and pass: {lo} and {hi}");
+    let work = hi;
+    for limit in [None, Some(5)] {
+        let (ok, walks) = edit(work, limit);
+        assert!(ok, "the old way solves it with {work}; with the walk first (limit {limit:?}) it is refused");
+        assert!(walks.iter().all(|w| w.edit_before == w.edit_after), "{walks:?}");
+    }
+    // At the least allowance the one-jump solve leaves the walk nothing to spend; at the grid's
+    // pass, which has room, the walk is shown to do work of its own.
+    let (ok, walks) = edit(grid, None);
+    assert!(ok && walks.iter().any(|w| w.spent > 0), "the walk did work of its own at {grid}: {walks:?}");
+}
+
+/// Rule 6: the proof (the reach tests and the halving through zero) has an allowance of its own for
+/// the whole walk, and each of its solves is cut to what is left of it.
+#[test]
+fn the_proof_of_a_walk_never_spends_more_than_its_allowance() {
+    let (mut sk, _, k) = tangent_through_zero(10.0);
+    assert!(solve(&mut sk).ok());
+    let old = sk.driving_values();
+    sk.constraints[k].kind.set_value(30.0);
+    follow_override::take_proofs();
+    follow_override::set_proof(Some(30));
+    edit_work_override::set(Some(4_000_000_000));
+    let report = switch::without_differential(|| solve_after_value_edit(&mut sk, &old));
+    edit_work_override::set(None);
+    follow_override::set_proof(None);
+    let spent = follow_override::take_proofs();
+    assert!(report.ok(), "{report:?}");
+    assert!(!spent.is_empty(), "the walk was to be asked for");
+    for s in spent {
+        assert!(s <= 30, "the proof spent {s} of the 30 it had");
+    }
+}
+
+/// A point with a distance to every end of a great many lines has more sides than may be recorded;
+/// the listing stops at the cap and does not look at every pair the constraints make.
+#[test]
+fn listing_the_sides_stops_at_its_cap_and_does_not_scan_every_pair() {
+    let mut sk = Sketch::new();
+    let hub = sk.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+    for i in 0..400 {
+        let far = sk.add_point(Vec2::new(10.0 + i as f64, 3.0), None).unwrap();
+        sk.add_line_pts(hub, far, None).unwrap();
+        sk.add_constraint(ConstraintKind::Distance { p: hub, q: far, value: 10.0 + i as f64 }, None).unwrap();
+    }
+    follow_override::take_scans();
+    let sides = soft_sides_of(&sk);
+    let scans = follow_override::take_scans();
+    assert_eq!(sides, 256, "the listing is capped at 256");
+    assert!(scans <= 4 * 256, "{scans} looks to list 256 sides of 400 lines");
+}
+
+/// The same two points given a great many distances (a sketch may be made of such a pile of
+/// dimensions, hostile or not) make no more sides than the one pair of them, and the listing does
+/// not look at every pair of the pile: its looks stay a small multiple of what may be recorded.
+#[test]
+fn listing_the_sides_of_a_pile_of_distances_between_two_points_does_not_scan_every_pair() {
+    let mut sk = Sketch::new();
+    let a = sk.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+    let p = sk.add_point(Vec2::new(5.0, 0.0), None).unwrap();
+    for i in 0..400 {
+        sk.add_constraint(ConstraintKind::Distance { p, q: a, value: 5.0 + i as f64 * 1e-6 }, None).unwrap();
+    }
+    assert!(sk.constraints.len() >= 400, "the pile is all there: {}", sk.constraints.len());
+    follow_override::take_scans();
+    soft_sides_of(&sk);
+    let scans = follow_override::take_scans();
+    assert!(scans <= 4 * 256, "{scans} looks at a pile of 400 distances between two points");
+}
+
+/// Points all at a distance from every other (no turn to record between any two, they are joined)
+/// make a great many pairs and no sides: the listing still takes only so many looks.
+#[test]
+fn listing_the_sides_of_points_all_dimensioned_to_one_another_takes_a_bounded_number_of_looks() {
+    let mut sk = Sketch::new();
+    let pts: Vec<usize> = (0..60).map(|i| sk.add_point(Vec2::new(i as f64, (i * i % 7) as f64), None).unwrap()).collect();
+    for (i, &p) in pts.iter().enumerate() {
+        for &q in &pts[i + 1..] {
+            sk.add_constraint(ConstraintKind::Distance { p, q, value: 3.0 + (p * 100 + q) as f64 * 1e-3 }, None).unwrap();
+        }
+    }
+    follow_override::take_scans();
+    soft_sides_of(&sk);
+    let scans = follow_override::take_scans();
+    assert!(scans <= 8 * 256 + 1, "{scans} looks at 1770 dimensions between 60 points");
+}
+
+/// Rule 3 and rule 8 at small sizes (Soren's tiny steps): P slides along a line through Q (a miss
+/// of exactly none), so the line passes zero length. From 0.001 and from 0.016 to the same on the
+/// other side, the line turns and R stays where it was (main swings it to the mirror place). Smaller
+/// steps (0.0002) keep today's way, inside the bar, and are not tested.
+#[test]
+fn a_line_that_passes_zero_in_a_tiny_step_turns_and_its_point_stays() {
+    for size in [16.0, 0.016, 0.001] {
+        for sign in [1.0, -1.0] {
+            let (from, to) = (sign * size, -sign * size);
+            let mut sk = Sketch::new();
+            let (l, r, k) = add_near_miss(&mut sk, Vec2::new(0.0, 0.0), from, 0.0);
+            assert!(solve(&mut sk).ok());
+            let (before, name) = (sk.points[r].pos, format!("{} turned round; check the sketch", sk.curves[l].id));
+            let old = sk.driving_values();
+            sk.constraints[k].kind.set_value(100.0 + to);
+            let rep = solve_after_value_edit(&mut sk, &old);
+            let at = sk.points[r].pos;
+            assert!(rep.keeps_orientation() && at.dist(before) < 1e-5, "P from {from} to {to}: R at {at:?}, stays at {before:?}; {rep:?}");
+            assert!(rep.turned.contains(&name), "P from {from} to {to}: {:?}", rep.turned);
+        }
+    }
+}
+
+/// Rule 8: the reach test's middle must keep the sides the walk records, as the two ends do.
+/// A small edit that turns nothing reaches its values by the straight way with its own signs, and
+/// not with any one of them turned over (the middle shows the turned side as lost).
+#[test]
+fn the_middle_of_a_reach_keeps_the_recorded_sides() {
+    let (mut sk, _, k) = tangent_through_zero(10.0);
+    assert!(solve(&mut sk).ok());
+    let before = sk.clone();
+    let old = sk.driving_values();
+    sk.constraints[k].kind.set_value(10.5);
+    let rep = solve_after_value_edit(&mut sk, &old);
+    assert!(rep.ok(), "{rep:?}");
+    assert_eq!(reach_probe(&before, &sk, false), Some(true), "its own signs are kept in the middle");
+    assert_eq!(reach_probe(&before, &sk, true), Some(false), "a side turned over is not kept in the middle");
+}
+
+/// A line that is exactly nothing at a step of the walk is taken beside it: P goes from 16 to -16
+/// and the line is of no length at the halfway step, then turns and R stays.
+#[test]
+fn a_line_of_no_length_at_a_step_of_the_walk_is_taken_beside_it() {
+    for sign in [1.0, -1.0] {
+        let (from, to) = (sign * 16.0, -sign * 16.0);
+        let mut sk = Sketch::new();
+        let (l, r, k) = add_near_miss(&mut sk, Vec2::new(0.0, 0.0), from, 0.0);
+        assert!(solve(&mut sk).ok());
+        let (before, name) = (sk.points[r].pos, format!("{} turned round; check the sketch", sk.curves[l].id));
+        let old = sk.driving_values();
+        sk.constraints[k].kind.set_value(100.0 + to);
+        let rep = solve_after_value_edit(&mut sk, &old);
+        let at = sk.points[r].pos;
+        assert!(rep.keeps_orientation() && at.dist(before) < 1e-5, "P from {from} to {to}: R at {at:?}, stays at {before:?}; {rep:?}");
+        assert!(rep.turned.contains(&name), "P from {from} to {to}: {:?}", rep.turned);
     }
 }

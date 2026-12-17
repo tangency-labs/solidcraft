@@ -2855,9 +2855,14 @@ fn validate_selection(s: &str, in_mixed: bool) -> Result<()> {
             let mut sides: Option<&'de RawValue> = None;
             let mut picks: Option<&'de RawValue> = None;
             let mut other_key = false;
+            let mut before_two_parts = false;
             while let Some(key) = map.next_key::<BorrowedKey<'de>>()? {
                 match key.0.as_ref() {
                     "type" => kind = map.next_value_seed(OptStrSeed)?,
+                    "before_two_parts" => {
+                        map.next_value::<bool>()?;
+                        before_two_parts = true;
+                    }
                     "profiles" => profiles = Some(map.next_value::<&'de RawValue>()?),
                     "associations" => associations = Some(map.next_value::<&'de RawValue>()?),
                     "links" => links = Some(map.next_value::<&'de RawValue>()?),
@@ -2872,6 +2877,8 @@ fn validate_selection(s: &str, in_mixed: bool) -> Result<()> {
             }
             // `picks` belongs to a mixed list alone.
             let other_key = other_key || (picks.is_some() && kind.as_deref() != Some("mixed"));
+            // `before_two_parts` marks a pick that saves its sides, and no other.
+            let other_key = other_key || (before_two_parts && !matches!(kind.as_deref(), Some("sided_curves" | "curves")));
             match kind.as_deref() {
                 Some("mixed") => {
                     if self.1 || other_key || profiles.is_some() || associations.is_some() || links.is_some() || loops.is_some() || sides.is_some() {

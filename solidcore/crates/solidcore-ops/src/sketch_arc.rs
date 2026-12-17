@@ -14,6 +14,16 @@ pub fn distance(a: [f64; 2], b: [f64; 2]) -> f64 {
     math::distance_2d(a, b)
 }
 
+pub use math::{PlanarContact, PlanarCurve2d};
+
+/// How two planar curves, each over its whole drawn extent, touch within `tol`: apart or only at
+/// an end of both, or not (a crossing, a touch inside one, a stretch run together), or not
+/// readable.
+#[must_use]
+pub fn curves_contact(first: &PlanarCurve2d, second: &PlanarCurve2d, tol: f64) -> PlanarContact {
+    math::planar_curves_contact_2d(first, second, tol)
+}
+
 /// Whether the region on the left of the piece from `a` to `b` of a counter-clockwise loop
 /// lies left of the line from `p` to `q` (`Some(true)`) or right of it (`Some(false)`); `None`
 /// when the piece is not on that line, within `tol` times its size.

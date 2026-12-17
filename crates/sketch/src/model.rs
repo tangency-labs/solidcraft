@@ -1461,6 +1461,42 @@ impl Sketch {
         self.points.get(i).map(|p| p.pos)
     }
 
+    /// The lines (curve ids) that point the other way in `after` than they do here: the new direction
+    /// has a negative component along the old (the line was turned past a right angle). This only
+    /// nominates: it neither proves a reversal through zero length nor a refusal. A line that is a point in either sketch, or is not in
+    /// both, is not named. This reads the finished geometry only, whatever held the line's ends.
+    pub fn lines_turned_round(&self, after: &Sketch) -> Vec<String> {
+        let direction = |sketch: &Sketch, id: &str| match sketch.curves.iter().find(|c| c.id == id)?.kind {
+            CurveKind::Line { a, b } => cad_geom::sketch::line_direction(sketch.point(a)?, sketch.point(b)?),
+            _ => None,
+        };
+        self.curves
+            .iter()
+            .filter(|c| matches!(c.kind, CurveKind::Line { .. }))
+            .filter(|c| direction(self, &c.id).zip(direction(after, &c.id)).is_some_and(|(was, now)| cad_geom::sketch::turned_past_square(was, now)))
+            .map(|c| c.id.clone())
+            .collect()
+    }
+
+    /// Whether the line `line` is held level (or plumb) and runs the other way along that axis in
+    /// `after` than here. Its other direction component is held at nothing, so any way from the
+    /// one to the other passes through zero length: a proved collapse.
+    pub fn line_held_through_zero(&self, after: &Sketch, line: &str) -> bool {
+        let Some(l) = self.curves.iter().position(|c| c.id == line) else { return false };
+        let Some(CurveKind::Line { a, b }) = self.curves.get(l).map(|c| &c.kind) else { return false };
+        let ends = |sketch: &Sketch| sketch.point(*a).zip(sketch.point(*b));
+        self.constraints.iter().filter(|c| !c.driven).any(|c| {
+            let x = match c.kind {
+                ConstraintKind::Horizontal { l: k } if k == l => true,
+                ConstraintKind::Vertical { l: k } if k == l => false,
+                ConstraintKind::HorizontalPoints { p, q } if (p == *a && q == *b) || (p == *b && q == *a) => true,
+                ConstraintKind::VerticalPoints { p, q } if (p == *a && q == *b) || (p == *b && q == *a) => false,
+                _ => return false,
+            };
+            ends(self).zip(ends(after)).is_some_and(|(was, now)| cad_geom::sketch::reversed_along_axis(was, now, x))
+        })
+    }
+
     pub(crate) fn check_pos(p: Vec2) -> Result<Vec2> {
         if in_range(p) { Ok(p) } else { Err(SketchError::Invalid(format!("point {:?}", [p.x, p.y]))) }
     }

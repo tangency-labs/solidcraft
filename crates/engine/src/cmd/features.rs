@@ -1005,13 +1005,13 @@ fn stable_one(s: &Session, sketch: u64, ss: &solidcraft_doc::SolvedSketch, sel: 
                 }
             }
             let count = normalized.len();
-            let mut selection = ProfileSel::Curves { loops: normalized, sides: Vec::new() };
+            let mut selection = ProfileSel::Curves { loops: normalized, sides: Vec::new(), before_two_parts: false };
             let found = solidcraft_doc::profile_selection_indices(ss, &selection)?;
             // The side of each curve the named profiles lie on, so the pick still names them
             // when a change makes a twin bounded by the same curves (#23291). Offset roles are
             // renamed by their offset, so loops with them keep their curves alone.
             if found.len() == count
-                && let ProfileSel::Curves { loops, sides } = &mut selection
+                && let ProfileSel::Curves { loops, sides, .. } = &mut selection
             {
                 *sides = solidcraft_doc::picked_sides(ss, &found, loops, &dynamic_loops);
             }
@@ -1063,7 +1063,7 @@ fn stable_one(s: &Session, sketch: u64, ss: &solidcraft_doc::SolvedSketch, sel: 
                         .ok_or_else(|| EngineError::Other(format!("offset association `{id}` changed during profile capture")))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            ProfileSel::Curves { loops, sides: Vec::new() }
+            ProfileSel::Curves { loops, sides: Vec::new(), before_two_parts: false }
         }
         captured => captured,
     };
@@ -1153,7 +1153,93 @@ pub(super) fn exact_regions(p: &Value) -> bool {
     bool_(p, "exact_regions").unwrap_or(false)
 }
 
+/// A pick a command is given is a pick made now: it never carries the mark of a pick from an older
+/// design (`before_two_parts`), which only the format step of an opened design sets.
+fn made_now(selection: &mut ProfileSel) {
+    match selection {
+        ProfileSel::Curves { before_two_parts, .. } | ProfileSel::SidedCurves { before_two_parts, .. } => *before_two_parts = false,
+        ProfileSel::Mixed { picks } => picks.iter_mut().for_each(made_now),
+        _ => {}
+    }
+}
+
+/// An edit that gives a typed pick is a pick made now too, unless the design already holds that same
+/// pick (an older design's, as saved): its mark stays on the picks it had, and goes from the others.
+pub(super) fn made_now_unless_held(selection: &mut ProfileSel, held: &[&ProfileSel]) {
+    fn flat<'a>(sel: &'a ProfileSel, out: &mut Vec<&'a ProfileSel>) {
+        match sel {
+            ProfileSel::Mixed { picks } => picks.iter().for_each(|pick| flat(pick, out)),
+            other => out.push(other),
+        }
+    }
+    let mut every = Vec::new();
+    held.iter().for_each(|sel| flat(sel, &mut every));
+    fn go(selection: &mut ProfileSel, every: &[&ProfileSel]) {
+        match selection {
+            ProfileSel::Mixed { picks } => picks.iter_mut().for_each(|pick| go(pick, every)),
+            ProfileSel::Curves { .. } | ProfileSel::SidedCurves { .. } if !every.iter().any(|held| **held == *selection) => made_now(selection),
+            _ => {}
+        }
+    }
+    go(selection, &every);
+}
+
+/// A pick that saves its sides, as the curves of each loop with the side saved for each (sorted),
+/// for telling whether two picks are the same one: the mark of an older design's pick does not
+/// count, and a pick kept as curves or as curves with sides is the same pick when they name the
+/// same loops on the same sides. The other side of a curve is another pick.
+fn saved_loops(selection: &ProfileSel) -> Option<Vec<Vec<(String, Option<solidcraft_doc::CurveSide>)>>> {
+    let mut loops: Vec<Vec<(String, Option<solidcraft_doc::CurveSide>)>> = match selection {
+        ProfileSel::Curves { loops, sides, .. } if !sides.is_empty() => loops
+            .iter()
+            .enumerate()
+            .map(|(i, l)| {
+                let saved = sides.get(i).map(Vec::as_slice).unwrap_or_default();
+                l.iter().map(|c| (c.clone(), saved.iter().find(|s| s.curve == *c).map(|s| s.side))).collect()
+            })
+            .collect(),
+        ProfileSel::SidedCurves { loops, .. } => loops.iter().map(|l| l.iter().map(|s| (s.curve.clone(), Some(s.side))).collect()).collect(),
+        _ => return None,
+    };
+    loops.iter_mut().for_each(|l| l.sort());
+    loops.sort();
+    Some(loops)
+}
+
+/// A redefine that gives a pick the feature already held (the same loops of curves, as the window
+/// sends back what it was opened with) leaves it the pick it was: it keeps the mark of an older
+/// design's pick, which a pick made now never has ([`made_now`]).
+pub(super) fn keep_older_mark(selection: &mut ProfileSel, held: &[&ProfileSel]) {
+    fn older(pick: &ProfileSel, mine: &[Vec<(String, Option<solidcraft_doc::CurveSide>)>]) -> bool {
+        match pick {
+            ProfileSel::Mixed { picks } => picks.iter().any(|pick| older(pick, mine)),
+            ProfileSel::Curves { before_two_parts: true, .. } | ProfileSel::SidedCurves { before_two_parts: true, .. } => {
+                saved_loops(pick).is_some_and(|loops| loops == mine)
+            }
+            _ => false,
+        }
+    }
+    match selection {
+        ProfileSel::Mixed { picks } => picks.iter_mut().for_each(|pick| keep_older_mark(pick, held)),
+        ProfileSel::Curves { .. } | ProfileSel::SidedCurves { .. } => {
+            let Some(mine) = saved_loops(&*selection) else { return };
+            if held.iter().any(|pick| older(pick, &mine))
+                && let ProfileSel::Curves { before_two_parts, .. } | ProfileSel::SidedCurves { before_two_parts, .. } = selection
+            {
+                *before_two_parts = true;
+            }
+        }
+        _ => {}
+    }
+}
+
 pub(crate) fn profiles(p: &Value, cmd: &str) -> Result<ProfileSel> {
+    let mut selection = profiles_given(p, cmd)?;
+    made_now(&mut selection);
+    Ok(selection)
+}
+
+fn profiles_given(p: &Value, cmd: &str) -> Result<ProfileSel> {
     let Some(v) = p.get("profiles") else { return Ok(ProfileSel::All) };
     match v {
         Value::Object(fields) => {
@@ -1225,7 +1311,7 @@ pub(crate) fn profiles(p: &Value, cmd: &str) -> Result<ProfileSel> {
             for x in a {
                 loops.push(curve_entry_ids(cmd, x)?);
             }
-            Ok(ProfileSel::Curves { loops, sides: Vec::new() })
+            Ok(ProfileSel::Curves { loops, sides: Vec::new(), before_two_parts: false })
         }
         _ => Err(bad(cmd, "`profiles` must be \"all\" or a list")),
     }
@@ -2269,10 +2355,13 @@ fn resolve_mixed_picks(s: &Session, sketch: u64, picks: Vec<MixedPick>, cmd: &st
                     let mut once = std::collections::BTreeSet::new();
                     ids.retain(|id| once.insert(id.clone()));
                 }
-                let found = solidcraft_doc::profile_selection_indices(ss, &ProfileSel::Curves { loops: vec![ids.clone()], sides: Vec::new() })
-                    .map_err(|e| bad(cmd, e.to_string()))?;
+                let found = solidcraft_doc::profile_selection_indices(
+                    ss,
+                    &ProfileSel::Curves { loops: vec![ids.clone()], sides: Vec::new(), before_two_parts: false },
+                )
+                .map_err(|e| bad(cmd, e.to_string()))?;
                 match found.as_slice() {
-                    [one] => (*one, ProfileSel::Curves { loops: vec![ids], sides: Vec::new() }),
+                    [one] => (*one, ProfileSel::Curves { loops: vec![ids], sides: Vec::new(), before_two_parts: false }),
                     _ => return Err(bad(cmd, format!("the curves {} do not bound one profile of {}", ids.join(", "), ss.name))),
                 }
             }
@@ -2332,7 +2421,7 @@ pub(super) fn default_extrude_profiles(s: &Session, sketch: u64) -> ProfileSel {
         let indices = ps.iter().enumerate().filter(|(_, p)| material.iter().any(|m| std::ptr::eq(*m, *p))).map(|(i, _)| i).collect();
         ProfileSel::Indices { indices }
     } else {
-        ProfileSel::Curves { loops: material.iter().map(|p| p.outer_curves.clone()).collect(), sides: Vec::new() }
+        ProfileSel::Curves { loops: material.iter().map(|p| p.outer_curves.clone()).collect(), sides: Vec::new(), before_two_parts: false }
     };
     match solidcraft_doc::profile_selection_indices(ss, &sel) {
         Ok(found) if found.len() == material.len() && material.iter().all(|p| !p.outer_curves.is_empty()) => sel,

@@ -2506,6 +2506,14 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         if unbuilt_sketch {
             return Err(picks_past_marker(cmd, &f.name, "picked profiles"));
         }
+        // A pick this edit gives is made now: the mark of an older design's pick stays only on the
+        // picks the feature already held, in the sketch the pick is in (the same curve names in
+        // another sketch are another pick).
+        for (sketch, sel) in nf.kind.profile_sels_mut() {
+            let held: Vec<&solidcraft_doc::ProfileSel> =
+                old_profiles.iter().filter(|(old_sk, _)| *old_sk == sketch).map(|(_, old_sel)| *old_sel).collect();
+            super::features::made_now_unless_held(sel, &held);
+        }
         super::features::stable_profiles(s, &mut nf.kind, false)?;
     }
     if nf.kind.constructor_profile_sketch() != f.kind.constructor_profile_sketch() {
@@ -5123,6 +5131,16 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         None => bad(cmd, format!("`{cid}` did not make a feature")),
     })?;
     let mut new = trial.doc.feature(made).cloned().ok_or_else(|| bad(cmd, format!("`{cid}` did not make a feature")))?;
+    // A redefine that gives the pick the feature already held (the window sends back what it was
+    // opened with) leaves it as old as it was: a new depth does not make the region a new pick.
+    {
+        let old_profiles = old.kind.profile_sels();
+        for (sketch, sel) in new.kind.profile_sels_mut() {
+            let held: Vec<&solidcraft_doc::ProfileSel> =
+                old_profiles.iter().filter(|(old_sk, _)| *old_sk == sketch).map(|(_, old_sel)| *old_sel).collect();
+            super::features::keep_older_mark(sel, &held);
+        }
+    }
     // A pattern of components redefined by component name (as the Pattern dialog sends it) keeps
     // each old seed whose component stays in the new list.
     if let (FeatureKind::Pattern { seeds, .. }, FeatureKind::Pattern { components: after, seeds: copied_from, .. }) = (&old.kind, &mut new.kind)

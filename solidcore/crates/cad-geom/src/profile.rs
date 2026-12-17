@@ -7,7 +7,7 @@ use std::f64::consts::TAU;
 #[cfg(test)]
 use std::f64::consts::{FRAC_PI_2, PI};
 
-use crate::sketch::{MIN_POSITIVE, bezier_controls as bez, casteljau};
+use crate::sketch::{MIN_POSITIVE, bezier_controls as bez, casteljau, off_straight_way};
 use cad_values::{Loop2, MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, Region2, Seg2, Vec2};
 
 use crate::Aabb2;
@@ -381,20 +381,10 @@ fn segment_distance(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> f64 {
     {
         return 0.0;
     }
-    let to = |p: Vec2, s: Vec2, e: Vec2| {
-        let v = e - s;
-        let len2 = v.dot(v);
-        let t = if len2 > 0.0 {
-            ((p - s).dot(v) / len2).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        p.dist(s + v * t)
-    };
-    to(a, c, d)
-        .min(to(b, c, d))
-        .min(to(c, a, b))
-        .min(to(d, a, b))
+    off_straight_way(a, c, d)
+        .min(off_straight_way(b, c, d))
+        .min(off_straight_way(c, a, b))
+        .min(off_straight_way(d, a, b))
 }
 
 /// The geometry of a profile segment ([`Seg2`]): evaluation, derivatives, lengths, splits and

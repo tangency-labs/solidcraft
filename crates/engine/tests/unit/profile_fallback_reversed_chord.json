@@ -1,0 +1,167 @@
+{
+  "format": "solidcraft/93",
+  "format_pending": [
+    "linked-bom-suppression",
+    "living-hinge",
+    "midsurface-tolerance",
+    "plane-at-angle-auto-base",
+    "spatial-tangent-and-perp-plane",
+    "surface-shown-pick"
+  ],
+  "name": "Untitled",
+  "units": "mm",
+  "params": [
+    {
+      "name": "A",
+      "expr": "120 mm",
+      "unit": "mm",
+      "model": false
+    },
+    {
+      "name": "d1",
+      "expr": "A",
+      "unit": "mm",
+      "model": true
+    },
+    {
+      "name": "d2",
+      "expr": "110 mm",
+      "unit": "mm",
+      "model": true
+    },
+    {
+      "name": "d3",
+      "expr": "200 mm - A",
+      "unit": "mm",
+      "model": true
+    }
+  ],
+  "features": [
+    {
+      "id": 1,
+      "name": "S1",
+      "suppressed": false,
+      "type": "sketch",
+      "plane": {
+        "type": "origin",
+        "name": "XY"
+      },
+      "sketch": {
+        "points": [
+          {
+            "id": "origin",
+            "pos": [0.0, 0.0],
+            "fixed": true
+          },
+          {
+            "id": "c1.center",
+            "pos": [100.0, 100.0],
+            "fixed": false
+          },
+          {
+            "id": "l1.start",
+            "pos": [120.0, 110.0],
+            "fixed": false
+          },
+          {
+            "id": "l1.end",
+            "pos": [80.0, 110.0],
+            "fixed": false
+          }
+        ],
+        "curves": [
+          {
+            "id": "c1",
+            "type": "circle",
+            "c": 1,
+            "r": 30.0,
+            "construction": false,
+            "fixed": true
+          },
+          {
+            "id": "l1",
+            "type": "line",
+            "a": 2,
+            "b": 3,
+            "construction": false
+          }
+        ],
+        "constraints": [
+          {
+            "id": "k1",
+            "type": "distance_x",
+            "p": 0,
+            "q": 2,
+            "value": 120.0,
+            "param": "d1"
+          },
+          {
+            "id": "k2",
+            "type": "distance_y",
+            "p": 0,
+            "q": 2,
+            "value": 110.0,
+            "param": "d2"
+          },
+          {
+            "id": "k3",
+            "type": "distance_x",
+            "p": 0,
+            "q": 3,
+            "value": 80.0,
+            "param": "d3"
+          },
+          {
+            "id": "k4",
+            "type": "horizontal",
+            "l": 1
+          }
+        ],
+        "counters": {
+          "c": 1,
+          "k": 4,
+          "l": 1
+        }
+      }
+    },
+    {
+      "id": 2,
+      "name": "E1",
+      "suppressed": false,
+      "body_names": [
+        "Body1"
+      ],
+      "param_names": [
+        "d4"
+      ],
+      "type": "extrude",
+      "sketch": 1,
+      "profiles": {
+        "type": "sided_curves",
+        "loops": [
+          [
+            {
+              "curve": "c1",
+              "side": "inside"
+            },
+            {
+              "curve": "l1",
+              "side": "right"
+            }
+          ]
+        ]
+      },
+      "extent": {
+        "distance": "10 mm",
+        "convention": "total_distance",
+        "direction": "positive"
+      },
+      "operation": "new_body"
+    }
+  ],
+  "next_id": 3,
+  "reserved_body_names": [
+    "Body1"
+  ],
+  "next_component_color_index": 0
+}

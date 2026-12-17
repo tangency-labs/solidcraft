@@ -1,0 +1,1 @@
+sketch: a pick whose region lies on the other side of saved lines that cross, end in the middle of one another or run past each other is no longer taken for a turned-over sketch

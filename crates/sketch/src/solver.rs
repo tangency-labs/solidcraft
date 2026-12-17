@@ -114,6 +114,20 @@ pub struct SolveReport {
     /// Components this solve stepped from the stored solved state to the edited values.
     #[serde(default)]
     pub continuations: usize,
+    /// Warnings of a value edit that turned a line round (a line that shrank through zero and
+    /// grew the other way): each names the line and asks for a check. They do not refuse the edit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turned: Vec<String>,
+    /// The curves `turned` names, by id alone: the lines that came out turned round, or were taken
+    /// through zero length on the way.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turned_lines: Vec<String>,
+    /// The edit is solved only because the walk that follows the lines arrived: the way it was
+    /// solved before the walk (one jump, then stepping the values) leaves it unsolved or with an
+    /// orientation flipped. A command that changes values asks what the picks of the sketch make of
+    /// the turned lines before it keeps such an edit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub walk_saved: bool,
     /// Per point: fully determined by constraints (fixed points count as determined).
     pub point_determined: Vec<bool>,
     /// Per curve: all of its defining values determined.
@@ -140,6 +154,11 @@ pub struct SolveReport {
 }
 
 impl SolveReport {
+    /// The warning that names a line the edit turned round, as [`SolveReport::turned`] holds it.
+    pub fn turned_warning(line: &str) -> String {
+        format!("{line} turned round; check the sketch")
+    }
+
     pub fn ok(&self) -> bool {
         self.status == SolveStatus::Solved
     }
@@ -2655,6 +2674,130 @@ pub(crate) mod lm_trial_copies {
     }
 }
 
+/// A test's override of the iterations the walk that follows the lines may spend (so that it
+/// can be made to run out before it arrives). Never set outside tests.
+#[cfg(test)]
+pub(crate) mod follow_override {
+    use std::cell::Cell;
+
+    thread_local! {
+        static LIMIT: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    pub(crate) fn set(limit: Option<usize>) {
+        LIMIT.with(|c| c.set(limit));
+    }
+
+    pub(super) fn get() -> Option<usize> {
+        LIMIT.with(|c| c.get())
+    }
+
+    thread_local! {
+        static FALLBACKS: Cell<Vec<(Option<usize>, Option<usize>)>> = const { Cell::new(Vec::new()) };
+    }
+
+    /// A walk that did not arrive: the numerical allowance before it, and the one the way
+    /// before it starts with.
+    pub(super) fn note_fallback(before: Option<usize>, start: Option<usize>) {
+        FALLBACKS.with(|c| {
+            let mut all = c.take();
+            all.push((before, start));
+            c.set(all);
+        });
+    }
+
+    /// The fallbacks since the last call.
+    pub(crate) fn take_fallbacks() -> Vec<(Option<usize>, Option<usize>)> {
+        FALLBACKS.with(|c| c.take())
+    }
+
+    /// One walk that follows the lines: whether the one-jump result held, whether it arrived, the
+    /// numerical allowance of the edit before and after it, and the work it spent of its own.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct Walked {
+        pub(crate) held: bool,
+        pub(crate) arrived: bool,
+        pub(crate) edit_before: Option<usize>,
+        pub(crate) edit_after: Option<usize>,
+        pub(crate) spent: usize,
+    }
+
+    thread_local! {
+        static WALKS: Cell<Vec<Walked>> = const { Cell::new(Vec::new()) };
+    }
+
+    pub(super) fn note_walk(w: Walked) {
+        WALKS.with(|c| {
+            let mut all = c.take();
+            all.push(w);
+            c.set(all);
+        });
+    }
+
+    /// The walks since the last call.
+    pub(crate) fn take_walks() -> Vec<Walked> {
+        WALKS.with(|c| c.take())
+    }
+
+    thread_local! {
+        static PROOF: Cell<Option<usize>> = const { Cell::new(None) };
+        static PROOFS: Cell<Vec<usize>> = const { Cell::new(Vec::new()) };
+        static SCANS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Sets the iterations the proof (the reach tests and the halving through zero) of one walk
+    /// may spend.
+    pub(crate) fn set_proof(limit: Option<usize>) {
+        PROOF.with(|c| c.set(limit));
+    }
+
+    pub(super) fn proof() -> Option<usize> {
+        PROOF.with(|c| c.get())
+    }
+
+    /// What the proof of a walk spent, as the walk ended.
+    pub(super) fn note_proof(spent: usize) {
+        PROOFS.with(|c| {
+            let mut all = c.take();
+            all.push(spent);
+            c.set(all);
+        });
+    }
+
+    /// The proofs of the walks since the last call.
+    pub(crate) fn take_proofs() -> Vec<usize> {
+        PROOFS.with(|c| c.take())
+    }
+
+    /// One look at a pair of conditions while the sides were listed.
+    pub(super) fn note_scan() {
+        SCANS.with(|c| c.set(c.get() + 1));
+    }
+
+    /// The looks since the last call.
+    pub(crate) fn take_scans() -> usize {
+        SCANS.with(|c| c.take())
+    }
+}
+
+/// What the proof of one walk may spend: [`CONTINUATION_ITERS`], or a test's override of it.
+fn proof_cap() -> usize {
+    #[cfg(test)]
+    if let Some(n) = follow_override::proof() {
+        return n;
+    }
+    CONTINUATION_ITERS
+}
+
+/// [`FOLLOW_ITERS`], or a test's override of it.
+fn follow_iters() -> usize {
+    #[cfg(test)]
+    if let Some(n) = follow_override::get() {
+        return n;
+    }
+    FOLLOW_ITERS
+}
+
 /// A test's override of the value edit's dense LM work allowance (#17905).
 #[cfg(test)]
 pub(crate) mod edit_work_override {
@@ -4094,6 +4237,11 @@ fn edit_work() -> usize {
 }
 /// LM iterations one continuation may spend over all its sub-steps (taken and halved).
 const CONTINUATION_ITERS: usize = 4 * MAX_ITERS;
+/// Those the walk that follows the lines may spend.
+const FOLLOW_ITERS: usize = 12 * MAX_ITERS;
+
+/// The walk that follows the lines steps down to this many parts of an edit.
+const FOLLOW_STEPS: usize = 1024;
 /// Triangles of distance dimensions whose turn one component's fold check reads.
 const MAX_TRIPLES: usize = 1024;
 /// Neighbour visits while finding those triangles.
@@ -4218,13 +4366,185 @@ fn steppable(kind: &ConstraintKind, old: f64, new: f64) -> bool {
     !(matches!(kind, ConstraintKind::ArcSweep { .. }) && old * new <= 0.0)
 }
 
+/// The line an orientation's sign is measured along.
+fn base_line(o: Orient) -> Option<usize> {
+    match o {
+        Orient::OfLine(_, l, _) | Orient::Along(_, _, l, _) => Some(l),
+        _ => None,
+    }
+}
+
+/// The two-way choices main records no side for: which way along its line a point lies from the
+/// centre it has a distance to (a line's end or a point at an offset from the line, on a circle
+/// or at a distance from a point), and the turn of a point at two distances from two points that
+/// have no distance between them. They count only in the walk that follows the lines and in
+/// the decision to ask for it: a change of one never refuses an edit by itself. A line of a given
+/// length held level or plumb adds the way it runs along x or y, so a line that passes through zero
+/// length in a small step is seen to turn.
+fn soft_sides(s: &State, sub: &[(Block, Vec<usize>)]) -> Vec<(Orient, Vec<usize>)> {
+    const CAP: usize = 256;
+    // The looks the lists may take over all their scans, whatever is recorded.
+    const LOOKS: usize = 8 * CAP;
+    let mut on: Vec<(usize, usize, f64)> = Vec::new();
+    let mut dists: Vec<(usize, usize, f64)> = Vec::new();
+    let mut offsets: Vec<(usize, usize)> = Vec::new();
+    let mut edges: Vec<(usize, usize)> = Vec::new();
+    // The ends of a line of a given length, the way along x or y it runs when it is held level or
+    // plumb (the end it runs to is on one side of the other).
+    let (mut level, mut plumb): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
+    let mut lengths: Vec<(usize, usize, usize, f64)> = Vec::new();
+    // Points held on a level or a plumb line through another: where a round meets such a line
+    // there are two places, one each side of the round's centre along the line.
+    let (mut on_level, mut on_plumb): (std::collections::BTreeSet<usize>, std::collections::BTreeSet<usize>) = Default::default();
+    for (b, _) in sub {
+        let (Block::User(_, kind) | Block::TangentAt(_, kind, _)) = b else { continue };
+        match **kind {
+            ConstraintKind::HorizontalPoints { p, q } | ConstraintKind::DistanceY { p, q, .. } => {
+                on_level.extend([p, q]);
+            }
+            ConstraintKind::VerticalPoints { p, q } | ConstraintKind::DistanceX { p, q, .. } => {
+                on_plumb.extend([p, q]);
+            }
+            ConstraintKind::Horizontal { l } => level.push(l),
+            ConstraintKind::Vertical { l } => plumb.push(l),
+            ConstraintKind::PointOnCurve { p, c } => {
+                match s.sk.curves.get(c).map(|x| &x.kind) {
+                    Some(CurveKind::Circle { c: centre, .. } | CurveKind::Arc { c: centre, .. }) => on.push((p, *centre, s.round(c).1)),
+                    // A point on a line is an offset of none: its place along the line is a choice too.
+                    Some(CurveKind::Line { .. }) => offsets.push((p, c)),
+                    _ => {}
+                }
+            }
+            ConstraintKind::Distance { p, q, value } => {
+                dists.push((p, q, value));
+                dists.push((q, p, value));
+                edges.push((p, q));
+            }
+            ConstraintKind::Length { l, value } => {
+                if let Some(CurveKind::Line { a, b }) = s.sk.curves.get(l).map(|x| &x.kind) {
+                    edges.push((*a, *b));
+                    lengths.push((l, *a, *b, value));
+                }
+            }
+            ConstraintKind::PointLineDistance { p, l, .. } => offsets.push((p, l)),
+            _ => {}
+        }
+    }
+    // Looked up by point (and offsets by line), and left as soon as the list is full: the scan is
+    // bounded by what it may record, not by the pairs the constraints make.
+    // Each pair of points once: the same two points given a pile of dimensions make one pair, not
+    // a pile of them.
+    let mut on_at: std::collections::BTreeMap<usize, Vec<(usize, f64)>> = std::collections::BTreeMap::new();
+    let mut once = std::collections::BTreeSet::new();
+    for &(p, centre, r) in &on {
+        if once.insert((p, centre)) {
+            on_at.entry(p).or_default().push((centre, r));
+        }
+    }
+    let mut dists_at: std::collections::BTreeMap<usize, Vec<(usize, f64)>> = std::collections::BTreeMap::new();
+    let mut once = std::collections::BTreeSet::new();
+    for &(p, other, v) in &dists {
+        if once.insert((p, other)) {
+            dists_at.entry(p).or_default().push((other, v));
+        }
+    }
+    // Pairs of conditions looked at, over all the scans below: a list that is cut short here
+    // records fewer sides, so fewer points are followed, and a point not followed keeps today's
+    // result (what is not recorded is never relied on).
+    let mut looks = 0usize;
+    let mut offsets_on: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
+    for &(p, l) in &offsets {
+        offsets_on.entry(l).or_default().push(p);
+    }
+    let mut out: Vec<(Orient, Vec<usize>)> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    'lines: for (l, c) in s.sk.curves.iter().enumerate() {
+        let CurveKind::Line { a, b } = c.kind else { continue };
+        let points = [a, b].into_iter().chain(offsets_on.get(&l).into_iter().flatten().copied());
+        for p in points {
+            // A line's own end has no way along its line from the line's other end; a point off it
+            // has one from either end.
+            let own = p == a || p == b;
+            let centres = on_at.get(&p).into_iter().flatten().filter(|(centre, _)| !own || (*centre != a && *centre != b));
+            let others = dists_at.get(&p).into_iter().flatten().filter(|(other, _)| !own || (*other != a && *other != b));
+            for &(centre, size) in centres.chain(others) {
+                #[cfg(test)]
+                follow_override::note_scan();
+                looks += 1;
+                if out.len() >= CAP || looks > LOOKS {
+                    break 'lines;
+                }
+                if seen.insert((centre, p, l)) {
+                    out.push((Orient::Along(centre, p, l, size), Vec::new()));
+                }
+            }
+        }
+    }
+    for &(l, a, b, value) in &lengths {
+        if out.len() >= CAP {
+            break;
+        }
+        if level.contains(&l) {
+            out.push((Orient::SideX(a, b, value), Vec::new()));
+        } else if plumb.contains(&l) {
+            out.push((Orient::SideY(a, b, value), Vec::new()));
+        }
+    }
+    // A round met by a level line: which side of its centre along x; by a plumb one, along y.
+    let mut met = std::collections::BTreeSet::new();
+    'met: for &(p, centre, size) in on.iter().chain(&dists) {
+        for (set, plumb) in [(&on_level, false), (&on_plumb, true)] {
+            if set.contains(&p) && centre != p && met.insert((centre, p, plumb)) {
+                if out.len() >= CAP {
+                    break 'met;
+                }
+                out.push((if plumb { Orient::SideY(centre, p, size) } else { Orient::SideX(centre, p, size) }, Vec::new()));
+            }
+        }
+    }
+    // A point at two distances from two points that have none between them.
+    let edges: std::collections::BTreeSet<(usize, usize)> = edges.iter().flat_map(|&(x, y)| [(x, y), (y, x)]).collect();
+    'turns: for (p, centres) in &dists_at {
+        for (i, &(a, _)) in centres.iter().enumerate() {
+            for &(b, _) in centres.iter().skip(i + 1) {
+                #[cfg(test)]
+                follow_override::note_scan();
+                looks += 1;
+                if out.len() >= CAP || looks > LOOKS {
+                    break 'turns;
+                }
+                if a != b && !edges.contains(&(a, b)) {
+                    out.push((Orient::Turn([a, b, *p]), Vec::new()));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Signs with those of the lines in `turned` the other way.
+fn carried(signs: &[Option<f64>], turned: &[bool]) -> Vec<Option<f64>> {
+    signs.iter().zip(turned).map(|(s, t)| if *t { s.map(|s| -s) } else { *s }).collect()
+}
+
+fn turned_lines(from: &[Option<Vec2>], to: &[Option<Vec2>]) -> Vec<bool> {
+    from.iter().zip(to).map(|(a, b)| a.zip(*b).is_some_and(|(a, b)| cad_geom::sketch::turned_past_square(a, b))).collect()
+}
+
 /// One component's driving values changed by an edit, and the orientations of the stored
 /// state.
+#[derive(Clone)]
 struct ValueEdit {
     /// Block index, constraint index, the constraint (with its new value) and its old value.
     changed: Vec<(usize, usize, ConstraintKind, f64)>,
     /// Orientations with the constraints that set them and their sign in the stored state.
     orients: Vec<(Orient, Vec<usize>, Option<f64>)>,
+    /// How many of `orients` an edit must keep; those after it only ask for the walk: which of
+    /// the two crossings of a line with a round the line's end is on.
+    hard: usize,
+    /// Per orientation: the walk took its line through zero length (or turned it between two
+    /// of its steps), whatever its first and last directions are. Filled by `continue_values`.
+    passed: Vec<bool>,
 }
 
 impl ValueEdit {
@@ -4243,8 +4563,12 @@ impl ValueEdit {
         if changed.is_empty() {
             return None;
         }
-        let orients = orients(before, sub).into_iter().map(|(o, cs)| (o, cs, reference_orientation(before, o))).collect();
-        Some(ValueEdit { changed, orients })
+        let mut all = orients(before, sub);
+        let hard = all.len();
+        all.extend(soft_sides(before, sub));
+        let orients: Vec<_> = all.into_iter().map(|(o, cs)| (o, cs, reference_orientation(before, o))).collect();
+        let passed = vec![false; orients.len()];
+        Some(ValueEdit { changed, orients, hard, passed })
     }
 
     /// The stored state is solved for the old values: there is a solved state to continue
@@ -4263,7 +4587,10 @@ impl ValueEdit {
 
     /// The changed constraints `j` sixty-fourths of the way from their old values to the new.
     fn kinds_at(&self, j: usize) -> Vec<ConstraintKind> {
-        let t = j as f64 / SUBSTEPS as f64;
+        self.kinds_frac(j as f64 / SUBSTEPS as f64)
+    }
+
+    fn kinds_frac(&self, t: f64) -> Vec<ConstraintKind> {
         self.changed
             .iter()
             .map(|(_, _, kind, o)| {
@@ -4287,7 +4614,97 @@ impl ValueEdit {
 
     /// The constraints setting an orientation of the stored state that `now` turns the other way.
     fn flipped<'a>(&'a self, now: &'a State) -> impl Iterator<Item = &'a usize> + 'a {
-        self.orients.iter().filter(|(o, _, before)| before.zip(orientation(now, *o)).is_some_and(|(b, n)| b != n)).flat_map(|(_, cs, _)| cs)
+        self.orients
+            .iter()
+            .take(self.hard)
+            .filter(|(o, _, before)| before.zip(orientation(now, *o)).is_some_and(|(b, n)| b != n))
+            .flat_map(|(_, cs, _)| cs)
+    }
+
+    /// The direction each orientation's line has in `now` (`None`: no line, or no length).
+    fn dirs(&self, now: &State) -> Vec<Option<Vec2>> {
+        self.orients
+            .iter()
+            .map(|(o, ..)| {
+                base_line(*o).and_then(|l| {
+                    let (a, b) = now.line(l);
+                    cad_geom::sketch::line_direction(a, b)
+                })
+            })
+            .collect()
+    }
+
+    fn lens(&self, now: &State) -> Vec<f64> {
+        self.orients
+            .iter()
+            .map(|(o, ..)| {
+                base_line(*o).map_or(f64::INFINITY, |l| {
+                    let (a, b) = now.line(l);
+                    a.dist(b)
+                })
+            })
+            .collect()
+    }
+
+    /// How near each line passes to zero length between two states: the least length of the
+    /// vector from its start to its end on the straight way from one to the other.
+    fn misses(&self, from: &State, to: &State) -> Vec<f64> {
+        self.orients
+            .iter()
+            .map(|(o, ..)| base_line(*o).map_or(0.0, |l| cad_geom::sketch::least_length_on_the_way(from.line(l), to.line(l))))
+            .collect()
+    }
+
+    fn signs(&self) -> Vec<Option<f64>> {
+        self.orients.iter().map(|(_, _, s)| *s).collect()
+    }
+
+    /// The distinct lines the orientations are measured along.
+    fn lines(&self) -> Vec<usize> {
+        let mut out: Vec<usize> = self.orients.iter().filter_map(|(o, ..)| base_line(*o)).collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    fn has_lines(&self) -> bool {
+        self.orients.iter().any(|(o, ..)| base_line(*o).is_some())
+    }
+
+    fn keeps_signs(&self, signs: &[Option<f64>], now: &State) -> bool {
+        self.orients.iter().zip(signs).all(|((o, ..), s)| s.zip(orientation(now, *o)).is_none_or(|(b, n)| b == n))
+    }
+
+    /// The signed lengths whose sign differs in `now`: for each orientation, whether its line
+    /// turned round since `dirs`, or (those that only ask for the walk) its crossing changed;
+    /// and the signs to keep from there on. `None` when a side that must hold does not.
+    #[allow(clippy::type_complexity)]
+    fn since(&self, signs: &[Option<f64>], dirs: &[Option<Vec2>], now: &State) -> Option<(Vec<bool>, Vec<bool>, Vec<Option<f64>>)> {
+        let turned = turned_lines(dirs, &self.dirs(now));
+        let mut signs = carried(signs, &turned);
+        let mut crossed = vec![false; signs.len()];
+        for (i, ((o, ..), s)) in self.orients.iter().zip(signs.iter_mut()).enumerate() {
+            if s.zip(orientation(now, *o)).is_none_or(|(b, n)| b == n) {
+                continue;
+            }
+            if i < self.hard {
+                return None;
+            }
+            *s = s.map(|s| -s);
+            if let Some(c) = crossed.get_mut(i) {
+                *c = true;
+            }
+        }
+        Some((turned, crossed, signs))
+    }
+
+    /// How far each crossing is from where its line would only touch the round.
+    fn halves(&self, now: &State) -> Vec<f64> {
+        self.orients
+            .iter()
+            .enumerate()
+            .map(|(i, (o, ..))| if i < self.hard { 0.0 } else { offset(now, *o).map_or(0.0, |(delta, ..)| delta.abs()) })
+            .collect()
     }
 
     /// Solved, keeping every orientation of the stored state.
@@ -4562,25 +4979,39 @@ fn continue_values(
     vars: &[usize],
     col: &[usize],
     x: &mut [f64],
-    edit: &ValueEdit,
+    edit: &mut ValueEdit,
     budget: &mut Budget,
+    follow: bool,
 ) -> (usize, bool) {
+    let mut signs = edit.signs();
+    let mut dirs = edit.dirs(&State { sk, lay, x });
+    if follow {
+        edit.passed.iter_mut().for_each(|p| *p = false);
+    }
+    let mut last: Option<(Vec<f64>, usize)> = None;
+    let mut proof = 0;
+    let limit = if follow { follow_iters() } else { CONTINUATION_ITERS };
     #[cfg(feature = "solver-profiling")]
     profiling::count(|c| c.continuation_runs = c.continuation_runs.saturating_add(1));
     // Every sub-step lands on a sixty-fourth: the changed constraints at each, built once.
-    let arena: Vec<Vec<ConstraintKind>> = (0..=SUBSTEPS).map(|j| edit.kinds_at(j)).collect();
+    let steps = if follow { FOLLOW_STEPS } else { SUBSTEPS };
+    let arena: Vec<Vec<ConstraintKind>> = (0..=steps).map(|j| edit.kinds_frac(j as f64 / steps as f64)).collect();
     let mut blocks: Vec<(Block, Vec<usize>)> = sub.iter().map(|(b, v)| (copy_block(b), v.clone())).collect();
-    let (mut t, mut h, mut spent) = (0, SUBSTEPS / 2, 0);
+    let (mut t, mut h, mut spent) = (0, steps / 2, 0);
+    let lines = follow && edit.has_lines();
+    let mut over = false;
     let mut trial = x.to_vec();
     let stops = budget.numeric_stops();
-    while t < SUBSTEPS && spent < CONTINUATION_ITERS && !(stops && budget.numeric_exhausted()) {
-        let next = (t + h).min(SUBSTEPS);
+    while t < steps && spent < limit && proof < proof_cap() && !(stops && budget.numeric_exhausted()) {
+        // The signs this step would carry on with: kept only if the step is.
+        let mut carry: Option<Vec<Option<f64>>> = None;
+        let next = (t + h).min(steps);
         if let Some(kinds) = arena.get(next) {
             edit.point_at(&mut blocks, kinds);
         }
         trial.copy_from_slice(x);
-        let cap = MAX_ITERS.min(CONTINUATION_ITERS - spent);
-        let (its, residual) = if stops {
+        let cap = MAX_ITERS.min(limit.saturating_sub(spent));
+        let (its, mut residual) = if stops {
             let mut meter = Budget::new(budget.numeric_left().unwrap_or(0));
             let out = lm_run_with(sk, lay, &blocks, vars, &mut trial, col, cap, Some(&mut meter), false, true).unwrap_or((0, f64::INFINITY));
             budget.charge_numeric(if meter.exhausted() { usize::MAX } else { meter.spent() });
@@ -4589,17 +5020,653 @@ fn continue_values(
             lm_capped(sk, lay, &blocks, vars, &mut trial, col, cap)
         };
         spent += its.max(1);
-        if edit.holds(residual, &State { sk, lay, x: &trial }) {
+        // Past zero length the last state is a bad start: go on along the last step instead.
+        let fits = {
+            let now = State { sk, lay, x: &trial };
+            residual < ACCEPT && edit.keeps_signs(&signs, &now) && !turned_lines(&dirs, &edit.dirs(&now)).contains(&true)
+        };
+        if follow
+            && !fits
+            && let Some((before, at)) = &last
+        {
+            let share = (next - t) as f64 / (t - at) as f64;
+            let ahead: Vec<f64> = x.iter().zip(before).map(|(now, then)| now + share * (now - then)).collect();
+            let mut try_ahead = ahead;
+            let (more, r) = lm_capped(sk, lay, &blocks, vars, &mut try_ahead, col, 100.min(limit.saturating_sub(spent)));
+            spent += more.max(1);
+            if r < ACCEPT || residual >= ACCEPT {
+                trial = try_ahead;
+                residual = r;
+            }
+        }
+        let now = State { sk, lay, x: &trial };
+        let seen = edit.dirs(&now);
+        let since = edit.since(&signs, &dirs, &now).filter(|_| residual < ACCEPT);
+        let plain = since.as_ref().is_some_and(|(t, c, _)| !t.contains(&true) && !c.contains(&true));
+        let mut ok = if follow { plain } else { edit.holds(residual, &now) };
+        // The lines this step took through zero or turned on the way: named if the step is kept.
+        let mut through = vec![false; edit.orients.len()];
+        if lines && ok {
+            // A step on which no line turned must have reached its middle: see `reach_ok`.
+            ok = reach_ok(sk, lay, sub, vars, col, edit, (x, t as f64 / steps as f64), (&trial, next as f64 / steps as f64), &signs, &mut proof);
+        }
+        if follow
+            && !ok
+            && let Some((_, _, after)) = since
+        {
+            // Through zero, or jumped? Halve until what changed sign is short.
+            let ends = (t as f64 / steps as f64, next as f64 / steps as f64);
+            let from = State { sk, lay, x };
+            let first: Vec<(f64, f64)> = edit
+                .lens(&from)
+                .iter()
+                .zip(edit.lens(&now))
+                .map(|(a, b)| a + b)
+                .zip(edit.halves(&from).iter().zip(edit.halves(&now)).map(|(a, b)| a + b))
+                .collect();
+            // The halves must find the turn themselves: a line the halves turned an odd number of
+            // times is one the whole step turned, and the other way round.
+            let whole = turned_lines(&dirs, &seen);
+            let counts = through_zero(sk, lay, sub, vars, col, edit, (x, &signs, &dirs, ends.0), (&trial.clone(), ends.1), &first, 0, &mut proof);
+            ok = counts.as_ref().is_some_and(|counts| counts.iter().zip(&whole).all(|(c, w)| (c % 2 == 1) == *w));
+            for (t, c) in through.iter_mut().zip(counts.iter().flatten()) {
+                *t = *c > 0;
+            }
+            if ok {
+                carry = Some(after);
+            }
+        }
+        // A finished line of no length is no line; a step on the way is taken beside it.
+        let short = follow && ok && edit.lens(&now).iter().zip(edit.lens(&State { sk, lay, x })).any(|(l, was)| *l < TOO_SHORT && was >= TOO_SHORT);
+        if short && next == steps {
+            break;
+        }
+        if short && h == 1 && !over {
+            over = true;
+            h = 2;
+            continue;
+        }
+        ok &= !short;
+        if ok {
+            for (p, t) in edit.passed.iter_mut().zip(&through) {
+                *p |= *t;
+            }
+            over = false;
+            if let Some(after) = carry.take() {
+                signs = after;
+            }
+            dirs = seen.iter().zip(&dirs).map(|(n, d)| n.or(*d)).collect();
+            last = Some((x.to_vec(), t));
             x.copy_from_slice(&trial);
             t = next;
-            h = (2 * h).min(SUBSTEPS);
+            h = (2 * h).min(if follow { (steps - t).max(1) } else { SUBSTEPS });
         } else if h > 1 {
             h /= 2;
         } else {
             break;
         }
     }
-    (spent, t >= SUBSTEPS)
+    if follow && t >= steps {
+        for ((_, _, s), now) in edit.orients.iter_mut().zip(signs) {
+            *s = now;
+        }
+    }
+    #[cfg(test)]
+    if follow {
+        follow_override::note_proof(proof);
+    }
+    (spent + proof, t >= steps)
+}
+
+/// The reach test: whether the lines go from their vectors at `from` to those at `to` by the
+/// straight way. The middle is solved for the values halfway between, starting halfway between
+/// the two ends; for each line it may lie off the straight way from start to end by at most a
+/// quarter of the shortest length on the way from the start to the middle and from the middle to
+/// the end. A line of no length at one of the three has no way to test. A middle that does not
+/// solve fails the test, and so does one the walk's proof has no allowance left for (`runs` is
+/// what the proof has spent: [`proof_cap`]).
+#[allow(clippy::too_many_arguments)]
+fn reach_ok(
+    sk: &Sketch,
+    lay: &Layout,
+    sub: &[(Block, Vec<usize>)],
+    vars: &[usize],
+    col: &[usize],
+    edit: &ValueEdit,
+    from: (&[f64], f64),
+    to: (&[f64], f64),
+    signs: &[Option<f64>],
+    runs: &mut usize,
+) -> bool {
+    let lines = edit.lines();
+    if lines.is_empty() {
+        return true;
+    }
+    let kinds = edit.kinds_frac((from.1 + to.1) / 2.0);
+    let mut blocks: Vec<(Block, Vec<usize>)> = sub.iter().map(|(b, v)| (copy_block(b), v.clone())).collect();
+    edit.point_at(&mut blocks, &kinds);
+    let mut mid: Vec<f64> = from.0.iter().zip(to.0).map(|(a, b)| (a + b) / 2.0).collect();
+    let left = proof_cap().saturating_sub(*runs);
+    if left == 0 || cancelled() {
+        return false;
+    }
+    let (its, residual) = lm_capped(sk, lay, &blocks, vars, &mut mid, col, MAX_ITERS.min(left));
+    *runs += its.max(1);
+    // The middle keeps every side the walk records, as the two ends do: a line that kept its way
+    // at both ends but went round the other way between them is not reached by the straight way.
+    if residual >= ACCEPT || !edit.keeps_signs(signs, &State { sk, lay, x: &mid }) {
+        return false;
+    }
+    let ends = |x: &[f64], l: usize| State { sk, lay, x }.line(l);
+    lines.iter().all(|&l| cad_geom::sketch::reached_by_straight_way(ends(from.0, l), ends(&mid, l), ends(to.0, l), TOO_SHORT, 0.25))
+}
+
+fn root_of(root: &[usize], mut i: usize) -> usize {
+    for _ in 0..root.len() {
+        match root.get(i) {
+            Some(&r) if r != i => i = r,
+            _ => break,
+        }
+    }
+    i
+}
+
+/// The two-way choices [`soft_sides`] lists for `sk` as it stands, for tests of how far it looks.
+#[cfg(test)]
+pub(crate) fn soft_sides_of(sk: &Sketch) -> usize {
+    let lay = layout(sk, &Hold::default());
+    let x = initial_x(sk, &lay);
+    let state = State { sk, lay: &lay, x: &x };
+    let sub: Vec<(Block, Vec<usize>)> =
+        sk.constraints.iter().enumerate().filter(|(_, c)| !c.driven).map(|(i, c)| (Block::User(i, &c.kind), Vec::new())).collect();
+    soft_sides(&state, &sub).len()
+}
+
+/// Whether the reach test passes for the edit from `before` (solved for the old values) to
+/// `after` (the same sketch with new values, solved), with the signs the edit records (`flip`:
+/// each turned over), for tests of what the middle must keep.
+#[cfg(test)]
+pub(crate) fn reach_probe(before: &Sketch, after: &Sketch, flip: bool) -> Option<bool> {
+    let lay = layout(after, &Hold::default());
+    let (x0, x1) = (initial_x(before, &lay), initial_x(after, &lay));
+    let (sub, _) = build_blocks(after, &lay, &points_on_curves(after));
+    let was = before.driving_values();
+    let old: Vec<Option<f64>> = after.constraints.iter().map(|c| was.get(&c.id).copied()).collect();
+    let edit = ValueEdit::of(&State { sk: after, lay: &lay, x: &x0 }, &sub, &old)?;
+    let signs: Vec<Option<f64>> = edit.signs().into_iter().map(|s| if flip { s.map(|s| -s) } else { s }).collect();
+    let mut vars: Vec<usize> = sub.iter().flat_map(|(_, v)| v.iter().copied()).collect();
+    vars.sort_unstable();
+    vars.dedup();
+    let mut col = vec![usize::MAX; lay.n];
+    columns(&mut col, &vars, &vars);
+    let mut runs = 0;
+    Some(reach_ok(after, &lay, &sub, &vars, &col, &edit, (&x0, 0.0), (&x1, 1.0), &signs, &mut runs))
+}
+
+/// The points the walk would follow in `sk` as it stands (those `covered_points` finds, with the
+/// sides the two kinds of orientation record), for tests of what coverage requires.
+#[cfg(test)]
+pub(crate) fn followed_points(sk: &Sketch) -> Vec<bool> {
+    let lay = layout(sk, &Hold::default());
+    let x = initial_x(sk, &lay);
+    let state = State { sk, lay: &lay, x: &x };
+    let sub: Vec<(Block, Vec<usize>)> =
+        sk.constraints.iter().enumerate().filter(|(_, c)| !c.driven).map(|(i, c)| (Block::User(i, &c.kind), Vec::new())).collect();
+    let mut all = orients(&state, &sub);
+    all.extend(soft_sides(&state, &sub));
+    let orients: Vec<_> = all.into_iter().map(|(o, cs)| (o, cs, reference_orientation(&state, o))).collect();
+    covered_points(&state, &sub, &orients)
+}
+
+/// One condition on a point that [`covered_points`] reads, once what it is measured from is known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Cond {
+    /// On a line (`true`: at an offset from it, which has a side of its own).
+    Line(usize, bool),
+    /// On a level (`true`) or plumb line through a known point.
+    Axis(bool),
+    /// At a distance from this point (the root of a round's centre).
+    Round(usize),
+}
+
+/// How many conditions of one point [`covered_points`] pairs up (the first of them, sorted).
+const CONDS_LOOKED_AT: usize = 64;
+
+/// The sides recorded with a clear reference, by the points and lines they are between (roots of
+/// coincident points).
+#[derive(Default)]
+struct Recorded {
+    turns: std::collections::BTreeSet<[usize; 3]>,
+    /// Which way along a line one point is from another: (from, to, line).
+    along: std::collections::BTreeSet<(usize, usize, usize)>,
+    of_line: std::collections::BTreeSet<(usize, usize)>,
+    /// Which side of a point another is along x (`level`) or y (`plumb`).
+    level: std::collections::BTreeSet<(usize, usize)>,
+    plumb: std::collections::BTreeSet<(usize, usize)>,
+}
+
+impl Recorded {
+    /// Whether two conditions on the point `r` place it (one place, or two with the choice
+    /// between them recorded): two straight conditions that cross, or two rounds with the turn of
+    /// their centres, or a round and a straight condition with the side along it.
+    fn locates(&self, s: &State, r: usize, a: &Cond, b: &Cond) -> bool {
+        let direction = |c: &Cond| match *c {
+            Cond::Line(l, _) => {
+                let (u, v) = s.line(l);
+                cad_geom::sketch::line_direction(u, v)
+            }
+            Cond::Axis(level) => Some(if level { Vec2::X } else { Vec2::Y }),
+            Cond::Round(_) => None,
+        };
+        let with_round = |c: usize, straight: &Cond| -> bool {
+            let Some(d) = direction(straight) else { return false };
+            let offset = matches!(straight, Cond::Line(_, true));
+            let along = matches!(*straight, Cond::Line(l, _) if self.along.contains(&(c, r, l)));
+            let axis = (cad_geom::sketch::runs_level(d, ORIENTED) && self.level.contains(&(c, r)))
+                || (cad_geom::sketch::runs_plumb(d, ORIENTED) && self.plumb.contains(&(c, r)));
+            let side = matches!(*straight, Cond::Line(l, true) if self.of_line.contains(&(r, l)));
+            (along || axis) && (!offset || side)
+        };
+        match (a, b) {
+            (Cond::Round(x), Cond::Round(y)) => {
+                let mut t = [*x, *y, r];
+                t.sort_unstable();
+                x != y && self.turns.contains(&t)
+            }
+            (Cond::Round(c), straight) | (straight, Cond::Round(c)) => with_round(*c, straight),
+            _ => direction(a).zip(direction(b)).is_some_and(|(u, v)| cad_geom::sketch::directions_cross(u, v, ORIENTED)),
+        }
+    }
+}
+
+/// The points an edit moves that are reached from fixed things one by one: by two straight
+/// conditions, or two conditions of line, circle or distance kind. A line is known through two
+/// known points, by its direction and one known point, or by a tangent to or offset from a
+/// known round. A point held by a spline, an ellipse or a chain solved all at once is not
+/// reached, and neither is one at a corner whose side is under 0.0001 mm at the start.
+fn covered_points(s: &State, sub: &[(Block, Vec<usize>)], orients: &[(Orient, Vec<usize>, Option<f64>)]) -> Vec<bool> {
+    let sk = s.sk;
+    let n = sk.points.len();
+    let cons: Vec<&ConstraintKind> = sub
+        .iter()
+        .filter_map(|(b, _)| match b {
+            Block::User(ci, _) => sk.constraints.get(*ci).filter(|c| !c.driven).map(|c| &c.kind),
+            _ => None,
+        })
+        .collect();
+    let mut pt = sk.locked_points();
+    pt.resize(n, false);
+    let nc = sk.curves.len();
+    let (mut dir, mut lin, mut rnd) = (vec![false; nc], vec![false; nc], vec![false; nc]);
+    let mut radius = vec![false; nc];
+    for (i, c) in sk.curves.iter().enumerate() {
+        if c.fixed || c.link.is_some() {
+            (dir[i], lin[i], rnd[i], radius[i]) = (true, true, true, true);
+        }
+    }
+    let mut thin = vec![false; n];
+    for (o, _, _) in orients {
+        let p = match *o {
+            Orient::Turn([_, _, p]) | Orient::OfLine(p, ..) | Orient::Along(_, p, ..) | Orient::SideX(_, p, _) | Orient::SideY(_, p, _) => p,
+            _ => continue,
+        };
+        if offset(s, *o).is_some_and(|(delta, ..)| delta.abs() < ZERO_MISS)
+            && let Some(t) = thin.get_mut(p)
+        {
+            *t = true;
+        }
+    }
+    for k in &cons {
+        match **k {
+            ConstraintKind::Radius { c, .. } | ConstraintKind::Diameter { c, .. } => {
+                if let Some(r) = radius.get_mut(c) {
+                    *r = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    let ends = |l: usize| match sk.curves.get(l).map(|c| &c.kind) {
+        Some(CurveKind::Line { a, b }) => Some((*a, *b)),
+        _ => None,
+    };
+    let centre = |c: usize| match sk.curves.get(c).map(|c| &c.kind) {
+        Some(CurveKind::Circle { c, .. } | CurveKind::Arc { c, .. }) => Some(*c),
+        _ => None,
+    };
+    let known = |v: &[bool], i: usize| v.get(i).copied().unwrap_or(false);
+    // Coincident points are one: their conditions count together.
+    let mut root: Vec<usize> = (0..n).collect();
+    for k in &cons {
+        if let ConstraintKind::Coincident { p, q } = **k
+            && p < n
+            && q < n
+        {
+            let (rp, rq) = (root_of(&root, p), root_of(&root, q));
+            if let Some(r) = root.get_mut(rp.max(rq)) {
+                *r = rp.min(rq);
+            }
+        }
+    }
+    let mut recorded = Recorded::default();
+    for (o, _, reference) in orients {
+        if reference.is_none() {
+            continue;
+        }
+        let r = |p: usize| root_of(&root, p);
+        match *o {
+            Orient::Turn([a, b, c]) => {
+                let mut t = [r(a), r(b), r(c)];
+                t.sort_unstable();
+                recorded.turns.insert(t);
+            }
+            Orient::Along(c, p, l, _) => {
+                recorded.along.insert((r(c), r(p), l));
+                recorded.along.insert((r(p), r(c), l));
+            }
+            Orient::OfLine(p, l, _) => {
+                recorded.of_line.insert((r(p), l));
+            }
+            Orient::SideX(p, q, _) => {
+                recorded.level.insert((r(p), r(q)));
+                recorded.level.insert((r(q), r(p)));
+            }
+            Orient::SideY(p, q, _) => {
+                recorded.plumb.insert((r(p), r(q)));
+                recorded.plumb.insert((r(q), r(p)));
+            }
+            Orient::RadiusOrder(..) | Orient::Sense(..) => {}
+        }
+    }
+    for _ in 0..64 {
+        let mut changed = false;
+        let mut conds: Vec<Vec<Cond>> = vec![Vec::new(); n];
+        let add = |conds: &mut [Vec<Cond>], i: usize, c: Cond| {
+            if let Some(x) = conds.get_mut(i) {
+                x.push(c);
+            }
+        };
+        let round_of = |m: usize| Cond::Round(root_of(&root, m));
+        let mut set = |v: &mut [bool], i: usize| {
+            if let Some(x) = v.get_mut(i)
+                && !*x
+            {
+                *x = true;
+                changed = true;
+            }
+        };
+        for k in &cons {
+            match **k {
+                ConstraintKind::Coincident { p, q } => {
+                    if known(&pt, p) {
+                        set(&mut pt, q);
+                    }
+                    if known(&pt, q) {
+                        set(&mut pt, p);
+                    }
+                }
+                ConstraintKind::Horizontal { l } | ConstraintKind::Vertical { l } | ConstraintKind::LineAngle { l, .. } => set(&mut dir, l),
+                ConstraintKind::Parallel { a, b } | ConstraintKind::Perpendicular { a, b } | ConstraintKind::Angle { a, b, .. } => {
+                    if known(&dir, a) {
+                        set(&mut dir, b);
+                    }
+                    if known(&dir, b) {
+                        set(&mut dir, a);
+                    }
+                }
+                ConstraintKind::Collinear { a, b } => {
+                    if known(&lin, a) {
+                        set(&mut lin, b);
+                    }
+                    if known(&lin, b) {
+                        set(&mut lin, a);
+                    }
+                }
+                ConstraintKind::Tangent { a, b } => {
+                    for (r, l) in [(a, b), (b, a)] {
+                        if known(&rnd, r) && known(&dir, l) && ends(l).is_some() {
+                            set(&mut lin, l);
+                        }
+                    }
+                }
+                ConstraintKind::LineCircleDistance { l, c, .. } => {
+                    if known(&rnd, c) && known(&dir, l) {
+                        set(&mut lin, l);
+                    }
+                }
+                ConstraintKind::PointOnCurve { p, c } => {
+                    if known(&pt, p) && known(&dir, c) && ends(c).is_some() {
+                        set(&mut lin, c);
+                    }
+                    if known(&lin, c) {
+                        add(&mut conds, p, Cond::Line(c, false));
+                    }
+                    if known(&rnd, c)
+                        && let Some(m) = centre(c)
+                    {
+                        add(&mut conds, p, round_of(m));
+                    }
+                }
+                ConstraintKind::PointLineDistance { p, l, .. } => {
+                    if known(&pt, p) && known(&dir, l) {
+                        set(&mut lin, l);
+                    }
+                    if known(&lin, l) {
+                        add(&mut conds, p, Cond::Line(l, true));
+                    }
+                }
+                ConstraintKind::PointCircleDistance { p, c, .. } => {
+                    if known(&rnd, c)
+                        && let Some(m) = centre(c)
+                    {
+                        add(&mut conds, p, round_of(m));
+                    }
+                }
+                ConstraintKind::Distance { p, q, .. } => {
+                    if known(&pt, q) {
+                        add(&mut conds, p, round_of(q));
+                    }
+                    if known(&pt, p) {
+                        add(&mut conds, q, round_of(p));
+                    }
+                }
+                ConstraintKind::Length { l, .. } => {
+                    if let Some((a, b)) = ends(l) {
+                        if known(&pt, b) {
+                            add(&mut conds, a, round_of(b));
+                        }
+                        if known(&pt, a) {
+                            add(&mut conds, b, round_of(a));
+                        }
+                    }
+                }
+                // On a level line through the other point (or a plumb one).
+                ConstraintKind::HorizontalPoints { p, q }
+                | ConstraintKind::VerticalPoints { p, q }
+                | ConstraintKind::DistanceX { p, q, .. }
+                | ConstraintKind::DistanceY { p, q, .. } => {
+                    let level = matches!(**k, ConstraintKind::HorizontalPoints { .. } | ConstraintKind::DistanceY { .. });
+                    if known(&pt, q) {
+                        add(&mut conds, p, Cond::Axis(level));
+                    }
+                    if known(&pt, p) {
+                        add(&mut conds, q, Cond::Axis(level));
+                    }
+                }
+                ConstraintKind::Midpoint { p, l } => {
+                    if let Some((a, b)) = ends(l) {
+                        if known(&pt, a) && known(&pt, b) {
+                            set(&mut pt, p);
+                        }
+                        if known(&pt, p) && known(&pt, a) {
+                            set(&mut pt, b);
+                        }
+                        if known(&pt, p) && known(&pt, b) {
+                            set(&mut pt, a);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (l, c) in sk.curves.iter().enumerate() {
+            match c.kind {
+                CurveKind::Line { a, b } => {
+                    if known(&pt, a) && known(&pt, b) {
+                        set(&mut dir, l);
+                        set(&mut lin, l);
+                    }
+                    if known(&dir, l) && (known(&pt, a) || known(&pt, b)) {
+                        set(&mut lin, l);
+                    }
+                    if known(&lin, l) {
+                        add(&mut conds, a, Cond::Line(l, false));
+                        add(&mut conds, b, Cond::Line(l, false));
+                    }
+                }
+                CurveKind::Circle { c: m, .. } => {
+                    if known(&pt, m) && known(&radius, l) {
+                        set(&mut rnd, l);
+                    }
+                }
+                CurveKind::Arc { c: m, a, b } => {
+                    if known(&pt, m) && (known(&radius, l) || known(&pt, a) || known(&pt, b)) {
+                        set(&mut rnd, l);
+                    }
+                    if known(&rnd, l) {
+                        add(&mut conds, a, round_of(m));
+                        add(&mut conds, b, round_of(m));
+                    }
+                }
+                _ => {}
+            }
+        }
+        // A circle through a point on it: its radius is that point's distance.
+        for k in &cons {
+            if let ConstraintKind::PointOnCurve { p, c } = **k
+                && known(&pt, p)
+                && centre(c).is_some_and(|m| known(&pt, m))
+            {
+                set(&mut radius, c);
+            }
+        }
+        // The conditions of coincident points count together, each once.
+        let mut at: Vec<Vec<Cond>> = vec![Vec::new(); n];
+        for (i, v) in conds.into_iter().enumerate() {
+            if let Some(x) = at.get_mut(root_of(&root, i)) {
+                x.extend(v);
+            }
+        }
+        for v in &mut at {
+            v.sort_unstable();
+            v.dedup();
+            v.truncate(CONDS_LOOKED_AT);
+        }
+        let mut placed: Vec<Option<bool>> = vec![None; n];
+        for i in 0..n {
+            let r = root_of(&root, i);
+            if known(&pt, i) || known(&thin, i) {
+                continue;
+            }
+            let cs = at.get(r).map_or(&[][..], |v| v.as_slice());
+            let ok = match placed.get(r).copied().flatten() {
+                Some(ok) => ok,
+                None => {
+                    let ok = cs.iter().enumerate().any(|(j, a)| cs.iter().skip(j + 1).any(|b| recorded.locates(s, r, a, b)));
+                    if let Some(x) = placed.get_mut(r) {
+                        *x = Some(ok);
+                    }
+                    ok
+                }
+            };
+            if ok {
+                set(&mut pt, i);
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    pt
+}
+
+/// A line that turns round passes through zero length only when it comes this near to it (mm). One
+/// that stays longer swings half round, and its sides hold through the swing.
+const ZERO_MISS: f64 = 1e-4;
+
+/// A line shorter than this (mm) has no direction the solver can tell: never a finished line, and
+/// a step on the way that lands on one is halved or stepped over.
+const TOO_SHORT: f64 = 1e-4;
+
+/// Whether every line that points the other way at `hi` than at `lo` got there by shrinking
+/// through zero length: the step is halved until each is short where it turns.
+/// `runs` is what the proof of the walk has spent; with none left of [`proof_cap`] (or when the
+/// work is cancelled) there is no answer.
+#[allow(clippy::too_many_arguments)]
+fn through_zero(
+    sk: &Sketch,
+    lay: &Layout,
+    sub: &[(Block, Vec<usize>)],
+    vars: &[usize],
+    col: &[usize],
+    edit: &ValueEdit,
+    lo: (&[f64], &[Option<f64>], &[Option<Vec2>], f64),
+    hi: (&[f64], f64),
+    first: &[(f64, f64)],
+    depth: usize,
+    runs: &mut usize,
+) -> Option<Vec<u32>> {
+    let (from, to) = (State { sk, lay, x: lo.0 }, State { sk, lay, x: hi.0 });
+    let (turned, crossed, _) = edit.since(lo.1, lo.2, &to)?;
+    let sum = |a: Vec<f64>, b: Vec<f64>| a.iter().zip(&b).map(|(a, b)| a + b).collect::<Vec<f64>>();
+    let (lens, halves) = (sum(edit.lens(&from), edit.lens(&to)), sum(edit.halves(&from), edit.halves(&to)));
+    // The line passes zero within ZERO_MISS, and that shortest length is also at most 1/16 of the
+    // lengths before and after (for lines of a few thousandths of a millimetre the first alone
+    // proves nothing).
+    let near = turned.iter().zip(edit.misses(&from, &to)).zip(&lens).all(|((t, miss), l)| !*t || (miss <= ZERO_MISS && miss <= l / 16.0));
+    if near
+        && turned
+            .iter()
+            .zip(&crossed)
+            .zip(lens.iter().zip(&halves))
+            .zip(first)
+            .all(|(((t, c), (l, h)), (fl, fh))| (!*t || *l <= (fl / 16.0).max(10.0 * TOO_SHORT)) && (!*c || *h <= (fh / 16.0).max(10.0 * TOO_SHORT)))
+    {
+        return Some(turned.iter().map(|t| u32::from(*t)).collect());
+    }
+    if depth >= 16 {
+        return None;
+    }
+    // A middle that lands on zero length itself has no direction: try beside it. Start halfway
+    // between the solved ends, where a line that shrinks keeps its direction.
+    let mut found = None;
+    'at: for share in [0.5, 0.375, 0.625] {
+        let t = lo.3 + share * (hi.1 - lo.3);
+        let kinds = edit.kinds_frac(t);
+        let mut blocks: Vec<(Block, Vec<usize>)> = sub.iter().map(|(b, v)| (copy_block(b), v.clone())).collect();
+        edit.point_at(&mut blocks, &kinds);
+        for between in [true, false] {
+            let mut x: Vec<f64> = if between { lo.0.iter().zip(hi.0).map(|(a, b)| a + share * (b - a)).collect() } else { lo.0.to_vec() };
+            let left = proof_cap().saturating_sub(*runs);
+            if left == 0 || cancelled() {
+                return None;
+            }
+            let (its, residual) = lm_capped(sk, lay, &blocks, vars, &mut x, col, 40.min(left));
+            *runs += its.max(1);
+            if residual < ACCEPT && !edit.lens(&State { sk, lay, x: &x }).iter().any(|l| *l < TOO_SHORT) {
+                found = Some((x, t));
+                break 'at;
+            }
+        }
+    }
+    let (x, t) = found?;
+    let mid = State { sk, lay, x: &x };
+    let seen = edit.dirs(&mid);
+    let (_, _, signs) = edit.since(lo.1, lo.2, &mid)?;
+    let dirs: Vec<Option<Vec2>> = seen.iter().zip(lo.2).map(|(n, d)| n.or(*d)).collect();
+    let before = through_zero(sk, lay, sub, vars, col, edit, lo, (&x, t), first, depth + 1, runs)?;
+    let after = through_zero(sk, lay, sub, vars, col, edit, (&x, &signs, &dirs, t), hi, first, depth + 1, runs)?;
+    Some(before.iter().zip(&after).map(|(a, b)| a + b).collect())
 }
 
 /// A line tangent to an arc at the arc's end `p` continues the arc's travel there, as a
@@ -4886,6 +5953,13 @@ fn solve_sensed(
     report
 }
 
+/// The state the way before the walk ends in, which the symmetry lengths are then kept from: its
+/// own result where it arrived, else the one-jump state, as the real path keeps it (the failed
+/// continuation's last state is not what that path goes on from).
+fn old_way_end(arrived: bool, own: Vec<f64>, one_jump: &[f64]) -> Vec<f64> {
+    if arrived { own } else { one_jump.to_vec() }
+}
+
 /// A line symmetry sets only where each of its lines lies: the infinite line through it. Its
 /// rows hold the ends of one line on the mirror of the other's support, so the smallest step of
 /// a solve slides those ends across by projection, and a line whose support turns comes out
@@ -5055,6 +6129,10 @@ fn solve_inner(
     let _timer = profiling::timer(Phase::Solve);
     #[cfg(feature = "solver-profiling")]
     profiling::count(|c| c.solve_calls = c.solve_calls.saturating_add(1));
+    // What the walks that follow the lines may spend, over all the components of this solve: as
+    // much as the edit has left now, and taken from nothing of it, so what the walks spend, they
+    // spend whether or not they arrive, and no component after them is short of work for it.
+    let mut walk_allowance = *budget;
     // Cancelled: the work this solve was for is no longer wanted. Nothing is solved, and the
     // geometry stays as it was. (An edit's continuation and its retries each solve again, and
     // each would otherwise still construct its start.)
@@ -5068,6 +6146,9 @@ fn solve_inner(
             failing: Vec::new(),
             folded: Vec::new(),
             continuations: 0,
+            turned: Vec::new(),
+            turned_lines: Vec::new(),
+            walk_saved: false,
             point_determined: Vec::new(),
             curve_determined: Vec::new(),
             redundant: Vec::new(),
@@ -5243,6 +6324,9 @@ fn solve_inner(
     let mut iterations = 0;
     let mut continuations = 0;
     let mut folded: Vec<String> = Vec::new();
+    let mut turned: Vec<String> = Vec::new();
+    let mut turned_ids: Vec<String> = Vec::new();
+    let mut walk_saved = false;
     let all_blocks = blocks;
     let oversized = |vars: &[usize]| vars.len() > MAX_COMPONENT_VARS;
     #[cfg(feature = "solver-profiling")]
@@ -5334,29 +6418,111 @@ fn solve_inner(
         // left unsolved, or turned over (an orientation of that state flipped), is solved by
         // continuation from there. Its result replaces the one-jump result only when it solves
         // and keeps every orientation; a solved result that still flips one is refused.
-        let edit = old_values.and_then(|old| ValueEdit::of(&State { sk, lay: &lay, x: &x0 }, &sub, old));
+        let mut edit = old_values.and_then(|old| ValueEdit::of(&State { sk, lay: &lay, x: &x0 }, &sub, old));
         let mut report_flips = false;
-        if let Some(edit) = &edit
-            && !edit.holds(residual, &State { sk, lay: &lay, x: &x })
+        // A line that came out the other way round may hide a side that changed: both signs
+        // turned, so nothing shows. Only the walk can tell.
+        let reversed = |edit: &ValueEdit, from: &[f64], to: &[f64]| {
+            turned_lines(&edit.dirs(&State { sk, lay: &lay, x: from }), &edit.dirs(&State { sk, lay: &lay, x: to })).contains(&true)
+        };
+        let held = edit.as_ref().is_some_and(|edit| edit.holds(residual, &State { sk, lay: &lay, x: &x }));
+        // The one-jump result of an edit with lines must also reach its values by the straight
+        // way (the reach test), which asks one more solve: only when nothing else asks for the walk.
+        let plainly =
+            edit.as_ref().is_some_and(|edit| held && !reversed(edit, &x0, &x) && edit.keeps_signs(&edit.signs(), &State { sk, lay: &lay, x: &x }));
+        let reached = !plainly
+            || edit.as_ref().is_none_or(|edit| {
+                let mut runs = 0;
+                !edit.has_lines()
+                    || !edit.continuable()
+                    || reach_ok(sk, &lay, &sub, vars, &col, edit, (&x0, 0.0), (&x, 1.0), &edit.signs(), &mut runs)
+            });
+        let asked = edit.is_some() && (!plainly || !reached);
+        let mut walked: Option<bool> = None;
+        if let Some(edit) = &mut edit
+            && asked
             && edit.starts_solved(&State { sk, lay: &lay, x: &x0 }, &sub)
         {
             if edit.continuable() {
                 continuations += 1;
                 // This component's variables restart from the previous state; the components
                 // solved before it keep their solutions (LM here touches only `vars`).
-                let mut from = x.clone();
+                let mut start = x.clone();
                 for &v in vars {
-                    if let (Some(s), Some(s0)) = (from.get_mut(v), x0.get(v)) {
+                    if let (Some(s), Some(s0)) = (start.get_mut(v), x0.get(v)) {
                         *s = *s0;
                     }
                 }
-                let (its, mut done) = continue_values(sk, &lay, &sub, vars, &col, &mut from, edit, budget);
+                // The walk that follows each line first; where it does not arrive, as before it.
+                let mut from = start.clone();
+                // The edit as it was: a walk that arrives rewrites its signs, and the way before
+                // the walk is judged by the signs of the stored state.
+                let mut unwalked = edit.clone();
+                // Only points reached from fixed things one by one are followed: with another
+                // moved point, today's result stays.
+                let covered = covered_points(&State { sk, lay: &lay, x: &x0 }, &sub, &edit.orients);
+                let moved_free = (0..sk.points.len()).any(|i| {
+                    let (a, b) = (State { sk, lay: &lay, x: &x0 }.p(i), State { sk, lay: &lay, x: &x }.p(i));
+                    lay.pvar.get(i).copied().flatten().is_some_and(|v| vars.contains(&v))
+                        && a.dist(b) > 1e-6
+                        && !covered.get(i).copied().unwrap_or(false)
+                });
+                // The walk that follows the lines spends an allowance of its own, whether it
+                // arrives or not: the edit's allowance is as it was, for the way before it and for
+                // the components after it.
+                let edit_before = budget.numeric_left();
+                if let (Some(cap), Some(own)) = (edit_before, walk_allowance.numeric_left())
+                    && own > cap
+                {
+                    walk_allowance = walk_allowance.with_numeric(cap);
+                }
+                #[cfg(test)]
+                let before_walk = walk_allowance;
+                let (its, mut done) =
+                    if moved_free { (0, false) } else { continue_values(sk, &lay, &sub, vars, &col, &mut from, edit, &mut walk_allowance, true) };
                 iterations += its;
-                if !done {
-                    // The last sub-step's solution, solved for the new values in one jump.
-                    let (its, r) = lm_in(sk, &lay, &sub, vars, &mut from, &col, budget, false);
+                walked = Some(done);
+                #[cfg(test)]
+                follow_override::note_walk(follow_override::Walked {
+                    held,
+                    arrived: done,
+                    edit_before,
+                    edit_after: budget.numeric_left(),
+                    spent: before_walk.numeric_left().unwrap_or(0).saturating_sub(walk_allowance.numeric_left().unwrap_or(0)),
+                });
+                // The walk arrived where the one jump did not hold: would the way before the walk have
+                // solved it, with every orientation kept? Asked of a copy of the allowance.
+                if done && !held {
+                    let mut probe = start.clone();
+                    let mut spare = *budget;
+                    let (_, mut old) = continue_values(sk, &lay, &sub, vars, &col, &mut probe, &mut unwalked, &mut spare, false);
+                    if !old {
+                        let (_, r) = lm_in(sk, &lay, &sub, vars, &mut probe, &col, &mut spare, false);
+                        old = unwalked.holds(r, &State { sk, lay: &lay, x: &probe });
+                    }
+                    let mut kept = old && unwalked.flipped(&State { sk, lay: &lay, x: &probe }).next().is_none();
+                    if !kept {
+                        // The way before the walk ends as the walk's does: with the symmetry lengths
+                        // kept, which can solve what it left or turn back what it had turned.
+                        let mut ends = old_way_end(old, probe, &x);
+                        let (_, again) = keep_symmetry_lengths(sk, &lay, &sub, vars, &mut ends, &x0, &col, Some(&unwalked), &mut spare, give_up);
+                        kept = again.is_some() && unwalked.flipped(&State { sk, lay: &lay, x: &ends }).next().is_none();
+                    }
+                    walk_saved |= !kept;
+                }
+                if !done && !held {
+                    #[cfg(test)]
+                    follow_override::note_fallback(edit_before, budget.numeric_left());
+                    from = start;
+                    let (its, d) = continue_values(sk, &lay, &sub, vars, &col, &mut from, edit, budget, false);
                     iterations += its;
-                    done = edit.holds(r, &State { sk, lay: &lay, x: &from });
+                    done = d;
+                    if !done {
+                        // The last sub-step's solution, solved for the new values in one jump.
+                        let (its, r) = lm_in(sk, &lay, &sub, vars, &mut from, &col, budget, false);
+                        iterations += its;
+                        done = edit.holds(r, &State { sk, lay: &lay, x: &from });
+                    }
                 }
                 if done {
                     x = from;
@@ -5369,6 +6535,42 @@ fn solve_inner(
         iterations += its;
         if let Some(r) = kept {
             residual = r;
+        }
+        // After the symmetry lengths are kept, so what is named is the state that is returned:
+        // a line that came out turned round (kept from the one-jump solve, or turned by the walk),
+        // and the line that came nearest to zero where the walk was asked for and did not arrive,
+        // are named: the edit is not refused, but the sketch should be looked at.
+        if let Some(edit) = &edit
+            && residual < ACCEPT
+            && edit.has_lines()
+        {
+            let now = State { sk, lay: &lay, x: &x };
+            let was = State { sk, lay: &lay, x: &x0 };
+            let names = |ls: Vec<usize>| ls.into_iter().filter_map(|l| sk.curves.get(l).map(|c| c.id.clone())).collect::<Vec<_>>();
+            // Turned at the end, or turned or taken through zero on the way (whatever its first
+            // and last directions), and, where the walk was asked for and did not arrive, every
+            // line it was asked about.
+            let at_end = turned_lines(&edit.dirs(&was), &edit.dirs(&now));
+            let on_the_way = |i: usize| walked == Some(true) && edit.passed.get(i).copied().unwrap_or(false);
+            let unfinished = walked == Some(false);
+            let mut lines: Vec<usize> = edit
+                .orients
+                .iter()
+                .enumerate()
+                .zip(at_end)
+                .filter_map(|((i, (o, ..)), t)| base_line(*o).filter(|_| t || on_the_way(i) || unfinished))
+                .collect();
+            lines.sort_unstable();
+            lines.dedup();
+            for name in names(lines) {
+                let text = SolveReport::turned_warning(&name);
+                if !turned.contains(&text) {
+                    turned.push(text);
+                }
+                if !turned_ids.contains(&name) {
+                    turned_ids.push(name);
+                }
+            }
         }
         if report_flips
             && residual < ACCEPT
@@ -5807,6 +7009,10 @@ fn solve_inner(
         failing,
         folded,
         continuations,
+        // A failed solve names no turn: its warning is its failure.
+        turned: if status == SolveStatus::Solved { turned } else { Vec::new() },
+        turned_lines: if status == SolveStatus::Solved { turned_ids } else { Vec::new() },
+        walk_saved: status == SolveStatus::Solved && walk_saved,
         point_determined,
         curve_determined,
         redundant,
@@ -6902,5 +8108,64 @@ mod lm_buffer_tests {
         let (saved, whole) = lm_trial_copies::take();
         assert!(saved >= 300 * 6, "every corner went to LM: saved {saved}");
         assert!(saved * 100 <= whole, "saved {saved}, whole sketch {whole}");
+    }
+
+    /// The probe of the walk keeps the symmetry lengths from the state the real path goes on from:
+    /// the way before the walk's own result where it arrived, else the one-jump state, never the
+    /// last state of a continuation that failed.
+    #[test]
+    fn the_way_before_the_walk_keeps_symmetry_lengths_from_the_state_the_real_path_uses() {
+        use ConstraintKind::*;
+        let mut sk = Sketch::new();
+        let axis = sk.add_line(Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0), None, None, None).unwrap();
+        let (a0, a1) = sk.curves[axis].kind.ends().unwrap();
+        sk.add_constraint(Fix { p: a0 }, None).unwrap();
+        sk.add_constraint(Fix { p: a1 }, None).unwrap();
+        let a = sk.add_line(Vec2::new(-3.0, 0.0), Vec2::new(-3.0, 10.0), None, None, None).unwrap();
+        let b = sk.add_line(Vec2::new(3.0, 0.0), Vec2::new(3.0, 10.0), None, None, None).unwrap();
+        let (start, _) = sk.curves[a].kind.ends().unwrap();
+        sk.add_constraint(Fix { p: start }, None).unwrap();
+        sk.add_constraint(Length { l: a, value: 10.0 }, None).unwrap();
+        let angle = sk.constraints.len();
+        sk.add_constraint(LineAngle { l: a, value: std::f64::consts::FRAC_PI_2 }, None).unwrap();
+        sk.add_constraint(SymmetricLines { a, b, l: axis }, None).unwrap();
+        assert!(solve(&mut sk).ok());
+        let old = sk.driving_values();
+        let lay = layout(&sk, &Hold::default());
+        let x0 = initial_x(&sk, &lay);
+        let turn = |sk: &mut Sketch| sk.constraints[angle].kind.set_value(60f64.to_radians());
+        // Solved for the edit the mirrored line keeps its length; a state of the same turn where
+        // the minimal step slid its ends across (the support turned, the line came out shorter).
+        let mut whole = sk.clone();
+        turn(&mut whole);
+        assert!(solve_after_value_edit(&mut whole, &old).ok());
+        let mut short = whole.clone();
+        let (p, q) = short.curves[b].kind.ends().unwrap();
+        let (from, to) = (short.points[p].pos, short.points[q].pos);
+        short.points[q].pos = from + (to - from) * 0.8;
+        let length = |sk: &Sketch| {
+            let (p, q) = sk.curves[b].kind.ends().unwrap();
+            sk.points[p].pos.dist(sk.points[q].pos)
+        };
+        assert!((length(&short) - 8.0).abs() < 1e-6 && (length(&whole) - 10.0).abs() < 1e-6, "{} {}", length(&short), length(&whole));
+        let (short_x, whole_x) = (initial_x(&short, &lay), initial_x(&whole, &lay));
+        // Where the way arrived the symmetry lengths are kept from its own result, else from the one-jump state.
+        assert_eq!(old_way_end(true, short_x.clone(), &whole_x), short_x);
+        assert_eq!(old_way_end(false, short_x.clone(), &whole_x), whole_x);
+        let sub: Vec<(Block, Vec<usize>)> =
+            whole.constraints.iter().enumerate().filter(|(_, c)| !c.driven).map(|(i, c)| (Block::User(i, &c.kind), Vec::new())).collect();
+        let vars: Vec<usize> = (0..lay.n).collect();
+        let col = vars.clone();
+        let kept_from = |mut x: Vec<f64>| {
+            let (_, r) = keep_symmetry_lengths(&whole, &lay, &sub, &vars, &mut x, &x0, &col, None, &mut Budget::full(), false);
+            r
+        };
+        // From the shortened state the lengths are put back and the solve holds; from the one with
+        // its lengths kept there is nothing to put back.
+        assert!(kept_from(short_x.clone()).is_some(), "the shortened line's length is kept");
+        assert!(kept_from(whole_x.clone()).is_none(), "nothing is shortened to keep");
+        // So the two states differ in what the way before the walk accepts, and the choice decides.
+        let chosen = |arrived: bool| kept_from(old_way_end(arrived, short_x.clone(), &whole_x)).is_some();
+        assert!(chosen(true) && !chosen(false));
     }
 }
