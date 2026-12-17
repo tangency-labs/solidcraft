@@ -5783,8 +5783,9 @@ impl Session {
         if outermost {
             frames::reset_inner_undoable();
         }
-        let mut mapped = if outermost { frames::prepare_world_picks(self, spec.id, params)? } else { None };
-        let _copy_context = outermost.then(|| frames::copy_context(spec.id, mapped.as_mut()));
+        let world_picks = frames::take_host_world_picks() || outermost;
+        let mut mapped = if world_picks { frames::prepare_world_picks(self, spec.id, params)? } else { None };
+        let _copy_context = world_picks.then(|| frames::copy_context(spec.id, mapped.as_mut()));
         let params = mapped.as_ref().unwrap_or(params);
         let journal_form = outermost && self.crash_journal && crash::enabled();
         let form_replay_before = journal_form.then(|| self.form_replay_revision()).flatten();
