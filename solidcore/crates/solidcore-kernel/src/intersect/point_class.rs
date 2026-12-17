@@ -3012,7 +3012,7 @@ mod tests {
             Point3::new(1.0, 0.0, 0.0),
             3,
         )));
-        edge.interval = crate::geom::extent1d::Extent1d::from_min_max(-1.0, 1.0);
+        edge.interval = Extent1d::from_min_max(-1.0, 1.0);
         edge.tolerance = 1e-4;
         let source = Point3::new(5e-5, 0.0, 0.0);
         let projected = split_parameter(&k, &b, e, 0.0, source, false).unwrap();
@@ -3033,7 +3033,7 @@ mod tests {
             Point3::new(1.0, 0.0, 0.0),
             3,
         )));
-        record.interval = crate::geom::extent1d::Extent1d::from_min_max(-1.0, 1.0);
+        record.interval = Extent1d::from_min_max(-1.0, 1.0);
         record.tolerance = 1e-4;
         // The ordinary merge passes no fold evidence even when its parameter is set.
         let source = Point3::new(5e-5, 0.0, 0.0);
