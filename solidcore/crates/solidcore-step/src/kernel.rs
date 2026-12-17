@@ -13,6 +13,26 @@ pub(crate) use solidcore::eval::uv::{Starts, unwrap};
 /// Why a record cannot be evaluated: it does not convert (too deep), or the kernel refuses it.
 pub(crate) type Error = String;
 
+/// Certified upper bounds on the distance between a spline record's two boundary curves along u
+/// and along v, over the whole of the other parameter, rounding counted
+/// ([`solidcore::nurbs::b_spline_surface::BSplineSurface::boundary_gap_bound`], docs/
+/// definitions-and-certificates.md §4.2, §4.4): `None` in a direction where the net certifies
+/// nothing (both directions not clamped exactly, a weight not a positive normal number), and
+/// for a record that is not a spline or does not make the kernel's surface.
+pub(crate) fn boundary_gaps(surface: &Surface) -> [Option<f64>; 2] {
+    use solidcore::nurbs::b_spline_surface::SurfParamType;
+    use solidcore::surface::surface::SurfaceKind;
+    let none = [None; 2];
+    let (Surface::Spline { u_knots, v_knots, .. } | Surface::RationalSpline { u_knots, v_knots, .. }) = surface else { return none };
+    let (Some(&u0), Some(&u1), Some(&v0), Some(&v1)) = (u_knots.first(), u_knots.last(), v_knots.first(), v_knots.last()) else { return none };
+    let Ok(record) = c::surface(surface) else { return none };
+    let kernel = solidcore::kernel::Kernel::default();
+    let Ok((made, _)) = solidcore::surface::from_parameters::from_parameters(&kernel, &record, [[u0, u1], [v0, v1]]) else { return none };
+    let SurfaceKind::BSpline(net) = made.kind() else { return none };
+    // (an error is a net the bound refuses: it certifies nothing, and the flag stays unknown)
+    [SurfParamType::U, SurfParamType::V].map(|d| net.boundary_gap_bound(d).ok().flatten())
+}
+
 /// The kernel's geometric radial order of the faces leaving an edge. Record uses
 /// are returned as a permutation, with their side flags unchanged.
 pub(crate) fn radial_order(curve: &Curve, interval: [f64; 2], faces: &[(&Surface, &Curve2, bool)]) -> Result<Vec<usize>, Error> {

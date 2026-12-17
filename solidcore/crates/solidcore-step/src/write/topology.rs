@@ -108,7 +108,7 @@ fn degree(knots: &[f64], count: usize) -> R<usize> {
 }
 
 /// A B-spline curve that says what it knows of itself rather than `.U.`: `closed_curve` whether its
-/// ends meet within `tolerance` ([`BSplineCurve::closure`], clamped and periodic knots alike);
+/// ends meet within `tolerance`, to their rounding ([`BSplineCurve::closure`]);
 /// `self_intersect` `.F.` for a straight segment (a degree-1 spline of two points), which never
 /// crosses itself, and otherwise unknown without searching the curve.
 fn bspline_curve(full: &[f64], points: Vec<P3>, weights: Option<Vec<f64>>, tolerance: f64) -> R<Curve> {
@@ -175,9 +175,16 @@ pub fn curve(c: &BCurve, tolerance: f64) -> R<Curve> {
     Ok(curve_with_shift(c, tolerance)?.0)
 }
 
-/// A B-spline surface with `u_closed` and `v_closed` decided at `tolerance`
-/// ([`BSplineSurface::closure`]); `self_intersect` stays unknown.
-fn bspline_surface(u_knots: &[f64], v_knots: &[f64], points: Vec<Vec<P3>>, weights: Option<Vec<Vec<f64>>>, tolerance: f64) -> R<Surface> {
+/// A B-spline surface with `u_closed` and `v_closed` decided at `tolerance` from the kernel's
+/// certified boundary `gaps` ([`BSplineSurface::closure`]); `self_intersect` stays unknown.
+fn bspline_surface(
+    u_knots: &[f64],
+    v_knots: &[f64],
+    points: Vec<Vec<P3>>,
+    weights: Option<Vec<Vec<f64>>>,
+    tolerance: f64,
+    gaps: [Option<f64>; 2],
+) -> R<Surface> {
     let (u_degree, v_degree) = (degree(u_knots, points.len())?, degree(v_knots, points.first().map_or(0, Vec::len))?);
     let ((u_knots, u_multiplicities), (v_knots, v_multiplicities)) = (knots_of(u_knots), knots_of(v_knots));
     let mut surface = BSplineSurface {
@@ -195,7 +202,7 @@ fn bspline_surface(u_knots: &[f64], v_knots: &[f64], points: Vec<Vec<P3>>, weigh
         self_intersect: Logical::Unknown,
         knot_spec: KnotSpec::Unspecified,
     };
-    [surface.u_closed, surface.v_closed] = surface.closure(tolerance);
+    [surface.u_closed, surface.v_closed] = surface.closure(tolerance, gaps);
     Ok(Surface::BSpline(Box::new(surface)))
 }
 
@@ -329,7 +336,9 @@ pub fn surface(s: &BSurface, tolerance: f64) -> R<(Surface, Map)> {
             }
             (Surface::Torus { position: placement(frame), major_radius: *major_radius, minor_radius: *minor_radius }, Map::IDENTITY)
         }
-        BSurface::Spline { u_knots, v_knots, points } => (bspline_surface(u_knots, v_knots, points.clone(), None, tolerance)?, Map::IDENTITY),
+        BSurface::Spline { u_knots, v_knots, points } => {
+            (bspline_surface(u_knots, v_knots, points.clone(), None, tolerance, crate::kernel::boundary_gaps(s))?, Map::IDENTITY)
+        }
         BSurface::RationalSpline { u_knots, v_knots, homogeneous } => {
             let mut points = Vec::with_capacity(homogeneous.len());
             let mut weights = Vec::with_capacity(homogeneous.len());
@@ -338,7 +347,7 @@ pub fn surface(s: &BSurface, tolerance: f64) -> R<(Surface, Map)> {
                 points.push(p);
                 weights.push(w);
             }
-            (bspline_surface(u_knots, v_knots, points, Some(weights), tolerance)?, Map::IDENTITY)
+            (bspline_surface(u_knots, v_knots, points, Some(weights), tolerance, crate::kernel::boundary_gaps(s))?, Map::IDENTITY)
         }
         BSurface::PlacedRevolution { profile, origin, axis, matrix, forward } => revolution(profile, *origin, *axis, matrix, *forward, tolerance)?,
         BSurface::BallPatch { .. } => return Err("a ball patch's label (its face is written as its NURBS form)".into()),
@@ -374,7 +383,7 @@ pub fn pcurve(c: &Curve2, map: Map) -> R<Curve> {
     };
     match c {
         // A model tolerance is a 3D distance, nothing in (u, v): a pcurve's `closed_curve` is
-        // decided at the float floor alone (tolerance 0).
+        // decided at none (tolerance 0: its ends one point, to their rounding).
         Curve2::Spline { knots, points } => bspline_curve(knots, points.iter().map(|p| lift(*p)).collect(), None, 0.0),
         Curve2::RationalSpline { knots, homogeneous } => {
             let mut points = Vec::with_capacity(homogeneous.len());

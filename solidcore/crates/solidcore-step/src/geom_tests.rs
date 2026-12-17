@@ -514,13 +514,14 @@ fn exported_spline_surfaces_say_where_they_are_closed() {
     assert_eq!(surface_flags(&patch, 0.0), ".F.,.F.,.U.");
 
     // Proportional weights: the last row is the first with every weight doubled, the same points
-    // `Σ N_j 2 w_j P_j / Σ N_j 2 w_j`, so u closes (the bound `max |p − q| + (ρ − 1) R` is 0).
+    // `Σ N_j 2 w_j P_j / Σ N_j 2 w_j`, so u closes: the bound `max |p − q| + (ρ − 1) R` is 0 but
+    // for the rounding of the weights' ratios (about 1e-15 here), within a tolerance of 1e-9.
     let doubled = vec![
         vec![[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]],
         vec![[0.0, 1.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0]],
         vec![[0.0, 0.0, 0.0, 2.0], [2.0, 0.0, 0.0, 2.0]],
     ];
-    assert_eq!(surface_flags(&rational(&[0.0, 0.0, 0.5, 1.0, 1.0], &line, doubled), 0.0), ".T.,.F.,.U.");
+    assert_eq!(surface_flags(&rational(&[0.0, 0.0, 0.5, 1.0, 1.0], &line, doubled), 1e-9), ".T.,.F.,.U.");
 
     // The weight term of the bound: the last row's first weight 2 (1 + δ), δ = 1e-3, so the ratios
     // are 1 / (2 (1 + δ)) and 1/2, ρ = 1 + δ, R = |(1, 0, 0) − (0, 0, 0)| = 1 and the bound is δ.
@@ -542,8 +543,11 @@ fn exported_spline_surfaces_say_where_they_are_closed() {
     assert_eq!(skewed(2e-4), ".F.,.F.,.U.");
 
     // Periodic (unclamped, uniform) cubic knots 0..=10 over seven rows, the domain [3, 7]: wrapped
-    // (rows 4, 5, 6 repeat rows 0, 1, 2) the ends are both `(Q0 + 4 Q1 + Q2) / 6`, closed; with
-    // rows 4, 5, 6 at (2, 0), (0, 2), (−2, 0) instead, `S(7) = (0, 4/3)` is not `S(3) = (0, 2/3)`.
+    // (rows 4, 5, 6 repeat rows 0, 1, 2) the ends are both `(Q0 + 4 Q1 + Q2) / 6`; with rows 4, 5,
+    // 6 at (2, 0), (0, 2), (−2, 0) instead, `S(7) = (0, 4/3)` is not `S(3) = (0, 2/3)`. Neither is
+    // decided: u is not clamped exactly, so its end rows are not its boundary curves, and the
+    // kernel's bound certifies nothing in either direction. v (clamped, its rims z = 0 and z = 1)
+    // is shown open by its samples, taken across the periodic u.
     let periodic: Vec<f64> = (0..=10).map(f64::from).collect();
     fn loop_of(q: &[[f64; 2]]) -> Vec<Vec<[f64; 3]>> {
         q.iter().map(|[x, y]| vec![[*x, *y, 0.0], [*x, *y, 1.0]]).collect()
@@ -551,8 +555,20 @@ fn exported_spline_surfaces_say_where_they_are_closed() {
     let wrapped = [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0], [1.0, 0.0], [0.0, 1.0], [-1.0, 0.0]];
     let unwrapped = [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0], [2.0, 0.0], [0.0, 2.0], [-2.0, 0.0]];
     let spline = |points: Vec<Vec<[f64; 3]>>| S::Spline { u_knots: periodic.clone(), v_knots: line.clone(), points };
-    assert_eq!(surface_flags(&spline(loop_of(&wrapped)), 0.0), ".T.,.F.,.U.");
-    assert_eq!(surface_flags(&spline(loop_of(&unwrapped)), 0.0), ".F.,.F.,.U.");
+    assert_eq!(surface_flags(&spline(loop_of(&wrapped)), 0.0), ".U.,.F.,.U.");
+    assert_eq!(surface_flags(&spline(loop_of(&unwrapped)), 0.0), ".U.,.F.,.U.");
+
+    // Large coordinates: rows 1e-4 apart at x = 1e9. The samples' rounding there is about 1e-5
+    // (γ_17 of 1e9, twice over, × √3), so the gap of 1e-4 still shows u open at a tolerance of
+    // 1e-7, and the certified bound (1e-4 and its rounding) closes it at 1e-3.
+    let far = |x: f64| S::Spline {
+        u_knots: line.clone(),
+        v_knots: line.clone(),
+        points: vec![vec![[x, 0.0, 0.0], [x, 0.0, 1.0]], vec![[x, 1e-4, 0.0], [x, 1e-4, 1.0]]],
+    };
+    assert_eq!(surface_flags(&far(1e9), 1e-7), ".F.,.F.,.U.");
+    assert_eq!(surface_flags(&far(1e9), 1e-3), ".T.,.F.,.U.");
+    assert_eq!(surface_flags(&far(0.0), 1e-7), ".F.,.F.,.U.");
 
     // The model's tolerance: the last row 1e-7 off the first (in x). The boundary curves are 1e-7
     // apart everywhere: closed at a tolerance of 1e-6, open at none (the float floor, 1e-12).
@@ -574,41 +590,18 @@ fn exported_spline_surfaces_say_where_they_are_closed() {
     assert_eq!(surface_flags(&rational(&line, &quadratic, same_line), 0.0), ".U.,.F.,.U.");
 }
 
-/// The closure bound holds only for positive weights: a surface read from a file with a weight of
-/// −1, whose boundary curve `−εv / (1 − 2v)` runs off to infinity at v = 1/2, is not called closed
-/// though its rows are ε apart.
+/// A curve's `closed_curve`: its ends, the first and last control points where its knots are
+/// clamped exactly, against the model tolerance; unclamped (periodic) knots are not decided.
 #[test]
-fn a_spline_with_a_non_positive_weight_is_not_said_to_be_closed() {
-    use crate::geom::{BSplineSurface, KnotSpec, SurfaceForm};
-    let eps = 1e-14;
-    let surface = BSplineSurface {
-        u_degree: 1,
-        v_degree: 1,
-        points: vec![vec![[0.0, 0.0, 0.0], [eps, 0.0, 0.0]], vec![[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]],
-        weights: Some(vec![vec![1.0, -1.0], vec![1.0, -1.0]]),
-        u_knots: vec![0.0, 1.0],
-        u_multiplicities: vec![2, 2],
-        v_knots: vec![0.0, 1.0],
-        v_multiplicities: vec![2, 2],
-        form: SurfaceForm::Unspecified,
-        u_closed: Logical::Unknown,
-        v_closed: Logical::Unknown,
-        self_intersect: Logical::Unknown,
-        knot_spec: KnotSpec::Unspecified,
-    };
-    assert_eq!(surface.closure(0.0), [Logical::Unknown, Logical::Unknown]);
-}
-
-/// A curve's `closed_curve` comes from the same rule: periodic knots and the model tolerance.
-#[test]
-fn exported_spline_curves_close_with_periodic_knots_and_at_the_model_tolerance() {
+fn exported_spline_curves_close_at_the_model_tolerance() {
     use solidcore_record::brep::Curve as B;
-    // Uniform cubic knots 0..=10 over seven points, the domain [3, 7] (see the surface test).
+    // Uniform cubic knots 0..=10 over seven points, the domain [3, 7] (see the surface test): its
+    // ends are not its first and last control points, so neither curve is decided.
     let knots: Vec<f64> = (0..=10).map(f64::from).collect();
     let wrapped = vec![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]];
-    assert_eq!(written_flags(&B::Spline { knots: knots.clone(), points: wrapped }), ".T.,.U.");
+    assert_eq!(written_flags(&B::Spline { knots: knots.clone(), points: wrapped }), ".U.,.U.");
     let unwrapped = vec![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [-2.0, 0.0, 0.0]];
-    assert_eq!(written_flags(&B::Spline { knots, points: unwrapped }), ".F.,.U.");
+    assert_eq!(written_flags(&B::Spline { knots, points: unwrapped }), ".U.,.U.");
     // Ends 1e-7 apart: closed at a model tolerance of 1e-6, not at none.
     let near = B::Spline { knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], points: vec![[0.0, 0.0, 0.0], [1.0, 1.0, 0.0], [1e-7, 0.0, 0.0]] };
     assert_eq!(written_flags_at(&near, 1e-6), ".T.,.U.");

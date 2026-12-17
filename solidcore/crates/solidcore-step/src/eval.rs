@@ -5,6 +5,7 @@
 
 use crate::geom::{BSplineCurve, BSplineSurface, Curve, Logical, P3, Surface, add, cross, dot, norm, scale, sub};
 use solidcore::math::det;
+use solidcore::nurbs::math::gamma;
 
 /// Every knot repeated by its multiplicity, for `points` control points of degree `degree`:
 /// `None` unless there are more points than the degree and the multiplicities add up to
@@ -42,7 +43,14 @@ fn span(u: &[f64], degree: usize, n: usize, t: f64) -> Option<usize> {
 
 /// De Boor on homogeneous points `[x·w, y·w, z·w, w]`.
 fn de_boor(u: &[f64], degree: usize, ctrl: &[[f64; 4]], t: f64) -> Option<[f64; 4]> {
-    let k = span(u, degree, ctrl.len(), t)?;
+    de_boor_in(u, degree, ctrl, t, span(u, degree, ctrl.len(), t)?)
+}
+
+/// [`de_boor`] in the knot span `k` (`[U[k], U[k+1]]`, `degree <= k`), known to hold `t`.
+fn de_boor_in(u: &[f64], degree: usize, ctrl: &[[f64; 4]], t: f64, k: usize) -> Option<[f64; 4]> {
+    if k < degree {
+        return None;
+    }
     let mut d: Vec<[f64; 4]> = (0..=degree).map(|j| ctrl.get(j + k - degree).copied()).collect::<Option<_>>()?;
     for r in 1..=degree {
         for j in (r..=degree).rev() {
@@ -70,98 +78,110 @@ fn homogeneous(p: P3, w: f64) -> [f64; 4] {
     [p[0] * w, p[1] * w, p[2] * w, w]
 }
 
-/// The scale below which two coordinates of this size are one number in `f64`: a closure
-/// tolerance never goes below it, so a model tolerance of 0 still compares exactly.
-const FLOAT_FLOOR: f64 = 1e-12;
+/// The model tolerance as a distance: a tolerance that is not a finite number, or below 0, is
+/// none (0), so nothing is called closed that is not closed to its rounding.
+fn model_tolerance(tolerance: f64) -> f64 {
+    if tolerance.is_finite() { tolerance.max(0.0) } else { 0.0 }
+}
 
-/// Whether a B-spline closes along one direction: ISO 10303-42's `closed_curve`, or a surface's
-/// `u_closed` / `v_closed`. Each of `lines` is the homogeneous control points along that direction
-/// (on `knots`, of `degree`), one line for each control point across it: a curve is one line of
-/// points; a surface closed in u has a line for each column `j` (`points[..][j]`). The surface
-/// is closed when its two boundary iso-curves are one curve, parameter for parameter; a curve
-/// when its two ends are one point.
+/// Lower and upper bounds on the distance between the two points the computed `p` and `q` stand
+/// for, each within `ep` and `eq` (lengths) of its own. Exactly `(0, 0)` for points equal bit for
+/// bit with no error. The computed length `|p − q|` is within γ_8 of the length of the computed
+/// difference (a subtraction, three squares, a sum and a root, with slack), and the errors are
+/// added × (1 + γ_4) (docs/definitions-and-certificates.md §4.4).
+fn gap_bounds(p: P3, ep: f64, q: P3, eq: f64) -> (f64, f64) {
+    if p == q && ep == 0.0 && eq == 0.0 {
+        return (0.0, 0.0);
+    }
+    let d = norm(sub(p, q));
+    let e = (ep + eq) * (1.0 + gamma(4));
+    (d * (1.0 - gamma(8)) - e, d * (1.0 + gamma(8)) + e)
+}
+
+/// `.T.` when the distance is at most `tolerance` for certain (`hi`), `.F.` when it is more for
+/// certain (`lo`), `.U.` when its rounding leaves it either side.
+fn decide((lo, hi): (f64, f64), tolerance: f64) -> Logical {
+    if hi <= tolerance {
+        Logical::True
+    } else if lo > tolerance {
+        Logical::False
+    } else {
+        Logical::Unknown
+    }
+}
+
+/// Whether `degree`'s knots, as distinct knots and multiplicities, are clamped with exactly
+/// `degree + 1` end knots: then the first and last control points (rows of a net) are the curve's
+/// ends (the surface's boundary curves) exactly. With fewer, the ends are combinations of several
+/// control points; with more, the first and last basis functions vanish on the domain.
+fn clamped_exactly(multiplicities: &[usize], degree: usize) -> bool {
+    let ends = |m: Option<&usize>| m.is_some_and(|m| Some(*m) == degree.checked_add(1));
+    ends(multiplicities.first()) && ends(multiplicities.last())
+}
+
+/// Whether some point shows a surface's two boundary curves in one direction farther apart than
+/// `tolerance`, for certain: `a` and `b` its first and last control lines in that direction
+/// (homogeneous, the direction clamped exactly so they are its boundary curves), as curves of
+/// degree `q` on the expanded `across` knots, sampled at each across span's start and middle and
+/// at the domain's end (each sample in a span known by construction, so the work is linear in
+/// the net). `None` where nothing evaluates.
 ///
-/// The ends of every line, `Σ_i N_i(t) H_ij` at both ends of the domain (de Boor, so clamped and
-/// periodic knots alike), are the homogeneous control points of the two boundary iso-curves on
-/// the `across` knots. With their points `p_j`, `q_j` and weight ratios `r_j = w_j / w'_j`, the
-/// boundary curves `Σ α_j p_j` and `Σ β_j q_j` differ by at most
-/// `max |p_j − q_j| + (max r / min r − 1) · max |q_j − q_0|`, since
-/// `C − C' = Σ α_j (p_j − q_j) + Σ (α_j − β_j)(q_j − q_0)` and `|α_j − β_j| <= β_j (max r / min r − 1)`:
-/// `.T.` when that is within `tolerance`. `.F.` when the two boundary curves, sampled at each
-/// across knot span's ends and middle, are farther apart than `tolerance` somewhere (for a curve,
-/// its two ends are the witness). `.U.` otherwise; `None` (unknown too) for anything that does
-/// not evaluate.
-///
-/// `tolerance` is raised to [`FLOAT_FLOOR`] times the largest coordinate (at least 1).
-fn ends_meet(knots: &[f64], degree: usize, lines: &[Vec<[f64; 4]>], across: Option<(&[f64], usize)>, tolerance: f64) -> Option<Logical> {
-    let n = lines.first()?.len();
-    // The bound below is a convex combination's: it needs every weight positive (ISO 10303-42's
-    // own rule for a rational B-spline, but this is public and reads what a file gives it).
-    if !lines.iter().flatten().all(|h| h[3] > 0.0) {
+/// A sample's rounding: de Boor works on each homogeneous component alone, its `q` levels within
+/// γ_(12q+4) of that component's largest size over the line (§4.4's count for
+/// `eval::collapse`'s de Boor), one more for the homogeneous points `P w` themselves: within
+/// `E = γ_(12q+5) M` of `x w` (M the largest `|x w|`, `|y w|`, `|z w|`) and `E_w = γ_(12q+5) w_max`
+/// of the weight. Every weight positive, the basis non-negative and summing to 1 in the domain,
+/// the true weight is at least `w_min` and the true point's coordinates at most the largest `S`
+/// of the line's points; so each Euclidean coordinate is within
+/// `(E + S E_w) / (w_min − E_w) + γ_2 S` (the numerator's and the denominator's errors, then the
+/// division), and the point within `√3` times that.
+fn boundaries_apart(a: &[[f64; 4]], b: &[[f64; 4]], across: &[f64], q: usize, tolerance: f64) -> Option<bool> {
+    let m = a.len();
+    if b.len() != m || m == 0 {
         return None;
     }
-    let (lo, hi) = (*knots.get(degree)?, *knots.get(n)?);
-    let size = lines.iter().flatten().filter_map(|h| from_homogeneous(*h)).flatten().fold(1.0_f64, |m, x| m.max(x.abs()));
-    let floor = FLOAT_FLOOR * size;
-    let tol = if tolerance.is_finite() { tolerance.max(floor) } else { floor };
-    let mut start = Vec::with_capacity(lines.len());
-    let mut end = Vec::with_capacity(lines.len());
-    for line in lines {
-        if line.len() != n {
-            return None;
-        }
-        start.push(de_boor(knots, degree, line, lo)?);
-        end.push(de_boor(knots, degree, line, hi)?);
-    }
-    let (mut apart, mut r_min, mut r_max, mut radius) = (0.0_f64, f64::INFINITY, 0.0_f64, 0.0_f64);
-    let q0 = from_homogeneous(*end.first()?)?;
-    for (s, e) in start.iter().zip(&end) {
-        let (p, q) = (from_homogeneous(*s)?, from_homogeneous(*e)?);
-        let r = s[3] / e[3];
-        if !(r > 0.0 && r.is_finite()) {
-            return None;
-        }
-        apart = apart.max(norm(sub(p, q)));
-        radius = radius.max(norm(sub(q, q0)));
-        r_min = r_min.min(r);
-        r_max = r_max.max(r);
-    }
-    if apart + (r_max / r_min - 1.0) * radius <= tol {
-        return Some(Logical::True);
-    }
-    let Some((v, v_degree)) = across else {
-        // A curve: the ends themselves are apart.
-        return Some(if apart > tol { Logical::False } else { Logical::Unknown });
+    let error = |line: &[[f64; 4]]| -> Option<f64> {
+        let big = line.iter().fold(0.0_f64, |x, h| x.max(h[0].abs()).max(h[1].abs()).max(h[2].abs()));
+        let (w_min, w_max) = line.iter().fold((f64::INFINITY, 0.0_f64), |(lo, hi), h| (lo.min(h[3]), hi.max(h[3])));
+        let size = line.iter().filter_map(|h| from_homogeneous(*h)).flatten().fold(0.0_f64, |x, c| x.max(c.abs()));
+        let (e, e_w) = (gamma(12 * q + 5) * big, gamma(12 * q + 5) * w_max);
+        let error = 3.0_f64.sqrt() * ((e + size * e_w) / (w_min - e_w) + gamma(2) * size);
+        (w_min > 2.0 * e_w && error.is_finite()).then_some(error)
     };
-    let m = start.len();
-    // Each across span's start and middle (the spans from knot `v_degree` to knot `m` tile the
-    // domain), and the domain's end.
-    let mut samples = vec![*v.get(m)?];
-    for i in v_degree..m {
-        let (a, b) = (*v.get(i)?, *v.get(i + 1)?);
-        if b > a {
-            samples.extend([a, 0.5 * (a + b)]);
+    let (ea, eb) = (error(a)?, error(b)?);
+    let mut samples = Vec::new();
+    for k in q..m {
+        let (lo, hi) = (*across.get(k)?, *across.get(k + 1)?);
+        if hi > lo {
+            samples.extend([(lo, k), (0.5 * (lo + hi), k)]);
         }
     }
-    for t in samples {
-        let (p, q) = (from_homogeneous(de_boor(v, v_degree, &start, t)?)?, from_homogeneous(de_boor(v, v_degree, &end, t)?)?);
-        if norm(sub(p, q)) > tol {
-            return Some(Logical::False);
+    let &(_, last) = samples.last()?;
+    samples.push((*across.get(m)?, last));
+    for (t, k) in samples {
+        let (p, r) = (from_homogeneous(de_boor_in(across, q, a, t, k)?)?, from_homogeneous(de_boor_in(across, q, b, t, k)?)?);
+        if gap_bounds(p, ea, r, eb).0 > tolerance {
+            return Some(true);
         }
     }
-    Some(Logical::Unknown)
+    Some(false)
 }
 
 impl BSplineCurve {
-    /// `closed_curve` at `tolerance` (the model's; the rule is `ends_meet`'s).
+    /// `closed_curve` at the model's `tolerance`: whether the curve's two ends are one point. With
+    /// knots clamped exactly they are its first and last control points, as written; their
+    /// distance decides `.T.` or `.F.` to its rounding (`decide`), and anything else (knots not
+    /// clamped so, a weight not positive, a point not finite) is `.U.`.
     pub fn closure(&self, tolerance: f64) -> Logical {
-        let Some(u) = expanded(&self.knots, &self.multiplicities, self.points.len(), self.degree) else { return Logical::Unknown };
-        let line: Vec<[f64; 4]> = match &self.weights {
-            Some(w) if w.len() == self.points.len() => self.points.iter().zip(w).map(|(p, w)| homogeneous(*p, *w)).collect(),
-            Some(_) => return Logical::Unknown,
-            None => self.points.iter().map(|p| homogeneous(*p, 1.0)).collect(),
-        };
-        ends_meet(&u, self.degree, &[line], None, tolerance).unwrap_or(Logical::Unknown)
+        let positive = self.weights.as_ref().is_none_or(|w| w.len() == self.points.len() && w.iter().all(|w| *w > 0.0 && w.is_finite()));
+        let finite = self.points.iter().flatten().all(|x| x.is_finite());
+        if !(positive && finite && clamped_exactly(&self.multiplicities, self.degree))
+            || expanded(&self.knots, &self.multiplicities, self.points.len(), self.degree).is_none()
+        {
+            return Logical::Unknown;
+        }
+        let (Some(a), Some(b)) = (self.points.first(), self.points.last()) else { return Logical::Unknown };
+        decide(gap_bounds(*a, 0.0, *b, 0.0), model_tolerance(tolerance))
     }
 
     /// Parameter range: from knot `degree` to knot `n` of the expanded knot vector.
@@ -181,9 +201,31 @@ impl BSplineCurve {
 }
 
 impl BSplineSurface {
-    /// `[u_closed, v_closed]` at `tolerance` (the model's; the rule is `ends_meet`'s).
-    pub fn closure(&self, tolerance: f64) -> [Logical; 2] {
-        let unknown = [Logical::Unknown; 2];
+    /// `[u_closed, v_closed]` at the model's `tolerance`, given `gaps`: certified upper bounds on
+    /// the distance between the surface's two boundary curves in each direction (the kernel's
+    /// `BSplineSurface::boundary_gap_bound`, over the whole of the other parameter, its rounding
+    /// counted; `None` where it certifies nothing). `.T.` where that bound is within the
+    /// tolerance; `.F.` where a sampled point shows the boundary curves farther apart than it, for
+    /// certain (`boundaries_apart`, the direction clamped exactly); `.U.` otherwise.
+    pub fn closure(&self, tolerance: f64, gaps: [Option<f64>; 2]) -> [Logical; 2] {
+        let tolerance = model_tolerance(tolerance);
+        let apart = self.boundaries_apart(tolerance);
+        let flag = |gap: Option<f64>, apart: Option<bool>| {
+            if gap.is_some_and(|g| g <= tolerance) {
+                Logical::True
+            } else if apart == Some(true) {
+                Logical::False
+            } else {
+                Logical::Unknown
+            }
+        };
+        let ([gu, gv], [au, av]) = (gaps, apart);
+        [flag(gu, au), flag(gv, av)]
+    }
+
+    /// The free `boundaries_apart` along u and along v.
+    fn boundaries_apart(&self, tolerance: f64) -> [Option<bool>; 2] {
+        let unknown = [None; 2];
         let nu = self.points.len();
         let Some(nv) = self.points.first().map(Vec::len) else { return unknown };
         let (Some(uk), Some(vk)) =
@@ -191,7 +233,7 @@ impl BSplineSurface {
         else {
             return unknown;
         };
-        // The homogeneous net by u rows, then the same by v columns.
+        // The homogeneous net by u rows; every weight positive and finite (the bound's convex hull).
         let mut rows: Vec<Vec<[f64; 4]>> = Vec::with_capacity(nu);
         for (i, row) in self.points.iter().enumerate() {
             let weights = match &self.weights {
@@ -201,16 +243,22 @@ impl BSplineSurface {
                 },
                 None => vec![1.0; nv],
             };
-            if row.len() != nv {
+            if row.len() != nv || !weights.iter().all(|w| *w > 0.0 && w.is_finite()) {
                 return unknown;
             }
             rows.push(row.iter().zip(weights).map(|(p, w)| homogeneous(*p, w)).collect());
         }
-        let columns: Vec<Vec<[f64; 4]>> = (0..nv).map(|j| rows.iter().filter_map(|r| r.get(j).copied()).collect()).collect();
-        [
-            ends_meet(&uk, self.u_degree, &columns, Some((&vk, self.v_degree)), tolerance).unwrap_or(Logical::Unknown),
-            ends_meet(&vk, self.v_degree, &rows, Some((&uk, self.u_degree)), tolerance).unwrap_or(Logical::Unknown),
-        ]
+        let column = |j: usize| -> Vec<[f64; 4]> { rows.iter().filter_map(|r| r.get(j).copied()).collect() };
+        let u = match (rows.first(), rows.last()) {
+            (Some(a), Some(b)) if clamped_exactly(&self.u_multiplicities, self.u_degree) => boundaries_apart(a, b, &vk, self.v_degree, tolerance),
+            _ => None,
+        };
+        let v = if clamped_exactly(&self.v_multiplicities, self.v_degree) && nv > 0 {
+            boundaries_apart(&column(0), &column(nv - 1), &uk, self.u_degree, tolerance)
+        } else {
+            None
+        };
+        [u, v]
     }
 
     pub fn point(&self, s: f64, t: f64) -> Option<P3> {
