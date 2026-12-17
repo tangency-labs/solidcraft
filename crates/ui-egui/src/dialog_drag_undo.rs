@@ -123,18 +123,28 @@ fn settle(d: &mut Dialog) {
     }
 }
 
+/// Whether text was typed, pasted or deleted in `ctx`'s window this frame: a value typed after a
+/// drag is kept, so the drags before it are forgotten.
+pub(crate) fn typed(ctx: &egui::Context) -> bool {
+    ctx.input(|i| {
+        i.events.iter().any(|e| {
+            matches!(e, egui::Event::Text(_) | egui::Event::Paste(_))
+                || matches!(e, egui::Event::Key { key: egui::Key::Backspace | egui::Key::Delete, pressed: true, .. })
+        })
+    })
+}
+
+/// Forgets the dialog's handle drags and picks, as typing does ([`typed`]).
+pub(crate) fn forget(d: &mut Dialog) {
+    d.drag_undo.forget();
+}
+
 /// Once a frame, before the canvas handles draw: `pressed` is a primary press this frame, `down`
 /// whether the primary button is held, and `dragging` whether a handle was dragged in the
 /// previous frame. A press that ends after a drag keeps the values from before it for Undo.
 pub(crate) fn track(app: &mut SolveApp, ctx: &egui::Context, pressed: bool, down: bool, dragging: bool) {
     let Some(d) = app.dialog.as_mut() else { return };
-    let typed = ctx.input(|i| {
-        i.events.iter().any(|e| {
-            matches!(e, egui::Event::Text(_) | egui::Event::Paste(_))
-                || matches!(e, egui::Event::Key { key: egui::Key::Backspace | egui::Key::Delete, pressed: true, .. })
-        })
-    });
-    if typed {
+    if typed(ctx) {
         d.drag_undo.forget();
     }
     settle(d);
@@ -226,10 +236,10 @@ pub(crate) fn pressed(ctx: &egui::Context, value_focus: Option<egui::Id>, mut st
 /// so its keys still reach the window's fields.
 pub(crate) fn chords(app: &SolveApp, d: &Dialog) -> crate::dialog_window::Chords {
     let track = &d.drag_undo;
-    let sketch = matches!(d.kind, Kind::EndPlate(_));
+    let sketch = |back| matches!(&d.kind, Kind::EndPlate(k) if crate::end_plate_canvas::can_step(k, back));
     let free = track.pressed.is_none();
-    let back = sketch || (free && (!track.undo.is_empty() || track.clicked.is_some()));
-    let forward = sketch || (free && !track.redo.is_empty());
+    let back = sketch(true) || (free && (!track.undo.is_empty() || track.clicked.is_some()));
+    let forward = sketch(false) || (free && !track.redo.is_empty());
     let keys = |on: bool, id: &str| if on { crate::keymap::keys(app, id) } else { Vec::new() };
     crate::dialog_window::Chords { undo: keys(back, "edit.undo"), redo: keys(forward, "edit.redo"), value_focus: d.value_focus() }
 }

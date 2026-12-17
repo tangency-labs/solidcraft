@@ -7564,7 +7564,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let label_grow = ctx.data(|data| data.get_temp::<f32>(grow_key)).unwrap_or(0.0).min((vp.width() - t.space_24 - card_width(&d)).max(0.0));
     // In its own window (#12266) the card fills that window from its corner, held to the view's
     // size as docked; the window wraps it, and is moved by the system's title bar, not the card's.
-    let window_ready = crate::dialog_window::ready(app, ctx, &d, &heading, app.viewport.dialog_rect.map(|r| r.size()));
+    let window_ready = crate::dialog_window::ready(app, ctx, &d, &heading, placed_around.map(|r| r.size()));
     let window_offer = crate::dialog_window::available(ctx) && crate::dialog_window::movable(&d.kind);
     let own_window = window_offer && window_ready;
     let window_pressed = std::cell::Cell::new(false);
@@ -7634,7 +7634,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         app.viewport.dialog_rect = crate::scenario::rect_of("dialog:window").filter(|_| painted);
     } else {
         // Taken out while the card is drawn: its body borrows the whole app.
-        let last_card = app.viewport.dialog_rect.map(|r| r.size());
+        let last_card = placed_around.map(|r| r.size());
         let chords = if own_window { crate::dialog_drag_undo::chords(app, &d) } else { crate::dialog_window::Chords::default() };
         let mut own = own_window.then(|| (std::mem::take(&mut app.dialog_window), std::mem::take(&mut app.blur)));
         // Drawn once docked; in its own window once per pass of that window's frame.
@@ -7738,6 +7738,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             app.dialog_window = state;
             app.blur = blur;
         }
+        if window_keys.typed {
+            crate::dialog_drag_undo::forget(&mut d);
+        }
         if let Some(back) = window_keys.step {
             crate::dialog_drag_undo::step(&mut d, back);
         }
@@ -7813,7 +7816,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         let target = value_fields.iter().position(|(id, _)| Some(*id) == d.value_focus).or((!value_fields.is_empty()).then_some(0));
         if let Some((at, &(id, length))) = target.and_then(|at| Some((at, value_fields.get(at)?))) {
             d.focus = false;
-            if own_window && at < form_fields {
+            if own_window && at < form_fields && crate::dialog_window::shows(&app.dialog_window, &d) {
                 crate::dialog_window::focus_field(&mut app.dialog_window, id, length);
                 ctx.request_repaint();
             } else {
@@ -7861,18 +7864,13 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let report_active = app.issue_report.draft.is_some();
     let confirm = std::mem::take(&mut d.confirm);
     // A bare Enter in sketch Mirror goes on to the empty line field first (#24829).
-    let moved_on = enter_free
-        && nothing_focused
+    // An Enter in the dialog's own window is bare there, whatever the main window's keyboard holds.
+    let bare_enter = (enter_free && nothing_focused) || window_keys.enter;
+    let moved_on = bare_enter
         && !(enter || canvas_enter || confirm || preset_prompt || report_active)
         && app.applying.is_none()
         && crate::sketch_modify_ui::enter_moves_on(app, &mut d);
-    if !preset_prompt
-        && !report_active
-        && !moved_on
-        && enter_applies
-        && app.applying.is_none()
-        && (enter || canvas_enter || (enter_free && nothing_focused) || confirm)
-    {
+    if !preset_prompt && !report_active && !moved_on && enter_applies && app.applying.is_none() && (enter || canvas_enter || bare_enter || confirm) {
         ok = true;
         // Shift+Enter makes an Extrude a new body, whatever it would have joined or cut (#18455).
         // Only a key press does: the OK button and a rebound OK key keep the dialog's choice.

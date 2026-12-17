@@ -32,6 +32,10 @@ pub(crate) struct DialogWindow {
     /// A form field to give the keyboard in the window's next frame: the docked card gives it in
     /// the main window, which does not hold the window's fields.
     focus_next: Option<(egui::Id, usize)>,
+    /// Keys pressed in the window with no field holding the keyboard, by their key names: the app
+    /// runs the dialog commands bound to them in its next frame ([`run_keys`]), as the main
+    /// window's shortcuts run them for a docked card.
+    keys_out: Vec<String>,
 }
 
 /// How long the system may take to open the window before the dialog docks back.
@@ -49,6 +53,9 @@ pub(crate) struct Keys {
     pub step: Option<bool>,
     /// The window's field holding the keyboard after the card was drawn.
     pub focused: Option<egui::Id>,
+    /// Text typed, pasted or deleted in the window: the dialog's handle drags are forgotten, as
+    /// the main window forgets them for the docked card.
+    pub typed: bool,
 }
 
 /// The keys that step the open dialog back or forward, worked out before the card is drawn (the
@@ -67,9 +74,10 @@ pub(crate) fn available(ctx: &egui::Context) -> bool {
     cfg!(not(target_arch = "wasm32")) && !ctx.embed_viewports()
 }
 
-/// Dialogs that can move out: a delete confirmation stays over the window it asks about.
+/// Dialogs that can move out: a delete confirmation stays over the window it asks about, and a
+/// plugin's picker belongs to the plugin's own form.
 pub(crate) fn movable(kind: &Kind) -> bool {
-    !matches!(kind, Kind::ConfirmDelete { .. })
+    !matches!(kind, Kind::ConfirmDelete { .. } | Kind::PluginPick { .. })
 }
 
 /// Whether `d` is drawn in its own window.
@@ -80,7 +88,27 @@ pub(crate) fn shows(window: &DialogWindow, d: &Dialog) -> bool {
 /// Moves the dialog opened as `opened` into its own window, or docks it back.
 pub(crate) fn flip(window: &mut DialogWindow, opened: u64) {
     window.popped = if window.popped == Some(opened) { None } else { Some(opened) };
+    end_showing(window);
+}
+
+/// Forgets what belonged to the window's showing that ends: its place given, a field it was to
+/// focus, and keys not run yet.
+fn end_showing(window: &mut DialogWindow) {
     window.placed = false;
+    window.focus_next = None;
+    window.keys_out.clear();
+}
+
+/// Runs the dialog commands bound to keys pressed in the dialog's window (Dialog OK, Undo and
+/// Redo of the design), once the dialog is back in the app: a key the main window would have
+/// run for the docked card does the same from the window.
+pub(crate) fn run_keys(app: &mut SolveApp) {
+    for key in std::mem::take(&mut app.dialog_window.keys_out) {
+        let commands = crate::keymap::commands_for(app, &key);
+        if let Some(id) = ["ui.dialog_ok", "edit.undo", "edit.redo"].into_iter().find(|id| commands.contains(id)) {
+            app.start(id);
+        }
+    }
 }
 
 /// `ui.dialog_pop_out`: moves the open dialog into its own window, or docks it back. Refused, with
@@ -108,6 +136,7 @@ pub(crate) fn toggle(app: &mut SolveApp) {
 pub(crate) fn ready(app: &mut SolveApp, ctx: &egui::Context, d: &Dialog, title: &str, size: Option<egui::Vec2>) -> bool {
     if !shows(&app.dialog_window, d) {
         app.dialog_window.opening = None;
+        app.dialog_window.focus_next = None;
         return false;
     }
     let text = if !available(ctx) {
@@ -136,6 +165,7 @@ enum Opening {
 
 /// Asks the system for the window, hidden, until it reports one ([`ui_kit::panel_runtime::has_os_window`]),
 /// as the panels' windows are opened.
+#[cfg(not(target_arch = "wasm32"))]
 fn opens(window: &mut DialogWindow, ctx: &egui::Context, title: &str, size: Option<egui::Vec2>) -> Opening {
     let id = viewport();
     if crate::ui_kit::panel_runtime::has_os_window(ctx, id) {
@@ -150,6 +180,12 @@ fn opens(window: &mut DialogWindow, ctx: &egui::Context, title: &str, size: Opti
     ctx.show_viewport_deferred(id, builder, |_, _| {});
     ctx.request_repaint_after(std::time::Duration::from_millis(30));
     Opening::Waiting
+}
+
+/// The web build opens no native window ([`available`] is false there, so this is not reached).
+#[cfg(target_arch = "wasm32")]
+fn opens(_window: &mut DialogWindow, _ctx: &egui::Context, _title: &str, _size: Option<egui::Vec2>) -> Opening {
+    Opening::Failed
 }
 
 /// Gives the keyboard to the window's form field `id` in its next frame, `length` characters
@@ -214,16 +250,33 @@ pub(crate) fn show<R: Default>(
             select_field(&ctx, id, length);
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
+        // Typing forgets the handle drags before Undo is read, as the main window's tracker does.
+        let typed = crate::dialog_drag_undo::typed(&ctx);
         // Undo and Redo first, as the main window takes them before its fields (#22838).
-        let step = crate::dialog_drag_undo::pressed(&ctx, chords.value_focus, |key| {
-            if chords.undo.iter().any(|k| k == key) {
-                Some(true)
-            } else if chords.redo.iter().any(|k| k == key) {
-                Some(false)
-            } else {
-                None
-            }
-        });
+        let step = (!typed)
+            .then(|| {
+                crate::dialog_drag_undo::pressed(&ctx, chords.value_focus, |key| {
+                    if chords.undo.iter().any(|k| k == key) {
+                        Some(true)
+                    } else if chords.redo.iter().any(|k| k == key) {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                })
+            })
+            .flatten();
+        // The other keys, while no field has the keyboard, are the app's shortcuts' to run.
+        if ctx.memory(|m| m.focused().is_none()) {
+            let names = ctx.input(|i| {
+                crate::keymap::chord_keys(i)
+                    .into_iter()
+                    .filter(|c| c.pressed && !matches!(c.key, egui::Key::Enter | egui::Key::Escape))
+                    .map(|c| crate::keymap::key_name(c.key, c.modifiers))
+                    .collect::<Vec<_>>()
+            });
+            window.keys_out.extend(names);
+        }
         let (out, card) = draw(&ctx);
         let focused = ctx.memory(|m| m.focused());
         let (enter, escape, outer, inner, closing) = ctx.input(|i| {
@@ -246,13 +299,14 @@ pub(crate) fn show<R: Default>(
         keys.escape |= escape;
         keys.step = keys.step.or(step);
         keys.focused = focused;
+        keys.typed |= typed;
         close |= closing;
         out
     });
     // The system's close button docks the dialog back; the command goes on.
     if close {
         window.popped = None;
-        window.placed = false;
+        end_showing(window);
     }
     (out, keys)
 }
@@ -493,5 +547,77 @@ mod tests {
         let (_, keys) = in_window(&ctx, &[], &Chords::default(), &mut window, &mut card);
         assert_eq!(keys.focused, Some(field));
         assert_eq!(window.focus_next, None, "asked once");
+    }
+
+    /// A plugin's picker belongs to the plugin's form (#34244 review): it does not move out, so
+    /// the command says why instead of leaving it marked as moved with no window.
+    #[test]
+    fn a_plugin_picker_stays_docked() {
+        assert!(!movable(&Kind::PluginPick { dialog: 1 }));
+    }
+
+    /// Docking, or the window's close, ends its showing (#34244 review): a field it was to focus
+    /// and keys not run yet are dropped, so the next window starts clean.
+    #[test]
+    fn docking_drops_a_focus_and_keys_left_from_the_window() {
+        let mut window = DialogWindow::default();
+        flip(&mut window, 3);
+        focus_field(&mut window, egui::Id::unique("value"), 2);
+        window.keys_out.push("F9".into());
+        flip(&mut window, 3);
+        assert_eq!((window.popped, window.focus_next, window.keys_out.len()), (None, None, 0));
+    }
+
+    /// Text typed in the window forgets the dialog's drags before Undo is read (#34244 review):
+    /// a Ctrl+Z after typing is the field's, not a step back over the value typed.
+    #[test]
+    fn typing_in_the_window_comes_before_its_undo() {
+        let undo = crate::keymap::key_name(egui::Key::Z, egui::Modifiers::COMMAND);
+        let chords = Chords { undo: vec![undo], ..Default::default() };
+        let events = [egui::Event::Text("7".into()), press(egui::Key::Z, egui::Modifiers::COMMAND)];
+        let (_, keys) = in_window(&host(), &events, &chords, &mut DialogWindow::default(), |_| ((), None));
+        assert!(keys.typed);
+        assert_eq!(keys.step, None);
+    }
+
+    /// A key pressed in the window with no field holding the keyboard is kept for the app's
+    /// shortcuts; Enter and Esc are the window's own (#34244 review).
+    #[test]
+    fn keys_pressed_in_the_window_are_kept_for_the_apps_shortcuts() {
+        let mut window = DialogWindow::default();
+        let events = [press(egui::Key::F9, egui::Modifiers::NONE), press(egui::Key::Enter, egui::Modifiers::NONE)];
+        let (_, keys) = in_window(&host(), &events, &Chords::default(), &mut window, |_| ((), None));
+        assert_eq!(window.keys_out, vec![crate::keymap::key_name(egui::Key::F9, egui::Modifiers::NONE)]);
+        assert!(keys.enter);
+    }
+
+    /// A rebound Dialog OK pressed in the window applies the dialog, and with nothing of the
+    /// dialog's to step back, Undo pressed there undoes the design, as for the docked card
+    /// (#34244 review).
+    #[test]
+    fn dialog_ok_and_the_designs_undo_run_from_the_window() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.ctx.set_embed_viewports(false);
+        h.os_windows.push(viewport());
+        h.app.run("solid.box", serde_json::json!({"length": 20, "width": 20, "height": 20})).expect("a box");
+        let undo_depth = h.app.session.undo.len();
+        crate::keymap::bind(&mut h.app, "ui.dialog_ok", "F9", false).expect("F9 is free");
+        h.app.start("solid.box");
+        h.frames(2);
+        h.app.start("ui.dialog_pop_out");
+        h.frames(2);
+        assert!(h.app.dialog.as_ref().is_some_and(|d| shows(&h.app.dialog_window, d)), "in its own window");
+        h.app.dialog_window.keys_out.push(crate::keymap::key_name(egui::Key::Z, egui::Modifiers::COMMAND));
+        h.frames(2);
+        assert_eq!(h.app.session.undo.len(), undo_depth - 1, "the design's Undo");
+        let features = h.app.session.doc.features.len();
+        h.app.dialog_window.keys_out.push("F9".into());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while h.app.dialog.is_some() {
+            assert!(std::time::Instant::now() < deadline, "Dialog OK did not finish");
+            h.frames(1);
+        }
+        assert_eq!(h.app.session.doc.features.len(), features + 1, "the key made the box");
     }
 }
