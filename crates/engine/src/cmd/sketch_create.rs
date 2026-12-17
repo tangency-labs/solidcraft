@@ -939,18 +939,34 @@ fn ellipse(s: &mut Session, p: &Value) -> Result<Value> {
     let a = c.dist(m);
     let typed = if p.get("minor_radius").is_some_and(Value::is_string) { Some(length_expr(s, p, "minor_radius", cmd)?) } else { None };
     let size = typed.as_ref().and_then(|(_, e)| e.clone());
-    let r = match (typed.map(|(r, _)| r).or_else(|| num(p, "minor_radius")), p.get("minor").and_then(crate::params::vec2)) {
-        (Some(r), _) => r,
-        (None, Some(q)) => {
-            // Minor radius so the ellipse passes through q.
-            let d = q - c;
-            let (x, y) = (d.dot(u), d.cross(u).abs());
-            let k = 1.0 - (x / a).det_powi(2);
-            if k <= 1e-12 {
-                return Err(bad(cmd, "the minor point must lie within the major axis span"));
-            }
-            y / k.sqrt()
+    // The minor radius so the ellipse passes through the point `q`.
+    let through = |q: Vec2| -> Result<f64> {
+        let d = q - c;
+        let (x, y) = (d.dot(u), d.cross(u).abs());
+        let k = 1.0 - (x / a).det_powi(2);
+        if k <= 1e-12 {
+            return Err(bad(cmd, "the minor point must lie within the major axis span"));
         }
+        Ok(y / k.sqrt())
+    };
+    let minor_point = p.get("minor").and_then(crate::params::vec2);
+    let r = match (typed.map(|(r, _)| r).or_else(|| num(p, "minor_radius")), minor_point) {
+        // Both given: the radius is used, so a point the ellipse does not pass through would be
+        // dropped without a word. Refused when they differ.
+        (Some(r), Some(q)) => {
+            let implied = through(q)?;
+            if (implied - r).abs() > 1e-6 * implied.max(r).max(1e-9) {
+                return Err(bad(
+                    cmd,
+                    format!(
+                        "`minor_radius` {r} mm and the `minor` point, which lies on an ellipse of minor radius {implied} mm, disagree: give `minor` or `minor_radius`, not two that differ"
+                    ),
+                ));
+            }
+            r
+        }
+        (Some(r), None) => r,
+        (None, Some(q)) => through(q)?,
         _ => return Err(bad(cmd, "needs `minor` [x,y] or `minor_radius`")),
     };
     if !(r > 1e-9 && r < 1e8) {
