@@ -8,7 +8,6 @@ use crate::dialogs::{Dialog, Kind};
 use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use egui::{Pos2, Stroke, vec2};
-use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::kernel::datum::{AxisFrame, axis_directions, line_at_angle, line_offset};
 use solidcraft_theme::Tokens;
 
@@ -120,18 +119,19 @@ pub(super) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
         let centre = zero + along * now(ui, values, "distance");
         let turn = now(ui, values, "turn");
         // A quarter turn from the axis is the other side of the angle the tilt sweeps.
-        let side = line_at_angle(&frame, &starts, 0.0, std::f64::consts::FRAC_PI_2, turn).map(|(_, dir)| dir);
-        if let Ok(side) = side {
+        // A quarter turn further about the axis is square to both: what the tilt turns about.
+        let quarter = std::f64::consts::FRAC_PI_2;
+        let square_at = |turn: f64| line_at_angle(&frame, &starts, 0.0, quarter, turn).map(|(_, dir)| dir);
+        if let (Ok(side), Ok(tilts_about)) = (square_at(turn), square_at(turn + quarter)) {
             let tilt = now(ui, values, "angle");
-            for (key, name, e1, e2, ring, angle) in
-                [("angle", "axis_tilt", along, side, TILT_RING, tilt), ("turn", "axis_turn", across, out, TURN_RING, turn)]
+            for (key, name, e1, e2, axis, ring, angle) in
+                [("angle", "axis_tilt", along, side, tilts_about, TILT_RING, tilt), ("turn", "axis_turn", across, out, along, TURN_RING, turn)]
             {
                 let radius = half_height * ring;
                 draw_ring(painter, proj, centre, e1, e2, radius);
                 let Some(v) = values.iter_mut().find(|v| v.key == key) else { continue };
                 let before = v.text.clone();
                 let full = std::f64::consts::TAU;
-                let axis = e1.cross(e2);
                 if let Some(end) = rotation_handle(ui, painter, proj, centre, e1, e2, axis, radius, angle, 1.0, 0.0, (-full, full), name, &mut v.text)
                 {
                     handles.push(egui::Rect::from_center_size(end, vec2(28.0, 28.0)));
