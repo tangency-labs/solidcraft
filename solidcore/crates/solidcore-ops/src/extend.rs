@@ -48,7 +48,9 @@ use solidcore::surface::extend::{Continuity, ExtendRefusal, Extended};
 use solidcore::surface::side::BoxSide;
 use solidcore::surface::surface::Surface;
 use solidcore::topology::brep::p1 as brep_p1;
-use solidcore::topology::brep::sheet::{merged_faces, one_surface, sheet_of, sheet_on, Pieces};
+use solidcore::topology::brep::sheet::{
+    merged_faces, one_surface, preserve_side_splits, sheet_of, sheet_on, Pieces,
+};
 use solidcore::topology::brep::side_extend::extended_side;
 use solidcore::topology::brep::trim_extend::corner::corner_distances;
 use solidcore::topology::brep::trim_extend::curved::extend_trim_on_surface;
@@ -536,6 +538,19 @@ fn surface_grown(
         on,
     };
     carry_sides(k, &was, &mut r, (&grown_eval, &grown_dom, &made), mapped)?;
+    let grown_to = BoxSide::ALL
+        .into_iter()
+        .zip(mapped)
+        .find_map(|(from, to)| (from == grow).then_some(to))
+        .unwrap_or(grow);
+    for (new_edge, old_edge) in preserve_side_splits(k, b, f, picked, &mut r, nf, grown_to)? {
+        copy_attributes(
+            b,
+            EntityRef::Edge(old_edge),
+            &mut r,
+            EntityRef::Edge(new_edge),
+        )?;
+    }
     // the new face faces the way the old one did
     if let (Some(was), Some(now)) = (upward(b, f)?, upward(&r, nf)?) {
         if was != now {

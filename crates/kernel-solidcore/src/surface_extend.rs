@@ -4582,13 +4582,11 @@ mod tests {
             &[&alone, &other],
         )
         .unwrap();
-        for opts in
-            [natural(1.0), with(ExtendMode::Natural, ExtendLimit::Distance(0.1), false), with(ExtendMode::Tangent, ExtendLimit::Distance(1.0), false)]
-        {
-            let d = match opts.limit {
-                ExtendLimit::Distance(d) => d,
-                _ => unreachable!(),
-            };
+        for (d, opts) in [
+            (1.0, natural(1.0)),
+            (0.1, with(ExtendMode::Natural, ExtendLimit::Distance(0.1), false)),
+            (1.0, with(ExtendMode::Tangent, ExtendLimit::Distance(1.0), false)),
+        ] {
             let out = extend_surface(&with_unrelated, &[free_rim], &opts).unwrap_or_else(|e| panic!("unrelated-face extend ({opts:?}) failed: {e}"));
             assert!(crate::validity(&out).ok(), "{:?}", crate::validity(&out));
             assert_eq!(out.face_count(), 2);
