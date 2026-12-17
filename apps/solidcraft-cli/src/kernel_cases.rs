@@ -882,6 +882,8 @@ fn check_case_in(
     let mark = solidcraft_engine::profile::mark();
     // The fallbacks counted before this case: the process counts across every case it runs.
     let fell_before: std::collections::BTreeMap<String, u64> = solidcraft_engine::kernel::held_kernel::fallbacks().into_iter().collect();
+    #[cfg(feature = "solidcore-attempts")]
+    let _ = solidcraft_engine::kernel::blend_attempts_jsonl();
     let clock = std::time::Instant::now();
     if capture.is_some() {
         solidcraft_engine::kernel::smlib_trace::start();
@@ -897,6 +899,15 @@ fn check_case_in(
     }
     // The commands' own time, without process start or grading: the ladder's timing golden.
     out["seconds"] = json!(clock.elapsed().as_secs_f64());
+    // The construction paths the commands' blends tried, each with its time and outcome
+    // (`solidcore::attempts`, feature `solidcore-attempts`); grading's own blends are not counted.
+    #[cfg(feature = "solidcore-attempts")]
+    {
+        let tried: Vec<Value> = solidcraft_engine::kernel::blend_attempts_jsonl().lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+        if !tried.is_empty() {
+            out["attempts"] = json!(tried);
+        }
+    }
     // On another kernel, what of the commands' work fell back to solidcore, by kind (the rig's
     // `--strict` grades on it); nothing on solidcore.
     let fallbacks: std::collections::BTreeMap<String, u64> = solidcraft_engine::kernel::held_kernel::fallbacks()
