@@ -76,8 +76,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use solidcore_ops::blend::{
-    blend_ordered, chamfer_first_faces_ordered, chamfer_sides_ordered, edge_faces_along_ordered,
-    fillet_variable_ordered, Blend, BlendOptions, ChamferSecond, Corners, SetBack, Turn,
+    blend_ordered, chamfer_first_faces_flips_ordered, chamfer_sides_ordered,
+    edge_faces_along_ordered, fillet_variable_ordered, Blend, BlendOptions, ChamferSecond, Corners,
+    SetBack, Turn,
 };
 use solidcore_ops::boolean::{boolean, union_all, BooleanOp};
 use solidcore_ops::extend::{extend_sheet, Continuation};
@@ -1002,17 +1003,14 @@ fn call_with_copy(
             };
             let mut along = Vec::new();
             if let Some(flips) = flips {
-                let canonical = chamfer_first_faces_ordered(&s.body, &order, &edges, direction)
-                    .map_err(|e| Stop::Fail(format!("chamfer face query: {e}")))?;
-                for ((&edge, (first_face, _)), flipped) in edges.iter().zip(canonical).zip(flips) {
-                    if flipped {
-                        let pair = edge_faces_along_ordered(&s.body, &order, edge, direction)
-                            .map_err(|e| Stop::Fail(format!("chamfer face query: {e}")))?;
-                        let [(a, _), (b, _)] = pair;
-                        along.push(if first_face == a { b } else { a });
-                    } else {
-                        along.push(first_face);
+                // Conflicting flips on a tangent chain are a refusal of the traced chamfer.
+                match chamfer_first_faces_flips_ordered(&s.body, &order, &edges, direction, &flips)
+                {
+                    Ok(faces) => along.extend(faces.into_iter().map(|(face, _)| face)),
+                    Err(e @ solidcore_ops::Error::ChamferChainFlipDisagreement { .. }) => {
+                        return Ok(Err(e.to_string()));
                     }
+                    Err(e) => return Err(Stop::Fail(format!("chamfer face query: {e}"))),
                 }
             } else {
                 for &edge in &edges {
