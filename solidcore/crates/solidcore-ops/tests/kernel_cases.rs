@@ -43,7 +43,9 @@
 //! - `KERNEL_CASES_REPORT`: a file to write the per-area table and the lists to;
 //! - `KERNEL_CASES_REPORT_ONLY`: set, the test reports without failing;
 //! - `KERNEL_CASES_SMB`: a directory to write each run case's bodies to as `<case>.smb`, for
-//!   its render (`solidcore-diag`): the final bodies, or the inputs of the refusal that ends it.
+//!   its render (`solidcore-diag`): the final bodies, or the inputs of the refusal that ends it;
+//! - `KERNEL_CASES_ATTEMPTS`: with the feature `attempts`, a directory to write the paths each
+//!   case's blends tried to, as `<area>__<case>.jsonl` (`solidcore_ops::attempts`).
 //!
 //! One entry from outside the corpus (a reported failure's case, `docs/failure-codes-and-reproduction.md`
 //! 3.4) replays with `KERNEL_CASES_ENTRY=<path to its .json>` (its records beside it) through
@@ -1429,7 +1431,31 @@ fn write_smb_to(dir: &Path, e: &Value, bodies: &[Slot]) -> Result<(), String> {
 /// Runs a case's calls and grades the result against `rig` (or, for a hand-written case
 /// without one, `expected`): `Ok(deviation)` for a match.
 fn run_case(entry: &Path, e: &Value) -> Result<Option<f64>, Stop> {
-    run_case_with_records(e, || records(entry, e))
+    let _ = solidcore_ops::attempts::take_jsonl();
+    let graded = run_case_with_records(e, || records(entry, e));
+    write_attempts(e);
+    graded
+}
+
+/// With `KERNEL_CASES_ATTEMPTS` set (and the feature `attempts` on), writes the paths the
+/// case's blends tried there as `<area>__<case>.jsonl` ([`solidcore_ops::attempts`]); a failed
+/// write is printed, not graded.
+fn write_attempts(e: &Value) {
+    let tried = solidcore_ops::attempts::take_jsonl();
+    let (Some(dir), Some(case)) = (
+        std::env::var_os("KERNEL_CASES_ATTEMPTS"),
+        e["case"].as_str(),
+    ) else {
+        return;
+    };
+    if tried.is_empty() {
+        return;
+    }
+    let area = e["area"].as_str().unwrap_or("").replace('/', "-");
+    let path = Path::new(&dir).join(format!("{area}__{case}.jsonl"));
+    if let Err(x) = std::fs::write(&path, tried) {
+        println!("KERNEL_CASES_ATTEMPTS: {}: {x}", path.display());
+    }
 }
 
 /// Loads named operand records, binds each call's outputs in order, and grades the selected

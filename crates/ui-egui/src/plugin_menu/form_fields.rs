@@ -77,6 +77,10 @@ pub(super) fn describe_field(
     }
     if let Some((lo, hi)) = field.slider {
         let mut changed = false;
+        let snap = |value: f64| match &field.kind {
+            Kind::Number { step: Some(step), .. } if *step > 0.0 => ((value / step).round() * step).clamp(lo, hi),
+            _ => value.clamp(lo, hi),
+        };
         match input {
             Input::Number(value) => {
                 show(
@@ -95,6 +99,9 @@ pub(super) fn describe_field(
                         },
                     ),
                 );
+                if changed {
+                    *value = snap(*value);
+                }
                 return (false, changed, None);
             }
             Input::Typed(text) if text.trim().is_empty() => {
@@ -116,7 +123,7 @@ pub(super) fn describe_field(
                     ),
                 );
                 if changed {
-                    *input = Input::Number(value);
+                    *input = Input::Number(snap(value));
                 }
                 return (false, changed, None);
             }

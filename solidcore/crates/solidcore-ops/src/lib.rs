@@ -130,6 +130,8 @@ pub mod provenance;
 pub mod pull_side;
 pub mod query;
 pub mod rational_rim;
+/// The log of the construction paths each blend tries (feature `attempts`; off, nothing).
+pub use solidcore::attempts;
 #[doc(hidden)]
 pub use solidcore::eval::ray_spline;
 #[doc(hidden)]

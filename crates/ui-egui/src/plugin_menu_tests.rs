@@ -6296,3 +6296,35 @@ fn entry_number_slider_multiple_grid_starts_at_zero() {
     let (slider, _) = field("n", &json!({"type":"number","minimum":0.1,"maximum":0.9,"multipleOf":2,"x-solidcraft-widget":"slider"}), true).unwrap();
     assert_eq!(slider.slider, None);
 }
+
+#[test]
+fn entry_number_slider_snaps_dragged_values_to_the_step() {
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    use solidcraft_ui_intent::form::{Control, Element, Field as ToolField};
+
+    struct Drag;
+    impl ToolBody for Drag {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, fields: Vec<ToolField<'_>>) {
+            for field in fields {
+                let Element::Control(Control::Slider { value, range, changed, .. }) = field.element else {
+                    panic!("expected the built-in slider");
+                };
+                assert_eq!(range, 2.0..=8.0);
+                *value = 4.37;
+                *changed = true;
+            }
+        }
+    }
+
+    let app = SolveApp::new(Default::default(), Default::default());
+    let plugin = listed("slider", Vec::new());
+    let (field, _) = field("n", &json!({"type":"number","minimum":1,"maximum":9,"multipleOf":2,"x-solidcraft-widget":"slider"}), true).unwrap();
+    for mut input in [Input::Number(6.0), Input::Typed(String::new())] {
+        assert!(form_fields::describe_field(&app, &mut Drag, &plugin, &field, &mut input, Vec::new()).1);
+        // round(4.37 / 2) * 2 = 4, within the permitted multiples 2, 4, 6, 8.
+        assert_eq!(input, Input::Number(4.0));
+        let values = params(&[(field.clone(), input)]).unwrap();
+        assert_eq!(values["n"], json!(4.0));
+    }
+}
