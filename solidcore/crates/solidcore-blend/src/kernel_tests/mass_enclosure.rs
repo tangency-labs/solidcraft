@@ -387,8 +387,9 @@ fn a_linear_radius_round_is_enclosed_on_its_definition() {
     // k^2/(1+k^2) * (y+z-r)^2, where k is the radius slope and r = r(x).
     // The removed area is the triangle of legs r less the ellipse segment between
     // its tangencies. Integrate the resulting coefficient of r^2 along the edge.
-    let k2 = ((R1 - R0) / LENGTH).powi(2);
-    let half_angle = ((1.0 + k2) / 2.0).sqrt().acos();
+    let slope = (R1 - R0) / LENGTH;
+    let k2 = slope * slope;
+    let half_angle = crate::math::det::acos(((1.0 + k2) / 2.0).sqrt());
     let unit_corner = (1.0 - ((1.0 + k2) / (1.0 - k2)).sqrt() * half_angle) / (1.0 - k2);
     let integral_r2 = LENGTH * (R0 * R0 + R0 * R1 + R1 * R1) / 3.0;
     let exact = LENGTH * 30.0 * 20.0 - unit_corner * integral_r2;
