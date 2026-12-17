@@ -19100,4 +19100,3 @@ fn a_flat_move_past_an_event_not_built_says_why() {
     let room = super::event_refused(FlatEvent::NoRoom, None, Err(Error::NoRoom), None, -2.0);
     assert_eq!(room, Error::NoRoom);
 }
-
