@@ -5,7 +5,7 @@
 //! are never compared with each other. See tests/kernel-cases/README.md.
 
 use cad_geom::det::DetMath;
-use cad_geom::expected_measure::ExpectedMeasure;
+use cad_geom::expected_measure::{ExpectedMeasure, MEASURE_ACCURACY};
 use serde::Deserialize as _;
 use serde_json::{Value, json};
 use solidcraft_engine::geom::prelude::*;
@@ -1269,12 +1269,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
     failures(&results).map_or(Ok(()), Err)
 }
 
-/// `g` meets the case's expected measure `want` at the relative tolerance `rel`: a value within
-/// `rel`, or the inclusive range `[min, max]` ([`ExpectedMeasure::admits`], the rule solidcore's
-/// replay of the corpus grades by). A `want` that is neither, such as a list without both ends,
-/// holds nothing.
+/// `g`, measured at SolidCraft's accuracy ([`MEASURE_ACCURACY`]), meets the case's expected
+/// measure `want` at the relative tolerance `rel`: a value within `rel`, or the inclusive range
+/// `[min, max]` ([`ExpectedMeasure::admits`], the rule solidcore's replay of the corpus grades
+/// by). A `want` that is neither, such as a list without both ends, holds nothing.
 fn meets(want: &Value, g: f64, rel: f64) -> bool {
-    ExpectedMeasure::deserialize(want).is_ok_and(|w| w.admits(g, rel))
+    ExpectedMeasure::deserialize(want).is_ok_and(|w| w.admits(g, rel, MEASURE_ACCURACY))
 }
 
 #[cfg(test)]
