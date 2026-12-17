@@ -16645,6 +16645,20 @@ fn edge_within_reach(b: &ModelBody, p: Vec3) -> Option<f64> {
 /// diagonal follows it with a warning. Otherwise points with no matching edge are skipped with a
 /// warning, never moved onto an unrelated edge.
 fn resolve_edges(b: &Body, pts: &[Vec3], refs: &[Option<&EdgeRef>], allow_nearest: bool, warning: &mut Option<String>) -> Result<Vec<(usize, Vec3)>> {
+    resolve_edges_marked(b, pts, refs, allow_nearest, warning, &mut Vec::new())
+}
+
+/// [`resolve_edges`], which also puts in `near` the index in `pts` of each pick that lies on no
+/// edge and was carried to the nearest one by distance alone (not found on its edge, nor by the
+/// place it had in the body's box).
+fn resolve_edges_marked(
+    b: &Body,
+    pts: &[Vec3],
+    refs: &[Option<&EdgeRef>],
+    allow_nearest: bool,
+    warning: &mut Option<String>,
+    near: &mut Vec<usize>,
+) -> Result<Vec<(usize, Vec3)>> {
     let size = b.size();
     let edges = b.edges((size * 1e-3).max(1e-3))?;
     let tight = (size * 2e-3).max(1e-3);
@@ -16694,9 +16708,13 @@ fn resolve_edges(b: &Body, pts: &[Vec3], refs: &[Option<&EdgeRef>], allow_neares
             }
         }
         match best {
-            Some((d, mid)) if d <= reach => out.push((k, mid)),
+            Some((d, mid)) if d <= reach => {
+                out.push((k, mid));
+                near.push(k);
+            }
             Some((d, mid)) if allow_nearest && d <= size * 0.25 && d + tight < second => {
                 out.push((k, mid));
+                near.push(k);
                 moved += 1;
             }
             _ => lost += 1,
@@ -17108,6 +17126,8 @@ pub(crate) struct ResolvedBlendEdges {
     pub(crate) unnamed_lost: usize,
     /// With `collect_lost`: every pick (index in `edges`) that finds no edge, named or not.
     pub(crate) lost: Vec<usize>,
+    /// The picks (index in `edges`) that lie on no edge and took the nearest one by distance alone.
+    pub(crate) by_proximity: Vec<usize>,
 }
 
 /// The edges `idx` of blend `f` found on body `mb`: by name, where the edge was stored with one.
@@ -17137,17 +17157,20 @@ pub(crate) fn blend_edges_on(
         let pts: Vec<Vec3> = idx.iter().map(|i| pick(*i)).collect();
         let refs: Vec<Option<&EdgeRef>> = idx.iter().map(|i| f.edge_refs.get(*i)).collect();
         let mut warning = None;
+        let mut near = Vec::new();
         let points: Vec<(usize, Vec3)> =
-            resolve_edges(&mb.body, &pts, &refs, allow_nearest, &mut warning)?.into_iter().map(|(k, p)| (idx[k], p)).collect();
+            resolve_edges_marked(&mb.body, &pts, &refs, allow_nearest, &mut warning, &mut near)?.into_iter().map(|(k, p)| (idx[k], p)).collect();
+        let by_proximity = near.iter().filter_map(|k| idx.get(*k).copied()).collect();
         let unnamed_lost = idx.len().saturating_sub(points.len());
         let lost = if collect_lost { idx.iter().copied().filter(|i| !points.iter().any(|(k, _)| k == i)).collect() } else { Vec::new() };
-        return Ok(ResolvedBlendEdges { points, warning, suppressed_makers: Vec::new(), suppressed_count: 0, unnamed_lost, lost });
+        return Ok(ResolvedBlendEdges { points, warning, suppressed_makers: Vec::new(), suppressed_count: 0, unnamed_lost, lost, by_proximity });
     }
     let (mut out, mut notes) = (Vec::new(), Vec::new());
     let mut suppressed_makers = Vec::new();
     let mut suppressed_count = 0usize;
     let mut unnamed_lost = 0usize;
     let mut lost = Vec::new();
+    let mut by_proximity = Vec::new();
     // The edges lost names were moved to (see `replaced_blend_edge`), and what each name finds,
     // looked up once for all the lost names.
     let mut replaced: Vec<usize> = Vec::new();
@@ -17158,13 +17181,17 @@ pub(crate) fn blend_edges_on(
             // An edge picked without a name: by its point. A pick on the axis of a round must not
             // fall through to the tangency seam (#775).
             let mut w = None;
+            let mut near_here = Vec::new();
             let refs = [f.edge_refs.get(i)];
             let skipped = "edge `?` no longer exists and was skipped";
             if pick_lies_on_a_round_axis(&mb.body, p) {
                 unnamed_lost += 1;
                 lost.push(i);
                 notes.push(skipped.into());
-            } else if let Ok(q) = resolve_edges(&mb.body, &[p], &refs, allow_nearest, &mut w) {
+            } else if let Ok(q) = resolve_edges_marked(&mb.body, &[p], &refs, allow_nearest, &mut w, &mut near_here) {
+                if !near_here.is_empty() {
+                    by_proximity.push(i);
+                }
                 out.extend(q.into_iter().map(|(_, pt)| (i, pt)));
                 notes.push("an edge reference without a name was found by its point".into());
             } else {
@@ -17256,7 +17283,7 @@ pub(crate) fn blend_edges_on(
     }
     let warning = (!notes.is_empty()).then(|| notes.join("; "));
     let lost = if collect_lost { lost } else { Vec::new() };
-    Ok(ResolvedBlendEdges { points: out, warning, suppressed_makers, suppressed_count, unnamed_lost, lost })
+    Ok(ResolvedBlendEdges { points: out, warning, suppressed_makers, suppressed_count, unnamed_lost, lost, by_proximity })
 }
 
 /// The picks of blend `f` (indices into its saved `edges`) that no longer find an edge on the
@@ -17431,18 +17458,8 @@ fn with_propagation_hint(e: DocError) -> DocError {
 /// How many moved picks [`with_moved_picks_hint`] lists; the others are counted.
 const MOVED_PICKS_SHOWN: usize = 5;
 
-/// The picks of a blend, each paired with the point on the edge it was carried to, that lie on no
-/// edge of `body`: an earlier change moved or removed the edge they were made for, and
-/// [`resolve_edges`] or the edge's name carried them to another one, which a failing blend can be
-/// refused for. A pick on an edge, or at the end of one, is not listed.
-fn moved_picks(body: &Body, picks: &[(Vec3, Vec3)]) -> Vec<(Vec3, Vec3)> {
-    let size = body.size();
-    let tight = (size * 2e-3).max(1e-3);
-    let on_an_edge = |p: Vec3| matches!(body.nearest_edge(p, (size * 1e-3).max(1e-3)), Ok(Some((_, d))) if d <= tight);
-    picks.iter().filter(|(pick, _)| !on_an_edge(*pick)).copied().collect()
-}
-
-/// A blend's refusal when some of its picks lie on no edge now ([`moved_picks`]): it names them and
+/// A blend's refusal when some of its picks lie on no edge now and were carried to the nearest one
+/// by distance alone ([`ResolvedBlendEdges::by_proximity`]): it names them and
 /// the edge each was carried to, since the refusal itself names no edge when each pick builds alone
 /// and only the set fails.
 fn with_moved_picks_hint(e: DocError, moved: &[(Vec3, Vec3)]) -> DocError {
@@ -34650,7 +34667,8 @@ fn eval_feature_kind(
                 _ => false,
             };
             let mut picks: Vec<(usize, Vec<Vec3>)> = Vec::with_capacity(groups.len());
-            // Each resolved pick: (body, the pick as saved, the point on the edge it was carried to).
+            // Each pick carried to the nearest edge by distance alone: (body, the pick as saved, the
+            // point on the edge it went to).
             let mut resolved_picks: Vec<(usize, Vec3, Vec3)> = Vec::new();
             // Per-edge radii: each resolved edge point, on its body, keyed (exactly) to its pick and
             // radius. The smooth-edge filter below only drops picks, so the keys survive it.
@@ -34688,7 +34706,8 @@ fn eval_feature_kind(
                         radius_of.insert(key(*ti, &p), (i, all.get(i).copied().unwrap_or(r)));
                     }
                 }
-                resolved_picks.extend(res.points.iter().filter_map(|&(i, q)| Some((*ti, edges.get(i)?.0, q))));
+                let carried = res.points.iter().filter(|(i, _)| res.by_proximity.contains(i));
+                resolved_picks.extend(carried.filter_map(|&(i, q)| Some((*ti, edges.get(i)?.0, q))));
                 picks.push((*ti, res.points.into_iter().map(|(_, p)| p).collect()));
             }
             // Face picks retain their intent: cuts earlier in the timeline can add new
@@ -34802,7 +34821,7 @@ fn eval_feature_kind(
                 let (nb, used, tapered) = blend_body(vals, f, mb, &edges, r, each.as_deref(), &mut note).map_err(|e| {
                     let e = with_failing_edge_hint(e, vals, f, &mb.body, picked_edges, chain, r, each.is_some(), started.elapsed());
                     let here: Vec<(Vec3, Vec3)> = resolved_picks.iter().filter(|(t, ..)| *t == ti).map(|&(_, p, q)| (p, q)).collect();
-                    let e = with_moved_picks_hint(e, &moved_picks(&mb.body, &here));
+                    let e = with_moved_picks_hint(e, &here);
                     if propagated { with_propagation_hint(e) } else { e }
                 })?;
                 let mut group_notes = Vec::new();
@@ -38026,6 +38045,44 @@ mod chain_tests {
         assert!(!error.contains("(20.000, 0.000, 10.000) went"), "{error}");
         // Both picks on their edges: the refusal is the size's alone.
         let error = build(vec![Vec3::new(20.0, 0.0, 10.0), Vec3::new(20.0, 40.0, 10.0)]);
+        assert!(!error.is_empty() && !error.contains("lie on no edge"), "{error}");
+    }
+
+    /// The same plate, 40 deep through a parameter `w`, chamfered 30 at a pick on its front top edge
+    /// and one on its back top edge, with the box the body had when they were picked saved beside
+    /// them. Widened to 60 deep, the back pick lies 20 from every edge, but its place in the body's
+    /// box follows the edge: it is found again, not carried by distance. The chamfer is too large
+    /// and is refused, and the refusal does not accuse a pick that was followed.
+    #[test]
+    fn a_refused_blend_does_not_name_a_pick_followed_by_the_bodys_box() {
+        let mut doc = Document::new("T");
+        doc.set_param("w", "40", Some("mm"), None).unwrap();
+        let plate = FeatureKind::Box {
+            corner: crate::point_expr(Vec3::ZERO),
+            length: "40".into(),
+            width: "w".into(),
+            height: "10".into(),
+            operation: Operation::NewBody,
+            centred: false,
+            turn: None,
+        };
+        doc.add_feature(plate, None).unwrap();
+        let chamfer = FeatureKind::Chamfer {
+            edges: [Vec3::new(20.0, 0.0, 10.0), Vec3::new(20.0, 40.0, 10.0)].into_iter().map(crate::Position).collect(),
+            distance: "30".into(),
+            distance2: None,
+            angle: None,
+            flip: false,
+            body: None,
+            tangent_chain: false,
+        };
+        let last = doc.add_feature(chamfer, None).unwrap();
+        let saved = EdgeRef { dir: Vec3::X, min: Vec3::ZERO, max: Vec3::new(40.0, 40.0, 10.0) };
+        doc.feature_mut(last).unwrap().edge_refs = vec![saved.clone(), saved];
+        doc.change_param("w", "60", Some("mm"), None).unwrap();
+        let mut m = Model::new();
+        m.evaluate(&doc);
+        let error = m.result(last).and_then(|r| r.error.clone()).unwrap_or_default();
         assert!(!error.is_empty() && !error.contains("lie on no edge"), "{error}");
     }
 
