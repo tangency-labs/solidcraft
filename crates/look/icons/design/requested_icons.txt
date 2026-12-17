@@ -182,6 +182,7 @@ extrude	false
 extrude_cut	false
 eye	false
 fastener	false
+favorite_look	false
 feature_group	false
 fillet	false
 filter	false
