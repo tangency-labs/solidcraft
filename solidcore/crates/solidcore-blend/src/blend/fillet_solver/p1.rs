@@ -807,7 +807,7 @@ impl FilletSolver {
     /// later puts rail 1's where the solve did.
     pub(crate) fn stamp_station_ratio(
         &self,
-        tsect: &mut crate::intersect::surface_intersector::p1::TsectPnt,
+        tsect: &mut TsectPnt,
     ) {
         if self.station_setbacks().is_some_and(|[a, b]| a != b) {
             if let Some(slot) = tsect.user_doubles.get_mut(1) {
@@ -820,7 +820,7 @@ impl FilletSolver {
     /// ([`FilletSolver::stamp_station_ratio`]), where two different station setbacks are held.
     pub(crate) fn station_ratio_of(
         &self,
-        tsect: &crate::intersect::surface_intersector::p1::TsectPnt,
+        tsect: &TsectPnt,
     ) -> Option<f64> {
         if !self.station_setbacks().is_some_and(|[a, b]| a != b) {
             return None;

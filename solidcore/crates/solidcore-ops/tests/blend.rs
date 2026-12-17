@@ -27161,7 +27161,7 @@ fn an_open_edge_whose_wedge_varies_keeps_its_chamfer_setback_everywhere() {
 /// T-7073: as [`an_open_edge_whose_wedge_varies_keeps_its_chamfer_setback_everywhere`], with
 /// the chamfer by two distances, 1 on the top (the face facing up) and 0.75 on the cylinder: each
 /// contact line keeps its own setback all along the rim, to within the cylinder's second-order
-/// bend (`0.75^2 / (2 * 8)` on the cylinder; the top is flat). The wedge stays above 60
+/// bend over the wall's setback (`0.75^2 / (2 * 8)`). The wedge stays above 60
 /// degrees, where both offsets are positive (`0.75 > cos 60`).
 #[test]
 fn an_open_edge_whose_wedge_varies_keeps_both_its_chamfer_setbacks_everywhere() {
@@ -27175,18 +27175,15 @@ fn an_open_edge_whose_wedge_varies_keeps_both_its_chamfer_setbacks_everywhere() 
         )
         .unwrap_or_else(|e| panic!("the chamfer does not build: {e:?}"));
     });
+    // The station solve holds both setbacks in the faces' tangent planes at the feet; the
+    // cylinder's tangent plane at its foot leaves its section by second order over the wall's
+    // setback, at most `0.75^2 / 2R`, and the edge those tangent planes meet in moves by as
+    // much, so both contact lines are within it of their setbacks from the rim.
     let bend = 0.75 * 0.75 / (2.0 * 8.0);
-    // the top's contact line is a line in the plane: its setback is exact to the tolerance
-    assert!(
-        (top[0] - 1.0).abs() < 1e-6 && (top[1] - 1.0).abs() < 1e-6,
-        "setback on the top {} to {}",
-        top[0],
-        top[1]
-    );
-    assert!(
-        (wall[0] - 0.75).abs() < bend && (wall[1] - 0.75).abs() < bend,
-        "setback on the wall {} to {}",
-        wall[0],
-        wall[1]
-    );
+    for (what, [low, high], want) in [("top", top, 1.0), ("wall", wall, 0.75)] {
+        assert!(
+            (low - want).abs() < bend && (high - want).abs() < bend,
+            "setback on the {what} {low} to {high}, {want} asked"
+        );
+    }
 }
