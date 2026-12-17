@@ -15130,6 +15130,41 @@ fn issue_32272_torus_cut_near_seam_meridian_at_scale_1000() {
     );
 }
 
+/// tangency-labs/solidcraft#33627: two pins of radius 0.07, 0.14 apart (tangent along a line),
+/// through the bottom of a 4 x 4 x 1 block, and a box 5e-6 off the side of one pin. Each pair
+/// unites into a valid body, but the union of all of them cuts the block's bottom face with
+/// three hole loops that touch: the pins' circles at their tangent point, the box's edge within
+/// the tolerance of one circle. In exact geometry that union is not a manifold body (the pins
+/// meet along a line); it came back with the right volume and the check failing (Face test 38,
+/// loops not disjoint). It is refused by name, never returned invalid, and the pairs still
+/// build.
+#[test]
+fn a_union_whose_face_loops_would_touch_is_refused_not_returned_invalid() {
+    let scene = || {
+        let block = make_box([-2.0, -2.0, 0.0], [4.0, 4.0, 1.0]).unwrap();
+        let p1 = solidcore_ops::make_cylinder([1.5, -0.07, -0.14], 0.07, 0.3).unwrap();
+        let p2 = solidcore_ops::make_cylinder([1.5, 0.07, -0.14], 0.07, 0.3).unwrap();
+        let q = make_box([1.5 + 0.07 + 5e-6, -0.12, -0.14], [0.1, 0.1, 0.3]).unwrap();
+        (block, p1, p2, q)
+    };
+    let valid = |b: &Body| b.check(CheckLevel::All).unwrap().is_valid();
+    let u = |a: Body, b: Body| boolean(a, b, BooleanOp::Union);
+    // every pair builds a valid body
+    let (block, p1, p2, q) = scene();
+    let pq = u(p1, q).unwrap().unwrap();
+    assert!(valid(&pq));
+    let bp = u(block, p2).unwrap().unwrap();
+    assert!(valid(&bp));
+    // the union of all is refused, or a valid body
+    match u(bp, pq) {
+        Err(Error::Refused { reason, .. }) => {
+            assert!(reason.contains("two loops touching"), "{reason}");
+        }
+        Ok(Some(r)) => assert!(valid(&r), "a union returned invalid"),
+        other => panic!("{other:?}"),
+    }
+}
+
 /// The cube (-5,-5,-10)-(5,5,0) less the half-space below the plane z = s·y (a block turned
 /// atan(s) about the x axis): the wedge under the half of the top where y < 0, of volume
 /// 10 · 5 · 5s / 2 = 125 s, 5s thick at its end. The top lies within the tolerance of the
