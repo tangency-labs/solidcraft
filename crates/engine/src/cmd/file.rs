@@ -5028,7 +5028,8 @@ fn refuse_cancelled_export() -> Result<()> {
 /// For a design with Certify Geometry on: proves the unchecked blend faces of the bodies an exact
 /// export writes (`bodies`, or every body) ([`solidcraft_kernel::Body::prove`], which answers at
 /// once for a body with none), with one warning for each body with faces the proof could not
-/// hold, written as they were built. Nothing is refused: the geometry is what was built either
+/// hold, written as they were built, and one for each body two of whose faces cross
+/// ([`solidcraft_kernel::crossing`]). Nothing is refused: the geometry is what was built either
 /// way. With the setting off (the default) nothing is proved and the bodies are written as
 /// built, as other CAD programs write theirs; a check on request (`diagnostics.validation` with
 /// `prove`) still proves them.
@@ -5048,6 +5049,9 @@ fn prove_for_export(s: &Session, bodies: &[String]) -> Result<Vec<String>> {
                 "{}: {unchecked} of its blend faces built with Certify Geometry off could not be proved within their bounds; they are written as built",
                 b.name
             ));
+        }
+        if let Some(c) = solidcraft_kernel::crossing(&b.body).map_err(|e| EngineError::Other(format!("{}: {e}", b.name)))? {
+            notes.push(format!("{}: two of its faces cross ({c}); it is written as built", b.name));
         }
     }
     Ok(notes)
