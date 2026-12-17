@@ -61,14 +61,11 @@ crates/doc/src/drawing/dimension.rs:Lookup::faces components=3
 crates/doc/src/drawing/dimension.rs:Lookup::line dot=2
 crates/doc/src/drawing/dimension.rs:Lookup::on_cylinder normalized=1
 crates/doc/src/drawing/dimension.rs:Lookup::on_plane normalized=1
-crates/doc/src/drawing/dimension.rs:OnCylinder::covers cross=1,dot=2
-crates/doc/src/drawing/dimension.rs:OnCylinder::ends dot=1
-crates/doc/src/drawing/dimension.rs:OnPlane::ends cross=1,dot=2
+crates/doc/src/drawing/dimension.rs:OnPlane::ends cross=1
 crates/doc/src/drawing/dimension.rs:as_circle components=1,cross=3,dot=1,normalized=1
 crates/doc/src/drawing/dimension.rs:as_line normalized=1
 crates/doc/src/drawing/dimension.rs:body_extent_in_view components=2
 crates/doc/src/drawing/dimension.rs:check_direction normalized=1
-crates/doc/src/drawing/dimension.rs:face_corners triangles=1
 crates/doc/src/drawing/dimension.rs:one_circle dot=1
 crates/doc/src/drawing/dimension.rs:ray_on cross=1,normalized=1
 crates/doc/src/drawing/dimension.rs:same_cylinder dot=2
@@ -1123,7 +1120,6 @@ crates/feature-plastic/src/emboss/wall.rs:ellipse_on_wall dot=4
 crates/feature-plastic/src/emboss/wall.rs:line_along_axis cross=1
 crates/feature-plastic/src/emboss/wall.rs:wall_frame cross=2,dot=2
 crates/feature-plastic/src/lip.rs:Piece::at cross=1
-crates/feature-plastic/src/lip.rs:face_at cross=2,dot=3,normalized=1,triangles=1
 crates/feature-plastic/src/lip.rs:piece_edge cross=1,normalized=1
 crates/feature-plastic/src/lip.rs:pieces cross=2,dot=1
 crates/feature-plastic/src/lip.rs:raise_band cross=1
