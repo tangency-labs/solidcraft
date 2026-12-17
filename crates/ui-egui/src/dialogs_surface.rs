@@ -2066,8 +2066,10 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
                     None => match plane {
                         PlaneRef::Custom { plane } if tool.is_none() => {
                             // Surface Trim evaluates a fixed plane in the sheet's own frame,
-                            // even when a different component owns the trim (#32940).
-                            let frames = s.doc.body_frames_with_source(&s.model.state());
+                            // even when a different component owns the trim (#32940). The frame
+                            // is the one the sheet is shown in, with the moves not captured yet,
+                            // as `surface.trim` takes the plane back out of it.
+                            let frames = s.placed_document().body_frames_with_source(&s.model.state());
                             let sheet =
                                 frames.iter().find(|(world, ..)| world == body).or_else(|| frames.iter().find(|(_, source, ..)| source == body));
                             let placed = sheet.map_or(frame, |(.., m)| m);

@@ -2656,12 +2656,13 @@ fn draft_editor_keeps_a_fixed_plane_in_a_turned_component() {
     assert_eq!(shown(&mut h), before, "OK without a change moved the turned component's draft");
 }
 
-/// The root owns the trim, but the moved sheet owns its fixed plane (#32940).
+/// The root owns the trim, but the moved sheet owns its fixed plane (#32940). A move of the part
+/// that is not captured yet (`nudged`) places the plane too: the trim read it where the sheet is shown.
 #[test]
 fn trim_editor_keeps_a_fixed_plane_on_a_sheet_in_another_component() {
     use solidcraft_engine::doc::{apply_point, apply_vector};
 
-    for turned in [false, true] {
+    for (turned, nudged) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut h = Harness::new();
         h.app.run("component.create", json!({"name":"Part","grounded":false})).unwrap();
         h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"corner":[0,0,0],"body_name":"Block"})).unwrap();
@@ -2669,6 +2670,9 @@ fn trim_editor_keeps_a_fixed_plane_on_a_sheet_in_another_component() {
         h.app.run("occurrence.move", json!({"occurrence":"Part:1","translate":[50,0,0],"capture":true})).unwrap();
         if turned {
             h.app.run("occurrence.move", json!({"occurrence":"Part:1","axis":[0,0,1],"angle":"90 deg","capture":true})).unwrap();
+        }
+        if nudged {
+            h.app.run("occurrence.move", json!({"occurrence":"Part:1","translate":[4,4,0],"capture":false})).unwrap();
         }
         let frame = h.app.session.active_component_frame();
         h.app.run("component.activate", json!({"component":"root"})).unwrap();
@@ -2682,14 +2686,16 @@ fn trim_editor_keeps_a_fixed_plane_on_a_sheet_in_another_component() {
             let sheet = measured["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "Sheet").unwrap();
             sheet["area_mm2"].as_f64().unwrap()
         };
-        assert!((area(&mut h) - 1050.0).abs() < 1e-5);
+        assert!((area(&mut h) - 1050.0).abs() < 1e-5, "new trim: turned {turned}, nudged {nudged}");
+        assert_eq!(!h.app.session.uncaptured_moves().is_empty(), nudged, "turned {turned}: only the nudge is uncaptured");
         h.app.edit_feature(id);
         let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
         crate::dialogs::roll_marker(&mut h.app, None).unwrap();
         for (name, sent) in commands {
             h.app.run(&name, sent.clone()).unwrap_or_else(|e| panic!("{name} {sent}: {e:?}"));
         }
-        assert!((area(&mut h) - 1050.0).abs() < 1e-5, "turned {turned}");
+        let after = area(&mut h);
+        assert!((after - 1050.0).abs() < 1e-5, "turned {turned}, nudged {nudged}: {after} mm2 after OK");
     }
 }
 
