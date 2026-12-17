@@ -7564,9 +7564,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let label_grow = ctx.data(|data| data.get_temp::<f32>(grow_key)).unwrap_or(0.0).min((vp.width() - t.space_24 - card_width(&d)).max(0.0));
     // In its own window (#12266) the card fills that window from its corner, held to the view's
     // size as docked; the window wraps it, and is moved by the system's title bar, not the card's.
-    crate::dialog_window::keep_docked(app, ctx, &d);
+    let window_ready = crate::dialog_window::ready(app, ctx, &d, &heading, app.viewport.dialog_rect.map(|r| r.size()));
     let window_offer = crate::dialog_window::available(ctx) && crate::dialog_window::movable(&d.kind);
-    let own_window = window_offer && crate::dialog_window::shows(&app.dialog_window, &d);
+    let own_window = window_offer && window_ready;
     let window_pressed = std::cell::Cell::new(false);
     let (anchor, card_room, side, frame) = if own_window {
         let side = crate::frame::Side::Left;
@@ -7611,7 +7611,6 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let label = if d.editing.is_some() { heading.as_str() } else { label };
     let header = ToolHeader { icon, title: label };
     let host = ToolHost::new(panel, header, actions, if own_window { "" } else { drag_key }, moved, docked);
-    let window = host.panel.window(ctx);
     let mut painted = false;
     let mut window_keys = crate::dialog_window::Keys::default();
     let mut resize = crate::card_resize::Resize::None;
@@ -7636,9 +7635,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     } else {
         // Taken out while the card is drawn: its body borrows the whole app.
         let last_card = app.viewport.dialog_rect.map(|r| r.size());
+        let chords = if own_window { crate::dialog_drag_undo::chords(app, &d) } else { crate::dialog_window::Chords::default() };
         let mut own = own_window.then(|| (std::mem::take(&mut app.dialog_window), std::mem::take(&mut app.blur)));
-        let draw = |ctx: &egui::Context| {
-            let response = window.open(&mut keep).show(ctx, |ui| {
+        // Drawn once docked; in its own window once per pass of that window's frame.
+        let mut draw = |ctx: &egui::Context| {
+            let response = host.panel.window(ctx).open(&mut keep).show(ctx, |ui| {
                 painted = ui.is_visible() && !ui.is_sizing_pass();
                 let mut collapsed = d.collapsed;
                 // A study/configuration owns Enter for its cells, including when folded.
@@ -7727,7 +7728,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         };
         let response = match own.as_mut() {
             Some((state, blur)) => {
-                let (response, keys) = crate::dialog_window::show(state, blur, ctx, &heading, last_card, draw);
+                let (response, keys) = crate::dialog_window::show(state, blur, ctx, (&heading, last_card), &chords, draw);
                 window_keys = keys;
                 response
             }
@@ -7736,6 +7737,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         if let Some((state, blur)) = own {
             app.dialog_window = state;
             app.blur = blur;
+        }
+        if let Some(back) = window_keys.step {
+            crate::dialog_drag_undo::step(&mut d, back);
         }
         if window_pressed.get() {
             crate::dialog_window::flip(&mut app.dialog_window, d.opened);
@@ -7787,6 +7791,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     if takes_full_height(&d.kind) && was != (app.viewport.dialog_rect, plate_window(&d)) {
         ctx.request_repaint();
     }
+    // The form's own fields come first: in its own window (#12266) only those are in that window.
+    let form_fields = value_fields.len();
     value_fields.extend(crate::ui_kit::canvas_value_fields(ctx));
     // Without value boxes in the view (#9479), the keyboard the window's opening or a pick gives
     // the box goes to the form's value field, once the form has drawn one.
@@ -7804,29 +7810,30 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let pointer_busy = ctx.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released());
     if d.restore_value_focus && !pointer_busy {
         d.restore_value_focus = false;
-        let target = value_fields.iter().find(|(id, _)| Some(*id) == d.value_focus).or_else(|| value_fields.first());
-        if let Some(&(id, length)) = target {
+        let target = value_fields.iter().position(|(id, _)| Some(*id) == d.value_focus).or((!value_fields.is_empty()).then_some(0));
+        if let Some((at, &(id, length))) = target.and_then(|at| Some((at, value_fields.get(at)?))) {
             d.focus = false;
-            ctx.memory_mut(|memory| memory.request_focus(id));
-            if let Some(mut state) = egui::text_edit::TextEditState::load(ctx, id) {
-                state
-                    .cursor
-                    .set_char_range(Some(egui::text_selection::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(length))));
-                state.store(ctx, id);
+            if own_window && at < form_fields {
+                crate::dialog_window::focus_field(&mut app.dialog_window, id, length);
+                ctx.request_repaint();
+            } else {
+                crate::dialog_window::select_field(ctx, id, length);
             }
         }
     }
+    // The keyboard of the dialog's own window, where its form's fields are, else the main one's.
+    let focused = window_keys.focused.or_else(|| ctx.memory(|memory| memory.focused()));
     if d.restore_value_focus {
         ctx.request_repaint();
     } else {
-        d.value_focus = ctx.memory(|memory| memory.focused()).filter(|id| value_fields.iter().any(|(field, _)| field == id));
+        d.value_focus = focused.filter(|id| value_fields.iter().any(|(field, _)| field == id));
         // A value field clicked into: the pick field no longer waits.
         if d.value_focus.is_some() {
             d.awaiting_pick = false;
             d.pick_refused = None;
         }
     }
-    d.had_keyboard_focus = ctx.memory(|m| m.focused()).is_some();
+    d.had_keyboard_focus = focused.is_some();
     // Each prompt draws only for its own dialog, so both run (`|`, not `||`).
     let preset_prompt = crate::hole_presets::name_prompt(ctx, &mut d, &mut app.preferences.hole_presets, &app.session.doc)
         | crate::personal_sheet_rules::name_prompt(ctx, &mut d, &mut app.preferences.personal_sheet_rules, &app.session.doc)

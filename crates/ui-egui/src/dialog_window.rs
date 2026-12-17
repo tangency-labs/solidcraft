@@ -8,7 +8,9 @@ use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
 
 /// The native window's viewport.
-const VIEWPORT: &str = "sc_dialog_window";
+pub(crate) fn viewport() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("sc_dialog_window")
+}
 
 /// The card's size the window opens at when none was measured yet.
 const FIRST_SIZE: egui::Vec2 = egui::vec2(360.0, 480.0);
@@ -24,7 +26,16 @@ pub(crate) struct DialogWindow {
     /// The window exists for this showing: its place is given only when it opens, as the
     /// Assistant's is (giving it every frame made the system chase its own rounding).
     placed: bool,
+    /// When the system was first asked for the window (egui's clock, in seconds): the card stays
+    /// docked until the window exists, and goes back with a reason if it never does.
+    opening: Option<f64>,
+    /// A form field to give the keyboard in the window's next frame: the docked card gives it in
+    /// the main window, which does not hold the window's fields.
+    focus_next: Option<(egui::Id, usize)>,
 }
+
+/// How long the system may take to open the window before the dialog docks back.
+const OPEN_SECONDS: f64 = 2.0;
 
 /// What was pressed in the native window this frame. That window has its own keyboard, so the
 /// dialog's Enter and Esc handling, which reads the main window's, also takes these.
@@ -34,6 +45,20 @@ pub(crate) struct Keys {
     /// Shift held on that Enter (#18455: Shift+Enter makes an Extrude a new body).
     pub enter_shift: bool,
     pub escape: bool,
+    /// Undo (`true`) or Redo pressed for the dialog's last handle drag or pick.
+    pub step: Option<bool>,
+    /// The window's field holding the keyboard after the card was drawn.
+    pub focused: Option<egui::Id>,
+}
+
+/// The keys that step the open dialog back or forward, worked out before the card is drawn (the
+/// window reads its own keyboard, without the app): none for a direction with nothing to step.
+#[derive(Debug, Default)]
+pub(crate) struct Chords {
+    pub undo: Vec<String>,
+    pub redo: Vec<String>,
+    /// The dialog's value field: Undo and Redo also work while it has the keyboard.
+    pub value_focus: Option<egui::Id>,
 }
 
 /// Whether this build can open native windows: the web build, and a host that draws every
@@ -75,23 +100,69 @@ pub(crate) fn toggle(app: &mut SolveApp) {
     }
 }
 
-/// A dialog moved out where no native window can open (the web build, or a host that draws every
-/// viewport inside the main one) stays docked, and the status line says why. Returns whether it
-/// was moved back.
-pub(crate) fn keep_docked(app: &mut SolveApp, ctx: &egui::Context, d: &Dialog) -> bool {
-    if available(ctx) || !shows(&app.dialog_window, d) {
+/// Whether `d` is drawn in its own window this frame. Until the system has opened the window the
+/// card stays docked, as eframe cannot draw into a window it failed to make. A dialog moved out
+/// where no native window can open (the web build, or a host that draws every viewport inside the
+/// main one), or whose window has not opened in [`OPEN_SECONDS`], docks back, and the status line
+/// says why. `size` is the card's last size, for the window's first frame.
+pub(crate) fn ready(app: &mut SolveApp, ctx: &egui::Context, d: &Dialog, title: &str, size: Option<egui::Vec2>) -> bool {
+    if !shows(&app.dialog_window, d) {
+        app.dialog_window.opening = None;
         return false;
     }
+    let text = if !available(ctx) {
+        crate::tr!(app, "ui.dialog_pop_out_unavailable")
+    } else {
+        match opens(&mut app.dialog_window, ctx, title, size) {
+            Opening::Open => return true,
+            Opening::Waiting => return false,
+            Opening::Failed => crate::tr!(app, "ui.dialog_pop_out_failed"),
+        }
+    };
+    let text = text.to_owned();
     flip(&mut app.dialog_window, d.opened);
-    let text = crate::tr!(app, "ui.dialog_pop_out_unavailable").to_owned();
+    app.dialog_window.opening = None;
     app.set_status(text, false);
-    true
+    false
+}
+
+/// Where the window's opening stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Opening {
+    Open,
+    Waiting,
+    Failed,
+}
+
+/// Asks the system for the window, hidden, until it reports one ([`ui_kit::panel_runtime::has_os_window`]),
+/// as the panels' windows are opened.
+fn opens(window: &mut DialogWindow, ctx: &egui::Context, title: &str, size: Option<egui::Vec2>) -> Opening {
+    let id = viewport();
+    if crate::ui_kit::panel_runtime::has_os_window(ctx, id) {
+        window.opening = None;
+        return Opening::Open;
+    }
+    let now = ctx.input(|i| i.time);
+    if now - *window.opening.get_or_insert(now) >= OPEN_SECONDS {
+        return Opening::Failed;
+    }
+    let builder = builder(window, title, size.unwrap_or(FIRST_SIZE), ctx.viewport_id()).with_visible(false);
+    ctx.show_viewport_deferred(id, builder, |_, _| {});
+    ctx.request_repaint_after(std::time::Duration::from_millis(30));
+    Opening::Waiting
+}
+
+/// Gives the keyboard to the window's form field `id` in its next frame, `length` characters
+/// selected ([`select_field`]), and the window the system's focus so the typing reaches it.
+pub(crate) fn focus_field(window: &mut DialogWindow, id: egui::Id, length: usize) {
+    window.focus_next = Some((id, length));
 }
 
 /// The window's builder: titled after the dialog, owned by the main window, at its last place the
 /// first frame it shows.
 fn builder(window: &DialogWindow, title: &str, size: egui::Vec2, owner: egui::ViewportId) -> egui::ViewportBuilder {
-    let builder = crate::window_chrome::popout_viewport(egui::ViewportBuilder::default(), owner).with_title(title).with_resizable(false);
+    let builder =
+        crate::window_chrome::popout_viewport(egui::ViewportBuilder::default(), owner).with_title(title).with_resizable(false).with_visible(true);
     if window.placed {
         return builder;
     }
@@ -118,31 +189,44 @@ fn resize_to(card: egui::Vec2, inner: Option<egui::Vec2>) -> Option<egui::Vec2> 
 
 /// Draws the dialog's card in its own window: `draw` shows the card in the context it is given
 /// (the window's) and returns its rect there. `size` is the card's last size, for the first frame.
-/// Returns what `draw` returned and the keys pressed in the window.
+/// Returns what `draw` returned in the window's last pass and the keys pressed in the window.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn show<R: Default>(
     window: &mut DialogWindow,
     blur: &mut crate::blur::State,
     ctx: &egui::Context,
-    title: &str,
-    size: Option<egui::Vec2>,
-    draw: impl FnOnce(&egui::Context) -> (R, Option<egui::Rect>),
+    (title, size): (&str, Option<egui::Vec2>),
+    chords: &Chords,
+    mut draw: impl FnMut(&egui::Context) -> (R, Option<egui::Rect>),
 ) -> (R, Keys) {
     let builder = builder(window, title, size.unwrap_or(FIRST_SIZE), ctx.viewport_id());
     window.placed = true;
-    // egui runs the window's UI once per frame, through an `FnMut`: the card is drawn by the first
-    // call, and a second, which egui never makes, would draw nothing.
-    let mut draw = Some(draw);
-    let (out, keys, close) = ctx.show_viewport_immediate(egui::ViewportId::from_hash_of(VIEWPORT), builder, |ui, class| {
-        let Some(draw) = draw.take() else {
-            return (R::default(), Keys::default(), false);
-        };
+    let mut keys = Keys::default();
+    let mut close = false;
+    // egui runs the window's UI once per pass: a pass a layout change discards is followed by
+    // another, so the card is drawn in each, and the keys of every pass count (only the first has
+    // input).
+    let out = ctx.show_viewport_immediate(viewport(), builder, |ui, class| {
         // A window drawn inside the main one shares its frame; a native one begins its own.
         let _blur = (class != egui::ViewportClass::EmbeddedWindow).then(|| blur.begin(ui.ctx()));
         let ctx = ui.ctx().clone();
+        if let Some((id, length)) = window.focus_next.take() {
+            select_field(&ctx, id, length);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        // Undo and Redo first, as the main window takes them before its fields (#22838).
+        let step = crate::dialog_drag_undo::pressed(&ctx, chords.value_focus, |key| {
+            if chords.undo.iter().any(|k| k == key) {
+                Some(true)
+            } else if chords.redo.iter().any(|k| k == key) {
+                Some(false)
+            } else {
+                None
+            }
+        });
         let (out, card) = draw(&ctx);
-        let nothing_focused = ctx.memory(|m| m.focused().is_none());
-        let (enter, escape, outer, inner, close) = ctx.input(|i| {
+        let focused = ctx.memory(|m| m.focused());
+        let (enter, escape, outer, inner, closing) = ctx.input(|i| {
             let enter = i.events.iter().find_map(|e| match e {
                 egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. } => Some(modifiers.shift),
                 _ => None,
@@ -157,8 +241,13 @@ pub(crate) fn show<R: Default>(
             window.place = Some(outer.min);
         }
         // A bare Enter applies, as in the docked card; one typed into a field is the field's.
-        let keys = Keys { enter: enter.is_some() && nothing_focused, enter_shift: enter == Some(true), escape };
-        (out, keys, close)
+        keys.enter |= enter.is_some() && focused.is_none();
+        keys.enter_shift |= enter == Some(true);
+        keys.escape |= escape;
+        keys.step = keys.step.or(step);
+        keys.focused = focused;
+        close |= closing;
+        out
     });
     // The system's close button docks the dialog back; the command goes on.
     if close {
@@ -168,15 +257,26 @@ pub(crate) fn show<R: Default>(
     (out, keys)
 }
 
+/// Gives the field `id` of `ctx`'s window the keyboard with its first `length` characters
+/// selected, so a value typed after a pick replaces it.
+pub(crate) fn select_field(ctx: &egui::Context, id: egui::Id, length: usize) {
+    ctx.memory_mut(|memory| memory.request_focus(id));
+    if let Some(mut state) = egui::text_edit::TextEditState::load(ctx, id) {
+        let all = egui::text_selection::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(length));
+        state.cursor.set_char_range(Some(all));
+        state.store(ctx, id);
+    }
+}
+
 /// The web build has no native windows ([`available`] is false there): the card is drawn docked.
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn show<R>(
     _window: &mut DialogWindow,
     _blur: &mut crate::blur::State,
     ctx: &egui::Context,
-    _title: &str,
-    _size: Option<egui::Vec2>,
-    draw: impl FnOnce(&egui::Context) -> (R, Option<egui::Rect>),
+    _title: (&str, Option<egui::Vec2>),
+    _chords: &Chords,
+    mut draw: impl FnMut(&egui::Context) -> (R, Option<egui::Rect>),
 ) -> (R, Keys) {
     (draw(ctx).0, Keys::default())
 }
@@ -256,6 +356,7 @@ mod tests {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
         h.ctx.set_embed_viewports(false);
+        h.os_windows.push(viewport());
         h.app.start("solid.box");
         h.frames(2);
         let opened = h.app.dialog.as_ref().map(|d| d.opened);
@@ -270,5 +371,127 @@ mod tests {
         assert_eq!(h.app.dialog_window.popped, None, "docked back");
         assert_eq!(h.app.dialog.as_ref().map(|d| d.opened), opened);
         assert!(h.app.viewport.dialog_rect.is_some());
+    }
+
+    /// A window the system does not open (#34244 review): until it exists the card stays docked,
+    /// never drawn nowhere, and once [`OPEN_SECONDS`] pass without it the dialog docks back with
+    /// the reason on the status line. The command goes on all the while.
+    #[test]
+    fn a_window_the_system_never_opens_leaves_the_card_docked_and_says_so() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.ctx.set_embed_viewports(false);
+        h.app.start("solid.box");
+        h.frames(2);
+        let opened = h.app.dialog.as_ref().map(|d| d.opened);
+        h.step(&serde_json::json!({"click": {"handle": "dialog:window"}})).expect("the header offers the button");
+        h.frames(2);
+        assert_eq!(h.app.dialog_window.popped, opened, "asked to move out");
+        assert!(h.app.viewport.dialog_rect.is_some(), "docked while the window opens, not drawn nowhere");
+        h.frames((OPEN_SECONDS * 60.0) as usize + 2);
+        assert_eq!(h.app.dialog_window.popped, None, "docked back");
+        assert_eq!(status(&h), Some(crate::tr!(h.app, "ui.dialog_pop_out_failed")));
+        assert_eq!(h.app.dialog.as_ref().map(|d| d.opened), opened, "the command goes on");
+        assert!(h.app.viewport.dialog_rect.is_some());
+    }
+
+    /// The main window of [`in_window`]'s frames, one per test, kept across them as the app's is.
+    fn host() -> egui::Context {
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(false);
+        ctx
+    }
+
+    /// Runs one frame of `show` in `ctx` with a window host that draws the window's UI as eframe
+    /// does: in a frame of its own with `events`, and again for each pass a layout change discards.
+    fn in_window<R: Default>(
+        ctx: &egui::Context,
+        events: &[egui::Event],
+        chords: &Chords,
+        window: &mut DialogWindow,
+        draw: impl FnMut(&egui::Context) -> (R, Option<egui::Rect>),
+    ) -> (R, Keys) {
+        let events = events.to_vec();
+        egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
+            let id = viewport.ids.this;
+            let raw = egui::RawInput {
+                viewport_id: id,
+                viewports: std::iter::once((id, egui::ViewportInfo::default())).collect(),
+                events: events.clone(),
+                ..Default::default()
+            };
+            // Nothing is painted: the frame's texture changes are dropped, as the harness drops them.
+            ctx.run_ui(raw, |ui| (viewport.viewport_ui_cb)(ui)).textures_delta.clear();
+        });
+        let mut blur = crate::blur::State::default();
+        let (mut draw, mut out) = (Some(draw), None);
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            if let Some(draw) = draw.take() {
+                out = Some(show(window, &mut blur, ui.ctx(), ("Box", None), chords, draw));
+            }
+        })
+        .textures_delta
+        .clear();
+        out.expect("the frame shows the window")
+    }
+
+    fn press(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    /// A pass discarded for a wider label (#34244 review) is followed by another: the card is drawn
+    /// in both, the window shows the last one's, and a key of the first pass still counts.
+    #[test]
+    fn a_discarded_pass_draws_the_card_again_and_keeps_the_first_passs_keys() {
+        let mut passes = 0;
+        let (shown, keys) =
+            in_window(&host(), &[press(egui::Key::Escape, egui::Modifiers::NONE)], &Chords::default(), &mut DialogWindow::default(), |ctx| {
+                passes += 1;
+                if passes == 1 {
+                    ctx.request_discard("a label grew");
+                }
+                (passes, None)
+            });
+        assert_eq!(passes, 2, "drawn in each pass");
+        assert_eq!(shown, 2, "the last pass is the one shown");
+        assert!(keys.escape, "Esc pressed in the first pass is not lost");
+    }
+
+    /// Undo pressed in the window (#34244 review) steps the dialog back, as in the main window, and
+    /// no field of the card sees it; with nothing to step back, the field gets the key.
+    #[test]
+    fn undo_in_the_window_steps_the_dialog_before_its_fields_see_it() {
+        let ctrl_z = press(egui::Key::Z, egui::Modifiers::COMMAND);
+        let undo = crate::keymap::key_name(egui::Key::Z, egui::Modifiers::COMMAND);
+        for (chords, stepped) in [(Chords { undo: vec![undo], ..Default::default() }, Some(true)), (Chords::default(), None)] {
+            let mut seen = false;
+            let (_, keys) = in_window(&host(), std::slice::from_ref(&ctrl_z), &chords, &mut DialogWindow::default(), |ctx| {
+                seen |= ctx.input(|i| i.key_pressed(egui::Key::Z));
+                ((), None)
+            });
+            assert_eq!(keys.step, stepped);
+            assert_eq!(seen, stepped.is_none(), "the field sees the key only when the dialog does not take it");
+        }
+    }
+
+    /// A field the main window asks to focus (a value after a pick, #34244 review) takes the
+    /// keyboard in the dialog's window, where it is, and the main window learns it holds it.
+    #[test]
+    fn a_field_asked_to_focus_takes_the_keyboard_in_the_window() {
+        let field = egui::Id::unique("dialog value");
+        let mut window = DialogWindow::default();
+        let mut text = String::from("10mm");
+        let mut card = |ctx: &egui::Context| {
+            egui::Area::new(egui::Id::unique("card")).show(ctx, |ui| ui.add(egui::TextEdit::singleline(&mut text).id(field)));
+            ((), None)
+        };
+        let ctx = host();
+        // The card is on screen before the pick, as the dialog's is.
+        let (_, keys) = in_window(&ctx, &[], &Chords::default(), &mut window, &mut card);
+        assert_eq!(keys.focused, None);
+        focus_field(&mut window, field, 4);
+        let (_, keys) = in_window(&ctx, &[], &Chords::default(), &mut window, &mut card);
+        assert_eq!(keys.focused, Some(field));
+        assert_eq!(window.focus_next, None, "asked once");
     }
 }

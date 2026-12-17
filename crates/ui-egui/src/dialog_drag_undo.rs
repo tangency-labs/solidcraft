@@ -186,32 +186,58 @@ pub(crate) fn taken_back(d: &mut Dialog) {
 /// so the design's history and the value box's own text undo are left alone. False when nothing
 /// went back or again: the key then works as before.
 pub(crate) fn keys(app: &mut SolveApp, ctx: &egui::Context) -> bool {
-    let Some(d) = app.dialog.as_ref() else { return false };
+    let Some(value_focus) = app.dialog.as_ref().map(Dialog::value_focus) else { return false };
+    let stepped = pressed(ctx, value_focus, |key| {
+        let commands = crate::keymap::commands_for(app, key);
+        let mut done = |back| app.dialog.as_mut().is_some_and(|d| step(d, back));
+        if commands.contains(&"edit.undo") && done(true) {
+            Some(true)
+        } else if commands.contains(&"edit.redo") && done(false) {
+            Some(false)
+        } else {
+            None
+        }
+    });
+    stepped.is_some()
+}
+
+/// The first chord pressed in `ctx`'s window that `step_of` takes (by its key name), consumed so
+/// no field sees it: only while nothing has the keyboard or the dialog's value field
+/// (`value_focus`) has it. Both windows of a dialog read their Undo and Redo through it (#12266).
+pub(crate) fn pressed(ctx: &egui::Context, value_focus: Option<egui::Id>, mut step_of: impl FnMut(&str) -> Option<bool>) -> Option<bool> {
     let focus = ctx.memory(|memory| memory.focused());
-    if focus.is_some() && focus != d.value_focus() {
-        return false;
+    if focus.is_some() && focus != value_focus {
+        return None;
     }
     // Any key: Undo and Redo may be bound to other keys than Z and Y.
     let presses: Vec<crate::keymap::ChordKey> = ctx.input(|i| crate::keymap::chord_keys(i).into_iter().filter(|c| c.pressed).collect());
-    for press in presses {
+    presses.into_iter().find_map(|press| {
         // In the value box AltGr types (AltGr+Z is `ż` on a Polish keyboard); elsewhere AltGr
         // is Ctrl+Alt on Windows (#23867).
         let mods = if focus.is_some() { press.raw } else { press.modifiers };
-        let commands = crate::keymap::commands_for(app, &crate::keymap::key_name(press.key, mods));
-        let done = (commands.contains(&"edit.undo") && step(app, true)) || (commands.contains(&"edit.redo") && step(app, false));
-        if done {
-            ctx.input_mut(|i| i.consume_key(press.raw, press.key));
-            return true;
-        }
-    }
-    false
+        let back = step_of(&crate::keymap::key_name(press.key, mods))?;
+        ctx.input_mut(|i| i.consume_key(press.raw, press.key));
+        Some(back)
+    })
 }
 
-/// Put the open dialog's values back to before its last handle drag or pick (`back`), or to after
+/// The keys that would step `d` back or forward now, for its own window, which reads its keyboard
+/// without the app ([`crate::dialog_window::show`]): a direction with nothing to step has none,
+/// so its keys still reach the window's fields.
+pub(crate) fn chords(app: &SolveApp, d: &Dialog) -> crate::dialog_window::Chords {
+    let track = &d.drag_undo;
+    let sketch = matches!(d.kind, Kind::EndPlate(_));
+    let free = track.pressed.is_none();
+    let back = sketch || (free && (!track.undo.is_empty() || track.clicked.is_some()));
+    let forward = sketch || (free && !track.redo.is_empty());
+    let keys = |on: bool, id: &str| if on { crate::keymap::keys(app, id) } else { Vec::new() };
+    crate::dialog_window::Chords { undo: keys(back, "edit.undo"), redo: keys(forward, "edit.redo"), value_focus: d.value_focus() }
+}
+
+/// Put the dialog's values back to before its last handle drag or pick (`back`), or to after
 /// the last one taken back; the Endplate Connector's last sketch edit first. False when there is
 /// none, or while the primary button is held.
-fn step(app: &mut SolveApp, back: bool) -> bool {
-    let Some(d) = app.dialog.as_mut() else { return false };
+pub(crate) fn step(d: &mut Dialog, back: bool) -> bool {
     // The Endplate Connector's sketch keeps its own edits (`end_plate_canvas`), taken back first.
     if let Kind::EndPlate(k) = &mut d.kind
         && crate::end_plate_canvas::step(k, back)
