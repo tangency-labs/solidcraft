@@ -642,6 +642,7 @@ fn resource_subscriptions_and_notifications_work_over_stdio() {
 #[test]
 fn check_arguments_gives_strict_suggestions_for_common_mismatches() {
     let defs = vec![
+        tool("list_commands", "List", "List", object(json!({}), &[]), Effect::ReadOnly),
         tool("describe_command", "Describe", "Describe", object(json!({"id": string("id")}), &["id"]), Effect::ReadOnly),
         tool("execute", "Execute", "Execute", object(json!({"command": string("cmd")}), &["command"]), Effect::Files),
         tool("measure", "Measure", "Measure", object(json!({"body": string("body")}), &[]), Effect::ReadOnly),
@@ -661,6 +662,10 @@ fn check_arguments_gives_strict_suggestions_for_common_mismatches() {
 
     let e = check_arguments(&defs, "timeline_export_script", &json!({})).unwrap_err();
     assert!(e.contains("\"command\": \"timeline.export_script\""), "{e}");
+
+    // Misspelled real MCP tools suggest the closest tool instead of turning `_` into a fake command id.
+    let e = check_arguments(&defs, "list_command", &json!({})).unwrap_err();
+    assert!(e.contains("did you mean `list_commands`") && !e.contains("list.command"), "{e}");
 
     let e = check_arguments(&defs, "describe_command", &json!({"command": "solid.box"})).unwrap_err();
     assert!(e.contains("missing required argument `id`") && e.contains("not `command`"), "{e}");

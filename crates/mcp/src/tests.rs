@@ -10278,9 +10278,23 @@ fn strict_mcp_suggestions_guide_common_agent_mistakes_without_fuzzing() {
     assert!(err_text(&mut s, "describe_command", json!({"id": "timeline.update"})).contains("did you mean `timeline.edit`"));
     assert!(err_text(&mut s, "describe_command", json!({"id": "body.set_appearance"})).contains("did you mean `appearance.assign`"));
 
-    // Dotted set_parameter redirects strictly to timeline.inspect / timeline.edit.
+    // Dotted feature.field on set_parameter (direct and batch) errors with timeline.inspect / timeline.edit hint,
+    // while valid namespaced user parameters (e.g. `servo.width`) succeed in both.
     let e = err_text(&mut s, "set_parameter", json!({"name": "Cylinder1.diameter", "value": "14"}));
     assert!(e.contains("timeline.inspect") && e.contains("timeline.edit"), "{e}");
+    let e = err_text(&mut s, "batch", json!({"commands": [{"command": "set_parameter", "params": {"name": "Cylinder1.diameter", "value": "14"}}]}));
+    assert!(e.contains("timeline.inspect") && e.contains("timeline.edit"), "{e}");
+
+    tool(&mut s, "execute", json!({"command": "parameters.group.create", "params": {"name": "servo", "namespace": true}}));
+    tool(&mut s, "execute", json!({"command": "parameters.add", "params": {"name": "servo.width", "expression": "25 mm"}}));
+    let r = tool(&mut s, "set_parameter", json!({"name": "servo.width", "value": "30 mm"}));
+    assert_eq!(r["name"], "servo.width", "{r}");
+    assert_eq!(r["value"], 30.0, "{r}");
+    let r = tool(&mut s, "batch", json!({"commands": [{"command": "set_parameter", "params": {"name": "servo.width", "value": "35 mm"}}]}));
+    assert_eq!(r["ok"], true, "{r}");
+    let listed = tool(&mut s, "execute", json!({"command": "parameters.list", "params": {}}));
+    let servo_width = listed["parameters"].as_array().and_then(|ps| ps.iter().find(|p| p["name"] == "servo.width"));
+    assert_eq!(servo_width.and_then(|p| p["value"].as_f64()), Some(35.0), "{listed}");
 
     // Batch preflight enriches strict parameter rejections without fuzzing.
     let e = err_text(

@@ -282,7 +282,7 @@ the bodies a step added or moved against the rest (a call made with `delta: true
 others against each other, so it does not replace the full check. A result with a non-empty `unchecked: [...]`, \
 `budget_exceeded: true` or `truncated: true` is incomplete: `count: 0` does not clear those bodies, so check them \
 another way or say which were not checked.\n\n\
-Fix, don't rebuild: `set_parameter` is for user parameters only (letters/digits/_, never dotted Feature.field). To change a feature's field in place, call `execute` with command `timeline.inspect` (params {feature}) to see its stored keys, then `execute` with command `timeline.edit` (params {feature, set: {...}}; Cylinder stores radius, Extrude stores extent.distance, Box stores corner/centred), or `parameters.change` on its input \
+Fix, don't rebuild: `set_parameter` is for user parameters only (a feature's field is not a parameter: use `timeline.edit`). To change a feature's field in place, call `execute` with command `timeline.inspect` (params {feature}) to see its stored keys, then `execute` with command `timeline.edit` (params {feature, set: {...}}; Cylinder stores radius, Extrude stores extent.distance, Box stores corner/centred), or `parameters.change` on its input \
 (`parameters.list {\"filter\":\"feature\"}` names them); `edit.checkpoint` and `edit.restore_checkpoint` go back exactly.\n\n\
 Python: where you can run Python, the solidcraft package from PyPI (`pip install solidcraft`, then `import solidcraft as sc`) \
 drives these same commands and tools as typed methods; a script with loops or computed positions costs fewer tokens than \
@@ -339,7 +339,7 @@ the bodies a step added or moved against the rest (a call made with `delta: true
 others against each other, so it does not replace the full check. A result with a non-empty `unchecked: [...]`, \
 `budget_exceeded: true` or `truncated: true` is incomplete: `count: 0` does not clear those bodies, so check them \
 another way or say which were not checked.\n\n\
-Fix, don't rebuild: `set_parameter` is for user parameters only (letters/digits/_, never dotted Feature.field). To change a feature's field in place, call `call_command` with id `timeline.inspect` (params {feature}) to see its stored keys, then `call_command` with id `timeline.edit` (params {feature, set: {...}}; Cylinder stores radius, Extrude stores extent.distance, Box stores corner/centred), or `parameters.change` on its input \
+Fix, don't rebuild: `set_parameter` is for user parameters only (a feature's field is not a parameter: use `timeline.edit`). To change a feature's field in place, call `call_command` with id `timeline.inspect` (params {feature}) to see its stored keys, then `call_command` with id `timeline.edit` (params {feature, set: {...}}; Cylinder stores radius, Extrude stores extent.distance, Box stores corner/centred), or `parameters.change` on its input \
 (`parameters.list {\"filter\":\"feature\"}` names them); `edit.checkpoint` and `edit.restore_checkpoint` go back exactly.\n\n\
 Python: where you can run Python, the solidcraft package from PyPI (`pip install solidcraft`, then `import solidcraft as sc`) \
 drives these same commands and tools as typed methods; a script with loops or computed positions costs fewer tokens than \

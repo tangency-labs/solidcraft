@@ -361,7 +361,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
         tool(
             "set_parameter",
             "Set a parameter",
-            "Create or change a user parameter (name: letters, digits and _, starting with a letter — never dotted Feature.field; \
+            "Create or change a user parameter (a feature's field such as Cylinder1.diameter is not a parameter: \
              to edit an existing feature's field in the timeline, use execute/call_command with `timeline.edit` `{\"feature\": ..., \"set\": {...}}` after `timeline.inspect`) and re-evaluate the timeline. `value` is a number (mm) or an expression \
              (\"40 mm\", \"width * 2\", \"30 deg\"); `expression` is the same thing under the name the parameters.change command \
              uses. Give one of the two (both only when they agree). Returns the new value, the features recomputed (`recomputed`), the \
@@ -1644,24 +1644,26 @@ fn enrich_command_error(command: &str, params: &Value, error: String) -> String 
                 "{error}; to edit an existing feature in place, use `timeline.edit` with {{\"feature\": <id or name>, \"set\": {{\"extent\": {{\"distance\": <new>}}}}}}"
             );
         }
+        "parameters.change"
+            if error.contains("parameter namespace")
+                || error.contains("parameter path")
+                || error.contains("no parameter")
+                || error.contains("not a valid parameter name") =>
+        {
+            if let Some((feature, field)) = obj
+                .and_then(|o| o.get("name"))
+                .and_then(Value::as_str)
+                .and_then(|n| n.split_once('.'))
+                .filter(|(feature, field)| !feature.is_empty() && !field.is_empty())
+            {
+                return format!(
+                    "{error}; a feature's field (`{field}` on `{feature}`) is not a user parameter — run `timeline.inspect` {{\"feature\": \"{feature}\"}} to see its stored field names and update it with `timeline.edit` {{\"feature\": \"{feature}\", \"set\": {{...}}}} (e.g. Cylinder stores `radius`, Extrude stores `extent: {{\"distance\": ...}}`)"
+                );
+            }
+        }
         _ => {}
     }
     error
-}
-
-/// If `set_parameter` receives a dotted feature field like `Cylinder1.diameter`, strictly reject
-/// and point directly to `timeline.inspect` + `timeline.edit`.
-fn reject_dotted_parameter_name(a: &Map<String, Value>) -> Result<(), String> {
-    if let Some(name) = str_arg(a, "name")
-        && let Some((feature, field)) = name.split_once('.')
-        && !feature.is_empty()
-        && !field.is_empty()
-    {
-        return Err(format!(
-            "`{name}` is not a valid user parameter name (letters, digits and _, starting with a letter). `set_parameter` only edits user parameters; to edit an existing feature's field (`{field}` on `{feature}`), run `timeline.inspect` {{\"feature\": \"{feature}\"}} to see its stored field names and update it with `timeline.edit` {{\"feature\": \"{feature}\", \"set\": {{...}}}} (e.g. Cylinder stores `radius`, Extrude stores `extent: {{\"distance\": ...}}`)"
-        ));
-    }
-    Ok(())
 }
 
 /// When `body_topology` fails with `no body \`...\``, list existing bodies so callers immediately
@@ -2031,7 +2033,6 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
             Ok(result)
         }
         "set_parameter" => {
-            reject_dotted_parameter_name(a)?;
             let mut p = pick(a, &["name", "unit", "comment"]);
             p["expression"] = parameter_value(a)?;
             exec(b, "parameters.change", p)
@@ -2395,7 +2396,6 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
             Ok(("engine.commands".into(), json!({}), (query != CommandQuery::default()).then_some(Narrow::Commands(query))))
         }
         "set_parameter" => {
-            reject_dotted_parameter_name(a)?;
             let mut p = pick(a, &["name", "unit", "comment"]);
             p["expression"] = parameter_value(a)?;
             mapped("parameters.change", p)
@@ -3376,7 +3376,14 @@ fn batch_run(
                 if let Some(failed) = r.get_mut("failed")
                     && let (Some(command), Some(error)) = (failed.get("command").and_then(Value::as_str), failed.get("error").and_then(Value::as_str))
                 {
-                    let error = command_error(command, error.to_string());
+                    let step_params = failed
+                        .get("index")
+                        .and_then(Value::as_u64)
+                        .and_then(|i| usize::try_from(i).ok())
+                        .and_then(|i| steps.get(i))
+                        .and_then(|s| s.get("params"))
+                        .unwrap_or(&Value::Null);
+                    let error = enrich_command_error(command, step_params, command_error(command, error.to_string()));
                     if let Some(failed) = failed.as_object_mut() {
                         failed.insert("error".into(), Value::String(error));
                     }

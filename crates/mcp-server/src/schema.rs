@@ -125,10 +125,44 @@ fn got(v: &Value) -> String {
     format!("{kind} {shown}")
 }
 
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0; b.len() + 1];
+    for (i, ac) in a.chars().enumerate() {
+        curr[0] = i + 1;
+        for (j, &bc) in b.iter().enumerate() {
+            let cost = usize::from(ac != bc);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
+}
+
+fn closest_tool<'a>(defs: &'a [Value], name: &str) -> Option<&'a str> {
+    if name.len() > 64 {
+        return None;
+    }
+    defs.iter()
+        .filter_map(|d| d["name"].as_str())
+        .filter_map(|t| {
+            let d = edit_distance(name, t);
+            (d <= 2).then_some((d, t))
+        })
+        .min_by_key(|&(d, _)| d)
+        .map(|(_, t)| t)
+}
+
 /// Check `args` against tool `name`'s input schema as `defs` list it (top level): unknown tool,
 /// missing required arguments, unknown arguments, type and enum mismatches.
 pub fn check_arguments(defs: &[Value], name: &str, args: &Value) -> Result<(), String> {
     let def = defs.iter().find(|d| d["name"] == name).ok_or_else(|| {
+        if !name.contains('.') && !name.contains(':')
+            && let Some(closest) = closest_tool(defs, name)
+        {
+            return format!("unknown tool `{name}` (did you mean `{closest}`?)");
+        }
         if name.contains('.') || name.contains(':') || name.contains('_') {
             let dotted = if name.contains('.') {
                 name.to_string()
