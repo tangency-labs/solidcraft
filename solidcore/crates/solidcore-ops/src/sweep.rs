@@ -1502,7 +1502,7 @@ pub fn sweep_placed(
     match (body, exact) {
         (Ok(body), _) => {
             if cap {
-                ends_clear(&body)?;
+                ends_clear(&body, profile, &placed)?;
             }
             Ok((body, placed, route))
         }
@@ -1511,21 +1511,32 @@ pub fn sweep_placed(
     }
 }
 
-/// A capped sweep's solid whose faces do not cross (not upstream): no edge of it meets a face
-/// it does not bound away from its own ends (the kernel's
-/// `sweep::sweep_clearance::an_edge_pierces_a_face`, on a copy). A sweep whose path comes back
+/// A capped sweep's solid whose faces do not cross at its ends (not upstream): no edge of an end
+/// section meets a face it shares no vertex with (the kernel's
+/// `sweep::sweep_clearance::an_end_edge_pierces_a_face`, on a copy). A sweep whose path comes back
 /// past its start can carry its start section into the returning tube: its walls cross there,
 /// though each face is sound and its check passes (a disc swept leaning along a path that comes
 /// back behind its start, found by SCX's truth catalogue).
 ///
 /// # Errors
 /// [`Error::Refused`] for faces that cross; the kernel's status.
-fn ends_clear(body: &Body) -> Result<()> {
-    use solidcore::sweep::sweep_clearance::an_edge_pierces_a_face;
+fn ends_clear(body: &Body, profile: &[Curve], placed: &[Affine; 3]) -> Result<()> {
+    use solidcore::sweep::sweep_clearance::an_end_edge_pierces_a_face;
+    let [start, _, end] = placed;
     let inside = read_body("sweep clearance", body, |k, b| {
+        let made = match parse(k, profile) {
+            Ok(c) => c,
+            Err(e) => return Ok(Err(e)),
+        };
         let mut copy = solidcore::topology::brep::p3::brep_copy(k, b)?;
-        an_edge_pierces_a_face(k, &mut copy)
-    })?;
+        Ok(Ok(an_end_edge_pierces_a_face(
+            k,
+            &mut copy,
+            &made.curves,
+            &start.transform(),
+            &end.transform(),
+        )?))
+    })??;
     if inside {
         return Err(Error::Refused {
             operation: "sweep",
@@ -1693,7 +1704,7 @@ pub fn curve_sweep(
         )
     })?;
     if cap {
-        ends_clear(&body)?;
+        ends_clear(&body, profile, &placed)?;
     }
     Ok((body, placed))
 }

@@ -7,7 +7,7 @@
 //!
 //! | Rust | Upstream |
 //! |------|----------|
-//! | [`an_edge_pierces_a_face`] | (none) |
+//! | [`an_end_edge_pierces_a_face`] | (none) |
 //!
 //! Deviations: none (new code). Only edge and face pairs whose boxes overlap are solved
 //! (`intersect::api_intersectors::intersect_curve_face`).
@@ -18,34 +18,151 @@ use crate::query::api_queries::{edge_bounding_box, face_bounding_box};
 use crate::topology::{Brep, EdgeId, FaceId};
 use crate::Result;
 
-/// Whether some edge of `b` meets a face it does not bound at a point farther than `near` from
-/// both its ends (not upstream): `near` twice the solve's own tolerance (it meets within 0.001),
-/// or ten times the body's, whichever is larger. In a solid whose faces do not cross, an edge meets only the
-/// faces it bounds, and a face it shares no edge with at most at its own ends (a vertex they
-/// share); a meeting anywhere else is a face passing through the edge, so the faces cross (a disc
-/// swept leaning along a path that comes back behind its start, its start cap's rim through the
-/// returning tube, found by SCX's truth catalogue). Edge and face pairs whose boxes, widened by
-/// `near`, do not overlap are not solved; a pair whose solve fails decides nothing.
+/// Whether an edge of one of the sweep's end sections (an edge of `b` lying in the plane of the
+/// profile `profile` placed by `start`, or by `end`) meets a face of `b` it shares no vertex with
+/// (not upstream). In a solid whose faces do not cross, an edge meets only faces it bounds or
+/// shares a vertex with, at that vertex; a meeting with any other face is a face passing through
+/// the edge, so the faces cross (a disc swept leaning along a path that comes back behind its
+/// start, its start cap's rim through the returning tube, found by SCX's truth catalogue). Only
+/// the end sections' edges are tested, against the faces whose boxes, widened by the solve's
+/// tolerance, overlap theirs: the faces near an end, cheaply. `false` for a profile that spans no
+/// plane; a pair whose solve fails decides nothing.
 ///
 /// # Errors
 ///
-/// Those of the topology queries, the boxes and the edges' curves; a cancellation of a solve.
-pub fn an_edge_pierces_a_face(k: &Kernel, b: &mut Brep) -> Result<bool> {
+/// Those of the topology queries, the boxes, the curves' evaluations and their copies; a
+/// cancellation of a solve.
+pub fn an_end_edge_pierces_a_face(
+    k: &Kernel,
+    b: &mut Brep,
+    profile: &[crate::curve::curve::Curve],
+    start: &crate::math::Transform,
+    end: &crate::math::Transform,
+) -> Result<bool> {
     let near = (10.0 * b.tolerance()).max(2e-3);
+    let Some((origin, normal)) = profile_plane(k, profile)? else {
+        return Ok(false);
+    };
+    let planes = [start, end].map(|m| {
+        let o = moved(m, origin);
+        let n = moved(m, origin + normal) - o;
+        (o, n)
+    });
     let faces = crate::topology::brep::p1::faces(b, None)?;
-    let mut boxes: Vec<(FaceId, Extent3d)> = Vec::new();
+    let mut boxes: Vec<(FaceId, Extent3d, Vec<crate::topology::VertexId>)> = Vec::new();
     for &f in &faces {
-        boxes.push((f, face_bounding_box(k, b, f, false)?));
+        boxes.push((f, face_bounding_box(k, b, f, false)?, Vec::new()));
     }
     for e in crate::topology::brep::p1::edges(b, None)? {
-        if edge_pierces(k, b, e, &boxes, near)? {
+        let vs: Vec<_> = crate::topology::edge::vertices(b, e, None)?
+            .into_iter()
+            .flatten()
+            .collect();
+        for f in crate::topology::edge::faces(b, e, None)? {
+            if let Some((_, _, fv)) = boxes.iter_mut().find(|(g, _, _)| *g == f) {
+                fv.extend(vs.iter().copied());
+            }
+        }
+    }
+    for e in crate::topology::brep::p1::edges(b, None)? {
+        let Some(c) = crate::topology::edge::create_trimmed_nurbs_curve(k, b, e)? else {
+            continue;
+        };
+        let interval = c.natural_interval();
+        let samples = [0.0, 0.5, 1.0]
+            .map(|f| interval.min() + f * (interval.max() - interval.min()))
+            .map(|t| c.evaluate_point(k, t));
+        let mut points = Vec::new();
+        for p in samples {
+            points.push(p?);
+        }
+        let in_an_end = planes.iter().any(|(o, n)| {
+            let len = n.length();
+            len > 0.0
+                && points
+                    .iter()
+                    .all(|p| ((*p - *o).dot(*n) / len).abs() <= near)
+        });
+        if !in_an_end {
+            continue;
+        }
+        let vs: Vec<_> = crate::topology::edge::vertices(b, e, None)?
+            .into_iter()
+            .flatten()
+            .collect();
+        let others: Vec<(FaceId, Extent3d)> = boxes
+            .iter()
+            .filter(|(_, _, fv)| !fv.iter().any(|v| vs.contains(v)))
+            .map(|(f, bx, _)| (*f, *bx))
+            .collect();
+        if edge_pierces(k, b, e, &others, near)? {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-/// [`an_edge_pierces_a_face`] for edge `e`, against the faces and their boxes.
+/// The plane of `profile` as given: a point on it and its Newell normal over [`STEPS`] steps of
+/// each curve; `None` where it spans none.
+fn profile_plane(
+    k: &Kernel,
+    profile: &[crate::curve::curve::Curve],
+) -> Result<Option<(crate::math::Vec3, crate::math::Vec3)>> {
+    use crate::math::Vec3;
+    let mut n = Vec3::new(0.0, 0.0, 0.0);
+    let mut first = None;
+    for c in profile {
+        let (t0, t1) = stretch(c);
+        let mut prev: Option<Vec3> = None;
+        for i in 0..=STEPS {
+            let t = t0 + (t1 - t0) * (i as f64 / STEPS as f64);
+            let p = c.evaluate_point(k, t)?;
+            first.get_or_insert(p);
+            if let Some(q) = prev {
+                n = n + Vec3::new(
+                    (q.y - p.y) * (q.z + p.z),
+                    (q.z - p.z) * (q.x + p.x),
+                    (q.x - p.x) * (q.y + p.y),
+                );
+            }
+            prev = Some(p);
+        }
+    }
+    let (Some(o), Ok(n)) = (first, n.unitize()) else {
+        return Ok(None);
+    };
+    Ok(Some((o, n)))
+}
+
+/// Points on each profile curve: each curve at this many steps of its parameter.
+const STEPS: usize = 16;
+
+/// A curve's own stretch: an analytic curve's step interval (a line's natural interval is
+/// unbounded), else its natural interval.
+fn stretch(c: &crate::curve::curve::Curve) -> (f64, f64) {
+    use crate::curve::curve::CurveKind;
+    let d = match c.kind() {
+        CurveKind::Line(l) => l.step_interval(),
+        CurveKind::Ellipse(e) => e.step_interval(),
+        CurveKind::Hyperbola(h) => h.step_interval(),
+        CurveKind::Parabola(p) => p.step_interval(),
+        _ => c.natural_interval(),
+    };
+    (d.min(), d.max())
+}
+
+/// `p` moved by the affine map `m` (rows the images of the axes, row 3 the translation).
+fn moved(m: &crate::math::Transform, p: crate::math::Vec3) -> crate::math::Vec3 {
+    let r = |i: usize| m.m.get(i).map_or([0.0; 4], |row| *row);
+    let (x, y, z, t) = (r(0), r(1), r(2), r(3));
+    crate::math::Vec3::new(
+        p.x * x[0] + p.y * y[0] + p.z * z[0] + t[0],
+        p.x * x[1] + p.y * y[1] + p.z * z[1] + t[1],
+        p.x * x[2] + p.y * y[2] + p.z * z[2] + t[2],
+    )
+}
+
+/// Whether edge `e` meets one of `boxes`' faces away from its own ends (farther than `near`).
 fn edge_pierces(
     k: &Kernel,
     b: &mut Brep,
