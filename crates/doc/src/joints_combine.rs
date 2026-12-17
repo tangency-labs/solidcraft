@@ -87,7 +87,7 @@ pub fn place_tool(target: &Mat, tool: &Mat, size: f64, rules: &[PlacementJoint])
     }
     let mut dof = BTreeMap::from([(TARGET, 0), (TOOL, first.joint.kind.dofs().len())]);
     if !closing.is_empty() {
-        loop_dof(&tree, &closing, &asm, &vals, &mut dof);
+        loop_dof(&tree, &closing, &asm, &vals, &mut dof, &[]);
     }
     Ok(ToolPlacement { world, dof: dof.get(&TOOL).copied().unwrap_or(0) })
 }

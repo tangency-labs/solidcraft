@@ -1371,3 +1371,51 @@ fn a_long_stack_free_only_at_its_top_says_so() {
     let free: Vec<&Value> = r["dof"].as_array().unwrap().iter().filter(|d| d["dof"] != json!(0)).collect();
     assert_eq!(free, [&json!({"occurrence": occ(&s, "B7"), "dof": 1})]);
 }
+
+/// A pattern copy is held for placement only: a part on the copy of a sliding seed still moves,
+/// however large the loops elsewhere are.
+#[test]
+fn a_part_on_a_copy_of_a_sliding_part_stays_free_beside_a_long_stack() {
+    let mut s = block_stack(8);
+    constrain(&mut s, "parallel", json!({"occurrence": "B0", "plane": "XZ"}), json!({"occurrence": "B7", "plane": "XZ"}), json!({"flip": true}));
+    let add = |s: &mut Session, name: &str, corner: [i32; 3]| {
+        let made = run(s, "component.create", json!({"name": name}));
+        run(s, "solid.box", json!({"length": 6, "width": 6, "height": 4, "corner": corner}));
+        run(s, "component.activate", json!({"component": "root"}));
+        made["occurrence"].as_u64().unwrap()
+    };
+    let base = add(&mut s, "Base", [100, 0, 0]);
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    let pin = add(&mut s, "Pin", [100, 0, 4]);
+    run(&mut s, "joint.as_built", json!({"a": base, "b": pin, "type": "slider", "at": {"occurrence": base, "point": [103, 3, 4], "z": [0, 0, 1]}}));
+    let pattern = run(&mut s, "solid.pattern.rectangular", json!({"components": ["Pin"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 15}));
+    let copy = pattern["occurrences"][0].as_u64().unwrap();
+    let cap = add(&mut s, "Cap", [115, 0, 8]);
+    run(&mut s, "joint.as_built", json!({"a": copy, "b": cap, "type": "rigid", "at": {"occurrence": copy, "point": [118, 3, 8], "z": [0, 0, 1]}}));
+    let r = run(&mut s, "joint.solve", json!({}));
+    assert!(clean(&r), "{r}");
+    let count = |o: u64| r["dof"].as_array().unwrap().iter().find(|d| d["occurrence"] == json!(o)).map(|d| d["dof"].clone());
+    for o in [pin, copy, cap] {
+        assert_eq!(count(o), Some(json!(1)), "{o}: {r}");
+    }
+}
+
+/// The count was exact up to 64 loop values and not above: seven blocks with rules repeated.
+#[test]
+fn repeated_rules_past_the_exact_count_free_nothing() {
+    for extra in [("distance", "XY"), ("parallel", "XZ")] {
+        let mut s = block_stack(7);
+        let mut r = Value::Null;
+        let pairs: &[(&str, &str)] = if extra.0 == "distance" { &[("B1", "B2"), ("B2", "B3")] } else { &[("B2", "B3")] };
+        for &(a, b) in pairs.iter().chain(&[("B0", "B6")]) {
+            let kind = if a == "B0" { ("parallel", "XZ") } else { extra };
+            let mut p = json!({"flip": true});
+            if kind.0 == "distance" {
+                p["offset"] = json!(10);
+            }
+            r = constrain(&mut s, kind.0, json!({"occurrence": a, "plane": kind.1}), json!({"occurrence": b, "plane": kind.1}), p);
+        }
+        assert!(clean(&r), "{extra:?}: {r}");
+        assert!(r["dof"].as_array().unwrap().iter().all(|d| d["dof"] == json!(0)), "{extra:?}: {r}");
+    }
+}
