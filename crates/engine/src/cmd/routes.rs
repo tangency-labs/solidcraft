@@ -460,7 +460,12 @@ pub(super) fn list(s: &mut Session, _p: &Value) -> Result<Value> {
                             round: anchor.round,
                             direction: anchor.direction.and_then(|d| shown_direction(s, anchor, d)).map(|d| [d.x, d.y, d.z]),
                             slides: anchor.slides,
-                            normal: anchor.normal.and_then(|d| shown_direction(s, anchor, d)).map(|d| [d.x, d.y, d.z]),
+                            // A round route reads no normals: one kept from a ribbon it was stays saved, unlisted.
+                            normal: anchor
+                                .normal
+                                .filter(|_| route.section.is_some())
+                                .and_then(|d| shown_direction(s, anchor, d))
+                                .map(|d| [d.x, d.y, d.z]),
                         },
                         Err(broken) => RouteAnchorShown::Broken { anchor: i, reason: broken.reason() },
                     })

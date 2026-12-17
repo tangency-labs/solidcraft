@@ -51,6 +51,11 @@ pub enum RibbonRefused {
         /// The hold's place in the list given.
         hold: usize,
     },
+    /// Two holds at one place along the path hold the face two different ways.
+    Conflicting {
+        /// The later hold's place in the list given.
+        hold: usize,
+    },
 }
 
 /// How one arc bends the ribbon.
@@ -178,7 +183,10 @@ fn path_frames(path: &[PathSpan]) -> Result<(Vec<f64>, Vec<Vec3>), RibbonRefused
             return Err(RibbonRefused::Invalid);
         }
         let length = seg.length().ok_or(RibbonRefused::Invalid)?;
-        let (start, end) = seg.tangents().ok_or(RibbonRefused::Invalid)?;
+        // The directions of travel at the ends: an arc turning the negative way about its axis
+        // runs backwards round it, which `along` reads and `tangents` does not.
+        let (_, start) = seg.along(0.0).ok_or(RibbonRefused::Invalid)?;
+        let (_, end) = seg.along(1.0).ok_or(RibbonRefused::Invalid)?;
         if !(length > 0.0 && length.is_finite()) {
             return Err(RibbonRefused::Invalid);
         }
@@ -280,10 +288,22 @@ pub fn lay(path: &[PathSpan], holds: &[Hold]) -> Result<Lay, RibbonRefused> {
         }
         before = Some(pin.1);
     }
+    // Two holds at one place must agree: the face cannot turn over no length.
+    let here = 1e-9 * joints.last().copied().unwrap_or(0.0).max(1.0);
+    for w in resolved.windows(2) {
+        match *w {
+            [(a, ra, from), (b, rb, to)]
+                if from != to && b - a <= here && (rb - ra).abs() > 1e-9 =>
+            {
+                return Err(RibbonRefused::Conflicting { hold: to });
+            }
+            _ => {}
+        }
+    }
     let twists = resolved
         .windows(2)
         .filter_map(|w| match *w {
-            [(a, ra, from), (b, rb, to)] if from != to => Some(Twist {
+            [(a, ra, from), (b, rb, to)] if from != to && b - a > here => Some(Twist {
                 from,
                 to,
                 angle: rb - ra,
@@ -388,11 +408,13 @@ impl Lay {
     /// Stations along the path for a body whose section is carried between them by the path's
     /// rotation-minimising frame: at both ends and wherever the roll is held, and between those
     /// as many more, evenly spaced, as keep the roll's change between neighbours at most `step`
-    /// radians (above 0). Where the roll does not change, two stations stand for the whole
-    /// stretch.
+    /// radians and their distance at most `spacing` mm (each above 0). A loft that interpolates
+    /// its sections as one smooth law bends a held stretch towards the twist beside it when the
+    /// stretch is spanned by few sections; evenly spaced ones keep that within the law's local
+    /// overshoot.
     #[must_use]
-    pub fn stations(&self, step: f64) -> Option<Vec<Station>> {
-        if !(step > 0.0 && step.is_finite()) {
+    pub fn stations(&self, step: f64, spacing: f64) -> Option<Vec<Station>> {
+        if !(step > 0.0 && step.is_finite() && spacing > 0.0 && spacing.is_finite()) {
             return None;
         }
         let length = self.length();
@@ -408,9 +430,8 @@ impl Lay {
         let mut out = Vec::new();
         for w in marks.windows(2) {
             let [a, b] = *w else { continue };
-            let pieces = ((self.roll(b) - self.roll(a)).abs() / step)
-                .ceil()
-                .clamp(1.0, 1e6) as usize;
+            let turned = (self.roll(b) - self.roll(a)).abs() / step;
+            let pieces = turned.max((b - a) / spacing).ceil().clamp(1.0, 1e6) as usize;
             for k in 0..pieces {
                 out.push(self.station_at(a + (b - a) * k as f64 / pieces as f64)?);
             }
@@ -593,7 +614,71 @@ mod tests {
             "{quarter:?}"
         );
         // 10° stations: 9 pieces and both ends.
-        assert_eq!(lay.stations(PI / 18.0).unwrap().len(), 10);
+        assert_eq!(lay.stations(PI / 18.0, 100.0).unwrap().len(), 10);
+        // At most 2 mm apart: 20 pieces.
+        assert_eq!(lay.stations(PI / 18.0, 2.0).unwrap().len(), 21);
+    }
+
+    /// A quarter circle turning the negative way about +Z from +X, then a line along -X: the
+    /// same path as the arc turning the positive way about -Z. Both lay alike, the joint read in
+    /// the direction of travel.
+    #[test]
+    fn an_arc_turning_the_negative_way_lays_as_its_mirror_axis_does() {
+        let end = Vec3::new(0.0, -1.0, 0.0) * R;
+        let line = PathSpan::Line {
+            a: end,
+            b: end + Vec3::new(-20.0, 0.0, 0.0),
+        };
+        let hold = [Hold::Joint {
+            span: 0,
+            normal: Vec3::Z,
+        }];
+        let start = Vec3::new(R, 0.0, 0.0);
+        let negative = [
+            PathSpan::Arc {
+                a: start,
+                center: Vec3::ZERO,
+                axis: Vec3::Z,
+                angle: -FRAC_PI_2,
+            },
+            line,
+        ];
+        let mirrored = [
+            PathSpan::Arc {
+                a: start,
+                center: Vec3::ZERO,
+                axis: Vec3::Z * -1.0,
+                angle: FRAC_PI_2,
+            },
+            line,
+        ];
+        let (a, b) = (
+            lay(&negative, &hold).unwrap(),
+            lay(&mirrored, &hold).unwrap(),
+        );
+        let (sa, sb) = (a.station(1, 1.0).unwrap(), b.station(1, 1.0).unwrap());
+        assert!(len3(sa.normal - sb.normal) < 1e-9, "{sa:?} {sb:?}");
+        assert!(close(sa.tangent.x, -1.0), "{sa:?}");
+    }
+
+    /// Two holds at one place: agreeing ones lay with no twist, disagreeing ones are refused.
+    #[test]
+    fn holds_at_one_place_must_agree() {
+        let path = [PathSpan::Line {
+            a: Vec3::ZERO,
+            b: Vec3::new(40.0, 0.0, 0.0),
+        }];
+        let at = |normal| Hold::Joint { span: 0, normal };
+        let end = Hold::Joint {
+            span: 1,
+            normal: Vec3::Y,
+        };
+        assert_eq!(
+            lay(&path, &[at(Vec3::Z), at(Vec3::Y), end]),
+            Err(RibbonRefused::Conflicting { hold: 1 })
+        );
+        let agreeing = lay(&path, &[at(Vec3::Z), at(Vec3::Z * 2.0), end]).unwrap();
+        assert_eq!(agreeing.twists.len(), 1, "{:?}", agreeing.twists);
     }
 
     #[test]

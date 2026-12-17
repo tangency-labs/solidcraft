@@ -6101,6 +6101,47 @@ fn a_ribbon_route_refuses_what_a_flat_cable_does_not_have() {
     let listed = run(&mut s, "route.list", json!({}));
     assert_eq!(listed["routes"][1]["section"], Value::Null, "{listed}");
     assert_eq!(listed["routes"][1]["od"], json!(2.0), "{listed}");
+    // ...and its listing gives no normal back, so the listed anchors make a round route again.
+    assert_eq!(listed["routes"][1]["anchors"][0]["normal"], Value::Null, "{listed}");
+    let again: Vec<Value> = listed["routes"][1]["anchors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| json!({"occurrence": a["path"], "point": a["at"], "normal": a["normal"]}))
+        .collect();
+    run(&mut s, "route.edit", json!({"route": made["route"], "anchors": again}));
+    // The clearance checks sweep a round cable: a ribbon's width would go unchecked.
+    for key in ["against", "solved_against"] {
+        let mut p = json!({"route": "Along", "od": 1, "joint": "Hinge", "from": 0, "to": 90});
+        p[key] = json!(["Lid"]);
+        let e = refused(&mut s, "route.check", p);
+        assert!(e.contains(&format!("`{key}` checks a round cable")), "{e}");
+    }
+}
+
+/// A ribbon held flat for 100 mm, turned 5° over the next 1 mm and held so for 100 mm more: its
+/// body lofts through sections, and the first stretch keeps its 4 × 1 section, not bent towards
+/// the twist beside it.
+#[test]
+fn a_ribbons_held_stretch_keeps_its_section_beside_a_short_twist() {
+    let mut s = lid();
+    let turned = [0.0, -(5f64.to_radians().det_sin()), 5f64.to_radians().det_cos()];
+    let anchors = json!([
+        {"occurrence": "root", "point": [0, 0, 0], "normal": [0, 0, 1]},
+        {"occurrence": "root", "point": [100, 0, 0], "normal": [0, 0, 1]},
+        {"occurrence": "root", "point": [101, 0, 0], "normal": turned},
+        {"occurrence": "root", "point": [201, 0, 0], "normal": turned}
+    ]);
+    run(&mut s, "route.create", json!({"name": "Held", "anchors": anchors, "section": {"kind": "ribbon", "width": 4, "thickness": 1}}));
+    run(&mut s, "route.body", json!({"route": "Held", "body_name": "Cable"}));
+    let m = crate::kernel::measure(&s.model.state().body("Cable").unwrap().body).unwrap();
+    assert!((m.volume - 804.0).abs() < 0.005 * 804.0, "volume {}", m.volume);
+    // Around x = 50 the section is 4 wide in Y and 1 thick in Z, centred on the axis.
+    let mesh = s.model.state().body("Cable").unwrap().mesh();
+    let middle: Vec<Vec3> = mesh.positions.iter().copied().filter(|p| (p.x - 50.0).abs() < 25.0).collect();
+    let reach_y = middle.iter().map(|p| p.y.abs()).fold(0.0, f64::max);
+    let reach_z = middle.iter().map(|p| p.z.abs()).fold(0.0, f64::max);
+    assert!(!middle.is_empty() && (reach_y - 2.0).abs() < 0.02 && (reach_z - 0.5).abs() < 0.02, "{reach_y} {reach_z}");
 }
 
 #[test]

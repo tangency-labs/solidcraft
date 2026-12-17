@@ -101,6 +101,10 @@ fn laid_ribbon(route: &CableRoute, placed: &[(Vec3, Option<Vec3>)], normals: &[O
             "anchor {} of cable route `{name}` has a `normal` along the route there: a ribbon's face looks across it",
             anchor + 1
         ))),
+        Err(RibbonLaidError::Conflicting { anchor }) => Err(invalid(format!(
+            "anchor {} of cable route `{name}` sits where the anchor before it does, and its `normal` holds the ribbon's face another way",
+            anchor + 1
+        ))),
     }
 }
 
@@ -118,7 +122,18 @@ pub fn swept_ribbon_body(path: &[kernel::PathSeg], lay: &Lay, width: f64, thickn
         let first = lay.station(0, 0.0).ok_or_else(|| invalid("the cable has no length"))?;
         return Ok(kernel::sweep(&plane(&first), &Region2 { outer: rectangle, holes: Vec::new() }, path)?);
     }
-    let stations = lay.stations(RIBBON_SECTION_TURN).ok_or_else(|| invalid("the ribbon's sections"))?;
+    // Sections evenly spaced along the whole ribbon, as closely as the loft takes them: the loft
+    // interpolates them as one smooth law, and a held stretch spanned by few sections would bend
+    // towards the twist beside it.
+    let length = lay.length();
+    let mut spacing = length / (RIBBON_SECTIONS - 10) as f64;
+    let stations = loop {
+        let stations = lay.stations(RIBBON_SECTION_TURN, spacing).ok_or_else(|| invalid("the ribbon's sections"))?;
+        if stations.len() <= RIBBON_SECTIONS || spacing >= length {
+            break stations;
+        }
+        spacing *= 1.25;
+    };
     if stations.len() > RIBBON_SECTIONS {
         return Err(invalid(format!(
             "it twists through more than {RIBBON_SECTIONS} sections ({}): hold its face at fewer anchors, or with less twist between them",

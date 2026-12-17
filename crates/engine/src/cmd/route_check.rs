@@ -239,6 +239,13 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
             super::routes::saved_anchor_at(&t, route, i, anchor, cmd)?;
         }
     }
+    // The clearance checks sweep a round tube or body of `od`: a flat cable's width would go
+    // unchecked, and a part it crosses could pass as clear.
+    if saved.is_some_and(|route| route.section.is_some())
+        && let Some(key) = ["against", "solved_against"].into_iter().find(|key| p.get(*key).is_some())
+    {
+        return Err(bad(cmd, format!("`{key}` checks a round cable: a flat (ribbon) route's clearance is not checked yet")));
+    }
 
     let model_keys = params.motion.study.is_some()
         && params.motion.joint.is_none()
@@ -981,6 +988,9 @@ fn ribbon_reply(section: RouteSection, sampled: &[Vec<Vec3>], normals: &[Vec<Opt
                     RibbonLaidError::Laid(_) => "the route's rounded corners do not fit on its spans".to_string(),
                     RibbonLaidError::Unheld => "nothing holds the ribbon's face: give an anchor its `normal`, or round a corner".to_string(),
                     RibbonLaidError::AlongPath { anchor } => format!("anchor {anchor}'s `normal` runs along the route"),
+                    RibbonLaidError::Conflicting { anchor } => {
+                        format!("anchor {anchor}'s `normal` holds the face another way than the anchor at the same place before it")
+                    }
                 };
                 unlaid.push(RouteRibbonUnlaid { sample, reason });
                 continue;

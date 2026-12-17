@@ -410,8 +410,14 @@ fn laid_path(pose: &[Vec3], corners: &[(usize, f64)], split: bool) -> Result<(Ve
             line_to(&mut out, from, arc.from);
             // The corner's arc: leaving where it meets the incoming span, along it, to where it meets
             // the outgoing one.
-            places.push(AnchorPlace::Arc(out.len()));
-            out.push(cad_geom::arc_fit::arc_leaving(arc.from, arc.along, arc.to));
+            // A turn too shallow for an arc comes back as a line: the anchor is then a joint, at
+            // the line's start.
+            let span = cad_geom::arc_fit::arc_leaving(arc.from, arc.along, arc.to);
+            places.push(match span {
+                shape::PathSpan::Arc { .. } => AnchorPlace::Arc(out.len()),
+                _ => AnchorPlace::Joint(out.len()),
+            });
+            out.push(span);
             from = arc.to;
             continue;
         }
@@ -443,6 +449,8 @@ pub enum RibbonLaidError {
     Unheld,
     /// Anchor `anchor`'s normal runs along the route there.
     AlongPath { anchor: usize },
+    /// Anchor `anchor` holds the face another way than a hold at the same place before it.
+    Conflicting { anchor: usize },
 }
 
 /// A flat cable laid along the route through `pose` as [`laid_arcs`] lays it, split at every
@@ -469,6 +477,7 @@ pub fn laid_ribbon(pose: &[Vec3], corners: &[(usize, f64)], normals: &[Option<Ve
     let lay = lay(&path, &holds).map_err(|e| match e {
         RibbonRefused::Unheld => RibbonLaidError::Unheld,
         RibbonRefused::AlongPath { hold } => RibbonLaidError::AlongPath { anchor: anchors.get(hold).copied().unwrap_or(0) },
+        RibbonRefused::Conflicting { hold } => RibbonLaidError::Conflicting { anchor: anchors.get(hold).copied().unwrap_or(0) },
         RibbonRefused::Invalid => RibbonLaidError::Laid(LaidError::Invalid),
     })?;
     let arcs = places
@@ -880,6 +889,17 @@ mod tests {
         let tight = [Vec3::ZERO, Vec3::new(5.0, 0.0, 0.0), Vec3::new(5.0, 5.0, 0.0)];
         assert!(matches!(laid_arcs(&tight, &[(1, 10.0)]), Err(LaidError::Rounding(RoundedOutcome::Short { .. }))));
         assert!(matches!(laid_arcs(&[Vec3::ZERO], &[]), Err(LaidError::Invalid)));
+    }
+
+    /// A rounded corner turned too little for an arc is laid as a line, and a flat cable across it
+    /// holds its face at that joint instead of refusing an arc hold on a line.
+    #[test]
+    fn a_ribbon_lays_across_a_corner_too_shallow_for_an_arc() {
+        let pose = [Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(20.0, 1e-8, 0.0)];
+        let z = Some(Vec3::new(0.0, 0.0, 1.0));
+        let laid = super::laid_ribbon(&pose, &[(1, 1000.0)], &[z, None, z]).unwrap();
+        assert!(laid.arcs.is_empty() && laid.lay.bends.is_empty(), "{:?}", laid.path);
+        assert!(!laid.lay.twisted());
     }
 
     #[test]
