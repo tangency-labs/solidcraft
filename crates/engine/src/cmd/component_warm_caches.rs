@@ -313,7 +313,7 @@ fn write_updated_caches(
         }
     })?;
     if let Some(after) = stamp {
-        solidcraft_io::design_lock::note_cache_rewrite(bytes, after);
+        solidcraft_io::design_lock::note_cache_rewrite(abs, bytes, after);
     }
     Ok(true)
 }

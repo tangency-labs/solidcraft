@@ -245,3 +245,33 @@ fn a_design_with_a_very_long_name_is_locked() {
     assert!(lock_path(&a).file_name().unwrap().len() <= 255);
     assert_eq!(lock_path(Path::new("plate.sc")), Path::new(".~plate.sc.lock"));
 }
+
+#[test]
+fn cache_rewrites_keep_identical_content_files_distinct_by_path() {
+    let dir = folder();
+    let a = dir.path().join("a.sc");
+    let b = dir.path().join("b.sc");
+    let before = b"same initial container bytes";
+    std::fs::write(&a, before).unwrap();
+    std::fs::write(&b, before).unwrap();
+
+    let known_a = stamp(&a.to_string_lossy()).unwrap().with_bytes(before);
+    let known_b = stamp(&b.to_string_lossy()).unwrap().with_bytes(before);
+
+    let after_a_bytes = b"warmed copy A with extra cache payload";
+    let after_b_bytes = b"warmed copy B with different cache payload";
+    std::fs::write(&a, after_a_bytes).unwrap();
+    std::fs::write(&b, after_b_bytes).unwrap();
+
+    let after_a = stamp(&a.to_string_lossy()).unwrap().with_bytes(after_a_bytes);
+    let after_b = stamp(&b.to_string_lossy()).unwrap().with_bytes(after_b_bytes);
+
+    note_cache_rewrite(&a, before, after_a);
+    note_cache_rewrite(&b, before, after_b);
+
+    assert!(!changed_since(&a.to_string_lossy(), &known_a), "warming b with same initial bytes must not evict a's cache rewrite");
+    assert!(!changed_since(&b.to_string_lossy(), &known_b), "b's own cache rewrite must stay tracked");
+
+    std::fs::write(&a, b"external edit after cache warm").unwrap();
+    assert!(changed_since(&a.to_string_lossy(), &known_a), "external edit after cache warm must still be detected");
+}
