@@ -908,6 +908,7 @@ mod tests {
         assert_eq!(Locale::for_language("de").diagnostic(&format!("{prefix}{english}")), format!("{prefix}{german}"));
     }
 
+    /// #33826: Starting Parallel with a preselected pair shows the localized refusal.
     #[test]
     fn parallel_refuses_preselected_curves_in_the_ui_language() {
         use serde_json::json as params;
@@ -929,6 +930,7 @@ mod tests {
         }
     }
 
+    /// #33826: Both refusal variants show the command label once in Arabic and Hebrew.
     #[test]
     fn parallel_refusals_show_one_command_label_in_arabic_and_hebrew() {
         install();

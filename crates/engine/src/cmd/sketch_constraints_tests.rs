@@ -67,6 +67,7 @@ fn concentric_centres_a_circle_or_arc_on_a_point_in_either_order() {
     }
 }
 
+/// #33826: Parallel explains when two round curves can use Equal.
 #[test]
 fn parallel_explains_which_curves_can_use_equal() {
     let mut s = new_sketch();
