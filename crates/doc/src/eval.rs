@@ -7405,11 +7405,7 @@ impl Feature {
                         return None;
                     }
                     thread_target_bodies(doc, st, &self.kind).ok()??;
-                    let mut read: Vec<usize> =
-                        target_bodies.iter().map(|n| st.bodies.iter().position(|b| b.name == n.as_ref())).collect::<Option<_>>()?;
-                    read.sort_unstable();
-                    read.dedup();
-                    return bodies(with_overlapping_bodies(st, read, |prev| thread_naming_box(self, prev))?);
+                    return bodies(thread_search(st, self, target_bodies)?.1.to_vec());
                 }
                 if !no_face_names(self) {
                     return None;
@@ -7998,12 +7994,69 @@ fn with_overlapping_bodies(
     Some(read)
 }
 
+/// What a thread's search for the bodies beside it found ([`thread_search`]), with what it was
+/// made from.
+struct ThreadSearch {
+    resized: bool,
+    designation: Option<String>,
+    targets: Vec<usize>,
+    /// Each body of the state searched, by name and identity: the search measures their boxes.
+    bodies: Vec<(String, kernel::WeakBodyIdentity)>,
+    read: Arc<[usize]>,
+}
+
+thread_local! {
+    /// The last search of each modelled thread, by feature. The search measures every body of the
+    /// state against the thread's box, and a thread asks for it when it is fingerprinted, when it is
+    /// keyed, and when its placements are read: made again each time, a design with a thread for
+    /// each screw cost its threads times its bodies on every evaluation, one served from the cache
+    /// as well.
+    static THREAD_SEARCHES: std::cell::RefCell<std::collections::HashMap<u64, ThreadSearch>> = std::cell::RefCell::default();
+}
+
+/// The bodies a modelled thread with `targets` reads in `st`: the indices of the targets, and the
+/// indices of those and of every other non-mesh body standing in the box its face naming looks at
+/// ([`with_overlapping_bodies`]), both in order; `None` when a target is missing or a box can't be
+/// told. Worked out once for the same thread over the same bodies.
+fn thread_search(st: &ModelState, f: &Feature, targets: &[crate::names::BodyName]) -> Option<(Vec<usize>, Arc<[usize]>)> {
+    let mut read: Vec<usize> = targets.iter().map(|n| st.bodies.iter().position(|b| b.name == n.as_ref())).collect::<Option<_>>()?;
+    read.sort_unstable();
+    read.dedup();
+    // What the box depends on besides the bodies ([`thread_naming_box`]).
+    let (resized, designation) = match &f.kind {
+        FeatureKind::Thread { designation, modeled: true, face_as_drawn: false, .. } => (true, designation.clone()),
+        _ => (false, None),
+    };
+    let found = THREAD_SEARCHES.with(|searches| {
+        let searches = searches.borrow();
+        let s = searches.get(&f.id)?;
+        let same = s.resized == resized
+            && s.designation == designation
+            && s.targets == read
+            && s.bodies.len() == st.bodies.len()
+            && s.bodies.iter().zip(&st.bodies).all(|((name, identity), b)| *name == b.name && identity.matches(&b.body));
+        same.then(|| s.read.clone())
+    });
+    if let Some(all) = found {
+        return Some((read, all));
+    }
+    let all: Arc<[usize]> = with_overlapping_bodies(st, read.clone(), |prev| thread_naming_box(f, prev))?.into();
+    THREAD_SEARCHES.with(|searches| {
+        let mut searches = searches.borrow_mut();
+        if searches.len() >= 4096 {
+            searches.clear();
+        }
+        let bodies = st.bodies.iter().map(|b| (b.name.clone(), b.body.weak_identity())).collect();
+        searches.insert(f.id, ThreadSearch { resized, designation, targets: read.clone(), bodies, read: all.clone() });
+    });
+    Some((read, all))
+}
+
 /// The names of the bodies other than a thread's `targets` that stand in the box its face naming
 /// looks at (see [`with_overlapping_bodies`]); `None` when a target is missing or a box can't be told.
 fn thread_neighbours(st: &ModelState, f: &Feature, targets: &[crate::names::BodyName]) -> Option<Vec<String>> {
-    let read: Vec<usize> = targets.iter().map(|n| st.bodies.iter().position(|b| b.name == n.as_ref())).collect::<Option<_>>()?;
-    let all = with_overlapping_bodies(st, read.clone(), |prev| thread_naming_box(f, prev))?;
-    Some(all.into_iter().filter(|j| !read.contains(j)).filter_map(|j| st.bodies.get(j).map(|b| b.name.clone())).collect())
+    let (read, all) = thread_search(st, f, targets)?;
+    Some(all.iter().filter(|j| !read.contains(j)).filter_map(|&j| st.bodies.get(j).map(|b| b.name.clone())).collect())
 }
 
 /// Whether every unread non-mesh body in `bodies` is strictly outside every box in `clear_of`.

@@ -19301,3 +19301,43 @@ fn a_drive_to_a_pose_the_cache_serves_measures_no_thread_neighbours_again() {
         assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold_model(&doc)), "deg={deg}");
     }
 }
+
+/// What is kept of a thread's neighbour search is what the search finds afresh, for the bodies it
+/// was made for and for the bodies after they change: so the keys a thread is read by (its reads
+/// and its placement digest) are the ones the search gave before it was kept.
+#[test]
+fn a_kept_neighbour_search_is_the_search_made_afresh() {
+    use super::{thread_naming_box, thread_search, with_overlapping_bodies};
+    let search_matches = |model: &Model, doc: &Document| -> usize {
+        let mut checked = 0;
+        for r in &model.results {
+            let Some(f) = doc.feature(r.id) else { continue };
+            let FeatureKind::Thread { target_bodies, modeled: true, .. } = &f.kind else { continue };
+            let mut read: Vec<usize> = target_bodies.iter().map(|n| r.state.bodies.iter().position(|b| b.name == n.as_ref()).unwrap()).collect();
+            read.sort_unstable();
+            read.dedup();
+            let fresh = with_overlapping_bodies(&r.state, read.clone(), |prev| thread_naming_box(f, prev));
+            let (first_read, first) = thread_search(&r.state, f, target_bodies).unwrap();
+            let (again_read, again) = thread_search(&r.state, f, target_bodies).unwrap();
+            assert_eq!(fresh.as_deref(), Some(&first[..]), "{}", f.name);
+            assert_eq!(&first[..], &again[..], "{}", f.name);
+            assert_eq!((&first_read, &again_read), (&read, &read));
+            checked += 1;
+        }
+        checked
+    };
+    let doc = many_screws_design(3);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert_eq!(search_matches(&model, &doc), 6);
+    // The plates the screws stand in thinner, a pad moved: the bodies change, the names stay.
+    let mut edited = doc.clone();
+    let plate = edited.features.iter().find(|f| f.body_names.iter().any(|n| n == "SPlate0")).map(|f| f.id).unwrap();
+    if let FeatureKind::Box { height, .. } = &mut edited.feature_mut(plate).unwrap().kind {
+        *height = "1".into();
+    }
+    model.evaluate(&edited);
+    assert_eq!(search_matches(&model, &edited), 6);
+    model.evaluate(&doc);
+    assert_eq!(search_matches(&model, &doc), 6);
+}
