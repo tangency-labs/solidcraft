@@ -1,0 +1,1 @@
+make: the check of an extruded arc allows for the rounding of its coordinates, so a body with a small corner round far from the origin is valid and no longer refused (#34254)
