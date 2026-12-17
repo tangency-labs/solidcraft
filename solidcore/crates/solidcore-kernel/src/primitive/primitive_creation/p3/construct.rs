@@ -255,6 +255,93 @@ fn integrated_centroid(a: &mut impl PrimitiveAccess, face: FaceRef) -> Result<Po
     .1)
 }
 
+/// The closed loop `composite` (one curve) started again at its point nearest the start of
+/// `previous` (not upstream): the curve cut there and its two pieces joined the other way
+/// round, the same points in the same order. `None` where its own start is already that point
+/// to `tol` (it is kept as it is) or the nearest point is not found. The nearest point is the
+/// best of 64 even steps of the parameter, refined by golden-section search between that
+/// step's neighbours.
+///
+/// # Errors
+///
+/// Those of the joins, the evaluations and the trims.
+fn restarted_nearest(
+    k: &crate::kernel::Kernel,
+    composite: &CompositeCurve,
+    previous: &BSplineCurve,
+    tol: f64,
+) -> Result<Option<CompositeCurve>> {
+    const STEPS: usize = 64;
+    let joined = composite.clone().make_composite_nurb()?;
+    let domain = joined.natural_interval();
+    let (lo, hi) = (domain.min(), domain.max());
+    let width = hi - lo;
+    if !(width.is_finite() && width > 0.0) {
+        return Ok(None);
+    }
+    let target = previous.evaluate_point(previous.natural_interval().min())?;
+    let gap = |t: f64| -> Result<f64> { Ok((joined.evaluate_point(t)? - target).length()) };
+    let mut best = (gap(lo)?, 0usize);
+    for i in 1..STEPS {
+        let d = gap(lo + width * (i as f64 / STEPS as f64))?;
+        if d < best.0 {
+            best = (d, i);
+        }
+    }
+    let step = width / STEPS as f64;
+    let centre = lo + step * best.1 as f64;
+    let (mut x0, mut x1) = (centre - step, centre + step);
+    // a bracket past either end wraps round the closed curve
+    let wrap = |t: f64| {
+        if t < lo {
+            t + width
+        } else if t > hi {
+            t - width
+        } else {
+            t
+        }
+    };
+    let phi = 0.5 * (5.0_f64.sqrt() - 1.0);
+    for _ in 0..80 {
+        let (m0, m1) = (x1 - phi * (x1 - x0), x0 + phi * (x1 - x0));
+        if gap(wrap(m0))? <= gap(wrap(m1))? {
+            x1 = m1;
+        } else {
+            x0 = m0;
+        }
+    }
+    let t = wrap(0.5 * (x0 + x1));
+    let start_gap = gap(lo)?.min(gap(hi)?);
+    if !(gap(t)? + tol < start_gap) {
+        return Ok(None);
+    }
+    let edge = width * 1e-9;
+    if t <= lo + edge || t >= hi - edge {
+        return Ok(None);
+    }
+    let whole = Curve::from(joined);
+    let piece = |from: f64, to: f64| -> Result<Curve> {
+        let mut c = whole.copy(k)?;
+        c.trim(
+            k,
+            &mut crate::geom::extent1d::Extent1d::from_min_max(from, to),
+            crate::nurbs::b_spline_curve_n_lib::TrimMode::Notify,
+        )?;
+        Ok(c)
+    };
+    let mut pieces = vec![piece(t, hi)?, piece(lo, t)?];
+    let mut at = lo;
+    for p in &mut pieces {
+        let interval = p.natural_interval();
+        let next = at + interval.max() - interval.min();
+        p.edit_parameterization(k, &crate::geom::extent1d::Extent1d::from_min_max(at, next))?;
+        at = next;
+    }
+    Ok(Some(CompositeCurve::with_curves(
+        3, pieces, true, None, None,
+    )?))
+}
+
 /// Carry the winding through a turn before joining the section's constituent curves.
 /// Reorder the edge provenance with the curves, so skin history follows the new seam.
 fn align_section_loop(
@@ -1010,26 +1097,19 @@ impl PrimitiveCreation {
                     // circle) has no corner to pair: where it starts is only where its curve was
                     // drawn from. Started elsewhere than the loop before, its wall would twist
                     // (a bore between two circles drawn from +x and +y, found by SCX's truth
-                    // catalogue), so its start moves to the one nearest the loop before's, as
-                    // on a turned section. A loop started where the one before is keeps its
-                    // curve as it is.
+                    // catalogue), so it is started again
+                    // at the point of its curve nearest the loop before's start
+                    // (`restarted_nearest`). A loop started there already keeps its curve as it
+                    // is.
                     if let Some(previous) = previous_loops.get(j) {
-                        let (mut moved, mut moved_edges) = (composite.clone(), edges.clone());
-                        align_section_loop(
-                            a.kernel(brep)?,
-                            &mut moved,
-                            &mut moved_edges,
-                            previous,
-                            false,
-                        )?;
                         let tol = a.brep(brep)?.tolerance();
-                        let start = |c: &CompositeCurve| -> Result<Point3> {
-                            let joined = c.clone().make_composite_nurb()?;
-                            joined.evaluate_point(joined.natural_interval().min())
-                        };
-                        if (start(&moved)? - start(&composite)?).length() > tol {
+                        if let Some(moved) =
+                            restarted_nearest(a.kernel(brep)?, &composite, previous, tol)?
+                        {
                             composite = moved;
-                            edges = moved_edges;
+                            if let Some(&edge) = edges.first() {
+                                edges = vec![edge; composite.num_segments()];
+                            }
                         }
                     }
                 }
