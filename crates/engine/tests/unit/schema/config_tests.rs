@@ -26,7 +26,7 @@ fn configured(s: &mut Session) {
 #[test]
 fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<ConfigTableParams>(), &[]);
-    assert_keys(input_schema_for::<ConfigRowParams>(), &["row"]);
+    assert_keys(input_schema_for::<ConfigRowParams>(), &["refuse_failures", "row"]);
     assert_keys(
         input_schema_for::<ConfigConfigureParams>(),
         &["appearances", "component_appearances", "face_appearances", "features", "folders", "joints", "materials", "params"],
@@ -305,4 +305,36 @@ fn table_edits_reply_with_the_table() {
     assert_eq!(r["rules"].as_array().map(Vec::len), Some(1), "{r}");
     edit("config.row", json!({"name": "Default", "valuse": {"W": "12 mm"}}), true);
     edit("config.column", json!({"param": "W", "delet": true}), true);
+}
+
+#[test]
+fn configuration_short_replies_match_their_contracts() {
+    use crate::schema::config::{ConfigActivateParams, ConfigActivationOutput, ConfigTableOutput, ConfigTableReadParams};
+
+    assert_keys(input_schema_for::<ConfigTableReadParams>(), &["reply"]);
+    assert_keys(input_schema_for::<ConfigActivateParams>(), &["refuse_failures", "reply", "row"]);
+    for reply in ["full", "short"] {
+        for (schema, params) in [
+            (input_schema_for::<ConfigTableReadParams>(), json!({"reply":reply})),
+            (input_schema_for::<ConfigActivateParams>(), json!({"row":"Big","reply":reply})),
+        ] {
+            assert!(conforms(schema.as_value(), schema.as_value(), &params), "{params}: {}", schema.as_value());
+        }
+    }
+    let mut s = crate::schema::tests::session_at(ParamCheck::Strict);
+    configured(&mut s);
+    for (command, params, schema) in [
+        ("config.table", json!({"reply":"short"}), output_schema_for::<ConfigTableOutput>()),
+        ("config.activate", json!({"row":"Big","reply":"short"}), output_schema_for::<ConfigActivationOutput>()),
+        ("config.table", json!({}), output_schema_for::<ConfigTableOutput>()),
+        ("config.activate", json!({"row":"Default"}), output_schema_for::<ConfigActivationOutput>()),
+    ] {
+        let reply = run(&mut s, command, params);
+        assert!(conforms(schema.as_value(), schema.as_value(), &reply), "{command}: {reply} does not match {}", schema.as_value());
+        assert!(reply.get("param_warnings").is_none());
+    }
+    for reply in [json!(false), json!(1), json!([]), json!({}), json!("brief")] {
+        assert!(serde_json::from_value::<ConfigTableReadParams>(json!({"reply":reply})).is_err());
+        assert!(serde_json::from_value::<ConfigActivateParams>(json!({"row":"Big","reply":reply})).is_err());
+    }
 }

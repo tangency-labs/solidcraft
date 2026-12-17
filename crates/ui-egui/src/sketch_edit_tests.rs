@@ -286,6 +286,8 @@ mod exit_keeps_view {
     fn double_escape_keeps_the_camera_with_or_without_geometry() {
         for line in [true, false] {
             let (mut h, cam) = sketching_in_3d();
+            // Double Esc finishes the sketch only with its preference on (off by default).
+            h.app.preferences.escape_twice_finishes_sketch = true;
             if line {
                 h.app.run("sketch.line", json!({"points": [[0, 0], [30, 10]]})).unwrap();
             }
@@ -327,6 +329,111 @@ mod exit_keeps_view {
         app.finish_sketch();
         assert_eq!(app.cam, cam);
         assert!(app.cam_anim.is_none(), "no animation back");
+    }
+}
+
+/// Owner, 2026-12-11: a pan while the view turned to face a new sketch stopped the turn half way,
+/// leaving the sketch seen at a slant. A pan or zoom now lets the turn finish exactly square on to
+/// the sketch, the pan and zoom kept; an orbit is the user turning the view, which stops the turn
+/// where it is.
+mod entry_turn_with_navigation {
+    use crate::prefs::NavButton;
+    use crate::scenario::Harness;
+    use egui::{Event, PointerButton, Pos2, vec2};
+    use serde_json::json;
+    use solidcraft_viewport::Camera;
+
+    /// A sketch just started on XY from the iso view, the middle button mapped to `middle`; the
+    /// view is still turning to face the sketch. With the camera the turn ends on, and a spot of
+    /// the view to navigate on.
+    fn turning(middle: &str) -> (Harness, Camera, Pos2) {
+        let mut h = Harness::new();
+        h.app.preferences.nav_button_map.insert(NavButton::Middle.id().to_owned(), middle.to_owned());
+        h.call("ui.view", json!({"view": "iso"}));
+        h.settle();
+        // As the plane's click starts it, without the step's settling frames: the turn has
+        // not begun to move yet.
+        let before = h.app.cam;
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        assert!(h.app.look_at_opened_sketch(before), "the view turns to face the sketch");
+        h.frames(10);
+        let facing = h.app.cam_anim.expect("the view is turning to face the sketch").to;
+        let at = h.app.viewport.rect.expect("the view is drawn").center() + vec2(-120.0, 60.0);
+        (h, facing, at)
+    }
+
+    fn middle(at: Pos2, pressed: bool) -> Event {
+        Event::PointerButton { pos: at, button: PointerButton::Middle, pressed, modifiers: egui::Modifiers::NONE }
+    }
+
+    /// A middle drag from `at`, a frame each step.
+    fn drag(h: &mut Harness, at: Pos2) {
+        h.frame_with(vec![Event::PointerMoved(at), middle(at, true)]);
+        for step in 1..=4 {
+            h.frame_with(vec![Event::PointerMoved(at + vec2(15.0, 10.0) * step as f32)]);
+        }
+        h.frame_with(vec![middle(at + vec2(60.0, 40.0), false)]);
+    }
+
+    fn direction(cam: &Camera) -> (f64, f64, f64) {
+        (cam.yaw, cam.pitch, cam.roll)
+    }
+
+    /// Left alone, the turn ends on the camera facing the sketch, its view along the normal.
+    #[test]
+    fn the_turn_ends_square_on() {
+        let (mut h, facing, _) = turning("pan");
+        h.frames(120);
+        assert!(h.app.cam_anim.is_none());
+        assert_eq!(h.app.cam, facing);
+        let back = h.app.cam.back();
+        assert!(back.z > 0.0 && back.x.abs().max(back.y.abs()) < 1e-5, "{back:?}");
+    }
+
+    #[test]
+    fn a_pan_while_turning_still_ends_square_on() {
+        let (mut h, facing, at) = turning("pan");
+        drag(&mut h, at);
+        assert!(h.app.cam_anim.is_some(), "the pan does not stop the turn");
+        h.frames(120);
+        assert!(h.app.cam_anim.is_none());
+        let cam = h.app.cam;
+        assert_eq!(direction(&cam), direction(&facing), "square on to the sketch, exactly as without the pan");
+        assert_eq!(cam.distance, facing.distance, "a pan does not zoom");
+        // The pan is kept: the sketch moved across the screen, not toward it.
+        let moved = facing.frame_coords(cam.target);
+        assert!(moved.x.abs().max(moved.y.abs()) > 1.0 && moved.z.abs() < 1e-6, "{moved:?}");
+    }
+
+    #[test]
+    fn a_wheel_zoom_while_turning_still_ends_square_on() {
+        let (mut h, facing, at) = turning("pan");
+        let wheel = Event::MouseWheel {
+            source: egui::MouseWheelSource::Unknown,
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, 120.0),
+            modifiers: egui::Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+        };
+        h.frame_with(vec![Event::PointerMoved(at), wheel]);
+        h.frames(2);
+        assert!(h.app.cam_anim.is_some(), "the zoom does not stop the turn");
+        h.frames(120);
+        let cam = h.app.cam;
+        assert_eq!(direction(&cam), direction(&facing));
+        assert!((cam.distance / facing.distance - 1.0).abs() > 0.01, "the zoom is kept: {} vs {}", cam.distance, facing.distance);
+    }
+
+    /// An orbit is the user turning the view: the turn stops and the view is theirs.
+    #[test]
+    fn an_orbit_while_turning_takes_the_view_over() {
+        let (mut h, facing, at) = turning("orbit");
+        drag(&mut h, at);
+        assert!(h.app.cam_anim.is_none(), "the orbit stops the turn");
+        let cam = h.app.cam;
+        h.frames(60);
+        assert_eq!(h.app.cam, cam, "and nothing turns the view back");
+        assert_ne!(direction(&cam), direction(&facing));
     }
 }
 
@@ -502,6 +609,7 @@ mod exit_view_preference {
     #[test]
     fn double_escape_and_cancel_go_back_too() {
         let (mut h, iso) = sketching(SketchExitView::Previous);
+        h.app.preferences.escape_twice_finishes_sketch = true;
         h.app.cam.orbit(60.0, -40.0);
         h.app.cam_anim = None;
         h.step(&json!({"key": "Escape"})).unwrap();
@@ -1948,8 +2056,9 @@ fn sheet_sketch_drawing_view_owner_is_distinct_from_the_sheet_tile_id() {
     custom.id = 0;
     assert_eq!(crate::drawing_workspace::browser::view_name(&app, drawing, &custom, 3), tr!("ui.drawing_browser_view", number = "3"));
     // A section is called what its sheet label reads, its cutting line's letter twice (#28975).
+    // Its line crosses the 5 mm tall box: a line that misses the view is refused.
     let cut = app
-        .run("drawing.view.section", json!({"parent": made["view"], "line": {"kind":"full","points":[[-2,10],[12,10]],"arrows":"right"}}))
+        .run("drawing.view.section", json!({"parent": made["view"], "line": {"kind":"full","points":[[-2,2.5],[12,2.5]],"arrows":"right"}}))
         .unwrap();
     let cut = solidcraft_engine::doc::ids::decode(cut["view"].as_str().unwrap()).unwrap();
     let drawing = app.session.drawing("drawing.inspect").unwrap();

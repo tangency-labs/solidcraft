@@ -230,6 +230,7 @@ use crate::surface::surface_cache::face_context::{
 };
 use crate::surface::surface_cache::{SurfaceCache, SurfaceCacheState};
 use crate::surface::trim_srf_cache::TrimSrfCache;
+use crate::topology::brep::p2::is_closed_manifold;
 use crate::topology::proto_topology::p2::exactly_placed;
 use crate::topology::proto_topology::{ProtoBrep, ProtoTopologyManager, VertexDefId};
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
@@ -303,6 +304,9 @@ pub(super) fn split_soft<T>(r: Result<T>) -> Result<core::result::Result<T, Soli
         Ok(v) => Ok(Ok(v)),
         // (not upstream, #23570) a merge the kernel's check would refuse is never soft
         Err(e) if e.is_edge_merge_overreach() => Err(e),
+        // (not upstream, #30139) a drop that gave up: merging on without its curve would
+        // build a different result
+        Err(e) if e.is_drop_work_limit() => Err(e),
         Err(
             e @ (SolidError::Unported { .. }
             | SolidError::Cancelled { .. }
@@ -2488,6 +2492,20 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         }
         if let Some(d) = ignore_soft(resolved)? {
             deleted.extend(d);
+        }
+
+        // Not upstream (tangency-labs/solidcraft#30859): where both operands are closed and
+        // manifold, their intersection is closed loops, and a piece of a face pair's curve on
+        // an edge and in a face that ends where nothing else does is no part of one. Other
+        // bodies' curves may end on an open boundary, so there the pieces stay.
+        let closed = match (self.brep, self.other) {
+            (Some(a), Some(b)) => {
+                is_closed_manifold(brep.brep_arena(a)?)? && is_closed_manifold(brep.brep_arena(b)?)?
+            }
+            _ => false,
+        };
+        if closed {
+            deleted.extend(mgr.drop_loose_edge_in_face_pieces(k)?);
         }
 
         // all done

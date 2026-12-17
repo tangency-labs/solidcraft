@@ -305,6 +305,8 @@ pub fn app_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
             let version = format!("v{}", crate::update::current_version());
             let url = crate::update::release_notes_url(crate::update::current_version(), crate::update::release_build());
             let file_open = ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::unique("sc_file_menu")).unwrap_or(false));
+            let undo_tip = model_history_tip(app, &app.session.undo, undo_tip, shown);
+            let redo_tip = model_history_tip(app, &app.session.redo, redo_tip, shown);
             let quick_ids: Vec<_> =
                 app.toolbar_custom.quick_access.iter().filter(|id| solidcraft_engine::find_command(id).is_some()).map(String::as_str).collect();
             let action = |id, icon, tip, enabled, wide_only| app_bar::BarButton { id, icon, tip, enabled, narrow: true, wide_only };
@@ -1054,6 +1056,20 @@ pub fn design_shown(app: &SolveApp) -> bool {
     !app.home.open
 }
 
+/// App-bar clicks use committed history, even while a dialog has its own pick history.
+/// Drawing and Forms descriptions remain separate; their buttons keep the existing tooltip.
+fn model_history_tip(app: &SolveApp, steps: &[solidcraft_engine::Snapshot], base: String, shown: bool) -> String {
+    let part = app.session.history_part();
+    if !shown || part.is_some() || app.session.forms_prototype.is_some() {
+        return base;
+    }
+    let Some(step) = steps.iter().rev().find(|step| step.part == part).filter(|step| !step.label.trim().is_empty()) else {
+        return base;
+    };
+    // History retains source labels, including names of grouped commands, rather than command IDs.
+    tr!(app, "ui.model_history_tip", command = &base, action = app.tr_label(&step.label))
+}
+
 /// The parameters a save takes from Preferences. Signing is off by default; a signing key left
 /// empty asks GnuPG for its default key.
 pub(crate) fn provenance_params(app: &SolveApp) -> Value {
@@ -1290,6 +1306,8 @@ fn export_as(app: &mut SolveApp, ext: &str, format: Option<&str>) {
         with_export_writer(app, format.as_deref().unwrap_or(&path), &mut params);
         // GLB only, and not read for the other formats.
         params["hierarchy"] = json!(app.preferences.glb_export_hierarchy);
+        // STEP only, and not read for the other formats (#31153).
+        params["instance_suffix"] = json!(app.preferences.step_export_instance_suffix);
         // Written on the file worker. A refused export says why on the status line (`run`
         // reports nothing by itself).
         crate::file_load::export(app, &path, params, true);
@@ -1420,6 +1438,12 @@ fn paint_persistent_ribbon(app: &SolveApp, ui: &egui::Ui, paints: Vec<Persistent
     }
 }
 
+/// A ribbon tab's name wherever the tab is named (its tab, the toolbar's menu, Preferences): the
+/// name the person gave it in Customize Toolbar's saved settings, else its own [`ribbon_label`].
+pub(crate) fn tab_title(app: &SolveApp, tab: &str) -> String {
+    app.toolbar_custom.tab_names.get(tab).cloned().unwrap_or_else(|| ribbon_label(app, tab))
+}
+
 /// Ribbon headings use the translated labels, with normal word casing instead of registry caps.
 pub(crate) fn ribbon_label(app: &SolveApp, label: &str) -> String {
     let label = crate::workspace::word_cased(app.tr_label(crate::workspace::tab_label(label)));
@@ -1461,7 +1485,7 @@ pub(crate) fn builtin_ribbon_tabs(app: &SolveApp) -> Vec<&'static str> {
 fn ribbon_tabs(app: &mut SolveApp, ui: &mut egui::Ui, row: Rect) -> Option<bool> {
     let t = Tokens::get();
     let ids = builtin_ribbon_tabs(app);
-    let labels: Vec<String> = ids.iter().map(|tab| ribbon_label(app, tab)).collect();
+    let labels: Vec<String> = ids.iter().map(|tab| tab_title(app, tab)).collect();
     let render = crate::render_workspace::active(app);
     // The application bar may hold the search field instead ([`HeaderLayout`]): the tabs then
     // run to the row's end.
@@ -2842,7 +2866,7 @@ pub(crate) fn menu_parts(app: &SolveApp, tab: &str, panel: &str, commands: &[&'s
 #[cfg(test)]
 fn command_menu_items(app: &SolveApp, tab: &str, panel: &str, commands: &[&'static solidcraft_engine::CommandSpec]) -> Vec<ui_kit::Item> {
     if panel == "SELECT" {
-        return selection_filter_items(app);
+        return app.selection_filter_rows(ui_kit::present::selection_filter::Placement::Ribbon);
     }
     let mut items = Vec::new();
     for part in menu_parts(app, tab, panel, commands) {
@@ -2868,7 +2892,7 @@ fn command_menu_items(app: &SolveApp, tab: &str, panel: &str, commands: &[&'stat
 impl Panel<'_> {
     fn menu_items(&self, app: &SolveApp, tab: &str, expanded: bool, visible: &[&str]) -> Vec<ui_kit::Item> {
         if self.panel == "SELECT" {
-            return selection_filter_items(app);
+            return app.selection_filter_rows(ui_kit::present::selection_filter::Placement::Ribbon);
         }
         let sets = children(self.section);
         let sets = if expanded { sets.iter().find(|n| matches!(n.kind, NodeKind::Menu { .. })).map(children).unwrap_or(sets) } else { sets };
@@ -2984,17 +3008,8 @@ fn dispatch_command_menu(app: &mut SolveApp, item: &ui_kit::Item, rect: Option<R
         crate::plugin_menu::choose(app, id);
         return;
     }
-    if let Some(mode) = item.id.strip_prefix("selection_mode:") {
-        let mode = if mode == "bodies" { solidcraft_engine::PickMode::Bodies } else { solidcraft_engine::PickMode::Parts };
-        crate::selection_mode::set(app, if app.ui.pick_mode == mode { solidcraft_engine::PickMode::Faces } else { mode });
-    } else if let Some(filter) = item.id.strip_prefix("selection_filter:") {
-        if app.ui.pick_off.iter().any(|value| value == filter) {
-            app.ui.pick_off.retain(|value| value != filter);
-        } else {
-            app.ui.pick_off.push(filter.to_owned());
-        }
-    } else if item.id == "selection_lasso" {
-        app.ui.lasso_select = !app.ui.lasso_select;
+    if let Some(activation) = &item.activation {
+        activation.post(&app.ui_runtime.post());
     } else if let Some(command) = solidcraft_engine::find_command(&item.id) {
         RibbonPlace::Menu.activate_at(app, command.id, rect);
     } else {
@@ -3263,39 +3278,6 @@ fn skip_on_ribbon(cmds: Vec<&'static solidcraft_engine::CommandSpec>, on_ribbon:
     if rest.is_empty() { cmds } else { rest }
 }
 
-fn selection_filter_items(app: &SolveApp) -> Vec<ui_kit::Item> {
-    let mut items = vec![ui_kit::Item::heading(solidcraft_ui_text::tr_label("Selection filter"))];
-    for (id, mode, label) in [
-        ("bodies", solidcraft_engine::PickMode::Bodies, app.tr_label("Select bodies (a face picks its body)")),
-        ("parts", solidcraft_engine::PickMode::Parts, tr!(app, "ui.select_components_by_face")),
-    ] {
-        let mut item = ui_kit::Item::action(&format!("selection_mode:{id}"), label, "");
-        item.checked = Some(app.ui.pick_mode == mode);
-        item.keep_open = true;
-        items.push(item);
-    }
-    for (filter, label) in [
-        ("faces", "Faces"),
-        ("edges", "Edges"),
-        ("vertices", "Vertices"),
-        ("sketch", "Sketch geometry and profiles"),
-        ("sketch_curves", "Sketch curves"),
-        ("sketch_points", "Sketch points"),
-        ("dimensions", "Sketch dimensions"),
-        ("constraints", "Sketch constraints"),
-    ] {
-        let mut item = ui_kit::Item::action(&format!("selection_filter:{filter}"), solidcraft_ui_text::tr_label(label), "");
-        item.checked = Some(!app.ui.pick_off.iter().any(|value| value == filter));
-        item.keep_open = true;
-        items.push(item);
-    }
-    let mut lasso = ui_kit::Item::action("selection_lasso", tr!(app, "ui.lasso_select"), "");
-    lasso.checked = Some(app.ui.lasso_select);
-    lasso.keep_open = true;
-    items.push(lasso);
-    items
-}
-
 #[cfg(test)]
 fn sketch_create_menu(
     app: &mut SolveApp,
@@ -3314,7 +3296,12 @@ fn sketch_create_menu(
 
 #[cfg(test)]
 pub(crate) fn selection_filter(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let output = ui_kit::Menu::items(ui, ui.scope_id().with("selection_filter"), &selection_filter_items(app), false);
+    let output = ui_kit::Menu::items(
+        ui,
+        ui.scope_id().with("selection_filter"),
+        &app.selection_filter_rows(ui_kit::present::selection_filter::Placement::Ribbon),
+        false,
+    );
     if let Some(item) = output.picked {
         dispatch_command_menu(app, &item, None);
     }
@@ -3538,7 +3525,9 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         || crate::opacity_menu::asking(app)
         || crate::hole_presets::name_prompt_open(app.dialog.as_ref())
         || crate::personal_sheet_rules::name_prompt_open(app.dialog.as_ref());
-    let inline_editor = crate::dim_view::editing();
+    // An inline editor, or a cell edit in a drawing table's window, owns the keyboard. egui takes
+    // the focus from a field when Esc arrives, so the grid's own edit is asked, not the focus.
+    let inline_editor = crate::dim_view::editing() || crate::drawing_workspace::table_window::editing(app, ctx);
     if !popup_owner
         && app.viewport_status.open_key.is_some()
         && crate::ui_kit::details_field_owned_escape(ctx)
@@ -3680,9 +3669,10 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         }
         // Escape as in the model: the tool or drag under way first, then the selection.
         if drawing && k == Key::Escape {
-            // As in a sketch: the first Esc drops the Dimension tool's picks, the next leaves it.
+            // As in a sketch: the first Esc drops the picks of the Dimension, Balloon or Center
+            // Line tool, the next leaves it.
             if cancel_unfinished(app)
-                || crate::drawing_workspace::dimension::clear_picks(app)
+                || crate::drawing_workspace::clear_picks(app)
                 || crate::drawing_workspace::escape_panel(app)
                 || crate::drawing_sheet_page::clear_view_selection(app)
             {
@@ -3694,9 +3684,13 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
             continue;
         }
         // Enter places the Dimension tool's dimension where its preview is, as a click there does
-        // (#22661). A focused button keeps its own Enter: no shortcut runs while a widget has the
-        // keyboard (above). Otherwise Enter goes on to the keymap.
-        if drawing && k == Key::Enter && mods.is_none() && crate::drawing_workspace::dimension::place_preview(app) {
+        // (#22661), and is the Center Line tool's OK (#19942). A focused button keeps its own Enter:
+        // no shortcut runs while a widget has the keyboard (above). Otherwise Enter goes on to the keymap.
+        if drawing
+            && k == Key::Enter
+            && mods.is_none()
+            && (crate::drawing_workspace::dimension::place_preview(app) || crate::drawing_workspace::centre_line::apply_by_enter(app))
+        {
             continue;
         }
         // Delete and Backspace delete the selection through the model's own path.
@@ -3753,14 +3747,28 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                         }
                     });
                 }
-                // Select All's key (Ctrl+A by default) works on the drawing's sheet.
+                // Select All's key (Ctrl+A by default) works on the drawing's sheet, and Print's
+                // (Ctrl+P) prints the drawing once per press, after the sheet tools (#32638).
                 // Save and Save As keep their own arms below: a drawing's sheet tools take no S chord (#29427); the Home screen handles its own Ctrl+S (home.rs).
-                _ if !shown && !(matches!(k, Key::S) && design_shown(app)) && !(drawing_history && matches!(k, Key::Z | Key::Y)) => {
+                // Ctrl+W on a sheet closes its view, as on the model (#31816): it goes on below,
+                // unless its chord is bound to a tool the sheet has.
+                _ if !shown
+                    && !(matches!(k, Key::S) && design_shown(app))
+                    && !(drawing_history && matches!(k, Key::Z | Key::Y))
+                    && !(drawing
+                        && design_shown(app)
+                        && matches!(k, Key::W)
+                        && !mods.alt
+                        && sheet_tool(app, drawing_history, &crate::keymap::key_name(k, mods)).is_none()) =>
+                {
                     let key = crate::keymap::key_name(k, mods);
-                    if drawing_history && crate::keymap::command_for(app, &key) == Some("select.all") {
+                    let command = if drawing_history { crate::keymap::command_for(app, &key) } else { None };
+                    if command == Some("select.all") {
                         crate::keymap::press(app, &key, repeat);
                     } else if let Some(tool) = sheet_tool(app, drawing_history, &key) {
                         app.start(tool);
+                    } else if command == Some("drawing.print") && !repeat {
+                        crate::keymap::press(app, &key, repeat);
                     }
                 }
                 // Ctrl+W closes the view shown, and the design with it when that is its only view;
@@ -3844,7 +3852,10 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 // the first one has already cancelled whatever was active. A preference turns
                 // this off, so Esc never leaves the sketch (#12069).
                 let now = ctx.input(|i| i.time);
-                let again = app.preferences.escape_twice_finishes_sketch && app.last_escape.is_some_and(|t| now - t <= ESCAPE_TWICE_S);
+                // Annotate and Assemble modes always finish on a quick double press; only the
+                // sketch follows the preference (off by default since 2026-12-13).
+                let quick_again = app.last_escape.is_some_and(|t| now - t <= ESCAPE_TWICE_S);
+                let again = app.preferences.escape_twice_finishes_sketch && quick_again;
                 app.last_escape = Some(now);
                 // Not while a tool is still out (its first Esc only ended a chain): this press
                 // puts it down, and the next quick one finishes.
@@ -3871,9 +3882,8 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     }
                     continue;
                 }
-                // Two quick presses in Annotate mode finish it too, keeping what was done in it,
-                // with the same preference as a sketch.
-                if again
+                // Two quick presses in Annotate mode finish it too, keeping what was done in it.
+                if quick_again
                     && !repeat
                     && app.tool.is_none()
                     && app.dialog.is_none()
@@ -3887,7 +3897,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     continue;
                 }
                 // And Assemble mode, as Annotate mode.
-                if again
+                if quick_again
                     && !repeat
                     && app.tool.is_none()
                     && app.dialog.is_none()
@@ -3924,6 +3934,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     crate::edit_clipboard::drop_cut(app);
                     app.tree.picked_joints.clear();
                     app.viewport.edit_dimensions = None;
+                    app.viewport.edit_feature = None;
                     let _ = app.run("select.clear", json!({}));
                 }
                 // A single Esc with nothing left to cancel keeps the sketch open (#1804); a quick
@@ -4037,7 +4048,7 @@ mod header_report_tests {
     use super::*;
 
     #[test]
-    fn shared_select_bodies_row_tracks_and_toggles_the_mode() {
+    fn selection_filter_bodies_row_tracks_and_toggles_the_mode() {
         use solidcraft_engine::PickMode;
         let mut app = SolveApp::new(Default::default(), Default::default());
         for (from, to) in [
@@ -4047,11 +4058,46 @@ mod header_report_tests {
             (PickMode::Components, PickMode::Bodies),
         ] {
             crate::selection_mode::set(&mut app, from);
-            let item = selection_filter_items(&app).into_iter().find(|item| item.id == "selection_mode:bodies").unwrap();
+            let item = app
+                .selection_filter_rows(ui_kit::present::selection_filter::Placement::Ribbon)
+                .into_iter()
+                .find(|item| item.id == "selection_mode:bodies")
+                .unwrap();
             assert_eq!(item.checked, Some(from == PickMode::Bodies));
             dispatch_command_menu(&mut app, &item, None);
+            app.apply_module_intents(&egui::Context::default());
             assert_eq!(app.ui.pick_mode, to);
         }
+    }
+
+    #[test]
+    fn selection_filter_ribbon_change_updates_the_navigation_flyout() {
+        use crate::ui_intent::{ModuleId, TestHost};
+        use ui_kit::present::selection_filter::Placement;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let ribbon_row =
+            |app: &SolveApp| command_menu_items(app, "MODEL", "SELECT", &[]).into_iter().find(|row| row.id == "selection_filter:edges").unwrap();
+        let ribbon = ribbon_row(&h.app);
+        assert_eq!(ribbon.checked, Some(true));
+        dispatch_command_menu(&mut h.app, &ribbon, None);
+        let mut runtime = std::mem::take(&mut h.app.ui_runtime);
+        runtime.visible.insert(ModuleId::new("selection_filter").unwrap());
+        let mut host = TestHost::default();
+        assert_eq!(runtime.frame(&mut h.app, &mut host).handled, 1);
+        runtime.visible.remove("selection_filter");
+        h.app.ui_runtime = runtime;
+
+        let flyout = h.app.selection_filter_rows(Placement::Navigation).into_iter().find(|row| row.id == "pick_filters").unwrap();
+        let edges = flyout.children.iter().find(|row| row.id == "filter:edges").unwrap();
+        assert_eq!(edges.activation, ribbon.activation);
+        assert_eq!(edges.checked, Some(false));
+        assert_eq!(flyout.shortcut, solidcraft_ui_text::format("navbar.filters_off", &[("count", "1")]));
+        h.frames(2);
+        for handle in ["nav:slot:selection_mode", "nav:selection:pick_filters", "nav:filter:edges"] {
+            h.step(&json!({"click":{"handle":handle}})).unwrap();
+        }
+        assert_eq!(ribbon_row(&h.app).checked, Some(true));
     }
 
     #[test]
@@ -4194,6 +4240,67 @@ mod header_report_tests {
         FileAction::Redo.run(&mut h.app);
         assert_eq!(h.app.session.undo.len(), depth);
         assert!(!FileAction::Redo.enabled(&h.app));
+    }
+
+    #[test]
+    fn application_bar_tooltips_name_the_next_model_undo_and_redo() {
+        fn contains_text(shape: &egui::Shape, expected: &str) -> bool {
+            match shape {
+                egui::Shape::Text(text) => text.galley.text() == expected,
+                egui::Shape::Vec(shapes) => shapes.iter().any(|shape| contains_text(shape, expected)),
+                _ => false,
+            }
+        }
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":2,"width":3,"height":4})).unwrap();
+        let depth = h.app.session.undo.len();
+        for language in ["en", "de"] {
+            h.call("ui.prefs", json!({"language":language}));
+            for (handle, command, caption) in [("undo", "edit.undo", "ui.undo"), ("redo", "edit.redo", "ui.redo")] {
+                h.step(&json!({"move":{"handle":format!("appbar:{handle}")}})).unwrap();
+                h.frames(100);
+                let keys = crate::keymap::keys(&h.app, command).iter().map(|key| crate::ui_kit::chord_label(key)).collect::<Vec<_>>().join(", ");
+                let action = h.app.tr_label("Box");
+                if language == "de" {
+                    assert_ne!(action, "Box", "the saved source label is translated");
+                }
+                let expected = format!("{} ({keys})\n{action}", h.app.tr_by_id(caption));
+                assert!(h.shapes.iter().any(|shape| contains_text(&shape.shape, &expected)), "the painted {handle} tooltip shows {expected:?}");
+                h.step(&json!({"click":{"handle":format!("appbar:{handle}")}})).unwrap();
+                assert_eq!(h.app.session.undo.len(), if handle == "undo" { depth - 1 } else { depth });
+            }
+        }
+    }
+
+    #[test]
+    fn model_history_tooltips_filter_ownership_and_keep_other_contexts_generic() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        let base = "Undo (custom key)".to_string();
+        assert_eq!(model_history_tip(&app, &app.session.undo, base.clone(), true), base);
+        app.run("solid.box", json!({"length":2,"width":3,"height":4})).unwrap();
+        let model_tip = model_history_tip(&app, &app.session.undo, base.clone(), true);
+        assert_eq!(model_tip, format!("{base}\n{}", app.tr_label("Box")));
+        let mut drawing = solidcraft_engine::Snapshot::of(&app.session, "Drawing-only step");
+        drawing.part = Some(42);
+        app.session.undo.push(drawing);
+        assert_eq!(model_history_tip(&app, &app.session.undo, base.clone(), true), model_tip, "skip another owner's later step");
+        app.session.open_drawing = Some(42);
+        app.session.model_focus = false;
+        assert_eq!(model_history_tip(&app, &app.session.undo, base.clone(), true), base);
+        app.session.model_focus = true;
+        assert_eq!(model_history_tip(&app, &app.session.undo, base.clone(), true), model_tip);
+        assert_eq!(model_history_tip(&app, &app.session.undo, base.clone(), false), base, "keep Home/loading text");
+        app.session.undo.push(solidcraft_engine::Snapshot::of(&app.session, "Synthetic grouped action"));
+        assert_eq!(model_history_tip(&app, &app.session.undo, base.clone(), true), format!("{base}\nSynthetic grouped action"));
+        app.session.undo.last_mut().unwrap().label.clear();
+        assert_eq!(model_history_tip(&app, &app.session.undo, base.clone(), true), base, "do not guess an unnamed action");
+        app.session.undo.last_mut().unwrap().label = "Synthetic grouped action".into();
+        app.session.open_drawing = None;
+        assert_ne!(model_history_tip(&app, &app.session.undo, base.clone(), true), base);
+        app.session.execute("form.prototype.create", &json!({"primitive":"face","segments":[1,1,1],"levels":0})).unwrap();
+        assert!(app.session.forms_prototype.is_some());
+        assert_eq!(model_history_tip(&app, &app.session.undo, base.clone(), true), base, "Forms uses its own history");
     }
 
     #[test]
@@ -8546,6 +8653,64 @@ mod ribbon_label_tests {
         assert!(two_lines > 0, "some labels take two lines");
     }
 
+    /// #9083: a one-word label too wide for `BUTTON_MAX_WIDTH` ("Interferen…" on the Inspect
+    /// ribbon, "Schnittan…" on the German Drawing ribbon) shows whole on a button up to
+    /// `BUTTON_WORD_MAX_WIDTH` wide. A label with a space still wraps at `BUTTON_MAX_WIDTH`, so
+    /// the ribbon grows only for the buttons that were cut.
+    #[test]
+    fn a_long_one_word_label_shows_whole_on_a_wider_button() {
+        let ctx = crate::fonts::test_context();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let painter = ui.painter().clone();
+            let whole = |label: &str| {
+                let width = ribbon::button_width(&painter, label);
+                assert!(width <= ribbon::BUTTON_WORD_MAX_WIDTH, "{label}: {width}");
+                assert_eq!(
+                    ribbon::button_lines(&painter, label, width - ribbon::BUTTON_LABEL_PADDING),
+                    vec![label],
+                    "{label} shows whole at {width}"
+                );
+            };
+            for id in ["inspect.interference", "sketch.constraint.perpendicular"] {
+                let label = crate::workspace::ribbon_button_label(solidcraft_engine_app::find_command(id).unwrap());
+                assert!(
+                    ribbon::label_width(&painter, label) + ribbon::BUTTON_LABEL_PADDING > ribbon::BUTTON_MAX_WIDTH,
+                    "{id}: {label} needs more than the wrap width"
+                );
+                whole(label);
+            }
+            for label in ["Schnittansicht", "Basisansicht"] {
+                whole(label);
+            }
+            // Every promoted label in every language: wider than BUTTON_MAX_WIDTH only when it is
+            // one word on one line, and then shown whole when it fits BUTTON_WORD_MAX_WIDTH.
+            let specs = solidcraft_engine_app::command_specs();
+            let mut grown = 0;
+            for section in crate::workspace::SECTIONS {
+                let (commands, count) = crate::workspace::layout(section.tab, section.panel, &specs).unwrap();
+                for command in commands.iter().take(count) {
+                    for catalog in crate::i18n::LOCALES {
+                        let label = solidcraft_ui_text::Locale::for_language(catalog.id).label(crate::workspace::ribbon_button_label(command));
+                        let width = ribbon::button_width(&painter, label);
+                        if width <= ribbon::BUTTON_MAX_WIDTH {
+                            continue;
+                        }
+                        grown += 1;
+                        let at = format!("{} in {}: {label:?} at {width}", command.id, catalog.id);
+                        assert!(!label.trim().chars().any(|c| c.is_whitespace() || c == '/'), "{at} has a space to wrap at");
+                        let lines = ribbon::button_lines(&painter, label, width - ribbon::BUTTON_LABEL_PADDING);
+                        assert_eq!(lines.len(), 1, "{at}");
+                        if ribbon::label_width(&painter, label) + ribbon::BUTTON_LABEL_PADDING <= ribbon::BUTTON_WORD_MAX_WIDTH {
+                            assert_eq!(lines, vec![label], "{at}");
+                        }
+                    }
+                }
+            }
+            assert!(grown > 0, "some one-word labels need the wider button");
+        });
+        output.textures_delta.clear();
+    }
+
     #[test]
     fn every_promoted_label_wraps_only_at_word_boundaries() {
         let ctx = crate::fonts::test_context();
@@ -8656,7 +8821,7 @@ mod ribbon_label_tests {
                 ("sketch.create", vec!["新規", "スケッチ"]),
                 ("config.table", vec!["構成", "テーブル"]),
                 ("construct.plane.offset", vec!["オフセット", "平面"]),
-                ("surface.loft", vec!["サーフェス", "ロフト"]),
+                ("surface.loft", vec!["ロフト"]),
                 ("mesh.convert", vec!["メッシュを", "変換"]),
                 ("component.create", vec!["新規", "コンポ"]),
                 ("joint.origin", vec!["ジョイント", "原点"]),

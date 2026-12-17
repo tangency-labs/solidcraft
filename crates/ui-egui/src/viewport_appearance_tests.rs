@@ -1227,6 +1227,40 @@ fn a_lost_projection_marks_where_its_face_was_on_the_model() {
     check(&marked(&h), Vec3::new(20.0, 0.0, 55.0));
 }
 
+/// A lost projection is seen as the red ring where its source was: in the sketch open for editing
+/// a click on the ring selects the projection, and Delete removes it, so the sketch no longer
+/// fails (#27398). Before, the click went through to the face under the ring.
+#[test]
+fn a_click_on_a_lost_projections_ring_selects_it_for_delete() {
+    let (mut h, sketches) = lost_without_components(30.0, 1);
+    let outline = sketches[0];
+    h.app.edit_sketch(outline);
+    h.app.fit_view();
+    h.frames(3);
+    let [source] = &super::lost_sources(&h.app)[..] else { panic!("one lost projection marked") };
+    let at = source.at;
+    let projected = |h: &crate::scenario::Harness| -> Vec<String> {
+        let sk = h.app.session.doc.sketch(outline).unwrap();
+        sk.curves.iter().filter(|c| c.link.is_some()).map(|c| c.id.clone()).collect()
+    };
+    let before = projected(&h);
+    h.step(&json!({"click": {"world": [at.x, at.y, at.z]}})).unwrap();
+    h.frames(2);
+    let picked = match &h.app.session.selection[..] {
+        [solidcraft_engine::Sel::SketchCurve { id, .. }] => id.clone(),
+        other => panic!("the ring picks the lost projection, not what is under it: {other:?}"),
+    };
+    assert!(before.contains(&picked), "{picked} is one of {before:?}");
+    h.step(&json!({"key": "Delete"})).unwrap();
+    h.frames(4);
+    assert!(projected(&h).is_empty(), "the lost projection is gone: {:?}", projected(&h));
+    assert!(h.app.session.doc.sketch(outline).unwrap().links.iter().all(|l| l.kind == solidcraft_engine::sketch::LinkKind::Text));
+    h.app.finish_sketch();
+    h.frames(3);
+    assert_eq!(h.app.session.model.result(outline).and_then(|r| r.error.clone()), None, "the sketch builds again");
+    assert!(super::lost_sources(&h.app).is_empty());
+}
+
 /// A 40 x 20 x 10 block and, in the same design (no components), `copies` sketches (Outline,
 /// Outline2, ...) on a plane `offset` off XZ, each projecting the block's front face beside a
 /// circle; then the block's front side drawn again, so each fails for its projection. Returns
@@ -1742,6 +1776,37 @@ fn rectangle_snap_to_an_inactive_line_marks_the_actual_reference_point() {
     }
 }
 
+/// A moving camera keeps the thin-edge mask until it has rested: a body crossing the thin-edge
+/// size mid-orbit would otherwise change the scene key, and the whole model scene would be built
+/// again on every frame of the orbit.
+#[test]
+fn a_moving_camera_keeps_the_thin_edge_mask_until_it_rests() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.set_origin_shown(false);
+    app.ui.ground_shadow = false;
+    app.run("solid.box", json!({"length": 55, "width": 25, "height": 1.6, "body_name": "Board", "operation": "new"})).unwrap();
+    app.run("solid.box", json!({"length": 20, "width": 0.1, "height": 0.01, "corner": [15,12,1.6], "body_name": "Ink", "operation": "new"})).unwrap();
+    app.viewport.rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0)));
+    app.cam.target = Vec3::new(25.0, 12.05, 1.61);
+    app.cam.pitch = std::f64::consts::FRAC_PI_2;
+    app.cam.roll = std::f64::consts::FRAC_PI_4;
+    app.cam.distance = 75.0;
+    let world = crate::open_meshing::shown_world(&app);
+    let (far, masked) = super::thin_edges(&app, &world);
+    assert!(masked.contains("Ink"), "far off, the stroke is too thin for edges");
+    // The camera comes close while it moves (as the refinement notes each frame's camera).
+    app.viewport.lod_rest.moved_at = crate::now_ms();
+    app.cam.distance = 7.5;
+    let (moving, masked) = super::thin_edges(&app, &world);
+    assert_eq!(moving, far, "the mask, and with it the scene key, stays while the camera moves");
+    assert!(masked.contains("Ink"));
+    // It has stood still long enough: the mask follows the view.
+    app.viewport.lod_rest.moved_at -= super::REFINE_STILL_MS + 1.0;
+    let (rested, masked) = super::thin_edges(&app, &world);
+    assert_ne!(rested, far, "the rested view has its own mask");
+    assert!(!masked.contains("Ink"), "up close the stroke has its edges");
+}
+
 /// The edge overlay leaves a 1.2-pixel white stroke shaded at board scale.
 /// The same stroke still draws lines up close and in explicit wireframe.
 #[test]
@@ -1805,12 +1870,23 @@ fn a_thin_stroke_keeps_its_shaded_colour_at_board_scale() {
     assert!(masked.contains("Ink"), "a model-space turn keeps the stroke thin");
     assert!(!masked.contains("Board"), "the board keeps its edges");
 
+    app.viewport.lod_rest.moved_at = crate::now_ms();
     let before_rename = super::base_scene_key(&app, &world);
     app.run("body.rename", json!({"body": "Ink", "name": "Lettering"})).unwrap();
     let previous_names = std::collections::BTreeMap::from([("Lettering", "Ink")]);
     let renamed = crate::open_meshing::shown_world(&app);
     assert!(super::thin_edges(&app, &renamed).1.contains("Lettering"));
     assert_eq!(super::base_scene_key_with_names(&app, &renamed, Some(&previous_names)), before_rename);
+
+    // A different world invalidated the held mask. Within that world an orbit or zoom
+    // can keep the uploaded blocks until the camera settles.
+    let held = super::base_scene_key(&app, &renamed);
+    app.viewport.lod_rest.moved_at = crate::now_ms();
+    app.cam.distance = 7.5;
+    assert_eq!(super::base_scene_key(&app, &renamed), held);
+    app.viewport.lod_rest.moved_at -= super::REFINE_STILL_MS + 1.0;
+    assert!(!super::thin_edges(&app, &renamed).1.contains("Lettering"));
+    assert_ne!(super::base_scene_key(&app, &renamed), held);
 }
 
 /// A curve that blends into the coloured part its sketch is drawn on gets the halo and keeps its

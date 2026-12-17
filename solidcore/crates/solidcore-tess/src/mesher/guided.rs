@@ -1,39 +1,9 @@
 //! Display paths embedded in certified rectangular native surface charts.
 use super::*;
-use crate::Mesh;
 use solidcore::eval::{CurveEval, plan::uv as eval_uv};
 use solidcore::math::det;
 
-/// A display station with either intrinsic surface coordinates or an exact
-/// existing CAD edge identity and original parameter. No authored topology.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum DisplayGuidePoint {
-    /// A point in the face's interior parameters.
-    Surface([f64; 2]),
-    /// A shared point on an existing boundary edge.
-    Edge {
-        /// Index in the body's edge table.
-        edge: u32,
-        /// Parameter in the edge's original interval.
-        parameter: f64,
-    },
-}
-/// One continuous display path on one native face. Adjacent pieces use the same
-/// edge identity/parameter at their shared end.
-#[derive(Clone, Debug)]
-pub struct DisplayGuide {
-    /// Index in the body's face table.
-    pub face: u32,
-    /// Ordered stations of the continuous path.
-    pub points: Vec<DisplayGuidePoint>,
-}
-/// A display mesh with its qualified guide polylines.
-pub struct GuidedMesh {
-    /// The skin mesh whose triangle sides contain the guides.
-    pub mesh: Mesh,
-    /// Evaluated paths in input order.
-    pub guides: Vec<Vec<solidcore_record::Vec3>>,
-}
+pub use cad_mesh::{DisplayGuide, DisplayGuidePoint, GuidedMesh};
 
 const MAX_FACES: usize = 64;
 const MAX_STATIONS: usize = 20_000;
@@ -308,7 +278,7 @@ pub fn mesh_with_guides(
                 .ok_or_else(|| fail("invalid native parameter index"))?;
             let world =
                 fp.fixed.get(id).copied().unwrap_or_else(|| {
-                    kernel::record_vec3(surface.eval(native_uv[0], native_uv[1]).0)
+                    surface.eval(native_uv[0], native_uv[1]).0
                 });
             if same
                 .insert(key, (native_uv, world))
@@ -362,7 +332,7 @@ pub fn mesh_with_guides(
                             .ok_or_else(|| fail("guide node outside its face"))?;
                         let world =
                             fp.fixed.get(node).copied().unwrap_or_else(|| {
-                                kernel::record_vec3(surface.eval(uv[0], uv[1]).0)
+                                surface.eval(uv[0], uv[1]).0
                             });
                         if ![world.x, world.y, world.z].iter().all(|v| v.is_finite()) {
                             return Err(fail("nonfinite guide node"));
@@ -409,6 +379,7 @@ fn qualify(
                 .get(id)
                 .ok_or_else(|| fail("invalid constrained triangle index"))?;
             let (evaluated, n) = surface.eval(uv[0], uv[1]);
+            let (evaluated, n): (Vec3, Vec3) = (evaluated.into(), n.into());
             *point = face.fixed.get(id).copied().map_or(evaluated, kernel::vec3);
             *normal = n;
             if !point.is_finite() || !n.is_finite() {
@@ -439,7 +410,7 @@ fn qualify(
                 .zip(weights)
                 .fold(Vec3::ZERO, |sum, (&point, weight)| sum + point * weight);
             let (point, du, dv) = surface
-                .derivs(uv[0], uv[1])
+                .derivs(uv[0], uv[1]).map(crate::vec::k3)
                 .ok_or_else(|| fail("constrained cell derivatives failed"))?;
             let departure = du.cross(dv).normalized().map_or_else(
                 || point.dist(chord),
