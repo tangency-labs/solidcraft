@@ -14,6 +14,47 @@ fn corner_join_ui_distinguishes_miter_from_butt_and_overlap() {
     assert_eq!(corner_kind(2, ""), CornerJoinKind::Miter);
 }
 
+#[test]
+fn editing_a_two_edge_flange_discovers_its_corner() {
+    let mut session = solidcraft_engine_app::session();
+    for (command, params) in [
+        ("sketch.create", json!({"plane": "XY", "name": "Base"})),
+        ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]})),
+        ("sketch.finish", json!({})),
+        ("sheet.flange", json!({"sketch": "Base"})),
+    ] {
+        session.execute(command, &params).unwrap();
+    }
+    let feature =
+        session.execute("sheet.flange", &json!({"edges": [[50, 0, 2.5], [100, 30, 2.5]], "height": 20, "name": "Walls"})).unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+    let app = SolveApp::new(session, Services::default());
+    let mut dialog = edit_dialog(&app, feature, None).unwrap();
+    super::discover_flange_corners(&app, &mut dialog);
+    let Kind::Sheet(Sm::Flange { corner_pairs, .. }) = &dialog.kind else { panic!("expected flange") };
+    assert_eq!(corner_pairs.len(), 1, "an edited two-edge flange offers its shared corner");
+    let commands = apply_commands(&app, &dialog).unwrap();
+    assert_eq!(commands[0].1["params"]["corners"], json!(null));
+}
+
+#[test]
+fn edit_flange_ui_shows_the_saved_two_edge_corner() {
+    let mut h = crate::scenario::Harness::new();
+    for (command, params) in [
+        ("sketch.create", json!({"plane": "XY", "name": "Base"})),
+        ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]})),
+        ("sketch.finish", json!({})),
+        ("sheet.flange", json!({"sketch": "Base"})),
+        ("sheet.flange", json!({"edges": [[50, 0, 2.5], [100, 30, 2.5]], "height": 20, "name": "Walls"})),
+    ] {
+        h.step(&json!({"call": "engine.execute", "params": {"command": command, "params": params}})).unwrap();
+    }
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": "Walls"}})).unwrap();
+    h.frames(4);
+    assert!(crate::scenario::rect_of("dialog:card_header:Corner 1").is_some(), "edit redraw shows the saved corner");
+}
+
 /// A 100 x 60 base flange on XY (2.5 mm steel).
 fn plate(mode: crate::ui_kit::LayoutMode) -> SolveApp {
     let mut s = solidcraft_engine_app::session();
