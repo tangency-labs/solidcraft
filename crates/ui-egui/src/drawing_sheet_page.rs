@@ -1435,7 +1435,7 @@ impl Marks {
     /// when there are no marks.
     pub(crate) fn paint_fitted(&self, painter: &egui::Painter, rect: Rect, most: f64, ink: Color32) {
         let bounds = self.groups.iter().flat_map(|group| &group.marks).fold(Aabb2::EMPTY, |all, mark| {
-            all.union(match mark {
+            all.union(&match mark {
                 Mark::Line { bounds, width_mm, .. } => bounds.inflated(*width_mm),
                 Mark::Fill { bounds, .. } => *bounds,
                 Mark::Picture { rect, .. } => *rect,

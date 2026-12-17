@@ -215,7 +215,7 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let refused = open.refused.as_ref().filter(|(draft, _)| *draft == open.draft).map(|(_, why)| why.as_str());
     let preview = open.preview.as_ref().map(|preview| preview.shown.as_ref().map(|(_, marks)| marks).map_err(String::as_str));
     let context = layout::Context {
-        id: egui::Id::new(("sc_drawing_dimension_window", open.dimension)),
+        id: egui::Id::unique(("sc_drawing_dimension_window", open.dimension)),
         changed: open.draft != open.read.saved,
         tolerance_decimals: open.read.tolerance_decimals,
         own_text: open.read.own_text,
