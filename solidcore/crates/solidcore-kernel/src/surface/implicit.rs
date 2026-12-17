@@ -2474,6 +2474,11 @@ pub(crate) const OP_EXACT: &str = "surface::implicit::check_exact_net";
 /// A quadric `x.A.x + 2 b.x + c = 0` as `(A, b, c)`.
 pub type QuadricEquation = ([[f64; 3]; 3], [f64; 3], f64);
 
+/// The size of the terms a quadric's linear part `b` and constant `c` were computed from,
+/// `[b, c]` (the largest over `b`'s components): where they cancel, each is rounded at that
+/// size, not at its own.
+pub type QuadricSizes = [f64; 2];
+
 /// The surface an exact class lies on (#2485), derived from its supports: an analytic
 /// surface by its implicit equation (the line, circle and point classes), or the canal
 /// surface of a rational spine (the conic, conic-pair and nodal-quartic classes): the
@@ -2490,6 +2495,11 @@ pub enum ClassSurface {
         map: LeaderMap,
         /// The faces' offsets by the ball's radius, which the spine lies on.
         offsets: [QuadricEquation; 2],
+        /// The size of the terms each offset's linear part `b` and constant `c` were computed
+        /// from, `[b, c]` ([`QuadricSizes`]): a cylinder's `b = -A p` and `c = p.A.p - R^2`
+        /// cancel to far below their rounding where its axis point `p` lies far along the axis
+        /// from the round (#23148).
+        sizes: Box<[QuadricSizes; 2]>,
         /// The ball's radius.
         radius: f64,
     },
@@ -2545,9 +2555,10 @@ pub fn check_exact_net(k: &Kernel, net: &Surface, check: &ExactNetCheck) -> Resu
             spine,
             map,
             offsets,
+            sizes,
             radius,
         } => {
-            if !spine_on_offsets(spine, offsets, [0.0; 2])? {
+            if !spine_on_offsets(spine, offsets, **sizes)? {
                 return Err(SolidError::invalid_input(
                     OP_EXACT,
                     "the spine is off the faces' offsets",
@@ -2606,8 +2617,8 @@ fn curve_segments(curve: &BSplineCurve) -> Result<(Vec<CurveSegment>, Vec3)> {
 /// quadric about the spine's first point `O`, homogeneous `(Y, V)`) is within the
 /// rounding of computing it, `gamma_K` times the size of its terms in the spine's
 /// absolute points (the move to `O` is exact algebra; its rounding is theirs), as
-/// [`lies_on`]. Each quadric's constant counts at the larger of its own size and
-/// `constants`, the size of the terms it was computed from.
+/// [`lies_on`]. Each quadric's linear part and constant count at the larger of their own
+/// size and `sizes`, the size of the terms they were computed from.
 ///
 /// # Errors
 ///
@@ -2615,12 +2626,12 @@ fn curve_segments(curve: &BSplineCurve) -> Result<(Vec<CurveSegment>, Vec3)> {
 fn spine_on_offsets(
     spine: &BSplineCurve,
     offsets: &[QuadricEquation; 2],
-    constants: [f64; 2],
+    sizes: [QuadricSizes; 2],
 ) -> Result<bool> {
     let (segs, o) = curve_segments(spine)?;
     let oa = [o.x, o.y, o.z];
     let dot3 = |x: &[f64; 3], y: &[f64; 3]| x.iter().zip(y).map(|(p, q)| p * q).sum::<f64>();
-    for (&(a, b, c), c_terms) in offsets.iter().zip(constants) {
+    for (&(a, b, c), [b_terms, c_terms]) in offsets.iter().zip(sizes) {
         // the quadric about O: A, b' = b + A O, c' = O.A.O + 2 b.O + c
         let ao = a.map(|row| dot3(&row, &oa));
         let b1 = [b[0] + ao[0], b[1] + ao[1], b[2] + ao[2]];
@@ -2643,8 +2654,10 @@ fn spine_on_offsets(
             // the terms of the quadric in the spine's own (absolute) homogeneous points: the
             // move to O is exact algebra, its rounding that of these terms
             let ya = ys + omax * vs;
-            // c is rounded at the size of the terms it was computed from, not at its own size
-            let scale = amax * ya * ya + 2.0 * bmax * ya * vs + c.abs().max(c_terms) * vs * vs;
+            // b and c are rounded at the size of the terms they were computed from, not at
+            // their own size
+            let scale =
+                amax * ya * ya + 2.0 * bmax.max(b_terms) * ya * vs + c.abs().max(c_terms) * vs * vs;
             let tol = gamma(8 * (p + 1) + 16) * scale;
             if !f.c.iter().all(|x| x.abs() <= tol) {
                 return Ok(false);
@@ -2662,15 +2675,15 @@ fn spine_on_offsets(
 pub(crate) fn spine_offsets_rounding(
     spine: &BSplineCurve,
     offsets: &[QuadricEquation; 2],
-    constants: [f64; 2],
+    sizes: [QuadricSizes; 2],
 ) -> Result<(bool, f64)> {
-    let on = spine_on_offsets(spine, offsets, constants)?;
+    let on = spine_on_offsets(spine, offsets, sizes)?;
     let mut within = true;
     let mut used = 0.0_f64;
     let (segs, o) = curve_segments(spine)?;
     let oa = [o.x, o.y, o.z];
     let dot3 = |x: &[f64; 3], y: &[f64; 3]| x.iter().zip(y).map(|(p, q)| p * q).sum::<f64>();
-    for (&(a, b, c), c_terms) in offsets.iter().zip(constants) {
+    for (&(a, b, c), [b_terms, c_terms]) in offsets.iter().zip(sizes) {
         let ao = a.map(|row| dot3(&row, &oa));
         let b1 = [b[0] + ao[0], b[1] + ao[1], b[2] + ao[2]];
         let c1 = c + dot3(&oa, &ao) + 2.0 * dot3(&b, &oa);
@@ -2690,7 +2703,8 @@ pub(crate) fn spine_offsets_rounding(
             let ys = y.iter().map(BPoly::max_abs).fold(0.0_f64, f64::max);
             let vs = v.max_abs();
             let ya = ys + omax * vs;
-            let scale = amax * ya * ya + 2.0 * bmax * ya * vs + c.abs().max(c_terms) * vs * vs;
+            let scale =
+                amax * ya * ya + 2.0 * bmax.max(b_terms) * ya * vs + c.abs().max(c_terms) * vs * vs;
             let tol = gamma(8 * (p + 1) + 16) * scale;
             within &= f.c.iter().all(|x| x.abs() <= tol);
             for x in &f.c {
@@ -2713,7 +2727,7 @@ pub(crate) fn spine_offsets_rounding(
 ///
 /// `SM_ERR` without NURB data; those of the Bezier decomposition.
 pub fn curve_on_quadrics(curve: &BSplineCurve, q: &[QuadricEquation; 2]) -> Result<bool> {
-    spine_on_offsets(curve, q, [0.0; 2])
+    spine_on_offsets(curve, q, [[0.0; 2]; 2])
 }
 
 /// As [`curve_on_quadrics`], with each quadric's constant `c` rounded at the size `constants`
@@ -2728,7 +2742,7 @@ pub fn curve_on_quadrics_with_constants(
     q: &[QuadricEquation; 2],
     constants: [f64; 2],
 ) -> Result<bool> {
-    spine_on_offsets(curve, q, constants)
+    spine_on_offsets(curve, q, constants.map(|c| [0.0, c]))
 }
 
 /// How many halvings [`conic_turn`] makes of one Bézier segment before it gives up: a
@@ -3542,6 +3556,11 @@ impl AnalyticSupport {
             Ok(surface) if implicit_ok && evaluates_as(k, surface, &form)? => {
                 return Ok(surface.clone());
             }
+            Ok(surface) if implicit_ok => {
+                if let Some(reknotted) = proved_with_form_knots(k, surface.clone(), &form)? {
+                    return Ok(reknotted);
+                }
+            }
             Err(e) if e.is_unported_or_cancelled() => return surface,
             _ => {}
         }
@@ -3623,6 +3642,11 @@ impl AnalyticSupport {
         let surface = self.on_form(k, form, Reading::Recognised);
         match &surface {
             Ok(surface) if evaluates_as(k, surface, form)? => return Ok(surface.clone()),
+            Ok(surface) => {
+                if let Some(reknotted) = proved_with_form_knots(k, surface.clone(), form)? {
+                    return Ok(reknotted);
+                }
+            }
             Err(e) if e.is_unported_or_cancelled() => return surface,
             _ => {}
         }
@@ -3642,8 +3666,9 @@ impl AnalyticSupport {
         }
         match self.on_form(k, form, Reading::AboutAxis) {
             Ok(about) if evaluates_as(k, &about, form)? => Ok(Some(about)),
+            Ok(about) => proved_with_form_knots(k, about, form),
             Err(e) if e.is_unported_or_cancelled() => Err(e),
-            Ok(_) | Err(_) => Ok(None),
+            Err(_) => Ok(None),
         }
     }
 
@@ -3916,7 +3941,7 @@ impl AnalyticSupport {
                     own_converter(k, c, &form)?;
                 } else {
                     c.rev.base = form.copy();
-                    exact_form_converter(c, &form)?;
+                    exact_form_converter(c, &form, false)?;
                 }
             }
             (
@@ -3941,7 +3966,7 @@ impl AnalyticSupport {
                     own_converter(k, c, &form)?;
                 } else {
                     c.rev.base = form.copy();
-                    exact_form_converter(c, &form)?;
+                    exact_form_converter(c, &form, false)?;
                 }
             }
             (SurfaceKind::Sphere(sp), Self::Sphere { placement, radius }) => {
@@ -4084,8 +4109,34 @@ fn own_converter(k: &Kernel, c: &mut Cone, form: &BSplineSurface) -> Result<()> 
     c.rev.polar = own.rev.polar;
     c.rev.polar_curve = own.rev.polar_curve;
     c.rev.base = form.copy();
-    exact_form_converter(c, form)?;
+    exact_form_converter(c, form, false)?;
     Ok(())
+}
+
+/// Not upstream (#25712, solidcraft#32347 follow-up): `surface`, a reading of a cylinder or
+/// cone off `form` whose canonical polar knots do not prove the form ([`evaluates_as`]), with
+/// the form's own sweep knots instead, when those prove it. `exact_form_converter` keeps
+/// knots that are the canonical ones to `are_same`; a form whose knots lie between that and
+/// what [`evaluates_as`] allows (a B-spline cylinder written to 12 digits) is proved here by
+/// its own knots, as every reading took them before. `None` for another kind of surface, or
+/// when the form's knots do not prove it either.
+///
+/// # Errors
+///
+/// Those of [`exact_form_converter`] and [`evaluates_as`].
+fn proved_with_form_knots(
+    k: &Kernel,
+    mut surface: Surface,
+    form: &BSplineSurface,
+) -> Result<Option<Surface>> {
+    let SurfaceKind::Cone(c) = surface.kind_mut() else {
+        return Ok(None);
+    };
+    match exact_form_converter(c, form, true) {
+        Ok(true) if evaluates_as(k, &surface, form)? => Ok(Some(surface)),
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        _ => Ok(None),
+    }
 }
 
 /// Keep a cylinder or cone's exact canonical polar circle (its control points, weights, frame,
@@ -4103,7 +4154,7 @@ fn own_converter(k: &Kernel, c: &mut Cone, form: &BSplineSurface) -> Result<()> 
 /// # Errors
 ///
 /// Those of reading the form's sweep knots or constructing the reknotted polar curve.
-fn exact_form_converter(c: &mut Cone, form: &BSplineSurface) -> Result<bool> {
+fn exact_form_converter(c: &mut Cone, form: &BSplineSurface, rounding_too: bool) -> Result<bool> {
     use crate::curve::curve::CurveKind;
     use crate::nurbs::b_spline_surface::SurfParamType;
     use crate::nurbs::crv_basic::Curve as NurbCurve;
@@ -4119,8 +4170,21 @@ fn exact_form_converter(c: &mut Cone, form: &BSplineSurface) -> Result<bool> {
         SurfParamType::U
     };
     let (knots, mults) = form.knots(sweep_param, None)?;
+    // Not upstream (solidcraft#32347 follow-up): unless `rounding_too`, knots that are the
+    // canonical ones to `are_same`, the tolerance the polar converter's own check holds them
+    // to (`PolarConversion::is_current`), are left canonical. Taking the form's here moved
+    // them by a unit in the last place on every cylinder a screw sweep makes (knots of arc
+    // length 400 to 2200 apart by 1e-13 to 9e-13), which changed where a later boolean split
+    // its proto edges: a box screwed inside a rod a hundred times larger was refused.
+    // `proved_with_form_knots` passes `rounding_too` when the canonical knots do not prove the
+    // form (#25712), for both readings.
     if knots.len() != c.rev.polar.natural_knots.len()
         || knots == c.rev.polar.natural_knots
+        || (!rounding_too
+            && knots
+                .iter()
+                .zip(&c.rev.polar.natural_knots)
+                .all(|(&a, &b)| crate::geom::tol::are_same(a, b)))
         || mults.first().copied() != Some(3)
         || mults.last().copied() != Some(3)
         || !mults
@@ -7981,5 +8045,76 @@ mod tests {
             turned.build(&k, form).is_err(),
             "turned frame must still be refused"
         );
+    }
+
+    /// The band between `are_same` and `evaluates_as` (solidcraft#32347 follow-up): a cylinder
+    /// of radius 1000 whose form's interior sweep knots (arc lengths 1571 to 4712) are moved by
+    /// 1e-10, inside `are_same`'s `EFF_ZERO * (1 + |knot|)` (about 2e-9) but past the rounding
+    /// `evaluates_as` allows. Kept canonical, the knots do not prove the form; both readings
+    /// then take the form's own knots (`proved_with_form_knots`), so `build` and `place_on`
+    /// give back the support, valid.
+    #[test]
+    fn cylinder_knots_between_are_same_and_evaluates_as_build_with_the_forms_knots() {
+        use crate::geom::assert_array::{AssertArray, ObjectKey};
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+
+        let k = Kernel::default();
+        let (origin, x, y) = (
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
+        let radius = 1000.0_f64;
+        let mut cyl =
+            Cone::new_cylinder_bounded(origin, x, y, radius, 0.0, 360.0, 10.0, false, false, false);
+        cyl.make_nurb(&k).unwrap();
+        let nurb = cyl.rev.base().gw_nurb().unwrap();
+        let (u_deg, v_deg) = nurb.degrees();
+        let canonical = nurb.u_knots().to_vec();
+        let mut u_knots = canonical.clone();
+        for (idx, shift) in [(3, -1.0e-10), (4, -1.0e-10), (5, 1.0e-10), (6, 1.0e-10)] {
+            u_knots[idx] += shift;
+        }
+        assert!(
+            canonical
+                .iter()
+                .zip(&u_knots)
+                .all(|(&a, &b)| crate::geom::tol::are_same(a, b)),
+            "the moved knots are the canonical ones to are_same"
+        );
+        let moved = NurbSurface::new(
+            nurb.cpts().clone(),
+            u_deg,
+            v_deg,
+            u_knots,
+            nurb.v_knots().to_vec(),
+        )
+        .unwrap();
+        let form = BSplineSurface::from_nurb(moved, false);
+        let support = AnalyticSupport::Cylinder {
+            placement: Axis2Placement::new(origin, x, y),
+            radius,
+        };
+        let kept = support.on_form(&k, &form, Reading::Recognised).unwrap();
+        assert!(
+            !evaluates_as(&k, &kept, &form).unwrap(),
+            "with the canonical knots kept the form is not proved: the band is real"
+        );
+
+        for (how, built) in [
+            ("build", support.build(&k, form.copy()).unwrap()),
+            ("place_on", support.place_on(&k, &form).unwrap()),
+        ] {
+            assert_eq!(AnalyticSupport::of(&built), Some(support), "{how}");
+            assert!(
+                evaluates_as(&k, &built, &form).unwrap(),
+                "{how} evaluates as the form"
+            );
+            let mut report = AssertArray::new();
+            let valid = built
+                .assert_valid(&k, Some(&mut report), 2, ObjectKey(1))
+                .unwrap();
+            assert!(valid, "{how}: assert_valid failed: {report:?}");
+        }
     }
 }

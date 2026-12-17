@@ -1825,6 +1825,14 @@ pub(super) fn guide_rails_problem(v: &Value, count_for: Option<&str>, default_sk
             Err(crate::EngineError::BadParams { msg, .. }) => return Some(whole(msg)),
             Err(e) => return Some(whole(e)),
         }
+        if let Some(pieces) = rail.get("curves").and_then(Value::as_array) {
+            for (j, piece) in pieces.iter().enumerate() {
+                if let Some(key) = piece.as_object().and_then(|o| o.keys().find(|k| !matches!(k.as_str(), "sketch" | "curve"))) {
+                    let key = super::check::truncate(key, 64);
+                    return Some(whole(format!("unknown key `{key}` in `rails[{i}].curves[{j}]`: a piece takes `sketch` and `curve`")));
+                }
+            }
+        }
         if let Some(key) = rail.as_object().and_then(|o| o.keys().find(|k| !matches!(k.as_str(), "sketch" | "curves"))) {
             let key = super::check::truncate(key, 64);
             return Some(whole(format!("unknown key `{key}` in `rails[{i}]`: a rail takes `sketch` and `curves`")));
@@ -1838,7 +1846,7 @@ pub(super) fn guide_rails_problem(v: &Value, count_for: Option<&str>, default_sk
 pub(super) fn rail_curves_schema() -> Value {
     let piece = json!({"anyOf": [
         {"type": "string"},
-        {"type": "object", "required": ["sketch", "curve"], "properties": {
+        {"type": "object", "required": ["sketch", "curve"], "additionalProperties": false, "properties": {
             "sketch": {"description": "The sketch the curve is in.", "type": ["number", "string"]},
             "curve": {"type": "string"}
         }}
@@ -2177,6 +2185,7 @@ impl<'de> Deserialize<'de> for AxisLine {
                         None
                     }
                 }
+                Value::Object(_) if crate::cmd::stored_axis_key(&v).is_some() => None,
                 Value::Object(_) => crate::cmd::axis_line_object(&v).err().map(whole),
                 _ => Some(whole("`axis` is required")),
             }
@@ -2198,7 +2207,7 @@ impl JsonSchema for AxisLine {
         let origin = generator.subschema_for::<PointExpr3>();
         let saved = json!({"required": ["type"], "properties": {"type": {"enum": ["edge", "face"]}}});
         json_schema!({
-            "description": "An axis: X, Y or Z (any case), a construction axis's name (the plane follows it as it moves), {\"origin\"?: [x, y, z] of numbers in mm or length expressions such as \"r - 2 mm\" (default: the origin; the plane follows the expressions as the parameters change), \"dir\": [x, y, z] that isn't zero}, or a straight or circular edge, or a cylinder, cone or torus face, of a body ({\"edge\": [x, y, z]} or {\"face\": [x, y, z]}, a point on it, or as saved: {\"type\": \"edge\" or \"face\", \"at\", \"name\"?}), whose axis the plane follows as the model changes.",
+            "description": "An axis: X, Y or Z (any case), a construction axis's name (the plane follows it as it moves), {\"origin\"?: [x, y, z] of numbers in mm or length expressions such as \"r - 2 mm\" (default: the origin; the plane follows the expressions as the parameters change), \"dir\": [x, y, z] that isn't zero}, a construction or origin axis as saved ({\"type\": \"axis\", \"feature\"} or {\"type\": \"datum\", …}), or a straight or circular edge, or a cylinder, cone or torus face, of a body ({\"edge\": [x, y, z]} or {\"face\": [x, y, z]}, a point on it, or as saved: {\"type\": \"edge\" or \"face\", \"at\", \"name\"?}), whose axis the plane follows as the model changes.",
             "anyOf": [
                 {"type": "string"},
                 {
@@ -2209,7 +2218,8 @@ impl JsonSchema for AxisLine {
                 },
                 picked_at("face", &point),
                 picked_at("edge", &point),
-                {"type": "object", "properties": {"type": {"enum": ["edge", "face"]}}, "required": ["type"]}
+                {"type": "object", "properties": {"type": {"enum": ["edge", "face"]}}, "required": ["type"]},
+                {"type": "object", "properties": {"type": {"enum": ["axis", "datum"]}}, "required": ["type"]}
             ]
         })
     }
@@ -2497,6 +2507,28 @@ pub struct PlaneCommon {
     /// construction feature changes no body, whatever this lists.
     #[serde(default)]
     pub participants: Option<StringList>,
+    /// Reverse normal (#30164): the plane, in the same place, faces the other way (its normal and
+    /// y axis reversed), so a sketch on it turns over and an offset plane from it goes to the
+    /// other side. Default false.
+    #[serde(default)]
+    pub reverse: Option<bool>,
+}
+
+/// [`ConstructionCommon`] for a construction axis, which can be reversed.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema)]
+pub struct AxisCommon {
+    /// The feature's name in the timeline.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The bodies taking part, which every feature records; each an existing body or `*`. A
+    /// construction feature changes no body, whatever this lists.
+    #[serde(default)]
+    pub participants: Option<StringList>,
+    /// Reverse direction (#30164): the axis points the other way, so a circular pattern or a
+    /// plane at an angle about it turns the other way; a revolve keeps its own direction option.
+    /// Default false.
+    #[serde(default)]
+    pub reverse: Option<bool>,
 }
 
 /// The keys `features::add_feature` reads for every feature command, whatever else it takes:

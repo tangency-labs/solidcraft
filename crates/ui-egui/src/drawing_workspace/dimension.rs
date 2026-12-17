@@ -21,13 +21,16 @@ use cad_values::{Seg2, Vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::sketch::{LinearAxis, in_sector, linear_axis};
 use solidcraft_engine::{
-    doc::{drawing::dimension::RoundFace, ids},
+    doc::{
+        drawing::{dimension::RoundFace, flat_ref::FlatRef},
+        ids,
+    },
     geom::{Seg2Geom, Vec2Geom},
 };
 use solidcraft_theme::Tokens;
 
 use super::close_panel;
-use super::edge_pick::{Picked, RELAYOUT_PX, Shape, at_scale, hovered, paint_pick, pick, with_outline};
+use super::edge_pick::{Of, Picked, RELAYOUT_PX, Shape, at_scale, hovered_with_flat, paint_pick, pick_with_flat, with_outline};
 use crate::{
     SolveApp,
     drawing_sheet_page::OnScreen,
@@ -82,7 +85,9 @@ impl Draft {
     /// Whether the picks are one straight edge along the view's width or height, the only thing an
     /// overall size is asked of: a slanted edge is not offered it, since it would measure the edge.
     fn offers_overall(&self) -> bool {
-        matches!(self.picks.as_slice(), [one] if matches!(one.on_view(), Shape::Straight([a, b]) if overall_direction(a, b).is_some()))
+        // A flat pattern view's edge has no model body to size: its blank is between two edges.
+        let model = |one: &Picked| !matches!(one.of, Of::Flat(_));
+        matches!(self.picks.as_slice(), [one] if model(one) && matches!(one.on_view(), Shape::Straight([a, b]) if overall_direction(a, b).is_some()))
     }
 
     /// Whether the picks are one outline of part of a cylinder (a fillet's quarter round), which
@@ -197,6 +202,9 @@ pub(crate) fn kind_for(app: &SolveApp, picks: &[Picked], at: Vec2) -> Option<Val
     if picks.iter().any(Picked::is_outline) {
         return outline_kind(picks, at);
     }
+    if picks.iter().any(|p| matches!(p.of, Of::Flat(_))) {
+        return flat_kind(picks, at);
+    }
     Some(match picks {
         [one] => match one.on_view() {
             Shape::Straight([a, b]) => json!({"length": {"edge": one.edge(), "direction": axis_name(linear_axis(a, b, at))}}),
@@ -252,6 +260,7 @@ fn outline_kind(picks: &[Picked], at: Vec2) -> Option<Value> {
             Some(RoundFace::Cylinder) | None => (!(part_waits && p.is_part_of_cylinder())).then(|| json!({"cylinder": face})),
             Some(RoundFace::Cone) => Some(json!({"cone": face})),
             Some(RoundFace::Sphere) => Some(json!({"sphere": face})),
+            Some(RoundFace::Torus) => Some(json!({"torus": face})),
             Some(RoundFace::Other) => None,
         }
     };
@@ -277,6 +286,31 @@ fn outline_kind(picks: &[Picked], at: Vec2) -> Option<Value> {
             // No direction: the engine measures square to the silhouettes. One read off the strokes would
             // be wrong in a turned view, whose strokes are turned and whose measuring isn't.
             Some(json!({"silhouettes": {"a": silhouette(a, side_a), "b": silhouette(b, side_b)}}))
+        }
+        _ => None,
+    }
+}
+
+/// The `kind` picks on a flat pattern view make (#19754), with the pointer at `at` on the view's own
+/// axes: one straight edge or bend line is its length, one round cut-out its diameter; two places
+/// the distance between them: across two parallel lines, square to a line from a hole, or between
+/// two holes along the axis the pointer is off them. Two lines at an angle measure nothing.
+fn flat_kind(picks: &[Picked], at: Vec2) -> Option<Value> {
+    match picks {
+        [one] => match (&one.of, one.on_view()) {
+            (Of::Flat(FlatRef::Hole { .. }), _) => Some(json!({"flat_radial": {"hole": one.flat_place()?}})),
+            (Of::Flat(_), Shape::Straight([a, b])) => {
+                Some(json!({"flat_length": {"line": one.flat_place()?, "direction": axis_name(linear_axis(a, b, at))}}))
+            }
+            _ => None,
+        },
+        [first, second] => {
+            let direction = match (first.on_view(), second.on_view()) {
+                (Shape::Round(c), Shape::Round(d)) => axis_name(linear_axis(c, d, at)),
+                (Shape::Straight(a), Shape::Straight(b)) if smaller_angle(a, b).is_some() => return None,
+                _ => "aligned",
+            };
+            Some(json!({"flat_distance": {"a": first.flat_place()?, "b": second.flat_place()?, "direction": direction}}))
         }
         _ => None,
     }
@@ -367,7 +401,11 @@ fn params_for(app: &SolveApp, draft: &Draft, at: Vec2) -> Option<Value> {
     let kind = overall_kind(draft).or_else(|| kind_for(app, &draft.picks, at))?;
     // A radius's or a sphere's text goes where the pointer is, its leader turned to it; the others'
     // line or arc passes through the pointer, their text on it, as a sketch dimension's line does.
-    let drag = if kind.get("radial").is_some() || kind.get("sphere").is_some() { "text_to_mm" } else { "line_through_mm" };
+    let drag = if kind.get("radial").is_some() || kind.get("flat_radial").is_some() || kind.get("sphere").is_some() {
+        "text_to_mm"
+    } else {
+        "line_through_mm"
+    };
     let mut params = json!({"view": ids::encode(draft.view), "kind": kind});
     params[drag] = json!([at.x, at.y]);
     Some(params)
@@ -422,7 +460,7 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
         && let [only] = d.picks.as_slice()
         && clicks.offers_overall(
             d.offers_overall(),
-            || matches!(pick(app, sheet, point, band, true), Ok(Some((view, ref hit))) if view == d.view && hit.same(only)),
+            || matches!(pick_with_flat(app, sheet, point, band, true), Ok(Some((view, ref hit))) if view == d.view && hit.same(only)),
         )
     {
         app.set_status(tr!("ui.drawing_dimension_tool.overall_hint"), false);
@@ -430,7 +468,7 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
     if clicked {
         let more = draft.as_ref().is_none_or(|draft| draft.picks.len() < 2);
         let hit = if more {
-            match pick(app, sheet, point, band, true) {
+            match pick_with_flat(app, sheet, point, band, true) {
                 Ok(hit) => hit,
                 Err(error) => {
                     app.set_status(error, true);
@@ -489,7 +527,7 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
     // The edge a click would take is shaded before the click, as the sketch's Dimension tool shades
     // the curve under the pointer: an edge of the picked view that is not picked yet.
     let more = draft.as_ref().is_none_or(|draft| draft.picks.len() < 2);
-    if let Some((view, edge)) = hovered(app, at, sheet, point, band, more)
+    if let Some((view, edge)) = hovered_with_flat(app, at, sheet, point, band, more)
         && draft.as_ref().is_none_or(|d| view == d.view && !d.picks.iter().any(|p| p.same(&edge)))
     {
         paint_pick(painter, at, edge.shape, &edge.stroke);
@@ -519,7 +557,7 @@ pub(crate) fn picked_shapes(app: &SolveApp) -> Vec<Shape> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::edge_pick::{Of, shape_of};
+    use super::super::edge_pick::{Of, pick, shape_of};
     use cad_geom::det;
     use cad_geom::det::DetMath;
     use cad_values::Vec3;
