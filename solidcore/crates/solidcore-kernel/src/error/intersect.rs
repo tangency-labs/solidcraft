@@ -644,10 +644,9 @@ impl IntersectFailure {
             | Self::PointAtEye
             | Self::TangentAlongNormal { .. } => ErrorKind::Degenerate,
             Self::Missing(_) => ErrorKind::Missing,
-            Self::NoEndSector
-            | Self::NoSectorEdgeuse
-            | Self::StageFailed
-            | Self::Defect { .. } => ErrorKind::StageFailed,
+            Self::NoEndSector | Self::NoSectorEdgeuse | Self::StageFailed | Self::Defect { .. } => {
+                ErrorKind::StageFailed
+            }
             Self::OutsideDomain(_)
             | Self::ParameterOffClassifiedCurve { .. }
             | Self::PointOutsideDomain { .. }

@@ -1512,9 +1512,9 @@ impl OffsetFailure {
             | Self::GapCornerBlendNotMade { .. }
             | Self::Inconsistent(_)
             | Self::VertexArcsNotOneSphere => ErrorKind::Failed,
-            Self::Folds { .. }
-            | Self::TubeFolds { .. }
-            | Self::TubeNotCertified { .. } => ErrorKind::OffsetFolds,
+            Self::Folds { .. } | Self::TubeFolds { .. } | Self::TubeNotCertified { .. } => {
+                ErrorKind::OffsetFolds
+            }
             Self::LoopsCross { .. } => ErrorKind::OffsetLoopsCross,
             Self::Missing(_) => ErrorKind::Missing,
             Self::SectionOrderLost { .. } | Self::WallsTouch { .. } => ErrorKind::OffsetWallsTouch,

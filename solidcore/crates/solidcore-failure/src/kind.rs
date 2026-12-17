@@ -589,9 +589,10 @@ mod tests {
         // defects, refusals and the sized ones
         let defects = [115, 125, 126, 127];
         let unsized_refusals = [102, 128, 130, 131, 132, 133];
-        for &(kind, code, _) in PINNED.iter().filter(|r| {
-            (101..=133).contains(&r.1) || r.1 == 135
-        }) {
+        for &(kind, code, _) in PINNED
+            .iter()
+            .filter(|r| (101..=133).contains(&r.1) || r.1 == 135)
+        {
             assert_eq!(kind.is_defect(), defects.contains(&code), "{kind:?}");
             assert_eq!(kind.is_refusal(), !defects.contains(&code), "{kind:?}");
             assert_eq!(
