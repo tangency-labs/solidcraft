@@ -37,6 +37,11 @@
       <integer>1</integer>
       <key>PayloadDisplayName</key>
       <string>SolidCraft</string>
+      <key>Recommended</key>
+      <dict>
+        <key>DefaultUnits</key>
+        <string>mm</string>
+      </dict>
       <key>CheckForUpdates</key>
       <integer>0</integer>
       <key>UsageStatistics</key>

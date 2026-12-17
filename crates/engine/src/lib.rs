@@ -62,6 +62,7 @@ pub mod render_screens;
 pub mod report_issue;
 pub mod sample;
 pub mod schema;
+pub mod script_api;
 pub mod selection_context;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod slicer_files;
@@ -111,6 +112,7 @@ pub use cmd::find_command;
 pub use cmd::joinable_body;
 pub use cmd::marked_body;
 pub use cmd::motion::AutomaticExplode;
+pub use cmd::motion::shown_exploded_view;
 pub use cmd::motion_warm::{WarmStart, study_step_copy, warm_start_after};
 pub use cmd::named_view_camera;
 pub use cmd::normalize_command_id;
@@ -435,7 +437,7 @@ pub enum Sel {
     },
     /// A sampled point of an imported point cloud (#8933).
     PointCloudPoint {
-        cloud: u64,
+        cloud: solidcraft_doc::ids::ObjectId,
         index: usize,
         point: Vec3,
     },
@@ -1249,6 +1251,9 @@ impl Preview {
     }
 }
 
+/// The world [`Session::drawn_world_state`] drew the beads on, the beads, and the world with them.
+type DrawnWorld = (Arc<solidcraft_doc::ModelState>, Arc<[solidcraft_doc::ModelBody]>, Arc<solidcraft_doc::ModelState>);
+
 /// Prepared world geometry depends on design/model identity and placement context, not
 /// selection or the view revision. Retained Arcs prevent pointer reuse after a design closes.
 #[derive(Clone)]
@@ -1697,6 +1702,9 @@ pub struct Session {
     /// not a move of the design's, so the placements the design reports and Capture Position
     /// keeps leave it out ([`Session::uncaptured_moves`]).
     pub exploded: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
+    /// The exploded view `explode.show` showed last, by id, kept when it is left: with `exploded`
+    /// it tells apart views that move the same way ([`shown_exploded_view`], #26898).
+    pub exploded_view: Option<u64>,
     /// The poses shown in place of the design's own (`Assembly::poses`) for the copies that
     /// flexible occurrences of linked subassemblies have of their parts: display only, as an
     /// entry of `pending_moves` is for an occurrence. Such a copy is no occurrence, so no move
@@ -1751,6 +1759,9 @@ pub struct Session {
     deferred_edits: Vec<u64>,
     deferred_dirty: bool,
     world_cache: std::sync::Mutex<Option<WorldCache>>,
+    /// The world the beads were last drawn on, the beads, and that world with them
+    /// ([`Session::drawn_world_state`] of a design with occurrences).
+    drawn_cache: std::sync::Mutex<Option<DrawnWorld>>,
     overhang_plate: std::sync::Mutex<Option<view::OverhangPlate>>,
     /// The design the joints were last solved for, as the solve left it, and the model it read
     /// (see [`Session::solve_joints`]).
@@ -2766,6 +2777,7 @@ impl Session {
             pending_joint_bases: Default::default(),
             last_capture_state: None,
             exploded: Default::default(),
+            exploded_view: None,
             pending_poses: None,
             config_baseline: None,
             study_model_baseline: None,
@@ -2775,6 +2787,7 @@ impl Session {
             drag_preview: None,
             play_preview: None,
             world_cache: Default::default(),
+            drawn_cache: Default::default(),
             overhang_plate: Default::default(),
             joints_settled: None,
             joint_issues: Default::default(),
@@ -3608,6 +3621,40 @@ impl Session {
         Ok(self.world_state()?.bodies.iter().filter(|b| self.body_visible(&b.name)).map(|b| b.name.clone()).collect())
     }
 
+    /// The welds' beads, display only for the Welds folder: not bodies of the model, so they are
+    /// not in [`Session::world_state`], mass properties or exports.
+    pub fn weld_beads(&self) -> Arc<[solidcraft_doc::ModelBody]> {
+        self.model.weld_beads()
+    }
+
+    /// What the viewport draws: [`Session::world_state`] with the welds' beads after its bodies
+    /// ([`solidcraft_doc::Model::drawn_state`]), for drawing only.
+    pub fn drawn_world_state(&self) -> Result<Arc<solidcraft_doc::ModelState>> {
+        if self.doc.occurrences.is_empty() {
+            return Ok(self.model.drawn_state());
+        }
+        let world = self.world_state()?;
+        let beads = self.model.weld_beads();
+        if beads.is_empty() {
+            return Ok(world);
+        }
+        // A weld is no feature of a component, so its beads are the root's, placed where the
+        // root is (the identity), as when they were bodies of the model. Kept while the world and
+        // the beads are the same, so the viewport meshes them once.
+        if let Ok(c) = self.drawn_cache.lock()
+            && let Some((w, b, drawn)) = c.as_ref()
+            && Arc::ptr_eq(w, &world)
+            && Arc::ptr_eq(b, &beads)
+        {
+            return Ok(drawn.clone());
+        }
+        let drawn = Arc::new(world.with_bodies(world.bodies.iter().cloned().chain(beads.iter().cloned()).collect()));
+        if let Ok(mut c) = self.drawn_cache.lock() {
+            *c = Some((world, beads, drawn.clone()));
+        }
+        Ok(drawn)
+    }
+
     /// The model placed in the world through component occurrences (and uncaptured moves): what
     /// to display, measure, pick and export. The same as `model.state()` without components.
     /// An error when the model cannot be placed (see [`solidcraft_doc::world_state`]).
@@ -3910,6 +3957,14 @@ impl Session {
         if rechecking {
             self.recheck = cmd::open_saved_model::Recheck::start(self.doc.clone(), None, self.model.state(), self.validation());
         }
+    }
+
+    /// Stops the rebuild running beside the window ([`Session::settle_recheck`]) without taking
+    /// it: after the kernel the router asks first changed, its model would be the old kernel's,
+    /// and the design is built from nothing on the new one (`timeline.compute_all`), off the
+    /// window thread, where a recheck would only build it all again.
+    pub fn drop_recheck(&mut self) {
+        drop(self.recheck.take());
     }
 
     /// The design built again from nothing (`timeline.compute_all`): a fresh model under the same
@@ -5047,6 +5102,7 @@ impl Session {
                 || self.doc.differs_only_in_part_properties(&before.doc)
                 || self.doc.differs_only_in_appearance(&before.doc)
                 || self.doc.differs_only_in_browser(&before.doc)
+                || self.doc.differs_only_in_user_parameter_groups(&before.doc)
                 || self.doc.differs_only_in_drawings(&before.doc)
                 || self.doc.differs_only_in_sketch_colors(&before.doc)
                 || self.cable_routes_only_change(&before.doc))
@@ -5737,8 +5793,9 @@ impl Session {
         if outermost {
             frames::reset_inner_undoable();
         }
-        let mut mapped = if outermost { frames::prepare_world_picks(self, spec.id, params)? } else { None };
-        let _copy_context = outermost.then(|| frames::copy_context(spec.id, mapped.as_mut()));
+        let world_picks = frames::take_host_world_picks() || outermost;
+        let mut mapped = if world_picks { frames::prepare_world_picks(self, spec.id, params)? } else { None };
+        let _copy_context = world_picks.then(|| frames::copy_context(spec.id, mapped.as_mut()));
         let params = mapped.as_ref().unwrap_or(params);
         let journal_form = outermost && self.crash_journal && crash::enabled();
         let form_replay_before = journal_form.then(|| self.form_replay_revision()).flatten();
@@ -6481,6 +6538,7 @@ impl Session {
             pending_joint_bases: self.pending_joint_bases.clone(),
             last_capture_state: self.last_capture_state.clone(),
             exploded: self.exploded.clone(),
+            exploded_view: self.exploded_view,
             // A copy solves and shows its own design, not the poses this one only shows.
             pending_poses: None,
             config_baseline: self.config_baseline.clone(),
@@ -6491,6 +6549,7 @@ impl Session {
             drag_preview: None,
             play_preview: None,
             world_cache: std::sync::Mutex::new(self.world_cache.lock().ok().and_then(|cache| cache.clone())),
+            drawn_cache: Default::default(),
             overhang_plate: Default::default(),
             joints_settled: self.joints_settled.clone(),
             joint_issues: self.joint_issues.clone(),
@@ -6729,6 +6788,7 @@ impl Session {
             pending_joint_bases: Default::default(),
             last_capture_state: None,
             exploded: Default::default(),
+            exploded_view: None,
             pending_poses: None,
             config_baseline: None,
             study_model_baseline: None,
@@ -6738,6 +6798,7 @@ impl Session {
             drag_preview: None,
             play_preview: None,
             world_cache: Default::default(),
+            drawn_cache: Default::default(),
             overhang_plate: Default::default(),
             joints_settled: None,
             joint_issues: Default::default(),
@@ -7653,6 +7714,7 @@ impl Session {
         self.pending_joint_bases = computed.pending_joint_bases;
         self.last_capture_state = computed.last_capture_state;
         self.exploded = computed.exploded;
+        self.exploded_view = computed.exploded_view;
         self.config_baseline = computed.config_baseline;
         self.study_model_baseline = computed.study_model_baseline;
         self.row_models = computed.row_models;
@@ -8309,6 +8371,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         metadata,
         params,
         text_params,
+        user_parameter_groups,
         features: _,
         marker,
         next_id,
@@ -8380,6 +8443,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *metadata == b.metadata
         && *params == b.params
         && *text_params == b.text_params
+        && *user_parameter_groups == b.user_parameter_groups
         && *marker == b.marker
         && *next_id == b.next_id
         && *reserved_body_names == b.reserved_body_names

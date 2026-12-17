@@ -444,7 +444,7 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
         FeatureKind::Pattern { .. } => "pattern_circ",
         FeatureKind::Mirror { .. } => "mirror",
         FeatureKind::ConstructionPlane { plane } => construction_plane_icon(plane),
-        FeatureKind::ConstructionAxis { def } => match def {
+        FeatureKind::ConstructionAxis { def, .. } => match def {
             AxisDef::ThroughFace { .. } => "axis_through_cylinder",
             AxisDef::NormalToFace { .. } => "axis_normal_to_face",
             AxisDef::TwoPlanes { .. } => "axis_two_planes",
@@ -546,7 +546,8 @@ pub(crate) fn folder_kind_icon(app: &SolveApp, id: ObjectId) -> Option<&'static 
 }
 
 fn construction_plane_icon(plane: &PlaneRef) -> &'static str {
-    match plane {
+    // A reversed plane (#30164) shows how it is made.
+    match plane.unreversed().0 {
         PlaneRef::AtAngle { .. } => "plane_angle",
         PlaneRef::Midplane { .. } => "plane_midplane",
         PlaneRef::TwoEdges { .. } => "plane_two_edges",
@@ -770,7 +771,12 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     if let Some(sketch) = TimelineKind::of(&feature.kind).profile_sketch() {
         let item = Item::action("ui.editSketch", "Edit Profile Sketch", "sketch").with(json!({ "sketch": sketch.0 }));
         v.push(rule.one(naming_profile_sketch(app, item, Some(sketch.0))));
-        v.push(rule.one(Item::action("ui.editDimensions", "Edit Dimensions", "dimension").with(json!({ "sketch": sketch.0 }))));
+    }
+    // Edit Dimensions shows the profile sketch's dimensions and the feature's own values (#6642).
+    let sketch = TimelineKind::of(&feature.kind).profile_sketch();
+    if sketch.is_some() || !crate::feature_dims::inputs(app, id).is_empty() {
+        let item = Item::action("ui.editDimensions", "Edit Dimensions", "dimension").with(json!({ "sketch": sketch.map(|s| s.0), "feature": id }));
+        v.push(rule.one(item));
     }
     // Its own message, not a literal: no catalog held the literal, so the item stayed English
     // in every language (#8301).
@@ -1272,6 +1278,8 @@ fn select_one(app: &mut SolveApp, id: u64) {
     app.tree.picked_timeline_groups.clear();
     app.tree.timeline_anchor = Some(anchor_key(id));
     let _ = app.run("select.set", json!({"items": [{"type": "feature", "id": id}]}));
+    // Its dimensions on the model, as a click on one of its faces shows them (#6642).
+    crate::feature_dims::clicked(app, Some(&solidcraft_engine::Sel::Feature { id }), None);
 }
 
 /// Ctrl+click on a feature: add it to the selection, or take it out.
@@ -2357,7 +2365,7 @@ mod tests {
             ("two_points", AxisDef::TwoPoints { a: point(), b: point() }),
             ("edge", AxisDef::Edge { edge: point() }),
         ] {
-            cases.push((format!("construct.axis.{id}"), FeatureKind::ConstructionAxis { def }));
+            cases.push((format!("construct.axis.{id}"), FeatureKind::ConstructionAxis { def, reverse: false }));
         }
         for (id, def) in [
             ("vertex", PointDef::At { point: point() }),
