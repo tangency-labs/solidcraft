@@ -21,7 +21,7 @@ use solidcraft_viewport::Camera;
 use crate::SolveApp;
 use crate::prefs::{OrbitAround, model_point_under, pivot_under};
 use crate::space_mouse::Motion;
-use crate::viewport::{Hit, NavMode, axis_rect, boxes_in_view, nearest_quarter_turn, pick, pick_cached, projection};
+use crate::viewport::{NavMode, axis_rect, boxes_in_view, nearest_quarter_turn, pick, projection};
 
 #[cfg(test)]
 #[path = "navigation_motion_tests.rs"]
@@ -544,8 +544,9 @@ fn zoom_point(app: &mut SolveApp, rect: Rect, point: Option<Pos2>, surface: bool
     point.map(|p| {
         let proj = projection(app, rect);
         // Toward the model's surface under the cursor, else the target's depth.
-        if surface && let Some(q) = pick_cached(app, &proj, p).iter().find_map(|h| if let Hit::Face { point, .. } = h { Some(*point) } else { None })
-        {
+        // Only the faces are asked for: the pick behind them also searches edges, vertices and
+        // sketches, and its cache never holds from one notch to the next.
+        if surface && let Some(q) = crate::viewport::surface_under(app, &proj, p) {
             return q;
         }
         let (o, d) = proj.ray(p);
@@ -7938,8 +7939,8 @@ mod view_key_tests {
             h.app.cam.target -= h.app.cam.back() * shift;
             let proj = projection(&h.app, rect);
             assert!(proj.cam.fov <= 0.0, "shift {shift}: the pick must use the orthographic ray");
-            let hits = pick_cached(&mut h.app, &proj, rect.center());
-            assert!(hits.iter().any(|hit| matches!(hit, Hit::Face { .. })), "shift {shift}: no pick");
+            let hits = crate::viewport::pick_cached(&mut h.app, &proj, rect.center());
+            assert!(hits.iter().any(|hit| matches!(hit, crate::viewport::Hit::Face { .. })), "shift {shift}: no pick");
         }
     }
 
