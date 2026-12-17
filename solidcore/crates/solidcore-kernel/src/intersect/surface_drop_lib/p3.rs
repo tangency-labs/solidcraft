@@ -1232,13 +1232,25 @@ fn knot_line_crossing(
     Ok(None)
 }
 
-/// Whether a UV tangent has a component along each axis: a start on a side of the domain
-/// whose tangent has one runs off the side by its ratio, however shallow (the domain flags
-/// call only a turn of 30 degrees or more leaving or entering), and the fix-up of the
-/// flushed polygon moves its control points; one with none (to rounding) runs along it.
-fn runs_across(tangent: Vec2) -> bool {
-    let (a, b) = (tangent.x.abs(), tangent.y.abs());
-    min2(a, b) > EFF_ZERO * max2(a, b)
+/// Whether the UV tangent at the point `at` of a start on a side of `domain` runs off that
+/// side: the side is the nearest one, and the tangent has a component across it, however
+/// shallow (the domain flags call only a turn of 30 degrees or more leaving or entering, and
+/// the fix-up of the flushed polygon moves the control points beside the knot onto the side
+/// whatever the angle). A tangent with none, to rounding, runs along the side. At a corner of
+/// the domain (two sides equally near) any component runs off one of them.
+fn runs_across(tangent: Vec2, at: Point2, domain: &Extent2d) -> bool {
+    let (u, v) = (domain.u_interval(), domain.v_interval());
+    let to_u = (at.x - u.min()).abs().min((at.x - u.max()).abs());
+    let to_v = (at.y - v.min()).abs().min((at.y - v.max()).abs());
+    let (x, y) = (tangent.x.abs(), tangent.y.abs());
+    let across = if to_u < to_v {
+        x
+    } else if to_v < to_u {
+        y
+    } else {
+        max2(x, y)
+    };
+    across > EFF_ZERO * max2(x, y)
 }
 
 /// Not upstream (#29195): whether the piece of the dropped curve a knot-line crossing at
@@ -2820,7 +2832,11 @@ impl Surface {
                                         if again.on_boundary == Some(true)
                                             && (again.entering_domain != Some(false)
                                                 || again.leaving_domain != Some(false)
-                                                || runs_across(again.uv_pd[1])) => {}
+                                                || runs_across(
+                                                    again.uv_pd[1],
+                                                    again.uv_pd[0],
+                                                    &s_uv_domain,
+                                                )) => {}
                                     Ok(_) => start.uv_pd[1] = again.uv_pd[1],
                                     Err(e) if e.is_unported_or_cancelled() => return Err(e),
                                     Err(_) => {}
@@ -5826,6 +5842,49 @@ mod tests {
         let surface = Surface::from(extrusion);
         let interval = Extent1d::from_min_max(0.0, 2.0);
         let points = [(0.0, 0.0), (1.0, 0.0), (2.0, 0.25)].map(|(x, z)| Point3::new(x, 0.0, z));
+        let curve = bezier_pieces(1, &points, &[0.0, 0.5, 2.0]);
+        let tol = 1e-3;
+        let dropped = surface
+            .drop_curve::<NoObject>(&k, &domain, &curve, &interval, tol, true, None, true)
+            .unwrap();
+        assert_eq!(dropped.uv_curves.len(), 1, "{dropped:?}");
+        let uv = &dropped.uv_curves[0];
+        let mut worst = (0.0_f64, 0.0);
+        for i in 0..=40_000 {
+            let t = f64::from(i) * 5e-5;
+            let p = uv.evaluate_point(&k, t).unwrap();
+            let c = curve.evaluate_point(&k, t).unwrap();
+            let s = surface.evaluate_point(&k, Point2::new(p.x, p.y)).unwrap();
+            if s.distance(c) > worst.0 {
+                worst = (s.distance(c), t);
+            }
+        }
+        assert!(worst.0 <= tol, "{} off the curve at {}", worst.0, worst.1);
+    }
+
+    /// The same with a skew extrusion axis `(0.96, 0, 0.28)`: the turn at the knot is 16.26
+    /// degrees in space, both flags stay false, and the UV tangent ahead is `(0, 2/3)`, which
+    /// goes straight across the side `v = 0` though its u component is zero (Otto's case); the
+    /// flush then leaves `4/27` at `t = 1` against `1e-3`.
+    #[test]
+    fn a_drop_turning_off_the_side_of_a_skew_extrusion_stays_within_the_tolerance() {
+        use crate::surface::surf_of_extrusion::SurfOfExtrusion;
+        let k = Kernel::default();
+        let points = [0.0, 3.0].map(|x| Point3::new(x, 0.0, 0.0));
+        let domain = Extent2d::from_bounds(0.0, 0.0, 3.0, 2.0);
+        let mut extrusion = SurfOfExtrusion::new(
+            &k,
+            bezier_pieces(1, &points, &[0.0, 3.0]),
+            Point3::ZERO,
+            Vec3::new(0.96, 0.0, 0.28),
+            domain,
+            false,
+        )
+        .unwrap();
+        extrusion.make_nurb(&k).unwrap();
+        let surface = Surface::from(extrusion);
+        let interval = Extent1d::from_min_max(0.0, 2.0);
+        let points = [(0.0, 0.0), (1.0, 0.0), (1.96, 0.28)].map(|(x, z)| Point3::new(x, 0.0, z));
         let curve = bezier_pieces(1, &points, &[0.0, 0.5, 2.0]);
         let tol = 1e-3;
         let dropped = surface
