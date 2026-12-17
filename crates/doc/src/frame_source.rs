@@ -33,9 +33,77 @@ fn plane_source(doc: &Document, plane: &PlaneRef) -> Option<FrameSource> {
             doc.feature(feature.0).map(|f| FrameSource { feature: Some(feature.0), component: f.component })
         }
         PlaneRef::Datum { datum } => doc.stored_path_placement(&datum.path).map(|(component, _)| FrameSource { feature: None, component }),
-        PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } => plane_source(doc, base),
+        PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::ThroughPoint { base, .. } => {
+            plane_source(doc, base)
+        }
         _ => None,
     }
+}
+
+/// Whether each tool, then each plane, of a Boundary Fill of `component` is another component's.
+fn foreign_inputs(doc: &Document, st: &ModelState, component: u64, kind: &FeatureKind) -> Vec<bool> {
+    let FeatureKind::BoundaryFill { tools, planes, .. } = kind else { return Vec::new() };
+    let tools = tools.iter().map(|t| st.body(t).is_some_and(|b| doc.model_body_component(b) != component));
+    tools.chain(planes.iter().map(|p| plane_source(doc, p).is_some_and(|s| s.component != component))).collect()
+}
+
+/// The frame to store for a fill of `component` that keeps its cells relative to `cells`, given in
+/// the world, and reads `source`; `None` when the component's live placement says the same.
+fn stored_frame(doc: &Document, component: u64, source: Option<FrameSource>, cells: &Mat) -> Option<Mat> {
+    let ancestor = source.map_or(component, |s| doc.common_ancestor(component, s.component));
+    let stored = crate::mat_mul(&crate::mat_inverse(&doc.component_transform(ancestor))?, cells);
+    (crate::is_placement(&stored) && !(ancestor == component && crate::is_identity(&stored))).then_some(stored)
+}
+
+/// The captured frame of the Boundary Fill `f` once an edit gives it the inputs of `kind`: the fill
+/// stays as far from its tools as its component went since it was made. The outer `None` when there
+/// is nothing to keep, and the frame is captured as for a new fill. `st` is the model the fill
+/// starts from.
+pub fn fill_frame_after_edit(doc: &Document, st: &ModelState, f: &Feature, kind: &FeatureKind) -> Option<Option<Mat>> {
+    f.profile_frame?;
+    if !matches!((&f.kind, kind), (FeatureKind::BoundaryFill { .. }, FeatureKind::BoundaryFill { .. })) {
+        return None;
+    }
+    let source = frame_source(doc, st, f.component, kind);
+    (frame_source(doc, st, f.component, &f.kind).is_some() == source.is_some())
+        .then(|| stored_frame(doc, f.component, source, &FillFrames::of(doc, st, f).cells))
+}
+
+/// The captured frame of the Boundary Fill `old` of `before` once features have moved between
+/// components, as `new` of `after`, so the fill stays where it is in the world. The outer `None`
+/// when no frame can do that.
+///
+/// A captured fill is carried away from the tools and planes of other components, while those of
+/// its own component come along. So after the component has moved, all that it was carried from must
+/// end up in other components, or every input in its own.
+pub fn fill_frame_after_move(before: &Document, st: &ModelState, old: &Feature, after: &Document, new: &Feature) -> Option<Option<Mat>> {
+    if old.profile_frame.is_none() {
+        return Some(None);
+    }
+    let frames = FillFrames::of(before, st, old);
+    let live = after.component_transform(new.component);
+    let source = frame_source(after, st, new.component, &new.kind);
+    let in_place = frames.cells.iter().flatten().zip(frames.live.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-9);
+    let mut cells = live;
+    if !in_place {
+        let was = foreign_inputs(before, st, old.component, &old.kind);
+        let now = foreign_inputs(after, st, new.component, &new.kind);
+        // With every input its own, the fill was carried from them all.
+        let all = !was.contains(&true);
+        let mut inputs = was.iter().map(|foreign| all || *foreign).zip(now);
+        let carried = if source.is_some() {
+            // The other components' inputs, all carried from or none; its own never.
+            let carried = inputs.clone().find(|(_, foreign)| *foreign).is_some_and(|(carried, _)| carried);
+            inputs.all(|(c, foreign)| c == (foreign && carried)).then_some(carried)?
+        } else {
+            let carried = inputs.clone().next().is_some_and(|(carried, _)| carried);
+            inputs.all(|(c, _)| c == carried).then_some(carried)?
+        };
+        if carried {
+            cells = crate::mat_mul(&crate::mat_mul(&frames.cells, &crate::mat_inverse(&frames.live)?), &live);
+        }
+    }
+    Some(stored_frame(after, new.component, source, &cells))
 }
 
 /// Where a Boundary Fill reads its inputs and places its cells, in the world.
