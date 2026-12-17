@@ -725,8 +725,10 @@ pub(super) fn repair_periodic_seam_uv_trims(k: &Kernel, brep: &mut Brep) -> Resu
                     let Some((p0, p1)) = ends.get(i).copied().flatten() else {
                         continue;
                     };
-                    let prev_idx = (i + eus.len() - 1) % eus.len();
-                    let next_idx = (i + 1) % eus.len();
+                    let prev_idx = i
+                        .checked_sub(1)
+                        .unwrap_or_else(|| eus.len().saturating_sub(1));
+                    let next_idx = if i + 1 < eus.len() { i + 1 } else { 0 };
                     let (Some((_, prev_end)), Some((next_start, _))) = (
                         ends.get(prev_idx).copied().flatten(),
                         ends.get(next_idx).copied().flatten(),
@@ -2024,7 +2026,7 @@ fn maybe_emit_overshoot_extension_prism(
         return Ok(());
     }
 
-    let mut ccw_oe: Vec<OrientedEdge> = if outer_area >= 0.0 {
+    let ccw_oe: Vec<OrientedEdge> = if outer_area >= 0.0 {
         outer_lp.edges.clone()
     } else {
         outer_lp
@@ -2043,7 +2045,7 @@ fn maybe_emit_overshoot_extension_prism(
 
     let mut segments: Vec<OuterWallSegment<'_>> = Vec::new();
     let is_single_edge = ccw_oe.len() == 1;
-    for oe in ccw_oe.drain(..) {
+    for oe in ccw_oe {
         k.check_cancelled(OP)?;
         let Some(partner) = find_edge_partner(raw, sheet.id, oe.edge) else {
             return Ok(());

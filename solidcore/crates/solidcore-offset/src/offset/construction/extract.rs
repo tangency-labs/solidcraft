@@ -1037,7 +1037,7 @@ fn extract_solid_inner(
         options,
         &step_wall_faces,
         &face_prov,
-        notifications,
+        notifications.as_deref_mut(),
     )?;
 
     bp4::shrink_geometry(k, &mut brep)?;
@@ -1053,6 +1053,39 @@ fn extract_solid_inner(
             if l.base().gw_nurb().is_none() {
                 let _ = l.make_nurb();
             }
+        }
+    }
+    if let Some(notif) = notifications {
+        if source_brep
+            .is_some_and(|s| s.naming() == solidcore_kernel::topology::NamingScheme::Caller)
+        {
+            for f in bp1::faces(&brep, None)? {
+                let owner = (notif.result_key_of)(EntityRef::Face(f));
+                let face_tol = brep.face(f)?.tolerance;
+                if let Some(surf) = brep.face_mut(f)?.surface.as_mut() {
+                    surf.set_owner(Some(owner));
+                    surf.set_owner_zone_tol_3d(Some(face_tol));
+                }
+                brep.set_geometry_owner_key(EntityRef::Face(f), Some(owner));
+            }
+            for e in bp1::edges(&brep, None)? {
+                let owner = (notif.result_key_of)(EntityRef::Edge(e));
+                let edge_tol = brep.edge(e)?.tolerance;
+                if let Some(crv) = brep.edge_mut(e)?.curve.as_mut() {
+                    crv.set_owner(Some(owner), None);
+                    crv.set_owner_zone_tol_3d(Some(edge_tol));
+                }
+                brep.set_geometry_owner_key(EntityRef::Edge(e), Some(owner));
+            }
+            let eu_ids: Vec<_> = brep.edgeuses().iter().map(|(id, _)| id).collect();
+            for eu in eu_ids {
+                let owner = (notif.result_key_of)(EntityRef::Edgeuse(eu));
+                if let Some(uv) = brep.edgeuse_mut(eu)?.uv_trim_curve.as_mut() {
+                    uv.set_owner(Some(owner), None);
+                }
+                brep.set_geometry_owner_key(EntityRef::Edgeuse(eu), Some(owner));
+            }
+            brep.set_naming(solidcore_kernel::topology::NamingScheme::Caller);
         }
     }
     brep.refresh_cached_topology();
