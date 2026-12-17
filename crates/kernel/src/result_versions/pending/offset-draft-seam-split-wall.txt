@@ -1,0 +1,1 @@
+offset: a draft of one half of a wall the kernel holds as two faces at its seam (a cylinder or cone turned a whole turn) drafts the whole wall instead of refusing at the seam corner
