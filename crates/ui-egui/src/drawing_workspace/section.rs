@@ -486,7 +486,7 @@ mod tests {
         h.app.drawing_workspace.section = None;
         assert!(crate::drawing_workspace::start_section(&mut h.app, front));
         let ctx = egui::Context::default();
-        ctx.begin_pass(egui::RawInput { modifiers: egui::Modifiers::ALT, ..Default::default() });
+        ctx.begin_pass(egui::RawInput { events: vec![egui::Event::ModifiersChanged(egui::Modifiers::ALT)], ..Default::default() });
         let held = egui::Painter::new(ctx, egui::LayerId::background(), egui::Rect::EVERYTHING);
         on_sheet(&mut h.app, &held, at, &objects, sheet, Vec2::new(124.0, 146.0), true);
         assert!(starts_at(&h, Vec2::new(124.0, 146.0)), "snaps off: {:?}", h.app.drawing_workspace.section);
@@ -531,7 +531,7 @@ mod tests {
         h.app.drawing_workspace.section = None;
         assert!(crate::drawing_workspace::start_section(&mut h.app, front));
         let ctx = egui::Context::default();
-        ctx.begin_pass(egui::RawInput { modifiers: egui::Modifiers::ALT, ..Default::default() });
+        ctx.begin_pass(egui::RawInput { events: vec![egui::Event::ModifiersChanged(egui::Modifiers::ALT)], ..Default::default() });
         let held = egui::Painter::new(ctx, egui::LayerId::background(), egui::Rect::EVERYTHING);
         on_sheet(&mut h.app, &held, at, &objects, sheet, Vec2::new(124.0, 146.0), false);
         assert_eq!(draft(&h).tracked, [None, None], "snaps off, nothing tracked");
