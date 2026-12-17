@@ -962,6 +962,7 @@ fn old_sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
         refinement_truncated,
         elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
         sampling: String::new(),
+        not_checked: Vec::new(),
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| bad(CMD, e.to_string()))
