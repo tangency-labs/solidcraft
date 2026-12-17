@@ -2587,13 +2587,15 @@ fn fillet_side(
             order.push(i);
         }
     }
-    // edges of one part only: the parts touching them are the ones it is welded to (an edge
-    // where two separate parts meet names only the part it was clicked on)
-    if let [first] = order[..]
-        && line.iter().all(|p| p.edge)
-    {
-        let points: Vec<[f64; 3]> = line.iter().filter_map(|p| p.at).collect();
-        order.extend((0..parts.len()).filter(|&i| i != first && points.iter().any(|&q| distance_within(parts[i].1, q, BELOW_REACH) <= BELOW_REACH)));
+    // edges only: the parts touching them are the ones they are welded to (an edge where two
+    // separate parts meet names only the part it was clicked on). Looked for at each edge that
+    // touches no other part named: two posts on a plate, an edge of each, name no plate
+    if line.iter().all(|p| p.edge) {
+        let touches = |i: usize, q: [f64; 3]| distance_within(parts[i].1, q, BELOW_REACH) <= BELOW_REACH;
+        let alone: Vec<[f64; 3]> =
+            line.iter().filter_map(|p| p.at.filter(|&q| !order.iter().any(|&i| i != p.part && touches(i, q)))).collect();
+        let under: Vec<usize> = (0..parts.len()).filter(|i| !order.contains(i) && alone.iter().any(|&q| touches(*i, q))).collect();
+        order.extend(under);
     }
     let one_pick = picks.len() == 1;
     let size = fillet_size(s)?;

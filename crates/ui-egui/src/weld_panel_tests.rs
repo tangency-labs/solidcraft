@@ -37,7 +37,7 @@ fn weld_panel_fillet_board_section_heights_and_order() {
     let mut state = WeldPanelState::specimen(WeldType::Fillet, false);
     let (_, m) = render(&ctx, &mut state, false, vec![]);
     // Length (From/To) sits under the size on the types that build it
-    let board = ["type", "where", "size", "length", "face", "advanced", "notices", "process"];
+    let board = ["type", "where", "size", "length", "face", "advanced", "passes", "notices", "process"];
     println!(
         "Weld fillet measured heights: {:?}; total {}",
         m.sections.iter().map(|(key, rect)| (*key, rect.height())).collect::<Vec<_>>(),
@@ -264,7 +264,7 @@ fn weld_panel_advanced_header_is_frameless_and_stays_inside_the_card() {
             for shape in &output.shapes {
                 inspect(&shape.shape, card, row, shape.clip_rect, &mut bounds, &mut text);
             }
-            assert_eq!(text.iter().map(|(label, _)| label.as_str()).collect::<Vec<_>>(), ["Penetration, density"]);
+            assert_eq!(text.iter().map(|(label, _)| label.as_str()).collect::<Vec<_>>(), ["Penetration, shape per half"]);
             close(row.height(), 36.0, 0.5);
             println!("dark={dark}, open={open}: card {card:?}, painted {bounds:?}, Advanced {row:?}, text {text:?}");
         }

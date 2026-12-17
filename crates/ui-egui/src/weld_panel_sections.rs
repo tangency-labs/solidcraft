@@ -1200,7 +1200,7 @@ fn measure_body(rects: &[(String, Rect)]) -> Measurements {
         ..Default::default()
     };
     // the sections in the order the panel shows them; a type has only the ones it uses
-    for key in ["type", "where", "size", "length", "face", "advanced", "notices", "look", "process", "symbol"] {
+    for key in ["type", "where", "size", "length", "face", "advanced", "passes", "notices", "look", "process", "symbol"] {
         if let Some(rect) = find(&format!("dialog:group:{key}")) {
             m.sections.push((key, rect));
         }

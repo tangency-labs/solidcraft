@@ -733,6 +733,43 @@ fn fillets_in_lengths_on_both_sides_or_round_a_rod_are_laid_in_passes() {
     }
 }
 
+/// Temporary probe (17 Dec): why the passes of a ring round a rod are not laid. Prints the joint
+/// its passes are read along, and the bead's section through the axis at several angles.
+#[test]
+#[ignore = "temporary probe, prints only"]
+fn probe_the_section_of_a_ring_round_a_rod() {
+    let rod = solidcraft_kernel::cylinder([0.0, 0.0, 8.0].into(), UP.into(), 10.0, 30.0).unwrap();
+    let plate = block([-30.0, -30.0, 0.0], [30.0, 30.0, 8.0]);
+    let side = rod.face_hits_by_ray([30.0, 0.0, 20.0], [-1.0, 0.0, 0.0]).unwrap()[0];
+    let top = [20.0, 0.0, 8.0];
+    let line = vec![face("rod", side.face, side.point), face("plate", face_at(&plate, UP, top), top)];
+    let s = saved("fillet", &[("z", 12.0)], vec![("line", line)], |s| (s.face, s.size_by_leg) = ("flat".into(), true));
+    let parts = [("rod", &rod), ("plate", &plate)];
+    let whole = build_weld(&s, &parts).unwrap();
+    let joints = super::pass_joints(&s, &parts);
+    println!("PROBE rod picked at {:?}, joints {}", side.point, joints.len());
+    for j in &joints {
+        println!("PROBE joint ring {:?} root {:?}", j.ring, j.root);
+        for bead in &whole.bodies {
+            println!("PROBE bead faces {} edges {} lumps {:?}", bead.face_count(), bead.edge_count(), bead.lumps().map(|l| l.len()).ok());
+            match j.section(bead, &j.frame) {
+                Ok(section) => println!("PROBE section read, at the joint: {}", section.near(j.root.into(), super::OFF_JOINT + 0.1)),
+                Err(e) => println!("PROBE section refused: {e}"),
+            }
+        }
+    }
+    for degrees in [0.0_f64, 7.0, 45.0, 90.0, 97.0, 180.0, 270.0] {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let plane = solidcraft_kernel::api::Plane::new([0.0, 0.0, 8.0].into(), [cos, sin, 0.0].into(), UP.into()).unwrap();
+        for bead in &whole.bodies {
+            match solidcraft_kernel::plane_section_regions(bead, &plane, 1e-6) {
+                Ok(regions) => println!("PROBE plane at {degrees} degrees: {} regions", regions.len()),
+                Err(e) => println!("PROBE plane at {degrees} degrees: {e}"),
+            }
+        }
+    }
+}
+
 /// An 8 x 20 foot from z 8 to 40, its upright edges rounded to `r` (0: sharp); the corner at
 /// +x +y turns about (4 − r, 10 − r).
 fn rounded_box(r: f64) -> Body {
@@ -1702,7 +1739,6 @@ fn a_fillet_larger_than_its_thinner_part_builds_and_says_so() {
 
 #[test]
 fn a_butt_weld_between_plates_far_apart_is_refused_naming_the_gap() {
-    use crate::weld_groove::GrooveRefusal;
     // pg2-1 #3: the other plate moved 1 m away still got a groove 1 m wide
     let weld = |g: f64| {
         let (left, right) = (block([-g / 2.0 - 40.0, -20.0, 0.0], [-g / 2.0, 20.0, 8.0]), block([g / 2.0, -20.0, 0.0], [g / 2.0 + 40.0, 20.0, 8.0]));
@@ -1712,14 +1748,13 @@ fn a_butt_weld_between_plates_far_apart_is_refused_naming_the_gap() {
         let area = vec![face("left", face_at(&left, UP, lo), lo), face("right", face_at(&right, UP, ro), ro)];
         build_weld(&saved("butt", &[("h", 1.0)], vec![("groove", groove), ("area", area)], |_| ()), &[("left", &left), ("right", &right)])
     };
-    // 4 apart: filled, within twice the 8 mm plates (AWS D1.1:2025 7.21.4.2)
+    // 4 apart: filled, the most a single V bridges (ISO 9692-1:2004 Table 1 ref. 1.3)
     assert!(weld(4.0).is_ok());
     let far = weld(1000.0).err();
-    let refused = matches!(&far, Some(WeldBuildRefusal::Groove(GrooveRefusal::RootOpeningPastLimit { opening, limit }))
-        if (opening - 1000.0).abs() < 1e-6 && (limit - 16.0).abs() < 1e-9);
+    let refused = matches!(&far, Some(WeldBuildRefusal::TooFarApart { gap, max, .. }) if (gap - 1000.0).abs() < 1e-6 && *max == 4.0);
     assert!(refused, "{far:?}");
     let words = far.map(|e| e.to_string()).unwrap_or_default();
-    assert!(words.contains("1000.00 mm apart") && words.contains("984.00 mm closer"), "{words}");
+    assert!(words.contains("ISO 9692-1:2004, Table 1, ref. 1.3"), "{words}");
 }
 
 #[test]

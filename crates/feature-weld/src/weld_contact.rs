@@ -6087,8 +6087,8 @@ mod tests {
 
     #[test]
     fn sections_are_put_in_halfway_until_the_bead_between_dips_no_more_than_allowed() {
-        // the chord over a face of radius 6 dips gap² / 48: 8 apart 1.33, 2 apart 0.083, 1 apart
-        // 0.021, so halved down to 1 apart
+        // the chord over a face of radius 6 dips gap² / 48: 8 apart 1.33, 1 apart 0.021, 0.5 apart
+        // 0.005, so halved down to 0.5 apart (`DIP` 0.01)
         let mut s = prism_stretch(8.0, &[0.0, 8.0]);
         let put_in = |a: &Tri, b: &Tri, h: f64| -> Option<((Plane, Region2), Tri)> {
             let z = a.p[2] + h * (b.p[2] - a.p[2]);
@@ -6098,7 +6098,7 @@ mod tests {
         let dip = |a: &Tri, b: &Tri| (b.p[2] - a.p[2]).powi(2) / 48.0;
         densified(&mut s.lofts[0], &put_in, &dip);
         let at: Vec<f64> = s.lofts[0].1.iter().map(|t| t.p[2]).collect();
-        assert!(at.len() == 9 && at.iter().enumerate().all(|(k, z)| (z - k as f64).abs() < 1e-12), "{at:?}");
+        assert!(at.len() == 17 && at.iter().enumerate().all(|(k, z)| (z - 0.5 * k as f64).abs() < 1e-12), "{at:?}");
         // a layer that lays none leaves the loft as it was
         let mut kept = prism_stretch(8.0, &[0.0, 8.0]);
         densified(&mut kept.lofts[0], &|_, _, _| None, &dip);

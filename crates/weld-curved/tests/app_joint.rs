@@ -118,9 +118,11 @@ fn two_posts_on_a_plate_take_curved_beads_only_with_the_switch_on() {
     assert_eq!(on.bodies.len(), 8);
     assert!(volumes(&on.bodies).iter().all(|v| (v - 150.0).abs() < 1e-3), "{:?}", volumes(&on.bodies));
 
-    // off: the triangle path, one ring round each post, its legs the same way round
+    // off: the playground's own beads, one ring round each post (both in one body), the plate found
+    // under the edges picked, its legs the same way round
     let off = build_weld_with(&s, &parts, false).unwrap();
-    assert_eq!(off.bodies.len(), 2, "one ring round each post");
+    let rings: usize = off.bodies.iter().map(|b| b.lumps().unwrap().len()).sum();
+    assert_eq!(rings, 2, "one ring round each post");
     let (a, b) = (reach(&on.bodies), reach(&off.bodies));
     assert!(a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 0.05), "{a:?} on, {b:?} off");
 
