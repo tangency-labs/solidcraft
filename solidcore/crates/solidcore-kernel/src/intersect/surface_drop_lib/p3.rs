@@ -1232,6 +1232,15 @@ fn knot_line_crossing(
     Ok(None)
 }
 
+/// Whether a UV tangent has a component along each axis: a start on a side of the domain
+/// whose tangent has one runs off the side by its ratio, however shallow (the domain flags
+/// call only a turn of 30 degrees or more leaving or entering), and the fix-up of the
+/// flushed polygon moves its control points; one with none (to rounding) runs along it.
+fn runs_across(tangent: Vec2) -> bool {
+    let (a, b) = (tangent.x.abs(), tangent.y.abs());
+    min2(a, b) > EFF_ZERO * max2(a, b)
+}
+
 /// Not upstream (#29195): whether the piece of the dropped curve a knot-line crossing at
 /// `crossing` would split off at a span end is no longer than the pole tolerance of
 /// `SmBSplineCurve::Test #15` (`ZONE_TOL_3D / 10`): a span of that length, flushed as a
@@ -2788,9 +2797,9 @@ impl Surface {
                         // (its point, its boundary state) is the walk's. A copy that does not
                         // drop has no tangent to give, and the start keeps the one it has. So
                         // does a start on a side of the domain that the curve turns into or out
-                        // of (a curve running along the side has no across component for the fix-up
-                        // to move, so it takes the tangent ahead too, as the span after a corner of
-                        // a rim on the domain's edge must): there the fix-up of the flushed
+                        // of, even by a shallow angle (a curve running exactly along the side has no
+                        // across component for the fix-up to move, so it takes the tangent ahead
+                        // too, as the span after a corner of a rim on the domain's edge must): there the fix-up of the flushed
                         // polygon moves the control points beside the knot onto the side, so
                         // the tangent is not the one the trim keeps, and a long span that the
                         // right tangent lets pass would be moved by it, past the tolerance
@@ -2810,7 +2819,8 @@ impl Surface {
                                     Ok(_)
                                         if again.on_boundary == Some(true)
                                             && (again.entering_domain != Some(false)
-                                                || again.leaving_domain != Some(false)) => {}
+                                                || again.leaving_domain != Some(false)
+                                                || runs_across(again.uv_pd[1])) => {}
                                     Ok(_) => start.uv_pd[1] = again.uv_pd[1],
                                     Err(e) if e.is_unported_or_cancelled() => return Err(e),
                                     Err(_) => {}
@@ -5772,6 +5782,51 @@ mod tests {
         let interval = Extent1d::from_min_max(0.0, 2.0);
         let points = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)].map(|(x, z)| Point3::new(x, 0.0, z));
         let curve = bezier_pieces(1, &points, &[0.0, 1.0, 2.0]);
+        let tol = 1e-3;
+        let dropped = surface
+            .drop_curve::<NoObject>(&k, &domain, &curve, &interval, tol, true, None, true)
+            .unwrap();
+        assert_eq!(dropped.uv_curves.len(), 1, "{dropped:?}");
+        let uv = &dropped.uv_curves[0];
+        let mut worst = (0.0_f64, 0.0);
+        for i in 0..=40_000 {
+            let t = f64::from(i) * 5e-5;
+            let p = uv.evaluate_point(&k, t).unwrap();
+            let c = curve.evaluate_point(&k, t).unwrap();
+            let s = surface.evaluate_point(&k, Point2::new(p.x, p.y)).unwrap();
+            if s.distance(c) > worst.0 {
+                worst = (s.distance(c), t);
+            }
+        }
+        assert!(worst.0 <= tol, "{} off the curve at {}", worst.0, worst.1);
+    }
+
+    /// The same hazard at a shallow turn: the domain flags call only a turn of 30 degrees or
+    /// more leaving the side, but the fix-up moves the control point beside the knot onto the
+    /// side whatever the angle. The polyline `(0, 0, 0)`, `(1, 0, 0)`, `(2, 0, 1/4)` with knots
+    /// `0`, `1/2`, `2` runs along `v = 0` and leaves it at `t = 1/2` at 14 degrees, and its
+    /// span from the knot, with the derivative ahead, is off by a gap of `1/27` at `t = 1`
+    /// after the fix-up (Otto's case), against a tolerance of `1e-3`.
+    #[test]
+    fn a_drop_turning_shallowly_off_the_domains_side_stays_within_the_tolerance() {
+        use crate::surface::surf_of_extrusion::SurfOfExtrusion;
+        let k = Kernel::default();
+        let points = [0.0, 3.0].map(|x| Point3::new(x, 0.0, 0.0));
+        let domain = Extent2d::from_bounds(0.0, 0.0, 3.0, 2.0);
+        let mut extrusion = SurfOfExtrusion::new(
+            &k,
+            bezier_pieces(1, &points, &[0.0, 3.0]),
+            Point3::ZERO,
+            Vec3::new(0.0, 0.0, 1.0),
+            domain,
+            false,
+        )
+        .unwrap();
+        extrusion.make_nurb(&k).unwrap();
+        let surface = Surface::from(extrusion);
+        let interval = Extent1d::from_min_max(0.0, 2.0);
+        let points = [(0.0, 0.0), (1.0, 0.0), (2.0, 0.25)].map(|(x, z)| Point3::new(x, 0.0, z));
+        let curve = bezier_pieces(1, &points, &[0.0, 0.5, 2.0]);
         let tol = 1e-3;
         let dropped = surface
             .drop_curve::<NoObject>(&k, &domain, &curve, &interval, tol, true, None, true)
