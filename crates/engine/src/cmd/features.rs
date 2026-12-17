@@ -105,7 +105,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started); ",
             "touching?: separate|one_body (what a join makes of pieces that share no face: separate, the default, makes each piece that touches another only along an edge or at a point a body of its own and keeps pieces that touch nothing in one body; one_body keeps every piece in one body); keep_removed?: bool (a cut only: each body the cut takes material from also gives a new body of that material, the first named body_name; default false); ",
             "targets?: [body] (Join from a face, or from a sketch on a body's face, defaults to that face's body and, To Object, the body `to` lies on; explicit targets or participants override); ",
-            "all_bodies_touched?: bool (true with no targets: every body it touches, at each rebuild, hidden or not, without that default or the shown bodies as participants); ",
+            "all_bodies_touched?: bool (true with no targets: every body it touches of the component the profile is on, at each rebuild, hidden or not, for a cut or intersect, and of the component the feature is made in for a join, without that default or the shown bodies as participants; a component with no solid body of its own cuts every body it meets); ",
             "name?; ",
             "body_name?; ",
             "thin?: true (Thin: a wall along sketch curves instead of the profiles) with curves?: [curve ids] (open chains and closed loops, joined where they meet end to end; default: every drawn curve of the sketch) or profiles (the wall follows their outline, outer and holes, only the pieces of the curves that bound them; not with curves), thickness: expr, side?: center|inside|outside|two_sides (a closed loop's inside is the area it encloses, an open chain's the side it bends toward, a straight line's the left of its first curve as drawn; default center), thickness2?: expr (two_sides: the thickness outside), whole_curves?: bool (default true: the wall's offsets of one spline or ellipse on one side are one face; false: a face per fitted piece, as thin extrudes saved before it keep); ",
@@ -2472,8 +2472,10 @@ fn face_join_targets(s: &Session, p: &Value, operation: Operation, sketches: &[u
 }
 
 /// `all_bodies_touched`, the window's All: with no `targets`, a Join, Cut or Intersect takes every
-/// body it touches, at each rebuild, hidden or not, with no default of its own (no body a
-/// profile's face is on, no shown bodies kept as participants).
+/// body it touches of one component, at each rebuild, hidden or not, with no default of its own
+/// (no body a profile's face is on, no shown bodies kept as participants). That component is the
+/// one the profile is on for a Cut or Intersect, and the one the feature is made in for a Join
+/// (#32332).
 pub(crate) fn all_bodies_touched(p: &Value, cmd: &str) -> Result<bool> {
     match p.get("all_bodies_touched") {
         None => Ok(false),

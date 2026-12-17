@@ -184,8 +184,10 @@ pub struct ThickenParams {
     /// component.
     #[serde(default)]
     pub targets: Option<NameList>,
-    /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
-    /// the model rebuilds, hidden or not, without a default of its own: the window's All.
+    /// True with no `targets`: a Join, Cut or Intersect takes every body it touches of one
+    /// component each time the model rebuilds, hidden or not, without a default of its own: the
+    /// window's All. That is the component the profile is on for a Cut or Intersect, and the one
+    /// the feature is made in for a Join (#32332).
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub all_bodies_touched: Option<bool>,
