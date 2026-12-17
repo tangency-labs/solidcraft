@@ -1175,7 +1175,7 @@ pub(super) fn show(app: &mut SolveApp, draft: &mut Draft, ctx: &egui::Context) -
     }
     // So is the kernel case box, where the report offers it. Not when the box was unticked for
     // the person because this failure has no kernel case: that was not their choice.
-    if matches!(ticket.kernel_case, KernelCaseBuild::Idle | KernelCaseBuild::Building { .. } | KernelCaseBuild::Built) {
+    if !matches!(ticket.kernel_case, KernelCaseBuild::NotOffered | KernelCaseBuild::Unavailable) {
         app.preferences.report_kernel_case = ticket.ticks.kernel_case;
     }
     if action == ui_kit::Action::Ok && on_form && app.tickets.sending.is_none() && !ticket.kernel_case_holds_send(app.docs.current_tab()) {
