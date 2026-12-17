@@ -549,6 +549,12 @@ pub enum CapSupport<T = CapTensor> {
     PlanarRim(T),
 }
 
+/// The most pieces a quad cap takes, on one side and on all four together
+/// ([`quad_cap_support`] refuses more), in every build: solidcore's limit, checked equal to it.
+pub const QUAD_CAP_MAX_PIECES: usize = 64;
+#[cfg(feature = "solidcore")]
+const _: () = assert!(QUAD_CAP_MAX_PIECES == services::form_fill::quad_cap::MAX_PIECES);
+
 /// The certified support of a G0 tensor cap over four explicit, ordered rim sides (bottom, right,
 /// top, left), each one or more exact pieces: the kernel normalises the directed sides, embeds
 /// them exactly, blends and certifies the cap. Nothing is sampled or refitted.
@@ -560,9 +566,10 @@ pub fn quad_cap_support(sides: [&[CapPiece<'_>]; 4]) -> Result<CapSupport, FormR
     match which(OpKind::Curves) {
         #[cfg(feature = "solidcore")]
         Which::Solidcore => {
-            use services::form_fill::quad_cap::{self as cap, CapSupport as Support, MAX_PIECES, Piece};
+            use services::form_fill::quad_cap::{self as cap, CapSupport as Support, Piece};
             // Bound the data-only view allocation before building the borrowed piece rows.
-            if sides.iter().any(|side| side.is_empty() || side.len() > MAX_PIECES) || sides.iter().map(|side| side.len()).sum::<usize>() > MAX_PIECES
+            if sides.iter().any(|side| side.is_empty() || side.len() > QUAD_CAP_MAX_PIECES)
+                || sides.iter().map(|side| side.len()).sum::<usize>() > QUAD_CAP_MAX_PIECES
             {
                 return Err(FormRefused("quad cap needs four complete bounded sides".into()));
             }

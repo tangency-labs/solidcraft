@@ -223,6 +223,7 @@ pub fn loft_centerline(
     let world = paired_sections(
         &given,
         "a loft along a centerline between sections whose curves do not pair (their kinds, degrees or knots differ)",
+        Ok(()),
     )?;
     size_of(&world)?;
     let mut planes: Vec<(Point3, Vec3)> = Vec::new();
