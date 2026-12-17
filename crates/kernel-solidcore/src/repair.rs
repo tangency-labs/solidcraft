@@ -2192,7 +2192,7 @@ mod tests {
                 b::OrientedEdge { edge, forward: false, pcurve },
             ],
         });
-        let bad = Body::from_record(r).unwrap();
+        let bad = Body::from_record(r.canonical().unwrap().brep).unwrap();
         assert!(bad.smlib_refusal().is_none(), "SMLib takes the part");
         let before = crate::validation::failing_check(&bad).unwrap().into_failure().expect("the check fails the slit");
         assert!(before.tests.iter().all(|t| t.name.starts_with("SmTrimmingTools::Test #3") || t.name.starts_with("SmTrimmingTools::Test #4")), "{before}");

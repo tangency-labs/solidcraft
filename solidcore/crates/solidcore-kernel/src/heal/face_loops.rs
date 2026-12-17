@@ -89,7 +89,7 @@ fn as_checked(loops: &[(LoopId, OrientType)]) -> bool {
 }
 
 /// The edges of the zero-area loop `l` of `f`, when it is a slit: the loop runs along each of
-/// them exactly twice and no other face uses any of them. `None` otherwise.
+/// them there and back (two mated pairs of uses on this face) and no other face uses any of them. `None` otherwise.
 fn slit_edges(b: &Brep, f: FaceId, l: LoopId) -> Result<Option<Vec<EdgeId>>> {
     let along = lu1::loop_edges(b, l)?;
     if along.is_empty() {
@@ -103,8 +103,9 @@ fn slit_edges(b: &Brep, f: FaceId, l: LoopId) -> Result<Option<Vec<EdgeId>>> {
         }
     }
     for &e in &edges {
-        let runs = along.iter().filter(|x| **x == Some(e)).count();
-        if runs != 2 || edge::faces(b, e, None)?.iter().any(|&g| g != f) {
+        // `loop_edges` names each edge once: an edge the loop runs along there and back has
+        // its two mated pairs of edge uses (four) on this face and no other
+        if b.edge(e)?.edgeuses.len() != 4 || edge::faces(b, e, None)?.iter().any(|&g| g != f) {
             return Ok(None);
         }
     }
