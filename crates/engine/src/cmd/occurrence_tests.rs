@@ -4841,3 +4841,28 @@ fn move_until_contact_reports_no_travel_when_joints_put_it_back() {
     assert_eq!(r["reverted"], true, "{r}");
     assert_eq!(r["until_contact"]["travel_mm"], 0.0, "{r}");
 }
+
+/// #34100: a shown exploded view that leaves a placement where the design has it (a zero move)
+/// does not block a pattern of that placement; one it moves away still does.
+#[test]
+fn a_shown_view_that_does_not_move_a_placement_lets_a_pattern_take_it() {
+    let mut s = Session::default();
+    let (_, a) = created(&mut s, "A");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let (_, b) = created(&mut s, "B");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let view = run(
+        &mut s,
+        "explode.create",
+        json!({"moves": [{"occurrence": a, "translate": [0, 0, 60]}, {"occurrence": b, "translate": [0, 0, 0]}]}),
+    )["view"]
+        .as_u64()
+        .unwrap();
+    run(&mut s, "explode.show", json!({"view": view}));
+    let pattern = |o: u64| json!({"occurrences": [[o]], "dir1": [0, 1, 0], "count1": 3, "spacing1": 20});
+    let moved = s.execute("solid.pattern.rectangular", &pattern(a)).unwrap_err().to_string();
+    assert!(moved.contains("is shown in an exploded view"), "{moved}");
+    s.execute("solid.pattern.rectangular", &pattern(b)).unwrap();
+}
