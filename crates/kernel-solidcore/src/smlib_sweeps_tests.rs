@@ -229,6 +229,20 @@ fn a_twisted_sweep_cut_passes_the_decoded_body_check() {
         crate::validation::DecodedCheck::Refused(detail) => panic!("{detail}"),
     }
     assert_eq!(cut.shell_count(), 1);
+    // Every edge of the cut, the trace of the twisted walls on the stock included, lies on each
+    // face it bounds: at the exact points of its curve, the exact distance to each of its faces
+    // is within the intersect tolerance (1e-5, what a trace is built to).
+    let mut checked = 0;
+    for (e, (faces, points)) in cut.edge_faces_and_points().into_iter().enumerate() {
+        for p in &points {
+            let near = cut.faces_within(*p, 1e-5).unwrap();
+            for f in &faces {
+                assert!(near.iter().any(|(g, _)| *g == *f as usize), "edge {e} at {p:?} is not within 1e-5 of its face {f}: {near:?}");
+            }
+            checked += 1;
+        }
+    }
+    assert!(checked > 100, "only {checked} edge points were checked");
     // At every z of the stock, its side x = 0 bisects the square by symmetry.
     let expected = 3.0 * 6.0 * 8.0 - 2.0 * 8.0;
     let measured = volume(&cut);
