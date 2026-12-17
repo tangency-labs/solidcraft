@@ -1070,6 +1070,9 @@ pub struct SolveApp {
     /// brush's colour and width are.
     pub(crate) ink_shape: Option<solidcraft_engine::brush_shapes::BrushShape>,
     pub(crate) ink_sketches: std::collections::BTreeMap<u64, u64>,
+    /// The sketch the 3D Brush created for its strokes, per design: the brush panel's Done
+    /// finishes it. A sketch the brush was started in is not here, and stays open.
+    pub(crate) brush_sketches: std::collections::BTreeMap<u64, u64>,
     pub dialog: Option<dialogs::Dialog>,
     /// The joint dialogs' picked and hovered snaps ([`dialogs_assembly::picked_snap`]).
     pub(crate) snaps: dialogs_assembly::SnapMemo,
@@ -1629,6 +1632,7 @@ impl SolveApp {
             ink_diameter: solidcraft_engine::sketch::DEFAULT_INK_DIAMETER,
             ink_shape: None,
             ink_sketches: Default::default(),
+            brush_sketches: Default::default(),
             dialog: None,
             snaps: Default::default(),
             remembered_commands: Vec::new(),
@@ -4259,8 +4263,10 @@ impl SolveApp {
         }
         if let Some(mut t) = tools::Tool::for_command(id) {
             // Opening the brush's sketch may clear the selection: a picked face is read first.
+            // The brush keeps it for itself: the model selection is cleared below, as for any
+            // drawing tool, and the brush highlights the face on its own.
             let kept_face = t.kind == tools::Kind::Brush3d && t.brush.keep_face(&self.session.selection);
-            let picked = if kept_face { self.session.selection.clone() } else { Vec::new() };
+            let mut opened_sketch = false;
             if id == brush_3d::COMMAND && self.session.active_sketch.is_none() {
                 let name = self.session.doc.unique_name("Brush");
                 if let Err(error) = self.run("sketch.create3d", json!({"name": name})) {
@@ -4269,10 +4275,14 @@ impl SolveApp {
                     return;
                 }
                 self.session.mark_sketch_entered_by_person();
+                opened_sketch = true;
             }
             if t.kind == tools::Kind::Brush3d {
                 let Some(sketch) = self.session.active_sketch else { return };
                 self.ink_sketches.insert(self.session.uid, sketch);
+                if opened_sketch {
+                    self.brush_sketches.insert(self.session.uid, sketch);
+                }
                 // Started from the Annotate tab, it stays there: its panel has Done.
                 if self.ui.tab == "SKETCH" && self.ui.mode_return_tab.as_deref() == Some("ANNOTATE") {
                     self.ui.tab = "ANNOTATE".into();
@@ -4352,12 +4362,7 @@ impl SolveApp {
             } else if tools::is_constraint_pick_tool(&t) && !self.session.selection.is_empty() {
                 let _ = self.session.execute("select.clear", &json!({}));
             }
-            // A face picked before the brush stays picked: the brush draws on it.
-            if kept_face && self.session.selection.is_empty() {
-                self.session.selection = picked;
-            }
             if self.session.has_selection()
-                && !kept_face
                 && (matches!(t.kind, tools::Kind::Draw(_) | tools::Kind::Brush3d) || crate::sketch_tools::is_drawing_tool(id))
             {
                 let _ = self.session.execute("select.clear", &json!({}));
@@ -4372,7 +4377,7 @@ impl SolveApp {
             // A shape's hint first: it names Shift, and a shape lies on a kept face anyway.
             if id == brush_3d::COMMAND && self.ink_shape.is_some() {
                 self.set_tool_hint(tr!(self, "sketch.hint.brush_3d_shape").to_owned());
-            } else if kept_face {
+            } else if kept_face && brush_3d::shows_kept_face(self) {
                 self.set_tool_hint(tr!(self, "sketch.hint.brush_3d_face").to_owned());
             } else {
                 self.set_tool_hint(tools::hint(id));
@@ -4890,6 +4895,9 @@ impl SolveApp {
         if self.ink_sketches.get(&self.session.uid).copied() == open {
             self.ink_sketches.remove(&self.session.uid);
         }
+        if self.brush_sketches.get(&self.session.uid).copied() == open {
+            self.brush_sketches.remove(&self.session.uid);
+        }
         self.take_sketch_exit();
         self.tool = None;
         // A dialog whose command works only in a sketch (Offset, Mirror, Project...) has nothing
@@ -4961,6 +4969,7 @@ impl SolveApp {
             return Vec::new();
         }
         let mut v = self.session.selection.clone();
+        v.extend(brush_3d::kept_face_highlight(self));
         if joint_handles::began_on(self).is_some() {
             // While dragging a Move handle on the GPU motion table, sub-body highlights
             // (face/edge/vertex) would stay at the pre-drag pose and force a CPU world rebuild;

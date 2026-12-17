@@ -1,6 +1,7 @@
 {
   "en": {
     "sketch.brush_3d.face_lost": "The face to draw on is no longer in the model. Pick a face and try again.",
+    "sketch.brush_3d.face_missed": "The stroke does not cross the face it lies on. Draw over the face.",
     "sketch.brush_3d.follow_curvature": "Follow curvature",
     "sketch.brush_3d.follow_curvature_help": "A stroke follows the model under the pointer, over curved faces and from face to face. Turn this off to keep each stroke on the face where it starts.",
     "sketch.brush_3d.on_faces": "Draw on faces",
@@ -9,6 +10,7 @@
   },
   "ar": {
     "sketch.brush_3d.face_lost": "الوجه الذي تريد الرسم عليه لم يعد في النموذج. اختر وجهًا وحاول مرة أخرى.",
+    "sketch.brush_3d.face_missed": "الخط لا يمر فوق الوجه الذي يستقر عليه. ارسم فوق الوجه.",
     "sketch.brush_3d.follow_curvature": "اتباع الانحناء",
     "sketch.brush_3d.follow_curvature_help": "يتبع الخط النموذج تحت المؤشر، فوق الأوجه المنحنية ومن وجه إلى آخر. أوقف هذا الخيار لإبقاء كل خط على الوجه الذي يبدأ عليه.",
     "sketch.brush_3d.on_faces": "الرسم على الأوجه",
@@ -17,6 +19,7 @@
   },
   "de": {
     "sketch.brush_3d.face_lost": "Die Fläche zum Zeichnen ist nicht mehr im Modell. Wählen Sie eine Fläche und versuchen Sie es erneut.",
+    "sketch.brush_3d.face_missed": "Der Strich verläuft nicht über die Fläche, auf der er liegt. Zeichnen Sie über die Fläche.",
     "sketch.brush_3d.follow_curvature": "Krümmung folgen",
     "sketch.brush_3d.follow_curvature_help": "Ein Strich folgt dem Modell unter dem Zeiger, über gekrümmte Flächen und von Fläche zu Fläche. Schalten Sie dies aus, damit jeder Strich auf der Fläche bleibt, auf der er beginnt.",
     "sketch.brush_3d.on_faces": "Auf Flächen zeichnen",
@@ -25,6 +28,7 @@
   },
   "he": {
     "sketch.brush_3d.face_lost": "הפאה לציור כבר לא נמצאת במודל. בחרו פאה ונסו שוב.",
+    "sketch.brush_3d.face_missed": "הקו אינו עובר על הפאה שעליה הוא מונח. ציירו מעל הפאה.",
     "sketch.brush_3d.follow_curvature": "מעקב אחר העקמומיות",
     "sketch.brush_3d.follow_curvature_help": "הקו עוקב אחר המודל מתחת לסמן, על פני פאות מעוקלות ומפאה לפאה. כבו אפשרות זו כדי שכל קו יישאר על הפאה שבה הוא מתחיל.",
     "sketch.brush_3d.on_faces": "ציור על פאות",
@@ -33,6 +37,7 @@
   },
   "ja": {
     "sketch.brush_3d.face_lost": "描画先の面がモデルにありません。面を選んでもう一度試してください。",
+    "sketch.brush_3d.face_missed": "ストロークが配置先の面の上を通っていません。面の上に描いてください。",
     "sketch.brush_3d.follow_curvature": "曲面に沿う",
     "sketch.brush_3d.follow_curvature_help": "ストロークはポインターの下のモデルに沿い、曲面の上や面から面へと続きます。オフにすると、各ストロークは描き始めた面の上にとどまります。",
     "sketch.brush_3d.on_faces": "面に描く",
@@ -41,6 +46,7 @@
   },
   "ko": {
     "sketch.brush_3d.face_lost": "그릴 면이 더 이상 모델에 없습니다. 면을 선택하고 다시 시도하세요.",
+    "sketch.brush_3d.face_missed": "획이 놓일 면 위를 지나지 않습니다. 면 위에 그리세요.",
     "sketch.brush_3d.follow_curvature": "곡률 따라가기",
     "sketch.brush_3d.follow_curvature_help": "획이 포인터 아래의 모델을 따라 곡면 위로, 면에서 면으로 이어집니다. 끄면 각 획이 시작한 면 위에 머뭅니다.",
     "sketch.brush_3d.on_faces": "면에 그리기",
@@ -49,6 +55,7 @@
   },
   "vi": {
     "sketch.brush_3d.face_lost": "Mặt để vẽ không còn trong mô hình. Hãy chọn một mặt và thử lại.",
+    "sketch.brush_3d.face_missed": "Nét vẽ không đi qua mặt mà nó nằm trên. Hãy vẽ trên mặt đó.",
     "sketch.brush_3d.follow_curvature": "Theo độ cong",
     "sketch.brush_3d.follow_curvature_help": "Nét đi theo mô hình dưới con trỏ, qua các mặt cong và từ mặt này sang mặt khác. Tắt tùy chọn này để giữ mỗi nét trên mặt nơi nó bắt đầu.",
     "sketch.brush_3d.on_faces": "Vẽ trên mặt",
@@ -57,6 +64,7 @@
   },
   "zh": {
     "sketch.brush_3d.face_lost": "要绘制的面已不在模型中。请选择一个面后重试。",
+    "sketch.brush_3d.face_missed": "笔画没有经过它所在的面。请在该面上绘制。",
     "sketch.brush_3d.follow_curvature": "跟随曲率",
     "sketch.brush_3d.follow_curvature_help": "笔画沿着指针下方的模型延伸，越过曲面并从一个面延伸到另一个面。关闭此项可让每个笔画留在它开始的面上。",
     "sketch.brush_3d.on_faces": "在面上绘制",
