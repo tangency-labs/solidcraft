@@ -1,6 +1,7 @@
 use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use solidcraft_doc::drawing::dimension::{Member, ModelEdge, ModelFace, ModelPoint, Silhouette, Status};
+use solidcraft_doc::drawing::flat_ref::FlatRef;
 use solidcraft_doc::drawing::measure::{Measured, Reading, SilhouetteSide};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::drawing_view::{NamedView, Scale};
@@ -573,6 +574,44 @@ fn an_ordinate_leader_on_a_turned_view_starts_past_its_outline() {
     assert!(clear.len() == 2 && near(&clear, [[0.0, 21.0], [0.0, 30.0]]) && near(&clear, [[60.0, 21.0], [60.0, 30.0]]), "{clear:?}");
     let unknown = leaders(ViewShape::default());
     assert!(unknown.len() == 2 && near(&unknown, [[0.0, 1.0], [0.0, 10.0]]) && near(&unknown, [[60.0, 1.0], [60.0, 10.0]]), "{unknown:?}");
+}
+
+/// A flat pattern dimension to a bend line starts that end's extension line past the flat's outline,
+/// as an edge's does, never across the flat from the bend line inside it. A 60 x 20 outline, a bend
+/// line at x 40 stopping at y 12, measured from the outline's top left corner, 10 above: the bend's
+/// extension line runs up from a gap past the top (y 21), the corner's from a gap past its point (also
+/// y 21). The same from a hole at (40, 12) starts a gap past the hole's centre (y 13), as before.
+#[test]
+fn a_flat_dimension_to_a_bend_line_starts_past_the_flats_outline() {
+    let corners = [[0.0, 0.0], [60.0, 0.0], [60.0, 20.0], [0.0, 20.0]].map(|[x, y]| Vec2::new(x, y));
+    let outline = Group {
+        object: 8,
+        kind: ObjectKind::View,
+        items: vec![Item::Stroke {
+            path: (0..4).map(|i| Seg2::Line { a: corners[i], b: corners[(i + 1) % 4] }).collect(),
+            closed: false,
+            width_mm: 0.5,
+            pattern: None,
+        }],
+    };
+    let shape = ViewShape { boundary: Some(corners.into_iter().collect()), lines: Some(&outline), neighbours: &[] };
+    let corner = FlatRef::Corner { at: [0.0, 20.0], away: [[-1.0, 0.0], [0.0, 1.0]] };
+    let fonts = PaperFonts::new("", "en", true);
+    // Where the upright line at x 40 starts: its lower end.
+    let start_at_40 = |other: FlatRef| {
+        let kind = DimensionKind::FlatDistance { body: "B".into(), a: corner.clone(), b: other, direction: LinearDirection::Horizontal };
+        let d = dimension(kind, 10.0, TextPlace::Centred);
+        let r = read(&[[0.0, 20.0], [40.0, 12.0]], "40");
+        let group =
+            paper_group(&d, &r, &view_at("1:1"), 0.0, None, LineGroup::DEFAULT, TextDirection::Aligned, &fonts, shape, TEXT_MM).unwrap().group;
+        let lines = parts(&group).0;
+        let up = lines.iter().find(|l| l.len() == 2 && close(l[0].x, 40.0) && close(l[1].x, 40.0));
+        up.map(|l| l[0].y.min(l[1].y)).expect("the extension line at x 40")
+    };
+    let bend = FlatRef::Bend { at: [40.0, 6.0], along: [0.0, 1.0], apart: None, made: None };
+    assert!(close(start_at_40(bend), 21.0), "{}", start_at_40(FlatRef::Bend { at: [40.0, 6.0], along: [0.0, 1.0], apart: None, made: None }));
+    let hole = FlatRef::Hole { at: [40.0, 12.0], apart: None, made: None };
+    assert!(close(start_at_40(hole.clone()), 13.0), "{}", start_at_40(hole));
 }
 
 /// On a view turned other than square, the box round the view on paper stands out past its outline on
