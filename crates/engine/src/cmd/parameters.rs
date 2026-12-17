@@ -609,7 +609,7 @@ fn keep_dimension_start(s: &mut Session, name: &str) {
         // point" although solving from the sketch as it was reaches a good solution — as
         // deleting the dimension and adding it back at the smaller value does. Skip the
         // anchoring write for a trial the same collapse checks refuse.
-        if super::sketch::collapse_reason(&stored, &trial).is_some() {
+        if super::sketch::collapse_reason(stored, &trial).is_some() {
             continue;
         }
         if stored.points.len() == trial.points.len() {
