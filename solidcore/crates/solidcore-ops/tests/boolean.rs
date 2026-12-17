@@ -15158,7 +15158,7 @@ fn a_union_whose_face_loops_would_touch_is_refused_not_returned_invalid() {
     // the union of all is refused, or a valid body
     match u(bp, pq) {
         Err(Error::Refused { reason, .. }) => {
-            assert!(reason.contains("two loops touching"), "{reason}")
+            assert!(reason.contains("two loops touching"), "{reason}");
         }
         Ok(Some(r)) => assert!(valid(&r), "a union returned invalid"),
         other => panic!("{other:?}"),
