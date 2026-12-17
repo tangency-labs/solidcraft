@@ -72,6 +72,10 @@ impl Locks {
     /// Hand `job` to the lock thread, starting it the first time. Where no thread can be started,
     /// or it has gone, the job is done here, as before.
     fn send(&mut self, job: Job) {
+        self.enqueue(job, false);
+    }
+
+    fn enqueue(&mut self, job: Job, closing: bool) {
         if self.writer.is_none() {
             let (jobs, queue) = std::sync::mpsc::channel::<Job>();
             match std::thread::Builder::new().name("design-locks".into()).spawn(move || queue.into_iter().for_each(Job::run)) {
@@ -86,7 +90,13 @@ impl Locks {
             },
             None => job,
         };
-        job.run();
+        if closing && cfg!(target_os = "macos") {
+            // A missing or disconnected worker must not move a stalled removal to the
+            // window thread. An advisory lock left behind expires on its own.
+            log::warn!("design locks: no worker to remove a lock at quit");
+        } else {
+            job.run();
+        }
     }
 
     /// End the thread after the queued removals. On macOS a lock on an unresponsive volume
@@ -193,7 +203,7 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
 pub fn close(app: &mut SolveApp) {
     if let Some(mut locks) = app.locks.take() {
         for path in std::mem::take(&mut locks.held).into_keys() {
-            locks.send(Job::Remove(path));
+            locks.enqueue(Job::Remove(path), true);
         }
         locks.finish();
     }

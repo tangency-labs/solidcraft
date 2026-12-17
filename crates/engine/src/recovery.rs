@@ -788,6 +788,13 @@ impl Autosaver {
     /// nothing is unsaved), waiting for the write. Returns whether it wrote.
     pub fn save(&mut self, s: &Session) -> Result<bool> {
         self.finish(s, true)?;
+        // A completed worker can be a revision behind the session. Keep the final write
+        // on a worker too, or a retry would block the window outside the shared deadline.
+        if self.close_deadline.is_some() && s.is_dirty() {
+            let started = self.tick(s, true)?;
+            self.finish(s, true)?;
+            return Ok(started);
+        }
         self.requested = false;
         let Some(snapshot) = self.begin(s) else { return Ok(false) };
         self.write(s, snapshot)?;
@@ -894,7 +901,9 @@ impl Autosaver {
                     self.writing = Some(Writing { source, done: rx });
                     Ok(true)
                 }
-                // No thread to write on: write here, as before.
+                // A synchronous fallback at quit could wait forever on the same volume.
+                Err(e) if self.close_deadline.is_some() => Err(EngineError::Other(format!("autosave: cannot start writer: {e}"))),
+                // No thread to write on outside shutdown: write here, as before.
                 Err(_) => {
                     self.write(s, self.snapshot(s))?;
                     Ok(true)
@@ -1550,6 +1559,25 @@ mod tests {
             }
             fs::remove_dir_all(d).unwrap();
         }
+    }
+
+    #[test]
+    fn a_close_collects_an_older_write_and_keeps_the_last_edit() {
+        let d = dir("close-last-edit");
+        let mut s = Session::default();
+        s.execute("parameters.add", &json!({"name": "length", "expression": "10 mm"})).unwrap();
+        let mut a = Autosaver::new(&d, Duration::MAX).unwrap();
+        let id = a.id.clone();
+        let snapshot = a.begin(&s).unwrap();
+        let (complete, done) = std::sync::mpsc::channel();
+        a.writing = Some(Writing { source: snapshot.source.clone(), done });
+        complete.send(snapshot.write()).unwrap();
+        s.execute("parameters.change", &json!({"name": "length", "expression": "20 mm"})).unwrap();
+        a.set_close_deadline(Instant::now() + Autosaver::CLOSE_WAIT);
+        a.close(&s);
+        assert_eq!(orphans(&d).len(), 1);
+        assert_eq!(load(&d, &id).unwrap().0, *s.doc);
+        fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

@@ -191,6 +191,11 @@ fn save_slot(dir: &Path, slot: &mut Option<Autosaver>, session: &Session, due: b
 /// Autosave every open design on the shared cadence, or a tab after its big operation.
 /// Returns the next cadence delay. In-flight writes wake the window when they finish.
 pub fn tick(app: &mut SolveApp, ctx: &egui::Context) -> Option<Duration> {
+    // A final frame can see several tabs just marked clean by Don't Save. Leave their
+    // writers for close(), which gives all of them one deadline instead of one per tab.
+    if cfg!(target_os = "macos") && app.quit_requested {
+        return None;
+    }
     let big = std::mem::take(&mut app.big_operation);
     let a = app.autosave.as_mut()?;
     let now = Instant::now();
@@ -310,43 +315,38 @@ pub fn close(app: &mut SolveApp) -> Vec<String> {
     };
     // A folder that stopped responding gets one wait across all tabs, including the retry in
     // Autosaver::close and the final drop. Explicit file saves have already finished.
-    #[cfg(target_os = "macos")]
-    {
-        let deadline = Instant::now() + Autosaver::CLOSE_WAIT;
-        for saver in app.docs.background_mut().filter_map(|slot| slot.autosave.as_mut()).chain(a.active.as_mut()) {
-            saver.set_close_deadline(deadline);
-        }
-    }
+    let deadline = cfg!(target_os = "macos").then(|| Instant::now() + Autosaver::CLOSE_WAIT);
     // A quit asks nothing about an import only looked at: its file holds it all, so no copy of it
     // is kept, as when its tab is closed (#15111). A close the host forces keeps it.
     let quit = app.docs.quit_chosen;
-    let looked_at = |session: &Session| quit && session.unchanged_import();
-    for slot in app.docs.background_mut() {
-        if looked_at(&slot.session) {
-            if let Some(saver) = slot.autosave.take() {
-                saver.discard();
-            }
-            continue;
+    let mut close_tab = |slot: Option<Autosaver>, session: &Session| {
+        let looked_at = quit && session.unchanged_import();
+        let mut saver = match slot {
+            Some(saver) => saver,
+            None if looked_at || !session.is_dirty() => return,
+            None => match Autosaver::new(&a.dir, SHARED_CADENCE) {
+                Ok(saver) => saver,
+                Err(e) => return lost(session, e.to_string()),
+            },
+        };
+        if let Some(until) = deadline {
+            saver.set_close_deadline(until);
         }
-        if let Err(e) = save_slot(&a.dir, &mut slot.autosave, &slot.session, true, None) {
-            lost(&slot.session, e.to_string());
-        }
-        if let Some(saver) = slot.autosave.take() {
-            saver.close(&slot.session);
-        }
-    }
-    if looked_at(&app.session) {
-        if let Some(saver) = a.active.take() {
+        if looked_at {
             saver.discard();
+        } else if !session.is_dirty() {
+            saver.discard_saved(session);
+        } else {
+            if let Err(e) = saver.save(session) {
+                lost(session, e.to_string());
+            }
+            saver.close(session);
         }
-    } else {
-        if let Err(e) = a.save(&app.session) {
-            lost(&app.session, e.to_string());
-        }
-        if let Some(saver) = a.active.take() {
-            saver.close(&app.session);
-        }
+    };
+    for slot in app.docs.background_mut() {
+        close_tab(slot.autosave.take(), &slot.session);
     }
+    close_tab(a.active.take(), &app.session);
     if a.keep_current {
         // The writer removes the record after anything it still had to write, so nothing brings it
         // back; without one there is nothing it wrote.

@@ -1,1 +1,0 @@
-boolean: a cut or join whose two surfaces meet in many separate curves (a coil of 120 turns in a cylinder) was refused when their traces together passed 50,000 steps; the bound now grows with the start points (#32635)
