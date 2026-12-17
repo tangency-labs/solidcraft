@@ -310,7 +310,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .from_selection(super::sketch_selection::tangent)
         .contract(&TANGENT_CONTRACT)
         .output(output_schema_for::<TangentResult>)
-        .params(concat!("a, b: curves or sketch axes (x / y: the sketch's own axes, unless a curve has that id; an axis becomes a linked construction line on it, reported in created), or the end point of a line or an arc: that end then lies on the other curve (or on the other end point), and its curve is tangent there, in one step (`constraints` lists both); in a 3D sketch, a drawn 3D line and a drawn 3D arc that meet at an end (the line leaves the arc the way it runs on)", sketch_target_doc!(), model_operand_doc!())),
+        .params(concat!("a, b: curves or sketch axes (x / y: the sketch's own axes, unless a curve has that id; an axis becomes a linked construction line on it, reported in created), or the end point of a line or an arc: that end then lies on the other curve (or on the other end point), and its curve is tangent there, in one step (`constraints` lists both); in a 3D sketch, a drawn 3D line, arc or control-point spline (or its end) with another curve (a 2D line, circle or arc, a picked or included model edge, or a drawn 3D arc or line; a drawn 3D line and drawn 3D arc given as whole curves must meet at an end) or with a plane (`xy` / `yz` / `xz`, a construction plane's name, or `{face: [x,y,z], body?}` on a planar model face)", sketch_target_doc!(), model_operand_doc!())),
     CommandSpec::new("sketch.constraint.equal", "Equal", crate::checked!("sketch.constraint.equal", c_equal))
         .in_sketch_part()
         .at("SKETCH", "CONSTRAINTS")
@@ -337,7 +337,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .from_selection(super::sketch_selection::perpendicular)
         .contract(&PERPENDICULAR_CONTRACT)
         .output(output_schema_for::<ConstraintResult>)
-        .params(concat!("a, b: lines or sketch axes (x / y: the sketch's own axes, unless a curve has that id; an axis becomes a linked construction line on it, reported in created); in a 3D sketch, two lines at least one a drawn 3D line (the other may be an included straight model edge or a 2D line)", sketch_target_doc!(), model_operand_doc!())),
+        .params(concat!("a, b: lines or sketch axes (x / y: the sketch's own axes, unless a curve has that id; an axis becomes a linked construction line on it, reported in created); in a 3D sketch, two lines at least one a drawn 3D line (the other may be an included straight model edge or a 2D line), or a drawn 3D line and a plane: xy / yz / xz, a construction plane's name, or {face: [x,y,z], body?} on a planar model face", sketch_target_doc!(), model_operand_doc!())),
     CommandSpec::new("sketch.constraint.fix", "Fix/Unfix", crate::checked!("sketch.constraint.fix", c_fix))
         .in_sketch_part()
         .at("SKETCH", "CONSTRAINTS")
@@ -1787,7 +1787,7 @@ pub(super) fn flip_param(s: &Session, p: &Value, plane: &PlaneRef, cmd: &str) ->
         Some(Value::String(a)) if a.eq_ignore_ascii_case("x") => false,
         Some(Value::String(a)) if a.eq_ignore_ascii_case("y") => true,
         Some(Value::Bool(true)) => {
-            let (vals, _) = s.doc.param_values();
+            let vals = s.doc.evaluation_values();
             let resolved = s.doc.resolve_plane_in(&vals, plane, 0, s.active_component, Some(&s.model.state()))?;
             resolved.y.z > 1e-9
         }
@@ -1820,7 +1820,7 @@ pub(super) fn sketch_on_plane(s: &mut Session, p: &Value, mut plane: PlaneRef, i
     }
     solidcraft_doc::capture_sketch_plane_placement(&s.design_document(), &mut plane, s.active_component, &s.active_component_frame())?;
     // Validate the plane resolves.
-    let (vals, _) = s.doc.param_values();
+    let vals = s.doc.evaluation_values();
     s.doc.resolve_plane_in(&vals, &plane, 0, s.active_component, Some(&s.model.state()))?;
     let name = str_(p, "name");
     let mut kind = FeatureKind::Sketch { plane, sketch: Sketch::new() };
@@ -1956,6 +1956,7 @@ fn entry_point(s: &Session, working_features: std::collections::BTreeSet<u64>) -
         edit_redo_len: None,
         restore_marker: None,
         pending_moves: s.pending_moves.clone(),
+        exploded: s.exploded.clone(),
         pending_move_records: s.pending_move_records.clone(),
         pending_joint_bases: s.pending_joint_bases.clone(),
         last_capture_state: s.last_capture_state.clone(),
@@ -2165,6 +2166,7 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
             sketch_entry: None,
             active_sheet_sketch: s.active_sheet_sketch.clone(),
             pending_moves: entry.pending_moves.clone(),
+            exploded: entry.exploded.clone(),
             pending_move_records: entry.pending_move_records.clone(),
             pending_joint_bases: entry.pending_joint_bases.clone(),
             last_capture_state: entry.last_capture_state.clone(),
@@ -5872,7 +5874,7 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
         }
         if driven {
             let dname = if let Some(n) = driven_name.as_deref() {
-                if let Some(why) = solidcraft_doc::Document::param_name_problem(n) {
+                if let Some(why) = doc.flat_parameter_name_problem(n) {
                     return Err(bad(cmd, format!("name: {why}")));
                 }
                 if doc.param(n).is_some()
@@ -5930,9 +5932,6 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
         if let Some((name, rhs)) = &defines {
             // The new user parameter reads a bare number as the dimension would (the design's
             // unit for a length, degrees for an angle), and carries that unit.
-            if let Some(problem) = solidcraft_doc::Document::param_name_problem(name) {
-                return Err(bad(cmd, format!("value: {problem}")));
-            }
             if doc.param(name).is_some() {
                 return Err(bad(cmd, format!("value: there is already a parameter `{name}`: type `{name}` to use it, or change it in Parameters")));
             }
@@ -6652,6 +6651,10 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(bad(cmd, "break the offset association before deleting only part of its curved boundary"));
             }
         }
+        // An offset follows its source curves: deleting one releases the offset, and its curves
+        // stay as ordinary geometry, as when one of its own curves is deleted.
+        let gone = removed.iter().map(|id| id.to_string()).collect::<std::collections::BTreeSet<_>>();
+        sk.release_offsets_following(&gone);
         if sk.constraints.iter().any(|c| cons.contains(&c.id) && matches!(c.kind, ConstraintKind::OffsetDistance { .. })) {
             let report = solve_current(sk, doc)?;
             if !report.keeps_orientation() {
@@ -7268,7 +7271,7 @@ fn drag_end(s: &mut Session, p: &Value) -> Result<Value> {
         let spec = super::find_command(name)
             .filter(|spec| spec.id.starts_with("sketch.constraint."))
             .ok_or_else(|| bad(cmd, "`constraint.command` must be a sketch.constraint.* command"))?;
-        let params = c.get("params").cloned().unwrap_or(Value::Null);
+        let params = crate::step_params(c)?;
         // A constraint that cannot be added (it would over-constrain the sketch) is not kept.
         constraint = spec.run_nested(s, &params).unwrap_or_else(|e| {
             s.doc = start.clone();
