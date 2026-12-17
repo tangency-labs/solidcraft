@@ -7509,4 +7509,34 @@ mod tests {
         // Five patches, their offsets and the four strips round the rim.
         assert_eq!(wall["kernel"], json!({"faces": 14, "edges": 28, "vertices": 16, "shells": 1}), "{measured}");
     }
+
+    /// A Form is an ordinary feature: made solid, joined with a box and filleted, then its cage
+    /// changed through Form mode, the join and the fillet still build on the new shape.
+    #[test]
+    fn a_form_edited_after_a_join_and_a_fillet_keeps_both() {
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[20,20,20],"segments":[1,1,1],"levels":0})).unwrap();
+        let form = s.execute("form.prototype.commit", &json!({"tolerance":0.02})).unwrap()["feature"].as_u64().unwrap();
+        let body = s.model.state().bodies.iter().find(|b| b.feature == form).map(|b| b.name.clone()).unwrap();
+        s.execute("solid.box", &json!({"length":30,"width":30,"height":30,"corner":[0,0,0],"operation":"join","targets":[body]})).unwrap();
+        s.execute("solid.fillet", &json!({"edges":[[30,15,30]],"radius":2})).unwrap();
+        let features = s.doc.features.len();
+        let errors = |s: &Session| s.model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>();
+        assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+        assert_eq!(s.model.state().bodies.len(), 1, "the box joined the Form");
+
+        s.execute("form.edit", &json!({"feature":form})).unwrap();
+        let corner = s.forms_prototype.as_ref().unwrap().cage.points[0];
+        let moved = corner * 1.2;
+        s.execute("form.prototype.set_vertices", &json!({"vertices":[0],"positions":[[moved.x,moved.y,moved.z]]})).unwrap();
+        s.execute("form.prototype.commit", &json!({"tolerance":0.02})).unwrap();
+        assert!(s.forms_prototype.is_none());
+        assert_eq!(s.doc.features.len(), features, "the edit changed the Form in place");
+        assert!(errors(&s).is_empty(), "the join and the fillet build on the edited Form: {:?}", errors(&s));
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1);
+        assert!(!state.bodies[0].body.is_surface());
+        let Some(crate::doc::FeatureKind::Form { definition, .. }) = s.doc.feature(form).map(|f| &f.kind) else { panic!("Form") };
+        assert!((definition.cage.points[0] - moved).len() < 1e-9, "the Form keeps the edited cage");
+    }
 }
