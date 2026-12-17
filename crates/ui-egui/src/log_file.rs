@@ -95,6 +95,10 @@ pub fn previous_name(n: usize) -> String {
     if n <= 1 { PREVIOUS.to_string() } else { format!("solidcraft.previous.{n}.log") }
 }
 
+/// The lock file that keeps two starts from moving the logs at once.
+const LOCK: &str = "rotate.lock";
+/// Where an earlier log waits while the others are renumbered (`solidcraft.rotating.<k>.log`).
+const ROTATING: &str = "solidcraft.rotating.";
 /// How many `solidcraft.previous.<n>.log` files are looked for: more than [`KEEP`], since a log
 /// a window still has open is never deleted, so a few more may stay while several run.
 const SCAN: usize = 32;
@@ -107,13 +111,13 @@ pub struct Kept {
     pub held: bool,
 }
 
-/// Which of `kept`, the logs newest first (the first is the log being moved to [`PREVIOUS`]),
-/// to delete: the oldest until [`KEEP`] are left, then, of those older than the first, the
-/// oldest until they fit in `max_bytes`. A held log is never deleted: when all that could go are
-/// held, more than `keep` stay.
+/// Which of `kept`, the logs newest first (the first is the log being moved to [`PREVIOUS`], which
+/// is never deleted), to delete: of the logs that are not held, the oldest until [`KEEP`] are left,
+/// then the oldest of them past `max_bytes` for those older than the first. A held log is never
+/// deleted and counts for neither: with every earlier log held, all of them stay.
 pub fn files_to_drop(kept: &[Kept], keep: usize, max_bytes: u64) -> Vec<usize> {
     let mut drop: Vec<usize> = Vec::new();
-    let mut over = kept.len().saturating_sub(keep);
+    let mut over = kept.iter().filter(|k| !k.held).count().saturating_sub(keep);
     for (i, k) in kept.iter().enumerate().rev() {
         if over == 0 {
             break;
@@ -125,15 +129,63 @@ pub fn files_to_drop(kept: &[Kept], keep: usize, max_bytes: u64) -> Vec<usize> {
     }
     let mut total = 0u64;
     for (i, k) in kept.iter().enumerate().skip(1) {
-        if drop.contains(&i) {
+        if k.held || drop.contains(&i) {
             continue;
         }
         total = total.saturating_add(k.size);
-        if total > max_bytes && !k.held {
+        if total > max_bytes {
             drop.push(i);
         }
     }
     drop
+}
+
+/// Held while a start moves the logs and opens its own, so that two starts at once neither move
+/// the same file twice nor open the same `solidcraft.log`: an exclusive lock on `rotate.lock`.
+/// When it cannot be had (another start holds it for long, or the file cannot be made) the start
+/// goes on without it: a window always has a log.
+pub struct RotateLock(Option<File>);
+
+impl RotateLock {
+    /// Waits for the lock up to two seconds.
+    pub fn take(dir: &Path) -> Self {
+        Self::take_within(dir, std::time::Duration::from_secs(2))
+    }
+
+    pub(crate) fn take_within(dir: &Path, wait: std::time::Duration) -> Self {
+        let Ok(file) = OpenOptions::new().create(true).append(true).open(dir.join(LOCK)) else { return Self(None) };
+        let pause = std::time::Duration::from_millis(20);
+        let mut waited = std::time::Duration::ZERO;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Self(Some(file)),
+                Err(fs::TryLockError::WouldBlock) if waited < wait => {
+                    std::thread::sleep(pause);
+                    waited += pause;
+                }
+                Err(_) => return Self(None),
+            }
+        }
+    }
+
+    /// Whether the lock is held.
+    pub fn held(&self) -> bool {
+        self.0.is_some()
+    }
+}
+
+/// Logs a start was moving when it stopped (`solidcraft.rotating.<k>.log`) go back to the first
+/// free place among the earlier logs.
+fn rescue_interrupted(dir: &Path) {
+    for k in 0..SCAN {
+        let stray = dir.join(format!("{ROTATING}{k}.log"));
+        if !stray.is_file() {
+            continue;
+        }
+        if let Some(slot) = (1..=SCAN).map(|n| dir.join(previous_name(n))).find(|p| !p.exists()) {
+            let _ = fs::rename(&stray, slot);
+        }
+    }
 }
 
 /// Move each earlier run's log one place older, this run's last one to [`PREVIOUS`], and drop
@@ -142,13 +194,14 @@ pub fn files_to_drop(kept: &[Kept], keep: usize, max_bytes: u64) -> Vec<usize> {
 /// which goes on writing to the moved file, one file for each window, so a report finds each
 /// run's own lines.
 pub fn rotate(dir: &Path) {
+    rescue_interrupted(dir);
     let path = dir.join(FILE);
     if !path.is_file() {
         return;
     }
     let found: Vec<(usize, PathBuf)> = (1..=SCAN).map(|n| (n, dir.join(previous_name(n)))).filter(|(_, p)| p.is_file()).collect();
-    // The log being moved counts as held: it is the newest and is never the one to go.
-    let moving = Kept { size: fs::metadata(&path).map_or(0, |m| m.len()), held: true };
+    // The log being moved is the newest: it counts as one of the logs kept, and never goes.
+    let moving = Kept { size: fs::metadata(&path).map_or(0, |m| m.len()), held: false };
     let kept: Vec<Kept> = std::iter::once(moving)
         .chain(found.iter().map(|(_, p)| Kept { size: fs::metadata(p).map_or(0, |m| m.len()), held: held_by_another_process(p) }))
         .collect();
@@ -162,7 +215,7 @@ pub fn rotate(dir: &Path) {
         }
     }
     // Each survivor to the place after its own (two steps: no log is written over another).
-    let temps: Vec<PathBuf> = (0..survivors.len()).map(|k| dir.join(format!("solidcraft.rotating.{k}.log"))).collect();
+    let temps: Vec<PathBuf> = (0..survivors.len()).map(|k| dir.join(format!("{ROTATING}{k}.log"))).collect();
     let moved: Vec<bool> = survivors.iter().zip(&temps).map(|(from, to)| fs::rename(from, to).is_ok()).collect();
     for (k, ((from, temp), moved)) in survivors.iter().zip(&temps).zip(&moved).enumerate() {
         let to = dir.join(previous_name(k + 2));
@@ -216,6 +269,8 @@ pub fn run_header(pid: u32, start: &str) -> String {
 pub fn install(dir: &Path) -> Option<PathBuf> {
     fs::create_dir_all(dir).ok()?;
     let path = dir.join(FILE);
+    // Until this run's log is open: another start cannot move it or open the same file.
+    let _lock = RotateLock::take(dir);
     rotate(dir);
     let mut file = open_for_run(&path).ok()?;
     // The crash journal's start, to the second (`crash::install` runs just after this).
