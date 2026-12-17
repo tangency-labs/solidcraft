@@ -235,7 +235,7 @@ pub fn faceted(mesh: &Mesh) -> solidcore::faceted_exchange::mesh::Mesh {
 /// centroid of its largest triangle, so a pick there falls in the facet's own region (a profile
 /// drawn from a mesh body's face). In `mesh`'s own frame. `None` for a facet with no triangle.
 #[must_use]
-pub fn facet_inside(mesh: &Mesh, facet: u32) -> Option<crate::eval::Vec3> {
+pub fn facet_inside(mesh: &Mesh, facet: u32) -> Option<Vec3> {
     use cad_geom::prelude::*;
     mesh.triangles
         .iter()
