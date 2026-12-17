@@ -170,7 +170,10 @@ const TRIM_PARTS: usize = 16;
 /// needs one box. Other Bézier segments are cut in [`TRIM_PARTS`] by de Casteljau on
 /// their homogeneous points. Each part's box holds its Euclidean control points and
 /// includes subdivision rounding. A form without positive weights has no bound here.
-fn nurb_boxes(c: &crate::nurbs::crv_basic::Curve) -> Result<Option<Vec<[f64; 4]>>> {
+fn nurb_boxes(
+    c: &crate::nurbs::crv_basic::Curve,
+    for_depth: bool,
+) -> Result<Option<Vec<[f64; 4]>>> {
     use crate::nurbs::math::NOW;
     let mut out = Vec::new();
     for seg in c.decompose_bez()? {
@@ -214,7 +217,7 @@ fn nurb_boxes(c: &crate::nurbs::crv_basic::Curve) -> Result<Option<Vec<[f64; 4]>
         };
         let degree = pts.len().saturating_sub(1);
         let parts = match pts.as_slice() {
-            [[ax, ay, aw], [bx, by, bw]] if aw == bw && (ax == bx || ay == by) => 1,
+            [[ax, ay, aw], [bx, by, bw]] if for_depth && aw == bw && (ax == bx || ay == by) => 1,
             _ => TRIM_PARTS,
         };
         // At most `parts` levels of convex combinations: their rounding, of the size.
@@ -250,6 +253,15 @@ fn nurb_boxes(c: &crate::nurbs::crv_basic::Curve) -> Result<Option<Vec<[f64; 4]>
 /// [`nurb_boxes`], or the curve's whole box where it has none); `None` where a trim curve or
 /// its box is missing.
 pub(crate) fn trim_boxes(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Vec<[f64; 4]>>> {
+    trim_boxes_impl(k, b, f, false)
+}
+
+fn trim_boxes_impl(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    for_depth: bool,
+) -> Result<Option<Vec<[f64; 4]>>> {
     let Some(fu) = b.face(f)?.faceuse else {
         return Ok(None);
     };
@@ -269,13 +281,27 @@ pub(crate) fn trim_boxes(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Vec<[
                 _ => None,
             };
             if let Some(n) = nurb {
-                if let Some(boxes) = nurb_boxes(n)? {
+                if let Some(boxes) = nurb_boxes(n, for_depth)? {
                     out.extend(boxes);
                     continue;
                 }
             }
             let interval: Extent1d = c.natural_interval();
-            let Some(e) = c.certified_bounding_box(k, &interval)? else {
+            let bounds = if for_depth {
+                c.certified_bounding_box(k, &interval)?
+            } else {
+                c.calculate_bounding_box(
+                    k,
+                    &interval,
+                    crate::nurbs::b_spline_curve::BoundingBoxRequest {
+                        normal: true,
+                        ..Default::default()
+                    },
+                    true,
+                )?
+                .normal
+            };
+            let Some(e) = bounds else {
                 return Ok(None);
             };
             let (l, h) = (e.min(), e.max());
@@ -321,7 +347,7 @@ impl Prepared {
             let patches = BezierPatches::of(k, &surface)?;
             let (pieces, slack) =
                 patches.pieces_about_with_poll(Some(&face.uv_domain), origin, poll)?;
-            let trims = trim_boxes(k, b, f)?;
+            let trims = trim_boxes_impl(k, b, f, keep_patches)?;
             faces.push(FacePieces {
                 face: f,
                 surface,
