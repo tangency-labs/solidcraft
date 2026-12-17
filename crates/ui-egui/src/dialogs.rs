@@ -7562,7 +7562,27 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let fixed_width = manager && !chart_rule;
     let grow_key = egui::Id::unique(("sc_dialog_label_grow", raw_title));
     let label_grow = ctx.data(|data| data.get_temp::<f32>(grow_key)).unwrap_or(0.0).min((vp.width() - t.space_24 - card_width(&d)).max(0.0));
+    // In its own window (#12266) the card fills that window from its corner, held to the view's
+    // size as docked; the window wraps it, and is moved by the system's title bar, not the card's.
+    crate::dialog_window::keep_docked(app, ctx, &d);
+    let window_offer = crate::dialog_window::available(ctx) && crate::dialog_window::movable(&d.kind);
+    let own_window = window_offer && crate::dialog_window::shows(&app.dialog_window, &d);
+    let window_pressed = std::cell::Cell::new(false);
+    let (anchor, card_room, side, frame) = if own_window {
+        let side = crate::frame::Side::Left;
+        let room = egui::Rect::from_min_size(egui::Pos2::ZERO, vp.size());
+        (egui::Pos2::ZERO, room, side, crate::ui_kit::Panel::feature_frame(ctx, app.ui.layout, side))
+    } else {
+        (anchor, card_room, side, frame)
+    };
     let panel = crate::ui_kit::Panel::new(&heading, window_id, anchor, card_room, side, frame);
+    let panel = if own_window { panel.joined(crate::ui_kit::DockEdges::ALL) } else { panel };
+    let panel = if window_offer {
+        let (icon, label) = if own_window { ("panel_dock_right", "ui.dialog_dock") } else { ("panel_popout", "ui.dialog_pop_out") };
+        panel.window_toggle(crate::ui_kit::WindowToggle { icon, label, pressed: &window_pressed })
+    } else {
+        panel
+    };
     let max_width = (edge.x - drag_bounds.left()).max(crate::frame::DIALOG_MIN_W);
     // The configuration table's card is resized by its edges, like the Parameters card (T-693).
     let sized = matches!(d.kind, Kind::Motion(crate::dialogs_motion::Mo::Configurations { .. })).then_some(CONFIGURATIONS_SIZE);
@@ -7590,9 +7610,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let label = spec.as_ref().map_or(heading.as_str(), |s| tr(s.label));
     let label = if d.editing.is_some() { heading.as_str() } else { label };
     let header = ToolHeader { icon, title: label };
-    let host = ToolHost::new(panel, header, actions, drag_key, moved, docked);
+    let host = ToolHost::new(panel, header, actions, if own_window { "" } else { drag_key }, moved, docked);
     let window = host.panel.window(ctx);
     let mut painted = false;
+    let mut window_keys = crate::dialog_window::Keys::default();
     let mut resize = crate::card_resize::Resize::None;
     if let Kind::ConfirmDelete { with, fail, .. } = &d.kind {
         let detail = with.join(" · ");
@@ -7613,93 +7634,118 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         cancel = closed || action == crate::ui_kit::Action::Cancel;
         app.viewport.dialog_rect = crate::scenario::rect_of("dialog:window").filter(|_| painted);
     } else {
-        let response = window.open(&mut keep).show(ctx, |ui| {
-            painted = ui.is_visible() && !ui.is_sizing_pass();
-            let mut collapsed = d.collapsed;
-            // A study/configuration owns Enter for its cells, including when folded.
-            let cell_enter = matches!(&d.kind, Kind::Motion(k) if k.wide()) || matches!(&d.kind, Kind::Material { editor, .. } if editor.editing());
-            if cell_enter && collapsed {
-                ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-            }
-            let mut symbol_clicked = false;
-            let mut body = |ui: &mut egui::Ui, d: &mut Dialog| {
-                d.sync_fillet_chain(&app.session);
-                d.sync_input_chains(&app.session);
-                let error = d.error.as_deref().or(app.preview.error.as_deref());
-                // Section Analysis saves numeric planes and slice widths. No expression
-                // survives for the command to turn into a parameter.
-                let unknown = match d.kind {
-                    Kind::Section { .. } => None,
-                    _ => crate::tool_form::unknown_variable(&app.session.doc, error),
+        // Taken out while the card is drawn: its body borrows the whole app.
+        let last_card = app.viewport.dialog_rect.map(|r| r.size());
+        let mut own = own_window.then(|| (std::mem::take(&mut app.dialog_window), std::mem::take(&mut app.blur)));
+        let draw = |ctx: &egui::Context| {
+            let response = window.open(&mut keep).show(ctx, |ui| {
+                painted = ui.is_visible() && !ui.is_sizing_pass();
+                let mut collapsed = d.collapsed;
+                // A study/configuration owns Enter for its cells, including when folded.
+                let cell_enter =
+                    matches!(&d.kind, Kind::Motion(k) if k.wide()) || matches!(&d.kind, Kind::Material { editor, .. } if editor.editing());
+                if cell_enter && collapsed {
+                    ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                }
+                let mut symbol_clicked = false;
+                let mut body = |ui: &mut egui::Ui, d: &mut Dialog| {
+                    d.sync_fillet_chain(&app.session);
+                    d.sync_input_chains(&app.session);
+                    let error = d.error.as_deref().or(app.preview.error.as_deref());
+                    // Section Analysis saves numeric planes and slice widths. No expression
+                    // survives for the command to turn into a parameter.
+                    let unknown = match d.kind {
+                        Kind::Section { .. } => None,
+                        _ => crate::tool_form::unknown_variable(&app.session.doc, error),
+                    };
+                    let (accepted, fields) = crate::tool_form::value_fields(ctx, unknown, || dense::rows(app, ctx, d, ui));
+                    enter |= accepted;
+                    value_fields = fields;
+                    d.sync_fillet_chain(&app.session);
+                    d.sync_input_chains(&app.session);
+                    if cell_enter {
+                        ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                    }
+                    let text = app.applying.as_ref().map(|job| {
+                        let seconds = ((crate::now_ms() - job.started) / 1000.0).floor().max(0.0);
+                        tr!("dialog.computing", seconds = &format!("{seconds:.0}"))
+                    });
+                    crate::ui_kit::ComputeStatus { text, busy: app.applying.is_some() || app.preview.busy, applying: app.applying.is_some() }
                 };
-                let (accepted, fields) = crate::tool_form::value_fields(ctx, unknown, || dense::rows(app, ctx, d, ui));
-                enter |= accepted;
-                value_fields = fields;
-                d.sync_fillet_chain(&app.session);
-                d.sync_input_chains(&app.session);
-                if cell_enter {
-                    ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                let (closed, action) = if weld {
+                    let dialog = std::cell::RefCell::new(&mut d);
+                    host.with_diagram(
+                        ui,
+                        |ui| body(ui, &mut dialog.borrow_mut()),
+                        (crate::weld_panel::diagram_height(&t), |ui: &mut egui::Ui| {
+                            if let Kind::Weld(state) = &dialog.borrow().kind {
+                                symbol_clicked = crate::weld_panel::diagram(ui, &state.panel, &t);
+                            }
+                        }),
+                    )
+                } else {
+                    host.show(ui, manager.then_some(&mut collapsed), |ui| body(ui, &mut d))
+                };
+                if symbol_clicked {
+                    crate::dialogs_weld::event(app, &mut d, crate::weld_panel::WeldPanelEvent::DefineSymbol);
                 }
-                let text = app.applying.as_ref().map(|job| {
-                    let seconds = ((crate::now_ms() - job.started) / 1000.0).floor().max(0.0);
-                    tr!("dialog.computing", seconds = &format!("{seconds:.0}"))
-                });
-                crate::ui_kit::ComputeStatus { text, busy: app.applying.is_some() || app.preview.busy, applying: app.applying.is_some() }
-            };
-            let (closed, action) = if weld {
-                let dialog = std::cell::RefCell::new(&mut d);
-                host.with_diagram(
-                    ui,
-                    |ui| body(ui, &mut dialog.borrow_mut()),
-                    (crate::weld_panel::diagram_height(&t), |ui: &mut egui::Ui| {
-                        if let Kind::Weld(state) = &dialog.borrow().kind {
-                            symbol_clicked = crate::weld_panel::diagram(ui, &state.panel, &t);
-                        }
-                    }),
-                )
-            } else {
-                host.show(ui, manager.then_some(&mut collapsed), |ui| body(ui, &mut d))
-            };
-            if symbol_clicked {
-                crate::dialogs_weld::event(app, &mut d, crate::weld_panel::WeldPanelEvent::DefineSymbol);
-            }
-            if let Some(size) = &sized
-                && !collapsed
-            {
-                resize = size.edges(ui, side, host.panel.last_body_scrollbar(ui.ctx()));
-            }
-            d.reset_scroll = false;
-            d.collapsed = collapsed;
-            cancel |= closed;
-            if app.issue_report.draft.is_none() {
-                match action {
-                    crate::ui_kit::Action::Ok => {
-                        ok = true;
-                        apply_again = false;
-                    }
-                    crate::ui_kit::Action::Cancel => {
-                        if (!app.esc_handled && escape_routed_here) || !ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                            cancel = true;
-                        }
-                    }
-                    crate::ui_kit::Action::Apply => {
-                        ok = true;
-                        apply_again = true;
-                        // The click leaves the Apply button holding the keyboard, and Enter only
-                        // runs OK with nothing focused: hand it back so the next Enter or Done
-                        // after Apply ends the run (#6940).
-                        if let Some(id) = ctx.memory(|m| m.focused()) {
-                            ctx.memory_mut(|m| m.surrender_focus(id));
-                        }
-                    }
-                    crate::ui_kit::Action::None => {}
+                if let Some(size) = &sized
+                    && !collapsed
+                {
+                    resize = size.edges(ui, side, host.panel.last_body_scrollbar(ui.ctx()));
                 }
+                d.reset_scroll = false;
+                d.collapsed = collapsed;
+                cancel |= closed;
+                if app.issue_report.draft.is_none() {
+                    match action {
+                        crate::ui_kit::Action::Ok => {
+                            ok = true;
+                            apply_again = false;
+                        }
+                        crate::ui_kit::Action::Cancel => {
+                            if (!app.esc_handled && escape_routed_here) || !ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                cancel = true;
+                            }
+                        }
+                        crate::ui_kit::Action::Apply => {
+                            ok = true;
+                            apply_again = true;
+                            // The click leaves the Apply button holding the keyboard, and Enter only
+                            // runs OK with nothing focused: hand it back so the next Enter or Done
+                            // after Apply ends the run (#6940).
+                            if let Some(id) = ctx.memory(|m| m.focused()) {
+                                ctx.memory_mut(|m| m.surrender_focus(id));
+                            }
+                        }
+                        crate::ui_kit::Action::None => {}
+                    }
+                }
+            });
+            let card = response.as_ref().map(|r| r.response.rect);
+            (response, card)
+        };
+        let response = match own.as_mut() {
+            Some((state, blur)) => {
+                let (response, keys) = crate::dialog_window::show(state, blur, ctx, &heading, last_card, draw);
+                window_keys = keys;
+                response
             }
-        });
+            None => draw(ctx).0,
+        };
+        if let Some((state, blur)) = own {
+            app.dialog_window = state;
+            app.blur = blur;
+        }
+        if window_pressed.get() {
+            crate::dialog_window::flip(&mut app.dialog_window, d.opened);
+        }
         if let Some(size) = &sized {
             size.apply(ctx, resize, host.panel.width, host.panel.last_body_height(ctx), vp);
         }
-        app.viewport.dialog_rect = response.filter(|_| painted).map(|r| r.response.rect);
+        // In its own window the card covers nothing in the view: picks and the corner's OK and
+        // Cancel there need not keep clear of it.
+        app.viewport.dialog_rect = response.filter(|_| painted && !own_window).map(|r| r.response.rect);
         settle_bar_docked(ctx, by_bar, moved, app.viewport.dialog_rect);
         if let (Some(by), Some(rect)) = (crate::frame::dock_dropped(ctx, drag_key), app.viewport.dialog_rect) {
             let offset = crate::frame::dock_offset_of(ctx, drag_key, d.opened);
@@ -7797,8 +7843,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     // Keyboard: Enter applies (from a value field, or with nothing focused), Esc cancels.
-    let enter_free = ctx.input(|i| i.key_pressed(egui::Key::Enter));
-    let esc = escape_pressed && !crate::tool_form::filter_claimed_escape(ctx);
+    // Keys pressed in the dialog's own window count as the main window's do (#12266).
+    let enter_free = ctx.input(|i| i.key_pressed(egui::Key::Enter)) || window_keys.enter;
+    let esc = (escape_pressed || window_keys.escape) && !crate::tool_form::filter_claimed_escape(ctx);
     let nothing_focused = ctx.memory(|m| m.focused().is_none());
     let canvas_enter = enter_free
         && ctx
@@ -7824,9 +7871,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         // Only a key press does: the OK button and a rebound OK key keep the dialog's choice.
         // The Shift is the one the Enter press itself carried, not the keyboard's state when the
         // frame is read: Shift pressed or released in the same frame must not change the answer.
-        let enter_shift = ctx.input(|i| {
-            i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. } if modifiers.shift))
-        });
+        let enter_shift = window_keys.enter_shift
+            || ctx.input(|i| {
+                i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. } if modifiers.shift))
+            });
         if (enter || canvas_enter || enter_free) && enter_shift && d.editing.is_none() {
             make_new_body(&mut d);
         }

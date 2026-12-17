@@ -227,6 +227,7 @@ pub use panel::StackCard;
 pub use panel::StackSlot;
 pub use panel::Window;
 pub use panel::WindowPage;
+pub use panel::WindowToggle;
 pub use panel::WorkspaceOptions;
 #[cfg(any(test, feature = "test-support"))]
 pub use panel::collapsible_header;

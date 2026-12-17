@@ -2561,6 +2561,21 @@ fn assistant_toggle_is_refused_headlessly_without_changing_the_document() {
     assert_eq!((spec.shortcut, spec.tab, spec.undoable), (None, "", false));
 }
 
+/// Pop Out Dialog (#12266) moves the app's open dialog into a window of its own: a headless
+/// session has neither, so it is refused and the design and undo stay as they were. It has no
+/// default key (the user may bind one) and is not undoable: it moves a window, not the design.
+#[test]
+fn pop_out_dialog_is_refused_headless_and_changes_nothing() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5}));
+    let before = (s.doc.to_json(), s.undo.len());
+    let error = s.execute("ui.dialog_pop_out", &json!({})).unwrap_err().to_string();
+    assert!(error.contains("headless session"), "{error}");
+    assert_eq!((s.doc.to_json(), s.undo.len()), before);
+    let spec = crate::find_command("ui.dialog_pop_out").unwrap();
+    assert_eq!((spec.shortcut, spec.tab, spec.undoable, spec.icon), (None, "", false, "panel_popout"));
+}
+
 #[test]
 fn reorder_reports_where_the_feature_is_or_why_it_did_not_move() {
     // #12140: a reorder never reports success while the feature stays put without saying so.
