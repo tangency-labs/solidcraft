@@ -1,0 +1,1 @@
+exchange: a face made from a loop of curves no longer makes an edge of a short open curve whose two ends find one vertex (in a loop with two longer curves, and no seam partner), which started and ended at that vertex and left the body open; the vertex grows to twice the gap instead

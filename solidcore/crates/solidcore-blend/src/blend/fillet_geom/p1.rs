@@ -2424,6 +2424,25 @@ impl FilletBrep {
             return Ok(());
         }
 
+        // (not upstream) a curve no edge matches, shorter than the reach the face's vertices
+        // are found within (twice the B-rep's tolerance), its ends more than the tolerance
+        // apart and both within that reach of one vertex has no edge: the face was made
+        // without it (`topology::brep::p7::make_face_with_curves`), as it is for a
+        // degenerate one above
+        let reach = 2.0 * fillet_brep.tolerance();
+        if curve_3d.approximate_length(k, &ivl, 5, false)?.0 < reach {
+            let start = curve_3d.evaluate_point(k, ivl.min())?;
+            let end = curve_3d.evaluate_point(k, ivl.max())?;
+            if start.distance(end) > fillet_brep.tolerance() {
+                for &v in fillet_brep.vertex_list() {
+                    let at = solidcore_kernel::topology::vertex::point(fillet_brep, v)?;
+                    if at.distance(start) < reach && at.distance(end) < reach {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
         Err(SolidError::blend(
             OP_FIND_EDGE,
             BlendFailure::FilletEdgeMatchesNoBrepEdge {
