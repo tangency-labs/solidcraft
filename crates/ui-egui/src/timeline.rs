@@ -217,11 +217,18 @@ pub(crate) fn clear_history(app: &mut SolveApp) {
 
 /// The feature that made a face, edge or vertex of `body` (its world name): a face's own creator,
 /// as Edit Feature on a face finds it (the hole, not the plate it was cut into), else the feature
-/// that made the body.
-fn geometry_feature(app: &SolveApp, body: &str, face: Option<usize>) -> Option<u64> {
+/// that made the body. `name_faces` says whether to work out the body's face names for that: a
+/// pick does, once. A hover does not, so passing the pointer over a body whose names are not
+/// worked out yet (a large design just opened) lights the feature that made the body at once
+/// instead of waiting for the history to be walked on the window thread.
+fn geometry_feature(app: &SolveApp, body: &str, face: Option<usize>, name_faces: bool) -> Option<u64> {
     // Asked at every frame for a face picked in the view (the timeline follows the pick).
     let world = crate::open_meshing::still_world(app);
-    let model_body = world.body(body)?;
+    body_feature(app, world.body(body)?, face, name_faces)
+}
+
+/// [`geometry_feature`] for a body already found.
+fn body_feature(app: &SolveApp, model_body: &solidcraft_engine::doc::ModelBody, face: Option<usize>, name_faces: bool) -> Option<u64> {
     let owner = app.session.doc.feature(model_body.feature);
     // An imported mesh can only highlight its import feature. Looking up a geometric face
     // name here would scan the mesh on the UI thread the first time its face is hovered.
@@ -230,7 +237,15 @@ fn geometry_feature(app: &SolveApp, body: &str, face: Option<usize>) -> Option<u
     {
         return Some(model_body.feature);
     }
-    face.and_then(|index| crate::context_menu::face_feature(app, model_body, index)).or_else(|| owner.map(|feature| feature.id))
+    let made = face.and_then(|index| {
+        if name_faces {
+            crate::context_menu::face_feature(app, model_body, index)
+        } else {
+            let names = solidcraft_engine::doc::naming::face_names_ready(model_body)?;
+            crate::context_menu::face_feature_named(app, model_body, index, &names)
+        }
+    });
+    made.or_else(|| owner.map(|feature| feature.id))
 }
 
 /// The sketch feature `id`, when the design has one.
@@ -259,8 +274,8 @@ fn construction_feature(app: &SolveApp, name: &str) -> Option<u64> {
 pub(crate) fn hovered_feature(app: &SolveApp) -> Option<u64> {
     use crate::viewport::Hit;
     match &app.viewport.hover {
-        Some(Hit::Face { body, index, .. }) => geometry_feature(app, body, Some(*index)),
-        Some(Hit::Edge { body, .. } | Hit::Vertex { body, .. }) => geometry_feature(app, body, None),
+        Some(Hit::Face { body, index, .. }) => geometry_feature(app, body, Some(*index), false),
+        Some(Hit::Edge { body, .. } | Hit::Vertex { body, .. }) => geometry_feature(app, body, None, false),
         Some(
             Hit::SketchPoint { sketch, .. }
             | Hit::SketchPoint3d { sketch, .. }
@@ -280,8 +295,8 @@ pub(crate) fn hovered_feature(app: &SolveApp) -> Option<u64> {
 pub(crate) fn picked_feature(app: &SolveApp) -> Option<u64> {
     use solidcraft_engine::Sel;
     app.session.selection.iter().find_map(|selection| match selection {
-        Sel::Face { body, index, .. } => geometry_feature(app, body, Some(*index)),
-        Sel::Edge { body, .. } => geometry_feature(app, body, None),
+        Sel::Face { body, index, .. } => geometry_feature(app, body, Some(*index), true),
+        Sel::Edge { body, .. } => geometry_feature(app, body, None, true),
         Sel::Profile { sketch, .. }
         | Sel::ExternalSketchCurve { sketch, .. }
         | Sel::ExternalSketchPoint { sketch, .. }
@@ -3568,6 +3583,42 @@ mod tests {
             assert!(shown(&h), "left={left}: the pick scrolled the hole into the timeline");
             assert!(h.app.tree.timeline_reveal.is_none(), "left={left}: once, not on every frame");
         }
+    }
+
+    /// Passing the pointer over a face must not work out the face names of a body nobody named
+    /// yet: on a large design just opened that walks its history on the window thread. The
+    /// body's own feature lights meanwhile, and the face's creator once the names are known.
+    #[test]
+    fn hovering_a_face_does_not_name_a_body_nobody_named() {
+        use solidcraft_engine::doc::ModelBody;
+        use solidcraft_engine::doc::naming::{face_names, face_names_ready};
+
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "name": "Block", "body_name": "Plate"})).unwrap();
+        let hole = h.app.run("solid.cylinder", json!({"base": [10, 10, -1], "radius": 3, "height": 12, "operation": "cut", "name": "Hole"})).unwrap()
+            ["feature"]
+            .as_u64()
+            .unwrap();
+        let world = crate::open_meshing::session_world(&h.app.session);
+        let named = world.bodies.first().unwrap();
+        let index = face_names(named).iter().position(|name| solidcraft_engine::doc::persistent_name::made_by(name) == Some(hole)).unwrap();
+
+        // The same shape with nothing worked out: a body whose names nobody has asked for.
+        let cold = ModelBody::new(named.name.clone(), named.body.clone(), named.feature);
+        assert!(face_names_ready(&cold).is_none());
+        // How many bodies had their names worked out: the hover must leave this at 0.
+        let worked_out = |body: &ModelBody| usize::from(face_names_ready(body).is_some());
+        assert_eq!(super::body_feature(&h.app, &cold, Some(index), false), Some(named.feature), "the body's own feature lights meanwhile");
+        assert_eq!(worked_out(&cold), 0, "the hover worked the names out");
+        assert_eq!(super::body_feature(&h.app, &cold, None, false), Some(named.feature));
+        assert_eq!(worked_out(&cold), 0);
+
+        // A pick names the body, as it did.
+        super::body_feature(&h.app, &cold, Some(index), true);
+        assert_eq!(worked_out(&cold), 1, "a pick works the names out");
+        // Once they are known the hover finds the face's creator.
+        assert!(face_names_ready(named).is_some());
+        assert_eq!(super::body_feature(&h.app, named, Some(index), false), Some(hole), "a named body's hovered face finds the hole");
     }
 
     #[test]
