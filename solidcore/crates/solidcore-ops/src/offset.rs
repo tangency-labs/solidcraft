@@ -1309,6 +1309,9 @@ pub fn draft_with(
             return Ok(Err(Error::Argument));
         }
         complete_uv_trims(k, b)?;
+        // (solidcraft#33728) the lumps the draft does not touch: apart for the draft, joined
+        // back after, so a side drafted into another lump makes one solid with it
+        let rest = solidcore::offset::offset_faces::lumps::other_lumps_apart(k, b, &picked)?;
         let mut surfaces = Vec::new();
         for &f in &picked {
             match draft_surface(k, b, f, &the_draft) {
@@ -1382,7 +1385,13 @@ pub fn draft_with(
         if !moved_faces(b)? {
             return Ok(Err(Error::NoEffect));
         }
-        let drafted = std::mem::take(b);
+        let mut drafted = std::mem::take(b);
+        if let Some(rest) = rest {
+            drafted = match solidcore::boolean::api_brep::boolean_union(k, drafted, rest) {
+                Ok(joined) => joined,
+                Err(e) => return Ok(Err(status(e, &in_order(order)))),
+            };
+        }
         Ok(
             finish_under(k, drafted, expect, contract)?.map(|(r, outward)| {
                 *b = r;
