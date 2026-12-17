@@ -7088,6 +7088,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // Sketch curves: the active sketch's own before projected and other sketches' ones, then
     // nearest (the active sketch wins ties).
     let mut bestc = Near::new(all).keeping(scope);
+    let trim_to_construction = active_tool.is_some_and(|t| t.cmd == "sketch.trim.construction");
     // When the active dialog input wants straight sketch lines rather than arbitrary curves
     // (Direction, Direction 2, Mirror line, Bend Line, ...), keep the nearest straight curve too
     // so an adjacent arc or spline cannot hide a straight line under the pointer (#25647).
@@ -7104,7 +7105,6 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         // yield so a drawn rectangle on a face is not refused as projected geometry (#8979).
         let trim_prefers_free =
             active_tool.is_some_and(|t| crate::sketch_families::is_trim(t.cmd) || matches!(t.cmd, "sketch.extend" | "sketch.break"));
-        let trim_to_construction = active_tool.is_some_and(|t| t.cmd == "sketch.trim.construction");
         // Line-only constraint tools prefer straight lines (including spline tangent handles) over
         // curved geometry under the same click, while lone circles still wake their centre (#25717).
         let line_only = active_tool.is_some_and(|t| {
@@ -7338,7 +7338,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     let wireframe = app.ui.visual_style == 2;
     let hidden_edges = app.preferences.select_hidden_edges;
     let visible = |p: Vec3, slack: f64| kept(p) && (through || wireframe || hidden_from.is_none_or(|t| (p - o).dot(d) <= t + slack));
-    if !crate::render_workspace::active(app) && !app.ui.pick_off.iter().any(|x| x == "sketch" || x == "sketch_curves") {
+    if !trim_to_construction && !crate::render_workspace::active(app) && !app.ui.pick_off.iter().any(|x| x == "sketch" || x == "sketch_curves") {
         let visible = |point| visible(point, slack);
         if all {
             let ink = crate::brush_3d::nearby_inks(app, &st, proj, pos, 4.0, visible);

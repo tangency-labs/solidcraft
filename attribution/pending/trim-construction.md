@@ -1,1 +1,2 @@
 | crates/look/icons/design/svg/model/trim_construction.svg | SolidCraft contributors | Original Trim to Construction icon based on the SolidCraft Trim and Construction Line masters (64 grid) | SolidCraft Brand Licence (LICENSE-BRAND) |
+| assets/locales/pending/trim-construction.json | SolidCraft contributors | Original Trim to Construction labels, help text, tooltips and translations | MIT OR Apache-2.0 |

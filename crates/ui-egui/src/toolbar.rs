@@ -2843,7 +2843,6 @@ pub(crate) fn menu_parts(app: &SolveApp, tab: &str, panel: &str, commands: &[&'s
     let loose = crate::workspace::ungrouped(tab, panel, commands);
     let mut loose_started = false;
     let mut chamfer_shown = false;
-    let mut trim_shown = false;
     for (heading, command) in grouped {
         if !loose_started && loose.contains(&command.id) {
             if !items.is_empty() {
@@ -2851,16 +2850,7 @@ pub(crate) fn menu_parts(app: &SolveApp, tab: &str, panel: &str, commands: &[&'s
             }
             loose_started = true;
         }
-        if tab == "SKETCH" && panel == "MODIFY" && crate::sketch_families::is_trim(command.id) {
-            if !trim_shown {
-                items.push(MenuPart::Family {
-                    key: "sketch_trim_family",
-                    label: "ui.trim",
-                    variants: variants(crate::sketch_families::TRIM.commands),
-                });
-                trim_shown = true;
-            }
-        } else if tab == "SKETCH" && panel == "MODIFY" && SKETCH_CHAMFERS.contains(&command.id) {
+        if tab == "SKETCH" && panel == "MODIFY" && SKETCH_CHAMFERS.contains(&command.id) {
             if !chamfer_shown {
                 items.push(MenuPart::Family { key: "sketch_chamfer_family", label: "ui.chamfer", variants: variants(SKETCH_CHAMFERS) });
                 chamfer_shown = true;
@@ -2969,9 +2959,6 @@ impl Panel<'_> {
 }
 
 fn menu_family_handle(command: &str) -> (&'static str, String) {
-    if crate::sketch_families::is_trim(command) {
-        return ("sketch_trim_family", "modify_family:Trim".into());
-    }
     crate::sketch_families::family(command)
         .map_or_else(|| ("sketch_chamfer_family", "modify_family:Chamfer".into()), |f| (f.label, format!("create_family:{}", f.label)))
 }
