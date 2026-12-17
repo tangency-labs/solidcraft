@@ -643,7 +643,7 @@ fn slide_rotated_body_broad_overlap_exact_cull_matches_reference() {
 
 /// #32748 A/B benchmark: 60 moving cylinders across 13 positions, both all-culled and partial-survival.
 /// Compare `main` production files vs branch production files in alternating passes with
-/// `cargo test -p solidcraft-engine --release --lib hinge_sweep_exact_bounds_bench -- --exact --ignored --nocapture`.
+/// `cargo test -p solidcraft-engine --release --lib hinge_sweep_exact_bounds_bench -- --ignored --nocapture`.
 #[test]
 #[ignore = "bench: timing and BrepFromFlat counts for #32748"]
 fn hinge_sweep_exact_bounds_bench() {

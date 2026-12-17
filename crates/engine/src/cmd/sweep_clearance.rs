@@ -130,6 +130,20 @@ fn key(a: &str, b: &str) -> (String, String) {
     if a <= b { (a.to_string(), b.to_string()) } else { (b.to_string(), a.to_string()) }
 }
 
+/// Calls `visit` for each pair (a moving body, a candidate) whose swept boxes come within
+/// `threshold`, in the order of the two lists.
+fn each_meeting(swept: &HashMap<String, Aabb3>, moving: &[String], candidates: &[String], threshold: f64, mut visit: impl FnMut(&str, &str)) {
+    let candidates: Vec<(&str, &Aabb3)> = candidates.iter().filter_map(|b| Some((b.as_str(), swept.get(b)?))).collect();
+    for a in moving {
+        let Some(reach) = swept.get(a).map(|ba| ba.inflated(threshold + BOX_SLACK)) else { continue };
+        for (b, bb) in &candidates {
+            if box_gap(&reach, bb) <= 0.0 {
+                visit(a, b);
+            }
+        }
+    }
+}
+
 /// Every listed pair of bodies at `t`'s positions, measured by `inspect.clearance` (exact
 /// distances and overlaps; every distance, however far).
 fn measure(t: &mut Session, pairs: &[(String, String)]) -> Result<HashMap<(String, String), Seen>> {
@@ -491,18 +505,18 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
-    let mut tested: Vec<(String, String)> = Vec::new();
-    for a in &moving {
-        for b in &candidates {
-            if let (Some(ba), Some(bb)) = (swept.get(a), swept.get(b))
-                && box_gap(&ba.inflated(threshold + BOX_SLACK), bb) <= 0.0
-            {
-                tested.push((a.clone(), b.clone()));
+    // The bodies to box exactly are noted without keeping the pairs of these larger boxes: there
+    // can be far more of them than the exact boxes leave.
+    let mut refine: HashSet<String> = HashSet::new();
+    if !inexact.is_empty() {
+        each_meeting(&swept, &moving, &candidates, threshold, |a, b| {
+            for name in [a, b] {
+                if inexact.contains(name) && !refine.contains(name) {
+                    refine.insert(name.to_string());
+                }
             }
-        }
+        });
     }
-    let refine: HashSet<String> =
-        tested.iter().flat_map(|(a, b)| [a.as_str(), b.as_str()]).filter(|name| inexact.contains(*name)).map(str::to_string).collect();
     if !refine.is_empty() {
         for name in &refine {
             swept.remove(name);
@@ -544,8 +558,9 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
         }
-        tested.retain(|(a, b)| swept.get(a).zip(swept.get(b)).is_some_and(|(ba, bb)| box_gap(&ba.inflated(threshold + BOX_SLACK), bb) <= 0.0));
     }
+    let mut tested: Vec<(String, String)> = Vec::new();
+    each_meeting(&swept, &moving, &candidates, threshold, |a, b| tested.push((a.to_string(), b.to_string())));
     let pairs_culled = (moving.len() * candidates.len()).saturating_sub(tested.len());
     if tested.len() > MAX_PAIRS {
         return Err(bad(CMD, format!("{} pairs to test, at most {MAX_PAIRS}: narrow `against`", tested.len())));
