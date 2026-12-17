@@ -4849,6 +4849,8 @@ fn apply_drop(app: &mut SolveApp, d: DropAction) {
 /// it in place without editing the sketch (`crate::dim_view::model_double_click`).
 pub fn dims_overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewport::Proj) {
     crate::dim_view::set_model_drawn(Vec::new());
+    let frame = painter.ctx().cumulative_frame_nr();
+    crate::dim_view::set_model_grips(proj.rect, frame, Vec::new());
     let shown = &app.session.visibility.shown_dimensions;
     // Edit Dimensions' sketch is usually one a feature used up, so hidden: its dimensions show anyway.
     let edit = app.viewport.edit_dimensions.filter(|id| !shown.contains(id));
@@ -4877,6 +4879,7 @@ pub fn dims_overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
     if annotations {
         crate::model_annotations::draw_dims(app, painter, proj, &mut drawn);
     }
+    crate::dim_view::set_model_grips(proj.rect, frame, drawn.iter().flat_map(|d| d.grips.iter().cloned()).collect());
     crate::dim_view::set_model_drawn(drawn);
 }
 
@@ -5070,7 +5073,9 @@ fn dim_grips(
                 (Way::Along { base: plane.to_world(*tip), dir: world(*tip, g), per: if diameter { 2.0 } else { 1.0 } }, value, Kind::Length)
             }
             DimFrame::Angular { vertex, d0, sweep } => {
-                let sign = cad_geom::dimension::angular_growth(v2(vertex), v2(d0), sweep, v2(*tip));
+                // The frame is drawn for the angle's size; a negative angle turns the other way,
+                // so the same move shrinks it.
+                let sign = cad_geom::dimension::angular_growth(v2(vertex), v2(d0), sweep, v2(*tip)) * if value < 0.0 { -1.0 } else { 1.0 };
                 (Way::Turn { center: plane.to_world(vertex), axis: plane.normal(), sign }, value.to_degrees(), Kind::Angle)
             }
             DimFrame::ArcLength { .. } => return Vec::new(),

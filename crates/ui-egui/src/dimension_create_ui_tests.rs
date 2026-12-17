@@ -3230,9 +3230,12 @@ fn an_extrude_distance_from_a_parameter_drags_the_parameter() {
     assert!(depth.starts_with(&format!("{raised}")), "the parameter took the dragged value: {depth}");
     assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
 
+    let pull = crate::scenario::handle_at(&format!("feature_pull:{distance}")).expect("the top face has an arrow");
     h.app.run("parameters.change", json!({"name": distance, "expression":"depth - 1"})).unwrap();
     h.settle();
     assert!(crate::scenario::handle_at(&format!("feature_value:{distance}")).is_none(), "no handle for another expression");
+    assert!(crate::scenario::handle_at(&format!("feature_pull:{distance}")).is_none(), "nor an arrow on its face");
+    assert!(!crate::feature_dims::at(pull), "and no arrow left to hit where it stood");
     let text = crate::scenario::handle_at(&format!("feature_value_text:{distance}")).expect("the value still shows");
     h.step(&json!({"click": [text.x, text.y]})).unwrap();
     h.frames(2);
@@ -3241,6 +3244,35 @@ fn an_extrude_distance_from_a_parameter_drags_the_parameter() {
     h.step(&json!({"key": "Enter"})).unwrap();
     h.settle();
     assert_eq!(plate_height(&h), raised + 1.0, "an expression is kept as typed");
+}
+
+/// A value that reads another feature's value by its bare name drags that value, as a value that
+/// reads a parameter does; an expression over it still has no handle.
+#[test]
+fn a_value_reading_another_features_value_drags_that_value() {
+    let (h, distance) = plate_values_shown();
+    let doc = &h.app.session.doc;
+    assert_eq!(crate::feature_dims::drag_target(doc, "x", &distance), Some(distance.clone()), "a feature's value by its name");
+    assert_eq!(crate::feature_dims::drag_target(doc, "x", &format!("{distance} * 2")), None, "an expression over it");
+    assert_eq!(crate::feature_dims::drag_target(doc, "x", "no_such_name"), None);
+}
+
+/// A parameter written as a bare number stays one: a drag on a Distance that reads it writes a
+/// bare number in the design's unit, which the parameter takes; a length would be refused.
+#[test]
+fn a_drag_on_a_unitless_parameter_writes_a_bare_number() {
+    let (mut h, distance) = plate_values_shown();
+    h.app.run("parameters.add", json!({"name":"depth","expression":"6"})).unwrap();
+    h.app.run("parameters.change", json!({"name": distance, "expression":"depth"})).unwrap();
+    h.settle();
+    assert_eq!(plate_height(&h), 6.0);
+    let grip = crate::scenario::handle_at(&format!("feature_value:{distance}")).expect("a bare parameter name has a handle");
+    h.step(&json!({"drag": [[grip.x, grip.y], [grip.x, grip.y - 60.0]], "steps": 6})).unwrap();
+    h.settle();
+    let raised = plate_height(&h);
+    assert!(raised > 7.0, "the drag raises the plate: {raised}");
+    let depth = h.app.session.doc.param("depth").unwrap().expr.clone();
+    assert_eq!(depth.trim().parse::<f64>().ok(), Some(raised), "a bare number, as it was: {depth}");
 }
 
 /// The top face picked carries a 3D arrow square to it (#6642): pulling the arrow up raises the
@@ -3266,7 +3298,7 @@ fn a_picked_end_face_has_an_arrow_that_pulls_its_distance() {
 #[test]
 fn a_shown_sketch_dimension_drags_by_its_arrowhead() {
     let (mut h, _) = plate_values_shown();
-    let grips = crate::dim_view::model_grips();
+    let grips = crate::dim_view::model_grips_in(h.app.viewport.rect.unwrap());
     assert!(!grips.is_empty(), "the sketch's dimensions have arrowheads to drag");
     let g = grips.iter().find(|g| g.name == "d1").expect("d1 has an arrowhead").clone();
     let before = plate_max(&h);

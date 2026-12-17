@@ -181,7 +181,8 @@ pub fn facing(
 
 /// The unit direction, square to the unit `axis`, from `center` to where the ray from `origin`
 /// along `dir` meets the plane through `center` square to `axis`: where a pointer stands for a
-/// turn about the axis. `None` when the ray runs along the plane, or meets it at the centre.
+/// turn about the axis. `None` when the ray runs along the plane, meets it behind its start, or
+/// meets it at the centre.
 #[must_use]
 pub fn turn_direction(
     origin: [f64; 3],
@@ -194,6 +195,10 @@ pub fn turn_direction(
         return None;
     }
     let t = dot(sub(center, origin), axis) / across;
+    // Behind where the ray starts it never meets the plane.
+    if !t.is_finite() || t < 0.0 {
+        return None;
+    }
     let hit = add(origin, scaled(dir, t));
     let v = sub(hit, center);
     unit(sub(v, scaled(axis, dot(v, axis))))
@@ -234,12 +239,12 @@ pub fn three_planes(
 #[must_use]
 pub fn chamfer_sides(chamfer: [f64; 3], beside: &[[f64; 3]]) -> Option<(usize, usize, [f64; 3])> {
     let runs: Vec<Option<[f64; 3]>> = beside.iter().map(|n| unit(cross(chamfer, *n))).collect();
-    for (i, ri) in runs.iter().enumerate() {
+    for (i, (ri, ni)) in runs.iter().zip(beside).enumerate() {
         let Some(ri) = ri else { continue };
-        for (j, rj) in runs.iter().enumerate().skip(i + 1) {
+        for (j, (rj, nj)) in runs.iter().zip(beside).enumerate().skip(i + 1) {
             let Some(rj) = rj else { continue };
             let along = dot(*ri, *rj).abs() > 1.0 - 1e-9;
-            let apart = unit(cross(beside[i], beside[j])).is_some();
+            let apart = unit(cross(*ni, *nj)).is_some();
             if along && apart {
                 return Some((i, j, *ri));
             }
@@ -331,6 +336,10 @@ mod tests {
         let turn = turn_between(z, from, to).unwrap();
         assert!((turn - core::f64::consts::FRAC_PI_2).abs() < 1e-12);
         assert!(turn_direction([5.0, 0.0, 9.0], [1.0, 0.0, 0.0], [0.0; 3], z).is_none());
+        assert!(
+            turn_direction([2.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0; 3], z).is_none(),
+            "the plane is behind the ray"
+        );
     }
     #[test]
     fn a_chamfers_corner_and_sides() {

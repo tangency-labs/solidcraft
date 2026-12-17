@@ -113,7 +113,7 @@ pub(crate) enum Way {
 }
 
 /// An arrowhead of a sketch dimension shown over the model that drags its value
-/// (`crate::browser::sketch_dims` makes them; `crate::dim_view::model_grips` keeps them).
+/// (`crate::browser::sketch_dims` makes them; `crate::dim_view::model_grips_at` keeps them, per model view).
 #[derive(Clone, Debug)]
 pub(crate) struct Grip {
     /// The dimension's parameter, and its expression.
@@ -174,10 +174,14 @@ struct Drag {
     kind: Kind,
     way: Way,
     start: f64,
-    /// Where the pointer took the handle: along the line (mm from its base) for [`Way::Along`];
-    /// for [`Way::Turn`] the unit direction from the centre.
+    /// [`Way::Along`]: where along the line the pointer took the handle (mm from its base).
     press: f64,
+    /// [`Way::Turn`]: the unit direction from the centre to the pointer at the last move that had
+    /// one; `None` after a move that had none (the pointer over the centre or off the plane).
     from: Option<Vec3>,
+    /// [`Way::Turn`]: the turn added up move by move since the press (degrees), so a drag past a
+    /// half turn goes on past it.
+    turned: f64,
     step: f64,
     live: f64,
     /// The last move was free of the step (Ctrl/Cmd), so the value keeps its full precision.
@@ -291,15 +295,39 @@ pub(crate) fn drag_target(doc: &solidcraft_engine::doc::Document, own: &str, exp
     if solidcraft_engine::doc::expr::is_literal(expression) {
         return Some(own.to_string());
     }
-    let mut name = expression.trim();
+    let mut name = expression.trim().to_string();
     for _ in 0..NAME_CHAIN {
-        let p = doc.param(name)?;
-        if solidcraft_engine::doc::expr::is_literal(&p.expr) {
-            return Some(p.name.clone());
+        let (found, written) = named(doc, &name)?;
+        if solidcraft_engine::doc::expr::is_literal(&written) {
+            return Some(found);
         }
-        name = p.expr.trim();
+        name = written.trim().to_string();
     }
     None
+}
+
+/// The value `name` names and its expression: a parameter of the design, else a feature's value
+/// someone can change (another extrude's Distance, read by its name), as `parameters.change`
+/// takes either.
+fn named(doc: &solidcraft_engine::doc::Document, name: &str) -> Option<(String, String)> {
+    if let Some(p) = doc.param(name) {
+        return Some((p.name.clone(), p.expr.clone()));
+    }
+    // Only a bare name can be one: an expression (`width * 2`) never is, and the feature rows are
+    // built from the whole design, which a value drawn every frame must not pay for.
+    if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '.') {
+        return None;
+    }
+    doc.param_completion_rows_with(None)
+        .into_iter()
+        .find(|r| r.name == name && r.source == "feature" && !r.read_only && r.text.is_none())
+        .map(|r| (r.name, r.expression))
+}
+
+/// A parameter written as a bare number with no unit: a feature reads it in the design's unit
+/// (degrees for an angle), and it stays unitless, so a drag writes a bare number to it too.
+fn unitless(doc: &solidcraft_engine::doc::Document, name: &str) -> bool {
+    doc.param(name).is_some_and(|p| crate::ui_kit::parse_number(p.expr.trim()).is_some())
 }
 
 /// Is a window, a tool or a sketch open, so no value shows or drags?
@@ -461,7 +489,9 @@ fn hole_entry(app: &SolveApp, id: u64, p: Vec3, dir: Vec3) -> Option<f64> {
 fn hole_line(app: &SolveApp, proj: &Proj, id: u64, values: &[Input]) -> Option<(&'static str, Line)> {
     let doc = &app.session.doc;
     let f = doc.feature(id)?;
-    let FeatureKind::Hole { position, at, direction, points: None, position_in_component: false, diameter, depth: Some(_), .. } = &f.kind else {
+    let FeatureKind::Hole { position, at, direction, points: None, position_in_component: false, diameter, depth: Some(_), from_position, .. } =
+        &f.kind
+    else {
         return None;
     };
     if solidcraft_engine::doc::drawing::template::is_assembly(doc) {
@@ -474,7 +504,9 @@ fn hole_line(app: &SolveApp, proj: &Proj, id: u64, values: &[Input]) -> Option<(
     };
     let dir = cad_geom::vector::unit(arr(doc.eval_point(direction).ok()?))?;
     let dir = Vec3::new(dir[0], dir[1], dir[2]);
-    let start = placed + dir * hole_entry(app, id, placed, dir)?;
+    // A hole measured from its position starts there, in the air or not; any other starts where
+    // its axis enters the model.
+    let start = if *from_position { placed } else { placed + dir * hole_entry(app, id, placed, dir)? };
     let px = mm_per_px(proj, start, dir)?;
     // The side square to the hole that runs most across the screen, to the right.
     let [_, y, z] = cad_geom::vector::unit_ortho_vectors(arr(dir), None).ok()?;
@@ -491,11 +523,11 @@ fn hole_line(app: &SolveApp, proj: &Proj, id: u64, values: &[Input]) -> Option<(
 }
 
 /// The dimension lines of feature `id`'s values that have one: an extrude's distances, a
-/// hole's depth.
-fn value_lines(app: &SolveApp, proj: &Proj, id: u64, values: &[Input]) -> Vec<(&'static str, Line)> {
+/// hole's depth, and `chamfer`'s lines ([`chamfer_marks`], found once a frame).
+fn value_lines(app: &SolveApp, proj: &Proj, id: u64, values: &[Input], chamfer: Vec<(&'static str, Line)>) -> Vec<(&'static str, Line)> {
     let mut lines = extrude_lines(app, proj, id, values);
     lines.extend(hole_line(app, proj, id, values));
-    lines.extend(chamfer_marks(app, proj, id, values).0);
+    lines.extend(chamfer);
     lines
 }
 
@@ -509,7 +541,8 @@ fn vec3(p: [f64; 3]) -> Vec3 {
 /// face from the sharp corner the chamfer cut away to where the chamfer starts, and an angle is
 /// an arc at the chamfer's edge, from the face its distance runs along round to the chamfer. Which
 /// face takes which distance is read from the model: the one whose length is nearer the value.
-/// Only a flat chamfer between two flat faces.
+/// `values` are the values the model was built with (not a drag's), so the sides stay put while
+/// a value is dragged. Only a flat chamfer between two flat faces.
 fn chamfer_marks(app: &SolveApp, proj: &Proj, id: u64, values: &[Input]) -> (Vec<(&'static str, Line)>, Vec<(&'static str, Arc)>) {
     let none = (Vec::new(), Vec::new());
     let doc = &app.session.doc;
@@ -742,7 +775,7 @@ fn face_moves(app: &SolveApp, sketch: u64, name: &str, origin: [f64; 3], normal:
 /// dimension that measures square to it, from an arrowhead on the face; a round face the radius
 /// or diameter of its circle. `taken` are the arrows already found, which a face does not repeat.
 fn side_pulls(app: &SolveApp, proj: &Proj, id: u64, taken: &[Pull]) -> Vec<Pull> {
-    let grips = crate::dim_view::model_grips();
+    let grips = crate::dim_view::model_grips_in(proj.rect);
     if grips.is_empty() {
         return Vec::new();
     }
@@ -886,9 +919,16 @@ fn layout(app: &SolveApp, painter: &Painter, proj: &Proj) -> Option<(u64, Vec<Sh
             v.value = l;
         }
     }
-    let lines = value_lines(app, proj, id, &values);
-    let arcs = chamfer_marks(app, proj, id, &values).1;
-    let pulls = pulls(app, proj, id, &values, &lines, &model);
+    // A chamfer's marks stand where its committed values put them: a drag only moves their ends
+    // (`Line` and `Arc` are drawn from the value), so the faces they run along never swap.
+    let (chamfer, arcs) = chamfer_marks(app, proj, id, &model);
+    let lines = value_lines(app, proj, id, &values, chamfer);
+    // A face's arrow shows only for a value a drag can change, and only one that shows is hit.
+    let doc = &app.session.doc;
+    let pulls: Vec<Pull> = pulls(app, proj, id, &values, &lines, &model)
+        .into_iter()
+        .filter(|p| drag_target(doc, &p.input.name, &p.input.expression).is_some())
+        .collect();
     let font = crate::dim_view::model_value_font(app);
     let mut out = Vec::new();
     let mut listed = Vec::new();
@@ -967,7 +1007,7 @@ fn hit(pos: Pos2) -> Option<Hit> {
         arrow.or_else(pull).or_else(|| d.shown.iter().rev().find(|s| s.text.expand(2.0).contains(pos)).map(|s| Hit::Value(s.clone(), false)))
     });
     own.or_else(|| {
-        let grips = crate::dim_view::model_grips();
+        let grips = crate::dim_view::model_grips_at(pos);
         let at = grips.iter().flat_map(|g| [scr(grip(g.tip, g.toward).to_vec2()), scr(g.tip.to_vec2())]);
         cad_geom::dimension::nearest_within(at, scr(pos.to_vec2()), f64::from(GRAB_PX)).and_then(|i| grips.get(i / 2)).map(|g| Hit::Sketch(g.clone()))
     })
@@ -1018,7 +1058,7 @@ pub(crate) fn drag_start(app: &SolveApp, proj: &Proj, press: Pos2) -> bool {
     };
     let step = if matches!(kind, Kind::Angle) { app.preferences.dimension_step_deg } else { app.preferences.dimension_step_mm };
     EDIT.with(|e| *e.borrow_mut() = None);
-    DRAG.with(|d| *d.borrow_mut() = Some(Drag { shown, target, kind, way, start: value, press, from, step, live: value, free: false }));
+    DRAG.with(|d| *d.borrow_mut() = Some(Drag { shown, target, kind, way, start: value, press, from, turned: 0.0, step, live: value, free: false }));
     true
 }
 
@@ -1033,12 +1073,21 @@ pub(crate) fn drag_to(proj: &Proj, pos: Pos2, free: bool) {
         let mut d = d.borrow_mut();
         let Some(d) = d.as_mut() else { return };
         let (o, dir) = proj.ray(pos);
-        let moved = match &d.way {
-            Way::Along { base, dir: along_dir, per } => along(o, dir, *base, *along_dir).map(|t| (t - d.press) * per),
-            Way::Turn { center, axis, sign } => d.from.and_then(|from| {
-                let now = cad_geom::dimension::turn_direction(arr(o), arr(dir), arr(*center), arr(*axis))?;
-                cad_geom::dimension::turn_between(arr(*axis), arr(from), now).map(|t| t.to_degrees() * sign)
-            }),
+        let moved = match d.way.clone() {
+            Way::Along { base, dir: along_dir, per } => along(o, dir, base, along_dir).map(|t| (t - d.press) * per),
+            Way::Turn { center, axis, sign } => {
+                // The turn since the last move, added to the turn so far: each step is well under
+                // a half turn, so the sum goes on past one where a turn from the press would wrap.
+                // A move with no direction (over the centre, off the plane) starts the count again
+                // from the next one that has, rather than measuring a jump across the gap, which
+                // could read as the long way round.
+                let now = cad_geom::dimension::turn_direction(arr(o), arr(dir), arr(center), arr(axis));
+                if let Some(step) = d.from.zip(now).and_then(|(from, now)| cad_geom::dimension::turn_between(arr(axis), arr(from), now)) {
+                    d.turned += step.to_degrees();
+                }
+                d.from = now.map(vec3);
+                Some(d.turned * sign)
+            }
         };
         if let Some(moved) = moved {
             let v = snapped(d.start + moved, d.step, free);
@@ -1056,10 +1105,20 @@ pub(crate) fn drag_end(app: &mut SolveApp) {
     if d.live != d.start {
         // A snapped value is written to the step's decimals; a free (Ctrl/Cmd) one in full, so letting
         // go never moves the model from where the drag showed it.
-        let text = match d.kind {
-            Kind::Angle => format!("{} deg", trimmed(d.live, if d.free { 8 } else { app.preferences.angle_decimals.max(step_decimals(d.step)) })),
-            _ if d.free => crate::length_input::model(&app.session.doc, d.live),
-            _ => crate::length_input::model_drag(&app.session.doc, d.live, d.step, app.preferences.length_decimals),
+        let doc = &app.session.doc;
+        let angle = matches!(d.kind, Kind::Angle);
+        let text = if unitless(doc, &d.target) {
+            // A unitless parameter stays unitless: the number in the design's unit (degrees for
+            // an angle), as the feature reading it takes a bare number.
+            let per_mm = if angle { 1.0 } else { solidcraft_engine::doc::display_units::unit_scale(&doc.units).0 };
+            let decimals = if angle { app.preferences.angle_decimals } else { app.preferences.length_decimals };
+            trimmed(d.live * per_mm, if d.free { 8 } else { decimals.max(step_decimals(d.step * per_mm)) })
+        } else if angle {
+            format!("{} deg", trimmed(d.live, if d.free { 8 } else { app.preferences.angle_decimals.max(step_decimals(d.step)) }))
+        } else if d.free {
+            crate::length_input::model(doc, d.live)
+        } else {
+            crate::length_input::model_drag(doc, d.live, d.step, app.preferences.length_decimals)
         };
         if let Err(e) = app.run("parameters.change", json!({"name": d.target, "expression": text})) {
             app.set_status(e.to_string(), true);
@@ -1307,9 +1366,6 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &Painter, proj: &
         solidcraft_ui_registry::publish_handle(&format!("feature_value_text:{}", s.input.name), s.text.center());
     }
     for p in &pulls {
-        if drag_target(doc, &p.input.name, &p.input.expression).is_none() {
-            continue;
-        }
         let colour = if lit(&p.input.name) { Tokens::get().accent } else { crate::prefs::dimension_colour(&app.preferences, false) };
         pull_arrow(painter, proj, p, colour);
         solidcraft_ui_registry::publish_handle(&format!("feature_pull:{}", p.input.name), p.foot + (p.tip - p.foot) * 0.5);
@@ -1333,15 +1389,10 @@ fn pull_arrow(painter: &Painter, proj: &Proj, p: &Pull, colour: Color32) {
     let view = proj.ray(p.tip).1;
     // Inside the cone, for which way each side faces.
     let inside = arr(base + (tip - base) * 0.25);
-    let shade = |cos: f64| {
-        let light = (0.55 + 0.45 * cos.clamp(0.0, 1.0)) as f32;
-        Color32::from_rgba_unmultiplied(
-            (f32::from(colour.r()) * light) as u8,
-            (f32::from(colour.g()) * light) as u8,
-            (f32::from(colour.b()) * light) as u8,
-            colour.a(),
-        )
-    };
+    // A side facing away is blended towards the view's background, a theme token, so the cone
+    // reads round in either theme without a colour of its own.
+    let background = Tokens::get().viewport_top;
+    let shade = |cos: f64| colour.lerp_to_gamma(background, (0.45 * (1.0 - cos.clamp(0.0, 1.0))) as f32);
     // One mesh for the whole head, so the sides meet without the soft rims separate shapes get
     // at their edges, which read as lines across the cone.
     let mut mesh = egui::epaint::Mesh::default();
