@@ -94,7 +94,7 @@
 //!   [`Brep::refresh_cached_topology`]; nothing else changes.
 
 use crate::boolean::merge::MergeOptions;
-use crate::error::boolean::BooleanStage;
+use crate::error::boolean::{BooleanFailure, BooleanStage};
 use crate::error::{Result, SolidError};
 use crate::geom::a_object::BooleanOperation;
 use crate::kernel::Kernel;
@@ -1222,6 +1222,7 @@ fn merge_boolean_with_driver_in(
     move_seams_off_new_edges(k, &mut result, &edges)?;
     if manifold_solids {
         solid_result_holds(k, &mut result, operation)?;
+        faces_loops_apart(k, &mut result, &edges)?;
     }
     Ok((BooleanOutcome { result, other }, edges))
 }
@@ -1277,6 +1278,46 @@ fn move_seams_off_new_edges(k: &mut Kernel, b: &mut Brep, edges: &[EdgeId]) -> R
         Err(e) if e.is_cancelled() => Err(e),
         Ok(_) | Err(_) => Ok(()),
     }
+}
+
+/// Not upstream (tangency-labs/solidcraft#33627): every face of the result on one of the
+/// boolean's new edges `edges` that has two loops or more keeps them apart in its UV space
+/// (`SmFace::Test #38`). Where the operands touch exactly beside each other (two pins of radius r
+/// 2r apart cut into a block's face, a box a hair off one of them), the face's loops touch, a
+/// contact no manifold body holds; the result was returned with the check failing. It is
+/// refused by name ([`BooleanFailure::FaceLoopsTouch`]). Only faces on new edges are read, so
+/// faces the boolean did not change cost nothing; a test that cannot be run proves nothing and
+/// passes.
+///
+/// # Errors
+///
+/// [`BooleanFailure::FaceLoopsTouch`]; cancellation and unported calls of the test.
+fn faces_loops_apart(k: &Kernel, b: &mut Brep, edges: &[EdgeId]) -> Result<()> {
+    let mut seen = std::collections::BTreeSet::new();
+    for &e in edges {
+        if b.edge(e).is_err() {
+            continue;
+        }
+        for f in crate::topology::edge::faces(b, e, None)? {
+            if !seen.insert(f) {
+                continue;
+            }
+            if crate::topology::face::p2::loops(b, f, false, None)?.len() < 2 {
+                continue;
+            }
+            match crate::topology::face::assert_tests::assert_test_face38(k, b, f) {
+                Ok(false) => {
+                    return Err(SolidError::boolean(
+                        OP_BOOLEAN,
+                        BooleanFailure::FaceLoopsTouch,
+                    ));
+                }
+                Err(err) if err.is_unported_or_cancelled() => return Err(err),
+                Ok(true) | Err(_) => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 fn is_manifold_solid(brep: &Brep) -> Result<bool> {
