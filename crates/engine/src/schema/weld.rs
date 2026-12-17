@@ -313,7 +313,7 @@ mod tests {
             {"face":top.point,"body":"Base","index":top.face}
         ]}});
         let id = s.execute("weld.create", &weld).unwrap()["id"].as_u64().unwrap();
-        let bodies = |s: &Session| s.world_state().unwrap().bodies.len();
+        let bodies = |s: &Session| s.drawn_world_state().unwrap().bodies.len(); // beads are drawn only (#29046)
         assert_eq!(bodies(&s), 3, "the two parts and the bead");
         let schema = serde_json::to_value(output_schema_for::<WeldSuppressed>()).unwrap();
         assert_keys(input_schema_for::<WeldSuppressParams>(), &["ids", "suppressed"]);
