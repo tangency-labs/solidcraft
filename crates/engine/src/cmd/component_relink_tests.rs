@@ -5285,15 +5285,27 @@ fn relink_and_update_links_warn_when_a_later_feature_removes_the_linked_bodies()
     assert_eq!(plain["warnings"], json!([]), "{plain}");
 
     run(&mut s, "component.activate", json!({"component": component}));
-    run(&mut s, "solid.remove", json!({"bodies": ["Bracket"]}));
+    let remove = run(&mut s, "solid.remove", json!({"bodies": ["Bracket"]}))["feature"].as_u64().unwrap();
     run(&mut s, "component.activate", json!({"component": 0}));
     let told = |reply: &Value| -> String {
         reply["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|w| w.contains("not shown")).collect::<Vec<_>>().join(" ")
     };
 
+    // A Remove that is suppressed, or past the timeline marker, hides nothing.
+    let link_feature = s.doc.links.get(&component).unwrap().feature;
+    run(&mut s, "timeline.suppress", json!({"feature": remove.to_string(), "suppressed": true}));
+    assert_eq!(told(&run(&mut s, "component.relink", json!({"component": component, "path": source}))), "");
+    run(&mut s, "timeline.suppress", json!({"feature": remove.to_string(), "suppressed": false}));
+    let at = s.doc.features.iter().position(|f| f.id == remove).unwrap();
+    assert!(super::masked_link_warning(&s, component, link_feature).is_some());
+    run(&mut s, "timeline.rollback", json!({"position": at}));
+    assert!(super::masked_link_warning(&s, component, link_feature).is_none(), "past the marker");
+    run(&mut s, "timeline.rollback", json!({"position": "end"}));
+
     let relinked = run(&mut s, "component.relink", json!({"component": component, "path": source}));
     let said = told(&relinked);
     assert!(said.contains("Housing") && said.contains("Bracket") && said.contains("timeline.delete"), "{relinked}");
+    assert!(said.contains("all the linked bodies"), "the only body is removed: {relinked}");
 
     write(&source, 30);
     let updated = run(&mut s, "component.update_links", json!({}));

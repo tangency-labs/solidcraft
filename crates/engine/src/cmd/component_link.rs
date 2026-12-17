@@ -8041,33 +8041,52 @@ fn link_mode(s: &mut Session, p: &Value) -> Result<Value> {
     )
 }
 
-/// What to tell when a later feature of the timeline removes the bodies of link `feature` (a
-/// Remove, as a frozen "Saved Model" copy puts before itself): the link reads its new source, but
-/// the bodies shown after that feature are not the source's. `None` when none is removed.
+/// What to tell when a later feature of the timeline removes bodies of link `feature` (a Remove,
+/// as a frozen "Saved Model" copy puts before itself): the linked design is read, but the bodies
+/// shown after that feature are not its. Only a Remove that runs counts (not a suppressed one, or
+/// one past the timeline marker). `None` when none is removed.
 fn masked_link_warning(s: &Session, comp: u64, feature: u64) -> Option<String> {
     let at = s.doc.features.iter().position(|f| f.id == feature)?;
     let made: Vec<String> = s.model.result(feature)?.state.bodies.iter().filter(|b| b.feature == feature).map(|b| b.name.clone()).collect();
-    let mut hits: Vec<(usize, String, Vec<String>)> = Vec::new();
+    let mut first = None;
+    let mut removes: Vec<&str> = Vec::new();
+    let mut gone: Vec<String> = Vec::new();
     for (i, f) in s.doc.features.iter().enumerate().skip(at + 1) {
-        if let FeatureKind::Remove { bodies } = &f.kind {
-            let gone: Vec<String> = bodies.iter().filter(|b| made.iter().any(|m| b.0 == *m)).map(|b| b.0.clone()).collect();
-            if !gone.is_empty() {
-                hits.push((i, f.name.clone(), gone));
+        let FeatureKind::Remove { bodies } = &f.kind else { continue };
+        if !s.model.result(f.id).is_some_and(|r| !r.skipped && r.error.is_none()) {
+            continue;
+        }
+        let hit: Vec<String> = bodies.iter().filter(|b| made.contains(&b.0)).map(|b| b.0.clone()).collect();
+        if !hit.is_empty() {
+            if first.is_none() {
+                first = Some(i);
+            }
+            removes.push(f.name.as_str());
+            for n in hit {
+                if !gone.contains(&n) {
+                    gone.push(n);
+                }
             }
         }
     }
-    let (first, remove, gone) = hits.first()?;
+    let first = first?;
     // The first later feature of this component that makes a body of the same name again.
     let again = s.doc.features.iter().skip(first + 1).find(|f| {
         f.component == comp
-            && s.model.result(f.id).is_some_and(|r| r.state.bodies.iter().any(|b| b.feature == f.id && gone.iter().any(|g| *g == b.name)))
+            && s.model.result(f.id).is_some_and(|r| !r.skipped && r.state.bodies.iter().any(|b| b.feature == f.id && gone.contains(&b.name)))
     });
     let name = s.doc.components.iter().find(|c| c.id == comp).map_or_else(|| comp.to_string(), |c| c.name.clone());
     let back = again.map(|f| format!(" and `{}` makes them again", f.name)).unwrap_or_default();
-    Some(format!(
-        "{name}: the linked bodies ({}) are removed by `{remove}`{back}, so the new source is read but not shown: delete those features (timeline.delete) to show it",
-        gone.join(", ")
-    ))
+    let (gone_list, by) = (gone.join(", "), removes.join("`, `"));
+    Some(if gone.len() >= made.len() {
+        format!(
+            "{name}: all the linked bodies ({gone_list}) are removed by `{by}`{back}, so the linked design is read but not shown: delete those features (timeline.delete) to show it"
+        )
+    } else {
+        format!(
+            "{name}: these linked bodies are not shown: {gone_list} are removed by `{by}`{back}; delete those features (timeline.delete) to show them"
+        )
+    })
 }
 
 /// Linked component `comp` takes the design at `file`, kept as `keep` says: its bodies replace
