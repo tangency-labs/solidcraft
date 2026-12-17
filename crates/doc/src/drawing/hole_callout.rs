@@ -450,12 +450,14 @@ fn later_motion(doc: &Document, model: &Model, vals: &BTreeMap<String, Value>, i
 /// occurrence, or any item [`Document::next_item_id`] gives ids to.
 fn other_item(doc: &Document, id: u64) -> Option<&'static str> {
     let a = &doc.assembly;
+    // The kinds that hold an `ObjectId` are asked for the same number (#1017, stage 2).
+    let object = crate::ids::ObjectId::numbered(id);
     [
         ("a component", doc.components.iter().any(|c| c.id == id)),
         ("an occurrence", doc.occurrences.iter().any(|o| o.id == id)),
-        ("a browser folder", doc.browser_groups.iter().any(|g| g.id == id)),
-        ("a timeline folder", doc.timeline_groups.iter().any(|g| g.id == id)),
-        ("a canvas", doc.canvases.iter().any(|c| c.id == id)),
+        ("a browser folder", doc.browser_groups.iter().any(|g| g.id == object)),
+        ("a timeline folder", doc.timeline_groups.iter().any(|g| g.id == object)),
+        ("a canvas", doc.canvases.iter().any(|c| c.id == object)),
         ("a point cloud", doc.point_clouds.iter().any(|c| c.id == id)),
         ("a note", doc.notes.iter().any(|n| n.id == id)),
         ("a joint", a.joints.iter().any(|j| j.id == id)),
@@ -892,7 +894,7 @@ fn join_lumps(doc: &Document, model: &Model, id: u64, own: &ModelState) -> Vec<S
 }
 
 /// How far from the start `at` any point of `bodies` lies, at most: to the farthest corner of
-/// each one's exact box (solidcore-ops' `box_max_distance_to_point`), the farthest of them, so
+/// each one's exact box (cad-geom's `box_max_distance_to_point`), the farthest of them, so
 /// the hole's space followed this far along it leaves none of them out. `None` when no box
 /// can be measured.
 fn reach_from(bodies: &[&crate::ModelBody], at: Vec3) -> Option<f64> {
@@ -901,7 +903,7 @@ fn reach_from(bodies: &[&crate::ModelBody], at: Vec3) -> Option<f64> {
         .filter_map(|b| b.body.exact_bounds().ok())
         .filter_map(|bb| {
             let corner = |v: Vec3| [v.x, v.y, v.z];
-            solidcraft_kernel::box_max_distance_to_point(corner(bb.min), corner(bb.max), [at.x, at.y, at.z]).ok()
+            cad_geom::vector::box_max_distance_to_point(corner(bb.min), corner(bb.max), [at.x, at.y, at.z])
         })
         .filter(|d| d.is_finite())
         .reduce(f64::max)

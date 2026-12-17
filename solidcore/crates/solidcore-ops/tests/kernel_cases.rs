@@ -43,7 +43,9 @@
 //! - `KERNEL_CASES_REPORT`: a file to write the per-area table and the lists to;
 //! - `KERNEL_CASES_REPORT_ONLY`: set, the test reports without failing;
 //! - `KERNEL_CASES_SMB`: a directory to write each run case's bodies to as `<case>.smb`, for
-//!   its render (`solidcore-diag`): the final bodies, or the inputs of the refusal that ends it.
+//!   its render (`solidcore-diag`): the final bodies, or the inputs of the refusal that ends it;
+//! - `KERNEL_CASES_ATTEMPTS`: with the feature `attempts`, a directory to write the paths each
+//!   case's blends tried to, as `<area>__<case>.jsonl` (`solidcore_ops::attempts`).
 //!
 //! One entry from outside the corpus (a reported failure's case, `docs/failure-codes-and-reproduction.md`
 //! 3.4) replays with `KERNEL_CASES_ENTRY=<path to its .json>` (its records beside it) through
@@ -1429,7 +1431,31 @@ fn write_smb_to(dir: &Path, e: &Value, bodies: &[Slot]) -> Result<(), String> {
 /// Runs a case's calls and grades the result against `rig` (or, for a hand-written case
 /// without one, `expected`): `Ok(deviation)` for a match.
 fn run_case(entry: &Path, e: &Value) -> Result<Option<f64>, Stop> {
-    run_case_with_records(e, || records(entry, e))
+    let _ = solidcore_ops::attempts::take_jsonl();
+    let graded = run_case_with_records(e, || records(entry, e));
+    write_attempts(e);
+    graded
+}
+
+/// With `KERNEL_CASES_ATTEMPTS` set (and the feature `attempts` on), writes the paths the
+/// case's blends tried there as `<area>__<case>.jsonl` ([`solidcore_ops::attempts`]); a failed
+/// write is printed, not graded.
+fn write_attempts(e: &Value) {
+    let tried = solidcore_ops::attempts::take_jsonl();
+    let (Some(dir), Some(case)) = (
+        std::env::var_os("KERNEL_CASES_ATTEMPTS"),
+        e["case"].as_str(),
+    ) else {
+        return;
+    };
+    if tried.is_empty() {
+        return;
+    }
+    let area = e["area"].as_str().unwrap_or("").replace('/', "-");
+    let path = Path::new(&dir).join(format!("{area}__{case}.jsonl"));
+    if let Err(x) = std::fs::write(&path, tried) {
+        println!("KERNEL_CASES_ATTEMPTS: {}: {x}", path.display());
+    }
 }
 
 /// Loads named operand records, binds each call's outputs in order, and grades the selected
@@ -1648,6 +1674,47 @@ fn run_case_with_records(
                 }
             }
             None => diffs.push(format!("volume not measured (rig {v})")),
+        }
+    }
+    let expected = &e["expected"];
+    match (
+        expected.get("volume_increase_over"),
+        expected.get("volume_increase_upper_mm3"),
+    ) {
+        (None, None) => {}
+        (Some(Value::String(baseline_name)), Some(Value::Number(upper))) => {
+            let upper = upper.as_f64().ok_or_else(|| {
+                Stop::Fail("volume_increase_upper_mm3 must be finite and positive".into())
+            })?;
+            if !upper.is_finite() || upper <= 0.0 {
+                return Err(Stop::Fail(
+                    "volume_increase_upper_mm3 must be finite and positive".into(),
+                ));
+            }
+            let baseline = bodies
+                .get(baseline_name)
+                .ok_or_else(|| Stop::Fail(format!("no volume baseline body {baseline_name}")))?;
+            let baseline = measure(std::slice::from_ref(baseline), false, None)
+                .map_err(Stop::Fail)?
+                .volume
+                .ok_or_else(|| Stop::Fail(format!("volume not measured for {baseline_name}")))?;
+            match got.volume {
+                Some(volume) => {
+                    let increase = volume - baseline;
+                    if !(increase > 0.0 && increase <= upper) {
+                        diffs.push(format!(
+                        "volume increase {increase} over {baseline_name} must be positive and at most {upper} mm³"
+                    ));
+                    }
+                }
+                None => diffs.push("volume increase not measured".into()),
+            }
+        }
+        _ => {
+            return Err(Stop::Fail(
+                "volume_increase_over and volume_increase_upper_mm3 must be provided together"
+                    .into(),
+            ));
         }
     }
     if diffs.is_empty() {
@@ -2124,6 +2191,57 @@ fn handled_refusal_case() -> Value {
         "expected": {"body_count": 1, "volume_mm3": 4.0 * std::f64::consts::PI / 3.0,
                      "tolerance": {"rel": 1e-9}}
     })
+}
+
+#[test]
+fn relative_volume_expectation_requires_a_positive_bounded_increase() {
+    session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
+    let baseline = solidcore_ops::make_box([0.0; 3], [10.0; 3])
+        .unwrap()
+        .to_record()
+        .unwrap()
+        .0;
+    let result = solidcore_ops::make_box([0.0; 3], [11.0, 10.0, 10.0])
+        .unwrap()
+        .to_record()
+        .unwrap()
+        .0;
+    let mut records = serde_json::Map::new();
+    records.insert("baseline".into(), serde_json::to_value(baseline).unwrap());
+    records.insert("result".into(), serde_json::to_value(result).unwrap());
+    let mut e = serde_json::json!({
+        "bodies": {"baseline": {"trusted": true}, "result": {"trusted": true}},
+        "calls": [],
+        "result": [{"made": "result"}],
+        "expected": {
+            "body_count": 1,
+            "faces": 6,
+            "volume_increase_over": "baseline",
+            "volume_increase_upper_mm3": 100.0
+        }
+    });
+    let run = |e: &Value| run_case_with_records(e, || records.clone());
+
+    assert!(run(&e).unwrap().is_none());
+
+    e["expected"]["volume_increase_upper_mm3"] = serde_json::json!(0.0);
+    assert!(matches!(run(&e), Err(Stop::Fail(why)) if why.contains("must be finite and positive")));
+
+    e["expected"]["volume_increase_upper_mm3"] = serde_json::json!(99.0);
+    assert!(
+        matches!(run(&e), Err(Stop::Fail(why)) if why.contains("volume increase 100") && why.contains("at most 99"))
+    );
+
+    e["result"] = serde_json::json!([{"made": "baseline"}]);
+    assert!(
+        matches!(run(&e), Err(Stop::Fail(why)) if why.contains("volume increase 0") && why.contains("must be positive"))
+    );
+
+    e["expected"]
+        .as_object_mut()
+        .unwrap()
+        .remove("volume_increase_upper_mm3");
+    assert!(matches!(run(&e), Err(Stop::Fail(why)) if why.contains("must be provided together")));
 }
 
 #[test]
@@ -4898,6 +5016,28 @@ fn round_cylinder_wall_edge_across_the_cylinders_split_still_builds() {
     }
 }
 
+/// #31708: under deterministic maths, `booleans/23570-sector-groove-cut-by-screwed-disc-top-wall`
+/// is refused by `solid_result_holds` (every region void though faces are left). It must surface
+/// that named cause (`ResultBoundsNoMaterial`) rather than the bare `solidcore failed (status 1001)`.
+#[test]
+fn issue_31708_23570_top_wall_refuses_by_name_not_bare_status() {
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let entry = corpus().join("booleans/23570-sector-groove-cut-by-screwed-disc-top-wall.json");
+    let text = std::fs::read_to_string(&entry).unwrap();
+    let e: Value = serde_json::from_str(&text).unwrap();
+    let Err(Stop::Fail(msg)) = run_case(&entry, &e) else {
+        panic!("expected known-failing refusal on 23570 top wall");
+    };
+    assert!(
+        !msg.contains("status 1001"),
+        "expected a named cause instead of bare status 1001, got: {msg}"
+    );
+    assert!(
+        msg.contains("keeps faces that bound no material"),
+        "expected ResultBoundsNoMaterial message, got: {msg}"
+    );
+}
+
 /// `KERNEL_CASES_ENTRY`: one entry from outside the corpus, replayed against its failure code
 /// ([`replay_entry`]). Without it, nothing runs.
 #[test]
@@ -5500,9 +5640,15 @@ fn the_disk_joined_with_its_lofted_blades_passes_the_check() {
     assert!(report.is_valid(), "{}", report.text);
 }
 
-/// A bounded cliff does not excuse a separate material-adding blend on the same plate.
+/// A bounded cliff and a separate material-adding blend on the same plate build together
+/// (tangency-labs/solidcore#3466): the cliff trims only the blend that crosses it, and the
+/// other blend fits its faces. The two chamfers' bands (out to 3.75 from the tangent
+/// cylinder's axis, 1.75 from the inset's, whose axes are 6 apart) stay 0.5 apart, so each
+/// adds what it adds alone: the volume is the operand's plus both chamfers' alone, to 1e-9.
+/// (This was asserted refused, `NoRoom`, while the blend refused any overflow beside a blend
+/// that adds material; each chamfer alone built, as it still does.)
 #[test]
-fn tangent_cliff_still_checks_a_separate_concave_blend() {
+fn tangent_cliff_and_a_separate_concave_blend_build_together() {
     use solidcore_ops::blend::blend_with;
     use solidcore_ops::{make_box, make_cylinder, pick};
     session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
@@ -5524,14 +5670,22 @@ fn tangent_cliff_still_checks_a_separate_concave_blend() {
             BlendOptions::default(),
         )
     };
+    let before = body.volume(1e-10).unwrap();
+    let mut alone = 0.0;
     for point in points {
         let copy = body.copy().unwrap();
         let pick = pick::edges(&copy, &[point], 1e-4).unwrap().unwrap();
         apply(&copy, &pick).unwrap();
         copy.check_solid().unwrap();
+        alone += copy.volume(1e-10).unwrap() - before;
     }
-    let error = apply(&body, &picks).unwrap_err();
-    assert_eq!(error, solidcore_ops::Error::NoRoom);
+    apply(&body, &picks).unwrap();
+    body.check_solid().unwrap();
+    let both = body.volume(1e-10).unwrap() - before;
+    assert!(
+        (both - alone).abs() <= 1e-9 * before,
+        "together {both}, alone {alone}"
+    );
 }
 
 /// The exact cone, the original tangent walls and the upper rail survive clipping.
