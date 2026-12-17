@@ -2115,8 +2115,8 @@ impl Marks {
         self.paint_some(painter, at, visible, [accent; 5], ppp, pictures, objects, Some(Only { owners: moving, labels: &[] }), true);
     }
 
-    /// What a sheet drag moves, in `accent`, as [`Self::paint_moving`] paints a moving view: every
-    /// mark of `owners`, and of the views in `labels` only their labels, which move without them.
+    /// [`Self::paint_dragged_with`] with no GPU: its picture drawn on the CPU ([`picture_of`]).
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn paint_dragged(
         &self,
@@ -2130,13 +2130,34 @@ impl Marks {
         labels: &[u64],
         accent: Color32,
     ) {
+        self.paint_dragged_with(painter, at, visible, ppp, pictures, objects, owners, labels, accent, None);
+    }
+
+    /// What a sheet drag moves, in `accent`, as [`Self::paint_moving`] paints a moving view: every
+    /// mark of `owners`, and of the views in `labels` only their labels, which move without them. Its
+    /// picture is drawn by `gpu`, the window's GPU, when it is given, as the still sheet's is (#32723),
+    /// and else on the CPU.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn paint_dragged_with(
+        &self,
+        painter: &egui::Painter,
+        at: &OnScreen,
+        visible: Aabb2,
+        ppp: f32,
+        pictures: &PictureTextures,
+        objects: &[SheetObject],
+        owners: &[u64],
+        labels: &[u64],
+        accent: Color32,
+        gpu: Option<&crate::gpu::mesh_picture::MeshPictures>,
+    ) {
         let only = Only { owners, labels };
         // Pictures are painted from their textures in their place among the marks, as the sheet's are.
         let Some(mut kept) = (!self.pictured(Some(only))).then(|| self.dragged.lock().ok()).flatten() else {
             self.paint_some(painter, at, visible, [accent; 5], ppp, pictures, objects, Some(only), true);
             return;
         };
-        self.paint_kept(&mut kept, painter, at, visible, [accent; 5], ppp, Some(only), true, KeptAs::Picture, None);
+        self.paint_kept(&mut kept, painter, at, visible, [accent; 5], ppp, Some(only), true, KeptAs::Picture, gpu);
     }
 
     /// Every mark, or with `only` the marks of those objects, each in its role's colour of `colours`

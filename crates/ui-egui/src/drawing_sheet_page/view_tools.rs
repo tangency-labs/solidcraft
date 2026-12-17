@@ -521,7 +521,8 @@ impl Canvas<'_> {
             let shifted = OnScreen { target: self.at.target - way, ..self.at };
             let ppp = self.painter.ctx().pixels_per_point();
             let visible = shifted.visible(self.painter.clip_rect());
-            marks.paint_dragged(self.painter, &shifted, visible, ppp, &page.pictures, self.objects, &owners, &labels, t.accent);
+            let gpu = app.mesh_pictures.as_ref();
+            marks.paint_dragged_with(self.painter, &shifted, visible, ppp, &page.pictures, self.objects, &owners, &labels, t.accent, gpu);
         }
         let arrow = Stroke::new(1.0, t.accent);
         let balloon = |id: u64| {

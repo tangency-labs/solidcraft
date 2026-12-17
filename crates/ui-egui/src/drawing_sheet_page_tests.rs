@@ -5459,6 +5459,49 @@ mod still_sheet_on_the_gpu {
         }
         assert_eq!(maker.asks(), 1, "the still sheet is drawn once");
     }
+
+    /// A dragged object's picture drawn on the GPU looks as the CPU's picture of it does, within one
+    /// 8-bit step, held and moved: one maker draws the still sheet and the drag (#32723).
+    #[test]
+    fn a_drag_picture_from_the_gpu_equals_the_cpu_picture() {
+        let Some(window) = Window::new() else { return };
+        let maker = window.pictures().unwrap();
+        let pictures = PictureTextures::default();
+        for step in [0.0, 7.0] {
+            let dragged = panned(&at(), -step);
+            let paint = |gpu: Option<&crate::gpu::mesh_picture::MeshPictures>| {
+                let marks = wide_sheet();
+                let ctx = egui::Context::default();
+                frame(&ctx, &window, SCREEN, |painter| {
+                    marks.paint_dragged_with(painter, &dragged, visible(), 1.0, &pictures, &[], &[1, 2], &[], Color32::RED, gpu);
+                })
+            };
+            let (_, cpu) = paint(None);
+            let (shapes, gpu) = paint(Some(&maker));
+            assert!(one_gpu_picture(&shapes), "moved {step}: the drag is one GPU picture: {:?}", mesh_textures(&shapes));
+            assert!(cpu.chunks_exact(4).any(|p| p[..3] != [0, 0, 0]), "the drag shows");
+            let difference = largest_difference(&cpu, &gpu);
+            assert!(difference <= 1, "moved {step}: {difference}");
+        }
+    }
+
+    /// With no GPU maker a drag's picture is still one picture, drawn on the CPU and uploaded as
+    /// egui's own texture, and the maker is never asked.
+    #[test]
+    fn a_drag_picture_without_a_gpu_is_drawn_by_the_cpu() {
+        let Some(window) = Window::new() else { return };
+        let maker = window.pictures().unwrap();
+        let (marks, ctx, pictures) = (wide_sheet(), egui::Context::default(), PictureTextures::default());
+        for step in 0..5 {
+            let dragged = panned(&at(), -f64::from(step));
+            let (shapes, _) = frame(&ctx, &window, SCREEN, |painter| {
+                marks.paint_dragged_with(painter, &dragged, visible(), 1.0, &pictures, &[], &[2], &[], Color32::RED, None);
+            });
+            let textures = mesh_textures(&shapes);
+            assert!(matches!(textures.as_slice(), [egui::TextureId::Managed(id)] if *id != 0), "step {step}: one CPU picture: {textures:?}");
+        }
+        assert_eq!(maker.asks(), 0);
+    }
 }
 
 /// What a sheet drag moves is tessellated once, on the drag's first frame: the frames after it
