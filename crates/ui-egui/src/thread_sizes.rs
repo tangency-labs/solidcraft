@@ -128,7 +128,7 @@ impl Library {
 
     /// Whether the rows now make another thread than the size picked.
     fn modified(&self, selected: &str, designation: Option<&str>) -> bool {
-        self.get(selected).is_some_and(|saved| designation != Some(saved.designation.as_str()))
+        self.get(selected).is_some_and(|saved| designation != crate::dialogs_thread::canonical(&saved.designation).as_deref())
     }
 
     fn overwrite(&mut self, selected: &str, designation: Option<String>) -> Result<(), &'static str> {
@@ -177,23 +177,32 @@ pub(crate) fn rows(
     r: &mut CustomRows,
     designation: &mut String,
 ) -> bool {
-    if !host.expanded("saved_thread_sizes", "thread.saved_sizes.title", false) {
-        return false;
-    }
+    let open = host.expanded("saved_thread_sizes", "thread.saved_sizes.title", false);
     let now = r.portable(doc);
+    // The value the rows were filled from or saved as, as the thread service writes it.
     let mut saved_as = r.saved_as.take();
+    // Whether the rows are still the numbers they were filled with: judged on what is typed, so
+    // a parameter put in a row is an edit even while it has the same value (#6134 review).
+    let untouched = saved_as.is_some() && r.authored(doc).and_then(|a| crate::dialogs_thread::canonical(&a)) == saved_as;
     // The size picked was changed elsewhere (another tab saved over it) while the rows here are
     // still the ones it filled: take its new value, so the rows never offer to write the older
-    // one back (#6134 review).
+    // one back. Checked with the section collapsed too, since OK applies the rows either way.
     let newer = library
         .get(&r.saved.selected)
-        .filter(|size| {
-            size.unknown.is_empty()
-                && saved_as.is_some()
-                && now.as_deref() == saved_as.as_deref()
-                && saved_as.as_deref() != Some(size.designation.as_str())
-        })
-        .map(|size| size.designation.clone());
+        .filter(|size| size.unknown.is_empty() && untouched)
+        .and_then(|size| Some((size.designation.clone(), crate::dialogs_thread::canonical(&size.designation)?)))
+        .filter(|(_, value)| Some(value) != saved_as.as_ref());
+    let mut picked = false;
+    if let Some((stored, value)) = newer.clone() {
+        designation.clear();
+        designation.push_str(&stored);
+        saved_as = Some(value);
+        picked = true;
+    }
+    if !open {
+        refill(r, designation, picked, saved_as);
+        return picked;
+    }
     let state = &mut r.saved;
     let intent = crate::tool_form::presets::personal(
         host,
@@ -206,20 +215,13 @@ pub(crate) fn rows(
             selected: &state.selected,
             // Only an edit made here: rows that still make the value they were filled from are
             // not modified, whatever the profile holds now.
-            modified: newer.is_none() && library.modified(&state.selected, now.as_deref()) && now.as_deref() != saved_as.as_deref(),
+            modified: newer.is_none() && !untouched && library.modified(&state.selected, now.as_deref()),
             confirming: state.confirming_delete,
             error: state.error.filter(|_| state.prompt.is_none()),
         },
     );
     // A pick recalls the size even when it is the one picked already: the rows may have been
     // edited since.
-    let mut picked = false;
-    if let Some(value) = newer {
-        designation.clear();
-        designation.push_str(&value);
-        saved_as = Some(value);
-        picked = true;
-    }
     if let Some(selected) = intent.select {
         state.selected = selected;
         state.prompt = None;
@@ -230,7 +232,7 @@ pub(crate) fn rows(
                 Ok(saved) => {
                     designation.clear();
                     designation.push_str(saved);
-                    saved_as = Some(saved.to_string());
+                    saved_as = crate::dialogs_thread::canonical(saved);
                     picked = true;
                 }
                 Err(why) => state.error = Some(why),
@@ -264,14 +266,19 @@ pub(crate) fn rows(
     } else if intent.cancel {
         state.confirming_delete = false;
     }
-    // The rows are read again from the size picked, even when the designation did not change (a
-    // row edit that failed leaves it as it was), keeping the section's own state.
+    refill(r, designation, picked, saved_as);
+    picked
+}
+
+/// The rows read again from the size picked, even when the designation did not change (a row
+/// edit that failed leaves it as it was), keeping the section's own state; and the value they
+/// now hold.
+fn refill(r: &mut CustomRows, designation: &str, picked: bool, saved_as: Option<String>) {
     if picked && let Some(mut fresh) = CustomRows::of(designation) {
         fresh.saved = std::mem::take(&mut r.saved);
         *r = fresh;
     }
     r.saved_as = saved_as;
-    picked
 }
 
 /// The custom rows of the open Thread dialog or of a new Hole's tapped thread, when the Custom

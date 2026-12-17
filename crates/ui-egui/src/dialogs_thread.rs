@@ -1036,6 +1036,12 @@ impl CustomRows {
         custom_of_numbers(&written).then_some(written)
     }
 
+    /// The authored designation the rows make (a words expression when a row references a
+    /// parameter, else the literal designation), `None` when they make none.
+    pub(crate) fn authored(&self, doc: &Document) -> Option<String> {
+        self.made(doc).ok().map(|(_, authored)| authored)
+    }
+
     /// The evaluated literal designation and the authored designation (a words expression when any
     /// active row references a parameter, else the literal designation) of the rows' values, or
     /// why a row is no length or angle, or why the service writes none of them.
@@ -1066,6 +1072,12 @@ impl CustomRows {
         let (pitch, pitch_expr) = eval_row("thread.pitch", &self.pitch, Quantity::Length)?;
         threads::custom_expr_designation(doc, profile, diameter, diameter_expr.as_deref(), pitch, pitch_expr.as_deref(), angle_expr.as_deref())
     }
+}
+
+/// The designation as the thread service writes it (`Custom 10x1.5x60` for `custom  10 x 1.5 x
+/// 60`), `None` for one it does not read (a words expression).
+pub(crate) fn canonical(designation: &str) -> Option<String> {
+    thread(designation).map(|t| t.designation)
 }
 
 /// Whether `designation` is a custom thread of numbers (`Custom 10x1.5x90`, no parameter in it)

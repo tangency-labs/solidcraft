@@ -2009,3 +2009,67 @@ fn a_saved_size_changed_elsewhere_fills_untouched_rows_instead_of_being_overwrit
     assert_eq!(rows(&h).diameter, "14 mm", "an edit made here stays");
     assert_ne!(rows(&h).saved_as.as_deref(), Some("Custom 14x1.75x60"), "and is still an edit to offer to overwrite");
 }
+
+/// The three follow-ups of CodeRabbit's review of the stale-size fix (#6134 review). Each picks
+/// `Ten`, lets another tab save `Ten` as 12 x 1.75, and checks what the dialog does.
+fn ten_picked(stored: &str) -> Harness {
+    let mut h = tapped_hole();
+    h.app.preferences.thread_sizes = serde_json::from_value(json!([{"name": "Ten", "designation": stored}])).unwrap();
+    choose_listed(&mut h, "thread.series", "thread.series.custom");
+    click(&mut h, &["dialog:section:thread.saved_sizes.title"]);
+    choose(&mut h, "thread.saved_sizes.size", "Ten");
+    h
+}
+
+fn custom_rows_of(h: &Harness) -> CustomRows {
+    match &h.app.dialog.as_ref().unwrap().kind {
+        Kind::Hole { opts, .. } => *opts.custom_rows.clone().expect("the Custom series' rows"),
+        k => panic!("{k:?}"),
+    }
+}
+
+fn saved_ten(h: &Harness) -> String {
+    let sizes = serde_json::to_value(&h.app.preferences.thread_sizes).unwrap();
+    sizes.as_array().into_iter().flatten().find(|s| s["name"] == "Ten").and_then(|s| s["designation"].as_str()).unwrap_or_default().to_string()
+}
+
+/// A parameter typed in a row is an edit even while it has the same value: the newer size must not
+/// replace it, and the dialog keeps the parameter (before the fix the rows' numbers matched the
+/// size's, so the refresh wrote 12 mm over `D`).
+#[test]
+fn a_parameter_in_a_row_is_kept_when_the_saved_size_changes_elsewhere() {
+    let mut h = ten_picked("Custom 10x1.5x60");
+    h.app.run("parameters.add", json!({"name": "D", "expression": "10 mm"})).unwrap();
+    type_in(&mut h, "thread.diameter", "D");
+    h.frames(2);
+    h.app.preferences.thread_sizes = serde_json::from_value(json!([{"name": "Ten", "designation": "Custom 12x1.75x60"}])).unwrap();
+    h.frames(2);
+    assert_eq!(custom_rows_of(&h).diameter, "D", "the parameter stays");
+}
+
+/// A size stored in another spelling (`custom  10 x 1.5 x 60`, which the library accepts) is the
+/// same size as the rows it fills: they count as untouched, take the newer value, and Overwrite
+/// writes nothing back (before the fix the spelling counted as an edit, and Overwrite wrote
+/// 10 x 1.5 over the newer size).
+#[test]
+fn a_size_saved_in_another_spelling_still_refreshes_and_is_not_overwritten() {
+    let mut h = ten_picked("custom  10 x 1.5 x 60");
+    assert_eq!(custom_rows_of(&h).diameter, "10 mm");
+    h.app.preferences.thread_sizes = serde_json::from_value(json!([{"name": "Ten", "designation": "Custom 12x1.75x60"}])).unwrap();
+    h.frames(2);
+    assert_eq!(custom_rows_of(&h).diameter, "12 mm", "the newer value fills the untouched rows");
+    h.step(&json!({"click": {"handle": "dialog:thread.saved_sizes:overwrite"}})).unwrap();
+    h.frames(2);
+    assert_eq!(saved_ten(&h), "Custom 12x1.75x60", "Overwrite writes nothing back");
+}
+
+/// With Saved sizes collapsed, a size changed elsewhere still fills untouched rows, so OK applies
+/// the newer thread (before the fix the collapsed section returned before the check).
+#[test]
+fn a_collapsed_saved_sizes_section_still_takes_a_size_changed_elsewhere() {
+    let mut h = ten_picked("Custom 10x1.5x60");
+    click(&mut h, &["dialog:section:thread.saved_sizes.title"]);
+    h.app.preferences.thread_sizes = serde_json::from_value(json!([{"name": "Ten", "designation": "Custom 12x1.75x60"}])).unwrap();
+    h.frames(2);
+    assert_eq!(params(&h)["thread"], "Custom 12x1.75x60");
+}
