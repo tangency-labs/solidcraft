@@ -622,6 +622,33 @@ fn csv_and_json_round_trip() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Export writes a `favorite` column and field; import reads it back, so a favourite stays one.
+#[test]
+fn favorites_survive_export_and_import() {
+    let mut s = Session::default();
+    block(&mut s);
+    run(&mut s, "parameters.favorite", json!({"name": "len", "favorite": false}));
+    run(&mut s, "parameters.add", json!({"name": "note", "expression": "len / 4", "favorite": true}));
+    let csv = run(&mut s, "parameters.export", json!({"format": "csv"}))["text"].as_str().unwrap_or_default().to_string();
+    let json_text = run(&mut s, "parameters.export", json!({"format": "json"}))["text"].as_str().unwrap_or_default().to_string();
+    for (format, text) in [("csv", csv.clone()), ("json", json_text)] {
+        let mut t = Session::default();
+        run(&mut t, "parameters.import", json!({"text": text}));
+        let marked: Vec<_> = t.doc.param_rows().into_iter().filter(|r| r.favorite).map(|r| r.name).collect();
+        assert_eq!(marked, ["note"], "{format}");
+    }
+    // A column that says `false` clears a mark; a table without the column leaves marks alone.
+    run(&mut s, "parameters.import", json!({"text": "name,expression,favorite\nnote,len / 4,false\n"}));
+    assert!(!s.doc.param_rows().iter().any(|r| r.favorite));
+    run(&mut s, "parameters.favorite", json!({"name": "note"}));
+    run(&mut s, "parameters.import", json!({"text": "name,expression\nnote,len / 5\n"}));
+    assert!(s.doc.param_rows().iter().any(|r| r.name == "note" && r.favorite));
+    // A mark that is neither true nor false is refused, and nothing changes.
+    let refused = err(&mut s, "parameters.import", json!({"text": "name,expression,favorite\nnote,len / 6,maybe\n"}));
+    assert!(refused.contains("favorite"), "{refused}");
+    assert_eq!(s.doc.param("note").map(|p| p.expr.as_str()), Some("len / 5"));
+}
+
 /// A design whose only parameters are its dimensions (a sketch's dimensions, an extrude's
 /// distance) exports an empty table, since export writes user parameters only. The reply says
 /// so: how many dimension parameters were left out, and a note on what to do (#28815). With

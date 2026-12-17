@@ -191,6 +191,7 @@ an unchanged field cannot reinterpret it. Computed sizes and tolerances keep the
 precision when written back into editable fields, independently of display precision.
 
 By default, `parameters.export` writes user parameters to CSV or JSON for `parameters.import`.
+Import reads the `favorite` column or field too: `true` marks the parameter, `false` clears the mark, and a table without it leaves marks alone.
 For a report that also includes sketch dimensions, named driven dimensions and feature inputs,
 call `parameters.export` with `{"include_model": true}`. Add `"format": "json"` for JSON.
 Each row then includes its `source` (`user`, `sketch`, `driven` or `feature`), its `owner` (the
