@@ -2565,6 +2565,40 @@ fn an_older_designs_fold_gets_its_side_once_as_it_opens_and_keeps_it() {
     }
 }
 
+/// A fold saved before folds kept their side, with no fixed point, folds the side it folded then
+/// as the design opens (#10606): the larger side of the base itself (x < 60 here), though a tall
+/// flange on the other side holds more of the sheet, which a fold made now keeps.
+#[test]
+fn an_older_designs_fold_keeps_the_side_the_build_that_saved_it_kept() {
+    use solidcraft_doc::FoldSide::{Left, Right};
+    let as_before = |d: &solidcraft_doc::Document| {
+        d.features.iter().any(|f| matches!(f.kind, solidcraft_doc::FeatureKind::SheetFold { side_as_before: true, .. }))
+    };
+    let mut s = Session::default();
+    base(&mut s, 100.0, 60.0);
+    run(&mut s, "sheet.flange", json!({"edges": [[100, 30, 2.5]], "height": 50}));
+    fold_line_at(&mut s, 60.0);
+    run(&mut s, "sheet.fold", json!({"sketch": "FoldLine", "curve": "fl"}));
+    assert_eq!(fold_stays(&s), Some(Right));
+    let made = bbox(&mut s);
+    let volume_made = volume(&mut s);
+    // The file such a build saved: no side on the fold, and a format before this change's.
+    let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    strip_stays(&mut file);
+    file["format_pending"].as_array_mut().unwrap().retain(|n| n != "fold-side-as-before");
+    let older = solidcraft_doc::Document::from_json(&file.to_string()).unwrap();
+    assert!(as_before(&older));
+    let mut s = Session::new(older);
+    assert_eq!(fold_stays(&s), Some(Left), "converted as it opens");
+    assert!(!as_before(&s.doc), "the side is kept in `stays`, the mark dropped");
+    // The base's left end lies where it was; folded the other way, it stood up from x = 60.
+    let opened = bbox(&mut s);
+    let min_x = |b: &Value| b["min"][0].as_f64().unwrap_or(f64::NAN);
+    assert!(min_x(&opened).abs() < 1e-6, "{opened}");
+    assert!(min_x(&made) > 50.0, "{made}");
+    assert!((volume(&mut s) - volume_made).abs() < 1e-6 * volume_made);
+}
+
 #[test]
 fn fold_carries_flanges_on_the_moving_side() {
     let mut s = Session::default();

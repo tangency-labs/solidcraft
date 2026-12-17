@@ -1907,6 +1907,24 @@ impl SurfaceSheet {
     /// the fold is refused.
     #[allow(clippy::too_many_arguments)]
     pub fn fold_side(&self, a: Vec3, b: Vec3, angle: f64, radius: f64, position: &str, flip: bool, fixed: Option<Vec3>) -> Result<FoldSide> {
+        self.fold_side_by(a, b, angle, radius, position, flip, fixed, false)
+    }
+
+    /// [`Self::fold_side`]; `as_before` (a fold saved before folds kept their side, with no
+    /// fixed point: see `FeatureKind::SheetFold::side_as_before`) weighs the sides as the builds
+    /// that saved such folds did ([`Self::held_before`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn fold_side_by(
+        &self,
+        a: Vec3,
+        b: Vec3,
+        angle: f64,
+        radius: f64,
+        position: &str,
+        flip: bool,
+        fixed: Option<Vec3>,
+        as_before: bool,
+    ) -> Result<FoldSide> {
         let f = self.fold_setup(a, b, angle, radius, flip)?;
         let from = f.line[0].dot(f.across);
         let fixed = fixed.map(|p| {
@@ -1917,7 +1935,7 @@ impl SurfaceSheet {
         let moves_across = match fixed {
             Some(q) => q.dot(f.across) < from,
             None => {
-                let (along, against) = self.held_beside(&f, from)?;
+                let (along, against) = if as_before { self.held_before(&f, from)? } else { self.held_beside(&f, from)? };
                 along <= against
             }
         };
@@ -2042,37 +2060,64 @@ impl SurfaceSheet {
         let n = f.across;
         let mut held = [area(&half(&f.region, n, from)?), area(&half(&f.region, -n, -from)?)];
         for (slot, sign) in held.iter_mut().zip([1.0, -1.0]) {
-            let mut queue: Vec<usize> = Vec::new();
-            for joint in &self.sheet.joints {
-                let length = match &joint.kind {
-                    JointKind::Bend(b) => b.length,
-                    JointKind::Seam => 0.0,
-                    JointKind::Rip(_) => continue,
-                };
-                for (an, other) in [(&joint.a, joint.b.panel), (&joint.b, joint.a.panel)] {
-                    let mid = an.origin + an.dir * (length / 2.0);
-                    if an.panel == f.i && other != f.i && sign * (mid.dot(n) - from) > 0.0 {
-                        queue.push(other);
-                    }
-                }
-            }
-            let mut reached = std::collections::BTreeSet::new();
-            while let Some(p) = queue.pop() {
-                if p == f.i || !reached.insert(p) {
-                    continue;
-                }
-                for joint in self.sheet.joints.iter().filter(|j| !matches!(j.kind, JointKind::Rip(_))) {
-                    if joint.a.panel == p {
-                        queue.push(joint.b.panel);
-                    } else if joint.b.panel == p {
-                        queue.push(joint.a.panel);
-                    }
-                }
-            }
-            *slot += reached.iter().filter_map(|p| f.flat_area.get(*p)).sum::<f64>();
+            *slot += self.joined_beside(f, from, sign).iter().filter_map(|p| f.flat_area.get(*p)).sum::<f64>();
         }
         let [along, against] = held;
         Ok((along, against))
+    }
+
+    /// How builds before folds kept their side (format 61 and older) weighed the two sides of a
+    /// fold's line with no fixed point, along `across` first: on the sheet's first panel (its
+    /// base), the panel's own outline on either side, the larger side staying; on another panel,
+    /// the side the way back to the first panel leaves by (toward the panel's own bend), else
+    /// its own outline as on the first.
+    fn held_before(&self, f: &FoldSetup, from: f64) -> Result<(f64, f64)> {
+        let n = f.across;
+        let outline = Region2 { outer: f.region.outer.clone(), holes: Vec::new() };
+        let own = (area(&half(&outline, n, from)?), area(&half(&outline, -n, -from)?));
+        if f.i == 0 {
+            return Ok(own);
+        }
+        Ok(match [1.0, -1.0].map(|sign| self.joined_beside(f, from, sign).contains(&0)) {
+            [true, false] => (1.0, 0.0),
+            [false, true] => (0.0, 1.0),
+            _ => own,
+        })
+    }
+
+    /// The panels that bends and seams join to a fold's panel on one side of its line (`sign`
+    /// 1: along `across`), through any panels beyond them (a rip holds nothing); never the
+    /// fold's own panel.
+    fn joined_beside(&self, f: &FoldSetup, from: f64, sign: f64) -> std::collections::BTreeSet<usize> {
+        let n = f.across;
+        let mut queue: Vec<usize> = Vec::new();
+        for joint in &self.sheet.joints {
+            let length = match &joint.kind {
+                JointKind::Bend(b) => b.length,
+                JointKind::Seam => 0.0,
+                JointKind::Rip(_) => continue,
+            };
+            for (an, other) in [(&joint.a, joint.b.panel), (&joint.b, joint.a.panel)] {
+                let mid = an.origin + an.dir * (length / 2.0);
+                if an.panel == f.i && other != f.i && sign * (mid.dot(n) - from) > 0.0 {
+                    queue.push(other);
+                }
+            }
+        }
+        let mut reached = std::collections::BTreeSet::new();
+        while let Some(p) = queue.pop() {
+            if p == f.i || !reached.insert(p) {
+                continue;
+            }
+            for joint in self.sheet.joints.iter().filter(|j| !matches!(j.kind, JointKind::Rip(_))) {
+                if joint.a.panel == p {
+                    queue.push(joint.b.panel);
+                } else if joint.b.panel == p {
+                    queue.push(joint.a.panel);
+                }
+            }
+        }
+        reached
     }
 
     /// How a fold folds panel `i` (its region `region`, and the sheet's cuts across joints in its

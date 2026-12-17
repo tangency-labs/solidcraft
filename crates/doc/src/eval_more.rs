@@ -1653,7 +1653,9 @@ pub(super) fn replay_sheet_fold(
     st: &mut ModelState,
     sources: Option<&SourceStates>,
 ) -> Result<()> {
-    let FeatureKind::SheetFold { sketch, curve, a, b, angle, radius, position, flip, fixed, stays, body } = &src.kind else { return Ok(()) };
+    let FeatureKind::SheetFold { sketch, curve, a, b, angle, radius, position, flip, fixed, stays, side_as_before, body } = &src.kind else {
+        return Ok(());
+    };
     let ang = val(vals, angle, Kind::Angle)?;
     let run = match st.fold_runs.get(&src.id).cloned() {
         Some(run) => run,
@@ -1675,7 +1677,7 @@ pub(super) fn replay_sheet_fold(
                     let sheet_comp = before.body(&sk.body).map(|b| doc.model_body_component(b)).unwrap_or(src.component);
                     let m = relative_transform(doc, src.component, sheet_comp).unwrap_or(crate::IDENTITY);
                     let fixed_sheet = fixed.map(|p| apply_point(&m, p.0));
-                    sk.fold_side(a0, b0, ang, rr0, position, *flip, fixed_sheet)?
+                    sk.fold_side_by(a0, b0, ang, rr0, position, *flip, fixed_sheet, *side_as_before)?
                 }
             };
             let markers = sk.fold_markers(a0, b0, ang, rr0, *flip, resolved_stays)?;
@@ -1768,7 +1770,9 @@ impl Document {
         if let FeatureKind::SheetJog { .. } = kind {
             return self.jog_side_at(st, kind, component);
         }
-        let FeatureKind::SheetFold { sketch, curve, a, b, angle, radius, position, flip, fixed, body, .. } = kind else { return Ok(None) };
+        let FeatureKind::SheetFold { sketch, curve, a, b, angle, radius, position, flip, fixed, side_as_before, body, .. } = kind else {
+            return Ok(None);
+        };
         let Some((i, a, b)) = surface_fold_sheet(self, st, body, sketch, curve, a, b, component) else { return Ok(None) };
         let Some(sk) = st.surface_sheets.get(i).filter(|sk| !sk.unfolded) else { return Ok(None) };
         let vals = self.evaluation_values();
@@ -1780,7 +1784,7 @@ impl Document {
         let sheet_comp = st.body(&sk.body).map(|b| self.model_body_component(b)).unwrap_or(component);
         let m = relative_transform(self, component, sheet_comp).unwrap_or(crate::IDENTITY);
         let fixed_sheet = fixed.map(|p| apply_point(&m, p.0));
-        sk.fold_side(a, b, ang, rr, position, *flip, fixed_sheet).map(Some)
+        sk.fold_side_by(a, b, ang, rr, position, *flip, fixed_sheet, *side_as_before).map(Some)
     }
 
     /// Whether a fold's or a jog's `fixed` point touches no material of the sheet made from
@@ -1839,8 +1843,13 @@ impl Document {
             let (FeatureKind::SheetFold { stays: None, .. } | FeatureKind::SheetJog { stays: None, .. }) = &f.kind else { continue };
             let Ok(Some(side)) = self.fold_side_at(&model.state_before(f.id), &f.kind, f.component) else { continue };
             let doc = out.get_or_insert_with(|| self.clone());
-            if let Some(FeatureKind::SheetFold { stays, .. } | FeatureKind::SheetJog { stays, .. }) = doc.feature_mut(f.id).map(|x| &mut x.kind) {
-                *stays = Some(side);
+            match doc.feature_mut(f.id).map(|x| &mut x.kind) {
+                Some(FeatureKind::SheetFold { stays, side_as_before, .. }) => {
+                    *stays = Some(side);
+                    *side_as_before = false;
+                }
+                Some(FeatureKind::SheetJog { stays, .. }) => *stays = Some(side),
+                _ => {}
             }
         }
         out
@@ -2508,7 +2517,7 @@ pub(super) fn sheet_eval(
             rebuild_surface_sheet(st, i)
         }
         FeatureKind::SheetHem { edges, body, .. } => Err(no_free_edge(doc, st, body, edges.first().map(|p| p.0), f.component)),
-        FeatureKind::SheetFold { sketch, curve, a, b, angle, radius, position, flip, fixed, stays, body }
+        FeatureKind::SheetFold { sketch, curve, a, b, angle, radius, position, flip, fixed, stays, side_as_before, body }
             if surface_fold_sheet(doc, st, body, sketch, curve, a, b, f.component).is_some() =>
         {
             let (i, a, b) = surface_fold_sheet(doc, st, body, sketch, curve, a, b, f.component).ok_or_else(|| DocError::Invalid("sheet".into()))?;
@@ -2530,7 +2539,7 @@ pub(super) fn sheet_eval(
                     let sheet_comp = st.body(&sk.body).map(|b| doc.model_body_component(b)).unwrap_or(f.component);
                     let m = relative_transform(doc, f.component, sheet_comp).unwrap_or(crate::IDENTITY);
                     let fixed_sheet = fixed.map(|p| apply_point(&m, p.0));
-                    sk.fold_side(a, b, ang, rr, position, *flip, fixed_sheet)?
+                    sk.fold_side_by(a, b, ang, rr, position, *flip, fixed_sheet, *side_as_before)?
                 }
             };
             let markers = sk.fold_markers(a, b, ang, rr, *flip, stays)?;
