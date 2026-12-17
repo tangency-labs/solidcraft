@@ -5343,13 +5343,15 @@ impl SolveApp {
         let _ = file_load::begin_request(self, request);
     }
 
-    /// Ask for a file to open: a design, a CAD or mesh file, or a KiCad board.
+    /// Ask for one or more files to open: designs, CAD or mesh files, or KiCad boards.
     pub fn pick_open_file(&mut self) {
-        self.pick_open(|app, path| {
-            if let Some(path) = path {
-                app.open_chosen_file(&path);
-            } else {
+        self.pick_open_many_for(&[], |app, paths| {
+            if paths.is_empty() {
                 app.file_load.home_at_start = false;
+            } else {
+                for path in paths {
+                    app.open_chosen_file(&path);
+                }
             }
         });
     }
