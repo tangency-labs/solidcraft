@@ -206,7 +206,13 @@ pub fn pasting_bodies(app: &SolveApp) -> bool {
 /// [`paste_into`], then what was pasted into `group` of the component's `folder`: a group's menu
 /// pastes into the group (the pasted bodies, which a body paste leaves selected, or the pasted
 /// sketches).
-pub fn paste_into_group(app: &mut SolveApp, at: Option<Pos2>, into: Option<(u64, Vec<u64>)>, group: Option<u64>, folder: &str) -> bool {
+pub fn paste_into_group(
+    app: &mut SolveApp,
+    at: Option<Pos2>,
+    into: Option<(u64, Vec<u64>)>,
+    group: Option<solidcraft_engine::doc::ids::ObjectId>,
+    folder: &str,
+) -> bool {
     let (Some(group), Some((component, path))) = (group, into.clone()) else { return paste_into(app, at, false, into) };
     if folder == "sketches" && pasting_features(app) {
         let Ok(out) = paste_features(app, component, path) else { return false };
@@ -529,7 +535,8 @@ fn sketch_point(app: &SolveApp, at: Option<Pos2>) -> Option<[f64; 2]> {
         return None;
     }
     let proj = crate::viewport::projection(app, rect);
-    let (p, _) = crate::viewport::sketch_point_at(app, &proj, at)?;
+    // Paste goes where the cursor is, not to a point-cloud sample's projection (#14352).
+    let (p, _) = crate::sketch_tools::without_cloud_snap(|| crate::viewport::sketch_point_at(app, &proj, at))?;
     Some([p.x, p.y])
 }
 
@@ -667,7 +674,7 @@ pub fn paste_into(app: &mut SolveApp, at: Option<Pos2>, new_copy: bool, into: Op
 /// Place the copied design's origin on the pointed solid surface, otherwise its parent's
 /// XY plane. With no viewport point or a parallel/behind-camera ray, use the parent origin.
 fn paste_placement(app: &SolveApp, at: Option<Pos2>) -> (Vec<u64>, [f64; 3]) {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::doc;
     let path = app.session.active_occurrence_path.clone().unwrap_or_else(|| app.session.doc.first_path(app.session.active_component));
     let frame = app.session.occurrence_placement(&path).map(|p| p.world).unwrap_or(doc::IDENTITY);

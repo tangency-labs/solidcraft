@@ -32,12 +32,18 @@ fn images(ui: &egui::Ui, plugin: &Listed, field: &Field) -> Vec<Option<String>> 
     }
 }
 
+/// Whether a number field is a length in millimetres: its own unit is `mm`, not one a sibling
+/// choice sets (`x-solidcraft-unit-from`), where the plugin reads the number in the chosen unit.
+pub(super) fn is_length(field: &Field) -> bool {
+    field.layout.unit_from.is_none() && matches!(&field.kind, Kind::Number { unit: Some(unit), .. } if unit.trim() == "mm")
+}
+
 fn show<'a>(host: &mut impl ToolBody, target: &'a str, field: &'a Field, row: Row<'a>) {
     let row = if let Some(tip) = &field.tip { row.with_help(tip) } else { row };
     host.show([row.target(target).enabled(field.enabled)]);
 }
 
-pub(super) fn field_row(app: &SolveApp, ui: &mut egui::Ui, plugin: &Listed, field: &Field, input: &mut Input) -> (bool, bool) {
+pub(super) fn field_row(app: &SolveApp, ui: &mut egui::Ui, plugin: &Listed, field: &Field, input: &mut Input) -> (bool, bool, Option<String>) {
     let images = if matches!(input, Input::Choice(_)) { images(ui, plugin, field) } else { Vec::new() };
     desktop_fields(ui, |host| describe_field(app, host, plugin, field, input, images))
 }
@@ -49,9 +55,9 @@ pub(super) fn describe_field(
     field: &Field,
     input: &mut Input,
     images: Vec<Option<String>>,
-) -> (bool, bool) {
+) -> (bool, bool, Option<String>) {
     if !field.visible {
-        return (false, false);
+        return (false, false, None);
     }
     let label = if field.required { format!("{} *", field.label) } else { field.label.clone() };
     let id = format!("plugin_field_{}", field.key);
@@ -67,9 +73,10 @@ pub(super) fn describe_field(
             *input = parsed;
         }
         changed |= preset_row(host, &id, &label, field, input);
-        return (false, changed);
+        return (false, changed, None);
     }
     let mut browse = false;
+    let mut highlighted = None;
     let edited = match (&field.kind, &mut *input) {
         (Kind::Number { min, max, step, unit, .. }, Input::Number(value)) => {
             let before = *value;
@@ -77,13 +84,17 @@ pub(super) fn describe_field(
                 (Some(lo), Some(hi)) if hi > lo => ((hi - lo) / 200.0).min(1.0),
                 _ => 0.1,
             });
+            let range = min.unwrap_or(f64::NEG_INFINITY)..=max.unwrap_or(f64::INFINITY);
             let suffix = unit.as_ref().map(|u| format!(" {u}")).unwrap_or_default();
-            show(
-                host,
-                &target,
-                field,
-                Row::numeric(&id, Numeric::Number(&label, value, min.unwrap_or(f64::NEG_INFINITY)..=max.unwrap_or(f64::INFINITY), speed, &suffix)),
-            );
+            let control = if is_length(field) {
+                // A length in millimetres is shown and typed as the built-in lengths are: in the
+                // design's units, taking arithmetic and explicit units ("1/4 in"). The plugin
+                // still gets millimetres.
+                Numeric::BoundedLength(&label, value, &app.session.doc.units, app.preferences.length_decimals, range, speed)
+            } else {
+                Numeric::Number(&label, value, range, speed, &suffix)
+            };
+            show(host, &target, field, Row::numeric(&id, control));
             before != *value
         }
         (Kind::Integer { min, max, unit }, Input::Integer(value)) => {
@@ -98,6 +109,8 @@ pub(super) fn describe_field(
             before != *value
         }
         (Kind::Number { unit, .. } | Kind::Integer { unit, .. }, Input::Typed(text)) => {
+            // A length without a number yet is typed in the design's units, like the others.
+            let unit = if is_length(field) { &Some(app.session.doc.units.clone()) } else { unit };
             let hint = match (field.required, unit) {
                 (true, Some(unit)) => format!("{hint} ({unit})"),
                 (_, Some(unit)) => unit.clone(),
@@ -185,6 +198,7 @@ pub(super) fn describe_field(
                 Row::accessory(
                     &format!("plugin_font_{}", field.key),
                     Accessory::FilteredChoice {
+                        highlighted: &mut highlighted,
                         label: &label,
                         value: text,
                         placeholder: tr!(app, "ui.plugin_dialog_choose"),
@@ -194,6 +208,26 @@ pub(super) fn describe_field(
                 ),
             );
             *text != before
+        }
+        // A listed string: a dropdown of the titles the hook's reply gives, sending the value of
+        // the one chosen. A value the list doesn't offer stays shown, as the first entry, until
+        // another is chosen.
+        (Kind::Text { .. }, Input::Text(text)) if !super::listed_choices(field).is_empty() => {
+            let options = super::listed_choices(field);
+            let current = options.iter().position(|(value, _)| value == text);
+            let lead = current.is_none();
+            let placeholder = if text.is_empty() { tr!(app, "ui.plugin_dialog_choose") } else { text.as_str() };
+            let labels: Vec<&str> = lead.then_some(placeholder).into_iter().chain(options.iter().map(|(_, title)| title.as_str())).collect();
+            let original = current.map_or(0, |i| i + usize::from(lead));
+            let mut index = original;
+            show(host, &target, field, Row::choice(&id, &label, &mut index, &labels));
+            match index.checked_sub(usize::from(lead)).and_then(|i| options.get(i)) {
+                Some((value, _)) if index != original => {
+                    *text = value.clone();
+                    true
+                }
+                _ => false,
+            }
         }
         (Kind::Text { directory: true, .. }, Input::Text(text)) if !cfg!(target_arch = "wasm32") && app.services.pick_folder.is_some() => {
             let before = text.clone();
@@ -224,7 +258,7 @@ pub(super) fn describe_field(
         _ => false,
     };
     let preset_picked = preset_row(host, &id, &label, field, input);
-    (browse, edited || preset_picked)
+    (browse, edited || preset_picked, highlighted)
 }
 
 /// Quick-pick preset chips under a `number` or `integer` field, aligned with its input box.
@@ -234,11 +268,18 @@ fn preset_row(host: &mut impl ToolBody, id: &str, label: &str, field: &Field, in
         (Kind::Number { .. }, Presets::Number(values)) => {
             let current = match input {
                 Input::Number(v) => Some(*v),
-                Input::Typed(text) => text.trim().parse::<f64>().ok().filter(|n| n.is_finite()),
+                Input::Typed(text) => super::typed_number(field, text),
                 _ => None,
             };
-            let labels: Vec<String> = values.iter().map(|&v| format_preset_number(v)).collect();
+            let mut labels: Vec<String> = values.iter().map(|&v| format_preset_number(v)).collect();
             let targets: Vec<String> = labels.iter().map(|l| format!("plugin_dialog:preset:{}:{l}", field.key)).collect();
+            // A length preset is in millimetres. In other design units a bare number in a
+            // default-less field would be read in those units instead.
+            if field.length_scale.is_some_and(|scale| scale != 1.0) {
+                for text in &mut labels {
+                    text.push_str(" mm");
+                }
+            }
             let items: Vec<QuickPick<'_>> = values
                 .iter()
                 .zip(labels.iter())

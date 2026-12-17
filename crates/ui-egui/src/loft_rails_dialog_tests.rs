@@ -81,7 +81,7 @@ fn a_rail_picked_in_the_surface_loft_dialog_is_kept_through_an_edit() {
     h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
     h.frames(8);
     let d = h.app.dialog.as_ref().unwrap();
-    assert!(matches!(d.kind, Kind::Surface(Surf::Loft { rail_fit: 0 })), "{:?}", d.kind);
+    assert!(matches!(d.kind, Kind::Surface(Surf::Loft { rail_fit: 0, .. })), "{:?}", d.kind);
     assert_eq!(d.inputs[1].items, vec![Sel::SketchCurve { id: "out".into(), sketch: Some(rail_sketch) }]);
     ok(&mut h);
     assert_eq!(rails(&h).0.len(), 1);
@@ -98,13 +98,7 @@ fn curves_that_share_an_id_are_picked_from_their_own_sketches() {
     h.app.run("sketch.arc.three_point", json!({"start": [-10, 0], "end": [-10, -40], "through": [-15, -20], "id": "out"})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
     let left = h.app.session.doc.find_feature("L").unwrap().id;
-    let hit = |sketch: u64, id: &str| Hit::SketchCurve {
-        sketch,
-        id: id.into(),
-        straight: false,
-        point: solidcraft_kernel::api::record::Vec3::ZERO,
-        ink_frame: None,
-    };
+    let hit = |sketch: u64, id: &str| Hit::SketchCurve { sketch, id: id.into(), straight: false, point: cad_values::Vec3::ZERO, ink_frame: None };
     h.step(&json!({"call":"ui.start","params":{"command":"solid.loft"}})).unwrap();
     h.frames(3);
     let d = h.app.dialog.as_mut().unwrap();
@@ -655,6 +649,32 @@ fn flat_body_faces_picked_in_the_loft_dialog_are_its_sections() {
     assert!((loft_volume(&h) - frustum).abs() < 1e-6 * frustum);
 }
 
+#[test]
+fn loft_picks_the_visible_next_section_above_the_first() {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"length": 16, "width": 12, "height": 2, "corner": [-8, -6, -2], "body_name": "Lower"})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 8, "height": 2, "corner": [-5, -4, 5], "body_name": "Upper"})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.call("ui.view", json!({"view": "top"}));
+    h.call("ui.view", json!({"view": "fit"}));
+    h.settle();
+    h.step(&json!({"start": "solid.loft"})).unwrap();
+    let Kind::Loft { operation, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("Loft dialog") };
+    *operation = 0;
+
+    h.step(&json!({"click": {"world": [-6, 1, 0]}})).unwrap();
+    h.step(&json!({"move": {"world": [2, 1, 7]}})).unwrap();
+    assert!(matches!(&h.app.viewport.hover, Some(Hit::Face { body, .. }) if body == "Upper"));
+    h.step(&json!({"click": {"world": [2, 1, 7]}})).unwrap();
+    let sections = &h.app.dialog.as_ref().unwrap().inputs[0].items;
+    assert!(matches!(&sections[..], [Sel::Face { body: first, .. }, Sel::Face { body: second, .. }] if first == "Lower" && second == "Upper"));
+    h.step(&json!({"move": {"world": [8, 7, 7]}})).unwrap();
+    assert!(crate::viewport::build_highlight(&h.app).merged().xray.is_empty());
+    ok(&mut h);
+    assert!(matches!(&h.app.session.doc.features.last().unwrap().kind, FeatureKind::Loft { sections, .. } if sections.len() == 2));
+}
+
 /// Target Bodies follow every section of a Loft, not only the first: a first section on no body
 /// leaves them at All, and a section added on a body's face then puts that body in.
 #[test]
@@ -731,5 +751,34 @@ fn loft_join_joins_the_target_bodies_picked_in_the_dialog() {
             assert_eq!(targets, picked, "the picked bodies");
             assert_eq!(bodies, 2, "the slab that was not picked stays apart");
         }
+    }
+}
+
+/// A Surface Loft saved before #32055 that sampled its 3D sketch sections (`sampled_sections`)
+/// keeps that through an edit in the dialog, so accepting it unchanged (a rename) leaves its
+/// surface as it was; a loft that does not say it stays exact.
+#[test]
+fn a_surface_loft_that_samples_its_3d_sections_keeps_that_through_an_edit() {
+    let mut h = Harness::new();
+    let mut ids = Vec::new();
+    for (name, z) in [("Lo", 0), ("Hi", 30)] {
+        h.app.run("sketch.create3d", json!({"name": name})).unwrap();
+        let made = h.app.run("sketch.line3d", json!({"points": [[0, 0, z], [10, 0, z], [10, 10, z]]})).unwrap();
+        ids.push(made["curves"].clone());
+        h.app.run("sketch.finish", json!({})).unwrap();
+    }
+    let sections = json!([{"sketch": "Lo", "curves": ids[0]}, {"sketch": "Hi", "curves": ids[1]}]);
+    for (body, sampled) in [("Old", true), ("New", false)] {
+        h.app.run("surface.loft", json!({"sections": sections, "sampled_sections": sampled, "body_name": body})).unwrap();
+        let name = h.app.session.doc.features.last().unwrap().name.clone();
+        let says = |h: &Harness| match &h.app.session.doc.find_feature(&name).unwrap().kind {
+            FeatureKind::SurfaceLoft { sampled_sections, .. } => *sampled_sections,
+            k => panic!("{k:?}"),
+        };
+        assert_eq!(says(&h), sampled);
+        h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+        h.frames(8);
+        ok(&mut h);
+        assert_eq!(says(&h), sampled, "{body}");
     }
 }

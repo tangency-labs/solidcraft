@@ -1,4 +1,5 @@
 use super::*;
+use cad_geom::det::DetMath;
 use solidcraft_geom::paper::{Group, ObjectKind, Scene};
 use solidcraft_math::prelude::*;
 
@@ -501,7 +502,7 @@ fn contours_bulge_outward_or_inward_on_each_side() {
             let Seg2::Arc { center, radius, start, sweep } = curve else { panic!() };
             assert!((*radius - 7.5).abs() < 1e-10);
             let angle = start + sweep / 2.0;
-            let middle = *center + Vec2::new(angle.cos(), angle.sin()) * *radius;
+            let middle = *center + Vec2::new(angle.det_cos(), angle.det_sin()) * *radius;
             let chord_middle = (curve.start() + curve.end()) / 2.0;
             assert_eq!(chord_middle.y.signum() * (middle.y - chord_middle.y) > 0.0, contour == Contour::Convex);
         }
@@ -524,7 +525,7 @@ fn concave_fillet_keeps_ink_clear_at_the_widest_stroke() {
         .unwrap();
     let Seg2::Arc { center, radius, start, sweep } = curve else { panic!() };
     let angle = start + sweep / 2.0;
-    let midpoint = *center + Vec2::new(angle.cos(), angle.sin()) * *radius;
+    let midpoint = *center + Vec2::new(angle.det_cos(), angle.det_sin()) * *radius;
     // Normal distance to the fillet's diagonal must exceed the sum of the two half widths.
     assert!((midpoint.x - x + midpoint.y.abs() - 10.0 / 7.0) / 2.0_f64.sqrt() > 0.25);
 }

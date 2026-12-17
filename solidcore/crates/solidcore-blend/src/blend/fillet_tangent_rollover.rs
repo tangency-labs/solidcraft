@@ -1213,23 +1213,39 @@ mod tests {
         }
     }
 
-    /// A line swept obliquely to itself keeps the extrusion kind but defines a plane.
-    /// Its section is the same line as before circular extrusions were classified.
+    /// A line's surface of extrusion along a direction oblique to it keeps the extrusion
+    /// kind but defines a plane. Its section is the same line as before circular extrusions
+    /// were classified. The linear sweep makes such a wall a plane (#31191), so the face is
+    /// made on the surface itself, as a file can bring one.
     #[test]
     fn a_planar_extrusion_keeps_its_line_profile() {
+        use crate::geom::extent2d::Extent2d;
+        use crate::surface::surf_of_extrusion::p1::SurfOfExtrusion;
         let mut k = Kernel::default();
         let line = Curve::from(
             create_line_segment(Point3::new(0.0, 0.0, 0.0), Point3::new(3.0, 0.0, 0.0)).unwrap(),
         );
-        let b = create_linear_sweep(
+        let direction = Vec3::new(0.1, 0.0, 1.0).unitize().unwrap();
+        let along = line.natural_interval();
+        let mut extrusion = SurfOfExtrusion::create_canonical(&k, line, direction).unwrap();
+        extrusion
+            .adjust_step_uv_domain(
+                &k,
+                &Extent2d::from_bounds(along.min(), 0.0, along.max(), 10.0),
+            )
+            .unwrap();
+        let mut b = crate::topology::brep::p3::new_brep(
             &mut k,
-            &[Some(&line)],
-            Vec3::new(0.1, 0.0, 1.0),
-            10.0,
-            false,
+            crate::geom::tol::USE_DEFAULT,
+            crate::geom::tol::USE_DEFAULT,
         )
         .unwrap();
-        let face = b.faces().ids().next().unwrap();
+        let face = crate::blend::fillet_executive::api::create_face_from_surface(
+            &mut k,
+            &mut b,
+            &crate::surface::surface::Surface::from(extrusion),
+        )
+        .unwrap();
         assert!(matches!(
             crate::topology::face::p2::surface(&b, face)
                 .unwrap()

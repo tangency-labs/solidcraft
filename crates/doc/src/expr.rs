@@ -8,6 +8,7 @@
 //! A unit-less final result takes the expected unit (`2` for an inch parameter is 2 in).
 //! Trigonometric functions take an angle; a unit-less argument is read as degrees.
 
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 
 use crate::DocError;
@@ -577,17 +578,33 @@ fn lex_spans(s: &str) -> Result<Vec<(Tok, usize, usize)>, DocError> {
             while cs.get(i).is_some_and(|(_, c)| c.is_alphanumeric() || *c == '_') {
                 i += 1;
             }
-            out.push((Tok::Id(s.get(at(st)..at(i)).unwrap_or_default().to_string()), at(st), at(i)));
-            // A name with dots: a point's coordinate (`p1.x`, `l1.start.x`). The dots are part
-            // of the name, so the name is never a parameter's.
+            // Only .x and .y select sketch coordinates. Keep those as member tokens
+            // even outside sketches. A qualified parameter is one identifier and one
+            // source span for lookup, dependency scans and reference rewrites.
+            let first_end = i;
+            let mut leaf = st;
             while cs.get(i).is_some_and(|(_, c)| *c == '.') && cs.get(i + 1).is_some_and(|(_, c)| c.is_alphabetic() || *c == '_') {
-                out.push((Tok::Op('.'), at(i), at(i + 1)));
                 i += 1;
-                let st = i;
+                leaf = i;
                 while cs.get(i).is_some_and(|(_, c)| c.is_alphanumeric() || *c == '_') {
                     i += 1;
                 }
-                out.push((Tok::Id(s.get(at(st)..at(i)).unwrap_or_default().to_string()), at(st), at(i)));
+            }
+            let id = |a, b| (Tok::Id(s.get(at(a)..at(b)).unwrap_or_default().to_string()), at(a), at(b));
+            if leaf != st && matches!(s.get(at(leaf)..at(i)), Some("x" | "y")) {
+                out.push(id(st, first_end));
+                let mut dot = first_end;
+                while dot < i {
+                    out.push((Tok::Op('.'), at(dot), at(dot + 1)));
+                    let start = dot + 1;
+                    dot = start;
+                    while dot < i && cs.get(dot).is_some_and(|(_, c)| *c != '.') {
+                        dot += 1;
+                    }
+                    out.push(id(start, dot));
+                }
+            } else {
+                out.push(id(st, i));
             }
         } else if c == '°' {
             out.push((Tok::Id("deg".into()), at(i), at(i + 1)));
@@ -758,7 +775,7 @@ fn scan_references(s: &str) -> Vec<String> {
 }
 
 /// The points an expression reads the coordinate of: the point's name and the coordinate
-/// (`x` or `y`), each once. A name with dots is never a parameter's.
+/// (`x` or `y`), each once. A coordinate is never a parameter reference.
 pub fn point_members(s: &str) -> Vec<(String, String)> {
     // The points are looked up on every solve, over the same expressions: the answers are kept
     // (per thread, bounded) as [`references`] keeps its.
@@ -813,28 +830,64 @@ fn scan_point_members(s: &str) -> Vec<(String, String)> {
 
 /// The expression with every reference to `old` renamed to `new` (text otherwise kept).
 pub fn rename_reference(s: &str, old: &str, new: &str) -> String {
-    rename_where(s, old, new, is_reference)
+    rename_references(s, &|name| (name == old).then_some(new))
+}
+
+/// Substitute original references simultaneously, retaining token boundaries.
+pub fn rename_references<'a>(s: &str, lookup: &dyn Fn(&str) -> Option<&'a str>) -> String {
+    rename_where(s, lookup, is_reference)
+}
+
+/// Render a diagnostic formula with its parameter names replaced. A definition or point
+/// member has additional user text, and an unknown function name is not safe to share.
+pub fn share_formula(s: &str, mut replace: impl FnMut(&str) -> String) -> Option<String> {
+    if definition(s).is_some() {
+        return None;
+    }
+    let spans = lex_spans(s).ok()?;
+    let tokens: Vec<_> = spans.iter().map(|(token, _, _)| token.clone()).collect();
+    let mut result = String::with_capacity(s.len());
+    let mut last = 0;
+    for (index, (token, start, end)) in spans.iter().enumerate() {
+        let Tok::Id(name) = token else { continue };
+        if is_member_part(&tokens, index) || (is_call(&tokens, index) && reserved_kind(name) != Some("function")) {
+            return None;
+        }
+        if is_reference(&tokens, index, name) {
+            result.push_str(s.get(last..*start)?);
+            result.push_str(&replace(name));
+            last = *end;
+        }
+    }
+    result.push_str(s.get(last..)?);
+    Some(result)
 }
 
 /// [`rename_reference`] as a build in which `old` was not a unit read the expression: every
 /// `old` that isn't called is renamed (`2 g` was 2 × the parameter `g`). It renames an older
 /// design's parameter named after what is now a unit.
 pub fn rename_word(s: &str, old: &str, new: &str) -> String {
-    rename_where(s, old, new, |toks, i, _| !is_call(toks, i))
+    rename_where(s, &|name| (name == old).then_some(new), |toks, i, _| !is_call(toks, i))
 }
 
 /// `s` with each identifier `old` that `rename` (tokens, its index, `old`) picks replaced by `new`.
-fn rename_where(s: &str, old: &str, new: &str, rename: impl Fn(&[Tok], usize, &str) -> bool) -> String {
+fn rename_where<'a>(s: &str, lookup: &dyn Fn(&str) -> Option<&'a str>, rename: impl Fn(&[Tok], usize, &str) -> bool) -> String {
     let Ok(spans) = lex_spans(s) else { return s.to_string() };
     let toks: Vec<Tok> = spans.iter().map(|(t, _, _)| t.clone()).collect();
     let mut out = String::with_capacity(s.len());
     let mut last = 0;
     for (i, (t, a, b)) in spans.iter().enumerate() {
         if let Tok::Id(id) = t
-            && id == old
+            && let Some(new) = lookup(id)
             && rename(toks.as_slice(), i, id.as_str())
         {
             out.push_str(s.get(last..*a).unwrap_or_default());
+            // Written straight after a number, a name that starts like an exponent would join it:
+            // `2x` with `x` renamed to `e3` would read as 2000. A space keeps the product.
+            let after_number = i.checked_sub(1).and_then(|k| spans.get(k)).is_some_and(|(t, _, end)| matches!(t, Tok::Num(_)) && end == a);
+            if after_number && joins_number(new, s.get(*a..*b).unwrap_or_default(), s.get(*b..).unwrap_or_default()) {
+                out.push(' ');
+            }
             out.push_str(new);
             last = *b;
         }
@@ -843,8 +896,29 @@ fn rename_where(s: &str, old: &str, new: &str, rename: impl Fn(&[Tok], usize, &s
     out
 }
 
+/// Whether the name `new`, written where `old` was straight after a number and before `rest`,
+/// would change how that number reads, so that a space has to keep them apart. `e` or `E` and then
+/// a digit, or a sign and a digit, is the number's exponent (`2e3`, `2e+1`). `e` or `E` and then a
+/// sign alone is no exponent, but a mixed number (`2 1/8`) stops being one there
+/// ([`mixed_fraction`]); where `old` stood so already, a space would make it one.
+fn joins_number(new: &str, old: &str, rest: &str) -> bool {
+    // Whether `name` and the text after it start as an exponent, and as what stops a mixed number.
+    let starts = |name: &str| {
+        let mut cs = name.chars().chain(rest.chars()).map(ascii_form);
+        let e = matches!(cs.next(), Some('e' | 'E'));
+        let (second, third) = (cs.next(), cs.next());
+        let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
+        let sign = matches!(second, Some('+' | '-'));
+        (e && (digit(second) || (sign && digit(third))), e && (digit(second) || sign))
+    };
+    let (exponent, stops_mixed) = starts(new);
+    exponent || (stops_mixed && !starts(old).1)
+}
+
 /// Is the expression just a number (with an optional unit), like `20`, `20 mm` or `-1.5 in`?
 pub fn is_literal(s: &str) -> bool {
+    #[cfg(test)]
+    crate::eval::cost_tests::count_literal_read();
     // A definition names its value: it is not just a number, whatever it defines (#4071).
     if definition(s).is_some() {
         return false;
@@ -863,10 +937,79 @@ pub fn is_literal(s: &str) -> bool {
 
 /// Is the expression a bare number without a unit, like `20`, `-1.5` or `2,5`? A leading `=` only marks
 /// a formula (#4681), so `=20` is the same bare number.
+/// Whether `e` reads a bare number as a length (`w - 0.15`, not `0.5 * Thickness`): its value
+/// changes with the unit such numbers are read in. One that doesn't evaluate (an empty one) reads none.
+pub fn reads_bare_length(e: &str, lookup: &dyn Fn(&str) -> Result<Value, DocError>) -> bool {
+    if is_literal(e) {
+        return false;
+    }
+    let at = |len: f64| eval_with_defaults(e, lookup, Defaults { len, ..Defaults::default() }).map(|v| v.v);
+    matches!((at(1.0), at(2.0)), (Ok(a), Ok(b)) if a != b)
+}
+
 pub fn is_bare_number(s: &str) -> bool {
     // One number token, as the lexer reads it, so a decimal comma (`2,5`) and a mixed number
     // (`2 1/8`) count like `2.5` and `2.125`.
     is_literal(s) && lex(s).is_ok_and(|toks| matches!(toks.as_slice(), [Tok::Num(_)] | [Tok::Op('-' | '+'), Tok::Num(_)]))
+}
+
+/// The millimetres a bare length is in each unit a design can be in (`document.units`).
+const DESIGN_UNIT_SCALES: [f64; 5] = [1.0, 10.0, 1000.0, INCH_MM, FOOT_MM];
+
+/// `s` with `unit` written after each bare number that is added to or taken from something
+/// (`w + 1` as `w + 1 mm`), so that it keeps the length it has when a design's units read a bare
+/// number as another unit. A number that scales (`2 * w`, `w * -2`) is left alone. `None` when
+/// a bare number would stay that neither scales nor got the unit (`max(w, 1)`), and unless the
+/// result reads the same in every unit a design can be in, as `s` does with a bare number read
+/// as `scale` millimetres.
+pub fn with_unit_on_added_numbers(s: &str, unit: &str, scale: f64, lookup: &dyn Fn(&str) -> Result<Value, DocError>) -> Option<String> {
+    let spans = lex_spans(s).ok()?;
+    let token = |k: usize| spans.get(k).map(|x| &x.0);
+    let additive = |t: Option<&Tok>| matches!(t, Some(Tok::Op('+' | '-')));
+    let scaling = |t: Option<&Tok>| matches!(t, Some(Tok::Op('*' | '/' | '^')));
+    let edge = |t: Option<&Tok>, close: bool| match t {
+        None => true,
+        Some(Tok::Op('+' | '-')) => true,
+        Some(Tok::Op(c)) => *c == if close { ')' } else { '(' },
+        _ => false,
+    };
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut last = 0;
+    for (i, (t, _, end)) in spans.iter().enumerate() {
+        // A number with its unit (`1 mm`) keeps it.
+        if !matches!(t, Tok::Num(_)) || matches!(token(i + 1), Some(Tok::Id(id)) if unit_info(id).is_some()) {
+            continue;
+        }
+        // The token before the number, past a sign of its own (`w * -2`).
+        let mut k = i.checked_sub(1);
+        while let Some(j) = k
+            && additive(token(j))
+            && j.checked_sub(1).is_some_and(|b| scaling(token(b)))
+        {
+            k = j.checked_sub(1);
+        }
+        let prev = k.and_then(token);
+        let next = token(i + 1);
+        if (additive(prev) || additive(next)) && edge(prev, false) && edge(next, true) {
+            out.push_str(s.get(last..*end)?);
+            out.push(' ');
+            out.push_str(unit);
+            last = *end;
+        } else if !(scaling(prev) || scaling(next)) {
+            return None;
+        }
+    }
+    if last == 0 {
+        return None;
+    }
+    out.push_str(s.get(last..)?);
+    let read = |e: &str, len: f64| {
+        let d = Defaults { len, ..Defaults::default() };
+        eval_with_defaults(e, lookup, d).and_then(|v| v.to_kind_in(Kind::Length, d)).ok()
+    };
+    let was = read(s, scale)?;
+    let same = |x: f64| x.is_finite() && (x - was).abs() <= 1e-9 * was.abs().max(1.0);
+    DESIGN_UNIT_SCALES.iter().all(|len| read(&out, *len).is_some_and(same)).then_some(out)
 }
 
 /// Is `s` shaped like a parameter name: a letter or `_`, then letters, digits and `_`? The shape
@@ -874,6 +1017,12 @@ pub fn is_bare_number(s: &str) -> bool {
 pub(crate) fn is_name_shaped(s: &str) -> bool {
     let mut cs = s.chars();
     matches!(cs.next(), Some(c) if c.is_alphabetic() || c == '_') && cs.all(|c| c.is_alphanumeric() || c == '_')
+}
+
+/// The spelling of a parameter path. The two coordinate suffixes always
+/// belong to sketch points, independent of the contents of a design.
+pub(crate) fn parameter_path(s: &str) -> bool {
+    !s.ends_with(".x") && !s.ends_with(".y") && s.split('.').all(is_name_shaped)
 }
 
 /// A value typed as a definition, `name = expression` (or `#name = expression`, #2371): the name
@@ -887,7 +1036,14 @@ pub fn definition(s: &str) -> Option<(&str, &str)> {
     let rhs = rhs.trim();
     let name = name.strip_prefix('#').unwrap_or(name);
     // `w == 3` is not a definition: a second `=` would read as a formula marker (#4681).
-    (is_name_shaped(name) && !rhs.starts_with('=')).then_some((name, rhs))
+    (parameter_path(name) && !rhs.starts_with('=')).then_some((name, rhs))
+}
+
+/// The expression without the `=` that may mark it as a formula (#4681): `=w / 2` is `w / 2`.
+/// The marker is read only at the start, so text that puts an expression inside a larger one
+/// (`-(…)`, `(…) / 2`) puts this in.
+pub fn without_formula_marker(s: &str) -> &str {
+    s.trim_start().strip_prefix('=').unwrap_or(s)
 }
 
 /// The length unit of a design with these units: `mm` unless they name another length unit.
@@ -1209,7 +1365,7 @@ fn pow(base: Value, e: Value) -> Result<Value, DocError> {
     if !base.unitless() && k == 0 && n != 0.0 {
         return Err(DocError::Expr("a value with units needs a small whole-number exponent".into()));
     }
-    Ok(Value::with_dims(base.v.powf(n), combine(base.dims(), [k; 3], i8::checked_mul)?))
+    Ok(Value::with_dims(base.v.det_powf(n), combine(base.dims(), [k; 3], i8::checked_mul)?))
 }
 
 /// The whole number of quarter turns an angle in radians is, if it is one up to rounding: `90 deg`
@@ -1249,14 +1405,14 @@ fn call(f: &str, args: &[Value], d: Defaults) -> Result<Value, DocError> {
             let a = rad(one()?)?;
             Value::num(match quarter_turns(a) {
                 Some(n) => [0.0, 1.0, 0.0, -1.0][n.rem_euclid(4) as usize],
-                None => a.sin(),
+                None => a.det_sin(),
             })
         }
         "cos" => {
             let a = rad(one()?)?;
             Value::num(match quarter_turns(a) {
                 Some(n) => [1.0, 0.0, -1.0, 0.0][n.rem_euclid(4) as usize],
-                None => a.cos(),
+                None => a.det_cos(),
             })
         }
         "tan" => {
@@ -1264,7 +1420,7 @@ fn call(f: &str, args: &[Value], d: Defaults) -> Result<Value, DocError> {
             // Only a half turn is exact: the tangent of an odd quarter turn is not a number.
             Value::num(match quarter_turns(a) {
                 Some(n) if n % 2 == 0 => 0.0,
-                _ => a.tan(),
+                _ => a.det_tan(),
             })
         }
         "asin" | "acos" => {
@@ -1272,16 +1428,16 @@ fn call(f: &str, args: &[Value], d: Defaults) -> Result<Value, DocError> {
             if !(-1.0..=1.0).contains(&x) {
                 return Err(DocError::Expr(format!("`{f}` needs a number between -1 and 1")));
             }
-            Value::angle(if f == "asin" { x.asin() } else { x.acos() })
+            Value::angle(if f == "asin" { x.det_asin() } else { x.det_acos() })
         }
-        "atan" => Value::angle(num(one()?)?.atan()),
+        "atan" => Value::angle(num(one()?)?.det_atan()),
         "atan2" => {
             let (y, x) = two()?;
             let (y, x) = same(y, x)?;
             if !y.same_dims(&x) {
                 return Err(DocError::Expr("`atan2` needs two values with the same units".into()));
             }
-            Value::angle(y.v.atan2(x.v))
+            Value::angle(y.v.det_atan2(x.v))
         }
         "sqrt" => {
             let a = one()?;
@@ -1321,31 +1477,31 @@ fn call(f: &str, args: &[Value], d: Defaults) -> Result<Value, DocError> {
             };
             unit_fn(r * if scale != 0.0 { scale } else { 1.0 }, a)
         }
-        "exp" => Value::num(num(one()?)?.exp()),
-        "sinh" => Value::num(num(one()?)?.sinh()),
-        "cosh" => Value::num(num(one()?)?.cosh()),
-        "tanh" => Value::num(num(one()?)?.tanh()),
-        "asinh" => Value::num(num(one()?)?.asinh()),
+        "exp" => Value::num(num(one()?)?.det_exp()),
+        "sinh" => Value::num(num(one()?)?.det_sinh()),
+        "cosh" => Value::num(num(one()?)?.det_cosh()),
+        "tanh" => Value::num(num(one()?)?.det_tanh()),
+        "asinh" => Value::num(num(one()?)?.det_asinh()),
         "acosh" => {
             let x = num(one()?)?;
             if !(x >= 1.0) {
                 return Err(DocError::Expr("`acosh` needs a number of at least 1".into()));
             }
-            Value::num(x.acosh())
+            Value::num(x.det_acosh())
         }
         "atanh" => {
             let x = num(one()?)?;
             if !(x > -1.0 && x < 1.0) {
                 return Err(DocError::Expr("`atanh` needs a number between -1 and 1, both excluded".into()));
             }
-            Value::num(x.atanh())
+            Value::num(x.det_atanh())
         }
         "ln" | "log" | "log10" => {
             let x = num(one()?)?;
             if x <= 0.0 {
                 return Err(DocError::Expr(format!("`{f}` needs a positive number")));
             }
-            Value::num(if f == "ln" { x.ln() } else { x.log10() })
+            Value::num(if f == "ln" { x.det_ln() } else { x.det_log10() })
         }
         "hypot" => {
             let (a, b) = two()?;
@@ -1353,7 +1509,7 @@ fn call(f: &str, args: &[Value], d: Defaults) -> Result<Value, DocError> {
             if !a.same_dims(&b) {
                 return Err(DocError::Expr("`hypot` needs two values with the same units".into()));
             }
-            unit_fn(a.v.hypot(b.v), a)
+            unit_fn(a.v.det_hypot(b.v), a)
         }
         "pow" => {
             let (a, b) = two()?;
@@ -1492,6 +1648,8 @@ pub struct ParamDef {
 /// name. Circular references are reported with their path (`a → b → a`). `doc_len` is the
 /// document's length unit in mm (bare numbers of unit-less-unit parameters next to lengths).
 pub fn eval_params(params: &[ParamDef], doc_len: f64) -> (BTreeMap<String, Value>, BTreeMap<String, String>) {
+    #[cfg(test)]
+    crate::param_lookup_tests::count_definitions(params.len());
     // Each command evaluates the design's parameters (every named feature input is one) several
     // times over, mostly unchanged: the last few results are kept (per thread) for the same
     // definitions, compared in full.
@@ -1575,77 +1733,167 @@ fn eval_params_uncached(params: &[ParamDef], doc_len: f64) -> (BTreeMap<String, 
     eval_params_uncached_with(params, BTreeMap::new(), BTreeMap::new(), doc_len)
 }
 
-fn eval_params_uncached_with(
+/// The error `e` of a parameter, as the error of a parameter that reads it quotes it
+/// (`` `a` has an error: e ``). `e` may quote the error of what its own parameter reads, and so on
+/// down a chain of parameters. Quoted whole each time, the errors of a chain behind one parameter
+/// with an error grow with the square of its length: 172 MB for 4,000 parameters. So an error
+/// quotes at most [`MAX_QUOTED`] parameters: the nearest ones, `…` for the ones left out, and
+/// the last one with its error, which is the one to fix.
+fn quoted_error(e: &str) -> std::borrow::Cow<'_, str> {
+    const QUOTE: &str = "` has an error: ";
+    const LEFT_OUT: &str = "… ";
+    // Where each parameter that `e` quotes starts in it, nearest first, and where they end.
+    let mut starts = Vec::new();
+    let mut at = 0;
+    while starts.len() <= MAX_QUOTED
+        && let Some(name) = e.get(at..).and_then(|rest| rest.strip_prefix('`'))
+        && let Some(end) = name.find(QUOTE)
+        && !name.get(..end).is_some_and(|name| name.contains('`'))
+    {
+        starts.push(at);
+        at += 1 + end + QUOTE.len();
+    }
+    let rest = e.get(at..).unwrap_or_default();
+    // The nearest ones that stay: one place is the quoting parameter's, one the last one's.
+    let keep = MAX_QUOTED - 2;
+    let nearest = e.get(..starts.get(keep).copied().unwrap_or(at)).unwrap_or_default();
+    if rest.starts_with(LEFT_OUT) && starts.len() > keep {
+        format!("{nearest}{rest}").into()
+    } else if !rest.starts_with(LEFT_OUT) && starts.len() >= MAX_QUOTED {
+        let last = starts.last().and_then(|last| e.get(*last..)).unwrap_or_default();
+        format!("{nearest}{LEFT_OUT}{last}").into()
+    } else {
+        e.into()
+    }
+}
+
+/// Most parameters that one parameter's error quotes (`` `a` has an error: `b` has an error: … ``).
+const MAX_QUOTED: usize = 8;
+
+/// Evaluate `params` in dependency order, starting from the values `done` and the errors
+/// `errors` of names they may read, without the kept results of [`eval_params`].
+pub(crate) fn eval_params_uncached_with(
     params: &[ParamDef],
-    done: BTreeMap<String, Value>,
-    errors: BTreeMap<String, String>,
+    mut done: BTreeMap<String, Value>,
+    mut errors: BTreeMap<String, String>,
     doc_len: f64,
 ) -> (BTreeMap<String, Value>, BTreeMap<String, String>) {
+    #[cfg(test)]
+    crate::param_lookup_tests::count_definitions(params.len());
     let index: BTreeMap<&str, &ParamDef> = params.iter().map(|p| (p.name.as_str(), p)).collect();
-    struct Ctx<'a> {
-        index: BTreeMap<&'a str, &'a ParamDef>,
-        done: BTreeMap<String, Value>,
-        errors: BTreeMap<String, String>,
-        stack: Vec<String>,
-        doc_len: f64,
+    /// A parameter being worked out: the parameters its expression reads that are still to be
+    /// read, the one being read, and the values of the ones read.
+    struct Open<'a> {
+        def: &'a ParamDef,
+        reads: std::vec::IntoIter<String>,
+        reading: String,
+        vals: BTreeMap<String, Value>,
     }
-    fn visit(name: &str, cx: &mut Ctx) -> Result<Value, DocError> {
-        if let Some(v) = cx.done.get(name) {
-            return Ok(*v);
-        }
-        if let Some(e) = cx.errors.get(name) {
-            return Err(DocError::Expr(format!("`{name}` has an error: {e}")));
-        }
-        let Some(p) = cx.index.get(name).copied() else {
-            return Err(DocError::Expr(format!("unknown parameter `{name}`")));
-        };
-        if let Some(at) = cx.stack.iter().position(|s| s == name) {
-            let mut path: Vec<&str> = cx.stack.iter().skip(at).map(String::as_str).collect();
-            path.push(name);
-            return Err(DocError::Expr(format!("circular reference: {}", path.join(" → "))));
-        }
-        if cx.stack.len() > 512 {
-            return Err(DocError::Expr("parameters nested too deeply".into()));
-        }
-        cx.stack.push(name.to_string());
-        let mut vals: BTreeMap<String, Value> = BTreeMap::new();
-        let mut err = None;
-        for d in references(&p.expr) {
-            match visit(&d, cx) {
-                Ok(v) => {
-                    vals.insert(d, v);
-                }
-                Err(e) => {
-                    err = Some(e);
-                    break;
-                }
-            }
-        }
-        cx.stack.pop();
-        let r = match err {
-            Some(e) => Err(e),
-            // Most parameters are named feature inputs with a literal value ("10 mm"): those are
-            // worked out once (per thread) rather than parsed again on every evaluation.
-            None if vals.is_empty() => eval_constant(p, cx.doc_len),
-            None => eval_def(p, &|n| vals.get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`"))), cx.doc_len),
-        };
-        match &r {
-            Ok(v) => {
-                cx.done.insert(name.to_string(), *v);
-            }
-            Err(e) => {
-                let msg = e.to_string();
-                cx.errors.insert(name.to_string(), msg.strip_prefix("expression: ").unwrap_or(&msg).to_string());
-            }
-        }
-        r
+    /// What a parameter does about the next one it reads.
+    enum Read<'a> {
+        Known(Result<Value, DocError>),
+        /// It is being worked out itself, at this place of the list: a loop.
+        Loop(usize),
+        Open(&'a ParamDef),
     }
-    let mut cx = Ctx { index, done, errors, stack: Vec::new(), doc_len };
+    fn start(def: &ParamDef) -> Open<'_> {
+        Open { def, reads: references(&def.expr).into_iter(), reading: String::new(), vals: BTreeMap::new() }
+    }
+    let message = |e: &DocError| {
+        let msg = e.to_string();
+        msg.strip_prefix("expression: ").unwrap_or(&msg).to_string()
+    };
+    // The parameters being worked out, each read by the one before it, and each one's place in
+    // that list by its name. A list rather than calls of a function, so a chain of parameters can
+    // be as long as the design holds whichever end of it is listed first (#23823): the calls
+    // stopped 512 deep with "parameters nested too deeply".
+    let mut open: Vec<Open> = Vec::new();
+    let mut place: BTreeMap<&str, usize> = BTreeMap::new();
     for p in params {
-        cx.stack.clear();
-        let _ = visit(&p.name, &mut cx);
+        if done.contains_key(&p.name) || errors.contains_key(&p.name) {
+            continue;
+        }
+        let Some(first) = index.get(p.name.as_str()).copied() else { continue };
+        place.insert(first.name.as_str(), 0);
+        open.push(start(first));
+        // What the parameter that the last of `open` reads came to, once it is known.
+        let mut read: Option<Result<Value, DocError>> = None;
+        while let Some(top) = open.last_mut() {
+            match read.take() {
+                Some(Ok(v)) => {
+                    top.vals.insert(std::mem::take(&mut top.reading), v);
+                }
+                // What it reads has an error, so it has that error too.
+                Some(Err(e)) => {
+                    errors.insert(top.def.name.clone(), message(&e));
+                    place.remove(top.def.name.as_str());
+                    open.pop();
+                    read = Some(Err(e));
+                    continue;
+                }
+                None => {}
+            }
+            let Some(name) = top.reads.next() else {
+                // Most parameters are named feature inputs with a literal value ("10 mm"): those
+                // are worked out once (per thread) rather than parsed again on every evaluation.
+                let r = if top.vals.is_empty() {
+                    eval_constant(top.def, doc_len)
+                } else {
+                    eval_def(top.def, &|n| top.vals.get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`"))), doc_len)
+                };
+                match &r {
+                    Ok(v) => {
+                        done.insert(top.def.name.clone(), *v);
+                    }
+                    Err(e) => {
+                        errors.insert(top.def.name.clone(), message(e));
+                    }
+                }
+                place.remove(top.def.name.as_str());
+                open.pop();
+                read = Some(r);
+                continue;
+            };
+            let next = if let Some(v) = done.get(&name) {
+                Read::Known(Ok(*v))
+            } else if let Some(e) = errors.get(&name) {
+                Read::Known(Err(DocError::Expr(format!("`{name}` has an error: {}", quoted_error(e)))))
+            } else if let Some(def) = index.get(name.as_str()).copied() {
+                place.get(name.as_str()).map_or(Read::Open(def), |at| Read::Loop(*at))
+            } else {
+                Read::Known(Err(DocError::Expr(format!("unknown parameter `{name}`"))))
+            };
+            top.reading = name;
+            match next {
+                Read::Known(r) => read = Some(r),
+                Read::Loop(at) => {
+                    let names: Vec<&str> = open.iter().skip(at).map(|o| o.def.name.as_str()).collect();
+                    read = Some(Err(circular(&names)));
+                }
+                Read::Open(def) => {
+                    place.insert(def.name.as_str(), open.len());
+                    open.push(start(def));
+                }
+            }
+        }
     }
-    (cx.done, cx.errors)
+    (done, errors)
+}
+
+/// The error of a loop of parameters: each of `names` reads the next, and the last reads the first.
+fn circular(names: &[&str]) -> DocError {
+    /// Most parameters of a loop that its error names one by one (`a → b → a`): as many as were
+    /// named when the evaluation stopped 512 parameters deep.
+    const MAX_NAMED: usize = 513;
+    let first = names.first().copied().unwrap_or_default();
+    // Every parameter of a loop keeps this message, so a longer loop names only its start: named
+    // whole, the messages of a loop of n parameters would hold n² names.
+    let path = if names.len() > MAX_NAMED {
+        format!("{} → … → {first} ({} parameters)", names.iter().take(3).copied().collect::<Vec<_>>().join(" → "), names.len())
+    } else {
+        names.iter().copied().chain([first]).collect::<Vec<_>>().join(" → ")
+    };
+    DocError::Expr(format!("circular reference: {path}"))
 }
 
 /// One parameter's value: its expression in its unit, with the values of the parameters it
@@ -1698,6 +1946,7 @@ pub fn param_edges(params: &[ParamDef]) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     fn ev(s: &str, k: Kind) -> Result<f64, DocError> {
         let look = |n: &str| match n {
@@ -2367,6 +2616,55 @@ mod tests {
         assert!(e["s"].contains("s → s"));
     }
 
+    /// A parameter that reads one with an error quotes that error, and so on down a chain. A long
+    /// chain's errors name the nearest parameters and the last one, not every parameter between:
+    /// quoted whole each time, the errors of these 4,000 parameters took 172 MB.
+    #[test]
+    fn a_long_chain_behind_an_error_names_its_nearest_parameters_and_the_last() {
+        let chain = |n: u32| -> Vec<ParamDef> {
+            (0..n).map(|i| def(&format!("p{i}"), &i.checked_sub(1).map_or("nosuch".to_string(), |d| format!("p{d}")), "mm")).collect()
+        };
+        let cause = "`p0` has an error: unknown parameter `nosuch`";
+        let quoted = |from: u32, to: u32| (to..=from).rev().map(|i| format!("`p{i}` has an error: ")).collect::<String>();
+        let (_, errors) = eval_params(&chain(9), 1.0);
+        assert_eq!(errors["p0"], "unknown parameter `nosuch`");
+        assert_eq!(errors["p3"], format!("{}{cause}", quoted(2, 1)));
+        assert_eq!(errors["p8"], format!("{}{cause}", quoted(7, 1)), "eight parameters are quoted whole");
+        let (values, errors) = eval_params(&chain(4000), 1.0);
+        assert!(values.is_empty());
+        assert_eq!(errors["p9"], format!("{}… {cause}", quoted(8, 2)));
+        assert_eq!(errors["p3999"], format!("{}… {cause}", quoted(3998, 3992)));
+        assert!(errors.values().all(|e| e.len() < 250), "{:?}", errors.values().map(String::len).max());
+    }
+
+    /// A chain of parameters comes to the same values whichever end of it is listed first, however
+    /// long it is (#23823): listed from the end that reads the rest, it stopped 512 parameters
+    /// deep with "parameters nested too deeply". A loop that long says so in a short message.
+    #[test]
+    fn a_long_chain_of_parameters_evaluates_whichever_end_is_listed_first() {
+        let n = 20_000_u32;
+        let chain: Vec<ParamDef> =
+            (0..n).map(|i| def(&format!("p{i}"), &if i + 1 < n { format!("p{} + 1 mm", i + 1) } else { "1 mm".to_string() }, "mm")).collect();
+        let (values, errors) = eval_params(&chain, 1.0);
+        assert_eq!(errors.iter().next(), None);
+        assert_eq!(values.get("p0").map(|v| v.v), Some(f64::from(n)));
+        let from_the_other_end: Vec<ParamDef> = chain.iter().rev().cloned().collect();
+        assert_eq!(eval_params(&from_the_other_end, 1.0), (values, errors));
+        let mut looped = chain;
+        if let Some(last) = looped.last_mut() {
+            last.expr = "p0".to_string();
+        }
+        let (values, errors) = eval_params(&looped, 1.0);
+        assert!(values.is_empty());
+        assert_eq!(errors.len(), looped.len());
+        assert_eq!(errors["p7"], format!("circular reference: p0 → p1 → p2 → … → p0 ({n} parameters)"));
+        // A loop as long as the old depth still names every parameter of it.
+        let short: Vec<ParamDef> = (0..513).map(|i| def(&format!("q{i}"), &format!("q{}", (i + 1) % 513), "mm")).collect();
+        let (_, errors) = eval_params(&short, 1.0);
+        let path: Vec<String> = (0..=513).map(|i| format!("q{}", i % 513)).collect();
+        assert_eq!(errors["q9"], format!("circular reference: {}", path.join(" → ")));
+    }
+
     #[test]
     fn parameter_units() {
         let p = vec![
@@ -2392,6 +2690,28 @@ mod tests {
     }
 
     #[test]
+    fn qualified_parameters_are_single_references_but_point_coordinates_are_not() {
+        let e = "servo.width + 2 * servo.mounting.hole + .5 mm + servo.width";
+        assert_eq!(references(e), ["servo.width", "servo.mounting.hole"]);
+        assert!(point_members(e).is_empty());
+        assert_eq!(rename_reference(e, "width", "other"), e);
+        let mixed = "servo.width + servo.x + line.start.y";
+        assert_eq!(references(mixed), ["servo.width"]);
+        assert_eq!(point_members(mixed), [("servo".into(), "x".into()), ("line.start".into(), "y".into())]);
+        assert_eq!(rename_reference(mixed, "servo.width", "pcb.width"), "pcb.width + servo.x + line.start.y");
+        let defs = [def("servo.width", "2.5 cm", "mm"), def("servo.mounting.hole", "1 mm", "mm"), def("answer", e, "mm")];
+        let (values, errors) = eval_params(&defs, 1.0);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(values["answer"], Value::length(52.5));
+        let cycle = [def("a.width", "b.width", "mm"), def("b.width", "a.width", "mm")];
+        assert_eq!(eval_params(&cycle, 1.0).1.len(), 2);
+        assert_eq!(definition("servo.width = 1"), Some(("servo.width", "1")));
+        for bad in ["servo.", "servo..width", ".servo.width", "servo.missing"] {
+            assert!(eval_with(bad, &|_| Err(DocError::Expr("unknown".into()))).is_err());
+        }
+    }
+
+    #[test]
     fn rename_and_literals() {
         assert_eq!(rename_reference("width*2 + widths + width(1) + sin(width)", "width", "w"), "w*2 + widths + width(1) + sin(w)");
         assert_eq!(rename_reference("10 mm", "mm", "x"), "10 mm");
@@ -2405,6 +2725,50 @@ mod tests {
         // A leading `=` only marks a formula (#4681): `=5` is the bare number `5`, not `==5`.
         assert!(is_bare_number("=5") && is_bare_number(" = -1.5") && !is_bare_number("=5 mm") && !is_bare_number("==5") && !is_bare_number("=d3"));
         assert_eq!((length_unit_or_mm(" in "), length_unit_or_mm("deg"), length_unit_or_mm("")), ("in", "mm", "mm"));
+    }
+
+    /// A rename to a name that starts like an exponent (`e3`) keeps a product written without a
+    /// sign (`2x`) a product: closed up, `2e3` would read as the number 2000.
+    #[test]
+    fn a_rename_keeps_the_new_name_apart_from_the_number_before_it() {
+        assert_eq!(rename_reference("2x", "x", "e3"), "2 e3");
+        assert_eq!(rename_reference("2x + 1.5x", "x", "E3"), "2 E3 + 1.5 E3");
+        assert_eq!(rename_reference("2x+1", "x", "e"), "2 e+1");
+        assert_eq!(rename_reference("2 1/8x-1", "x", "e"), "2 1/8 e-1");
+        assert_eq!(rename_word("2x", "x", "e3"), "2 e3");
+        // Nothing would join: a space is there, no number is before it, or the name can't be an exponent.
+        assert_eq!(rename_reference("2 x + (2)x + x", "x", "e3"), "2 e3 + (2)e3 + e3");
+        assert_eq!(rename_reference("2x + 2x*3", "x", "edge"), "2edge + 2edge*3");
+        assert_eq!(rename_reference("2x + 1", "x", "e"), "2e + 1");
+        let worth = |s: &str, name: &str| {
+            let lookup = |n: &str| if n == name { Ok(Value::num(7.0)) } else { Err(DocError::Expr(format!("unknown parameter `{n}`"))) };
+            eval_with(s, &lookup).map(|v| v.v).map_err(|e| e.to_string())
+        };
+        // Before a sign alone, `e` is no exponent, but a mixed number stops being one there:
+        // `2 1/8e+e` is 2 × 1/8 × e + e. A name that stood so still stands so, and a name that
+        // did not is kept apart, so each expression keeps its value (#29596 review).
+        assert_eq!(rename_reference("2 1/8e+e", "e", "E"), "2 1/8E+E");
+        assert_eq!((worth("2 1/8e+e", "e"), worth("2 1/8E+E", "E")), (Ok(8.75), Ok(8.75)));
+        assert_eq!(rename_reference("2 1/8x+x", "x", "e"), "2 1/8 e+e");
+        assert_eq!((worth("2 1/8x+x", "x"), worth("2 1/8 e+e", "e")), (Ok(21.875), Ok(21.875)));
+        assert_eq!(rename_reference("2e+e", "e", "e3"), "2 e3+e3");
+        let renames = [
+            ("2x", "e3"),
+            ("2x + 1", "E3"),
+            ("2x+1", "e"),
+            ("2x-1", "e"),
+            ("2.x", "e3"),
+            ("1,5x", "e2"),
+            ("2 1/8x", "e3"),
+            ("2 1/8x+1", "e"),
+            ("2x^2", "e2"),
+            ("２x", "e3"),
+        ];
+        for (typed, to) in renames {
+            let renamed = rename_reference(typed, "x", to);
+            assert_eq!(worth(&renamed, to), worth(typed, "x"), "{typed} renamed to {renamed}");
+            assert!(worth(typed, "x").is_ok(), "{typed}");
+        }
     }
 
     /// `name = expression` splits at the first `=` when the left side is shaped like a name; the
@@ -2616,15 +2980,15 @@ mod tests {
         // Any other angle keeps the library result, including one a hair off a quarter turn and
         // an angle too large for a quarter turn to be told from its neighbours.
         for (e, x) in [
-            ("sin(30 deg)", 30f64.to_radians().sin()),
-            ("cos(60 deg)", 60f64.to_radians().cos()),
-            ("tan(45 deg)", 45f64.to_radians().tan()),
-            ("sin(180.0000001 deg)", 180.0000001f64.to_radians().sin()),
-            ("cos(89.9999 deg)", 89.9999f64.to_radians().cos()),
-            ("sin(1e-20 deg)", 1e-20f64.to_radians().sin()),
-            ("tan(90 deg)", 90f64.to_radians().tan()),
-            ("tan(270 deg)", 270f64.to_radians().tan()),
-            ("sin(1e15 deg)", 1e15f64.to_radians().sin()),
+            ("sin(30 deg)", 30f64.to_radians().det_sin()),
+            ("cos(60 deg)", 60f64.to_radians().det_cos()),
+            ("tan(45 deg)", 45f64.to_radians().det_tan()),
+            ("sin(180.0000001 deg)", 180.0000001f64.to_radians().det_sin()),
+            ("cos(89.9999 deg)", 89.9999f64.to_radians().det_cos()),
+            ("sin(1e-20 deg)", 1e-20f64.to_radians().det_sin()),
+            ("tan(90 deg)", 90f64.to_radians().det_tan()),
+            ("tan(270 deg)", 270f64.to_radians().det_tan()),
+            ("sin(1e15 deg)", 1e15f64.to_radians().det_sin()),
         ] {
             assert_eq!(val(e), x, "{e}");
         }

@@ -28,6 +28,10 @@
 //! refusal is a return value, not out-params. A profile that is one circle drafted
 //! inward past its centre is its cone to the apex, with no far cap (#22149; upstream
 //! offsets the circle past its centre and builds no closed solid).
+//! A wall of the offset method whose generator rail is its generator refined onto the
+//! offset's knots has the generator itself as its edge on the profile plane (#26829;
+//! upstream's edge is the rail, 120 rational cubic spans per quarter of a drafted ellipse);
+//! the face is otherwise made as `CreateFaceFromSurface` makes it.
 
 use super::taper_walls::{
     circle_closing_at_apex, curvature_keeping_walls, has_corner, lines_and_arcs, CornerRefusal,
@@ -52,9 +56,10 @@ use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::{Point3, Vec3, PI};
 use crate::nurbs::b_spline_curve::p1::BSplineCurve;
-use crate::nurbs::b_spline_surface::p1::BSplineSurface;
 use crate::primitive::primitive_creation::p1::PrimitiveCreation;
-use crate::primitive::primitive_creation::p3::{ruled_surface_from_offset, OffsetRuleOptions};
+use crate::primitive::primitive_creation::p3::{
+    ruled_wall_from_offset, OffsetRuleOptions, RuledWall,
+};
 use crate::surface::surface::Surface;
 use crate::topology::BrepId;
 
@@ -138,7 +143,7 @@ fn ruled(
     map: Option<OffsetMapAttribute>,
     state: &mut TaperState,
     options: OffsetRuleOptions,
-) -> Result<(BSplineSurface, Option<OffsetMapAttribute>)> {
+) -> Result<RuledWall> {
     let first = current_curve(&state.split, state.links, &state.generators, 0)?;
     let second = current_curve(&state.split, state.links, &state.generators, 1)?;
     let (first_interval, first_rational) = first.ok_or_else(|| {
@@ -150,7 +155,7 @@ fn ruled(
         )
     })?;
     let second_interval = second.map_or_else(Extent1d::new, |(interval, _)| interval);
-    ruled_surface_from_offset(
+    ruled_wall_from_offset(
         k,
         offset_curve,
         map,
@@ -162,6 +167,10 @@ fn ruled(
         options,
     )
 }
+
+/// The side of a face's natural trim loop (`CreateNaturalUVTrimCurves` from the minimum `u`
+/// side) at the surface's maximum `u`: a ruled wall's generator rail.
+const MAX_U_SIDE: usize = 2;
 
 /// The split curves and their marriage state, shared by both ruled-surface passes.
 struct TaperState {
@@ -572,14 +581,22 @@ fn taper(
                     Err(e) if e.is_unported_or_cancelled() => return Err(e),
                     // no ruled surface: skip this offset curve
                     Err(_) => {}
-                    Ok((surface, _)) => {
+                    Ok(RuledWall { surface, rim, .. }) => {
                         // create a face from the ruled surface in the scratch B-rep
                         let surface = Surface::from(surface);
                         // (a B-spline surface just made: never lazy)
                         let domain = surface.natural_uv_domain_if_built();
-                        let mut face = None;
-                        let made = a.surface_face(scratch, surface, domain, &mut face);
-                        made?;
+                        if let Some(rim) = rim {
+                            // SolidCraft change (#26829): the wall's edge on the profile plane
+                            // is the generator itself, not its rail refined onto the offset's
+                            // knots (120 rational cubic spans a quarter of a drafted ellipse)
+                            let rim = Curve::from(rim);
+                            a.surface_face_with_side(scratch, surface, domain, MAX_U_SIDE, rim)?;
+                        } else {
+                            let mut face = None;
+                            let made = a.surface_face(scratch, surface, domain, &mut face);
+                            made?;
+                        }
                     }
                 }
             }
@@ -789,7 +806,7 @@ fn surface_intersection_method(
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
             // no ruled surface: skip this offset curve
             Err(_) => {}
-            Ok((surface, map)) => {
+            Ok(RuledWall { surface, map, .. }) => {
                 let surface = Surface::from(surface);
                 // (a B-spline surface just made: never lazy)
                 let domain = surface.natural_uv_domain_if_built();

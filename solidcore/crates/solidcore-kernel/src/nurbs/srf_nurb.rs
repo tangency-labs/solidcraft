@@ -1104,12 +1104,34 @@ impl Surface {
             }
             return Ok(());
         }
-        if pu < TINY_NP && qu < TINY_NP {
-            self.first_derivs_span::<TINY_NP>(u, v, ufl, vfl, upper, sd, euclid, OP, BD_OP)
-        } else if pu < SMALL_NP && qu < SMALL_NP {
-            self.first_derivs_span::<SMALL_NP>(u, v, ufl, vfl, upper, sd, euclid, OP, BD_OP)
-        } else {
-            self.first_derivs_span::<NP>(u, v, ufl, vfl, upper, sd, euclid, OP, BD_OP)
+        // The tables sized to each direction's degree on its own: a ruled wall of degree 7 x 1
+        // clears 8 x 4 tables, not 8 x 8 (the same arithmetic in the same order, the same bits).
+        let size = |p: usize| {
+            if p < TINY_NP {
+                0
+            } else if p < SMALL_NP {
+                1
+            } else {
+                2
+            }
+        };
+        macro_rules! span {
+            ($nu:expr, $nv:expr) => {
+                self.first_derivs_span::<{ $nu }, { $nv }>(
+                    u, v, ufl, vfl, upper, sd, euclid, OP, BD_OP,
+                )
+            };
+        }
+        match (size(pu), size(qu)) {
+            (0, 0) => span!(TINY_NP, TINY_NP),
+            (0, 1) => span!(TINY_NP, SMALL_NP),
+            (1, 0) => span!(SMALL_NP, TINY_NP),
+            (1, 1) => span!(SMALL_NP, SMALL_NP),
+            (0, _) => span!(TINY_NP, NP),
+            (_, 0) => span!(NP, TINY_NP),
+            (1, _) => span!(SMALL_NP, NP),
+            (_, 1) => span!(NP, SMALL_NP),
+            _ => span!(NP, NP),
         }
     }
 
@@ -1120,7 +1142,7 @@ impl Surface {
     /// (`first_derivs_into_matches_derivs_bit_for_bit`) without the per-entry checked
     /// tables.
     #[allow(clippy::too_many_arguments)] // the evaluation arguments plus both names
-    fn first_derivs_span<const N: usize>(
+    fn first_derivs_span<const NU: usize, const NV: usize>(
         &self,
         u: f64,
         v: f64,
@@ -1133,12 +1155,12 @@ impl Surface {
         bd_op: &'static str,
     ) -> Result<()> {
         let (pu, qu) = self.degrees();
-        if pu >= N || qu >= N {
+        if pu >= NU || qu >= NV {
             return Err(oob(op));
         }
         let (_, _, s1u, s2u) = self.array_sizes();
-        let (ku, du0, du1) = univariate_first::<N>(self.u_knots(), s1u, pu, u, ufl, bd_op)?;
-        let (kv, dv0, dv1) = univariate_first::<N>(self.v_knots(), s2u, qu, v, vfl, bd_op)?;
+        let (ku, du0, du1) = univariate_first::<NU>(self.u_knots(), s1u, pu, u, ufl, bd_op)?;
+        let (kv, dv0, dv1) = univariate_first::<NV>(self.v_knots(), s2u, qu, v, vfl, bd_op)?;
         let p00 = self.cpt(0, 0)?;
         let no_w = p00.w == NOW;
         let no_z = p00.z == NOZ;
@@ -1146,8 +1168,8 @@ impl Surface {
         let first_v = kv.checked_sub(qu).ok_or_else(|| oob(op))?;
 
         // The span's (p+1) x (q+1) control points: weights and Euclidean points.
-        let mut w = [[0.0_f64; N]; N];
-        let mut pe = [[Vec3::ZERO; N]; N];
+        let mut w = [[0.0_f64; NV]; NU];
+        let mut pe = [[Vec3::ZERO; NV]; NU];
         for (i, (w_row, p_row)) in w.iter_mut().zip(pe.iter_mut()).take(pu + 1).enumerate() {
             if let Some(net) = euclid {
                 // (made by `to_euclid_spec` on these points: the same values)
@@ -1210,7 +1232,7 @@ impl Surface {
             // Derivatives of the denominator, `d[k][l]`.
             let mut d = [[0.0_f64; 2]; 2];
             for (l, dvl) in [&dv0, &dv1].into_iter().enumerate() {
-                let mut tu = [0.0_f64; N];
+                let mut tu = [0.0_f64; NU];
                 for (t, w_row) in tu.iter_mut().zip(&w).take(pu + 1) {
                     for (wij, dvlj) in w_row.iter().zip(dvl).take(qu + 1) {
                         *t += wij * dvlj;
@@ -2662,6 +2684,83 @@ mod tests {
         Surface::new(net, p, q, knots(p, n), knots(q, m)).unwrap()
     }
 
+    /// Scratch width four holds cubic basis functions; it does not request
+    /// fourth derivatives. Count the actual rational recurrence outputs.
+    #[test]
+    fn rational_basis_requested_order_counts() {
+        let s = spline(3, 3, 5, 5, true);
+        let (_, _, su, sv) = s.array_sizes();
+        for order in 0..=2 {
+            let mut du: Derivatives<4> = [[0.0; 4]; MAX_DERIVATIVE + 1];
+            let mut dv: Derivatives<4> = [[0.0; 4]; MAX_DERIVATIVE + 1];
+            let ku = univariate_derivs::<4>(
+                s.u_knots(),
+                su,
+                3,
+                0.37,
+                Side::Left,
+                order as isize,
+                &mut du,
+                "test",
+            )
+            .unwrap();
+            let kv = univariate_derivs::<4>(
+                s.v_knots(),
+                sv,
+                3,
+                0.61,
+                Side::Left,
+                order as isize,
+                &mut dv,
+                "test",
+            )
+            .unwrap();
+            let mut counts = [[0; 3]; 3];
+            s.rational_basis_derivs::<4>(ku, kv, &du, &dv, true, order, order, |k, l, _, _, _| {
+                counts[k][l] += 1;
+                Ok(())
+            })
+            .unwrap();
+            for (k, row) in counts.iter().enumerate() {
+                for (l, &count) in row.iter().enumerate() {
+                    // Four nonzero basis functions in each parameter direction.
+                    assert_eq!(count, if k + l <= order { 16 } else { 0 });
+                }
+            }
+            let count: usize = counts.iter().flatten().sum();
+            assert_eq!(count, 16 * (order + 1) * (order + 2) / 2);
+            eprintln!("requested order={order}, rational recurrence outputs={count}");
+        }
+    }
+
+    #[test]
+    fn ssi_derivative_order_bitwise_equality() {
+        // The normalization solver consumes only these three entries. Its
+        // proposed order reduction requires exact bits, including signed zero.
+        for rational in [false, true] {
+            for (p, q, n, m) in [(3, 2, 5, 5), (1, 1, 3, 3), (5, 2, 7, 4)] {
+                let s = spline(p, q, n, m, rational);
+                for u in [0.0, 0.25, 0.37, 0.5, 0.75, 1.0] {
+                    for v in [0.0, 0.25, 0.61, 0.75, 1.0] {
+                        for side in [Side::Left, Side::Right] {
+                            let first = s.derivs(u, v, side, side, true, 1, 1).unwrap();
+                            let second = s.derivs(u, v, side, side, true, 2, 2).unwrap();
+                            for (i, j) in [(0, 0), (1, 0), (0, 1)] {
+                                let a = first[i][j];
+                                let b = second[i][j];
+                                assert_eq!(
+                                    [a.x.to_bits(), a.y.to_bits(), a.z.to_bits()],
+                                    [b.x.to_bits(), b.y.to_bits(), b.z.to_bits()],
+                                    "rational={rational}, degree=({p},{q}), uv=({u},{v}), side={side:?}, entry=({i},{j})"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn first_derivs_into_matches_derivs_bit_for_bit() {
         let surfaces = [
@@ -2671,6 +2770,10 @@ mod tests {
             spline(8, 1, 9, 2, false),
             spline(5, 2, 7, 4, true),
             spline(4, 3, 6, 5, false),
+            // each direction's tables sized on its own: 8 x 4, 4 x 17, 17 x 8
+            spline(7, 1, 9, 2, true),
+            spline(1, 9, 2, 11, false),
+            spline(9, 5, 10, 6, true),
             bilinear(),
         ];
         let params = [-0.2, 0.0, 0.25, 1.0 / 3.0, 0.5, 0.75, 1.0, 1.3];
@@ -3451,5 +3554,81 @@ mod tests {
         assert_eq!(s.is_closed_smooth(1, &tols, Direction::U).unwrap(), None);
         let fixed = s.is_closed_smooth_with_fixes(&pole_fix(), 1, &tols, Direction::U);
         assert_eq!(fixed.unwrap(), Some(Direction::U));
+    }
+
+    /// The time a ruled wall's first derivatives take on tables sized to each direction's degree
+    /// (8 x 4 for degree 7 x 1) against one size for both (8 x 8), in one build: the same bits.
+    #[test]
+    #[ignore = "timing; run with --release -- --ignored --nocapture"]
+    fn bench_first_derivs_tables_per_direction() {
+        type Block = [[Vec3; 2]; 2];
+        for rational in [false, true] {
+            let s = spline(7, 1, 9, 2, rational);
+            let net = s.euclid_net().unwrap();
+            let params: Vec<(f64, f64)> = (0..1000)
+                .map(|i| (f64::from(i) / 999.0, f64::from(i % 37) / 36.0))
+                .collect();
+            let run = |f: &dyn Fn(f64, f64, &mut Block)| {
+                let mut best = f64::INFINITY;
+                let mut out = Vec::new();
+                for _ in 0..20 {
+                    out.clear();
+                    let t = std::time::Instant::now();
+                    for &(u, v) in &params {
+                        let mut sd = [[Vec3::ZERO; 2]; 2];
+                        f(u, v, &mut sd);
+                        out.push(sd);
+                    }
+                    best = best.min(t.elapsed().as_secs_f64() * 1e6 / params.len() as f64);
+                }
+                (best, out)
+            };
+            let call = |u: f64, v: f64, sd: &mut Block, square: bool| {
+                let (op, bd) = ("bench", "bench");
+                let r = if square {
+                    s.first_derivs_span::<8, 8>(
+                        u,
+                        v,
+                        Side::Right,
+                        Side::Right,
+                        false,
+                        sd,
+                        Some(&net),
+                        op,
+                        bd,
+                    )
+                } else {
+                    s.first_derivs_span::<8, 4>(
+                        u,
+                        v,
+                        Side::Right,
+                        Side::Right,
+                        false,
+                        sd,
+                        Some(&net),
+                        op,
+                        bd,
+                    )
+                };
+                r.unwrap();
+            };
+            let (square, a) = run(&|u, v, sd| call(u, v, sd, true));
+            let (sized, b) = run(&|u, v, sd| call(u, v, sd, false));
+            for (x, y) in a
+                .iter()
+                .flatten()
+                .flatten()
+                .zip(b.iter().flatten().flatten())
+            {
+                assert_eq!(
+                    [x.x.to_bits(), x.y.to_bits(), x.z.to_bits()],
+                    [y.x.to_bits(), y.y.to_bits(), y.z.to_bits()]
+                );
+            }
+            println!(
+                "FIRSTDERIVS rational={rational} 8x8 {square:.4} us  8x4 {sized:.4} us  ({:.1}%)",
+                (sized / square - 1.0) * 100.0
+            );
+        }
     }
 }

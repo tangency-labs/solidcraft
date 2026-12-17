@@ -1,6 +1,6 @@
 //! Ordered source-curve controls and rim tests in portable record coordinates.
 use crate::affine::Matrix;
-use solidcore::{geom::form_curves as kernel, Transform};
+use solidcore::{form_curves as kernel, Transform};
 use solidcore_convert::{record_list, record_vec3, vec3};
 use solidcore_record::{Plane, Vec3};
 

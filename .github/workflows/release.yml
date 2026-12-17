@@ -12,8 +12,8 @@
 #   Linux x86_64, aarch64   AppImage (+ .zsync), .deb, .rpm, .flatpak, .snap, .tar.gz packaging/linux
 #   Arch Linux x86_64, aarch64  .pkg.tar.zst, repackaged from the .tar.gz         the arch job
 #   FreeBSD x86_64          .tar.gz (built in a FreeBSD VM)                        packaging/freebsd
-#   macOS universal         .dmg, and the CLI as a .zip (both archs built in parallel)  packaging/macos
-#   Windows x64, x86, arm64 .msi and a portable .zip; x64 also the plain .exe      packaging/windows
+#   macOS aarch64, x86_64   .dmg, and the CLI as a .zip; a universal .dmg as well  packaging/macos
+#   Windows x64, x86, arm64 .msi and a portable .zip                               packaging/windows
 #   Web                     a .zip of the static site                              packaging/web
 #   Python                  the client's wheel (python/, no binary) and each platform's released
 #                           solidcraft-cli alone, which the client downloads        packaging/python
@@ -27,6 +27,14 @@
 # without the release job (packages_only).
 # A dry run from any branch also test-signs the Windows files when SIGNPATH_API_TOKEN exists:
 #   gh workflow run release.yml --ref <branch> -f draft=false [-f signpath_signing_policy=test-signing]
+#
+# Caches. The release-* Actions caches (rust-cache) and the Linux sticky disk are restored from this
+# run's own branch scope (release, or main for the nightly), which only trusted code writes: pushes,
+# the schedule, and dispatches of this repository's branches. Untrusted code never runs in those
+# scopes: a fork PR's test build runs on `pull_request` (its own PR scope) and uses test-build-*
+# keys, and a dispatched test build refuses fork commits (test-build.yml, "Threat model"). Keep it
+# that way: no workflow may run PR code on pull_request_target or workflow_run, and nothing here
+# may restore test-build-* or another workflow's keys.
 name: Release
 
 on:
@@ -75,6 +83,15 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  # Off until the owner confirms Blacksmith's settings: sticky-disk Branch Protection on, and the
+  # Actions cache's branch scoping enforced by the host. Without the first, any job, a fork PR's
+  # `pull_request` job included, can commit a sticky disk under any key (the action's
+  # `commit: false` is only a request made from inside the job, and the job's own code can make the
+  # other one). For the second, Blacksmith documents branch scoping but not who enforces it. A release
+  # build that restored a poisoned disk or cache would link it into published packages. So release
+  # builds mount no sticky disk and restore no shared cache: fully cold, slower, never poisoned.
+  # Flip to 'true' only once both are confirmed.
+  USE_SHARED_CACHE_RELEASE: 'false'
 
 jobs:
   version:
@@ -126,12 +143,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { arch: x86_64, runner: blacksmith-8vcpu-ubuntu-2204, deb: amd64 }
-          - { arch: aarch64, runner: blacksmith-8vcpu-ubuntu-2204-arm, deb: arm64 }
+          - { arch: x86_64, runner: blacksmith-16vcpu-ubuntu-2204, deb: amd64 }
+          - { arch: aarch64, runner: blacksmith-16vcpu-ubuntu-2204-arm, deb: arm64 }
     env:
       SOLIDCRAFT_VERSION: ${{ needs.version.outputs.version }}
       SOLIDCRAFT_BUILD_DATE: ${{ needs.version.outputs.date }}
       NFPM_VERSION: 2.47.0
+      RUSTC_WRAPPER: sccache
+      SCCACHE_DIR: /home/runner/.cache/sccache
+      SCCACHE_CACHE_SIZE: 20G
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install packaging tools
@@ -142,11 +162,35 @@ jobs:
             "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_${{ matrix.deb }}.deb"
           sudo dpkg -i "$RUNNER_TEMP/nfpm.deb"
       - uses: dtolnay/rust-toolchain@1.99.1
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      # The compiler cache on a Blacksmith sticky disk, as CI's Linux jobs keep theirs. The Actions
+      # cache (rust-cache, which this job used) never restored here: a push to `release` cannot read
+      # main's entries on Blacksmith, and the store dropped this job's own entries within hours,
+      # before the next release. Only pushes to `release` and the nightly on main commit the disk;
+      # dry runs from other branches mount a clone and never write back.
+      # Not mounted while USE_SHARED_CACHE_RELEASE is 'false' (see env above); sccache then starts empty.
+      - name: Mount the compiler cache
+        if: env.USE_SHARED_CACHE_RELEASE == 'true'
+        uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
+        continue-on-error: true
         with:
-          key: release-linux-${{ matrix.arch }}
+          key: ${{ github.repository }}-sccache-release-linux-${{ matrix.arch }}
+          path: /home/runner/.cache/sccache
+          commit: ${{ (github.ref == 'refs/heads/release' || (github.ref == 'refs/heads/main' && github.event_name == 'schedule')) && 'on-change' || 'false' }}
+      - name: Set up compiler cache
+        id: sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.16.0
+        # A failed download of sccache (GitHub release outages answer 504) must not fail the release.
+        continue-on-error: true
+      - name: Build without the compiler cache if it could not be set up
+        if: steps.sccache.outcome == 'failure'
+        run: echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
       - name: Build and package (AppImage, deb, rpm, tar.gz)
         run: packaging/linux/package.sh
+      - name: Compiler cache statistics
+        if: always()
+        run: if command -v sccache >/dev/null && [ -n "${RUSTC_WRAPPER:-}" ]; then sccache --show-stats; else echo "built without the compiler cache"; fi
       - name: Check the packages
         run: |
           dpkg-deb --info dist/release/*.deb
@@ -402,13 +446,14 @@ jobs:
           path: dist/release/*
           if-no-files-found: error
 
-  # The two halves of the universal binary build in parallel on their own runners (each alone
-  # took about half of the old single job's 45 minutes); `macos` below joins and packages them.
+  # Each architecture builds on its own runner; `macos` below signs and packages it on its own,
+  # one disk image and one CLI zip for Apple silicon and one for Intel, and joins the two into the
+  # universal disk image as well.
   macos-build:
     name: macOS build ${{ matrix.arch }}
     needs: version
     if: needs.version.outputs.build == 'true'
-    runs-on: blacksmith-6vcpu-macos-15
+    runs-on: blacksmith-12vcpu-macos-15
     strategy:
       fail-fast: false
       matrix:
@@ -423,7 +468,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - if: env.USE_SHARED_CACHE_RELEASE == 'true'
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: release-macos-${{ matrix.arch }}
       - name: Build
@@ -442,20 +488,28 @@ jobs:
           if-no-files-found: error
 
   macos:
-    name: macOS universal
+    name: macOS ${{ matrix.arch }}
     needs: [version, macos-build]
     if: needs.version.outputs.build == 'true'
     runs-on: blacksmith-6vcpu-macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        # shortcut: universal only so 0.56-and-older apps, which update from
+        # solidcraft-macos-universal.dmg, still update in one click; drop it a release or two on.
+        arch: [aarch64, x86_64, universal]
     env:
       SOLIDCRAFT_VERSION: ${{ needs.version.outputs.version }}
       SOLIDCRAFT_BUILD_DATE: ${{ needs.version.outputs.date }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: matrix.arch != 'x86_64'
         with:
           name: macos-bin-aarch64
           path: target/aarch64-apple-darwin/release
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: matrix.arch != 'aarch64'
         with:
           name: macos-bin-x86_64
           path: target/x86_64-apple-darwin/release
@@ -469,20 +523,24 @@ jobs:
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
         run: packaging/macos/signing.sh --setup
-      - name: Join, sign, package and check (dmg, CLI zip; the dmg is mounted and checked)
+      - name: Rosetta, to run the Intel app's checks on this Apple silicon runner
+        if: matrix.arch == 'x86_64'
+        run: arch -x86_64 /usr/bin/true 2>/dev/null || sudo softwareupdate --install-rosetta --agree-to-license
+      - name: Sign, package and check (dmg, CLI zip; the dmg is mounted and checked)
         run: |
           # Artifacts don't keep the executable bit.
           chmod +x target/*-apple-darwin/release/solidcraft target/*-apple-darwin/release/solidcraft-cli \
             target/*-apple-darwin/release/solidcraft-cli-bundle \
             target/*-apple-darwin/release/solidcraft-thumbnail-extension target/*-apple-darwin/release/solidcraft-preview-extension
-          packaging/macos/package.sh --arch universal --skip-build ${MACOS_SIGN_IDENTITY:+--sign}
+          packaging/macos/package.sh --arch ${{ matrix.arch }} --skip-build ${MACOS_SIGN_IDENTITY:+--sign}
       - name: Remove the signing keychain and API key
         if: always()
         run: packaging/macos/signing.sh --cleanup
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-macos
-          path: dist/release/*
+          name: release-macos-${{ matrix.arch }}
+          # The universal job ships its disk image only: the CLI zips are per architecture.
+          path: ${{ matrix.arch == 'universal' && 'dist/release/*.dmg' || 'dist/release/*' }}
           if-no-files-found: error
 
   windows:
@@ -491,7 +549,7 @@ jobs:
     if: needs.version.outputs.build == 'true'
     # Blacksmith, like every other job. SignPath only signs builds from GitHub-hosted runners, so
     # its steps stay off (WINDOWS_SIGNING=off) until Azure Artifact Signing replaces it.
-    runs-on: blacksmith-8vcpu-windows-2025
+    runs-on: blacksmith-16vcpu-windows-2025
     # The installer icon is the committed assets/icons/app/windows/exports/solidcraft.ico.
     # actions: read lets the SignPath action read this job's details and fetch the uploaded
     # artifact with GITHUB_TOKEN (the workflow default above grants contents: read only).
@@ -526,7 +584,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - if: env.USE_SHARED_CACHE_RELEASE == 'true'
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: release-windows-${{ matrix.arch }}
       - name: Install WiX
@@ -545,7 +604,7 @@ jobs:
       # from this workflow run), signs it, and the action downloads the signed copy. GitHub stores
       # artifacts as zips, so packaging/windows/signpath-artifact-configuration.xml (pasted into the
       # SignPath project) describes a zip holding the files at its top level.
-      # Two rounds: the .exe files first, so the MSI, the portable zip, the plain .exe and the CLI
+      # Two rounds: the .exe files first, so the MSI, the portable zip and the CLI
       # zip all carry signed binaries; then the MSI built from them.
       - name: Build and stage the binaries for signing
         if: env.SIGN_WINDOWS == 'true'
@@ -648,7 +707,7 @@ jobs:
     name: Web (wasm)
     needs: version
     if: needs.version.outputs.build == 'true'
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: blacksmith-16vcpu-ubuntu-2404
     env:
       SOLIDCRAFT_VERSION: ${{ needs.version.outputs.version }}
       TRUNK_VERSION: 0.21.14
@@ -657,7 +716,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - if: env.USE_SHARED_CACHE_RELEASE == 'true'
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: release-web
       - name: Install trunk
@@ -687,7 +747,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@1.99.1
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - if: env.USE_SHARED_CACHE_RELEASE == 'true'
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: release-python
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -746,10 +807,23 @@ jobs:
     name: GitHub Release or dry-run artifacts
     needs: [version, linux, flatpak, arch, snap, freebsd, macos, windows, web, python]
     # Not for the release gate (packages_only): it builds and checks the packages, nothing more.
-    if: needs.version.outputs.build == 'true' && !inputs.packages_only
+    # Every package job must pass except the Flatpak: a failed Flatpak build (a Flathub outage, an
+    # aarch64 failure) leaves its bundle out with a warning instead of holding the release back.
+    # While the release is a draft, "Re-run failed jobs" on this run rebuilds the Flatpak and runs
+    # this job again, which stages the draft with it; see docs/releasing.md.
+    if: >-
+      !cancelled() && needs.version.result == 'success' && needs.version.outputs.build == 'true' &&
+      !inputs.packages_only && needs.linux.result == 'success' &&
+      (needs.flatpak.result == 'success' || needs.flatpak.result == 'failure') &&
+      needs.arch.result == 'success' && needs.snap.result == 'success' &&
+      needs.freebsd.result == 'success' && needs.macos.result == 'success' &&
+      needs.windows.result == 'success' && needs.web.result == 'success' &&
+      needs.python.result == 'success'
     runs-on: blacksmith-8vcpu-ubuntu-2404
     permissions:
       contents: write
+      # The Snap Store step reads this run's earlier attempts.
+      actions: read
     env:
       VERSION: ${{ needs.version.outputs.version }}
       PRERELEASE: ${{ needs.version.outputs.prerelease }}
@@ -762,6 +836,27 @@ jobs:
           pattern: release-*
           path: artifacts
           merge-multiple: true
+      - name: Flatpak bundles (a missing one does not block the release)
+        env:
+          FLATPAK_RESULT: ${{ needs.flatpak.result }}
+        working-directory: artifacts
+        run: |
+          missing=()
+          for arch in x86_64 aarch64; do
+            test -s "solidcraft-$VERSION-linux-$arch.flatpak" || missing+=("$arch")
+          done
+          if [ "${#missing[@]}" = 0 ]; then exit 0; fi
+          echo "::warning title=Flatpak left out::No ${missing[*]} Flatpak bundle (the Flatpak job: $FLATPAK_RESULT). Everything else is staged. To add it while the release is a draft: Re-run failed jobs on this run (gh run rerun $GITHUB_RUN_ID --failed). See docs/releasing.md."
+          {
+            echo "### Flatpak left out: ${missing[*]}"
+            echo
+            echo "The Flatpak job ended in \`$FLATPAK_RESULT\`; the other packages are staged without it."
+            echo "While the release is still a draft, re-run the failed jobs of this run to add it:"
+            echo
+            echo "    gh run rerun $GITHUB_RUN_ID --repo $GH_REPO --failed"
+            echo
+            echo "Once published, the Flatpak repository keeps its previous build for that architecture until a release carries one."
+          } >>"$GITHUB_STEP_SUMMARY"
       - name: Version-less copies for permanent download links
         # The README links to releases/latest/download/<name>, which must not change between
         # releases: solidcraft-<version>-windows-x64.msi is also uploaded as
@@ -775,7 +870,7 @@ jobs:
                 cp -- "$f" "solidcraft-${f#"solidcraft-$VERSION-"}" ;;
             esac
           done
-          for f in solidcraft-windows-x64.msi solidcraft-macos-universal.dmg \
+          for f in solidcraft-windows-x64.msi solidcraft-macos-aarch64.dmg solidcraft-macos-x86_64.dmg solidcraft-macos-universal.dmg \
             solidcraft-linux-x86_64.AppImage solidcraft-linux-x86_64.deb solidcraft-linux-x86_64.rpm; do
             test -s "$f" || { echo "::error::missing version-less copy $f"; exit 1; }
           done
@@ -816,16 +911,11 @@ jobs:
         run: |
           tag="v$VERSION"
           sha256sum --check SHA256SUMS.txt
-          # Generated notes start at the newest published release, pre-releases included. Left
-          # to GitHub they start at the Latest stable one, and the list outgrows the 125,000
-          # characters a release body may have.
-          start=()
-          prev="$(gh release list --exclude-drafts --limit 30 --json tagName,publishedAt --jq 'sort_by(.publishedAt) | last | .tagName // empty')"
-          if [ -n "$prev" ]; then start=(--notes-start-tag "$prev"); fi
+          python3 -I ../packaging/release_notes.py "$tag" >>../notes.md
           # Stage all packages before publishing. Published tags are never replaced.
           gh release create "$tag" --draft --prerelease --latest=false \
             --title "SolidCraft v$VERSION (nightly)" --target "$GITHUB_SHA" \
-            --notes-file ../notes.md --generate-notes "${start[@]}" -- *
+            --notes-file ../notes.md -- *
           gh release edit "$tag" --draft=false --prerelease --latest=false
           echo "### Published nightly: $tag (\`${GITHUB_SHA::9}\`)" >>"$GITHUB_STEP_SUMMARY"
       - name: Create or update the draft release
@@ -857,12 +947,9 @@ jobs:
               --target "$GITHUB_SHA" --prerelease="$PRERELEASE"
             gh release upload "$tag" --clobber -- *
           else
-            # As for nightlies: start the generated notes at the newest published release.
-            start=()
-            prev="$(gh release list --exclude-drafts --limit 30 --json tagName,publishedAt --jq 'sort_by(.publishedAt) | last | .tagName // empty')"
-            if [ -n "$prev" ]; then start=(--notes-start-tag "$prev"); fi
+            python3 -I ../packaging/release_notes.py "$tag" >>../notes.md
             gh release create "$tag" --draft --title "SolidCraft v$VERSION" \
-              --target "$GITHUB_SHA" --notes-file ../notes.md --generate-notes "${start[@]}" \
+              --target "$GITHUB_SHA" --notes-file ../notes.md \
               "${pre[@]}" -- *
           fi
           {
@@ -892,6 +979,16 @@ jobs:
           SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}
         working-directory: artifacts
         run: |
+          # A re-run (such as one that adds a failed Flatpak to the draft) reuses the first
+          # attempt's snaps: when an earlier attempt of this run uploaded them, they are not sent again.
+          for ((earlier = 1; earlier < GITHUB_RUN_ATTEMPT; earlier++)); do
+            uploaded="$(gh api --paginate "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/attempts/$earlier/jobs" \
+              --jq '.jobs[] | select(.name == "GitHub Release or dry-run artifacts") | .steps[] | select(.name == "Upload the snaps to the Snap Store" and .conclusion == "success") | .name')"
+            if [ -n "$uploaded" ]; then
+              echo "Attempt $earlier of this run already uploaded these snaps to the Snap Store." >>"$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          done
           for attempt in 1 2 3 4 5; do
             sudo snap install snapcraft --classic && break
             if [ "$attempt" = 5 ]; then exit 1; fi

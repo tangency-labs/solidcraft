@@ -13,7 +13,7 @@ use solidcore_record::brep::{
     check_curve, check_curve2, check_interval, check_surface, Budget, Curve, Curve2, Surface,
 };
 
-pub use solidcore::eval::pcurve::{Error, SURFACE_GAP_MARGIN};
+pub use solidcore::eval::pcurve::{drop_unsupported_knots, Error, SURFACE_GAP_MARGIN};
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -86,7 +86,7 @@ pub fn complete_periodic_seams_noted(
     ),
     PeriodicSeamError,
 > {
-    use solidcore_convert::brep::{to_kernel, to_record};
+    use solidcore_convert::brep::{to_kernel_enclosing_first, to_record};
     use solidcore_record::brep::Loop;
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -122,8 +122,8 @@ pub fn complete_periodic_seams_noted(
         return Ok((None, None));
     }
     let mut kernel = solidcore::Kernel::default();
-    let (mut body, order) =
-        to_kernel(&mut kernel, record, true).map_err(PeriodicSeamError::Conversion)?;
+    let (mut body, order) = to_kernel_enclosing_first(&mut kernel, record, true)
+        .map_err(PeriodicSeamError::Conversion)?;
     let mut origins: BTreeMap<_, _> = order
         .faces
         .iter()
@@ -195,6 +195,7 @@ pub fn complete_periodic_seams_noted(
 /// record's checks, which allow a millionth, yet a reader that asks for the trim over exactly
 /// the edge's interval finds it starts after it.
 pub(crate) fn snap_trim_ends(record: &mut solidcore_record::brep::Brep) {
+    use solidcore::eval::pcurve::snap_end_knots;
     use solidcore_record::brep::{Curve2, Loop};
     const ROUNDING: f64 = 1e-9;
     let intervals: Vec<[f64; 2]> = record.edges.iter().map(|e| e.interval).collect();
@@ -205,9 +206,14 @@ pub(crate) fn snap_trim_ends(record: &mut solidcore_record::brep::Brep) {
                 let Some(&[lo, hi]) = intervals.get(u.edge as usize) else {
                     continue;
                 };
-                let (Curve2::Spline { knots, .. } | Curve2::RationalSpline { knots, .. }) =
-                    &mut u.pcurve;
-                solidcore::eval::pcurve::snap_end_knots(knots, [lo, hi], ROUNDING);
+                match &mut u.pcurve {
+                    Curve2::Spline { knots, points } => {
+                        snap_end_knots(knots, points, [lo, hi], ROUNDING);
+                    }
+                    Curve2::RationalSpline { knots, homogeneous } => {
+                        snap_end_knots(knots, homogeneous, [lo, hi], ROUNDING);
+                    }
+                }
             }
         }
     }
@@ -515,19 +521,31 @@ pub fn surface_points(surface: &Surface, uvs: &[[f64; 2]]) -> Option<Vec<[f64; 3
         .collect()
 }
 
-/// The point of pcurve `c` at `t` and its first derivative there (`None` outside its interval or
-/// for a malformed record) ([`solidcore::eval::pcurve::eval_d1`]).
-#[must_use]
-pub fn eval_d1(c: &Curve2, t: f64) -> Option<([f64; 2], [f64; 2])> {
-    k::eval_d1(&solidcore_convert::curve2(c), t)
-}
+/// A pcurve converted once, for the flux of a field through its face: the pieces it is
+/// integrated over and its points with their first derivatives, read many times each.
+pub struct FluxPcurve(solidcore::eval::Curve2);
 
-/// The pieces of pcurve `c`'s interval that the flux of a field through its face is integrated
-/// over, a Gauss rule on each: one or two to each knot span, at most 64 (`None` for a malformed
-/// record) ([`solidcore::eval::pcurve::flux_pieces`]).
-#[must_use]
-pub fn flux_pieces(c: &Curve2) -> Option<Vec<[f64; 2]>> {
-    k::flux_pieces(&solidcore_convert::curve2(c))
+impl FluxPcurve {
+    /// Pcurve `c` as the kernel's value.
+    #[must_use]
+    pub fn new(c: &Curve2) -> Self {
+        Self(solidcore_convert::curve2(c))
+    }
+
+    /// The pieces of the pcurve's interval that the flux of a field through its face is
+    /// integrated over, a Gauss rule on each: one or two to each knot span, at most 64 (`None`
+    /// for a malformed record) ([`solidcore::eval::pcurve::flux_pieces`]).
+    #[must_use]
+    pub fn pieces(&self) -> Option<Vec<[f64; 2]>> {
+        k::flux_pieces(&self.0)
+    }
+
+    /// The point of the pcurve at `t` and its first derivative there (`None` outside its
+    /// interval or for a malformed record) ([`solidcore::eval::pcurve::eval_d1`]).
+    #[must_use]
+    pub fn eval_d1(&self, t: f64) -> Option<([f64; 2], [f64; 2])> {
+        k::eval_d1(&self.0, t)
+    }
 }
 
 /// One use's records as the kernel's values.

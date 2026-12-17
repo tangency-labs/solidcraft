@@ -502,7 +502,11 @@ impl FilletSolver {
         c2_clean_ends(ops, &mut cx, &mut st)?;
 
         // :1955-2011 analytic fillet (WR-669, opt-in: the round's exact class instead)
-        let exact = if cx.k.fixes.fillet_exact_round_classes {
+        let conic = matches!(
+            ops.solver().fsg,
+            Some(super::p1::FilletSurfaceGenerator::Conic)
+        );
+        let exact = if conic || cx.k.fixes.fillet_exact_round_classes {
             c3_exact_by_class(ops, &mut cx, &mut st)?
         } else {
             c3_try_analytic(ops, &mut cx, &mut st)?
@@ -670,8 +674,9 @@ fn add_fillet_geom(ops: &mut dyn FilletSolverOps, id: FilletGeomId) {
 /// the section solve seeded there, where the longitude is undetermined, finds no section).
 /// There the step is taken to the surface in 3D, as the point of `base0` nearest the
 /// binormal's point stepped along it, solved from its UV point (as
-/// `FilletBrep::calc_join_section` finds a join's feet, #18826). Elsewhere the step is the
-/// fork's, as it is where the predicate cannot evaluate.
+/// `FilletBrep::calc_join_section` finds a join's feet, #18826), over `within` (the
+/// trace's extended domain of `base0`; its natural domain for `None`). Elsewhere the step
+/// is the fork's, as it is where the predicate cannot evaluate.
 ///
 /// # Errors
 ///
@@ -683,6 +688,7 @@ fn binormal_guess_point(
     base0: &Surface,
     t: f64,
     half: bool,
+    within: Option<&Extent2d>,
 ) -> Result<(Point3, Vec3)> {
     let eu0 = ops
         .solver()
@@ -703,7 +709,10 @@ fn binormal_guess_point(
         Err(_) => false,
     };
     let uv = if singular {
-        let domain = base0.natural_uv_domain_with_nurb(cx.k)?;
+        let domain = match within {
+            Some(domain) => *domain,
+            None => base0.natural_uv_domain_with_nurb(cx.k)?,
+        };
         let dropped = base0.drop_point::<NoObject>(
             cx.k,
             b.point + bin_vec,
@@ -902,7 +911,7 @@ fn c1_collect_points(
 
         // guess point: GetSurface(0) point nearest to the end of the binormal (half
         // the second offset) dropped onto pBaseSrf1; tangent in edgeuse direction
-        let (pnt, tangent) = binormal_guess_point(ops, cx, &st.base_surfaces[0], knot, true)?;
+        let (pnt, tangent) = binormal_guess_point(ops, cx, &st.base_surfaces[0], knot, true, None)?;
 
         // Build a SmTsectPnt for each to-be-filleted curve g1 points.
         let mut new_pnt = TsectPnt::new();
@@ -1862,13 +1871,6 @@ fn c2_edge_end_section(
 
     let end_param = if end == 0 { st.ivl.min() } else { st.ivl.max() };
     let base0 = st.base_surfaces[0].clone();
-    let (pnt, tangent) = binormal_guess_point(ops, cx, &base0, end_param, true)?;
-    // The section at the edge's end is in the plane through that end, square to the edge. The
-    // guess is a first-order step in the face's parameters: on a twisted patch (a loft's side,
-    // its rows fanning out) it lands far along the edge, and a plane through it is another
-    // section altogether.
-    let on_edge = st.edge_curve.evaluate_point(cx.k, end_param)?;
-    let pnt = pnt - tangent * ((pnt - on_edge).dot(tangent) / tangent.length_squared());
     // solved where the trace itself runs (its base surfaces' extended domains), or on the
     // faces' own surfaces
     let mut domain1 = st.base_surfaces[0].natural_uv_domain_if_built();
@@ -1879,6 +1881,16 @@ fn c2_edge_end_section(
         ops.solver()
             .setup_offset_extension(cx.k, &st.base_surfaces[1], &mut domain2)?;
     }
+    // at a pole the guess is dropped where the section is solved (#7859: the section square to
+    // an edge ending at a pole holds the meridian a quarter turn round, past a narrow face)
+    let within = on_extended.then_some(&domain1);
+    let (pnt, tangent) = binormal_guess_point(ops, cx, &base0, end_param, true, within)?;
+    // The section at the edge's end is in the plane through that end, square to the edge. The
+    // guess is a first-order step in the face's parameters: on a twisted patch (a loft's side,
+    // its rows fanning out) it lands far along the edge, and a plane through it is another
+    // section altogether.
+    let on_edge = st.edge_curve.evaluate_point(cx.k, end_param)?;
+    let pnt = pnt - tangent * ((pnt - on_edge).dot(tangent) / tangent.length_squared());
     let mut end_tsect = TsectPnt::new();
     match super::p3::find_fillet_tsect_pnt_in(
         ops,
@@ -2275,7 +2287,9 @@ fn c3_try_analytic(
     // WR-420 (fork addition): where the centre line collapses to a point, the corner
     // ball's patch
     let tsects = st.store.snapshot(cx.fillets, &st.tsect_pnts)?;
-    match FilletSolver::calc_sphere_fillet_geom(ops, cx.k, cx.target, cx.fillets, &tsects, None) {
+    match FilletSolver::calc_sphere_fillet_geom(
+        ops, cx.k, cx.target, cx.fillets, &tsects, None, None,
+    ) {
         Ok(()) => Ok(true),
         Err(e) if e.is_unported_or_cancelled() => Err(e),
         Err(_) => Ok(false),
@@ -2499,7 +2513,14 @@ fn c3_trace_start(
         }
     }
     if let Some(&end) = start_from {
-        if st.store.get(cx.fillets, end)?.point_type == IntersectionPointType::TangentPoint {
+        // Not upstream (#31207): the merged point of a degenerate corner, which
+        // `check_and_fix_degeneracy` marks SM_IP_SINGULARITY, is such a tangency too: the
+        // rails meet at the vertex there, so the offsets touch at the ball's centre and a
+        // trace toward it runs past it.
+        if matches!(
+            st.store.get(cx.fillets, end)?.point_type,
+            IntersectionPointType::TangentPoint | IntersectionPointType::Singularity
+        ) {
             st.tsect_pnts.reverse();
             st.trace.dir = -st.pv_end[1];
             st.trace.reverse_tracing = true;
@@ -3174,7 +3195,7 @@ fn c4_cusp_recovery(
         // Cross-sectional guess point from the surface offset (no 0.5 here, unlike
         // the G1-knot points)
         let [base1, base2] = &st.base_surfaces;
-        let (pt, tangent) = binormal_guess_point(ops, cx, base1, next_t, false)?;
+        let (pt, tangent) = binormal_guess_point(ops, cx, base1, next_t, false, None)?;
 
         // Adjust tracing direction
         st.trace.dir = tangent;
@@ -4377,7 +4398,7 @@ fn c6_compute_point_values(
 ) -> Result<()> {
     use super::p1::compute_uv_vectors;
     use crate::intersect::surface_intersector::p1::{IntersectionPointType, SrfIndex};
-    use crate::math::EFF_ZERO_SQ;
+    use crate::math::{EFF_ZERO_RAD, EFF_ZERO_SQ};
 
     // :3557 set the surface positions, tangents, normals and the tangent plane angle
     FilletSolver::compute_surface_values(k, ops, uv_values, point)?;
@@ -4388,8 +4409,15 @@ fn c6_compute_point_values(
         .cross(point.srf_norm(SrfIndex::Second))
         * curve_trace_direction;
 
-    // :3571 surfaces tangent to within tolerance
-    if point.crv_deriv().length_squared() < 10000.0 * EFF_ZERO_SQ {
+    // :3571 surfaces tangent to within tolerance. Not upstream (#31466): with a previous
+    // point, normals parallel to within `SM_EFF_ZERO_RAD` (the intersector's
+    // `start_parallel_tol_radians`) count too. Their cross product there is rounding
+    // noise, not the tangent: at a node, such as the start of a trace on a vertex where
+    // two faces touch, its direction is any between the crossing branches. The previous
+    // point's tangent and the finite differences along it pick the branch.
+    let tangent_within_tolerance = point.crv_deriv().length_squared() < 10000.0 * EFF_ZERO_SQ
+        || (previous.is_some() && point.tangent_plane_angle_rad < EFF_ZERO_RAD);
+    if tangent_within_tolerance {
         point.point_type = IntersectionPointType::TangentPoint;
         match previous {
             // use the previous point's curve tangent
@@ -5373,6 +5401,12 @@ impl crate::blend::fillet_intersector::FilletSolverOps for IntersectorSolver<'_>
     /// The solver's virtual `GetRadiusParameter` (the fork's 6eecf04).
     fn radius_parameter(&mut self, point: &TsectPnt) -> Option<f64> {
         self.ops.radius_parameter(point)
+    }
+
+    fn rail_base_surface(&self, rail: usize) -> Option<&Surface> {
+        offset_surface(&*self.ops, rail)
+            .ok()
+            .map(OffsetSurface::base_surface)
     }
 
     /// `GetSurface(rail)->Evaluate1stDerivatives(uv, TRUE, TRUE, ..)` on the solver's

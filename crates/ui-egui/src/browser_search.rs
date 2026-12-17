@@ -8,17 +8,28 @@
 //! same as the `browser.find` command's.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use egui::{Pos2, vec2};
 use serde_json::json;
 use solidcraft_engine::browser_find::{self, Kind, MAX_PATTERN_CHARS, Pattern, Search};
-use solidcraft_engine::doc::{Document, FeatureKind, ModelState};
+use solidcraft_engine::doc::ids::ObjectId;
+use solidcraft_engine::doc::{Document, FeatureKind, ModelState, WorldNames};
 use solidcraft_engine::{Sel, Session};
 
 use crate::SolveApp;
 use crate::ui_kit::{BackingTooltipExt as _, Item};
 use solidcraft_theme::Tokens;
+
+/// The group a found group's key names: the key is its id as text.
+fn group_key(key: &str) -> Option<ObjectId> {
+    key.parse().ok().map(ObjectId::numbered)
+}
+
+/// The canvas a found canvas's key names: the key is its id as text.
+fn canvas_key(key: &str) -> Option<ObjectId> {
+    key.parse::<u64>().ok().map(ObjectId::numbered)
+}
 
 /// The search, kept with the browser's state.
 #[derive(Default)]
@@ -75,6 +86,11 @@ impl BrowserSearch {
         self.closed.remove(key);
     }
 
+    /// Marks a row closed in this search (e.g. from Collapse All / Collapse Below while searching).
+    pub(crate) fn close(&mut self, key: &str) {
+        self.closed.insert(key.to_string());
+    }
+
     pub(crate) fn toggle_closed(&mut self, key: &str) {
         if !self.closed.remove(key) {
             self.closed.insert(key.to_string());
@@ -89,10 +105,11 @@ pub(crate) struct Hits {
     kinds: BTreeSet<Kind>,
     pattern: Option<Pattern>,
     /// What it looked through, as the browser's model keeps them (`browser_model`): the document,
-    /// the evaluated bodies, and the sketch being edited (that hides bodies removed later). Held,
-    /// so a change makes new ones; showing or hiding something changes none of them.
-    doc: Arc<Document>,
-    state: Arc<ModelState>,
+    /// the evaluated bodies, and the sketch being edited (that hides bodies removed later). Held
+    /// weakly: a change makes new ones, and a closed design's are freed. Showing or hiding
+    /// something changes none of them.
+    doc: Weak<Document>,
+    state: Weak<ModelState>,
     sketch: Option<u64>,
     pub(crate) search: Search,
     /// The matching rows of each placement (the design itself at the empty path): their keys
@@ -106,7 +123,10 @@ pub(crate) struct Hits {
     /// holds one): only those fold during a search.
     holds: HashSet<Vec<u64>>,
     joints: HashSet<u64>,
-    canvases: HashSet<u64>,
+    canvases: HashSet<ObjectId>,
+    features: HashMap<Vec<u64>, HashSet<u64>>,
+    /// Matching browser group ids of each placement, in Bodies, Sketches and Construction.
+    groups: HashMap<Vec<u64>, [HashSet<ObjectId>; 3]>,
 }
 
 fn folder_index(folder: &str) -> usize {
@@ -123,8 +143,8 @@ impl Hits {
             text,
             kinds,
             pattern,
-            doc: app.session.doc.clone(),
-            state: app.session.model.state(),
+            doc: Arc::downgrade(&app.session.doc),
+            state: Arc::downgrade(&app.session.model.state()),
             sketch: app.session.active_sketch,
             search: Search::default(),
             rows: HashMap::new(),
@@ -133,6 +153,8 @@ impl Hits {
             holds: HashSet::new(),
             joints: HashSet::new(),
             canvases: HashSet::new(),
+            features: HashMap::new(),
+            groups: HashMap::new(),
         };
         for f in &search.found {
             for depth in 1..=f.path.len() {
@@ -153,7 +175,25 @@ impl Hits {
                     continue;
                 }
                 Kind::Canvas => {
-                    hits.canvases.extend(f.key.parse::<u64>().ok());
+                    hits.canvases.extend(canvas_key(&f.key));
+                    continue;
+                }
+                Kind::Feature => {
+                    hits.holds.insert(f.path.clone());
+                    if let Ok(id) = f.key.parse::<u64>() {
+                        hits.features.entry(f.path.clone()).or_default().insert(id);
+                    }
+                    continue;
+                }
+                Kind::Group => {
+                    if let Some(id) = group_key(&f.key)
+                        && let Some(group) = app.session.doc.browser_group(id)
+                    {
+                        hits.holds.insert(f.path.clone());
+                        if let Some(ids) = hits.groups.entry(f.path.clone()).or_default().get_mut(folder_index(&group.folder)) {
+                            ids.insert(id);
+                        }
+                    }
                     continue;
                 }
                 Kind::Body => 0,
@@ -173,8 +213,8 @@ impl Hits {
         self.text == text
             && self.kinds == *kinds
             && self.sketch == app.session.active_sketch
-            && Arc::ptr_eq(&self.doc, &app.session.doc)
-            && Arc::ptr_eq(&self.state, &app.session.model.state())
+            && self.doc.ptr_eq(&Arc::downgrade(&app.session.doc))
+            && self.state.ptr_eq(&Arc::downgrade(&app.session.model.state()))
     }
 
     pub(crate) fn total(&self) -> usize {
@@ -193,9 +233,17 @@ impl Hits {
         self.rows.get(path).and_then(|f| f.get(folder_index(folder))).is_some_and(|keys| keys.contains(key))
     }
 
+    /// Is the group with `id` in a folder (bodies, sketches or construction) of the placement at
+    /// `path` a match?
+    pub(crate) fn group(&self, path: &[u64], folder: &str, id: ObjectId) -> bool {
+        self.groups.get(path).and_then(|f| f.get(folder_index(folder))).is_some_and(|ids| ids.contains(&id))
+    }
+
     /// Does the search list anything in this folder of the placement at `path`?
     pub(crate) fn folder(&self, path: &[u64], folder: &str) -> bool {
-        self.rows.get(path).and_then(|f| f.get(folder_index(folder))).is_some_and(|keys| !keys.is_empty())
+        let index = folder_index(folder);
+        self.rows.get(path).and_then(|f| f.get(index)).is_some_and(|keys| !keys.is_empty())
+            || self.groups.get(path).and_then(|f| f.get(index)).is_some_and(|ids| !ids.is_empty())
     }
 
     /// Is the placement at `path` listed: it matches, or holds a match?
@@ -217,17 +265,31 @@ impl Hits {
         self.search.found.iter().any(|f| matches!(&f.item, Some(Sel::Body { name }) if name == world))
     }
 
+    pub(crate) fn feature_ids(&self, path: &[u64]) -> Option<&HashSet<u64>> {
+        self.features.get(path)
+    }
+
     pub(crate) fn joint(&self, id: u64) -> bool {
         self.joints.contains(&id)
     }
 
-    pub(crate) fn canvas(&self, id: u64) -> bool {
+    pub(crate) fn canvas(&self, id: ObjectId) -> bool {
         self.canvases.contains(&id)
     }
 
-    /// Something Hide others can keep shown: a body, or a placement (with its bodies).
+    /// Something Hide others can keep shown: a body, a placement (with its bodies), or a bodies
+    /// group holding at least one body.
     fn shows_bodies(&self) -> bool {
-        self.search.found.iter().any(|f| matches!(f.kind, Kind::Body | Kind::Component))
+        let (Some(doc), Some(state)) = (self.doc.upgrade(), self.state.upgrade()) else { return false };
+        self.search.found.iter().any(|f| {
+            matches!(f.kind, Kind::Body | Kind::Component)
+                || (f.kind == Kind::Group
+                    && group_key(&f.key).is_some_and(|id| {
+                        doc.browser_groups
+                            .iter()
+                            .any(|g| g.folder == "bodies" && doc.group_within(g.id, id) && g.item_keys().any(|name| state.body(name).is_some()))
+                    }))
+        })
     }
 }
 
@@ -244,10 +306,14 @@ pub(crate) fn refresh(app: &mut SolveApp) {
         app.tree.search.closed.clear();
         return;
     }
-    // Another text or other kinds is another search: the rows it closed open again, and what Hide
-    // others did belongs to the search before.
-    if search.hits.as_ref().is_none_or(|h| h.text != search.text || h.kinds != search.kinds) {
+    // Another text is another search: the rows it closed open again. Ticking other kinds only
+    // narrows or widens the list, so the rows the user closed stay closed (#26338). What Hide
+    // others did belongs to the search before either change.
+    let (retyped, refiltered) = search.hits.as_ref().map_or((true, true), |h| (h.text != search.text, h.kinds != search.kinds));
+    if retyped {
         app.tree.search.closed.clear();
+    }
+    if retyped || refiltered {
         app.tree.search.hid = None;
     }
     let (text, kinds) = (app.tree.search.text.clone(), app.tree.search.kinds.clone());
@@ -265,6 +331,8 @@ fn kinds_present(app: &SolveApp) -> Vec<Kind> {
         Kind::Construction => doc.features.iter().any(|f| f.kind.is_construction()),
         Kind::Joint => !doc.assembly.joints.is_empty(),
         Kind::Canvas => !doc.canvases.is_empty(),
+        Kind::Feature => doc.features.iter().any(|f| !matches!(f.kind, FeatureKind::Sketch { .. }) && !f.kind.is_construction()),
+        Kind::Group => doc.browser_groups.iter().any(|g| matches!(g.folder.as_str(), "bodies" | "sketches" | "construction")),
     };
     Kind::ALL.into_iter().filter(|k| has(*k) || app.tree.search.kinds.contains(k)).collect()
 }
@@ -277,6 +345,8 @@ fn kind_label(kind: Kind) -> &'static str {
         Kind::Construction => tr!("ui.browser_search_construction"),
         Kind::Joint => tr!("ui.joints"),
         Kind::Canvas => tr!("ui.canvases"),
+        Kind::Feature => tr!("ui.features"),
+        Kind::Group => tr!("ui.browser_search_groups"),
     }
 }
 
@@ -489,20 +559,90 @@ fn nothing_found(app: &mut SolveApp, ui: &mut egui::Ui) {
     });
 }
 
-/// Select all: everything the search found (joints and canvases are picked in the tree).
+/// The design's names indexed for a placement (`WorldNames`, built from the session's current
+/// state) and that placement's path; `None` for the design itself.
+pub(crate) type Placed<'a> = Option<(&'a WorldNames<'a>, &'a [u64])>;
+
+/// World body names in a `bodies` browser group (and any nested subgroups) at `path`. `names` is
+/// one index of the design's names for every group a search found, built when a placement first
+/// needs it, not once per group.
+fn group_world_bodies<'a>(
+    session: &'a Session,
+    state: &'a ModelState,
+    names: &mut Option<WorldNames<'a>>,
+    id: ObjectId,
+    path: &[u64],
+) -> Vec<String> {
+    let names = (!path.is_empty()).then(|| &*names.get_or_insert_with(|| WorldNames::new(&session.doc, state)));
+    group_world_bodies_placed(session, state, id, names.map(|names| (names, path)))
+}
+
+/// The world body names in a `bodies` browser group (and any nested subgroups): at the placement
+/// `placed` gives, or in the design itself. `state` is the one `placed` was indexed from.
+pub(crate) fn group_world_bodies_placed(session: &Session, state: &ModelState, id: ObjectId, placed: Placed<'_>) -> Vec<String> {
+    let doc = &session.doc;
+    let mut out = Vec::new();
+    for g in doc.browser_groups.iter().filter(|g| g.folder == "bodies" && doc.group_within(g.id, id)) {
+        for name in g.item_keys() {
+            if state.body(name).is_some() && !session.body_removed_later(name) {
+                let world = placed.map_or_else(|| name.to_string(), |(names, path)| names.name(name, g.component, path));
+                out.push(world);
+            }
+        }
+    }
+    out
+}
+
+/// Select all: everything the search found (joints and canvases are picked in the tree; a matched
+/// group selects the items inside it).
 pub(crate) fn select_found(app: &mut SolveApp) {
     let Some(hits) = app.tree.search.hits() else { return };
     let mut items: Vec<Sel> = Vec::new();
     // A sketch or plane of a component is listed in every placement of it, as one item.
-    let (mut features, mut planes) = (HashSet::new(), HashSet::new());
+    let (mut bodies, mut features, mut planes) = (HashSet::new(), HashSet::new(), HashSet::new());
     let (mut joints, mut canvases) = (Vec::new(), Vec::new());
+    let state = app.session.model.state();
+    let mut names = None;
     for f in &hits.search.found {
         match &f.item {
+            Some(Sel::Body { name }) => {
+                if bodies.insert(name.clone()) {
+                    items.push(Sel::Body { name: name.clone() });
+                }
+            }
             Some(Sel::Feature { id }) if !features.insert(*id) => {}
-            Some(Sel::Plane { name }) if !planes.insert(name.clone()) => {}
+            Some(Sel::Plane { name, .. }) if !planes.insert(name.clone()) => {}
             Some(item) => items.push(item.clone()),
-            None if f.kind == Kind::Canvas => canvases.extend(f.key.parse::<u64>().ok()),
-            None => joints.extend(f.key.parse::<u64>().ok()),
+            None if f.kind == Kind::Canvas => canvases.extend(canvas_key(&f.key)),
+            None if f.kind == Kind::Joint => joints.extend(f.key.parse::<u64>().ok()),
+            None if f.kind == Kind::Group => {
+                if let Some(id) = group_key(&f.key) {
+                    for name in group_world_bodies(&app.session, &state, &mut names, id, &f.path) {
+                        if bodies.insert(name.clone()) {
+                            items.push(Sel::Body { name });
+                        }
+                    }
+                    let doc = &app.session.doc;
+                    let before_marker = doc.marker.unwrap_or(doc.features.len());
+                    for g in doc.browser_groups.iter().filter(|g| g.folder != "bodies" && doc.group_within(g.id, id)) {
+                        for key in g.item_keys() {
+                            let Ok(fid) = key.parse::<u64>() else { continue };
+                            let Some(feat) = doc.features.iter().take(before_marker).find(|feat| feat.id == fid) else { continue };
+                            if matches!(feat.kind, FeatureKind::Sketch { .. }) {
+                                if features.insert(fid) {
+                                    items.push(Sel::Feature { id: fid });
+                                }
+                            } else if feat.kind.is_construction() {
+                                let sel = browser_find::construction_sel(feat);
+                                if !matches!(&sel, Sel::Plane { name, .. } if !planes.insert(name.clone())) && !items.contains(&sel) {
+                                    items.push(sel);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            None => {}
         }
     }
     app.tree.picked_components.clear();
@@ -511,15 +651,22 @@ pub(crate) fn select_found(app: &mut SolveApp) {
     app.tree.picked_joints = joints;
 }
 
-/// Hide others: only the bodies the search found, and the bodies of the placements it found,
-/// stay shown (the browser's Isolate, on what was found).
+/// Hide others: only the bodies the search found, and the bodies of the placements and body groups
+/// it found, stay shown (the browser's Isolate, on what was found).
 pub(crate) fn hide_others(app: &mut SolveApp) {
     let Some(hits) = app.tree.search.hits().filter(|h| h.search.complete()) else { return };
     let mut keep: Vec<String> = Vec::new();
+    let state = app.session.model.state();
+    let mut names = None;
     for f in &hits.search.found {
         match (&f.kind, &f.item) {
             (Kind::Body, Some(Sel::Body { name })) => keep.push(name.clone()),
             (Kind::Component, _) => keep.extend(app.session.occurrence_bodies(&f.path, true).unwrap_or_default()),
+            (Kind::Group, _) => {
+                if let Some(id) = group_key(&f.key) {
+                    keep.extend(group_world_bodies(&app.session, &state, &mut names, id, &f.path));
+                }
+            }
             _ => {}
         }
     }

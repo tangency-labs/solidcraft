@@ -123,8 +123,8 @@ fn a_tag_too_small_for_its_revision_says_the_side_that_holds_it() {
     assert!(drawn(&tag([50.0, 50.0], side - 0.1), "C").why.is_some(), "{side} is the least that holds it");
     let empty = drawn(&tag([50.0, 50.0], 5.0), "");
     assert!(empty.why.is_none() && parts(&empty.group).1.is_empty() && parts(&empty.group).0.len() == 3);
-    // An unassigned code point: no font anywhere has a glyph for it.
-    let unset = drawn(&tag([50.0, 50.0], 10.0), "\u{378}");
+    // U+FFFF, a noncharacter no font maps: Unifont draws a box for unassigned code points (#26297).
+    let unset = drawn(&tag([50.0, 50.0], 10.0), "\u{FFFF}");
     assert!(unset.why.as_deref().is_some_and(|why| why.contains("no glyph")), "{:?}", unset.why);
 }
 

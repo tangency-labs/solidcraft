@@ -152,7 +152,7 @@ use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::surface::cone::Cone;
-use crate::surface::offset_surface::SS_UNKNOWN;
+use crate::surface::offset_surface::{closed_turn, SS_UNKNOWN};
 use crate::surface::sphere::Sphere;
 use crate::surface::surface::p1::evaluate_1st_derivatives;
 use crate::surface::surface::p2::drop_vectors;
@@ -203,7 +203,7 @@ fn as_sm_err(e: SolidError, op: &'static str) -> SolidError {
 /// processing status of a solver and of fillet geometries, vertices and edges.
 pub use crate::blend::fillet_geom::p1::FilStatus;
 
-/// `SmFilletSurfaceGeneratorType`; discriminants are the upstream values.
+/// `SmFilletSurfaceGeneratorType`; the original kinds keep their upstream values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FilletSurfaceGeneratorType {
     /// `SM_FSG_UNKNOWN`.
@@ -214,6 +214,8 @@ pub enum FilletSurfaceGeneratorType {
     Circular = 2,
     /// `SM_FSG_BLEND_CURVE`.
     BlendCurve = 3,
+    /// A tangent conic between two independently offset rails.
+    Conic = 4,
 }
 
 /// A fillet surface generator (`SmFilletSurfaceGenerator` and its derived classes):
@@ -225,6 +227,8 @@ pub enum FilletSurfaceGenerator {
     /// `SmLinearCrossSectionFSG`: a ruled surface (the generator has no members:
     /// [`LinearCrossSectionFsg`] of `blend.fillet_standard_solver_p1`).
     Linear,
+    /// A tangent conic between two independently offset rails.
+    Conic,
     /// `SmCircularCrossSectionFSG` (its members and `CreateSurfaceFromCurves`:
     /// [`CircularCrossSectionFsg`] of `blend.fillet_standard_solver_p1`).
     Circular(CircularCrossSectionFsg),
@@ -271,7 +275,7 @@ impl FilletSurfaceGenerator {
     pub const fn meets_its_faces_tangentially(&self) -> bool {
         match self {
             Self::Circular(g) => !g.mirror,
-            Self::GnSection(_) => true,
+            Self::GnSection(_) | Self::Conic => true,
             Self::Base | Self::Linear | Self::EiffelTower => false,
         }
     }
@@ -282,6 +286,7 @@ impl FilletSurfaceGenerator {
         match self {
             Self::Base | Self::EiffelTower => FilletSurfaceGeneratorType::Unknown,
             Self::Linear => FilletSurfaceGeneratorType::Linear,
+            Self::Conic => FilletSurfaceGeneratorType::Conic,
             Self::Circular(_) => FilletSurfaceGeneratorType::Circular,
             Self::GnSection(_) => FilletSurfaceGeneratorType::BlendCurve,
         }
@@ -343,6 +348,10 @@ impl FilletSurfaceGenerator {
                 crate::blend::fillet_custom_solver::EiffelTowerCrossSectionFsg::new()
                     .create_surface(k, approx_tol_3d, rail1, rail2, points)
             }
+            Self::Conic => Err(SolidError::Unsupported {
+                operation: "two-distance fillet",
+                reason: "the selected edge does not admit an exact conic blend",
+            }),
             // the ruled surface between the rails (SER)
             Self::Linear => LinearCrossSectionFsg.create_surface(rail1, rail2),
             Self::Circular(g) => g.create_surface(
@@ -471,6 +480,20 @@ impl FilletSurfaceGenerator {
                     Some(definition),
                 )?;
                 return Ok((Surface::from(s), kept));
+            }
+            // A collapsed contact between fitted B-spline supports needs a
+            // certified skin for the extensions used to trim those supports.
+            if solver_type == FilletSolverType::ConstRadius
+                && surfaces.iter().all(|s| {
+                    matches!(s.kind(), SurfaceKind::OffsetSurface(offset)
+                        if matches!(offset.base_surface().kind(), SurfaceKind::BSpline(_)))
+                })
+            {
+                if let Some([r, _]) = ball.radii.filter(|[a, b]| a == b && *a > approx_tol_3d) {
+                    return g
+                        .create_radius_checked_skin(k, approx_tol_3d, r, center, [rail1, rail2])
+                        .map(|skin| (Surface::from(skin), None));
+                }
             }
         }
         // (a chamfer between NURBS faces is its definition, the chord: #2486)
@@ -612,6 +635,7 @@ pub struct RolledEdge {
 
 /// The fillet solver base (`SmFilletSolver`).
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)] // upstream's independent SmBoolean members
 pub struct FilletSolver {
     /// `m_pEdgeuses`: the two radial edge uses of the sector being filleted.
     pub edgeuses: [Option<EdgeuseId>; 2],
@@ -655,6 +679,13 @@ pub struct FilletSolver {
     pub saved_offsets: [f64; 2],
     /// `m_dSurfaceExtensionFactor` (`0.5`).
     pub surface_extension_factor: f64,
+    /// Not upstream (#32020): the blend runs on past an end of its edge to where the blend of
+    /// the edge's chain from the other side meets it ([`FilletVertex::facing_end`]): a blend
+    /// revolved about an arc's axis then takes up to half of the turn its edge leaves open past
+    /// an end, not a quarter.
+    ///
+    /// [`FilletVertex::facing_end`]: crate::blend::fillet_geom::p1::FilletVertex::facing_end
+    pub extend_to_facing_end: bool,
     /// Fork `m_dTraceReach` (WR-609, `fixes.fillet_trace_reaches_rails`): how far (3D)
     /// the trace's base surface domains reach past their own at least, across the edge
     /// (`0` = by the extension factor alone; [`FilletSolver::domain_extension`]).
@@ -667,6 +698,9 @@ pub struct FilletSolver {
     /// [`FilletSolver::domain_extension`]), when a side edge leaves a corner vertex
     /// obliquely backward past the filleted edge's end.
     pub trace_reach_along: f64,
+    /// Contact curves of continued end faces, in the corresponding rail face's UV.
+    /// The two ends can have different seams. The target's trims keep their original bounds.
+    pub(crate) foot_trims: std::collections::BTreeMap<EdgeuseId, Curve>,
     /// `[surface][u, v]`, whether that parameter direction runs along the filleted edge
     /// (gets [`FilletSolver::trace_reach_along`]).
     pub trace_along: [[bool; 2]; 2],
@@ -718,6 +752,10 @@ pub struct FilletSolver {
     /// Not upstream (tangency-labs/solidcraft#21940): how the rail ends' feet on a closed base
     /// are named before the trace ([`RailEndNames`]).
     pub rail_end_names: RailEndNames,
+    /// Not upstream: the support plan of each end (0: the edge's start, 1: its end) where one
+    /// is kept (`FilletSession::plan_end_supports`).
+    pub(crate) end_plans:
+        [Option<crate::blend::fillet_executive::session::support_plan::EndPlan>; 2],
 }
 
 /// Not upstream (tangency-labs/solidcraft#21940): how [`FilletSolver`]'s rail ends' feet on a
@@ -789,9 +827,11 @@ impl FilletSolver {
             lent_rollover: None,
             saved_offsets: [0.0, 0.0],
             surface_extension_factor: 0.5,
+            extend_to_facing_end: false,
             trace_reach: 0.0,
             trace_across: [[true, true], [true, true]],
             trace_reach_along: 0.0,
+            foot_trims: std::collections::BTreeMap::new(),
             trace_along: [[false, false]; 2],
             conversion_tol: EFF_ZERO / 10.0,
             reverse_trim: false,
@@ -806,6 +846,7 @@ impl FilletSolver {
             rollover_proof: RolloverProof::AfterTrace,
             seam_domain: SeamDomain::Extended,
             rail_end_names: RailEndNames::TrimCurveSide,
+            end_plans: [None, None],
             chamfer: None,
             law_corner_pieces: Vec::new(),
         }
@@ -1449,9 +1490,23 @@ impl FilletSolver {
             size.y *= linear_extension_factor;
         }
 
+        // For a rolled edge support (`OffsetSurface(-r, pipe)`), the inner offset collapses
+        // the pipe onto the edge spine so the offset itself reports a singularity along the
+        // fan parameter across the whole domain; check the underlying pipe's singularity so
+        // extension along the spine is not suppressed.
+        let sing_surface = if self.rolled_edges.iter().any(Option::is_some) {
+            match surface.kind() {
+                SurfaceKind::OffsetSurface(o) => o.base_surface(),
+                _ => surface,
+            }
+        } else {
+            surface
+        };
+
         // process the min domain boundaries
         let min = domain.min;
-        let sing = singularity_status(surface.is_singularity(k, min, EFF_ZERO, false))?;
+        let sing = singularity_status(sing_surface.is_singularity(k, min, EFF_ZERO, false))?;
+        let mut at_pole = sing.singular;
         if !sing.singular {
             // when surface is not singular - extend the min domain boundary
             domain.add_point(Point2::new(min.x - size.x, min.y - size.y));
@@ -1469,7 +1524,8 @@ impl FilletSolver {
 
         // process the max domain boundaries
         let max = domain.max;
-        let sing = singularity_status(surface.is_singularity(k, max, EFF_ZERO, false))?;
+        let sing = singularity_status(sing_surface.is_singularity(k, max, EFF_ZERO, false))?;
+        at_pole |= sing.singular;
         if !sing.singular {
             domain.add_point(Point2::new(max.x + size.x, max.y + size.y));
         } else if sing.direction == SurfParamType::U {
@@ -1480,6 +1536,33 @@ impl FilletSolver {
             let mut new_max = domain.max;
             new_max.y += size.y;
             domain.add_point(new_max);
+        }
+
+        // Not the fork's (#7859): at a pole every meridian is within the trace's reach of it,
+        // and the section square to an edge ending there holds the meridian a quarter turn
+        // round from the edge's, which on a narrow face is far past its parameters (a
+        // 30-degree slice of a sphere: 60 degrees past). Round the axis a surface whose offset
+        // continues as itself is taken to its closed turn (`closed_turn`), each meridian once.
+        if at_pole {
+            if let Some(dirs) = closed_turn(k, surface)? {
+                for (dir, closed) in dirs.into_iter().enumerate() {
+                    if let Some((turn, true)) = closed {
+                        let (lo, hi) = if dir == 0 {
+                            (
+                                Point2::new(turn.min(), domain.min.y),
+                                Point2::new(turn.max(), domain.max.y),
+                            )
+                        } else {
+                            (
+                                Point2::new(domain.min.x, turn.min()),
+                                Point2::new(domain.max.x, turn.max()),
+                            )
+                        };
+                        domain.add_point(lo);
+                        domain.add_point(hi);
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -2419,6 +2502,25 @@ pub trait FilletSolverOps: AsFilletSolverOps {
         ))
     }
 
+    /// Not upstream: how fast the first rail's offset distance changes along the unknown that
+    /// [`FilletSolverOps::load_jacobian`] added last (it left `num_parameters` one past it), at
+    /// `x`, where that offset is a function of it: `Some((column, rate))`. The section-plane
+    /// row of [`FilletSphereSolveEnfo`] takes the first offset point's dependence on that
+    /// unknown from it. `None` (the default) for a solver whose offsets are no function of an
+    /// unknown.
+    ///
+    /// # Errors
+    ///
+    /// The solver's (a radius law that cannot be evaluated there).
+    fn first_offset_rate(
+        &mut self,
+        _k: &Kernel,
+        _x: &[f64],
+        _num_parameters: usize,
+    ) -> Result<Option<(usize, f64)>> {
+        Ok(None)
+    }
+
     /// `LoadInitialValues(rbDoSurf2Calcs, lRailIndex, crSurface1, lSurface1Index,
     /// rpSurface2, rlSurface2Index, rExtents, rPeriodicities, rGuessT)`: the base
     /// returns `SM_ERR` and touches nothing.
@@ -2861,6 +2963,15 @@ impl<'a> FilletSphereSolveEnfo<'a> {
         if let Some(j) = jacobian {
             set_j(j, 0, 0, self.plane_abc.dot(sduf))?;
             set_j(j, 0, 1, self.plane_abc.dot(sdvf))?;
+            // (not upstream) where the first offset follows an unknown (a variable radius's
+            // law parameter), so does its point: `sf` moves along the offset's unit normal at
+            // the offset's rate. Upstream's row leaves that column at zero, so the Newton step
+            // misses the plane by the radius's change: it converged slowly or not at all where
+            // the radius changes fast, and the trace crept on in small steps
+            if let Some((column, rate)) = self.solver.first_offset_rate(k, x, num_parameters)? {
+                let normal = sduf.cross(sdvf).unitize()?;
+                set_j(j, 0, column, self.plane_abc.dot(normal) * rate)?;
+            }
         }
 
         let mut found = false;
@@ -2885,6 +2996,8 @@ pub struct RailUvCurveIntersectEnfo<'a> {
     pub uv_curve: &'a Curve,
     /// `m_vInterval`.
     pub interval: Extent1d,
+    /// The end face's continued seam in the rail's UV chart beyond `interval`.
+    pub(crate) seam: Option<&'a Curve>,
     /// `m_lRailIndex`.
     pub rail_index: usize,
     solver: &'a mut dyn FilletSolverOps,
@@ -2902,6 +3015,7 @@ impl<'a> RailUvCurveIntersectEnfo<'a> {
         Self {
             uv_curve,
             interval,
+            seam: None,
             rail_index,
             solver,
         }
@@ -2924,7 +3038,12 @@ impl<'a> RailUvCurveIntersectEnfo<'a> {
         mut jacobian: Option<&mut Matrix>,
     ) -> Result<bool> {
         const OP_E: &str = "blend::fillet_solver::p1::RailUvCurveIntersectEnfo::evaluate";
-        let pv = self.uv_curve.evaluate(k, x_at(x, 0)?, 1, true, false)?;
+        let t = x_at(x, 0)?;
+        let curve = match self.seam {
+            Some(seam) if !self.interval.contains_value(t, 0.0) => seam,
+            _ => self.uv_curve,
+        };
+        let pv = curve.evaluate(k, t, 1, true, false)?;
         let p0 = pv
             .first()
             .copied()
