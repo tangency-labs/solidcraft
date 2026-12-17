@@ -1129,15 +1129,23 @@ impl Slicer {
     /// stalled folder delays the send's answer by that much at most.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn one_window_off(&self) -> Option<&'static str> {
+        // Measured on Windows only, with 3MF and STL sends alike (#22558): elsewhere which files
+        // open a new window is not known, so there is no note.
+        if !cfg!(target_os = "windows") {
+            return None;
+        }
         let (me, home) = (self.clone(), settings_home()?);
         within(SETTINGS_WAIT, move || me.one_window_off_in(&home))
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn one_window_off_in(&self, home: &Path) -> Option<&'static str> {
-        // A Flatpak keeps its settings in a folder of its own, so the user's settings folder may
-        // hold another installation's: say nothing rather than report the wrong one.
-        if self.command.first().is_some_and(|c| file_name(Path::new(c)) == "flatpak") {
+        // A Flatpak keeps its settings in a folder of its own, and `--datadir` points the slicer
+        // at another one, so the user's settings folder may hold another configuration's: say
+        // nothing rather than report the wrong one.
+        if self.command.first().is_some_and(|c| file_name(Path::new(c)) == "flatpak")
+            || self.command.iter().any(|a| a == "--datadir" || a.starts_with("--datadir="))
+        {
             return None;
         }
         let setting = self.target().one_window?;
@@ -1767,6 +1775,11 @@ mod tests {
         let flatpak = Slicer { command: vec!["flatpak".into(), "run".into(), "io.github.softfever.OrcaSlicer".into()], ..orca.clone() };
         assert_eq!(orca.one_window_off_in(&home), Some("Allow only one OrcaSlicer instance"));
         assert_eq!(flatpak.one_window_off_in(&home), None);
+        // So does a command that gives the slicer a data folder of its own, either spelling.
+        for datadir in [vec!["--datadir".to_string(), "/p/orca".into()], vec!["--datadir=/p/orca".into()]] {
+            let own = Slicer { command: [vec!["/x/prog".to_string()], datadir].concat(), ..orca.clone() };
+            assert_eq!(own.one_window_off_in(&home), None, "{:?}", own.command);
+        }
         // Neither is given a flag, with the setting off or on.
         assert_eq!(orca.args("/t/a.3mf", true), ["/t/a.3mf"]);
         assert_eq!(bambu.args("/t/a.3mf", true), ["/t/a.3mf"]);
