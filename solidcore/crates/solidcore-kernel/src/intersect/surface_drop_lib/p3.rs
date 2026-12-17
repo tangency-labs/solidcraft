@@ -1239,9 +1239,10 @@ fn knot_line_crossing(
 /// side, `Su` along a `v` side), however shallow (the domain flags call only a turn of 30
 /// degrees or more leaving or entering, and the fix-up of the flushed polygon moves the
 /// control points beside the knot onto the side whatever the angle). A derivative with none,
-/// to rounding, runs along the side. At a corner of the domain (two sides equally near) any
-/// derivative runs off one of them, as it does where the surface has no direction to run
-/// along (a pole).
+/// to rounding, runs along the side: the test is of the angle between the two, so no scale
+/// enters it, and a zero derivative (of the curve, or of the surface at a pole) is no
+/// direction and crosses nothing. At a corner of the domain (two sides equally near) any
+/// derivative runs off one of them.
 fn runs_across(k: &Kernel, surface: &Surface, start: &DropPt, domain: &Extent2d) -> Result<bool> {
     let at = start.uv_pd[0];
     let (_, su, sv) = surface.evaluate_1st_derivatives(k, at, true, true)?;
@@ -1257,7 +1258,7 @@ fn runs_across(k: &Kernel, surface: &Surface, start: &DropPt, domain: &Extent2d)
     };
     let t = start.crv_pd[1];
     let (t_len, a_len) = (t.length(), along.length());
-    Ok(a_len * t_len <= EFF_ZERO || t.cross(along).length() > EFF_ZERO * t_len * a_len)
+    Ok(t.cross(along).length() > EFF_ZERO * t_len * a_len)
 }
 
 /// Not upstream (#29195): whether the piece of the dropped curve a knot-line crossing at
@@ -5902,6 +5903,56 @@ mod tests {
             let p = uv.evaluate_point(&k, t).unwrap();
             let c = curve.evaluate_point(&k, t).unwrap();
             let s = surface.evaluate_point(&k, Point2::new(p.x, p.y)).unwrap();
+            if s.distance(c) > worst.0 {
+                worst = (s.distance(c), t);
+            }
+        }
+        assert!(worst.0 <= tol, "{} off the curve at {}", worst.0, worst.1);
+    }
+
+    /// A curve that runs exactly along the side `v = 0` and slows to a fifth of its speed at a
+    /// knot, on a surface whose `u` is rescaled so that `|Su| = 2^-19`: nothing runs across the
+    /// side whatever the parameters' scale, so the span after the knot takes the tangent ahead
+    /// (Otto's case). Kept at the incoming speed, its cubic runs back along itself.
+    #[test]
+    fn a_drop_slowing_along_the_side_of_a_rescaled_extrusion_takes_the_speed_ahead() {
+        use crate::surface::surf_of_extrusion::SurfOfExtrusion;
+        let k = Kernel::default();
+        // `|Su| = 2^-19` and curve speeds of `5 * 2^-22` then `2^-22`
+        let a = 524_288.0_f64;
+        let slow = 4_194_304.0_f64;
+        let points = [0.0, 3.0].map(|x| Point3::new(x, 0.0, 0.0));
+        let domain = Extent2d::from_bounds(0.0, 0.0, 3.0 * a, 2.0);
+        let mut extrusion = SurfOfExtrusion::new(
+            &k,
+            bezier_pieces(1, &points, &[0.0, 3.0 * a]),
+            Point3::ZERO,
+            Vec3::new(0.0, 0.0, 1.0),
+            domain,
+            false,
+        )
+        .unwrap();
+        extrusion.make_nurb(&k).unwrap();
+        let surface = Surface::from(extrusion);
+        let interval = Extent1d::from_min_max(0.0, 1.5 * slow);
+        let points = [0.0, 2.5, 3.0].map(|x| Point3::new(x, 0.0, 0.0));
+        let curve = bezier_pieces(1, &points, &[0.0, 0.5 * slow, 1.5 * slow]);
+        let tol = 1e-3;
+        let dropped = surface
+            .drop_curve::<NoObject>(&k, &domain, &curve, &interval, tol, true, None, true)
+            .unwrap();
+        assert_eq!(dropped.uv_curves.len(), 1, "{dropped:?}");
+        let uv = &dropped.uv_curves[0];
+        let mut worst = (0.0_f64, 0.0);
+        let mut last = 0.0_f64;
+        for i in 0..=30_000 {
+            let t = f64::from(i) * 5e-5 * slow;
+            let p = uv.evaluate_point(&k, t).unwrap();
+            let c = curve.evaluate_point(&k, t).unwrap();
+            let s = surface.evaluate_point(&k, Point2::new(p.x, p.y)).unwrap();
+            // the curve runs one way, and so does its trim
+            assert!(p.x >= last, "u runs back from {last} to {} at {t}", p.x);
+            last = p.x;
             if s.distance(c) > worst.0 {
                 worst = (s.distance(c), t);
             }
