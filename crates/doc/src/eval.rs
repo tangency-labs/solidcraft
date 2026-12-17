@@ -17428,6 +17428,44 @@ fn with_propagation_hint(e: DocError) -> DocError {
     }
 }
 
+/// How many moved picks [`with_moved_picks_hint`] lists; the others are counted.
+const MOVED_PICKS_SHOWN: usize = 5;
+
+/// The picks of a blend, each paired with the point on the edge it was carried to, that lie on no
+/// edge of `body`: an earlier change moved or removed the edge they were made for, and
+/// [`resolve_edges`] or the edge's name carried them to another one, which a failing blend can be
+/// refused for. A pick on an edge, or at the end of one, is not listed.
+fn moved_picks(body: &Body, picks: &[(Vec3, Vec3)]) -> Vec<(Vec3, Vec3)> {
+    let size = body.size();
+    let tight = (size * 2e-3).max(1e-3);
+    let on_an_edge = |p: Vec3| matches!(body.nearest_edge(p, (size * 1e-3).max(1e-3)), Ok(Some((_, d))) if d <= tight);
+    picks.iter().filter(|(pick, _)| !on_an_edge(*pick)).copied().collect()
+}
+
+/// A blend's refusal when some of its picks lie on no edge now ([`moved_picks`]): it names them and
+/// the edge each was carried to, since the refusal itself names no edge when each pick builds alone
+/// and only the set fails.
+fn with_moved_picks_hint(e: DocError, moved: &[(Vec3, Vec3)]) -> DocError {
+    if moved.is_empty() {
+        return e;
+    }
+    let at = |p: &Vec3| format!("({:.3}, {:.3}, {:.3})", p.x, p.y, p.z);
+    let list = moved.iter().take(MOVED_PICKS_SHOWN).map(|(p, q)| format!("{} went to the edge at {}", at(p), at(q))).collect::<Vec<_>>().join("; ");
+    let more = if moved.len() > MOVED_PICKS_SHOWN { format!(" and {} more", moved.len() - MOVED_PICKS_SHOWN) } else { String::new() };
+    let hint = format!(
+        " ({} pick(s) lie on no edge of the body now, as an earlier change moved or removed their edge, and were carried to the nearest one, \
+         which may be what fails: {list}{more}; pick those edges again, or remove the picks)",
+        moved.len()
+    );
+    match e {
+        DocError::Kernel(kernel::KernelError::TooLarge(m)) => DocError::Kernel(kernel::KernelError::TooLarge(m + &hint)),
+        DocError::Kernel(kernel::KernelError::Invalid(m)) => DocError::Kernel(kernel::KernelError::Invalid(m + &hint)),
+        DocError::Kernel(e @ (kernel::KernelError::Failed(_) | kernel::KernelError::Wrapper { .. })) => DocError::Kernel(e.failed_and(&hint)),
+        DocError::Invalid(m) => DocError::Invalid(m + &hint),
+        e => e,
+    }
+}
+
 /// Parses an edge coordinate reported in a blend failure message (`"at the edge at (x, y, z)"`).
 fn parse_edge_point(msg: &str) -> Option<Vec3> {
     const MARKER: &str = "at the edge at (";
@@ -34612,6 +34650,8 @@ fn eval_feature_kind(
                 _ => false,
             };
             let mut picks: Vec<(usize, Vec<Vec3>)> = Vec::with_capacity(groups.len());
+            // Each resolved pick: (body, the pick as saved, the point on the edge it was carried to).
+            let mut resolved_picks: Vec<(usize, Vec3, Vec3)> = Vec::new();
             // Per-edge radii: each resolved edge point, on its body, keyed (exactly) to its pick and
             // radius. The smooth-edge filter below only drops picks, so the keys survive it.
             let key = |ti: usize, p: &Vec3| (ti, [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]);
@@ -34648,6 +34688,7 @@ fn eval_feature_kind(
                         radius_of.insert(key(*ti, &p), (i, all.get(i).copied().unwrap_or(r)));
                     }
                 }
+                resolved_picks.extend(res.points.iter().filter_map(|&(i, q)| Some((*ti, edges.get(i)?.0, q))));
                 picks.push((*ti, res.points.into_iter().map(|(_, p)| p).collect()));
             }
             // Face picks retain their intent: cuts earlier in the timeline can add new
@@ -34760,6 +34801,8 @@ fn eval_feature_kind(
                 let started = now();
                 let (nb, used, tapered) = blend_body(vals, f, mb, &edges, r, each.as_deref(), &mut note).map_err(|e| {
                     let e = with_failing_edge_hint(e, vals, f, &mb.body, picked_edges, chain, r, each.is_some(), started.elapsed());
+                    let here: Vec<(Vec3, Vec3)> = resolved_picks.iter().filter(|(t, ..)| *t == ti).map(|&(_, p, q)| (p, q)).collect();
+                    let e = with_moved_picks_hint(e, &moved_picks(&mb.body, &here));
                     if propagated { with_propagation_hint(e) } else { e }
                 })?;
                 let mut group_notes = Vec::new();
@@ -37942,6 +37985,48 @@ mod chain_tests {
         let (alone, _) = build(&[Vec3::new(40.0, 0.0, 5.0)]);
         let error = alone.and_then(|r| r.error).unwrap_or_default();
         assert!(error.contains("is smooth"), "{error}");
+    }
+
+    /// A 40 × 40 × 10 plate chamfered 30 at two picks, one on its front top edge and one 1 mm off its
+    /// back top edge, which is where an edge an earlier change moved leaves a saved pick: the pick
+    /// is carried to the back edge. The chamfer is too large and is refused, and the refusal names
+    /// the pick that lies on no edge and the edge it went to, not only the size. A pick on its edge
+    /// is not named.
+    #[test]
+    fn a_refused_blend_names_the_picks_that_lie_on_no_edge_now() {
+        let build = |picks: Vec<Vec3>| {
+            let mut doc = Document::new("T");
+            let plate = FeatureKind::Box {
+                corner: crate::point_expr(Vec3::ZERO),
+                length: "40".into(),
+                width: "40".into(),
+                height: "10".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            };
+            doc.add_feature(plate, None).unwrap();
+            let chamfer = FeatureKind::Chamfer {
+                edges: picks.into_iter().map(crate::Position).collect(),
+                distance: "30".into(),
+                distance2: None,
+                angle: None,
+                flip: false,
+                body: None,
+                tangent_chain: false,
+            };
+            let last = doc.add_feature(chamfer, None).unwrap();
+            let mut m = Model::new();
+            m.evaluate(&doc);
+            m.result(last).and_then(|r| r.error.clone()).unwrap_or_default()
+        };
+        let error = build(vec![Vec3::new(20.0, 0.0, 10.0), Vec3::new(20.0, 39.0, 10.0)]);
+        assert!(error.contains("1 pick(s) lie on no edge of the body now"), "{error}");
+        assert!(error.contains("(20.000, 39.000, 10.000) went to the edge at (20.000, 40.000, 10.000)"), "{error}");
+        assert!(!error.contains("(20.000, 0.000, 10.000) went"), "{error}");
+        // Both picks on their edges: the refusal is the size's alone.
+        let error = build(vec![Vec3::new(20.0, 0.0, 10.0), Vec3::new(20.0, 40.0, 10.0)]);
+        assert!(!error.is_empty() && !error.contains("lie on no edge"), "{error}");
     }
 
     /// A 40 × 40 × 10 plate with a ball socket: a sphere of radius 3 cut from its front face
