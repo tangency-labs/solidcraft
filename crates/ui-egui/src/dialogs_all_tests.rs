@@ -6860,7 +6860,10 @@ mod fillet_groups {
         h.step(&json!({"drag": [[x + 14.0, y - 14.0], [x - 14.0, y + 14.0]]})).unwrap();
         h.frames(4);
         let now = grouped(&h);
-        assert!(now.len() >= 2 && now[0] == Some(0) && now[1..].iter().all(|g| *g == Some(1)), "the box put what it caught in the active group: {now:?}");
+        assert!(
+            now.len() >= 2 && now[0] == Some(0) && now[1..].iter().all(|g| *g == Some(1)),
+            "the box put what it caught in the active group: {now:?}"
+        );
         key(&mut h, "Z");
         assert_eq!(grouped(&h), vec![Some(0)], "the box is taken back, the front edge stays in the first group");
         let p = params(&h);
@@ -7201,7 +7204,9 @@ mod fillet_groups {
         on(&mut h, "A", [20.0, 30.0, 20.0]);
         let commands = apply_commands(&h.app, dialog(&h)).unwrap();
         assert_eq!(commands.len(), 2, "{commands:?}");
-        let of = |body: &str| commands.iter().find(|(_, p)| p["body"] == json!(body)).map(|(_, p)| p.clone()).unwrap_or_else(|| panic!("{body}: {commands:?}"));
+        let of = |body: &str| {
+            commands.iter().find(|(_, p)| p["body"] == json!(body)).map(|(_, p)| p.clone()).unwrap_or_else(|| panic!("{body}: {commands:?}"))
+        };
         let (a, b) = (of("A"), of("B"));
         assert_eq!(a["edge_radii"], json!(["2 mm", "2 mm", "5 mm"]), "{a}");
         assert_eq!(b["edge_radii"], json!(["2 mm", "5 mm"]), "{b}");

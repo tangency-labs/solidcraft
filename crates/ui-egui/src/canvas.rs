@@ -3034,9 +3034,10 @@ fn one_size_blend(d: &Dialog) -> bool {
 pub(crate) fn blend_drag_cap(app: &SolveApp, d: &Dialog) -> Option<f64> {
     let cap = one_size_blend(d).then(|| app.preview.largest_fit()).flatten().and_then(solidcraft_engine::kernel::BlendFit::length_mm)?;
     // With groups the refusal is about one group's edge: only that group's radius is capped.
-    let about = d.fillet_groups.on().then(|| {
-        crate::dialogs_fillet_groups::refused_group(d, &app.session, app.preview.error.as_deref().unwrap_or_default(), Some(cap))
-    });
+    let about = d
+        .fillet_groups
+        .on()
+        .then(|| crate::dialogs_fillet_groups::refused_group(d, &app.session, app.preview.error.as_deref().unwrap_or_default(), Some(cap)));
     about.is_none_or(|g| g == d.fillet_groups.active()).then_some(cap)
 }
 

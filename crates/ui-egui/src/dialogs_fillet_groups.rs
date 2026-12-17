@@ -301,7 +301,8 @@ pub(crate) fn refused_group(d: &Dialog, s: &Session, error: &str, fit_mm: Option
     }
     let Kind::Fillet { radius: first, .. } = &d.kind else { return groups.active() };
     let size = |g: usize| crate::length_input::eval(&s.doc, groups.radius(g, first), ValueKind::Length).ok().filter(|v| v.is_finite());
-    let over: Vec<(usize, f64)> = (0..groups.groups.len()).filter_map(|g| Some((g, size(g)?))).filter(|(_, v)| fit_mm.is_some_and(|f| *v > f)).collect();
+    let over: Vec<(usize, f64)> =
+        (0..groups.groups.len()).filter_map(|g| Some((g, size(g)?))).filter(|(_, v)| fit_mm.is_some_and(|f| *v > f)).collect();
     if over.iter().any(|(g, _)| *g == groups.active()) {
         return groups.active();
     }
