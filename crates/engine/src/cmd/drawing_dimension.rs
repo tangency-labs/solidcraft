@@ -1129,6 +1129,7 @@ fn outside_the_flat(s: &Session, drawing: &Drawing, view: u64, direction: Linear
     // The view's paper only scales and shifts its own axes.
     let factor = resolved.scale.value.factor();
     let offset = drawing.dimension_spacing().offset_mm;
+    Some(if high <= -low { high * factor + offset } else { low * factor - offset })
 }
 
 /// `set` made on dimension `id` of `d`, `targets` being a set's whole new list of targets when it
