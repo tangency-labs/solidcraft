@@ -416,8 +416,10 @@ fn a_catalogue_mass_is_refused_for_an_assembly_import() {
     let block = block_file(&dir);
     let frame = frame_file(&dir);
     let mut s = Session::default();
+    let before = (*s.doc).clone();
     let e = s.execute("file.insert_step", &json!({"path": frame, "catalogue_mass_kg": 3.0})).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(e.contains("catalogue_mass_kg is a part's mass"), "{e}");
+    assert_eq!(*s.doc, before, "refused import must leave the design unchanged");
     let flat = s.execute("file.insert_step", &json!({"path": frame, "flatten": true, "catalogue_mass_kg": 3.0})).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(flat["catalogue_mass_kg"], 3.0);
     let single = s.execute("file.insert_step", &json!({"path": block, "catalogue_mass_kg": 1.0})).unwrap_or_else(|e| panic!("{e}"));

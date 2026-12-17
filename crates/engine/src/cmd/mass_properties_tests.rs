@@ -915,3 +915,13 @@ fn a_replacing_mass_without_an_inertia_or_a_body_gives_its_rigid_group_no_partia
         assert!(g["mass"].get(key).is_none(), "{key}: {g}");
     }
 }
+
+#[test]
+fn overridden_rejects_an_anisotropic_non_psd_inertia_tensor_and_keeps_add_point_mass() {
+    let bad = solidcraft_doc::PhysicalOverride { mass: 1.0, com: None, inertia: Some([1e-4, 1e-4, 100.0, 2e-4, 0.0, 0.0]) };
+    assert!(super::overridden(&bad, solidcraft_doc::OverrideMode::Replace, None, &solidcraft_doc::IDENTITY, 1.0).is_none());
+    let point = solidcraft_doc::PhysicalOverride { mass: 1.5, com: Some([10.0, 0.0, 0.0]), inertia: None };
+    let added =
+        super::overridden(&point, solidcraft_doc::OverrideMode::Add, None, &solidcraft_doc::IDENTITY, 1.0).expect("Add point mass remains valid");
+    assert_eq!(added.inertia, Some([[0.0; 3]; 3]));
+}

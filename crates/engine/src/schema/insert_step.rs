@@ -154,6 +154,14 @@ fn catalogue_mass_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D:
 /// What `envelope` says when it is not `"box"`, as `insert_step` has it.
 pub(crate) const ENVELOPE_MESSAGE: &str = "`envelope` must be \"box\" (a box around the import, kept in its component and hidden) or null (none)";
 
+fn catalogue_mass_schema(_: &mut SchemaGenerator) -> Schema {
+    schemars::json_schema!({
+        "type": ["number", "null"],
+        "exclusiveMinimum": 0,
+        "exclusiveMaximum": 1e9,
+    })
+}
+
 /// `envelope`: `"box"`, `null` as left out, with the handler's message for anything else.
 fn envelope_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     match Value::deserialize(d)? {
@@ -297,7 +305,7 @@ pub struct InsertStepKeys {
     /// assembly import whose bodies sit in sub-components is refused (insert it with `flatten`, or
     /// set masses per part with `component.physical_override`).
     #[serde(default, deserialize_with = "catalogue_mass_key", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Option<f64>")]
+    #[schemars(schema_with = "catalogue_mass_schema")]
     pub catalogue_mass_kg: Option<f64>,
     /// With `split_to_files`: true (the default when splitting) keeps each linked assembly's
     /// components, as `component.insert_design` with `structure: true`. False puts every body of

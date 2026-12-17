@@ -1751,11 +1751,14 @@ fn set_catalogue_mass(s: &mut Session, out: &mut Value, mass: f64, cmd: &str) ->
     let component = out["component"].as_u64().ok_or_else(|| bad(cmd, "the import made no component to give a catalogue mass"))?;
     let holds_bodies = solidcraft_io::urdf::has_mass(&s.doc, &s.model.state(), component).map_err(|e| bad(cmd, e.to_string()))?;
     let has_subcomponents = out.get("subcomponents").and_then(Value::as_u64).is_some_and(|n| n > 0);
-    if has_subcomponents || !holds_bodies {
+    if has_subcomponents {
         return Err(bad(
             cmd,
             "catalogue_mass_kg is a part's mass: this import is an assembly whose bodies sit in its sub-components; insert it with flatten: true, or set masses per part with component.physical_override",
         ));
+    }
+    if !holds_bodies {
+        return Err(bad(cmd, "catalogue_mass_kg needs a closed solid with positive volume in this part; the import has no such body"));
     }
     let Some(c) = s.doc_mut().components.iter_mut().find(|c| c.id == component) else {
         return Err(bad(cmd, format!("no component `{component}`")));

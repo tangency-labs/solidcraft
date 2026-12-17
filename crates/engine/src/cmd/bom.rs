@@ -443,9 +443,14 @@ fn mass_notes(doc: &solidcraft_doc::Document) -> MassNotes {
         .collect()
 }
 
-/// What a row says of where its mass comes from: its first component that has something saved.
+/// What a row says of where its mass comes from: only when `row.mass` is known and every
+/// component in the row shares the same saved provenance.
 fn row_note<'a>(row: &Row, notes: &'a MassNotes) -> Option<&'a (Option<String>, Option<String>)> {
-    row.components.iter().find_map(|c| notes.get(c))
+    if !matches!(row.mass, Mass::Grams(_)) {
+        return None;
+    }
+    let first = notes.get(row.components.first()?)?;
+    row.components.iter().all(|c| notes.get(c) == Some(first)).then_some(first)
 }
 
 /// One row, `item` its item numbers from the top (`[2, 1]` reads 2.1), with its children in it when

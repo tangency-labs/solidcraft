@@ -1131,7 +1131,8 @@ pub struct PhysicalOverrideSaved {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub com: Option<[f64; 3]>,
     /// The inertia [xx, yy, zz, xy, xz, yz] about the centre of mass along the component's axes,
-    /// in kg m²; left out for the measured one scaled to the mass.
+    /// in kg m². When omitted: in `replace` mode, worked out from the bodies scaled to `mass`; in
+    /// `add` mode, the added mass is a point mass (zero inertia about its own centre).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inertia: Option<[f64; 6]>,
 }
@@ -2705,7 +2706,8 @@ pub struct PhysicalOverrideParams {
     #[serde(default)]
     pub com: Option<[f64; 3]>,
     /// Inertia about the centre of mass, kg m², along the component's axes: xx, yy, zz, xy, xz, yz.
-    /// Default: worked out from its bodies, scaled by the mass.
+    /// When omitted: in `replace` mode, worked out from the bodies scaled by `mass`; in `add`
+    /// mode, the added mass is a point mass (zero inertia about its own centre).
     #[serde(default)]
     pub inertia: Option<[f64; 6]>,
     /// `replace` (the default: the values stand for the component's own bodies) or `add` (they

@@ -818,6 +818,12 @@ fn parts(
             .and_then(|x| x.physical_note.as_ref())
             .and_then(|n| n.addition)
             .filter(PhysicalOverride::is_sane);
+        if addition.is_some() && physical_override.is_some() {
+            out.warnings.push(format!(
+                "the physical override of `{label}` has both a replacement and an addition: using the addition on top of the bodies, as mass reports do"
+            ));
+            physical_override = None;
+        }
         let mut part = Part { visual: None, collision: Vec::new(), color, masses, decals, physical_override, addition };
         if !visual.triangles.is_empty() {
             let bytes = stl_binary(&[visual], &label);

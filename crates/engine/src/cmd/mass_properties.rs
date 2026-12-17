@@ -236,7 +236,7 @@ pub struct MassOptions {
 /// ([`Document::mass_values_of`]).
 pub(crate) fn ignored_override(component: &str) -> String {
     format!(
-        "`{component}` keeps the components of its linked design, which are weighed on their own: its replacing mass override is left out, as it would count them twice. Give the mass to its parts here or in the linked design, or use mode add for what comes on top"
+        "`{component}` keeps the components of its linked design, which are weighed on their own: its replacing mass override is left out, as it would count them twice. Give the mass to its parts here, or use mode add for what comes on top (overrides inside the linked design affect reports run on that design)"
     )
 }
 
@@ -282,6 +282,9 @@ impl Session {
 /// `mass_scale` is the mass unit asked for in kg (1 for kg and kg·mm², 1000 for the g and g·mm² of
 /// `component.properties`); `computed` is in that unit too.
 pub(super) fn overridden(o: &PhysicalOverride, mode: OverrideMode, computed: Option<MassBody>, world: &Mat, mass_scale: f64) -> Option<MassBody> {
+    if o.inertia.is_some_and(|i| !solidcraft_doc::PhysicalOverride::inertia_is_sane(i)) {
+        return None;
+    }
     let center = match (o.com, computed) {
         (Some([x, y, z]), _) => apply_point(world, Vec3::new(x, y, z)),
         (None, Some(c)) => c.center,

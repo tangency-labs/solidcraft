@@ -456,8 +456,14 @@ pub(super) fn physical_override(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let reference = match p.get("reference") {
         None | Some(Value::Null) => None,
+        Some(Value::String(text)) if !PhysicalNote::reference_ok(text) => {
+            return Err(bad(
+                cmd,
+                format!("`reference` must be text of at most {} characters without control characters", PhysicalNote::MAX_REFERENCE_CHARS),
+            ));
+        }
         Some(Value::String(text)) if text.trim().is_empty() => None,
-        Some(Value::String(text)) if PhysicalNote::reference_ok(text) => Some(text.trim().to_string()),
+        Some(Value::String(text)) => Some(text.trim().to_string()),
         Some(_) => {
             return Err(bad(
                 cmd,
@@ -496,7 +502,7 @@ pub(super) fn physical_override(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(bad(
                     cmd,
                     format!(
-                        "{name} keeps the components of its linked design, each weighed by its own bodies: a replacing mass would count them twice. Give the mass to its parts (component.physical_override on each, or in the linked design), save what comes on top with mode add, or make it one component (component.link_mode with structure: false)"
+                        "{name} keeps the components of its linked design, each weighed by its own bodies: a replacing mass would count them twice. Give the mass to its parts here (component.physical_override on each; overrides in the linked design affect reports run on that design), save what comes on top with mode add, or make it one component (component.link_mode with structure: false)"
                     ),
                 ));
             }
@@ -887,7 +893,8 @@ fn measure_together(
         let mut changed = false;
         for (at, ((component, transform), bucket)) in active_placements.iter().zip(&mut by_placement).enumerate() {
             let Some((values, mode)) = records.get(component).copied().and_then(|c| doc.mass_values_of(c)) else { continue };
-            let own: Vec<MassBody> = bucket.iter().map(|(mass, center, spread)| MassBody { mass: *mass, center: *center, inertia: *spread }).collect();
+            let own: Vec<MassBody> =
+                bucket.iter().map(|(mass, center, spread)| MassBody { mass: *mass, center: *center, inertia: *spread }).collect();
             // Grams and g·mm², as every figure of this reply.
             let new = overridden(&values, mode, MassBody::combine(&own), transform, 1000.0)
                 .ok_or_else(|| bad(cmd, "mass override exceeds supported numeric range"))?;

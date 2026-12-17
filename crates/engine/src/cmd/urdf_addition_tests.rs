@@ -39,4 +39,21 @@ fn an_addition_weighs_the_bodies_plus_the_addition() {
     // A replacement is still a replacement.
     run(&mut s, "component.physical_override", json!({"component": "B", "mass": 4.0}));
     assert!((inertial_of(&s, "B").mass - 4.0).abs() < 1e-12);
+
+    // If a hand-edited file keeps both a replacement and an addition, URDF uses the addition
+    // (matching Component::mass_values) and emits a warning instead of combining both.
+    let mut mixed = two_cubes();
+    let base_mass = inertial_of(&mixed, "B").mass;
+    {
+        let comp = mixed.doc_mut().components.iter_mut().find(|c| c.name == "B").unwrap();
+        comp.physical_override = Some(solidcraft_doc::PhysicalOverride { mass: 4.0, com: None, inertia: None });
+        comp.physical_note = Some(solidcraft_doc::PhysicalNote {
+            addition: Some(solidcraft_doc::PhysicalOverride { mass: 0.5, com: None, inertia: None }),
+            ..solidcraft_doc::PhysicalNote::default()
+        });
+    }
+    let pkg = solidcraft_io::urdf(&mixed.doc, &mixed.doc.painted(&mixed.model.state()), "t", &UrdfOptions::default()).unwrap();
+    let b_link = pkg.model.links.iter().find(|l| l.name == "B").unwrap();
+    assert!((b_link.inertial.unwrap().mass - (base_mass + 0.5)).abs() < 1e-12);
+    assert!(pkg.warnings.iter().any(|w| w.contains("replacement and an addition")), "{:?}", pkg.warnings);
 }

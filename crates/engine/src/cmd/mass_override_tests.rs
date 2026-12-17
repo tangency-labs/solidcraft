@@ -553,4 +553,38 @@ fn the_new_parameters_are_in_the_published_schemas() {
         .unwrap();
         assert!(schema["properties"].get(key).is_some(), "{command} has no `{key}`: {schema}");
     }
+    let step_schema = serde_json::to_value(input_schema_for::<crate::schema::insert_step::InsertStepParams>().as_value()).unwrap();
+    assert_eq!(step_schema["properties"]["catalogue_mass_kg"]["exclusiveMinimum"], 0);
+    assert_eq!(step_schema["properties"]["catalogue_mass_kg"]["exclusiveMaximum"], 1e9);
+}
+
+#[test]
+fn mixed_provenance_bom_row_omits_misattributed_mass_source_and_reference() {
+    let mut s = Session::default();
+    let a = run(&mut s, "component.create", json!({"name": "Left"}))["component"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut s, "component.metadata.set", json!({"component": a, "part_number": "SHARED-PN"}));
+    run(&mut s, "component.physical_override", json!({"component": a, "mass": 1.0, "source": "catalogue", "reference": "Cat-A"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let b = run(&mut s, "component.create", json!({"name": "Right"}))["component"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0]}));
+    run(&mut s, "component.metadata.set", json!({"component": b, "part_number": "SHARED-PN"}));
+    // Differing mass -> mass_g is null, provenance must be omitted.
+    let bom = run(&mut s, "assembly.bom", json!({"mass": true, "apply_overrides": true}));
+    let row = &bom["rows"][0];
+    assert!(row["mass_g"].is_null(), "{row}");
+    assert!(row.get("mass_source").is_none() && row.get("mass_reference").is_none(), "{row}");
+
+    // Matching mass (1.0 kg), but different provenance (Right weighed vs Left catalogue) -> omitted.
+    run(&mut s, "component.physical_override", json!({"component": b, "mass": 1.0, "source": "weighed", "reference": "Scale-B"}));
+    let bom2 = run(&mut s, "assembly.bom", json!({"mass": true, "apply_overrides": true}));
+    let row2 = &bom2["rows"][0];
+    assert_eq!(row2["mass_g"], 1000.0, "{row2}");
+    assert!(row2.get("mass_source").is_none() && row2.get("mass_reference").is_none(), "{row2}");
+
+    // Same provenance on every component of the row -> reported.
+    run(&mut s, "component.physical_override", json!({"component": b, "mass": 1.0, "source": "catalogue", "reference": "Cat-A"}));
+    let bom3 = run(&mut s, "assembly.bom", json!({"mass": true, "apply_overrides": true}));
+    let row3 = &bom3["rows"][0];
+    assert_eq!((row3["mass_source"].clone(), row3["mass_reference"].clone()), (json!("catalogue"), json!("Cat-A")), "{row3}");
 }
