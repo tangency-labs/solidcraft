@@ -2029,7 +2029,7 @@ fn composer_model_button(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::
                 chat.model_search_open = false;
                 ui.data_mut(|d| d.remove::<bool>(just_opened_id));
             }
-            None if !just_opened && !egui::ComboBox::is_open(ui.ctx(), widget) => {
+            None if !just_opened && !egui::Popup::is_id_open(ui.ctx(), widget.with("popup")) => {
                 chat.model_search_open = false;
                 ui.data_mut(|d| d.remove::<bool>(just_opened_id));
             }
