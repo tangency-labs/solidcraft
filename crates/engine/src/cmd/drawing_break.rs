@@ -130,8 +130,7 @@ fn check_anchors(dimension: &Dimension, resolved: &Resolved, frame: &ViewFrame, 
     // line it crosses at a slant would be drawn turned, so the angle shown would not be the one
     // read. A line along the shortening axis only slides along itself.
     if matches!(dimension.kind, DimensionKind::Angle { .. }) {
-        for line in resolved.points.chunks_exact(2) {
-            let &[a, b] = line else { continue };
+        for &[a, b] in resolved.points.as_chunks::<2>().0 {
             let kept = solidcraft_feature_drawing::view_break::keeps_direction(frame, map, frame.to_paper(a), frame.to_paper(b))
                 .map_err(|why| bad(cmd, why.to_string()))?;
             if !kept {

@@ -337,8 +337,7 @@ pub fn paper_group(
     // A break that turns one of an angle's lines, crossing it at a slant, leaves no place to show
     // the angle it reads (#34337); adding either is refused, but the model can move under them.
     if let (DimensionKind::Angle { .. }, Some(map)) = (&dimension.kind, breaks) {
-        for line in resolved.points.chunks_exact(2) {
-            let &[a, b] = line else { continue };
+        for &[a, b] in resolved.points.as_chunks::<2>().0 {
             if !solidcraft_feature_drawing::view_break::keeps_direction(frame, map, frame.to_paper(a), frame.to_paper(b)).ok()? {
                 return None;
             }
