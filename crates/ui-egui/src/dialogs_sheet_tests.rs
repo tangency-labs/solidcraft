@@ -46,15 +46,43 @@ fn edit_flange_ui_shows_the_saved_two_edge_corner() {
         ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]})),
         ("sketch.finish", json!({})),
         ("sheet.flange", json!({"sketch": "Base"})),
-        ("sheet.flange", json!({"edges": [[50, 0, 2.5], [50, 60, 2.5], [100, 30, 2.5]], "height": 20, "name": "Walls"})),
-        ("sheet.flange", json!({"edges": [[0, 30, 2.5]], "height": 10, "name": "Later wall"})),
     ] {
         h.step(&json!({"call": "engine.execute", "params": {"command": command, "params": params}})).unwrap();
     }
+    let feature = h
+        .app
+        .session
+        .execute("sheet.flange", &json!({"edges": [[50, 0, 2.5], [50, 60, 2.5], [100, 30, 2.5]], "height": 20, "name": "Walls"}))
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    let state = h.app.session.model.state();
+    let sheet = &state.surface_sheets[0];
+    let body = state.body(&sheet.body).unwrap();
+    let mut corners = sheet
+        .corner_join_sources(body)
+        .into_iter()
+        .map(|sources| json!({"covering": sources[0], "covered": sources[1], "kind": "butt"}))
+        .collect::<Vec<_>>();
+    assert_eq!(corners.len(), 2);
+    corners.truncate(1);
+    h.app
+        .session
+        .execute(
+            "timeline.redefine",
+            &json!({
+                "feature": feature,
+                "command": "sheet.flange",
+                "params": {"edges": [[50, 0, 2.5], [50, 60, 2.5], [100, 30, 2.5]], "height": 20, "name": "Walls", "corners": corners}
+            }),
+        )
+        .unwrap();
+    h.app.session.execute("sheet.flange", &json!({"edges": [[0, 30, 2.5]], "height": 10, "name": "Later wall"})).unwrap();
     h.step(&json!({"call": "ui.editFeature", "params": {"feature": "Walls"}})).unwrap();
     h.frames(4);
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(commands[0].1["params"]["corners"].as_array().map(Vec::len), Some(1), "edit commands retain saved corners: {}", commands[0].1);
     assert!(crate::scenario::rect_of("dialog:card_header:Corner 1").is_some(), "edit redraw shows the first saved corner");
-    assert!(crate::scenario::rect_of("dialog:card_header:Corner 2").is_some(), "edit redraw shows the second saved corner");
 }
 
 /// A 100 x 60 base flange on XY (2.5 mm steel).
