@@ -436,10 +436,14 @@ fn skin_boundary_fit(
             | SolidError::OutOfFuel { .. }),
         ) => Err(e),
         Err(_) => {
-            cur.clone_from_slice(&cur0);
+            for (c, c0) in cur.iter_mut().zip(cur0) {
+                *c = c0;
+            }
             *opt = opt0;
             if let (Some(m), Some(m0)) = (maps.as_deref_mut(), maps0) {
-                m.clone_from_slice(&m0);
+                for (x, x0) in m.iter_mut().zip(m0) {
+                    *x = x0;
+                }
             }
             skin_boundary_fit_measured(cur, opt, maps, input, Chords::Homogeneous)
         }
