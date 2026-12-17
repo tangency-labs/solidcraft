@@ -1178,8 +1178,8 @@ fn picked_corner(s: &Session, picks: [Vec3; 2]) -> solidcraft_doc::Result<[solid
 /// picked as the sheet's face or the other faces are skipped (the sheet then hangs from a wall, so
 /// that wall bends to the floor rather than from it). So picking the outsides of the front and
 /// right walls, as the dialog does, in either order (the first pick covers), and joining them
-/// each way gives the same sheet; an overlap changes the metal. Joining the corner again butt
-/// puts back what the first join cut, as on the flanged plate.
+/// each way gives the same sheet; a butt or overlap changes the metal. Joining the corner again
+/// miter puts back what the first join cut, as on the flanged plate.
 #[test]
 fn a_converted_corner_joins_as_the_same_flanged_corner_does() {
     let t = TEST.thickness;
@@ -1193,18 +1193,18 @@ fn a_converted_corner_joins_as_the_same_flanged_corner_does() {
         run(s, "sheet.corner_join", params);
     };
     let butt = json!({"kind": "butt"});
+    let miter = json!({"kind": "miter"});
     for picks in [[front, right], [right, front]] {
-        for kind in [butt.clone(), json!({"kind": "partial_overlap", "overlap": t / 2.0}), json!({"kind": "full_overlap"})] {
+        for kind in [butt.clone(), miter.clone(), json!({"kind": "partial_overlap", "overlap": t / 2.0}), json!({"kind": "full_overlap"})] {
             let mut flanged = thickened_plate(t);
             run(&mut flanged, "sheet.flange", json!({"edges": [[50, 0, t], [100, 30, t]], "height": 20}));
             let open = body_volume(&flanged, "Plate");
             join(&mut flanged, "flanged", picks, &kind);
-            let overlaps = kind != butt;
-            assert_eq!((body_volume(&flanged, "Plate") - open).abs() > 1e-6, overlaps, "{kind}");
+            assert_eq!((body_volume(&flanged, "Plate") - open).abs() > 1e-6, kind != miter, "{kind}");
             let mut flanged_again = thickened_plate(t);
             run(&mut flanged_again, "sheet.flange", json!({"edges": [[50, 0, t], [100, 30, t]], "height": 20}));
             join(&mut flanged_again, "flanged", picks, &kind);
-            join(&mut flanged_again, "flanged", picks, &butt);
+            join(&mut flanged_again, "flanged", picks, &miter);
             for (how, faces) in [
                 ("its floor picked", json!({"face": [50, 30, 0]})),
                 ("its other faces skipped", json!({"skip": [[50, 30, 20], [50, 60, 10], [0, 30, 10]]})),
@@ -1220,8 +1220,8 @@ fn a_converted_corner_joins_as_the_same_flanged_corner_does() {
                 run(&mut boxed, "sheet.convert", convert);
                 join(&mut boxed, &what, picks, &kind);
                 same_sheet(&what, &mut flanged, &mut boxed, 1);
-                join(&mut boxed, &what, picks, &butt);
-                same_sheet(&format!("{what}, joined again butt"), &mut flanged_again, &mut boxed, 1);
+                join(&mut boxed, &what, picks, &miter);
+                same_sheet(&format!("{what}, joined again miter"), &mut flanged_again, &mut boxed, 1);
             }
         }
     }
