@@ -89,6 +89,16 @@ pub trait SurfaceAxes: Backend {
     fn axial_face_section(&self, body: &Self::Form, face: usize, plane: &Plane) -> Result<Option<Vec<AxialPiece>>, Self::Error>;
     /// [`SurfaceAxes::axial_face_section`], and a plane face too when its normal lies in `plane`.
     fn revolved_face_section(&self, body: &Self::Form, face: usize, plane: &Plane) -> Result<Option<Vec<AxialPiece>>, Self::Error>;
+    /// [`SurfaceAxes::revolved_face_section`] with, for each piece, the edge of `body` (an index
+    /// into its edges) each of its two ends `[start, end]` lies on: the one edge of the face the
+    /// plane crosses there. `None` for an end no single edge owns (a corner where two edges
+    /// meet, an end made by anything else, any end of a circle).
+    fn revolved_face_section_edges(
+        &self,
+        body: &Self::Form,
+        face: usize,
+        plane: &Plane,
+    ) -> Result<Option<Vec<(AxialPiece, [Option<usize>; 2])>>, Self::Error>;
     /// Gives the ends of `pieces`, the [`SurfaceAxes::revolved_face_section`]s of `body`'s faces
     /// by one plane, that lie within a few model tolerances of each other one shared point, in
     /// place. A mesh body moves nothing.

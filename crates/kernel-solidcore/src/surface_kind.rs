@@ -378,6 +378,23 @@ pub fn axial_face_section(b: &Body, face: usize, plane: &solidcore_record::Plane
 ///
 /// As [`axial_face_section`].
 pub fn revolved_face_section(b: &Body, face: usize, plane: &solidcore_record::Plane) -> Result<Option<Vec<AxialPiece>>> {
+    Ok(revolved_face_section_edges(b, face, plane)?.map(|found| found.into_iter().map(|(piece, _)| piece).collect()))
+}
+
+/// The edge of the body (an index into its record's edges) an end of a section piece lies on:
+/// the one edge of the face the plane crosses at that end. `None` for an end no single edge
+/// owns: where two edges of the face meet at a corner, one the plane crosses twice there, an end
+/// made by something else, and every end of a whole circle.
+pub type SectionEnd = Option<usize>;
+
+/// [`revolved_face_section`] with, for each piece, the edge each of its two ends lies on
+/// ([`SectionEnd`]), in the order `[start, end]`. A line or an arc has both ends; a circle has
+/// none. This is the one implementation of the section: [`revolved_face_section`] drops the edges.
+///
+/// # Errors
+///
+/// As [`revolved_face_section`].
+pub fn revolved_face_section_edges(b: &Body, face: usize, plane: &solidcore_record::Plane) -> Result<Option<Vec<(AxialPiece, [SectionEnd; 2])>>> {
     if b.is_mesh() {
         return Ok(None);
     }
@@ -391,18 +408,50 @@ pub fn revolved_face_section(b: &Body, face: usize, plane: &solidcore_record::Pl
     if !solidcore_ops::axial_section::holds_axis(&on, origin, normal, &corners, tol) {
         return Ok(None);
     }
-    let edges: Vec<&solidcore_record::brep::Edge> = face_edge_indices(b, face).into_iter().filter_map(|e| record.edges.get(e)).collect();
-    if edges.iter().any(|edge| matches!(edge.curve, Curve::SurfaceIntersection { .. })) {
+    if face_edge_indices(b, face).into_iter().filter_map(|e| record.edges.get(e)).any(|edge| matches!(edge.curve, Curve::SurfaceIntersection { .. }))
+    {
         return Ok(None);
     }
     let mut cuts = Vec::new();
-    for edge in edges {
+    // The record edge each cut was found on, in step with `cuts`.
+    let mut cut_edges: Vec<usize> = Vec::new();
+    for (index, edge) in face_edge_indices(b, face).into_iter().filter_map(|e| record.edges.get(e).map(|edge| (e, edge))) {
         let hits = solidcore_ops::curve::plane_crossings(edge.parameters(), edge.interval, plane)
             .map_err(|err| KernelError::Failed(format!("where an edge of face {face} crosses the sketch plane: {err}")))?;
+        cut_edges.extend(hits.iter().map(|_| index));
         cuts.extend(hits.into_iter().map(|p| arr(plane.to_world(p))));
     }
     let on_face = |[x, y, z]: [f64; 3]| b.point_lies_on_face(face, Vec3::new(x, y, z), tol).map(|found| found.is_some());
-    solidcore_ops::axial_section::axial_section(&on, origin, normal, &corners, tol, &cuts, on_face)
+    let Some(pieces) = solidcore_ops::axial_section::axial_section(&on, origin, normal, &corners, tol, &cuts, on_face)? else {
+        return Ok(None);
+    };
+    // An end belongs to the edge whose crossing it is, when exactly one edge has a crossing there.
+    let reach = SECTION_WELD * tol;
+    let owner = |end: [f64; 3]| {
+        let mut found: Option<usize> = None;
+        for (cut, edge) in cuts.iter().zip(&cut_edges) {
+            let apart = Vec3::new(cut[0], cut[1], cut[2]).dist(Vec3::new(end[0], end[1], end[2]));
+            if apart <= reach {
+                match found {
+                    Some(other) if other != *edge => return None,
+                    _ => found = Some(*edge),
+                }
+            }
+        }
+        found
+    };
+    Ok(Some(
+        pieces
+            .into_iter()
+            .map(|piece| {
+                let ends = match piece {
+                    AxialPiece::Line { start, end } | AxialPiece::Arc { start, end, .. } => [owner(start), owner(end)],
+                    AxialPiece::Circle { .. } => [None, None],
+                };
+                (piece, ends)
+            })
+            .collect(),
+    ))
 }
 
 /// How many model tolerances apart two ends of section pieces of one body may be and still be
@@ -810,6 +859,32 @@ mod tests {
             }
         }
         assert!(tori > 0 && others > 0, "{tori} tori, {others} other blends");
+    }
+
+    /// The section of a tube's wall by a plane through its axis has two ends, one on each rim, and
+    /// each end names the rim edge it lies on: two different edges of the wall, each shared with
+    /// one end face. `revolved_face_section` answers with the same pieces.
+    #[test]
+    fn each_end_of_a_wall_section_names_the_rim_edge_it_lies_on() {
+        let tube = crate::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 12.0).unwrap();
+        let plane = solidcore_record::Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
+        let wall = (0..tube.record().faces.len()).find(|f| matches!(face_surface(&tube, *f), Some(FaceSurface::Cylinder { .. }))).unwrap();
+        let found = revolved_face_section_edges(&tube, wall, &plane).unwrap().unwrap();
+        assert_eq!(found.len(), 2, "one line each side of the axis: {found:?}");
+        let plain = revolved_face_section(&tube, wall, &plane).unwrap().unwrap();
+        assert_eq!(plain, found.iter().map(|(p, _)| *p).collect::<Vec<_>>());
+        let wall_edges = face_edge_indices(&tube, wall);
+        for (piece, [a, b]) in &found {
+            let (Some(a), Some(b)) = (*a, *b) else { panic!("an end has no edge: {piece:?}") };
+            assert_ne!(a, b, "the two ends are on different rims");
+            for e in [a, b] {
+                assert!(wall_edges.contains(&e), "edge {e} bounds the wall");
+                let faces: Vec<usize> = (0..tube.record().faces.len()).filter(|f| *f != wall && face_edge_indices(&tube, *f).contains(&e)).collect();
+                assert_eq!(faces.len(), 1, "edge {e} is shared with one end face");
+            }
+        }
+        // The same edges for the same end on the other side of the axis.
+        assert_eq!(found[0].1.iter().collect::<std::collections::BTreeSet<_>>().len(), 2);
     }
 
     fn near(a: Option<Vec3>, b: Vec3) -> bool {
