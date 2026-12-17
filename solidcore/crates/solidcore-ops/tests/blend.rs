@@ -27191,7 +27191,7 @@ fn variable_sphere_rim_closed_chain() {
             let b = sphere.copy().unwrap();
             let e = edge_at(&b, [12.0, 16.0, 15.0]);
             if propagate {
-                solidcore_ops::blend::fillet_variable_chain_from(
+                fillet_variable_chain_from(
                     &b,
                     &[e],
                     [12.0, 16.0, 15.0],
