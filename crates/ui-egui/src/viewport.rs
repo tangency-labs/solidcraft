@@ -23551,7 +23551,7 @@ mod tests {
             }
             None => {
                 let n = std::env::var("SOLIDCRAFT_SCALE_ROW").ok().and_then(|v| v.parse().ok()).unwrap_or(3000);
-                h.app = Box::new(row_of_cylinders(n));
+                *h.app = row_of_cylinders(n);
             }
         }
         let st = h.app.session.world_state().unwrap();
