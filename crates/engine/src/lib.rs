@@ -2113,8 +2113,8 @@ impl SectionPlane {
 }
 
 /// Commands that only set values: given the values already there, they add no undo step.
-const SETS_A_VALUE: [&str; 6] =
-    ["parameters.change", "appearance.assign", "material.assign", "occurrence.ground", "body.collision", "component.physical_override"];
+const SETS_A_VALUE: [&str; 7] =
+    ["parameters.change", "appearance.assign", "material.assign", "occurrence.ground", "body.collision", "body.mass", "component.physical_override"];
 
 impl Session {
     /// The Section Analysis as an undo step keeps it.
@@ -5275,6 +5275,10 @@ impl Session {
                     self.doc_mut().triangle_edge_bodies.insert(copy.clone());
                     changed = true;
                 }
+                if self.doc.adds_mass(&copy) && !self.doc.adds_mass(&source) {
+                    self.doc_mut().massless_bodies.insert(copy.clone());
+                    changed = true;
+                }
                 if !self.doc.collision_shapes.contains_key(&copy)
                     && let Some(shape) = self.doc.collision_shapes.get(&source).copied()
                 {
@@ -8378,6 +8382,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         collision_shapes,
         edgeless_bodies,
         triangle_edge_bodies,
+        massless_bodies,
         user_materials,
         appearances,
         body_components,
@@ -8448,6 +8453,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *collision_shapes == b.collision_shapes
         && *edgeless_bodies == b.edgeless_bodies
         && *triangle_edge_bodies == b.triangle_edge_bodies
+        && *massless_bodies == b.massless_bodies
         && *user_materials == b.user_materials
         && *appearances == b.appearances
         && *body_components == b.body_components
