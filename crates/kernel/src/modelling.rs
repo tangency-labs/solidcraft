@@ -281,6 +281,8 @@ fn held_mirror_symmetric(parts: &[&Body], origin: Vec3, normal: Vec3) -> Option<
 /// # Errors
 /// The kernel's refusal (a result its check refuses).
 pub fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
+    // What an earlier boolean left unread is not this one's, whichever kernel runs it.
+    let _ = take_empty_near_coincident();
     if let Some(made) = held_boolean(a, b, op) {
         return made;
     }
