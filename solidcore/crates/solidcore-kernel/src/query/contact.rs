@@ -28,11 +28,13 @@
 //! other: a point of each boundary is classified in the other body, `Yes` when one is
 //! inside its material, `No` when both are outside. A classification on the other's boundary
 //! or not decided is no answer, and neither is a bracket that still straddles `tol` when
-//! the pairs reach [`MAX_PAIRS`]: [`Verdict::Undecided`], with the bracket, which names
-//! the size that would decide.
+//! the pairs reach [`MAX_CONTACT_PAIRS`]: [`Verdict::Undecided`], with the bracket, which
+//! names the size that would decide. A distance within rounding of `tol` never decides, so
+//! the limit is what ends the search there.
 //!
 //! Deviations: none (no upstream counterpart). No recursion: the pairs wait on a heap.
 
+use crate::blend::fillet_section::interval::Ivl;
 use crate::math::det;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
@@ -66,8 +68,12 @@ use crate::{EntityRef, Result, SolidError};
 
 const OP: &str = "query::contact::meets";
 
-/// The most piece pairs made for one answer.
+/// The most piece pairs made for a distance-reporting answer.
 pub const MAX_PAIRS: usize = 1 << 16;
+
+/// The most piece pairs made for one contact answer: more than a distance gets, as faces
+/// close beside each other need finer pieces before the clearance is decided.
+pub const MAX_CONTACT_PAIRS: usize = 1 << 18;
 
 /// The times a witness is moved to the other surface's closest point and back.
 const PROJECTIONS: usize = 6;
@@ -98,6 +104,7 @@ struct FacePieces {
     /// The boxes of its own UV trim curves `[u0, u1, v0, v1]`; `None` when a trim curve or
     /// its box is missing (then no piece is dropped).
     trims: Option<Vec<[f64; 4]>>,
+    planar_box: Option<([f64; 3], [f64; 3])>,
 }
 
 /// A body made ready for contact tests: its faces' pieces about a common point.
@@ -296,6 +303,98 @@ pub(crate) fn trim_boxes(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Vec<[
     Ok(Some(out))
 }
 
+/// A linear coordinate on a bounded planar face attains its extrema on the trim
+/// boundary. Map each trim's certified hull points through the affine plane before
+/// boxing them: boxing in UV first would lose the correlation along diagonal trims.
+fn planar_trim_box(
+    b: &Brep,
+    f: FaceId,
+    surface: &Surface,
+    origin: Point3,
+) -> Result<Option<([f64; 3], [f64; 3])>> {
+    let SurfaceKind::Plane(plane) = surface.kind() else {
+        return Ok(None);
+    };
+    let Some(fu) = b.face(f)?.faceuse else {
+        return Ok(None);
+    };
+    let at = plane.position();
+    let scale = plane.uv_scale();
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    let mut any = false;
+    for lu in eu1::faceuse_loopuses(b, fu, false, None)? {
+        for eu in loopuse::edgeuses(b, lu, None, None)? {
+            let Some(c) = eu1::uv_trim_curve(b, eu)?.0 else {
+                return Ok(None);
+            };
+            // UV NURBS carry the 2D NOZ sentinel, so the 3D hull helper cannot
+            // read them. Their positive-weight Euclidean control points still
+            // enclose the curve; divide each coordinate outward before mapping.
+            let points = if let Some(net) = c.b_spline_base().and_then(|base| base.gw_nurb()) {
+                let mut points = Vec::new();
+                for q in net.cpts() {
+                    let w = if q.w == crate::nurbs::math::NOW {
+                        1.0
+                    } else {
+                        q.w
+                    };
+                    if !(w.is_finite() && w > 0.0 && q.x.is_finite() && q.y.is_finite()) {
+                        return Ok(None);
+                    }
+                    points.push((
+                        Ivl::from(q.x).div_ulp(Ivl::from(w)),
+                        Ivl::from(q.y).div_ulp(Ivl::from(w)),
+                    ));
+                }
+                points
+            } else if let Some(points) = c.piece_hull_points(&c.natural_interval()) {
+                let mut hull = Vec::new();
+                for (p, error) in points {
+                    if !(error.is_finite() && error >= 0.0) {
+                        return Ok(None);
+                    }
+                    let e = Ivl {
+                        lo: -error,
+                        hi: error,
+                    };
+                    hull.push((Ivl::from(p.x).add_ulp(e), Ivl::from(p.y).add_ulp(e)));
+                }
+                hull
+            } else {
+                return Ok(None);
+            };
+            if points.is_empty() {
+                return Ok(None);
+            }
+            for (u, v) in points {
+                let u = u.mul_ulp(Ivl::from(scale.x));
+                let v = v.mul_ulp(Ivl::from(scale.y));
+                for (((((l, h), o), p), x), y) in lo
+                    .iter_mut()
+                    .zip(&mut hi)
+                    .zip(at.origin().to_array())
+                    .zip(origin.to_array())
+                    .zip(at.x_axis().to_array())
+                    .zip(at.y_axis().to_array())
+                {
+                    let q = Ivl::from(o)
+                        .sub_ulp(Ivl::from(p))
+                        .add_ulp(u.mul_ulp(Ivl::from(x)))
+                        .add_ulp(v.mul_ulp(Ivl::from(y)));
+                    if !q.is_finite() {
+                        return Ok(None);
+                    }
+                    *l = l.min(q.lo);
+                    *h = h.max(q.hi);
+                }
+                any = true;
+            }
+        }
+    }
+    Ok(any.then_some((lo, hi)))
+}
+
 impl Prepared {
     /// Body `b`'s faces' pieces about `origin`.
     ///
@@ -314,7 +413,9 @@ impl Prepared {
                 .clone();
             let (pieces, slack) = pieces_about(k, &surface, Some(&face.uv_domain), origin)?;
             let trims = trim_boxes(k, b, f)?;
+            let planar_box = planar_trim_box(b, f, &surface, origin)?;
             faces.push(FacePieces {
+                planar_box,
                 face: f,
                 surface,
                 slack,
@@ -344,8 +445,18 @@ impl Prepared {
 /// witness's, when there is one), the gap between their hulls' extents
 /// ([`Piece::extent_along`]), each rounded down. The axis steers which bound is tight, never
 /// whether either holds: any direction separates the hulls by at most their distance.
-fn pair_lower(a: &Piece, b: &Piece, axis: Option<[f64; 3]>) -> Result<f64> {
-    let by_box = boxes_apart(a.widened_box()?, b.widened_box()?);
+fn pair_lower(
+    a: &Piece,
+    b: &Piece,
+    axis: Option<[f64; 3]>,
+    fa: &FacePieces,
+    fb: &FacePieces,
+) -> Result<f64> {
+    let by_box =
+        boxes_apart(a.widened_box()?, b.widened_box()?).max(match (fa.planar_box, fb.planar_box) {
+            (Some(a), Some(b)) => boxes_apart(a, b),
+            _ => 0.0,
+        });
     let Some(u) = axis else {
         return Ok(by_box);
     };
@@ -485,7 +596,7 @@ fn closest_on(
 }
 
 /// The bracket between `a` and `b` (as [`Prepared`]), refined until `stop` says done or the
-/// pairs reach [`MAX_PAIRS`]: `stop(lower, upper)`.
+/// pairs reach `limit`: `stop(lower, upper)`. Cancellation is checked on every iteration.
 fn bracket(
     k: &Kernel,
     a: &mut Brep,
@@ -493,6 +604,7 @@ fn bracket(
     b: &mut Brep,
     pb: &Prepared,
     seed: f64,
+    limit: usize,
     stop: &dyn Fn(f64, f64) -> bool,
 ) -> Result<(f64, f64, Option<[Point3; 2]>, bool)> {
     let mut heap = BinaryHeap::new();
@@ -502,13 +614,13 @@ fn bracket(
         for (ib, fb) in pb.faces.iter().enumerate() {
             for x in &fa.pieces {
                 for y in &fb.pieces {
-                    if made >= MAX_PAIRS {
+                    if made >= limit {
                         return Ok((0.0, f64::INFINITY, None, false));
                     }
                     if made.trailing_zeros() >= 8 {
                         k.check_cancelled(OP)?;
                     }
-                    let lower = (pair_lower(x, y, None)? - fa.slack - fb.slack).max(0.0);
+                    let lower = (pair_lower(x, y, None, fa, fb)? - fa.slack - fb.slack).max(0.0);
                     heap.push(Pair {
                         lower,
                         a: (ia, x.clone()),
@@ -544,15 +656,32 @@ fn bracket(
     }
     loop {
         k.check_cancelled(OP)?;
-        let Some(pair) = heap.pop() else {
+        let Some(mut pair) = heap.pop() else {
             // every piece proved off its face: no boundary is there to bound
             return Ok((f64::INFINITY, upper, witness, true));
         };
+        // A witness found after this pair was queued can separate its hulls without
+        // subdividing them. Requeue the tightened bound so the heap still exposes the
+        // global minimum; never use one pair's bound as the whole boundary's bound.
+        let (Some(fa), Some(fb)) = (pa.faces.get(pair.a.0), pb.faces.get(pair.b.0)) else {
+            return Err(SolidError::invalid_input(
+                OP,
+                "a contact pair without its prepared faces",
+            ));
+        };
+        let axis = witness.map(|[p, q]: [Point3; 2]| [q.x - p.x, q.y - p.y, q.z - p.z]);
+        let tightened =
+            (pair_lower(&pair.a.1, &pair.b.1, axis, fa, fb)? - fa.slack - fb.slack).max(pair.lower);
+        if tightened > pair.lower {
+            pair.lower = tightened;
+            heap.push(pair);
+            continue;
+        }
         let lower = pair.lower.min(upper);
         if stop(lower, upper) {
             return Ok((lower, upper, witness, true));
         }
-        if made >= MAX_PAIRS {
+        if made >= limit {
             return Ok((lower, upper, witness, false));
         }
         let (ia, x) = &pair.a;
@@ -592,7 +721,7 @@ fn bracket(
                 continue;
             }
             let (qa, qb) = if split_a { (&q, keep) } else { (keep, &q) };
-            let lower = (pair_lower(qa, qb, axis)? - fa.slack - fb.slack).max(0.0);
+            let lower = (pair_lower(qa, qb, axis, fa, fb)? - fa.slack - fb.slack).max(pair.lower);
             heap.push(Pair {
                 lower,
                 a: (*ia, qa.clone()),
@@ -764,7 +893,7 @@ pub fn meets_prepared(
     }
     let pb = Prepared::new(k, b, pa.origin)?;
     let stop = |lower: f64, upper: f64| upper <= tol || lower > tol;
-    let (lower, upper, witness, done) = bracket(k, a, pa, b, &pb, tol, &stop)?;
+    let (lower, upper, witness, done) = bracket(k, a, pa, b, &pb, tol, MAX_CONTACT_PAIRS, &stop)?;
     let verdict = if upper <= tol {
         Verdict::Yes
     } else if !done {
@@ -817,7 +946,8 @@ pub fn boundary_distance(k: &Kernel, a: &mut Brep, b: &mut Brep, width: f64) -> 
     let pa = Prepared::new(k, a, origin)?;
     let pb = Prepared::new(k, b, origin)?;
     let stop = |lower: f64, upper: f64| upper - lower <= width * upper.max(1.0);
-    let (lower, upper, witness, done) = bracket(k, a, &pa, b, &pb, f64::INFINITY, &stop)?;
+    let (lower, upper, witness, done) =
+        bracket(k, a, &pa, b, &pb, f64::INFINITY, MAX_PAIRS, &stop)?;
     Ok(Contact {
         verdict: if done {
             Verdict::Yes
@@ -2284,6 +2414,30 @@ mod tests {
         assert!(
             lower <= 0.0 && (5.0..5.0 + 1e-12).contains(&upper),
             "[{lower}, {upper}]"
+        );
+    }
+
+    #[test]
+    fn contact_parallel_box_faces_close_the_lower_bound_before_one_thousand_pairs() {
+        let mut k = Kernel::default();
+        let mut a = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 10.0, 10.0).unwrap();
+        let mut b = create_box(&mut k, Point3::new(10.005, 0.0, 0.0), 10.0, 10.0, 10.0).unwrap();
+        assert!(is_manifold_solid(&a).unwrap());
+        assert!(is_manifold_solid(&b).unwrap());
+        let origin = common_origin(&k, &a, &b).unwrap();
+        let pa = Prepared::new(&k, &a, origin).unwrap();
+        let pb = Prepared::new(&k, &b, origin).unwrap();
+        // The two x intervals end at 10 and start at 10.005; y and z overlap.
+        // Their least boundary distance is therefore 10.005 - 10 = 0.005 mm.
+        let (lower, _, _, done) = bracket(&k, &mut a, &pa, &mut b, &pb, 0.00346, 999, &|lo, _| {
+            lo > 0.00346
+        })
+        .unwrap();
+        assert!(done, "the pair limit was reached");
+        assert!((lower - 0.005).abs() < 1e-9, "lower={lower}");
+        assert_eq!(
+            meets(&k, &mut a, &mut b, 0.00346).unwrap().verdict,
+            Verdict::No
         );
     }
 }
