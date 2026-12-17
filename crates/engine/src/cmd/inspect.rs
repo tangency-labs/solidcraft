@@ -866,7 +866,7 @@ fn slowest_features(s: &mut Session, p: &Value) -> Result<Value> {
         .features
         .iter()
         .filter_map(|f| {
-            let ms = s.model.result(f.id).ok()?.ms;
+            let ms = s.model.result(f.id)?.ms;
             Some(SlowestFeatureRow { name: f.name.clone(), kind: f.kind.type_name().to_string(), ms })
         })
         .collect();
