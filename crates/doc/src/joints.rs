@@ -1384,6 +1384,11 @@ pub struct MotionLink {
     pub ratio: f64,
     #[serde(default)]
     pub offset: f64,
+    /// The expression the offset was typed as (over the design's parameters, in b's units: an
+    /// angle or a length), so the offset follows a parameter change; `None` for a number. Only a
+    /// plain link (no coupling) has one: a coupling's offset is where its gears met.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset_expr: Option<String>,
     /// Gears, a rack and pinion, a screw or a cam: what the ratio (or a cam's table) comes from.
     /// It is worked out from it again whenever the design changes (`coupling_values`), so it
     /// follows the radii, the pitch and the cam's profile; the last one worked out is kept in
@@ -5661,7 +5666,7 @@ mod tests {
             .collect();
         let links = (1..n)
             .rev()
-            .map(|a| MotionLink { a, ia: 0, b: a + 1, ib: 0, ratio: 2.0, offset: 0.0, coupling: None, lift: Vec::new(), carried_cam: false })
+            .map(|a| MotionLink { a, ia: 0, b: a + 1, ib: 0, ratio: 2.0, offset: 0.0, coupling: None, lift: Vec::new(), carried_cam: false, offset_expr: None })
             .collect();
         Assembly { joints, links, ..Assembly::default() }
     }
@@ -5678,7 +5683,7 @@ mod tests {
         }
         assert!(!sources.contains_key(&(1, 0)));
         let link =
-            |a: u64, ia: usize, b: u64| MotionLink { a, ia, b, ib: 0, ratio: 1.0, offset: 0.0, coupling: None, lift: Vec::new(), carried_cam: false };
+            |a: u64, ia: usize, b: u64| MotionLink { a, ia, b, ib: 0, ratio: 1.0, offset: 0.0, coupling: None, lift: Vec::new(), carried_cam: false, offset_expr: None };
         asm.links.push(link(5, 0, 1));
         assert!(link_sources(&asm).values().all(BTreeSet::is_empty), "{:?}", link_sources(&asm));
         let mut asm = chain(2, 0.0);
@@ -5735,7 +5740,7 @@ mod tests {
         }
         let st = ModelState::default();
         let ratio = |a: u64, b: u64, c: Coupling| {
-            let l = MotionLink { a, ia: 0, b, ib: 0, ratio: 0.0, offset: 0.0, coupling: Some(c), lift: Vec::new(), carried_cam: false };
+            let l = MotionLink { a, ia: 0, b, ib: 0, ratio: 0.0, offset: 0.0, coupling: Some(c), lift: Vec::new(), carried_cam: false, offset_expr: None };
             coupling_values(&doc, &st, &l).map(|r| r.map(|(ratio, _)| ratio).map_err(|e| e.to_string()))
         };
         let len = Size::Length;

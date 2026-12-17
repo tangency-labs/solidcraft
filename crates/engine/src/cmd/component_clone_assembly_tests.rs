@@ -88,8 +88,8 @@ fn documents() -> (Document, Document) {
         NamedOrigin { name: "Outside".into(), origin: at(9), export_frame: false },
     ];
     source.assembly.links = vec![
-        MotionLink { a: 1, ia: 0, b: 2, ib: 0, ratio: -2.0, offset: 0.3, coupling: None, lift: Vec::new(), carried_cam: false },
-        MotionLink { a: 1, ia: 0, b: 3, ib: 0, ratio: 1.0, offset: 0.0, coupling: None, lift: Vec::new(), carried_cam: false },
+        MotionLink { a: 1, ia: 0, b: 2, ib: 0, ratio: -2.0, offset: 0.3, coupling: None, lift: Vec::new(), carried_cam: false, offset_expr: None },
+        MotionLink { a: 1, ia: 0, b: 3, ib: 0, ratio: 1.0, offset: 0.0, coupling: None, lift: Vec::new(), carried_cam: false, offset_expr: None },
     ];
     source.assembly.contact_sets = vec![
         ContactSet { id: 1, name: "Internal contact".into(), occurrences: vec![1, 2], suppressed: true },
@@ -236,6 +236,7 @@ fn copied_gears_take_their_picked_faces_along() {
             coupling: Some(gear(circle("F1:side"))),
             lift: Vec::new(),
             carried_cam: false,
+            offset_expr: None,
         },
         MotionLink {
             a: 2,
@@ -247,6 +248,7 @@ fn copied_gears_take_their_picked_faces_along() {
             coupling: Some(gear(circle("F99:side"))),
             lift: Vec::new(),
             carried_cam: false,
+            offset_expr: None,
         },
     ];
     let mut destination = source.clone();
