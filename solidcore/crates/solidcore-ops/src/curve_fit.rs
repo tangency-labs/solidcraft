@@ -138,10 +138,7 @@ pub fn skin_column_miss(
         if column.len() != coarse.len() || !column.iter().all(|p| coord_ok(p)) {
             return Err(Error::Argument);
         }
-        let points: Vec<Vec3> = column
-            .iter()
-            .map(|&[x, y, z]| Vec3::new(x, y, z))
-            .collect();
+        let points: Vec<Vec3> = column.iter().map(|&[x, y, z]| Vec3::new(x, y, z)).collect();
         let still = points.windows(2).all(|w| w.first() == w.get(1));
         if !still && points.windows(2).any(|w| w.first() == w.get(1)) {
             return Err(Error::Argument);
