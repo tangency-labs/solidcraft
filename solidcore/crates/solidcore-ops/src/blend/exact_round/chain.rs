@@ -1,0 +1,828 @@
+//! Constant rounds along a tangent chain of lines and arcs round a plane cap, put into the
+//! body's record from the kernel's closed forms ([`solidcore::blend::exact_round::chain`]): each
+//! link's round (a cylinder along a line, a torus along an arc) between the sections at its
+//! vertices, the cap and each side face cut back to the round's contact curves, each seam
+//! between two side faces cut back to the side's contact, an open chain's end planes taking the
+//! end sections. Nothing is traced, intersected or stitched; every face, edge and vertex the
+//! rounds leave keeps its place in the input, so the kernel's attributes carry over to it.
+//!
+//! [`try_chain`] runs ahead of every other way a blend is built (the owner's ask: the easy cases
+//! fast, everything else as robust as before): which rounds these are is read off the body
+//! before anything is copied, and where they are not of the class, do not leave the rest of the
+//! body clear ([`chain::clear_of_the_rest`]) or do not finish, the blend goes on as before, the
+//! body untouched. Every number is the kernel's; this module only puts the record together.
+
+use super::{on_kernel, read, Input, Made, Rounded};
+use solidcore::blend::exact_round::chain::{
+    self, Chain, ChainEnd, ChainLink, ChainRound, EdgeShape,
+};
+use solidcore::eval as k;
+use solidcore::topology::{EdgeId, FaceId};
+use solidcore::{Brep, Kernel};
+use solidcore_convert::{record_curve, record_surface};
+use solidcore_record::brep::{
+    self as r, Curve2, Edge, Face, Loop, OrientedEdge, OrientedFace, Shell, Vertex,
+};
+
+fn idx(n: usize) -> Option<u32> {
+    u32::try_from(n).ok()
+}
+
+/// A use's pcurve for the kernel to make ([`Rounded::bare`]).
+fn bare_pcurve() -> Curve2 {
+    Curve2::Spline {
+        knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: vec![[0.0, 0.0], [1.0, 0.0]],
+    }
+}
+
+fn rc(c: k::Curve) -> Option<r::Curve> {
+    record_curve(c).ok()
+}
+
+/// The use of `edge` in `face`'s loops: (loop, position, forward); `None` unless there is one.
+fn use_in(rec: &r::Brep, face: u32, edge: u32) -> Option<(usize, usize, bool)> {
+    let mut found = None;
+    for (li, l) in rec.faces.get(face as usize)?.loops.iter().enumerate() {
+        if let Loop::Edges { edges } = l {
+            for (p, u) in edges.iter().enumerate() {
+                if u.edge == edge {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some((li, p, u.forward));
+                }
+            }
+        }
+    }
+    found
+}
+
+/// The face across `faces` from `face`, where `face` is one of them.
+fn other_face(faces: [u32; 2], face: u32) -> Option<u32> {
+    match faces {
+        [a, b] if a == face => Some(b),
+        [a, b] if b == face => Some(a),
+        _ => None,
+    }
+}
+
+/// The far vertex of `edge` from `v`.
+fn far_vertex(rec: &r::Brep, edge: u32, v: u32) -> Option<u32> {
+    let [s, t] = rec.edges.get(edge as usize)?.vertices;
+    match (s == v, t == v) {
+        (true, false) => Some(t),
+        (false, true) => Some(s),
+        _ => None,
+    }
+}
+
+fn is_line(rec: &r::Brep, edge: u32) -> bool {
+    rec.edges
+        .get(edge as usize)
+        .is_some_and(|e| matches!(e.curve, r::Curve::Line { .. }) && e.nurbs.is_none())
+}
+
+/// Moves `edge`'s end at vertex `from` to `to`: a line between its vertices' points, its uses'
+/// pcurves left for the kernel.
+fn move_line_end(out: &mut r::Brep, edge: u32, from: u32, to: u32) -> Option<()> {
+    let ends = out.edges.get(edge as usize)?.vertices;
+    let new = ends.map(|v| if v == from { to } else { v });
+    let (s, t) = (
+        out.vertices.get(new[0] as usize)?.point,
+        out.vertices.get(new[1] as usize)?.point,
+    );
+    let e = out.edges.get_mut(edge as usize)?;
+    e.vertices = new;
+    e.curve = r::Curve::Line { start: s, end: t };
+    e.interval = [0.0, 1.0];
+    for f in &mut out.faces {
+        for l in &mut f.loops {
+            if let Loop::Edges { edges } = l {
+                for u in edges.iter_mut().filter(|u| u.edge == edge) {
+                    u.pcurve = bare_pcurve();
+                }
+            }
+        }
+    }
+    Some(())
+}
+
+/// Puts `new` into `face`'s loop between `a` and `b` (adjacent there), running from a's end
+/// to b's.
+fn insert_between(out: &mut r::Brep, face: u32, a: u32, b: u32, new: u32) -> Option<()> {
+    for l in &mut out.faces.get_mut(face as usize)?.loops {
+        let Loop::Edges { edges: uses } = l else {
+            continue;
+        };
+        let n = uses.len();
+        for p in 0..n {
+            let (cur, next) = (uses.get(p)?.edge, uses.get((p + 1) % n)?.edge);
+            if [cur, next] == [a, b] || [cur, next] == [b, a] {
+                uses.insert(
+                    p + 1,
+                    OrientedEdge {
+                        edge: new,
+                        forward: cur == a,
+                        pcurve: bare_pcurve(),
+                    },
+                );
+                return Some(());
+            }
+        }
+    }
+    None
+}
+
+/// The one face every edge of `edges` lies on.
+fn common_face(input: &Input<'_>, edges: &[u32]) -> Option<u32> {
+    let first = input.faces_of(*edges.first()?)?;
+    first.into_iter().find(|&f| {
+        edges
+            .iter()
+            .all(|&e| input.faces_of(e).is_some_and(|fs| fs.contains(&f)))
+    })
+}
+
+/// `edges` and the edges of `cap` that run on from them tangentially at their chain's ends: a
+/// round's tangent chain along the cap.
+fn tangent_chain_on(input: &Input<'_>, cap: u32, edges: &[u32]) -> Option<Vec<u32>> {
+    let mut set: Vec<u32> = edges.to_vec();
+    loop {
+        let mut grew = false;
+        for i in 0..set.len() {
+            let e = *set.get(i)?;
+            for v in input.rec.edges.get(e as usize)?.vertices {
+                let p = input.point(v)?;
+                for &g in input.at_vertex.get(v as usize)? {
+                    if set.contains(&g) || !input.faces_of(g).is_some_and(|fs| fs.contains(&cap)) {
+                        continue;
+                    }
+                    let (Some(Some(ce)), Some(Some(cg))) =
+                        (input.curves.get(e as usize), input.curves.get(g as usize))
+                    else {
+                        continue;
+                    };
+                    if chain::run_on(ce, cg, p) {
+                        set.push(g);
+                        grew = true;
+                    }
+                }
+            }
+        }
+        if !grew || set.len() > input.rec.edges.len() {
+            return Some(set);
+        }
+    }
+}
+
+/// One link as the chain runs it.
+struct Link {
+    edge: u32,
+    side: u32,
+    from: u32,
+    to: u32,
+    /// The edge's record runs against the chain.
+    reversed: bool,
+}
+
+/// An open chain's end at vertex `v` of its edge `e`: three edges there, `e`, one on the cap
+/// (`on_cap`) and one on the side (`on_side`), both lines on a third face.
+struct Open {
+    face: u32,
+    on_cap: u32,
+    on_side: u32,
+}
+
+fn open_end(input: &Input<'_>, e: u32, v: u32, cap: u32, side: u32) -> Option<Open> {
+    let here = input.at_vertex.get(v as usize)?;
+    if here.len() != 3 {
+        return None;
+    }
+    let (mut on_cap, mut on_side, mut face) = (None, None, None);
+    for &g in here.iter().filter(|&&g| g != e) {
+        let fs = input.faces_of(g)?;
+        let (slot, other) = if fs.contains(&cap) {
+            (&mut on_cap, other_face(fs, cap)?)
+        } else if fs.contains(&side) {
+            (&mut on_side, other_face(fs, side)?)
+        } else {
+            return None;
+        };
+        if !is_line(input.rec, g) || face.is_some_and(|f| f != other) {
+            return None;
+        }
+        face = Some(other);
+        *slot = Some(g);
+    }
+    Some(Open {
+        face: face?,
+        on_cap: on_cap?,
+        on_side: on_side?,
+    })
+}
+
+/// The record with the tangent chain through the edges `picked` (record indices) rounded at
+/// `radius`, or `None` where they are not such a chain or the rounds have no room.
+#[allow(clippy::too_many_lines)]
+pub(super) fn round_chain(input: &Input<'_>, picked: &[u32], radius: f64) -> Option<Rounded> {
+    let rec = input.rec;
+    let cap = common_face(input, picked)?;
+    let edges = tangent_chain_on(input, cap, picked)?;
+    // the chain: from an end (a vertex one edge meets) or anywhere on a loop
+    let mut at: std::collections::BTreeMap<u32, Vec<u32>> = std::collections::BTreeMap::new();
+    for &e in &edges {
+        let [s, t] = rec.edges.get(e as usize)?.vertices;
+        if s == t {
+            return None;
+        }
+        at.entry(s).or_default().push(e);
+        at.entry(t).or_default().push(e);
+    }
+    if at.values().any(|l| l.len() > 2) {
+        return None;
+    }
+    let ends: Vec<u32> = at
+        .iter()
+        .filter(|(_, l)| l.len() == 1)
+        .map(|(v, _)| *v)
+        .collect();
+    let closed = ends.is_empty();
+    if !(closed || ends.len() == 2) {
+        return None;
+    }
+    let start = if closed {
+        rec.edges.get(*edges.first()? as usize)?.vertices[0]
+    } else {
+        *ends.first()?
+    };
+    let mut links: Vec<Link> = Vec::with_capacity(edges.len());
+    let (mut v, mut prev) = (start, None);
+    for _ in 0..edges.len() {
+        let e = *at.get(&v)?.iter().find(|&&e| Some(e) != prev)?;
+        let to = far_vertex(rec, e, v)?;
+        let reversed = rec.edges.get(e as usize)?.vertices[0] != v;
+        links.push(Link {
+            edge: e,
+            side: other_face(input.faces_of(e)?, cap)?,
+            from: v,
+            to,
+            reversed,
+        });
+        prev = Some(e);
+        v = to;
+    }
+    if links.len() != edges.len() || (closed && v != start) {
+        return None;
+    }
+    // what the kernel reads: each link, each seam's far end, each open end
+    let surface = |f: u32| input.surfaces.get(f as usize)?.as_ref();
+    let net = |f: u32| input.nets.get(f as usize).and_then(Option::as_ref);
+    let outward = |f: u32| input.outward.get(f as usize).copied();
+    let mut chain_links = Vec::with_capacity(links.len());
+    for l in &links {
+        let (_, _, fwd) = use_in(rec, cap, l.edge)?;
+        chain_links.push(ChainLink {
+            from: input.point(l.from)?,
+            to: input.point(l.to)?,
+            curve: input.curves.get(l.edge as usize)?.as_ref()?,
+            form: input.forms.get(l.edge as usize).and_then(Option::as_ref),
+            side: surface(l.side)?,
+            side_net: net(l.side),
+            side_outward: outward(l.side)?,
+            cap_along: fwd != l.reversed,
+        });
+    }
+    // seam vertices: every link's start on a loop, the starts past the first on an open chain
+    let seam_links = if closed { &links[..] } else { links.get(1..)? };
+    let mut seams = Vec::with_capacity(seam_links.len());
+    let mut seam_edges = Vec::with_capacity(seam_links.len());
+    for l in seam_links {
+        let here = input.at_vertex.get(l.from as usize)?;
+        let [seam] = here
+            .iter()
+            .copied()
+            .filter(|e| !edges.contains(e))
+            .collect::<Vec<_>>()[..]
+        else {
+            return None;
+        };
+        if here.len() != 3 || !is_line(rec, seam) {
+            return None;
+        }
+        seams.push(input.point(far_vertex(rec, seam, l.from)?)?);
+        seam_edges.push(seam);
+    }
+    let opens = if closed {
+        None
+    } else {
+        let (first, last) = (links.first()?, links.last()?);
+        Some([
+            open_end(input, first.edge, first.from, cap, first.side)?,
+            open_end(input, last.edge, last.to, cap, last.side)?,
+        ])
+    };
+    let chain_ends = match &opens {
+        None => None,
+        Some([o0, o1]) => {
+            let end = |o: &Open, v: u32| -> Option<ChainEnd<'_>> {
+                Some(ChainEnd {
+                    plane: surface(o.face)?,
+                    down_to: input.point(far_vertex(rec, o.on_side, v)?)?,
+                })
+            };
+            Some([end(o0, links.first()?.from)?, end(o1, links.last()?.to)?])
+        }
+    };
+    let ChainRound { sections, faces } = chain::chain_round(&Chain {
+        cap: surface(cap)?,
+        cap_outward: outward(cap)?,
+        links: chain_links,
+        closed,
+        seams,
+        ends: chain_ends,
+        radius,
+        tolerance: rec.tolerance,
+    })?;
+    // nothing else of the body within the rounds' reach
+    let shapes: Vec<EdgeShape<'_>> = rec
+        .edges
+        .iter()
+        .enumerate()
+        .map(|(i, e)| {
+            Some(EdgeShape {
+                curve: input.curves.get(i)?.as_ref()?,
+                form: input.forms.get(i).and_then(Option::as_ref),
+                interval: e.interval,
+                vertices: e.vertices,
+            })
+        })
+        .collect::<Option<_>>()?;
+    let reach: Vec<(usize, f64)> = edges.iter().map(|&e| (e as usize, radius)).collect();
+    if !chain::clear_of_the_rest(&shapes, &reach, rec.tolerance) {
+        return None;
+    }
+    // the record: each section's contacts and arc, then each link's contacts and face
+    let mut out = rec.clone();
+    let tol = rec.tolerance;
+    let mut touched: Vec<(u32, u32)> = Vec::new();
+    let mut made: Vec<u32> = Vec::new();
+    let mut made_as: Vec<Made> = Vec::new();
+    let mut section_at: Vec<(u32, u32, u32)> = Vec::with_capacity(sections.len());
+    for (s, section) in sections.iter().enumerate() {
+        let vtx = if s < links.len() {
+            links.get(s)?.from
+        } else {
+            links.last()?.to
+        };
+        let ia = idx(out.vertices.len())?;
+        out.vertices.push(Vertex {
+            point: section.a,
+            tolerance: tol,
+        });
+        let ib = idx(out.vertices.len())?;
+        out.vertices.push(Vertex {
+            point: section.b,
+            tolerance: tol,
+        });
+        let ie = idx(out.edges.len())?;
+        out.edges.push(Edge {
+            curve: rc(section.curve.clone())?,
+            nurbs: Some(rc(section.form.clone())?),
+            interval: [0.0, 1.0],
+            vertices: [ia, ib],
+            tolerance: tol,
+            uses: Vec::new(),
+        });
+        let open = match &opens {
+            Some([o0, _]) if s == 0 => Some(o0),
+            Some([_, o1]) if s == sections.len() - 1 => Some(o1),
+            _ => None,
+        };
+        if let Some(o) = open {
+            // the cap's and the side's edges on the end plane end at the contacts; the plane's
+            // loop takes the section between them
+            let side = if s == 0 {
+                links.first()?.side
+            } else {
+                links.last()?.side
+            };
+            move_line_end(&mut out, o.on_cap, vtx, ia)?;
+            move_line_end(&mut out, o.on_side, vtx, ib)?;
+            for pair in [
+                (cap, o.on_cap),
+                (o.face, o.on_cap),
+                (side, o.on_side),
+                (o.face, o.on_side),
+                (o.face, ie),
+            ] {
+                touched.push(pair);
+            }
+            insert_between(&mut out, o.face, o.on_cap, o.on_side, ie)?;
+        } else {
+            let seam = *seam_edges.get(if closed { s } else { s.checked_sub(1)? })?;
+            move_line_end(&mut out, seam, vtx, ib)?;
+            let fs = input.faces_of(seam)?;
+            touched.push((fs[0], seam));
+            touched.push((fs[1], seam));
+        }
+        section_at.push((ia, ib, ie));
+    }
+    for (i, (l, face)) in links.iter().zip(&faces).enumerate() {
+        let (a0, b0, e0) = *section_at.get(i)?;
+        let (a1, b1, e1) = *section_at.get(if closed { (i + 1) % links.len() } else { i + 1 })?;
+        let contact = |out: &mut r::Brep, (curve, form): &(k::Curve, Option<k::Curve>), vs| {
+            let ie = idx(out.edges.len())?;
+            out.edges.push(Edge {
+                curve: rc(curve.clone())?,
+                nurbs: match form {
+                    Some(f) => Some(rc(f.clone())?),
+                    None => None,
+                },
+                interval: [0.0, 1.0],
+                vertices: vs,
+                tolerance: tol,
+                uses: Vec::new(),
+            });
+            Some(ie)
+        };
+        let ca = contact(&mut out, &face.cap_contact, [a0, a1])?;
+        let cb = contact(&mut out, &face.side_contact, [b0, b1])?;
+        // the cap's and the side's uses of the edge become the contact curves
+        for (f, new) in [(cap, ca), (l.side, cb)] {
+            let (li, pi, fwd) = use_in(rec, f, l.edge)?;
+            if let Some(Loop::Edges { edges: uses }) =
+                out.faces.get_mut(f as usize)?.loops.get_mut(li)
+            {
+                let u = uses.get_mut(pi)?;
+                u.edge = new;
+                u.forward = fwd != l.reversed;
+                u.pcurve = bare_pcurve();
+            }
+            touched.push((f, new));
+        }
+        let fi = idx(out.faces.len())?;
+        let use_of = |edge: u32, forward: bool| OrientedEdge {
+            edge,
+            forward,
+            pcurve: bare_pcurve(),
+        };
+        out.faces.push(Face {
+            surface: record_surface(face.label.clone()).ok()?,
+            nurbs: Some(record_surface(face.net.clone()).ok()?),
+            domain: [[0.0, 1.0], [0.0, 1.0]],
+            loops: vec![Loop::Edges {
+                edges: vec![
+                    use_of(e0, true),
+                    use_of(cb, true),
+                    use_of(e1, false),
+                    use_of(ca, false),
+                ],
+            }],
+        });
+        for e in [e0, cb, e1, ca] {
+            touched.push((fi, e));
+        }
+        let shell = out.shells.iter_mut().find_map(|s| match s {
+            Shell::Faces { faces, .. } if faces.iter().any(|o| o.face == cap) => Some(faces),
+            _ => None,
+        })?;
+        shell.push(OrientedFace {
+            face: fi,
+            forward: face.forward,
+        });
+        made.push(fi);
+        made_as.push(Made::Round {
+            supports: [cap, l.side],
+            radius,
+            centre: face.centre,
+            arc: face.arc,
+        });
+    }
+    finish(rec, out, &touched, &made, made_as)
+}
+
+/// `out` (built on `rec`) in canonical order, each use the edit made or moved (`touched`, as
+/// face and edge) left bare, and what each entity stands for in `rec`.
+fn finish(
+    rec: &r::Brep,
+    mut out: r::Brep,
+    touched: &[(u32, u32)],
+    made: &[u32],
+    made_as: Vec<Made>,
+) -> Option<Rounded> {
+    for e in &mut out.edges {
+        e.uses.clear();
+    }
+    let part = out.canonical().ok()?;
+    let new_face = |old: u32| part.faces.iter().position(|&o| o == old).and_then(idx);
+    let new_edge = |old: u32| part.edges.iter().position(|&o| o == old).and_then(idx);
+    let mut bare = Vec::new();
+    for &(face, edge) in touched {
+        let (nf, ne) = (new_face(face)?, new_edge(edge)?);
+        for (li, l) in part.brep.faces.get(nf as usize)?.loops.iter().enumerate() {
+            if let Loop::Edges { edges: uses } = l {
+                for (p, u) in uses.iter().enumerate() {
+                    if u.edge == ne {
+                        bare.push((nf, idx(li)?, idx(p)?));
+                    }
+                }
+            }
+        }
+    }
+    bare.sort_unstable();
+    bare.dedup();
+    let source = |list: &[u32], n: usize| -> Vec<Option<u32>> {
+        list.iter()
+            .map(|&o| ((o as usize) < n).then_some(o))
+            .collect()
+    };
+    Some(Rounded {
+        faces: source(&part.faces, rec.faces.len()),
+        edges: source(&part.edges, rec.edges.len()),
+        vertices: source(&part.vertices, rec.vertices.len()),
+        made: made.iter().map(|&f| new_face(f)).collect::<Option<_>>()?,
+        made_as,
+        record: part.brep,
+        bare,
+    })
+}
+
+/// The chain's rounds on the kernel's body `b`, `picked` its edges, at `radius`:
+/// [`round_chain`] on `b`'s record, put back into the kernel as `exact_round`'s rounds are.
+/// `b` is a copy the caller owns: making its record gives its faces their trims. `None` where
+/// they are not of the class.
+///
+/// # Errors
+/// A cancellation, and the kernel's failures reading `b` or putting attributes on the result.
+pub(crate) fn chain_on(
+    k: &mut Kernel,
+    b: &mut Brep,
+    picked: &[EdgeId],
+    radius: f64,
+) -> solidcore::Result<Option<(Brep, Vec<FaceId>)>> {
+    let (rec, order) = match solidcore_convert::brep::to_record(k, b) {
+        Ok(x) => x,
+        Err(solidcore_convert::brep::Unsupported::Kernel(e)) if e.is_cancelled() => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    let at: Option<Vec<u32>> = picked
+        .iter()
+        .map(|e| order.edges.iter().position(|x| x == e).and_then(idx))
+        .collect();
+    let Some(at) = at else {
+        return Ok(None);
+    };
+    let Some(input) = read(&rec) else {
+        return Ok(None);
+    };
+    let Some(rounded) = round_chain(&input, &at, radius) else {
+        return Ok(None);
+    };
+    on_kernel(k, b, &order, &rounded)
+}
+
+/// Whether `edges` (by `order`, else the body's own) can be a chain [`round_chain`] builds,
+/// read on the kernel B-rep before anything is copied: each edge between two faces, one of them
+/// a plane every edge lies on, and at least one not a line (lines alone are `exact_round`'s).
+/// Only a sieve: the build decides.
+fn may_be_chain(body: &crate::Body, order: Option<&crate::Order>, edges: &[usize]) -> bool {
+    use solidcore::curve::curve::CurveKind;
+    use solidcore::surface::surface::SurfaceKind;
+    use solidcore::topology::{edge, face};
+    crate::session::read_locked(body, |b| {
+        let b: &Brep = b;
+        let own;
+        let ids: &[EdgeId] = if let Some(o) = order {
+            &o.edges
+        } else {
+            own = b.edge_list().to_vec();
+            &own
+        };
+        let mut common: Option<Vec<FaceId>> = None;
+        let mut arcs = false;
+        for &i in edges {
+            let Some(&e) = ids.get(i) else {
+                return false;
+            };
+            // a line, or (as the kernel holds an arc) another curve: the build reads which
+            match edge::curve(b, e)
+                .ok()
+                .flatten()
+                .map(solidcore::curve::curve::Curve::kind)
+            {
+                Some(CurveKind::Line(_)) => {}
+                Some(_) => arcs = true,
+                None => return false,
+            }
+            let Ok(fs) = solidcore::query::edge::edge_faces(b, e) else {
+                return false;
+            };
+            if fs.len() != 2 {
+                return false;
+            }
+            common = Some(match common {
+                None => fs,
+                Some(c) => c.into_iter().filter(|f| fs.contains(f)).collect(),
+            });
+        }
+        arcs && common.is_some_and(|c| {
+            c.iter().any(|&f| {
+                face::p2::surface(b, f)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_)))
+            })
+        })
+    })
+}
+
+/// The round of `edges` (indices into `order`'s edges, or the body's own) at `radius` on
+/// `body` where they make a chain of this module's class: the body takes the result, held to
+/// its input's validity as every blend's is ([`super::super::blend_expect`],
+/// [`super::super::done`], the caller's `judge` included), and the round's faces are returned
+/// by index in the result's face list. `Ok(None)` where they are not of the class or the result
+/// is not taken: the blend goes its usual way, the body untouched.
+///
+/// # Errors
+/// [`crate::Error::ChangedMeanwhile`] where the body changed while the round was built; a stop
+/// ([`crate::Error::Cancelled`], [`crate::Error::OutOfFuel`]). Any other error met here is
+/// `Ok(None)`: the general way decides.
+pub(crate) fn try_chain(
+    body: &crate::Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    radius: f64,
+    contract: crate::body::Contract,
+    judge: Option<crate::body::FinishJudge>,
+) -> crate::Result<Option<Vec<usize>>> {
+    match built_chain(body, order, edges, radius, contract, judge) {
+        Err(
+            e @ (crate::Error::Cancelled
+            | crate::Error::OutOfFuel { .. }
+            | crate::Error::ChangedMeanwhile),
+        ) => Err(e),
+        Err(_) => Ok(None),
+        built => built,
+    }
+}
+
+/// [`try_chain`], its errors as they come.
+fn built_chain(
+    body: &crate::Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    radius: f64,
+    contract: crate::body::Contract,
+    judge: Option<crate::body::FinishJudge>,
+) -> crate::Result<Option<Vec<usize>>> {
+    use crate::session::with_body;
+    // read on the body as it is: anything not of the class costs nothing more
+    if !may_be_chain(body, order, edges) {
+        return Ok(None);
+    }
+    // one copy, and how often the body had been opened to change when it was taken: the
+    // rounds are built on it (making its record gives its faces their trims, which the body's
+    // next check would meet as new), the picks mapped onto its own edges
+    let (copy, copied_order, seen) = if let Some(o) = order {
+        let (copy, mapped, seen) = body.copy_counted_with_order(o)?;
+        (copy, Some(mapped), seen)
+    } else {
+        let (copy, seen) = body.copy_counted()?;
+        (copy, None, seen)
+    };
+    let built = with_body("blend_exact_chain", &copy, |k, b| {
+        let ids = copied_order
+            .as_ref()
+            .map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
+        let picked: Option<Vec<EdgeId>> = edges.iter().map(|&i| ids.get(i).copied()).collect();
+        let Some(picked) = picked else {
+            return Ok(Ok::<_, crate::Error>(None));
+        };
+        Ok(Ok(chain_on(k, b, &picked, radius)?))
+    })?;
+    let Some((made, faces)) = built? else {
+        return Ok(None);
+    };
+    let out = crate::Body::new(made);
+    // the input held to its validity as every blend holds it, the result to that: checked on a
+    // copy of the body as it came in
+    let Ok(expect) = with_body("blend_exact_chain", &body.copy()?, |k, b| {
+        Ok(Ok::<_, crate::Error>(
+            super::super::blend_expect(k, b, contract)?.judged_by(judge),
+        ))
+    })?
+    else {
+        return Ok(None);
+    };
+    let taken = with_body("blend_exact_chain", &out, |k, b| {
+        if super::super::done(k, b, expect, contract)?.is_err() {
+            return Ok(Ok::<_, crate::Error>(None));
+        }
+        let list = b.face_list();
+        Ok(Ok(Some(
+            faces
+                .iter()
+                .filter_map(|f| list.iter().position(|x| x == f))
+                .collect::<Vec<usize>>(),
+        )))
+    })?;
+    let Ok(Some(native)) = taken else {
+        return Ok(None);
+    };
+    if !body.take_from_unchanged(&out, seen) {
+        return Err(crate::Error::ChangedMeanwhile);
+    }
+    Ok(Some(native))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::blend::{blend_ordered, Blend, BlendOptions, Corners};
+    use solidcore_record::brep as r;
+
+    /// The record index of each edge of `rec` both of whose ends `keep` holds.
+    fn edges_where(rec: &r::Brep, keep: impl Fn([f64; 3]) -> bool) -> Vec<usize> {
+        rec.edges
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                e.vertices
+                    .iter()
+                    .all(|&v| keep(rec.vertices[v as usize].point))
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// A 40 x 30 x 20 box with its four vertical edges rounded r 5, then its top rim (four lines
+    /// and four quarter arcs, one closed tangent chain round the top face) rounded r 2: the
+    /// rim's rounds are put together in closed form, a cylinder along each line and a torus
+    /// along each arc, and the volume is the one
+    /// Pappus's theorem gives: the prism less the spandrel, `(1 - pi/4) r^2`, along the straight
+    /// runs and turned about each corner's axis at its centroid's distance from it.
+    #[test]
+    fn a_rounded_box_s_top_rim_is_rounded_in_closed_form() {
+        let body = crate::make_box([0.0; 3], [40.0, 30.0, 20.0]).unwrap();
+        let (rec, order) = body.to_record().unwrap();
+        let vertical = edges_where(&rec, |p| {
+            [0.0, 40.0].contains(&p[0]) && [0.0, 30.0].contains(&p[1])
+        });
+        let vertical: Vec<usize> = vertical
+            .into_iter()
+            .filter(|&i| {
+                let [a, b] = rec.edges[i]
+                    .vertices
+                    .map(|v| rec.vertices[v as usize].point);
+                a[0] == b[0] && a[1] == b[1]
+            })
+            .collect();
+        assert_eq!(vertical.len(), 4);
+        blend_ordered(
+            &body,
+            &order,
+            Blend::Round,
+            &vertical,
+            &[5.0],
+            &[],
+            Corners::Filled,
+            BlendOptions::default(),
+        )
+        .unwrap();
+        let (rec, order) = body.to_record().unwrap();
+        let rim = edges_where(&rec, |p| (p[2] - 20.0).abs() < 1e-9);
+        assert_eq!(rim.len(), 8);
+        let made = blend_ordered(
+            &body,
+            &order,
+            Blend::Round,
+            &rim,
+            &[2.0],
+            &[],
+            Corners::Filled,
+            BlendOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(made.made.len(), 8);
+        let (out, _) = body.to_record().unwrap();
+        // the four corners' rounds and the rim's four straight runs (the fillet sessions trace
+        // the runs' rounds as cones that only meet the planes within tolerance)
+        let cylinders = out
+            .faces
+            .iter()
+            .filter(|f| matches!(f.surface, r::Surface::Cylinder { .. }))
+            .count();
+        assert_eq!(cylinders, 8, "each straight run's round is a cylinder");
+        let v = body.volume(1e-10).unwrap();
+        let (rc, r) = (5.0f64, 2.0f64);
+        let pi = std::f64::consts::PI;
+        let prism = (40.0 * 30.0 - (4.0 - pi) * rc * rc) * 20.0;
+        let spandrel = (1.0 - pi / 4.0) * r * r;
+        // the spandrel's centroid's distance from the corner, per r
+        let k = (10.0 - 3.0 * pi) / (3.0 * (4.0 - pi));
+        let straight = 2.0 * (40.0 - 2.0 * rc) + 2.0 * (30.0 - 2.0 * rc);
+        let corners = 4.0 * (pi / 2.0) * spandrel * (rc - k * r);
+        let want = prism - spandrel * straight - corners;
+        assert!((v - want).abs() < 1e-7 * want, "{v} vs {want}");
+    }
+}
