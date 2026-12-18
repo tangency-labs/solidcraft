@@ -984,10 +984,11 @@ fn crosses_nothing_now(out: &Body, free: &BTreeSet<usize>) -> Result<()> {
 /// (Tangent's on a weighted surface, #34307) can pass through the face as it was. The extended
 /// face is split along the picked edges as they were ([`extension_pieces`]); each piece of the
 /// extension is tested against `body`'s face off the picked edges, along which it continues the
-/// face ([`meets_off_shared`]). A plane's continuation, and an analytic surface's natural one,
-/// stay on the surface, which never passes through itself: neither is split. Where the test
-/// cannot be made (the split or an imprint refused), the result stands as it did: that is no
-/// proof of a crossing. A stop, or the kernel failing inside, still ends the work.
+/// face ([`crosses_the_face`]). A plane's continuation, and an analytic surface's natural one,
+/// stay on the surface, which never passes through itself: neither is split, nor is any
+/// continuation found on the face's analytic surface (a cylinder's Tangent one along its
+/// rulings). Where the test cannot be made (a split refused), the result stands as it did:
+/// that is no proof of a crossing. A stop, or the kernel failing inside, still ends the work.
 fn runs_back_through_nothing(body: &Body, out: &Body, picked: &[(usize, usize)], mode: ExtendMode) -> Result<()> {
     let was = crate::face_surface(body, 0);
     match &was {
@@ -4614,50 +4615,5 @@ mod tests {
         // A target the extension never reaches (behind the edge).
         let behind = SplitTool::Plane(Plane::from_normal(Vec3::new(-5.0, 0.0, 0.0), Vec3::X).unwrap());
         assert!(extend_surface(&s, &at, &with(ExtendMode::Natural, ExtendLimit::UpTo(&behind), true)).is_err());
-    }
-}
-#[cfg(test)]
-mod probe_34464 {
-    use super::*;
-    use solidcore_record::{Plane, Seg2, Vec2};
-    #[test]
-    fn probe_34464() {
-        let arc = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: 0.0, sweep: std::f64::consts::FRAC_PI_2 }];
-        let c = crate::extrude_sheet(&Plane::XY, &[arc], 0.0, 20.0).unwrap();
-        eprintln!("surface {:?} rec {:?}", crate::face_surface(&c, 0), std::mem::discriminant(&c.record().faces[0].surface));
-        let side = Vec3::new(0.0, 10.0, 10.0);
-        for d in [15.0, 26.0, 30.0] {
-            let opts = ExtendOptions { mode: ExtendMode::Tangent, limit: ExtendLimit::Distance(d), neighbours: true, angle: 0.0 };
-            let out = extend_surface(&c, &[side], &opts);
-            match &out {
-                Ok(o) => {
-                    let m = crate::measure(o).unwrap();
-                    eprintln!("d {d}: area {} bbox {:?}", m.area, m.bbox);
-                    for (i, e) in o.record().edges.iter().enumerate() {
-                        let cv = ExactCurve::read(e.parameters()).unwrap();
-                        eprintln!("  edge {i}: {:?} {:?}", cv.point(e.interval[0]), cv.point(e.interval[1]));
-                    }
-                    let record = crate::native::brep_record(&c).unwrap();
-                    let picked = picked_edges(&record, c.size(), &[side]).unwrap();
-                    let edges: Vec<usize> = picked.iter().map(|p| p.0).collect();
-                    match extension_pieces(&c, o, &edges) {
-                        Ok(ps) => {
-                            eprintln!("  pieces {}", ps.len());
-                            for p in &ps {
-                                eprintln!("   piece area {} meets {:?}", crate::measure(p).unwrap().area, meets_off_shared(p, &c, 0, &edges));
-                                eprintln!("    has p->c {:?}", crate::intersection::has_meeting_edges(p, None, &c, None));
-                                eprintln!("    has c->p {:?}", crate::intersection::has_meeting_edges(&c, None, p, None));
-                                eprintln!("    imp p->c {:?}", crate::intersection::imprinted_edges(p, None, &c, None).map(|o| o.map(|x| x.1)));
-                                eprintln!("    imp c->p {:?}", crate::intersection::imprinted_edges(&c, None, p, None).map(|o| o.map(|x| x.1)));
-                                eprintln!("    crosses_the_face {:?}", crosses_the_face(p, &c, &edges));
-                                eprintln!("    meeting {:?}", crate::intersection::meeting_edges(p, None, &c, None, 0.01).map(|v| v.len()));
-                            }
-                        }
-                        Err(e) => eprintln!("  pieces err {e}"),
-                    }
-                }
-                Err(e) => eprintln!("d {d}: err {e}"),
-            }
-        }
     }
 }
