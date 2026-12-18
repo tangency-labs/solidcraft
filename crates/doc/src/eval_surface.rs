@@ -364,7 +364,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 if two_sided {
                     one_reference_along_each_seam(body, seams, *flip)?;
                 }
-                super::chamfer_with(vals, body, &seams.concat(), d, distance2, angle, *flip)
+                super::chamfer_with(vals, body, &seams.concat(), d, distance2, angle, *flip, None)
             };
             round_seam(doc, st, f, [a, b], *trim, *extend, &bevel)
         }

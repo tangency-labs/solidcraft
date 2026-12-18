@@ -605,6 +605,17 @@ pub enum Error {
         /// The bound below which an angle meets the other face.
         largest: f64,
     },
+    /// Two edges of one tangent chain asked for opposite chamfer flips: a two-sided chamfer
+    /// cannot change sides where one edge runs on tangentially into the next, because the two
+    /// bevels would never meet there. `edge` and `other` are the two disagreeing edges' indices
+    /// (in `order`'s edge list where the call takes an [`crate::Order`], else in the body's
+    /// native edge list).
+    ChamferChainFlipDisagreement {
+        /// The chain's first edge index.
+        edge: usize,
+        /// The index of the first edge in the same tangent chain whose flip differs from `edge`.
+        other: usize,
+    },
     /// An offset, shell, thicken, sheet offset or draft the kernel refuses with a reason of
     /// its own (its `OffsetFailure`, other than those [`Error::WallsTouch`],
     /// [`Error::WallFolds`] and [`Error::Unsupported`] carry, or a surface extension it
@@ -774,6 +785,7 @@ impl Error {
             Error::SetbackTooShort { .. } => "SetbackTooShort",
             Error::SetbackTooLong { .. } => "SetbackTooLong",
             Error::ChamferAngleTooLarge { .. } => "ChamferAngleTooLarge",
+            Error::ChamferChainFlipDisagreement { .. } => "ChamferChainFlipDisagreement",
             Error::OffsetRefused { .. } => "OffsetRefused",
             Error::BlendFailed { .. } => "BlendFailed",
             Error::Dome(..) => "Dome",
@@ -987,6 +999,7 @@ impl Error {
             | Error::LawCornerWhereItCloses { .. }
             | Error::Record(..)
             | Error::EdgeNotBlendable { .. }
+            | Error::ChamferChainFlipDisagreement { .. }
             | Error::SeamMismatch { .. }
             | Error::EdgeLeftBehind { .. }
             | Error::Datum(..)
@@ -2009,6 +2022,11 @@ impl std::fmt::Display for Error {
             } => write!(
                 f,
                 "the chamfer angle {angle} rad of edge {edge} runs past the other face: below {largest} rad fits"
+            ),
+            Error::ChamferChainFlipDisagreement { edge, other } => write!(
+                f,
+                "edges {edge} and {other} lie in one tangent chain and asked for opposite chamfer \
+                 flips: a chamfer cannot change sides along a tangent chain"
             ),
             Error::OffsetRefused { face, why } => match face {
                 Some(face) => write!(f, "the offset is refused at face {face}: {why}"),
@@ -3333,6 +3351,10 @@ mod remedy_tests {
                 None,
             ),
             (
+                Error::ChamferChainFlipDisagreement { edge: 3, other: 8 },
+                None,
+            ),
+            (
                 Error::ContinuesInto {
                     edge: 3,
                     continues_into: 8,
@@ -3555,7 +3577,7 @@ mod remedy_tests {
         }
     }
 
-    /// Each variant's remedy, as its doc comment says; the rows name all 75 variants.
+    /// Each variant's remedy, as its doc comment says; the rows name all 76 variants.
     #[test]
     fn every_variant_says_what_to_do_about_it() {
         let rows = rows();
@@ -3566,7 +3588,7 @@ mod remedy_tests {
             .iter()
             .map(|(e, _)| std::mem::discriminant(e))
             .collect();
-        assert_eq!(variants.len(), 75);
+        assert_eq!(variants.len(), 76);
     }
 
     /// A variant that carries the kernel's kind has that kind's remedy, whatever the kind.

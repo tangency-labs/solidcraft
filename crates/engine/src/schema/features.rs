@@ -17,7 +17,7 @@ use super::component::{MirrorAsSchema, MirrorComponentsResult, MirrorSymmetrySch
 use super::config::NameList;
 use super::motion::require;
 use super::types::{
-    AngleExpr, AxisDirExpr, CombineOperation, ConventionParam, Direction3, DirectionParam, DraftCornerParam, EdgeRefs, ExtentKeyword,
+    AngleExpr, AxisDirExpr, CombineOperation, ConventionParam, Direction3, DirectionParam, DraftCornerParam, EdgeRef, EdgeRefs, ExtentKeyword,
     ExtrudeOperation, FaceRefs, FacesParam, FeatureCommon, FilletCornerParam, FilletFitParam, FilletOverflowParam, FilletTurnParam, FilletTypeParam,
     FromObject, GeoRefParam, IdOrName, LengthExpr, NumberExpr, OffsetBase, OffsetEdgesParam, OperationParam, PathList, PatternAxis, PlaneAxis,
     PlaneCommon, PlaneOrFace, PlaneParam, Point3, PointExpr3, ProfilesParam, ScaleFactors, SketchRef, StringList, ThinSideParam, ThreadFromPoint,
@@ -1592,6 +1592,10 @@ pub struct ChamferParams {
     /// false.
     #[serde(default)]
     pub flip: Option<bool>,
+    /// Edges whose first face is swapped individually (a subset of `edges`, as points or
+    /// `{body, index}`). Not with `flip: true`.
+    #[serde(default)]
+    pub flip_edges: Option<Vec<EdgeRef>>,
     /// The body whose edges the points pick. Default: whichever body has an edge there.
     #[serde(default)]
     pub body: Option<String>,

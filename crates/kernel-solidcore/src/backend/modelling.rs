@@ -90,6 +90,14 @@ impl Modelling for Solidcore {
         crate::blend::chamfer_sides(body, edges, d1, side, flip)
     }
 
+    fn chamfer_sides_flips_carrying_face(&self, body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flips: &[bool]) -> Result<Body> {
+        crate::blend::chamfer_sides_flips_carrying_face(body, edges, d1, side, flips)
+    }
+
+    fn chamfer_sides_flips(&self, body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flips: &[bool]) -> Result<Body> {
+        crate::blend::chamfer_sides_flips(body, edges, d1, side, flips)
+    }
+
     fn chamfer_end(&self, body: &Body, end: &solidcraft_kernel_api::EndChamfer) -> Result<Body> {
         crate::blend::chamfer_end(body, end)
     }

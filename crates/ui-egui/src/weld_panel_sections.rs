@@ -161,6 +161,7 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
                 missing: 0,
                 lit: None,
                 turn: None,
+                flip: None,
             }),
         };
         let mut outcome = solidcraft_ui_intent::form::PickOutcome::default();
