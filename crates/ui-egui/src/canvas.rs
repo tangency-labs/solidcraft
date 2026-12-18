@@ -3176,7 +3176,7 @@ fn drag_arrow_to(
             egui::Rect::from_center_size(to, vec2(ARROW_TIP, ARROW_TIP)).contains(p) || to_segment(p, from, to) <= ARROW_STEM_REACH
         })
     };
-    let on_dot = |p: Pos2| (base_dot && base_dot_area(bs).contains(p)) || pivot.is_some_and(|c| c.distance(p) < crate::gizmo::HIT_TOLERANCE);
+    let on_dot = |p: Pos2| (base_dot && base_dot_area(bs).contains(p)) || pivot.is_some_and(|c| crate::gizmo::ball_hit(c, p));
     let on_handle = hover.is_some_and(|p| crate::place_gizmo::drawn_at(p) || on_other(p) || on_dot(p));
     let on_stem = hover.filter(|p| !on_handle && !at_tip.contains(*p) && to_segment(*p, start(tail, ts), ts) <= ARROW_STEM_REACH);
     let area = if on_handle {

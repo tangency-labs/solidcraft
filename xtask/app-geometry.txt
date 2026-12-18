@@ -2241,7 +2241,6 @@ crates/ui-egui/src/frame_rate.rs:paint triangles=1
 crates/ui-egui/src/gizmo.rs:along dot=3
 crates/ui-egui/src/gizmo.rs:apply components=6
 crates/ui-egui/src/gizmo.rs:axis_angle normalized=2
-crates/ui-egui/src/gizmo.rs:hit distance=1
 crates/ui-egui/src/gizmo.rs:in_quad components=3
 crates/ui-egui/src/gizmo.rs:mm_per_px distance=1,normalized=1
 crates/ui-egui/src/gizmo.rs:on_plane dot=2

@@ -352,8 +352,15 @@ pub(crate) fn activate(app: &mut SolveApp, feature: bool, owner: u64, local: &st
         Access::Edit(node) => Editor::open(&epoch, node).map(Box::new).map(Route::Edit),
         Access::Reveal(driver) => {
             let mark = dims.marks().find(|m| m.field().is_some_and(|node| node.id == driver.id)).map(|m| m.measurement.id.clone());
-            if let Some(id) = mark {
-                dims.activate(&id);
+            let Some(id) = mark else { return Some(Route::ReadOnly) };
+            dims.activate(&id);
+            if let Some(&(feature, sketch)) = external.get(&id) {
+                // Change only the displayed dimensions. Keep the driver
+                // chosen through the next frame's scope reconciliation.
+                state.cancel_label();
+                app.viewport.edit_feature = feature;
+                app.viewport.edit_dimensions = sketch;
+                state.scope = Some((app.session.document_id.clone(), feature, sketch));
             }
             let row = by_field.get(&driver.id)?;
             app.set_status(format!("{} = {}", row.name, row.expression), false);
