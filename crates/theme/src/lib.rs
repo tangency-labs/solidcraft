@@ -634,6 +634,18 @@ pub fn contrast_ratio(a: Color32, b: Color32) -> f64 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
+/// `fill` moved toward black by `amount` (0 to 1), as a deepened fill's hover and press shades.
+pub fn darkened(fill: Color32, amount: f32) -> Color32 {
+    fill.lerp_to_gamma(Color32::BLACK, amount.clamp(0.0, 1.0))
+}
+
+/// `fill` deepened in steps of 0.02 toward black, at most 0.3, until `ink` reads on it at 4.5:1;
+/// a pair that already reads keeps its fill. `None` when it would take more: the fill would no
+/// longer look like the theme's accent, so the caller chooses the ink again instead.
+pub fn deepened_for(ink: Color32, fill: Color32) -> Option<Color32> {
+    (0..=15_u8).map(|step| darkened(fill, f32::from(step) * 0.02)).find(|deeper| contrast_ratio(ink, *deeper) >= 4.5)
+}
+
 /// Composite a translucent foreground over an opaque background in sRGB for contrast checks.
 pub fn composite(fill: Color32, background: Color32) -> Color32 {
     let rgb = fill.to_srgba_unmultiplied();
@@ -822,6 +834,16 @@ impl TabAccent {
             Color32::BLACK
         } else {
             Color32::WHITE
+        }
+    }
+
+    /// A tab's solid pill: its fill and label colour. The pill keeps the theme's on-accent ink
+    /// when a slightly deeper fill lets it read (white on Dark's green rather than black on it);
+    /// a fill too bright for that, such as a yellow, keeps its colour and takes [`Self::on_fill`].
+    pub fn pill(self, t: &Tokens) -> (Color32, Color32) {
+        match deepened_for(t.on_accent, self.color) {
+            Some(fill) => (fill, t.on_accent),
+            None => (self.color, self.on_fill(t)),
         }
     }
 
@@ -2266,6 +2288,39 @@ mod tests {
         for (t, values) in [(super::Tokens::light(), [0x2678da, 0x1a507f, 0xd6e6fa]), (super::Tokens::dark(), [0x3a88ee, 0x9cc7f5, 0x2a466e])] {
             let [color, ink, soft] = values.map(rgb);
             assert_eq!(super::TabAccent::for_ramp(&t, super::AccentRamp::Main), super::TabAccent { color, ink, soft });
+        }
+    }
+
+    #[test]
+    fn a_fill_deepens_only_as_far_as_its_ink_needs() {
+        let dark = super::Tokens::dark();
+        let deeper = super::deepened_for(dark.on_accent, dark.accent).expect("Dark's accent deepens for its white ink");
+        assert_ne!(deeper, dark.accent);
+        assert!(super::contrast_ratio(dark.on_accent, deeper) >= 4.5);
+        assert!(super::contrast_ratio(dark.on_accent, super::darkened(dark.accent, 0.3)) >= super::contrast_ratio(dark.on_accent, deeper));
+        let light = super::Tokens::light();
+        assert_eq!(super::deepened_for(light.on_accent, light.form_primary_fill), Some(light.form_primary_fill), "a readable pair keeps its fill");
+        let pale = egui::Color32::from_rgb(250, 250, 250);
+        assert_eq!(super::deepened_for(egui::Color32::WHITE, pale), None, "a pale fill is not darkened out of its look");
+    }
+
+    #[test]
+    fn tab_pills_keep_white_ink_except_on_yellow() {
+        let dark = super::Tokens::dark();
+        let sketch = super::TabAccent::for_ramp(&dark, super::AccentRamp::Sketch);
+        assert_eq!(sketch.pill(&dark), (egui::Color32::from_rgb(0x11, 0x87, 0x42), dark.on_accent), "Dark's green deepens slightly for white");
+        for (is_dark, t) in [(false, super::Tokens::light()), (true, dark)] {
+            for tab in super::AccentRamp::ALL {
+                let accent = super::TabAccent::for_ramp(&t, tab);
+                let (fill, ink) = accent.pill(&t);
+                let ratio = super::contrast_ratio(ink, fill);
+                assert!(ratio >= 4.5, "{tab:?} dark={is_dark}: pill text is {ratio:.2}:1");
+                if tab == super::AccentRamp::Mesh {
+                    assert_eq!((fill, ink), (accent.color, accent.on_fill(&t)), "dark={is_dark}: the yellow pill keeps its colour and dark ink");
+                } else {
+                    assert_eq!(ink, t.on_accent, "{tab:?} dark={is_dark}: the pill keeps the on-accent ink");
+                }
+            }
         }
     }
 
