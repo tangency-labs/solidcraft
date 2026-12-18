@@ -1681,11 +1681,9 @@ mod tests {
             edges
                 .iter()
                 .filter(|&&e| {
-                    b.edge(e)
-                        .unwrap()
-                        .curve
-                        .as_ref()
-                        .is_some_and(|c| matches!(c.kind(), CurveKind::Line(x) if x.base().nurb.is_none()))
+                    b.edge(e).unwrap().curve.as_ref().is_some_and(
+                        |c| matches!(c.kind(), CurveKind::Line(x) if x.base().nurb.is_none()),
+                    )
                 })
                 .count()
         };
@@ -1747,7 +1745,10 @@ mod tests {
         let b = create_box(&mut k, Point3::ZERO, 10.0, 20.0, 30.0).unwrap();
         for &e in b.edge_list() {
             let want = edge_checked(&mut k, &b, e, None);
-            let failed = Err(crate::SolidError::invalid_input("test", "a trim check failed"));
+            let failed = Err(crate::SolidError::invalid_input(
+                "test",
+                "a trim check failed",
+            ));
             assert_eq!(edge_checked(&mut k, &b, e, Some(failed)), want, "{e:?}");
         }
     }
