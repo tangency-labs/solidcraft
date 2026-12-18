@@ -1063,7 +1063,8 @@ struct Ready {
     dimension: Dimension,
     read: Resolved,
     on: crate::drawing_view::ViewOnSheet,
-    /// What an ordinate set's leaders stand off, as its layout reads it: read only for one.
+    /// Its view's lines, as its layout reads them ([`crate::drawing_dimension_paper::reads_view_lines`]):
+    /// what an ordinate set's leaders stand off and the visible edges extension lines start past.
     shape: Option<ShapeNow>,
     /// Asks for a font to fall back to and doesn't wait: add and its dry run run on the window thread.
     lettering: PaperFonts,
@@ -1085,13 +1086,17 @@ impl Ready {
             .map_err(|e| bad(cmd, e.to_string()))?;
         let read = read.into_iter().next().ok_or_else(|| bad(cmd, format!("dimension {} wasn't read", ids::encode(id))))?;
         let on = crate::drawing_view::view_on_sheet(s, d, dimension.view, dimension.kind.flat_body().is_none(), cmd).map_err(|why| bad(cmd, why))?;
-        let ordinate = matches!(dimension.kind, DimensionKind::Ordinate { .. });
         Ok(Ready {
             cmd,
             dimension: dimension.clone(),
             read,
             on,
-            shape: if ordinate { crate::drawing_scene::view_shape_now(s, d, dimension.view) } else { None },
+            // Its view's lines, read for the kinds the sheet lays out from them, as `alone_on_sheet` reads them.
+            shape: if crate::drawing_dimension_paper::reads_view_lines(&dimension.kind) {
+                crate::drawing_scene::view_shape_now(s, d, dimension.view)
+            } else {
+                None
+            },
             lettering: PaperFonts::new(&d.font, &d.language, false),
             text_height_mm: crate::drawing_dimension_paper::text_height_mm(d, dimension),
             direction: TextDirection::of(d),
@@ -1612,8 +1617,10 @@ fn snaps_on_sheet(s: &Session, d: &Drawing, dimension: &Dimension) -> Result<Opt
     let mut views = BTreeMap::new();
     let (mut own, mut others) = (None, Vec::new());
     for (&(id, view), r) in on_sheet.iter().zip(&read) {
-        let (Some(one), Some(on)) =
-            (d.dimension(id), views.entry(view).or_insert_with(|| crate::drawing_view::view_on_sheet(s, d, view, true, SNAPS).ok()).as_ref())
+        let Some(one) = d.dimension(id) else { continue };
+        // A flat pattern's view places what measures its flat body, not the model: as `Ready::of` places it.
+        let points_at_model = one.kind.flat_body().is_none();
+        let Some(on) = views.entry(view).or_insert_with(|| crate::drawing_view::view_on_sheet(s, d, view, points_at_model, SNAPS).ok()).as_ref()
         else {
             continue;
         };
