@@ -1689,6 +1689,27 @@ fn append_warning(warning: &mut Option<String>, note: String) {
     });
 }
 
+/// Offset Face's move of the faces at `faces` by `d` ([`kernel::offset_faces`]), done by the
+/// feature itself and by a pattern or mirror that repeats it. A thread's flank is moved exactly,
+/// as a sweep, only when its thread runs along a world axis and its groove starts in a world plane
+/// (#14683). Any other swept face is moved as a spline fitted to its offset, and so fewer faces are
+/// sweeps: `warning` then says so, once.
+fn offset_faces_noting(body: &Body, faces: &[Vec3], d: f64, warning: &mut Option<String>) -> Result<Body> {
+    let moved = kernel::offset_faces(body, faces, d)?;
+    if kernel::sweep_face_count(&moved) < kernel::sweep_face_count(body) && !warning.as_deref().is_some_and(|w| w.contains(APPROXIMATE_FLANK)) {
+        append_warning(
+            warning,
+            format!(
+                "{APPROXIMATE_FLANK}: Offset Face moves a thread's flank exactly only when the thread runs along a world axis and its groove starts in a world plane (XY, YZ or ZX)"
+            ),
+        );
+    }
+    Ok(moved)
+}
+
+/// The start of [`offset_faces_noting`]'s warning.
+const APPROXIMATE_FLANK: &str = "a swept face, such as a thread's flank, was moved approximately, as a spline fitted to its offset";
+
 /// Warn of a modelled thread depth that ran past its wall, given as (depth, wall length) (#30844).
 fn warn_short_thread(warning: &mut Option<String>, short: Option<(f64, f64)>) {
     if let Some((depth, wall)) = short {
@@ -4516,6 +4537,16 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved tapped holes with a thread depth rebuild once (#30844): one past its wall is no
         // longer refused when cosmetic, and carries a warning when modelled.
         "thread-depth-past-wall-30844".hash(&mut h);
+    }
+    if matches!(f.kind, FeatureKind::OffsetFace { .. }) {
+        // Saved Offset Faces predating the note on a thread flank moved approximately rebuild once.
+        "offset-face-approximate-flank-note".hash(&mut h);
+    }
+    if let FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. } = &f.kind
+        && features.iter().any(|g| doc.feature(g.0).is_some_and(|g| matches!(g.kind, FeatureKind::OffsetFace { .. })))
+    {
+        // Saved patterns and mirrors of an Offset Face rebuild once, for the same note.
+        "offset-face-approximate-flank-note".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::Hole { far: Some(_), .. }) {
         // Saved holes with a far seat, built before seats that meet were refused, are checked once.
@@ -13676,6 +13707,16 @@ pub(crate) fn point(vals: &BTreeMap<String, Value>, p: &crate::PointExpr) -> Res
     let [x, y, z] = p;
     let v = Vec3::new(val(vals, x, Kind::Length)?, val(vals, y, Kind::Length)?, val(vals, z, Kind::Length)?);
     if [v.x, v.y, v.z].iter().all(|c| c.is_finite() && c.abs() < 1e9) { Ok(v) } else { Err(DocError::Invalid("the position is out of range".into())) }
+}
+
+/// A Split Face's saved sweep direction as its unit vector, so its length never matters: none
+/// when it is omitted (the face's normal is used), refused when it has no direction (zero, or not
+/// finite) instead of falling back to the normal.
+fn split_face_direction(direction: &Option<crate::Dir>) -> Result<Option<Vec3>> {
+    let Some(d) = direction else { return Ok(None) };
+    crate::unit_direction(d.0)
+        .map(Some)
+        .ok_or_else(|| DocError::Invalid("Split Face: the direction is zero: give it a direction [x, y, z] that isn't [0, 0, 0]".into()))
 }
 
 /// A primitive's axis (#18822) or a hole's direction: its components evaluated as unitless
@@ -30350,7 +30391,7 @@ fn replay_planned(
                     continue;
                 }
                 let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
-                let nb = mb.traced().then(kernel::offset_faces(&mb.body, &moved, d)?);
+                let nb = mb.traced().then(offset_faces_noting(&mb.body, &moved, d, warning)?);
                 if let Some(slot) = st.bodies.get_mut(i) {
                     *slot = mb.remade(nb);
                 }
@@ -33460,6 +33501,12 @@ fn eval_feature(
         })),
         _ => None,
     };
+    // How a Chamfer measures its sizes: exactly, or as chamfers saved before were built (a knife
+    // edge by the ball, [`crate::ChamferMeasure`]); every other feature's chamfers exactly.
+    let _knife_scope = match &f.kind {
+        FeatureKind::Chamfer { measure, .. } => Some(kernel::chamfers_as_before_scope(measure.as_before())),
+        _ => None,
+    };
     // A fillet keeping the edges past its faces that fails where rolling past them builds rolls
     // past, saying so: keeping the edge never refuses a fillet that built before (#30466).
     let keeping_edges = matches!(&f.kind, FeatureKind::Fillet { overflow: crate::FilletOverflow::KeepEdges, fit, style, .. } if fit.is_exact() && style.is_constant());
@@ -34597,7 +34644,8 @@ fn eval_feature_kind(
                         let ss = path_with_frame(ss, &crate::mat_mul(&inverse, &doc.component_transform(owner)), &inverse)?;
                         let along = crate::mat_mul(&inverse, &doc.component_transform(f.component));
                         let picked_wires = split_wires(&ss, wires)?;
-                        kernel::curves3d_tool(&mb.body, &picked, picked_wires, direction.map(|d| crate::apply_vector(&along, d.0)))?
+                        let unit = split_face_direction(direction)?;
+                        kernel::curves3d_tool(&mb.body, &picked, picked_wires, unit.map(|d| crate::apply_vector(&along, d)))?
                     }
                     (None, Some(sid)) => {
                         let ss = require_sketch(doc, st, sid.0, "sketch")?;
@@ -34625,7 +34673,9 @@ fn eval_feature_kind(
                         if curves.is_empty() {
                             return Err(DocError::Invalid(format!("sketch `{}` has no curves to split with", ss.name)));
                         }
-                        kernel::SplitTool::Curves { plane: ss.plane, curves, along: direction.map(|d| crate::apply_vector(&along, d.0)) }
+                        // The direction as its unit vector, as for 3D curves above.
+                        let unit = split_face_direction(direction)?;
+                        kernel::SplitTool::Curves { plane: ss.plane, curves, along: unit.map(|d| crate::apply_vector(&along, d)) }
                     }
                     (None, None) => {
                         let framed = if face_bodies.is_empty() {
@@ -35775,7 +35825,8 @@ fn eval_feature_kind(
                 return Ok(());
             }
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
-            let nb = Traced::step(kernel::offset_faces(&mb.body, &crate::plain(faces), d)?, &[&mb.traced()]);
+            let moved = offset_faces_noting(&mb.body, &crate::plain(faces), d, warning)?;
+            let nb = Traced::step(moved, &[&mb.traced()]);
             if let Some(slot) = st.bodies.get_mut(i) {
                 *slot = mb.remade(nb);
             }
@@ -38696,6 +38747,7 @@ mod chain_tests {
             flip: false,
             body: None,
             tangent_chain: false,
+            measure: crate::ChamferMeasure::NEW,
         };
         let warning = build(socket, bevel).0.unwrap_or_default();
         assert!(warning.starts_with("2 edges that the picked edge runs on into smoothly are still sharp"), "{warning}");
