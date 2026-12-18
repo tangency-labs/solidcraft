@@ -74,6 +74,7 @@ use solidcore::blend::fillet_executive::session::{
 };
 use solidcore::blend::fillet_executive::FilletLaw;
 use solidcore::blend::fillet_geom::p1::{FilletCornerType, FilletErrorType};
+pub use solidcore::blend::fillet_law::RoundSection;
 use solidcore::blend::fillet_section::section::GN_THUMBWEIGHT_EQUAL_AREA;
 use solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
 use solidcore::blend::fillet_solver::p5::is_concave_edge;
@@ -8175,6 +8176,7 @@ pub fn fillet_variable_with(
         knots,
         radii,
         contract,
+        RoundSection::RollingBall,
     )
 }
 
@@ -8235,6 +8237,7 @@ pub fn fillet_variable_ordered_with(
         knots,
         radii,
         contract,
+        RoundSection::RollingBall,
     )
 }
 
@@ -8279,6 +8282,34 @@ pub fn fillet_variable_from_with(
         knots,
         radii,
         contract,
+        RoundSection::RollingBall,
+    )
+}
+
+/// [`fillet_variable_from`] building the round `section` ([`RoundSection`]): the rolling
+/// ball ([`fillet_variable_from`]'s), or the circles square to the edge.
+///
+/// # Errors
+/// As [`fillet_variable_from`].
+pub fn fillet_variable_from_section(
+    body: &Body,
+    edge: usize,
+    start: [f64; 3],
+    degree: usize,
+    knots: &[f64],
+    radii: &[f64],
+    section: RoundSection,
+) -> Result<()> {
+    fillet_variable_impl(
+        body,
+        None,
+        edge,
+        VariableStart::Point(start),
+        degree,
+        knots,
+        radii,
+        Contract::Closed,
+        section,
     )
 }
 
@@ -8303,6 +8334,31 @@ pub fn fillet_variable_chain_from(
     degree: usize,
     knots: &[f64],
     radii: &[f64],
+) -> Result<()> {
+    fillet_variable_chain_from_section(
+        body,
+        edges,
+        start,
+        degree,
+        knots,
+        radii,
+        RoundSection::RollingBall,
+    )
+}
+
+/// [`fillet_variable_chain_from`] building the round `section` ([`RoundSection`]) along the
+/// chain.
+///
+/// # Errors
+/// As [`fillet_variable_chain_from`].
+pub fn fillet_variable_chain_from_section(
+    body: &Body,
+    edges: &[usize],
+    start: [f64; 3],
+    degree: usize,
+    knots: &[f64],
+    radii: &[f64],
+    section: RoundSection,
 ) -> Result<()> {
     let contract = Contract::Closed;
     if !law_ok(degree, knots, radii) || edges.is_empty() {
@@ -8336,6 +8392,10 @@ pub fn fillet_variable_chain_from(
                 "a radius law along edges that are not one open tangent chain",
             )));
         };
+        let laws = laws
+            .into_iter()
+            .map(|law| law.with_section(section))
+            .collect();
         let expect = blend_expect(k, b, contract)?;
         let (r0, r1) = (
             radii.first().copied().unwrap_or(0.0),
@@ -8371,6 +8431,7 @@ enum VariableStart {
     Point([f64; 3]),
 }
 
+#[allow(clippy::too_many_arguments)] // the plain call's, the contract and the section
 fn fillet_variable_impl(
     body: &Body,
     order: Option<&crate::Order>,
@@ -8380,6 +8441,7 @@ fn fillet_variable_impl(
     knots: &[f64],
     radii: &[f64],
     contract: Contract,
+    section: RoundSection,
 ) -> Result<()> {
     if !law_ok(degree, knots, radii) {
         return Err(Error::Argument);
@@ -8424,7 +8486,7 @@ fn fillet_variable_impl(
         // a law wider than its band's room is no refusal of its own: the round overflows
         // across the cliff there (docs/generic-blend.md §3.4), and the construction's own
         // checks refuse what does not build (§3.3 to §3.5)
-        let law = FilletLaw::of_radii(degree, knots, radii, reversed)?;
+        let law = FilletLaw::of_radii(degree, knots, radii, reversed)?.with_section(section);
         // (#24765) a closed edge whose law has a corner where the edge closes: the round's two
         // ends there are two circles of one ball, which the closed round joins only where they
         // nearly coincide. Where the round then fails with no reason of its own (a generic
