@@ -4065,15 +4065,27 @@ pub fn curve_face_gap_bound_within_counted(
 ) -> Result<(Option<f64>, usize)> {
     let [lo, hi] = range;
     // (only where the bisection would bound the gap: a valid range and floor, inside the
-    // curve's domain)
+    // curve's domain, as [`bisected_surface_gap_bound`] takes it; outside it the bisection
+    // answers `None` before it polls the kernel's stop, an answer no memo keeps)
     let valid = lo.is_finite() && hi.is_finite() && lo < hi && floor.is_finite() && floor >= 0.0;
+    let cn = if valid {
+        NurbsCurve::of(curve).ok()
+    } else {
+        None
+    };
+    let inside = cn.as_ref().is_some_and(|cn| {
+        matches!(
+            (cn.u.get(cn.p), cn.u.get(cn.n)),
+            (Some(&d0), Some(&d1)) if d0 <= lo && hi <= d1
+        )
+    });
     let finite = valid && enough.is_finite();
     if finite {
         // (a cancelled run stops here, as the bisection would: no bound under a cancel, and
         // before the face is looked up, so a stopped call is stopped whatever the face)
         k.check_cancelled(OP)?;
     }
-    let memo_key = if valid {
+    let memo_key = if valid && inside {
         let rec = brep.face(face)?;
         rec.surface.as_ref().and_then(|surface| {
             let mut d = curve_face_gap_base_digest(
@@ -4109,14 +4121,10 @@ pub fn curve_face_gap_bound_within_counted(
     }
     if finite {
         let rec = brep.face(face)?;
-        if let (Some(surface), Ok(cn)) = (rec.surface.as_ref(), NurbsCurve::of(curve)) {
-            let inside = matches!(
-                (cn.u.get(cn.p), cn.u.get(cn.n)),
-                (Some(&d0), Some(&d1)) if d0 <= lo && hi <= d1
-            );
+        if let (Some(surface), Some(cn)) = (rec.surface.as_ref(), cn.as_ref()) {
             if inside {
                 let surface = surface.clone_for_evaluation()?;
-                if let Some(g) = plane_face_gap_bound(k, &surface, &cn, range)? {
+                if let Some(g) = plane_face_gap_bound(k, &surface, cn, range)? {
                     if g <= enough && g <= over {
                         if let Some(key) = memo_key {
                             k.caches
@@ -16493,6 +16501,38 @@ mod tests {
         assert_eq!(exact.map(f64::to_bits), fresh_exact.map(f64::to_bits));
         assert_eq!(g.map(f64::to_bits), fresh_within.0.map(f64::to_bits));
         assert_eq!(pieces, fresh_within.1);
+    }
+
+    /// A range past the curve's domain is refused by the bisection before it polls the
+    /// kernel's stop. That refusal is not kept: a cancelled kernel sharing the memos answers
+    /// it as a fresh cancelled kernel does, never with a cancellation the memo hit polled.
+    #[test]
+    fn a_range_past_the_curves_domain_is_not_kept_in_the_within_memo() {
+        let (k, b, caps) = cap_circles();
+        let (f, circle, _) = caps.first().unwrap();
+        let cn = NurbsCurve::of(circle).unwrap();
+        let end = *cn.u.get(cn.n).unwrap();
+        let past = [end + 1.0, end + 2.0];
+        let within = [f64::NEG_INFINITY, f64::INFINITY];
+        let first =
+            curve_face_gap_bound_within_counted(&k, &b, *f, circle, past, 1e-8, within).unwrap();
+        assert_eq!(first, (None, 0));
+        let token = crate::kernel::CancelToken::default();
+        token.cancel();
+        let fresh = Kernel {
+            cancel: Some(token.clone()),
+            ..Kernel::default()
+        };
+        let mut shared = Kernel {
+            cancel: Some(token),
+            ..Kernel::default()
+        };
+        shared.share_memos(&k.shared_memos());
+        let alone = curve_face_gap_bound_within_counted(&fresh, &b, *f, circle, past, 1e-8, within);
+        let after =
+            curve_face_gap_bound_within_counted(&shared, &b, *f, circle, past, 1e-8, within);
+        assert!(matches!(alone, Ok((None, 0))), "{alone:?}");
+        assert!(matches!(after, Ok((None, 0))), "{after:?}");
     }
 
     /// A cancelled kernel with a finite `enough` stops before it looks the face up: a face
