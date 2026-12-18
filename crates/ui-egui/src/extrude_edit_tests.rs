@@ -3322,3 +3322,37 @@ fn extrude_from_the_parent_onto_a_moved_parts_face_joins_it() {
     assert_eq!(h.app.session.model.state().bodies.len(), 1, "no new body");
     assert!((volume(&h, "Body2") - want).abs() < 1e-3 * want, "{}", volume(&h, "Body2"));
 }
+
+/// An extrude made without picking profiles, from a square with a round hole, saves the default
+/// as a rule (`drawn_material`) that follows the sketch (#33362). Edited with its picks
+/// unchanged, it keeps the rule, so a later redraw of the outline still builds; picking a profile
+/// saves that pick instead.
+#[test]
+fn an_unchanged_edit_keeps_the_default_profile_rule() {
+    use solidcraft_engine::doc::ProfileSel;
+    let mut h = Harness::new();
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY","name":"Base"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,0],[40,0],[40,40],[0,40]],"closed":true})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center":[20,20],"radius":5})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.extrude", json!({"sketch":"Base","distance":"5 mm","name":"Depth","body_name":"Main"})).unwrap();
+    let profiles = |h: &Harness| {
+        let FeatureKind::Extrude { profiles, .. } = &h.app.session.doc.find_feature("Depth").unwrap().kind else { panic!("extrude") };
+        profiles.clone()
+    };
+    assert_eq!(profiles(&h), ProfileSel::DrawnMaterial);
+    open(&mut h);
+    let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(commands[0].1["params"]["profiles"], json!({"type":"drawn_material"}), "{:?}", commands[0]);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.frames(4);
+    assert_eq!(profiles(&h), ProfileSel::DrawnMaterial);
+    // Picking the plate's region again is a pick: it is saved as that pick.
+    let id = h.app.session.doc.find_feature("Depth").unwrap().id;
+    let mut d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+    d.active = 0;
+    let plate = solidcraft_engine::Sel::Profile { sketch, index: 0 };
+    d.take_box(&h.app.session, vec![plate], false);
+    let commands = crate::dialogs::apply_commands(&h.app, &d).unwrap();
+    assert!(commands[0].1["params"]["profiles"].is_array(), "{:?}", commands[0]);
+}
