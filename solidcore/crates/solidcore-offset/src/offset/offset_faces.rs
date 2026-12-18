@@ -657,7 +657,8 @@ impl OffsetFacesExecutive {
         &self.reason
     }
 
-    /// `GetFollowedBlends`: how many blends follow the moved faces.
+    /// `GetFollowedBlends`: how many blends follow the moved faces, taken off and put back.
+    /// (Not in the fork) none for a stretch: its rounds move with the face.
     #[must_use]
     pub const fn followed_blends(&self) -> usize {
         self.followed
@@ -3584,8 +3585,10 @@ impl OffsetFacesExecutive {
         };
         match b.with_rollback(|b| stretch::apply(k, b, &plan), |r| matches!(r, Ok(true))) {
             Ok(true) => {
+                // the stretch's diagnostics, not those of the edit it replaces
                 self.refusal = OffsetFacesRefusal::None;
                 self.reason.clear();
+                self.followed = 0;
                 Ok(())
             }
             Err(e) if e.is_unported_or_cancelled() => Err(e),
@@ -3614,6 +3617,9 @@ impl OffsetFacesExecutive {
         motion: &crate::topology::brep::local_operation::FaceMotion,
         surface: Surface,
     ) -> Result<()> {
+        self.refusal = OffsetFacesRefusal::None;
+        self.reason.clear();
+        self.followed = 0;
         if let Some(t) = motion.translation() {
             let tol = b.tolerance();
             if let Some(plan) = stretch::plan(k, b, face, t, tol)? {
@@ -6944,6 +6950,108 @@ mod tests {
             !put || grown.is_empty(),
             "put on with grown tolerances: {grown:?}"
         );
+    }
+
+    /// Not in the fork: an executive used again after a refusal reports the move that
+    /// built, not the one refused before it. The side of the block rounded R12 with an R5 rim
+    /// moved in by 11 through a blind bore is refused (a refusal and a reason); moved in by
+    /// 5.9 by Transform Face, then by Offset Face, each a stretch, it builds with no refusal,
+    /// no reason and no blend followed: a stretch takes no blend off, the rounds move with
+    /// the side.
+    /// Not in the fork: a ring face grows along the stretch by the reach its moved boundary
+    /// needs and no more: every point of the cap moves by `t`, so it lies within `|t|` of a
+    /// point of the face, plus the face's boundary's own stand-off from its surface (the
+    /// largest tolerance of its vertices and edges, `tau`). The bottom of the block rounded
+    /// R12 with an R5 rim, x from -21 to 21, its side x = 21 moved out 5: its surface grows
+    /// across both its sides along x by `5 + tau` (no fixed share of the move).
+    #[test]
+    fn a_ring_face_grows_by_the_reach_its_moved_boundary_needs() {
+        use crate::math::Point2;
+        let (mut k, mut b) = block_rounded(12.0, 5.0);
+        let side = face_where(&b, |p| (p.x - 21.0).abs() < 1e-6);
+        let bottom = face_where(&b, |p| p.z.abs() < 1e-6);
+        let along_x = |k: &Kernel, b: &Brep| {
+            let s = crate::topology::face::p2::surface(b, bottom)
+                .unwrap()
+                .unwrap()
+                .clone();
+            let n = s.natural_uv_domain_with_nurb(k).unwrap();
+            let xs: Vec<f64> = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)]
+                .iter()
+                .map(|&(u, v)| {
+                    let q = n.evaluate(u, v);
+                    s.evaluate_point(k, Point2::new(q.x, q.y)).unwrap().x
+                })
+                .collect();
+            let lo = xs.iter().copied().fold(f64::INFINITY, f64::min);
+            let hi = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            (lo, hi)
+        };
+        let mut tau = 0.0_f64;
+        for v in crate::topology::face::p4::vertices(&b, bottom, None, false, None).unwrap() {
+            tau = tau.max(b.vertex(v).unwrap().tolerance);
+        }
+        for e in face_edges(&b, bottom).unwrap() {
+            tau = tau.max(b.edge(e).unwrap().tolerance);
+        }
+        let (lo0, hi0) = along_x(&k, &b);
+        let tol = b.tolerance();
+        let plan = stretch::plan(&k, &mut b, side, Vec3::new(5.0, 0.0, 0.0), tol)
+            .unwrap()
+            .unwrap();
+        assert!(stretch::apply(&mut k, &mut b, &plan).unwrap());
+        let (lo, hi) = along_x(&k, &b);
+        let want = 5.0 + tau;
+        for (grown, side) in [(hi - hi0, "x max"), (lo0 - lo, "x min")] {
+            assert!(
+                (grown - want).abs() <= 1e-9,
+                "{side}: grown by {grown}, the reach is {want}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_executive_used_again_reports_the_stretch_that_built() {
+        use crate::boolean::api_brep::boolean_difference;
+        use crate::topology::brep::local_operation::{transformed_face_surface, FaceMotion};
+        let bored = |k: &mut Kernel| {
+            let (_, b) = block_rounded(12.0, 5.0);
+            let along_x = crate::geom::axis2_placement::Axis2Placement::new(
+                Point3::new(-22.0, 0.0, 28.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Vec3::new(0.0, 0.0, 1.0),
+            );
+            let bore = crate::primitive::api_primitives::create_cylinder_on(k, &along_x, 2.0, 37.0)
+                .unwrap();
+            boolean_difference(k, b, bore).unwrap()
+        };
+        for transform in [true, false] {
+            let (mut k, _) = block_rounded(12.0, 5.0);
+            let mut b = bored(&mut k);
+            let side = face_where(&b, |p| (p.x - 21.0).abs() < 1e-6);
+            let mut ex = OffsetFacesExecutive::new();
+            assert!(ex.offset_faces(&mut k, &mut b, &[side], -11.0).is_err());
+            assert!(!ex.reason().is_empty(), "the refusal names its reason");
+            let r = if transform {
+                let motion =
+                    FaceMotion::new(Vec3::new(-5.9, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0).unwrap();
+                let surface = transformed_face_surface(&k, &b, side, &motion)
+                    .unwrap()
+                    .unwrap();
+                ex.transform_following(&mut k, &mut b, side, &motion, surface)
+            } else {
+                ex.offset_faces(&mut k, &mut b, &[side], -5.9)
+            };
+            let what = if transform {
+                "Transform Face"
+            } else {
+                "Offset Face"
+            };
+            assert!(r.is_ok(), "{what}: {r:?}");
+            assert_eq!(ex.refusal(), OffsetFacesRefusal::None, "{what}");
+            assert!(ex.reason().is_empty(), "{what}: {}", ex.reason());
+            assert_eq!(ex.followed_blends(), 0, "{what}");
+        }
     }
 
     /// Not in the fork: the side x = 21 of the block rounded R12 with an R5 rim, with a blind
