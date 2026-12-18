@@ -111,12 +111,13 @@ pub fn note_numeric_edit(ui: &egui::Ui, response: &egui::Response, text: Option<
     let ctx = ui.ctx();
     let previous = ctx.data(|data| data.get_temp::<NumericEdit>(numeric_edit_id()));
     if committed || !response.has_focus() || response.lost_focus() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-        if previous.as_ref().is_some_and(|edit| edit.id == response.id) {
+        // A field of the same id in another window leaves this window's record alone.
+        if previous.as_ref().is_some_and(|edit| edit.id == response.id && edit.viewport == ctx.viewport_id()) {
             ctx.data_mut(|data| data.remove::<NumericEdit>(numeric_edit_id()));
         }
         return;
     }
-    let previous = previous.filter(|edit| edit.id == response.id);
+    let previous = previous.filter(|edit| edit.id == response.id && edit.viewport == ctx.viewport_id());
     let Some(text) = text.or_else(|| previous.as_ref().map(|edit| edit.text.as_str())) else { return };
     if !crate::expressions(ctx).is_some_and(|host| pending_unit(host.as_ref(), text)) {
         ctx.data_mut(|data| data.remove::<NumericEdit>(numeric_edit_id()));

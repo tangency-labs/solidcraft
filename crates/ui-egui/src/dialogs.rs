@@ -7940,6 +7940,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             if crate::ui_kit::Container::modal_input_blocked(ctx) {
                 chords.undo.clear();
                 chords.redo.clear();
+                chords.undo_after_click.clear();
                 chords.blocked = true;
             }
             chords
@@ -8112,7 +8113,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         // in the app and through the same input owners as the window's other keys.
         if let Some(back) = window_keys.step
             && !crate::dialog_drag_undo::step(&mut d, back)
-            && let Some(key) = (if back { chords.undo.first() } else { chords.redo.first() })
+            && let Some(key) = (if back { chords.undo.first().or(chords.undo_after_click.first()) } else { chords.redo.first() })
         {
             app.dialog_window.keys_out.push(key.clone());
         }
@@ -8267,9 +8268,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         // Only a key press does: the OK button and a rebound OK key keep the dialog's choice.
         // The Shift is the one the Enter press itself carried, not the keyboard's state when the
         // frame is read: Shift pressed or released in the same frame must not change the answer.
-        // An Enter in the dialog's own window carries its own Shift: a Shift+Enter in the main
-        // window in the same frame is another press (#34244 review).
-        let enter_shift = if window_keys.enter {
+        // An Enter in the dialog's own window carries its own Shift, also one a field of the window
+        // took: a Shift+Enter in the main window in the same frame is another press (#34244 review).
+        let enter_shift = if window_keys.enter || window_keys.enter_shift {
             window_keys.enter_shift
         } else {
             ctx.input(|i| {

@@ -73,6 +73,9 @@ pub(crate) struct Keys {
 pub(crate) struct Chords {
     pub undo: Vec<String>,
     pub redo: Vec<String>,
+    /// Undo's keys in a frame whose primary release may pick: that pick is recorded before the
+    /// step, so Undo takes it back even when no step existed before the click.
+    pub undo_after_click: Vec<String>,
     /// The dialog's value field: Undo and Redo also work while it has the keyboard.
     pub value_focus: Option<egui::Id>,
     /// The keys bound to Dialog OK and Pop Out Dialog: a modified Enter among them (Ctrl+Enter) is
@@ -329,10 +332,11 @@ pub(crate) fn show<R: Default>(
         // Not while the primary button is held in the window: the docked tracker refuses a step
         // under a press, and the chord then goes nowhere (#34244 review).
         let held = ctx.input(|i| i.pointer.primary_down());
+        let released = ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary));
         let step = (!typed && !chords.blocked && !popup && !held)
             .then(|| {
                 crate::dialog_drag_undo::pressed(&ctx, chords.value_focus, |key| {
-                    if chords.undo.iter().any(|k| k == key) {
+                    if chords.undo.iter().any(|k| k == key) || (released && chords.undo_after_click.iter().any(|k| k == key)) {
                         Some(true)
                     } else if chords.redo.iter().any(|k| k == key) {
                         Some(false)
