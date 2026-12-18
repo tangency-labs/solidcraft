@@ -14,6 +14,7 @@ fn v(x: f64, y: f64, z: f64) -> Vec3 {
     Vec3 { x, y, z }
 }
 
+#[allow(unsafe_code)]
 fn across() -> solidcraft_kernel_dylib::DylibKernel {
     // SAFETY: the entry this test binary links, alive as long as the program.
     unsafe { solidcraft_kernel_dylib::from_entry(solidcraft_kernel_v1, std::path::Path::new("linked")) }.unwrap()
