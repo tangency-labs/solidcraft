@@ -8,10 +8,10 @@
 macro_rules! graphics_preferences {
     ($next:ident $(, $rest:ident)* ; $($fields:tt)*) => {
         $next! { $($rest),* ; $($fields)*
+            /// Allow simpler display meshes during navigation. The settled view keeps its selected detail.
+            adaptive_mesh_detail: bool = true, PAGE_GRAPHICS => check_tr("prefs.graphics_page.adaptive_mesh_detail");
             /// Soft contact shading in the GPU viewport; optional and applied immediately.
             ambient_occlusion: bool = false, PAGE_GRAPHICS;
-            /// Optional schematic markings on threaded cylindrical walls; off for new and older preferences.
-            cosmetic_threads: bool = false, PAGE_GRAPHICS;
             /// A preview that removes material shows the removed shape as a red see-through ghost. Off:
             /// the ghost is fully transparent and only its outline is drawn (`preview::Colors::cut_tint`).
             /// A Combine's preview always shows its ghosts.

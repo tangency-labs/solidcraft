@@ -265,6 +265,7 @@ fn labels(record: &Sheet) -> Set {
             font: String::new(),
             text_direction: crate::drawing_dimension_paper::TextDirection::Aligned,
             text_height: solidcraft_doc::drawing::DEFAULT_TEXT_MM,
+            ends: Vec::new(),
         },
         &[],
         true,
@@ -448,7 +449,7 @@ fn sheet_sketch_strokes_keep_fit_periodic_and_quintic_splines_exact() {
 }
 
 #[test]
-fn sheet_sketch_strokes_omit_construction_and_refuse_centerlines_by_name() {
+fn sheet_sketch_strokes_omit_construction_and_name_invalid_centerlines() {
     let (mut s, owner, id) = stroke_editor();
     run(&mut s, "sketch.line", json!({"points":[[10,10],[30,10]],"infer":false}));
     let mut solved = s.doc.solve_sheet_sketch(owner, id).unwrap();
@@ -460,10 +461,14 @@ fn sheet_sketch_strokes_omit_construction_and_refuse_centerlines_by_name() {
     solved.sketch.curves[0].construction = true;
     solved.sketch.curves[0].infinite = true;
     assert!(sketch::paper_group(&solved, 0.5).unwrap().items.is_empty());
-    for construction in [false, true] {
-        solved.sketch.curves[0].infinite = false;
+    solved.sketch.curves[0].infinite = false;
+    assert!(sketch::paper_group(&solved, 0.5).unwrap().items.is_empty());
+    for construction in [true, false] {
         solved.sketch.curves[0].construction = construction;
         solved.sketch.curves[0].centerline = true;
+        if !construction {
+            solved.sketch.curves[0].kind = solidcraft_sketch::CurveKind::Circle { c: 1, r: 10.0 };
+        }
         let why = sketch::paper_group(&solved, 0.5).unwrap_err().to_string();
         assert!(
             why.contains(&ids::encode(owner)) && why.contains(&ids::encode(solved.sheet)) && why.contains(&ids::encode(id)) && why.contains(&curve),
@@ -3776,6 +3781,37 @@ fn todays_sheets_paint_every_kind_in_the_same_order() {
     assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&built.scene));
 }
 
+/// Each placement is picked within its saved rectangle. Overlap follows the shared hit rule:
+/// the smaller box wins, then the image painted last, even when both use the same file.
+#[test]
+fn sheet_image_hits_follow_the_placement_rectangle_and_paint_order() {
+    let (mut s, sheet, _) = front_and_top();
+    let folder = crate::tests::Folder::new("pick-sheet-images");
+    let file = folder.path("red-blue.png");
+    std::fs::write(&file, crate::drawing_pictures::tests::red_blue()).unwrap();
+    let mut add =
+        |rect: [i32; 4]| id_in(run(&mut s, "drawing.image.add", json!({"sheet": ids::encode(sheet), "file": file, "rect_mm": rect})), "image");
+    let big = add([30, 50, 90, 90]);
+    let first = add([40, 60, 65, 75]);
+    let second = add([40, 60, 65, 75]);
+    let built = built(&s, sheet);
+    let cached = settled(&mut s, sheet);
+    assert_eq!(&*cached.objects, built.objects.as_slice());
+    let painted: Vec<_> = built.scene.groups.iter().filter(|group| group.kind == ObjectKind::SheetImage).map(|g| g.object).collect();
+    let objects: Vec<_> = built.objects.iter().filter(|object| object.kind == ObjectKind::SheetImage).collect();
+    assert_eq!(objects.iter().map(|one| one.object).collect::<Vec<_>>(), painted);
+    assert_eq!(objects.len(), 3);
+    for one in objects {
+        let expected = if one.object == big { ([30., 50.], [90., 90.]) } else { ([40., 60.], [65., 75.]) };
+        assert_eq!(one.bounds_mm, Aabb2 { min: Vec2::from(expected.0), max: Vec2::from(expected.1) });
+    }
+    let top = *painted.iter().rev().find(|id| **id == first || **id == second).unwrap();
+    let pick = |x, y| hit(&built.objects, Vec2::new(x, y), 0.0).map(|object| object.object);
+    assert_eq!(pick(41.0, 61.0), Some(top));
+    assert_eq!(pick(35.0, 55.0), Some(big));
+    assert_eq!(pick(29.0, 55.0), None);
+}
+
 /// Groups paint by their band, not by when they join (#4890): a sheet's note that joins before a
 /// view's dimension and note still paints after them, so the scene is `build`'s, byte for byte, and
 /// the sheet's objects are listed in the same order, as `hit` reads them.
@@ -4015,6 +4051,8 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
                 tolerance: None,
                 last_good: None,
                 from_model: None,
+                first_end: None,
+                second_end: None,
                 text_height: None,
                 length_format: None,
             };
@@ -4039,6 +4077,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
                 0.0,
                 None,
                 LineGroup::DEFAULT,
+                [EndStyle::default(); 2],
                 crate::drawing_dimension_paper::TextDirection::of(drawing),
                 &lettering,
                 Default::default(),
@@ -4172,16 +4211,21 @@ fn a_dimensions_text_is_in_the_reply_and_the_export() {
     assert_eq!(exported["dimensions"][0]["drawn"], json!(true), "{exported}");
 }
 
-/// A dimension's text is set in its drawing's language and font: changing either reads it again,
-/// as changing the units does.
+/// A dimension's text is set in its drawing's language and font, and its lines end as its sheet
+/// says: changing any of them reads it again, as changing the units does.
 #[test]
-fn a_new_language_or_font_reads_the_dimensions_again() {
+fn a_new_language_font_or_end_style_reads_the_dimensions_again() {
     let (mut s, sheet, [front, _]) = front_and_top();
     let id = top_edge(&mut s, front);
     settled(&mut s, sheet);
     assert!(extract(&mut s, sheet).unwrap().stale_dimensions.is_empty());
-    for change in [json!({"language": "de"}), json!({"font": solidcraft_sketch::DEFAULT_FONT_FAMILY})] {
-        run(&mut s, "drawing.set", change.clone());
+    let changes = [
+        ("drawing.set", json!({"language": "de"})),
+        ("drawing.set", json!({"font": solidcraft_sketch::DEFAULT_FONT_FAMILY})),
+        ("drawing.sheet.set", json!({"sheet": ids::encode(sheet), "terminator": "oblique"})),
+    ];
+    for (command, change) in changes {
+        run(&mut s, command, change.clone());
         assert_eq!(extract(&mut s, sheet).unwrap().stale_dimensions, vec![id], "{change}");
         let again = settled(&mut s, sheet);
         assert!(again.stale_dimensions.is_empty() && again.dimensions.iter().any(|d| d.dimension == id && d.drawn), "{change}");
@@ -8607,23 +8651,60 @@ fn sheet_spline_handles_are_retained_and_bounded() {
 }
 
 #[test]
-fn sheet_centerline_refusal_preserves_exportable_strokes_and_history() {
+fn sheet_centerline_survives_reopen_undo_redo_and_export() {
     let (mut s, owner, id) = stroke_editor();
-    let line = run(&mut s, "sketch.line", json!({"points":[[10,10],[30,10]],"infer":false}))["curves"][0].clone();
-    let original = sketch::paper_group(&s.doc.solve_sheet_sketch(owner, id).unwrap(), 0.5).unwrap();
-    let before = s.doc.clone();
-    let history = (s.undo.len(), s.redo.len(), s.evaluations);
-    for params in [json!({"curves":[line],"value":true}), json!({"curves":[line]})] {
-        let why = s.execute("sketch.centerline", &params).unwrap_err().to_string();
-        assert!(why.contains("centerline"), "{why}");
-        assert!(Arc::ptr_eq(&before, &s.doc));
-        assert_eq!((s.undo.len(), s.redo.len(), s.evaluations), history);
-        let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
-        let group = sketch::paper_group(&reopened.solve_sheet_sketch(owner, id).unwrap(), 0.5).unwrap();
-        assert_eq!(group, original);
-        let scene = Scene::new(Vec2::new(420.0, 297.0), vec![group]);
-        let svg = solidcraft_io::paper::paper_svg(&scene.prepare().unwrap(), &NoPictures, DEFAULT_DPI).unwrap().0;
-        assert!(String::from_utf8(svg).unwrap().contains("data-kind=\"sketch\""));
+    let line = run(&mut s, "sketch.line", json!({"points":[[50,50],[150,50]],"infer":false}))["curves"][0].clone();
+    let strokes = |s: &Session| sketch::paper_group(&s.doc.solve_sheet_sketch(owner, id).unwrap(), 0.5).unwrap();
+    let original = strokes(&s);
+    let history = (s.undo.len(), s.evaluations);
+    run(&mut s, "sketch.centerline", json!({"curves":[line],"value":true}));
+    assert_eq!((s.undo.len(), s.evaluations), (history.0 + 1, history.1));
+    let centerline = strokes(&s);
+    assert!(matches!(centerline.items.as_slice(), [Item::Stroke { pattern: Some(_), .. }]));
+    let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    assert_eq!(sketch::paper_group(&reopened.solve_sheet_sketch(owner, id).unwrap(), 0.5).unwrap(), centerline);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(strokes(&s), original);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(strokes(&s), centerline);
+    run(&mut s, "sketch.centerline", json!({"curves":[line]}));
+    assert_eq!(strokes(&s), original);
+    run(&mut s, "sketch.centerline", json!({"curves":[line],"value":true}));
+    run(&mut s, "sketch.finish", json!({}));
+    let sheet = s.doc.solve_sheet_sketch(owner, id).unwrap().sheet;
+    run(&mut s, "drawing.sheet.set", json!({"sheet":ids::encode(sheet),"line_group":"0.7"}));
+    let shown = settled(&mut s, sheet);
+    assert_eq!(bytes(&shown.scene), bytes(&built(&s, sheet).scene));
+    let group = cached_sketch_group(&shown.scene, id);
+    let [Item::Stroke { width_mm, pattern: Some(dashes), .. }] = group.items.as_slice() else { panic!("{group:?}") };
+    assert_eq!(*width_mm, 0.35);
+    assert_eq!(dashes.lengths_mm, [24.0 * 0.35, 3.0 * 0.35, 0.5 * 0.35, 3.0 * 0.35]);
+    let export = run(&mut s, "drawing.export", json!({"sheet": ids::encode(sheet)}));
+    let svg = export["svg"].as_str().unwrap();
+    let sketch = svg.split_once("data-kind=\"sketch\"").unwrap().1.split_once("</g>").unwrap().0;
+    assert!(sketch.contains("stroke-dasharray="), "{sketch}");
+}
+
+#[test]
+fn sheet_centerline_in_a_scaled_view_centers_the_pattern_in_paper_mm() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let made = run(&mut s, "drawing.sketch.create", json!({"owner":ids::encode(front)}));
+    let id = ids::decode(made["sketch"].as_str().unwrap()).unwrap();
+    let line = run(&mut s, "sketch.line", json!({"points":[[0,0],[50,0]],"infer":false}))["curves"][0].clone();
+    run(&mut s, "sketch.centerline", json!({"curves":[line],"value":true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "drawing.view.edit", json!({"view":ids::encode(front),"set":{"line_group":"0.5"}}));
+    for (scale, length) in [("1:4", 12.5), ("1:1", 50.0)] {
+        run(&mut s, "drawing.view.edit", json!({"view":ids::encode(front),"set":{"scale":scale}}));
+        let shown = settled(&mut s, sheet);
+        assert_eq!(bytes(&shown.scene), bytes(&built(&s, sheet).scene));
+        let group = cached_sketch_group(&shown.scene, id);
+        let [Item::Stroke { path, width_mm, pattern: Some(dashes), .. }] = group.items.as_slice() else { panic!("{group:?}") };
+        assert!((path[0].length() - length).abs() < 1e-9);
+        assert_eq!(*width_mm, 0.25);
+        assert_eq!(dashes.lengths_mm, [6.0, 0.75, 0.125, 0.75]);
+        let middle = (dashes.phase_mm + length / 2.0).rem_euclid(7.625);
+        assert!((middle - 3.0).abs() < 1e-9, "{scale}: {middle}");
     }
 }
 
@@ -10193,6 +10274,39 @@ fn an_offset_sections_cutting_line_is_a_chain_line_wide_at_its_ends_and_turns() 
     );
 }
 
+/// A half section's cutting line carries an arrow and its letter at its first end only (#13046). Its
+/// last part turns square away from the arrows, so it runs along their way: an arrow there would lie
+/// on the line, and its letter on the section beyond.
+#[test]
+fn a_half_sections_cutting_line_has_its_arrow_and_letter_at_its_first_end_only() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    // Across at y 10 to x 50, then down to y -10, its arrows left (up): on the front's paper (1:2
+    // about (150, 150)) from (120, 150) to (150, 150), then down to (150, 140).
+    let line = json!({"kind": "half", "points": [[-10.0, 10.0], [50.0, 10.0], [50.0, -10.0]], "arrows": "left"});
+    let made = run(&mut s, "drawing.view.section", json!({"parent": ids::encode(front), "line": line, "place": {"at": [300.0, 60.0]}}));
+    let section = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    let scene = built(&s, sheet);
+    let cut = scene
+        .scene
+        .groups
+        .iter()
+        .find(|g| g.object == section && g.kind == ObjectKind::ViewLabel && g.items.iter().any(|i| matches!(i, Item::Fill { .. })))
+        .expect("the cutting line on the parent");
+    let fills: Vec<Vec<Vec2>> = cut
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Fill { region } => Some(region.outer.segs.iter().flat_map(|seg| [seg.start(), seg.end()]).collect()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fills.len(), 1, "one arrow: {fills:?}");
+    let tip = Vec2::new(120.0, 153.0);
+    assert!(fills[0].iter().any(|p| (*p - tip).len() < 1e-9), "at the first end, pointing up: {fills:?}");
+    let letters = cut.items.iter().filter(|i| matches!(i, Item::Text(_))).count();
+    assert_eq!(letters, 1, "the letter at that arrow alone");
+}
+
 /// A detail view's region is given on the sheet as well as on the parent's plane, and both make the
 /// same view; what isn't a region and a detail of a detail are refused.
 #[test]
@@ -11111,6 +11225,21 @@ fn simplify_view_group_compacts_dense_polylines_within_chord() {
     Scene::new(Vec2::new(420.0, 297.0), vec![compact]).validate().unwrap();
 }
 
+/// A line that goes to a point and straight back (a tiny edge an assembly's view draws twice) keeps
+/// its turn when it is shorter than the chord: without it, the line's ends are one point and the sheet
+/// refuses the whole view as a "collapsed curve" (#33381).
+#[test]
+fn simplify_view_group_keeps_the_turn_of_a_line_shorter_than_the_chord() {
+    let (a, b) = (Vec2::new(148.486, 110.567), Vec2::new(148.491, 110.566));
+    assert!(a.dist(b) < CHORD_MM);
+    let there_and_back = vec![Seg2::Line { a, b }, Seg2::Line { a: b, b: a }];
+    let stroke = Item::Stroke { path: there_and_back, closed: true, width_mm: 0.5, pattern: None };
+    let group = Group { object: 42, kind: ObjectKind::View, items: vec![stroke] };
+    let compact = simplify_view_group(&group, CHORD_MM);
+    assert_eq!(compact, group);
+    assert_eq!(Scene::new(Vec2::new(420.0, 297.0), vec![compact]).validate(), Ok(()));
+}
+
 /// Multi-view sheets whose combined views exceed `MAX_RECORDS` compact their drawn views'
 /// over-sampled polylines to `chord_mm` so all views fit, while sheets already under
 /// `MAX_RECORDS` are left byte-for-byte untouched (Part of #860).
@@ -11624,6 +11753,7 @@ fn ordinate_search_builds_one_leader_per_member() {
             on.rotation,
             None,
             on.line_group,
+            d.dimension_ends(dimension),
             paper::TextDirection::of(d),
             &fonts,
             local,

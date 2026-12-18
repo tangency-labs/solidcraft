@@ -144,6 +144,10 @@ macro_rules! design_preferences {
             /// How the offer is made for a file whose header names no program known to save Y up: a note
             /// over the view (the default), the dialog, or nothing (#7717).
             stand_up_unknown: StandUpUnknown = StandUpUnknown::default(), PAGE_DESIGN;
+            /// STEP assembly export keeps the `:1`, `:2`, ... occurrence index suffix on exported
+            /// occurrence names (the default). Off omits the trailing `:n` suffix so downstream
+            /// CAE/EM tools see clean base names (#31153).
+            step_export_instance_suffix: bool = true, PAGE_DESIGN => check_id_help("ui.step_export_instance_suffix", "ui.step_export_instance_suffix_help");
             /// Up/Down and the wheel over a focused value field step its plain number (`value_step`,
             /// #2320). Off by default: the keys move the text cursor and the wheel scrolls, as before.
             step_values: bool = false, PAGE_DESIGN => check_id("ui.step_values");

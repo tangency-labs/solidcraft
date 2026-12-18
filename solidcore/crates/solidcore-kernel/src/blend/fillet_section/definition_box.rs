@@ -45,20 +45,23 @@
 
 use super::certificate::{
     every_crossing_face_held, feet_cross_a_knot, gn_enclose_on_held_pieces, gn_enclose_over_using,
-    is_foot_past_domain_end, knot_cuts, no_part_of_the_box, partials_hull, Enclosure,
-    EndContinuation, NurbsCurve, SpanAt,
+    is_foot_past_domain_end, knot_cuts, no_part_of_the_box, onto_leader_ends, partials_hull,
+    Enclosure, EndContinuation, NurbsCurve, SpanAt,
 };
 use super::definition::{t2_pow, tv_dot, T2Of, TvOf};
 use super::feet_tm::Ft;
+use super::form::{gn_form, GnSectionForm};
 use super::interval::{cmax, cmin, Ivl};
+use super::section::{GN_MAX_ORDER, GN_THUMBWEIGHT_EQUAL_AREA};
 use super::series::{Trunc, MAX_S, V3};
-use super::station::{as_b_spline, gn_solve_station, smax, Nurbs, Partials};
+use super::station::{as_b_spline, gn_solve_station, knot, smax, Nurbs, Partials};
 use crate::error::blend::{BlendFailure, SectionLimit, SectionProof};
 use crate::error::{Failure, Result, SolidError};
 use crate::kernel::Kernel;
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::surface::procedural_blend::{ProceduralBlend, PROCEDURAL_BLEND_TYPE};
 use crate::surface::surface::{Surface, SurfaceKind};
+use std::sync::Arc;
 
 /// The operation this module's failures name.
 pub const OP: &str = "blend::fillet_section::definition_box";
@@ -121,6 +124,18 @@ pub struct GnDefFace<'a> {
     /// Not the fork's (#14284): which of each support's directions continue past its net's
     /// ends for the feet's box, by the support's kind ([`EndContinuation::of`]).
     ends: [EndContinuation; 2],
+    /// Not the fork's (#13644): the jets the feet's series hold across, a G^n section's
+    /// order n (2 to [`GN_MAX_ORDER`], [`section_enclosable`]); 0 for the ball's circle,
+    /// which takes the feet alone.
+    n: usize,
+    /// Not the fork's (#13644): a G^n section's form at its fixed thumbweight
+    /// ([`gn_form`]), `None` for the ball's circle.
+    form: Option<Arc<GnSectionForm>>,
+    /// Not upstream (#20432): a probe box is cut to the net and the leader's ends before its
+    /// partials are enclosed ([`net_box_st`], [`leader_parts`]). Only the gap check of an
+    /// offset's loops sets it ([`gn_chord_or_arc_face_of`]); the certificate, the section and
+    /// the other queries read every box as `main` does.
+    ends_cut: bool,
 }
 
 /// `sm_GnDefs`: the enclosed definitions among a blend's two faces (`None`: a NURBS
@@ -136,11 +151,34 @@ pub struct GnDefs<'a> {
 /// order its feet's series hold in s).
 #[must_use]
 pub fn definition_enclosable(surface: &Surface) -> bool {
+    enclosable_of_order(surface, |order| order == 1)
+}
+
+/// [`definition_enclosable`], or a chamfer's: the chord between the two rails (order 0, #2486)
+/// between NURBS faces, which [`gn_chord_or_arc_face_of`] encloses. Only the gap check of an
+/// offset's loops takes it (#20432); the certificate, the section and the queries keep
+/// [`definition_enclosable`]. Not a chamfer held to one setback in the local wedge at every
+/// station: its offsets follow the faces' normals, while the enclosure takes the definition's
+/// fixed offsets.
+#[must_use]
+pub fn definition_enclosable_chord_or_arc(surface: &Surface) -> bool {
+    enclosable_of_order(surface, |order| order <= 1) && !follows_the_local_wedge(surface)
+}
+
+/// A chamfer whose setback holds in the local wedge at every station
+/// (`ChamferDefinition::station_setbacks`): the offsets of its definition change along it.
+fn follows_the_local_wedge(surface: &Surface) -> bool {
+    matches!(surface.kind(), SurfaceKind::ProceduralBlend(d)
+        if d.chamfer().is_some_and(|c| c.station_setbacks().is_some()))
+}
+
+/// A blend by its definition of an order `takes` accepts, no law, between two NURBS faces.
+fn enclosable_of_order(surface: &Surface, takes: impl Fn(u32) -> bool) -> bool {
     let SurfaceKind::ProceduralBlend(d) = surface.kind() else {
         return false;
     };
     // (the leader and the seeds are always there)
-    if d.order() != 1 || d.law().is_some() {
+    if !takes(d.order()) || d.law().is_some() {
         return false;
     }
     for i in 0..2 {
@@ -156,6 +194,44 @@ pub fn definition_enclosable(surface: &Surface) -> bool {
     true
 }
 
+/// Not the fork's (#13644): a definition the volume enclosure reads on its section, the
+/// ball's circle ([`definition_enclosable`]) or a G^n section (order 2 to
+/// [`GN_MAX_ORDER`]) of a fixed thumbweight below 1, of constant offsets (no radius law;
+/// the feet are enclosed on each support's offset) between two NURBS faces, whose form's
+/// coefficients are finite (a thumbweight far enough below 0 overflows them).
+/// A G^n section's rows are then one rational form in t ([`gn_form`]) over the feet's jets,
+/// `S = sum_ik c_ik(s) G_ik(t) / W(t)`, which `EvaluateDefinition` makes and the
+/// enclosure takes as it is. The equal area thumbweight, resolved at every station
+/// ([`GN_THUMBWEIGHT_EQUAL_AREA`]), makes the form vary along s and is not taken.
+#[must_use]
+pub fn section_enclosable(surface: &Surface) -> bool {
+    let SurfaceKind::ProceduralBlend(d) = surface.kind() else {
+        return false;
+    };
+    let order = d.order() as usize;
+    if order == 1 {
+        return definition_enclosable(surface);
+    }
+    let w = d.def.thumbweight;
+    let fixed = w != GN_THUMBWEIGHT_EQUAL_AREA && w.is_finite() && w < 1.0;
+    if !(2..=GN_MAX_ORDER).contains(&order) || !fixed || d.law().is_some() {
+        return false;
+    }
+    let form = gn_form(order, w);
+    let finite = form
+        .w
+        .iter()
+        .chain(form.g.iter().flatten().flatten())
+        .all(|x| x.is_finite());
+    finite
+        && (0..2).all(|i| {
+            d.support(i).is_some_and(|sup| {
+                sup.is_kind_of(BSplineSurface::TYPE).unwrap_or(false)
+                    && !sup.is_kind_of(PROCEDURAL_BLEND_TYPE).unwrap_or(true)
+            })
+        })
+}
+
 /// `sm_GnDefFaceOf`: the face `surface`, a blend by its definition, for the certificate.
 ///
 /// # Errors
@@ -164,15 +240,54 @@ pub fn definition_enclosable(surface: &Surface) -> bool {
 /// that is not enclosed (only the ball's circle of one radius between NURBS faces is)");
 /// those of the supports' and the leader's NURBS data.
 pub fn gn_def_face_of<'a>(k: &Kernel, surface: &'a Surface) -> Result<GnDefFace<'a>> {
-    let def = match surface.kind() {
-        SurfaceKind::ProceduralBlend(d) if definition_enclosable(surface) => d.as_ref(),
-        _ => {
-            return Err(SolidError::invalid_input(
-                OP,
-                "a blend by its definition that is not enclosed (only the ball's circle of one radius between NURBS faces is)",
-            ))
+    match surface.kind() {
+        SurfaceKind::ProceduralBlend(d) if definition_enclosable(surface) => def_face(k, d),
+        _ => Err(SolidError::invalid_input(
+            OP,
+            "a blend by its definition that is not enclosed (only the ball's circle of one radius between NURBS faces is)",
+        )),
+    }
+}
+
+/// [`gn_def_face_of`], also for a chamfer's chord ([`definition_enclosable_chord_or_arc`]): the
+/// gap check of an offset's loops (#20432).
+///
+/// # Errors
+///
+/// `SM_ERR_INVALID_INPUT` for a definition that is neither; those of [`gn_def_face_of`].
+pub fn gn_chord_or_arc_face_of<'a>(k: &Kernel, surface: &'a Surface) -> Result<GnDefFace<'a>> {
+    match surface.kind() {
+        SurfaceKind::ProceduralBlend(d) if definition_enclosable_chord_or_arc(surface) => {
+            let mut face = def_face(k, d)?;
+            face.ends_cut = true;
+            Ok(face)
         }
-    };
+        _ => Err(SolidError::invalid_input(
+            OP,
+            "a blend by its definition that is not enclosed (only the ball's circle or the chord between its rails, of one radius between NURBS faces, is)",
+        )),
+    }
+}
+
+/// Not the fork's (#13644): [`gn_def_face_of`] for the volume enclosure, which also reads a
+/// G^n section of a fixed thumbweight on its definition ([`section_enclosable`]).
+///
+/// # Errors
+///
+/// `SM_ERR_INVALID_INPUT` for a definition [`section_enclosable`] does not take; as
+/// [`gn_def_face_of`] otherwise.
+pub fn gn_section_face_of<'a>(k: &Kernel, surface: &'a Surface) -> Result<GnDefFace<'a>> {
+    match surface.kind() {
+        SurfaceKind::ProceduralBlend(d) if section_enclosable(surface) => def_face(k, d),
+        _ => Err(SolidError::invalid_input(
+            OP,
+            "a blend by its definition whose section is not enclosed (the ball's circle of one radius or a G^n section of a fixed thumbweight and constant offsets, between NURBS faces, is)",
+        )),
+    }
+}
+
+/// The face of the definition `def`, which the caller's check took.
+fn def_face<'a>(k: &Kernel, def: &'a ProceduralBlend) -> Result<GnDefFace<'a>> {
     let (Some(s0), Some(s1)) = (def.support(0), def.support(1)) else {
         return Err(SolidError::blend(
             OP,
@@ -196,6 +311,8 @@ pub fn gn_def_face_of<'a>(k: &Kernel, surface: &'a Surface) -> Result<GnDefFace<
     };
     let sup_n = [nurbs_of(s0)?, nurbs_of(s1)?];
     let (a, b, swapped) = def.definition_map();
+    let order = def.order() as usize;
+    let n = if order >= 2 { order } else { 0 };
     Ok(GnDefFace {
         def,
         sup: [s0, s1],
@@ -215,6 +332,9 @@ pub fn gn_def_face_of<'a>(k: &Kernel, surface: &'a Surface) -> Result<GnDefFace<
         pieces: Vec::new(),
         failed: Vec::new(),
         ends: [EndContinuation::of(s0), EndContinuation::of(s1)],
+        n,
+        form: (n >= 2).then(|| Arc::new(gn_form(n, def.def.thumbweight))),
+        ends_cut: false,
     })
 }
 
@@ -401,8 +521,16 @@ fn solve_piece(
 /// coefficients `b`, at every t in `t`.
 #[must_use]
 pub fn bern_taylor_over(b: &[f64], t: Ivl, lj: usize) -> Vec<Ivl> {
+    let d: Vec<Ivl> = b.iter().map(|&x| Ivl::from(x)).collect();
+    bern_taylor_ivl_over(&d, t, lj)
+}
+
+/// Not the fork's (#13644): [`bern_taylor_over`] of Bernstein coefficients each known only
+/// within an interval, at every t in `t`.
+#[must_use]
+pub fn bern_taylor_ivl_over(b: &[Ivl], t: Ivl, lj: usize) -> Vec<Ivl> {
     let mut out = vec![Ivl::from(0.0); lj + 1];
-    let mut d: Vec<Ivl> = b.iter().map(|&x| Ivl::from(x)).collect();
+    let mut d = b.to_vec();
     let mut fact = 1.0_f64;
     let mut j_fact = 1.0_f64;
     let mut j = 0;
@@ -441,6 +569,78 @@ pub fn bern_taylor_over(b: &[f64], t: Ivl, lj: usize) -> Vec<Ivl> {
     out
 }
 
+/// Not upstream (#20432): the box `[ua, ub] x [va, vb]` cut to the net's knots in each
+/// direction where it overlaps them. The face is the net's domain mapped onto the definition, so
+/// a probe box around a point on the net's edge reaches past it (by 2e-12 on `wr698`'s chamfer)
+/// into definition that is not the face: there, the chamfer's net ends on an inner knot of its
+/// leader where the leader is only `C^0`, and the uncut box crossed it and was refused. The cut
+/// box holds every point of the face the whole box does. A side wholly past the knots, or with an
+/// end that is not finite, is left as it is, for the later checks to refuse.
+pub(crate) fn onto_net(net: &Nurbs, [ua, ub, va, vb]: [f64; 4]) -> [f64; 4] {
+    let cut = |lo: f64, hi: f64, knots: &[f64], p: usize, n: usize| {
+        let (first, last) = (knot(knots, p as isize), knot(knots, n as isize));
+        if !(lo.is_finite() && hi.is_finite()) || hi < first || lo > last {
+            (lo, hi)
+        } else {
+            (lo.max(first), hi.min(last))
+        }
+    };
+    let (ua, ub) = cut(ua, ub, &net.u, net.p, net.nu);
+    let (va, vb) = cut(va, vb, &net.v, net.q, net.nv);
+    [ua, ub, va, vb]
+}
+
+/// Not upstream (#20432): the box `[ua, ub] x [va, vb]` of the net's `(u, v)`, cut to the net
+/// ([`onto_net`]), in the definition's `(s, t)`; where the box ends at the net's end along `s`
+/// and that end is a station on a leader knot, rounded past it (by 2 ulp on `wr698`'s chamfer,
+/// whose net ends at an inner `C^0` knot of its leader), `s` ends on that knot. The face has no
+/// point past its end station, so the box keeps every point of the face; a box that ends
+/// anywhere else is left as `box_st` gives it, and so is one whose two ends would both be cut
+/// onto one knot (a span within rounding of that knot): it keeps the face's whole span, for the
+/// knots' check to judge as before.
+fn net_box_st(
+    d: &GnDefFace<'_>,
+    net: &Nurbs,
+    ua: f64,
+    ub: f64,
+    va: f64,
+    vb: f64,
+) -> Result<(Ivl, Ivl)> {
+    if !d.ends_cut {
+        return box_st(d, ua, ub, va, vb);
+    }
+    let [ua, ub, va, vb] = onto_net(net, [ua, ub, va, vb]);
+    let (mut s, t) = box_st(d, ua, ub, va, vb)?;
+    let (lo, hi, knots, p, n) = if d.swapped {
+        (va, vb, &net.v, net.q, net.nv)
+    } else {
+        (ua, ub, &net.u, net.p, net.nu)
+    };
+    let (first, last) = (knot(knots, p as isize), knot(knots, n as isize));
+    // the end of s each net end maps to (the map's slope may reverse s)
+    let at_net_end = if d.b[0] < 0.0 {
+        (hi == last, lo == first)
+    } else {
+        (lo == first, hi == last)
+    };
+    let near = |x: f64, k: f64| (x - k).abs() <= 8.0 * f64::EPSILON * (1.0 + k.abs());
+    // both cuts read the box as `box_st` gave it, so one cut never hides the other's knot
+    let (mut lo, mut hi) = (s.lo, s.hi);
+    for &k in &d.leader.u {
+        let inside = s.lo < k && k < s.hi;
+        if at_net_end.0 && inside && near(s.lo, k) {
+            lo = k;
+        }
+        if at_net_end.1 && inside && near(s.hi, k) {
+            hi = k;
+        }
+    }
+    if lo < hi {
+        s = Ivl::new(lo, hi);
+    }
+    Ok((s, t))
+}
+
 /// The box `[ua, ub] x [va, vb]` of the definition's `(u, v)` in its `(s, t)`.
 fn box_st(d: &GnDefFace<'_>, ua: f64, ub: f64, va: f64, vb: f64) -> Result<(Ivl, Ivl)> {
     let (ps, pt) = if d.swapped {
@@ -465,10 +665,36 @@ fn box_st(d: &GnDefFace<'_>, ua: f64, ub: f64, va: f64, vb: f64) -> Result<(Ivl,
 /// that of one polynomial piece of the leader, exact (#2570).
 fn leader_parts(d: &GnDefFace<'_>, s: Ivl) -> Result<Vec<(Ivl, usize)>> {
     let l = &d.leader;
+    let s = if d.ends_cut {
+        onto_leader_ends(l, s)
+    } else {
+        s
+    };
     Ok(knot_cuts(&l.u, l.p, l.n, s.lo, s.hi, 0)?
         .into_iter()
         .map(|(a, b, k)| (Ivl::new(a, b), k))
         .collect())
+}
+
+/// Not upstream (#20432): whether the leader is at least `continuity` times continuously
+/// differentiable at every knot strictly inside the `s` the box `[ua, ub] x [va, vb]` of the
+/// definition's `(u, v)` sweeps ([`knot_cuts`]); `false` for a box past its knots. The
+/// definition's station plane turns with the leader's tangent, so the definition is one order
+/// less smooth in `s` than its leader there.
+///
+/// # Errors
+///
+/// Those of the box's `(s, t)`.
+pub(crate) fn leader_continuous_over(
+    d: &GnDefFace<'_>,
+    net: &Nurbs,
+    [ua, ub, va, vb]: [f64; 4],
+    continuity: usize,
+) -> Result<bool> {
+    let (s, _) = net_box_st(d, net, ua, ub, va, vb)?;
+    let l = &d.leader;
+    let s = onto_leader_ends(l, s);
+    Ok(knot_cuts(&l.u, l.p, l.n, s.lo, s.hi, continuity).is_ok())
 }
 
 /// `sm_DefinitionPartialsNaive`: the definition's partials over the box
@@ -504,7 +730,7 @@ pub fn definition_partials_naive(
     lk: usize,
 ) -> Result<Partials<Ivl>> {
     let kk = if d.swapped { kv } else { ku };
-    let (s, t) = box_st(d, ua, ub, va, vb)?;
+    let (s, t) = net_box_st(d, net, ua, ub, va, vb)?;
     let mut out: Option<Partials<Ivl>> = None;
     for (part, leader) in leader_parts(d, s)? {
         let (p, _, _) = partials_on(k, d, net, kk, part, leader, t, lk, lk)?;
@@ -594,7 +820,7 @@ fn partials_on(
         &at,
         d.r,
         d.side,
-        0,
+        d.n,
         lk,
         None,
         None,
@@ -641,59 +867,10 @@ fn partials_on(
     // only as smooth as that line (T-4812 kernel review)
     let held = on_piece.is_some_and(|p| every_crossing_face_held([n0, n1], &e, p));
 
-    // the arc from the first rail to the second about the ball's centre, weights 1,
-    // cos(theta / 2), 1 (to total order lk: the rest is not asked for)
-    let one = Ivl::from(1.0);
-    let mut rho1 = Tv::zero_with_order(lk, lk, lk);
-    let mut rho2 = rho1.clone();
-    let mut m = rho1.clone();
-    let [f0, f1] = &e.f;
-    for c in 0..3 {
-        for i in 0..=lk {
-            let get = |v: &super::series::VSer<Ivl>| {
-                v.a.get(c).map_or_else(|| Ivl::from(0.0), |x| x.at(i, 0))
-            };
-            if let (Some(r1), Some(r2), Some(mc)) =
-                (rho1.a.get_mut(c), rho2.a.get_mut(c), m.a.get_mut(c))
-            {
-                r1.set(i, 0, get(f0));
-                r2.set(i, 0, get(f1));
-                mc.set(i, 0, get(&e.v));
-            }
-        }
-    }
-    let b1 = rho1.sub(&m);
-    let b2 = rho2.sub(&m);
-    let i1 = t2_pow(&tv_dot(&b1, &b1), -0.5)?;
-    let i2 = t2_pow(&tv_dot(&b2, &b2), -0.5)?;
-    // cos^2(theta / 2)
-    let half = tv_dot(&b1, &b2)
-        .mul(&i1)
-        .mul(&i2)
-        .add(&T2::with_order(lk, lk, one, lk))
-        .scale(Ivl::from(0.5));
-    let w = t2_pow(&half, 0.5)?;
-    let inv_w2 = t2_pow(&half, -1.0)?;
-    let p1 = m.add(&rho1.add(&rho2).scale(Ivl::from(0.5)).sub(&m).times(&inv_w2));
-    // the quadratic Bernstein basis about every t of the box: B0 = (1 - t)^2,
-    // B1 = 2 t (1 - t), B2 = t^2
-    let unit = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-    let lj = if lk < 2 { lk } else { 2 };
-    let basis = unit.map(|u| {
-        let mut bb = T2::with_order(lk, lk, Ivl::from(0.0), lk);
-        for (j, &x) in bern_taylor_over(&u, t, lj).iter().enumerate() {
-            bb.set(0, j, x);
-        }
-        bb
-    });
-    let [bs0, bs1, bs2] = &basis;
-    let wb1 = w.mul(bs1);
-    let inv_den = t2_pow(&bs0.add(&wb1).add(bs2), -1.0)?;
-    let sum = rho1
-        .times(bs0)
-        .add(&p1.times(&wb1))
-        .add(&rho2.times(bs2))
-        .times(&inv_den);
+    let sum = match &d.form {
+        Some(form) => form_over(&e, form, d.n, t, lk)?,
+        None => arc_over(&e, t, lk, d.def.order() == 0)?,
+    };
 
     // to the surface's (u, v): d/du = b_s d/ds (b_t d/dt when swapped), d/dv the other
     let mut out = Partials::default();
@@ -728,6 +905,116 @@ fn partials_on(
         }
     }
     Ok((out, crossed, held))
+}
+
+/// The ball's circle over `s x t` from the feet's enclosure `e` (its rails and centre in s):
+/// the arc from the first rail to the second about the ball's centre, weights 1,
+/// cos(theta / 2), 1, as `EvaluateDefinition` makes it, in `(sigma, dt)` to total order `lk`
+/// (the rest is not asked for). With `chord`, a chamfer's chord between the rails instead,
+/// `(1 - t) rho_1 + t rho_2` (#20432).
+///
+/// # Errors
+///
+/// `SM_ERR` where a radius or the arc's weight is not proved positive.
+fn arc_over(e: &Enclosure, t: Ivl, lk: usize, chord: bool) -> Result<Tv> {
+    let one = Ivl::from(1.0);
+    let mut rho1 = Tv::zero_with_order(lk, lk, lk);
+    let mut rho2 = rho1.clone();
+    let mut m = rho1.clone();
+    let [f0, f1] = &e.f;
+    for c in 0..3 {
+        for i in 0..=lk {
+            let get = |v: &super::series::VSer<Ivl>| {
+                v.a.get(c).map_or_else(|| Ivl::from(0.0), |x| x.at(i, 0))
+            };
+            if let (Some(r1), Some(r2), Some(mc)) =
+                (rho1.a.get_mut(c), rho2.a.get_mut(c), m.a.get_mut(c))
+            {
+                r1.set(i, 0, get(f0));
+                r2.set(i, 0, get(f1));
+                mc.set(i, 0, get(&e.v));
+            }
+        }
+    }
+    if chord {
+        // the chord (#2486): (1 - t) rho_1 + t rho_2, as `EvaluateDefinition` makes it, the linear
+        // Bernstein basis about every t of the box (#20432)
+        let lj = if lk < 1 { lk } else { 1 };
+        let basis = [[1.0, 0.0], [0.0, 1.0]].map(|u| {
+            let mut bb = T2::with_order(lk, lk, Ivl::from(0.0), lk);
+            for (j, &x) in bern_taylor_over(&u, t, lj).iter().enumerate() {
+                bb.set(0, j, x);
+            }
+            bb
+        });
+        let [bs0, bs1] = &basis;
+        return Ok(rho1.times(bs0).add(&rho2.times(bs1)));
+    }
+    let b1 = rho1.sub(&m);
+    let b2 = rho2.sub(&m);
+    let i1 = t2_pow(&tv_dot(&b1, &b1), -0.5)?;
+    let i2 = t2_pow(&tv_dot(&b2, &b2), -0.5)?;
+    // cos^2(theta / 2)
+    let half = tv_dot(&b1, &b2)
+        .mul(&i1)
+        .mul(&i2)
+        .add(&T2::with_order(lk, lk, one, lk))
+        .scale(Ivl::from(0.5));
+    let w = t2_pow(&half, 0.5)?;
+    let inv_w2 = t2_pow(&half, -1.0)?;
+    let p1 = m.add(&rho1.add(&rho2).scale(Ivl::from(0.5)).sub(&m).times(&inv_w2));
+    // the quadratic Bernstein basis about every t of the box: B0 = (1 - t)^2,
+    // B1 = 2 t (1 - t), B2 = t^2
+    let unit = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let lj = if lk < 2 { lk } else { 2 };
+    let basis = unit.map(|u| {
+        let mut bb = T2::with_order(lk, lk, Ivl::from(0.0), lk);
+        for (j, &x) in bern_taylor_over(&u, t, lj).iter().enumerate() {
+            bb.set(0, j, x);
+        }
+        bb
+    });
+    let [bs0, bs1, bs2] = &basis;
+    let wb1 = w.mul(bs1);
+    let inv_den = t2_pow(&bs0.add(&wb1).add(bs2), -1.0)?;
+    Ok(rho1
+        .times(bs0)
+        .add(&p1.times(&wb1))
+        .add(&rho2.times(bs2))
+        .times(&inv_den))
+}
+
+/// Not the fork's (#13644): a G^n section of the fixed form `form` over `s x t` from the
+/// feet's enclosure `e`, whose series hold the jets `c_ik` to `n` across, as
+/// `EvaluateDefinition` makes it: `sum_ik c_ik(sigma) G_ik(t) / W(t)`, `G_ik` and `W` the
+/// form's rows of jet k of face i and its weights in the Bernstein basis of degree `3n + 1`
+/// over every t of the box ([`bern_taylor_over`]), in `(sigma, dt)` to total order `lk`.
+///
+/// # Errors
+///
+/// `SM_ERR` where the weight `W` is not proved positive over `t`.
+fn form_over(e: &Enclosure, form: &GnSectionForm, n: usize, t: Ivl, lk: usize) -> Result<Tv> {
+    let across = |b: &[f64]| {
+        let mut x = T2::with_order(lk, lk, Ivl::from(0.0), lk);
+        for (j, c) in bern_taylor_over(b, t, lk).into_iter().enumerate() {
+            x.set(0, j, c);
+        }
+        x
+    };
+    let inv_w = t2_pow(&across(&form.w), -1.0)?;
+    let mut sum = Tv::zero_with_order(lk, lk, lk);
+    for (ff, gf) in e.f.iter().zip(&form.g) {
+        for (kk, gk) in gf.iter().enumerate().take(n + 1) {
+            let mut c = Tv::zero_with_order(lk, lk, lk);
+            for (cq, fq) in c.a.iter_mut().zip(&ff.a) {
+                for i in 0..=lk {
+                    cq.set(i, 0, fq.at(i, kk));
+                }
+            }
+            sum = sum.add(&c.times(&across(gk).mul(&inv_w)));
+        }
+    }
+    Ok(sum)
 }
 
 /// The net's piece (by its knot span along s) that holds the part `s` of the definition:
@@ -815,7 +1102,7 @@ fn reseeded(
         &at,
         d.r,
         d.side,
-        0,
+        d.n,
         lk,
         None,
         None,
@@ -898,6 +1185,7 @@ fn on_the_held_pieces(
         at,
         d.r,
         d.side,
+        d.n,
         lk,
         d.ends,
         [[u0, v0], [u1, v1]],
@@ -967,7 +1255,12 @@ pub(crate) fn definition_partials_over_box_centred(
         ));
     }
     let kk = if d.swapped { kv } else { ku };
-    let (s, t) = box_st(d, ua, ub, va, vb)?;
+    let (s, t) = net_box_st(d, net, ua, ub, va, vb)?;
+    let [ua, ub, va, vb] = if d.ends_cut {
+        onto_net(net, [ua, ub, va, vb])
+    } else {
+        [ua, ub, va, vb]
+    };
     let parts = leader_parts(d, s)?;
     let single_mid = (parts.len() == 1).then_some((0.5 * (ua + ub), 0.5 * (va + vb)));
     let mut out: Option<Partials<Ivl>> = None;
@@ -1224,6 +1517,31 @@ pub mod rows;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`onto_net`] cuts a finite box to the net's knots, and leaves a side with a NaN or an
+    /// infinite end as it is, so that the box is still refused later: `f64::max` and `min` drop
+    /// a NaN, which turned `[NaN, 0.75]` into the finite `[0, 0.75]`.
+    #[test]
+    fn a_box_end_that_is_not_finite_is_not_cut_onto_the_net() {
+        let net = Nurbs {
+            p: 1,
+            q: 1,
+            nu: 2,
+            nv: 2,
+            u: vec![0.0, 0.0, 1.0, 1.0],
+            v: vec![0.0, 0.0, 1.0, 1.0],
+            pw: vec![0.0; 16],
+        };
+        assert_eq!(
+            onto_net(&net, [-0.25, 0.75, 0.5, 1.5]),
+            [0.0, 0.75, 0.5, 1.0]
+        );
+        let [ua, ub, va, vb] = onto_net(&net, [f64::NAN, 0.75, 0.25, 0.5]);
+        assert!(ua.is_nan(), "{ua}");
+        assert_eq!([ub, va, vb], [0.75, 0.25, 0.5]);
+        let cut = onto_net(&net, [0.25, 0.5, f64::NEG_INFINITY, f64::INFINITY]);
+        assert_eq!(cut, [0.25, 0.5, f64::NEG_INFINITY, f64::INFINITY]);
+    }
 
     /// A cancel or the work budget spent is found in a failure's chain of causes and comes out
     /// as it was raised, so [`reseeded`] passes it through rather than reading it as "not
