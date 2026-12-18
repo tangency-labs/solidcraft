@@ -435,7 +435,7 @@ const DECIDE_HALVINGS: u32 = 40;
 /// The most rounding can move a distance [`hull_off`] computes for `piece` (in standard form, its
 /// weights positive) from the true distance of the control point it stands for: γ(2 n d + 12)
 /// (|p|max + |origin|), n its degree and d = [`DECIDE_HALVINGS`] the deepest halving. De
-/// Casteljau with positive weights adds at most γ(2n) per halving relative to Σ |b_i| B_i(t),
+/// Casteljau with positive weights adds at most γ(2n) per halving relative to Σ |bᵢ| Bᵢ(t),
 /// which for both the weight and the weighted point is the exact value's own size (w(t), and
 /// w(t) |p|max at most); projecting divides by w (γ(2) more with the weight's error), the
 /// standard form's weight is within 3 u (γ(3) on points no farther than |p|max), and the
