@@ -859,7 +859,7 @@ fn run_post_extract_pass(
             let mut seam_edges: Vec<EdgeId> = Vec::new();
             for e in bp1::edges(brep, None)? {
                 let e_faces = edge::faces(brep, e, None)?;
-                let mut is_seam = e_faces.len() == 1 || edge::is_seam(k, brep, e)?;
+                let mut is_seam = edge::is_seam(k, brep, e)?;
                 if !is_seam {
                     for f in e_faces {
                         if edge::is_seam_of_surface(k, brep, e, f)? {

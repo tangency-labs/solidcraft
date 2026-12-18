@@ -529,6 +529,55 @@ fn cone_single_loop_orientation(
     Ok(ConeLoopOrient::Oriented(oriented_area < 0.0))
 }
 
+fn planar_loop_is_zero_area(
+    k: &Kernel,
+    raw: &RawOffsetSurface,
+    origin: Point3,
+    normal: Vec3,
+    lp: &MitreLoop,
+) -> Result<bool> {
+    let mut pts: Vec<Point3> = Vec::new();
+    let mut perim = 0.0_f64;
+    for oe in &lp.edges {
+        let Some(edge) = raw.edges.get(oe.edge.0) else {
+            return Ok(false);
+        };
+        let (crv, ivl) = orient_trimmed_curve(
+            k,
+            edge.curve_3d.clone(),
+            edge.interval,
+            oe.direction == EdgeDirection::Reversed,
+        )?;
+        let mut prev = crv.evaluate_point(k, ivl.min())?;
+        pts.push(prev);
+        for step in 1..=4usize {
+            let p = crv.evaluate_point(k, ivl.evaluate(step as f64 / 4.0))?;
+            perim += prev.distance(p);
+            if step < 4 {
+                pts.push(p);
+            }
+            prev = p;
+        }
+    }
+    if pts.len() < 3 || perim <= raw.tolerance {
+        return Ok(true);
+    }
+    let Ok(n) = normal.unitize() else {
+        return Ok(false);
+    };
+    let mut area_vec = Vec3::ZERO;
+    for (i, &a) in pts.iter().enumerate() {
+        let next_idx = if i + 1 == pts.len() { 0 } else { i + 1 };
+        let Some(&b) = pts.get(next_idx) else {
+            continue;
+        };
+        area_vec += (a - origin).cross(b - origin);
+    }
+    let area = 0.5 * area_vec.dot(n).abs();
+    let area_tol = (raw.tolerance * perim * 0.5).max(raw.tolerance * raw.tolerance);
+    Ok(area <= area_tol)
+}
+
 fn emit_sheet_into_brep(
     k: &mut Kernel,
     brep: &mut Brep,
@@ -559,7 +608,7 @@ fn emit_sheet_into_brep(
         return Ok(());
     }
 
-    let kept_loops: Vec<&MitreLoop> = sheet
+    let mut kept_loops: Vec<&MitreLoop> = sheet
         .loops
         .iter()
         .enumerate()
@@ -569,14 +618,25 @@ fn emit_sheet_into_brep(
         .map(|(_, lp)| lp)
         .collect();
 
+    let planar = sheet.surface.is_planar(k, raw.tolerance.max(1e-7))?;
+    if planar.is_planar && !kept_loops.is_empty() {
+        let had_loops = true;
+        let mut non_zero = Vec::new();
+        for lp in kept_loops {
+            if !planar_loop_is_zero_area(k, raw, planar.point, planar.normal, lp)? {
+                non_zero.push(lp);
+            }
+        }
+        kept_loops = non_zero;
+        if had_loops && kept_loops.is_empty() {
+            return Ok(());
+        }
+    }
+
     // Decompose multi-loop planar sheets into one signed single-loop face per non-empty
     // loop so crossing outer/hole boundaries never produce a self-crossing B-rep face
     // while preserving the exact planar 2-chain (`disk(outer) - sum disk(hole)`).
-    let is_planar_multi_loop = kept_loops.len() > 1
-        && sheet
-            .surface
-            .is_planar(k, raw.tolerance.max(1e-7))?
-            .is_planar;
+    let is_planar_multi_loop = kept_loops.len() > 1 && planar.is_planar;
     if is_planar_multi_loop {
         let mut emitted = 0usize;
         for lp in kept_loops {
