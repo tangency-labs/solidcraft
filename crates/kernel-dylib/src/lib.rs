@@ -402,7 +402,9 @@ impl HeldKernel for DylibKernel {
         });
         let gone = take_bytes(&self.lib, gone);
         let gone: Vec<Vec3> = gone
-            .chunks_exact(24)
+            .as_chunks::<24>()
+            .0
+            .iter()
             .map(|c| {
                 let f = |i: usize| c.get(i * 8..i * 8 + 8).and_then(|b| <[u8; 8]>::try_from(b).ok()).map_or(f64::NAN, f64::from_ne_bytes);
                 Vec3 { x: f(0), y: f(1), z: f(2) }
@@ -1131,14 +1133,8 @@ impl HeldBody for DylibBody {
     }
 
     fn check(&self, faces: Option<&[u64]>, rigor: solidcraft_kernel_api::Rigor) -> Option<Result<solidcraft_kernel_api::Validity, BackendError>> {
-        let why: Option<String> = match self.query(query::CHECK, &(faces, rigor)) {
-            Some(r) => match r {
-                Ok(why) => why,
-                Err(e) => return Some(Err(e)),
-            },
-            None => return None,
-        };
-        Some(Ok(why.map_or(solidcraft_kernel_api::Validity::Valid, solidcraft_kernel_api::Validity::Invalid)))
+        let why: Result<Option<String>, BackendError> = self.query(query::CHECK, &(faces, rigor))?;
+        Some(why.map(|why| why.map_or(solidcraft_kernel_api::Validity::Valid, solidcraft_kernel_api::Validity::Invalid)))
     }
 
     fn moved(&self, matrix: [[f64; 4]; 4]) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
@@ -1158,7 +1154,9 @@ impl HeldBody for DylibBody {
         let bytes = take_bytes(&self.lib, out);
         Some(done?.map(|()| {
             bytes
-                .chunks_exact(std::mem::size_of::<SckFaceHit>())
+                .as_chunks::<{ std::mem::size_of::<SckFaceHit>() }>()
+                .0
+                .iter()
                 .map(|c| {
                     // SAFETY: the library wrote whole SckFaceHit values (plain repr(C) data); read unaligned.
                     let h: SckFaceHit = unsafe { std::ptr::read_unaligned(c.as_ptr().cast::<SckFaceHit>()) };
@@ -1469,6 +1467,9 @@ impl HeldCurve for DylibCurve {
     }
 }
 
+/// A ray's hits as `HeldQueries::ray` gives them: parameter, face, point.
+type RayHits = Vec<(f64, u64, [f64; 3])>;
+
 /// A body's queries a library holds, opened once and asked many times.
 struct DylibQueries(DylibObj);
 
@@ -1522,7 +1523,7 @@ impl HeldQueries for DylibQueries {
         self.0.call(query::FACES_AGAINST, &(normal, samples, accept)).unwrap_or_default()
     }
     fn ray(&self, origin: [f64; 3], direction: [f64; 3], accept: f64, reach: f64) -> Result<Vec<(f64, u64, [f64; 3])>, u64> {
-        let got: Option<(Option<Vec<(f64, u64, [f64; 3])>>, Option<u64>)> = self.0.call(query::RAY, &(origin, direction, accept, reach));
+        let got: Option<(Option<RayHits>, Option<u64>)> = self.0.call(query::RAY, &(origin, direction, accept, reach));
         match got {
             Some((Some(hits), _)) => Ok(hits),
             Some((None, Some(face))) => Err(face),
