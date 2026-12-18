@@ -2340,11 +2340,13 @@ const BORE_MM: f64 = 0.005;
 /// is tapped for — the thread the hole's own feature names, else the thread the thread service
 /// makes its drill of, from the standards' drill tables (ISO 2306 drills M8 at 6.8, not at `d -
 /// pitch`, 6.75) — else the largest size that goes through it as a clearance hole. A family with no
-/// thread goes into its hole instead, so a Ø4 hole takes the Ø4 dowel. `None` for a family with no
-/// diameter to go in a hole with (a washer, a bearing), and for a hole no size fits.
+/// thread goes into its hole instead, so a Ø4 hole takes the Ø4 dowel, and so does a tee nut's
+/// barrel: its hole is the barrel's, not its thread's. `None` for a family with no diameter to go
+/// in a hole with (a washer, a bearing), and for a hole no size fits.
 fn size_in_hole(family: &str, hole: f64, thread: Option<&thread_forms::ScrewThread>) -> Option<String> {
     let rows = family_sizes(family);
-    let diameter = |row: &Value| row.get("d").and_then(Value::as_f64);
+    let barrel = family == "tee_nut";
+    let diameter = |row: &Value| row.get(if barrel { "barrel_diameter" } else { "d" }).and_then(Value::as_f64);
     let name = |row: &Value| row.get("size").and_then(Value::as_str).map(str::to_string);
     let of_diameter = |major: f64| rows.iter().find(|row| diameter(row).is_some_and(|d| (d - major).abs() <= 1e-6)).and_then(name);
     // The thread the hole's own feature names is what it is tapped with, whatever drill it came
@@ -2360,7 +2362,7 @@ fn size_in_hole(family: &str, hole: f64, thread: Option<&thread_forms::ScrewThre
     // The thread the hole is the drill or the bare bore of, by the thread service's own figures for
     // the sizes this family comes in: the standards' drill tables, or the diameter a modelled
     // thread is cut at.
-    if threaded(family) {
+    if threaded(family) && !barrel {
         let tapped = rows.iter().find(|row| {
             let Some(thread) = row.get("size").and_then(Value::as_str).and_then(|size| solidcraft_doc::read_thread(size).ok()) else {
                 return false;
@@ -2374,7 +2376,7 @@ fn size_in_hole(family: &str, hole: f64, thread: Option<&thread_forms::ScrewThre
     }
     // Nothing is tapped for it: the largest size that goes through the hole with clearance, or
     // into it where the part has no thread of its own.
-    let reach = if threaded(family) { hole - HOLE_MM } else { hole + HOLE_MM };
+    let reach = if threaded(family) && !barrel { hole - HOLE_MM } else { hole + HOLE_MM };
     rows.iter()
         .filter(|row| diameter(row).is_some_and(|d| d <= reach))
         .max_by(|a, b| diameter(a).unwrap_or(0.0).total_cmp(&diameter(b).unwrap_or(0.0)))
@@ -4458,6 +4460,17 @@ mod tests {
         // A washer or a bearing has no diameter to go in a hole with.
         assert_eq!(sized("washer", 3.2), None);
         assert_eq!(sized("bearing", 8.0), None);
+        // A tee nut goes into the hole of its barrel (DIN 1624), not of its thread: M4's 5.6 mm
+        // barrel hole is not an M5 clearance hole, and a tapped M6 hole takes no tee nut.
+        for (hole, size) in [(5.6, "M4"), (6.5, "M5"), (7.7, "M6"), (8.0, "M6"), (10.0, "M8"), (12.0, "M10")] {
+            assert_eq!(sized("tee_nut", hole).as_deref(), Some(size), "a barrel hole of {hole} mm");
+        }
+        assert_eq!(sized("tee_nut", 5.0), None, "M6's tap drill is no barrel hole");
+        // A wood screw has no machine thread: it goes into its hole, as a dowel does.
+        for (hole, size) in [(3.0, "3"), (4.0, "4"), (4.2, "4"), (6.5, "6")] {
+            assert_eq!(sized("wood_screw", hole).as_deref(), Some(size), "a hole of {hole} mm");
+        }
+        assert_eq!(sized("wood_screw", 2.5), None, "no wood screw is that thin");
     }
 
     /// A part dropped in a hole the app itself drilled takes the size that hole was made for
