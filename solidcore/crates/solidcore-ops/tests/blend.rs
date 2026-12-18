@@ -29228,6 +29228,42 @@ fn bevel_with_a_touching_bore(sign: f64) -> Body {
     boolean(plate, bore, BooleanOp::Subtract).unwrap().unwrap()
 }
 
+/// The half-turn cutter reaches past the bevel. It envelops the near cube
+/// without leaving any face of its own there. The far cube is clear.
+#[test]
+fn a_touching_bore_round_keeps_an_unselected_solid() {
+    use solidcore_ops::{boolean::union_all_with, Contract, PointClass};
+    all_fixes();
+    for (x, clear) in [(4.01, false), (30., true)] {
+        let plate = bevel_with_a_touching_bore(1.);
+        let cube = make_box([x, 0.1, 14.98], [0.01; 3]).unwrap();
+        let body = union_all_with(vec![plate, cube], Contract::Proved).unwrap();
+        let centre = [x + 0.005, 0.105, 14.985];
+        assert_eq!(body.solid_count().unwrap(), 2);
+        assert_eq!(body.classify_point(centre).unwrap(), PointClass::Inside);
+        let pick = edge_at(&body, [2.4, 3.2, 14.2]);
+        let chain = tangent_chain(&body, None, &[pick], &[], PI / 360.).unwrap();
+        assert_eq!(chain.members.len(), 4);
+        let before = body.to_record().unwrap().0;
+        let result = blend(
+            &body,
+            Blend::Round,
+            &chain.members,
+            &[0.2],
+            &[],
+            Corners::Filled,
+        );
+        assert_eq!(body.solid_count().unwrap(), 2);
+        assert_eq!(body.classify_point(centre).unwrap(), PointClass::Inside);
+        if clear {
+            assert_eq!(result.unwrap().dropped, vec![false; 4]);
+        } else {
+            assert!(matches!(result, Err(Error::CornerUnsupported { .. })));
+            assert_eq!(body.to_record().unwrap().0, before);
+        }
+    }
+}
+
 /// The 45-degree bevel z = 11 + y meets the top at y = 4. A bore of
 /// radius 4 at the origin touches that upper edge at one point. Reflecting
 /// the plate changes the order in which the four edges meet there.

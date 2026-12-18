@@ -4090,6 +4090,7 @@ fn touching_faces_first(
         }
         Ok(Ok(()))
     })??;
+    let solids = out.solid_count()?;
     // the faces of `body` that carry the mark of a face a cut made
     let marked = |body: &Body| -> Result<usize> {
         with_body("blend_touching_faces", body, |_, b| {
@@ -4170,11 +4171,10 @@ fn touching_faces_first(
             Err(e) if stop(&e) => return Err(e),
             Err(e) => return Err(not_cut(round, Some(&e))),
         };
-        // the sliver holds nothing but the wedge between the two faces: of its faces the cut
-        // leaves the round face and no other. Material of the body that enters the sliver
-        // elsewhere (through an end of it, on a body that is not convex there) would be cut
-        // away with it, and leaves a piece of the sliver's end or of its flat sides behind
-        if marked(&out)? != nth.saturating_add(1) {
+        // The cut must leave just the round face. A partial cut elsewhere
+        // leaves another marked face, but a solid wholly inside the sliver
+        // disappears without a trace. Check the material count as well.
+        if marked(&out)? != nth.saturating_add(1) || out.solid_count()? != solids {
             return Err(not_cut(round, None));
         }
     }
