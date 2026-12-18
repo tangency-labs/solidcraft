@@ -2615,3 +2615,285 @@ fn a_tilted_cylinders_screw_section_counts_the_tilt_over_its_height() {
         }
     }
 }
+
+/// The direct thread cut keeps each vertex's tolerance at least that of every edge it bounds
+/// (`τ_v ≥ τ_e`) and of the operand vertex it keeps. A root edge of the tool kept whole, with a
+/// local tolerance above both bodies' (its ends raised with it, as `edge::set_tolerance`
+/// cascades), keeps that tolerance in the result, and so do its end vertices; a tool vertex
+/// raised on its own keeps its tolerance too.
+#[test]
+fn m6_external_shaft_cut_vertices_cover_their_edges_tolerances() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::topology::{edge, vertex};
+
+    let mut k = Kernel {
+        fixes: solidcore::kernel::UpstreamFixes::all(),
+        ..Kernel::default()
+    };
+    let (shaft, mut tool) = build_m6_16mm_operands(&mut k, 2.0, false);
+    let zone = shaft.tolerance().max(tool.tolerance());
+    let ends = |k: &Kernel, b: &Brep, e| {
+        let rec = b.edge(e).unwrap();
+        let c = rec.curve.as_ref().unwrap();
+        [rec.interval.min(), rec.interval.max()].map(|t| c.evaluate_point(k, t).unwrap())
+    };
+    // (a root helix edge of the tool well inside the shaft's length: the cut keeps it whole)
+    let inside = |p: &Point3| det::hypot(p.x, p.y) < 2.9 && (4.0..12.0).contains(&p.z);
+    let mut root_edges = p1::edges(&tool, None)
+        .unwrap()
+        .into_iter()
+        .filter(|&e| ends(&k, &tool, e).iter().all(inside));
+    let (raised_edge, other_edge) = (root_edges.next().unwrap(), root_edges.next().unwrap());
+    let edge_tol = 4.0 * zone;
+    edge::set_tolerance(&mut tool, raised_edge, edge_tol, true, true).unwrap();
+    let raised_ends = ends(&k, &tool, raised_edge);
+    let (Some(lone), _) = edge::start_end_vertices(&tool, other_edge).unwrap() else {
+        panic!("a root edge without its start vertex");
+    };
+    let vertex_tol = 6.0 * zone;
+    vertex::set_tolerance(&mut tool, lone, vertex_tol, true, true).unwrap();
+    let lone_at = tool.vertex(lone).unwrap().point;
+
+    let before = k.work_counters.face_intersections();
+    let cut = boolean_difference(&mut k, shaft, tool).unwrap();
+    assert_eq!(
+        k.work_counters.face_intersections(),
+        before,
+        "the direct shaft cut runs"
+    );
+    let mut carried = false;
+    for e in p1::edges(&cut, None).unwrap() {
+        let tolerance = cut.edge(e).unwrap().tolerance;
+        let (Some(v0), Some(v1)) = edge::start_end_vertices(&cut, e).unwrap() else {
+            panic!("edge {e:?} without both vertices");
+        };
+        for v in [v0, v1] {
+            let tv = cut.vertex(v).unwrap().tolerance;
+            assert!(
+                tv >= tolerance,
+                "edge {e:?}: tolerance {tolerance:e} above its vertex {v:?}'s {tv:e}"
+            );
+        }
+        let at = ends(&k, &cut, e);
+        if at
+            .iter()
+            .zip(&raised_ends)
+            .all(|(a, b)| a.distance(*b) <= 1e-12)
+        {
+            assert!(tolerance >= edge_tol, "the kept root edge: {tolerance:e}");
+            carried = true;
+        }
+    }
+    assert!(carried, "the kept root edge is in the result");
+    let lone_now = p1::vertices(&cut, None)
+        .unwrap()
+        .into_iter()
+        .find(|&v| cut.vertex(v).unwrap().point.distance(lone_at) <= 1e-12)
+        .expect("the kept tool vertex is in the result");
+    assert!(cut.vertex(lone_now).unwrap().tolerance >= vertex_tol);
+}
+
+/// An application attribute that the direct thread cut's pieces carry only through its split
+/// rule: its copy rule places nothing, and its split rule adds one marker to each piece other
+/// than the split object.
+#[derive(Debug, Clone, PartialEq)]
+struct SplitOnly;
+
+const SPLIT_ONLY_ID: u64 = solidcore::geom::attribute::ids::USER_1 + 20_779;
+
+impl solidcore::geom::attribute::AttributeHandlers for SplitOnly {
+    fn copy(
+        &self,
+        _view: &solidcore::geom::attribute::AttributeView<'_>,
+        _from: ObjectKey,
+        _to: ObjectKey,
+    ) -> solidcore::Result<Vec<solidcore::geom::attribute::Placement>> {
+        Ok(Vec::new())
+    }
+
+    fn split(
+        &self,
+        _view: &solidcore::geom::attribute::AttributeView<'_>,
+        split: ObjectKey,
+        a: ObjectKey,
+        b: ObjectKey,
+    ) -> solidcore::Result<Vec<solidcore::geom::attribute::Placement>> {
+        use solidcore::geom::attribute::{Attribute, Behavior, Placement};
+        Ok([a, b]
+            .into_iter()
+            .filter(|&x| x != split)
+            .map(|on| Placement::Add {
+                on,
+                attribute: Attribute::application(SPLIT_ONLY_ID, Behavior::Copy, Self),
+            })
+            .collect())
+    }
+}
+
+/// The direct thread cut hands a face or edge it cuts into pieces to each piece through the
+/// attribute's split rule, once per piece and from the cut entity itself, as the general
+/// merge's splits do, and an entity it only copies through the copy rule. The shaft's wall
+/// becomes the crest faces and its seam the seam pieces: with a [`SplitOnly`] attribute each
+/// of them carries exactly one marker, and the end caps, copied, carry none.
+#[test]
+fn m6_external_shaft_cut_hands_split_pieces_the_split_rule() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::curve::curve::CurveKind;
+    use solidcore::geom::attribute::{Attribute, Behavior};
+    use solidcore::EntityRef;
+
+    let mut k = Kernel {
+        fixes: solidcore::kernel::UpstreamFixes::all(),
+        ..Kernel::default()
+    };
+    let (mut shaft, tool) = build_m6_16mm_operands(&mut k, 2.0, false);
+    let marker = || Attribute::application(SPLIT_ONLY_ID, Behavior::Copy, SplitOnly);
+    for f in p1::faces(&shaft, None).unwrap() {
+        shaft.add_attribute(EntityRef::Face(f), marker()).unwrap();
+    }
+    for e in p1::edges(&shaft, None).unwrap() {
+        shaft.add_attribute(EntityRef::Edge(e), marker()).unwrap();
+    }
+    let before = k.work_counters.face_intersections();
+    let cut = boolean_difference(&mut k, shaft, tool).unwrap();
+    assert_eq!(
+        k.work_counters.face_intersections(),
+        before,
+        "the direct shaft cut runs"
+    );
+    let markers = |e: EntityRef| {
+        cut.entity_attributes(e)
+            .into_iter()
+            .filter(|(_, a)| a.attribute_id() == SPLIT_ONLY_ID)
+            .count()
+    };
+    let (mut crests, mut caps) = (0, 0);
+    for f in p1::faces(&cut, None).unwrap() {
+        let s = face::p2::surface(&cut, f).unwrap().unwrap();
+        match s.kind() {
+            SurfaceKind::Cone(c) if (c.canonical().radius - 3.0).abs() <= 1e-9 => {
+                assert_eq!(markers(EntityRef::Face(f)), 1, "crest face {f:?}");
+                crests += 1;
+            }
+            SurfaceKind::Plane(_) => {
+                assert_eq!(markers(EntityRef::Face(f)), 0, "end cap {f:?}");
+                caps += 1;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        crests > 1,
+        "the shaft's wall is cut into {crests} crest faces"
+    );
+    assert_eq!(caps, 2);
+    let mut seams = 0;
+    for e in p1::edges(&cut, None).unwrap() {
+        let rec = cut.edge(e).unwrap();
+        if matches!(rec.curve.as_ref().unwrap().kind(), CurveKind::Line(_)) {
+            let c = rec.curve.as_ref().unwrap();
+            let [p, q] =
+                [rec.interval.min(), rec.interval.max()].map(|t| c.evaluate_point(&k, t).unwrap());
+            // (a piece of the seam: along the axis on the shaft's radius)
+            if (det::hypot(p.x, p.y) - 3.0).abs() <= 1e-6
+                && det::hypot(p.x - q.x, p.y - q.y) <= 1e-9
+            {
+                assert_eq!(markers(EntityRef::Edge(e)), 1, "seam piece {e:?}");
+                seams += 1;
+            }
+        }
+    }
+    assert!(seams > 1, "the shaft's seam is cut into {seams} pieces");
+}
+
+/// Every trim the direct thread cut makes is proved within its edge's tolerance over the whole
+/// edge, at equal parameters, and on a screw-swept wall against the wall itself, its definition:
+/// the net's proved distance plus the net's certified bound from the definition (as
+/// `topology::brep::p2`'s trim cover counts it). The edges taken are those the cut makes, each
+/// with a use on one of the shaft's faces (its wall or an end cap): the crest's helices, seam
+/// pieces and runout exit, and the end caps' spirals, root arcs and kept arcs.
+#[test]
+fn m6_external_shaft_cut_trims_are_proved_against_the_walls_definitions() {
+    use solidcore::boolean::api_brep::boolean_difference;
+
+    for ease_out in [2.0, 0.0] {
+        let mut k = Kernel {
+            fixes: solidcore::kernel::UpstreamFixes::all(),
+            ..Kernel::default()
+        };
+        let (shaft, tool) = build_m6_16mm_operands(&mut k, ease_out, false);
+        let before = k.work_counters.face_intersections();
+        let cut = boolean_difference(&mut k, shaft, tool).unwrap();
+        assert_eq!(
+            k.work_counters.face_intersections(),
+            before,
+            "ease_out={ease_out}: the direct shaft cut runs"
+        );
+        let on_shaft = |s: &Surface| match s.kind() {
+            SurfaceKind::Cone(c) => (c.canonical().radius - 3.0).abs() <= 1e-9,
+            SurfaceKind::Plane(_) => true,
+            _ => false,
+        };
+        let (mut proved, mut on_walls) = (0, 0);
+        for e in p1::edges(&cut, None).unwrap() {
+            let rec = cut.edge(e).unwrap();
+            let curve = rec.curve.as_ref().unwrap();
+            let surfaces: Vec<_> = rec
+                .edgeuses
+                .iter()
+                .map(|&eu| {
+                    let f = edgeuse::p1::face(&cut, eu).unwrap().unwrap();
+                    face::p2::surface(&cut, f).unwrap().unwrap()
+                })
+                .collect();
+            if !surfaces.iter().any(|s| on_shaft(s)) {
+                continue;
+            }
+            let range = [rec.interval.min(), rec.interval.max()];
+            for (&eu, s) in rec.edgeuses.iter().zip(&surfaces) {
+                let (Some(trim), _) = edgeuse::p1::uv_trim_curve(&cut, eu).unwrap() else {
+                    continue;
+                };
+                let (chart, net_bound) = match s.procedural_sweep() {
+                    Some(sweep) => {
+                        on_walls += 1;
+                        (Surface::from(sweep.net().copy()), sweep.bound())
+                    }
+                    None => (s.copy(&k).unwrap(), 0.0),
+                };
+                // (what the edge's tolerance leaves for the trim's distance from the net)
+                let budget = rec.tolerance - net_bound;
+                assert!(
+                    budget > 0.0,
+                    "ease_out={ease_out} edge {e:?}: net bound {net_bound:e} not below the \
+                     edge tolerance {:e}",
+                    rec.tolerance
+                );
+                let gap = trim_same_parameter_gap_bound_within(
+                    &k,
+                    &chart,
+                    curve,
+                    trim,
+                    range,
+                    1e-3 * budget,
+                    [budget, budget],
+                    None,
+                )
+                .unwrap()
+                .unwrap_or(f64::INFINITY);
+                assert!(
+                    gap <= budget,
+                    "ease_out={ease_out} edge {e:?}: trim {gap:e} off the net, net bound \
+                     {net_bound:e}, edge tolerance {:e}",
+                    rec.tolerance
+                );
+                proved += 1;
+            }
+        }
+        assert!(
+            on_walls > 0,
+            "ease_out={ease_out}: no trim on a thread wall"
+        );
+        assert!(proved > on_walls, "ease_out={ease_out}: {proved} trims");
+    }
+}

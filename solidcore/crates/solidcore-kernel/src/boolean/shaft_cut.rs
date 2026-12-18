@@ -45,6 +45,7 @@ use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface::{IsoCurveOptions, SurfParamType};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::query::curve_surface_gap::trim_same_parameter_gap_bound_within;
 use crate::surface::procedural_sweep::{Motion, ProceduralSweep};
 use crate::surface::surface::p2::{SurfaceIntersection, TsectCurveType};
 use crate::surface::surface::p4::NoObject;
@@ -286,8 +287,65 @@ fn trim_curve_pair(
     Ok(Some((c, c_ivl, trimmed_uv)))
 }
 
+/// A proved bound on how far the trim `uv` on `surface` lies from `curve` at equal parameters
+/// over `ivl`, `sup |S(uv(t)) - curve(t)|` for the surface S the face stands for, enclosed with
+/// its rounding ([`trim_same_parameter_gap_bound_within`]), never sampled. A wall kept as a
+/// definition's net (a screw sweep's) is enclosed on its net, within `limit` of it, and the
+/// net's certified distance from the definition is added, as the B-rep's trim cover adds it
+/// (`topology::brep::p2::kept_trim_gap`); a net kept as a label only is its own surface. Any
+/// other surface's trim is enclosed within `limit`. `None` where that is not proved: the direct
+/// cut then declines.
+///
+/// # Errors
+///
+/// The enclosure's: cancellation and the kernel's unported statuses.
+fn proved_trim_gap(
+    k: &Kernel,
+    surface: &Surface,
+    uv: &Curve,
+    curve: &Curve,
+    ivl: Extent1d,
+    limit: f64,
+) -> Result<Option<f64>> {
+    let net_chart;
+    let (chart, net_bound) = match (surface.procedural_definition(), surface.kind()) {
+        (None, _) => (surface, 0.0),
+        (Some(definition), SurfaceKind::BSpline(net)) => {
+            net_chart = Surface::from(net.clone_exact());
+            (&net_chart, definition.bound())
+        }
+        (Some(_), _) => return Ok(None),
+    };
+    if !(limit > 0.0 && net_bound.is_finite() && net_bound >= 0.0) {
+        return Ok(None);
+    }
+    let Some(gap) = trim_same_parameter_gap_bound_within(
+        k,
+        chart,
+        curve,
+        uv,
+        [ivl.min(), ivl.max()],
+        1e-3 * limit,
+        [limit, limit],
+        None,
+    )?
+    else {
+        return Ok(None);
+    };
+    if !(gap <= limit) {
+        return Ok(None);
+    }
+    if net_bound == 0.0 {
+        return Ok(Some(gap));
+    }
+    // (the sum's rounding, covered)
+    let bound = (gap + net_bound) * (1.0 + 4.0 * f64::EPSILON);
+    Ok(bound.is_finite().then_some(bound))
+}
+
 /// Checks whether a lifted UV curve agrees with a 3D curve at start, quarter, middle, three-quarter
-/// and end parameters, returning the maximum deviation observed.
+/// and end parameters, returning the maximum deviation observed. A quick choice between
+/// candidate trims only: no trim is accepted on it ([`proved_trim_gap`]).
 fn sample_uv_gap(
     k: &Kernel,
     surface: &Surface,
@@ -1204,15 +1262,27 @@ impl CutBuilder {
             return Ok(None);
         }
         let id = self.edges.len();
+        let tolerance = tolerance.max(self.zone);
+        // A vertex's tolerance covers each edge it bounds (`τ_v ≥ τ_e`): a retained or
+        // trimmed operand edge can keep a local tolerance above the zone.
+        self.raise_vertex_tolerance(start_v, tolerance);
+        self.raise_vertex_tolerance(end_v, tolerance);
         self.edges.push(CutEdge {
             start_v,
             end_v,
             curve,
             interval,
-            tolerance: tolerance.max(self.zone),
+            tolerance,
             origin,
         });
         Ok(Some(id))
+    }
+
+    /// Raises vertex `id`'s tolerance to at least `tolerance` (a NaN leaves it as it is).
+    fn raise_vertex_tolerance(&mut self, id: usize, tolerance: f64) {
+        if let Some(slot) = self.vertices.get_mut(id) {
+            slot.1 = slot.1.max(tolerance);
+        }
     }
 
     /// Reuses or imports a verbatim edge from `brep2`.
@@ -1443,18 +1513,20 @@ fn intersect_sweep_with_cap(
             }
         }
         let final_ivl = curve.natural_interval();
-        let g1 = sample_uv_gap(k, sweep_surface, &uv1, &curve, final_ivl)?;
-        let g2 = sample_uv_gap(k, cap_surface, &uv2, &curve, final_ivl)?;
-        let dev = ssi
-            .deviations
-            .get(idx)
-            .copied()
-            .unwrap_or(0.0)
-            .max(g1)
-            .max(g2);
-        if !dev.is_finite() || dev > zone {
+        // Both trims, the intersection's own or dropped here, are proved on their surfaces
+        // over the whole curve; the intersection's deviation is kept where it is larger.
+        let (Some(g1), Some(g2)) = (
+            proved_trim_gap(k, sweep_surface, &uv1, &curve, final_ivl, zone)?,
+            proved_trim_gap(k, cap_surface, &uv2, &curve, final_ivl, zone)?,
+        ) else {
+            return Ok(None);
+        };
+        // (the edge covers the wall's net bound beside the zone: `proved_trim_gap`)
+        let ssi_dev = ssi.deviations.get(idx).copied().unwrap_or(0.0);
+        if !(ssi_dev <= zone) {
             return Ok(None);
         }
+        let dev = ssi_dev.max(g1).max(g2);
         return Ok(Some((curve, final_ivl, uv1, uv2, dev)));
     }
     Ok(None)
@@ -1519,7 +1591,8 @@ fn circle_parameter_of(
 }
 
 /// Builds the UV curve of a trimmed shaft circle arc `[t_a, t_b]` on the shaft cylinder surface,
-/// using a verified exact straight line where the circle parameterization matches `u`.
+/// a straight line where the circle parameterization matches `u` and a dropped curve
+/// elsewhere, with its proved distance from the arc, at most `zone` ([`proved_trim_gap`]).
 fn shaft_circle_cyl_uv(
     k: &Kernel,
     shaft: &ShaftInfo,
@@ -1527,7 +1600,8 @@ fn shaft_circle_cyl_uv(
     arc_ivl: Extent1d,
     v_cap: f64,
     tol: f64,
-) -> Result<Option<Curve>> {
+    zone: f64,
+) -> Result<Option<(Curve, f64)>> {
     let p_a = arc_curve.evaluate_point(k, arc_ivl.min())?;
     let p_b = arc_curve.evaluate_point(k, arc_ivl.max())?;
     let u_per = shaft.u_max - shaft.u_min;
@@ -1566,18 +1640,29 @@ fn shaft_circle_cyl_uv(
         (ua, ub)
     };
     let candidate = uv_line(Point2::new(u_a, v_cap), Point2::new(u_b, v_cap), arc_ivl)?;
+    // (the samples only choose the line or a dropped curve; either is proved below)
     let gap = sample_uv_gap(k, &shaft.cyl_surface, &candidate, arc_curve, arc_ivl)?;
-    if gap <= 1e-9 * (1.0 + shaft.radius) {
-        return Ok(Some(candidate));
-    }
-    drop_single_uv(
-        k,
-        &shaft.cyl_surface,
-        &shaft.cyl_dom,
-        arc_curve,
-        arc_ivl,
-        tol,
-    )
+    let uv = if gap <= 1e-9 * (1.0 + shaft.radius) {
+        candidate
+    } else {
+        let Some(dropped) = drop_single_uv(
+            k,
+            &shaft.cyl_surface,
+            &shaft.cyl_dom,
+            arc_curve,
+            arc_ivl,
+            tol,
+        )?
+        else {
+            return Ok(None);
+        };
+        dropped
+    };
+    let Some(proved) = proved_trim_gap(k, &shaft.cyl_surface, &uv, arc_curve, arc_ivl, zone)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some((uv, proved)))
 }
 
 // ---- Main entry point -------------------------------------------------------------------
@@ -1826,12 +1911,16 @@ fn prepare_main(
         else {
             return Ok(None);
         };
-        let g_flank = sample_uv_gap(k, f_surf, &uv_flank, &c3d, c_ivl)?;
-        let g_cyl = sample_uv_gap(k, &shaft.cyl_surface, &uv_cyl, &c3d, c_ivl)?;
-        let e_tol = zone.max(g_flank).max(g_cyl);
-        if !e_tol.is_finite() || e_tol > zone {
+        // Both trims proved over the whole segment, the flank's (the iso line under the
+        // net's iso curve) and the cylinder's dropped one.
+        let (Some(g_flank), Some(g_cyl)) = (
+            proved_trim_gap(k, f_surf, &uv_flank, &c3d, c_ivl, zone)?,
+            proved_trim_gap(k, &shaft.cyl_surface, &uv_cyl, &c3d, c_ivl, zone)?,
+        ) else {
             return Ok(None);
-        }
+        };
+        // (the flank's bound holds the net's distance from the screw definition)
+        let e_tol = zone.max(g_flank).max(g_cyl);
         segments.push((c3d, c_ivl, uv_flank, uv_cyl, e_tol));
     }
     // 3. Collect kept/clipped inner root-helix edges along `u = u_root` in ascending `v`,
@@ -2314,8 +2403,12 @@ fn build_cut(k: &mut Kernel, brep1: &Brep, brep2: &Brep) -> Result<Option<BuiltC
         else {
             return Ok(None);
         };
-        let gap_root = sample_uv_gap(k, root_surf_ref, &uv_on_root, &arc_curve, arc_ivl)?;
-        let gap_cap = sample_uv_gap(k, &cap.surface, &uv_on_cap, &arc_curve, arc_ivl)?;
+        let (Some(gap_root), Some(gap_cap)) = (
+            proved_trim_gap(k, root_surf_ref, &uv_on_root, &arc_curve, arc_ivl, zone)?,
+            proved_trim_gap(k, &cap.surface, &uv_on_cap, &arc_curve, arc_ivl, zone)?,
+        ) else {
+            return Ok(None);
+        };
         let arc_tol = zone.max(gap_root).max(gap_cap);
         if !arc_tol.is_finite() || arc_tol > zone {
             return Ok(None);
@@ -2757,12 +2850,21 @@ fn build_cut(k: &mut Kernel, brep1: &Brep, brep2: &Brep) -> Result<Option<BuiltC
             Point2::new(u_exit_cyl, shaft.v_of_z(shaft.z_of(p_ex_b))),
             exit_ivl,
         )?;
-        let g_r = sample_uv_gap(k, root_surf, &exit_uv_root, &exit_c3d, exit_ivl)?;
-        let g_c = sample_uv_gap(k, &shaft.cyl_surface, &exit_uv_cyl, &exit_c3d, exit_ivl)?;
-        let exit_tol = zone.max(g_r).max(g_c);
-        if !exit_tol.is_finite() || exit_tol > zone {
+        let (Some(g_r), Some(g_c)) = (
+            proved_trim_gap(k, root_surf, &exit_uv_root, &exit_c3d, exit_ivl, zone)?,
+            proved_trim_gap(
+                k,
+                &shaft.cyl_surface,
+                &exit_uv_cyl,
+                &exit_c3d,
+                exit_ivl,
+                zone,
+            )?,
+        ) else {
             return Ok(None);
-        }
+        };
+        // (the runout root's bound holds the net's distance from the screw definition)
+        let exit_tol = zone.max(g_r).max(g_c);
         let Some(exit_eid) = builder.push_edge(
             k,
             sv_exit,
@@ -3178,18 +3280,18 @@ fn build_cut(k: &mut Kernel, brep1: &Brep, brep2: &Brep) -> Result<Option<BuiltC
                 let final_ivl = curve.natural_interval();
                 let vs = uv1.evaluate_point(k, final_ivl.min())?.y;
                 let ve = uv1.evaluate_point(k, final_ivl.max())?.y;
-                let g1 = sample_uv_gap(k, rf_surf, &uv1, &curve, final_ivl)?;
-                let g2 = sample_uv_gap(k, &shaft.cyl_surface, &uv2, &curve, final_ivl)?;
-                let dev = ssi
-                    .deviations
-                    .get(idx)
-                    .copied()
-                    .unwrap_or(0.0)
-                    .max(g1)
-                    .max(g2);
-                if !dev.is_finite() || dev > zone {
+                let (Some(g1), Some(g2)) = (
+                    proved_trim_gap(k, rf_surf, &uv1, &curve, final_ivl, zone)?,
+                    proved_trim_gap(k, &shaft.cyl_surface, &uv2, &curve, final_ivl, zone)?,
+                ) else {
+                    return Ok(None);
+                };
+                // (the edge covers the wall's net bound beside the zone: `proved_trim_gap`)
+                let ssi_dev = ssi.deviations.get(idx).copied().unwrap_or(0.0);
+                if !(ssi_dev <= zone) {
                     return Ok(None);
                 }
+                let dev = ssi_dev.max(g1).max(g2);
                 pieces.push(RunoutPiece {
                     v_start: vs,
                     v_end: ve,
@@ -3423,20 +3525,24 @@ fn build_cut(k: &mut Kernel, brep1: &Brep, brep2: &Brep) -> Result<Option<BuiltC
                 return Ok(None);
             };
             let copy_c = orig_crv.copy(k)?;
-            let uv_cap = if let Some(orig_uv) = single_loop_edgeuses(brep1, f_cap)?
+            let (uv_cap, cap_gap) = if let Some(orig_uv) = single_loop_edgeuses(brep1, f_cap)?
                 .and_then(|v| v.into_iter().next())
                 .and_then(|(_, _, u)| u)
             {
-                orig_uv
+                // (the operand's own trim of its own edge)
+                (orig_uv, 0.0)
             } else {
                 let Some(u) = drop_single_uv(k, cap_surf, cap_dom, &copy_c, orig_ivl, ssi_tol)?
                 else {
                     return Ok(None);
                 };
-                u
+                let Some(gap) = proved_trim_gap(k, cap_surf, &u, &copy_c, orig_ivl, zone)? else {
+                    return Ok(None);
+                };
+                (u, gap)
             };
-            let Some(uv_cyl) =
-                shaft_circle_cyl_uv(k, &shaft, &copy_c, orig_ivl, v_cap_cyl, ssi_tol)?
+            let Some((uv_cyl, cyl_gap)) =
+                shaft_circle_cyl_uv(k, &shaft, &copy_c, orig_ivl, v_cap_cyl, ssi_tol, zone)?
             else {
                 return Ok(None);
             };
@@ -3446,7 +3552,7 @@ fn build_cut(k: &mut Kernel, brep1: &Brep, brep2: &Brep) -> Result<Option<BuiltC
                 v_seam,
                 copy_c,
                 orig_ivl,
-                orig_e.tolerance,
+                orig_e.tolerance.max(cap_gap).max(cyl_gap),
                 EdgeOrigin::FromA(e_cap, false),
             )?
             else {
@@ -3593,7 +3699,12 @@ fn build_cut(k: &mut Kernel, brep1: &Brep, brep2: &Brep) -> Result<Option<BuiltC
             else {
                 return Ok(None);
             };
-            let Some(uv_cyl) = shaft_circle_cyl_uv(k, &shaft, &arc_c, arc_ivl, v_cap_cyl, ssi_tol)?
+            let Some(cap_gap) = proved_trim_gap(k, cap_surf, &uv_cap, &arc_c, arc_ivl, zone)?
+            else {
+                return Ok(None);
+            };
+            let Some((uv_cyl, cyl_gap)) =
+                shaft_circle_cyl_uv(k, &shaft, &arc_c, arc_ivl, v_cap_cyl, ssi_tol, zone)?
             else {
                 return Ok(None);
             };
@@ -3603,7 +3714,7 @@ fn build_cut(k: &mut Kernel, brep1: &Brep, brep2: &Brep) -> Result<Option<BuiltC
                 ev,
                 arc_c,
                 arc_ivl,
-                orig_e.tolerance,
+                orig_e.tolerance.max(cap_gap).max(cyl_gap),
                 EdgeOrigin::FromA(e_cap, is_split),
             )?
             else {
@@ -3708,8 +3819,26 @@ fn build_cut(k: &mut Kernel, brep1: &Brep, brep2: &Brep) -> Result<Option<BuiltC
             Point2::new(shaft.u_min, shaft.v_of_z(zb)),
             actual_ivl,
         )?;
-        let gr = sample_uv_gap(k, &shaft.cyl_surface, &uv_right, &seam_line, actual_ivl)?;
-        let gl = sample_uv_gap(k, &shaft.cyl_surface, &uv_left, &seam_line, actual_ivl)?;
+        let (Some(gr), Some(gl)) = (
+            proved_trim_gap(
+                k,
+                &shaft.cyl_surface,
+                &uv_right,
+                &seam_line,
+                actual_ivl,
+                zone,
+            )?,
+            proved_trim_gap(
+                k,
+                &shaft.cyl_surface,
+                &uv_left,
+                &seam_line,
+                actual_ivl,
+                zone,
+            )?,
+        ) else {
+            return Ok(None);
+        };
         let stol = orig_seam_tol.max(zone).max(gr).max(gl);
         if !stol.is_finite() || stol > zone {
             return Ok(None);
@@ -3844,6 +3973,30 @@ fn build_cut(k: &mut Kernel, brep1: &Brep, brep2: &Brep) -> Result<Option<BuiltC
     }
 
     // ---- Step F: Topological verification, BrepData assembly & attribute transfer -------
+    // A vertex kept from an operand keeps at least its own tolerance there.
+    let mut kept_vertex_tolerances = Vec::new();
+    for (&key, &id) in &builder.v_map {
+        let tolerance = match key {
+            VKey::Tool(v) => brep2.vertex(v)?.tolerance,
+            VKey::ShaftCapSeam(is_top) => {
+                let cap_edge = if is_top {
+                    shaft.top.edge
+                } else {
+                    shaft.bot.edge
+                };
+                let (Some(v), _) = crate::topology::edge::start_end_vertices(brep1, cap_edge)?
+                else {
+                    return Ok(None);
+                };
+                brep1.vertex(v)?.tolerance
+            }
+            _ => continue,
+        };
+        kept_vertex_tolerances.push((id, tolerance));
+    }
+    for (id, tolerance) in kept_vertex_tolerances {
+        builder.raise_vertex_tolerance(id, tolerance);
+    }
     let edge_ivls: Vec<Extent1d> = builder.edges.iter().map(|e| e.interval).collect();
     let n_faces = builder.faces.len();
     let n_edges = builder.edges.len();
@@ -4137,36 +4290,27 @@ fn propagate_attributes(
             .ok_or_else(|| bad("unmapped operand B attribute key"))
     })?;
 
+    // Each piece of a source cut into several gets one split notification from the source
+    // itself, as the general merge splits a face again and again, each time into itself and
+    // a new piece (`SplitInBrep`, `geom::a_object`): the source is the split object, its
+    // remainder the first child and the piece the second. So every piece carries what the
+    // attribute's split rule gives it, whatever its copy rule does. A piece that was not cut
+    // is a copy.
     let copy_or_split = |store: &mut AttributeStore,
-                         first_seen: &mut BTreeMap<ObjectKey, ObjectKey>,
                          src: ObjectKey,
                          dst: ObjectKey,
                          is_split: bool|
      -> Result<()> {
-        let handles = store.attributes(src);
-        if handles.is_empty() {
-            return Ok(());
-        }
-        if is_split {
-            if let Some(&first_dst) = first_seen.get(&src) {
-                for h in store.attributes(first_dst) {
-                    store.split(h, first_dst, first_dst, dst)?;
-                }
+        for h in store.attributes(src) {
+            if is_split {
+                store.split(h, src, src, dst)?;
             } else {
-                for h in handles {
-                    store.copy(h, src, dst)?;
-                }
-                first_seen.insert(src, dst);
-            }
-        } else {
-            for h in handles {
                 store.copy(h, src, dst)?;
             }
         }
         Ok(())
     };
 
-    let mut first_seen: BTreeMap<ObjectKey, ObjectKey> = BTreeMap::new();
     for (&fid, &origin) in result.face_list().iter().zip(face_origins) {
         let dst = notify_ref(EntityRef::Face(fid)).key;
         let (src_opt, is_split) = match origin {
@@ -4180,7 +4324,7 @@ fn propagate_attributes(
             ),
         };
         if let Some(src) = src_opt {
-            copy_or_split(&mut merged, &mut first_seen, src, dst, is_split)?;
+            copy_or_split(&mut merged, src, dst, is_split)?;
         }
     }
     for (&eid, &origin) in result.edge_list().iter().zip(edge_origins) {
@@ -4197,7 +4341,7 @@ fn propagate_attributes(
             ),
         };
         if let Some(src) = src_opt {
-            copy_or_split(&mut merged, &mut first_seen, src, dst, is_split)?;
+            copy_or_split(&mut merged, src, dst, is_split)?;
         }
     }
 
