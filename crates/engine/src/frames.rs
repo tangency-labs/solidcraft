@@ -156,6 +156,7 @@ pub(crate) const BODY_NAME_KEYS: &[&str] = &[
     "slot_plate",
     "slot_plates",
     "source_body",
+    "stages",
     "tab_plate",
     "tab_plates",
     "target",
