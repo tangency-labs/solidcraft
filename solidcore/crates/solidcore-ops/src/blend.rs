@@ -473,9 +473,9 @@ pub struct Blended {
     /// With [`Corners::Open`], each set-back corner's hole, in the setbacks' order (none
     /// otherwise).
     pub holes: Vec<Hole>,
-    /// The faces the blend made (its rounds', chamfers' and corners'), by index in the result's
-    /// native face list, as the kernel's fillet sessions mark them; every other face of the
-    /// result is a face of the body, kept or cut back.
+    /// The faces the blend made, by index in the result's native face list. These
+    /// include the rounds, chamfers, corners and flat ends of stopped run-outs.
+    /// Other faces belong to the body, kept or cut back.
     pub made: Vec<usize>,
 }
 
@@ -6939,8 +6939,8 @@ pub fn rolled_off_other_face(
 /// theirs to ([`Contract::Proved`]: no blend face crosses its own boundary, `rounds_cross`, and
 /// the result proved a solid as `body` is; [`Contract::Closed`]: the topology test). `body`
 /// takes the result only if nothing has opened it to change since the copy
-/// ([`Body::take_from_unchanged`]), and the faces the blends made (those holding the middle of
-/// each blend's face at its edge's middle) are returned by index in its native face list.
+/// ([`Body::take_from_unchanged`]). The returned native face indices include each
+/// blend's band and the planar end faces of stopped runs.
 /// `None`, `body` untouched, where there is no plan or a step gives nothing.
 ///
 /// # Errors
@@ -6998,6 +6998,7 @@ fn blend_running_out(
     let Some((plans, expect)) = planned else {
         return Ok(None);
     };
+    let mut witnesses: Vec<_> = plans.iter().map(|p| (p.face_point, p.tolerance)).collect();
     let mut built = None;
     for p in &plans {
         let out: &Body = built.as_ref().unwrap_or(&snapshot);
@@ -7046,6 +7047,12 @@ fn blend_running_out(
                 if lost(&stopped)?.is_some() {
                     return Ok(None);
                 }
+                // Only a stopped end introduces a face of its own.
+                for (end, full) in [(from, p.from), (to, p.to)] {
+                    if end != full {
+                        witnesses.push((p.end_point(end), p.tolerance));
+                    }
+                }
                 blended = stopped;
             }
         }
@@ -7054,22 +7061,15 @@ fn blend_running_out(
     let Some(out) = built else {
         return Ok(None);
     };
-    // the faces holding the middle of each blend's face, the contract on them and on the
-    // result, then the faces' indices in the result as it is finished
+    // Check the made faces, then look up their indices again on the finished body.
     let made: Vec<usize> = with_body("blend_running_out", &out, |k, b| {
         let made_faces =
             |k: &mut Kernel, b: &mut Brep| -> solidcore::Result<Vec<(usize, FaceId)>> {
                 let mut made = Vec::new();
                 for (i, &f) in b.face_list().to_vec().iter().enumerate() {
-                    for p in &plans {
-                        if solidcore::query::face::p1::point_on_face(
-                            k,
-                            b,
-                            f,
-                            p.face_point,
-                            p.tolerance,
-                        )?
-                        .is_some()
+                    for &(point, tolerance) in &witnesses {
+                        if solidcore::query::face::p1::point_on_face(k, b, f, point, tolerance)?
+                            .is_some()
                         {
                             made.push((i, f));
                             break;

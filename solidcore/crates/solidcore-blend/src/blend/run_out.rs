@@ -86,7 +86,10 @@ pub enum RunOutSection {
     },
 }
 
-/// One edge's run-out.
+/// One edge's run-out. Obtain it from [`plan`] or [`plan_past_narrow_ends`]:
+/// the end limits depend on both the body's edges and the full selection.
+/// The private limits prevent construction by struct literal or struct update.
+/// Call the planner again when the selection or the body changes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RunOut {
     /// The section's plane's origin: the edge's start.
@@ -440,6 +443,15 @@ impl RunOut {
     #[must_use]
     pub fn has_stops(&self) -> bool {
         self.stops.iter().any(Option::is_some)
+    }
+
+    /// The section's interior point carried to the plane at `end` along the
+    /// edge. On a stopped run this identifies the flat face the prism made.
+    #[must_use]
+    pub fn end_point(&self, end: f64) -> Point3 {
+        let along = self.x.cross(self.y);
+        let mid = (self.inside - self.origin).dot(along);
+        self.inside + along * (end - mid)
     }
 
     /// The shorter prism extent if the run has taken part of a protected span.

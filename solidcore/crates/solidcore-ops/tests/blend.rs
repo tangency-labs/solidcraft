@@ -6688,7 +6688,9 @@ fn a_round_between_two_bores_stops_at_both_picked_ends() {
     all_fixes();
     let b = bored_step(false, &[12.0, 28.0]);
     let e = edge_at(&b, [25.0, 20.0, 12.0]);
-    blend(&b, Blend::Round, &[e], &[1.5], &[], Corners::Filled).unwrap();
+    let made = blend(&b, Blend::Round, &[e], &[1.5], &[], Corners::Filled)
+        .unwrap()
+        .made;
     assert!(b.check(CheckLevel::All).unwrap().is_valid());
     let at = |y| b.classify_point([25.2, y, 12.2]).unwrap();
     let a = 12.0 + bore_half_crossing();
@@ -6696,6 +6698,27 @@ fn a_round_between_two_bores_stops_at_both_picked_ends() {
     assert_eq!([at(5.0), at(20.0), at(35.0)], [Outside, Inside, Outside]);
     assert_eq!([at(a - 0.001), at(a + 0.001)], [Outside, Inside]);
     assert_eq!([at(z - 0.001), at(z + 0.001)], [Inside, Outside]);
+
+    // The arc and both planar ends are new faces, in native face order.
+    let (k, mut solid) = kernel_copy(&b);
+    let faces = solid.face_list().to_vec();
+    let d = 1.5 * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+    for pt in [
+        Vec3::new(25.2, a, 12.2),
+        Vec3::new(25.2, z, 12.2),
+        Vec3::new(25.0 + d, 20.0, 12.0 + d),
+    ] {
+        assert!(
+            made.iter()
+                .any(|&i| solidcore::query::face::p1::point_on_face(
+                    &k, &mut solid, faces[i], pt, 1e-9,
+                )
+                .unwrap()
+                .is_some()),
+            "no face in {made:?} holds {pt:?}"
+        );
+    }
+    assert_eq!(made.len(), 3);
 
     let b = bored_step(false, &[12.0, 28.0]);
     let ends = [5.0, 35.0].map(|y| edge_at(&b, [25.0, y, 12.0]));
