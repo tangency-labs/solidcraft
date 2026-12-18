@@ -7650,10 +7650,16 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         } else {
             crate::dialog_window::Chords::default()
         };
+        // egui's modal layer covers only the root window, so the form in its own window is drawn
+        // disabled while a modal card such as "Save changes?" waits for an answer.
+        let under_modal = own_window && crate::ui_kit::Container::modal_input_blocked(ctx);
         let mut own = own_window.then(|| (std::mem::take(&mut app.dialog_window), std::mem::take(&mut app.blur)));
         // Drawn once docked; in its own window once per pass of that window's frame.
         let mut draw = |ctx: &egui::Context| {
             let response = host.panel.window(ctx).open(&mut keep).show(ctx, |ui| {
+                if under_modal {
+                    ui.disable();
+                }
                 painted = ui.is_visible() && !ui.is_sizing_pass();
                 let mut collapsed = d.collapsed;
                 // A study/configuration owns Enter for its cells, including when folded.
