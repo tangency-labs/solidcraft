@@ -381,7 +381,7 @@ pub fn opening_crossing(
         k.check_cancelled(OP)?;
         Ok(piece(over, mid, dt, &*trace, &target, &into, tolerance))
     };
-    let reach = match interval_maximum(&cn, interval, &f, tolerance, Slack::Tolerance)? {
+    let reach = match interval_maximum(k, &cn, interval, &f, tolerance, Slack::Tolerance)? {
         Some((reach, false, true)) if reach.is_finite() => reach,
         _ => return Ok(None),
     };
