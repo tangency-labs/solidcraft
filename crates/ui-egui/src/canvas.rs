@@ -4697,8 +4697,19 @@ pub(crate) fn normal_arrows(app: &SolveApp, d: &Dialog) -> Vec<(Vec3, Vec3)> {
             continue;
         }
         for (face, at) in picks {
-            if let Ok(Some(n)) = b.body.face_normal_at(face, at) {
-                out.extend(sides.iter().map(|s| (at, n * *s)));
+            // A face pick (`Sel::Face`) carries the ray hit on the display mesh, which on a curved
+            // face can sit outside the kernel's modelling tolerance (#32410). Project onto the
+            // exact face when `face_normal_at` does not recognise the raw mesh point.
+            let exact = match b.body.face_normal_at(face, at) {
+                Ok(Some(n)) => Some((at, n)),
+                Ok(None) => b.body.closest_to_point(&[face], &[], [at.x, at.y, at.z]).ok().flatten().and_then(|hit| {
+                    let on = Vec3::from(hit.to);
+                    b.body.face_normal_at(face, on).ok().flatten().map(|n| (on, n))
+                }),
+                Err(_) => None,
+            };
+            if let Some((origin, n)) = exact {
+                out.extend(sides.iter().map(|s| (origin, n * *s)));
             }
         }
     }
