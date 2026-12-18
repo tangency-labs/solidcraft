@@ -3823,6 +3823,41 @@ fn blend_impl_in(
                 }
                 Ok(None) | Err(_) => {}
             }
+            // (not upstream) an equal chamfer refused between flat faces whose ends are flat:
+            // the half-space it takes, cut as its prism ([`RunOutPlan::ChamferCut`])
+            if kind == Blend::Chamfer && in_turn == InTurn::No && !any_swept(turn, edge_turns) {
+                let note = crate::session::note();
+                let code = crate::session::code_now();
+                match crate::attempts::run_opt("ops.blend.chamfer_cut", || {
+                    blend_running_out(
+                        body,
+                        order,
+                        kind,
+                        edges,
+                        &each,
+                        options.contract,
+                        options.judge,
+                        RunOutPlan::ChamferCut,
+                    )
+                }) {
+                    Ok(Some(made)) => {
+                        return Ok(Blended {
+                            dropped: vec![false; edges.len()],
+                            holes: Vec::new(),
+                            made,
+                        });
+                    }
+                    Err(
+                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
+                    ) => {
+                        return Err(e);
+                    }
+                    Ok(None) | Err(_) => {
+                        crate::session::note_back(note);
+                        crate::session::code_back(code);
+                    }
+                }
+            }
             // (not upstream) a convex blend whose bands swallow a face with two or more of its
             // edges: the blend of the part with that face taken out and its neighbours extended
             // to meet, where that lies within the part ([`consume::blend_consuming_faces`])
