@@ -1513,7 +1513,7 @@ pub fn sweep_placed(
 
 /// A capped sweep's solid whose faces do not cross at its ends (not upstream): no edge of an end
 /// section meets a face it shares no vertex with (the kernel's
-/// `sweep::sweep_clearance::an_end_edge_pierces_a_face`, on a copy). A sweep whose path comes back
+/// `sweep::sweep_clearance::an_end_edge_pierces_a_face`). A sweep whose path comes back
 /// past its start can carry its start section into the returning tube: its walls cross there,
 /// though each face is sound and its check passes (a disc swept leaning along a path that comes
 /// back behind its start, found by SCX's truth catalogue).
@@ -1528,10 +1528,9 @@ fn ends_clear(body: &Body, profile: &[Curve], path: &[Curve], placed: &[Affine; 
             (Ok(c), Ok(p)) => (c, p),
             (Err(e), _) | (_, Err(e)) => return Ok(Err(e)),
         };
-        let mut copy = solidcore::topology::brep::p3::brep_copy(k, b)?;
         Ok(Ok(an_end_edge_pierces_a_face(
             k,
-            &mut copy,
+            b,
             &made.curves,
             &along.curves,
             &start.transform(),

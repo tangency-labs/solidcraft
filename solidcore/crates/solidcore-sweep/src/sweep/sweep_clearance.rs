@@ -18,7 +18,7 @@ use crate::query::api_queries::{edge_bounding_box, face_bounding_box};
 use crate::topology::{Brep, EdgeId, FaceId};
 use crate::Result;
 
-/// Whether an edge of one of the sweep's end sections (an edge of `b` lying in the plane of the
+/// Whether an edge of one of the sweep's end sections (an edge of `body` lying in the plane of the
 /// profile `profile` placed by `start`, or by `end`) meets a face of `b` it shares no vertex with,
 /// or any edge meets an end section's face it shares no vertex with (not upstream). In a solid whose faces do not cross, an edge meets only faces it bounds or
 /// shares a vertex with, at that vertex; a meeting with any other face is a face passing through
@@ -35,19 +35,22 @@ use crate::Result;
 /// cancellation of a solve.
 pub fn an_end_edge_pierces_a_face(
     k: &Kernel,
-    b: &mut Brep,
+    body: &Brep,
     profile: &[crate::curve::curve::Curve],
     path: &[crate::curve::curve::Curve],
     start: &crate::math::Transform,
     end: &crate::math::Transform,
 ) -> Result<bool> {
-    let near = (10.0 * b.tolerance()).max(2e-3);
+    let near = (10.0 * body.tolerance()).max(2e-3);
     let Some((origin, normal)) = profile_plane(k, profile)? else {
         return Ok(false);
     };
     if !path_comes_back(k, profile, path, [start, end], near)? {
         return Ok(false);
     }
+    // the solves classify on the B-rep: a copy, made only now
+    let mut copy = crate::topology::brep::p3::brep_copy(k, body)?;
+    let b = &mut copy;
     let planes = [start, end].map(|m| {
         let o = moved(m, origin);
         let n = moved(m, origin + normal) - o;
