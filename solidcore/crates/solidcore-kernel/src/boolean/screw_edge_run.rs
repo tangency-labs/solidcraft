@@ -176,8 +176,8 @@ pub fn refuse_coincident_screw_wall(
 /// Those of reading the curve's control points, degree and knots.
 fn section_is_straight_or_circular(profile: &BSplineCurve, tol: f64) -> Result<bool> {
     let cpts = profile.control_points()?;
-    let mut points = Vec::with_capacity(cpts.len());
-    let mut weights = Vec::with_capacity(cpts.len());
+    let mut points = Vec::new();
+    let mut weights = Vec::new();
     for c in cpts {
         let z = if c.z == NOZ { 0.0 } else { c.z };
         let (p, w) = if c.w == NOW {
