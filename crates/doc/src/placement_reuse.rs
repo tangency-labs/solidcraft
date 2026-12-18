@@ -1353,6 +1353,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         welds: _,
         weld_execution_class: _,
         bend_notes: _,
+        // Design notes record changes; no feature reads them.
+        design_notes: _,
         // The names of deleted features only label error messages.
         deleted_feature_names: _,
     } = a;
