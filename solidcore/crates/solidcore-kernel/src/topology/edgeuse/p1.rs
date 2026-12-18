@@ -1129,6 +1129,13 @@ pub(crate) fn prewarm_max_edge_face_gap(k: &Kernel, b: &Brep, eu: EdgeuseId) -> 
     if blend_rail_gap(k, b, eu)?.is_some() {
         return Ok(());
     }
+    // (a sample with no memo key is not kept, so the walk would take it again: none is taken)
+    let (Some(e), Some(f)) = (edge(b, eu)?, face(b, eu)?) else {
+        return Ok(());
+    };
+    if crate::topology::edgeuse::p3::gap_sample_key(k, b, e, f)?.is_none() {
+        return Ok(());
+    }
     ignore_status(sample_max_edge_face_gap_at(k, b, eu))?;
     Ok(())
 }
