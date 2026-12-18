@@ -733,6 +733,33 @@ fn plan_at(
     Ok(found)
 }
 
+/// Not upstream (T-7369): whether the chain `edges` runs on straight through `v` where an
+/// opening's rim touches it: two of its edges meet there, both between the same two faces, and
+/// one face more meets `v`, the opening's wall. At a turn of the chain (an L-shaped wall's foot,
+/// the floor and two walls at its inner corner) the two edges lie on different walls: no.
+///
+/// # Errors
+/// Those of the topology walks.
+pub fn runs_on_through(b: &Brep, v: VertexId, edges: &[EdgeId]) -> Result<bool> {
+    let mut at = Vec::new();
+    for &e in edges {
+        if edge::start_vertex(b, e)? == Some(v) || edge::end_vertex(b, e)? == Some(v) {
+            at.push(e);
+        }
+    }
+    let [e0, e1] = at.as_slice() else {
+        return Ok(false);
+    };
+    let faces_of = |e: EdgeId| -> Result<Vec<FaceId>> {
+        let mut f = edge::faces(b, e, None)?;
+        f.sort_unstable();
+        f.dedup();
+        Ok(f)
+    };
+    let (f0, f1) = (faces_of(*e0)?, faces_of(*e1)?);
+    Ok(f0.len() == 2 && f0 == f1 && vertex::faces(b, v)?.len() == 3)
+}
+
 /// Where a concave round of `radius` along the chain `edges` ends on an opening's wall and is
 /// carried on across the opening, one plan per such end; `None` where no end of the chain
 /// does, or the chain is not a run of concave edges (the module docs).
@@ -779,7 +806,7 @@ pub fn plan(
     for &(v, n) in &seen_at {
         // (T-7369) and where the chain runs on through a vertex that an opening's rim touches:
         // a third face there, the opening's wall
-        let runs_on = n == 2 && vertex::faces(b, v)?.len() == 3;
+        let runs_on = n == 2 && runs_on_through(b, v, edges)?;
         if n != 1 && !runs_on {
             continue;
         }
