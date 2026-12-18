@@ -2508,6 +2508,53 @@ fn a_screw_sections_deviation_covers_the_walls_definition() {
     assert!(widest > 1e-6, "{widest}");
 }
 
+/// A joined flank (no radial law, a live wall read as its definition) cut by a coaxial cylinder
+/// at a tolerance under the closed form's own error (its arc slack alone, `2e-11` times the
+/// radius) is left to the general intersection: the closed form is taken only within the
+/// tolerance asked for, on any wall (review F9).
+#[test]
+fn a_screw_section_past_the_tolerance_asked_for_is_left_to_the_general_intersection() {
+    let mut k = Kernel::default();
+    let flanks = m10_joined_flanks(&mut k, 1.0);
+    let cyl = cylinder_along(O + Z * -2.0, Vec3::X, Vec3::Y, 4.5, 10.0);
+    let cyl_dom = cyl.natural_uv_domain_with_nurb(&k).unwrap();
+    let tight = 5e-11;
+    for wall in &flanks {
+        let wall_dom = wall.natural_uv_domain_with_nurb(&k).unwrap();
+        k.work_counters.reset();
+        let (_, status) = wall.global_surface_intersect_with_partial(
+            &k,
+            &wall_dom,
+            &cyl,
+            &cyl_dom,
+            [true, true],
+            None,
+            None,
+        );
+        assert!(status.is_ok(), "{status:?}");
+        assert_eq!(
+            k.work_counters.ssi_starts_solved(),
+            0,
+            "the closed form at the default tolerance"
+        );
+        k.work_counters.reset();
+        let (out, status) = wall.global_surface_intersect_with_partial(
+            &k,
+            &wall_dom,
+            &cyl,
+            &cyl_dom,
+            [true, true],
+            Some(tight),
+            None,
+        );
+        assert!(
+            status.is_err() || k.work_counters.ssi_starts_solved() > 0,
+            "the closed form past the tolerance asked for: {:?}",
+            out.deviations
+        );
+    }
+}
+
 /// Where the cylinder's seam cut falls within a knot's snap of the rail's knot, the space curve
 /// is trimmed to the knot; the wall's line runs over the same turn, so the two meet at their
 /// ends (the wall's net at the line's ends is the rail's ends).

@@ -603,6 +603,12 @@ pub(crate) fn intersect(
             };
             let deviation =
                 residual.max(off_radius) + 2.0 * ARC_SLACK * radius + misaligned + rounding;
+            // Any wall, normal or not: a section whose own error is past the tolerance asked for
+            // is the general intersection's to make. (A live wall's distance from its definition,
+            // added below, is the wall's own: the general intersection traces the same net.)
+            if !(deviation <= tolerance) {
+                return Ok(None);
+            }
             let mut deviation = if normal {
                 (Ivl::from(deviation) + Ivl::from(source_error)).hi
             } else if let Some(bound) = definition_error {
