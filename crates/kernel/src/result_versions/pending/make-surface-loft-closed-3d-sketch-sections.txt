@@ -1,0 +1,1 @@
+make: a Surface Loft through closed sections drawn in a 3D sketch, both ends g0 and no guide rails, builds through the sections' own curves instead of being refused (#32025)

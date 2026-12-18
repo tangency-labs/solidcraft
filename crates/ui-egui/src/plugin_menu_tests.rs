@@ -3530,6 +3530,9 @@ fn a_docked_plugin_dialog_widens_for_its_longest_choice_beside_a_long_label() {
         h.app.plugin_menu.listed = vec![listed("cam", vec![form])];
         h.app.plugin_menu.loaded = true;
         open_entry(&mut h.app, 0, 0);
+        // The live preview asks for frames until its worker answers, in real time: how many are
+        // drawn at rest would depend on how fast the machine is.
+        h.app.plugin_menu.dialogs[0].preview = false;
         h.frames(6);
         let window = dialog_window_id(&h.app.plugin_menu.dialogs[0], false);
         let card = |h: &crate::scenario::Harness| h.ctx.memory(|m| m.area_rect(window)).expect("the dialog is drawn");
@@ -3549,6 +3552,7 @@ fn a_docked_plugin_dialog_widens_for_its_longest_choice_beside_a_long_label() {
     };
     for size in [[1600.0, 1000.0], [1280.0, 720.0], [640.0, 480.0], [420.0, 700.0]] {
         let (card, full, rest) = drawn(size, None, place);
+        assert!(rest <= 2, "{size:?}: no endless redraw without a label either: {rest} frames at rest");
         let (short_card, short_field, _) = drawn(size, Some("Safe height"), place);
         assert!((short_card - card).abs() < 0.5 && (short_field - full).abs() < 0.5, "{size:?}: a short label changes nothing: {short_card}, {card}");
         for label in ["Safe height above stock", "Safe height above the raw stock"] {

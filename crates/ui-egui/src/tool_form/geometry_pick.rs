@@ -1,6 +1,6 @@
 //! One field for geometry picked in the viewport, including the optional chain and item list.
 use crate::ui_kit::{self as kit, BackingTooltipExt as _};
-use solidcraft_ui_intent::form::{GeometryPick, PickOutcome};
+use solidcraft_ui_intent::form::{GeometryPick, PickOutcome, PickTone};
 
 /// The same accessible selection status for ordinary and inline geometry pickers.
 pub(super) fn selection_chip(ui: &mut egui::Ui, label: &str, text: &str, state: kit::Selection, enabled: bool) -> egui::Response {
@@ -64,29 +64,34 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, pick: &GeometryPick<'_>, out: &m
             }
             for index in visible {
                 let key = format!("{}:{index}", pick.label);
-                // A saved pick that finds nothing any more reads in the error colour (#26245).
-                let ink = if index < list.missing { t.form_error } else { t.form_ink };
+                // A saved pick that finds nothing any more reads in the error colour (#26245),
+                // and rows carrying warning/error tones (such as suppressed or missing picks) use
+                // their corresponding theme ink.
+                let tone = if index < list.missing { PickTone::Error } else { list.tone.map_or(PickTone::Normal, |tone| tone(index)) };
+                let ink = match tone {
+                    PickTone::Normal => t.form_ink,
+                    PickTone::Warning => t.warning,
+                    PickTone::Error => t.form_error,
+                };
                 let background = ui.painter().add(egui::Shape::Noop);
                 // A row with a turn of its own (a Frame Member's path line) shows it, and how to turn it.
-                let row = match list.turn.and_then(|turn| turn(index)) {
-                    Some(degrees) => {
-                        let (row, turned) = kit::list_row_turned(ui, &key, &(list.label)(index), ink, degrees);
-                        if let Some(degrees) = turned {
-                            out.turned = Some((index, degrees));
-                        }
-                        row
+                let row = if let Some(degrees) = list.turn.and_then(|turn| turn(index)) {
+                    let (row, turned) = kit::list_row_turned(ui, &key, &(list.label)(index), ink, degrees);
+                    if let Some(degrees) = turned {
+                        out.turned = Some((index, degrees));
                     }
-                    None => match list.flip.and_then(|flip| flip(index)) {
-                        Some(flipped) => {
-                            let tip = tr!("ui.chamfer_flip_edge_tip");
-                            let (row, clicked) = kit::list_row_flipped(ui, &key, &(list.label)(index), ink, flipped, tip);
-                            if clicked {
-                                out.flipped = Some(index);
-                            }
-                            row
-                        }
-                        None => kit::list_row_inked(ui, &key, &(list.label)(index), ink),
-                    },
+                    row
+                } else if let Some(flipped) = list.flip.and_then(|flip| flip(index)) {
+                    let tip = tr!("ui.chamfer_flip_edge_tip");
+                    let (row, clicked) = kit::list_row_flipped(ui, &key, &(list.label)(index), ink, flipped, tip);
+                    if clicked {
+                        out.flipped = Some(index);
+                    }
+                    row
+                } else if let Some(detail) = list.detail.and_then(|detail| detail(index)) {
+                    kit::list_row_with_detail(ui, &key, &(list.label)(index), &detail, ink)
+                } else {
+                    kit::list_row_inked(ui, &key, &(list.label)(index), ink)
                 };
                 if list.lit == Some(index) {
                     ui.painter().set(background, egui::Shape::rect_filled(row.rect, t.radius_sm, t.hover));

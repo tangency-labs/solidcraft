@@ -7,7 +7,7 @@
 //! as it was entered, for Cancel, and the undo steps taken in it, which Finish folds into one.
 //! The UI half is [`ContextualEnvironment`] here: the contextual tab it opens in the header, the
 //! Finish and Cancel group pinned at that tab's right, the ribbon context it holds while open,
-//! which document features it opens for editing, and how much of the design stays drawn.
+//! and which document features it opens for editing.
 //!
 //! Every place that used to name SKETCH or ASSEMBLE MODE (the tab row, the contextual tab look,
 //! the Exit group, going back to the tab a mode was started from, a double-click on a feature)
@@ -18,16 +18,6 @@ use solidcraft_engine::cmd::mode::{self, Mode};
 use solidcraft_engine::doc::FeatureKind;
 
 use crate::SolveApp;
-
-/// How much of the design an environment keeps drawn while it is open.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DocumentShown {
-    /// The design stays drawn, with the browser and timeline beside it (Sketch, Assemble).
-    Whole,
-    /// The environment draws its own view of what it edits, with its panel beside it, and the
-    /// header shows only its tab (Form: the cage and the Form panel).
-    Own,
-}
 
 /// One contextual environment's UI: what it adds to the header while it is open and how it is
 /// entered. The engine half is its row in the mode table, `mode::row(env.mode())`: the commands
@@ -73,11 +63,6 @@ pub(crate) trait ContextualEnvironment: Sync {
 
     /// Open feature `id` in this environment (only called for a feature [`Self::edits`] takes).
     fn enter_feature(&self, _app: &mut SolveApp, _id: u64) {}
-
-    /// How much of the design stays drawn while it is open.
-    fn document_shown(&self) -> DocumentShown {
-        DocumentShown::Whole
-    }
 }
 
 /// Sketch: a 2D or 3D sketch, on the model or on a drawing sheet.
@@ -187,20 +172,11 @@ impl ContextualEnvironment for Form {
     fn enter_feature(&self, app: &mut SolveApp, id: u64) {
         crate::forms_prototype::enter(app, id);
     }
-
-    fn document_shown(&self) -> DocumentShown {
-        DocumentShown::Own
-    }
 }
 
 /// Every environment, in the order the open one is looked for: a sketch opened inside Assemble
 /// mode shows SKETCH.
 pub(crate) static ENVIRONMENTS: &[&dyn ContextualEnvironment] = &[&Sketch, &Assemble, &Form];
-
-/// The environment open now that draws its own view ([`DocumentShown::Own`]), if any.
-pub(crate) fn own_view(app: &SolveApp) -> Option<&'static dyn ContextualEnvironment> {
-    open(app).filter(|env| env.document_shown() == DocumentShown::Own)
-}
 
 /// The environment open in the design and view shown, if any.
 pub(crate) fn open(app: &SolveApp) -> Option<&'static dyn ContextualEnvironment> {
