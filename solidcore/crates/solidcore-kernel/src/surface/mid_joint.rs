@@ -41,8 +41,10 @@ use crate::surface::mid_sheet::{in_frame, Frame};
 use std::f64::consts::TAU;
 
 const MEET: &str = "surface::mid_joint::planes_meeting";
-const MOVE: &str = "surface::mid_joint::move_edge_onto_line";
-const SIDES: &str = "surface::mid_joint::sides_along";
+/// [`move_edge_onto_line`]'s name in its refusals.
+pub const MOVE: &str = "surface::mid_joint::move_edge_onto_line";
+/// [`sides_along`]'s (and [`sides_on_line`]'s) name in its refusals.
+pub const SIDES: &str = "surface::mid_joint::sides_along";
 
 /// The most corners a polygon may have.
 pub const MAX_CORNERS: usize = 100_000;
@@ -133,6 +135,22 @@ fn crossing(
     Ok(Some(on_first))
 }
 
+/// Refuses, for `operation`, a polygon of fewer than three or more than [`MAX_CORNERS`]
+/// corners: the count alone, so that a caller can check it before copying the corners.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for such a count.
+pub fn corner_count(operation: &'static str, n: usize) -> Result<()> {
+    if (3..=MAX_CORNERS).contains(&n) {
+        Ok(())
+    } else {
+        Err(SolidError::InvalidInput {
+            operation,
+            reason: "a polygon has three or more corners, and not too many",
+        })
+    }
+}
+
 /// The index after `i` among `n`, going round.
 fn next(i: usize, n: usize) -> usize {
     if i + 1 >= n {
@@ -182,15 +200,14 @@ pub fn sides_along(
         reason,
     };
     let n = polygon.len();
-    if !(3..=MAX_CORNERS).contains(&n) {
-        return Err(bad("a polygon has three or more corners, and not too many"));
-    }
+    corner_count(SIDES, n)?;
     if !polygon.iter().all(|p| finite(*p)) {
         return Err(bad("corners must be finite"));
     }
     if !(slack.is_finite() && slack >= 0.0) {
         return Err(bad("the slack is a finite length, zero or more"));
     }
+    let zone = kernel.tolerances.zone_tol_3d;
     // The line, its unit direction, and the stretch of it a side must lie within (unbounded for
     // a whole line).
     let (origin, unit, extent) = match along {
@@ -198,8 +215,16 @@ pub fn sides_along(
             if !(finite(*s0) && finite(*s1)) {
                 return Err(bad("the segment's ends must be finite"));
             }
-            match (*s1 - *s0).length_and_unit() {
-                Some((length, unit)) if length > slack => (*s0, unit, Some(length)),
+            // Ends so far apart that their difference overflows: the segment's extent cannot be
+            // read, which is no answer either way.
+            let d = *s1 - *s0;
+            if !finite(d) {
+                return Err(bad("the segment's ends are too far apart to measure"));
+            }
+            // A segment with a direction: longer than the zone tolerance (the slack compares
+            // positions only, so a short edge still matches a side end for end).
+            match d.length_and_unit() {
+                Some((length, unit)) if length > zone => (*s0, unit, Some(length)),
                 _ => return Ok(Vec::new()),
             }
         }
@@ -231,7 +256,7 @@ pub fn sides_along(
         let Some((length, side)) = (b - a).length_and_unit() else {
             continue;
         };
-        if length > slack && side.cross(unit).length() <= sine && on(a) && on(b) {
+        if length > zone && side.cross(unit).length() <= sine && on(a) && on(b) {
             out.push(k);
         }
     }
@@ -278,6 +303,12 @@ pub enum EdgeMove {
         /// The side with no length.
         side: usize,
     },
+    /// Moved, the side or one beside it would cross side `side`, one not beside it (the line
+    /// runs through a notch in the outline): the outline would cross itself. Not moved.
+    Crosses {
+        /// The side that would be crossed.
+        side: usize,
+    },
 }
 
 /// Moves edge `edge` of `polygon` (from corner `edge` to the corner after it) onto `line`, and
@@ -304,9 +335,7 @@ pub fn move_edge_onto_line(
         reason,
     };
     let n = polygon.len();
-    if !(3..=MAX_CORNERS).contains(&n) {
-        return Err(bad("a polygon has three or more corners, and not too many"));
-    }
+    corner_count(MOVE, n)?;
     if !polygon.iter().all(|p| finite(*p)) || !finite(line.point) || !finite(line.direction) {
         return Err(bad("corners and the line must be finite"));
     }
@@ -363,7 +392,7 @@ pub fn move_edge_onto_line(
     if (new_b - new_a).dot((b - a).unitize()?) < -zone {
         return Ok(EdgeMove::Folds { side: k });
     }
-    let moved = polygon
+    let moved: Vec<Point3> = polygon
         .iter()
         .enumerate()
         .map(|(i, c)| {
@@ -376,7 +405,66 @@ pub fn move_edge_onto_line(
             }
         })
         .collect();
+    // The sides the move changed (the one moved and the two beside it) must not cross a side
+    // not beside them. The polygon's plane holds the target and the side before the moved one,
+    // which are not parallel (they crossed).
+    let normal = first.1.cross(along).unitize()?;
+    if let Some(side) = crossed(
+        &moved,
+        [kp, k, k1],
+        (new_a, along, normal.cross(along)),
+        zone,
+    ) {
+        return Ok(EdgeMove::Crosses { side });
+    }
     Ok(EdgeMove::Moved(moved))
+}
+
+/// The first side of `polygon` (a planar outline, its plane spanned by the unit vectors `u` and
+/// `w` through `origin`) that one of the sides `changed` (each by its first corner's index)
+/// crosses, other than the sides beside it. Only a proper crossing counts: each side's ends lie
+/// more than `zone` either side of the other's line, so a side touching another, or one with no
+/// length (closed up by a move), crosses nothing.
+fn crossed(
+    polygon: &[Point3],
+    changed: [usize; 3],
+    (origin, u, w): (Point3, Vec3, Vec3),
+    zone: f64,
+) -> Option<usize> {
+    let n = polygon.len();
+    let flat = |i: usize| {
+        polygon.get(i).map(|p| {
+            let r = *p - origin;
+            (r.dot(u), r.dot(w))
+        })
+    };
+    let side = |i: usize| Some((flat(i)?, flat(next(i, n))?));
+    // Where `c` lies from the line through `a` and `b` (signed, a length): none for a side with
+    // no length.
+    let from = |(a, b): ((f64, f64), (f64, f64)), c: (f64, f64)| {
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let length = dx.hypot(dy);
+        (length > zone).then(|| (dx * (c.1 - a.1) - dy * (c.0 - a.0)) / length)
+    };
+    let apart = |s: ((f64, f64), (f64, f64)), t: ((f64, f64), (f64, f64))| {
+        let (Some(p), Some(q)) = (from(s, t.0), from(s, t.1)) else {
+            return false;
+        };
+        (p > zone && q < -zone) || (p < -zone && q > zone)
+    };
+    for c in changed {
+        let Some(mine) = side(c) else { continue };
+        for j in 0..n {
+            if j == c || j == before(c, n) || j == next(c, n) {
+                continue;
+            }
+            let Some(other) = side(j) else { continue };
+            if apart(mine, other) && apart(other, mine) {
+                return Some(j);
+            }
+        }
+    }
+    None
 }
 
 const CYLINDER: &str = "surface::mid_joint::plane_meets_cylinder";
@@ -1925,6 +2013,83 @@ mod tests {
             direction: v(0.0, 0.0, 0.0),
         });
         assert!(sides_along(&k, &sheet, &still, 1e-6).is_err());
+    }
+
+    #[test]
+    fn a_short_edge_matches_a_side_end_for_end_whatever_the_slack() {
+        // A strip 1 wide: its bottom side, x 0..1 at y = 0, is the edge (0, 0)-(1, 0) end for
+        // end. A slack of 2 (longer than the edge) only loosens where the ends may be; the edge
+        // still has a direction. The other sides are across it or 20 off its line.
+        let k = kernel();
+        let strip = [
+            v(0.0, 0.0, 0.0),
+            v(1.0, 0.0, 0.0),
+            v(1.0, 20.0, 0.0),
+            v(0.0, 20.0, 0.0),
+        ];
+        let edge = segment(v(0.0, 0.0, 0.0), v(1.0, 0.0, 0.0));
+        assert_eq!(sides_along(&k, &strip, &edge, 2.0).unwrap(), vec![0]);
+    }
+
+    #[test]
+    fn a_segment_too_long_to_measure_is_refused_not_unmatched() {
+        // Ends at x = -1e308 and 1e308, each finite: their difference overflows, so whether the
+        // plate's bottom side lies within it cannot be read. Refused, not "no side".
+        let k = kernel();
+        let huge = segment(v(-1e308, 0.0, 0.0), v(1e308, 0.0, 0.0));
+        assert!(sides_along(&k, &plate(), &huge, 1e-6).is_err());
+    }
+
+    #[test]
+    fn a_move_through_a_notch_crosses_the_outline_and_is_not_made() {
+        // A square 10 x 10 with a notch 4 wide cut down from its top to y = 3 (sides 3 and 5 at
+        // x = 7 and x = 3). The bottom moved up to y = 2 stays below the notch: made, its corners
+        // at (0, 2) and (10, 2). Moved to y = 5 it would run through the notch, crossing side 3
+        // (x = 7, y 3..10) at (7, 5): not made.
+        let k = kernel();
+        let notched = [
+            v(0.0, 0.0, 0.0),
+            v(10.0, 0.0, 0.0),
+            v(10.0, 10.0, 0.0),
+            v(7.0, 10.0, 0.0),
+            v(7.0, 3.0, 0.0),
+            v(3.0, 3.0, 0.0),
+            v(3.0, 10.0, 0.0),
+            v(0.0, 10.0, 0.0),
+        ];
+        let at = |y: f64| Line3 {
+            point: v(0.0, y, 0.0),
+            direction: v(1.0, 0.0, 0.0),
+        };
+        let low = moved(move_edge_onto_line(&k, &notched, 0, &at(2.0)).unwrap());
+        assert!((low[0] - v(0.0, 2.0, 0.0)).length() < 1e-12, "{low:?}");
+        assert!((low[1] - v(10.0, 2.0, 0.0)).length() < 1e-12, "{low:?}");
+        assert_eq!(
+            move_edge_onto_line(&k, &notched, 0, &at(5.0)).unwrap(),
+            EdgeMove::Crosses { side: 3 }
+        );
+    }
+
+    #[test]
+    fn a_side_beside_the_move_parallel_to_the_line_is_not_parallel() {
+        // The bottom of a 10 x 10 square split at (5, 0): side 1, x 5..10, is parallel to y = 1,
+        // but side 0 beside it (x 0..5 at y = 0) is too, so its corner has nowhere to slide.
+        let k = kernel();
+        let split = [
+            v(0.0, 0.0, 0.0),
+            v(5.0, 0.0, 0.0),
+            v(10.0, 0.0, 0.0),
+            v(10.0, 10.0, 0.0),
+            v(0.0, 10.0, 0.0),
+        ];
+        let line = Line3 {
+            point: v(0.0, 1.0, 0.0),
+            direction: v(1.0, 0.0, 0.0),
+        };
+        assert_eq!(
+            move_edge_onto_line(&k, &split, 1, &line).unwrap(),
+            EdgeMove::NotParallel
+        );
     }
 
     #[test]

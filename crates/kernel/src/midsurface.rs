@@ -298,7 +298,8 @@ pub struct PlanesAngle {
 pub enum EdgeMove {
     /// The side moved onto the line: the polygon's corners after it, as many as before.
     Moved(Vec<[f64; 3]>),
-    /// The side, or a side beside it, is not parallel to the line within the angular tolerance.
+    /// The side is not parallel to the line within the angular tolerance, or a side beside it
+    /// is parallel to the line (so it never crosses it, and the corner has nowhere to slide to).
     NotParallel,
     /// The move would turn side `side` (its first corner's index) round past its far corner,
     /// folding the polygon: not made.
@@ -309,6 +310,12 @@ pub enum EdgeMove {
     /// Side `side`, the one moved or one beside it, has no length: not moved.
     Collapsed {
         /// The side with no length.
+        side: usize,
+    },
+    /// Moved, the side or one beside it would cross side `side`, one not beside it (the line
+    /// runs through a notch): not made.
+    Crosses {
+        /// The side that would be crossed.
         side: usize,
     },
 }
@@ -603,6 +610,7 @@ pub fn move_edge_onto_line(polygon: &[[f64; 3]], edge: usize, line: &Line) -> Re
                 mj::EdgeMove::NotParallel => EdgeMove::NotParallel,
                 mj::EdgeMove::Folds { side } => EdgeMove::Folds { side },
                 mj::EdgeMove::Collapsed { side } => EdgeMove::Collapsed { side },
+                mj::EdgeMove::Crosses { side } => EdgeMove::Crosses { side },
             })
             .map_err(refused),
         #[cfg(not(feature = "solidcore"))]
