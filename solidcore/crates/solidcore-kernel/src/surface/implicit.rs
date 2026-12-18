@@ -1509,6 +1509,108 @@ pub fn curve_distance_bound(
     Ok(bound.is_finite().then_some(bound))
 }
 
+/// Not upstream: a certified bound on how far every point of the rational curve `curve` lies
+/// from the plane or cone (a cylinder included) `a`, whether or not it lies on it, as
+/// [`off_surface_bound`] bounds a surface; `None` for a sphere or torus, a weight that is not
+/// positive, a cone segment reaching the band about the apex where the bound does not hold,
+/// or a bound that is not finite (not a number included).
+///
+/// PROVEN, per Bézier segment (a patch of degrees `(p, 0)`, as [`curve_lies_on`] checks it):
+/// every Bernstein coefficient of `a`'s equation of degree `d` in the segment's homogeneous
+/// coordinates is computed within `τ`, so `|W^d F(X)| ≤ c + τ` over the segment by the convex
+/// hull property, `c` the largest computed coefficient's size, and `|F(X)| ≤ (c + τ) / W₀^d`
+/// with `W₀ > 0` the least control weight. For a plane `F` is the signed distance times the
+/// normal's length; for a cone the point of the surface at the same height and angle lies
+/// `|F| / (ρ + ρ_P) ≤ |F| / ρ_P` away, `ρ_P` bounded below by [`radius_floor`] (`None` near
+/// the apex). The decomposition's rounding is [`segment_distance_bound`]'s slack, a chain of
+/// at most `p` convex combinations per point. Where the curve lies on `a` the bound is that
+/// rounding ([`curve_distance_bound`]); where it lies off by `e`, about `e`.
+///
+/// # Errors
+///
+/// `SM_ERR` without NURB data; those of the Bézier decomposition.
+pub fn curve_off_bound(curve: &BSplineCurve, a: &Implicit) -> Result<Option<f64>> {
+    let below = match *a {
+        Implicit::Plane { .. } => 0.0,
+        Implicit::Cone { axis, .. } => {
+            let sq = |x: f64| Ivl::from(x) * Ivl::from(x);
+            let delta = sq(axis.x) + sq(axis.y) + sq(axis.z) - Ivl::from(1.0);
+            if !delta.is_finite() {
+                return Ok(None);
+            }
+            (-delta.lo).max(0.0)
+        }
+        Implicit::Sphere { .. } | Implicit::Torus { .. } => return Ok(None),
+    };
+    let nurb = curve
+        .nurb
+        .as_ref()
+        .ok_or_else(|| SolidError::surface(OP, SurfaceFailure::CurveWithoutNurb))?;
+    let mut bound = 0.0_f64;
+    for seg in nurb.decompose_bez()? {
+        let p = seg.degree();
+        let points: Vec<_> = seg.cpts().iter().collect();
+        let r = bezier_residual(p, 0, points.iter().copied(), a);
+        let w0 = r.least_weight;
+        if !(w0 > 0.0 && w0.is_finite()) {
+            return Ok(None);
+        }
+        let mut top = 0.0_f64;
+        for c in &r.coefficients {
+            // (not a number refuses: `max` would drop it)
+            if !c.is_finite() {
+                return Ok(None);
+            }
+            top = top.max(c.abs());
+        }
+        let power = match r.degree {
+            1 => Ivl::from(w0),
+            _ => Ivl::from(w0) * Ivl::from(w0),
+        };
+        // (as [`distance_bound`], the `γ` model leaves out underflow, inside the final growth
+        // only with `τ ≥ MIN_POSITIVE / ε`)
+        if !(power.lo >= f64::MIN_POSITIVE && r.tol >= f64::MIN_POSITIVE / f64::EPSILON) {
+            return Ok(None);
+        }
+        let f = (Ivl::from(top) + Ivl::from(r.tol)) / power;
+        let off = match *a {
+            // the normal's length, a few roundings from its computed value
+            Implicit::Plane { normal, .. } => {
+                (f / Ivl::from(normal.length() * (1.0 - 4.0 * f64::EPSILON))).hi
+            }
+            Implicit::Cone {
+                origin,
+                axis,
+                radius,
+                tan_angle,
+            } => {
+                let Some(floor) = radius_floor(
+                    points.iter().copied(),
+                    origin,
+                    axis,
+                    radius,
+                    tan_angle,
+                    below,
+                ) else {
+                    return Ok(None);
+                };
+                (f / Ivl::from(floor)).hi
+            }
+            Implicit::Sphere { .. } | Implicit::Torus { .. } => return Ok(None),
+        };
+        let g = gamma(4 * p + 4);
+        // (`absolute` is a largest coordinate: a Euclidean length is under twice it)
+        let slack = 2.0 * g * r.absolute * (1.0 + r.wmax / w0) / w0;
+        let seg_bound = off + slack;
+        if !seg_bound.is_finite() {
+            return Ok(None);
+        }
+        bound = bound.max(seg_bound);
+    }
+    let bound = bound * (1.0 + 8.0 * f64::EPSILON);
+    Ok(bound.is_finite().then_some(bound))
+}
+
 /// [`distance_bound`]'s bound over one Bézier patch of degrees `(p, q)` with homogeneous
 /// points `points` (row by row), `below` the most negative a cone's `δ` may be, on a cone
 /// with `radial` the smaller of `√|F|` and `|F|` over [`radius_floor`] ([`curve_distance_bound`]);
@@ -7962,6 +8064,65 @@ mod tests {
             curve_distance_bound(&far, &cylinder, [0.0, 0.0]).unwrap(),
             None
         );
+    }
+
+    /// A straight segment 100 long held 1e-10 off the plane z = 0 (both ends at that height)
+    /// and a quarter circle of radius 5 grown out by 1e-10 about the cylinder r 5: both are
+    /// off their supports by more than the rounding [`curve_lies_on`] accepts, and
+    /// [`curve_off_bound`] encloses the true distance with a bound of the same size. A segment
+    /// 1e-3 off has a bound near 1e-3; a sphere has none.
+    #[test]
+    fn curve_off_bound_encloses_curves_just_off_a_plane_and_a_cylinder() {
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::CPoint;
+        let plane = Implicit::Plane {
+            origin: Vec3::new(0.0, 0.0, 0.0),
+            normal: Vec3::Z,
+        };
+        let segment = |z: f64| {
+            let pw = vec![
+                CPoint::new(0.0, 0.0, z, NOW),
+                CPoint::new(100.0, 0.0, z, NOW),
+            ];
+            BSplineCurve::from_nurb(
+                NurbCurve::new(pw, 1, vec![0.0, 0.0, 1.0, 1.0]).unwrap(),
+                3,
+                false,
+            )
+        };
+        let near = segment(1e-10);
+        assert!(!curve_lies_on(&near, &plane).unwrap());
+        let d = curve_off_bound(&near, &plane).unwrap().unwrap();
+        assert!((1e-10..2e-10).contains(&d), "{d}");
+        let far = curve_off_bound(&segment(1e-3), &plane).unwrap().unwrap();
+        assert!((1e-3..1.0001e-3).contains(&far), "{far}");
+        let (r, e) = (5.0, 1e-10);
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let out = r + e;
+        let pw = vec![
+            CPoint::new(out, 0.0, 0.0, 1.0),
+            CPoint::new(out * w, out * w, 0.0, w),
+            CPoint::new(0.0, out, 0.0, 1.0),
+        ];
+        let arc = BSplineCurve::from_nurb(
+            NurbCurve::new(pw, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap(),
+            3,
+            false,
+        );
+        let cylinder = Implicit::Cone {
+            origin: Vec3::new(0.0, 0.0, 0.0),
+            axis: Vec3::Z,
+            radius: r,
+            tan_angle: 0.0,
+        };
+        assert!(!curve_lies_on(&arc, &cylinder).unwrap());
+        let d = curve_off_bound(&arc, &cylinder).unwrap().unwrap();
+        assert!((e..1e-8).contains(&d), "{d}");
+        let sphere = Implicit::Sphere {
+            centre: Vec3::new(0.0, 0.0, 0.0),
+            radius: r,
+        };
+        assert_eq!(curve_off_bound(&arc, &sphere).unwrap(), None);
     }
 
     /// SolidCraft #32347: rebuilding a small-radius cylinder far from the origin via
