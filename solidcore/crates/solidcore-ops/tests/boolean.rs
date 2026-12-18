@@ -15362,10 +15362,13 @@ fn a_box_side_nearly_touching_a_rounded_bore_keeps_both_lumps() {
         ("3e-8 short", -3e-8),
         ("1e-8 short", -1e-8),
         ("3e-9 short", -3e-9),
+        ("1e-9 short", -1e-9),
+        ("1e-10 short", -1e-10),
         ("1e-8 past", 1e-8),
     ] {
         let width = 2.5 + delta;
         let bx = make_box([-7.5, 5.0, -28.0], [10.0, width, 10.0]).unwrap();
+        let box_vol = volume(&bx);
         let cut = boolean(
             tube.copy().unwrap(),
             bx.copy().unwrap(),
@@ -15373,12 +15376,21 @@ fn a_box_side_nearly_touching_a_rounded_bore_keeps_both_lumps() {
         )
         .unwrap_or_else(|e| panic!("{label}: cut failed: {e:?}"))
         .expect("cut must not be empty");
-        let inter = boolean(tube.copy().unwrap(), bx, BooleanOp::Intersect)
-            .unwrap_or_else(|e| panic!("{label}: intersect failed: {e:?}"))
-            .expect("intersect must not be empty");
+        let inter = boolean(
+            tube.copy().unwrap(),
+            bx.copy().unwrap(),
+            BooleanOp::Intersect,
+        )
+        .unwrap_or_else(|e| panic!("{label}: intersect failed: {e:?}"))
+        .expect("intersect must not be empty");
+        let join = boolean(tube.copy().unwrap(), bx, BooleanOp::Union)
+            .unwrap_or_else(|e| panic!("{label}: union failed: {e:?}"))
+            .expect("union must not be empty");
 
         let got_cut = volume(&cut);
         let got_inter = volume(&inter);
+        let got_join = volume(&join);
+        let want_join = tube_vol + box_vol - want_inter;
         assert!(
             (got_cut - want_cut).abs() < 0.01,
             "{label}: cut volume {got_cut} vs expected {want_cut} (diff {})",
@@ -15390,8 +15402,35 @@ fn a_box_side_nearly_touching_a_rounded_bore_keeps_both_lumps() {
             got_inter - want_inter
         );
         assert!(
+            (got_join - want_join).abs() < 0.01,
+            "{label}: union volume {got_join} vs expected {want_join} (diff {})",
+            got_join - want_join
+        );
+        assert!(
             cut.is_manifold_solid().unwrap(),
             "{label}: cut not manifold"
         );
+        assert!(
+            join.is_manifold_solid().unwrap(),
+            "{label}: union not manifold"
+        );
+        assert_eq!(
+            inter.solid_count().unwrap(),
+            2,
+            "{label}: intersect must keep both lumps"
+        );
+        // Both lumps of the common volume are present in `inter` and removed from `cut`.
+        for pt in [[-5.5, 6.5, -22.0], [2.0, 7.4, -22.0]] {
+            assert_eq!(
+                inter.classify_point(pt).unwrap(),
+                PointClass::Inside,
+                "{label}: lump point {pt:?} missing from intersect"
+            );
+            assert_eq!(
+                cut.classify_point(pt).unwrap(),
+                PointClass::Outside,
+                "{label}: lump point {pt:?} still inside cut"
+            );
+        }
     }
 }

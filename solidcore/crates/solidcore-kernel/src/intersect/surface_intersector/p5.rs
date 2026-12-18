@@ -2675,4 +2675,124 @@ mod tests {
             }
         }
     }
+
+    /// Regression for #34578: when a plane stops just short of the saddle on a revolved
+    /// quarter-round (or torus), the intersection has two hyperbolic branches ending at
+    /// `x = ±sqrt(15*gap - gap^2)` on the inner rim (`z = -26.5`), with opposite crossing
+    /// orientations `T · (N0 × N1)`. Tracing one branch into the near-saddle must snap to
+    /// its own rim endpoint rather than the opposite branch's endpoint across `x = 0`.
+    #[test]
+    fn plane_nearly_touching_a_fillet_saddle_keeps_each_branch_on_its_own_boundary_end() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::CPoint;
+        use crate::surface::plane::Plane;
+        use crate::surface::surf_of_revolution::SurfOfRevolution;
+        use crate::surface::torus::{Torus, TorusOptions};
+
+        let k = Kernel::default();
+        let w = core::f64::consts::FRAC_1_SQRT_2;
+        let gen = Curve::from(BSplineCurve::from_nurb(
+            NurbCurve::new(
+                vec![
+                    CPoint::new(7.5, 0.0, -26.5, 1.0),
+                    CPoint::new(7.5 * w, 0.0, -27.5 * w, w),
+                    CPoint::new(8.5, 0.0, -27.5, 1.0),
+                ],
+                2,
+                vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap(),
+            3,
+            false,
+        ));
+        let rev = Surface::from(
+            SurfOfRevolution::new(
+                &k,
+                gen,
+                Point3::new(0.0, 0.0, -26.5),
+                Vec3::X,
+                Vec3::Y,
+                Extent2d::from_bounds(0.0, 0.0, 360.0, 1.0),
+                false,
+            )
+            .unwrap(),
+        );
+        let torus = Surface::from(
+            Torus::new(
+                &k,
+                Point3::new(0.0, 0.0, -26.5),
+                Vec3::X,
+                Vec3::Y,
+                Extent2d::from_bounds(0.0, 180.0, 360.0, 270.0),
+                8.5,
+                1.0,
+                TorusOptions::default(),
+            )
+            .unwrap(),
+        );
+        let tol = crate::geom::tol::approx_tol3d(&k, crate::geom::tol::USE_DEFAULT);
+        for (sname, s0) in [("rev", &rev), ("torus", &torus)] {
+            let d0 = s0.natural_uv_domain_with_nurb(&k).unwrap();
+            for gap in [1e-7_f64, 3e-8, 1e-8, 3e-9, 1e-9] {
+                let plane = Surface::from(Plane::new(
+                    Point3::new(-7.5, 7.5 - gap, -28.0),
+                    Vec3::Z,
+                    Vec3::X,
+                    crate::geom::vector2d::Vec2::new(1.0, 1.0),
+                    &Extent2d::from_bounds(0.0, 0.0, 10.0, 10.0),
+                ));
+                let d1 = plane.natural_uv_domain_with_nurb(&k).unwrap();
+                let x_end = (15.0 * gap - gap * gap).sqrt();
+                for (order, (a, da, b, db)) in [(s0, &d0, &plane, &d1), (&plane, &d1, s0, &d0)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let r =
+                        do_intersection(&k, a, da, b, db, [true, true], Some(tol), None).unwrap();
+                    assert_eq!(
+                        r.curve_types,
+                        [TsectCurveType::Crossing; 2],
+                        "{sname} gap={gap:.0e} order={order}: expected 2 crossing branches, got {:?}",
+                        r.curve_types
+                    );
+                    let mut saw_pos = false;
+                    let mut saw_neg = false;
+                    for c in &r.curves_3d {
+                        let iv = c.natural_interval();
+                        let p0 = c.evaluate_point(&k, iv.min()).unwrap();
+                        let p1 = c.evaluate_point(&k, iv.max()).unwrap();
+                        let (rim, outer) = if (p0.z + 26.5).abs() < (p1.z + 26.5).abs() {
+                            (p0, p1)
+                        } else {
+                            (p1, p0)
+                        };
+                        assert!(
+                            (rim.z + 26.5).abs() < 1e-6,
+                            "{sname} gap={gap:.0e} order={order}: rim end off z=-26.5: {rim:?}"
+                        );
+                        if outer.x > 0.0 {
+                            assert!(
+                                (rim.x - x_end).abs() < 1e-5,
+                                "{sname} gap={gap:.0e} order={order}: +x branch ended at {} instead of +{x_end}",
+                                rim.x
+                            );
+                            saw_pos = true;
+                        } else {
+                            assert!(
+                                (rim.x + x_end).abs() < 1e-5,
+                                "{sname} gap={gap:.0e} order={order}: -x branch ended at {} instead of -{x_end}",
+                                rim.x
+                            );
+                            saw_neg = true;
+                        }
+                    }
+                    assert!(
+                        saw_pos && saw_neg,
+                        "{sname} gap={gap:.0e} order={order}: missing branch (pos={saw_pos}, neg={saw_neg})"
+                    );
+                }
+            }
+        }
+    }
 }
