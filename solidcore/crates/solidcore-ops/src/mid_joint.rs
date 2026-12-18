@@ -217,8 +217,8 @@ pub enum Along {
 
 /// The sides of `polygon` (each by its first corner's index, in order) that lie along `along`
 /// within `slack`, parallel to it within the kernel's angular tolerance
-/// ([`solidcore::surface::mid_joint::sides_along`]). A segment no longer than the kernel's zone
-/// tolerance (an edge seen end on) has none; `slack` compares positions only.
+/// ([`solidcore::surface::mid_joint::sides_along`]). A segment no longer than `slack` (an edge
+/// seen end on) has none.
 ///
 /// # Errors
 /// [`crate::Error::Refused`], the kernel's refusal of fewer than three or too many corners (a

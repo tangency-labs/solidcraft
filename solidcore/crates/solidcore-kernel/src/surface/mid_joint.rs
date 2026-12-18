@@ -207,7 +207,6 @@ pub fn sides_along(
     if !(slack.is_finite() && slack >= 0.0) {
         return Err(bad("the slack is a finite length, zero or more"));
     }
-    let zone = kernel.tolerances.zone_tol_3d;
     // The line, its unit direction, and the stretch of it a side must lie within (unbounded for
     // a whole line).
     let (origin, unit, extent) = match along {
@@ -221,10 +220,10 @@ pub fn sides_along(
             if !finite(d) {
                 return Err(bad("the segment's ends are too far apart to measure"));
             }
-            // A segment with a direction: longer than the zone tolerance (the slack compares
-            // positions only, so a short edge still matches a side end for end).
+            // A segment longer than the slack: one no longer is an edge seen (nearly) end on, and
+            // a side within the slack of it could as well be a side across the wall from it.
             match d.length_and_unit() {
-                Some((length, unit)) if length > zone => (*s0, unit, Some(length)),
+                Some((length, unit)) if length > slack => (*s0, unit, Some(length)),
                 _ => return Ok(Vec::new()),
             }
         }
@@ -256,7 +255,7 @@ pub fn sides_along(
         let Some((length, side)) = (b - a).length_and_unit() else {
             continue;
         };
-        if length > zone && side.cross(unit).length() <= sine && on(a) && on(b) {
+        if length > slack && side.cross(unit).length() <= sine && on(a) && on(b) {
             out.push(k);
         }
     }
@@ -2016,19 +2015,20 @@ mod tests {
     }
 
     #[test]
-    fn a_short_edge_matches_a_side_end_for_end_whatever_the_slack() {
-        // A strip 1 wide: its bottom side, x 0..1 at y = 0, is the edge (0, 0)-(1, 0) end for
-        // end. A slack of 2 (longer than the edge) only loosens where the ends may be; the edge
-        // still has a direction. The other sides are across it or 20 off its line.
+    fn an_edge_no_longer_than_the_slack_matches_no_side() {
+        // A square 1 x 1 and a slack of 2: its left side (x = 0) is within the slack of the edge
+        // along its right side, (1, 0)-(1, 1), so a match there could be either side. An edge no
+        // longer than the slack matches none; with a slack of 1e-6 the right side matches.
         let k = kernel();
-        let strip = [
+        let square = [
             v(0.0, 0.0, 0.0),
             v(1.0, 0.0, 0.0),
-            v(1.0, 20.0, 0.0),
-            v(0.0, 20.0, 0.0),
+            v(1.0, 1.0, 0.0),
+            v(0.0, 1.0, 0.0),
         ];
-        let edge = segment(v(0.0, 0.0, 0.0), v(1.0, 0.0, 0.0));
-        assert_eq!(sides_along(&k, &strip, &edge, 2.0).unwrap(), vec![0]);
+        let right = segment(v(1.0, 0.0, 0.0), v(1.0, 1.0, 0.0));
+        assert!(sides_along(&k, &square, &right, 2.0).unwrap().is_empty());
+        assert_eq!(sides_along(&k, &square, &right, 1e-6).unwrap(), vec![1]);
     }
 
     #[test]
