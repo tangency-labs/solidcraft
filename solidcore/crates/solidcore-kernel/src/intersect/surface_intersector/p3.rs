@@ -3287,9 +3287,15 @@ fn opposite_crossing_branch(prev: &TsectPnt, start: &TsectPnt) -> bool {
         .cross(start.srf_norm(SrfIndex::Second));
     let prev_orient = prev.crv_deriv().dot(prev_cross);
     let arrive_orient = (-start.crv_deriv()).dot(start_cross);
+    // Require `prev` to arrive opposite `start`'s inward tangent and `N0 × N1` to have
+    // reversed in 3D: when `prev` moves along `+start.crv_deriv()` with `prev_cross · start_cross > 0`
+    // (e.g. grazing a boundary or crossing a periodic seam on the same smooth branch), `N0 × N1`
+    // did not cross zero.
     prev_orient.abs() > EFF_ZERO
         && arrive_orient.abs() > EFF_ZERO
         && (prev_orient > 0.0) != (arrive_orient > 0.0)
+        && prev.crv_deriv().dot(start.crv_deriv()) < 0.0
+        && prev_cross.dot(start_cross) < 0.0
 }
 
 /// [`SurfaceIntersector::test_point`] on the intersector of `v`, the snapping
