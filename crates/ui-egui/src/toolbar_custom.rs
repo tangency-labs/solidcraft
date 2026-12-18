@@ -840,6 +840,12 @@ fn plugin_rows(app: &SolveApp, tab: &str) -> Vec<crate::plugin_menu::RibbonButto
     crate::plugin_menu::ribbon_buttons(app).into_iter().filter(|b| b.id.starts_with(crate::plugin_menu::RIBBON_PREFIX)).collect()
 }
 
+/// A plugin button's row text: the label its ribbon button shows, with its plugin's name ("Jobs
+/// (Sample)"), or just its name when that already says it ("Woodwork: Cabinet").
+fn plugin_row_label(b: &crate::plugin_menu::RibbonButton) -> String {
+    if b.name.contains(&b.label) { b.name.clone() } else { format!("{} ({})", b.label, b.name) }
+}
+
 /// Customize Toolbar: every command of the tab's panels with a check box (on the toolbar or
 /// not) and its ribbon icon, then on the Model tab each plugin command's button
 /// ([`plugin_rows`]), how to drag them, and Reset Toolbar.
@@ -909,7 +915,7 @@ pub fn window(app: &mut SolveApp, ctx: &egui::Context) {
                                 ui_kit::section(ui, "customize_plugins", tr!(app, "ui.plugins"), true, |ui| {
                                     for b in &plugins {
                                         let mut on = app.toolbar_custom.plugin_pinned(&b.id);
-                                        let r = ui_kit::checkbox_icon(ui, &b.name, &b.icon, &mut on);
+                                        let r = ui_kit::checkbox_icon(ui, &plugin_row_label(b), &b.icon, &mut on);
                                         crate::scenario::publish_handle(&format!("customize:{}", b.id), r.rect.center());
                                         if r.changed() {
                                             plugin_pins.push((b.id.clone(), on));
@@ -1283,6 +1289,20 @@ mod plugin_pin_tests {
         h.call("ui.click", json!({"x": row.x, "y": row.y}));
         h.frames(2);
         assert!(h.app.toolbar_custom.plugin_pinned(one), "ticking the row puts the button back");
+    }
+
+    /// A plugin row names the button as the ribbon shows it, so the two can be matched (#34988).
+    #[test]
+    fn a_plugin_row_names_the_ribbon_label_and_its_plugin() {
+        let button = |label: &str, name: &str| crate::plugin_menu::RibbonButton {
+            id: "plugin_entry:sample:make".into(),
+            label: label.into(),
+            name: name.into(),
+            icon: String::new(),
+            description: None,
+        };
+        assert_eq!(plugin_row_label(&button("Jobs", "Sample")), "Jobs (Sample)");
+        assert_eq!(plugin_row_label(&button("Cabinet", "Woodwork: Cabinet")), "Woodwork: Cabinet");
     }
 
     #[test]
