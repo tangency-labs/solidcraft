@@ -1,0 +1,1 @@
+blend: resolve a pending tangent grid crossing on the common edge beyond a vertex touch

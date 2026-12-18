@@ -371,6 +371,9 @@ impl FilletSolver {
                     resolve_grid_crossing(fillets, rail, grid)?;
                 }
                 join_intervals_on_face(fillets, rail)?;
+                if let Some(grid) = solver.solver().grid_end {
+                    resolve_vertex_crossing(k, target, fillets, rail, face, grid)?;
+                }
                 finish_classification(
                     solver,
                     k,
@@ -500,6 +503,137 @@ impl FilletSolver {
         }
         .process(id, adjusted_corners, &mut recovery::Missing)
     }
+}
+
+/// The vertex at the end of a pending Join already names the face
+/// beyond the grid. Only its common boundary with the current support
+/// can carry the crossing. An ambiguous fan gives no such witness.
+fn grid_boundary(
+    target: &Brep,
+    face: crate::topology::FaceId,
+    grid: crate::topology::VertexId,
+    join: &crate::blend::fillet_geom::p1::FilletVertex,
+) -> Result<Option<EdgeId>> {
+    if !join.awaits_grid_rollover {
+        return Ok(None);
+    }
+    let Some(EntityRef::Edgeuse(to)) = join.point_class_object() else {
+        return Ok(None);
+    };
+    let Some(beyond) = eu::face(target, to)? else {
+        return Ok(None);
+    };
+    if face == beyond {
+        return Ok(None);
+    }
+    let mut common = None;
+    for side in crate::topology::vertex::edges(target, grid, None)? {
+        if edge::edgeuse_of_face(target, side, Some(face))?.is_none()
+            || edge::edgeuse_of_face(target, side, Some(beyond))?.is_none()
+        {
+            continue;
+        }
+        if common.is_some() {
+            return Ok(None);
+        }
+        common = Some(side);
+    }
+    Ok(common)
+}
+
+/// At a shallow crossing the rail can approach a vertex inside its
+/// zone, then cross the boundary outside that zone. If classification
+/// retained only the vertex, solve for the actual crossing on the
+/// face interval. Leave a genuine vertex hit to the rollover checks.
+fn resolve_vertex_crossing(
+    k: &Kernel,
+    target: &Brep,
+    fillets: &mut FilletBrep,
+    rail: EdgeId,
+    face: crate::topology::FaceId,
+    grid: crate::topology::VertexId,
+) -> Result<()> {
+    use crate::blend::fillet_classification::FilletBody;
+    use crate::topology::vertex;
+    let cc = fillets
+        .fillet_edge(rail)?
+        .curve_class()
+        .ok_or_else(|| SolidError::blend_null_defect(OP, JOIN_CLASSIFIED))?;
+    let [first, last] = cc.intervals() else {
+        return Ok(());
+    };
+    let mut touch = first.end;
+    let at_grid = FilletClassObject::Topology(FilletBody::Target, EntityRef::Vertex(grid));
+    if touch.point_class() != PointClassType::Vertex
+        || touch.object() != Some(at_grid)
+        || last.start.object() != Some(at_grid)
+    {
+        return Ok(());
+    }
+    let (end, inside) = match (first.mid.point_class(), last.mid.point_class()) {
+        (PointClassType::Unknown, PointClassType::Face) => {
+            (edge::start_vertex(fillets.brep(), rail)?, last)
+        }
+        (PointClassType::Face, PointClassType::Unknown) => {
+            (edge::end_vertex(fillets.brep(), rail)?, first)
+        }
+        _ => return Ok(()),
+    };
+    let Some(end) = end else { return Ok(()) };
+    let Some(side) = grid_boundary(target, face, grid, fillets.fillet_vertex(end)?)? else {
+        return Ok(());
+    };
+    let Some(seam) = edge::evaluation_curve(target, side)? else {
+        return Ok(());
+    };
+    let interval = edge::interval(target, side)?;
+    let start = if edge::start_vertex(target, side)? == Some(grid) {
+        interval.min()
+    } else {
+        interval.max()
+    };
+    let curve = edge::curve(fillets.brep(), rail)?
+        .ok_or_else(|| SolidError::blend_null_defect(OP, "the classified rail has no curve"))?;
+    let Some(hit) = crate::curve::curve::p3::local_curve_intersect(
+        k,
+        curve,
+        &inside.interval,
+        &seam,
+        &interval,
+        target.tolerance(),
+        first.interval.max(),
+        start,
+    )?
+    else {
+        return Ok(());
+    };
+    let p = vertex::point(target, grid)?;
+    let zone = vertex::tolerance(target, grid)?;
+    if hit.my_param <= inside.interval.min()
+        || hit.my_param >= inside.interval.max()
+        || hit.other_param <= interval.min()
+        || hit.other_param >= interval.max()
+        || seam.evaluate_point(k, hit.other_param)?.distance(p) <= zone
+        || curve.evaluate_point(k, hit.my_param)?.distance(p) <= zone
+    {
+        return Ok(());
+    }
+
+    // Both sides of the split must name the same edge and parameters.
+    let boundary = FilletClassObject::Topology(FilletBody::Target, EntityRef::Edge(side));
+    touch.set_class_object(PointClassType::Edge, Some(boundary));
+    touch.set_t_param(hit.other_param, false);
+    touch.set_gap_3d(hit.deviation);
+    let cc = fillets
+        .fillet_edge_mut(rail)?
+        .curve_class
+        .as_mut()
+        .ok_or_else(|| SolidError::blend_null_defect(OP, JOIN_CLASSIFIED))?;
+    cc.at_mut(0)?.set_interval_max(hit.my_param)?;
+    cc.at_mut(1)?.set_interval_min(hit.my_param)?;
+    cc.at_mut(0)?.end = touch;
+    cc.at_mut(1)?.start = touch;
+    Ok(())
 }
 
 fn resolve_grid_crossing(
