@@ -751,6 +751,19 @@ pub fn offset_faces_with(
         // once built (`ring_failed`): its edit is rolled back with the body, so the general move
         // starts from the body as it was, and the ring never refuses a wall the general move
         // would move. A cancelled call, or one out of fuel, stops there.
+        // A whole torus (one face) moved past its hole: the solid's every face moved, so the
+        // move is the solid's offset, trimmed at the axis as [`offset_solid`] trims it (the
+        // general move keeps the tube crossing itself through the axis, and is refused). The
+        // face made keeps the moved face's attributes, as a face the general move moves does.
+        if let [f] = picked.as_slice() {
+            if let Some(mut made) = torus_grown_past_its_hole(k, b, distance)? {
+                carry_face_attributes(b, *f, &mut made)?;
+                return match contract {
+                    Contract::Proved => replace_keeping(k, b, made, expect, kept),
+                    Contract::Closed => replace_closed(k, b, made, expect),
+                };
+            }
+        }
         let ring = match picked.as_slice() {
             [f] => match solidcore::topology::brep::local_operation::offset_complete_cylinder(
                 k, b, *f, distance,
@@ -777,6 +790,29 @@ pub fn offset_faces_with(
             Contract::Closed => replace_closed(k, b, moved, expect),
         }
     })?
+}
+
+/// Gives every face of `made` the attributes face `f` of `b` carries: `made` is built in `f`'s
+/// place, so it carries what rides on `f` (its tags among them), as a face a local operation
+/// moves keeps them.
+///
+/// # Errors
+/// The kernel's, from the face walk and the attribute writes.
+fn carry_face_attributes(b: &Brep, f: FaceId, made: &mut Brep) -> solidcore::Result<()> {
+    // (a copy as the kernel's propagation places one: no users yet; a temporary one is not
+    // passed on)
+    let carried: Vec<Attribute> = b
+        .entity_attributes(EntityRef::Face(f))
+        .into_iter()
+        .filter(|(_, a)| a.behavior() != Behavior::Temp)
+        .map(|(_, a)| a.make_copy())
+        .collect();
+    for g in solidcore::topology::brep::p1::faces(made, None)? {
+        for a in &carried {
+            made.add_attribute(EntityRef::Face(g), a.make_copy())?;
+        }
+    }
+    Ok(())
 }
 
 /// Rotate one face's supporting surface about `axis` through `origin` by `angle` radians,
@@ -1309,6 +1345,9 @@ pub fn draft_with(
             return Ok(Err(Error::Argument));
         }
         complete_uv_trims(k, b)?;
+        // (solidcraft#33728) the lumps the draft does not touch: apart for the draft, joined
+        // back after, so a side drafted into another lump makes one solid with it
+        let rest = solidcore::offset::offset_faces::lumps::other_lumps_apart(k, b, &picked)?;
         let mut surfaces = Vec::new();
         for &f in &picked {
             match draft_surface(k, b, f, &the_draft) {
@@ -1382,7 +1421,13 @@ pub fn draft_with(
         if !moved_faces(b)? {
             return Ok(Err(Error::NoEffect));
         }
-        let drafted = std::mem::take(b);
+        let mut drafted = std::mem::take(b);
+        if let Some(rest) = rest {
+            drafted = match solidcore::boolean::api_brep::boolean_union(k, drafted, rest) {
+                Ok(joined) => joined,
+                Err(e) => return Ok(Err(status(e, &in_order(order)))),
+            };
+        }
         Ok(
             finish_under(k, drafted, expect, contract)?.map(|(r, outward)| {
                 *b = r;

@@ -2277,6 +2277,22 @@ impl PlaneRef {
         }
     }
 
+    /// A construction plane with Reverse normal (#30164): the plane seen from its other side, in
+    /// the same place, its normal and y axis reversed. What is built on it (a sketch, an offset
+    /// plane) turns over with it.
+    pub fn reversed(self) -> PlaneRef {
+        PlaneRef::Flipped { base: Box::new(self), about_y: false }
+    }
+
+    /// A construction plane's own definition and whether it is reversed ([`PlaneRef::reversed`]):
+    /// `Some(about_y)` for a plane seen from its other side, `None` for one as defined.
+    pub fn unreversed(&self) -> (&PlaneRef, Option<bool>) {
+        match self {
+            PlaneRef::Flipped { base, about_y } => (base, Some(*about_y)),
+            plane => (plane, None),
+        }
+    }
+
     /// The line a [`PlaneRef::from_one_line`] plane goes through; `None` for any other plane, such as
     /// one turned from a picked plane about a line.
     pub fn one_line(&self) -> Option<&GeoRef> {
