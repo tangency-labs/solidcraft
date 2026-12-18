@@ -525,6 +525,58 @@ fn a_linked_designs_decals_stay_on_their_faces() {
     run(&mut old, "timeline.suppress", json!({"feature": feature, "suppressed": false}));
     same(&old, &board, [0.0; 3], "attached by Update Links");
     assert!(on_face(&old, "Top") && on_face(&old, "Bottom") && !on_face(&old, "Reference"));
+
+    // The same with a design file that was read before and has not changed since.
+    let plane = {
+        let (vals, _) = old.doc.param_values();
+        let top = old.doc.canvases.iter().find(|c| c.name == "Top").unwrap();
+        old.doc.canvas_plane_local(&vals, top, &old.model.state()).unwrap()
+    };
+    old.doc_mut().canvases.iter_mut().find(|c| c.name == "Top").unwrap().plane = solidcraft_doc::PlaneRef::Custom { plane };
+    run(&mut old, "component.update_links", json!({}));
+    same(&old, &board, [0.0; 3], "attached without reading the design again");
+    assert!(on_face(&old, "Top"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A linked design made again by a script gives its images the ids they had before, though they
+/// show other pictures: Update Links takes the picture, its name and its place from the design,
+/// also when the bodies are the same and another design read the file first.
+#[test]
+fn update_links_takes_another_picture_under_the_same_id() {
+    let png = |w: u32, h: u32| {
+        let mut b = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        b.extend(w.to_be_bytes());
+        b.extend(h.to_be_bytes());
+        b.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        crate::tests::image_file(&b)
+    };
+    let dir = folder("images-same-id");
+    let file = dir.join("board.sc");
+    let save_board = |picture: String, name: &str, width: f64| {
+        let mut board = Session::default();
+        run(&mut board, "solid.box", json!({"length": 40, "width": 20, "height": 5, "name": "Board"}));
+        run(&mut board, "canvas.decal", json!({"path": picture, "face": [20, 10, 5], "width": width, "name": name}));
+        run(&mut board, "file.save", json!({"path": file}));
+        board.doc.canvases[0].clone()
+    };
+    let first = save_board(png(20, 10), "Copper", 10.0);
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": file}));
+    let here = s.doc.canvases[0].id;
+    run(&mut s, "canvas.edit", json!({"canvas": here, "visible": false}));
+
+    let second = save_board(png(30, 10), "All layers", 30.0);
+    assert_eq!(first.id, second.id, "the design made again gives its image the same id");
+    // Another design reads the file first, so this one could take it as read.
+    run(&mut Session::default(), "component.insert_design", json!({"path": file}));
+    let updated = run(&mut s, "component.update_links", json!({}));
+    assert_eq!(updated["updated"].as_array().map(Vec::len), Some(1), "{updated}");
+    let [image] = s.doc.canvases.as_slice() else { panic!("one image: {:?}", s.doc.canvases.len()) };
+    assert_eq!((image.id, image.name.as_str(), image.width, image.pixels), (here, "All layers", 30.0, [30, 10]));
+    assert!(image.data == second.data && image.on_face() && !image.visible, "the new picture, on its face, still hidden here");
+    let again = run(&mut s, "component.update_links", json!({}));
+    assert_eq!(again["updated"], json!([]), "{again}");
     let _ = std::fs::remove_dir_all(dir);
 }
 
