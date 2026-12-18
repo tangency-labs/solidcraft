@@ -178,6 +178,22 @@ impl log::Log for Forward {
         HOST.get().is_some()
     }
     fn log(&self, record: &log::Record<'_>) {
+        thread_local! {
+            /// Set while a record is with the host: a host that logs through this same logger
+            /// (the library linked into the host's own program, as the tests link it) would
+            /// otherwise send it round for ever.
+            static FORWARDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        if FORWARDING.with(|f| f.replace(true)) {
+            return;
+        }
+        struct Done;
+        impl Drop for Done {
+            fn drop(&mut self) {
+                FORWARDING.with(|f| f.set(false));
+            }
+        }
+        let _done = Done;
         let Some(HostRef(host)) = HOST.get() else { return };
         let msg = record.args().to_string();
         let target = record.target();
