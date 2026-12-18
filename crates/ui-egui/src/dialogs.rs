@@ -7914,7 +7914,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let window_pressed = std::cell::Cell::new(false);
     let (anchor, card_room, side, frame) = if own_window {
         let side = crate::frame::Side::Left;
-        let room = egui::Rect::from_min_size(egui::Pos2::ZERO, vp.size());
+        let room =
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(vp.width(), crate::dialog_window::room_height(&app.dialog_window, vp.height())));
         (egui::Pos2::ZERO, room, side, crate::ui_kit::Panel::feature_frame(ctx, app.ui.layout, side))
     } else {
         (anchor, card_room, side, frame)
@@ -8304,7 +8305,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     if d.restore_value_focus {
         ctx.request_repaint();
     } else {
-        d.value_focus = queued_focus.or(focused).filter(|id| value_fields.iter().any(|(field, _)| field == id));
+        // a field the window still waits to focus (a modal card holds it back) stays the dialog's
+        // value focus until the window gives it the keyboard, so a chord in between reads it
+        let pending = if own_window { crate::dialog_window::pending_focus(&app.dialog_window) } else { None };
+        d.value_focus = queued_focus.or(pending).or(focused).filter(|id| value_fields.iter().any(|(field, _)| field == id));
         // A value field clicked into: the pick field no longer waits.
         if d.value_focus.is_some() {
             d.awaiting_pick = false;

@@ -37,6 +37,9 @@ pub(crate) struct DialogWindow {
     /// A form field to give the keyboard in the window's next frame: the docked card gives it in
     /// the main window, which does not hold the window's fields.
     focus_next: Option<(egui::Id, usize)>,
+    /// The size of the monitor the window was last drawn on, as the system gives it: the card's
+    /// room is held to the height the window may take there ([`room_height`]).
+    monitor: Option<egui::Vec2>,
     /// Keys pressed in the window with no field holding the keyboard, by their key names: the app
     /// runs the dialog commands bound to them in its next frame ([`run_keys`]), as the main
     /// window's shortcuts run them for a docked card.
@@ -317,6 +320,19 @@ fn usable_place(p: egui::Pos2) -> bool {
 /// The card's size, no taller than the screen the window is on less room for its title bar and a
 /// taskbar: a card measured on a taller monitor would otherwise open with its keys below the edge
 /// of a shorter one, and the window is not resizable. Its body scrolls within the window's height.
+/// The height the card has in its window, `view` the main window's: no taller than the window
+/// may grow on its monitor ([`on_screen`]), so a tall card scrolls inside it and its footer
+/// stays in the window (#34244 review).
+pub(crate) fn room_height(window: &DialogWindow, view: f32) -> f32 {
+    on_screen(egui::vec2(0.0, view), window.monitor).y
+}
+
+/// The form field the window gives the keyboard in its next frame, while one waits (a modal
+/// card over the window holds it back): the dialog's focused value field until it is given.
+pub(crate) fn pending_focus(window: &DialogWindow) -> Option<egui::Id> {
+    window.focus_next.map(|(id, _)| id)
+}
+
 fn on_screen(card: egui::Vec2, monitor: Option<egui::Vec2>) -> egui::Vec2 {
     match monitor.filter(|m| m.y.is_finite() && m.y > 0.0) {
         Some(m) => egui::vec2(card.x, card.y.min(m.y * 0.85)),
@@ -450,6 +466,9 @@ pub(crate) fn show<R: Default>(
             let viewport = i.viewport();
             (enter, i.key_pressed(egui::Key::Escape), viewport.outer_rect, viewport.inner_rect, viewport.close_requested(), viewport.monitor_size)
         });
+        if monitor.is_some() {
+            window.monitor = monitor;
+        }
         if let Some(size) = card.and_then(|card| resize_to(on_screen(card.size(), monitor), inner.map(|r| r.size()))) {
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
         }
@@ -739,6 +758,23 @@ mod tests {
         let (_, keys) = in_window(&host(), &presses[..1], &chords, &mut window, |_| ((), None));
         assert_eq!(keys.step, None);
         assert_eq!(window.keys_out, vec![crate::keymap::key_name(egui::Key::Y, egui::Modifiers::COMMAND)], "a Redo alone is the app's");
+    }
+
+    /// (#34244 review) The card's room in its window is held to the height the window may take on
+    /// its monitor (85 %), the view's while no monitor is known: on a 1000 point monitor a 1200
+    /// point view leaves 850, the footer inside the window; a 600 point view keeps 600. A field
+    /// queued for the window's next frame stays the pending focus until the window gives it.
+    #[test]
+    fn the_cards_room_and_pending_focus_follow_the_window() {
+        let mut window = DialogWindow::default();
+        assert_eq!(room_height(&window, 1200.0), 1200.0, "no monitor known");
+        window.monitor = Some(egui::vec2(1600.0, 1000.0));
+        assert_eq!(room_height(&window, 1200.0), 850.0);
+        assert_eq!(room_height(&window, 600.0), 600.0);
+        let id = egui::Id::unique("field");
+        assert_eq!(pending_focus(&window), None);
+        focus_field(&mut window, id, 3);
+        assert_eq!(pending_focus(&window), Some(id));
     }
 
     /// A field the main window asks to focus (a value after a pick, #34244 review) takes the
