@@ -18,7 +18,8 @@
 pub const LONG_WORK: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Work must also have taken this many times as long as the last release did. A release takes
-/// longer the larger the heap is (about 0.1 s at 2 GB resident), so it adds about a twentieth at
+/// longer the more free memory the arenas hold (0.04 to 0.4 s on a large design, at 0.7 to 2.5 GB
+/// resident), so while one release takes about as long as the last, it adds about a twentieth at
 /// most to the work it follows.
 pub const WORK_PER_RELEASE: u32 = 20;
 
