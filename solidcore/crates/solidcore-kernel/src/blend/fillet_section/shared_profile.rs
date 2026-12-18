@@ -51,17 +51,18 @@ const OP: &str = "blend::fillet_section::SharedProfile::of";
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum StationRule {
-    /// Equal setbacks measured at the current oriented normals, instead of fixed offsets or
-    /// a radius prescribed along the leader.
-    EqualSetback(f64),
+    /// The setbacks along faces 0 and 1 (equal, or two that differ: T-7073) measured at the
+    /// current oriented normals, instead of fixed offsets or a radius prescribed along the
+    /// leader.
+    EqualSetback([f64; 2]),
     /// Supports of one height profile: the profile parameters equal, instead of the heights.
     SharedProfile(SharedProfile),
 }
 
 impl StationRule {
-    /// The setback of [`Self::EqualSetback`].
+    /// The setbacks of [`Self::EqualSetback`].
     #[must_use]
-    pub const fn equal_setback(self) -> Option<f64> {
+    pub const fn equal_setback(self) -> Option<[f64; 2]> {
         match self {
             Self::EqualSetback(d) => Some(d),
             Self::SharedProfile(_) => None,

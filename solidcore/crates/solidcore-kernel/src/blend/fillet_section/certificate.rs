@@ -429,8 +429,9 @@ pub enum GnLaw<'a> {
         /// The curve's NURBS data.
         n: NurbsCurve,
     },
-    /// Equal setbacks measured at the wedge of the two current feet.
-    EqualSetback(f64),
+    /// The setbacks along faces 0 and 1 (equal, or two that differ: T-7073) measured at the
+    /// wedge of the two current feet.
+    EqualSetback([f64; 2]),
     /// A constant ball on supports of one height profile: the stations close on the
     /// profiles' parameters ([`super::shared_profile`]).
     SharedProfile(SharedProfile),
@@ -454,7 +455,7 @@ impl<'a> GnLaw<'a> {
     pub const fn rule(&self) -> Option<StationRule> {
         match *self {
             Self::Curve { .. } => None,
-            Self::EqualSetback(distance) => Some(StationRule::EqualSetback(distance)),
+            Self::EqualSetback(setbacks) => Some(StationRule::EqualSetback(setbacks)),
             Self::SharedProfile(shared) => Some(StationRule::SharedProfile(shared)),
         }
     }
