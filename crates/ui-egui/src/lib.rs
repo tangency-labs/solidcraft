@@ -335,6 +335,8 @@ mod joint_drive_ahead_tests;
 mod module_host;
 mod modules;
 pub mod mouse_gesture;
+#[cfg(test)]
+mod split_face_dialog_tests;
 use solidcraft_ui_kit::nav_bar;
 pub(crate) mod navigation;
 pub use solidcraft_ui_kit::navigation_bar;
@@ -415,6 +417,7 @@ mod render_ui;
 pub mod render_workspace;
 pub mod resume_ui;
 mod review_pins;
+pub mod revision_dialog;
 #[cfg(test)]
 mod revolve_edit_tests;
 #[cfg(test)]
@@ -1264,6 +1267,8 @@ pub struct SolveApp {
     /// An STL or OBJ file waiting for the unit its coordinates are in (`mesh_units`).
     pub mesh_units: Option<mesh_units::Ask>,
     /// A STEP, IGES, FreeCAD, Rhino or glTF file waiting for its import options (`import_options`).
+    /// Add Drawing Revision's window, while it is open.
+    pub revision_dialog: Option<revision_dialog::AddRevision>,
     pub import_options: Option<import_options::Ask>,
     /// Files waiting for the current import dialog, in the order they were received.
     pub(crate) import_options_waiting: std::collections::VecDeque<import_options::Prompt>,
@@ -1379,6 +1384,8 @@ pub struct SolveApp {
     /// A pen tip has touched since the app started: the pen does the tools' work, so fingers move
     /// the view during a tool or a dialog too (`navigation::handle`).
     pub(crate) pen_seen: bool,
+    /// The desktop app reads a pen as a pen here (the X11 reader runs); the web app always does.
+    pub desktop_pen_reader: bool,
     held_pen_release: Option<egui::Pos2>,
     held_pen_line_press: Option<egui::Pos2>,
     /// The pen contact whose bare tip press goes on from the last frame (`Pointers::bare_tip_press`).
@@ -1717,6 +1724,7 @@ impl SolveApp {
             recovery_discard_all: false,
             quick_measure: Default::default(),
             mesh_units: None,
+            revision_dialog: None,
             import_options: None,
             import_options_waiting: Default::default(),
             insert_design_options: None,
@@ -1775,6 +1783,7 @@ impl SolveApp {
             pen_release: None,
             touch_nav_seen: None,
             pen_seen: false,
+            desktop_pen_reader: false,
             held_pen_release: None,
             held_pen_line_press: None,
             synthetic_press: false,
@@ -4059,6 +4068,11 @@ impl SolveApp {
             }
             return;
         }
+        // Form mode: a tool that would change the design waits until the Form is finished.
+        if forms_prototype::waits_for_form(self, id) {
+            self.restore_command_tab();
+            return;
+        }
         if id == "sketch.inspect" {
             sketch_report::open(self);
             return;
@@ -4386,6 +4400,7 @@ impl SolveApp {
         if let Some(mut d) = dialog {
             if let Some(sketch) = finished_sketch {
                 d.take_sketch_profile(&self.session, sketch);
+                d.name_finished_sketch(&self.session, sketch);
             }
             d.take_centreline_axis(&self.session, finished_sketch);
             // Not in `for_command`, which also builds the dialog an edit fills in.
@@ -6130,7 +6145,7 @@ impl SolveApp {
 
     /// Process a frame with the platform's raw pointer events (`input_sources`): the taps Pencil
     /// mode and pen clicks need are read from them, and they stay readable in [`Self::pointers`]
-    /// for navigation and tools. The web app calls this before each frame.
+    /// for navigation and tools. The web and desktop apps call this before each frame.
     pub fn raw_input_hook_with_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, input: input_sources::PointerFrame) {
         if input.lost {
             select_other::cancel_area_chip_touch(self, raw);
@@ -6165,23 +6180,6 @@ impl SolveApp {
         }
         pen_buttons::apply(self, raw);
         self.raw_input_hook_with_taps(ctx, raw, taps);
-    }
-
-    /// Take in the platform's raw pointer events without Pencil mode's filtering, which is for the
-    /// web app only; then the usual hook. The desktop app calls this before each frame.
-    pub fn raw_input_hook_with_pointers(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, input: input_sources::PointerFrame) {
-        if input.lost {
-            select_other::cancel_area_chip_touch(self, raw);
-        } else {
-            select_other::area_chip_input(self, raw);
-        }
-        pencil::pen_turns_on_touch(&mut self.preferences, &mut self.touch_nav_seen, &input);
-        // A pen tip that touched does the tools' work from then on; a pen hovering nearby doesn't.
-        self.pen_seen |= input.events.iter().any(|e| e.is_pen() && e.phase == input_sources::Phase::Down);
-        let taps = self.pointers.begin_frame(input, &raw.events);
-        pencil::pen_hold_menu(self, ctx, raw);
-        self.raw_input_hook_with_pen_press(raw, taps.pen_release, taps.pen_press.filter(|_| !taps.lost), taps.lost);
-        self.pen_line_input(&taps);
     }
 
     /// Process a frame with what the platform says about its taps (a pen tip lifted, a finger
@@ -6537,6 +6535,7 @@ impl SolveApp {
         // A file's import options are asked on Home too, where Open and Import start.
         import_options::show(self, ui.ctx());
         insert_design_options::show(self, ui.ctx());
+        revision_dialog::show(self, ui.ctx());
         parts_gallery::show(self, ui.ctx());
         open_meshing::show(self, ui.ctx());
         documents::prompt(self, ui.ctx());
@@ -6549,21 +6548,6 @@ impl SolveApp {
         // Settings › AI's Add agent dialog: Settings opens over Home too (#3483).
         if agent_chat::shown(self) {
             agent_chat::settings::dialog(self, ui.ctx());
-        }
-        if environment::own_view(self).is_some() {
-            // Form mode: its contextual tab in the header, then its own view and panel below.
-            panel_runtime::hide_app_host(self);
-            dim_view::set_model_drawn(Vec::new());
-            self.shell.cards.clear();
-            if !self.embedded {
-                toolbar::toolbar(self, ui);
-            }
-            ui_kit::Container::new(ui.ctx(), ui_kit::Surface::Viewport).central().show(ui, |ui| forms_prototype::show(self, ui));
-            toolbar::command_search(self, ui.ctx());
-            messages::show(self, ui.ctx());
-            prefs::show(self, ui.ctx());
-            shortcut_box::show(self, ui.ctx());
-            return;
         }
         if self.home.open {
             let workspace = ui.available_rect_before_wrap();
@@ -6705,6 +6689,11 @@ impl SolveApp {
             // The model view is not drawn, so no shown dimension can be double-clicked.
             dim_view::set_model_drawn(Vec::new());
             render_workspace::show(self, ui);
+        } else if self.session.forms_prototype.is_some() {
+            // Form mode draws the cage with the design around it in the main view, with the
+            // ribbon, browser and timeline as they are in a sketch.
+            dim_view::set_model_drawn(Vec::new());
+            forms_prototype::show(self, ui);
         } else {
             viewport::show(self, ui);
         }

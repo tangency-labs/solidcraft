@@ -638,6 +638,11 @@ impl crate::Feature {
                     checked_plane(&support.plane, 0)?;
                 }
             }
+            K::FrameJointPlate { joints, .. } => {
+                for joint in joints {
+                    checked_plane(&joint.plane, 0)?;
+                }
+            }
             K::Split { plane, plane_trim, .. } => {
                 checked_plane(plane, 0)?;
                 if let Some(trim) = plane_trim {
@@ -788,6 +793,11 @@ impl crate::Feature {
             K::FrameGusset { supports, .. } => {
                 for support in supports {
                     remap_plane(&mut support.plane, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;
+                }
+            }
+            K::FrameJointPlate { joints, .. } => {
+                for joint in joints {
+                    remap_plane(&mut joint.plane, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;
                 }
             }
             K::Split { plane, plane_trim, .. } => {

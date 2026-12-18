@@ -3504,6 +3504,9 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     if crate::params_dialog::cancel_on_escape(app, ctx) {
         return;
     }
+    if crate::revision_dialog::cancel_on_escape(app, ctx) {
+        return;
+    }
     if crate::view_tiles::cancel_placement_on_escape(app, ctx) {
         app.esc_handled = true;
         app.last_escape = None;
@@ -8668,7 +8671,8 @@ mod ribbon_label_tests {
                 for hovered in [false, true] {
                     let active = ribbon::tab_style(&t, crate::workspace::tab_accent(&t, tab), true, true, hovered);
                     let inactive = ribbon::tab_style(&t, crate::workspace::tab_accent(&t, tab), true, false, hovered);
-                    assert_eq!(active, ribbon::TabStyle { fill: accent.color, ink: accent.on_fill(&t), outline: Color32::TRANSPARENT });
+                    let (fill, ink) = accent.pill(&t);
+                    assert_eq!(active, ribbon::TabStyle { fill, ink, outline: Color32::TRANSPARENT });
                     assert_eq!(
                         inactive,
                         ribbon::TabStyle {

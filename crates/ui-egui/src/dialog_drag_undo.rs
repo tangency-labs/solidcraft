@@ -29,6 +29,9 @@ struct Values {
     /// Profiles picked by hand: an edited Extrude on all of a sketch's profiles keeps "all" until
     /// they are, so taking that pick back takes this back too.
     profile_selection_changed: bool,
+    /// The sketches whose profiles were picked by hand: a feature's default pick of any other
+    /// sketch is kept, so taking a pick back takes this back too (#33362).
+    profiles_picked_in: std::collections::BTreeSet<u64>,
     /// Plane, Axis and Point: the tool's picks, which choose the method the window is.
     auto: Option<crate::dialogs::Auto>,
     /// A Fillet's groups: which group each pick is in, and each group's radius (#30473).
@@ -45,6 +48,7 @@ impl Values {
             picked_edges: d.picked_edges.clone(),
             chain_applied: d.chain_applied,
             profile_selection_changed: d.profile_selection_changed,
+            profiles_picked_in: d.profiles_picked_in.clone(),
             auto: d.auto.clone(),
             fillet_groups: d.fillet_groups.clone(),
         }
@@ -60,6 +64,7 @@ impl Values {
             picked_edges: std::mem::replace(&mut d.picked_edges, self.picked_edges),
             chain_applied: std::mem::replace(&mut d.chain_applied, self.chain_applied),
             profile_selection_changed: std::mem::replace(&mut d.profile_selection_changed, self.profile_selection_changed),
+            profiles_picked_in: std::mem::replace(&mut d.profiles_picked_in, self.profiles_picked_in),
             auto: std::mem::replace(&mut d.auto, self.auto),
             fillet_groups: std::mem::replace(&mut d.fillet_groups, self.fillet_groups),
         }
@@ -117,9 +122,11 @@ fn settle(d: &mut Dialog) {
     let track = &mut d.drag_undo;
     match track.clicked.take() {
         Some(before) if std::mem::take(&mut track.picked) => {
+            // A pick of the profiles a form already had changes only which sketches were picked in.
             if before.inputs != d.inputs
                 || before.auto != d.auto
                 || before.fillet_groups != d.fillet_groups
+                || before.profiles_picked_in != d.profiles_picked_in
                 || !crate::dialogs_assembly::same_whole_picks(&before.kind, &d.kind)
             {
                 track.keep(before);
