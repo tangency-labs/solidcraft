@@ -54,9 +54,10 @@
 //! of the pieces' (never more than the whole patch's). Each piece is a bound of its own; the
 //! caps keep the work bounded, not the bound sound.
 //!
-//! Its rounding: each moved homogeneous coordinate `x - c_x w` is one product and one
-//! subtraction, `γ_2 (|x| + |c|_∞ w)`, and each moved coordinate of `P` one subtraction,
-//! `γ_1 (|p| + |c|_∞)`, carried unchanged through the cutting's convex combinations; the cutting
+//! Its rounding: each moved homogeneous coordinate `x - c_x w` is one fused multiply-add and
+//! each moved coordinate of `P` one subtraction, each rounded once: `γ_1` of the moved net's
+//! largest coordinate, its size in its own frame (not where it is), carried unchanged through
+//! the cutting's convex combinations; the cutting
 //! adds its `γ_(12 (I + 1))` of twice each net's size (the moved net's largest coordinate or
 //! weight); the products, raising, differences and quarters carry their errors as [`Bounded`]
 //! counts them (`product_rounding`, docs/definitions-and-certificates.md §4.4). A point's
@@ -285,34 +286,30 @@ fn rational_distance(
     if !c.iter().all(|x| x.is_finite()) {
         return Err(overflow());
     }
-    let c_max = c.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
     let [cx, cy, cz] = c;
-    // `A - c W` with `r`'s weights, and the largest `|x| + |c| w` (each moved coordinate within
-    // `γ_2` of it)
-    let mut reach = 0.0_f64;
+    // `A - c W` with `r`'s weights, each coordinate `x - c_x w` one fused multiply-add: rounded
+    // once, so within `γ_1` of itself, the moved size, wherever the surfaces are
     let moved_r: Vec<Vec<CPoint>> = r
         .rows()
         .map(|row| {
             row.iter()
                 .map(|q| {
-                    let size = q.x.abs().max(q.y.abs()).max(q.z.abs()) + c_max * q.w;
-                    reach = reach.max(size);
-                    CPoint::new(q.x - cx * q.w, q.y - cy * q.w, q.z - cz * q.w, q.w)
+                    CPoint::new(
+                        (-cx).mul_add(q.w, q.x),
+                        (-cy).mul_add(q.w, q.y),
+                        (-cz).mul_add(q.w, q.z),
+                        q.w,
+                    )
                 })
                 .collect()
         })
         .collect();
-    // `P - c`, and the largest `|p| + |c|` (each moved coordinate within `γ_1` of it)
-    let mut span = 0.0_f64;
+    // `P - c`, each coordinate one subtraction: within `γ_1` of itself
     let moved_p: Vec<Vec<CPoint>> = p
         .rows()
         .map(|row| {
             row.iter()
-                .map(|q| {
-                    let size = q.x.abs().max(q.y.abs()).max(q.z.abs()) + c_max;
-                    span = span.max(size);
-                    CPoint::new(q.x - cx, q.y - cy, q.z - cz, NOW)
-                })
+                .map(|q| CPoint::new(q.x - cx, q.y - cy, q.z - cz, NOW))
                 .collect()
         })
         .collect();
@@ -330,17 +327,16 @@ fn rational_distance(
         p.u_knots().to_vec(),
         p.v_knots().to_vec(),
     )?;
+    let reach = largest_coordinate(&rm);
+    let span = largest_coordinate(&pm);
+    if !(reach.is_finite() && span.is_finite()) {
+        return Err(overflow());
+    }
     let largest_weight = rm.rows().flatten().fold(0.0_f64, |m, q| m.max(q.w));
-    let r_size = largest_coordinate(&rm).max(largest_weight);
+    let r_size = reach.max(largest_weight);
     let (r_patches, r_cut) = cut(&rm, [p.u_knots(), p.v_knots()], rm.degrees(), r_size, poll)?;
-    let (p_patches, p_cut) = cut(
-        &pm,
-        [r.u_knots(), r.v_knots()],
-        pm.degrees(),
-        largest_coordinate(&pm),
-        poll,
-    )?;
-    let e_a = gamma(2) * reach + r_cut;
+    let (p_patches, p_cut) = cut(&pm, [r.u_knots(), r.v_knots()], pm.degrees(), span, poll)?;
+    let e_a = gamma(1) * reach + r_cut;
     let e_w = r_cut;
     let e_q = gamma(1) * span + p_cut;
     let mismatch = || {
@@ -455,10 +451,12 @@ fn piece_bound(
 /// positive, so the hull is not the piece's.
 fn hull_bound(n: &[Bounded; 3], w: &Bounded) -> Result<Option<f64>> {
     let [x, y, z] = n;
-    let e_n = x.err.max(y.err).max(z.err);
-    if !(e_n.is_finite() && w.err.is_finite()) {
+    // an overflowed coefficient (a product past the floating range) would pass as a weight or
+    // divide a point to nothing: refused, never read
+    if !(x.is_finite() && y.is_finite() && z.is_finite() && w.is_finite()) {
         return Err(SolidError::query(OP_RATIONAL, QueryFailure::BoundOverflows));
     }
+    let e_n = x.err.max(y.err).max(z.err);
     let mut largest = 0.0_f64;
     let points =
         x.f.coefficients()
@@ -925,7 +923,7 @@ mod tests {
     /// net, `Σ N N 2 P / Σ N N 2 = Σ N N P`: the bound is the rounding it counts, nothing more.
     /// The hill's moved homogeneous net is at most 2 · 9 = 18 a coordinate (weights 2), so the
     /// cutting's error (γ_36 · 2 · 18 = 1.4e-13 a coordinate, `I = 2` insertions) and the move's
-    /// (γ_2 of at most 18 + 2 · 9) carried through the product with the weights (twice that again)
+    /// (γ_1 of at most 18) carried through the product with the weights (twice that again)
     /// and its own rounding (`product_rounding` of degrees (6, 6), γ_80 of about 18 · 2) come to
     /// about 2e-12 over the least weight 2: below 1e-11.
     #[test]
@@ -1022,6 +1020,71 @@ mod tests {
             )
             .unwrap();
         assert!(refused(&r, &other, 0.0), "another domain");
+    }
+
+    /// solidcraft#34063's review: the move into the frame is rounded in the frame, so a surface
+    /// far from the origin carries no rounding of where it is. The hill moved 1e9 along x (every
+    /// coordinate still exact, its points 2 apart) at weight 1 is its own net, bounded by the
+    /// rounding of its size alone, as at the origin (below 1e-11, as
+    /// `a_rational_surface_of_equal_weights_is_no_distance_from_its_net` derives), where a move
+    /// rounded at `γ_2 (|x| + |c|)` would leave 4.4e-7.
+    #[test]
+    fn a_far_surface_carries_no_rounding_of_its_place() {
+        let s = hill();
+        let net = s
+            .rows()
+            .map(|row| {
+                row.iter()
+                    .map(|c| CPoint::new(c.x + 1e9, c.y, c.z, NOW))
+                    .collect()
+            })
+            .collect();
+        let far = Surface::new(
+            net,
+            s.p(),
+            s.q(),
+            s.u_knots().to_vec(),
+            s.v_knots().to_vec(),
+        )
+        .unwrap();
+        let d = certified_rational_distance(&weighted_all(&far, 1.0), &far, 0.0).unwrap();
+        assert!(d < 1e-11, "{d}");
+    }
+
+    /// solidcraft#34063's review: a product past the floating range is refused, never read as a
+    /// weight. A bilinear patch weighted 1e308 at u = 0 and 9e307 at u = 1, its Euclidean points
+    /// those of the polynomial patch `(0.01 u, v, 0)`, is `x = 0.009 u / (1 - 0.1 u)`, apart from
+    /// it by `0.01 u - 0.009 u / (1 - 0.1 u)`, at most 2.6334e-4 (at `u = (1 - √0.9) / 0.1`).
+    /// Raising the weights adds them past `f64::MAX`: the bound refuses (overflow) or, if it
+    /// answers, is at least that gap.
+    #[test]
+    fn weights_past_the_floating_range_are_refused_not_read() {
+        let knots = vec![0.0, 0.0, 1.0, 1.0];
+        let rational = |w: [f64; 2]| {
+            (0..2)
+                .map(|i| {
+                    let x = [0.0, 0.01][i];
+                    (0..2)
+                        .map(|j| {
+                            let y = f64::from(u8::try_from(j).unwrap());
+                            CPoint::new(x * w[i], y * w[i], 0.0, w[i])
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+        let r = Surface::new(rational([1e308, 9e307]), 1, 1, knots.clone(), knots.clone()).unwrap();
+        let p = unweighted_net(&r);
+        for want in [0.0, 1e-6, f64::INFINITY] {
+            match certified_rational_distance(&r, &p, want) {
+                Ok(d) => assert!(d >= 2.6334e-4, "{d}"),
+                Err(e) => assert_eq!(
+                    e.query_failure(),
+                    Some(&QueryFailure::BoundOverflows),
+                    "{e:?}"
+                ),
+            }
+        }
     }
 
     /// solidcraft#34063: the bound is taken in the rational surface's own frame, so a patch far
