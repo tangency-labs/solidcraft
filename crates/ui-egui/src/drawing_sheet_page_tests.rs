@@ -3672,10 +3672,15 @@ fn a_dimension_drag_with_the_dimension_tool_in_hand_runs_no_inspect() {
     h.frames(4);
     h.frame_with(vec![egui::Event::PointerMoved(from)]);
     h.frames(2);
-    inspects::take();
     let undo = h.app.session.undo.len();
     let by = egui::vec2(40.0, -30.0);
-    drag_in_frames(&mut h, from, by, 20);
+    let press = egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE };
+    h.frame_with(vec![egui::Event::PointerMoved(from), press]);
+    // Counted from the press on: what picking it up reads once is not the moving drag's work.
+    inspects::take();
+    for k in 1..=20 {
+        h.frame_with(vec![egui::Event::PointerMoved(from + by * (k as f32 / 20.0))]);
+    }
     assert!(crate::dim_view::preview().is_some(), "the dimension drags");
     assert_eq!(inspects::take(), 0, "no inspect while the pointer moves");
     release(&mut h, from + by);
@@ -3718,11 +3723,13 @@ fn a_selection_of_a_view_and_its_dimension_drags_the_dimension_with_the_view() {
     assert_eq!(h.app.session.doc.to_json(), moved, "the drag gives what one move of both by its way gives");
 }
 
-/// The plate sheet with a horizontal chain across the front view's bottom corners and its top
-/// middle: the harness and the chain.
+/// The plate sheet with a hole through its middle and a horizontal chain across the front view's bottom
+/// corners and the hole's centre: the harness and the chain.
 fn plate_chain_sheet() -> (Harness, u64) {
     let (mut h, front) = plate_sheet();
-    let kind = json!({"chain": {"points": [[0, 0, 0], [50, 0, 20], [100, 0, 0]], "direction": "horizontal"}});
+    let hole = json!({"radius": 4, "height": 82, "base": [50, -1, 10], "axis": "Y", "operation": "cut", "targets": ["Plate"]});
+    h.app.run("solid.cylinder", hole).unwrap();
+    let kind = json!({"chain": {"points": [[0, 0, 0], {"centre": [54, 0, 10]}, [100, 0, 0]], "direction": "horizontal"}});
     let added = h.app.run("drawing.dimension.add", json!({"view": front, "kind": kind})).unwrap();
     let id = solidcraft_engine::doc::ids::decode(added["dimension"].as_str().unwrap()).unwrap();
     settle(&mut h);
