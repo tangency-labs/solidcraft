@@ -1589,14 +1589,16 @@ impl ConstantDistanceFs {
 /// ([`FilletLaw::along_arc_length`]), so a law linear from one radius to another is linear
 /// along the edge's length on every curve, not only where its parameter runs with its length
 /// (a line, which keeps the law as it is). A law of one radius (a linear law with equal ends,
-/// a B-spline law whose control radii are one) reads the same everywhere and is kept.
+/// a B-spline law whose control radii are one) reads the same everywhere and is kept. Only an
+/// edge's law is taken so (`reverse` its orientation); a law over a centre curve (`None`, a
+/// corner's) keeps the curve's parameter.
 fn set_law_arc_length(
     k: &Kernel,
     curve: &Curve,
     interval: &Extent1d,
     approx_tol_3d: f64,
     law: &mut FilletLaw,
-    reverse: bool,
+    reverse: Option<bool>,
 ) -> Result<()> {
     if curve.degree()? > 1 {
         let accuracy = approx_tol_3d * 10.0;
@@ -1620,7 +1622,7 @@ fn set_law_arc_length(
             .unwrap_or(false),
         FilletLawKind::Base => true,
     };
-    if !constant {
+    if let (false, Some(reverse)) = (constant, reverse) {
         if let Some(along) = law.along_arc_length(k, curve, interval, reverse, LAW_RUN_ON)? {
             *law = along;
         }
@@ -1816,7 +1818,7 @@ impl VariableRadiusFs {
             &law_interval,
             approx_tol_3d,
             &mut law,
-            law_orientation,
+            Some(law_orientation),
         )?;
         curve_based.original = Some(original);
 
@@ -1959,13 +1961,14 @@ impl VariableRadiusFs {
         )?;
         curve_based.solver.edgeuses = [None, None];
         let law_interval = center_curve.natural_interval();
+        // (a law over a centre curve, a corner's, keeps its parameter)
         set_law_arc_length(
             k,
             &center_curve,
             &law_interval,
             approx_tol_3d,
             &mut law,
-            law_orientation,
+            None,
         )?;
         curve_based.original = Some(center_curve);
         curve_based.solver.orientations = orientations;

@@ -379,8 +379,9 @@ pub fn law_ends_apart(
 ///
 /// The slopes are taken along the edge's length: the law's derivative at the edge map's two
 /// ends (from inside it), times the map's scale, times the edge's interval over its arc
-/// length, as the round reads the law along the edge's arc length (T-5031; where the length
-/// cannot be measured, over the edge curve's speed at each end). They differ as
+/// length, as the round reads the law along the edge's arc length (T-5031). A law with corners
+/// inside the edge, which the round reads in the edge's parameter, and an edge whose length
+/// cannot be measured take the law's slope over the edge curve's speed at each end. They differ as
 /// [`FilletLaw::corner_parameters`] tells a corner inside the edge: by more than `EFF_ZERO`
 /// of one plus their sizes, the same test, so a law smooth where the edge closes (a law
 /// rising and falling back with zero slope at both ends) never has this corner, and one that
@@ -409,10 +410,16 @@ pub fn law_corner_where_it_closes(
         return Ok(None); // the law's own evaluation refuses it
     }
     let scale = map.length() / interval.length();
-    let length = match curve.length(k, &interval, 1.0e-9 * (1.0 + interval.length())) {
-        Ok(l) => Some(l).filter(|l| *l > 0.0 && l.is_finite()),
-        Err(e) if e.is_unported_or_cancelled() => return Err(e),
-        Err(_) => None,
+    // a law with corners inside the edge runs in the edge's parameter
+    // (`FilletLaw::along_arc_length`)
+    let length = if law.corner_parameters(&interval, false)?.is_empty() {
+        match curve.length(k, &interval, 1.0e-9 * (1.0 + interval.length())) {
+            Ok(l) => Some(l).filter(|l| *l > 0.0 && l.is_finite()),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => None,
+        }
+    } else {
+        None
     };
     // the law's slope along the edge's length at edge parameter `t`, law parameter `at`,
     // from inside the edge

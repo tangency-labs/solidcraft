@@ -236,10 +236,9 @@ impl ArcLengthMap {
         // the nodes on the edge itself must all evaluate; past its ends the table stops at
         // the first node that does not
         let first_on_edge = ts.iter().position(|&t| t >= t0).unwrap_or(0);
-        let (run_in, on_and_after) = ts.split_at(first_on_edge);
-        let mut nodes: Vec<Node> = Vec::with_capacity(ts.len());
+        let mut nodes: Vec<Node> = Vec::new();
         let mut before = Vec::new();
-        for &t in run_in.iter().rev() {
+        for &t in ts.iter().take(first_on_edge).rev() {
             match source.node(t)? {
                 Some(n) => before.push(n),
                 None => break,
@@ -247,7 +246,7 @@ impl ArcLengthMap {
         }
         before.reverse();
         nodes.extend(before);
-        for &t in on_and_after {
+        for &t in ts.iter().skip(first_on_edge) {
             match source.node(t)? {
                 Some(n) => nodes.push(n),
                 None if t <= t1 => return Ok(None),
@@ -343,7 +342,14 @@ impl ArcLengthMap {
 
     /// The table's piece ending at node `i` (clamped to the table's pieces).
     fn piece(&self, i: usize) -> (Node, Node) {
-        let i = i.clamp(1, self.nodes.len().saturating_sub(1).max(1));
+        let last = self.nodes.len().saturating_sub(1).max(1);
+        let i = if i < 1 {
+            1
+        } else if i > last {
+            last
+        } else {
+            i
+        };
         let end = self.nodes.get(i).copied().unwrap_or(self.last);
         let start = self.nodes.get(i - 1).copied().unwrap_or(self.first);
         (start, end)
@@ -430,16 +436,19 @@ impl FilletLaw {
     /// Not upstream (T-5031): this law, read along the arc length of `curve` over the edge
     /// interval `interval` (the law running from its end when `reverse`), as a B-spline law
     /// of the edge's own parameter; `None` where the curve's parameter already runs with its
-    /// length ([`ArcLengthMap::for_edge`]) and for the base law.
+    /// length ([`ArcLengthMap::for_edge`]), for the base law, and (for now) for a law with
+    /// corners ([`FilletLaw::corner_parameters`]), which keeps the edge's parameter: a
+    /// law-cornered round's pieces carry each side's law on past its corner as that side's end
+    /// span, and the end piece of this fitted law, a short quintic, does not continue as the
+    /// side's own law does.
     ///
     /// The law read at the edge parameter `t` is this law's at `u(t)`, the parameter that
     /// runs with the arc length ([`ArcLengthMap`]). As a function of the share `T` of the
     /// interval (from the law's start) it is a piecewise quintic: on each piece between the
-    /// map's nodes (the curve's knots among them) and the law's own corners, the Hermite
-    /// quintic of its value and first two derivatives at the piece's ends (each from inside
-    /// the piece), a piece halved until it is within `1e-12` of the radius of the law at three
-    /// points inside it. The pieces join with the law's value and slope, so the law's corners
-    /// ([`FilletLaw::corner_parameters`]) are this law's, where the law's own are. Its edge
+    /// map's nodes (the curve's knots among them), the Hermite quintic of its value and first
+    /// two derivatives at the piece's ends (each from inside the piece), a piece halved until it
+    /// is within `1e-12` of the radius of the law at three points inside it. The pieces join
+    /// with the law's value and slope, so this law has no corners. Its edge
     /// map is `[0, 1]`, and its curve runs on past the edge's ends, `run_on` of the interval
     /// at each, as the law continued along the curve's own continuation (the trace's run-on
     /// reads it there); further out it continues as its end pieces' polynomials, as any
@@ -458,6 +467,12 @@ impl FilletLaw {
         run_on: f64,
     ) -> Result<Option<Self>> {
         if matches!(self.kind, FilletLawKind::Base) {
+            return Ok(None);
+        }
+        // a law with corners keeps the edge's parameter: a law-cornered round's pieces carry
+        // each side's law on past its corner as the side's end span, which a piece of the
+        // fitted law (a short quintic) does not continue as the side's own law does
+        if !self.corner_parameters(interval, reverse)?.is_empty() {
             return Ok(None);
         }
         let Some(map) = ArcLengthMap::for_edge(k, curve, interval, run_on)? else {
@@ -480,15 +495,8 @@ impl FilletLaw {
                 (t - t0) / length
             }
         };
-        // the pieces' ends: the map's nodes and the law's corners on the edge
+        // the pieces' ends: the map's nodes
         let mut cuts: Vec<f64> = map.node_parameters().map(share_of).collect();
-        // (a corner's own law parameter is read there, so each side takes its own slope)
-        let corners: Vec<(f64, f64)> = self
-            .corner_parameters(interval, reverse)?
-            .into_iter()
-            .map(|u| (share_of(map.inverse(u)), u))
-            .collect();
-        cuts.extend(corners.iter().map(|c| c.0));
         // the law over the edge and as far past its ends as the map follows the curve
         let (lo, hi) = {
             let ends = [share_of(map.first.t), share_of(map.last.t)];
@@ -500,21 +508,13 @@ impl FilletLaw {
         cuts.extend([lo, 0.0, 1.0, hi]);
         cuts.retain(|x| x.is_finite() && (lo..=hi).contains(x));
         cuts.sort_by(f64::total_cmp);
-        // (a node a rounding from a corner gives way to the corner)
-        cuts.dedup_by(|x, y| {
-            let close = (*x - *y).abs() <= 1.0e-13;
-            if close && corners.iter().any(|c| c.0 == *x) {
-                *y = *x;
-            }
-            close
-        });
+        cuts.dedup_by(|x, y| (*x - *y).abs() <= 1.0e-13);
         let mut law = self.clone();
         // the law's value and derivatives by T at the share T, from the left of T or its right
         let mut at = |share: f64, from_left: bool| -> Result<Node> {
             let t = t_of(share);
             let t_side = if reverse { !from_left } else { from_left };
             let [u, du, ddu] = map.values_side(t, t_side);
-            let u = corners.iter().find(|c| c.0 == share).map_or(u, |c| c.1);
             // (the law's flag, as the curve's, picks the span above a knot when set)
             let [r, ru, ruu] = law.evaluate_side(u, interval, reverse, !from_left)?;
             let (rt, rtt) = (ru * du, ruu * du * du + ru * ddu);
@@ -543,7 +543,7 @@ impl FilletLaw {
             return Ok(None);
         };
         // one B-spline of degree 5: each piece's Bezier points, the joints shared
-        let mut cps = Vec::with_capacity(5 * pieces.len() + 1);
+        let mut cps = Vec::new();
         for piece in &pieces {
             for &x in piece.iter().take(5) {
                 cps.push(Point3::new(x, 0.0, 0.0));
