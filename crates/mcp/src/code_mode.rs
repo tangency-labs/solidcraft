@@ -200,6 +200,7 @@ fn command(
         }
     };
     if let Some(why) = contract(id, &params, mode.in_process, mode.level) {
+        let why = crate::tools::enrich_command_error(id, &params, why);
         steps.failed = Some(fail_row(json!(why)));
         return Err(command_error(id, why));
     }
