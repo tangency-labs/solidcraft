@@ -182,6 +182,7 @@ impl State {
                 parameters: s.parameters.clone(),
                 symmetry: s.symmetry.clone(),
                 hierarchy: s.hierarchy.clone(),
+                frozen: s.frozen.clone(),
             },
             levels: s.levels,
             parts: s.parts.clone(),
