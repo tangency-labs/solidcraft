@@ -336,6 +336,37 @@ fn strips_fans_and_unsupported_parts() {
     assert!(e.contains("no triangle meshes"), "{e}");
 }
 
+#[test]
+fn points_lines_and_broken_triangles_are_counted_as_left_out() {
+    let mut f = Fixture::default();
+    let (p, mut t) = cube(0.01);
+    // Two stray indices after the cube's whole triangles.
+    t.extend([0, 1]);
+    let line: Vec<[f32; 3]> = vec![[0.0, 0.0, 0.0], [0.01, 0.0, 0.0], [0.02, 0.0, 0.0]];
+    // A triangle that repeats a corner.
+    let flat = vec![0u16, 0, 1];
+    let m = f.mesh("Part", &[(&p, &t, None), (&line, &[0, 1, 1, 2], None), (&line, &flat, None)]);
+    f.meshes[m]["primitives"][1]["mode"] = json!(1);
+    let n = f.node(json!({"mesh": m}));
+    f.roots = vec![n];
+    let g = read(&f.glb()).unwrap();
+    assert_eq!(meshes(&g).len(), 1);
+    assert_eq!(
+        g.feature.warnings,
+        [
+            "1 point or line primitive(s) were left out: only triangles are imported",
+            "1 triangle(s) with a repeated corner were left out",
+            "2 index(es) after the last whole triangle were left out"
+        ]
+    );
+    // A clean file says nothing.
+    let mut clean = Fixture::default();
+    let m = clean.cube_mesh("Cube", 0.01);
+    let n = clean.node(json!({"mesh": m}));
+    clean.roots = vec![n];
+    assert!(read(&clean.glb()).unwrap().feature.warnings.is_empty());
+}
+
 /// The plan makes each component at its first placement, inside one made before (never inside
 /// itself), and puts bodies only in components it makes.
 fn plan_ok(p: &MeshPlan) -> bool {
@@ -534,6 +565,9 @@ fn component_key_budget_refuses_incomplete_keys() {
         vertices: 0,
         triangles: 0,
         skipped: Vec::new(),
+        non_triangles: 0,
+        degenerate: 0,
+        stray_indices: 0,
         cut_off: false,
         stem: "test".into(),
     };
