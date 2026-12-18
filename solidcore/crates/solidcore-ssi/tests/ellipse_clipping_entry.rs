@@ -163,12 +163,15 @@ fn check_case(case: Case) {
                 let p = unit_parameter(&k, c, s);
                 assert!(p.z.abs() < GEOMETRIC_TOL);
                 assert!(((p.x * p.x + p.y * p.y).sqrt() - 1.0).abs() < GEOMETRIC_TOL);
-                for (side, (uv, surface, domain)) in [(uv_a, a, ad), (uv_b, b, bd)]
-                    .into_iter()
-                    .enumerate()
+                for (side, (uv, surface, domain)) in
+                    [(uv_a, a, ad), (uv_b, b, bd)].into_iter().enumerate()
                 {
                     let q = unit_parameter(&k, uv, s);
-                    let role = if (side == 0) == flipped { "sphere" } else { "plane" };
+                    let role = if (side == 0) == flipped {
+                        "sphere"
+                    } else {
+                        "plane"
+                    };
                     let lifted = surface.evaluate_point(&k, Point2::new(q.x, q.y))
                         .unwrap_or_else(|err| panic!("raw UV evaluation failed: case={case:?} flipped={flipped} operand={side}/{role} curve={i} sample={j} uv={q:?} xyz={p:?} fit_deviation={:?} bounds={domain:?}: {err:?}", x.deviations.get(i)));
                     let raw_error = (lifted - p).length();
@@ -178,10 +181,13 @@ fn check_case(case: Case) {
                             logged_uv_failure[side] = true;
                             let (lo, hi) = (domain.min(), domain.max());
                             let overshoot = [
-                                (lo.x - q.x).max(0.0), (q.x - hi.x).max(0.0),
-                                (lo.y - q.y).max(0.0), (q.y - hi.y).max(0.0),
+                                (lo.x - q.x).max(0.0),
+                                (q.x - hi.x).max(0.0),
+                                (lo.y - q.y).max(0.0),
+                                (q.y - hi.y).max(0.0),
                             ];
-                            let clamped_uv = Point2::new(q.x.clamp(lo.x, hi.x), q.y.clamp(lo.y, hi.y));
+                            let clamped_uv =
+                                Point2::new(q.x.clamp(lo.x, hi.x), q.y.clamp(lo.y, hi.y));
                             // Diagnostic only: the acceptance inequality always uses raw UV.
                             let clamped = surface.evaluate_point(&k, clamped_uv);
                             let clamped_error = clamped.as_ref().ok().map(|v| (*v - p).length());
@@ -223,7 +229,10 @@ fn check_case(case: Case) {
             assert!(hit_far_side, "retained major arc must reach its far side");
         }
     }
-    assert!(uv_ok, "reported raw UV does not agree with XYZ; see operand/trim diagnostics");
+    assert!(
+        uv_ok,
+        "reported raw UV does not agree with XYZ; see operand/trim diagnostics"
+    );
 }
 
 #[test]
