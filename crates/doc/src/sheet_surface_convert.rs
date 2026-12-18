@@ -4997,7 +4997,8 @@ impl SurfaceSheet {
         arcs_as_rolls: bool,
     ) -> Result<(SurfaceSheet, Body, Option<String>)> {
         let mut cut_failed = false;
-        let first = Self::contour_made(body, rule_name, rule, plane, segs, width, depth, symmetric, flip, feature, curves, arcs_as_rolls, &mut cut_failed);
+        let first =
+            Self::contour_made(body, rule_name, rule, plane, segs, width, depth, symmetric, flip, feature, curves, arcs_as_rolls, &mut cut_failed);
         // Only a flat the kernel failed to cut, after every check of the bends held, is made a roll:
         // a refusal of the profile itself stays one.
         if arcs_as_rolls || first.is_ok() || !cut_failed {
@@ -5005,11 +5006,9 @@ impl SurfaceSheet {
         }
         let mut unused = false;
         match Self::contour_made(body, rule_name, rule, plane, segs, width, depth, symmetric, flip, feature, curves, true, &mut unused) {
-            Ok((sheet, solid, _)) => Ok((
-                sheet,
-                solid,
-                Some("the arcs are rolls, not bends: the kernel cannot cut the flats beside the bends they would make".into()),
-            )),
+            Ok((sheet, solid, _)) => {
+                Ok((sheet, solid, Some("the arcs are rolls, not bends: the kernel cannot cut the flats beside the bends they would make".into())))
+            }
             Err(_) => first,
         }
     }
@@ -5062,6 +5061,7 @@ impl SurfaceSheet {
         // run on to their virtual sharp and a bend sits there. A design saved before that built
         // every arc as a roll and keeps doing so (`arcs_as_rolls`).
         let bent = if arcs_as_rolls { Bent::unchanged(segs, curves) } else { arcs_to_bends(segs, curves, rule.thickness, flip)? };
+        let bent_arcs = bent.segs.len() < segs.len();
         let (segs, curves, radii) = (&*bent.segs, &*bent.curves, &bent.radii);
         // A symmetric flange runs `width` each way across the plane: from a plane a width back.
         let back = Plane { origin: plane.origin - plane.normal() * width, x: plane.x, y: plane.y };
@@ -5123,7 +5123,8 @@ impl SurfaceSheet {
             places.push(Some(piece.place));
         }
         let made = Self::made(body, rule_name, rule, panels, places, joints, Vec::new(), recipes);
-        *cut_failed = made.is_err();
+        // An arc made a bend whose panel the kernel could not trim: the one failure a roll mends.
+        *cut_failed = bent_arcs && made.as_ref().is_err_and(|e| e.to_string().starts_with(crate::sheet_surface::TRIM_STAGE));
         let (sheet, solid) = made?;
         let note = (!bent.notes.is_empty()).then(|| bent.notes.join("; "));
         Ok((sheet, solid, note))
