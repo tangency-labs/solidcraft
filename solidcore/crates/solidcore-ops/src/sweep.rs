@@ -43,6 +43,7 @@ use solidcore::nurbs::b_spline_surface::{
     BSplineSurface, BSplineSurfaceForm, CanonicalSurfaceData,
 };
 use solidcore::nurbs::b_spline_surface_n_lib::p2::SkinnedSurfaceOptions;
+use solidcore::primitive::primitive_creation::p2::points_on_a_line;
 use solidcore::primitive::primitive_creation::p3::join_collinear_path_lines;
 use solidcore::primitive::primitive_creation::SweepOptions;
 use solidcore::prism::profile as kp;
@@ -2407,10 +2408,13 @@ fn skinned_loft(
 /// between their ends) is flat: the sides as planar faces on their lines and, with `cap`, the
 /// sections as the caps, stitched and oriented. A side between parallel lines of different
 /// lengths (a tapered duct) is a planar trapezoid, which the skin would make a bilinear
-/// B-spline surface. `None` for any other loft, or where the kernel does not prove a section
-/// closed, a side's lines apart (more than 1e-9) or its fourth corner on the plane of the other
-/// three (the kernel's [`path::point_off_plane_of`] at 1e-9 of its size), or where the planar
-/// faces do not build or stitch: the skin takes it.
+/// B-spline surface. Where the sections share a corner on their planes' common line (within
+/// 1e-9) the side there is a triangle, and where they share a whole edge on it there is no side:
+/// the caps meet along it (two equal rectangles on planes at an angle, sharing an edge on their
+/// common line, loft to a wedge). `None` for any other loft, or where the kernel does not prove
+/// a section closed, a quadrilateral side's fourth corner on the plane of the other three (the
+/// kernel's [`path::point_off_plane_of`] at 1e-9 of its size), every side collapsed, or where
+/// the planar faces do not build or stitch: the skin takes it.
 fn planar_sides(
     k: &mut Kernel,
     counts: &[usize],
@@ -2442,28 +2446,70 @@ fn planar_sides(
         top.push(c.ends(k)?.start);
     }
     let corner = |pts: &[Point3], i: usize| pts.get(i % n0).copied();
-    for i in 0..n0 {
-        let (Some(a0), Some(a1), Some(b0), Some(b1)) = (
-            corner(&bottom, i),
-            corner(&bottom, i + 1),
-            corner(&top, i),
-            corner(&top, i + 1),
-        ) else {
-            return Ok(None);
-        };
-        // each side's lines apart, and its fourth corner on the plane of the other three
-        let (Ok(s0), Ok(s1), Ok(s2), Ok(_)) = (
-            directed::segment_apart(a0, a1, 1e-9),
-            directed::segment_apart(a1, b1, 1e-9),
-            directed::segment_apart(b1, a0, 1e-9),
-            directed::segment_apart(b1, b0, 1e-9),
-        ) else {
-            return Ok(None);
-        };
-        let triangle = [KCurve::from(s0), KCurve::from(s1), KCurve::from(s2)];
-        if path::point_off_plane_of(k, &triangle, b0, 1e-9).ok() != Some(Verdict::No) {
-            return Ok(None);
+    // each side's corners, a corner the two sections share (within 1e-9) taken once: four for a
+    // quadrilateral, three for a triangle (the sections meet at a point of their planes'
+    // common line), two where the side's lines are one line (the sections share an edge on
+    // that line): no side there, the caps meet along it
+    let side = |i: usize| -> Option<Vec<Point3>> {
+        let (a0, a1, b0, b1) = (
+            corner(&bottom, i)?,
+            corner(&top, i)?,
+            corner(&bottom, i + 1)?,
+            corner(&top, i + 1)?,
+        );
+        // in order round the side: a0, the next bottom corner, its top partner, a0's partner
+        let ring = [a0, b0, b1, a1];
+        let mut pts: Vec<Point3> = Vec::new();
+        for p in ring {
+            let same = |q: &Point3| directed::segment_apart(*q, p, 1e-9).is_err();
+            if !pts.last().is_some_and(same) {
+                pts.push(p);
+            }
         }
+        if pts.len() > 1
+            && pts
+                .first()
+                .zip(pts.last())
+                .is_some_and(|(f, l)| directed::segment_apart(*f, *l, 1e-9).is_err())
+        {
+            pts.pop();
+        }
+        Some(pts)
+    };
+    let mut sides: Vec<Vec<Point3>> = Vec::new();
+    for i in 0..n0 {
+        let Some(pts) = side(i) else {
+            return Ok(None);
+        };
+        match pts.len() {
+            // the sections share this edge: no side
+            0..=2 => {}
+            3 => sides.push(pts),
+            _ => {
+                // its fourth corner on the plane of the other three
+                let (Some(&p0), Some(&p1), Some(&p2), Some(&p3)) =
+                    (pts.first(), pts.get(1), pts.get(2), pts.get(3))
+                else {
+                    return Ok(None);
+                };
+                let (Ok(s0), Ok(s1), Ok(s2)) = (
+                    directed::segment_apart(p0, p1, 1e-9),
+                    directed::segment_apart(p1, p2, 1e-9),
+                    directed::segment_apart(p2, p0, 1e-9),
+                ) else {
+                    return Ok(None);
+                };
+                let triangle = [KCurve::from(s0), KCurve::from(s1), KCurve::from(s2)];
+                if path::point_off_plane_of(k, &triangle, p3, 1e-9).ok() != Some(Verdict::No) {
+                    return Ok(None);
+                }
+                sides.push(pts);
+            }
+        }
+    }
+    // a loft whose sides all collapse (the sections one loop) is no solid: the skin takes it
+    if sides.is_empty() {
+        return Ok(None);
     }
     let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT)?;
     let region = b.infinite_region();
@@ -2486,16 +2532,8 @@ fn planar_sides(
             face(b, fenv, &bottom)?;
             face(b, fenv, &top)?;
         }
-        for i in 0..n0 {
-            let (Some(a0), Some(a1), Some(b0), Some(b1)) = (
-                corner(&bottom, i),
-                corner(&bottom, i + 1),
-                corner(&top, i),
-                corner(&top, i + 1),
-            ) else {
-                return Err(Error::Argument);
-            };
-            face(b, fenv, &[a0, a1, b1, b0])?;
+        for pts in &sides {
+            face(b, fenv, pts)?;
         }
         Ok(())
     });
@@ -2638,6 +2676,54 @@ fn square_ends(ends: [LoftEnd; 2]) -> Result<[SkinEnd; 2]> {
         };
     }
     Ok(kernel_ends)
+}
+
+/// The first strip of a sheet loft through `sections` (each its curves, matched one to one as
+/// [`loft_sheet`] takes them), skinned across them at `degree`, that has no area:
+/// `Some((section, curve))` naming curve `curve` of sections `section` and `section + 1`. A ruled
+/// skin (degree 1) has a strip between each two sections' matched curves, of no area where both
+/// lie on one straight line. A skin of higher degree interpolates each column of matched curves
+/// across every section, so a strip of it lies on a line only where the whole column does
+/// (`section` 0 then); two sections of it on a line between others off it make a strip that
+/// bends off the line. A curve lies on a line exactly when its control points do (the kernel's
+/// [`points_on_a_line`], within `tol`); an arc never does. Such a strip is a line, not a
+/// surface, so the skin through it is refused; a caller can say so before skinning.
+#[must_use]
+pub fn loft_strip_without_area(
+    sections: &[Vec<Curve>],
+    degree: u32,
+    tol: f64,
+) -> Option<(usize, usize)> {
+    let points = |c: &Curve| -> Option<Vec<Vec3>> {
+        match c {
+            Curve::Line { start, end } => Some(vec![Vec3::from(*start), Vec3::from(*end)]),
+            Curve::Arc { .. } => None,
+            Curve::Nurbs { points, .. } => {
+                Some(points.iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect())
+            }
+        }
+    };
+    // The points of curve `j` of each of `rows`, `None` where one is an arc.
+    let column = |rows: &[Vec<Curve>], j: usize| -> Option<Vec<Vec3>> {
+        let mut pts = Vec::new();
+        for row in rows {
+            pts.extend(points(row.get(j)?)?);
+        }
+        Some(pts)
+    };
+    let curves = sections.first().map_or(0, Vec::len);
+    let on_a_line = |rows: &[Vec<Curve>], j: usize| {
+        column(rows, j).is_some_and(|pts| points_on_a_line(&pts, tol))
+    };
+    if degree > 1 {
+        return (0..curves)
+            .find(|j| on_a_line(sections, *j))
+            .map(|j| (0, j));
+    }
+    sections
+        .windows(2)
+        .enumerate()
+        .find_map(|(k, pair)| (0..curves).find(|j| on_a_line(pair, *j)).map(|j| (k, j)))
 }
 
 /// The skin of [`loft_sheet`], [`loft_sheet_leaving`] and [`loft_sheet_with_ends`]: `matched`
@@ -3561,7 +3647,8 @@ pub fn screw_sweep_with(
     turns: f64,
     options: &ScrewSweepOptions<'_>,
 ) -> Result<Body> {
-    screw_sweep_faces_with(profile, origin, axis, pitch, turns, options).map(|(body, _)| body)
+    // the walls' profile curves are not asked for: the body is not read back for them
+    screw_swept(profile, origin, axis, pitch, turns, options).map(|(body, _)| body)
 }
 
 /// [`screw_sweep_with`] with the profile curve each face comes from: entry `i` is the index
@@ -3579,6 +3666,32 @@ pub fn screw_sweep_faces_with(
     turns: f64,
     options: &ScrewSweepOptions<'_>,
 ) -> Result<(Body, Vec<Option<usize>>)> {
+    let (body, walls) = screw_swept(profile, origin, axis, pitch, turns, options)?;
+    // The faces in the order the record lists them, which is the order a body's record reads.
+    let curves = body.with_record(screw_call(options), |_, _, order| {
+        Ok(wall_curves(&order.faces, &walls))
+    })??;
+    Ok((body, curves))
+}
+
+/// The call's name: the radial sweep's with a law, the screw sweep's without.
+fn screw_call(options: &ScrewSweepOptions<'_>) -> &'static str {
+    if options.law.is_some() {
+        "screw_sweep_radial"
+    } else {
+        "screw_sweep"
+    }
+}
+
+/// [`screw_sweep_with`]'s body and its walls' faces, each with its profile curve's index.
+fn screw_swept(
+    profile: &[Curve],
+    origin: [f64; 3],
+    axis: [f64; 3],
+    pitch: f64,
+    turns: f64,
+    options: &ScrewSweepOptions<'_>,
+) -> Result<(Body, Vec<(FaceId, usize)>)> {
     let ScrewSweepOptions {
         law,
         tolerance,
@@ -3609,11 +3722,7 @@ pub fn screw_sweep_faces_with(
             }
         }
     }
-    let call = if law.is_some() {
-        "screw_sweep_radial"
-    } else {
-        "screw_sweep"
-    };
+    let call = screw_call(options);
     let walls = match walls {
         ScrewWalls::Pieces => screw::Walls::Pieces,
         ScrewWalls::Joined => screw::Walls::Joined,
@@ -3637,10 +3746,7 @@ pub fn screw_sweep_faces_with(
         }
     })?;
     let (brep, walls) = built?;
-    let body = Body::new(brep);
-    // The faces in the order the record lists them, which is the order a body's record reads.
-    let curves = body.with_record(call, |_, _, order| Ok(wall_curves(&order.faces, &walls)))??;
-    Ok((body, curves))
+    Ok((Body::new(brep), walls))
 }
 
 /// Whether the section's curves lie in one half-plane through the axis (through `origin` along

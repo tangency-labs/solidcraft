@@ -2086,7 +2086,8 @@ pub struct MoveKeys {
     /// `true` keeps the joints that hold the occurrence (#24112): its rigid joints are changed in
     /// place (same names, same partners) to hold it where the move puts it, as `joint.edit`'s
     /// `translate_world` would. A move by translation only; a joint that is not a plain rigid one
-    /// toward the fixed parts refuses the move (what the part carries follows it). One undo step.
+    /// toward the fixed parts refuses the move (what the part carries follows it). An offset that
+    /// follows an expression keeps it, with the shift added to it. One undo step.
     /// Default: `false` (the joints put it back, `reverted`).
     #[serde(default)]
     pub keep_joints: Option<bool>,
