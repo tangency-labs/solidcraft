@@ -1034,6 +1034,53 @@ fn screw_sweep_of_turns_that_overlap_cuts_their_union() {
     assert!((got - want).abs() <= 1e-9 * want, "{got} vs {want}");
 }
 
+/// Regression for #34613: a 3 x 1 rectangular section (r in [6, 9], z in [0, 1]) coiled
+/// 3 turns about Z must build with the exact volume whether the pitch sits just under or
+/// just over the section's height (including within 2e-5 of 1.0).
+#[test]
+fn screw_sweep_pitch_within_tolerance_of_section_height_builds() {
+    let section = polygon(&[
+        [6.0, 0.0, 0.0],
+        [9.0, 0.0, 0.0],
+        [9.0, 0.0, 1.0],
+        [6.0, 0.0, 1.0],
+    ]);
+    for &pitch in &[0.9_f64, 0.999, 0.9999, 0.99998, 1.0, 1.00002, 1.1] {
+        let tol = (pitch * 1e-4).clamp(1e-6, 1e-2);
+        let options = ScrewSweepOptions {
+            law: None,
+            tolerance: tol,
+            walls: ScrewWalls::Pieces,
+        };
+        let (body, curves) = screw_sweep_faces_with(&section, [0.0; 3], Z, pitch, 3.0, &options)
+            .unwrap_or_else(|e| panic!("pitch {pitch}: screw_sweep_faces_with failed: {e:?}"));
+        assert!(
+            body.is_manifold_solid().unwrap(),
+            "pitch {pitch}: coil is not a manifold solid"
+        );
+        assert_eq!(
+            body.solid_count().unwrap(),
+            1,
+            "pitch {pitch}: expected 1 solid"
+        );
+        assert_eq!(
+            curves.len(),
+            body.counts().unwrap()[0],
+            "pitch {pitch}: face-to-curve map length mismatch"
+        );
+        let want = if pitch < 1.0 {
+            (135.0 - 90.0 * (1.0 - pitch)) * PI
+        } else {
+            135.0 * PI
+        };
+        let got = body.volume(1e-9).unwrap();
+        assert!(
+            (got - want).abs() <= 1e-5 * want,
+            "pitch {pitch}: volume {got} vs expected {want}"
+        );
+    }
+}
+
 macro_rules! cases {
     ($($m:ident),* $(,)?) => {$(
         #[test]
