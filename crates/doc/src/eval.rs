@@ -28969,12 +28969,51 @@ fn copy_blend_is_the_source(src: &Feature) -> bool {
     }
 }
 
-/// Whether the edges picked at `pts`, `per_copy` points for each copy in turn, fall in groups of
-/// [`kernel::blend_edge_groups`] that each hold one copy's edges only.
-fn copies_apart(body: &kernel::Body, pts: &[Vec3], per_copy: usize) -> bool {
-    let Some(groups) = kernel::blend_edge_groups(body, pts) else { return false };
-    let copy_of = |i: &usize| i.checked_div(per_copy);
-    groups.iter().all(|g| g.iter().map(copy_of).collect::<std::collections::BTreeSet<_>>().len() <= 1)
+/// Whether a fillet or chamfer expands its picked edges with [`kernel::tangent_chain`] before
+/// calling the kernel (variable and spline fillets walk each pick's chain inside `law_by_law`).
+fn blend_follows_tangent_chain(kind: &FeatureKind) -> bool {
+    match kind {
+        FeatureKind::Fillet { tangent_chain, style, .. } => {
+            *tangent_chain && !matches!(style, crate::FilletStyle::Variable { .. } | crate::FilletStyle::Spline { .. })
+        }
+        FeatureKind::Chamfer { tangent_chain, .. } => *tangent_chain,
+        _ => false,
+    }
+}
+
+/// Expand each copied edge seed along its tangent chain on `body`, carrying each seed's radius
+/// onto every edge added by its chain (deduplicated by edge index, keeping the first radius).
+fn expand_copy_chain_radii(body: &kernel::Body, seeds: &[Vec3], radii: &[f64], fallback_r: f64) -> Result<(Vec<Vec3>, Vec<f64>)> {
+    let mut out_pts = Vec::new();
+    let mut out_r = Vec::new();
+    let mut seen_edges = std::collections::BTreeSet::new();
+    for (i, &seed) in seeds.iter().enumerate() {
+        let rad = radii.get(i).copied().unwrap_or(fallback_r);
+        let chain_pts = kernel::tangent_chain(body, &[seed])?;
+        let chain_edges = kernel::blend_edges(body, &chain_pts)?;
+        for (pt, edge) in chain_pts.into_iter().zip(chain_edges) {
+            if seen_edges.insert(edge) {
+                out_pts.push(pt);
+                out_r.push(rad);
+            }
+        }
+    }
+    Ok((out_pts, out_r))
+}
+
+/// Whether the edges picked across `copies` fall in groups of [`kernel::blend_edge_groups`] that
+/// each hold one copy's edges only.
+fn copies_apart(body: &kernel::Body, copies: &[Vec<Vec3>]) -> bool {
+    let mut pts = Vec::new();
+    let mut owner = Vec::new();
+    for (ci, copy) in copies.iter().enumerate() {
+        for &p in copy {
+            pts.push(p);
+            owner.push(ci);
+        }
+    }
+    let Some(groups) = kernel::blend_edge_groups(body, &pts) else { return false };
+    groups.iter().all(|g| g.iter().map(|&i| owner.get(i).copied()).collect::<std::collections::BTreeSet<_>>().len() <= 1)
 }
 
 /// Whether the copies of a blend, blended together on `after` from `before`, kept to themselves
@@ -29010,7 +29049,9 @@ fn fillet_copies_together(
     found: &[Vec3],
     mats: &[PatternPlacement],
     preferred_body: Option<&str>,
-    blend: impl Fn(&ModelBody, &[Vec3]) -> Result<Option<Traced>>,
+    chain: bool,
+    per_seed_radii: Option<(&[f64], f64)>,
+    blend: impl Fn(&ModelBody, &[Vec3], &[f64]) -> Result<Option<Traced>>,
 ) -> Result<bool> {
     let kept: Vec<&PatternPlacement> = mats.iter().filter(|p| p.keeps(Some(&PatternMemberKey::Stable(PatternMemberIdentity::Single)))).collect();
     if kept.len() < fillet_copies_together_min() || found.is_empty() {
@@ -29024,7 +29065,7 @@ fn fillet_copies_together(
     }
     // Each copy's edges, all on one body (the same for every copy).
     let mut target: Option<usize> = None;
-    let mut copies: Vec<Vec<Vec3>> = Vec::with_capacity(kept.len());
+    let mut raw_copies: Vec<Vec<Vec3>> = Vec::with_capacity(kept.len());
     for placement in &kept {
         let mut moved = Vec::with_capacity(found.len());
         for p in found {
@@ -29042,25 +29083,55 @@ fn fillet_copies_together(
             }
             moved.push(q);
         }
-        copies.push(moved);
+        raw_copies.push(moved);
     }
     let Some(ti) = target else { return Ok(false) };
     let Some(before) = st.bodies.get(ti).cloned() else { return Ok(false) };
+    // When the source blend follows tangent chains, expand each copy's moved seeds on the target
+    // body so edges split into tangent pieces on copies are all covered (#34783). Fall back to
+    // copy-by-copy if any expansion fails or exceeds `kernel_max_picks()`.
+    let mut copies: Vec<Vec<Vec3>> = Vec::new();
+    let mut copy_radii: Vec<Vec<f64>> = Vec::new();
+    for moved in raw_copies {
+        let (pts, rs) = match (chain, per_seed_radii) {
+            (true, Some((r_list, fallback))) => match expand_copy_chain_radii(&before.body, &moved, r_list, fallback) {
+                Ok(pair) => pair,
+                Err(_) => return Ok(false),
+            },
+            (true, None) => match kernel::tangent_chain(&before.body, &moved) {
+                Ok(pts) => (pts, Vec::new()),
+                Err(_) => return Ok(false),
+            },
+            (false, Some((r_list, fallback))) => {
+                let rs: Vec<f64> = (0..moved.len()).map(|i| r_list.get(i).copied().unwrap_or(fallback)).collect();
+                (moved, rs)
+            }
+            (false, None) => (moved, Vec::new()),
+        };
+        copies.push(pts);
+        copy_radii.push(rs);
+    }
     let Some((first, rest)) = copies.split_first() else { return Ok(false) };
+    let Some((first_r, rest_r)) = copy_radii.split_first() else { return Ok(false) };
+    let rest_count = rest.iter().try_fold(0usize, |acc, c| acc.checked_add(c.len()));
+    if rest_count.is_none_or(|n| n > kernel_max_picks()) {
+        return Ok(false);
+    }
     // Copies whose edges share no face or vertex cannot meet. Copies on one shared face (rims of
     // holes on a plate's top) are blended together too, and their result is kept only where
     // each copy's blend stayed apart from the others' ([`blends_kept_apart`], #6478).
-    let apart = copies_apart(&before.body, &copies.concat(), found.len());
+    let apart = copies_apart(&before.body, &copies);
     // The first copy on its own: the faces one copy adds.
-    let Some(made) = blend(&before, first)? else { return Ok(false) };
+    let Some(made) = blend(&before, first, first_r)? else { return Ok(false) };
     let one = before.remade(made);
     // The other copies together, on that result: `None` where a check below does not hold.
     let all = || -> Option<ModelBody> {
         let added = one.body.face_count().checked_sub(before.body.face_count())?;
         // The other copies' edges, picked on that result.
         let pts: Vec<Vec3> = rest.iter().flatten().copied().collect();
-        let apart = apart && copies_apart(&one.body, &pts, found.len());
-        let together = blend(&one, &pts).ok()??;
+        let rs: Vec<f64> = rest_r.iter().flatten().copied().collect();
+        let apart = apart && copies_apart(&one.body, rest);
+        let together = blend(&one, &pts, &rs).ok()??;
         let expected = added.checked_mul(rest.len()).and_then(|n| n.checked_add(one.body.face_count()));
         (expected == Some(together.body.face_count()) && (apart || blends_kept_apart(&before.body, &together.body, &copies)))
             .then(|| one.remade(together))
@@ -30118,6 +30189,7 @@ fn replay_planned(
             // blends them one by one and names them as before: by their place in the body, which
             // a joint blend would change, so every saved pick of them finds the same face.
             let copies_together = matches!(f.kind, FeatureKind::Pattern { blend_copies_together: true, .. });
+            let chain = blend_follows_tangent_chain(&src.kind);
             let _names = crate::lineage::CopiedBlendNames::on(copies_together);
             let together = copies_together
                 && per_instance.is_none()
@@ -30125,24 +30197,22 @@ fn replay_planned(
                     // At the radii the original was fitted to, each copy's edge with its radius.
                     (FeatureKind::Fillet { turn, .. }, Some(used)) => {
                         let radii: Vec<f64> = (0..found.len()).map(|i| used.get(i).copied().unwrap_or(r)).collect();
-                        fillet_copies_together(st, &picks, &found, mats, body.as_deref(), |mb, pts| {
-                            let all: Vec<f64> = radii.iter().copied().cycle().take(pts.len()).collect();
-                            Ok(Some(mb.traced().then(kernel::fillet_each(&mb.body, pts, &all, turn.kernel())?)))
+                        fillet_copies_together(st, &picks, &found, mats, body.as_deref(), chain, Some((&radii, r)), |mb, pts, all| {
+                            Ok(Some(mb.traced().then(kernel::fillet_each(&mb.body, pts, all, turn.kernel())?)))
                         })?
                     }
                     (FeatureKind::Fillet { turn, .. }, None) if each_r.as_ref().is_some_and(|all| all.len() == edges.len()) => {
                         let all = each_r.as_deref().unwrap_or(&[]);
                         let radii: Vec<f64> = (0..found.len()).map(|i| all.get(i).copied().unwrap_or(r)).collect();
-                        fillet_copies_together(st, &picks, &found, mats, body.as_deref(), |mb, pts| {
-                            let all: Vec<f64> = radii.iter().copied().cycle().take(pts.len()).collect();
-                            Ok(Some(mb.traced().then(kernel::fillet_each(&mb.body, pts, &all, turn.kernel())?)))
+                        fillet_copies_together(st, &picks, &found, mats, body.as_deref(), false, Some((&radii, r)), |mb, pts, all| {
+                            Ok(Some(mb.traced().then(kernel::fillet_each(&mb.body, pts, all, turn.kernel())?)))
                         })?
                     }
                     // The same blend at every copy's edges: only where the copy reads nothing from its
                     // place (no radius law start, no corner setbacks), and it must keep the radius and
                     // taper nothing, as one copy alone does not either.
                     (_, None) if each_r.is_none() && copy_blend_is_the_source(src) => {
-                        fillet_copies_together(st, &picks, &found, mats, body.as_deref(), |mb, pts| {
+                        fillet_copies_together(st, &picks, &found, mats, body.as_deref(), chain, None, |mb, pts, _| {
                             let (nb, from, used, tapered) = blend_raw(vals, src, mb, pts, r, &mut None)?;
                             Ok((used.is_none() && tapered.is_empty()).then(|| from.then(nb)))
                         })?
@@ -30207,7 +30277,8 @@ fn replay_planned(
                         // A copy is congruent to the original: the radius it was reduced to first.
                         (FeatureKind::Fillet { turn, .. }, Some(used)) => {
                             let used: Vec<f64> = idx.iter().map(|i| used.get(*i).copied().unwrap_or(r)).collect();
-                            mb.traced().then(kernel::fillet_each(&mb.body, &moved, &used, turn.kernel())?)
+                            let (pts, radii) = if chain { expand_copy_chain_radii(&mb.body, &moved, &used, r)? } else { (moved, used) };
+                            mb.traced().then(kernel::fillet_each(&mb.body, &pts, &radii, turn.kernel())?)
                         }
                         // A copy of a fillet with per-edge radii pairs each copied edge with its radius.
                         (FeatureKind::Fillet { turn, .. }, None) if each_r.is_some() => {
@@ -30228,7 +30299,8 @@ fn replay_planned(
                         // setbacks, at the copied edges (#16912): a curvature or spline fillet's
                         // copy was a constant-radius round. Its notes are the original's.
                         _ => {
-                            let (nb, from, _, _) = blend_raw(vals, &moved_blend(src, m), &mb, &moved, r, &mut None)?;
+                            let pts = if chain { kernel::tangent_chain(&mb.body, &moved)? } else { moved };
+                            let (nb, from, _, _) = blend_raw(vals, &moved_blend(src, m), &mb, &pts, r, &mut None)?;
                             // A copy blends edges the pattern's own copies made: named after the
                             // body so far.
                             from.then(nb)
@@ -35166,13 +35238,7 @@ fn eval_feature_kind(
             // The kernel blends exactly the edges given: the feature adds each one's tangent
             // chain when it asks for it. A variable or spline round is given its picked edges
             // and takes each one's chain itself, the law along the whole chain (`law_by_law`).
-            let chain = match &f.kind {
-                FeatureKind::Fillet { tangent_chain, style, .. } => {
-                    *tangent_chain && !matches!(style, crate::FilletStyle::Variable { .. } | crate::FilletStyle::Spline { .. })
-                }
-                FeatureKind::Chamfer { tangent_chain, .. } => *tangent_chain,
-                _ => false,
-            };
+            let chain = blend_follows_tangent_chain(&f.kind);
             let mut picks: Vec<(usize, Vec<Vec3>)> = Vec::with_capacity(groups.len());
             // Per-edge radii: each resolved edge point, on its body, keyed (exactly) to its pick and
             // radius. The smooth-edge filter below only drops picks, so the keys survive it.
@@ -39371,6 +39437,34 @@ mod named_face_lookup_tests {
         assert!(
             removed_no_chain > one_bore_removed + 1.0 && removed_no_chain < want_chamfer_removed - 5.0,
             "tangent_chain: false should blend only 1 arc per split copy (between {one_bore_removed:.3} and {want_chamfer_removed:.3} mm^3), got {removed_no_chain:.3} mm^3"
+        );
+
+        // Mirror also replays blends through the same path: mirroring bore 1's chamfer onto
+        // split bore 2 across x = 12.5 must chamfer both bores completely.
+        let mut mirror_doc = base_doc.clone();
+        let chamfer_kind: FeatureKind = serde_json::from_value(serde_json::json!({
+            "type": "chamfer",
+            "edges": [[-10.0, 0.0, 10.0]],
+            "distance": "1",
+            "tangent_chain": true,
+        }))
+        .unwrap();
+        let chamfer_id = mirror_doc.add_feature(chamfer_kind, Some("RimChamfer")).unwrap();
+        let mirror_kind: FeatureKind = serde_json::from_value(serde_json::json!({
+            "type": "mirror",
+            "features": [chamfer_id],
+            "plane": {"type": "offset", "base": {"type": "origin", "name": "YZ"}, "distance": "12.5"},
+        }))
+        .unwrap();
+        mirror_doc.add_feature(mirror_kind, Some("MirrorChamfer")).unwrap();
+        let mut m_mirror = Model::new();
+        m_mirror.evaluate(&mirror_doc);
+        assert!(errs(&m_mirror).is_empty(), "mirror: {:?}", errs(&m_mirror));
+        let mirror_removed = base_vol - kernel::measure(&m_mirror.state().bodies[0].body).unwrap().volume;
+        let two_bores_removed = 2.0 * one_bore_removed;
+        assert!(
+            (mirror_removed - two_bores_removed).abs() < 0.05,
+            "mirror: expected full 2-bore chamfer removing {two_bores_removed:.3} mm^3, got {mirror_removed:.3} mm^3"
         );
     }
 
