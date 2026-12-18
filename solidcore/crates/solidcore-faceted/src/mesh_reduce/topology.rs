@@ -555,18 +555,31 @@ impl EdgeUses {
     /// The uses of edge `key` by facets other than `face`: how many, and the
     /// record of the last one seen.
     fn others(&self, key: u64, face: usize) -> (usize, Option<usize>) {
+        self.other_uses(key, face)
+            .fold((0, None), |(count, _), record| (count + 1, Some(record.1)))
+    }
+
+    /// Like `others`, but stops at the second use: a caller that only asks
+    /// whether there are none or exactly one reads at most two records, however
+    /// many identical zero-area facets crowd the edge.
+    fn up_to_two_others(&self, key: u64, face: usize) -> (usize, Option<usize>) {
+        self.other_uses(key, face)
+            .take(2)
+            .fold((0, None), |(count, _), record| (count + 1, Some(record.1)))
+    }
+
+    fn other_uses(&self, key: u64, face: usize) -> impl Iterator<Item = &(u64, usize)> + '_ {
         let start = self.base.partition_point(|record| record.0 < key);
         let base = self
             .base
             .get(start..)
             .unwrap_or_default()
             .iter()
-            .take_while(|record| record.0 == key)
-            .filter(|record| !self.removed.contains(record));
+            .take_while(move |record| record.0 == key)
+            .filter(move |record| !self.removed.contains(record));
         let added = self.added.range((key, 0)..=(key, usize::MAX));
         base.chain(added)
-            .filter(|record| record.1 >> 1 != face)
-            .fold((0, None), |(count, _), record| (count + 1, Some(record.1)))
+            .filter(move |record| record.1 >> 1 != face)
     }
 
     fn replace(&mut self, old: [(u64, usize); 3], new: [(u64, usize); 3]) {
@@ -648,7 +661,7 @@ fn split_seal(
     let [pm, pa, pb] = [point(m)?, point(a)?, point(b)?];
     let paired = |from: u32, to: u32| {
         let (key, direction) = edge_key(from, to);
-        match uses.others(key, face) {
+        match uses.up_to_two_others(key, face) {
             (1, Some(record)) if record & 1 != direction => Some(record >> 1),
             _ => None,
         }
@@ -662,7 +675,7 @@ fn split_seal(
     let other = triangle_at(indices, neighbour)?;
     let start = (0..3).find(|&j| other.get(j) == Some(&b) && other.get((j + 1) % 3) == Some(&a))?;
     let d = *other.get((start + 2) % 3)?;
-    if d == m || uses.others(edge_key(d, m).0, usize::MAX).0 != 0 {
+    if d == m || uses.up_to_two_others(edge_key(d, m).0, usize::MAX).0 != 0 {
         return None;
     }
     // m is strictly inside a-b, so the widest axis of a-b has a nonzero span.
@@ -757,6 +770,32 @@ fn retile_split_seals(
             start,
             t,
         } = seal;
+        // m is on a-b: its shading normal is the neighbour's, interpolated
+        // there. Weighting each end keeps it finite for finite ends of opposite
+        // sign; a seal whose interpolated normal still overflows is left to the
+        // refusal rather than given an invented one.
+        let corners = match normals.as_deref() {
+            Some(normals) => {
+                let corner = |j: usize| {
+                    neighbour
+                        .checked_mul(3)
+                        .and_then(|n| n.checked_add((start + j) % 3))
+                        .and_then(|n| normals.get(n))
+                        .copied()
+                        .ok_or_else(|| invalid("invalid corner normals"))
+                };
+                let (nb, na, nd) = (corner(0)?, corner(1)?, corner(2)?);
+                let [ax, ay, az] = na;
+                let [bx, by, bz] = nb;
+                let s = 1.0 - t;
+                let nm = [ax * s + bx * t, ay * s + by * t, az * s + bz * t];
+                if nm.iter().any(|x| !x.is_finite()) {
+                    continue;
+                }
+                Some([[na, nd, nm], [nd, nb, nm]])
+            }
+            None => None,
+        };
         let sliver = triangle_at(indices, face).ok_or_else(|| invariant("missing seal"))?;
         let old = triangle_at(indices, neighbour).ok_or_else(|| invariant("missing neighbour"))?;
         let (cut, piece) = ([a, d, m], [d, b, m]);
@@ -771,21 +810,10 @@ fn retile_split_seals(
                 *d = s;
             }
         }
-        if let Some(normals) = normals.as_deref_mut() {
-            let corner = |j: usize| {
-                neighbour
-                    .checked_mul(3)
-                    .and_then(|n| n.checked_add((start + j) % 3))
-                    .and_then(|n| normals.get(n))
-                    .copied()
-                    .ok_or_else(|| invalid("invalid corner normals"))
-            };
-            let (nb, na, nd) = (corner(0)?, corner(1)?, corner(2)?);
-            // m is on a-b: its shading normal is the neighbour's, interpolated there.
-            let [ax, ay, az] = na;
-            let [bx, by, bz] = nb;
-            let nm = [ax + (bx - ax) * t, ay + (by - ay) * t, az + (bz - az) * t];
-            for (slot, values) in [(neighbour, [na, nd, nm]), (face, [nd, nb, nm])] {
+        if let (Some(normals), Some([cut_normals, piece_normals])) =
+            (normals.as_deref_mut(), corners)
+        {
+            for (slot, values) in [(neighbour, cut_normals), (face, piece_normals)] {
                 let first = slot
                     .checked_mul(3)
                     .ok_or_else(|| invariant("invalid retiled slot"))?;
@@ -810,8 +838,10 @@ fn retile_split_seals(
             .ok_or_else(|| invariant("invalid retiled slot"))? = true;
         retiled += 1;
         // A seal across b-m or m-a may now have the retained partner it lacked.
-        for (from, to) in [(b, m), (m, a)] {
-            if let (_, Some(record)) = uses.others(edge_key(from, to).0, face) {
+        // Each edge's new use is excluded by its owner: the piece in `face`
+        // holds b-m, the cut in `neighbour` holds m-a.
+        for (from, to, owner) in [(b, m, face), (m, a, neighbour)] {
+            if let (_, Some(record)) = uses.others(edge_key(from, to).0, owner) {
                 let other = record >> 1;
                 if !retained.get(other).copied().unwrap_or(true) {
                     queue

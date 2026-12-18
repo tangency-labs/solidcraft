@@ -1343,6 +1343,77 @@ mod tests {
     }
 
     #[test]
+    fn chained_seal_listed_before_the_seal_it_waits_for_is_still_retiled() {
+        let positions = [
+            [0., 0., 0.],
+            [2., 0., 0.],
+            [0., 2., 0.],
+            [0., 0., 2.],
+            [1., 0., 0.],
+            [0.5, 0., 0.],
+        ];
+        // The side face splits edge 0-1 at 4 and 5. The seal (0, 4, 5) comes
+        // first, but its long edge 0-4 is paired only with the other seal
+        // (0, 1, 4), so it waits. Once (0, 1, 4) cuts the underside (1, 0, 2)
+        // at 4, the cut (0, 2, 4) holds 4-0 and must hand (0, 4, 5) its
+        // neighbour, which it then cuts at 5 into (0, 2, 5) and (2, 4, 5).
+        let indices = [
+            0, 2, 1, 0, 5, 3, 5, 4, 3, 4, 1, 3, 0, 3, 2, 1, 2, 3, 0, 4, 5, 0, 1, 4,
+        ];
+        let sealed =
+            topology::validate_with_cancel(&indices, &positions, None, &mut || false).unwrap();
+        assert!(sealed.closed);
+        assert_eq!(sealed.triangles, 8);
+        assert_eq!(
+            sealed.retiled.unwrap().0,
+            [0, 2, 5, 0, 5, 3, 5, 4, 3, 4, 1, 3, 0, 3, 2, 1, 2, 3, 2, 4, 5, 2, 1, 4]
+        );
+        let result = reduce_mesh(&positions, &indices, None, 8).unwrap();
+        assert!(result.closed);
+        assert_eq!(result.removed_degenerate_triangles, 2);
+        assert!((volume(&result.positions, &result.indices) - 8.0 / 6.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn retiled_corner_normal_stays_finite_between_extreme_opposite_normals() {
+        let positions = [
+            [0., 0., 0.],
+            [2., 0., 0.],
+            [0., 2., 0.],
+            [0., 0., 2.],
+            [1., 0., 0.],
+        ];
+        let indices = [0, 2, 1, 0, 4, 3, 4, 1, 3, 0, 3, 2, 1, 2, 3, 0, 1, 4];
+        // The underside's corners at 0 and 1 carry finite normals whose
+        // difference overflows. The sliver's middle vertex 4 is halfway along
+        // 0-1, so its interpolated normal is their mean, [0, 0, 1].
+        let mut normals = vec![[0., 0., -1.]; indices.len()];
+        normals[0] = [f64::MAX, 0., 1.];
+        normals[2] = [-f64::MAX, 0., 1.];
+        let sealed = topology::validate_with_cancel(
+            &indices,
+            &positions,
+            Some(normals.as_slice()),
+            &mut || false,
+        )
+        .unwrap();
+        assert!(sealed.closed);
+        let retiled = sealed.retiled.unwrap().1.unwrap();
+        assert_eq!(
+            retiled[..3],
+            [[f64::MAX, 0., 1.], [0., 0., -1.], [0., 0., 1.]]
+        );
+        assert_eq!(
+            retiled[15..],
+            [[0., 0., -1.], [-f64::MAX, 0., 1.], [0., 0., 1.]]
+        );
+        let result = reduce_mesh(&positions, &indices, Some(normals.as_slice()), 6).unwrap();
+        assert!(result.closed);
+        let normals = result.corner_normals.unwrap();
+        assert!(normals.iter().flatten().all(|x| x.is_finite()));
+    }
+
+    #[test]
     fn chained_zero_area_flaps_on_an_open_grid_are_removed() {
         let (mut positions, mut indices) = grid(4);
         let clean = reduce_mesh(&positions, &indices, None, 9).unwrap();
