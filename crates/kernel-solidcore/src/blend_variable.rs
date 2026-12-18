@@ -513,6 +513,23 @@ mod tests {
     }
 
     #[test]
+    fn variable_chamfer_allows_a_distant_through_hole() {
+        let block = box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let hole = crate::cylinder(Vec3::new(3.0, 10.0, -1.0), Vec3::Z, 2.0, 32.0).unwrap();
+        let body = crate::boolean(&block, &hole, crate::BoolOp::Cut).unwrap().unwrap();
+        let at = Vec3::new(10.0, 10.0, 30.0);
+        let start = Vec3::new(10.0, 0.0, 30.0);
+        let initial = 6000.0 - 120.0 * std::f64::consts::PI;
+
+        for (profile, removed) in [(vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)], 10.0), (vec![(0.0, 2.0, 1.0), (1.0, 6.0, 3.0)], 260.0 / 3.0)] {
+            let result = chamfer_variable_two_distances(&body, at, start, &profile, &VariableChamferOptions::default())
+                .unwrap_or_else(|error| panic!("profile {profile:?}: {error}"));
+            let volume = measure(&result).unwrap().volume;
+            assert!((volume - (initial - removed)).abs() < 0.01, "measured {volume}; expected {}", initial - removed);
+        }
+    }
+
+    #[test]
     fn variable_chamfer_keeps_peak_and_valley_stations() {
         let body = box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
         let at = Vec3::new(10.0, 10.0, 30.0);

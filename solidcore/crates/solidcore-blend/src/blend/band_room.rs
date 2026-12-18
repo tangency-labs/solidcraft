@@ -46,6 +46,7 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::math::{gamma, CPoint, NOW, NOZ};
 use crate::nurbs::srf_basic::Surface as Net;
+use crate::query::api_queries::{edge_bounding_box, face_bounding_box};
 use crate::surface::implicit::{lies_on, Implicit};
 use crate::surface::plane::Plane;
 use crate::surface::surface::{Surface, SurfaceKind};
@@ -540,10 +541,9 @@ impl EdgeBand {
 /// The two straight rails are then coplanar: their start chord is parallel to their end chord.
 /// The plane is directed towards the edge being removed and bounded to cover the body.
 ///
-/// The subset is a straight, convex edge of a polyhedral solid with square, three-face ends.
-/// All vertices except the chosen edge's endpoints must be strictly on the kept side. On planar
-/// faces with only straight boundary edges this proves the plane cannot cut another corner or
-/// cross a face not incident on the selected edge or either end.
+/// The subset is a straight, convex edge with square, three-face ends. Faces and edges whose
+/// bounds overlap the chamfer cut region must be planar and straight, respectively. All vertices
+/// except the chosen edge's endpoints must be strictly on the kept side.
 ///
 /// # Errors
 /// [`SolidError::Unsupported`] if the geometric preconditions do not hold; invalid input for
@@ -573,7 +573,7 @@ pub fn planar_chamfer_cutter(
         ));
     }
     let (band, p, q, t, u) = chamfer_frame(k, b, edge, start, facing, flip)?;
-    let (bbox, p0, normal) = chamfer_plane_bounds(b, &band, p, q, t, u, setbacks)?;
+    let (bbox, p0, normal) = chamfer_plane_bounds(k, b, &band, p, q, t, u, setbacks)?;
     create_plane_from_bbox(k, &bbox, p0, normal, b.tolerance())?
         .ok_or_else(|| unsupported("the chamfer's plane does not cross the body"))
 }
@@ -653,6 +653,7 @@ fn chamfer_frame(
 }
 
 fn chamfer_plane_bounds(
+    k: &Kernel,
     b: &Brep,
     band: &EdgeBand,
     p: Point3,
@@ -677,7 +678,8 @@ fn chamfer_plane_bounds(
             "the setback rails do not define a resolved cut plane",
         ));
     }
-    let bbox = chamfer_polyhedral_bounds(b)?;
+    let controls = [Vec3::new(0.0, a, b0), Vec3::new(1.0, c, d)];
+    let bbox = chamfer_polyhedral_bounds(k, b, p, q, t, u, &controls, false)?;
     let run = q - p;
     let mut limit = 1.0;
     let mut limiting = None;
@@ -718,13 +720,131 @@ fn chamfer_clearance(band: &EdgeBand, entity: crate::EntityRef, scale: f64) -> S
     }
 }
 
-fn chamfer_polyhedral_bounds(b: &Brep) -> Result<Extent3d> {
+fn chamfer_cut_bounds(p: Point3, q: Point3, t: Vec3, u: Vec3, controls: &[Vec3]) -> Extent3d {
+    let run = q - p;
+    let mut bounds = Extent3d::new();
+    for control in controls {
+        let edge = p + control.x * run;
+        bounds.add_point(edge);
+        bounds.add_point(edge + control.y * t);
+        bounds.add_point(edge + control.z * u);
+    }
+    bounds
+}
+
+fn chamfer_span_overlaps_box(
+    p: Point3,
+    q: Point3,
+    t: Vec3,
+    u: Vec3,
+    span: &[Vec3],
+    target: &Extent3d,
+    tolerance: f64,
+    depth: u8,
+) -> bool {
+    let region = chamfer_cut_bounds(p, q, t, u, span);
+    if region.are_disjoint(target, tolerance) {
+        return false;
+    }
+    if depth == 0 {
+        return true;
+    }
+    match span {
+        [a, b] => {
+            let mid = 0.5 * (*a + *b);
+            chamfer_span_overlaps_box(p, q, t, u, &[*a, mid], target, tolerance, depth - 1)
+                || chamfer_span_overlaps_box(p, q, t, u, &[mid, *b], target, tolerance, depth - 1)
+        }
+        [a, b, c, d] => {
+            let (ab, bc, cd) = (0.5 * (*a + *b), 0.5 * (*b + *c), 0.5 * (*c + *d));
+            let (abc, bcd) = (0.5 * (ab + bc), 0.5 * (bc + cd));
+            let mid = 0.5 * (abc + bcd);
+            chamfer_span_overlaps_box(
+                p,
+                q,
+                t,
+                u,
+                &[*a, ab, abc, mid],
+                target,
+                tolerance,
+                depth - 1,
+            ) || chamfer_span_overlaps_box(
+                p,
+                q,
+                t,
+                u,
+                &[mid, bcd, cd, *d],
+                target,
+                tolerance,
+                depth - 1,
+            )
+        }
+        _ => true,
+    }
+}
+
+fn chamfer_region_overlaps_box(
+    p: Point3,
+    q: Point3,
+    t: Vec3,
+    u: Vec3,
+    controls: &[Vec3],
+    cubic: bool,
+    target: &Extent3d,
+    tolerance: f64,
+    depth: u8,
+) -> bool {
+    if cubic {
+        controls
+            .windows(4)
+            .step_by(3)
+            .any(|span| chamfer_span_overlaps_box(p, q, t, u, span, target, tolerance, depth))
+    } else {
+        controls
+            .windows(2)
+            .any(|span| chamfer_span_overlaps_box(p, q, t, u, span, target, tolerance, depth))
+    }
+}
+
+fn chamfer_polyhedral_bounds(
+    k: &Kernel,
+    b: &Brep,
+    p: Point3,
+    q: Point3,
+    t: Vec3,
+    u: Vec3,
+    controls: &[Vec3],
+    cubic: bool,
+) -> Result<Extent3d> {
+    let tolerance = b.tolerance();
     for &f in b.face_list() {
         if !matches!(
             b.face(f)?.surface.as_ref().map(Surface::kind),
             Some(SurfaceKind::Plane(_))
         ) {
-            return Err(unsupported("a variable chamfer needs a polyhedral body"));
+            let mut bounds = face_bounding_box(k, b, f, false)?;
+            if let Some(surface_bounds) = crate::query::face::p1::linear_face_surface_box(k, b, f)?
+            {
+                bounds = bounds.union(&surface_bounds);
+            }
+            if chamfer_region_overlaps_box(p, q, t, u, controls, cubic, &bounds, tolerance, 8) {
+                let tight_bounds = face_bounding_box(k, b, f, true)?;
+                if chamfer_region_overlaps_box(
+                    p,
+                    q,
+                    t,
+                    u,
+                    controls,
+                    cubic,
+                    &tight_bounds,
+                    tolerance,
+                    8,
+                ) {
+                    return Err(unsupported(
+                        "curved face bounds overlap the chamfer cut region",
+                    ));
+                }
+            }
         }
     }
     for &e in b.edge_list() {
@@ -732,18 +852,57 @@ fn chamfer_polyhedral_bounds(b: &Brep) -> Result<Extent3d> {
             b.edge(e)?.curve.as_ref().map(Curve::kind),
             Some(CurveKind::Line(_))
         ) {
-            return Err(unsupported("a variable chamfer needs a polyhedral body"));
+            let bounds = edge_bounding_box(k, b, e, false)?;
+            if chamfer_region_overlaps_box(p, q, t, u, controls, cubic, &bounds, tolerance, 8) {
+                let tight_bounds = edge_bounding_box(k, b, e, true)?;
+                if chamfer_region_overlaps_box(
+                    p,
+                    q,
+                    t,
+                    u,
+                    controls,
+                    cubic,
+                    &tight_bounds,
+                    tolerance,
+                    8,
+                ) {
+                    return Err(unsupported(
+                        "curved edge bounds overlap the chamfer cut region",
+                    ));
+                }
+            }
         }
     }
-    let mut bbox = Extent3d::new();
+    let mut bounds = Extent3d::new();
     for v in brep::vertices(b, None)? {
-        bbox.add_point(b.vertex(v)?.point);
+        bounds.add_point(b.vertex(v)?.point);
     }
-    Ok(bbox)
+    for &f in b.face_list() {
+        if !matches!(
+            b.face(f)?.surface.as_ref().map(Surface::kind),
+            Some(SurfaceKind::Plane(_))
+        ) {
+            bounds = bounds.union(&face_bounding_box(k, b, f, false)?);
+            if let Some(surface_bounds) = crate::query::face::p1::linear_face_surface_box(k, b, f)?
+            {
+                bounds = bounds.union(&surface_bounds);
+            }
+        }
+    }
+    for &e in b.edge_list() {
+        if !matches!(
+            b.edge(e)?.curve.as_ref().map(Curve::kind),
+            Some(CurveKind::Line(_))
+        ) {
+            bounds = bounds.union(&edge_bounding_box(k, b, e, false)?);
+        }
+    }
+    Ok(bounds)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn chamfer_sheet_bounds(
+    k: &Kernel,
     b: &Brep,
     band: &EdgeBand,
     p: Point3,
@@ -753,7 +912,7 @@ fn chamfer_sheet_bounds(
     controls: &[Vec3],
     cubic: bool,
 ) -> Result<Extent3d> {
-    let bounds = chamfer_polyhedral_bounds(b)?;
+    let bounds = chamfer_polyhedral_bounds(k, b, p, q, t, u, controls, cubic)?;
     let run = q - p;
     let angle = t.dot(u);
     let gram = 1.0 - angle * angle;
@@ -775,6 +934,12 @@ fn chamfer_sheet_bounds(
         controls.windows(2).step_by(1)
     };
     for &e in b.edge_list() {
+        if !matches!(
+            b.edge(e)?.curve.as_ref().map(Curve::kind),
+            Some(CurveKind::Line(_))
+        ) {
+            continue;
+        }
         let vertices = edge::vertices(b, e, None)?;
         let [Some(a), Some(z)] = vertices.as_slice() else {
             return Err(unsupported(
@@ -919,7 +1084,7 @@ pub fn variable_chamfer_sheet(
     }
     let axis = (*b0 * u - *a * t).unitize()?;
     let (controls, knots) = chamfer_controls(profile, over, smooth)?;
-    let bounds = chamfer_sheet_bounds(b, &band, p, q, t, u, &controls, !knots.is_empty())?;
+    let bounds = chamfer_sheet_bounds(k, b, &band, p, q, t, u, &controls, !knots.is_empty())?;
     let outward = run.cross(axis);
     let outward = if outward.dot(t) > 0.0 {
         -outward
@@ -1045,7 +1210,7 @@ fn independent_chamfer_sheet(
     for &c in &controls {
         min_chord = min_chord.min((c.z * u - c.y * t).dot(across));
     }
-    let bounds = chamfer_sheet_bounds(b, band, p, q, t, u, &controls, !knots.is_empty())?;
+    let bounds = chamfer_sheet_bounds(k, b, band, p, q, t, u, &controls, !knots.is_empty())?;
     let tol = b.tolerance();
     let width = 2.0 * bounds.max_distance_to_point(p);
     let extension = width / min_chord;

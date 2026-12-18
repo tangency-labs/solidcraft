@@ -443,8 +443,9 @@ For example, 1 mm at both ends and 3 mm at 50% makes the chamfer widest at the m
 The distances change linearly between points by default. Turn on **Smooth** for a cubic
 curve that still goes through every point and keeps the distances positive between them.
 Choose **Two Distances** to set each side independently. The chamfer uses the full edge,
-which must have square ends. Zero
-distances are not supported. In `solid.chamfer`, omit `start_offset` and
+which must have square ends. Faces and edges whose bounds overlap the chamfer cut region must
+be planar and straight, respectively; holes, rounds and other curved geometry elsewhere on the
+body are allowed. Zero distances are not supported. In `solid.chamfer`, omit `start_offset` and
 `end_offset` or set them to zero; omit the unsupported `transition_length`.
 
 **Continuity** in the Fillet dialog controls how the round meets the adjacent faces.
