@@ -18,7 +18,8 @@
 //!   sides both read a coordinate, a field named `x`, `y` or `z` (`a.x - b.x`, `u.y * v.z`);
 //! - array arithmetic, `arrays`: a `+`, `-`, `*` or `/` (or its assignment form) on array data,
 //!   an indexed element (`a[i]`) or an element an iterator adaptor's closure is given
-//!   (`.map(|(x, y)| ..)`, `.fold(..)`, [`ELEMENT_CLOSURES`]), where both sides read such data
+//!   on data a method chain iterates (`a.iter().zip(b).map(|(x, y)| ..)`, [`ELEMENT_CLOSURES`],
+//!   [`ITERATORS`]; an `Option`'s `.map` is not), where both sides read such data
 //!   (`a[i] - b[i]`, `a[i] * t + b[i] * s`, `(t - u[i]) / (u[i + p] - u[i])`). Spline maths on
 //!   coefficient arrays (knot insertion, #32372) passed the coordinate checks unseen. One side
 //!   alone with a plain number (`w[i] * 0.5`, `x * k`) is not graded: by name it is as often
@@ -214,6 +215,22 @@ fn reads_array(e: &syn::Expr, elements: &[BTreeSet<String>]) -> bool {
     let mut seen = Seen(false, elements);
     seen.visit_expr(e);
     seen.0
+}
+
+/// The methods that start iterating data (`a.iter()`, `pts.windows(2)`, `a.iter().zip(b)`).
+const ITERATORS: &[&str] = &["iter", "into_iter", "iter_mut", "par_iter", "windows", "chunks", "chunks_exact", "array_windows", "zip"];
+
+/// Whether `e` is a method chain that iterates data ([`ITERATORS`] somewhere along it): an
+/// `Option`'s `.map(|v| ..)` is not one.
+fn iterates(e: &syn::Expr) -> bool {
+    let mut e = e;
+    while let syn::Expr::MethodCall(m) = e {
+        if ITERATORS.contains(&m.method.to_string().as_str()) {
+            return true;
+        }
+        e = &m.receiver;
+    }
+    false
 }
 
 /// The names a closure parameter pattern binds (`x`, `(a, b)`, `&p`).
@@ -524,7 +541,7 @@ impl<'ast> Visit<'ast> for Finder {
                 _ => {}
             }
         }
-        if !ELEMENT_CLOSURES.contains(&name.as_str()) {
+        if !ELEMENT_CLOSURES.contains(&name.as_str()) || !iterates(&e.receiver) {
             visit::visit_expr_method_call(self, e);
             return;
         }
@@ -848,6 +865,7 @@ mod tests {
             fn offsets(o: &[usize], n: usize) -> usize { o[n] + 1 + o.len() }
             fn tally(v: &[u32]) -> u32 { v.iter().map(|x| x + 1).sum() }
             fn layout(w: f64, h: f64) -> f64 { w * 0.5 + h }
+            fn shift(o: Option<P>, r: R) -> Option<R> { o.map(|item| r.min + (item.drawn - item.target)) }
             "#,
         )
         .unwrap();
@@ -858,6 +876,7 @@ mod tests {
         assert!(!s.contains_key("scale"), "one element with plain numbers is not graded");
         assert!(!s.contains_key("offsets") && !s.contains_key("tally"), "integer index arithmetic is not graded");
         assert!(!s.contains_key("layout"), "plain scalars without array data are not graded");
+        assert!(!s.contains_key("shift"), "an Option's map gives no array elements");
     }
 
     /// A kind of operation the base's ledger grades nowhere joins the ledger as its baseline:
