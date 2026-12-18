@@ -38,6 +38,11 @@ macro_rules! unpaged_preferences {
             /// The local appearance library the Appearance panel loads whenever it opens (#20361); empty:
             /// none, the panel opens with no library, as it always has. Set by the panel's own checkbox.
             appearance_library: String = String::new();
+            /// Automatically hide a sketch when a feature consumes it (Extrude, Revolve, Hole at
+            /// sketch points, sheet metal flanges, etc.; on by default, matching existing
+            /// behaviour). Set by the Hide sketch option in feature tool dialogs and remembered
+            /// across sessions; no Preferences page shows or resets it (#23256).
+            auto_hide_sketches: bool = true;
             /// The programs the user added to the slicer list, newest first.
             custom_slicers: Vec<String> = Vec::new();
             /// Imported theme files (`theme_files`), kept here so they also work in the browser.
@@ -140,6 +145,8 @@ macro_rules! unpaged_preferences {
             /// Send to Slicer: the format last sent to each slicer, by its key in the slicer list (`3mf`,
             /// `stl` or `step`). A slicer that is not in it starts from its own default, 3MF for most.
             send_formats: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+            /// Send to Slicer and EasyPrint: the last quality (`standard`, `fine` or `finest`, #23257).
+            send_mesh_quality: String = "standard".into();
             /// Send to Slicer: the last slicer used (an installed slicer's id or a program path).
             send_slicer: String = String::new();
             /// A shape's shortcut (C, R, ...) starts the tool the menu lists it next to (#22247). A mode of
