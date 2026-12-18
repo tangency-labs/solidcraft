@@ -35913,14 +35913,27 @@ fn eval_feature_kind(
                 Some((positions, triangles)) => (positions.as_slice(), triangles.as_slice()),
                 None => (positions, triangles),
             };
+            // An open mesh refused with the repair off names the option that closes it (T-3005):
+            // the refusal alone counted the open edges, and users converted the same mesh again.
+            let open_hint = |error: DocError| {
+                if *repair || source.body.is_closed_mesh() {
+                    return error;
+                }
+                const HINT: &str = "; turn on Repair mesh first (under Options), which fills holes and drops repeated facets, then convert again";
+                match error {
+                    DocError::Invalid(why) => DocError::Invalid(why + HINT),
+                    DocError::Kernel(kernel::KernelError::Invalid(why)) => DocError::Kernel(kernel::KernelError::Invalid(why + HINT)),
+                    other => other,
+                }
+            };
             let converted = match method {
                 crate::MeshConvertMethod::Standard => {
-                    let (converted, kind) = reconstruct_mesh(positions, triangles, tolerance)?;
+                    let (converted, kind) = reconstruct_mesh(positions, triangles, tolerance).map_err(open_hint)?;
                     let converted = converted.with_color(source.body.color());
                     crate::lineage::reconstructed_tool(converted, positions, triangles, tolerance, kind)
                 }
                 crate::MeshConvertMethod::Reconstruct => {
-                    let made = crate::mesh_reconstruct::reconstruct(positions, triangles, tolerance)?;
+                    let made = crate::mesh_reconstruct::reconstruct(positions, triangles, tolerance).map_err(DocError::from).map_err(open_hint)?;
                     if made.facet_faces > 0 {
                         *warning = Some(format!(
                             "{} faces on planes, cylinders, cones, spheres or tori; {} faces left as the mesh's facets, which no primitive holds within {} mm",

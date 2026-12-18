@@ -482,6 +482,22 @@ fn repair_mesh_first_converts_a_damaged_mesh_that_is_refused_without_it() {
     assert!(s.model.state().body("Mesh").unwrap().body.is_mesh());
 }
 
+/// T-3005: an open mesh refused with Repair mesh first off names that option, by either method,
+/// since it is what closes the mesh and drops repeated facets; the refusal itself is kept. With the option on
+/// the same mesh converts, so the hint points at a step that works.
+#[test]
+fn an_open_mesh_refused_without_repair_names_repair_mesh_first() {
+    let mut s = damaged_box();
+    for method in ["standard", "reconstruct"] {
+        let refused = s.execute("mesh.convert", &json!({"body": "Mesh", "method": method})).unwrap_err().to_string();
+        let hint = "; turn on Repair mesh first (under Options), which fills holes and drops repeated facets, then convert again";
+        let why = refused.strip_suffix(hint).unwrap_or_else(|| panic!("{method}: the hint ends the refusal: {refused}"));
+        assert!(why.contains("edge"), "the refusal's own reason is kept, {method}: {refused}");
+    }
+    run(&mut s, "mesh.convert", json!({"body": "Mesh", "repair": true}));
+    assert!(!s.model.state().body("Mesh").unwrap().body.is_mesh(), "the hint's step converts the mesh");
+}
+
 /// Repair mesh first and the Reconstruct method together: the damaged box is repaired, then
 /// rebuilt on its six planes, and both options are saved and replay after a cold reopen.
 #[test]
