@@ -31,6 +31,8 @@ fn dimension(kind: DimensionKind, offset_mm: f64, text: TextPlace) -> Dimension 
         override_text: None,
         text_height: None,
         text_gap_mm: None,
+        text_along: None,
+        text_line: None,
         length_format: None,
         first_end: None,
         second_end: None,
@@ -1895,6 +1897,97 @@ fn a_dimensions_text_gap_moves_its_text_and_never_its_extension_lines() {
     assert_eq!(near.layout.painted_dimension_lines, far.layout.painted_dimension_lines);
     let (a, b) = (near.layout.text_boxes[0], far.layout.text_boxes[0]);
     assert!(a.iter().zip(&b).all(|(p, q)| close(q.x, p.x) && close(q.y, p.y + 4.0)), "4 mm higher: {a:?} {b:?}");
+}
+
+/// The centre of `on`'s first text box on the sheet.
+fn text_centre(on: &OnPaper) -> Vec2 {
+    on.layout.text_boxes[0].iter().fold(Vec2::ZERO, |sum, p| sum + *p) * 0.25
+}
+
+/// A dimension's own choice of text above or in its line draws as the standard that sets it so
+/// draws it, either way round; with no choice it follows its standard (#27222).
+#[test]
+fn a_dimensions_text_line_overrides_its_standard() {
+    use solidcraft_doc::drawing::dimension::TextLine;
+    let r = read(&[[0.0, 0.0], [40.0, 0.0]], "40.00");
+    let plain = dimension(length(LinearDirection::Horizontal), 10.0, TextPlace::Centred);
+    for (line, as_standard, other) in [
+        (TextLine::Above, TextDirection::Aligned, TextDirection::Unidirectional),
+        (TextLine::InLine, TextDirection::Unidirectional, TextDirection::Aligned),
+    ] {
+        let own = Dimension { text_line: Some(line), ..plain.clone() };
+        let want = laid_as(&plain, &r, &view_at("1:1"), 0.0, as_standard).unwrap();
+        for rotation in [0.0, 90.0] {
+            let want = laid_as(&plain, &r, &view_at("1:1"), rotation, as_standard).unwrap();
+            let got = laid_as(&own, &r, &view_at("1:1"), rotation, other).unwrap();
+            assert_eq!((got.group, got.layout), (want.group, want.layout), "{line:?} at {rotation}");
+        }
+        assert_eq!(laid_as(&own, &r, &view_at("1:1"), 0.0, as_standard).unwrap().layout, want.layout, "{line:?} as its standard");
+    }
+}
+
+/// A text near or beyond an end of its line stands by the end the sheet shows on the left or the
+/// right, on a level line and an upright one and on a view turned any quarter turn: on an upright
+/// line the lower end is the left. A dragged text keeps its own place (#27222).
+#[test]
+fn a_dimensions_text_stands_by_the_end_it_chooses() {
+    use solidcraft_doc::drawing::dimension::TextAlong;
+    // Aligned, so the line measures its 40 mm whichever way the view turns it.
+    let with = |along, text| Dimension { text_along: Some(along), ..dimension(length(LinearDirection::Aligned), 10.0, text) };
+    // The read points are the sheet's: a level line, and an upright one.
+    for (points, upright) in [([[0.0, 0.0], [40.0, 0.0]], false), ([[0.0, 0.0], [0.0, 40.0]], true)] {
+        let r = read(&points, "40.00");
+        // Along the sheet's x for a level line, its y for an upright one.
+        let along = |p: Vec2| if upright { p.y } else { p.x };
+        for direction in [TextDirection::Aligned, TextDirection::Unidirectional] {
+            for rotation in [0.0, 180.0, 90.0, 270.0] {
+                let middle = text_centre(
+                    &laid_as(&dimension(length(LinearDirection::Aligned), 10.0, TextPlace::Centred), &r, &view_at("1:1"), rotation, direction)
+                        .unwrap(),
+                );
+                for (choice, left) in
+                    [(TextAlong::NearLeft, true), (TextAlong::BeyondLeft, true), (TextAlong::NearRight, false), (TextAlong::BeyondRight, false)]
+                {
+                    let at = text_centre(&laid_as(&with(choice, TextPlace::Centred), &r, &view_at("1:1"), rotation, direction).unwrap());
+                    let by = along(at) - along(middle);
+                    assert!(
+                        if left { by < -5.0 } else { by > 5.0 },
+                        "{choice:?} at {rotation} {direction:?}, upright {upright}: {at:?} from {middle:?}"
+                    );
+                }
+                // Beyond stands past the end: further from the middle than half the 40 mm line.
+                let beyond =
+                    text_centre(&laid_as(&with(TextAlong::BeyondLeft, TextPlace::Centred), &r, &view_at("1:1"), rotation, direction).unwrap());
+                assert!(along(middle) - along(beyond) > 20.0, "beyond at {rotation} {direction:?}, upright {upright}: {beyond:?}");
+            }
+        }
+    }
+    let r = read(&[[0.0, 0.0], [40.0, 0.0]], "40.00");
+    let dragged = dimension(length(LinearDirection::Horizontal), 10.0, TextPlace::At([30.0, 10.0]));
+    let a = laid(&dragged, &r, &view_at("1:1")).unwrap();
+    let b = laid(&with(TextAlong::NearLeft, TextPlace::At([30.0, 10.0])), &r, &view_at("1:1")).unwrap();
+    assert_eq!(a.layout, b.layout, "a dragged text keeps its own place");
+}
+
+/// An angle's text near or beyond an end of its arc stands by its counter-clockwise end for the
+/// left, as the arc is seen from its vertex, and by the clockwise end for the right (#27222).
+#[test]
+fn an_angles_text_stands_by_the_end_it_chooses() {
+    use solidcraft_doc::drawing::dimension::TextAlong;
+    let (kind, points, text) = gap_cases().swap_remove(1);
+    let r = read(&points, text);
+    // The 45° angle opens from the x axis: its counter-clockwise end at 45°.
+    let angle_of = |along: Option<TextAlong>| {
+        let d = Dimension { text_along: along, ..dimension(kind.clone(), 50.0, TextPlace::Centred) };
+        let at = text_centre(&laid(&d, &r, &view_at("1:1")).unwrap());
+        at.y.det_atan2(at.x).to_degrees()
+    };
+    let middle = angle_of(None);
+    assert!((middle - 22.5).abs() < 1.0, "{middle}");
+    assert!(angle_of(Some(TextAlong::NearLeft)) > middle + 3.0 && angle_of(Some(TextAlong::NearLeft)) < 45.0);
+    assert!(angle_of(Some(TextAlong::NearRight)) < middle - 3.0 && angle_of(Some(TextAlong::NearRight)) > 0.0);
+    assert!(angle_of(Some(TextAlong::BeyondLeft)) > 45.0, "past the 45° ray");
+    assert!(angle_of(Some(TextAlong::BeyondRight)) < 0.0, "below the x axis");
 }
 
 /// A dimension's text `template` as the drawing shows it, `number` for `{value}`: a GD&T symbol's

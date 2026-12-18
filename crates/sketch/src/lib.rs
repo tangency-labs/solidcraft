@@ -86,6 +86,7 @@ pub use curves::spline_polyline;
 pub use curves::spline_polyline_mode;
 pub use curves::spline_polyline_with_handles;
 pub use decompose::Budget;
+pub use dims::DimEnd;
 pub use dims::DimFrame;
 pub use dims::DimLayout;
 pub use dims::DimSizes;

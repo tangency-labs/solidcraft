@@ -170,6 +170,8 @@ impl Fixture {
             from_model: None,
             text_height: None,
             text_gap_mm: None,
+            text_along: None,
+            text_line: None,
             length_format: None,
             first_end: None,
             second_end: None,

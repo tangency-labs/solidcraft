@@ -594,6 +594,59 @@ fn an_edit_sets_a_dimensions_text_gap_and_refuses_one_out_of_range() {
     assert_eq!(gap(&mut s), None, "null keeps the usual gap again");
 }
 
+/// Where a dimension's text sits along its line and whether above or in it (#27222) are set in one
+/// edit and one undo step, kept through a save and reopen, and taken off by `null`. A place along
+/// its line puts a text with a place of its own back on its line; a place of its own takes it off,
+/// and asking for both at once is refused. An angle takes a place along its arc but not a line, a
+/// radius neither, and a word this build doesn't know is refused; the drawing stays as it was.
+#[test]
+fn an_edit_sets_where_a_dimensions_text_sits() {
+    let (mut s, view) = front_view();
+    let drawing = s.drawing("test").unwrap().id;
+    let id = add(&mut s, view, json!({"length": {"edge": [40, 0, 30]}}))["dimension"].clone();
+    let record = |s: &mut Session| run(s, INSPECT, json!({"dimension": id}))["record"].clone();
+    let saved = record(&mut s);
+    assert_eq!((saved.get("text_along"), saved.get("text_line")), (None, None), "a new dimension saves no keys");
+    let steps = s.undo.len();
+    let changed = edit(&mut s, &id, json!({"text_along": "beyond_right", "text_line": "in_line"}))["changed"].clone();
+    assert_eq!(changed, json!(["text_along", "text_line"]));
+    let now = record(&mut s);
+    assert_eq!((s.undo.len(), &now["text_along"], &now["text_line"]), (steps + 1, &json!("beyond_right"), &json!("in_line")), "one undo step");
+    let mut opened = reopened(&mut s, drawing, "text-position.sc");
+    let back = run(&mut opened, INSPECT, json!({"dimension": id}))["record"].clone();
+    assert_eq!((&back["text_along"], &back["text_line"]), (&json!("beyond_right"), &json!("in_line")), "kept through a save and reopen");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(record(&mut s), saved, "undo takes both off again");
+    run(&mut s, "edit.redo", json!({}));
+    // A place of its own takes the text off its line, and a place along it puts it back.
+    edit(&mut s, &id, json!({"text": {"at": [30, 20]}}));
+    assert_eq!(record(&mut s).get("text_along"), None, "a place of its own is no longer near an end");
+    assert_eq!(record(&mut s)["text_line"], json!("in_line"), "and keeps its line");
+    edit(&mut s, &id, json!({"text_along": "near_left"}));
+    let now = record(&mut s);
+    assert_eq!((&now["text"], &now["text_along"]), (&json!("centred"), &json!("near_left")), "back on its line");
+    // Moved on the sheet, it goes to a place of its own too.
+    run(&mut s, "drawing.object.move", json!({"objects": [id], "by_mm": [3, 0]}));
+    let now = record(&mut s);
+    assert!(now["text"].get("at").is_some() && now.get("text_along").is_none(), "moved off its end: {now}");
+    edit(&mut s, &id, json!({"text_along": "near_left"}));
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    let both = s.execute(EDIT, &json!({"dimension": id, "set": {"text_along": "near_right", "text": {"at": [5, 5]}}})).unwrap_err().to_string();
+    assert!(both.contains("text_along puts its text back on its line"), "{both}");
+    for bad in [json!({"text_along": "over_left"}), json!({"text_line": "below"}), json!({"text_along": 2})] {
+        assert!(s.execute(EDIT, &json!({"dimension": id, "set": bad})).is_err(), "{bad}");
+    }
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before, "nothing refused was kept");
+    assert_eq!(edit(&mut s, &id, json!({"text_along": null, "text_line": null}))["changed"], json!(["text_along", "text_line"]));
+    let now = record(&mut s);
+    assert_eq!((now.get("text_along"), now.get("text_line")), (None, None), "null takes both off");
+    // An angle takes a place along its arc but not a line.
+    let angle = add(&mut s, view, json!({"angle": {"a": [40, 0, 30], "b": [0, 0, 15]}}))["dimension"].clone();
+    assert_eq!(edit(&mut s, &angle, json!({"text_along": "near_right"}))["changed"], json!(["text_along"]));
+    let e = s.execute(EDIT, &json!({"dimension": angle, "set": {"text_line": "above"}})).unwrap_err().to_string();
+    assert!(e.contains("its text above or in its line is a linear dimension's"), "{e}");
+}
+
 /// A GD&T symbol goes in a dimension's text by its feature control frame's name (#32090), in one
 /// edit and one undo step. Inspect reads it as its character, and the sheet draws it with the
 /// frame's strokes at the text's height, never as text. A misspelt name is refused, and the

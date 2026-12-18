@@ -12,7 +12,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use solidcraft_doc::MAX_PLACEMENT_DEPTH;
-use solidcraft_doc::drawing::dimension::{CornerPick, EdgePick, LinePick, MAX_CHAIN_POINTS, MAX_SET_TARGETS, TextPlace};
+use solidcraft_doc::drawing::dimension::{CornerPick, EdgePick, LinePick, MAX_CHAIN_POINTS, MAX_SET_TARGETS, TextAlong, TextLine, TextPlace};
 use solidcraft_doc::drawing::measure::{LinearDirection, Reading, SilhouetteSide};
 use solidcraft_geom::paper::annotate::EndStyle;
 
@@ -699,6 +699,17 @@ pub struct DimensionSet {
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "f64")]
     pub text_gap_mm: Option<Option<f64>>,
+    /// Where its text sits along its line or arc, `near_left`, `near_right`, `beyond_left` or
+    /// `beyond_right` (a linear dimension's or an angle's), which puts a dragged text back on its
+    /// line, or `null` for the middle again (#27222).
+    #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub text_along: Option<Option<TextAlong>>,
+    /// Whether its text stands `above` its line or `in_line` in a break of it (a linear
+    /// dimension's), or `null` to follow its drawing's standard again (#27222).
+    #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub text_line: Option<Option<TextLine>>,
     /// How it writes its length, `decimal` or `fractional_inch`, or `null` to write it as the
     /// drawing does again.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]

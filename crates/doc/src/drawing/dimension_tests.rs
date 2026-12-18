@@ -90,6 +90,8 @@ fn measured() -> (Drawing, [u64; 3]) {
             from_model: None,
             text_height: None,
             text_gap_mm: None,
+            text_along: None,
+            text_line: None,
             length_format: None,
             first_end: None,
             second_end: None,
@@ -182,6 +184,71 @@ fn a_dimensions_text_gap_is_saved_only_when_it_sets_one_and_kept_in_range() {
     Arc::make_mut(&mut set.dimensions[0]).text_gap_mm = Some(2.0);
     let why = set.validate().map_or_else(|e| e.to_string(), |()| "valid".into());
     assert!(why.contains("an ordinate set's numbers stand at their leaders' ends"), "{why}");
+}
+
+/// A dimension saves where its text sits along its line and whether above or in it (#27222) only
+/// when it chooses, and reads them back; an older dimension has no keys and keeps the middle and its
+/// standard's choice. A radius takes neither, an angle its place along its arc alone, and a value
+/// this build doesn't know is refused from its own file and set aside from a newer one.
+#[test]
+fn a_dimensions_text_position_is_saved_only_when_it_chooses_one() {
+    use crate::drawing::dimension::{TextAlong, TextLine};
+    let (d, [linear, _, angle]) = measured();
+    let (lin, ang) = (ids::encode(linear), ids::encode(angle));
+    // The drawing keeps its dimensions in id order, not the order they were added.
+    let at = |id: u64| d.dimensions.iter().position(|x| x.id == id).unwrap();
+    let (lin_at, ang_at) = (at(linear), at(angle));
+    let mut v = file(&d);
+    for key in ["text_along", "text_line"] {
+        assert!(dim(&mut v, &lin).get(key).is_none(), "{key}: unset keeps today's place");
+    }
+    let alongs = [
+        (TextAlong::NearLeft, "near_left"),
+        (TextAlong::NearRight, "near_right"),
+        (TextAlong::BeyondLeft, "beyond_left"),
+        (TextAlong::BeyondRight, "beyond_right"),
+    ];
+    for ((along, saved), (line, line_saved)) in
+        alongs.into_iter().zip([(TextLine::Above, "above"), (TextLine::InLine, "in_line")].into_iter().cycle())
+    {
+        let mut own = d.clone();
+        let first = Arc::make_mut(&mut own.dimensions[lin_at]);
+        first.text_along = Some(along);
+        first.text_line = Some(line);
+        own.validate().unwrap();
+        let mut v = file(&own);
+        let record = dim(&mut v, &lin).clone();
+        assert_eq!((&record["text_along"], &record["text_line"]), (&json!(saved), &json!(line_saved)));
+        assert_eq!(Drawing::from_json(&v.to_string()).unwrap(), own, "{saved}, {line_saved} read back");
+    }
+    // An angle takes a place along its arc, never above or in its line.
+    let mut own = d.clone();
+    Arc::make_mut(&mut own.dimensions[ang_at]).text_along = Some(TextAlong::BeyondRight);
+    own.validate().unwrap();
+    assert_eq!(dim(&mut file(&own), &ang)["text_along"], json!("beyond_right"));
+    let why = refused(&d, |v| dim(v, &ang)["text_line"] = json!("above"));
+    assert!(why.contains("its text above or in its line is a linear dimension's"), "{why}");
+    // A radius takes neither.
+    let mut radius = d.clone();
+    let r = Arc::make_mut(&mut radius.dimensions[1]);
+    r.kind = DimensionKind::Radial { edge: edge("F1:front|F1:top"), diameter: false };
+    r.text_along = Some(TextAlong::NearLeft);
+    let why = radius.validate().map_or_else(|e| e.to_string(), |()| "valid".into());
+    assert!(why.contains("near or beyond an end is a linear dimension's or an angle's"), "{why}");
+    for hostile in [json!("over_left"), json!("below"), json!(1), json!(null)] {
+        let along = refused(&d, |v| dim(v, &lin)["text_along"] = hostile.clone());
+        let line = refused(&d, |v| dim(v, &lin)["text_line"] = hostile.clone());
+        // `null` reads as no choice.
+        assert_eq!((along == "read", line == "read"), (hostile.is_null(), hostile.is_null()), "{hostile}: {along} / {line}");
+    }
+    // A newer build's choice this one doesn't know sets the dimension aside and keeps it.
+    let mut future = file(&d);
+    dim(&mut future, &lin)["text_along"] = json!("over_left");
+    future["format"] = json!(DRAWING.format_string(DRAWING.current() + 1));
+    let opened = Drawing::from_value(future.clone()).unwrap_or_else(|why| panic!("{why}"));
+    assert!(opened.dimension(linear).is_none(), "the dimension is set aside");
+    let saved: Value = serde_json::from_str(&opened.to_json().unwrap()).unwrap();
+    assert_eq!(saved["dimensions"], future["dimensions"], "the dimension goes back as it was");
 }
 
 /// A dimension saves its length format only when it sets one of its own (#27833), as the drawing
@@ -481,6 +548,8 @@ fn a_radial_dimension_saves_its_edge_and_whether_it_is_a_diameter() {
         from_model: None,
         text_height: None,
         text_gap_mm: None,
+        text_along: None,
+        text_line: None,
         length_format: None,
         first_end: None,
         second_end: None,
@@ -527,6 +596,8 @@ fn a_chain_saves_its_points_in_order_and_keeps_its_rules() {
         from_model: None,
         text_height: None,
         text_gap_mm: None,
+        text_along: None,
+        text_line: None,
         length_format: None,
         first_end: None,
         second_end: None,
@@ -587,6 +658,8 @@ fn a_baseline_set_saves_its_origin_and_targets_and_keeps_its_rules() {
         from_model: None,
         text_height: None,
         text_gap_mm: None,
+        text_along: None,
+        text_line: None,
         length_format: None,
         first_end: None,
         second_end: None,
@@ -652,6 +725,8 @@ fn an_ordinate_set_saves_its_origin_and_targets_and_keeps_its_rules() {
         from_model: None,
         text_height: None,
         text_gap_mm: None,
+        text_along: None,
+        text_line: None,
         length_format: None,
         first_end: None,
         second_end: None,
@@ -708,6 +783,8 @@ fn a_cylinder_sphere_or_cone_dimension_saves_its_face() {
             from_model: None,
             text_height: None,
             text_gap_mm: None,
+            text_along: None,
+            text_line: None,
             length_format: None,
             first_end: None,
             second_end: None,
@@ -855,6 +932,8 @@ fn a_silhouettes_dimension_saves_each_face_and_side() {
         from_model: None,
         text_height: None,
         text_gap_mm: None,
+        text_along: None,
+        text_line: None,
         length_format: None,
         first_end: None,
         second_end: None,
@@ -1727,6 +1806,8 @@ fn a_line_intersection_point_saves_validates_and_exposes_both_references() {
         first_end: None,
         second_end: None,
         text_gap_mm: None,
+        text_along: None,
+        text_line: None,
         length_format: None,
     })]);
     d.validate().unwrap();

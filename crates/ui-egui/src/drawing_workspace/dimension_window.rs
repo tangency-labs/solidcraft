@@ -1,6 +1,6 @@
 //! A dimension's Edit Dimension window (#32090): its text round the measured number (notes above and
 //! below the number's line, and the words before and after the number on it), its text height, the
-//! gap between its text and its line and its decimals, with a preview of the dimension as OK would
+//! gap between its text and its line, where its text sits (#27222) and its decimals, with a preview of the dimension as OK would
 //! leave it. Hosted like the revision table's window ([`super::table_window`]): the kit's centred
 //! card, in the app window it opened in.
 //!
@@ -12,7 +12,7 @@
 //! `{value}`: the text is the one place they are kept, and the sheet draws it as it is. A chain or
 //! a set has no text: each of its members shows its own number, and the window edits what they share.
 use serde_json::{Value, json};
-use solidcraft_engine::doc::drawing::dimension::{self as dim, MAX_DECIMALS, MAX_TEXT_BYTES, VALUE_TOKEN};
+use solidcraft_engine::doc::drawing::dimension::{self as dim, MAX_DECIMALS, MAX_TEXT_BYTES, TextAlong, TextLine, TextPlace, VALUE_TOKEN};
 use solidcraft_engine::doc::ids;
 use solidcraft_engine::drawing_dimension_paper::{self as paper, GAP_MM};
 use solidcraft_engine::geom::gdt::{self, Characteristic};
@@ -42,12 +42,32 @@ pub(super) struct Draft {
     pub(super) gap: f64,
     /// A whole number of decimals; a field's in-between value rounds ([`whole_decimals`]).
     pub(super) decimals: f64,
+    /// Where its text sits along its line or arc (#27222): the middle until [`Draft::with_position`].
+    pub(super) along: Along,
+    /// Whether its text stands above its line or in it, or as its standard sets them (#27222).
+    pub(super) text_line: Option<TextLine>,
+}
+
+/// Where a dimension's text sits along its line or arc, as the window offers it (#27222).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Along {
+    /// In the middle.
+    Middle,
+    /// Near or beyond an end.
+    End(TextAlong),
+    /// At a place of its own, dragged there: shown, never picked.
+    Dragged,
 }
 
 impl Draft {
     /// The draft with the gap `gap` between its text and its line.
     fn with_gap(self, gap: f64) -> Draft {
         Draft { gap, ..self }
+    }
+
+    /// The draft with its text at `along` its line, above or in it as `text_line` says.
+    fn with_position(self, along: Along, text_line: Option<TextLine>) -> Draft {
+        Draft { along, text_line, ..self }
     }
 
     /// The draft of a dimension whose text is `text` (`{value}` alone when it has none of its own).
@@ -65,7 +85,7 @@ impl Draft {
             }
             None => (part(&[]), part(lines.as_slice()), part(&[])),
         };
-        Draft { above, line, below, text_height, gap: GAP_MM, decimals: f64::from(decimals) }
+        Draft { above, line, below, text_height, gap: GAP_MM, decimals: f64::from(decimals), along: Along::Middle, text_line: None }
     }
 
     /// The dimension's text: the parts that hold anything, a line apart.
@@ -98,6 +118,23 @@ fn command(dimension: u64, saved: &Draft, draft: &Draft) -> Option<Value> {
     if draft.gap.is_finite() && (draft.gap - saved.gap).abs() > 1e-9 {
         set.insert("text_gap_mm".into(), json!(draft.gap));
     }
+    // The middle takes a dragged text back to it, or a text near or beyond an end off that end.
+    match draft.along {
+        _ if draft.along == saved.along => {}
+        Along::Middle if saved.along == Along::Dragged => {
+            set.insert("text".into(), json!(TextPlace::Centred));
+        }
+        Along::Middle => {
+            set.insert("text_along".into(), Value::Null);
+        }
+        Along::End(along) => {
+            set.insert("text_along".into(), json!(along));
+        }
+        Along::Dragged => {}
+    }
+    if draft.text_line != saved.text_line {
+        set.insert("text_line".into(), json!(draft.text_line));
+    }
     (!set.is_empty()).then(|| json!({"dimension": ids::encode(dimension), "set": set}))
 }
 
@@ -110,6 +147,10 @@ struct Read {
     own_text: bool,
     /// Whether its text keeps a gap of its own from its line: an ordinate set's numbers don't.
     text_gap: bool,
+    /// Whether its text can stand near or beyond an end: a linear dimension's or an angle's.
+    text_along: bool,
+    /// Whether its text can stand above its line or in it as it chooses: a linear dimension's.
+    text_line: bool,
 }
 
 /// Dimension `dimension` of the open drawing as the window reads it, a chain or a set as a whole
@@ -118,9 +159,23 @@ fn read(app: &SolveApp, dimension: u64) -> Option<Read> {
     let drawing = app.session.drawing("drawing.inspect").ok()?;
     let d = drawing.dimension(dimension)?;
     let height = paper::text_height_mm(drawing, d);
-    let saved = Draft::of(d.override_text.as_deref().unwrap_or(VALUE_TOKEN), height, d.decimals).with_gap(paper::text_gap_mm(d));
+    let along = match (d.text, d.text_along) {
+        (TextPlace::At(_), _) => Along::Dragged,
+        (TextPlace::Centred, Some(along)) => Along::End(along),
+        (TextPlace::Centred, None) => Along::Middle,
+    };
+    let saved = Draft::of(d.override_text.as_deref().unwrap_or(VALUE_TOKEN), height, d.decimals)
+        .with_gap(paper::text_gap_mm(d))
+        .with_position(along, d.text_line);
     let tolerance_decimals = dim::tolerance_decimals(d, app.session.doc.drawing_units(drawing));
-    Some(Read { saved, tolerance_decimals, own_text: d.kind.takes_text(), text_gap: d.kind.takes_text_gap() })
+    Some(Read {
+        saved,
+        tolerance_decimals,
+        own_text: d.kind.takes_text(),
+        text_gap: d.kind.takes_text_gap(),
+        text_along: d.kind.takes_text_along(),
+        text_line: d.kind.takes_text_line(),
+    })
 }
 
 /// Whether a double-click on dimension `dimension` opens the window, as it can't edit the text where
@@ -220,6 +275,8 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context) {
         tolerance_decimals: open.read.tolerance_decimals,
         own_text: open.read.own_text,
         text_gap: open.read.text_gap,
+        text_along: open.read.text_along,
+        text_line: open.read.text_line,
         preview,
         refused,
         symbols: &open.symbols,
@@ -270,6 +327,8 @@ fn follow(draft: &mut Draft, was: &Draft, now: &Draft) {
     take(&mut draft.text_height, &was.text_height, &now.text_height);
     take(&mut draft.gap, &was.gap, &now.gap);
     take(&mut draft.decimals, &was.decimals, &now.decimals);
+    take(&mut draft.along, &was.along, &now.along);
+    take(&mut draft.text_line, &was.text_line, &now.text_line);
 }
 
 /// The preview of `open`'s draft, worked out again only when the draft or the design changed since.
@@ -370,6 +429,29 @@ mod tests {
         }
         d.text_height = f64::NAN;
         assert_eq!(command(7, &saved, &d), Some(json!({"dimension": id, "set": {"decimals": 3}})));
+    }
+
+    /// A changed place along the line goes in the edit as `text_along`, the middle as `null`, and a
+    /// dragged text's way back to the middle as `text: centred`; a changed line goes as `text_line`,
+    /// the standard's as `null`. Each alone, and a place changed elsewhere reaches a draft that left
+    /// it (#27222).
+    #[test]
+    fn the_command_holds_a_changed_text_position() {
+        let saved = draft("{value}");
+        let id = ids::encode(7);
+        let at = |along, line| saved.clone().with_position(along, line);
+        let near = Along::End(TextAlong::NearRight);
+        assert_eq!(command(7, &saved, &at(near, None)), Some(json!({"dimension": id, "set": {"text_along": "near_right"}})));
+        assert_eq!(command(7, &at(near, None), &saved), Some(json!({"dimension": id, "set": {"text_along": null}})));
+        let dragged = at(Along::Dragged, None);
+        assert_eq!(command(7, &dragged, &saved), Some(json!({"dimension": id, "set": {"text": "centred"}})));
+        assert_eq!(command(7, &dragged, &at(near, None)), Some(json!({"dimension": id, "set": {"text_along": "near_right"}})));
+        assert_eq!(command(7, &saved, &at(Along::Middle, Some(TextLine::InLine))), Some(json!({"dimension": id, "set": {"text_line": "in_line"}})));
+        assert_eq!(command(7, &at(Along::Middle, Some(TextLine::Above)), &saved), Some(json!({"dimension": id, "set": {"text_line": null}})));
+        assert_eq!(command(7, &at(near, Some(TextLine::Above)), &at(near, Some(TextLine::Above))), None);
+        let mut d = saved.clone();
+        follow(&mut d, &saved, &at(Along::Dragged, Some(TextLine::Above)));
+        assert_eq!(d, at(Along::Dragged, Some(TextLine::Above)), "a drag on the sheet reaches the window");
     }
 
     /// A changed gap between the text and its line goes in the edit as `text_gap_mm`, alone; a gap

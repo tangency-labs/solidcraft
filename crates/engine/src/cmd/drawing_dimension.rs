@@ -108,7 +108,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&EDIT_CONTRACT)
         .output(output_schema_for::<EditResult>)
         .params(
-            "dimension: its id; set: {offset_mm?: signed, as add's, on the view's own axes (positive above or left, and a turned view turns those sides with it; an ordinate set uses the other side, or moves closer, where its own would lie over another view or off the paper), text?: centred or {at: [x, y]}, decimals?: 0..6, text_height?: the height its text is set at, in millimetres, 1 to 50, or null to set it at the drawing's again, text_gap_mm?: the gap between its text and its line, in paper millimetres, 0.1 to 10 (not an ordinate set's), or null to keep the usual 1 mm again, length_format?: decimal or fractional_inch, or null to write its length as the drawing does again, fraction_denominator?: 2, 4, 8, 16, 32 or 64 (alone, the fraction of a fractional one), override_text?: its text ({value} is its measured number as it reads alone, {qty} the \n             count of the Hole feature's hole it measures with its pattern and mirror copies, refused on any other, {source.key} a field \n             of its sheet as a note there reads it, refused when no such field is, {flatness}, \n             {position} or another feature control frame characteristic's name its GD&T symbol, {{ and }} a brace each; without {value} it is shown instead of the number), or null to show the number again; first_end?, second_end?: as add's, each filled_arrow, closed_arrow, open_arrow, oblique, dot, open_circle or none, or null for its sheet's; tolerance?: {plus, minus}, {upper, lower}, {fit: \"H7\"}, or null to remove it; direction?, reading?: a linear or length dimension's, reading? and other_side?: an angle's, diameter?: a \n             radial dimension's, direction?: a chain's, a set's or a silhouettes one's, targets?: a set's {remove?: [numbers from 0, \n             each once], add?: [corners]}, taken out first, then added after the rest, the set kept as one dimension; a drag (not a \n             set's yet), instead of offset_mm and text: text_to_mm?: [x, y], where its text's centre goes, or line_through_mm?: [x, y], \n             a point its line, arc or leader (a baseline set's nearest line, the end of an ordinate set's leaders) passes through, each in paper mm from the sheet's lower-left corner, as inspect's layout} → \n             {dimension, changed: [fields]}. For cylinder, faces and silhouettes dimensions, a drag can refuse a line between the measured ends. If so, place it past an end. What it measures stays, a set's targets aside: to measure something else, add a new \n             one; a set its view can't measure after the change, or a target on a part the view doesn't draw, is refused. One undo \n             step, none when nothing changes; no model is evaluated.",
+            "dimension: its id; set: {offset_mm?: signed, as add's, on the view's own axes (positive above or left, and a turned view turns those sides with it; an ordinate set uses the other side, or moves closer, where its own would lie over another view or off the paper), text?: centred or {at: [x, y]}, decimals?: 0..6, text_height?: the height its text is set at, in millimetres, 1 to 50, or null to set it at the drawing's again, text_gap_mm?: the gap between its text and its line, in paper millimetres, 0.1 to 10 (not an ordinate set's), or null to keep the usual 1 mm again, text_along?: near_left, near_right, beyond_left or beyond_right, where its text sits along its line or arc (a linear dimension's or an angle's; it puts a dragged text back on its line), or null for the middle again, text_line?: above or in_line, its text above its line or in a break of it (a linear dimension's), or null to follow the drawing's standard again, length_format?: decimal or fractional_inch, or null to write its length as the drawing does again, fraction_denominator?: 2, 4, 8, 16, 32 or 64 (alone, the fraction of a fractional one), override_text?: its text ({value} is its measured number as it reads alone, {qty} the \n             count of the Hole feature's hole it measures with its pattern and mirror copies, refused on any other, {source.key} a field \n             of its sheet as a note there reads it, refused when no such field is, {flatness}, \n             {position} or another feature control frame characteristic's name its GD&T symbol, {{ and }} a brace each; without {value} it is shown instead of the number), or null to show the number again; first_end?, second_end?: as add's, each filled_arrow, closed_arrow, open_arrow, oblique, dot, open_circle or none, or null for its sheet's; tolerance?: {plus, minus}, {upper, lower}, {fit: \"H7\"}, or null to remove it; direction?, reading?: a linear or length dimension's, reading? and other_side?: an angle's, diameter?: a \n             radial dimension's, direction?: a chain's, a set's or a silhouettes one's, targets?: a set's {remove?: [numbers from 0, \n             each once], add?: [corners]}, taken out first, then added after the rest, the set kept as one dimension; a drag (not a \n             set's yet), instead of offset_mm and text: text_to_mm?: [x, y], where its text's centre goes, or line_through_mm?: [x, y], \n             a point its line, arc or leader (a baseline set's nearest line, the end of an ordinate set's leaders) passes through, each in paper mm from the sheet's lower-left corner, as inspect's layout} → \n             {dimension, changed: [fields]}. For cylinder, faces and silhouettes dimensions, a drag can refuse a line between the measured ends. If so, place it past an end. What it measures stays, a set's targets aside: to measure something else, add a new \n             one; a set its view can't measure after the change, or a target on a part the view doesn't draw, is refused. One undo \n             step, none when nothing changes; no model is evaluated.",
         ),
     CommandSpec::new(REPAIR, "Repair Drawing Dimension", crate::checked!("drawing.dimension.repair", repair)).begins_edit()
         .icon("dimension")
@@ -426,6 +426,8 @@ pub(crate) fn placed(
         from_model: None,
         text_height: new.text_height,
         text_gap_mm: None,
+        text_along: None,
+        text_line: None,
         length_format: new.length_format,
         first_end: new.first_end,
         second_end: new.second_end,
@@ -1021,6 +1023,24 @@ fn change(
     if let Some(gap) = set.text_gap_mm {
         dimension.text_gap_mm = gap;
     }
+    // A place along its line puts the text back on it; a place of its own, given or dragged to,
+    // takes it off (#27222).
+    match set.text_along {
+        Some(Some(_)) if matches!(set.text, Some(TextPlace::At(_))) || placed.is_some() => {
+            return Err(bad(EDIT, "text_along puts its text back on its line: give it, or a place of its own, not both"));
+        }
+        Some(along) => {
+            dimension.text_along = along;
+            if along.is_some() {
+                dimension.text = TextPlace::Centred;
+            }
+        }
+        None if matches!(dimension.text, TextPlace::At(_)) => dimension.text_along = None,
+        None => {}
+    }
+    if let Some(line) = set.text_line {
+        dimension.text_line = line;
+    }
     if let Some(tol) = tolerance {
         dimension.tolerance = tol;
     }
@@ -1158,6 +1178,10 @@ pub(super) fn place_text(d: &mut Drawing, id: u64, (offset, text): (f64, TextPla
     if let Some(dimension) = d.dimension_index(id).and_then(|at| d.dimensions.get_mut(at)).map(Arc::make_mut) {
         dimension.offset_mm = offset;
         dimension.text = text;
+        // A text dragged to a place of its own is no longer near or beyond an end (#27222).
+        if matches!(text, TextPlace::At(_)) {
+            dimension.text_along = None;
+        }
     }
 }
 
@@ -1184,6 +1208,8 @@ fn changed_fields(a: &Dimension, b: &Dimension) -> Vec<String> {
         ("override_text", a.override_text != b.override_text),
         ("text_height", a.text_height != b.text_height),
         ("text_gap_mm", a.text_gap_mm != b.text_gap_mm),
+        ("text_along", a.text_along != b.text_along),
+        ("text_line", a.text_line != b.text_line),
         ("length_format", a.length_format != b.length_format),
         ("tolerance", a.tolerance != b.tolerance),
         ("first_end", a.first_end != b.first_end),

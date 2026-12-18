@@ -8464,6 +8464,52 @@ fn the_dimension_windows_gap_to_line_runs_the_edit() {
     assert_eq!(h.app.session.undo.len(), undo + 1, "the field holds the gap saved: nothing left to apply");
 }
 
+/// The window's Text position and Text line lists (#27222): a choice picked from each goes to the
+/// dimension through `drawing.dimension.edit` on Apply, one undo step, and the lists then hold what
+/// was saved. A text dragged to a place of its own shows as dragged, and Centred takes it back to
+/// the middle of its line.
+#[test]
+fn the_dimension_windows_text_position_runs_the_edit() {
+    let (mut h, id, _, _) = dimension_window_sheet();
+    let record = dimension_record(&mut h, id);
+    assert_eq!((record.get("text_along"), record.get("text_line")), (None, None), "the middle and the standard's, saved as no keys");
+    crate::drawing_workspace::dimension_window::open(&mut h.app, id);
+    h.frames(4);
+    let undo = h.app.session.undo.len();
+    let pick = |h: &mut Harness, row: &str, option: &str| {
+        h.step(&json!({"click": {"handle": format!("dialog:{row}")}})).unwrap();
+        h.frames(3);
+        h.step(&json!({"click": {"handle": format!("dialog:{row}:{option}")}})).unwrap();
+        h.frames(3);
+    };
+    pick(&mut h, "Text position", "Near right end");
+    pick(&mut h, "Text line", "In the line");
+    h.step(&json!({"click": {"handle": "dialog:Apply"}})).unwrap();
+    h.frames(3);
+    let record = dimension_record(&mut h, id);
+    assert_eq!((&record["text_along"], &record["text_line"]), (&json!("near_right"), &json!("in_line")));
+    assert_eq!(h.app.session.undo.len(), undo + 1, "in one undo step");
+    h.step(&json!({"click": {"handle": "dialog:Apply"}})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.session.undo.len(), undo + 1, "the lists hold what was saved: nothing left to apply");
+    h.step(&json!({"click": {"handle": "dialog:Cancel"}})).unwrap();
+    h.frames(3);
+
+    // Dragged to a place of its own, it shows as dragged; Centred takes it back to the middle.
+    h.app.run("drawing.dimension.edit", json!({"dimension": solidcraft_engine::doc::ids::encode(id), "set": {"text": {"at": [5, 25]}}})).unwrap();
+    crate::drawing_workspace::dimension_window::open(&mut h.app, id);
+    h.frames(4);
+    h.step(&json!({"click": {"handle": "dialog:Text position"}})).unwrap();
+    h.frames(3);
+    assert!(crate::scenario::handle_at("dialog:Text position:Where dragged").is_some(), "a dragged text shows as dragged");
+    h.step(&json!({"click": {"handle": "dialog:Text position:Centred"}})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+    h.frames(3);
+    let record = dimension_record(&mut h, id);
+    assert_eq!((&record["text"], record.get("text_along"), &record["text_line"]), (&json!("centred"), None, &json!("in_line")));
+}
+
 /// The window's GD&T group (#32090) offers each of the 14 symbols, drawn, under its frame's name. A
 /// click puts the symbol's name in at the value line's caret (at its end while it has never had
 /// one), the caret then after it, so the next click and the next key follow it.
@@ -8668,6 +8714,9 @@ fn a_chain_or_a_sets_member_opens_the_edit_dimension_window_for_the_whole_set() 
         }
         let gap = kind != "ordinate";
         assert_eq!(crate::scenario::rect_of("dimension_window:gap:arrow").is_some(), gap, "{kind}: Gap to line");
+        for row in ["dialog:Text position", "dialog:Text line"] {
+            assert!(crate::scenario::handle_at(row).is_none(), "{kind}: no {row}, as its members' texts have rules of their own");
+        }
         assert!(matches!(crate::drawing_workspace::dimension_window::preview(&h.app), Some(Ok(_))), "{kind}: the preview draws it");
 
         let (before, undo) = (dimension_record(&mut h, id), h.app.session.undo.len());

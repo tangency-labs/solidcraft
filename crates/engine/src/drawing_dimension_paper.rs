@@ -17,7 +17,7 @@ use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
 use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::dimension::{
-    Dimension, DimensionKind, LabelKind, Resolved, ResolvedTolerance, Shown, TextPlace, holds_symbol, shown_pieces,
+    Dimension, DimensionKind, LabelKind, Resolved, ResolvedTolerance, Shown, TextAlong, TextLine, TextPlace, holds_symbol, shown_pieces,
 };
 use solidcraft_doc::drawing::flat_ref::FlatRef;
 use solidcraft_doc::drawing::line_maths::{LineCoords, covers, side_of, spread_along};
@@ -33,7 +33,7 @@ use solidcraft_geom::paper::{Group, Item, ObjectKind};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, EPS};
 use solidcraft_sketch::{
-    DimFrame, DimSizes, DimText, Outcome, PaperFonts, Rich, RichSet, RichStroke, TextStyle, dim_layout_sized, encode_text, turned_back,
+    DimEnd, DimFrame, DimSizes, DimText, Outcome, PaperFonts, Rich, RichSet, RichStroke, TextStyle, dim_layout_sized, encode_text, turned_back,
 };
 
 /// A dimension's sizes on paper, defaulting to text above an unbroken line (ISO 129-1).
@@ -60,9 +60,15 @@ impl TextDirection {
         }
     }
 
-    /// The sizes `dimension` is laid out with: its own text gap, when it sets one ([`text_gap_mm`]).
+    /// The sizes `dimension` is laid out with: its own text gap, when it sets one ([`text_gap_mm`]),
+    /// and its text above or in its line as it chooses, when it does (#27222).
     fn sizes(self, dimension: &Dimension) -> DimSizes {
-        DimSizes { above: matches!(self, TextDirection::Aligned), text_gap: text_gap_mm(dimension), ..SIZES }
+        let above = match dimension.text_line {
+            Some(TextLine::Above) => true,
+            Some(TextLine::InLine) => false,
+            None => matches!(self, TextDirection::Aligned),
+        };
+        DimSizes { above, text_gap: text_gap_mm(dimension), ..SIZES }
     }
 }
 /// The text height `dimension`'s text is set at on paper: its own override when it sets one, else
@@ -517,6 +523,7 @@ pub fn paper_group(
     } else {
         for piece in pieces(dimension, resolved, &on, reach, &set, lettering, text_height_mm)? {
             let piece = if in_paper { turn_piece(turn, rotation, piece) } else { piece };
+            let piece = Piece { at: along_its_line(piece.at, dimension.text_along, &piece.frame, drawn.turn), ..piece };
             let swapped = piece.swapped;
             let layout = dim_layout_sized(&piece.frame, piece.at, &sizes, piece.text.half, piece.reach);
             drawn.text(piece.text, layout.text, layout.text_dir);
@@ -1428,6 +1435,30 @@ fn radial(centre: Vec2, arc: [Vec2; 3], diameter: bool, offset: f64, place: &Tex
         swapped: false,
         text,
     })
+}
+
+/// `at`, the place of a text with none of its own on a line or arc of `frame`, near or beyond the end
+/// `along` names (#27222). Left and right are as the sheet shows the line once `turn` turns it: an
+/// upright line's lower end is its left. An angle's left is its counter-clockwise end, as its arc is
+/// seen from its vertex, which a turn keeps. Any other text keeps its place.
+fn along_its_line(at: DimText, along: Option<TextAlong>, frame: &DimFrame, turn: Turn) -> DimText {
+    let (DimText::Across(h), Some(along)) = (at, along) else { return at };
+    let (left, beyond) = match along {
+        TextAlong::NearLeft => (true, false),
+        TextAlong::NearRight => (false, false),
+        TextAlong::BeyondLeft => (true, true),
+        TextAlong::BeyondRight => (false, true),
+    };
+    let left_end = match *frame {
+        DimFrame::Linear { dir, .. } => {
+            let sheet = turn.on(dir);
+            if sheet.x > 1e-9 || (sheet.x.abs() <= 1e-9 && sheet.y > 0.0) { DimEnd::Low } else { DimEnd::High }
+        }
+        DimFrame::Angular { .. } => DimEnd::High,
+        _ => return at,
+    };
+    let end = if left { left_end } else { left_end.other() };
+    if beyond { DimText::Beyond(end, h) } else { DimText::Near(end, h) }
 }
 
 /// A text's place on paper, when it has its own.

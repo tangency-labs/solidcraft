@@ -556,6 +556,15 @@ pub struct Dimension {
     /// ordinate set has none: its numbers stand at their leaders' ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_gap_mm: Option<f64>,
+    /// Where its text sits along its line or arc while it has no place of its own (#27222): near or
+    /// beyond either end; otherwise in the middle. A linear dimension's or an angle's alone
+    /// ([`DimensionKind::takes_text_along`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_along: Option<TextAlong>,
+    /// Whether its text stands above its line or in a break of it (#27222); otherwise as its
+    /// drawing's standard sets them. A linear dimension's alone ([`DimensionKind::takes_text_line`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_line: Option<TextLine>,
     /// How it writes a length, when it sets its own (#27833): a decimal with its own `decimals`, or
     /// fractional inches; otherwise the drawing's ([`super::Drawing::length_format`]). An angle is
     /// always a decimal.
@@ -744,6 +753,32 @@ pub enum TextPlace {
     Centred,
 }
 
+/// Where a dimension's text sits along its line or arc, when not in the middle (#27222). Left and
+/// right are as the sheet shows a linear dimension's line, its lower end being its left when it
+/// stands upright, and as an angle's arc is seen from its vertex.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextAlong {
+    /// Between the arrows, near the left end.
+    NearLeft,
+    /// Between the arrows, near the right end.
+    NearRight,
+    /// Past the left end's arrow.
+    BeyondLeft,
+    /// Past the right end's arrow.
+    BeyondRight,
+}
+
+/// Whether a linear dimension's text stands above its line or in a break of it (#27222).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextLine {
+    /// Along its line and above it, the line unbroken (ISO 129-1).
+    Above,
+    /// Level, in a break of its line (ASME Y14.5-2018 §1.7.1).
+    InLine,
+}
+
 fn is_false(v: &bool) -> bool {
     !*v
 }
@@ -873,6 +908,10 @@ impl Drawing {
         require(d.kind.takes_text_gap() || d.text_gap_mm.is_none(), || {
             "an ordinate set's numbers stand at their leaders' ends, never a text gap".into()
         })?;
+        require(d.kind.takes_text_along() || d.text_along.is_none(), || {
+            "its text's place near or beyond an end is a linear dimension's or an angle's".into()
+        })?;
+        require(d.kind.takes_text_line() || d.text_line.is_none(), || "its text above or in its line is a linear dimension's".into())?;
         require(d.length_format.is_none_or(|format| format.validate().is_ok()), || {
             "its length format rounds to 1/2, 1/4, 1/8, 1/16, 1/32 or 1/64".into()
         })?;
@@ -931,6 +970,27 @@ impl DimensionKind {
     /// ordinate set's, whose numbers stand at their leaders' ends.
     pub fn takes_text_gap(&self) -> bool {
         !matches!(self, DimensionKind::Ordinate { .. })
+    }
+
+    /// Whether its text can stand near or beyond an end of its line or arc ([`Dimension::text_along`]):
+    /// a single linear dimension's or an angle's, not a radius's, a chain's or a set's.
+    pub fn takes_text_along(&self) -> bool {
+        self.takes_text_line() || matches!(self, DimensionKind::Angle { .. } | DimensionKind::Cone { .. })
+    }
+
+    /// Whether its text can stand above its line or in it as it chooses ([`Dimension::text_line`]): a
+    /// single linear dimension's, whose text alone the standard sets either way.
+    pub fn takes_text_line(&self) -> bool {
+        matches!(
+            self,
+            DimensionKind::Linear { .. }
+                | DimensionKind::Length { .. }
+                | DimensionKind::FlatDistance { .. }
+                | DimensionKind::FlatLength { .. }
+                | DimensionKind::Cylinder { .. }
+                | DimensionKind::Silhouettes { .. }
+                | DimensionKind::Faces { .. }
+        )
     }
 }
 
