@@ -891,6 +891,20 @@ fn contact_check_decides_a_spline_shell_by_its_shared_volume() {
     let mut named: Vec<_> = unchecked.iter().map(|u| (u["occurrence"].as_str(), u["code"].as_str())).collect();
     named.sort_unstable();
     assert_eq!(named, [(Some("Pin:1"), Some("overlap")), (Some("Shell:1"), Some("overlap"))], "{through}");
+
+    // With no intersection left, the shell's pairs with the peg and the pin are not measured, and
+    // nothing is reported. The plate's box meets the shell's only in the plane z = 0, which the
+    // depth query answers without a depth bound; the other pairs have boxes apart.
+    let st = s.model.state();
+    let placed = super::placed_named(&s, &st);
+    let tagged: Vec<_> = placed.iter().filter_map(|(path, _, body)| body.as_ref().ok().map(|(body, frame)| (path[0], *body, frame))).collect();
+    assert_eq!(tagged.len(), 4);
+    let (mut work_left, mut intersections_left) = (super::CONTACT_CHECK_DEPTH_WORK, 0);
+    let (pairs, unchecked) = super::collide_set(&tagged, &mut work_left, &mut intersections_left).unwrap();
+    assert!(pairs.is_empty(), "{pairs:?}");
+    let named: Vec<_> = unchecked.iter().map(|&(i, why)| (tagged[i].0, why)).collect();
+    let overlap = super::NotChecked::Overlap;
+    assert_eq!(named, [(occ(&s, "Shell"), overlap), (occ(&s, "Peg"), overlap), (occ(&s, "Pin"), overlap)], "{unchecked:?}");
 }
 
 #[test]
@@ -2494,8 +2508,8 @@ fn check_contact_measures_overlapping_coaxial_cylinders() {
     let a = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 5.0, 20.0).unwrap();
     let b = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 3.0, 20.0).unwrap();
     let frame = &solidcraft_doc::IDENTITY;
-    let mut work_left = super::CONTACT_CHECK_DEPTH_WORK;
-    let (pairs, unchecked) = super::collide_set(&[(1, &a, frame), (2, &b, frame)], &mut work_left).unwrap();
+    let (mut work_left, mut intersections_left) = (super::CONTACT_CHECK_DEPTH_WORK, super::contact_sweep::MAX_INTERSECTIONS);
+    let (pairs, unchecked) = super::collide_set(&[(1, &a, frame), (2, &b, frame)], &mut work_left, &mut intersections_left).unwrap();
     assert!(unchecked.is_empty(), "{unchecked:?}");
     let &[(1, 2, depth)] = pairs.as_slice() else { panic!("{pairs:?}") };
     assert!((depth - 2.0).abs() <= 1e-4 * a.size(), "{depth}");

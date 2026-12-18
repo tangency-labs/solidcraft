@@ -477,7 +477,8 @@ pub struct ContactCollision {
     pub a: String,
     pub b: String,
     /// The witnessed depth in millimetres. If the maximum could not be bounded to the contact
-    /// tolerance, the bodies also appear in `unchecked` and this depth is a lower bound.
+    /// tolerance, the bodies also appear in `unchecked` and this depth is a lower bound: 0 for a
+    /// body with no depth bound (such as an offset face) that shares volume with the other.
     pub depth_mm: f64,
 }
 

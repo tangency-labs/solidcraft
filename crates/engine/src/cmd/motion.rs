@@ -123,7 +123,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&CONTACT_NONE_CONTRACT)
         .output(output_schema_for::<ContactCheck>)
         .params(
-            "→ collisions: [{a, b, depth_mm}], one for each pair of bodies whose boundary penetrates the other body beyond the contact tolerance, in two occurrences of one unsuppressed contact set (under Enable All Contact, in any two occurrences). Coincident boundaries have zero penetration. Each set lists its own pairs. a and b name the occurrences. depth_mm is the measured depth or its lower bound if the pair could not be measured completely. unchecked?: [{occurrence, body, code, reason}], bodies checked only partly or skipped. The code is mesh (a mesh body), placement (invalid placement), overlap (incomplete overlap measurement) or not_in_component (a body in no component under Enable All Contact; occurrence is empty). reason explains the code in English. While contact is off, collisions is empty and unchecked is absent.",
+            "→ collisions: [{a, b, depth_mm}], one for each pair of bodies whose boundary penetrates the other body beyond the contact tolerance, in two occurrences of one unsuppressed contact set (under Enable All Contact, in any two occurrences). Coincident boundaries have zero penetration. Each set lists its own pairs. a and b name the occurrences. depth_mm is the measured depth or its lower bound if the pair could not be measured completely (0 for a body with no depth bound, such as an offset face, that shares volume with the other). unchecked?: [{occurrence, body, code, reason}], bodies checked only partly or skipped. The code is mesh (a mesh body), placement (invalid placement), overlap (incomplete overlap measurement) or not_in_component (a body in no component under Enable All Contact; occurrence is empty). reason explains the code in English. While contact is off, collisions is empty and unchecked is absent.",
         ),
     CommandSpec::new("motion.study", "Motion Study", crate::checked!("motion.study", study))
         .at("SOLID", "ASSEMBLE")
@@ -449,6 +449,7 @@ fn collisions(s: &Session) -> Result<(Vec<(String, String, f64)>, Vec<Unchecked>
     let st = s.model.state();
     let bodies = placed_named(s, &st);
     let mut depth_work_left = CONTACT_CHECK_DEPTH_WORK;
+    let mut intersections_left = contact_sweep::MAX_INTERSECTIONS;
     let name = |id: u64| s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.name.clone()).unwrap_or_default();
     let mut out = Vec::new();
     let mut unchecked = Vec::new();
@@ -480,7 +481,7 @@ fn collisions(s: &Session) -> Result<(Vec<(String, String, f64)>, Vec<Unchecked>
                 Err(why) => skip(o, body_name, *why),
             }
         }
-        let (pairs, unchecked_here) = collide_set(&tagged, &mut depth_work_left)?;
+        let (pairs, unchecked_here) = collide_set(&tagged, &mut depth_work_left, &mut intersections_left)?;
         for (a, b, v) in pairs {
             out.push((name(a), name(b), v));
         }
@@ -495,7 +496,13 @@ fn collisions(s: &Session) -> Result<(Vec<(String, String, f64)>, Vec<Unchecked>
 
 /// The confirmed collisions of one contact set, in pair order, and the indices of bodies
 /// in pairs without a complete measurement. The kernel rejects distant pairs using exact boxes.
-fn collide_set(tagged: &[(u64, &Body, &Mat)], depth_work_left: &mut usize) -> Result<(Vec<(u64, u64, f64)>, Vec<(usize, NotChecked)>)> {
+/// A pair with a face that has no depth bound is decided by the exact volume the two bodies share,
+/// at most `intersections_left` intersections for the whole command.
+fn collide_set(
+    tagged: &[(u64, &Body, &Mat)],
+    depth_work_left: &mut usize,
+    intersections_left: &mut usize,
+) -> Result<(Vec<(u64, u64, f64)>, Vec<(usize, NotChecked)>)> {
     let stop = solidcraft_kernel::stop_token();
     let cancelled = || solidcraft_doc::progress::cancelled() || stop.as_ref().is_some_and(|token| token.is_cancelled());
     let mut out = Vec::new();
@@ -524,9 +531,24 @@ fn collide_set(tagged: &[(u64, &Body, &Mat)], depth_work_left: &mut usize) -> Re
                     upper - lower <= tol
                 }
                 Ok(Penetration::Bracket([_, upper])) => upper <= tol,
+                // No depth bound (a face with a procedural definition, such as an offset): main
+                // answered from the meshes. The exact shared volume answers instead, as it does in
+                // motion.interference. Shared volume is a collision whose depth has the certified
+                // lower bound 0; none is clear.
+                Ok(Penetration::Undecided) => match shared_volume(ba, fa, bb, fb, intersections_left) {
+                    Some(volume) if volume > 0.0 => {
+                        out.push((*oa, *ob, 0.0));
+                        false
+                    }
+                    Some(_) => true,
+                    None => false,
+                },
                 Err(KernelError::Stopped(_)) => return Err(crate::EngineError::Cancelled("contact.check".into())),
                 _ => false,
             };
+            if cancelled() {
+                return Err(crate::EngineError::Cancelled("contact.check".into()));
+            }
             if !measured {
                 unchecked.insert((i, NotChecked::Overlap));
                 unchecked.insert((j, NotChecked::Overlap));
@@ -534,6 +556,16 @@ fn collide_set(tagged: &[(u64, &Body, &Mat)], depth_work_left: &mut usize) -> Re
         }
     }
     Ok((out, unchecked.into_iter().collect()))
+}
+
+/// The exact volume `a` and `b` share where their frames place them, or `None` when it was not
+/// worked out: the intersection failed, its result is not finite, or `intersections_left` ran out.
+/// The pair is first placed relative to `fa`'s translation, as the depth query places it, so a
+/// distant common translation does not round away their overlap.
+fn shared_volume(a: &Body, fa: &Mat, b: &Body, fb: &Mat, intersections_left: &mut usize) -> Option<f64> {
+    let ([fa, fb], _) = cad_geom::affine::recenter_pair(fa, fb).ok()?;
+    *intersections_left = intersections_left.checked_sub(1)?;
+    contact_sweep::intersection_volume((a, fa), (b, fb)).ok().filter(|volume| volume.is_finite())
 }
 
 /// The fixed skew direction of [`inside`]'s ray.

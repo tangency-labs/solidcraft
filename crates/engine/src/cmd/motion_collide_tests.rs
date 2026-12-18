@@ -1,11 +1,17 @@
 //! Pair selection and depth checks for `collide_set`.
 
-use super::{collide_set as collide_placed_set, *};
+use super::{collide_set as collide_counted_set, *};
 use solidcraft_doc::IDENTITY;
 use solidcraft_kernel::box_solid;
 
 fn cube(x: f64, y: f64, z: f64, e: f64) -> Body {
     box_solid(Vec3::new(x, y, z), Vec3::new(x + e, y + e, z + e)).unwrap()
+}
+
+/// [`collide_counted_set`] with the whole command's intersection budget.
+fn collide_placed_set(tagged: &[(u64, &Body, &Mat)], work_left: &mut usize) -> Result<(Vec<(u64, u64, f64)>, Vec<(usize, NotChecked)>)> {
+    let mut intersections_left = contact_sweep::MAX_INTERSECTIONS;
+    collide_counted_set(tagged, work_left, &mut intersections_left)
 }
 
 fn collide_set(tagged: &[(u64, &Body)]) -> Result<(Vec<(u64, u64, f64)>, Vec<(usize, NotChecked)>)> {
