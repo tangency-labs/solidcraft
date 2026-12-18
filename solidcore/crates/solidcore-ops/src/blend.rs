@@ -5115,33 +5115,53 @@ fn blend_session_on(
     crossing: &mut Vec<[usize; 2]>,
     trim: &ConcaveTrim,
 ) -> solidcore::Result<Result<Blended>> {
-    {
-        // the faces the blend makes, as the kernel's fillet sessions mark them: its log on for
-        // this blend, whatever the caller had it at, and put back after
-        let outer = k.blend_face_log.replace(BlendFaceLog::default());
-        let ran = blend_on_body(
+    with_made_faces(k, b, |k, b| {
+        blend_on_body(
             k, b, order, kind, edges, each, edge_turns, setbacks, corners, options, crossing, trim,
-        );
-        let ours = std::mem::replace(&mut k.blend_face_log, outer);
-        let made: HashSet<FaceId> = ours
+        )
+    })
+}
+
+/// `build` on the kernel's body, with [`Blended::made`] the faces it made, as the kernel's
+/// fillet sessions mark them: its log on for this blend, whatever the caller had it at, and
+/// put back after.
+fn with_made_faces(
+    k: &mut Kernel,
+    b: &mut Brep,
+    build: impl FnOnce(&mut Kernel, &mut Brep) -> solidcore::Result<Result<Blended>>,
+) -> solidcore::Result<Result<Blended>> {
+    let outer = k.blend_face_log.replace(BlendFaceLog::default());
+    let ran = build(k, b);
+    let ours = std::mem::replace(&mut k.blend_face_log, outer);
+    let made: HashSet<FaceId> = ours
+        .iter()
+        .flat_map(|log| log.sessions.iter().flatten())
+        .map(|m| m.face)
+        .collect();
+    Ok(ran?.map(|mut blended| {
+        if let (Some(log), Some(ours)) = (k.blend_face_log.as_mut(), ours) {
+            log.sessions.extend(ours.sessions);
+        }
+        blended.made = b
+            .face_list()
             .iter()
-            .flat_map(|log| log.sessions.iter().flatten())
-            .map(|m| m.face)
+            .enumerate()
+            .filter(|(_, f)| made.contains(f))
+            .map(|(i, _)| i)
             .collect();
-        Ok(ran?.map(|mut blended| {
-            if let (Some(log), Some(ours)) = (k.blend_face_log.as_mut(), ours) {
-                log.sessions.extend(ours.sessions);
-            }
-            blended.made = b
-                .face_list()
-                .iter()
-                .enumerate()
-                .filter(|(_, f)| made.contains(f))
-                .map(|(i, _)| i)
-                .collect();
-            blended
-        }))
+        blended
+    }))
+}
+
+/// The asked edges of `asked` on the kernel's body `b`, as the blend reads them; `None`
+/// for a pick that is not there.
+fn asked_edges_on(b: &Brep, order: Option<&crate::Order>, edges: &[usize]) -> Option<Vec<EdgeId>> {
+    let edge_order = order.map_or_else(|| b.edge_list(), |o| o.edges.as_slice());
+    let picked = each_once(edge_order, edges).ok()?;
+    if order.is_some() && picked.iter().any(|e| !b.edge_list().contains(e)) {
+        return None;
     }
+    Some(picked)
 }
 
 /// [`blend_impl`] on the kernel's body: every pass, its corners and refusals, the body
