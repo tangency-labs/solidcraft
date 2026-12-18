@@ -78,7 +78,9 @@ pub struct RenderQueueState {
     pub error: Option<String>,
 }
 
-pub(crate) struct Jobs {
+/// A session's render jobs. Public only for the engine's tests in tests/unit/.
+#[doc(hidden)]
+pub struct Jobs {
     owner: u64,
     serial: u64,
     generation: u64,
@@ -95,6 +97,12 @@ pub(crate) struct Jobs {
     pub(crate) native_batch: Option<crate::render_preparation::batch::NativeState>,
     pub(crate) native_epoch: u64,
     comparison: Option<[Option<JobId>; 2]>,
+    /// Runtime-only: jobs started by this session are interactive-viewport jobs
+    /// (`JobOptions::live_preview`). Never copied into a scratch or saved anywhere.
+    pub(crate) live_preview: bool,
+    /// Runtime-only: jobs started by this session are read for their final image alone
+    /// (`JobOptions::no_previews`). Never copied into a scratch or saved anywhere.
+    pub(crate) no_previews: bool,
 }
 
 impl Default for Jobs {
@@ -116,6 +124,8 @@ impl Default for Jobs {
             native_batch: None,
             native_epoch: 0,
             comparison: None,
+            live_preview: false,
+            no_previews: false,
         }
     }
 }
@@ -345,7 +355,8 @@ impl Jobs {
         Ok(())
     }
 
-    pub(crate) fn handle(&self, id: JobId) -> Result<JobHandle, JobError> {
+    #[doc(hidden)]
+    pub fn handle(&self, id: JobId) -> Result<JobHandle, JobError> {
         self.check_owner(id)?;
         self.live
             .iter()
@@ -374,7 +385,8 @@ impl Jobs {
     /// Snapshot existing status without collecting or evicting registry owners.
     /// Native queue polling uses this path; ordinary status/result APIs retain
     /// their existing explicit collection semantics.
-    pub(crate) fn peek_status(&self, id: JobId) -> Result<JobStatus, JobError> {
+    #[doc(hidden)]
+    pub fn peek_status(&self, id: JobId) -> Result<JobStatus, JobError> {
         self.check_owner(id)?;
         if let Some(handle) =
             self.live.iter().map(|job| &job.handle).chain(self.completed.iter().map(|result| &result.handle)).find(|handle| handle.id() == id)
@@ -388,7 +400,8 @@ impl Jobs {
             .ok_or_else(|| JobError::new(ErrorCode::UnknownJob, "render job is no longer retained"))
     }
 
-    pub(crate) fn status(&mut self, id: JobId) -> Result<JobStatus, JobError> {
+    #[doc(hidden)]
+    pub fn status(&mut self, id: JobId) -> Result<JobStatus, JobError> {
         self.check_owner(id)?;
         self.collect()?;
         if let Ok(handle) = self.handle(id) {
@@ -444,7 +457,8 @@ impl Jobs {
         Ok(())
     }
 
-    pub(crate) fn frame(&mut self, id: JobId) -> Result<Arc<RenderFrame>, JobError> {
+    #[doc(hidden)]
+    pub fn frame(&mut self, id: JobId) -> Result<Arc<RenderFrame>, JobError> {
         self.check_owner(id)?;
         self.collect()?;
         // A retained terminal status is still a known job, even when its
@@ -735,13 +749,29 @@ impl crate::Session {
         self.render_jobs.host.as_ref()
     }
 
+    /// Mark this session as the interactive viewport's private one: its `render.start` jobs
+    /// may publish raw RGBA8 previews at a time-based cadence (`JobOptions::live_preview`).
+    /// Their final image, digests and every other job are unchanged.
+    pub fn set_render_live_preview(&mut self, live: bool) {
+        self.render_jobs.live_preview = live;
+    }
+
+    /// Mark this session's clients as reading only final images (the headless CLI waits for a
+    /// job and exports it): its `render.start` jobs publish no provisional passes
+    /// (`JobOptions::no_previews`). Their final image and digests are unchanged. A session that
+    /// polls `render.status` for previews must not set it.
+    pub fn set_render_final_images_only(&mut self, only: bool) {
+        self.render_jobs.no_previews = only;
+    }
+
     /// Explicit native CLI waiting is separate from non-blocking status commands.
     pub fn render_job_handle(&self, id: JobId) -> crate::Result<JobHandle> {
         self.render_jobs.handle(id).map_err(job_error)
     }
 }
 
-pub(crate) fn job_error(error: JobError) -> crate::EngineError {
+#[doc(hidden)]
+pub fn job_error(error: JobError) -> crate::EngineError {
     crate::EngineError::Other(error.to_string())
 }
 

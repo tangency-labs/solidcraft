@@ -178,7 +178,3 @@ pub struct CardModuli {
     pub shear_pa: f64,
     pub bulk_pa: f64,
 }
-
-#[cfg(test)]
-#[path = "material_properties_tests.rs"]
-mod tests;

@@ -1117,6 +1117,66 @@ fn a_circle_passing_near_a_spheres_poles_gets_a_trim_curve_on_the_circle() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
+/// tangency-labs/solidcraft#30139: a sphere of radius 37999.99998 less the torus about z
+/// with radii 30000 and 8000, both at the origin. The torus's outer equator, at 38000,
+/// comes 2e-5 out through the sphere all round. Dropping the torus's meridian seam onto the
+/// sphere, the drop folds back where the seam runs within 3 degrees of the sphere's normal;
+/// past it `span_proved_off` failed every span under the accuracy test's 1/8000 floor and
+/// the walk crept on 4e-9 of the curve a span: hours, ended only by a cancel (32 s and
+/// still walking at 4e5 polls). A trace now adds at most as many spans under the floor as
+/// the floor's own count, within about 1e5 polls, and gives up with an error no fallback
+/// skips: the difference is refused with the drop's own stop, never built without the
+/// curve. A gap of 5e-5 still builds, to the sphere less the torus (the torus's sliver
+/// outside the sphere, about 14 mm^3, is far under the volume tolerance).
+#[test]
+fn a_sphere_less_a_torus_grazing_it_from_inside_answers_in_bounded_work() {
+    use solidcore::error::SolidError;
+    use solidcore::kernel::CancelToken;
+    const POLLS: u64 = 400_000;
+    for (radius, builds) in [(37_999.999_98, false), (37_999.999_95, true)] {
+        let mut k = Kernel::default();
+        let token = CancelToken::after_polls(POLLS);
+        k.set_cancel_token(token.clone());
+        let a = api::create_sphere(&mut k, Point3::new(0.0, 0.0, 0.0), radius).unwrap();
+        let b = api::create_torus(&mut k, Point3::new(0.0, 0.0, 0.0), 30_000.0, 8_000.0).unwrap();
+        let result = boolean_difference(&mut k, a, b);
+        let polls = token.polls();
+        assert!(
+            !matches!(result, Err(SolidError::Cancelled { .. })),
+            "radius {radius}: still running after {polls:?} polls"
+        );
+        let mut brep = match result {
+            Ok(brep) => brep,
+            Err(e) => {
+                assert!(!builds, "radius {radius}: {e}");
+                assert!(
+                    e.root_cause().is_drop_work_limit(),
+                    "radius {radius}: refused for another cause than the drop's stop: {e}"
+                );
+                continue;
+            }
+        };
+        assert!(
+            solidcore::topology::brep::p2::is_manifold_solid(&brep).unwrap(),
+            "radius {radius}: not a closed manifold solid"
+        );
+        let store = AttributeStore::new();
+        let key_of = |_| ObjectKey(0);
+        let attrs = PropertyAttributes {
+            store: &store,
+            key_of: &key_of,
+        };
+        let v = brep_volume(&k, &mut brep, 1e-7, &attrs).unwrap();
+        let want = 4.0 / 3.0 * PI * det::powi(radius, 3)
+            - 2.0 * PI * PI * 30_000.0 * det::powi(8_000.0_f64, 2);
+        let rel = (v - want).abs() / want;
+        assert!(
+            rel <= VOLUME_REL_TOL,
+            "radius {radius}: volume {v} vs {want} (rel {rel:.2e})"
+        );
+    }
+}
+
 /// `ub175` of the golden unit `boolean.api_brep`: a sphere of radius 6.8e-4 and a box whose
 /// edge along y runs 1.5e-4 inside it, 4.2e-6 deep, across the sphere's seam. Three points
 /// lie on the seam there: where the box edge meets it, where the circle of the box's
@@ -1915,6 +1975,139 @@ fn a_slot_across_a_hole_tangent_to_its_face_cuts() {
         (got - want).abs() <= VOLUME_REL_TOL * want,
         "volume {got} vs {want}"
     );
+}
+
+// ---- a corner cut whose arc ends on a groove's knife edge ------------------------------
+
+/// tangency-labs/solidcore#3410, reported through the in-app reporter: the block
+/// `[-10, 10] x [-25, 25] x [0, 150]` less a groove of radius 15 across its side `y = 25`,
+/// the cylinder about the line `y = 25`, `z = 135` along x. The groove reaches the top
+/// `z = 150` at `y = 25`, tangent to it, so the block ends there in a knife edge. The tool
+/// is the block's corner `x` in `[0, 10]`, `y` in `[15, 25]` outside the circle of radius
+/// 10 about `(0, 15)`, swept through the block's height. Its arc is tangent to its side
+/// `y = 25` at `(0, 25)`, on the knife edge, and its wall meets the groove in a curve that
+/// approaches the top with a gap of leading order `x^4 / 12000` near that point.
+fn knife_corner_cut(k: &mut Kernel, swept_down: bool, height: f64) -> solidcore::Result<Brep> {
+    use solidcore::primitive::api_curves as curves;
+    let block = api::create_box(k, Point3::new(-10.0, -25.0, 0.0), 20.0, 50.0, 150.0)?;
+    let frame = Axis2Placement::new(
+        Point3::new(-10.0, 25.0, 135.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+    );
+    let groove = api::create_cylinder_on(k, &frame, 15.0, 20.0)?;
+    let block = boolean_difference(k, block, groove)?;
+    let z = if swept_down { height } else { 0.0 };
+    let p = |x: f64, y: f64| Point3::new(x, y, z);
+    let line = |a: Point3, b: Point3| Curve::from(curves::create_line_segment(a, b).unwrap());
+    let profile = [
+        Curve::from(curves::create_arc(p(0.0, 15.0), 10.0, 0.0, 90.0)?),
+        line(p(0.0, 25.0), p(10.0, 25.0)),
+        line(p(10.0, 25.0), p(10.0, 15.0)),
+    ];
+    let refs: Vec<Option<&Curve>> = profile.iter().map(Some).collect();
+    let up = if swept_down { -1.0 } else { 1.0 };
+    let tool = create_linear_sweep(k, &refs, Vec3::new(0.0, 0.0, up), height, true)?;
+    boolean_difference(k, block, tool)
+}
+
+/// The volume of [`knife_corner_cut`]'s result: the block, less the groove's half cylinder
+/// (`π 15² / 2 · 20`) and the corner (`(100 - 25 π) 150`), plus their overlap. Over the
+/// corner, at depth `t = 25 - y` the groove is `2 sqrt(225 - t²)` long in z, so with
+/// `x = 10 sin θ` the corner reaches the depth `h = 10 (1 - cos θ)` and the overlap is
+/// `∫ F(h) 10 cos θ dθ` over `[0, π/2]`, `F(h) = h sqrt(225 - h²) + 225 asin(h / 15)`;
+/// the integrand is smooth, and Simpson's rule with 2000 panels.
+fn knife_corner_cut_volume() -> f64 {
+    let inner = |h: f64| h * det::sqrt(225.0 - h * h) + 225.0 * det::asin(h / 15.0);
+    let f = |t: f64| inner(10.0 * (1.0 - det::cos(t))) * 10.0 * det::cos(t);
+    let n = 2000;
+    let step = PI / 2.0 / f64::from(n);
+    let mut sum = f(0.0) + f(PI / 2.0);
+    for i in 1..n {
+        sum += f(f64::from(i) * step) * if i % 2 == 1 { 4.0 } else { 2.0 };
+    }
+    let overlap = sum * step / 3.0;
+    150_000.0 - PI * 225.0 / 2.0 * 20.0 - (100.0 - 25.0 * PI) * 150.0 + overlap
+}
+
+/// The cut of [`knife_corner_cut`] with the tool swept either way. It leaves the top, the
+/// bottom, the sides `x = -10` and `y = -25`, the side `x = 10` below `y = 15`, the side
+/// `y = 25` left of the tool under the groove, the groove left of the tool, and two pieces
+/// of the tool's wall, below and above the groove: 9 faces. The vertices are the five
+/// corners of the top and of the bottom, the two where the tool's line `x = 10`, `y = 15`
+/// meets the groove, and the groove's lower edge at `x = 0` and at `x = -10`: 14; one
+/// shell, so 21 edges. Swept up from `z = 0`, the wall's curve on the groove ended at
+/// `x = 0.033`, 5.4e-5 off the knife edge, and its piece beyond lay on the top only: the
+/// groove was
+/// not split, the classification flooded from inside the tool to the rest of the block, and
+/// every face of it was deleted ("every region of it is void").
+#[test]
+fn a_corner_cut_whose_arc_ends_on_a_grooves_knife_edge_cuts() {
+    use solidcore::surface::surface::SurfaceKind;
+    use solidcore::topology::{brep::p1, edge, face::p2, vertex};
+
+    let want = knife_corner_cut_volume();
+    // At 151 the cutter's cap lies beyond the corner of the groove. The same
+    // crossing then reaches a side of each domain, with no tool domain corner there.
+    for (height, swept_down) in [(150.0, true), (150.0, false), (151.0, true), (151.0, false)] {
+        let case = format!("tool height {height}, swept down {swept_down}");
+        let mut k = rig_kernel();
+        let mut result =
+            knife_corner_cut(&mut k, swept_down, height).unwrap_or_else(|e| panic!("{case}: {e}"));
+        let check = check_brep(&mut k, &mut result, CheckLevel::Level2).unwrap();
+        assert!(check.is_valid(), "{case}: Level2 {:?}", check.lines());
+        assert_eq!(counts(&result), [9, 21, 14], "{case}");
+        // The exterior void owns a second shell of the opposite face uses.
+        let material_shells: usize = p1::regions(&result, None)
+            .unwrap()
+            .into_iter()
+            .map(|r| result.region(r).unwrap())
+            .filter(|r| r.is_void() == 0)
+            .map(|r| r.get_shells(None, |_, _| Ok(false)).unwrap().len())
+            .sum();
+        assert_eq!(
+            material_shells, 1,
+            "{case}: shell count in material regions"
+        );
+        let cylinders: Vec<_> = p1::faces(&result, None)
+            .unwrap()
+            .into_iter()
+            .filter(|&f| {
+                let surface = p2::surface(&result, f).unwrap().unwrap();
+                matches!(surface.kind(), SurfaceKind::Cone(cone) if cone.is_cylinder())
+            })
+            .collect();
+        assert_eq!(
+            cylinders.len(),
+            3,
+            "{case}: the groove and two cutter wall faces"
+        );
+        let corner = Point3::new(0.0, 25.0, 150.0);
+        let corner_vertex = p1::vertices(&result, None)
+            .unwrap()
+            .into_iter()
+            .find(|&v| vertex::point(&result, v).unwrap().distance(corner) <= result.tolerance())
+            .unwrap_or_else(|| panic!("{case}: the groove corner has no vertex"));
+        assert!(
+            vertex::edges(&result, corner_vertex, None)
+                .unwrap()
+                .into_iter()
+                .any(|e| {
+                    edge::faces(&result, e, None)
+                        .unwrap()
+                        .into_iter()
+                        .filter(|f| cylinders.contains(f))
+                        .count()
+                        == 2
+                }),
+            "{case}: the crossing must end at the groove corner"
+        );
+        let got = volume_of(&k, &mut result);
+        assert!(
+            (got - want).abs() <= VOLUME_REL_TOL * want,
+            "{case}: volume {got} vs {want}"
+        );
+    }
 }
 
 // ---- a box face beside a sphere's seam or past its poles --------------------------------
@@ -3184,33 +3377,9 @@ fn cut_by_prism(
 }
 
 /// The cuts of [`a_cut_touching_or_straddling_the_end_plane_of_a_partial_wall_is_its_exact_volume_or_refused`]
-/// that are refused, not made. Where the tool's face tangent to the wall touches it along a
-/// line, the merge reads which sector round that line the face falls in without reading the
-/// sweep's end planes (or a full turn's seam plane) as part of the touch, so it puts the face
-/// in the wrong sector (or leaves only void), and the boolean's post-condition refuses the
-/// result. Each is a valid cut with an exact answer; reading the end planes as part of the
-/// touch is the fix still to make. This list only shrinks: a cut made exactly must come off
-/// it, and no cut may join it.
-const END_PLANE_REFUSALS: &[&str] = &[
-    "s = 0.5, sweep 90, at 0, mirrored false, 0.9 tol in",
-    "s = 0.5, sweep 270, at 0, mirrored false, 0.9 tol in",
-    "s = 0.5, sweep 270, at 0.000000001, mirrored false, 0.9 tol in",
-    "s = 0.5, sweep 270, at 0.000000001, mirrored false, 0.001 tol in",
-    "s = 0.5, sweep 90, at 90, mirrored true, 0.9 tol in",
-    "s = 0.5, sweep 180, at 180, mirrored true, 0.9 tol in",
-    "s = 0.5, sweep 270, at 270, mirrored true, 0.9 tol in",
-    "s = 0.5, sweep 90, at 70, mirrored false, 0.9 tol in",
-    "s = 0.5, sweep 180, at 170, mirrored false, 0.9 tol in",
-    "s = 0.5, sweep 180, at 170, mirrored true, 0.9 tol in",
-    "s = 0.5, sweep 200, at 190, mirrored false, 0.9 tol in",
-    "s = 0.5, sweep 200, at 190, mirrored true, 0.9 tol in",
-    "s = 0.5, sweep 270, at 250, mirrored false, 0.9 tol in",
-    "s = 0.5, sweep 270, at 45, mirrored false, 0.9 tol in",
-    "s = 0.5, sweep 270, at 45, mirrored true, 0.9 tol in",
-    "s = 0.5, sweep 360, at 0, mirrored false, 0.9 tol in",
-    "s = 0.5, sweep 360, at 0, mirrored true, 0.9 tol in",
-    "s = 3, sweep 270, at 0.000000001, mirrored false, 0.001 tol in",
-];
+/// that are refused, not made. This list only shrinks (now empty: every cut in the grid
+/// builds to its exact volume, and no cut may rejoin it).
+const END_PLANE_REFUSALS: &[&str] = &[];
 
 /// The cone walls of [`cone_walls_cut_at_their_rims`] swept part way round (90, 180, 200 and
 /// 270 degrees) and all the way, each cut by the square of [`square_on_a_ray`] whose side
@@ -3362,4 +3531,56 @@ fn solids_touching_along_a_line_boolean_exactly_with_or_without_a_naming_scheme(
         }
     }
     assert!(failed.is_empty(), "{failed:#?}");
+}
+
+// ---- a bore recut coaxially at its own radius ------------------------------------------
+
+/// A body written as a binary `.smb` file.
+fn read_smb(k: &mut Kernel, bytes: &[u8]) -> Brep {
+    use solidcore::topology::api_files::read_brep_from_file;
+    use solidcore::topology::brep::p10::TopologyEnv;
+    use solidcore::topology::topology::NotifyRecords;
+    let fresh = Brep::new();
+    let mut store = AttributeStore::new();
+    let mut records = NotifyRecords::new();
+    let key_of = |e| fresh.owner_identity(e);
+    let mut env = TopologyEnv {
+        all_attributes: &[],
+        attributes: &mut store,
+        key_of: &key_of,
+        records: &mut records,
+        next_key: 1 << 50,
+    };
+    let mut b = read_brep_from_file(k, Some(bytes.to_vec()), false, false, &mut env).unwrap();
+    b.refresh_cached_topology();
+    b
+}
+
+/// tangency-labs/solidcore#3655: a 4.5 x 4.5 x 14 block SolidCraft cut from the part of
+/// `CADGenBench` task 224 (imported from STEP; `data/issue_3655_bore_block.smb`) around a bore
+/// of radius 1.678160479919 along z about (8.684480280249, 8.747533987762), cut by a cylinder
+/// of that radius on the bore's own axis, 17 high from z = 0, as SolidCraft hands it to the
+/// boolean (`data/issue_3655_recut_cylinder.smb`, its seam 35 degrees round from the bore's).
+/// The bore ends below on a B-spline face along an imported intersection edge that stands up
+/// to 1.6 micron off the bore's cylinder. The coincident pair of the bore and the tool copied
+/// that edge onto the tool's face, and the B-spline face's curve with the tool ran along it
+/// 1.7 micron away and made a second edge there: "another entity is already related to the
+/// other one". The tool and the bore are one cylinder by their definitions, so that curve is
+/// the edge and is dropped. The part holds no material within the bore's radius over the
+/// tool's height (the bore above, open space below), so the cut removes nothing: the block
+/// keeps its volume.
+#[test]
+fn a_bore_recut_coaxially_at_its_own_radius_keeps_the_block() {
+    let mut k = rig_kernel();
+    let mut block = read_smb(&mut k, include_bytes!("data/issue_3655_bore_block.smb"));
+    let tool = read_smb(&mut k, include_bytes!("data/issue_3655_recut_cylinder.smb"));
+    let want = volume_of(&k, &mut block);
+    let mut cut = boolean_difference(&mut k, block, tool).unwrap();
+    let check = check_brep(&mut k, &mut cut, CheckLevel::Level2).unwrap();
+    assert!(check.is_valid(), "Level2 {:?}", check.lines());
+    let got = volume_of(&k, &mut cut);
+    assert!(
+        (got - want).abs() <= VOLUME_REL_TOL * want,
+        "volume {got} vs {want}"
+    );
 }

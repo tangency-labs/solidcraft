@@ -78,7 +78,7 @@ struct Slot {
 fn form_of(property: &Value) -> Option<Form> {
     let named = |v: &Value| match v.get("$ref").and_then(Value::as_str).and_then(|r| r.rsplit('/').next()) {
         Some("GeoRef") => Some(Form::Geo),
-        Some("PlaneOrFace") => Some(Form::Plane),
+        Some("PlaneOrFace" | "OffsetBase") => Some(Form::Plane),
         Some("PlaneAxis") => Some(Form::Axis),
         _ => None,
     };

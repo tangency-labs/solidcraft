@@ -121,6 +121,16 @@ pub struct AddParams {
     pub set: TableSet,
 }
 
+/// What `drawing.revision_table` takes.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct RevisionTableParams {
+    /// The sheet, by id or name.
+    #[serde(deserialize_with = "super::drawing_sheet::sheet_ref")]
+    pub sheet: String,
+}
+
 /// What `drawing.table.edit` takes.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -222,7 +232,3 @@ pub struct InspectResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<InspectWarning>,
 }
-
-#[cfg(test)]
-#[path = "drawing_table_tests.rs"]
-mod tests;

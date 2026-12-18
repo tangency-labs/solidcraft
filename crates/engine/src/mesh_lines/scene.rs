@@ -13,7 +13,7 @@ use solidcraft_doc::{apply_point, apply_vector};
 use solidcraft_geom::{Aabb3, Mesh};
 
 use super::Refused;
-use super::meshes::{Placement, Scene, WORKERS, claim, transformed_bounds};
+use super::meshes::{Placement, Scene, claim, every_core, transformed_bounds};
 use super::progress::Stage;
 use super::projection::{Drawing, Line, Origin, Owner, Part, Path, View, bounds, clip, key, merge_lines, occluded, overlap, xy};
 
@@ -32,7 +32,7 @@ const WORK_PER_SEGMENT: usize = 400;
 const EDGE_ON: f64 = 1e-3;
 
 fn parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> Result<R, Refused> + Sync) -> Result<Vec<R>, Refused> {
-    solidcraft_kernel::map_on_threads(items, WORKERS, f).into_iter().map(|r| r.ok_or("export worker failed")?).collect()
+    solidcraft_kernel::map_on_threads(items, every_core(), f).into_iter().map(|r| r.ok_or("export worker failed")?).collect()
 }
 
 struct Node {
@@ -821,6 +821,7 @@ pub(crate) fn drawing_from(scene: &Scene, index: &Index, sketch: &[Part], view: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use solidcraft_viewport::Camera;
     #[test]
     fn coverage_handles_disjoint_spans_and_early_complete_coverage() {
@@ -1005,8 +1006,8 @@ mod tests {
             for a in angles {
                 let a = a * std::f64::consts::PI / N as f64;
                 row.push((a, mesh.positions.len() as u32));
-                mesh.positions.push(Vec3::new(5. * a.cos(), y, 5. * a.sin()));
-                mesh.normals.push(Vec3::new(a.cos(), 0., a.sin()));
+                mesh.positions.push(Vec3::new(5. * a.det_cos(), y, 5. * a.det_sin()));
+                mesh.normals.push(Vec3::new(a.det_cos(), 0., a.det_sin()));
             }
             rows.push(row);
         }

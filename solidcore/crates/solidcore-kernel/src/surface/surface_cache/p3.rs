@@ -1345,7 +1345,7 @@ fn ignore<T>(r: Result<T>) -> Result<Option<T>> {
 
 /// `sm_DefinitionBound` (the fork's 729f893): how far a surface may be off its net, a blend
 /// by its definition's certified bound, 0 for any other surface (its net is it).
-pub(crate) fn definition_bound(surface: &Surface) -> f64 {
+pub fn definition_bound(surface: &Surface) -> f64 {
     match surface.kind() {
         SurfaceKind::ProceduralBlend(p) => p.bound(),
         _ => 0.0,
@@ -1539,6 +1539,58 @@ mod tests {
             .expect("a normalizing huge control net must still build");
         let nodes = cache.base().tree().map_or(0, |t| t.nodes().len());
         assert!(nodes > 0);
+    }
+
+    /// A trimmed cache of a surface made a third time starts from the decomposition the
+    /// second build left on the surface, and is the cache a build makes.
+    #[test]
+    fn a_trimmed_cache_made_again_takes_its_base_tree_from_the_surfaces_memo() {
+        let k = Kernel::default();
+        let net = (0..4)
+            .map(|i| {
+                (0..4)
+                    .map(|j| {
+                        let (x, y) = (f64::from(i), f64::from(j));
+                        CPoint::new(x, y, 0.3 * x * x - 0.2 * x * y, NOW)
+                    })
+                    .collect()
+            })
+            .collect();
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let nurb = NurbSurface::new(net, 3, 3, knots.clone(), knots).unwrap();
+        let surface = Surface::from(BSplineSurface::from_nurb(nurb, false));
+        let made = || {
+            let cache = make_trim_srf_cache::<i64>(&k, &surface, Some(7)).unwrap();
+            assert!(cache.base().tree().is_some_and(|t| t.nodes().len() > 1));
+            format!("{cache:?}")
+        };
+        let built = || k.work_counters.derived_cache_tree_builds();
+        let first = made();
+        let second = made();
+        assert_eq!(built(), 2);
+        let third = made();
+        assert_eq!(built(), 2, "the third starts from the kept tree");
+        assert_eq!(first, second);
+        assert_eq!(second, third);
+        // a copy the copy constructor makes has a memo of its own
+        let copy = surface.clone();
+        let _ = make_trim_srf_cache::<i64>(&k, &copy, Some(7)).unwrap();
+        assert_eq!(built(), 3);
+        // a cancelled kernel gets no kept tree
+        let mut cancelled = Kernel::default();
+        let token = crate::kernel::CancelToken::new();
+        token.cancel();
+        cancelled.cancel = Some(token);
+        let refused = make_trim_srf_cache::<i64>(&cancelled, &surface, Some(7));
+        assert!(refused.is_err_and(|e| e.is_cancelled()));
+        // a kernel that counts its polls takes the kept tree as any other, and polls for it
+        let mut counting = Kernel::default();
+        let token = crate::kernel::CancelToken::after_polls(u64::MAX);
+        counting.cancel = Some(token.clone());
+        let kept = make_trim_srf_cache::<i64>(&counting, &surface, Some(7)).unwrap();
+        assert_eq!(counting.work_counters.derived_cache_tree_builds(), 0);
+        assert!(token.polls().is_some_and(|n| n > 0));
+        assert_eq!(format!("{kept:?}"), third);
     }
 
     fn translated_plane(x: f64) -> Surface {

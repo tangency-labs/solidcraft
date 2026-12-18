@@ -70,19 +70,25 @@ impl OpenSteps {
         let verify = bool_(p, "verify").unwrap_or(false);
         // One reading of the file gives the document, the model, whether it is signed, its
         // provenance records and the signature check, so all describe the same bytes.
-        let file = read_design(&mut Session::default(), path, verify)?;
+        // Opened in steps for a window: a signed file's model is read to show.
+        let (mut file, mut unread) = read_design(&mut Session::default(), path, verify, true)?;
         let disk = file.disk;
         let (mut doc, saved, chain) = (file.doc, file.model, file.chain);
         // A file with provenance must not adopt its excluded cache: the shield would then vouch
         // for geometry the signature does not cover.
         let signed = file.signed;
         // The app's open: another build's model is taken as it is, as a window's `doc.open` takes it.
-        let mut kept = OpenedEvaluation::find(path, &doc, saved.is_some() || signed || !super::reuse_kept(p)?, true);
+        let mut kept = OpenedEvaluation::find(path, file.content.as_deref(), saved.is_some() || signed || !super::reuse_kept(p)?, true);
         let kept_stale = kept.as_ref().is_some_and(|k| k.model.is_some() && !k.current);
         let saved = saved.or_else(|| kept.as_mut().and_then(|k| k.model.take()));
         let reused = kept.is_some() && saved.is_some();
+        // The file's cache from another build is neither taken, shown nor compared with a kept
+        // model taken: it is read only otherwise (#29815).
+        if !reused {
+            super::read_stale(&mut file.stale, &mut unread);
+        }
         // Another build's saved model is taken as it is, as a window's `doc.open` takes it.
-        let taken = !signed && saved.is_none() && file.stale.is_some() && super::stale_model_taken(&doc);
+        let taken = !signed && saved.is_none() && file.stale.is_some() && super::stale_model_taken();
         let (saved, file_stale, taken) = if taken { (None, None, file.stale) } else { (saved, file.stale, None) };
         let checked = OpenChecks {
             report: if verify { file.report } else { None },
@@ -95,8 +101,11 @@ impl OpenSteps {
         // A cache another build computed is shown while the design is evaluated, as `doc.open`
         // gives it; for a signed file, whose signature does not cover a cache, the cache it keeps
         // is only shown so.
-        let shown = file_stale.as_ref().filter(|_| !file.signed && !reused).or(file.shown.as_ref());
-        let provisional = shown.and_then(|stale| Session::provisional_from(doc.clone(), stale)).map(|provisional| {
+        let provisional = match file_stale.as_ref().filter(|_| !file.signed && !reused) {
+            Some(stale) => Session::provisional_from(doc.clone(), stale),
+            None => file.shown.as_ref().and_then(|shown| Session::provisional_showing(doc.clone(), shown)),
+        };
+        let provisional = provisional.map(|provisional| {
             let mut provisional = provisional.located_with(Some(path), chain.clone());
             provisional.disk = disk;
             provisional

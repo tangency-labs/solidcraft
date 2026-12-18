@@ -127,6 +127,7 @@ pub(crate) fn refuse(what: &str) -> KernelError {
 }
 
 mod imp {
+    use cad_geom::det::DetMath;
     use std::collections::BTreeSet;
 
     use solidcore_ops::sweep::Curve as SkinCurve;
@@ -363,6 +364,33 @@ mod imp {
         Ok(if step == Step::Defer { body.left_unchecked(&format!("SMLib {what}"), &[]) } else { body })
     }
 
+    /// [`body_of`] for a result valid by construction ([`crate::validation::step_certified`]):
+    /// checked only where the evaluation checks every step, and never left for the feature's end.
+    /// Its SMLib form is made now, from its record, as the check at the feature's end made it
+    /// (and kept it for the operations after): only the check is skipped, not the form. A record
+    /// SMLib's import refuses is not taken as proved: it goes to the check as [`body_of`]'s does.
+    fn body_of_certified(brep: Brep, what: &str) -> Result<Body> {
+        use crate::validation::Step;
+        let body = crate::native::body_from_smlib(&brep)?;
+        drop(brep);
+        if body.smlib().is_err() {
+            let step = crate::validation::step();
+            if step == Step::Check
+                && let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {what}"), body.record())?
+            {
+                return Err(failed(what, format!("SMLib's check refuses the result: {detail}")));
+            }
+            return Ok(if step == Step::Defer { body.left_unchecked(&format!("SMLib {what}"), &[]) } else { body });
+        }
+        let step = crate::validation::step_certified();
+        if step == Step::Check
+            && let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {what}"), body.record())?
+        {
+            return Err(failed(what, format!("SMLib's check refuses the result: {detail}")));
+        }
+        Ok(body)
+    }
+
     /// The body (a solid or a sheet) a schema 4 record describes, taken by SMLib as a
     /// modeller's own record (no healing) and checked there.
     pub(crate) fn body_from_record(record: &solidcore_record::brep::Brep, what: &str) -> Result<Body> {
@@ -470,7 +498,14 @@ mod imp {
         let distance = hi - lo;
         let base = plane.offset(lo);
         let top = plane.offset(hi);
-        let r = body.kernel_record();
+        // Each face's surface: from the record, or for a body another kernel holds (another
+        // kernel's cylinder, adopted), what its kernel gives of each face, so no record is made.
+        let surfaces: Vec<solidcore_record::brep::Surface> = if body.held_body().is_some() {
+            (0..body.face_count()).map(|f| body.face_exact(f).map(|exact| exact.surface)).collect::<Option<_>>()
+        } else {
+            Some(body.kernel_record().faces.iter().map(|face| face.surface.clone()).collect())
+        }
+        .ok_or_else(|| failed("cylinder", "a face's surface is not given"))?;
         let size = body.size().max(1e-9);
         let tol = (size * 1e-5 + 1e-9).min(0.25 * distance);
         let seg = region.outer.segs.first().copied().ok_or_else(|| KernelError::Failed("cylinder profile segment".into()))?;
@@ -487,15 +522,15 @@ mod imp {
                 _ => None,
             }
         };
-        let mut prov = Vec::with_capacity(r.faces.len());
-        let mut sources = Vec::with_capacity(r.faces.len());
+        let mut prov = Vec::with_capacity(surfaces.len());
+        let mut sources = Vec::with_capacity(surfaces.len());
         let (mut starts, mut ends, mut walls) = (0usize, 0usize, 0usize);
-        for face in &r.faces {
-            if matches!(face.surface, solidcore_record::brep::Surface::Cylinder { .. }) {
+        for surface in &surfaces {
+            if matches!(surface, solidcore_record::brep::Surface::Cylinder { .. }) {
                 walls += 1;
                 prov.push(record::profile(&[0usize]));
                 sources.push(Some(crate::FaceSource::ExtrudeSide { segment: seg, plane: None, coalesced: false }));
-            } else if let Some(pts) = cap_points(&face.surface) {
+            } else if let Some(pts) = cap_points(surface) {
                 if pts.iter().all(|pt| base.height(*pt).abs() <= tol) {
                     starts += 1;
                     prov.push(record::cap(false));
@@ -567,8 +602,8 @@ mod imp {
     /// on its edge in the start plane, or whose point in `inside` lies on it. Each point names
     /// the nearest edges or faces: one where SMLib split a curve or a wall lies on both.
     fn roles(body: &Body, start: &Plane, end: Option<&Plane>, edges: &[Seed], inside: &[Seed], rest_is_end: bool) -> Result<Vec<Role>> {
+        use solidcore_ops::eval_curve::ExactCurve;
         use solidcore_record::brep::{Curve as RecordCurve, Surface};
-        use solidcraft_kernel_services::brep::eval::CurveEval;
         let r = body.kernel_record();
         let size = body.size().max(1e-9);
         // A cap lies on its plane to the evaluation's precision. Sized to the body, that can exceed
@@ -605,7 +640,7 @@ mod imp {
             if start.height(a).abs() > reach || start.height(b).abs() > reach {
                 continue;
             }
-            let curve = CurveEval::new(e.parameters()).map_err(|err| KernelError::Failed(format!("extrude history: edge {i}: {err}")))?;
+            let curve = ExactCurve::read(e.parameters()).map_err(|err| KernelError::Failed(format!("extrude history: edge {i}: {err}")))?;
             let [t0, t1] = e.interval;
             let mid = curve.point(0.5 * (t0 + t1)).ok_or_else(|| KernelError::Failed(format!("extrude history: edge {i} has no middle")))?;
             if start.height(mid).abs() > reach {
@@ -631,15 +666,20 @@ mod imp {
                 }
                 _ => Some(64),
             };
-            base.push((i, curve, e.interval, [a, b], samples, reach, bounds.inflated(reach)));
+            // Each knot span lies in the box of the control points it uses (the convex-hull
+            // property, rational ones with positive weights too): a point farther than `reach`
+            // from every span's box and from both ends is farther from the curve than any match
+            // ([`super::spans_near`]).
+            let spans = super::span_boxes(e.parameters()).map(|boxes| boxes.into_iter().map(|b| b.inflated(reach)).collect::<Vec<_>>());
+            base.push((i, curve, e.interval, [a, b], samples, reach, bounds.inflated(reach), spans));
         }
         // Each seed's nearest edges, and the faces on them.
         let mut matched: Vec<(usize, usize)> = Vec::new();
         for s in edges {
             let ds: Vec<(usize, f64, f64)> = base
                 .iter()
-                .filter(|(.., bounds)| bounds.contains(s.at))
-                .map(|(i, curve, interval, [a, b], samples, reach, _)| {
+                .filter(|(_, _, _, ends, _, reach, bounds, spans)| bounds.contains(s.at) && super::spans_near(spans.as_deref(), *ends, *reach, s.at))
+                .map(|(i, curve, interval, [a, b], samples, reach, ..)| {
                     let Some(samples) = samples else { return (*i, s.at.dist_to_segment(*a, *b), *reach) };
                     let along = crate::surfaces::nearest_parameter_in(curve, *interval, s.at, *samples).map_or(f64::INFINITY, |(_, d)| d);
                     (*i, along.min(s.at.dist(*a)).min(s.at.dist(*b)), *reach)
@@ -805,7 +845,7 @@ mod imp {
                 return Err(KernelError::Invalid(format!("taper foot = {foot}")));
             }
             let knee = plane.offset(from + sign.signum() * foot);
-            let lean = -(distance * d.taper.tan() / (distance - foot)).atan();
+            let lean = -(distance * d.taper.det_tan() / (distance - foot)).det_atan();
             let prism = Brep::extrude(&c, p(dir), foot, 0.0, DraftCorner::default(), true).map_err(|e| failed("extrude", e))?;
             let slope =
                 Brep::extrude(&curves(&knee, pieces)?, p(dir), distance - foot, lean, corner(d.corner), true).map_err(|e| failed("extrude", e))?;
@@ -834,7 +874,9 @@ mod imp {
         let lean = draft.map_or(0.0, |d| -d.taper);
         let rule = draft.map_or(DraftCorner::default(), |d| corner(d.corner));
         let brep = Brep::extrude(&c, p(dir), distance, lean, rule, true).map_err(|e| failed("extrude", e))?;
-        let body = body_of(brep, "extrude")?;
+        // A straight prism over a region proven simple is a valid solid by construction.
+        let certified = draft.is_none() && region.is_some_and(|r| cad_geom::simple_region::prism_proven(r, distance));
+        let body = if certified { body_of_certified(brep, "extrude")? } else { body_of(brep, "extrude")? };
         named_extrusion(body, plane, pieces, region, &base, &top, &edges, draft.is_none() && sign > 0.0)
     }
 
@@ -938,7 +980,7 @@ mod imp {
                 return Err(KernelError::Invalid(format!("taper foot = {}", d.foot)));
             }
             let knee = plane.offset(from + sign.signum() * d.foot);
-            let lean = -(distance * d.taper.tan() / (distance - d.foot)).atan();
+            let lean = -(distance * d.taper.det_tan() / (distance - d.foot)).det_atan();
             let prism =
                 Brep::extrude(&curves(&base, pieces)?, p(dir), d.foot, 0.0, DraftCorner::default(), true).map_err(|e| failed("extrude", e))?;
             let slope =
@@ -1057,7 +1099,7 @@ mod imp {
 
     /// `v` turned by `a` right-handed about the unit `k` (Rodrigues).
     fn turned(v: Vec3, k: Vec3, a: f64) -> Vec3 {
-        v * a.cos() + k.cross(v) * a.sin() + k * (k.dot(v) * (1.0 - a.cos()))
+        v * a.det_cos() + k.cross(v) * a.det_sin() + k * (k.dot(v) * (1.0 - a.det_cos()))
     }
 
     /// The profile `pieces` on `plane` turned `angle` radians (signed, right-handed about `axis`)
@@ -1154,6 +1196,7 @@ mod imp {
             crate::sweep_path::crossing_check(plane, &tangents, false)?;
         } else {
             turning_check(plane, pieces, path)?;
+            in_path_plane_check(plane, path)?;
         }
         let runs = smooth_runs(path)?;
         if runs.len() > 1 {
@@ -1187,6 +1230,21 @@ mod imp {
         let Some(start) = path.first().map(crate::PathSeg::start) else { return Ok(()) };
         if path_starts_in(plane, pieces, start) {
             crate::sweep_path::crossing_check(plane, &[t0], true)?;
+        }
+        Ok(())
+    }
+
+    /// A profile turning with a path that runs in the profile's own plane all the way (every
+    /// direction of travel square to the plane's normal, to 1e-6 rad) stays in that plane at
+    /// every station and sweeps no volume, wherever it sits off the path: SMLib fails on it with a
+    /// bare status (#29057). It is refused as [`turning_check`] refuses a profile the path starts
+    /// in. A path that leaves the plane anywhere is left to the sweep, as a profile off the path
+    /// whose plane holds only the start's direction sweeps a volume.
+    fn in_path_plane_check(plane: &Plane, path: &[crate::PathSeg]) -> Result<()> {
+        if cad_geom::path::runs_square_to(path, plane.normal(), CROSSING_SAMPLES, 1e-6) {
+            return Err(KernelError::Invalid(
+                "the profile lies in the path's own plane, so carried along the path it would stay in that plane and sweep no volume: draw the profile across the path".into(),
+            ));
         }
         Ok(())
     }
@@ -1273,7 +1331,7 @@ mod imp {
         let mut runs = Vec::new();
         let mut from = 0;
         for (i, w) in ends.windows(2).enumerate() {
-            if w[0].1.dot(w[1].0) < (1e-3f64).cos() {
+            if w[0].1.dot(w[1].0) < (1e-3f64).det_cos() {
                 runs.push(from..i + 1);
                 from = i + 1;
             }
@@ -1384,8 +1442,8 @@ mod imp {
                 match arc_axis.normalized() {
                     Some(k) if radius > 0.0 => {
                         let theta = ((back / radius) * 1.1).min(arc_angle.abs());
-                        let one_minus_cos = if theta >= std::f64::consts::PI { 2.0 } else { 1.0 - theta.cos() };
-                        let sin_bound = if theta >= std::f64::consts::FRAC_PI_2 { 1.0 } else { theta.sin() };
+                        let one_minus_cos = if theta >= std::f64::consts::PI { 2.0 } else { 1.0 - theta.det_cos() };
+                        let sin_bound = if theta >= std::f64::consts::FRAC_PI_2 { 1.0 } else { theta.det_sin() };
                         let arc_disp = |w: Vec3| -> f64 {
                             let w_perp = w - k * w.dot(k);
                             let w_cross = w.cross(k);
@@ -1456,7 +1514,7 @@ mod imp {
                 Seg2::Line { a, b } => along(a).max(along(b)),
                 Seg2::Arc { center, radius, start, sweep } => {
                     let ends = along(p.seg.start()).max(along(p.seg.end()));
-                    let at = d2.y.atan2(d2.x);
+                    let at = d2.y.det_atan2(d2.x);
                     let delta =
                         if sweep >= 0.0 { (at - start).rem_euclid(std::f64::consts::TAU) } else { (start - at).rem_euclid(std::f64::consts::TAU) };
                     match d2.normalized() {
@@ -1741,7 +1799,7 @@ mod imp {
         // A closed path ends where it starts, with no caps; at a corner there the last run and the
         // first meet in a mitre too.
         let closed = end.dist(start) <= 1e-6;
-        let closing = (closed && last_t.dot(first_t) < (1e-3f64).cos()).then_some(first_t);
+        let closing = (closed && last_t.dot(first_t) < (1e-3f64).det_cos()).then_some(first_t);
         let mut pose = *plane;
         let mut parts: Vec<Brep> = Vec::with_capacity(runs.len());
         let mut inside = Vec::new();
@@ -2031,7 +2089,7 @@ mod imp {
     fn turn_between(at: Vec3, from: Vec3, to: Vec3) -> Affine {
         let k = from.cross(to);
         match k.normalized() {
-            Some(axis) if k.len() > 1e-12 => affine_turned(at, axis, k.len().atan2(from.dot(to))),
+            Some(axis) if k.len() > 1e-12 => affine_turned(at, axis, k.len().det_atan2(from.dot(to))),
             _ => IDENTITY,
         }
     }
@@ -2118,14 +2176,14 @@ mod imp {
                 let pts = seg.polyline(1e-3);
                 pts.windows(3)
                     .filter_map(|w| Some(((w[1] - w[0]).normalized()?, (w[2] - w[1]).normalized()?)))
-                    .map(|(u, v)| u.cross(v).atan2(u.dot(v)).abs())
+                    .map(|(u, v)| u.cross(v).det_atan2(u.dot(v)).abs())
                     .sum()
             }
             crate::PathSeg::Bezier(b) => {
                 let pts: Vec<Vec3> = std::iter::once(b.start()).chain(b.polyline(1e-3)).collect();
                 pts.windows(3)
                     .filter_map(|w| Some(((w[1] - w[0]).normalized()?, (w[2] - w[1]).normalized()?)))
-                    .map(|(u, v)| u.cross(v).len().atan2(u.dot(v)))
+                    .map(|(u, v)| u.cross(v).len().det_atan2(u.dot(v)))
                     .sum()
             }
         }
@@ -2148,7 +2206,7 @@ mod imp {
     /// as the exact cylinder: a profile of such circles alone is swept untwisted, and such holes
     /// in another outer loop are cut from the sweep of the rest. Other loops are skinned, and an
     /// arc centred on the line within a loop of other curves still is.
-    pub(crate) fn sweep_controlled(plane: &Plane, region: &NumberedRegion, path: &[crate::PathSeg], ctl: &crate::SweepControl) -> Result<Body> {
+    pub(crate) fn sweep_controlled(plane: &Plane, region: &NumberedRegion, path: &[crate::PathSeg], ctl: &crate::SweepOptions) -> Result<Body> {
         let pieces = pieces(region.loops());
         // A profile drawn away from the path's start is carried there as it is: it is the start
         // section, and the twist and the scale run from there.
@@ -2222,7 +2280,7 @@ mod imp {
     /// and its length, when the sweep's laws only turn the profile about that line through the
     /// path's start (no end scale, no rails): each station is then the profile turned about the
     /// axis and moved along it.
-    fn straight_axis(plane: &Plane, path: &[crate::PathSeg], ctl: &crate::SweepControl, start: Vec3) -> Option<(Vec3, f64)> {
+    fn straight_axis(plane: &Plane, path: &[crate::PathSeg], ctl: &crate::SweepOptions, start: Vec3) -> Option<(Vec3, f64)> {
         if ctl.scale != 1.0 || !ctl.rails.is_empty() {
             return None;
         }
@@ -2276,7 +2334,7 @@ mod imp {
         plane: &Plane,
         region: &NumberedRegion,
         path: &[crate::PathSeg],
-        ctl: &crate::SweepControl,
+        ctl: &crate::SweepOptions,
         start: Vec3,
         bores: &[(Vec3, f64)],
         straight: Option<(Vec3, f64)>,
@@ -2376,7 +2434,7 @@ mod imp {
         region: &NumberedRegion,
         path: &[crate::PathSeg],
         runs: &[std::ops::Range<usize>],
-        ctl: &crate::SweepControl,
+        ctl: &crate::SweepOptions,
     ) -> Result<Body> {
         let translate = ctl.orientation == crate::SweepOrientation::Parallel;
         let pieces = pieces(region.loops());
@@ -2398,7 +2456,7 @@ mod imp {
                 "a sweep with an end scale can't go round a closed path: its last section would have to land on its first".into(),
             ));
         }
-        let closing = (closed && last_t.dot(first_t) < (1e-3f64).cos()).then_some(first_t);
+        let closing = (closed && last_t.dot(first_t) < (1e-3f64).det_cos()).then_some(first_t);
         let reach = pieces
             .iter()
             .flat_map(|x| (0..=8).map(move |i| x.seg.point_at(f64::from(i) / 8.0)))
@@ -2435,7 +2493,7 @@ mod imp {
                 crate::SweepOrientation::Direction(_) if ri > 0 => direction_offset(plane, start, first_t, a0, t0, u0, ctl, &at_start)?,
                 _ => 0.0,
             };
-            let run_ctl = crate::SweepControl {
+            let run_ctl = crate::SweepOptions {
                 orientation: ctl.orientation,
                 twist: ctl.twist * (u1 - u0) - back,
                 scale: law(u1) / law(u0),
@@ -2541,10 +2599,10 @@ mod imp {
         a0: Vec3,
         t0: Vec3,
         u0: f64,
-        ctl: &crate::SweepControl,
+        ctl: &crate::SweepOptions,
         at_start: &Affine,
     ) -> Result<f64> {
-        let law = crate::SweepControl { twist: ctl.twist * u0, scale: 1.0 + (ctl.scale - 1.0) * u0, rails: Vec::new(), ..ctl.clone() };
+        let law = crate::SweepOptions { twist: ctl.twist * u0, scale: 1.0 + (ctl.scale - 1.0) * u0, rails: Vec::new(), ..ctl.clone() };
         // A two-station path from the start to here with the two directions: the law's section here.
         let st = crate::sweep_path::controlled_stations(plane, &[start, a0], &[first_t, t0], &[], &law)?;
         let want = st.last().map(|s| s.apply(plane.x)).ok_or_else(|| KernelError::Invalid("sweep path".into()))?;
@@ -2556,7 +2614,7 @@ mod imp {
         let (Some(w), Some(h)) = (flat(want), flat(have)) else {
             return Err(KernelError::Invalid("the profile lies along the sweep path at a corner".into()));
         };
-        Ok(w.cross(h).dot(axis).atan2(w.dot(h)))
+        Ok(w.cross(h).dot(axis).det_atan2(w.dot(h)))
     }
 
     /// The guide rails cut at the path's corners, one set per run: each rail must turn with the
@@ -2595,7 +2653,7 @@ mod imp {
                     let (Some(p), Some(q), Some(r)) = (rail.get(j - 1), rail.get(j), rail.get(j + 1)) else { return false };
                     let (Some(d1), Some(d2)) = ((*q - *p).normalized(), (*r - *q).normalized()) else { return false };
                     (*q - at).dot(m).abs() <= tol
-                        && (d1.dot(d2).clamp(-1.0, 1.0).acos() - turn).abs() <= 1e-3
+                        && (d1.dot(d2).clamp(-1.0, 1.0).det_acos() - turn).abs() <= 1e-3
                         && d1.cross(d2).normalized().is_some_and(|kr| kr.dot(k) > 1.0 - 1e-6)
                 });
                 let j = corner.ok_or_else(|| refused(ci))?;
@@ -2638,7 +2696,7 @@ mod imp {
     /// reaches across the mitre by its slant as well. A little further than the farthest point,
     /// so the cut back runs through the walls, never along the run's own end.
     fn mitre_lead(offsets: &[(f64, f64)], reach: f64, turn: f64, ahead: bool) -> f64 {
-        let k = (turn * 0.5).tan();
+        let k = (turn * 0.5).det_tan();
         let need = offsets.iter().map(|(s, w)| w * k + if ahead { -s } else { *s }).fold(0.0f64, f64::max);
         need * 1.1 + reach * 1e-3 + 1e-6
     }
@@ -2646,7 +2704,7 @@ mod imp {
     /// The plane halving the corner at `at` from direction `t1` to `t2` (its unit normal, corner
     /// axis, binormal, half-turn cosine, and turn); a path that turns back on itself has none.
     fn mitre_of(at: Vec3, t1: Vec3, t2: Vec3) -> Result<CornerMitre> {
-        let turn = t1.dot(t2).clamp(-1.0, 1.0).acos();
+        let turn = t1.dot(t2).clamp(-1.0, 1.0).det_acos();
         if turn > std::f64::consts::PI - 1e-3 {
             return Err(KernelError::Invalid("the path turns back on itself at a corner".into()));
         }
@@ -2831,7 +2889,7 @@ mod imp {
         let middle = solidcore_ops::sweep::LoftEndAt { curve: 0, fraction: 0.5 };
         let frames = solidcore_ops::sweep::loft_end_frames(&curves, degree, true, [middle; 2])
             .map_err(|e| KernelError::Failed(format!("loft end frames: {e}")))?;
-        Ok(frames.map(crate::LoftEndFrame::of))
+        Ok(frames.map(crate::loft_shape::end_frame))
     }
 
     /// Both ends of a loft as the skin without conditions leaves them, only passing through
@@ -2875,7 +2933,7 @@ mod imp {
         connected: bool,
     ) -> Result<Body> {
         if ends != [solidcore_ops::sweep::LoftEnd::Free; 2] {
-            let made = solidcore_ops::sweep::loft_with_ends(curves, true, ends).map_err(|e| match e {
+            let made = crate::watch::under_stop(|| solidcore_ops::sweep::loft_with_ends(curves, true, ends)).map_err(|e| match e {
                 solidcore_ops::Error::Argument => KernelError::Invalid("loft: a section or an end refused".into()),
                 e => KernelError::Failed(format!("loft: {e}")),
             })?;
@@ -2886,7 +2944,9 @@ mod imp {
             let brep = Brep::loft(curves, degree, true).map_err(|e| failed("loft", e))?;
             return loft_roles(body_of(brep, "loft")?, sections, first);
         }
-        let made = solidcore_ops::sweep::loft_leaving(curves, degree, true, leaves)
+        // (under the job's stop: a dialog's preview left behind stops in the check that the walls
+        // do not fold, which can take seconds to refuse them, #28187)
+        let made = crate::watch::under_stop(|| solidcore_ops::sweep::loft_leaving(curves, degree, true, leaves))
             .map_err(|e| crate::loft_shape::leave_refused(&e, first != 0).unwrap_or_else(|| KernelError::Failed(format!("loft: {e}"))))?;
         let (record, _) = made.to_record().map_err(|e| KernelError::Failed(format!("loft: {e}")))?;
         loft_roles(body_from_record(&record, "loft")?, sections, first)
@@ -2962,9 +3022,16 @@ mod imp {
     }
 
     /// The loft through `sections` (as [`loft`] takes them) guided by 3…16 `rails`: solidcore's
-    /// ([`railed_skin`]), capped into a solid.
-    pub(crate) fn loft_many_rails(sections: &[(Plane, Vec<Piece>)], first: usize, rails: &[Vec<Vec3>], fit: crate::RailFit) -> Result<Body> {
-        loft_roles(body_from_record(&railed_skin(&skin_sections(&matched(sections)?)?, rails, fit, true)?, "loft")?, sections, first)
+    /// ([`railed_skin`]), capped into a solid. With `runs`, each run of one drawn curve is one
+    /// curve of the skin ([`rail_sections`]), as along one or two rails.
+    pub(crate) fn loft_many_rails(
+        sections: &[(Plane, Vec<Piece>)],
+        first: usize,
+        rails: &[Vec<Vec3>],
+        fit: crate::RailFit,
+        runs: bool,
+    ) -> Result<Body> {
+        loft_roles(body_from_record(&railed_skin(&skin_sections(&rail_sections(sections, runs)?)?, rails, fit, true)?, "loft")?, sections, first)
     }
 
     /// The loft through `sections` (as [`loft`] takes them, each on the plane it was drawn on)
@@ -3086,13 +3153,12 @@ mod imp {
         curves(plane, pieces)
     }
 
-    /// [`loft_to_point`] following one or two guide `rails` (polylines from the section to the
-    /// apex), `fit` saying how they reshape the section on the way: the base is the start cap, each
-    /// wall comes from the segment it stands on.
+    /// [`loft_to_point`] following 1…[`crate::MAX_LOFT_RAILS`] guide `rails` (polylines from the
+    /// section to the apex), `fit` saying how one or two reshape the section on the way (three or
+    /// more warp it onto them): the base is the start cap, each wall comes from the segment it
+    /// stands on.
     pub(crate) fn loft_to_point_with_rails(plane: &Plane, pieces: &[Piece], apex: Vec3, rails: &[Vec<Vec3>], fit: crate::RailFit) -> Result<Body> {
-        if rails.is_empty() || rails.len() > 2 {
-            return Err(KernelError::Invalid("a loft to a point takes one or two guide rails".into()));
-        }
+        check_rail_count(rails.len())?;
         let segs: Vec<Seg2> = pieces.iter().map(|x| x.seg).collect();
         let base = crate::loft_rails::Section::of(plane, &segs, pieces.iter().map(|x| x.numbers.clone()).collect())?;
         let (rows, along) = crate::loft_rails::railed_to_point(&base, apex, rails, fit)?;
@@ -3145,9 +3211,107 @@ mod imp {
     }
 }
 
+/// The box of each knot span of a spline, from the control points that span uses (degree `p`
+/// span `[u_k, u_k+1)` uses `P_(k-p) ..= P_k`), for the seed match of an extrusion's history
+/// (T-7072: every seed was searched along every spline edge whose whole box held it, eight
+/// samples a span). `None` for a curve that is not a spline, or a rational one with a weight
+/// that is not positive, whose spans need not lie in their points' boxes.
+fn span_boxes(c: &solidcore_record::brep::Curve) -> Option<Vec<solidcraft_geom::Aabb3>> {
+    use solidcore_record::brep::Curve as RecordCurve;
+    let (knots, points): (&[f64], Vec<Vec3>) = match c {
+        RecordCurve::Spline { knots, points } => (knots, points.iter().map(|q| crate::body::v3(*q)).collect()),
+        RecordCurve::RationalSpline { knots, homogeneous } if homogeneous.iter().all(|h| h[3] > 0.0) => {
+            (knots, homogeneous.iter().map(|h| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3])).collect())
+        }
+        _ => return None,
+    };
+    let p = knots.len().checked_sub(points.len() + 1)?;
+    let mut boxes = Vec::new();
+    for k in p..points.len() {
+        let (Some(&lo), Some(&hi)) = (knots.get(k), knots.get(k + 1)) else { return None };
+        if hi <= lo {
+            continue;
+        }
+        let mut b = solidcraft_geom::Aabb3::EMPTY;
+        for q in points.get(k - p..=k)? {
+            b.add(*q);
+        }
+        boxes.push(b);
+    }
+    Some(boxes)
+}
+
+/// Whether `at` may lie within `reach` of an edge with ends `ends` whose spans' boxes, each
+/// grown by `reach`, are `spans` (`None`: not known, so it may). A point outside every grown box
+/// and farther than `reach` from both ends is farther from every point of the edge than
+/// `reach`, so no search along it can find it close enough to match: skipping it changes no
+/// match.
+fn spans_near(spans: Option<&[solidcraft_geom::Aabb3]>, [a, b]: [Vec3; 2], reach: f64, at: Vec3) -> bool {
+    let Some(spans) = spans else { return true };
+    at.dist(a) <= reach || at.dist(b) <= reach || spans.iter().any(|s| s.contains(at))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
+    /// The seed match's pre-filter skips only edges no search could find a point within reach
+    /// on: for points around a 30-span spline (rational and not), wherever the span boxes say
+    /// "not near", every point of the curve, sampled densely, is farther than `reach`, and so is
+    /// the nearest-parameter search's answer; the curve's own points are always near.
+    #[test]
+    fn the_span_box_prefilter_skips_only_edges_out_of_reach() {
+        use solidcore_ops::eval_curve::ExactCurve;
+        use solidcore_record::Vec3;
+        use solidcore_record::brep::Curve as RecordCurve;
+        use solidcraft_geom::prelude::*;
+        let spans = 30;
+        let count = spans + 3;
+        let mut knots = vec![0.0; 4];
+        knots.extend((1..spans).map(|i| i as f64 / spans as f64));
+        knots.extend([1.0; 4]);
+        let points: Vec<[f64; 3]> = (0..count).map(|i| [i as f64, ((i * 7) % 5) as f64 - 2.0, (i % 3) as f64]).collect();
+        let homogeneous: Vec<[f64; 4]> = points
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let w = 1.0 + (i % 4) as f64 * 0.25;
+                [p[0] * w, p[1] * w, p[2] * w, w]
+            })
+            .collect();
+        for c in
+            [RecordCurve::Spline { knots: knots.clone(), points: points.clone() }, RecordCurve::RationalSpline { knots: knots.clone(), homogeneous }]
+        {
+            let exact = ExactCurve::read(&c).unwrap();
+            let boxes = super::span_boxes(&c).expect("a spline's span boxes");
+            assert_eq!(boxes.len(), spans);
+            let ends = [exact.point(0.0).unwrap(), exact.point(1.0).unwrap()];
+            let curve_points: Vec<Vec3> = (0..=6000).map(|k| exact.point(k as f64 / 6000.0).unwrap()).collect();
+            for reach in [0.05, 0.4, 1.5] {
+                let grown: Vec<_> = boxes.iter().map(|b| b.inflated(reach)).collect();
+                let mut skipped = 0;
+                for x in 0..70 {
+                    for y in 0..14 {
+                        for z in 0..6 {
+                            let at = Vec3::new(-2.0 + x as f64 * 0.53, -4.0 + y as f64 * 0.61, -1.5 + z as f64 * 0.83);
+                            if super::spans_near(Some(&grown), ends, reach, at) {
+                                continue;
+                            }
+                            skipped += 1;
+                            let closest = curve_points.iter().map(|q| q.dist(at)).fold(f64::INFINITY, f64::min);
+                            assert!(closest > reach, "{at:?} skipped at reach {reach} but {closest} from the curve");
+                            let searched = crate::surfaces::nearest_parameter_in(&exact, [0.0, 1.0], at, 8 * spans).map_or(f64::INFINITY, |(_, d)| d);
+                            assert!(searched > reach, "{at:?}: the search found {searched}");
+                        }
+                    }
+                }
+                assert!(skipped > 0, "reach {reach}: nothing skipped, the filter is not exercised");
+                for q in curve_points.iter().step_by(97) {
+                    assert!(super::spans_near(Some(&grown), ends, reach, *q), "a point of the curve was skipped");
+                }
+            }
+        }
+    }
+
     /// The corner pieces of a sweep along a path are joined in a balanced tree (#14451): every join
     /// is of two neighbouring stretches, left first, and for 180 runs (a 181-point polyline) the
     /// joins take in 180 · 8 = 1440 pieces' worth of operands at most, where joining each piece onto

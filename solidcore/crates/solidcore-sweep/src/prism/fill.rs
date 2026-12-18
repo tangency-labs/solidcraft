@@ -99,7 +99,7 @@
 use crate::math::det;
 use std::f64::consts::{PI, TAU};
 
-use crate::error::{Failure, Fit, FitMeasure, Reason, Result, SolidError};
+use crate::error::{Bound, Failure, Fit, FitMeasure, Reason, Result, SolidError};
 use crate::kernel::Kernel;
 use crate::math::{Point2, Vec2};
 use crate::prism::arc_conversion::{bulge_arc, Vertex};
@@ -527,15 +527,15 @@ fn build(k: &Kernel, section: &Channel, options: &FillOptions) -> Result<Filled>
         } else {
             FillFailure::ConcaveFaceTooDeep { side, depth }
         };
-        let fit = if upper < floor {
-            zone
+        let (fit, bound) = if upper < floor {
+            (zone, Bound::AtMost)
         } else if depth < floor {
-            floor
+            (floor, Bound::AtLeast)
         } else {
-            upper
+            (upper, Bound::AtMost)
         };
         return Err(Failure::new(OP, Reason::Fill(why))
-            .with_fit(Fit::new(fit, FitMeasure::Distance, None))
+            .with_fit(Fit::closed(fit, FitMeasure::Distance, bound, None))
             .into_error());
     }
     // blended toes at two levels with no blend circle: refused as such, not as too high
@@ -602,9 +602,14 @@ fn build(k: &Kernel, section: &Channel, options: &FillOptions) -> Result<Filled>
                 ProfileRefusal::LineOrArc => {
                     "a line or arc of the section that does not build (too short or too small)"
                 }
-                ProfileRefusal::Budget | ProfileRefusal::FreeForm => {
-                    "a section that is not one closed loop"
+                ProfileRefusal::SegmentBudget(_) => {
+                    "the section exceeds the planar profile segment limit"
                 }
+                ProfileRefusal::EmptyLoop(_) => "the section loop is empty",
+                ProfileRefusal::OpenLoop(_) => "the section loop has an open join",
+                ProfileRefusal::ClosureTolerance => "the section closure tolerance is invalid",
+                ProfileRefusal::FreeForm => "a free-form segment of the section does not build",
+                _ => "the section did not pass the planar profile check",
             },
         ));
     }
@@ -913,7 +918,12 @@ fn shallow(
     if size < floor && !matches!(contour, Contour::Concave { .. }) {
         return Err(
             Failure::new(OP, Reason::Fill(FillFailure::FaceTooShallow { side, size }))
-                .with_fit(Fit::new(floor, FitMeasure::Distance, None))
+                .with_fit(Fit::closed(
+                    floor,
+                    FitMeasure::Distance,
+                    Bound::AtLeast,
+                    None,
+                ))
                 .into_error(),
         );
     }
@@ -981,7 +991,7 @@ fn check_face(side: FillSide, p: Point2, q: Point2, contour: Contour, eps: f64) 
             OP,
             Reason::Fill(FillFailure::ConvexFaceTooHigh { side, height }),
         )
-        .with_fit(Fit::new(fit, FitMeasure::Distance, None))
+        .with_fit(Fit::closed(fit, FitMeasure::Distance, Bound::AtMost, None))
         .into_error());
     }
     Ok(())
@@ -999,7 +1009,7 @@ fn unbuilt(side: FillSide, p: Point2, q: Point2, contour: Contour) -> SolidError
                 OP,
                 Reason::Fill(FillFailure::ConcaveFaceTooDeep { side, depth }),
             )
-            .with_fit(Fit::new(a, FitMeasure::Distance, None))
+            .with_fit(Fit::closed(a, FitMeasure::Distance, Bound::AtMost, None))
             .into_error();
         }
         Contour::Flat => return SolidError::invalid_input(OP, "a face that does not build"),
@@ -1008,7 +1018,12 @@ fn unbuilt(side: FillSide, p: Point2, q: Point2, contour: Contour) -> SolidError
         OP,
         Reason::Fill(FillFailure::ConvexFaceTooHigh { side, height }),
     )
-    .with_fit(Fit::new(a + overlap, FitMeasure::Distance, None))
+    .with_fit(Fit::closed(
+        a + overlap,
+        FitMeasure::Distance,
+        Bound::AtMost,
+        None,
+    ))
     .into_error()
 }
 

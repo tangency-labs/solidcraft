@@ -2,6 +2,7 @@
 //! ties only part of a placement, several between two parts add up, they start from where the
 //! parts are, and they keep holding as the parts change size.
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
@@ -153,7 +154,7 @@ fn an_angle_relation_holds_its_tilt_and_follows_an_edit() {
     relation(&mut s, "point_on_plane", "Top", "Corner", json!({}));
     let tilt = |s: &Session| {
         let n = place(s, "Bracket", Vec3::new(10.0, 505.0, 0.0)) - place(s, "Bracket", Vec3::new(10.0, 505.0, 1.0));
-        n.normalized().map_or(f64::NAN, |n| n.dot(Vec3::Z).acos().to_degrees())
+        n.normalized().map_or(f64::NAN, |n| n.dot(Vec3::Z).det_acos().to_degrees())
     };
     // 0 deg is mated: the bracket's bottom against the top, its outward normal straight down.
     let r = relation(&mut s, "angle", "Top", "Bottom", json!({"angle": "30 deg"}));
@@ -261,6 +262,7 @@ fn a_panel_full_of_parts_placed_by_relations_stays_solved() {
                 captured: None,
                 base_values: None,
                 base_exprs: Vec::new(),
+                starts_at: None,
                 constraint: None,
                 dynamics: Vec::new(),
             };
@@ -310,7 +312,7 @@ fn hinged_leaf() -> Session {
 /// How far the leaf is turned on the hinge, in degrees: its side's normal about x.
 fn leaf_turn(s: &Session) -> f64 {
     let n = place(s, "Leaf", Vec3::new(50.0, 56.0, 40.0)) - place(s, "Leaf", Vec3::new(50.0, 55.0, 40.0));
-    n.z.atan2(n.y).to_degrees()
+    n.z.det_atan2(n.y).to_degrees()
 }
 
 /// An angle relation on a hinged part: as its angle changes the part keeps to its side of the
@@ -1096,4 +1098,214 @@ fn concentric_and_flush_on_fasteners_in_large_loop_group_do_not_jump_to_six_dof(
         let list = run(&mut s, "joint.list", json!({}));
         assert_eq!(dof_of(&list, &s, "Fastener15"), Some(want_both), "fixed={fixed_plate_a}: {list}");
     }
+}
+
+/// Concentric (and Insert) between a round hole on one component and a 180° semicircular slot /
+/// keyhole end on another (#30846): through slot, blind-slot floor rim (flat face normal opposite
+/// cylinder end axis), stepped / counterbored slot rim (two coaxial half-cylinders meeting at the
+/// step), filleted outer rim (across a coaxial torus bevel), small slot on a large plate, and an
+/// exact circular arc edge on a non-cylindrical (torus) face.
+#[test]
+fn concentric_accepts_semicircular_slot_arc_and_half_cylinder() {
+    let pegboard_and_slot = |blind: bool, stepped: bool, filleted: bool, plate_size: f64, r_slot: f64| {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Pegboard"}));
+        run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 5, "corner": [0, 0, 20]}));
+        run(&mut s, "solid.cylinder", json!({"base": [30, 30, 19], "axis": [0, 0, 1], "radius": 4, "height": 7, "operation": "cut"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let peg = occ(&s, "Pegboard");
+        run(&mut s, "occurrence.ground", json!({"occurrence": peg, "grounded": true}));
+
+        run(&mut s, "component.create", json!({"name": "Lower"}));
+        let h = 10.0;
+        run(&mut s, "solid.box", json!({"length": plate_size, "width": plate_size, "height": h, "corner": [50, 20, 0], "body_name": "Lower"}));
+        let cx = 50.0 + plate_size * 0.5;
+        let cy = 20.0 + plate_size * 0.5;
+
+        if stepped {
+            // Outer wider recessed slot cut first from z=10 down to z=6 (depth 4).
+            run(&mut s, "sketch.create", json!({"plane": {"face": [51, 21, h]}}));
+            run(&mut s, "sketch.slot.center_to_center", json!({"p0": [cx, cy - 10.0], "p1": [cx, cy], "width": (r_slot + 2.5) * 2.0}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"distance": 4, "direction": "negative", "operation": "cut"}));
+            // Inner narrower through slot cut second from z=6 down to z=0.
+            run(&mut s, "sketch.create", json!({"plane": {"face": [cx, cy - 5.0, 6]}}));
+            run(&mut s, "sketch.slot.center_to_center", json!({"p0": [cx, cy - 10.0], "p1": [cx, cy], "width": r_slot * 2.0}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"distance": 7, "direction": "negative", "operation": "cut"}));
+        } else {
+            run(&mut s, "sketch.create", json!({"plane": {"face": [51, 21, h]}}));
+            run(&mut s, "sketch.slot.center_to_center", json!({"p0": [cx, cy - 10.0], "p1": [cx, cy], "width": r_slot * 2.0}));
+            run(&mut s, "sketch.finish", json!({}));
+            let depth = if blind { 4.0 } else { h + 1.0 };
+            run(&mut s, "solid.extrude", json!({"distance": depth, "direction": "negative", "operation": "cut"}));
+            if filleted {
+                run(&mut s, "solid.fillet", json!({"edges": [[cx, cy + r_slot, h]], "radius": 1.0, "body": "Lower"}));
+            }
+        }
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        (s, cx, cy)
+    };
+
+    let peg_hole = json!({"occurrence": "Pegboard", "circle": [30, 30, 25], "z": [0, 0, 1]});
+    for (label, blind, stepped, filleted, plate_size, r_slot, pick_offset, z_dir) in [
+        ("through_top_rim", false, false, false, 60.0, 4.0, [0.0, 0.0, 10.0], Some([0.0, 0.0, 1.0])),
+        ("through_bottom_rim", false, false, false, 60.0, 4.0, [0.0, 0.0, 0.0], Some([0.0, 0.0, -1.0])),
+        ("through_wall", false, false, false, 60.0, 4.0, [0.0, 4.0, 5.0], None),
+        ("blind_floor_rim", true, false, false, 60.0, 4.0, [0.0, 0.0, 6.0], Some([0.0, 0.0, 1.0])),
+        ("stepped_step_rim", false, true, false, 60.0, 4.0, [0.0, 0.0, 6.0], Some([0.0, 0.0, 1.0])),
+        ("filleted_outer_rim", false, false, true, 60.0, 4.0, [0.0, 0.0, 10.0], Some([0.0, 0.0, 1.0])),
+        ("small_slot_large_plate", false, false, false, 400.0, 1.5, [0.0, 0.0, 10.0], Some([0.0, 0.0, 1.0])),
+    ] {
+        let (mut s, cx, cy) = pegboard_and_slot(blind, stepped, filleted, plate_size, r_slot);
+        let p = [cx + pick_offset[0], cy + pick_offset[1], pick_offset[2]];
+        let pick = match z_dir {
+            Some(z) => json!({"occurrence": "Lower", "circle": p, "z": z}),
+            None => json!({"occurrence": "Lower", "circle": p}),
+        };
+        let r = constrain(&mut s, "concentric", peg_hole.clone(), pick.clone(), json!({}));
+        assert!(clean(&r), "{label}: {r}");
+        assert_eq!(dof_of(&r, &s, "Lower"), Some(2), "{label}: {r}");
+        // The slot arc centre aligns to the pegboard hole axis (30, 30), and Lower stays upright.
+        let moved_bot = place(&s, "Lower", Vec3::new(cx, cy, 0.0));
+        let moved_top = place(&s, "Lower", Vec3::new(cx, cy, 10.0));
+        assert!((moved_bot.x - 30.0).abs() < 1e-5 && (moved_bot.y - 30.0).abs() < 1e-5, "{label}: {moved_bot:?}");
+        assert!((moved_top.x - 30.0).abs() < 1e-5 && (moved_top.y - 30.0).abs() < 1e-5, "{label}: {moved_top:?}");
+        assert!(moved_top.z > moved_bot.z + 9.9, "{label}: Lower must stay upright: {moved_bot:?} -> {moved_top:?}");
+        let j = s.doc.assembly.joints.first().unwrap();
+        assert!(
+            matches!(&j.b.snap, solidcraft_doc::joints::Snap::CircleCenter { face: Some(_), end: Some(_), .. }),
+            "{label}: expected persistent CircleCenter with face and end, got {:?}",
+            j.b.snap
+        );
+
+        // Insert also accepts the same 180° slot arc pick and seats the rim at z = 25.
+        let (mut s_ins, cx, cy) = pegboard_and_slot(blind, stepped, filleted, plate_size, r_slot);
+        let r_ins = constrain(&mut s_ins, "insert", peg_hole.clone(), pick, json!({}));
+        assert!(clean(&r_ins), "{label} insert: {r_ins}");
+        assert_eq!(dof_of(&r_ins, &s_ins, "Lower"), Some(1), "{label} insert: {r_ins}");
+        let seated = place(&s_ins, "Lower", Vec3::new(cx, cy, if z_dir.is_some() { pick_offset[2] } else { 10.0 }));
+        if z_dir.is_some() {
+            assert!(near(seated, Vec3::new(30.0, 30.0, 25.0), 1e-5), "{label} insert: {seated:?}");
+        }
+    }
+
+    // A planar face paired with a slot arc is still refused by Concentric.
+    let (mut s, cx, cy) = pegboard_and_slot(true, false, false, 60.0, 4.0);
+    let e = s
+        .execute(
+            "assembly.constraint.create",
+            &json!({
+                "type": "concentric",
+                "a": {"occurrence": "Pegboard", "face": [5, 5, 25]},
+                "b": {"occurrence": "Lower", "circle": [cx, cy, 6], "z": [0, 0, 1]},
+            }),
+        )
+        .expect_err("planar face must still be refused")
+        .to_string();
+    assert!(e.contains("two round faces"), "{e}");
+    assert!(s.doc.assembly.joints.is_empty());
+
+    // Exact circular arc edge on a standalone torus (no adjacent cylinder/cone): Concentric keeps
+    // a persistent exact-edge Axis origin instead of degrading to a static Point, preserves explicit
+    // `x`, and Insert accepts it while still rejecting datum axes.
+    let make_ring_assembly = || {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Pegboard"}));
+        run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 5, "corner": [0, 0, 20]}));
+        run(&mut s, "solid.cylinder", json!({"base": [30, 30, 19], "axis": [0, 0, 1], "radius": 4, "height": 7, "operation": "cut"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let peg = occ(&s, "Pegboard");
+        run(&mut s, "occurrence.ground", json!({"occurrence": peg, "grounded": true}));
+        run(&mut s, "component.create", json!({"name": "Ring"}));
+        run(&mut s, "solid.torus", json!({"center": [80, 50, 0], "axis": [0, 0, 1], "major": 10, "minor": 3, "operation": "new"}));
+        // Cut the torus in half at z = 0 so it has an exact circular edge on the plane z = 0
+        // bounded only by the torus and the planar cut face (no cylinder or cone).
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [60, 30, -10], "operation": "cut"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        s
+    };
+
+    let mut s = make_ring_assembly();
+    let r = constrain(
+        &mut s,
+        "concentric",
+        peg_hole.clone(),
+        json!({"occurrence": "Ring", "circle": [80, 50, 0], "z": [0, 0, -1], "x": [0, 1, 0]}),
+        json!({}),
+    );
+    assert!(clean(&r), "torus circular edge: {r}");
+    assert_eq!(dof_of(&r, &s, "Ring"), Some(2), "{r}");
+    let moved = place(&s, "Ring", Vec3::new(80.0, 50.0, 0.0));
+    assert!((moved.x - 30.0).abs() < 1e-5 && (moved.y - 30.0).abs() < 1e-5, "torus axis aligned: {moved:?}");
+    assert!(matches!(s.doc.assembly.joints[0].b.snap, solidcraft_doc::joints::Snap::Axis { .. }), "{:?}", s.doc.assembly.joints[0].b.snap);
+    let b_frame = solidcraft_doc::joints::resolve_origin(&s.doc, &s.model.state(), &s.doc.assembly.joints[0].b).unwrap();
+    let bx = Vec3::new(b_frame[0][0], b_frame[0][1], b_frame[0][2]);
+    assert!(bx.x.abs() < 1e-6 && (bx.y - 1.0).abs() < 1e-6 && bx.z.abs() < 1e-6, "explicit x kept: {bx:?}");
+
+    // Insert accepts the standalone circular edge (carrying its rim centre), and still rejects a datum axis.
+    let mut s = make_ring_assembly();
+    let r = constrain(&mut s, "insert", peg_hole.clone(), json!({"occurrence": "Ring", "circle": [80, 50, 0], "z": [0, 0, -1]}), json!({}));
+    assert!(clean(&r), "insert on torus circular edge: {r}");
+    assert_eq!(dof_of(&r, &s, "Ring"), Some(1), "{r}");
+    let moved = place(&s, "Ring", Vec3::new(80.0, 50.0, 0.0));
+    assert!((moved.x - 30.0).abs() < 1e-5 && (moved.y - 30.0).abs() < 1e-5 && (moved.z - 25.0).abs() < 1e-5, "insert seated: {moved:?}");
+    let e = s
+        .execute("assembly.constraint.create", &json!({"type": "insert", "a": peg_hole, "b": {"occurrence": "Ring", "axis": "Z"}}))
+        .expect_err("datum axis must still be refused by Insert")
+        .to_string();
+    assert!(e.contains("two round edges"), "{e}");
+
+    // Combine placement rejects a rim-derived edge axis on a third body while allowing one on the
+    // tool/target or a body-independent datum axis.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 10, "corner": [0, 0, 0], "body_name": "Target"}));
+    run(&mut s, "solid.cylinder", json!({"base": [15, 15, -1], "axis": [0, 0, 1], "radius": 4, "height": 12, "operation": "cut"}));
+    run(&mut s, "solid.torus", json!({"center": [60, 15, 0], "axis": [0, 0, 1], "major": 6, "minor": 2, "operation": "new", "body_name": "Tool"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 5, "corner": [50, 5, -5], "operation": "cut"}));
+    run(&mut s, "solid.torus", json!({"center": [120, 15, 0], "axis": [0, 0, 1], "major": 6, "minor": 2, "operation": "new", "body_name": "Third"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 5, "corner": [110, 5, -5], "operation": "cut"}));
+    let third_err = s
+        .execute(
+            "solid.combine",
+            &json!({
+                "target": "Target",
+                "tools": ["Tool"],
+                "operation": "join",
+                "placement": [{
+                    "type": "concentric",
+                    "target": {"circle": [15, 15, 10], "z": [0, 0, 1]},
+                    "tool": {"circle": [120, 15, 0], "z": [0, 0, -1]},
+                }],
+            }),
+        )
+        .expect_err("third body edge axis must be rejected")
+        .to_string();
+    assert!(third_err.contains("Third") && third_err.contains("not on the tool body"), "{third_err}");
+    let ok_datum = s.execute(
+        "solid.combine",
+        &json!({
+            "target": "Target",
+            "tools": ["Tool"],
+            "operation": "join",
+            "placement": [{
+                "type": "concentric",
+                "target": {"axis": "Z"},
+                "tool": {"circle": [60, 15, 0], "z": [0, 0, -1]},
+            }],
+        }),
+    );
+    assert!(ok_datum.is_ok(), "datum axis + tool edge axis should succeed: {ok_datum:?}");
+
+    // Stored non-identity body offset: circular edge fallback still maps into component coordinates.
+    let mut s = make_ring_assembly();
+    let ring_comp = s.doc.components.iter().find(|c| c.name == "Ring").unwrap().id;
+    let ring_body = s.model.state().bodies.iter().find(|b| s.doc.model_body_component(b) == ring_comp).unwrap().name.clone();
+    let shift = solidcraft_doc::rigid(Vec3::new(20.0, -10.0, 5.0), Vec3::ZERO, Vec3::Z, 0.0);
+    s.doc_mut().body_offsets.insert(ring_body, shift);
+    s.refresh();
+    let r = constrain(&mut s, "concentric", peg_hole, json!({"occurrence": "Ring", "circle": [100, 40, 5], "z": [0, 0, -1]}), json!({}));
+    assert!(clean(&r), "offset torus circular edge: {r}");
+    let moved = place(&s, "Ring", Vec3::new(100.0, 40.0, 5.0));
+    assert!((moved.x - 30.0).abs() < 1e-5 && (moved.y - 30.0).abs() < 1e-5, "offset torus aligned: {moved:?}");
 }

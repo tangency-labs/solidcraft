@@ -2,6 +2,7 @@
 //! the ones it has (#27957). An index of their points only narrows the candidates the exact tests
 //! run on, so every answer must be the plain scan's: the scan as it was is kept here to check it.
 
+use cad_geom::det::DetMath;
 use std::cell::Cell;
 use std::f64::consts::{PI, TAU};
 
@@ -124,14 +125,14 @@ impl Rng {
             axis[self.below(4)] * len
         } else {
             let a = self.range(0.0, TAU);
-            Vec2::new(a.cos(), a.sin()) * len
+            Vec2::new(a.det_cos(), a.det_sin()) * len
         }
     }
     /// An offset well within the tolerance: none, a quarter or half of it.
     fn within(&mut self, tol: f64) -> Vec2 {
         let len = tol * [0.0, 0.25, 0.5][self.below(3)];
         let a = self.range(0.0, TAU);
-        Vec2::new(a.cos(), a.sin()) * len
+        Vec2::new(a.det_cos(), a.det_sin()) * len
     }
 }
 
@@ -163,7 +164,7 @@ fn shape(rng: &mut Rng, c: Vec2, r: f64, max_sides: usize) -> Loop2 {
             let pts: Vec<Vec2> = (0..n)
                 .map(|i| {
                     let a = TAU * i as f64 / n as f64;
-                    c + Vec2::new(a.cos(), a.sin()) * (r * rng.range(0.7, 1.0))
+                    c + Vec2::new(a.det_cos(), a.det_sin()) * (r * rng.range(0.7, 1.0))
                 })
                 .collect();
             Loop2::polygon(&pts)
@@ -497,7 +498,7 @@ fn edge_cases_match_as_the_scan_did() {
     let mut cases: Vec<(String, Region2, Region2, f64)> = Vec::new();
     // Each hole exactly the tolerance off, along an axis and at a slant: a power of two off whole
     // numbers, so the distance is the tolerance to the last bit along an axis.
-    let exact = 2f64.powi(-20);
+    let exact = 2f64.det_powi(-20);
     for (name, d) in [("along x", Vec2::new(exact, 0.0)), ("along y", Vec2::new(0.0, -exact)), ("slant", Vec2::new(exact * 0.6, exact * 0.8))] {
         cases.push((format!("exactly at the tolerance {name}"), base.clone(), face(holes(&|i| grid(i) + d)), exact));
         cases.push((format!("a hair past the tolerance {name}"), base.clone(), face(holes(&|i| grid(i) + d * (1.0 + 1e-6))), exact));
@@ -539,7 +540,7 @@ fn edge_cases_match_as_the_scan_did() {
     assert!(!same_regions(std::slice::from_ref(&cases[1].1), std::slice::from_ref(&cases[1].2), exact));
     // Countersinks exactly the tolerance apart, doubled, at odd numbers.
     let cs = |c: Vec2| Countersink { panel: 0, center: c, far: false, outer_radius: 3.0, half_angle: PI / 4.0, depth: 1.0, head_clearance: 0.0 };
-    let tol = 2f64.powi(-17);
+    let tol = 2f64.det_powi(-17);
     let at = |d: Vec2| -> Vec<Countersink> { (0..3 * SCAN_BELOW).map(|i| cs(grid(i) + d)).collect() };
     let mut lists: Vec<(Vec<Countersink>, Vec<Countersink>)> = vec![
         (at(Vec2::ZERO), at(Vec2::new(tol, 0.0))),
@@ -647,8 +648,9 @@ fn scenarios() -> Vec<Scenario> {
         only_the_match: Some(64 * 11),
     });
     // An outline of 2048 lines read again, starting elsewhere.
-    let pts: Vec<Vec2> =
-        (0..2048).map(|i| Vec2::new(300.0, 200.0) + Vec2::new((TAU * i as f64 / 2048.0).cos(), (TAU * i as f64 / 2048.0).sin()) * 150.0).collect();
+    let pts: Vec<Vec2> = (0..2048)
+        .map(|i| Vec2::new(300.0, 200.0) + Vec2::new((TAU * i as f64 / 2048.0).det_cos(), (TAU * i as f64 / 2048.0).det_sin()) * 150.0)
+        .collect();
     let long = Loop2::polygon(&pts);
     let mut turned = long.segs.clone();
     turned.rotate_left(700);
