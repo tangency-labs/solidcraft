@@ -281,25 +281,64 @@ fn heal_parts(
     }
     let done: Vec<ItemHeal> = {
         let outcomes: &[Outcome] = outcomes;
-        crate::par::map_on_threads(&items, workers.max(1), |(item, of)| {
+        let face_count_of = |idx: usize| items.get(idx).and_then(|(_, of)| of.first()).and_then(|&j| jobs.get(j)).map_or(0, |j| j.body.face_count());
+        // Dispatch heaviest bodies first (LPT) so large parts start immediately alongside small
+        // ones, while capping simultaneous heavy heals (>= 500 faces) to at most 2 so multi-part
+        // imports with many large failing bodies never hold 3-4 full healing clones in RAM at once
+        // (inner `beside::work_beside` keeps remaining cores busy). Results are placed back in
+        // original `items` order for deterministic output.
+        const HEAVY_HEAL_FACES: usize = 500;
+        const MAX_CONCURRENT_HEAVY_HEALS: usize = 2;
+        let mut order: Vec<usize> = (0..items.len()).collect();
+        order.sort_by(|&a, &b| face_count_of(b).cmp(&face_count_of(a)).then(a.cmp(&b)));
+        let heavy_gate = (Mutex::new(0usize), Condvar::new());
+        struct HeavyPermit<'a>(&'a (Mutex<usize>, Condvar));
+        impl Drop for HeavyPermit<'_> {
+            fn drop(&mut self) {
+                let mut active = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
+                *active = active.saturating_sub(1);
+                self.0.1.notify_one();
+            }
+        }
+        let ran = crate::par::map_on_threads(&order, workers.max(1), |&idx| {
+            let Some((item, of)) = items.get(idx) else {
+                return ItemHeal::default();
+            };
+            let _heavy_permit = if face_count_of(idx) >= HEAVY_HEAL_FACES {
+                let mut active = heavy_gate.0.lock().unwrap_or_else(PoisonError::into_inner);
+                while *active >= MAX_CONCURRENT_HEAVY_HEALS {
+                    active = heavy_gate.1.wait(active).unwrap_or_else(PoisonError::into_inner);
+                }
+                *active += 1;
+                Some(HeavyPermit(&heavy_gate))
+            } else {
+                None
+            };
             let done = heal_item(jobs, outcomes, *item, of, heals);
             if let Some(progress) = progress {
                 progress.item_finished();
             }
             done
-        })
-        .into_iter()
-        .zip(&items)
-        .map(|(done, (item, _))| {
-            done.unwrap_or_else(|| {
-                let label = jobs.iter().find(|j| j.item == *item).map(|j| j.label.clone()).unwrap_or_default();
-                ItemHeal {
-                    note: Some((IssueKind::NeedsRepair, format!("{label}: the tolerance heal failed: it failed in the kernel"))),
-                    ..ItemHeal::default()
-                }
+        });
+        let mut ordered: Vec<Option<ItemHeal>> = (0..items.len()).map(|_| None).collect();
+        for (idx, res) in order.into_iter().zip(ran) {
+            if let Some(slot) = ordered.get_mut(idx) {
+                *slot = res;
+            }
+        }
+        ordered
+            .into_iter()
+            .zip(&items)
+            .map(|(done, (item, _))| {
+                done.unwrap_or_else(|| {
+                    let label = jobs.iter().find(|j| j.item == *item).map(|j| j.label.clone()).unwrap_or_default();
+                    ItemHeal {
+                        note: Some((IssueKind::NeedsRepair, format!("{label}: the tolerance heal failed: it failed in the kernel"))),
+                        ..ItemHeal::default()
+                    }
+                })
             })
-        })
-        .collect()
+            .collect()
     };
     let mut notes = HashMap::new();
     let mut bodies = Vec::new();
@@ -386,14 +425,28 @@ fn run(
         solidcraft_smlib::stop::scoped(over, || {
             own.within(|| {
                 crate::validation::within(scope, || {
-                    let outcomes = crate::par::map_on_threads(jobs, workers.max(1), |job| {
-                        let outcome = check(job);
+                    let mut order: Vec<usize> = (0..jobs.len()).collect();
+                    order.sort_by(|&a, &b| {
+                        let fa = jobs.get(a).map_or(0, |j| j.body.face_count());
+                        let fb = jobs.get(b).map_or(0, |j| j.body.face_count());
+                        fb.cmp(&fa).then(a.cmp(&b))
+                    });
+                    let ran = crate::par::map_on_threads(&order, workers.max(1), |&idx| {
+                        let outcome =
+                            jobs.get(idx).map_or_else(|| Outcome::CouldNotRun("SMLib's check could not run: job index out of bounds".into()), check);
                         shared.item_finished();
                         outcome
-                    })
-                    .into_iter()
-                    .map(|o| o.unwrap_or_else(|| Outcome::CouldNotRun("SMLib's check could not run: it failed in the kernel".into())))
-                    .collect();
+                    });
+                    let mut ordered: Vec<Option<Outcome>> = (0..jobs.len()).map(|_| None).collect();
+                    for (idx, res) in order.into_iter().zip(ran) {
+                        if let Some(slot) = ordered.get_mut(idx) {
+                            *slot = res;
+                        }
+                    }
+                    let outcomes = ordered
+                        .into_iter()
+                        .map(|o| o.unwrap_or_else(|| Outcome::CouldNotRun("SMLib's check could not run: it failed in the kernel".into())))
+                        .collect();
                     settle(jobs, outcomes, heals, workers, Some(shared))
                 })
             })

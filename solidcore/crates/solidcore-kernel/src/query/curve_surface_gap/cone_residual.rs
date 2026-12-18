@@ -73,7 +73,7 @@ use super::polynomial_pieces::{
 use super::OP;
 use crate::blend::fillet_section::certificate::NurbsCurve;
 use crate::blend::fillet_section::interval::Ivl;
-use crate::blend::fillet_section::station::{ders_basis, knot, span, Nurbs};
+use crate::blend::fillet_section::station::{knot, span, Nurbs};
 use crate::curve::ellipse::Ellipse;
 use crate::geom::certificates::{self, Proof, Rigor};
 use crate::geom::content::{Content, ContentId, Digest};
@@ -708,16 +708,21 @@ pub(super) fn cone_curve_gap_bound(
 
 /// The `j`-th basis of the span `k` (degree `p`) as a polynomial about `m`.
 fn basis_polys(knots: &[f64], k: usize, p: usize, m: f64) -> Vec<Poly> {
-    let ders = ders_basis(knots, k, p, Ivl::from(m), p);
+    let p_len = p + 1;
+    let mut stack = [zero(); 8 * 8];
+    let mut heap = Vec::new();
+    let buf: &mut [Ivl] = if p <= 7 {
+        stack.get_mut(..p_len * p_len).unwrap_or(&mut [])
+    } else {
+        heap.resize(p_len * p_len, zero());
+        &mut heap
+    };
+    crate::nurbs::curve_enclosure::ders_basis_ivl_into_slice(knots, k, p, Ivl::from(m), p, buf);
     (0..=p)
         .map(|i| {
             (0..=p)
                 .map(|d| {
-                    ders.get(d)
-                        .and_then(|r| r.get(i))
-                        .copied()
-                        .unwrap_or_else(zero)
-                        * inverse_factorial(d)
+                    buf.get(d * p_len + i).copied().unwrap_or_else(zero) * inverse_factorial(d)
                 })
                 .collect()
         })

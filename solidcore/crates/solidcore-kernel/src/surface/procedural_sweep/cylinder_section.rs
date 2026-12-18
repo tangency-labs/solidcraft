@@ -10,14 +10,14 @@
 //! intersection is those iso curves, clipped to the cylinder face's heights; on the wall each is a
 //! straight line of its parameters.
 //!
-//! The cases taken: a screw sweep (live, or its label) longer than a half-turn piece with no radial
-//! law (a law moves the profile off its radius as it turns), a cylinder whose axis is the
-//! screw's within a thousandth of `tolerance` over the wall's reach, whose face and surface go
-//! round the whole turn, and a profile that either crosses the radius inside its spans, each
-//! crossing simple and at an angle (straight spans in closed form, curved ones isolated in
-//! Bernstein form, [`curve_crossings`]), or stays strictly away from it (certified on the net's
-//! own control grid, not on the label's profile). Anything else is `None`, and the general
-//! intersection runs as before.
+//! The cases taken: a screw sweep (live, or its label) longer than a half-turn piece with zero
+//! radial displacement throughout that wall, a cylinder whose axis is the
+//! screw's within a thousandth of `tolerance` over the wall's reach and the face's heights,
+//! whose face and surface go round the whole turn, and a profile that either crosses the radius
+//! inside its spans, each crossing simple and at an angle (straight spans in closed form, curved
+//! ones isolated in Bernstein form, [`curve_crossings`]), or stays strictly away from it
+//! (certified on the net's own control grid, not on the label's profile). Anything else is
+//! `None`, and the general intersection runs as before.
 //!
 //! Deviations: none (no upstream counterpart). No recursion; the work is bounded: the roots in
 //! closed form per straight span or by at most [`ISOLATION_DEPTH`] halvings per curved one, [`SAMPLES`] evaluations and [`BISECTIONS`] steps per clip, and
@@ -280,7 +280,7 @@ pub(crate) fn intersect(
     let Motion::Screw(m) = sweep.motion() else {
         return Ok(None);
     };
-    if m.law().is_some() || !cylinder.is_cylinder() || !(tolerance > 0.0) {
+    if !cylinder.is_cylinder() || !(tolerance > 0.0) {
         return Ok(None);
     }
     let normal = !sweep.is_label() && sweep.normal_offset_source().is_some();
@@ -291,6 +291,24 @@ pub(crate) fn intersect(
     let (Some(&first), Some(&last)) = (sweep.stations().first(), sweep.stations().last()) else {
         return Ok(None);
     };
+    // A runout law is attached to every wall of the sweep, including the
+    // preceding full-depth turns. On those turns the original cylinder
+    // section is valid exactly when the piecewise-linear offset is zero at
+    // both ends and every interior knot. Keep the law for downstream uses.
+    if let Some(law) = m.law() {
+        if normal
+            || first >= last
+            || law.offset(first) != 0.0
+            || law.offset(last) != 0.0
+            || law
+                .angles()
+                .iter()
+                .zip(law.offsets())
+                .any(|(&a, &d)| first < a && a < last && d != 0.0)
+        {
+            return Ok(None);
+        }
+    }
     if !normal && !(last - first > PIECE_TURN) {
         return Ok(None);
     }
@@ -309,9 +327,6 @@ pub(crate) fn intersect(
     if !(radius > 0.0 && tilt * reach <= 1e-3 * tolerance && off.length() <= 1e-3 * tolerance) {
         return Ok(None);
     }
-    // How far the cylinder's axis may be from the screw's over the wall's reach: added to each
-    // edge's deviation.
-    let misaligned = off.length() + tilt * reach;
     let (h_lo, h_hi, sector) =
         if let Some((lo, hi)) = face_heights(k, other, other_domain, c_origin, c_axis, cylinder)? {
             (lo, hi, None)
@@ -373,6 +388,18 @@ pub(crate) fn intersect(
         }
         return Ok(None);
     }
+    // How far the cylinder's axis may be from the screw's where the rail runs: a rail point at
+    // height `h` above the cylinder's origin (within the face's `[h_lo, h_hi]`) is along the
+    // screw's axis at most `|o - c_origin| + |h|` from `o`, so a tilt moves the axes apart there by
+    // at most `tilt` times that, and the radius by at most `tilt` times the radius. Within a
+    // thousandth of `tolerance` over the whole height, or the general intersection runs; added to
+    // each edge's deviation. Coaxial (no tilt), the bound is the offset alone.
+    let height = h_lo.abs().max(h_hi.abs());
+    let tilted = tilt * (reach + height);
+    if !(tilted <= 1e-3 * tolerance) {
+        return Ok(None);
+    }
+    let misaligned = off.length() + tilted;
     // The side the cylinder's natural normal faces: out of the axis (+1) or into it (-1).
     let cylinder_side = {
         let d = other.evaluate(k, other_domain.min(), 1, 1, EvaluateFlags::default())?;
@@ -391,6 +418,19 @@ pub(crate) fn intersect(
         side.signum()
     };
     let wall_chart = normal.then(|| Surface::from(net.clone_exact_shared()));
+    // A live wall (not a label) is read as its definition S, and the rail lies on its net B, at
+    // the same parameters as the wall's line: each edge's deviation adds the net's certified
+    // distance from S. A label's wall is its net. The offset's branch proves its rail on the
+    // definition itself ([`prove_wall_trim`]).
+    let definition_error = if normal || sweep.is_label() {
+        None
+    } else {
+        let bound = sweep.bound();
+        if !(bound.is_finite() && bound >= 0.0) {
+            return Ok(None);
+        }
+        Some(bound)
+    };
     let mut result = SurfaceIntersection::default();
     for p0 in roots {
         let residual = gap(p0)?.abs();
@@ -403,16 +443,42 @@ pub(crate) fn intersect(
         } else {
             0.0
         };
+        // Extract the full iso curve once for this crossing and trim per seam-free turn, instead
+        // of extracting the full surface iso curve from scratch for every turn.
+        let full_iso_domain = if swapped {
+            Extent2d::from_bounds(q_ivl.min(), p_ivl.min(), q_ivl.max(), p_ivl.max())
+        } else {
+            Extent2d::from_bounds(p_ivl.min(), q_ivl.min(), p_ivl.max(), q_ivl.max())
+        };
+        let full_iso = net.create_iso_parametric_curve(
+            k,
+            w_dir,
+            p0,
+            IsoCurveOptions {
+                domain: Some(full_iso_domain),
+                uv_iso_curve: false,
+            },
+        )?;
+        // A bound on the complete rail holds for each of its trimmed pieces.
+        // Offset charts may use a cubic rail and need the caller's cubic proof.
+        let cubic_proof = cubic_rail_bound.filter(|_| {
+            normal
+                && net
+                    .gw_nurb()
+                    .is_some_and(|nurb| (if swapped { nurb.p() } else { nurb.q() }) == 3)
+        });
+        let bound = if let Some(prove) = cubic_proof {
+            prove(k, cylinder, &full_iso.curve)?
+        } else {
+            on_cylinder(&full_iso.curve, o, k_axis, radius)?
+        };
+        let Some(off_radius_whole) = bound else {
+            return Ok(None);
+        };
         // Along the iso curve the height above the cylinder's origin; its stretch within the
         // face's heights is the intersection.
-        let point = |q: f64| {
-            let uv = if swapped {
-                Point2::new(q, p0)
-            } else {
-                Point2::new(p0, q)
-            };
-            net.evaluate_point(uv)
-        };
+        let iso_ref = &full_iso.curve;
+        let point = |q: f64| iso_ref.evaluate_point(q);
         let height = |q: f64| -> Result<f64> { Ok((point(q)? - c_origin).dot(c_axis)) };
         let Some((q0, q1)) = clip(&height, q_ivl.min(), q_ivl.max(), h_lo, h_hi)? else {
             continue;
@@ -463,6 +529,7 @@ pub(crate) fn intersect(
             }
         }
         ends.push(q1);
+        let full_iso_curve = Curve::from(full_iso.curve);
         for piece in ends.windows(2) {
             let [qa, qb] = *piece else {
                 continue;
@@ -472,43 +539,23 @@ pub(crate) fn intersect(
             }
             let mid = 0.5 * qa + 0.5 * qb;
             if let Some(sector) = &sector {
-                let across = (sector.sense * (angle(mid)? + std::f64::consts::PI))
+                let r = full_iso_curve.evaluate_point(k, mid)? - c_origin;
+                let mid_angle = crate::math::det::atan2(r.dot(y_axis), r.dot(x_axis));
+                let across = (sector.sense * (mid_angle + std::f64::consts::PI))
                     .rem_euclid(std::f64::consts::TAU);
                 if !(across < sector.width) {
                     continue;
                 }
             }
-            let iso_domain = if swapped {
-                Extent2d::from_bounds(qa, p_ivl.min(), qb, p_ivl.max())
-            } else {
-                Extent2d::from_bounds(p_ivl.min(), qa, p_ivl.max(), qb)
-            };
-            let iso = net.create_iso_parametric_curve(
-                k,
-                w_dir,
-                p0,
-                IsoCurveOptions {
-                    domain: Some(iso_domain),
-                    uv_iso_curve: !normal,
-                },
-            )?;
-            // The net's iso curve lies on the net exactly. Certify the rail on the
-            // cylinder before using it. The offset carries an additional proof for
-            // its cubic chart, and other sections use the quadratic arc proof.
-            let cubic_proof = cubic_rail_bound.filter(|_| {
-                normal
-                    && net
-                        .gw_nurb()
-                        .is_some_and(|nurb| (if swapped { nurb.p() } else { nurb.q() }) == 3)
-            });
-            let off_radius = if let Some(prove) = cubic_proof {
-                prove(k, cylinder, &iso.curve)?
-            } else {
-                on_cylinder(&iso.curve, o, k_axis, radius)?
-            };
-            let Some(off_radius) = off_radius else {
+            let mut curve_3d = full_iso_curve.copy(k)?;
+            let mut trim_ivl = Extent1d::from_min_max(qa, qb);
+            curve_3d.trim(k, &mut trim_ivl, TrimMode::Silent)?;
+            if (trim_ivl.min() - qa).abs() > 1e-9 * (1.0 + qa.abs() + qb.abs())
+                || (trim_ivl.max() - qb).abs() > 1e-9 * (1.0 + qa.abs() + qb.abs())
+            {
                 return Ok(None);
-            };
+            }
+            let off_radius = off_radius_whole;
             let rounding = 64.0 * f64::EPSILON * (reach + h_hi.abs().max(h_lo.abs()));
             // Each curve runs along the cross product of the first surface's normal and the
             // second's, as the general intersection's do: the boolean reads its sides from that.
@@ -534,29 +581,38 @@ pub(crate) fn intersect(
             } else {
                 n_cyl.cross(n_wall)
             };
-            let mut curve_3d = Curve::from(iso.curve);
-            // The wall's line, on the piece's own stretch, as the 3D curve is.
-            let mut uv = match iso.uv_iso_curve {
-                Some(mut line) => {
-                    let mut stretch = curve_3d.natural_interval();
-                    line.trim(k, &mut stretch, TrimMode::Notify)?;
-                    Some(line)
-                }
-                None => None,
-            };
             let reversed = tangent.dot(along) < 0.0;
             if reversed {
                 let stretch = curve_3d.natural_interval();
                 curve_3d.reverse_parameterization(k, &stretch)?;
-                if let Some(line) = uv.as_mut() {
-                    let stretch = line.natural_interval();
-                    line.reverse_parameterization(k, &stretch)?;
-                }
             }
+            let turn = Extent1d::from_min_max(qa, qb);
+            // The wall's line runs over the turn the space curve was trimmed to, a knot it
+            // snapped to included, so the two meet at their ends.
+            let mut uv = if normal {
+                None
+            } else {
+                Some(wall_iso_trim(
+                    swapped,
+                    p0,
+                    Extent1d::from_min_max(trim_ivl.min(), trim_ivl.max()),
+                    reversed,
+                    curve_3d.natural_interval(),
+                    None,
+                )?)
+            };
             let deviation =
                 residual.max(off_radius) + 2.0 * ARC_SLACK * radius + misaligned + rounding;
+            // Any wall, normal or not: a section whose own error is past the tolerance asked for
+            // is the general intersection's to make. (A live wall's distance from its definition,
+            // added below, is the wall's own: the general intersection traces the same net.)
+            if !(deviation <= tolerance) {
+                return Ok(None);
+            }
             let mut deviation = if normal {
                 (Ivl::from(deviation) + Ivl::from(source_error)).hi
+            } else if let Some(bound) = definition_error {
+                (Ivl::from(deviation) + Ivl::from(bound)).hi
             } else {
                 deviation
             };
@@ -564,7 +620,6 @@ pub(crate) fn intersect(
                 if !(deviation <= tolerance) {
                     return Ok(None);
                 }
-                let turn = Extent1d::from_min_max(qa, qb);
                 let CurveKind::BSpline(rail) = curve_3d.kind() else {
                     return Ok(None);
                 };

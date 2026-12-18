@@ -576,8 +576,7 @@ fn data(k: &Kernel, rec: &r::Brep, bare: &[(u32, u32, u32)]) -> R<BrepData> {
     }
 
     // Edges first (their kernel intervals are the trims' parameter), in the record's order.
-    let mut intervals = Vec::new();
-    for e in &rec.edges {
+    let convert_edge = |wk: &Kernel, e: &r::Edge| -> R<(KernelCurve, Extent1d)> {
         let tolerance = e.tolerance;
         if !(tolerance <= MAX_TOLERANCE) {
             return Err(Unsupported::NotYet(
@@ -587,30 +586,60 @@ fn data(k: &Kernel, rec: &r::Brep, bare: &[(u32, u32, u32)]) -> R<BrepData> {
         if matches!(e.curve, r::Curve::SurfaceIntersection { .. }) && e.nurbs.is_none() {
             return Err(Unsupported::NotYet("traced intersection curves"));
         }
-        let (curve, interval): (KernelCurve, Extent1d) = match (&e.curve, &e.nurbs) {
+        match (&e.curve, &e.nurbs) {
             // a conic label its form is not proved on is dropped, and the edge is its exact
             // NURBS, as a face's is (#23062: a circle labelled on a torus found from its form,
             // 2e-11 off the form's exact circle): a valid body is never refused
             (r::Curve::Circle { .. } | r::Curve::Ellipse { .. }, Some(n)) => {
                 let form = crate::curve(n)?;
                 let label = crate::curve(&e.curve)?;
-                if let Some(c) = curves::conic_on_form_if_proved(k, &label, &form)? {
+                if let Some(c) = curves::conic_on_form_if_proved(wk, &label, &form)? {
                     let [lo, hi] = e.interval;
-                    (c, Extent1d::from_raw(lo, hi))
+                    Ok((c, Extent1d::from_raw(lo, hi)))
                 } else {
-                    let c = curves::from_parameters(k, &form, e.interval)?;
-                    (c.curve, c.interval)
+                    let c = curves::from_parameters(wk, &form, e.interval)?;
+                    Ok((c.curve, c.interval))
                 }
             }
             (_, Some(n)) => {
-                let c = curves::from_parameters(k, &crate::curve(n)?, e.interval)?;
-                (c.curve, c.interval)
+                let c = curves::from_parameters(wk, &crate::curve(n)?, e.interval)?;
+                Ok((c.curve, c.interval))
             }
             (c, None) => {
-                let c = curves::from_parameters(k, &crate::curve(c)?, e.interval)?;
-                (c.curve, c.interval)
+                let c = curves::from_parameters(wk, &crate::curve(c)?, e.interval)?;
+                Ok((c.curve, c.interval))
             }
+        }
+    };
+    let edge_curves: Vec<(KernelCurve, Extent1d)> =
+        if rec.edges.len() >= 16 && !solidcore::works_alone(k) {
+            if let Some(results) = solidcore::work_out_beside(k, rec.edges.len(), |wk, idx| {
+                let e = rec
+                    .edges
+                    .get(idx)
+                    .ok_or(Unsupported::Invalid("edge index"))?;
+                convert_edge(wk, e)
+            }) {
+                let mut out = Vec::with_capacity(rec.edges.len());
+                for item in results {
+                    out.push(item.take(k)?);
+                }
+                out
+            } else {
+                rec.edges
+                    .iter()
+                    .map(|e| convert_edge(k, e))
+                    .collect::<R<Vec<_>>>()?
+            }
+        } else {
+            rec.edges
+                .iter()
+                .map(|e| convert_edge(k, e))
+                .collect::<R<Vec<_>>>()?
         };
+    let mut intervals = Vec::with_capacity(rec.edges.len());
+    for (e, (curve, interval)) in rec.edges.iter().zip(edge_curves) {
+        let tolerance = e.tolerance;
         let mut ed = EdgeData::default();
         ed.zone_tol_3d = zone_tolerance(tolerance);
         ed.interval = interval;
@@ -666,22 +695,51 @@ fn data(k: &Kernel, rec: &r::Brep, bare: &[(u32, u32, u32)]) -> R<BrepData> {
     }
 
     // Faces, their loops and edgeuses.
-    let mut eu = 0u64;
-    for (fi, f) in rec.faces.iter().enumerate() {
-        // A blend or sweep face is built on its net, its NURBS form; a blend's definition is
-        // given back once the body is built ([`adopt`]).
-        let made = match (&f.surface, &f.nurbs) {
-            (r::Surface::Blend { .. } | r::Surface::Sweep { .. }, Some(net)) => {
-                face_surface(k, &crate::surface(net)?, None, f.domain, &[])?
+    let convert_face =
+        |wk: &Kernel, f: &r::Face| -> R<solidcore::surface::face_surface::FaceSurface> {
+            // A blend or sweep face is built on its net, its NURBS form; a blend's definition is
+            // given back once the body is built ([`adopt`]).
+            match (&f.surface, &f.nurbs) {
+                (r::Surface::Blend { .. } | r::Surface::Sweep { .. }, Some(net)) => Ok(
+                    face_surface(wk, &crate::surface(net)?, None, f.domain, &[])?,
+                ),
+                _ => Ok(face_surface(
+                    wk,
+                    &crate::surface(&f.surface)?,
+                    f.nurbs.as_ref().map(crate::surface).transpose()?.as_ref(),
+                    f.domain,
+                    &boundary(rec, f)?,
+                )?),
             }
-            _ => face_surface(
-                k,
-                &crate::surface(&f.surface)?,
-                f.nurbs.as_ref().map(crate::surface).transpose()?.as_ref(),
-                f.domain,
-                &boundary(rec, f)?,
-            )?,
         };
+    let face_surfaces: Vec<solidcore::surface::face_surface::FaceSurface> =
+        if rec.faces.len() >= 16 && !solidcore::works_alone(k) {
+            if let Some(results) = solidcore::work_out_beside(k, rec.faces.len(), |wk, idx| {
+                let f = rec
+                    .faces
+                    .get(idx)
+                    .ok_or(Unsupported::Invalid("face index"))?;
+                convert_face(wk, f)
+            }) {
+                let mut out = Vec::with_capacity(rec.faces.len());
+                for item in results {
+                    out.push(item.take(k)?);
+                }
+                out
+            } else {
+                rec.faces
+                    .iter()
+                    .map(|f| convert_face(k, f))
+                    .collect::<R<Vec<_>>>()?
+            }
+        } else {
+            rec.faces
+                .iter()
+                .map(|f| convert_face(k, f))
+                .collect::<R<Vec<_>>>()?
+        };
+    let mut eu = 0u64;
+    for ((fi, f), made) in rec.faces.iter().enumerate().zip(face_surfaces) {
         let mut fd = FaceData::default();
         fd.zone_tol_3d = zone;
         fd.surface = int(d.surfaces.len())?;

@@ -1142,8 +1142,21 @@ fn native_ordered(arrays: &Arrays) -> Res<(b::Brep, Report, Order)> {
         }
         faces.push(Face { nurbs, surface, domain, agrees: true, loops: out, records, given });
     }
-    for face in &mut faces {
-        if outer_is_clockwise(face, &edges, largest)? {
+    let reversed: Vec<bool> = {
+        let carried = Carried::here();
+        let _pool_held = ExportPoolHeld::take();
+        let workers = if _pool_held.is_some() && !carried.counts_polls() { export_workers(faces.len()) } else { 1 };
+        if workers > 1 {
+            let edges_ref = &edges;
+            on_workers(&faces, workers, &carried, ("smlib-export-cw", "outer_is_clockwise"), |_, slice| {
+                slice.iter().map(|face| outer_is_clockwise(face, edges_ref, largest)).collect::<Res<Vec<bool>>>()
+            })?
+        } else {
+            faces.iter().map(|face| outer_is_clockwise(face, &edges, largest)).collect::<Res<_>>()?
+        }
+    };
+    for (face, is_cw) in faces.iter_mut().zip(reversed) {
+        if is_cw {
             face.agrees = false;
             for l in &mut face.loops {
                 if let Loop::Edges(uses) = l {
@@ -1643,8 +1656,7 @@ fn canonical(parts: Parts, n_vertices: usize, flat: View, tolerances: &Tolerance
         let edge = edge_records.get(e as usize)?;
         Some(EdgeGeometry { curve: edge.nurbs.as_ref().unwrap_or(&edge.curve), interval: edge.interval, tolerance: edge.tolerance })
     };
-    let mut face_records = Vec::with_capacity(face_order.len());
-    for (fi, &f) in face_order.iter().enumerate() {
+    let build_face_record = |fi: usize, f: u32| -> Res<b::Face> {
         let face = faces.get(f as usize).ok_or_else(|| invalid("face"))?;
         let renumbered: Vec<Loop> = face
             .loops
@@ -1671,8 +1683,19 @@ fn canonical(parts: Parts, n_vertices: usize, flat: View, tolerances: &Tolerance
                 }
             });
         }
-        face_records.push(b::Face { nurbs: face.nurbs.clone(), surface: face.surface.clone(), domain: face.domain, loops });
-    }
+        Ok(b::Face { nurbs: face.nurbs.clone(), surface: face.surface.clone(), domain: face.domain, loops })
+    };
+    let carried = Carried::here();
+    let _pool_held = ExportPoolHeld::take();
+    let workers = if _pool_held.is_some() && !carried.counts_polls() { export_workers(face_order.len()) } else { 1 };
+    let face_records: Vec<b::Face> = if workers > 1 {
+        let build_ref = &build_face_record;
+        on_workers(&face_order, workers, &carried, ("smlib-export-face", "export face_records"), |base, slice| {
+            slice.iter().enumerate().map(|(off, &f)| build_ref(base + off, f)).collect::<Res<Vec<b::Face>>>()
+        })?
+    } else {
+        face_order.iter().enumerate().map(|(fi, &f)| build_face_record(fi, f)).collect::<Res<_>>()?
+    };
     let positions = flat.f(VERTEX_POSITION);
     let vertices = vertex_order
         .iter()
@@ -1848,6 +1871,115 @@ fn split_shared(faces: &mut [Face], edges: &mut Vec<Edge>, shells: &[Vec<(u32, b
 /// where the boundary meets itself: copies would give a face whose loop passes the point twice two
 /// coincident vertices, which SMLib also refuses (test 32). The geometry is unchanged; each copy
 /// is added to `edge_source` with its original's source.
+static EXPORT_POOL_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct ExportPoolHeld;
+
+impl ExportPoolHeld {
+    fn take() -> Option<Self> {
+        EXPORT_POOL_BUSY.compare_exchange(false, true, std::sync::atomic::Ordering::Acquire, std::sync::atomic::Ordering::Relaxed).ok().map(|_| Self)
+    }
+}
+
+impl Drop for ExportPoolHeld {
+    fn drop(&mut self) {
+        EXPORT_POOL_BUSY.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// What the export's worker threads run under: this thread's stop token ([`crate::stop`]) and
+/// solidcore-ops' stop token, fuel and "Certify geometry", so that a worker's solidcore-ops
+/// calls (a loop's winding, its pcurves) run as this thread's own would and a stop reaches them
+/// at their next check, as it reaches the share this thread works out. The fixes need no
+/// carrying: this crate names them once for the whole process ([`crate::core::call`]).
+#[derive(Clone)]
+struct Carried {
+    stop: Option<crate::stop::Stop>,
+    token: Option<solidcore_ops::cancel::CancelToken>,
+    fuel: solidcore_ops::fuel::Fuel,
+    certify: bool,
+}
+
+impl Carried {
+    /// What this thread's work runs under now.
+    fn here() -> Self {
+        Self {
+            stop: crate::stop::current(),
+            token: solidcore_ops::cancel::current(),
+            fuel: solidcore_ops::fuel::current(),
+            certify: solidcore_ops::session::certifies(),
+        }
+    }
+
+    /// Whether a token over this thread's work counts its polls (a limit of work): polled on
+    /// several threads at once they would count in another order, and the work would stop at
+    /// another point, so such an export stays on this thread.
+    fn counts_polls(&self) -> bool {
+        let counts = |t: &solidcore_ops::cancel::CancelToken| t.polls().is_some();
+        self.token.as_ref().is_some_and(counts) || crate::stop::token().as_ref().is_some_and(counts)
+    }
+
+    /// `f` under what [`Carried::here`] took, on the thread it runs on.
+    fn within<R>(&self, f: impl FnOnce() -> R) -> R {
+        crate::stop::scoped(self.stop.clone(), || {
+            solidcore_ops::session::certifying(self.certify, || {
+                solidcore_ops::fuel::within(self.fuel, || match &self.token {
+                    Some(token) => solidcore_ops::cancel::within(token, f),
+                    None => f(),
+                })
+            })
+        })
+    }
+}
+
+/// `work(base, slice)` on `items` cut into `workers` slices (`base` the index of the slice's
+/// first item), the first on this thread and the others on threads of their own (`name`, the
+/// kernel's stack) under `carried`: the answers in the items' order, the first error in that
+/// order. `what` names the work in the errors of a thread that cannot start or panics.
+fn on_workers<T: Sync, R: Send>(
+    items: &[T],
+    workers: usize,
+    carried: &Carried,
+    (name, what): (&str, &str),
+    work: impl Fn(usize, &[T]) -> Res<Vec<R>> + Sync,
+) -> Res<Vec<R>> {
+    let size = items.len().div_ceil(workers.max(1)).max(1);
+    let work = &work;
+    let groups: Res<Vec<Vec<R>>> = std::thread::scope(|scope| {
+        let mut slices = items.chunks(size).enumerate();
+        let first = slices.next();
+        let mut handles = Vec::new();
+        for (ci, slice) in slices {
+            let carried = carried.clone();
+            let h = std::thread::Builder::new()
+                .name(name.to_owned())
+                .stack_size(8 << 20)
+                .spawn_scoped(scope, move || carried.within(|| work(ci * size, slice)))
+                .map_err(|_| invalid(format!("{what} worker spawn failed")))?;
+            handles.push(h);
+        }
+        let mut out = Vec::with_capacity(handles.len() + 1);
+        if let Some((ci, slice)) = first {
+            out.push(work(ci * size, slice)?);
+        }
+        for h in handles {
+            let part = h.join().map_err(|_| invalid(format!("{what} worker panicked")))??;
+            out.push(part);
+        }
+        Ok(out)
+    });
+    Ok(groups?.into_iter().flatten().collect())
+}
+
+fn export_workers(items: usize) -> usize {
+    if cfg!(target_arch = "wasm32") || items < 64 {
+        return 1;
+    }
+    let avail = std::thread::available_parallelism().map_or(1, usize::from);
+    let env_cap = std::env::var("RAYON_NUM_THREADS").ok().and_then(|s| s.parse::<usize>().ok()).filter(|&k| k > 0).unwrap_or(4);
+    avail.min(env_cap).min(4).min(items)
+}
+
 fn split_touching(
     faces: &mut [Face],
     edges: &mut Vec<Edge>,
@@ -1855,12 +1987,19 @@ fn split_touching(
     radial: Option<&Radial>,
     shells: &[Vec<(u32, bool)>],
 ) -> Res<usize> {
-    let in_shell = |f: usize| shells.iter().any(|s| s.iter().any(|&(sf, _)| sf as usize == f));
+    let mut in_shell = vec![false; faces.len()];
+    for s in shells {
+        for &(sf, _) in s {
+            if let Some(slot) = in_shell.get_mut(sf as usize) {
+                *slot = true;
+            }
+        }
+    }
     // The records using each edge, and where each record is: (face, loop, position).
     let mut records_of: Vec<Vec<usize>> = vec![Vec::new(); edges.len()];
     let mut place: HashMap<usize, (usize, usize, usize)> = HashMap::new();
     for (f, face) in faces.iter().enumerate() {
-        if !in_shell(f) {
+        if !in_shell.get(f).copied().unwrap_or(false) {
             continue;
         }
         for (li, (l, records)) in face.loops.iter().zip(&face.records).enumerate() {

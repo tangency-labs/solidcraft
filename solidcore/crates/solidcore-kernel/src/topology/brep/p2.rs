@@ -562,13 +562,55 @@ pub fn rebuild_uv_trim_curves(k: &Kernel, b: &mut Brep) -> Result<()> {
 /// [`get_or_create_uv_trim_curve`](eu3::get_or_create_uv_trim_curve), or the failing
 /// status it returned ([`eu3::UvTrimCurveFetch::status`]).
 pub fn create_missing_uv_trim_curves(k: &Kernel, b: &mut Brep) -> Result<()> {
+    // Chunk prewarming well below `UV_DROP_MEMO_CAPACITY` (8192) so FIFO eviction never drops
+    // freshly prewarmed entries before the serial attachment loop consumes them.
+    const PREWARM_CHUNK: usize = 2048;
+    // (the uses lacking a trim, up to the first whose read fails: the walk fails there only
+    // once every use before it has its trim, so that failure waits for them)
+    let mut missing = Vec::new();
+    let mut read_failed = None;
     for eu in edgeuses(b, None)? {
-        if eu1::faceuse(b, eu)?.is_none() || eu1::uv_trim_curve_pointer(b, eu)?.is_some() {
-            continue;
+        match lacks_uv_trim(b, eu) {
+            Ok(true) => missing.push(eu),
+            Ok(false) => {}
+            Err(e) => {
+                read_failed = Some(e);
+                break;
+            }
         }
-        eu3::get_or_create_uv_trim_curve(k, b, eu, false, false, true)?.status?;
     }
-    Ok(())
+    for chunk in missing.chunks(PREWARM_CHUNK) {
+        if k.memoize_curve_caches && chunk.len() >= 16 && !crate::beside::declines(k) {
+            // (the prewarm only fills the memos: a worker's failure, a cancel included, decides
+            // nothing; the walk below meets each use in order and fails where it fails, a
+            // cancel where one of its own steps sees it)
+            if let Some(results) = crate::beside::work_beside(k, chunk.len(), |wk, i| {
+                if let Some(&eu) = chunk.get(i) {
+                    eu3::prewarm_missing_uv_trim_curve(wk, b, eu)
+                } else {
+                    Ok(())
+                }
+            }) {
+                for (_, counted) in results {
+                    k.work_counters.add_counted(&counted);
+                }
+            }
+        }
+        for &eu in chunk {
+            if !lacks_uv_trim(b, eu)? {
+                continue;
+            }
+            eu3::get_or_create_uv_trim_curve(k, b, eu, false, false, true)?.status?;
+        }
+    }
+    read_failed.map_or(Ok(()), Err)
+}
+
+/// Whether [`create_missing_uv_trim_curves`] gives edge use `eu` a trim: it is on a face
+/// ([`eu1::faceuse`]) and its own slot holds no curve ([`eu1::uv_trim_curve_pointer`], read
+/// only for a use on a face).
+fn lacks_uv_trim(b: &Brep, eu: EdgeuseId) -> Result<bool> {
+    Ok(eu1::faceuse(b, eu)?.is_some() && eu1::uv_trim_curve_pointer(b, eu)?.is_none())
 }
 
 /// `sm_CheckAndFixUVTrimCurves` (file static, called by `SmBrep::ReadFromFile`):
@@ -4754,5 +4796,131 @@ mod tests {
                 "topology::brep::p2::seed_brep_attributes"
             ))
         );
+    }
+
+    /// A use whose read fails (an id the B-rep does not hold, listed under the last edge) stops
+    /// the walk there, after every use before it got its trim, as the walk documents (F28, F93):
+    /// listing the uses ahead of the walk does not move that failure before them.
+    #[test]
+    fn create_missing_uv_trim_curves_attaches_the_uses_before_a_failed_read() {
+        use crate::primitive::api_primitives::create_box;
+        for memoize_curve_caches in [false, true] {
+            let mut k = Kernel {
+                memoize_curve_caches,
+                ..Default::default()
+            };
+            let mut b = create_box(&mut k, Point3::ZERO, 10.0, 20.0, 30.0).unwrap();
+            for eu in edgeuses(&b, None).unwrap() {
+                eu1::delete_uv_trim_curve(&mut b, eu).unwrap();
+            }
+            let last = *b.edge_list().last().unwrap();
+            let dangling = EdgeuseId::from_index(u32::MAX - 1);
+            assert!(b.edgeuse(dangling).is_err());
+            b.edge_mut(last).unwrap().edgeuses.push(dangling);
+            // (the dangling id joins the last edge's radial list, where it is a real use's
+            // mate, so the walk fails at that edge: every use of the edges before it must
+            // have its trim)
+            let before: Vec<EdgeuseId> = edgeuses(&b, None)
+                .unwrap()
+                .into_iter()
+                .filter(|&eu| eu != dangling && eu1::edge(&b, eu).unwrap() != Some(last))
+                .collect();
+            assert!(!before.is_empty());
+            let err = create_missing_uv_trim_curves(&k, &mut b).unwrap_err();
+            assert!(matches!(err, SolidError::NotFound { .. }), "{err:?}");
+            for eu in before {
+                assert!(
+                    eu1::uv_trim_curve(&b, eu).unwrap().0.is_some(),
+                    "memo {memoize_curve_caches}: {eu:?} has no trim"
+                );
+            }
+        }
+    }
+
+    /// The vendored `tests/data/issue_2621_solidcraft_m10_filleted_boss.smb`: a boss with a
+    /// filleted rim, whose curved faces' drops poll the kernel's cancel token.
+    fn filleted_boss(k: &mut Kernel) -> Brep {
+        use crate::topology::api_files::read_brep_from_file;
+        use crate::topology::brep::p10::TopologyEnv;
+        use crate::topology::topology::NotifyRecords;
+        let bytes = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../solidcore/tests/data/issue_2621_solidcraft_m10_filleted_boss.smb"
+        ));
+        let fresh = Brep::new();
+        let mut store = AttributeStore::new();
+        let mut records = NotifyRecords::new();
+        let key_of = |e| fresh.owner_identity(e);
+        let mut env = TopologyEnv {
+            all_attributes: &[],
+            attributes: &mut store,
+            key_of: &key_of,
+            records: &mut records,
+            next_key: 1 << 50,
+        };
+        let mut b = read_brep_from_file(k, Some(bytes.to_vec()), false, false, &mut env).unwrap();
+        b.refresh_cached_topology();
+        b
+    }
+
+    /// With a plain cancel token set, the walk gives the failure a walk on one thread gives
+    /// (under a counting token, which works nothing beside it): the first use, whose face use
+    /// has no face, fails as invalid input, whatever the prewarm's workers met on later uses
+    /// (F94).
+    #[test]
+    fn create_missing_uv_trim_curves_keeps_the_first_failure_over_a_workers_cancel() {
+        let failure = |token: crate::kernel::CancelToken| {
+            let mut k = Kernel::default();
+            let mut b = filleted_boss(&mut k);
+            for eu in edgeuses(&b, None).unwrap() {
+                eu1::delete_uv_trim_curve(&mut b, eu).unwrap();
+            }
+            let first = edgeuses(&b, None).unwrap()[0];
+            let fu = eu1::faceuse(&b, first).unwrap().unwrap();
+            b.faceuse_mut(fu).unwrap().face = None;
+            token.cancel();
+            k.cancel = Some(token);
+            format!("{:?}", create_missing_uv_trim_curves(&k, &mut b))
+        };
+        let serial = failure(crate::kernel::CancelToken::after_polls(u64::MAX));
+        assert!(serial.contains("InvalidInput"), "{serial}");
+        assert_eq!(failure(crate::kernel::CancelToken::new()), serial);
+    }
+
+    #[test]
+    fn create_missing_uv_trim_curves_prewarm_matches_serial() {
+        use crate::primitive::api_primitives::create_box;
+        let mut k_serial = Kernel {
+            memoize_curve_caches: false,
+            ..Default::default()
+        };
+        let mut k_par = Kernel::default();
+        let mut b_serial = create_box(&mut k_serial, Point3::ZERO, 10.0, 20.0, 30.0).unwrap();
+        let mut b_par = create_box(&mut k_par, Point3::ZERO, 10.0, 20.0, 30.0).unwrap();
+        for b in [&mut b_serial, &mut b_par] {
+            for eu in edgeuses(b, None).unwrap() {
+                eu1::delete_uv_trim_curve(b, eu).unwrap();
+            }
+        }
+        create_missing_uv_trim_curves(&k_serial, &mut b_serial).unwrap();
+        create_missing_uv_trim_curves(&k_par, &mut b_par).unwrap();
+
+        let eus_s = edgeuses(&b_serial, None).unwrap();
+        let eus_p = edgeuses(&b_par, None).unwrap();
+        assert_eq!(eus_s.len(), eus_p.len());
+        for (&eu_s, &eu_p) in eus_s.iter().zip(&eus_p) {
+            let (c_s, d_s) = eu1::uv_trim_curve(&b_serial, eu_s).unwrap();
+            let (c_p, d_p) = eu1::uv_trim_curve(&b_par, eu_p).unwrap();
+            assert_eq!(d_s.is_some(), d_p.is_some());
+            assert_eq!(c_s.is_some(), c_p.is_some());
+            if let (Some(c_s), Some(c_p)) = (c_s, c_p) {
+                assert_eq!(c_s.natural_interval(), c_p.natural_interval());
+                let mid = c_s.natural_interval().evaluate(0.5);
+                let ps = c_s.evaluate_point(&k_serial, mid).unwrap();
+                let pp = c_p.evaluate_point(&k_par, mid).unwrap();
+                assert_eq!(ps.x.to_bits(), pp.x.to_bits());
+                assert_eq!(ps.y.to_bits(), pp.y.to_bits());
+            }
+        }
     }
 }

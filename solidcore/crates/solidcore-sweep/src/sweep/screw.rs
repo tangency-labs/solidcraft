@@ -99,6 +99,7 @@ use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p8::{self, FaceBuildEnv};
 use crate::topology::{Brep, FaceId};
 
+mod direct;
 mod overlap;
 
 const OP: &str = "sweep::screw::screw_sweep";
@@ -1661,6 +1662,24 @@ fn plane_nearest(walls: &[Nurbs], o: Point3, k: Vec3, e: Vec3, reach: f64) -> Op
     Some(nearest)
 }
 
+/// Search the original sequence of 1% reductions without evaluating both
+/// error bounds for every intermediate width. The errors increase with
+/// span width over the permitted interval (at most an eighth of a turn).
+fn span_width_with_rate(rise: f64, rate: f64, h: f64, tolerance: f64) -> f64 {
+    let fits = |p: f64| rise * lift_error(0.5 * p) + rate * p * offset_error(0.5 * p) <= tolerance;
+    if h <= 1e-4 || fits(h) {
+        return h;
+    }
+    let mut widths = Vec::new();
+    let mut width = h;
+    while width > 1e-4 {
+        widths.push(width);
+        width *= 0.99;
+    }
+    let first = widths.partition_point(|&p| !fits(p));
+    widths.get(first).copied().unwrap_or(width)
+}
+
 /// The widest span width whose rational lift keeps within `tolerance` for a screw of `rise`
 /// (the pitch over a turn): an eighth of a turn at most, narrowed until the lift error fits.
 fn span_width(rise: f64, tolerance: f64) -> Result<f64> {
@@ -1868,23 +1887,9 @@ fn sweep_meeting_turns(
     Ok(walls)
 }
 
-/// The faces of a sweep whose turns do not meet: each profile curve's wall in pieces (one per
-/// piece of [`sweep`]'s breaks, joined across the half turns when `walls_layout` says so), and
-/// the caps, the whole profile at each end.
-#[allow(clippy::too_many_arguments)]
-fn sweep_pieces(
-    k: &mut Kernel,
-    profile: &[Curve],
-    m: &Screw,
-    walls: &[Nurbs],
-    curves: &[BSplineCurve],
-    radius: &[f64],
-    axial: &[bool],
-    motion: &ScrewMotion,
-    walls_layout: Walls,
-    tolerance: f64,
-    brep: &mut Brep,
-) -> Result<Vec<(FaceId, usize)>> {
+/// The same span boundaries are used whether the walls are assembled
+/// directly or stitched by the general sweep.
+fn screw_stations(m: &Screw, radius: &[f64], tolerance: f64) -> Result<(Vec<f64>, Vec<Stations>)> {
     // Walls of lines parallel to the axis are exact cylinders, which cannot turn on
     // themselves: then every wall comes in pieces of half a turn (the last one up to an
     // eighth longer), each its own face, so the walls on both sides of an edge share
@@ -1919,12 +1924,11 @@ fn sweep_pieces(
         };
         // Where the offset changes, its spans are narrower still.
         let rate = (m.offset(b1) - m.offset(b0)).abs() / (b1 - b0);
-        let mut piece = h;
-        while rise * lift_error(0.5 * piece) + rate * piece * offset_error(0.5 * piece) > tolerance
-            && piece > 1e-4
-        {
-            piece *= 0.99;
-        }
+        let piece = if rate == 0.0 {
+            h
+        } else {
+            span_width_with_rate(rise, rate, h, tolerance)
+        };
         let n = ((b1 - b0) / piece).ceil();
         spans += n;
         if !(spans <= MAX_STATIONS) {
@@ -1934,6 +1938,27 @@ fn sweep_pieces(
         }
         pieces.push(Stations::new(b0, b1, n as usize));
     }
+    Ok((breaks, pieces))
+}
+
+/// The faces of a sweep whose turns do not meet: each profile curve's wall in pieces (one per
+/// piece of [`sweep`]'s breaks, joined across the half turns when `walls_layout` says so), and
+/// the caps, the whole profile at each end.
+#[allow(clippy::too_many_arguments)]
+fn sweep_pieces(
+    k: &mut Kernel,
+    profile: &[Curve],
+    m: &Screw,
+    walls: &[Nurbs],
+    curves: &[BSplineCurve],
+    radius: &[f64],
+    axial: &[bool],
+    motion: &ScrewMotion,
+    walls_layout: Walls,
+    tolerance: f64,
+    brep: &mut Brep,
+) -> Result<Vec<(FaceId, usize)>> {
+    let (_, pieces) = screw_stations(m, radius, tolerance)?;
     // Joined walls run on across the pieces' breaks that are only half turns (the
     // cylinders' seams); a law's angle, where the wall's tangent may turn, still ends a
     // face. A cylinder wall keeps its half-turn faces either way.
@@ -1972,7 +1997,7 @@ fn sweep_pieces(
         }
     }
     // The caps: the profile where the motion starts and where it ends, placed exactly.
-    for a in [0.0, total] {
+    for a in [0.0, m.total] {
         let placement = m.placement(a);
         let mut cap = Vec::new();
         for src in profile {
@@ -2063,6 +2088,25 @@ fn sweep(
     } else {
         overlap::arrange(k, profile, m.o, m.k, m.e, m.pitch, m.turns, tol_b)?
     };
+    if meeting.is_none() {
+        if let Some(direct_sweep) = direct::try_sweep_pieces_direct(
+            k,
+            profile,
+            m,
+            &walls,
+            &curves,
+            &radius,
+            &axial,
+            &motion,
+            walls_layout,
+            reach,
+            farthest,
+            tolerance,
+            tol_b,
+        )? {
+            return Ok(direct_sweep);
+        }
+    }
     let faces = match meeting {
         None => sweep_pieces(
             k,

@@ -73,8 +73,10 @@ pub(crate) fn heal_given_check(body: &Body, own: Option<&CheckFailure>) -> Resul
     if let Some(heal) = crate::validation::tried(body).tolerance.filter(|h| h.on == crate::validation::decided_on(body, own)) {
         return heal.untaken.again();
     }
-    let healed = tolerance_heal_of(body, own);
-    if let Some(untaken) = crate::validation::Untaken::of(&healed).filter(|_| crate::validation::settled(body)) {
+    let mut ops_was_settled = false;
+    let healed = tolerance_heal_of(body, own, &mut ops_was_settled);
+    let settled = crate::validation::settled(body) || (ops_was_settled && !stopped() && !crate::watch::cancelled());
+    if let Some(untaken) = crate::validation::Untaken::of(&healed).filter(|_| settled) {
         let on = crate::validation::decided_on(body, own);
         crate::validation::know(body, |k| k.tried.tolerance = Some(crate::validation::Heal { untaken, on }));
     }
@@ -82,12 +84,13 @@ pub(crate) fn heal_given_check(body: &Body, own: Option<&CheckFailure>) -> Resul
 }
 
 /// [`heal_given_check`], run.
-fn tolerance_heal_of(body: &Body, own: Option<&CheckFailure>) -> Result<Option<(Body, ToleranceHeal)>> {
+fn tolerance_heal_of(body: &Body, own: Option<&CheckFailure>, ops_was_settled: &mut bool) -> Result<Option<(Body, ToleranceHeal)>> {
+    let before_forms = body.kernel_forms_snapshot();
     let Some(form) = body.ops_body() else {
         return Ok(None);
     };
     let (ops, order) = &*form;
-    let heal = || solidcore_ops::heal::heal_tolerance_defects(ops, order);
+    let heal = || solidcore_ops::heal::prepare_tolerance_heal(ops, order);
     let healed = match solidcraft_smlib::stop::token() {
         Some(token) => solidcore_ops::cancel::within(&token, heal),
         None => heal(),
@@ -99,7 +102,7 @@ fn tolerance_heal_of(body: &Body, own: Option<&CheckFailure>) -> Result<Option<(
         _ if stopped() => KernelError::Heal(HealFailure::Stopped),
         e => KernelError::Heal(HealFailure::CouldNotRun(e.to_string())),
     })?;
-    let Some(healed) = healed else {
+    let Some(solidcore_ops::heal::PreparedHeal { record, face_source }) = healed else {
         log::debug!(target: "repair", "tolerance heal not kept: {:?} ({} refused: {:?})", report.why_not, report.refused.len(), report.refused);
         return Ok(None);
     };
@@ -109,10 +112,14 @@ fn tolerance_heal_of(body: &Body, own: Option<&CheckFailure>) -> Result<Option<(
         log::debug!(target: "repair", "tolerance heal not kept: no check of the body decided it");
         return Ok(None);
     };
+    // Remember that `body.ops` settled before releasing it so a rejected post-record check still
+    // records `Known::tried.tolerance` identically while avoiding 3+ full B-reps live at once.
+    *ops_was_settled = body.ops_settled();
+    drop(form);
+    body.release_kernel_forms_since(before_forms);
     // the healed part keeps the part's sticky veto on regularizing its faces
-    let out = Body::from_record(healed.record)?.with_color(body.color()).inherit_regularization_protection(body);
-    // The body kept is SMLib's of the healed record, not the body solidcore-ops checked: it
-    // stands only on its own check.
+    let out = Body::from_record(record)?.with_color(body.color()).inherit_regularization_protection(body);
+    // The body kept is SMLib's of the healed record, checked once on its own form.
     if let Some(refused) = out.smlib_refusal() {
         log::debug!(target: "repair", "tolerance heal not kept: SMLib refuses the healed body: {}", refused.why);
         return Ok(None);
@@ -160,7 +167,7 @@ fn tolerance_heal_of(body: &Body, own: Option<&CheckFailure>) -> Result<Option<(
         cut_pieces: report.cut_pieces,
         largest_bound: report.largest_bound,
         failed: [before.failures, check.as_ref().map_or(0, |c| c.failures)],
-        face_source: healed.face_source,
+        face_source,
         check,
     };
     Ok(Some((out, heal)))
@@ -186,21 +193,43 @@ pub(crate) fn heal_curve_cusps_given_check(body: &Body, own: Option<&CheckFailur
     if let Some(heal) = crate::validation::tried(body).cusps.filter(|h| h.on == crate::validation::decided_on(body, own)) {
         return heal.untaken.again();
     }
-    let healed = curve_cusp_heal_of(body, own);
-    if let Some(untaken) = crate::validation::Untaken::of(&healed).filter(|_| crate::validation::settled(body)) {
+    let skipped_by_check = own.is_some_and(|check| !has_curve_cusp_failure(check));
+    let mut ops_was_settled = false;
+    let healed = if skipped_by_check { Ok(None) } else { curve_cusp_heal_of(body, own, &mut ops_was_settled) };
+    // A skip decided on the check given is not the heal's answer: a call given no check runs
+    // the heal (whose key it would share when the check given is the body's own), so it is not
+    // remembered.
+    let settled = !skipped_by_check && (crate::validation::settled(body) || (ops_was_settled && !stopped() && !crate::watch::cancelled()));
+    if let Some(untaken) = crate::validation::Untaken::of(&healed).filter(|_| settled) {
         let on = crate::validation::decided_on(body, own);
         crate::validation::know(body, |k| k.tried.cusps = Some(crate::validation::Heal { untaken, on }));
     }
     healed
 }
 
+/// Whether `check` reports any defect class that [`heal_curve_cusps`] detects and repairs
+/// (`SmBSplineCurve::Test #13` for 2D UV trims or `SmBSplineCurve::Test #14` for 3D edge curves).
+/// Unrecognized test names return `true` conservatively so the healer still inspects the body.
+fn has_curve_cusp_failure(check: &CheckFailure) -> bool {
+    check.tests.iter().any(|t| match kind(&t.name).as_deref() {
+        Some("SmBSplineCurve::Test #13" | "SmBSplineCurve::Test #14") | None => true,
+        Some(_) => false,
+    })
+}
+
 /// [`heal_curve_cusps_given_check`], run.
-fn curve_cusp_heal_of(body: &Body, own: Option<&CheckFailure>) -> Result<Option<(Body, CurveCuspHeal)>> {
+fn curve_cusp_heal_of(body: &Body, own: Option<&CheckFailure>, ops_was_settled: &mut bool) -> Result<Option<(Body, CurveCuspHeal)>> {
+    if let Some(check) = own
+        && !has_curve_cusp_failure(check)
+    {
+        return Ok(None);
+    }
+    let before_forms = body.kernel_forms_snapshot();
     let Some(form) = body.ops_body() else {
         return Ok(None);
     };
     let (ops, order) = &*form;
-    let heal = || solidcore_ops::heal::heal_curve_cusps(ops, order);
+    let heal = || solidcore_ops::heal::prepare_curve_cusp_heal(ops, order);
     let healed = match solidcraft_smlib::stop::token() {
         Some(token) => solidcore_ops::cancel::within(&token, heal),
         None => heal(),
@@ -211,7 +240,7 @@ fn curve_cusp_heal_of(body: &Body, own: Option<&CheckFailure>) -> Result<Option<
         _ if stopped() => KernelError::Heal(HealFailure::Stopped),
         e => KernelError::Heal(HealFailure::CouldNotRun(e.to_string())),
     })?;
-    let Some(healed) = healed else {
+    let Some(solidcore_ops::heal::PreparedHeal { record, face_source }) = healed else {
         log::debug!(target: "repair", "curve cusp heal not kept: {:?}", report.why_not);
         return Ok(None);
     };
@@ -219,7 +248,10 @@ fn curve_cusp_heal_of(body: &Body, own: Option<&CheckFailure>) -> Result<Option<
         log::debug!(target: "repair", "curve cusp heal not kept: no check decided it");
         return Ok(None);
     };
-    let out = Body::from_record(healed.record)?.with_color(body.color()).inherit_regularization_protection(body);
+    *ops_was_settled = body.ops_settled();
+    drop(form);
+    body.release_kernel_forms_since(before_forms);
+    let out = Body::from_record(record)?.with_color(body.color()).inherit_regularization_protection(body);
     if let Some(refused) = out.smlib_refusal() {
         log::debug!(target: "repair", "curve cusp heal not kept: SMLib refuses the healed body: {}", refused.why);
         return Ok(None);
@@ -260,7 +292,7 @@ fn curve_cusp_heal_of(body: &Body, own: Option<&CheckFailure>) -> Result<Option<
         healed_trims: report.healed_trims,
         largest_gap: report.largest_gap,
         failed: [before.failures, check.as_ref().map_or(0, |c| c.failures)],
-        face_source: healed.face_source,
+        face_source,
         check,
     };
     Ok(Some((out, cusp_heal)))
@@ -295,13 +327,17 @@ pub(crate) fn repair_bad_gaps(body: &Body, max_gap: f64, own: Option<&CheckFailu
     if let Some(tried) = crate::validation::tried_gap(body, max_gap, &crate::validation::decided_on(body, own)) {
         return tried.map(|refused| GapRepairOutcome::Unchanged { refused });
     }
-    let repaired = repair_bad_gaps_exempt(body, max_gap, own, &[]);
+    let mut ops_was_settled = false;
+    let repaired = gap_repair_of(body, max_gap, own, &[], &mut ops_was_settled);
     let tried = match &repaired {
         Ok(GapRepairOutcome::Unchanged { refused }) => Some(Ok(refused.clone())),
         Ok(GapRepairOutcome::Healed(..)) | Err(KernelError::Heal(HealFailure::Stopped) | KernelError::Internal(_)) => None,
         Err(e) => Some(Err(e.clone())),
     };
-    if let Some(tried) = tried.filter(|_| crate::validation::settled(body)) {
+    // As [`heal_given_check`]: the repair releases the solidcore-ops form it made, so whether
+    // that form was settled is read before the release.
+    let settled = crate::validation::settled(body) || (ops_was_settled && !stopped() && !crate::watch::cancelled());
+    if let Some(tried) = tried.filter(|_| settled) {
         let on = crate::validation::decided_on(body, own);
         crate::validation::know(body, |k| k.gaps.push((max_gap.to_bits(), on, tried)));
     }
@@ -311,6 +347,13 @@ pub(crate) fn repair_bad_gaps(body: &Body, max_gap: f64, own: Option<&CheckFailu
 /// [`repair_bad_gaps`], ignoring test numbers in `exempt` when judging SMLib's check of `body`
 /// and the repaired result (used after sewing, where tolerance-bound tests are exempted).
 pub(crate) fn repair_bad_gaps_exempt(body: &Body, max_gap: f64, own: Option<&CheckFailure>, exempt: &[u32]) -> Result<GapRepairOutcome> {
+    gap_repair_of(body, max_gap, own, exempt, &mut false)
+}
+
+/// [`repair_bad_gaps_exempt`], run, telling whether `body`'s solidcore-ops form was settled before
+/// the repair released it (`ops_was_settled`).
+fn gap_repair_of(body: &Body, max_gap: f64, own: Option<&CheckFailure>, exempt: &[u32], ops_was_settled: &mut bool) -> Result<GapRepairOutcome> {
+    let before_forms = body.kernel_forms_snapshot();
     let Some(form) = body.ops_body() else {
         return Ok(GapRepairOutcome::Unchanged { refused: Vec::new() });
     };
@@ -347,7 +390,12 @@ pub(crate) fn repair_bad_gaps_exempt(body: &Body, max_gap: f64, own: Option<&Che
         log::debug!(target: "repair", "bad-gap repair not kept: no check of the body decided it");
         return Ok(GapRepairOutcome::Unchanged { refused: report.refused });
     };
-    let out = Body::from_record(repaired.record)?.with_color(body.color()).inherit_regularization_protection(body);
+    let solidcore_ops::heal::HealedBody { body: repaired_ops, record, face_source } = repaired;
+    drop(repaired_ops);
+    *ops_was_settled = body.ops_settled();
+    drop(form);
+    body.release_kernel_forms_since(before_forms);
+    let out = Body::from_record(record)?.with_color(body.color()).inherit_regularization_protection(body);
     if let Some(refused) = out.smlib_refusal() {
         log::debug!(target: "repair", "bad-gap repair not kept: SMLib refuses the repaired body: {}", refused.why);
         if report.refused.is_empty() {
@@ -435,7 +483,7 @@ pub(crate) fn repair_bad_gaps_exempt(body: &Body, max_gap: f64, own: Option<&Che
         failed: [before_failures, raw_check.as_ref().map_or(0, |c| c.failures)],
         check: raw_check,
     };
-    Ok(GapRepairOutcome::Healed(Box::new(out), gap_repair, repaired.face_source))
+    Ok(GapRepairOutcome::Healed(Box::new(out), gap_repair, face_source))
 }
 
 pub(crate) enum SeamHealOutcome {
@@ -462,13 +510,17 @@ pub(crate) fn heal_periodic_seams(body: &Body, own: Option<&CheckFailure>) -> Re
     if let Some(heal) = crate::validation::tried(body).seams.filter(|h| h.on == crate::validation::decided_on(body, own)) {
         return heal.untaken.again::<()>().map(|_| SeamHealOutcome::Unchanged);
     }
-    let healed = periodic_seam_heal_of(body, own);
+    let skipped_by_check = own.is_some_and(|check| !has_periodic_seam_failure(check));
+    let mut ops_was_settled = false;
+    let healed = if skipped_by_check { Ok(SeamHealOutcome::Unchanged) } else { periodic_seam_heal_of(body, own, &mut ops_was_settled) };
     let untaken = match &healed {
         Ok(SeamHealOutcome::Unchanged) => Some(crate::validation::Untaken::NotKept),
         Ok(SeamHealOutcome::Healed(..)) => None,
         Err(e) => crate::validation::Untaken::of::<()>(&Err(e.clone())),
     };
-    if let Some(untaken) = untaken.filter(|_| crate::validation::settled(body)) {
+    // As [`heal_curve_cusps_given_check`]: a skip decided on the check given is not remembered.
+    let settled = !skipped_by_check && (crate::validation::settled(body) || (ops_was_settled && !stopped() && !crate::watch::cancelled()));
+    if let Some(untaken) = untaken.filter(|_| settled) {
         let on = crate::validation::decided_on(body, own);
         crate::validation::know(body, |k| k.tried.seams = Some(crate::validation::Heal { untaken, on }));
     }
@@ -476,17 +528,18 @@ pub(crate) fn heal_periodic_seams(body: &Body, own: Option<&CheckFailure>) -> Re
 }
 
 /// [`heal_periodic_seams`], run.
-fn periodic_seam_heal_of(body: &Body, own: Option<&CheckFailure>) -> Result<SeamHealOutcome> {
+fn periodic_seam_heal_of(body: &Body, own: Option<&CheckFailure>, ops_was_settled: &mut bool) -> Result<SeamHealOutcome> {
     if let Some(check) = own
         && !has_periodic_seam_failure(check)
     {
         return Ok(SeamHealOutcome::Unchanged);
     }
+    let before_forms = body.kernel_forms_snapshot();
     let Some(form) = body.ops_body() else {
         return Ok(SeamHealOutcome::Unchanged);
     };
     let (ops, order) = &*form;
-    let run = || solidcore_ops::heal::heal_periodic_seams(ops, order);
+    let run = || solidcore_ops::heal::prepare_periodic_seam_heal(ops, order);
     let healed = match solidcraft_smlib::stop::token() {
         Some(token) => solidcore_ops::cancel::within(&token, run),
         None => run(),
@@ -497,7 +550,7 @@ fn periodic_seam_heal_of(body: &Body, own: Option<&CheckFailure>) -> Result<Seam
         _ if stopped() => KernelError::Heal(HealFailure::Stopped),
         e => KernelError::Heal(HealFailure::CouldNotRun(e.to_string())),
     })?;
-    let Some(healed) = healed else {
+    let Some(solidcore_ops::heal::PreparedHeal { record, face_source }) = healed else {
         log::debug!(
             target: "repair",
             "periodic-seam heal not kept: {:?} ({} refused: {:?})",
@@ -511,7 +564,10 @@ fn periodic_seam_heal_of(body: &Body, own: Option<&CheckFailure>) -> Result<Seam
         log::debug!(target: "repair", "periodic-seam heal not kept: no check of the body decided it");
         return Ok(SeamHealOutcome::Unchanged);
     };
-    let out = Body::from_record(healed.record)?.with_color(body.color()).inherit_regularization_protection(body);
+    *ops_was_settled = body.ops_settled();
+    drop(form);
+    body.release_kernel_forms_since(before_forms);
+    let out = Body::from_record(record)?.with_color(body.color()).inherit_regularization_protection(body);
     if let Some(refused) = out.smlib_refusal() {
         log::debug!(target: "repair", "periodic-seam heal not kept: SMLib refuses the healed body: {}", refused.why);
         return Ok(SeamHealOutcome::Unchanged);
@@ -555,7 +611,7 @@ fn periodic_seam_heal_of(body: &Body, own: Option<&CheckFailure>) -> Result<Seam
         opened_analytics: report.opened_analytics,
         split_seams: report.split_seams,
         failed: [before_failures, check.as_ref().map_or(0, |c| c.failures)],
-        face_source: healed.face_source,
+        face_source,
         check,
     };
     Ok(SeamHealOutcome::Healed(Box::new(out), seam_heal))
@@ -788,5 +844,88 @@ mod tests {
         let stripped = without_exempt(mixed, &[5, 6, 59, 82]).expect("non-exempt test kept");
         assert_eq!(stripped.failures, 1);
         assert_eq!(stripped.tests.len(), 1);
+    }
+
+    #[test]
+    fn has_curve_cusp_failure_filters_only_non_cusp_known_tests() {
+        assert!(!has_curve_cusp_failure(&failed(&[("SmBrep::Test #59 Tolerance", 4), ("SmEdge::Test #7", 2)])));
+        assert!(has_curve_cusp_failure(&failed(&[("SmBSplineCurve::Test #13", 1)])));
+        assert!(has_curve_cusp_failure(&failed(&[("SmBSplineCurve::Test #14", 3)])));
+        assert!(has_curve_cusp_failure(&failed(&[("Unrecognized check line", 1)])));
+    }
+
+    #[test]
+    fn tolerance_heal_reuses_smlib_form_and_known_check_identically() {
+        let v = solidcore_record::Vec3::new;
+        let b = crate::box_solid(v(0.0, 0.0, 0.0), v(10.0, 20.0, 30.0)).unwrap();
+        let mut r = b.record().clone();
+        // Inflate an edge's tolerance so the box fails tolerance-bound checks and is tightened.
+        r.edges[0].tolerance = 0.25;
+        let cold = Body::from_record(r.clone()).unwrap();
+        let warm = Body::from_record(r).unwrap();
+        let own = crate::validation::failing_check(&warm).unwrap().into_failure();
+        assert!(own.is_some(), "expected inflated edge tolerance to fail check");
+        assert!(warm.smlib_kept().is_some());
+        assert!(crate::validation::known_check(&warm).is_some());
+        let (out_cold, heal_cold) = heal_tolerance_defects(&cold).unwrap().expect("cold heal kept");
+        let (out_warm, heal_warm) = heal_given_check(&warm, own.as_ref()).unwrap().expect("warm heal kept");
+        assert_eq!(heal_cold, heal_warm);
+        assert_eq!(out_cold.record(), out_warm.record());
+    }
+
+    /// A gap repair whose healed body's check cannot run is remembered as tried, as when its
+    /// body's solidcore-ops form was settled before the repair released it: the release makes a
+    /// cold body's form unsettled again, so settlement is read before it.
+    #[test]
+    fn a_gap_repair_refused_after_releasing_its_form_is_remembered() {
+        let v = solidcore_record::Vec3::new;
+        let b = crate::box_solid(v(0.0, 0.0, 0.0), v(10.0, 20.0, 30.0)).unwrap();
+        let faces: Vec<Body> = [[5.0, 10.0, 0.0], [5.0, 10.0, 30.0], [0.0, 10.0, 15.0], [10.0, 10.0, 15.0], [5.0, 0.0, 15.0], [5.0, 20.0, 15.0]]
+            .iter()
+            .map(|p| crate::copy_faces(&b, &[v(p[0], p[1], p[2])]).unwrap())
+            .collect();
+        let open = crate::stitch(&[&faces[0], &faces[2], &faces[3], &faces[4], &faces[5]], 0.0).unwrap();
+        let lid = crate::transform(&faces[1], v(0.0, 0.0, 0.03), v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 0.0).unwrap();
+        let part = crate::stitch(&[&open, &lid], 1e-6).unwrap();
+        let (sewn, _) = crate::repair(&part, &crate::RepairOptions { gap: 0.2, patch_holes: false, heal_first: true }).unwrap();
+        let mut r = sewn.record().clone();
+        let mut moved = false;
+        for e in &mut r.edges {
+            if let solidcore_record::brep::Curve::Line { start, end } = &mut e.curve
+                && start[2].abs() < 1e-6
+                && end[2].abs() < 1e-6
+            {
+                start[2] += 3.0e-4;
+                end[2] += 3.0e-4;
+                moved = true;
+                break;
+            }
+        }
+        assert!(moved);
+        let bad = Body::from_record(r).unwrap();
+        let refused = crate::validation::with_check_refused(|| repair_bad_gaps(&bad, 0.2, None));
+        assert!(matches!(refused, Err(KernelError::Heal(HealFailure::CouldNotRun(_)))), "{:?}", refused.as_ref().err());
+        assert!(crate::validation::tried_gap(&bad, 0.2, &None).is_some(), "the refused repair is remembered");
+    }
+
+    /// The cusp and seam heals skipped because the check given has no failure of theirs are not
+    /// remembered under the key of a call given no check, which runs the heal itself: the check
+    /// given here is the body's own, so both keys are the same.
+    #[test]
+    fn a_heal_skipped_on_a_given_check_is_not_remembered_for_a_call_without_one() {
+        let v = solidcore_record::Vec3::new;
+        let b = crate::box_solid(v(0.0, 0.0, 0.0), v(10.0, 20.0, 30.0)).unwrap();
+        let mut r = b.record().clone();
+        r.edges[0].tolerance = 0.25;
+        let body = Body::from_record(r).unwrap();
+        let own = crate::validation::failing_check(&body).unwrap().into_failure().expect("the inflated tolerance fails the check");
+        assert!(!has_curve_cusp_failure(&own) && !has_periodic_seam_failure(&own), "{own:?}");
+        assert_eq!(crate::validation::decided_on(&body, Some(&own)), crate::validation::decided_on(&body, None));
+        assert!(heal_curve_cusps_given_check(&body, Some(&own)).unwrap().is_none());
+        assert!(matches!(heal_periodic_seams(&body, Some(&own)), Ok(SeamHealOutcome::Unchanged)));
+        let unfiltered = crate::validation::decided_on(&body, None);
+        let tried = crate::validation::tried(&body);
+        assert!(tried.cusps.as_ref().is_none_or(|h| h.on != unfiltered), "{tried:?}");
+        assert!(tried.seams.as_ref().is_none_or(|h| h.on != unfiltered), "{tried:?}");
     }
 }

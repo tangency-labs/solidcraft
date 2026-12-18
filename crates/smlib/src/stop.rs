@@ -92,11 +92,20 @@ impl Stop {
 /// Run `f` with a limit on its kernel work: the kernel counts the times it checks for a stop
 /// ([`solidcore::kernel::CancelToken::after_polls`]), a count of work, not of time, so the limit
 /// is the same on every machine, and `f` is stopped at the `polls`-th check. Under another token
-/// already, that one stops `f` too. Returns `f`'s answer and whether the limit, rather than that
-/// token, stopped it.
+/// already, that one stops `f` too: this crate's, or, on a thread with none, solidcore-ops'
+/// (`solidcore_ops::cancel`), the only token a thread solidcore's own work starts is handed (a
+/// STEP read's faces worked out beside each other). Returns `f`'s answer and whether the limit,
+/// rather than that token, stopped it.
 pub fn within_polls<R>(polls: u64, f: impl FnOnce() -> R) -> (R, bool) {
-    let mine = Stop(Arc::new(Token { cancel: CancelToken::after_polls(polls), ..Token::default() }));
     let over = current();
+    let limit = CancelToken::after_polls(polls);
+    // (a poll of the joined token is a poll of the limit, and checks the token over it too)
+    let ops = if over.is_none() { solidcore_ops::cancel::current() } else { None };
+    let cancel = match ops {
+        Some(ops) => limit.either(&ops),
+        None => limit,
+    };
+    let mine = Stop(Arc::new(Token { cancel, ..Token::default() }));
     if let Some(over) = &over {
         over.0.link(&mine.0);
         if over.is_stopped() {
@@ -105,6 +114,7 @@ pub fn within_polls<R>(polls: u64, f: impl FnOnce() -> R) -> (R, bool) {
     }
     let answer = scoped(Some(mine.clone()), f);
     let over_stopped = over.as_ref().is_some_and(Stop::is_stopped);
+    // (the limit's own polls: a stop by the token over it ends the work before they reach it)
     let spent = !over_stopped && mine.0.cancel.polls().is_some_and(|made| made >= polls);
     (answer, spent)
 }

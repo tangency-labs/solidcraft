@@ -531,6 +531,7 @@ pub(crate) fn validate_pointers_traced(
     // reads. So the second pass would find nothing this one missed, as on a face checked on
     // the body itself.
     let mut standing: Option<Brep> = None;
+    let stamps_before_faces = b.write_stamps();
     for &f in &faces {
         // (not upstream) cooperative cancellation once per face: checking a face's trim
         // evaluates its curves and surface (solidcore#3247)
@@ -538,7 +539,7 @@ pub(crate) fn validate_pointers_traced(
         let tol = b.face(f)?.tolerance;
         // not upstream: a face whose neighbourhood passed this check on a body before
         // passes it again ([`crate::geom::check_memo`])
-        let clean = crate::geom::check_memo::face_clean(k, f);
+        let clean = crate::geom::check_memo::pointers_face_clean(k, f);
         let on = if clean {
             None
         } else if crate::topology::trimming_tools::face_uv_curves_present(b, f)?
@@ -551,17 +552,27 @@ pub(crate) fn validate_pointers_traced(
                 none => none.insert(b.clone_standing_for_self()?),
             })
         };
+        let reports_before = r.array.as_ref().map_or(0, |a| a.len());
+        let stamps_before = on.as_deref().map(Brep::write_stamps);
         let checked = match on {
-            Some(on) => crate::topology::trimming_tools::check_face(
-                k,
-                on,
-                f,
-                tol,
-                r.array.as_deref_mut(),
-                walk,
-            ),
-            None => Ok(()),
+            Some(on) => {
+                let res = crate::topology::trimming_tools::check_face(
+                    k,
+                    on,
+                    f,
+                    tol,
+                    r.array.as_deref_mut(),
+                    walk,
+                );
+                let mutated = stamps_before.is_some_and(|s| s != on.write_stamps());
+                (res, mutated)
+            }
+            None => (Ok(()), false),
         };
+        let (checked, mutated) = checked;
+        if checked.is_err() || mutated || r.array.as_ref().map_or(0, |a| a.len()) > reports_before {
+            crate::geom::check_memo::mark_pointer_face_dirty(k, f);
+        }
         if let Err(e) = checked {
             if e.is_unported_or_cancelled() {
                 return Err(e);
@@ -763,7 +774,8 @@ pub(crate) fn validate_pointers_traced(
             r.check(b, 111, mated, EntityRef::Loopuse(lu))?;
         }
     }
-    check_edges(k, b, &mut r, &cache, keys, repair_ends)?;
+    let edges_unmutated = b.write_stamps() == stamps_before_faces;
+    check_edges(k, b, &mut r, &cache, keys, repair_ends, edges_unmutated)?;
     check_vertices(b, &mut r)?;
     for region in p1::regions(b, None)? {
         for &s in &b.region(region)?.shells {
@@ -875,6 +887,9 @@ pub(crate) fn validate_pointers_traced(
             r.check(b, index, ok, EntityRef::Faceuse(this))?;
         }
     }
+    if !walk {
+        crate::geom::check_memo::mark_pointer_faces_completed(k);
+    }
     // A tolerance past twice the limit is refused from the numbers alone, so on any body,
     // faceless or already failing. The geometric clearance queries need intact topology:
     // without it a vertex from the limit up to twice it cannot prove its clearance, and Test
@@ -912,8 +927,67 @@ fn check_edges(
     cache: &Lists,
     keys: &dyn Fn(EntityRef) -> crate::geom::object::ObjectRef,
     repair_ends: bool,
+    record_clean: bool,
 ) -> Result<()> {
-    for e in p1::edges(b, None)? {
+    let edges = p1::edges(b, None)?;
+    let mut prechecked: BTreeMap<EdgeId, (bool, bool)> = BTreeMap::new();
+    if !repair_ends && edges.len() >= 8 && !crate::beside::declines(k) {
+        let mut work: Vec<(EdgeId, EdgeuseId, crate::geom::object::ObjectRef)> = Vec::new();
+        for &e in &edges {
+            if crate::geom::check_memo::pointers_edge_clean(k, e) {
+                continue;
+            }
+            let Ok(Some(primary)) = b.edge(e).map(|rec| rec.edgeuses.first().copied()) else {
+                continue;
+            };
+            let Ok(orient) = b.edgeuse(primary).map(|rec| rec.orientation) else {
+                continue;
+            };
+            let eu = if orient == OrientType::Same {
+                primary
+            } else {
+                let Ok(Some(m)) = cache.mate(b, primary, false) else {
+                    continue;
+                };
+                m
+            };
+            work.push((e, eu, keys(EntityRef::Edge(e))));
+        }
+        if work.len() >= 4 {
+            let b_ref: &Brep = b;
+            if let Some(made) = crate::beside::work_beside(
+                k,
+                work.len(),
+                |wk, idx| -> Result<(EdgeId, bool, bool)> {
+                    let Some(&(e, eu, owner)) = work.get(idx) else {
+                        return Err(invalid("precheck edge index out of bounds"));
+                    };
+                    let (good, turned_back) = match edge_geometry(
+                        wk,
+                        EdgePass::Check {
+                            body: b_ref,
+                            clean: false,
+                        },
+                        e,
+                        eu,
+                        owner,
+                    ) {
+                        Ok(turned_back) => (true, turned_back),
+                        Err(err) if err.is_unported_or_cancelled() => return Err(err),
+                        Err(_) => (false, false),
+                    };
+                    Ok((e, good, turned_back))
+                },
+            ) {
+                for (res, counted) in made {
+                    k.work_counters.add_counted(&counted);
+                    let (e, good, turned_back) = res?;
+                    prechecked.insert(e, (good, turned_back));
+                }
+            }
+        }
+    }
+    for e in edges {
         r.check(b, 57, true, EntityRef::Edge(e))?;
         let primary = required(b.edge(e)?.edgeuses.first().copied())?;
         let orientation = b.edgeuse(primary)?.orientation;
@@ -942,15 +1016,21 @@ fn check_edges(
             b.tolerance() * 0.99,
             tol,
         )?;
-        let (good, turned_back) = match check_edge_geometry(k, b, e, cache, keys, repair_ends) {
-            Ok(turned_back) => (true, turned_back),
-            Err(err) if err.is_unported_or_cancelled() => return Err(err),
-            Err(_) => (false, false),
+        let (good, turned_back) = match prechecked.get(&e).copied() {
+            Some(pair) => pair,
+            None => match check_edge_geometry(k, b, e, cache, keys, repair_ends) {
+                Ok(turned_back) => (true, turned_back),
+                Err(err) if err.is_unported_or_cancelled() => return Err(err),
+                Err(_) => (false, false),
+            },
         };
         r.check(b, 61, good, EntityRef::Edge(e))?;
         // Not upstream (#21105): an end that turns back is reported, not repaired
         if turned_back {
             r.warning(b, 147, EntityRef::Edge(e))?;
+        }
+        if !good || turned_back {
+            crate::geom::check_memo::mark_pointer_edge_dirty(k, e);
         }
         let uses = b.edge(e)?.edgeuses.clone();
         r.check(b, 62, uses.len() % 2 == 0, EntityRef::Edge(e))?;
@@ -1054,6 +1134,9 @@ fn check_edges(
                 )?;
             }
         }
+    }
+    if !repair_ends && record_clean {
+        crate::geom::check_memo::mark_pointer_edges_completed(k);
     }
     Ok(())
 }
@@ -2827,7 +2910,18 @@ fn check_edge_geometry(
     } else {
         required(cache.mate(b, primary, false)?)?
     };
-    edge_geometry(k, b, e, eu, false, repair_ends, keys)
+    let pass = if repair_ends {
+        EdgePass::Repair {
+            body: b,
+            fix_tolerances: false,
+        }
+    } else {
+        EdgePass::Check {
+            body: b,
+            clean: crate::geom::check_memo::pointers_edge_clean(k, e),
+        }
+    };
+    edge_geometry(k, pass, e, eu, keys(EntityRef::Edge(e)))
 }
 
 /// `SmEdge::ValidateGeometry(bFixTolerances)` (CO-PORTED by unit
@@ -2851,7 +2945,38 @@ pub fn validate_geometry(
     } else {
         required(eu1::mate(b, primary)?)?
     };
-    edge_geometry(k, b, e, eu, fix_tolerances, true, keys).map(|_| ())
+    edge_geometry(
+        k,
+        EdgePass::Repair {
+            body: b,
+            fix_tolerances,
+        },
+        e,
+        eu,
+        keys(EntityRef::Edge(e)),
+    )
+    .map(|_| ())
+}
+
+/// Only repair passes have mutable access. Parallel checks borrow the original body.
+enum EdgePass<'a> {
+    Check {
+        body: &'a Brep,
+        clean: bool,
+    },
+    Repair {
+        body: &'a mut Brep,
+        fix_tolerances: bool,
+    },
+}
+
+impl EdgePass<'_> {
+    fn body(&self) -> &Brep {
+        match self {
+            Self::Check { body, .. } => body,
+            Self::Repair { body, .. } => body,
+        }
+    }
 }
 
 /// The body of `SmEdge::ValidateGeometry(bFixTolerances)` from the edge use `eu` the
@@ -2868,69 +2993,86 @@ pub fn validate_geometry(
 /// returns success either way).
 fn edge_geometry(
     k: &Kernel,
-    b: &mut Brep,
+    mut pass: EdgePass<'_>,
     e: EdgeId,
     eu: EdgeuseId,
-    fix_tolerances: bool,
-    repair_ends: bool,
-    keys: &dyn Fn(EntityRef) -> crate::geom::object::ObjectRef,
+    expected_owner: crate::geom::object::ObjectRef,
 ) -> Result<bool> {
+    let b = pass.body();
     let vu = required(b.edgeuse(eu)?.vertexuse)?;
     let start = required(b.vertexuse(vu)?.vertex)?;
     let end = required(edge::other_vertex(b, e, Some(start))?)?;
-    // not upstream: an edge whose neighbourhood passed this check on a body before, with
-    // no report and no warning, gives the same geometry answers and has no end that turns
-    // back ([`crate::geom::check_memo`]); only its curve's owner is checked again
-    if !fix_tolerances && !repair_ends && crate::geom::check_memo::edge_clean(k, e) {
-        let curve = required(b.edge(e)?.curve.as_ref())?;
-        if curve.owner() != Some(keys(EntityRef::Edge(e))) {
-            return Err(crate::SolidError::topology(
-                super::OP,
-                crate::error::topology::TopologyFailure::CurveNotOwnedByEdge,
-            ));
-        }
-        return Ok(false);
-    }
     let mut turned_back = false;
-    if !repair_ends {
-        turned_back |= ends_turned_back(k, required(b.edge(e)?.curve.as_ref())?, None)?;
-    } else if reversed_needs_fix(k, required(b.edge(e)?.curve.as_ref())?, None)? {
-        fix_reversed(k, required(b.edge_mut(e)?.curve.as_mut())?)?;
+    match &mut pass {
+        EdgePass::Check { body, clean: false } => {
+            turned_back = ends_turned_back(k, required(body.edge(e)?.curve.as_ref())?, None)?;
+        }
+        EdgePass::Repair { body, .. } => {
+            if reversed_needs_fix(k, required(body.edge(e)?.curve.as_ref())?, None)? {
+                fix_reversed(k, required(body.edge_mut(e)?.curve.as_mut())?)?;
+            }
+        }
+        EdgePass::Check { clean: true, .. } => {}
     }
+    let b = pass.body();
     let curve = required(b.edge(e)?.curve.as_ref())?;
     // The owner naming scheme belongs to the caller; the type and edge-owner
     // identity resolved by that caller are kept by the curve itself.
-    if curve.owner() != Some(keys(EntityRef::Edge(e))) {
+    if curve.owner() != Some(expected_owner) {
         return Err(crate::SolidError::topology(
             super::OP,
             crate::error::topology::TopologyFailure::CurveNotOwnedByEdge,
         ));
     }
+    // A clean neighbourhood still needs the caller's ownership check above.
+    if matches!(pass, EdgePass::Check { clean: true, .. }) {
+        return Ok(false);
+    }
     let ivl = b.edge(e)?.interval;
     let p0 = curve.evaluate_point(k, ivl.min())?;
     let p1 = curve.evaluate_point(k, ivl.max())?;
     for (point, v) in [(p0, start), (p1, end)] {
+        let b = pass.body();
         let dist = point.distance(b.vertex(v)?.point);
         let v_tol = b.vertex(v)?.tolerance;
-        if dist > v_tol + b.edge(e)?.tolerance {
-            if fix_tolerances && dist < v_tol * 100.0 {
-                let zone = tol::zone_tol3d(k, dist * 2.0);
-                crate::topology::vertex::set_tolerance(b, v, zone, true, true)?;
-            } else {
-                return Err(crate::SolidError::topology(
-                    super::OP,
-                    crate::error::topology::TopologyFailure::EdgeEndOffVertex {
-                        distance: dist,
-                        tolerance: v_tol + b.edge(e)?.tolerance,
-                    },
-                ));
+        let tolerance = v_tol + b.edge(e)?.tolerance;
+        if dist > tolerance {
+            if let EdgePass::Repair {
+                body,
+                fix_tolerances: true,
+            } = &mut pass
+            {
+                if dist < v_tol * 100.0 {
+                    crate::topology::vertex::set_tolerance(
+                        body,
+                        v,
+                        tol::zone_tol3d(k, dist * 2.0),
+                        true,
+                        true,
+                    )?;
+                    continue;
+                }
             }
+            return Err(crate::SolidError::topology(
+                super::OP,
+                crate::error::topology::TopologyFailure::EdgeEndOffVertex {
+                    distance: dist,
+                    tolerance,
+                },
+            ));
         }
     }
     // Interval and UV-distance mismatches only log warnings; they do not change
     // this function's status. Retain their actual evaluations and reversal edits.
-    for eu in b.edge(e)?.edgeuses.clone() {
-        if fix_tolerances {
+    // Curve repairs never change the list of uses. Read one id at a time to
+    // avoid copying the list or holding it borrowed during a repair.
+    for i in 0..pass.body().edge(e)?.edgeuses.len() {
+        let eu = required(pass.body().edge(e)?.edgeuses.get(i).copied())?;
+        if let EdgePass::Repair {
+            body: b,
+            fix_tolerances: true,
+        } = &mut pass
+        {
             if let Some(trim) = b.edgeuse_mut(eu)?.uv_trim_curve.as_mut() {
                 let uv_ivl = trim.natural_interval();
                 // (statuses ignored upstream)
@@ -2942,6 +3084,7 @@ fn edge_geometry(
                 }
             }
         }
+        let b = pass.body();
         if let Some(trim) = b.edgeuse(eu)?.uv_trim_curve.as_ref() {
             let f = required(eu1::face(b, eu)?)?;
             let s = required(b.face(f)?.surface.as_ref())?;
@@ -2978,15 +3121,17 @@ fn edge_geometry(
                 }
             }
             // not upstream (WR-406, #891): the turn judged on the face's surface
-            let surface = required(b.face(f)?.surface.as_ref())?.clone_for_evaluation()?;
-            if !repair_ends {
-                turned_back |= ends_turned_back(k, trim, Some(&surface))?;
-            } else if reversed_needs_fix(k, trim, Some(&surface))? {
-                fix_reversed_on(
-                    k,
-                    required(b.edgeuse_mut(eu)?.uv_trim_curve.as_mut())?,
-                    Some(&surface),
-                )?;
+            if matches!(pass, EdgePass::Check { .. }) {
+                turned_back |= ends_turned_back(k, trim, Some(s))?;
+            } else if reversed_needs_fix(k, trim, Some(s))? {
+                let surface = s.clone_for_evaluation()?;
+                if let EdgePass::Repair { body, .. } = &mut pass {
+                    fix_reversed_on(
+                        k,
+                        required(body.edgeuse_mut(eu)?.uv_trim_curve.as_mut())?,
+                        Some(&surface),
+                    )?;
+                }
             }
         }
     }

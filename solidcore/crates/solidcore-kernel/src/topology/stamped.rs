@@ -45,6 +45,34 @@ pub(crate) struct Stamp {
     writes: u64,
 }
 
+impl Stamp {
+    /// The stamp of a value of `origin` that has had no write.
+    pub(crate) fn first(origin: &Origin) -> Stamp {
+        Stamp {
+            origin: origin.clone(),
+            writes: 0,
+        }
+    }
+
+    /// The value this stamp is of.
+    pub(crate) fn origin(&self) -> &Origin {
+        &self.origin
+    }
+
+    /// How many mutable accesses the value had had.
+    pub(crate) fn writes(&self) -> u64 {
+        self.writes
+    }
+
+    /// The stamp of the same value `writes` mutable accesses later.
+    pub(crate) fn after(&self, writes: u64) -> Stamp {
+        Stamp {
+            origin: self.origin.clone(),
+            writes: self.writes.wrapping_add(writes),
+        }
+    }
+}
+
 /// A value that counts its mutable accesses (see the module docs).
 pub(crate) struct Stamped<T> {
     value: T,
@@ -79,6 +107,14 @@ impl<T> Stamped<T> {
             origin: self.origin.clone(),
             writes: self.writes,
         }
+    }
+
+    /// Gives the value the stamp `stamp`, counting no write (not upstream): only for a
+    /// rollback, which sets either a stamp no reading has had (a fresh origin, or one moved on
+    /// from the value's stamp now) or the stamp of a reading of the value it put back.
+    pub(crate) fn set_stamp(&mut self, stamp: Stamp) {
+        self.origin = stamp.origin;
+        self.writes = stamp.writes;
     }
 }
 

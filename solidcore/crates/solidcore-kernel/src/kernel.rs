@@ -157,6 +157,15 @@ pub struct Caches {
     /// [`Self::uv_drop_memo`] is. Off when [`Kernel::memoize_curve_caches`] is false; clearing it
     /// changes no result, only speed.
     pub(crate) face_box_memo: Arc<Mutex<crate::query::face::bounds_memo::FaceBoxMemo>>,
+    /// Not upstream: content-keyed memo of per-face mass-property summands
+    /// (`mass::integrator::properties::FaceMassMemo`), shared across kernels via [`SharedMemos`]
+    /// so unchanged faces between read and healed bodies reuse their exact summands bit-for-bit.
+    /// Off when [`Kernel::memoize_curve_caches`] is false; clearing it changes no result.
+    pub(crate) face_mass_memo: Arc<Mutex<crate::mass::integrator::properties::FaceMassMemo>>,
+    /// Not upstream: bounded content-keyed memo of certified curve-to-face gap bounds
+    /// (`query::curve_surface_gap::CurveFaceGapMemo`), reused across healing passes and checks.
+    /// Off when [`Kernel::memoize_curve_caches`] is false; clearing it changes no result.
+    pub(crate) curve_face_gap_memo: Arc<Mutex<crate::query::curve_surface_gap::CurveFaceGapMemo>>,
     /// Not upstream (#18166): whether a lazily built UV trim raises its edge's tolerance by
     /// the trim's proved distance from the edge (`topology::edgeuse::p3::trim_raise_distance`),
     /// as it does by default, or by upstream's sampled distance, as a file's translation asks
@@ -220,6 +229,8 @@ impl Default for Caches {
             fit_gap_memo: Arc::default(),
             uv_drop_memo: Arc::default(),
             face_box_memo: Arc::default(),
+            face_mass_memo: Arc::default(),
+            curve_face_gap_memo: Arc::default(),
             prove_lazy_trim_raise: true,
             hold_trim_raise: Cell::new(false),
             refit_raising_trims: Cell::new(false),
@@ -251,12 +262,12 @@ impl Caches {
 }
 
 /// How many counters [`WorkCounters`] holds.
-const COUNTERS: usize = 82;
+const COUNTERS: usize = 83;
 
 /// Counts taken from a kernel's [`WorkCounters`] ([`WorkCounters::take_counted`]): each
 /// counter that was not zero, by its place in the struct, with its count. Kept per answer
 /// worked out beside the caller (`crate::beside`), so it holds only what that work counted.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Counted(Vec<(u8, u64)>);
 
 /// Counts of the work done by the steps of a boolean, a blend or a tight box whose cost once
@@ -345,6 +356,7 @@ pub struct WorkCounters {
     moved_trims_proved: Cell<u64>,
     edge_tight_box_solves: Cell<u64>,
     fit_gap_calcs: Cell<u64>,
+    edge_face_gap_samples: Cell<u64>,
     ball_sections: Cell<u64>,
     geometry_owner_visits: Cell<u64>,
     blend_knot_line_checks: Cell<u64>,
@@ -980,6 +992,14 @@ impl WorkCounters {
         self.fit_gap_calcs.get()
     }
 
+    /// Largest edge/face gap samples taken anew (not read from the kernel's fit-gap memo), by
+    /// the walk of a check or tolerance update or by its prewarm beside it, so a test can check
+    /// that each is taken once.
+    #[must_use]
+    pub fn edge_face_gap_samples(&self) -> u64 {
+        self.edge_face_gap_samples.get()
+    }
+
     /// Ball sections solved square to a blended edge
     /// (`blend::fillet_executive::session::ball_regular::ball_section_at`), so a test can
     /// check how many the refusals before a blend's construction solve per edge. Not the
@@ -1113,6 +1133,7 @@ impl WorkCounters {
         self.moved_trims_proved.set(0);
         self.edge_tight_box_solves.set(0);
         self.fit_gap_calcs.set(0);
+        self.edge_face_gap_samples.set(0);
         self.ball_sections.set(0);
         self.geometry_owner_visits.set(0);
         self.blend_knot_line_checks.set(0);
@@ -1158,6 +1179,12 @@ impl WorkCounters {
     pub(crate) fn add_fit_gap_calc(&self) {
         self.fit_gap_calcs
             .set(self.fit_gap_calcs.get().saturating_add(1));
+    }
+
+    /// Counts one largest edge/face gap sample taken anew.
+    pub(crate) fn add_edge_face_gap_sample(&self) {
+        self.edge_face_gap_samples
+            .set(self.edge_face_gap_samples.get().saturating_add(1));
     }
 
     /// Counts one intersection of a blend's section with a face.
@@ -1525,6 +1552,7 @@ impl WorkCounters {
             moved_trims_proved,
             edge_tight_box_solves,
             fit_gap_calcs,
+            edge_face_gap_samples,
             ball_sections,
             geometry_owner_visits,
             blend_knot_line_checks,
@@ -1609,6 +1637,7 @@ impl WorkCounters {
             moved_trims_proved,
             edge_tight_box_solves,
             fit_gap_calcs,
+            edge_face_gap_samples,
             ball_sections,
             geometry_owner_visits,
             blend_knot_line_checks,
@@ -2418,10 +2447,13 @@ pub struct SharedMemos {
     certificates: crate::geom::certificates::SharedCertificates,
     loop_area: crate::mass::loop_area::LoopAreaMemo,
     check_clean: crate::geom::check_memo::CleanDigests,
+    check_walks: crate::geom::check_memo::WalkMemo,
     curve_analysis: Arc<Mutex<crate::nurbs::b_spline_curve::analysis::AnalysisMemo>>,
     fit_gap_memo: Arc<Mutex<crate::topology::edgeuse::p3::FitGapMemo>>,
     uv_drop_memo: Arc<Mutex<crate::topology::edgeuse::p3::UvDropMemo>>,
     face_box_memo: Arc<Mutex<crate::query::face::bounds_memo::FaceBoxMemo>>,
+    face_mass_memo: Arc<Mutex<crate::mass::integrator::properties::FaceMassMemo>>,
+    curve_face_gap_memo: Arc<Mutex<crate::query::curve_surface_gap::CurveFaceGapMemo>>,
 }
 
 impl Clone for SharedMemos {
@@ -2431,10 +2463,13 @@ impl Clone for SharedMemos {
             certificates: Arc::clone(&self.certificates),
             loop_area: self.loop_area.shared(),
             check_clean: Arc::clone(&self.check_clean),
+            check_walks: Arc::clone(&self.check_walks),
             curve_analysis: Arc::clone(&self.curve_analysis),
             fit_gap_memo: Arc::clone(&self.fit_gap_memo),
             uv_drop_memo: Arc::clone(&self.uv_drop_memo),
             face_box_memo: Arc::clone(&self.face_box_memo),
+            face_mass_memo: Arc::clone(&self.face_mass_memo),
+            curve_face_gap_memo: Arc::clone(&self.curve_face_gap_memo),
         }
     }
 }
@@ -2448,10 +2483,13 @@ impl Kernel {
             certificates: Arc::clone(&self.certificates),
             loop_area: self.loop_area_memo.borrow().shared(),
             check_clean: self.check_memo.borrow().clean_digests(),
+            check_walks: self.check_memo.borrow().walk_memo(),
             curve_analysis: Arc::clone(&self.caches.curve_analysis),
             fit_gap_memo: Arc::clone(&self.caches.fit_gap_memo),
             uv_drop_memo: Arc::clone(&self.caches.uv_drop_memo),
             face_box_memo: Arc::clone(&self.caches.face_box_memo),
+            face_mass_memo: Arc::clone(&self.caches.face_mass_memo),
+            curve_face_gap_memo: Arc::clone(&self.caches.curve_face_gap_memo),
         }
     }
 
@@ -2460,11 +2498,17 @@ impl Kernel {
     pub fn share_memos(&mut self, memos: &SharedMemos) {
         self.certificates = Arc::clone(&memos.certificates);
         *self.loop_area_memo.get_mut() = memos.loop_area.shared();
-        self.check_memo.get_mut().share_clean(&memos.check_clean);
+        {
+            let cm = self.check_memo.get_mut();
+            cm.share_clean(&memos.check_clean);
+            cm.share_walks(&memos.check_walks);
+        }
         self.caches.curve_analysis = Arc::clone(&memos.curve_analysis);
         self.caches.fit_gap_memo = Arc::clone(&memos.fit_gap_memo);
         self.caches.uv_drop_memo = Arc::clone(&memos.uv_drop_memo);
         self.caches.face_box_memo = Arc::clone(&memos.face_box_memo);
+        self.caches.face_mass_memo = Arc::clone(&memos.face_mass_memo);
+        self.caches.curve_face_gap_memo = Arc::clone(&memos.curve_face_gap_memo);
     }
 
     /// Diagnostic `(entries, hits, misses)` of the per-face tight bounding-box memo (#25037).
@@ -2492,15 +2536,20 @@ impl Kernel {
                 fit_gap_memo: Arc::clone(&k.caches.fit_gap_memo),
                 uv_drop_memo: Arc::clone(&k.caches.uv_drop_memo),
                 face_box_memo: Arc::clone(&k.caches.face_box_memo),
+                face_mass_memo: Arc::clone(&k.caches.face_mass_memo),
+                curve_face_gap_memo: Arc::clone(&k.caches.curve_face_gap_memo),
                 // (shared with the parent, as the fit gaps: a hit is what working it out gives)
                 curve_analysis: Arc::clone(&k.caches.curve_analysis),
                 prove_lazy_trim_raise: k.caches.prove_lazy_trim_raise,
+                hold_trim_raise: Cell::new(false),
+                refit_raising_trims: Cell::new(false),
                 // (a boolean's workers build trims as the boolean does)
                 refit_loose_trims: Cell::new(k.caches.refit_loose_trims.get()),
+                cover_across_sweeps: Cell::new(false),
+                cover_spline_by_analytic: Cell::new(false),
                 close_trim_proofs_at_largest_gap: Cell::new(
                     k.caches.close_trim_proofs_at_largest_gap.get(),
                 ),
-                ..Caches::default()
             },
             context: context.metadata_copy(),
             upstream_ub_passed: Vec::new(),
@@ -2525,6 +2574,7 @@ impl Kernel {
             loop_area_memo: RefCell::new(k.loop_area_memo.borrow().shared()),
             check_memo: RefCell::new(crate::geom::check_memo::CheckMemo::sharing(
                 &k.check_memo.borrow().clean_digests(),
+                &k.check_memo.borrow().walk_memo(),
             )),
             memo_key_text: MemoKeyText::default(),
             // (shared with the parent: a hit returns what recertifying the same blend again

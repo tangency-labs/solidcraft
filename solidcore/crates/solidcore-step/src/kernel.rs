@@ -693,8 +693,7 @@ pub(crate) fn shell_volume_estimate(record: &solidcore_record::brep::Brep, shell
         plans.push(Plan { face, forward: side.forward, v_breaks: v_lines, loops });
     }
     let token = solidcore_ops::cancel::current();
-    let (mut volume, mut flux_sum) = (0.0, 0.0);
-    for plan in plans {
+    let eval_plan = |plan: &Plan<'_>| -> Option<f64> {
         if token.as_ref().is_some_and(|t| t.check("STEP shell volume estimate").is_err()) {
             return None;
         }
@@ -703,7 +702,77 @@ pub(crate) fn shell_volume_estimate(record: &solidcore_record::brep::Brep, shell
         let loops: Vec<Vec<(&k::Curve2, bool, usize)>> =
             plan.loops.iter().map(|lp| lp.iter().map(|(pc, forward, pieces)| (pc, *forward, *pieces)).collect()).collect();
         let v0 = plan.face.domain.get(1)?.first().copied()?;
-        let flux = k::face_flux_resolved(&eval, v0, &loops, &|p| (p - centre) * (1.0 / 3.0), &plan.v_breaks)?;
+        k::face_flux_resolved(&eval, v0, &loops, &|p| (p - centre) * (1.0 / 3.0), &plan.v_breaks)
+    };
+    let fluxes: Option<Vec<f64>> = {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+            const MIN_FACES_PAR: usize = 64;
+            let avail = std::thread::available_parallelism().map_or(1, usize::from);
+            let env_cap = std::env::var("RAYON_NUM_THREADS").ok().and_then(|s| s.parse::<usize>().ok()).filter(|&k| k > 0).unwrap_or(4);
+            let workers = avail.min(env_cap).min(4);
+            if plans.len() >= MIN_FACES_PAR && workers > 1 {
+                let n = plans.len();
+                let next = AtomicUsize::new(0);
+                let failed = AtomicBool::new(false);
+                let plans_ref: &[Plan<'_>] = &plans;
+                let run_worker = || -> Vec<(usize, Option<f64>)> {
+                    let mut local = Vec::new();
+                    loop {
+                        if failed.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(plan) = plans_ref.get(idx) else {
+                            break;
+                        };
+                        let res = eval_plan(plan);
+                        if res.is_none() {
+                            failed.store(true, Ordering::Relaxed);
+                            local.push((idx, None));
+                            break;
+                        }
+                        local.push((idx, res));
+                    }
+                    local
+                };
+                let mut slots: Vec<Option<f64>> = vec![None; n];
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(workers.saturating_sub(1));
+                    for _ in 1..workers {
+                        if let Ok(h) = std::thread::Builder::new().name("step-flux".to_owned()).spawn_scoped(scope, run_worker) {
+                            handles.push(h);
+                        }
+                    }
+                    for (idx, val) in run_worker() {
+                        if let Some(slot) = slots.get_mut(idx) {
+                            *slot = val;
+                        }
+                    }
+                    for h in handles {
+                        if let Ok(chunk) = h.join() {
+                            for (idx, val) in chunk {
+                                if let Some(slot) = slots.get_mut(idx) {
+                                    *slot = val;
+                                }
+                            }
+                        }
+                    }
+                });
+                if failed.load(Ordering::Relaxed) { None } else { slots.into_iter().collect() }
+            } else {
+                plans.iter().map(eval_plan).collect()
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            plans.iter().map(eval_plan).collect()
+        }
+    };
+    let fluxes = fluxes?;
+    let (mut volume, mut flux_sum) = (0.0, 0.0);
+    for (plan, flux) in plans.iter().zip(fluxes) {
         volume += if plan.forward { flux } else { -flux };
         flux_sum += flux.abs();
     }

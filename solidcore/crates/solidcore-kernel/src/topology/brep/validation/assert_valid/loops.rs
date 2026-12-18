@@ -48,8 +48,68 @@ fn edges_of(b: &Brep, eus: &[EdgeuseId]) -> Result<Vec<Option<crate::topology::E
     eus.iter().map(|&eu| Ok(b.edgeuse(eu)?.edge)).collect()
 }
 
+/// Results of the read-only geometric loop tests (`is_loopuse_side_in_surface` and
+/// `is_closed_3d`), precomputed in parallel on `&Brep` via [`precompute_loops_readonly`].
+pub(super) struct LoopReadonly {
+    side_in_surface: Option<bool>,
+    closed_3d: Option<tlu::Closed3d>,
+}
+
+/// Precomputes [`LoopReadonly`] across dirty face loops directly on `&Brep` via
+/// [`crate::beside::work_beside`] without cloning the body.
+pub(super) fn precompute_loops_readonly(
+    k: &mut Kernel,
+    b: &Brep,
+    loops: &[LoopId],
+    cx: &Cx<'_>,
+) -> Result<BTreeMap<LoopId, Result<LoopReadonly>>> {
+    let need = cx.rep.need(0);
+    if loops.len() < 4 || crate::beside::declines(k) {
+        return Ok(BTreeMap::new());
+    }
+    let mut work: Vec<(LoopId, LoopuseId)> = Vec::new();
+    for &l in loops {
+        if crate::geom::check_memo::loop_clean(k, l) {
+            continue;
+        }
+        if let Ok(Some(lu)) = b.loop_(l).map(|r| r.loopuse) {
+            work.push((l, lu));
+        }
+    }
+    super::precompute(k, &work, |wk, &(l, lu)| {
+        let res = (|| -> Result<LoopReadonly> {
+            let side_in_surface = if need {
+                Some(tlu::is_loopuse_side_in_surface(wk, b, lu, None, None)?.in_surface)
+            } else {
+                None
+            };
+            // (as the walk's loop use check: only where the loop use's loop names it back)
+            let back = match b.loopuse(lu)?.loop_ {
+                Some(owner) => b.loop_(owner)?.loopuse == Some(lu),
+                None => false,
+            };
+            let closed_3d = if back {
+                Some(tlu::is_closed_3d(wk, b, lu, true)?)
+            } else {
+                None
+            };
+            Ok(LoopReadonly {
+                side_in_surface,
+                closed_3d,
+            })
+        })();
+        (l, res)
+    })
+}
+
 /// `SmLoop::AssertValid(SM_NO_WALK)`.
-pub(super) fn loop_(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, l: LoopId) -> Result<bool> {
+pub(super) fn loop_(
+    k: &mut Kernel,
+    b: &mut Brep,
+    cx: &mut Cx<'_>,
+    l: LoopId,
+    pre: Option<Result<LoopReadonly>>,
+) -> Result<bool> {
     const C: i64 = class::LOOP;
     let this = EntityRef::Loop(l);
     let mut rtn = true;
@@ -62,12 +122,22 @@ pub(super) fn loop_(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, l: LoopId) ->
     // not upstream: the geometric tests of a loop whose face's neighbourhood passed them on
     // a body before are skipped ([`crate::geom::check_memo`]); the structural ones run
     let geo = !crate::geom::check_memo::loop_clean(k, l);
+    // (a precomputed failure is the walk's to meet: it tests the loop itself, so the failure
+    // comes where a walk on one thread meets it, after the reports before it, or not at all
+    // where the walk does not evaluate what failed)
+    let pre = pre.and_then(Result::ok);
 
     // 0: Loop and the objects it attaches to need to share common contexts
     let primary = b.loop_(l)?.loopuse;
     if let Some(lu) = primary {
         rtn &= cx.rep.this_bool(b, C, this, 0, true)?;
-        let ok = !cx.rep.need(0) || !geo || seams::is_loopuse_side_in_surface(k, b, lu)?;
+        let ok = if !cx.rep.need(0) || !geo {
+            true
+        } else if let Some(in_surface) = pre.as_ref().and_then(|p| p.side_in_surface) {
+            in_surface
+        } else {
+            seams::is_loopuse_side_in_surface(k, b, lu)?
+        };
         rtn &= cx.rep.this_bool(b, C, this, 2, ok)?;
     }
 
@@ -153,11 +223,12 @@ pub(super) fn loop_(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, l: LoopId) ->
         }
     }
 
+    let pre_closed = pre.and_then(|p| p.closed_3d);
     if let Some(lu) = primary {
-        rtn &= loopuse(k, b, cx, lu)?;
+        rtn &= loopuse_with(k, b, cx, lu, pre_closed)?;
     }
     if let Some(lu) = mate {
-        rtn &= loopuse(k, b, cx, lu)?;
+        rtn &= loopuse_with(k, b, cx, lu, None)?;
     }
 
     // all done
@@ -165,11 +236,12 @@ pub(super) fn loop_(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, l: LoopId) ->
 }
 
 /// `SmLoopuse::AssertValid(SM_NO_WALK)`.
-pub(super) fn loopuse(
+fn loopuse_with(
     k: &mut Kernel,
     b: &mut Brep,
     cx: &mut Cx<'_>,
     lu: LoopuseId,
+    pre_closed: Option<tlu::Closed3d>,
 ) -> Result<bool> {
     const C: i64 = class::LOOPUSE;
     let this = EntityRef::Loopuse(lu);
@@ -205,7 +277,10 @@ pub(super) fn loopuse(
     // upstream: skipped for a loop whose face's neighbourhood passed it on a body before
     if let Some(l) = record.loop_ {
         if b.loop_(l)?.loopuse == Some(lu) && !crate::geom::check_memo::loop_clean(k, l) {
-            let closed = tlu::is_closed_3d(k, b, lu, true)?;
+            let closed = match pre_closed {
+                Some(c) => c,
+                None => tlu::is_closed_3d(k, b, lu, true)?,
+            };
             let message = if closed.closed {
                 String::new()
             } else {
@@ -240,4 +315,62 @@ pub(super) fn loopuse(
 
     // all done
     Ok(rtn)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geom::assert_array::AssertArray;
+    use crate::math::Point3;
+    use crate::primitive::api_primitives::create_box;
+
+    /// [`loop_`] of loop `l` on a copy of `b` at level 2 with `pre` precomputed: its result and
+    /// its reports, as text.
+    fn loop_checked(
+        k: &mut Kernel,
+        b: &Brep,
+        l: LoopId,
+        pre: Option<Result<LoopReadonly>>,
+    ) -> (String, Vec<String>) {
+        let mut b = b.clone_standing_for_self().unwrap();
+        let keys = |x: EntityRef| {
+            crate::topology::owner_identity_of(crate::topology::NamingScheme::Notify, None, x)
+        };
+        let index = base::Index::new(&b);
+        let given = BTreeSet::new();
+        let mut reports = AssertArray::new();
+        let got = {
+            let mut cx = Cx {
+                rep: super::super::Rep {
+                    array: Some(&mut reports),
+                    level: 2,
+                    stitched: false,
+                },
+                keys: &keys,
+                given: &given,
+                index: &index,
+                edge_sets: super::super::edge::EdgeSets::default(),
+                net_gaps: super::super::NetGapCache::default(),
+            };
+            format!("{:?}", loop_(k, &mut b, &mut cx, l, pre))
+        };
+        let lines = reports.reports().iter().map(|r| format!("{r:?}")).collect();
+        (got, lines)
+    }
+
+    /// A loop whose precomputed tests failed is tested by the walk itself (F33): the same
+    /// result and reports as with nothing precomputed, not the failure (of a closure the walk
+    /// may not even evaluate) ahead of the loop's reports.
+    #[test]
+    fn a_precomputed_loop_failure_is_left_to_the_walk() {
+        let mut k = Kernel::default();
+        let b = create_box(&mut k, Point3::ZERO, 10.0, 20.0, 30.0).unwrap();
+        let loops: Vec<LoopId> = b.loops().ids().collect();
+        assert!(!loops.is_empty());
+        for l in loops {
+            let want = loop_checked(&mut k, &b, l, None);
+            let failed = Err(crate::SolidError::invalid_input("test", "closure failed"));
+            assert_eq!(loop_checked(&mut k, &b, l, Some(failed)), want, "{l:?}");
+        }
+    }
 }
