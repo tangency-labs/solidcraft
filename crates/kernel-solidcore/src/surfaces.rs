@@ -2561,10 +2561,13 @@ mod imp {
                 ),
                 // the input's record or the stitch's history could not be proven: nothing says
                 // the faults were carried in
-                _ => false,
+                _ => Ok(false),
             };
-            if !carried {
-                return Err(failed(format!("SMLib {what}: SMLib's check refuses the result: {check}")));
+            match carried {
+                Ok(true) => {}
+                Ok(false) => return Err(failed(format!("SMLib {what}: SMLib's check refuses the result: {check}"))),
+                // a cancelled local check is a cancellation, not a refusal
+                Err(cancelled) => return Err(sm(what)(cancelled)),
             }
         }
         sewn.to_native().map_err(|e| failed(format!("SMLib {what}: {e}")))

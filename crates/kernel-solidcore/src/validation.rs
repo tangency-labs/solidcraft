@@ -586,13 +586,21 @@ fn smlib_edge_of(order: Option<&solidcraft_smlib::history::Order>, e: usize) -> 
     }
 }
 
-/// Whether the curve of record edge `e` of `body`'s record fails a near-kink warning
-/// ([`CURVE_SHAPE_TESTS`]) in SMLib's own view of it. `false` when the record's edge order cannot
-/// be proven (`smlib_record_ordered` without pieces).
-fn edge_fails_curve_shape_test(body: &Body, e: usize) -> bool {
-    let Ok((brep, order)) = crate::native::smlib_record_ordered(body.record()) else { return false };
-    let Some(at) = smlib_edge_of(order.as_ref(), e) else { return false };
-    brep.check_local(&[], &[at], CheckLevel::All).map(|c| has_curve_shape_failure(&c.text)).unwrap_or(false)
+/// The near-kink verdict on the curve of record edge `e` of `body`'s record, in SMLib's own view
+/// of it: `Ok(Some(true))` when the curve fails one ([`CURVE_SHAPE_TESTS`]), `Ok(None)` when it
+/// passes them all, `Err` when the verdict cannot be had — the record's edge order cannot be
+/// proven ([`smlib_record_ordered`] failing, [`smlib_edge_of`] `None`), or the local check
+/// failed. A cancellation comes out as `Err(Some(..))` so it reaches the caller as one
+/// ([`solidcraft_smlib::Error::Cancelled`]); any other failure is `Err(None)`, a refusal rather
+/// than a pass.
+fn edge_fails_curve_shape_test(body: &Body, e: usize) -> std::result::Result<Option<bool>, Option<solidcraft_smlib::Error>> {
+    let (brep, order) = crate::native::smlib_record_ordered(body.record()).map_err(|_| None)?;
+    let at = smlib_edge_of(order.as_ref(), e).ok_or(None)?;
+    match brep.check_local(&[], &[at], CheckLevel::All) {
+        Ok(check) => Ok(has_curve_shape_failure(&check.text).then_some(true)),
+        Err(e @ solidcraft_smlib::Error::Cancelled(_)) => Err(Some(e)),
+        Err(_) => Err(None),
+    }
 }
 
 /// Whether `detail`, the check of the body a stitch made (`sewn`, its history `h` over
@@ -603,37 +611,51 @@ fn edge_fails_curve_shape_test(body: &Body, e: usize) -> bool {
 /// (its own local check). Sewing merges the two copies of a shared edge into one curve, so the
 /// operands' checks count a fault on it twice where the result counts it once; per curve, a
 /// near-kink the stitch itself made cannot ride on the count the merge leaves spare. A history
-/// the stitch could not prove, an edge whose order cannot be proven, an operand whose check could
-/// not run: all refuse.
-pub(crate) fn carried_curve_faults_of_stitch(sewn: &Record, h: Option<&crate::history::History>, operands: &[&Record], detail: &str) -> bool {
+/// the stitch could not prove, an edge whose near-kink verdict cannot be had, an operand whose
+/// check could not run: all refuse (`Ok(false)`); a cancelled local check is passed up as one.
+pub(crate) fn carried_curve_faults_of_stitch(
+    sewn: &Record,
+    h: Option<&crate::history::History>,
+    operands: &[&Record],
+    detail: &str,
+) -> std::result::Result<bool, solidcraft_smlib::Error> {
     let checks: Vec<solidcraft_smlib::Result<solidcraft_smlib::CheckReport>> =
         operands.iter().map(|r| solidcraft_smlib::Brep::from_record(r, true).and_then(|s| s.check_owned(CheckLevel::All))).collect();
     if !carried_curve_faults(detail, &checks) {
-        return false;
+        return Ok(false);
     }
-    let Some(h) = h else { return false };
+    let Some(h) = h else { return Ok(false) };
     let sewn_body = match Body::from_record(sewn.clone()) {
         Ok(b) => b,
-        Err(_) => return false,
+        Err(_) => return Ok(false),
     };
     let operand_bodies: Vec<Option<Body>> = operands.iter().map(|r| Body::from_record((*r).clone()).ok()).collect();
     for (e, edge) in h.edges.iter().enumerate() {
-        if !edge_fails_curve_shape_test(&sewn_body, e) {
-            continue;
+        match edge_fails_curve_shape_test(&sewn_body, e) {
+            // a clean result edge has nothing to waive
+            Ok(None) | Ok(Some(false)) => continue,
+            Ok(Some(true)) => {}
+            Err(Some(cancelled)) => return Err(cancelled),
+            Err(None) => return Ok(false),
         }
         // The curve is the operands' own only where its history says an operand edge made it, and
         // that operand edge carries the same fault on its own curve.
         let mut carried = false;
         for o in &edge.origins {
             let crate::history::EdgeOrigin::Edge { operand, edge } = o else { continue };
-            let Some(operand) = operand_bodies.get(*operand).and_then(|b| b.as_ref()) else { return false };
-            carried |= edge_fails_curve_shape_test(operand, *edge);
+            let Some(operand) = operand_bodies.get(*operand).and_then(|b| b.as_ref()) else { return Ok(false) };
+            match edge_fails_curve_shape_test(operand, *edge) {
+                Ok(Some(true)) => carried = true,
+                Ok(None) | Ok(Some(false)) => {}
+                Err(Some(cancelled)) => return Err(cancelled),
+                Err(None) => return Ok(false),
+            }
         }
         if !carried {
-            return false;
+            return Ok(false);
         }
     }
-    true
+    Ok(true)
 }
 
 /// Whether `err` is a step refusal caused solely by SMLib's check rejecting the result while
@@ -690,14 +712,17 @@ fn verdict(what: &str, body: Option<&Body>, check: Result<DecodedCheck>, operand
             // A stitch left its check here with the bodies it sewn: curve faults their own
             // curves carry in are the stitch's carried over, not its making, judged per curve
             // ([`carried_curve_faults_of_stitch`]). A stitch has no cut target, so this cannot
-            // shadow a near-tangent cut's face naming below.
+            // shadow a near-tangent cut's face naming below. A cancelled local check is a
+            // cancellation, not a refusal.
             if what == "SMLib stitch"
-                && body.is_some_and(|b| {
-                    let recs: Vec<&Record> = operands.iter().map(|o| o.record().as_ref()).collect();
-                    carried_curve_faults_of_stitch(b.record(), b.history(), &recs, &detail)
-                })
+                && let Some(b) = body
             {
-                return Ok(());
+                let recs: Vec<&Record> = operands.iter().map(|o| o.record().as_ref()).collect();
+                match carried_curve_faults_of_stitch(b.record(), b.history(), &recs, &detail) {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => {}
+                    Err(cancelled) => return Err(crate::smlib_error("SMLib", cancelled)),
+                }
             }
             let face = cut_target.and_then(|id| {
                 let [target, tool] = operands else { return None };
@@ -1452,8 +1477,35 @@ mod tests {
                 edges: (0..made.edges.len()).map(|i| EdgeProv { faces: vec![], origins: origins(i) }).collect(),
             }
         };
-        assert!(crate::validation::carried_curve_faults_of_stitch(&made, Some(&history(true)), &[bad.record(), side.record()], &made_detail));
-        assert!(!crate::validation::carried_curve_faults_of_stitch(&made, Some(&history(false)), &[bad.record(), side.record()], &made_detail));
+        assert!(
+            crate::validation::carried_curve_faults_of_stitch(&made, Some(&history(true)), &[bad.record(), side.record()], &made_detail).unwrap()
+        );
+        assert!(
+            !crate::validation::carried_curve_faults_of_stitch(&made, Some(&history(false)), &[bad.record(), side.record()], &made_detail).unwrap()
+        );
+
+        // A verdict that cannot be had refuses rather than reading as a pass: a history over an
+        // edge index past the record cannot be checked at all, so the waiver refuses even though
+        // the merged cubic itself is the operands' own.
+        let history_past = {
+            let mut edges: Vec<_> = (0..made.edges.len())
+                .map(|i| EdgeProv { faces: vec![], origins: vec![EdgeOrigin::Edge { operand: 0, edge: i.min(made.edges.len() - 1) }] })
+                .collect();
+            edges.push(EdgeProv { faces: vec![], origins: vec![EdgeOrigin::Edge { operand: 0, edge: 0 }] });
+            History {
+                operands: 2,
+                faces: made
+                    .faces
+                    .iter()
+                    .enumerate()
+                    .map(|(i, _)| FaceProv { origins: vec![FaceOrigin::Face { operand: i, face: 0 }], change: Change::Kept })
+                    .collect(),
+                edges,
+            }
+        };
+        assert!(
+            !crate::validation::carried_curve_faults_of_stitch(&made, Some(&history_past), &[bad.record(), side.record()], &made_detail).unwrap()
+        );
     }
 
     #[test]
