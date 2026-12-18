@@ -1793,12 +1793,49 @@ fn c2_trace_to_edge_ends(
         .edgeuse(0)?
         .ok_or_else(|| invalid("no edge use 0"))?;
     let edge = eu::edge(cx.target, eu0)?.ok_or_else(|| edge_use_without_edge(eu0))?;
-    if !st.do_sorting
-        || topo_edge::start_vertex(cx.target, edge)? == topo_edge::end_vertex(cx.target, edge)?
-    {
+    if !st.do_sorting {
         return Ok(());
     }
-    let extended = [ops.solver().extend_before, ops.solver().extend_after];
+    let vertices = [
+        topo_edge::start_vertex(cx.target, edge)?,
+        topo_edge::end_vertex(cx.target, edge)?,
+    ];
+    if vertices[0] == vertices[1] {
+        return Ok(());
+    }
+    // On a continuous opposite support the two rail ends are mates.
+    // The common section belongs to the exit seam, so the entry solver
+    // has no opposite section to carry its trace to the edge end. Trace
+    // that far for the partial rollover, without extending the exit blend.
+    let mut extended = [ops.solver().extend_before, ops.solver().extend_after];
+    if let GeometrySolvers::Live(context) = &cx.solvers {
+        let points = [st.tsect_pnts.first(), st.tsect_pnts.last()];
+        for ((flag, vertex), point) in extended.iter_mut().zip(vertices).zip(points) {
+            let Some(&TsRef::Vertexuse(vu)) = point else {
+                continue;
+            };
+            let Some(v) = cx.fillets.brep().vertexuse(vu)?.vertex else {
+                continue;
+            };
+            let end = cx.fillets.fillet_vertex(v)?;
+            if !end.awaits_grid_rollover || end.mate(0).is_none() {
+                continue;
+            }
+            let Some(id) = end.fillet_corner() else {
+                continue;
+            };
+            let Some(pair) = context.corners().corner(id)?.seam_pair else {
+                continue;
+            };
+            // A single through point is both first and last. Only run
+            // the trace on towards the corner the point belongs to.
+            if vertex == Some(pair.passage.grid)
+                && !ops.solver().edgeuses.contains(&Some(pair.exit_blend))
+            {
+                *flag = true;
+            }
+        }
+    }
     if st.tsect_pnts.is_empty() {
         // no point to run on from: the trace starts from the edge's end sections
         for (end, _) in extended.iter().enumerate().filter(|(_, &e)| e) {

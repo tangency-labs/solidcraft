@@ -1401,7 +1401,7 @@ fn grid_contact(
     rail: usize,
     grid: VertexId,
     continuation: EdgeId,
-) -> Result<Option<(f64, f64)>> {
+) -> Result<Option<(f64, f64, f64)>> {
     let Some(curve) = edge::evaluation_curve(target, continuation)? else {
         return Ok(None);
     };
@@ -1414,7 +1414,7 @@ fn grid_contact(
     } else {
         return Ok(None);
     };
-    let values = curve.evaluate(k, t, 1, true, false)?;
+    let values = curve.evaluate(k, t, 2, sense < 0., false)?;
     let derivative = values
         .get(1)
         .ok_or_else(|| defect("the continuation returned no tangent", SM_ERR))?;
@@ -1439,13 +1439,27 @@ fn grid_contact(
         Ok(Some((base + normal * offset, normal)))
     };
     let point = crate::topology::vertex::point(target, grid)?;
-    let Some((centre, _)) = project(rail, point)? else {
+    let Some((centre, base_normal)) = project(rail, point)? else {
         return Ok(None);
     };
     let Some((opposite, normal)) = project(1 - rail, centre)? else {
         return Ok(None);
     };
-    Ok(Some(((centre - opposite).dot(normal), tangent.dot(normal))))
+    // Estimate the travel of the contact on the seam, not the
+    // travel of the ball centre. In the seam direction the speed
+    // of the offset is scaled by 1 - offset * normal curvature.
+    let second = values
+        .get(2)
+        .ok_or_else(|| defect("the continuation returned no second derivative", SM_ERR))?;
+    let curvature = second.dot(base_normal) / derivative.length_squared();
+    let offset = *inputs
+        .offsets
+        .get(rail)
+        .ok_or_else(|| defect(SOLVER_OFFSETS, SM_ERR_NULL_POINTER))?;
+    let speed = (1. - offset * curvature).abs();
+    let slope = tangent.dot(normal);
+    let d = (centre - opposite).dot(normal);
+    Ok(Some((d, slope, speed * slope.abs())))
 }
 
 /// A short round can lose its triangular support entirely. Its side edge
@@ -1524,22 +1538,48 @@ fn grid_rollover(
             let Some(next) = eu1::edge(target, to)? else {
                 continue;
             };
-            let Some((distance, slope)) = grid_contact(k, target, inputs, rail, grid, next)? else {
+            let Some((distance, slope, speed)) = grid_contact(k, target, inputs, rail, grid, next)?
+            else {
                 continue;
             };
             if !distance.is_finite() || !slope.is_finite() {
                 return Err(defect("non-finite offset at a tangent grid", SM_ERR));
             }
-            let Some((_, across)) = grid_contact(k, target, inputs, rail, grid, r.edge)? else {
+            // The outgoing corner has two seams. The incoming
+            // seam r.edge is tangent to the second of them, but
+            // can be straight where its continuation is curved.
+            let Some(corner_face) = eu1::face(target, beyond)? else {
+                continue;
+            };
+            let corner_edges = crate::topology::vertex::edges(target, grid, Some(corner_face))?;
+            let [first, second] = corner_edges.as_slice() else {
+                continue;
+            };
+            let exit = if *first == next {
+                *second
+            } else if *second == next {
+                *first
+            } else {
+                continue;
+            };
+            let Some((_, across, across_speed)) =
+                grid_contact(k, target, inputs, rail, grid, exit)?
+            else {
                 continue;
             };
             let near =
                 distance.abs() <= solver.base().approx_tol_3d + edge::tolerance(target, r.edge)?;
             let (at, far) = if [u, v].contains(&a) { (b, a) } else { (a, b) };
-            // Estimate the travel down *both* incident seams. A small
-            // normal residual alone says nothing at a grazing crossing.
+            if !speed.is_finite() || !across_speed.is_finite() {
+                return Err(defect("non-finite travel at a tangent grid", SM_ERR));
+            }
+            // Never share if the second contact is already beyond
+            // the combined query zones of the grid and the seam at
+            // part precision. The incoming vertex can still carry a
+            // much wider fit from an earlier round.
             let shared = distance.abs() <= EFF_ZERO
                 || (distance.abs() <= target.tolerance()
+                    && distance.abs() <= 2. * target.tolerance() * speed.min(across_speed)
                     && distance.abs()
                         <= crate::topology::vertex::tolerance(target, grid)?
                             * slope.abs().min(across.abs()));
@@ -3363,6 +3403,47 @@ fn rail_clear_of_within(
     pieces: &[RailPiece],
     gap: f64,
 ) -> Result<bool> {
+    prove_clear(k, pieces, gap, |centre, want| match uv_box {
+        Some(uv_box) => {
+            let surface = crate::topology::face::p2::surface(target, face)?.ok_or_else(|| {
+                Failure::new(OP, BlendFailure::FaceHasNoSurface)
+                    .with_status(SM_ERR_NULL_POINTER)
+                    .at(EntityRef::Face(face))
+                    .into_error()
+            })?;
+            crate::query::distance_bound::surface_distance_lower_bound(
+                k,
+                surface,
+                Some(uv_box),
+                centre,
+                want,
+            )
+        }
+        None => {
+            crate::query::distance_bound::face_distance_lower_bound(k, target, face, centre, want)
+        }
+    })
+}
+
+/// The fit zones can overlap even when the entire rail stays outside
+/// the vertex ball. Bound the same pieces as for face clearance.
+pub(super) fn clears_vertex(k: &Kernel, curve: &Curve, point: Point3, zone: f64) -> Result<bool> {
+    let interval = curve.natural_interval();
+    let Some(pieces) = rail_pieces_with_kernel(Some(k), curve, interval.min(), interval.max())?
+    else {
+        return Ok(false);
+    };
+    prove_clear(k, &pieces, zone, |centre, _| {
+        Ok(centre.distance(point) * (1. - crate::nurbs::math::gamma(8)))
+    })
+}
+
+fn prove_clear(
+    k: &Kernel,
+    pieces: &[RailPiece],
+    gap: f64,
+    lower_bound: impl Fn(Point3, f64) -> Result<f64>,
+) -> Result<bool> {
     use crate::nurbs::math::gamma;
     let mut stack: Vec<RailPiece> = pieces.iter().rev().cloned().collect();
     let mut bounded = 0;
@@ -3376,27 +3457,7 @@ fn rail_clear_of_within(
             return Ok(false);
         };
         let want = (radius + gap) * (1.0 + gamma(2));
-        let lower = match uv_box {
-            Some(uv_box) => {
-                let surface =
-                    crate::topology::face::p2::surface(target, face)?.ok_or_else(|| {
-                        Failure::new(OP, BlendFailure::FaceHasNoSurface)
-                            .with_status(SM_ERR_NULL_POINTER)
-                            .at(EntityRef::Face(face))
-                            .into_error()
-                    })?;
-                crate::query::distance_bound::surface_distance_lower_bound(
-                    k,
-                    surface,
-                    Some(uv_box),
-                    centre,
-                    want,
-                )?
-            }
-            None => crate::query::distance_bound::face_distance_lower_bound(
-                k, target, face, centre, want,
-            )?,
-        };
+        let lower = lower_bound(centre, want)?;
         let clear = (lower - radius) * (1.0 - gamma(1));
         if clear > gap {
             continue;
@@ -3694,6 +3755,23 @@ mod tests {
         )
         .unwrap();
         assert!(!nurb_offset_unfolded(&k, &broken, 2.0 * inward, uv_box).unwrap());
+    }
+
+    #[test]
+    fn both_ends_outside_the_vertex_do_not_prove_the_whole_rail_is_clear() {
+        use crate::curve::line::Line;
+
+        let k = Kernel::default();
+        let grid = Point3::new(1., 2., 3.);
+        let clear = |height| {
+            let middle = grid + Vec3::Y * height;
+            let line =
+                Line::create_line_segment(3, middle - Vec3::X, middle + Vec3::X, None).unwrap();
+            clears_vertex(&k, &Curve::from(line), grid, 0.125).unwrap()
+        };
+        assert!(!clear(0.));
+        assert!(!clear(0.125));
+        assert!(clear(0.15));
     }
 
     #[test]

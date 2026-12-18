@@ -1470,6 +1470,22 @@ impl FilletCorner {
                                     }
                                 }
                                 let mut c = make(FilletCornerKind::NByTwo);
+                                // Both side edges can lie on one side of the Join when
+                                // the opposite support continues without a seam.
+                                if total_eus == 4
+                                    && is_constant_round_corner
+                                    && blend.event == BlendCornerEvent::Join
+                                {
+                                    c.seam_pair = super::topology::join::seam_pair(
+                                        k,
+                                        b,
+                                        vertex,
+                                        [eu0, eu1_],
+                                        &all_eus,
+                                        tan_tol_deg,
+                                        join_deg,
+                                    )?;
+                                }
                                 c.blend = Some(blend);
                                 Some(c)
                             }

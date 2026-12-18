@@ -529,6 +529,8 @@ pub struct PointClassification<O> {
     pre_snap_param: f64,
     /// `m_bSSSPointFlag`.
     sss_point_flag: bool,
+    /// Vertex removed by a proved fillet crossing at this edge contact.
+    cut_corner: Option<O>,
     /// `m_vSSSPoint`.
     sss_point: Point3,
 }
@@ -663,6 +665,7 @@ impl<O: ClassObject> PointClassification<O> {
             param_set: self.param_set,
             pre_snap_param: self.pre_snap_param,
             sss_point_flag: self.sss_point_flag,
+            cut_corner: self.cut_corner.map(&mut *f).transpose()?,
             sss_point: self.sss_point,
         })
     }
@@ -686,6 +689,7 @@ impl<O: ClassObject> PointClassification<O> {
             param_set: false,
             pre_snap_param: BIG_DOUBLE,
             sss_point_flag: false,
+            cut_corner: None,
             sss_point: Point3::new(0.0, 0.0, 0.0),
         }
     }
@@ -708,6 +712,7 @@ impl<O: ClassObject> PointClassification<O> {
         self.param_set = false;
 
         self.pre_snap_param = BIG_DOUBLE;
+        self.cut_corner = None;
         self.sss_point_flag = false;
         self.sss_point = Point3::new(0.0, 0.0, 0.0);
     }
@@ -715,6 +720,7 @@ impl<O: ClassObject> PointClassification<O> {
     /// Copies everything from `other` except the surf/surf/surf point
     /// (`CopyClassificationOnly`).
     pub fn copy_classification_only(&mut self, other: &Self) {
+        self.cut_corner = None;
         self.point_class = other.point_class;
         self.face = other.face;
 
@@ -733,6 +739,7 @@ impl<O: ClassObject> PointClassification<O> {
     /// Copies only the surf/surf/surf point and its flag from `other`
     /// (`CopySSSPoint`).
     pub fn copy_sss_point(&mut self, other: &Self) {
+        self.cut_corner = None;
         self.sss_point_flag = other.sss_point_flag;
         self.sss_point = other.sss_point;
     }
@@ -1128,6 +1135,7 @@ impl<O: ClassObject> PointClassification<O> {
     /// Sets the classification type and object (`SetClassObject`): no object makes
     /// the type `Unknown`; the parameters count as set for points and vertices only.
     pub fn set_class_object(&mut self, point_class: PointClassType, object: Option<O>) {
+        self.cut_corner = None;
         self.point_class = point_class;
         self.object = object;
 
@@ -1152,6 +1160,7 @@ impl<O: ClassObject> PointClassification<O> {
     /// `snap_to_ivl` only matters to upstream's debug build.
     pub fn set_t_param(&mut self, t_param: f64, snap_to_ivl: bool) {
         let _ = snap_to_ivl;
+        self.cut_corner = None;
         self.t_param = t_param;
         self.param_set = true;
     }
@@ -1179,8 +1188,16 @@ impl<O: ClassObject> PointClassification<O> {
         self.pre_snap_param = pre_snap_param;
     }
 
+    /// Record the grid vertex cut away by a rail between distinct
+    /// seam contacts. This belongs to this classification and point
+    /// together. Copying either one alone drops the witness.
+    pub fn set_cut_corner(&mut self, vertex: O) {
+        self.cut_corner = Some(vertex);
+    }
+
     /// Sets the surf/surf/surf point and its flag (`SetSSSPoint`).
     pub fn set_sss_point(&mut self, sss_point: Point3) {
+        self.cut_corner = None;
         self.sss_point_flag = true;
         self.sss_point = sss_point;
     }
@@ -1841,14 +1858,45 @@ impl<O: ClassObject> PointClassification<O> {
                 resolves(ClassObjectKind::Edge)?;
                 // Not upstream (#2621, WR-751): where the edge passes the point
                 let t = split_parameter(k, b, e, self.t_param(), src_point)?;
-                let split = p9::make_vertex_split_edge_with_curve_identity(
+                let cut = if let Some(corner) = self.cut_corner {
+                    let (a, bv) = edge::start_end_vertices(b, e)?;
+                    let grid = [a, bv]
+                        .into_iter()
+                        .flatten()
+                        .find(|&v| handle(EntityRef::Vertex(v)) == corner);
+                    let live = edge::evaluation_curve(b, e)?.ok_or_else(|| {
+                        SolidError::intersect(OP_MERGE, IntersectFailure::EdgeNotSplit)
+                    })?;
+                    let p = live.evaluate_point(k, t)?;
+                    if grid.is_none()
+                        || !self.sss_point_flag
+                        || !(p.distance(self.sss_point) <= p.scaled_zero()
+                            && p.distance(src_point) <= p.scaled_zero())
+                    {
+                        return Err(SolidError::intersect(
+                            OP_MERGE,
+                            IntersectFailure::EdgeNotSplit,
+                        ));
+                    }
+                    grid
+                } else {
+                    None
+                };
+                let split = p9::split_at_contact(
                     k,
                     b,
                     e,
                     t,
-                    env,
+                    &mut edge::NotifyState::from_env(env),
                     curve_identity,
+                    cut,
                 )?;
+                if cut.is_some() && !split.split {
+                    return Err(SolidError::intersect(
+                        OP_MERGE,
+                        IntersectFailure::EdgeNotSplit,
+                    ));
+                }
                 // no vertex: editing is off, or the parameter is off the edge (the caller's
                 // B-rep and classification, rule 9)
                 let v = split.vertex.ok_or_else(|| {
@@ -3019,6 +3067,34 @@ mod tests {
         assert_eq!(p.src_zone_tol_3d(), 0.25);
         assert_eq!(p.pre_snap_param(), BIG_DOUBLE);
         assert!(!p.are_parameters_set());
+    }
+
+    #[test]
+    fn a_cut_corner_only_belongs_to_the_solved_contact() {
+        let mut p = pc();
+        p.set_class_object(PointClassType::Edge, Some(H(ClassObjectKind::Edge, 1)));
+        p.set_t_param(0.5, false);
+        p.set_sss_point(Point3::ZERO);
+        let grid = H(ClassObjectKind::Vertex, 2);
+        p.set_cut_corner(grid);
+        let mapped = p
+            .map_objects(&mut |H(kind, id)| Ok(H(kind, id + 3)))
+            .unwrap();
+        assert_eq!(mapped.cut_corner, Some(H(ClassObjectKind::Vertex, 5)));
+        let mut copy = p;
+        copy.copy_classification_only(&p);
+        assert!(copy.cut_corner.is_none());
+        copy = p;
+        copy.copy_sss_point(&p);
+        assert!(copy.cut_corner.is_none());
+        copy = p;
+        copy.set_t_param(0.75, false);
+        assert!(copy.cut_corner.is_none());
+        copy = p;
+        copy.set_sss_point(Point3::new(1., 0., 0.));
+        assert!(copy.cut_corner.is_none());
+        p.reset(&Kernel::default(), None);
+        assert!(p.cut_corner.is_none());
     }
 
     #[test]

@@ -1,0 +1,1 @@
+blend: keep distinct seam contacts where a short rail passes inside the old vertex zone

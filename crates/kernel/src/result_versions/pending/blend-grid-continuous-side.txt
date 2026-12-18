@@ -1,0 +1,1 @@
+blend: trace both tangent seams of a join on a continuous opposite support

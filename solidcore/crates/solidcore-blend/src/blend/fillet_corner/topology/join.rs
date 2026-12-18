@@ -75,25 +75,30 @@ pub(crate) fn seam_pair(
     let (sides, between) = join_sides(b, &blends, ring)?;
     // Orient both seams by their adjacent blends, independent of pick order.
     let [first_blend, second_blend] = blends;
-    let ((&[left, right], &[single]) | (&[single], &[right, left])) =
-        (between[0].as_slice(), between[1].as_slice())
-    else {
-        return Ok(None);
+    let (left, right, other) = match (between[0].as_slice(), between[1].as_slice()) {
+        (&[left, right], other) | (other, &[right, left]) if other.len() <= 1 => {
+            (left, right, other)
+        }
+        _ => return Ok(None),
     };
     let tangent = |eu| leaving_tangent(k, b, edge_of(b, eu)?, vertex);
-    let (Some(first_dir), Some(second_dir), Some(dl), Some(dr), Some(ds)) = (
+    let (Some(first_dir), Some(second_dir), Some(dl), Some(dr)) = (
         tangent(first_blend)?,
         tangent(second_blend)?,
         tangent(left)?,
         tangent(right)?,
-        tangent(single)?,
     ) else {
         return Ok(None);
     };
     // Exactly one cusp, using the same angular test as cusp_sides.
     let cos_tol = det::cos(crate::geom::tol::ANG_TOL_RAD);
-    if first_dir.dot(ds) > cos_tol || second_dir.dot(ds) > cos_tol {
-        return Ok(None);
+    if let &[single] = other {
+        let Some(ds) = tangent(single)? else {
+            return Ok(None);
+        };
+        if first_dir.dot(ds) > cos_tol || second_dir.dot(ds) > cos_tol {
+            return Ok(None);
+        }
     }
     let (entry, first, exit, last) =
         match (first_dir.dot(dl) > cos_tol, second_dir.dot(dr) > cos_tol) {

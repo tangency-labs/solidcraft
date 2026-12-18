@@ -1,0 +1,1 @@
+blend: keep both seam contacts of a fillet rail passing a vertex

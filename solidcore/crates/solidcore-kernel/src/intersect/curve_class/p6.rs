@@ -646,6 +646,19 @@ impl<O: ClassObject> CurveClassification<O> {
         if index < self.size() && self.at(index)?.mid.point_class() == Pc::Edge {
             open = false;
         }
+        // A fillet rail between two solved surface/surface/surface
+        // contacts already has a split on each edge. Snapping either
+        // to a nearby vertex would lose the span across the face.
+        if self.doing_fillets()
+            && matches!(self.intervals(), [span] if span.mid.point_class() == Pc::Face
+                && span.start.point_class() == Pc::Edge
+                && span.end.point_class() == Pc::Edge
+                && span.start.object() != span.end.object()
+                && span.start.sss_point_flag() && span.end.sss_point_flag())
+            && pc.sss_point().distance(point) <= point.scaled_zero()
+        {
+            return Ok(false);
+        }
         if open && super::change_edge_point_class_to_near_vertex(k, geometry, index, self, point)? {
             return Ok(true);
         }
