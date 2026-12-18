@@ -100,9 +100,22 @@ splines, are written as short straight `LINE` segments, and construction curves 
 A sketch with nothing else to write is not saved: the export says so instead of making an
 empty file.
 To export one flat face of a body, for laser cutting for example, right-click the face in the
-canvas and choose **Export Face as DXF…** (`file.export_face_dxf`). The file holds the face's
-outline and its holes at real size in millimetres, seen from outside the body, and no sketch is
-added to the design. Curved faces, surface bodies and mesh bodies do not offer it.
+canvas and choose **Export Face as DXF…** (`file.export_face_dxf`). A window shows the face's
+outline and its holes as the file will hold them, at real size and seen from outside the body, with
+their width and height and a mark at 0,0. Choose there:
+
+- **Units**: millimetres or inches.
+- **Zero point**: the model origin, or the drawing's lower-left corner.
+- **Layers**: everything on one layer, or outer and inner contours apart: the outline on `OUTLINE`
+  and every opening in the face on `CUT`, whatever its shape. That includes the rim of a pocket or a
+  blind hole: the file does not say how deep it is, so take it out before cutting right through.
+- **Angle**: any angle, counter-clockwise; the buttons set 0°, 90°, 180° and 270°.
+- **Mirror**: flips the drawing left to right, before it is turned.
+
+**Export DXF…** then asks for the file. The units, the zero point and the layers are remembered; the
+angle and **Mirror** start again at 0° and off. No sketch is added to the design. Curved faces,
+surface bodies and mesh bodies do not offer it.
+
 **File → Export Current View as DXF…** instead writes a projected drawing made of straight
 segments, so circles and arcs become segmented curves. See
 [view DXF export](https://github.com/tangency-labs/solidcraft/blob/main/docs/view-dxf.md)

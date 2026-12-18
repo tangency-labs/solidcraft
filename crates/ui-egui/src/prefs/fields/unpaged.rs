@@ -58,6 +58,13 @@ macro_rules! unpaged_preferences {
             /// The distance the last new extrude was applied with, in mm (empty until one is); kept when
             /// defaults are restored.
             extrude_last_distance: String = String::new();
+            /// Export Face as DXF puts 0,0 at the drawing's lower-left corner (false: at the model origin).
+            /// The window remembers the last choice, as it does the two below.
+            face_dxf_corner: bool = false;
+            /// Export Face as DXF writes inches (false: millimetres).
+            face_dxf_inches: bool = false;
+            /// Export Face as DXF writes the outline and the openings on layers of their own.
+            face_dxf_layers: bool = false;
             /// An image (Canvas or Decal) placed on the plane of the sketch being edited gets a
             /// construction rectangle around it in that sketch and follows it, so the sketch's constraints
             /// and dimensions place and size the image (#18405). A mode of the Canvas and Decal tools, set

@@ -444,7 +444,7 @@ fn face_menu_lists_only_what_acts_on_the_faces() {
     }
 }
 
-/// #21776: Export Face as DXF offers the body's name, then writes the right-clicked face.
+/// #21776: Export Face as DXF opens its window, offers the body's name, then writes the right-clicked face.
 #[test]
 fn export_face_as_dxf_writes_the_face_to_the_file_picked() {
     let mut h = crate::scenario::Harness::new();
@@ -458,6 +458,9 @@ fn export_face_as_dxf_writes_the_face_to_the_file_picked() {
     h.app.run("select.set", json!({"items": [{"type": "face", "body": "Plate", "point": [20, 15, 20]}]})).unwrap();
     let items = context_menu::items(&h.app, &Target::Viewport);
     context_menu::run_item(&mut h.app, &find(&items, "Export Face as DXF…"), pos2(0.0, 0.0));
+    h.frames(3);
+    assert!(offered.borrow().is_empty(), "the window comes before the file picker");
+    h.step(&json!({"click": {"handle": "dialog:Export DXF…"}})).unwrap();
     h.frames(3);
     assert_eq!(*offered.borrow(), ["Plate.dxf"]);
     let text = std::fs::read_to_string(h.dir.join("Plate.dxf")).unwrap();

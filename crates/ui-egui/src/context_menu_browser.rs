@@ -359,7 +359,7 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
         }
         "ui.exportFaceDxf" => {
             let name = p["body"].as_str().unwrap_or_default();
-            app.pick_save_command(&format!("{name}.dxf"), &["dxf"], "file.export_face_dxf", json!({"body": name, "point": p["point"]}));
+            crate::dialogs_face_dxf::open(app, name, &p["point"]);
         }
         "ui.exportSvg" => {
             if let Some(id) = id_of(p, "sketch") {

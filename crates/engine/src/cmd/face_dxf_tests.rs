@@ -196,3 +196,130 @@ fn what_has_no_flat_face_there_is_refused_without_a_file() {
     assert!(e.contains("no face"), "{e}");
     assert!(!path.exists());
 }
+
+fn laid_out(s: &mut Session, options: Value) -> String {
+    let mut p = json!({"body": "Plate", "point": [30, 20, 10]});
+    p.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
+    run(s, CMD, p)["dxf"].as_str().unwrap().to_string()
+}
+
+/// The file's unit code, and the layer and kind of each entity in the file's order.
+fn entities(text: &str) -> (String, Vec<(String, String)>) {
+    let pairs: Vec<(&str, &str)> = text.lines().map(str::trim).collect::<Vec<_>>().as_chunks::<2>().0.iter().map(|c| (c[0], c[1])).collect();
+    let unit = pairs.iter().skip_while(|p| p.1 != "$INSUNITS").nth(1).unwrap().1.to_string();
+    let mut out = Vec::new();
+    for (code, value) in pairs.iter().skip_while(|p| **p != ("2", "ENTITIES")).skip(1).take_while(|p| **p != ("0", "ENDSEC")) {
+        match *code {
+            "0" => out.push((String::new(), value.to_string())),
+            "8" => out.last_mut().unwrap().0 = value.to_string(),
+            _ => {}
+        }
+    }
+    (unit, out)
+}
+
+#[test]
+fn the_defaults_given_are_the_file_without_them() {
+    let mut s = Session::default();
+    plate(&mut s);
+    let plain = laid_out(&mut s, json!({}));
+    for options in [
+        json!({"units": "mm", "angle": 0, "mirror": false, "origin": "model", "layers": "single"}),
+        json!({"angle": 360}),
+        json!({"units": null, "angle": null, "mirror": null, "origin": null, "layers": null}),
+    ] {
+        assert_eq!(laid_out(&mut s, options.clone()), plain, "{options}");
+    }
+}
+
+/// The plate turned and flipped by hand: its box, and where the hole at (10, 8) goes.
+#[test]
+fn turned_and_mirrored_the_hole_is_where_it_belongs() {
+    let mut s = Session::default();
+    plate(&mut s);
+    for (options, outline, hole) in [
+        (json!({"angle": 90}), [-30.0, 0.0, 0.0, 40.0], [-8.0, 10.0]),
+        (json!({"angle": -90}), [0.0, -40.0, 30.0, 0.0], [8.0, -10.0]),
+        (json!({"angle": 180}), [-40.0, -30.0, 0.0, 0.0], [-10.0, -8.0]),
+        (json!({"mirror": true}), [-40.0, 0.0, 0.0, 30.0], [-10.0, 8.0]),
+        // Mirrored first, then turned.
+        (json!({"mirror": true, "angle": 90}), [-30.0, -40.0, 0.0, 0.0], [-8.0, -10.0]),
+        (json!({"mirror": true, "angle": 90, "origin": "corner"}), [0.0, 0.0, 30.0, 40.0], [22.0, 30.0]),
+        (json!({"origin": "Corner"}), [0.0, 0.0, 40.0, 30.0], [10.0, 8.0]),
+    ] {
+        let text = laid_out(&mut s, options.clone());
+        assert_plate(&solidcraft_io::read_dxf(&text).unwrap(), outline, hole);
+    }
+}
+
+/// Turned by any angle the part keeps its size, and the hole stays one circle.
+#[test]
+fn any_angle_keeps_the_size_and_the_circle() {
+    let mut s = Session::default();
+    plate(&mut s);
+    let shapes = solidcraft_io::read_dxf(&laid_out(&mut s, json!({"angle": 30, "origin": "corner"}))).unwrap();
+    let mut lengths: Vec<f64> = lines(&shapes).iter().map(|(a, b)| a.dist(*b)).collect();
+    lengths.sort_by(f64::total_cmp);
+    assert!(close(&lengths, &[30.0, 30.0, 40.0, 40.0]), "{shapes:?}");
+    // Leaning left by 30 degrees, the plate's box is 40 cos 30 + 30 sin 30 wide and 40 sin 30 + 30 cos 30 high.
+    let cos = 0.75f64.sqrt();
+    assert!(close(&bounds(&lines(&shapes)), &[0.0, 0.0, 40.0 * cos + 15.0, 20.0 + 30.0 * cos]), "{shapes:?}");
+    let [(hole, radius)] = circles(&shapes)[..] else { panic!("{shapes:?}") };
+    // Its corner at the model origin is now 15 from the left, on the bottom.
+    assert!(close(&[hole.x, hole.y, radius], &[15.0 + 10.0 * cos - 4.0, 5.0 + 8.0 * cos, 3.0]), "{hole:?}");
+}
+
+/// The corner is the outline's own, not that of its end points: a disc has none.
+#[test]
+fn a_discs_corner_is_the_box_around_the_circle() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 2, "base": [50, 50, 0], "body_name": "Disc"}));
+    for angle in [0.0, 37.5] {
+        let p = json!({"body": "Disc", "point": [50, 50, 2], "origin": "corner", "angle": angle});
+        let shapes = solidcraft_io::read_dxf(run(&mut s, CMD, p.clone())["dxf"].as_str().unwrap()).unwrap();
+        let [(centre, radius)] = circles(&shapes)[..] else { panic!("{shapes:?}") };
+        assert!(close(&[centre.x, centre.y, radius], &[20.0, 20.0, 20.0]), "{angle}: {shapes:?}");
+        let shown = super::face_drawing(&s, &p).unwrap();
+        assert!(close(&[shown.bounds.min.x, shown.bounds.min.y, shown.bounds.max.x, shown.bounds.max.y], &[0.0, 0.0, 40.0, 40.0]), "{shown:?}");
+    }
+}
+
+#[test]
+fn inches_are_written_as_inches() {
+    let mut s = Session::default();
+    plate(&mut s);
+    let text = laid_out(&mut s, json!({"units": "inches"}));
+    assert_eq!(entities(&text).0, "1", "inches");
+    assert!(text.lines().any(|l| l.trim().starts_with("1.5748")), "40 mm: {text}");
+    // Read back by its unit, the part has its size.
+    assert_plate(&solidcraft_io::read_dxf(&text).unwrap(), [0.0, 0.0, 40.0, 30.0], [10.0, 8.0]);
+}
+
+/// Round, square and blind: whatever opens the face goes on CUT, before the outline.
+#[test]
+fn every_opening_is_on_its_own_layer_before_the_outline() {
+    let mut s = Session::default();
+    plate(&mut s);
+    run(&mut s, "solid.box", json!({"length": 6, "width": 4, "height": 10, "corner": [20, 5, 0], "operation": "cut", "targets": ["Plate"]}));
+    run(&mut s, "solid.box", json!({"length": 6, "width": 4, "height": 5, "corner": [20, 22, 5], "operation": "cut", "targets": ["Plate"]}));
+    let (_, got) = entities(&laid_out(&mut s, json!({"layers": "roles"})));
+    let layers: Vec<&str> = got.iter().map(|e| e.0.as_str()).collect();
+    assert_eq!(layers, [["CUT"; 9].as_slice(), &["OUTLINE"; 4]].concat(), "{got:?}");
+    assert_eq!(got.iter().filter(|e| e.1 == "CIRCLE").count(), 1, "{got:?}");
+    let shown = super::face_drawing(&s, &json!({"body": "Plate", "point": [30, 20, 10], "layers": "roles"})).unwrap();
+    assert_eq!(shown.curves.iter().filter(|c| c.opening).count(), 9, "{shown:?}");
+}
+
+/// A profile search cut short could miss an opening and write it as the outline: refused instead.
+#[test]
+fn openings_from_a_search_cut_short_are_refused() {
+    let mut s = Session::default();
+    plate(&mut s);
+    let face = json!({"body": "Plate", "point": [30, 20, 10]});
+    let (sketch, _) = super::outline(&s, &face).unwrap();
+    let whole = solidcraft_sketch::find_profiles_checked(&sketch);
+    assert_eq!(super::openings_found(&sketch, whole.clone()).unwrap().iter().filter(|o| **o).count(), 1);
+    let cut_short = solidcraft_sketch::ProfileSearch { incomplete: true, ..whole };
+    let refused = super::openings_found(&sketch, cut_short).unwrap_err().to_string();
+    assert!(refused.contains("too many edges"), "{refused}");
+}

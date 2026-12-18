@@ -148,6 +148,7 @@ pub(crate) use edit::pick_mode;
 pub(crate) use face::FaceRefForm;
 pub(crate) use face::face_ref_form;
 pub(crate) use face::transform_face_owner;
+pub use face_dxf::{FaceDrawing, FaceDrawingCurve, face_drawing};
 pub(crate) use features::EdgeRefForm;
 pub(crate) use features::MAX_LOFT_CONNECTORS;
 pub(crate) use features::PLANE_FORMS;
