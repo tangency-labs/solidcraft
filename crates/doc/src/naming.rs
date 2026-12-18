@@ -473,6 +473,56 @@ pub fn face_name_exact(b: &ModelBody, index: usize) -> bool {
     names(b).verified(index)
 }
 
+/// How a stored persistent face name matches a current face on a body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FaceMatchKind {
+    /// Only the root stem matches (some piece of the same face).
+    Stem,
+    /// A piece of the named face, or the named piece identified by its bounding faces.
+    Piece,
+    /// One of the faces merged into this face.
+    Alias,
+    /// The exact face name (or an equivalent synonym / pre-split former name).
+    Exact,
+}
+
+/// Read-only face-name metadata for a single B-rep face.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FaceNameInfo {
+    /// Names of other faces merged into this face.
+    pub aliases: Vec<String>,
+    /// Whether the face's name follows exact history (not inferred from geometry).
+    pub verified: bool,
+}
+
+/// Return the names of other faces merged into face `index`, and whether its name is verified.
+pub fn face_name_info(b: &ModelBody, index: usize) -> Option<FaceNameInfo> {
+    let names = names(b);
+    if index >= names.faces.len() {
+        return None;
+    }
+    let aliases = names.info.get(index).map(|i| i.aliases.clone()).unwrap_or_default();
+    Some(FaceNameInfo { aliases, verified: names.verified(index) })
+}
+
+/// Classify how a stored face name matches every matching face of `b`,
+/// returning `(face_index, kind)` pairs in face-index order.
+pub fn match_face_name(b: &ModelBody, name: &str) -> Vec<(usize, FaceMatchKind)> {
+    let names = names(b);
+    let wanted = crate::persistent_name::FaceName::parse(name).ok();
+    (0..names.faces.len())
+        .filter_map(|index| {
+            let kind = match crate::history_names::matches_read(&names, index, name, wanted.as_ref())? {
+                crate::history_names::Match::Stem => FaceMatchKind::Stem,
+                crate::history_names::Match::Piece => FaceMatchKind::Piece,
+                crate::history_names::Match::Alias => FaceMatchKind::Alias,
+                crate::history_names::Match::Exact => FaceMatchKind::Exact,
+            };
+            Some((index, kind))
+        })
+        .collect()
+}
+
 /// What a face a fillet or chamfer made (a round, a chamfer face or a corner patch: named
 /// `F<feature>:blend(<edge>)`) meets across one of its seams.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2703,5 +2753,33 @@ mod tests {
         assert_eq!(mv2.names, naive_vertex_names(&from_mesh));
         assert_eq!(mv2.incident.len(), from_mesh.body.try_record().unwrap().vertices.len());
         assert_eq!(locate_vertex(&from_mesh, &mv2.names[0], Vec3::ZERO).unwrap().vertex, 0);
+    }
+
+    #[test]
+    fn face_name_info_and_match_classify_exact_alias_piece_and_stem() {
+        let mut body = ModelBody::new("Part".into(), solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(4., 2., 1.)).unwrap(), 1);
+        let faces = vec!["F2:top#[F4:side:l1]".to_string(), "F2:top#[F4:side:l2]".to_string(), "F2:side:l1".to_string()];
+        let info = vec![
+            crate::history_names::FaceInfo {
+                aliases: vec!["F3:top".to_string()],
+                bounds: ["F4:side:l1".to_string()].into_iter().collect(),
+                verified: true,
+                ..Default::default()
+            },
+            crate::history_names::FaceInfo { bounds: ["F4:side:l2".to_string()].into_iter().collect(), verified: false, ..Default::default() },
+            crate::history_names::FaceInfo { verified: true, ..Default::default() },
+        ];
+        body.names = NameCell::shared(Arc::new(Names::new(faces, info)));
+
+        assert_eq!(face_name_info(&body, 0), Some(FaceNameInfo { aliases: vec!["F3:top".to_string()], verified: true }));
+        assert_eq!(face_name_info(&body, 1), Some(FaceNameInfo { aliases: Vec::new(), verified: false }));
+        assert_eq!(face_name_info(&body, 3), None);
+
+        assert_eq!(match_face_name(&body, "F2:top#[F4:side:l1]"), vec![(0, FaceMatchKind::Exact), (1, FaceMatchKind::Stem)]);
+        assert_eq!(match_face_name(&body, "F3:top"), vec![(0, FaceMatchKind::Alias)]);
+        assert_eq!(match_face_name(&body, "F2:top"), vec![(0, FaceMatchKind::Piece), (1, FaceMatchKind::Piece)]);
+        assert_eq!(match_face_name(&body, "F2:side:l1#99"), vec![(2, FaceMatchKind::Stem)]);
+        assert_eq!(match_face_name(&body, "F2:top#[F9:missing]"), vec![(0, FaceMatchKind::Stem), (1, FaceMatchKind::Stem)]);
+        assert!(match_face_name(&body, "F9:missing").is_empty());
     }
 }
