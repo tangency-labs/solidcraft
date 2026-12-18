@@ -1230,6 +1230,18 @@ pub(crate) fn sketch_point_at(app: &SolveApp, st: &solidcraft_engine::doc::Model
 }
 
 /// The offset plane preview: a square of half side `h` around `c`, square to `n`.
+/// Where an Offset Plane window's new plane will be, from its base at `base` along the base's
+/// normal `dir`: at the distance, or through the picked point; and the way it will face, the
+/// base's way or, with Reverse normal, the other way (#30164).
+fn offset_plane_shown(app: &SolveApp, d: &Dialog, base: Vec3, dir: Option<Vec3>) -> Option<(Vec3, Vec3)> {
+    let (Kind::OffsetPlane { offset }, Some(n)) = (&d.kind, dir) else { return None };
+    // A vertex, a sketch point or a construction point (one Edit Feature finds saved).
+    let through = crate::dialogs::offset_through_point(d).and_then(|p| crate::dialogs_cell_grid::anchor_point(app, p));
+    let height = |p| cad_geom::symmetry::MirrorPlane::through(base, n).map(|plane| plane.height(p));
+    let off = through.and_then(height).or_else(|| crate::length_input::eval(&app.session.doc, offset, ValueKind::Length).ok())?;
+    Some((base + n * off, if d.reverse { -n } else { n }))
+}
+
 fn offset_plane_quad(proj: &Proj, c: Vec3, n: Vec3, h: f64) -> Option<Vec<Pos2>> {
     let u = n.cross(if n.z.abs() < 0.9 { Vec3::Z } else { Vec3::X }).normalized()?;
     let v = n.cross(u);
@@ -1523,14 +1535,8 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         }
     }
     // An offset plane shows where it will be: at the distance, or through the picked point.
-    let through = crate::dialogs::offset_through_point(d).and_then(|p| match p {
-        Sel::Vertex { point, .. } => Some(*point),
-        Sel::SketchPoint { id } => sketch_point_at(app, &crate::open_meshing::session_world(&app.session), id),
-        _ => None,
-    });
-    if let (Kind::OffsetPlane { offset }, Some(n)) = (&d.kind, dir)
-        && let Some(off) = through.map(|p| (p - base).dot(n)).or_else(|| crate::length_input::eval(&app.session.doc, offset, ValueKind::Length).ok())
-        && let Some(q) = offset_plane_quad(proj, base + n * off, n, half_height * 0.25)
+    if let Some((at, n)) = offset_plane_shown(app, d, base, dir)
+        && let Some(q) = offset_plane_quad(proj, at, n, half_height * 0.25)
     {
         painter.extend(projected_polygon(&q, t.construction_plane, Stroke::new(1.2, t.origin_plane_edge)));
     }
@@ -3966,7 +3972,15 @@ pub(crate) fn revolve_axis(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
             let plane = profile_plane(app, *sketch)?;
             return Some((plane.origin, if name == "x" { plane.x } else { plane.y }));
         }
-        return crate::dialogs::axis_of(app, selected);
+        // A revolve takes a construction axis the way its definition points it, before its
+        // Reverse direction (#30164), as the model does: its handles turn the way the solid does.
+        let feature = match selected {
+            Sel::Axis { feature: Some(id), .. } => app.session.doc.feature(*id),
+            Sel::Axis { name, .. } => app.session.doc.find_feature(name),
+            _ => None,
+        };
+        let reversed = feature.is_some_and(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::ConstructionAxis { reverse: true, .. }));
+        return crate::dialogs::axis_of(app, selected).map(|(o, dir)| if reversed { (o, -dir) } else { (o, dir) });
     }
     let Kind::Revolve { axis: Some(axis), .. } = &d.kind else { return None };
     let vector = |key: &str| -> Option<Vec3> {
@@ -4632,6 +4646,35 @@ pub(crate) fn projected_rotation_angle(
 /// mesh only places the arrow on the face; the direction is the face's exact normal there.
 pub(crate) fn normal_arrows(app: &SolveApp, d: &Dialog) -> Vec<(Vec3, Vec3)> {
     use crate::dialogs_surface::Surf;
+    // A construction plane's or axis's dialog: the way each plane it makes or moves faces, or
+    // each axis points, so Reverse normal or Reverse direction shows what it turns (#30164).
+    if d.command().is_some_and(crate::dialogs::reversible) {
+        // Offset Plane has no preview of the model: its new plane is drawn from the window's
+        // values (`draw`), and its arrow from the same.
+        // Its arrow stands beside the Distance arrow, inside the outline, toward the left of the
+        // screen: the Distance box sits right of the plane's point, so the two never overlap.
+        if matches!(d.kind, Kind::OffsetPlane { .. }) {
+            let shown = anchor(app, d).and_then(|(base, dir)| offset_plane_shown(app, d, base, dir));
+            return shown
+                .and_then(|(at, n)| {
+                    // The camera's left along the plane: shorter as the plane turns edge-on, as its
+                    // outline does.
+                    let left = cad_geom::symmetry::MirrorPlane::through(at, n)
+                        .and_then(|plane| plane.along(-app.cam.basis().0))
+                        .or_else(|| cad_values::Plane::from_normal(at, n).map(|p| p.x))?;
+                    Some((at + left * (app.cam.half_height() * 0.15), n))
+                })
+                .into_iter()
+                .collect();
+        }
+        if !app.preview.active || app.preview.rolled_back {
+            return Vec::new();
+        }
+        // A plane's arrow stands on its origin; an axis's at the head of the line the view draws
+        // it as, past the model, where the edge or face it was picked from can't hide it.
+        let heads = crate::viewport::preview_axis_spans(app).into_iter().zip(&app.preview.axes).map(|((_, head), (_, dir))| (head, *dir));
+        return app.preview.directions.iter().copied().chain(heads).collect();
+    }
     let sides: &[f64] = match &d.kind {
         Kind::Surface(Surf::ReverseNormal) => &[-1.0],
         Kind::Surface(Surf::Thicken { symmetric: true, .. }) => &[1.0, -1.0],
@@ -4687,7 +4730,10 @@ fn draw_normal_arrows(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &
     if arrows.is_empty() {
         return;
     }
-    let ink = Tokens::get().manipulator;
+    // A construction's arrow shows which way it faces, in the construction colour, apart from
+    // the blue arrows that drag a value.
+    let t = Tokens::get();
+    let ink = if d.command().is_some_and(crate::dialogs::reversible) { t.construction_geom } else { t.manipulator };
     let step = app.cam.half_height() * 0.01;
     for (at, n) in arrows {
         let (Some(a), Some(b)) = (proj.to_screen(at), proj.to_screen(at + n * step)) else { continue };
