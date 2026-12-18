@@ -955,6 +955,14 @@ pub struct Dialog {
     face_drag: Option<std::sync::Arc<transform_face::DragStart>>,
     /// A user pick or clear makes the profile selector explicit, even if all are reselected.
     pub profile_selection_changed: bool,
+    /// The sketches whose profiles the user picked or cleared in this form: a feature's default
+    /// pick (`drawn_material`) of such a sketch is saved as the profiles picked, even the same
+    /// regions, and of any other kept, section by section in a loft (#33362).
+    pub(crate) profiles_picked_in: std::collections::BTreeSet<u64>,
+    /// The profiles the edited feature's default pick (`drawn_material`, #33362) takes, sorted,
+    /// by sketch: worked out once when its editor opens, as the preview's commands compare the
+    /// picks with them every frame.
+    pub(crate) default_material: std::collections::BTreeMap<u64, Vec<usize>>,
     /// Give the on-canvas value box the keyboard (and select its text) on the next frame.
     pub focus: bool,
     /// Last focused value editor, shared by the form and its on-canvas value box.
@@ -1425,6 +1433,8 @@ impl Dialog {
             edit_source_bodies: Vec::new(),
             face_drag: None,
             profile_selection_changed: false,
+            profiles_picked_in: Default::default(),
+            default_material: Default::default(),
             focus: true,
             value_focus: None,
             had_keyboard_focus: false,
@@ -3340,6 +3350,7 @@ impl Dialog {
         self.awaiting_pick = false;
         self.pick_refused = None;
         self.profile_selection_changed = tracks_profile_selection(&self.kind);
+        self.profiles_picked_in.insert(id);
         self.focus = true;
         self.error = None;
         self.sync_thread(s);
@@ -3481,6 +3492,11 @@ impl Dialog {
         }
         if self.active == 0 && tracks_profile_selection(&self.kind) {
             self.profile_selection_changed = true;
+        }
+        if self.active == 0
+            && let Sel::Profile { sketch, .. } = &sel
+        {
+            self.profiles_picked_in.insert(*sketch);
         }
         let measure = matches!(self.kind, Kind::Measure { .. });
         // The chat's picks stay what was clicked: a rim is one edge there, not its pieces. So do
@@ -3646,6 +3662,15 @@ impl Dialog {
         }
         if self.active == 0 && tracks_profile_selection(&self.kind) {
             self.profile_selection_changed = true;
+        }
+        if self.active == 0 {
+            // The profiles boxed, and those a box that replaces the picks takes away.
+            let replaced = if add { Vec::new() } else { self.inputs.first().map(|i| i.items.clone()).unwrap_or_default() };
+            for x in sels.iter().chain(&replaced) {
+                if let Sel::Profile { sketch, .. } = x {
+                    self.profiles_picked_in.insert(*sketch);
+                }
+            }
         }
         let measure = matches!(self.kind, Kind::Measure { .. });
         let takes_components = self.takes_components();
@@ -3927,6 +3952,11 @@ impl Dialog {
         }
         if i == 0 && tracks_profile_selection(&self.kind) {
             self.profile_selection_changed = true;
+        }
+        if i == 0
+            && let Sel::Profile { sketch, .. } = item
+        {
+            self.profiles_picked_in.insert(*sketch);
         }
         self.list_hover = None;
         self.error = None;
@@ -10152,22 +10182,30 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
         }
         let (cmd, mut params) = cmds.into_iter().next().ok_or("nothing to apply")?;
         if let Some(feature) = app.session.doc.feature(id) {
-            let original_all = match &feature.kind {
-                FeatureKind::Extrude { sketch, profiles: ProfileSel::All, thin, .. } if thin.as_ref().is_none_or(|t| t.outline) => Some(*sketch),
-                FeatureKind::Revolve { sketch, profiles: ProfileSel::All, .. }
-                | FeatureKind::Emboss { sketch, profiles: ProfileSel::All, .. }
-                | FeatureKind::CellGrid { sketch, profiles: ProfileSel::All, .. }
-                | FeatureKind::Sweep { sketch, profiles: ProfileSel::All, .. }
-                | FeatureKind::SheetBase { sketch, profiles: ProfileSel::All, .. }
-                | FeatureKind::Coil { sketch: Some(sketch), profiles: ProfileSel::All, .. }
-                | FeatureKind::SheetTab { sketch, profiles: ProfileSel::All, .. } => Some(*sketch),
+            // A feature left with what an extrude takes without `profiles` (every profile, or the
+            // drawn material, #33362) keeps that while its picks are unchanged, so it goes on
+            // following the sketch instead of being saved as the profiles it has now.
+            let original_default = match &feature.kind {
+                FeatureKind::Extrude { sketch, profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial), thin, .. }
+                    if thin.as_ref().is_none_or(|t| t.outline) =>
+                {
+                    Some((*sketch, sel.clone()))
+                }
+                FeatureKind::Revolve { sketch, profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial), .. }
+                | FeatureKind::Emboss { sketch, profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial), .. }
+                | FeatureKind::CellGrid { sketch, profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial), .. }
+                | FeatureKind::Sweep { sketch, profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial), .. }
+                | FeatureKind::SheetBase { sketch, profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial), .. }
+                | FeatureKind::Coil { sketch: Some(sketch), profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial), .. }
+                | FeatureKind::SheetTab { sketch, profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial), .. } => Some((*sketch, sel.clone())),
+                FeatureKind::LivingHinge { sketch, profiles: ProfileSel::DrawnMaterial, .. } => Some((*sketch, ProfileSel::DrawnMaterial)),
                 _ => None,
             };
             // A thin extrude along curves takes no profiles: an extrude of every profile turned
             // thin along curves in its editor keeps only the curves the dialog sends. One along
             // the areas' outline takes them, and keeps "all" as a solid one does (#29484).
             let along_curves = params.get("thin").and_then(Value::as_bool).unwrap_or(false) && params.get("profiles").is_none();
-            if let Some(sketch) = original_all
+            if let Some((sketch, original)) = original_default
                 && !along_curves
                 && !d.profile_selection_changed
                 && let Some(ss) = crate::open_meshing::session_world(&app.session).sketch(sketch.0)
@@ -10185,8 +10223,19 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
                     .collect();
                 selected.sort_unstable();
                 selected.dedup();
-                if selected == (0..ss.profiles.len()).collect::<Vec<_>>() && sels(d, 0).len() == selected.len() {
+                if original == ProfileSel::All && selected == (0..ss.profiles.len()).collect::<Vec<_>>() && sels(d, 0).len() == selected.len() {
                     params["profiles"] = json!("all");
+                }
+                // A thin wall along the outline names its sides by the outline's curves as they are
+                // now, so it takes the profiles picked: the engine refuses the default there.
+                let thin = params.get("thin").and_then(Value::as_bool).unwrap_or(false);
+                if original == ProfileSel::DrawnMaterial
+                    && !thin
+                    && !d.profiles_picked_in.contains(&sketch.0)
+                    && sels(d, 0).len() == selected.len()
+                    && selected == default_material_in(d, sketch.0, &ss)
+                {
+                    params["profiles"] = json!({"type": "drawn_material"});
                 }
             }
             // A Loft section that was every profile of its sketch stays "all" while the picks are
@@ -10203,6 +10252,32 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
                     if out.get("sketch").and_then(Value::as_u64) == Some(sec.sketch.0) && out.get("profiles").and_then(Value::as_array) == Some(&all)
                     {
                         out["profiles"] = json!("all");
+                    }
+                }
+            }
+            // A section left with the default pick (`drawn_material`, #33362) keeps it while no
+            // profile of its sketch was picked, also when other sections were added or taken
+            // away: the n-th section of a sketch is matched with the n-th one sent.
+            if let FeatureKind::Loft { sections, .. } = &feature.kind
+                && !d.profile_selection_changed
+                && let Some(edited) = params.get_mut("sections").and_then(Value::as_array_mut)
+            {
+                let world = crate::open_meshing::session_world(&app.session);
+                for (k, sec) in sections.iter().enumerate() {
+                    if sec.profiles != ProfileSel::DrawnMaterial || sec.point.is_some() || d.profiles_picked_in.contains(&sec.sketch.0) {
+                        continue;
+                    }
+                    let Some(ss) = world.sketch(sec.sketch.0) else { continue };
+                    let nth = sections[..k].iter().filter(|other| other.sketch == sec.sketch).count();
+                    let Some(out) = edited.iter_mut().filter(|out| out.get("sketch").and_then(Value::as_u64) == Some(sec.sketch.0)).nth(nth) else {
+                        continue;
+                    };
+                    let taken: Vec<u64> = default_material_in(d, sec.sketch.0, ss).into_iter().map(|i| i as u64).collect();
+                    let Some(list) = out.get("profiles").and_then(Value::as_array) else { continue };
+                    let mut sent: Vec<u64> = list.iter().filter_map(Value::as_u64).collect();
+                    sent.sort_unstable();
+                    if sent.len() == list.len() && sent == taken {
+                        out["profiles"] = json!({"type": "drawn_material"});
                     }
                 }
             }
@@ -12720,7 +12795,8 @@ pub(crate) fn profile_indices(ss: &solidcraft_engine::doc::SolvedSketch, sel: &P
         ProfileSel::OffsetBoundaries { .. }
         | ProfileSel::WholeBoundaries { .. }
         | ProfileSel::TextRegions { .. }
-        | ProfileSel::LinkedFaces { .. } => solidcraft_engine::doc::profile_selection_indices(ss, sel).unwrap_or_default(),
+        | ProfileSel::LinkedFaces { .. }
+        | ProfileSel::DrawnMaterial => solidcraft_engine::doc::profile_selection_indices(ss, sel).unwrap_or_default(),
         // The regions the feature builds, also those a change of the regions left to the closest
         // match (#22548): re-saving the dialog must not drop them.
         ProfileSel::SidedCurves { .. } | ProfileSel::Mixed { .. } => {
@@ -13679,6 +13755,44 @@ fn saved_path_pick(s: &Session, st: &solidcraft_engine::doc::ModelState, compone
 /// A dialog that edits an existing feature, filled from it. The timeline is rolled back to just
 /// before the feature, so its references show on the geometry they refer to.
 pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dialog> {
+    // The form is filled from the feature: nothing in it is the user's pick yet (#33362).
+    let mut d = for_feature_filled(app, id, marker)?;
+    d.profiles_picked_in.clear();
+    d.default_material = app.session.doc.feature(id).map(|feature| default_material_of(app, feature)).unwrap_or_default();
+    Some(d)
+}
+
+/// The profiles `feature`'s default picks (`drawn_material`, #33362) take, sorted, by sketch.
+fn default_material_of(app: &SolveApp, feature: &solidcraft_engine::doc::Feature) -> std::collections::BTreeMap<u64, Vec<usize>> {
+    let world = crate::open_meshing::session_world(&app.session);
+    let mut out = std::collections::BTreeMap::new();
+    for (sketch, sel) in feature.kind.profile_sels() {
+        if *sel != ProfileSel::DrawnMaterial || out.contains_key(&sketch) {
+            continue;
+        }
+        let Some(ss) = world.sketch(sketch) else { continue };
+        let mut ss = ss.clone();
+        if let FeatureKind::Revolve { axis, .. } = &feature.kind {
+            solidcraft_engine::doc::revolve_axis_profiles(&mut ss, solidcraft_engine::doc::SketchId(sketch), axis);
+        }
+        let mut material = profile_indices(&ss, sel);
+        material.sort_unstable();
+        out.insert(sketch, material);
+    }
+    out
+}
+
+/// The profiles of `ss` (the sketch `sketch`, solved as the feature takes it) a default pick takes,
+/// sorted: from the dialog's record when its editor opened, else worked out now.
+fn default_material_in(d: &Dialog, sketch: u64, ss: &solidcraft_engine::doc::SolvedSketch) -> Vec<usize> {
+    d.default_material.get(&sketch).cloned().unwrap_or_else(|| {
+        let mut material = profile_indices(ss, &ProfileSel::DrawnMaterial);
+        material.sort_unstable();
+        material
+    })
+}
+
+fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dialog> {
     let _refill = Refill::start();
     let s = &app.session;
     let mut f = s.doc.feature(id)?.clone();

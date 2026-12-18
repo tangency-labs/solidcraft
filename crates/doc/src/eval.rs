@@ -13636,6 +13636,14 @@ pub fn select_profiles(ss: &SolvedSketch, sel: &ProfileSel) -> Result<Vec<Region
             let chosen = if drawn.is_empty() { ps.clone() } else { drawn };
             solidcraft_sketch::without_text_counters(&ss.sketch, chosen).into_iter().map(|p| p.region).collect()
         }
+        // What a feature left without `profiles` takes, worked out from the sketch as it is now,
+        // so it follows an outline drawn again with new curves (#33362).
+        ProfileSel::DrawnMaterial => match crate::profile_refs::drawn_pick(ss) {
+            crate::profile_refs::DrawnPick::Every => return select_profiles(ss, &ProfileSel::All),
+            // The drawn material as it is: projected references neither add to it nor cut it, and
+            // its holes stay open whether or not curve ids name its pieces.
+            crate::profile_refs::DrawnPick::Material(material) => material.into_iter().map(|p| p.region).collect(),
+        },
         ProfileSel::Indices { indices } => {
             // A design file may list a profile more than once; it is still one profile.
             let mut seen = std::collections::BTreeSet::new();
