@@ -710,3 +710,16 @@ fn hostile_conversions_are_refused_and_change_nothing() {
         assert_eq!(s.doc.features.len(), features, "{p}");
     }
 }
+
+/// CodeRabbit on #34892: a B-spline face whose net is too large to show (a rebuild to 256 × 256
+/// spans of degree 1 has 257² = 66 049 points, past the 65 536 shown) is still on a B-spline
+/// surface, so the conversion's reply says `already`; a plane (no net) and a face that does not
+/// read are not.
+#[test]
+fn a_spline_too_large_to_show_is_already_a_spline() {
+    use crate::kernel::nets::NetRefused;
+    assert!(on_spline::<()>(&Ok(())));
+    assert!(on_spline::<()>(&Err(NetRefused::TooLarge { count: 66_049, max: 65_536 })));
+    assert!(!on_spline::<()>(&Err(NetRefused::NotSpline { kind: "plane" })));
+    assert!(!on_spline::<()>(&Err(NetRefused::NoRecord)));
+}

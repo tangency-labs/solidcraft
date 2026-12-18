@@ -246,15 +246,7 @@ fn edit_body(body: &Body, edits: &[FaceEdit], l: &EditLimits) -> Result<(Body, N
             f.change = crate::history::Change::Modified;
         }
     }
-    let result = result
-        .with_history(history, &[body])
-        .map_err(failed)?
-        .with_unchecked_faces(unchecked)
-        .with_color(body.color())
-        .with_paint(body.paint().cloned())
-        .with_face_sources(body.face_sources().map(|s| std::sync::Arc::new(s.to_vec())))
-        .inherit_split_lines(&[body])
-        .inherit_regularization_protection(body);
+    let result = result.with_history(history, &[body]).map_err(failed)?;
     Ok((result, edited(report)))
 }
 

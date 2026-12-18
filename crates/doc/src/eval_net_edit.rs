@@ -111,7 +111,13 @@ pub(super) fn convert(f: &Feature, st: &mut ModelState, warning: &mut Option<Str
             None => note,
         });
     }
-    let remade = mb.remade(mb.traced().then(converted));
+    let mut remade = mb.remade(mb.traced().then(converted));
+    // An exact conversion moves no point of the body, so a certified round-tube member stays one:
+    // its member data is kept, its certificate bound to the converted body (a later cope takes
+    // it), never the old body's shape carried over.
+    if let Ok(data) = mb.round_member() {
+        remade.certify_round_member(data.clone());
+    }
     if let Some(slot) = st.bodies.get_mut(i) {
         *slot = remade;
     }
@@ -183,6 +189,40 @@ mod tests {
         );
         let refusal = super::convert_refused(ConvertRefused::Definition { face: 3, kind: "blend" });
         assert!(matches!(&refusal, DocError::Invalid(w) if w.contains("(definition)")), "{refusal:?}");
+    }
+
+    /// CodeRabbit on #34892: converting the end face of a certified round tube (a straight Frame
+    /// Member, D 30 wall 3, 200 mm along x) keeps the member certified, with the same member data,
+    /// bound to the converted body: the body changed (its shape is not the member's before), and
+    /// a later cope still finds the member.
+    #[test]
+    fn a_converted_round_member_keeps_its_certificate() {
+        use crate::{Document, Model, PlaneRef};
+        use cad_values::Vec2;
+        use serde_json::json;
+        use solidcraft_sketch::Sketch;
+        let mut doc = Document::new("convert stock");
+        let mut sk = Sketch::new();
+        let a = sk.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+        let b = sk.add_point(Vec2::new(200.0, 0.0), None).unwrap();
+        sk.add_line_pts(a, b, Some("l1")).unwrap();
+        let path = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+        let tube = json!({"type": "frame_member", "path_sketch": path, "profile": {"source": "library", "profile": {"kind": "round_tube", "diameter": "30", "wall": "3"}}});
+        let member = doc.add_feature(serde_json::from_value(tube).unwrap(), None).unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let before = model.state().bodies.iter().find(|b| b.feature == member).expect("the member's body").clone();
+        let data = before.round_member().expect("a certified round member").clone();
+        let start = data.start.clone().expect("a straight member's start");
+        // the middle of the start face's annulus, between the bore and the outside
+        let p = start.origin + start.x * (data.radius - data.wall / 2.0);
+        let convert = json!({"type": "surface_convert_to_nurbs", "body": before.name, "faces": [[p.x, p.y, p.z]]});
+        doc.add_feature(serde_json::from_value(convert).unwrap(), None).unwrap();
+        model.evaluate(&doc);
+        let after = model.state().body(&before.name).expect("the member after").clone();
+        assert!(!after.body.same_shape(&before.body), "the end face was converted");
+        let kept = after.round_member().expect("still a certified round member");
+        assert_eq!(format!("{kept:?}"), format!("{data:?}"));
     }
 
     /// solidcraft#32569's review: a rebuild's picks are named, and moved back on replay, on its

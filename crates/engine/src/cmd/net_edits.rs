@@ -254,6 +254,13 @@ fn surface_of(body: &solidcraft_kernel::Body, face: usize) -> Option<&'static st
     }
 }
 
+/// Whether a face whose net read gave `read` is on a B-spline surface: its net read, or it is a
+/// B-spline whose net is only too large to show. The conversion leaves such a face as it is, so
+/// the reply's `already` does not hang on the size cap of `surface_of`'s read.
+fn on_spline<T>(read: &std::result::Result<T, crate::kernel::nets::NetRefused>) -> bool {
+    matches!(read, Ok(_) | Err(crate::kernel::nets::NetRefused::TooLarge { .. }))
+}
+
 /// `surface.convert_to_nurbs`: the picked faces of one body put on their exact NURBS forms.
 fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.convert_to_nurbs";
@@ -292,7 +299,8 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                 face_name: names.get(face).filter(|n| !n.is_empty()).cloned(),
                 was: was.map(str::to_owned),
                 now: surface_of(&converted.body, face).map(str::to_owned),
-                already: was.is_some_and(|k| k == "spline" || k == "rational_spline"),
+                // a net of one point is never one: a B-spline face is read as too large at once
+                already: on_spline(&crate::kernel::nets::face_net(&mb.body, face, 1)),
                 area_mm2_before: super::measure_exact::face_area(&mb.body, face),
                 area_mm2_after: super::measure_exact::face_area(&converted.body, face),
             }
