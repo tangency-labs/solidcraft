@@ -23,7 +23,7 @@ pub enum BoolOp {
 
 /// How two rounds turn where they meet at a sharp side edge on a face they share, such as the
 /// rounds along a boss's base at its upright edges.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum FilletTurn {
     /// The rounds run on to where they cross and meet in a mitre.
     #[default]
@@ -56,7 +56,7 @@ pub enum FilletOverflow {
 
 /// The second side of an unequal chamfer: a distance along the other face, or the angle the
 /// chamfer makes with the first face.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ChamferSide {
     /// The setback along the other face, in millimetres.
     Distance(f64),
@@ -67,7 +67,7 @@ pub enum ChamferSide {
 /// The chamfer of a thread's end, as the thread knows it: the cone through the circle
 /// `distance` in from the crest's circle on the end's flat face (out from it in a `bore`) and the
 /// circle `depth` down the crest's wall. Millimetres.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EndChamfer {
     /// The crest's circle's centre, on the end's flat face.
     pub centre: Vec3,
@@ -87,7 +87,7 @@ pub struct EndChamfer {
 }
 
 /// A primitive solid, in millimetres.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Primitive {
     /// The axis-aligned box between two opposite corners.
     Box {
@@ -139,7 +139,7 @@ pub enum Primitive {
 }
 
 /// The axis a profile turns about, in the profile plane's coordinates.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Axis2 {
     /// A point on the axis.
     pub origin: Vec2,
@@ -230,7 +230,7 @@ pub enum UntrimHoles<'a> {
 /// the region being the section at 0, its sides sloping by `angle` (radians, positive grows the
 /// section). With a `foot` (a height, less than `to - from`) the sides stand straight for that
 /// height above `from` and only then slope.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Taper {
     /// Where the solid starts, along the direction.
     pub from: f64,
@@ -279,7 +279,7 @@ pub enum SplitTool<'a, F> {
 }
 
 /// A piece of a curve in space.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum SpaceSeg {
     /// A straight line from `a` to `b`.
     Line {
@@ -312,7 +312,7 @@ pub enum SpaceSeg {
 
 /// A curve in space as a split tool: its segments end to end, and the unit direction its sheet
 /// is swept along.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SweptCurve {
     /// The segments, end to end.
     pub segs: Vec<SpaceSeg>,

@@ -19,7 +19,7 @@ pub enum SweepOrientation {
 }
 
 /// How guide rails reshape the profile at each station.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum RailFit {
     /// The profile grows or shrinks evenly with its distance across to the rail (between the
     /// two rails).

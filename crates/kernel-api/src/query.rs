@@ -10,7 +10,7 @@ use solidcore_record::brep::{Brep, Surface};
 use crate::Backend;
 
 /// One stretch of an edge on a body's outline ([`Queries::query_outline_stretches`]).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct OutlineStretch {
     /// Into the record's edges.
     pub edge: usize,
@@ -24,7 +24,7 @@ pub struct OutlineStretch {
 
 /// The axial extent of a cylinder face's boundary along its axis, measured from its frame's
 /// origin ([`Queries::query_cylinder_axial_extent`]).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AxialExtent {
     /// Minimum and maximum projection along the cylinder's unit axis from its frame's origin
     /// (`[lo, hi]` with `lo < hi`).

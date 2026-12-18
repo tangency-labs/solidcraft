@@ -1,0 +1,17 @@
+[package]
+name = "solidcraft-kernel-abi"
+description = "The C ABI a kernel built as a dynamic library exports (include/solidcraft_kernel.h): the function table, its version and capability bits, and the plain values that cross it"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# The FFI island: the workspace forbids unsafe code, which no item can allow, so this crate denies
+# it instead and allows it only on the items that must have it (the table's Sync marker).
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+print_stderr = "deny"
+
+[dependencies]

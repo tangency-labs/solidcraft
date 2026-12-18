@@ -10,7 +10,7 @@ use crate::Backend;
 use crate::affine::Matrix;
 
 /// A curve of a profile, in space.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ProfileCurve {
     /// From `start` to `end`.
     Line {

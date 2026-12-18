@@ -50,7 +50,7 @@ pub enum Members<'a> {
 }
 
 /// Where a point lies against a body (a body's `classify_point`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum PointClass {
     /// In the body's material.
     Inside,
@@ -92,7 +92,7 @@ pub struct RayPick {
 
 /// Which sides of the plane through a point with a given normal immediately enter a body's
 /// material (a body's `material_sides_at`): `negative` for `-normal`, `positive` for `+normal`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MaterialSides {
     /// Material lies immediately on the `-normal` side.
     pub negative: bool,
