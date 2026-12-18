@@ -2929,8 +2929,9 @@ fn nothing_at(path: &str) -> bool {
 /// CAD program reaches the design reader because nothing else claims it, and its words about a
 /// "design container" or an environment resource say nothing of that. An importer plugin can add
 /// support for the format (Preferences › Plugins) (#19238). A path that names no file is said to
-/// be not found, whatever its extension (#28160).
-fn unreadable_design(path: &str, reason: &str) -> EngineError {
+/// be not found, whatever its extension (#28160). The reader's words follow only where they say
+/// something of the file: not for one that is no design at all (#33751).
+fn unreadable_design(path: &str, error: &solidcraft_io::IoError) -> EngineError {
     if let Some(error) = lock_file_advice(path) {
         return error;
     }
@@ -2945,11 +2946,12 @@ fn unreadable_design(path: &str, reason: &str) -> EngineError {
     }
     let extension = std::path::Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or_default();
     if solidcraft_io::is_design_path(path) || solidcraft_io::is_drawing_path(path) {
-        return EngineError::Other(format!("{path}: {reason}"));
+        return EngineError::Other(format!("{path}: {error}"));
     }
+    let reason = if matches!(error, solidcraft_io::IoError::NotADesign(_)) { String::new() } else { format!(" ({error})") };
     let kind = if extension.is_empty() { "this file".to_string() } else { format!(".{extension} files") };
     EngineError::Other(format!(
-        "{path}: SolidCraft can't open {kind}; export STEP (or another format it opens) from the program that made it, or an importer plugin can add this format (Preferences › Plugins) ({reason})"
+        "{path}: SolidCraft can't open {kind}; export STEP (or another format it opens) from the program that made it, or an importer plugin can add this format (Preferences › Plugins){reason}"
     ))
 }
 
@@ -2960,7 +2962,7 @@ fn unreadable_design(path: &str, reason: &str) -> EngineError {
 fn read_design(s: &mut Session, path: &str, verify: bool, show: bool) -> Result<(solidcraft_io::DesignFile, Option<solidcraft_io::UnreadStale>)> {
     let preview = s.open_preview.take();
     let file = solidcraft_io::read_design_file_to_open(path, preview, verify, show);
-    let (mut file, unread) = file.map_err(|e| unreadable_design(path, &e.to_string()))?;
+    let (mut file, unread) = file.map_err(|e| unreadable_design(path, &e))?;
     if let Some(stem) = default_name_for(&file.doc.name, path) {
         file.doc.name = stem;
     }
@@ -3441,18 +3443,25 @@ fn missing_save_cache(
         let feature = s.doc.feature(result.id).map_or("a timeline feature", |f| f.name.as_str());
         Some(format!("feature {feature} has an error"))
     };
+    // A successful design without bodies has nothing to cache, also while its sketch is open.
+    // Editing an earlier sketch moves the marker, which can hide bodies of later features.
+    // Cancellation also leaves error-free, bodyless results, but active features were skipped.
+    let evaluated = s.model.results.len() == s.doc.features.len()
+        && s.doc
+            .features
+            .iter()
+            .zip(&s.model.results)
+            .enumerate()
+            .all(|(i, (f, r))| r.id == f.id && (!r.skipped || f.suppressed || i >= s.doc.marker.unwrap_or(usize::MAX)));
+    if evaluated && s.model.state().bodies.is_empty() && first_error().is_none() && (s.active_sketch.is_none() || s.doc.marker.is_none()) {
+        return None;
+    }
     let reason = if s.active_sketch.is_some() {
         "a sketch is being edited".into()
     } else if s.moved_uncaptured() {
         "a component was moved and its position not captured yet".into()
     } else if s.model.state().bodies.is_empty() {
-        if let Some(reason) = first_error() {
-            reason
-        } else if s.model.state().sketches.iter().any(|sketch| sketch.sketch.wires.iter().any(|wire| wire.ink_diameter.is_some())) {
-            return None;
-        } else {
-            "there are no evaluated bodies to cache".into()
-        }
+        first_error().unwrap_or_else(|| "there are no evaluated bodies to cache".into())
     } else if let Some(refusal) = solidcraft_io::take_last_cache_refusal() {
         refusal
     } else if let Some(reason) = skip_reason.or_else(|| s.model.cache_skip_reason(&s.doc)) {
@@ -10854,6 +10863,54 @@ Shape { geometry Box { size 2 2 2 } }",
     }
 
     #[test]
+    fn sketch_only_save_does_not_report_a_missing_model_cache() {
+        let path = std::env::temp_dir().join(format!("solidcraft-sketch-only-cache-{}.sc", std::process::id()));
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane":"XY"})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        assert_eq!(s.doc.features.len(), 1);
+        assert_eq!(s.model.state().sketches.len(), 1);
+        assert_eq!(s.model.state().bodies.len(), 0);
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+
+        let saved = s.execute("file.save_as", &json!({"path":path})).unwrap();
+        assert!(saved.get("cache_not_saved").is_none(), "{saved}");
+        assert!(saved.get("warnings").is_none(), "{saved}");
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(!DesignContainerReader::new(Cursor::new(bytes.as_slice())).unwrap().has_model_cache());
+        assert_eq!(solidcraft_io::read_design(&bytes).unwrap().to_json(), s.doc.to_json());
+
+        let mut reopened = Session::default();
+        reopened.execute("doc.open", &json!({"path":path})).unwrap();
+        assert_eq!(reopened.doc.features.len(), 1);
+        assert_eq!(reopened.model.state().sketches.len(), 1);
+        assert_eq!(reopened.model.state().bodies.len(), 0);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn save_with_an_open_sketch_warns_only_when_bodies_can_be_left_out() {
+        let path = std::env::temp_dir().join(format!("solidcraft-open-sketch-cache-{}.sc", std::process::id()));
+        let mut s = Session::default();
+        let sketch = s.execute("sketch.create", &json!({"plane":"XY"})).unwrap()["sketch"].clone();
+        s.execute("sketch.rectangle.two_point", &json!({"p0":[0,0],"p1":[20,10]})).unwrap();
+        let saved = s.execute("file.save_as", &json!({"path":path})).unwrap();
+        assert!(saved.get("cache_not_saved").is_none() && saved.get("warnings").is_none(), "{saved}");
+
+        // Editing the sketch again rolls the timeline back before the extrude, so no body shows,
+        // but the design has one and its cache is left out.
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("solid.extrude", &json!({"profiles":[{"point":[5,5]}],"distance":5})).unwrap();
+        s.execute("sketch.edit", &json!({"sketch":sketch})).unwrap();
+        assert!(s.model.state().bodies.is_empty());
+        let saved = s.execute("file.save", &json!({"path":path})).unwrap();
+        let notice = saved["cache_not_saved"].as_str().unwrap_or_default();
+        assert!(notice.contains("a sketch is being edited"), "{saved}");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}.bak", path.display()));
+    }
+
+    #[test]
     fn ink_only_design_does_not_need_a_model_cache() -> Result<()> {
         let mut s = Session::default();
         s.execute("sketch.create", &json!({"plane": "XY"}))?;
@@ -11945,6 +12002,16 @@ Shape { geometry Box { size 2 2 2 } }",
         watch(progress, || stopped.execute("doc.open", &json!({"path":path, "reuse_import": false}))).unwrap();
         assert!(stopped.model.results.iter().all(|r| r.skipped), "no feature was rebuilt after Cancel");
         assert!(stopped.world_state().unwrap().bodies.is_empty());
+
+        // After Cancel, Save keeps the design but must say that opening will rebuild it.
+        let saved = stopped.execute("file.save", &json!({"path":path})).unwrap();
+        let notice = saved["cache_not_saved"].as_str().expect("the unevaluated model needs a cache notice");
+        assert!(notice.contains("there are no evaluated bodies to cache") && notice.contains("will rebuild"), "{saved}");
+        assert_eq!(saved["warnings"][0], notice);
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(!DesignContainerReader::new(Cursor::new(bytes.as_slice())).unwrap().has_model_cache());
+        assert_eq!(solidcraft_io::read_design(&bytes).unwrap().to_json(), stopped.doc.to_json());
+        assert!(stopped.model.results.iter().all(|r| r.skipped), "saving must not rebuild the cancelled model");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
