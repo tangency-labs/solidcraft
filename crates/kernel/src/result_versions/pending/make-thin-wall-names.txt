@@ -1,0 +1,1 @@
+make: a swept or turned wall closer to another profile side than the matching tolerance takes only its own name, so saved names on such a body are rebuilt (#34332)

@@ -556,15 +556,23 @@ mod imp {
         apart: f64,
     }
 
-    /// How far the middle of piece `piece` lies from the nearest other piece it does not lie on
+    /// How far the middle of each piece lies from the nearest other piece it does not lie on
     /// (the same however the profile is moved).
-    fn apart(pieces: &[Piece], piece: usize) -> f64 {
-        let Some(mid) = pieces.get(piece).map(|x| x.seg.point_at(0.5)) else { return f64::INFINITY };
-        pieces.iter().map(|y| y.seg.point_at(y.seg.closest_param(mid)).dist(mid)).filter(|d| *d > 1e-9).fold(f64::INFINITY, f64::min)
+    fn gaps(pieces: &[Piece]) -> Vec<f64> {
+        let gap = |x: &Piece| {
+            let mid = x.seg.point_at(0.5);
+            pieces.iter().map(|y| y.seg.point_at(y.seg.closest_param(mid)).dist(mid)).filter(|d| *d > 1e-9).fold(f64::INFINITY, f64::min)
+        };
+        pieces.iter().map(gap).collect()
     }
 
     fn seeds(plane: &Plane, pieces: &[Piece], to: impl Fn(Vec3) -> Vec3) -> Vec<Seed> {
-        pieces.iter().enumerate().map(|(piece, x)| Seed { at: to(plane.to_world(x.seg.point_at(0.5))), piece, apart: apart(pieces, piece) }).collect()
+        pieces
+            .iter()
+            .zip(gaps(pieces))
+            .enumerate()
+            .map(|(piece, (x, apart))| Seed { at: to(plane.to_world(x.seg.point_at(0.5))), piece, apart })
+            .collect()
     }
 
     /// What a face of a swept body is.
@@ -1837,11 +1845,11 @@ mod imp {
                 // keeps the stretch `s` back from the run's (a profile at a slant to a run shorter
                 // than its slant reaches past the mitres from the run's middle section).
                 let origin = a0 - t0 * pre;
-                inside.extend(pieces.iter().enumerate().map(|(piece, x)| {
+                inside.extend(pieces.iter().zip(gaps(pieces)).enumerate().map(|(piece, (x, apart))| {
                     let q = from.to_world(x.seg.point_at(0.5));
                     let ahead = (q - origin).dot(t0);
                     let at = carried_along(&route, pre + 0.5 * run_length - ahead).map_or_else(|| apply(&middle, q), |m| apply(&m, q));
-                    Seed { at, piece, apart: apart(pieces, piece) }
+                    Seed { at, piece, apart }
                 }));
                 let lead = usize::from(pre > 0.0);
                 inside.extend(segment_seeds(&from, pieces, &route, lead..lead + segs.len(), false));
@@ -1880,6 +1888,7 @@ mod imp {
         if route.len() < 2 {
             return Vec::new();
         }
+        let gaps = gaps(pieces);
         let mut out = Vec::new();
         let mut before = 0.0;
         for (j, s) in route.iter().enumerate() {
@@ -1889,7 +1898,7 @@ mod imp {
             if !segments.contains(&j) || !middle.is_finite() {
                 continue;
             }
-            for (piece, x) in pieces.iter().enumerate() {
+            for (piece, (x, &apart)) in pieces.iter().zip(&gaps).enumerate() {
                 let q = plane.to_world(x.seg.point_at(0.5));
                 // A point standing ahead of the path's start keeps that lead along it.
                 let motion = if translate {
@@ -1897,7 +1906,7 @@ mod imp {
                 } else {
                     carried_along(route, middle - solidcore_ops::affine::distance_along(origin.into(), t0.into(), q.into()))
                 };
-                out.extend(motion.map(|m| Seed { at: apply(&m, q), piece, apart: apart(pieces, piece) }));
+                out.extend(motion.map(|m| Seed { at: apply(&m, q), piece, apart }));
             }
         }
         out
@@ -2497,12 +2506,12 @@ mod imp {
             // length): a point standing `s` ahead of the path keeps the stretch `s` back from the
             // run's, as in the plain sweep ([`cornered`]).
             let last_station = maps.len().saturating_sub(1);
-            inside.extend(pieces.iter().enumerate().map(|(piece, x)| {
+            inside.extend(pieces.iter().zip(gaps(&pieces)).enumerate().map(|(piece, (x, apart))| {
                 let q = plane.to_world(x.seg.point_at(0.5));
                 let ahead = (affine_apply(&first_map, q) - a0).dot(t0);
                 let share = if translate || !(length > 0.0) { 0.5 } else { (0.5 - ahead / length).clamp(0.0, 1.0) };
                 let station = ((share * last_station as f64).round() as usize).min(last_station);
-                Seed { at: affine_apply(maps.get(station).unwrap_or(&end_map), q), piece, apart: apart(&pieces, piece) }
+                Seed { at: affine_apply(maps.get(station).unwrap_or(&end_map), q), piece, apart }
             }));
             let mut piece = Brep::sweep_stations(&c, &maps, Ends::Capped).map_err(|e| failed("sweep", e))?;
             let next = match runs.get(ri + 1).and_then(|r| path.get(r.start)) {
