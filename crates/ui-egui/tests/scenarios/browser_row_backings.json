@@ -1,0 +1,19 @@
+[
+  {"note": "With floating panels the Browser has no card behind it: each row stands on a backing of its own, in the panel's colour, only as wide as what it shows. A click on a row still selects it."},
+  {"call": "engine.execute", "params": {"command": "solid.box", "params": {"length": 40, "width": 20, "height": 5, "body_name": "Plate"}}},
+  {"call": "engine.execute", "params": {"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "body_name": "Peg"}}},
+  {"call": "ui.set", "params": {"layout": "floating"}},
+  {"frames": 3},
+  {"expect": {"browser_has": ["Plate", "Peg"], "browser_selected": false, "same_width": "row_backing:Plate"}},
+
+  {"click": {"browser": "Plate"}},
+  {"expect": {"browser_selected": true}},
+  {"key": "Escape"},
+  {"expect": {"browser_selected": false}},
+
+  {"note": "Docked, the Browser keeps its card and its rows as before. Peg, not Plate: a second click on the row last clicked would rename it."},
+  {"call": "ui.set", "params": {"layout": "docked"}},
+  {"frames": 3},
+  {"click": {"browser": "Peg"}},
+  {"expect": {"browser_selected": true}}
+]

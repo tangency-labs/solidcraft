@@ -116,6 +116,8 @@ pub struct Style {
     pub compact: bool,
     /// The eye beside the fold arrow instead of at the row's end.
     pub eye_left: bool,
+    /// No card behind the rows: each stands on a backing of its own ([`crate::Row::own_backing`]).
+    pub own_backings: bool,
 }
 
 /// The card's title band: title, count text, a chevron folding the card, and a search action.
@@ -903,7 +905,11 @@ impl Rows<'_> {
             self.done.keys.push(KeyRow { id, depth, select, fold, rename, name: name.to_owned() });
         }
         let widget = self.base.with(id);
-        let mut out = tree_row(self.ui, widget, &Row { compact: self.style.compact, eye_left: self.style.eye_left, fold: open, ..row });
+        let mut out = tree_row(
+            self.ui,
+            widget,
+            &Row { compact: self.style.compact, eye_left: self.style.eye_left, own_backing: self.style.own_backings, fold: open, ..row },
+        );
         let visible = out.resp.is_some();
         // A row the keys put the keyboard on that is not drawn selected (a folder, or an item its
         // host shows no selection for) gets an outline to show where the keys act.

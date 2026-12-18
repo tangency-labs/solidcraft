@@ -2729,6 +2729,12 @@ impl PanelHost for WorkspaceContentHost<'_> {
             ..context.clone()
         });
         let content_context = paint_context.as_ref().unwrap_or(context);
+        // A panel that asks for no card (`PanelPresentation::own_backings`) gets none, and its
+        // content draws its own backings; one held by a window's side card, a strip or a single
+        // row keeps its card.
+        let own_backings = presentation.own_backings && side_card.is_none() && !section.inline && !paint_section.side_strip;
+        let backed_context = own_backings.then(|| PanelContext { own_backings: true, ..content_context.clone() });
+        let content_context = backed_context.as_ref().unwrap_or(content_context);
         let start = self.drag_cards.as_ref().map(|_| shape_count(self.ui.ctx(), layer));
         let reach = if section.zone == Zone::Floating && !section.collapsed { self.layout.metrics.floating_grab_reach } else { 0.0 };
         ui_kit::panel_host_surface_reaching(
@@ -2737,7 +2743,7 @@ impl PanelHost for WorkspaceContentHost<'_> {
             paint_bounds,
             section.peek || section.zone == Zone::Floating,
             reach,
-            appearance.fill,
+            (!own_backings).then_some(appearance.fill),
             style.paint_palette(appearance),
             |ui, content_clip| {
                 if (section.peek || section.zone == Zone::Floating) && (!ui.is_visible() || ui.is_sizing_pass()) {
@@ -2748,6 +2754,11 @@ impl PanelHost for WorkspaceContentHost<'_> {
                 // painted card; child controls retain their own accessible responses.
                 let response = ui.interact(paint_bounds, surface_id, egui::Sense::click());
                 response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Unknown, ui.is_enabled(), &presentation.title));
+                if own_backings {
+                    // With no card the header keeps a backing of its own, under its title and controls.
+                    let header = egui_rect(paint_section.header).intersect(paint_bounds);
+                    ui.painter().rect_filled(header, solidcraft_theme::Tokens::get().radius_lg, ui_kit::row_backing_fill(ui.ctx()));
+                }
                 if section.tabs.len() + section.hidden_tabs.len() > 1 {
                     let mut tablist = ui.new_child(
                         egui::UiBuilder::new()
@@ -3001,7 +3012,7 @@ impl PanelHost for WorkspaceContentHost<'_> {
                 let t = solidcraft_theme::Tokens::get();
                 // The title and its controls share the card background. One
                 // kit separator spans the header, rather than per-control tiles.
-                if !section.inline && !paint_section.side_strip {
+                if !section.inline && !paint_section.side_strip && !own_backings {
                     let header = egui_rect(paint_section.header);
                     if !section.collapsed {
                         t.secondary_hline(ui.painter(), header.x_range(), header.bottom(), t.dialog_rule);

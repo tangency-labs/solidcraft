@@ -107,6 +107,7 @@ impl PanelController for FixtureController {
                 Vec::new()
             },
             menu_heading: None,
+            own_backings: false,
         }
     }
     fn prepare_lifecycle(&self, event: &LifecycleEvent) -> PanelResult<()> {
