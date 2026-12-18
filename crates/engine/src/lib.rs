@@ -7126,6 +7126,20 @@ impl Session {
             })
             .cloned()
             .collect();
+        // Show Only This Form is a view choice outside the compared source: one made while the
+        // worker ran stays, in the Form and in its replies, unless the commands set it themselves.
+        if let (Some(live), Some(source), Some(computed)) =
+            (&self.forms_prototype, &prepared.source.forms_prototype, &mut prepared.computed.forms_prototype)
+            && computed.isolated == source.isolated
+            && computed.isolated != live.isolated
+        {
+            computed.isolated = live.isolated;
+            for step in prepared.steps.iter_mut().filter(|step| step.id.get(..5).is_some_and(|area| area.eq_ignore_ascii_case("form."))) {
+                if let Some(reply) = step.reply.get_mut("isolated").filter(|reply| reply.is_boolean()) {
+                    *reply = live.isolated.into();
+                }
+            }
+        }
         let replies = prepared.steps.into_iter().map(|step| (step.id, step.reply)).collect();
         self.accept_computed(prepared.computed)?;
         for change in observations {

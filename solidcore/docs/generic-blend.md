@@ -203,6 +203,20 @@ Evaluation solves one station per point (Newton from the seeds, then derivatives
 the implicit function theorem) and the section in closed form along it. The Jacobian is singular
 exactly at the events of §3, so a definition never evaluates through an event silently.
 
+One such event is reached by the definition itself: the point where the two contacts merge, for a
+ball of one radius with no law on two supports that are not blends and share one height profile over
+a plane: two tubes, tori or cylinders, whose centre lines lie in one plane and whose circles run on
+one parameter, such as the rounds of one radius along two edges of a planar face's rim, whose mitre
+is rounded in turn. There the normals agree and
+`V1 = V2` is singular: the offset points' height is stationary in the tube's parameter. On such a
+pair the height of `V` is one function of that parameter on both supports, so the station takes the
+equality of the two parameters in place of the equality of the heights. It has the same roots on the
+mitre's branch and stays regular up to and at the point, where the section's arc closes to nothing,
+so the last span is enclosed and certified as any other
+(`fillet_section/shared_profile.rs`). The pair is proved from the supports' forms: each lies on its
+tube, with one plane and one radius for both, the profiles' weights and heights agree within
+rounding, and the ball is inside both tubes or outside both. On any other pair a round whose rails meet at an end is not yet built as its definition.
+
 The net B is a certified approximation of the definition S, kept beside it. B serves bounding boxes,
 the surface cache, tessellation and display; final intersection points, projections, the model check
 and continuity grading are solved on S. B is never an operand, so error does not stack under later
@@ -1104,7 +1118,17 @@ given.
   with the radius that would pass. A crease by default with a rounded turn as an option matches the
   documented practice of most systems.
 - **Three or more rounds of unequal radii at a vertex: Setback with a certified convex fill by
-  default.** Common practice offers setback corners as an option the user sets up.
+  default.** Common practice offers setback corners as an option the user sets up. The corners
+  the two-pass planner takes (`blend_corner/mixed_saddle.rs`) are built in two passes instead.
+  One more is built in two passes only where the single pass and every other route refuse the
+  selection for a corner they do not build, as where a neighbouring mitre of the same rim cuts
+  the Setback's setback off: a smaller round on an edge between two cylinders square to a plane
+  whose whole rim is rounded with the larger radius, the three edges of one convexity. A
+  selection that builds otherwise keeps its corners. In the two passes the rim
+  goes first; its mitre above the wall leaves along the walls' common ruling and ends where the
+  rails cross on the plane, and the smaller round runs on along it to that point, by its
+  definition where the two rim rounds share one profile (§2.3; where their nets do not, it is
+  skinned as before). That corner needs no setback. A swept turn asked for keeps the Setback.
 - **Default setback: max(1.5 r, contact-line minimum + 0.25 r)**, grown automatically to the
   smallest scale that certifies; an explicit setback that does not fit is refused, naming the size.
   Common practice has the user enter it.
