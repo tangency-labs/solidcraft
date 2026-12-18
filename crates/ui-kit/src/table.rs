@@ -399,6 +399,19 @@ fn column_widths(ui: &Ui, columns: &[Column<'_>], available: f32, fitted: bool) 
     widths
 }
 
+/// Visual options for a hierarchical section band inside [`Table::tree_group`].
+pub struct TreeBand<'a> {
+    pub key: &'a str,
+    pub label: &'a str,
+    pub count: usize,
+    pub depth: usize,
+    pub icon: &'a str,
+    pub colour_bar: Option<egui::Color32>,
+    pub preserve_case: bool,
+    pub trailing_width: f32,
+    pub tip: Option<&'a str>,
+}
+
 impl<'a> Table<'a> {
     /// An embedded grid keeps its former header and divider targets as aliases of this
     /// table's one shared header. Aliases do not create additional widgets.
@@ -774,6 +787,118 @@ impl<'a> Table<'a> {
         solidcraft_ui_registry::publish_rect(&id, rect);
         solidcraft_ui_registry::publish_handle(&id, rect.center());
         response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    }
+
+    /// Height of one group header band in this table.
+    pub fn group_height(&self) -> f32 {
+        let t = Tokens::get();
+        if self.is_compact() { (row_height() - t.space_6).max(t.space_16 + t.space_4) } else { row_height() - t.space_2 }
+    }
+
+    /// Hierarchical band header with indented disclosure chevron, subtle tree guide lines,
+    /// optional folder/namespace icon and accent bar, and a right-pinned trailing action strip
+    /// excluded from the collapse-toggle hit area so inline buttons never toggle the group.
+    pub fn tree_group(&mut self, ui: &mut Ui, band: TreeBand<'_>, open: &mut bool, trailing: impl FnOnce(&mut Ui)) -> Response {
+        self.finish_selection();
+        self.previous_row = None;
+        self.group_has_rows |= band.count > 0;
+        let t = Tokens::get();
+        let group_height = self.group_height();
+        let (rect, _) = ui.allocate_exact_size(vec2(self.width(), group_height), egui::Sense::hover());
+        let visible_right = (rect.left() + self.scroll_x + self.view_width).min(rect.right());
+        let trail_w = band.trailing_width.max(0.0).min((visible_right - rect.left() - t.space_24).max(0.0));
+        let trail_left = (visible_right - trail_w - t.space_4).max(rect.left());
+        let toggle_rect = egui::Rect::from_min_max(rect.min, egui::pos2(trail_left, rect.bottom()));
+        let mut response = ui.interact(toggle_rect, ui.scope_id().with((&self.id, "group", band.key)), egui::Sense::click_and_drag());
+        if response.clicked() {
+            *open = !*open;
+            response.mark_changed();
+        }
+        self.background(ui.painter(), super::CardSurface(t).band(rect, false));
+        if self.has_groups {
+            self.rule(ui, rect);
+        }
+        self.rule(ui, rect.translate(vec2(0.0, rect.height())));
+        self.has_groups = true;
+
+        let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
+        if let Some(colour) = band.colour_bar {
+            let bar =
+                egui::Rect::from_min_size(egui::pos2(rect.left() + 2.0, rect.top() + t.space_2), vec2(3.0, (rect.height() - t.space_4).max(4.0)));
+            painter.rect_filled(bar, (t.radius_sm / 4).max(1), colour);
+        }
+        let ppp = ui.ctx().pixels_per_point().max(0.5);
+        let step = t.space_14;
+        let guide_stroke = egui::Stroke::new(1.0, t.border.gamma_multiply(0.8));
+        for level in 0..band.depth {
+            let gx = ((rect.left() + t.space_12 + level as f32 * step) * ppp).round() / ppp;
+            if level + 1 == band.depth {
+                let cy = (rect.center().y * ppp).round() / ppp;
+                painter.vline(gx, rect.top()..=cy, guide_stroke);
+                painter.hline(gx..=(gx + step * 0.55), cy, guide_stroke);
+            } else {
+                painter.vline(gx, rect.y_range(), guide_stroke);
+            }
+        }
+        let indent = band.depth as f32 * step;
+        let chevron_x = rect.left() + t.space_12 + indent;
+        let icon_rect = egui::Rect::from_center_size(egui::pos2(chevron_x, rect.center().y), vec2(t.space_12, t.space_12));
+        super::disclosure(&painter, icon_rect.center(), *open, t.form_dim);
+        let mut left = icon_rect.right() + t.space_4;
+        if !band.icon.is_empty() {
+            let folder = egui::Rect::from_center_size(egui::pos2(left + t.space_8, rect.center().y), vec2(t.space_14, t.space_14));
+            crate::icons::paint_icon(&painter, folder, band.icon, 0.85);
+            left = folder.right() + t.space_6;
+        }
+        let mut format = if band.preserve_case {
+            egui::TextFormat::simple(crate::type_face::bold(t.font_small), t.form_ink)
+        } else {
+            let mut f = egui::TextFormat::simple(crate::type_face::bold(t.font_small), t.form_dim);
+            f.extra_letter_spacing = t.font_small * t.font_section_tracking;
+            f
+        };
+        if band.colour_bar.is_some() && band.preserve_case {
+            format.color = t.form_ink;
+        }
+        let text = if band.preserve_case { band.label.to_owned() } else { band.label.to_uppercase() };
+        let mut job = egui::text::LayoutJob::single_section(text, format);
+        let count_text = band.count.to_string();
+        let count_galley = painter.layout_no_wrap(count_text, egui::FontId::proportional(t.font_panel), t.form_dim);
+        let count_width = count_galley.size().x + t.space_12;
+        job.wrap.max_width = (trail_left - t.space_8 - count_width - t.space_8 - left).max(0.0);
+        job.wrap.max_rows = 1;
+        let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+        let label_width = galley.size().x;
+        painter.galley(egui::pos2(left, rect.center().y - galley.size().y * 0.5), galley, t.form_ink);
+        let pill = egui::Rect::from_min_size(egui::pos2(left + label_width + t.space_8, rect.center().y - t.space_8), vec2(count_width, t.space_16));
+        if pill.right() <= trail_left {
+            painter.rect_filled(pill, (t.space_16 * 0.5).round() as u8, t.selected_bg);
+            painter.galley(crate::text::centred_in(&painter, &count_galley, pill.center()), count_galley, t.form_dim);
+        }
+        if response.has_focus() {
+            painter.add(super::CardSurface(t).focus(rect.shrink2(vec2(t.space_4, t.space_2 * 0.5)), t.radius_md));
+        }
+        if trail_w > 0.0 {
+            let trail_rect = egui::Rect::from_min_max(egui::pos2(trail_left, rect.top()), egui::pos2(visible_right - t.space_4, rect.bottom()));
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .id_salt((&self.id, "group_trail", band.key))
+                    .max_rect(trail_rect)
+                    .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                |ui| {
+                    ui.set_clip_rect(ui.clip_rect().intersect(trail_rect));
+                    ui.spacing_mut().item_spacing.x = t.space_2;
+                    trailing(ui);
+                },
+            );
+        }
+        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::DisclosureTriangle, ui.is_enabled(), *open, band.label));
+        ui.ctx().accesskit_node_builder(response.id, |node| node.set_expanded(*open));
+        let id = format!("dialog:table:{}:group:{}", self.id, band.key);
+        solidcraft_ui_registry::publish_rect(&id, rect);
+        solidcraft_ui_registry::publish_handle(&id, toggle_rect.center());
+        let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        if let Some(tip) = band.tip { response.backing_on_hover_text(tip) } else { response }
     }
 
     fn background(&mut self, painter: &egui::Painter, shape: egui::Shape) {

@@ -153,10 +153,13 @@ fn grouped_parameters_keep_favorites_and_collapse_through_a_rename() {
     let band = format!("params:user-group:{group}");
     let members = format!("dialog:table:parameters:group:user-group:{group}:count");
     let empty_members = format!("dialog:table:parameters:group:user-group:{empty}:count");
-    assert_eq!(count_of("dialog:table:parameters:group:fav:count"), Some(1.0));
-    assert_eq!(count_of(&members), Some(1.0));
+    // Generation 3 keeps favorited parameters inside their own group on the Groups tab while
+    // collecting them on the dedicated Favorites tab.
+    assert_eq!(count_of("params:favorites:count"), Some(1.0));
+    assert_eq!(count_of(&members), Some(2.0));
     assert_eq!(count_of(&empty_members), Some(0.0));
     assert!(handle_at("param:span").is_some());
+    assert!(handle_at("param:favorite:tag").is_some());
 
     h.step(&json!({"click": {"handle": band}})).unwrap();
     h.frames(3);
@@ -175,7 +178,7 @@ fn grouped_parameters_keep_favorites_and_collapse_through_a_rename() {
     h.app.params.as_mut().unwrap().filter.clear();
     h.app.run("parameters.favorite", json!({"name": "tag", "favorite": false})).unwrap();
     h.frames(3);
-    assert_eq!(count_of("dialog:table:parameters:group:fav:count"), Some(0.0));
+    assert_eq!(count_of("params:favorites:count"), Some(0.0));
     assert_eq!(count_of(&members), Some(2.0));
 }
 

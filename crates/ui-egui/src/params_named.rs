@@ -15,7 +15,7 @@ pub(super) enum View {
 #[derive(Default)]
 pub(super) struct State {
     pub view: View,
-    restored: bool,
+    pub restored: bool,
     pub narrow: bool,
     pub header_width: f32,
     pub ranges: bool,
@@ -27,7 +27,6 @@ pub(super) struct State {
     pub selected_group: Option<String>,
     ordered_group: Option<String>,
     pub reveal_group: bool,
-    nudge_dismissed: bool,
     prefix: String,
     /// Original key expressions while the compact editor is open.
     pub compact: Option<BTreeMap<String, String>>,
@@ -43,6 +42,10 @@ fn view_id() -> egui::Id {
 
 pub(super) fn remembered_view(ctx: &egui::Context) -> View {
     if ctx.data_mut(|m| m.get_persisted::<bool>(view_id())).unwrap_or(false) { View::Dimensions } else { View::Named }
+}
+
+pub(super) fn remember_view(ctx: &egui::Context, view: View) {
+    ctx.data_mut(|m| m.insert_persisted(view_id(), view == View::Dimensions));
 }
 
 pub(super) fn named(r: &Row) -> bool {
@@ -76,6 +79,9 @@ pub(super) fn listed(app: &mut SolveApp, d: &mut ParamsDialog) -> Arc<Vec<Row>> 
     if d.listed.as_ref().is_none_or(|(listed_key, _)| *listed_key != key) {
         if d.listed.as_ref().is_some_and(|((document, _), _)| *document != key.0) {
             d.bands.retain(|key, _| !key.starts_with("user-group:"));
+            d.workbench.reset_document();
+            d.redesign.selected.clear();
+            d.redesign.anchor = None;
             d.group_name = None;
             d.group_action = None;
             d.clear_add();
@@ -154,8 +160,10 @@ pub(super) fn column_order(d: &ParamsDialog) -> &'static [usize] {
         &[STAR, NAME, MEASURES, EXPRESSION, VALUE, ACTIONS]
     } else if d.redesign.narrow {
         &[STAR, NAME, EXPRESSION, VALUE, ACTIONS]
+    } else if d.workbench.wide {
+        &[STAR, params::KIND, NAME, EXPRESSION, VALUE, UNIT, COMMENT, USED, ACTIONS]
     } else {
-        &[STAR, NAME, EXPRESSION, VALUE, UNIT, COMMENT, USED, ACTIONS]
+        &[STAR, params::KIND, NAME, EXPRESSION, VALUE, UNIT, USED, ACTIONS]
     }
 }
 
@@ -170,6 +178,13 @@ pub(super) fn columns(name_floor: f32, unit_width: f32, order: &[usize]) -> Vec<
     }
     all.push(ui_kit::GridColumn::new("used_by", tr!("parameters.redesign.used_by"), 0.5, ui_kit::CellKind::Custom));
     all.push(ui_kit::GridColumn::new("measures", tr!("parameters.redesign.measures"), 1.5, ui_kit::CellKind::ReadOnly).flex());
+    if !order.contains(&MEASURES) {
+        let narrow = !order.contains(&UNIT);
+        all[EXPRESSION] = all[EXPRESSION].clone().min_content_width(if narrow { 82.0 } else { 116.0 });
+        all[VALUE] = all[VALUE].clone().min_content_width(if narrow { 48.0 } else { 64.0 });
+        all[USED] = all[USED].clone().min_content_width(54.0);
+    }
+    all.push(params::model::kind_column());
     order.iter().filter_map(|index| all.get(*index).cloned()).collect()
 }
 
@@ -188,133 +203,6 @@ pub(super) fn project_output(mut out: ui_kit::GridOutput, order: &[usize]) -> ui
         *c = col(*c);
     }
     out
-}
-
-pub(super) fn toolbar(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, all: &[Row]) {
-    // Prune against this revision before a header action can rename the selection.
-    d.redesign.selected.retain(|name| all.iter().any(|r| r.name == *name));
-    if !d.redesign.restored {
-        d.redesign.view = remembered_view(ui.ctx());
-        d.redesign.restored = true;
-    }
-    let filter = d.filter.to_ascii_lowercase();
-    let counts = all.iter().filter(|r| r.matches(&filter)).fold([0usize; 2], |mut counts, r| {
-        counts[usize::from(!named(r))] += 1;
-        counts
-    });
-    let mut selected = usize::from(d.redesign.view == View::Dimensions);
-    let changed = header(app, ui, d, all, &counts, &mut selected);
-    if changed && finish_view_edit(app, ui.ctx(), d, all) {
-        d.redesign.view = if selected == 0 { View::Named } else { View::Dimensions };
-        d.reset_scroll = true;
-        d.redesign.naming = None;
-        d.renaming = None;
-        d.redesign.selected.clear();
-        d.forget_grids(ui.ctx());
-    }
-    if d.redesign.view == View::Named {
-        let create = ui_kit::button(ui, tr!("cmd.parameters.group.create"), ui_kit::Button::Normal);
-        crate::scenario::publish_handle("params:user-group:create", create.rect.center());
-        if create.clicked() {
-            d.error = None;
-            d.group_name = Some(GroupNameDraft { id: None, name: String::new(), focus: true, parent: None, namespace: false });
-        }
-    }
-    ui.ctx().data_mut(|m| m.insert_persisted(view_id(), d.redesign.view == View::Dimensions));
-    crate::scenario::publish_count("params:named:count", counts[0] as f64);
-    crate::scenario::publish_count("params:dimensions:count", counts[1] as f64);
-    if d.redesign.view == View::Dimensions {
-        ui_kit::text(ui, tr!("parameters.redesign.dimensions_hint"), ui_kit::Text::Hint("dimensions_hint"));
-    } else if !d.redesign.nudge_dismissed {
-        let candidates: Vec<_> = all.iter().filter(|r| !named(r) && r.reader_features > 1).map(|r| r.name.as_str()).take(2).collect();
-        if !candidates.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                let text = tr!("parameters.redesign.nudge", names = &candidates.join(", "));
-                ui_kit::text(ui, &text, ui_kit::Text::Hint("naming_nudge"));
-                if ui_kit::button(ui, tr!("parameters.redesign.review"), ui_kit::Button::Normal).clicked() {
-                    d.redesign.view = View::Dimensions;
-                }
-                if ui_kit::button(ui, tr!("parameters.redesign.dismiss"), ui_kit::Button::Normal).clicked() {
-                    d.redesign.nudge_dismissed = true;
-                }
-            });
-        }
-    }
-}
-
-fn header(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, all: &[Row], counts: &[usize], selected: &mut usize) -> bool {
-    let labels = [tr!("parameters.redesign.named"), tr!("parameters.redesign.dimensions")];
-    ui.horizontal(|ui| {
-        let t = solidcraft_theme::Tokens::get();
-        ui.spacing_mut().item_spacing.x = t.space_6;
-        let narrow = ui.available_width() < t.control_height * 20.0;
-        let pages = ui_kit::PageSwitch::new("parameter_pages", &labels).counts(counts).targets(&["params:view:named", "params:view:dimensions"]);
-        let actions = [
-            ("parameters.redesign.export_json", "export_tray", "json"),
-            ("parameters.redesign.export_csv", "export_tray", "csv"),
-            ("parameters.redesign.import", "import_tray", ""),
-        ];
-        let search_width = if narrow { t.space_24 * 5.0 + t.space_10 } else { t.space_24 * 8.0 + t.space_8 };
-        let labelled_width: f32 = actions.iter().map(|(label, icon, _)| ui_kit::icon_label_width(ui, tr(label), Some(icon), false)).sum();
-        let gaps = t.space_6 * 6.0 + t.form_close_size;
-        let natural_page_width = pages.width(ui);
-        let header_width = natural_page_width + labelled_width + t.space_24 * 8.0 + t.space_8 + gaps;
-        if d.redesign.header_width != header_width {
-            d.redesign.header_width = header_width;
-            ui.ctx().request_repaint();
-        }
-        let icons_only = narrow || natural_page_width + labelled_width + search_width + gaps > ui.available_width();
-        let actions_width = if icons_only { t.control_height * actions.len() as f32 } else { labelled_width };
-        let page_width = natural_page_width.min((ui.available_width() - search_width - actions_width - gaps).max(t.space_24 * 3.0));
-        let changed = ui.allocate_ui(egui::vec2(page_width, t.control_height + t.space_2), |ui| pages.show(ui, selected)).inner;
-        let more = ui_kit::compact_button(ui, "…", tr!("parameters.redesign.actions"), true, false);
-        crate::scenario::publish_target("params:header:actions", more.rect);
-        ui_kit::Container::new(ui.ctx(), ui_kit::Surface::Popup).menu(&more).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(
-            |ui| {
-                let ranges = ui_kit::checkbox(ui, tr!("parameters.redesign.cell_ranges"), &mut d.redesign.ranges);
-                crate::scenario::publish_target("params:cell_ranges", ranges.rect);
-                if ranges.changed() {
-                    d.forget_grids(ui.ctx());
-                }
-                group_checkbox(app, ui);
-                if d.redesign.selected.len() >= 2 {
-                    ui_kit::divider(ui, "bulk_naming");
-                    let selected: Vec<_> = all.iter().filter(|r| d.redesign.selected.contains(&r.name)).collect();
-                    name_prefix(app, ui, d, &selected);
-                }
-            },
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = t.space_6;
-            ui.allocate_ui(egui::vec2(search_width, t.control_height), |ui| {
-                let id = ui.make_persistent_id("parameter_filter");
-                let response = ui_kit::search_field(ui, id, &mut d.filter, solidcraft_ui_text::tr_label("Filter"));
-                crate::scenario::publish_target("dialog:Filter", response.rect);
-            });
-            for (label, icon, ext) in actions {
-                let label = tr(label);
-                let response = if icons_only {
-                    let (rect, _) = ui.allocate_exact_size(egui::vec2(t.control_height, t.control_height), egui::Sense::hover());
-                    ui_kit::icon_button_at(ui, rect, icon, label)
-                } else {
-                    ui_kit::icon_label_button(ui, label, icon, true, false)
-                };
-                let key = if ext.is_empty() { "params:import".to_owned() } else { format!("params:export_{ext}") };
-                crate::scenario::publish_target(&key, response.rect);
-                // The icon-only button brings its own tooltip: a second one would stack (#26709).
-                let response = if icons_only { response } else { response.backing_on_hover_text(label) };
-                if response.clicked() {
-                    if ext.is_empty() {
-                        app.pick_open_command("parameters.import", json!({}), IMPORT_TYPES);
-                    } else {
-                        app.pick_save_command(&format!("parameters.{ext}"), &[ext], "parameters.export", json!({"format":ext}));
-                    }
-                }
-            }
-        });
-        changed
-    })
-    .inner
 }
 
 /// Switching tables blurs the previous grid. Commit live fields first; held fields stay held.
@@ -421,8 +309,8 @@ pub(super) fn suggestions(r: &Row) -> Vec<String> {
     [measure.clone(), format!("{group}_{measure}")].into_iter().filter(|s| !s.is_empty()).map(|s| s.chars().take(64).collect()).collect()
 }
 
-pub(super) fn name_editor(app: &SolveApp, ui: &mut egui::Ui, r: &Row, id: egui::Id, text: &mut String) -> ui_kit::CellEditor {
-    let problem = validate_name(app, &r.name, text, !named(r)).err();
+pub(super) fn name_editor(app: &SolveApp, ui: &mut egui::Ui, r: &Row, id: egui::Id, text: &mut String, sheet: &params::State) -> ui_kit::CellEditor {
+    let problem = validate_name(app, &r.name, &sheet.initial_name(&r.name, text), !named(r)).err();
     let response = ui_kit::cell_editor(ui, id, text, "Name", problem.is_some());
     if !named(r) && response.has_focus() {
         let suggestions = suggestions(r);
@@ -473,6 +361,18 @@ pub(super) fn reconcile_renamed_drafts(app: &SolveApp, d: &mut ParamsDialog, pai
         return;
     }
     let mapping: BTreeMap<&str, &str> = pairs.iter().map(|(old, new)| (old.as_str(), new.as_str())).collect();
+    for slot in [&mut d.workbench.inspected, &mut d.workbench.focus_created, &mut d.workbench.naming_created, &mut d.workbench.scroll_to_param] {
+        if let Some(old) = slot.as_deref()
+            && let Some(new) = mapping.get(old)
+        {
+            *slot = Some((*new).to_owned());
+        }
+    }
+    if let Some((name, ..)) = &mut d.workbench.slider
+        && let Some(new) = mapping.get(name.as_str())
+    {
+        *name = (*new).to_owned();
+    }
     rekey_map(&mut d.editing, &mapping);
     rekey_map(&mut d.comments, &mapping);
     rekey_map(&mut d.applying, &mapping);
@@ -677,6 +577,7 @@ pub(super) fn row_menu(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDial
     if r.source != "user" {
         items.push(ui_kit::Item::action("demote", tr!("parameters.redesign.demote"), "rename"));
     } else {
+        items.push(ui_kit::Item::action("duplicate", tr!("parameters.actions.duplicate"), "copy"));
         items.push(ui_kit::Item::action("delete", solidcraft_ui_text::tr_label("Delete"), "delete"));
         if !d.redesign.narrow && !d.user_groups.is_empty() && (response.clicked() || ui_kit::Menu::response_is_open(&response)) {
             items.push(group_destinations(d, r));
@@ -755,6 +656,7 @@ pub(super) fn row_menu(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDial
         match picked.id.as_str() {
             "show_model" => show_feature(app, &r.group),
             "demote" => d.redesign.demote = Some(r.name.clone()),
+            "duplicate" => params::actions::duplicate_parameter(app, d, r),
             "delete" => d.error = app.run("parameters.delete", json!({"name":r.name})).err(),
             "before" | "after" => {
                 if let Some(params) = picked.params {
@@ -809,66 +711,13 @@ fn group_destinations(d: &ParamsDialog, row: &Row) -> ui_kit::Item {
     ui_kit::Item::submenu("parameter-groups", tr!("cmd.parameters.group.assign"), "folder", groups)
 }
 
-pub(super) fn group_menu(d: &mut ParamsDialog, response: &egui::Response, id: u64) {
-    if !ui_kit::Menu::context_active(response) {
-        return;
-    }
-    let Some(current) = d.user_groups.iter().find(|g| g.id == id) else { return };
-    let mut excluded = BTreeSet::from([id]);
-    let destination = |parent: Option<u64>, label: &str| {
-        let mut item = ui_kit::Item::action(&format!("parent:{}", parent.unwrap_or_default()), label, "folder");
-        item.params = Some(json!({"group":id, "name":current.name, "parent":parent}));
-        item.on_if(parent != current.parent)
-    };
-    let mut places = vec![destination(None, tr!("parameters.hierarchy.root"))];
-    for group in &d.user_groups {
-        if group.parent.is_some_and(|p| excluded.contains(&p)) {
-            excluded.insert(group.id);
-        } else if group.namespace == current.namespace
-            && group.id != id
-            && let Some(path) = d.group_paths.get(&group.id)
-        {
-            places.push(destination(Some(group.id), path));
-        }
-    }
-    let items = [
-        ui_kit::Item::action("child", tr!("parameters.hierarchy.child"), "folder"),
-        ui_kit::Item::action("rename", tr!("cmd.parameters.group.rename"), "rename"),
-        ui_kit::Item::submenu("parent", tr!("parameters.hierarchy.move"), "folder", places),
-        ui_kit::Item::action("delete", tr!("cmd.parameters.group.delete"), "delete"),
-    ];
-    let picked = {
-        // User group names and already resolved captions must remain literal.
-        let _names = solidcraft_ui_text::resolved_labels();
-        ui_kit::Menu::context_items(response, &items)
-    };
-    if let Some(picked) = picked {
-        match picked.id.as_str() {
-            "rename" | "child" => {
-                d.error = None;
-                let child = picked.id == "child";
-                d.group_name = Some(GroupNameDraft {
-                    id: (!child).then_some(id),
-                    name: if child { String::new() } else { current.name.clone() },
-                    parent: if child { Some(id) } else { current.parent },
-                    namespace: current.namespace,
-                    focus: true,
-                });
-            }
-            "delete" => d.group_action = Some(("parameters.group.delete", json!({"group": id}))),
-            key if key.starts_with("parent:") => {
-                if let Some(params) = picked.params {
-                    d.group_action = Some(("parameters.group.rename", params));
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
 /// Keep held edits and the current selection attached to their parameter
 /// across a whole subtree rename, including a change of parent.
 pub(super) fn run_group_action(app: &mut SolveApp, d: &mut ParamsDialog, all: &[Row], command: &str, params: Value) {
+    if command == "__quick_add__" {
+        params::actions::quick_add(app, d, params["group"].as_u64());
+        return;
+    }
     if command == "parameters.group.delete" && d.adding && d.new_group.is_some() && params["group"].as_u64() == d.new_group && has_draft(d) {
         refuse_add(app, d, tr!("parameters.hierarchy.finish_draft").to_owned());
         return;
@@ -923,11 +772,17 @@ pub(super) fn run_group_action(app: &mut SolveApp, d: &mut ParamsDialog, all: &[
 }
 
 pub(super) struct GroupNameDraft {
-    id: Option<u64>,
-    parent: Option<u64>,
-    namespace: bool,
-    name: String,
-    focus: bool,
+    pub(super) id: Option<u64>,
+    pub(super) parent: Option<u64>,
+    pub(super) namespace: bool,
+    pub(super) name: String,
+    pub(super) focus: bool,
+    pub(super) impact: Option<(usize, usize)>,
+}
+
+pub(super) fn new_group(d: &mut ParamsDialog) {
+    d.error = None;
+    d.group_name = Some(GroupNameDraft { id: None, name: String::new(), focus: true, parent: None, namespace: false, impact: None });
 }
 
 pub(super) fn edit_group_name(ctx: &egui::Context, d: &mut ParamsDialog) {
@@ -952,6 +807,14 @@ pub(super) fn edit_group_name(ctx: &egui::Context, d: &mut ParamsDialog) {
                 let name = if draft.name.trim().is_empty() { "servo" } else { draft.name.trim() };
                 let example = format!("{parent}{name}.width");
                 ui_kit::text(ui, &example, ui_kit::Text::Hint("parameter_path"));
+                if let Some((params, refs)) = draft.impact
+                    && params > 0
+                {
+                    let p_s = params.to_string();
+                    let r_s = refs.to_string();
+                    let note = tr!("parameters.tree.rename_impact", params = &p_s, refs = &r_s);
+                    ui_kit::text(ui, &note, ui_kit::Text::Hint("parameter_rename_impact"));
+                }
             }
             if let Some(error) = &d.error {
                 ui_kit::text(ui, error, ui_kit::Text::Error("parameter_group_error"));
@@ -1012,7 +875,7 @@ pub(super) fn confirm_demote(app: &mut SolveApp, ctx: &egui::Context, d: &mut Pa
     }
 }
 
-pub(super) fn select_row(ui: &egui::Ui, d: &mut ParamsDialog, rows: &[&Row], row: usize, response: &egui::Response) {
+pub(super) fn select_row(ui: &egui::Ui, d: &mut ParamsDialog, rows: &[&Row], row: usize, response: &egui::Response, defer_inspect: bool) {
     let Some(r) = rows.get(row) else { return };
     if response.clicked() {
         let modifiers = ui.input(|i| i.modifiers);
@@ -1035,6 +898,26 @@ pub(super) fn select_row(ui: &egui::Ui, d: &mut ParamsDialog, rows: &[&Row], row
             }
             d.redesign.anchor = Some(r.name.clone());
         }
+        if d.redesign.ranges {
+            d.workbench.inspected = None;
+            d.workbench.pending_inspect = None;
+            return;
+        }
+        let next_inspected = d.redesign.selected.contains(&r.name).then(|| r.name.clone());
+        if defer_inspect && d.workbench.inspected.is_none() && d.workbench.inspector_enabled {
+            if let Some(name) = next_inspected {
+                d.workbench.pending_inspect = Some((name, ui.ctx().cumulative_frame_nr() + 3));
+                ui.ctx().request_repaint();
+            } else {
+                d.workbench.pending_inspect = None;
+            }
+        } else {
+            if next_inspected != d.workbench.inspected {
+                d.workbench.tag_input.clear();
+            }
+            d.workbench.inspected = next_inspected;
+            d.workbench.pending_inspect = None;
+        }
     }
 }
 
@@ -1042,8 +925,8 @@ pub(super) fn select_row(ui: &egui::Ui, d: &mut ParamsDialog, rows: &[&Row], row
 fn selection_order(d: &ParamsDialog) -> Vec<String> {
     let Some((_, all)) = &d.listed else { return Vec::new() };
     let filter = d.filter.to_ascii_lowercase();
-    let visible: Vec<_> = all.iter().filter(|r| r.matches(&filter)).collect();
-    let mut sections = sections(&visible, d.sort);
+    let visible: Vec<_> = all.iter().filter(|r| params::model::matches_row(d, r)).collect();
+    let mut sections = params::model::filtered_sections(&visible, d);
     if d.redesign.view == View::Named {
         return visible_bands(d, &sections)
             .into_iter()
@@ -1107,7 +990,7 @@ pub(super) fn bulk(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, 
     }
 }
 
-fn name_prefix(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, selected: &[&Row]) {
+pub(super) fn name_prefix(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, selected: &[&Row]) {
     let id = ui.make_persistent_id("name_prefix");
     let field = ui_kit::cell_editor(ui, id, &mut d.redesign.prefix, tr!("parameters.redesign.prefix"), false);
     crate::scenario::publish_target("params:name_prefix", field.rect);
@@ -1181,7 +1064,7 @@ pub(super) fn states(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog
             d.redesign.toast = None;
         }
     }
-    if d.redesign.view == View::Named {
+    if d.redesign.view == View::Named && (d.workbench.favorites || all.iter().any(|r| named(r) && r.favorite)) {
         let toggle = ui_kit::button(ui, tr!("parameters.redesign.compact"), ui_kit::Button::Normal);
         crate::scenario::publish_target("params:key:toggle", toggle.rect);
         if toggle.clicked() {
@@ -1265,7 +1148,7 @@ fn compact(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, all: &[R
     d.redesign.compact = Some(originals);
 }
 
-fn edit_cell(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialog, r: &Row, salt: &str, col: usize, text: String) {
+pub(super) fn edit_cell(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialog, r: &Row, salt: &str, col: usize, text: String) {
     let edit = ui_kit::Edit::Set { row: ui_kit::RowRef::Existing(r.name.clone()), col, text };
     apply_grid(app, ctx, d, &[r], salt, ui_kit::GridOutput { edits: vec![edit], ..Default::default() });
 }

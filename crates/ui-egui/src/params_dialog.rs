@@ -24,6 +24,8 @@ use solidcraft_engine::doc::expr;
 use crate::SolveApp;
 use crate::ui_kit;
 
+#[path = "params/mod.rs"]
+mod params;
 #[path = "params_named.rs"]
 mod redesign;
 
@@ -50,6 +52,7 @@ const UNITS: [&str; expr::UNITS.len() + 2] = {
 #[derive(Default)]
 pub struct ParamsDialog {
     redesign: redesign::State,
+    workbench: params::State,
     pub filter: String,
     /// The order by name inside each band (#8563), remembered across openings.
     pub(crate) sort: ui_kit::Sort,
@@ -184,6 +187,10 @@ struct Row {
     reader_features: usize,
     /// A text parameter's text.
     text: Option<String>,
+    /// Set when the saved text parameter is an expression, even if its value looks literal.
+    built_text: bool,
+    /// Document-wide classification tags assigned to this parameter.
+    tags: Vec<String>,
     /// Read-only evaluated parameter (e.g. driven sketch dimension, #14426).
     read_only: bool,
     /// A driven dimension placed without a name (#25214): its sketch feature's id and its
@@ -196,6 +203,7 @@ impl Row {
     /// comment or group. The expression lets a parameter's name find every one that uses it
     /// (#9706). The name also matches by the starts of its words, in order: `toodia` finds
     /// `tooth_outward_flange_diameter` (#11978).
+    #[cfg(test)]
     fn matches(&self, filter: &str) -> bool {
         filter.is_empty()
             || [&self.name, &self.expression, &self.comment, &self.group, &self.measures]
@@ -211,7 +219,7 @@ fn rows(app: &mut SolveApp) -> Vec<Row> {
 }
 
 fn read_rows(app: &mut SolveApp, include_groups: bool) -> (Vec<Row>, Vec<solidcraft_engine::doc::UserParameterGroup>) {
-    let mut list = app.session.execute("parameters.list", &json!({"include_user_groups": include_groups})).unwrap_or_default();
+    let mut list = app.session.execute("parameters.list", &json!({"include_user_groups": include_groups, "include_tags": true})).unwrap_or_default();
     let groups = list.get_mut("user_groups").and_then(|value| serde_json::from_value(value.take()).ok()).unwrap_or_default();
     // Sketch dimension parameters: the sketch that owns each.
     let mut owner: std::collections::BTreeMap<String, String> = Default::default();
@@ -238,6 +246,7 @@ fn read_rows(app: &mut SolveApp, include_groups: bool) -> (Vec<Row>, Vec<solidcr
         component_of.insert(f.name.as_str(), shown_component(&doc.components, f.component));
     }
     let unnamed = unnamed_driven_rows(&app.session.doc, &component_of);
+    let built_text: std::collections::HashSet<_> = doc.text_params.iter().filter(|p| p.built).map(|p| p.name.as_str()).collect();
     let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
     let rows = list["parameters"]
         .as_array()
@@ -266,6 +275,8 @@ fn read_rows(app: &mut SolveApp, include_groups: bool) -> (Vec<Row>, Vec<solidcr
                 comment: s(r, "comment"),
                 favorite: r.get("favorite").and_then(Value::as_bool).unwrap_or(false),
                 text: r.get("text").and_then(Value::as_str).map(str::to_string),
+                built_text: built_text.contains(name.as_str()),
+                tags: r.get("tags").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect(),
                 read_only: r.get("read_only").and_then(Value::as_bool).unwrap_or(false),
                 unnamed: None,
                 source,
@@ -503,19 +514,28 @@ pub(crate) fn close(app: &mut SolveApp) {
 pub(crate) fn cancel_on_escape(app: &mut SolveApp, ctx: &egui::Context) -> bool {
     if !app.home.open
         && let Some(d) = app.params.as_mut()
-        && (d.group_name.is_some() || d.redesign.naming.is_some() || d.redesign.demote.is_some())
+        && (d.group_name.is_some() || d.workbench.has_modal() || d.redesign.naming.is_some() || d.redesign.demote.is_some())
         && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
     {
-        if d.group_name.take().is_some() {
-            d.group_action = None;
-        }
-        d.redesign.naming = None;
-        d.redesign.demote = None;
-        d.renaming = None;
-        d.error = None;
-        d.notice = None;
-        for salt in &d.grids {
-            ui_kit::Grid::forget(ctx, grid_state(d, salt));
+        if d.workbench.pending_import.take().is_some() {
+            d.error = None;
+            d.notice = Some(tr!("parameters.import.cancelled").to_owned());
+        } else if d.workbench.manage_tags_open {
+            d.workbench.manage_tags_open = false;
+            d.workbench.manage_tags_rename = None;
+            d.error = None;
+        } else {
+            if d.group_name.take().is_some() {
+                d.group_action = None;
+            }
+            d.redesign.naming = None;
+            d.redesign.demote = None;
+            d.renaming = None;
+            d.error = None;
+            d.notice = None;
+            for salt in &d.grids {
+                ui_kit::Grid::forget(ctx, grid_state(d, salt));
+            }
         }
         ctx.input_mut(|i| i.raw.events.retain(|e| !matches!(e, egui::Event::Key { key: egui::Key::Escape, .. })));
         app.esc_handled = true;
@@ -557,16 +577,22 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     // The shortcut handler defers Escape to the top modal when viewport
     // status is enabled. Give the prompt the same cancellation path here.
-    if app.params.as_ref().is_some_and(|d| d.group_name.is_some()) {
+    if app.params.as_ref().is_some_and(|d| d.group_name.is_some() || d.workbench.has_modal()) {
         cancel_on_escape(app, ctx);
     }
     let Some(mut d) = app.params.take() else { return };
     forget_refused_add(app, &mut d);
     d.sort = ctx.data_mut(|m| m.get_persisted(sort_id())).unwrap_or_default();
     let sort = d.sort;
-    // The modal owns Enter before the underlying parameter table consumes it.
+    let all = redesign::listed(app, &mut d);
+    let rev_key = (app.session.document_id.clone(), app.session.model_revision());
+    d.workbench.index.ensure(&rev_key, &all, &d.group_paths, &d.filter, d.workbench.chip, &d.workbench.tag_filters, d.workbench.tag_match_all);
+    // Top modals own Enter and dialog:ok/cancel handles before the underlying parameter table runs.
     redesign::edit_group_name(ctx, &mut d);
-    let group_modal = d.group_name.is_some().then(|| ["dialog:ok", "dialog:cancel", "dialog:close"].map(|id| (id, crate::scenario::rect_of(id))));
+    params::import_flow::confirm_import_modal(app, ctx, &mut d);
+    params::tags_ui::manage_modal(app, ctx, &mut d);
+    let top_modal_active = d.group_name.is_some() || d.workbench.has_modal();
+    let top_modal = top_modal_active.then(|| ["dialog:ok", "dialog:cancel", "dialog:close"].map(|id| (id, crate::scenario::rect_of(id))));
     ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
     let viewport = crate::agent_chat::tool_space(app, crate::shell::content_rect(app, app.viewport.rect.unwrap_or_else(|| ctx.content_rect())));
     if !viewport.is_finite() || !viewport.is_positive() {
@@ -574,9 +600,12 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     let side = crate::frame::Side::Right;
-    let (_, docked) = crate::shell::floating_editor_anchor(app, ctx);
+    let (_, mut docked) = crate::shell::floating_editor_anchor(app, ctx);
     let moved = crate::frame::dock_offset(ctx, "PARAMETERS");
     let drag_bounds = crate::shell::tool_drag_rect(app, viewport);
+    let t = solidcraft_theme::Tokens::get();
+    // Reclaim the compass gap on short displays so the tree-table and inspector have comfortable room.
+    docked.y = docked.y.min((drag_bounds.bottom() - t.control_height * 20.0).max(viewport.top()));
     let anchor = crate::frame::offset_anchor(docked, moved, drag_bounds, side);
     let title = solidcraft_ui_text::tr_label("Parameters");
     let panel = ui_kit::Panel::new(
@@ -597,12 +626,33 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // A width or body height the user dragged the card to replaces that default; each axis stays
     // automatic until the user drags it (review of #13422).
     let (chosen_width, chosen_height) = (SIZE.width(ctx), SIZE.height(ctx));
-    let t = solidcraft_theme::Tokens::get();
-    let default_width = (t.form_card_width * 3.0).max(d.redesign.header_width + t.space_12 * 2.0 + t.space_16);
+    // Resolve deferred `Name`-click inspector activation once the double-click window passes.
+    if d.renaming.is_some() || d.redesign.ranges {
+        d.workbench.pending_inspect = None;
+    } else if let Some((name, ready_frame)) = d.workbench.pending_inspect.clone() {
+        if !d.redesign.selected.contains(&name) {
+            d.workbench.pending_inspect = None;
+        } else if ctx.cumulative_frame_nr() >= ready_frame {
+            if d.workbench.inspected.as_deref() != Some(name.as_str()) {
+                d.workbench.tag_input.clear();
+            }
+            d.workbench.inspected = Some(name);
+            d.workbench.pending_inspect = None;
+        } else {
+            ctx.request_repaint();
+        }
+    }
+    if d.redesign.ranges {
+        d.workbench.inspected = None;
+    }
+    let default_width = params::DEFAULT_WIDTH;
     let width = chosen_width.map_or(default_width, |w| w.max(crate::frame::DIALOG_MIN_W));
-    let panel = panel.body_height(chosen_height);
+    let inspector_showing = d.workbench.inspector_enabled
+        && d.redesign.compact.is_none()
+        && d.workbench.inspected.as_ref().is_some_and(|n| all.iter().any(|r| r.name == *n));
+    let default_height = if inspector_showing { Some(t.control_height * 18.0) } else { None };
+    let panel = panel.body_height(chosen_height.or(default_height));
     let panel = panel.width(width.min((docked.x - drag_bounds.left()).max(crate::frame::DIALOG_MIN_W)));
-    let all = redesign::listed(app, &mut d);
     let mut outcome = (false, ui_kit::Action::None);
     let live = app.preferences.parameters_apply_live;
     let mut live_choice = live;
@@ -623,15 +673,24 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             false,
             !all.iter().any(|r| r.error.is_some()),
             |ui| {
-                redesign::toolbar(app, ui, &mut d, &all);
+                params::tree_presenter::toolbar(app, ui, &mut d, &all);
                 if let Some(error) = d.banner() {
                     ui_kit::text(ui, error, ui_kit::Text::Error("parameters_error"));
                 }
                 if let Some(notice) = &d.notice {
                     ui_kit::text(ui, notice, ui_kit::Text::Hint("parameters_notice"));
                 }
-                let filter = d.filter.to_ascii_lowercase();
-                let visible: Vec<_> = all.iter().filter(|r| r.matches(&filter)).collect();
+                d.workbench.index.ensure(
+                    &rev_key,
+                    &all,
+                    &d.group_paths,
+                    &d.filter,
+                    d.workbench.chip,
+                    &d.workbench.tag_filters,
+                    d.workbench.tag_match_all,
+                );
+                let visible = d.workbench.index.visible_rows(&all);
+                params::actions::handle_keyboard_shortcuts(app, ui, &mut d, &visible);
                 // One Name-column floor for every table in this dialog so Favorites, User and
                 // Model sections stay lined up when only some lists hold a long name (#8551 review).
                 let name_floor = visible
@@ -639,9 +698,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     .map(|r| ui_kit::ContentWidth::name(ui, &r.name))
                     .fold(solidcraft_theme::Tokens::get().form_label_width, f32::max)
                     .min(solidcraft_theme::Tokens::get().form_card_width);
-                let mut sections = sections(&visible, d.sort);
+                let mut sections = params::model::filtered_sections(&visible, &d);
                 redesign::follow_selection(app, &mut d, &mut sections);
-                table(app, ui, &mut d, &sections, name_floor, &all);
+                params::tree_presenter::body(app, ui, &mut d, &sections, name_floor, &all);
                 redesign::states(app, ui, &mut d, &all, &visible);
                 ui_kit::ComputeStatus { text: None, busy: false, applying: false }
             },
@@ -681,8 +740,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     if let Some(rect) = crate::scenario::rect_of("dialog:header") {
         crate::scenario::publish_handle("params:title", rect.center());
     }
-    if let Some(modal) = group_modal
-        && d.group_name.is_some()
+    if let Some(modal) = top_modal
+        && (d.group_name.is_some() || d.workbench.has_modal())
     {
         for (id, rect) in modal {
             if let Some(rect) = rect {
@@ -945,6 +1004,7 @@ impl ui_kit::GridSource for ParamGrid<'_> {
             STAR => Cow::Borrowed(if r.favorite { "★" } else { "" }),
             NAME if r.unnamed.is_some() => Cow::Borrowed(""),
             NAME => Cow::Borrowed(&r.name),
+            params::KIND => Cow::Borrowed(params::model::kind_text(r)),
             UNIT => Cow::Borrowed(unit_label(&r.unit)),
             EXPRESSION => Cow::Borrowed(self.expression(r)),
             VALUE => Cow::Owned(self.shown(r).0),
@@ -1004,6 +1064,7 @@ impl ui_kit::GridSource for ParamGrid<'_> {
         let rows = self.rows;
         let r = *rows.get(row)?;
         match col {
+            params::KIND => Some(params::model::draw_kind(ui, r)),
             STAR => Some(
                 ui.horizontal(|ui| {
                     let star = if r.favorite { "★" } else { "☆" };
@@ -1095,7 +1156,7 @@ impl ui_kit::GridSource for ParamGrid<'_> {
                 self.d.previewing |= self.d.preview.as_ref().is_some_and(|(name, _)| *name == r.name);
                 ui_kit::CellEditor { response, taken }
             }
-            NAME => redesign::name_editor(self.app, ui, &r, id, text),
+            NAME => redesign::name_editor(self.app, ui, &r, id, text, &self.d.workbench),
             _ => {
                 let request = egui::Id::unique(("sc_parameter_comment_expand", self.d.opening, self.salt, &r.name));
                 if ui.data_mut(|data| data.remove_temp::<bool>(request)).unwrap_or(false) {
@@ -1112,13 +1173,19 @@ impl ui_kit::GridSource for ParamGrid<'_> {
 
     fn drawn(&mut self, ui: &egui::Ui, row: usize, col: usize, response: &egui::Response, editing: bool) {
         let col = self.column(col);
-        let Some(r) = self.row(row) else { return };
+        let Some(&r) = self.rows.get(row) else { return };
         // The handles the scenarios click, as when every cell was an open box.
         match col {
             EXPRESSION => {
                 crate::scenario::publish_target_as(&format!("param:{}", r.name), &format!("param:{}", r.name), response.rect);
-                if self.salt == "fav" {
+                if self.salt == "fav" || r.favorite {
                     crate::scenario::publish_handle(&format!("param:favorite:{}", r.name), response.rect.center());
+                }
+            }
+            NAME => {
+                if self.d.workbench.scroll_to_param.as_deref() == Some(r.name.as_str()) {
+                    ui.scroll_to_rect(response.rect, Some(egui::Align::Center));
+                    self.d.workbench.scroll_to_param = None;
                 }
             }
             COMMENT => crate::scenario::publish_handle(&format!("param:comment:{}", r.name), response.rect.center()),
@@ -1132,8 +1199,8 @@ impl ui_kit::GridSource for ParamGrid<'_> {
                 response.dnd_set_drag_payload(ParameterDrag { grid: grid_state(self.d, self.salt), name: r.name.clone() });
             }
         }
-        if matches!(col, NAME | VALUE) && !editing {
-            redesign::select_row(ui, self.d, self.rows, row, response);
+        if matches!(col, NAME | VALUE | params::KIND) && !editing {
+            redesign::select_row(ui, self.d, self.rows, row, response, col == NAME);
         }
     }
 
@@ -1141,7 +1208,7 @@ impl ui_kit::GridSource for ParamGrid<'_> {
         self.row(row).is_some_and(|r| self.d.redesign.selected.contains(&r.name))
     }
     fn row_drawn(&mut self, ui: &egui::Ui, row: usize, response: &egui::Response) {
-        redesign::select_row(ui, self.d, self.rows, row, response);
+        redesign::select_row(ui, self.d, self.rows, row, response, false);
         self.drop_on_row(ui, row, response);
     }
 }
@@ -1210,16 +1277,7 @@ fn named_bands<'a>(sections: &Sections<'a>, groups: &[solidcraft_engine::doc::Us
 
 /// Drawing and Shift-selection must omit exactly the same descendants.
 fn visible_bands<'a>(d: &ParamsDialog, sections: &Sections<'a>) -> Vec<NamedBand<'a>> {
-    let mut closed = None;
-    let mut bands = named_bands(sections, &d.user_groups, !d.filter.is_empty());
-    bands.retain(|band| {
-        if closed.is_some_and(|depth| band.depth > depth) {
-            return false;
-        }
-        closed = (d.bands.get(&band.key) == Some(&false)).then_some(band.depth);
-        true
-    });
-    bands
+    params::tree_presenter::bands(d, sections)
 }
 
 /// One shared card and header; each band keeps the upstream grid's editing and virtualization.
@@ -1233,10 +1291,11 @@ fn table(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, sections: 
     let t = solidcraft_theme::Tokens::get();
     let units: Vec<_> = UNITS.iter().map(|unit| unit_label(unit)).collect();
     let unit_width = ui_kit::ContentWidth::dropdown(ui, &units).max(t.space_24 * 3.0 + t.space_6);
-    d.redesign.narrow = ui.available_width() < 560.0;
+    d.redesign.narrow = ui.available_width() < params::layout::NARROW_TABLE_WIDTH;
+    d.workbench.wide = ui.available_width() >= params::layout::TABLE_COMMENT_MIN_WIDTH;
     let cols = redesign::column_order(d);
     let columns = redesign::columns(name_floor, unit_width, cols);
-    let column_state = columns_id().with((d.redesign.view == redesign::View::Dimensions, d.redesign.narrow));
+    let column_state = columns_id().with(("gen3", d.redesign.view == redesign::View::Dimensions, d.redesign.narrow, d.workbench.wide));
     let manual: Vec<Option<f32>> = ui.ctx().data_mut(|m| m.get_persisted(column_state)).unwrap_or_default();
     let layout: Vec<_> = columns.iter().enumerate().map(|(i, c)| c.layout(manual.get(i).copied().flatten())).collect();
     ui_kit::table_custom(ui, "parameters", &layout, tr!("manage.empty"), |ui, table| {
@@ -1289,8 +1348,14 @@ fn band_at(
     columns: &[ui_kit::GridColumn],
     depth: usize,
 ) {
-    let open = d.bands.entry(salt.to_owned()).or_insert(!salt.starts_with("model:") || !d.filter.is_empty());
-    let response = table.group(ui, salt, &format!("{}{label}", INDENT.repeat(depth)), rows.len(), open);
+    let group = group_id(salt);
+    let (response, show_rows) = if let Some(id) = group {
+        params::tree_presenter::draw_user_group_band(app, ui, table, d, salt, label, rows, depth, id)
+    } else {
+        let open = d.bands.entry(salt.to_owned()).or_insert(!salt.starts_with("model:") || !d.filter.is_empty());
+        let response = table.group(ui, salt, &format!("{}{label}", INDENT.repeat(depth)), rows.len(), open);
+        (response, *open)
+    };
     if salt.starts_with("model:") && d.redesign.reveal_group && d.redesign.selected_group.as_deref() == salt.strip_prefix("model:") {
         table.reveal_row(response.rect);
         d.redesign.reveal_group = false;
@@ -1303,12 +1368,6 @@ fn band_at(
     };
     crate::scenario::publish_target(&format!("dialog:section:{section}"), response.rect);
     crate::scenario::publish_count(&format!("dialog:table:parameters:group:{salt}:count"), rows.len() as f64);
-    let show_rows = *open;
-    let group = group_id(salt);
-    if let Some(id) = group {
-        crate::scenario::publish_handle(&format!("params:user-group:{id}"), response.rect.center());
-        redesign::group_menu(d, &response, id);
-    }
     if !show_rows {
         return;
     }
@@ -1317,6 +1376,24 @@ fn band_at(
     }
     // The band has a namespaced key, while the grid keeps its original agent-facing id.
     let salt = salt.strip_prefix("model:").unwrap_or(salt);
+    // Band-level vertical culling: skip building off-screen bands on 1,000-5,000 parameter sheets
+    // unless the band owns an active draft, rename, newly created leaf focus, or scroll target.
+    let has_active_target = (d.adding && d.new_group == group)
+        || d.renaming.is_some()
+        || d.typing.as_ref().is_some_and(|(s, ..)| s == salt)
+        || d.redesign.naming.as_ref().is_some_and(|(n, ..)| rows.iter().any(|r| r.name == *n))
+        || d.workbench.focus_created.as_ref().is_some_and(|n| rows.iter().any(|r| r.name == *n))
+        || d.workbench.scroll_to_param.as_ref().is_some_and(|n| rows.iter().any(|r| r.name == *n));
+    let est_rows = rows.len() + usize::from(d.redesign.view == redesign::View::Named && (salt == "user" || group.is_some()));
+    if !has_active_target && est_rows > 0 {
+        let top = ui.cursor().top();
+        let est_h = table.row_height() * est_rows as f32;
+        let clip = ui.clip_rect().expand(table.row_height() * 2.0);
+        if top > clip.bottom() || top + est_h < clip.top() {
+            table.skip_rows(ui, est_rows);
+            return;
+        }
+    }
     let right = ui.max_rect().right().min(ui.clip_rect().right());
     let state = grid_state(d, salt);
     if !d.grids.iter().any(|g| g == salt) {
@@ -1339,6 +1416,15 @@ fn band_at(
     {
         ui_kit::Grid::edit(ui.ctx(), state, &r.name, index, col, redesign::suggestions(r).into_iter().next().unwrap_or_default());
         *started = true;
+    }
+    if let Some(name) = &d.workbench.focus_created
+        && let Some((index, r)) = rows.iter().enumerate().find(|(_, r)| r.name == *name)
+        && let Some(col) = cols.iter().position(|c| *c == NAME)
+    {
+        let initial = r.name.rsplit('.').next().unwrap_or(&r.name);
+        ui_kit::Grid::edit(ui.ctx(), state, &r.name, index, col, initial.to_owned());
+        d.workbench.naming_created = Some(r.name.clone());
+        d.workbench.focus_created = None;
     }
     let mut grid = ParamGrid { app, d, rows, salt, columns, right, live, cols };
     let out = ui_kit::Grid::new(salt).state(state).show_in(ui, table, &mut grid, |ui, table, grid| {
@@ -1373,7 +1459,15 @@ fn band_at(
         d.focus_new = true;
     }
     let out = redesign::project_output(out, cols);
+    let finished = d
+        .workbench
+        .naming_created
+        .as_ref()
+        .is_some_and(|n| rows.iter().any(|r| r.name == *n) && !matches!(&out.editing, Some((name, NAME, _)) if name == n));
     apply_grid(app, ui.ctx(), d, rows, salt, out);
+    if finished {
+        d.workbench.naming_created = None;
+    }
 }
 
 /// Mirror the edit being typed into the dialog's drafts, then apply one gesture's edits as one
@@ -1401,7 +1495,7 @@ fn apply_grid(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialog, row
             d.comments.insert(name.clone(), text.clone());
         }
         Some((name, NAME, text)) => {
-            d.renaming = Some((name.clone(), text.clone()));
+            d.renaming = Some((name.clone(), d.workbench.initial_name(name, text)));
             d.rename_table = salt.to_owned();
             if d.redesign.naming.is_none() && find(name).is_some_and(|r| !redesign::named(r)) {
                 d.redesign.naming = Some((name.clone(), false, true));
@@ -1482,7 +1576,8 @@ fn apply_grid(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialog, row
                         comments.push(r.name.clone());
                     }
                     NAME => {
-                        let new = text.trim();
+                        let qualified = d.workbench.initial_name(&r.name, text);
+                        let new = qualified.trim();
                         if !new.is_empty() && new != r.name {
                             if let Some((feature, constraint)) = &r.unnamed {
                                 // No parameter exists yet: name the driven dimension itself (#25214).
@@ -2408,16 +2503,32 @@ mod tests {
     #[test]
     fn params_redesign_header_and_footer_match_the_reference_layout() {
         let mut h = redesign_model();
-        let page = crate::scenario::rect_of("params:view:named").unwrap();
+        let card = h.ctx.memory(|m| m.area_rect(egui::Id::unique("sc_params_dialog"))).unwrap();
+        assert!(card.width() <= 900.0, "default opening width must stay <= 900 pt: {card:?}");
+        let fav = crate::scenario::rect_of("params:view:favorites").unwrap();
+        let groups = crate::scenario::rect_of("params:view:groups").unwrap();
+        let dims = crate::scenario::rect_of("params:view:dimensions").unwrap();
+        let more = crate::scenario::rect_of("params:header:actions").unwrap();
         let filter = crate::scenario::rect_of("dialog:Filter").unwrap();
-        assert!((filter.width() - 200.0).abs() < 1.0, "{filter:?}");
-        assert!((filter.height() - 28.0).abs() < 1.0, "{filter:?}");
+        let type_filter = crate::scenario::rect_of("params:wb:type_filter").unwrap();
+        let inspector = crate::scenario::rect_of("params:wb:inspector_toggle").unwrap();
         let import = crate::scenario::rect_of("params:import").unwrap();
         let csv = crate::scenario::rect_of("params:export_csv").unwrap();
         let json = crate::scenario::rect_of("params:export_json").unwrap();
-        assert!(page.right() < import.left() && import.right() < csv.left() && csv.right() < json.left() && json.right() < filter.left());
-        for rect in [page, import, csv, json] {
-            assert!((rect.center().y - filter.center().y).abs() < 1.0);
+        assert!(
+            fav.right() <= groups.left()
+                && groups.right() <= dims.left()
+                && dims.right() < more.left()
+                && more.right() < filter.left()
+                && filter.right() < type_filter.left()
+                && type_filter.right() < inspector.left()
+                && inspector.right() < import.left()
+                && import.right() < csv.left()
+                && csv.right() < json.left()
+        );
+        for rect in [fav, groups, dims, more, type_filter, inspector, import, csv, json] {
+            assert!((rect.center().y - filter.center().y).abs() < 2.0, "{rect:?} vs {filter:?}");
+            assert!(card.contains_rect(rect), "{rect:?} clipped by {card:?}");
         }
         let check = crate::scenario::rect_of("params:apply_live").unwrap();
         let footer = crate::scenario::rect_of("dialog:footer").unwrap();
@@ -2427,17 +2538,6 @@ mod tests {
         assert!((check.center().y - ok.y).abs() < 1.0);
         assert!(crate::scenario::rect_of("dialog:hint:manage").is_none());
         assert!(!h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == hint(true))));
-        for (key, rect) in
-            [("parameters.redesign.import", import), ("parameters.redesign.export_csv", csv), ("parameters.redesign.export_json", json)]
-        {
-            assert!(!solidcraft_ui_text::tr_by_id(key).ends_with(['…', '.']));
-            assert!(
-                h.shapes.iter().any(
-                    |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == solidcraft_ui_text::tr_by_id(key) && rect.contains(t.pos))
-                ),
-                "{key} should have a visible label"
-            );
-        }
         h.step(&json!({"click":{"handle":"params:header:actions"}})).unwrap();
         h.frames(2);
         h.step(&json!({"click":{"handle":"params:cell_ranges"}})).unwrap();
@@ -4759,7 +4859,7 @@ mod tests {
         assert_eq!(shown(&h), 1, "the tooltip has it whole");
     }
 
-    /// #8551 review: a long name only in User cannot shift its Expression column relative to Favorites.
+    /// #8551 review: a long name in User cannot shift its Expression column relative to Favorites.
     #[test]
     fn parameter_bands_share_the_same_columns_and_have_distinct_row_keys() {
         let mut h = crate::scenario::Harness::new();
@@ -4772,9 +4872,12 @@ mod tests {
         let fav = crate::scenario::handle_at("param:favorite:w").unwrap();
         let named = crate::scenario::handle_at("param:Driver_MountHole_to_Cover_Shared_Base_Layout_Angle").unwrap();
         assert!((fav.x - named.x).abs() < 1.0, "all bands share their expression column");
-        assert!(crate::scenario::rect_of("dialog:table:parameters:fav:w").is_some());
-        assert!(crate::scenario::rect_of("dialog:table:user:w").is_none(), "key rows appear only once");
+        assert!(crate::scenario::rect_of("dialog:table:parameters:user:w").is_some());
         assert_eq!(crate::scenario::rects("dialog:column:parameters:").iter().filter(|(key, _)| key.ends_with(":Name")).count(), 1);
+        h.step(&json!({"click":{"handle":"params:view:favorites"}})).unwrap();
+        h.frames(4);
+        assert!(crate::scenario::rect_of("dialog:table:parameters:fav:w").is_some());
+        assert!(crate::scenario::rect_of("dialog:table:parameters:user:w").is_none(), "Favorites tab lists only key rows");
     }
 
     #[test]
@@ -5002,12 +5105,15 @@ mod tests {
         h.app.run("solid.box", json!({"length":40,"width":50,"height":60})).unwrap();
         h.app.run("parameters.add", json!({"name":"w","expression":"1 mm","favorite":true})).unwrap();
         h.app.run("parameters.add", json!({"name":"height","expression":"2 mm"})).unwrap();
+        let group = h.app.run("parameters.group.create", json!({"name":"Mount"})).unwrap()["group"]["id"].as_u64().unwrap();
+        h.app.run("parameters.group.assign", json!({"name":"height","group":group})).unwrap();
         h.frames(4);
-        assert_eq!(crate::scenario::count_of("dialog:table:parameters:group:fav:count"), Some(1.0));
+        assert_eq!(crate::scenario::count_of("params:favorites:count"), Some(1.0));
         assert_eq!(crate::scenario::count_of("dialog:table:parameters:group:user:count"), Some(1.0));
-        h.step(&json!({"click":{"handle":"dialog:table:parameters:group:fav"}})).unwrap();
+        assert_eq!(crate::scenario::count_of(&format!("dialog:table:parameters:group:user-group:{group}:count")), Some(1.0));
+        h.step(&json!({"click":{"handle":"dialog:table:parameters:group:user"}})).unwrap();
         h.frames(3);
-        assert!(crate::scenario::handle_at("param:favorite:w").is_none());
+        assert!(crate::scenario::handle_at("param:w").is_none());
         assert!(crate::scenario::handle_at("param:height").is_some());
         h.step(&json!({"click":{"handle":"params:view:dimensions"}})).unwrap();
         h.frames(3);
@@ -5025,7 +5131,7 @@ mod tests {
         assert!(!h.app.params.as_ref().unwrap().bands["model:Box2"]);
         h.step(&json!({"click":{"handle":"params:view:named"}})).unwrap();
         h.frames(3);
-        assert!(crate::scenario::handle_at("param:favorite:w").is_none(), "each band's state survives switching views");
+        assert!(crate::scenario::handle_at("param:w").is_none(), "each band's state survives switching views");
         assert!(crate::scenario::handle_at("param:height").is_some());
     }
 
@@ -6031,5 +6137,347 @@ mod tests {
                 "{how}: cancelled rename must not execute once worker settles"
             );
         }
+    }
+
+    fn gen3_sheet() -> crate::scenario::Harness {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width": 1280, "height": 720}));
+        h.app.run("parameters.add", json!({"name": "wide", "expression": "25 mm", "unit": "mm", "favorite": true})).unwrap();
+        h.app.run("parameters.add", json!({"name": "span", "expression": "wide + 2 mm", "unit": "mm"})).unwrap();
+        h.app.start("parameters.change");
+        h.frames(6);
+        h
+    }
+
+    #[test]
+    fn gen3_adaptive_right_bottom_hidden_inspector_and_900pt_budget() {
+        use crate::scenario::{count_of, handle_at, rect_of};
+        let mut h = gen3_sheet();
+        assert_eq!(count_of("params:groups:count"), Some(2.0));
+        assert_eq!(count_of("params:favorites:count"), Some(1.0));
+        assert!(rect_of("params:wb:inspector").is_none(), "inspector stays hidden before explicit selection");
+        let card = h.ctx.memory(|m| m.area_rect(egui::Id::unique("sc_params_dialog"))).unwrap();
+        assert!(card.width() <= 900.0, "default opening width must stay <= 900 pt: {card:?}");
+        assert!(rect_of("dialog:column:parameters:Comment").is_some(), "full table shows Comment while inspector is hidden");
+
+        // Selecting a row at default 880 pt opens the Right-docked inspector without exceeding 900 pt.
+        h.step(&json!({"click": {"handle": "params:inspect:span"}})).unwrap();
+        h.frames(5);
+        let body = rect_of("dialog:body:viewport").unwrap();
+        let inspector = rect_of("params:wb:inspector").unwrap();
+        let sheet = rect_of("params:wb:sheet").unwrap();
+        assert!(body.expand(2.0).contains_rect(inspector), "{body:?} {inspector:?}");
+        assert!(inspector.left() >= sheet.right() - 1.0, "wide/880pt docks inspector on the Right: {sheet:?} vs {inspector:?}");
+        assert!(rect_of("params:wb:inspector_slider").is_none(), "formula must not expose literal slider");
+        assert!(rect_of("dialog:column:parameters:Comment").is_none(), "Comment yields into Right inspector at 880 pt");
+
+        // Editing Comment in inspector writes directly to document.
+        h.run(&json!([{"click": {"handle": "params:wb:comment"}}, {"text": "plate span"}, {"key": "Enter"}])).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.session.doc.param("span").unwrap().comment, "plate span");
+
+        // Closing inspector releases space back to the table.
+        h.step(&json!({"click": {"handle": "params:wb:close"}})).unwrap();
+        h.frames(4);
+        assert!(rect_of("params:wb:inspector").is_none());
+        assert!(rect_of("dialog:column:parameters:Comment").is_some());
+
+        // Selecting a literal parameter shows the literal numeric slider; resizing narrow docks Bottom.
+        h.step(&json!({"click": {"handle": "param:name:wide"}})).unwrap();
+        h.frames(4);
+        assert!(rect_of("params:wb:inspector_slider").is_some());
+        h.ctx.data_mut(|m| m.insert_persisted(egui::Id::unique("sc_params_width"), 520.0_f32));
+        h.frames(5);
+        let inspector_narrow = rect_of("params:wb:inspector").unwrap();
+        let sheet_narrow = rect_of("params:wb:sheet").unwrap();
+        assert!(
+            inspector_narrow.top() >= sheet_narrow.bottom() - 1.0,
+            "narrow width docks inspector on Bottom: {sheet_narrow:?} vs {inspector_narrow:?}"
+        );
+
+        // Switching to Favorites tab shows only favorites cleanly.
+        h.step(&json!({"click": {"handle": "params:view:favorites"}})).unwrap();
+        h.frames(3);
+        assert!(handle_at("param:favorite:wide").is_some());
+        assert!(rect_of("params:wb:inspector").is_none());
+    }
+
+    #[test]
+    fn gen3_inspector_clickable_reads_and_used_by_navigate_and_expand_collapsed_groups() {
+        use crate::scenario::{handle_at, rect_of};
+        let mut h = gen3_sheet();
+        let servo = h.app.run("parameters.group.create", json!({"name": "servo", "namespace": true})).unwrap()["group"]["id"].as_u64().unwrap();
+        h.app.run("parameters.add", json!({"name": "servo.width", "expression": "25 mm"})).unwrap();
+        h.app.run("parameters.add", json!({"name": "servo.clearance", "expression": "1 mm"})).unwrap();
+        h.app.run("parameters.add", json!({"name": "mount_span", "expression": "servo.width + 2 * servo.clearance"})).unwrap();
+        h.frames(4);
+
+        // Collapse `servo.` so `servo.width` is hidden.
+        h.step(&json!({"click": {"handle": format!("params:user-group:{servo}")}})).unwrap();
+        h.frames(3);
+        assert!(handle_at("param:servo.width").is_none());
+
+        // Inspect `mount_span` and click its read-only dependency chip `servo.width`.
+        h.step(&json!({"click": {"handle": "params:inspect:mount_span"}})).unwrap();
+        h.frames(4);
+        assert!(rect_of("params:wb:dep:servo.width").is_some());
+        h.step(&json!({"click": {"handle": "params:wb:dep:servo.width"}})).unwrap();
+        h.frames(4);
+        assert!(handle_at("param:servo.width").is_some(), "clicking dependency chip auto-expands collapsed ancestor group");
+        assert_eq!(h.app.params.as_ref().unwrap().workbench.inspected.as_deref(), Some("servo.width"));
+
+        // Click `Used by` chip `mount_span` to navigate back.
+        assert!(rect_of("params:wb:used_by:mount_span").is_some());
+        h.step(&json!({"click": {"handle": "params:wb:used_by:mount_span"}})).unwrap();
+        h.frames(4);
+        assert_eq!(h.app.params.as_ref().unwrap().workbench.inspected.as_deref(), Some("mount_span"));
+    }
+
+    #[test]
+    fn gen3_literal_slider_obeys_apply_and_undo() {
+        let mut h = gen3_sheet();
+        h.app.preferences.parameters_apply_live = false;
+        h.frames(4);
+        let undo = h.app.session.undo.len();
+        h.step(&json!({"click": {"handle": "params:inspect:wide"}})).unwrap();
+        h.frames(4);
+        h.step(&json!({"click": {"handle": "params:wb:inspector_slider"}})).unwrap();
+        h.frames(3);
+        let held = h.app.params.as_ref().unwrap().editing.get("wide").expect("held slider edit").clone();
+        assert_ne!(held, "25 mm");
+        assert_eq!(expression(&h, "wide"), "25 mm");
+        assert_eq!(h.app.session.undo.len(), undo);
+        h.step(&json!({"click": {"handle": "dialog:Apply"}})).unwrap();
+        h.frames(3);
+        assert_eq!(expression(&h, "wide"), held);
+        assert_eq!(expression(&h, "span"), "wide + 2 mm");
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames(4);
+        assert_eq!(expression(&h, "wide"), "25 mm");
+    }
+
+    #[test]
+    fn gen3_quick_add_leaf_rename_duplicate_and_group_sibling_reorder() {
+        let mut h = gen3_sheet();
+        let g1 = h.app.run("parameters.group.create", json!({"name": "servo", "namespace": true})).unwrap()["group"]["id"].as_u64().unwrap();
+        let g2 = h.app.run("parameters.group.create", json!({"name": "pcb", "namespace": true})).unwrap()["group"]["id"].as_u64().unwrap();
+        h.frames(5);
+
+        // Quick-add inside `servo.` via the inline group header `+` button enters leaf rename.
+        h.step(&json!({"click": {"handle": format!("params:group:quick_add:{g1}")}})).unwrap();
+        h.frames(5);
+        assert!(h.app.session.doc.param("servo.param_1").is_some());
+        h.run(&json!([{"key": "A", "cmd": true}, {"text": "width"}, {"key": "Enter"}])).unwrap();
+        h.frames(4);
+        assert!(h.app.session.doc.param("servo.width").is_some());
+
+        // Duplicate `servo.width` via helper -> preserves namespace, expression, unit in one undo step.
+        let all = rows(&mut h.app);
+        let sw = all.iter().find(|r| r.name == "servo.width").unwrap().clone();
+        let mut d = h.app.params.take().unwrap();
+        params::actions::duplicate_parameter(&mut h.app, &mut d, &sw);
+        assert!(d.error.is_none());
+        assert!(h.app.session.doc.param("servo.width_copy").is_some());
+        h.app.params = Some(d);
+        h.frames(4);
+
+        // Sibling group reorder via inline `…` menu -> `Move group up` on `pcb.` moves `pcb` before `servo`.
+        h.step(&json!({"click": {"handle": format!("params:group:menu:{g2}")}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click": {"handle": format!("params:group:up:{g2}")}})).unwrap();
+        h.frames(4);
+        let order: Vec<_> = h.app.session.doc.user_parameter_groups.groups().iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(order, ["pcb", "servo"]);
+        h.app.run("edit.undo", json!({})).unwrap();
+        let order_after_undo: Vec<_> = h.app.session.doc.user_parameter_groups.groups().iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(order_after_undo, ["servo", "pcb"]);
+    }
+
+    #[test]
+    fn gen3_global_tags_inspector_filter_and_or_and_manage() {
+        use crate::scenario::{count_of, handle_at, rect_of};
+        let mut h = gen3_sheet();
+        h.app.run("parameters.tags.set", json!({"name": "wide", "tags": ["Mechanical", "Critical"]})).unwrap();
+        h.app.run("parameters.tags.set", json!({"name": "span", "tags": ["Mechanical"]})).unwrap();
+        h.frames(5);
+
+        // `Tags ▾` filter appears when the document has tags.
+        assert!(rect_of("params:tags:filter").is_some());
+
+        // Search `t:critical` narrows to `wide`.
+        h.app.params.as_mut().unwrap().filter = "t:critical".into();
+        h.frames(4);
+        assert_eq!(count_of("params:groups:count"), Some(1.0));
+        assert!(handle_at("param:wide").is_some());
+        assert!(handle_at("param:span").is_none());
+        h.app.params.as_mut().unwrap().filter.clear();
+        h.frames(4);
+
+        // Multi-tag AND vs OR semantics.
+        {
+            let d = h.app.params.as_mut().unwrap();
+            d.workbench.tag_filters.insert("mechanical".into());
+            d.workbench.tag_filters.insert("critical".into());
+            d.workbench.tag_match_all = true;
+        }
+        h.frames(4);
+        assert_eq!(count_of("params:groups:count"), Some(1.0), "AND mode requires both Mechanical and Critical");
+        h.step(&json!({"click": {"handle": "params:tags:mode"}})).unwrap();
+        h.frames(4);
+        assert_eq!(count_of("params:groups:count"), Some(2.0), "OR mode matches either Mechanical or Critical");
+        h.app.params.as_mut().unwrap().workbench.tag_filters.clear();
+        h.frames(4);
+
+        // Inspector adds and removes a tag directly.
+        h.step(&json!({"click": {"handle": "params:inspect:span"}})).unwrap();
+        h.frames(4);
+        h.run(&json!([{"click": {"handle": "params:wb:tag_input"}}, {"text": "Tolerance"}, {"key": "Enter"}])).unwrap();
+        h.frames(4);
+        assert_eq!(h.app.session.doc.parameter_tags.get("span"), &["Mechanical", "Tolerance"]);
+        h.step(&json!({"click": {"handle": "params:tag:remove:span:Tolerance"}})).unwrap();
+        h.frames(4);
+        assert_eq!(h.app.session.doc.parameter_tags.get("span"), &["Mechanical"]);
+    }
+
+    #[test]
+    fn gen3_opt_in_flat_dotted_import_confirm_cancel_and_structured_v3() {
+        let mut h = gen3_sheet();
+        let flat_path = h.dir.join("flat_dotted.json");
+        std::fs::write(
+            &flat_path,
+            r#"[
+                {"name": "servo.width", "expression": "25 mm", "unit": "mm"},
+                {"name": "servo.mounting.hole", "expression": "3.8 mm", "unit": "mm"}
+            ]"#,
+        )
+        .unwrap();
+
+        // Pre-flight triggers native ui_kit::Confirm because `servo` and `servo.mounting` do not exist.
+        params::import_flow::begin_import_from_path(&mut h.app, flat_path.to_string_lossy().into_owned());
+        h.frames(4);
+        assert!(h.app.params.as_ref().unwrap().workbench.pending_import.is_some());
+
+        // Cancel aborts with zero document mutations and displays a clear notice.
+        h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
+        h.frames(3);
+        assert!(h.app.params.as_ref().unwrap().workbench.pending_import.is_none());
+        assert!(h.app.session.doc.param("servo.width").is_none());
+        assert!(h.app.session.doc.user_parameter_groups.groups().is_empty());
+        assert_eq!(h.app.params.as_ref().unwrap().notice.as_deref(), Some(tr!("parameters.import.cancelled")));
+
+        // Confirm atomically creates both namespaces and imports all parameters in one undo step.
+        let undo = h.app.session.undo.len();
+        params::import_flow::begin_import_from_path(&mut h.app, flat_path.to_string_lossy().into_owned());
+        h.frames(4);
+        h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+        h.frames(4);
+        assert!(h.app.params.as_ref().unwrap().workbench.pending_import.is_none());
+        assert!(h.app.params.as_ref().unwrap().error.is_none());
+        assert_eq!(h.app.session.doc.param("servo.width").unwrap().expr, "25 mm");
+        assert_eq!(h.app.session.doc.param("servo.mounting.hole").unwrap().expr, "3.8 mm");
+        assert_eq!(h.app.session.undo.len(), undo + 1, "group hydration + import is one undo step");
+
+        // Undo reverts both groups and parameters cleanly.
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!(h.app.session.doc.param("servo.width").is_none());
+        assert!(h.app.session.doc.user_parameter_groups.groups().is_empty());
+
+        // StructuredV3 imports directly with zero confirmation prompt.
+        let v3_path = h.dir.join("structured_v3.json");
+        std::fs::write(
+            &v3_path,
+            r#"{
+                "schema": "solidcraft.parameters/v3",
+                "groups": [{"name": "pcb", "namespace": true}],
+                "parameters": [{"name": "pcb.width", "expression": "40 mm", "unit": "mm", "tags": ["Electrical"]}]
+            }"#,
+        )
+        .unwrap();
+        params::import_flow::begin_import_from_path(&mut h.app, v3_path.to_string_lossy().into_owned());
+        h.frames(3);
+        assert!(h.app.params.as_ref().unwrap().workbench.pending_import.is_none());
+        assert_eq!(h.app.session.doc.param("pcb.width").unwrap().expr, "40 mm");
+        assert_eq!(h.app.session.doc.parameter_tags.get("pcb.width"), &["Electrical"]);
+    }
+
+    #[test]
+    fn gen3_saved_text_kind_badges_filters_and_reads() {
+        let mut h = gen3_sheet();
+        let words = "'Drawing ' + part.rev";
+        h.app.run("parameters.add", json!({"name": "note", "expression": words, "unit": "text"})).unwrap();
+        h.app.run("parameters.group.create", json!({"name": "part", "namespace": true})).unwrap();
+        h.app.run("parameters.add", json!({"name": "part.rev", "expression": "A", "unit": "text"})).unwrap();
+        h.app.run("parameters.add", json!({"name": "part.label", "expression": words, "unit": "text"})).unwrap();
+        let all = rows(&mut h.app);
+        let note = all.iter().find(|r| r.name == "note").unwrap();
+        let label = all.iter().find(|r| r.name == "part.label").unwrap();
+        assert_eq!(params::model::kind_text(note), "T");
+        assert_eq!(params::model::kind_text(label), "fxT");
+        let doc = &h.app.session.doc;
+        assert!(params::model::reads(doc, note, &note.expression).is_empty());
+        assert_eq!(params::model::reads(doc, label, &label.expression), ["part.rev"]);
+        assert!(params::model::reads(doc, label, "plain text").is_empty());
+        let d = h.app.params.as_mut().unwrap();
+        d.workbench.chip = params::FilterChip::Formulas;
+        assert!(params::model::matches_row(d, label));
+        assert!(!params::model::matches_row(d, note));
+        d.workbench.chip = params::FilterChip::All;
+        d.filter = "fx:".into();
+        assert!(params::model::matches_row(d, label));
+        assert!(!params::model::matches_row(d, note));
+    }
+
+    #[test]
+    fn gen3_display_index_scales_to_5000_parameters_with_zero_steady_frame_rebuilds() {
+        let mut rows = Vec::with_capacity(5_000);
+        let mut group_paths = std::collections::BTreeMap::new();
+        for g in 1..=50_u64 {
+            group_paths.insert(g, format!("assy_{g}"));
+        }
+        for i in 0..5_000_usize {
+            let g = (i % 50) as u64 + 1;
+            let is_formula = i % 3 == 0;
+            let tags = if i % 10 == 0 {
+                vec!["Mechanical".to_owned(), "Critical".to_owned()]
+            } else if i % 5 == 0 {
+                vec!["Mechanical".to_owned()]
+            } else {
+                Vec::new()
+            };
+            rows.push(Row {
+                name: format!("assy_{g}.dim_{i}"),
+                expression: if is_formula { format!("assy_{g}.dim_0 + 1 mm") } else { "10 mm".into() },
+                unit: "mm".into(),
+                value: Some(10.0),
+                source: "user".into(),
+                user_group: Some(g),
+                favorite: i % 25 == 0,
+                tags,
+                ..Row::default()
+            });
+        }
+
+        let mut index = params::model::DisplayIndex::default();
+        let key = ("bench-doc".to_owned(), 1_u64);
+        let empty_tags = std::collections::BTreeSet::new();
+
+        // Initial build + 60 steady frames must rebuild base & filter caches only ONCE.
+        for _ in 0..60 {
+            index.ensure(&key, &rows, &group_paths, "", params::FilterChip::All, &empty_tags, true);
+        }
+        assert_eq!(index.base_rebuilds, 1);
+        assert_eq!(index.filter_rebuilds, 1);
+        assert_eq!(index.tab_counts(), [200, 5_000, 0]);
+        assert_eq!(index.doc_tags(), &[("Mechanical".to_owned(), 1_000), ("Critical".to_owned(), 500)]);
+
+        // Multi-tag AND + qualifier filter rebuilds only the filter layer, zero base rebuilds.
+        let tags_and = std::collections::BTreeSet::from(["mechanical".to_owned(), "critical".to_owned()]);
+        index.ensure(&key, &rows, &group_paths, "fx: g:assy_1", params::FilterChip::All, &tags_and, true);
+        assert_eq!(index.base_rebuilds, 1);
+        assert_eq!(index.filter_rebuilds, 2);
+        let matched = index.visible_rows(&rows);
+        assert!(!matched.is_empty() && matched.iter().all(|r| r.tags.iter().any(|t| t == "Critical")));
     }
 }
