@@ -856,7 +856,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 &ss,
                 axis,
                 &*super::axis_state(doc, st, f.component, axis)?,
-                &|name| construction_axis_in(Some(doc), st, name, f.component),
+                &|id| construction_axis_unreversed_in(doc, st, id, f.component),
                 &|owner, curve| {
                     if owner == sketch.0 {
                         return sketch_line_world(&ss, curve);
@@ -1014,7 +1014,19 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             stays_a_surface(st, *stays_surface);
             Ok(())
         }
-        FeatureKind::SurfaceLoft { sections, continuity, crown, rails, rail_fit, faced, stays_surface, connectors, leave, sampled_ends } => {
+        FeatureKind::SurfaceLoft {
+            sections,
+            continuity,
+            crown,
+            rails,
+            rail_fit,
+            faced,
+            stays_surface,
+            connectors,
+            leave,
+            sampled_ends,
+            sampled_sections,
+        } => {
             use kernel::Continuity::{G0, G1};
             let in_space = sections.iter().any(|s| section_in_space(st, s));
             let sketch_only = sections.iter().all(|s| s.body.is_none());
@@ -1069,49 +1081,81 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     return Ok(());
                 }
             }
-            let space_railed = in_space && sketch_only && *continuity == [G0, G0] && !rails.is_empty();
+            // Sections drawn in a 3D sketch, both ends g0: the loft runs through their own curves,
+            // exactly, with guide rails or without (#32055). A loft saved before that, with no
+            // rails, keeps its sampled blend (`sampled_sections`), so what refers to its faces and
+            // edges still finds them.
+            let space_exact = in_space && sketch_only && *continuity == [G0, G0] && (!rails.is_empty() || !*sampled_sections);
             let tangent_end = match *continuity {
                 [G1, G0] if planar && sections.len() == 2 => Some((0, crown[0])),
                 [G0, G1] if planar && sections.len() == 2 => Some((1, crown[1])),
                 _ => None,
             };
-            if !plain && !space_railed && !rails.is_empty() {
+            if !plain && !space_exact && !rails.is_empty() {
                 return Err(DocError::Invalid("not supported yet: guide rails on a loft with edge sections or end continuity".into()));
             }
-            if space_railed {
-                let mut secs = Vec::with_capacity(sections.len());
-                let mut joins = Vec::with_capacity(sections.len());
-                for sec in sections {
-                    let raw = loft_section_sketch(doc, st, sec)?;
-                    if section_in_space(st, sec) {
-                        if sec.profiles.is_some() {
-                            return Err(loft_section_chain_error());
-                        }
-                        let mapped = path_in_frame(doc, raw, f.component)?;
-                        let path = path_points(&curves_in(mapped.as_ref(), &sec.curves), Vec3::new(f64::NAN, f64::NAN, f64::NAN))?
-                            .ok_or_else(loft_section_chain_error)?;
-                        secs.push(kernel::SpaceLoftSection::Space(path));
-                        joins.push(Vec::new());
-                    } else {
-                        let (ss, chain) = planar_loft_section(doc, raw, f, sec)?;
-                        joins.push(section_joins(&ss, &chain));
-                        secs.push(kernel::SpaceLoftSection::Planar { plane: ss.plane, segs: chain });
-                    }
+            if space_exact {
+                let unrailed = rails.is_empty();
+                // The exact loft has no crown (both ends g0), but the sampled blend this used to
+                // be refused a stored crown out of its range: a file that says one still is.
+                if unrailed && !crown.iter().all(|c| c.is_finite() && (-0.9..=3.0).contains(c)) {
+                    return Err(DocError::Invalid("a loft's crown must be between -0.9 and 3".into()));
                 }
-                let start = secs
-                    .first()
-                    .and_then(|s| match s {
-                        kernel::SpaceLoftSection::Planar { plane, segs } => segs.first().map(|seg| plane.to_world(seg.start())),
-                        kernel::SpaceLoftSection::Space(path) => kernel::point_path_points(path).first().copied(),
+                // The loft through the sections' own curves.
+                let made = (|| -> Result<_> {
+                    let mut secs = Vec::with_capacity(sections.len());
+                    let mut joins = Vec::with_capacity(sections.len());
+                    for sec in sections {
+                        let raw = loft_section_sketch(doc, st, sec)?;
+                        if section_in_space(st, sec) {
+                            if sec.profiles.is_some() {
+                                return Err(loft_section_chain_error());
+                            }
+                            let mapped = path_in_frame(doc, raw, f.component)?;
+                            let path = path_points(&curves_in(mapped.as_ref(), &sec.curves), Vec3::new(f64::NAN, f64::NAN, f64::NAN))?
+                                .ok_or_else(loft_section_chain_error)?;
+                            secs.push(kernel::SpaceLoftSection::Space(path));
+                            joins.push(Vec::new());
+                        } else {
+                            let (ss, chain) = planar_loft_section(doc, raw, f, sec)?;
+                            joins.push(section_joins(&ss, &chain));
+                            secs.push(kernel::SpaceLoftSection::Planar { plane: ss.plane, segs: chain });
+                        }
+                    }
+                    let start = secs
+                        .first()
+                        .and_then(|s| match s {
+                            kernel::SpaceLoftSection::Planar { plane, segs } => segs.first().map(|seg| plane.to_world(seg.start())),
+                            kernel::SpaceLoftSection::Space(path) => kernel::point_path_points(path).first().copied(),
+                        })
+                        .unwrap_or_default();
+                    let rails = crate::eval::rail_polylines(doc, st, rails, f.component, start)?;
+                    let fit = crate::eval::kernel_rail_fit(*rail_fit);
+                    // The pieces of one drawn curve are one curve for the loft (#17014).
+                    Ok(if *faced {
+                        kernel::loft_sheet_space_with_rails_joined(&secs, &joins, &rails, fit)?
+                    } else {
+                        kernel::loft_sheet_space_with_rails_legacy_sides(&secs, &joins, &rails, fit)?
                     })
-                    .unwrap_or_default();
-                let rails = crate::eval::rail_polylines(doc, st, rails, f.component, start)?;
-                let fit = crate::eval::kernel_rail_fit(*rail_fit);
-                // The pieces of one drawn curve are one curve for the loft (#17014).
-                let body = if *faced {
-                    kernel::loft_sheet_space_with_rails_joined(&secs, &joins, &rails, fit)?
-                } else {
-                    kernel::loft_sheet_space_with_rails_legacy_sides(&secs, &joins, &rails, fit)?
+                })();
+                let body = match made {
+                    Ok(body) => body,
+                    // With rails main refused what the exact loft refuses, and still does.
+                    Err(e) if !unrailed => return Err(e),
+                    // Without rails main blended these sections: wherever the exact loft has no
+                    // answer, the blend still builds them, saying why. A stop is passed on.
+                    Err(e) => {
+                        let note = space_loft_blend_note(e)?;
+                        loft_blend(st, f, sections, *continuity, *crown, doc)?;
+                        append_warning(
+                            warning,
+                            format!(
+                                "{note}: the surface is blended through {BLEND_STATIONS} points sampled along each section and may round its corners"
+                            ),
+                        );
+                        stays_a_surface(st, *stays_surface);
+                        return Ok(());
+                    }
                 };
                 let name = new_name(st, f, 0);
                 st.bodies.push(ModelBody::new(name, body, f.id));
@@ -2204,7 +2248,10 @@ fn chain_ends_meet(p: Vec2, q: Vec2) -> bool {
 /// Most sketch curves one feature chains.
 const MAX_CHAIN_CURVES: usize = 1000;
 /// Stations a blend samples each of its two boundaries at: enough that the boundary it fits is
-/// within a small part of a thousandth of the chain's length of the edges it was built on.
+/// within a small part of a thousandth of the chain's length of the edges it was built on. A
+/// surface loft blended through them (where it has no exact construction yet, and where a design
+/// keeps the result it was saved with) rounds a section's corners and runs past it between
+/// stations, and a section with more corners than stations loses detail.
 const BLEND_STATIONS: usize = 41;
 
 /// The sketch curves `ids` (free-form ones exactly where they can be) grouped into chains of segments that meet end to end, each oriented
@@ -2301,6 +2348,32 @@ pub(super) fn planar_loft_section_in(doc: &Document, raw: &SolvedSketch, compone
     let mut chains = sheet_chains(&ss, profiles, &sec.curves)?.into_iter();
     let (Some(chain), None) = (chains.next(), chains.next()) else { return Err(loft_section_chain_error()) };
     Ok((ss, chain))
+}
+
+/// Why a Surface Loft through 3D sketch sections without guide rails is blended after all, as
+/// its warning says it, from the error `e` of the loft through the sections' own curves (#32055).
+/// Main blended every such loft, so any refusal of the exact loft falls back to the blend; work
+/// that was stopped (a cancel, out of fuel) is no answer about the sections and is passed on.
+fn space_loft_blend_note(e: DocError) -> Result<String> {
+    let cancelled = kernel::stop_token().is_some_and(|token| token.is_cancelled()) || kernel::watch::cancelled() || crate::progress::cancelled();
+    match e {
+        e @ DocError::Kernel(kernel::KernelError::Stopped(_)) => Err(e),
+        e if cancelled => Err(e),
+        // Past its size limits: a section of more than 4096 pieces, or more curves in all than
+        // the skin takes.
+        DocError::Kernel(kernel::KernelError::TooLarge(why)) => Ok(format!("the sections are too large to loft through their own curves ({why})")),
+        // A strip with no area (a section moved along its own straight piece).
+        DocError::Kernel(kernel::KernelError::DegenerateStrip { section, curve, column }) => {
+            // A skin through three or more sections passes through the whole column.
+            let which = if column {
+                format!("curve {} of every section", curve.saturating_add(1))
+            } else {
+                format!("curve {} of sections {} and {}", curve.saturating_add(1), section.saturating_add(1), section.saturating_add(2))
+            };
+            Ok(format!("{which} lies on one straight line, so the loft through the sections' own curves would have a strip with no area"))
+        }
+        e => Ok(format!("the loft through the sections' own curves failed ({e})")),
+    }
 }
 
 /// A multi-section blend: every section as frames, a body's end held past G0 read off the face its
@@ -2440,6 +2513,36 @@ mod tests {
     /// Each pick a seam of its own (one edge, by its middle).
     fn one_edge_seams(picks: &[Vec3]) -> Vec<Vec<Vec3>> {
         picks.iter().map(|p| vec![*p]).collect()
+    }
+
+    /// A Surface Loft through 3D sketch sections without rails falls back to main's blend on any
+    /// refusal of its exact loft, saying why in words that end in the refusal's own (#32055), but
+    /// never on a stop: a cancelled or out-of-fuel loft is passed on as the same error, unread.
+    #[test]
+    fn a_space_loft_is_blended_on_any_refusal_but_not_on_a_stop() {
+        let stop = DocError::Kernel(kernel::KernelError::Stopped("cancelled".into()));
+        let passed = space_loft_blend_note(stop.clone()).unwrap_err();
+        assert_eq!(passed.to_string(), stop.to_string());
+        assert!(matches!(passed, DocError::Kernel(kernel::KernelError::Stopped(_))), "{passed:?}");
+        let other = space_loft_blend_note(DocError::Kernel(kernel::KernelError::Failed("solidcore failed (status 1001)".into()))).unwrap();
+        assert_eq!(other, "the loft through the sections' own curves failed (the operation failed: solidcore failed (status 1001))");
+        let invalid = space_loft_blend_note(DocError::Invalid("a loft section has no curves".into())).unwrap();
+        assert_eq!(invalid, "the loft through the sections' own curves failed (a loft section has no curves)");
+        let large = space_loft_blend_note(too_large("a loft section takes at most 4096 pieces, this one has 4491")).unwrap();
+        assert_eq!(
+            large,
+            "the sections are too large to loft through their own curves (a loft section takes at most 4096 pieces, this one has 4491)"
+        );
+        let strip = space_loft_blend_note(DocError::Kernel(kernel::KernelError::DegenerateStrip { section: 0, curve: 1, column: false })).unwrap();
+        assert_eq!(
+            strip,
+            "curve 2 of sections 1 and 2 lies on one straight line, so the loft through the sections' own curves would have a strip with no area"
+        );
+        let column = space_loft_blend_note(DocError::Kernel(kernel::KernelError::DegenerateStrip { section: 0, curve: 0, column: true })).unwrap();
+        assert_eq!(
+            column,
+            "curve 1 of every section lies on one straight line, so the loft through the sections' own curves would have a strip with no area"
+        );
     }
 
     /// Several seams that don't blend together (#24347): the refusal names the first seam whose

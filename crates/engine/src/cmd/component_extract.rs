@@ -2775,6 +2775,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #33452: a user parameter of the linked design that only places a sketch point (no feature
+    /// input and no dimension reads it) was not brought in, so the copied sketch could not place
+    /// its point and the component kept bare bodies. It comes in with the history, under a new
+    /// name where this design has one of its name, and the point follows it.
+    #[test]
+    fn break_link_brings_a_parameter_that_only_places_a_sketch_point() {
+        let dir = folder("break-point-parameter");
+        let file = dir.join("part.sc");
+        let mut part = Session::default();
+        run(&mut part, "parameters.add", json!({"name": "gap_x", "expression": "5 mm"}));
+        run(&mut part, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut part, "sketch.line", json!({"points": [["gap_x", 0], [20, 0], [20, 10], ["gap_x", 10]], "closed": true}));
+        run(&mut part, "sketch.finish", json!({}));
+        run(&mut part, "solid.extrude", json!({"sketch": "S", "distance": 10}));
+        run(&mut part, "file.save", json!({"path": file}));
+        let mut s = Session::default();
+        // This design has a `gap_x` of its own: the part's comes in as `gap_x_2`.
+        run(&mut s, "parameters.add", json!({"name": "gap_x", "expression": "1 mm"}));
+        let comp = run(&mut s, "component.insert_design", json!({"path": file, "name": "Linked"}))["component"].as_u64().unwrap();
+        assert!((total_volume(&s) - 1500.0).abs() < 1e-6, "{}", total_volume(&s));
+        let out = run(&mut s, "component.break_link", json!({"component": comp}));
+        assert_eq!((&out["history"], &out["warnings"]), (&json!(true), &json!([])), "{out}");
+        assert_eq!(out["parameters"], json!(["gap_x_2"]), "{out}");
+        assert_eq!(out["features"].as_array().map(Vec::len), Some(2), "{out}");
+        assert!((total_volume(&s) - 1500.0).abs() < 1e-6, "{}", total_volume(&s));
+        // The point follows the parameter that came in, not this design's own.
+        run(&mut s, "parameters.change", json!({"name": "gap_x", "expression": "3 mm"}));
+        assert!((total_volume(&s) - 1500.0).abs() < 1e-6, "{}", total_volume(&s));
+        run(&mut s, "parameters.change", json!({"name": "gap_x_2", "expression": "10 mm"}));
+        assert!((total_volume(&s) - 1000.0).abs() < 1e-6, "{}", total_volume(&s));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn break_link_keeps_the_part_number_of_a_part_in_a_subcomponent() {
         let dir = folder("break-number");

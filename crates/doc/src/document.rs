@@ -2223,6 +2223,12 @@ pub enum FeatureKind {
     /// A construction axis (CONSTRUCT axes).
     ConstructionAxis {
         def: AxisDef,
+        /// The axis points the other way from the way its definition gives it (#30164): what
+        /// turns about it (a circular pattern, a plane at an angle) turns the other way. A
+        /// revolve turns its own way, by its direction option, and stays as it was. Absent in
+        /// older designs.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reverse: bool,
     },
     /// A construction point (CONSTRUCT points).
     ConstructionPoint {
@@ -2394,6 +2400,35 @@ pub enum FeatureKind {
         #[walk(length = "Joint Offset")]
         offset: Expr,
         placement: crate::gusset::Placement,
+    },
+    /// Plates over the frame members meeting at each joint (#21885), on the picked face's side
+    /// (and under them with both sides), with packers under members that stop short of a plate.
+    FrameJointPlate {
+        joints: Vec<crate::joint_plate::Joint>,
+        #[walk(length = "Reach")]
+        reach: Expr,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fit_holes: Option<u32>,
+        edges: crate::joint_plate::Edges,
+        #[walk(length = "Thickness")]
+        thickness: Expr,
+        sides: crate::joint_plate::Sides,
+        #[walk(length = "Corner Cut-back")]
+        cutback: Expr,
+        #[walk(length = "Edge Set-back")]
+        setback: Expr,
+        lines: crate::joint_plate::Lines,
+        pattern: crate::joint_plate::Pattern,
+        #[walk(length = "Hole Diameter")]
+        hole_diameter: Expr,
+        #[walk(length = "Edge Distance")]
+        edge_distance: Expr,
+        #[walk(length = "Pitch")]
+        pitch: Expr,
+        #[walk(length = "Gauge")]
+        gauge: Expr,
+        #[walk(length = "End Clearance")]
+        end_clearance: Expr,
     },
     /// Plates closing open ends of frame members (#4003), one body per end, each the outside of
     /// the member's profile, optionally set in from its edge.
@@ -3895,6 +3930,14 @@ pub enum FeatureKind {
         /// sections' planes, exactly, as a solid loft's.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sampled_ends: bool,
+        /// Sections on 3D sketch curves, with both ends g0 and no guide rails, are sampled at
+        /// stations into one blended face, as designs saved before #32055 built them, so their
+        /// result and what refers to its faces and edges stay as they were
+        /// (`format/pending/surface-loft-sampled-sections.rs`). Off for a new surface loft and
+        /// after any redefine: the loft then runs through the sections' own curves, exactly, as
+        /// one with guide rails always did.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        sampled_sections: bool,
     },
     /// The faces at `faces` copied out at a signed `distance` along their normals as a new
     /// surface body (0 copies them); `chain` takes each pick's whole smooth chain of faces;
@@ -5799,6 +5842,7 @@ impl FeatureKind {
             FeatureKind::FrameEndPlate { .. } => "EndPlateFeature",
             FeatureKind::FrameMemberTurn { .. } => "MemberTurnFeature",
             FeatureKind::FrameGusset { .. } => "GussetFeature",
+            FeatureKind::FrameJointPlate { .. } => "JointPlateFeature",
             FeatureKind::FrameMember { .. } => "FrameMemberFeature",
             FeatureKind::FrameTrim { .. } => "FrameTrimFeature",
             FeatureKind::FrameCope { .. } => "FrameCopeFeature",
@@ -5912,6 +5956,7 @@ impl FeatureKind {
             FeatureKind::FrameEndPlate { .. } => "frame_end_plate",
             FeatureKind::FrameMemberTurn { .. } => "frame_member_turn",
             FeatureKind::FrameGusset { .. } => "frame_gusset",
+            FeatureKind::FrameJointPlate { .. } => "frame_joint_plate",
             FeatureKind::FrameMember { .. } => "frame_member",
             FeatureKind::FrameTrim { .. } => "frame_trim",
             FeatureKind::FrameCope { .. } => "frame_cope",
@@ -6032,6 +6077,7 @@ impl FeatureKind {
             "FrameTrimFeature" => "frame_trim",
             "GussetFeature" => "frame_gusset",
             "FrameCopeFeature" => "frame_cope",
+            "JointPlateFeature" => "frame_joint_plate",
             "FramePlateFeature" => "frame_plate",
             "EmbossFeature" => "emboss",
             "BossFeature" => "boss",
@@ -6154,6 +6200,7 @@ impl FeatureKind {
             FeatureKind::FrameEndPlate { .. } => DefaultFeatureKind::EndPlate,
             FeatureKind::FrameMemberTurn { .. } => DefaultFeatureKind::Rotate,
             FeatureKind::FrameGusset { .. } => DefaultFeatureKind::Gusset,
+            FeatureKind::FrameJointPlate { .. } => DefaultFeatureKind::JointPlate,
             FeatureKind::FrameMember { .. } => DefaultFeatureKind::Member,
             FeatureKind::FrameTrim { .. } => DefaultFeatureKind::MemberTrim,
             FeatureKind::FrameCope { .. } => DefaultFeatureKind::Cope,
@@ -6311,6 +6358,7 @@ define_default_feature_kinds!(
     EndPlate => ("EndPlate", "feature_name.EndPlate", Some("cmd.frame.end_plate")),
     Rotate => ("Rotate", "feature_name.Rotate", Some("cmd.frame_rotate_member")),
     Gusset => ("Gusset", "feature_name.Gusset", Some("cmd.frame.gusset")),
+    JointPlate => ("JointPlate", "feature_name.JointPlate", Some("cmd.frame.joint_plate")),
     Member => ("Member", "feature_name.Member", Some("ui.rotate_member.member")),
     MemberTrim => ("MemberTrim", "feature_name.MemberTrim", None),
     Cope => ("Cope", "feature_name.Cope", Some("cmd.frame_cope")),
@@ -6585,12 +6633,15 @@ impl Feature {
     /// [`Self::body_name_slots`], given the slots this feature's evaluation left empty
     /// (`ModelState::pattern_left_out`): an Endplate Connector keeps slot `2·i` for end `i`'s
     /// plate and `2·i + 1` for its face plate, and a skipped end or a missing face plate leaves
-    /// its slots empty, so the later ends keep their names. A Mirror of bodies keeps slot `i` for
+    /// its slots empty, so the later ends keep their names. A Joint Plate keeps fixed slots per
+    /// joint for its plates and each member's packers (`joint_plate::evaluate`). A Mirror of bodies keeps slot `i` for
     /// body `i`'s copy, and a body it leaves out (its feature suppressed) leaves its slot empty.
     pub fn body_name_slots_left_out(&self, count: usize, left_out: &[usize]) -> Vec<usize> {
         let skip: std::collections::HashSet<u64> = match &self.kind {
             FeatureKind::Import { skip, .. } => skip.iter().copied().collect(),
-            FeatureKind::FrameEndPlate { .. } | FeatureKind::Mirror { combine: false, .. } => left_out.iter().map(|s| *s as u64).collect(),
+            FeatureKind::FrameEndPlate { .. } | FeatureKind::FrameJointPlate { .. } | FeatureKind::Mirror { combine: false, .. } => {
+                left_out.iter().map(|s| *s as u64).collect()
+            }
             _ => Default::default(),
         };
         (0..count.saturating_add(skip.len())).filter(|k| !skip.contains(&(*k as u64))).take(count).collect()
@@ -6617,7 +6668,7 @@ impl Feature {
         let len = slots.last().map_or(0, |s| s + 1);
         // An Endplate Connector keeps the names of trailing ends it skips for now; its redefine
         // drops removed ends' names.
-        let keeps_all = matches!(self.kind, FeatureKind::Import { .. } | FeatureKind::FrameEndPlate { .. })
+        let keeps_all = matches!(self.kind, FeatureKind::Import { .. } | FeatureKind::FrameEndPlate { .. } | FeatureKind::FrameJointPlate { .. })
             || (matches!(self.kind, FeatureKind::Mirror { .. }) && !left_out.is_empty());
         let len = if keeps_all { len.max(self.body_names.len()) } else { len };
         self.body_names.resize(len, String::new());
@@ -7705,7 +7756,7 @@ impl Document {
             .chain(self.timeline_groups.iter().filter_map(|g| g.id.number()))
             .chain(self.user_parameter_groups.groups().iter().map(|g| g.id))
             .chain(self.canvases.iter().filter_map(|c| c.id.number()))
-            .chain(self.point_clouds.iter().map(|c| c.id))
+            .chain(self.point_clouds.iter().filter_map(|c| c.id.number()))
             .chain(self.notes.iter().map(|n| n.id))
             .chain(self.annotations.ids())
             .chain(self.welds.iter().map(|w| w.id))
@@ -7739,7 +7790,7 @@ impl Document {
             .chain(self.timeline_groups.iter().filter_map(|g| g.id.number()))
             .chain(self.user_parameter_groups.groups().iter().map(|g| g.id))
             .chain(self.canvases.iter().filter_map(|c| c.id.number()))
-            .chain(self.point_clouds.iter().map(|c| c.id))
+            .chain(self.point_clouds.iter().filter_map(|c| c.id.number()))
             .chain(self.notes.iter().map(|n| n.id))
             .chain(self.annotations.ids())
             .chain(self.welds.iter().map(|w| w.id))
