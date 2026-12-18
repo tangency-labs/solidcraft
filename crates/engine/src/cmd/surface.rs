@@ -6162,6 +6162,37 @@ mod tests {
         }
     }
 
+    /// #34464, the issue's script: the quarter cylinder r 10 about Z (0° to 90°, 20 high, an
+    /// extruded arc, so a weighted surface) extended in Tangent mode past its straight edge at
+    /// (0, 10). The weighted surface's tangent continuation curls (#34307): 15 mm on, its far
+    /// edge is at (−1.30, 1.60), 2.06 from the axis and past 90°, short of the face; 26 mm on it
+    /// is at (9.24, 4.65), 10.35 from the axis at 26.7°, so between 0° and 90° it went from
+    /// inside the cylinder to outside it, through the face as it was. The first is kept, the
+    /// second refused and the design left as it was.
+    #[test]
+    fn a_tangent_extension_curling_back_through_its_own_face_is_refused() {
+        for (distance, refused) in [(15.0, false), (26.0, true)] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+            let arc = run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [10, 0], "end": [0, 10]}))["created"]["curves"][0]
+                .as_str()
+                .unwrap()
+                .to_string();
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": [arc], "distance": 20, "body_name": "QC"}));
+            let before = s.doc.features.len();
+            let got = s.execute("surface.extend", &json!({"body": "QC", "edges": [[0, 10, 10]], "mode": "tangent", "distance": distance}));
+            if refused {
+                let e = got.unwrap_err().to_string();
+                assert!(e.contains("run back through the face it extends"), "{distance}: {e}");
+                assert_eq!(s.doc.features.len(), before);
+            } else {
+                got.unwrap_or_else(|e| panic!("{distance}: {e}"));
+                assert_eq!(s.world_state().unwrap().body("QC").unwrap().body.face_count(), 1);
+            }
+        }
+    }
+
     /// A design saved by SolidCraft 0.62.0 (its `solidcraft-cli run --save`), opened in a window
     /// as the rebuild beside the window sees it.
     fn opened_0_62_0(name: &str) -> Session {
