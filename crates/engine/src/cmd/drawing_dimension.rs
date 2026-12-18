@@ -1534,20 +1534,24 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
 fn snaps(s: &mut Session, p: &Value) -> Result<Value> {
     let request: SnapsParams = crate::schema::read(SNAPS, p)?;
     let id = request.dimension.0;
-    let mut d = (**s.drawing(SNAPS)?).clone();
-    d.dimension(id).ok_or_else(|| no_dimension(SNAPS, id))?;
+    let open = s.drawing(SNAPS)?.clone();
+    open.dimension(id).ok_or_else(|| no_dimension(SNAPS, id))?;
     // A drag the sheet shows where it goes hasn't moved it: asked where its way so far puts it, placed
-    // as `drawing.object.move` places it, on a copy.
-    if let Some([x, y]) = request.by_mm.filter(|&way| way != [0.0, 0.0])
-        && let Some(placed) = d.dimensions.iter().position(|o| o.id == id)
-    {
-        let (offset_mm, text) = DimensionDrag::of(s, &d, id, SNAPS)?.place(Vec2::new(x, y))?;
-        if let Some(there) = d.dimensions.get_mut(placed).map(Arc::make_mut) {
-            (there.offset_mm, there.text) = (offset_mm, text);
+    // as `drawing.object.move` places it, on a copy made only then (once a crossing; never at pick-up).
+    let moved = match request.by_mm.filter(|&way| way != [0.0, 0.0]) {
+        Some([x, y]) => {
+            let (offset_mm, text) = DimensionDrag::of(s, &open, id, SNAPS)?.place(Vec2::new(x, y))?;
+            let mut copy = (*open).clone();
+            if let Some(there) = copy.dimensions.iter_mut().find(|o| o.id == id).map(Arc::make_mut) {
+                (there.offset_mm, there.text) = (offset_mm, text);
+            }
+            Some(copy)
         }
-    }
+        None => None,
+    };
+    let d: &Drawing = moved.as_ref().unwrap_or(&*open);
     let dimension = d.dimension(id).ok_or_else(|| no_dimension(SNAPS, id))?;
-    let found = if text_dragged_along_a_line(&dimension.kind) { snaps_on_sheet(s, &d, dimension)? } else { None };
+    let found = if text_dragged_along_a_line(&dimension.kind) { snaps_on_sheet(s, d, dimension)? } else { None };
     let list = |snaps: &[Snap]| snaps.iter().copied().map(snap_result).collect();
     let reply = SnapsResult {
         dimension: ids::encode(id),
