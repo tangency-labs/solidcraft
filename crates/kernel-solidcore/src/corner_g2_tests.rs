@@ -392,6 +392,12 @@ fn curvature_rounds_meet_at_a_g2_corner() {
     assert!((a - b).abs() < 7.5f64.det_powi(3), "{a} vs {b}");
 }
 
+/// The largest curvature jump (per mm) across a seam of solidcore's setback fill: it meets its
+/// neighbours to the second order exactly, so its jumps are rounding (about 1e-13 measured);
+/// 1e-9 leaves room for that and fails the patch fitted to the neighbours (jumps of 1e-4 and up)
+/// and any corner only tangent to its rounds (about 1 / r).
+const EXACT_JUMP: f64 = 1e-9;
+
 /// The faces of `rec` within the setback cube of side `s` at the box's corner (60, 40, 20) (the
 /// corner's fill: a round runs along its whole edge, out of the cube), and how far past the box
 /// their control nets reach: the highest `max(x - 60, y - 40, z - 20)` over the control points
@@ -428,7 +434,8 @@ fn fill_past_the_box(rec: &b::Brep, s: f64) -> Option<(usize, f64)> {
 }
 
 /// Curvature rounds set back further, 7.5 to 15 (1.5 to 3 r): solidcore's setback fill is G2 to
-/// every neighbour at each setback, clear of the hole's corners, and stays inside the box, which
+/// every neighbour at each setback (jumps within [`EXACT_JUMP`] clear of the hole's corners),
+/// and stays inside the box, which
 /// the fitted patch beside circular rounds does not past about 2 r
 /// ([`a_long_setback_keeps_the_g2_patch_inside_the_box`]): its six patches (a setback patch per
 /// round and three interior parts) lie in the setback cube, and each one's control net, whose
@@ -455,7 +462,7 @@ fn curvature_rounds_set_back_further_stay_g2_and_inside_the_box() {
         let cube = s.det_powi(3);
         let outside = 60.0 * 40.0 * 20.0 - cube - area * (120.0 - 3.0 * s);
         eprintln!("curvature corner set back {s}: control net past the box by {past:?}, jump clear of the corners {clear:.3e} ({n} stations), volume {volume:.4} in [{outside:.4}, {:.4}]", outside + cube);
-        if !(past.is_some_and(|(faces, p)| faces == 6 && p <= 1e-9) && n > 0 && clear <= CURVATURE_SHARE / 5.0 && volume > outside && volume < outside + cube) {
+        if !(past.is_some_and(|(faces, p)| faces == 6 && p <= 1e-9) && n > 0 && clear <= EXACT_JUMP && volume > outside && volume < outside + cube) {
             wrong.push(format!("set back {s}: past {past:?}, jump {clear:.3e} over {n}, volume {volume}"));
         }
     }
@@ -464,8 +471,9 @@ fn curvature_rounds_set_back_further_stay_g2_and_inside_the_box() {
 
 /// The notch's inner corner (three concave edges) between curvature rounds: solidcore's setback
 /// fill there too, one closed valid solid, curvature-continuous across every seam round the
-/// corner clear of the hole's corners; the rolling ball's corner is one sphere face, the
-/// setback fill 2n = 6 faces (a setback patch per round and three interior parts), so five more.
+/// corner clear of the hole's corners (within [`EXACT_JUMP`]); the rolling ball's corner is one
+/// sphere face, the setback fill 2n = 6 faces (a setback patch per round and three interior
+/// parts), so five more.
 #[test]
 fn curvature_rounds_meet_at_a_concave_g2_corner() {
     let body = notched();
@@ -478,7 +486,7 @@ fn curvature_rounds_meet_at_a_concave_g2_corner() {
     let (_, clear, n) = corner_seams(&g2, 0.15);
     let (faces, ball_faces) = (measure(&g2).unwrap().faces, measure(&ball).unwrap().faces);
     eprintln!("concave curvature corner: {faces} faces (ball {ball_faces}), jump clear of the corners {clear:.3e} ({n} stations)");
-    assert!(n > 0 && clear <= CURVATURE_SHARE / 5.0, "{clear} over {n} stations");
+    assert!(n > 0 && clear <= EXACT_JUMP, "{clear} over {n} stations");
     assert_eq!(faces, ball_faces + 5);
 }
 
@@ -487,7 +495,7 @@ fn curvature_rounds_meet_at_a_concave_g2_corner() {
 /// solidcore sets back a corner of mixed convexity for the order-2 fill, a saddle certified by
 /// its normal and kept off the faces, and that is the fill between curvature rounds: one closed
 /// valid solid, curvature-continuous across every seam round the corner clear of its hole's
-/// corners.
+/// corners (within [`EXACT_JUMP`], which only the exact fill meets).
 #[test]
 fn curvature_rounds_meet_at_a_mixed_g2_corner() {
     let body = notched();
@@ -498,12 +506,12 @@ fn curvature_rounds_meet_at_a_mixed_g2_corner() {
     assert!(v.ok(), "{v:?}");
     let (_, clear, n) = corner_seams(&g2, 0.15);
     eprintln!("mixed curvature corner: jump clear of the corners {clear:.3e} ({n} stations)");
-    assert!(n > 0 && clear <= CURVATURE_SHARE / 5.0, "{clear} over {n} stations");
+    assert!(n > 0 && clear <= EXACT_JUMP, "{clear} over {n} stations");
 }
 
 /// Every edge of a box between curvature rounds (r 3): eight corners, each solidcore's setback
 /// fill of six faces, one closed valid solid of 6 planes, 12 rounds and 8 x 6 fill faces, G2
-/// across every seam round each corner clear of its hole's corners.
+/// across every seam round each corner clear of its hole's corners (within [`EXACT_JUMP`]).
 #[test]
 fn a_box_with_every_edge_a_curvature_round_has_eight_g2_corners() {
     let body = box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 20.0)).unwrap();
@@ -525,7 +533,7 @@ fn a_box_with_every_edge_a_curvature_round_has_eight_g2_corners() {
     let (_, clear, n) = corner_seams(&g2, 0.15);
     eprintln!("eight curvature corners: {faces} faces, jump clear of the corners {clear:.3e} ({n} stations)");
     assert_eq!(faces, 6 + 12 + 8 * 6);
-    assert!(n > 0 && clear <= CURVATURE_SHARE / 5.0, "{clear} over {n} stations");
+    assert!(n > 0 && clear <= EXACT_JUMP, "{clear} over {n} stations");
 }
 
 /// fillets/every-box-corner-three-edges-r3-curvature-setback-3-5 (tangency-labs/solidcraft#13913):

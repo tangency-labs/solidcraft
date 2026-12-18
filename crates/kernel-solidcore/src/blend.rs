@@ -898,7 +898,9 @@ pub fn fillet_g2_corners(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(
 /// Where solidcore builds no such fill, the hole is filled with the patch [`fillet_g2_corners`]
 /// fits. [`fillet_g2`] alone chooses its own corners, G2 only where it sets one back. Without
 /// such a corner this is [`fillet_g2`]. Refused as [`fillet_g2_corners`] is, except that a
-/// corner of mixed convexity builds: solidcore sets one back for its order-2 fill (a saddle).
+/// corner of mixed convexity can build: solidcore sets one back for its order-2 fill (a saddle).
+/// solidcore's result is taken only where every seam at its set-back corners is shown G2
+/// (`set_back_corners_are_g2`).
 pub fn fillet_g2_with_g2_corners(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]) -> Result<Body> {
     g2_corners(body, edges, radius, setbacks, true)
 }
@@ -971,7 +973,8 @@ fn g2_corners(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]
     // read as solidcore's answer.
     if curvature {
         match crate::blend_smlib::fillet_g2_setback(body, edges, radius, &set_back).and_then(|b| closed(body, b)) {
-            Ok(made) => return Ok(made),
+            Ok(made) if set_back_corners_are_g2(&made, radius, &set_back) => return Ok(made),
+            Ok(_) => {}
             Err(stopped @ KernelError::Stopped(_)) => return Err(stopped),
             Err(_) if crate::watch::cancelled() => return Err(crate::watch::cancelled_error("fillet")),
             Err(_) => {}
@@ -994,6 +997,40 @@ fn g2_corners(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]
     }
     let history = corner_history(&sewn, body, &open.sheet, &patches);
     closed(body, sewn.with_checked_history(history, &crate::record::counts(&[body])))
+}
+
+/// Whether every seam at the set-back corners of `made` is curvature-continuous: each edge both
+/// of whose ends lie within reach of a corner (its setback cube's half-diagonal, `d·√3`, from
+/// the vertex it replaced), sampled, jumps in curvature by at most the G2 corner's own tolerance
+/// ([`crate::corner_g2::CURVATURE_SHARE`] / r) at every station. solidcore's setback fill meets its
+/// neighbours to the second order exactly (jumps of about 1e-13); a corner solidcore builds some
+/// other way where it was asked to set one back (it takes a setback at an N x N corner whose
+/// blends it does not set back, curvature sections beside a curved face) is only tangent there,
+/// jumping by about 1 / r, and is not taken. A corner with no such edge, or a seam that could not
+/// be sampled, is not shown G2 and is not taken either.
+fn set_back_corners_are_g2(made: &Body, radius: f64, set_back: &[(Vec3, f64)]) -> bool {
+    let Ok(rec) = crate::native::brep_record(made) else { return false };
+    let point = |v: u32| rec.vertices.get(v as usize).map(|x| v3(x.point));
+    let tol = crate::corner_g2::CURVATURE_SHARE / radius;
+    for &(corner, distance) in set_back {
+        let reach = distance * 3f64.sqrt() + 1e-6 * made.size().max(1.0);
+        let near: Vec<usize> = (0..rec.edges.len())
+            .filter(|&e| {
+                rec.edges.get(e).is_some_and(|edge| edge.uses.len() == 2 && edge.vertices.iter().all(|&v| point(v).is_some_and(|p| p.dist(corner) <= reach)))
+            })
+            .collect();
+        if near.is_empty() {
+            return false;
+        }
+        let Ok(report) = crate::continuity::seam_diagnostics(made, &near, 17, crate::ContinuityTolerances::default()) else { return false };
+        if report.unmeasured > 0
+            || report.seams.is_empty()
+            || !report.seams.iter().flat_map(|s| &s.stations).all(|st| st.curvature_jump_per_mm.is_finite() && st.curvature_jump_per_mm <= tol)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// The history of the sewn G2-cornered fillet over `[body]`: the sewing's history (over the
