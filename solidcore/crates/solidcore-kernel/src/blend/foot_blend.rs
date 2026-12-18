@@ -6646,14 +6646,26 @@ mod tests {
     #[test]
     fn a_joint_pair_is_cleared_only_where_the_pad_stays_inside_the_band() {
         let at = |v: f64| Ivl::new(v, v);
-        let x = V3 { x: at(1.0), y: at(0.0), z: at(0.0) };
+        let x = V3 {
+            x: at(1.0),
+            y: at(0.0),
+            z: at(0.0),
+        };
         assert!(joint_pair_clears(x, x, 1e-4, strip_margin(1.0)));
         assert!(joint_pair_clears(x, x, 1e-3, strip_margin(1.0)));
         assert!(!joint_pair_clears(x, x, 1e-3, strip_margin(0.01)));
-        let turning = V3 { x: Ivl::new(0.2, 1.0), y: Ivl::new(0.0, 0.98), z: at(0.0) };
+        let turning = V3 {
+            x: Ivl::new(0.2, 1.0),
+            y: Ivl::new(0.0, 0.98),
+            z: at(0.0),
+        };
         assert!(joint_pair_clears(turning, x, 2e-4, strip_margin(1.0)));
         assert!(!joint_pair_clears(turning, x, 2e-4, strip_margin(0.01)));
-        let across = V3 { x: Ivl::new(-0.1, 1.0), y: at(1.0), z: at(0.0) };
+        let across = V3 {
+            x: Ivl::new(-0.1, 1.0),
+            y: at(1.0),
+            z: at(0.0),
+        };
         assert!(!joint_pair_clears(across, x, 0.0, strip_margin(1.0)));
     }
 
