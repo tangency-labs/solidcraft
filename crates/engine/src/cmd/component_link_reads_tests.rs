@@ -1719,7 +1719,12 @@ fn disk_reads_tightens_cache_dir_permissions_to_owner_only() {
     let mode = std::fs::metadata(&cache_dir).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o700, "disk READS cache folder must be owner-only (0700), got {mode:o}");
     assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o755, "parent cache folder permissions must remain untouched");
-    assert!(!super::link_reads_cache::test_cache_file_paths(&cache_dir).is_empty(), "expected cache entry inside tightened dir");
+    let entries = super::link_reads_cache::test_cache_file_paths(&cache_dir);
+    assert!(!entries.is_empty(), "expected cache entry inside tightened dir");
+    for entry in &entries {
+        let mode = std::fs::metadata(entry).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "disk READS cache entry {} must be owner-only (0600), got {mode:o}", entry.display());
+    }
 
     // Entry written into the tightened cache directory is still read back on cold open.
     super::reads_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();

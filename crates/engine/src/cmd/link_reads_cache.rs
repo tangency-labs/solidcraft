@@ -265,7 +265,7 @@ pub(super) fn store(key: &LinkReadKey, read: &LinkRead) {
     if packed.len() > MAX_ENTRY_BYTES {
         return;
     }
-    if solidcraft_io::write_atomic(&path, &packed, false).is_err() {
+    if solidcraft_io::safe_write::write_atomic_no_follow_private(&path, &packed).is_err() {
         return;
     }
     if WRITE_COUNT.fetch_add(1, Ordering::Relaxed).is_multiple_of(PRUNE_CHECK_EVERY) {
