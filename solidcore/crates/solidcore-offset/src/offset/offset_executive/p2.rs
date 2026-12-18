@@ -651,7 +651,7 @@ fn face_fold(
     let domain = crate::topology::face::p2::uv_domain(original, face)?;
     let uv_box = [domain.min.x, domain.max.x, domain.min.y, domain.max.y];
     let distance = offset.offset_distance();
-    let least = least_wall(base, distance, Some(uv_box))?;
+    let least = least_wall(kernel, base, distance, Some(uv_box))?;
     Ok(
         match face_regularity(kernel, original, face, base, distance, uv_box, least)? {
             Regularity::Folds { largest, at } => Some((largest, at)),
