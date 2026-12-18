@@ -5303,6 +5303,15 @@ fn finish_pattern(
         shown_as_placed(s, paths.iter().map(|path| (format!("{path:?}"), path.as_slice())), cmd)?;
     }
     if !comps.is_empty() || picked.is_some() {
+        // Picked placements past the most a design holds are refused before the feature is added,
+        // as when they were placed once (each listing is placed once per copy): a pattern of them
+        // was refused before, and a feature added would place nothing and only warn.
+        if let Some((listed, _)) = &picked
+            && let Ok(mats) = solidcraft_doc::pattern_matrices(&s.doc, &s.model.state(), &pattern)
+            && s.doc.occurrences.len().saturating_add(listed.len().saturating_mul(mats.len())) > solidcraft_doc::MAX_OCCURRENCES
+        {
+            return Err(solidcraft_doc::DocError::Invalid("too many occurrences".into()).into());
+        }
         let (mut components, seeds) = picked.unwrap_or_default();
         for c in &comps {
             // resolve_component (main): ambiguous names error; keep managed Pattern path (#12116).
