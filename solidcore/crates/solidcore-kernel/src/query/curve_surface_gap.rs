@@ -5011,18 +5011,28 @@ fn composed_trim_gap_bound(
         return Ok(None);
     };
     let [curve, trim] = &chains;
+    let [lo, hi] = range;
+    let same_ends = curve.first() == trim.first() && curve.last() == trim.last();
     let mut breaks: Vec<f64> = curve.iter().chain(trim).copied().collect();
+    if !same_ends {
+        breaks.push(lo);
+        breaks.push(hi);
+    }
     breaks.sort_by(f64::total_cmp);
     breaks.dedup();
-    let [lo, hi] = range;
     let mut worst = 0.0_f64;
     let mut any = false;
     for ends in breaks.windows(2) {
         let &[a, b] = ends else {
             return Ok(None);
         };
-        // (only the spans that meet `range`)
-        if !(a < hi && lo < b) {
+        // (for equal outer domains, keep the existing spans meeting `range`; for unequal domains
+        // that both cover `range`, evaluate only the clipped spans inside `[lo, hi]`)
+        if same_ends {
+            if !(a < hi && lo < b) {
+                continue;
+            }
+        } else if !(lo <= a && b <= hi) {
             continue;
         }
         k.check_cancelled(OP)?;
@@ -5039,8 +5049,8 @@ fn composed_trim_gap_bound(
 type BreakpointPair = [Vec<f64>; 2];
 
 /// The structure [`composed_trim_gap_bound`] asks of its data: the curve's breakpoints and
-/// the trim's, over the same range, and the net's distinct knots in `u` and `v`, or `None`
-/// where it does not apply.
+/// the trim's, sharing endpoints or both covering `[lo, hi]`, and the net's distinct knots in
+/// `u` and `v`, or `None` where it does not apply.
 fn composed_inputs(
     cn: &NurbsCurve,
     wn: &NurbsCurve,
@@ -5067,7 +5077,11 @@ fn composed_inputs(
         return None;
     }
     let (curve, trim) = (distinct_knots(&cn.u), distinct_knots(&wn.u));
-    if curve.first() != trim.first() || curve.last() != trim.last() {
+    let covers =
+        |b: &[f64]| matches!((b.first(), b.last()), (Some(&d0), Some(&d1)) if d0 <= lo && hi <= d1);
+    if (curve.first() != trim.first() || curve.last() != trim.last())
+        && !(covers(&curve) && covers(&trim))
+    {
         return None;
     }
     let positive = |pw: &[f64]| {
