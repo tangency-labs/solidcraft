@@ -636,7 +636,7 @@ fn choose_fillet_type(extra: &mut serde_json::Map<String, Value>, index: usize, 
     }
     // Each type retains its draft options; command assembly filters the inactive type.
     if index == 2 {
-        match typed_end {
+        match &typed_end {
             Some(end) => {
                 extra.insert("radius2".into(), json!(end));
             }
