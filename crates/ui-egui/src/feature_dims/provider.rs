@@ -236,13 +236,15 @@ pub(crate) fn move_label(app: &mut SolveApp, ui: &egui::Ui, resp: &egui::Respons
     }
     let primary = egui::PointerButton::Primary;
     let released = resp.drag_stopped_by(primary);
+    // Response::dragged_by reads the same egui input lock.
+    let dragging = resp.dragged_by(primary);
     let pos = ui.input(|input| {
         if released {
             input.events.iter().find_map(|e| match e {
                 egui::Event::PointerButton { pos, button, pressed: false, .. } if *button == primary => Some(*pos),
                 _ => None,
             })
-        } else if resp.dragged_by(primary) && !input.events.iter().any(|e| matches!(e, egui::Event::PointerGone)) {
+        } else if dragging && !input.events.iter().any(|e| matches!(e, egui::Event::PointerGone)) {
             input.pointer.interact_pos()
         } else {
             None
