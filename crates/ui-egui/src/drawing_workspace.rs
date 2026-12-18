@@ -841,7 +841,13 @@ pub(crate) fn edit_in_place(app: &mut SolveApp, object: u64, at: egui::Pos2) -> 
         }
         (SheetText::Dimension(object), "ui.drawing_panel.dimension", text.to_owned())
     } else if let Some(note) = drawing.notes.by_id(object) {
-        let text = note.content.0.iter().map(|part| if let Part::Text(text) = part { Some(text.as_str()) } else { None }).collect::<Option<String>>();
+        let text = note
+            .content
+            .joined()
+            .0
+            .iter()
+            .map(|part| if let Part::Text(text) = part { Some(text.as_str()) } else { None })
+            .collect::<Option<String>>();
         let Some(text) = text.filter(|text| !text.contains('\n')) else { return false };
         (SheetText::Note(object), "ui.drawing_panel.note", text)
     } else {

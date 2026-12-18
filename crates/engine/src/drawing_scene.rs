@@ -110,7 +110,7 @@ use solidcraft_kernel::hlr::Source;
 use solidcraft_render::job::MAX_PICTURE_PIXEL_TESTS;
 use solidcraft_render::transmission::Transmission;
 use solidcraft_render::{FaceAppearance, ProductScene, VisualStyle};
-use solidcraft_sketch::PaperFonts;
+use solidcraft_sketch::{PaperFonts, Rich};
 use solidcraft_viewport::surface::OpaqueSurface;
 
 use crate::drawing_dimension_paper::ViewShape;
@@ -1494,7 +1494,7 @@ impl Annotation {
     fn reads_document(&self) -> bool {
         match self {
             Annotation::Dimension(_) => false,
-            Annotation::Note(note, _) => note.hardware.is_some() || note.content.0.iter().any(|part| matches!(part, Part::Field { .. })),
+            Annotation::Note(note, _) => note.hardware.is_some() || note.content.joined().0.iter().any(|part| matches!(part, Part::Field { .. })),
             Annotation::Balloon(_) => true,
         }
     }
@@ -2334,18 +2334,22 @@ fn drawn_notes(
         let tips = crate::drawing_note_paper::note_tips(s, d, note, resolved, &frame, "drawing.scene");
         // Centred on the view, as its frame is: the scene moves it to the view's centre.
         let end = d.sheet_of(&note.anchor).map(|at| d.sheet_terminator(at)).unwrap_or_default();
-        let paper = crate::drawing_note_paper::note_group(note, &text, &tips, LineKind::Thin.width_mm(group), end, lettering);
+        let paper = crate::drawing_note_paper::note_group_rich(note, &text, &tips, LineKind::Thin.width_mm(group), end, lettering);
         DrawnDimension { group: Some(Arc::new(paper.group)), fonts: paper.fonts, why: paper.why, pending: paper.pending, ..base }
     };
     notes.iter().enumerate().map(|(at, note)| one(at, note, &mut tree)).collect()
 }
 
 /// What `note` of `d` says on its sheet now, as the sheet sets it: a hardware callout what its hole's
-/// record says now (lost, the text it had); any other note its content, its fields read for its sheet.
-fn note_text(s: &Session, d: &Drawing, note: &Note, tree: &mut Tree<'_>) -> String {
-    crate::drawing_hardware_callout::text(s, d, note).unwrap_or_else(|| {
-        d.sheet_of(&note.anchor).and_then(|at| title_block_text::read(s, tree, d, at, std::iter::once(&note.content)).pop()).unwrap_or_default()
-    })
+/// record says now (lost, the text it had); any other note its content in its styles, its fields read for
+/// its sheet ([`crate::drawing_note_paper::note_text`]).
+fn note_text(s: &Session, d: &Drawing, note: &Note, tree: &mut Tree<'_>) -> Rich<String> {
+    if let Some(text) = crate::drawing_hardware_callout::text(s, d, note) {
+        return Rich::plain(&text);
+    }
+    let contents = crate::drawing_note_paper::note_contents(note);
+    let read = d.sheet_of(&note.anchor).map(|at| title_block_text::read(s, tree, d, at, contents.iter())).unwrap_or_default();
+    crate::drawing_note_paper::note_text(note, read)
 }
 
 /// `balloons`, each on its view (`frame`, as [`draw_dimensions`] gives it), read once, their edges
@@ -2513,12 +2517,13 @@ fn sheet_texts(s: &Session, d: &Drawing, sheet: u64, lettering: &Lettering, wait
     let mut texts = Vec::with_capacity(on.len() + tags.len() + lettered.len());
     if !on.is_empty() {
         let state = s.model.state();
-        let read = title_block_text::read(s, &mut Tree::new(&s.doc, &state), d, at, on.iter().map(|note| &note.content));
-        texts.extend(
-            on.iter()
-                .zip(read)
-                .map(|(note, text)| set(note.id, crate::drawing_note_paper::note_group(note, &text, &[], line_mm, d.sheet_terminator(at), &fonts))),
-        );
+        // Each note's contents ([`crate::drawing_note_paper::note_contents`]), read in one pass.
+        let contents: Vec<Vec<_>> = on.iter().map(|note| crate::drawing_note_paper::note_contents(note)).collect();
+        let mut read = title_block_text::read(s, &mut Tree::new(&s.doc, &state), d, at, contents.iter().flatten()).into_iter();
+        for (note, contents) in on.iter().zip(&contents) {
+            let text = crate::drawing_note_paper::note_text(note, read.by_ref().take(contents.len()).collect());
+            texts.push(set(note.id, crate::drawing_note_paper::note_group_rich(note, &text, &[], line_mm, d.sheet_terminator(at), &fonts)));
+        }
     }
     // Each placement's texts read the sheet's fields as a note's do and its prompts from its own answers.
     for mark in &lettered {

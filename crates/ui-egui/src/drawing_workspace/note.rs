@@ -73,6 +73,7 @@ fn ready(text: &str) -> bool {
 
 fn plain_text(note: &Note) -> Option<String> {
     note.content
+        .joined()
         .0
         .iter()
         .map(|part| match part {

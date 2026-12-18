@@ -12,18 +12,18 @@
 //! layout, which `drawing.note.inspect` answers with. A view's label is set the same way, without
 //! a leader ([`label_group`]).
 
-use cad_values::Vec2;
+use cad_values::{Seg2, Vec2};
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::dimension::Status;
 use solidcraft_doc::drawing::note::{Note, Resolved};
 use solidcraft_feature_drawing::leader;
 use solidcraft_geom::Aabb2;
-use solidcraft_geom::cell::HAlign;
+use solidcraft_geom::cell::{Content, HAlign};
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::paper::annotate::{EndStyle, LANDING_PER_LINE_WIDTH, Leader};
 use solidcraft_geom::paper::{Group, Item, ObjectKind};
 use solidcraft_geom::prelude::*;
-use solidcraft_sketch::{PaperFonts, TextAlign, TextStyle};
+use solidcraft_sketch::{PaperFonts, Paragraph, Rich, RichStroke, Run, TextAlign, TextStyle};
 
 use crate::drawing_dimension_paper::{GAP_MM, Layout, LineRole, OnPaper, TEXT_MM, Text, placed, terminator};
 
@@ -34,6 +34,23 @@ use crate::drawing_dimension_paper::{GAP_MM, Layout, LineRole, OnPaper, TEXT_MM,
 pub fn note_group(note: &Note, text: &str, tips: &[Vec2], line_mm: f64, ends: EndStyle, lettering: &PaperFonts) -> OnPaper {
     let cap_mm = note.cap_mm.unwrap_or(TEXT_MM);
     let text = Text::set_within(Some(text), cap_mm, note.wrap_mm, lettering, &style(note));
+    group_of(note, text, Vec::new(), tips, line_mm, ends, cap_mm)
+}
+
+/// [`note_group`] for styled text `rich` (its fields read): unstyled, exactly the plain text's group;
+/// styled, its runs in their faces, sizes and baselines and its underlines and strikethroughs, in a
+/// box that holds them, which its leaders and landings meet (#27221).
+pub fn note_group_rich(note: &Note, rich: &Rich<String>, tips: &[Vec2], line_mm: f64, ends: EndStyle, lettering: &PaperFonts) -> OnPaper {
+    if rich.is_unstyled() {
+        return note_group(note, &rich.text(), tips, line_mm, ends, lettering);
+    }
+    let cap_mm = note.cap_mm.unwrap_or(TEXT_MM);
+    let (text, strokes) = Text::set_rich(rich, cap_mm, note.wrap_mm, lettering, &style(note));
+    group_of(note, text, strokes, tips, line_mm, ends, cap_mm)
+}
+
+/// `note`'s group from its set `text` and the `strokes` its styles draw, with a leader to each of `tips`.
+fn group_of(note: &Note, text: Text, strokes: Vec<RichStroke>, tips: &[Vec2], line_mm: f64, ends: EndStyle, cap_mm: f64) -> OnPaper {
     // A note is its text: one whose text can't be set draws nothing, leaders included, and says why,
     // so the scene leaves it out rather than drawing an empty note.
     if text.why.is_some() {
@@ -62,6 +79,15 @@ pub fn note_group(note: &Note, text: &str, tips: &[Vec2], line_mm: f64, ends: En
         layout.text_boxes.push(crate::drawing_dimension_paper::text_box(centre, Vec2::X, text.half));
     }
     items.extend(placed(text.runs, text.half, cap_mm, centre, Vec2::X));
+    // Its strokes, placed as its runs are ([`placed`]): from the box's start, its first baseline
+    // `cap_mm` below the box's top.
+    let start = centre - Vec2::new(text.half.x, cap_mm - text.half.y);
+    items.extend(strokes.into_iter().map(|stroke| Item::Stroke {
+        path: vec![Seg2::Line { a: start + stroke.a, b: start + stroke.b }],
+        closed: false,
+        width_mm: stroke.width,
+        pattern: None,
+    }));
     OnPaper { group: Group { object: note.id, kind: ObjectKind::Note, items }, fonts: text.fonts, why, pending: text.pending, layout }
 }
 
@@ -132,10 +158,54 @@ pub fn label_group(view: u64, text: &str, cap_mm: f64, lettering: &PaperFonts) -
     (OnPaper { group, fonts: text.fonts, why: text.why, pending: text.pending, layout: Layout::default() }, text.half)
 }
 
+/// What `note`'s fields are read from, each as a sheet reads it ([`crate::title_block_text`]): its
+/// whole content, as few parts as say it, when it has no style; else each run's content alone, in
+/// order. [`note_text`] makes its text from what each says.
+pub fn note_contents(note: &Note) -> Vec<Content> {
+    if note.content.is_unstyled() {
+        return vec![note.content.joined()];
+    }
+    note.content.rich().paragraphs.iter().flat_map(|p| p.runs.iter().map(|run| Content(vec![run.content.clone()]))).collect()
+}
+
+/// `note`'s text, from `read`, what each of its [`note_contents`] says on its sheet: unstyled, the
+/// plain text a line a paragraph, as plain notes were always set; styled, each run saying what its
+/// content says in its own style, a line break in what a field says starting the next paragraph in
+/// the same paragraph style. A content `read` doesn't reach says nothing.
+pub fn note_text(note: &Note, read: Vec<String>) -> Rich<String> {
+    let mut read = read.into_iter();
+    if note.content.is_unstyled() {
+        return Rich::plain(&read.next().unwrap_or_default());
+    }
+    let mut paragraphs = Vec::new();
+    for p in &note.content.rich().paragraphs {
+        let empty = || Paragraph { runs: Vec::new(), align: p.align, list: p.list, indent: p.indent, line_spacing: p.line_spacing };
+        let mut here = empty();
+        for run in &p.runs {
+            let said = read.next().unwrap_or_default();
+            let mut lines = said.split('\n');
+            if let Some(first) = lines.next() {
+                here.runs.push(Run { content: first.to_string(), style: run.style });
+            }
+            for line in lines {
+                paragraphs.push(std::mem::replace(&mut here, empty()));
+                here.runs.push(Run { content: line.to_string(), style: run.style });
+            }
+        }
+        paragraphs.push(here);
+    }
+    Rich { paragraphs }
+}
+
 /// The box `note`'s text, reading `text`, takes at its place by its alignment (from its sheet's corner, or from
 /// its view's centre), set in `lettering` as [`note_group`] sets it; None while it isn't set.
-pub fn text_box(note: &Note, text: &str, lettering: &PaperFonts) -> Option<Aabb2> {
-    let set = Text::set_within(Some(text), note.cap_mm.unwrap_or(TEXT_MM), note.wrap_mm, lettering, &style(note));
+pub fn text_box(note: &Note, text: &Rich<String>, lettering: &PaperFonts) -> Option<Aabb2> {
+    let cap_mm = note.cap_mm.unwrap_or(TEXT_MM);
+    let set = if text.is_unstyled() {
+        Text::set_within(Some(&text.text()), cap_mm, note.wrap_mm, lettering, &style(note))
+    } else {
+        Text::set_rich(text, cap_mm, note.wrap_mm, lettering, &style(note)).0
+    };
     if set.runs.is_empty() {
         return None;
     }
@@ -169,3 +239,7 @@ fn leader(tip: Vec2, centre: Vec2, half: Vec2, line_mm: f64, ends: EndStyle, lan
 #[cfg(test)]
 #[path = "drawing_note_paper_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "drawing_note_rich_tests.rs"]
+mod rich_tests;

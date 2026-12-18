@@ -464,9 +464,9 @@ pub struct PaperLines {
     /// The distance between two lines' baselines (mm).
     pub pitch: f64,
     /// Each run with its line's start along and down from the first line's (mm, before turning).
-    runs: Vec<((f64, f64), TextRun)>,
+    pub(crate) runs: Vec<((f64, f64), TextRun)>,
     /// Each font once, in order of id, holding the glyphs its runs place.
-    fonts: Vec<Font>,
+    pub(crate) fonts: Vec<Font>,
     /// Original bytes and each run's source spans, before placement changes its fingerprint.
     source: String,
     source_spans: Vec<Vec<std::ops::Range<u32>>>,
@@ -572,6 +572,14 @@ impl PaperFonts {
         measure(&self.dirs, text, Some(&self.family), &self.language, height, wrap, style, self.wait)
     }
 
+    /// `rich` measured as [`crate::paper_rich_lines`] measures it, by this sheet's font-waiting rule:
+    /// waiting for the fonts to fall back to, or refusing with [`SketchError::FontPending`] until
+    /// they are known, as [`Self::lines`] does.
+    pub fn rich_lines(&self, rich: &crate::Rich<String>, height: f64, wrap: Option<f64>, style: &TextStyle) -> Result<crate::PaperRichLines> {
+        let lay = if self.wait { crate::paper_rich_lines_in } else { crate::paper_rich_lines_now };
+        lay(&self.dirs, rich, Some(&self.family), &self.language, height, wrap, style)
+    }
+
     /// Unwrapped text with its original source, using this sheet's font-waiting rule.
     /// For wrapped text, use [`Self::lines`] and [`PaperLines::set_with_flow`].
     pub fn text_with_flow(&self, text: &str, at: Vec2, height: f64, angle: f64, style: &TextStyle) -> Result<FlowedPaperText> {
@@ -619,7 +627,7 @@ impl<T> From<Result<T>> for Outcome<T> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn measure(
+pub(crate) fn measure(
     dirs: &[PathBuf],
     text: &str,
     family: Option<&str>,

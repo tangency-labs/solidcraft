@@ -2041,7 +2041,7 @@ fn broken_views_allow_sheet_notes_but_refuse_unmapped_view_anchors() {
         id: note,
         anchor: Anchor::Sheet(drawing.sheets[0].id),
         at: [10.0, 10.0],
-        content: Content(vec![Part::Text("Inspect before finishing".into())]),
+        content: Content(vec![Part::Text("Inspect before finishing".into())]).into(),
         cap_mm: None,
         wrap_mm: None,
         align: None,

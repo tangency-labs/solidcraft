@@ -97,6 +97,7 @@ pub mod measure;
 mod newer;
 pub mod note;
 pub mod projection_symbol;
+pub mod rich_content;
 pub mod sheet_set;
 mod sketch;
 pub mod symbol;

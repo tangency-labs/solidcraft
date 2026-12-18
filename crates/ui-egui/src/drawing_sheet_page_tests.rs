@@ -462,7 +462,7 @@ fn note_tool_places_text_on_the_active_sheet() {
     h.step(&json!({"click": [paper.x, paper.y]})).unwrap();
     let drawing = h.app.session.drawing("drawing.inspect").unwrap();
     let note = &drawing.notes[0];
-    assert_eq!(note.content.0, vec![solidcraft_engine::geom::cell::Part::Text("Deburr all edges".to_owned())]);
+    assert_eq!(note.content.joined().0, vec![solidcraft_engine::geom::cell::Part::Text("Deburr all edges".to_owned())]);
 }
 
 #[test]
@@ -518,7 +518,7 @@ fn an_open_note_editor_preserves_external_wrap_width_changes_and_saves_an_explic
     assert_eq!(saved(&h), (Some(25.0), Some(HAlign::Right)));
     let note = h.app.session.drawing("drawing.inspect").unwrap().notes.by_id(id).unwrap();
     assert!(
-        matches!(note.content.0.as_slice(), [solidcraft_engine::geom::cell::Part::Text(prefix), solidcraft_engine::geom::cell::Part::Field { .. }] if prefix == "Sheet ")
+        matches!(note.content.joined().0.as_slice(), [solidcraft_engine::geom::cell::Part::Text(prefix), solidcraft_engine::geom::cell::Part::Field { .. }] if prefix == "Sheet ")
     );
 }
 
@@ -1437,7 +1437,7 @@ fn double_click_edits_a_dimensions_or_a_notes_text_in_place() {
     let at = screen((bounds.min.x + bounds.max.x) / 2.0, (bounds.min.y + bounds.max.y) / 2.0);
     type_over(&mut h, at, "DEBURR ALL EDGES", "Enter");
     let drawing = h.app.session.drawing("drawing.inspect").unwrap();
-    assert_eq!(drawing.notes.by_id(note).unwrap().content.0, vec![solidcraft_engine::geom::cell::Part::Text("DEBURR ALL EDGES".to_owned())]);
+    assert_eq!(drawing.notes.by_id(note).unwrap().content.joined().0, vec![solidcraft_engine::geom::cell::Part::Text("DEBURR ALL EDGES".to_owned())]);
 
     // A view has no one text: its options open, as before.
     h.step(&json!({"click": screen(140.0, 180.0), "double": true})).unwrap();

@@ -182,7 +182,7 @@ pub enum TextAlign {
 }
 
 impl TextAlign {
-    fn is_left(&self) -> bool {
+    pub(crate) fn is_left(&self) -> bool {
         *self == TextAlign::Left
     }
 
@@ -299,7 +299,7 @@ fn is_one(x: &f64) -> bool {
 pub(crate) const SLANT_DEG: f64 = 12.0;
 /// Largest letter spacing (mm either way) and line spacing factor accepted.
 const MAX_LETTER_SPACING: f64 = 1e5;
-const LINE_SPACING_RANGE: (f64, f64) = (0.05, 100.0);
+pub(crate) const LINE_SPACING_RANGE: (f64, f64) = (0.05, 100.0);
 
 /// A capital height (mm) text can be set at: finite, above a micrometre and below a kilometre.
 pub(crate) fn check_height(height: f64) -> Result<()> {

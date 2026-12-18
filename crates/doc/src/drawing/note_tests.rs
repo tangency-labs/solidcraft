@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
+use solidcraft_geom::cell::Content;
 use solidcraft_geom::drawing_sheet::{self, Orientation, PaperSize};
 use solidcraft_geom::drawing_view::NamedView;
 
@@ -50,7 +51,7 @@ fn noted() -> (Drawing, [u64; 3]) {
             id: *id,
             anchor,
             at: [40.0, 25.0],
-            content: text("Break all edges"),
+            content: text("Break all edges").into(),
             cap_mm: None,
             wrap_mm: None,
             align: None,
@@ -331,4 +332,41 @@ fn a_notes_wrap_width_saves_and_an_older_note_has_none() {
     for hostile in [json!("60"), json!([60.0]), json!({})] {
         assert!(width(hostile.clone()).starts_with("damaged drawing: "), "{hostile}");
     }
+}
+
+/// N1: a note saved before styles (#27221), its text with line breaks and fields, reads back what it
+/// said and saves its content as it was; a styled note saves its paragraphs and reads back as saved;
+/// a broken styled content is refused, naming the note.
+#[test]
+fn a_notes_content_saves_as_before_unless_styled() {
+    let (d, [on_sheet, _, _]) = noted();
+    let id = ids::encode(on_sheet);
+    let older = json!([{"text": "Sheet "}, {"field": {"source": "sheet", "key": "number"}}, {"text": "\nof two\n"}]);
+    let mut v = file(&d);
+    note(&mut v, &id)["content"] = older.clone();
+    let read = Drawing::from_json(&v.to_string()).unwrap();
+    let content = &read.notes.by_id(on_sheet).unwrap().content;
+    assert!(content.is_unstyled());
+    assert_eq!(content.rich().paragraphs.len(), 3, "a paragraph a line");
+    let mut again = file(&read);
+    let saved = note(&mut again, &id)["content"].clone();
+    assert_eq!(
+        saved,
+        json!([{"text": "Sheet "}, {"field": {"source": "sheet", "key": "number", "format": {"unit": null, "decimals": null}}}, {"text": "\nof two\n"}])
+    );
+    // Styled: its paragraphs, and the same bytes again.
+    let styled = json!([{"runs": [{"content": {"text": "Break all edges"}, "style": {"bold": true, "underline": true}}], "align": "center"}]);
+    note(&mut v, &id)["content"] = styled.clone();
+    let read = Drawing::from_json(&v.to_string()).unwrap();
+    assert!(!read.notes.by_id(on_sheet).unwrap().content.is_unstyled());
+    assert_eq!(note(&mut file(&read), &id)["content"], styled);
+    assert_eq!(Drawing::from_json(&read.to_json().unwrap()).unwrap().to_json().unwrap(), read.to_json().unwrap());
+    // Broken: refused, naming the note.
+    let broken = |content: Value| refused(&d, |v| note(v, &id)["content"] = content);
+    assert_eq!(
+        broken(json!([{"runs": [{"content": {"text": "a\nb"}, "style": {"bold": true}}]}])),
+        format!("damaged drawing: note {id}: a run holds no line break: a break starts the next paragraph")
+    );
+    assert_eq!(broken(json!([{"runs": [], "align": "center"}])), format!("damaged drawing: note {id}: it has some text"));
+    assert!(broken(json!([{"runs": [{"content": {"text": "a"}, "style": {"blink": true}}]}])).starts_with("damaged drawing: "));
 }

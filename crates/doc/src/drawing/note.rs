@@ -9,7 +9,8 @@
 //! - **The alignment** ([`HAlign`], the one title blocks and tables use) says which end of the text
 //!   sits at the place: its start (left), its middle (centre) or its end (right), each line the same
 //!   way. A new note starts at its place; a note saved before this has none and keeps its layout.
-//! - **The content** is the title block's text with fields ([`Content`]), so a sheet's number works
+//! - **The content** is the title block's text with fields ([`Content`](solidcraft_geom::cell::Content)), so a sheet's number works
+//!   (styled by paragraph and run since #27221, [`RichContent`]; an unstyled note saves as before)
 //!   in a note. It reads what a note can name: never an answer given when a block was placed, or a
 //!   table's row.
 //! - **The branches** (#13059) are more leaders of a note on a view, each to an edge or a corner of
@@ -29,13 +30,14 @@ use std::ops::RangeInclusive;
 
 use cad_values::{Plane, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcraft_geom::cell::{Content, HAlign, Part, Source};
+use solidcraft_geom::cell::{HAlign, Part, Source};
 use solidcraft_geom::drawing_view::is_paper_coordinate;
 use solidcraft_geom::paper::MAX_SIDE_MM;
 
 use super::by_id::Record;
 use super::dimension::{Lookup, ModelEdge, ModelPoint, Reference, Status, check_edge, check_point};
 use super::hardware_callout::{self, HardwareRef};
+use super::rich_content::RichContent;
 use super::{Drawing, require};
 use crate::{DocError, Document, Model, Result, ids};
 
@@ -166,7 +168,7 @@ pub struct Note {
     pub anchor: Anchor,
     /// Where it sits, in millimetres of paper from its sheet's corner, or from its view's centre.
     pub at: [f64; 2],
-    pub content: Content,
+    pub content: RichContent,
     /// The height of its capitals on paper, when it sets its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cap_mm: Option<f64>,
@@ -276,11 +278,14 @@ impl Drawing {
             hole.validate()?;
             require(n.anchor.view().is_some(), || "a hardware callout is on a view".into())?;
         }
-        require(!n.content.0.is_empty(), || "it has some text".into())?;
+        // What it says is checked as a plain content's is: a style change is no new part.
+        let says = n.content.joined();
+        require(!says.0.is_empty(), || "it has some text".into())?;
         require(!n.format || matches!(n.anchor, Anchor::Sheet(_)), || "a note of a sheet's format is on a sheet".into())?;
-        n.content.validate().map_err(|e| DocError::Invalid(e.0.into()))?;
+        says.validate().map_err(|e| DocError::Invalid(e.0.into()))?;
+        n.content.check().map_err(DocError::Invalid)?;
         let can_read = |part: &Part| !matches!(part, Part::Field { source: Source::Prompt | Source::Row, .. });
-        require(n.content.0.iter().all(can_read), || "its fields read the drawing, its sheet, its component or its newest revision".into())?;
+        require(says.0.iter().all(can_read), || "its fields read the drawing, its sheet, its component or its newest revision".into())?;
         let [x, y] = n.at;
         require(is_paper_coordinate(x) && is_paper_coordinate(y), || format!("its place is at most {MAX_SIDE_MM} mm on paper"))?;
         require(n.cap_mm.is_none_or(|cap| CAP_MM.contains(&cap)), || format!("its text height is {} to {} mm", CAP_MM.start(), CAP_MM.end()))?;
