@@ -4689,3 +4689,66 @@ fn show_hide_on_a_plane_row_tells_a_selected_namesake_apart() {
     act(&mut app, &Target::Plane { id: mids[0] }, "Show/Hide");
     assert!(!app.session.visibility.hidden_origin.iter().any(|n| n == "Upper"), "{:?}", app.session.visibility.hidden_origin);
 }
+
+/// Move to Component ▸ (#34341): the timeline feature menu lists every destination the feature
+/// can go to — the other components and the design's top level, but not where it already is —
+/// and a choice moves the feature in one step, without activating the destination first.
+#[test]
+fn move_to_component_offers_destinations_and_moves_the_feature() {
+    let mut app = sample_app();
+    app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "Panel"})).unwrap();
+    let feature = app.session.doc.find_feature("Panel").unwrap().id;
+    app.run("component.create", json!({"name": "Part"})).unwrap();
+    app.run("component.activate", json!({"component": "root"})).unwrap();
+    let part = app.session.doc.components.iter().find(|c| c.name == "Part").unwrap().id;
+
+    let item = find(&context_menu::items(&app, &Target::Timeline { feature }), "Move to Component");
+    assert!(item.enabled);
+    assert!(item.children.iter().all(|c| c.label != "Top"), "the feature is already at the top level");
+    let choice = find(&item.children, "Part");
+    assert!(choice.enabled && choice.id == "component.move_features");
+    context_menu::run_item(&mut app, &choice, pos2(0.0, 0.0));
+    assert_eq!(app.session.doc.feature(feature).unwrap().component, part, "the feature moved into the part");
+
+    // Moved back the same way: the part's own menu now offers Top instead of the part.
+    let item = find(&context_menu::items(&app, &Target::Timeline { feature }), "Move to Component");
+    assert!(item.children.iter().all(|c| c.label != "Part"));
+    let top = find(&item.children, "Top");
+    context_menu::run_item(&mut app, &top, pos2(0.0, 0.0));
+    assert_eq!(app.session.doc.feature(feature).unwrap().component, 0, "the feature moved back to the top level");
+}
+
+/// Move to Component ▸ on a timeline folder moves everything in it (#34341): the submenu holds
+/// the folder's features, as Select Features picks them, and a choice moves them together.
+#[test]
+fn the_folder_menu_moves_its_features_to_a_component() {
+    let mut app = sample_app();
+    app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "Left", "body_name": "Left"})).unwrap();
+    app.run(
+        "solid.box",
+        json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "operation": "new_body", "name": "Right", "body_name": "Right"}),
+    )
+    .unwrap();
+    let group = app.run("timeline.group", json!({"name": "Pair", "features": ["Left", "Right"]})).unwrap()["group"].clone();
+    let id = ObjectId::from_json(&group).unwrap();
+    let a = app.session.doc.find_feature("Left").unwrap().id;
+    let b = app.session.doc.find_feature("Right").unwrap().id;
+    let start = app.session.doc.feature_index(a).unwrap();
+    let end = app.session.doc.feature_index(b).unwrap() + 1;
+    let folder = crate::timeline_fold::Folder { id, start, end, depth: 0, open: true };
+    let view = crate::timeline_fold::owned_view(&app);
+    let ids = crate::timeline_folders::folder_feature_ids(&app, &view, &folder);
+    assert_eq!(ids, vec![a, b], "the folder holds both its features");
+
+    app.run("component.create", json!({"name": "Part"})).unwrap();
+    app.run("component.activate", json!({"component": "root"})).unwrap();
+    let part = app.session.doc.components.iter().find(|c| c.name == "Part").unwrap().id;
+    let item = crate::timeline::move_to_component_item(&app, &ids);
+    assert!(item.enabled);
+    assert!(item.children.iter().all(|c| c.label != "Top"), "the folder's features are at the top level");
+    let choice = find(&item.children, "Part");
+    // The folder menu runs a choice through the menus' shared dispatch, as a click would.
+    context_menu::run_item(&mut app, &choice, pos2(0.0, 0.0));
+    let components: Vec<u64> = ids.iter().map(|&i| app.session.doc.feature(i).unwrap().component).collect();
+    assert_eq!(components, vec![part, part], "both of the folder's features moved together");
+}

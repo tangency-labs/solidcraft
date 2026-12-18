@@ -1238,6 +1238,8 @@ fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
                 .on(exists && app.session.group_refusal(&targets, parent).is_none()),
         );
     }
+    // Move to Component ▸ (#34341), as the History bar's feature menu offers.
+    items.push(crate::timeline::move_to_component_item(app, &targets));
     items
 }
 
