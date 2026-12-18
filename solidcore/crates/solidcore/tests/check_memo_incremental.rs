@@ -906,3 +906,91 @@ fn a_check_that_skips_leaves_its_body_as_a_check_that_runs_every_test() {
     }
     assert!(skipped >= 5, "only {skipped} checks skipped anything");
 }
+
+/// `make`'s body with editing turned on or off.
+fn editing(make: &dyn Fn() -> Brep, on: bool) -> impl Fn() -> Brep + '_ {
+    move || {
+        let mut b = make();
+        b.set_editing_enabled(on);
+        b
+    }
+}
+
+/// The check reads nothing of whether editing is enabled: every body here, primitives,
+/// plates, a boolean result and every vendored `.smb`, valid or not, gives the same lines in
+/// the full check (memo off) with editing on as with it off. This is what lets the memo keep
+/// a pass across the flag (`check_memo::body_salt`).
+#[test]
+fn every_body_checks_the_same_in_full_with_editing_on_and_off() {
+    let o = Point3::new(0.0, 0.0, 0.0);
+    let mut makers: Vec<(String, Maker)> = vec![
+        (
+            "box".into(),
+            Box::new(move || {
+                primitives::create_box(&mut Kernel::default(), o, 2.0, 3.0, 4.0).unwrap()
+            }),
+        ),
+        (
+            "torus".into(),
+            Box::new(move || {
+                primitives::create_torus(&mut Kernel::default(), o, 5.0, 1.5).unwrap()
+            }),
+        ),
+        ("box less cylinder".into(), Box::new(holed_block)),
+        ("2 by 2 holes".into(), Box::new(|| plate(2))),
+        (
+            "moved hole, tight tolerance".into(),
+            Box::new(|| {
+                let mut b = plate_with_first_hole_moved(2, 3e-4);
+                b.set_tolerance(1e-7);
+                b
+            }),
+        ),
+    ];
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for dir in [root.join("tests/data"), root.join("../../fixtures")] {
+        for path in smb_files(&dir) {
+            let bytes = std::fs::read(&path).unwrap();
+            if read_smb(bytes.clone()).is_some() {
+                makers.push((
+                    path.display().to_string(),
+                    Box::new(move || read_smb(bytes.clone()).unwrap()),
+                ));
+            }
+        }
+    }
+    assert!(makers.len() >= 25, "only {} bodies", makers.len());
+    for (label, make) in &makers {
+        let off = full(&editing(make.as_ref(), false));
+        let on = full(&editing(make.as_ref(), true));
+        assert_eq!(on, off, "{label}");
+    }
+}
+
+/// A body checked clean with editing on is clean with editing off, and the other way round:
+/// the second check skips every face, edge and vertex and gives the full check's lines (a
+/// removal checks its result with editing on, and the blend after it checks the same body
+/// with editing off).
+#[test]
+fn a_body_clean_with_editing_on_is_clean_with_it_off_and_back() {
+    for first in [true, false] {
+        let make = || plate(2);
+        let want = full(&make);
+        assert!(want.is_empty(), "the plate is valid: {want:?}");
+        let mut k = Kernel::default();
+        assert_eq!(on(&mut k, &editing(&make, first)), want, "first check");
+        assert_eq!(on(&mut k, &editing(&make, !first)), want, "second check");
+        let b = make();
+        let all = [
+            b.face_list().len(),
+            b.edge_list().len(),
+            b.vertex_list().len(),
+        ];
+        assert_eq!(
+            k.check_memo.borrow().last_clean(),
+            all,
+            "editing {first} then {}: everything clean the second time",
+            !first
+        );
+    }
+}

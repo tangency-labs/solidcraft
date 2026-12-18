@@ -247,10 +247,10 @@ fn schemas_and_the_key_check_agree() {
         &["bodies", "body_name", "body_names", "component", "margin", "margins", "name", "participants"],
     );
     assert_keys(input_schema_for::<ScaleParams>(), &["about", "bodies", "factor", "factors", "name", "origin", "participants"]);
-    assert_keys(input_schema_for::<OffsetPlaneParams>(), &["base", "centred", "name", "offset", "participants", "through"]);
+    assert_keys(input_schema_for::<OffsetPlaneParams>(), &["base", "centred", "name", "offset", "participants", "reverse", "through"]);
     assert_keys(
         input_schema_for::<PlaneAtAngleParams>(),
-        &["angle", "axis", "base", "direction_only", "name", "participants", "pivot", "through_axis"],
+        &["angle", "axis", "base", "direction_only", "name", "participants", "pivot", "reverse", "through_axis"],
     );
     assert_keys(
         input_schema_for::<MirrorParams>(),
@@ -1155,7 +1155,8 @@ fn fillet_replies_match_its_output_schema() {
     );
     run(json!({"edges": boss, "radius": "1 mm", "turn": "Swept"}));
     run(json!({"edges": boss, "radius": 1, "turn": "swept", "fit": "reduce"}));
-    let reduced = run(json!({"edges": [[20, 0, 10]], "radius": 15, "fit": "reduce"}));
+    // the boss's four top edges at 6, wider than its 5 high sides and 10 wide top: reduced
+    let reduced = run(json!({"edges": [[20, 10, 15], [25, 15, 15], [20, 20, 15], [15, 15, 15]], "radius": 6, "fit": "reduce"}));
     assert!(reduced.get("radius_applied").is_some_and(Value::is_number) && reduced.get("radii_applied").is_some_and(Value::is_array), "{reduced}");
     run(json!({"edges": [[20, 0, 10]], "radius": 1, "type": "chord"}));
     run(json!({"edges": [[20, 0, 10]], "type": "two_distance", "distance": 1, "distance2": "2 mm", "flip": true}));
