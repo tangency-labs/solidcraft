@@ -166,6 +166,8 @@ pub(super) fn refused(call: &'static str, e: solidcore_ops::Error, detail: Optio
     use solidcore_ops::Error as Ops;
     match e {
         Ops::Status(code) => Error::Status(code),
+        // named by ops, still the generic failure it was as a bare status
+        Ops::NoSectorForNewEdgeuse => Error::Status(solidcore_ops::error::FAILED),
         // the kernel's refusal of its input (`SM_ERR_INVALID_INPUT`), with its reason
         Ops::Refused { operation, reason } => Error::Rejected { operation, reason },
         Ops::NoRoom | Ops::SetbackTooLong { .. } => Error::NoRoom,

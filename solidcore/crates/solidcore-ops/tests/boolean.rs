@@ -15295,3 +15295,50 @@ fn a_wedge_a_hair_steep_is_cut_or_empty_never_refused() {
         }
     }
 }
+
+/// #34272: a Boolean whose face building finds no radial sector of an edge for a new face's edge
+/// use fails in `topology::brep::p6` with `TopologyFailure::NoSectorForNewEdgeuse`, caused by
+/// `topology::edge`'s `NoRadialSectorBetween` (the union of the coincident skins in
+/// `solidcore/tests/issue_1036_coincident_skin_sides.rs`, and
+/// `booleans/23570-sector-groove-cut-by-screwed-disc-top-wall` once the curve coincidence trim
+/// finds its crossing). `typed()` fell through to its wildcard for topology reasons, so ops gave
+/// only `Status(1001)`, displayed as the bare "solidcore failed (status 1001)". The refusal now
+/// names the cause. It stays a generic kernel failure standing for 1001, so every caller that
+/// tries another construction after a bare status (a blend run on past its ends, a face closing
+/// to a point, a draft with its blends taken off, a law's corner) still does, and its words
+/// still start with the status the application reads.
+#[test]
+fn a_boolean_whose_new_edge_use_finds_no_radial_sector_names_it() {
+    use solidcore::error::{topology::TopologyFailure, Failure, Reason};
+    let between = Failure::new(
+        "topology::edge",
+        Reason::Topology(TopologyFailure::NoRadialSectorBetween),
+    )
+    .into_error();
+    let kernel = Failure::new(
+        "topology::brep::p6",
+        Reason::Topology(TopologyFailure::NoSectorForNewEdgeuse),
+    )
+    .caused_by(between)
+    .into_error();
+    let refused = solidcore_ops::error::status(kernel);
+    let words = refused.to_string();
+    assert!(
+        words.starts_with("solidcore failed (status 1001): ") && words.contains("no radial sector"),
+        "the refusal names its cause: {words}"
+    );
+    assert_eq!(refused.name(), "NoSectorForNewEdgeuse", "{refused:?}");
+    assert!(refused.is_generic_kernel_failure(), "{refused:?}");
+    assert_eq!(refused.remedy(), None, "{refused:?}");
+
+    // another topology reason still passes on as the bare status
+    let other = solidcore_ops::error::status(
+        Failure::new(
+            "topology::edge",
+            Reason::Topology(TopologyFailure::NoRadialSectorBetween),
+        )
+        .into_error(),
+    );
+    assert_eq!(other.name(), "Status", "{other:?}");
+    assert_eq!(other.to_string(), "solidcore failed (status 1001)");
+}

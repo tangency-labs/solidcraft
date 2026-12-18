@@ -20,6 +20,8 @@ fn ssi_error(call: &'static str, e: solidcore_ops::Error, detail: Option<String>
     use solidcore_ops::Error as Ops;
     match (e, detail) {
         (Ops::Status(status), None) => Error::Status(status),
+        // named by ops, still the generic failure it was as a bare status
+        (Ops::NoSectorForNewEdgeuse, None) => Error::Status(solidcore_ops::error::FAILED),
         (Ops::Unsupported(ops::CURVE_NOT_BSPLINE), None) => Error::Unsupported,
         (Ops::Refused { reason: ops::POINT_NOT_FINITE, .. }, None) => Error::Solidcore(format!("{call}: {}", ops::POINT_NOT_FINITE)),
         (e, detail) => super::call::error(call, e, detail),
