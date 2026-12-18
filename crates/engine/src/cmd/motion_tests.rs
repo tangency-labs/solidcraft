@@ -791,6 +791,29 @@ fn contact_all_names_a_body_in_no_component() {
 }
 
 #[test]
+fn contact_check_reports_a_solid_pair_with_an_open_sheet_as_unchecked() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Solid", "parent": "root", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+    run(&mut s, "component.create", json!({"name": "Skin", "parent": "root", "grounded": false}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [2, 2], "p1": [8, 8]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({"sketch": "Outline", "body_name": "Sheet"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Skin:1", "translate": [0, 0, 5]}));
+    run(&mut s, "contact.create", json!({"occurrences": ["Solid:1", "Skin:1"]}));
+
+    let reply = run(&mut s, "contact.check", json!({}));
+    assert_eq!(reply["collisions"], json!([]), "{reply}");
+    let unchecked = reply["unchecked"].as_array().unwrap();
+    let expected = [("Solid:1", "Block"), ("Skin:1", "Sheet")];
+    assert_eq!(unchecked.len(), expected.len(), "{reply}");
+    for (occurrence, body) in expected {
+        assert!(unchecked.iter().any(|entry| entry["occurrence"] == occurrence && entry["body"] == body && entry["code"] == "overlap"), "{reply}");
+    }
+}
+
+#[test]
 fn contact_check_keeps_shallow_overlap_after_a_common_translation() {
     let mut s = Session::default();
     for (name, x) in [("Left", 0.0), ("Right", 9.99)] {

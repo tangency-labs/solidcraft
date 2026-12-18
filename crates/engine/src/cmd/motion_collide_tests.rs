@@ -60,16 +60,6 @@ fn contact_set_uses_the_contact_tolerance() {
 }
 
 #[test]
-fn a_pair_with_unavailable_geometry_is_reported_as_unchecked() {
-    let a = cube(0.0, 0.0, 0.0, 10.0);
-    // A mesh has no B-rep for the depth query. A failed query must not certify the pair clear.
-    let b = solidcraft_kernel::mesh_body(&[Vec3::new(1.0, 1.0, 1.0), Vec3::new(9.0, 2.0, 3.0), Vec3::new(2.0, 9.0, 9.0)], &[[0, 1, 2]]).unwrap();
-    let (pairs, unchecked) = collide_set(&[(1, &a), (2, &b)]).unwrap();
-    assert!(pairs.is_empty(), "{pairs:?}");
-    assert_eq!(unchecked, [(0, NotChecked::Overlap), (1, NotChecked::Overlap)]);
-}
-
-#[test]
 fn exhausted_depth_work_leaves_only_the_near_pair_unchecked() {
     let a = cube(0.0, 0.0, 0.0, 10.0);
     let b = cube(9.0, 0.0, 0.0, 10.0);
@@ -115,7 +105,7 @@ mod exact_boxes_first {
             let outer = solidcraft_kernel::transform_matrix(&outer, frame).unwrap();
             let inner = solidcraft_kernel::transform_matrix(&inner, frame).unwrap();
             for body in [&outer, &inner] {
-                assert_eq!((body.face_count(), body.edge_count()), (6, 12));
+                assert_eq!((body.face_count(), body.edge_count(), body.vertex_count(), body.shell_count()), (6, 12, 8, 1));
             }
             let (pairs, unchecked) = collide_set(&[(7, &outer), (9, &inner)]).unwrap();
             assert!(unchecked.is_empty(), "turned={turned}: {unchecked:?}");
@@ -181,5 +171,11 @@ mod exact_boxes_first {
         let cancelled = solidcraft_doc::progress::watch(progress, || collide_set(&tagged));
         assert!(matches!(cancelled, Err(crate::EngineError::Cancelled(cmd)) if cmd == "contact.check"));
         assert_eq!(DEPTH_QUERIES.with(Cell::get), 1);
+
+        // A stopped kernel token reaches the adapter path even without a command progress watch.
+        let stop = solidcraft_kernel::Stop::new();
+        stop.stop();
+        let stopped = stop.within(|| collide_set(&[(0, &bodies[0]), (1, bodies.last().unwrap())]));
+        assert!(matches!(stopped, Err(crate::EngineError::Cancelled(cmd)) if cmd == "contact.check"));
     }
 }
