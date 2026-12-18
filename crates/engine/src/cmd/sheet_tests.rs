@@ -1452,33 +1452,37 @@ fn a_contour_flange_arc_between_two_lines_is_a_bend_of_its_own_radius() {
     }
 }
 
-/// A leg too short to show leaves the bend's radius alone (#34077): a quarter turn of radius 5
-/// between a leg of 1e-4 mm and one of 20 mm is a bend of inside radius 5; with the first leg
-/// 1e-6 mm it is the same bend, or it is refused, but it is never a bend of another radius.
+/// A leg too short to show never changes the bend's radius (#34077): a quarter turn of radius 5
+/// between a leg and one of 20 mm. A leg of 1e-4 mm builds the bend of radius 5, volume
+/// 100 (20 + leg + 3 pi). A leg short enough that both its ends lie within the chain's
+/// 1e-5 mm of the arc (1e-6 mm, and 12e-6 mm with the arc starting 7e-6 from its start) leaves
+/// the order of the chain open, and is refused by name, not built at another radius.
 #[test]
 fn a_contour_flange_arc_after_a_hair_of_a_leg_keeps_its_radius_or_is_refused() {
-    let build = |hair: f64| {
+    let build = |leg_end: f64, arc_x: f64| {
         let mut s = Session::default();
         curved_contour_rule(&mut s);
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
-        run(&mut s, "sketch.line", json!({"points": [[0, 0], [hair, 0]], "ids": ["l1"]}));
-        let arc = run(&mut s, "sketch.arc.center_point", json!({"center": [hair, 5], "start": [hair, 0], "sweep": 90}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [leg_end, 0]], "ids": ["l1"]}));
+        let arc = run(&mut s, "sketch.arc.center_point", json!({"center": [arc_x, 5], "start": [arc_x, 0], "sweep": 90}));
         let arc = arc["created"]["curves"][0].clone();
-        run(&mut s, "sketch.line", json!({"points": [[hair + 5.0, 5], [hair + 5.0, 25]], "ids": ["l2"]}));
+        run(&mut s, "sketch.line", json!({"points": [[arc_x + 5.0, 5], [arc_x + 5.0, 25]], "ids": ["l2"]}));
         run(&mut s, "sketch.finish", json!({}));
-        let made = s.execute("sheet.flange", &json!({"type": "contour", "sketch": "Profile", "curves": ["l1", arc, "l2"], "distance": 50})).is_ok();
+        let made = s.execute("sheet.flange", &json!({"type": "contour", "sketch": "Profile", "curves": ["l1", arc, "l2"], "distance": 50}));
         (s, made)
     };
-    let (mut reference, made) = build(1e-4);
-    assert!(made, "the 1e-4 mm leg builds");
+    let (mut reference, made) = build(1e-4, 1e-4);
+    assert!(made.is_ok(), "the 1e-4 mm leg builds: {made:?}");
     let (f, _) = contour_flat(&mut reference);
-    let radius = |f: &Value| f["bends"][0]["radius_mm"].as_f64().or_else(|| f["bends"][0]["radius"].as_f64());
-    assert!(radius(&f).is_some_and(|r| (r - 5.0).abs() < 1e-6), "{f}");
-    let (mut tiny, made) = build(1e-6);
-    if made {
-        let f = flat(&mut tiny);
-        assert!(radius(&f).is_some_and(|r| (r - 5.0).abs() < 1e-6), "a hair of a leg changed the bend: {f}");
-        assert!(rel(volume(&mut tiny), volume(&mut reference)) < 1e-6, "volume differs from the 1e-4 leg's");
+    let radius = f["bends"][0]["radius_mm"].as_f64().or_else(|| f["bends"][0]["radius"].as_f64());
+    assert!(radius.is_some_and(|r| (r - 5.0).abs() < 1e-6), "{f}");
+    let want = 100.0 * (20.0 + 1e-4 + 3.0 * PI);
+    let v = volume(&mut reference);
+    assert!(rel(v, want) < 1e-6, "{v} vs {want}");
+    for (leg_end, arc_x) in [(1e-6, 1e-6), (7e-6, 7e-6), (12e-6, 7e-6), (19e-6, 19e-6)] {
+        let (_, made) = build(leg_end, arc_x);
+        let why = made.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(why.contains("too short to carry its bend"), "leg {leg_end}, arc at {arc_x}: {why:?}");
     }
 }
 

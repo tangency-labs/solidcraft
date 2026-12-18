@@ -73,8 +73,10 @@ use crate::{DocError, ModelBody, Result};
 /// Normals closer than this (radians) meet smoothly: the sheet runs on across their edge.
 const SMOOTH: f64 = 1e-6;
 
-/// A line this short (mm) or shorter beside a contour arc has no direction to run on to the bend's sharp.
-const HAIR_LEG: f64 = 1e-5;
+/// A line this short (mm) or shorter beside a contour arc may have both ends within the chain's
+/// join tolerance (1e-5 mm) of the arc, so the order the chain was walked in (and with it which
+/// side the material is on) is open, and it has no direction to run on to the bend's sharp.
+const HAIR_LEG: f64 = 2e-5;
 
 /// The rule's values Convert works with.
 #[derive(Clone, Copy, Debug)]
