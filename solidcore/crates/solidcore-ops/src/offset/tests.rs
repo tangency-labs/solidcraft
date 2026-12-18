@@ -15309,6 +15309,40 @@ fn a_torus_grown_past_its_hole_is_trimmed_at_its_axis() {
     assert!(x.check(crate::CheckLevel::All).unwrap().is_valid());
 }
 
+/// The torus of the test above, its one face moved 3 out (Offset Face of every face of the
+/// solid): the move is the solid's offset, the same apple trimmed at the axis, by the same
+/// closed form, and not the tube crossing itself through the axis, which the general move
+/// keeps and refuses. Moved 1, short of the hole, it is the torus of tube 3 (Pappus,
+/// `V = 2 pi^2 R t^2`, `A = 4 pi^2 R t`), as before.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_torus_face_moved_past_its_hole_is_trimmed_at_its_axis() {
+    all_fixes();
+    let (big, t) = (4.0f64, 5.0f64);
+    let h = det::sqrt(t * t - big * big);
+    let seg = t * t * det::acos(big / t) - big * h;
+    let seg_x = big - 2.0 * h * h * h / (3.0 * seg);
+    let v = 2.0 * PI * (PI * t * t * big - seg * seg_x);
+    let half = det::acos(-big / t);
+    let a = 2.0 * PI * (2.0 * t * half) * (big + t * det::sin(half) / half);
+    let x = crate::make_torus([0.0; 3], big, 2.0).unwrap();
+    let o = order(&x);
+    offset_faces(&x, &o, &[0], 3.0).unwrap();
+    let area = x.area(1e-10).unwrap();
+    assert!(rel(volume(&x), v) < 1e-9, "V {} vs {v}", volume(&x));
+    assert!(rel(area, a) < 1e-9, "A {area} vs {a}");
+    assert!(x.check(crate::CheckLevel::All).unwrap().is_valid());
+
+    let short = crate::make_torus([0.0; 3], big, 2.0).unwrap();
+    let o = order(&short);
+    offset_faces(&short, &o, &[0], 1.0).unwrap();
+    let t = 3.0f64;
+    let (v, a) = (2.0 * PI * PI * big * t * t, 4.0 * PI * PI * big * t);
+    assert!(rel(volume(&short), v) < 1e-9, "V {} vs {v}", volume(&short));
+    let area = short.area(1e-10).unwrap();
+    assert!(rel(area, a) < 1e-9, "A {area} vs {a}");
+}
+
 /// Thickening a closed single-shell sheet produces a hollow two-shell solid (solidcraft#2693):
 /// outer shell facing outward, inner shell facing into the void cavity. Tested against exact
 /// closed-form volumes and areas on a sphere, a cube, a circular torus, and an inside-out box,
