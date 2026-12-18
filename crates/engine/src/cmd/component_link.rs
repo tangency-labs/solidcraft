@@ -1551,8 +1551,15 @@ fn read_once(
 type Linked = (String, solidcraft_io::StepFeature, Vec<Vec<String>>, solidcraft_doc::Metadata, Vec<SourceProperties>, Vec<MeshData>, Vec<String>);
 
 /// A linked design's canvases and decals, each on a plane in the design's own coordinates (the
-/// frame its linked bodies come in), with what could not be carried as it is.
-type LinkedImages = (Vec<solidcraft_doc::canvas::Canvas>, Vec<String>);
+/// frame its linked bodies come in) and with the face it is attached to there, with what could
+/// not be carried as it is.
+type LinkedImages = (Vec<LinkedImage>, Vec<String>);
+
+#[derive(Clone)]
+struct LinkedImage {
+    canvas: solidcraft_doc::canvas::Canvas,
+    face: Option<solidcraft_doc::canvas::LinkedCanvasFace>,
+}
 
 #[derive(Clone)]
 struct SourceProperties {
@@ -3163,9 +3170,10 @@ fn design_bodies_reading(
 /// The canvases and decals of `part`, the design saved as `shown`, each where the design shows
 /// it, on a fixed plane in the design's own coordinates: the frame its linked bodies come in, so
 /// added to the linked component they sit on the bodies as in the design and move with each
-/// placement. One that follows sketch points comes in where they put it now and no longer
-/// follows them; one those points stretch keeps its image's own shape, and is named in the
-/// warnings. Hidden ones come in hidden.
+/// placement. One attached to a face says which, so that it is attached to the linked body's face
+/// once that is there ([`attach_design_images`]). One that follows sketch points comes in where
+/// they put it now and no longer follows them; one those points stretch keeps its image's own
+/// shape, and is named in the warnings. Hidden ones come in hidden.
 fn design_images(part: &Session, shown: &str) -> LinkedImages {
     use cad_values::{Plane, Vec2};
     let (vals, _) = part.doc.param_values();
@@ -3205,7 +3213,7 @@ fn design_images(part: &Session, shown: &str) -> LinkedImages {
                 }
             },
         }
-        images.push(image);
+        images.push(LinkedImage { canvas: image, face: part.doc.linked_canvas_face(&vals, c, &state) });
     }
     (images, warnings)
 }
@@ -4894,9 +4902,14 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         hide_hidden_source_placements(s, comp, id, &properties, &source_tree.hidden, None);
     }
+    let on_faces = images_on_faces(&images);
     let brought = add_design_images(s, comp, &name, images)?;
     if let Some(kept) = s.doc_mut().links.get_mut(&comp) {
         kept.canvases = Some(brought);
+    }
+    let mut attached = (*s.doc).clone();
+    if attach_design_images(s, &mut attached, comp, &on_faces) {
+        s.set_doc(attached);
     }
     s.refresh();
     let st = s.model.state();
@@ -5107,9 +5120,9 @@ pub(super) fn flexible_inside_refusal(s: &Session, subtree: &std::collections::B
 /// name, or takes `<name> (<component>)` when this design already has an image so named. Returns
 /// what was added, as (the image's id in the linked design, its id here), which the link keeps
 /// ([`DesignLink::canvases`]).
-fn add_design_images(s: &mut Session, comp: u64, component: &str, images: Vec<solidcraft_doc::canvas::Canvas>) -> Result<Vec<(ObjectId, ObjectId)>> {
+fn add_design_images(s: &mut Session, comp: u64, component: &str, images: Vec<LinkedImage>) -> Result<Vec<(ObjectId, ObjectId)>> {
     let mut brought = Vec::with_capacity(images.len());
-    for mut image in images {
+    for LinkedImage { canvas: mut image, .. } in images {
         let doc = s.doc_mut();
         let from = image.id;
         image.id = doc.new_object_id()?;
@@ -5128,6 +5141,39 @@ fn add_design_images(s: &mut Session, comp: u64, component: &str, images: Vec<so
     Ok(brought)
 }
 
+/// The images among `images` that are attached to a face of the linked design, by id there.
+fn images_on_faces(images: &[LinkedImage]) -> ImagesOnFaces {
+    images.iter().filter_map(|image| Some((image.canvas.id, image.face.clone()?))).collect()
+}
+
+/// The images a linked design has on faces, by their ids in that design.
+type ImagesOnFaces = Vec<(ObjectId, solidcraft_doc::canvas::LinkedCanvasFace)>;
+
+/// Attaches to their faces, in `doc`, the images link `comp` brought that the linked design has
+/// on faces (`on_faces`), once the model has the link's bodies: such an image is part of its
+/// body's look, so it goes when the body does and follows its face. An image already attached
+/// stays so, unless its face is gone. Returns whether it attached any.
+fn attach_design_images(s: &Session, doc: &mut Document, comp: u64, on_faces: &ImagesOnFaces) -> bool {
+    if on_faces.is_empty() {
+        return false;
+    }
+    let Some(link) = doc.links.get(&comp) else { return false };
+    let feature = link.feature;
+    let brought = link.canvases.clone().unwrap_or_default();
+    let state = s.model.state();
+    let (vals, _) = doc.param_values();
+    let mut attached = false;
+    for (source, face) in on_faces {
+        let Some((_, here)) = brought.iter().find(|(from, _)| from == source) else { continue };
+        let Some(canvas) = doc.canvases.iter().find(|c| c.id == *here && c.component == comp) else { continue };
+        if !matches!(canvas.plane, solidcraft_doc::PlaneRef::Custom { .. }) && doc.canvas_plane_local(&vals, canvas, &state).is_ok() {
+            continue;
+        }
+        attached |= doc.attach_linked_canvas(*here, face, feature, &state);
+    }
+    attached
+}
+
 /// The linked design's canvases and decals ([`design_images`]) made the component's own again, as
 /// Update Links reads the design: the ones the design gained are added ([`add_design_images`]) and
 /// the ones it no longer has are taken away. Only the images this link brought go with it
@@ -5139,7 +5185,7 @@ fn reconcile_design_images(s: &mut Session, comp: u64, component: &str, images: 
     let Some(brought) = s.doc.links.get(&comp).and_then(|link| link.canvases.clone()) else {
         return Ok((false, warnings));
     };
-    let now: std::collections::BTreeSet<ObjectId> = images.iter().map(|image| image.id).collect();
+    let now: std::collections::BTreeSet<ObjectId> = images.iter().map(|image| image.canvas.id).collect();
     // What the link brought and the design still has keeps its place; the rest leaves with the
     // design.
     let mut next: Vec<(ObjectId, ObjectId)> = brought.iter().copied().filter(|(source, _)| now.contains(source)).collect();
@@ -5151,8 +5197,7 @@ fn reconcile_design_images(s: &mut Session, comp: u64, component: &str, images: 
         doc.canvases.retain(|c| !(gone.contains(&c.id) && c.component == comp));
         changed = doc.canvases.len() != before;
     }
-    let fresh: Vec<solidcraft_doc::canvas::Canvas> =
-        images.into_iter().filter(|image| !brought.iter().any(|(source, _)| *source == image.id)).collect();
+    let fresh: Vec<LinkedImage> = images.into_iter().filter(|image| !brought.iter().any(|(source, _)| *source == image.canvas.id)).collect();
     if !fresh.is_empty() {
         let added = add_design_images(s, comp, component, fresh)?;
         changed = changed || !added.is_empty();
@@ -5288,6 +5333,8 @@ struct ApplyContext<'a> {
     link_warnings: &'a mut [Vec<String>],
     kept_imports: &'a mut Vec<std::sync::Arc<solidcraft_kernel::StepImport>>,
     rebind_queue: &'a mut Vec<(usize, u64, Option<std::sync::Arc<solidcraft_doc::ModelState>>)>,
+    /// The links whose design has images on faces, to attach once the model has their bodies.
+    image_queue: &'a mut Vec<(u64, ImagesOnFaces)>,
     tie_queue: &'a mut Vec<(usize, String, Vec<TieNumberedJointSide>)>,
     realigned_features: &'a mut std::collections::HashSet<u64>,
     post_entries: &'a mut Vec<PostRefreshEntry>,
@@ -5359,6 +5406,10 @@ fn apply_evaluated_link(
     ctx.link_warnings[slot].extend(eval.warnings);
     ctx.link_warnings[slot].extend(eval.repair_notes);
     // The design's canvases and decals follow it, as its bodies do.
+    let on_faces = images_on_faces(&eval.images.0);
+    if !on_faces.is_empty() {
+        ctx.image_queue.push((comp, on_faces));
+    }
     let (images_changed, image_warnings) = reconcile_design_images(ctx.s, comp, &cname, eval.images)?;
     ctx.link_warnings[slot].extend(image_warnings);
     if images_changed {
@@ -5815,6 +5866,7 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
     let mut read_components: Vec<u64> = Vec::new();
     let mut kept_imports: Vec<std::sync::Arc<solidcraft_kernel::StepImport>> = Vec::new();
     let mut rebind_queue: Vec<(usize, u64, Option<std::sync::Arc<solidcraft_doc::ModelState>>)> = Vec::new();
+    let mut image_queue: Vec<(u64, ImagesOnFaces)> = Vec::new();
     let mut tie_queue: Vec<(usize, String, Vec<TieNumberedJointSide>)> = Vec::new();
     let mut realigned_features: std::collections::HashSet<u64> = std::collections::HashSet::new();
     let mut post_entries: Vec<PostRefreshEntry> = Vec::new();
@@ -5941,6 +5993,7 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
                     link_warnings: &mut link_warnings,
                     kept_imports: &mut kept_imports,
                     rebind_queue: &mut rebind_queue,
+                    image_queue: &mut image_queue,
                     tie_queue: &mut tie_queue,
                     realigned_features: &mut realigned_features,
                     post_entries: &mut post_entries,
@@ -6105,6 +6158,7 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
                     link_warnings: &mut link_warnings,
                     kept_imports: &mut kept_imports,
                     rebind_queue: &mut rebind_queue,
+                    image_queue: &mut image_queue,
                     tie_queue: &mut tie_queue,
                     realigned_features: &mut realigned_features,
                     post_entries: &mut post_entries,
@@ -6141,8 +6195,9 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
     let mut any_tree_needs_refresh = false;
     let mut tree_refreshed_slots: Vec<(usize, u64)> = Vec::new();
     let mut tree_gone_joints: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
-    let needs_doc_edit =
-        !rebind_queue.is_empty() || tree_queue.iter().any(|(_, comp, _, source, keep, _)| !tree::is_noop_empty(&s.doc, *comp, source, *keep));
+    let needs_doc_edit = !rebind_queue.is_empty()
+        || !image_queue.is_empty()
+        || tree_queue.iter().any(|(_, comp, _, source, keep, _)| !tree::is_noop_empty(&s.doc, *comp, source, *keep));
     if needs_doc_edit {
         let mut doc = (*s.doc).clone();
         if !rebind_queue.is_empty() {
@@ -6172,6 +6227,12 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
                     tree_refreshed_slots.push((slot, comp));
                     tree_gone_joints.extend(out.gone_joints);
                 }
+            }
+        }
+        for (comp, on_faces) in &image_queue {
+            if attach_design_images(s, &mut doc, *comp, on_faces) {
+                tree_changed.insert(*comp, true);
+                any_tree_doc_changed = true;
             }
         }
         if rebind_modified_doc || any_tree_doc_changed {
@@ -8080,6 +8141,7 @@ fn take_design(
     // The model before the link's bodies are replaced: a joint that stays where it is when the
     // link starts to keep components was found on these bodies ([`tree::sync`]).
     let as_it_was = s.model.state();
+    let bodies_before = s.model.result(link.feature).map(|r| r.state.clone());
     let previous_world_names: std::collections::HashMap<String, Vec<String>> = {
         let names = solidcraft_doc::WorldNames::new(&s.doc, &as_it_was);
         let mut placements_by_component: std::collections::HashMap<u64, Vec<Vec<u64>>> = std::collections::HashMap::new();
@@ -8206,6 +8268,10 @@ fn take_design(
     }
     let (_, kept_metadata) = inherit_metadata(s, comp, &metadata);
     warnings.extend(kept_metadata);
+    // An image on a face of the bodies replaced goes on that face of the new ones.
+    if let (Some(before), Some(now)) = (bodies_before, s.model.result(link.feature).map(|r| r.state.clone())) {
+        warnings.extend(s.doc_mut().rebind_linked_canvases(link.feature, &before, &now));
+    }
     s.refresh();
     // A face the new design names otherwise (its feature made again, a STEP imported again) is
     // found again where it was, so a joint on it is not lost; a face that still has its name, or

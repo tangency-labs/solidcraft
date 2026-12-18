@@ -417,6 +417,103 @@ fn update_links_follows_the_canvases_a_linked_design_brings() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A decal of a linked design stays part of its body's look: it is attached to the linked body's
+/// face, so it goes when the link's feature is suppressed (as a configuration does), follows the
+/// face through Update Links, and stays on it when the part moves into another component. An
+/// image a link brought on a fixed plane before is attached by Update Links, and a decal added
+/// here on the linked body follows its face too. A canvas on a plane stays on it.
+#[test]
+fn a_linked_designs_decals_stay_on_their_faces() {
+    let png = || {
+        let mut b = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        b.extend(20u32.to_be_bytes());
+        b.extend(10u32.to_be_bytes());
+        b.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        crate::tests::image_file(&b)
+    };
+    let dir = folder("images-on-faces");
+    let file = dir.join("board.sc");
+    let save_board = |thickness: f64| {
+        let mut board = Session::default();
+        run(&mut board, "solid.box", json!({"length": 40, "width": 20, "height": thickness, "name": "Board"}));
+        run(&mut board, "canvas.decal", json!({"path": png(), "face": [20, 10, thickness], "width": 10, "name": "Top"}));
+        run(&mut board, "canvas.decal", json!({"path": png(), "face": [20, 10, 0], "width": 10, "flip": true, "name": "Bottom"}));
+        run(&mut board, "canvas.decal", json!({"path": png(), "face": [20, 10, thickness], "width": 10, "offset": 0.5, "name": "Lifted"}));
+        run(&mut board, "canvas.insert", json!({"path": png(), "plane": "XY", "width": 10, "name": "Reference"}));
+        run(&mut board, "file.save", json!({"path": file}));
+        board
+    };
+    // Each image's corners in the world, or nothing when it has no place to be drawn at.
+    let corners = |s: &Session, name: &str| {
+        let (vals, _) = s.doc.param_values();
+        let c = s.doc.canvases.iter().find(|c| c.name == name).unwrap_or_else(|| panic!("no image `{name}`"));
+        s.doc.canvas_corners(&vals, c, &s.model.state()).ok()
+    };
+    let same = |s: &Session, board: &Session, moved: [f64; 3], when: &str| {
+        for name in ["Top", "Bottom", "Lifted", "Reference"] {
+            let (got, want) = (corners(s, name).unwrap_or_else(|| panic!("{when}: `{name}` is lost")), corners(board, name).unwrap());
+            for (g, w) in got.iter().zip(want) {
+                let off = [g.x - w.x - moved[0], g.y - w.y - moved[1], g.z - w.z - moved[2]];
+                assert!(off.iter().all(|d| d.abs() < 1e-6), "{when}: {name}: {got:?} vs {want:?}");
+            }
+        }
+    };
+    let on_face = |s: &Session, name: &str| s.doc.canvases.iter().find(|c| c.name == name).unwrap().on_face();
+
+    let board = save_board(5.0);
+    let mut s = Session::default();
+    let inserted = run(&mut s, "component.insert_design", json!({"path": file, "translate": [100, 0, 0]}));
+    let (component, feature) = (inserted["component"].as_u64().unwrap(), inserted["feature"].as_u64().unwrap());
+    same(&s, &board, [100.0, 0.0, 0.0], "inserted");
+    assert!(on_face(&s, "Top") && on_face(&s, "Bottom") && !on_face(&s, "Lifted") && !on_face(&s, "Reference"));
+    run(&mut s, "canvas.decal", json!({"path": png(), "face": [120, 10, 5], "width": 4, "name": "By hand"}));
+
+    // Suppressed, the board has no faces: what was on them has no place, the reference keeps its.
+    run(&mut s, "timeline.suppress", json!({"feature": feature, "suppressed": true}));
+    assert!(["Top", "Bottom", "Lifted", "By hand"].iter().all(|name| corners(&s, name).is_none()));
+    assert!(corners(&s, "Reference").is_some());
+    run(&mut s, "timeline.suppress", json!({"feature": feature, "suppressed": false}));
+    same(&s, &board, [100.0, 0.0, 0.0], "unsuppressed");
+
+    // A thicker board: its images follow its faces, and so does the decal added here.
+    let board = save_board(8.0);
+    run(&mut s, "component.update_links", json!({}));
+    same(&s, &board, [100.0, 0.0, 0.0], "updated");
+    assert!(corners(&s, "By hand").unwrap().iter().all(|p| (p.z - 8.0).abs() < 1e-6), "the decal added here follows its face");
+
+    // Saved and opened again, then moved into another component.
+    let assembly = dir.join("assembly.sc");
+    run(&mut s, "file.save", json!({"path": assembly}));
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": assembly}));
+    same(&s, &board, [100.0, 0.0, 0.0], "opened again");
+    let outer = run(&mut s, "component.create", json!({"name": "Outer", "activate": false}))["component"].as_u64().unwrap();
+    let occurrence = s.doc.occurrences.iter().find(|o| o.component == component).unwrap().id;
+    run(&mut s, "occurrence.reparent", json!({"occurrence": occurrence, "parent": outer}));
+    same(&s, &board, [100.0, 0.0, 0.0], "in another component");
+
+    // Relinked to a thinner copy, they follow its faces.
+    let board = save_board(3.0);
+    run(&mut s, "component.relink", json!({"component": component, "path": file}));
+    same(&s, &board, [100.0, 0.0, 0.0], "relinked");
+
+    // The images as a link brought them before: each on a fixed plane.
+    let mut old = Session::default();
+    run(&mut old, "component.insert_design", json!({"path": file}));
+    let fixed: Vec<_> = {
+        let (vals, _) = old.doc.param_values();
+        old.doc.canvases.iter().map(|c| old.doc.canvas_plane_local(&vals, c, &old.model.state()).unwrap()).collect()
+    };
+    for (c, plane) in old.doc_mut().canvases.iter_mut().zip(fixed) {
+        c.plane = solidcraft_doc::PlaneRef::Custom { plane };
+    }
+    let board = save_board(6.0);
+    run(&mut old, "component.update_links", json!({}));
+    same(&old, &board, [0.0; 3], "attached by Update Links");
+    assert!(on_face(&old, "Top") && on_face(&old, "Bottom") && !on_face(&old, "Reference"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 fn volume(s: &mut Session) -> f64 {
     run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap()
 }
