@@ -1354,6 +1354,48 @@ fn join_touching_along_an_edge_keeps_a_separate_body() {
     assert_eq!(s.model.state().bodies.len(), 2);
 }
 
+/// #34911: two parallel cylinders overlapping by one tolerance (0.00001 mm) or tangent over a
+/// shorter span meet along a line, not at a point; both the join result and `document.inspect`
+/// (which `solidcraft-cli eval` reports) carry the line-contact notice, while a true point contact
+/// between two spheres still says `at_point`.
+#[test]
+fn join_touching_along_a_line_reports_along_line_and_inspect_shows_notice() {
+    for (label, base2, height2) in [
+        ("same height 0.00001 mm overlap", [35.99999, 0.0, -30.0], 60.0),
+        ("shorter height 0.00001 mm overlap", [35.99999, 0.0, -10.0], 20.0),
+        ("shorter height exact tangent", [36.0, 0.0, -10.0], 20.0),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 60, "base": [26, 0, -30], "operation": "new", "body_name": "Cyl"}));
+        let r = run(
+            &mut s,
+            "solid.cylinder",
+            json!({"radius": 5, "height": height2, "base": base2, "operation": "join", "targets": ["Cyl"]}),
+        );
+        assert_eq!(r["notice"]["contact"], "along_line", "{label}: {r}");
+        assert_eq!(r["notice"]["message"], "These bodies only touch along a line, so they were kept as separate bodies.", "{label}: {r}");
+        assert_eq!(r["notice"]["action"]["params"]["set"], json!({"touching": "one_body"}), "{label}: {r}");
+        assert_eq!(s.model.state().bodies.len(), 2, "{label}");
+
+        for detail in [json!({}), json!({"timeline": "summary"})] {
+            let insp = run(&mut s, "document.inspect", detail);
+            let row = &insp["timeline"][1];
+            assert_eq!(row["notice"]["contact"], "along_line", "{label}: {row}");
+            assert_eq!(row["notice"]["message"], "These bodies only touch along a line, so they were kept as separate bodies.", "{label}: {row}");
+            assert_eq!(row["notice"]["action"]["params"]["set"], json!({"touching": "one_body"}), "{label}: {row}");
+            assert!(insp["timeline"][0].get("notice").is_none(), "{label}: first feature has no notice");
+        }
+    }
+
+    // Two spheres tangent at one point still report a point contact.
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"radius": 5, "center": [0, 0, 0], "operation": "new", "body_name": "S"}));
+    let r = run(&mut s, "solid.sphere", json!({"radius": 5, "center": [10, 0, 0], "operation": "join", "targets": ["S"]}));
+    assert_eq!(r["notice"]["contact"], "at_point", "{r}");
+    let insp = run(&mut s, "document.inspect", json!({}));
+    assert_eq!(insp["timeline"][1]["notice"]["contact"], "at_point", "{insp}");
+}
+
 /// A 1 mm floor extruded into a through hole, from the sketch the plate was extruded from: the
 /// disc's wall lies on the hole's and its foot in the plate's bottom face. A wedge extruded
 /// sideways on top keeps the plate from being a prism along Z (the 2D route would take it
