@@ -13523,14 +13523,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             }
         }
     }
-    if crate::joint_handles::active(app) && !crate::ui_kit::input_blocked() {
-        if let Some(p) = ui.input(|i| i.pointer.interact_pos()).filter(|p| p.is_finite()) {
-            crate::joint_handles::to(app, &proj, p);
-            joint_motions::follow(app);
-        }
-        if resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
-            crate::joint_handles::end_drag(app);
-        }
+    if !crate::ui_kit::input_blocked() {
+        crate::joint_handles::update_drag(app, ui, &resp, &proj);
     }
     if crate::joint_drag::active(app) && (resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down())) {
         crate::joint_drag::end(app);

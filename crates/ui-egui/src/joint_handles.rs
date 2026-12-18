@@ -48,6 +48,7 @@ struct Drag {
     initial: f64,
     world: Mat,
     last_world: Mat,
+    view: u64,
     projection: Proj,
     travel: Resolver,
     anchor_raw: f64,
@@ -325,10 +326,13 @@ pub(crate) fn active(app: &SolveApp) -> bool {
     app.viewport.joint_handles.as_ref().is_some_and(|m| m.drag.is_some())
 }
 
+/// Replacing the tool or disabling handles aborts an unfinished gesture.
 pub(crate) fn close(app: &mut SolveApp) {
-    end_drag(app);
-    app.viewport.joint_handles = None;
     app.menu.joint_move_warning = None;
+    if active(app) {
+        cancel(app);
+    }
+    app.viewport.joint_handles = None;
 }
 
 pub(crate) fn cancel(app: &mut SolveApp) -> bool {
@@ -342,9 +346,13 @@ pub(crate) fn cancel(app: &mut SolveApp) -> bool {
         match d.frames {
             Frames::Shown(_) => {}
             Frames::Applied { step, checkpoint } => {
+                // Never restore a checkpoint over a replacement design or
+                // undo somebody else's edit after our last live frame.
+                let owned = Arc::ptr_eq(&mode.doc, &app.session.doc)
+                    && step.as_ref().is_none_or(|doc| app.session.undo.last().is_some_and(|s| Arc::ptr_eq(&s.doc, doc)));
                 if let Some(checkpoint) = checkpoint {
-                    let _ = app.session.execute("edit.restore_checkpoint", &json!({"checkpoint":checkpoint}));
-                } else if step.is_some() {
+                    let _ = app.session.execute("edit.restore_checkpoint", &json!({"checkpoint":checkpoint,"forget":!owned}));
+                } else if owned && step.is_some() {
                     let _ = app.run("edit.undo", json!({}));
                 }
             }
@@ -508,6 +516,10 @@ fn drive(a: &joints::MotionAxis, proj: &Proj, at: Pos2) -> Option<Resolver> {
 /// where on the handle the pointer took hold, with a checkpoint for `cancel` to go back to.
 /// False when no drag starts.
 pub(crate) fn start_drag(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
+    let view = app.viewport.compass_view.unwrap_or_else(|| app.docs.views.active().id);
+    if active(app) || view != crate::view_windows::focused_view(app) {
+        return false;
+    }
     let Some(axis) = hit(app, proj, p) else { return false };
     let initial = joints::joint_values(&app.session.doc.active_assembly().assembly).get(&axis.joint).and_then(|q| q.get(axis.index)).copied();
     let Some(initial) = initial else { return false };
@@ -533,6 +545,7 @@ pub(crate) fn start_drag(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
         initial,
         world,
         last_world: world,
+        view,
         projection: *proj,
         travel,
         anchor_raw: 0.0,
@@ -586,7 +599,10 @@ pub(crate) fn to(app: &mut SolveApp, _proj: &Proj, p: Pos2) {
             app.viewport.joint_handles = Some(mode);
             return;
         }
-        Frames::Applied { step, .. } if step.as_ref().is_some_and(|doc| !app.session.undo.last().is_some_and(|s| Arc::ptr_eq(&s.doc, doc))) => {
+        Frames::Applied { step, .. }
+            if !Arc::ptr_eq(&mode.doc, &app.session.doc)
+                || step.as_ref().is_some_and(|doc| !app.session.undo.last().is_some_and(|s| Arc::ptr_eq(&s.doc, doc))) =>
+        {
             mode.drag = Some(d);
             app.viewport.joint_handles = Some(mode);
             end_drag(app);
@@ -637,6 +653,9 @@ pub(crate) fn to(app: &mut SolveApp, _proj: &Proj, p: Pos2) {
                         let reply =
                             app.run("joint.drive", json!({"joint":d.axis.joint,"index":d.axis.index,"value":value,"quiet":true,"continuous":true}));
                         let pushed = reply.is_ok() && !Arc::ptr_eq(&before, &app.session.doc);
+                        if pushed {
+                            mode.doc = app.session.doc.clone();
+                        }
                         if let Some(own_step) = own {
                             if pushed {
                                 app.session.undo.pop();
@@ -675,7 +694,44 @@ pub(crate) fn to(app: &mut SolveApp, _proj: &Proj, p: Pos2) {
     app.viewport.joint_handles = Some(mode);
 }
 
-pub(crate) fn end_drag(app: &mut SolveApp) {
+/// Only a real release in the capturing viewport can finish a drive.
+/// In particular, platforms may synthesize a button-up on focus loss.
+pub(crate) fn update_drag(app: &mut SolveApp, ui: &egui::Ui, resp: &egui::Response, proj: &Proj) {
+    let Some(view) = app.viewport.joint_handles.as_ref().and_then(|mode| mode.drag.as_ref()).map(|d| d.view) else { return };
+    if view != crate::view_windows::focused_view(app) || !visible(app) {
+        cancel(app);
+        return;
+    }
+    if view != app.viewport.compass_view.unwrap_or_else(|| app.docs.views.active().id) {
+        return;
+    }
+    let frame = app.pointers.frame();
+    let lost = frame.lost || frame.dropped != 0 || frame.events.iter().any(|e| e.phase == crate::input_sources::Phase::Cancel);
+    let primary = egui::PointerButton::Primary;
+    let (focused, down, released, point) = ui.input(|i| {
+        let released = i.events.iter().find_map(|e| match e {
+            egui::Event::PointerButton { pos, button, pressed: false, .. } if *button == primary => Some(*pos),
+            _ => None,
+        });
+        (i.focused, i.pointer.primary_down(), released, i.pointer.interact_pos())
+    });
+    let owned = if released.is_some() { resp.drag_stopped_by(primary) } else { down && resp.dragged_by(primary) };
+    if lost || !focused || !owned {
+        cancel(app);
+        return;
+    }
+    let Some(p) = released.or(point).filter(|p| p.is_finite()) else {
+        cancel(app);
+        return;
+    };
+    to(app, proj, p);
+    crate::viewport::joint_motions::follow(app);
+    if released.is_some() {
+        end_drag(app);
+    }
+}
+
+fn end_drag(app: &mut SolveApp) {
     let Some(mut mode) = app.viewport.joint_handles.take() else { return };
     if let Some(d) = mode.drag.take() {
         app.session.drag_preview = None;
@@ -819,6 +875,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painte
         });
     });
     if done {
+        end_drag(app);
         close(app);
     }
 }
@@ -1419,6 +1476,42 @@ mod tests {
             assert!(h.app.menu.joint_move_warning.is_none());
             assert_eq!(h.app.session.doc.to_json(), before);
             assert_eq!(h.app.session.selection, selection);
+            assert_eq!(h.app.session.undo.len(), undo);
+        }
+    }
+
+    #[test]
+    fn hinge_drive_lost_capture_or_tool_replacement_discards_preview() {
+        for replace_tool in [false, true] {
+            let (mut h, _) = assembly("revolute", Vec3::Z, false);
+            h.app.start("occurrence.move");
+            h.frames(3);
+            let axis = h.app.viewport.joint_handles.as_ref().unwrap().axes[0].clone();
+            let r = radius(&projection(&h), &axis).unwrap();
+            let from = angle_point(&h, &axis, r, 180.);
+            let to = angle_point(&h, &axis, r, 210.);
+            let before = h.app.session.doc.to_json();
+            let undo = h.app.session.undo.len();
+            pointer(&mut h, from, true);
+            move_to(&mut h, to);
+            assert!(h.app.session.drag_preview.is_some());
+            if replace_tool {
+                h.app.start("inspect.measure");
+            } else {
+                let lost = crate::input_sources::PointerFrame { lost: true, ..Default::default() };
+                h.frame_with_input(
+                    vec![egui::Event::PointerButton {
+                        pos: to,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    lost,
+                );
+            }
+            assert!(!active(&h.app));
+            assert!(h.app.session.drag_preview.is_none());
+            assert_eq!(h.app.session.doc.to_json(), before);
             assert_eq!(h.app.session.undo.len(), undo);
         }
     }
