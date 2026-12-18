@@ -11,6 +11,7 @@
 //!   tool is extruded from.
 
 use cad_geom::det::DetMath;
+use cad_geom::vec_geom::turned_quarters;
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::Aabb2;
@@ -187,6 +188,40 @@ impl CuttingLine {
             ArrowSide::Right => -along.perp(),
         };
         (along, arrows)
+    }
+
+    /// The line looking the other way, its arrows on its other side (#32740). A half line also mirrors
+    /// its last leg through its turn, so that it still turns away from its arrows. Checked as a new
+    /// line is.
+    pub fn flipped(&self) -> Result<CuttingLine> {
+        let arrows = match self.arrows {
+            ArrowSide::Left => ArrowSide::Right,
+            ArrowSide::Right => ArrowSide::Left,
+        };
+        let mut points = self.points.clone();
+        if let (SectionKind::Half, [_, turn, end]) = (self.kind, points.as_mut_slice()) {
+            *end = turned_quarters(*end, *turn, 2);
+        }
+        CuttingLine::new(self.kind, points, arrows)
+    }
+
+    /// The line as a `kind` line, full or half (#32740): a full line turns at its middle, its second
+    /// half a quarter turn away from its arrows; a half line's first leg goes on through its turn as
+    /// far again. The first segment keeps its way, so the section looks the same way, and there and
+    /// back gives the line it started from. Checked as a new line is.
+    pub fn switched(&self, kind: SectionKind) -> Result<CuttingLine> {
+        let points = match (self.kind, kind, self.points.as_slice()) {
+            (from, to, _) if from == to => return Ok(self.clone()),
+            (SectionKind::Full, SectionKind::Half, [a, b]) => {
+                let turn = a.lerp(*b, 0.5);
+                // Away from its arrows: left (anticlockwise) for arrows on its right.
+                let quarters = if self.arrows == ArrowSide::Right { 1 } else { 3 };
+                vec![*a, turn, turned_quarters(*b, turn, quarters)]
+            }
+            (SectionKind::Half, SectionKind::Full, [a, turn, _]) => vec![*a, turned_quarters(*a, *turn, 2)],
+            _ => return Err(DocError::Invalid("only a full or a half section's cutting line switches between the two".into())),
+        };
+        CuttingLine::new(kind, points, self.arrows)
     }
 
     /// The section view's basis, looking the arrows' way across the first segment: the parent's

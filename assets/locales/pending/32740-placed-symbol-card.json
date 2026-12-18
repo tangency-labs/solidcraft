@@ -1,0 +1,42 @@
+{
+  "en": {
+    "ui.drawing_browser_placed_symbol": "Symbol {number}",
+    "ui.drawing_panel.placed_symbol": "Placed symbol",
+    "ui.drawing_panel.symbol": "Symbol"
+  },
+  "ar": {
+    "ui.drawing_browser_placed_symbol": "رمز {number}",
+    "ui.drawing_panel.placed_symbol": "الرمز الموضوع",
+    "ui.drawing_panel.symbol": "الرمز"
+  },
+  "de": {
+    "ui.drawing_browser_placed_symbol": "Symbol {number}",
+    "ui.drawing_panel.placed_symbol": "Platziertes Symbol",
+    "ui.drawing_panel.symbol": "Symbol"
+  },
+  "he": {
+    "ui.drawing_browser_placed_symbol": "סמל {number}",
+    "ui.drawing_panel.placed_symbol": "סמל ממוקם",
+    "ui.drawing_panel.symbol": "סמל"
+  },
+  "ja": {
+    "ui.drawing_browser_placed_symbol": "記号 {number}",
+    "ui.drawing_panel.placed_symbol": "配置した記号",
+    "ui.drawing_panel.symbol": "記号"
+  },
+  "ko": {
+    "ui.drawing_browser_placed_symbol": "기호 {number}",
+    "ui.drawing_panel.placed_symbol": "배치된 기호",
+    "ui.drawing_panel.symbol": "기호"
+  },
+  "vi": {
+    "ui.drawing_browser_placed_symbol": "Ký hiệu {number}",
+    "ui.drawing_panel.placed_symbol": "Ký hiệu đã đặt",
+    "ui.drawing_panel.symbol": "Ký hiệu"
+  },
+  "zh": {
+    "ui.drawing_browser_placed_symbol": "符号 {number}",
+    "ui.drawing_panel.placed_symbol": "已放置的符号",
+    "ui.drawing_panel.symbol": "符号"
+  }
+}

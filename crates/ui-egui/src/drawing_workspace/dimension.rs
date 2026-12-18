@@ -22,7 +22,9 @@ use serde_json::{Value, json};
 use solidcraft_engine::sketch::{LinearAxis, in_sector, linear_axis};
 use solidcraft_engine::{
     doc::{
+        Document,
         drawing::{dimension::RoundFace, flat_ref::FlatRef},
+        expr::Kind,
         ids,
     },
     geom::{Seg2Geom, Vec2Geom},
@@ -33,6 +35,7 @@ use super::close_panel;
 use super::edge_pick::{Of, Picked, RELAYOUT_PX, Shape, at_scale, hovered_with_flat, paint_pick, pick_with_flat, with_outline};
 use crate::{
     SolveApp,
+    dim_view::DimensionOrientation,
     drawing_sheet_page::OnScreen,
     ui_kit::{self, Button},
 };
@@ -163,6 +166,75 @@ fn across(dir: Vec2) -> Value {
     }
 }
 
+/// Which way the tool's linear dimensions measure, kept from one dimension to the next until it is
+/// changed, as the sketch's Dimension tool keeps its choice (#32740). It applies where Auto would
+/// read the pointer: an edge's length, and the distance between two centres.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Lock {
+    /// The sketch tool's choice, the same rule ([`DimensionOrientation::axis`]); unused while
+    /// `rotated`.
+    orientation: DimensionOrientation,
+    /// Along a way on the view of the user's: the typed `angle`, or the edge picked for it.
+    rotated: bool,
+    /// The angle from the view's horizontal, anticlockwise: a number in degrees, a parameter or a
+    /// formula.
+    angle: String,
+    /// The run of the edge "Pick edge" took, on the view's own axes; typing an angle drops it.
+    along: Option<Vec2>,
+    /// The next click on a straight edge sets the way along it, instead of picking it.
+    picking_edge: bool,
+}
+
+impl Lock {
+    /// The `direction` a linear dimension between `a` and `b` takes with its text at `at`, all on the
+    /// view's own axes: Auto reads the pointer as the sketch tool does; Rotated runs along its way.
+    fn direction(&self, doc: &Document, a: Vec2, b: Vec2, at: Vec2) -> Option<Value> {
+        if self.rotated {
+            let way = self.rotation(doc).ok()?;
+            return Some(json!({"along": [way.x, way.y]}));
+        }
+        Some(json!(axis_name(self.orientation.axis(|| linear_axis(a, b, at)))))
+    }
+
+    /// Rotated's way on the view: the picked edge's run, else the unit way at the typed angle.
+    fn rotation(&self, doc: &Document) -> Result<Vec2, String> {
+        if let Some(way) = self.along {
+            return Ok(way);
+        }
+        let label = tr!("ui.drawing_dimension_tool.angle");
+        crate::length_input::no_definition(&self.angle, label)?;
+        let angle = crate::length_input::eval(doc, &self.angle, Kind::Angle).map_err(|error| format!("{label}: {error}"))?;
+        Ok(Vec2::from_angle(angle))
+    }
+}
+
+/// The open drawing tool's lock, for the card and the tests.
+pub(crate) fn lock(app: &SolveApp) -> &Lock {
+    &app.drawing_workspace.dimension_lock
+}
+
+/// Changes the lock and lays the open dimension's preview out again at once.
+fn set_lock(app: &mut SolveApp, lock: Lock) {
+    if app.drawing_workspace.dimension_lock != lock {
+        app.drawing_workspace.dimension_lock = lock;
+        if let Some(draft) = app.drawing_workspace.dimension.as_mut() {
+            draft.preview = None;
+        }
+    }
+}
+
+/// Locks the tool to `orientation`, as its card's choice does.
+pub(crate) fn set_orientation(app: &mut SolveApp, orientation: DimensionOrientation) {
+    let lock = Lock { orientation, rotated: false, picking_edge: false, ..lock(app).clone() };
+    set_lock(app, lock);
+}
+
+/// Locks the tool to Rotated at `angle`, as the card's choice and its Angle field do.
+pub(crate) fn set_rotated(app: &mut SolveApp, angle: &str) {
+    let lock = Lock { rotated: true, angle: angle.into(), along: None, ..lock(app).clone() };
+    set_lock(app, lock);
+}
+
 fn axis_name(axis: LinearAxis) -> &'static str {
     match axis {
         LinearAxis::Aligned => "aligned",
@@ -196,9 +268,11 @@ fn smaller_angle(a: [Vec2; 2], b: [Vec2; 2]) -> Option<(Vec2, Vec2, f64)> {
 ///
 /// `at` is on the sheet, as the picks are drawn. Which way it measures is worked out on the view's own
 /// axes ([`Picked::on_view`]), as the command reads it, so horizontal and vertical turn with the view.
+/// A length or a distance between centres measures as the tool's [`Lock`] says.
 pub(crate) fn kind_for(app: &SolveApp, picks: &[Picked], at: Vec2) -> Option<Value> {
     // The picks are all of one view, so of one turn.
     let at = picks.first()?.turn.back(at);
+    let lock = &app.drawing_workspace.dimension_lock;
     if picks.iter().any(Picked::is_outline) {
         return outline_kind(picks, at);
     }
@@ -207,7 +281,7 @@ pub(crate) fn kind_for(app: &SolveApp, picks: &[Picked], at: Vec2) -> Option<Val
     }
     Some(match picks {
         [one] => match one.on_view() {
-            Shape::Straight([a, b]) => json!({"length": {"edge": one.edge(), "direction": axis_name(linear_axis(a, b, at))}}),
+            Shape::Straight([a, b]) => json!({"length": {"edge": one.edge(), "direction": lock.direction(&app.session.doc, a, b, at)?}}),
             Shape::Round(_) => json!({"radial": {"edge": one.edge()}}),
             Shape::Other => return None,
         },
@@ -230,7 +304,7 @@ pub(crate) fn kind_for(app: &SolveApp, picks: &[Picked], at: Vec2) -> Option<Val
                 json!({"linear": {"a": first.centre(), "b": second.end(app)?, "direction": across((q - p).normalized()?)}})
             }
             (Shape::Round(c), Shape::Round(d)) if first.has_centre(app) && second.has_centre(app) => {
-                json!({"linear": {"a": first.centre(), "b": second.centre(), "direction": axis_name(linear_axis(c, d, at))}})
+                json!({"linear": {"a": first.centre(), "b": second.centre(), "direction": lock.direction(&app.session.doc, c, d, at)?}})
             }
             _ => return None,
         },
@@ -291,6 +365,58 @@ fn outline_kind(picks: &[Picked], at: Vec2) -> Option<Value> {
     }
 }
 
+/// The card's direction lock (#32740): the sketch tool's four choices, in its words and order, then
+/// Rotated with its Angle field and Pick edge button. A change shows in the preview at once.
+fn lock_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
+    let current = lock(app).clone();
+    let mut options: Vec<&str> = DimensionOrientation::ALL.iter().map(|choice| app.tr_by_id(choice.label_id())).collect();
+    options.push(tr!("ui.drawing_dimension_tool.rotated"));
+    let mut selected = if current.rotated {
+        DimensionOrientation::ALL.len()
+    } else {
+        DimensionOrientation::ALL.iter().position(|choice| *choice == current.orientation).unwrap_or(0)
+    };
+    let mut changed = false;
+    ui_kit::row(ui, app.tr_by_id("sketch.dimension_orientation"), |ui| {
+        changed = ui_kit::dropdown(ui, "drawing_dimension_orientation", &mut selected, &options).changed();
+    });
+    if changed {
+        match DimensionOrientation::ALL.get(selected) {
+            Some(choice) => set_orientation(app, *choice),
+            None => set_rotated(app, &current.angle),
+        }
+    }
+    if !lock(app).rotated {
+        return;
+    }
+    let (mut angle, picking) = (lock(app).angle.clone(), lock(app).picking_edge);
+    let typed = angle.clone();
+    ui_kit::row(ui, tr!("ui.drawing_dimension_tool.angle"), |ui| {
+        ui_kit::field(ui, &mut angle);
+    });
+    if angle != typed {
+        set_rotated(app, &angle);
+    }
+    let style = if picking { Button::SmallSelected } else { Button::Small };
+    if ui_kit::button(ui, tr!("ui.drawing_dimension_tool.pick_edge"), style).clicked() {
+        let lock = Lock { picking_edge: !picking, ..lock(app).clone() };
+        set_lock(app, lock);
+    }
+    if lock(app).picking_edge {
+        ui_kit::text(ui, tr!("ui.drawing_dimension_tool.pick_edge_hint"), ui_kit::Text::Note("ui.drawing_dimension_tool.pick_edge_hint"));
+    } else if let Err(why) = lock(app).rotation(&app.session.doc) {
+        ui_kit::text(ui, &why, ui_kit::Text::Error("ui.drawing_dimension_tool.angle"));
+    }
+}
+
+/// Rotated along `run`, a picked edge's run on the view's own axes, exactly; the Angle field shows
+/// its angle in degrees.
+fn take_edge(app: &mut SolveApp, run: Vec2) {
+    let degrees = run.angle().to_degrees();
+    let lock = Lock { rotated: true, angle: format!("{degrees:.4}"), along: Some(run), picking_edge: false, ..lock(app).clone() };
+    set_lock(app, lock);
+}
+
 /// The `kind` picks on a flat pattern view make (#19754), with the pointer at `at` on the view's own
 /// axes: one straight edge or bend line is its length, one round cut-out its diameter; two places
 /// the distance between them: across two parallel lines, square to a line from a hole, or between
@@ -335,6 +461,7 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut overall = app.drawing_workspace.dimension.as_ref().is_some_and(|draft| draft.overall);
     let close = super::inset(ui, |ui| {
         ui_kit::text(ui, &text, ui_kit::Text::Note(key));
+        lock_rows(app, ui);
         if straight && ui_kit::checkbox(ui, tr!("ui.drawing_dimension_tool.overall"), &mut overall).changed() {
             set_overall(app, overall);
         }
@@ -421,6 +548,15 @@ fn preview(app: &mut SolveApp, draft: &Draft, at: Vec2) -> Option<Preview> {
     })
 }
 
+/// Whether `picks` make a dimension with the pointer at `at`, whichever way the lock has it measure:
+/// a Rotated angle not typed yet doesn't refuse a second pick.
+fn makes_a_dimension(app: &mut SolveApp, picks: &[Picked], at: Vec2) -> bool {
+    let lock = std::mem::take(&mut app.drawing_workspace.dimension_lock);
+    let makes = kind_for(app, picks, at).is_some();
+    app.drawing_workspace.dimension_lock = lock;
+    makes
+}
+
 /// Adds the dimension the picks make with its text at `at`, as a click there does; on a refusal the
 /// status bar says why and the picks stay. Whether it was added.
 fn place(app: &mut SolveApp, draft: &Draft, at: Vec2) -> bool {
@@ -465,6 +601,19 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
     {
         app.set_status(tr!("ui.drawing_dimension_tool.overall_hint"), false);
     }
+    // With Pick edge on, the click sets the Rotated way along a straight edge instead of picking it.
+    if clicked && lock(app).picking_edge {
+        match pick_with_flat(app, sheet, point, band, true) {
+            Ok(Some((_, edge))) => match edge.on_view() {
+                Shape::Straight([a, b]) if a != b => take_edge(app, b - a),
+                _ => app.set_status(tr!("ui.drawing_dimension_tool.not_straight"), true),
+            },
+            Ok(None) => {}
+            Err(error) => app.set_status(error, true),
+        }
+        app.drawing_workspace.dimension = draft;
+        return;
+    }
     if clicked {
         let more = draft.as_ref().is_none_or(|draft| draft.picks.len() < 2);
         let hit = if more {
@@ -508,7 +657,7 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
                 // rather than taken and then a place on the sheet asked for in vain (#20181).
                 let mut picks = d.picks.clone();
                 picks.push(picked);
-                if kind_for(app, &picks, point).is_some() {
+                if makes_a_dimension(app, &picks, point) {
                     d.picks = picks;
                     d.preview = None;
                 } else {
@@ -879,6 +1028,75 @@ mod tests {
                 assert!((value - want).abs() < 1e-6, "{what}: got {value}, expected {want}: {params}");
             }
         }
+    }
+
+    /// The card's lock (#32740), between two holes' centres 30 apart across and 20 up, with the
+    /// pointer where Auto gives the aligned distance:
+    /// - Horizontal gives 30, Vertical 20;
+    /// - Rotated at 30 deg runs along 30 deg;
+    /// - Rotated along the picked chamfer runs along it.
+    ///
+    /// The lock outlives a placed dimension and Esc, and Auto follows the pointer again.
+    #[test]
+    fn the_lock_measures_the_way_it_says_and_stays_for_the_next_dimension() {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &json!({"length": 80, "width": 10, "height": 40, "body_name": "Plate"})).unwrap();
+        for (x, z) in [(20, 10), (50, 30)] {
+            let hole = json!({"radius": 3, "height": 12, "base": [x, -1, z], "axis": "Y", "operation": "cut", "targets": ["Plate"]});
+            s.execute("solid.cylinder", &hole).unwrap();
+        }
+        s.execute("solid.chamfer", &json!({"body": "Plate", "edges": [[80, 5, 40]], "distance": 15})).unwrap();
+        s.execute("drawing.create", &json!({})).unwrap();
+        let at = json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [200, 150]});
+        s.execute("drawing.view.base", &at).unwrap();
+        let mut app = SolveApp::new(s, crate::Services::default());
+        let sheet = app.session.doc.drawings[0].sheets[0].id;
+        let d = &app.session.doc.drawings[0];
+        let (id, centre) = (d.views[0].id, d.view_centre(d.views[0].id).unwrap());
+        let on = solidcraft_engine::drawing_view::on_sheet(&app.session, d, id, "test").unwrap();
+        let frame = solidcraft_engine::drawing_view::view_frame(&d.resolve_view(id).unwrap(), &on.extents.model, centre, "test").unwrap();
+        let paper = |(x, z): (f64, f64)| frame.to_paper(Vec3::new(x, 0.0, z));
+        let picks: Vec<Picked> =
+            [(17.0, 10.0), (47.0, 30.0)].iter().map(|p| pick(&mut app, sheet, paper(*p), 1.0, true).unwrap().unwrap().1).collect();
+        let draft = Draft { sheet, revision: app.session.revision, view: id, picks, overall: false, preview: None };
+        let pointer = paper((30.0, 28.0));
+        let measured = |app: &SolveApp| {
+            let params = params_for(app, &draft, pointer).expect("the holes make a dimension");
+            let value = app.session.scratch().execute(COMMAND, &params).unwrap()["value"].as_f64().unwrap();
+            (params["kind"]["linear"]["direction"].clone(), value.abs())
+        };
+        let near = |got: f64, want: f64| (got - want).abs() < 1e-6;
+
+        let (direction, value) = measured(&app);
+        assert!(direction == "aligned" && near(value, det::hypot(30.0, 20.0)), "Auto: {direction} {value}");
+        for (choice, name, want) in [(DimensionOrientation::Horizontal, "horizontal", 30.0), (DimensionOrientation::Vertical, "vertical", 20.0)] {
+            set_orientation(&mut app, choice);
+            let (direction, value) = measured(&app);
+            assert!(direction == name && near(value, want), "{name}: {direction} {value}");
+        }
+        set_rotated(&mut app, "30");
+        let (direction, value) = measured(&app);
+        let way = (direction["along"][0].as_f64().unwrap(), direction["along"][1].as_f64().unwrap());
+        let (cos, sin) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
+        assert!(near(way.0, cos) && near(way.1, sin), "Rotated 30: along {direction}");
+        assert!(near(value, 30.0 * cos + 20.0 * sin), "Rotated 30: {value}");
+        set_rotated(&mut app, "thirty");
+        assert!(params_for(&app, &draft, pointer).is_none(), "an angle that isn't one places nothing");
+        assert!(lock(&app).rotation(&app.session.doc).is_err(), "and the card says why");
+
+        let chamfer = pick(&mut app, sheet, paper((72.0, 33.0)), 1.0, true).unwrap().unwrap().1;
+        let Shape::Straight([a, b]) = chamfer.on_view() else { panic!("the chamfer is straight: {:?}", chamfer.shape) };
+        take_edge(&mut app, b - a);
+        let (direction, value) = measured(&app);
+        assert!(near(value, 10.0 / f64::sqrt(2.0)), "along the chamfer: {direction} {value}");
+        let shown: f64 = lock(&app).angle.parse().unwrap();
+        assert!([45.0, 135.0].iter().any(|want| (shown.abs() - want).abs() < 1e-3), "the field shows the edge's angle: {shown}");
+
+        assert!(place(&mut app, &draft, pointer), "the dimension is placed");
+        clear_picks(&mut app);
+        assert!(lock(&app).rotated && lock(&app).along.is_some(), "the lock stays for the next dimension and after Esc");
+        set_orientation(&mut app, DimensionOrientation::Auto);
+        assert_eq!(measured(&app).0, "aligned", "Auto follows the pointer again");
     }
 
     /// The Sample Plate's front view draws its two end lines as the outlines of its rounded corners

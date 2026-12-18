@@ -80,6 +80,7 @@ use super::measure::{self, AngleFrom, Cone, Cylinder, LinearDirection, Measured,
 use cad_values::{Plane, Seg2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::drawing_view::{Invalid, is_paper_coordinate};
+use solidcraft_geom::gdt::Standard;
 use solidcraft_geom::paper::MAX_SIDE_MM;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::brep::{Curve, Frame};
@@ -330,6 +331,10 @@ pub struct Dimension {
     /// drawing's height ([`super::Drawing::text_height`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_height: Option<f64>,
+    /// How its text sits, when it sets its own; otherwise as the drawing's standard sets it
+    /// ([`TextDirection::of`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_direction: Option<TextDirection>,
     /// How it writes a length, when it sets its own (#27833): a decimal with its own `decimals`, or
     /// fractional inches; otherwise the drawing's ([`super::Drawing::length_format`]). An angle is
     /// always a decimal.
@@ -399,6 +404,11 @@ pub enum DimensionKind {
         edge: ModelEdge,
         #[serde(default, skip_serializing_if = "is_false")]
         diameter: bool,
+        /// A diameter shown as a linear dimension along this way: its extension lines from the
+        /// circle's two sides, its line between them. `None`: a leader from the rim, as a radius is.
+        /// Never `Aligned`, as a circle has no segment to align with.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        linear: Option<LinearDirection>,
     },
     /// The distances from each point to the next, in order along one line as the view shows them.
     Chain { points: Vec<ModelPoint>, direction: LinearDirection },
@@ -503,6 +513,29 @@ pub enum TextPlace {
     Centred,
 }
 
+/// How a dimension's text sits on paper: aligned with and above an unbroken dimension line
+/// (ISO 129-1), or horizontal inside a broken dimension line (unidirectional, ASME Y14.5-2018 §1.7.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextDirection {
+    /// Aligned with, and above, an unbroken dimension line (ISO 129-1).
+    Aligned,
+    /// Horizontal, reading from the bottom of the sheet, inside a broken dimension line
+    /// (ASME Y14.5-2018 §1.7.1).
+    Unidirectional,
+}
+
+impl TextDirection {
+    /// The dimension text direction for `drawing`: unidirectional under ASME Y14.5-2018 §1.7.1,
+    /// aligned above an unbroken line under ISO 129-1.
+    pub fn of(drawing: &Drawing) -> TextDirection {
+        match drawing.gdt_standard_in_use() {
+            Standard::AsmeY14_5_2018 => TextDirection::Unidirectional,
+            Standard::Iso1101_2017Iso5459_2024 => TextDirection::Aligned,
+        }
+    }
+}
+
 fn is_false(v: &bool) -> bool {
     !*v
 }
@@ -562,7 +595,15 @@ impl Drawing {
                 check_edge(a)?;
                 check_edge(b)?;
             }
-            DimensionKind::Radial { edge, .. } => check_edge(edge)?,
+            DimensionKind::Radial { edge, diameter, linear } => {
+                check_edge(edge)?;
+                if let Some(way) = linear {
+                    require(*diameter, || "a radius is never shown as a linear dimension: only a diameter is".into())?;
+                    let aligned = || "a linear diameter runs horizontal, vertical or along a way: a circle has no segment to align with".into();
+                    require(*way != LinearDirection::Aligned, aligned)?;
+                    check_direction(*way, Reading::Projected)?;
+                }
+            }
             DimensionKind::Chain { points, direction } => {
                 check_chain_length(points.len())?;
                 points.iter().try_for_each(check_point)?;
@@ -1329,7 +1370,7 @@ impl Document {
             }
             let Ok(edge) = self.edge_reference(model, &pick(*e), path) else { continue };
             if lookup.whole_arc(&edge, basis).is_ok() {
-                return Some(DimensionKind::Radial { edge, diameter: true });
+                return Some(DimensionKind::Radial { edge, diameter: true, linear: None });
             }
         }
         None
@@ -2159,7 +2200,7 @@ impl<'a> Lookup<'a> {
                 let points = vec![a[0], a[1], b[0], b[1]];
                 Ok(Found::new(Measured { value, ..between }, points, exact_a && exact_b))
             }
-            DimensionKind::Radial { edge, diameter } => {
+            DimensionKind::Radial { edge, diameter, .. } => {
                 let (radius, points, exact) = self.whole_arc(edge, basis)?;
                 let value = if *diameter { 2.0 * radius } else { radius };
                 let measured = Measured { value, foreshortened: false };

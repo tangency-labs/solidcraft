@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.drawing_panel.cutting_line": "Cutting line",
+    "ui.drawing_panel.flip_direction": "Flip direction"
+  },
+  "ar": {
+    "ui.drawing_panel.cutting_line": "خط القطع",
+    "ui.drawing_panel.flip_direction": "قلب الاتجاه"
+  },
+  "de": {
+    "ui.drawing_panel.cutting_line": "Schnittlinie",
+    "ui.drawing_panel.flip_direction": "Richtung umkehren"
+  },
+  "he": {
+    "ui.drawing_panel.cutting_line": "קו חיתוך",
+    "ui.drawing_panel.flip_direction": "היפוך כיוון"
+  },
+  "ja": {
+    "ui.drawing_panel.cutting_line": "切断線",
+    "ui.drawing_panel.flip_direction": "方向を反転"
+  },
+  "ko": {
+    "ui.drawing_panel.cutting_line": "절단선",
+    "ui.drawing_panel.flip_direction": "방향 반전"
+  },
+  "vi": {
+    "ui.drawing_panel.cutting_line": "Đường cắt",
+    "ui.drawing_panel.flip_direction": "Đổi chiều hướng"
+  },
+  "zh": {
+    "ui.drawing_panel.cutting_line": "剖切线",
+    "ui.drawing_panel.flip_direction": "反转方向"
+  }
+}

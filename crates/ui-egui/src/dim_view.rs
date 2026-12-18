@@ -92,6 +92,18 @@ impl DimensionOrientation {
         }
     }
 
+    /// The axis a linear dimension measures along under this choice: Auto's is `auto`'s, which reads
+    /// where the text is; the others are the one chosen. The sketch's and the drawing's Dimension
+    /// tools share it, so a choice means the same in both (#32740).
+    pub fn axis(self, auto: impl FnOnce() -> LinearAxis) -> LinearAxis {
+        match self {
+            Self::Auto => auto(),
+            Self::Aligned => LinearAxis::Aligned,
+            Self::Horizontal => LinearAxis::Horizontal,
+            Self::Vertical => LinearAxis::Vertical,
+        }
+    }
+
     /// The message id of the choice's label.
     pub fn label_id(self) -> &'static str {
         match self {
@@ -1700,6 +1712,7 @@ struct Drag {
     depth: usize,
     press: Vec2,
     moved: Vec2,
+    snap: Option<TableSnap>,
     /// Shown where it goes ([`begin_preview_drag`]): `moved` is then the pointer's whole way, of
     /// which `applied` has moved so far, while the pointer rested ([`PAUSE`]). The rest moves on
     /// release.
@@ -1719,6 +1732,15 @@ impl Drag {
     fn on_top(&self, app: &SolveApp) -> bool {
         self.owned == undo_top(app)
     }
+}
+
+/// A dragged table's snap: the lines it snaps to and its box when the drag began, both worked out
+/// once ([`snap_drag`]), so each step is a few comparisons and nothing on the sheet is rebuilt.
+#[derive(Clone, Debug)]
+struct TableSnap {
+    lines: cad_geom::EdgeSnap,
+    moving: cad_geom::Aabb2,
+    reach: f64,
 }
 
 /// The undo depth, and which step is on top (by the design it keeps).
@@ -1770,7 +1792,18 @@ fn begin(app: &SolveApp, items: Vec<(Dragged, Vec2)>, press: Vec2, preview: bool
     let depth = app.session.undo.len();
     let owned = undo_top(app);
     DRAG.with(|g| {
-        *g.borrow_mut() = Some(Drag { items, depth, press, moved: Vec2::ZERO, preview, applied: Vec2::ZERO, still: 0, owned, stepped: false })
+        *g.borrow_mut() =
+            Some(Drag { items, depth, press, moved: Vec2::ZERO, snap: None, preview, applied: Vec2::ZERO, still: 0, owned, stepped: false })
+    });
+}
+
+/// Snap the drag just begun, of a table whose box is `moving`, onto `lines` (the drawing border's
+/// inside, the title block, the other tables), within `reach` millimetres.
+pub(crate) fn snap_drag(lines: cad_geom::EdgeSnap, moving: cad_geom::Aabb2, reach: f64) {
+    DRAG.with(|g| {
+        if let Some(drag) = g.borrow_mut().as_mut() {
+            drag.snap = Some(TableSnap { lines, moving, reach });
+        }
     });
 }
 
@@ -1789,6 +1822,7 @@ pub(crate) fn dragged() -> Option<Dragged> {
 pub fn drag_to(app: &mut SolveApp, to: Vec2) {
     let Some(drag) = DRAG.with(|g| g.borrow().clone()) else { return };
     let by = to - drag.press;
+    let by = drag.snap.as_ref().map_or(by, |s| s.lines.snap(s.moving, by, s.reach).by);
     if drag.preview {
         // While the pointer moves, only the way: the sheet shows it. Once it rests, the way so far
         // moves, in the drag's one undo step.
@@ -3145,16 +3179,13 @@ fn point_circle_choice(
     let circle = picks.curve(sk, c);
     let click = circle.and_then(|pick| pick.at);
     let far_along = |axis| click.is_some_and(|click| solidcraft_engine::sketch::picked_far_edge_from_point(sk, c, p, click, axis));
-    let axis = match (orientation, at) {
-        (DimensionOrientation::Horizontal, _) => LinearAxis::Horizontal,
-        (DimensionOrientation::Vertical, _) => LinearAxis::Vertical,
-        (DimensionOrientation::Auto, Some(at)) => {
+    let axis = orientation.axis(|| {
+        at.map_or(LinearAxis::Aligned, |at| {
             let far = far_along(LinearAxis::Aligned);
             let aligned = ConstraintKind::PointCircleDistance { p, c, value: 0.0, inside: false, far, axis: LinearAxis::Aligned };
             solidcraft_engine::sketch::circles_axis(sk, &aligned, at)
-        }
-        _ => LinearAxis::Aligned,
-    };
+        })
+    });
     let far = far_along(axis);
     (far || axis != tried).then(|| (circle.filter(|_| far).map(|pick| pick.entity.clone()).into_iter().collect(), axis))
 }

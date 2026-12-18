@@ -444,9 +444,125 @@ pub fn end_directions(points: &[Vec2], chord: Vec2) -> (Vec2, Vec2) {
     (first.unwrap_or(chord * -1.0), last.unwrap_or(chord))
 }
 
+/// `p` turned about `centre` by `quarters` quarter turns anticlockwise (3 is one clockwise),
+/// exactly: its offset from `centre` swapped and negated, with no trigonometry. Two quarter turns
+/// mirror `p` through `centre`.
+#[must_use]
+pub fn turned_quarters(p: Vec2, centre: Vec2, quarters: u8) -> Vec2 {
+    let d = p - centre;
+    match quarters % 4 {
+        0 => p,
+        1 => centre + Vec2::new(-d.y, d.x),
+        2 => centre + Vec2::new(-d.x, -d.y),
+        _ => centre + Vec2::new(d.y, -d.x),
+    }
+}
+
+/// `by` split into its part along the line from `a` to `b` and its part square to it: how far a
+/// point on the line slides along it, and how far the line itself moves sideways. The two add up
+/// to `by`. None for a line whose ends are not apart.
+#[must_use]
+pub fn split_along(by: Vec2, a: Vec2, b: Vec2) -> Option<(Vec2, Vec2)> {
+    let along = (b - a).normalized()?;
+    let slide = along * by.dot(along);
+    Some((slide, by - slide))
+}
+
+/// The scale and the turn (radians, anticlockwise positive, at most half a turn either way) about
+/// `centre` that take `from` to `to`: how much a handle dragged from `from` to `to` stretches and
+/// turns what it holds. None when either point is not apart from `centre`.
+#[must_use]
+pub fn scale_and_turn_about(centre: Vec2, from: Vec2, to: Vec2) -> Option<(f64, f64)> {
+    let (a, b) = (from - centre, to - centre);
+    let apart = |d: Vec2| d.len() > EPS && d.len().is_finite();
+    (apart(a) && apart(b)).then(|| (b.len() / a.len(), det::atan2(a.cross(b), a.dot(b))))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A handle dragged about a centre gives the stretch and the turn that take it there:
+    /// anticlockwise positive, clockwise negative, half a turn at most; a point on the centre gives
+    /// neither.
+    #[test]
+    fn a_drag_about_a_centre_gives_its_scale_and_turn() {
+        use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+        let (c, from) = (Vec2::new(2.0, 1.0), Vec2::new(4.0, 1.0));
+        let (s, t) = scale_and_turn_about(c, from, Vec2::new(2.0, 5.0)).unwrap();
+        assert!(
+            (s - 2.0).abs() < 1e-12 && (t - FRAC_PI_2).abs() < 1e-12,
+            "{s} {t}"
+        );
+        let (s, t) = scale_and_turn_about(c, from, Vec2::new(3.0, 0.0)).unwrap();
+        assert!(
+            (s - 0.5f64.sqrt()).abs() < 1e-12 && (t + FRAC_PI_4).abs() < 1e-12,
+            "clockwise: {s} {t}"
+        );
+        let (s, t) = scale_and_turn_about(c, from, Vec2::new(0.0, 1.0)).unwrap();
+        assert!(
+            (s - 1.0).abs() < 1e-12 && (t - PI).abs() < 1e-12,
+            "half a turn: {s} {t}"
+        );
+        assert_eq!(
+            scale_and_turn_about(c, from, from),
+            Some((1.0, 0.0)),
+            "no move"
+        );
+        assert_eq!(scale_and_turn_about(c, c, from), None);
+        assert_eq!(scale_and_turn_about(c, from, c), None);
+        assert_eq!(
+            scale_and_turn_about(c, from, Vec2::new(f64::INFINITY, 1.0)),
+            None
+        );
+    }
+
+    /// A move splits into its part along a line and its part square to it, which add up to the
+    /// move, whichever way the line runs; a line whose ends meet splits nothing.
+    #[test]
+    fn a_move_splits_along_and_across_a_line() {
+        let (a, b) = (Vec2::new(1.0, 1.0), Vec2::new(5.0, 1.0));
+        assert_eq!(
+            split_along(Vec2::new(3.0, -2.0), a, b),
+            Some((Vec2::new(3.0, 0.0), Vec2::new(0.0, -2.0)))
+        );
+        assert_eq!(
+            split_along(Vec2::new(3.0, -2.0), b, a),
+            Some((Vec2::new(3.0, 0.0), Vec2::new(0.0, -2.0))),
+            "either way along"
+        );
+        let (slide, side) =
+            split_along(Vec2::new(2.0, 0.0), Vec2::ZERO, Vec2::new(1.0, 1.0)).unwrap();
+        assert!((slide - Vec2::new(1.0, 1.0)).len() < 1e-12, "{slide:?}");
+        assert!((side - Vec2::new(1.0, -1.0)).len() < 1e-12, "{side:?}");
+        assert_eq!(split_along(Vec2::new(1.0, 0.0), a, a), None);
+    }
+
+    /// A point turned about a centre by quarter turns lands exactly where each turn puts it, even
+    /// where a turn by an angle would round (0.1 and 0.2 are not binary fractions); a whole turn
+    /// leaves it, and two half turns bring a mirrored point back.
+    #[test]
+    fn a_point_turns_about_a_centre_by_exact_quarter_turns() {
+        let (p, c) = (Vec2::new(5.0, 3.0), Vec2::new(2.0, 1.0));
+        assert_eq!(turned_quarters(p, c, 0), p);
+        assert_eq!(turned_quarters(p, c, 1), Vec2::new(0.0, 4.0));
+        assert_eq!(
+            turned_quarters(p, c, 2),
+            Vec2::new(-1.0, -1.0),
+            "mirrored through the centre"
+        );
+        assert_eq!(
+            turned_quarters(p, c, 3),
+            Vec2::new(4.0, -2.0),
+            "one clockwise"
+        );
+        assert_eq!(turned_quarters(p, c, 4), p, "a whole turn");
+        assert_eq!(turned_quarters(turned_quarters(p, c, 2), c, 2), p);
+        assert_eq!(
+            turned_quarters(Vec2::new(0.1, 0.2), Vec2::ZERO, 1),
+            Vec2::new(-0.2, 0.1)
+        );
+    }
 
     #[test]
     fn a_polyline_breaks_only_where_it_enters_the_padded_rectangle() {
