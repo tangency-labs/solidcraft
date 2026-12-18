@@ -370,8 +370,15 @@ fn patch(
         return Ok(());
     };
     // two pieces either side of the envelope
+    // the envelope's fraction carried on to the sub-interval's ends, where it reaches the
+    // edge's end (the cut there is bisected, so it may read a hair past it)
     let env = |t: f64| {
-        let s = flat.envelope(a, b, t).unwrap_or(0.5);
+        let [ja, jb] = flat.jacobians(a, b, t);
+        let s = if ja == jb {
+            0.5
+        } else {
+            (ja / (ja - jb)).clamp(0.0, 1.0)
+        };
         flat.at(lerp2(a, b, s), t)
     };
     let (ce, ee) = fitted(&env, t0, t1, tolerance).ok_or(Refusal::Motion)?;
