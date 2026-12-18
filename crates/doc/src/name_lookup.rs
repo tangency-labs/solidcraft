@@ -3727,6 +3727,70 @@ mod tests {
         assert!(arcs >= 2, "the slot's walls should meet the sphere along arcs whose polylines stand inside it: {arcs}");
     }
 
+    #[test]
+    fn a_saved_point_within_reach_of_the_exact_rim_is_on_the_edge_wherever_the_display_polyline_runs() {
+        use crate::{Document, Model, dir_expr, point_expr};
+        // A flat disc: its top rim is a circle of radius 50 at z = 2, which the display mesh draws
+        // as chords standing inside the circle by up to the display tolerance.
+        let mut doc = Document::default();
+        let disc = FeatureKind::Cylinder {
+            base: point_expr(Vec3::ZERO),
+            axis: dir_expr(Vec3::Z),
+            radius: "50".into(),
+            height: "2".into(),
+            operation: Operation::NewBody,
+            references: Vec::new(),
+        };
+        doc.add_feature(disc, None).unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let st = model.state();
+        let body = &st.bodies[0];
+        let names = edge_name_index(body);
+        let rim = |n: &String| n.contains(":top") && n.contains(":side");
+        let [i] = names.names.iter().enumerate().filter(|(_, n)| rim(n)).map(|(i, _)| i).collect::<Vec<_>>()[..] else {
+            panic!("the top rim should be one edge: {:?}", names.names)
+        };
+        let name = names.names[i].clone();
+        let reach = pick_reach(body);
+        let top = Vec3::new(0., 0., 2.);
+        // The chord of the rim's display polyline that stands furthest inside the circle (by `sag`),
+        // and the outward direction through its middle.
+        let m = body.mesh();
+        let (sag, out) = m.edges[i]
+            .windows(2)
+            .filter_map(|w| {
+                let mid = (w[0] + w[1]) * 0.5 - top;
+                Some((50.0 - mid.len(), mid.normalized()?))
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .unwrap();
+        // Outward from the circle over that chord's middle by the reach less half the sag: the
+        // nearest point of the circle is straight in, so the point is that far off the exact rim,
+        // within reach, and that far plus the sag off the polyline, past reach.
+        let off = reach - sag / 2.0;
+        let pick = top + out * (50.0 + off);
+        let exact = solidcraft_kernel::edge_distance(&body.body, i, pick).unwrap().unwrap();
+        assert!((exact - off).abs() < 1e-9 && exact < reach, "{exact} off the exact rim, {off} expected, reach {reach}");
+        let polyline = m.edges[i].windows(2).map(|w| pick.dist_to_segment(w[0], w[1])).fold(f64::INFINITY, f64::min);
+        assert!(polyline > reach, "the display polyline should stand past reach ({reach}) from the point: {polyline}");
+        // The name keeps the saved point; a numbered one (the one of several pieces the rim was
+        // once) finds the one edge left between its faces where the point still lies on it.
+        for saved in [name.clone(), format!("{name}~1")] {
+            let hit = locate_edge(body, &saved, pick).unwrap_or_else(|e| panic!("`{saved}`: {e}"));
+            assert_eq!(hit.edge, i, "`{saved}`");
+            assert!(hit.on_point, "`{saved}`: the point is within reach of the exact rim");
+            assert_eq!(hit.point, pick, "`{saved}`");
+        }
+        // Twice the reach out, the point is off the rim however it is measured: the name finds
+        // the rim's exact middle, the numbered one nothing.
+        let far = top + out * (50.0 + 2.0 * reach);
+        let hit = locate_edge(body, &name, far).unwrap();
+        assert!(hit.edge == i && !hit.on_point);
+        assert_eq!(Some(hit.point), solidcraft_kernel::edge_middle(&body.body, i).unwrap());
+        assert!(locate_edge(body, &format!("{name}~1"), far).is_err());
+    }
+
     fn blend_named_box(old_form_on_body: bool) -> ModelBody {
         let solid = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 6., 4.)).unwrap();
         let mut body = ModelBody::new("BlendBox".into(), solid, 1);
