@@ -2481,4 +2481,139 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn mated_collapsed_rail_ends_and_span_resolve_marked_corner() -> Result<()> {
+        use crate::curve::line::Line;
+        use crate::geom::solution_array::SolutionArray;
+        use crate::offset::offset_geometry_creation::{CollapsedAcross, OffsetBrep};
+
+        let mut k = Kernel::default();
+        let mut original = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0)?;
+        let mut offset = create_box(&mut k, Point3::new(1.0, 1.0, 1.0), 8.0, 8.0, 8.0)?;
+
+        // Pick an edge of `original` and its corresponding edge of `offset`.
+        let orig_edge = crate::topology::brep::p1::edges(&original, None)?[0];
+        let orig_eus = edge::edgeuses(&original, orig_edge, None, None)?;
+        let across_eu = orig_eus[0];
+        let across_mate = eu::mate(&original, across_eu)?.unwrap();
+        let across_v0 = edge::vertex(&original, orig_edge)?.unwrap();
+        let across_v1 = edge::other_vertex(&original, orig_edge, Some(across_v0))?.unwrap();
+        let p0 = original.vertex(across_v0)?.point;
+        let p1 = original.vertex(across_v1)?.point;
+
+        // Pick an original vertex distinct from `across_v0` and `across_v1`.
+        let base_v = crate::topology::brep::p1::vertices(&original, None)?
+            .into_iter()
+            .find(|&v| v != across_v0 && v != across_v1)
+            .unwrap();
+        let base_pt = original.vertex(base_v)?.point;
+        let expected_span = base_pt.distance(p0).min(base_pt.distance(p1));
+
+        // Pick an offset edge and build a 3D line passing through ONLY its start vertex `ov0`.
+        let off_edge = crate::topology::brep::p1::edges(&offset, None)?[0];
+        let off_eu = edge::edgeuses(&offset, off_edge, None, None)?[0];
+        let ov0 = edge::vertex(&offset, off_edge)?.unwrap();
+        let ov1 = edge::other_vertex(&offset, off_edge, Some(ov0))?.unwrap();
+        let op0 = offset.vertex(ov0)?.point;
+        let op1 = offset.vertex(ov1)?.point;
+        // Direction perpendicular to `(op1 - op0)` so only `op0` lies on the line.
+        let edge_dir = (op1 - op0).unitize()?;
+        let perp = if edge_dir.x.abs() < 0.9 {
+            Vec3::X
+        } else {
+            Vec3::Y
+        };
+        let line_dir = edge_dir.cross(perp).unitize()?;
+        let curve = Curve::from(Line::from_points(
+            op0 - line_dir * 5.0,
+            op0 + line_dir * 5.0,
+            3,
+        ));
+
+        let mut records = NotifyRecords::new();
+        let mut attributes = AttributeStore::default();
+        let marked_set: BTreeSet<EdgeuseId> = [across_eu, across_mate].into_iter().collect();
+        let empty_set: BTreeSet<EdgeuseId> = BTreeSet::new();
+
+        let creator = OffsetGeometryCreation::new(1.5, 1e-5);
+        let across_h = Handle::topology(Arena::Original, EntityRef::Edgeuse(across_eu));
+        let off_across_h = Handle::topology(Arena::Offset, EntityRef::Edgeuse(off_eu));
+        let base_v_h = Handle::topology(Arena::Original, EntityRef::Vertex(base_v));
+
+        // Unmarked `across`: must yield zero solutions; span must match exact nearer distance.
+        {
+            let mut backend = EdgeBrep {
+                kernel: &k,
+                original: &mut original,
+                offset: &mut offset,
+                curves: Vec::new(),
+                surfaces: Vec::new(),
+                records: &mut records,
+                attributes: &mut attributes,
+                context: None,
+                original_key_of: &dummy_key,
+                offset_key_of: &dummy_key,
+                marks: MarkSource::Set(&empty_set),
+            };
+            let curve_h = backend.insert_curve(curve.clone()).unwrap();
+            let span = OffsetGeometryCreation::collapsed_across_span(&backend, base_v_h, across_h)?;
+            assert!((span - expected_span).abs() <= 1e-12);
+            let mut sols = SolutionArray::with_capacity(4);
+            let entry = CollapsedAcross {
+                across: across_h,
+                off_across: off_across_h,
+                span,
+            };
+            creator.mated_collapsed_rail_ends(
+                &k,
+                &mut backend,
+                curve_h,
+                MarkType::Mark,
+                &[entry],
+                &mut sols,
+            )?;
+            assert!(sols.is_empty(), "unmarked rail must not be used");
+        }
+
+        // Marked `across` (passed twice to test deduplication): must return exactly `op0`.
+        {
+            let mut backend = EdgeBrep {
+                kernel: &k,
+                original: &mut original,
+                offset: &mut offset,
+                curves: Vec::new(),
+                surfaces: Vec::new(),
+                records: &mut records,
+                attributes: &mut attributes,
+                context: None,
+                original_key_of: &dummy_key,
+                offset_key_of: &dummy_key,
+                marks: MarkSource::Set(&marked_set),
+            };
+            let curve_h = backend.insert_curve(curve.clone()).unwrap();
+            let mut sols = SolutionArray::with_capacity(4);
+            let entry = CollapsedAcross {
+                across: across_h,
+                off_across: off_across_h,
+                span: expected_span,
+            };
+            creator.mated_collapsed_rail_ends(
+                &k,
+                &mut backend,
+                curve_h,
+                MarkType::Mark,
+                &[entry, entry],
+                &mut sols,
+            )?;
+            assert_eq!(sols.len(), 1, "expected deduplicated single corner match");
+            let t = sols.get(0).unwrap().start.param(0)?;
+            let found_pt = curve.evaluate_point(&k, t)?;
+            assert!(
+                found_pt.distance(op0) <= 1e-9,
+                "expected {op0:?}, got {found_pt:?}"
+            );
+        }
+        Ok(())
+    }
 }
