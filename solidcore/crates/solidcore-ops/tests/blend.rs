@@ -15575,6 +15575,53 @@ fn resize_blend_refuses_what_is_no_round() {
     ));
 }
 
+/// A round in the crease where a boss's cylindrical wall meets a block's flat wall, both upright,
+/// taken off: the block runs from x = -20 to 0 (10 each side of y = 0, 5 high), the boss is a
+/// cylinder of radius 5 about the upright line x = 3, y = 0, and the two upright creases where it
+/// meets the wall x = 0 are rounded 1, one at a time. Each round's new corner, at its top and
+/// bottom, is where the plane of that face crosses the wall's line and the boss's circle: a
+/// line and a circle in that plane, found in closed form. The body comes back as it was before
+/// the rounding: the block and the boss less what they share, the circle's segment past x = 0.
+#[test]
+fn delete_fillet_chain_takes_a_round_off_between_a_flat_wall_and_a_cylinder_wall() {
+    use solidcore_record::brep::Surface as S;
+    all_fixes();
+    let (big, cx, h) = (5.0_f64, 3.0_f64, 5.0);
+    // the boss's circle segment on the block's side of x = 0: d = cx from the centre
+    let half = (big * big - cx * cx).sqrt();
+    let segment = big * big * det::acos(cx / big) - cx * half;
+    let sharp = 20.0 * 20.0 * h + (PI * big * big - segment) * h;
+    for side in [1.0, -1.0] {
+        let block = make_box([-20.0, -10.0, 0.0], [20.0, 20.0, h]).unwrap();
+        let boss = make_cylinder([cx, 0.0, 0.0], big, h).unwrap();
+        let b = solidcore_ops::boolean::boolean(block, boss, solidcore_ops::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let v = b.volume(1e-10).unwrap();
+        assert!(rel(v, sharp) < 1e-9, "side {side}: {v} {sharp}");
+        let crease = nearest_edge(&b, [0.0, side * half, h / 2.0]);
+        blend(&b, Blend::Round, &[crease], &[1.0], &[], Corners::Filled).unwrap();
+        let (record, order) = b.to_record().unwrap();
+        let round: Vec<usize> = (0..record.faces.len())
+            .filter(|&i| {
+                !matches!(
+                    record.faces[i].surface,
+                    S::Plane { .. } | S::PlaneThrough { .. }
+                ) && !matches!(&record.faces[i].surface, S::Cylinder { radius, .. } if (radius - big).abs() < 1e-9)
+            })
+            .collect();
+        assert_eq!(round.len(), 1, "side {side}: {round:?}");
+        let removed = blend::delete_fillet_chain(&b, &order, &round)
+            .unwrap_or_else(|e| panic!("side {side}: {e}"))
+            .unwrap_or_else(|| panic!("side {side}: no removable round"));
+        let (back, _) = Body::from_record(&removed.record, true).unwrap();
+        let report = back.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "side {side}: {}", report.text);
+        let v = back.volume(1e-10).unwrap();
+        assert!(rel(v, sharp) < 1e-9, "side {side}: {v} {sharp}");
+    }
+}
+
 /// The round end of a slot (a 20 x 10 x 5 block with a half cylinder of radius 5 on its end, the
 /// cylinder's seam inside the block so the end is one face) is
 /// a round of half a turn between two parallel walls: they never meet, so there is no sharp
