@@ -257,6 +257,13 @@ thread_local! {
     static NAMING: std::cell::RefCell<Option<std::thread::JoinHandle<()>>> = const { std::cell::RefCell::new(None) };
 }
 
+/// Whether a picked body's face names are still being worked out ([`name_in_background`]): the
+/// window keeps drawing until they are, so the timeline moves to the face's feature without
+/// waiting for the pointer to move.
+pub(crate) fn naming_at_work() -> bool {
+    NAMING.with(|naming| naming.borrow().as_ref().is_some_and(|thread| !thread.is_finished()))
+}
+
 /// A face is picked on a body whose face names are not worked out yet: they are worked out on a
 /// thread of their own, so the window does not wait for the body's history to be walked (seconds
 /// on a large assembly). Meanwhile the timeline lights the feature that made the body, and the
