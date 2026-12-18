@@ -2028,6 +2028,12 @@ pub fn boolean(_a: &Body, _b: &Body, _op: BoolOp) -> Result<Option<Body>> {
     refused("boolean")
 }
 
+/// No boolean runs without the kernel, so no result was emptied by a file's accuracy.
+#[must_use]
+pub fn take_empty_near_coincident() -> bool {
+    false
+}
+
 /// The union of `bodies`.
 ///
 /// # Errors

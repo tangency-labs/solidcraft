@@ -5773,6 +5773,25 @@ fn bench_nurbs_heavy_ops() {
     }
 }
 
+/// A cut of a coarse file's block that leaves a plate thinner than its accuracy, its flag left
+/// unread: the next boolean, one that returns before the kernel runs, does not answer for it.
+#[test]
+fn an_unread_near_coincidence_is_not_the_next_booleans() {
+    let block = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let text = step_export(&[&block], "SolidCraft").unwrap();
+    let marker = "UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(";
+    let at = text.find(marker).unwrap() + marker.len();
+    let end = at + text[at..].find(')').unwrap();
+    let coarse = step_import(&format!("{}1.E-2{}", &text[..at], &text[end..])).unwrap().bodies.remove(0).body;
+    let cut = |height| boolean(&coarse, &box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, height)).unwrap(), BoolOp::Cut).unwrap();
+    assert!(cut(9.996).is_none());
+    assert!(take_empty_near_coincident(), "the plate is thinner than the file's accuracy");
+    assert!(cut(9.996).is_none());
+    let apart = box_solid(Vec3::new(30.0, 0.0, 0.0), Vec3::new(40.0, 10.0, 10.0)).unwrap();
+    assert!(boolean(&coarse, &apart, BoolOp::Intersect).unwrap().is_none());
+    assert!(!take_empty_near_coincident());
+}
+
 /// Two radius-5 balls with centre displacement (6, 8, 0) are tangent:
 /// 6² + 8² = 100 = (5 + 5)². The exact contact answer is true.
 /// Inscribed coarse reference meshes with no vertex along (3/5, 4/5, 0)

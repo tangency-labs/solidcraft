@@ -20,6 +20,8 @@ pub use solidcraft_kernel_api::BoolOp;
 /// SMLib's own tags, or none where a body's order cannot be matched to SMLib's. A cut by a tool
 /// apart from the body is the body itself (its faces and edges kept), and their intersection empty.
 pub fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
+    // What an earlier boolean left unread is not this one's, however this one returns.
+    let _ = take_empty_near_coincident();
     // Stopped by its watch (an agent's request cancelled while it computes, #1989): no more
     // booleans. One SMLib already runs to its end.
     if crate::watch::cancelled() {
@@ -37,6 +39,15 @@ pub fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
         let r = guard("SMLib boolean", || crate::smlib_boolean::smlib_boolean(a, b, op)).map(|made| made.map(|body| crease_flips_cut(body, a, b)));
         with_operand_roles(a, b, op, r)
     })
+}
+
+/// Whether the last [`boolean`] on this thread gave no body after taking two faces a real
+/// distance apart for coincident, as they were closer than the operands' accuracy can tell
+/// (cleared by reading). A cut that removes the whole body, or a body cut by an exact copy of
+/// itself, gives `false`.
+#[must_use]
+pub fn take_empty_near_coincident() -> bool {
+    solidcore_ops::boolean::take_empty_near_coincident()
 }
 
 /// A boolean's result with each edge cut where its crease turns over

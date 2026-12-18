@@ -612,6 +612,7 @@ impl LocaleNames for Locale {
             "diagnostic.pattern_spacing_coordinate_range",
             "diagnostic.blend_open_rim",
             "diagnostic.thread_flat_face",
+            "diagnostic.combine_empty_accuracy",
         ] {
             if let Some(message) = translated_detail(self, text, id) {
                 return message;
@@ -890,6 +891,19 @@ mod tests {
             let translated = format!("invalid input: {german}{after}");
             assert_eq!(super::tr_engine_error(&message), translated);
             assert_eq!(Locale::for_language("de").diagnostic(&format!("Fillet1: {message}")), format!("Fillet1: {translated}"));
+        }
+    }
+
+    #[test]
+    fn combine_accuracy_warning_is_translated_in_the_timeline() {
+        install();
+        let english = "Combine left no body; two faces were closer than the file accuracy";
+        assert_eq!(Locale::for_language("en").text("diagnostic.combine_empty_accuracy"), english);
+        for language in ["ar", "de", "es", "fr", "he", "ja", "ko", "vi", "zh"] {
+            let locale = Locale::for_language(language);
+            let translated = locale.text("diagnostic.combine_empty_accuracy");
+            assert_ne!(translated, english, "{language}");
+            assert_eq!(locale.diagnostic(&format!("Combine1: {english}")), format!("Combine1: {translated}"), "{language}");
         }
     }
 

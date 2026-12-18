@@ -129,6 +129,24 @@ mod tests {
         }
     }
 
+    /// A cut that leaves a plate thinner than its coarse file's accuracy, its flag left unread:
+    /// a registered kernel's boolean that answers without cutting does not answer for it.
+    #[test]
+    fn an_unread_near_coincidence_is_not_a_registered_kernels_boolean_s() {
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, hold};
+        let cube = |x: f64, height: f64| crate::box_solid(Vec3::new(x, 0.0, 0.0), Vec3::new(x + 10.0, 10.0, height)).unwrap();
+        let text = crate::step_export(&[&cube(0.0, 10.0)], "SolidCraft").unwrap();
+        let marker = "UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(";
+        let at = text.find(marker).unwrap() + marker.len();
+        let end = at + text[at..].find(')').unwrap();
+        let coarse = crate::step_import(&format!("{}1.E-2{}", &text[..at], &text[end..])).unwrap().bodies.remove(0).body;
+        assert!(crate::boolean(&coarse, &cube(0.0, 9.996), BoolOp::Cut).unwrap().is_none());
+        let (a, b) = (hold(cube(0.0, 10.0)), hold(cube(30.0, 10.0)));
+        let common = crate::held_kernel::with(Arc::new(LoopbackKernel), || crate::boolean(&a, &b, BoolOp::Intersect).unwrap());
+        assert!(common.is_none());
+        assert!(!crate::take_empty_near_coincident());
+    }
+
     /// Two bodies that touch are not apart: the union is not a join, and no kernel is asked.
     #[test]
     fn bodies_that_touch_are_not_joined() {

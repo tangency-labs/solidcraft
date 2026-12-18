@@ -281,6 +281,8 @@ fn held_mirror_symmetric(parts: &[&Body], origin: Vec3, normal: Vec3) -> Option<
 /// # Errors
 /// The kernel's refusal (a result its check refuses).
 pub fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
+    // What an earlier boolean left unread is not this one's, whichever kernel runs it.
+    let _ = take_empty_near_coincident();
     if let Some(made) = held_boolean(a, b, op) {
         return made;
     }
@@ -291,6 +293,14 @@ pub fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
     match which(OpKind::Boolean) {
         Which::Solidcore => crate::held_kernel::reran(OpKind::Boolean.name(), || Solidcore.boolean(a, b, op)),
     }
+}
+
+/// Whether the last [`boolean`] on this thread gave no body after taking two faces a real
+/// distance apart for coincident (closer than the operands' accuracy can tell); cleared by
+/// reading. Read it straight after the `Ok(None)` it explains.
+#[must_use]
+pub fn take_empty_near_coincident() -> bool {
+    solidcraft_kernel_solidcore::take_empty_near_coincident()
 }
 
 /// The union of `bodies` in one operation, its history over `bodies` in order; at least one

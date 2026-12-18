@@ -15080,10 +15080,16 @@ fn warn_empty_cut(
     Ok(())
 }
 
+/// What a Combine says when it left no body and two of the faces it worked on lay a real
+/// distance apart but closer than the accuracy of the file they came from: the boolean took them
+/// for one face.
+const EMPTY_BY_ACCURACY: &str = "Combine left no body; two faces were closer than the file accuracy";
+
 thread_local! {
     /// What the feature being evaluated says about targets it found joined into another body
-    /// ([`joined_into`]); [`eval_feature`] adds them to its warning.
-    static JOINED_TARGETS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// ([`joined_into`]), and about a cut that left no body for the file's accuracy
+    /// ([`EMPTY_BY_ACCURACY`]); [`eval_feature`] adds them to its warning.
+    static FEATURE_NOTES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The heals of the import being evaluated, as its fingerprint has them
     /// ([`ImportDigests::heals`]); set by [`Model::evaluate`] for that one feature.
     static IMPORT_HEALS: std::cell::RefCell<Option<Arc<kernel::ImportHeals>>> = const { std::cell::RefCell::new(None) };
@@ -15417,7 +15423,7 @@ fn boolean_targets(doc: &Document, state: &ModelState, f: &Feature, targets: &[S
             // body now (#17807), as a Combine tool that is part of another body is.
             Err(DocError::Unknown(_)) if let Some(base) = joined_into(doc, state, f, t) => {
                 if note {
-                    JOINED_TARGETS.with(|n| n.borrow_mut().push(format!("`{t}` is part of `{base}` now")));
+                    FEATURE_NOTES.with(|n| n.borrow_mut().push(format!("`{t}` is part of `{base}` now")));
                 }
                 let i = named_target(doc, state, f, base)?;
                 if v.contains(&i) {
@@ -15657,7 +15663,9 @@ fn apply_traced_with(
             // Each outcome carries the material the cut took from the target, when it keeps it.
             enum CutOutcome {
                 Replace(Box<Traced>, Option<Traced>),
-                Remove(Option<Traced>),
+                /// The body is gone; the flag is whether its faces and the tools' were taken for
+                /// coincident across a real gap (closer than the file's accuracy).
+                Remove(Option<Traced>, bool),
             }
             let run_one = |&(ti, into): &(usize, Option<Mat>)| -> Result<CutOutcome> {
                 let Some(target) = state.bodies.get(ti) else { return Err(DocError::Invalid("body".into())) };
@@ -15683,6 +15691,7 @@ fn apply_traced_with(
                     }
                     None => None,
                 };
+                let _ = kernel::take_empty_near_coincident();
                 let acc = target.cut(local_tools, bop)?;
                 if op == Operation::Intersect && acc.as_ref().is_none_or(|b| b.body.face_count() == 0) {
                     // A tool that meets the body yet leaves nothing is a failed boolean, not an empty result.
@@ -15698,12 +15707,12 @@ fn apply_traced_with(
                     if named || met {
                         return Err(empty_intersection(f, &[target.name.as_str()]));
                     }
-                    return Ok(CutOutcome::Remove(None));
+                    return Ok(CutOutcome::Remove(None, false));
                 }
                 match acc {
                     Some(b) => Ok(CutOutcome::Replace(Box::new(b), removed)),
                     None if op == Operation::Cut && !more::tools_may_cover(&target.body, local_tools) => Err(more::failed_cut(&target.name)),
-                    None => Ok(CutOutcome::Remove(removed)),
+                    None => Ok(CutOutcome::Remove(removed, kernel::take_empty_near_coincident())),
                 }
             };
             let outcomes: Vec<Result<CutOutcome>> = if jobs.len() > 1 {
@@ -15735,7 +15744,16 @@ fn apply_traced_with(
                             }
                         }
                     }
-                    CutOutcome::Remove(removed) => {
+                    CutOutcome::Remove(removed, near) => {
+                        // Other features share this cut, and are not Combines.
+                        if near && matches!(f.kind, FeatureKind::Combine { .. }) {
+                            FEATURE_NOTES.with(|n| {
+                                let mut notes = n.borrow_mut();
+                                if !notes.iter().any(|note| note == EMPTY_BY_ACCURACY) {
+                                    notes.push(EMPTY_BY_ACCURACY.to_string());
+                                }
+                            });
+                        }
                         if let (Some(removed), Some(mb)) = (removed, state.bodies.get(ti)) {
                             kept_whole.push((mb.clone(), removed));
                         }
@@ -33494,7 +33512,7 @@ fn eval_feature(
     // The operations asked of a registered kernel while this feature builds are reported with it
     // (an op sink a composition root set; nothing without one).
     let _reported = kernel::held_kernel::feature_scope(&f.name);
-    JOINED_TARGETS.with(|n| n.borrow_mut().clear());
+    FEATURE_NOTES.with(|n| n.borrow_mut().clear());
     st.first_box_pick = doc.first_box_picks.contains(&f.id);
     // A part scope (`*component:<id>`, T-6296) is read once, here, as the plain names every
     // other step takes ([`effective_participants`]).
@@ -33547,7 +33565,7 @@ fn eval_feature(
     if let (Err(_), Some((st0, warning0)), true) = (&result, before_keeping, kept) {
         let _rolling = kernel::fillet_overflow_scope(kernel::FilletOverflow::RollPast);
         let (mut rolled_st, mut rolled_warning) = (st0, warning0);
-        JOINED_TARGETS.with(|n| n.borrow_mut().clear());
+        FEATURE_NOTES.with(|n| n.borrow_mut().clear());
         let rolled = eval_feature_kind(
             doc,
             vals,
@@ -33570,7 +33588,7 @@ fn eval_feature(
             result = rolled;
         }
     }
-    for note in JOINED_TARGETS.with(|n| std::mem::take(&mut *n.borrow_mut())) {
+    for note in FEATURE_NOTES.with(|n| std::mem::take(&mut *n.borrow_mut())) {
         append_warning(warning, note);
     }
     let Err(error @ DocError::WorldRevolveAxisOutsideSketchPlane { axis: world @ ("X" | "Y") }) = &result else {
@@ -33673,7 +33691,7 @@ fn revolve_retry_succeeds(doc: &Document, vals: &BTreeMap<String, Value>, f: &Fe
         });
         Ok(passed)
     });
-    JOINED_TARGETS.with(|n| n.borrow_mut().clear());
+    FEATURE_NOTES.with(|n| n.borrow_mut().clear());
     matches!(accepted, Ok(true))
 }
 

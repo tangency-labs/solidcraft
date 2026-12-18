@@ -9151,6 +9151,54 @@ fn extrude_to_a_slanted_face_reaches_its_plane_and_stops_at_material_first() {
     assert!((lo - 2.5).abs() < 1e-6 && (hi - 40.0).abs() < 1e-6 && rel(v, 4050.0) < 1e-9, "{lo} {hi} {v}");
 }
 
+/// A Combine that leaves no body says so when it was the file's accuracy that left it none. A
+/// 10 mm block from a file that gives its accuracy as 0.01 mm is cut by a box 0.004 mm shorter in
+/// each direction, flush at the origin: the two far faces lie 0.004 mm apart, closer than the
+/// file can tell, so they are one face to the boolean, which then finds nothing left of the
+/// block. A cut by a tool that covers the whole block, or by an exact copy of it, leaves no body
+/// either and has nothing to say, as before.
+#[test]
+fn a_combine_that_leaves_no_body_because_faces_were_closer_than_the_file_accuracy_says_so() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-engine-accuracy-cut-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+    let block = solidcraft_kernel::box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(10.0, 10.0, 10.0)).unwrap_or_else(|e| panic!("{e}"));
+    let part = solidcraft_kernel::ExportProduct {
+        name: "Block".into(),
+        bodies: vec![solidcraft_kernel::ExportBody { name: "Block".into(), body: &block, color: None }],
+        children: Vec::new(),
+    };
+    let text = solidcraft_kernel::step_export_products(&[part], 0, &solidcraft_kernel::StepHeader::default()).unwrap_or_else(|e| panic!("{e}"));
+    let marker = "UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(";
+    let at = text.find(marker).map(|i| i + marker.len()).unwrap_or_else(|| panic!("no accuracy in the file"));
+    let end = at + text[at..].find(')').unwrap_or_else(|| panic!("no accuracy in the file"));
+    let coarse = format!("{}1.E-2{}", &text[..at], &text[end..]);
+    let path = dir.join("coarse.step");
+    std::fs::write(&path, coarse).unwrap_or_else(|e| panic!("{e}"));
+    let warning = |s: &Session| s.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default();
+    let said = "Combine left no body; two faces were closer than the file accuracy";
+    let combined = |corner: [f64; 3], [length, width, height]: [f64; 3]| {
+        let mut s = Session::default();
+        run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+        let target = run(&mut s, "inspect.measure", json!({}))["bodies"][0]["name"].as_str().unwrap_or_default().to_string();
+        run(&mut s, "solid.box", json!({"corner": corner, "length": length, "width": width, "height": height, "body_name": "Tool"}));
+        run(&mut s, "solid.combine", json!({"target": target, "tools": ["Tool"], "operation": "cut"}));
+        let left = run(&mut s, "inspect.measure", json!({}))["bodies"].as_array().map_or(0, Vec::len);
+        (left, warning(&s))
+    };
+    // The tool has the block's own footprint and stops 0.004 short of its top: a plate would be
+    // left, thinner than the file's accuracy of 0.01.
+    let (left, w) = combined([0.0, 0.0, 0.0], [10.0, 10.0, 9.996]);
+    assert!(left == 0 && w.contains(said), "a plate thinner than the accuracy: {left} bodies, warning {w:?}");
+    let (left, w) = combined([-1.0, -1.0, -1.0], [12.0, 12.0, 12.0]);
+    assert!(left == 0 && !w.contains(said), "a tool that covers the block: {left} bodies, warning {w:?}");
+    let (left, w) = combined([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+    assert!(left == 0 && !w.contains(said), "an exact copy: {left} bodies, warning {w:?}");
+    let (left, w) = combined([0.0, 0.0, 0.0], [10.0, 10.0, 10.0 - 1e-9]);
+    assert!(left == 0 && !w.contains(said), "a top apart by rounding: {left} bodies, warning {w:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A cut To a curved face the profile does not lie over ends where it first meets that face's
 /// body, so it takes nothing from it, and says why: "removes no material" alone sent the reader
 /// to the profile, the direction and the distance, none of which was wrong (#25529). A plate,

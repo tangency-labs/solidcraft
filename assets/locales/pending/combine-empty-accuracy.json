@@ -1,0 +1,32 @@
+{
+  "en": {
+    "diagnostic.combine_empty_accuracy": "Combine left no body; two faces were closer than the file accuracy"
+  },
+  "ar": {
+    "diagnostic.combine_empty_accuracy": "لم يُبقِ الدمج أي جسم؛ كان وجهان أقرب من دقة الملف"
+  },
+  "de": {
+    "diagnostic.combine_empty_accuracy": "Kombinieren hat keinen Körper übrig gelassen; zwei Flächen lagen näher beieinander als die Genauigkeit der Datei"
+  },
+  "es": {
+    "diagnostic.combine_empty_accuracy": "Combinar no dejó ningún cuerpo; dos caras estaban más próximas que la precisión del archivo"
+  },
+  "fr": {
+    "diagnostic.combine_empty_accuracy": "Combiner n'a laissé aucun corps ; deux faces étaient plus proches que la précision du fichier"
+  },
+  "he": {
+    "diagnostic.combine_empty_accuracy": "פעולת השילוב לא השאירה אף גוף; שתי פאות היו קרובות יותר מדיוק הקובץ"
+  },
+  "ja": {
+    "diagnostic.combine_empty_accuracy": "結合後にボディが残りませんでした。2 つの面がファイルの精度より近接していました"
+  },
+  "ko": {
+    "diagnostic.combine_empty_accuracy": "결합 후 남은 바디가 없습니다. 두 면이 파일 정확도보다 가까웠습니다"
+  },
+  "vi": {
+    "diagnostic.combine_empty_accuracy": "Kết hợp không để lại vật thể nào; hai mặt gần nhau hơn độ chính xác của tệp"
+  },
+  "zh": {
+    "diagnostic.combine_empty_accuracy": "合并后没有剩下任何实体；两个面的距离小于文件精度"
+  }
+}
