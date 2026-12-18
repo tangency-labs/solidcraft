@@ -19635,7 +19635,15 @@ fn a_new_value_an_earlier_feature_reads_or_a_feature_built_on_it_walks_the_desig
     let sketch = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XZ".into() }, sketch: sk }, Some("Sk")).unwrap();
     let extent: Extent = serde_json::from_value(serde_json::json!({"distance": "later", "direction": "positive", "through_all": true})).unwrap();
     doc.add_feature(
-        FeatureKind::Extrude { sketch: SketchId(sketch), profiles: ProfileSel::All, extent, operation: Operation::Cut, targets: vec![], thin: None },
+        FeatureKind::Extrude {
+            sketch: SketchId(sketch),
+            profiles: ProfileSel::All,
+            extent,
+            operation: Operation::Cut,
+            targets: vec![],
+            target_features: vec![],
+            thin: None,
+        },
         Some("Cut"),
     )
     .unwrap();
