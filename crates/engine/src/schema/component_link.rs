@@ -697,9 +697,31 @@ pub struct RelinkResult {
     pub joint_deviations: Vec<JointDeviation>,
     /// Occurrences whose solved world pose moved after the relink.
     pub moved_occurrences: Vec<MovedOccurrence>,
+    /// Joints the relink removed (their part is gone, or the linked design no longer has them),
+    /// with why.
+    pub removed_joints: Vec<JointDiagnostic>,
+    /// Motion links (couplings between two joints) the relink removed, with why.
+    pub removed_motion_links: Vec<RemovedMotionLink>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// A motion link a relink removed: the two joints it coupled, by id and name, and the value of
+/// each it tied (two links between the same joints tie different values).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RemovedMotionLink {
+    /// The driving joint, by id.
+    pub a: u64,
+    /// The driving value's index, as `joint.list` gives it for the link.
+    pub ia: usize,
+    pub a_name: String,
+    /// The driven joint, by id.
+    pub b: u64,
+    /// The driven value's index, as `joint.list` gives it for the link.
+    pub ib: usize,
+    pub b_name: String,
+    pub why: String,
 }
 
 /// A joint the solver reports after a relink.

@@ -42,8 +42,9 @@ pub struct ScanAlignParams {
     /// - `{"edge": [x,y,z]}` (a point on a straight model edge; curved edges are rejected), or
     /// - an axis name (`"X"`, `"Y"`, `"Z"`, `"-X"`, `"-Y"`, `"-Z"`, or a construction axis name).
     pub direction: Value,
-    /// Explicit source frame origin `[x, y, z]` (or `"origin"` for `[0, 0, 0]`), projected
-    /// orthogonally onto the primary plane.
+    /// Explicit source frame origin `[x, y, z]` (or `"origin"` for `[0, 0, 0]`), or
+    /// `{"points": [[x,y,z], ...]}` for the average of several points (points spread evenly
+    /// round a hole or a ring give its middle), projected orthogonally onto the primary plane.
     pub origin: Value,
     /// Target frame to align onto. Default: world origin frame (`XY` plane, `+X` direction,
     /// `[0, 0, 0]` origin). Accepts `"world"`, `"XY"|"XZ"|"YZ"`, a construction plane name, or
@@ -121,7 +122,8 @@ pub struct ScanAlignResult {
     pub target_kind: String,
     /// Aligned point cloud id, when `target_kind == "cloud"`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub cloud: Option<u64>,
+    #[schemars(with = "Option<u64>")]
+    pub cloud: Option<solidcraft_doc::ids::ObjectId>,
     /// Aligned occurrence ids, when `target_kind == "occurrences"`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub occurrences: Vec<u64>,
