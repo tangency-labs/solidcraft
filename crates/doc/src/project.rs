@@ -5989,7 +5989,7 @@ fn refine_round(g: LinkGeom, exact: &[Vec2], tol: f64) -> LinkGeom {
     if c2.dist(c) > tol || (r2 - r).abs() > tol || near.iter().any(|p| (p.dist(c2) - r2).abs() > tol * 1e-3) {
         return g;
     }
-    let on = |q: Vec2| c2 + (q - c2).normalized().unwrap_or(Vec2::X) * r2;
+    let on = |q: Vec2| c2 + (q - c).normalized().unwrap_or(Vec2::X) * r2;
     match g {
         LinkGeom::Arc { a, b, .. } => LinkGeom::Arc { c: c2, a: on(a), b: on(b) },
         _ => LinkGeom::Circle(c2, r2),
