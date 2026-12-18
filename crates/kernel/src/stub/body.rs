@@ -956,6 +956,14 @@ impl Body {
         refused("point on face")
     }
 
+    /// The point of face `face_index` nearest `near` clear of the face's edges by `reach`.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn face_point_clear_of_edges(&self, _face_index: usize, _near: Vec3, _reach: f64) -> Result<Option<Vec3>> {
+        refused("a face's point clear of its edges")
+    }
+
     /// How square face `face_index` stands to `direction` through `origin`.
     ///
     /// # Errors
@@ -2738,6 +2746,12 @@ mod tests {
         assert!(crate::half_space(&body, &plane, true).is_err());
         assert!(!crate::has_sweep_end_cap_at(&body, &plane, true));
         assert_eq!(crate::BUILD_PARAMETER_LIMIT, solidcraft_kernel_api::op_values::BUILD_PARAMETER_LIMIT);
+        assert_eq!(crate::SEAM_ANGLE, solidcraft_kernel_api::op_values::SEAM_ANGLE);
+        // A held body has no sweep for an Offset Face to lose, and no frame a thread starts on.
+        assert_eq!(crate::sweep_face_count(&body), 0);
+        let axis = cad_geom::vec_geom::Vec3Geom::unit(Vec3::new(0.0, 0.0, 1.0)).unwrap();
+        let bore = crate::CylinderFace { axis_point: o, axis, radius: 1.0, start: 0.0, end: 1.0, internal: true };
+        assert_eq!(crate::cylinder_start_at(&body, o, &bore, |_| Some(0.0)), None);
 
         let face = |loops| brep::Face {
             surface: brep::Surface::Plane { origin: [0.0; 3], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] },
