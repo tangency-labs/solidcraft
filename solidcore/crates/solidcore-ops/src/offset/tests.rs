@@ -18389,3 +18389,30 @@ fn a_dumbbell_shrunk_past_its_neck_is_its_heads_shrunk() {
     offset_solid(&rounded, -1.5, true).unwrap();
     assert!(volume(&rounded) > 294.0, "{}", volume(&rounded));
 }
+
+/// solidcore#3762 (review): two 10 x 10 x 6 blocks 4 apart joined by a bar 2 x 2 across, a
+/// neck narrower than two walls of 1.5, shelled sharp and open at the first block's face the
+/// bar stands on (x = 10). That face's plane is a shoulder plane of the neck: cutting the bar
+/// out of the cavity's source would leave its mouth on that plane and open it too, so the neck
+/// is not cut out there (`consumed::regularize_with` keeps the openings from gaining area) and
+/// the shell is refused as it was, not built with the bar's mouth opened.
+#[test]
+fn a_bar_between_blocks_shelled_open_at_the_face_it_stands_on_keeps_its_refusal() {
+    all_fixes();
+    let a = make_box([0.0; 3], [10.0, 10.0, 6.0]).unwrap();
+    let b = make_box([14.0, 0.0, 0.0], [10.0, 10.0, 6.0]).unwrap();
+    let bar = make_box([10.0, 4.0, 2.0], [4.0, 2.0, 2.0]).unwrap();
+    let ab = crate::boolean::boolean(a, bar, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let body = crate::boolean::boolean(ab, b, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let o = order(&body);
+    let shoulder = face(&body, &o, |bx| {
+        (bx.min().x - 10.0).abs() < 1e-9 && (bx.max().x - 10.0).abs() < 1e-9
+    });
+    let before = body.to_smb(false).unwrap();
+    assert!(shell(&body, &o, &[shoulder], -1.5).is_err());
+    assert_eq!(body.to_smb(false).unwrap(), before);
+}
