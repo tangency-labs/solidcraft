@@ -2,8 +2,8 @@
 //! surface's exact NURBS form (the kernel's `editable_sheet`), a rational net; a moved CV keeps
 //! its weight, every other CV and weight stays where it was, and the points that are one point
 //! (a seam's twins, a pole's row) move together, so a closed surface comes back closed, with one
-//! seam edge. A rational net is not rebuilt: the kernel has no certified bound for a rational
-//! surface's refit.
+//! seam edge. A rational net is rebuilt to a non-rational one, kept within the kernel's
+//! certified bound for a rational surface's refit.
 
 #![allow(
     clippy::unwrap_used,
@@ -191,12 +191,18 @@ fn a_torus_seam_pick_moves_its_twin_by_the_same_delta() {
     assert_eq!(seams(&moved), 2);
 }
 
+/// solidcraft#34063: the sphere's rational net (radius 5) rebuilt to four cubic spans each way
+/// is a non-rational 7 × 7 net, kept within its certified bound. Four cubic spans round a circle
+/// of radius 5 (90° each) miss it by about 2.7e-4 of the radius for the best cubic quarter circle,
+/// a millimetre's thousandths, and a least-squares fit at the rational net's own parameters by a
+/// few times that: a tolerance of 0.1 mm holds the bound with room.
 #[test]
-fn a_rational_net_is_not_rebuilt() {
-    assert!(matches!(
-        rebuild(&sphere(), 3, 3, 4, 4, 1.0),
-        Err(Error::Unsupported(_))
-    ));
+fn a_rational_net_is_rebuilt_non_rational_within_its_bound() {
+    let (made, bound) = rebuild(&sphere(), 3, 3, 4, 4, 0.1).unwrap();
+    assert!(bound > 0.0 && bound <= 0.1, "{bound}");
+    let net = control_net(&made).unwrap();
+    assert!(net.weights.is_empty(), "a non-rational net");
+    assert_eq!((net.rows, net.cols), (7, 7));
 }
 
 #[test]
