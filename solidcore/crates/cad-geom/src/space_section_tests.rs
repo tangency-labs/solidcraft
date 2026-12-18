@@ -894,6 +894,114 @@ fn a_section_of_4096_pieces_is_decided_by_its_bound() {
     assert!(plane_normal(&frame).dist(Vec3::Z) < 1e-9);
 }
 
+/// A span's projection collapses only when bounds or its length say so (from the review of
+/// #33009): the lens of two conics (0,0) (5,5) (10,0) and back by (5,−5), weights 1, 1e20, 1,
+/// is framed with both conics, their ends 10 apart (a quadrature of such a conic sees only its
+/// apex). One closed cubic, (0,0) (30,0) (0,30) back to (0,0), is framed too, its ends one point
+/// and its middle 11.25·√2 = 15.9 away (the cubic at ½ is (11.25, 11.25)). A line of 1e-7 between
+/// them collapses: `Square` names it.
+#[test]
+fn a_span_collapses_only_where_its_bounds_or_length_say_so() {
+    let conic = |a: Vec3, m: Vec3, b: Vec3, w: f64| {
+        PathSpan::Bezier(
+            SpaceBezier::new(&[
+                HPoint::weighted(a, 1.0),
+                HPoint::weighted(m, w),
+                HPoint::weighted(b, 1.0),
+            ])
+            .unwrap(),
+        )
+    };
+    let (o, top, right, bottom) = (
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(5.0, 5.0, 0.0),
+        Vec3::new(10.0, 0.0, 0.0),
+        Vec3::new(5.0, -5.0, 0.0),
+    );
+    let lens = [conic(o, top, right, 1e20), conic(right, bottom, o, 1e20)];
+    let framed = frame_section(&lens).unwrap();
+    assert_eq!(framed.segs.len(), 2);
+    let cubic = |pts: [Vec3; 4]| {
+        PathSpan::Bezier(SpaceBezier::new(&pts.map(|p| HPoint::weighted(p, 1.0))).unwrap())
+    };
+    let loop_ = [cubic([
+        o,
+        Vec3::new(30.0, 0.0, 0.0),
+        Vec3::new(0.0, 30.0, 0.0),
+        o,
+    ])];
+    let framed = frame_section(&loop_).unwrap();
+    assert_eq!(framed.segs.len(), 1);
+    assert!((at(&loop_[0], 0.5).dist(o) - 11.25 * crate::det::sqrt(2.0)).abs() < 1e-12);
+    let tiny = Vec3::new(1e-7, 0.0, 0.0);
+    let with_tiny = [
+        conic(o, top, right, 1.0),
+        line([10.0, 0.0, 0.0], [10.0 - 1e-7, 0.0, 0.0]),
+        conic(right - tiny, bottom, o, 1.0),
+    ];
+    assert_eq!(
+        frame_section(&with_tiny).err(),
+        Some(FrameRefusal::Square(1))
+    );
+}
+
+/// A span the matched piece only touches gives no part (from the review of #33009): lines on x
+/// from −10000 to 0 and from 0 to 10000, and the piece the second line, cut at 0, 0 and 1, give
+/// that line alone.
+#[test]
+fn a_span_a_piece_only_touches_gives_no_part() {
+    let spans = [
+        line([-10_000.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+        line([0.0, 0.0, 0.0], [10_000.0, 0.0, 0.0]),
+    ];
+    let sources: Vec<(PathSpan, Seg2)> = spans
+        .iter()
+        .map(|s| (*s, span_in_frame(s, &xy()).unwrap()))
+        .collect();
+    let piece = Seg2::Line {
+        a: Vec2::new(0.0, 0.0),
+        b: Vec2::new(10_000.0, 0.0),
+    };
+    let parts = span_parts(&sources, &piece, false).unwrap();
+    assert_eq!(parts.len(), 1);
+    assert!(at(&parts[0], 0.0).dist(Vec3::ZERO) < 1e-9);
+    assert!(at(&parts[0], 1.0).dist(Vec3::new(10_000.0, 0.0, 0.0)) < 1e-9);
+}
+
+/// A rational quadratic's weights scaled together are the same conic, at any scale (from the
+/// review of #33009): weights 1e200, 5e199, 1e200 and 1e-200, 5e-201, 1e-200 frame as 1, ½, 1
+/// do, to the same plane segment.
+#[test]
+fn a_conics_weights_scaled_together_are_the_same_conic() {
+    let conic = |s: f64| {
+        PathSpan::Bezier(
+            SpaceBezier::new(&[
+                HPoint::weighted(Vec3::new(0.0, 0.0, 0.0), s),
+                HPoint::weighted(Vec3::new(5.0, 5.0, 0.0), 0.5 * s),
+                HPoint::weighted(Vec3::new(10.0, 0.0, 0.0), s),
+            ])
+            .unwrap(),
+        )
+    };
+    let one = frame_spans(&[conic(1.0)], &xy()).unwrap();
+    for s in [1e200, 1e-200] {
+        let scaled = frame_spans(&[conic(s)], &xy()).unwrap();
+        assert_eq!(scaled.len(), one.len());
+        for (a, b) in scaled.iter().zip(&one) {
+            let (sa, sb) = (
+                span_in_frame(a, &xy()).unwrap(),
+                span_in_frame(b, &xy()).unwrap(),
+            );
+            for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                assert!(
+                    sa.point_at(t).dist(sb.point_at(t)) < 1e-12,
+                    "{s}: {sa:?} {sb:?}"
+                );
+            }
+        }
+    }
+}
+
 fn xy() -> Plane {
     Plane {
         origin: Vec3::ZERO,

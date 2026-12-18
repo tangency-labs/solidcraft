@@ -87,8 +87,7 @@ pub fn frame_section(spans: &[PathSpan]) -> Result<FramedSection, FrameRefusal> 
         let these = frame_spans(std::slice::from_ref(s), &frame).ok_or(FrameRefusal::Rational)?;
         for span in these {
             let seg = span_in_frame(&span, &frame).ok_or(FrameRefusal::Rational)?;
-            let length = seg.length();
-            if !length.is_finite() || length <= JOIN {
+            if collapses(&seg) {
                 return Err(FrameRefusal::Square(k));
             }
             out.spans.push(span);
@@ -97,6 +96,44 @@ pub fn frame_section(spans: &[PathSpan]) -> Result<FramedSection, FrameRefusal> 
         }
     }
     Ok(out)
+}
+
+/// Whether the plane segment `seg` is no longer than [`JOIN`] (its span stands square to the
+/// frame), decided by bounds where they settle it: a path through points on it (its chord, and
+/// the way through each of 15 points between) is no longer than it, and its control polygon no
+/// shorter, its weights being positive (an arc's length is exact). Only between them does its
+/// measured length decide, so a curve whose parameter crowds into its middle (a conic of weight
+/// 1e20, whose quadrature misses the ends) is not refused while its ends lie apart. Not finite
+/// collapses.
+fn collapses(seg: &Seg2) -> bool {
+    let (a, b) = (seg.start(), seg.end());
+    let through = (1..16_u32)
+        .map(|k| {
+            let p = seg.point_at(f64::from(k) / 16.0);
+            a.dist(p) + p.dist(b)
+        })
+        .fold(a.dist(b), f64::max);
+    if through > JOIN {
+        return false;
+    }
+    let polygon = |p: &[Vec2]| -> f64 {
+        p.windows(2)
+            .map(|w| w.first().zip(w.last()).map_or(0.0, |(x, y)| x.dist(*y)))
+            .sum()
+    };
+    let most = match *seg {
+        Seg2::Line { a, b } => a.dist(b),
+        Seg2::Arc { radius, sweep, .. } => radius.abs() * sweep.abs(),
+        Seg2::Cubic { p0, p1, p2, p3 } => polygon(&[p0, p1, p2, p3]),
+        Seg2::Conic { a, apex, b, w } if w > 0.0 => polygon(&[a, apex, b]),
+        Seg2::Conic { .. } => f64::INFINITY,
+        Seg2::Bezier { n, p } => p.get(..=usize::from(n)).map_or(f64::INFINITY, polygon),
+    };
+    if most <= JOIN {
+        return true;
+    }
+    let length = seg.length();
+    !length.is_finite() || length <= JOIN
 }
 
 /// The vector area (mm²) below which, relative to the square of a section's size, a closed
@@ -612,6 +649,10 @@ fn parts_in_turn(
     let mut out = Vec::with_capacity(ordered.len());
     for (k, (span, given)) in ordered.iter().enumerate() {
         let (t0, t1) = (*cuts.get(k)?, *cuts.get(k + 1)?);
+        // A span the piece only touches, at a joint, gives no part.
+        if t1 <= t0 {
+            continue;
+        }
         let cut = part.part(t0, t1);
         if cut.length() <= JOIN {
             continue;
@@ -931,7 +972,9 @@ fn standard(b: &SpaceBezier) -> Option<PathSpan> {
     }
     match (pts.as_slice(), ctrl) {
         ([p0, p1, p2], [w0, w1, w2]) => {
-            let k = w1.w / (w0.w * w2.w).sqrt();
+            // w1 / √(w0 w2), without the product, which can overflow or underflow where the
+            // ratio does not (weights 1e200, 5e199, 1e200 are 1, ½, 1).
+            let k = w1.w / w0.w.sqrt() / w2.w.sqrt();
             (k.is_finite() && k > 0.0).then_some(())?;
             SpaceBezier::new(&[
                 HPoint::weighted(*p0, 1.0),
