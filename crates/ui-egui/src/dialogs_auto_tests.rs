@@ -663,6 +663,8 @@ fn offset_axis_from_a_construction_axis_asks_for_a_plane() {
     let error = h.app.dialog.as_ref().and_then(|d| d.error.clone()).unwrap_or_default();
     assert!(error.contains("pick a plane"), "{error}");
     h.app.dialog.as_mut().unwrap().inputs[1].items = vec![Sel::Plane { name: "XZ".into(), feature: None }];
+    // A pick in the view is followed by frames before a key: the value boxes appear then.
+    h.frames(2);
     h.step(&json!({"key": "Enter"})).unwrap();
     assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog);
 }

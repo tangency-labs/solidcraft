@@ -3379,19 +3379,28 @@ fn an_axis_is_redefined_on_a_body_a_later_feature_removes() {
     }
 }
 
-/// An edge kept with its placement (`placed_edge`) has no plane found for it: the refusal asks for
-/// one, and with one the axis is built from the edge where that placement is.
+/// An edge kept with its placement (`placed_edge`) is found only through that placement, which an
+/// axis measured from it does not keep: it is refused, with or without a plane, naming the form
+/// to give instead.
 #[test]
-fn an_axis_from_a_placements_edge_asks_for_a_plane() {
+fn an_axis_from_a_placements_edge_is_refused_with_the_form_to_give() {
     let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}));
     let state = s.model.state();
-    let at = Vec3::new(20.0, 0.0, 0.0);
-    let name = solidcraft_doc::naming::edge_names_at(state.body("Block").unwrap(), &[at]).remove(0);
+    let name = solidcraft_doc::naming::edge_names_at(state.body("Block").unwrap(), &[Vec3::new(20.0, 0.0, 0.0)]).remove(0);
+    drop(state);
     let edge = json!({"type": "placed_edge", "body": "Block", "path": [], "at": [20, 0, 0], "name": name});
-    let error = refusal(&mut s, "construct.axis.offset", json!({"axis": edge.clone(), "out": 5}));
-    assert!(error.contains("pick a plane"), "{error}");
-    run(&mut s, "construct.axis.offset", json!({"axis": edge, "plane": "XY", "out": 5, "name": "Above"}));
+    for (cmd, mut p) in [("construct.axis.offset", json!({"out": 5})), ("construct.axis.at_angle", json!({"angle": "30 deg"}))] {
+        p["axis"] = edge.clone();
+        for plane in [None, Some("XY")] {
+            if let Some(plane) = plane {
+                p["plane"] = json!(plane);
+            }
+            let error = refusal(&mut s, cmd, p.clone());
+            assert!(error.contains("placed_edge") && error.contains("{edge: [x, y, z]}"), "{cmd} {plane:?}: {error}");
+        }
+    }
+    run(&mut s, "construct.axis.offset", json!({"axis": {"edge": [20, 0, 0]}, "plane": "XY", "out": 5, "name": "Above"}));
     let (o, d) = axis(&s, "Above");
     assert!(parallel(d, Vec3::X) && o.y.abs() < 1e-9 && (o.z - 5.0).abs() < 1e-9, "{o:?} {d:?}");
 }

@@ -83,11 +83,11 @@ pub struct AxisEdgeParams {
 pub struct AxisOffsetParams {
     /// The axis it is parallel to: X, Y, Z or a construction axis (by name too), a straight edge
     /// or a sketch line (a circular edge or a cylinder, cone or torus face gives its axis). The
-    /// new axis follows it.
+    /// new axis follows it. An edge saved with its placement (`placed_edge`) is refused.
     pub axis: GeoRefParam,
     /// The plane or planar face that gives the directions, not square to `axis`. Default: none
     /// for an origin axis, a sketch line's own plane, a flat face along a straight edge. Required
-    /// for a construction axis, for a round edge or face and for an edge given as `placed_edge`.
+    /// for a construction axis and for a round edge or face.
     #[serde(default)]
     pub plane: Option<GeoRefParam>,
     /// How far to move it across itself, in the plane (negative: the other way). Give this, `out`

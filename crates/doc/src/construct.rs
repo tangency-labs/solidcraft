@@ -2088,8 +2088,7 @@ pub fn axis_basis(doc: &Document, st: &ModelState, component: u64, def: &AxisDef
 
 /// The plane an axis built from `axis` is measured from when none is picked: the plane of a
 /// sketch line's sketch, or a flat face along a straight edge, with its name. An origin axis needs
-/// none. An error says to pick one, where nothing singles one out, and for an edge kept with its
-/// placement ([`GeoRef::PlacedEdge`]): no reference keeps a face with its placement.
+/// none. An error says to pick one, where nothing singles one out.
 pub fn axis_plane(st: &ModelState, axis: &GeoRef) -> Result<AxisPlane> {
     let face = match axis {
         GeoRef::World { .. } | GeoRef::Datum { .. } => return Ok(AxisPlane::Origin),

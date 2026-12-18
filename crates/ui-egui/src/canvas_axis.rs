@@ -18,6 +18,9 @@ const REACH: f64 = 0.6;
 /// The radius of the ring the tilt's handle rides, and of the turn's, in half heights.
 const TILT_RING: f64 = 0.4;
 const TURN_RING: f64 = 0.22;
+/// How far from its base, in screen points, an arrow that starts at another arrow's tip begins:
+/// half that tip and the reach of a stem.
+const CLEAR_OF_TIP: f32 = 16.0;
 
 /// What the window's values are measured in, kept for one set of picks and one model in one slot
 /// for the window. The model is held weakly, so it is not kept alive for this.
@@ -116,29 +119,31 @@ pub(super) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
     let mut handles = Vec::new();
     let mut boxes: Vec<Beside> = Vec::new();
     // An arrow that drags the length `key` from `base` along `n`.
-    let mut arrow = |ui: &mut egui::Ui, values: &mut [crate::dialogs::axis_values::AxisValue], key, id: &'static str, base: Vec3, n: Vec3| {
-        let l = now(ui, values, key);
-        let Some(v) = values.iter_mut().find(|v| v.key == key) else { return };
-        let before = v.text.clone();
-        let handle = egui::Id::unique(id);
-        let stem = proj.to_screen(base);
-        let tip = stem.and_then(|bs| drag_arrow(doc, ui, painter, proj, base, bs, n, l, true, handle, half_height, 0.0, decimals, &mut v.text));
-        if let (Some(bs), Some(tip)) = (stem, tip) {
-            handles.push(arrow_grab(bs, tip));
-        }
-        boxes.push(Beside { key, at: box_at(ui.ctx(), proj, opened, key, tip), dragged: v.text != before, handle });
-    };
+    let mut arrow =
+        |ui: &mut egui::Ui, values: &mut [crate::dialogs::axis_values::AxisValue], key, id: &'static str, base: Vec3, n: Vec3, clear: f32| {
+            let l = now(ui, values, key);
+            let Some(v) = values.iter_mut().find(|v| v.key == key) else { return };
+            let before = v.text.clone();
+            let handle = egui::Id::unique(id);
+            let stem = proj.to_screen(base);
+            let tip = stem.and_then(|bs| drag_arrow(doc, ui, painter, proj, base, bs, n, l, true, handle, half_height, clear, decimals, &mut v.text));
+            if let (Some(bs), Some(tip)) = (stem, tip) {
+                handles.push(arrow_grab(bs, tip));
+            }
+            boxes.push(Beside { key, at: box_at(ui.ctx(), proj, opened, key, tip), dragged: v.text != before, handle });
+        };
     let made = if *command == "construct.axis.offset" {
-        arrow(ui, values, "across", "sc_manipulator", zero, across);
+        arrow(ui, values, "across", "sc_manipulator", zero, across, 0.0);
         let a = now(ui, values, "across");
         // The same offset as the axis made, from where its arrows start.
         let from = AxisFrame { axis: (zero, frame.axis.1), ..frame };
         if let Ok((base, _)) = line_offset(&from, a, 0.0) {
-            arrow(ui, values, "out", "sc_manipulator2", base, out);
+            // It starts at the other arrow's tip: clear of it, so a press there takes that one.
+            arrow(ui, values, "out", "sc_manipulator2", base, out, CLEAR_OF_TIP);
         }
         line_offset(&from, a, now(ui, values, "out")).ok()
     } else {
-        arrow(ui, values, "distance", "sc_manipulator2", zero, along);
+        arrow(ui, values, "distance", "sc_manipulator2", zero, along, 0.0);
         let Ok((centre, _)) = line_at_angle(&frame, &starts, now(ui, values, "distance"), 0.0, 0.0) else { return };
         let turn = now(ui, values, "turn");
         // A quarter turn from the axis is the other side of the angle the tilt sweeps.

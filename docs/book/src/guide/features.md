@@ -738,7 +738,8 @@ The values are measured along three directions: along the reference, *across* it
   they are Z and X; from Z they are X and Y. No plane is needed.
 - **From anything else**, across lies in a plane and out leaves it on the side the plane faces. A
   sketch line uses its sketch and a straight edge a flat face beside it, unless you pick a plane.
-  A construction axis, a round edge or face, or an edge given as `placed_edge` needs one.
+  A construction axis or a round edge or face needs one. An edge saved with its placement
+  (`placed_edge`) is refused: give it by a point on it, `{"edge": [x, y, z]}`.
 
 Offset Axis moves the axis by `across` and `out`. Axis at Angle crosses the reference at `distance`
 along it, tilted by `angle` towards across; `turn` then turns that tilt about the reference, 90°

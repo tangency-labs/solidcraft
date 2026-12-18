@@ -781,6 +781,11 @@ fn measured_axis(s: &Session, cmd: &str, p: &Value, st: &solidcraft_doc::ModelSt
     use solidcraft_doc::construct::AxisPlane;
     let named = p.get("axis").and_then(Value::as_str).map(|name| serde_json::json!({"axis": name}));
     let axis = geo_in(s, named.as_ref().or_else(|| p.get("axis")), cmd, "axis", st)?;
+    // An edge kept with its placement is found only through that placement, which these axes do
+    // not keep: it would be measured in no frame.
+    if matches!(axis, GeoRef::PlacedEdge { .. }) {
+        return Err(bad(cmd, "`axis`: an edge kept with its placement (`placed_edge`) is not taken here: give it as `{edge: [x, y, z]}`"));
+    }
     if given(p, "plane") {
         return Ok((axis, Some(geo_in(s, p.get("plane"), cmd, "plane", st)?)));
     }
