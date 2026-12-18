@@ -4353,6 +4353,12 @@ impl FaceMotion {
             placement,
         })
     }
+
+    /// The motion's translation when it is one (no turn), else `None`.
+    #[must_use]
+    pub fn translation(&self) -> Option<Vec3> {
+        (self.angle == 0.0).then_some(self.translate)
+    }
 }
 
 /// The selected face's support under `motion`. Returns `None` for an invariant
@@ -4394,7 +4400,7 @@ pub fn transformed_face_surface(
                 None
             }
         }
-        SurfaceKind::Cone(c) if angle == 0.0 && c.cylinder => {
+        SurfaceKind::Cone(c) if angle == 0.0 && (c.cylinder || c.semi_angle_deg == 0.0) => {
             let p = &c.rev.position;
             exact::dot(p.x_axis(), translate)
                 .zip(exact::dot(p.y_axis(), translate))
