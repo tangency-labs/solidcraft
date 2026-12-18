@@ -282,9 +282,12 @@ const HOST_COLUMN: &str = "sc_host_step_column";
 
 /// Whether the value field `id` kept the host's step column clear of its text
 /// ([`Expressions::step_column`]): only such a field has room for the host's arrows, so
-/// an editor drawn without it (a table cell, a value typed on the canvas) shows none.
+/// an editor drawn without it (a table cell, a value typed on the canvas) shows none. The
+/// mark holds the frame it was set in, so an id an unreserved editor reuses later is not taken
+/// for a reserved one.
 pub fn keeps_step_column(ctx: &egui::Context, id: egui::Id) -> bool {
-    ctx.data(|data| data.get_temp::<bool>(id.with(HOST_COLUMN))).unwrap_or(false)
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data(|data| data.get_temp::<u64>(id.with(HOST_COLUMN))) == Some(frame)
 }
 
 /// Whether the value field `id` draws step arrows of its own ([`count_field`],
@@ -1504,7 +1507,8 @@ fn editor_with(
     if own_arrows {
         ui.ctx().data_mut(|data| data.insert_temp(response.id.with(OWN_ARROWS), true));
     } else if reserve > 0.0 {
-        ui.ctx().data_mut(|data| data.insert_temp(response.id.with(HOST_COLUMN), true));
+        let frame = ui.ctx().cumulative_frame_nr();
+        ui.ctx().data_mut(|data| data.insert_temp(response.id.with(HOST_COLUMN), frame));
     }
     if response.has_focus() {
         ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique("sc_focused_editor"), response.id));
