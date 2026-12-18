@@ -756,44 +756,93 @@ fn notch_fill(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Result<BuiltW
         let frame = Plane { origin: Vec3::from(origin), x: Vec3::from(na), y: Vec3::from(y) };
         extrude_planar_regions(&frame, &[section], 0.0, t1 - t0).ok()
     };
-    // each piece of a wall's end carried straight across the notch, out to the other wall's outer face
-    let carried = |f: usize, n: [f64; 3], depth: f64| -> Option<Body> {
-        let outline = face_outline(&edges, f)?;
-        let x = d;
-        let yy = vunit(cross(n, d))?;
-        let origin = outline[0];
+    // the way each wall runs past its end: along its length, as its rim and bend line run (the
+    // longest straight edge of its sheet's faces that is not along the seam), so the fill keeps
+    // flush with its rim, its foot and its outer face. A wall leaning out has its end square to
+    // the slanted seam: carried along the end's normal it dipped under its foot (SM11)
+    let way = |ends: &[(usize, Vec<[f64; 3]>)], n: [f64; 3]| -> [f64; 3] {
+        let faces: std::collections::BTreeSet<u32> = ends.iter().map(|(f, _)| *f as u32).collect();
+        // the wall's sheet: the faces beside its end with normals square to the seam
+        let sheet: std::collections::BTreeSet<u32> = edges
+            .iter()
+            .filter(|(fs, _)| fs.iter().any(|f| faces.contains(f)))
+            .flat_map(|(fs, _)| fs.iter().copied().filter(|f| !faces.contains(f)).collect::<Vec<_>>())
+            .filter(|&f| normal(f as usize).is_some_and(|m| dot(m, d).abs() < 1e-6 && dot(m, n).abs() < 1.0 - 1e-6))
+            .collect();
+        let long = edges
+            .iter()
+            .filter(|(fs, ps)| ps.len() > 1 && fs.iter().any(|f| sheet.contains(f)))
+            .filter_map(|(_, ps)| {
+                let (a, b) = (ps.first()?, ps.last()?);
+                let chord = [b.x - a.x, b.y - a.y, b.z - a.z];
+                let u = vunit(chord)?;
+                let straight = ps.iter().all(|p| {
+                    let q = [p.x - a.x, p.y - a.y, p.z - a.z];
+                    let off = vsub(q, vscale(u, dot(q, u)));
+                    dot(off, off) < 1e-10
+                });
+                (straight && dot(u, d).abs() < 1.0 - 1e-6).then_some((dot(chord, chord), u))
+            })
+            .max_by(|x, y| x.0.total_cmp(&y.0));
+        let w = long.map(|(_, u)| if dot(u, n) < 0.0 { vscale(u, -1.0) } else { u });
+        w.filter(|w| dot(*w, n) > 1e-3).unwrap_or(n)
+    };
+    // past the notch's far side, so a wall carried at a slant or a strip still reaches the other
+    // wall's outer face; the fill is clipped to the walls themselves
+    let past = (ma - ha) + (mb - hb) + 1.0;
+    // each piece of a wall's end carried across the notch, past the other wall's outer face
+    let carried = |outline: &[[f64; 3]], w: [f64; 3], n: [f64; 3]| -> Option<Body> {
+        let origin = *outline.first()?;
+        // seen along w, the outline as the carried wall's section (behind the end, cut off by `front`)
+        let x = vunit(vsub(d, vscale(w, dot(d, w))))?;
+        let yy = cross(w, x);
         let flat: Vec<Vec2> = outline.iter().map(|p| Vec2::new(dot(vsub(*p, origin), x), dot(vsub(*p, origin), yy))).collect();
+        let along: Vec<f64> = outline.iter().map(|p| dot(vsub(*p, origin), w)).collect();
+        let (s0, s1) = (along.iter().copied().fold(f64::INFINITY, f64::min), along.iter().copied().fold(f64::NEG_INFINITY, f64::max));
         let section = Region2 { outer: Loop2::polygon(&counter_clockwise(flat)), holes: Vec::new() };
-        // x × y = d × (n × d) = n: out of the wall's end, into the notch
+        // x × y = x × (w × x) = w: out of the wall's end, into the notch
         let frame = Plane { origin: Vec3::from(origin), x: Vec3::from(x), y: Vec3::from(yy) };
-        extrude_planar_regions(&frame, &[section], 0.0, depth).ok()
+        extrude_planar_regions(&frame, &[section], s0, s1 + past / dot(w, n)).ok()
     };
     let join = |a: Option<Body>, b: Body| match a {
         Some(a) => solidcraft_kernel::boolean(&a, &b, BoolOp::Union).ok().flatten(),
         None => Some(b),
     };
     // where a wall's end stands, carried across the notch: each piece of it, and over the gap
-    // between it and the other wall, the stretch its inner edge stands along
-    let standing = |ends: &[(usize, Vec<[f64; 3]>)], n: [f64; 3], across: [f64; 3], depth: f64, inner: f64, strip: Option<[f64; 4]>| -> Option<Body> {
+    // between its inner edge and the other wall's end (`to` along `across`), that edge swept
+    // across the gap in the end plane and carried the same way, so the gap's fill keeps the
+    // wall's rim and foot (a strip cut square to a slanted seam stood proud of a leaning rim: SM11)
+    let standing = |ends: &[(usize, Vec<[f64; 3]>)], n: [f64; 3], across: [f64; 3], inner: f64, to: f64| -> Option<Body> {
+        let w = way(ends, n);
+        // in the end plane, square to the seam, toward the other wall's end
+        let v = vunit(vsub(vsub(across, vscale(n, dot(across, n))), vscale(d, dot(across, d)))).map(|v| vscale(v, -1.0));
         let mut all = None;
         for (f, ps) in ends {
-            if let Some(piece) = carried(*f, n, depth) {
+            if let Some(piece) = face_outline(&edges, *f).and_then(|outline| carried(&outline, w, n)) {
                 all = join(all, piece);
             }
             let edge: Vec<[f64; 3]> = ps.iter().copied().filter(|p| (dot(*p, across) - inner).abs() < 1e-6).collect();
-            let (t0, t1) = range(&edge, d);
-            if t1 - t0 > 1e-6
-                && let Some(over) = strip.and_then(|strip| prism(strip, t0, t1))
-            {
+            let low = edge.iter().copied().min_by(|p, q| dot(*p, d).total_cmp(&dot(*q, d)));
+            let high = edge.iter().copied().max_by(|p, q| dot(*p, d).total_cmp(&dot(*q, d)));
+            let (Some(v), Some(p0), Some(p1)) = (v, low, high) else { continue };
+            if inner - to < 1e-6 || dot(v, across) > -1e-9 || dot(vsub(p1, p0), d) < 1e-6 {
+                continue;
+            }
+            let shift = vscale(v, (inner - to) / -dot(v, across));
+            if let Some(over) = carried(&[p0, p1, vadd(p1, shift), vadd(p0, shift)], w, n) {
                 all = join(all, over);
             }
         }
         all
     };
-    let side_a = standing(&ends_a, na, nb, ma - ha, gap_b, (gap_b - hb > 1e-6).then_some([ha, ma, hb, gap_b]))?;
-    let side_b = standing(&ends_b, nb, na, mb - hb, gap_a, (gap_a - ha > 1e-6).then_some([ha, gap_a, hb, mb]))?;
-    // the fill: where both walls' ends stand
-    let fill = solidcraft_kernel::boolean(&side_a, &side_b, BoolOp::Intersect).ok().flatten()?;
+    let side_a = standing(&ends_a, na, nb, gap_b, hb)?;
+    let side_b = standing(&ends_b, nb, na, gap_a, ha)?;
+    // the fill: where both walls' ends stand, in front of both walls' ends
+    let both = solidcraft_kernel::boolean(&side_a, &side_b, BoolOp::Intersect).ok().flatten()?;
+    let all_t: Vec<[f64; 3]> = ends_a.iter().chain(&ends_b).flat_map(|(_, ps)| ps.iter().copied()).collect();
+    let (tlo, thi) = range(&all_t, d);
+    let front = prism([ha, ma + past, hb, mb + past], tlo - past, thi + past)?;
+    let fill = solidcraft_kernel::boolean(&both, &front, BoolOp::Intersect).ok().flatten()?;
     let length = stretches.iter().map(|[t0, t1]| t1 - t0).sum();
     notices.push(WeldNotice::PathLength { length });
     Some(Ok(BuiltWeld { bodies: vec![fill], notices }))

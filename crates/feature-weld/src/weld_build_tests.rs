@@ -435,6 +435,53 @@ fn an_outside_weld_on_a_notched_corner_follows_a_relief_of_any_shape() {
     assert!(into.is_none_or(|b| b.volume_at(1e-9).unwrap() < 1e-6), "nothing in the relief");
 }
 
+/// SM11: a box whose walls lean out (1 in 2), their ends cut square through the 2 mm sheet along
+/// the slanted seam, standing a little off each other. An edge weld on the two ends fills the notch
+/// up the seam from the base to the rims, and nowhere stands proud of either wall's rim or outer
+/// face (a gap strip cut square to the seam rose 0.08 over the rim and 0.65 under the bend).
+#[test]
+fn an_outside_weld_on_the_notched_corner_of_walls_leaning_out_keeps_to_their_rims() {
+    use solidcraft_kernel::api::{Loop2, Plane, Region2, Vec2, Vec3};
+    let union = |a: Body, b: Body| solidcraft_kernel::boolean(&a, &b, BoolOp::Union).unwrap().unwrap();
+    let (k, t, g, h) = (0.5_f64, 2.0, 2.4, 38.0);
+    let l = (1.0 + k * k).sqrt();
+    let o = Vec3::new(0.0, 0.0, 2.0);
+    let v = |x: f64, y: f64, z: f64| Vec3::new(x, y, z);
+    let slab = |plane: Plane, pts: [[f64; 2]; 4], from: f64, to: f64| {
+        let outer = Loop2::polygon(&pts.map(|[x, y]| Vec2::new(x, y)));
+        solidcraft_kernel::extrude_planar_regions(&plane, &[Region2 { outer, holes: Vec::new() }], from, to).unwrap()
+    };
+    // the front wall leans to −y: across x, up (0, −k, 1)/l; its normal (0, −1, −k)/l points out
+    let up_f = v(0.0, -k / l, 1.0 / l);
+    let front = slab(Plane { origin: o, x: v(1.0, 0.0, 0.0), y: up_f }, [[g + 2.0 * k, -2.0 * l], [60.0, -2.0 * l], [60.0, h * l], [g - k * h, h * l]], -t, 0.0);
+    // the side wall leans to −x: up (−k, 0, 1)/l, across y; its normal (−1, 0, −k)/l points out
+    let up_s = v(-k / l, 0.0, 1.0 / l);
+    let side = slab(Plane { origin: o, x: up_s, y: v(0.0, 1.0, 0.0) }, [[-2.0 * l, g + 2.0 * k], [h * l, g - k * h], [h * l, 60.0], [-2.0 * l, 60.0]], -t, 0.0);
+    let tray = union(union(block([0.0, 0.0, 0.0], [60.0, 60.0, 2.0]), front), side);
+    // each wall's end at 20 up, halfway through its sheet
+    let (s, half) = (20.0, t / 2.0 / l);
+    let (fa, fb) = ([g - k * s, -k * s + half, 2.0 + s + half * k], [-k * s + half, g - k * s, 2.0 + s + half * k]);
+    let on_face = |p: [f64; 3]| face("tray", tray.nearest_face(p.into()).unwrap().1, p);
+    let saved_edge = saved("edge", &[], vec![("line", vec![on_face(fa), on_face(fb)])], |_| {});
+    let beads = built(&saved_edge, &[("tray", &tray)]);
+    assert_eq!(beads.len(), 1, "one fill");
+    let r = beads[0].exact_bounds().unwrap();
+    assert!((r.min.z - 2.0).abs() < 1e-3 && r.max.z > 2.0 + h - 1.0, "from the base up to the rims: {r:?}");
+    // past each wall's rim (the rim plane: across the wall and through its sheet) or outer face
+    let (m_f, m_s) = (v(0.0, 1.0 / l, k / l), v(1.0 / l, 0.0, k / l));
+    let big = [[-100.0, -100.0], [100.0, -100.0], [100.0, 100.0], [-100.0, 100.0]];
+    let beyond = [
+        ("front rim", slab(Plane { origin: v(0.0, -k * h, 2.0 + h), x: v(1.0, 0.0, 0.0), y: m_f }, big, 0.0, 50.0)),
+        ("side rim", slab(Plane { origin: v(-k * h, 0.0, 2.0 + h), x: m_s, y: v(0.0, 1.0, 0.0) }, big, 0.0, 50.0)),
+        ("front outer face", slab(Plane { origin: o, x: v(1.0, 0.0, 0.0), y: up_f }, big, 0.0, 50.0)),
+        ("side outer face", slab(Plane { origin: o, x: up_s, y: v(0.0, 1.0, 0.0) }, big, 0.0, 50.0)),
+    ];
+    for (what, past) in beyond {
+        let proud = solidcraft_kernel::boolean(&beads[0], &past, BoolOp::Intersect).unwrap();
+        assert!(proud.is_none_or(|b| b.volume_at(1e-9).unwrap() < 1e-6), "proud of the {what}");
+    }
+}
+
 /// A notched corner whose walls' ends stand `gap` off the other wall (2 mm sheet): an edge weld
 /// fills it silently within 10 % of the sheet, tells a wider gap, and is refused naming the gap
 /// once it reaches the sheet's thickness (SM06-SM08).
