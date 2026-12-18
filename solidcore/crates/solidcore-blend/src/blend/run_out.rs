@@ -427,7 +427,7 @@ fn swallows(wedges: &[StraightWedge], plans: &[RunOut], tolerance: f64) -> bool 
 /// parallel to cross.
 fn line_crossing(p: Point3, u: Vec3, q: Point3, v: Vec3, n: Vec3) -> Option<f64> {
     let den = u.cross(v).dot(n);
-    if !(den.abs() > 1e-9) {
+    if !(den.abs() > 1e-9 && den.is_finite()) {
         return None;
     }
     let t = (q - p).cross(v).dot(n) / den;
