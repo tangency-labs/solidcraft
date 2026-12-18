@@ -1,0 +1,1 @@
+blend: keep grid trace order where an open round meets other rounds at a branch
