@@ -5150,7 +5150,13 @@ fn navigation_stops_a_live_drawing_drag() {
             h.frame_with(vec![egui::Event::PointerMoved(moved)]);
             h.frames(2);
             assert!(h.ctx.input(|input| input.pointer.primary_down()) && crate::dim_view::dragged().is_some());
-            assert_ne!(h.app.session.doc.to_json(), original, "{kind}: a live drag has applied a move");
+            // A dimension moves once, on release, as a view does; a note and a group move as they go.
+            let live = kind != "dimension";
+            if live {
+                assert_ne!(h.app.session.doc.to_json(), original, "{kind}: a live drag has applied a move");
+            } else {
+                assert_eq!(h.app.session.doc.to_json(), original, "{kind}: nothing moves until release");
+            }
             let (doc, undo, revision) = (h.app.session.doc.to_json(), h.app.session.undo.len(), h.app.session.revision);
             h.app.run("view.tool", json!({"tool": tool})).unwrap();
             let release = moved + vec2(16.0, 8.0);
@@ -5165,9 +5171,11 @@ fn navigation_stops_a_live_drawing_drag() {
                 (doc, undo, revision),
                 "{tool}, {kind}: navigation adds no move or undo step"
             );
-            h.app.run("edit.undo", json!({})).unwrap();
-            h.frames(2);
-            assert_eq!(h.app.session.doc.to_json(), original, "{tool}, {kind}: one Undo restores the earlier live move");
+            if live {
+                h.app.run("edit.undo", json!({})).unwrap();
+                h.frames(2);
+                assert_eq!(h.app.session.doc.to_json(), original, "{tool}, {kind}: one Undo restores the earlier live move");
+            }
         }
     }
 }
