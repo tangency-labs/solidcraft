@@ -129,7 +129,7 @@ impl NamedFace<'_> {
 
     /// The face as a cylinder, in the body's own coordinates (`None`: not a cylinder).
     fn own_cylinder(&self) -> Option<CylinderFace> {
-        solidcraft_kernel::cylinder_face(&self.body.body, &self.body.mesh(), self.face)
+        solidcraft_kernel::cylinder_face(&self.body.body, self.face)
     }
 
     /// The face as a cylindrical or conical round face, in the body's own coordinates.
@@ -851,7 +851,7 @@ pub fn face_name_at(doc: &Document, st: &ModelState, component: u64, pick: Vec3,
             let (off, round_bonus) = match solidcraft_kernel::face_surface(&b.body, f) {
                 Some(solidcraft_kernel::FaceSurface::Plane { normal, point }) => (d.min((p - point).dot(normal).abs()), 0.0),
                 Some(solidcraft_kernel::FaceSurface::Cylinder { .. }) => {
-                    let off = solidcraft_kernel::cylinder_face(&b.body, &mesh, f).map_or(d, |c| d.min(c.off(p)));
+                    let off = solidcraft_kernel::cylinder_face(&b.body, f).map_or(d, |c| d.min(c.off(p)));
                     (off, if round { tol + 1e-6 * tol } else { 0.0 })
                 }
                 Some(surf @ solidcraft_kernel::FaceSurface::Cone { .. }) => match solidcraft_kernel::cone_face(&b.body, f) {

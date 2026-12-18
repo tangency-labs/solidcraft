@@ -140,24 +140,22 @@ fn cylinder_end_at_distinguishes_a_bore_from_a_mesh_body() {
 /// no conic, highest (z = 20) at y = 0 and lowest (10 + √75) at y = ±5, and the bottom cap is
 /// flat at z = 2 (the crossing cylinder dips to 10 − √75 < 2 there). So the shaft's wall runs
 /// exactly from 2 to 20 along z, which the traced rim gives to within the boundary query's
-/// tolerance (size × 1e-6), whatever mesh is passed.
+/// tolerance (size × 1e-6), with no mesh made; a mesh's points along the rim miss its peak.
 #[test]
-fn cylinder_face_reaches_the_peak_of_a_curved_rim_whatever_the_mesh() {
+fn cylinder_face_reaches_the_peak_of_a_curved_rim_without_a_mesh() {
     let shaft = cylinder(Vec3::Z * 2.0, Vec3::Z, 5.0, 28.0).unwrap();
     let cross = cylinder(Vec3::new(-20.0, 0.0, 10.0), Vec3::X, 10.0, 40.0).unwrap();
-    let cut = boolean(&shaft, &cross, BoolOp::Intersect).unwrap().unwrap();
+    let cut = boolean(&shaft, &cross, BoolOp::Intersect).unwrap().unwrap().keeping_meshes();
     let walls = cylinder_walls(&cut);
     let [(wall, _)] = walls.iter().copied().filter(|(_, r)| (r - 5.0).abs() < 1e-9).collect::<Vec<_>>()[..] else { panic!("{walls:?}") };
     let tol = (cut.size() * 1e-6).max(1e-6);
-    for chord in [display_tolerance(cut.size()).chord, 0.5] {
-        let mesh = cut.mesh(&crate::MeshTolerance::chord(chord)).unwrap();
-        let c = crate::cylinder_face(&cut, &mesh, wall).unwrap();
-        assert!(c.axis.dot(Vec3::Z).abs() > 1.0 - 1e-12 && !c.internal, "{c:?}");
-        let (start, end) = (c.axis_point + c.axis * c.start, c.axis_point + c.axis * c.end);
-        let (low, high) = if start.z < end.z { (start.z, end.z) } else { (end.z, start.z) };
-        assert!((low - 2.0).abs() < 1e-9, "chord {chord}: the wall starts at z = {low}");
-        assert!((high - 20.0).abs() <= tol, "chord {chord}: the wall reaches z = {high}, the rim's peak is 20");
-    }
+    let c = crate::cylinder_face(&cut, wall).unwrap();
+    assert!(c.axis.dot(Vec3::Z).abs() > 1.0 - 1e-12 && !c.internal, "{c:?}");
+    let (start, end) = (c.axis_point + c.axis * c.start, c.axis_point + c.axis * c.end);
+    let (low, high) = if start.z < end.z { (start.z, end.z) } else { (end.z, start.z) };
+    assert!((low - 2.0).abs() < 1e-9, "the wall starts at z = {low}");
+    assert!((high - 20.0).abs() <= tol, "the wall reaches z = {high}, the rim's peak is 20");
+    assert!(cut.meshes.as_ref().unwrap().made.lock().unwrap().is_empty());
 }
 
 /// The faces of `body` that `face_surface` gives as cylinders, with their radii.
@@ -172,52 +170,51 @@ fn cylinder_walls(body: &Body) -> Vec<(usize, f64)> {
 
 /// A shaft of radius 4 and a bore of radius 1 through it, 5 long from `base` along `axis`: each
 /// wall runs exactly from `base` to `base + 5 axis` (its rims are circles square to the axis),
-/// the shaft's material inside it, the bore's outside.
+/// the shaft's material inside it, the bore's outside. No mesh is made.
 #[test]
 fn cylinder_face_reads_a_shaft_and_a_bore_on_a_turned_axis() {
     let base = Vec3::new(1.0, 2.0, 3.0);
     for axis in [Vec3::Z, Vec3::new(-2.0, 3.0, 6.0) / 7.0] {
         let stock = cylinder(base, axis, 4.0, 5.0).unwrap();
         let tool = cylinder(base - axis, axis, 1.0, 7.0).unwrap();
-        let tube = boolean(&stock, &tool, BoolOp::Cut).unwrap().unwrap();
+        let tube = boolean(&stock, &tool, BoolOp::Cut).unwrap().unwrap().keeping_meshes();
         // The outer wall, the bore, two ring caps; each rim a closed edge with one vertex, and
         // the two walls' seams.
         let topology = crate::topo::merged_topology(&tube).unwrap();
         assert_eq!((topology.faces, topology.edges, topology.vertices, tube.record().shells.len()), (4, 6, 4, 1), "{axis:?}");
         let walls = cylinder_walls(&tube);
         assert_eq!(walls.len(), 2, "{axis:?}: {walls:?}");
-        let mesh = tube.mesh(&display_tolerance(tube.size())).unwrap();
         for (face, radius) in walls {
-            let c = crate::cylinder_face(&tube, &mesh, face).unwrap();
+            let c = crate::cylinder_face(&tube, face).unwrap();
             assert!((c.radius - radius).abs() < 1e-12 && c.axis.dot(axis).abs() > 1.0 - 1e-12, "{axis:?}: {c:?}");
             assert_eq!(c.internal, radius < 2.0, "{axis:?}: {c:?}");
             let (start, end) = (c.axis_point + c.axis * c.start, c.axis_point + c.axis * c.end);
             let ends = if c.axis.dot(axis) > 0.0 { (start, end) } else { (end, start) };
             assert!(ends.0.dist(base) < 1e-9 && ends.1.dist(base + axis * 5.0) < 1e-9, "{axis:?}: {c:?}");
         }
+        assert!(tube.meshes.as_ref().unwrap().made.lock().unwrap().is_empty(), "{axis:?}");
     }
 }
 
 /// A tube of radius 5 along z cut by the plane through (0, 0, 10) holding x and (0, 2, -1):
 /// on x² + y² = 25 the cut is z = 10 - y/2, highest at y = -5, so the lower piece's wall runs
-/// 12.5 along its axis from its flat bottom. Its exact boundary gives that whichever mesh is
-/// passed, and turned and moved too; the mesh's points on the slanted rim miss its peak.
+/// 12.5 along its axis from its flat bottom. Its exact boundary gives that, turned and moved
+/// too, with no mesh made; a mesh's points on the slanted rim miss its peak.
 #[test]
-fn cylinder_face_reaches_the_peak_of_a_slanted_rim_whatever_the_mesh() {
+fn cylinder_face_reaches_the_peak_of_a_slanted_rim_without_a_mesh() {
     let tube = cylinder(Vec3::ZERO, Vec3::Z, 5.0, 20.0).unwrap();
     let slant = solidcore_record::Plane { origin: Vec3::Z * 10.0, x: Vec3::X, y: Vec3::new(0.0, 2.0, -1.0).normalized().unwrap() };
-    let lower = crate::split_by_plane(&tube, &slant).unwrap().into_iter().find(|body| body.exact_bounds().unwrap().min.z < 1.0).unwrap();
+    let lower =
+        crate::split_by_plane(&tube, &slant).unwrap().into_iter().find(|body| body.exact_bounds().unwrap().min.z < 1.0).unwrap().keeping_meshes();
     let (angle, shift) = (0.7f64, Vec3::new(50.0, -20.0, 5.0));
-    let turned = crate::transform(&lower, shift, Vec3::ZERO, Vec3::X, angle).unwrap();
+    let turned = crate::transform(&lower, shift, Vec3::ZERO, Vec3::X, angle).unwrap().keeping_meshes();
     let up = Vec3::new(0.0, -angle.det_sin(), angle.det_cos());
     for (what, body, axis) in [("as cut", &lower, Vec3::Z), ("turned", &turned, up)] {
         let [(wall, _)] = cylinder_walls(body)[..] else { panic!("{what}: {:?}", cylinder_walls(body)) };
-        for chord in [display_tolerance(body.size()).chord, 0.5] {
-            let mesh = body.mesh(&crate::MeshTolerance::chord(chord)).unwrap();
-            let c = crate::cylinder_face(body, &mesh, wall).unwrap();
-            assert!(c.axis.dot(axis).abs() > 1.0 - 1e-12 && (c.radius - 5.0).abs() < 1e-12 && !c.internal, "{what}: {c:?}");
-            assert!(((c.end - c.start) - 12.5).abs() < 1e-9, "{what}, chord {chord}: the wall runs {} along its axis", c.end - c.start);
-        }
+        let c = crate::cylinder_face(body, wall).unwrap();
+        assert!(c.axis.dot(axis).abs() > 1.0 - 1e-12 && (c.radius - 5.0).abs() < 1e-12 && !c.internal, "{what}: {c:?}");
+        assert!(((c.end - c.start) - 12.5).abs() < 1e-9, "{what}: the wall runs {} along its axis", c.end - c.start);
+        assert!(body.meshes.as_ref().unwrap().made.lock().unwrap().is_empty(), "{what}");
     }
 }
 

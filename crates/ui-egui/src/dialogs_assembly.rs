@@ -1642,7 +1642,7 @@ pub fn snap_of(s: &Session, sel: &Sel) -> Option<SnapPt> {
                 Some(n) => (body.as_str(), SnapPt { at: f.centroid, z: n, kind: SnapKind::FaceCenter, param: json!({"face": pt(*point)}) }),
                 None => {
                     let (at, z) = solidcraft_engine::doc::joints::round_face_end_near(&b.body, *index, *point).or_else(|| {
-                        let c = solidcraft_engine::kernel::cylinder_face(&b.body, &b.mesh(), *index)
+                        let c = solidcraft_engine::kernel::cylinder_face(&b.body, *index)
                             .or_else(|| solidcraft_engine::kernel::cylinder_face_at(&b.body, *point))?;
                         let sv = (*point - c.axis_point).dot(c.axis);
                         let (at, dir) = if (sv - c.start).abs() <= (c.end - sv).abs() { (c.start, -1.0) } else { (c.end, 1.0) };

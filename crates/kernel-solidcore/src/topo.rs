@@ -959,7 +959,7 @@ pub fn cylinder_face_at(b: &Body, p: Vec3) -> Option<CylinderFace> {
 /// is the one the boundary query reached even where a spline or traced edge used up its halving
 /// budget before `tol` (that extent lies within the boundary's). `None` when the face is not a
 /// cylinder, the body is a mesh, or its boundary cannot be read.
-pub fn cylinder_face(b: &Body, _mesh: &Mesh, face: usize) -> Option<CylinderFace> {
+pub fn cylinder_face(b: &Body, face: usize) -> Option<CylinderFace> {
     if b.is_mesh() {
         return None;
     }
