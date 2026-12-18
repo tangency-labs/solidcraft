@@ -106,7 +106,7 @@ fn schemas_and_the_key_check_agree() {
             "whole_curves",
         ],
     );
-    assert_keys(input_schema_for::<RemoveParams>(), &["bodies", "body_name", "body_names", "name", "participants"]);
+    assert_keys(input_schema_for::<RemoveParams>(), &["bodies", "body_features", "body_name", "body_names", "name", "participants"]);
     assert_keys(
         input_schema_for::<EmbossParams>(),
         &[
@@ -125,6 +125,7 @@ fn schemas_and_the_key_check_agree() {
             "profiles",
             "sketch",
             "stop_at_edge",
+            "target_features",
             "targets",
         ],
     );
@@ -141,6 +142,7 @@ fn schemas_and_the_key_check_agree() {
             "participants",
             "planes",
             "remove_tools",
+            "tool_features",
             "tools",
             "touching",
         ],
@@ -173,6 +175,7 @@ fn schemas_and_the_key_check_agree() {
             "section_size",
             "sketch",
             "start_angle",
+            "target_features",
             "targets",
             "turns",
         ],
