@@ -847,13 +847,17 @@ mod imp {
                 // #32866: no size fits, but solidcore gives its reason: said as a size's refusal
                 // says it, where and why (in solidcore's own words where it states them), with no
                 // size after it
-                SmError::Refused(solidcore_ops::Error::NoRoomBecause { kind, why, said, at, face, point }) => {
-                    let near = point.map(|[x, y, z]| format!(", at ({x:.3}, {y:.3}, {z:.3})")).unwrap_or_default();
+                SmError::Refused(solidcore_ops::Error::NoRoomBecause { kind, why, said, at, face }) => {
+                    // a point the kernel noted is no edge's: not said as one (no edge to pick)
+                    let beside = match at {
+                        Some(solidcore_ops::RefusedAt::Point([x, y, z])) => {
+                            format!(", at ({x:.3}, {y:.3}, {z:.3}){}", room_beside(None, face, None))
+                        }
+                        Some(solidcore_ops::RefusedAt::Edge(at)) => room_beside(Some(at), face, None),
+                        None => room_beside(None, face, None),
+                    };
                     let why = said.unwrap_or_else(|| why.words_for(kind).to_owned());
-                    KernelError::TooLarge(format!(
-                        "the {what} is larger than the faces beside its edges allow{}{near}: {why}",
-                        room_beside(at, face, None)
-                    ))
+                    KernelError::TooLarge(format!("the {what} is larger than the faces beside its edges allow{beside}: {why}"))
                 }
                 // Not a size a smaller radius fixes: solidcore builds no swept turn there.
                 SmError::TurnRefused { why, at, .. } => {

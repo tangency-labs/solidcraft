@@ -101,7 +101,7 @@ use crate::body::{finish, finish_under, Body, Contract, Expect, FinishJudge, Pro
 use crate::error::status;
 use crate::session::{answer, measure_body, read_body, with_body};
 use crate::tangent::Chain;
-use crate::{Error, FitKind, Result, RoomReason, Unblendable};
+use crate::{Error, FitKind, RefusedAt, Result, RoomReason, Unblendable};
 
 mod attempt_features;
 mod carry_on;
@@ -667,12 +667,10 @@ pub enum Refusal {
         why: RoomReason,
         /// The kernel's statement of the refusal.
         said: Option<String>,
-        /// A point at the middle of the edge it was refused on.
-        at: Option<[f64; 3]>,
+        /// Where it was refused.
+        at: Option<RefusedAt>,
         /// An exact point on the face that limits it, when the kernel names it.
         face: Option<[f64; 3]>,
-        /// The point where the kernel noted the refusal, where it names no edge or face.
-        point: Option<[f64; 3]>,
     },
     /// [`Error::CornerUnsupported`]: a vertex no corner kind handles, with the kernel's reason
     /// and the vertex's point where its session notes them.
@@ -723,14 +721,12 @@ impl From<Refusal> for Error {
                 said,
                 at,
                 face,
-                point,
             } => Error::NoRoomBecause {
                 kind,
                 why,
                 said,
                 at,
                 face,
-                point,
             },
             Refusal::CornerUnsupported { why, at } => Error::CornerUnsupported { why, at },
         }
@@ -780,7 +776,6 @@ impl SessionRefusal {
                     why,
                     said,
                     face,
-                    point,
                     ..
                 },
                 Some(edge),
@@ -788,9 +783,8 @@ impl SessionRefusal {
                 kind,
                 why,
                 said,
-                at: edge_point(k, b, edge)?,
+                at: edge_point(k, b, edge)?.map(RefusedAt::Edge),
                 face,
-                point,
             },
             (r, _) => r,
         })
@@ -935,11 +929,13 @@ fn session_refusal_in(
                     said: noted(info)
                         .filter(|_| !call.chamfer && fit.is_none_or(|f| f.size.is_finite()))
                         .map(str::to_owned),
-                    at: None,
+                    // the edge's point once the session lets it go (`SessionRefusal::on`)
+                    at: noted_at
+                        .filter(|_| site.face.is_none() && site.edge.is_none())
+                        .map(RefusedAt::Point),
                     face: noted_at.filter(|_| site.face.is_some()),
-                    point: noted_at.filter(|_| site.face.is_none() && site.edge.is_none()),
                 },
-                edge: site.edge.map(|e| e.id()),
+                edge: site.edge.map(solidcore::error::TargetEdge::id),
             })
         }
         (refusal, _) => Ok(SessionRefusal {
@@ -1219,9 +1215,8 @@ fn chamfer_sized(
                         kind: FitKind::Distance,
                         why,
                         said: None,
-                        at,
+                        at: at.map(RefusedAt::Edge),
                         face,
-                        point: None,
                     },
                     None => Refusal::NoRoom,
                 },
@@ -1261,15 +1256,13 @@ pub fn sized_on(k: &Kernel, b: &Brep, edge: Option<EdgeId>, e: Error) -> solidco
             why,
             said,
             face,
-            point,
             ..
         } => Error::NoRoomBecause {
             kind,
             why,
             said,
-            at: edge_point(k, b, edge)?,
+            at: edge_point(k, b, edge)?.map(RefusedAt::Edge),
             face,
-            point,
         },
         e => e,
     })

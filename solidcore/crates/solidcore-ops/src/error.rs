@@ -91,10 +91,10 @@ pub enum Error {
     /// the kernel's reason (solidcraft#32866): what the blend's size measures (the reason is
     /// worded for it, [`RoomReason::words_for`]), why there is no room, the kernel's own
     /// statement of the refusal where it makes one, and where it was refused, as far as the
-    /// refusal says: a point at the middle of the edge the kernel refused it on, a point on the
-    /// face that limits it, else the point where the kernel noted it. A refusal that gives no
-    /// reason stays [`Error::NoRoom`]. Its [`Error::name`] is [`Error::NoRoom`]'s: the same
-    /// refusal, with its reason.
+    /// refusal says: the edge the kernel refused it on or the point where it noted the refusal
+    /// ([`RefusedAt`]), and a point on the face that limits it. A refusal that gives no reason
+    /// stays [`Error::NoRoom`]. Its [`Error::name`] is [`Error::NoRoom`]'s: the same refusal,
+    /// with its reason.
     NoRoomBecause {
         /// What the blend's size measures.
         kind: FitKind,
@@ -103,12 +103,10 @@ pub enum Error {
         /// The kernel's statement of the refusal (without the "Fillet Error:" that says only
         /// whose it is), more particular than `why`.
         said: Option<String>,
-        /// A point at the middle of the edge the kernel refused the blend on.
-        at: Option<[f64; 3]>,
+        /// Where the kernel refused the blend.
+        at: Option<RefusedAt>,
         /// An exact point on the face that limits the blend, when the kernel names it.
         face: Option<[f64; 3]>,
-        /// The point where the kernel noted the refusal, where it names no edge or face.
-        point: Option<[f64; 3]>,
     },
     /// A shell's inward wall for which the kernel's room test shows no cavity, with its sizes
     /// (solidcraft#27213): the wall and the required depth from the offset faces. The depth is
@@ -1563,6 +1561,16 @@ pub enum Unblendable {
     Tangent,
     /// The side to blend cannot be told.
     Ambiguous,
+}
+
+/// Where the kernel refused a blend that has no room and no size that fits
+/// ([`Error::NoRoomBecause`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RefusedAt {
+    /// A point at the middle of the edge it refused the blend on.
+    Edge([f64; 3]),
+    /// The point where it noted the refusal, where it names no edge or face.
+    Point([f64; 3]),
 }
 
 /// Why a blend has no room, as the kernel names its refusal (`NoRoomReason`).
@@ -3043,9 +3051,8 @@ mod remedy_tests {
                     kind: FitKind::Radius,
                     why: RoomReason::RailLeavesFace,
                     said: Some("the rail leaves its face".into()),
-                    at: Some(p),
+                    at: Some(RefusedAt::Edge(p)),
                     face: None,
-                    point: None,
                 },
                 None,
             ),
