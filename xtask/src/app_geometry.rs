@@ -16,12 +16,23 @@
 //!   `.angle(v)`;
 //! - component arithmetic, `components`: a `+`, `-`, `*` or `/` (or its assignment form) whose two
 //!   sides both read a coordinate, a field named `x`, `y` or `z` (`a.x - b.x`, `u.y * v.z`);
+//! - array arithmetic, `arrays`: a `+`, `-`, `*` or `/` (or its assignment form) on array data,
+//!   an indexed element (`a[i]`) or an element an iterator adaptor's closure is given
+//!   on data a method chain iterates (`a.iter().zip(b).map(|(x, y)| ..)`, [`ELEMENT_CLOSURES`],
+//!   [`ITERATORS`]; an `Option`'s `.map` is not), where both sides read such data
+//!   (`a[i] - b[i]`, `a[i] * t + b[i] * s`, `(t - u[i]) / (u[i + p] - u[i])`). Spline maths on
+//!   coefficient arrays (knot insertion, #32372) passed the coordinate checks unseen. One side
+//!   alone with a plain number (`w[i] * 0.5`, `x * k`) is not graded: by name it is as often
+//!   layout, timing or index arithmetic;
 //! - a transcendental or root on coordinates, by its name: `sqrt`, `cbrt`, `sin`, `cos`, `tan`,
 //!   `sin_cos`, `asin`, `acos`, `atan`, `exp`, `ln`, `powi`, `powf`, as a method or a path call
 //!   (`f64::sqrt`, `det::sin`), or the kernel's `DetMath` method of that name (`t.det_sin()`), when its receiver or an argument reads a coordinate or a vector op;
 //! - solves: `.solve(..)`;
 //! - mesh queries: `.raycast(..)`, `.tangent_chain(..)`, the `.triangles` field and
 //!   `closest_on_triangle(..)`.
+//!
+//! A kind of operation the base's ledger grades nowhere (one a change starts grading) joins the
+//! ledger as its baseline: its lines and counts are not growth against that base.
 //!
 //! It is by name, not by type: a method with one of those names counts whoever defines it, and a
 //! coordinate is any field named `x`, `y` or `z`. Index and tuple components (`p[0]`, `p.0`) are
@@ -178,6 +189,62 @@ fn reads_coordinates(e: &syn::Expr) -> bool {
     let mut seen = Seen(false);
     seen.visit_expr(e);
     seen.0
+}
+
+/// Iterator adaptors whose closure's parameters are the elements of the data iterated
+/// (`.map(|x| x * w)`), read as array data by [`reads_array`].
+const ELEMENT_CLOSURES: &[&str] = &["map", "for_each", "fold", "try_fold", "reduce", "filter_map", "flat_map", "scan", "inspect"];
+
+/// Whether `e` reads array data: an indexed element (`a[i]`), or an element of the data an
+/// iterator adaptor's closure is given (`elements`, the names its parameters bind).
+fn reads_array(e: &syn::Expr, elements: &[BTreeSet<String>]) -> bool {
+    struct Seen<'a>(bool, &'a [BTreeSet<String>]);
+    impl<'ast> Visit<'ast> for Seen<'_> {
+        fn visit_expr_index(&mut self, _: &'ast syn::ExprIndex) {
+            // the element read, not the index computed (`a[i + 1]` reads `a`'s element)
+            self.0 = true;
+        }
+        fn visit_expr_path(&mut self, p: &'ast syn::ExprPath) {
+            if let Some(name) = p.path.get_ident()
+                && self.1.iter().any(|set| set.contains(&name.to_string()))
+            {
+                self.0 = true;
+            }
+        }
+    }
+    let mut seen = Seen(false, elements);
+    seen.visit_expr(e);
+    seen.0
+}
+
+/// The methods that start iterating data (`a.iter()`, `pts.windows(2)`, `a.iter().zip(b)`).
+const ITERATORS: &[&str] = &["iter", "into_iter", "iter_mut", "par_iter", "windows", "chunks", "chunks_exact", "array_windows", "zip"];
+
+/// Whether `e` is a method chain that iterates data ([`ITERATORS`] somewhere along it): an
+/// `Option`'s `.map(|v| ..)` is not one.
+fn iterates(e: &syn::Expr) -> bool {
+    let mut e = e;
+    while let syn::Expr::MethodCall(m) = e {
+        if ITERATORS.contains(&m.method.to_string().as_str()) {
+            return true;
+        }
+        e = &m.receiver;
+    }
+    false
+}
+
+/// The names a closure parameter pattern binds (`x`, `(a, b)`, `&p`).
+fn bound_names(p: &syn::Pat, out: &mut BTreeSet<String>) {
+    match p {
+        syn::Pat::Ident(i) => {
+            out.insert(i.ident.to_string());
+        }
+        syn::Pat::Tuple(t) => t.elems.iter().for_each(|e| bound_names(e, out)),
+        syn::Pat::Reference(r) => bound_names(&r.pat, out),
+        syn::Pat::Type(t) => bound_names(&t.pat, out),
+        syn::Pat::Slice(s) => s.elems.iter().for_each(|e| bound_names(e, out)),
+        _ => {}
+    }
 }
 
 const USAGE: &str = "usage: cargo xtask app-geometry [--print] [--base REF]";
@@ -342,7 +409,7 @@ fn scan(root: &Path, crates: &[AppCrate], missing_ok: bool) -> Result<BTreeMap<S
 /// code).
 pub fn sites(source: &str) -> Result<BTreeMap<String, Ops>, String> {
     let ast = syn::parse_file(source).map_err(|e| format!("cannot parse Rust source: {e}"))?;
-    let mut finder = Finder { scope: Vec::new(), fns: 0, found: BTreeMap::new() };
+    let mut finder = Finder { scope: Vec::new(), fns: 0, found: BTreeMap::new(), elements: Vec::new() };
     finder.visit_file(&ast);
     Ok(finder.found)
 }
@@ -353,6 +420,9 @@ struct Finder {
     /// How many functions enclose the code being visited: a use belongs to the outermost one.
     fns: usize,
     found: BTreeMap<String, Ops>,
+    /// The names the closures of iterator adaptors enclosing the code bind: elements of the data
+    /// iterated ([`ELEMENT_CLOSURES`]).
+    elements: Vec<BTreeSet<String>>,
 }
 
 impl Finder {
@@ -471,7 +541,23 @@ impl<'ast> Visit<'ast> for Finder {
                 _ => {}
             }
         }
-        visit::visit_expr_method_call(self, e);
+        if !ELEMENT_CLOSURES.contains(&name.as_str()) || !iterates(&e.receiver) {
+            visit::visit_expr_method_call(self, e);
+            return;
+        }
+        // an adaptor's closure: its parameters are the data's elements inside it
+        self.visit_expr(&e.receiver);
+        for a in &e.args {
+            if let syn::Expr::Closure(c) = a {
+                let mut names = BTreeSet::new();
+                c.inputs.iter().for_each(|p| bound_names(p, &mut names));
+                self.elements.push(names);
+                self.visit_expr(&c.body);
+                self.elements.pop();
+            } else {
+                self.visit_expr(a);
+            }
+        }
     }
 
     fn visit_expr_call(&mut self, e: &'ast syn::ExprCall) {
@@ -507,6 +593,13 @@ impl<'ast> Visit<'ast> for Finder {
             && reads_coordinates(&e.right)
         {
             self.note("components");
+        } else if matches!(e.op, Add(_) | Sub(_) | Mul(_) | Div(_) | AddAssign(_) | SubAssign(_) | MulAssign(_) | DivAssign(_)) {
+            // arithmetic between array data on both sides (`a[i] - b[i]`, `a[i] * t + b[i] * s`,
+            // `.map(|(x, y)| x * y)`): one side alone with a plain number is too often layout or
+            // timing to grade by name
+            if reads_array(&e.left, &self.elements) && reads_array(&e.right, &self.elements) {
+                self.note("arrays");
+            }
         }
         visit::visit_expr_binary(self, e);
     }
@@ -646,7 +739,18 @@ fn grade(list: &str, found: &BTreeMap<String, Ops>, base: Base<'_>, dirs: &[&str
     let now = per_crate(&listed, dirs);
     // A base ledger in the format before counts (`dot,cross`) gives no crate totals to hold to.
     if let Some(before) = base.list.and_then(|b| parse_list(b).ok()) {
-        let (moved, raised) = moved_in(&listed, &before, dirs);
+        // An operation the base's ledger grades nowhere is one this change starts grading: its
+        // counts join the ledger as the baseline, not as growth (the next change is held to them).
+        let graded: BTreeSet<&str> = before.iter().flat_map(|(_, o)| o.keys().map(String::as_str)).collect();
+        let known: Vec<Line<'_>> = listed
+            .iter()
+            .map(|(site, ops)| {
+                (*site, ops.iter().filter(|(op, _)| graded.contains(op.as_str())).map(|(op, n)| (op.clone(), *n)).collect::<BTreeMap<_, _>>())
+            })
+            .filter(|(_, ops)| !ops.is_empty())
+            .collect();
+        let now = per_crate(&known, dirs);
+        let (moved, raised) = moved_in(&known, &before, dirs);
         failures.extend(raised);
         let before = per_crate(&before, dirs);
         for (krate, (lines, ops)) in &now {
@@ -741,6 +845,57 @@ mod tests {
             !s.contains_key("det_angle") && !s.contains_key("det_len"),
             "det_atan2 and det_hypot are not graded, as `det::atan2` and `f64::hypot` were not"
         );
+    }
+
+    /// Arithmetic between array data counts (#32372: Boehm knot insertion on coefficient arrays
+    /// in an app crate passed unseen): both sides read indexed or iterated elements. One element
+    /// with plain numbers, and integer index arithmetic, do not.
+    #[test]
+    fn arithmetic_on_array_data_counts() {
+        let s = sites(
+            r#"
+            fn insert(p: &[f64], u: &[f64], t: f64, i: usize) -> Vec<f64> {
+                let a = (t - u[i]) / (u[i + 3] - u[i]);
+                vec![p[i] * a + p[i - 1] * (1.0 - a)]
+            }
+            fn lerp_rows(a: &[f64], b: &[f64], t: f64, i: usize) -> f64 { a[i] * t + b[i] * (1.0 - t) }
+            fn blend(a: &[f64], b: &[f64]) -> Vec<f64> { a.iter().zip(b).map(|(x, y)| x - y).collect() }
+            fn grow(c: &mut [f64], d: &[f64], i: usize) { c[i] += d[i]; }
+            fn scale(w: &[f64], k: f64) -> Vec<f64> { w.iter().map(|x| x * k * 0.5).collect() }
+            fn offsets(o: &[usize], n: usize) -> usize { o[n] + 1 + o.len() }
+            fn tally(v: &[u32]) -> u32 { v.iter().map(|x| x + 1).sum() }
+            fn layout(w: f64, h: f64) -> f64 { w * 0.5 + h }
+            fn shift(o: Option<P>, r: R) -> Option<R> { o.map(|item| r.min + (item.drawn - item.target)) }
+            "#,
+        )
+        .unwrap();
+        assert_eq!(s["insert"], ops(&[("arrays", 3)]), "the knot span, the ratio and the blend of two coefficients");
+        assert_eq!(s["lerp_rows"], ops(&[("arrays", 1)]), "`a[i] * t + b[i] * (1.0 - t)`: the sum of two coefficients");
+        assert_eq!(s["blend"], ops(&[("arrays", 1)]), "two adaptor elements");
+        assert_eq!(s["grow"], ops(&[("arrays", 1)]));
+        assert!(!s.contains_key("scale"), "one element with plain numbers is not graded");
+        assert!(!s.contains_key("offsets") && !s.contains_key("tally"), "integer index arithmetic is not graded");
+        assert!(!s.contains_key("layout"), "plain scalars without array data are not graded");
+        assert!(!s.contains_key("shift"), "an Option's map gives no array elements");
+    }
+
+    /// A kind of operation the base's ledger grades nowhere joins the ledger as its baseline:
+    /// its new lines and counts are not growth. A kind the base grades still may not grow.
+    #[test]
+    fn a_newly_graded_operation_joins_the_ledger_without_growing_it() {
+        let dirs = ["crates/doc"];
+        let before = "crates/doc/src/a.rs:tilt dot=1\n";
+        let list = "crates/doc/src/a.rs:tilt arrays=2,dot=1\ncrates/doc/src/b.rs:knots arrays=7\n";
+        let mut found = BTreeMap::new();
+        found.insert("crates/doc/src/a.rs:tilt".to_owned(), ops(&[("arrays", 2), ("dot", 1)]));
+        found.insert("crates/doc/src/b.rs:knots".to_owned(), ops(&[("arrays", 7)]));
+        let at_base: BTreeSet<String> = found.keys().cloned().collect();
+        assert!(grade(list, &found, Base { sites: Some(&at_base), list: Some(before) }, &dirs).is_ok());
+        let grown = "crates/doc/src/a.rs:tilt arrays=2,dot=2\ncrates/doc/src/b.rs:knots arrays=7\n";
+        let mut more = found.clone();
+        more.insert("crates/doc/src/a.rs:tilt".to_owned(), ops(&[("arrays", 2), ("dot", 2)]));
+        let err = grade(grown, &more, Base { sites: Some(&at_base), list: Some(before) }, &dirs).unwrap_err();
+        assert!(err.contains("GREW"), "{err}");
     }
 
     const DIRS: [&str; 4] = ["crates/doc", "crates/kernel", "crates/kernel/services", "crates/ui-egui"];
