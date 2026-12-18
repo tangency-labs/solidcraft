@@ -103,6 +103,122 @@ pub fn tangent_chain_order(
     Ok(Some(order))
 }
 
+/// Why [`pair_chain_walk`] found no open chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairRefusal {
+    /// Nothing to walk, or every end joins another: the curves close into a loop.
+    Loop,
+    /// The curves do not join end to end into one chain (a gap, or a fork).
+    NotJoined,
+}
+
+/// The order, and the way each curve is run, along the one open chain the curves with ends `ends`
+/// (each curve's start and end) make, found by how the ends pair up, so no order the curves were
+/// listed in changes the result. Each end pairs with at most one end of another curve, nearest
+/// first (closer than `tol`; equal distances by `rank`, the curves' places in the sketch, then
+/// the end), so a curve so short that both its ends lie within `tol` of its neighbour still has
+/// the one end that is free. The walk starts at the free end of the curve with the least `rank`
+/// (its start if both are free). Each entry is the curve's index and whether it is entered by
+/// its end.
+pub fn pair_chain_walk(
+    ends: &[([f64; 2], [f64; 2])],
+    rank: &[usize],
+    tol: f64,
+) -> Result<Vec<(usize, bool)>, PairRefusal> {
+    let n = ends.len();
+    if n == 0 {
+        return Err(PairRefusal::Loop);
+    }
+    // 2k is curve k's start and 2k + 1 its end.
+    let points: Vec<[f64; 2]> = ends.iter().flat_map(|e| [e.0, e.1]).collect();
+    let place = |e: usize| (rank.get(e / 2).copied().unwrap_or(usize::MAX), e % 2);
+    let dist = |a: usize, b: usize| match (points.get(a), points.get(b)) {
+        (Some(p), Some(q)) => (p[0] - q[0]).hypot(p[1] - q[1]),
+        _ => f64::INFINITY,
+    };
+    let cell = 2.0 * tol;
+    let limit = 1e11 * tol;
+    let gridded = cell > 0.0
+        && cell.is_finite()
+        && limit.is_finite()
+        && points
+            .iter()
+            .all(|p| p[0].abs() < limit && p[1].abs() < limit);
+    let mut candidates: Vec<(f64, (usize, usize), (usize, usize), usize, usize)> = Vec::new();
+    let mut add = |i: usize, j: usize| {
+        let d = dist(i, j);
+        if i / 2 != j / 2 && d < tol {
+            let (lo, hi) = if place(i) <= place(j) { (i, j) } else { (j, i) };
+            candidates.push((d, place(lo), place(hi), lo, hi));
+        }
+    };
+    if gridded {
+        let key = |p: [f64; 2]| ((p[0] / cell).floor() as i64, (p[1] / cell).floor() as i64);
+        let mut grid: std::collections::HashMap<(i64, i64), Vec<usize>> =
+            std::collections::HashMap::with_capacity(points.len());
+        for (i, p) in points.iter().enumerate() {
+            grid.entry(key(*p)).or_default().push(i);
+        }
+        for (i, p) in points.iter().enumerate() {
+            let (cx, cy) = key(*p);
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for &j in grid.get(&(cx + dx, cy + dy)).into_iter().flatten() {
+                        if j > i {
+                            add(i, j);
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        for i in 0..points.len() {
+            for j in (i + 1)..points.len() {
+                add(i, j);
+            }
+        }
+    }
+    candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    let mut partner: Vec<Option<usize>> = vec![None; points.len()];
+    for (_, _, _, i, j) in candidates {
+        if partner.get(i).copied().flatten().is_none()
+            && partner.get(j).copied().flatten().is_none()
+        {
+            if let Some(slot) = partner.get_mut(i) {
+                *slot = Some(j);
+            }
+            if let Some(slot) = partner.get_mut(j) {
+                *slot = Some(i);
+            }
+        }
+    }
+    let start = (0..points.len())
+        .filter(|&e| partner.get(e).copied().flatten().is_none())
+        .min_by_key(|&e| place(e))
+        .ok_or(PairRefusal::Loop)?;
+    let mut order = Vec::with_capacity(n);
+    let mut seen = vec![false; n];
+    let mut at = start; // the end the walk enters a curve by
+    loop {
+        let k = at / 2;
+        if seen.get(k).copied().unwrap_or(true) {
+            return Err(PairRefusal::NotJoined);
+        }
+        if let Some(flag) = seen.get_mut(k) {
+            *flag = true;
+        }
+        order.push((k, at % 2 == 1));
+        match partner.get(at ^ 1).copied().flatten() {
+            Some(next) => at = next,
+            None => break,
+        }
+    }
+    if order.len() != n {
+        return Err(PairRefusal::NotJoined);
+    }
+    Ok(order)
+}
+
 /// How many stretches the curves with ends `ends` make, curves whose ends meet within `reach`
 /// one stretch (a ring of arcs, or an edge split by a vertex, is one), and the sum of `lengths`,
 /// their lengths: a run of curves in more than one stretch stops at a gap and restarts past it.
@@ -252,6 +368,80 @@ mod tests {
         assert_eq!(
             tangent_chain_order(&sq, 1, -1.0, tol),
             Ok(Some(vec![(1, false), (2, false), (3, false), (0, false)]))
+        );
+    }
+
+    #[test]
+    fn pairing_walks_the_same_chain_whatever_order_the_curves_are_listed_in() {
+        // A (-10,0)-(0,0); B (4e-6,0)-(11e-6,0); C (4e-6,4e-6)-(20,4e-6): B's start is 4e-6 from both
+        let curves = [
+            ([-10.0, 0.0], [0.0, 0.0]),
+            ([4e-6, 0.0], [11e-6, 0.0]),
+            ([4e-6, 4e-6], [20.0, 4e-6]),
+        ];
+        let walk = |picked: [usize; 3]| {
+            let ends: Vec<_> = picked.iter().map(|&k| curves[k]).collect();
+            let rank: Vec<usize> = picked.to_vec();
+            pair_chain_walk(&ends, &rank, 1e-5).map(|w| {
+                w.iter()
+                    .map(|&(k, back)| (picked[k], back))
+                    .collect::<Vec<_>>()
+            })
+        };
+        let want = Ok(vec![(0, false), (1, false), (2, false)]);
+        for picked in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            assert_eq!(walk(picked), want, "picked {picked:?}");
+        }
+    }
+
+    #[test]
+    fn pairing_runs_a_chain_by_the_free_end_of_the_curve_drawn_first() {
+        // a leg drawn toward the chain and one drawn away from it, 5e-6 from each other: the chain runs
+        // from the first-drawn leg's free end, so both are run against their drawing
+        let curves = [
+            ([10.0, 0.0], [0.0, 0.0]),
+            ([10.000005, 20.0], [10.000005, 0.0]),
+        ];
+        for picked in [[0, 1], [1, 0]] {
+            let ends: Vec<_> = picked.iter().map(|&k| curves[k]).collect();
+            let rank: Vec<usize> = picked.to_vec();
+            let walk = pair_chain_walk(&ends, &rank, 1e-5).map(|w| {
+                w.iter()
+                    .map(|&(k, back)| (picked[k], back))
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(walk, Ok(vec![(0, true), (1, true)]), "picked {picked:?}");
+        }
+    }
+
+    #[test]
+    fn pairing_refuses_a_loop_a_gap_and_a_fork() {
+        let ring = [([0.0, 0.0], [1.0, 0.0]), ([1.0, 0.0], [0.0, 0.0])];
+        assert_eq!(
+            pair_chain_walk(&ring, &[0, 1], 1e-5),
+            Err(PairRefusal::Loop)
+        );
+        let gap = [([0.0, 0.0], [1.0, 0.0]), ([2.0, 0.0], [3.0, 0.0])];
+        assert_eq!(
+            pair_chain_walk(&gap, &[0, 1], 1e-5),
+            Err(PairRefusal::NotJoined)
+        );
+        assert_eq!(pair_chain_walk(&[], &[], 1e-5), Err(PairRefusal::Loop));
+        // far out of the grid's range: still walked
+        let far = [
+            ([1e30, 0.0], [1e30 + 1e25, 0.0]),
+            ([1e30 + 1e25, 0.0], [2e30, 0.0]),
+        ];
+        assert_eq!(
+            pair_chain_walk(&far, &[0, 1], 1e-5),
+            Ok(vec![(0, false), (1, false)])
         );
     }
 }

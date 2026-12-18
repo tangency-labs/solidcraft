@@ -1505,6 +1505,41 @@ fn a_contour_flange_arc_after_a_hair_of_a_leg_keeps_its_radius() {
     assert!(rel(v, want) < 1e-6, "an older design's walk: {v} vs {want}");
 }
 
+/// Curves a few millionths of a millimetre apart are still one chain, whichever way they were
+/// drawn and picked (#34077): a leg drawn toward the chain and one drawn away from it with 5e-6 mm
+/// between them, and three lines where the middle one starts 4e-6 mm from both of its neighbours,
+/// build in every pick order, to the same sheet.
+#[test]
+fn a_contour_flange_of_curves_a_hair_apart_builds_in_every_pick_order() {
+    let build = |lines: &[[[f64; 2]; 2]], pick: &[usize]| {
+        let mut s = Session::default();
+        curved_contour_rule(&mut s);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+        let names = ["a", "b", "c"];
+        for (line, id) in lines.iter().zip(names) {
+            run(&mut s, "sketch.line", json!({"points": line, "ids": [id], "connect": false}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        let picked: Vec<_> = pick.iter().map(|i| json!(names[*i])).collect();
+        s.execute("sheet.flange", &json!({"type": "contour", "sketch": "Profile", "curves": picked, "distance": 50})).map(|_| s)
+    };
+    let orders2 = [[0, 1], [1, 0]];
+    let orders3 = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+    let cases: [(&[[[f64; 2]; 2]], Vec<&[usize]>); 2] = [
+        (&[[[10.0, 0.0], [0.0, 0.0]], [[10.000005, 20.0], [10.000005, 0.0]]], orders2.iter().map(|o| &o[..]).collect()),
+        (&[[[-10.0, 0.0], [0.0, 0.0]], [[4e-6, 0.0], [11e-6, 0.0]], [[4e-6, 4e-6], [20.0, 4e-6]]], orders3.iter().map(|o| &o[..]).collect()),
+    ];
+    for (lines, picks) in cases {
+        let mut first: Option<f64> = None;
+        for pick in picks {
+            let mut s = build(lines, pick).unwrap_or_else(|e| panic!("picked {pick:?}: {e}"));
+            let v = volume(&mut s);
+            let first = *first.get_or_insert(v);
+            assert!(v > 0.0 && rel(v, first) < 1e-9, "picked {pick:?}: {v} vs {first}");
+        }
+    }
+}
+
 /// An arc beside another arc is not a bend (#34077): two tangent quarter turns of radius 8 with a
 /// line before and after stay two rolls, no bend, and the flange says so in a warning.
 #[test]

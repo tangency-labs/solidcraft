@@ -3875,97 +3875,26 @@ impl SolvedSketch {
     }
 
     /// The curves `ids` in order along the open chain they make, whatever order they were given
-    /// in, by how their ends pair up: each end joins the nearest end of another curve within the
-    /// join distance and no end joins two, so a curve so short that both its ends lie within the
-    /// distance of its neighbour still has the one end that is its own free end. The chain is
-    /// walked from the free end of the curve drawn first in the sketch, so the order, and with it
-    /// the side a sheet's material is on, never depends on the order the curves were picked in
-    /// (#34077). Refused unless they join end to end into one open chain.
-    pub fn chain_order_by_pairing(&self, ids: &[String]) -> Result<Vec<String>> {
-        let tol = 1e-5;
-        let loop_error = || DocError::Invalid("the curves close into a loop: an open chain is needed".into());
-        let not_joined = || DocError::Invalid("the curves are not joined end to end into one chain".into());
-        if ids.is_empty() {
-            return Err(loop_error());
-        }
-        let mut curve_indices = std::collections::HashMap::with_capacity(self.sketch.curves.len());
-        for (ci, curve) in self.sketch.curves.iter().enumerate() {
-            curve_indices.entry(curve.id.as_str()).or_insert(ci);
-        }
-        // Every curve's two ends, 2k its start and 2k + 1 its end.
-        let mut points: Vec<Vec2> = Vec::with_capacity(ids.len() * 2);
-        let mut drawn: Vec<usize> = Vec::with_capacity(ids.len());
+    /// in, each with whether it is run from its end: found by how their ends pair up
+    /// ([`cad_geom::chain::pair_chain_walk`]), so no order the curves were picked in changes the
+    /// chain, the way it runs, or the side a sheet's material is on (#34077). Refused unless they
+    /// join end to end into one open chain.
+    pub fn chain_order_by_pairing(&self, ids: &[String]) -> Result<Vec<(String, bool)>> {
+        let mut ends: Vec<([f64; 2], [f64; 2])> = Vec::with_capacity(ids.len());
+        let mut rank: Vec<usize> = Vec::with_capacity(ids.len());
         for id in ids {
-            let ci = curve_indices.get(id.as_str()).copied().ok_or_else(|| DocError::Unknown(format!("curve `{id}`")))?;
+            let ci = self.sketch.curve_index(id).ok_or_else(|| DocError::Unknown(format!("curve `{id}`")))?;
             let segs = self.sketch.segs(ci);
             let (Some(first), Some(last)) = (segs.first(), segs.last()) else { return Err(DocError::Invalid(format!("curve `{id}` has no length"))) };
-            points.push(first.start());
-            points.push(last.end());
-            drawn.push(ci);
+            let (s, e) = (first.start(), last.end());
+            ends.push(([s.x, s.y], [e.x, e.y]));
+            rank.push(ci);
         }
-        // Candidate pairs within the join distance, between ends of different curves, found
-        // through a grid of cells twice the distance wide.
-        let cell = 2.0 * tol;
-        let key = |p: Vec2| ((p.x / cell).floor() as i64, (p.y / cell).floor() as i64);
-        let mut grid: std::collections::HashMap<(i64, i64), Vec<usize>> = std::collections::HashMap::with_capacity(points.len());
-        for (i, p) in points.iter().enumerate() {
-            grid.entry(key(*p)).or_default().push(i);
-        }
-        let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
-        for (i, p) in points.iter().enumerate() {
-            let (cx, cy) = key(*p);
-            for dx in -1..=1 {
-                for dy in -1..=1 {
-                    for &j in grid.get(&(cx + dx, cy + dy)).into_iter().flatten() {
-                        let d = p.dist(points.get(j).copied().unwrap_or(*p));
-                        if j > i && j / 2 != i / 2 && d < tol {
-                            pairs.push((d, i, j));
-                        }
-                    }
-                }
-            }
-        }
-        // The nearest pairs first, ties by the curves' order in the list.
-        pairs.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-        let mut partner: Vec<Option<usize>> = vec![None; points.len()];
-        for (_, i, j) in pairs {
-            if partner.get(i).copied().flatten().is_none() && partner.get(j).copied().flatten().is_none() {
-                if let Some(slot) = partner.get_mut(i) {
-                    *slot = Some(j);
-                }
-                if let Some(slot) = partner.get_mut(j) {
-                    *slot = Some(i);
-                }
-            }
-        }
-        let n = ids.len();
-        // The walk starts at the free end of the curve drawn first in the sketch (its start, if
-        // both are free), so which way the chain runs is the sketch's and not the picks'.
-        let start = (0..points.len())
-            .filter(|&e| partner.get(e).copied().flatten().is_none())
-            .min_by_key(|&e| (drawn.get(e / 2).copied().unwrap_or(usize::MAX), e % 2))
-            .ok_or_else(loop_error)?;
-        let mut order = Vec::with_capacity(n);
-        let mut seen = vec![false; n];
-        let mut at = start; // the end the walk enters a curve by
-        loop {
-            let k = at / 2;
-            if seen.get(k).copied().unwrap_or(true) {
-                return Err(not_joined());
-            }
-            if let Some(flag) = seen.get_mut(k) {
-                *flag = true;
-            }
-            order.push(k);
-            match partner.get(at ^ 1).copied().flatten() {
-                Some(next) => at = next,
-                None => break,
-            }
-        }
-        if order.len() != n {
-            return Err(not_joined());
-        }
-        Ok(order.iter().filter_map(|k| ids.get(*k).cloned()).collect())
+        let walk = cad_geom::chain::pair_chain_walk(&ends, &rank, 1e-5).map_err(|why| match why {
+            cad_geom::chain::PairRefusal::Loop => DocError::Invalid("the curves close into a loop: an open chain is needed".into()),
+            cad_geom::chain::PairRefusal::NotJoined => DocError::Invalid("the curves are not joined end to end into one chain".into()),
+        })?;
+        Ok(walk.into_iter().filter_map(|(k, back)| ids.get(k).map(|id| (id.clone(), back))).collect())
     }
 
     /// Rough heap footprint (see [`ModelState::retained_bytes`]).

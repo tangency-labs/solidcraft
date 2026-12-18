@@ -448,7 +448,7 @@ fn chain_points(ss: &SolvedSketch, ids: &[String]) -> Result<Vec<Vec2>> {
 /// and its key: the curve's id, with the piece's place on the curve as drawn (`s3.2`, from 1)
 /// where the curve is drawn in several. A free-form curve (an ellipse, a conic, a spline) is
 /// refused: its panel's flat has no closed form (#15743).
-fn contour_profile(ss: &SolvedSketch, ids: &[String]) -> Result<(Vec<Seg2>, Vec<(String, String)>)> {
+fn contour_profile(ss: &SolvedSketch, ids: &[String], backs: Option<&[bool]>) -> Result<(Vec<Seg2>, Vec<(String, String)>)> {
     let mut curves: Vec<(&String, Vec<Seg2>)> = Vec::with_capacity(ids.len());
     for id in ids {
         let ci = ss.sketch.curve_index(id).ok_or_else(|| DocError::Unknown(format!("curve `{id}`")))?;
@@ -465,9 +465,14 @@ fn contour_profile(ss: &SolvedSketch, ids: &[String]) -> Result<(Vec<Seg2>, Vec<
     let (mut segs, mut drawn): (Vec<Seg2>, Vec<(String, String)>) = (Vec::new(), Vec::new());
     for (k, (id, pieces)) in curves.iter().enumerate() {
         let Some((start, end)) = ends(pieces.as_slice()) else { continue };
-        let back = match segs.last().map(Seg2::end) {
-            Some(at) => end.dist(at) < start.dist(at),
-            None => curves.get(k + 1).and_then(|(_, next)| ends(next.as_slice())).is_some_and(|(s, e)| start.dist(s) < 1e-6 || start.dist(e) < 1e-6),
+        let back = match backs.and_then(|b| b.get(k)) {
+            Some(&back) => back,
+            None => match segs.last().map(Seg2::end) {
+                Some(at) => end.dist(at) < start.dist(at),
+                None => {
+                    curves.get(k + 1).and_then(|(_, next)| ends(next.as_slice())).is_some_and(|(s, e)| start.dist(s) < 1e-6 || start.dist(e) < 1e-6)
+                }
+            },
         };
         let n = pieces.len();
         let key = |i: usize| ((*id).clone(), if n == 1 { (*id).clone() } else { format!("{id}.{}", i + 1) });
@@ -1957,12 +1962,18 @@ pub(super) fn sheet_eval(
             // The profile as the sketch draws it, exactly, end to end, and the sketch curve each
             // of its pieces was drawn on with the piece's key, the curves put in chain order first
             // (main's #15364).
-            let order = match walk.as_deref() {
-                None => ss.chain_order_by_pairing(curves)?,
-                Some("free_end") => ss.chain_order(curves)?,
+            let (segs, drawn) = match walk.as_deref() {
+                // The way each curve runs comes with the walk, so a gap of a few millionths
+                // between two curves does not turn one around.
+                None => {
+                    let walked = ss.chain_order_by_pairing(curves)?;
+                    let order: Vec<String> = walked.iter().map(|(id, _)| id.clone()).collect();
+                    let backs: Vec<bool> = walked.iter().map(|(_, back)| *back).collect();
+                    contour_profile(&ss, &order, Some(&backs))?
+                }
+                Some("free_end") => contour_profile(&ss, &ss.chain_order(curves)?, None)?,
                 Some(other) => return Err(DocError::Invalid(format!("a contour flange's walk is `free_end` or left out, not `{other}`"))),
             };
-            let (segs, drawn) = contour_profile(&ss, &order)?;
             let w = val(vals, distance, Kind::Length)?;
             if !(w > 0.0) {
                 return Err(DocError::Invalid("the contour flange distance must be positive".into()));
