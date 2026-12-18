@@ -37,6 +37,8 @@
 //!
 //! Deviations: no upstream counterpart.
 
+pub mod traced;
+
 use crate::eval::geometry::{Curve, Frame, Surface};
 use crate::math::det;
 
@@ -1603,6 +1605,81 @@ pub struct ScrewFrame {
     pub lead: f64,
 }
 
+/// How many even steps along a curved outline edge its distance from the axis is looked at
+/// ([`ScrewFrame::curve_within_reach`]).
+pub const REACH_SAMPLES: usize = 64;
+/// Bisections of a crossing of the reach on a curved outline edge.
+const REACH_BISECTIONS: usize = 60;
+
+/// One outline piece's shadow in the half-plane: its first and last points `(ρ, ζ)`, and
+/// whether it comes into the reach at its start and leaves it at its end.
+#[derive(Clone, Copy, Debug)]
+pub struct ShadowEnds {
+    /// The first point, `(ρ, ζ)`.
+    pub first: [f64; 2],
+    /// The last point, `(ρ, ζ)`.
+    pub last: [f64; 2],
+    /// Whether it comes into the reach at its start.
+    pub enters: bool,
+    /// Whether it leaves the reach at its end.
+    pub leaves: bool,
+}
+
+/// The shadow pieces linked into closed loops of the half-plane, each as the pieces' indices in
+/// order: a piece that ends at a corner goes on with the piece that starts there (within a
+/// thousand times `tolerance`); one that leaves the reach goes on, along the reach's edge, with
+/// the piece that comes back nearest to it the way the outline runs there (the shadow of a
+/// face's boundary taken round its outward normal runs with the shadow on its right, so along
+/// the reach's edge, where the shadow lies nearer the axis, it runs towards −ζ). `None` where
+/// the pieces do not close up, or a corner starts two pieces.
+#[must_use]
+pub fn link_shadow_pieces(pieces: &[ShadowEnds], tolerance: f64) -> Option<Vec<Vec<usize>>> {
+    let near = 1e3 * tolerance;
+    let close = |a: [f64; 2], b: [f64; 2]| det::hypot(a[0] - b[0], a[1] - b[1]) <= near;
+    let next_of = |i: usize| -> Option<usize> {
+        let p = pieces.get(i)?;
+        let end = p.last;
+        if p.leaves {
+            // the comeback below `end` along the reach's edge, nearest it
+            pieces
+                .iter()
+                .enumerate()
+                .filter(|(_, q)| q.enters && q.first[1] < end[1] + near)
+                .max_by(|a, b| a.1.first[1].total_cmp(&b.1.first[1]))
+                .map(|(j, _)| j)
+        } else {
+            let mut found = pieces
+                .iter()
+                .enumerate()
+                .filter(|(_, q)| !q.enters && close(q.first, end));
+            let one = found.next().map(|(j, _)| j);
+            // a corner where two outline pieces start is not one loop's
+            found.next().is_none().then_some(one).flatten()
+        }
+    };
+    let mut used = vec![false; pieces.len()];
+    let mut loops = Vec::new();
+    for start in 0..pieces.len() {
+        if used.get(start).copied().unwrap_or(true) {
+            continue;
+        }
+        let mut lp = Vec::new();
+        let mut at = start;
+        loop {
+            if core::mem::replace(used.get_mut(at)?, true) {
+                return None;
+            }
+            lp.push(at);
+            at = next_of(at)?;
+            if at == start {
+                break;
+            }
+        }
+        loops.push(lp);
+    }
+    Some(loops)
+}
+
 impl ScrewFrame {
     /// The frame of a screw motion; `None` for a slide or a turn, or a motion that does not pass
     /// [`Motion::checked`].
@@ -1652,6 +1729,13 @@ impl ScrewFrame {
         Some((rho, theta, z - self.lead * theta))
     }
 
+    /// The distance of `p` from the axis.
+    #[must_use]
+    pub fn radius(&self, p: V) -> f64 {
+        let d = sub(p, self.origin);
+        norm(sub(d, mul(self.axis, dot(d, self.axis))))
+    }
+
     /// The point with screw coordinates `(ρ, θ, ζ)`.
     #[must_use]
     pub fn point(&self, rho: f64, theta: f64, zeta: f64) -> V {
@@ -1698,6 +1782,56 @@ impl ScrewFrame {
         (s0 < s1).then_some([s0, s1])
     }
 
+    /// The parts of a curved outline edge within `reach` of the axis, as fractions along the
+    /// outline: `point(f)` is the edge's point at fraction `f` along the edge itself, which runs
+    /// backwards along the outline when `reversed`. Its distance from the axis is looked at
+    /// [`REACH_SAMPLES`] even steps along it, each change bisected on the edge. `None` for a
+    /// point `point` does not give.
+    pub fn curve_within_reach(
+        &self,
+        point: impl Fn(f64) -> Option<V>,
+        reversed: bool,
+        reach: f64,
+    ) -> Option<Vec<[f64; 2]>> {
+        let inside = |s: f64| -> Option<bool> {
+            let f = if reversed { 1.0 - s } else { s };
+            Some(self.radius(point(f)?) <= reach)
+        };
+        #[allow(clippy::cast_precision_loss)] // a fixed small count
+        let at = |i: usize| i as f64 / REACH_SAMPLES as f64;
+        let bisect = |mut a: f64, mut b: f64, a_in: bool| -> Option<f64> {
+            for _ in 0..REACH_BISECTIONS {
+                let m = 0.5 * (a + b);
+                if inside(m)? == a_in {
+                    a = m;
+                } else {
+                    b = m;
+                }
+            }
+            Some(0.5 * (a + b))
+        };
+        let mut out = Vec::new();
+        let mut was = inside(0.0)?;
+        let mut from = was.then_some(0.0);
+        for i in 1..=REACH_SAMPLES {
+            let s = at(i);
+            let now = inside(s)?;
+            if now != was {
+                let cross = bisect(at(i - 1), s, was)?;
+                if now {
+                    from = Some(cross);
+                } else if let Some(f) = from.take() {
+                    out.push([f, cross]);
+                }
+            }
+            was = now;
+        }
+        if let Some(f) = from {
+            out.push([f, 1.0]);
+        }
+        Some(out)
+    }
+
     /// How far from the axis a body with faces on `surfaces`, edges on `curves` and corners
     /// `points` reaches, where that is known exactly: a plane's farthest points lie on its edges,
     /// a line's at its ends, and a cylinder's, circle's or (with the line of its rim) cone's
@@ -1731,6 +1865,65 @@ impl ScrewFrame {
             out = out.max(norm(sub(d, mul(self.axis, dot(d, self.axis)))));
         }
         Some(out)
+    }
+
+    /// The lowest and highest heights along the axis of a body with faces on `surfaces`, edges
+    /// on `curves` and corners `points`, where they are known exactly: the height is linear, so
+    /// on a plane or on a cylinder or cone about the axis (no point of either is a height's
+    /// extreme inside it) it is extreme on the face's edges; on a line at its ends, and on a
+    /// circle `r · |a − (a · n) n|` either side of its centre's (`n` its axis), which bounds an
+    /// arc of it too. `None` for any other face or edge (the caller bounds the body some other
+    /// way).
+    #[must_use]
+    pub fn exact_heights(
+        &self,
+        surfaces: &[Surface],
+        curves: &[Curve],
+        points: &[V],
+    ) -> Option<[f64; 2]> {
+        let about_axis = |frame: &Frame| {
+            norm(cross(z_of(frame), self.axis)) <= 1e-12 && {
+                let d = sub(frame.origin, self.origin);
+                norm(sub(d, mul(self.axis, dot(d, self.axis)))) <= 1e-12 * (1.0 + norm(d))
+            }
+        };
+        for s in surfaces {
+            match s {
+                Surface::Plane { .. } | Surface::PlaneThrough { .. } => {}
+                Surface::Cylinder { frame, .. } | Surface::Cone { frame, .. }
+                    if about_axis(frame) => {}
+                _ => return None,
+            }
+        }
+        let mut out = [f64::INFINITY, f64::NEG_INFINITY];
+        let mut take = |lo: f64, hi: f64| out = [out[0].min(lo), out[1].max(hi)];
+        for c in curves {
+            match c {
+                Curve::Line { .. } => {}
+                Curve::Circle { frame, radius } => {
+                    let n = z_of(frame);
+                    let off = radius * norm(sub(self.axis, mul(n, dot(self.axis, n))));
+                    let h = self.height(frame.origin);
+                    take(h - off, h + off);
+                }
+                _ => return None,
+            }
+        }
+        for p in points {
+            let h = self.height(*p);
+            take(h, h);
+        }
+        (out[0] <= out[1]).then_some(out)
+    }
+
+    /// The lowest and highest heights of a tool's part within the reach, from its shadow there:
+    /// its points' `ζ` within `zeta` and their angles within `theta` (radians, unwrapped), so
+    /// their heights `ζ + lead · θ` within these.
+    #[must_use]
+    pub fn heights_within(&self, zeta: [f64; 2], theta: [f64; 2]) -> [f64; 2] {
+        let a = self.lead * theta[0];
+        let b = self.lead * theta[1];
+        [zeta[0] + a.min(b), zeta[1] + a.max(b)]
     }
 
     /// How far from the axis a body inside the box from `lo` to `hi` can reach: the farthest of
