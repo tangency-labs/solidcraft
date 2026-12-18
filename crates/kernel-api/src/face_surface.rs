@@ -98,3 +98,38 @@ impl FaceSurface {
         }
     }
 }
+
+impl FaceSurface {
+    /// Whether every number of the surface is finite and in range: a radius more than 0, a cone's
+    /// half-angle more than 0 and less than a right angle.
+    #[must_use]
+    pub fn well_formed(&self) -> bool {
+        let finite = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+        let positive = |r: f64| r.is_finite() && r > 0.0;
+        match *self {
+            FaceSurface::Plane { normal, point } => finite(normal.vec()) && finite(point),
+            FaceSurface::Cylinder { origin, axis, radius } => finite(origin) && finite(axis.vec()) && positive(radius),
+            FaceSurface::Cone { apex, axis, half_angle } => {
+                finite(apex) && finite(axis.vec()) && positive(half_angle) && half_angle < std::f64::consts::FRAC_PI_2
+            }
+            FaceSurface::Sphere { center, radius } => finite(center) && positive(radius),
+            FaceSurface::Torus { center, axis, major, minor } => finite(center) && finite(axis.vec()) && positive(major) && positive(minor),
+        }
+    }
+}
+
+/// What kind of surface a face lies on, with the defining data of an analytic one. Unlike a
+/// refused face's kind in a refusal report, a torus held as a spline is a torus here and a spline
+/// is told from other kinds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FaceSurfaceKind {
+    /// A plane, cylinder, cone, sphere or torus whose numbers are well formed.
+    Analytic(FaceSurface),
+    /// A B-spline or NURBS surface in which no analytic surface is found. A flat face held as a
+    /// B-spline is one too: the record's label is read, not the face's shape.
+    Spline,
+    /// Any other face: a blend or sweep held by its definition that is not a torus, a profile
+    /// revolved and placed, an analytic face whose outward side or numbers could not be read, a
+    /// face of a mesh body, or an index past the body's faces.
+    Other,
+}
