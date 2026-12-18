@@ -16728,6 +16728,16 @@ fn hole_on_surface_hit_by(
     (best.unwrap_or(p), false)
 }
 
+/// Whether a copy's start `at` lies on a face of a bore hole `src` itself drilled: the floor of an
+/// earlier copy, or of the hole, under the copy's spot ([`hole_on_surface_in`] found it by going
+/// along the axis through the bore's open mouth).
+fn starts_on_own_bore(st: &ModelState, src: &Feature, at: Vec3, scope: &[String]) -> bool {
+    let prefix = format!("F{}:", src.id);
+    st.bodies.iter().filter(|b| in_hole_scope(scope, b)).any(|b| {
+        crate::naming::face_name_at_body(b, at).is_some_and(|name| name.trim_start_matches(crate::naming::LEGACY_MARK).starts_with(&prefix))
+    })
+}
+
 /// The model's scale for [`hole_axis_misses`]: a millionth of the size of its largest body (taken
 /// as 1 mm at least).
 fn hole_surface_eps(st: &ModelState) -> f64 {
@@ -29824,6 +29834,16 @@ fn replay_planned(
                     let mut reach_of = Vec::with_capacity(count);
                     for (moved_spot, prefix) in moved.by_ref().take(count) {
                         let at = starts.next().unwrap_or_else(|| hole_on_surface_in(st, moved_spot, d, hole_scope(src), from_inside));
+                        // A copy over the mouth of a bore this hole already drilled (a mirror of the
+                        // hole and its earlier mirror across the same plane) starts where the hole
+                        // started, not on the floor of that bore, so it drills the same bore again.
+                        let at = if moved_spot != at && starts_on_own_bore(st, src, at, hole_scope(src)) {
+                            inputs
+                                .before(sources, src)
+                                .map_or(at, |before| hole_on_surface_in(before, moved_spot, d, hole_scope(src), from_inside))
+                        } else {
+                            at
+                        };
                         if record_probes && moved_spot != at {
                             let mut seg = solidcraft_geom::Aabb3::EMPTY;
                             seg.add(moved_spot);
