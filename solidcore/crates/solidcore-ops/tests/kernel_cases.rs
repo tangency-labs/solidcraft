@@ -43,7 +43,9 @@
 //! - `KERNEL_CASES_REPORT`: a file to write the per-area table and the lists to;
 //! - `KERNEL_CASES_REPORT_ONLY`: set, the test reports without failing;
 //! - `KERNEL_CASES_SMB`: a directory to write each run case's bodies to as `<case>.smb`, for
-//!   its render (`solidcore-diag`): the final bodies, or the inputs of the refusal that ends it.
+//!   its render (`solidcore-diag`): the final bodies, or the inputs of the refusal that ends it;
+//! - `KERNEL_CASES_ATTEMPTS`: with the feature `attempts`, a directory to write the paths each
+//!   case's blends tried to, as `<area>__<case>.jsonl` (`solidcore_ops::attempts`).
 //!
 //! One entry from outside the corpus (a reported failure's case, `docs/failure-codes-and-reproduction.md`
 //! 3.4) replays with `KERNEL_CASES_ENTRY=<path to its .json>` (its records beside it) through
@@ -1429,7 +1431,31 @@ fn write_smb_to(dir: &Path, e: &Value, bodies: &[Slot]) -> Result<(), String> {
 /// Runs a case's calls and grades the result against `rig` (or, for a hand-written case
 /// without one, `expected`): `Ok(deviation)` for a match.
 fn run_case(entry: &Path, e: &Value) -> Result<Option<f64>, Stop> {
-    run_case_with_records(e, || records(entry, e))
+    let _ = solidcore_ops::attempts::take_jsonl();
+    let graded = run_case_with_records(e, || records(entry, e));
+    write_attempts(e);
+    graded
+}
+
+/// With `KERNEL_CASES_ATTEMPTS` set (and the feature `attempts` on), writes the paths the
+/// case's blends tried there as `<area>__<case>.jsonl` ([`solidcore_ops::attempts`]); a failed
+/// write is printed, not graded.
+fn write_attempts(e: &Value) {
+    let tried = solidcore_ops::attempts::take_jsonl();
+    let (Some(dir), Some(case)) = (
+        std::env::var_os("KERNEL_CASES_ATTEMPTS"),
+        e["case"].as_str(),
+    ) else {
+        return;
+    };
+    if tried.is_empty() {
+        return;
+    }
+    let area = e["area"].as_str().unwrap_or("").replace('/', "-");
+    let path = Path::new(&dir).join(format!("{area}__{case}.jsonl"));
+    if let Err(x) = std::fs::write(&path, tried) {
+        println!("KERNEL_CASES_ATTEMPTS: {}: {x}", path.display());
+    }
 }
 
 /// Loads named operand records, binds each call's outputs in order, and grades the selected
@@ -5614,9 +5640,15 @@ fn the_disk_joined_with_its_lofted_blades_passes_the_check() {
     assert!(report.is_valid(), "{}", report.text);
 }
 
-/// A bounded cliff does not excuse a separate material-adding blend on the same plate.
+/// A bounded cliff and a separate material-adding blend on the same plate build together
+/// (tangency-labs/solidcore#3466): the cliff trims only the blend that crosses it, and the
+/// other blend fits its faces. The two chamfers' bands (out to 3.75 from the tangent
+/// cylinder's axis, 1.75 from the inset's, whose axes are 6 apart) stay 0.5 apart, so each
+/// adds what it adds alone: the volume is the operand's plus both chamfers' alone, to 1e-9.
+/// (This was asserted refused, `NoRoom`, while the blend refused any overflow beside a blend
+/// that adds material; each chamfer alone built, as it still does.)
 #[test]
-fn tangent_cliff_still_checks_a_separate_concave_blend() {
+fn tangent_cliff_and_a_separate_concave_blend_build_together() {
     use solidcore_ops::blend::blend_with;
     use solidcore_ops::{make_box, make_cylinder, pick};
     session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
@@ -5638,14 +5670,22 @@ fn tangent_cliff_still_checks_a_separate_concave_blend() {
             BlendOptions::default(),
         )
     };
+    let before = body.volume(1e-10).unwrap();
+    let mut alone = 0.0;
     for point in points {
         let copy = body.copy().unwrap();
         let pick = pick::edges(&copy, &[point], 1e-4).unwrap().unwrap();
         apply(&copy, &pick).unwrap();
         copy.check_solid().unwrap();
+        alone += copy.volume(1e-10).unwrap() - before;
     }
-    let error = apply(&body, &picks).unwrap_err();
-    assert_eq!(error, solidcore_ops::Error::NoRoom);
+    apply(&body, &picks).unwrap();
+    body.check_solid().unwrap();
+    let both = body.volume(1e-10).unwrap() - before;
+    assert!(
+        (both - alone).abs() <= 1e-9 * before,
+        "together {both}, alone {alone}"
+    );
 }
 
 /// The exact cone, the original tangent walls and the upper rail survive clipping.

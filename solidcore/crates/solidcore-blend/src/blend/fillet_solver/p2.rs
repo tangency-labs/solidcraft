@@ -2233,7 +2233,13 @@ impl FilletSolver {
 
         // extend angle span when requested - limit extent to 360 degrees
         let mut extend_flag = false;
-        let extension_angle = (360.0 - angle_span) / 4.0;
+        // Not upstream (#32020): half of what is left where the blend runs on to the blend that
+        // faces it, so each reaches the middle of the gap between them
+        let extension_angle = if s.extend_to_facing_end {
+            (360.0 - angle_span) / 2.0
+        } else {
+            (360.0 - angle_span) / 4.0
+        };
         if angle_span < 350.0 {
             if s.extend_after {
                 angle_span += extension_angle;
@@ -2846,6 +2852,7 @@ impl FilletSolver {
                     .ok_or_else(|| invalid("more solution values than user doubles"))?;
                 *slot = sol_at(x, i)?;
             }
+            ops.solver_mut().stamp_station_ratio(k, tsect)?;
         }
         Ok(sol.found)
     }
@@ -3106,6 +3113,7 @@ impl FilletSolver {
                 *slot = sol_at(x, i)?;
             }
         }
+        ops.solver_mut().stamp_station_ratio(k, tsect)?;
         Ok(Some(edgeuse_parameter))
     }
 

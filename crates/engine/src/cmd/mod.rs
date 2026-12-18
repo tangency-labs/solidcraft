@@ -94,9 +94,11 @@ mod face_dxf;
 mod fastener_rationalize;
 mod features;
 mod features_more;
+mod help_text;
 mod hole_stacks;
 mod holes;
 mod join_pieces;
+mod living_hinge;
 mod loft_handles;
 mod tab_slot;
 mod thread_engagement;
@@ -230,7 +232,7 @@ pub use joints::reach_preview;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use motion::drives_solved;
-pub use parameters::parameter_completions;
+pub use parameters::{completion_catalog, completion_rank, completion_word, parameter_completions};
 pub use parts::part_length_label;
 pub use shaft_spline::SplineArc;
 pub use shaft_spline::SplineCircle;
@@ -288,6 +290,7 @@ pub mod frame;
 mod frame_end_cap;
 mod frame_end_plate;
 mod frame_gusset;
+mod frame_joint_plate;
 mod frame_rotate_member;
 mod free_occurrences;
 mod gear_profile;
@@ -295,6 +298,7 @@ mod gears;
 mod generator;
 mod hole_callout;
 pub(crate) mod inspect;
+mod intended_contacts;
 pub(crate) mod interference;
 pub(crate) mod joints;
 mod libraries;
@@ -318,6 +322,7 @@ pub(crate) mod motion;
 mod motion_simulate;
 pub mod motion_warm;
 mod named_selection;
+mod net_edits;
 mod notes;
 #[cfg(test)]
 mod open_kept_tests;
@@ -920,10 +925,12 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(features_more::COMMANDS.iter());
     v.extend(family("cam"));
     v.extend(cell_grid::COMMANDS.iter());
+    v.extend(living_hinge::COMMANDS.iter());
     v.extend(tab_slot::COMMANDS.iter());
     v.extend(mesh::COMMANDS.iter());
     v.extend(construct_auto::COMMANDS.iter());
     v.extend(control_net::COMMANDS.iter());
+    v.extend(net_edits::COMMANDS.iter());
     v.extend(plugin::COMMANDS.iter());
     v.extend(plugin_storage::COMMANDS.iter());
     v.extend(construct::COMMANDS.iter());
@@ -934,6 +941,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(frame_end_cap::COMMANDS.iter());
     v.extend(frame_end_plate::COMMANDS.iter());
     v.extend(frame_gusset::COMMANDS.iter());
+    v.extend(frame_joint_plate::COMMANDS.iter());
     v.extend(frame_rotate_member::COMMANDS.iter());
     v.extend(weld::COMMANDS.iter());
     v.extend(weld_export::COMMANDS.iter());
@@ -950,6 +958,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(holes::COMMANDS.iter());
     v.extend(machinability::COMMANDS.iter());
     v.extend(fastener_rationalize::COMMANDS.iter());
+    v.extend(intended_contacts::COMMANDS.iter());
     v.extend(socket_reach::COMMANDS.iter());
     v.extend(sweep_clearance::COMMANDS.iter());
     v.extend(tolerance_stack::COMMANDS.iter());
@@ -1183,6 +1192,7 @@ pub(super) fn pattern_distance_param(p: &Value, key: &str, cmd: &str) -> Result<
         Some(value) => value
             .as_str()
             .and_then(solidcraft_sketch::PatternDistance::from_word)
+            .filter(|d| *d != solidcraft_sketch::PatternDistance::CountTotal)
             .ok_or_else(|| crate::params::bad(cmd, format!("`{key}` must be count_spacing, count_extent, spacing_extent or count_list"))),
     }
 }
