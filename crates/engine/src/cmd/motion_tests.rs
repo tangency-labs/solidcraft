@@ -5912,7 +5912,7 @@ fn a_cable_body_follows_its_route_as_the_hinge_turns_and_keeps_its_length() {
     assert!((longer - std::f64::consts::PI * 4.0 * 72.2).abs() < 0.01 * tube, "volume {longer} after the edit");
     // Saved and opened again, the body is rebuilt the same.
     let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
-    assert!(reopened.features.iter().any(|f| matches!(f.kind, solidcraft_doc::FeatureKind::CableBody { route } if route == id)));
+    assert!(reopened.features.iter().any(|f| matches!(f.kind, solidcraft_doc::FeatureKind::CableBody { route, .. } if route == id)));
 }
 
 #[test]
@@ -5981,7 +5981,7 @@ fn a_cable_body_without_lengths_rounds_its_corners_and_refuses_a_sharp_one() {
         Err(e) => e.to_string(),
         Ok(_) => s.doc.features.last().and_then(|f| s.model.result(f.id)).and_then(|r| r.error.as_ref().map(ToString::to_string)).unwrap_or_default(),
     };
-    assert!(error.contains("anchor 2") && error.contains("without rounding"), "{error}");
+    assert!(error.contains("anchor 2") && error.contains("without rounding") && error.contains("corner_radius"), "{error}");
     let made = run(&mut s, "route.create", json!({"name": "Round", "anchors": anchors(true), "od": 3}));
     run(&mut s, "route.body", json!({"route": made["route"], "body_name": "Cable"}));
     // Two 22 mm straights and an R8 quarter circle: 44 + 4π mm of a 3 mm tube.
@@ -5989,6 +5989,43 @@ fn a_cable_body_without_lengths_rounds_its_corners_and_refuses_a_sharp_one() {
     let tube = std::f64::consts::PI * 1.5 * 1.5 * length;
     let (volume, _) = cable_measure(&s);
     assert!((volume - tube).abs() < 1e-3 * tube, "volume {volume} against {tube}");
+}
+
+#[test]
+fn a_cable_body_rounds_a_sharp_routes_corners_at_its_corner_radius() {
+    let mut s = lid();
+    // The sharp route of the test above, 30 mm in X then 30 mm in Y: the body rounds its turn at
+    // R8 without the route changing, the same 44 + 4π mm of 3 mm tube as the rounded route.
+    let anchors = json!([
+        {"occurrence": "Base", "point": [-20, -50, -6]},
+        {"occurrence": "Base", "point": [10, -50, -6]},
+        {"occurrence": "Base", "point": [10, -20, -6]}
+    ]);
+    let made = run(&mut s, "route.create", json!({"name": "Sharp", "anchors": anchors, "od": 3}));
+    let before = serde_json::to_value(&s.doc.cable_routes[0]).unwrap();
+    let body = run(&mut s, "route.body", json!({"route": made["route"], "body_name": "Cable", "corner_radius": 8}));
+    assert_eq!(body["warning"], Value::Null, "{body}");
+    assert_eq!(serde_json::to_value(&s.doc.cable_routes[0]).unwrap(), before);
+    let tube = |length: f64| std::f64::consts::PI * 1.5 * 1.5 * length;
+    let (volume, _) = cable_measure(&s);
+    let want = tube(44.0 + 4.0 * std::f64::consts::PI);
+    assert!((volume - want).abs() < 1e-3 * want, "volume {volume} against {want}");
+    // R40 takes more than the 30 mm spans hold: the corner is rounded at the 30 mm that fits, a
+    // quarter circle with no straight left (15π mm), and the warning names it.
+    let feature = s.doc.features.last().map(|f| f.id.to_string()).unwrap();
+    run(&mut s, "timeline.delete", json!({"feature": feature}));
+    let body = run(&mut s, "route.body", json!({"route": made["route"], "body_name": "Cable", "corner_radius": 40}));
+    let warning = body["warning"].as_str().unwrap_or_default();
+    assert!(warning.contains("anchor 2 at 30.00 mm"), "{body}");
+    let (volume, _) = cable_measure(&s);
+    let want = tube(15.0 * std::f64::consts::PI);
+    assert!((volume - want).abs() < 1e-3 * want, "volume {volume} against {want}");
+    // Not a radius, and not for a route whose body is its cable's solved shape.
+    let e = s.execute("route.body", &json!({"route": made["route"], "corner_radius": 0})).unwrap_err().to_string();
+    assert!(e.contains("corner_radius"), "{e}");
+    run(&mut s, "route.edit", json!({"route": made["route"], "lengths": [31, 31]}));
+    let e = s.execute("route.body", &json!({"route": made["route"], "corner_radius": 8})).unwrap_err().to_string();
+    assert!(e.contains("lengths"), "{e}");
 }
 
 #[test]
