@@ -1,8 +1,9 @@
 use serde_json::{Value, json};
+use solidcraft_engine::doc::display_units::{AlternatePlacement, AlternateUnit};
 use solidcraft_engine::doc::drawing::view::{MAX_VIEW_NAME_BYTES, SetBy, ViewKind};
 use solidcraft_engine::doc::drawing::{
     Drawing, MAX_DPI, MAX_NAME_BYTES, MIN_DPI, Sheet,
-    dimension::DimensionKind,
+    dimension::{DimensionKind, SecondUnit},
     length_format::{DEFAULT_DENOMINATOR, DENOMINATORS, LengthFormat},
     measure::{LinearDirection, Reading},
 };
@@ -711,6 +712,19 @@ pub(super) struct DimensionEdit {
     /// Its first end's style and its second's, each 0 for its sheet's, else one past its place in
     /// `EndStyle::ALL`.
     ends: [usize; 2],
+    /// Its second unit (#22084): 0 the drawing's, 1 none, else one of [`SECOND_UNITS`] two past its
+    /// place.
+    second: usize,
+}
+
+/// A dimension's own second unit as the editor lists it ([`DimensionEdit::second`]). A unit the
+/// panel doesn't offer reads as the drawing's, and is kept unless another is picked.
+fn second_choice(own: Option<&SecondUnit>) -> usize {
+    match own {
+        None => 0,
+        Some(SecondUnit::None) => 1,
+        Some(SecondUnit::Unit(unit)) => SECOND_UNITS.iter().position(|(name, _)| *name == unit.unit).map_or(0, |at| at + 2),
+    }
 }
 
 /// What a list calls each way dimension lines and leaders can end, in the order of `EndStyle::ALL`.
@@ -777,9 +791,10 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
         };
         let text = item.override_text.clone().unwrap_or_default();
         let ends = [item.first_end, item.second_end].map(ends_choice);
-        Some((kind, item.offset_mm, usize::from(item.decimals), reading_choice(&item.kind), text, ends, ends_shown(&item.kind)))
+        let second = (second_choice(item.alternate_unit.as_ref()), drawing.alternate_unit.as_ref().map(|unit| unit.place));
+        Some((kind, item.offset_mm, usize::from(item.decimals), reading_choice(&item.kind), text, ends, ends_shown(&item.kind), second))
     });
-    let Some((kind, offset, decimals, reading, text, ends, ends_shown)) = placed else {
+    let Some((kind, offset, decimals, reading, text, ends, ends_shown, (second, drawings_place))) = placed else {
         return super::inset(ui, |ui| ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked());
     };
     let mut edit = app.drawing_workspace.dimension_edit.take().filter(|edit| edit.dimension == selected).unwrap_or_else(|| DimensionEdit {
@@ -789,6 +804,7 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
         reading: reading.unwrap_or(0),
         text: text.clone(),
         ends,
+        second,
     });
     let (cancel, apply, ok) = super::inset(ui, |ui| {
         ui.add_enabled_ui(false, |ui| {
@@ -809,6 +825,10 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
         edit.decimals = edit.decimals.min(labels.len() - 1);
         ui_kit::choice_row(ui, tr!("ui.drawing_panel.decimals"), "drawing:dimension:decimals", &mut edit.decimals, &labels);
         ui_kit::text_row(ui, tr!("ui.drawing_panel.text"), &mut edit.text, solidcraft_engine::doc::drawing::dimension::VALUE_TOKEN);
+        if kind != 2 {
+            let seconds = [tr!("ui.drawing_panel.as_drawing"), tr!("ui.drawing_panel.none"), SECOND_UNITS[0].0, SECOND_UNITS[1].0];
+            ui_kit::choice_row(ui, tr!("ui.drawing_panel.second_unit"), "drawing:dimension:second_unit", &mut edit.second, &seconds);
+        }
         let mut ends_labels = vec![tr!("ui.drawing_panel.as_sheet")];
         ends_labels.extend(end_style_labels());
         let rows = [
@@ -847,6 +867,16 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
     let typed = edit.text.trim();
     if typed != text {
         set.insert("override_text".into(), if typed.is_empty() { Value::Null } else { json!(typed) });
+    }
+    if edit.second != second {
+        let own = match edit.second {
+            0 => json!("drawing"),
+            1 => json!("none"),
+            at => SECOND_UNITS
+                .get(at - 2)
+                .map_or_else(|| json!("drawing"), |unit| second_unit_record(*unit, drawings_place.unwrap_or(AlternatePlacement::Brackets))),
+        };
+        set.insert("alternate_unit".into(), own);
     }
     for ((key, picked), now) in ["first_end", "second_end"].into_iter().zip(edit.ends).zip(ends) {
         if picked != now {
@@ -1394,6 +1424,53 @@ fn length_format_fields(app: &mut SolveApp, ui: &mut egui::Ui, drawing: &Drawing
         }
     }
     settings_note(ui, "ui.drawing_settings.length_format_help");
+    second_unit_fields(app, ui, drawing);
+}
+
+/// The second units the panels offer (#22084), each with the decimals it starts with: three for an
+/// inch keeps about a hundredth of a millimetre, one for a millimetre about a thousandth of an inch.
+const SECOND_UNITS: [(&str, u8); 2] = [("in", 3), ("mm", 1)];
+
+/// `unit` (one of [`SECOND_UNITS`]) as `drawing.set` and `drawing.dimension.edit` take it, at its
+/// starting decimals and `place`.
+fn second_unit_record(unit: (&str, u8), place: AlternatePlacement) -> Value {
+    json!(AlternateUnit { unit: unit.0.into(), decimals: unit.1, place })
+}
+
+/// The second unit the drawing's dimensions show (#22084): none, inches or millimetres, then its
+/// decimals and whether it goes after the first value or under it. `drawing.set`, one undo step.
+fn second_unit_fields(app: &mut SolveApp, ui: &mut egui::Ui, drawing: &Drawing) {
+    let now = drawing.alternate_unit.as_ref();
+    let current = now.and_then(|unit| SECOND_UNITS.iter().position(|(name, _)| *name == unit.unit)).map_or(0, |at| at + 1);
+    let mut chosen = current;
+    let units = [tr!("ui.drawing_panel.none"), SECOND_UNITS[0].0, SECOND_UNITS[1].0];
+    ui_kit::choice_row(ui, tr!("ui.drawing_panel.second_unit"), "drawing:settings:second_unit", &mut chosen, &units);
+    if chosen != current {
+        let place = now.map_or(AlternatePlacement::Brackets, |unit| unit.place);
+        let record = chosen.checked_sub(1).and_then(|at| SECOND_UNITS.get(at)).map_or(Value::Null, |unit| second_unit_record(*unit, place));
+        change_drawing(app, "alternate_unit", record);
+        return;
+    }
+    let Some(unit) = now else { return };
+    let labels = ["0", "1", "2", "3", "4", "5", "6", "7", "8"];
+    let mut decimals = usize::from(unit.decimals).min(labels.len() - 1);
+    let before = decimals;
+    ui_kit::choice_row(ui, tr!("ui.drawing_panel.decimals"), "drawing:settings:second_decimals", &mut decimals, &labels);
+    let mut below = usize::from(unit.place == AlternatePlacement::Below);
+    let moved = ui_kit::row(ui, tr!("ui.drawing_panel.second_unit_place"), |ui| {
+        ui_kit::segmented(
+            ui,
+            &mut below,
+            &[tr!("ui.drawing_panel.second_unit_after"), tr!("ui.drawing_panel.second_unit_below")],
+            ui_kit::Segments { workspace_accent: true, ..Default::default() },
+        )
+    });
+    if decimals != before || moved {
+        let place = if below == 1 { AlternatePlacement::Below } else { AlternatePlacement::Brackets };
+        let decimals = u8::try_from(decimals).unwrap_or(unit.decimals);
+        change_drawing(app, "alternate_unit", json!(AlternateUnit { unit: unit.unit.clone(), decimals, place }));
+    }
+    settings_note(ui, "ui.drawing_settings.second_unit_help");
 }
 
 /// Whether the drawing's views draw tangent edges unless a view chooses: the drawing's own setting,
