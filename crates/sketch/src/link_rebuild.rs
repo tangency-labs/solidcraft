@@ -622,11 +622,25 @@ impl Sketch {
             .collect();
         let named = if link.fresh_ends.len() == pieces.len() { named_ends(&pieces, &link.fresh_ends) } else { BTreeMap::new() };
         let fresh: BTreeMap<(String, u32, u32), usize> = end_keys(&named, &|p| lay.pts.get(p).copied()).into_iter().map(|(p, k)| (k, p)).collect();
+        // Two ends of one edge keep the way they run from one to the other, as the sketch holds them:
+        // their ranks alone turn over where both are at one `x` but for rounding.
+        let mut turned: BTreeSet<&str> = BTreeSet::new();
+        for first in link.end_edges.iter().filter(|e| e.of == 2 && e.rank == 0) {
+            let Some(second) = link.end_edges.iter().find(|e| e.of == 2 && e.rank == 1 && e.edge == first.edge) else { continue };
+            let was = |id: &str| self.points.iter().position(|q| q.id == id).and_then(|p| self.point(p));
+            let is = |rank: u32| fresh.get(&(first.edge.clone(), rank, 2)).and_then(|j| lay.pts.get(*j).copied());
+            if let (Some(a), Some(b), Some(c), Some(d)) = (was(&first.point), was(&second.point), is(0), is(1))
+                && cad_geom::vec_geom::runs_against(a, b, c, d)
+            {
+                turned.insert(first.edge.as_str());
+            }
+        }
         let mut proved = BTreeMap::new();
         let mut unproved = BTreeSet::new();
         for end in &link.end_edges {
             let Some(k) = points.iter().position(|p| self.points.get(*p).is_some_and(|q| q.id == end.point)) else { continue };
-            match fresh.get(&(end.edge.clone(), end.rank, end.of)) {
+            let rank = if end.of == 2 && turned.contains(end.edge.as_str()) { 1_u32.saturating_sub(end.rank) } else { end.rank };
+            match fresh.get(&(end.edge.clone(), rank, end.of)) {
                 Some(j) => {
                     proved.insert(k, *j);
                 }

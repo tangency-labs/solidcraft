@@ -7809,9 +7809,19 @@ fn a_link_saved_without_its_ends_is_read_as_before() {
 #[test]
 fn a_tie_to_the_end_of_a_section_stays_put_when_its_edge_goes_away() {
     let mut s = tied_end_wall();
+    let before = run(&mut s, "sketch.inspect", json!({"sketch":"S3"}));
+    let id = before["id"].as_u64().unwrap();
+    let tie = before["constraints"][0]["id"].as_str().unwrap().to_string();
     run(&mut s, "timeline.suppress", json!({"feature": "Extrude2"}));
     let at = tied_line_start(&mut s);
     assert!((at[1] + 12.0).abs() < 1e-3, "the end's edge is gone: the line stays where it was, it does not jump to another end: {at:?}");
+    let ties = |s: &mut Session| run(s, "sketch.inspect", json!({"sketch":"S3"}))["constraints"].as_array().map_or(0, Vec::len);
+    assert_eq!(ties(&mut s), 0, "the coincidence with the lost end is dropped");
+    let warning = s.model.result(id).and_then(|r| r.warning.clone()).unwrap_or_default();
+    assert!(warning.contains(&tie) && warning.contains("removed 1 constraint"), "{warning}");
+    run(&mut s, "edit.undo", json!({}));
+    let at = tied_line_start(&mut s);
+    assert!(ties(&mut s) == 1 && (at[1] + 12.0).abs() < 1e-3, "undone, the tie is back: {at:?}");
 }
 
 #[test]
@@ -7845,4 +7855,65 @@ fn a_tie_to_the_end_of_a_section_follows_its_edge_when_the_end_moves() {
     run(&mut s, "parameters.change", json!({"name":"gz","expression":"11.95 mm"}));
     let at = tied_line_start(&mut s);
     assert!((at[1] + 11.95).abs() < 1e-3, "and to 11.95: {at:?}");
+}
+
+/// A cylinder turned about X and cut by a plane at `ang` about that axis: the section's two sides
+/// are lines, and both ends of one rim lie on one edge, at the same sketch x but for rounding.
+/// A line of the section sketch is tied to the far end of the upper side.
+fn tied_rim(lean: Option<f64>) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"len","expression":"20 mm","unit":"mm"}));
+    run(&mut s, "parameters.add", json!({"name":"ang","expression":"15 deg","unit":"deg"}));
+    run(&mut s, "sketch.create", json!({"plane":"XZ","name":"profile"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[20,10]}));
+    run(&mut s, "sketch.dimension", json!({"entities":["l1"],"value":"len"}));
+    run(&mut s, "sketch.dimension", json!({"entities":["l2"],"value":10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch":"profile","axis":"x","angle":"360 deg","body_name":"turned"}));
+    if let Some(lean) = lean {
+        run(&mut s, "solid.move", json!({"bodies":["turned"],"axis":[0,1,0],"origin":[0,0,0],"angle":lean}));
+        run(&mut s, "parameters.change", json!({"name":"ang","expression":"0 deg"}));
+    }
+    run(&mut s, "construct.plane.at_angle", json!({"base":"XZ","axis":"X","angle":"ang","name":"cut"}));
+    run(&mut s, "sketch.create", json!({"plane":"cut","name":"S3"}));
+    run(&mut s, "sketch.intersect", json!({"refs":[{"face":[10,0,10],"body":"turned"}],"construction":false}));
+    run(&mut s, "sketch.line", json!({"points":[[24,15],[30,18]],"connect":false}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a":"l3.start","b":"l1.end"}));
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+#[test]
+fn a_tie_to_one_end_of_a_rim_keeps_its_side_of_the_sketch() {
+    for (name, to, x) in [
+        ("len", "20.2 mm", 20.2),
+        ("len", "20.7 mm", 20.7),
+        ("len", "23.1 mm", 23.1),
+        ("len", "45 mm", 45.0),
+        ("ang", "-15 deg", 20.0),
+        ("ang", "165 deg", 20.0),
+    ] {
+        let mut s = tied_rim(None);
+        assert_eq!(tied_line_start(&mut s).map(f64::round), [20.0, 10.0]);
+        run(&mut s, "parameters.change", json!({"name":name,"expression":to}));
+        let at = tied_line_start(&mut s);
+        assert!((at[0] - x).abs() < 1e-3 && (at[1] - 10.0).abs() < 1e-3, "{name} {to}: {at:?}");
+        let r = run(&mut s, "sketch.inspect", json!({"sketch":"S3"}));
+        assert_eq!(r["constraints"].as_array().map(Vec::len), Some(1), "{name} {to}");
+    }
+}
+
+#[test]
+fn a_rim_leaning_a_hair_keeps_its_ends_in_order_when_it_grows() {
+    // The two ends of the rim are apart along `x` by a real lean: 30 nm, and 1 pm, where the gap
+    // rounds to one side of 1 pm at one length and to the other side at another.
+    for lean in [1.5e-6_f64, -1.5e-6, 5e-11, -5e-11].map(f64::to_degrees) {
+        let mut s = tied_rim(Some(lean));
+        let side = tied_line_start(&mut s)[1].round();
+        for len in [20.2, 20.7, 23.1, 32.0, 45.0, 70.0, 20.0] {
+            run(&mut s, "parameters.change", json!({"name":"len","expression":format!("{len} mm")}));
+            let at = tied_line_start(&mut s);
+            assert!((at[0] - len).abs() < 1e-3 && (at[1] - side).abs() < 1e-3, "lean {lean}, len {len}: {side} {at:?}");
+        }
+    }
 }

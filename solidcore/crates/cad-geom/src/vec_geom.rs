@@ -275,6 +275,13 @@ pub fn nearest_on_polylines(lines: &[Vec<Vec2>], to: Vec2) -> Option<Vec2> {
     best.map(|(_, foot)| foot)
 }
 
+/// Whether the way from `c` to `d` runs against the way from `a` to `b`: more than a right angle
+/// apart. False where either pair is one point.
+#[must_use]
+pub fn runs_against(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
+    (b - a).dot(d - c) < 0.0
+}
+
 /// Runs of a polyline outside a rectangle given by its corners in order, with
 /// `gap` extra space on all sides. The boundary itself can be drawn. An empty
 /// rectangle or one with a side too short to give a direction cuts nothing.

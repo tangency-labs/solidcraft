@@ -414,7 +414,8 @@ pub struct Link {
 /// `edge`, the `rank`-th (by place in the sketch, `x` then `y`) of the `of` ends of the section
 /// that lie on edges of that name. An end is found again only as the end with this same name,
 /// rank and count: two ends that lie on edges of one name (the two sides of a tube) are told
-/// apart by their place, and a count that changed leaves every one of them unproved.
+/// apart by their place, two of them then by the way they run from one to the other, and a count
+/// that changed leaves every one of them unproved.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EndEdge {
