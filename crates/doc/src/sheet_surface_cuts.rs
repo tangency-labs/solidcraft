@@ -2211,6 +2211,54 @@ fn holders(sk: &SurfaceSheet, p: usize) -> Vec<Vec2> {
     out
 }
 
+/// A crossing cut's shadow is what it takes in the flat. A wall that lands exactly on a panel's
+/// face merges with it, so the shadow includes that panel even though the panel is still there
+/// (#34075). Drop the material both of the panel's faces still show. A bend the shadow squared
+/// through is not a panel face, and stays. A panel the shadow only shares an edge with is left
+/// alone: cutting it out would rewrite the shadow's loops.
+#[allow(clippy::too_many_arguments)]
+fn without_surviving_panels(
+    sk: &SurfaceSheet,
+    dev: &Development,
+    frames: &[Option<Rigid3>],
+    now: &Body,
+    qb: &Query,
+    through: &[Region2],
+    t: f64,
+    tol: f64,
+) -> std::result::Result<Vec<Region2>, String> {
+    let mut keep = Vec::new();
+    for (p, panel) in sk.sheet.panels.iter().enumerate() {
+        if !matches!(panel.surface, Surface::Plane) {
+            continue;
+        }
+        let Some(Some(frame)) = frames.get(p) else { continue };
+        let Some(place) = dev.placements.get(p).copied().flatten() else { continue };
+        let after = on_panel(now, qb, frame, t, std::slice::from_ref(&panel.region), tol, tol, None).map_err(|e| e.to_string())?;
+        let seen = if after.near.is_empty() {
+            after.far
+        } else if after.far.is_empty() {
+            after.near
+        } else {
+            planar_regions_boolean(&after.near, &after.far, BoolOp::Intersect, tol).map_err(|e| e.to_string())?
+        };
+        let seen = union(seen, tol).map_err(|e| e.to_string())?;
+        let slack = tol * 10.0 * perimeter(&seen).max(1.0);
+        if area(&seen) <= slack {
+            continue;
+        }
+        let flat: Vec<Region2> = seen.iter().map(|r| place.region(r)).collect();
+        let overlap = planar_regions_boolean(through, &flat, BoolOp::Intersect, tol).map_err(|e| e.to_string())?;
+        if area(&overlap) > slack {
+            keep.extend(flat);
+        }
+    }
+    if keep.is_empty() {
+        return Ok(through.to_vec());
+    }
+    planar_regions_boolean(through, &keep, BoolOp::Cut, tol).map_err(|e| e.to_string())
+}
+
 /// The sheet `sk` with what its body lost between `was` and `now` read onto its flat panels: what
 /// went through is out of their outlines, and their recesses are the floors `now` has in them.
 /// Reading a cut, `walls` are the faces of `now` it made, and where a panel's walls are not
@@ -2309,6 +2357,10 @@ fn onto_panels(
             }
             touched.extend(reach.iter().copied());
             let through = shadow(now, &qb, &folded, &group, &names(sk, &pieces, &reach), 0.0, tol, sag)?;
+            // A wall that lands on a panel's face merges with it, so the shadow includes that
+            // panel even though the panel is still there (#34075). The bend the shadow squared
+            // through is not a panel face, and stays.
+            let through = without_surviving_panels(sk, &dev, &frames, now, &qb, &through, t, tol)?;
             // Each region is kept in the chart of the panel where it lies (see `holder`).
             for r in &through {
                 let anchor = holder(&pieces, r).ok_or("leaves no panel of the sheet any material: not supported yet")?;
