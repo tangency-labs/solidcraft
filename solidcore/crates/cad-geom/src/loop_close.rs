@@ -7,6 +7,7 @@
 //! | Function | What it gives |
 //! |---|---|
 //! | [`close_chains`] | the closed loops of some open chains, and where their ends landed on the boundary |
+//! | [`orient_open_chain`] | a chain turned to have the cut's hole on its left, and a point of the hole beside it |
 //!
 //! The boundary is walked in one direction: an outer loop anticlockwise, a hole clockwise, which
 //! is the way that keeps the material on the left. A chain has the cut's hole on its left, so
@@ -322,6 +323,98 @@ pub fn close_chains(
     })
 }
 
+/// Why [`orient_open_chain`] refuses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrientRefused {
+    /// The chain has no segment.
+    NoChain,
+    /// No step moved a point of the walls far enough, or none ended clear of the chain and of its
+    /// ends: there is no point of the hole to tell the side by.
+    NoProbe,
+    /// The probe point lies on the chain's own line: it tells no side.
+    NoSide,
+}
+
+impl std::fmt::Display for OrientRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NoChain => "the chain has no segment",
+            Self::NoProbe => "no point of the hole lies clear of the chain",
+            Self::NoSide => "the chain's side of the hole cannot be told",
+        })
+    }
+}
+
+impl std::error::Error for OrientRefused {}
+
+/// Turn `segs`, an open chain, so that the hole lies on its left (as an anticlockwise loop has its
+/// inside), and give a point of the hole beside it, the chain's probe point for [`close_chains`].
+///
+/// `steps` are points of the chain's walls and where a step of `step` along the wall's normal into
+/// the hole puts them, both read in the chart the chain is drawn in: `[from, to]`. A step that
+/// moved its point by no more than a thousandth of `step` is left out. Of the others the probe is
+/// the `to` farthest clear of the chain and of its two ends, the first of equals, and it must be
+/// clear of them by more than a thousandth of `step`. The side the probe lies on is read from the
+/// chain's nearest segment: the turn from a short chord of it, round its closest point, to the
+/// probe. The chain is reversed, segment order and each segment, when that turn is clockwise.
+///
+/// # Errors
+/// [`OrientRefused`]: a chain with no segment, no step that gives a probe clear of the chain, or a
+/// probe on the line of the chain's nearest chord.
+pub fn orient_open_chain(
+    segs: &mut Vec<Seg2>,
+    steps: &[[Vec2; 2]],
+    step: f64,
+) -> Result<Vec2, OrientRefused> {
+    let (Some(end0), Some(end1)) = (segs.first().map(Seg2::start), segs.last().map(Seg2::end))
+    else {
+        return Err(OrientRefused::NoChain);
+    };
+    let least = step * 1e-3;
+    let mut best: Option<(f64, Vec2)> = None;
+    for &[from, to] in steps {
+        let moved = from.dist(to);
+        if moved.is_nan() || moved <= least {
+            continue;
+        }
+        let clear = segs
+            .iter()
+            .map(|s| s.point_at(s.closest_param(to).clamp(0.0, 1.0)).dist(to))
+            .fold(f64::INFINITY, f64::min);
+        let score = clear.min(end0.dist(to)).min(end1.dist(to));
+        if best.is_none_or(|(m, _)| score > m) {
+            best = Some((score, to));
+        }
+    }
+    let Some((score, probe)) = best.filter(|(m, _)| *m > least) else {
+        return Err(OrientRefused::NoProbe);
+    };
+    let nearest = segs
+        .iter()
+        .map(|s| (s, s.closest_param(probe).clamp(0.0, 1.0)))
+        .min_by(|(s, t), (z, u)| {
+            s.point_at(*t)
+                .dist(probe)
+                .total_cmp(&z.point_at(*u).dist(probe))
+        });
+    let Some((s, t)) = nearest else {
+        return Err(OrientRefused::NoChain);
+    };
+    let turn = Loop2::polygon(&[
+        s.point_at((t - 1e-3).max(0.0)),
+        s.point_at((t + 1e-3).min(1.0)),
+        probe,
+    ])
+    .signed_area();
+    if turn.abs() <= score * 1e-12 {
+        return Err(OrientRefused::NoSide);
+    }
+    if turn < 0.0 {
+        *segs = segs.iter().rev().map(Seg2::reversed).collect();
+    }
+    Ok(probe)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -544,6 +637,105 @@ mod tests {
         assert_eq!(
             close_chains(&[a, b], &sheet(false), 1e-3),
             Err(ChainsRefused::EndFollowsEnd)
+        );
+    }
+
+    /// A step of a chain's wall: the point, and where a step along the wall's normal puts it.
+    fn step_into(from: (f64, f64), to: (f64, f64)) -> [Vec2; 2] {
+        [pt(from.0, from.1), pt(to.0, to.1)]
+    }
+
+    /// A chain with the hole on its left is kept as it is, and gives the probe; the same chain
+    /// with the hole on its right is turned round, segments reversed in order and each.
+    #[test]
+    fn a_chain_is_turned_to_have_the_hole_on_its_left() {
+        let along = lines(&[(0.0, 0.0), (10.0, 0.0)]);
+        // The hole above the line, on the left of a chain running to +x.
+        let above = [step_into((5.0, 0.0), (5.0, 0.05))];
+        let mut kept = along.clone();
+        let probe = orient_open_chain(&mut kept, &above, 0.05).unwrap();
+        assert_eq!(kept, along);
+        assert!(probe.dist(pt(5.0, 0.05)) < 1e-12, "{probe:?}");
+        // The hole below it: on the right.
+        let below = [step_into((5.0, 0.0), (5.0, -0.05))];
+        let mut turned = along.clone();
+        let probe = orient_open_chain(&mut turned, &below, 0.05).unwrap();
+        assert!(probe.dist(pt(5.0, -0.05)) < 1e-12, "{probe:?}");
+        assert_eq!(turned, lines(&[(10.0, 0.0), (0.0, 0.0)]));
+        // Two segments: reversed in order too.
+        let mut bent = lines(&[(0.0, 0.0), (5.0, 0.0), (5.0, 5.0)]);
+        orient_open_chain(&mut bent, &[step_into((5.0, 2.0), (5.05, 2.0))], 0.05).unwrap();
+        assert_eq!(bent, lines(&[(5.0, 5.0), (5.0, 0.0), (0.0, 0.0)]));
+    }
+
+    /// Of several steps the probe is the one farthest clear of the chain and of its ends; steps
+    /// that moved their point by next to nothing are left out.
+    #[test]
+    fn the_probe_is_the_point_farthest_clear_of_the_chain_and_its_ends() {
+        let mut chain = lines(&[(0.0, 0.0), (10.0, 0.0)]);
+        let steps = [
+            step_into((5.0, 0.0), (5.0, 0.05)),
+            step_into((5.0, 0.0), (5.0, 0.2)),
+            // Clear of the line but close to the end at (10, 0).
+            step_into((9.9, 0.0), (9.9, 0.1)),
+            // Did not move.
+            step_into((3.0, 0.0), (3.0, 0.0)),
+        ];
+        let probe = orient_open_chain(&mut chain, &steps, 0.05).unwrap();
+        assert!(probe.dist(pt(5.0, 0.2)) < 1e-12, "{probe:?}");
+    }
+
+    /// No chain, no step, a step that did not move, or a probe on the chain: no probe, no side.
+    #[test]
+    fn a_chain_with_no_clear_probe_is_refused() {
+        let mut none: Vec<Seg2> = Vec::new();
+        assert_eq!(
+            orient_open_chain(&mut none, &[step_into((1.0, 0.0), (1.0, 1.0))], 0.05),
+            Err(OrientRefused::NoChain)
+        );
+        let mut line = lines(&[(0.0, 0.0), (10.0, 0.0)]);
+        assert_eq!(
+            orient_open_chain(&mut line, &[], 0.05),
+            Err(OrientRefused::NoProbe)
+        );
+        let unmoved = [step_into((5.0, 0.0), (5.0, 0.0))];
+        assert_eq!(
+            orient_open_chain(&mut line, &unmoved, 0.05),
+            Err(OrientRefused::NoProbe)
+        );
+        // The step runs along the chain: the probe is on it.
+        let along = [step_into((5.0, 0.0), (6.0, 0.0))];
+        assert_eq!(
+            orient_open_chain(&mut line, &along, 0.05),
+            Err(OrientRefused::NoProbe)
+        );
+        assert_eq!(line, lines(&[(0.0, 0.0), (10.0, 0.0)]));
+    }
+
+    /// An end of a curved chain off the boundary gets a line onto it, the curve kept: a quarter
+    /// disc of radius 1 centred 0.002 above the edge.
+    #[test]
+    fn an_arc_end_off_the_boundary_gets_a_line_to_it() {
+        let mut segs = vec![Seg2::Arc {
+            center: pt(5.0, 0.002),
+            radius: 1.0,
+            start: 0.0,
+            sweep: std::f64::consts::FRAC_PI_2,
+        }];
+        segs.extend(lines(&[(5.0, 1.002), (4.0, 1.002), (4.0, 0.0)]));
+        let arc_notch = OpenChain {
+            segs,
+            probe: pt(4.5, 0.5),
+        };
+        let closed = close_chains(std::slice::from_ref(&arc_notch), &sheet(false), 0.01).unwrap();
+        assert_ends(&closed.ends, &[[(6.0, 0.0), (4.0, 0.0)]]);
+        let l = &closed.loops[0];
+        // The line onto the edge, the arc, two lines, then the edge back.
+        assert_eq!(l.segs.len(), 5);
+        assert!(
+            (area(l) - (1.0 + std::f64::consts::FRAC_PI_4)).abs() < 1e-2,
+            "{}",
+            area(l)
         );
     }
 }

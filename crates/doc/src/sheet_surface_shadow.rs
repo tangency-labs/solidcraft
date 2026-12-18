@@ -26,11 +26,11 @@
 //! whose shapes in the flat overlap.
 
 use cad_geom::det::DetMath;
-use cad_geom::loop_close::{OpenChain, close_chains};
-use cad_geom::vector::angle_between;
+use cad_geom::loop_close::{OpenChain, close_chains, orient_open_chain as orient_chain};
+use cad_geom::vector::square_or_parallel_to_any;
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeSet;
-use std::f64::consts::{FRAC_PI_2, PI, TAU};
+use std::f64::consts::{PI, TAU};
 
 use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
 use solidcraft_feature_sheet_metal::{Bent, Fold, Query, Rigid2, Rigid3, Surface, curve_through};
@@ -1011,19 +1011,16 @@ fn outline_distance(g: &Region2, p: Vec2) -> f64 {
 
 /// Whether every cut wall is aligned with at least one flat panel's normal (either square to
 /// it or parallel to it), distinguishing prism/extrude notches across bends from genuinely
-/// slanted 3D cuts across a bend edge.
+/// slanted 3D cuts across a bend edge. Each wall's direction (a plane's normal, a cylinder's
+/// axis) is tested by [`square_or_parallel_to_any`].
 fn walls_aligned(now: &Body, walls: &[usize], panel_normals: &[Vec3]) -> bool {
     // How far (radians) a direction may be off square or parallel to a panel's normal.
     const ALIGN_TOL: f64 = 1e-4;
     if panel_normals.is_empty() {
         return false;
     }
-    let aligned = |u: Vec3| {
-        panel_normals.iter().any(|pn| {
-            angle_between([u.x, u.y, u.z], [pn.x, pn.y, pn.z], 1e-24)
-                .is_some_and(|a| a <= ALIGN_TOL || a >= PI - ALIGN_TOL || (a - FRAC_PI_2).abs() <= ALIGN_TOL)
-        })
-    };
+    let normals: Vec<[f64; 3]> = panel_normals.iter().map(|n| [n.x, n.y, n.z]).collect();
+    let aligned = |u: Vec3| square_or_parallel_to_any([u.x, u.y, u.z], &normals, ALIGN_TOL);
     walls.iter().all(|&f| match face_surface(now, f) {
         Some(FaceSurface::Plane { normal, .. }) => aligned(normal.vec()),
         Some(FaceSurface::Cylinder { axis, .. }) => aligned(axis.vec()),
@@ -1270,10 +1267,10 @@ fn cycle_to_segs(
 }
 
 /// Orients an open chain of the outline so that the hole lies on its left, as a boundary loop
-/// run counter-clockwise has its material, and gives a point of the hole beside it: an interior
-/// point of the chain's walls moved a step into the hole, read in the flat, picking the probe
-/// farthest clear of the chain and its boundary ends (a wall square to the sheet moves the whole
-/// step).
+/// run counter-clockwise has its material, and gives a point of the hole beside it. The sheet's
+/// part is the steps: an interior point of the chain's walls moved a step into the hole along the
+/// wall's normal, both read in the flat (a wall square to the sheet moves the whole step). Which
+/// of them gives the probe, and the side it lies on, is [`orient_chain`]'s.
 fn orient_open_chain(
     r: &Reader,
     pieces: &[Piece],
@@ -1281,10 +1278,8 @@ fn orient_open_chain(
     segs: &mut Vec<Seg2>,
     broken: &dyn Fn() -> String,
 ) -> Result<Vec2, String> {
-    let Some(end0) = segs.first().map(Seg2::start) else { return Err(broken()) };
-    let Some(end1) = segs.last().map(Seg2::end) else { return Err(broken()) };
     let h = (r.step * 0.05).max(r.tol * 100.0).min(0.05);
-    let mut best: Option<(f64, Vec2)> = None;
+    let mut steps: Vec<[Vec2; 2]> = Vec::new();
     for &(k, _) in cycle {
         let Piece(pts, _, wall) = nth(pieces, k, "outline piece")?;
         let Some(f) = *wall else { continue };
@@ -1303,33 +1298,10 @@ fn orient_open_chain(
         for pt in interior {
             let Some((on, n)) = r.onto(f, pt, reach) else { continue };
             let (Some(from), Some(to)) = (r.slab.depth(on), r.slab.depth(on + n * h)) else { continue };
-            let moved = from.at.dist(to.at);
-            if !(moved > h * 1e-3) {
-                continue;
-            }
-            let clear = segs.iter().map(|s| s.point_at(s.closest_param(to.at).clamp(0.0, 1.0)).dist(to.at)).fold(f64::INFINITY, f64::min);
-            let score = clear.min(end0.dist(to.at)).min(end1.dist(to.at));
-            if best.is_none_or(|(m, _)| score > m) {
-                best = Some((score, to.at));
-            }
+            steps.push([from.at, to.at]);
         }
     }
-    let Some((clear, probe)) = best.filter(|(m, _)| *m > h * 1e-3) else { return Err(broken()) };
-    // The side the probe lies on, from the chain's nearest segment: the turn from a short chord
-    // of it round its closest point to the probe.
-    let nearest = segs
-        .iter()
-        .map(|s| (s, s.closest_param(probe).clamp(0.0, 1.0)))
-        .min_by(|(s, t), (z, u)| s.point_at(*t).dist(probe).total_cmp(&z.point_at(*u).dist(probe)));
-    let Some((s, t)) = nearest else { return Err(broken()) };
-    let turn = Loop2::polygon(&[s.point_at((t - 1e-3).max(0.0)), s.point_at((t + 1e-3).min(1.0)), probe]).signed_area();
-    if turn.abs() <= clear * 1e-12 {
-        return Err(broken());
-    }
-    if turn < 0.0 {
-        *segs = segs.iter().rev().map(Seg2::reversed).collect();
-    }
-    Ok(probe)
+    orient_chain(segs, &steps, h).map_err(|_| broken())
 }
 
 /// Close open chains ending on the sheet's outer boundary along the outline of the flat: the
