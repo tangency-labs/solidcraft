@@ -1961,18 +1961,35 @@ fn a_block_with_upright_rounds_just_over_wall_shells_at_large_scale_and_far_from
 
     all_fixes();
 
-    let cases: &[(&str, [f64; 3], f64, f64)] = &[
-        ("60 mm at origin", [0.0, 0.0, 0.0], 1.0, 1e-4),
-        ("60 m at origin", [0.0, 0.0, 0.0], 1000.0, 1e-4),
+    let cases: &[(&str, [f64; 3], f64, f64, usize)] = &[
+        ("60 mm at origin d=1e-4", [0.0, 0.0, 0.0], 1.0, 1e-4, 19),
+        ("60 m at origin d=1e-4", [0.0, 0.0, 0.0], 1000.0, 1e-4, 19),
         (
-            "60 mm far from origin",
+            "60 mm far from origin d=1e-4",
             [100_000.0, -200_000.0, 50_000.0],
             1.0,
             1e-4,
+            19,
+        ),
+        ("60 m at origin d=1", [0.0, 0.0, 0.0], 1000.0, 1.0, 19),
+        (
+            "60 mm far from origin d=1e-3",
+            [100_000.0, -200_000.0, 50_000.0],
+            1.0,
+            1e-3,
+            19,
+        ),
+        ("60 m at origin d=0", [0.0, 0.0, 0.0], 1000.0, 0.0, 15),
+        (
+            "60 mm far from origin d=0",
+            [100_000.0, -200_000.0, 50_000.0],
+            1.0,
+            0.0,
+            15,
         ),
     ];
 
-    for &(label, corner, scale, d) in cases {
+    for &(label, corner, scale, d, want_faces) in cases {
         let [cx, cy, cz] = corner;
         let lx = 60.0 * scale;
         let ly = 40.0 * scale;
@@ -1980,7 +1997,7 @@ fn a_block_with_upright_rounds_just_over_wall_shells_at_large_scale_and_far_from
         let wall = 3.0 * scale;
         let radius = wall + d;
 
-        let body = make_box(corner, [cx + lx, cy + ly, cz + lz]).unwrap();
+        let body = make_box(corner, [lx, ly, lz]).unwrap();
         let edge_picks = [
             [cx, cy, cz + lz * 0.5],
             [cx + lx, cy, cz + lz * 0.5],
@@ -2008,7 +2025,7 @@ fn a_block_with_upright_rounds_just_over_wall_shells_at_large_scale_and_far_from
         let report = body.check(CheckLevel::All).unwrap();
         assert!(report.is_valid(), "{label}: invalid body: {}", report.text);
         let [faces, _, _] = body.counts().unwrap();
-        assert_eq!(faces, 19, "{label}: expected 19 faces (4 inner rounds)");
+        assert_eq!(faces, want_faces, "{label}: unexpected face count");
 
         let outer = lx * ly * lz - 4.0 * (1.0 - PI / 4.0) * radius * radius * lz;
         let inner = (lx - 2.0 * wall) * (ly - 2.0 * wall) * (lz - wall)
