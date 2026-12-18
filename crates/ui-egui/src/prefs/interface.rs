@@ -212,7 +212,8 @@ fn viewport_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
                 part("top", ui_kit::color_field(ui, top).rect);
                 // The middle colour starts halfway between the two.
                 let mut middle = prefs.viewport_background_middle.is_some();
-                let option = ui_kit::checkbox(ui, tr!("prefs.viewport_background_middle"), &mut middle);
+                let option = ui_kit::checkbox(ui, tr!("prefs.viewport_background_middle"), &mut middle)
+                    .backing_on_hover_text(tr!("prefs.viewport_background_middle_tip"));
                 part("middle_option", option.rect);
                 if option.changed() {
                     let halfway = std::array::from_fn(|k| ((u16::from(top[k]) + u16::from(bottom[k])) / 2) as u8);

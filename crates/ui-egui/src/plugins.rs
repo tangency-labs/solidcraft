@@ -1267,7 +1267,8 @@ pub(crate) fn effects_on(app: &mut SolveApp, ui: &mut egui::Ui) {
         );
         let mut still_on = true;
         crate::ui_kit::row(ui, &label, |ui| {
-            let switch = crate::ui_kit::theme_option_switch(ui, &label, &mut still_on);
+            let switch = crate::ui_kit::theme_option_switch(ui, &label, &mut still_on)
+                .backing_on_hover_text(solidcraft_ui_text::tr_by_id("prefs.plugin_effect_tip"));
             crate::scenario::publish_target(&format!("prefs:plugin_effect:{kind}"), switch.rect);
         });
         if !still_on {
