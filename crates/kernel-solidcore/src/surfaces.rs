@@ -3146,6 +3146,13 @@ mod imp {
                  keep the distance below {} mm in magnitude on that side",
                 mm(*radius)
             )),
+            // A face that collapses whole (a cylinder offset to its axis or past it, a sphere to
+            // its centre) leaves no face to build; the kernel says only that the body is empty.
+            Sm::Empty => Some(format!(
+                "offset: the distance {} mm leaves no surface: it reaches or passes the radius of curvature of the picked face on that side, \
+                 where the offset collapses; use a smaller distance",
+                mm(d.abs())
+            )),
             _ => None,
         };
         match words {
