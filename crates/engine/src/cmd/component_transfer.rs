@@ -31,9 +31,10 @@ fn unique_frames(s: &Session, cmd: &str) -> Result<UniqueFrames> {
     Ok(frames)
 }
 
-/// A body to transfer: its own name, and the placement it was named at when it was named as a
-/// further placement of its component shows it (`Cube (Part:2)`).
+/// A body to transfer: the name it was given by, its own name, and the placement it was named at
+/// when it was named as a further placement of its component shows it (`Cube (Part:2)`).
 struct Named {
+    given: String,
     own: String,
     at: Option<Vec<u64>>,
 }
@@ -57,15 +58,15 @@ fn body_names(s: &Session, p: &Value, cmd: &str, allow_boundary: bool) -> Result
     let mut out: Vec<Named> = Vec::with_capacity(names.len());
     for name in names {
         let named = if state.body(&name).is_some() {
-            Named { own: name.clone(), at: None }
+            Named { own: name.clone(), given: name, at: None }
         } else {
             let placed = placed.get_or_insert_with(|| s.doc.body_frames_with_source(&state));
             let (_, own, _, path, _) = placed.iter().find(|(shown, ..)| *shown == name).ok_or_else(|| bad(cmd, format!("no body `{name}`")))?;
-            Named { own: own.clone(), at: Some(path.clone()) }
+            Named { own: own.clone(), given: name, at: Some(path.clone()) }
         };
         if let Some(twin) = out.iter().find(|other| other.own == named.own) {
-            let twin = twin.own.as_str();
-            return Err(bad(cmd, format!("`{name}` and `{twin}` are one body shown in two placements of its component: list it once")));
+            let (name, twin) = (named.given.as_str(), twin.given.as_str());
+            return Err(bad(cmd, format!("`{twin}` and `{name}` are one body shown in two placements of its component: list it once")));
         }
         out.push(named);
     }
@@ -191,7 +192,7 @@ pub(super) fn move_result(s: &mut Session, p: &Value) -> Result<Value> {
 fn move_at_boundary(s: &mut Session, p: &Value, allow_boundary: bool) -> Result<Value> {
     let cmd = "component.move_bodies";
     let to = super::component(s, p, "component", cmd)?;
-    let bodies = body_names(s, p, cmd, allow_boundary)?;
+    let mut bodies = body_names(s, p, cmd, allow_boundary)?;
     let mut scratch = s.scratch();
     let mut frames = unique_frames(&scratch, cmd)?;
     // The target is placed by `component_path`, else its only placement, else the active one: a
@@ -211,6 +212,15 @@ fn move_at_boundary(s: &mut Session, p: &Value, allow_boundary: bool) -> Result<
             .map(|o| o.component)
             .ok_or_else(|| bad(cmd, "`from_path` is no placement"))?;
         let frame = placed.path_transform(component, &path).ok_or_else(|| bad(cmd, "`from_path` is no placement"))?;
+        // The placement named wins over the one a body's name shows (`Cube (Part:2)`): every body
+        // of that component moves from `from_path`, as one named by its own name does.
+        for named in &mut bodies {
+            let shown_in =
+                named.at.as_ref().and_then(|at| at.last()).and_then(|id| placed.occurrences.iter().find(|o| o.id == *id)).map(|o| o.component);
+            if shown_in == Some(component) {
+                named.at = None;
+            }
+        }
         drop(placed);
         frames.insert(component, Some((path, frame)));
     }
