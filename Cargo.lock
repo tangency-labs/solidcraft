@@ -7623,6 +7623,7 @@ dependencies = [
 name = "solidcraft-ui-intent"
 version = "0.67.1"
 dependencies = [
+ "cad-geom",
  "schemars",
  "serde",
  "serde_json",

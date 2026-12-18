@@ -157,8 +157,14 @@ impl<D: Clone> EditSession<D> {
         self.active.as_ref().map_or(self.revision, |active| active.revision)
     }
 
+    /// A rejected release leaves an error to display, but no capture.
+    /// Hosts may start a correction while Apply is still disabled.
+    pub fn is_editing(&self) -> bool {
+        self.active.is_some()
+    }
+
     pub fn can_apply(&self) -> bool {
-        self.active.is_none() && self.error.is_none()
+        !self.is_editing() && self.error.is_none()
     }
 
     pub fn error(&self) -> Option<&str> {
@@ -242,7 +248,7 @@ impl<D: Clone> EditSession<D> {
                             (Motion::Translate { offsets: [a, b], .. }, Candidate::Translate([u, v])) => {
                                 vec![(a.clone(), ValueData::Length(u)), (b.clone(), ValueData::Length(v))]
                             }
-                            _ => return self.invalid("wrong candidate type for operation".into()),
+                            _ => return self.reject_candidate(host, intent.phase, "wrong candidate type for operation".into()),
                         };
                         (Some(capture), writes)
                     }
@@ -360,6 +366,16 @@ impl<D: Clone> EditSession<D> {
         Some((operation, *values))
     }
 
+    fn reject_candidate(&mut self, host: HostInstance, phase: Phase, reason: String) -> Result<Outcome, Rejection> {
+        // A released pointer can no longer send corrections or cancellation.
+        // Restore its opening draft and advance the revision before revoking
+        // preview work. Live updates and exact fields can still be corrected.
+        if phase == Phase::Commit && matches!(&self.active, Some(Active { source: Source::Spatial { .. }, .. })) {
+            self.disconnect(host);
+        }
+        self.invalid(reason)
+    }
+
     fn invalid(&mut self, reason: String) -> Result<Outcome, Rejection> {
         self.preview = None;
         self.error = Some(reason);
@@ -390,7 +406,7 @@ impl<D: Clone> EditSession<D> {
         });
         let result = if valid { reduce(&mut next, writes) } else { Err("invalid unit or value outside the allowed domain".into()) };
         if let Err(reason) = result {
-            return self.invalid(reason);
+            return self.reject_candidate(host, phase, reason);
         }
         self.draft = next;
         self.revision = revision;

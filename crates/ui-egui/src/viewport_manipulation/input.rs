@@ -119,6 +119,17 @@ impl Input<'_> {
             && !app.viewport.layout.as_ref().is_some_and(|layout| layout.navigation.contains(point) || layout.axis_view.contains(point))
     }
 
+    /// Egui clears press_origin on release. The filtered primary button
+    /// events keep both edge positions even when later movement is batched.
+    fn edge(&self, down: bool) -> Option<Pos2> {
+        self.ui.input(|i| {
+            i.events.iter().rev().find_map(|e| match e {
+                egui::Event::PointerButton { button: PointerButton::Primary, pressed, pos, .. } if *pressed == down => Some(*pos),
+                _ => None,
+            })
+        })
+    }
+
     fn contact(&self) -> Option<Contact> {
         self.app
             .pointers
@@ -134,20 +145,22 @@ impl Input<'_> {
     /// keeps its own coordinates when a palm moves the merged pointer.
     fn point(&self, contact: Option<Contact>, released: bool) -> Option<Pos2> {
         let merged = self.ui.input(|i| i.pointer.interact_pos());
-        let Some(contact) = contact else { return merged };
+        let Some(contact) = contact else { return if released { self.edge(false) } else { merged } };
         let pointers = &self.app.pointers;
         let own = |source, id| source == contact.source && id == contact.id;
-        let mut last = None;
+        let mut up = None;
         for event in &pointers.frame().events {
             if own(event.source, event.id) {
                 if event.phase == Phase::Cancel || event.buttons & !1 != 0 {
                     return None;
                 }
-                last = Some(event);
+                if event.phase == Phase::Up && event.is_primary && event.button.is_none_or(|button| button == 0) {
+                    up = Some(event.sample.pos);
+                }
             }
         }
         if released {
-            return last.filter(|e| e.phase == Phase::Up).map(|e| e.sample.pos);
+            return up;
         }
         if matches!(contact.source, Source::Pen | Source::Touch) {
             return pointers.contacts().iter().find(|c| own(c.source, c.id)).map(|c| c.last.pos);
@@ -170,6 +183,12 @@ pub struct Router {
 impl Router {
     pub fn new(view: Id, design_view: u64) -> Self {
         Self { view, design_view, pending: None, drag: None, contact: None, last_frame: None }
+    }
+
+    /// A frame may commit directly from the pending press if movement and
+    /// release arrived together. Hosts can retain that operation for focus.
+    pub fn pending_key(&self) -> Option<&Key> {
+        self.pending.as_ref().map(|p| &p.key)
     }
 
     pub fn drag(&self) -> Option<&Drag> {
@@ -231,9 +250,11 @@ impl Router {
             {
                 return Ok(Route::Pass);
             }
-            let point = input.ui.input(|i| i.pointer.press_origin().or_else(|| i.pointer.interact_pos()));
+            let point = input.edge(true);
             let Some(point) = point.filter(|p| input.uncovered(*p)) else { return Ok(Route::Pass) };
-            let coarse = source == Some(Source::Touch) || input.ui.input(|i| i.any_touches() && !app.pointers.pen_down());
+            let coarse = source == Some(Source::Touch)
+                || (released && app.viewport.fingers.replayed_tap == Some(point))
+                || input.ui.input(|i| i.any_touches() && !app.pointers.pen_down());
             let precision = if coarse { PointerPrecision::Coarse } else { PointerPrecision::Fine };
             let press = Press { view: self.view, point, owner: input.camera.owner, precision };
             let Some(choices) = index.choices(app, press, &visible) else { return Ok(Route::Pass) };
@@ -243,6 +264,7 @@ impl Router {
         }
         let Some(point) = input.point(self.contact, released).filter(|p| p.is_finite()) else { return self.cancel() };
         let free = crate::prefs::manipulator_free_held(app, input.camera.mods);
+        let mut crossed_on_release = false;
         if let Some(pending) = self.pending.take() {
             if !input.uncovered(pending.press.point)
                 || !input.uncovered(point)
@@ -253,6 +275,11 @@ impl Router {
                 self.contact = None;
                 return Ok(Route::Cancelled);
             }
+            // Judge travel from the tracked point. A moving palm does not
+            // promote a stationary tip, including on the release frame.
+            let delta = point - pending.press.point;
+            let travel = cad_geom::vector::length([delta.x.into(), delta.y.into(), 0.0]) as f32;
+            let still_pen = self.contact.is_some_and(|c| c.source == Source::Pen) && travel <= crate::input_sources::PEN_CLICK_DIST;
             if released {
                 self.contact = None;
                 let tap = app.pointers.tool_tap(input.ui.input(|i| i.pointer.could_any_button_be_click()));
@@ -262,27 +289,37 @@ impl Router {
                         && input.uncovered(to)
                         && index.hits(Press { point: from, ..pending.press }, &visible).contains(&&pending.key)
                 });
-                return Ok(if clicked || tap { Route::Exact(pending.key) } else { Route::Cancelled });
-            }
-            if !input.camera.down || !input.surface.is_pointer_button_down_on() {
-                self.contact = None;
-                return Ok(Route::Cancelled);
-            }
-            // A filtered palm can still move egui's merged pointer. Never
-            // promote a stationary tip to a drag on that movement alone.
-            let delta = point - pending.press.point;
-            let travel = cad_geom::vector::length([delta.x.into(), delta.y.into(), 0.0]) as f32;
-            let still_pen = self.contact.is_some_and(|c| c.source == Source::Pen) && travel <= crate::input_sources::PEN_CLICK_DIST;
-            if still_pen || !input.surface.dragged_by(PointerButton::Primary) {
-                self.pending = Some(pending);
-                return Ok(Route::Pending);
+                if clicked || tap {
+                    return Ok(Route::Exact(pending.key));
+                }
+                // There cannot be a drag_stopped response before egui saw
+                // a dragged frame. Only a previously owned press can bridge
+                // this gap, and only if its own Up crossed the click slop.
+                let ctx = input.ui.ctx();
+                if input.camera.pressed
+                    || still_pen
+                    || travel <= ctx.options(|o| o.input_options.max_click_dist)
+                    || ctx.drag_stopped_id().is_some_and(|id| id != input.surface.id)
+                {
+                    return Ok(Route::Cancelled);
+                }
+                crossed_on_release = true;
+            } else {
+                if !input.camera.down || !input.surface.is_pointer_button_down_on() {
+                    self.contact = None;
+                    return Ok(Route::Cancelled);
+                }
+                if still_pen || !input.surface.dragged_by(PointerButton::Primary) {
+                    self.pending = Some(pending);
+                    return Ok(Route::Pending);
+                }
             }
             self.drag = Some(index.begin(pending.press, &pending.key, pending.serial, input.sink, &visible)?);
         }
         if released {
             self.contact = None;
             let Some(drag) = self.drag.take() else { return Ok(Route::Pass) };
-            if !input.surface.drag_stopped_by(PointerButton::Primary) {
+            if !crossed_on_release && !input.surface.drag_stopped_by(PointerButton::Primary) {
                 drag.cancel()?;
                 return Ok(Route::Cancelled);
             }

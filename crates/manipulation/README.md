@@ -25,7 +25,7 @@ input hardware, hit testing, rendering, accessibility or tracking quality.
 
 ## Replay
 
-The fixture in `src/tests.rs` presents one tool through the intent runtime.
+The fixture in `tests/resolver.rs` presents one tool through the intent runtime.
 Mouse, coarse touch without hover, pen and controller profiles supply rays.
 Near-hand input supplies a point. Keyboard and agent profiles use exact fields.
 A second mouse run negotiates no manipulation version and receives a section containing the

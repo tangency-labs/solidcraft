@@ -702,6 +702,8 @@ fn manipulation_rejects_invalid_wire_data_and_fallbacks() {
     reject(|data, _| data["bindings"][0]["unit"] = json!("radians"));
     reject(|data, _| data["bindings"][0]["max"] = json!(10.0));
     reject(|data, _| data["operations"][2]["motion"]["translate"]["offsets"] = json!(["tool/x", "tool/x"]));
+    reject(|data, _| data["operations"][2]["motion"]["translate"]["directions"] = json!([[1, 0, 0], [1, 0, 0]]));
+    reject(|data, _| data["operations"][2]["motion"]["translate"]["directions"] = json!([[1, 0, 0], [-2, 0, 0]]));
     reject(|data, _| data["bindings"][4]["authority"] = json!({"linked":{"driver":"tool/missing"}}));
     reject(|data, _| data["bindings"][4]["authority"] = json!({"linked":{"driver":"tool/result"}}));
     reject(|_, fallback| fallback.kind = NodeKind::Separator);
@@ -1108,4 +1110,34 @@ fn registration_distinguishes_open_and_nullable_mode_alternatives() {
     assert!(!check(json!({"allOf":[open,{"const":"split"}]})).unwrap());
     let finite = json!({"anyOf":[{"const":"split"},{"const":"full"},{"const":null}]});
     assert!(check(finite).unwrap_err().contains("unclassified mode full"));
+}
+
+#[test]
+fn registration_counts_exclusive_mode_matches_before_narrowing() {
+    use form::Field;
+    use form::registration::{Input, Mode, Registration, Route, audit};
+
+    let definition = || {
+        let mut selected = 0;
+        let fields = [Field::choice("mode", "Mode", &mut selected, &["Split", "Full"])];
+        let inputs = [Input { parameter: Some("mode"), route: Route::Panel(id("tool/mode")) }];
+        let mode = Mode::bind(id("split"), &id("tool"), &fields, &inputs, None)?;
+        Ok(Registration::Interactive { command: "test.span", boundary: id("tool"), modes: vec![mode], inventory: None })
+    };
+    let check = |mode: serde_json::Value| {
+        let schema = json!({"properties":{"mode":mode}, "$defs":{"both":{"enum":["split","full"]}}});
+        audit(["test.span"], "", &[definition], |_| Some(schema.clone()), |_| true)
+            .map(|report| report.iter().any(|line| line.contains("no finite discriminator")))
+    };
+    let branches = json!([{"enum":["split","full"]},{"const":"full"}]);
+    assert!(!check(json!({"oneOf":branches})).unwrap());
+    assert!(check(json!({"anyOf":branches})).unwrap_err().contains("unclassified mode full"));
+    assert!(!check(json!({"oneOf":[{"$ref":"#/$defs/both"},{"const":"full"},{"const":"full"}]})).unwrap());
+    let open = json!({"oneOf":[{"type":"string"},{"const":"full"}]});
+    assert!(check(open.clone()).unwrap());
+    assert!(!check(json!({"allOf":[open,{"$ref":"#/$defs/both"}]})).unwrap());
+    assert!(!check(json!({"allOf":[{"$ref":"#/$defs/both"},open]})).unwrap());
+    let empty = json!({"oneOf":[{"const":"full"},{"const":"full"}]});
+    assert!(!check(json!({"anyOf":[empty,{"const":"split"}]})).unwrap());
+    assert!(check(empty).unwrap_err().contains("disjoint mode constraints"));
 }

@@ -130,12 +130,13 @@ impl<Cx> Runtime<Cx> {
     pub fn placement(&self, cx: &Cx, id: &str, previous: Option<&std::sync::Arc<Described>>) -> Option<std::sync::Arc<Described>> {
         let module = self.modules.get(id)?;
         let placement = module.placement(cx);
+        if placement.module != *module.id() || placement.role != module.role() || placement.instance != module.instance() {
+            return None;
+        }
         if previous.is_none_or(|old| !std::sync::Arc::ptr_eq(old, &placement)) {
-            if placement.module != *module.id() || placement.role != module.role() || placement.instance != module.instance() {
-                return None;
-            }
-            let ids = description_ids(module.id(), &placement.root).ok()?;
-            self.described(module.id(), &placement.instance, &ids);
+            // A snapshot new to this host may have been retained before
+            // invalidation. Only a current description or fetch restores IDs.
+            description_ids(module.id(), &placement.root).ok()?;
         }
         Some(placement)
     }
