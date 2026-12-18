@@ -828,7 +828,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     painter.rect_stroke(sheet_rect, PAPER_CORNER, Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
     let visible = at.visible(canvas);
     // A dimension a sheet drag lays out where it goes isn't drawn where it was, nor lit there.
-    let live = crate::dim_view::preview().map(|(items, _)| view_tools::live_dimensions(&drawing, &items)).unwrap_or_default();
+    let live = crate::dim_view::preview().map(|(items, _, _)| view_tools::live_dimensions(&drawing, &items)).unwrap_or_default();
     let page = &app.drawing_workspace.page;
     let ideal = page.line_width == LineWidthDisplay::Ideal;
     let pen_scale = line_width_scale(page.line_width_scale);

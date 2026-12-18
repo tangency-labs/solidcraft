@@ -4137,7 +4137,8 @@ fn kept_ink_is_fresh(h: &Harness) -> bool {
     }
     let made_now = ink.runs.iter().all(|run| {
         let Some(made) = &run.made else { return true };
-        let (shapes, fills) = marks.shapes_of(&run.marks, &ink.made_at, ALL_PAPER, ink.key.colours, 1.0 / ppp.max(0.1));
+        let mut dash_budget = MAX_POINTS;
+        let (shapes, fills) = marks.shapes_of(&run.marks, &ink.made_at, ALL_PAPER, ink.key.colours, 1.0 / ppp.max(0.1), &mut dash_budget);
         let mut now = tessellated(shapes, made.clip, ppp, ink.key.options);
         now.extend((!fills.is_empty()).then(|| egui::Shape::mesh(fills)));
         drawn(ink.meshes[made.lines.clone()].iter().chain(&ink.meshes[made.fills.clone()])) == drawn(now.iter())

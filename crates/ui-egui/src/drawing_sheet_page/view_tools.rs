@@ -9,7 +9,7 @@ use solidcraft_engine::{
     cmd::DimensionDrag,
     doc::{drawing::Drawing, ids::encode},
     drawing_scene::{self, BalloonState, SheetObject},
-    geom::{Aabb2, paper::ObjectKind},
+    geom::{Aabb2, paper::ObjectKind, prelude::*},
 };
 use solidcraft_theme::Tokens;
 
@@ -561,7 +561,7 @@ impl Canvas<'_> {
                 if self.response.drag_stopped() || !ui.input(|input| input.pointer.primary_down()) {
                     // This frame's sheet left the dimensions laid out alone out: they show where the
                     // release puts them, until the next frame draws the sheet with them there.
-                    if let Some((_, way)) = crate::dim_view::preview() {
+                    if let Some((_, way, _)) = crate::dim_view::preview() {
                         self.paint_live(app, &mut state.live, way);
                     }
                     crate::dim_view::drag_finish(app);
