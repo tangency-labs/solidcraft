@@ -11,6 +11,8 @@ pub(super) struct State {
     pub choice: usize,
     /// `25 %` or a length from the end nearest the cursor; empty follows the cursor.
     pub distance: String,
+    /// The last click made while the edge curves were being prepared, with its distance and view. [`tick`] inserts its loop.
+    pub click: Option<(curves::Key, String, Proj, Pos2)>,
 }
 enum Distance {
     Share(f64),
@@ -83,9 +85,30 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
     }
 }
+/// Insert the loop of the last click that waited for the edge curves. A click made with another distance or on another
+/// Form is dropped.
+pub(super) fn tick(app: &mut SolveApp, ui: &egui::Ui) {
+    let Some((source, distance, proj, pos)) = app.forms_prototype.tools.loop_position.click.take() else { return };
+    if distance != app.forms_prototype.tools.loop_position.distance {
+        return;
+    }
+    if curves::source(app).as_ref() != Some(&source) {
+        app.set_status(tr!(app, "forms.prototype.changed_during_fit").to_owned(), true);
+        return;
+    }
+    pointer(app, ui, &proj, pos, true);
+}
 pub(super) fn pointer(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, pos: Pos2, clicked: bool) {
     if clicked {
         curves::prepare_explicit(app, ui.ctx());
+        if !curves::current(app)
+            && curves::busy(app)
+            && let Some(source) = curves::source(app)
+        {
+            let state = &mut app.forms_prototype.tools.loop_position;
+            state.click = Some((source, state.distance.clone(), *proj, pos));
+            return;
+        }
     }
     let (edge, fraction, from_end) = match station(app, proj, pos) {
         Ok(Some(station)) => station,

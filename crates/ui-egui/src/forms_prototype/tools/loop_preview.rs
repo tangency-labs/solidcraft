@@ -113,6 +113,7 @@ pub(super) fn cancel(app: &mut SolveApp) {
         app.forms_prototype.tools.loop_preview.pending = None;
     }
     app.forms_prototype.tools.preview = None;
+    app.forms_prototype.tools.loop_position.click = None;
 }
 pub(super) fn poll(app: &mut SolveApp) {
     let result = {
@@ -253,22 +254,26 @@ fn compute(copy: solidcraft_engine::Session, parameters: serde_json::Value, stop
         }
     }
 }
-/// A plain split moves the surface, so measure the cut on the result.
+/// A plain split moves the surface, so measure the cut on the result. The kernel finds the cut on its cage edge and
+/// measures the chords.
 #[cfg(any(not(target_arch = "wasm32"), test))]
 fn measure(command: &Command, seed: Seed) -> Option<[f64; 2]> {
+    use solidcraft_kernel::{api::record::brep::Curve, curves::arc_length, form_maths::segment_proximity};
     let (Seed::Edge([low, high], fraction), Ok(prepared)) = (seed, command) else { return None };
     let form = prepared.form_preview().filter(|form| form.hierarchy.is_none())?;
     let cage = &form.cage;
-    let at = |fraction| {
-        let place = cage.points.get(low)?.lerp(*cage.points.get(high)?, fraction);
-        cage.points.iter().position(|point| point.dist(place) < 1e-9)
+    let [start, end] = [*cage.points.get(low)?, *cage.points.get(high)?];
+    // Two cuts of one edge lie at least half a millionth of it apart.
+    let at = |fraction: f64| {
+        let there = |(along, off): (f64, f64)| off < 1e-9 && (along - fraction).abs() < 1e-9;
+        cage.points.iter().position(|&point| segment_proximity(point, start, end).is_some_and(there))
     };
     let cut = at(fraction)?;
     // Fine chords, or on a large Form the displayed ones.
     let paths = cage.surface(3).map_or_else(|_| form.surface.boundaries.clone(), |fine| fine.boundaries);
     let length = |a, b| {
         let (_, path) = paths.iter().find(|(edge, _)| *edge == [a, b] || *edge == [b, a])?;
-        Some(path.windows(2).map(|pair| pair[0].dist(pair[1])).sum::<f64>())
+        arc_length(&Curve::Polyline { points: path.iter().map(|&point| point.into()).collect() }, None).ok()
     };
     // The mirrored loop may cut the same edge between this cut and the end.
     let from = |end| length(end, cut).or_else(|| at(1.0 - fraction).and_then(|other| Some(length(end, other)? + length(other, cut)?)));

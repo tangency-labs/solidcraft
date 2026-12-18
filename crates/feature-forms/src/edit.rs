@@ -1213,6 +1213,11 @@ mod tests {
         }
         let middle = (vec![[0.0, 0.0], [0.0, 2.0]], vec![[[0.0, 0.0], [0.0, 2.0]]]);
         assert_eq!(cut(&across, &symmetry, [0, 1], 0.5), middle, "the middle lies on the plane");
+        // A ring and its image need the room every cut needs, a millionth of the edge it cuts. At 0.5000002 of these
+        // 8 mm the image would lie 3.2e-6 mm from the ring, 0.8 millionths of the part it cuts: both are refused.
+        assert!(across.insert_mirrored_edge_ring([0, 1], 0.5000002, &symmetry).is_err());
+        let beside = (vec![[-8e-6, 0.0], [-8e-6, 2.0], [8e-6, 0.0], [8e-6, 2.0]], vec![[[-8e-6, 0.0], [-8e-6, 2.0]], [[8e-6, 0.0], [8e-6, 2.0]]]);
+        assert_eq!(cut(&across, &symmetry, [0, 1], 0.500001), beside);
         // A ring along the plane's normal direction is its own image at every fraction.
         let along = (vec![[-4.0, 0.5], [4.0, 0.5]], vec![[[-4.0, 0.5], [4.0, 0.5]]]);
         assert_eq!(cut(&across, &symmetry, [1, 2], 0.25), along);

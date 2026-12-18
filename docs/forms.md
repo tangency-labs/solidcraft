@@ -98,6 +98,8 @@ and segments, or **CAD diagnostics** to run a CAD check.
    refined Form an edge that crosses the mirror plane takes a loop only in its
    middle, and a loop whose mirrored loop cuts the same face in the other
    direction, as across a diagonal mirror plane, is refused.
+   The browser does not compute the whole loop's preview, at either Position:
+   there the click inserts the loop without one, and Undo takes it back.
 5. Choose **Finish Form** to save the editable feature, or **Cancel Form**
    to discard the editing session. Edit the saved timeline feature to reopen it.
 

@@ -225,6 +225,7 @@ pub(super) fn pointer(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, input: &cr
         return;
     }
     curve::tick(app, ui.ctx());
+    loop_position::tick(app, ui);
     if !loop_position::at_cursor(app) && ui.input(|i| i.key_pressed(egui::Key::M)) {
         app.forms_prototype.tools.axis = 1 - app.forms_prototype.tools.axis;
     }
@@ -806,6 +807,84 @@ mod tests {
         h.frame_with(crate::test_support::pointer(pos, false));
         let undo = before["undo"].as_u64().unwrap();
         until(&mut h, "the insert", |app| app.session.forms_prototype.as_ref().unwrap().inspect()["undo"] == undo + 1);
+    }
+
+    /// The edge curves are prepared again after every insert. A quarter of the sheet's 20 mm is 5 mm.
+    #[test]
+    fn a_click_while_the_edge_curves_are_prepared_inserts_its_loop_once_when_they_are_ready() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.forms_compact_editor = true;
+        h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[40,20,1],"segments":[2,1,1],"levels":1})).unwrap();
+        look_down(&mut h);
+        crate::test_support::click(&mut h, "forms_insert_edge");
+        crate::test_support::click(&mut h, "forms_insert_whole_loop");
+        h.app.forms_prototype.tools.loop_position.choice = 1;
+        h.app.forms_prototype.tools.loop_position.distance = "25 %".into();
+        until(&mut h, "the edge curves", curves::current);
+        let prepared = curves::ready(&h.app).unwrap().unwrap().to_vec();
+        let curve = prepared.iter().min_by(|a, b| a.at(0.5).unwrap().x.total_cmp(&b.at(0.5).unwrap().x)).unwrap().clone();
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let pos = proj.to_screen(curve.at(0.2).unwrap()).unwrap();
+        let form = h.app.session.forms_prototype.as_ref().unwrap();
+        let (before, undo, old) = (form.definition(), form.inspect()["undo"].as_u64().unwrap(), form.cage.points.len());
+        let start = form.cage.points[curve.edge[0]].y;
+        let undo_now = |app: &SolveApp| app.session.forms_prototype.as_ref().unwrap().inspect()["undo"].as_u64().unwrap();
+
+        let pending = curves::pending_for_test(&mut h.app);
+        // A first click at the other end is replaced by the second.
+        let first = proj.to_screen(curve.at(0.8).unwrap()).unwrap();
+        h.frame_with(crate::test_support::pointer(first, true));
+        h.frame_with(crate::test_support::pointer(first, false));
+        h.frame_with(crate::test_support::pointer(pos, true));
+        h.frame_with(crate::test_support::pointer(pos, false));
+        h.frames(3);
+        assert_eq!(h.app.session.forms_prototype.as_ref().unwrap().definition(), before, "nothing is inserted before the curves are ready");
+        pending.send(Ok(prepared.clone())).unwrap();
+        until(&mut h, "the insert", |app| undo_now(app) == undo + 1);
+        let added: Vec<_> = h.app.session.forms_prototype.as_ref().unwrap().cage.points[old..].to_vec();
+        assert!(added.len() == 3 && added.iter().all(|p| ((p.y - start).abs() - 5.0).abs() < 1e-9), "{added:?}");
+        until(&mut h, "the next edge curves", curves::current);
+        h.frames(5);
+        assert_eq!(undo_now(&h.app), undo + 1, "the click is used once");
+        h.app.run("form.prototype.undo", json!({})).unwrap();
+        until(&mut h, "the edge curves", curves::current);
+
+        // The click does not outlive the tool being put away.
+        let pending = curves::pending_for_test(&mut h.app);
+        h.frame_with(crate::test_support::pointer(pos, true));
+        h.frame_with(crate::test_support::pointer(pos, false));
+        let button = crate::scenario::handle_at("forms_insert_edge").unwrap();
+        for on in [false, true] {
+            h.frame_with(crate::test_support::pointer(button, true));
+            h.frame_with(crate::test_support::pointer(button, false));
+            assert_eq!(loop_position::at_cursor(&h.app), on);
+        }
+        pending.send(Ok(prepared.clone())).unwrap();
+        h.frames(10);
+        assert!(curves::current(&h.app) && h.app.forms_prototype.pending.is_none());
+        assert_eq!(h.app.session.forms_prototype.as_ref().unwrap().definition(), before);
+
+        // It stood for the distance it was made with.
+        let pending = curves::pending_for_test(&mut h.app);
+        h.frame_with(crate::test_support::pointer(pos, true));
+        h.frame_with(crate::test_support::pointer(pos, false));
+        h.app.forms_prototype.tools.loop_position.distance = "40 %".into();
+        pending.send(Ok(prepared)).unwrap();
+        h.frames(10);
+        assert!(curves::current(&h.app) && h.app.forms_prototype.pending.is_none());
+        assert_eq!(h.app.session.forms_prototype.as_ref().unwrap().definition(), before);
+
+        // And for the Form it was made on: another one drops it, and says so.
+        let pending = curves::pending_for_test(&mut h.app);
+        h.frame_with(crate::test_support::pointer(pos, true));
+        h.frame_with(crate::test_support::pointer(pos, false));
+        h.app.run("form.prototype.quality", json!({"levels":2})).unwrap();
+        let changed = h.app.session.forms_prototype.as_ref().unwrap().definition();
+        drop(pending);
+        until(&mut h, "the edge curves", curves::current);
+        h.frames(5);
+        assert_eq!(h.app.session.forms_prototype.as_ref().unwrap().definition(), changed);
+        assert_eq!(h.app.status.clone().unwrap().0, tr!("forms.prototype.changed_during_fit"));
     }
 
     #[test]
