@@ -305,6 +305,35 @@ fn an_iso_view_of_a_hole_meeting_a_slightly_leaning_floor_exports() {
     assert_eq!(statuses, [json!("drawn")], "{reply}");
 }
 
+/// #34580: a full section view of a part with a modelled internal thread whose cutting line is
+/// slightly off the thread axis (e.g. 0.1 mm or 0.5 mm over 90 mm, or 1 mm over 200 mm) must
+/// still draw and export instead of failing with "paper scene: non-finite or excessive coordinate".
+#[test]
+fn a_section_view_slightly_off_axis_on_a_modeled_internal_thread_exports() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"diameter": 30, "height": 25, "base": [0, 0, 0], "body_name": "Plug"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 8.5, "height": 27, "base": [0, 0, -1], "operation": "cut", "targets": ["Plug"]}));
+    run(&mut s, "solid.thread", json!({"face": [4.25, 0, 12], "designation": "M10", "modeled": true}));
+    run(&mut s, "drawing.create", json!({}));
+    for (label, pts) in [
+        ("vertical", json!([[0.0, -100.0], [0.0, 100.0]])),
+        ("0.01/90", json!([[0.0, -45.0], [0.01, 45.0]])),
+        ("0.1/90", json!([[0.0, -45.0], [0.1, 45.0]])),
+        ("0.5/90", json!([[0.0, -45.0], [0.5, 45.0]])),
+        ("1/200", json!([[0.0, -100.0], [1.0, 100.0]])),
+        ("2/90", json!([[0.0, -45.0], [2.0, 45.0]])),
+        ("10/90", json!([[0.0, -45.0], [10.0, 45.0]])),
+    ] {
+        let sheet = run(&mut s, "drawing.sheet.add", json!({}))["sheet"].clone();
+        let base = run(&mut s, "drawing.view.base", json!({"sheet": sheet, "view": "front", "scale": "1:1", "position_mm": [110, 150]}));
+        let line = json!({"kind": "full", "points": pts, "arrows": "right"});
+        run(&mut s, "drawing.view.section", json!({"parent": base["view"], "line": line, "place": {"at": [110, 70]}}));
+        let reply = run(&mut s, CMD, json!({"sheet": sheet}));
+        let statuses: Vec<_> = reply["views"].as_array().unwrap().iter().map(|v| v["status"].clone()).collect();
+        assert_eq!(statuses, [json!("drawn"), json!("drawn")], "tilt {label}: {reply}");
+    }
+}
+
 /// An offset section cuts on both parallel legs. The front view's horizontal axis is model X,
 /// and its vertical axis is model Z. The first leg at Z = 5 cuts Low (Z = 0..10), and the second
 /// at Z = 25 cuts High (Z = 20..30). A cut on either plane alone would hatch only one block.
