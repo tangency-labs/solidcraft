@@ -407,6 +407,61 @@ fn an_outside_weld_on_the_notched_corner_of_one_folded_part_fills_the_notch() {
     }
 }
 
+/// A relief of any shape: the notched corner cut away below a slope (z < 8 − y), so the front
+/// wall's end stops on a slant across its sheet. An edge weld on the walls' ends fills the notch
+/// from where both ends stand, following the slant, and never into the relief: the full notch
+/// (2.14 × 2.14 from z 6 to 40, 155.7064) less the wedge under the slant (2 × 2.14 = 4.28).
+#[test]
+fn an_outside_weld_on_a_notched_corner_follows_a_relief_of_any_shape() {
+    use solidcraft_kernel::api::{Loop2, Plane, Region2, Vec2, Vec3};
+    let union = |a: Body, b: Body| solidcraft_kernel::boolean(&a, &b, BoolOp::Union).unwrap().unwrap();
+    let base = block([0.0, 0.0, 0.0], [60.0, 60.0, 2.0]);
+    let front = block([2.14, 0.0, 2.0], [60.0, 2.0, 40.0]);
+    let side = block([0.0, 2.14, 2.0], [2.0, 60.0, 40.0]);
+    // the slope z = 8 − y, across x from −1 to 10
+    let plane = Plane { origin: Vec3::new(-1.0, 0.0, 0.0), x: Vec3::new(0.0, 1.0, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
+    let wedge = Region2 { outer: Loop2::polygon(&[Vec2::new(-1.0, -1.0), Vec2::new(9.0, -1.0), Vec2::new(-1.0, 9.0)]), holes: Vec::new() };
+    let relief = solidcraft_kernel::extrude_planar_regions(&plane, &[wedge], 0.0, 11.0).unwrap();
+    let tray = solidcraft_kernel::boolean(&union(union(base, front), side), &relief, BoolOp::Cut).unwrap().unwrap();
+    let on_face = |p: [f64; 3]| face("tray", tray.nearest_face(p.into()).unwrap().1, p);
+    let s = saved("edge", &[], vec![("line", vec![on_face([2.14, 1.0, 20.0]), on_face([1.0, 2.14, 20.0])])], |_| {});
+    let beads = built(&s, &[("tray", &tray)]);
+    assert_eq!(beads.len(), 1, "one fill");
+    let r = beads[0].exact_bounds().unwrap();
+    assert!((r.min.z - 6.0).abs() < 1e-3 && (r.max.z - 40.0).abs() < 1e-3, "from where both ends stand: {r:?}");
+    let got = beads[0].volume_at(1e-9).unwrap();
+    assert!((got - (155.7064 - 4.28)).abs() < 1e-3, "the notch less the wedge under the slant: {got}");
+    let into = solidcraft_kernel::boolean(&beads[0], &relief, BoolOp::Intersect).unwrap();
+    assert!(into.is_none_or(|b| b.volume_at(1e-9).unwrap() < 1e-6), "nothing in the relief");
+}
+
+/// A notched corner whose walls' ends stand `gap` off the other wall (2 mm sheet): an edge weld
+/// fills it silently within 10 % of the sheet, tells a wider gap, and is refused naming the gap
+/// once it reaches the sheet's thickness (SM06-SM08).
+#[test]
+fn an_outside_weld_on_a_notched_corner_tells_or_refuses_a_wide_gap() {
+    let union = |a: Body, b: Body| solidcraft_kernel::boolean(&a, &b, BoolOp::Union).unwrap().unwrap();
+    for (gap, told, refused) in [(0.07, false, false), (0.8, true, false), (2.5, false, true)] {
+        let base = block([0.0, 0.0, 0.0], [60.0, 60.0, 2.0]);
+        let front = block([2.0 + gap, 0.0, 2.0], [60.0, 2.0, 40.0]);
+        let side = block([0.0, 2.0 + gap, 2.0], [2.0, 60.0, 40.0]);
+        let tray = union(union(base, front), side);
+        let on_face = |p: [f64; 3]| face("tray", tray.nearest_face(p.into()).unwrap().1, p);
+        let s = saved("edge", &[], vec![("line", vec![on_face([2.0 + gap, 1.0, 20.0]), on_face([1.0, 2.0 + gap, 20.0])])], |_| {});
+        match build_weld(&s, &[("tray", &tray)]) {
+            Err(WeldBuildRefusal::NotchTooWide { gap: got, .. }) => assert!(refused && (got - gap).abs() < 1e-6, "gap {gap}: refused naming {got}"),
+            Err(e) => panic!("gap {gap}: {e}"),
+            Ok(built) => {
+                assert!(!refused, "gap {gap}: built");
+                let gap_told = built.notices.iter().any(|n| matches!(n, WeldNotice::Edge(crate::weld_edge::EdgeNotice::Gap { .. })));
+                assert_eq!(gap_told, told, "gap {gap}: told {:?}", built.notices);
+                assert_eq!(built.notices.iter().any(|n| n.text().is_some_and(|w| w.contains("apart"))), told, "gap {gap}: in words");
+                assert_eq!(built.bodies.len(), 1, "gap {gap}: one fill");
+            }
+        }
+    }
+}
+
 /// T264: a 20 × 6 tab through a slot 0.3 wider all round, 3 mm out on top, its four sides and the
 /// plate's top picked: one fillet across the clearance round the tab, its corners wrapped (the
 /// legs-2.5 triangle along 52 mm and turned a quarter round each corner, 178.862 mm³).

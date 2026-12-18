@@ -326,6 +326,9 @@ impl WeldNotice {
                 angle.to_degrees()
             )),
             Self::Curved(what) => Some(what.clone()),
+            Self::Edge(crate::weld_edge::EdgeNotice::Gap { by }) => Some(format!(
+                "The plates stand {by:.2} mm apart, more than a tenth of the sheet (TWI's band for thin-sheet fusion joints): the weld bridges the gap."
+            )),
             _ => None,
         }
     }
@@ -388,6 +391,10 @@ pub enum WeldBuildRefusal {
     // (not `source`: thiserror takes a field so named for the error's cause)
     #[error("the parts are {gap:.1} mm apart; {what} allows at most {max:.1} mm ({standard})")]
     TooFarApart { gap: f64, max: f64, what: &'static str, standard: &'static str },
+    /// A wall's end stands farther off the other wall of its part than an outside corner weld
+    /// bridges ([`notch_fill`]).
+    #[error("a wall's end stands {gap:.1} mm off the other wall; {what} bridges at most {max:.1} mm ({standard}): close the corner")]
+    NotchTooWide { gap: f64, max: f64, what: &'static str, standard: &'static str },
     #[error(transparent)]
     Fillet(#[from] crate::weld_fillet::FilletRefusal),
     #[error(transparent)]
@@ -535,7 +542,7 @@ fn build_with(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&We
     if matches!(s.weld_type.as_str(), "edge" | "butt")
         && let Some(built) = notch_fill(s, parts)
     {
-        return Ok((built, None));
+        return Ok((built?, None));
     }
     if let Some((name, halves, split)) = one_part_halves(s, parts) {
         let mut all: Vec<(&str, &Body)> = parts.iter().copied().filter(|(n, _)| *n != name).collect();
@@ -631,13 +638,17 @@ fn planes_fillet(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<BuiltWeld>
 
 /// An outside corner weld on a notched corner of one part (a folded box whose two walls stop
 /// short of each other's outer faces): the notch between the walls' flat end faces filled flush
-/// with the walls' outer faces, along the stretch both end faces span. The picks are the two end
-/// faces, or an edge of each wall's end (of the faces round each edge, the pair making the
-/// smallest notch is taken). `None` where the picks are not two of one part, or no pair of
-/// their flat faces bounds a notch.
+/// with the walls' outer faces, wherever both walls' ends stand: each wall's end, whatever
+/// outline a relief cut it to and in however many flat pieces, is carried straight across the
+/// notch (and over the gap beside it, as far as its inner edge stands), and the fill is where
+/// both walls' carried ends meet. The picks are the two end faces, or an edge of
+/// each wall's end (of the faces round each edge, the pair making the smallest notch is taken).
+/// `None` where the picks are not two of one part, or no pair of their flat faces bounds a notch.
+/// A gap between a wall's end and the other wall past the joint's band (edge: 10 % of the sheet,
+/// refused from the sheet's own thickness; butt: refused past twice the sheet) is told or refused.
 /// shortcut: flush, whole (no convex face, lengths, From/To or end shapes); upgrade when a
 /// notched corner is welded with a face or in lengths.
-fn notch_fill(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<BuiltWeld> {
+fn notch_fill(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Result<BuiltWeld>> {
     let picks: Vec<Picked> = ["line", "area", "groove"].iter().filter_map(|k| picked(s, k, parts).ok()).flatten().collect();
     let [a, b] = picks[..] else { return None };
     if a.part != b.part {
@@ -684,24 +695,167 @@ fn notch_fill(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<BuiltWeld> {
             }
         }
     }
-    let (_, [ha, ma, hb, mb], [t0, t1], [na, nb, d]) = best?;
+    let (_, [ha, ma, hb, mb], _, [na, nb, d]) = best?;
+    // every flat piece of each wall's end in its end plane, beside this notch: a relief of any
+    // shape (round, square, slanted, torn, drawn in pieces) leaves the wall's end whatever
+    // outline it cut, and the fill follows those outlines
+    let all_faces: std::collections::BTreeSet<usize> = edges.iter().flat_map(|(fs, _)| fs.iter().map(|&f| f as usize)).collect();
+    let pieces = |n: [f64; 3], h: f64, across: [f64; 3], lo: f64, hi: f64| -> Vec<(usize, Vec<[f64; 3]>)> {
+        all_faces
+            .iter()
+            .filter(|&&f| normal(f).is_some_and(|m| dot(m, n) > 1.0 - 1e-9))
+            .map(|&f| (f, points(f)))
+            .filter(|(_, ps)| {
+                let (p0, p1) = range(ps, n);
+                let (q0, q1) = range(ps, across);
+                !ps.is_empty() && (p0 - h).abs() < 1e-6 && (p1 - h).abs() < 1e-6 && q0 > lo - 1e-6 && q1 < hi + 1e-6
+            })
+            .collect()
+    };
+    let (ends_a, ends_b) = (pieces(na, ha, nb, hb, mb), pieces(nb, hb, na, ha, ma));
+    // the stretches along the corner where both walls' ends stand
+    let spans = |ends: &[(usize, Vec<[f64; 3]>)]| merged(ends.iter().map(|(_, ps)| range(ps, d)).collect());
+    let stretches = crossing(&spans(&ends_a), &spans(&ends_b));
+    // the walls' sheets: how far each wall's end reaches across the notch, and the gaps between
+    // each wall's end and the other wall
+    let reach = |ends: &[(usize, Vec<[f64; 3]>)], n: [f64; 3]| ends.iter().map(|(_, ps)| range(ps, n).0).fold(f64::INFINITY, f64::min);
+    let (gap_b, gap_a) = (reach(&ends_a, nb), reach(&ends_b, na));
+    // the wider gap, and the thinner wall's sheet
+    let gap = (gap_a - ha).max(gap_b - hb).max(0.0);
+    let sheet = (ma - gap_a).min(mb - gap_b);
+    let edge = s.weld_type == "edge";
+    let joint = if edge { Joint::Edge } else { Joint::Butt };
+    let band = s.tolerance(joint, Deviation::Gap, Sizes { t: sheet, reach: Some(sheet), ..Sizes::default() }, level(s));
+    let mut notices = Vec::new();
+    if let Some(band) = band {
+        if let Some(past) = band.refused_past
+            && gap > past + GAP_SLACK
+        {
+            let (what, standard) = if edge {
+                ("an edge weld", "proposed: the walls' own sheet; a wider gap is filled wider than the walls it joins")
+            } else {
+                ("a butt weld", band.source)
+            };
+            return Some(Err(WeldBuildRefusal::NotchTooWide { gap, max: past, what, standard }));
+        }
+        if edge && gap > band.silent.max(crate::weld_tolerance::ACCURACY) {
+            notices.push(WeldNotice::Edge(EdgeNotice::Gap { by: gap }));
+        }
+    }
     // the point at `alpha` along na, `beta` along nb, `t` along d
     let den = dot(na, cross(nb, d));
-    let at = |alpha: f64, beta: f64| vscale(vadd(vadd(vscale(cross(nb, d), alpha), vscale(cross(d, na), beta)), vscale(cross(na, nb), t0)), 1.0 / den);
-    let origin = at(ha, hb);
+    let at = |alpha: f64, beta: f64, t: f64| vscale(vadd(vadd(vscale(cross(nb, d), alpha), vscale(cross(d, na), beta)), vscale(cross(na, nb), t)), 1.0 / den);
     let y = vunit(vsub(nb, vscale(na, dot(na, nb))))?;
-    let flat = |p: [f64; 3]| Vec2::new(dot(vsub(p, origin), na), dot(vsub(p, origin), y));
-    let mut corners = [at(ha, hb), at(ma, hb), at(ma, mb), at(ha, mb)].map(flat);
-    let area = (corners[1].x - corners[0].x) * (corners[2].y - corners[0].y) - (corners[2].x - corners[0].x) * (corners[1].y - corners[0].y);
-    if area < 0.0 {
-        corners.reverse();
+    // the notch's section from alpha a0 to a1 and beta b0 to b1, extruded over t0..t1
+    let prism = |[a0, a1, b0, b1]: [f64; 4], t0: f64, t1: f64| -> Option<Body> {
+        let origin = at(ha, hb, t0);
+        let flat = |p: [f64; 3]| Vec2::new(dot(vsub(p, origin), na), dot(vsub(p, origin), y));
+        let corners = [at(a0, b0, t0), at(a1, b0, t0), at(a1, b1, t0), at(a0, b1, t0)].map(flat);
+        let section = Region2 { outer: Loop2::polygon(&counter_clockwise(corners.to_vec())), holes: Vec::new() };
+        // the frame's normal (x × y) runs along d: na × nb is d's own direction
+        let frame = Plane { origin: Vec3::from(origin), x: Vec3::from(na), y: Vec3::from(y) };
+        extrude_planar_regions(&frame, &[section], 0.0, t1 - t0).ok()
+    };
+    // each piece of a wall's end carried straight across the notch, out to the other wall's outer face
+    let carried = |f: usize, n: [f64; 3], depth: f64| -> Option<Body> {
+        let outline = face_outline(&edges, f)?;
+        let x = d;
+        let yy = vunit(cross(n, d))?;
+        let origin = outline[0];
+        let flat: Vec<Vec2> = outline.iter().map(|p| Vec2::new(dot(vsub(*p, origin), x), dot(vsub(*p, origin), yy))).collect();
+        let section = Region2 { outer: Loop2::polygon(&counter_clockwise(flat)), holes: Vec::new() };
+        // x × y = d × (n × d) = n: out of the wall's end, into the notch
+        let frame = Plane { origin: Vec3::from(origin), x: Vec3::from(x), y: Vec3::from(yy) };
+        extrude_planar_regions(&frame, &[section], 0.0, depth).ok()
+    };
+    let join = |a: Option<Body>, b: Body| match a {
+        Some(a) => solidcraft_kernel::boolean(&a, &b, BoolOp::Union).ok().flatten(),
+        None => Some(b),
+    };
+    // where a wall's end stands, carried across the notch: each piece of it, and over the gap
+    // between it and the other wall, the stretch its inner edge stands along
+    let standing = |ends: &[(usize, Vec<[f64; 3]>)], n: [f64; 3], across: [f64; 3], depth: f64, inner: f64, strip: Option<[f64; 4]>| -> Option<Body> {
+        let mut all = None;
+        for (f, ps) in ends {
+            if let Some(piece) = carried(*f, n, depth) {
+                all = join(all, piece);
+            }
+            let edge: Vec<[f64; 3]> = ps.iter().copied().filter(|p| (dot(*p, across) - inner).abs() < 1e-6).collect();
+            let (t0, t1) = range(&edge, d);
+            if t1 - t0 > 1e-6
+                && let Some(over) = strip.and_then(|strip| prism(strip, t0, t1))
+            {
+                all = join(all, over);
+            }
+        }
+        all
+    };
+    let side_a = standing(&ends_a, na, nb, ma - ha, gap_b, (gap_b - hb > 1e-6).then_some([ha, ma, hb, gap_b]))?;
+    let side_b = standing(&ends_b, nb, na, mb - hb, gap_a, (gap_a - ha > 1e-6).then_some([ha, gap_a, hb, mb]))?;
+    // the fill: where both walls' ends stand
+    let fill = solidcraft_kernel::boolean(&side_a, &side_b, BoolOp::Intersect).ok().flatten()?;
+    let length = stretches.iter().map(|[t0, t1]| t1 - t0).sum();
+    notices.push(WeldNotice::PathLength { length });
+    Some(Ok(BuiltWeld { bodies: vec![fill], notices }))
+}
+
+/// `spans` merged where they touch or overlap, in order.
+fn merged(mut spans: Vec<(f64, f64)>) -> Vec<[f64; 2]> {
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut out: Vec<[f64; 2]> = Vec::new();
+    for (lo, hi) in spans {
+        match out.last_mut() {
+            Some(last) if lo <= last[1] + 1e-6 => last[1] = last[1].max(hi),
+            _ => out.push([lo, hi]),
+        }
     }
-    let section = Region2 { outer: Loop2::polygon(&corners), holes: Vec::new() };
-    let frame = Plane { origin: Vec3::from(origin), x: Vec3::from(na), y: Vec3::from(y) };
-    // the frame's normal (x × y) runs along d: na × nb is d's own direction
-    let length = t1 - t0;
-    let body = extrude_planar_regions(&frame, &[section], 0.0, length).ok()?;
-    Some(BuiltWeld { bodies: vec![body], notices: vec![WeldNotice::PathLength { length }] })
+    out
+}
+
+/// Where the spans of `a` and of `b` both run, each stretch longer than a hair.
+fn crossing(a: &[[f64; 2]], b: &[[f64; 2]]) -> Vec<[f64; 2]> {
+    a.iter().flat_map(|x| b.iter().map(move |y| [x[0].max(y[0]), x[1].min(y[1])])).filter(|[lo, hi]| hi - lo > 1e-6).collect()
+}
+
+/// `points` turned counter-clockwise.
+fn counter_clockwise(mut points: Vec<Vec2>) -> Vec<Vec2> {
+    let n = points.len();
+    let area: f64 = (0..n).map(|i| points[i].x * points[(i + 1) % n].y - points[(i + 1) % n].x * points[i].y).sum();
+    if area < 0.0 {
+        points.reverse();
+    }
+    points
+}
+
+/// The outer outline of flat face `face`, its edges' exact points chained into one closed loop
+/// (`edges` as [`Body::edge_faces_and_points`] gives them): of several loops, the longest.
+/// shortcut: a hole in the face is not kept; upgrade when a wall's end with a hole is welded.
+fn face_outline(edges: &[(Vec<u32>, Vec<Vec3>)], face: usize) -> Option<Vec<[f64; 3]>> {
+    let mut left: Vec<Vec<[f64; 3]>> =
+        edges.iter().filter(|(fs, ps)| fs.contains(&(face as u32)) && ps.len() > 1).map(|(_, ps)| ps.iter().map(|v| [v.x, v.y, v.z]).collect()).collect();
+    let near = |p: [f64; 3], q: [f64; 3]| dot(vsub(p, q), vsub(p, q)) < 1e-10;
+    let mut best: Option<(f64, Vec<[f64; 3]>)> = None;
+    while let Some(mut chain) = left.pop() {
+        while let (Some(&first), Some(&last)) = (chain.first(), chain.last()) {
+            if chain.len() > 2 && near(first, last) {
+                break;
+            }
+            let Some(i) = left.iter().position(|e| e.first().is_some_and(|&p| near(p, last)) || e.last().is_some_and(|&p| near(p, last))) else { break };
+            let mut next = left.swap_remove(i);
+            if !next.first().is_some_and(|&p| near(p, last)) {
+                next.reverse();
+            }
+            chain.extend(next.into_iter().skip(1));
+        }
+        if chain.len() > 3 && chain.first().zip(chain.last()).is_some_and(|(&a, &b)| near(a, b)) {
+            chain.pop();
+            let long: f64 = (0..chain.len()).map(|i| vsub(chain[(i + 1) % chain.len()], chain[i])).map(|v| dot(v, v).sqrt()).sum();
+            if best.as_ref().is_none_or(|(l, _)| long > *l) {
+                best = Some((long, chain));
+            }
+        }
+    }
+    best.map(|(_, chain)| chain)
 }
 
 /// What a half of a part cut for a one-part seam ([`one_part_halves`]) is called among the parts.
