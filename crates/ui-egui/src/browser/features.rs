@@ -59,6 +59,7 @@ pub(crate) fn reveal(app: &mut SolveApp, id: u64, body: &str) {
     let scope = if path.is_empty() { format!("c{component}") } else { occurrence_key(&path) };
     app.tree.open_row(&scope);
     app.tree.expanded.insert(format!("{scope}/features"));
+    app.tree.shown_instance = Some(path.clone());
     app.tree.reveal_feature = Some(Reveal { id, path, history: false });
 }
 
@@ -86,6 +87,7 @@ pub(crate) fn reveal_in_history(app: &mut SolveApp, id: u64) {
     let scope = if path.is_empty() { format!("c{component}") } else { occurrence_key(&path) };
     set_open(app, &scope, path.is_empty() || start_open, true);
     set_open(app, &format!("{scope}/history"), true, true);
+    app.tree.shown_instance = Some(path.clone());
     app.tree.reveal_occurrence = None;
     app.tree.reveal_construction = None;
     for folder in folder_chain(&app.session.doc.timeline_groups, id) {
@@ -1980,6 +1982,9 @@ mod tests {
         );
         h.app.viewport.hover = None;
         assert_eq!(Lit::of(&mut h.app).paths, std::slice::from_ref(&pin));
+        // The rows the find opened moved under the pointer, which may now rest on a row that
+        // lights its own body: the selection's marks go even then, the hover's not being one.
+        h.app.viewport.hover_bodies.clear();
         h.app.run("select.clear", json!({})).unwrap();
         assert!(Lit::of(&mut h.app).paths.is_empty(), "the marks go with the selection");
         assert!(!h.app.tree.found_rows.is_empty());
