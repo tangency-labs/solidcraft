@@ -413,6 +413,24 @@ fn a_hole_at_a_slant_is_cut_from_the_flat_as_its_shadow() {
     assert!((exact_volume(&s) - want).abs() < 1e-5 * hole * T, "{} vs {want}", exact_volume(&s));
 }
 
+/// A hole at a slant takes more than the hole from the sheet, so the cut says so (#34076): a
+/// slanted one warns, and a hole square to the plate does not.
+#[test]
+fn a_hole_at_a_slant_warns_that_the_sheet_cuts_its_shadow() {
+    let drill = |tilt_deg: f64| {
+        let mut s = plate();
+        let tilt = tilt_deg.to_radians();
+        let axis = [tilt.det_sin(), 0.0, tilt.det_cos()];
+        let base = [50.0 - 10.0 * axis[0], 30.0, 1.0 - 10.0 * axis[2]];
+        let reply = run(&mut s, "solid.cylinder", json!({"radius": 4.0, "height": 20, "base": base, "axis": axis, "operation": "cut"}));
+        warning(&reply)
+    };
+    assert_eq!(drill(0.0), "", "a hole square to the plate is cut as made");
+    let w = drill(15.0);
+    assert!(w.contains("not square to the sheet") && w.contains("cut square through its thickness"), "{w:?}");
+    assert!(drill(30.0).contains("not square to the sheet"));
+}
+
 /// The same slanted hole in a plate 1500 long: the shadow reads the walls in steps of a hundredth
 /// of the body's size, at most 1 mm but never under ten times the sag its edges are read within,
 /// and past a metre that sag (a ten-thousandth of the size) puts the floor above the cap. The

@@ -14146,7 +14146,7 @@ fn absorb_sheet_cuts(
     // is caught there.
     let drawn = after.cut_extents.get(&f.id).copied();
     for (i, absorbed) in crate::sheet_surface_cuts::absorb(before, after, f, weigh || !cuts, drawn.as_ref())? {
-        let (mut sk, built) = match absorbed {
+        let (mut sk, built, slanted) = match absorbed {
             crate::sheet_surface_cuts::Absorbed::Read(read) => *read,
             // An intersect keeps what lies in its tool and takes the rest: refused, it says what
             // the sheet can read back instead.
@@ -14176,6 +14176,17 @@ fn absorb_sheet_cuts(
                 continue;
             }
         };
+        // A cut whose walls aren't square to the panel goes through it as its shadow: more than
+        // the cut took leaves the sheet, and its body is built without it (#34076).
+        if slanted {
+            append_warning(
+                warning,
+                format!(
+                    "`{}`: {} is not square to the sheet. Sheet metal is cut square through its thickness, so this removes more material than the slanted cut shows",
+                    sk.body, f.name
+                ),
+            );
+        }
         // Read back, the sheet and its holes are the body's again.
         sk.scaled = None;
         // The sheet remembers where the cut's letters went.

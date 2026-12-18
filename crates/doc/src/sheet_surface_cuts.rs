@@ -1837,7 +1837,8 @@ fn outline_edge(body: &str, f: &Feature) -> Option<String> {
 /// What [`absorb`] made of a sheet: the sheet read with its body built again, or why the sheet
 /// can't hold the change.
 pub(crate) enum Absorbed {
-    Read(Box<(SurfaceSheet, Body)>),
+    /// The sheet, its body built again, and whether the cut leans to a flat panel (see [`Read::slanted`]).
+    Read(Box<(SurfaceSheet, Body, bool)>),
     Refused(String),
 }
 
@@ -1876,7 +1877,7 @@ pub(crate) fn absorb(before: &ModelState, after: &ModelState, f: &Feature, weigh
             continue;
         }
         match cut(sk, &was.body, &now.body, weigh, drawn) {
-            Ok((cut, built)) => {
+            Ok((cut, built, slanted)) => {
                 let drilled_tip = matches!(
                     &f.kind,
                     FeatureKind::Hole { hole: crate::HoleKind::Drilled { .. } | crate::HoleKind::Counterbore { tip_angle: Some(_), .. }, .. }
@@ -1885,7 +1886,7 @@ pub(crate) fn absorb(before: &ModelState, after: &ModelState, f: &Feature, weigh
                 if drilled_tip {
                     out.push((i, Absorbed::Refused(format!("`{}`: what {} cut {NOT_SQUARE}: not supported yet (a drill point)", sk.body, f.name))));
                 } else {
-                    out.push((i, Absorbed::Read(Box::new((cut, built)))));
+                    out.push((i, Absorbed::Read(Box::new((cut, built, slanted)))));
                 }
             }
             Err(e) => {
@@ -1901,14 +1902,15 @@ pub(crate) fn absorb(before: &ModelState, after: &ModelState, f: &Feature, weigh
 /// flat panels, and its body built again. Every face the cut made must lie in a panel or a piece
 /// of the flat it was read in. Weighed (`weigh`), the body built again must also weigh what `now`
 /// does: a check of the reading itself, which costs more than the rest of it. The extrude `drawn`
-/// that made the cut, if one did, gives its pockets their depths.
+/// that made the cut, if one did, gives its pockets their depths. It also says whether a flat
+/// panel's cut had walls leaning to it, which the sheet takes as their shadow.
 pub(crate) fn cut(
     sk: &SurfaceSheet,
     was: &Body,
     now: &Body,
     weigh: bool,
     drawn: Option<&Drawn>,
-) -> std::result::Result<(SurfaceSheet, Body), String> {
+) -> std::result::Result<(SurfaceSheet, Body, bool), String> {
     let walls = made(was, now, tolerance(was));
     let (mut out, read) = onto_panels(sk, was, now, Some(&walls), drawn, tolerance(was))?;
     // Nothing else may have been cut: a bend's material, or anything the panels' faces don't show.
@@ -1919,7 +1921,7 @@ pub(crate) fn cut(
     if weigh {
         weighed(sk, &out, &built, now, read.shadowed)?;
     }
-    Ok((out, built))
+    Ok((out, built, read.slanted))
 }
 
 /// Whether `built`, the sheet `out` that the cut of `sk` to `now` was read into, weighs what `now`
@@ -2039,6 +2041,10 @@ fn names(sk: &SurfaceSheet, pieces: &[(Piece, Region2)], reach: &BTreeSet<usize>
 #[derive(Default)]
 struct Read {
     shadowed: bool,
+    /// A flat panel's cut had walls leaning to it (a hole at a slant, a taper), read as their
+    /// shadow: more leaves the sheet than the cut took. A cut across a seam, a joint or a roll,
+    /// or one square to the panel, never sets it.
+    slanted: bool,
     claimed: BTreeSet<usize>,
 }
 
@@ -2487,6 +2493,7 @@ fn onto_panels(
             kept
         } else if strict && !others.is_empty() {
             taken.shadowed = true;
+            taken.slanted |= leaning;
             shadow(now, &qb, &slab, &others, &panel.name, 0.0, tol, sag)?
         } else if strict {
             // Its walls here run on past the panel.
