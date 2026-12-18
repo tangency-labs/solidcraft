@@ -1963,7 +1963,36 @@ fn fit_section_of_a_four_filleted_box_is_closed() {
     assert_eq!(profiles.len(), 1, "section must form one closed profile: {si}");
     let want_area = 80.0 * 60.0 - (4.0 - std::f64::consts::PI) * 25.0;
     let area = profiles[0]["area_mm2"].as_f64().unwrap();
-    assert!((area - want_area).abs() < 1e-4, "area {area} vs {want_area}: {si}");
+    assert!((area - want_area).abs() < 1e-9, "area {area} vs {want_area}: {si}");
+    // Every arc end lands on its exact tangent point, not pulled inward along the arc.
+    let exact_corners = [
+        ([5.0, 5.0], [0.0, 5.0], [5.0, 0.0]),
+        ([5.0, 55.0], [5.0, 60.0], [0.0, 55.0]),
+        ([75.0, 5.0], [75.0, 0.0], [80.0, 5.0]),
+        ([75.0, 55.0], [80.0, 55.0], [75.0, 60.0]),
+    ];
+    for (want_c, want_a, want_b) in exact_corners {
+        let found = curves.iter().any(|c| {
+            c["type"] == "arc"
+                && (at(&c["center_at"])[0] - want_c[0]).det_hypot(at(&c["center_at"])[1] - want_c[1]) < 1e-9
+                && (c["radius"].as_f64().unwrap() - 5.0).abs() < 1e-9
+                && (at(&c["start_at"])[0] - want_a[0]).det_hypot(at(&c["start_at"])[1] - want_a[1]) < 1e-9
+                && (at(&c["end_at"])[0] - want_b[0]).det_hypot(at(&c["end_at"])[1] - want_b[1]) < 1e-9
+        });
+        assert!(found, "missing exact corner arc centred at {want_c:?}: {si}");
+    }
+
+    // Solid mount (4 vertical fillets, cylindrical boss and 3 vertical holes): exact to 1e-9.
+    let mut m = Session::default();
+    mount(&mut m);
+    for z in [0.0, 6.0, 12.0] {
+        let si = fit_section_at(&mut m, "Mount", z);
+        if z > 0.0 && z < 12.0 {
+            assert_plate_section(&si, 1e-9);
+        } else {
+            assert!(ends_meet(&si), "solid mount at z = {z} must stay closed: {si}");
+        }
+    }
 }
 
 /// A prism of radius 7 and 30 mm tall with `n` sides, as a mesh without normals: its sides, a

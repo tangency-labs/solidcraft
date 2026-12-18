@@ -53,6 +53,21 @@ pub fn revolved_face_section(body: &Body, face: usize, plane: &Plane) -> Result<
     }
 }
 
+/// [`revolved_face_section`], and transverse/non-axial closed-form cuts too: circles for
+/// cylinders, cones and tori cut square to their axis and spheres at any offset, and lines for
+/// non-parallel planes (`Ok(None)` for coplanar planes or tilted curved faces).
+///
+/// # Errors
+/// As [`axial_face_section`].
+pub fn plane_face_section(body: &Body, face: usize, plane: &Plane) -> Result<Option<Vec<AxialPiece>>> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.plane_face_section(body, face, plane),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(crate::KernelError::Failed(format!("plane_face_section: {NO_KERNEL}"))),
+    }
+}
+
 /// Gives the ends of `pieces`, the [`revolved_face_section`]s of `body`'s faces by one plane,
 /// that lie within a few model tolerances of each other one shared point, in place, so two faces
 /// that find their shared vertex each from its own edge give one point. A mesh body, and the build

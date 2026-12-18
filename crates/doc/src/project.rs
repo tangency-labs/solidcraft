@@ -5376,18 +5376,18 @@ fn axial_section(body: &crate::ModelBody, plane: &Plane, face: u32) -> Result<Op
     Ok(Some(axial_pieces_to_link_geom(pieces, plane)))
 }
 
-/// The section of face `face` of `body` by the sketch plane, exactly, when the face's surface is
-/// a plane square to the cutting plane or one of revolution whose axis lies in the cutting plane
-/// ([`solidcraft_kernel::revolved_face_section`]), in the model's space. `None` for any other
-/// face or plane.
-fn revolved_section(body: &crate::ModelBody, plane: &Plane, face: u32) -> Result<Option<Vec<solidcraft_kernel::AxialPiece>>> {
-    solidcraft_kernel::revolved_face_section(&body.body, face as usize, plane).map_err(|e| DocError::Invalid(e.to_string()))
+/// The section of face `face` of `body` by the sketch plane, exactly, when its surface has a
+/// closed-form line or circle cut in `plane` ([`solidcraft_kernel::plane_face_section`]: axial
+/// sections of revolved faces, cylinders/cones/tori cut square to their axis, spheres at any
+/// offset, and non-coplanar planes), in the model's space. `None` for any other face or plane.
+fn plane_section(body: &crate::ModelBody, plane: &Plane, face: u32) -> Result<Option<Vec<solidcraft_kernel::AxialPiece>>> {
+    solidcraft_kernel::plane_face_section(&body.body, face as usize, plane).map_err(|e| DocError::Invalid(e.to_string()))
 }
 
-/// Section of a whole body by `plane` (#29763): every face that has an exact section in `plane`
-/// ([`revolved_section`]: cylinders, cones, spheres and tori whose axis lies in `plane`, and flat
-/// faces square to `plane`) is sectioned from its exact B-rep geometry; any remaining faces fall
-/// back to [`section_excluding`] on the display mesh.
+/// Section of a whole body by `plane` (#29763, #34571): every face that has an exact closed-form
+/// section in `plane` ([`plane_section`]) is sectioned from its exact B-rep geometry; any
+/// remaining faces fall back to [`section_excluding`] on the display mesh, with mesh-fitted arcs
+/// joined onto adjacent exact lines so the outline stays closed.
 fn body_section(body: &crate::ModelBody, plane: &Plane, mesh: impl FnOnce() -> std::sync::Arc<Mesh>) -> Result<Vec<LinkGeom>> {
     if body.body.is_mesh() {
         let mesh = mesh();
@@ -5398,7 +5398,7 @@ fn body_section(body: &crate::ModelBody, plane: &Plane, mesh: impl FnOnce() -> s
     let mut exact_faces = std::collections::BTreeSet::new();
     for index in 0..face_count {
         let Ok(face) = u32::try_from(index) else { break };
-        if let Some(pieces) = revolved_section(body, plane, face)? {
+        if let Some(pieces) = plane_section(body, plane, face)? {
             exact.extend(pieces);
             exact_faces.insert(face);
         }
@@ -5416,7 +5416,11 @@ fn body_section(body: &crate::ModelBody, plane: &Plane, mesh: impl FnOnce() -> s
     if exact_faces.len() < face_count {
         let mesh = mesh();
         if mesh.tri_face.iter().any(|f| !exact_faces.contains(f)) {
+            let exact_count = out.len();
             out.extend(section_excluding(plane, &mesh, &exact_faces, shaded_flat(body)));
+            if out.len() > exact_count {
+                out = join_rounds(out, exact_count, size * 1e-5);
+            }
         }
     }
     Ok(out)
@@ -5506,7 +5510,7 @@ fn section_with_faces(plane: &Plane, m: &Mesh, faces: SectionFaces<'_>, shaded_f
     // there an arc's end joins only the curve end nearest it, when that is a line's, and not a
     // line of the outline beside it (a thin wall's other side). Two arcs that meet part by up to
     // twice that, and are stitched where they are each other's nearest.
-    if shaded_flat { stitch_ends(join_rounds_nearest(fitted, within), 3.0 * within) } else { join_rounds(fitted, size * 1e-5) }
+    if shaded_flat { stitch_ends(join_rounds_nearest(fitted, within), 3.0 * within) } else { join_rounds(fitted, 0, size * 1e-5) }
 }
 
 /// A fit puts each arc's ends on its own circle, so two pieces that met at one point of the
@@ -5616,8 +5620,8 @@ fn join_rounds_nearest(mut fitted: Vec<LinkGeom>, tol: f64) -> Vec<LinkGeom> {
 /// Where the fit left a line and an arc ends apart by at most `tol`, both end at one point. A
 /// line can swallow an arc's first chord (a mesh crossing just past the tangent line), and
 /// [`refine_round`] moves an arc's ends but not the lines': the outline would not close.
-fn join_rounds(mut fitted: Vec<LinkGeom>, tol: f64) -> Vec<LinkGeom> {
-    for i in 0..fitted.len() {
+fn join_rounds(mut fitted: Vec<LinkGeom>, start: usize, tol: f64) -> Vec<LinkGeom> {
+    for i in start..fitted.len() {
         let Some(&LinkGeom::Arc { c, mut a, mut b }) = fitted.get(i) else { continue };
         let r = c.dist(a);
         for end in [&mut a, &mut b] {
@@ -5985,7 +5989,7 @@ fn refine_round(g: LinkGeom, exact: &[Vec2], tol: f64) -> LinkGeom {
     if c2.dist(c) > tol || (r2 - r).abs() > tol || near.iter().any(|p| (p.dist(c2) - r2).abs() > tol * 1e-3) {
         return g;
     }
-    let on = |q: Vec2| c2 + (q - c).normalized().unwrap_or(Vec2::X) * r2;
+    let on = |q: Vec2| c2 + (q - c2).normalized().unwrap_or(Vec2::X) * r2;
     match g {
         LinkGeom::Arc { a, b, .. } => LinkGeom::Arc { c: c2, a: on(a), b: on(b) },
         _ => LinkGeom::Circle(c2, r2),

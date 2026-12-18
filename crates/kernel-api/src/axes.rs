@@ -89,6 +89,10 @@ pub trait SurfaceAxes: Backend {
     fn axial_face_section(&self, body: &Self::Form, face: usize, plane: &Plane) -> Result<Option<Vec<AxialPiece>>, Self::Error>;
     /// [`SurfaceAxes::axial_face_section`], and a plane face too when its normal lies in `plane`.
     fn revolved_face_section(&self, body: &Self::Form, face: usize, plane: &Plane) -> Result<Option<Vec<AxialPiece>>, Self::Error>;
+    /// [`SurfaceAxes::revolved_face_section`], and transverse/non-axial closed-form cuts too:
+    /// circles for cylinders, cones and tori cut square to their axis and spheres at any offset,
+    /// and lines for non-parallel planes (`None` for coplanar planes or tilted curved faces).
+    fn plane_face_section(&self, body: &Self::Form, face: usize, plane: &Plane) -> Result<Option<Vec<AxialPiece>>, Self::Error>;
     /// Gives the ends of `pieces`, the [`SurfaceAxes::revolved_face_section`]s of `body`'s faces
     /// by one plane, that lie within a few model tolerances of each other one shared point, in
     /// place. A mesh body moves nothing.

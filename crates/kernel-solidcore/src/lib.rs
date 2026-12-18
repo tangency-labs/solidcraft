@@ -781,6 +781,7 @@ pub use surface_kind::faces_about_axis;
 pub use surface_kind::like_features;
 pub use surface_kind::meeting_levels;
 pub use surface_kind::meeting_levels_on_axis;
+pub use surface_kind::plane_face_section;
 pub use surface_kind::points_round_axis;
 pub use surface_kind::revolved_face_section;
 pub use surface_kind::rim_circle;

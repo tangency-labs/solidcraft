@@ -287,6 +287,193 @@ fn meridians(
     })
 }
 
+/// Closed-form section curves of `surface` in the plane through `plane_point` with unit normal
+/// `n` that are not axial meridians: circles where a plane cuts a cylinder, cone or torus square
+/// to its axis or any sphere, and lines where a non-parallel plane meets it (empty when a
+/// parallel plane, cone, sphere or torus misses the plane; `None` for a coplanar plane or a
+/// tilted cylinder, cone or torus).
+fn transverse_meridians(
+    surface: &Revolved,
+    plane_point: Point3,
+    n: Vec3,
+    extent: &[Point3],
+    tol: f64,
+) -> Option<Vec<Meridian>> {
+    let into_plane = |p: Point3| p - n * (p - plane_point).dot(n);
+    let parallel = |o: Point3, axis: Vec3| -> Option<(f64, Point3)> {
+        let a = axis.unitize().ok()?;
+        let (lo, hi) = extent
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+                let s = (*p - o).dot(a);
+                (lo.min(s), hi.max(s))
+            });
+        let span = if lo.is_finite() {
+            (hi - lo).max(1.0)
+        } else {
+            1.0
+        };
+        if a.cross(n).length() * span > tol {
+            return None;
+        }
+        let an = a.dot(n);
+        if an.abs() < 0.5 {
+            return None;
+        }
+        let t = (plane_point - o).dot(n) / an;
+        Some((t, into_plane(o + a * t)))
+    };
+    let circle_frame = || -> Option<(Vec3, Vec3)> {
+        let [_, e1, _] = n.make_unit_ortho_vectors(None).ok()?;
+        Some((e1, n.cross(e1)))
+    };
+    match *surface {
+        Revolved::Cylinder {
+            origin,
+            axis,
+            radius,
+        } => {
+            if radius <= tol {
+                return None;
+            }
+            let (_, centre) = parallel(origin, axis)?;
+            let (e1, e2) = circle_frame()?;
+            Some(vec![Meridian::Circle {
+                centre,
+                radius,
+                e1,
+                e2,
+            }])
+        }
+        Revolved::Cone {
+            apex,
+            axis,
+            half_angle,
+        } => {
+            if half_angle <= 0.0 || half_angle >= 0.5 * PI {
+                return None;
+            }
+            let (t, centre) = parallel(apex, axis)?;
+            if t <= tol {
+                return Some(Vec::new());
+            }
+            let (sin, cos) = det::sin_cos(half_angle);
+            if cos <= 0.0 {
+                return None;
+            }
+            let radius = t * (sin / cos);
+            if !radius.is_finite() || radius <= tol {
+                return Some(Vec::new());
+            }
+            let (e1, e2) = circle_frame()?;
+            Some(vec![Meridian::Circle {
+                centre,
+                radius,
+                e1,
+                e2,
+            }])
+        }
+        Revolved::Sphere { centre, radius } => {
+            if radius <= tol {
+                return None;
+            }
+            let d = (centre - plane_point).dot(n);
+            if d.abs() >= radius - tol {
+                return Some(Vec::new());
+            }
+            let r_sec = (radius * radius - d * d).sqrt();
+            if !r_sec.is_finite() || r_sec <= tol {
+                return Some(Vec::new());
+            }
+            let (e1, e2) = circle_frame()?;
+            Some(vec![Meridian::Circle {
+                centre: into_plane(centre),
+                radius: r_sec,
+                e1,
+                e2,
+            }])
+        }
+        Revolved::Torus {
+            centre,
+            axis,
+            major,
+            minor,
+        } => {
+            if major <= tol || minor <= tol {
+                return None;
+            }
+            let (_, on_plane) = parallel(centre, axis)?;
+            let d = (centre - plane_point).dot(n);
+            if d.abs() >= minor - tol {
+                return Some(Vec::new());
+            }
+            let w = (minor * minor - d * d).sqrt();
+            if !w.is_finite() {
+                return None;
+            }
+            let (e1, e2) = circle_frame()?;
+            let mut out = vec![Meridian::Circle {
+                centre: on_plane,
+                radius: major + w,
+                e1,
+                e2,
+            }];
+            if major - w > tol {
+                out.push(Meridian::Circle {
+                    centre: on_plane,
+                    radius: major - w,
+                    e1,
+                    e2,
+                });
+            }
+            Some(out)
+        }
+        Revolved::Plane { point, normal } => {
+            let m = normal.unitize().ok()?;
+            let reach = extent
+                .iter()
+                .map(|p| (*p - plane_point).length())
+                .fold(0.0, f64::max)
+                .max(1.0);
+            let cross = n.cross(m);
+            let cross_len = cross.length();
+            if cross_len * reach <= tol {
+                // Parallel within `tol` over `extent`: disjoint gives an empty section, while a
+                // coplanar face stays `None` for the caller.
+                return ((point - plane_point).dot(n).abs() > tol).then(Vec::new);
+            }
+            if cross_len <= 1e-6 {
+                return None;
+            }
+            let dir = cross.unitize().ok()?;
+            let q = into_plane(point);
+            let e = (m - n * m.dot(n)).unitize().ok()?;
+            let denom = e.dot(m);
+            if denom.abs() <= 1e-12 {
+                return None;
+            }
+            Some(vec![Meridian::Line {
+                base: q + e * ((point - q).dot(m) / denom),
+                dir,
+                from_base: false,
+            }])
+        }
+    }
+}
+
+/// All closed-form plane section curves of `surface` in the plane through `plane_point` with unit
+/// normal `n`: axial meridians first, then transverse/general closed-form cuts.
+fn plane_meridians(
+    surface: &Revolved,
+    plane_point: Point3,
+    n: Vec3,
+    extent: &[Point3],
+    tol: f64,
+) -> Option<Vec<Meridian>> {
+    meridians(surface, plane_point, n, extent, tol)
+        .or_else(|| transverse_meridians(surface, plane_point, n, extent, tol))
+}
+
 /// The pieces of one meridian between `cuts` (parameters, sorted), each with whether it lies
 /// on the face (`on_face` at its middle), joined where neighbours both do.
 fn trimmed<E>(
@@ -646,6 +833,25 @@ pub fn holds_axis(
             .is_ok_and(|n| meridians(surface, plane_point, n, extent, tol).is_some())
 }
 
+/// Whether [`plane_section`] has a closed-form section of `surface` by the plane through
+/// `plane_point` square to `plane_normal` over `extent` within `tol`: everything [`holds_axis`]
+/// covers plus cylinders, cones and tori whose axis is square to the plane, spheres at any
+/// offset, and non-coplanar planes. `false` for a coplanar plane, a tilted cylinder/cone/torus,
+/// a non-finite number or a zero normal.
+#[must_use]
+pub fn has_plane_section(
+    surface: &Revolved,
+    plane_point: Point3,
+    plane_normal: Vec3,
+    extent: &[Point3],
+    tol: f64,
+) -> bool {
+    usable(surface, plane_point, extent, tol)
+        && plane_normal
+            .unitize()
+            .is_ok_and(|n| plane_meridians(surface, plane_point, n, extent, tol).is_some())
+}
+
 /// The axis a set of surfaces share, as [`common_axis`] finds it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum CommonAxis {
@@ -750,7 +956,7 @@ pub fn axial_section<E>(
     extent: &[Point3],
     tol: f64,
     cuts: &[Point3],
-    mut on_face: impl FnMut(Point3) -> Result<bool, E>,
+    on_face: impl FnMut(Point3) -> Result<bool, E>,
 ) -> Result<Option<Vec<AxialPiece>>, E> {
     if !(usable(surface, plane_point, extent, tol) && usable(surface, plane_point, cuts, tol)) {
         return Ok(None);
@@ -761,10 +967,53 @@ pub fn axial_section<E>(
     let Some(lines) = meridians(surface, plane_point, n, extent, tol) else {
         return Ok(None);
     };
+    section_from_meridians(&lines, tol, cuts, on_face)
+}
+
+/// The closed-form section of a face on `surface` by the plane through `plane_point` square to
+/// `plane_normal`, whenever [`has_plane_section`] holds: axial meridians as [`axial_section`]
+/// gives them, plus circles for cylinders, cones and tori cut square to their axis and spheres at
+/// any offset, and lines for non-parallel planes (empty for disjoint parallel planes or missed
+/// spheres/cones/tori). `Ok(None)` when the cut has no line/circle closed form (coplanar plane or
+/// tilted cylinder/cone/torus) or an input is not usable.
+///
+/// # Errors
+///
+/// `on_face`'s error.
+pub fn plane_section<E>(
+    surface: &Revolved,
+    plane_point: Point3,
+    plane_normal: Vec3,
+    extent: &[Point3],
+    tol: f64,
+    cuts: &[Point3],
+    on_face: impl FnMut(Point3) -> Result<bool, E>,
+) -> Result<Option<Vec<AxialPiece>>, E> {
+    if !(usable(surface, plane_point, extent, tol) && usable(surface, plane_point, cuts, tol)) {
+        return Ok(None);
+    }
+    let Ok(n) = plane_normal.unitize() else {
+        return Ok(None);
+    };
+    let Some(lines) = plane_meridians(surface, plane_point, n, extent, tol) else {
+        return Ok(None);
+    };
+    section_from_meridians(&lines, tol, cuts, on_face)
+}
+
+fn section_from_meridians<E>(
+    lines: &[Meridian],
+    tol: f64,
+    cuts: &[Point3],
+    mut on_face: impl FnMut(Point3) -> Result<bool, E>,
+) -> Result<Option<Vec<AxialPiece>>, E> {
     // A meridian whose numbers overflowed gives no section; `holds_axis` keeps its verdict, which
     // is the axis test alone (CodeRabbit on #23751).
     if !lines.iter().all(Meridian::is_finite) {
         return Ok(None);
+    }
+    if lines.is_empty() {
+        return Ok(Some(Vec::new()));
     }
     // Each cut on the meridian it lies on (the nearest: every point of the boundary is on the
     // surface, so where it crosses the plane is on a meridian).

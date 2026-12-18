@@ -378,6 +378,22 @@ pub fn axial_face_section(b: &Body, face: usize, plane: &solidcore_record::Plane
 ///
 /// As [`axial_face_section`].
 pub fn revolved_face_section(b: &Body, face: usize, plane: &solidcore_record::Plane) -> Result<Option<Vec<AxialPiece>>> {
+    face_section_closed_form(b, face, plane, false)
+}
+
+/// [`revolved_face_section`], and transverse/non-axial closed-form cuts too: circles for
+/// cylinders, cones and tori cut square to their axis and spheres at any offset, and lines for
+/// non-parallel planes (`Ok(None)` for coplanar planes or tilted cylinders, cones and tori;
+/// `Ok(Some(vec![]))` when the plane misses the face).
+///
+/// # Errors
+///
+/// As [`axial_face_section`].
+pub fn plane_face_section(b: &Body, face: usize, plane: &solidcore_record::Plane) -> Result<Option<Vec<AxialPiece>>> {
+    face_section_closed_form(b, face, plane, true)
+}
+
+fn face_section_closed_form(b: &Body, face: usize, plane: &solidcore_record::Plane, include_transverse: bool) -> Result<Option<Vec<AxialPiece>>> {
     if b.is_mesh() {
         return Ok(None);
     }
@@ -388,7 +404,12 @@ pub fn revolved_face_section(b: &Body, face: usize, plane: &solidcore_record::Pl
     let tol = record.tolerance;
     let (origin, normal) = (arr(plane.origin), arr(plane.normal()));
     let corners = box_corners(b)?;
-    if !solidcore_ops::axial_section::holds_axis(&on, origin, normal, &corners, tol) {
+    let supported = if include_transverse {
+        solidcore_ops::axial_section::has_plane_section(&on, origin, normal, &corners, tol)
+    } else {
+        solidcore_ops::axial_section::holds_axis(&on, origin, normal, &corners, tol)
+    };
+    if !supported {
         return Ok(None);
     }
     let edges: Vec<&solidcore_record::brep::Edge> = face_edge_indices(b, face).into_iter().filter_map(|e| record.edges.get(e)).collect();
@@ -402,7 +423,11 @@ pub fn revolved_face_section(b: &Body, face: usize, plane: &solidcore_record::Pl
         cuts.extend(hits.into_iter().map(|p| arr(plane.to_world(p))));
     }
     let on_face = |[x, y, z]: [f64; 3]| b.point_lies_on_face(face, Vec3::new(x, y, z), tol).map(|found| found.is_some());
-    solidcore_ops::axial_section::axial_section(&on, origin, normal, &corners, tol, &cuts, on_face)
+    if include_transverse {
+        solidcore_ops::axial_section::plane_section(&on, origin, normal, &corners, tol, &cuts, on_face)
+    } else {
+        solidcore_ops::axial_section::axial_section(&on, origin, normal, &corners, tol, &cuts, on_face)
+    }
 }
 
 /// How many model tolerances apart two ends of section pieces of one body may be and still be

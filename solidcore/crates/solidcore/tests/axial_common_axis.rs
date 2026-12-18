@@ -389,3 +389,215 @@ fn section_piece_ends_near_each_other_become_one_point() {
         assert_eq!(pieces, apart, "gap {g}");
     }
 }
+
+/// Closed-form transverse and general plane sections (`plane_section` / `has_plane_section`):
+/// cylinders, cones and tori cut square to their axis, spheres at any offset, tilted planes,
+/// disjoint parallel planes (empty), and coplanar/tilted-curved rejections (`None`).
+#[test]
+fn plane_section_cuts_transverse_revolved_and_tilted_planes() {
+    use solidcore::geom::axial_section::{has_plane_section, plane_section};
+
+    let extent = [
+        v(-10.0, -10.0, 0.0),
+        v(10.0, -10.0, 0.0),
+        v(-10.0, 10.0, 0.0),
+        v(10.0, 10.0, 0.0),
+        v(-10.0, -10.0, 20.0),
+        v(10.0, -10.0, 20.0),
+        v(-10.0, 10.0, 20.0),
+        v(10.0, 10.0, 20.0),
+    ];
+    let z10 = v(0.0, 0.0, 10.0);
+    let nz = v(0.0, 0.0, 1.0);
+
+    // Quarter-circle vertical fillet cylinder centred at (5, 5, 0), radius 5, cut at z = 10.
+    let fillet = Revolved::Cylinder {
+        origin: v(5.0, 5.0, 0.0),
+        axis: nz,
+        radius: 5.0,
+    };
+    assert!(has_plane_section(&fillet, z10, nz, &extent, TOL));
+    let cuts = [v(0.0, 5.0, 10.0), v(5.0, 0.0, 10.0)];
+    let got = plane_section(
+        &fillet,
+        z10,
+        nz,
+        &extent,
+        TOL,
+        &cuts,
+        |p| -> Result<bool, ()> { Ok(p.x < 5.0 && p.y < 5.0) },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(got.len(), 1, "{got:?}");
+    match got[0] {
+        AxialPiece::Arc { centre, start, end } => {
+            assert!(centre.distance(v(5.0, 5.0, 10.0)) < 1e-12, "{centre:?}");
+            assert!(start.distance(v(0.0, 5.0, 10.0)) < 1e-12, "{start:?}");
+            assert!(end.distance(v(5.0, 0.0, 10.0)) < 1e-12, "{end:?}");
+        }
+        other => panic!("expected quarter-circle arc, got {other:?}"),
+    }
+
+    // Full vertical cylinder with a single seam cut gives a whole circle.
+    let seam = [v(10.0, 5.0, 10.0)];
+    let got = plane_section(
+        &fillet,
+        z10,
+        nz,
+        &extent,
+        TOL,
+        &seam,
+        |_| -> Result<bool, ()> { Ok(true) },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(got.len(), 1, "{got:?}");
+    match got[0] {
+        AxialPiece::Circle { centre, radius } => {
+            assert!(centre.distance(v(5.0, 5.0, 10.0)) < 1e-12, "{centre:?}");
+            assert!((radius - 5.0).abs() < 1e-12, "{radius}");
+        }
+        other => panic!("expected whole circle, got {other:?}"),
+    }
+
+    // Vertical cone with 45 deg half-angle, apex at origin, cut at z = 10 -> circle r = 10;
+    // cut below apex at z = -2 -> empty.
+    let cone = Revolved::Cone {
+        apex: v(0.0, 0.0, 0.0),
+        axis: nz,
+        half_angle: std::f64::consts::FRAC_PI_4,
+    };
+    let got = plane_section(&cone, z10, nz, &extent, TOL, &[], |_| -> Result<bool, ()> {
+        Ok(true)
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(got.len(), 1, "{got:?}");
+    match got[0] {
+        AxialPiece::Circle { centre, radius } => {
+            assert!(centre.distance(z10) < 1e-12, "{centre:?}");
+            assert!((radius - 10.0).abs() < 1e-12, "{radius}");
+        }
+        other => panic!("expected cone circle, got {other:?}"),
+    }
+    let missed = plane_section(
+        &cone,
+        v(0.0, 0.0, -2.0),
+        nz,
+        &extent,
+        TOL,
+        &[],
+        |_| -> Result<bool, ()> { Ok(true) },
+    )
+    .unwrap()
+    .unwrap();
+    assert!(missed.is_empty(), "{missed:?}");
+
+    // Off-center sphere r = 10 cut at z = 4 -> circle r = sqrt(84).
+    let sphere = Revolved::Sphere {
+        centre: v(0.0, 0.0, 0.0),
+        radius: 10.0,
+    };
+    let got = plane_section(
+        &sphere,
+        v(0.0, 0.0, 4.0),
+        nz,
+        &extent,
+        TOL,
+        &[],
+        |_| -> Result<bool, ()> { Ok(true) },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(got.len(), 1, "{got:?}");
+    match got[0] {
+        AxialPiece::Circle { centre, radius } => {
+            assert!(centre.distance(v(0.0, 0.0, 4.0)) < 1e-12, "{centre:?}");
+            assert!((radius - 84.0f64.sqrt()).abs() < 1e-12, "{radius}");
+        }
+        other => panic!("expected sphere circle, got {other:?}"),
+    }
+
+    // Horizontal torus R = 10, r = 3 cut at z = 0 -> concentric circles r = 13 and r = 7.
+    let torus = Revolved::Torus {
+        centre: v(0.0, 0.0, 0.0),
+        axis: nz,
+        major: 10.0,
+        minor: 3.0,
+    };
+    let got = plane_section(
+        &torus,
+        v(0.0, 0.0, 0.0),
+        nz,
+        &extent,
+        TOL,
+        &[],
+        |_| -> Result<bool, ()> { Ok(true) },
+    )
+    .unwrap()
+    .unwrap();
+    let mut radii: Vec<f64> = got
+        .iter()
+        .map(|p| match *p {
+            AxialPiece::Circle { radius, .. } => radius,
+            other => panic!("expected torus circle, got {other:?}"),
+        })
+        .collect();
+    radii.sort_by(f64::total_cmp);
+    assert_eq!(radii.len(), 2, "{radii:?}");
+    assert!(
+        (radii[0] - 7.0).abs() < 1e-12 && (radii[1] - 13.0).abs() < 1e-12,
+        "{radii:?}"
+    );
+
+    // Tilted 45 deg plane x + z = 15 cut by z = 10 -> line x = 5.
+    let chamfer = Revolved::Plane {
+        point: v(15.0, 0.0, 0.0),
+        normal: v(1.0, 0.0, 1.0),
+    };
+    let cuts = [v(5.0, -4.0, 10.0), v(5.0, 4.0, 10.0)];
+    let got = plane_section(
+        &chamfer,
+        z10,
+        nz,
+        &extent,
+        TOL,
+        &cuts,
+        |_| -> Result<bool, ()> { Ok(true) },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(got.len(), 1, "{got:?}");
+    match got[0] {
+        AxialPiece::Line { start, end } => {
+            assert!((start.x - 5.0).abs() < 1e-12 && (end.x - 5.0).abs() < 1e-12);
+            assert!((start.distance(end) - 8.0).abs() < 1e-12);
+        }
+        other => panic!("expected chamfer line, got {other:?}"),
+    }
+
+    // Disjoint parallel plane gives empty Some([]); coplanar plane and tilted cylinder give None.
+    let top = Revolved::Plane {
+        point: v(0.0, 0.0, 20.0),
+        normal: nz,
+    };
+    assert_eq!(
+        plane_section(&top, z10, nz, &extent, TOL, &[], |_| -> Result<bool, ()> {
+            Ok(true)
+        })
+        .unwrap(),
+        Some(Vec::new())
+    );
+    let coplanar = Revolved::Plane {
+        point: z10,
+        normal: nz,
+    };
+    assert!(!has_plane_section(&coplanar, z10, nz, &extent, TOL));
+    let tilted = Revolved::Cylinder {
+        origin: v(0.0, 0.0, 0.0),
+        axis: v(1.0, 0.0, 1.0),
+        radius: 5.0,
+    };
+    assert!(!has_plane_section(&tilted, z10, nz, &extent, TOL));
+}
