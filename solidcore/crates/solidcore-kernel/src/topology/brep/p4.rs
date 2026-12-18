@@ -2743,7 +2743,9 @@ mod tests {
     /// so its opposite boundaries stay apart and test #6 passes; a face wide both ways is
     /// trimmed both ways, as before. The unit plane in z = 0 with a face 0.6 wide in u and
     /// 1.5e-5 in v, then 0.4 in v. A face 1.5e-5 by 5e-6 keeps both: its u iso lines, 5e-6
-    /// long, are too short for the test to compare until its v bounds are given back.
+    /// long, are too short for the test to compare until its v bounds are given back. Each
+    /// face is made rectangularly trimmed; after the shrink its rectangular-trim flag is reset,
+    /// also where the face keeps the whole plane and the surface is not trimmed at all.
     #[test]
     fn a_plane_shrunk_to_a_strip_keeps_its_bounds_across_it() {
         use crate::geom::tol::USE_DEFAULT;
@@ -2785,7 +2787,12 @@ mod tests {
                 let surface = Some(Surface::from(plane));
                 create_face_from_surface(&mut k, &mut b, surface, &domain, &mut fenv).unwrap()
             };
+            // the face is made rectangularly trimmed; once its domain is no longer the
+            // rectangle of its trims, the flag must not claim it is
+            assert_eq!(b.face(face).unwrap().rectangular_trim, 1, "{case}");
             shrink_geometry(&k, &mut b).unwrap();
+            let flag = b.face(face).unwrap().rectangular_trim;
+            assert_eq!(flag, face2::UNSURE, "{case}");
             let kept = face2::surface(&b, face).unwrap().unwrap();
             let shrunk = kept.natural_uv_domain_with_nurb(&k).unwrap();
             let (lo, hi) = (shrunk.min(), shrunk.max());
