@@ -674,6 +674,33 @@ fn component_rename_carries_into_placement_names() {
     assert_eq!(run(&mut s, "component.list", json!({}))["components"][0]["children"][0]["name"], "box:1");
 }
 
+/// A component renamed to a name another part has already must not take that part's placement
+/// names: commands find a placement by its name, so each placement keeps a name of its own, as a
+/// part renamed in its linked design does and as a new placement does.
+#[test]
+fn component_rename_to_a_name_another_part_has_keeps_placement_names_apart() {
+    let mut s = Session::default();
+    let (nut, nut_first) = created(&mut s, "Nut");
+    let (washer, washer_first) = created(&mut s, "Washer");
+    let washer_second = run(&mut s, "occurrence.copy", json!({"component": washer, "translate": [20,0,0]}))["occurrence"].as_u64().unwrap();
+    let name = |s: &Session, id: u64| s.doc.occurrences.iter().find(|o| o.id == id).unwrap().name.clone();
+    run(&mut s, "component.rename", json!({"component": washer, "name": "Nut"}));
+    let mut names: Vec<String> = s.doc.occurrences.iter().map(|o| o.name.clone()).collect();
+    let all = names.len();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names.len(), all, "every placement has a name of its own: {names:?}");
+    assert_eq!(name(&s, nut_first), "Nut:1", "the part that had the name keeps its placement name");
+    assert_eq!([name(&s, washer_first), name(&s, washer_second)], ["Nut:2", "Nut:3"]);
+    // Each placement is still found by its name.
+    for (id, name) in [(nut_first, "Nut:1"), (washer_first, "Nut:2"), (washer_second, "Nut:3")] {
+        assert_eq!(crate::cmd::component::occurrence(&s, &json!({"occurrence": name}), "test").unwrap(), id);
+    }
+    assert!(s.doc.components.iter().any(|c| c.id == nut));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!([name(&s, washer_first), name(&s, washer_second)], ["Washer:1", "Washer:2"]);
+}
+
 #[test]
 fn instance_selection_delete_removes_only_selected_instance() {
     let mut s = Session::default();
