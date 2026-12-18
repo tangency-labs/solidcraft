@@ -82,6 +82,9 @@ fn uv_line(p0: Point2, p1: Point2, ivl: Extent1d) -> Result<Curve> {
 /// coordinate over the cell width moves it by at most `2^-13` of a cell.
 const CORNER_CELL_LIMIT: f64 = 1_099_511_627_776.0;
 
+/// The comparisons [`corners_apart`]'s pair-by-pair scan makes between two cancellation polls.
+const CORNER_POLL_PAIRS: usize = 1024;
+
 /// Whether every two of `verts` lie farther apart than `gap`, by the same distance test as
 /// comparing every pair. Each corner is compared only with those binned in its own cell and the
 /// 26 around it, of a grid `2 gap` wide (in a `BTreeMap`, so the order is the same on every run):
@@ -90,7 +93,8 @@ const CORNER_CELL_LIMIT: f64 = 1_099_511_627_776.0;
 /// corners more than `gap` apart, a bounded few, so the scan costs a map lookup per corner
 /// instead of a comparison per pair. Corners off the grid's range (a cell coordinate at or past
 /// [`CORNER_CELL_LIMIT`], or not finite), or a `gap` that is not positive, are compared pair by
-/// pair as before. Cancellation is polled once per corner.
+/// pair as before. Cancellation is polled once per corner, and pair by pair every
+/// [`CORNER_POLL_PAIRS`] comparisons too.
 fn corners_apart(k: &Kernel, verts: &[Point3], gap: f64) -> Result<bool> {
     let close = |a: Point3, b: Point3| (a - b).length() <= gap;
     let cell = 2.0 * gap;
@@ -108,9 +112,16 @@ fn corners_apart(k: &Kernel, verts: &[Point3], gap: f64) -> Result<bool> {
         None
     };
     let Some(cells) = cells else {
+        // pair by pair, polled once per corner and every `CORNER_POLL_PAIRS` comparisons
+        let mut since_poll = 0_usize;
         for (i, &a) in verts.iter().enumerate() {
             k.check_cancelled(OP)?;
             for &b in verts.iter().skip(i + 1) {
+                since_poll = since_poll.saturating_add(1);
+                if since_poll >= CORNER_POLL_PAIRS {
+                    since_poll = 0;
+                    k.check_cancelled(OP)?;
+                }
                 if close(a, b) {
                     return Ok(false);
                 }
@@ -1163,6 +1174,33 @@ mod tests {
         k.set_cancel_token(token);
         let refused = meridian_loop(&k, &profile, 4.0, 1e-5).unwrap_err();
         assert!(refused.is_cancelled(), "{refused:?}");
+    }
+
+    /// Corners off the grid's range are compared pair by pair, and that scan polls cancellation
+    /// at a fixed number of comparisons, not only once per corner: 3000 corners near `3e8` with a
+    /// gap of `1e-4` (cell coordinates past `2^40`) make about 4.5 million comparisons, and the
+    /// scan polls at least once per `CORNER_POLL_PAIRS` of them; a token cancelled at its second
+    /// poll stops the scan inside the first corner's row.
+    #[test]
+    fn the_pair_by_pair_corner_scan_polls_at_a_fixed_interval() {
+        let n = 3000_u32;
+        let far: Vec<Point3> = (0..n)
+            .map(|i| Point3::new(3e8 + f64::from(i), 0.0, 0.0))
+            .collect();
+        let gap = 1e-4;
+        let mut k = Kernel::default();
+        let counted = CancelToken::after_polls(u64::MAX);
+        k.set_cancel_token(counted.clone());
+        assert!(corners_apart(&k, &far, gap).unwrap());
+        let pairs = u64::from(n) * u64::from(n - 1) / 2;
+        let polls = counted.polls().unwrap();
+        assert!(
+            polls >= pairs / CORNER_POLL_PAIRS as u64,
+            "{polls} polls over {pairs} comparisons"
+        );
+        k.set_cancel_token(CancelToken::after_polls(2));
+        let stopped = corners_apart(&k, &far, gap).unwrap_err();
+        assert!(stopped.is_cancelled(), "{stopped:?}");
     }
 
     /// A loop that crosses itself is not assembled directly, though its corners are distinct and
