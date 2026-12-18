@@ -16,12 +16,12 @@
 //! - the moved face moves as asked: `t_F - t` in `S(F)`.
 //!
 //! The faces round the rounds stay (`t = 0`). These conditions are linear; the
-//! translations are their least solution (each piece moves as little as it can), found by
-//! a singular value decomposition, and used only where it meets every condition. Each
-//! surface is then its own surface translated, so every tangency and every edge angle is
-//! kept; a line edge whose ends move differently grows or shrinks along itself, and the
-//! faces it lies on are extended along it exactly. The topology is unchanged, and the
-//! result is checked a valid closed solid.
+//! translations are their least solution (each piece moves as little as it can), found
+//! from the normal equations by LU decomposition (`least_solution`), and used only where
+//! it meets every condition. Each surface is then its own surface translated, so every
+//! tangency and every edge angle is kept; a line edge whose ends move differently grows
+//! or shrinks along itself, and the faces it lies on are extended along it exactly. The
+//! topology is unchanged, and the result is checked a valid closed solid.
 
 use super::super::{face_across, face_edges};
 use super::{grow_toward, hangs_on, retrim_and_check, slip_across, SLIP, TANGENCY_TOL_DEG};
