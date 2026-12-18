@@ -3160,14 +3160,18 @@ fn refine_point_span(
             return Ok(());
         }
         let mid = f64::midpoint(knot(knots, end, OP_CIRC)?, t);
-        // cross_section_at would turn this station into a second
-        // point section. It cannot supply an arc tangent at that scale.
-        if width <= position
-            && rail1
-                .evaluate_point(mid)?
-                .distance(rail2.evaluate_point(mid)?)
-                < tol
-        {
+        // A circular section subtending angle a has chord 2r sin(a/2).
+        // Keep the last usable station if the next one would introduce
+        // an arc below cross_section_at's angular limit.
+        let next_width = rail1
+            .evaluate_point(mid)?
+            .distance(rail2.evaluate_point(mid)?);
+        if next_width < tol {
+            // A second point section cannot supply an arc tangent.
+            if width <= position {
+                return Ok(());
+            }
+        } else if next_width < 2. * radius * crate::math::det::sin(0.5 * EFF_ZERO_SQRT) {
             return Ok(());
         }
         if halvings == f64::MANTISSA_DIGITS as usize {
@@ -4143,6 +4147,29 @@ pub struct RailSurface<'a> {
 mod tests {
     use super::*;
     use crate::math::det;
+
+    #[test]
+    fn point_span_keeps_the_last_constructible_arc() {
+        let radius = 1e8;
+        let mut a = line(p(0., 0., 0.), p(1., 0., 0.));
+        let mut b = line(p(0., 0., 0.), p(1., 320., 0.));
+        let mut knots = a.knots(None).unwrap().0;
+        refine_point_span(
+            &Kernel::default(),
+            &mut a,
+            &mut b,
+            &mut knots,
+            true,
+            radius,
+            1e-5,
+        )
+        .unwrap();
+        // Width 160 subtends 1.6e-6 radians. The next bisection gives
+        // width 80 and would introduce an unusable section at 0.8e-6.
+        assert_eq!(knots, [0., 0.5, 1.]);
+        assert_eq!(a.knots(None).unwrap().0, knots);
+        assert_eq!(b.knots(None).unwrap().0, knots);
+    }
 
     #[test]
     fn point_span_cancellation_precedes_knot_insertion() {
