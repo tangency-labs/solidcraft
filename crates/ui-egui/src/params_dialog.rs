@@ -2297,6 +2297,10 @@ impl ui_kit::Expressions for DocExpressions {
         complete(ui, response, text)
     }
 
+    fn step_column(&self, ctx: &egui::Context) -> f32 {
+        if crate::value_step::enabled(ctx) { crate::value_step::column_width() } else { 0.0 }
+    }
+
     fn wheel_steps(&self, ui: &egui::Ui, id: egui::Id, hovered: bool) -> i64 {
         crate::value_step::drag_notches(ui, id, hovered)
     }

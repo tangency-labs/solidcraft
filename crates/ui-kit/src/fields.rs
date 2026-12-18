@@ -46,6 +46,12 @@ pub trait Expressions: Send + Sync {
     fn wheel_steps(&self, _ui: &Ui, _id: egui::Id, _hovered: bool) -> i64 {
         0
     }
+    /// The width a completing value field keeps clear at its right edge for the host's step
+    /// arrows while they can show, so its text never runs under them. 0 (the default) keeps
+    /// none, and a host returns 0 while its arrows are off, so the layout is then unchanged.
+    fn step_column(&self, _ctx: &egui::Context) -> f32 {
+        0.0
+    }
     /// The display unit for the design unit name `units`: units per millimetre and the unit's
     /// name, as a length field's suffix shows it.
     fn unit_scale(&self, units: &str) -> (f64, &'static str);
@@ -269,6 +275,16 @@ pub fn count_field(ui: &mut Ui, value: &mut String, limits: &Count<'_>) -> bool 
         *value = next;
     }
     enter
+}
+
+/// The memory key marking a value field that draws step arrows of its own.
+const OWN_ARROWS: &str = "sc_own_step_arrows";
+
+/// Whether the value field `id` draws step arrows of its own ([`count_field`],
+/// [`stepped_field`]), with their own bounds and steps: a host's arrows leave such a field
+/// alone, so one click is never stepped twice.
+pub fn has_own_arrows(ctx: &egui::Context, id: egui::Id) -> bool {
+    ctx.data(|data| data.get_temp::<bool>(id.with(OWN_ARROWS))).unwrap_or(false)
 }
 
 /// Expression editor with up and down step arrows at its right edge, like [`count_field`] for
@@ -1449,6 +1465,10 @@ fn editor_with(
     show: impl FnOnce(&mut Ui, egui::TextEdit<'_>) -> Response,
 ) -> (bool, bool, Response) {
     let t = Tokens::get();
+    // A field reserving a column draws arrows of its own there ([`count_field`],
+    // [`stepped_field`]); a completing field keeps the host's step column, if any.
+    let own_arrows = reserve > 0.0;
+    let reserve = if !own_arrows && completion { expressions(ui.ctx()).map_or(0.0, |e| e.step_column(ui.ctx())) } else { reserve };
     let font = egui::FontId::monospace(t.font_label);
     let mut edit = text_input(egui::TextEdit::singleline(value)).hint_text(hint).font(font).background_color(t.input_fill()).clip_text(true);
     if reserve > 0.0 {
@@ -1456,6 +1476,9 @@ fn editor_with(
         edit = edit.margin(egui::Margin { left: inset, right: inset.saturating_add(reserve.round() as i8), top: 0, bottom: 0 });
     }
     let mut response = show(ui, edit);
+    if own_arrows {
+        ui.ctx().data_mut(|data| data.insert_temp(response.id.with(OWN_ARROWS), true));
+    }
     if response.has_focus() {
         ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique("sc_focused_editor"), response.id));
     }

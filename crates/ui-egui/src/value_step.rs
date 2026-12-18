@@ -73,8 +73,13 @@ pub(crate) fn step(ui: &egui::Ui, resp: &egui::Response, text: &mut String) -> b
 /// under the field's own id, so two fields of one row never share them. Returns whether the
 /// text changed.
 pub(crate) fn arrows(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String) -> bool {
-    let width = (solidcraft_theme::Tokens::get().control_height * 0.75).round();
-    if !enabled(ui.ctx()) || !ui.is_enabled() || plain(text).is_none() || resp.rect.width() < 4.0 * width {
+    let width = column_width();
+    if !enabled(ui.ctx())
+        || !ui.is_enabled()
+        || plain(text).is_none()
+        || resp.rect.width() < 4.0 * width
+        || crate::ui_kit::has_own_arrows(ui.ctx(), resp.id)
+    {
         return false;
     }
     if !(resp.has_focus() || ui.rect_contains_pointer(resp.rect)) {
@@ -99,8 +104,16 @@ pub(crate) fn arrows(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String
         return false;
     };
     *text = new;
+    // The click on the arrow took the keyboard from the field: it goes back, so Up, Down and
+    // typing go on in the field the arrow stepped.
+    ui.memory_mut(|m| m.request_focus(resp.id));
     ui.ctx().request_repaint();
     true
+}
+
+/// The width of the arrows' column, which a value field keeps clear while stepping is on.
+pub(crate) fn column_width() -> f32 {
+    (solidcraft_theme::Tokens::get().control_height * 0.75).round()
 }
 
 /// The wheel notches over a drag-or-type number field (the kit's `DragValue` fields: a length, an
