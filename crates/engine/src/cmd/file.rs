@@ -3337,6 +3337,14 @@ fn write(
         return Err(bad(cmd, "finish or cancel the active Form before saving the design"));
     }
     check_design_name(cmd, path)?;
+    // A folder that is gone (a scratch folder the system cleared, a drive taken away) is named,
+    // rather than answered with the bare operating-system error of the write (#33816).
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(folder) = std::path::Path::new(path).parent().and_then(|p| p.to_str()).filter(|p| !p.is_empty())
+        && !solidcraft_io::vfs::exists(folder)
+    {
+        return Err(bad(cmd, &format!("the folder {folder} no longer exists: give another `path` (file.save_as), or create the folder")));
+    }
     check_plugin_data_destination(s, path, true)?;
     // A move not captured yet isn't in the document a file holds: refuse, rather than write the
     // file without it and say nothing (#9736). The app asks the Capture Position question first.
@@ -7001,6 +7009,23 @@ mod tests {
         assert_eq!(reply["skipped"][0]["reason"], "read_only");
         assert!(s.is_dirty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A save into a folder that was deleted since the design was saved names the folder, not
+    /// just the operating-system error (#33816).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_save_into_a_deleted_folder_names_the_folder() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-save-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("part.sc").to_string_lossy().to_string();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        s.execute("file.save_as", &json!({"path": path})).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let error = s.execute("file.save", &json!({})).unwrap_err().to_string();
+        assert!(error.contains("no longer exists"), "{error}");
     }
 
     /// An agent that opened a board can read the models of KiCad's 3D library, which lie outside
