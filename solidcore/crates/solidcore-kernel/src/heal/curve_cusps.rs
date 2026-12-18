@@ -190,15 +190,13 @@ pub fn has_any_curve_cusp(k: &mut Kernel, b: &Brep) -> Result<bool> {
             )?;
             Ok(!ok && !failing_params_for_test(&list, 14).is_empty())
         }) {
-            let mut found = false;
+            // In edge order, as the serial scan: the first cusp or error decides, and the work
+            // of the edges after it is not counted.
             for (res, counted) in results {
                 k.work_counters.add_counted(&counted);
                 if res? {
-                    found = true;
+                    return Ok(true);
                 }
-            }
-            if found {
-                return Ok(true);
             }
         } else {
             for e in bspline_edges {
@@ -307,14 +305,14 @@ pub fn has_any_curve_cusp(k: &mut Kernel, b: &Brep) -> Result<bool> {
             };
             check_trim(wk, f, holder, e)
         }) {
-            let mut found = false;
+            // In trim order, as the serial scan below.
             for (res, counted) in results {
                 k.work_counters.add_counted(&counted);
                 if res? {
-                    found = true;
+                    return Ok(true);
                 }
             }
-            return Ok(found);
+            return Ok(false);
         }
     }
     for (f, holder, e) in trim_work {
@@ -2913,5 +2911,116 @@ mod tests {
             Some(Curve::from(BSplineCurve::from_nurb(cusp_nurb, 3, false)));
         clean.edge_mut(e0).unwrap().interval = Extent1d::from_min_max(0.0, 1.0);
         assert!(has_any_curve_cusp(&mut k, &clean).unwrap());
+    }
+
+    /// A quadratic Bezier through `pts` in `dim` dimensions (2: a UV trim).
+    fn quadratic(pts: [[f64; 3]; 3], dim: u64) -> Curve {
+        let cpts = pts
+            .iter()
+            .map(|&[x, y, z]| CPoint::new(x, y, z, NOW))
+            .collect();
+        let nurb = NlCurve::new(cpts, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
+        Curve::from(BSplineCurve::from_nurb(nurb, dim, false))
+    }
+
+    /// A 2x2x2 box whose first four B-spline edges (in the pre-scan's order) are: a hairpin
+    /// failing `SmBSplineCurve::Test #14`, two plain arcs, and an arc whose edge names an edge
+    /// use the body does not hold (its ends cannot be read).
+    fn cusp_then_unreadable_edge() -> (Kernel, Brep) {
+        let mut k = Kernel::new(&crate::kernel::KernelOptions::default());
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 2.0, 2.0, 2.0)
+                .unwrap();
+        let width = 0.001;
+        let edges = p1::edges(&b, None).unwrap();
+        for (i, &e) in edges.iter().take(4).enumerate() {
+            let curve = if i == 0 {
+                quadratic(
+                    [
+                        [-width / 2.0, 0.25, 0.0],
+                        [0.0, -0.25, 0.0],
+                        [width / 2.0, 0.25, 0.0],
+                    ],
+                    3,
+                )
+            } else {
+                quadratic([[0.0, 0.0, 0.0], [1.0, 0.5, 0.0], [2.0, 0.0, 0.0]], 3)
+            };
+            let edge = b.edge_mut(e).unwrap();
+            edge.curve = Some(curve);
+            edge.interval = Extent1d::from_min_max(0.0, 1.0);
+        }
+        b.edge_mut(edges[3])
+            .unwrap()
+            .edgeuses
+            .push(EdgeuseId::from_index(1 << 20));
+        (k, b)
+    }
+
+    /// The same for UV trims: the first face's first four edge uses get B-spline trims, a
+    /// hairpin failing `SmBSplineCurve::Test #13` and then plain arcs, the fourth's edge
+    /// unreadable.
+    fn cusp_then_unreadable_trim() -> (Kernel, Brep) {
+        use crate::nurbs::math::NOZ;
+        let mut k = Kernel::new(&crate::kernel::KernelOptions::default());
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 2.0, 2.0, 2.0)
+                .unwrap();
+        let f = p1::faces(&b, None).unwrap()[0];
+        let dom = b.face(f).unwrap().uv_domain;
+        let (cu, cv) = (
+            0.5 * (dom.u_min() + dom.u_max()),
+            0.5 * (dom.v_min() + dom.v_max()),
+        );
+        let width = 0.001;
+        let l = face2::loops(&b, f, false, None).unwrap()[0];
+        let eus = lu1::loop_edgeuses(&b, l).unwrap();
+        for (i, &eu) in eus.iter().take(4).enumerate() {
+            let at = |du: f64, dv: f64| [cu + du, cv + dv, NOZ];
+            let trim = if i == 0 {
+                quadratic(
+                    [
+                        at(-width / 2.0, 0.25),
+                        at(0.0, -0.25),
+                        at(width / 2.0, 0.25),
+                    ],
+                    2,
+                )
+            } else {
+                quadratic([at(-0.5, 0.0), at(0.0, 0.25), at(0.5, 0.0)], 2)
+            };
+            b.edgeuse_mut(eu).unwrap().uv_trim_curve = Some(trim);
+        }
+        let e = eu1::edge(&b, eus[3]).unwrap().unwrap();
+        b.edge_mut(e)
+            .unwrap()
+            .edgeuses
+            .push(EdgeuseId::from_index(1 << 20));
+        (k, b)
+    }
+
+    /// The pre-scan worked out beside each other takes its results in order and stops where
+    /// the serial scan does: at the first cusp, not at a later edge's (or trim's) error. Run
+    /// once serially (a token that counts its polls declines to share the work) and once from
+    /// a Rayon thread, whose call always shares it.
+    #[test]
+    fn the_cusp_pre_scan_stops_at_the_first_cusp_with_any_thread_count() {
+        for body in [
+            cusp_then_unreadable_edge as fn() -> (Kernel, Brep),
+            cusp_then_unreadable_trim,
+        ] {
+            let (mut k, b) = body();
+            k.set_cancel_token(crate::kernel::CancelToken::after_polls(u64::MAX));
+            assert_eq!(has_any_curve_cusp(&mut k, &b), Ok(true), "serial");
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .unwrap();
+            let beside = pool.install(|| {
+                let (mut k, b) = body();
+                has_any_curve_cusp(&mut k, &b)
+            });
+            assert_eq!(beside, Ok(true), "beside each other");
+        }
     }
 }
