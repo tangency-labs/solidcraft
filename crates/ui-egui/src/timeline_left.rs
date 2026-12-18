@@ -1094,8 +1094,8 @@ fn feature_row(app: &mut SolveApp, ui: &mut egui::Ui, rows: &mut Rows, index: us
     let reference = matches!(row_kind, RowKind::Reference { .. });
     let listed =
         (row_kind == RowKind::Own).then(|| plan.row_at(index)).flatten().map(|row| row.listed.as_slice()).filter(|listed| !listed.is_empty());
-    // Its patterns and groups fold under a sketch. Its projections are listed in the Browser
-    // only: the History stays one row per feature (T-7454).
+    // Its patterns and groups fold under a sketch, and its projections with the panel's
+    // "Show sketch contents" on (off by default, T-7454).
     let has_patterns = !reference && matches!(kind, TimelineKind::Sketch) && table.has_patterns.get(index).copied().unwrap_or(false);
     // One fold per row: a feature's listed sketches, or a sketch's patterns.
     let fold = match listed {
@@ -1148,6 +1148,9 @@ fn feature_row(app: &mut SolveApp, ui: &mut egui::Ui, rows: &mut Rows, index: us
     if names && has_patterns && fold_open {
         let depth = group_id.map_or(1, |group| table.depth_of(group) + 2) + usize::from(row_kind == RowKind::Nested);
         crate::sketch_pattern_tree::rows(app, ui, id, depth, "timeline", None, false);
+        if app.preferences.history_sketch_contents {
+            crate::sketch_link_tree::rows(app, ui, id, depth, "timeline", false);
+        }
         crate::sketch_group_tree::rows(app, ui, id, depth, "timeline", None, false);
     }
     if let Some(listed) = listed.filter(|_| names && fold_open) {
@@ -2651,7 +2654,10 @@ mod tests {
             let sketch = matches!(feature.5, TimelineKind::Sketch);
             assert_eq!(
                 sketch && table.has_patterns[index],
-                sketch && (crate::sketch_pattern_tree::has_patterns(app, feature.0) || crate::sketch_group_tree::has_groups(app, feature.0))
+                sketch
+                    && (crate::sketch_pattern_tree::has_patterns(app, feature.0)
+                        || (app.preferences.history_sketch_contents && crate::sketch_link_tree::has_links(app, feature.0))
+                        || crate::sketch_group_tree::has_groups(app, feature.0))
             );
         }
         for (at, group) in groups.iter().enumerate() {

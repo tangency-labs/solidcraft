@@ -1,5 +1,6 @@
 //! A sketch's projections (links to model geometry) are children of their sketch in the Browser,
-//! beside its patterns (the History lists none, T-7454): one row per link naming its source and the placement it reads, its status when it
+//! beside its patterns, and in the History with its "Show sketch contents" on (off by default,
+//! T-7454): one row per link naming its source and the placement it reads, its status when it
 //! is not current, an eye that hides it, and a menu to update, freeze, remove or break it. The
 //! rows read the stored document and run commands.
 
@@ -146,7 +147,7 @@ fn status(app: &SolveApp, sketch: u64, link: &Link) -> Option<&'static str> {
     }
 }
 
-/// One projection row of a sketch, as the Browser lists it.
+/// One projection row of a sketch, as the Browser and the vertical feature history list it.
 struct Entry {
     link: String,
     text: String,
@@ -228,6 +229,18 @@ pub(crate) fn browser_rows(app: &mut SolveApp, rows: &mut Rows<'_>, sketch: u64,
         }
         let ranged = hit.clicked && crate::sketch_group_tree::select_range(app, sketch, hit.how.as_ref(), &range);
         act(app, sketch, entry, (hit.eye, hit.clicked && !ranged, hit.secondary));
+    }
+}
+
+/// The projections under their sketch in the vertical feature history, with its "Show sketch
+/// contents" on.
+pub(crate) fn rows(app: &mut SolveApp, ui: &mut egui::Ui, sketch: u64, depth: usize, scope: &str, dim: bool) {
+    for entry in entries(app, sketch) {
+        let response = crate::ui_kit::tree_row(ui, ui.scope_id().with(("sketch_link", sketch, &entry.link)), &row(&entry, depth, dim));
+        if let Some(rect) = response.rect {
+            crate::scenario::publish_handle(&format!("{scope}:sketch-link:{sketch}:{}", entry.link), rect.center());
+        }
+        act(app, sketch, entry, (response.eye, response.clicked, response.secondary));
     }
 }
 
@@ -397,11 +410,11 @@ mod tests {
         }
     }
 
-    /// T-7454 (owner): a sketch's projections are listed under it in the Browser, never in the
-    /// History. A sketch whose only children are projections has no fold in the History; one
-    /// with a pattern folds there for the pattern alone.
+    /// T-7454 (owner): by default a sketch's projections are listed under it in the Browser, not
+    /// in the History. A sketch whose only children are projections has no fold in the History;
+    /// one with a pattern folds there for the pattern alone.
     #[test]
-    fn projection_rows_show_in_the_browser_and_never_in_the_history() {
+    fn projection_rows_show_in_the_browser_and_not_in_the_history_by_default() {
         for left_history in [false, true] {
             for with_pattern in [false, true] {
                 let (mut h, sketch, face, edge, _) = harness();
@@ -445,6 +458,37 @@ mod tests {
                 assert_eq!(serde_json::to_value(h.app.session.doc.sketch(sketch).unwrap()).unwrap(), before, "display changes no geometry");
             }
         }
+    }
+
+    /// T-7454: the History list's ⋯ menu row "Show sketch contents" (off by default) lists the
+    /// projections under their sketch, with its fold, as before; a second click takes them away.
+    #[test]
+    fn the_history_menu_option_lists_projections_under_their_sketch() {
+        use solidcraft_engine::panels::{ControlId, InstanceId};
+        let (mut h, sketch, face, edge, _) = harness();
+        h.app.run("view.history_layout", json!({"dock":"left"})).unwrap();
+        h.frames(6);
+        assert!(!h.app.preferences.history_sketch_contents, "off by default");
+        let toggle = |h: &mut Harness| {
+            h.app.panel_content_action(&InstanceId::new("history").unwrap(), &ControlId::new("sketch-contents").unwrap()).unwrap();
+            h.frames(6);
+        };
+        let shown = || [&face, &edge].map(|link| crate::scenario::handle_at(&format!("timeline:sketch-link:{sketch}:{link}")).is_some());
+        assert_eq!(shown(), [false, false]);
+        assert!(crate::scenario::handle_at("timeline-sketch-fold:Receiver").is_none());
+
+        toggle(&mut h);
+        assert!(h.app.preferences.history_sketch_contents, "the menu row turns the option on");
+        assert!(crate::scenario::handle_at("timeline-sketch-fold:Receiver").is_some(), "the sketch folds again");
+        assert_eq!(shown(), [true, true], "and lists its projections, open by default");
+        for link in [&face, &edge] {
+            assert!(crate::scenario::handle_at(&format!("browser:sketch-link:{sketch}:{link}")).is_some(), "the Browser keeps its rows");
+        }
+
+        toggle(&mut h);
+        assert!(!h.app.preferences.history_sketch_contents, "a second click turns it off");
+        assert_eq!(shown(), [false, false]);
+        assert!(crate::scenario::handle_at("timeline-sketch-fold:Receiver").is_none());
     }
 
     #[test]
