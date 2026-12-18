@@ -706,9 +706,19 @@ fn turned_about_z(corners: &[(f64, f64)]) -> Body {
 fn a_butt_weld_round_a_disc_in_a_ring_plate_builds_the_round_v_roundplateinring() {
     let t = 30.0_f64.to_radians().det_tan();
     let cutter = turned_about_z(&[(0.0, -1.0), (41.0, -1.0), (41.0, 2.0), (41.0 + 9.0 * t, 11.0), (0.0, 11.0)]);
-    let ring = solidcraft_kernel::boolean(&block([-80.0, -80.0, 0.0], [80.0, 80.0, 10.0]), &cutter, BoolOp::Cut).unwrap().unwrap();
+    let plate = block([-80.0, -80.0, 0.0], [80.0, 80.0, 10.0]);
+    let one_cut = solidcraft_kernel::boolean(&plate, &cutter, BoolOp::Cut).unwrap().unwrap();
+    // the guide's ring plate: bore and bevel cut apart, their seams 35° apart, so the circle where
+    // they meet is two arcs (it was refused, "face 7 cannot be proved straight along the joint")
+    let bore = turned_about_z(&[(0.0, -1.0), (41.0, -1.0), (41.0, 3.0), (0.0, 3.0)]);
+    let (c, s) = (35.0_f64.to_radians().cos(), 35.0_f64.to_radians().sin());
+    let turned = cad_values::Plane { origin: cad_values::Vec3::new(0.0, 0.0, 0.0), x: cad_values::Vec3::new(c, s, 0.0), y: cad_values::Vec3::new(0.0, 0.0, 1.0) };
+    let bevel_cut = turned_section(&turned, &[(0.0, 2.0), (41.0, 2.0), (41.0 + 9.0 * t, 11.0), (0.0, 11.0)], cad_values::Vec2::new(0.0, 1.0));
+    let bored = solidcraft_kernel::boolean(&plate, &bore, BoolOp::Cut).unwrap().unwrap();
+    let two_cuts = solidcraft_kernel::boolean(&bored, &bevel_cut, BoolOp::Cut).unwrap().unwrap();
     let disc = turned_about_z(&[(0.0, 0.0), (39.0, 0.0), (39.0, 2.0), (39.0 - 8.0 * t, 10.0), (0.0, 10.0)]);
     let bevel = [0.0, 41.0 + 4.0 * t, 6.0];
+    for ring in [one_cut, two_cuts] {
     let (_, cone) = ring.nearest_face(bevel.into()).unwrap();
     let s = saved("butt", &[("h", 1.0)], vec![("groove", vec![face("ring", cone, bevel)])], |s| s.face = "flat".into());
     let bodies = built(&s, &[("ring", &ring), ("disc", &disc)]);
@@ -719,6 +729,7 @@ fn a_butt_weld_round_a_disc_in_a_ring_plate_builds_the_round_v_roundplateinring(
         let bound = b.exact_bounds().unwrap();
         assert!(bound.min.z >= -1e-6 && bound.max.z <= 11.0 + 1e-6, "between the plates' faces and the reinforcement: z {} to {}", bound.min.z, bound.max.z);
         assert!(bound.max.x <= 41.0 + 8.0 * t + 1e-6, "within the ring's bevel: x up to {}", bound.max.x);
+    }
     }
 }
 
@@ -1786,10 +1797,12 @@ fn tacks_go_round_a_pipejoint_with_a_gap() {
     };
     let (a, b) = (pipe(-40.0), pipe(1.0));
     let end = [-1.0, 0.0, 18.0];
+    // the panel may send the end face clicked in the gap as a groove pick (CLI check, 18 Dec)
+    for slot in ["line", "groove"] {
     let line = vec![face("a", face_at(&a, x, end), end)];
-    let s = saved("tack", &[("l", 15.0), ("n", 3.0)], vec![("line", line)], |s| s.tack_mode = "count".into());
-    let tacks = build_weld(&s, &[("a", &a), ("b", &b)]).map(|w| w.bodies).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(tacks.len(), 3, "three tacks round the pipes");
+    let s = saved("tack", &[("l", 15.0), ("n", 3.0)], vec![(slot, line)], |s| s.tack_mode = "count".into());
+    let tacks = build_weld(&s, &[("a", &a), ("b", &b)]).map(|w| w.bodies).unwrap_or_else(|e| panic!("{slot}: {e}"));
+    assert_eq!(tacks.len(), 3, "{slot}: three tacks round the pipes");
     let mut turns = Vec::new();
     for t in &tacks {
         let bb = t.exact_bounds().unwrap();
@@ -1802,6 +1815,7 @@ fn tacks_go_round_a_pipejoint_with_a_gap() {
     turns.sort_by(f64::total_cmp);
     let gaps: Vec<f64> = (0..3).map(|i| (turns[(i + 1) % 3] - turns[i]).rem_euclid(TAU)).collect();
     assert!(gaps.iter().all(|g| (g - TAU / 3.0).abs() < 0.05), "{gaps:?}");
+    }
 }
 
 /// Item 18: the curved builder's beads that touch are joined into one body, one apart stays its

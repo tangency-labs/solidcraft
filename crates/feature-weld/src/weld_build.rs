@@ -6395,10 +6395,12 @@ fn joints_between<'a>(
     let _span = solidcraft_profile::span("weld", "joints_between");
     let line = picked(s, "line", parts)?;
     let area = picked(s, "area", parts)?;
-    let mut order = named(&[&line, &area]);
+    // a face in the gap or the V of a butt joint comes as a groove pick (guide TA09, TA10, TA16)
+    let groove = picked(s, "groove", parts)?;
+    let mut order = named(&[&line, &area, &groove]);
     // one part picked: the part nearest the first pick is the other
     if let [a] = order[..]
-        && let Some(q) = line.iter().chain(&area).find_map(|p| p.at)
+        && let Some(q) = line.iter().chain(&area).chain(&groove).find_map(|p| p.at)
         && let Some((_, b)) = (0..parts.len())
             .filter(|&i| i != a)
             .map(|i| (distance(parts[i].1, q), i))
@@ -6426,7 +6428,7 @@ fn joints_between<'a>(
         }
         return Err(STRETCH_GONE);
     }
-    let all: Vec<Picked> = line.into_iter().chain(area).collect();
+    let all: Vec<Picked> = line.into_iter().chain(area).chain(groove).collect();
     let mut found: Vec<FoundJoint> = Vec::new();
     for &reach in &reaches {
         let joints = find_joints(pair, reach)?;
@@ -6612,7 +6614,9 @@ fn instances_told(places: &[[[f64; 3]; 2]], skipped: &[u32]) -> Option<WeldNotic
 /// curved edge picked, as its lines and arcs. `None` where the picks name none of these.
 fn tacks_on_curves(s: &WeldSettings, parts: &[(&str, &Body)], placement: &TackPlacement) -> Option<Result<BuiltWeld>> {
     use solidcraft_kernel::profiles::ProfileCurve as Curve;
-    let line = picked(s, "line", parts).ok()?;
+    // a pipe joint's end face clicked in the gap may come as a groove pick (guide TA16)
+    let mut line = picked(s, "line", parts).ok()?;
+    line.extend(picked(s, "groove", parts).ok()?);
     if let Some(joint) = pipe_ends(&line, parts) {
         let tacks = tack_weld(&joint, placement).map_err(WeldBuildRefusal::from);
         return Some(tacks.map(|t| BuiltWeld { bodies: t.bodies, notices: t.notices.into_iter().map(WeldNotice::Tack).collect() }));

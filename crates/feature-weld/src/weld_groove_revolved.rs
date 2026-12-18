@@ -169,15 +169,6 @@ pub fn revolved_groove_weld(picks: [&GroovePick<'_>; 2], options: &FillOptions) 
             return Err(RevolvedRefusal::FaceNotProved { part, face });
         }
     };
-    // all the way round: every edge of each groove face (seams aside, which are no rim) is
-    // closed, and proved a circle about the axis below; an outer face only at its toe (a ring
-    // plate's top has a square outline)
-    for &(part, body, face) in faces.iter().enumerate().filter(|(i, _)| !outer_at.contains(i)).map(|(_, f)| f) {
-        let topology = body.topology();
-        if body.rim_edges(&[face])?.iter().any(|&e| topology.edge_vertices(e).is_none_or(|[start, end]| start != end)) {
-            return Err(RevolvedRefusal::NotAllRound { part, face });
-        }
-    }
     let toes = [toe(picks[0], chains[0].toe())?, toe(picks[1], chains[1].toe())?];
     // x along the axis from the left part's toe to the right one's, y out through the left toe
     let axis = if affine::distance_along(origin, axis, toes[0]) <= affine::distance_along(origin, axis, toes[1]) { axis } else { axis.map(|v| -v) };
@@ -188,11 +179,15 @@ pub fn revolved_groove_weld(picks: [&GroovePick<'_>; 2], options: &FillOptions) 
     let at = |p: [f64; 3]| Vec2::new(affine::distance_along(origin, axis, p), affine::distance_along(origin, radial, p));
     let zone = zone_tolerance()?;
     let tol = zone * ALLOWANCE;
-    // every edge of each groove face a whole circle about the axis (a hole or a cut in the face
-    // is refused, CodeRabbit on #23817); each toe placed by its circle, on the section's meridian
-    // whatever the tube's turn about the axis
+    // every edge of each groove face (seams aside, which are no rim) an arc about the axis, the
+    // arcs of each circle a whole turn: a rim split where a hole's and a chamfer's seams lie
+    // apart (the guide's BR11 ring plate) is still all round; a hole or a cut in the face is
+    // refused (CodeRabbit on #23817), a face part way round not built yet. An outer face only at
+    // its toe (a ring plate's top has a square outline). Each toe placed by its circle, on the
+    // section's meridian whatever the tube's turn about the axis
     let [normal, _] = affine::frame_axes(radial, axis)?;
-    let circle = |body: &Body, edge: usize| ring(body, edge, origin, [axis, radial, normal], tol);
+    let arc = |body: &Body, edge: usize| ring(body, edge, origin, [axis, radial, normal], tol);
+    let circle = |body: &Body, edge: usize| arc(body, edge).map(|(at, _)| at);
     for ((pick, chain), part) in picks.into_iter().zip(&chains).zip(parts) {
         // an outer face left out of the axis whose toe is off it too: that part is off the axis
         // (BR09: a tube 2 mm out of line, its square end's rims no circles about the axis)
@@ -201,9 +196,22 @@ pub fn revolved_groove_weld(picks: [&GroovePick<'_>; 2], options: &FillOptions) 
         {
             return Err(RevolvedRefusal::NotAboutTheAxis { part: bent, face });
         }
+        let topology = pick.part.topology();
         for &face in chain.faces() {
-            if pick.part.rim_edges(&[face])?.into_iter().any(|e| circle(pick.part, e).is_none()) {
-                return Err(GrooveRefusal::GrooveFaceInterrupted { part, face }.into());
+            // each circle (along the axis, radius) with the turn its arcs make
+            let mut turns: Vec<(Vec2, f64)> = Vec::new();
+            for e in pick.part.rim_edges(&[face])? {
+                let Some((at, angle)) = arc(pick.part, e) else {
+                    let closed = topology.edge_vertices(e).is_some_and(|[start, end]| start == end);
+                    return Err(if closed { GrooveRefusal::GrooveFaceInterrupted { part, face }.into() } else { RevolvedRefusal::NotAllRound { part, face } });
+                };
+                match turns.iter_mut().find(|(c, _)| near(*c, at, tol)) {
+                    Some((_, sum)) => *sum += angle,
+                    None => turns.push((at, angle)),
+                }
+            }
+            if turns.iter().any(|(c, sum)| *sum < TAU - tol / c.y.max(tol)) {
+                return Err(RevolvedRefusal::NotAllRound { part, face });
             }
         }
     }
@@ -289,16 +297,16 @@ fn toe(pick: &GroovePick<'_>, toe: &[usize]) -> Result<[f64; 3]> {
     }
 }
 
-/// Edge `edge` of `body` as a whole circle about the axis through `origin` along `x` (`y` and `z`
-/// square to it and each other, the section's radial and normal), within `tol`: where its centre
-/// stands along the axis and its radius. `None` for any other edge.
-fn ring(body: &Body, edge: usize, origin: [f64; 3], [x, y, z]: [[f64; 3]; 3], tol: f64) -> Option<Vec2> {
+/// Edge `edge` of `body` as an arc (or a whole circle) about the axis through `origin` along `x`
+/// (`y` and `z` square to it and each other, the section's radial and normal), within `tol`: where
+/// its centre stands along the axis and its radius, and the angle it turns. `None` for any other
+/// edge.
+fn ring(body: &Body, edge: usize, origin: [f64; 3], [x, y, z]: [[f64; 3]; 3], tol: f64) -> Option<(Vec2, f64)> {
     let circle = edge_circle(body, edge)?;
     let (centre, normal) = ([circle.center.x, circle.center.y, circle.center.z], [circle.axis.x, circle.axis.y, circle.axis.z]);
-    let whole = circle.angle >= TAU - tol / circle.radius.max(tol);
     let on_axis = [y, z].into_iter().all(|d| affine::distance_along(origin, d, centre).abs() <= tol);
     let square = [y, z].into_iter().all(|d| affine::distance_along([0.0; 3], d, normal).abs() * circle.radius <= tol);
-    (whole && on_axis && square).then(|| Vec2::new(affine::distance_along(origin, x, centre), circle.radius))
+    (on_axis && square).then(|| (Vec2::new(affine::distance_along(origin, x, centre), circle.radius), circle.angle))
 }
 
 /// A part's wall in the section plane, from its toe `toe` away from the face: each groove face's
