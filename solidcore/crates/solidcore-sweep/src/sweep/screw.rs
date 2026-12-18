@@ -2072,7 +2072,8 @@ fn sweep(
     } else {
         overlap::arrange(k, profile, m.o, m.k, m.e, m.pitch, m.turns, tol_b)?
     };
-    let split_edges_with_vertices = meeting.is_none() && walls_layout == Walls::Joined;
+    let split_edges_with_vertices =
+        (meeting.is_none() && walls_layout == Walls::Joined) || axial.iter().any(|&a| a);
     // Non-meeting turns are at least `tol_b` apart while all mating edges are exact copies, so
     // stitching at `0.5 * tol_b` keeps separate turns apart even after multi-turn rounding.
     // Meeting turns with dropped cuts (`<= tol_b`) can leave up to `tol_b + O(n eps)` between
@@ -2085,7 +2086,7 @@ fn sweep(
             if min_span > 2.5 * tol_b {
                 1.25 * tol_b
             } else {
-                (0.5 * min_span).clamp(0.1 * tol_b, 1.25 * tol_b)
+                (0.5 * min_span).max(0.1 * tol_b).min(1.25 * tol_b)
             }
         }
     };
