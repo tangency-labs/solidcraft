@@ -18,11 +18,11 @@
 //!   sides both read a coordinate, a field named `x`, `y` or `z` (`a.x - b.x`, `u.y * v.z`);
 //! - array arithmetic, `arrays`: a `+`, `-`, `*` or `/` (or its assignment form) on array data,
 //!   an indexed element (`a[i]`) or an element an iterator adaptor's closure is given
-//!   (`.map(|x| ..)`, `.fold(..)`, [`ELEMENT_CLOSURES`]), where both sides read such data
-//!   (`a[i] - b[i]`, `a[i] * t + b[i]`) or one side does and the other is plainly floating point
-//!   (a float literal or an `as f64`: `x * 0.5`). Spline maths on coefficient arrays (knot
-//!   insertion, #32372) passed the coordinate checks unseen. Integer index arithmetic
-//!   (`o[n] + 1`) is not graded;
+//!   (`.map(|(x, y)| ..)`, `.fold(..)`, [`ELEMENT_CLOSURES`]), where both sides read such data
+//!   (`a[i] - b[i]`, `a[i] * t + b[i] * s`, `(t - u[i]) / (u[i + p] - u[i])`). Spline maths on
+//!   coefficient arrays (knot insertion, #32372) passed the coordinate checks unseen. One side
+//!   alone with a plain number (`w[i] * 0.5`, `x * k`) is not graded: by name it is as often
+//!   layout, timing or index arithmetic;
 //! - a transcendental or root on coordinates, by its name: `sqrt`, `cbrt`, `sin`, `cos`, `tan`,
 //!   `sin_cos`, `asin`, `acos`, `atan`, `exp`, `ln`, `powi`, `powf`, as a method or a path call
 //!   (`f64::sqrt`, `det::sin`), or the kernel's `DetMath` method of that name (`t.det_sin()`), when its receiver or an argument reads a coordinate or a vector op;
@@ -212,33 +212,6 @@ fn reads_array(e: &syn::Expr, elements: &[BTreeSet<String>]) -> bool {
         }
     }
     let mut seen = Seen(false, elements);
-    seen.visit_expr(e);
-    seen.0
-}
-
-/// Whether `e` is plainly floating point: a float literal (`0.5`, `2f64`) or a cast to `f64` or
-/// `f32` in it.
-fn reads_float(e: &syn::Expr) -> bool {
-    struct Seen(bool);
-    impl<'ast> Visit<'ast> for Seen {
-        fn visit_lit_float(&mut self, _: &'ast syn::LitFloat) {
-            self.0 = true;
-        }
-        fn visit_lit_int(&mut self, i: &'ast syn::LitInt) {
-            if matches!(i.suffix(), "f64" | "f32") {
-                self.0 = true;
-            }
-        }
-        fn visit_expr_cast(&mut self, c: &'ast syn::ExprCast) {
-            if let syn::Type::Path(t) = c.ty.as_ref()
-                && (t.path.is_ident("f64") || t.path.is_ident("f32"))
-            {
-                self.0 = true;
-            }
-            visit::visit_expr_cast(self, c);
-        }
-    }
-    let mut seen = Seen(false);
     seen.visit_expr(e);
     seen.0
 }
@@ -604,10 +577,10 @@ impl<'ast> Visit<'ast> for Finder {
         {
             self.note("components");
         } else if matches!(e.op, Add(_) | Sub(_) | Mul(_) | Div(_) | AddAssign(_) | SubAssign(_) | MulAssign(_) | DivAssign(_)) {
-            // arithmetic on array data: both sides read it (`a[i] - b[i]`, `a[i] * t + b[i]`), or
-            // one side does and the other is plainly floating point (`x * 0.5`, `w[i] as f64`)
-            let (left, right) = (reads_array(&e.left, &self.elements), reads_array(&e.right, &self.elements));
-            if (left && right) || (left && reads_float(&e.right)) || (right && reads_float(&e.left)) {
+            // arithmetic between array data on both sides (`a[i] - b[i]`, `a[i] * t + b[i] * s`,
+            // `.map(|(x, y)| x * y)`): one side alone with a plain number is too often layout or
+            // timing to grade by name
+            if reads_array(&e.left, &self.elements) && reads_array(&e.right, &self.elements) {
                 self.note("arrays");
             }
         }
@@ -857,9 +830,9 @@ mod tests {
         );
     }
 
-    /// Arithmetic on array data counts (#32372: Boehm knot insertion on coefficient arrays in an
-    /// app crate passed unseen): both sides read indexed or iterated elements, or one does and the
-    /// other is plainly floating point. Integer index arithmetic does not.
+    /// Arithmetic between array data counts (#32372: Boehm knot insertion on coefficient arrays
+    /// in an app crate passed unseen): both sides read indexed or iterated elements. One element
+    /// with plain numbers, and integer index arithmetic, do not.
     #[test]
     fn arithmetic_on_array_data_counts() {
         let s = sites(
@@ -869,20 +842,20 @@ mod tests {
                 vec![p[i] * a + p[i - 1] * (1.0 - a)]
             }
             fn lerp_rows(a: &[f64], b: &[f64], t: f64, i: usize) -> f64 { a[i] * t + b[i] * (1.0 - t) }
-            fn scale(w: &[f64], k: f64) -> Vec<f64> { w.iter().map(|x| x * k * 0.5).collect() }
             fn blend(a: &[f64], b: &[f64]) -> Vec<f64> { a.iter().zip(b).map(|(x, y)| x - y).collect() }
             fn grow(c: &mut [f64], d: &[f64], i: usize) { c[i] += d[i]; }
+            fn scale(w: &[f64], k: f64) -> Vec<f64> { w.iter().map(|x| x * k * 0.5).collect() }
             fn offsets(o: &[usize], n: usize) -> usize { o[n] + 1 + o.len() }
             fn tally(v: &[u32]) -> u32 { v.iter().map(|x| x + 1).sum() }
             fn layout(w: f64, h: f64) -> f64 { w * 0.5 + h }
             "#,
         )
         .unwrap();
-        assert_eq!(s["insert"], ops(&[("arrays", 4)]));
-        assert_eq!(s["lerp_rows"], ops(&[("arrays", 2)]), "`a[i] * t + b[i] * (1.0 - t)`: the float side and the sum");
-        assert_eq!(s["scale"], ops(&[("arrays", 1)]), "an adaptor's element scaled by a float");
-        assert_eq!(s["blend"], ops(&[("arrays", 1)]));
+        assert_eq!(s["insert"], ops(&[("arrays", 3)]), "the knot span, the ratio and the blend of two coefficients");
+        assert_eq!(s["lerp_rows"], ops(&[("arrays", 1)]), "`a[i] * t + b[i] * (1.0 - t)`: the sum of two coefficients");
+        assert_eq!(s["blend"], ops(&[("arrays", 1)]), "two adaptor elements");
         assert_eq!(s["grow"], ops(&[("arrays", 1)]));
+        assert!(!s.contains_key("scale"), "one element with plain numbers is not graded");
         assert!(!s.contains_key("offsets") && !s.contains_key("tally"), "integer index arithmetic is not graded");
         assert!(!s.contains_key("layout"), "plain scalars without array data are not graded");
     }
