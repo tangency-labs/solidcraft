@@ -273,11 +273,11 @@ fn name_grazing_cut_face<'a>(error: kernel::KernelError, _inputs: impl IntoItera
 /// seems to be left out of the heal when it was deleted with it. Errors that are neither (a body
 /// too large, say) stay as they are.
 fn name_faces_taken_along(error: kernel::KernelError, took: &[usize]) -> kernel::KernelError {
-    let list = took.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
+    let list = crate::face_numbers::faces(took);
     let note = match took {
         [] => return error,
-        [_] => format!(" (the pick also takes face {list}, which joins it on the same surface)"),
-        _ => format!(" (the pick also takes faces {list}, which join it on the same surface)"),
+        [_] => format!(" (the pick also takes {list}, which joins it on the same surface)"),
+        _ => format!(" (the pick also takes {list}, which join it on the same surface)"),
     };
     match error {
         kernel::KernelError::Invalid(why) => kernel::KernelError::Invalid(why + &note),
@@ -340,6 +340,19 @@ mod grazing_cut_face_tests {
         let kept = kept_refused_with_faces("Body1", refusal(), &[(ambiguous, false)]).to_string();
         assert!(kept.contains(&original));
         assert!(!kept.contains("Near-tangent cut at face"));
+    }
+
+    /// A Delete Face message names the faces the pick took along as people count them, from 1,
+    /// as Select Other lists them, with the index a script gives back (#34670): the face at index
+    /// 7 is "face 8 (index 7)", never a bare "face 7", which Select Other calls a different face.
+    #[test]
+    fn faces_taken_along_are_numbered_from_one_with_their_index() {
+        let one = name_faces_taken_along(kernel::KernelError::Invalid("refused".into()), &[7]).to_string();
+        assert!(one.contains("the pick also takes face 8 (index 7), which joins it"), "{one}");
+        let two = name_faces_taken_along(kernel::KernelError::Invalid("refused".into()), &[7, 8]).to_string();
+        assert!(two.contains("the pick also takes faces 8, 9 (indices 7, 8), which join it"), "{two}");
+        let none = name_faces_taken_along(kernel::KernelError::Invalid("refused".into()), &[]).to_string();
+        assert!(!none.contains("also takes"), "{none}");
     }
 }
 
@@ -31859,10 +31872,10 @@ fn extrude_to_next(
     extrude_within_reach([start, far])?;
     let along = ss.plane.normal() * toward;
     let face_name = |k: usize, face: usize| -> String {
-        let Some(b) = bodies.get(k) else { return format!("face {face}") };
+        let Some(b) = bodies.get(k) else { return crate::face_numbers::face(face) };
         match crate::naming::face_names(b).get(face).filter(|n| !n.is_empty()) {
             Some(name) => format!("face {name} of {}", b.name),
-            None => format!("face {} of {}", face + 1, b.name),
+            None => format!("{} of {}", crate::face_numbers::face(face), b.name),
         }
     };
     let mut out = Vec::new();
@@ -36157,7 +36170,7 @@ fn retarget_repair_issue(issue: &Arc<kernel::ImportIssue>, from_name: &str, to_n
 /// The feature warning and unresolved `NeedsRepair` body defect left after a [`FeatureKind::Repair`].
 fn repair_outcome_notes(name: &str, repaired: &Body, report: &kernel::RepairReport) -> (Option<String>, Option<Arc<kernel::ImportIssue>>) {
     let mut refusal_notes: Vec<String> =
-        report.refused.iter().map(|r| format!("SMLib still refuses face {} ({:?}): {}", r.face + 1, r.surface, r.why)).collect();
+        report.refused.iter().map(|r| format!("SMLib still refuses {} ({:?}): {}", crate::face_numbers::face(r.face), r.surface, r.why)).collect();
     if !report.modelling && refusal_notes.is_empty() {
         refusal_notes
             .push(repaired.native_refusal_why().map_or_else(|| "SMLib still refuses it".to_string(), |why| format!("SMLib still refuses it: {why}")));

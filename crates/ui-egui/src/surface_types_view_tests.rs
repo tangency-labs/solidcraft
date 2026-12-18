@@ -83,7 +83,9 @@ fn the_tooltip_describes_a_cylinder_wall() {
     assert_eq!(heading(FaceKind::Cylinder, &v), "Cylinder");
     let lines = describe(&v);
     let has = |text: &str| lines.rows.iter().any(|r| r.contains(text));
-    assert!(has(&format!("Face {wall} of Rod")), "{lines:?}");
+    // `wall` is the 0-based index the command took; the tooltip counts from 1, as Select Other
+    // does, so the same face is never "Face 2" in one and "Face 3" in the other (#34670).
+    assert!(has(&format!("Face {} of Rod", wall + 1)), "{lines:?}");
     assert!(has("Radius 5 mm"), "{lines:?}");
     assert!(has("Edges on: ") && has("circle"), "{lines:?}");
     assert!(has("Area 376.9911 mm²"), "{lines:?}");
