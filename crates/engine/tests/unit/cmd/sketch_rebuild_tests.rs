@@ -4,6 +4,7 @@
 use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
+use solidcraft_geom::MeshGeom;
 use solidcraft_sketch::{CurveKind, Sketch};
 
 use crate::Session;
@@ -220,7 +221,10 @@ fn what_cannot_be_rebuilt_is_refused_with_the_reason() {
 fn a_smooth_held_spline_and_an_equation_curve_are_refused() {
     let mut s = new_sketch();
     run(&mut s, "sketch.line", json!({"points": [[-10, 0], [0, 0]], "ids": ["l1"]}));
-    let sp = run(&mut s, "sketch.spline.control_point", json!({"points": ["l1.end", [5, 0], [10, 5], [15, 5]]}))["curves"][0].as_str().unwrap().to_string();
+    let sp = run(&mut s, "sketch.spline.control_point", json!({"points": ["l1.end", [5, 0], [10, 5], [15, 5]]}))["curves"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
     run(&mut s, "sketch.constraint.curvature", json!({"a": "l1", "b": sp}));
     let eq = run(&mut s, "sketch.equation_curve", json!({"x": "t", "y": "t * t", "start": -2, "end": 2}))["curve"].as_str().unwrap().to_string();
     let before = sketch(&s);
@@ -252,7 +256,32 @@ fn a_rebuild_the_solve_would_move_is_refused() {
 fn a_3d_sketch_spline_is_not_rebuilt_yet() {
     let mut s = new_sketch();
     run(&mut s, "sketch.options", json!({"sketch_3d": true}));
-    let id = run(&mut s, "sketch.spline3d", json!({"points": [[0, 0, 0], [10, 5, 2], [20, 0, 4], [30, 5, 6]]}))["curves"][0].as_str().unwrap().to_string();
+    let id =
+        run(&mut s, "sketch.spline3d", json!({"points": [[0, 0, 0], [10, 5, 2], [20, 0, 4], [30, 5, 6]]}))["curves"][0].as_str().unwrap().to_string();
     let why = refusal(&mut s, json!({"curve": id, "tolerance": 0.01}));
     assert!(why.contains("3D sketch splines are not rebuilt yet"), "{why}");
+}
+
+/// A tangent join stays tangent: a cubic control spline leaving a slanted line (direction
+/// (3, 4)) along it, held Tangent to it, is rebuilt to a quartic within 0.01 mm; the rebuild
+/// leaves along the old spline's own end tangent, so the solve has nothing to move and the
+/// first leg still runs along (3, 4).
+#[test]
+fn a_tangent_join_stays_tangent() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[-6, -8], [0, 0]], "ids": ["l1"]}));
+    let sp = run(&mut s, "sketch.spline.control_point", json!({"points": ["l1.end", [3, 4], [10, 5], [15, 0], [20, 3]]}))["curves"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    run(&mut s, "sketch.constraint.tangent", json!({"a": "l1", "b": sp}));
+    let r = run(&mut s, CMD, json!({"curve": sp, "degree": 4, "tolerance": 0.01}));
+    assert_eq!(r["sketch"]["solved"], true, "{r}");
+    let sk = sketch(&s);
+    let (pts, _, degree) = spline(&sk, &sp);
+    assert_eq!(degree, 4);
+    let leg = sk.point(pts[1]).unwrap() - sk.point(pts[0]).unwrap();
+    let cross = leg.x * 4.0 - leg.y * 3.0;
+    assert!(cross * cross <= 1e-18 * (leg.x * leg.x + leg.y * leg.y) * 25.0, "first leg {leg:?}");
+    assert!(leg.x > 0.0 && leg.y > 0.0, "{leg:?}");
 }

@@ -29,6 +29,7 @@ const CONTRACT: TypedContract<RebuildParams> = TypedContract::new();
 const MAX_DEGREE: f64 = cad_values::MAX_BEZIER_DEGREE as f64;
 
 pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("sketch.spline.rebuild", "Rebuild Spline", crate::checked!("sketch.spline.rebuild", rebuild))
+    .icon("spline")
     .enabled(in_sketch)
     .contract(&CONTRACT)
     .output(output_schema_for::<RebuildResult>)
@@ -117,8 +118,9 @@ fn rebuild(s: &mut Session, p: &Value) -> Result<Value> {
         let placed = spline_points(sk, &id);
         super::sketch::solve_current(sk, doc)?;
         let solved = spline_points(sk, &id);
-        let size = placed.iter().fold(1.0_f64, |m, q| m.max(q.x.abs()).max(q.y.abs()));
-        if placed.len() != solved.len() || placed.iter().zip(&solved).any(|(a, b)| (a.x - b.x).abs().max((a.y - b.y).abs()) > 1e-9 * size) {
+        // Exact: the bound is for the control points as placed, and a solve with nothing to
+        // satisfy on them leaves them as they are.
+        if placed != solved {
             return Err(bad(
                 cmd,
                 "constraints on the spline would move the rebuilt control points away from the certified fit; remove the constraints on its inside (points on it, tangents, Divide points) first",

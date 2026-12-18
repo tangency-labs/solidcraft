@@ -735,12 +735,18 @@ mod tests {
         assert_eq!(small.curve.cpts().len(), 7);
         assert_eq!(large.curve.cpts().len(), 12);
         for k in small.curve.knots() {
-            assert!(large.curve.knots().contains(k), "{k} of the smaller count is not taken by the larger");
+            assert!(
+                large.curve.knots().contains(k),
+                "{k} of the smaller count is not taken by the larger"
+            );
         }
         assert!(large.bound < small.bound, "{} {}", large.bound, small.bound);
         holds(&source, &small, 3);
         holds(&source, &large, 3);
-        assert!(refit_to_count(&source, 3, 3, None, None).is_err(), "below the first fit's four control points");
+        assert!(
+            refit_to_count(&source, 3, 3, None, None).is_err(),
+            "below the first fit's four control points"
+        );
     }
 
     /// Degree 2 with both directions starts on two spans: it is refitted, its reaches positive.
