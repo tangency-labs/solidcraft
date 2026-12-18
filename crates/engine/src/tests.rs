@@ -1367,11 +1367,7 @@ fn join_touching_along_a_line_reports_along_line_and_inspect_shows_notice() {
     ] {
         let mut s = Session::default();
         run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 60, "base": [26, 0, -30], "operation": "new", "body_name": "Cyl"}));
-        let r = run(
-            &mut s,
-            "solid.cylinder",
-            json!({"radius": 5, "height": height2, "base": base2, "operation": "join", "targets": ["Cyl"]}),
-        );
+        let r = run(&mut s, "solid.cylinder", json!({"radius": 5, "height": height2, "base": base2, "operation": "join", "targets": ["Cyl"]}));
         assert_eq!(r["notice"]["contact"], "along_line", "{label}: {r}");
         assert_eq!(r["notice"]["message"], "These bodies only touch along a line, so they were kept as separate bodies.", "{label}: {r}");
         assert_eq!(r["notice"]["action"]["params"]["set"], json!({"touching": "one_body"}), "{label}: {r}");
