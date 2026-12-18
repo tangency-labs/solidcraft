@@ -38,7 +38,8 @@
 //! - **Boundary tangents.** Within the tolerance band, a point whose tangent runs
 //!   mostly across the boundary keeps it (`FixBoundaryTangents`,
 //!   `sm_FixBoundaryCurves`); flattening it would fold the trace into a cusp.
-//!   Exact boundary contacts flatten as upstream.
+//!   Shallow in-domain crossings also keep their tangent when flattening
+//!   would introduce a cusp. Exact boundary contacts flatten as upstream.
 //!   Not upstream: on a surface whose traced UV jets are kept (#17016) upstream's
 //!   fix-up is not made; [`DropPt::keep_boundary_tangents_inside`] instead zeroes only
 //!   the across component of a tangent at an end on the boundary (within the rounding of
@@ -1030,8 +1031,9 @@ pub fn stack_look(stack: &[f64]) -> Result<(f64, [Point2; 2])> {
 
 /// How small the across-boundary offset of a tangent or control point must be,
 /// against its offset along the boundary, for the curve to count as running along
-/// it. At 1 only a curve that passes mostly across the boundary (the cusp case) is
-/// kept; an oblique approach to the boundary is flattened as upstream does.
+/// it. At 1 a curve that passes mostly across the boundary is
+/// kept. Even a shallow crossing can form a cusp on a short span, so also
+/// check the induced radius before moving the handles.
 const RUNS_ALONG: f64 = 1.0;
 
 /// Keeps the piecewise cubic Bezier UV curve of `ctrl_poly` (knot points at every
@@ -1052,6 +1054,8 @@ pub fn fix_boundary_curves(
     uv_tol_x: f64,
     uv_tol_y: f64,
 ) -> Result<bool> {
+    use super::boundary_moves::{flattening_would_cusp, Axis};
+
     let num_pts = ctrl_poly.len();
 
     // curve is expected to have at least one piecewise cubic segment
@@ -1116,6 +1120,7 @@ pub fn fix_boundary_curves(
             // zero or negative tolerance nothing is moved.
             if (knot.x < u0 + uv_tol_x || knot.x > u1 - uv_tol_x)
                 && ((knot.x == u0 || knot.x == u1) || along_u)
+                && !flattening_would_cusp([p, knot, n], Axis::U, uv_domain, (uv_tol_x, uv_tol_y))
             {
                 ctrl_poly.get_mut(prev).ok_or_else(bad)?.x = knot.x;
                 ctrl_poly.get_mut(next).ok_or_else(bad)?.x = knot.x;
@@ -1123,6 +1128,7 @@ pub fn fix_boundary_curves(
             }
             if (knot.y < v0 + uv_tol_y || knot.y > v1 - uv_tol_y)
                 && ((knot.y == v0 || knot.y == v1) || along_v)
+                && !flattening_would_cusp([p, knot, n], Axis::V, uv_domain, (uv_tol_x, uv_tol_y))
             {
                 ctrl_poly.get_mut(prev).ok_or_else(bad)?.y = knot.y;
                 ctrl_poly.get_mut(next).ok_or_else(bad)?.y = knot.y;
