@@ -753,3 +753,32 @@ fn loft_join_joins_the_target_bodies_picked_in_the_dialog() {
         }
     }
 }
+
+/// A Surface Loft saved before #32055 that sampled its 3D sketch sections (`sampled_sections`)
+/// keeps that through an edit in the dialog, so accepting it unchanged (a rename) leaves its
+/// surface as it was; a loft that does not say it stays exact.
+#[test]
+fn a_surface_loft_that_samples_its_3d_sections_keeps_that_through_an_edit() {
+    let mut h = Harness::new();
+    let mut ids = Vec::new();
+    for (name, z) in [("Lo", 0), ("Hi", 30)] {
+        h.app.run("sketch.create3d", json!({"name": name})).unwrap();
+        let made = h.app.run("sketch.line3d", json!({"points": [[0, 0, z], [10, 0, z], [10, 10, z]]})).unwrap();
+        ids.push(made["curves"].clone());
+        h.app.run("sketch.finish", json!({})).unwrap();
+    }
+    let sections = json!([{"sketch": "Lo", "curves": ids[0]}, {"sketch": "Hi", "curves": ids[1]}]);
+    for (body, sampled) in [("Old", true), ("New", false)] {
+        h.app.run("surface.loft", json!({"sections": sections, "sampled_sections": sampled, "body_name": body})).unwrap();
+        let name = h.app.session.doc.features.last().unwrap().name.clone();
+        let says = |h: &Harness| match &h.app.session.doc.find_feature(&name).unwrap().kind {
+            FeatureKind::SurfaceLoft { sampled_sections, .. } => *sampled_sections,
+            k => panic!("{k:?}"),
+        };
+        assert_eq!(says(&h), sampled);
+        h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+        h.frames(8);
+        ok(&mut h);
+        assert_eq!(says(&h), sampled, "{body}");
+    }
+}
