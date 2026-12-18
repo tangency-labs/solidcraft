@@ -2192,8 +2192,8 @@ fn keep_circle_chord(
     };
     let s = ops.solver();
     let chamfer = match s.chamfer {
-        Some(c) if c.constant_setback().is_some() => {
-            // A station-wise equal-setback chamfer solves its rolling radius at the feet's
+        Some(c) if c.station_setbacks().is_some() => {
+            // A station-wise chamfer (equal setbacks or two) solves its offsets at the feet's
             // own tangent-plane wedge, which on curved supports differs from the edge's
             // reference wedge stored on `c`. Re-evaluate `c.size` at the circle's constant
             // feet wedge and verify the solved offsets match it within tolerance.
