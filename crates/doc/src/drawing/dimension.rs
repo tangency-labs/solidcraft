@@ -80,8 +80,8 @@ use std::sync::Arc;
 use super::measure::{self, AngleFrom, Cone, Cylinder, LinearDirection, Measured, Reading, SilhouetteSide, Sphere, Torus};
 use cad_values::{Plane, Seg2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcraft_geom::drawing_view::{Invalid, is_paper_coordinate};
 use solidcraft_geom::UnitVec3;
+use solidcraft_geom::drawing_view::{Invalid, is_paper_coordinate};
 use solidcraft_geom::paper::MAX_SIDE_MM;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::brep::{Curve, Frame};
@@ -974,7 +974,8 @@ impl Document {
                         "an outline's `toward` is too small to give a direction: its largest part is at least {MIN_TOWARD}"
                     )));
                 }
-                let toward = UnitVec3::new(*way).map(|way| *way).ok_or_else(|| DocError::Invalid("an outline's `toward` can't be made a direction".into()))?;
+                let toward =
+                    UnitVec3::new(*way).map(|way| *way).ok_or_else(|| DocError::Invalid("an outline's `toward` can't be made a direction".into()))?;
                 (toward, Lookup::new(self, model).surface_axis(&face).map_err(as_error)?)
             }
             OutlineFacing::Left | OutlineFacing::Right => {
@@ -2998,9 +2999,8 @@ impl<'a> Lookup<'a> {
                 let seen = Plane::new(cone.apex, apply_vector(&to_body, basis.x), apply_vector(&to_body, basis.y)).ok_or_else(flattens)?;
                 let (rays, _) = cone.silhouettes(&seen).map_err(|e| Status::Unmeasurable(e.0.to_string()))?;
                 let axis = UnitVec3::new(cone.axis).map(|axis| *axis).ok_or_else(|| Status::Unmeasurable("the cone's axis is zero".into()))?;
-                let outward = |ray: Vec3| {
-                    cad_geom::cylinder::outward_way(ray, axis).and_then(|r| UnitVec3::new(apply_vector(&on.frame, r))).map(|way| *way)
-                };
+                let outward =
+                    |ray: Vec3| cad_geom::cylinder::outward_way(ray, axis).and_then(|r| UnitVec3::new(apply_vector(&on.frame, r))).map(|way| *way);
                 let (Some(first), Some(second)) = (outward(rays[0]), outward(rays[1])) else {
                     return Err(Status::Unmeasurable("the cone's outline runs along its axis".into()));
                 };
