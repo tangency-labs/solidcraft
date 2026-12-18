@@ -1427,6 +1427,26 @@ fn surface_sheet_at(
         .or_else(|| st.surface_sheets.iter().position(|s| within(s) && !matches!(s.free_edge_at(p), Ok(None))))
 }
 
+/// The salt an edge flange on a sheet with a cut across a joint adds to its fingerprint (see
+/// `edge_flange_on_cut_sheet`; a saved model's old fingerprint is the new one XOR this, and a
+/// test of a saved design reads it).
+#[doc(hidden)]
+pub fn edge_flange_cut_salt() -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash("edge-flange-cut-across-joint-25042", &mut h);
+    std::hash::Hasher::finish(&h)
+}
+
+/// Whether `f` is an edge flange (a Flange on picked edges) and a sheet of the model as it stands
+/// before it, `st`, holds a cut across a joint ([`crate::develop::Cut`]). Such a flange takes an
+/// edge that cut left inside a panel (#25042), where a pick near that edge's end took the panel's
+/// outline before, so its fingerprint is salted ([`edge_flange_cut_salt`]) and a saved one
+/// rebuilds once. Every edge flange on such a model is salted (over-salting only costs one
+/// rebuild); one on a model without keeps the key it had.
+pub(super) fn edge_flange_on_cut_sheet(f: &Feature, st: &ModelState) -> bool {
+    matches!(&f.kind, FeatureKind::SheetFlange { edges, .. } if !edges.is_empty()) && st.surface_sheets.iter().any(|s| !s.sheet.cuts.is_empty())
+}
+
 /// The sheet made from surfaces an edge flange `f` takes its first edge, at `pick`, on: the one
 /// [`surface_sheet_at`] finds, else the one [`cut_edge_sheet_at`] finds.
 fn flange_sheet_at(doc: &Document, st: &ModelState, body: &Option<crate::BodyName>, f: &Feature, pick: Option<Vec3>) -> Option<usize> {
