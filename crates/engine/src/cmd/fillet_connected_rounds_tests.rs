@@ -1441,10 +1441,10 @@ fn projected_edge_picks_keep_two_body_cursor_ghost_window() {
 /// meet). The plate as the Round left it builds; the same plate moved by nothing, or mirrored, is
 /// refused ("SMLib's result is not a closed solid"). Neither changes the shape: a move by zero is
 /// the identity and a mirror image is congruent, so each takes the original's round and its volume.
-/// The mirror is not what breaks it: both bodies are read into SMLib again from their records
-/// (`Body::smlib` imports the record of a body that keeps no SMLib form), where the original
-/// keeps the form the Round made, and the round of the mitre edge fails on the imported form
-/// alone (picked with tangent_chain off, the mitre edge is the failing one).
+/// On the original the later round meets the Round's mitre and is made with the Round's edges
+/// again from the plate before them (the kernel's record of a body's rounds, `Body::rounds`);
+/// the move and the mirror leave the moved body no such record, so the round is made on the
+/// rounded plate alone, which SMLib leaves open.
 #[test]
 fn a_moved_or_mirrored_rounded_tip_takes_the_round_its_original_takes() {
     let rounded = || {
