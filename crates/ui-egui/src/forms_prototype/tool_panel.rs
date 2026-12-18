@@ -1872,6 +1872,19 @@ mod tests {
         h.app.run("form.prototype.create", json!({"primitive":"box","segments":[2,1,1],"levels":0})).unwrap();
         h.frames(5);
         let pick = |h: &mut Harness| {
+            // Since the Form is edited in the main view (#33352), a context rebuild or preview can
+            // still be landing and move the panel's rows: click only once the button holds still.
+            for _ in 0..400 {
+                let before = crate::scenario::handle_at("forms_mirror_pick_face");
+                h.frames(1);
+                let idle = h.app.forms_prototype.tool_panel.as_ref().is_some_and(|t| t.pending.is_none())
+                    && !live_cad::busy(&h.app)
+                    && !context::busy(&h.app);
+                if idle && before.is_some() && crate::scenario::handle_at("forms_mirror_pick_face") == before {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
             let p = crate::scenario::handle_at("forms_mirror_pick_face").unwrap();
             h.call("ui.click", json!({"x":p.x,"y":p.y}));
             h.frames(3);
