@@ -236,6 +236,7 @@ pub use blend::StepCause;
 pub use blend::StepFailure;
 pub use blend::Turn;
 pub use blend::FIT_CANDIDATES;
+pub use blend::{chamfers_as_before, ChamfersAsBeforeScope};
 pub use body::backward_sheet_faces;
 pub use body::make_box;
 pub use body::make_cone;

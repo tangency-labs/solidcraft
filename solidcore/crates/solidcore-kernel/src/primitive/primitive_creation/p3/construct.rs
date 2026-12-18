@@ -94,7 +94,7 @@ use crate::surface::surface::{
 };
 use crate::sweep::skin_ends::{
     end_tangents_of, leave_regular, leaves_of, skinned_surface_leaving,
-    skinned_surface_with_chord_ends, skinned_surface_with_end_tangents, SkinEnd,
+    skinned_surface_with_chord_ends, skinned_surface_with_end_tangents, SkinEnd, SkinStarts,
 };
 use crate::sweep::topology_sweep::access::{FaceRef, RegionRef};
 use crate::topology::{Brep, BrepId, EdgeuseId, FaceId};
@@ -254,6 +254,63 @@ fn integrated_centroid(a: &mut impl PrimitiveAccess, face: FaceRef) -> Result<Po
         crate::mass::integrator::properties::face_centroid(k, b, face.1, 1e-9)
     })?
     .1)
+}
+
+/// The centre of a loop that is one full circle (one segment, a circle of a whole turn); `None`
+/// for any other loop.
+fn loop_circle_centre(composite: &CompositeCurve) -> Option<Point3> {
+    let [segment] = composite.segments() else {
+        return None;
+    };
+    let crate::curve::curve::CurveKind::Ellipse(e) = segment.curve.kind() else {
+        return None;
+    };
+    let turn = e.step_interval();
+    (e.is_circle() && (turn.max() - turn.min() - 360.0).abs() < 1e-9).then(|| e.position().origin())
+}
+
+/// The loop `composite`, one full circle about `centre`, turned about its own axis so that it
+/// starts at the angle of `target` (not upstream): the same circle, its curve the same but for
+/// where it starts, so its parameterisation keeps its shape and the skin's rulings between it
+/// and the circle before stay straight. `None` where it starts there already, to `tol` along
+/// the circle.
+///
+/// # Errors
+///
+/// Those of the join, the evaluation, the copy and the move.
+fn circle_turned_to(
+    k: &crate::kernel::Kernel,
+    composite: &CompositeCurve,
+    centre: Point3,
+    target: Point3,
+    tol: f64,
+) -> Result<Option<CompositeCurve>> {
+    let [segment] = composite.segments() else {
+        return Ok(None);
+    };
+    let crate::curve::curve::CurveKind::Ellipse(e) = segment.curve.kind() else {
+        return Ok(None);
+    };
+    let axis = e.position().z_axis();
+    let radius = e.x_radius().abs();
+    let joined = composite.clone().make_composite_nurb()?;
+    let start = joined.evaluate_point(joined.natural_interval().min())?;
+    let flat = |v: Vec3| v - axis * axis.dot(v);
+    let (u, w) = (flat(start - centre), flat(target - centre));
+    let angle = crate::math::det::atan2(axis.dot(u.cross(w)), u.dot(w));
+    // (a NaN angle keeps the loop as it is)
+    if angle.is_nan() || angle.abs() * radius <= tol {
+        return Ok(None);
+    }
+    let mut turn = Axis2Placement::IDENTITY;
+    turn.rotate_about_axis_at_point(angle, centre, axis);
+    let mut curve = segment.curve.copy(k)?;
+    curve.transform(k, &turn, None)?;
+    let mut turned = composite.clone();
+    let mut moved = segment.clone();
+    moved.curve = curve;
+    turned.set_segment(0, moved)?;
+    Ok(Some(turned))
 }
 
 /// Carry the winding through a turn before joining the section's constituent curves.
@@ -913,7 +970,7 @@ impl PrimitiveCreation {
             approx_tol,
             degree,
             [SkinEnd::Free; 2],
-            false,
+            SkinStarts::default(),
             new_faces,
             None,
         )
@@ -929,7 +986,7 @@ impl PrimitiveCreation {
     /// [`SkinEnd::Square`] end leaves square to its section's plane
     /// ([`crate::sweep::skin_ends::end_tangents_of`]), every loop of the section alike.
     ///
-    /// `matched` says the sections come matched, wound and started alike (not upstream:
+    /// `starts.matched` says the sections come matched, wound and started alike (not upstream:
     /// [`crate::sweep::loft_sections::match_loft_section_runs`]): a section whose plane turns
     /// from the one before is then skinned as given, where otherwise it is turned round when it
     /// faces back from the step between the sections' centroids and its start moves to the
@@ -952,7 +1009,7 @@ impl PrimitiveCreation {
         approx_tol: f64,
         degree: usize,
         ends: [SkinEnd; 2],
-        matched: bool,
+        starts: SkinStarts,
         new_faces: &mut Vec<FaceId>,
         mut trace: Option<&mut SkinTrace>,
     ) -> Result<()> {
@@ -967,6 +1024,8 @@ impl PrimitiveCreation {
         let mut untraced: Option<NotTraced> = None;
         let mut previous_section: Option<(Point3, Vec3)> = None;
         let mut previous_loops: Vec<BSplineCurve> = Vec::new();
+        // (the centre of each of those loops that is one full circle)
+        let mut previous_circles: Vec<Option<Point3>> = Vec::new();
         // (the ends: each section's plane as its faces give it, before any turning)
         let mut section_planes: Vec<Option<(Point3, Vec3)>> = Vec::new();
         // (not upstream: how far each section's centroid may be from its point, 0 where it is
@@ -1063,9 +1122,11 @@ impl PrimitiveCreation {
                 ));
             }
             let mut current_loops = Vec::new();
+            let mut current_circles = Vec::new();
             for (j, (mut composite, mut edges)) in composites.into_iter().enumerate() {
+                let circle = loop_circle_centre(&composite);
                 // Matched sections are wound and started as the match pairs them: kept.
-                if align && !matched {
+                if align && !starts.matched {
                     if let Some(previous) = previous_loops.get(j) {
                         align_section_loop(
                             a.kernel(brep)?,
@@ -1075,6 +1136,31 @@ impl PrimitiveCreation {
                             reverse,
                         )?;
                     }
+                } else if let (false, true, Some(centre), Some(Some(previous_centre))) = (
+                    starts.matched,
+                    starts.align_circle_seams,
+                    circle,
+                    previous_circles.get(j),
+                ) {
+                    // (not upstream) a circle after a circle has no corner to pair: where it
+                    // starts is only where it was drawn from. Started at another angle than the
+                    // circle before, its wall would twist (a bore between two circles drawn from
+                    // +x and +y, found by SCX's truth catalogue), so it is started again at the
+                    // angle the circle before starts at (`circle_turned_to`, towards the circle
+                    // before's start moved by the step between the centres). A circle started
+                    // there already keeps its curve as it is. With `align_circle_seams` false the
+                    // circle keeps its start, as drawn (a ruled skin between circles drawn a
+                    // quarter turn apart: a hyperboloid).
+                    if let Some(previous) = previous_loops.get(j) {
+                        let from = previous.evaluate_point(previous.natural_interval().min())?;
+                        let target = centre + (from - *previous_centre);
+                        let tol = a.brep(brep)?.tolerance();
+                        if let Some(turned) =
+                            circle_turned_to(a.kernel(brep)?, &composite, centre, target, tol)?
+                        {
+                            composite = turned;
+                        }
+                    }
                 }
                 let (joined, breaks) = composite.make_composite_nurb_with_breaks()?;
                 if untraced.is_none() {
@@ -1082,12 +1168,14 @@ impl PrimitiveCreation {
                     loop_spans.push((j, LoopSpans::new(&composite, breaks, segments)?));
                 }
                 current_loops.push(joined.clone());
+                current_circles.push(circle);
                 skin_curves.push(joined);
                 layers.push(j);
             }
             previous_section = section;
             previous_radius = radius;
             previous_loops = current_loops;
+            previous_circles = current_circles;
         }
         if faces.is_empty() {
             skin_curves.extend_from_slice(profiles);
