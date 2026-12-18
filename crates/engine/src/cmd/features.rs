@@ -469,6 +469,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "fit_face?: bool (modelled threads, default true: with a designation the face is set to the thread's size however far off it is, a 10 mm shaft threaded M8 turned down to 8 mm, a 14 mm shaft threaded 1/2-14 NPT grown to its 21.336 mm pipe, a hole to the thread's minor diameter or a taper thread's tap drill, and the reply's `resized` gives the face's diameter before and after; with no `from`, where the face doesn't settle the end to start at, the thread starts at the end nearer the `face` point; a face the kernel can't move there, a shaft grown past a narrower shoulder, is refused, saying why; false refuses a face the series gives another size, and a pick in the middle of a face whose ends are alike, as threads of designs saved before do); ",
             "clearance?: length expr (modelled threads, default 0: the whole thread profile moves this far away from the material, radially, so a printed bolt and nut fit: a hole's thread grows by it, a shaft's shrinks by it, pitch and flanks unchanged; 0.1 to 0.2 mm suits most FDM printers; less than the thread's depth; not on a taper pipe thread); ",
             "continuous_flanks?: bool (default true; false keeps the historical half-turn faces and groove-before-chamfer construction); ",
+            "start_on_face?: bool (default true: a modelled groove on the side of a Cylinder or of an extruded sketch circle starts on the frame that cylinder was built on, round the axis on its y axis and along it at the end its axis starts from, so it turns with the part; any other face, such as an imported one, keeps the start on the world axes; false keeps the start older designs have, on the world axes); ",
             "cone_tip?: bool (default true: chamfered ends are cut as a Chamfer of the threaded rim cuts them; false keeps the ring older designs cut them with, and their faces). Cosmetic: the model is unchanged, model.threads lists it. Modeled: cuts the thread profile into the body: past a free end the groove runs out a pitch into the air (or through a chamfer); ",
             "at a shoulder, a head or a blind hole's bottom it stops with its section clear of it, never cutting into it; ",
             "the face is set to the thread's size with the kernel's face move, so what opens in it (a cross hole, a slot) stays open: a 6.2 mm shaft threaded M6 is an M6 shaft, a 12 mm hole threaded M12 is narrowed to M12's minor diameter; a face that can't be set to it is refused, saying why",
@@ -7219,7 +7220,8 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
             None => None,
             Some(v) => {
                 let d = direction3(v).ok_or_else(|| bad(cmd, "`direction` must be [x, y, z]"))?;
-                if !(d.len() > 1e-12) {
+                // A direction however short or long, saved as given; refused only when zero.
+                if solidcraft_doc::unit_direction(d).is_none() {
                     return Err(bad(cmd, "`direction` must not be zero"));
                 }
                 Some(Dir(d))
@@ -9646,6 +9648,11 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Bool(value)) => *value,
         Some(_) => return Err(bad(cmd, "`cone_tip` must be a boolean")),
     };
+    let start_on_face = match p.get("start_on_face") {
+        None => true,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err(bad(cmd, "`start_on_face` must be a boolean")),
+    };
     let kind = FeatureKind::Thread {
         face: FacePick(*face),
         designation,
@@ -9655,6 +9662,7 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
         modeled,
         continuous_flanks,
         cone_tip,
+        start_on_face,
         from,
         up_to,
         series,

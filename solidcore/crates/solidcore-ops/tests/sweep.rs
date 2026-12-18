@@ -2229,6 +2229,59 @@ fn a_loft_between_holed_squares_keeps_a_straight_bore_wherever_its_circles_start
     }
 }
 
+/// A ruled loft between two circles of radius R = 5 about the z axis, at z = -5 and z = 5, the
+/// upper drawn from +y (a quarter turn on from the lower, drawn from +x). With
+/// `align_circle_seams` false each circle keeps its start, so the point P at angle θ below is
+/// joined straight to Q at θ + 90° above: a hyperboloid of one sheet. P and Q are square to each
+/// other and both R from the axis, so at height fraction t the ruling's point is R√((1-t)² + t²)
+/// from it, and the volume is ∫ π R² ((1-t)² + t²) · 10 dt over [0, 1] = 10 π R² · 2/3 =
+/// 500π/3, its waist R/√2 at z = 0. The default, which starts the upper circle where the lower
+/// one starts (tangency-labs/solidcraft#33724), gives the cylinder, 10 π R² = 250π.
+#[test]
+fn a_ruled_loft_between_circles_a_quarter_turn_apart_keeps_its_twist_when_asked() {
+    use solidcore_ops::sweep::{loft_with, LoftOptions};
+    rig_fixes();
+    let lower = || {
+        vec![circle(
+            [0.0, 0.0, -5.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            5.0,
+        )]
+    };
+    let upper = || {
+        vec![circle(
+            [0.0, 0.0, 5.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0],
+            5.0,
+        )]
+    };
+    let as_drawn = LoftOptions {
+        align_circle_seams: false,
+    };
+    let hyperboloid = 500.0 * PI / 3.0;
+    let b = loft_with(&[lower(), upper()], 1, true, as_drawn).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let v = b.volume(1e-9).unwrap();
+    assert!(
+        (v - hyperboloid).abs() <= 1e-6 * hyperboloid,
+        "the hyperboloid: {v} against {hyperboloid}"
+    );
+    let cylinder = 250.0 * PI;
+    for b in [
+        loft(&[lower(), upper()], 1, true).unwrap(),
+        loft_with(&[lower(), upper()], 1, true, LoftOptions::default()).unwrap(),
+    ] {
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        let v = b.volume(1e-9).unwrap();
+        assert!(
+            (v - cylinder).abs() <= 1e-6 * cylinder,
+            "the default lines the circles up: {v} against {cylinder}"
+        );
+    }
+}
+
 /// An L chain, (-1, 0) to (0, 0) to (0, -1) on the plane through the origin with x = X and
 /// y = (0, `off`, 1) normalised, swept open along the straight spline through (0, 0, 0),
 /// (0, 0, 5) and (0, 0, 10). The first leg, square to the path, sweeps a band of area 10; the
