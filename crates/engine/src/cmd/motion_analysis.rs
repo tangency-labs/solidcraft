@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 use solidcraft_doc::motion::MotionStudy;
 use solidcraft_doc::{Document, FeatureKind, apply_point};
 
-use super::contact_sweep::{ContactGeometry, Member, MemberKey};
+use super::contact_sweep::{ContactGeometry, Member, MemberKey, TOO_FINELY_MESHED};
 use super::{drive_with_contact, joint_id, keyed, occurrences_with_root, path_world, study_index, traced_point, values_at};
 use crate::cmd::joints::{active_joint_values, occurrence_id};
 use crate::params::{bad, bool_, num};
@@ -403,6 +403,8 @@ pub(super) fn checked_pairs(s: &Session, p: &Value, cmd: &str) -> Result<Contact
         (None, false) => everything(),
     };
     let mut geometry = ContactGeometry::of_sets(s, &sets).map_err(|e| match e {
+        // Already says what to change on the body it names.
+        EngineError::BadParams { msg, .. } if msg.contains(TOO_FINELY_MESHED) => bad(cmd, msg),
         EngineError::BadParams { msg, .. } => bad(cmd, format!("{msg} (check fewer parts: list the `occurrences`)")),
         e => e,
     })?;
