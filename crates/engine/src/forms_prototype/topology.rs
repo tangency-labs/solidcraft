@@ -11,7 +11,11 @@ impl Form {
         if self.hierarchy.is_some() {
             return Err(error("whole edge-loop insertion requires a base cage"));
         }
-        let (cage, seams) = self.cage.insert_edge_ring(edge, fraction).map_err(error)?;
+        let (cage, seams) = match &self.symmetry {
+            Some(symmetry) => self.cage.insert_mirrored_edge_ring(edge, fraction, symmetry),
+            None => self.cage.insert_edge_ring(edge, fraction),
+        }
+        .map_err(error)?;
         // An edge ring only adds points, so the others keep their numbers.
         self.replace_cage(cage, None)?;
         Ok(seams)
@@ -162,7 +166,13 @@ impl Form {
         state: Option<&crate::doc::ModelState>,
         tolerance: f64,
     ) -> Result<()> {
-        match self.trace_hierarchical_loop(edge, fraction)? {
+        let records = self.trace_hierarchical_loop(edge, fraction)?;
+        // The mirrored loop would cut this edge, and every face along it, a second time.
+        let crosses = self.symmetry.as_ref().is_some_and(|symmetry| symmetry.partners.get(edge[0]) == Some(&edge[1]));
+        if crosses && (fraction - 0.5).abs() > 4.0 * f64::EPSILON {
+            return Err(error("this edge crosses the mirror plane, so on a refined Form a loop can only cut it in the middle"));
+        }
+        match records {
             Some(records) => self.insert_regular_loop(&records, state, tolerance),
             None => self.insert_aligned_loop(AlignedSeed::Edge(edge, fraction), state, tolerance),
         }

@@ -1907,13 +1907,24 @@ pub fn sketch_shown_at(s: &Session, id: u64, path: &[u64]) -> bool {
     sketch_shown_in(s, id, Some(path))
 }
 
+/// Is this sketch open for editing?
+fn sketch_open(s: &Session, id: u64) -> bool {
+    s.active_sketch == Some(id) || s.feature_edit_sketch == Some(id)
+}
+
+/// Is this sketch open and drawn at the placement `path` whatever is hidden? The open sketch is
+/// drawn where it is edited; its copies at other placements follow their own folders.
+pub fn open_sketch_drawn_at(s: &Session, id: u64, path: &[u64]) -> bool {
+    sketch_open(s, id) && s.feature_path(s.doc.feature(id).map_or(0, |f| f.component)) == path
+}
+
 fn sketch_shown_in(s: &Session, id: u64, path: Option<&[u64]>) -> bool {
     let v = &s.visibility;
     let placement_hidden = match path {
         None => !s.feature_placement_visible(id) || s.feature_folder_hidden(id, "sketches"),
         Some(path) => !s.occurrence_visible(path) || s.feature_folder_hidden_at(id, path, "sketches"),
     };
-    if s.active_sketch == Some(id) || s.feature_edit_sketch == Some(id) {
+    if sketch_open(s, id) {
         // The open sketch is drawn where it is edited, its copies where their parts are shown.
         return path.is_none() || !placement_hidden;
     }
