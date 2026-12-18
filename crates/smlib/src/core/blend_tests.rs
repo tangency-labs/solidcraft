@@ -420,13 +420,14 @@ fn each_room_reason_reaches_the_refusal_as_ops_gives_it() {
             [7.98, 8.0],
         ),
         // the chamfers take the whole top of a 10 cube at its depth 5, less the margin, as
-        // their distance (a can's rim chamfered across its top builds a cone, #17198)
+        // their distance (a can's rim chamfered across its top builds a cone, #17198). At 5
+        // itself they build the pyramid the top shrinks to; past it, at 5.5, they are refused
         (
             "square_top",
             Shape::Box([0.0; 3], [10.0; 3]).core(),
             Blend::Chamfer,
             vec![[5.0, 0.0, 10.0], [10.0, 5.0, 10.0], [5.0, 10.0, 10.0], [0.0, 5.0, 10.0]],
-            5.0,
+            5.5,
             R::FaceConsumed,
             K::Distance,
             [0.0, 5.0],
