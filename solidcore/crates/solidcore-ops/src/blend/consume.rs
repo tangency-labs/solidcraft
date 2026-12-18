@@ -22,19 +22,14 @@
 
 use std::collections::BTreeSet;
 
+use solidcore::blend::consume::{plan, Consume};
 use solidcore::blend::past_opening::edges_through;
 use solidcore::topology::edge;
-use solidcore::topology::topology_traverser::face_edges;
-use solidcore::Vec3;
 
-use super::{blend_impl_in, edge_point, Blend, BlendOptions, Blended, Corners, InTurn};
+use super::{blend_impl_in, Blend, BlendOptions, Blended, Corners, InTurn};
 use crate::history::FaceOrigin;
 use crate::session::with_body;
 use crate::{Body, BooleanOp, Error, Result};
-
-/// The share of the part's box diagonal, cubed, that the blend may leave outside the part as it
-/// was and still be taken as lying within it: what a boolean of two coincident faces leaves.
-const OUTSIDE: f64 = 1e-12;
 
 /// The convex blend `kind` of `each` (one size) on the edges at `edges` of `body` (through
 /// `order`), refused where its bands swallow a face with two or more of the edges, built as the
@@ -78,84 +73,47 @@ pub(super) fn blend_consuming_faces(
                 _ => return Ok(Ok(None)),
             }
         }
-        // convex edges only: a blend that adds material is not one a heal's fill is taken off by
-        for &e in &picked {
-            if solidcore::blend::fillet_solver::p5::is_concave_edge(k, b, e)? {
-                return Ok(Ok(None));
-            }
-        }
-        // the faces with two or more picked edges, and the faces across those edges
-        let mut swallowed = BTreeSet::new();
-        for &e in &picked {
-            for f in edge::faces(b, e, None)? {
-                let on = face_edges(b, f)?
-                    .into_iter()
-                    .filter(|x| picked.contains(x))
-                    .count();
-                if on >= 2 {
-                    swallowed.insert(f);
-                }
-            }
-        }
-        if swallowed.is_empty() {
-            return Ok(Ok(None));
-        }
-        let mut beyond = BTreeSet::new();
-        let mut mids = Vec::new();
-        for &e in &picked {
-            let faces = edge::faces(b, e, None)?;
-            if faces.iter().any(|f| swallowed.contains(f)) {
-                for f in faces {
-                    if !swallowed.contains(&f) {
-                        beyond.insert(f);
-                    }
-                }
-            } else {
-                match edge_point(k, b, e)? {
-                    Some(p) => mids.push(p),
-                    None => return Ok(Ok(None)),
-                }
-            }
-        }
-        let index = |f: &solidcore::FaceId| record_order.faces.iter().position(|g| g == f);
-        let swallowed: Option<Vec<usize>> = swallowed.iter().map(index).collect();
-        let beyond: Option<BTreeSet<usize>> = beyond.iter().map(index).collect();
-        let (Some(swallowed), Some(beyond)) = (swallowed, beyond) else {
-            return Ok(Ok(None));
-        };
-        let tolerance = solidcore::query::brep::calculate_bounding_box(
-            k,
-            &mut *b,
-            solidcore::query::brep::BoundingBoxOptions::default(),
-        )?
-        .size()
-        .length();
-        Ok(Ok::<_, Error>(Some((swallowed, beyond, mids, tolerance))))
+        Ok(Ok::<_, Error>(plan(k, b, &picked)?))
     })??;
-    eprintln!("CONSUME planned {:?}", planned.as_ref().map(|p| (&p.0, &p.1, p.2.len())));
-    let Some((swallowed, beyond, mids, part_size)) = planned else {
+    eprintln!("CONSUME planned {planned:?}");
+    let Some(Consume {
+        swallowed,
+        beyond,
+        kept,
+        tolerance,
+        outside: within,
+    }) = planned
+    else {
         return Ok(None);
     };
-    if !(part_size > 0.0 && part_size.is_finite()) {
+    let index = |f: &solidcore::FaceId| record_order.faces.iter().position(|g| g == f);
+    let swallowed: Option<Vec<usize>> = swallowed.iter().map(index).collect();
+    let beyond: Option<BTreeSet<usize>> = beyond.iter().map(index).collect();
+    let (Some(swallowed), Some(beyond)) = (swallowed, beyond) else {
         return Ok(None);
-    }
-    let healed =
+    };
+    let (healed, history) =
         match crate::trim::remove_extending_neighbours(&snapshot, &record_order, &swallowed) {
             Ok(Some(healed)) => healed,
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
-            Ok(None) | Err(_) => return Ok(None),
+            Ok(None) => {
+                eprintln!("CONSUME heal none");
+                return Ok(None);
+            }
+            Err(e) => {
+                eprintln!("CONSUME heal err {e:?}");
+                return Ok(None);
+            }
         };
-    let (healed, history) = healed;
     let (_, healed_order) = healed.to_record()?;
     // the edges to blend on the healed part: the picked edges kept, through their middles, and
     // the new edges between two faces that lay across picked edges of the swallowed faces
-    let tolerance = (part_size * 1e-9).max(1e-9);
     let at = with_body("blend_consuming_faces", &healed, |k, b| {
         let mut at = BTreeSet::new();
         let native = b.edge_list().to_vec();
         let record_index = |e: solidcore::EdgeId| healed_order.edges.iter().position(|&n| n == e);
-        for m in &mids {
-            let through = edges_through(k, b, Vec3::new(m[0], m[1], m[2]), tolerance)?;
+        for &m in &kept {
+            let through = edges_through(k, b, m, tolerance)?;
             if through.is_empty() {
                 return Ok(Ok::<_, Error>(None));
             }
@@ -194,7 +152,7 @@ pub(super) fn blend_consuming_faces(
         }
         Ok(Ok(Some(at.into_iter().collect::<Vec<usize>>())))
     })??;
-    eprintln!("CONSUME at {at:?}");
+    eprintln!("CONSUME at {at:?} history edges {:?}", history.edges);
     let Some(at) = at else {
         return Ok(None);
     };
@@ -216,7 +174,10 @@ pub(super) fn blend_consuming_faces(
     ) {
         Ok(Blended { made, .. }) => made,
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
-        Err(e) => { eprintln!("CONSUME blend err {e:?}"); return Ok(None) }
+        Err(e) => {
+            eprintln!("CONSUME blend err {e:?}");
+            return Ok(None);
+        }
     };
     // the blend within the part as it was: what the heal added all taken off again
     let outside =
@@ -227,7 +188,7 @@ pub(super) fn blend_consuming_faces(
             Err(_) => return Ok(None),
         };
     eprintln!("CONSUME outside {outside}");
-    if !(outside.abs() <= OUTSIDE * part_size * part_size * part_size) {
+    if outside.abs() > within || outside.is_nan() {
         return Ok(None);
     }
     if !body.take_from_unchanged(&healed, seen) {
