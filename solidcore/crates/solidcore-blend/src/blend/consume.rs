@@ -116,7 +116,7 @@ fn is_swallowed(b: &mut Brep, f: FaceId, picked: &[EdgeId], size: f64) -> Result
         }
         // the chord: a candidate's filter, the result's test settles it
         let across = (vertex::point(b, t)? - vertex::point(b, s)?).length();
-        if !(across <= ACROSS * size) {
+        if across > ACROSS * size || across.is_nan() {
             return Ok(false);
         }
     }
