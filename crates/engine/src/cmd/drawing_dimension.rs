@@ -1542,7 +1542,7 @@ fn snaps(s: &mut Session, p: &Value) -> Result<Value> {
         && let Some(placed) = d.dimensions.iter().position(|o| o.id == id)
     {
         let (offset_mm, text) = DimensionDrag::of(s, &d, id, SNAPS)?.place(Vec2::new(x, y))?;
-        if let Some(there) = d.dimensions.get_mut(placed) {
+        if let Some(there) = d.dimensions.get_mut(placed).map(Arc::make_mut) {
             (there.offset_mm, there.text) = (offset_mm, text);
         }
     }
