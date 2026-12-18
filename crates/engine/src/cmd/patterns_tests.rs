@@ -2612,11 +2612,7 @@ fn path_pattern_straight_spacing_spaces_the_copies_by_the_chord() {
     );
 }
 
-/// On an open path, copies spaced in a straight line must still fit on it: each takes more of a
-/// bend than its spacing. From 2.5 mm along the half circle of radius 20 (62.832 mm long), six
-/// steps of 10 mm along the path end at 62.5 mm and fit; six straight 10 mm steps take
-/// 6 × 40 asin(1/4) = 60.643 mm of it and end at 63.143 mm, past its end, so the pattern is
-/// refused rather than its last copy left off the path.
+/// Even spacing measures along the path, so it is refused together with straight spacing.
 #[test]
 fn path_pattern_does_not_use_an_arc_step_as_a_straight_distance() {
     let mut s = ball_on_half_circle(0.0);
@@ -2631,6 +2627,11 @@ fn path_pattern_does_not_use_an_arc_step_as_a_straight_distance() {
     assert!(message.contains("even spacing measures along the path"), "{message}");
 }
 
+/// On an open path, copies spaced in a straight line must still fit on it: each takes more of a
+/// bend than its spacing. From 2.5 mm along the half circle of radius 20 (62.832 mm long), six
+/// steps of 10 mm along the path end at 62.5 mm and fit; six straight 10 mm steps take
+/// 6 × 40 asin(1/4) = 60.643 mm of it and end at 63.143 mm, past its end, so the pattern is
+/// refused rather than its last copy left off the path.
 #[test]
 fn path_pattern_straight_spacing_refuses_copies_past_an_open_path_end() {
     let params = json!({"bodies": ["Ball"], "path_sketch": "Arc", "path": ["a1"], "count": 7, "spacing": 10, "start": 2.5});
