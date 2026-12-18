@@ -361,6 +361,10 @@ pub fn to_record(k: &mut Kernel, b: &mut Brep) -> R<(r::Brep, Order)> {
     }
     let void: Vec<bool> = bd.regions.iter().map(|g| g.is_void != 0).collect();
     let material = |r: usize| r > 0 && void.get(r) == Some(&false);
+    let any_material = (0..region_shells.len()).any(material);
+    let is_outer = |shell: usize, reg: usize| {
+        reg > 0 && region_shells.get(reg).and_then(|b| b.first()) == Some(&shell)
+    };
     let mut shell_faceuses = Vec::new();
     for sd in &bd.shells {
         if sd.shell_type != 0 {
@@ -415,8 +419,19 @@ pub fn to_record(k: &mut Kernel, b: &mut Brep) -> R<(r::Brep, Order)> {
                     let here = region_of.get(s).copied().unwrap_or(0);
                     let there = region_of.get(other).copied().unwrap_or(0);
                     match (material(here), material(there)) {
-                        (false, true) => Side::Solid(other),
+                        (false, true) => Side::Closed(other),
                         (true, false) => continue,
+                        (false, false) if !any_material => {
+                            match (is_outer(s, here), is_outer(other, there)) {
+                                (false, true) => Side::Closed(other),
+                                (true, false) => continue,
+                                _ => {
+                                    return Err(Unsupported::NotYet(
+                                        "a face between two material regions or two empty ones",
+                                    ))
+                                }
+                            }
+                        }
                         _ => {
                             return Err(Unsupported::NotYet(
                                 "a face between two material regions or two empty ones",
@@ -639,8 +654,9 @@ fn tolerances(b: &Brep, edge_ids: &[EdgeId], vertex_ids: &[solidcore::VertexId])
 /// Which runtime shell a record shell is made from.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Side {
-    /// The material side of a closed boundary.
-    Solid(usize),
+    /// The enclosed side of a closed boundary (a material region, or an enclosed void region of
+    /// an all-void closed sheet).
+    Closed(usize),
     /// A sheet's one shell, both uses of each face in it.
     Sheet(usize),
     /// A wire or vertex shell.
@@ -762,7 +778,7 @@ fn record_regions(
         let list = |s: usize, listed: &mut Vec<u32>| -> R<()> {
             for (g, group) in groups.iter().enumerate() {
                 let here = match group.side {
-                    Side::Solid(m) => m == s || group.empty.contains(&s),
+                    Side::Closed(m) => m == s || group.empty.contains(&s),
                     Side::Sheet(a) | Side::Wire(a) => a == s,
                 };
                 let id = index(g)?;

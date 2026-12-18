@@ -1,7 +1,6 @@
-//! B-spline machinery shared by NURBS and T-spline surfaces: homogeneous points, the
-//! univariate basis (Cox–de Boor on half-open intervals, with derivatives), Boehm knot
-//! insertion, knot insertion into a single basis function, Bézier extraction, and a tensor
-//! NURBS surface.
+//! B-spline machinery for NURBS surfaces: homogeneous points, the univariate basis (Cox–de Boor
+//! on half-open intervals, with derivatives), Boehm knot insertion, Bézier segments, and a
+//! tensor NURBS surface. T-splines are solidcore's (`solidcore_nurbs::tspline`).
 //!
 //! References: Piegl & Tiller, *The NURBS Book* (2nd ed.) — §2.2 (basis definition, eq. 2.5),
 //! §2.3 (derivatives, eq. 2.9), A2.1 (span search), §5.2 (knot insertion, eq. 5.10 / A5.1),
@@ -24,11 +23,12 @@ mod parameter_line;
 
 pub use curve::{CurvePiece, NurbsCurve};
 
-/// Highest polynomial degree accepted in either direction: the B-rep record's own bound
-/// (`Brep::validate`), so every spline a record may hold can be evaluated. A G4 blend is of
-/// degree 9 (five conditions at each end). A [`NurbsCurve`] has the same bound, which bounds
-/// the work a hostile curve can ask for.
-pub const MAX_SPLINE_DEGREE: usize = solidcore_record::brep::MAX_SPLINE_DEGREE;
+/// Highest polynomial degree accepted in either direction: the plan evaluator's bound
+/// (`solidcore_nurbs::MAX_SPLINE_DEGREE`), which is the B-rep record's own (`Brep::validate`;
+/// solidcore-ops' `the_bounds_are_the_records` pins the two equal), so every spline a record may
+/// hold can be evaluated. A G4 blend is of degree 9 (five conditions at each end). A
+/// [`NurbsCurve`] has the same bound, which bounds the work a hostile curve can ask for.
+pub const MAX_SPLINE_DEGREE: usize = solidcore_nurbs::MAX_SPLINE_DEGREE;
 /// Most knots accepted in one knot vector.
 pub const MAX_KNOTS: usize = 1 << 14;
 /// Most control points accepted in one tensor surface.
@@ -95,18 +95,10 @@ impl Dir {
     }
 }
 
-/// Homogeneous control points from finite points and positive weights, one each.
+/// Homogeneous control points from finite points and positive weights, one each: solidcore's
+/// ([`solidcore_nurbs::tspline::weighted_points`]).
 pub fn weighted_points(points: &[Vec3], weights: &[f64]) -> SplineResult<Vec<HPoint>> {
-    if points.len() != weights.len() {
-        return invalid("one weight per control point");
-    }
-    if points.iter().any(|p| !p.is_finite()) {
-        return invalid("a control point is not finite");
-    }
-    if weights.iter().any(|w| !(w.is_finite() && *w > 0.0)) {
-        return invalid("weights must be positive numbers");
-    }
-    Ok(points.iter().zip(weights).map(|(p, w)| HPoint::weighted(*p, *w)).collect())
+    solidcore_nurbs::tspline::weighted_points(points, weights).map_err(parameter_line::error)
 }
 
 /// Check a knot vector: finite, non-decreasing, not too long.
@@ -121,33 +113,6 @@ pub fn check_knots(knots: &[f64]) -> SplineResult<()> {
         return invalid("knots must not decrease");
     }
     Ok(())
-}
-
-/// The coefficients `(c₁, c₂)` of knot insertion into one basis function: inserting `k`
-/// (with `ξ₀ ≤ k ≤ ξₚ₊₁`) into `N[ξ₀…ξₚ₊₁]` gives `c₁·N[first p+2 merged knots] +
-/// c₂·N[last p+2 merged knots]` (Sederberg et al. 2004, §3; the single-function case of the
-/// NURBS Book eq. 5.10). `None` when `k` is outside the support or the knots are too few.
-pub fn split_basis(knots: &[f64], k: f64) -> Option<(f64, f64)> {
-    solidcore_nurbs::parameter_line::split_basis(knots, k)
-}
-
-/// The two knot vectors of a split basis function (see [`split_basis`]): `k` merged into
-/// `knots` in order, then the first and the last `knots.len()` entries.
-pub fn split_knots<T: Copy + PartialOrd>(knots: &[T], k: T) -> [Vec<T>; 2] {
-    let at = knots.iter().position(|&x| x > k).unwrap_or(knots.len());
-    let mut merged = knots.to_vec();
-    merged.insert(at, k);
-    let n = knots.len();
-    [merged.get(..n).map(<[T]>::to_vec).unwrap_or_default(), merged.get(1..).map(<[T]>::to_vec).unwrap_or_default()]
-}
-
-/// The Bernstein coefficients of one basis function `N[knots]` on `[a, b]`: `N(u) =
-/// Σ cᵢ Bᵢ,ₚ((u−a)/(b−a))` there. `[a, b]` must not contain a knot in its interior (the
-/// function is one polynomial on it). Found by inserting `a` and `b` into the function until
-/// every surviving piece is a Bernstein polynomial `N[a…a, b…b]` (Sederberg et al. 2004, §3;
-/// NURBS Book §5.4, decomposition into Bézier segments).
-pub fn basis_bezier(knots: &[f64], a: f64, b: f64) -> SplineResult<Vec<f64>> {
-    solidcore_nurbs::parameter_line::basis_bezier(knots, a, b).map_err(parameter_line::error)
 }
 
 /// Ulps of the domain's magnitude a parameter may lie past a spline's domain end and still be
@@ -450,51 +415,6 @@ pub fn bezier_segment(ctrl: &[HPoint], a: f64, b: f64) -> SplineResult<Vec<HPoin
     Ok(subdivide(&left, a / b).1)
 }
 
-/// A rational tensor Bézier patch over the parameter rectangle `s × t`: control point `(i, j)`
-/// (i along s, j along t) at `ctrl[j·(degree[0]+1) + i]`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct BezierPatch {
-    pub s: [f64; 2],
-    pub t: [f64; 2],
-    pub degree: [usize; 2],
-    pub ctrl: Vec<HPoint>,
-}
-
-impl BezierPatch {
-    /// Control point `(i, j)`.
-    pub fn point(&self, i: usize, j: usize) -> HPoint {
-        self.ctrl.get(j * (self.degree[0] + 1) + i).copied().unwrap_or(HPoint::ZERO)
-    }
-    /// Homogeneous point at global parameters `(s, t)`.
-    pub fn eval_h(&self, s: f64, t: f64) -> HPoint {
-        let x = (s - self.s[0]) / (self.s[1] - self.s[0]);
-        let y = (t - self.t[0]) / (self.t[1] - self.t[0]);
-        let mut acc = HPoint::ZERO;
-        for j in 0..=self.degree[1] {
-            let bj = bernstein(self.degree[1], j, y);
-            for i in 0..=self.degree[0] {
-                acc += self.point(i, j) * (bernstein(self.degree[0], i, x) * bj);
-            }
-        }
-        acc
-    }
-    /// Point at global parameters `(s, t)`.
-    pub fn eval(&self, s: f64, t: f64) -> Option<Vec3> {
-        self.eval_h(s, t).project()
-    }
-    /// The control points of one side as a Bézier curve: `0` t = t₀ (s rising), `1` s = s₁
-    /// (t rising), `2` t = t₁ (s rising), `3` s = s₀ (t rising).
-    pub fn side(&self, side: usize) -> Vec<HPoint> {
-        let [ps, pt] = self.degree;
-        match side {
-            0 => (0..=ps).map(|i| self.point(i, 0)).collect(),
-            1 => (0..=pt).map(|j| self.point(ps, j)).collect(),
-            2 => (0..=ps).map(|i| self.point(i, pt)).collect(),
-            _ => (0..=pt).map(|j| self.point(0, j)).collect(),
-        }
-    }
-}
-
 /// A rational tensor-product B-spline (NURBS) surface. Control point `(i, j)` (i along u, j
 /// along v) is `ctrl[j·count_u + i]`; the domain is `[knots_u[p], knots_u[n]] × …`.
 #[derive(Clone, Debug, PartialEq)]
@@ -512,7 +432,6 @@ impl NurbsSurface {
             return None;
         }
         crate::tess::nurbs_derivs(self.degree(), self.knots(), self.count(), self.homogeneous(), uv, |c| [c.x, c.y, c.z, c.w])
-            .map(crate::tess::from_kernel3)
     }
     /// A surface from Cartesian points and positive weights (one per point, u fastest).
     pub fn new(degree: [usize; 2], knots: [Vec<f64>; 2], points: &[Vec3], weights: &[f64]) -> SplineResult<NurbsSurface> {
@@ -878,52 +797,6 @@ pub(crate) mod tests {
         assert!(segment(p, &near, &ctrl, 0.0, 1.0).is_err());
     }
 
-    #[test]
-    fn single_function_knot_insertion_is_exact() {
-        let mut rng = Lcg(7);
-        for _ in 0..200 {
-            let mut kn: Vec<f64> = (0..5).map(|_| (rng.unit() * 8.0).round() / 8.0).collect();
-            kn.sort_by(f64::total_cmp);
-            if kn[0] == kn[4] {
-                continue;
-            }
-            let k = kn[0] + (kn[4] - kn[0]) * (rng.unit() * 8.0).round() / 8.0;
-            let (c1, c2) = split_basis(&kn, k).unwrap();
-            let mut merged = kn.clone();
-            let at = merged.iter().position(|&x| x > k).unwrap_or(5);
-            merged.insert(at, k);
-            for u in samples() {
-                let u = kn[0] - 0.1 + u * (kn[4] - kn[0] + 0.2);
-                let f = |k: &[f64]| local_basis(k, u, Side::Right, 0)[0];
-                let lhs = f(&kn);
-                let rhs = c1 * f(&merged[..5]) + c2 * f(&merged[1..]);
-                assert!((lhs - rhs).abs() < 1e-14, "{kn:?} insert {k} at {u}: {lhs} vs {rhs}");
-            }
-        }
-    }
-
-    #[test]
-    fn basis_bezier_coefficients_reproduce_the_function() {
-        let p = 3;
-        let spans: Vec<(f64, f64)> = KNOTS.windows(2).filter(|w| w[0] < w[1]).map(|w| (w[0], w[1])).collect();
-        for i in 0..KNOTS.len() - p - 1 {
-            let local = &KNOTS[i..i + p + 2];
-            for &(a, b) in &spans {
-                let c = basis_bezier(local, a, b).unwrap();
-                for k in 0..=20 {
-                    let x = k as f64 / 20.0;
-                    let u = a + (b - a) * x;
-                    let side = if x >= 1.0 { Side::Left } else { Side::Right };
-                    let want = local_basis(local, u, side, 0)[0];
-                    let got: f64 = c.iter().enumerate().map(|(j, cj)| cj * bernstein(p, j, x)).sum();
-                    assert!((want - got).abs() < 1e-14, "N{i} on [{a}, {b}] at {u}: {want} vs {got}");
-                }
-            }
-        }
-        assert!(basis_bezier(&KNOTS[..5], 0.0, 0.5).is_err(), "a knot inside the interval is refused");
-        assert!(basis_bezier(&KNOTS[..5], f64::NAN, 0.5).is_err());
-    }
-
     fn curve(p: usize, knots: &[f64], ctrl: &[HPoint], u: f64) -> Vec3 {
         let n = ctrl.len();
         let side = if u >= knots[n] { Side::Left } else { Side::Right };
@@ -1028,8 +901,8 @@ pub(crate) mod tests {
             let v = std::array::from_fn::<_, 2, _>(|axis| chart[3][axis] - chart[0][axis]);
             for (a, b) in [(0.02, 0.03), (0.3, 0.65), (0.5, 0.52), (0.98, 0.91)] {
                 let uv = std::array::from_fn::<_, 2, _>(|axis| chart[0][axis] + a * u[axis] + b * v[axis]);
-                let before = crate::tess::SurfaceJet::from_kernel(original.jet(uv[0], uv[1]).unwrap());
-                let after = crate::tess::SurfaceJet::from_kernel(child.jet(a, b).unwrap());
+                let before = original.jet(uv[0], uv[1]).unwrap();
+                let after = child.jet(a, b).unwrap();
                 let first = |d: [f64; 2]| before.du * d[0] + before.dv * d[1];
                 let second =
                     |a: [f64; 2], b: [f64; 2]| before.duu * (a[0] * b[0]) + before.duv * (a[0] * b[1] + a[1] * b[0]) + before.dvv * (a[1] * b[1]);
@@ -1410,20 +1283,19 @@ mod curve_n_tests {
         }
         let Ok(reference) = NurbsSurface::new([3, 2], knots.clone(), &pts, &wts) else { panic!("valid surface") };
         use crate::prelude::*;
-        use crate::tess::from_kernel;
         let ctrl = reference.homogeneous().iter().map(|h| [h.x, h.y, h.z, h.w]).collect();
         let s = crate::tess::EvalSurface::nurbs([3, 2], knots, [nu, nv], ctrl);
         for i in 0..=8 {
             for j in 0..=8 {
                 let (u, v) = (i as f64 / 8.0, j as f64 / 4.0);
                 let Ok(want) = reference.eval(u, v) else { panic!("in domain") };
-                let Some((p, du, dv)) = s.derivs(u, v).map(crate::tess::from_kernel3) else { panic!("evaluates") };
+                let Some((p, du, dv)) = s.derivs(u, v) else { panic!("evaluates") };
                 assert!(p.dist(want) <= 1e-12, "({u}, {v}): {p:?} vs {want:?}");
                 // Derivatives against central differences (one-sided at the domain ends).
                 let h = 1e-6;
                 let fd = |a: (f64, f64), b: (f64, f64)| {
                     let (Some(pa), Some(pb)) = (s.derivs(a.0, a.1), s.derivs(b.0, b.1)) else { panic!("evaluates") };
-                    from_kernel(pb.0 - pa.0) * (1.0 / (b.0 - a.0 + b.1 - a.1))
+                    (pb.0 - pa.0) * (1.0 / (b.0 - a.0 + b.1 - a.1))
                 };
                 let fu = fd((u.max(h) - h, v), ((u + h).min(1.0), v));
                 let fv = fd((u, v.max(h) - h), (u, (v + h).min(2.0)));
