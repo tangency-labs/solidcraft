@@ -107,7 +107,7 @@ use crate::geom::geom_utility::p1::line_closest_point;
 use crate::geom::object::NotifyOperation;
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::{Point3, Vec3};
-use crate::kernel::Kernel;
+use crate::kernel::{Kernel, WorkCounters};
 use crate::math::{EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve::{
     BSplineCurve, ControlPointForm, CurveCanonical, NurbCircleParam,
@@ -1672,10 +1672,58 @@ impl BSplineSurface {
         control_point: Point3,
         weight: f64,
     ) -> Result<()> {
+        self.edit_control_points(None).set_control_point(
+            form,
+            u_index,
+            v_index,
+            control_point,
+            weight,
+        )
+    }
+
+    /// Holds the net for a sequence of point edits, remembering when it has weights.
+    pub(crate) fn edit_control_points<'a>(
+        &'a mut self,
+        work_counters: Option<&'a WorkCounters>,
+    ) -> ControlPointEdit<'a> {
+        ControlPointEdit {
+            surface: self,
+            all_weights_present: false,
+            work_counters,
+        }
+    }
+}
+
+/// A point edit that holds the sole mutable borrow of its surface between writes.
+pub(crate) struct ControlPointEdit<'a> {
+    surface: &'a mut BSplineSurface,
+    all_weights_present: bool,
+    work_counters: Option<&'a WorkCounters>,
+}
+
+impl ControlPointEdit<'_> {
+    pub(crate) fn control_point(
+        &self,
+        form: ControlPointForm,
+        u_index: usize,
+        v_index: usize,
+    ) -> Result<(Point3, f64)> {
+        self.surface.control_point(form, u_index, v_index)
+    }
+
+    pub(crate) fn set_control_point(
+        &mut self,
+        form: ControlPointForm,
+        u_index: usize,
+        v_index: usize,
+        control_point: Point3,
+        weight: f64,
+    ) -> Result<()> {
         // (analytic surfaces refuse control point moves: never here)
         let mut control_point = control_point;
         let mut weight = weight;
         let sur = self
+            .surface
             .nurb
             .as_mut()
             .ok_or_else(|| SolidError::b_spline(OP_SET_CP, BSplineFailure::NoNurbsForm))?;
@@ -1699,14 +1747,19 @@ impl BSplineSurface {
             control_point.y *= weight;
             control_point.z *= weight;
 
-            // make sure all the other control points are also rational
-            for i in 0..=sur.n() {
-                for j in 0..=sur.m() {
-                    let cpti = sur.cpt_mut(i, j)?;
-                    if cpti.w == NOW {
-                        cpti.w = 1.0;
+            if !self.all_weights_present {
+                if let Some(counters) = self.work_counters {
+                    counters.add_surface_control_net_weight_pass();
+                }
+                for i in 0..=sur.n() {
+                    for j in 0..=sur.m() {
+                        let cpti = sur.cpt_mut(i, j)?;
+                        if cpti.w == NOW {
+                            cpti.w = 1.0;
+                        }
                     }
                 }
+                self.all_weights_present = true;
             }
         } else if form == ControlPointForm::NonRational {
             weight = 1.0;
@@ -1722,10 +1775,14 @@ impl BSplineSurface {
         }
         if is_rational {
             cpt.w = weight;
+            // A write may put the missing-weight marker back into the net.
+            self.all_weights_present &= weight != NOW;
         }
         Ok(())
     }
+}
 
+impl BSplineSurface {
     /// The part of the surface over `uv_domain` intersected with the natural domain
     /// (`CopySubPatch`, through `N_SrfExtractPatch`, which snaps the bounds to knots
     /// within `1e-8`).
@@ -2495,6 +2552,31 @@ mod tests {
     }
 
     #[test]
+    fn editing_control_points_scans_again_if_a_weight_is_cleared() {
+        let counters = WorkCounters::default();
+        let mut batched = patch(false);
+        let mut single = batched.clone();
+        let mut edit = batched.edit_control_points(Some(&counters));
+        let euclidean = ControlPointForm::EuclideanRational;
+        let homogeneous = ControlPointForm::HomogeneousRational;
+        let point = Point3::new(1.0, 2.0, 3.0);
+        for (form, i, j, weight) in [
+            (euclidean, 0, 0, 0.5),
+            (homogeneous, 1, 1, NOW),
+            (euclidean, 0, 1, 0.25),
+            (euclidean, 1, 2, 0.75),
+        ] {
+            edit.set_control_point(form, i, j, point, weight).unwrap();
+            single.set_control_point(form, i, j, point, weight).unwrap();
+        }
+        assert_eq!(counters.surface_control_net_weight_passes(), 2);
+        assert_eq!(
+            batched.control_point_net().unwrap(),
+            single.control_point_net().unwrap()
+        );
+    }
+
+    #[test]
     fn swap_uv_transposes() {
         let mut s = patch(true);
         let before = s.control_point(ControlPointForm::EuclideanRational, 1, 2);
@@ -2862,6 +2944,41 @@ mod tests {
         let t = r.expect("plane");
         assert!(t.plane.is_bilinear());
         assert!(t.trimming_curves.is_empty());
+    }
+
+    /// #26246 keeps the recognisers as upstream's: a revolved vase's meridian, an arc of
+    /// radius 41.1 about a centre 16 past the axis, is recognised as a surface of
+    /// revolution, not as a spindle torus.
+    #[test]
+    fn a_revolved_arc_is_recognised_as_a_surface_of_revolution() {
+        use crate::surface::surface::SurfaceKind;
+        let k = Kernel::default();
+        let frame = Axis2Placement::new(Point3::new(-16.0, 0.0, 33.0), Vec3::X, Vec3::Z);
+        let meridian = BSplineCurve::create_circle_segment(
+            3,
+            &frame,
+            41.1,
+            -4.0,
+            41.0,
+            NurbCircleParam::Quadratic,
+        )
+        .unwrap();
+        let rev = BSplineSurface::create_surf_of_revolution(
+            &k,
+            &meridian,
+            Point3::ZERO,
+            Vec3::Z,
+            360.0,
+            false,
+            None,
+        )
+        .unwrap();
+        let found = rev.recognised_analytic(&k).unwrap().unwrap();
+        assert!(
+            matches!(found.kind(), SurfaceKind::SurfOfRevolution(_)),
+            "{}",
+            found.type_string()
+        );
     }
 
     /// Regression for #30054: revolving a generator by 359.995..359.9999 deg must keep the

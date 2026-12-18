@@ -788,6 +788,48 @@ impl Surface {
         Ok(found)
     }
 
+    /// The underlying NURBS net for surfaces backed by a clamped B-spline net (or an analytic
+    /// surface whose NURBS representation is built on demand), so [`Surface::find_singularities`]
+    /// can delegate clamped boundary collapse checks to
+    /// [`crate::nurbs::srf_basic::Surface::clamped_collapsed_side`].
+    fn clamped_boundary_is_exact_pole(
+        &self,
+        k: &Kernel,
+        side_idx: usize,
+        const_uv: f64,
+        exact_tol: f64,
+    ) -> Result<bool> {
+        use crate::nurbs::srf_basic::NetSide;
+
+        let bspline = match self.kind() {
+            SurfaceKind::BSpline(s) => Some(s),
+            SurfaceKind::BallPatch(s) => Some(s.net()),
+            SurfaceKind::Cone(_)
+            | SurfaceKind::SurfOfRevolution(_)
+            | SurfaceKind::SurfOfExtrusion(_)
+            | SurfaceKind::Sphere(_)
+            | SurfaceKind::Torus(_) => Some(self.analytic_base_with_nurb(k)?),
+            SurfaceKind::Plane(_)
+            | SurfaceKind::ProceduralBlend(_)
+            | SurfaceKind::CurveBounded(_)
+            | SurfaceKind::OffsetSurface(_)
+            | SurfaceKind::SrfInVolume(_)
+            | SurfaceKind::Step(_) => None,
+        };
+        let Some(nurb) = bspline.and_then(|s| s.gw_nurb()) else {
+            return Ok(false);
+        };
+        let side = match side_idx {
+            0 => NetSide::UMin,
+            1 => NetSide::VMin,
+            2 => NetSide::UMax,
+            _ => NetSide::VMax,
+        };
+        Ok(nurb
+            .clamped_collapsed_side(side, Some(const_uv), exact_tol)
+            .is_some())
+    }
+
     /// `GetSingularities`: the search [`Surface::get_singularities`] describes, run in full.
     fn find_singularities(
         &self,
@@ -915,10 +957,12 @@ impl Surface {
             if singular || approx_singular {
                 // make an extra 3d check on the size of the boundary curve
                 let edge_max_length = edge_box.max_length();
+                let exact_tol = EFF_ZERO * (1.0 + size_along);
 
                 approx_singular &= edge_max_length <= approx_tol;
                 if approx_singular {
-                    singular &= edge_max_length <= EFF_ZERO * (1.0 + size_along);
+                    singular &= edge_max_length <= exact_tol
+                        || self.clamped_boundary_is_exact_pole(k, ii, const_uv, exact_tol)?;
                 } else {
                     singular = false;
                 }
@@ -1232,6 +1276,25 @@ impl Surface {
             Some(d) => *d,
             None => other.natural_uv_domain_with_nurb(k)?,
         };
+
+        // Not upstream: where this is a plane, cylinder, sphere or torus, the middle drop
+        // below is decided first in closed form. Every surface this cover searches lies on
+        // the whole analytic surface (the domain it grows to only restricts it), so a point
+        // of the other surface farther than `tol` from the whole surface has no foot within
+        // `tol` on any part of it and the cover fails there, as the drop would find. The
+        // drop is a point solve on the surface's NURBS form, and a plane's growth before it
+        // boxes the other surface: on a part's tangent plane/round edges, which a heal
+        // tests one by one, those two were most of the heal. Only a distance far past
+        // `tol` is taken (the label and its form agree to far less), so a point near the
+        // surface is still dropped as before.
+        if analytic_far_from(
+            k,
+            self,
+            other.evaluate_point(k, other_dom.evaluate(0.5, 0.5))?,
+            tol,
+        ) {
+            return Ok(failure);
+        }
 
         // Not upstream (WR-536; the fork's tangency-labs/smlib@67b8a1e): a plane is
         // unbounded and its STEP parameterization affine, so it can grow to cover the other surface however far that lies from
@@ -2494,6 +2557,29 @@ fn cover_step_inversion_in<O: SolutionObject>(
     Ok((uv, location))
 }
 
+/// Whether `point` lies so far from the whole of `surface`, a plane, cylinder, sphere or
+/// torus, that no foot of it on any part of the surface is within `tol`
+/// ([`Surface::cover_coincident_surface_deferring_trims`]'s middle drop decided in closed
+/// form): its distance to the unbounded analytic surface
+/// ([`crate::surface::implicit::Implicit::distance`]) is above a thousand times `tol` and
+/// ten times the kernel's zone tolerance. Any other surface (a cone, whose implicit form
+/// also holds the other nappe, a B-spline) is never far: its drop decides.
+fn analytic_far_from(k: &Kernel, surface: &Surface, point: Point3, tol: f64) -> bool {
+    use crate::surface::implicit::AnalyticSupport;
+    let Some(
+        support @ (AnalyticSupport::Plane { .. }
+        | AnalyticSupport::Cylinder { .. }
+        | AnalyticSupport::Sphere { .. }
+        | AnalyticSupport::Torus { .. }),
+    ) = AnalyticSupport::of(surface)
+    else {
+        return false;
+    };
+    let distance = support.implicit().distance(point);
+    let far = (1.0e3 * tol).max(10.0 * k.tolerances.zone_tol_3d);
+    distance.is_finite() && far.is_finite() && distance > far
+}
+
 /// `this->STEPInversion(..)` of `CoverCoincidentSurface`, under the caller's face
 /// context when there is one.
 fn step_inversion_in<O: SolutionObject>(
@@ -3027,6 +3113,96 @@ mod tests {
         );
         let own = this.step_uv_domain().v_interval();
         assert_eq!((own.min(), own.max()), (-90.0, 90.0));
+        Ok(())
+    }
+
+    /// `analytic_far_from` decides only far points, in closed form: the plane z = 0 is 1 from
+    /// (0, 0, 1) and 1e-9 from (5, 7, 1e-9), the torus about z (major 10, minor 3) is 0.5
+    /// from (13.5, 0, 0) and 0 from (13, 0, 0). At a cover tolerance of 1e-6 the far ones
+    /// (above 1e-3, the larger of 1000 tol and 10 zone tolerances) are far, the near ones
+    /// are not; a cone is never far (its implicit form holds its other nappe too).
+    #[test]
+    fn only_points_far_past_the_tolerance_are_far_from_an_analytic_surface() -> Result<()> {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::surface::cone::Cone;
+        let k = Kernel::default();
+        let plane = Surface::from(Plane::create_canonical(&Axis2Placement::IDENTITY)?);
+        assert!(analytic_far_from(
+            &k,
+            &plane,
+            Point3::new(0.0, 0.0, 1.0),
+            1.0e-6
+        ));
+        assert!(!analytic_far_from(
+            &k,
+            &plane,
+            Point3::new(5.0, 7.0, 1.0e-9),
+            1.0e-6
+        ));
+        let torus = quarter_torus(&k, (0.0, 90.0))?;
+        assert!(analytic_far_from(
+            &k,
+            &torus,
+            Point3::new(13.5, 0.0, 0.0),
+            1.0e-6
+        ));
+        assert!(!analytic_far_from(
+            &k,
+            &torus,
+            Point3::new(13.0, 0.0, 0.0),
+            1.0e-6
+        ));
+        // far at a tolerance of 1e-6, not at one of 1e-3 (0.5 is below 1000 x 1e-3)
+        assert!(!analytic_far_from(
+            &k,
+            &torus,
+            Point3::new(13.5, 0.0, 0.0),
+            1.0e-3
+        ));
+        let cone = Surface::from(Cone::new_bounded(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::X,
+            Vec3::Y,
+            1.0,
+            0.5,
+            0.0,
+            90.0,
+            0.5,
+            false,
+            false,
+            false,
+        ));
+        assert!(!analytic_far_from(
+            &k,
+            &cone,
+            Point3::new(0.0, 0.0, 100.0),
+            1.0e-6
+        ));
+        Ok(())
+    }
+
+    /// The plane z = 0 does not cover the torus face (major 10, minor 3) over the tube's
+    /// first quarter, which starts on the plane (the circle at v = 0) and rises to z = 3: the
+    /// face's middle (v = 45 degrees, z = 2.12) is far from the plane, decided in closed form
+    /// before any drop, and the plane keeps its domain. The torus over the whole tube still
+    /// covers its own quarter (the near point goes on to the drops,
+    /// `a_half_tube_across_zero_covers_its_own_face_below_zero`).
+    #[test]
+    fn a_plane_does_not_cover_a_torus_face_that_rises_off_it() -> Result<()> {
+        use crate::geom::axis2_placement::Axis2Placement;
+        let k = Kernel::default();
+        let mut plane = Surface::from(Plane::create_canonical(&Axis2Placement::IDENTITY)?);
+        let before = plane.step_uv_domain();
+        let torus = quarter_torus(&k, (0.0, 90.0))?;
+        let covered = plane.cover_coincident_surface_deferring_trims(&k, &torus, 1.0e-6, None)?;
+        assert!(!covered.success && covered.fold.is_none(), "{covered:?}");
+        assert_eq!(plane.step_uv_domain(), before);
+        let mut whole = quarter_torus(&k, (-180.0, 180.0))?;
+        assert!(
+            whole
+                .cover_coincident_surface_deferring_trims(&k, &torus, 1.0e-6, None)?
+                .success
+        );
         Ok(())
     }
 
@@ -3632,5 +3808,163 @@ mod tests {
             |twist: f64| check_shape_match(&mut saddle(1.0), &mut saddle(twist), 1e-6, 1e-6).ok();
         assert_eq!(matches(1.0), Some(true));
         assert_eq!(matches(f64::NAN), Some(false));
+    }
+
+    /// #29999: a rational B-spline surface whose boundary row is an exact pole far from the
+    /// origin (`(100000, -200000, 50000)` or `x = 2^27`) with varying weights carries
+    /// `O(eps * |P|)` evaluation rounding across the pole row; `get_singularities` must
+    /// classify that side as both `singular` and `approx_singular` (no false `Bad Surf Pole
+    /// Approximation`), while genuinely separated boundaries — including the non-rational
+    /// bilinear patch `S(u, v) = (2^27 + 2^-20 u, v, 0)` and its rational weighted version —
+    /// must remain `approx_singular` only.
+    #[test]
+    fn rational_pole_far_from_origin_is_singular_while_split_pole_is_approx_only() {
+        use crate::nurbs::b_spline_curve::KnotType;
+        use crate::nurbs::b_spline_surface::{
+            BSplineSurface, BSplineSurfaceForm, CanonicalSurfaceData,
+        };
+
+        let k = Kernel::default();
+        let origin = Point3::new(100000.0, -200000.0, 50000.0);
+        let pole = origin + Vec3::new(0.0, 0.0, 8.0);
+        let make_patch = |pole_gap: f64| {
+            // u_degree = 2 (3 control points along u), v_degree = 1 (2 rows along v).
+            // Row j = 0 is the pole row with non-uniform rational weights [1, 0.7071..., 1];
+            // row j = 1 is a quarter-circle arc of radius 8.
+            let w_mid = std::f64::consts::FRAC_1_SQRT_2;
+            let points = [
+                pole,
+                origin + Vec3::new(8.0, 0.0, 0.0),
+                pole + Vec3::new(pole_gap, 0.0, 0.0),
+                origin + Vec3::new(8.0, 8.0, 0.0),
+                pole,
+                origin + Vec3::new(0.0, 8.0, 0.0),
+            ];
+            let weights = [1.0, 1.0, w_mid, w_mid, 1.0, 1.0];
+            let knots = [0.0, 1.0];
+            Surface::from(
+                BSplineSurface::create_canonical(&CanonicalSurfaceData {
+                    u_degree: 2,
+                    v_degree: 1,
+                    control_points: &points,
+                    form: BSplineSurfaceForm::Unspecified,
+                    u_multiplicities: &[3, 3],
+                    v_multiplicities: &[2, 2],
+                    u_knots: &knots,
+                    v_knots: &knots,
+                    knot_type: KnotType::PiecewiseBezierKnots,
+                    weights: Some(&weights),
+                    uv_domain: None,
+                })
+                .unwrap(),
+            )
+        };
+
+        let exact = make_patch(0.0);
+        let sing_exact = exact.get_singularities(&k, false, false).unwrap();
+        assert_eq!(
+            sing_exact.singular & SS_VMIN,
+            SS_VMIN,
+            "exact pole far from origin must be singular: {sing_exact:?}"
+        );
+        assert_eq!(
+            sing_exact.approx_singular, sing_exact.singular,
+            "exact pole must not report an un-tightened approx singularity: {sing_exact:?}"
+        );
+
+        let split = make_patch(1e-6);
+        let sing_split = split.get_singularities(&k, false, false).unwrap();
+        assert_eq!(
+            sing_split.approx_singular & SS_VMIN,
+            SS_VMIN,
+            "1e-6 split pole must still be approx_singular: {sing_split:?}"
+        );
+        assert_eq!(
+            sing_split.singular & SS_VMIN,
+            0,
+            "1e-6 split pole must NOT be classified as an exact pole: {sing_split:?}"
+        );
+
+        // Translated non-rational bilinear patch S(u, v) = (2^27 + 2^-20 u, v, 0): real
+        // boundary length ~9.54e-7 must stay approx_singular only, identical to at the origin.
+        let x_far = f64::from(1_i32 << 27);
+        let gap = 1.0 / f64::from(1_i32 << 20);
+        let bilinear_pts = [
+            Point3::new(x_far, 0.0, 0.0),
+            Point3::new(x_far, 1.0, 0.0),
+            Point3::new(x_far + gap, 0.0, 0.0),
+            Point3::new(x_far + gap, 1.0, 0.0),
+        ];
+        let knots = [0.0, 1.0];
+        let nonrational = Surface::from(
+            BSplineSurface::create_canonical(&CanonicalSurfaceData {
+                u_degree: 1,
+                v_degree: 1,
+                control_points: &bilinear_pts,
+                form: BSplineSurfaceForm::Unspecified,
+                u_multiplicities: &[2, 2],
+                v_multiplicities: &[2, 2],
+                u_knots: &knots,
+                v_knots: &knots,
+                knot_type: KnotType::PiecewiseBezierKnots,
+                weights: None,
+                uv_domain: None,
+            })
+            .unwrap(),
+        );
+        let sing_nr = nonrational.get_singularities(&k, false, false).unwrap();
+        assert_eq!(
+            sing_nr.approx_singular,
+            SS_VMIN | SS_VMAX,
+            "translated non-rational strip must stay approx_singular on VMIN/VMAX: {sing_nr:?}"
+        );
+        assert_eq!(
+            sing_nr.singular, SS_NONE,
+            "translated non-rational strip with 2^-20 separation must NOT be singular: {sing_nr:?}"
+        );
+
+        // Same 2^-20 separation at x = 2^27 on a rational patch with non-uniform weights
+        // must also remain approx_singular only, while 0.0 separation IS singular.
+        let make_far_rational = |sep: f64| {
+            let w_mid = std::f64::consts::FRAC_1_SQRT_2;
+            let pts = [
+                Point3::new(x_far, 0.0, 0.0),
+                Point3::new(x_far, 1.0, 0.0),
+                Point3::new(x_far + 0.5 * sep, 0.0, 0.0),
+                Point3::new(x_far + 0.5 * sep, 1.0, 0.0),
+                Point3::new(x_far + sep, 0.0, 0.0),
+                Point3::new(x_far + sep, 1.0, 0.0),
+            ];
+            let weights = [1.0, 1.0, w_mid, w_mid, 1.0, 1.0];
+            Surface::from(
+                BSplineSurface::create_canonical(&CanonicalSurfaceData {
+                    u_degree: 2,
+                    v_degree: 1,
+                    control_points: &pts,
+                    form: BSplineSurfaceForm::Unspecified,
+                    u_multiplicities: &[3, 3],
+                    v_multiplicities: &[2, 2],
+                    u_knots: &knots,
+                    v_knots: &knots,
+                    knot_type: KnotType::PiecewiseBezierKnots,
+                    weights: Some(&weights),
+                    uv_domain: None,
+                })
+                .unwrap(),
+            )
+        };
+        let sing_rat_sep = make_far_rational(gap)
+            .get_singularities(&k, false, false)
+            .unwrap();
+        assert_eq!(sing_rat_sep.approx_singular, SS_VMIN | SS_VMAX);
+        assert_eq!(
+            sing_rat_sep.singular, SS_NONE,
+            "translated rational strip with 2^-20 separation must NOT be singular: {sing_rat_sep:?}"
+        );
+        let sing_rat_exact = make_far_rational(0.0)
+            .get_singularities(&k, false, false)
+            .unwrap();
+        assert_eq!(sing_rat_exact.singular, SS_VMIN | SS_VMAX);
+        assert_eq!(sing_rat_exact.approx_singular, sing_rat_exact.singular);
     }
 }

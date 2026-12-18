@@ -302,6 +302,67 @@ fn a_new_section_joins_those_on_show_and_done_throws_it_away() {
     assert_eq!(names, [("Section 1".to_string(), 1)], "kept in the design, one plane");
 }
 
+/// The open dialog works its cut out once for each change, not once for each part of the window
+/// that reads it (the model's key, picking, the clip, the arrow and the rings, the panel) in
+/// every frame: each worked it out on a copy of the session and saved it there, copying the whole
+/// design, which took seconds a frame on a large assembly while the dialog was open (#28122). The
+/// preview leaves the design as it is; Save still keeps the cut as a saved section.
+#[test]
+fn the_dialog_works_its_cut_out_once_for_each_change() {
+    let mut h = box_in_view();
+    h.app.preferences.viewport_section_status = false;
+    let doc = h.app.session.doc.clone();
+    let undo = h.app.session.undo.len();
+    h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "XZ".into(), feature: None }];
+    h.app.start("inspect.section");
+    set_offset(&mut h, "5 mm");
+    h.frames(3);
+    let made = |h: &Harness| h.app.viewport.section_previews.load(std::sync::atomic::Ordering::Relaxed);
+    let first = made(&h);
+    assert!(first >= 1, "the cut is worked out");
+    h.frames(5);
+    assert_eq!(made(&h), first, "still frames take the cut worked out before");
+    let [cut] = crate::viewport::section_planes(&h.app)[..] else { panic!("one plane") };
+    assert!((cut.origin.y + 5.0).abs() < 1e-9, "{cut:?}");
+    set_offset(&mut h, "8 mm");
+    h.frame();
+    assert_eq!(made(&h), first + 1, "a change is worked out once, for every reader of the frame");
+    let [cut] = crate::viewport::section_planes(&h.app)[..] else { panic!("one plane") };
+    assert!((cut.origin.y + 8.0).abs() < 1e-9, "the cut follows the change: {cut:?}");
+    h.frames(3);
+    assert_eq!(made(&h), first + 1);
+    assert!(std::sync::Arc::ptr_eq(&doc, &h.app.session.doc), "the preview leaves the design as it is");
+    assert_eq!(h.app.session.undo.len(), undo);
+    assert!(h.app.session.section.is_empty() && h.app.session.doc.saved_sections.is_empty());
+    ok(&mut h);
+    let (origin, _) = only_cut(&h);
+    assert!((origin.y + 8.0).abs() < 1e-9, "Save makes the cut it showed: {origin:?}");
+    let names: Vec<_> = h.app.session.doc.saved_sections.iter().map(|x| x.name.clone()).collect();
+    assert_eq!(names, ["Section 1"], "and keeps it in the design");
+}
+
+/// The kept cut follows the design, not only the dialog: a distance given as a parameter moves
+/// the cut when the parameter changes, with the dialog's own text unchanged (#28122).
+#[test]
+fn the_dialogs_cut_follows_a_parameter_it_names() {
+    let mut h = box_in_view();
+    h.app.preferences.viewport_section_status = false;
+    h.app.run("parameters.add", json!({"name": "CutDepth", "expression": "5 mm"})).unwrap();
+    h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "XZ".into(), feature: None }];
+    h.app.start("inspect.section");
+    set_offset(&mut h, "CutDepth");
+    h.frames(3);
+    let [cut] = crate::viewport::section_planes(&h.app)[..] else { panic!("one plane") };
+    assert!((cut.origin.y + 5.0).abs() < 1e-9, "{cut:?}");
+    let made = h.app.viewport.section_previews.load(std::sync::atomic::Ordering::Relaxed);
+    h.app.session.execute("parameters.change", &json!({"name": "CutDepth", "expression": "8 mm"})).unwrap();
+    h.frames(2);
+    assert!(h.app.dialog.is_some(), "the dialog stays open");
+    let [cut] = crate::viewport::section_planes(&h.app)[..] else { panic!("one plane") };
+    assert!((cut.origin.y + 8.0).abs() < 1e-9, "the cut follows the parameter: {cut:?}");
+    assert!(h.app.viewport.section_previews.load(std::sync::atomic::Ordering::Relaxed) > made, "worked out again");
+}
+
 /// A slice hides both sides of its plane and keeps a slab that thick centred on it (0: a hair,
 /// so its cut still draws); it counts as two planes, and a saved section keeps it.
 #[test]
@@ -1268,4 +1329,59 @@ fn the_x_ring_sets_x_angle() {
     h.step(&json!({"drag": [{"handle": "move_rx"}, {"world": [target.x, target.y, target.z]}], "steps": 12})).unwrap();
     h.frames(2);
     assert_eq!(section_angles(&h).0, "30 deg");
+}
+
+/// #32599: Delete on a row of the dialog's Saved sections list dropped the saved section and
+/// left its plane cutting the model, with no row left to name it; the next preview and Apply
+/// joined that plane. `inspect.section.delete` takes the section's planes off show with it.
+/// A saved section that is not on show goes without touching the cut. A dialog opened on the
+/// saved section goes on as a new plane after its Delete: Done then cuts with one plane and
+/// does not save "Cut A" back.
+#[test]
+fn the_dialogs_delete_takes_a_saved_sections_cut_off_the_model() {
+    let mut h = harness();
+    h.app.run("solid.box", json!({"length":100,"width":60,"height":40})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"XZ","at":30,"save":"Cut A"})).unwrap();
+    assert_eq!(h.app.session.section.len(), 1, "the saved section is on show");
+    crate::dialogs::edit_section_plane(&mut h.app, None);
+    h.frames(3);
+    assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::Section { .. })));
+    click(&mut h, "section:delete:Cut A");
+    h.frames(3);
+    assert!(h.app.session.doc.saved_sections.is_empty(), "the saved section is gone");
+    assert!(h.app.session.section.is_empty() && h.app.session.section_hidden.is_empty(), "and so is its cut: {:?}", h.app.session.section);
+    assert!(h.app.session.section_cuts().is_empty());
+
+    // Another cut on show stays when a saved section that is not on show is deleted.
+    let mut h = harness();
+    h.app.run("solid.box", json!({"length":100,"width":60,"height":40})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"XZ","at":30,"save":"Cut A"})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"XY","at":10})).unwrap();
+    let before = only_cut(&h);
+    crate::dialogs::edit_section_plane(&mut h.app, None);
+    h.frames(3);
+    click(&mut h, "section:delete:Cut A");
+    h.frames(3);
+    assert!(h.app.session.doc.saved_sections.is_empty());
+    let after = only_cut(&h);
+    assert!((after.0 - before.0).len() < 1e-9 && (after.1 - before.1).len() < 1e-9, "{after:?} vs {before:?}");
+
+    // Opened on the saved section, deleted there, then Done.
+    let mut h = harness();
+    h.app.run("solid.box", json!({"length":100,"width":60,"height":40})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"XZ","at":30,"save":"Cut A"})).unwrap();
+    crate::dialogs::edit_saved_section(&mut h.app, "Cut A");
+    h.frames(3);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(matches!(d.kind, crate::dialogs::Kind::Section { edit: Some(_), .. }), "the dialog edits the section's plane");
+    click(&mut h, "section:delete:Cut A");
+    h.frames(3);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(matches!(d.kind, crate::dialogs::Kind::Section { edit: None, .. }), "the plane it edited is gone");
+    assert!(!d.extra.contains_key("saved"));
+    crate::dialogs::confirm(&mut h.app);
+    h.frames(3);
+    assert!(h.app.dialog.is_none(), "Done goes through: {:?}", h.app.status);
+    assert_eq!(h.app.session.section.len(), 1, "one plane, the dialog's");
+    assert!(!h.app.session.doc.saved_sections.iter().any(|x| x.name == "Cut A"), "the deleted section is not saved back");
 }

@@ -113,6 +113,8 @@ use crate::curve::composite_curve::CompositeCurve;
 use crate::curve::curve::p2::CRV_ON_SURF_TYPE;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::{ignore_status, ignored, EntityRef, Result, SolidError};
+use crate::geom::check_memo;
+use crate::geom::content::{ContentId, Digest};
 use crate::geom::extent1d::{Extent1d, ExtentPointType};
 use crate::geom::extent2d::{Extent2d, SS_UMAX, SS_UMIN, SS_VMAX, SS_VMIN};
 use crate::geom::extent3d::Extent3d;
@@ -1170,9 +1172,80 @@ fn planar_loop_orientation(
     )
 }
 
-/// The defining-geometry walk of [`compute_loop_orientation`] over the loop's edge uses.
-#[allow(clippy::too_many_lines)] // one upstream routine
+/// Not upstream: the key of the 3D walk of a face loop ([`loop_orientation_walk`]), the digest
+/// of all it reads: face `f`'s surface, tolerance and parameter domain
+/// ([`check_memo::surface_id`]); for each of `edgeuses` in order its sense and its edge's curve,
+/// interval and tolerance ([`check_memo::edge_geometry_id`]); the B-rep's tolerance, which sets
+/// the floor of the planar shortcut ([`planar_loop_orientation`]); all under the kernel's inputs
+/// ([`check_memo::salt`]). The walk reads no vertex position and not the face's sense on its
+/// surface. Its answer is a function of these alone (its sample budget and passes are
+/// constants), so a loop met again with the same content walks to the same answer: a blend's
+/// candidate results, refused and built again with other edges, carry the same corner patch,
+/// each walked again at seconds a time. `None` when the memo is off, or a part has no digest (a
+/// blend's own definition).
+fn loop_walk_key(k: &Kernel, b: &Brep, f: FaceId, edgeuses: &[EdgeuseId]) -> Option<ContentId> {
+    let mut d = Digest::new();
+    d.tag(0x100F);
+    d.hashed(&check_memo::salt(k, false)?);
+    d.hashed(&check_memo::surface_id(b, f)?);
+    d.f64(b.tolerance());
+    d.usize(edgeuses.len());
+    for &eu in edgeuses {
+        d.hashed(&eu1::orientation(b, eu).ok()?);
+        d.hashed(&check_memo::edge_geometry_id(b, eu1::edge(b, eu).ok()??)?);
+    }
+    Some(d.finish())
+}
+
+/// Upstream's `SmOrientType` code of `o`, as the check memo keeps it.
+const fn orient_code(o: OrientType) -> u8 {
+    match o {
+        OrientType::Unknown => 0,
+        OrientType::Same => 1,
+        OrientType::Opposite => 2,
+    }
+}
+
+/// The orientation of upstream's `SmOrientType` code `code` ([`orient_code`]).
+const fn orient_of_code(code: u8) -> OrientType {
+    match code {
+        1 => OrientType::Same,
+        2 => OrientType::Opposite,
+        _ => OrientType::Unknown,
+    }
+}
+
+/// The defining-geometry walk of [`compute_loop_orientation`] over the loop's edge uses
+/// ([`loop_orientation_walk`]). Not upstream: without `uv_bounds` asked for, an answer the walk
+/// gave before for the same content is taken ([`loop_walk_key`]); the walk reads nothing else
+/// and changes nothing, so its answer is the same.
 fn loop_orientation_3d(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    edgeuses: &[EdgeuseId],
+    uv_bounds: Option<&mut Extent2d>,
+) -> Result<OrientType> {
+    let key = if uv_bounds.is_none() {
+        loop_walk_key(k, b, f, edgeuses)
+    } else {
+        None
+    };
+    if let Some(found) = key.and_then(|key| check_memo::loop_walk(k, key)) {
+        return Ok(orient_of_code(found));
+    }
+    #[cfg(test)]
+    tests::LOOP_WALKS.with(|n| n.set(n.get() + 1));
+    let found = loop_orientation_walk(k, b, f, edgeuses, uv_bounds)?;
+    if let Some(key) = key {
+        check_memo::keep_loop_walk(k, key, orient_code(found));
+    }
+    Ok(found)
+}
+
+/// The defining-geometry walk itself (upstream's).
+#[allow(clippy::too_many_lines)] // one upstream routine
+fn loop_orientation_walk(
     k: &Kernel,
     b: &Brep,
     f: FaceId,
@@ -2570,10 +2643,11 @@ const CAP_SAMPLES: u32 = 8;
 fn cap_centre_within_tolerance(
     k: &Kernel,
     curve: &Curve,
-    surfaces: [(&Surface, &Extent2d, Option<&Curve>); 2],
+    surfaces: [(&Surface, &Extent2d, Option<&Curve>, SideObject); 2],
+    context: &mut SidedFaceServices<'_>,
     tol: f64,
 ) -> Result<Option<Point3>> {
-    match cap_centre_samples(k, curve, surfaces, tol) {
+    match cap_centre_samples(k, curve, surfaces, context, tol) {
         Ok(centre) => Ok(centre),
         Err(e) if e.is_unported_or_cancelled() => Err(e),
         Err(_) => Ok(None),
@@ -2584,7 +2658,8 @@ fn cap_centre_within_tolerance(
 fn cap_centre_samples(
     k: &Kernel,
     curve: &Curve,
-    surfaces: [(&Surface, &Extent2d, Option<&Curve>); 2],
+    surfaces: [(&Surface, &Extent2d, Option<&Curve>, SideObject); 2],
+    context: &mut SidedFaceServices<'_>,
     tol: f64,
 ) -> Result<Option<Point3>> {
     let ivl = curve.natural_interval();
@@ -2606,7 +2681,9 @@ fn cap_centre_samples(
             return Ok(None);
         }
         let mut normals = [Vec3::new(0.0, 0.0, 0.0); 2];
-        for ((surface, domain, uv_curve), normal) in surfaces.iter().zip(normals.iter_mut()) {
+        for (&(surface, domain, uv_curve, handle), normal) in
+            surfaces.iter().zip(normals.iter_mut())
+        {
             let guess_uv = match uv_curve {
                 Some(uv) => {
                     let uv_ivl = uv.natural_interval();
@@ -2620,7 +2697,14 @@ fn cap_centre_samples(
                 guess_uv,
                 ..DropPointOptions::default()
             };
-            let drop = surface.drop_point::<NoObject>(k, point, domain, &options)?;
+            let drop = surface.drop_point_with_context(
+                k,
+                point,
+                domain,
+                &options,
+                Some(handle),
+                context,
+            )?;
             if !drop.success {
                 return Ok(None);
             }
@@ -2636,9 +2720,15 @@ fn cap_centre_samples(
     // tangent curve, along which the surfaces do not cross, has its centre of curvature
     // far from them)
     let centre = centre * (1.0 / f64::from(CAP_SAMPLES));
-    for (surface, domain, _) in &surfaces {
-        let drop =
-            surface.drop_point::<NoObject>(k, centre, domain, &DropPointOptions::default())?;
+    for &(surface, domain, _, handle) in &surfaces {
+        let drop = surface.drop_point_with_context(
+            k,
+            centre,
+            domain,
+            &DropPointOptions::default(),
+            Some(handle),
+            context,
+        )?;
         if !drop.success || drop.gap > tol {
             return Ok(None);
         }
@@ -2679,10 +2769,11 @@ fn crossing_beside_tangent_contact(
     k: &Kernel,
     crossing: &Curve,
     tangent: &Curve,
-    surfaces: &[(&Surface, Extent2d); 2],
+    surfaces: &[(&Surface, Extent2d, SideObject); 2],
+    context: &mut SidedFaceServices<'_>,
     tol: f64,
 ) -> Result<bool> {
-    match crossing_beside_tangent_samples(k, crossing, tangent, surfaces, tol) {
+    match crossing_beside_tangent_samples(k, crossing, tangent, surfaces, context, tol) {
         Ok(beside) => Ok(beside),
         Err(e) if e.is_unported_or_cancelled() => Err(e),
         Err(_) => Ok(false),
@@ -2694,7 +2785,8 @@ fn crossing_beside_tangent_samples(
     k: &Kernel,
     crossing: &Curve,
     tangent: &Curve,
-    surfaces: &[(&Surface, Extent2d); 2],
+    surfaces: &[(&Surface, Extent2d, SideObject); 2],
+    context: &mut SidedFaceServices<'_>,
     tol: f64,
 ) -> Result<bool> {
     if tol.is_nan() || tol <= 0.0 {
@@ -2726,9 +2818,15 @@ fn crossing_beside_tangent_samples(
             // quadratic across the band (larger between the curves than at them) refuses
             let mid = (point + to.evaluate_point(k, near.parameter)?) * 0.5;
             let mut band = 0.0;
-            for (surface, domain) in surfaces {
-                let drop =
-                    surface.drop_point::<NoObject>(k, mid, domain, &DropPointOptions::default())?;
+            for &(surface, ref domain, handle) in surfaces {
+                let drop = surface.drop_point_with_context(
+                    k,
+                    mid,
+                    domain,
+                    &DropPointOptions::default(),
+                    Some(handle),
+                    context,
+                )?;
                 if !drop.success {
                     return Ok(false);
                 }
@@ -2738,12 +2836,15 @@ fn crossing_beside_tangent_samples(
                 return Ok(false);
             }
             let mut normals = [Vec3::new(0.0, 0.0, 0.0); 2];
-            for ((surface, domain), normal) in surfaces.iter().zip(normals.iter_mut()) {
-                let drop = surface.drop_point::<NoObject>(
+            for (&(surface, ref domain, handle), normal) in surfaces.iter().zip(normals.iter_mut())
+            {
+                let drop = surface.drop_point_with_context(
                     k,
                     point,
                     domain,
                     &DropPointOptions::default(),
+                    Some(handle),
+                    context,
                 )?;
                 if !drop.success {
                     return Ok(false);
@@ -3073,25 +3174,24 @@ pub fn face_intersect_breps_cached(
             &other_copy
         };
         let (domain, other_domain) = (face2::uv_domain(b, f)?, face2::uv_domain(ob, other)?);
-        let r = {
-            let [this_caches, other_caches] = &mut face_caches;
-            let taken = |slot: &mut Option<&mut FaceIntersectCaches>| {
-                slot.as_deref_mut()
-                    .map(|c| core::mem::take(&mut c.surfaces))
-                    .unwrap_or_default()
-            };
-            let mut services = vec![BrepFaceServices::with_caches(this_brep, taken(this_caches))];
-            if let Some(ob) = other_brep.as_deref_mut() {
-                services.push(BrepFaceServices::with_caches(ob, taken(other_caches)));
-            }
-            let other_index = usize::from(other_side);
-            let mut sided = SidedFaceServices(services);
+        let [this_caches, other_caches] = &mut face_caches;
+        let taken = |slot: &mut Option<&mut FaceIntersectCaches>| {
+            slot.as_deref_mut()
+                .map(|c| core::mem::take(&mut c.surfaces))
+                .unwrap_or_default()
+        };
+        let mut services = vec![BrepFaceServices::with_caches(this_brep, taken(this_caches))];
+        if let Some(ob) = other_brep.as_deref_mut() {
+            services.push(BrepFaceServices::with_caches(ob, taken(other_caches)));
+        }
+        let other_index = usize::from(other_side);
+        let this_handle = SideObject(0, CacheObject::Surface(f));
+        let other_handle = SideObject(other_index, CacheObject::Surface(other));
+        let mut sided = SidedFaceServices(services);
+        let step: Result<()> = (|| {
             let r = surface.global_surface_intersect_with_context(
                 k,
-                [
-                    Some(SideObject(0, CacheObject::Surface(f))),
-                    Some(SideObject(other_index, CacheObject::Surface(other))),
-                ],
+                [Some(this_handle), Some(other_handle)],
                 &mut sided,
                 &domain,
                 other_surface,
@@ -3099,121 +3199,124 @@ pub fn face_intersect_breps_cached(
                 use_surface_edges,
                 Some(approx_tol_3d),
                 Some(ang_tol_rad),
-            );
-            // hand the caches back for the next call
-            for (service, slot) in sided.0.into_iter().zip(face_caches.iter_mut()) {
-                if let Some(slot) = slot.as_deref_mut() {
-                    slot.surfaces = service.into_caches();
-                }
-            }
-            r?
-        };
-        curves_3d = r.curves_3d;
-        uv_curves1 = r.surface1_uv_curves;
-        uv_curves2 = r.surface2_uv_curves;
-        curve_types = r.curve_types;
-        curve_own_edges.clear();
-        curve_edge_tols.clear();
+            )?;
+            curves_3d = r.curves_3d;
+            uv_curves1 = r.surface1_uv_curves;
+            uv_curves2 = r.surface2_uv_curves;
+            curve_types = r.curve_types;
+            curve_own_edges.clear();
+            curve_edge_tols.clear();
 
-        // A crossing curve that bounds a cap within the tolerance is a touch at the
-        // B-rep's tolerance (not upstream; WR-79, #2412): it becomes the touching point at
-        // the cap's centre, once for all the pieces of one cap.
-        let mut caps: Vec<Point3> = Vec::new();
-        let mut ii = 0;
-        while ii < curves_3d.len() {
-            let touching = curve_types.get(ii) == Some(&TsectCurveType::Touching);
-            let cap = match curves_3d.get(ii) {
-                Some(curve) if !touching => cap_centre_within_tolerance(
-                    k,
-                    curve,
-                    [
-                        (
-                            &surface,
-                            &domain,
-                            uv_curves1.get(ii).and_then(Option::as_ref),
-                        ),
-                        (
-                            other_surface,
-                            &other_domain,
-                            uv_curves2.get(ii).and_then(Option::as_ref),
-                        ),
-                    ],
-                    approx_tol_3d,
-                )?,
-                _ => None,
-            };
-            let Some(centre) = cap else {
+            // A crossing curve that bounds a cap within the tolerance is a touch at the
+            // B-rep's tolerance (not upstream; WR-79, #2412): it becomes the touching point at
+            // the cap's centre, once for all the pieces of one cap.
+            let mut caps: Vec<Point3> = Vec::new();
+            let mut ii = 0;
+            while ii < curves_3d.len() {
+                let touching = curve_types.get(ii) == Some(&TsectCurveType::Touching);
+                let cap = match curves_3d.get(ii) {
+                    Some(curve) if !touching => cap_centre_within_tolerance(
+                        k,
+                        curve,
+                        [
+                            (
+                                &surface,
+                                &domain,
+                                uv_curves1.get(ii).and_then(Option::as_ref),
+                                this_handle,
+                            ),
+                            (
+                                other_surface,
+                                &other_domain,
+                                uv_curves2.get(ii).and_then(Option::as_ref),
+                                other_handle,
+                            ),
+                        ],
+                        &mut sided,
+                        approx_tol_3d,
+                    )?,
+                    _ => None,
+                };
+                let Some(centre) = cap else {
+                    ii += 1;
+                    continue;
+                };
+                if caps.iter().any(|c| c.distance(centre) <= approx_tol_3d) {
+                    // another piece of a cap already made a point
+                    remove_intersection_entry(
+                        &mut curves_3d,
+                        &mut uv_curves1,
+                        &mut uv_curves2,
+                        &mut curve_types,
+                        ii,
+                    );
+                    continue;
+                }
+                caps.push(centre);
+                let point = BSplineCurve::create_degenerate_curve(3, centre)?;
+                if let Some(slot) = curves_3d.get_mut(ii) {
+                    *slot = Curve::from(point);
+                }
+                for uv in [&mut uv_curves1, &mut uv_curves2] {
+                    if let Some(slot) = uv.get_mut(ii) {
+                        *slot = None;
+                    }
+                }
+                if let Some(slot) = curve_types.get_mut(ii) {
+                    *slot = TsectCurveType::Touching;
+                }
                 ii += 1;
-                continue;
-            };
-            if caps.iter().any(|c| c.distance(centre) <= approx_tol_3d) {
-                // another piece of a cap already made a point
-                remove_intersection_entry(
-                    &mut curves_3d,
-                    &mut uv_curves1,
-                    &mut uv_curves2,
-                    &mut curve_types,
-                    ii,
+            }
+
+            // (not upstream, #15049) a crossing beside a tangent curve of the same contact goes
+            let surfaces = [
+                (&surface, domain, this_handle),
+                (other_surface, other_domain, other_handle),
+            ];
+            let mut ii = 0;
+            while ii < curves_3d.len() {
+                let crossing = matches!(
+                    curve_types.get(ii),
+                    Some(TsectCurveType::Crossing | TsectCurveType::NearTangent)
                 );
-                continue;
-            }
-            caps.push(centre);
-            let point = BSplineCurve::create_degenerate_curve(3, centre)?;
-            if let Some(slot) = curves_3d.get_mut(ii) {
-                *slot = Curve::from(point);
-            }
-            for uv in [&mut uv_curves1, &mut uv_curves2] {
-                if let Some(slot) = uv.get_mut(ii) {
-                    *slot = None;
-                }
-            }
-            if let Some(slot) = curve_types.get_mut(ii) {
-                *slot = TsectCurveType::Touching;
-            }
-            ii += 1;
-        }
-    }
-    // (not upstream, #15049) a crossing beside a tangent curve of the same contact goes
-    if !curves_are_edges {
-        let b: &Brep = this_brep;
-        let ob: &Brep = other_brep.as_deref().unwrap_or(b);
-        let surfaces = [
-            (surface_of(b, f)?, face2::uv_domain(b, f)?),
-            (surface_of(ob, other)?, face2::uv_domain(ob, other)?),
-        ];
-        let mut ii = 0;
-        while ii < curves_3d.len() {
-            let crossing = matches!(
-                curve_types.get(ii),
-                Some(TsectCurveType::Crossing | TsectCurveType::NearTangent)
-            );
-            let mut beside = false;
-            if crossing {
-                for (jj, keep) in curves_3d.iter().enumerate() {
-                    if jj == ii || curve_types.get(jj) != Some(&TsectCurveType::Tangent) {
-                        continue;
-                    }
-                    let Some(drop) = curves_3d.get(ii) else {
-                        break;
-                    };
-                    if crossing_beside_tangent_contact(k, drop, keep, &surfaces, zone_tol)? {
-                        beside = true;
-                        break;
+                let mut beside = false;
+                if crossing {
+                    for (jj, keep) in curves_3d.iter().enumerate() {
+                        if jj == ii || curve_types.get(jj) != Some(&TsectCurveType::Tangent) {
+                            continue;
+                        }
+                        let Some(drop) = curves_3d.get(ii) else {
+                            break;
+                        };
+                        if crossing_beside_tangent_contact(
+                            k, drop, keep, &surfaces, &mut sided, zone_tol,
+                        )? {
+                            beside = true;
+                            break;
+                        }
                     }
                 }
+                if beside {
+                    remove_intersection_entry(
+                        &mut curves_3d,
+                        &mut uv_curves1,
+                        &mut uv_curves2,
+                        &mut curve_types,
+                        ii,
+                    );
+                    continue;
+                }
+                ii += 1;
             }
-            if beside {
-                remove_intersection_entry(
-                    &mut curves_3d,
-                    &mut uv_curves1,
-                    &mut uv_curves2,
-                    &mut curve_types,
-                    ii,
-                );
-                continue;
+            Ok(())
+        })();
+        // hand the caches back for the next call
+        for (service, slot) in sided.0.into_iter().zip(face_caches.iter_mut()) {
+            if let Some(slot) = slot.as_deref_mut() {
+                slot.surfaces = service.into_caches();
             }
-            ii += 1;
         }
+        step?;
     }
     for (ii, curve) in curves_3d.iter().enumerate() {
         let curve_type = curve_types
@@ -3358,8 +3461,6 @@ pub fn face_intersect_breps_cached(
             face_seams[1],
             own_edge_1,
         )?;
-        cc1.set_tangency_partner(None);
-        cc2.set_tangency_partner(None);
 
         let extract = ExtractOptions {
             uv_curves1: true,
@@ -3367,7 +3468,10 @@ pub fn face_intersect_breps_cached(
             points_3d: true,
         };
         // the point drops of `Homogenize` make the faces' trimmed caches on their
-        // B-reps (smsurf_GetSurfaceCache)
+        // B-reps (smsurf_GetSurfaceCache); keep `tangency_partner` live across
+        // `extract_geometry_mut` so homogenization (`fix_end_point_class` /
+        // `change_edge_point_class_to_near_vertex`) can evaluate the local surface
+        // crossing reach at poles.
         let ex = {
             let mut objects = IntersectObjectsMut {
                 b: &mut *this_brep,
@@ -3389,6 +3493,8 @@ pub fn face_intersect_breps_cached(
             }
             ex?
         };
+        cc1.set_tangency_partner(None);
+        cc2.set_tangency_partner(None);
         let found = !ex.curves_3d.is_empty();
         out.curves_3d.extend(ex.curves_3d);
         if let Some(v) = out.this_uv_curves.as_mut() {
@@ -3447,7 +3553,7 @@ mod tests {
     use crate::geom::object::{NotifyOperation, ObjectRef};
     use crate::kernel::Kernel;
     use crate::math::det;
-    use crate::primitive::api_curves::create_line_segment;
+    use crate::primitive::api_curves::{create_arc, create_line_segment};
     use crate::primitive::api_trim_ops::create_planar_faces;
     use crate::topology::edge::NotifyEnv;
     use crate::topology::loopuse::notify_ref;
@@ -3461,6 +3567,156 @@ mod tests {
         pub(super) static EDGE_USE_WALKS: Cell<u64> = const { Cell::new(0) };
         /// Vertex uses a face's notifications pass the notice to ([`super::notify_loops`]).
         pub(crate) static VERTEX_USE_NOTICES: Cell<u64> = const { Cell::new(0) };
+        /// 3D walks of a face loop run ([`super::loop_orientation_3d`]).
+        pub(super) static LOOP_WALKS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// A face loop's 3D walk met again with the same content takes the answer the walk gave
+    /// before, without walking: a blend's candidate results, each refused and built again,
+    /// carried the same corner patch, walked again at seconds a time. With the memos off (the
+    /// check's verify mode) it walks every time, to the same answer.
+    #[test]
+    fn a_loop_walked_before_is_not_walked_again() {
+        let n = 12;
+        let point = |i: usize| {
+            let t = core::f64::consts::TAU * i as f64 / n as f64;
+            crate::math::Vec3::new(30.0 * det::cos(t), 30.0 * det::sin(t), 0.0)
+        };
+        let curves: Vec<Curve> = (0..n)
+            .map(|i| Curve::from(create_line_segment(point(i), point(i + 1)).unwrap()))
+            .collect();
+        let mut k = Kernel::default();
+        let b = create_planar_faces(&mut k, &curves).unwrap();
+        let face = b.faces().ids().next().unwrap();
+        let outer = b.face(face).unwrap().loops[0];
+        let walks = || LOOP_WALKS.with(Cell::get);
+        let before = walks();
+        let first = super::compute_loop_orientation_3d(&k, &b, face, outer, None).unwrap();
+        let second = super::compute_loop_orientation_3d(&k, &b, face, outer, None).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(walks() - before, 1, "the second is the memo's");
+        // A copy of the body, built anew: the same content, the same answer, no walk.
+        let copy = create_planar_faces(&mut k, &curves).unwrap();
+        let copy_face = copy.faces().ids().next().unwrap();
+        let copy_outer = copy.face(copy_face).unwrap().loops[0];
+        assert_eq!(
+            super::compute_loop_orientation_3d(&k, &copy, copy_face, copy_outer, None).unwrap(),
+            first
+        );
+        assert_eq!(walks() - before, 1);
+        // The verify mode walks each time.
+        k.memoize_curve_caches = false;
+        let off = walks();
+        assert_eq!(
+            super::compute_loop_orientation_3d(&k, &b, face, outer, None).unwrap(),
+            first
+        );
+        assert_eq!(
+            super::compute_loop_orientation_3d(&k, &b, face, outer, None).unwrap(),
+            first
+        );
+        assert_eq!(walks() - off, 2);
+    }
+
+    /// The B-rep's tolerance is in the walk's key: it sets the floor of the planar shortcut
+    /// inside the walk, so a loop of arcs on a plane that the shortcut settles at one B-rep
+    /// tolerance and hands to the sampled walk at another is walked again under the other, not
+    /// given the first's kept answer.
+    #[test]
+    fn a_loop_under_another_brep_tolerance_is_walked_again() {
+        let half = |from: f64, to: f64| {
+            Curve::from(create_arc(crate::math::Point3::ZERO, 30.0, from, to).unwrap())
+        };
+        let curves = [half(0.0, 180.0), half(180.0, 360.0)];
+        let mut k = Kernel::default();
+        let mut b = create_planar_faces(&mut k, &curves).unwrap();
+        let face = b.faces().ids().next().unwrap();
+        let outer = b.face(face).unwrap().loops[0];
+        let (lu, _) = super::lu1::loop_loopuses(&b, outer).unwrap();
+        let edgeuses = super::lu1::edgeuses(&b, lu, None, None).unwrap();
+        let fine = b.tolerance();
+        // a floor (2 tol L, L about 190 mm) well past the disc's area (about 2,830 mm²)
+        let coarse = 100.0;
+        assert!(super::planar_loop_orientation(&k, &b, face, &edgeuses)
+            .unwrap()
+            .is_some());
+        let fine_key = super::loop_walk_key(&k, &b, face, &edgeuses).unwrap();
+        b.set_tolerance(coarse);
+        assert!(super::planar_loop_orientation(&k, &b, face, &edgeuses)
+            .unwrap()
+            .is_none());
+        assert_ne!(
+            super::loop_walk_key(&k, &b, face, &edgeuses).unwrap(),
+            fine_key
+        );
+        b.set_tolerance(fine);
+        let walks = || LOOP_WALKS.with(Cell::get);
+        let before = walks();
+        let at_fine = super::compute_loop_orientation_3d(&k, &b, face, outer, None).unwrap();
+        assert_eq!(walks() - before, 1);
+        b.set_tolerance(coarse);
+        let at_coarse = super::compute_loop_orientation_3d(&k, &b, face, outer, None).unwrap();
+        assert_eq!(walks() - before, 2, "not the fine tolerance's kept answer");
+        assert_eq!(at_coarse, at_fine);
+        // each tolerance's answer is kept under its own key
+        b.set_tolerance(fine);
+        assert_eq!(
+            super::compute_loop_orientation_3d(&k, &b, face, outer, None).unwrap(),
+            at_fine
+        );
+        assert_eq!(walks() - before, 2);
+    }
+
+    /// The 3D walk of a loop through a singular point of its surface, the apex of a cone
+    /// sector: asked
+    /// again, it is the memo's answer, without walking; the verify mode walks again, to the
+    /// same answer. (The primitive's UV trims join up at the apex, so
+    /// [`super::compute_loop_orientation`] takes the UV path there; the walk is asked for
+    /// directly, as the check's 3D request does.)
+    #[test]
+    fn a_loop_through_a_cone_apex_is_walked_once() {
+        let mut k = Kernel::default();
+        // a quarter of the cone: the walk of a whole cone's loop ends on another periodic
+        // copy of its start, which is Unknown
+        let b = crate::primitive::api_primitives::create_partial_cone(
+            &mut k,
+            crate::math::Point3::ZERO,
+            20.0,
+            0.0,
+            30.0,
+            0.0,
+            90.0,
+        )
+        .unwrap();
+        let face = b
+            .faces()
+            .ids()
+            .find(|&f| {
+                b.face(f)
+                    .ok()
+                    .and_then(|fc| fc.surface.as_ref())
+                    .is_some_and(|s| {
+                        matches!(s.kind(), crate::surface::surface::SurfaceKind::Cone(_))
+                    })
+            })
+            .unwrap();
+        let apex_loop = b.face(face).unwrap().loops[0];
+        let walks = || LOOP_WALKS.with(Cell::get);
+        let before = walks();
+        let first = super::compute_loop_orientation_3d(&k, &b, face, apex_loop, None).unwrap();
+        assert_ne!(first, super::OrientType::Unknown);
+        assert_eq!(walks() - before, 1);
+        assert_eq!(
+            super::compute_loop_orientation_3d(&k, &b, face, apex_loop, None).unwrap(),
+            first
+        );
+        assert_eq!(walks() - before, 1, "the second is the memo's");
+        k.memoize_curve_caches = false;
+        assert_eq!(
+            super::compute_loop_orientation_3d(&k, &b, face, apex_loop, None).unwrap(),
+            first
+        );
+        assert_eq!(walks() - before, 2, "the verify mode walks");
     }
 
     #[derive(Debug)]

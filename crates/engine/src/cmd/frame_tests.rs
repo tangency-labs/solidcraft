@@ -10704,6 +10704,422 @@ fn cope_datums_follow_the_selected_groups_anchor_and_angle_after_cached_reopen()
     }
 }
 
+// Joint plates (#21885).
+
+/// The K joint: on XY a chord (−500,0)→(500,0) in SHS 100×100×5, then braces (0,0)→(300,300)
+/// and (0,0)→(−300,300) as a second Frame Member in `brace`, both with Auto corners. The session
+/// and the member bodies, chord first.
+fn joint_plate_k(brace: &str) -> (Session, Vec<String>) {
+    joint_plate_k_in(Session::default(), brace)
+}
+
+/// [`joint_plate_k`] in `s`'s active component.
+fn joint_plate_k_in(s: Session, brace: &str) -> (Session, Vec<String>) {
+    let braces: &[[[i32; 2]; 2]] = &[[[0, 0], [300, 300]], [[0, 0], [-300, 300]]];
+    joint_plate_members(s, &[("Chord", "SHS 100x100x5", &[[[-500, 0], [500, 0]]]), ("Braces", brace, braces)])
+}
+
+/// A sketch on XY and a Frame Member with Auto corners for each (sketch name, SHS size, lines) in
+/// `s`'s active component: the session and the member bodies, in order.
+fn joint_plate_members(mut s: Session, groups: &[(&str, &str, &[[[i32; 2]; 2]])]) -> (Session, Vec<String>) {
+    let mut members = Vec::new();
+    for &(sketch, size, lines) in groups {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": sketch}));
+        for points in lines {
+            run(&mut s, "sketch.line", json!({ "points": points }));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        let r = run(&mut s, "frame.member", json!({"sketch": sketch, "profile": {"size": size}, "corner": "auto"}));
+        members.extend(r["created_bodies"].as_array().unwrap().iter().map(|b| b.as_str().unwrap().to_string()));
+    }
+    assert_eq!(members.len(), groups.iter().map(|g| g.2.len()).sum::<usize>(), "{members:?}");
+    (s, members)
+}
+
+/// One joint on the chord's top face (z = 50) joining `members`: reach 260, t 10, the rest default.
+fn joint_plate_args(s: &Session, members: &[String]) -> Value {
+    let face = gusset_pick(s, &members[0], [-400., 0., 50.], [0., 0., 1.]);
+    let members: Vec<Value> = members.iter().map(|b| json!({ "body": b })).collect();
+    json!({"joints": [{"face": face, "members": members}], "reach": 260, "thickness": 10})
+}
+
+/// The bodies feature `id` made: name and volume, in order.
+fn joint_plate_bodies(s: &Session, id: u64) -> Vec<(String, f64)> {
+    s.model.state().bodies.iter().filter(|b| b.feature == id).map(|b| (b.name.clone(), b.mesh().measure().volume)).collect()
+}
+
+fn assert_same_bodies(got: &[(String, f64)], want: &[(String, f64)]) {
+    assert_eq!(got.len(), want.len(), "{got:?} vs {want:?}");
+    for (g, w) in got.iter().zip(want) {
+        assert!(g.0 == w.0 && rel(g.1, w.1) < 1e-9, "{got:?} vs {want:?}");
+    }
+}
+
+/// The plate the doc layer works out for the K joint (103792.8066 mm² × 10), and with smaller
+/// braces a packer under each.
+#[test]
+fn joint_plate_creates_plate_and_packers() {
+    let (mut s, members) = joint_plate_k("SHS 100x100x5");
+    let p = joint_plate_args(&s, &members);
+    let id = run(&mut s, "frame.joint_plate", p)["feature"].as_u64().unwrap();
+    let bodies = joint_plate_bodies(&s, id);
+    let [(name, volume)] = bodies.as_slice() else { panic!("one plate: {bodies:?}") };
+    assert_eq!(name, "Joint plate");
+    assert!(rel(*volume, 103792.8066 * 10.0) < 1e-3, "{volume}");
+
+    let (mut s, members) = joint_plate_k("SHS 80x80x5");
+    let p = joint_plate_args(&s, &members);
+    let r = run(&mut s, "frame.joint_plate", p);
+    assert_eq!(r["created_bodies"], json!(["Joint plate", "Joint plate packer 1", "Joint plate packer 2"]), "{r}");
+    for packer in ["Joint plate packer 1", "Joint plate packer 2"] {
+        let b = measured(&mut s, packer);
+        assert!((b.2[2] - 40.).abs() < 1e-6 && (b.3[2] - 50.).abs() < 1e-6, "{b:?}");
+    }
+}
+
+#[test]
+fn joint_plate_survives_reopen_undo_and_rename() {
+    let (mut s, members) = joint_plate_k("SHS 80x80x5");
+    let p = joint_plate_args(&s, &members);
+    let id = run(&mut s, "frame.joint_plate", p)["feature"].as_u64().unwrap();
+    let built = joint_plate_bodies(&s, id);
+    assert_eq!(built.len(), 3, "{built:?}");
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_same_bodies(&joint_plate_bodies(&reopened, id), &built);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(joint_plate_bodies(&s, id).is_empty());
+    run(&mut s, "edit.redo", json!({}));
+    assert_same_bodies(&joint_plate_bodies(&s, id), &built);
+    run(&mut s, "timeline.rename", json!({"feature": id, "name": "Node plate"}));
+    assert_same_bodies(&joint_plate_bodies(&s, id), &built);
+    // The picked face follows its body's new name.
+    run(&mut s, "body.rename", json!({"body": members[0], "name": "Bottom chord"}));
+    assert!(s.model.result(id).unwrap().error.is_none(), "{:?}", s.model.result(id));
+    assert_same_bodies(&joint_plate_bodies(&s, id), &built);
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_same_bodies(&joint_plate_bodies(&reopened, id), &built);
+}
+
+#[test]
+fn joint_plate_check_reports_packers() {
+    let (mut s, members) = joint_plate_k("SHS 80x80x5");
+    let p = joint_plate_args(&s, &members);
+    let made = run(&mut s, "frame.joint_plate", p);
+    let id = made["feature"].as_u64().unwrap();
+    let before = s.doc.to_json();
+    let r = run(&mut s, "frame.joint_plate.check", json!({"feature": made["name"]}));
+    let checks = r["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 2, "{r}");
+    for c in checks {
+        assert_eq!(c["level"], "info", "{r}");
+        assert!(c["text"].as_str().unwrap().starts_with("Packer 10 mm under "), "{r}");
+    }
+    assert_eq!(s.doc.to_json(), before);
+    // Read-only: the next undo takes the joint plate away.
+    run(&mut s, "edit.undo", json!({}));
+    assert!(joint_plate_bodies(&s, id).is_empty());
+    assert!(s.execute("frame.joint_plate.check", &json!({"feature": "Chord"})).is_err());
+}
+
+#[test]
+fn joint_plate_refuses_hostile_params() {
+    let (mut s, members) = joint_plate_k("SHS 100x100x5");
+    let good = joint_plate_args(&s, &members);
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 500], "length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+    let with = |change: &dyn Fn(&mut Value)| {
+        let mut p = good.clone();
+        change(&mut p);
+        p
+    };
+    let joint = good["joints"][0].clone();
+    // Distinct joints and members, so only the count refuses them, not a repeat.
+    let many: Vec<Value> = (0..65)
+        .map(|i| {
+            let mut j = joint.clone();
+            j["members"][0]["reach"] = json!(100 + i);
+            j["members"][1] = json!({"body": format!("Brace {i}")});
+            j
+        })
+        .collect();
+    let seven: Vec<Value> = (0..7).map(|i| json!({"body": format!("Member {i}")})).collect();
+    let counted = [("65 joints", "1 to 64 joints", json!(many)), ("7 members", "2 to 6 members", json!(seven))];
+    for (what, why, value) in counted {
+        let p = with(&|p| if what == "65 joints" { p["joints"] = value.clone() } else { p["joints"][0]["members"] = value.clone() });
+        let e = s.execute("frame.joint_plate", &p).unwrap_err().to_string();
+        assert!(e.contains(why), "{what}: {e}");
+    }
+    let cases = [
+        ("a member twice", with(&|p| p["joints"][0]["members"][2] = joint["members"][1].clone())),
+        ("a joint twice", {
+            let mut again = joint.clone();
+            again["members"].as_array_mut().unwrap().reverse();
+            with(&|p| p["joints"] = json!([joint.clone(), again.clone()]))
+        }),
+        ("not a member", with(&|p| p["joints"][0]["members"][2] = json!({"body": "Block"}))),
+        ("reach nan", with(&|p| p["reach"] = json!("nan"))),
+        ("member reach nan", with(&|p| p["joints"][0]["members"][1]["reach"] = json!("nan"))),
+        ("fit_holes 0", with(&|p| p["fit_holes"] = json!(0))),
+        ("fit_holes 61", with(&|p| p["fit_holes"] = json!(61))),
+        ("unknown key", with(&|p| p["unsupported"] = json!(true))),
+        ("unknown joint key", with(&|p| p["joints"][0]["unsupported"] = json!(true))),
+        ("unknown member key", with(&|p| p["joints"][0]["members"][0]["unsupported"] = json!(true))),
+    ];
+    for (what, p) in cases {
+        let before = s.doc.to_json();
+        let r = s.execute("frame.joint_plate", &p);
+        assert!(matches!(r, Err(crate::EngineError::BadParams { .. })), "{what}: {r:?}");
+        assert_eq!(s.doc.to_json(), before, "{what}");
+    }
+    let id = run(&mut s, "frame.joint_plate", good)["feature"].as_u64().unwrap();
+    let r = s.execute("frame.joint_plate.check", &json!({"feature": id, "unsupported": true}));
+    assert!(matches!(r, Err(crate::EngineError::BadParams { .. })), "{r:?}");
+}
+
+/// Members turned in place by a Move after they were made are refused as moved, by name, not
+/// as turned off square to the plate.
+#[test]
+fn joint_plate_refuses_members_moved_after_they_were_made() {
+    let (mut s, members) = joint_plate_k("SHS 100x100x5");
+    run(&mut s, "solid.move", json!({"bodies": [members[1], members[2]], "axis": [0, 0, 1], "angle": 45}));
+    let e = s.execute("frame.joint_plate", &joint_plate_args(&s, &members)).unwrap_err().to_string();
+    assert!(e.contains("not supported yet: a frame member moved after it was made"), "{e}");
+    assert!(!e.contains("turned off square"), "{e}");
+}
+
+/// A plate's face must be a member's: a box top level with the chord's is refused.
+#[test]
+fn joint_plate_refuses_a_face_off_the_members() {
+    let (mut s, members) = joint_plate_k("SHS 100x100x5");
+    run(&mut s, "solid.box", json!({"corner": [600, -50, -50], "length": 100, "width": 100, "height": 100, "body_name": "Block"}));
+    let mut p = joint_plate_args(&s, &members);
+    p["joints"][0]["face"] = gusset_pick(&s, "Block", [650., 0., 50.], [0., 0., 1.]);
+    let before = s.doc.to_json();
+    let e = s.execute("frame.joint_plate", &p).unwrap_err().to_string();
+    assert!(e.contains("a joint plate needs a planar face picked on a frame member"), "{e}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
+/// A body's name stays on its plate or packer: when the far plate comes in, when the joints are
+/// listed the other way round, and with them a joint's members.
+#[test]
+fn joint_plate_names_follow_their_bodies() {
+    let (mut s, members) = joint_plate_k("SHS 80x80x5");
+    let p = joint_plate_args(&s, &members);
+    let id = run(&mut s, "frame.joint_plate", p.clone())["feature"].as_u64().unwrap();
+    let volume = |s: &Session, name: &str| joint_plate_bodies(s, id).into_iter().find(|b| b.0 == name).map(|b| b.1);
+    let shim = volume(&s, "Joint plate packer 1").unwrap();
+    run(&mut s, "body.rename", json!({"body": "Joint plate packer 1", "name": "Brace shim"}));
+    let mut both = p.clone();
+    both["sides"] = json!("both");
+    run(&mut s, "timeline.redefine", json!({"feature": id, "command": "frame.joint_plate", "params": both}));
+    let bodies = joint_plate_bodies(&s, id);
+    assert_eq!(bodies.len(), 6, "{bodies:?}");
+    let got = volume(&s, "Brace shim").unwrap_or_else(|| panic!("{bodies:?}"));
+    assert!(rel(got, shim) < 1e-9, "{got} vs {shim}: {bodies:?}");
+    // Both joints of a chord with a post at each end: the plate on the second is renamed, then
+    // the joints and their members are listed the other way round.
+    let posts: &[[[i32; 2]; 2]] = &[[[-300, 0], [-300, 300]], [[300, 0], [300, 300]]];
+    let (mut s, members) =
+        joint_plate_members(Session::default(), &[("Chord", "SHS 100x100x5", &[[[-500, 0], [500, 0]]]), ("Posts", "SHS 80x80x5", posts)]);
+    let joint = |post: &str, x: f64| json!({"face": gusset_pick(&s, &members[0], [x, 0., 50.], [0., 0., 1.]), "members": [{"body": members[0]}, {"body": post}]});
+    let (a, b) = (joint(&members[1], -400.0), joint(&members[2], 400.0));
+    let p = json!({"joints": [a, b], "reach": 150, "thickness": 10});
+    let id = run(&mut s, "frame.joint_plate", p.clone())["feature"].as_u64().unwrap();
+    let at = |s: &Session, name: &str| {
+        let st = s.model.state();
+        let b = st.body(name).unwrap_or_else(|| panic!("no {name}: {:?}", joint_plate_bodies(s, id)));
+        b.body.exact_bounds().unwrap().center().x
+    };
+    let names: Vec<String> = joint_plate_bodies(&s, id).into_iter().map(|b| b.0).collect();
+    assert_eq!(names.len(), 4, "{names:?}");
+    let second = names.iter().find(|n| n.starts_with("Joint plate (") && at(&s, n) > 0.0).cloned().unwrap();
+    let post_packer = names.iter().find(|n| n.contains("packer") && at(&s, n) > 200.0).cloned().unwrap();
+    run(&mut s, "body.rename", json!({"body": second, "name": "Right node"}));
+    run(&mut s, "body.rename", json!({"body": post_packer, "name": "Right shim"}));
+    let mut swapped = p.clone();
+    let mut b = b.clone();
+    b["members"].as_array_mut().unwrap().reverse();
+    swapped["joints"] = json!([b, a]);
+    run(&mut s, "timeline.redefine", json!({"feature": id, "command": "frame.joint_plate", "params": swapped}));
+    assert!(at(&s, "Right node") > 250.0, "{:?}", joint_plate_bodies(&s, id));
+    assert!(at(&s, "Right shim") > 250.0, "{:?}", joint_plate_bodies(&s, id));
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert!(at(&reopened, "Right node") > 250.0 && at(&reopened, "Right shim") > 250.0);
+}
+
+/// A member's own reach keeps its parameter name, and so what reads it, whatever order the
+/// members and joints are listed in.
+#[test]
+fn joint_plate_member_reaches_keep_their_names() {
+    let (mut s, members) = joint_plate_k("SHS 100x100x5");
+    let mut p = joint_plate_args(&s, &members);
+    p["joints"][0]["members"][1]["reach"] = json!(200);
+    p["joints"][0]["members"][2]["reach"] = json!(300);
+    let id = run(&mut s, "frame.joint_plate", p.clone())["feature"].as_u64().unwrap();
+    // The name on each input, by its expression.
+    let names = |s: &Session| -> Vec<(String, String)> {
+        let f = s.doc.feature(id).unwrap();
+        f.kind.inputs().into_iter().zip(&f.param_names).map(|((_, e, _), n)| (e.to_string(), n.clone())).collect()
+    };
+    let before = names(&s);
+    let named = |all: &[(String, String)], e: &str| all.iter().find(|(x, _)| x == e).map(|(_, n)| n.clone()).unwrap();
+    let (two, three, plate) = (named(&before, "200"), named(&before, "300"), named(&before, "260"));
+    assert!(!two.is_empty() && two != three && plate != two, "{before:?}");
+    p["joints"][0]["members"].as_array_mut().unwrap().swap(1, 2);
+    run(&mut s, "timeline.redefine", json!({"feature": id, "command": "frame.joint_plate", "params": p.clone()}));
+    let after = names(&s);
+    assert_eq!((named(&after, "200"), named(&after, "300"), named(&after, "260")), (two.clone(), three, plate.clone()), "{after:?}");
+    // The other brace's override dropped: the first keeps its name.
+    p["joints"][0]["members"][1].as_object_mut().unwrap().remove("reach");
+    run(&mut s, "timeline.redefine", json!({"feature": id, "command": "frame.joint_plate", "params": p}));
+    let after = names(&s);
+    assert_eq!((named(&after, "200"), named(&after, "260")), (two, plate), "{after:?}");
+}
+
+/// A chord through two joints with its own reach at each: the two keep their names when the joints
+/// are listed the other way round, and when one of the joints gains a member.
+#[test]
+fn joint_plate_reaches_of_a_shared_member_keep_their_names() {
+    let webs: &[[[i32; 2]; 2]] = &[[[-300, 0], [-300, 300]], [[300, 0], [300, 300]], [[300, 0], [600, 300]]];
+    let (mut s, members) =
+        joint_plate_members(Session::default(), &[("Chord", "SHS 100x100x5", &[[[-700, 0], [700, 0]]]), ("Webs", "SHS 100x100x5", webs)]);
+    let joint = |webs: &[&String], x: f64, reach: i32| {
+        let mut on = vec![json!({"body": members[0], "reach": reach})];
+        on.extend(webs.iter().map(|w| json!({ "body": w })));
+        json!({"face": gusset_pick(&s, &members[0], [x, 0., 50.], [0., 0., 1.]), "members": on})
+    };
+    let (a, b) = (joint(&[&members[1]], -400.0, 200), joint(&[&members[2]], 400.0, 250));
+    let wider = joint(&[&members[2], &members[3]], 400.0, 250);
+    let params = |joints: Value| json!({"joints": joints, "reach": 260, "thickness": 10});
+    let id = run(&mut s, "frame.joint_plate", params(json!([a, b])))["feature"].as_u64().unwrap();
+    let names = |s: &Session| -> Vec<String> {
+        let f = s.doc.feature(id).unwrap();
+        let inputs: Vec<(String, String)> =
+            f.kind.inputs().into_iter().zip(&f.param_names).map(|((_, e, _), n)| (e.to_string(), n.clone())).collect();
+        ["200", "250", "260"].iter().map(|e| inputs.iter().find(|(x, _)| x == e).unwrap_or_else(|| panic!("{e}: {inputs:?}")).1.clone()).collect()
+    };
+    let before = names(&s);
+    assert!(before.iter().all(|n| !n.is_empty()) && before[0] != before[1], "{before:?}");
+    for (what, joints) in [("swapped", json!([b, a])), ("a member more", json!([wider, a]))] {
+        run(&mut s, "timeline.redefine", json!({"feature": id, "command": "frame.joint_plate", "params": params(joints)}));
+        assert_eq!(names(&s), before, "{what}");
+    }
+}
+
+/// A joint plate pasted with its members sits on the pasted members: its faces are theirs.
+#[test]
+fn a_pasted_joint_plate_lies_on_the_pasted_members() {
+    let (mut s, members) = joint_plate_k("SHS 80x80x5");
+    let p = joint_plate_args(&s, &members);
+    let id = run(&mut s, "frame.joint_plate", p)["feature"].as_u64().unwrap();
+    let features: Vec<u64> = s.doc.features.iter().map(|f| f.id).collect();
+    run(&mut s, "timeline.copy", json!({"features": features}));
+    let pasted = run(&mut s, "timeline.paste", json!({"translate": [0, 2000, 0]}));
+    assert!(pasted["errors"].as_array().unwrap().is_empty(), "{pasted}");
+    let f = s.doc.features.iter().rfind(|f| matches!(f.kind, solidcraft_doc::FeatureKind::FrameJointPlate { .. }) && f.id != id).unwrap();
+    let solidcraft_doc::FeatureKind::FrameJointPlate { joints, .. } = &f.kind else { panic!("a joint plate") };
+    let anchor = crate::cmd::sketch::face::anchor(&joints[0].plane).unwrap();
+    let st = s.model.state();
+    let on = st.body(&anchor.target.body).unwrap();
+    assert!(
+        !features.contains(&on.feature)
+            && matches!(s.doc.feature(on.feature).map(|g| &g.kind), Some(solidcraft_doc::FeatureKind::FrameMember { .. })),
+        "{anchor:?}"
+    );
+    assert!(!members.contains(&anchor.target.body), "{anchor:?}");
+    assert!(s.model.result(f.id).unwrap().error.is_none(), "{:?}", s.model.result(f.id));
+    let copies = joint_plate_bodies(&s, f.id);
+    assert_eq!(copies.len(), 3, "{copies:?}");
+    for (name, _) in &copies {
+        assert!(st.body(name).unwrap().body.exact_bounds().unwrap().min.y > 1000.0, "{name}");
+    }
+}
+
+/// A pasted joint plate's empty name slots stay empty, so a far plate it gets later is named as a
+/// plate, not after the slot.
+#[test]
+fn a_pasted_joint_plate_keeps_its_empty_name_slots() {
+    let (mut s, members) = joint_plate_k("SHS 80x80x5");
+    let p = joint_plate_args(&s, &members);
+    let id = run(&mut s, "frame.joint_plate", p)["feature"].as_u64().unwrap();
+    let stored = s.doc.feature(id).unwrap().body_names.clone();
+    assert!(stored.iter().any(String::is_empty), "the far plate's slot: {stored:?}");
+    run(&mut s, "timeline.copy", json!({"features": [id]}));
+    run(&mut s, "timeline.paste", json!({}));
+    let copy = s.doc.features.last().unwrap();
+    assert_eq!(copy.body_names.iter().map(String::is_empty).collect::<Vec<_>>(), stored.iter().map(String::is_empty).collect::<Vec<_>>());
+    let (copy, name) = (copy.id, copy.name.clone());
+    let mut both = joint_plate_args(&s, &members);
+    both["sides"] = json!("both");
+    run(&mut s, "timeline.redefine", json!({"feature": name, "command": "frame.joint_plate", "params": both}));
+    let names: Vec<String> = joint_plate_bodies(&s, copy).into_iter().map(|b| b.0).collect();
+    assert_eq!(names.len(), 6, "{names:?}");
+    assert_eq!(names.iter().filter(|n| n.starts_with("Joint plate (")).count(), 2, "{names:?}");
+    assert!(names.iter().all(|n| n.starts_with("Joint plate")), "{names:?}");
+}
+
+/// Braces meeting 20 mm off the chord: refused at creation, naming the joint.
+#[test]
+fn joint_plate_refuses_an_offset_joint() {
+    let braces: &[[[i32; 2]; 2]] = &[[[0, 20], [300, 320]], [[0, 20], [-300, 320]]];
+    let (mut s, members) =
+        joint_plate_members(Session::default(), &[("Chord", "SHS 100x100x5", &[[[-500, 0], [500, 0]]]), ("Braces", "SHS 100x100x5", braces)]);
+    let before = s.doc.to_json();
+    let e = s.execute("frame.joint_plate", &joint_plate_args(&s, &members)).unwrap_err().to_string();
+    assert!(e.contains("joint of ") && e.contains(" doesn't meet at one point"), "{e}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
+/// A request whose second joint is refused after the first joint's face is captured changes
+/// nothing: not the design, not the part's move still pending.
+#[test]
+fn joint_plate_refused_at_a_later_joint_changes_nothing() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Truss", "grounded": false}))["component"].as_u64().unwrap();
+    let (mut s, members) = joint_plate_k_in(s, "SHS 100x100x5");
+    let occurrence = s.doc.occurrence_of(part).unwrap().id;
+    run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "capture": false, "translate": [0, 5, 0]}));
+    assert!(s.pending_moves.contains_key(&occurrence));
+    let good = joint_plate_args(&s, &members);
+    let mut second = good["joints"][0].clone();
+    second["members"][2] = json!({"body": "No such body"});
+    let mut p = good.clone();
+    p["joints"] = json!([good["joints"][0].clone(), second]);
+    let (before, pending) = (s.doc.to_json(), s.pending_moves.clone());
+    let r = s.execute("frame.joint_plate", &p);
+    assert!(matches!(r, Err(crate::EngineError::BadParams { .. })), "{r:?}");
+    assert_eq!(s.doc.to_json(), before);
+    assert_eq!(s.pending_moves, pending);
+    // The first joint alone captures the part's position: the refusal undid that.
+    run(&mut s, "frame.joint_plate", good);
+    assert!(!s.pending_moves.contains_key(&occurrence));
+}
+
+/// A copied part's joint plate takes the copy's members and face, and builds the same bodies.
+#[test]
+fn joint_plate_component_copy_keeps_its_joints() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Truss", "grounded": false}))["component"].as_u64().unwrap();
+    let (mut s, members) = joint_plate_k_in(s, "SHS 80x80x5");
+    let p = joint_plate_args(&s, &members);
+    let id = run(&mut s, "frame.joint_plate", p)["feature"].as_u64().unwrap();
+    let built = joint_plate_bodies(&s, id);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let copied = run(&mut s, "component.paste_new", json!({"component": part, "translate": [0, 2000, 0]}))["component"].as_u64().unwrap();
+    let f = s.doc.features.iter().find(|f| f.component == copied && matches!(f.kind, solidcraft_doc::FeatureKind::FrameJointPlate { .. })).unwrap();
+    let solidcraft_doc::FeatureKind::FrameJointPlate { joints, .. } = &f.kind else { panic!("a joint plate") };
+    for m in &joints[0].members {
+        assert_eq!(s.doc.feature(m.member.feature.0).unwrap().component, copied, "{m:?}");
+    }
+    let anchor = crate::cmd::sketch::face::anchor(&joints[0].plane).unwrap();
+    assert_eq!(anchor.component, copied);
+    assert!(s.model.result(f.id).unwrap().error.is_none(), "{:?}", s.model.result(f.id));
+    // The copy's bodies under the copy's names, the same sizes.
+    let names = ["Joint plate (2)", "Joint plate packer 1 (2)", "Joint plate packer 2 (2)"];
+    let want: Vec<(String, f64)> = names.iter().zip(&built).map(|(n, b)| (n.to_string(), b.1)).collect();
+    assert_same_bodies(&joint_plate_bodies(&s, f.id), &want);
+}
+
 // Mounting and bolted end plates (#7485).
 fn plate_post() -> Session {
     plate_post_in(Session::default())
@@ -11864,6 +12280,81 @@ fn end_plate_inspect_lists_the_free_ends_that_fit() {
     assert_eq!(r["left_out"], json!([]), "{r}");
 }
 
+/// #30889: on a mitred end the inspect reply's section (the sketch's outline) and the default
+/// plate are where the member meets the end plate's back face: on the end face itself for
+/// outward plates; for inward ones, moved along the tilt by the depth the member is cut back,
+/// 10 for a plate 10 thick and 22 with a face plate 12 thick on it (45°: tan = 1).
+#[test]
+fn end_plate_on_a_mitred_end_draws_the_section_where_the_member_meets_the_plate() {
+    let mut s = Session::default();
+    l_corner(&mut s);
+    run(&mut s, "frame.member", json!({"sketch": "L", "profile": tube(), "corner": "mitre", "names": {"l1": "A", "l2": "B"}}));
+    let r = 0.5f64.sqrt();
+    let end = face_pick(&s, "A", [18.5, 18.5, 0.0], [-r, r, 0.0]);
+    let middle = |lo: f64, hi: f64| (lo + hi) / 2.0;
+    let mut got = Vec::new();
+    for (direction, face) in [("outward", None), ("inward", None), ("inward", Some(12.0))] {
+        let mut p = json!({"faces": [end.clone()], "direction": direction});
+        if let Some(t) = face {
+            p["face_plate"] = json!({"x0": -60, "x1": 60, "y0": -40, "y1": 40, "thickness": t});
+        }
+        let id = run(&mut s, "frame.end_plate", p)["feature"].as_u64().unwrap();
+        let reply = run(&mut s, "frame.end_plate.inspect", json!({"feature": id}));
+        let outline: Vec<[f64; 2]> =
+            reply["section"][0].as_array().unwrap().iter().map(|q| [q[0].as_f64().unwrap(), q[1].as_f64().unwrap()]).collect();
+        let (lo, hi) = outline.iter().fold(([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]), |(lo, hi), q| {
+            ([lo[0].min(q[0]), lo[1].min(q[1])], [hi[0].max(q[0]), hi[1].max(q[1])])
+        });
+        let solidcraft_doc::FeatureKind::FrameEndPlate { plate, .. } = &s.doc.feature(id).unwrap().kind else { panic!() };
+        let num = |e: &solidcraft_doc::Expr| e.trim_end_matches(" mm").parse::<f64>().unwrap();
+        got.push(([middle(lo[0], hi[0]), middle(lo[1], hi[1])], [middle(num(&plate.x0), num(&plate.x1)), middle(num(&plate.y0), num(&plate.y1))]));
+        run(&mut s, "edit.undo", json!({}));
+    }
+    let [(face_own, _), (ten, _), (twenty_two, _)] = got[..] else { panic!("{got:?}") };
+    assert!(face_own[0].abs() < 1e-6 && face_own[1].abs() < 1e-6, "outward: on the end face, about its centre: {got:?}");
+    assert!((ten[0].abs() - 10.0).abs() < 1e-6 && ten[1].abs() < 1e-6, "inward 10: moved 10 along the tilt: {got:?}");
+    assert!((twenty_two[0] - 2.2 * ten[0]).abs() < 1e-6 && twenty_two[1].abs() < 1e-6, "inward 10 + 12: 22 the same way: {got:?}");
+    for (section, plate) in &got {
+        assert!((section[0] - plate[0]).abs() < 1e-3 && (section[1] - plate[1]).abs() < 1e-3, "the default plate centred on the section: {got:?}");
+    }
+}
+
+/// The default plate covers every end's section where its member meets the plate: a symmetric
+/// profile takes mitres that slope opposite ways on one type, their sections moved apart.
+#[test]
+fn an_inward_default_plate_covers_each_ends_section_where_its_member_meets_it() {
+    let mut s = Session::default();
+    l_corner(&mut s);
+    run(&mut s, "frame.member", json!({"sketch": "L", "profile": tube(), "corner": "mitre", "names": {"l1": "A", "l2": "B"}}));
+    let r = 0.5f64.sqrt();
+    let a = face_pick(&s, "A", [18.5, 18.5, 0.0], [-r, r, 0.0]);
+    let b = face_pick(&s, "B", [18.5, 18.5, 0.0], [r, -r, 0.0]);
+    let face_plate = json!({"x0": -60, "x1": 60, "y0": -40, "y1": 40, "thickness": 12});
+    let id = run(&mut s, "frame.end_plate", json!({"faces": [a, b], "face_plate": face_plate}))["feature"].as_u64().unwrap();
+    let f = s.doc.feature(id).unwrap();
+    let solidcraft_doc::FeatureKind::FrameEndPlate { ends, plate, .. } = &f.kind else { panic!() };
+    assert_eq!(ends.len(), 2, "both ends on one type");
+    let (vals, before) = (s.doc.evaluation_values(), s.model.state_before(id));
+    let boxes: Vec<([f64; 2], [f64; 2])> = ends
+        .iter()
+        .map(|e| {
+            let fr = solidcraft_doc::end_plate::end_frame(&s.doc, &vals, f.component, &before, e).unwrap();
+            fr.section_at(22.0)[0].iter().fold(([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]), |(lo, hi), q| {
+                ([lo[0].min(q[0]), lo[1].min(q[1])], [hi[0].max(q[0]), hi[1].max(q[1])])
+            })
+        })
+        .collect();
+    let centre = |(lo, hi): ([f64; 2], [f64; 2])| [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
+    let (c0, c1) = (centre(boxes[0]), centre(boxes[1]));
+    assert!((c0[0] - c1[0]).abs() + (c0[1] - c1[1]).abs() > 40.0, "the two sections lie apart: {boxes:?}");
+    let lo = [boxes[0].0[0].min(boxes[1].0[0]), boxes[0].0[1].min(boxes[1].0[1])];
+    let hi = [boxes[0].1[0].max(boxes[1].1[0]), boxes[0].1[1].max(boxes[1].1[1])];
+    let num = |e: &solidcraft_doc::Expr| e.trim_end_matches(" mm").parse::<f64>().unwrap();
+    let got = [num(&plate.x0), num(&plate.y0), num(&plate.x1), num(&plate.y1)];
+    let want = [lo[0] - 20.0, lo[1] - 20.0, hi[0] + 20.0, hi[1] + 20.0];
+    assert!(got.iter().zip(&want).all(|(g, w)| (g - w).abs() < 1e-3), "both sections and 20 all round: {got:?} {want:?}");
+}
+
 /// The faces an end can be (what `fitting` tries, and the view picks through the frame while the
 /// Endplate Connector picks ends): a member's faces across its line, not those along it.
 #[test]
@@ -12254,5 +12745,381 @@ fn end_plate_hostile_params_never_panic() {
             Err(crate::EngineError::Internal(..)) | Ok(_) => panic!("{p} should be refused"),
             Err(_) => {}
         }
+    }
+}
+
+#[test]
+fn redefining_a_trim_in_a_turned_component_reads_its_world_plane_as_the_command_did() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "BarLine"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    run(&mut s, "sketch.line3d", json!({"points": [[100, 0, 0], [300, 0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "component.create", json!({"name": "Frame", "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Frame:1", "axis": [0, 0, 1], "angle": "90 deg", "translate": [40, 70, 0], "capture": true}));
+    run(&mut s, "frame.member", json!({"sketch": "BarLine", "profile": {"kind": "bar", "width": 45, "height": 45}, "body_name": "Bar"}));
+    let params = json!({"members": ["Bar"], "to": {"plane": {"origin": [160, 0, 0], "normal": [1, 0, 0]}}});
+    let trim = run(&mut s, "frame.trim", params.clone())["feature"].as_u64().unwrap();
+    let made = s.doc.feature(trim).unwrap().kind.clone();
+    run(&mut s, "timeline.redefine", json!({"feature": trim, "command": "frame.trim", "params": params}));
+    assert_eq!(s.doc.feature(trim).unwrap().kind, made);
+}
+
+/// Column `C` (an I-beam 200 x 200, web 8, flanges 12) along Y at x 600, turned so a flange faces
+/// −X at x 500, and the 40 tube `B` along X from the origin to it, turned the same way so its
+/// plate's x runs across the flange. With `B`'s end at x 500, picked.
+fn beam_onto_column() -> (Session, Value) {
+    beam_onto_column_turned("90 deg")
+}
+
+/// [`beam_onto_column`] with the column turned by `angle`: by 0 its flange tips face −X at x 500,
+/// its web at x 596.
+fn beam_onto_column_turned(angle: &str) -> (Session, Value) {
+    let mut s = Session::default();
+    let column = json!({"kind": "i_beam", "height": 200, "width": 200, "web": 8, "flange": 12});
+    for (name, line, profile) in [("C", json!([[600, -300], [600, 300]]), column), ("B", json!([[0, 0], [500, 0]]), tube())] {
+        let path = format!("{name} path");
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": path}));
+        run(&mut s, "sketch.line", json!({"points": line}));
+        run(&mut s, "sketch.finish", json!({}));
+        let angle = if name == "C" { angle } else { "90 deg" };
+        run(&mut s, "frame.member", json!({"sketch": path, "profile": profile, "body_name": name, "angle": angle}));
+    }
+    let c = measured(&mut s, "C");
+    assert!((c.2[0] - 500.0).abs() < 1e-6 && (c.2[2] + 100.0).abs() < 1e-6, "{c:?}");
+    let end = face_pick(&s, "B", [500.0, 18.5, 0.0], [1.0, 0.0, 0.0]);
+    (s, end)
+}
+
+/// Four Ø22 mating holes beside the column's web (the web and its root radii reach 12 from the
+/// middle, the flange 100), on a 160 x 120 plate.
+fn mating_params(end: &Value) -> Value {
+    json!({"faces": [end], "name": "Plates",
+        "plate": {"x0": -80, "x1": 80, "y0": -60, "y1": 60, "thickness": 10},
+        "holes": [{"x": 50, "y": 30}, {"x": -50, "y": 30}, {"x": 50, "y": -30}, {"x": -50, "y": -30}],
+        "mating": {"hole": 22}})
+}
+
+/// The mating surface of Endplate Connector `name`.
+fn mating_of(s: &Session, name: &str) -> Option<solidcraft_doc::end_plate::Mating> {
+    match &s.doc.features.iter().find(|f| f.name == name).unwrap().kind {
+        solidcraft_doc::FeatureKind::FrameEndPlate { mating, .. } => mating.clone(),
+        k => panic!("{k:?}"),
+    }
+}
+
+const VERDICTS: [&str; 7] = ["flat", "root_radius", "corner_radius", "behind", "off", "open", "proud"];
+
+#[test]
+fn end_plate_mating_cuts_the_column_and_inspect_lists_its_kind() {
+    let (mut s, end) = beam_onto_column();
+    let before = measured(&mut s, "C").1;
+    let id = run(&mut s, "frame.end_plate", mating_params(&end))["feature"].clone();
+    let mating = mating_of(&s, "Plates").unwrap();
+    assert_eq!((mating.hole.as_deref(), &*mating.slot, &*mating.hole_top), (Some("22"), "0 mm", "0 mm"));
+    // One wall: the flange loses four Ø22 holes 12 deep.
+    let lost = before - measured(&mut s, "C").1;
+    let want = 4.0 * PI * 11.0 * 11.0 * 12.0;
+    assert!(rel(lost, want) < 1e-3, "{lost} vs {want}");
+    // Without a kind asked for, no kind's scan lines or clearances: the counts and verdicts only.
+    let r = run(&mut s, "frame.end_plate.inspect", json!({"feature": id}));
+    let k = &r["mating"][0];
+    assert!(k["lines"].as_array().unwrap().is_empty(), "{k}");
+    assert!(k["holes"].as_array().unwrap().iter().all(|h| h["state"] == "clear" && h["clearance"].is_null()), "{k}");
+    assert_eq!(k["conflicts"], 0, "{k}");
+    let r = run(&mut s, "frame.end_plate.inspect", json!({"feature": id, "mating_kind": 0}));
+    let kinds = r["mating"].as_array().unwrap();
+    assert_eq!(kinds.len(), 1, "{r}");
+    let k = &kinds[0];
+    assert!(k["label"].as_str().unwrap().contains("flange"), "{k}");
+    assert_eq!(k["ends"], json!([1]));
+    assert!((f(&k["thickness"]) - 12.0).abs() < 1e-6 && k["tube"] == false && k["taper"] == false && f(&k["gap"]).abs() < 1e-6, "{k}");
+    assert_eq!(k["conflicts"], 0, "{k}");
+    assert!(!k["outline"].as_array().unwrap().is_empty(), "{k}");
+    assert_eq!(k["holes"].as_array().unwrap().len(), 4);
+    for h in k["holes"].as_array().unwrap() {
+        // Each rim, 39 from the middle, clears the web's 12 by about 27.
+        assert_eq!(h["state"], "clear", "{k}");
+        assert!((26.0..28.5).contains(&f(&h["clearance"])), "{h}");
+    }
+    let plate: Vec<&str> = k["plate"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    assert!(!plate.is_empty() && plate.iter().all(|v| VERDICTS.contains(v)), "{plate:?}");
+    // The scan lines, both ways, see the web behind the flange.
+    let lines = k["lines"].as_array().unwrap();
+    assert!((4..=64).contains(&lines.len()), "{}", lines.len());
+    let runs: Vec<&Value> = lines.iter().flat_map(|l| l["runs"].as_array().unwrap()).collect();
+    assert!(runs.iter().all(|r| VERDICTS.contains(&r["verdict"].as_str().unwrap()) && (0.0..=1.0).contains(&f(&r["at"]))), "{lines:?}");
+    assert!(runs.iter().any(|r| r["verdict"] == "behind"), "{lines:?}");
+    // No conflict: no check line names the end.
+    assert!(r["checks"].as_array().unwrap().iter().all(|c| !c["text"].as_str().unwrap().starts_with("EP-1.1:")), "{r}");
+}
+
+#[test]
+fn end_plate_edits_keep_the_mating_surface() {
+    let (mut s, end) = beam_onto_column();
+    run(&mut s, "frame.end_plate", mating_params(&end));
+    let mating = mating_of(&s, "Plates");
+    assert!(mating.is_some());
+    run(&mut s, "timeline.edit", json!({"feature": "Plates", "set": {"plate.thickness": "12 mm"}}));
+    assert_eq!(mating_of(&s, "Plates"), mating);
+    // A redefine that doesn't mention it keeps it; null takes it off.
+    let mut params = mating_params(&end);
+    params.as_object_mut().unwrap().remove("mating");
+    params.as_object_mut().unwrap().remove("name");
+    let redefine = |s: &mut Session, params: &Value| {
+        run(s, "timeline.redefine", json!({"feature": "Plates", "command": "frame.end_plate", "params": params}));
+    };
+    redefine(&mut s, &params);
+    assert_eq!(mating_of(&s, "Plates"), mating);
+    params["mating"] = Value::Null;
+    redefine(&mut s, &params);
+    assert_eq!(mating_of(&s, "Plates"), None);
+    // Given again, then a face plate instead: the face plate unticks it.
+    params["mating"] = json!({"hole": 22});
+    redefine(&mut s, &params);
+    assert_eq!(mating_of(&s, "Plates"), mating);
+    params.as_object_mut().unwrap().remove("mating");
+    params["face_plate"] = json!({"x0": -80, "x1": 80, "y0": -60, "y1": 60, "thickness": 8});
+    redefine(&mut s, &params);
+    assert_eq!(mating_of(&s, "Plates"), None);
+}
+
+/// In an inch design a mating hole of `1 - w` is 1 in less `w` (0.2 in), as the rebuild reads it: the
+/// command accepts it, and the flange loses four holes of 0.8 in (20.32 mm), not a refusal for
+/// 1 mm less 5.08 mm.
+#[test]
+fn end_plate_mating_sizes_beside_a_parameter_read_in_the_designs_unit() {
+    let (mut s, end) = beam_onto_column();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "0.2"}));
+    let before = measured(&mut s, "C").1;
+    run(
+        &mut s,
+        "frame.end_plate",
+        json!({"faces": [end], "name": "Plates",
+            "plate": {"x0": "-80 mm", "x1": "80 mm", "y0": "-60 mm", "y1": "60 mm", "thickness": "10 mm"},
+            "holes": [{"x": "50 mm", "y": "30 mm"}, {"x": "-50 mm", "y": "30 mm"}, {"x": "50 mm", "y": "-30 mm"}, {"x": "-50 mm", "y": "-30 mm"}],
+            "mating": {"hole": "1 - w"}}),
+    );
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results.iter().map(|r| &r.error).collect::<Vec<_>>());
+    assert_eq!(mating_of(&s, "Plates").and_then(|m| m.hole), Some("1 - w".into()));
+    let lost = before - measured(&mut s, "C").1;
+    let want = 4.0 * PI * 10.16 * 10.16 * 12.0;
+    assert!(rel(lost, want) < 1e-3, "{lost} vs {want}");
+}
+
+/// Mating numbers that won't do never drop the holes silently: a size out of range is a warning
+/// line, an expression that won't evaluate (a deleted parameter) fails the connector.
+#[test]
+fn end_plate_mating_sizes_that_dont_evaluate_say_so() {
+    let (mut s, end) = beam_onto_column();
+    let id = run(&mut s, "frame.end_plate", mating_params(&end))["feature"].as_u64().unwrap();
+    let cut = measured(&mut s, "C").1;
+    run(&mut s, "timeline.edit", json!({"feature": "Plates", "set": {"mating.hole": "0 mm"}}));
+    let r = s.model.result(id).unwrap();
+    assert!(r.error.is_none(), "{:?}", r.error);
+    let warning = r.warning.clone().unwrap_or_default();
+    assert!(warning.contains("EP-1: the mating holes' sizes don't evaluate"), "{warning}");
+    let r = run(&mut s, "frame.end_plate.inspect", json!({"feature": "Plates"}));
+    let line = r["checks"].as_array().unwrap().iter().find(|c| c["text"].as_str().unwrap().starts_with("EP-1: the mating holes' sizes"));
+    assert_eq!(line.map(|c| (&c["level"], &c["mating"], c.get("kind"))), Some((&json!("warn"), &json!(true), None)), "{r}");
+    // Nothing is cut while it says so.
+    assert!(measured(&mut s, "C").1 > cut + 1.0, "no holes are cut");
+    run(&mut s, "parameters.add", json!({"name": "D", "expression": "22 mm"}));
+    run(&mut s, "timeline.edit", json!({"feature": "Plates", "set": {"mating.hole": "D"}}));
+    assert!(s.model.result(id).unwrap().error.is_none());
+    s.doc_mut().params.retain(|p| p.name != "D");
+    s.refresh();
+    let error = s.model.result(id).unwrap().error.clone().unwrap_or_default();
+    assert!(error.contains('D'), "a deleted parameter fails the connector: {error:?}");
+}
+
+/// A design opened with the model its file keeps has no mating report until the connector
+/// evaluates again: inspect finds the mating faces anyway.
+#[test]
+fn end_plate_inspect_after_a_cache_load_finds_the_mating_faces() {
+    let (mut s, end) = beam_onto_column();
+    let id = run(&mut s, "frame.end_plate", mating_params(&end))["feature"].as_u64().unwrap();
+    let saved = s.model.saved(&s.doc).unwrap();
+    let mut opened = Session::opened(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap(), Some(&saved));
+    assert!(opened.model.result(id).unwrap().state.mating_report(id).is_none(), "read back from the cache");
+    let r = run(&mut opened, "frame.end_plate.inspect", json!({"feature": id}));
+    let kinds = r["mating"].as_array().unwrap();
+    assert_eq!(kinds.len(), 1, "{r}");
+    assert!(kinds[0]["holes"].as_array().unwrap().iter().all(|h| h["state"] == "clear"), "{r}");
+}
+
+/// A tube trimmed to a column's flange tips, its web 96 behind, with a face plate and no Mating
+/// Surface: inspect gives what the plates face beside them, the web between its root radii (160
+/// by the column's 600) and the two flange tips (12 by 600), in plate mm.
+#[test]
+fn end_plate_inspect_gives_the_faces_beside_a_plate_trimmed_to_the_flange_tips() {
+    let (mut s, end) = beam_onto_column_turned("0 deg");
+    let plate = json!({"x0": -60, "x1": 60, "y0": -60, "y1": 60, "thickness": 10});
+    run(&mut s, "frame.end_plate", json!({"faces": [end], "name": "Plates", "plate": plate, "face_plate": plate, "holes": [{"x": 0, "y": 0}]}));
+    let r = run(&mut s, "frame.end_plate.inspect", json!({"feature": "Plates"}));
+    assert_eq!(r["mating"], json!([]), "{r}");
+    let span = |l: &Value, i: usize| {
+        let v: Vec<f64> = l.as_array().unwrap().iter().map(|p| f(&p[i])).collect();
+        v.iter().copied().fold(f64::NEG_INFINITY, f64::max) - v.iter().copied().fold(f64::INFINITY, f64::min)
+    };
+    let mut extents: Vec<(f64, f64)> = r["beside"].as_array().unwrap().iter().map(|l| (span(l, 0), span(l, 1))).collect();
+    extents.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert_eq!(extents.len(), 3, "{extents:?}");
+    let want = [(12.0, 600.0), (12.0, 600.0), (160.0, 600.0)];
+    assert!(extents.iter().zip(want).all(|(a, b)| (a.0 - b.0).abs() < 1e-3 && (a.1 - b.1).abs() < 1e-3), "{extents:?}");
+}
+
+#[test]
+fn end_plate_face_and_mating_together_are_refused() {
+    let mut s = capped_post(tube());
+    let top = face_pick(&s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    let face_plate = json!({"x0": -40, "x1": 40, "y0": -40, "y1": 40, "thickness": 8});
+    let both = json!({"faces": [top], "face_plate": face_plate, "mating": {"hole": 18}, "name": "Plates"});
+    let before = s.doc.to_json();
+    let e = s.execute("frame.end_plate", &both).unwrap_err().to_string();
+    assert!(e.contains("a connector has a face plate or a mating surface, not both"), "{e}");
+    assert_eq!(s.doc.to_json(), before);
+    // Nor by an edit of a type with a face plate, nor a redefine giving both.
+    run(&mut s, "frame.end_plate", json!({"faces": [top], "face_plate": face_plate, "name": "Plates"}));
+    let mating = json!({"slot": "0 mm", "hole_top": "0 mm", "hole_bottom": "0 mm"});
+    for (cmd, p) in [
+        ("timeline.edit", json!({"feature": "Plates", "set": {"mating": mating}})),
+        ("timeline.redefine", json!({"feature": "Plates", "command": "frame.end_plate", "params": both})),
+    ] {
+        let before = s.doc.to_json();
+        let e = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(e.contains("a face plate or a mating surface, not both"), "{cmd}: {e}");
+        assert_eq!(s.doc.to_json(), before, "{cmd}");
+    }
+}
+
+/// A face plate with `"mating": null` (what the editor sends once Face Plate unticks the Mating
+/// Surface) is taken: a face plate, no Mating Surface.
+#[test]
+fn end_plate_face_plate_with_mating_null_is_accepted() {
+    let mut s = capped_post(tube());
+    let top = face_pick(&s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    let face_plate = json!({"x0": -40, "x1": 40, "y0": -40, "y1": 40, "thickness": 8});
+    run(&mut s, "frame.end_plate", json!({"faces": [top], "face_plate": face_plate, "mating": null, "name": "Plates"}));
+    assert_eq!(mating_of(&s, "Plates"), None);
+    assert!(rel(measured(&mut s, "EP-1.1 FP").1, 80.0 * 80.0 * 8.0) < 0.1, "the face plate is built");
+}
+
+/// Three ends of `EP-1` (Plates) on two tube posts, 12 thick with an M12 hole, the second plate
+/// renamed.
+fn three_end_plates() -> Session {
+    let mut s = two_posts(tube());
+    let top = face_pick(&s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    let bottom = face_pick(&s, "Post", [18.5, 0.0, 0.0], [0.0, 0.0, -1.0]);
+    let top2 = face_pick(&s, "Post2", [218.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    let p = json!({"faces": [top, bottom, top2], "name": "Plates", "plate": end_plate_80(12.0), "holes": [{"x": 0, "y": 30}], "bolt": 12});
+    run(&mut s, "frame.end_plate", p);
+    run(&mut s, "body.rename", json!({"body": "EP-1.2", "name": "Brace plate"}));
+    s
+}
+
+#[test]
+fn end_plate_split_moves_ends_and_renames_in_one_undo() {
+    let mut s = three_end_plates();
+    let source = s.doc.features.iter().position(|f| f.name == "Plates").unwrap();
+    let was = s.doc.features[source].id;
+    let r = run(&mut s, "frame.end_plate.split", json!({"feature": "Plates", "ends": [2, 3]}));
+    assert_eq!((&r["mark"], &r["would_fail"]), (&json!("EP-2"), &json!([])), "{r}");
+    let id = r["feature"].as_u64().unwrap();
+    // The new type comes right after the one it was split from, with a copy of every type field.
+    assert_eq!(s.doc.feature_index(id), Some(source + 1));
+    let type_of = |s: &Session, id: u64| match s.doc.feature(id).unwrap().kind.clone() {
+        solidcraft_doc::FeatureKind::FrameEndPlate { mark, ends, plate, holes, bolt, slot, face, mating, direction, variant } => (
+            (mark, ends.iter().map(|e| e.number).collect::<Vec<_>>()),
+            format!("{variant:?} {plate:?} {holes:?} {bolt:?} {slot:?} {face:?} {mating:?} {direction:?}"),
+        ),
+        k => panic!("{k:?}"),
+    };
+    let (old, new) = (type_of(&s, was), type_of(&s, id));
+    assert_eq!((old.0, new.0), (("EP-1".to_string(), vec![1]), ("EP-2".to_string(), vec![2, 3])));
+    assert_eq!(old.1, new.1);
+    // The moved plates take the new mark; a renamed one keeps its name. Each is 12 thick with a
+    // Ø14 hole.
+    assert_eq!(plate_names(&mut s), ["EP-1.1", "Brace plate", "EP-2.3"]);
+    assert!(rel(measured(&mut s, "EP-2.3").1, (80.0 * 80.0 - PI * 7.0 * 7.0) * 12.0) < 1e-6);
+    // One undo step puts it back.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(plate_names(&mut s), ["EP-1.1", "Brace plate", "EP-1.3"]);
+    assert_eq!(s.doc.features.iter().filter(|f| matches!(f.kind, solidcraft_doc::FeatureKind::FrameEndPlate { .. })).count(), 1);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(plate_names(&mut s), ["EP-1.1", "Brace plate", "EP-2.3"]);
+    // A later feature that used a moved plate's old name is reported, as an edit reports it.
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "solid.move", json!({"bodies": ["EP-1.3"], "translate": [0, 0, 10], "name": "Lift"}));
+    let r = run(&mut s, "frame.end_plate.split", json!({"feature": "Plates", "ends": [3]}));
+    assert_eq!(r["would_fail"], json!(["Lift"]), "{r}");
+}
+
+#[test]
+fn end_plate_split_refuses_no_ends_every_end_and_unknown_numbers() {
+    let mut s = three_end_plates();
+    for (p, why) in [
+        (json!({"feature": "Plates", "ends": []}), "name the ends"),
+        (json!({"feature": "Plates", "ends": [1, 2, 3]}), "every end"),
+        (json!({"feature": "Plates", "ends": [3, 1, 2, 3]}), "every end"),
+        (json!({"feature": "Plates", "ends": [7]}), "no end 7"),
+        (json!({"feature": "Post member", "ends": [1]}), "not an Endplate Connector"),
+    ] {
+        let before = s.doc.to_json();
+        let e = s.execute("frame.end_plate.split", &p).unwrap_err().to_string();
+        assert!(e.contains(why), "{p}: {e}");
+        assert_eq!(s.doc.to_json(), before, "{p}");
+    }
+}
+
+#[test]
+fn end_plate_mating_hostile_params_never_panic() {
+    let mut s = capped_post(tube());
+    let top = face_pick(&s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    let bad = [
+        json!("yes"),
+        json!({"bogus": 1}),
+        json!({"hole": "NaN"}),
+        json!({"hole": -5}),
+        json!({"hole": 0}),
+        json!({"hole": "1e308 mm"}),
+        json!({"hole": [1]}),
+        json!({"slot": -1}),
+        json!({"slot": 1e308}),
+        json!({"hole_top": "wide"}),
+        json!({"hole_top": -1}),
+        json!({"hole_bottom": "1e9 mm"}),
+    ];
+    for m in bad {
+        let p = json!({"faces": [top], "mating": m});
+        let before = s.doc.to_json();
+        match s.execute("frame.end_plate", &p) {
+            Err(crate::EngineError::Internal(..)) | Ok(_) => panic!("{p} should be refused, not panic or pass"),
+            Err(_) => {}
+        }
+        assert_eq!(s.doc.to_json(), before, "{p} changed the design");
+    }
+    // Nothing behind the post's plate: an info line, no holes, no error.
+    run(&mut s, "frame.end_plate", json!({"faces": [top], "mating": {"hole": 18}, "name": "Plates"}));
+    let r = run(&mut s, "frame.end_plate.inspect", json!({"feature": "Plates"}));
+    let nothing = r["checks"].as_array().unwrap().iter().find(|c| c["text"] == "EP-1.1: nothing behind this plate");
+    assert_eq!(nothing.map(|c| &c["level"]), Some(&json!("info")), "{r}");
+    for p in [
+        json!({}),
+        json!({"feature": "Plates"}),
+        json!({"feature": "Plates", "ends": [-1]}),
+        json!({"feature": "Plates", "ends": [1e308]}),
+        json!({"feature": "Plates", "ends": "all"}),
+        json!({"feature": "Plates", "ends": vec![1; 300]}),
+        json!({"feature": "Plates", "ends": [1], "bogus": 1}),
+        json!({"feature": 1e308, "ends": [1]}),
+    ] {
+        let before = s.doc.to_json();
+        match s.execute("frame.end_plate.split", &p) {
+            Err(crate::EngineError::Internal(..)) | Ok(_) => panic!("{p} should be refused, not panic or pass"),
+            Err(_) => {}
+        }
+        assert_eq!(s.doc.to_json(), before, "{p} changed the design");
     }
 }

@@ -188,6 +188,61 @@ Detached pieces exclude the sibling's material from selection and automatic
 Fill Hole. Use **New cap** to close a qualifying rim. Refined Unweld is a
 desktop tool and requires one complete native edge per logical seam side.
 
+### Symmetry
+
+**Symmetry** in the Edit Form panel turns on a mirror about the Form's own YZ,
+XZ or XY plane when the cage is already mirror-symmetric about it. While it is
+on, a moved point carries its partner, points on the plane stay on it, and a
+mirrored face or free edge extrudes with its partner.
+
+**Make symmetric…** sets up the mirror on a cage that is not symmetric yet,
+about one of the Form's own planes, a named origin or construction plane, or a
+planar CAD face picked in the view. Choose the side that keeps its shape
+(**Positive side** is the side the plane's normal points to) or **Average of
+both**. Points pair by the cage layout, not by distance, so a side that was
+pulled far out still finds its counterpart. The other side becomes the mirror
+image, points paired with themselves move onto the plane, creases follow, and
+symmetry stays on through later edits, Finish and reopening. A point of the kept
+side that strayed onto the plane or across it is put back beside its neighbours.
+Both sides must have the same layout, and the plane must lie between them: when
+it cuts into the kept side, move the plane or keep the other side. The symmetry
+row shows a plane other than the Form's own three as **Other plane**.
+
+Make symmetric works on an unrefined Form without Match or Form Surface, and
+Apply is one Undo step.
+
+### Freeze
+
+**Freeze** in the Edit Form panel freezes the selected points; a selected edge
+or face freezes its points. Frozen points are drawn in their own colour and keep
+their place while you shape the rest: drags, numeric moves and Flatten or
+Straighten move only the other selected points, and soft selection holds them
+like the rim of a Form Surface. On a refined Form, a frozen point that a moved
+coarser point would carry along is held where it is. Freezing holds control
+points, not the surface: the surface through a frozen point still follows its
+free neighbours, and an edit that adds faces at a frozen point keeps the point
+but changes the surface there.
+
+A tool that would move or remove a frozen point, such as Delete of its face, a
+Weld that merges it, Make symmetric where it has to move it or a dimension
+change, is refused and names the point. Tools that leave it in place keep it
+frozen, also when they renumber the points: Delete of another face, Extrude,
+Insert Edge and Bridge. Thicken cannot move a frozen point, because it leaves
+the points of the sheet where they are and builds the second skin from new ones.
+Make symmetric also freezes the mirror partners of the frozen points. Unweld
+keeps each frozen point in the part it lands in, and a point on the cut stays
+frozen on both sides. Weld refuses another Form that has frozen points; unfreeze
+them there first. Refine adds a finer level; the frozen points keep their place
+on the coarser level, and the surface does not change.
+
+Moving or scaling the whole Form, by Place or by moving all its points, takes
+frozen points along, and so does a support that Match or a Form Surface follows
+when it changes. With symmetry on, a point and its mirror partner freeze and
+unfreeze together. **Unfreeze** and **Unfreeze all** free them again. Each
+change is one Undo step, and the frozen points are saved with the Form. Freezing
+a point of a Form Pipe stops it from following its path, like any other
+sculpting.
+
 ## Geometry and source references
 
 Local refinement retains logical leaf identities and sparse details over
@@ -288,6 +343,8 @@ file pickers; their host UI supplies file paths. Useful entry points are:
 | `form.prototype.refine` | Add local hierarchical leaves |
 | `form.prototype.insert_edge`, `form.prototype.insert_points`, `form.prototype.insert_loop` | Insert topology |
 | `form.prototype.match` | Associate an opening with CAD support |
+| `form.prototype.symmetry`, `form.prototype.make_symmetric` | Mirror about the Form's planes, or make a cage symmetric about any plane |
+| `form.prototype.freeze` | Freeze or unfreeze points so that edits leave them where they are |
 | `form.surface`, `form.pipe` | Start source-driven Forms |
 | `form.prototype.commit`, `form.prototype.close` | Finish or discard editing |
 | `form.prototype.finish_options` | Stage the CAD tolerance and output operation |
@@ -305,6 +362,9 @@ an active Form for export does not finish or mutate the live editor.
 
 ## Known gaps and review boundaries
 
+- With symmetry on, Insert Point, Bridge, Weld, Unweld, refined Erase and Fill,
+  Collapse, New cap, derived caps, trim walls and Form Surface stay unavailable.
+  Make symmetric does not add or remove points.
 - Some topology operations require a base cage. Shift extrusion also supports
   trimmed boundary edges, mirrored free boundary edges and matched faces.
   Extrusion retains the matched opening; a candidate that fails the requested

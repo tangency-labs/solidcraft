@@ -13,15 +13,16 @@ use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
 
-use cad_values::{Seg2, Vec2};
+use cad_values::{Seg2, Vec2, Vec3};
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::dimension::{Dimension, DimensionKind, LabelKind, Resolved, ResolvedTolerance, TextPlace};
+use solidcraft_doc::drawing::flat_ref::FlatRef;
 use solidcraft_doc::drawing::line_maths::{LineCoords, covers, side_of, spread_along};
 use solidcraft_doc::drawing::measure::LinearDirection;
 use solidcraft_geom::drawing_break::BreakMap;
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::gdt::Standard;
-use solidcraft_geom::paper::annotate::{ArrowShape, Terminator};
+use solidcraft_geom::paper::annotate::{ArrowShape, DOT_PER_LINE_WIDTH, EndStyle, Terminator};
 use solidcraft_geom::paper::line::{LineGroup, LineKind};
 use solidcraft_geom::paper::text::{Font, TextRun};
 use solidcraft_geom::paper::{Group, Item, ObjectKind};
@@ -57,10 +58,26 @@ impl TextDirection {
         DimSizes { above: matches!(self, TextDirection::Aligned), ..SIZES }
     }
 }
-/// A filled arrowhead, its line stopped at its base by [`stop_at_base`]: a note's leader ends in it too.
+/// The text height `dimension`'s text is set at on paper: its own override when it sets one, else
+/// the drawing's ([`solidcraft_doc::drawing::Dimension::text_height`]).
+pub(crate) fn text_height_mm(drawing: &Drawing, dimension: &Dimension) -> f64 {
+    dimension.text_height.unwrap_or(drawing.text_height)
+}
+
+/// A filled arrowhead, its line stopped at its base by [`stop_at_base`]: what a drawing's lines end
+/// in unless it chooses another style ([`terminator`]).
 pub(crate) const ARROW: Terminator = Terminator::Arrow { shape: ArrowShape::Filled, length_mm: SIZES.arrow, angle: PI / 9.0 };
 /// [`ARROW`]'s length from tip to base, in paper millimetres.
 pub(crate) const ARROW_LEN_MM: f64 = SIZES.arrow;
+
+/// What a dimension line or a leader `line_mm` wide ends in for `style`: an arrowhead of
+/// [`ARROW`]'s size, an oblique stroke as long, or a dot or an open circle [`DOT_PER_LINE_WIDTH`]
+/// line widths across. The layout doesn't change with it: the text and the arrows' sides are where a
+/// filled arrowhead puts them.
+pub(crate) fn terminator(style: EndStyle, line_mm: f64) -> Terminator {
+    let Terminator::Arrow { length_mm, angle, .. } = ARROW else { return ARROW };
+    style.terminator(length_mm, angle, DOT_PER_LINE_WIDTH * line_mm)
+}
 /// The gap between a text and the line beside it: a dimension's, a note's leader's and a balloon's circle's.
 pub(crate) const GAP_MM: f64 = SIZES.gap;
 /// The height of a dimension's capitals, and a note's unless it sets its own.
@@ -80,13 +97,16 @@ const LIMIT_PREFIX_GAP_MM: f64 = 0.4;
 /// How close two points of a layout are when they are one point.
 const SAME_POINT_MM: f64 = 1e-6;
 /// How far apart a baseline set's dimension lines stand on paper: room for a 3.5 mm text and its
-/// gaps. Until the drafting profile (#4896, W09d) gives it.
+/// gaps. Until the drafting profile (#4896, W09d) gives it a rule of its own, a set's spacing
+/// follows its dimension's text height ([`stack_mm_for`]).
 const STACK_MM: f64 = 7.0;
+/// A baseline set's line spacing and an ordinate set's nearest stand-off at `text_height_mm`:
+/// [`STACK_MM`], room for a 3.5 mm text and its gaps, scaled with the text height.
+pub(crate) fn stack_mm_for(text_height_mm: f64) -> f64 {
+    STACK_MM * text_height_mm / TEXT_MM
+}
 /// How far short of the common line an ordinate leader whose number was moved turns towards it.
 const JOG_MM: f64 = 2.0;
-/// The minimum offset when moving a dimension set in to fit, equal to the spacing between
-/// rows of dimensions ([`STACK_MM`]).
-pub(crate) const NEAREST_SET_MM: f64 = STACK_MM;
 /// The nearest an ordinate set's line ever stands to its view's outline, whatever its offset: a gap
 /// off the outline where its leaders start, room for a moved number's [`JOG_MM`], and a gap's length
 /// of leader before it, so no leader ends where it starts or runs back towards its point.
@@ -115,7 +135,34 @@ struct Piece {
     frame: DimFrame,
     /// Where the layout puts its text, from the frame's own origin.
     at: DimText,
+    /// Optional projected segments for linear extension lines to start from (nearest point on the
+    /// segment + gap) instead of the measured points.
+    reach: [Option<(Vec2, Vec2)>; 2],
+    /// Whether the layout gives the arrow at its second end first: a line runs right or up whichever
+    /// of its points comes first, and an angle's arc anticlockwise whichever of its lines does.
+    swapped: bool,
     text: Text,
+}
+
+/// Which end of a dimension line an arrow is at, by what the dimension measures and not by where it
+/// is drawn: the first is at the first thing it names (a baseline set's origin, the link's earlier
+/// point in a chain), and on a radius or a diameter at the rim nearest its text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LineEnd {
+    First,
+    Second,
+}
+
+impl LineEnd {
+    /// This end's of `styles`, the first end's and the second's.
+    fn of(self, styles: [EndStyle; 2]) -> EndStyle {
+        let [first, second] = styles;
+        match self {
+            LineEnd::First => first,
+            LineEnd::Second => second,
+        }
+    }
 }
 
 /// A text set once and measured, upright from the sheet's origin, for a layout to place
@@ -135,8 +182,19 @@ impl Text {
     /// `text` in the drawing's `lettering`, its capitals `cap_mm` high, its lines standing by
     /// `style`'s alignment in a box that starts at 0 along the baseline.
     pub(crate) fn set(text: Option<&str>, cap_mm: f64, lettering: &PaperFonts, style: &TextStyle) -> Text {
+        Text::set_within(text, cap_mm, None, lettering, style)
+    }
+
+    /// [`Text::set`], its lines broken between words to stand at most `wrap_mm` wide when given (a
+    /// word wider than that stands on a line of its own), as a title block's cell breaks them; its
+    /// own line breaks stay either way.
+    pub(crate) fn set_within(text: Option<&str>, cap_mm: f64, wrap_mm: Option<f64>, lettering: &PaperFonts, style: &TextStyle) -> Text {
         let unset = |why, pending| Text { runs: Vec::new(), fonts: Vec::new(), half: Vec2::new(0.0, cap_mm * 0.5), why, pending };
-        match text.map(|text| Outcome::from(lettering.text(text, Vec2::ZERO, cap_mm, 0.0, style))) {
+        let laid = |text: &str| match wrap_mm {
+            None => lettering.text(text, Vec2::ZERO, cap_mm, 0.0, style),
+            Some(width) => lettering.lines(text, cap_mm, Some(width), style).and_then(|lines| lines.set(Vec2::ZERO, 0.0)),
+        };
+        match text.map(|text| Outcome::from(laid(text))) {
             None | Some(Outcome::Set(None)) => unset(None, false),
             Some(Outcome::Pending) => unset(None, true),
             Some(Outcome::Refused(why)) => unset(Some(why), false),
@@ -173,10 +231,12 @@ pub enum LineRole {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Layout {
     pub lines: Vec<(LineRole, Vec<Vec2>)>,
-    /// Painted dimension lines after arrowhead trimming, in the same local coordinates.
+    /// Painted dimension lines after trimming for arrows and angular text, in the same local coordinates.
     pub painted_dimension_lines: Vec<Vec<Vec2>>,
     /// Each arrowhead's tip and the unit direction it points in.
     pub arrows: Vec<(Vec2, Vec2)>,
+    /// The end each of a dimension's `arrows` is at, in their order. Empty for a note's.
+    pub arrow_ends: Vec<LineEnd>,
     /// Each set text's box: its lines' height and measured width, as the arrows fit by, its corners
     /// in reading order: start and end on the line's side, then end and start on the far side. A
     /// text that isn't set has none.
@@ -189,6 +249,8 @@ pub struct Layout {
 struct Drawn {
     /// Its view's turn, which what is laid out on the view's own axes is kept through.
     turn: Turn,
+    /// The capitals its texts are set at, in paper millimetres.
+    text_mm: f64,
     lines: Vec<Vec<Vec2>>,
     /// Each one's tip and the unit direction it points in.
     arrows: Vec<(Vec2, Vec2)>,
@@ -220,15 +282,18 @@ impl Drawn {
         if !text.runs.is_empty() {
             self.laid.text_boxes.push(text_box(centre, dir, text.half));
         }
-        self.texts.extend(placed(text.runs, text.half, TEXT_MM, centre, dir));
+        self.texts.extend(placed(text.runs, text.half, self.text_mm, centre, dir));
         self.fonts.extend(text.fonts);
         self.why = self.why.take().or(text.why);
         self.pending |= text.pending;
     }
 
-    /// `arrows`, each its tip and the unit direction it points in.
-    fn arrows(&mut self, arrows: Vec<(Vec2, Vec2)>) {
+    /// `arrows`, each its tip and the unit direction it points in, the first at the dimension line's
+    /// first end unless they are `swapped` ([`Piece::swapped`]).
+    fn arrows(&mut self, arrows: Vec<(Vec2, Vec2)>, swapped: bool) {
         let turn = self.turn;
+        let ends = if swapped { [LineEnd::Second, LineEnd::First] } else { [LineEnd::First, LineEnd::Second] };
+        self.laid.arrow_ends.extend(arrows.iter().zip(ends).map(|(_, end)| end));
         self.arrows.extend(arrows.into_iter().map(|(tip, dir)| (turn.on(tip), turn.on(dir))));
     }
 }
@@ -247,10 +312,11 @@ pub struct OnPaper {
 }
 
 /// `dimension`, read as `resolved`, on the view through `frame` (centred on the view, drawn turned by
-/// `rotation` degrees, [`solidcraft_doc::drawing::view::ResolvedView::drawn`]), its lines in `group` and
-/// its text in the drawing's `lettering`: its group, or `None` when what it measures has no place to
-/// draw on the view: it wasn't found again, or it is a single point there. It is laid out on the view's
-/// own axes, as its offset and its text's place are saved, then turned with the view about its centre.
+/// `rotation` degrees, [`solidcraft_doc::drawing::view::ResolvedView::drawn`]), its lines in `group`
+/// ending in `ends` (its first end's style and its second's, [`LineEnd`]) and its text in the drawing's
+/// `lettering`: its group, or `None` when what it measures has no place to draw on the view: it wasn't
+/// found again, or it is a single point there. It is laid out on the view's own axes, as its offset and
+/// its text's place are saved, then turned with the view about its centre.
 /// An ordinate set keeps clear of what the view draws, `shape`.
 pub fn paper_group(
     dimension: &Dimension,
@@ -259,44 +325,72 @@ pub fn paper_group(
     rotation: f64,
     breaks: Option<&BreakMap>,
     group: LineGroup,
+    ends: [EndStyle; 2],
     text_direction: TextDirection,
     lettering: &PaperFonts,
     shape: ViewShape<'_>,
+    text_height_mm: f64,
 ) -> Option<OnPaper> {
     let line_mm = LineKind::Thin.width_mm(group);
     let turn = Turn::of(rotation);
     let on = anchor_points(resolved, frame, turn, breaks)?;
-    let set = |text: Option<&str>| Text::set(text, TEXT_MM, lettering, &TextStyle::default());
+    let reach = match &dimension.kind {
+        DimensionKind::FlatDistance { a, b, direction, .. } => flat_reach(&on, [a, b], *direction, shape, turn),
+        _ => reach_segments(resolved, frame, turn, breaks),
+    };
+    let set = |text: Option<&str>| Text::set(text, text_height_mm, lettering, &TextStyle::default());
     let sizes = text_direction.sizes();
     // Unidirectional text stays horizontal on the sheet even on a rotated view, so non-ordinate
     // pieces are rotated onto paper axes before laying out the line break around the horizontal box.
     let in_paper = !sizes.above && !matches!(dimension.kind, DimensionKind::Ordinate { .. });
-    let mut drawn = Drawn { turn: if in_paper { Turn::default() } else { turn }, ..Drawn::default() };
+    let mut drawn = Drawn { turn: if in_paper { Turn::default() } else { turn }, text_mm: text_height_mm, ..Drawn::default() };
     if let DimensionKind::Ordinate { direction, .. } = &dimension.kind {
         let outline = Outline::of(shape, turn);
-        ordinate(&on, *direction, dimension.offset_mm, resolved, &outline, &set, &mut drawn)?;
+        ordinate(&on, *direction, dimension.offset_mm, resolved, &outline, &set, stack_mm_for(text_height_mm), &mut drawn)?;
     } else {
-        for piece in pieces(dimension, resolved, &on, &set, lettering)? {
+        for piece in pieces(dimension, resolved, &on, reach, &set, lettering, text_height_mm)? {
             let piece = if in_paper { turn_piece(turn, rotation, piece) } else { piece };
-            let layout = dim_layout_sized(&piece.frame, piece.at, &sizes, piece.text.half, [None, None]);
+            let swapped = piece.swapped;
+            let layout = dim_layout_sized(&piece.frame, piece.at, &sizes, piece.text.half, piece.reach);
             drawn.text(piece.text, layout.text, layout.text_dir);
             for (i, line) in layout.lines.into_iter().enumerate() {
                 drawn.line(if i < layout.extensions { LineRole::Extension } else { LineRole::Dimension }, line);
             }
-            drawn.arrows(layout.arrows);
+            drawn.arrows(layout.arrows, swapped);
         }
     }
     let Drawn { mut lines, arrows, texts, fonts, why, pending, mut laid, .. } = drawn;
     laid.arrows.clone_from(&arrows);
-    for (tip, dir) in &arrows {
-        lines.iter_mut().for_each(|line| stop_at_base(line, *tip, *dir));
+    let mut marks = Vec::new();
+    for ((tip, dir), end) in arrows.iter().zip(&laid.arrow_ends) {
+        let (mark, stop) = terminator(end.of(ends), line_mm).place(*tip, *tip - *dir, line_mm).ok()?;
+        let back = tip.dist(stop);
+        lines.iter_mut().for_each(|line| stop_at_base(line, *tip, *dir, back));
+        marks.extend(mark);
     }
-    laid.painted_dimension_lines =
-        laid.lines.iter().zip(&lines).filter(|((role, _), _)| *role == LineRole::Dimension).map(|(_, line)| line.clone()).collect();
-    let mut items: Vec<Item> = lines.iter().filter_map(|line| stroke(line, line_mm)).collect();
-    for (tip, dir) in &arrows {
-        items.extend(ARROW.place(*tip, *tip - *dir, line_mm).ok()?.0);
+    // Keep an angle's complete arc for inspection and dragging. Break only the printed
+    // strokes, including a run-on beyond either arrow, at the final, turned text box.
+    let angular_text = match dimension.kind {
+        DimensionKind::Angle { .. } | DimensionKind::Cone { .. } => laid.text_boxes.first().copied(),
+        _ => None,
+    };
+    let mut items = Vec::new();
+    for ((role, _), line) in laid.lines.iter().zip(lines) {
+        let mut paint = |run: Vec<Vec2>| {
+            items.extend(stroke(&run, line_mm));
+            if *role == LineRole::Dimension {
+                laid.painted_dimension_lines.push(run);
+            }
+        };
+        if let Some(rect) = angular_text {
+            for run in cad_geom::vec_geom::polyline_outside_rect(&line, rect, GAP_MM + line_mm * 0.5) {
+                paint(run);
+            }
+        } else {
+            paint(line);
+        }
     }
+    items.extend(marks);
     items.extend(texts.into_iter().map(|mut item| {
         if let Item::Text(run) = &mut item {
             run.compact_clusters();
@@ -306,21 +400,48 @@ pub fn paper_group(
     Some(OnPaper { group: Group { object: dimension.id, kind: ObjectKind::Dimension, items }, fonts, why, pending, layout: laid })
 }
 
+/// Maps one 3D point in the design's frame onto the view's own 2D axes, applying any view breaks.
+fn point_on_view(point: Vec3, frame: &ViewFrame, turn: Turn, breaks: Option<&BreakMap>) -> Option<Vec2> {
+    let paper = frame.to_paper(point);
+    let shown = match breaks {
+        Some(map) => solidcraft_feature_drawing::view_break::paper_point(frame, map, paper).ok()??,
+        None => paper,
+    };
+    Some(turn.back(shown))
+}
+
 /// Measurements and text come from the original model. Only their anchors move on paper.
 /// A point removed by a cut has no position where an extension line could attach.
 fn anchor_points(resolved: &Resolved, frame: &ViewFrame, turn: Turn, breaks: Option<&BreakMap>) -> Option<Vec<Vec2>> {
-    resolved
-        .points
+    resolved.points.iter().map(|p| point_on_view(*p, frame, turn, breaks)).collect()
+}
+
+/// Where a flat pattern dimension's extension lines start from: for an end on a bend line, the
+/// stretch across the measuring direction through it that the flat's outline spans, so its
+/// extension line starts a gap past the outline as an edge's does, never drawn across the flat
+/// from the bend line inside it. A hole's or an edge's end starts from its point as before.
+fn flat_reach(on: &[Vec2], refs: [&FlatRef; 2], direction: LinearDirection, shape: ViewShape<'_>, turn: Turn) -> [Option<(Vec2, Vec2)>; 2] {
+    let (Some(&a), Some(&b)) = (on.first(), on.get(1)) else { return [None, None] };
+    let Some(coords) = LineCoords::forward(direction, b - a) else { return [None, None] };
+    let lines: Vec<[Vec2; 2]> = Outline::of(shape, turn)
+        .lines
         .iter()
-        .map(|p| {
-            let paper = frame.to_paper(*p);
-            let shown = match breaks {
-                Some(map) => solidcraft_feature_drawing::view_break::paper_point(frame, map, paper).ok()??,
-                None => paper,
-            };
-            Some(turn.back(shown))
+        .filter_map(|seg| match seg {
+            Seg2::Line { a, b } => Some([*a, *b]),
+            _ => None,
         })
-        .collect()
+        .collect();
+    let reach = |r: &FlatRef, p: Vec2| match r {
+        FlatRef::Bend { .. } => cad_geom::vec_geom::span_through(&lines, p, coords.normal).map(|[s, e]| (s, e)),
+        _ => None,
+    };
+    [reach(refs[0], a), reach(refs[1], b)]
+}
+
+/// Maps optional 3D edge-on reach segments onto the view's own 2D axes; a segment clipped by a view
+/// break falls back to `None` rather than failing the dimension.
+fn reach_segments(resolved: &Resolved, frame: &ViewFrame, turn: Turn, breaks: Option<&BreakMap>) -> [Option<(Vec2, Vec2)>; 2] {
+    resolved.reach.map(|seg| seg.and_then(|[a, b]| Some((point_on_view(a, frame, turn, breaks)?, point_on_view(b, frame, turn, breaks)?))))
 }
 
 /// The box of a text `half` in size centred on `centre` and running along `dir`, its corners as
@@ -338,26 +459,29 @@ pub(crate) fn placed(runs: Vec<TextRun>, half: Vec2, cap_mm: f64, centre: Vec2, 
     runs.into_iter().map(move |run| Item::Text(TextRun { origin: start + dir * run.origin.x + up * run.origin.y, angle: dir.angle(), ..run }))
 }
 
-/// Sets a dimension's text, laying out stacked ISO 129-1 deviations or limits when present.
-fn set_dimension_text(resolved: &Resolved, lettering: &PaperFonts) -> Text {
+/// Sets a dimension's text at `cap_mm` (the drawing's or the dimension's text height), laying out
+/// stacked ISO 129-1 deviations or limits when present.
+fn set_dimension_text(resolved: &Resolved, lettering: &PaperFonts, cap_mm: f64) -> Text {
     if resolved.text.is_none() {
-        return Text::set(None, TEXT_MM, lettering, &TextStyle::default());
+        return Text::set(None, cap_mm, lettering, &TextStyle::default());
     }
     match &resolved.tolerance {
-        None | Some(ResolvedTolerance::Inline(_)) => Text::set(resolved.text.as_deref(), TEXT_MM, lettering, &TextStyle::default()),
-        Some(ResolvedTolerance::Stacked { before, upper, lower, after }) => set_stacked(before, upper, lower, after, false, lettering),
-        Some(ResolvedTolerance::Limits { before, upper, lower, after }) => set_stacked(before, upper, lower, after, true, lettering),
+        None | Some(ResolvedTolerance::Inline(_)) => Text::set(resolved.text.as_deref(), cap_mm, lettering, &TextStyle::default()),
+        Some(ResolvedTolerance::Stacked { before, upper, lower, after }) => set_stacked(before, upper, lower, after, false, lettering, cap_mm),
+        Some(ResolvedTolerance::Limits { before, upper, lower, after }) => set_stacked(before, upper, lower, after, true, lettering, cap_mm),
     }
 }
 
-fn set_stacked(before: &str, upper: &str, lower: &str, after: &str, right_align_stack: bool, lettering: &PaperFonts) -> Text {
-    let stack_h = TOL_MM + STACK_GAP_MM + TOL_MM;
-    let total_h = stack_h.max(TEXT_MM);
+fn set_stacked(before: &str, upper: &str, lower: &str, after: &str, right_align_stack: bool, lettering: &PaperFonts, cap_mm: f64) -> Text {
+    // The stacked lines sit one ISO 3098 step below the main text, scaled with its height.
+    let tol_mm = TOL_MM * cap_mm / TEXT_MM;
+    let stack_h = tol_mm + STACK_GAP_MM + tol_mm;
+    let total_h = stack_h.max(cap_mm);
     let empty_part = || Text { runs: Vec::new(), fonts: Vec::new(), half: Vec2::ZERO, why: None, pending: false };
-    let before_t = if before.is_empty() { empty_part() } else { Text::set(Some(before), TEXT_MM, lettering, &TextStyle::default()) };
-    let upper_t = Text::set(Some(upper), TOL_MM, lettering, &TextStyle::default());
-    let lower_t = Text::set(Some(lower), TOL_MM, lettering, &TextStyle::default());
-    let after_t = if after.is_empty() { empty_part() } else { Text::set(Some(after), TEXT_MM, lettering, &TextStyle::default()) };
+    let before_t = if before.is_empty() { empty_part() } else { Text::set(Some(before), cap_mm, lettering, &TextStyle::default()) };
+    let upper_t = Text::set(Some(upper), tol_mm, lettering, &TextStyle::default());
+    let lower_t = Text::set(Some(lower), tol_mm, lettering, &TextStyle::default());
+    let after_t = if after.is_empty() { empty_part() } else { Text::set(Some(after), cap_mm, lettering, &TextStyle::default()) };
 
     if before_t.pending || upper_t.pending || lower_t.pending || after_t.pending {
         return Text { runs: Vec::new(), fonts: Vec::new(), half: Vec2::new(0.0, total_h * 0.5), why: None, pending: true };
@@ -386,9 +510,9 @@ fn set_stacked(before: &str, upper: &str, lower: &str, after: &str, right_align_
     let lower_x = if right_align_stack { stack_x + (stack_w - lower_w) } else { stack_x };
     let after_x = stack_x + stack_w + gap_after;
 
-    let lower_y = TEXT_MM - total_h;
-    let upper_y = TEXT_MM - total_h + TOL_MM + STACK_GAP_MM;
-    let main_y = -(total_h - TEXT_MM) * 0.5;
+    let lower_y = cap_mm - total_h;
+    let upper_y = cap_mm - total_h + tol_mm + STACK_GAP_MM;
+    let main_y = -(total_h - cap_mm) * 0.5;
 
     let mut runs = Vec::with_capacity(before_t.runs.len() + upper_t.runs.len() + lower_t.runs.len() + after_t.runs.len());
     let shift = |part_runs: Vec<TextRun>, dx: f64, dy: f64, out: &mut Vec<TextRun>| {
@@ -423,18 +547,38 @@ fn merge_fonts(groups: impl IntoIterator<Item = Vec<Font>>) -> Vec<Font> {
 }
 
 /// What `dimension` lays out, from what it measures on paper (`on`, as [`Resolved::points`] orders
-/// them), each text set by `set`.
+/// them), each text set by `set`, at `cap_mm` where a stacked tolerance's lines step down from it.
 fn pieces(
     dimension: &Dimension,
     resolved: &Resolved,
     on: &[Vec2],
+    reach: [Option<(Vec2, Vec2)>; 2],
     set: &impl Fn(Option<&str>) -> Text,
     lettering: &PaperFonts,
+    cap_mm: f64,
 ) -> Option<Vec<Piece>> {
     let (offset, place) = (dimension.offset_mm, &dimension.text);
-    let text = || set_dimension_text(resolved, lettering);
+    let text = || set_dimension_text(resolved, lettering, cap_mm);
     match (&dimension.kind, on) {
-        (DimensionKind::Linear { direction, .. } | DimensionKind::Length { direction, .. }, &[a, b]) => {
+        (DimensionKind::Linear { direction, .. }, &[a, b]) => {
+            let coords = LineCoords::forward(*direction, b - a)?;
+            // Only reach along a rim projected square to the measurement direction, so each
+            // extension line stays colinear with the measured point and starts a gap past the outer
+            // rim.
+            let reach = reach.map(|seg| {
+                seg.filter(|&(r0, r1)| {
+                    let len = r0.dist(r1);
+                    len > EPS && coords.along(r1 - r0).abs() <= 1e-5 * len
+                })
+            });
+            Some(vec![Piece { reach, ..linear(a, b, coords, offset, place, text()) }])
+        }
+        // A flat's bend line is reached past the flat's outline ([`flat_reach`]).
+        (DimensionKind::FlatDistance { direction, .. }, &[a, b]) => {
+            let coords = LineCoords::forward(*direction, b - a)?;
+            Some(vec![Piece { reach, ..linear(a, b, coords, offset, place, text()) }])
+        }
+        (DimensionKind::Length { direction, .. } | DimensionKind::FlatLength { direction, .. }, &[a, b]) => {
             let coords = LineCoords::forward(*direction, b - a)?;
             Some(vec![linear(a, b, coords, offset, place, text())])
         }
@@ -444,16 +588,18 @@ fn pieces(
         (DimensionKind::Cone { .. }, &[a0, a1, b0, b1]) => {
             Some(vec![angular([a0, a1], [b0, b1], (a1 - a0).dot(b1 - b0) < 0.0, offset, place, text())?])
         }
-        (DimensionKind::Radial { diameter, .. }, &[centre, start, mid, end]) => {
+        (DimensionKind::Radial { diameter, .. } | DimensionKind::FlatRadial { diameter, .. }, &[centre, start, mid, end]) => {
             Some(vec![radial(centre, [start, mid, end], *diameter, offset, place, text())?])
         }
         (DimensionKind::Chain { direction, .. }, points) => chain(points, *direction, offset, resolved, set),
-        (DimensionKind::Baseline { direction, .. }, points) => baseline(points, *direction, offset, resolved, set),
+        (DimensionKind::Baseline { direction, .. }, points) => baseline(points, *direction, offset, resolved, set, stack_mm_for(cap_mm)),
         // As a circle's or an arc's, on the arc of its contour it reads on.
         (DimensionKind::Sphere { .. }, &[centre, start, mid, end]) => {
             let diameter = resolved.label == Some(LabelKind::SphericalDiameter);
             Some(vec![radial(centre, [start, mid, end], diameter, offset, place, text())?])
         }
+        // The tube's circle on the view, as an arc's radius.
+        (DimensionKind::Torus { .. }, &[centre, start, mid, end]) => Some(vec![radial(centre, [start, mid, end], false, offset, place, text())?]),
         (DimensionKind::Cylinder { .. }, &[a0, a1, b0, b1]) => across([a0, a1], [b0, b1], LinearDirection::Aligned, offset, place, text()),
         (DimensionKind::Silhouettes { direction, .. } | DimensionKind::Faces { direction, .. }, &[a0, a1, b0, b1]) => {
             across([a0, a1], [b0, b1], *direction, offset, place, text())
@@ -517,6 +663,7 @@ pub(crate) fn dragged(
     lettering: &PaperFonts,
     shape: ViewShape<'_>,
     drag: Drag,
+    text_height_mm: f64,
 ) -> Result<(f64, TextPlace), NotDragged> {
     let sizes = text_direction.sizes();
     let turn = Turn::of(rotation);
@@ -528,11 +675,18 @@ pub(crate) fn dragged(
     let (offset, place) = (dimension.offset_mm, dimension.text);
     // The text's half size, which a linear one's lift above its line depends on.
     let half = || {
-        let text = set_dimension_text(resolved, lettering);
+        let text = set_dimension_text(resolved, lettering, text_height_mm);
         if text.pending { Err(NotDragged::TextWaits) } else { Ok(text.half) }
     };
     match (&dimension.kind, on.as_slice(), drag) {
-        (DimensionKind::Linear { direction, .. } | DimensionKind::Length { direction, .. }, &[a, b], _) => {
+        (
+            DimensionKind::Linear { direction, .. }
+            | DimensionKind::Length { direction, .. }
+            | DimensionKind::FlatDistance { direction, .. }
+            | DimensionKind::FlatLength { direction, .. },
+            &[a, b],
+            _,
+        ) => {
             let coords = LineCoords::forward(*direction, b - a).ok_or(NotDragged::NoPlace)?;
             linear_dragged(a, b, coords, place, &sizes, drag, &half)
         }
@@ -560,7 +714,11 @@ pub(crate) fn dragged(
             })
         }
         // Its text is the offset past the rim, towards its place.
-        (DimensionKind::Radial { .. } | DimensionKind::Sphere { .. }, &[centre, start, _, _], _) => Ok(match drag {
+        (
+            DimensionKind::Radial { .. } | DimensionKind::FlatRadial { .. } | DimensionKind::Sphere { .. } | DimensionKind::Torus { .. },
+            &[centre, start, _, _],
+            _,
+        ) => Ok(match drag {
             Drag::Text(p) => (p.dist(centre) - centre.dist(start), TextPlace::At([p.x, p.y])),
             Drag::Line(p) => (offset, TextPlace::At([p.x, p.y])),
         }),
@@ -665,7 +823,8 @@ fn turn_piece(turn: Turn, rotation: f64, piece: Piece) -> Piece {
         (_, DimText::At(v)) => DimText::At(turn.on(v)),
         (_, at) => at,
     };
-    Piece { frame, at, text: piece.text }
+    let reach = piece.reach.map(|seg| seg.map(|(a, b)| (turn.on(a), turn.on(b))));
+    Piece { frame, at, reach, ..piece }
 }
 
 /// A view's turn on paper about its centre, as its picture is turned
@@ -725,13 +884,14 @@ impl Turn {
 /// in the middle when it fits there, or else beyond an arrow ([`DimText::Across`]).
 fn linear(a: Vec2, b: Vec2, coords: LineCoords, across: f64, place: &TextPlace, text: Text) -> Piece {
     let at = at_of(place).map_or(DimText::Across(across), |at| DimText::At(Vec2::new(coords.along(at - (a + b) * 0.5), across)));
-    Piece { frame: DimFrame::Linear { p0: a, p1: b, dir: coords.unit }, at, text }
+    Piece { frame: DimFrame::Linear { p0: a, p1: b, dir: coords.unit }, at, reach: [None, None], swapped: coords.along(b - a) < 0.0, text }
 }
 
 /// A line from `a` to `b` along `coords`, `across` from their middle, with its text in the middle
 /// whether it fits there or not: a set's member, whose texts beside each other need a rule of their own.
 fn centred(a: Vec2, b: Vec2, coords: LineCoords, across: f64, text: Text) -> Piece {
-    Piece { frame: DimFrame::Linear { p0: a, p1: b, dir: coords.unit }, at: DimText::At(Vec2::new(0.0, across)), text }
+    let at = DimText::At(Vec2::new(0.0, across));
+    Piece { frame: DimFrame::Linear { p0: a, p1: b, dir: coords.unit }, at, reach: [None, None], swapped: coords.along(b - a) < 0.0, text }
 }
 
 /// A chain's members, each a line from one point to the next, all on one line `offset` from the
@@ -748,7 +908,7 @@ fn chain(points: &[Vec2], direction: LinearDirection, offset: f64, resolved: &Re
 }
 
 /// A baseline set's members, each a line from the origin (`points`' first) to one target, stacked
-/// [`STACK_MM`] apart, nearest target first, from `offset` past the outermost point on its side, so
+/// `stack_mm` apart, nearest target first, from `offset` past the outermost point on its side, so
 /// every line clears what it measures. Targets that read the same keep their order.
 fn baseline(
     points: &[Vec2],
@@ -756,6 +916,7 @@ fn baseline(
     offset: f64,
     resolved: &Resolved,
     set: &impl Fn(Option<&str>) -> Text,
+    stack_mm: f64,
 ) -> Option<Vec<Piece>> {
     let (origin, targets) = points.split_first()?;
     let coords = set_coords(points, direction)?;
@@ -766,7 +927,7 @@ fn baseline(
     nearest_first.sort_by(|a, b| value(*a).total_cmp(&value(*b)));
     let member = |(k, i): (usize, usize)| {
         let target = *targets.get(i)?;
-        let line = outer + offset + side * STACK_MM * k as f64;
+        let line = outer + offset + side * stack_mm * k as f64;
         let text = resolved.members.get(i).map(|m| m.text.as_str());
         Some(centred(*origin, target, coords, line - coords.across((*origin + target) * 0.5), set(text)))
     };
@@ -785,7 +946,7 @@ fn baseline(
 ///
 /// A set drawn so over another view of its sheet or off its paper (`outline`'s neighbours) goes where it
 /// keeps off them all: the same distance out on the other side, else nearer its own outline, a
-/// [`SET_STEP_MM`] at a time down to [`NEAREST_SET_MM`], on its side and then on the other. Where none
+/// [`SET_STEP_MM`] at a time down to the rows' spacing at its text height ([`stack_mm_for`]), on its side and then on the other. Where none
 /// does, it stays where it was, and Check Drawing lists it over the view it overlaps or off the paper:
 /// a move never takes it off the paper.
 fn ordinate(
@@ -795,6 +956,7 @@ fn ordinate(
     resolved: &Resolved,
     outline: &Outline,
     set: &impl Fn(Option<&str>) -> Text,
+    nearest_set_mm: f64,
     out: &mut Drawn,
 ) -> Option<()> {
     let (origin, targets) = points.split_first()?;
@@ -863,8 +1025,8 @@ fn ordinate(
         wanted
     } else {
         let nearer = || {
-            let steps = (1..).map(|k| offset.abs() - SET_STEP_MM * f64::from(k)).take_while(|d| *d > NEAREST_SET_MM);
-            steps.chain((offset.abs() > NEAREST_SET_MM).then_some(NEAREST_SET_MM))
+            let steps = (1..).map(|k| offset.abs() - SET_STEP_MM * f64::from(k)).take_while(|d| *d > nearest_set_mm);
+            steps.chain((offset.abs() > nearest_set_mm).then_some(nearest_set_mm))
         };
         let mut tries = std::iter::once((-side, offset.abs())).chain(nearer().map(|d| (side, d))).chain(nearer().map(|d| (-side, d)));
         tries.find(|&candidate| keeps_off(candidate)).unwrap_or(wanted)
@@ -1008,7 +1170,7 @@ fn angular(a: [Vec2; 2], b: [Vec2; 2], other_side: bool, offset: f64, place: &Te
     // A place with no direction from the vertex (on it) gives none: the text goes as an unplaced one.
     let towards = at_of(place).and_then(|at| (at - vertex).normalized());
     let at = towards.map_or(DimText::Across(offset.abs()), |u| DimText::At(u * offset.abs()));
-    Some(Piece { frame: DimFrame::Angular { vertex, d0, sweep }, at, text })
+    Some(Piece { frame: DimFrame::Angular { vertex, d0, sweep }, at, reach: [None, None], swapped: cross < 0.0, text })
 }
 
 /// A circle's or an arc's radius or diameter, from its centre and the arc's start, middle and end,
@@ -1030,6 +1192,8 @@ fn radial(centre: Vec2, arc: [Vec2; 3], diameter: bool, offset: f64, place: &Tex
     Some(Piece {
         frame: DimFrame::Radial { center: centre, radius, diameter, arc: turned },
         at: DimText::At(towards * (radius + offset).max(0.0)),
+        reach: [None, None],
+        swapped: false,
         text,
     })
 }
@@ -1042,23 +1206,28 @@ fn at_of(place: &TextPlace) -> Option<Vec2> {
     }
 }
 
-/// Ends `line` at the base of the arrowhead on its end, if it runs into one there, so no line shows
-/// beside the arrowhead's tip. A line running on through a tip, to a tail, stays whole, and so does
-/// an extension line that only starts where the arrow is, as its offset is so small.
-fn stop_at_base(line: &mut Vec<Vec2>, tip: Vec2, dir: Vec2) {
+/// Ends `line` `back` short of the tip on its end, if it runs into one there: at a closed or filled
+/// arrowhead's base or an open circle's rim, so no line shows inside the mark. A `back` of 0 (an open
+/// arrowhead, an oblique stroke, a dot, none) leaves it whole. A line running on through a tip, to a
+/// tail, stays whole, and so does an extension line that only starts where the arrow is, as its
+/// offset is so small.
+fn stop_at_base(line: &mut Vec<Vec2>, tip: Vec2, dir: Vec2, back: f64) {
+    if back <= 0.0 {
+        return;
+    }
     let runs_in = |ends: &mut dyn Iterator<Item = &Vec2>| {
         let end = ends.next().is_some_and(|p| p.dist(tip) <= SAME_POINT_MM);
         end && ends.next().and_then(|p| (tip - *p).normalized()).is_some_and(|u| u.dot(dir) > 0.5)
     };
     if runs_in(&mut line.iter().rev()) {
         // An arc's points under the arrowhead go too.
-        while line.last().is_some_and(|p| p.dist(tip) < SIZES.arrow) {
+        while line.last().is_some_and(|p| p.dist(tip) < back) {
             line.pop();
         }
-        line.push(tip - dir * SIZES.arrow);
+        line.push(tip - dir * back);
     } else if runs_in(&mut line.iter()) {
         line.reverse();
-        stop_at_base(line, tip, dir);
+        stop_at_base(line, tip, dir, back);
     }
 }
 

@@ -48,7 +48,7 @@ fn op(h: &mut Harness) -> usize {
 /// Select the operation through its bound field, including reselecting the displayed option.
 fn pick(h: &mut Harness, to: usize) {
     use crate::dialogs::tool_body::{Picks, ToolBody};
-    use solidcraft_panel_layout::form::{Element, Field};
+    use solidcraft_ui_intent::form::{Element, Field};
 
     struct Select(usize);
     impl ToolBody for Select {
@@ -301,13 +301,23 @@ fn a_join_picked_by_hand_is_evaluated_ahead_for_ok() {
 /// checked once they stand still (T-4536); it no longer runs to its end first.
 #[test]
 fn a_check_for_inputs_since_changed_is_stopped() {
-    // A larger body, so the first check is still running when the distance changes.
+    // The first check is held before it evaluates (a test latch), so it is still running when
+    // the distance changes however fast the kernel is; it is let go once it was told to stop.
+    struct Opens(std::sync::Arc<super::Latch>);
+    impl Drop for Opens {
+        fn drop(&mut self) {
+            self.0.open();
+        }
+    }
+    let latch = std::sync::Arc::new(super::Latch::default());
+    let _opens = Opens(latch.clone());
     let mut h = Harness::new();
     h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [-20, -20, 0], "body_name": "Base"})).unwrap();
     for (x, y) in [(-10, -10), (10, -10), (-10, 10), (10, 10)] {
         h.app.run("solid.cylinder", json!({"radius": 3, "height": 10, "base": [x, y, 0], "operation": "cut"})).unwrap();
     }
     rect_sketch(&mut h, [20.0, -5.0], [30.0, 5.0]);
+    h.app.op_check.held = Some(latch.clone());
     h.app.start("solid.extrude");
     h.frames(1);
     let first = h.app.op_check.progress.clone();
@@ -318,28 +328,26 @@ fn a_check_for_inputs_since_changed_is_stopped() {
     h.frames(1);
     assert!(first.is_some_and(|p| p.is_cancelled()), "the check of the old distance is told to stop");
     assert!(h.app.op_check.busy(), "the new distance waits to stand still, then is checked");
+    latch.open();
     checked(&mut h);
     assert_eq!(op(&mut h), JOIN);
     let cmds = h.app.dialog.as_ref().and_then(|d| crate::dialogs::apply_commands(&h.app, d).ok()).unwrap_or_default();
     assert!(h.app.op_check.joined_for(&cmds, h.app.session.revision).is_some(), "the Join of the latest inputs is OK's");
 }
 
-/// Extruded up from the face of a body, the body is the window's Target Body and drawn lit. While
-/// the Join of each new distance runs, the preview is the tool over that lit body; once it is in,
-/// the joined body stands in for it, drawn lit too. On every frame between, a preview is drawn
-/// and the body is lit, so it doesn't flash from lit to unlit at each change of the inputs (in
-/// 0.56 the joined body was drawn unlit, and the body flickered while a distance was typed or
-/// dragged).
+/// Extruding from a face, the body the sketch is on (the Join's target) is not lit: drawn whole in
+/// the selected colour it hid the sketch being extruded (owner, 0.67). The view leaves it as it
+/// is, and the joined body that stands in for it keeps the body's own colour, with only the
+/// material the extrude adds tinted, on every frame while a distance is typed or dragged.
 #[test]
-fn a_join_shown_in_the_preview_keeps_its_body_lit_while_the_inputs_change() {
+fn a_join_shown_in_the_preview_tints_only_what_it_adds() {
     let mut h = cube();
     h.app.run("sketch.create", json!({"plane": {"face": [5, 5, 10]}})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
     h.app.run("select.clear", json!({})).unwrap();
     let started = h.call("ui.start", json!({"command": "solid.extrude", "params": {"sketch": "Sketch1"}}));
     assert_eq!(started["ok"], true, "{started}");
-    let lit = |h: &Harness| -> usize {
-        let selected = crate::preview::colors(&h.app).selected;
+    let drawn_in = |h: &Harness, colour: [u8; 4]| -> usize {
         let Some(scene) = h.app.preview.slot.lock().ok().and_then(|s| s.clone()) else { return 0 };
         let scene = scene.merged();
         scene
@@ -347,7 +355,7 @@ fn a_join_shown_in_the_preview_keeps_its_body_lit_while_the_inputs_change() {
             .chunks(crate::gpu::TRI_SIZE)
             .filter(|v| {
                 v.get(24..28).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes).and_then(|i| scene.palette.get(crate::gpu::PaletteIndex(i)))
-                    == Some(selected)
+                    == Some(colour)
             })
             .count()
     };
@@ -361,8 +369,8 @@ fn a_join_shown_in_the_preview_keeps_its_body_lit_while_the_inputs_change() {
     };
     settle(&mut h);
     assert!(joined(&h), "the joined body stands in for the cube: {:?}", h.app.preview.error);
-    assert!(h.app.highlighted().iter().any(|s| matches!(s, solidcraft_engine::Sel::Body { name } if name == "Base")), "the cube is lit");
-    let mut tool_frames = 0;
+    assert!(!h.app.highlighted().iter().any(|s| matches!(s, solidcraft_engine::Sel::Body { name } if name == "Base")), "the cube is not lit");
+    let colors = crate::preview::colors(&h.app);
     for distance in ["12 mm", "14 mm", "6 mm"] {
         if let Some(Kind::Extrude { distance: d, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
             *d = distance.into();
@@ -372,11 +380,9 @@ fn a_join_shown_in_the_preview_keeps_its_body_lit_while_the_inputs_change() {
             h.frames(1);
             let pv = &h.app.preview;
             assert!(pv.active && pv.error.is_none(), "{distance}: a preview is drawn on every frame ({:?})", pv.error);
+            assert_eq!(drawn_in(&h, colors.selected), 0, "{distance}: nothing is drawn in the selected colour");
             if joined(&h) {
-                assert!(lit(&h) > 0, "{distance}: the joined body stands in for the lit cube, and is drawn lit");
-            } else {
-                tool_frames += 1;
-                assert!(pv.replaced.is_empty(), "{distance}: the tool alone, over the cube the view lights");
+                assert!(drawn_in(&h, colors.added) > 0, "{distance}: the joined body tints the material the extrude adds");
             }
             if !h.app.preview.busy && !h.app.op_check.busy() && joined(&h) || began.elapsed() > Duration::from_secs(60) {
                 break;
@@ -385,7 +391,6 @@ fn a_join_shown_in_the_preview_keeps_its_body_lit_while_the_inputs_change() {
         }
         assert!(joined(&h), "{distance}: the Join of the new distance comes in");
     }
-    assert!(tool_frames > 0, "the tool shows while the Join of a new distance runs");
 }
 
 #[test]
@@ -418,23 +423,33 @@ fn with_new_body_by_default_the_window_opens_and_stays_in_new_body() {
 
 #[test]
 fn closing_the_window_stops_its_check() {
-    // A larger body, so the check is still running when the window closes.
+    // The check is held before it evaluates (a test latch), so it is still running when the
+    // window closes however fast the kernel is; it is let go once it was told to stop.
+    struct Opens(std::sync::Arc<super::Latch>);
+    impl Drop for Opens {
+        fn drop(&mut self) {
+            self.0.open();
+        }
+    }
+    let latch = std::sync::Arc::new(super::Latch::default());
+    let _opens = Opens(latch.clone());
     let mut h = Harness::new();
     h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [-20, -20, 0], "body_name": "Base"})).unwrap();
     for (x, y) in [(-10, -10), (10, -10), (-10, 10), (10, 10)] {
         h.app.run("solid.cylinder", json!({"radius": 3, "height": 10, "base": [x, y, 0], "operation": "cut"})).unwrap();
     }
     rect_sketch(&mut h, [20.0, -5.0], [30.0, 5.0]);
+    h.app.op_check.held = Some(latch.clone());
     h.app.start("solid.extrude");
     h.frames(1);
     let progress = h.app.op_check.progress.clone();
+    assert!(progress.is_some(), "the held check is running when the window closes");
     h.app.dialog = None;
     h.frames(1);
     assert!(!h.app.op_check.busy(), "nothing waits for a window that is gone");
     assert!(h.app.op_check.done.is_none() && h.app.op_check.joined.is_none(), "what it found is forgotten");
-    if let Some(progress) = progress {
-        assert!(progress.is_cancelled(), "the running check was told to stop");
-    }
+    assert!(progress.is_some_and(|p| p.is_cancelled()), "the running check was told to stop");
+    latch.open();
 }
 
 #[test]
@@ -907,4 +922,49 @@ fn a_cut_cuts_the_bodies_of_any_component_in_its_target_bodies() {
         let b = if picked.len() == 2 { 964.0 } else { 1000.0 };
         assert!((cut_volume(&h, "B") - b).abs() < 0.5, "B lost the 3x3x4 the box reaches only when picked: {}", cut_volume(&h, "B"));
     }
+}
+
+/// The sketch an Extrude grows from is drawn on top of everything while the window is open, as
+/// the open sketch is: drawn depth-tested, its curves fought with the preview's faces on its plane
+/// and went under the preview, so the sketch disappeared as soon as the extrude started (owner,
+/// 0.67). Outside the window it is depth-tested again, as any finished sketch is.
+#[test]
+fn the_sketch_an_extrude_grows_from_is_drawn_on_top_while_its_window_is_open() {
+    let mut h = cube();
+    h.app.run("sketch.create", json!({"plane": {"face": [5, 5, 10]}})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [2, 2], "p1": [6, 6]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    assert!(!h.app.preferences.reference_geometry_through_bodies, "the default: finished sketches are depth-tested");
+    // The sketch scene's lines: depth-tested, and drawn on top.
+    let lines = |h: &Harness| {
+        let proj = crate::viewport::projection(&h.app, egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0)));
+        let scene = crate::viewport::build_sketch_scene(&h.app, &proj);
+        (scene.lines.len() / crate::gpu::LINE_SIZE, scene.overlay.len() / crate::gpu::LINE_SIZE)
+    };
+    h.frames(2);
+    let (tested, on_top) = lines(&h);
+    assert!(tested > 0 && on_top == 0, "a finished sketch is depth-tested: {tested} tested, {on_top} on top");
+    let started = h.call("ui.start", json!({"command": "solid.extrude", "params": {"sketch": "Sketch1"}}));
+    assert_eq!(started["ok"], true, "{started}");
+    let began = Instant::now();
+    loop {
+        h.frames(1);
+        assert_eq!(lines(&h), (0, tested), "every frame of the window draws the whole sketch on top");
+        if !h.app.preview.busy && !h.app.op_check.busy() && h.app.preview.active || began.elapsed() > Duration::from_secs(60) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(h.app.preview.active && h.app.preview.error.is_none(), "the extrude is previewed: {:?}", h.app.preview.error);
+    assert!(
+        crate::viewport::visible_sketches(&h.app).contains(&h.app.session.feature_edit_sketch.expect("the window's sketch")),
+        "the sketch is shown"
+    );
+    // The window's preview of the profile x-rayed and the preview drawn over it: the sketch drawn
+    // on top stays over both (`a_sketch_drawn_on_top_stays_over_the_preview_of_its_x_rayed_profile`).
+    assert!(!crate::viewport::build_highlight(&h.app).xray.is_empty(), "the picked profile is x-rayed");
+    crate::dialogs::cancel(&mut h.app);
+    h.frames(2);
+    assert_eq!(lines(&h), (tested, 0), "closed, the window leaves the sketch depth-tested again");
 }

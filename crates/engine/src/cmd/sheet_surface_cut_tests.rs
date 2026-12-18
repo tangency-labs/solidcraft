@@ -73,6 +73,49 @@ fn a_hole_drilled_through_a_folded_sheet_is_a_cut_out_of_its_flat() {
     assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{} vs {want}", exact_volume(&s));
 }
 
+/// #32780: a base, a leg bent up from it, and on the leg an end flange folded back over the base
+/// and a side flange whose top end stands 1 mm into the end flange's thickness. The end flange's
+/// faces show that end unevenly, before any cut. A hole 2 mm deep in the base under the end
+/// flange, 78 mm below it, was refused as reaching a bend or a seam: read with the cut, the end
+/// flange was held to faces that agree, though the hole left it as it was. The hole is cut,
+/// π · 2.5² · 2 mm³, where the same hole clear of the end flange always was, and stays through an
+/// unfold and a refold.
+#[test]
+fn a_hole_in_the_base_under_a_flange_whose_faces_differ_is_cut() {
+    // The sheet's body, whatever it is called.
+    let exact_volume =
+        |s: &Session| s.model.state().bodies.first().map_or(f64::NAN, |b| solidcraft_kernel::measure_mass(&b.body).map_or(f64::NAN, |m| m.volume));
+    // Under the end flange in the middle, clear of it, and under it near the side flange.
+    for (x, y) in [(12.0, 30.0), (60.0, 30.0), (12.0, 5.0)] {
+        let mut s = session();
+        run(&mut s, "sheet.manage_rules", json!({"name": "AL2", "thickness": "2 mm", "k_factor": 0.44, "bend_radius": "2 mm", "active": true}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base", "name": "Web"}));
+        run(
+            &mut s,
+            "sheet.flange",
+            json!({"type": "edge", "edges": [[0, 30, 2]], "height": "80", "angle": "90 deg", "position": "inside", "name": "Leg"}),
+        );
+        run(
+            &mut s,
+            "sheet.flange",
+            json!({"type": "edge", "edges": [[2, 30, 80]], "height": "25", "angle": "90 deg", "position": "inside", "name": "End"}),
+        );
+        let side = json!({"type": "edge", "edges": [[2, 0, 40]], "height": "25", "angle": "90 deg", "position": "inside", "start_setback": "1",
+            "end_setback": "1", "name": "Side"});
+        run(&mut s, "sheet.flange", side);
+        let v0 = exact_volume(&s);
+        run(&mut s, "solid.hole", json!({"position": [x, y, 0], "direction": [0, 0, 1], "diameter": "5", "depth": "2", "name": "H"}));
+        let want = v0 - PI * 2.5 * 2.5 * 2.0;
+        assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "at {x}, {y}: {} vs {want}", exact_volume(&s));
+        run(&mut s, "sheet.unfold", json!({}));
+        run(&mut s, "sheet.refold", json!({}));
+        assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "at {x}, {y}, refolded: {} vs {want}", exact_volume(&s));
+    }
+}
+
 /// A vertical base carries a web with two parallel flanges bent down from it. A triangle below
 /// the bends clips the free corner of each flange in one Through All cut.
 #[test]
@@ -116,10 +159,11 @@ fn a_through_all_notch_cuts_both_parallel_flanges() {
         assert_eq!(after["results"][1]["class"], "outside");
         let measure = run(s, "inspect.measure", json!({"bodies": ["Plate"]}));
         let body = &measure["bodies"][0];
-        // Each clipped corner adds one face, three edges and two net vertices.
-        assert_eq!(body["faces"], 28);
-        assert_eq!(body["edges"], 70);
-        assert_eq!(body["vertices"], 42);
+        // Both inside-position corners now close (30 faces, 68 edges, 40 vertices before the cut),
+        // and each clipped corner adds one face, three edges and two net vertices (V - E + F = 2).
+        assert_eq!(body["faces"], 32);
+        assert_eq!(body["edges"], 74);
+        assert_eq!(body["vertices"], 44);
         assert_eq!(body["kernel"]["shells"], 1);
     };
     check_folded(&mut s);
@@ -1515,6 +1559,70 @@ fn press_in_hardware_cuts_its_mounting_hole_and_records_the_hardware() {
     assert_eq!(flat_circles(&mut s).len(), 1);
 }
 
+/// #9015: in an inch design, a stud's length `1 - w` (`w` 0.2 in) is saved as 0.8 in (20.32 mm),
+/// what the command answered, and not as 1 mm less 5.08 mm.
+#[test]
+fn a_stud_length_beside_a_parameter_is_saved_as_the_command_read_it() {
+    let mut s = plate();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "0.2"}));
+    let reply = run(&mut s, "sheet.hardware", json!({"kind": "stud", "thread": "M4", "length": "1 - w", "position": [30, 30, T]}));
+    let answered = reply["hardware"]["length"].as_f64().unwrap();
+    assert!((answered - 20.32).abs() < 1e-9, "{answered}");
+    let Some(sk) = s.model.state().surface_sheets.first().cloned() else { panic!("the plate is a sheet") };
+    let saved: Vec<Option<f64>> = sk.hardware.iter().map(|h| h.length).collect();
+    assert!(matches!(saved.as_slice(), [Some(l)] if (l - 20.32).abs() < 1e-9), "{saved:?}");
+}
+
+/// #30852: `stud-length-beside-parameter-0.62.0.sc`, saved by 0.62.0: a 100 x 60 x 2 plate made a
+/// sheet, then an inch design with `w` at 0.02 in and an M4 stud of length `1 - w` at (30, 30).
+/// 0.62.0 read the bare 1 in millimetres and kept the stud 0.492 mm long. A window shows that at
+/// once; the rebuild reads 0.98 in (24.892 mm) and says the hardware came out differently. The
+/// plate is the same shape, so it is shown as rebuilt. The same file with its results numbered
+/// as this build numbers them (a build after 0.62.0 and before this reading) is rebuilt too.
+#[test]
+fn a_stud_saved_by_0_62_with_a_length_beside_a_parameter_says_it_came_out_differently() {
+    use std::io::{Read as _, Write as _};
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/stud-length-beside-parameter-0.62.0.sc");
+    let lengths =
+        |s: &Session| -> Vec<Option<f64>> { s.model.state().surface_sheets.iter().flat_map(|sk| sk.hardware.iter().map(|h| h.length)).collect() };
+    // The same file with each feature's result tag at this build's numbers.
+    let dir = tempfile::tempdir().unwrap();
+    let retagged = dir.path().join("retagged.sc");
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+    let mut out = zip::ZipWriter::new(std::fs::File::create(&retagged).unwrap());
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).unwrap();
+        let name = entry.name().unwrap().to_string();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).unwrap();
+        if name == "cache/model.json" {
+            let mut cache: Value = serde_json::from_slice(&data).unwrap();
+            for feature in cache["model"]["features"].as_array_mut().unwrap() {
+                for (family, number) in feature["results"].as_object_mut().unwrap() {
+                    let family = solidcraft_kernel::result_versions::Family::named(family).unwrap();
+                    *number = json!(solidcraft_kernel::result_versions::version(family));
+                }
+            }
+            data = serde_json::to_vec(&cache).unwrap();
+        }
+        out.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        out.write_all(&data).unwrap();
+    }
+    out.finish().unwrap();
+    for file in [path, retagged] {
+        // Checked as 0.62.0's run checked it (each feature), so its model is taken at once.
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": file.to_string_lossy()}));
+        assert!(matches!(lengths(&s).as_slice(), [Some(l)] if (l - 0.492).abs() < 1e-9), "{file:?} shown as saved: {:?}", lengths(&s));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("press-in hardware (Hole1) came out differently"), "{file:?}: {said}");
+        assert!(said.contains("length 0.492 mm saved, 24.892 mm rebuilt"), "{file:?}: {said}");
+        assert!(matches!(lengths(&s).as_slice(), [Some(l)] if (l - 24.892).abs() < 1e-9), "{file:?} rebuilt: {:?}", lengths(&s));
+        assert_eq!(s.doc.features.len(), 3, "{file:?}: the plate is the same shape, nothing is kept as saved");
+    }
+}
+
 /// A stud's or standoff's length is saved with it and does not change the hole; a nut has none.
 #[test]
 fn a_stud_takes_its_length_and_a_nut_takes_none() {
@@ -2318,4 +2426,38 @@ fn a_blind_hole_whose_floor_fills_its_rim_is_a_pocket_of_the_flat() {
             [mid(0), mid(1)]
         );
     }
+}
+
+/// `sheet-slot-equal-halves-0.62.0.sc` was saved by SolidCraft 0.62.0: a 20 x 10 x 1 panel read
+/// with `sheet.recognize`, a 0.2 mm slot cut down its middle, then a flange on the edge at x = 20.
+/// 0.62.0 kept the right half as the panel. The left half is kept now, so the flange's edge is on a
+/// loose piece. Opened, the design says it came out differently and keeps what was saved.
+#[test]
+fn a_saved_flange_on_the_half_no_longer_kept_says_it_came_out_differently() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("slot-halves.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/sheet-slot-equal-halves-0.62.0.sc")).unwrap();
+    let mut s = Session::default();
+    let opened = run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!(opened.to_string().contains("came out differently"), "{opened}");
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap_or_default();
+    assert!((volume(&mut s) - 231.562).abs() < 0.01, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(volume(&mut s) < 199.0, "rebuilt, the flange has no edge: {}", volume(&mut s));
+    assert!(s.model.results.iter().any(|r| r.error.is_some()), "and says so");
+}
+
+/// A Base Flange is a lone panel: a slot down its middle leaves two equal halves, and the panel
+/// keeps the left one, so a flange goes on the edge at x = 0 (the right half's was kept before).
+#[test]
+fn a_slot_down_a_base_flange_keeps_its_left_half() {
+    let mut s = session();
+    rule(&mut s, "Test", T, 0.44, 2.0, 0.5);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+    engrave(&mut s, "Slot", 5.0, [9.9, -1.0], [10.1, 11.0], 10.0, true);
+    run(&mut s, "sheet.flange", json!({"edges": [[0, 5, T]], "height": 5}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }

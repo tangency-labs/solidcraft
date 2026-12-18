@@ -11,6 +11,7 @@
 //! Deviations: none (no upstream counterpart). Recursion: nested supports are walked at
 //! most [`BLEND_MAX_DEPTH`] deep, with an explicit depth refused past it.
 
+use super::bead::BeadFace;
 use super::chamfer::{ChamferDefinition, ChamferSize};
 use super::corner::{CornerDefinition, SetbackFill};
 use super::exact::{ExactClass, ExactRound};
@@ -87,7 +88,7 @@ fn to_record_at(k: &Kernel, pb: &ProceduralBlend, depth: u32) -> Result<Procedur
         Some(law) => RadiusRecord::Law(curve_record(law)?),
         None if d
             .chamfer
-            .and_then(ChamferDefinition::constant_setback)
+            .and_then(ChamferDefinition::station_setbacks)
             .is_some() =>
         {
             RadiusRecord::EqualSetback
@@ -1029,6 +1030,43 @@ pub fn definition_surface(
     definition: &FaceDefinition,
     net: &Surface,
 ) -> Result<std::result::Result<Surface, f64>> {
+    definition_surface_proved(k, definition, net, Remembered::Taken)
+}
+
+/// Not the fork (#23148): [`definition_surface`] with a procedural blend's or an exact round's
+/// proof run now, never taken from the kernel's certificates: what a reader on another kernel
+/// proves. The writer keeps the proof of the definition it writes as finished
+/// ([`face_definition`]), and an exact round's proof made from the record classifies its
+/// supports again, so a check that the record reads back elsewhere runs it here. An offset's
+/// proof is on the numbers themselves, as kept.
+///
+/// # Errors
+///
+/// Those of [`definition_surface`].
+pub fn definition_surface_afresh(
+    k: &Kernel,
+    definition: &FaceDefinition,
+    net: &Surface,
+) -> Result<std::result::Result<Surface, f64>> {
+    definition_surface_proved(k, definition, net, Remembered::Ignored)
+}
+
+/// Whether [`definition_surface_proved`] takes a proof the kernel's certificates keep.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Remembered {
+    /// Taken where kept, kept where made.
+    Taken,
+    /// Proved now.
+    Ignored,
+}
+
+/// [`definition_surface`], its proofs taken from the kernel's certificates or run now.
+fn definition_surface_proved(
+    k: &Kernel,
+    definition: &FaceDefinition,
+    net: &Surface,
+    remembered: Remembered,
+) -> Result<std::result::Result<Surface, f64>> {
     let Some(form) = as_b_spline(k, net)? else {
         return Err(SolidError::invalid_input(
             OP_ADOPT,
@@ -1055,7 +1093,11 @@ pub fn definition_surface(
             if k.uncertified() {
                 pb.mark_uncertified();
             }
-            certified(recertify_remembered(k, &pb, &record), d.bound)?.map(|()| Surface::from(pb))
+            let proof = match remembered {
+                Remembered::Taken => recertify_remembered(k, &pb, &record),
+                Remembered::Ignored => pb.recertify(k),
+            };
+            certified(proof, d.bound)?.map(|()| Surface::from(pb))
         }
         FaceDefinition::ExactRound(d) => {
             let rec = ExactRoundRecord {
@@ -1077,10 +1119,15 @@ pub fn definition_surface(
                 // "Certify geometry" off takes a record's exact round as it is stated (§4.7); it
                 // was proved where it was built (`ExactRound::recertify`)
                 Some(_) if k.uncertified() => Ok(()),
-                Some(blend) => certified(
-                    proved_remembered(k, PROOF_EXACT, &rec, || blend.recertify(k)),
-                    0.0,
-                )?,
+                Some(blend) => {
+                    let proof = match remembered {
+                        Remembered::Taken => {
+                            proved_remembered(k, PROOF_EXACT, &rec, || blend.recertify(k))
+                        }
+                        Remembered::Ignored => blend.recertify(k),
+                    };
+                    certified(proof, 0.0)?
+                }
                 None => Ok(()),
             };
             proved.map(|()| made)
@@ -2079,13 +2126,26 @@ pub fn foot_blend_to_record(k: &Kernel, surface: &Surface) -> Result<FootBlendRe
     };
     let [e0, e1] = parts.ends;
     let xyz = |p: Point3| [p.x, p.y, p.z];
+    let half =
+        match parts.half {
+            None => None,
+            Some(h) => Some(u8::try_from(h).map_err(|_| {
+                SolidError::invalid_input(OP_FOOT_TO, "a foot blend's half is 0 or 1")
+            })?),
+        };
+    let (sagitta, second_half) = match parts.face {
+        BeadFace::Arc(sagitta) => (sagitta, None),
+        BeadFace::Halves([first, second]) => (first, Some(second)),
+    };
     Ok(FootBlendRecord {
         supports: [support_record(k, s1, 1)?, support_record(k, s2, 1)?],
         sides: parts.sides,
         leader: curve_record(&parts.leader)?,
         interval: parts.interval,
         legs: parts.legs,
-        sagitta: parts.sagitta,
+        sagitta,
+        second_half,
+        half,
         spans: parts.spans,
         ends: [end(e0), end(e1)],
         ramp: parts.ramp.map(|r| FootRampRecord {
@@ -2162,7 +2222,11 @@ pub fn foot_blend_from_record(k: &Kernel, rec: &FootBlendRecord) -> Result<Surfa
         leader: curve_of(&rec.leader)?,
         interval: rec.interval,
         legs: rec.legs,
-        sagitta: rec.sagitta,
+        face: rec
+            .second_half
+            .map_or(BeadFace::Arc(rec.sagitta), |second| {
+                BeadFace::Halves([rec.sagitta, second])
+            }),
         spans: rec.spans.clone(),
         ends: [end(e0), end(e1)],
         ramp: rec.ramp.map(|r| FootRamp {
@@ -2170,6 +2234,7 @@ pub fn foot_blend_from_record(k: &Kernel, rec: &FootBlendRecord) -> Result<Surfa
             tip: r.tip,
             shape: end(r.end),
         }),
+        half: rec.half.map(usize::from),
         tol: rec.tol,
         motions: rec
             .motions
