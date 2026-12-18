@@ -3622,9 +3622,16 @@ pub fn curve_face_gap_bound_capped(
     let Some(surface) = rec.surface.as_ref() else {
         return Ok(None);
     };
-    let memo_key =
-        curve_face_gap_base_digest(k, surface, &rec.uv_domain, curve, range, floor, 0x4346_4701)
-            .map(|d| d.finish());
+    // (only the exact bound, `cap` `None`, and a finite `cap`'s answer are kept: an infinite or
+    // NaN `cap` may take the slid correspondence's bound alone, a bound but not the exact one,
+    // nor one proved at most a finite cap)
+    let memo_key = cap
+        .is_none_or(f64::is_finite)
+        .then(|| {
+            curve_face_gap_base_digest(k, surface, &rec.uv_domain, curve, range, floor, 0x4346_4701)
+        })
+        .flatten()
+        .map(|d| d.finish());
     if let Some(key) = memo_key {
         let hit = k
             .caches
@@ -16414,6 +16421,29 @@ mod tests {
             })
             .unwrap();
         (b, top, line)
+    }
+
+    /// An infinite (or NaN) `cap` may answer with the slid correspondence's bound alone, a
+    /// bound but not the exact one: that answer is not kept, so the exact bound asked after it
+    /// is the one a fresh kernel works out.
+    #[test]
+    fn an_infinite_cap_asked_first_leaves_the_exact_bound_as_a_fresh_kernel_has_it() {
+        let k_uncached = Kernel {
+            memoize_curve_caches: false,
+            ..Default::default()
+        };
+        let mut k = Kernel::default();
+        let (b, top, line) = lifted_diagonal_over_a_box_top(&mut k);
+        let floor = 0.01;
+        let fresh =
+            curve_face_gap_bound_capped(&k_uncached, &b, top, &line, [0.0, 1.0], floor, None)
+                .unwrap();
+        for cap in [f64::INFINITY, f64::NAN] {
+            curve_face_gap_bound_capped(&k, &b, top, &line, [0.0, 1.0], floor, Some(cap)).unwrap();
+        }
+        let after =
+            curve_face_gap_bound_capped(&k, &b, top, &line, [0.0, 1.0], floor, None).unwrap();
+        assert_eq!(after.map(f64::to_bits), fresh.map(f64::to_bits));
     }
 
     /// A plane's out-of-bounds flag is no part of its content but its net bound reads it: the
