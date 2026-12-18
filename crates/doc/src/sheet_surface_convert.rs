@@ -4976,8 +4976,42 @@ impl SurfaceSheet {
     /// less or more by it, and the virtual sharp of two lines is where their shifted lines meet,
     /// while the bends' setbacks follow from the surfaces. `symmetric` takes `width` each way
     /// across the plane, twice the width in all.
+    ///
+    /// An arc made a bend whose development the kernel cannot cut (a flat between two bends, or
+    /// beside one, too thin for its planar booleans) is built as a roll instead, as before bends
+    /// were made of arcs, and the note says so; when the roll cannot be built either, the bend's
+    /// own refusal is the answer.
     #[allow(clippy::too_many_arguments)]
     pub fn contour(
+        body: &str,
+        rule_name: &str,
+        rule: &ConvertRule,
+        plane: &Plane,
+        segs: &[Seg2],
+        width: f64,
+        depth: f64,
+        symmetric: bool,
+        flip: bool,
+        feature: u64,
+        curves: &[(String, String)],
+        arcs_as_rolls: bool,
+    ) -> Result<(SurfaceSheet, Body, Option<String>)> {
+        let first = Self::contour_made(body, rule_name, rule, plane, segs, width, depth, symmetric, flip, feature, curves, arcs_as_rolls);
+        if arcs_as_rolls || first.is_ok() {
+            return first;
+        }
+        match Self::contour_made(body, rule_name, rule, plane, segs, width, depth, symmetric, flip, feature, curves, true) {
+            Ok((sheet, solid, _)) => Ok((
+                sheet,
+                solid,
+                Some("the arcs are rolls, not bends: the kernel cannot cut the flats beside the bends they would make".into()),
+            )),
+            Err(_) => first,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn contour_made(
         body: &str,
         rule_name: &str,
         rule: &ConvertRule,

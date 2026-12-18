@@ -1505,6 +1505,34 @@ fn a_contour_flange_arc_after_a_hair_of_a_leg_keeps_its_radius() {
     assert!(rel(v, want) < 1e-6, "an older design's walk: {v} vs {want}");
 }
 
+/// A leg at the edge of what the kernel can cut never refuses the flange (#34077): flipped, with
+/// a first leg of 1.99999e-5 mm or 2.00001e-5 mm, then a quarter turn of radius 5 and a leg of
+/// 20 mm, picked in any of the orders that start the chain at the hair (012, 021, 102), the sheet
+/// builds, as it did before arcs were made bends: a bend whose flat the kernel cannot cut is a
+/// roll, and the volume is the sheet's, 100 (20 + leg + 2 pi), either way.
+#[test]
+fn a_contour_flange_flat_too_thin_for_the_kernel_builds_the_arc_as_a_roll() {
+    for leg in [1.99999e-5, 2.00001e-5] {
+        for pick in [[0usize, 1, 2], [0, 2, 1], [1, 0, 2]] {
+            let mut s = Session::default();
+            curved_contour_rule(&mut s);
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [leg, 0]], "ids": ["l1"]}));
+            let arc = run(&mut s, "sketch.arc.center_point", json!({"center": [leg, 5], "start": [leg, 0], "sweep": 90}));
+            let arc = arc["created"]["curves"][0].clone();
+            run(&mut s, "sketch.line", json!({"points": [[leg + 5.0, 5], [leg + 5.0, 25]], "ids": ["l2"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let curves = [json!("l1"), arc, json!("l2")];
+            let picked: Vec<_> = pick.iter().map(|i| curves[*i].clone()).collect();
+            s.execute("sheet.flange", &json!({"type": "contour", "sketch": "Profile", "curves": picked, "distance": 50, "flip": true}))
+                .unwrap_or_else(|e| panic!("leg {leg}, picked {pick:?}: {e}"));
+            let v = volume(&mut s);
+            let want = 100.0 * (20.0 + leg + 2.0 * PI);
+            assert!(rel(v, want) < 1e-5, "leg {leg}, picked {pick:?}: {v} vs {want}");
+        }
+    }
+}
+
 /// Curves a few millionths of a millimetre apart are still one chain, whichever way they were
 /// drawn and picked (#34077): a leg drawn toward the chain and one drawn away from it with 5e-6 mm
 /// between them, and three lines where the middle one starts 4e-6 mm from both of its neighbours,

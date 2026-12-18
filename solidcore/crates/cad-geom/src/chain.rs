@@ -422,7 +422,7 @@ mod tests {
     }
 
     #[test]
-    fn pairing_refuses_a_loop_a_gap_and_a_fork() {
+    fn pairing_refuses_a_loop_and_a_gap() {
         let ring = [([0.0, 0.0], [1.0, 0.0]), ([1.0, 0.0], [0.0, 0.0])];
         assert_eq!(
             pair_chain_walk(&ring, &[0, 1], 1e-5),
