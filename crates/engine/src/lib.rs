@@ -111,6 +111,7 @@ pub use cmd::find_command;
 pub use cmd::joinable_body;
 pub use cmd::marked_body;
 pub use cmd::motion::AutomaticExplode;
+pub use cmd::motion::shown_exploded_view;
 pub use cmd::motion_warm::{WarmStart, study_step_copy, warm_start_after};
 pub use cmd::named_view_camera;
 pub use cmd::normalize_command_id;
@@ -435,7 +436,7 @@ pub enum Sel {
     },
     /// A sampled point of an imported point cloud (#8933).
     PointCloudPoint {
-        cloud: u64,
+        cloud: solidcraft_doc::ids::ObjectId,
         index: usize,
         point: Vec3,
     },
@@ -1700,6 +1701,9 @@ pub struct Session {
     /// not a move of the design's, so the placements the design reports and Capture Position
     /// keeps leave it out ([`Session::uncaptured_moves`]).
     pub exploded: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
+    /// The exploded view `explode.show` showed last, by id, kept when it is left: with `exploded`
+    /// it tells apart views that move the same way ([`shown_exploded_view`], #26898).
+    pub exploded_view: Option<u64>,
     /// The poses shown in place of the design's own (`Assembly::poses`) for the copies that
     /// flexible occurrences of linked subassemblies have of their parts: display only, as an
     /// entry of `pending_moves` is for an occurrence. Such a copy is no occurrence, so no move
@@ -2772,6 +2776,7 @@ impl Session {
             pending_joint_bases: Default::default(),
             last_capture_state: None,
             exploded: Default::default(),
+            exploded_view: None,
             pending_poses: None,
             config_baseline: None,
             study_model_baseline: None,
@@ -3953,6 +3958,14 @@ impl Session {
         }
     }
 
+    /// Stops the rebuild running beside the window ([`Session::settle_recheck`]) without taking
+    /// it: after the kernel the router asks first changed, its model would be the old kernel's,
+    /// and the design is built from nothing on the new one (`timeline.compute_all`), off the
+    /// window thread, where a recheck would only build it all again.
+    pub fn drop_recheck(&mut self) {
+        drop(self.recheck.take());
+    }
+
     /// The design built again from nothing (`timeline.compute_all`): a fresh model under the same
     /// validation, and nothing taken from the configuration rows built before (`config.activate`)
     /// or the clearance and interference checks. The fresh model keeps its results in `kept`, if
@@ -4871,10 +4884,11 @@ impl Session {
             // Pin each built body's actual evaluated name in its slot (respecting skipped Import
             // indices), so disambiguated names like `VIS (3)` stay stable when an earlier
             // same-named body or component is deleted or suppressed.
-            // An Endplate Connector keeps its names by end, past the ends it skipped, and a Mirror of
+            // An Endplate Connector keeps its names by end, past the ends it skipped, a Joint Plate by
+            // joint, plate and packer, and a Mirror of
             // bodies by body, past the bodies it left out.
             let has_skip = matches!(&f.kind, solidcraft_doc::FeatureKind::Import { skip, .. } if !skip.is_empty())
-                || matches!(f.kind, solidcraft_doc::FeatureKind::FrameEndPlate { .. })
+                || matches!(f.kind, solidcraft_doc::FeatureKind::FrameEndPlate { .. } | solidcraft_doc::FeatureKind::FrameJointPlate { .. })
                 || (matches!(f.kind, solidcraft_doc::FeatureKind::Mirror { .. }) && !left_out.is_empty());
             if !has_skip {
                 if made.len() <= f.body_names.len() && f.body_names.iter().zip(&made).all(|(slot, &name)| slot == name) {
@@ -5088,6 +5102,7 @@ impl Session {
                 || self.doc.differs_only_in_part_properties(&before.doc)
                 || self.doc.differs_only_in_appearance(&before.doc)
                 || self.doc.differs_only_in_browser(&before.doc)
+                || self.doc.differs_only_in_user_parameter_groups(&before.doc)
                 || self.doc.differs_only_in_drawings(&before.doc)
                 || self.doc.differs_only_in_sketch_colors(&before.doc)
                 || self.cable_routes_only_change(&before.doc))
@@ -5201,13 +5216,16 @@ impl Session {
         }
         let limit = self.doc.marker.unwrap_or(self.doc.features.len()).min(self.doc.features.len());
         for (index, f) in self.doc.features.iter().enumerate() {
-            let Some(sources) = cmd::copy_sources_of(&f.kind) else {
+            let sources = cmd::copy_sources_of(self, Some(f.id), &f.kind);
+            let is_feature_move_copy =
+                matches!(&f.kind, solidcraft_doc::FeatureKind::Move { copy: true, body_features, .. } if !body_features.is_empty());
+            if sources.is_none() && !is_feature_move_copy {
                 continue;
-            };
-            let active_pairs =
-                (index < limit && !f.suppressed && self.model.result(f.id).is_some_and(|r| r.error.is_none() && !r.skipped && !r.stale))
-                    .then(|| cmd::copy_pairs_for(self, f.id, &sources).map(|pairs| pairs.into_iter().collect()))
-                    .flatten();
+            }
+            let active_pairs = sources
+                .as_deref()
+                .filter(|_| index < limit && !f.suppressed && self.model.result(f.id).is_some_and(|r| r.error.is_none() && !r.skipped && !r.stale))
+                .and_then(|sources| cmd::copy_pairs_for(self, f.id, sources).map(|pairs| pairs.into_iter().collect()));
             out.insert(f.id, (active_pairs, f.body_names.clone()));
         }
         out
@@ -5231,7 +5249,7 @@ impl Session {
             .iter()
             .take(limit)
             .filter(|f| !f.suppressed && previous_copies.contains_key(&f.id))
-            .filter_map(|f| Some((f.id, cmd::copy_sources_of(&f.kind)?)))
+            .filter_map(|f| Some((f.id, cmd::copy_sources_of(self, Some(f.id), &f.kind)?)))
             .collect();
         if candidates.is_empty() {
             return false;
@@ -5778,8 +5796,9 @@ impl Session {
         if outermost {
             frames::reset_inner_undoable();
         }
-        let mut mapped = if outermost { frames::prepare_world_picks(self, spec.id, params)? } else { None };
-        let _copy_context = outermost.then(|| frames::copy_context(spec.id, mapped.as_mut()));
+        let world_picks = frames::take_host_world_picks() || outermost;
+        let mut mapped = if world_picks { frames::prepare_world_picks(self, spec.id, params)? } else { None };
+        let _copy_context = world_picks.then(|| frames::copy_context(spec.id, mapped.as_mut()));
         let params = mapped.as_ref().unwrap_or(params);
         let journal_form = outermost && self.crash_journal && crash::enabled();
         let form_replay_before = journal_form.then(|| self.form_replay_revision()).flatten();
@@ -6522,6 +6541,7 @@ impl Session {
             pending_joint_bases: self.pending_joint_bases.clone(),
             last_capture_state: self.last_capture_state.clone(),
             exploded: self.exploded.clone(),
+            exploded_view: self.exploded_view,
             // A copy solves and shows its own design, not the poses this one only shows.
             pending_poses: None,
             config_baseline: self.config_baseline.clone(),
@@ -6771,6 +6791,7 @@ impl Session {
             pending_joint_bases: Default::default(),
             last_capture_state: None,
             exploded: Default::default(),
+            exploded_view: None,
             pending_poses: None,
             config_baseline: None,
             study_model_baseline: None,
@@ -7696,6 +7717,7 @@ impl Session {
         self.pending_joint_bases = computed.pending_joint_bases;
         self.last_capture_state = computed.last_capture_state;
         self.exploded = computed.exploded;
+        self.exploded_view = computed.exploded_view;
         self.config_baseline = computed.config_baseline;
         self.study_model_baseline = computed.study_model_baseline;
         self.row_models = computed.row_models;
@@ -8352,6 +8374,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         metadata,
         params,
         text_params,
+        user_parameter_groups,
         features: _,
         marker,
         next_id,
@@ -8423,6 +8446,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *metadata == b.metadata
         && *params == b.params
         && *text_params == b.text_params
+        && *user_parameter_groups == b.user_parameter_groups
         && *marker == b.marker
         && *next_id == b.next_id
         && *reserved_body_names == b.reserved_body_names
