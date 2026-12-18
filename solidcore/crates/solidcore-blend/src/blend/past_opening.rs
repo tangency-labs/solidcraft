@@ -505,6 +505,7 @@ fn floor_faces(k: &Kernel, b: &Brep, floor: FaceId, tol: f64, size: f64) -> Resu
 
 /// The plan at the chain's end vertex `v` on its edge `e`; `None` where it does not apply.
 #[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 fn plan_at(
     k: &Kernel,
     b: &mut Brep,
@@ -514,6 +515,7 @@ fn plan_at(
     tol: f64,
     near: f64,
     size: f64,
+    runs_on: bool,
 ) -> Result<Option<PastOpening>> {
     let faces = edge::faces(b, e, None)?;
     let [s0, s1] = faces.as_slice() else {
@@ -696,9 +698,15 @@ fn plan_at(
                 }
             }
         }
-        // a step past the end along the edge, inside the opening
+        // a step past the end along the edge, inside the opening; (T-7369) where the chain runs
+        // on through the end, the opening's rim only touching it, a step down into the opening
+        // over its outline's middle
         let step = 0.25 * radius;
-        let beyond = end + onward * step;
+        let beyond = if runs_on {
+            o + x * (0.5 * (plo[0] + phi[0])) + y * (0.5 * (plo[1] + phi[1])) - d * step
+        } else {
+            end + onward * step
+        };
         let seen_beyond = seen(&frame, beyond);
         if !seen_beyond.iter().all(|q| q.is_finite()) {
             continue;
@@ -723,6 +731,33 @@ fn plan_at(
         found = Some(plan);
     }
     Ok(found)
+}
+
+/// Not upstream (T-7369): whether the chain `edges` runs on straight through `v` where an
+/// opening's rim touches it: two of its edges meet there, both between the same two faces, and
+/// one face more meets `v`, the opening's wall. At a turn of the chain (an L-shaped wall's foot,
+/// the floor and two walls at its inner corner) the two edges lie on different walls: no.
+///
+/// # Errors
+/// Those of the topology walks.
+pub fn runs_on_through(b: &Brep, v: VertexId, edges: &[EdgeId]) -> Result<bool> {
+    let mut at = Vec::new();
+    for &e in edges {
+        if edge::start_vertex(b, e)? == Some(v) || edge::end_vertex(b, e)? == Some(v) {
+            at.push(e);
+        }
+    }
+    let [e0, e1] = at.as_slice() else {
+        return Ok(false);
+    };
+    let faces_of = |e: EdgeId| -> Result<Vec<FaceId>> {
+        let mut f = edge::faces(b, e, None)?;
+        f.sort_unstable();
+        f.dedup();
+        Ok(f)
+    };
+    let (f0, f1) = (faces_of(*e0)?, faces_of(*e1)?);
+    Ok(f0.len() == 2 && f0 == f1 && vertex::faces(b, v)?.len() == 3)
 }
 
 /// Where a concave round of `radius` along the chain `edges` ends on an opening's wall and is
@@ -752,7 +787,7 @@ pub fn plan(
     }
     let tol = (size * crate::blend::fill_past_rim::SQUARE).max(1e-9);
     // the chain's end vertices: those one edge of the chain meets
-    let mut ends: Vec<(EdgeId, VertexId)> = Vec::new();
+    let mut ends: Vec<(EdgeId, VertexId, bool)> = Vec::new();
     let mut seen_at: Vec<(VertexId, usize)> = Vec::new();
     for &e in edges {
         if !is_concave_edge(k, b, e)? {
@@ -769,19 +804,22 @@ pub fn plan(
         }
     }
     for &(v, n) in &seen_at {
-        if n != 1 {
+        // (T-7369) and where the chain runs on through a vertex that an opening's rim touches:
+        // a third face there, the opening's wall
+        let runs_on = n == 2 && runs_on_through(b, v, edges)?;
+        if n != 1 && !runs_on {
             continue;
         }
         for &e in edges {
             if edge::start_vertex(b, e)? == Some(v) || edge::end_vertex(b, e)? == Some(v) {
-                ends.push((e, v));
+                ends.push((e, v, runs_on));
                 break;
             }
         }
     }
     let mut plans = Vec::new();
-    for (e, v) in ends {
-        if let Some(p) = plan_at(k, b, e, v, radius, tol, size * FIND, size)? {
+    for (e, v, runs_on) in ends {
+        if let Some(p) = plan_at(k, b, e, v, radius, tol, size * FIND, size, runs_on)? {
             plans.push(p);
         }
     }
