@@ -49,10 +49,13 @@ mod imp {
         }
         Ok(out)
     }
+    /// Writes the file whole or not at all: the bytes go to a temporary file beside it, which
+    /// replaces it in one rename ([`crate::safe_write::write_atomic`]). A full disk or a crash
+    /// half way leaves the file that was there, not a cut-off copy of the new one.
     pub fn write(path: &str, bytes: &[u8]) -> Result<()> {
         check_write(path)?;
         touched();
-        std::fs::write(path, bytes)
+        crate::safe_write::write_atomic(std::path::Path::new(path), bytes, false)
     }
     pub fn len(path: &str) -> Result<u64> {
         check(path)?;
@@ -1484,6 +1487,38 @@ pub fn read_to_string(path: &str, max: usize) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    /// What a write that fails part-way leaves behind: a process may write only 2 KiB of a file
+    /// (`ulimit -f`, as a full disk would cut it off), so writing 1 MiB fails after the first
+    /// 2 KiB. The file that was there stays whole and no temporary file is left (an export that
+    /// wrote in place left the first 2 KiB of the new file, the user's old copy gone).
+    #[cfg(unix)]
+    #[test]
+    fn a_write_that_fails_part_way_leaves_the_file_that_was_there() {
+        const OLD: &[u8] = b"the user's only copy, written by an earlier export";
+        if let Ok(target) = std::env::var("SC_VFS_PART_WAY_TARGET") {
+            // The child: limited to 2 KiB per file, so this write must fail, and say so.
+            let error = super::write(&target, &vec![b'x'; 1 << 20]).expect_err("a 1 MiB file does not fit the limit");
+            assert!(!error.to_string().is_empty());
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("solidcraft-vfs-part-way-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("export.obj");
+        std::fs::write(&target, OLD).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        // SIGXFSZ is ignored so the write returns an error instead of ending the process.
+        let status = std::process::Command::new("sh")
+            .args(["-c", "trap '' XFSZ; ulimit -f 4; exec \"$0\" --exact vfs::tests::a_write_that_fails_part_way_leaves_the_file_that_was_there --test-threads=1"])
+            .arg(&exe)
+            .env("SC_VFS_PART_WAY_TARGET", &target)
+            .status()
+            .unwrap();
+        assert!(status.success(), "the child's write did not fail cleanly: {status}");
+        assert_eq!(std::fs::read(&target).unwrap(), OLD, "the failed write changed the file");
+        let names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["export.obj"], "a temporary file was left behind");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     /// A design's link to a network location not allowed is never resolved to see whether it is
     /// an open design (Edit in Place asks that before the "network location" question), nor the
     /// file a file command moves or trashes (#27594).
