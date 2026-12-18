@@ -1016,6 +1016,15 @@ fn polygon_bound(
     dom: &Extent2d,
     limit: f64,
 ) -> Result<Option<f64>> {
+    // A zero move proves no displacement, but the original polygon
+    // can already have an outside handle. Let the clamp pass fix it.
+    let (lo, hi) = (dom.min(), dom.max());
+    if !moved
+        .iter()
+        .all(|p| lo.x <= p.x && p.x <= hi.x && lo.y <= p.y && p.y <= hi.y)
+    {
+        return Ok(None);
+    }
     let mut spent = 0.0_f64;
     for s in 0..traced.len() / 3 {
         k.check_cancelled(OP)?;
@@ -1790,6 +1799,27 @@ mod tests {
     /// bend, even when the budget would cover upstream's flatten; a gentle isoline with tiny
     /// monotone drift and a boundary turn at the same knot still flatten as upstream.
     #[test]
+    fn an_unmoved_interior_handle_must_still_be_in_the_domain() {
+        // Both neighbouring knots are well inside. The shared boundary
+        // routine leaves the outside handle alone, spending nothing.
+        let original = poly(0, (0.4, -1e-5), (0.5, 0.2), (0.6, 0.3));
+        let mut p = original.clone();
+        let ample = plane(1., 1., 1e-3);
+        assert!(fix(&mut p, &[0., 1., 2.], &ample));
+        assert_eq!(p[2].y, 0.);
+        assert!(ample.spent() > 0.);
+        let small = plane(1., 1., 1e-8);
+        let mut p = original;
+        let err = bounded(&mut p, &[0., 1., 2.], &DOM, &small).unwrap_err();
+        assert_eq!(
+            err.intersect_failure(),
+            Some(&IntersectFailure::MoveNotProved {
+                budget: small.budget
+            }),
+        );
+    }
+
+    #[test]
     fn a_monotone_in_domain_crossing_is_not_flattened() {
         for side in 0..4 {
             // Short oblique crossing whose flattened curvature radius is well below 2e-4:
@@ -1798,7 +1828,10 @@ mod tests {
             let mut p = poly(side, (0.5 - 1e-6, 0.0), (0.5, 2e-7), (0.5 + 1e-6, 4e-7));
             let traced = p.clone();
             let mut unbounded = p.clone();
-            let _ = fix_boundary_curves(&mut unbounded, &DOM, TOL, TOL).expect("unbounded");
+            assert!(
+                !fix_boundary_curves(&mut unbounded, &DOM, TOL, TOL).expect("unbounded"),
+                "side {side}: the crossing must report no move"
+            );
             assert_eq!(unbounded, traced, "side {side}: unbounded crossing");
             let _ = fix(&mut p, &[0.0, 1.0, 2.0], &b);
             assert_eq!(
@@ -1873,6 +1906,13 @@ mod tests {
                 iso, iso_up,
                 "side {side}: gentle monotone isoline still flattens"
             );
+
+            // At the boundary itself the crossing must stay on the face.
+            let mut contact = poly(side, (0.5 - 1e-6, -2e-7), (0.5, 0.0), (0.5 + 1e-6, 2e-7));
+            assert!(fix_boundary_curves(&mut contact, &DOM, TOL, TOL).expect("contact"));
+            for i in [2, 4] {
+                assert_eq!(unmap(side, contact[i]).1, 0.0, "side {side} point {i}");
+            }
 
             // Boundary turn (both neighbours on the same side of the knot): still flattened.
             let b_turn = plane(1.0, 1.0, 1e-2);
