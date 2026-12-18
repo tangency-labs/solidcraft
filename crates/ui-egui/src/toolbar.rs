@@ -698,7 +698,12 @@ impl FileAction {
             Self::Save => save(app),
             Self::SaveAs => save_as(app),
             Self::SaveAll => save_all(app),
-            Self::Undo => drop(app.run("edit.undo", json!({}))),
+            // While a spline is being placed, Undo takes its last point back first, as Ctrl+Z does.
+            Self::Undo => {
+                if !crate::tools::undo_spline_point(app) {
+                    drop(app.run("edit.undo", json!({})));
+                }
+            }
             Self::Redo => drop(app.run("edit.redo", json!({}))),
             Self::SaveJson => save_as_with_extension(app, "json"),
             Self::Revert => crate::documents::revert(app),
@@ -8671,7 +8676,8 @@ mod ribbon_label_tests {
                 for hovered in [false, true] {
                     let active = ribbon::tab_style(&t, crate::workspace::tab_accent(&t, tab), true, true, hovered);
                     let inactive = ribbon::tab_style(&t, crate::workspace::tab_accent(&t, tab), true, false, hovered);
-                    assert_eq!(active, ribbon::TabStyle { fill: accent.color, ink: accent.on_fill(&t), outline: Color32::TRANSPARENT });
+                    let (fill, ink) = accent.pill(&t);
+                    assert_eq!(active, ribbon::TabStyle { fill, ink, outline: Color32::TRANSPARENT });
                     assert_eq!(
                         inactive,
                         ribbon::TabStyle {

@@ -63,6 +63,7 @@ struct Rail {
     class_edge: EdgeId,
     curve: Curve,
     uv_curve: Curve,
+    primary_owns_uv: bool,
     mate_curve: Option<Curve>,
     count: usize,
     index: usize,
@@ -610,14 +611,17 @@ impl Recovery<'_> {
             eu::primary_edgeuse(self.fillets.brep(), rail)?,
             Solver::RailEdgeUseMissing { rail },
         )?;
-        let (uv, _) = eu::uv_trim_curve(self.fillets.brep(), primary)?;
+        let (uv, owner) = eu::uv_trim_curve(self.fillets.brep(), primary)?;
         let uv_curve = caller(uv, Solver::RailWithoutUvCurve { rail })?.copy(self.k)?;
         let mate = caller(
             eu::mate(self.fillets.brep(), primary)?,
             Solver::RailEdgeUseMissing { rail },
         )?;
-        let mate_curve = eu::uv_trim_curve(self.fillets.brep(), mate)?.0.cloned();
+        // The solver can borrow the other use's trim. Recovery must
+        // restore each slot as stored, including either empty slot.
+        let mate_curve = eu::uv_trim_curve_pointer(self.fillets.brep(), mate)?.cloned();
         Ok(Rail {
+            primary_owns_uv: owner == Some(primary),
             mate_curve,
             edge: rail,
             class_edge: rail,
@@ -1344,7 +1348,9 @@ impl Recovery<'_> {
                     )?;
                     self.fillets.set_edgeuse_uv_curve(
                         prim,
-                        Some(rail.uv_curve.copy(self.k)?),
+                        rail.primary_owns_uv
+                            .then(|| rail.uv_curve.copy(self.k))
+                            .transpose()?,
                         true,
                         true,
                     )?;
