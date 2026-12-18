@@ -471,7 +471,13 @@ fn precompute_edge(
     let mut trims = BTreeMap::new();
     for &eu in &rec.edgeuses {
         wk.check_cancelled(OP)?;
-        if let Some(c) = b.edgeuse(eu)?.uv_trim_curve.as_ref() {
+        let use_rec = b.edgeuse(eu)?;
+        // (a use listed here whose edge is another is checked with that edge's ends, as the
+        // walk's edge use check reads them: left to it)
+        if use_rec.edge != Some(e) {
+            continue;
+        }
+        if let Some(c) = use_rec.uv_trim_curve.as_ref() {
             let trim_surface = match eu1::face(b, eu)? {
                 Some(f) => b.face(f)?.surface.as_ref(),
                 None => None,
@@ -1743,6 +1749,38 @@ mod tests {
             let want = edge_checked(&mut k, &b, e, None);
             let failed = Err(crate::SolidError::invalid_input("test", "a trim check failed"));
             assert_eq!(edge_checked(&mut k, &b, e, Some(failed)), want, "{e:?}");
+        }
+    }
+
+    /// A use listed under an edge but linked to another edge is not precomputed with the
+    /// listing edge's ends (F31, F95): the walk's edge use check reads the ends of the use's own
+    /// edge, so that trim is left to it; the edge's own uses are precomputed.
+    #[test]
+    fn a_foreign_use_is_left_to_the_walk() {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 10.0, 20.0, 30.0).unwrap();
+        let edges = b.edge_list().to_vec();
+        let owned = |b: &Brep, e: EdgeId| -> Vec<EdgeuseId> {
+            b.edge(e)
+                .unwrap()
+                .edgeuses
+                .iter()
+                .copied()
+                .filter(|&eu| b.edgeuse(eu).unwrap().uv_trim_curve.is_some())
+                .collect()
+        };
+        let a = edges[0];
+        let foreign = edges[1..]
+            .iter()
+            .find_map(|&e| owned(&b, e).first().copied())
+            .expect("a use holding its trim");
+        let own = owned(&b, a);
+        assert!(!own.is_empty());
+        b.edge_mut(a).unwrap().edgeuses.push(foreign);
+        let pre = precompute_edge(&k, &b, a, 2, true).unwrap();
+        assert!(!pre.trims.contains_key(&foreign));
+        for eu in own {
+            assert!(pre.trims.contains_key(&eu), "{eu:?}");
         }
     }
 
