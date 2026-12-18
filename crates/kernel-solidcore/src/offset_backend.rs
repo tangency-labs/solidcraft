@@ -394,7 +394,7 @@ pub(crate) fn thinner_shell_hint(thickness: f64, failure: &SmError, first: Kerne
             if matches!(failure, SmError::WallFolds { .. }) =>
         {
             KernelError::Invalid(format!(
-                "shell: a wall of {t} mm does not fit, and no thinner wall builds either, so the wall is not the obstacle: \
+                "shell: the kernel refused a wall of {t} mm, and no thinner wall builds either, so the wall is not the obstacle: \
              a face of the body curves too tightly to offset inwards, or the body has faces too small or too many to offset into a solid \
              (a curve cut as many tiny flat pieces, for example); round the tight bend or rebuild the body with smoother faces"
             ))

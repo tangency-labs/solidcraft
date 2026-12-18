@@ -751,7 +751,7 @@ mod smlib {
         assert_eq!(
             e,
             crate::KernelError::Invalid(
-                "shell: a wall of 1.5875 mm does not fit, and no thinner wall builds either, so the wall is not the obstacle: \
+                "shell: the kernel refused a wall of 1.5875 mm, and no thinner wall builds either, so the wall is not the obstacle: \
                  a face of the body curves too tightly to offset inwards, or the body has faces too small or too many to offset into a solid \
                  (a curve cut as many tiny flat pieces, for example); round the tight bend or rebuild the body with smoother faces"
                     .into()
