@@ -18403,10 +18403,26 @@ fn issue_34865_inscribed_disc_sheet_thickens_accurately_at_large_scales() {
     all_fixes();
 
     let mut failures = Vec::new();
-    for s in [
-        20.0_f64, 16384.0, 19999.0, 20000.0, 20001.0, 32768.0, 65536.0, 200000.0,
-    ] {
-        let r = s * 0.5;
+    let cases = [
+        (20.0_f64, 0.5_f64),
+        (2000.0, 0.5),
+        (10_000.0, 0.5),
+        (16_384.0, 0.5),
+        (19_999.0, 0.5),
+        (20_000.0, 0.5),
+        (20_000.0, 0.49),
+        (20_000.0, 0.4),
+        (20_001.0, 0.5),
+        (30_000.0, 0.5),
+        (32_767.0, 0.5),
+        (32_768.0, 0.5),
+        (32_768.0, 0.49),
+        (65_536.0, 0.5),
+        (200_000.0, 0.5),
+    ];
+    for (s, frac) in cases {
+        let r = s * frac;
+        let center = s * 0.5;
         let mut sq_brep = run("sq_sheet", |k| {
             let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT)?;
             let dom = Extent2d::from_bounds(0.0, 0.0, s, s);
@@ -18426,7 +18442,7 @@ fn issue_34865_inscribed_disc_sheet_thickens_accurately_at_large_scales() {
         let square = Body::new(sq_brep);
         let cutter = extrude(
             &[SweepCurve::Arc {
-                center: [r, r, -r],
+                center: [center, center, -center],
                 axis: [0.0, 0.0, 1.0],
                 reference: [1.0, 0.0, 0.0],
                 radius: r,
@@ -18440,21 +18456,35 @@ fn issue_34865_inscribed_disc_sheet_thickens_accurately_at_large_scales() {
             false,
         )
         .unwrap();
-        let sheet = trim_sheet(&square, &cutter, &[[r, r, 0.0]]).unwrap();
+        let sheet = trim_sheet(&square, &cutter, &[[center, center, 0.0]]).unwrap();
         let thickness = s / 10.0;
         let expected = PI * r * r * thickness;
         match thicken(&sheet, thickness, false) {
             Ok(()) => {
                 let vol = sheet.volume(1e-9).unwrap();
                 let rel_err = (vol - expected).abs() / expected;
-                if rel_err >= 1e-9 {
+                let mut non_cyl_walls = 0usize;
+                session::read_body("inspect", &sheet, |_k, b| {
+                    for &f in b.face_list() {
+                        let surf = b.face(f)?.surface.as_ref().unwrap();
+                        match surf.kind() {
+                            solidcore::surface::surface::SurfaceKind::Plane(_) => {}
+                            solidcore::surface::surface::SurfaceKind::Cone(c)
+                                if c.is_cylinder() => {}
+                            _ => non_cyl_walls += 1,
+                        }
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                if rel_err >= 1e-9 || non_cyl_walls != 0 {
                     failures.push(format!(
-                        "s={s}: volume {vol} vs expected {expected} (rel={rel_err:.3e})"
+                        "s={s}, r={r}: volume {vol} vs expected {expected} (rel={rel_err:.3e}, non_cyl_walls={non_cyl_walls})"
                     ));
                 }
             }
             Err(e) => {
-                failures.push(format!("s={s}: thicken failed: {e:?}"));
+                failures.push(format!("s={s}, r={r}: thicken failed: {e:?}"));
             }
         }
     }

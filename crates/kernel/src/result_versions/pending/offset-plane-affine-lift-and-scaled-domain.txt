@@ -1,0 +1,1 @@
+offset: lift 2D B-splines affinely onto planes and scale offset domain containment checks (#34865)
