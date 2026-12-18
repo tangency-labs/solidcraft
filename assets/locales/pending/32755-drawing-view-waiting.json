@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.drawing_tool_view_waiting": "This view is still being drawn. Click again when it has updated."
+  },
+  "ar": {
+    "ui.drawing_tool_view_waiting": "لا يزال هذا المنظر قيد الرسم. انقر مرة أخرى بعد تحديثه."
+  },
+  "de": {
+    "ui.drawing_tool_view_waiting": "Diese Ansicht wird noch gezeichnet. Klicken Sie erneut, sobald sie aktualisiert ist."
+  },
+  "he": {
+    "ui.drawing_tool_view_waiting": "ההיטל הזה עדיין בשרטוט. לחצו שוב לאחר שיתעדכן."
+  },
+  "ja": {
+    "ui.drawing_tool_view_waiting": "このビューはまだ作図中です。更新されたらもう一度クリックしてください。"
+  },
+  "ko": {
+    "ui.drawing_tool_view_waiting": "이 뷰는 아직 그리는 중입니다. 업데이트된 후 다시 클릭하세요."
+  },
+  "vi": {
+    "ui.drawing_tool_view_waiting": "Hình chiếu này vẫn đang được vẽ. Hãy nhấp lại sau khi nó được cập nhật."
+  },
+  "zh": {
+    "ui.drawing_tool_view_waiting": "此视图仍在绘制中。请在更新完成后再次单击。"
+  }
+}

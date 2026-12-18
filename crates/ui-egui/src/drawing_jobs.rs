@@ -11,7 +11,8 @@ use crate::SolveApp;
 /// A view being drawn on a worker thread.
 pub struct Drawing {
     /// The work, and how long the worker took over it.
-    done: std::sync::mpsc::Receiver<(Done, std::time::Duration)>,
+    /// None in a test that keeps the views out of date ([`hold`]): nothing is waited for.
+    done: Option<std::sync::mpsc::Receiver<(Done, std::time::Duration)>>,
     /// The view being drawn (none: a picture's setup), and when it was asked for.
     view: Option<u64>,
     asked: web_time::Instant,
@@ -33,7 +34,7 @@ fn log_view(view: u64, worked: std::time::Duration, total: std::time::Duration) 
 
 /// Whether no drawing view is being drawn on a worker thread.
 pub fn idle(app: &SolveApp) -> bool {
-    app.drawing_job.is_none()
+    app.drawing_job.as_ref().is_none_or(|drawing| drawing.done.is_none())
 }
 
 /// Takes up what a worker has done, then starts on the next view out of date or picture to set up,
@@ -41,7 +42,8 @@ pub fn idle(app: &SolveApp) -> bool {
 /// that work here.
 pub fn tick(app: &mut SolveApp) -> bool {
     if let Some(drawing) = &app.drawing_job {
-        match drawing.done.try_recv() {
+        let Some(done) = &drawing.done else { return true };
+        match done.try_recv() {
             Ok((done, worked)) => {
                 if let Some(view) = drawing.view {
                     log_view(view, worked, drawing.asked.elapsed());
@@ -67,13 +69,26 @@ pub fn tick(app: &mut SolveApp) -> bool {
             let _ = tx.send((done, began.elapsed()));
         });
         if worker.is_ok() {
-            app.drawing_job = Some(Drawing { done: rx, view, asked });
+            app.drawing_job = Some(Drawing { done: Some(rx), view, asked });
             return true;
         }
         // No thread to draw on: draw here, as before.
         drawing_scene::cancel(&mut app.session);
     }
     drawing_scene::step(&mut app.session)
+}
+
+/// Puts a job that never ends in the place of the drawing's worker, so a test keeps the views out
+/// of date until [`release`]. It counts as idle, so the test's clicks don't wait for it.
+#[cfg(test)]
+pub(crate) fn hold(app: &mut SolveApp) {
+    app.drawing_job = Some(Drawing { done: None, view: None, asked: web_time::Instant::now() });
+}
+
+/// Lets [`tick`] start on the views [`hold`] kept out of date.
+#[cfg(test)]
+pub(crate) fn release(app: &mut SolveApp) {
+    app.drawing_job = None;
 }
 
 #[cfg(test)]

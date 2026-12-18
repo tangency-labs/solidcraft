@@ -52,10 +52,10 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
         draft.picks = None;
     }
     if clicked {
-        match edge_pick::pick(app, sheet, point, band, true) {
+        match edge_pick::pick(app, sheet, point, band) {
             Ok(Some((view, hole))) if is_hole(app, &hole) => toggle(app, &mut draft, (sheet, revision, view), hole),
             Ok(Some(_)) => app.set_status(tr("ui.drawing_centre_line_tool.not_round").to_owned(), true),
-            Ok(None) => {}
+            Ok(None) => edge_pick::say_if_waiting(app, sheet, point, band),
             Err(error) => app.set_status(error, true),
         }
     }
