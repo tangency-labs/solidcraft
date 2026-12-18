@@ -607,3 +607,44 @@ fn a_round_past_a_slab_over_a_hollow_builds_on_a_long_thin_plate() {
     within(v, want, 1e-9);
     assert_eq!(faces, 23);
 }
+
+/// #34666: a 40 x 30 x 20 box with its four upright edges rounded R5 and an internal spherical
+/// void of radius 1.9 at (20, 1.91, 18.09) (0.01 below z = 20 and 0.01 behind y = 0): rounding
+/// the top rim at r = 2 reaches 0.027 mm into the void over |x - 20| < 0.3208 mm, which sits
+/// strictly between the 32 uniform stations along the 30 mm y = 0 edge. The round must be refused
+/// as breaking through with fit radius just below the exact tangency limit
+/// r = (1.91 sqrt(2) - 1.9) / (sqrt(2) - 1) = 1.934144 mm.
+#[test]
+fn a_round_into_an_internal_void_sphere_is_refused_as_breaking_through() {
+    all_fixes();
+    let b = make_box([0.0, 0.0, 0.0], [40.0, 30.0, 20.0]).unwrap();
+    let verticals = [
+        edge_at(&b, [0.0, 0.0, 10.0]),
+        edge_at(&b, [40.0, 0.0, 10.0]),
+        edge_at(&b, [40.0, 30.0, 10.0]),
+        edge_at(&b, [0.0, 30.0, 10.0]),
+    ];
+    blend(&b, Blend::Round, &verticals, &[5.0], &[], Corners::Filled).unwrap();
+    let void = make_sphere([20.0, 1.91, 18.09], 1.9).unwrap();
+    let b = boolean::boolean(b, void, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+
+    let top_edges: Vec<usize> = [
+        [20.0, 0.0, 20.0],
+        [40.0, 15.0, 20.0],
+        [20.0, 30.0, 20.0],
+        [0.0, 15.0, 20.0],
+        [5.0 - 5.0 * std::f64::consts::FRAC_1_SQRT_2, 5.0 - 5.0 * std::f64::consts::FRAC_1_SQRT_2, 20.0],
+        [35.0 + 5.0 * std::f64::consts::FRAC_1_SQRT_2, 5.0 - 5.0 * std::f64::consts::FRAC_1_SQRT_2, 20.0],
+        [35.0 + 5.0 * std::f64::consts::FRAC_1_SQRT_2, 25.0 + 5.0 * std::f64::consts::FRAC_1_SQRT_2, 20.0],
+        [5.0 - 5.0 * std::f64::consts::FRAC_1_SQRT_2, 25.0 + 5.0 * std::f64::consts::FRAC_1_SQRT_2, 20.0],
+    ]
+    .into_iter()
+    .map(|p| edge_at(&b, p))
+    .collect();
+
+    let s2 = std::f64::consts::SQRT_2;
+    let limit = (1.91 * s2 - 1.9) / (s2 - 1.0);
+    breaks_through(round(&b, &top_edges, &[2.0]), limit, [20.0, 0.0, 20.0]);
+}
