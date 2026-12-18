@@ -470,7 +470,7 @@ fn side_trim_edges(body: &Body, near_x: f64) -> Vec<Vec<b::OrientedEdge>> {
     let original = Patch::of(r, 0).unwrap();
     let near = Side::ALL.into_iter().find(|s| (original.at(*s, 0.5).unwrap().x - near_x).abs() < 1e-9).expect("the moving side");
     let far_edges = side_edges(r, 0, &original, near.opposite(), 1e-9).unwrap();
-    side_trims(r, 0, &original, near, &far_edges)
+    side_trims(r, 0, &original, near, &far_edges, body.size() * 1e-6 + 1e-9)
 }
 
 /// The edge counts of the runs [`side_trim_edges`] finds.
@@ -649,4 +649,27 @@ fn a_match_refuses_a_notch_whose_side_moves() {
     let err = match_surface(&notched_plate(false, vec![]), &pick, &short, &at12, Continuity::G1).unwrap_err().to_string();
     println!("notch at the moved side: {err}");
     assert!(err.contains("the rebuilt side no longer runs through its ends"), "{err}");
+}
+
+/// A notch far shallower than the parameter band the kept side is picked by (a thousandth of
+/// the 20 mm side, 0.02 mm) is still a notch: the runs are read at modelling tolerance (twice
+/// the edges' own tolerance or a millionth of the size, both far under 0.01 mm). A 4 × 0.01
+/// notch at x 8..12 in the side y = 0, matched as in the issue: one run of three edges, and the
+/// face is the 25 × 20 rectangle less 0.04 mm², the three cut lines (4.02 mm) each within the
+/// drop's tolerance `tol`, 8 kernel edges.
+#[test]
+fn a_match_keeps_a_shallow_notch() {
+    let (target, picks, pick) = coplanar_target();
+    let p: Vec<Vec2> = [(0.0, 0.0), (8.0, 0.0), (8.0, 0.01), (12.0, 0.01), (12.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0)]
+        .into_iter()
+        .map(|(x, y)| Vec2::new(x, y))
+        .collect();
+    let shallow = plate(Loop2::polygon(&p), vec![]);
+    assert_eq!(side_trim_runs(&shallow, 20.0), vec![3]);
+    let made = match_surface(&shallow, &pick, &target, &picks, Continuity::G1).unwrap();
+    let tol = crate::smlib_sweeps::curve_tolerance(&made);
+    let area = the_area(&made);
+    println!("shallow notch kept: area {area} (want 499.96)");
+    assert!((area - 499.96).abs() <= 4.02 * tol + 1e-9 * 500.0, "area {area}");
+    assert_eq!(made.edge_count(), 8);
 }

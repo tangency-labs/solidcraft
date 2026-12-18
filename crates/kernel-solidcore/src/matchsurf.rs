@@ -147,7 +147,7 @@ pub fn match_surface(body: &Body, faces: &[Vec3], target: &Body, target_pick: &[
     // carried onto the rebuilt surface, cut where it was (#34058). So is a notch cut into a side
     // the match rebuilds between its two ends (#34302), its ends read against the rebuilt surface
     // over its whole box, before anything is cut from it.
-    let trims = side_trims(record, face, &original, near, &far_edges);
+    let trims = side_trims(record, face, &original, near, &far_edges, body.size() * 1e-6 + 1e-9);
     let rebuilt = if trims.is_empty() { None } else { Some(Patch::of(sheet.record(), 0)?) };
     let sheet = keep_holes(record, face, &far_edges, sheet, mid_far)?;
     let sheet = match rebuilt {
@@ -218,9 +218,11 @@ fn does_not_fit(what: &str, why: &str) -> KernelError {
 /// rebuilt between them).
 ///
 /// The outer loop (the one that holds `far_edges`) is split into runs: maximal chains of edges
-/// whose middle lies on no side of the face's parameter rectangle ([`on_side`], read at the
-/// parameters of the point's foot on the surface, so an edge held a little off its surface, as
-/// an imported one may be, is still read on its side). A run starts and ends on that
+/// whose middle lies on no side of the face's parameter rectangle, at modelling tolerance
+/// ([`sides_at`]: the middle's foot on the surface within `reach` of a side, `reach` twice the
+/// larger of the edge's own tolerance and `tol`, the body's accuracy; an edge is held within its
+/// tolerance of the face's boundary, so its middle is within that of a side and its foot within
+/// twice that; a notch shallower than that is no notch at that tolerance). A run starts and ends on that
 /// rectangle's boundary, and is read by the sides its two ends lie on alone. Both ends on the
 /// same lateral side and neither at a corner (on the moved or the kept side too): the run cuts
 /// into that side between the two ends (a notch, a bite), the region it cuts off lies along that
@@ -231,7 +233,7 @@ fn does_not_fit(what: &str, why: &str) -> KernelError {
 /// the match rebuilds starts: a tapered sheet's slanted side, a corner cut there). An edge that
 /// cannot be read is read as along a side, so it starts no run (main's path: [`side_edges`]
 /// skips it the same way).
-fn side_trims(record: &b::Brep, face: usize, patch: &Patch, near: Side, far_edges: &Chain) -> Vec<Vec<b::OrientedEdge>> {
+fn side_trims(record: &b::Brep, face: usize, patch: &Patch, near: Side, far_edges: &Chain, tol: f64) -> Vec<Vec<b::OrientedEdge>> {
     let Some(f) = record.faces.get(face) else { return Vec::new() };
     let holds_far = |edges: &[b::OrientedEdge]| edges.iter().any(|u| far_edges.iter().any(|(e, _)| *e == u.edge as usize));
     let Some(outer) = f.loops.iter().find_map(|l| match l {
@@ -240,12 +242,19 @@ fn side_trims(record: &b::Brep, face: usize, patch: &Patch, near: Side, far_edge
     }) else {
         return Vec::new();
     };
-    // Whether an edge runs along a side: its middle on one, as `side_edges` reads the kept side.
+    // How near a side an edge's points must drop to be on it.
+    let reach = |u: &b::OrientedEdge| 2.0 * record.edges.get(u.edge as usize).map_or(tol, |e| e.tolerance.max(tol));
+    // The sides a point of edge use `u` drops onto.
+    let sides_of = |p: Vec3, u: &b::OrientedEdge| match patch.parameters(p) {
+        Some(uv) => sides_at(patch, uv, reach(u)),
+        None => Vec::new(),
+    };
+    // Whether an edge runs along a side: its middle on one.
     let along_a_side = |u: &b::OrientedEdge| {
         let Some(e) = record.edges.get(u.edge as usize) else { return true };
         let Ok(c) = ExactCurve::read(e.parameters()) else { return true };
-        let Some(uv) = c.point(0.5 * (e.interval[0] + e.interval[1])).and_then(|p| patch.parameters(p)) else { return true };
-        Side::ALL.into_iter().any(|s| on_side(patch, s, uv))
+        let Some(mid) = c.point(0.5 * (e.interval[0] + e.interval[1])) else { return true };
+        !sides_of(mid, u).is_empty()
     };
     let along: Vec<bool> = outer.iter().map(along_a_side).collect();
     // Start just after an edge along a side (the loop holds the kept side's), so no run is split
@@ -255,8 +264,11 @@ fn side_trims(record: &b::Brep, face: usize, patch: &Patch, near: Side, far_edge
     };
     let ends = [near, near.opposite()];
     let lateral: Vec<Side> = Side::ALL.into_iter().filter(|s| !ends.contains(s)).collect();
-    // A point on lateral side `s` between its corners.
-    let inside_on = |p: Vec3, s: Side| patch.parameters(p).is_some_and(|uv| on_side(patch, s, uv) && !ends.iter().any(|o| on_side(patch, *o, uv)));
+    // A point of edge use `u` on lateral side `s`, between its corners.
+    let inside_on = |p: Vec3, u: &b::OrientedEdge, s: Side| {
+        let sides = sides_of(p, u);
+        sides.contains(&s) && !ends.iter().any(|o| sides.contains(o))
+    };
     let mut out = Vec::new();
     let mut run: Vec<b::OrientedEdge> = Vec::new();
     for k in 1..=outer.len() {
@@ -267,8 +279,8 @@ fn side_trims(record: &b::Brep, face: usize, patch: &Patch, near: Side, far_edge
             continue;
         }
         let done = std::mem::take(&mut run);
-        let cuts_a_lateral_side = match run_ends(record, &done) {
-            Ok(Some([a, z])) => lateral.iter().any(|s| inside_on(a, *s) && inside_on(z, *s)),
+        let cuts_a_lateral_side = match (run_ends(record, &done), done.first(), done.last()) {
+            (Ok(Some([a, z])), Some(head), Some(tail)) => lateral.iter().any(|s| inside_on(a, head, *s) && inside_on(z, tail, *s)),
             _ => false,
         };
         if cuts_a_lateral_side {
@@ -350,23 +362,28 @@ fn keep_side_trims(record: &b::Brep, trims: &[Vec<b::OrientedEdge>], rebuilt: &P
 }
 
 /// The sides of `made` (a surface over its whole parameter box) that `p` drops onto: none
-/// unless its foot q there is a true foot (p − q along the normal at q, within `tol`: a point
-/// beyond the box projects onto its boundary with a sideways offset), else each side whose point
-/// at q's own parameter along it is within `tol` of q (two at a corner, none inside).
+/// unless its foot q there is a true foot (q plus or minus the unit normal there times |p − q| is
+/// p, within `tol`: a point beyond the box projects onto its boundary with a sideways offset),
+/// else [`sides_at`] q within `tol` (two at a corner, none inside).
 fn foot_sides(made: &Patch, p: Vec3, tol: f64) -> Vec<Side> {
-    let Some(uv) = made.parameters(p) else { return Vec::new() };
-    let Some((q, su, sv)) = made.surface.derivs(uv[0], uv[1]) else { return Vec::new() };
-    let Some(n) = su.cross(sv).normalized() else { return Vec::new() };
-    let d = p - q;
-    if (d - n * d.dot(n)).len() > tol {
+    let (Some(uv), Some((n, h))) = (made.parameters(p), made.normal_near(p)) else { return Vec::new() };
+    let Some(q) = made.surface.point(uv) else { return Vec::new() };
+    if (q + n * h).dist(p).min((q - n * h).dist(p)) > tol {
         return Vec::new();
     }
+    sides_at(made, uv, tol)
+}
+
+/// The sides of `patch`'s parameter rectangle the surface point at `uv` lies on, in space: each
+/// side whose point at `uv`'s own parameter along it is within `reach` of it.
+fn sides_at(patch: &Patch, uv: [f64; 2], reach: f64) -> Vec<Side> {
+    let Some(q) = patch.surface.point(uv) else { return Vec::new() };
     Side::ALL
         .into_iter()
         .filter(|s| {
-            let (fixed, _) = s.fixed_and_along(made.ranges[0], made.ranges[1]);
+            let (fixed, _) = s.fixed_and_along(patch.ranges[0], patch.ranges[1]);
             let on = if s.is_u() { [fixed, uv[1]] } else { [uv[0], fixed] };
-            made.surface.point(on).is_some_and(|e| e.dist(q) <= tol)
+            patch.surface.point(on).is_some_and(|e| e.dist(q) <= reach)
         })
         .collect()
 }
@@ -728,6 +745,8 @@ fn nearest_side(face: &Patch, poly: &[Vec3]) -> Result<Side> {
 /// The face's own edges that run along a side of its parameter rectangle, chained head to tail.
 /// A match keeps the far side's own edges, so they must be a chain that runs on.
 fn side_edges(r: &b::Brep, face: usize, patch: &Patch, side: Side, tol: f64) -> Result<Chain> {
+    let (fixed, along) = side.fixed_and_along(patch.ranges[0], patch.ranges[1]);
+    let band = (along.1 - along.0).abs().max(1e-12) * 1e-3;
     let f = r.faces.get(face).ok_or_else(|| KernelError::Invalid(format!("no face {face}")))?;
     let mut pool: Vec<usize> = Vec::new();
     for l in &f.loops {
@@ -741,7 +760,8 @@ fn side_edges(r: &b::Brep, face: usize, patch: &Patch, side: Side, tol: f64) -> 
             if patch.surface.point(uv).is_none_or(|q| q.dist(p) > tol) {
                 continue;
             }
-            if on_side(patch, side, uv) && !pool.contains(&e) {
+            let got = if side.is_u() { uv[0] } else { uv[1] };
+            if (got - fixed).abs() <= band && !pool.contains(&e) {
                 pool.push(e);
             }
         }
@@ -771,15 +791,6 @@ fn side_edges(r: &b::Brep, face: usize, patch: &Patch, side: Side, tol: f64) -> 
         return Err(KernelError::Invalid("the face's edges along that boundary do not run on from one another".into()));
     }
     Ok(chain)
-}
-
-/// Whether the point at parameters `uv` of `patch` lies on `side` of its parameter rectangle:
-/// the parameter the side pins within a thousandth of the span the side runs over.
-fn on_side(patch: &Patch, side: Side, uv: [f64; 2]) -> bool {
-    let (fixed, along) = side.fixed_and_along(patch.ranges[0], patch.ranges[1]);
-    let band = (along.1 - along.0).abs().max(1e-12) * 1e-3;
-    let got = if side.is_u() { uv[0] } else { uv[1] };
-    (got - fixed).abs() <= band
 }
 
 /// The faces of `target` that bound every edge of the chain and whose tangent plane holds the
