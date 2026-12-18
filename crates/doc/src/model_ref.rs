@@ -133,6 +133,24 @@ pub struct IntersectionPoint {
     pub intersection: LineIntersection,
 }
 
+/// Where a named edge crosses the cutting plane of the section view the point is read on: a corner
+/// the section draws, as where its cut crosses a hole's rim, which is no vertex of the model.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EdgeCrossing {
+    pub edge: ModelEdge,
+    /// Where it was picked, in the design's frame: of the edge's crossings, the one nearest here.
+    /// A circle crosses a plane through its centre twice, once on each side.
+    pub near: Vec3,
+}
+
+/// Saved wrapper for an edge-crossing point: `{"crossing": {"edge": …, "near": […]}}`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CrossingPoint {
+    pub crossing: EdgeCrossing,
+}
+
 /// A drawing's centre annotation as a point of a chain or a set, by its id: saved as a distance
 /// between centres saves the same ends (`{"mark": id}`, `{"line_end": {"line": id, "end": 0}}`,
 /// `{"circle": id}`), and found again through the annotation's own references each time.
@@ -161,13 +179,15 @@ impl CentrePoint {
 }
 
 /// A named point: a corner or circle/arc centre on one body ([`BodyPoint`]), the virtual sharp
-/// where two named lines intersect ([`IntersectionPoint`]), or, in a drawing's chain or set only, a
-/// centre annotation's point ([`CentrePoint`]).
+/// where two named lines intersect ([`IntersectionPoint`]), where a named edge crosses a section's
+/// cutting plane ([`CrossingPoint`]), or, in a drawing's chain or set only, a centre annotation's
+/// point ([`CentrePoint`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ModelPoint {
     Body(BodyPoint),
     Intersection(IntersectionPoint),
+    Crossing(CrossingPoint),
     Centre(CentrePoint),
 }
 
@@ -182,12 +202,20 @@ impl ModelPoint {
         matches!(self, ModelPoint::Body(point) if point.centre)
     }
 
+    /// Where the named `edge` crosses the cutting plane of the section it is read on, the crossing
+    /// nearest `near`.
+    pub fn crossing(edge: ModelEdge, near: Vec3) -> ModelPoint {
+        ModelPoint::Crossing(CrossingPoint { crossing: EdgeCrossing { edge, near } })
+    }
+
     /// The underlying model references this point depends on: one for a corner or centre, two
-    /// (one per line) for a line intersection. A centre annotation's are the annotation's.
+    /// (one per line) for a line intersection, the edge for a crossing. A centre annotation's are
+    /// the annotation's.
     pub fn references(&self) -> Vec<Reference<'_>> {
         match self {
             ModelPoint::Body(point) => vec![Reference::Point(point)],
             ModelPoint::Intersection(point) => vec![point.intersection.a.reference(), point.intersection.b.reference()],
+            ModelPoint::Crossing(point) => vec![Reference::Edge(&point.crossing.edge)],
             ModelPoint::Centre(_) => Vec::new(),
         }
     }
@@ -196,7 +224,7 @@ impl ModelPoint {
     pub fn annotation(&self) -> Option<u64> {
         match self {
             ModelPoint::Centre(point) => Some(point.annotation()),
-            ModelPoint::Body(_) | ModelPoint::Intersection(_) => None,
+            ModelPoint::Body(_) | ModelPoint::Intersection(_) | ModelPoint::Crossing(_) => None,
         }
     }
 }
