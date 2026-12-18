@@ -2644,11 +2644,6 @@ fn touch_inverted_cycle(
     best.map(|(_, e, _, snaps)| (e, snaps))
 }
 
-/// Bounded work for the facet angle: a face whose boundary would get more than
-/// [`size::MAX_ANGLE_BOUNDARY`] segments has its curved edges sampled again at twice the angle,
-/// as often as it takes, down to the tolerance alone (a plate with a thousand small holes is
-/// not worth a hundred times the work to draw each hole round). An edge keeps one set of nodes
-/// for both its faces, at the coarser of their levels, so every rim of a crowded face gets the
 /// Segments an edge loop needs to enclose an area in its face's (u, v).
 const MIN_LOOP_SEGMENTS: usize = 3;
 
@@ -2701,7 +2696,19 @@ fn split_thin_loops(b: &brep::Brep, nodes: &mut [edges::Nodes]) -> Vec<(usize, T
     failed
 }
 
-/// same share whatever the order of the faces.
+/// Bounded work for the facet angle: a face whose boundary would get more than
+/// [`size::MAX_ANGLE_BOUNDARY`] segments has the curved edges of its small loops sampled again at
+/// twice the angle, as often as it takes, down to the tolerance alone (a plate with a thousand
+/// small holes is not worth a hundred times the work to draw each hole round). An edge keeps one
+/// set of nodes for both its faces, at the coarser of their levels, so every rim of a crowded face
+/// gets the same share whatever the order of the faces.
+///
+/// Only a loop small next to its face (a hole, at most [`SMALL_LOOP`] of the face's extent) is
+/// relaxed. A loop that spans its face is the face's own outline: coarser chords there cut across
+/// a narrow face, whose triangles then stand on edge (#33085: the strips along an 800 mm ball
+/// screw's thread, each one loop of 62 helix edges, got chords of about 47 degrees whose sag, 0.66
+/// mm, was the strip's width; 9252 display triangles turned against the surface, against 3229
+/// with the outline kept to the angle, nearly all of them slivers under 0.02 mm2).
 fn relax_crowded_faces(
     b: &brep::Brep,
     jobs: &[(usize, f64)],
@@ -2720,6 +2727,7 @@ fn relax_crowded_faces(
             .get(e)
             .is_some_and(|e| !matches!(e.curve, Curve::Line { .. }))
     };
+    let small = small_loop_edges(b, nodes);
     let mut level: Vec<u8> = vec![0; nodes.len()];
     for l in 1..=size::MAX_RELAX {
         let segments = |e: &usize| {
@@ -2731,7 +2739,11 @@ fn relax_crowded_faces(
             .iter()
             .filter(|es| es.iter().map(segments).sum::<usize>() > MAX_ANGLE_BOUNDARY)
             .flatten()
-            .filter(|e| level.get(**e).copied().unwrap_or(0) < l && curved(**e))
+            .filter(|e| {
+                level.get(**e).copied().unwrap_or(0) < l
+                    && curved(**e)
+                    && small.get(**e).copied().unwrap_or(false)
+            })
             .copied()
             .collect();
         crowded.sort_unstable();
@@ -2762,6 +2774,46 @@ fn relax_crowded_faces(
         }
     }
     kept
+}
+
+/// The largest share of its face's extent a loop may have and still count as small: a hole,
+/// whose edges [`relax_crowded_faces`] may sample coarser.
+const SMALL_LOOP: f64 = 0.25;
+
+/// Whether each edge lies on a loop at most [`SMALL_LOOP`] of its face's extent, in any face it
+/// bounds: the edges [`relax_crowded_faces`] may relax. Extents are the diagonals of the boxes of
+/// the edges' nodes, taken once, before any edge is relaxed.
+fn small_loop_edges(b: &brep::Brep, nodes: &[edges::Nodes]) -> Vec<bool> {
+    let mut small = vec![false; nodes.len()];
+    for f in &b.faces {
+        let face = extent(nodes, face_edges(f).map(|oe| oe.edge as usize));
+        for l in &f.loops {
+            let Loop::Edges { edges: uses } = l else {
+                continue;
+            };
+            if extent(nodes, uses.iter().map(|u| u.edge as usize)) <= SMALL_LOOP * face {
+                for u in uses {
+                    if let Some(s) = small.get_mut(u.edge as usize) {
+                        *s = true;
+                    }
+                }
+            }
+        }
+    }
+    small
+}
+
+/// The diagonal of the box of the given edges' nodes (0 for none).
+fn extent(nodes: &[edges::Nodes], es: impl Iterator<Item = usize>) -> f64 {
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for p in es.filter_map(|e| nodes.get(e)).flat_map(|n| n.points.iter()) {
+        for ((l, h), x) in lo.iter_mut().zip(hi.iter_mut()).zip([p.x, p.y, p.z]) {
+            *l = l.min(x);
+            *h = h.max(x);
+        }
+    }
+    let squared: f64 = lo.iter().zip(&hi).map(|(l, h)| (h - l) * (h - l)).sum();
+    if squared.is_finite() { squared.sqrt() } else { 0.0 }
 }
 
 /// Twice the signed area of a parameter polygon.
