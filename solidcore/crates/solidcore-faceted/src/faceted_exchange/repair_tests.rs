@@ -127,6 +127,10 @@ fn repair_says_where_one_closed_surface_touches_itself_along_an_edge() {
         p.extend(q);
         (p, t)
     };
+    assert_eq!(
+        pinched_edges(&shells, &shell_triangles, NEVER).unwrap(),
+        None
+    );
     let shared = repair(&shells, &shell_triangles, NEVER).unwrap().report;
     if !shared.closed() {
         assert!(

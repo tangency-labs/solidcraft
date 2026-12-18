@@ -1972,11 +1972,16 @@ fn pinched_edges(
     facets
         .try_reserve(triangles.len())
         .map_err(|_| RepairError::Limit)?;
+    let mut welded = Vec::new();
+    welded
+        .try_reserve(triangles.len())
+        .map_err(|_| RepairError::Limit)?;
     for (i, t) in triangles.iter().enumerate() {
         if i % 1024 == 0 && cancelled() {
             return Err(RepairError::Cancelled);
         }
         let t = t.map(|c| same.get(c as usize).copied().unwrap_or(c));
+        welded.push(t);
         let [a, b, c] = t;
         if area_vector(positions, a, b, c) == [0.0; 3] || !facets.insert(sorted_tri(t)) {
             return Ok(None);
@@ -1998,6 +2003,36 @@ fn pinched_edges(
             _ => return Ok(None),
         }
     }
+    // One surface, not shells meeting along edges: its facets are all joined across edges of
+    // two facets (union-find, by facet).
+    let mut root: Vec<usize> = (0..welded.len()).collect();
+    let mut across = HashMap::<(u32, u32), usize>::new();
+    across
+        .try_reserve(welded.len().saturating_mul(2))
+        .map_err(|_| RepairError::Limit)?;
+    for (i, &t) in welded.iter().enumerate() {
+        if i % 1024 == 0 && cancelled() {
+            return Err(RepairError::Cancelled);
+        }
+        for (a, b) in sides(t) {
+            let k = key(a, b);
+            if uses.get(&k) != Some(&[1, 1]) {
+                continue;
+            }
+            if let Some(j) = across.remove(&k) {
+                let (ri, rj) = (find_root(&mut root, i), find_root(&mut root, j));
+                if let Some(r) = root.get_mut(ri) {
+                    *r = rj;
+                }
+            } else {
+                across.insert(k, i);
+            }
+        }
+    }
+    let one = find_root(&mut root, 0);
+    if (1..welded.len()).any(|i| find_root(&mut root, i) != one) {
+        return Ok(None);
+    }
     let at = |c: u32| positions.get(c as usize).copied();
     let first = pinched
         .iter()
@@ -2011,6 +2046,21 @@ fn pinched_edges(
         })
         .min_by(|x, y| cmp_point(&x[0], &y[0]).then_with(|| cmp_point(&x[1], &y[1])));
     Ok(first.map(|first| (pinched.len(), first)))
+}
+
+/// The root of facet `i` in a union-find, halving the path on the way.
+fn find_root(root: &mut [usize], mut i: usize) -> usize {
+    while let Some(&up) = root.get(i) {
+        if up == i {
+            break;
+        }
+        let above = root.get(up).copied().unwrap_or(up);
+        if let Some(r) = root.get_mut(i) {
+            *r = above;
+        }
+        i = up;
+    }
+    i
 }
 
 /// Why the repair refuses when the weld does: a limit stays a limit (the weld could not reserve
