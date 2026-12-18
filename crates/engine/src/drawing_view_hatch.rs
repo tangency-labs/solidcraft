@@ -909,7 +909,7 @@ mod tests {
             closed: None,
             cut: cut_map,
             section_edges: BTreeMap::new(),
-            part_names: BTreeMap::new(),
+            part_names: Default::default(),
         };
         let frame = ViewFrame::new(plane, "1:1".parse().unwrap(), Vec2::new(150.0, 10.0), Vec2::new(200.0, 150.0)).unwrap();
 
