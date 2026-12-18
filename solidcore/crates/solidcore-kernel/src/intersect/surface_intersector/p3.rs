@@ -4838,6 +4838,141 @@ mod tests {
     /// along a curve that approaches that boundary quartically (`z = 25 - (y - 15)^4 / 2000`).
     /// The trace must step cleanly through the tangency without stalling short and leaving an
     /// open gap (#30927).
+    /// #34749: a plane meets a 1 mm offset of a wall right on the offset's u boundary, as a
+    /// shell's mitre meets an offset loft face of the #25995 dome. The offset's boundary iso
+    /// curve is an approximation whose parameter is not the surface's own, so the start point
+    /// found on it lay 2.8 µm off the section and the trace stalled into two point curves (no
+    /// curve for the mitre). The start is now moved onto the surface along that boundary, and
+    /// the section comes out as the one straight curve worked out by hand from the wall's
+    /// straight extension span (rows 0 to 3 of the net below, taken from the dome).
+    #[test]
+    fn a_plane_meeting_an_offset_wall_on_its_boundary_traces_one_curve() {
+        use crate::geom::extent2d::SS_NONE;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+        use crate::surface::offset_surface::OffsetSurface;
+
+        let k = Kernel::default();
+        // The dome's mitre plane, x = 0, as its face carries it.
+        let (lo, hi) = (-2.2410014084630787, 52.27944537364399);
+        let corner = |y: f64, z: f64| CPoint::new(0.0, y, z, NOW);
+        let plane_net = vec![
+            vec![
+                corner(-27.26022339105355, -34.757282625766386),
+                corner(-27.26022339105355, 19.76316415634068),
+            ],
+            vec![
+                corner(27.260223391053515, -34.757282625766386),
+                corner(27.260223391053515, 19.76316415634068),
+            ],
+        ];
+        let plane = Surface::from(BSplineSurface::from_nurb(
+            NurbSurface::new(plane_net, 1, 1, vec![lo, lo, hi, hi], vec![lo, lo, hi, hi])
+                .expect("plane"),
+            false,
+        ));
+        let plane_domain = Extent2d::from_bounds(lo, lo, hi, hi);
+        // The loft wall near its start: the profile's first eight control points (a straight
+        // extension span, then the curve), straight up in z.
+        let profile = [
+            [-1.8058008582268825, -17.67290898083131],
+            [-1.2038672388179217, -18.11527265388754],
+            [-0.6019336194089608, -18.55763632694377],
+            [0.0, -19.0],
+            [8.493925919625877, -25.242223639481388],
+            [21.496786238770262, -28.318872137854356],
+            [38.85785753922731, -37.175124649719336],
+            [51.75791777556748, -42.32186796156097],
+        ];
+        let heights = [
+            -14.758998591537456,
+            -15.505999061024971,
+            -16.252999530512486,
+            -17.0,
+        ];
+        let net = profile
+            .iter()
+            .map(|&[x, y]| heights.iter().map(|&z| CPoint::new(x, y, z, 1.0)).collect())
+            .collect();
+        let u0 = -0.01053391053658101;
+        let u_knots = vec![
+            u0,
+            u0,
+            u0,
+            u0,
+            0.0,
+            0.0,
+            0.0,
+            0.1486447223691217,
+            0.2218024632301313,
+            0.2938863946321207,
+            0.3647822323979031,
+            0.4347005761928173,
+        ];
+        let v0 = 2.2529995305124855;
+        let v_knots = vec![v0, v0, v0, v0, 3.0, 3.0, 3.0, 4.0];
+        let base = Surface::from(BSplineSurface::from_nurb(
+            NurbSurface::new(net, 3, 3, u_knots, v_knots).expect("wall"),
+            false,
+        ));
+        let offset =
+            Surface::from(OffsetSurface::new(&k, 1.0, base, true, SS_NONE).expect("offset"));
+        let offset_domain = Extent2d::from_bounds(u0, v0, 0.2, 3.0);
+
+        let found = plane
+            .global_surface_intersect(
+                &k,
+                &plane_domain,
+                &offset,
+                &offset_domain,
+                [true, true],
+                Some(2.5e-6),
+                Some(20.0_f64.to_radians()),
+            )
+            .expect("ssi");
+        // By hand: the extension span is the line from row 0 to row 3; its 1 mm offset (to the
+        // side the surface's normal faces) crosses x = 0 at one height y, for every z from -17
+        // to the wall's top, -14.759.
+        let [a, b] = [profile[0], profile[3]];
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let len = (dx * dx + dy * dy).sqrt();
+        let normal = offset
+            .evaluate_point(&k, Point2::new(0.0, v0))
+            .expect("point")
+            - Vec3::new(b[0], b[1], heights[0]);
+        let (nx, ny) = (normal.x, normal.y);
+        assert!(
+            (nx * nx + ny * ny - 1.0).abs() < 1e-9,
+            "the offset is 1 mm off the wall: {normal:?}"
+        );
+        let t = -(b[0] + nx) / (dx / len);
+        let y = b[1] + ny + t * dy / len;
+        assert_eq!(
+            found.curves_3d.len(),
+            1,
+            "one section curve, not point curves: {:?}",
+            found.curves_3d.len()
+        );
+        let curve = found.curves_3d.first().expect("curve");
+        let iv = curve.natural_interval();
+        let ends = [
+            curve.evaluate_point(&k, iv.min()).expect("start"),
+            curve.evaluate_point(&k, iv.max()).expect("end"),
+        ];
+        let mut z = [ends[0].z, ends[1].z];
+        z.sort_by(f64::total_cmp);
+        assert!(
+            (z[0] + 17.0).abs() < 1e-6 && (z[1] - heights[0]).abs() < 1e-6,
+            "from z = -17 to the top: {ends:?}"
+        );
+        for p in ends {
+            assert!(
+                p.x.abs() < 1e-6 && (p.y - y).abs() < 1e-6,
+                "on the plane and the offset line (y = {y}): {p:?}"
+            );
+        }
+    }
+
     #[test]
     fn grazing_plane_torus_intersection_traces_across_tangent_boundary() {
         use crate::surface::torus::{Torus, TorusOptions};

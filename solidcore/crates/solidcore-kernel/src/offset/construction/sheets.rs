@@ -2752,6 +2752,62 @@ fn sampled_patch_bound(
     Ok((bound, splits))
 }
 
+/// A patch's sampled bound and the split it asks for ([`sampled_patch_bound`]).
+type PatchBound = (f64, [Option<f64>; 2]);
+
+/// [`sampled_patch_bound`] of every patch of a round's offset net `gp` (over the breakpoints
+/// `gub`, `gvb`), each row of patches on a worker beside the others
+/// ([`crate::beside::work_out_beside`]), in row order. Each patch's bound reads only that
+/// patch, the base's patch evaluations and `d`, `tol`, so the answers are those worked out one
+/// after another. A sheet's net grows to tens of thousands of patches of 49 samples each, which
+/// made this most of a shell's time (#34749). `None` when the kernel works alone: the caller
+/// then works each patch out itself, as before.
+///
+/// # Errors
+///
+/// Those of [`sampled_patch_bound`], the first in row order; cancellation.
+#[allow(clippy::too_many_arguments)]
+fn sampled_bounds_beside(
+    k: &Kernel,
+    ub: &[f64],
+    vb: &[f64],
+    evals: &[Vec<PatchEval>],
+    gub: &[f64],
+    gvb: &[f64],
+    gp: &[Vec<Bernstein3>],
+    d: f64,
+    tol: f64,
+) -> Result<Option<Vec<Vec<PatchBound>>>> {
+    if gp.len() < 2 || crate::beside::works_alone(k) {
+        return Ok(None);
+    }
+    let row = |wk: &Kernel, iu: usize| -> Result<Vec<PatchBound>> {
+        let (Some(&a), Some(&bb), Some(patches)) = (gub.get(iu), gub.get(iu + 1), gp.get(iu))
+        else {
+            return Err(invalid("offset u breakpoint"));
+        };
+        wk.check_cancelled(OP)?;
+        patches
+            .iter()
+            .enumerate()
+            .map(|(iv, gpatch)| {
+                let (Some(&c), Some(&e)) = (gvb.get(iv), gvb.get(iv + 1)) else {
+                    return Err(invalid("offset v breakpoint"));
+                };
+                let mid = (0.5 * (a + bb), 0.5 * (c + e));
+                sampled_patch_bound(ub, vb, evals, [a, bb, c, e], gpatch, d, tol, mid)
+            })
+            .collect()
+    };
+    let Some(made) = crate::beside::work_out_beside(k, gp.len(), row) else {
+        return Ok(None);
+    };
+    made.into_iter()
+        .map(|m| m.take(k))
+        .collect::<Result<Vec<_>>>()
+        .map(Some)
+}
+
 /// [`certified_offset`] and [`sampled_offset`]: the net refined until every patch is within
 /// `tol`, judged as `judge` says.
 fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<CertifiedOffset> {
@@ -2827,6 +2883,10 @@ fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<Ce
         let (gub, _) = breakpoints(&ku, DEGREE)?;
         let (gvb, _) = breakpoints(&kv, DEGREE)?;
         let gp = offset_patches(&g)?;
+        let beside = match judge {
+            Judge::Sampled => sampled_bounds_beside(k, &ub, &vb, &evals, &gub, &gvb, &gp, d, tol)?,
+            Judge::Proved => None,
+        };
         let mut worst: f64 = 0.0;
         let mut split_u: Vec<f64> = Vec::new();
         let mut split_v: Vec<f64> = Vec::new();
@@ -2853,16 +2913,23 @@ fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<Ce
                         proofs.push(proof);
                         (proof.bound, proof.splits)
                     }
-                    Judge::Sampled => sampled_patch_bound(
-                        &ub,
-                        &vb,
-                        &evals,
-                        [a, bb, c, e],
-                        gpatch,
-                        d,
-                        tol,
-                        (um, vm),
-                    )?,
+                    Judge::Sampled => match beside
+                        .as_ref()
+                        .and_then(|r| r.get(iu))
+                        .and_then(|r| r.get(iv))
+                    {
+                        Some(&made) => made,
+                        None => sampled_patch_bound(
+                            &ub,
+                            &vb,
+                            &evals,
+                            [a, bb, c, e],
+                            gpatch,
+                            d,
+                            tol,
+                            (um, vm),
+                        )?,
+                    },
                 };
                 split_u.extend(splits[0]);
                 split_v.extend(splits[1]);
