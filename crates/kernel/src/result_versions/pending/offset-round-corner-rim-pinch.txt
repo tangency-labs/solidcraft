@@ -1,1 +1,0 @@
-offset: a rounded outset by at least a round pocket, window or inside corner's radius keeps the corner's torus below the apex and squares it above, instead of refusing the corner rim's folding tube
