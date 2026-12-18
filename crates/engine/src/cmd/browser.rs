@@ -1099,11 +1099,10 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
         set_items_visible(s, &items, visible);
         let changed = Some(before.changed(&s.visibility));
         s.refresh_display();
+        // A group around the shown one can still be hidden.
+        let hidden_by_folder = if visible { still_hidden_by_folder(s, &items) } else { Vec::new() };
         let visibility = VisibilityState::from(&s.visibility);
-        return reply(
-            cmd,
-            BrowserVisibilityResult { visible, changed, isolated: None, hidden_by_folder: Vec::new(), visibility, param_warnings: Vec::new() },
-        );
+        return reply(cmd, BrowserVisibilityResult { visible, changed, isolated: None, hidden_by_folder, visibility, param_warnings: Vec::new() });
     }
     if let Some(value) = p.get("paths") {
         if ["items", "folder", "features", "joints"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
@@ -1260,14 +1259,7 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
     set_items_visible(s, &items, visible);
     let changed = Some(before.changed(&s.visibility));
     s.refresh_display();
-    // A folder keeps its own state, so a body shown in a hidden one is still not drawn (#31170).
-    let hidden_by_folder = items
-        .iter()
-        .filter_map(|item| match item {
-            Shown::Body(body) if visible => Some(HiddenByFolder { folder: s.body_hiding_folder(body)?, body: body.clone() }),
-            _ => None,
-        })
-        .collect();
+    let hidden_by_folder = if visible { still_hidden_by_folder(s, &items) } else { Vec::new() };
     let visibility = VisibilityState::from(&s.visibility);
     reply(cmd, BrowserVisibilityResult { visible, changed, isolated: None, hidden_by_folder, visibility, param_warnings: Vec::new() })
 }
@@ -1391,6 +1383,18 @@ fn set_items_visible(s: &mut Session, items: &[Shown], visible: bool) {
             }
         }
     }
+}
+
+/// The bodies among `items`, just shown, that a hidden folder or group still keeps out of the view.
+/// A folder keeps its own state, so a body shown in a hidden one is still not drawn (#31170).
+fn still_hidden_by_folder(s: &Session, items: &[Shown]) -> Vec<HiddenByFolder> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            Shown::Body(body) => Some(HiddenByFolder { folder: s.body_hiding_folder(body)?, body: body.clone() }),
+            _ => None,
+        })
+        .collect()
 }
 
 /// `contents` (#26012): the group keys given, each followed by the keys of the groups inside it, and
@@ -2667,7 +2671,7 @@ fn rename_body(s: &mut Session, p: &Value) -> Result<Value> {
     let mut owed = None;
     for (old, target) in olds.iter().zip(&targets) {
         // A removed body of that name moves aside in the design as evaluated.
-        if s.doc.features.iter().any(|f| matches!(&f.kind, FeatureKind::Remove { bodies } if bodies.iter().any(|b| b == target))) {
+        if s.doc.features.iter().any(|f| matches!(&f.kind, FeatureKind::Remove { bodies, .. } if bodies.iter().any(|b| b == target))) {
             s.finish_renames(&mut owed);
         }
         let before = s.doc.clone();
@@ -2701,7 +2705,7 @@ fn numbered_names(s: &Session, olds: &[String], name: &str) -> Vec<String> {
     // linear search per candidate would make the command cubic in the list.
     let mut taken: HashSet<&str> = st.bodies.iter().map(|b| b.name.as_str()).chain(olds.iter().map(String::as_str)).collect();
     for f in &s.doc.features {
-        if let FeatureKind::Remove { bodies } = &f.kind {
+        if let FeatureKind::Remove { bodies, .. } = &f.kind {
             taken.extend(bodies.iter().map(|b| b.0.as_str()));
         }
     }
@@ -2768,7 +2772,7 @@ fn removed_body_new_name(s: &Session, name: &str, at: usize, sources: &[String])
     let mut taken: HashSet<&str> = s.model.results.iter().flat_map(|r| r.state.bodies.iter().map(|b| b.name.as_str())).collect();
     for f in &s.doc.features {
         taken.extend(f.body_names.iter().map(String::as_str));
-        if let FeatureKind::Remove { bodies } = &f.kind {
+        if let FeatureKind::Remove { bodies, .. } = &f.kind {
             taken.extend(bodies.iter().map(|b| b.0.as_str()));
         }
     }
@@ -2791,7 +2795,7 @@ fn move_removed_body_aside(s: &mut Session, cmd: &str, name: &str, sources: &[St
         .features
         .iter()
         .enumerate()
-        .filter(|(_, f)| matches!(&f.kind, FeatureKind::Remove { bodies } if bodies.iter().any(|b| b == name)))
+        .filter(|(_, f)| matches!(&f.kind, FeatureKind::Remove { bodies, .. } if bodies.iter().any(|b| b == name)))
         .map(|(at, _)| at)
         .collect();
     let Some(&at) = holders.first() else { return Ok(Aside::Free) };
@@ -3126,7 +3130,7 @@ fn apply_feature_body_renames(
         taken.extend(st.bodies.iter().map(|b| b.name.clone()));
         for f in &s.doc.features {
             taken.extend(f.body_names.iter().cloned());
-            if let FeatureKind::Remove { bodies } = &f.kind {
+            if let FeatureKind::Remove { bodies, .. } = &f.kind {
                 taken.extend(bodies.iter().map(|b| b.0.clone()));
             }
         }
@@ -3358,7 +3362,7 @@ pub(super) fn rename_import_bodies_batch(
     let mut live_names: HashSet<String> = st.bodies.iter().map(|b| b.name.clone()).collect();
     let mut remove_targets: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     for f in &s.doc.features {
-        if let FeatureKind::Remove { bodies } = &f.kind {
+        if let FeatureKind::Remove { bodies, .. } = &f.kind {
             for b in bodies {
                 remove_targets.entry(b.0.clone()).or_insert_with(|| f.name.clone());
             }
@@ -4933,7 +4937,7 @@ mod tests {
     /// The bodies Remove feature `remove` removes.
     fn removed_by(s: &Session, remove: &str) -> Vec<String> {
         match &s.doc.find_feature(remove).unwrap().kind {
-            solidcraft_doc::FeatureKind::Remove { bodies } => bodies.iter().map(|b| b.0.clone()).collect(),
+            solidcraft_doc::FeatureKind::Remove { bodies, .. } => bodies.iter().map(|b| b.0.clone()).collect(),
             other => panic!("{remove} is not a Remove feature: {other:?}"),
         }
     }
@@ -6547,6 +6551,27 @@ mod tests {
         run(&mut s, "browser.visibility", json!({"tree_folders": [key], "visible": false}));
         let r = hide_then_show(&mut s, json!({"items": ["A"]}));
         assert_eq!(r["hidden_by_folder"], json!([{"body": "A", "folder": key}]), "{r}");
+    }
+
+    /// #31170: showing a group with its contents says which group around it still hides them.
+    #[test]
+    fn showing_a_groups_contents_names_the_hidden_group_around_it() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "Box1", "body_name": "A"}));
+        let outer = run(&mut s, "browser.group", json!({"component": 0, "folder": "bodies", "items": [], "name": "Outer"}))["group"].clone();
+        let inner = run(&mut s, "browser.group", json!({"component": 0, "parent": outer, "items": ["A"], "name": "Inner"}))["group"].clone();
+        let (outer, inner) = (format!("c0/g{outer}"), format!("c0/g{inner}"));
+        let contents = |s: &mut Session, key: &str, visible: bool| {
+            run(s, "browser.visibility", json!({"tree_folders": [key], "contents": true, "visible": visible}))
+        };
+
+        let r = contents(&mut s, &outer, false);
+        assert!(r.get("hidden_by_folder").is_none(), "hiding says nothing of folders: {r}");
+        let r = contents(&mut s, &inner, true);
+        assert_eq!(r["hidden_by_folder"], json!([{"body": "A", "folder": outer}]), "{r}");
+        assert!(!s.body_visible("A") && s.folder_hidden(&outer));
+        let r = contents(&mut s, &outer, true);
+        assert!(r.get("hidden_by_folder").is_none() && s.body_visible("A"), "{r}");
     }
 
     /// #31170: a copy of a part has a Bodies folder of its own: only the copy whose folder is

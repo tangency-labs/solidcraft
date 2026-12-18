@@ -1321,7 +1321,10 @@ pub(crate) fn nearest_parameter_in(c: &ExactCurve, [a, b]: [f64; 2], p: Vec3, sa
     let samples = samples.max(1);
     let dist = |t: f64| c.point(t).map_or(f64::INFINITY, |q| q.dist(p));
     let at = |k: usize| a + (b - a) * k as f64 / samples as f64;
-    let best = (0..=samples).min_by(|&i, &j| dist(at(i)).total_cmp(&dist(at(j))))?;
+    // Each sample's distance once: comparing pairs measured the leader again at every step,
+    // twice the curve points (an extrusion's history matched seeds to spline edges sampled
+    // eight times a span: 3 million span evaluations on a 590 ms extrude, T-7072).
+    let best = (0..=samples).map(|k| (k, dist(at(k)))).min_by(|x, y| x.1.total_cmp(&y.1)).map(|(k, _)| k)?;
     let (mut lo, mut hi) = (at(best.saturating_sub(1)), at((best + 1).min(samples)));
     let ratio = 0.5 * (5f64.sqrt() - 1.0);
     for _ in 0..80 {
@@ -3593,6 +3596,43 @@ mod tests {
     use solidcore_ops::eval_surface::ExactSurface;
     use solidcore_record::Loop2;
 
+    /// The nearest parameter is the same, bit for bit, as the search that measured each sample
+    /// again at every comparison gave, which measured twice the curve points (T-7072): a spline of
+    /// many spans, searched from eight samples a span, at points on, off and past it.
+    #[test]
+    fn nearest_parameter_finds_the_point_the_pairwise_search_found() {
+        fn pairwise(c: &ExactCurve, [a, b]: [f64; 2], p: Vec3, samples: usize) -> Option<(f64, f64)> {
+            let dist = |t: f64| c.point(t).map_or(f64::INFINITY, |q| q.dist(p));
+            let at = |k: usize| a + (b - a) * k as f64 / samples as f64;
+            let best = (0..=samples).min_by(|&i, &j| dist(at(i)).total_cmp(&dist(at(j))))?;
+            let (mut lo, mut hi) = (at(best.saturating_sub(1)), at((best + 1).min(samples)));
+            let ratio = 0.5 * (5f64.sqrt() - 1.0);
+            for _ in 0..80 {
+                let (x, y) = (hi - ratio * (hi - lo), lo + ratio * (hi - lo));
+                if dist(x) < dist(y) {
+                    hi = y;
+                } else {
+                    lo = x;
+                }
+            }
+            let t = 0.5 * (lo + hi);
+            (t > a && t < b).then(|| (t, dist(t)))
+        }
+        let spans = 40;
+        let count = spans + 3;
+        let points: Vec<[f64; 3]> = (0..count).map(|i| [i as f64, ((i * 7) % 5) as f64 - 2.0, (i % 3) as f64]).collect();
+        let mut knots = vec![0.0; 4];
+        knots.extend((1..spans).map(|i| i as f64 / spans as f64));
+        knots.extend([1.0; 4]);
+        let c = ExactCurve::read(&solidcore_record::brep::Curve::Spline { knots, points }).unwrap();
+        for p in [Vec3::new(10.0, 0.0, 1.0), Vec3::new(20.3, 7.0, -2.0), Vec3::new(-5.0, 0.0, 0.0), Vec3::new(30.0, -4.0, 2.0)] {
+            for samples in [1, 64, 8 * spans] {
+                let (now, then) = (nearest_parameter_in(&c, [0.0, 1.0], p, samples), pairwise(&c, [0.0, 1.0], p, samples));
+                assert_eq!(now.map(|(t, d)| (t.to_bits(), d.to_bits())), then.map(|(t, d)| (t.to_bits(), d.to_bits())), "{p:?} {samples}");
+            }
+        }
+    }
+
     fn rel(a: f64, b: f64) -> f64 {
         (a - b).abs() / b.abs().max(1e-9)
     }
@@ -4465,7 +4505,9 @@ mod tests {
     /// Faces that are not planes or cylinders thicken onto fitted surfaces. A sphere's cap above
     /// z = 5 (polar angles to 60°: solid angle π) thickened out by 1 is that sector of the shell
     /// between radii 10 and 11, π/3·(11³ − 10³); a torus patch (a symmetric share of the torus, by its area) thickened out by 1 is that
-    /// share of the shell 2π²R((r+1)² − r²); thickened in past the sphere's centre, refused.
+    /// share of the shell 2π²R((r+1)² − r²). Thickened in by its radius, to the sphere's centre,
+    /// the cap is the solid sector over it, the cone from its rim to the centre with the cap on
+    /// top: 2π/3·R³(1 − cos 60°); thickened in past the centre, refused.
     #[test]
     fn thicken_curved_faces_onto_fitted_surfaces() {
         use crate::{sphere, torus};
@@ -4480,7 +4522,11 @@ mod tests {
         let want = PI / 3.0 * (1331.0 - 1000.0);
         let v = measure(&shell).unwrap().volume;
         assert!(rel(v, want) < 3e-3, "{v} vs {want}"); // (measured on meshes)
-        assert!(thicken(&patch, -10.0, false).is_err());
+        let sector = thicken(&patch, -10.0, false).unwrap();
+        let want = 2.0 * PI / 3.0 * 1000.0 * 0.5;
+        let v = measure(&sector).unwrap().volume;
+        assert!(rel(v, want) < 3e-3, "{v} vs {want}"); // (measured on meshes)
+        assert!(thicken(&patch, -11.0, false).is_err());
         // A torus patch (R 20, r 5): between the tube radii r and r + 1 over its own angles, θ round
         // the tube and φ round the axis (read off its mesh): the volume is
         // Δφ·[R((r+1)² − r²)/2·Δθ + ((r+1)³ − r³)/3·(sin θ1 − sin θ0)].
