@@ -8548,11 +8548,15 @@ mod body_face_at_tests;
 fn sketch_hole_points(s: &Session, sketch: u64) -> Vec<String> {
     let st = s.model.state();
     let Some(ss) = st.sketch(sketch) else { return Vec::new() };
+    sketch_hole_point_ids(&ss.sketch)
+}
+
+fn sketch_hole_point_ids(sketch: &solidcraft_sketch::Sketch) -> Vec<String> {
     let mut ends: Vec<usize> = Vec::new();
+    let mut derivative_points = std::collections::BTreeSet::new();
     // An arc's centre (a filleted corner's, say) is geometry of the arc, not a hole site, unless a
     // circle or ellipse is centred there too.
-    let closed_centres: Vec<usize> = ss
-        .sketch
+    let closed_centres: Vec<usize> = sketch
         .curves
         .iter()
         .filter_map(|c| match &c.kind {
@@ -8560,7 +8564,7 @@ fn sketch_hole_points(s: &Session, sketch: u64) -> Vec<String> {
             _ => None,
         })
         .collect();
-    for c in &ss.sketch.curves {
+    for c in &sketch.curves {
         match &c.kind {
             solidcraft_sketch::CurveKind::Circle { .. } => {}
             solidcraft_sketch::CurveKind::Arc { c, a, b } => {
@@ -8571,7 +8575,10 @@ fn sketch_hole_points(s: &Session, sketch: u64) -> Vec<String> {
             }
             solidcraft_sketch::CurveKind::Line { a, b } => ends.extend([*a, *b]),
             solidcraft_sketch::CurveKind::Ellipse { m, .. } => ends.push(*m),
-            solidcraft_sketch::CurveKind::Spline { pts, .. } => ends.extend(pts.iter().copied()),
+            solidcraft_sketch::CurveKind::Spline { pts, handles, .. } => {
+                ends.extend(pts.iter().copied());
+                derivative_points.extend(handles.iter().flatten().copied());
+            }
             solidcraft_sketch::CurveKind::Conic { a, b, apex, .. } => ends.extend([*a, *b, *apex]),
         }
     }
@@ -8580,8 +8587,7 @@ fn sketch_hole_points(s: &Session, sketch: u64) -> Vec<String> {
     // closes a rectangle: each of its ends has exactly two other lines, the four reach the same two
     // corners, and every line at any of the four corners (the edges and both diagonals) is
     // construction.
-    let lines: Vec<(&solidcraft_sketch::Curve, [usize; 2])> = ss
-        .sketch
+    let lines: Vec<(&solidcraft_sketch::Curve, [usize; 2])> = sketch
         .curves
         .iter()
         .filter_map(|c| match &c.kind {
@@ -8591,7 +8597,7 @@ fn sketch_hole_points(s: &Session, sketch: u64) -> Vec<String> {
         .collect();
     let at = |v: usize| lines.iter().filter(move |(_, e)| e.contains(&v));
     let construction_rectangle_centre = |l: usize| -> bool {
-        let Some(diag) = ss.sketch.curves.get(l) else { return false };
+        let Some(diag) = sketch.curves.get(l) else { return false };
         let solidcraft_sketch::CurveKind::Line { a, b } = &diag.kind else { return false };
         let (a, b) = (*a, *b);
         let far = |v: usize| -> Vec<usize> {
@@ -8602,7 +8608,7 @@ fn sketch_hole_points(s: &Session, sketch: u64) -> Vec<String> {
         let (fa, fb) = (far(a), far(b));
         fa.len() == 2 && fa == fb && !fa.contains(&a) && !fa.contains(&b) && [a, b, fa[0], fa[1]].iter().all(|&v| at(v).all(|(c, _)| c.construction))
     };
-    for con in &ss.sketch.constraints {
+    for con in &sketch.constraints {
         if let solidcraft_sketch::ConstraintKind::Midpoint { p, l } = &con.kind
             && construction_rectangle_centre(*l)
         {
@@ -8613,15 +8619,14 @@ fn sketch_hole_points(s: &Session, sketch: u64) -> Vec<String> {
     // construction or projected circle's or ellipse's centre) is rotation reference geometry, not
     // a hole site, unless an authored regular circle or ellipse is centred there or the point is
     // itself patterned as a standalone point.
-    let mut circular_centres: Vec<usize> = ss
-        .sketch
+    let mut circular_centres: Vec<usize> = sketch
         .patterns
         .iter()
         .filter_map(|pat| match &pat.kind {
-            solidcraft_sketch::SketchPatternKind::Circular { center, .. } => ss.sketch.resolve_point(center),
+            solidcraft_sketch::SketchPatternKind::Circular { center, .. } => sketch.resolve_point(center),
             solidcraft_sketch::SketchPatternKind::Rectangular { .. } => None,
         })
-        .chain(ss.sketch.constraints.iter().filter_map(|con| match &con.kind {
+        .chain(sketch.constraints.iter().filter_map(|con| match &con.kind {
             solidcraft_sketch::ConstraintKind::PatternPoint { center: Some(c), .. } => Some(*c),
             _ => None,
         }))
@@ -8629,7 +8634,7 @@ fn sketch_hole_points(s: &Session, sketch: u64) -> Vec<String> {
     circular_centres.sort_unstable();
     circular_centres.dedup();
     let regular_closed_at = |pt: usize| {
-        ss.sketch.curves.iter().any(|cu| {
+        sketch.curves.iter().any(|cu| {
             !cu.construction
                 && cu.link.is_none()
                 && matches!(
@@ -8639,7 +8644,7 @@ fn sketch_hole_points(s: &Session, sketch: u64) -> Vec<String> {
         })
     };
     let construction_closed_at = |pt: usize| {
-        ss.sketch.curves.iter().any(|cu| {
+        sketch.curves.iter().any(|cu| {
             cu.construction
                 && matches!(
                     &cu.kind,
@@ -8647,26 +8652,27 @@ fn sketch_hole_points(s: &Session, sketch: u64) -> Vec<String> {
                 )
         })
     };
-    let patterned_point =
-        |c: usize| {
-            ss.sketch.patterns.iter().any(|pat| {
-                let seeds: Vec<usize> =
-                    pat.entities.iter().filter(|id| ss.sketch.curve_index(id).is_none()).filter_map(|id| ss.sketch.resolve_point(id)).collect();
-                seeds.contains(&c)
-                    || pat.instances.iter().flat_map(|inst| &inst.points).any(|(seed, copy)| {
-                        ss.sketch.resolve_point(copy) == Some(c) && ss.sketch.resolve_point(seed).is_some_and(|s| seeds.contains(&s))
-                    })
-            }) || ss.sketch.constraints.iter().any(|con| {
-                matches!(&con.kind, solidcraft_sketch::ConstraintKind::PatternPoint { p, q, .. }
-                if (*p == c || *q == c) && !ss.sketch.curves.iter().any(|cu| cu.kind.uses(*p)))
-            })
-        };
+    let patterned_point = |c: usize| {
+        sketch.patterns.iter().any(|pat| {
+            let seeds: Vec<usize> =
+                pat.entities.iter().filter(|id| sketch.curve_index(id).is_none()).filter_map(|id| sketch.resolve_point(id)).collect();
+            seeds.contains(&c)
+                || pat
+                    .instances
+                    .iter()
+                    .flat_map(|inst| &inst.points)
+                    .any(|(seed, copy)| sketch.resolve_point(copy) == Some(c) && sketch.resolve_point(seed).is_some_and(|s| seeds.contains(&s)))
+        }) || sketch.constraints.iter().any(|con| {
+            matches!(&con.kind, solidcraft_sketch::ConstraintKind::PatternPoint { p, q, .. }
+                if (*p == c || *q == c) && !sketch.curves.iter().any(|cu| cu.kind.uses(*p)))
+        })
+    };
     for c in circular_centres {
         if !ends.contains(&c) && !regular_closed_at(c) && !patterned_point(c) {
             ends.push(c);
         }
-        if let Some(pc) = ss.sketch.point(c) {
-            for (i, p) in ss.sketch.points.iter().enumerate() {
+        if let Some(pc) = sketch.point(c) {
+            for (i, p) in sketch.points.iter().enumerate() {
                 if solidcraft_kernel::curves::ordered_nearby_points(&[p.pos], &[pc], 1e-6, 16).unwrap_or(false)
                     && (p.link.is_some() || construction_closed_at(i))
                     && !ends.contains(&i)
@@ -8679,7 +8685,55 @@ fn sketch_hole_points(s: &Session, sketch: u64) -> Vec<String> {
         }
     }
     // A point marked construction (#18448) is reference geometry too.
-    ss.sketch.points.iter().enumerate().filter(|(i, p)| p.id != "origin" && !p.construction && !ends.contains(i)).map(|(_, p)| p.id.clone()).collect()
+    sketch
+        .points
+        .iter()
+        .enumerate()
+        .filter(|(i, p)| p.id != "origin" && !p.construction && !ends.contains(i) && !derivative_points.contains(i))
+        .map(|(_, p)| p.id.clone())
+        .collect()
+}
+
+#[cfg(test)]
+mod sketch_hole_point_tests {
+    use super::sketch_hole_point_ids;
+    use cad_values::Vec2;
+    use solidcraft_sketch::{CurveKind, Sketch};
+
+    #[test]
+    fn whole_sketch_holes_skip_fit_spline_derivative_points() {
+        let mut sketch = Sketch::new();
+        let fit = [
+            sketch.add_point(Vec2::new(0.0, 0.0), Some("fit0")).unwrap(),
+            sketch.add_point(Vec2::new(2.0, 2.0), Some("fit1")).unwrap(),
+            sketch.add_point(Vec2::new(4.0, 0.0), Some("fit2")).unwrap(),
+        ];
+        let handles = [
+            sketch.add_point(Vec2::new(0.5, 0.5), Some("tip0")).unwrap(),
+            sketch.add_point(Vec2::new(2.0, 1.5), Some("tip1")).unwrap(),
+            sketch.add_point(Vec2::new(3.5, 0.5), Some("tip2")).unwrap(),
+        ];
+        sketch
+            .add_curve(
+                CurveKind::Spline {
+                    pts: fit.to_vec(),
+                    control: false,
+                    degree: 3,
+                    periodic: false,
+                    nurbs: None,
+                    handles: handles.into_iter().map(|handle| vec![handle]).collect(),
+                },
+                Some("spline"),
+            )
+            .unwrap();
+        let center = sketch.add_point(Vec2::new(10.0, 0.0), Some("circle_center")).unwrap();
+        sketch.add_curve(CurveKind::Circle { c: center, r: 2.0 }, Some("circle")).unwrap();
+        sketch.add_point(Vec2::new(20.0, 0.0), Some("standalone")).unwrap();
+
+        let mut sites = sketch_hole_point_ids(&sketch);
+        sites.sort();
+        assert_eq!(sites, ["circle_center", "standalone"]);
+    }
 }
 
 pub(super) fn face_points(s: &Session, p: &Value, cmd: &str) -> Result<Vec<Vec3>> {

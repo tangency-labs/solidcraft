@@ -1336,3 +1336,4 @@ crates/solidcore-step-export/src/map.rs	check_knots	windows	1	proven	windows(2)	
 crates/solidcore-step-export/src/map.rs	implied_knots	int-div	1	proven	(n - 1) / dd	dd == 0 returns Err just above
 crates/solidcore-step-export/src/map.rs	polygon_plane	int-rem	1	proven	(k + 1) % pts.len()	inside iteration over pts, so len() > 0
 crates/solidcore-kernel/src/curve/curve/turning.rs	binom	int-div	1	proven	c.saturating_mul((n - i) as u128) / (i as u128 + 1)	the divisor i + 1 is at least 1
+crates/solidcore-kernel/src/curve/fit_point_spline.rs	cursor_refinement_step	f64::clamp	1	proven	clamp(bounds[0], bounds[1])	The guard rejects non-finite bounds, a nonpositive lower bound, and an upper bound not strictly greater than the lower bound.

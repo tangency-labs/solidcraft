@@ -10,6 +10,11 @@
 # A kernel test compares this STEP file, read with include_str!, with the block it builds as a Rust
 # string (always LF), so a CRLF checkout must not change it.
 /tests/step-regressions/block_edge_off_its_face.step text eol=lf
+# The drawing-corpus smoke test hashes these STEP fixtures byte for byte, so their canonical
+# line endings must be LF even when Git checks them out on Windows.
+/tests/synthetic-step/step/*.step text eol=lf
+# The modeling guide test extracts code fences using LF markers, so keep the source LF on Windows.
+/skills/solidcraft-modeling/code-mode.md text eol=lf
 # The kernel's PMI sample test compares this file, read with include_str!, with what the writer
 # writes (always LF), so a CRLF checkout must not change it.
 /docs/formats/samples/pmi-block.step text eol=lf

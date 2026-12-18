@@ -22,6 +22,7 @@ pub mod cage_symmetry;
 pub mod chain;
 pub mod chord_step;
 pub mod circle_points;
+pub mod clipped_dashes;
 pub mod constraint;
 pub mod cylinder;
 pub mod det;

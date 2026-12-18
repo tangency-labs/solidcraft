@@ -1782,7 +1782,7 @@
   "cmd.sketch_spline_control_point_5": "控制點樣條曲線（5 次）",
   "cmd.sketch_spline_fit_point": "擬合點樣條曲線",
   "cmd.sketch_spline_handles": "添加切線控制柄",
-  "cmd.sketch_spline_insert_point": "添加樣條曲線點",
+  "cmd.sketch_spline_insert_point": "插入擬合點",
   "cmd.sketch_spline_remove_point": "刪除樣條曲線點",
   "cmd.sketch_spline_reset_handles": "重置切線控制柄",
   "cmd.sketch_spline_reverse": "反向樣條曲線方向",

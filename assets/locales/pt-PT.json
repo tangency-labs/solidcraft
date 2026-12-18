@@ -1033,7 +1033,7 @@
   "cmd.sketch_spline_control_point": "Spline por pontos de controlo",
   "cmd.sketch_spline_control_point_5": "Spline por pontos de controlo (grau 5)",
   "cmd.sketch_spline_fit_point": "Spline por pontos de ajuste",
-  "cmd.sketch_spline_insert_point": "Adicionar ponto à spline",
+  "cmd.sketch_spline_insert_point": "Inserir ponto de ajuste",
   "cmd.sketch_spun_profile": "Perfil de revolução",
   "cmd.sketch_toggle_diameter": "Alternar raio / diâmetro",
   "cmd.sketch_toggle_driven": "Alternar cota conduzida",

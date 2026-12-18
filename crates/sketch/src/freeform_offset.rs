@@ -913,6 +913,8 @@ mod tests {
             (55.83, -17.67),
         ];
         let CurveKind::Spline { handles, .. } = &sk.curves[source].kind else { panic!("fit spline") };
+        let handles: Vec<_> = handles.iter().map(|row| row.first().copied().expect("cubic tangent handle row")).collect();
+        assert_eq!(handles.len(), positions.len());
         for (&handle, (x, y)) in handles.iter().zip(positions) {
             sk.points[handle].pos = Vec2::new(x, y);
         }

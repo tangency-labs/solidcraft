@@ -40,20 +40,37 @@ pub fn move_point_towards(
     budget: Option<&mut Budget>,
     valid: impl Fn(&Sketch, &Sketch) -> bool,
 ) -> bool {
-    move_cursor_towards(sk, &[(point, Vec2::X)], target, max_step, budget, valid)
+    move_point_towards_with_fixed(sk, point, target, max_step, &[], budget, valid)
+}
+
+/// Move a point toward `target`, keeping the explicitly fixed points stationary during cursor
+/// correction. The fixed points are indices into `sk.points`, as in the drag command's `fixed`
+/// parameter.
+pub fn move_point_towards_with_fixed(
+    sk: &mut Sketch,
+    point: usize,
+    target: Vec2,
+    max_step: f64,
+    fixed: &[usize],
+    budget: Option<&mut Budget>,
+    valid: impl Fn(&Sketch, &Sketch) -> bool,
+) -> bool {
+    move_cursor_towards(sk, &[(point, Vec2::X)], target, max_step, fixed, budget, valid)
 }
 
 /// Move a grabbed position attached to a line toward the cursor. `grab.x` is its fraction
 /// along the line (0 at its start, 1 at its end); `grab.y` is the signed perpendicular offset,
-/// also divided by the line's length. The offset rotates and scales with the line.
-/// The line may rotate: its endpoints are not independently pinned to a translation.
-/// Feasibility, work limits and the return value have the same meaning as [`move_point_towards`].
+/// also divided by the line's length. The offset rotates and scales with the line. The line may
+/// rotate: its endpoints are not independently pinned to a translation. `fixed` points stay
+/// stationary during cursor correction. Feasibility, work limits and the return value have the
+/// same meaning as [`move_point_towards`].
 pub fn move_line_towards(
     sk: &mut Sketch,
     line: usize,
     grab: Vec2,
     target: Vec2,
     max_step: f64,
+    fixed: &[usize],
     budget: Option<&mut Budget>,
     valid: impl Fn(&Sketch, &Sketch) -> bool,
 ) -> bool {
@@ -66,7 +83,7 @@ pub fn move_line_towards(
     if !(d.dot(d) > 1e-18 && crate::model::in_range(pa + weighted(d, grab))) {
         return false;
     }
-    move_cursor_towards(sk, &[(*a, Vec2::new(1.0 - grab.x, -grab.y)), (*b, grab)], target, max_step, budget, valid)
+    move_cursor_towards(sk, &[(*a, Vec2::new(1.0 - grab.x, -grab.y)), (*b, grab)], target, max_step, fixed, budget, valid)
 }
 
 // Both callers' endpoint weights sum to (1, 0): translating the anchors translates the grab.
@@ -75,6 +92,7 @@ fn move_cursor_towards(
     points: &[(usize, Vec2)],
     target: Vec2,
     max_step: f64,
+    fixed: &[usize],
     mut budget: Option<&mut Budget>,
     valid: impl Fn(&Sketch, &Sketch) -> bool,
 ) -> bool {
@@ -86,7 +104,7 @@ fn move_cursor_towards(
         return false;
     }
     let problem = sk.clone();
-    let lay = layout(&problem, &Hold::default());
+    let lay = layout(&problem, &Hold { points: fixed.to_vec(), radii: Vec::new() });
     let active: Vec<_> =
         points.iter().filter(|(_, w)| w.x != 0.0 || w.y != 0.0).filter_map(|(p, w)| Some((lay.pvar.get(*p).copied().flatten()?, *w))).collect();
     let Some(&(px, _)) = active.first() else { return false };
