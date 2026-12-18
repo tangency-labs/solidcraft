@@ -837,6 +837,62 @@ fn contact_check_keeps_shallow_overlap_after_a_common_translation() {
     }
 }
 
+/// A closed outline extruded 10 mm from z = 0 and shelled 1 mm has offset faces with a procedural
+/// definition, for which the kernel gives no depth bound. Check Contact decides such a pair by the
+/// exact volume both bodies share, as motion.interference does. The shell rests on a plate. A peg
+/// stands below the outline's left tip and inside the shell's box. Neither pair shares volume, so
+/// the check is clear and complete. A pin through the lower wall at x = 75 (outline at y = 9, the wall
+/// 1 mm thick inside it) shares volume with the shell. It is reported with depth 0, the certified
+/// lower bound, and both bodies are named as not measured to the tolerance.
+#[test]
+fn contact_check_decides_a_spline_shell_by_its_shared_volume() {
+    let mut s = Session::default();
+    let part = |s: &mut Session, name: &str, steps: &[(&str, Value)]| {
+        run(s, "component.activate", json!({"component": "root"}));
+        run(s, "component.create", json!({"name": name, "parent": "root", "grounded": false}));
+        for (id, p) in steps {
+            run(s, id, p.clone());
+        }
+    };
+    let block = |lo: [f64; 3], hi: [f64; 3]| {
+        ("solid.box", json!({"length": hi[0] - lo[0], "width": hi[1] - lo[1], "height": hi[2] - lo[2], "corner": lo, "operation": "new"}))
+    };
+    part(&mut s, "Plate", &[block([0.0, 0.0, -10.0], [150.0, 40.0, 0.0])]);
+    part(
+        &mut s,
+        "Shell",
+        &[
+            ("sketch.create", json!({"plane": "XY", "name": "Outline"})),
+            (
+                "sketch.spline.fit_point",
+                json!({"periodic": true, "points": [[125, 20], [112.9, 27.57], [75, 29], [37.1, 27.57], [25, 20], [42.1, 13.43], [75, 9], [107.9, 13.43]]}),
+            ),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": "Outline", "distance": 10, "operation": "new", "body_name": "Wall"})),
+            ("solid.shell", json!({"faces": [], "thickness": 1, "body": "Wall"})),
+        ],
+    );
+    part(&mut s, "Peg", &[block([26.0, 9.5, 2.0], [30.0, 12.0, 8.0])]);
+    run(&mut s, "contact.create", json!({"occurrences": ["Plate:1", "Shell:1", "Peg:1"]}));
+    let clear = run(&mut s, "contact.check", json!({}));
+    assert_eq!(clear["collisions"], json!([]), "{clear}");
+    assert!(clear.get("unchecked").is_none(), "{clear}");
+
+    part(&mut s, "Pin", &[block([70.0, 4.0, 2.0], [80.0, 14.0, 8.0])]);
+    run(&mut s, "contact.create", json!({"occurrences": ["Shell:1", "Pin:1"]}));
+    let through = run(&mut s, "contact.check", json!({}));
+    let collisions = through["collisions"].as_array().unwrap_or_else(|| panic!("{through}"));
+    let [pair] = collisions.as_slice() else { panic!("{through}") };
+    let mut names = [pair["a"].as_str(), pair["b"].as_str()];
+    names.sort_unstable();
+    assert_eq!(names, [Some("Pin:1"), Some("Shell:1")], "{through}");
+    assert_eq!(pair["depth_mm"].as_f64(), Some(0.0), "{through}");
+    let unchecked = through["unchecked"].as_array().unwrap_or_else(|| panic!("{through}"));
+    let mut named: Vec<_> = unchecked.iter().map(|u| (u["occurrence"].as_str(), u["code"].as_str())).collect();
+    named.sort_unstable();
+    assert_eq!(named, [(Some("Pin:1"), Some("overlap")), (Some("Shell:1"), Some("overlap"))], "{through}");
+}
+
 #[test]
 fn contact_uses_preserved_body_placements_after_component_reassignment() {
     let mut s = Session::default();
