@@ -297,8 +297,20 @@ fn folder_of(p: &Value, cmd: &str) -> Result<String> {
     }
 }
 
+/// `, not 1.5` for a number given, nothing for any other kind of value (a text may be long).
+fn given(v: &Value) -> String {
+    if v.is_number() { format!(", not {v}") } else { String::new() }
+}
+
 fn component_of(s: &Session, p: &Value, cmd: &str) -> Result<u64> {
-    let c = p.get("component").and_then(Value::as_u64).unwrap_or(0);
+    // Left out (or null) is the design, 0. A value that is no whole number of 0 or more (-1, 1.5,
+    // "3") is refused: it used to be read as 0, so the call changed the design's folders instead.
+    let c = match p.get("component") {
+        None | Some(Value::Null) => 0,
+        Some(v) => v
+            .as_u64()
+            .ok_or_else(|| bad(cmd, format!("`component` must be a whole number, 0 or more (a component's id; 0 is the design){}", given(v))))?,
+    };
     if c != 0 && !s.doc.components.iter().any(|x| x.id == c) {
         return Err(bad(cmd, format!("no component {c}")));
     }
@@ -7266,6 +7278,35 @@ mod tests {
             assert!(s.execute(cmd, &p).is_err(), "{cmd} {p}");
         }
         assert!(s.execute("browser.expand_all", &json!({})).is_ok());
+    }
+
+    /// `component: -1`, `1.5` or `"3"` was read as 0, so a group, a move or an order landed in the
+    /// design's own folders instead of the component the caller named.
+    #[test]
+    fn a_component_that_is_no_whole_number_is_refused_not_read_as_the_design() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+        let made = run(&mut s, "component.create", json!({"name": "Part"}));
+        let part = made["component"].as_u64().unwrap();
+        let before = s.doc.browser_groups.len();
+        for component in [json!(-1), json!(1.5), json!(-0.5), json!("3"), json!(true), json!(1e19), json!([0])] {
+            for (cmd, p) in [
+                ("browser.group", json!({"folder": "bodies", "name": "G", "component": component})),
+                ("browser.move", json!({"folder": "bodies", "items": ["Box1"], "component": component})),
+                ("browser.order", json!({"folder": "bodies", "order": ["Box1"], "component": component})),
+            ] {
+                let e = s.execute(cmd, &p).unwrap_err().to_string();
+                assert!(e.contains("`component` must be a whole number, 0 or more"), "{cmd} {p}: {e}");
+            }
+        }
+        assert_eq!(s.doc.browser_groups.len(), before, "a refused call left a group behind");
+        // Left out, null and 0 are the design; a component's id names that component.
+        run(&mut s, "browser.group", json!({"folder": "bodies", "name": "Left out"}));
+        run(&mut s, "browser.group", json!({"folder": "bodies", "name": "Null", "component": null}));
+        run(&mut s, "browser.group", json!({"folder": "bodies", "name": "Zero", "component": 0}));
+        run(&mut s, "browser.group", json!({"folder": "bodies", "name": "Part's", "component": part}));
+        let in_component = |c: u64| s.doc.browser_groups.iter().filter(|g| g.component == c).count();
+        assert_eq!((in_component(0), in_component(part)), (3, 1));
     }
 
     #[test]

@@ -2767,6 +2767,33 @@ fn motion_play_records_pending_joint_bases_across_steps_contact_and_errors() {
     assert!(s.pending_joint_bases.is_empty());
 }
 
+/// A key's `index` of -1, 1.5 or "1" was read as 0, so the study keyed the joint's angle while the
+/// caller meant its distance (or something else).
+#[test]
+fn a_key_index_that_is_no_whole_number_is_refused_not_read_as_the_first_value() {
+    let mut s = Session::default();
+    for (name, x) in [("A", 0), ("B", 20)] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let a = occ(&s, "A");
+    run(&mut s, "occurrence.ground", json!({"occurrence": a, "grounded": true}));
+    run(&mut s, "joint.create", json!({"type": "cylindrical", "a": {"face": [10, 5, 5]}, "b": {"face": [20, 5, 5]}, "name": "Cyl"}));
+    for index in [json!(-1), json!(1.5), json!(-0.5), json!("1"), json!(null), json!(true), json!(1e19), json!(2.9999999999)] {
+        let p = json!({"name": "Slide", "keys": [{"joint": "Cyl", "index": index, "points": [[0, 0], [100, 5]]}]});
+        let e = s.execute("motion.study", &p).unwrap_err().to_string();
+        assert!(e.contains("`index` must be a whole number of 0 or more"), "{index}: {e}");
+        assert!(s.doc.assembly.studies.is_empty(), "{index} left a study behind");
+    }
+    // Whole numbers still work, and a key left without an index keys the first value.
+    run(&mut s, "motion.study", json!({"name": "Slide", "keys": [{"joint": "Cyl", "index": 1, "points": [[0, 0], [100, 5]]}]}));
+    assert_eq!(s.doc.assembly.studies[0].keys[0].index, 1);
+    run(&mut s, "motion.study", json!({"name": "Turn", "keys": [{"joint": "Cyl", "points": [[0, 0], [100, 90]]}]}));
+    assert_eq!(s.doc.assembly.studies[1].keys[0].index, 0);
+}
+
 #[test]
 fn motion_play_cylindrical_keying_one_dof_preserves_other_dof_expr() {
     let mut s = Session::default();

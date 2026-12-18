@@ -1299,7 +1299,14 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
         for k in list {
             let joint = joint_id(s, k.get("joint"), cmd)?;
             let kind = s.doc.assembly.joints.iter().find(|j| j.id == joint).map(|j| j.kind).unwrap_or(JointKind::Rigid);
-            let index = k.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+            // Left out is 0; a value that is no whole number of 0 or more (-1, 1.5, "1") is refused,
+            // not read as the joint's first value.
+            let index = match k.get("index") {
+                None => 0,
+                Some(v) => {
+                    v.as_u64().and_then(|i| usize::try_from(i).ok()).ok_or_else(|| bad(cmd, "a key's `index` must be a whole number of 0 or more"))?
+                }
+            };
             if index >= kind.dofs().len() {
                 return Err(bad(cmd, format!("joint {joint} has no moving value {index}")));
             }
