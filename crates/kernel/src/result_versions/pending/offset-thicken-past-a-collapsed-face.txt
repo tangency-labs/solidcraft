@@ -1,0 +1,1 @@
+offset: a sheet thickened past a bend's radius, or a half sphere to its centre, builds (the open ends of the collapsed face close on the point its offset shrinks to; an outward thicken that collapses is retried turned over) instead of being refused

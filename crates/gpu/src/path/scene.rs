@@ -115,15 +115,28 @@ pub(super) const MAX_CAMERA_OFFSET_MM: f64 = 1e6;
 /// 1e7 mm, kept with margin so a centred origin never rejects what the camera origin accepted.
 const MAX_CENTRED_HALF_EXTENT_MM: f64 = 9e6;
 
-/// The point all GPU geometry, punctual lights, aging, volume and texture frames are expressed
-/// relative to. It is the centre of the scene's vertex box, so an orbit, pan or zoom (a different
-/// `camera.target`) keeps the prepared scene valid and only the uniform eye offset changes.
+/// The preferred point all GPU geometry, punctual lights, aging, volume and texture frames are
+/// expressed relative to. It is the centre of the scene's vertex box, so an orbit, pan or zoom (a
+/// different `camera.target`) keeps the prepared scene valid and only the uniform eye offset changes.
 /// Falls back to `camera_target` when the scene has no finite vertices, is too large to centre,
 /// or the camera is farther than [`MAX_CAMERA_OFFSET_MM`] from the centre. `pixel_mm` is the world
 /// size of one traced pixel at the target; see [`origin_from_extent`].
+#[cfg(test)]
 pub(super) fn rebase_origin(scene: &ProductScene, camera_target: Vec3, pixel_mm: f64) -> Vec3 {
     let extent = scene.meshes.iter().map(|body| vertex_extent(&body.mesh.positions)).fold(NO_VERTICES, merge_extent);
     origin_from_extent(extent, camera_target, pixel_mm)
+}
+
+/// The origins a job may rebase on, in the order they are tried: the scene centre or its grid
+/// point ([`origin_from_extent`]), then the camera target, the frame every job used before the
+/// origin became camera independent. A job that cannot be prepared around the first (a volume
+/// box, a glass edge, a texture frame or a vertex past f32 reach there) is prepared around the
+/// second, so the centre never refuses what the camera target accepts. One entry when both are
+/// the same point. Vertex boxes come from `memo` when it knows the mesh: nothing is hashed here.
+pub(super) fn rebase_origins(scene: &ProductScene, camera_target: Vec3, pixel_mm: f64, memo: &MeshMemo) -> Vec<Vec3> {
+    let extent = scene.meshes.iter().map(|body| memo.extent(&body.mesh)).fold(NO_VERTICES, merge_extent);
+    let preferred = origin_from_extent(extent, camera_target, pixel_mm);
+    if preferred == camera_target { vec![camera_target] } else { vec![preferred, camera_target] }
 }
 
 /// Box of the vertices, `None` when any is non-finite. [`NO_VERTICES`] is the neutral element.
@@ -185,17 +198,29 @@ fn origin_from_extent(extent: Extent, camera_target: Vec3, pixel_mm: f64) -> Vec
     let snap = |value: f64| (value / cell).round() * cell;
     let origin = Vec3::new(snap(camera_target.x), snap(camera_target.y), snap(camera_target.z));
     // The upload accepts positions up to 1e7 mm from the origin: keep the vertex box inside it, with margin.
-    let spread = |axis: fn(&Vec3) -> f64| (axis(&lo) - axis(&origin)).abs().max((axis(&hi) - axis(&origin)).abs());
-    let farthest = spread(|p| p.x).max(spread(|p| p.y)).max(spread(|p| p.z));
-    if origin.is_finite() && farthest <= MAX_GRID_ORIGIN_EXTENT_MM { origin } else { centre }
+    // When the grid point cannot hold the vertex box, the exact camera target may still (it is up to
+    // half a cell closer to the far side); the centre is the last resort, and the job then retries
+    // in the camera-target frame anyway (see [`rebase_origins`]).
+    let farthest = |from: Vec3| {
+        let spread = |axis: fn(&Vec3) -> f64| (axis(&lo) - axis(&from)).abs().max((axis(&hi) - axis(&from)).abs());
+        spread(|p| p.x).max(spread(|p| p.y)).max(spread(|p| p.z))
+    };
+    if origin.is_finite() && farthest(origin) <= MAX_GRID_ORIGIN_EXTENT_MM {
+        origin
+    } else if farthest(camera_target) <= MAX_GRID_ORIGIN_EXTENT_MM {
+        camera_target
+    } else {
+        centre
+    }
 }
 
 /// Exact immutable preparation identity for GPU geometry, BVH and optical certificates.
 ///
 /// Keyed on every captured mesh/appearance/optical field read by [`flatten_with_media`],
-/// the exact `f64` rebase origin (see [`rebase_origin`]: independent of the camera while the
-/// camera stays near the scene), and `nested_media`, so a cache hit is guaranteed bit-for-bit
-/// identical to a fresh build.
+/// the exact `f64` rebase origin actually used (see [`rebase_origins`]: independent of the camera
+/// while the scene centre can hold the scene, the camera target when it cannot), and
+/// `nested_media`, so a cache hit is guaranteed bit-for-bit identical to a fresh build, and a scene
+/// prepared in one frame never serves the other.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct PreparedKey {
     scene_hash: [u8; 32],
@@ -227,6 +252,18 @@ const MESH_MEMO_LIMIT: usize = 1 << 16;
 const MESH_MEMO_SWEEP_FLOOR: usize = 64;
 
 impl MeshMemo {
+    /// The vertex box of `mesh`: the remembered one when its facts are known, otherwise a scan of
+    /// its positions. Nothing is hashed or remembered here.
+    fn extent(&self, mesh: &Arc<solidcraft_geom::Mesh>) -> Extent {
+        let id = Arc::as_ptr(mesh) as usize;
+        if let Some(found) = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&id)
+            && found.mesh.strong_count() > 0
+        {
+            return found.extent;
+        }
+        vertex_extent(&mesh.positions)
+    }
+
     fn facts(&self, mesh: &Arc<solidcraft_geom::Mesh>, cancel: &CancelToken) -> Result<([u8; 32], Extent)> {
         let id = Arc::as_ptr(mesh) as usize;
         if let Some(found) = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&id)
@@ -448,25 +485,6 @@ impl PreparedKey {
             hasher.update(memo.facts(&body.mesh, cancel)?.0);
         }
         Ok(Self { scene_hash: hasher.finalize().into(), origin_bits: [origin.x.to_bits(), origin.y.to_bits(), origin.z.to_bits()], nested_media })
-    }
-
-    /// The rebase origin for `camera_target` (see [`rebase_origin`]) and the key of the scene
-    /// prepared around it. Mesh digests and boxes are memoized, so a repeat costs no hashing.
-    pub(super) fn identify(
-        scene: &ProductScene,
-        camera_target: Vec3,
-        pixel_mm: f64,
-        nested_media: bool,
-        cancel: &CancelToken,
-        memo: &MeshMemo,
-    ) -> Result<(Vec3, Self)> {
-        let mut extent = NO_VERTICES;
-        for body in &scene.meshes {
-            cancel.check()?;
-            extent = merge_extent(extent, memo.facts(&body.mesh, cancel)?.1);
-        }
-        let origin = origin_from_extent(extent, camera_target, pixel_mm);
-        Ok((origin, Self::with_memo(scene, origin, nested_media, cancel, memo)?))
     }
 }
 

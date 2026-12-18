@@ -1,0 +1,1 @@
+blend: a round or chamfer whose contact line runs into a wall leaning over its face, or into walls whose feet close no loop, builds cut off by those planar walls carried on down along their own slopes, instead of being refused (T-7242, tangency-labs/solidcore#3466)

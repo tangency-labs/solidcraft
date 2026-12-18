@@ -1133,8 +1133,24 @@ pub fn has_sweep_end_cap_at(_body: &Body, _plane: &Plane, _positive: bool) -> bo
     unanswered("has_sweep_end_cap_at", false)
 }
 
-/// The largest length or distance a build takes, kernel-api's in every build.
-pub use solidcraft_kernel_api::op_values::BUILD_PARAMETER_LIMIT;
+/// The largest length or distance a build takes, and where a primitive starts its circles:
+/// kernel-api's in every build.
+pub use solidcraft_kernel_api::op_values::{BUILD_PARAMETER_LIMIT, SEAM_ANGLE};
+
+/// Where a thread on `cyl`, the cylinder `b` has at `p`, starts on the frame it was built on.
+///
+/// Unanswered in the stub build (`super::unanswered`), so the thread keeps the world's start.
+#[must_use]
+pub fn cylinder_start_at(_b: &Body, _p: Vec3, _cyl: &crate::CylinderFace, _seam: impl Fn(usize) -> Option<f64>) -> Option<crate::CylinderStart> {
+    unanswered("cylinder_start_at", None)
+}
+
+/// How many faces of `b` its record holds by their definition as a sweep: none, as the solidcore
+/// build answers for every body another kernel holds.
+#[must_use]
+pub fn sweep_face_count(_b: &Body) -> usize {
+    0
+}
 
 /// Revolve to a plane: how far a profile revolves before the plane stops it, under the solidcore
 /// build's names.
@@ -1454,6 +1470,14 @@ pub type ExtendOptions<'a> = solidcraft_kernel_api::op_values::ExtendOptions<'a,
 /// # Errors
 /// Always, in the stub build.
 pub fn extend_surface(_body: &Body, _at: &[Vec3], _opts: &ExtendOptions) -> Result<Body> {
+    refused("extend surface")
+}
+
+/// [`extend_surface`], with what the caller may want to say about the extension.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn extend_surface_noted(_body: &Body, _at: &[Vec3], _opts: &ExtendOptions) -> Result<(Body, Vec<crate::ExtendNote>)> {
     refused("extend surface")
 }
 
