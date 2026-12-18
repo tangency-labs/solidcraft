@@ -16953,35 +16953,39 @@ fn picked_bodies(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) 
 }
 
 /// References for edges picked at `pts` on the bodies a blend would go on (the state before it):
-/// the body's exact box ([`kernel::Body::exact_bounds`]), and the direction of the edge nearest
-/// the pick, measured on the edges' own curves ([`kernel::edge_distance`]), when that edge is one
-/// straight line ([`kernel::Body::edge_line`]). Nothing is read off a mesh, so the reference
-/// does not change with the tessellation.
+/// the body's exact box ([`kernel::Body::exact_bounds`]), and the direction of the edge a blend
+/// takes at each pick ([`kernel::blend_edges`], the edge [`edge_names_for`] names) when its curve
+/// is one straight line ([`kernel::datum::edge_line`], what the references are read back with),
+/// else zero. A pick the blend finds no edge for has no direction. Nothing is read off a display
+/// mesh, so a reference does not change with the tessellation. Empty when a body's box cannot be
+/// measured.
 pub fn edge_refs(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) -> Vec<EdgeRef> {
     let Some(on) = picked_bodies(st, body, pts) else { return Vec::new() };
-    let mut boxes: BTreeMap<usize, Option<(Vec3, Vec3)>> = BTreeMap::new();
-    let mut out = Vec::with_capacity(pts.len());
-    for (p, ti) in pts.iter().zip(on) {
-        let Some(mb) = st.bodies.get(ti) else { return Vec::new() };
-        let Some((min, max)) = *boxes.entry(ti).or_insert_with(|| mb.body.exact_bounds().ok().map(|bb| (bb.min, bb.max))) else { return Vec::new() };
-        out.push(EdgeRef { dir: nearest_edge_direction(&mb.body, *p), min, max });
-    }
-    out
-}
-
-/// The unit direction of the edge of `b` nearest `p` on its own curve (the first of equally near
-/// ones), start to end; zero when that edge is not one straight line, or no edge is measured (a
-/// mesh body, a seam).
-fn nearest_edge_direction(b: &Body, p: Vec3) -> Vec3 {
-    let mut best: Option<(f64, usize)> = None;
-    for e in 0..b.edge_count() {
-        if let Ok(Some(d)) = kernel::edge_distance(b, e, p)
-            && best.is_none_or(|(bd, _)| d < bd)
-        {
-            best = Some((d, e));
+    let mut out: Vec<Option<EdgeRef>> = vec![None; pts.len()];
+    let mut done: Vec<usize> = Vec::new();
+    for &ti in &on {
+        if done.contains(&ti) {
+            continue;
+        }
+        done.push(ti);
+        let Some(b) = st.bodies.get(ti) else { return Vec::new() };
+        let Ok(bb) = b.body.exact_bounds() else { return Vec::new() };
+        // The body's picks are resolved together, as the blend resolves them.
+        let idx: Vec<usize> = on.iter().enumerate().filter(|(_, t)| **t == ti).map(|(i, _)| i).collect();
+        let at: Vec<Vec3> = idx.iter().filter_map(|i| pts.get(*i).copied()).collect();
+        let edges: Vec<Option<usize>> = match kernel::blend_edges(&b.body, &at) {
+            Ok(edges) => edges.into_iter().map(Some).collect(),
+            // One pick with no edge refuses them all: each of the others still has its edge.
+            Err(_) => at.iter().map(|p| kernel::blend_edges(&b.body, std::slice::from_ref(p)).ok().and_then(|e| e.first().copied())).collect(),
+        };
+        for (i, e) in idx.into_iter().zip(edges) {
+            let dir = e.and_then(|e| kernel::datum::edge_line(&b.body, e).ok()).map_or(Vec3::ZERO, |(_, along)| along);
+            if let Some(slot) = out.get_mut(i) {
+                *slot = Some(EdgeRef { dir, min: bb.min, max: bb.max });
+            }
         }
     }
-    best.and_then(|(_, e)| b.edge_line(e)).map_or(Vec3::ZERO, |line| line.direction)
+    out.into_iter().collect::<Option<Vec<_>>>().unwrap_or_default()
 }
 
 /// Persistent names of the edges picked at `pts`, each on the body it lies on (see
