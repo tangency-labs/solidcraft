@@ -55,7 +55,9 @@ use super::form::{gn_form, GnSectionForm};
 use super::interval::{cmax, cmin, Ivl};
 use super::section::{GN_MAX_ORDER, GN_THUMBWEIGHT_EQUAL_AREA};
 use super::series::{Trunc, MAX_S, V3};
-use super::station::{as_b_spline, gn_solve_station_counted, knot, smax, Nurbs, Partials};
+use super::station::{
+    as_b_spline, gn_solve_station_with, knot, smax, Nurbs, Partials, StationOptions,
+};
 use crate::error::blend::{BlendFailure, SectionLimit, SectionProof};
 use crate::error::{Failure, Result, SolidError};
 use crate::kernel::Kernel;
@@ -114,6 +116,9 @@ pub struct GnDefFace<'a> {
     side: [f64; 2],
     /// The radius along the leader, for a circular section with one linear law span.
     law: Option<GnLaw<'a>>,
+    /// Not the fork's: how its stations close on supports of one height profile
+    /// ([`super::shared_profile`]); `None` for the offsets of fixed lengths.
+    closes: Option<GnLaw<'static>>,
     /// `adA`, `adB`, `bSwapped`: its `(s, t) = (A + B p, ...)`
     /// ([`ProceduralBlend::definition_map`]).
     pub a: [f64; 2],
@@ -362,6 +367,7 @@ fn def_face<'a>(k: &Kernel, def: &'a ProceduralBlend) -> Result<GnDefFace<'a>> {
             def.side(0).unwrap_or(f64::NAN),
             def.side(1).unwrap_or(f64::NAN),
         ],
+        closes: def.definition().shared.map(GnLaw::SharedProfile),
         a,
         b,
         swapped,
@@ -387,8 +393,15 @@ impl GnDefFace<'_> {
                 let domain = curve.natural_interval();
                 curve.is_out_of_bounds_enabled() || (s.lo >= domain.min() && s.hi <= domain.max())
             }
-            Some(GnLaw::EqualSetback(_)) => false,
+            Some(GnLaw::EqualSetback(_) | GnLaw::SharedProfile(_)) => false,
         }
+    }
+
+    /// What the enclosure of the feet reads besides the offsets: the radius law, or how the
+    /// stations close on a shared profile. A definition has at most one of them, since a
+    /// shared profile is only derived for a ball of one radius.
+    fn enclosure_law(&self) -> Option<&GnLaw<'_>> {
+        self.law.as_ref().or(self.closes.as_ref())
     }
 }
 
@@ -534,22 +547,15 @@ fn solve_piece(
         Box::new((e, later))
     })?;
     let station = law_series(d.law.as_ref(), s, tr.s(), false).and_then(|radius| {
-        gn_solve_station_counted(
-            k,
-            d.sup,
-            def.leader(),
-            s,
-            seed,
-            d.r,
-            d.side,
-            tr,
-            tol,
-            radius.as_ref(),
-        )
-        .0
+        let opts = StationOptions {
+            law: radius.as_ref(),
+            rule: d.closes.as_ref().and_then(GnLaw::rule),
+            ..StationOptions::default()
+        };
+        gn_solve_station_with(k, d.sup, def.leader(), s, seed, d.r, d.side, tr, tol, opts).0
     });
     match station {
-        Ok(st) => {
+        Ok((st, _)) => {
             let mut ax = [[0.0_f64; 4]; 3];
             for (i, row) in ax.iter_mut().enumerate() {
                 for (q, x) in row.iter_mut().enumerate() {
@@ -898,7 +904,7 @@ fn partials_on(
         d.side,
         d.n,
         feet_order,
-        d.law.as_ref(),
+        d.enclosure_law(),
         None,
         d.ends,
         use_lk,
@@ -1191,7 +1197,7 @@ fn reseeded(
         d.side,
         d.n,
         lk,
-        d.law.as_ref(),
+        d.enclosure_law(),
         None,
         d.ends,
         use_lk,
@@ -1279,6 +1285,7 @@ fn on_the_held_pieces(
         d.side,
         d.n,
         lk,
+        d.closes.as_ref(),
         d.ends,
         [[u0, v0], [u1, v1]],
     )

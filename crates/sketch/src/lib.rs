@@ -262,6 +262,7 @@ pub use solver::Hold;
 pub use solver::MAX_COMPONENT_VARS;
 pub use solver::SolveReport;
 pub use solver::SolveStatus;
+pub use solver::TOL as SOLVE_TOLERANCE;
 pub use solver::constraint_residual;
 pub use solver::determined_by;
 pub use solver::fillets_kept;

@@ -219,7 +219,12 @@ pub(super) struct Preview {
 
 fn key(app: &SolveApp) -> Option<u64> {
     let form = app.session.forms_prototype.as_ref()?;
-    if !app.forms_prototype.show_combination || controls::operation(app) == 0 || form.profile.is_some() || form.has_tool_preview() {
+    if !app.forms_prototype.show_combination
+        || controls::operation(app) == 0
+        || form.profile.is_some()
+        || form.has_tool_preview()
+        || context::isolated(app)
+    {
         return None;
     }
     let mut hash = std::collections::hash_map::DefaultHasher::new();
