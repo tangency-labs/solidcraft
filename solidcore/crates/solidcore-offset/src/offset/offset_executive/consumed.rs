@@ -802,6 +802,21 @@ fn cut_neck(
     Ok(Some(cut))
 }
 
+/// The area of the faces `faces` of `b` together.
+fn openings_area(k: &Kernel, b: &mut Brep, faces: &[FaceId]) -> Result<f64> {
+    let mut sum = 0.0;
+    for &f in faces {
+        sum += crate::mass::integrator::properties::face_area(k, b, f, 1e-10)?;
+    }
+    Ok(sum)
+}
+
+/// An area within `b`'s tolerance of nothing: the tolerance squared, at least.
+fn tolerance_area(b: &Brep) -> f64 {
+    let t = b.tolerance();
+    t * t
+}
+
 /// The faces of `b` on each of `planes` (several where a cut split one), or `None` where a
 /// plane holds none.
 fn faces_on_planes(b: &Brep, planes: &[Plane]) -> Result<Option<Vec<FaceId>>> {
@@ -865,6 +880,15 @@ pub(super) fn regularize_with(
             let Some(found) = faces_on_planes(&cut, &opening_planes)? else {
                 return Ok(None);
             };
+            // An opening on a shoulder plane would take in the neck's mouth there, which the
+            // cut leaves on that plane: the openings may only lose area (a cut across them),
+            // never gain it, else the neck is left to the plain offset.
+            let mut cut = cut;
+            if openings_area(k, &mut cut, &found)?
+                > openings_area(k, &mut source, &openings)? * (1.0 + 1e-9) + tolerance_area(&source)
+            {
+                return Ok(None);
+            }
             source = cut;
             openings = found;
             changed = true;
@@ -958,4 +982,54 @@ pub(super) fn regularize_with(
         changed = true;
     }
     Ok(changed.then_some((source, openings)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::boolean::api_brep::boolean_union;
+    use crate::primitive::api_primitives::create_box;
+
+    /// Two 10 x 10 x 6 blocks, 4 apart along x, joined by a bar 4 long and 2 x 2 across
+    /// (y 4 to 6, z 2 to 4): a neck narrower than two walls of 1.5 both ways.
+    fn heads_and_bar(k: &mut Kernel) -> Brep {
+        let a = create_box(k, Point3::new(0.0, 0.0, 0.0), 10.0, 10.0, 6.0).unwrap();
+        let b = create_box(k, Point3::new(14.0, 0.0, 0.0), 10.0, 10.0, 6.0).unwrap();
+        let bar = create_box(k, Point3::new(10.0, 4.0, 2.0), 4.0, 2.0, 2.0).unwrap();
+        let ab = boolean_union(k, a, bar).unwrap();
+        boolean_union(k, ab, b).unwrap()
+    }
+
+    /// The face of `b` on the plane through `origin` with outward normal `normal`.
+    fn face_on(b: &Brep, origin: Point3, normal: Vec3) -> FaceId {
+        let p = Plane { origin, normal };
+        let found: Vec<FaceId> = bp1::faces(b, None)
+            .unwrap()
+            .into_iter()
+            .filter(|&f| plane(b, f).unwrap().is_some_and(|q| same_plane(p, q)))
+            .collect();
+        assert_eq!(found.len(), 1, "one face on that plane");
+        found[0]
+    }
+
+    /// solidcore#3762 (review): the neck is cut out for the cavity only where the openings,
+    /// found again on their planes, gain no area. With no opening, the bar is cut out, leaving
+    /// the two blocks apart. Opened at the first block's face the bar stands
+    /// on (x = 10, a shoulder plane of the neck), the cut would leave the bar's mouth on that
+    /// plane and open it too: the neck is left to the plain offset.
+    #[test]
+    fn a_neck_is_cut_out_only_where_its_openings_gain_no_area() {
+        let mut k = Kernel::default();
+        let body = heads_and_bar(&mut k);
+        let cut = regularize_with(&mut k, &body, &[], 1.5, true).unwrap();
+        let (source, open) = cut.expect("the bar is cut out of a closed shell's source");
+        assert!(open.is_empty());
+        assert_eq!(source.face_list().len(), 12, "two blocks apart");
+        let shoulder = face_on(&body, Point3::new(10.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0));
+        let cut = regularize_with(&mut k, &body, &[shoulder], 1.5, true).unwrap();
+        assert!(
+            cut.is_none(),
+            "an opening on the neck's shoulder plane keeps the neck"
+        );
+    }
 }
