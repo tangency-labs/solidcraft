@@ -1008,10 +1008,25 @@ pub struct FeatureInput {
 // absent, is a plain optional field: the contract is the stricter of the two.
 
 /// A move's place: exactly one of `position`, `after` and `before` (#34381). The handler counts
-/// a key as given whatever it holds, `null` too, so each alternative needs only its key.
+/// a key as given whatever it holds, `null` too, so each alternative needs only its key. Each
+/// branch requires its key and refuses the other two, as `anyOf` under `allOf`, so the place
+/// rule sits beside the `anyOf` that `move_many` uses for its items.
 fn one_place(schema: &mut Schema) {
-    let branches: Vec<Value> = ["position", "after", "before"].iter().map(|k| json!({"required": [k]})).collect();
-    schema.insert("oneOf".into(), Value::Array(branches));
+    const KEYS: [&str; 3] = ["position", "after", "before"];
+    let branches: Vec<Value> = KEYS
+        .iter()
+        .map(|k| {
+            let others: Vec<Value> = KEYS.iter().filter(|o| *o != k).map(|o| json!({"required": [o]})).collect();
+            json!({"required": [k], "not": {"anyOf": others}})
+        })
+        .collect();
+    let place = json!({"anyOf": branches});
+    match schema.get_mut("allOf") {
+        Some(Value::Array(all)) => all.push(place),
+        _ => {
+            schema.insert("allOf".into(), json!([place]));
+        }
+    }
 }
 
 fn feature_and_place_required(schema: &mut Schema) {
@@ -1879,9 +1894,12 @@ mod tests {
         assert_keys(input_schema_for::<TimelineUngroupParams>(), &["group", "groups"]);
         assert_keys(input_schema_for::<TimelineRenameGroupParams>(), &["group", "name"]);
         assert_keys(input_schema_for::<TimelineMoveToGroupParams>(), &["features", "group", "groups", "joints"]);
-        assert_keys(input_schema_for::<TimelineMoveManyParams>(), &["active", "allow_errors", "features", "group", "groups", "position"]);
-        assert_keys(input_schema_for::<TimelineReorderParams>(), &["active", "allow_errors", "feature", "position"]);
-        assert_keys(input_schema_for::<TimelineReorderManyParams>(), &["active", "allow_errors", "features", "position"]);
+        assert_keys(
+            input_schema_for::<TimelineMoveManyParams>(),
+            &["active", "after", "allow_errors", "before", "features", "group", "groups", "position"],
+        );
+        assert_keys(input_schema_for::<TimelineReorderParams>(), &["active", "after", "allow_errors", "before", "feature", "position"]);
+        assert_keys(input_schema_for::<TimelineReorderManyParams>(), &["active", "after", "allow_errors", "before", "features", "position"]);
         assert_keys(input_schema_for::<TimelineRedefineParams>(), &["command", "feature", "params"]);
         assert_keys(input_schema_for::<SelectModeParams>(), &["mode"]);
     }
@@ -2786,6 +2804,9 @@ mod tests {
                 (json!({"features": [1], "position": 1, "active": 1}), false),
                 (json!({"features": [1], "position": 1, "allow_errors": true}), true),
                 (json!({"features": [1], "position": 1, "allow_errors": "yes"}), false),
+                (json!({"features": [1], "after": "A"}), true),
+                (json!({"groups": [1], "before": 2}), true),
+                (json!({"features": [1], "after": "A", "position": 1}), false),
             ],
         );
         takes(
@@ -2796,6 +2817,9 @@ mod tests {
                 (json!({"feature": "A"}), false),
                 (json!({"position": 2}), false),
                 (json!({"feature": "A", "position": "2"}), false),
+                (json!({"feature": "A", "after": "B"}), true),
+                (json!({"feature": "A", "before": 2}), true),
+                (json!({"feature": "A", "after": "B", "before": "C"}), false),
             ],
         );
         takes(
@@ -2805,6 +2829,8 @@ mod tests {
                 (json!({"features": [], "position": 0}), false),
                 (json!({"features": ["A"]}), false),
                 (json!({"position": 0}), false),
+                (json!({"features": ["A"], "before": "B"}), true),
+                (json!({"features": ["A"], "position": 0, "before": "B"}), false),
             ],
         );
         takes(
