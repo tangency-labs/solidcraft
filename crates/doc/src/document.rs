@@ -3232,6 +3232,13 @@ pub enum FeatureKind {
         /// parameter: the file's format step sets it, and an edit keeps it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         arcs: Option<String>,
+        /// `free_end`: the curves are put in chain order by walking from the first curve with a
+        /// free end, as designs saved before #34077 do (a curve so short that both its ends join
+        /// its neighbour has none, so the chain can run backwards). None: by how the curves'
+        /// ends pair up, whatever order they were picked in. Not a command parameter: the file's
+        /// format step sets it, and an edit keeps it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        walk: Option<String>,
     },
     /// Edge flanges on sheet edges (points on the top or bottom edges). `height` and `angle`
     /// hold for every edge that doesn't carry its own (see [`FlangeEdge`]).

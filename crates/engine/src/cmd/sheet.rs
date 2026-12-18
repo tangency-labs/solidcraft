@@ -711,6 +711,7 @@ fn flange(s: &mut Session, p: &Value) -> Result<Value> {
                     flip: bool_(p, "flip").unwrap_or(false),
                     reverse: bool_(p, "reverse").unwrap_or(false),
                     arcs: None,
+                    walk: None,
                 },
             )
         }

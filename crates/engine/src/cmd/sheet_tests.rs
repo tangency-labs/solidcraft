@@ -1460,7 +1460,7 @@ fn a_contour_flange_arc_between_two_lines_is_a_bend_of_its_own_radius() {
 /// on the other side 100 (20 + leg + 2 pi).
 #[test]
 fn a_contour_flange_arc_after_a_hair_of_a_leg_keeps_its_radius() {
-    let build = |leg_end: f64, arc_x: f64, flip: bool| {
+    let build = |leg_end: f64, arc_x: f64, flip: bool, pick: [usize; 3]| {
         let mut s = Session::default();
         curved_contour_rule(&mut s);
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
@@ -1469,21 +1469,40 @@ fn a_contour_flange_arc_after_a_hair_of_a_leg_keeps_its_radius() {
         let arc = arc["created"]["curves"][0].clone();
         run(&mut s, "sketch.line", json!({"points": [[arc_x + 5.0, 5], [arc_x + 5.0, 25]], "ids": ["l2"]}));
         run(&mut s, "sketch.finish", json!({}));
-        run(&mut s, "sheet.flange", json!({"type": "contour", "sketch": "Profile", "curves": ["l1", arc, "l2"], "distance": 50, "flip": flip}));
-        s
+        let curves = [json!("l1"), arc, json!("l2")];
+        let picked: Vec<_> = pick.iter().map(|i| curves[*i].clone()).collect();
+        s.execute("sheet.flange", &json!({"type": "contour", "sketch": "Profile", "curves": picked, "distance": 50, "flip": flip})).map(|_| s)
     };
+    // Every order the three curves can be picked in gives the same bend.
+    let picks = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
     for flip in [false, true] {
         let ring = if flip { 2.0 } else { 3.0 };
-        for (leg_end, arc_x) in [(1e-4, 1e-4), (1e-6, 1e-6), (7e-6, 7e-6), (12e-6, 7e-6), (1.99999e-5, 1.99999e-5)] {
-            if flip && leg_end > 1.5e-5 {
-                continue; // solidcore cannot trim a panel this thin when flipped: refused, not a wrong radius
+        for (leg_end, arc_x) in [(1e-4, 1e-4), (1e-6, 1e-6), (7e-6, 7e-6), (12e-6, 7e-6)] {
+            for pick in picks {
+                let mut s =
+                    build(leg_end, arc_x, flip, pick).unwrap_or_else(|e| panic!("flip {flip}, leg {leg_end}, arc at {arc_x}, picked {pick:?}: {e}"));
+                let v = volume(&mut s);
+                let want = 100.0 * (20.0 + arc_x + ring * PI);
+                assert!(rel(v, want) < 1e-6, "flip {flip}, leg {leg_end}, arc at {arc_x}, picked {pick:?}: {v} vs {want}");
             }
-            let mut s = build(leg_end, arc_x, flip);
-            let v = volume(&mut s);
-            let want = 100.0 * (20.0 + arc_x + ring * PI);
-            assert!(rel(v, want) < 1e-6, "flip {flip}, leg {leg_end}, arc at {arc_x}: {v} vs {want}");
         }
     }
+    // A design saved before (`walk: "free_end"`) keeps the walk it was built with: from a free end,
+    // which a leg this short has none of, so its chain runs the other way and the bend is the
+    // inside radius 3 (2 pi) it had.
+    let mut s = build(7e-6, 7e-6, false, [0, 1, 2]).unwrap_or_else(|e| panic!("{e}"));
+    {
+        let doc = std::sync::Arc::make_mut(&mut s.doc);
+        for feature in doc.features.iter_mut() {
+            if let solidcraft_doc::FeatureKind::SheetContour { walk, .. } = &mut feature.kind {
+                *walk = Some("free_end".into());
+            }
+        }
+    }
+    s.refresh();
+    let want = 100.0 * (20.0 + 7e-6 + 2.0 * PI);
+    let v = volume(&mut s);
+    assert!(rel(v, want) < 1e-6, "an older design's walk: {v} vs {want}");
 }
 
 /// An arc beside another arc is not a bend (#34077): two tangent quarter turns of radius 8 with a

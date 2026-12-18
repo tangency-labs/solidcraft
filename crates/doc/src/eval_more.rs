@@ -1952,12 +1952,17 @@ pub(super) fn sheet_eval(
             }
             Ok(())
         }
-        FeatureKind::SheetContour { sketch, curves, distance, radius, rule, orientation, symmetric, flip, reverse, arcs } => {
+        FeatureKind::SheetContour { sketch, curves, distance, radius, rule, orientation, symmetric, flip, reverse, arcs, walk } => {
             let ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?.clone();
             // The profile as the sketch draws it, exactly, end to end, and the sketch curve each
             // of its pieces was drawn on with the piece's key, the curves put in chain order first
             // (main's #15364).
-            let (segs, drawn) = contour_profile(&ss, &ss.chain_order(curves)?)?;
+            let order = match walk.as_deref() {
+                None => ss.chain_order_by_pairing(curves)?,
+                Some("free_end") => ss.chain_order(curves)?,
+                Some(other) => return Err(DocError::Invalid(format!("a contour flange's walk is `free_end` or left out, not `{other}`"))),
+            };
+            let (segs, drawn) = contour_profile(&ss, &order)?;
             let w = val(vals, distance, Kind::Length)?;
             if !(w > 0.0) {
                 return Err(DocError::Invalid("the contour flange distance must be positive".into()));

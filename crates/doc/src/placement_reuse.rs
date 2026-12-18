@@ -989,6 +989,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             flip: _,
             reverse: _,
             arcs: _,
+            walk: _,
         } => no_attachments(f) && own_sketch(doc, components, sketch.0, f.component),
         FeatureKind::SheetFlange {
             edges: _,
