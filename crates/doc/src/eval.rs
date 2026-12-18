@@ -36610,7 +36610,7 @@ fn unique_body_name(st: &ModelState, base: &str) -> String {
 /// it, other components' bodies where they are placed. In the root, every placement of a
 /// component (its pasted instances too) is there, where the design has it: the viewport shows
 /// the same, but for the copies a flexible occurrence of a linked subassembly has in a pose.
-fn construction_state<'a>(doc: &Document, st: &'a ModelState, comp: u64) -> Result<std::borrow::Cow<'a, ModelState>> {
+pub(crate) fn construction_state<'a>(doc: &Document, st: &'a ModelState, comp: u64) -> Result<std::borrow::Cow<'a, ModelState>> {
     if comp == 0 && !doc.occurrences.is_empty() {
         // Where the design has each body: what is built on it must not depend on the pose a
         // flexible subassembly stands in (`Document::placements_as_designed`).

@@ -91,6 +91,15 @@ pub(crate) fn eval(doc: &Document, text: &str, kind: Kind) -> solidcraft_engine:
     doc.eval(&expression(doc, text, kind), kind)
 }
 
+/// [`eval`] as the feature reads the value when it is built: a bare number beside a parameter is in
+/// the design's unit (#9015), where [`eval`] reads it in mm.
+pub(crate) fn eval_built(doc: &Document, text: &str, kind: Kind) -> solidcraft_engine::doc::Result<f64> {
+    if kind != Kind::Length || unit(doc) == "mm" || solidcraft_engine::doc::expr::is_literal(text) {
+        return eval(doc, text, kind);
+    }
+    Document::eval_as_features(&doc.evaluation_values(), &expression(doc, text, kind), kind)
+}
+
 /// Evaluate a value field where blank text means "not typed" (`None`), never handing `""` to
 /// the expression parser (#28157).
 pub(crate) fn eval_optional(doc: &Document, text: &str, kind: Kind) -> Option<solidcraft_engine::doc::Result<f64>> {
@@ -272,6 +281,7 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
         D::PatternRect { spacing, spacing2, extent, extent2, .. } => vec![spacing, spacing2, extent, extent2],
         D::OffsetPlane { offset } | D::Section { offset, .. } => vec![offset],
         D::OffsetFaces { distance } => vec![distance],
+        D::Construct { values, .. } => values.iter_mut().filter(|v| v.kind == Kind::Length).map(|v| &mut v.text).collect(),
         // An empty Distance 2 or 3 stands for Distance and stays so.
         D::VertexChamfer { distance, distance2, distance3 } => {
             [distance, distance2, distance3].into_iter().filter(|text| !text.trim().is_empty()).collect()

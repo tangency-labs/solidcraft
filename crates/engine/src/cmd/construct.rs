@@ -9,16 +9,17 @@
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_doc::construct::{AxisDef, DatumItem, GeoRef, PointDef};
+use solidcraft_doc::expr::Kind;
 use solidcraft_doc::{FeatureKind, PlaneRef};
 
 use super::CommandSpec;
 use super::features::{add_feature, check_expr, plane_param, sketch_id};
 use crate::params::{bad, opt_vec3, req_expr, str_, vec3};
 use crate::schema::construct::{
-    AxisEdgeParams, AxisNormalToFaceParams, AxisThroughCylinderParams, AxisTwoPlanesParams, AxisTwoPointsParams, MidplaneParams,
-    PlaneAlongPathParams, PlaneAxisPointParams, PlanePerpendicularParams, PlaneSquareToLineParams, PlaneTangentParams, PlaneThreePointsParams,
-    PlaneTwoEdgesParams, PointAlongPathParams, PointAverageParams, PointCenterParams, PointEdgePlaneParams, PointThreePlanesParams,
-    PointTwoEdgesParams, PointVertexParams,
+    AxisAtAngleParams, AxisEdgeParams, AxisNormalToFaceParams, AxisOffsetParams, AxisThroughCylinderParams, AxisTwoPlanesParams, AxisTwoPointsParams,
+    MidplaneParams, PlaneAlongPathParams, PlaneAxisPointParams, PlanePerpendicularParams, PlaneSquareToLineParams, PlaneTangentParams,
+    PlaneThreePointsParams, PlaneTwoEdgesParams, PointAlongPathParams, PointAverageParams, PointCenterParams, PointEdgePlaneParams,
+    PointThreePlanesParams, PointTwoEdgesParams, PointVertexParams,
 };
 use crate::schema::features::FeatureResult;
 use crate::schema::{TypedContract, output_schema_for};
@@ -31,6 +32,8 @@ const AXIS_THROUGH_CYLINDER_CONTRACT: TypedContract<AxisThroughCylinderParams> =
 const AXIS_NORMAL_TO_FACE_CONTRACT: TypedContract<AxisNormalToFaceParams> = TypedContract::new();
 const AXIS_TWO_PLANES_CONTRACT: TypedContract<AxisTwoPlanesParams> = TypedContract::new();
 const AXIS_TWO_POINTS_CONTRACT: TypedContract<AxisTwoPointsParams> = TypedContract::new();
+const AXIS_OFFSET_CONTRACT: TypedContract<AxisOffsetParams> = TypedContract::new();
+const AXIS_AT_ANGLE_CONTRACT: TypedContract<AxisAtAngleParams> = TypedContract::new();
 const AXIS_EDGE_CONTRACT: TypedContract<AxisEdgeParams> = TypedContract::new();
 const POINT_VERTEX_CONTRACT: TypedContract<PointVertexParams> = TypedContract::new();
 const POINT_TWO_EDGES_CONTRACT: TypedContract<PointTwoEdgesParams> = TypedContract::new();
@@ -79,6 +82,18 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&AXIS_EDGE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params("edge: ref (a straight edge or sketch line); reverse?: bool (Reverse direction: the axis points the other way; default false); name?"),
+            CommandSpec::new("construct.axis.offset", "Offset Axis", crate::checked!("construct.axis.offset", axis_offset)).begins_edit()
+        .at("SOLID", "CONSTRUCT")
+        .icon("axis_offset")
+        .contract(&AXIS_OFFSET_CONTRACT)
+        .output(output_schema_for::<FeatureResult>)
+        .params("axis: X|Y|Z or ref (an axis, straight edge, sketch line, or round edge or face); across, out: expr (give one or both): how far to move it square to itself. From X they are along Y and Z, from Y along Z and X, from Z along X and Y; otherwise across is in `plane` and out is along its normal; plane?: plane or planar face ref (default: a sketch line's sketch, a flat face along an edge); reverse?: bool (Reverse direction: the axis points the other way; default false); name?"),
+    CommandSpec::new("construct.axis.at_angle", "Axis at Angle", crate::checked!("construct.axis.at_angle", axis_at_angle)).begins_edit()
+        .at("SOLID", "CONSTRUCT")
+        .icon("axis_at_angle")
+        .contract(&AXIS_AT_ANGLE_CONTRACT)
+        .output(output_schema_for::<FeatureResult>)
+        .params("axis: X|Y|Z or ref, as construct.axis.offset takes it; angle: expr, the tilt from `axis` in `plane` (from X towards Y, from Y towards Z, from Z towards X without a plane); turn?: expr, turns that tilt about `axis` (default 0 deg); distance?: expr, where along `axis` it crosses (default 0 mm); point?: point ref that distance starts from (default: the origin, or an edge's or sketch line's start); plane?: plane or planar face ref; reverse?: bool (Reverse direction: the axis points the other way; default false); name?"),
     CommandSpec::new("construct.point.vertex", "Point At Vertex", crate::checked!("construct.point.vertex", point_at)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("point_vertex")
@@ -483,6 +498,80 @@ fn axis_points(s: &mut Session, p: &Value) -> Result<Value> {
     axis(s, p, AxisDef::TwoPoints { a, b })
 }
 
+fn axis_offset(s: &mut Session, p: &Value) -> Result<Value> {
+    axis_from_axis(s, p, "construct.axis.offset")
+}
+
+fn axis_at_angle(s: &mut Session, p: &Value) -> Result<Value> {
+    axis_from_axis(s, p, "construct.axis.at_angle")
+}
+
+/// An axis measured from another one.
+fn axis_from_axis(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
+    let def = measured_def(s, p, cmd, s.redefining)?;
+    super::features::add_feature_in(s, p, FeatureKind::ConstructionAxis { def, reverse: false }, false)
+}
+
+/// The definition of an axis measured from another one, in the active component's frame, as the
+/// evaluation sees it: which way an edge's or face's axis points is read there
+/// ([`solidcraft_doc::construct::axis_facing`]). `editing` is the axis it takes the place of.
+fn measured_def(s: &Session, p: &Value, cmd: &str, editing: Option<u64>) -> Result<AxisDef> {
+    let def = picked_axis_in(s, cmd, p, &*pick_names(s)?)?.ok_or_else(|| bad(cmd, "not an axis"))?;
+    let mut kind = FeatureKind::ConstructionAxis { def, reverse: false };
+    super::component::to_active_frame(s, &mut kind);
+    let FeatureKind::ConstructionAxis { mut def, .. } = kind else { return Err(bad(cmd, "not an axis")) };
+    if let AxisDef::Offset { axis, facing, .. } | AxisDef::AtAngle { axis, facing, .. } = &mut def {
+        *facing = match kept_facing(s, editing, axis) {
+            Some(kept) => Some(kept),
+            None => solidcraft_doc::construct::axis_facing(&s.doc, &s.model.state(), s.active_component, axis)
+                .map_err(|e| bad(cmd, format!("`axis`: {e}")))?,
+        };
+    }
+    Ok(def)
+}
+
+/// The way the axis being edited says `axis` points, when it was already built from it: an edit
+/// of another value must not turn the axis round, even where the model has reversed the edge
+/// since.
+fn kept_facing(s: &Session, editing: Option<u64>, axis: &GeoRef) -> Option<Vec3> {
+    let feature = editing.and_then(|id| s.doc.feature(id))?;
+    let FeatureKind::ConstructionAxis { def, .. } = &feature.kind else { return None };
+    let (AxisDef::Offset { axis: was, .. } | AxisDef::AtAngle { axis: was, .. }) = def else { return None };
+    let same = match (was, axis) {
+        (GeoRef::Edge { name: Some(a), .. }, GeoRef::Edge { name: Some(b), .. }) => a == b,
+        (GeoRef::Face { name: Some(a), body: of_a, .. }, GeoRef::Face { name: Some(b), body: of_b, .. }) => a == b && of_a == of_b,
+        _ => was == axis,
+    };
+    def.facing().copied().filter(|_| same)
+}
+
+/// What the values of `construct.axis.offset` or `construct.axis.at_angle` (`cmd`) with the
+/// parameters `p` are measured in, in the world, for the handles that drag them: the frame, and
+/// the points a distance along the axis can start at. `editing` is the axis being edited. `None`
+/// while the picks do not give it.
+pub fn axis_basis(s: &Session, cmd: &str, p: &Value, editing: Option<u64>) -> Option<(solidcraft_doc::kernel::datum::AxisFrame, Vec<Vec3>)> {
+    let component = editing.and_then(|id| s.doc.feature(id)).map_or(s.active_component, |f| f.component);
+    let mut scratch = None;
+    let s = if component == s.active_component {
+        s
+    } else {
+        let copy = scratch.insert(s.scratch());
+        copy.active_component = component;
+        &*copy
+    };
+    let def = measured_def(s, p, cmd, editing).ok()?;
+    let (mut frame, mut starts) = solidcraft_doc::construct::axis_basis(&s.doc, &s.model.state(), component, &def).ok()??;
+    let m = s.active_component_frame();
+    if !solidcraft_doc::is_identity(&m) {
+        let (point, vector) = (|p| solidcraft_doc::apply_point(&m, p), |d| solidcraft_doc::apply_vector(&m, d));
+        frame.axis = (point(frame.axis.0), vector(frame.axis.1));
+        frame.normal = vector(frame.normal);
+        frame.facing = frame.facing.map(vector);
+        starts.iter_mut().for_each(|p| *p = point(*p));
+    }
+    Some((frame, starts))
+}
+
 fn axis_edge(s: &mut Session, p: &Value) -> Result<Value> {
     let edge = pick_ref(s, p.get("edge"), "construct.axis.edge", "edge")?;
     axis(s, p, AxisDef::Edge { edge })
@@ -648,8 +737,62 @@ pub(crate) fn picked_axis_in(s: &Session, cmd: &str, p: &Value, st: &solidcraft_
         "construct.axis.two_planes" => AxisDef::TwoPlanes { a: pick("a")?, b: pick("b")? },
         "construct.axis.two_points" => AxisDef::TwoPoints { a: pick("a")?, b: pick("b")? },
         "construct.axis.edge" => AxisDef::Edge { edge: pick("edge")? },
+        "construct.axis.offset" => {
+            let (across, out) = (given(p, "across"), given(p, "out"));
+            if !across && !out {
+                return Err(bad(cmd, "give `across`, `out` or both: how far to move the axis"));
+            }
+            let (axis, plane) = measured_axis(s, cmd, p, st)?;
+            let length = |key: &str| expr_or(s, cmd, p, key, "0 mm", Kind::Length);
+            AxisDef::Offset { axis, plane, facing: None, across: length("across")?, out: length("out")? }
+        }
+        "construct.axis.at_angle" => {
+            let (axis, plane) = measured_axis(s, cmd, p, st)?;
+            let point = if given(p, "point") { Some(pick("point")?) } else { None };
+            let angle = req_expr(cmd, p, "angle")?;
+            check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
+            let distance = expr_or(s, cmd, p, "distance", "0 mm", Kind::Length)?;
+            AxisDef::AtAngle { axis, plane, facing: None, point, distance, angle, turn: expr_or(s, cmd, p, "turn", "0 deg", Kind::Angle)? }
+        }
         _ => return Ok(None),
     }))
+}
+
+/// Whether an optional parameter is given: `null` and an empty field count as left out.
+fn given(p: &Value, key: &str) -> bool {
+    p.get(key).is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|t| !t.trim().is_empty()))
+}
+
+/// The expression under `key`, checked, or `default` when it is left out.
+fn expr_or(s: &Session, cmd: &str, p: &Value, key: &str, default: &str, kind: Kind) -> Result<solidcraft_doc::Expr> {
+    if !given(p, key) {
+        return Ok(default.into());
+    }
+    let e = req_expr(cmd, p, key)?;
+    check_expr(s, &e, kind, cmd, key)?;
+    Ok(e)
+}
+
+/// The `axis` an axis is measured from and the plane that gives its directions: the one picked,
+/// else the one the axis has ([`solidcraft_doc::construct::axis_plane`]), saved as if it had been
+/// picked, so a later change of the model cannot choose another. `axis` is also taken as a name
+/// alone (`"X"`, a construction axis).
+fn measured_axis(s: &Session, cmd: &str, p: &Value, st: &solidcraft_doc::ModelState) -> Result<(GeoRef, Option<GeoRef>)> {
+    use solidcraft_doc::construct::AxisPlane;
+    let named = p.get("axis").and_then(Value::as_str).map(|name| serde_json::json!({"axis": name}));
+    let axis = geo_in(s, named.as_ref().or_else(|| p.get("axis")), cmd, "axis", st)?;
+    // An edge kept with its placement is found only through that placement, which these axes do
+    // not keep: it would be measured in no frame.
+    if matches!(axis, GeoRef::PlacedEdge { .. }) {
+        return Err(bad(cmd, "`axis`: an edge kept with its placement (`placed_edge`) is not taken here: give it as `{edge: [x, y, z]}`"));
+    }
+    if given(p, "plane") {
+        return Ok((axis, Some(geo_in(s, p.get("plane"), cmd, "plane", st)?)));
+    }
+    match solidcraft_doc::construct::axis_plane(st, &axis).map_err(|e| bad(cmd, format!("`plane`: {e}")))? {
+        AxisPlane::Origin => Ok((axis, None)),
+        AxisPlane::Found(plane) => Ok((axis, Some(plane))),
+    }
 }
 
 /// An axis as its command and saved references, each under the parameter of the command that
@@ -661,6 +804,13 @@ pub fn picked_axis_refs(def: &AxisDef) -> (&'static str, Vec<(&'static str, &Geo
         AxisDef::TwoPlanes { a, b } => ("construct.axis.two_planes", vec![("a", a), ("b", b)]),
         AxisDef::TwoPoints { a, b } => ("construct.axis.two_points", vec![("a", a), ("b", b)]),
         AxisDef::Edge { edge } => ("construct.axis.edge", vec![("edge", edge)]),
+        AxisDef::Offset { axis, plane, .. } => {
+            ("construct.axis.offset", std::iter::once(("axis", axis)).chain(plane.iter().map(|p| ("plane", p))).collect())
+        }
+        AxisDef::AtAngle { axis, plane, point, .. } => (
+            "construct.axis.at_angle",
+            std::iter::once(("axis", axis)).chain(plane.iter().map(|p| ("plane", p))).chain(point.iter().map(|p| ("point", p))).collect(),
+        ),
     }
 }
 

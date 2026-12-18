@@ -315,6 +315,39 @@ fn a_selected_sketch_circle_is_not_a_circular_patterns_axis() {
     assert!(axis.items.is_empty(), "{:?}", axis.items);
 }
 
+/// A straight line of a finished sketch selected before Offset Axis or Axis at Angle opens is its
+/// Axis, as it is when clicked with the window open. A circle of a sketch is not.
+#[test]
+fn an_axis_from_an_axis_starts_with_the_selected_sketch_line() {
+    for command in ["construct.axis.offset", "construct.axis.at_angle"] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY","name":"Lines"})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[0,5],[30,5]]})).unwrap();
+        h.app.run("sketch.circle.center", json!({"center":[40,0],"diameter":10})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let sketch = h.app.session.doc.find_feature("Lines").unwrap().id;
+        let circle = h.app.session.doc.sketch(sketch).unwrap().curves.last().unwrap().id.clone();
+        // As a click in the view selects it, and as a command names it.
+        for sel in [Sel::ExternalSketchCurve { sketch, id: circle.clone() }, Sel::SketchCurve { id: circle, sketch: Some(sketch) }] {
+            h.app.session.selection = vec![sel];
+            h.app.start(command);
+            h.frames(1);
+            let axis = &h.app.dialog.as_ref().unwrap().inputs[0];
+            assert!(axis.items.is_empty(), "{command}: {:?}", axis.items);
+            h.app.dialog = None;
+        }
+        h.app.session.selection = vec![Sel::ExternalSketchCurve { sketch, id: "l1".into() }];
+        h.app.start(command);
+        h.frames(1);
+        let axis = &h.app.dialog.as_ref().unwrap().inputs[0];
+        assert_eq!(axis.items, vec![Sel::SketchCurve { id: "l1".into(), sketch: Some(sketch) }], "{command}");
+        h.frames(2);
+        h.step(&json!({"key": "Enter"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{command}: {:?}", h.app.dialog);
+        assert_eq!(solidcraft_engine::view::construction_axes(&h.app.session).len(), 1, "{command}");
+    }
+}
+
 /// #31406: a line of a finished sketch selected in the view before Rib or Web opens is the
 /// window's curve.
 #[test]
@@ -6566,6 +6599,11 @@ fn every_axis_kind_reopens_its_form_and_ok_keeps_its_references() {
         ("construct.axis.two_planes", json!({"a": "XZ", "b": "YZ"})),
         ("construct.axis.two_points", json!({"a": {"vertex": [0, 0, 0]}, "b": {"point": [40, 30, 20]}})),
         ("construct.axis.edge", json!({"edge": {"edge": [20, 0, 0]}})),
+        ("construct.axis.offset", json!({"axis": {"edge": [20, 0, 0]}, "across": "3 mm", "out": "1 mm"})),
+        (
+            "construct.axis.at_angle",
+            json!({"axis": {"edge": [20, 0, 0]}, "plane": "XY", "point": {"vertex": [0, 0, 0]}, "angle": "30 deg", "turn": "5 deg", "distance": "2 mm"}),
+        ),
     ];
     for (command, params) in cases {
         let mut h = crate::scenario::Harness::new();
