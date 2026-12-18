@@ -90,6 +90,14 @@ impl Stamp {
         })
     }
 
+    /// Whether `c`, the cloud as the view is handed it, sits where it was measured: an Align Scan
+    /// preview hands the view the cloud at its new placement, which the design does not have yet.
+    fn places(&self, c: &PointCloud) -> bool {
+        self.origin == [c.origin.x, c.origin.y, c.origin.z].map(f64::to_bits)
+            && self.transform == std::array::from_fn(|i| c.transform[i / 4][i % 4].to_bits())
+            && self.units == c.units
+    }
+
     /// Whether `now` measures the same thing.
     fn same(&self, now: &Stamp) -> bool {
         let body = |s: &Stamp| s.state.body(&s.body).map(|b| std::ptr::from_ref(b.body.record()));
@@ -256,7 +264,7 @@ pub(crate) fn drawn<'a>(app: &SolveApp, c: &'a PointCloud) -> std::borrow::Cow<'
     let Some(card) = app.tree.deviation_card.as_ref().filter(|card| card.cloud == c.id) else {
         return std::borrow::Cow::Borrowed(c);
     };
-    let Some(shown) = current(app, card) else {
+    let Some(shown) = current(app, card).filter(|shown| shown.stamp.places(c)) else {
         return std::borrow::Cow::Borrowed(c);
     };
     let mut copy = c.clone();
@@ -418,7 +426,13 @@ pub(crate) fn card(app: &mut SolveApp, ctx: &egui::Context) {
 /// Whether the card shows a current result, which [`probe`] draws at the pointer: pointer motion
 /// over the view then needs a frame, though what the view lights up stays the same.
 pub(crate) fn probing(app: &SolveApp) -> bool {
-    app.tree.deviation_card.as_ref().is_some_and(|card| current(app, card).is_some())
+    app.tree.deviation_card.as_ref().is_some_and(|card| current(app, card).is_some() && !previewed(app, card.cloud))
+}
+
+/// Whether an Align Scan preview is moving the cloud: its points are drawn where the measure did
+/// not take them, so neither the colours nor the probe answer for them.
+fn previewed(app: &SolveApp, cloud: u64) -> bool {
+    crate::dialogs_scan_align::preview_cloud_transform(app, cloud).is_some()
 }
 
 /// The point under the pointer, while the card shows a current result for a shown cloud: a ring
@@ -426,6 +440,9 @@ pub(crate) fn probing(app: &SolveApp) -> bool {
 pub(crate) fn probe(app: &SolveApp, painter: &Painter, proj: &Proj) {
     let Some(card) = app.tree.deviation_card.as_ref() else { return };
     let Some(shown) = current(app, card) else { return };
+    if previewed(app, card.cloud) {
+        return;
+    }
     let Some(c) = solidcraft_engine::view::shown_point_clouds(&app.session).find(|c| c.id == card.cloud) else {
         return;
     };
@@ -662,5 +679,51 @@ mod tests {
         h.app.tree.deviation_card = Some(card);
         h.app.tree.deviation_card = None;
         assert!(progress.is_cancelled());
+    }
+    /// An Align Scan preview moves the cloud in the view before the design has the new placement:
+    /// the colours measured at the old placement come off the moved points, and the probe stops,
+    /// until the preview is gone.
+    #[test]
+    fn an_align_scan_preview_takes_the_colours_off() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 60, "width": 60, "height": 30, "corner": [0, 0, 0], "body_name": "Box"})).unwrap();
+        // Four points on a plane tilted 30 degrees and one off it, as the Align Scan tests use.
+        let points = [[10.0, 20.0, 5.0], [35.980762, 20.0, 20.0], [35.980762, 50.0, 20.0], [10.0, 50.0, 5.0], [5.0, 20.0, 13.660254]];
+        let id = cloud(&mut h, "preview", &points);
+        h.app.tree.deviation_card = Some(DeviationCard::new(id));
+        h.frames(2);
+        h.step(&json!({"widget": solidcraft_ui_text::tr("ui.deviation_measure")})).unwrap();
+        h.frames(2);
+        let c = h.app.session.doc.point_clouds.iter().find(|c| c.id == id).unwrap().clone();
+        assert!(matches!(super::drawn(&h.app, &c), std::borrow::Cow::Owned(_)), "measured: coloured");
+        assert!(super::probing(&h.app));
+        h.app.start("scan.align");
+        h.frames(2);
+        let picks: Vec<solidcraft_engine::Sel> = (0..5)
+            .map(|index| {
+                let point = h.app.session.doc.point_clouds.iter().find(|c| c.id == id).unwrap().world_point(index).unwrap();
+                solidcraft_engine::Sel::PointCloudPoint { cloud: id, index, point }
+            })
+            .collect();
+        {
+            let d = h.app.dialog.as_mut().expect("scan.align opens");
+            d.inputs[0].items = picks[0..4].to_vec();
+            d.inputs[1].items = picks[0..2].to_vec();
+            d.inputs[2].items = vec![picks[4].clone()];
+        }
+        h.frames(2);
+        let next = crate::dialogs_scan_align::preview_cloud_transform(&h.app, id).expect("a preview placement");
+        assert_ne!(next, c.transform);
+        // The view is handed the cloud at the previewed placement, as `point_clouds` does.
+        let mut moved = c.clone();
+        moved.transform = next;
+        assert!(matches!(super::drawn(&h.app, &moved), std::borrow::Cow::Borrowed(_)), "previewed: uncoloured");
+        assert!(!super::probing(&h.app), "previewed: no probe");
+        // The design's cloud is where it was measured; once the preview is cancelled the colours return.
+        h.app.dialog = None;
+        h.frames(2);
+        assert!(matches!(super::drawn(&h.app, &c), std::borrow::Cow::Owned(_)), "preview gone: coloured again");
+        assert!(super::probing(&h.app));
     }
 }
