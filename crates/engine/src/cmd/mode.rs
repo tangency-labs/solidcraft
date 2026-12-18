@@ -145,6 +145,8 @@ pub(crate) struct Entry {
     pub(crate) undo_len: usize,
     /// Annotate mode's active annotation plane, the one its tools put annotations on.
     pub(crate) plane: Option<u64>,
+    /// The Section Analysis then (view state outside the design), for Cancel.
+    pub(crate) section: crate::SectionState,
     /// The placements not captured yet then (moved but not written to the design), for Cancel.
     pub(crate) pending: Pending,
 }
@@ -190,6 +192,7 @@ impl Session {
             undo_top: self.undo.last().map(|step| step.doc.clone()),
             undo_len: self.undo.len(),
             plane,
+            section: self.section_state(),
             pending: Pending::of(self),
         });
         self.revision += 1;
@@ -273,11 +276,12 @@ pub(crate) fn cancel(s: &mut Session, label: &str) -> Option<usize> {
     let entry = s.mode_entry().cloned()?;
     let start = steps_start(s, &entry)?;
     let steps = s.undo.len().saturating_sub(start);
+    let sectioned = s.section_state() != entry.section;
     s.mode = None;
     let moved = Pending::of(s) != entry.pending;
     if steps > 0 || moved {
         // One step that Undo brings back: the design as the mode left it.
-        let left = Snapshot::of(s, label);
+        let left = Snapshot { section: sectioned.then(|| s.section_state()), ..Snapshot::of(s, label) };
         s.undo.truncate(start);
         s.undo.push(left);
         // A drawing's undone steps stay; the model's are replaced, as by any model change.
@@ -288,6 +292,11 @@ pub(crate) fn cancel(s: &mut Session, label: &str) -> Option<usize> {
         s.pending_move_records = entry.pending.records;
         s.pending_joint_bases = entry.pending.joint_bases;
         s.selection.clear();
+    }
+    if sectioned {
+        // A Section Analysis turned on, moved or off in the mode goes back too; Undo of the step
+        // above brings it back with the rest.
+        s.set_section_state(entry.section);
     }
     s.revision += 1;
     Some(steps)
