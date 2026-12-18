@@ -15432,6 +15432,24 @@ fn boolean_targets(doc: &Document, state: &ModelState, f: &Feature, targets: &[S
     Ok(v)
 }
 
+/// The tools of a new Extrude, Revolve, or Sweep that asks for one body (`touching: one_body`)
+/// united as a one-target Combine join unites them, under the first profile's name and with every
+/// face's lineage, existing bodies left out. Any other feature's tools as they are. A pattern's
+/// copies are made from tools grouped the same way, so each copy is one body as its source is.
+fn one_body_tools(f: &Feature, tools: Vec<Traced>) -> Result<Vec<Traced>> {
+    let one = f.touching == crate::Touching::OneBody
+        && matches!(
+            &f.kind,
+            FeatureKind::Extrude { operation: Operation::NewBody, .. }
+                | FeatureKind::Revolve { operation: Operation::NewBody, .. }
+                | FeatureKind::Sweep { operation: Operation::NewBody, .. }
+        );
+    match tools.split_first() {
+        Some((base, others)) if one && !others.is_empty() => Ok(vec![join_union_batch(base, others, true)?.0]),
+        _ => Ok(tools),
+    }
+}
+
 /// [`apply_traced`] with bodies that take part in the boolean besides the feature's targets:
 /// the body a Join extrude runs to (#6424), which joins with the tool. A pattern can also
 /// provide the name slots of the copies that make new bodies, including gaps for skips, and for
@@ -15477,6 +15495,7 @@ fn apply_traced_with(
         if op == Operation::Cut || op == Operation::Intersect {
             return Err(empty_boolean_targets(doc, state, f, &tools, targets.is_empty()));
         }
+        let tools = if op == Operation::NewBody { one_body_tools(f, tools)? } else { tools };
         // A feature pattern's copies of a feature that made a new body are named after that body,
         // as a body pattern names its copies (#30356): the name stored for the copy, else the
         // seed's next free `seed (n)`. A seed whose only name is a counted `BodyN` keeps counted
@@ -22310,6 +22329,7 @@ fn feature_tools_with_constructor(
                             trim_operand,
                             &mut at_body,
                         )?;
+                        cut_stops_short(*operation, at_body, &tb.name, warning);
                     }
                     let second = side(a, b, taper2, &mut notes)?;
                     // Two caps named alike (both ends on one side of the sketch plane) are pieces
@@ -28685,6 +28705,19 @@ fn pattern_hole_direction(
 /// finite To Object or a To Next source is built from its seed's inputs, before a later feature
 /// consumed its reference face or the seed's own body stood in its way.
 fn source_tools(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    inputs: &ReplayInputs<'_>,
+    src: &Feature,
+    sources: Option<&SourceStates>,
+    separate: bool,
+) -> Result<Vec<Traced>> {
+    one_body_tools(src, source_tools_apart(doc, vals, st, inputs, src, sources, separate)?)
+}
+
+/// [`source_tools`], one tool for each profile.
+fn source_tools_apart(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
     st: &ModelState,
