@@ -31,6 +31,20 @@ fn volume(s: &mut Session) -> f64 {
     value["total"]["volume_mm3"].as_f64().unwrap()
 }
 
+/// Refs #9582: replay the reported two vertical edges, rather than a different round.
+#[test]
+fn reported_two_edge_round_on_a_74_by_50_by_45_block() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[74,50]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance":45,"body_name":"Block"}));
+    run(&mut s, "solid.fillet", json!({"edges":[[74,0,22.5],[0,0,22.5]],"radius":5}));
+    // Each vertical round removes a 5² square less a quarter-disc, over 45 mm.
+    let expected = 74.0 * 50.0 * 45.0 - 2.0 * 25.0 * (1.0 - std::f64::consts::PI / 4.0) * 45.0;
+    assert!((volume(&mut s) - expected).abs() < 1e-6);
+}
+
 #[test]
 fn issue1557_fillet_recomputes_and_survives_undo_and_reload() {
     for edges in [json!([[25, 0, 6]]), json!([[25, 0, 6], [24.287266336668306, 0.7127336633316916, 0.48266373325510686]])] {
@@ -74,6 +88,32 @@ fn valid_volume(s: &mut Session, body: &str) -> f64 {
     let b = &state.body(body).unwrap().body;
     assert!(b.validity().is_empty(), "{:?}", b.validity());
     run(s, "inspect.measure", json!({"bodies": [body]}))["bodies"][0]["volume_mm3"].as_f64().unwrap()
+}
+
+/// The equal-area G2 section has a 2 mm footprint but a minimum curvature radius
+/// about 1.2072 mm. The top loop's rolling ball cannot fit at r2; its refusal
+/// must retain that bound without offering it as a size that builds.
+#[test]
+fn sequential_g2_box_rounds_name_a_bound_without_offering_a_fit() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.rectangle.center", json!({"center":[0,0], "corner":[30,15]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance":20, "body_name":"Block"}));
+    run(&mut s, "solid.fillet", json!({"edges":[[-30,-15,10],[-30,15,10],[30,-15,10],[30,15,10]], "radius":2, "type":"curvature"}));
+    // Four equal-area sections, extruded 20 mm, remove 80 (1-pi/4) r².
+    let want = 36000.0 - 320.0 * (1.0 - std::f64::consts::FRAC_PI_4);
+    assert!((valid_volume(&mut s, "Block") - want).abs() < 0.01);
+    let before = s.doc.to_json();
+    let error = s.execute("solid.fillet", &json!({"edges":[[0,-15,20]], "radius":2, "type":"curvature"})).unwrap_err();
+    assert_eq!(error.largest_fit(), None, "{error}");
+    let error = error.to_string();
+    assert!(!error.contains("largest radius that fits"), "{error}");
+    let marker = "the geometry limits the radius to ";
+    let size: f64 = error.split_once(marker).unwrap_or_else(|| panic!("{error}")).1.split_whitespace().next().unwrap().parse().unwrap();
+    assert!(size > 1.0 && size < 1.3, "{error}");
+    assert_eq!(s.doc.to_json(), before);
+    assert!((valid_volume(&mut s, "Block") - want).abs() < 0.01);
 }
 
 /// A round that builds takes material off and leaves a valid body; one the kernel can't build is
@@ -1289,4 +1329,135 @@ fn cylinder_rim_round_with_a_boss_on_its_top() {
     let expected = pi * radius * radius * 10.0 + 500.0 - removed;
     let measured = volume(&mut s);
     assert!((measured - expected).abs() < 1e-4, "{measured} != {expected}");
+}
+
+#[test]
+fn issue3180_redefine_captures_verified_edge_points_outside_body_box() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[-50,-25],"p1":[50,25]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance":50,"body_name":"Block"}));
+    run(&mut s, "solid.chamfer", json!({"edges":[[0,-25,50],[50,0,50],[0,25,50],[-50,0,50]],"distance":10}));
+    let made = run(&mut s, "solid.fillet", json!({"edges":[[-50,0,40],[0,25,40],[50,0,40]],"radius":2}));
+    let id = made["feature"].as_u64().unwrap();
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature":id,"command":"solid.fillet","params":{
+            "edges":[[0,-30,40],[50,0,40],[0,30,40],[-50,0,40]],"radius":"10"
+        }}),
+    );
+    let f = s.doc.feature(id).unwrap();
+    let FeatureKind::Fillet { edges, .. } = &f.kind else { panic!("fillet") };
+    assert_eq!(edges.len(), 4);
+    for (point, reference) in edges.iter().zip(&f.edge_refs) {
+        assert!(point.0.y.abs() <= 25.0 + 1e-6);
+        assert!(point.0.y >= reference.min.y - 1e-6 && point.0.y <= reference.max.y + 1e-6);
+    }
+    // Horizontal sections have area (100-2u)(50-2u). For the r10 round,
+    // zc=40-r*tan(pi/8), u=r-sqrt(r²-(z-zc)²) over a pi/4 arc,
+    // then u=z-40 up to u=10. Integrate u and u² analytically.
+    let r = 10.0_f64;
+    let h = r / 2.0_f64.sqrt();
+    let end = r - h;
+    let sector = h * h + r * r * std::f64::consts::FRAC_PI_4;
+    let i1 = r * h - sector / 2.0 + (100.0 - end * end) / 2.0;
+    let i2 = 2.0 * r * r * h - cad_geom::det::powi(h, 3) / 3.0 - r * sector + (1000.0 - cad_geom::det::powi(end, 3)) / 3.0;
+    let expected = 100.0 * 50.0 * 50.0 - 300.0 * i1 + 4.0 * i2;
+    assert!((volume(&mut s) - expected).abs() < 1e-3);
+    let bytes = crate::io::write_design_container(&s.doc).unwrap();
+    let mut reopened = Session::new(crate::io::read_design(&bytes).unwrap());
+    assert!((volume(&mut reopened) - expected).abs() < 1e-3);
+}
+
+#[test]
+fn in_bounds_curve_picks_keep_main_points_exactly() {
+    let s = two_bodies();
+    let (_, _, out) = same(
+        &s,
+        &fillet(vec![json!([0.5857864391788871, 0.5857864360749226, 0.0]), json!({"point": [40.0, 30.0, 5.0]}), index("Block", 14)]),
+        "solid.fillet",
+    );
+    assert!(out.is_ok(), "{out:?}");
+}
+
+/// #29568: with "Certify geometry" off, a fillet whose fast preview fails in a way the certified
+/// run builds reports an unretried refusal (`EngineError::is_unretried`), while a settled refusal
+/// (too large) does not. The certified preview pass builds the same round OK builds (adding about
+/// `(1 - pi/4) * 1^2 * 198 ≈ 42.5 mm^3` along the inside floor loop) and hands its unchecked build
+/// to OK.
+#[test]
+fn fillet_preview_retries_certified_after_unretried_fast_refusal() {
+    solidcraft_kernel::rigor::following_designs(|| {
+        let mut s = Session::default();
+        assert!(!s.doc.certify_geometry, "default design has Certify geometry off");
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(
+            &mut s,
+            "sketch.spline.fit_point",
+            json!({
+                "periodic": true,
+                "points": [[-9.5, 23.5], [17.5, 34.0], [39.5, 11.0], [51.0, 4.0], [52.0, -7.0], [-5.0, -25.0], [3.5, -8.5], [-5.0, 12.5]]
+            }),
+        );
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 20}));
+        run(&mut s, "solid.shell", json!({"body": "Body1", "faces": [[17.37, 1.27, 20]], "thickness": "2 mm"}));
+        let before_vol = valid_volume(&mut s, "Body1");
+
+        let edge = [38.655569946935735, -18.957436919846305, 2.0];
+        let fillet_params = json!({"body": "Body1", "edges": [edge], "radius": "1 mm"});
+        let cmds = vec![("solid.fillet".to_string(), fillet_params.clone())];
+
+        // Fast preview fails with an unretried refusal (not a settled refusal).
+        let fast = s.preview_world_evaluated(&cmds);
+        match fast {
+            Err(ref e) => assert!(e.is_unretried(), "fast preview refusal must be marked unretried: {e}"),
+            Ok(_) => {
+                // If the kernel fast pass ever learns to build this round directly, still verify
+                // the certified pass and OK match it cleanly.
+            }
+        }
+
+        // A settled refusal (radius far too large for the 2 mm wall) is not marked unretried.
+        let huge = vec![("solid.fillet".to_string(), json!({"body": "Body1", "edges": [edge], "radius": "50 mm"}))];
+        let Err(huge_err) = s.preview_world_evaluated(&huge) else { panic!("50 mm fillet must fail") };
+        assert!(!huge_err.is_unretried(), "a settled TooLarge refusal must not trigger certified retry: {huge_err}");
+
+        // Certified preview builds the exact round and records an unchecked build for OK.
+        let mut scratch = s.scratch();
+        scratch.model.set_preview_certified(true);
+        let (preview, evaluated) = scratch.preview_world_evaluated(&cmds).expect("certified preview must build the 1 mm fillet");
+        let preview_body = preview.after.body("Body1").expect("preview keeps Body1");
+        let preview_measure = solidcraft_kernel::measure(&preview_body.body).expect("measure preview");
+        assert_eq!(preview_body.body.face_count(), 6, "preview adds the fillet face");
+        let preview_added = preview_measure.volume - before_vol;
+        assert!(preview_added > 40.0 && preview_added < 45.0, "expected ~42.5 mm^3 added, got {preview_added}");
+
+        // OK primed with the certified preview's evaluation builds the exact same valid body.
+        s.prime_also(&evaluated);
+        run(&mut s, "solid.fillet", fillet_params);
+        let ok_vol = valid_volume(&mut s, "Body1");
+        assert!((ok_vol - preview_measure.volume).abs() < 1e-4, "OK {ok_vol} vs preview {}", preview_measure.volume);
+    });
+}
+
+/// The cursor is 1.3 mm from B, outside A's 2 * 0.5 + 0.001 mm window.
+/// Its projected foot is only 0.8 mm from B and must not set the ghost observation.
+#[test]
+fn projected_edge_picks_keep_two_body_cursor_ghost_window() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":100,"width":100,"height":100,"corner":[0,0,0],"body_name":"A"}));
+    run(&mut s, "solid.box", json!({"length":100,"width":100,"height":100,"corner":[0.8,-100,0],"body_name":"B","operation":"new"}));
+    let p = json!({"edges":[[-0.5,0,50],[100.8,-100,50]],"radius":1,"distance":1});
+    for cmd in ["solid.fillet", "solid.chamfer", "solid.dogbone"] {
+        assert!(edge_points_before(&s, &p, cmd).is_ok(), "main accepts {cmd}");
+        let picks = super::edge_points(&s, &p, cmd).unwrap();
+        assert_eq!(picks.body, None);
+        assert_eq!(picks.points.len(), 2);
+        // A's vertical edge has x=y=0; B's pick is already on its vertical edge.
+        assert!(picks.points[0].dist(Vec3::new(0.0, 0.0, 50.0)) < 1e-6);
+        assert_eq!(picks.points[1], Vec3::new(100.8, -100.0, 50.0));
+    }
 }

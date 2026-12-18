@@ -13,6 +13,8 @@ dogbone
   remap_bodies: body
 frame_gusset
   remap_refs: supports[0].member.feature, supports[0].plane.base.base.feature, supports[1].plane.base.base.feature
+frame_joint_plate
+  remap_refs: joints[0].members[0].member.feature, joints[0].members[1].member.feature, joints[0].plane.base.base.feature
 body_transfer
   remap_bodies: bodies[0]
 sketch
@@ -20,15 +22,15 @@ sketch
 sketch_along_path
 extrude
   sketches: [1]
-  remap_refs: sketch
+  remap_refs: sketch, target_features[0]
   remap_bodies: targets[0]
 extrude_thin
   sketches: [1]
-  remap_refs: sketch
+  remap_refs: sketch, target_features[0]
   remap_bodies: targets[0]
 revolve
   sketches: [1]
-  remap_refs: sketch
+  remap_refs: sketch, target_features[0]
   remap_bodies: targets[0]
 fillet_constant
   remap_bodies: body
@@ -53,6 +55,7 @@ cone
 cone_references
 wedge
 combine
+  remap_refs: tool_features[0]
   remap_bodies: target, tools[0]
 finger_joint
   remap_bodies: bodies[1]
@@ -88,15 +91,15 @@ thread_with_clearance
 shaft_spline
 loft
   sketches: [4, 5, 6, 7]
-  remap_refs: centerline.sketch, rails[0].sketch, sections[0].sketch, sections[1].sketch
+  remap_refs: centerline.sketch, rails[0].sketch, sections[0].sketch, sections[1].sketch, target_features[0]
   remap_bodies: targets[0]
 sweep
   sketches: [1, 2]
-  remap_refs: path_sketch, sketch
+  remap_refs: path_sketch, sketch, target_features[0]
   remap_bodies: targets[0]
 sweep_options
   sketches: [1, 2]
-  remap_refs: path_sketch, sketch
+  remap_refs: path_sketch, sketch, target_features[0]
   remap_bodies: targets[0]
 shell
   remap_bodies: body
@@ -125,6 +128,7 @@ split_face
   remap_refs: plane.base.base.feature, sketch
   remap_bodies: body, tool.body
 scale
+  remap_refs: body_features[0]
   remap_bodies: bodies[0]
 offset_face
   remap_bodies: body
@@ -133,10 +137,11 @@ transform_face
 delete_face
   remap_bodies: body
 bounding_solid
+  remap_refs: body_features[0]
   remap_bodies: bodies[0]
 pipe
   sketches: [1]
-  remap_refs: path_sketch
+  remap_refs: path_sketch, target_features[0]
   remap_bodies: targets[0]
 cable_body
 frame_member
@@ -153,7 +158,7 @@ frame_plate
   remap_refs: member.feature, plane.base.base.feature
 emboss
   sketches: [1]
-  remap_refs: sketch
+  remap_refs: sketch, target_features[0]
   remap_bodies: face.body, targets[0]
 rib
   sketches: [1]
@@ -162,13 +167,19 @@ replace_face
   remap_refs: target.base.base.feature
   remap_bodies: body
 align
+  remap_refs: body_features[0]
   remap_bodies: bodies[0]
 coil
+  remap_refs: target_features[0]
   remap_bodies: targets[0]
 coil_profile
   sketches: [1]
   remap_refs: sketch
 cell_grid
+  sketches: [1]
+  remap_refs: sketch, target_features[0]
+  remap_bodies: targets[0]
+living_hinge
   sketches: [1]
   remap_refs: sketch
   remap_bodies: targets[0]
@@ -233,16 +244,20 @@ snap_fit
 rest
   remap_bodies: body
 boundary_fill
+  remap_refs: tool_features[0]
   remap_bodies: tools[0]
 remove
+  remap_refs: body_features[0]
   remap_bodies: bodies[0]
 patch
   sketches: [8]
   remap_refs: sketch
   remap_bodies: body
 stitch
+  remap_refs: body_features[0]
   remap_bodies: bodies[0]
 thicken
+  remap_refs: body_features[0], target_features[0]
   remap_bodies: bodies[0], targets[0]
 surface_extrude
   sketches: [1]
@@ -282,6 +297,8 @@ surface_match
   remap_bodies: body
 surface_fair
   remap_bodies: body
+surface_rebuild
+  remap_bodies: body
 surface_morph
   remap_bodies: base, body, control
 unstitch
@@ -312,6 +329,7 @@ surface_trim_mutual
   remap_refs: plane.base.base.feature
   remap_bodies: body, with
 move
+  remap_refs: body_features[0]
   remap_bodies: bodies[0]
 capture_position
 import

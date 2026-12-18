@@ -93,6 +93,21 @@ frame_gusset
     Outer Tip Clip = gusset.clip (Length)
     Joint Offset = gusset.offset (Length)
   expressions: gusset1.angle, gusset1.offset, gusset2.angle, gusset2.offset, gusset.leg1, gusset.leg2, gusset.thickness, gusset.relief, gusset.clip, gusset.offset, 0, 0, 0, 0, 0, 0
+frame_joint_plate
+  inputs:
+    Angle = jp1.angle (Angle)
+    Offset = jp1.offset (Length)
+    Reach = jp.member_reach (Length)
+    Reach = jp.reach (Length)
+    Thickness = jp.thickness (Length)
+    Corner Cut-back = jp.cutback (Length)
+    Edge Set-back = jp.setback (Length)
+    Hole Diameter = jp.hole_diameter (Length)
+    Edge Distance = jp.edge_distance (Length)
+    Pitch = jp.pitch (Length)
+    Gauge = jp.gauge (Length)
+    End Clearance = jp.end_clearance (Length)
+  expressions: jp1.angle, jp1.offset, jp.member_reach, jp.reach, jp.thickness, jp.cutback, jp.setback, jp.hole_diameter, jp.edge_distance, jp.pitch, jp.gauge, jp.end_clearance, 0, 0, 0
 body_transfer
 sketch
   inputs:
@@ -487,6 +502,15 @@ cell_grid
     Margin = cell_grid.margin (Length)
     Depth = cell_grid.depth (Length)
   expressions: cell_grid.sides, cell_grid.size, cell_grid.web, cell_grid.angle, cell_grid.margin, cell_grid.depth, cell_grid.x, cell_grid.y, cell_grid.z
+living_hinge
+  inputs:
+    Slot length = living_hinge.slot_length (Length)
+    Bridge = living_hinge.bridge (Length)
+    Row spacing = living_hinge.row_spacing (Length)
+    Slot width = living_hinge.slot_width (Length)
+    Angle = living_hinge.angle (Angle)
+    Margin = living_hinge.margin (Length)
+  expressions: living_hinge.slot_length, living_hinge.bridge, living_hinge.row_spacing, living_hinge.slot_width, living_hinge.angle, living_hinge.margin, living_hinge.x, living_hinge.y, living_hinge.z
 tab_slot
   inputs:
     Tabs Per Stretch = tab_slot.count (Unitless)
@@ -673,6 +697,10 @@ surface_fair
   inputs:
     Tolerance = sfair.tolerance (Length)
   expressions: sfair.tolerance
+surface_rebuild
+  inputs:
+    Tolerance = srebuild.tolerance (Length)
+  expressions: srebuild.tolerance
 surface_morph
   inputs:
     Scale factor = smorph.scale (Unitless)
