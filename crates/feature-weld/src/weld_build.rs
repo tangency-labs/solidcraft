@@ -3731,12 +3731,16 @@ fn straight_corner(
     if to - from <= 0.1 {
         return None;
     }
+    // a toe on its part, or in its material where the face rises past the flat (an I-beam web's
+    // root radius under the toe, item 23: the bead runs onto it); a toe in the air, past a
+    // sheet's edge, is not
+    let toe_held = |i: usize, p: [f64; 3]| touches(i, p) || matches!(body(i).classify_point(p.into()), Ok(solidcraft_kernel::PointClass::Inside));
     let touch_span = solidcraft_profile::span("weld", "quick_fillet_touches");
     // the faces meet, and each leg lies on its part, at both ends and in the middle
     for t in [from + 0.05, (from + to) / 2.0, to - 0.05] {
         let at = vadd(root, vscale(along, t));
         let on_both = touches(0, vadd(at, vscale(ta, 0.02))) && touches(1, vadd(at, vscale(tb, 0.02)));
-        if !on_both || !touches(0, vadd(at, vscale(ta, z1 * 0.98))) || !touches(1, vadd(at, vscale(tb, z2 * 0.98))) {
+        if !on_both || !toe_held(0, vadd(at, vscale(ta, z1 * 0.98))) || !toe_held(1, vadd(at, vscale(tb, z2 * 0.98))) {
             return None;
         }
     }

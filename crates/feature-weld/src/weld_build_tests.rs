@@ -1547,6 +1547,28 @@ fn a_fillet_from_the_edge_where_two_parts_meet_builds_from_its_record() {
     assert!(!built(&s, &[("web", &web), ("base", &base), ("far", &far)]).is_empty());
 }
 
+/// Item 23 (an I-beam web's root radius under the toe): a toe that runs into its part's material
+/// where the face rises past the flat keeps the size asked, the bead as on a flat base, not cut
+/// down to the flat short of the rise.
+#[test]
+fn a_fillet_whose_toe_runs_onto_a_root_radius_keeps_its_size() {
+    use solidcraft_kernel::api::Vec3;
+    let union = |a: Body, b: Body| solidcraft_kernel::boolean(&a, &b, BoolOp::Union).unwrap().unwrap();
+    let cut = |a: Body, b: Body| solidcraft_kernel::boolean(&a, &b, BoolOp::Cut).unwrap().unwrap();
+    let web = block([-4.0, -20.0, 8.0], [4.0, 20.0, 40.0]);
+    let flat = block([-30.0, -20.0, 0.0], [30.0, 20.0, 8.0]);
+    // as the I-beam: flat for 2 mm from the web, then a 4.5 mm root radius up into a wall at
+    // x = 10.5; the a3 leg (4.24 mm) ends 0.5 mm inside the radius
+    let round = solidcraft_kernel::cylinder(Vec3::new(6.0, -21.0, 12.5), Vec3::new(0.0, 1.0, 0.0), 4.5, 42.0).unwrap();
+    let root = cut(block([6.0, -20.0, 8.0], [10.5, 20.0, 12.5]), round);
+    let beam = union(union(block([-30.0, -20.0, 0.0], [30.0, 20.0, 8.0]), root), block([10.5, -20.0, 0.0], [30.0, 20.0, 20.0]));
+    let s = saved("fillet", &[("a", 3.0)], vec![("line", vec![edge_pick("web", 0, [4.0, 0.0, 8.0])])], |_| ());
+    let volume = |base: &Body| built(&s, &[("web", &web), ("base", base)]).iter().map(|b| b.volume_at(1e-9).unwrap()).sum::<f64>();
+    let (on_flat, on_root) = (volume(&flat), volume(&beam));
+    assert!(on_flat > 300.0, "{on_flat}");
+    assert!((on_root - on_flat).abs() < 1e-3 * on_flat, "{on_root} against {on_flat}");
+}
+
 /// A face pick where a ray from `from` along `way` first meets `body`, the part named `name`.
 fn pick_by_ray(name: &str, body: &Body, from: [f64; 3], way: [f64; 3]) -> WeldPick {
     let hits = body.face_hits_by_ray(from, way).unwrap();
