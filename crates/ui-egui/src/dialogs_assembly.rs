@@ -35,6 +35,7 @@ use crate::viewport::Proj;
 
 pub(crate) const ALIGNMENTS: crate::selection::Accept = FACES | EDGES | AXES | PLANES;
 
+pub(crate) mod joint_session;
 mod markers;
 #[path = "dialogs_trace.rs"]
 mod trace;
@@ -309,6 +310,8 @@ pub struct JointForm {
     pub offset_shown: Option<[String; 2]>,
     /// Per joint value: limited, minimum, maximum.
     pub limits: Vec<(bool, String, String)>,
+    /// Only changes to these rows need a command in addition to joint.edit.
+    opened_values: Option<JointValueDraft>,
     /// Per-type limits and dynamics retain their angular or linear meaning across switches.
     value_drafts: std::collections::BTreeMap<usize, JointValueDraft>,
     /// Find Limits: the search under way (`joint.find_limits`'s reply lands here).
@@ -322,6 +325,8 @@ pub struct JointForm {
     /// Edit Joint: open Position on the first frame so X/Y/Z are visible (#18791).
     /// The section remains collapsible and its ordinary toggle state is unchanged.
     pub show_position: bool,
+    /// A viewport click requests focus on the matching expression once.
+    rest_focus: Option<usize>,
     /// Edit Joint Limits: open the Limits section when the dialog first draws.
     pub show_limits: bool,
     /// Per joint value: effort, velocity, damping, friction, as typed (empty: not set). Shown
@@ -388,12 +393,14 @@ impl JointForm {
             offset: std::array::from_fn(|_| crate::length_input::default(doc, "0")),
             offset_shown: None,
             limits: Vec::new(),
+            opened_values: None,
             value_drafts: Default::default(),
             search: None,
             found: Vec::new(),
             found_note: None,
             searched: None,
             show_position: false,
+            rest_focus: None,
             show_limits: false,
             dynamics: Vec::new(),
             animate: false,
@@ -1146,6 +1153,7 @@ pub fn edit_joint(app: &SolveApp, id: u64) -> Option<Dialog> {
             *row = [fmt(d.effort), fmt(d.velocity), fmt(d.damping), fmt(d.friction)];
         }
     }
+    f.opened_values = Some(JointValueDraft { limits: f.limits.clone(), dynamics: f.dynamics.clone() });
     let mut dialog = Dialog::new(Kind::Assembly(Asm::Joint(Box::new(f))), inputs);
     resolve_alignment_order(&app.session, &mut dialog, None);
     Some(dialog)
@@ -2041,7 +2049,14 @@ fn frame_offsets(m: &[[f64; 2]; 2], texts: [&str; 2], values: [f64; 2]) -> [Valu
 struct SolvedA {
     key: String,
     design: std::sync::Weak<solidcraft_engine::doc::Document>,
-    frame: Result<[[f64; 4]; 4], String>,
+    frame: Result<SolvedSupport, String>,
+}
+
+#[derive(Clone, Copy)]
+struct SolvedSupport {
+    a: [[f64; 4]; 4],
+    from_a: Option<bool>,
+    angle: f64,
 }
 
 thread_local! {
@@ -2052,6 +2067,10 @@ thread_local! {
 /// Side A's frame in the world once the joint `id` (or, with `None`, the joint `cmd` makes) has
 /// placed its parts without lateral offsets, from the command run on a copy of the session.
 fn solved_a_frame(s: &Session, cmd: &str, p: &Value, id: Option<u64>) -> Result<[[f64; 4]; 4], String> {
+    solved_support(s, cmd, p, id).map(|support| support.a)
+}
+
+fn solved_support(s: &Session, cmd: &str, p: &Value, id: Option<u64>) -> Result<SolvedSupport, String> {
     let mut p = p.clone();
     p["offset_x"] = json!(0.0);
     p["offset_y"] = json!(0.0);
@@ -2065,7 +2084,7 @@ fn solved_a_frame(s: &Session, cmd: &str, p: &Value, id: Option<u64>) -> Result<
     found
 }
 
-fn solve_a_frame(s: &Session, cmd: &str, p: &Value, id: Option<u64>) -> Result<[[f64; 4]; 4], String> {
+fn solve_a_frame(s: &Session, cmd: &str, p: &Value, id: Option<u64>) -> Result<SolvedSupport, String> {
     let mut scratch = s.scratch();
     scratch.execute(cmd, p).map_err(|e| e.to_string())?;
     let joints = &scratch.doc.assembly.joints;
@@ -2074,7 +2093,9 @@ fn solve_a_frame(s: &Session, cmd: &str, p: &Value, id: Option<u64>) -> Result<[
         None => joints.iter().max_by_key(|j| j.id),
     };
     let j = j.ok_or("the joint was not made")?;
-    scratch.doc.origin_world(&scratch.model.state(), &j.a).map_err(|e| e.to_string())
+    let a = scratch.doc.origin_world(&scratch.model.state(), &j.a).map_err(|e| e.to_string())?;
+    let from_a = solidcraft_engine::doc::joints::placement_from_a(&scratch.doc, &scratch.model.state(), j.id);
+    Ok(SolvedSupport { a, from_a, angle: j.angle })
 }
 
 /// Edit Joint: a joint's offsets as Offset X and Y show them, as expressions where they can be
@@ -2184,15 +2205,25 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 if let Some(problem) = f.alignment_origin_problem {
                     host.show([Field::hint("alignment_problem", solidcraft_ui_text::tr_by_id(problem))]);
                 }
-                enter |= host.show([Field::expr("angle", "Angle", &mut f.angle, "").enabled(!f.keep_in_place)]);
+                let focus = f.rest_focus.take();
+                let angle = if focus == Some(3) {
+                    Field::accessory("angle", crate::tool_form::Accessory::InitialFocus { label: "Angle", text: &mut f.angle, expression: true })
+                } else {
+                    Field::expr("angle", "Angle", &mut f.angle, "")
+                };
+                enter |= host.show([angle.enabled(!f.keep_in_place)]);
                 let lateral = f.lateral_offsets(&app.session.doc);
                 let offsets = JOINT_OFFSETS
                     .into_iter()
                     .zip(&mut f.offset)
                     .enumerate()
                     .filter(|(axis, _)| lateral || *axis == 2)
-                    .map(|(_, ((id, label), v))| {
-                        let field = Field::expr(id, label, v, "");
+                    .map(|(axis, ((id, label), v))| {
+                        let field = if focus == Some(axis) {
+                            Field::accessory(id, crate::tool_form::Accessory::InitialFocus { label, text: v, expression: true })
+                        } else {
+                            Field::expr(id, label, v, "")
+                        };
                         if lateral { field.with_help(tr!(app, "ui.joint_offset_axes_hint")) } else { field }
                     })
                     .collect();
@@ -4057,15 +4088,22 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
                     }
                 }
                 let mut out = cmd("joint.edit", p);
+                let opened = f.opened_values.as_ref().filter(|_| old.kind == jk);
                 for (i, l) in limits.iter().enumerate() {
+                    if opened.is_some_and(|v| v.limits.get(i) == f.limits.get(i)) {
+                        continue;
+                    }
                     let p = match l.as_array() {
                         Some(a) => json!({"joint": id, "index": i, "min": a.first(), "max": a.get(1)}),
                         None => json!({"joint": id, "index": i}),
                     };
                     out.push(("joint.limits".into(), p));
                 }
-                let saved = app.session.doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.dynamics.as_slice()).unwrap_or_default();
+                let saved = &old.dynamics;
                 for (i, row) in f.dynamics.iter().enumerate().take(jk.dofs().len()) {
+                    if opened.is_some_and(|v| v.dynamics.get(i) == Some(row)) {
+                        continue;
+                    }
                     if row.iter().all(|x| x.trim().is_empty()) && !saved.get(i).is_some_and(Option::is_some) {
                         continue;
                     }
@@ -4530,6 +4568,7 @@ pub fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &mut Dia
         glyph(painter, proj, s, *c, app.cam.half_height(), two.then_some(tag.as_str()));
     }
     if offsets_shown
+        && !crate::joint_handles::offsets::showing(app)
         && let [_, (component_2, _)] = picked.as_slice()
         && let Some(axes) = offset_axes(a_normal.unwrap_or(component_2.z))
     {

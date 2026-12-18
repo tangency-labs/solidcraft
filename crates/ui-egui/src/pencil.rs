@@ -108,6 +108,9 @@ struct Contact {
 /// The fingers on the view while Pencil mode is on.
 #[derive(Debug, Default)]
 pub(crate) struct Fingers {
+    /// Position of this frame's filtered tap, whose synthesized primary
+    /// press outlives the original touch contact.
+    pub(crate) replayed_tap: Option<Pos2>,
     /// A finger that went down in the open view is still down: primary presses are held back.
     holding: bool,
     /// When `holding` began, for a finger whose touch events never come.
@@ -202,6 +205,7 @@ fn in_view(app: &SolveApp, ctx: &egui::Context, p: Pos2) -> bool {
 /// neither this nor touchscreen navigation takes the pen for a finger, and its presses stay.
 /// Pen touches leave the frame with Pencil mode off too; fingers keep their usual behavior.
 pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput, taps: &PlatformTaps) {
+    app.viewport.fingers.replayed_tap = None;
     let finger_down = taps.finger_down;
     let pencil = app.preferences.pencil_mode;
     if !pencil {
@@ -356,6 +360,7 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
     // Keep the touch events intact for navigation, and leave simultaneous pen buttons alone.
     if !taps.pen_down && taps.pen_press.is_none() && taps.pen_release.is_none() {
         for pos in clicks {
+            fingers.replayed_tap = Some(pos);
             raw.events.push(Event::PointerMoved(pos));
             for pressed in [true, false] {
                 raw.events.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers });

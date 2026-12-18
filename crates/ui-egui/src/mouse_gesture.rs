@@ -456,7 +456,6 @@ pub(crate) fn took_press(app: &SolveApp) -> bool {
 }
 
 /// Whether a ring is open.
-#[cfg(test)]
 pub(crate) fn is_open(app: &SolveApp) -> bool {
     app.gesture.wheel.is_some()
 }

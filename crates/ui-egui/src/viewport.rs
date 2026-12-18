@@ -652,6 +652,7 @@ pub struct ViewportState {
     /// A part that joints place, being dragged.
     pub(crate) joint_drag: Option<crate::joint_drag::Drag>,
     pub(crate) joint_handles: Option<crate::joint_handles::Mode>,
+    pub(crate) joint_offsets: Option<crate::joint_handles::offsets::State>,
     /// A joint drag drawn by moving its bodies on the GPU (`viewport_joint_motions.rs`).
     pub(crate) joint_motions: Option<joint_motions::DragMotions>,
     /// A free part being dragged to a new place (#2804).
@@ -11964,6 +11965,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // The face under a still pointer keeps its highlight while the view moves under it
     // (#2130); a mouse drag owns the pointer instead, and its hover goes off.
     let hover_frozen = crate::navigation::hover_is_frozen(&input, app);
+    let handle_camera = crate::viewport_manipulation::input::Navigation::from(&input);
+    let joint_camera = crate::viewport_manipulation::input::Navigation::from(&input);
     let CameraInput { hover, scroll, mods, middle, secondary_down, primary_down, primary_pressed, inside, axes, pinch, pan, primary_nav, mode } =
         input;
     // A drag that began on the canvas keeps following the pointer over a panel inside the view
@@ -12161,10 +12164,23 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // held Space owns drags, not a still press, so only a navigation that has started cancels
     // it. A preset's modifier binding (Maya Alt, Alias Shift+Alt) or Ctrl+left orbit is a
     // gesture to navigate from the press on, so it still cancels the hold at once.
+    let handle_owned = !skip_picking
+        && !flat
+        && (crate::canvas::extrude::route(app, ui, &resp, &proj, handle_camera, primary_pressed)
+            || crate::joint_handles::offsets::route(app, ui, &resp, &proj, joint_camera, primary_pressed));
     let navigating_from_press =
-        brush_pointer || mode.is_some() || app.viewport.primary_nav.is_some() || joint_handle_pointer || canvas_handle_pointer;
-    let (held, hold_box) =
-        crate::select_other::track_hold(app, ui.ctx(), &proj, inside && !skip_picking, primary_pressed, primary_down, hover, navigating_from_press);
+        handle_owned || brush_pointer || mode.is_some() || app.viewport.primary_nav.is_some() || joint_handle_pointer || canvas_handle_pointer;
+    let (held, hold_box) = crate::select_other::track_hold(
+        app,
+        ui.ctx(),
+        &proj,
+        inside && !skip_picking && !handle_owned,
+        primary_pressed,
+        primary_down,
+        hover,
+        navigating_from_press,
+    );
+    let held = held || handle_owned;
     if crate::select_other::is_open(app) {
         app.viewport.hover_profile_behind = false;
     }
@@ -13515,14 +13531,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             }
         }
     }
-    if crate::joint_handles::active(app) && !crate::ui_kit::input_blocked() {
-        if let Some(p) = ui.input(|i| i.pointer.interact_pos()).filter(|p| p.is_finite()) {
-            crate::joint_handles::to(app, &proj, p);
-            joint_motions::follow(app);
-        }
-        if resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
-            crate::joint_handles::end_drag(app);
-        }
+    if !crate::ui_kit::input_blocked() {
+        crate::joint_handles::update_drag(app, ui, &resp, &proj);
     }
     if crate::joint_drag::active(app) && (resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down())) {
         crate::joint_drag::end(app);
@@ -13543,11 +13553,17 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // is already running: the release never starts one.
     let pulling =
         resp.dragged_by(egui::PointerButton::Primary) || (resp.drag_stopped_by(egui::PointerButton::Primary) && crate::drag_extrude::started(app));
-    if pulling && let Some(p) = drag_at {
-        crate::drag_extrude::to(app, &proj, p);
+    let lost_pull = app.pointers.frame().lost || app.pointers.frame().dropped != 0 || !ui.input(|i| i.focused) || app.esc_handled;
+    if pulling
+        && !lost_pull
+        && let Some(p) = drag_at
+    {
+        crate::drag_extrude::to(app, p);
     }
-    if resp.drag_stopped() || !primary_down {
-        crate::drag_extrude::end(app);
+    if lost_pull || resp.drag_stopped() || !primary_down {
+        let released =
+            !lost_pull && resp.drag_stopped_by(egui::PointerButton::Primary) && ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary));
+        crate::drag_extrude::end(app, released);
     }
     if crate::plane_resize::dragging() && (resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down())) {
         // A move and the release in one frame (#8265): the plane goes where the button went up,
@@ -13649,6 +13665,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         crate::dialogs_assembly::joint_glyphs(app, &painter, &proj);
     }
     crate::joint_handles::show(app, ui, &painter, &proj);
+    crate::joint_handles::offsets::paint(app, ui, &painter, resp.id);
     paint_lost_sources(app, &painter, &proj);
     overlays(app, &painter, &proj);
     crate::browser::dims_overlay(app, &painter, &proj);

@@ -1774,7 +1774,16 @@ pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag) {
     show_handle_value(d, g.handle);
     let snapshot = |d: &mut Dialog| {
         let Kind::Move { x, y, z, rx, ry, rz, .. } = &d.kind else { return };
-        let v = [len(app, x), len(app, y), len(app, z), ang(app, rx), ang(app, ry), ang(app, rz)].map(|r| r.unwrap_or(0.0));
+        let mut v = [len(app, x), len(app, y), len(app, z), ang(app, rx), ang(app, ry), ang(app, rz)].map(|r| r.unwrap_or(0.0));
+        // A limited grip starts at the displayed stop. An inward drag
+        // must immediately move away from it even if the text exceeds it.
+        if let MoveConstraint::SingleJoint(j) = &move_constraint {
+            for (value, dof) in v.iter_mut().zip(j.free_translate.into_iter().chain(j.free_rotate)) {
+                if let Some(i) = dof {
+                    *value = clamp_single_joint_delta(&j.base_values, &j.limits, j.as_b, i, *value);
+                }
+            }
+        }
         d.extra.insert("drag0".into(), json!(v));
         d.extra.insert("drag0_fields".into(), json!([x, y, z]));
     };
@@ -1836,7 +1845,7 @@ pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag) {
                 && let Some(slot) = [rx, ry, rz].into_iter().nth(i)
                 && turning
             {
-                let d_val = clamp_single_joint_delta(&j.base_values, &j.limits, j.as_b, idx, gizmo::within_turn(v0[3 + i] + angle));
+                let d_val = clamp_single_joint_delta(&j.base_values, &j.limits, j.as_b, idx, v0[3 + i] + angle);
                 *slot = deg(d_val);
             }
         }
