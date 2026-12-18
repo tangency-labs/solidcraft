@@ -35,6 +35,10 @@ use crate::{
 
 type JointFaces = (Body, kernel::Result<Arc<[kernel::FaceInfo]>>);
 
+/// The exact centroids of planar faces worked out so far ([`ModelBody::plane_centroid`]), with
+/// the body they were worked out on: each face's, `None` where the mesh's centroid stands.
+type PlaneCentroids = Option<(Body, BTreeMap<usize, Option<Vec3>>)>;
+
 /// A body's face measurements worked out so far ([`ModelBody::faces_at`]), the latest first:
 /// the chord tolerance (its bits), the body measured and what was found.
 type MeasuredFaces = Vec<(u64, Body, kernel::Result<Arc<[kernel::FaceInfo]>>)>;
@@ -106,6 +110,8 @@ pub struct ModelBody {
     /// Joint face measurements use their own tolerance, independent of display quality.
     /// Shared by snapshots of this geometry; the body identity guards direct replacement.
     joint_faces: Arc<OnceLock<JointFaces>>,
+    /// [`ModelBody::plane_centroid`] worked out so far, shared like `joint_faces`.
+    plane_centroids: Arc<std::sync::Mutex<PlaneCentroids>>,
     /// [`ModelBody::faces_at`] worked out so far. Shared by snapshots of this geometry; each
     /// measurement's body guards direct replacement.
     faces: Arc<std::sync::Mutex<MeasuredFaces>>,
@@ -470,6 +476,7 @@ impl ModelBody {
             mesh: Arc::new(OnceLock::new()),
             bounds: Arc::new(OnceLock::new()),
             joint_faces: Arc::new(OnceLock::new()),
+            plane_centroids: Default::default(),
             faces: Default::default(),
             mesh_placement: None,
             measure_placement: None,
@@ -602,33 +609,58 @@ impl ModelBody {
         }
     }
 
-    /// Face measurements for joint origins, at their original chord tolerance, except that a
-    /// planar face's area and centroid are the kernel's exact ones (`Body::face_centroid`, from
-    /// the face's surface and trim): a joint at a face's centre lands where the face's own edges
-    /// put it, not where the mesh's chords do. Pose changes and scratch copies share them; a
-    /// geometry edit makes a new body and cache.
+    /// Face measurements for joint origins, at their original chord tolerance. Pose changes
+    /// and scratch copies share them; a geometry edit makes a new body and cache.
     pub fn joint_faces(&self) -> Result<Arc<[kernel::FaceInfo]>> {
         let measure = || {
             #[cfg(test)]
             cost_tests::count(|c| c.joint_faces += 1);
             let tol = (self.body.size() * 2e-3).max(1e-3);
-            self.body.faces(tol).map(|faces| {
-                faces
-                    .into_iter()
-                    .map(|mut f| {
-                        if f.plane_normal.is_some()
-                            && let Ok(Some((area, centroid))) = self.body.face_centroid(f.index)
-                            && centroid.is_finite()
-                        {
-                            (f.area, f.centroid) = (area, centroid);
-                        }
-                        f
-                    })
-                    .collect()
-            })
+            self.body.faces(tol).map(Arc::from)
         };
         let (body, faces) = self.joint_faces.get_or_init(|| (self.body.clone(), measure()));
         if body.same(&self.body) { faces.clone().map_err(Into::into) } else { measure().map_err(Into::into) }
+    }
+
+    /// The exact centroid of planar face `face` (the body's own coordinates), for a face with a
+    /// curved edge: the kernel's `Body::face_centroid`, from the face's surface and trim, where
+    /// [`ModelBody::joint_faces`] takes the display mesh's, which the chords of a curved edge put
+    /// up to about 0.01 mm off. `None` for a face of straight edges (the mesh's centroid is exact
+    /// there), a mesh body, and a face the kernel gives no centroid for: the caller keeps the
+    /// mesh's. Asked only for the face a joint origin uses, and only when the face has no holes
+    /// (a face with holes has its outline's middle, `joints::face::outline_centre`), so a body's
+    /// other faces never make the kernel build its exact form; worked out once per face and
+    /// shared like `joint_faces`.
+    pub fn plane_centroid(&self, face: usize) -> Option<Vec3> {
+        if self.body.is_mesh()
+            || kernel::face_edge_indices(&self.body, face)
+                .into_iter()
+                .all(|e| matches!(self.body.edge_curve_kind(e), kernel::EdgeCurveKind::Line | kernel::EdgeCurveKind::Polyline))
+        {
+            return None;
+        }
+        let known = self.plane_centroids.lock().ok().and_then(|kept| match &*kept {
+            Some((body, found)) if body.same(&self.body) => found.get(&face).copied(),
+            _ => None,
+        });
+        if let Some(found) = known {
+            return found;
+        }
+        #[cfg(test)]
+        cost_tests::count(|c| c.exact_centroids += 1);
+        let found = match self.body.face_centroid(face) {
+            Ok(Some((_, c))) if c.is_finite() => Some(c),
+            _ => None,
+        };
+        if let Ok(mut kept) = self.plane_centroids.lock() {
+            if !kept.as_ref().is_some_and(|(body, _)| body.same(&self.body)) {
+                *kept = Some((self.body.clone(), BTreeMap::new()));
+            }
+            if let Some((_, map)) = kept.as_mut() {
+                map.insert(face, found);
+            }
+        }
+        found
     }
 
     /// Face measurements ([`Body::faces`]) at chord tolerance `tol`, worked out once for this
@@ -35617,6 +35649,7 @@ impl PlacedBodies {
             fresh.bounds = placed.bounds.clone();
             fresh.measured = placed.measured.clone();
             fresh.joint_faces = placed.joint_faces.clone();
+            fresh.plane_centroids = placed.plane_centroids.clone();
             fresh.faces = placed.faces.clone();
             fresh.mesh_placement = placed.mesh_placement.clone();
             fresh.measure_placement = placed.measure_placement.clone();

@@ -110,6 +110,8 @@ pub(crate) struct Counts {
     /// Bodies whose edges a blend's pick was measured against ([`super::edge_within_reach`],
     /// [`super::edge_through`]).
     pub edge_searches: usize,
+    /// Exact centroids of planar faces worked out for a joint origin ([`super::ModelBody::plane_centroid`]).
+    pub exact_centroids: usize,
 }
 
 thread_local! {
@@ -165,6 +167,7 @@ thread_local! {
             literal_reads: 0,
             refingerprint_values: 0,
             edge_searches: 0,
+            exact_centroids: 0,
         })
     };
 }
@@ -387,6 +390,7 @@ pub(crate) fn add(delta: Counts) {
         literal_reads,
         refingerprint_values,
         edge_searches,
+        exact_centroids,
     } = delta;
     count(|c| {
         c.moved += moved;
@@ -439,6 +443,7 @@ pub(crate) fn add(delta: Counts) {
         c.literal_reads += literal_reads;
         c.refingerprint_values += refingerprint_values;
         c.edge_searches += edge_searches;
+        c.exact_centroids += exact_centroids;
     });
 }
 
@@ -636,6 +641,44 @@ fn an_edge_origin_measures_its_faces_once() {
         }
     });
     assert_eq!(work.joint_faces, 1, "a solve must not measure the faces again: {work:?}");
+}
+
+/// A face-centre origin takes the exact centroid of the face it lands on, and of no other: a
+/// face of straight edges keeps the mesh's (exact there) without asking the kernel, a face
+/// with a curved edge asks once, and the solves after it, and snapshots, reuse that answer. The
+/// search for the nearest face reads only the mesh's centroids, so the body's other faces,
+/// curved ones included, never make the kernel integrate them.
+#[test]
+fn a_face_centre_origin_asks_the_kernel_only_for_its_own_curved_face() {
+    use crate::joints::{JointOrigin, Snap};
+    let doc = Document::new("face centre");
+    let mut state = ModelState::default();
+    state.bodies.push(ModelBody::new("Block".into(), kernel::box_solid(Vec3::new(20.0, 0.0, 0.0), Vec3::new(30.0, 10.0, 10.0)).unwrap(), 0));
+    state.bodies.push(ModelBody::new("Pin".into(), kernel::cylinder(Vec3::ZERO, Vec3::Z, 2.0, 10.0).unwrap(), 0));
+    let centre = |pick: Vec3| JointOrigin::new(0, Snap::FaceCenter { pick, face: None, x: None });
+    let block = centre(Vec3::new(25.0, 5.0, 10.0));
+    let work = counted(|| {
+        let frame = joints::resolve_origin(&doc, &state, &block).unwrap();
+        assert!(apply_point(&frame, Vec3::ZERO).dist(Vec3::new(25.0, 5.0, 10.0)) < 1e-9);
+    });
+    assert_eq!(work.exact_centroids, 0, "a face of straight edges keeps the mesh's centroid: {work:?}");
+    let pin = centre(Vec3::new(0.5, 0.5, 10.0));
+    let snapshot = state.clone();
+    let work = counted(|| {
+        for _ in 0..8 {
+            let frame = joints::resolve_origin(&doc, &state, &pin).unwrap();
+            assert!(apply_point(&frame, Vec3::ZERO).dist(Vec3::new(0.0, 0.0, 10.0)) < 1e-9);
+            joints::resolve_origin(&doc, &snapshot, &pin).unwrap();
+        }
+    });
+    assert_eq!(work.exact_centroids, 1, "only the chosen face, once, shared by the snapshot: {work:?}");
+    // Body is public; the old answer must never stand for a direct replacement.
+    state.bodies[1].body = kernel::cylinder(Vec3::ZERO, Vec3::Z, 2.0, 12.0).unwrap();
+    let work = counted(|| {
+        let frame = joints::resolve_origin(&doc, &state, &centre(Vec3::new(0.5, 0.5, 12.0))).unwrap();
+        assert!(apply_point(&frame, Vec3::ZERO).dist(Vec3::new(0.0, 0.0, 12.0)) < 1e-9);
+    });
+    assert_eq!(work.exact_centroids, 1, "{work:?}");
 }
 
 /// The summed area of `body`'s faces as [`ModelBody::faces_at`] measures them at `tol`.
