@@ -1610,11 +1610,6 @@ fn on_kernel(
                 centre,
                 arc,
             } => {
-                // a round along an arc keeps its torus as its net: the circle class's definition
-                // reads its torus from a surface of revolution, which the record does not carry
-                if arc {
-                    continue;
-                }
                 let (Some(a), Some(b)) = (result_face(s0), result_face(s1)) else {
                     return Ok(None);
                 };
@@ -1623,6 +1618,7 @@ fn on_kernel(
                     supports: [a, b],
                     radius,
                     centre,
+                    arc,
                 });
             }
             Made::Corner { centre, radius } => kept_corners.push(KeptCorner {

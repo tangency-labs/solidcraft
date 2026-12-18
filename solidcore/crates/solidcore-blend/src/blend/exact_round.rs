@@ -1034,6 +1034,8 @@ pub struct KeptRound {
     pub radius: f64,
     /// A point of its axis.
     pub centre: V3,
+    /// It runs along an arc about its supports' common axis (the circle class), not a line.
+    pub arc: bool,
 }
 
 /// A corner face of a body built from [`corner_face`], for [`keep_definitions`]: the face, its
@@ -1049,7 +1051,8 @@ pub struct KeptCorner {
 }
 
 /// Each round's and corner's face of `b` given the definition the fillet sessions give theirs:
-/// a round, the exact round of the line class on its two planes (#2485); a corner, the ball's
+/// a round, the exact round of the line class on its two planes, or of the circle class on
+/// its plane and its cylinder (#2485); a corner, the ball's
 /// corner on its sphere bounded by its loop's curves (#2357); each certified on its face's net,
 /// as the sessions certify theirs.
 ///
@@ -1094,8 +1097,12 @@ pub fn keep_definitions(
             ball_on_collapsed: false,
             radii_can_change: false,
         };
-        let definition =
-            ExactRound::create(k, ExactClass::Line, [s0, s1], round.radius, None, inputs)?;
+        let class = if round.arc {
+            ExactClass::Circle
+        } else {
+            ExactClass::Line
+        };
+        let definition = ExactRound::create(k, class, [s0, s1], round.radius, None, inputs)?;
         let surface = b
             .face_mut(round.face)?
             .surface

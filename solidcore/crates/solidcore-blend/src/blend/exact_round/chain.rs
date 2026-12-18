@@ -103,8 +103,11 @@ pub struct ChainFace {
     pub side_contact: (Curve, Option<Curve>),
     /// A cylinder along a line, a torus along an arc.
     pub label: Surface,
-    /// See `label`.
-    pub net: Surface,
+    /// The net a cylinder is held as (u across from the cap's contact to the side's, v along
+    /// the line over [0, 1]); `None` for a torus, held as itself.
+    pub net: Option<Surface>,
+    /// The face's box in its net's (u, v), or the torus's (longitude, meridian).
+    pub domain: [[f64; 2]; 2],
     /// The round runs along an arc (a torus).
     pub arc: bool,
     /// The section's centre at the link's start, a point of the round's spine.
@@ -359,7 +362,7 @@ pub fn chain_round(chain: &Chain<'_>) -> Option<ChainRound> {
         scale(n_nat, -1.0)
     };
     let down = scale(nc, -1.0);
-    let mut turns = Vec::with_capacity(n_links);
+    let mut turns = Vec::new();
     for l in &chain.links {
         for p in [l.from, l.to] {
             if dot(sub(p, cap_origin), nc).abs() > tol {
@@ -425,7 +428,7 @@ pub fn chain_round(chain: &Chain<'_>) -> Option<ChainRound> {
     if chain.seams.len() != seam_vertices {
         return None;
     }
-    let mut sections = Vec::with_capacity(n_vertices);
+    let mut sections = Vec::new();
     for v in 0..n_vertices {
         let (k, at_end) = if v < n_links {
             (v, false)
@@ -512,10 +515,11 @@ pub fn chain_round(chain: &Chain<'_>) -> Option<ChainRound> {
             _ => None,
         })
         .collect::<Option<_>>()?;
-    let mut faces = Vec::with_capacity(n_links);
+    let mut faces = Vec::new();
     for (k, l) in chain.links.iter().enumerate() {
-        let k1 = if chain.closed {
-            (k + 1) % n_links
+        // the next section: the first again past a loop's last link
+        let k1 = if chain.closed && k + 1 == n_links {
+            0
         } else {
             k + 1
         };
@@ -574,27 +578,30 @@ pub fn chain_round(chain: &Chain<'_>) -> Option<ChainRound> {
                         },
                         radius: r,
                     },
-                    net: tensor(&[r0, r1], &[1.0, 1.0])?,
+                    net: Some(tensor(&[r0, r1], &[1.0, 1.0])?),
+                    domain: [[0.0, 1.0], [0.0, 1.0]],
                     arc: false,
                     centre,
                     forward,
                 }
             }
             Run::About(c, angle) => {
-                let wmid = det::cos(angle.abs() / 2.0);
-                // the start's section turned half way about the axis, pushed out to where the
-                // tangents at both ends cross
-                let mut mid = *net0;
-                for (oh, h) in mid.iter_mut().zip(net0) {
-                    let d = sub(net_point(h), c);
-                    let ax = scale(nc, dot(d, nc));
-                    let rad = sub(d, ax);
-                    let (sin, cos) = det::sin_cos(angle / 2.0);
-                    let turned = add(scale(rad, cos), scale(cross(nc, rad), sin));
-                    let p = add(add(c, ax), scale(turned, 1.0 / wmid));
-                    *oh = [p[0] * h[3], p[1] * h[3], p[2] * h[3], h[3]];
+                // the torus about the arc's axis through its centre, the ball's centres its core
+                // circle: longitude from the arc's end where it turns anticlockwise about the
+                // cap's outward normal, meridian from the side's contact (0, or pi beside an
+                // arc whose round turns away from its axis) to the cap's (pi / 2)
+                let x = unit(sub(if angle > 0.0 { l.from } else { l.to }, c))?;
+                let major = norm(sub(s0.a, c));
+                // a ring torus: its tube clear of its axis
+                if !exceeds(major, r + 10.0 * tol) {
+                    return None;
                 }
-                let x = unit(sub(l.from, c))?;
+                let towards = dot(sub(c, l.from), n_in) > 0.0;
+                let meridian = if towards {
+                    [0.0, std::f64::consts::FRAC_PI_2]
+                } else {
+                    [std::f64::consts::FRAC_PI_2, std::f64::consts::PI]
+                };
                 ChainFace {
                     cap_contact: {
                         let (curve, form) = circle_arc(c, nc, s0.a, angle)?;
@@ -610,14 +617,17 @@ pub fn chain_round(chain: &Chain<'_>) -> Option<ChainRound> {
                             x_axis: x,
                             y_axis: cross(nc, x),
                         },
-                        major_radius: norm(sub(s0.a, c)),
+                        major_radius: major,
                         minor_radius: r,
                         tube_start: 0.0,
                     },
-                    net: tensor(&[*net0, mid, *net1], &[1.0, wmid, 1.0])?,
+                    net: None,
+                    domain: [[0.0, angle.abs()], meridian],
                     arc: true,
                     centre,
-                    forward,
+                    // the natural normal points out of the tube, away from the ball's centre:
+                    // into the material that stays
+                    forward: false,
                 }
             }
         };
@@ -663,16 +673,39 @@ pub struct EdgeShape<'a> {
     pub vertices: [u32; 2],
 }
 
+/// A face of a body as [`clear_of_the_rest`] reads it: its surface, the net it is held as where
+/// it is one, its box in that surface's (u, v), and the vertices of its loops.
+#[derive(Clone)]
+pub struct FaceShape<'a> {
+    /// The surface.
+    pub surface: &'a Surface,
+    /// Its net.
+    pub net: Option<&'a Surface>,
+    /// The (u, v) box.
+    pub domain: [[f64; 2]; 2],
+    /// The vertices.
+    pub vertices: Vec<u32>,
+}
+
 /// Whether every edge of `edges` that touches none of `reach`'s (each an edge's place in
 /// `edges` and how far the round on it reaches: the width of the band it takes from either
 /// face) keeps farther from each than that round reaches, and every two rounded edges that
 /// share no vertex farther apart than both reach. The material a round takes lies within its
-/// reach of its edge, as do its bands and its face; a face of the rest that came within reach
-/// would bring an edge of its own within it (it cannot cross the faces the round runs on), so
-/// the edges decide. Conservative: an edge whose curve is not read here counts as in reach.
-/// `tol` is the body's tolerance.
+/// reach of its edge, as do its bands and its face. A face of the rest can come within reach
+/// with every edge of its own out of it (a slot's ceiling just under the cap, a curved
+/// undercut bulging toward the rim), so every face that touches none of the rounded edges'
+/// vertices (`faces`) is kept farther than the reach too: its surface over its (u, v) box,
+/// sampled finer until it is clear or its points are a step apart (a step of slack, so the
+/// whole box, which holds the face, is clear). A void's faces are another shell's, which
+/// these rounds do not read. Conservative: an edge or face whose geometry is not read here
+/// counts as in reach. `tol` is the body's tolerance.
 #[must_use]
-pub fn clear_of_the_rest(edges: &[EdgeShape<'_>], reach: &[(usize, f64)], tol: f64) -> bool {
+pub fn clear_of_the_rest(
+    edges: &[EdgeShape<'_>],
+    faces: &[FaceShape<'_>],
+    reach: &[(usize, f64)],
+    tol: f64,
+) -> bool {
     let tol = tol.max(1e-7);
     let Some(least) = reach.iter().map(|&(_, w)| w).reduce(f64::min) else {
         return false;
@@ -682,7 +715,7 @@ pub fn clear_of_the_rest(edges: &[EdgeShape<'_>], reach: &[(usize, f64)], tol: f
     }
     let step = (least / 4.0).max(10.0 * tol);
     let mut at: Vec<u32> = Vec::new();
-    let mut links = Vec::with_capacity(reach.len());
+    let mut links = Vec::new();
     for &(e, w) in reach {
         let Some(edge) = edges.get(e) else {
             return false;
@@ -728,7 +761,77 @@ pub fn clear_of_the_rest(edges: &[EdgeShape<'_>], reach: &[(usize, f64)], tol: f
             }
         }
     }
+    for face in faces {
+        if face.vertices.iter().any(|v| at.contains(v)) {
+            continue;
+        }
+        for (_, w, _, link) in &links {
+            if !face_clear(face, link, w + 10.0 * tol, step) {
+                return false;
+            }
+        }
+    }
     true
+}
+
+/// Whether `face` keeps farther than `need` from `link`: its surface over its (u, v) box at a
+/// grid made finer (from 8 by 8 to at most 128 by 128) until the least distance less the
+/// grid's widest step clears `need`; `false` once the grid is a `step` fine and does not.
+fn face_clear(face: &FaceShape<'_>, link: &Path, need: f64, step: f64) -> bool {
+    let Ok(eval) = SurfaceEval::new(face.net.unwrap_or(face.surface)) else {
+        return false;
+    };
+    let [[u0, u1], [v0, v1]] = face.domain;
+    let mut n = 8u32;
+    loop {
+        let at = |i: u32, j: u32| {
+            let (u, v) = (
+                u0 + (u1 - u0) * f64::from(i) / f64::from(n),
+                v0 + (v1 - v0) * f64::from(j) / f64::from(n),
+            );
+            eval.point([u, v]).map(|p| [p.x, p.y, p.z])
+        };
+        let mut grid: Vec<V3> = Vec::new();
+        for i in 0..=n {
+            for j in 0..=n {
+                let Some(p) = at(i, j) else {
+                    return false;
+                };
+                grid.push(p);
+            }
+        }
+        // the widest step between neighbours along u and along v
+        let row = n as usize + 1;
+        let mut widest: f64 = 0.0;
+        for i in 0..row {
+            for j in 0..row {
+                let Some(p) = grid.get(i * row + j) else {
+                    return false;
+                };
+                let along_u = if i + 1 < row {
+                    grid.get((i + 1) * row + j)
+                } else {
+                    None
+                };
+                let along_v = if j + 1 < row {
+                    grid.get(i * row + j + 1)
+                } else {
+                    None
+                };
+                for q in [along_u, along_v].into_iter().flatten() {
+                    widest = widest.max(norm(sub(*q, *p)));
+                }
+            }
+        }
+        let gap = path_gap(link, &Path::Points(grid, widest));
+        if exceeds(gap, need) {
+            return true;
+        }
+        if at_most(widest, step) || n >= 128 {
+            return false;
+        }
+        n *= 2;
+    }
 }
 
 /// A curve as a straight segment, or as points along it no farther apart than the step (its
@@ -801,7 +904,12 @@ fn spline_at(knots: &[f64], h: &[[f64; 4]], t: f64) -> Option<V3> {
     if n == 0 || n <= p {
         return None;
     }
-    let t = t.clamp(*knots.get(p)?, *knots.get(n)?);
+    let (lo, hi) = (*knots.get(p)?, *knots.get(n)?);
+    // knots out of order (or not numbers) are no spline read here
+    if !at_most(lo, hi) {
+        return None;
+    }
+    let t = t.max(lo).min(hi);
     let mut k = p;
     while k + 1 < n && at_most(*knots.get(k + 1)?, t) {
         k += 1;
@@ -935,4 +1043,65 @@ fn segment_gap(p: V3, q: V3, r: V3, s: V3) -> f64 {
         sc = ((b - c) / a).clamp(0.0, 1.0);
     }
     norm(sub(add(p, scale(d1, sc)), add(r, scale(d2, tc))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(start: V3, end: V3) -> Curve {
+        Curve::Line { start, end }
+    }
+
+    /// A round along a 10 mm line reaching 1 mm: an edge 5 mm away leaves the body clear, and
+    /// so does a face 3 mm under the line; a face 0.5 mm under it, whose own edges (not given:
+    /// a slot's ceiling whose walls run far to either side) stay out of reach, does not.
+    #[test]
+    fn a_face_within_reach_with_its_edges_out_of_it_is_not_clear() {
+        let rounded = line([0.0; 3], [10.0, 0.0, 0.0]);
+        let far = line([0.0, 5.0, 0.0], [10.0, 5.0, 0.0]);
+        let edges = [
+            EdgeShape {
+                curve: &rounded,
+                form: None,
+                interval: [0.0, 1.0],
+                vertices: [0, 1],
+            },
+            EdgeShape {
+                curve: &far,
+                form: None,
+                interval: [0.0, 1.0],
+                vertices: [2, 3],
+            },
+        ];
+        let under = |depth: f64| Surface::Plane {
+            origin: [-2.0, -3.0, -depth],
+            u_axis: [1.0, 0.0, 0.0],
+            v_axis: [0.0, 1.0, 0.0],
+        };
+        let face = |s| FaceShape {
+            surface: s,
+            net: None,
+            domain: [[0.0, 14.0], [0.0, 6.0]],
+            vertices: vec![4, 5, 6, 7],
+        };
+        let reach = [(0, 1.0)];
+        assert!(clear_of_the_rest(&edges, &[], &reach, 1e-7));
+        let deep = under(3.0);
+        assert!(clear_of_the_rest(&edges, &[face(&deep)], &reach, 1e-7));
+        let shallow = under(0.5);
+        assert!(!clear_of_the_rest(&edges, &[face(&shallow)], &reach, 1e-7));
+        // a face at a rounded edge's vertex is the round's own (its cap, its sides)
+        let mut own = face(&shallow);
+        own.vertices.push(1);
+        assert!(clear_of_the_rest(&edges, &[own], &reach, 1e-7));
+    }
+
+    /// Knots out of order are no spline: no point, not a panic.
+    #[test]
+    fn a_spline_on_knots_out_of_order_has_no_point() {
+        let h = [[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]];
+        assert!(spline_at(&[1.0, 1.0, 0.0, 0.0], &h, 0.5).is_none());
+        assert!(spline_at(&[0.0, 0.0, 1.0, 1.0], &h, 0.5).is_some());
+    }
 }

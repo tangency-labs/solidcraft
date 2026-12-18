@@ -14,7 +14,7 @@
 
 use super::{on_kernel, read, Input, Made, Rounded};
 use solidcore::blend::exact_round::chain::{
-    self, Chain, ChainEnd, ChainLink, ChainRound, EdgeShape,
+    self, Chain, ChainEnd, ChainLink, ChainRound, EdgeShape, FaceShape,
 };
 use solidcore::eval as k;
 use solidcore::topology::{EdgeId, FaceId};
@@ -256,7 +256,7 @@ pub(super) fn round_chain(input: &Input<'_>, picked: &[u32], radius: f64) -> Opt
     } else {
         *ends.first()?
     };
-    let mut links: Vec<Link> = Vec::with_capacity(edges.len());
+    let mut links: Vec<Link> = Vec::new();
     let (mut v, mut prev) = (start, None);
     for _ in 0..edges.len() {
         let e = *at.get(&v)?.iter().find(|&&e| Some(e) != prev)?;
@@ -279,7 +279,7 @@ pub(super) fn round_chain(input: &Input<'_>, picked: &[u32], radius: f64) -> Opt
     let surface = |f: u32| input.surfaces.get(f as usize)?.as_ref();
     let net = |f: u32| input.nets.get(f as usize).and_then(Option::as_ref);
     let outward = |f: u32| input.outward.get(f as usize).copied();
-    let mut chain_links = Vec::with_capacity(links.len());
+    let mut chain_links = Vec::new();
     for l in &links {
         let (_, _, fwd) = use_in(rec, cap, l.edge)?;
         chain_links.push(ChainLink {
@@ -295,8 +295,8 @@ pub(super) fn round_chain(input: &Input<'_>, picked: &[u32], radius: f64) -> Opt
     }
     // seam vertices: every link's start on a loop, the starts past the first on an open chain
     let seam_links = if closed { &links[..] } else { links.get(1..)? };
-    let mut seams = Vec::with_capacity(seam_links.len());
-    let mut seam_edges = Vec::with_capacity(seam_links.len());
+    let mut seams = Vec::new();
+    let mut seam_edges = Vec::new();
     for l in seam_links {
         let here = input.at_vertex.get(l.from as usize)?;
         let [seam] = here
@@ -359,7 +359,28 @@ pub(super) fn round_chain(input: &Input<'_>, picked: &[u32], radius: f64) -> Opt
         })
         .collect::<Option<_>>()?;
     let reach: Vec<(usize, f64)> = edges.iter().map(|&e| (e as usize, radius)).collect();
-    if !chain::clear_of_the_rest(&shapes, &reach, rec.tolerance) {
+    let face_shapes: Vec<FaceShape<'_>> = rec
+        .faces
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            let mut vertices = Vec::new();
+            for l in &f.loops {
+                if let Loop::Edges { edges: uses } = l {
+                    for u in uses {
+                        vertices.extend(rec.edges.get(u.edge as usize)?.vertices);
+                    }
+                }
+            }
+            Some(FaceShape {
+                surface: input.surfaces.get(i)?.as_ref()?,
+                net: input.nets.get(i).and_then(Option::as_ref),
+                domain: f.domain,
+                vertices,
+            })
+        })
+        .collect::<Option<_>>()?;
+    if !chain::clear_of_the_rest(&shapes, &face_shapes, &reach, rec.tolerance) {
         return None;
     }
     // the record: each section's contacts and arc, then each link's contacts and face
@@ -368,7 +389,7 @@ pub(super) fn round_chain(input: &Input<'_>, picked: &[u32], radius: f64) -> Opt
     let mut touched: Vec<(u32, u32)> = Vec::new();
     let mut made: Vec<u32> = Vec::new();
     let mut made_as: Vec<Made> = Vec::new();
-    let mut section_at: Vec<(u32, u32, u32)> = Vec::with_capacity(sections.len());
+    let mut section_at: Vec<(u32, u32, u32)> = Vec::new();
     for (s, section) in sections.iter().enumerate() {
         let vtx = if s < links.len() {
             links.get(s)?.from
@@ -430,7 +451,13 @@ pub(super) fn round_chain(input: &Input<'_>, picked: &[u32], radius: f64) -> Opt
     }
     for (i, (l, face)) in links.iter().zip(&faces).enumerate() {
         let (a0, b0, e0) = *section_at.get(i)?;
-        let (a1, b1, e1) = *section_at.get(if closed { (i + 1) % links.len() } else { i + 1 })?;
+        // the next section: the first again past a loop's last link
+        let next = if closed && i + 1 == links.len() {
+            0
+        } else {
+            i + 1
+        };
+        let (a1, b1, e1) = *section_at.get(next)?;
         let contact = |out: &mut r::Brep, (curve, form): &(k::Curve, Option<k::Curve>), vs| {
             let ie = idx(out.edges.len())?;
             out.edges.push(Edge {
@@ -469,8 +496,11 @@ pub(super) fn round_chain(input: &Input<'_>, picked: &[u32], radius: f64) -> Opt
         };
         out.faces.push(Face {
             surface: record_surface(face.label.clone()).ok()?,
-            nurbs: Some(record_surface(face.net.clone()).ok()?),
-            domain: [[0.0, 1.0], [0.0, 1.0]],
+            nurbs: match &face.net {
+                Some(net) => Some(record_surface(net.clone()).ok()?),
+                None => None,
+            },
+            domain: face.domain,
             loops: vec![Loop::Edges {
                 edges: vec![
                     use_of(e0, true),
@@ -761,6 +791,55 @@ mod tests {
     /// along each arc, and the volume is the one
     /// Pappus's theorem gives: the prism less the spandrel, `(1 - pi/4) r^2`, along the straight
     /// runs and turned about each corner's axis at its centroid's distance from it.
+    /// The rounded box of the test below with a small void just under its top rim's front run,
+    /// within the rim round's reach: the chain is not built here (a void is another shell, which
+    /// these rounds do not read), and the blend goes the general way.
+    #[test]
+    fn a_void_within_the_rim_round_s_reach_is_left_to_the_general_way() {
+        let body = crate::make_box([0.0; 3], [40.0, 30.0, 20.0]).unwrap();
+        let (rec, order) = body.to_record().unwrap();
+        let vertical: Vec<usize> = edges_where(&rec, |p| {
+            [0.0, 40.0].contains(&p[0]) && [0.0, 30.0].contains(&p[1])
+        })
+        .into_iter()
+        .filter(|&i| {
+            let [a, b] = rec.edges[i]
+                .vertices
+                .map(|v| rec.vertices[v as usize].point);
+            a[0] == b[0] && a[1] == b[1]
+        })
+        .collect();
+        blend_ordered(
+            &body,
+            &order,
+            Blend::Round,
+            &vertical,
+            &[5.0],
+            &[],
+            Corners::Filled,
+            BlendOptions::default(),
+        )
+        .unwrap();
+        // 1.75 from the front top run's line at its nearest, inside the r 2 round's reach
+        let void = crate::make_sphere([20.0, 1.8, 18.2], 0.8).unwrap();
+        let body = crate::boolean::boolean(body, void, crate::boolean::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let (rec, order) = body.to_record().unwrap();
+        let rim = edges_where(&rec, |p| (p[2] - 20.0).abs() < 1e-9);
+        assert_eq!(rim.len(), 8);
+        let tried = super::try_chain(
+            &body,
+            Some(&order),
+            &rim,
+            2.0,
+            crate::body::Contract::Closed,
+            None,
+        )
+        .unwrap();
+        assert!(tried.is_none(), "the void is in the round's reach");
+    }
+
     #[test]
     fn a_rounded_box_s_top_rim_is_rounded_in_closed_form() {
         let body = crate::make_box([0.0; 3], [40.0, 30.0, 20.0]).unwrap();
@@ -806,13 +885,19 @@ mod tests {
         assert_eq!(made.made.len(), 8);
         let (out, _) = body.to_record().unwrap();
         // the four corners' rounds and the rim's four straight runs (the fillet sessions trace
-        // the runs' rounds as cones that only meet the planes within tolerance)
+        // the runs' rounds as cones that only meet the planes within tolerance), and the tori
         let cylinders = out
             .faces
             .iter()
             .filter(|f| matches!(f.surface, r::Surface::Cylinder { .. }))
             .count();
         assert_eq!(cylinders, 8, "each straight run's round is a cylinder");
+        let tori = out
+            .faces
+            .iter()
+            .filter(|f| matches!(f.surface, r::Surface::Torus { .. }))
+            .count();
+        assert_eq!(tori, 4, "each corner's round is a torus");
         let v = body.volume(1e-10).unwrap();
         let (rc, r) = (5.0f64, 2.0f64);
         let pi = std::f64::consts::PI;
