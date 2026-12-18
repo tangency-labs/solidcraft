@@ -4505,7 +4505,9 @@ mod tests {
     /// Faces that are not planes or cylinders thicken onto fitted surfaces. A sphere's cap above
     /// z = 5 (polar angles to 60°: solid angle π) thickened out by 1 is that sector of the shell
     /// between radii 10 and 11, π/3·(11³ − 10³); a torus patch (a symmetric share of the torus, by its area) thickened out by 1 is that
-    /// share of the shell 2π²R((r+1)² − r²); thickened in past the sphere's centre, refused.
+    /// share of the shell 2π²R((r+1)² − r²). Thickened in by its radius, to the sphere's centre,
+    /// the cap is the solid sector over it, the cone from its rim to the centre with the cap on
+    /// top: 2π/3·R³(1 − cos 60°); thickened in past the centre, refused.
     #[test]
     fn thicken_curved_faces_onto_fitted_surfaces() {
         use crate::{sphere, torus};
@@ -4520,7 +4522,11 @@ mod tests {
         let want = PI / 3.0 * (1331.0 - 1000.0);
         let v = measure(&shell).unwrap().volume;
         assert!(rel(v, want) < 3e-3, "{v} vs {want}"); // (measured on meshes)
-        assert!(thicken(&patch, -10.0, false).is_err());
+        let sector = thicken(&patch, -10.0, false).unwrap();
+        let want = 2.0 * PI / 3.0 * 1000.0 * 0.5;
+        let v = measure(&sector).unwrap().volume;
+        assert!(rel(v, want) < 3e-3, "{v} vs {want}"); // (measured on meshes)
+        assert!(thicken(&patch, -11.0, false).is_err());
         // A torus patch (R 20, r 5): between the tube radii r and r + 1 over its own angles, θ round
         // the tube and φ round the axis (read off its mesh): the volume is
         // Δφ·[R((r+1)² − r²)/2·Δθ + ((r+1)³ − r³)/3·(sin θ1 − sin θ0)].
