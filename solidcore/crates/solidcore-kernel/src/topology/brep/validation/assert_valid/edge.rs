@@ -372,34 +372,48 @@ fn edge_curve_check(
     )
 }
 
-/// Read-only curve check results for one dirty edge, precomputed directly on `&Brep` via
-/// [`precompute_edges_readonly`] after materializing missing NURBs.
+/// Read-only curve check results for one dirty edge, precomputed directly on `&Brep` by
+/// [`precompute_edges_readonly`].
 pub(super) struct EdgeCurvesPrecomputed {
     ends: Option<EdgeEnds>,
     edge_curve: Option<(bool, Option<AssertArray>)>,
     trims: BTreeMap<EdgeuseId, (bool, Option<AssertArray>)>,
 }
 
-/// Materialize the same NURBs as the serial walk before sharing the body.
-fn prepare_edge_curves(k: &Kernel, b: &mut Brep, e: EdgeId, level: u8) -> Result<()> {
-    if let Some(curve) = b.edge_mut(e)?.curve.as_mut() {
-        ensure_curve_nurb(k, curve, level)?;
+/// Whether [`ensure_curve_nurb`] builds a NURB on `c` at `level` (the only write of the curve
+/// check).
+fn builds_nurb(c: &Curve, level: u8) -> bool {
+    let given = level == super::LEVEL_GIVEN;
+    match c.kind() {
+        CurveKind::Line(x) => !given && x.base().nurb.is_none(),
+        CurveKind::Ellipse(x) => !given && x.base().nurb.is_none(),
+        CurveKind::Parabola(x) => x.base().nurb.is_none(),
+        CurveKind::Hyperbola(x) => x.base().nurb.is_none(),
+        _ => false,
     }
-    for i in 0..b.edge(e)?.edgeuses.len() {
-        let eu = super::super::required(b.edge(e)?.edgeuses.get(i).copied())?;
-        if let Some(trim) = b.edgeuse_mut(eu)?.uv_trim_curve.as_mut() {
-            ensure_curve_nurb(k, trim, level)?;
-        }
+}
+
+/// `c` as the walk checks it, once [`ensure_curve_nurb`] has run on it: `c` itself where that
+/// builds nothing, else an evaluation copy given the NURB, so the B-rep is not written before
+/// the walk comes to the curve (the walk builds the same NURB on the curve itself there).
+fn as_checked<'c>(k: &Kernel, c: &'c Curve, level: u8) -> Result<std::borrow::Cow<'c, Curve>> {
+    if !builds_nurb(c, level) {
+        return Ok(std::borrow::Cow::Borrowed(c));
     }
-    Ok(())
+    let mut copy = c.clone_for_evaluation()?;
+    ensure_curve_nurb(k, &mut copy, level)?;
+    Ok(std::borrow::Cow::Owned(copy))
 }
 
 /// Precomputes [`edge_ends`], 3D edge `curve_readonly`, and edgeuse UV trim `curve_readonly`
 /// for dirty edges directly on `&Brep` via [`crate::beside::work_beside`] without cloning the
-/// body or duplicating the edge validation pass.
+/// body or duplicating the edge validation pass. Nothing is written to `b`: a curve the walk
+/// gives a NURB is checked on a copy given the same NURB, and the walk builds it on the curve
+/// itself when it comes to it, as a walk on one thread does; each worker polls the cancel token
+/// before each edge and each use.
 pub(super) fn precompute_edges_readonly(
     k: &mut Kernel,
-    b: &mut Brep,
+    b: &Brep,
     edges: &[EdgeId],
     level: u8,
     keep_reports: bool,
@@ -407,18 +421,12 @@ pub(super) fn precompute_edges_readonly(
     if edges.len() < 4 || crate::beside::declines(k) {
         return Ok(BTreeMap::new());
     }
-    let mut prepared: Vec<EdgeId> = Vec::new();
-    for &e in edges {
-        if crate::geom::check_memo::edge_clean(k, e) {
-            continue;
-        }
-        match prepare_edge_curves(k, b, e, level) {
-            Ok(()) => prepared.push(e),
-            Err(err) if err.is_unported_or_cancelled() => return Err(err),
-            Err(_) => {} // let the serial walk diagnose this edge
-        }
-    }
-    super::precompute(k, &prepared, |wk, &e| {
+    let dirty: Vec<EdgeId> = edges
+        .iter()
+        .copied()
+        .filter(|&e| !crate::geom::check_memo::edge_clean(k, e))
+        .collect();
+    super::precompute(k, &dirty, |wk, &e| {
         (e, precompute_edge(wk, b, e, level, keep_reports))
     })
 }
@@ -430,6 +438,8 @@ fn precompute_edge(
     level: u8,
     keep_reports: bool,
 ) -> Result<EdgeCurvesPrecomputed> {
+    const OP: &str = "topology::brep::validation::assert_valid::edge";
+    wk.check_cancelled(OP)?;
     let rec = b.edge(e)?;
     let has_curve = rec.curve.is_some();
     let has_any_trim = rec
@@ -442,10 +452,11 @@ fn precompute_edge(
         None
     };
     let edge_curve = if let Some(c) = rec.curve.as_ref() {
+        let c = as_checked(wk, c, level)?;
         let mut arr = keep_reports.then(AssertArray::new);
         let ok = curve_readonly(
             wk,
-            c,
+            &c,
             arr.as_mut(),
             level,
             geometry_key(EDGE_CURVE_SPACE, e.index()),
@@ -459,15 +470,17 @@ fn precompute_edge(
     };
     let mut trims = BTreeMap::new();
     for &eu in &rec.edgeuses {
+        wk.check_cancelled(OP)?;
         if let Some(c) = b.edgeuse(eu)?.uv_trim_curve.as_ref() {
             let trim_surface = match eu1::face(b, eu)? {
                 Some(f) => b.face(f)?.surface.as_ref(),
                 None => None,
             };
+            let c = as_checked(wk, c, level)?;
             let mut arr = keep_reports.then(AssertArray::new);
             let ok = curve_readonly(
                 wk,
-                c,
+                &c,
                 arr.as_mut(),
                 level,
                 super::uv_trim_reporter(eu),
@@ -544,6 +557,10 @@ pub(super) fn edge(
     // Check Edge->Curve
     if has_curve && geo {
         if let Some((ok, arr)) = pre.as_mut().and_then(|p| p.edge_curve.take()) {
+            // (the NURB the check of the curve builds, built here as the walk builds it)
+            if let Some(c) = b.edge_mut(e)?.curve.as_mut() {
+                ensure_curve_nurb(k, c, cx.rep.level)?;
+            }
             if let (Some(dst), Some(src)) = (cx.rep.array.as_deref_mut(), arr) {
                 for report in src.reports() {
                     dst.add_unique_delete_duplicate(report.clone());
@@ -1510,6 +1527,10 @@ fn edgeuse(
     // when Edgeuse has a UVTrimCurve - Check that it's valid
     if has_trim && geo {
         if let Some((ok, arr)) = trim_pre {
+            // (the NURB the check of the trim builds, built here as the walk builds it)
+            if let Some(c) = b.edgeuse_mut(eu)?.uv_trim_curve.as_mut() {
+                ensure_curve_nurb(k, c, cx.rep.level)?;
+            }
             if let (Some(dst), Some(src)) = (cx.rep.array.as_deref_mut(), arr) {
                 for report in src.reports() {
                     dst.add_unique_delete_duplicate(report.clone());
@@ -1634,6 +1655,45 @@ mod tests {
         let cut = boolean_difference(&mut k, block, pin).unwrap();
         let (tangent, _) = tangent_edges(&k, &cut);
         assert!(tangent >= 1, "{tangent}");
+    }
+
+    /// The edges' curve checks worked out beside each other write nothing to the B-rep: a line
+    /// the walk gives a NURB is checked on a copy, so a walk stopped (by a failure or a cancel)
+    /// before a later edge leaves that edge as a walk on one thread leaves it; and a cancelled
+    /// precompute stops with nothing written (F13, F30, F58).
+    #[test]
+    fn edge_precompute_writes_nothing_to_the_brep() {
+        let mut k = Kernel::default();
+        if crate::beside::declines(&k) {
+            return;
+        }
+        let b = create_box(&mut k, Point3::ZERO, 10.0, 20.0, 30.0).unwrap();
+        let edges = b.edge_list().to_vec();
+        let lacking = |b: &Brep| {
+            edges
+                .iter()
+                .filter(|&&e| {
+                    b.edge(e)
+                        .unwrap()
+                        .curve
+                        .as_ref()
+                        .is_some_and(|c| matches!(c.kind(), CurveKind::Line(x) if x.base().nurb.is_none()))
+                })
+                .count()
+        };
+        let before = (b.write_stamps(), lacking(&b));
+        let made = precompute_edges_readonly(&mut k, &b, &edges, 2, true).unwrap();
+        assert_eq!((b.write_stamps(), lacking(&b)), before);
+        drop(made);
+        let token = crate::kernel::CancelToken::new();
+        token.cancel();
+        k.cancel = Some(token);
+        // (the kept pool may be busy with another test's call: then nothing is worked out)
+        match precompute_edges_readonly(&mut k, &b, &edges, 2, true) {
+            Err(err) => assert!(err.is_cancelled(), "{err:?}"),
+            Ok(made) => assert!(made.is_empty(), "{} edges worked out", made.len()),
+        }
+        assert_eq!((b.write_stamps(), lacking(&b)), before);
     }
 
     /// The bodies of [`kept_binormals_are_the_evaluated_ones`]: a box, a cylinder, a box
