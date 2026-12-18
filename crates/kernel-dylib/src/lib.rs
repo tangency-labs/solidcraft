@@ -150,6 +150,20 @@ pub fn load(path: &Path) -> Result<DylibKernel, LoadError> {
     // SAFETY: the symbol's type is the ABI's entry type, which the library's exporter defines.
     let entry: libloading::Symbol<'static, EntryFn> = unsafe { lib.get(ENTRY_SYMBOL) }
         .map_err(|e| LoadError(format!("{at}: not a SolidCraft kernel library (no `solidcraft_kernel_v1`: {e})")))?;
+    // SAFETY: the entry of a library never unloaded.
+    unsafe { from_entry(*entry, path) }
+}
+
+/// The kernel behind an entry already in this program (a library [`load`] opened, or a table
+/// linked in, as the tests link the exporter), checked as [`load`] checks a library's.
+///
+/// # Safety
+/// `entry` is a `solidcraft_kernel_v1` whose code and tables live as long as the program.
+///
+/// # Errors
+/// A [`LoadError`] naming `path` and what was wrong.
+pub unsafe fn from_entry(entry: EntryFn, path: &Path) -> Result<DylibKernel, LoadError> {
+    let at = path.display();
     // SAFETY: calling the library's entry, as its ABI says.
     let table = unsafe { entry(ABI_MAJOR, ABI_MINOR, &raw const HOST) };
     // SAFETY: null, or a table in the library's static data, alive while the library is loaded.
