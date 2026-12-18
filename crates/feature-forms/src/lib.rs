@@ -13,6 +13,7 @@ pub mod matching;
 pub mod pipe_network;
 pub mod primitives;
 pub mod projection;
+pub mod smooth;
 pub mod stable_extrusion;
 pub mod symmetry;
 pub mod topology_tools;
@@ -1197,7 +1198,7 @@ mod tests {
         let right: Vec<_> = after.leaves.iter().filter(|leaf| leaf.root >= 2).collect();
         let old: Vec<_> = h.leaves.iter().filter(|leaf| leaf.root >= 2).collect();
         assert_eq!(right, old);
-        assert!(h.aligned_loop(seed, 1.0 / 32.0).unwrap_err().to_string().contains("aligned dyadic"));
+        assert!(h.aligned_loop(seed, 1.0 / 32.0).unwrap_err().to_string().contains("in steps of 1/16"));
         assert!(
             h.split_at(&[hierarchy::LeafCut { parent: 0, axis: 1, coordinate: 8 }, hierarchy::LeafCut { parent: 0, axis: 1, coordinate: 4 }])
                 .is_err()

@@ -13,7 +13,7 @@ use solidcraft_doc::{apply_point, apply_vector};
 use solidcraft_geom::{Aabb3, Mesh};
 
 use super::Refused;
-use super::meshes::{Placement, Scene, WORKERS, claim, transformed_bounds};
+use super::meshes::{Placement, Scene, claim, every_core, transformed_bounds};
 use super::progress::Stage;
 use super::projection::{Drawing, Line, Origin, Owner, Part, Path, View, bounds, clip, key, merge_lines, occluded, overlap, xy};
 
@@ -32,7 +32,7 @@ const WORK_PER_SEGMENT: usize = 400;
 const EDGE_ON: f64 = 1e-3;
 
 fn parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> Result<R, Refused> + Sync) -> Result<Vec<R>, Refused> {
-    solidcraft_kernel::map_on_threads(items, WORKERS, f).into_iter().map(|r| r.ok_or("export worker failed")?).collect()
+    solidcraft_kernel::map_on_threads(items, every_core(), f).into_iter().map(|r| r.ok_or("export worker failed")?).collect()
 }
 
 struct Node {

@@ -1,6 +1,6 @@
 use cad_geom::det::DetMath;
 use cad_values::{Plane, Vec3};
-use solidcraft_doc::drawing::dimension::{Member, ModelEdge, ModelFace, ModelPoint, Silhouette, Status};
+use solidcraft_doc::drawing::dimension::{AngleArm, Member, ModelEdge, ModelFace, ModelPoint, Silhouette, Status};
 use solidcraft_doc::drawing::flat_ref::FlatRef;
 use solidcraft_doc::drawing::measure::{Measured, Reading, SilhouetteSide};
 use solidcraft_geom::Aabb2;
@@ -39,6 +39,11 @@ fn dimension(kind: DimensionKind, offset_mm: f64, text: TextPlace) -> Dimension 
 
 fn edge() -> ModelEdge {
     ModelEdge { body: "B".into(), origin_feature: 1, name: "e".into(), path: Vec::new() }
+}
+
+/// An angle's line: the edge above.
+fn arm() -> AngleArm {
+    edge().into()
 }
 
 fn corner() -> ModelPoint {
@@ -267,7 +272,7 @@ fn a_lines_first_end_is_at_its_first_point_whichever_way_it_runs() {
 /// either side of the angle.
 #[test]
 fn an_angles_first_end_is_on_its_first_line() {
-    let kind = |other_side| DimensionKind::Angle { a: edge(), b: edge(), reading: Reading::Projected, other_side };
+    let kind = |other_side| DimensionKind::Angle { a: arm(), b: arm(), reading: Reading::Projected, other_side };
     let (flat, steep) = ([[0.0, 0.0], [40.0, 0.0]], [[0.0, 0.0], [20.0, 34.0]]);
     let origin = view_at("1:1").to_paper(Vec3::new(0.0, 0.0, 0.0));
     for other_side in [false, true] {
@@ -433,7 +438,7 @@ fn a_line_runs_in_its_dimensions_direction() {
 /// offset from there, on the rays either side of the smaller angle, or with `other_side` the larger.
 #[test]
 fn an_angle_is_drawn_at_the_point_its_lines_meet() {
-    let kind = |other_side| DimensionKind::Angle { a: edge(), b: edge(), reading: Reading::Projected, other_side };
+    let kind = |other_side| DimensionKind::Angle { a: arm(), b: arm(), reading: Reading::Projected, other_side };
     let square = [[10.0, 0.0], [50.0, 0.0], [0.0, 10.0], [0.0, 50.0]];
     let tips = parts(&drawn(kind(false), 20.0, &square, "90", "1:1")).1;
     let mut seen: Vec<(i64, i64)> = tips.iter().map(|t| (t.x.round() as i64, t.y.round() as i64)).collect();
@@ -537,7 +542,7 @@ fn an_angles_arc_and_its_run_on_leave_the_printed_value_clear() {
     let resolved = read(&[[0.0, 0.0], [x, 30.0], [0.0, 0.0], [-x, 30.0]], value);
     let gap = GAP_MM + 0.25 / 2.0; // the default thin stroke's round cap
     for side in [0.0, 1.0, -1.0] {
-        let kind = DimensionKind::Angle { a: edge(), b: edge(), reading: Reading::Projected, other_side: true };
+        let kind = DimensionKind::Angle { a: arm(), b: arm(), reading: Reading::Projected, other_side: true };
         let place = if side == 0.0 { TextPlace::Centred } else { TextPlace::At([side * 40.0, 0.0]) };
         let on = laid(&dimension(kind, 40.0, place), &resolved, &view_at("1:1")).unwrap();
         let (centre, crossed) = text_crossed(&on.group, Vec2::ZERO, rays);
@@ -569,7 +574,7 @@ fn an_angles_arc_and_its_run_on_leave_the_printed_value_clear() {
 /// placed number keeps its place.
 #[test]
 fn a_narrow_angles_number_goes_outside_the_angle() {
-    let angle = || DimensionKind::Angle { a: edge(), b: edge(), reading: Reading::Projected, other_side: false };
+    let angle = || DimensionKind::Angle { a: arm(), b: arm(), reading: Reading::Projected, other_side: false };
     let ten = 10f64.to_radians();
     let end = Vec2::from_angle(ten);
     let wedge = [[0.0, 0.0], [100.0, 0.0], [100.0, 100.0 * ten.det_tan()], [0.0, 0.0]];
@@ -999,7 +1004,7 @@ fn a_text_of_two_lines_stands_clear_of_its_line() {
 fn the_marks_are_found_in_the_font_and_a_missing_glyph_is_reported() {
     let circle = DimensionKind::Radial { edge: edge(), diameter: true };
     let points = [[0.0, 0.0], [6.0, 0.0], [-6.0, 0.0], [6.0, 0.0]];
-    let angle = DimensionKind::Angle { a: edge(), b: edge(), reading: Reading::Projected, other_side: false };
+    let angle = DimensionKind::Angle { a: arm(), b: arm(), reading: Reading::Projected, other_side: false };
     let lines = [[0.0, 0.0], [30.0, 0.0], [0.0, 0.0], [20.0, 20.0]];
     let radius = DimensionKind::Radial { edge: edge(), diameter: false };
     for (kind, points, text) in [(circle.clone(), &points, "\u{d8}12.00"), (angle, &lines, "45.00\u{b0}"), (radius, &points, "R6.00")] {
@@ -1284,7 +1289,7 @@ fn a_radial_and_an_angle_name_their_own_parts() {
     let arrows: Vec<Vec2> = layout.arrows.iter().flat_map(|(tip, dir)| [*tip, *dir]).collect();
     assert!(same_points(&arrows, &[Vec2::new(-m, m), Vec2::new(-s, s)]), "{layout:?}");
 
-    let angle = DimensionKind::Angle { a: edge(), b: edge(), reading: Reading::Projected, other_side: false };
+    let angle = DimensionKind::Angle { a: arm(), b: arm(), reading: Reading::Projected, other_side: false };
     let square = [[10.0, 0.0], [50.0, 0.0], [0.0, 10.0], [0.0, 50.0]];
     let layout = laid(&dimension(angle, 20.0, TextPlace::Centred), &read(&square, "90"), &view_at("1:1")).unwrap().layout;
     let extensions = lines_as(&layout, LineRole::Extension);
@@ -1353,7 +1358,7 @@ fn a_dragged_dimension_lays_out_where_it_was_dragged() {
     }
 
     // An angle and a cone, each with its vertex at the origin.
-    let angle = DimensionKind::Angle { a: edge(), b: edge(), reading: Reading::Projected, other_side: false };
+    let angle = DimensionKind::Angle { a: arm(), b: arm(), reading: Reading::Projected, other_side: false };
     let square = read(&[[10.0, 0.0], [50.0, 0.0], [0.0, 10.0], [0.0, 50.0]], "90");
     let (c, s) = (0.5, 3f64.sqrt() / 2.0);
     let sides = read(&[[0.0, 0.0], [-50.0 * s, -50.0 * c], [0.0, 0.0], [50.0 * s, -50.0 * c]], "120.0Â°");
@@ -1416,7 +1421,7 @@ fn hostile_points_and_offsets_never_panic() {
             length(LinearDirection::Aligned),
             length(LinearDirection::Horizontal),
             length(LinearDirection::Along(Vec2::new(pick(&mut next), pick(&mut next)))),
-            DimensionKind::Angle { a: edge(), b: edge(), reading: Reading::Projected, other_side: next() % 2 == 0 },
+            DimensionKind::Angle { a: arm(), b: arm(), reading: Reading::Projected, other_side: next() % 2 == 0 },
             DimensionKind::Radial { edge: edge(), diameter: next() % 2 == 0 },
             DimensionKind::Chain { points: Vec::new(), direction: LinearDirection::Aligned },
             DimensionKind::Baseline { origin: corner(), targets: Vec::new(), direction: LinearDirection::Horizontal },
