@@ -489,7 +489,6 @@ mod tests {
     #[test]
     fn independent_form_can_be_isolated_and_detached_from_the_panel() {
         let mut h = crate::scenario::Harness::new();
-        h.app.preferences.forms_compact_editor = true;
         h.app.home.open = false;
         h.app.run("solid.box", json!({"length":10,"width":10,"height":2,"body_name":"Support","operation":"new"})).unwrap();
         h.frames(3);

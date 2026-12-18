@@ -1,7 +1,6 @@
 [
   {"note": "Delete edges on a sheet of 2 by 2 quads: a double click on the middle seam selects the whole loop, and the button in the topology section takes out its two edges and three points. The delete is one Undo step."},
   {"call": "ui.resize", "params": {"width": 1280, "height": 1400}},
-  {"call": "ui.prefs", "params": {"forms_compact_editor": true}},
   {"call": "engine.execute", "params": {"command": "form.prototype.create", "params": {"primitive": "plane", "dimensions": [24, 18, 1], "segments": [2, 2, 1], "levels": 1}}},
   {"camera": {"yaw": 0, "pitch": 1.5707963267948966}},
   {"expect": {"query": {"command": "form.prototype.inspect", "path": ["points", 9], "value": null}}},
