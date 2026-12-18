@@ -16728,9 +16728,9 @@ fn hole_on_surface_hit_by(
     (best.unwrap_or(p), false)
 }
 
-/// Whether a copy's start `at` lies on a face of a bore hole `src` itself drilled: the floor of an
-/// earlier copy, or of the hole, under the copy's spot ([`hole_on_surface_in`] found it by going
-/// along the axis through the bore's open mouth).
+/// Whether a copy's start `at` lies on a face of a bore hole `src` itself drilled: the floor, a step
+/// or the tip of an earlier copy, or of the hole, under the copy's spot ([`hole_on_surface_in`]
+/// found it by going along the axis through the bore's open mouth).
 fn starts_on_own_bore(st: &ModelState, src: &Feature, at: Vec3, scope: &[String]) -> bool {
     let prefix = format!("F{}:", src.id);
     st.bodies
@@ -29772,6 +29772,10 @@ fn replay_planned(
             let named = |b: &ModelBody, q: Vec3| (scope.is_empty() || scope.contains(&b.name)).then(|| box_dist(b, q));
             let keys = if placements.iter().any(|p| !p.skipped.is_empty()) { pattern_members::hole_keys(st, src) } else { Vec::new() };
             let mut slot_stride: Option<usize> = None;
+            // Copies over the hole's own bore are probed again in the model before the hole, which
+            // is in the copies' frame only when nothing moved or carried the hole since.
+            let reprobe_own_bore = carried_to.is_none() && carried_frames.is_none();
+            let own_bore_eps = hole_surface_eps(st);
             let mut frame_and_dir = |placement: &PatternPlacement| -> Result<(Mat, Vec3)> {
                 let base = carried_frames
                     .as_ref()
@@ -29838,7 +29842,7 @@ fn replay_planned(
                         // A copy over the mouth of a bore this hole already drilled (a mirror of the
                         // hole and its earlier mirror across the same plane) starts where the hole
                         // started, not on the floor of that bore, so it drills the same bore again.
-                        let at = if moved_spot != at && starts_on_own_bore(st, src, at, hole_scope(src)) {
+                        let at = if reprobe_own_bore && moved_spot.dist(at) > own_bore_eps && starts_on_own_bore(st, src, at, hole_scope(src)) {
                             inputs.before(sources, src).map_or(at, |before| hole_on_surface_in(before, moved_spot, d, hole_scope(src), from_inside))
                         } else {
                             at
