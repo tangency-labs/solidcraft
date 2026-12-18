@@ -1200,6 +1200,75 @@ fn reversed(section: RunOutSection) -> RunOutSection {
     }
 }
 
+/// The run-outs of equal chamfers of convex `edges` (distances `each`) the executives refused,
+/// where every face at the edges' ends is flat: `None` where that is not the case.
+///
+/// Between flat faces, with only convex edges at its ends ([`straight_wedge`]), a convex part's
+/// material beyond a chamfer's plane near its edge is the part within the chamfer's triangle
+/// carried along the edge's line: the half-space the chamfer cuts. So where the chamfer runs on
+/// past an end of its edge into a further flat face (its plane crossing that face), cutting that
+/// prism trims the further face along the plane, the chamfer the faces' planes and its distance
+/// define, which the executives refuse where the rail leaves its face and the blend ends on more
+/// than one face. A plan is made only where each edge's band lies on its own two faces along
+/// its middle ([`band_on_its_faces`]), every face at its ends is flat, and no two edges' sections
+/// come near each other (as [`plan`]).
+///
+/// # Errors
+/// The kernel's errors from the wedges, the topology walks and the bounding box.
+pub fn plan_chamfer_cut(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    each: &[f64],
+) -> Result<Option<Vec<RunOut>>> {
+    if edges.len() != each.len() || edges.is_empty() {
+        return Ok(None);
+    }
+    let size = calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?
+        .size()
+        .length();
+    if !(size > 0.0 && size.is_finite()) {
+        return Ok(None);
+    }
+    let tolerance = (size * 1e-9).max(1e-9);
+    let mut wedges = Vec::new();
+    let mut plans = Vec::new();
+    for (&e, &d) in edges.iter().zip(each) {
+        let Some(w) = straight_wedge(k, b, e, tolerance)? else {
+            return Ok(None);
+        };
+        if w.concave {
+            return Ok(None);
+        }
+        for v in w.vertices {
+            for f in vertex::faces(b, v)? {
+                if plane_normal(k, b, f, tolerance)?.is_none() {
+                    return Ok(None);
+                }
+            }
+        }
+        let Some(p) = one(&w, RunOutKind::Chamfer, d, size, tolerance) else {
+            return Ok(None);
+        };
+        if !band_on_its_faces(k, b, &w, p.reach, tolerance, &[])? {
+            return Ok(None);
+        }
+        wedges.push(w);
+        plans.push(p);
+    }
+    for (i, ((a, pa), &da)) in wedges.iter().zip(&plans).zip(each).enumerate() {
+        for ((c, pc), &dc) in wedges.iter().zip(&plans).zip(each).skip(i + 1) {
+            let apart = line_distance(a.start, a.along, c.start, c.along);
+            if apart <= pa.reach + pc.reach + tolerance
+                && !one_prism([a, c], [da, dc], apart, tolerance)
+            {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(plans))
+}
+
 /// [`plan`], or with `narrow_only` [`plan_past_narrow_ends`].
 fn plan_ending(
     k: &Kernel,
