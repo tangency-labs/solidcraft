@@ -270,11 +270,23 @@ pub struct LoftShape {
     /// otherwise along the section's extrusion drafted by it, outward from its inside when
     /// positive (a body's drafted walls, where the section is its face).
     pub draft: [f64; 2],
+    /// Whether a section loop that is one full circle, after a full circle on a parallel section,
+    /// starts at the angle the circle before starts at (`true`, the default: where a circle was
+    /// drawn from does not twist the walls), or keeps the start it was drawn from (`false`: a
+    /// ruled loft between circles drawn a quarter turn apart is a hyperboloid). Only the plain
+    /// skin moves a circle's start; with connectors or an end angle every start is kept anyway.
+    pub align_circle_seams: bool,
 }
 
 impl Default for LoftShape {
     fn default() -> Self {
-        Self { connectors: Vec::new(), leave: [LoftLeave::default(); 2], continuity: [crate::Continuity::G0; 2], draft: [0.0; 2] }
+        Self {
+            connectors: Vec::new(),
+            leave: [LoftLeave::default(); 2],
+            continuity: [crate::Continuity::G0; 2],
+            draft: [0.0; 2],
+            align_circle_seams: true,
+        }
     }
 }
 

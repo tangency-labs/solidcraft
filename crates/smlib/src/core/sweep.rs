@@ -751,12 +751,17 @@ pub(crate) fn sweep_placed(profile: &[Profile], path: &[Profile], frame: SweepFr
 /// sides are all flat as planar faces (the skin would make each side a B-spline surface, which
 /// nothing downstream takes for the plane it is, solidcraft#13331), and a side whose two lines
 /// are one (sections sharing an edge on their planes' common line, T-156) as no side.
-pub(crate) fn loft(sections: &[Vec<Profile>], degree: u32, cap: bool) -> Result<Body> {
+///
+/// `align_circle_seams` as [`solidcore_ops::sweep::LoftOptions`] takes it: `true` is solidcore's
+/// [`solidcore_ops::sweep::loft`]; `false` keeps each full circle's start as given.
+pub(crate) fn loft(sections: &[Vec<Profile>], degree: u32, cap: bool, align_circle_seams: bool) -> Result<Body> {
     if sections.len() < 2 || sections.len() > MAX_CURVES || !(1..=3).contains(&degree) {
         return Err(Error::Argument);
     }
     let curves: Vec<Vec<solidcore_ops::sweep::Curve>> = sections.iter().map(|s| ops_curves(s)).collect();
-    super::call::ops_as("smlib_loft", &[], sweep_error, || solidcore_ops::sweep::loft(&curves, degree, cap))
+    super::call::ops_as("smlib_loft", &[], sweep_error, || {
+        solidcore_ops::sweep::loft_with(&curves, degree, cap, solidcore_ops::sweep::LoftOptions { align_circle_seams })
+    })
 }
 
 /// `one_loop`: whether the curves, in order, run end to end round one closed loop (within `tol`).
