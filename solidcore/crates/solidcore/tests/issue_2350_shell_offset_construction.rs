@@ -7195,66 +7195,81 @@ fn s3_arrangement_far_from_the_origin_is_the_one_at_the_origin_moved() {
     assert_same_arrangement(&summaries[0], &summaries[1], "thickened parabola");
 }
 
-/// A zigzag sheet of `n` planar faces 20 high starting at `at`: segments 10 long at ±30°, so
-/// each joint turns 60° (#33598's case).
-fn zigzag_sheet(k: &mut Kernel, n: usize, at: solidcore::math::Vec3) -> Brep {
+/// A regular prism of `n` sides 10 long, 20 high, its base polygon centred at `at` with a vertex
+/// on the +x axis: a closed solid of `n + 2` planar faces.
+fn regular_prism(k: &mut Kernel, n: usize, at: solidcore::math::Vec3) -> Brep {
     use solidcore::curve::curve::Curve;
-    use solidcore::math::{Point3, Vec3};
+    use solidcore::math::Vec3;
     use solidcore::primitive::api_curves::create_line_segment;
     use solidcore::sweep::api_brep::create_linear_sweep;
-    let dx = 10.0 * det::cos(30.0_f64.to_radians());
-    let pts: Vec<Point3> = (0..=n)
-        .map(|i| at + Vec3::new(i as f64 * dx, if i % 2 == 1 { 5.0 } else { 0.0 }, 0.0))
+    let step = 2.0 * std::f64::consts::PI / n as f64;
+    // (circumradius of a regular n-gon of side 10)
+    let r = 5.0 / det::sin(step / 2.0);
+    let pts: Vec<_> = (0..=n)
+        .map(|i| {
+            let a = step * (i % n) as f64;
+            at + Vec3::new(r * det::cos(a), r * det::sin(a), 0.0)
+        })
         .collect();
     let curves: Vec<Curve> = pts
         .windows(2)
         .map(|w| Curve::from(create_line_segment(w[0], w[1]).unwrap()))
         .collect();
     let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
-    let mut sheet = create_linear_sweep(k, &refs, Vec3::new(0.0, 0.0, 1.0), 20.0, false).unwrap();
-    sheet.refresh_cached_topology();
-    sheet
+    let mut prism = create_linear_sweep(k, &refs, Vec3::new(0.0, 0.0, 1.0), 20.0, true).unwrap();
+    prism.refresh_cached_topology();
+    prism
 }
 
-/// #33598, the work bound, counted in cancellation polls (no clock): S3 of a 40-face zigzag
-/// thickened (0, 2) far from the origin, at x = 5000, does about the work it does at the
-/// origin. Far away the merges run in one frame where none needs the boolean's temporary shift
-/// (the zigzag is 347 long, so every merge's operand boxes have their center within 174 of the
-/// frame's origin, well inside the threshold of 1000), so they are the same merges as at the
-/// origin, and the only extra work is the frame's one move there and back of the complex, which
-/// polls only while proving the trims of the edges the merges changed, at most once per edge of
-/// the complex: less than the arrangement itself, which polls at least once per merge and per
-/// piece and cell. So the far count is under twice the one at the origin. Without the frame
-/// every one of the ~120 merges moved the whole accumulated complex there and back and proved
-/// its changed trims each time, which grows with the square of the number of faces.
+/// #33598, many merges in the frame: a regular 24-sided prism (sides 10, apothem
+/// 5 / tan(7.5°) = 37.98, 20 high) shelled -2 closed, at the origin and moved by
+/// t = (5000, 0, 0). Its 26 faces and their 26 inward offsets are two nested closed surfaces that
+/// do not meet (the wall 2 is under the apothem and half the height), so the arrangement has
+/// 3 cells (outside, the wall, the cavity) and 2 · 26 = 52 pieces, each face whole. On main each
+/// of the far body's 26 group merges shifted the whole accumulated complex to the origin and
+/// back; here they run in one frame, -(5000, 0, 10) (the box's center: the polygon has vertices
+/// at 0°, 90°, 180° and 270°, so its box is centred on its center), and must give the same
+/// arrangement as at the origin, piece boxes moved back by t.
+///
+/// This checks the result, not the work. The work is not counted here: cancellation polls do
+/// not separate the shifting merges (on main, n = 48 polls 88 276 far and 87 317 at the
+/// origin, 1% apart, though the far arrangement takes twice as long), since the boolean polls
+/// in its own set-up and the temporary shift polls once per merge. The timings are in the PR.
 #[test]
-fn s3_arrangement_far_from_the_origin_does_the_work_done_at_the_origin() {
+fn s3_arrangement_of_many_merges_far_from_the_origin_is_the_one_at_the_origin_moved() {
     use solidcore::math::Vec3;
-    use solidcore::offset::construction::arrangement::{build_arrangement, ArrangementOptions};
+    use solidcore::offset::construction::arrangement::{
+        arrangement_frame, build_arrangement, raw_offset_surface_to_brep, ArrangementOptions,
+    };
     use solidcore::offset::construction::mitres::{
         build_raw_offset_surface, MitreOptions, OffsetSpec,
     };
-    use solidcore::CancelToken;
+    use std::collections::BTreeSet;
 
-    let spec = OffsetSpec::Thicken { d1: 0.0, d2: 2.0 };
-    let mut polls = Vec::new();
-    let mut shapes = Vec::new();
-    for at in [Vec3::ZERO, Vec3::new(5000.0, 0.0, 0.0)] {
+    let spec = OffsetSpec::Shell {
+        thickness: -2.0,
+        open_faces: BTreeSet::new(),
+    };
+    let t = Vec3::new(5000.0, 0.0, 0.0);
+    let mut summaries = Vec::new();
+    for at in [Vec3::ZERO, t] {
         let mut k = Kernel::default();
-        let mut sheet = zigzag_sheet(&mut k, 40, at);
+        let mut prism = regular_prism(&mut k, 24, at);
         let raw =
-            build_raw_offset_surface(&k, &mut sheet, &spec, &MitreOptions::default()).unwrap();
-        let token = CancelToken::after_polls(u64::MAX);
-        k.set_cancel_token(token.clone());
-        let arr = build_arrangement(&mut k, None, &raw, &ArrangementOptions::default()).unwrap();
-        polls.push(token.polls().unwrap());
-        shapes.push((arr.cells.len(), arr.pieces.len()));
+            build_raw_offset_surface(&k, &mut prism, &spec, &MitreOptions::default()).unwrap();
+        let (sigma, _) = raw_offset_surface_to_brep(&mut k, &raw).unwrap();
+        let frame = arrangement_frame(&k, Some(&prism), [&sigma]).unwrap();
+        if at == Vec3::ZERO {
+            assert_eq!(frame, None);
+        } else {
+            let want = -(t + Vec3::new(0.0, 0.0, 10.0));
+            let got = frame.expect("a frame far from the origin");
+            assert!(got.distance(want) <= 1e-6, "{got:?} vs {want:?}");
+        }
+        let arr =
+            build_arrangement(&mut k, Some(&prism), &raw, &ArrangementOptions::default()).unwrap();
+        assert_eq!((arr.cells.len(), arr.pieces.len()), (3, 52), "at {at:?}");
+        summaries.push(arrangement_summary(&k, &arr, &raw, &spec, at));
     }
-    assert_eq!(shapes[0], shapes[1], "the same cells and pieces");
-    assert!(
-        polls[1] < 2 * polls[0],
-        "polls far {} vs at the origin {}",
-        polls[1],
-        polls[0]
-    );
+    assert_same_arrangement(&summaries[0], &summaries[1], "24-sided prism shell");
 }
