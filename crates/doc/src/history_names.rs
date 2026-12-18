@@ -1198,10 +1198,15 @@ pub(crate) fn matches_read(names: &Names, index: usize, name: &str, wanted: Opti
     // which part of the whole face it was.
     // A Split Face's piece role its own name carries tells it apart too, when the piece was split
     // again since (the role is no face around it).
-    let own: Vec<&str> =
-        crate::piece_names::piece_parts(current).map(|(_, around)| around.into_iter().filter(|q| is_piece_role(q)).collect()).unwrap_or_default();
+    let current_parts = crate::piece_names::piece_parts(current);
+    let own: Vec<&str> = current_parts.as_ref().map(|(_, around)| around.iter().copied().filter(|q| is_piece_role(q)).collect()).unwrap_or_default();
     if let Some((stem, around)) = crate::piece_names::piece_parts(name)
-        && (crate::naming::parent_piece(current) == Some(stem) || (current == stem && !around.is_empty() && name.ends_with(']')))
+        && !around.is_empty()
+        && (crate::naming::parent_piece(current) == Some(stem) || (current == stem && name.ends_with(']')))
+        && !crate::piece_names::tie_number_str(name).is_some_and(|want_tie| {
+            crate::piece_names::tie_number_str(current).is_some_and(|cur_tie| cur_tie != want_tie)
+                && current_parts.as_ref().is_some_and(|(cur_stem, cur_around)| *cur_stem == stem && *cur_around == around)
+        })
         && info.is_some_and(|i| {
             around.iter().all(|f| i.bounds.contains(*f) || own.contains(f) || i.bounds.iter().any(|bound| rounds_the_edge(bound, current, f)))
         })

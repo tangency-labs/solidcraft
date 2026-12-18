@@ -1757,18 +1757,33 @@ mod tests {
         assert_eq!(stripe_faces.len(), 2, "expected 2 stripe faces near +Y, side_faces={side_faces:?}");
         let (back_idx, back_name, back_former, back_pt) = back_face.expect("expected 1 unassigned 270-degree back face");
 
-        // Subcase 1: live split-role names (`F2:side:c1#[F4:split:right]#1`, `#2`) keep the
-        // unassigned 270-degree sibling (`#[F4:split:left]`) on the body appearance.
-        for (_, name, _, pt) in &stripe_faces {
-            doc.appearances.faces.push(FaceLook {
-                body: body.name.clone(),
-                point: *pt,
-                look: stripe_look.clone(),
-                name: Some(name.clone()),
-                strict_name: false,
-                certificate: None,
-            });
-        }
+        // Subcase 1: live split-role names (`F2:side:c1#[F4:split:right]#1`, `#2`) keep each
+        // tied piece distinct and keep the unassigned 270-degree sibling (`#[F4:split:left]`)
+        // on the body appearance.
+        doc.appearances.faces.push(FaceLook {
+            body: body.name.clone(),
+            point: stripe_faces[0].3,
+            look: stripe_look.clone(),
+            name: Some(stripe_faces[0].1.clone()),
+            strict_name: false,
+            certificate: None,
+        });
+        let single_colors = doc.face_colors(body);
+        assert_eq!(
+            single_colors,
+            vec![(stripe_faces[0].0, stripe_look.clone())],
+            "assigning only `{}` must not bleed onto tied sibling `{}` or `{back_name}`",
+            stripe_faces[0].1,
+            stripe_faces[1].1,
+        );
+        doc.appearances.faces.push(FaceLook {
+            body: body.name.clone(),
+            point: stripe_faces[1].3,
+            look: stripe_look.clone(),
+            name: Some(stripe_faces[1].1.clone()),
+            strict_name: false,
+            certificate: None,
+        });
         let colors = doc.face_colors(body);
         assert_eq!(colors.len(), 2, "live split-role names must colour only the 2 stripe faces, got {colors:?}");
         assert!(colors.iter().all(|(i, _)| *i != back_idx), "unassigned `{back_name}` must not receive stripe override");
@@ -1853,6 +1868,20 @@ mod tests {
         for &(idx, _, _, _) in &stripe_faces {
             assert!(after_black.iter().any(|(i, l)| *i == idx && l == &stripe_look), "stripe face {idx} must keep #C8CCD0");
         }
+
+        // Control: an appearance assigned to the original unsplit face (`F2:side:c1`, no `#k`
+        // or split role) still reaches all three split pieces.
+        let mut whole_doc = doc.clone();
+        whole_doc.appearances.faces = vec![FaceLook {
+            body: body.name.clone(),
+            point: back_pt,
+            look: stripe_look.clone(),
+            name: Some("F2:side:c1".into()),
+            strict_name: false,
+            certificate: None,
+        }];
+        let whole_colors = whole_doc.face_colors(&numbered_body);
+        assert_eq!(whole_colors.len(), 3, "whole-face override must still cover all 3 split pieces, got {whole_colors:?}");
     }
     mod starter_pack {
         use crate::appearance::Look;
