@@ -175,7 +175,10 @@ pub fn numeric_preview_ready(ctx: &egui::Context) -> bool {
     // window cannot read, so the old text is released only once that window has had a pass at
     // or after the end of the pause: a key typed before then has reached the field (#34244
     // review).
-    if !here && ctx.input_for(edit.viewport, |i| i.time) < deadline {
+    // A window closed or docked before it read its input runs no more passes: one more pause on
+    // this window's clock ends the wait.
+    let lost = ctx.input(|i| i.time) >= deadline + UNIT_PREFIX_PAUSE.as_secs_f64();
+    if !here && !lost && ctx.input_for(edit.viewport, |i| i.time) < deadline {
         ctx.request_repaint_of(edit.viewport);
         ctx.request_repaint_after(UNIT_PREFIX_PAUSE / 10);
         return false;

@@ -29,6 +29,10 @@ pub(crate) struct DialogWindow {
     /// When the system was first asked for the window (egui's clock, in seconds): the card stays
     /// docked until the window exists, and goes back with a reason if it never does.
     opening: Option<f64>,
+    /// When the window was last asked for or found open: a gap of more than [`ASK_GAP_SECONDS`]
+    /// means its design was behind another tab, whose passes do not keep the window, so its
+    /// opening starts again (#34244 review).
+    asked: Option<f64>,
     /// A form field to give the keyboard in the window's next frame: the docked card gives it in
     /// the main window, which does not hold the window's fields.
     focus_next: Option<(egui::Id, usize)>,
@@ -43,6 +47,9 @@ pub(crate) struct DialogWindow {
 
 /// How long the system may take to open the window before the dialog docks back.
 const OPEN_SECONDS: f64 = 2.0;
+
+/// A pause in asking for the window longer than this is a showing that was suspended.
+const ASK_GAP_SECONDS: f64 = 0.5;
 
 /// What was pressed in the native window this frame. That window has its own keyboard, so the
 /// dialog's Enter and Esc handling, which reads the main window's, also takes these.
@@ -240,11 +247,16 @@ enum Opening {
 #[cfg(not(target_arch = "wasm32"))]
 fn opens(window: &mut DialogWindow, ctx: &egui::Context, title: &str, size: Option<egui::Vec2>) -> Opening {
     let id = viewport();
+    let now = ctx.input(|i| i.time);
+    if window.asked.is_some_and(|at| now - at > ASK_GAP_SECONDS) {
+        window.opening = None;
+        window.placed = false;
+    }
+    window.asked = Some(now);
     if crate::ui_kit::panel_runtime::has_os_window(ctx, id) {
         window.opening = None;
         return Opening::Open;
     }
-    let now = ctx.input(|i| i.time);
     if now - *window.opening.get_or_insert(now) >= OPEN_SECONDS {
         return Opening::Failed;
     }
@@ -621,6 +633,16 @@ mod tests {
 
     fn press(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
         egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    /// The card is drawn in the window's own viewport, never in the main window's (#34244
+    /// review): a host that drew it embedded in the main window would still set the popped state
+    /// the scenario tests check, so this checks the viewport the card's closure runs in.
+    #[test]
+    fn the_card_draws_in_the_windows_own_viewport() {
+        let (drawn_in, _) = in_window(&host(), &[], &Chords::default(), &mut DialogWindow::default(), |ctx| (Some(ctx.viewport_id()), None));
+        assert_eq!(drawn_in, Some(viewport()));
+        assert_ne!(drawn_in, Some(egui::ViewportId::ROOT));
     }
 
     /// A pass discarded for a wider label (#34244 review) is followed by another: the card is drawn

@@ -8139,8 +8139,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             let offset = crate::frame::dock_offset_of(ctx, drag_key, d.opened);
             bar_drop(app, ctx, (dock_key, drag_key), drag_bounds, rect.translate(by), offset, docked - edge);
         }
-        // OK and Cancel in the view's corner do what the dialog's own do (#6709).
-        if app.issue_report.draft.is_none() {
+        // OK and Cancel in the view's corner do what the dialog's own do (#6709), and wait for a
+        // modal card's answer as the detached form's do (#34244 review).
+        if app.issue_report.draft.is_none() && !(own_window && crate::ui_kit::Container::modal_input_blocked_here_or_root(ctx)) {
             match corner {
                 Some(crate::ui_kit::Action::Ok) if ok_enabled => {
                     ok = true;

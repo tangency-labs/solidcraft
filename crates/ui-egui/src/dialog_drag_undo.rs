@@ -165,6 +165,7 @@ pub(crate) fn typed(ctx: &egui::Context) -> bool {
     ctx.input(|i| {
         i.events.iter().any(|e| {
             matches!(e, egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Cut)
+                || matches!(e, egui::Event::Ime(egui::ImeEvent::Commit(text)) if !text.is_empty())
                 || matches!(e, egui::Event::Key { key: egui::Key::Backspace | egui::Key::Delete, pressed: true, .. })
         })
     })

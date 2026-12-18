@@ -512,6 +512,8 @@ impl Shared {
                 self.by_window.remove(&window.id());
             }
             viewport.state = None;
+            // Input held for the old window's next pass is not the new window's.
+            viewport.held.clear();
             // Until the window is made again it has no scale, so no caller takes it for open.
             viewport.info.native_pixels_per_point = None;
         }
@@ -637,6 +639,8 @@ impl Shared {
                         self.by_window.remove(&window.id());
                     }
                     viewport.state = None;
+                    // Input held for the old window's next pass is not the new window's.
+                    viewport.held.clear();
                     // No window, no scale: a stale one would read as an open window (#34244 review).
                     viewport.info.native_pixels_per_point = None;
                     if let Err(error) = pollster::block_on(self.painter.set_window(ids.this, None)) {
