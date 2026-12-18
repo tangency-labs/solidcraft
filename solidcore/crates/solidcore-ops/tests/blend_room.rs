@@ -1754,9 +1754,10 @@ fn a_swallowed_chain_asked_with_swept_turns_is_not_built_as_the_mitre() {
 ///   from each, trimmed at the floor's plane `s` along from where it leaves the top (where the
 ///   arc has dropped `h`): the same `r s - S(s)` above the arc up to there, and the strip
 ///   `(r - s) h` from there to the side, between the floor's plane and the top.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn step_round_taken(r: f64, h: f64, keep: bool) -> f64 {
     let s = (r * r - (r - h) * (r - h)).sqrt();
-    let area = |u: f64| 0.5 * (u * (r * r - u * u).sqrt() + r * r * det::asin(u / r));
+    let area = |u: f64| 0.5 * (u * (r * r - u * u).sqrt() + r * r * (u / r).asin());
     let corner = r * s - area(s);
     if keep {
         corner
