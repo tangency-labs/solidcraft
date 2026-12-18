@@ -500,9 +500,10 @@ struct SessionObjects<'target> {
     /// target's faces before filleting, which the clean-up reads to leave the target's own
     /// faces, and which are removed when filleting ends.
     cleanup_face_marks: Vec<AttributeHandle>,
-    /// Not upstream (#2784): the last faces-outlast check found a blend's band reaching another
-    /// blended edge of a curved face ([`SessionObjects::bands_reach_blended_edges`]).
-    bands_reached_curved: bool,
+    /// Not upstream (#2784): the curved face on which the last faces-outlast check found a
+    /// blend's band reaching another blended edge
+    /// ([`SessionObjects::bands_reach_blended_edges`]).
+    reached_curved_face: Option<FaceId>,
     /// WR-661: the target's boundary (lamina edges) and faces before filleting, which an
     /// open result must keep to be kept ([`finish::OpenInput`]).
     open_input: finish::OpenInput,
@@ -2253,7 +2254,7 @@ impl<'target> FilletSession<'target> {
                 merge_attributes: None,
                 cleanup_kept: None,
                 cleanup_face_marks: Vec::new(),
-                bands_reached_curved: false,
+                reached_curved_face: None,
                 open_input: finish::OpenInput::default(),
                 vertices_before: BTreeSet::new(),
                 extended_surfaces: BTreeMap::new(),
@@ -6015,7 +6016,7 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
     }
 
     fn creation_bands_reached_curved_face(&self) -> bool {
-        self.bands_reached_curved
+        self.reached_curved_face.is_some()
     }
     fn creation_bands_meet(
         &mut self,
@@ -8008,7 +8009,7 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
     fn geometry_faces_outlast(&mut self, k: &mut Kernel, solvers: &[FilletObject]) -> Result<bool> {
         use crate::blend::fillet_geom::p1::FilletGeomType;
         use crate::topology::{edgeuse::p1 as eu, loopuse};
-        self.bands_reached_curved = false;
+        self.reached_curved_face = None;
         // Each face and blended edge whose blend's rail on that face is a point, and
         // whether that blend's cross section meets the face tangentially.
         let mut point_rails: Vec<(FaceId, EdgeId, bool)> = Vec::new();
@@ -8094,9 +8095,8 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
         }
         // Not the fork's (#2784): a band that reaches another blended edge of its face
         // takes the face whole, whatever the face's kind
-        let reached = self.bands_reach_blended_edges(k, solvers)?;
-        self.bands_reached_curved = reached;
-        Ok(!reached)
+        self.reached_curved_face = self.bands_reach_blended_edges(k, solvers)?;
+        Ok(self.reached_curved_face.is_none())
     }
     fn geometry_ease_set_back_sections(
         &mut self,
@@ -8934,8 +8934,8 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
 }
 
 impl SessionObjects<'_> {
-    /// Not the fork's (#2784): whether a blend's band reaches across a curved face it rolls on
-    /// to another blended edge of that face that shares no vertex with its own (the two rims of
+    /// Not the fork's (#2784): the first curved face across which a blend that rolls on it
+    /// reaches another blended edge of that face that shares no vertex with its own (the two rims of
     /// a disc no higher than the blends). The band check (`BandsClearOtherRails`) drops a
     /// sample of a rail that lies off the face, so a rail on the far edge or past it, with
     /// each band taking the whole face, went on to a build that failed. The middle of the
@@ -8950,7 +8950,7 @@ impl SessionObjects<'_> {
         &mut self,
         k: &mut Kernel,
         solvers: &[FilletObject],
-    ) -> Result<bool> {
+    ) -> Result<Option<FaceId>> {
         let (rails, edges, _rolled_off, tol) = band_rails(self, k, solvers)?;
         let mut edge_curves = Vec::new();
         for &(e, _) in &edges {
@@ -8998,24 +8998,41 @@ impl SessionObjects<'_> {
                     if !rails_b.iter().any(|(f, _, _)| f == face) {
                         continue;
                     }
-                    let on_b = drop_onto_edge(k, curve_eb, ivl_eb, p)?;
-                    if !on_b.success {
-                        continue;
-                    }
-                    let e_b = curve_eb.evaluate_point(k, on_b.parameter)?;
-                    // past edge `b` seen from edge `a`: `e_b` on the way from `e_a` to `p`
-                    let beyond =
-                        (p - e_b).length() + (e_b - e_a).length() <= (p - e_a).length() + tol;
-                    if (p - e_b).length() <= tol
-                        || (beyond && sample_off_face(k, self.target, *face, p)?)
-                    {
-                        return Ok(true);
+                    if reaches_edge(k, self.target, *face, (e_a, p), (curve_eb, ivl_eb), tol)? {
+                        return Ok(Some(*face));
                     }
                 }
             }
         }
-        Ok(false)
+        Ok(None)
     }
+}
+
+/// Not the fork's (#2784): whether a band of `face` from the point `from` of its own edge to the
+/// point `to` of its rail reaches the face's other edge on `curve` over `interval`: `to` lies on
+/// that edge, or off the face past it, seen from `from` (the other edge's closest point on the
+/// way), both within `tol`.
+///
+/// # Errors
+/// Those of the drop, the evaluation and the face's classification.
+fn reaches_edge(
+    k: &Kernel,
+    target: &mut Brep,
+    face: FaceId,
+    (from, to): (crate::math::Point3, crate::math::Point3),
+    (curve, interval): (
+        &crate::curve::curve::Curve,
+        &crate::geom::extent1d::Extent1d,
+    ),
+    tol: f64,
+) -> Result<bool> {
+    let on = drop_onto_edge(k, curve, interval, to)?;
+    if !on.success {
+        return Ok(false);
+    }
+    let edge = curve.evaluate_point(k, on.parameter)?;
+    let past = to.distance(edge) + edge.distance(from) <= to.distance(from) + tol;
+    Ok(to.distance(edge) <= tol || (past && sample_off_face(k, target, face, to)?))
 }
 
 /// A sample of the band check whose foot on a band's run is an end of the band's own edge

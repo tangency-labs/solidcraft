@@ -39,7 +39,7 @@ use crate::blend::fillet_executive::p3::FaceFit;
 use crate::blend::fillet_executive::session::ball_regular::{
     ball_section_at, ops_of, rolls_a_ball, set_ball_radius,
 };
-use crate::blend::fillet_executive::session::SolverObject;
+use crate::blend::fillet_executive::session::{reaches_edge, SolverObject};
 use crate::blend::fillet_executive::FitKind;
 use crate::blend::fillet_geom::p1::FilletBrep;
 use crate::blend::fillet_solver::p1::{
@@ -1661,11 +1661,13 @@ fn rolls_through(
 /// Both solvers' radii are their own again after. Not the fork's (#21345): the least of that
 /// and the radius at which the two rails, run on past an end of either edge, meet on the
 /// face's boundary there, which the stations along the edge do not reach, on an edge that none
-/// of the call's `blended` edges is.
+/// of the call's `blended` edges is. Not the fork's (#2784): on a curved face, a rail on the
+/// other blended edge or past it is in that edge's band at any radius ([`reaches_edge`]); no ball
+/// of the other blend touches the face there.
 ///
 /// # Errors
 ///
-/// Those of the section solves, [`ball_through`] and the evaluations; `SM_ERR_NULL_POINTER` without an offset
+/// Those of the section solves, [`ball_through`], [`reaches_edge`] and the evaluations; `SM_ERR_NULL_POINTER` without an offset
 /// surface the fit reads ([`SolverFailure::OffsetSurfaceMissing`]).
 pub fn bands_meet_at(
     k: &Kernel,
@@ -1711,6 +1713,26 @@ pub fn bands_meet_at(
     } else {
         SrfIndex::Second
     };
+    // Not the fork's (#2784): the other blended edge, on a curved face the two share. A rail on
+    // that edge (the face's surface ends there, so a rail past it is read at it) or past it is
+    // inside the other band, but the ball through it has no radius: it starts on the other
+    // face, where the sign of `ball_touching`'s `h` at zero is a rounding's.
+    let tol = this.base().approx_tol_3d;
+    let planar = this
+        .base()
+        .surface(mine)?
+        .is_some_and(|s| matches!(s.surface.base_surface().kind(), SurfaceKind::Plane(_)));
+    let far_edge = match other.base().edgeuse(theirs)? {
+        Some(other_use) if !planar => {
+            let e = eu::edge(target, other_use)?.ok_or_else(|| edgeuse_without_edge(other_use))?;
+            let far = edge::evaluation_curve(target, e)?
+                .ok_or_else(|| edge_without_curve(e))?
+                .clone();
+            let far_ivl = edge::interval(target, e)?;
+            eu::face(target, other_use)?.map(|face| (face, far, far_ivl))
+        }
+        _ => None,
+    };
     // g at the edge's t, both balls of radius rho (BIG where no point of the rail is in reach)
     let g = |target: &mut Brep,
              this: &mut SolverObject,
@@ -1741,7 +1763,13 @@ pub fn bands_meet_at(
                 .surface
                 .base_surface()
                 .evaluate_point(k, pnt.uv_pos(side))?;
-            let through = ball_through(k, target, other, theirs, q, rho, None)?;
+            let mut through = ball_through(k, target, other, theirs, q, rho, None)?;
+            if let (None, Some((face, far, far_ivl))) = (through, far_edge.as_ref()) {
+                let from = curve.evaluate_point(k, t)?;
+                if reaches_edge(k, target, *face, (from, q), (far, far_ivl), tol)? {
+                    through = Some((0.0, 0.0));
+                }
+            }
             Ok((Some(pnt), through))
         })();
         let _ = set_ball_radius(this, own);

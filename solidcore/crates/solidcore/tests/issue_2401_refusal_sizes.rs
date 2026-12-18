@@ -34,7 +34,7 @@ use solidcore::kernel::UpstreamFixes;
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
 use solidcore::math::det;
 use solidcore::math::{Point3, PI};
-use solidcore::primitive::api_primitives::{create_box, create_cylinder};
+use solidcore::primitive::api_primitives::{create_box, create_cone, create_cylinder};
 use solidcore::query::api_queries::edge_closest_point;
 use solidcore::topology::brep::p1::regions;
 use solidcore::topology::brep::validation::{check_brep, CheckLevel};
@@ -401,15 +401,15 @@ fn a_chamfer_the_trim_keeps_nothing_of_names_where_it_stays_on_its_faces() {
 
 // ---- a curved face taken whole (#2784) ------------------------------------------------
 
-/// A disc 10 across and 1 high, its top and bottom rims blended by `d` (`xsect` 1 a round,
-/// 0 a chamfer): each band takes `d` off the side, so past half its height the two bands
-/// overlap, and from its height on each takes the whole side.
-fn disc_rims(k: &mut Kernel, d: f64, xsect: u32) -> solidcore::Result<()> {
-    let mut b = create_cylinder(k, Point3::ZERO, 5.0, 1.0).unwrap();
+/// A disc 10 across and 1 high standing on `z`, its top and bottom rims blended by `d`
+/// (`xsect` 1 a round, 0 a chamfer): each band takes `d` off the side, so past half its height
+/// the two bands overlap, and from its height on each takes the whole side.
+fn disc_rims(k: &mut Kernel, z: f64, d: f64, xsect: u32) -> solidcore::Result<()> {
+    let mut b = create_cylinder(k, Point3::new(0.0, 0.0, z), 5.0, 1.0).unwrap();
     blend(
         k,
         &mut b,
-        &[Point3::new(-5.0, 0.0, 0.0), Point3::new(-5.0, 0.0, 1.0)],
+        &[Point3::new(-5.0, 0.0, z), Point3::new(-5.0, 0.0, z + 1.0)],
         d,
         xsect,
     )
@@ -419,21 +419,46 @@ fn disc_rims(k: &mut Kernel, d: f64, xsect: u32) -> solidcore::Result<()> {
 /// failed inside it (`not a closed solid`). Past half the height they are refused as bands that
 /// overlap, naming half the height (where the bands meet), for a round as for a chamfer, on
 /// both sides of the height (0.99999 puts each rail within the face's tolerance of the other
-/// rim).
+/// rim), and wherever the disc stands: past the height a rail is read on the other rim, where
+/// the rounding of the disc's place used to decide whether the bands met.
 #[test]
 fn rims_taking_a_disc_s_whole_side_are_refused_with_a_size() {
     for xsect in [1, 0] {
-        for d in [0.75, 0.999_99, 1.0, 1.5, 4.0] {
-            let mut k = kernel();
-            let (reason, fit, kind) = refusal(disc_rims(&mut k, d, xsect));
-            assert_eq!(
-                reason,
-                Some(NoRoomReason::BandsOverlap),
-                "xsect {xsect}, d {d}"
-            );
-            assert_eq!(kind, FitKind::Radius, "xsect {xsect}, d {d}");
-            assert!((fit - 0.5).abs() <= 1e-9, "xsect {xsect}, d {d}: fit {fit}");
+        for z in [0.0, 0.1, -3.7] {
+            for d in [0.75, 0.999_99, 1.0, 1.5, 4.0] {
+                let mut k = kernel();
+                let at = format!("xsect {xsect}, z {z}, d {d}");
+                let (reason, fit, kind) = refusal(disc_rims(&mut k, z, d, xsect));
+                assert_eq!(reason, Some(NoRoomReason::BandsOverlap), "{at}");
+                assert_eq!(kind, FitKind::Radius, "{at}");
+                assert!((fit - 0.5).abs() <= 1e-9, "{at}: fit {fit}");
+            }
         }
+    }
+}
+
+/// The same on other curved faces between two parallel planes 1 apart: a cone's side (45 degrees),
+/// and a bore's wall, which the ball rolls on from outside. The ball that touches both planes
+/// and the face is the one whose two bands meet, so its radius is half the distance whatever
+/// the face's slope (on the cone, `r / tan(22.5) + r / tan(67.5) = sqrt(2)`, its slant).
+#[test]
+fn rims_taking_a_cone_s_or_a_bore_s_whole_side_are_refused_with_a_size() {
+    for d in [0.75, 1.0, 1.5] {
+        let mut k = kernel();
+        let mut cone = create_cone(&mut k, Point3::new(0.0, 0.0, 0.1), 5.0, 4.0, 1.0).unwrap();
+        let rims = [Point3::new(-5.0, 0.0, 0.1), Point3::new(-4.0, 0.0, 1.1)];
+        let (_, fit, kind) = refusal(blend(&mut k, &mut cone, &rims, d, 1));
+        assert_eq!(kind, FitKind::Radius, "cone, d {d}");
+        assert!((fit - 0.5).abs() <= 1e-9, "cone, d {d}: fit {fit}");
+
+        let mut k = kernel();
+        let plate = create_box(&mut k, Point3::new(-10.0, -10.0, 0.1), 20.0, 20.0, 1.0).unwrap();
+        let tool = create_cylinder(&mut k, Point3::new(0.0, 0.0, -1.0), 3.0, 4.0).unwrap();
+        let mut bored = boolean_difference(&mut k, plate, tool).unwrap();
+        let rims = [Point3::new(-3.0, 0.0, 0.1), Point3::new(-3.0, 0.0, 1.1)];
+        let (_, fit, kind) = refusal(blend(&mut k, &mut bored, &rims, d, 1));
+        assert_eq!(kind, FitKind::Radius, "bore, d {d}");
+        assert!((fit - 0.5).abs() <= 1e-9, "bore, d {d}: fit {fit}");
     }
 }
 
