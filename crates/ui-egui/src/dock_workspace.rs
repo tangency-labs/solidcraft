@@ -1190,7 +1190,7 @@ impl Longest {
 /// Where a design's job runs: on a worker to its end, or here a slice at a time (a page in the
 /// browser gives Rust no thread of its own). The job is the same.
 enum DesignJob {
-    Here(solidcraft_engine::io::LiveDesign),
+    Here(Box<solidcraft_engine::io::LiveDesign>),
     Worker {
         cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
         done: std::sync::mpsc::Receiver<(Option<Result<Vec<u8>, String>>, solidcraft_engine::io::BodyEncodings, Longest)>,
@@ -1255,7 +1255,7 @@ impl DesignWriting {
         match started {
             Ok(()) => (writing(DesignJob::Worker { cancel, done }), None),
             Err(_) => match take(&slot) {
-                Some(job) => (writing(DesignJob::Here(job)), None),
+                Some(job) => (writing(DesignJob::Here(Box::new(job))), None),
                 None => (writing(DesignJob::Stopped), None),
             },
         }
@@ -1265,7 +1265,7 @@ impl DesignWriting {
     /// here at once, its encodings returned.
     fn cancel(&mut self) -> Option<solidcraft_engine::io::BodyEncodings> {
         match std::mem::replace(&mut self.job, DesignJob::Stopped) {
-            DesignJob::Here(job) => Some(job.into_encodings()),
+            DesignJob::Here(job) => Some((*job).into_encodings()),
             DesignJob::Worker { cancel, done } => {
                 cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                 self.job = DesignJob::Worker { cancel, done };
@@ -1297,7 +1297,7 @@ fn deliver_design(app: &mut SolveApp) {
                 match bytes {
                     Some(bytes) => {
                         let DesignJob::Here(job) = std::mem::replace(&mut writing.job, DesignJob::Stopped) else { return };
-                        ended = Some((Some(bytes), Some(job.into_encodings())));
+                        ended = Some((Some(bytes), Some((*job).into_encodings())));
                     }
                     None => {
                         if let Some(ctx) = &ctx {

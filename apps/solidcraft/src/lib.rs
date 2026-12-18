@@ -2446,7 +2446,8 @@ pub fn run() -> eframe::Result {
         eframe::egui_wgpu::WgpuSetup::CreateNew(setup) => setup.instance_descriptor.backends,
         _ => eframe::wgpu::Backends::all(),
     };
-    let custom_titlebar = !docked && CUSTOM_TITLEBAR && app_titlebar_wanted() && !startup::system_title_bar(cfg!(target_os = "windows"), started, own_runner);
+    let custom_titlebar =
+        !docked && CUSTOM_TITLEBAR && app_titlebar_wanted() && !startup::system_title_bar(cfg!(target_os = "windows"), started, own_runner);
     solidcraft_engine::crash::phase("window");
     // A guest opens the device the window would (`WgpuSetupCreateNew::device_descriptor`).
     let guest_device = match &wgpu_options.wgpu_setup {
