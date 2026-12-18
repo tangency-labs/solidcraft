@@ -4341,3 +4341,165 @@ fn snapped_move_drags_follow_length_decimals_and_free_drag_keeps_precision() {
     assert_eq!(y.as_str(), crate::length_input::model(&app.session.doc, delta.y));
     assert_eq!(z.as_str(), crate::length_input::model(&app.session.doc, delta.z));
 }
+
+#[test]
+fn move_projection_plane_and_view_disc_keep_copy_target_through_reversal() {
+    // At the centre of a top view the XY patch and the view disc permit the
+    // same displacement. End on the opposite side of the press, not at the
+    // sum of both legs, and keep the original body or component untouched.
+    for (components, handle) in [(false, "xy"), (true, "ball")] {
+        let (mut h, occurrence) = click_cube_in_move(components, true);
+        let centre = Vec3::new(10.0, 10.0, 10.0);
+        h.app.cam.target = centre;
+        h.app.cam.distance = 200.0;
+        h.frames(4);
+        let camera = h.app.cam;
+        let before = h.app.session.doc.to_json();
+        let initial = triad(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        assert!(initial.center.dist(centre) < 1e-6);
+        let path = [[0, 0, 0], [20, 10, 0], [-10, -20, 0]].map(|by| h.at(&json!({"gizmo":handle,"by":by})).unwrap());
+        h.step(&json!({"drag":path,"steps":12})).unwrap();
+        for _ in 0..3 {
+            h.frames(1);
+            let d = h.app.dialog.as_ref().unwrap();
+            let p = params(&h.app, d).unwrap();
+            assert_eq!(p["copy"], json!(true));
+            if components {
+                assert_eq!(p["occurrences"], json!([[occurrence]]));
+            } else {
+                assert!(p.get("occurrences").is_none());
+                assert_eq!(p["bodies"].as_array().unwrap().len(), 1);
+            }
+            let expected = centre + Vec3::new(-10.0, -20.0, 0.0);
+            let current = triad(&h.app, d).unwrap();
+            assert!(current.center.dist(expected) < 1e-6, "{handle}: {:?}, {p}", current.center);
+            assert!(apply_point(&transform(&h.app, &p).unwrap(), centre).dist(expected) < 1e-6);
+            assert_eq!(h.app.cam, camera);
+            assert_eq!(h.app.session.doc.to_json(), before);
+        }
+    }
+}
+
+#[test]
+fn move_projection_planes_require_both_axes_and_a_nonsingular_view() {
+    use crate::gizmo::{Handle, Triad, plane_patch, supports};
+    let mut h = translated_box();
+    h.app.cam.target = Vec3::ZERO;
+    h.frames(3);
+    for (direction, visible) in [(Vec3::new(0.0, 1.0, 0.8), true), (Vec3::Y, false), (Vec3::new(0.0, 1.0, -0.8), true)] {
+        h.app.cam = h.app.cam.looking_from(direction);
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let mut t = Triad::world(Vec3::ZERO, true, false);
+        assert_eq!(supports(&proj, &t, Handle::Plane(2)), visible, "{direction:?}");
+        assert!(!supports(&proj, &t, Handle::Ring(2)));
+        if visible {
+            // With the view direction in YZ, the projected X and Y axes
+            // are orthogonal. Every corner stays in their positive quadrant.
+            let origin = proj.to_screen(t.center).unwrap();
+            let patch = plane_patch(&proj, &t, 2).unwrap();
+            assert_eq!(patch.len(), 4);
+            for axis in [Vec3::X, Vec3::Y] {
+                let positive = proj.to_screen(t.center + axis).unwrap() - origin;
+                assert!(patch.iter().all(|corner| (*corner - origin).dot(positive) > 0.0), "{direction:?}: {patch:?}");
+            }
+        }
+        t.axes[1] = false;
+        assert!(!supports(&proj, &t, Handle::Plane(2)));
+    }
+}
+
+#[test]
+fn move_projection_world_turn_order_and_picked_pivot_survive_point_to_point() {
+    use crate::gizmo::Handle;
+    use solidcraft_ui_intent::manipulation::Candidate;
+    let quarter = std::f64::consts::FRAC_PI_2;
+    // Right-handed turns. X stays X under the first X turn, then becomes
+    // -Z under Y. In reverse order it first becomes -Z, then +Y under X.
+    for (order, expected) in [([0, 1], -Vec3::Z), ([1, 0], Vec3::Y)] {
+        let (mut h, _) = turning_box();
+        let pivot = Vec3::new(20.0, 0.0, 0.0);
+        let d = h.app.dialog.as_mut().unwrap();
+        d.kind = kind(FREE, &h.app.session.doc);
+        d.inputs = inputs(FREE);
+        d.inputs[0].items = vec![Sel::Body { name: "Body1".into() }];
+        d.inputs[1].items = vec![Sel::Vertex { body: "Body1".into(), point: pivot }];
+        d.extra.insert("copy".into(), json!(true));
+        for axis in order {
+            let t = triad(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+            assert!(t.center.dist(pivot) < 1e-6);
+            let grip = Drag { handle: Handle::Ring(axis), change: Change::Rotate { axis, angle: quarter }, started: true, done: true };
+            crate::move_session::drag(&mut h.app, &t, grip, Candidate::Turn(quarter), [t.frame[axis], Vec3::ZERO]).unwrap();
+        }
+        let mut d = h.app.dialog.take().unwrap();
+        for point_mode in [false, true] {
+            if point_mode {
+                switch_type(&h.app, &mut d, POINT_TO_POINT);
+            }
+            let p = params(&h.app, &d).unwrap();
+            assert_eq!(p["copy"], json!(true));
+            let m = transform(&h.app, &p).unwrap();
+            assert!(apply_point(&m, pivot).dist(pivot) < 1e-6, "{order:?}: {p}");
+            assert!(apply_point(&m, pivot + Vec3::X).dist(pivot + expected) < 1e-6, "{order:?}: {p}");
+        }
+    }
+}
+
+#[test]
+fn move_projection_atomic_pair_cancel_and_retry_keep_the_original_expressions() {
+    use crate::{
+        gizmo::{Change, Drag, Handle},
+        move_session as edit,
+    };
+    use solidcraft_ui_intent::manipulation::{Candidate, Frame, Motion};
+    let (mut h, _) = turning_box();
+    let d = h.app.dialog.as_mut().unwrap();
+    d.kind = kind(FREE, &h.app.session.doc);
+    d.inputs = inputs(FREE);
+    d.inputs[0].items = vec![Sel::Body { name: "Body1".into() }];
+    d.extra.insert("copy".into(), json!(true));
+    let Kind::Move { x, y, z, .. } = &mut d.kind else { panic!() };
+    *x = "1 mm + 1 mm".into();
+    *y = "3 mm".into();
+    *z = "20 mm / 2".into();
+    let d = h.app.dialog.as_ref().unwrap();
+    let t = triad(&h.app, d).unwrap();
+    let basis = [Vec3::X, Vec3::Y];
+    let handle = Handle::Plane(2);
+    let (set, _, initial) = edit::controls(&h.app, d, &t, handle, basis).unwrap();
+    assert_eq!(initial, Candidate::Translate([2., 3.]));
+    assert_eq!(set.operations[0].datum.frame, Frame::World);
+    let Motion::Translate { offsets, .. } = &set.operations[0].motion else { panic!() };
+    assert_eq!(offsets.each_ref().map(|id| id.as_str()), ["tool/x_distance", "tool/y_distance"]);
+    let mut restricted = t;
+    restricted.axes[0] = false;
+    assert!(edit::controls(&h.app, d, &restricted, handle, basis).is_none());
+    assert!(edit::controls(&h.app, d, &restricted, Handle::Ball, basis).is_none());
+    let (view, _, zero) = edit::controls(&h.app, d, &t, Handle::Ball, basis).unwrap();
+    assert_eq!(view.operations[0].datum.frame, Frame::View);
+    assert_eq!(zero, Candidate::Translate([0., 0.]));
+    let live = Drag { handle, change: Change::Translate(Vec3::new(4., 5., 0.)), started: true, done: false };
+    let value = Candidate::Translate([6., 8.]);
+    edit::drag(&mut h.app, &t, live, value, basis).unwrap();
+    assert!(!edit::can_apply(&h.app, h.app.dialog.as_ref().unwrap()));
+    edit::cancel(&mut h.app);
+    let d = h.app.dialog.as_ref().unwrap();
+    let Kind::Move { x, y, z, .. } = &d.kind else { panic!() };
+    assert_eq!((x.as_str(), y.as_str(), z.as_str()), ("1 mm + 1 mm", "3 mm", "20 mm / 2"));
+    assert!(copies(d));
+    assert!(edit::can_apply(&h.app, d));
+    assert!(edit::drag(&mut h.app, &t, Drag { started: false, done: true, ..live }, value, basis).is_err());
+    edit::drag(&mut h.app, &t, live, value, basis).unwrap();
+    let bad = Candidate::Translate([f64::NAN, 9.]);
+    assert!(edit::drag(&mut h.app, &t, Drag { started: false, done: true, ..live }, bad, basis).is_err());
+    let d = h.app.dialog.as_ref().unwrap();
+    let Kind::Move { x, y, .. } = &d.kind else { panic!() };
+    assert_eq!((x.as_str(), y.as_str()), ("1 mm + 1 mm", "3 mm"));
+    assert!(edit::can_apply(&h.app, d));
+    edit::drag(&mut h.app, &t, Drag { done: true, ..live }, value, basis).unwrap();
+    let d = h.app.dialog.as_ref().unwrap();
+    let Kind::Move { x, y, z, .. } = &d.kind else { panic!() };
+    assert_eq!([len(&h.app, x).unwrap(), len(&h.app, y).unwrap()], [6., 8.]);
+    assert_eq!(z, "20 mm / 2");
+    assert!(copies(d));
+    assert!(edit::can_apply(&h.app, d));
+}

@@ -7833,7 +7833,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         accept: (!ok_label.is_empty()).then_some(ok_label),
         cancel: close_label,
         secondary: (if weld { Some("ui.weld.new_bead") } else { repeatable.then_some("Apply") }).map(SecondaryAction::ApplyAndContinue),
-        valid: valid && crate::extrude_session::can_apply(app, &d),
+        valid: valid && crate::extrude_session::can_apply(app, &d) && crate::move_session::can_apply(app, &d),
         applying: app.applying.is_some(),
     };
     let ok_enabled = actions.can_accept();
@@ -8115,6 +8115,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         && !moved_on
         && enter_applies
         && crate::extrude_session::can_apply(app, &d)
+        && crate::move_session::can_apply(app, &d)
         && app.applying.is_none()
         && (enter || canvas_enter || (enter_free && nothing_focused) || confirm)
     {
@@ -8181,7 +8182,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         crate::preview::decide_mirror_operation(app, &mut d);
     }
     // A window still choosing its operation applies once its check is in (#6901).
-    let ready = crate::extrude_session::can_apply(app, &d);
+    let ready = crate::extrude_session::can_apply(app, &d) && crate::move_session::can_apply(app, &d);
     let ok = crate::op_auto::hold_ok(&mut d, ok && ready, &mut apply_again, cancel);
     if ready && ok && !cancel && app.applying.is_none() {
         d.repeat_after_apply = apply_again;

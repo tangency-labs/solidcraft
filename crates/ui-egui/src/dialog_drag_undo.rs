@@ -85,6 +85,13 @@ pub(crate) struct DragUndo {
 }
 
 impl DragUndo {
+    /// A captured handle was rolled back. Do not keep a no-op undo step
+    /// when the pointer comes up, or discard earlier successful drags.
+    pub(crate) fn cancel_handle(&mut self) {
+        self.pressed = None;
+        self.dragged = false;
+    }
+
     /// Forget every drag and pick, the one under a press that still lasts too.
     fn forget(&mut self) {
         self.undo.clear();

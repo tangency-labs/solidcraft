@@ -220,3 +220,29 @@ fn alt_drag_on_a_part_that_cannot_turn_says_why() {
     assert!(h.app.viewport.occurrence_turn.is_none());
     assert!(world(&h, &[free], Vec3::ZERO).dist(Vec3::ZERO) < 1e-9, "outside the mode nothing turns");
 }
+
+#[test]
+fn move_projection_assemble_modifiers_choose_world_or_grabbed_face_axis() {
+    // Look mostly along X, with the top face still visible. The same
+    // pointer path must distinguish the world X axis from the face's Z.
+    for about_face in [false, true] {
+        let (mut h, _, free) = two_parts();
+        let centre = Vec3::new(25.0, 5.0, 5.0);
+        h.app.cam = h.app.cam.looking_from(Vec3::new(1.0, 0.2, 0.65));
+        h.app.cam.target = centre;
+        h.frames(3);
+        let camera = h.app.cam;
+        let top = centre + Vec3::Z * 5.0;
+        let side = centre + Vec3::X * 5.0;
+        let path = quarter(&mut h, top);
+        let modifiers = if about_face { egui::Modifiers::ALT | egui::Modifiers::SHIFT } else { egui::Modifiers::ALT };
+        alt_drag(&mut h, &path, modifiers);
+        assert!(crate::occurrence_rotate::active(&h.app));
+        left(&mut h, *path.last().unwrap(), false, modifiers);
+        play(&mut h);
+        let (fixed, moving) = if about_face { (top, side) } else { (side, top) };
+        assert!(world(&h, &[free], fixed).dist(fixed) < 1e-6);
+        assert!(world(&h, &[free], moving).dist(moving) > 1.0);
+        assert_eq!(h.app.cam, camera);
+    }
+}

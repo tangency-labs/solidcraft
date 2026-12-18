@@ -650,3 +650,15 @@ fn endpoint_mapping_rounds_sweeps_inwards_without_advancing_on_invalid_steps() {
     let mut r = Resolver::begin(&set, &id("edit"), Candidate::Turn(0.25), Sample::Point(X)).unwrap();
     assert_eq!(r.resolve_sweep(Sample::Point(Y), Snap::Step(1.)), Ok(Candidate::Turn(1.)));
 }
+
+#[test]
+fn dial_steps_snap_absolute_values_through_a_revolution_and_reverse() {
+    let mut dial = turn(TurnDomain::Accumulated, TAU + 0.2, Sample::Point(X));
+    let step = Snap::Step(FRAC_PI_2);
+    for (point, quarter) in [(Y, 1.), (X, 0.), ([0., -1., 0.], -1.)] {
+        let Candidate::Turn(value) = dial.resolve_sweep(Sample::Point(point), step).unwrap() else { panic!() };
+        close(value, TAU + quarter * FRAC_PI_2);
+    }
+    let mut wrapped = turn(TurnDomain::Orientation, 0., Sample::Point(X));
+    assert_eq!(wrapped.resolve_sweep(Sample::Point(Y), step), Err(InvalidOperation));
+}

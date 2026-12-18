@@ -307,6 +307,7 @@ mod history_off_thread_tests;
 #[cfg(test)]
 mod insert_design_ahead_tests;
 mod move_preview;
+mod move_session;
 pub use file_load::running_summary as file_load_running_summary;
 pub use file_picker::{FilePickerFuture, FilesPickerFuture, OpenFilter};
 #[cfg(test)]
@@ -1075,6 +1076,7 @@ pub struct SolveApp {
     pub(crate) ink_sketches: std::collections::BTreeMap<u64, u64>,
     pub dialog: Option<dialogs::Dialog>,
     pub(crate) extrude_session: extrude_session::State,
+    pub(crate) move_session: move_session::State,
     /// The joint dialogs' picked and hovered snaps ([`dialogs_assembly::picked_snap`]).
     pub(crate) snaps: dialogs_assembly::SnapMemo,
     /// Each command dialog's options and values as last applied (this session only).
@@ -1636,6 +1638,7 @@ impl SolveApp {
             ink_sketches: Default::default(),
             dialog: None,
             extrude_session: Default::default(),
+            move_session: Default::default(),
             snaps: Default::default(),
             remembered_commands: Vec::new(),
             last_fillet_radius: String::new(),

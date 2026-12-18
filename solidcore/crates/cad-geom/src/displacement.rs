@@ -104,6 +104,7 @@ impl Sample {
 }
 
 /// A directed axis and initial coordinate.
+#[derive(Clone, Debug)]
 pub struct Axis {
     origin: Triple,
     direction: Triple,
@@ -137,6 +138,7 @@ impl Axis {
 }
 
 /// A plane carrying two independent unit directions, possibly oblique.
+#[derive(Clone, Debug)]
 pub struct Pair {
     origin: Triple,
     axes: [Triple; 2],
@@ -177,6 +179,7 @@ impl Pair {
 }
 
 /// Successive signed angles in a plane normal to a fixed axis.
+#[derive(Clone, Debug)]
 pub struct Turn {
     pivot: Triple,
     axis: Triple,

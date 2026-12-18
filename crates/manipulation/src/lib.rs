@@ -27,6 +27,7 @@ pub enum ResolveError {
     InvalidSnap,
 }
 
+#[derive(Clone)]
 struct Field {
     binding: Binding,
     start: f64,
@@ -53,6 +54,7 @@ impl Field {
     }
 }
 
+#[derive(Clone)]
 enum Constraint {
     Span { length: Field, axis: Axis },
     Translate { offsets: [Field; 2], plane: Pair },
@@ -61,6 +63,7 @@ enum Constraint {
 
 /// A frozen datum and grab. Changes to a travelling preview never feed back
 /// into the start of the next sample. View frames keep their capture depth.
+#[derive(Clone)]
 pub struct Resolver {
     datum: Datum,
     constraint: Constraint,
@@ -143,13 +146,15 @@ impl Resolver {
         Ok(Candidate::Span(value))
     }
 
-    /// Draft and other bounded sweeps snap to an absolute angle. A failed
+    /// Dials and bounded sweeps snap to an absolute angle. A failed
     /// step or empty grid leaves the previous winding and sample intact.
     pub fn resolve_sweep(&mut self, sample: Sample, snap: Snap<'_>) -> Result<Candidate, ResolveError> {
         if !sample.is_finite() {
             return Err(NonFinite);
         }
-        let Constraint::Turn { angle, turn, domain: TurnDomain::Sweep } = &mut self.constraint else { return Err(InvalidOperation) };
+        let Constraint::Turn { angle, turn, domain: TurnDomain::Sweep | TurnDomain::Accumulated } = &mut self.constraint else {
+            return Err(InvalidOperation);
+        };
         let Snap::Step(step) = snap else { return self.resolve(sample, snap) };
         let (next, travel) = turn.advance(sample).ok_or(Unavailable)?;
         let raw = Snap::Free.apply(angle.start, travel, None).ok_or(NonFinite)?;

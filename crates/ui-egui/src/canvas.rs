@@ -673,7 +673,7 @@ pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
     // The triad only registers an egui hit widget after a handle is under the pointer.
     // Test its geometry before navigation, including the first frame entering a handle.
     crate::joint_handles::owns_pointer(app, proj, p)
-        || app.dialog.as_ref().and_then(|d| crate::dialogs_move::triad(app, d)).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
+        || app.dialog.as_ref().and_then(|d| crate::dialogs_move::triad(app, d)).is_some_and(|t| crate::gizmo::controls_contain_pointer(proj, &t, p))
         || app.dialog.as_ref().and_then(|d| crate::dialogs::section_triad(app, d)).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
         || app
             .dialog
@@ -734,6 +734,28 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
     }
     quick_measure_paths(app, ui, painter, proj);
     extrude::paint(app, ui, painter, proj);
+    let move_id = egui::Id::unique("sc_move_triad");
+    let reset = |ctx: &egui::Context| {
+        for id in [move_id, egui::Id::unique(("sc_rotator", "move_rotate")), egui::Id::unique(("sc_rotator", "rotate_member"))] {
+            crate::gizmo::cancel(ctx, id);
+        }
+    };
+    if !crate::move_session::prepare(app) {
+        reset(ui.ctx());
+    }
+    let ((dragged, released), rotation) =
+        if crate::move_session::owns_view(app) && app.dialog.as_ref().is_some_and(|d| matches!(d.kind, Kind::Move { .. } | Kind::RotateMember(_))) {
+            let before = crate::move_session::progress(app);
+            let feedback = (draw_move_triad(app, ui, painter, proj, move_id), draw_move_rotation(app, ui, painter, proj));
+            // A vanished support or an unprojectable dial cannot send Up.
+            if before.is_some() && before == crate::move_session::progress(app) {
+                reset(ui.ctx());
+                crate::move_session::cancel(app);
+            }
+            feedback
+        } else {
+            ((false, false), None)
+        };
     let Some(mut d) = app.dialog.take() else {
         crate::gizmo::cancel(ui.ctx(), sketch_move_id);
         return;
@@ -779,27 +801,11 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
     // one sets it. The triad is the manipulator here, so the box comes without the drag arrow
     // every other dialog's value gets (`dir` is None below).
     if matches!(d.kind, Kind::Move { .. }) {
-        // A handle with a value of its own (an arrow, a ring) dragged this frame, and one let go
-        // or clicked with no drag. The ball and the plane squares drive no one value, so they
-        // leave the keyboard where it was.
-        let (mut dragged, mut released) = (false, false);
-        let triad_id = egui::Id::unique("sc_move_triad");
-        if let Some(t) = crate::dialogs_move::triad(app, &d) {
-            if let Some(g) = crate::gizmo::show(ui, painter, proj, triad_id, &t, snap_step(app.cam.half_height())) {
-                dragged = crate::dialogs_move::handle_value_field(&d, g.handle).is_some();
-                released = dragged && g.done;
-                crate::dialogs_move::drag(app, &mut d, g);
-            } else if let Some(handle) = crate::gizmo::take_click(ui, triad_id) {
-                // A click on a handle, with no drag, still shows the value it drives.
-                released = crate::dialogs_move::show_handle_value(&mut d, handle);
-            }
-        }
         // Read the triad again after the drag, so the box follows it in the same frame. Move
         // types with no triad put the box on the picked bodies, or beside Rotate's handle
         // once an axis is selected.
         let triad = crate::dialogs_move::triad(app, &d);
-        let rotation = draw_move_rotation(app, ui, painter, proj, &mut d);
-        dragged |= rotation.is_some_and(|(_, changed)| changed);
+        let dragged = dragged || rotation.is_some_and(|(_, changed)| changed);
         let handled = dragged || released;
         box_takes_keyboard(ui.ctx(), &mut d, dragged, released);
         // The box stays clear of the triad's handles: it is a foreground area, so a box over a
@@ -830,7 +836,6 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
     }
     // Rotate Member: the dial round the member's line sets its Angle.
     if matches!(d.kind, Kind::RotateMember(_)) {
-        draw_move_rotation(app, ui, painter, proj, &mut d);
         app.dialog = Some(d);
         return;
     }
@@ -1027,44 +1032,64 @@ fn move_rotation(app: &SolveApp, d: &Dialog, proj: &Proj) -> Option<MoveRotation
         Kind::RotateMember(c) => (&c.angle, crate::dialogs_rotate_member::dial(app, &d.inputs)?),
         _ => return None,
     };
-    let angle = crate::length_input::eval(&app.session.doc, angle, ValueKind::Angle).ok().filter(|a| a.is_finite()).unwrap_or(0.0);
+    let angle = crate::length_input::eval_or_zero(&app.session.doc, angle, ValueKind::Angle).ok().filter(|a| a.is_finite())?;
     Some(MoveRotation { centre, axis, radius: crate::gizmo::ring_radius(proj, centre)?, angle })
 }
 
-/// Reuse the angular handle's snapping and edge-on projection for Move's selected axis and Rotate
-/// Member's line.
-fn draw_move_rotation(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog) -> Option<(Pos2, bool)> {
+/// Let the generic gizmo arbitrate capture. The dialog owns the fields and
+/// hands the resolved absolute values to the same reducer for both sides
+/// of a plane drag, including a screen-plane drag on the centre disc.
+fn draw_move_triad(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::Id) -> (bool, bool) {
+    use crate::{gizmo, move_session};
+    let Some(d) = app.dialog.as_ref() else { return (false, false) };
+    let Some(t) = crate::dialogs_move::triad(app, d) else { return (false, false) };
+    let declare = |h, b| move_session::controls(app, d, &t, h, b);
+    let controls = gizmo::Controls { epoch: d.opened, declare: &declare };
+    let sample = gizmo::show_controls(ui, painter, proj, id, &t, snap_step(app.cam.half_height()), controls);
+    if gizmo::take_cancel(ui.ctx(), id) {
+        move_session::cancel(app);
+    } else if let Some((g, candidate, basis)) = sample {
+        let single = crate::dialogs_move::handle_value_field(d, g.handle).is_some();
+        if move_session::drag(app, &t, g, candidate, basis).is_ok() {
+            return (single, single && g.done);
+        }
+        gizmo::cancel(ui.ctx(), id);
+        move_session::cancel(app);
+    } else if let Some(handle) = gizmo::take_click(ui, id)
+        && let Some(d) = app.dialog.as_mut()
+    {
+        return (false, crate::dialogs_move::show_handle_value(d, handle));
+    }
+    (false, false)
+}
+
+/// Both dials use the same signed turn resolver. The picked line defines
+/// the axis. Member roll has no implied world-axis colour or world pivot.
+fn draw_move_rotation(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj) -> Option<(Pos2, bool)> {
+    use crate::{gizmo, move_session};
+    let d = app.dialog.as_ref()?;
     let r = move_rotation(app, d, proj)?;
-    let points: Vec<_> = (0..=64).filter_map(|i| proj.to_screen(r.point(i as f64 / 64.0 * std::f64::consts::TAU))).collect();
-    painter.add(egui::Shape::line(points, Stroke::new(1.8, Tokens::get().manipulator)));
-    let (angle, name) = match &mut d.kind {
-        Kind::Move { angle, .. } => (angle, "move_rotate"),
-        Kind::RotateMember(c) => (&mut c.angle, "rotate_member"),
+    let name = match &d.kind {
+        Kind::Move { .. } => "move_rotate",
+        Kind::RotateMember(_) => "rotate_member",
         _ => return None,
     };
-    let before = angle.clone();
-    let e1 = r.axis.any_perp();
-    // Keep full turns in the expression while the shared handle works near zero.
-    let boundary = r.angle % std::f64::consts::TAU;
-    let offset = r.angle - boundary;
-    let span = 2.0 * std::f64::consts::TAU;
-    let end = rotation_handle(
-        ui,
-        painter,
-        proj,
-        r.centre,
-        e1,
-        r.axis.cross(e1),
-        r.axis,
-        r.radius,
-        boundary,
-        1.0,
-        offset,
-        (offset - span, offset + span),
-        name,
-        angle,
-    )?;
-    Some((end, *angle != before))
+    let points: Vec<_> = (0..=64).filter_map(|i| proj.to_screen(r.point(i as f64 / 64.0 * std::f64::consts::TAU))).collect();
+    painter.add(egui::Shape::line(points, Stroke::new(1.8, Tokens::get().manipulator)));
+    let end = proj.to_screen(r.point(r.angle))?;
+    let response = rotation_grip(ui, painter, end, name);
+    let dial = gizmo::Dial { centre: r.centre, axis: r.axis, radius: r.radius, epoch: d.opened };
+    let sample = dial.sample(proj, &response, || move_session::dial_controls(app, d, r.centre, r.axis));
+    if gizmo::take_cancel(ui.ctx(), response.id) {
+        move_session::cancel(app);
+    } else if let Some((candidate, started, done)) = sample {
+        if move_session::dial(app, r.centre, r.axis, candidate, started, done).is_ok() {
+            return Some((end, true));
+        }
+        gizmo::cancel(ui.ctx(), response.id);
+        move_session::cancel(app);
+    }
+    Some((end, false))
 }
 
 /// Move/Copy Sketch Entities' triad at `pivot` moved so far, in the sketch's x, y and normal.
@@ -4484,15 +4509,7 @@ fn rotation_handle(
     value: &mut String,
 ) -> Option<Pos2> {
     let end = proj.to_screen(centre + (e1 * boundary.det_cos() + e2 * boundary.det_sin()) * radius)?;
-    crate::scenario::publish_handle(name, end);
-    let response =
-        crate::motion::handle(ui, egui::Rect::from_center_size(end, vec2(20.0, 20.0)), egui::Id::unique(("sc_rotator", name)), egui::Sense::DRAG);
-    let hot = response.hovered() || response.dragged();
-    let color = if hot { Tokens::get().accent } else { Tokens::get().manipulator };
-    painter.circle(end, if hot { 7.0 } else { 5.5 }, color, Stroke::new(1.5, Color32::WHITE));
-    if hot {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-    }
+    let response = rotation_grip(ui, painter, end, name);
     if response.dragged()
         && let Some(pointer) = response.interact_pointer_pos()
     {
@@ -4525,6 +4542,19 @@ fn rotation_handle(
         }
     }
     Some(end)
+}
+
+fn rotation_grip(ui: &egui::Ui, painter: &egui::Painter, end: Pos2, name: &str) -> egui::Response {
+    crate::scenario::publish_handle(name, end);
+    let response =
+        crate::motion::handle(ui, egui::Rect::from_center_size(end, vec2(20.0, 20.0)), egui::Id::unique(("sc_rotator", name)), egui::Sense::DRAG);
+    let hot = response.hovered() || response.dragged();
+    let color = if hot { Tokens::get().accent } else { Tokens::get().manipulator };
+    painter.circle(end, if hot { 7.0 } else { 5.5 }, color, Stroke::new(1.5, Color32::WHITE));
+    if hot {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+    }
+    response
 }
 
 /// An edge-on ring has two equally valid depths; retain the branch nearest the current handle.

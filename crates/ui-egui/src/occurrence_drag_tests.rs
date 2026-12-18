@@ -846,3 +846,34 @@ fn align_on_the_mode_tab_puts_a_face_flush_on_another_parts_face() {
         "both faces on the part that moves: refused"
     );
 }
+
+#[test]
+fn move_projection_reversing_a_nested_drag_keeps_the_grab_offset_and_parent() {
+    let (mut h, grounded, assembly) = two_parts();
+    let component = h.app.session.doc.occurrences.iter().find(|o| o.id == assembly).unwrap().component;
+    run(&mut h, "component.activate", json!({"component":component}));
+    let leaf = run(&mut h, "component.create", json!({"name":"Leaf"}))["occurrence"].as_u64().unwrap();
+    run(&mut h, "solid.box", json!({"length":4,"width":4,"height":4,"corner":[40,0,0]}));
+    run(&mut h, "component.activate", json!({"component":"root"}));
+    run(&mut h, "assembly.drag_scope", json!({"scope":"subassembly"}));
+    h.frames(3);
+    let path = [assembly, leaf];
+    let (base, parent, before) = (world(&h, &[grounded]), world(&h, &[assembly]), world(&h, &path));
+    let camera = h.app.cam;
+    let undo = h.app.session.undo.len();
+    // The top face centre is (42,2,4). Keep the off-centre grab at (41,3,4)
+    // for both legs. Only the net Y displacement of -15 mm should remain.
+    let grab = Vec3::new(41.0, 3.0, 4.0);
+    let [start, out, back] = [0.0, 20.0, -15.0].map(|dy| screen(&mut h, grab + Vec3::Y * dy));
+    press_and_move(&mut h, start, out, Default::default());
+    h.app.synthetic.extend((1..=12).map(|k| egui::Event::PointerMoved(out + (back - out) * (k as f32 / 12.0))));
+    play(&mut h);
+    release(&mut h, back);
+    assert_eq!(world(&h, &[grounded]), base);
+    assert_eq!(world(&h, &[assembly]), parent);
+    assert!(origin(&h, &path).dist(Vec3::new(0.0, -15.0, 0.0)) < 0.5);
+    assert_eq!(h.app.cam, camera);
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    run(&mut h, "edit.undo", json!({}));
+    assert_eq!(world(&h, &path), before);
+}
