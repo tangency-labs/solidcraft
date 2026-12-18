@@ -2731,5 +2731,5 @@ fn a_batch_with_one_change_its_sketch_cannot_take_changes_nothing() {
     assert!(before.iter().zip(&after).all(|(a, b)| (a - b).abs() < 1e-9), "{before:?} -> {after:?}");
     let d = run(&mut s, "document.inspect", json!({}));
     let sketch = d["sketches"].as_array().and_then(|k| k.iter().find(|k| k["name"] == "S")).cloned().unwrap_or_default();
-    assert_ne!(sketch["status"], "failed", "{sketch}");
+    assert!(matches!(sketch["status"].as_str(), Some(status) if status != "failed"), "{d}");
 }
