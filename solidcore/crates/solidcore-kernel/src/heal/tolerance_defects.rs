@@ -2112,6 +2112,7 @@ pub fn collapse_coincident_two_edge_faces(
     let mut cand_map: BTreeMap<FaceId, Result<Option<f64>>> = BTreeMap::new();
     let mut cands: Vec<(FaceId, EdgeId, EdgeId, bool, f64)> = Vec::new();
     for &f in &faces {
+        k.check_cancelled(OP)?;
         if b.face(f).is_err() {
             continue;
         }
@@ -2153,9 +2154,11 @@ pub fn collapse_coincident_two_edge_faces(
     if cands.len() >= 4 && !crate::beside::declines(k) {
         let b_ref: &Brep = b;
         if let Some(made) = crate::beside::work_beside(k, cands.len(), |wk, idx| {
-            let _ = wk.check_cancelled(OP);
             let &(f, keep, gone, reversed, tol) = cands.get(idx)?;
-            Some((f, eval_pair(b_ref, keep, gone, reversed, tol)))
+            let bounded = wk
+                .check_cancelled(OP)
+                .and_then(|()| eval_pair(b_ref, keep, gone, reversed, tol));
+            Some((f, bounded))
         }) {
             for (item, counted) in made {
                 k.work_counters.add_counted(&counted);
@@ -5287,5 +5290,25 @@ mod tests {
         b.edge_mut(gone).unwrap().curve = None;
         let r = collapse_two_edge_faces_of(&mut k, &mut b);
         assert!(r.is_err(), "{r:?}");
+    }
+
+    /// A cancelled collapse stops at its first poll, before it reads any face: here the first
+    /// face's loop names a loop use the body does not hold.
+    #[test]
+    fn a_cancelled_collapse_stops_before_it_screens_a_face() {
+        use crate::topology::brep::p1;
+        use crate::topology::face::p2 as face2;
+        let (mut k, mut b, _) = sector_with_two_edge_faces();
+        let first = p1::faces(&b, None).unwrap()[0];
+        let l = face2::loops(&b, first, false, None).unwrap()[0];
+        b.loop_mut(l).unwrap().loopuse = Some(crate::topology::LoopuseId::from_index(1 << 20));
+        let token = crate::kernel::CancelToken::new();
+        token.cancel();
+        k.set_cancel_token(token);
+        let r = collapse_two_edge_faces_of(&mut k, &mut b);
+        assert!(
+            r.as_ref().is_err_and(crate::SolidError::is_cancelled),
+            "{r:?}"
+        );
     }
 }
