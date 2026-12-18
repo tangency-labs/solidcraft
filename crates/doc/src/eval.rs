@@ -1807,6 +1807,13 @@ impl ModelState {
         self.pattern_left_out.get(&feature).map_or(&[], Vec::as_slice)
     }
 
+    /// What cut `feature` decided about the piece that keeps a split body's name, as
+    /// [`crate::Feature::name_kept_by`] stores it: the body's feature and the piece's key, or
+    /// nothing for the face order. `None` when it split no body it could decide for.
+    pub fn name_kept_by(&self, feature: u64) -> Option<&[(u64, String)]> {
+        self.name_kept_by.get(&feature).map(Vec::as_slice)
+    }
+
     pub fn pattern_body_layout(&self, feature: u64) -> Option<&PatternBodyLayout> {
         self.pattern_body_layouts.get(&feature)
     }
@@ -2014,6 +2021,10 @@ pub struct ModelState {
     /// picks its pieces were named by (by feature id, see [`crate::lineage::order_legacy_lumps`]):
     /// the state stands for the feature only while those picks are the same.
     legacy_picks: BTreeMap<u64, u64>,
+    /// For each cut that split bodies (by feature id), which piece kept the name: the body's
+    /// feature and the piece's key, or nothing for the face order ([`crate::lineage::order_lumps`]).
+    /// The session stores it in a cut whose record is empty ([`crate::Feature::name_kept_by`]).
+    pub(crate) name_kept_by: BTreeMap<u64, Vec<(u64, String)>>,
     /// Each extrude that cut or intersected a sheet made from surfaces, as drawn (by feature id):
     /// its sketch plane and the interval along the plane's normal it ran over. A pocket it leaves
     /// is as deep as the extrude ran from the panel's face (see `sheet_surface_cuts`).
@@ -2207,6 +2218,7 @@ impl ModelState {
             pattern_body_layouts,
             member_ends,
             legacy_picks,
+            name_kept_by,
             cut_extents,
             fold_runs,
             hole_start_moved,
@@ -2250,6 +2262,7 @@ impl ModelState {
             pattern_body_layouts: pattern_body_layouts.clone(),
             member_ends: member_ends.clone(),
             legacy_picks: legacy_picks.clone(),
+            name_kept_by: name_kept_by.clone(),
             cut_extents: cut_extents.clone(),
             fold_runs: fold_runs.clone(),
             hole_start_moved: hole_start_moved.clone(),
@@ -2397,13 +2410,25 @@ impl ModelState {
         let origin = Arc::new(crate::naming::NamingOrigin { feature: f.clone(), before: before.clone(), depth, mats });
         // An explicitly named split piece already owns the original body slot. Other cuts
         // order their pieces by face names or, in older designs, the saved shell order.
+        let mut kept_by = None;
         if !matches!(f.kind, FeatureKind::Split { keep_name_at: Some(_), .. }) {
             if !f.shell_piece_order {
-                crate::lineage::order_lumps(&mut self.bodies, &origin);
+                kept_by = crate::lineage::order_lumps(&mut self.bodies, &origin);
             } else {
                 crate::lineage::order_legacy_lumps(&mut self.bodies, before, doc, f);
             }
         }
+        match kept_by {
+            None => self.name_kept_by.remove(&f.id),
+            Some(kept_by) => self.name_kept_by.insert(f.id, kept_by),
+        };
+        // What a cut that split a body says, with the pieces named as they are now (#29302).
+        let names_before: Option<Vec<String>> =
+            (self.bodies.len() > before.bodies.len() && takes_material(doc, f, 0)).then(|| before.bodies.iter().map(|b| b.name.clone()).collect());
+        match names_before.and_then(|names| kernel::guard(&f.name, || Ok(cut_split_note(&names, self))).ok().flatten()) {
+            Some(note) => self.cut_splits.insert(f.id, note),
+            None => self.cut_splits.remove(&f.id),
+        };
         match crate::lineage::legacy_picks_digest(&self.bodies, before, doc, f) {
             0 => self.legacy_picks.remove(&f.id),
             d => self.legacy_picks.insert(f.id, d),
@@ -5407,6 +5432,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         shell_piece_order,
         kernel_piece_order,
         least_face_piece_order,
+        name_kept_by,
         section_face_order,
         pattern_names_in_order,
         made_component,
@@ -5443,6 +5469,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *shell_piece_order == b.shell_piece_order
         && *kernel_piece_order == b.kernel_piece_order
         && *least_face_piece_order == b.least_face_piece_order
+        && *name_kept_by == b.name_kept_by
         && *section_face_order == b.section_face_order
         && *pattern_names_in_order == b.pattern_names_in_order
         && *made_component == b.made_component
@@ -7839,8 +7866,6 @@ struct ModelChange {
     living_hinge: Option<living_hinge::HingeReport>,
     /// The names of the pieces a join split off.
     split_off: Option<Vec<String>>,
-    /// The pieces a cut split a body into.
-    cut_split: Option<CutSplit>,
     /// The cell count of a Cell Grid large enough to take a while.
     slow_cut: Option<usize>,
     /// A Delete Face's faces deleted beyond its pick.
@@ -8360,7 +8385,6 @@ impl ModelState {
             tapered: self.tapered.get(&feature).cloned(),
             kept_separate: self.kept_separate.get(&feature).copied(),
             split_off: self.split_off.get(&feature).cloned(),
-            cut_split: self.cut_splits.get(&feature).cloned(),
             slow_cut: self.slow_cuts.get(&feature).copied(),
             grown: self.grown_pick.get(&feature).cloned(),
             tab_slot: self.tab_slots.get(&feature).cloned(),
@@ -8509,10 +8533,6 @@ impl ModelState {
         next.split_off.remove(&feature);
         if let Some(names) = &change.split_off {
             next.split_off.insert(feature, names.clone());
-        }
-        next.cut_splits.remove(&feature);
-        if let Some(note) = &change.cut_split {
-            next.cut_splits.insert(feature, note.clone());
         }
         next.slow_cuts.remove(&feature);
         if let Some(cells) = change.slow_cut {
@@ -14485,6 +14505,13 @@ pub fn keeps_removed_material(kind: &FeatureKind) -> bool {
         | FeatureKind::Thicken { operation, .. } => *operation == Operation::Cut,
         _ => false,
     }
+}
+
+/// Whether feature `f` gives a body's name to the largest of the pieces it first splits the body
+/// into (#29302): a cut (a Combine's too) or a hole ([`crate::Feature::name_kept_by`]).
+pub fn names_pieces_by_size(f: &Feature) -> bool {
+    feature_operation(f) == Some(Operation::Cut)
+        || matches!(&f.kind, FeatureKind::Combine { operation: Operation::Cut, .. } | FeatureKind::Hole { .. })
 }
 
 pub fn feature_operation(f: &Feature) -> Option<Operation> {
@@ -33348,8 +33375,6 @@ fn eval_feature(
         })),
         _ => None,
     };
-    // The bodies there were before a cut, to tell which of them it split (#29302).
-    let names_before: Option<Vec<String>> = takes_material(doc, f, 0).then(|| st.bodies.iter().map(|b| b.name.clone()).collect());
     // A fillet keeping the edges past its faces that fails where rolling past them builds rolls
     // past, saying so: keeping the edge never refuses a fillet that built before (#30466).
     let keeping_edges = matches!(&f.kind, FeatureKind::Fillet { overflow: crate::FilletOverflow::KeepEdges, fit, style, .. } if fit.is_exact() && style.is_constant());
@@ -33397,14 +33422,6 @@ fn eval_feature(
     for note in JOINED_TARGETS.with(|n| std::mem::take(&mut *n.borrow_mut())) {
         append_warning(warning, note);
     }
-    match names_before.as_deref().filter(|_| result.is_ok()).and_then(|before| cut_split_note(before, st)) {
-        Some(note) => {
-            st.cut_splits.insert(f.id, note);
-        }
-        None => {
-            st.cut_splits.remove(&f.id);
-        }
-    }
     let Err(error @ DocError::WorldRevolveAxisOutsideSketchPlane { axis: world @ ("X" | "Y") }) = &result else {
         return result;
     };
@@ -33426,9 +33443,6 @@ fn eval_feature(
 /// named `<name> (n)`, said with their volumes ([`CutSplit::note`]). A script that targets the
 /// body by name then notices which piece it works on. None when no body of `before` was split.
 fn cut_split_note(before: &[String], st: &ModelState) -> Option<CutSplit> {
-    if st.bodies.len() <= before.len() {
-        return None;
-    }
     let added: Vec<&ModelBody> = st.bodies.iter().filter(|b| !before.contains(&b.name)).collect();
     let splits: Vec<(String, Vec<String>)> = before
         .iter()
