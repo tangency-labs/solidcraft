@@ -362,13 +362,13 @@ fn keep_side_trims(record: &b::Brep, trims: &[Vec<b::OrientedEdge>], rebuilt: &P
 }
 
 /// The sides of `made` (a surface over its whole parameter box) that `p` drops onto: none
-/// unless its foot q there is a true foot (q plus or minus the unit normal there times |p − q| is
-/// p, within `tol`: a point beyond the box projects onto its boundary with a sideways offset),
-/// else [`sides_at`] q within `tol` (two at a corner, none inside).
+/// unless the point its projection lands on is a true foot (solidcore's `is_foot`: p off the
+/// surface along the normal there, sideways within `tol`; a point beyond the box projects onto
+/// its boundary with a sideways offset), else [`sides_at`] that point within `tol` (two at a
+/// corner, none inside).
 fn foot_sides(made: &Patch, p: Vec3, tol: f64) -> Vec<Side> {
-    let (Some(uv), Some((n, h))) = (made.parameters(p), made.normal_near(p)) else { return Vec::new() };
-    let Some(q) = made.surface.point(uv) else { return Vec::new() };
-    if (q + n * h).dist(p).min((q - n * h).dist(p)) > tol {
+    let Some(uv) = made.parameters(p) else { return Vec::new() };
+    if made.surface.is_foot(uv, p, tol) != Some(true) {
         return Vec::new();
     }
     sides_at(made, uv, tol)
