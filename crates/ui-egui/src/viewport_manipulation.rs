@@ -243,8 +243,7 @@ impl Index {
                 let span = t.span.as_ref()?;
                 let a = t.mark.pivot();
                 let b = t.mark.grip()?;
-                (self.proj.rect.contains(b) && (span.stem)(press.point, a, b) && visible(&t.key))
-                    .then_some((&t.key, t.mark.stem_length()?))
+                (self.proj.rect.contains(b) && (span.stem)(press.point, a, b) && visible(&t.key)).then_some((&t.key, t.mark.stem_length()?))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(key, _)| key)

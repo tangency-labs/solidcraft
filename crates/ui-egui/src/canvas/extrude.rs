@@ -455,11 +455,3 @@ pub(super) fn paint(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Paint
     exact::show(app, ui, &mut controls, hovered);
     app.viewport.drag_extrude.controls = Some(controls);
 }
-
-pub(super) fn taper_grabbed(app: &SolveApp) -> bool {
-    app.viewport
-        .drag_extrude
-        .controls
-        .as_ref()
-        .is_some_and(|s| s.router.drag().and_then(|d| d.active_key()).and_then(|k| s.display.slot(k)) == Some(Slot::Taper))
-}

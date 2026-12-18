@@ -1619,11 +1619,8 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     // Holes: the depth arrow points into the material (empty depth: through all); the
     // diameter is typed in the box.
     let mut dir = dir;
-    // Keep the numeric field available when no exact wall or usable view exists.
-    let taper_grabbed = extrude::taper_grabbed(app) && TOOL_WINDOW.get();
-    if taper_grabbed {
-        ui.ctx().data_mut(|m| m.insert_temp(taper_box_id(d.opened), true));
-    }
+    // Extrude updates the displayed field during capture and focuses it
+    // on release. Taking the keyboard mid-drag would cancel the next sample.
     for slot in [Slot::Taper, Slot::Taper2] {
         if let Some(tip) = extrude::grip(app, slot) {
             handles.push(egui::Rect::from_center_size(tip, egui::Vec2::splat(t.space_24)));
@@ -1940,7 +1937,6 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     // must give this field the keyboard, or the previously focused form row takes it back.
     let changed = dragged1
         || dragged2
-        || taper_grabbed
         || *value != before
         || match (&second, &second_before) {
             (Some(now), Some(was)) => now != was,
@@ -1993,7 +1989,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     if let Some(k) = editing_now {
         set_chamfer_editing(d, k);
     }
-    if (two_distances || taper_grabbed) && changed && box_has_keyboard && boxes_shown(ui.ctx()) && TOOL_WINDOW.get() {
+    if two_distances && changed && box_has_keyboard && boxes_shown(ui.ctx()) && TOOL_WINDOW.get() {
         // The viewport press queued restoring the old form field after release. The canvas
         // editor now has the keyboard, so that stale restoration must not take it back.
         d.restore_value_focus = false;
