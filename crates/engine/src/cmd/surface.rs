@@ -6032,7 +6032,7 @@ mod tests {
         let old = &st0.body("Sheet").unwrap().body;
         let q0 = solidcraft_kernel::query::Query::of(old);
         let sag = 1e-6;
-        let to = |a: [f64; 3], b: [f64; 3]| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+        let to = |a: [f64; 3], b: [f64; 3]| (0..3).map(|i| (a[i] - b[i]) * (a[i] - b[i])).sum::<f64>().sqrt();
         let points = |q: &solidcraft_kernel::query::Query<'_>, e: usize| -> Vec<[f64; 3]> {
             q.edge_points(e, 1e-4).unwrap_or_default().into_iter().map(|(_, p)| [p.x, p.y, p.z]).collect()
         };
