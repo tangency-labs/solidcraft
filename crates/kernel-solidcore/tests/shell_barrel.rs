@@ -773,15 +773,62 @@ fn crown_30027(s: f64, rho: f64, t: f64) -> f64 {
     outer - inner
 }
 
-/// Issue #30027 at scale 1000 (cads-last-stand `chain.crown.1c0765824e`): the crown block
-/// 60000 x 40000 x 25000 with its uprights rounded 8000 and the loop around its top 3000.0001,
-/// hollowed to walls 3000 with the bottom open, so the cavity keeps an inside round of radius
-/// 1e-4 on a part 60000 long.
+/// A cylinder (radius, height) with its bottom rim rounded rho: the ring the round takes off,
+/// revolved, has area (1 - π/4)·rho² and moment rho³·(5/6 - π/4) from the side.
+fn cup_30027(radius: f64, h: f64, rho: f64) -> f64 {
+    let k = 1.0 - 0.25 * PI;
+    PI * radius * radius * h - 2.0 * PI * (radius * k * rho * rho - rho * rho * rho * (5.0 / 6.0 - 0.25 * PI))
+}
+
+/// A frustum (r0 at z = 0, r1 at z = h) with its top rim rounded rho.
+fn frustum_30027(r0: f64, r1: f64, h: f64, rho: f64) -> f64 {
+    let theta = ((r0 - r1) / h).det_atan();
+    let (sin_t, cos_t) = (theta.det_sin(), theta.det_cos());
+    let rc = r1 - rho * (1.0 - sin_t) / cos_t;
+    let zc = h - rho;
+    let rt = rc + rho * cos_t;
+    let zt = zc + rho * sin_t;
+    let i1 = 1.0 - sin_t;
+    let i2 = 0.5 * (0.5 * PI - theta - sin_t * cos_t);
+    let i3 = 2.0 / 3.0 - sin_t + sin_t * sin_t * sin_t / 3.0;
+    PI * zt / 3.0 * (r0 * r0 + r0 * rt + rt * rt) + PI * rho * (rc * rc * i1 + 2.0 * rc * rho * i2 + rho * rho * i3)
+}
+
+/// The cone cap of #30027 at scale `s`: the frustum r0 = 30s, r1 = 21s, h = 40s with its top rim
+/// rounded 2s + d, hollowed to walls 2s with the bottom open, so the inside round is d.
+fn cone_cap_30027(s: f64, d: f64) -> f64 {
+    let (r0, r1, hc, tc) = (30.0 * s, 21.0 * s, 40.0 * s, 2.0 * s);
+    let theta = ((r0 - r1) / hc).det_atan();
+    frustum_30027(r0, r1, hc, tc + d) - frustum_30027(r0 - tc / theta.det_cos(), r1 - tc * (1.0 - theta.det_sin()) / theta.det_cos(), hc - tc, d)
+}
+
+/// Issue #30027 at scale 1000 (cads-last-stand `chain.crown.1c0765824e`, `chain.cup.49e6540ea9`,
+/// `chain.cone_cap.a46637de78`): the crown, cup and cone cap 1000 times as large, each round
+/// 1e-4 larger than the wall, so the cavity keeps an inside round of radius 1e-4 on a part tens of
+/// metres across. The crown is a 60000 x 40000 x 25000 block with its uprights rounded 8000 and the
+/// loop around its top 3000.0001, hollowed to walls 3000 with the bottom open.
 #[test]
-fn issue_30027_shell_crown_at_scale_1000_with_a_round_a_hair_larger_than_the_wall() {
-    // The corpus's exact volume.
-    let want = crown_30027(1000.0, 3000.0001, 3000.0);
-    assert!((want - 18_355_048_041_416.333).abs() < 1e-1, "{want}");
+fn issue_30027_shell_parts_at_scale_1000_with_a_round_a_hair_larger_than_the_wall() {
+    let (crown, cup, cone_cap) = (
+        crown_30027(1000.0, 3000.0001, 3000.0),
+        cup_30027(20_000.0, 30_000.0, 3000.0001) - cup_30027(17_000.0, 27_000.0, 1e-4),
+        cone_cap_30027(1000.0, 1e-4),
+    );
+    // The corpus's exact volumes.
+    assert!((crown - 18_355_048_041_416.333).abs() < 1e-1, "{crown}");
+    assert!((cup - 12_950_687_402_551.517).abs() < 1e-1, "{cup}");
+    assert!((cone_cap - 14_855_092_364_045.781).abs() < 1e-1, "{cone_cap}");
+    let mut failures = Vec::new();
+    let cylinder_body = cylinder(Vec3::ZERO, Vec3::Z, 20_000.0, 30_000.0).unwrap();
+    let rounded = fillet(&cylinder_body, &[Vec3::new(12_000.0, 16_000.0, 0.0)], 3000.0001);
+    shell_30027("cup at scale 1000, d=1e-4", rounded, Vec3::new(0.0, 0.0, 30_000.0), 3000.0, cup, &mut failures);
+    let region = Region2 {
+        outer: Loop2::polygon(&[Vec2::ZERO, Vec2::new(30_000.0, 0.0), Vec2::new(21_000.0, 40_000.0), Vec2::new(0.0, 40_000.0)]),
+        holes: vec![],
+    };
+    let frustum_body = revolve(&Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap(), &[region], Vec2::ZERO, Vec2::Y, 2.0 * PI).unwrap().pop().unwrap();
+    let rounded = fillet(&frustum_body, &[Vec3::new(12_600.0, 16_800.0, 40_000.0)], 2000.0001);
+    shell_30027("cone_cap at scale 1000, d=1e-4", rounded, Vec3::ZERO, 2000.0, cone_cap, &mut failures);
     let block = box_solid(Vec3::ZERO, Vec3::new(60_000.0, 40_000.0, 25_000.0)).unwrap();
     let uprights = [
         Vec3::new(0.0, 0.0, 12_500.0),
@@ -800,9 +847,8 @@ fn issue_30027_shell_crown_at_scale_1000_with_a_round_a_hair_larger_than_the_wal
         Vec3::new(56_800.0, 38_400.0, 25_000.0),
     ];
     let rounded = fillet(&fillet(&block, &uprights, 8_000.0).unwrap(), &tops, 3_000.0001);
-    let mut failures = Vec::new();
-    shell_30027("crown at scale 1000, d=1e-4", rounded, Vec3::new(30_000.0, 20_000.0, 0.0), 3_000.0, want, &mut failures);
-    assert!(failures.is_empty(), "#30027 crown at scale 1000:\n{}", failures.join("\n"));
+    shell_30027("crown at scale 1000, d=1e-4", rounded, Vec3::new(30_000.0, 20_000.0, 0.0), 3_000.0, crown, &mut failures);
+    assert!(failures.is_empty(), "#30027 at scale 1000, {} of 3 refused or wrong:\n{}", failures.len(), failures.join("\n"));
 }
 
 /// Issue #30027's corpus parts (cads-last-stand `chain.tray`, `chain.cup`, `chain.cone_cap`,
@@ -811,32 +857,13 @@ fn issue_30027_shell_crown_at_scale_1000_with_a_round_a_hair_larger_than_the_wal
 /// the hole of radius 5 the corpus drills afterwards).
 #[test]
 fn issue_30027_shell_corpus_parts_with_a_round_a_hair_larger_than_the_wall() {
-    let k = 1.0 - 0.25 * PI;
     // A 60 x 40 x 25 block with its four upright edges rounded r, open at the top, wall t.
     let tray =
         |r: f64, t: f64| (2400.0 - (4.0 - PI) * r * r) * 25.0 - ((60.0 - 2.0 * t) * (40.0 - 2.0 * t) - (4.0 - PI) * (r - t) * (r - t)) * (25.0 - t);
-    // A cylinder (radius, height) with its bottom rim rounded rho: the ring the round takes off,
-    // revolved, has area (1 - π/4)·rho² and moment rho³·(5/6 - π/4) from the side.
-    let cup =
-        |radius: f64, h: f64, rho: f64| PI * radius * radius * h - 2.0 * PI * (radius * k * rho * rho - rho * rho * rho * (5.0 / 6.0 - 0.25 * PI));
-    // A frustum (r0 at z = 0, r1 at z = h) with its top rim rounded rho.
-    let frustum = |r0: f64, r1: f64, h: f64, rho: f64| {
-        let theta = ((r0 - r1) / h).det_atan();
-        let (sin_t, cos_t) = (theta.det_sin(), theta.det_cos());
-        let rc = r1 - rho * (1.0 - sin_t) / cos_t;
-        let zc = h - rho;
-        let rt = rc + rho * cos_t;
-        let zt = zc + rho * sin_t;
-        let i1 = 1.0 - sin_t;
-        let i2 = 0.5 * (0.5 * PI - theta - sin_t * cos_t);
-        let i3 = 2.0 / 3.0 - sin_t + sin_t * sin_t * sin_t / 3.0;
-        PI * zt / 3.0 * (r0 * r0 + r0 * rt + rt * rt) + PI * rho * (rc * rc * i1 + 2.0 * rc * rho * i2 + rho * rho * i3)
-    };
+    let cup = cup_30027;
     let crown = |rho: f64, t: f64| crown_30027(1.0, rho, t);
     let (r0, r1, hc, tc) = (30.0_f64, 21.0_f64, 40.0_f64, 2.0_f64);
-    let theta = ((r0 - r1) / hc).det_atan();
-    let cone_cap =
-        |d: f64| frustum(r0, r1, hc, tc + d) - frustum(r0 - tc / theta.det_cos(), r1 - tc * (1.0 - theta.det_sin()) / theta.det_cos(), hc - tc, d);
+    let cone_cap = |d: f64| cone_cap_30027(1.0, d);
     // The corpus's exact volumes at d = 2e-5.
     assert!((tray(3.00002, 3.0) - 75.0 * PI - 19_179.236_322_815_4).abs() < 1e-8);
     assert!((cup(20.0, 30.0, 3.00002) - cup(17.0, 27.0, 2e-5) - 12_950.684_344_439_123).abs() < 1e-8);
