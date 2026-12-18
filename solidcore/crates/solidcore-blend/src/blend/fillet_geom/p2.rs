@@ -4542,8 +4542,21 @@ impl FilletBrep {
 
             // when still not found
             if !found {
-                self.fillet_vertex_mut(v)?
-                    .set_status(FilStatus::NoIntRailEu);
+                // Not upstream (#32020): an End at the side edge's far end too, which this one's
+                // blend may meet
+                let own = corners.corner(corner)?.filleted_vertex();
+                let (start, end) = edge::start_end_vertices(target, side_edge)?;
+                let facing = [start, end]
+                    .into_iter()
+                    .flatten()
+                    .find(|&far| !is_closed && Some(far) != own && corners.end_at(far));
+                if facing.is_some() {
+                    let si = RailSolvers::geom_solver(self, g1)?;
+                    solvers.solver_mut(si)?.extend_to_facing_end = true;
+                }
+                let record = self.fillet_vertex_mut(v)?;
+                record.facing_end = facing;
+                record.set_status(FilStatus::NoIntRailEu);
                 // Sometimes the fillet can still succeed.
                 if corners.corner(corner)?.is_blending_corner() {
                     return Err(Failure::new(
@@ -5164,7 +5177,7 @@ impl FilletBrep {
         for &g in &geoms {
             let fs = solvers.solver(self.geom_solver_id(g, OP)?)?;
             any_rolled |= fs.rolled_faces.iter().any(Option::is_some);
-            stationwise |= fs.station_setback().is_some();
+            stationwise |= fs.station_setbacks().is_some();
         }
         let check_cliff = at_cliff && stationwise && !any_rolled && geoms.len() == 2;
         let mut cliff_section = None;
