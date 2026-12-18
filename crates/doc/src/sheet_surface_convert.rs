@@ -4996,11 +4996,15 @@ impl SurfaceSheet {
         curves: &[(String, String)],
         arcs_as_rolls: bool,
     ) -> Result<(SurfaceSheet, Body, Option<String>)> {
-        let first = Self::contour_made(body, rule_name, rule, plane, segs, width, depth, symmetric, flip, feature, curves, arcs_as_rolls);
-        if arcs_as_rolls || first.is_ok() {
+        let mut cut_failed = false;
+        let first = Self::contour_made(body, rule_name, rule, plane, segs, width, depth, symmetric, flip, feature, curves, arcs_as_rolls, &mut cut_failed);
+        // Only a flat the kernel failed to cut, after every check of the bends held, is made a roll:
+        // a refusal of the profile itself stays one.
+        if arcs_as_rolls || first.is_ok() || !cut_failed {
             return first;
         }
-        match Self::contour_made(body, rule_name, rule, plane, segs, width, depth, symmetric, flip, feature, curves, true) {
+        let mut unused = false;
+        match Self::contour_made(body, rule_name, rule, plane, segs, width, depth, symmetric, flip, feature, curves, true, &mut unused) {
             Ok((sheet, solid, _)) => Ok((
                 sheet,
                 solid,
@@ -5024,6 +5028,7 @@ impl SurfaceSheet {
         feature: u64,
         curves: &[(String, String)],
         arcs_as_rolls: bool,
+        cut_failed: &mut bool,
     ) -> Result<(SurfaceSheet, Body, Option<String>)> {
         if segs.is_empty() {
             return err("a contour flange needs an open profile");
@@ -5117,7 +5122,9 @@ impl SurfaceSheet {
             panels.push(Panel { name, surface: piece.surface, region: piece.region });
             places.push(Some(piece.place));
         }
-        let (sheet, solid) = Self::made(body, rule_name, rule, panels, places, joints, Vec::new(), recipes)?;
+        let made = Self::made(body, rule_name, rule, panels, places, joints, Vec::new(), recipes);
+        *cut_failed = made.is_err();
+        let (sheet, solid) = made?;
         let note = (!bent.notes.is_empty()).then(|| bent.notes.join("; "));
         Ok((sheet, solid, note))
     }

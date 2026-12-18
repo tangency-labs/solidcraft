@@ -1529,8 +1529,31 @@ fn a_contour_flange_flat_too_thin_for_the_kernel_builds_the_arc_as_a_roll() {
             let v = volume(&mut s);
             let want = 100.0 * (20.0 + leg + 2.0 * PI);
             assert!(rel(v, want) < 1e-5, "leg {leg}, picked {pick:?}: {v} vs {want}");
+            // The arc is a roll, no bend, and the flange says so.
+            let (f, _) = contour_flat(&mut s);
+            assert_eq!(f["bends"].as_array().map(Vec::len), Some(0), "leg {leg}, picked {pick:?}: {f}");
+            assert_eq!(f["rolls"].as_u64(), Some(1), "leg {leg}, picked {pick:?}: {f}");
+            let warning = s.model.results.iter().filter_map(|r| r.warning.clone()).collect::<Vec<_>>().join("; ");
+            assert!(warning.contains("the arcs are rolls, not bends"), "leg {leg}, picked {pick:?}: {warning}");
         }
     }
+}
+
+/// A refusal of the profile itself is not made a roll (#34077): flipped, an arc of radius 1.5
+/// tangent to the lines beside it under a rule 2 thick has no inside radius left (-0.5), and the
+/// flange is refused, not built with the arc as a roll.
+#[test]
+fn a_contour_flange_arc_with_no_inside_radius_left_is_still_refused() {
+    let mut s = Session::default();
+    curved_contour_rule(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]], "ids": ["l1"]}));
+    let arc = run(&mut s, "sketch.arc.center_point", json!({"center": [20, 1.5], "start": [20, 0], "sweep": 90}));
+    let arc = arc["created"]["curves"][0].clone();
+    run(&mut s, "sketch.line", json!({"points": [[21.5, 1.5], [21.5, 21.5]], "ids": ["l2"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let out = s.execute("sheet.flange", &json!({"type": "contour", "sketch": "Profile", "curves": ["l1", arc, "l2"], "distance": 50, "flip": true}));
+    assert!(out.is_err(), "built: {out:?}");
 }
 
 /// Curves a few millionths of a millimetre apart are still one chain, whichever way they were
