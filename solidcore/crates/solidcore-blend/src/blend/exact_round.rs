@@ -1034,12 +1034,10 @@ pub struct KeptRound {
     pub radius: f64,
     /// A point of its axis.
     pub centre: V3,
-    /// It runs along an arc about its supports' common axis (the circle class), not a line.
+    /// It runs along an arc about its supports' common axis (the circle class), not a line:
+    /// the class reads each support's quadric and the ball's offset from it where the ball
+    /// touches it (`centre` dropped onto the support), not at the middle of its box.
     pub arc: bool,
-    /// Where it touches each support, in that support's (u, v): where the class reads the
-    /// support's quadric and the ball's offset from it. `None`: the middle of the support's box
-    /// (a plane's offset is the same anywhere).
-    pub feet: Option<[[f64; 2]; 2]>,
 }
 
 /// A corner face of a body built from [`corner_face`], for [`keep_definitions`]: the face, its
@@ -1081,18 +1079,24 @@ pub fn keep_definitions(
         let mut supports = Vec::new();
         let mut uv = [Point2::new(0.0, 0.0); 2];
         let mut offsets = [0.0; 2];
-        for (side, ((&f, uv), offset)) in round
-            .supports
-            .iter()
-            .zip(&mut uv)
-            .zip(&mut offsets)
-            .enumerate()
-        {
+        for ((&f, uv), offset) in round.supports.iter().zip(&mut uv).zip(&mut offsets) {
             let face = b.face(f)?;
             let surface = face.surface.as_ref().ok_or_else(missing)?;
-            *uv = match round.feet.as_ref().and_then(|feet| feet.get(side)) {
-                Some(&[u, v]) => Point2::new(u, v),
-                None => face.uv_domain.evaluate(0.5, 0.5),
+            *uv = if round.arc {
+                // where the ball touches it: a curved support's offset from the ball's centre
+                // is the radius there only
+                let drop = surface.drop_point::<crate::surface::surface::p4::NoObject>(
+                    k,
+                    centre,
+                    &face.uv_domain,
+                    &crate::surface::surface::p5::DropPointOptions::default(),
+                )?;
+                if !drop.success {
+                    return Err(missing());
+                }
+                drop.result_uv
+            } else {
+                face.uv_domain.evaluate(0.5, 0.5)
             };
             let at = surface.evaluate_point(k, *uv)?;
             let normal = surface.evaluate_normal(k, *uv, KnotSide::Left, KnotSide::Left)?;

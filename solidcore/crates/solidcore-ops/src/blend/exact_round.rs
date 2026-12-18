@@ -62,8 +62,6 @@ pub(crate) enum Made {
         radius: f64,
         centre: x::V3,
         arc: bool,
-        /// Where it touches each support, in the support's (u, v) (`None`: anywhere on a plane).
-        feet: Option<[[f64; 2]; 2]>,
     },
     /// A corner's patch on the ball of `radius` about `centre`.
     Corner { centre: x::V3, radius: f64 },
@@ -1171,7 +1169,6 @@ fn build(
             radius: rd.round.radius(),
             centre: ends.get(ri)?[0].centre,
             arc: false,
-            feet: None,
         });
     }
     // each corner's patch: the ball's triangle between its three contacts, bounded by the three
@@ -1612,7 +1609,6 @@ fn on_kernel(
                 radius,
                 centre,
                 arc,
-                feet,
             } => {
                 let (Some(a), Some(b)) = (result_face(s0), result_face(s1)) else {
                     return Ok(None);
@@ -1623,7 +1619,6 @@ fn on_kernel(
                     radius,
                     centre,
                     arc,
-                    feet,
                 });
             }
             Made::Corner { centre, radius } => kept_corners.push(KeptCorner {

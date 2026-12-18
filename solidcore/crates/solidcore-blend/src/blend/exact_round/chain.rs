@@ -114,9 +114,6 @@ pub struct ChainFace {
     pub centre: V3,
     /// The net's natural normal, du x dv, points out of the material.
     pub forward: bool,
-    /// Where the round touches the cap and the side at the link's start, in their (u, v)
-    /// (each surface's own, or its net's where it is held as one).
-    pub feet: [[f64; 2]; 2],
 }
 
 /// A chain's rounds: each vertex's section (in chain order: link k starts at section k) and
@@ -143,12 +140,6 @@ fn outward_at(
     let (_, du, dv) = eval.derivs(uv[0], uv[1])?;
     let n = unit(cross([du.x, du.y, du.z], [dv.x, dv.y, dv.z]))?;
     Some(if outward { n } else { scale(n, -1.0) })
-}
-
-/// The (u, v) of `p`, a point on `surface` (held as `net` where given).
-fn uv_on(surface: &Surface, net: Option<&Surface>, p: V3, accept: f64) -> Option<[f64; 2]> {
-    let eval = SurfaceEval::new(net.unwrap_or(surface)).ok()?;
-    eval.project(Vec3::new(p[0], p[1], p[2]), None, accept)
 }
 
 /// A plane's unit natural normal and a point of it.
@@ -536,10 +527,6 @@ pub fn chain_round(chain: &Chain<'_>) -> Option<ChainRound> {
         let (net0, net1) = (nets.get(k)?, nets.get(k1)?);
         let n_in = inward(k, false)?;
         let centre = add(add(l.from, scale(n_in, r)), scale(down, r));
-        let feet = [
-            uv_on(chain.cap, None, s0.a, 100.0 * tol)?,
-            uv_on(l.side, l.side_net, s0.b, 100.0 * tol)?,
-        ];
         // u runs from the cap down the side, v along the chain
         let forward = dot(cross(scale(n_in, -1.0), tangent(k, false)?), nc) > 0.0;
         let face = match *turns.get(k)? {
@@ -596,7 +583,6 @@ pub fn chain_round(chain: &Chain<'_>) -> Option<ChainRound> {
                     arc: false,
                     centre,
                     forward,
-                    feet,
                 }
             }
             Run::About(c, angle) => {
@@ -618,7 +604,6 @@ pub fn chain_round(chain: &Chain<'_>) -> Option<ChainRound> {
                     let p = add(add(c, ax), scale(turned, 1.0 / wmid));
                     *oh = [p[0] * h[3], p[1] * h[3], p[2] * h[3], h[3]];
                 }
-                let x = unit(sub(l.from, c))?;
                 ChainFace {
                     cap_contact: {
                         let (curve, form) = circle_arc(c, nc, s0.a, angle)?;
@@ -628,22 +613,23 @@ pub fn chain_round(chain: &Chain<'_>) -> Option<ChainRound> {
                         let (curve, form) = circle_arc(add(c, scale(down, r)), nc, s0.b, angle)?;
                         (curve, Some(form))
                     },
-                    label: Surface::Torus {
-                        frame: Frame {
-                            origin: add(c, scale(down, r)),
-                            x_axis: x,
-                            y_axis: cross(nc, x),
-                        },
-                        major_radius: major,
-                        minor_radius: r,
-                        tube_start: 0.0,
+                    label: Surface::PlacedRevolution {
+                        profile: Box::new(s0.form.clone()),
+                        origin: c,
+                        axis: if angle > 0.0 { nc } else { scale(nc, -1.0) },
+                        matrix: [
+                            [1.0, 0.0, 0.0, 0.0],
+                            [0.0, 1.0, 0.0, 0.0],
+                            [0.0, 0.0, 1.0, 0.0],
+                            [0.0, 0.0, 0.0, 1.0],
+                        ],
+                        forward: true,
                     },
                     net: Some(tensor(&[*net0, mid, *net1], &[1.0, wmid, 1.0])?),
                     domain: [[0.0, 1.0], [0.0, 1.0]],
                     arc: true,
                     centre,
                     forward,
-                    feet,
                 }
             }
         };

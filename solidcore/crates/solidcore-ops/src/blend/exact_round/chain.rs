@@ -385,7 +385,8 @@ pub(super) fn round_chain(input: &Input<'_>, picked: &[u32], radius: f64) -> Opt
     }
     // the record: each section's contacts and arc, then each link's contacts and face
     let mut out = rec.clone();
-    let tol = rec.tolerance;
+    // the edges and vertices the rounds make, at the sessions' tolerance (`made_tolerance`)
+    let tol = solidcore::blend::exact_round::made_tolerance(rec.tolerance);
     let mut touched: Vec<(u32, u32)> = Vec::new();
     let mut made: Vec<u32> = Vec::new();
     let mut made_as: Vec<Made> = Vec::new();
@@ -527,7 +528,6 @@ pub(super) fn round_chain(input: &Input<'_>, picked: &[u32], radius: f64) -> Opt
             radius,
             centre: face.centre,
             arc: face.arc,
-            feet: Some(face.feet),
         });
     }
     finish(rec, out, &touched, &made, made_as)
@@ -893,14 +893,20 @@ mod tests {
             .filter(|f| matches!(f.surface, r::Surface::Cylinder { .. }))
             .count();
         assert_eq!(cylinders, 8, "each straight run's round is a cylinder");
-        // each corner's round is a torus held as its rational biquadratic net: about the
-        // vertical axis through its corner's centre, major radius rc - r, tube centre r under
-        // the top, minor radius r; every point of the net is on it
+        // each corner's round is an analytic torus, its NURBS form a rational biquadratic net:
+        // about the vertical axis through its corner's centre, major radius rc - r, tube centre
+        // r under the top, minor radius r; every point of the net is on it
         let (rc, r) = (5.0f64, 2.0f64);
         let centres = [[rc, rc], [40.0 - rc, rc], [rc, 30.0 - rc], [40.0 - rc, 30.0 - rc]];
         let mut tori = 0;
         for f in &out.faces {
-            let r::Surface::RationalSpline { homogeneous, .. } = &f.surface else {
+            assert!(
+                !matches!(f.surface, r::Surface::RationalSpline { .. }),
+                "no round is left a bare NURBS"
+            );
+            let (r::Surface::Torus { .. }, Some(r::Surface::RationalSpline { homogeneous, .. })) =
+                (&f.surface, &f.nurbs)
+            else {
                 continue;
             };
             assert_eq!(
