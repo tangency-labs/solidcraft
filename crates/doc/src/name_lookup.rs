@@ -693,6 +693,52 @@ fn recover_old_copied_blend_edge(b: &ModelBody, name: &str, near: Vec3) -> Optio
     found
 }
 
+/// Resolve a construction reference that uses the supporting circle or line, not its extent.
+/// A former half-rim may become a full circle; this must never be used by blends or paths.
+pub(crate) fn locate_supporting_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, String> {
+    let mut recovered = false;
+    let hit = locate_edge(b, name, near).or_else(|miss| {
+        let whole = numbered_edge_whole_faces(name).ok_or_else(|| miss.clone())?;
+        if !whole.iter().all(|face| faces_with_stem(b, face).len() == 1) {
+            return Err(miss);
+        }
+        let hit = locate_edge(b, &whole.join("|"), near)?;
+        if !hit.verified {
+            return Err(miss);
+        }
+        recovered = true;
+        Ok(hit)
+    })?;
+    // Some kernels store a periodic seam with one use, others with two uses of
+    // the same face. The deduplicated face list identifies both representations.
+    let topology = b.body.topology();
+    let faces = topology.edge_faces(hit.edge);
+    if let [face] = faces.as_slice() {
+        // Only the actual junction selects a rim. A point just below it still
+        // selects the straight seam, even within the display pick tolerance.
+        let reach = (b.body.size() * 1e-6).max(1e-6);
+        let mut rims = (0..topology.edge_count()).filter(|&edge| {
+            let adjacent = topology.edge_faces(edge);
+            adjacent.len() == 2
+                && adjacent.contains(face)
+                && solidcraft_kernel::edge_circle(&b.body, edge).is_some()
+                && solidcraft_kernel::edge_distance(&b.body, edge, near).ok().flatten().is_some_and(|d| d.is_finite() && d <= reach)
+        });
+        if let Some(edge) = rims.next()
+            && rims.next().is_none()
+        {
+            return Ok(EdgeHit { edge, point: near, verified: hit.verified, on_point: true });
+        }
+    }
+    if recovered
+        && (solidcraft_kernel::edge_circle(&b.body, hit.edge).is_none()
+            || !solidcraft_kernel::edge_distance(&b.body, hit.edge, near).ok().flatten().is_some_and(|d| d.is_finite() && d <= pick_reach(b)))
+    {
+        return Err(format!("edge `{name}` no longer exists at the pick"));
+    }
+    Ok(hit)
+}
+
 fn recover_numbered_projected_edge(b: &ModelBody, name: &str, near: Vec3) -> Option<EdgeHit> {
     if b.body.is_mesh() || !near.is_finite() {
         return None;

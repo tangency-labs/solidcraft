@@ -3795,6 +3795,29 @@ pub fn canvas_items(app: &SolveApp, id: ObjectId) -> Vec<Item> {
 /// the image and their true distance) or straightening it (two points along an edge of the
 /// image and the direction that edge should have, #11989). Live edits of one opening are one
 /// undo step. Tracing a region (#20798) takes one click on the image and a colour tolerance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CanvasGripKind {
+    Move,
+    Scale,
+    Rotate,
+    Opacity,
+    FlipH,
+    FlipV,
+    StretchX,
+    StretchY,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CanvasEditDrag {
+    pub(crate) kind: CanvasGripKind,
+    pub(crate) depth: usize,
+    pub(crate) pointer: [f64; 2],
+    pub(crate) center: [f64; 2],
+    pub(crate) width: f64,
+    pub(crate) height: f64,
+    pub(crate) angle: f64,
+}
+
 #[derive(Clone, Debug)]
 pub struct CanvasPanel {
     pub canvas: ObjectId,
@@ -3821,6 +3844,10 @@ pub struct CanvasPanel {
     pub angle: f64,
     /// Next viewport click sets Point A (`0`) or Point B (`1`) (#9108).
     pub next: u8,
+    /// Calibration marker currently dragged with the primary pointer.
+    pub(crate) dragging: Option<u8>,
+    /// Direct manipulation active while Edit Canvas is open.
+    pub(crate) edit_drag: Option<CanvasEditDrag>,
     /// A click on the image has set Point B: Straighten's hint then asks for the direction and
     /// the Straighten button rather than for Point A again (#11989).
     pub picked_both: bool,
@@ -3852,6 +3879,8 @@ impl CanvasPanel {
             direction: 0,
             angle: 0.0,
             next: 0,
+            dragging: None,
+            edit_drag: None,
             picked_both: false,
         }
     }
@@ -4641,7 +4670,10 @@ fn entry_row(
     let built_key = built_key.filter(|_| !built.is_empty());
     let (selected, mark) = acts.lit.row(app, e);
     let visible = e.is_visible(app);
-    let eye_note = (visible && parent_hidden && (comp == 0 || path.is_some()))
+    // The open sketch is drawn even in a hidden folder.
+    let drawn_open =
+        folder == "sketches" && e.key.parse().is_ok_and(|id| solidcraft_engine::view::open_sketch_drawn_at(&app.session, id, path.unwrap_or(&[])));
+    let eye_note = (visible && parent_hidden && !drawn_open && (comp == 0 || path.is_some()))
         .then(|| app.session.item_hiding_folder(&solidcraft_engine::Session::folder_scope(path.unwrap_or(&[])), comp, folder, &e.key))
         .flatten()
         .map(|key| hidden_by_folder(app, &key));
