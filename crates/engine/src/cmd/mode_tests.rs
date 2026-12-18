@@ -233,3 +233,21 @@ fn assemble_cancel_puts_back_moves_not_captured() {
     assert_eq!(origin(&s, free), [0.0, 0.0, 0.0], "Cancel takes the move back");
     assert!(s.pending_moves.is_empty());
 }
+
+/// Cancel puts back what the mode hid or drew see-through, with the parts and annotations: the
+/// steps that did it are dropped with the rest, so nothing would show the body again.
+#[test]
+fn cancel_puts_back_what_the_mode_hid_or_made_see_through() {
+    for (begin, cancel) in [("assemble.begin", "assemble.cancel"), ("annotation.begin", "annotation.cancel")] {
+        let (mut s, free) = two_parts();
+        let before = s.visibility.clone();
+        run(&mut s, begin, json!({}));
+        run(&mut s, "browser.visibility", json!({"visible": false, "folder": "bodies"}));
+        run(&mut s, "browser.opacity", json!({"percent": 40, "paths": [[free]]}));
+        assert_ne!(s.visibility, before, "{begin}: the mode hid and faded bodies");
+        run(&mut s, cancel, json!({}));
+        assert_eq!(s.visibility, before, "{cancel} shows the bodies again and drops the opacity");
+        run(&mut s, "edit.undo", json!({}));
+        assert_ne!(s.visibility, before, "{cancel}: Undo brings back what the mode did");
+    }
+}
