@@ -47,11 +47,11 @@ fn spline(sk: &Sketch, id: &str) -> (Vec<usize>, bool, u8) {
     (pts.clone(), *control && nurbs.is_some(), *degree)
 }
 
-/// The issue's example: a 201-point fit spline rebuilt to a cubic within 0.01 mm takes well under
-/// 40 control points (a cubic on spans of 3.72 mm follows 5 sin(4πx/50) within 0.01 mm, de
-/// Boor's h^4 max|f''''| / 384 with max|f''''| = 0.01995: 14 spans; the halving search at most
-/// doubles them, 31 control points). The curve keeps its id and its two end points (the same
-/// points, where they were); the 199 inner fit points go.
+/// The issue's example: a 201-point fit spline rebuilt to a cubic within 0.01 mm takes 27
+/// control points, well under the issue's 40. The search adds one span a round and stops at the
+/// first fit within the tolerance, so 27 is pinned by 26 control points reaching a bound past
+/// 0.01 mm (checked below). The curve keeps its id and its two end points (the same points,
+/// where they were); the 199 inner fit points go.
 #[test]
 fn the_issue_s_201_point_spline_is_rebuilt_in_place_within_the_tolerance() {
     let mut s = new_sketch();
@@ -63,7 +63,7 @@ fn the_issue_s_201_point_spline_is_rebuilt_in_place_within_the_tolerance() {
     let r = run(&mut s, CMD, json!({"curve": id, "tolerance": 0.01}));
     assert_eq!(r["curve"], id.as_str());
     let points = r["points"].as_u64().unwrap();
-    assert_eq!(points, 0, "pin the count {r}");
+    assert_eq!(points, 27, "{r}");
     assert!(r["bound"].as_f64().unwrap() <= 0.01, "{r}");
     assert_eq!(r["closed"], false);
     assert_eq!(r["degree"], 3);
@@ -78,6 +78,10 @@ fn the_issue_s_201_point_spline_is_rebuilt_in_place_within_the_tolerance() {
     assert!((end.x - 50.0).abs() < 1e-9 && end.y.abs() < 1e-9, "{end:?}");
     // the 199 inner fit points; a fit spline drawn by command has no tangent handles
     assert_eq!(r["removed_points"].as_array().unwrap().len(), 199, "{r}");
+    let mut fewer = new_sketch();
+    run(&mut fewer, "sketch.spline.fit_point", json!({"points": sine_points()}));
+    let r = run(&mut fewer, CMD, json!({"curve": id, "points": 26}));
+    assert!(r["bound"].as_f64().unwrap() > 0.01, "{r}");
 }
 
 /// A count alone gives that many control points and reports the bound; a count too small for
