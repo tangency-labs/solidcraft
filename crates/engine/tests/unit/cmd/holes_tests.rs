@@ -71,6 +71,34 @@ fn a_through_hole_and_a_blind_tapped_hole_are_reported_with_their_specifications
 
 // Cutting an M4 × 0.7 thread splits the cylindrical wall into strips (#27480).
 // The ISO basic internal minor diameter is D − 5/4 of the fundamental triangle height.
+#[test]
+fn a_modelled_thread_keeps_the_through_hole_and_its_group() {
+    let mut s = crate::session();
+    plate(&mut s);
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"diameter": 3.3, "height": 10, "base": [15, 20, 0], "operation": "cut", "targets": ["Plate"], "name": "Drill"}),
+    );
+    run(&mut s, "solid.thread", json!({"face": [16.65, 20, 5], "designation": "M4x0.7", "modeled": true}));
+    let r = run(&mut s, "inspect.holes", json!({}));
+    assert_eq!(holes(&r).len(), 1, "{r}");
+    let h = at(&r, 15.0, 20.0);
+    assert!(close(&h["diameter"], 4.0 - 1.25 * 0.7 * 3_f64.sqrt() / 2.0), "{h}");
+    assert!(close(&h["depth"], 10.0) && h["through"] == true, "{h}");
+    assert_eq!(h["source_feature"]["name"], "Drill", "{h}");
+    assert_eq!(h["thread"], json!({"designation": "M4", "hand": "right", "modeled": true}), "{h}");
+    assert_eq!(r["groups"][0]["thread"], "M4", "{r}");
+    assert_eq!(r["groups"][0]["holes"], json!([0]), "{r}");
+
+    // A later, wider cut removes the thread. Inspection must report only the new plain bore.
+    run(&mut s, "solid.cylinder", json!({"diameter": 6, "height": 10, "base": [15, 20, 0], "operation": "cut", "targets": ["Plate"]}));
+    let plain = run(&mut s, "inspect.holes", json!({}));
+    assert_eq!(holes(&plain).len(), 1, "{plain}");
+    let h = at(&plain, 15.0, 20.0);
+    assert!(close(&h["diameter"], 6.0) && h.get("thread").is_none(), "{h}");
+}
+
 /// `within` keeps the holes whose entry point is in a box and the groups count
 /// those only; without it the reply is as it was. A malformed box is refused, never ignored.
 #[test]
@@ -110,34 +138,6 @@ fn within_keeps_the_holes_entered_in_a_box() {
     ] {
         assert!(s.execute("inspect.holes", &bad).is_err(), "{bad}");
     }
-}
-
-#[test]
-fn a_modelled_thread_keeps_the_through_hole_and_its_group() {
-    let mut s = crate::session();
-    plate(&mut s);
-    run(
-        &mut s,
-        "solid.cylinder",
-        json!({"diameter": 3.3, "height": 10, "base": [15, 20, 0], "operation": "cut", "targets": ["Plate"], "name": "Drill"}),
-    );
-    run(&mut s, "solid.thread", json!({"face": [16.65, 20, 5], "designation": "M4x0.7", "modeled": true}));
-    let r = run(&mut s, "inspect.holes", json!({}));
-    assert_eq!(holes(&r).len(), 1, "{r}");
-    let h = at(&r, 15.0, 20.0);
-    assert!(close(&h["diameter"], 4.0 - 1.25 * 0.7 * 3_f64.sqrt() / 2.0), "{h}");
-    assert!(close(&h["depth"], 10.0) && h["through"] == true, "{h}");
-    assert_eq!(h["source_feature"]["name"], "Drill", "{h}");
-    assert_eq!(h["thread"], json!({"designation": "M4", "hand": "right", "modeled": true}), "{h}");
-    assert_eq!(r["groups"][0]["thread"], "M4", "{r}");
-    assert_eq!(r["groups"][0]["holes"], json!([0]), "{r}");
-
-    // A later, wider cut removes the thread. Inspection must report only the new plain bore.
-    run(&mut s, "solid.cylinder", json!({"diameter": 6, "height": 10, "base": [15, 20, 0], "operation": "cut", "targets": ["Plate"]}));
-    let plain = run(&mut s, "inspect.holes", json!({}));
-    assert_eq!(holes(&plain).len(), 1, "{plain}");
-    let h = at(&plain, 15.0, 20.0);
-    assert!(close(&h["diameter"], 6.0) && h.get("thread").is_none(), "{h}");
 }
 
 #[test]
