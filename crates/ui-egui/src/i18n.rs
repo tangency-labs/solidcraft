@@ -1242,6 +1242,7 @@ mod tests {
     fn save_cache_warnings_read_in_the_interface_language() {
         install();
         let messages = [
+            "Model cache not saved: a sketch is being edited; opening this design will rebuild its model.",
             "Model cache not saved: there are no evaluated bodies to cache; opening this design will rebuild its model.",
             "Model cache not saved: feature Fillet {1} has an error; opening this design will rebuild its model.",
             "Model cache saved partially: feature Fillet {1} has an error and was left out of the cache; opening this design will re-evaluate only that feature.",
@@ -1258,6 +1259,8 @@ mod tests {
             }
         }
         let zh = Locale::for_language("zh").diagnostic(messages[0]);
+        assert!(zh.contains("正在编辑草图") && zh.contains("重新构建模型"), "{zh}");
+        let zh = Locale::for_language("zh").diagnostic(messages[1]);
         assert!(zh.contains("没有可缓存的已求值实体") && zh.contains("重新构建模型"), "{zh}");
         // Right-to-left catalogs hand out display order, where the first clause in reading
         // order sits on the right. The size/limit reason must be read before the "raise the
@@ -1267,7 +1270,7 @@ mod tests {
         // Joining two display-order clauses used to put the guidance on the right, i.e. first
         // in reading order.
         for language in ["ar", "he"] {
-            let translated = Locale::for_language(language).diagnostic(messages[4]);
+            let translated = Locale::for_language(language).diagnostic(messages[5]);
             let guidance = translated.find("max-file-size").unwrap_or_else(|| panic!("{language}: no guidance anchor: {translated}"));
             let size = translated.find("12").unwrap_or_else(|| panic!("{language}: no size anchor: {translated}"));
             assert!(guidance < size, "{language}: limit clause must precede guidance in reading order: {translated}");

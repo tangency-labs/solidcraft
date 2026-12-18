@@ -28770,6 +28770,86 @@ fn issue_31695_boss_foot_runs_out_over_round_disc_rim() {
     );
 }
 
+/// A block 10 wide and 30 tall, 10 deep, grooved by the half round of radius 5 about the middle
+/// of its top, which takes the whole top: the groove meets each side wall tangentially, two
+/// knife edges. Chamfered 3 on both faces, each distance is the straight line from the edge to
+/// its foot on the face, as on any other edge: 3 down the wall, and the chord 3 round the
+/// groove, `2 asin(3 / 10)` about its axis, `x = 0.9`, `y = 30 - 3 sqrt(91) / 10` (not the
+/// contacts of the ball of radius 3, whose foot on the wall is `sqrt(60) = 7.75` down, which
+/// took 7% too much). Each chamfer takes the triangle edge, wall foot, groove foot (27 / 20)
+/// less the groove's circular segment between the edge and its foot,
+/// `25 (2 asin(3 / 10) - sin(2 asin(3 / 10))) / 2`, so the volume is
+/// `2973 - 15 sqrt(91) + 500 asin(3 / 10) - 125 pi`; the area is twice the section and 10 times
+/// its perimeter (the bottom 10, the walls 27 each, the groove `5 pi - 20 asin(3 / 10)`, the
+/// chamfers `sqrt(18 - 1.8 sqrt(91))` each). Both knife edges, and each alone.
+#[test]
+fn a_knife_edges_chamfer_distances_are_along_its_faces() {
+    all_fixes();
+    let root = 91f64.sqrt();
+    let turn = det::asin(0.3);
+    let chamfer = (18.0 - 1.8 * root).sqrt();
+    let removed = (1.35 - 25.0 * turn + 0.75 * root) * 10.0;
+    let grooved = (300.0 - 12.5 * PI) * 10.0;
+    let section = |cut: f64| 300.0 - 12.5 * PI - cut * (1.35 - 25.0 * turn + 0.75 * root);
+    // the perimeter with `cut` knife edges chamfered: each trades 3 of wall and the groove's arc
+    // to its foot (10 asin(3 / 10)) for the chamfer
+    let perimeter = |cut: f64| 10.0 + 60.0 + 5.0 * PI + cut * (chamfer - 3.0 - 10.0 * turn);
+    let both = 2973.0 - 15.0 * root + 500.0 * turn - 125.0 * PI;
+    assert!((grooved - 2.0 * removed - both).abs() < 1e-9 * both);
+    let both_area = 1234.6 - 3.0 * root - 100.0 * turn + 25.0 * PI + 20.0 * chamfer;
+    assert!((2.0 * section(2.0) + 10.0 * perimeter(2.0) - both_area).abs() < 1e-9 * both_area);
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+        start: [a[0], a[1], 0.0],
+        end: [b[0], b[1], 0.0],
+    };
+    let profile = [
+        line([0.0, 0.0], [10.0, 0.0]),
+        line([10.0, 0.0], [10.0, 30.0]),
+        Curve::Arc {
+            center: [5.0, 30.0, 0.0],
+            axis: [0.0, 0.0, -1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 5.0,
+            start: 0.0,
+            end: PI,
+        },
+        line([0.0, 30.0], [0.0, 0.0]),
+    ];
+    for knives in [
+        vec![[0.0, 30.0, 5.0], [10.0, 30.0, 5.0]],
+        vec![[0.0, 30.0, 5.0]],
+        vec![[10.0, 30.0, 5.0]],
+    ] {
+        let body = extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            10.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        assert!(rel(volume(&body), grooved) < 1e-9);
+        let edges: Vec<usize> = knives.iter().map(|&p| edge_at(&body, p)).collect();
+        blend(&body, Blend::Chamfer, &edges, &[3.0], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{knives:?}: {e:?}"));
+        assert!(body.is_manifold_solid().unwrap(), "{knives:?}");
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{knives:?}: {report}");
+        let cut = knives.len() as f64;
+        let (want_v, want_a) = (
+            10.0 * section(cut),
+            2.0 * section(cut) + 10.0 * perimeter(cut),
+        );
+        let (v, a) = (body.volume(1e-12).unwrap(), body.area(1e-12).unwrap());
+        assert!(
+            rel(v, want_v) <= 1e-9,
+            "{knives:?}: volume {v}, not {want_v}"
+        );
+        assert!(rel(a, want_a) <= 1e-9, "{knives:?}: area {a}, not {want_a}");
+    }
+}
+
 /// tangency-labs/solidcore#3466 (T-6921): a round of a disc's bottom rim where a boss stands on
 /// the bottom face near the rim. Where the face between the rim and the boss's foot is
 /// narrower than the round, the round's contact line on it would lie inside the boss's foot:
