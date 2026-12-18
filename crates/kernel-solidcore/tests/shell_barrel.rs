@@ -758,6 +758,53 @@ fn issue_30027_shell_keeps_the_outside_round_and_resolves_the_inside() {
     }
 }
 
+/// The crown of #30027 at scale `s`: a 60s x 40s x 25s block, its uprights rounded 8s, the loop
+/// around its top rounded rho, open at the bottom, wall t. What a round rb takes off the top loop
+/// of a rounded rectangle (l x w, corners rc) is (1 - π/4)·rb² along the straight edges and the
+/// ring of revolution at each corner.
+fn crown_30027(s: f64, rho: f64, t: f64) -> f64 {
+    let k = 1.0 - 0.25 * PI;
+    let loop_round = |l: f64, w: f64, rc: f64, rb: f64| {
+        k * rb * rb * (2.0 * (l - 2.0 * rc) + 2.0 * (w - 2.0 * rc)) + PI * rb * rb * ((2.0 - 0.5 * PI) * rc - (5.0 / 3.0 - 0.5 * PI) * rb)
+    };
+    let (a, b, c, rc) = (60.0 * s, 40.0 * s, 25.0 * s, 8.0 * s);
+    let outer = (a * b - (4.0 - PI) * rc * rc) * c - loop_round(a, b, rc, rho);
+    let inner = ((a - 2.0 * t) * (b - 2.0 * t) - (4.0 - PI) * (rc - t) * (rc - t)) * (c - t) - loop_round(a - 2.0 * t, b - 2.0 * t, rc - t, rho - t);
+    outer - inner
+}
+
+/// Issue #30027 at scale 1000 (cads-last-stand `chain.crown.1c0765824e`): the crown block
+/// 60000 x 40000 x 25000 with its uprights rounded 8000 and the loop around its top 3000.0001,
+/// hollowed to walls 3000 with the bottom open, so the cavity keeps an inside round of radius
+/// 1e-4 on a part 60000 long.
+#[test]
+fn issue_30027_shell_crown_at_scale_1000_with_a_round_a_hair_larger_than_the_wall() {
+    // The corpus's exact volume.
+    let want = crown_30027(1000.0, 3000.0001, 3000.0);
+    assert!((want - 18_355_048_041_416.333).abs() < 1e-1, "{want}");
+    let block = box_solid(Vec3::ZERO, Vec3::new(60_000.0, 40_000.0, 25_000.0)).unwrap();
+    let uprights = [
+        Vec3::new(0.0, 0.0, 12_500.0),
+        Vec3::new(60_000.0, 0.0, 12_500.0),
+        Vec3::new(0.0, 40_000.0, 12_500.0),
+        Vec3::new(60_000.0, 40_000.0, 12_500.0),
+    ];
+    let tops = [
+        Vec3::new(30_000.0, 0.0, 25_000.0),
+        Vec3::new(30_000.0, 40_000.0, 25_000.0),
+        Vec3::new(0.0, 20_000.0, 25_000.0),
+        Vec3::new(60_000.0, 20_000.0, 25_000.0),
+        Vec3::new(3_200.0, 1_600.0, 25_000.0),
+        Vec3::new(3_200.0, 38_400.0, 25_000.0),
+        Vec3::new(56_800.0, 1_600.0, 25_000.0),
+        Vec3::new(56_800.0, 38_400.0, 25_000.0),
+    ];
+    let rounded = fillet(&fillet(&block, &uprights, 8_000.0).unwrap(), &tops, 3_000.0001);
+    let mut failures = Vec::new();
+    shell_30027("crown at scale 1000, d=1e-4", rounded, Vec3::new(30_000.0, 20_000.0, 0.0), 3_000.0, want, &mut failures);
+    assert!(failures.is_empty(), "#30027 crown at scale 1000:\n{}", failures.join("\n"));
+}
+
 /// Issue #30027's corpus parts (cads-last-stand `chain.tray`, `chain.cup`, `chain.cone_cap`,
 /// `chain.crown` with the round `eps` over the wall), shelled with the inside round of radius d.
 /// Each closed form is checked against the corpus's exact volume at d = 2e-5 (the tray's less
@@ -785,17 +832,7 @@ fn issue_30027_shell_corpus_parts_with_a_round_a_hair_larger_than_the_wall() {
         let i3 = 2.0 / 3.0 - sin_t + sin_t * sin_t * sin_t / 3.0;
         PI * zt / 3.0 * (r0 * r0 + r0 * rt + rt * rt) + PI * rho * (rc * rc * i1 + 2.0 * rc * rho * i2 + rho * rho * i3)
     };
-    // What a round rb takes off the top loop of a rounded rectangle (l x w, corners rc).
-    let loop_round = |l: f64, w: f64, rc: f64, rb: f64| {
-        k * rb * rb * (2.0 * (l - 2.0 * rc) + 2.0 * (w - 2.0 * rc)) + PI * rb * rb * ((2.0 - 0.5 * PI) * rc - (5.0 / 3.0 - 0.5 * PI) * rb)
-    };
-    // A 60 x 40 x 25 block, uprights rounded 8, the top loop rho, open at the bottom, wall t.
-    let crown = |rho: f64, t: f64| {
-        let outer = (2400.0 - (4.0 - PI) * 64.0) * 25.0 - loop_round(60.0, 40.0, 8.0, rho);
-        let inner = ((60.0 - 2.0 * t) * (40.0 - 2.0 * t) - (4.0 - PI) * (8.0 - t) * (8.0 - t)) * (25.0 - t)
-            - loop_round(60.0 - 2.0 * t, 40.0 - 2.0 * t, 8.0 - t, rho - t);
-        outer - inner
-    };
+    let crown = |rho: f64, t: f64| crown_30027(1.0, rho, t);
     let (r0, r1, hc, tc) = (30.0_f64, 21.0_f64, 40.0_f64, 2.0_f64);
     let theta = ((r0 - r1) / hc).det_atan();
     let cone_cap =
