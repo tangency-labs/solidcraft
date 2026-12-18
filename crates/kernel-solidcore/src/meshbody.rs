@@ -8,7 +8,7 @@ use std::hash::{Hash, Hasher};
 use solidcore_record::Vec3;
 use solidcraft_geom::Mesh;
 
-use crate::body::Body;
+use crate::body::{Body, FaceInfo};
 use crate::{KernelError, Result};
 
 /// Most triangles in one mesh body: kernel-api's, so every build names it.
@@ -60,6 +60,12 @@ impl TriMesh {
     pub(crate) fn measure(&self) -> (solidcraft_geom::MeshMeasure, solidcraft_geom::Aabb3) {
         let m = self.to_mesh();
         (m.measure(), m.bounds())
+    }
+
+    /// The one face that a mesh body reports, measured on its oriented facets.
+    pub(crate) fn as_face(&self) -> FaceInfo {
+        let (area, centroid, plane_normal) = solidcore_tess::faceted_face_properties(&self.to_mesh());
+        FaceInfo { index: 0, area, centroid, plane_normal }
     }
 
     /// Triangle count.

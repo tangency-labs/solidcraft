@@ -4416,40 +4416,27 @@ impl Body {
         })
     }
 
-    /// Faces with area and centroid.
-    pub fn faces(&self, tol: f64) -> Result<Vec<FaceInfo>> {
-        let t = MeshTolerance::chord(tol);
-        // A body whose mesh is not its own plan's (a mesh body, one another kernel holds, a placed
-        // copy, one keeping its meshes) is meshed as [`Body::mesh`] meshes it.
-        let m = if self.mesh_flagged_for_itself() { self.triangles(&t)? } else { self.mesh(&t)? };
-        let nf = self.face_count();
-        let mut acc: Vec<(f64, Vec3, Vec3, bool)> = vec![(0.0, Vec3::ZERO, Vec3::ZERO, true); nf];
-        for (t, f) in m.triangles.iter().zip(&m.tri_face) {
-            let Some([a, b, c]) = m.tri(t) else { continue };
-            let cr = (b - a).cross(c - a);
-            let ar = cr.len() * 0.5;
-            if let Some(slot) = acc.get_mut(*f as usize) {
-                slot.0 += ar;
-                slot.1 += (a + b + c) * (ar / 3.0);
-                if let Some(n) = cr.normalized() {
-                    if slot.2 == Vec3::ZERO {
-                        slot.2 = n;
-                    } else if slot.2.dot(n) < 1.0 - 1e-6 {
-                        slot.3 = false;
-                    }
-                }
-            }
+    /// Face properties in canonical order. Areas and centroids are integrated over the trimmed
+    /// B-rep at [`FACE_AREA_ACCURACY`], and planar normals come from the faces' geometry and
+    /// orientation. A mesh body gives one face measured on its stored facets. The chord argument
+    /// is retained for callers and has no effect on either measurement.
+    pub fn faces(&self, _tol: f64) -> Result<Vec<FaceInfo>> {
+        let body = self.own().unwrap_or(self);
+        if let Some(mesh) = &body.mesh {
+            return Ok(vec![mesh.as_face()]);
         }
-        Ok(acc
-            .into_iter()
-            .enumerate()
-            .map(|(index, (area, c, n, planar))| FaceInfo {
-                index,
-                area,
-                centroid: if area > 0.0 { c / area } else { Vec3::ZERO },
-                plane_normal: (planar && n != Vec3::ZERO).then_some(n),
+        body.require_brep("faces")?;
+        (0..body.record.faces.len())
+            .map(|index| {
+                if crate::watch::cancelled() {
+                    return Err(crate::watch::cancelled_error("faces"));
+                }
+                let (area, centroid) =
+                    body.face_centroid(index)?.ok_or_else(|| KernelError::Failed(format!("face {index}: area centroid unavailable")))?;
+                let plane_normal = body.face_plane_normal(index)?.map(|normal| v3(normal.value));
+                Ok(FaceInfo { index, area, centroid, plane_normal })
             })
-            .collect())
+            .collect()
     }
 
     /// Index of the edge closest to `p` (by polyline distance).
