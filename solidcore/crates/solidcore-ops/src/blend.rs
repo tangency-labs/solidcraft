@@ -3674,7 +3674,11 @@ fn blend_impl_in(
         // contact line on a flat face runs off it into a wall standing on that face, or because
         // the face narrows to a point where the wall's foot touches the edge: the blend on the
         // part without the wall's solid, the part's material within the wall carried on
-        // through the face given back ([`round_into_wall::blend_into_walls`])
+        // through the face given back ([`round_into_wall::blend_into_walls`]).
+        // (tangency-labs/solidcraft#18424) A wall's foot left open, ending on the picked edge
+        // where the face narrows to a point, is such a wall too, and there the edge of the
+        // narrowing face picked alone is refused as having no room: that refusal is taken
+        // here only where the kernel plans a foot left open.
         Err(refused)
             if matches!(kind, Blend::Round | Blend::Chamfer)
                 && in_turn == InTurn::No
@@ -3684,6 +3688,7 @@ fn blend_impl_in(
                 && matches!(
                     refused,
                     Error::FaceClosesToPoint { .. }
+                        | Error::NoRoom
                         | Error::TooLarge {
                             why: Some(RoomReason::RunsIntoMaterial),
                             ..
@@ -3691,13 +3696,36 @@ fn blend_impl_in(
                 ) =>
         {
             let note = crate::session::note();
-            match round_into_wall::blend_into_walls(body, order, kind, edges, &each, options) {
-                Ok(Some(made)) => {
+            let open_only = matches!(refused, Error::NoRoom);
+            match round_into_wall::blend_into_walls(
+                body, order, kind, edges, &each, options, open_only,
+            ) {
+                Ok(Some(round_into_wall::IntoWalls::Made(made))) => {
                     return Ok(Blended {
                         dropped: vec![false; edges.len()],
                         holes: Vec::new(),
                         made,
                     });
+                }
+                // a foot left open and the step not built at this size (the narrowing face's
+                // blend too large without the walls, or none of it left): too large, and no
+                // size named (the kernel's refusal says no size fits, or estimates one for
+                // the face without its narrowing)
+                Ok(Some(round_into_wall::IntoWalls::TooLarge { at, why })) => {
+                    crate::session::note_back(note);
+                    Err(Error::TooLarge {
+                        size: 0.0,
+                        kind: if kind == Blend::Round {
+                            FitKind::Radius
+                        } else {
+                            FitKind::Distance
+                        },
+                        at: Some(at),
+                        face: None,
+                        why,
+                        builds: false,
+                        below: None,
+                    })
                 }
                 Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
                     return Err(e)

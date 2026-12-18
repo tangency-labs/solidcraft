@@ -704,7 +704,17 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   each round ending on the end face as an End of its own, a different event, not built yet.
   Rounded edges that leave the vertex along one tangent, within the blend's tangency tolerance
   (the shared face closes to a point there), have rails that run side by side or coincide at
-  every size, and are refused saying so. One such vertex is built: two plane faces that only
+  every size, and are refused saying so. Where the face that closes is flat and what closes it
+  is the foot of a cylinder wall standing on it, a foot that ends on the rounded edge at both
+  ends (a pocket's wall crossing a ledge's rim a few degrees off tangent), the application
+  builds the step (`solidcore-ops/src/blend/round_into_wall.rs`, SolidCraft #18424): the round
+  of the closing face on the part without the wall, the wall carried on through the face and
+  the part within it given back, then the edges past the foot's ends, each ending there as an
+  End of its own (cut square at the smooth vertex, or run on onto the wall where the End reads
+  the edge the wall cut as turning towards the blend). A size at which that step is not built
+  (the round of the closing face too large without the wall, or none of it left outside the
+  wall) is refused as too large, not as a face no size fits. One such vertex is built in the
+  kernel: two plane faces that only
   touch there, sharing no edge (a flat cut tangent to a cone's top rim), with two rounded edges
   on each, all four of one radius, convex, leaving the vertex along the planes' common line.
   The rounds are the opening of the body by the ball (convex edges, one radius), and the
