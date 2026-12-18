@@ -357,8 +357,16 @@ pub fn move_edge_onto_line(
     if (b - a).length() <= zone {
         return Ok(EdgeMove::Collapsed { side: k });
     }
+    // The unit direction of a vector known not to be zero (a side longer than the zone, a cross
+    // of lines that crossed), at any length: [`Vec3::unitize`] refuses one shorter than 1e-12,
+    // which a zone tolerance or an angular one of zero lets through.
+    let unit = |v: Vec3| {
+        v.length_and_unit()
+            .map(|(_, u)| u)
+            .ok_or_else(|| bad("a side or a crossing with no direction"))
+    };
     let sine = det::sin(kernel.tolerances.ang_tol_rad());
-    if (b - a).unitize()?.cross(along).length() > sine {
+    if unit(b - a)?.cross(along).length() > sine {
         return Ok(EdgeMove::NotParallel);
     }
     let (kp, kq) = (before(k, n), next(k1, n));
@@ -369,7 +377,7 @@ pub fn move_edge_onto_line(
         }
     }
     let line_of =
-        |from: Point3, to: Point3| -> Result<(Point3, Vec3)> { Ok((from, (to - from).unitize()?)) };
+        |from: Point3, to: Point3| -> Result<(Point3, Vec3)> { Ok((from, unit(to - from)?)) };
     let target = (line.point, along);
     let (first, second) = (line_of(p, a)?, line_of(b, q)?);
     let Some(new_a) = crossing(kernel, first, target)? else {
@@ -388,7 +396,7 @@ pub fn move_edge_onto_line(
     }
     // The sides beside it converging outward, the line past where they cross: both corners slide
     // forward, past each other, and the side itself turns round.
-    if (new_b - new_a).dot((b - a).unitize()?) < -zone {
+    if (new_b - new_a).dot(unit(b - a)?) < -zone {
         return Ok(EdgeMove::Folds { side: k });
     }
     let moved: Vec<Point3> = polygon
@@ -406,8 +414,8 @@ pub fn move_edge_onto_line(
         .collect();
     // The sides the move changed (the one moved and the two beside it) must not cross a side
     // not beside them. The polygon's plane holds the target and the side before the moved one,
-    // which are not parallel (they crossed).
-    let normal = first.1.cross(along).unitize()?;
+    // which are not parallel (they crossed): their cross is not zero, however short.
+    let normal = unit(first.1.cross(along))?;
     if let Some(side) = crossed(
         &moved,
         [kp, k, k1],
@@ -2068,6 +2076,33 @@ mod tests {
             move_edge_onto_line(&k, &notched, 0, &at(5.0)).unwrap(),
             EdgeMove::Crosses { side: 3 }
         );
+    }
+
+    #[test]
+    fn a_move_under_no_angular_tolerance_beside_a_nearly_parallel_side_is_made() {
+        // With no angular tolerance, the side from (-1, 1e-13) to (0, 0) beside the bottom of
+        // (0, 0), (10, 0), (10, 10), (-1, 1e-13) crosses the x axis (their cross has length
+        // 1e-13, not zero). Moving the bottom onto the x axis, where it lies already, meets its
+        // corners there again: (0, 0) (the side through (-1, 1e-13) with slope -1e-13 meets y = 0
+        // at x = 0) and (10, 0). The plane's normal from that cross, 1e-13 long, is below
+        // `Vec3::unitize`'s cutoff (a squared length of 1e-24) but is a direction.
+        let mut k = kernel();
+        k.tolerances.ang_tol_deg = 0.0;
+        let polygon = [
+            v(0.0, 0.0, 0.0),
+            v(10.0, 0.0, 0.0),
+            v(10.0, 10.0, 0.0),
+            v(-1.0, 1e-13, 0.0),
+        ];
+        let x_axis = Line3 {
+            point: v(0.0, 0.0, 0.0),
+            direction: v(1.0, 0.0, 0.0),
+        };
+        let got = moved(move_edge_onto_line(&k, &polygon, 0, &x_axis).unwrap());
+        for (g, w) in got.iter().zip(polygon) {
+            assert!((*g - w).length() < 1e-12, "{got:?}");
+        }
+        assert_eq!(got.len(), 4);
     }
 
     #[test]

@@ -3428,13 +3428,14 @@ impl FlatJoining {
         }
     }
 
-    /// The owner's sheet was moved off its joint with `other` by a later joint: not joined
-    /// there, unless a side of it lies on their line after all (read once every move is made).
-    fn lose(&mut self, owner: usize, other: usize) {
+    /// The owner's sheet was moved off its joint with `other` by a later move, for `why`
+    /// ([`MOVED_OFF`], [`CLOSED_BESIDE`]): not joined there, unless a side of it lies on their
+    /// line after all (read once every move is made).
+    fn lose(&mut self, owner: usize, other: usize, why: &'static str) {
         if let Some(slot) = self.meets.iter_mut().find(|(o, w, _)| (*o, *w) == (owner, other)) {
             slot.2 = false;
         }
-        self.keep(owner, other, MOVED_OFF);
+        self.keep(owner, other, why);
     }
 
     /// The owner's sheet kept its edge on the joint with `other`, for `why`: recorded once.
@@ -3769,6 +3770,10 @@ const FOLDS: &str =
 /// (a wall that steps in thickness where this sheet meets it).
 const MOVED_OFF: &str = "this sheet's edge there was moved onto its joint with another sheet, on another line (the wall it meets steps in thickness there, say), so the two sheets do not meet";
 
+/// Why a joint is not made when a later move of the side beside the one moved onto it closed
+/// that side up: the sheet touches the line at a point only.
+const CLOSED_BESIDE: &str = "a later move of the edge beside this sheet's edge there closed it up to a point, so the two sheets meet at a point only";
+
 /// Why a side is not moved onto the line its halfway plane meets the face closing the wall in,
 /// when it is not parallel to that line ([`EdgeMove::NotParallel`]).
 const RIM_NOT_PARALLEL: &str = "it is not parallel to the line the halfway plane meets that face in (further from it than the angular tolerance), or an edge beside it is parallel to that line and never reaches it, so the sheet keeps its own edge there";
@@ -3980,21 +3985,27 @@ enum WaitingFor {
 /// The sides moved onto joint lines, by (sheet, side): each line with its joint (owner, other).
 type Placed = HashMap<(usize, usize), Vec<(Line, (usize, usize))>>;
 
-/// Side `k` of sheet `n` (`sheet` as it is now) was moved again: each joint that had put it on
-/// another line, which it no longer lies on, is not made after all ([`FlatJoining::lose`]). The
-/// side moves onto one line only (a rib standing across a floor that steps in thickness: on one
-/// step's halfway plane, not both).
+/// Side `k` of sheet `n` (`sheet` as it is now) was moved again: each joint that had put it, or
+/// a side beside it, on a line it no longer lies on is not made after all
+/// ([`FlatJoining::lose`]). The side moves onto one line only (a rib standing across a floor that
+/// steps in thickness: on one step's halfway plane, not both). A side beside it keeps its line
+/// (its moved corner slides along it), but the move can close it up to a point, which lies on no
+/// line ([`CLOSED_BESIDE`]).
 fn moved_off(placed: &mut Placed, sheet: &Sheet, n: usize, k: usize, out: &mut FlatJoining) -> Result<()> {
-    let Some(lines) = placed.get_mut(&(n, k)) else { return Ok(()) };
-    let mut still = Vec::with_capacity(lines.len());
-    for (line, (owner, other)) in std::mem::take(lines) {
-        match ms::sides_on_line(&sheet.corners, &line) {
-            Ok(on) if !on.contains(&k) => out.lose(owner, other),
-            Err(e) if stops(&e) => return Err(ops_error("which sides of a sheet lie on a joint line", e)),
-            _ => still.push((line, (owner, other))),
+    let count = sheet.corners.len();
+    let beside = [if k == 0 { count.saturating_sub(1) } else { k - 1 }, if k + 1 >= count { 0 } else { k + 1 }];
+    for (side, why) in [(k, MOVED_OFF), (beside[0], CLOSED_BESIDE), (beside[1], CLOSED_BESIDE)] {
+        let Some(lines) = placed.get_mut(&(n, side)) else { continue };
+        let mut still = Vec::with_capacity(lines.len());
+        for (line, (owner, other)) in std::mem::take(lines) {
+            match ms::sides_on_line(&sheet.corners, &line) {
+                Ok(on) if !on.contains(&side) => out.lose(owner, other, why),
+                Err(e) if stops(&e) => return Err(ops_error("which sides of a sheet lie on a joint line", e)),
+                _ => still.push((line, (owner, other))),
+            }
         }
+        *lines = still;
     }
-    *lines = still;
     Ok(())
 }
 
@@ -4030,7 +4041,8 @@ fn sides_on(before: &[[f64; 3]], seen: [[f64; 3]; 2], matching: f64) -> Result<V
 /// has no length) waits until the others are made, as one may move the side's neighbour out of
 /// the way (a corner two moves bring to one place, whichever comes first); tried again while any
 /// is made, what is still not made leaves the side where it is, said why. A side moved onto a
-/// second joint's line, off the first's, is not joined to the first. Then a sheet not joined to
+/// second joint's line, off the first's, is not joined to the first, nor is one a move beside it
+/// closed up to a point. Then a sheet not joined to
 /// another is joined when a side of it lies on their line within the zone tolerance (a rib's
 /// foot moved onto it on one floor pair's edge lies on the other floor pair's line too).
 /// In a `survey` a joint the kernel refuses is recorded and the others are made; in a build the
@@ -9157,6 +9169,59 @@ mod tests {
         assert_eq!(sheet.corners, corners);
         assert!(matches!(join_side(&mut sheet, &corners, 0, (&at(2.0), Target::Joint), 1e-4, false).unwrap(), Side::Moved));
         assert_eq!(sheet.corners[..2], [[0.0, 2.0, 0.0], [10.0, 2.0, 0.0]]);
+    }
+
+    #[test]
+    fn a_joint_whose_side_a_move_beside_it_closes_up_is_not_made() {
+        // A sheet with corners (0, 0), (10, 0), (10, 10), (-10, 10) (pair 0). Its bottom side
+        // onto y = 2 (its joint with pair 1): the slanted left side y = -x meets y = 2 at
+        // (-2, 2), so the bottom runs from (-2, 2) to (10, 2). Its right side then onto x = -2:
+        // the bottom's moved corner slides along y = 2 to (-2, 2), onto its other corner, and the
+        // bottom closes up to a point. The triangle (-2, 2), (-2, 10), (-10, 10) left has area
+        // 8 · 8 / 2 = 32, so the sheet stands, but it meets pair 1's line at a point only: that
+        // joint is not made, and says why. Onto x = 5 instead the bottom keeps 7 of its length on
+        // y = 2, and the joint stays made.
+        let corners = vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [-10.0, 10.0, 0.0]];
+        // Corners met again on a slanted side round in their last bits.
+        let close = |got: &[[f64; 3]], want: &[[f64; 3]]| {
+            got.len() == want.len() && got.iter().zip(want).all(|(g, w)| g.iter().zip(w).all(|(a, b)| (a - b).abs() < 1e-12))
+        };
+        let start = |right: f64| {
+            let mut sheet = Sheet {
+                body: None,
+                faces: [0, 1],
+                thickness: 1.0,
+                corners: corners.clone(),
+                outline: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(10.0, 10.0), Vec2::new(-10.0, 10.0)]),
+                curved: false,
+                collapsed: false,
+                normal: [0.0, 0.0, 1.0],
+                frame: Plane::XY,
+                holes: vec![],
+                notes: vec![],
+            };
+            let bottom = Line { point: [0.0, 2.0, 0.0], direction: [1.0, 0.0, 0.0] };
+            let mut out = FlatJoining::default();
+            let mut placed: Placed = HashMap::new();
+            assert!(matches!(join_side(&mut sheet, &corners, 0, (&bottom, Target::Joint), 1e-4, false).unwrap(), Side::Moved));
+            assert!(close(&sheet.corners[..2], &[[-2.0, 2.0, 0.0], [10.0, 2.0, 0.0]]), "{:?}", sheet.corners);
+            moved_off(&mut placed, &sheet, 0, 0, &mut out).unwrap();
+            placed.entry((0, 0)).or_default().push((bottom, (0, 1)));
+            out.meets.push((0, 1, true));
+            let side = Line { point: [right, 0.0, 0.0], direction: [0.0, 1.0, 0.0] };
+            assert!(matches!(join_side(&mut sheet, &corners, 1, (&side, Target::Joint), 1e-4, true).unwrap(), Side::Moved));
+            moved_off(&mut placed, &sheet, 0, 1, &mut out).unwrap();
+            (sheet, out)
+        };
+        let (closed, out) = start(-2.0);
+        assert!(close(&closed.corners, &[[-2.0, 2.0, 0.0], [-2.0, 2.0, 0.0], [-2.0, 10.0, 0.0], [-10.0, 10.0, 0.0]]), "{:?}", closed.corners);
+        assert!((ms::corners_area(&closed.corners).unwrap() - 32.0).abs() < 1e-9);
+        assert_eq!(out.meets, [(0, 1, false)]);
+        assert_eq!(out.kept, [(0, 1, CLOSED_BESIDE)]);
+        let (open, out) = start(5.0);
+        assert!(close(&open.corners[..2], &[[-2.0, 2.0, 0.0], [5.0, 2.0, 0.0]]), "{:?}", open.corners);
+        assert_eq!(out.meets, [(0, 1, true)]);
+        assert!(out.kept.is_empty());
     }
 
     #[test]
