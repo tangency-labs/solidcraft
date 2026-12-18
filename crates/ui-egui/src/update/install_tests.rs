@@ -395,6 +395,17 @@ fn windows_installer_exit_codes_tell_whether_the_update_installed() {
     }
 }
 
+/// #34881 review: two installations side by side read different result files, and one program's
+/// file is the same whatever the case of its path (Windows paths ignore case).
+#[test]
+fn each_installation_reads_its_own_update_result() {
+    let user = install_result_file(Path::new(r"C:\Users\a\AppData\Local\Programs\SolidCraft\solidcraft.exe"));
+    let all = install_result_file(Path::new(r"C:\Program Files\SolidCraft\solidcraft.exe"));
+    assert_ne!(user, all);
+    assert_eq!(all, install_result_file(Path::new(r"C:\PROGRAM FILES\SolidCraft\SOLIDCRAFT.EXE")));
+    assert_eq!(all.parent(), Some(std::env::temp_dir().as_path()));
+}
+
 /// #33082: the exit code is read at one start only (the file is removed), and a file that holds
 /// no number gives nothing rather than a wrong message.
 #[test]

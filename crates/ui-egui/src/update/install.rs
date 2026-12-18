@@ -472,10 +472,18 @@ fn make_executable(_: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Where the Windows update writes the installer's exit code for the next start
-/// ([`relaunch_after`]).
-pub fn install_result_file() -> PathBuf {
-    std::env::temp_dir().join("solidcraft-update-result.txt")
+/// Where the Windows update of the program at `exe` writes the installer's exit code for that
+/// program's next start ([`relaunch_after`]). The name carries a digest of the program's path
+/// (case folded, as Windows paths are), so two installations side by side (one per user, one for
+/// all users) that share a temporary folder each read only their own result (#34881 review).
+pub fn install_result_file(exe: &Path) -> PathBuf {
+    std::env::temp_dir().join(format!("solidcraft-update-result-{:016x}.txt", path_digest(exe)))
+}
+
+/// FNV-1a over the lower-cased path: the same in the version that writes the result and the one
+/// that reads it, which `std`'s hashers do not promise.
+fn path_digest(path: &Path) -> u64 {
+    path.to_string_lossy().to_lowercase().bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
 }
 
 /// Why an update did not install, read from the installer's exit code.

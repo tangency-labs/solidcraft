@@ -786,7 +786,11 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
             // Only the Windows relaunch writes the installer's exit code; elsewhere the shared
             // temporary folder is not read at all (another user could put a FIFO there).
             #[cfg(windows)]
-            if let Some(why) = install::take_install_result(&install::install_result_file()).and_then(install::not_installed) {
+            if let Some(why) = std::env::current_exe()
+                .ok()
+                .and_then(|exe| install::take_install_result(&install::install_result_file(&exe)))
+                .and_then(install::not_installed)
+            {
                 let message = match why {
                     install::NotInstalled::InstallerBusy => tr!("update.not_installed_busy").to_string(),
                     install::NotInstalled::Failed(code) => tr!("update.not_installed", code = &code.to_string()).to_string(),
@@ -1021,7 +1025,7 @@ fn poll_install(app: &mut SolveApp) {
             // Windows the installer is followed by the new version (see install::relaunch_after).
             app.updater.launch = Some(match std::env::current_exe() {
                 #[cfg(windows)]
-                Ok(exe) => install::relaunch_after(program, args, &exe, &install::install_result_file()),
+                Ok(exe) => install::relaunch_after(program, args, &exe, &install::install_result_file(&exe)),
                 _ => (program.clone(), args.clone()),
             });
             app.updater.graphics_restart = false;
