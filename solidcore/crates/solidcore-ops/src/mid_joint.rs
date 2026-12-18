@@ -570,6 +570,10 @@ pub struct FilletWedge {
     pub t_min: f64,
     /// End of the fillet's axial span along `axis` from `axis_point`.
     pub t_max: f64,
+    /// Optional outward end trim plane at the low end (`p · n <= point · n + slack`).
+    pub end_lo: Option<OutwardPlane>,
+    /// Optional outward end trim plane at the high end (`p · n <= point · n + slack`).
+    pub end_hi: Option<OutwardPlane>,
 }
 
 /// The closed-form sharp-corner reconstruction of a concave cylindrical root fillet
@@ -598,14 +602,16 @@ pub struct RootFillet {
 /// straight tangent edges ([`solidcore::surface::mid_joint::root_fillet`]).
 ///
 /// # Errors
-/// The kernel's refusal ([`crate::Error::Status`]) of non-finite inputs, a non-positive radius, a
+/// The kernel's refusal ([`crate::Error::Refused`]) of non-finite inputs, a non-positive radius, a
 /// negative tolerance, or a zero-length axis or normal.
+#[allow(clippy::too_many_arguments)]
 pub fn root_fillet(
     cylinder: &CylinderFace,
     plane_a: &OutwardPlane,
     edge_a: [[f64; 3]; 2],
     plane_b: &OutwardPlane,
     edge_b: [[f64; 3]; 2],
+    end_planes: [Option<&OutwardPlane>; 2],
     tol: f64,
 ) -> Result<Option<RootFillet>> {
     let cyl = KernelCylinder {
@@ -616,43 +622,57 @@ pub fn root_fillet(
     };
     let ea = [vec(edge_a[0]), vec(edge_a[1])];
     let eb = [vec(edge_b[0]), vec(edge_b[1])];
+    let e0 = end_planes[0].map(plane);
+    let e1 = end_planes[1].map(plane);
+    let from_kernel_plane = |p: solidcore::surface::face_pair::OutwardPlane| OutwardPlane {
+        point: array(p.point),
+        outward: array(p.outward),
+    };
     run("mid_joint::root_fillet", |k| {
-        Ok(
-            kernel_root_fillet(k, &cyl, &plane(plane_a), ea, &plane(plane_b), eb, tol)?.map(|rf| {
-                RootFillet {
-                    sharp_edge: [array(rf.sharp_edge[0]), array(rf.sharp_edge[1])],
-                    strip_a: [
-                        array(rf.strip_a[0]),
-                        array(rf.strip_a[1]),
-                        array(rf.strip_a[2]),
-                        array(rf.strip_a[3]),
-                    ],
-                    strip_b: [
-                        array(rf.strip_b[0]),
-                        array(rf.strip_b[1]),
-                        array(rf.strip_b[2]),
-                        array(rf.strip_b[3]),
-                    ],
-                    probe_a: array(rf.probe_a),
-                    probe_b: array(rf.probe_b),
-                    probe_corner: array(rf.probe_corner),
-                    setback: rf.setback,
-                    wedge: FilletWedge {
-                        axis_point: array(rf.wedge.axis_point),
-                        axis: array(rf.wedge.axis),
-                        radius: rf.wedge.radius,
-                        q_a: array(rf.wedge.q_a),
-                        n_a: array(rf.wedge.n_a),
-                        v_a: array(rf.wedge.v_a),
-                        q_b: array(rf.wedge.q_b),
-                        n_b: array(rf.wedge.n_b),
-                        v_b: array(rf.wedge.v_b),
-                        t_min: rf.wedge.t_min,
-                        t_max: rf.wedge.t_max,
-                    },
-                }
-            }),
-        )
+        Ok(kernel_root_fillet(
+            k,
+            &cyl,
+            &plane(plane_a),
+            ea,
+            &plane(plane_b),
+            eb,
+            [e0.as_ref(), e1.as_ref()],
+            tol,
+        )?
+        .map(|rf| RootFillet {
+            sharp_edge: [array(rf.sharp_edge[0]), array(rf.sharp_edge[1])],
+            strip_a: [
+                array(rf.strip_a[0]),
+                array(rf.strip_a[1]),
+                array(rf.strip_a[2]),
+                array(rf.strip_a[3]),
+            ],
+            strip_b: [
+                array(rf.strip_b[0]),
+                array(rf.strip_b[1]),
+                array(rf.strip_b[2]),
+                array(rf.strip_b[3]),
+            ],
+            probe_a: array(rf.probe_a),
+            probe_b: array(rf.probe_b),
+            probe_corner: array(rf.probe_corner),
+            setback: rf.setback,
+            wedge: FilletWedge {
+                axis_point: array(rf.wedge.axis_point),
+                axis: array(rf.wedge.axis),
+                radius: rf.wedge.radius,
+                q_a: array(rf.wedge.q_a),
+                n_a: array(rf.wedge.n_a),
+                v_a: array(rf.wedge.v_a),
+                q_b: array(rf.wedge.q_b),
+                n_b: array(rf.wedge.n_b),
+                v_b: array(rf.wedge.v_b),
+                t_min: rf.wedge.t_min,
+                t_max: rf.wedge.t_max,
+                end_lo: rf.wedge.end_lo.map(from_kernel_plane),
+                end_hi: rf.wedge.end_hi.map(from_kernel_plane),
+            },
+        }))
     })
 }
 
@@ -660,8 +680,8 @@ pub fn root_fillet(
 /// ([`solidcore::surface::mid_joint::fillet_wedge_holds`]).
 ///
 /// # Errors
-/// The kernel's refusal ([`crate::Error::Status`]) of too many points, non-finite inputs, negative
-/// `slack`, a non-positive radius, inverted span, or zero-length vectors.
+/// The kernel's refusal ([`crate::Error::Refused`]) of too many points, non-finite inputs,
+/// negative `slack`, a non-positive radius, inverted span, or zero-length vectors.
 pub fn fillet_wedge_holds(wedge: &FilletWedge, points: &[[f64; 3]], slack: f64) -> Result<bool> {
     let w = KernelFilletWedge {
         axis_point: vec(wedge.axis_point),
@@ -675,6 +695,8 @@ pub fn fillet_wedge_holds(wedge: &FilletWedge, points: &[[f64; 3]], slack: f64) 
         v_b: vec(wedge.v_b),
         t_min: wedge.t_min,
         t_max: wedge.t_max,
+        end_lo: wedge.end_lo.as_ref().map(plane),
+        end_hi: wedge.end_hi.as_ref().map(plane),
     };
     let pts: Vec<Vec3> = points.iter().copied().map(vec).collect();
     run("mid_joint::fillet_wedge_holds", |_| {
@@ -1137,6 +1159,7 @@ mod tests {
             [[26.5, 0.0, 4.0], [26.5, 100.0, 4.0]],
             &rib,
             [[28.5, 0.0, 6.0], [28.5, 100.0, 6.0]],
+            [None, None],
             1e-4,
         )
         .unwrap()
@@ -1144,5 +1167,21 @@ mod tests {
         assert!((rf.setback - 2.0).abs() < 1e-12);
         assert!(fillet_wedge_holds(&rf.wedge, &[[28.5, 50.0, 4.0]], 1e-6).unwrap());
         assert!(!fillet_wedge_holds(&rf.wedge, &[[10.0, 50.0, 2.0]], 1e-6).unwrap());
+        assert!(matches!(
+            root_fillet(
+                &cyl,
+                &floor,
+                [[26.5, 0.0, 4.0], [26.5, 100.0, 4.0]],
+                &rib,
+                [[28.5, 0.0, 6.0], [28.5, 100.0, 6.0]],
+                [None, None],
+                -1.0,
+            ),
+            Err(crate::Error::Refused { .. })
+        ));
+        assert!(matches!(
+            fillet_wedge_holds(&rf.wedge, &[[28.5, 50.0, 4.0]], -1.0),
+            Err(crate::Error::Refused { .. })
+        ));
     }
 }

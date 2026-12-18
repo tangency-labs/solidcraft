@@ -1447,10 +1447,11 @@ const FILLET_WEDGE: &str = "surface::mid_joint::fillet_wedge_holds";
 
 /// The concave corner volume bounded by two planar walls (`q_a`/`n_a`, `q_b`/`n_b`), the two
 /// planes perpendicular to them through the fillet cylinder's axis (`v_a`, `v_b`), the concave
-/// fillet cylinder of `radius` about `(axis_point, axis)`, and the axial span `[t_min, t_max]`.
+/// fillet cylinder of `radius` about `(axis_point, axis)`, the axial span `[t_min, t_max]`, and
+/// any oblique planar end trims (`end_lo`, `end_hi`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FilletWedge {
-    /// A point on the fillet cylinder's axis.
+    /// A point on the fillet cylinder's axis (rebased near the tangent edges).
     pub axis_point: Point3,
     /// The fillet cylinder's unit axis direction.
     pub axis: Vec3,
@@ -1472,6 +1473,10 @@ pub struct FilletWedge {
     pub t_min: f64,
     /// End of the fillet's axial span along `axis` from `axis_point`.
     pub t_max: f64,
+    /// Optional outward end trim plane at the low end (`p · n <= point · n + slack`).
+    pub end_lo: Option<OutwardPlane>,
+    /// Optional outward end trim plane at the high end (`p · n <= point · n + slack`).
+    pub end_hi: Option<OutwardPlane>,
 }
 
 /// The closed-form sharp-corner reconstruction of a concave cylindrical root fillet meeting two
@@ -1517,14 +1522,20 @@ fn tangent_edge_span(edge: [Point3; 2], q: Point3, u: Vec3, accept: f64) -> Opti
 /// tangentially, and if so returns its sharp root edge, the two extension strips carrying each
 /// face up to that line, interior probe points for solid-material checks, and the fillet wedge.
 ///
+/// `end_planes` supplies optional outward planar end trims at the fillet's two ends (in either
+/// order). Where an end plane contains both tangent endpoints and faces outward from that end, it
+/// determines the sharp endpoint and clips both strips to that plane; otherwise, only a square end
+/// (matching axial coordinates within `tol` / zone tolerance) is accepted.
+///
 /// `Ok(None)` is an answer, not a failure: the cylinder is convex (material toward its axis), not
-/// tangent to both planes within `tol` (or the kernel's zone tolerance), the planes are parallel
-/// or nearly 180° opposite, either edge lies off its tangent generatrix, or the two edges do not
-/// overlap axially or differ by more than a mitre setback.
+/// tangent to both planes across the full edge span within `tol` (or the kernel's zone tolerance),
+/// the planes are parallel or antiparallel within the angular tolerance, either edge lies off its
+/// tangent generatrix, or either end cannot be established.
 ///
 /// # Errors
 /// [`SolidError::InvalidInput`] for non-finite inputs, a non-positive radius, a negative
 /// tolerance, or a zero-length axis or normal.
+#[allow(clippy::too_many_arguments)]
 pub fn root_fillet(
     kernel: &Kernel,
     cylinder: &CylinderFace,
@@ -1532,6 +1543,7 @@ pub fn root_fillet(
     edge_a: [Point3; 2],
     plane_b: &OutwardPlane,
     edge_b: [Point3; 2],
+    end_planes: [Option<&OutwardPlane>; 2],
     tol: f64,
 ) -> Result<Option<RootFillet>> {
     let bad = |reason| SolidError::InvalidInput {
@@ -1547,6 +1559,10 @@ pub fn root_fillet(
         && finite(plane_b.outward)
         && edge_a.iter().all(|p| finite(*p))
         && edge_b.iter().all(|p| finite(*p))
+        && end_planes
+            .iter()
+            .flatten()
+            .all(|ep| finite(ep.point) && finite(ep.outward))
         && tol.is_finite())
     {
         return Err(bad(
@@ -1574,39 +1590,70 @@ pub fn root_fillet(
         ROOT_FILLET,
         "a plane's normal has zero length",
     )?;
+    let mut parsed_ends: [Option<(Point3, Vec3)>; 2] = [None, None];
+    for (slot, ep) in parsed_ends.iter_mut().zip(end_planes) {
+        if let Some(ep) = ep {
+            let n = direction(
+                ep.outward,
+                ROOT_FILLET,
+                "an end plane's normal has zero length",
+            )?;
+            *slot = Some((ep.point, n));
+        }
+    }
     // A root fillet is concave: its axis lies in air, outside the solid material.
     if cylinder.material_toward_axis {
         return Ok(None);
     }
     let sine = det::sin(kernel.tolerances.ang_tol_rad());
-    // Axis parallel to both planes, and the two planes meet in a sharp line (neither parallel nor
-    // nearly 180° opposite).
+    // Axis parallel to both planes (`u · n = sin(angle)`), and the two planes meet in a sharp
+    // line via `planes_meeting` (which applies the exact `|na × nb| > sin(ang_tol)` gate for both
+    // parallel and antiparallel normals and verifies line-point conditioning).
     if u.dot(na).abs() > sine || u.dot(nb).abs() > sine {
-        return Ok(None);
-    }
-    let c = na.dot(nb);
-    if 1.0 + c <= sine || 1.0 - c <= sine {
         return Ok(None);
     }
     let Some(meet) = planes_meeting(kernel, plane_a, plane_b)? else {
         return Ok(None);
     };
     let accept = tol.max(kernel.tolerances.zone_tol_3d);
-    // Concave tangency: the cylinder axis lies in front of both planes by `radius`.
-    let da = cylinder.axis_point.distance_along(plane_a.point, na);
-    let db = cylinder.axis_point.distance_along(plane_b.point, nb);
+    // Rebase the cylinder axis and all three lines near the input tangent edges so a remote
+    // cylinder axis origin does not lose floating-point precision when measuring spans.
+    let anchor = edge_a[0]
+        + ((edge_a[1] - edge_a[0]) + (edge_b[0] - edge_a[0]) + (edge_b[1] - edge_a[0])) * 0.25;
+    let local_axis_point =
+        cylinder.axis_point + (u * anchor.distance_along(cylinder.axis_point, u));
+    if !finite(local_axis_point) {
+        return Ok(None);
+    }
+    // Concave tangency at the rebased axis point and across every tangent edge endpoint against
+    // the actual cylinder axis `u` (not only the plane-intersection line `u_l`).
+    let da = local_axis_point.distance_along(plane_a.point, na);
+    let db = local_axis_point.distance_along(plane_b.point, nb);
     if (da - cylinder.radius).abs() > accept || (db - cylinder.radius).abs() > accept {
         return Ok(None);
     }
-    // Exact tangent feet on each plane and the exact sharp root line foot on `meet`.
-    let q_a = onto_plane(plane_a, cylinder.axis_point - (na * cylinder.radius))?;
-    let q_b = onto_plane(plane_b, cylinder.axis_point - (nb * cylinder.radius))?;
+    let edge_tangent = |edge: [Point3; 2], plane: &OutwardPlane, n: Vec3| -> bool {
+        edge.iter().all(|p| {
+            let c_p = local_axis_point + (u * p.distance_along(local_axis_point, u));
+            finite(c_p)
+                && p.distance_along(plane.point, n).abs() <= accept
+                && (c_p.distance_along(plane.point, n) - cylinder.radius).abs() <= accept
+                && (*p - (c_p - (n * cylinder.radius))).length() <= accept
+        })
+    };
+    if !edge_tangent(edge_a, plane_a, na) || !edge_tangent(edge_b, plane_b, nb) {
+        return Ok(None);
+    }
+    // Exact tangent feet on each plane and the exact sharp root line foot on `meet`, all near
+    // `local_axis_point`.
+    let q_a = onto_plane(plane_a, local_axis_point - (na * cylinder.radius))?;
+    let q_b = onto_plane(plane_b, local_axis_point - (nb * cylinder.radius))?;
     let u_l = if meet.direction.dot(u) >= 0.0 {
         meet.direction
     } else {
         -meet.direction
     };
-    let q_l = meet.point + (u_l * cylinder.axis_point.distance_along(meet.point, u_l));
+    let q_l = meet.point + (u_l * local_axis_point.distance_along(meet.point, u_l));
     if !(finite(q_a) && finite(q_b) && finite(q_l)) {
         return Ok(None);
     }
@@ -1626,25 +1673,63 @@ pub fn root_fillet(
     let Some([tb0, tb1]) = tangent_edge_span(edge_b, q_b, u_l, accept) else {
         return Ok(None);
     };
-    let overlap_lo = ta0.max(tb0);
-    let overlap_hi = ta1.min(tb1);
-    if overlap_hi - overlap_lo <= accept {
-        return Ok(None);
-    }
-    // Ends either match squarely or differ by a mitre setback where two root fillets meet.
-    let max_miter = 2.0 * setback + accept;
-    if (ta0 - tb0).abs() > max_miter || (ta1 - tb1).abs() > max_miter {
-        return Ok(None);
-    }
-    let (t_min, t_max) = (ta0.min(tb0), ta1.max(tb1));
     let at = |q: Point3, t: f64| q + (u_l * t);
     let (a_lo, a_hi) = (at(q_a, ta0), at(q_a, ta1));
     let (b_lo, b_hi) = (at(q_b, tb0), at(q_b, tb1));
-    let (l_lo, l_hi) = (at(q_l, t_min), at(q_l, t_max));
-    let t_mid = 0.5 * (overlap_lo + overlap_hi);
-    let probe_a = at(q_a + (v_a * (0.5 * setback_a)), t_mid);
-    let probe_b = at(q_b + (v_b * (0.5 * setback_b)), t_mid);
-    let probe_corner = at(q_l, t_mid);
+    // Determine each sharp root endpoint from the actual planar end trim when present; without an
+    // end trim, only a square end (matching axial coordinates) is unambiguous.
+    let resolve_end = |pa: Point3,
+                       ta: f64,
+                       pb: Point3,
+                       tb: f64,
+                       sign: f64|
+     -> Option<(f64, Option<OutwardPlane>)> {
+        for (pt, n) in parsed_ends.iter().flatten().copied() {
+            let denom = u_l.dot(n);
+            if denom * sign <= sine {
+                continue;
+            }
+            if pa.distance_along(pt, n).abs() > accept || pb.distance_along(pt, n).abs() > accept {
+                continue;
+            }
+            let t_end = pt.distance_along(q_l, n) / denom;
+            let l_end = at(q_l, t_end);
+            if finite(l_end) && l_end.distance_along(pt, n).abs() <= accept {
+                return Some((
+                    t_end,
+                    Some(OutwardPlane {
+                        point: l_end,
+                        outward: n,
+                    }),
+                ));
+            }
+        }
+        ((ta - tb).abs() <= accept).then_some((0.5 * (ta + tb), None))
+    };
+    let Some((t_lo, end_lo)) = resolve_end(a_lo, ta0, b_lo, tb0, -1.0) else {
+        return Ok(None);
+    };
+    let Some((t_hi, end_hi)) = resolve_end(a_hi, ta1, b_hi, tb1, 1.0) else {
+        return Ok(None);
+    };
+    if t_hi - t_lo <= accept {
+        return Ok(None);
+    }
+    let (l_lo, l_hi) = (at(q_l, t_lo), at(q_l, t_hi));
+    // Verify the actual cylinder stays tangent to both planes at the reconstructed sharp ends.
+    for end_pt in [l_lo, l_hi] {
+        let c_end = local_axis_point + (u * end_pt.distance_along(local_axis_point, u));
+        if !finite(c_end)
+            || (c_end.distance_along(plane_a.point, na) - cylinder.radius).abs() > accept
+            || (c_end.distance_along(plane_b.point, nb) - cylinder.radius).abs() > accept
+        {
+            return Ok(None);
+        }
+    }
+    let mid_of = |p: Point3, q: Point3| p + ((q - p) * 0.5);
+    let probe_a = mid_of(mid_of(a_lo, l_lo), mid_of(a_hi, l_hi));
+    let probe_b = mid_of(mid_of(b_lo, l_lo), mid_of(b_hi, l_hi));
+    let probe_corner = mid_of(l_lo, l_hi);
     let all = [
         a_lo,
         a_hi,
@@ -1659,9 +1744,11 @@ pub fn root_fillet(
     if !all.iter().all(|p| finite(*p)) {
         return Ok(None);
     }
-    let axis_shift = q_l.distance_along(cylinder.axis_point, u_l);
+    let axis_shift = q_l.distance_along(local_axis_point, u_l);
+    let wedge_t_min = ta0.min(tb0).min(t_lo) + axis_shift;
+    let wedge_t_max = ta1.max(tb1).max(t_hi) + axis_shift;
     let wedge = FilletWedge {
-        axis_point: cylinder.axis_point,
+        axis_point: local_axis_point,
         axis: u_l,
         radius: cylinder.radius,
         q_a,
@@ -1670,8 +1757,10 @@ pub fn root_fillet(
         q_b,
         n_b: nb,
         v_b,
-        t_min: t_min + axis_shift,
-        t_max: t_max + axis_shift,
+        t_min: wedge_t_min,
+        t_max: wedge_t_max,
+        end_lo,
+        end_hi,
     };
     Ok(Some(RootFillet {
         sharp_edge: [l_lo, l_hi],
@@ -1712,7 +1801,11 @@ pub fn fillet_wedge_holds(wedge: &FilletWedge, points: &[Point3], slack: f64) ->
         && finite(wedge.n_b)
         && finite(wedge.v_b)
         && wedge.t_min.is_finite()
-        && wedge.t_max.is_finite())
+        && wedge.t_max.is_finite()
+        && [wedge.end_lo, wedge.end_hi]
+            .iter()
+            .flatten()
+            .all(|ep| finite(ep.point) && finite(ep.outward)))
     {
         return Err(bad("the fillet wedge must be finite"));
     }
@@ -1729,17 +1822,55 @@ pub fn fillet_wedge_holds(wedge: &FilletWedge, points: &[Point3], slack: f64) ->
     let va = direction(wedge.v_a, FILLET_WEDGE, "a tangent vector has zero length")?;
     let nb = direction(wedge.n_b, FILLET_WEDGE, "a plane's normal has zero length")?;
     let vb = direction(wedge.v_b, FILLET_WEDGE, "a tangent vector has zero length")?;
+    let end_lo = match wedge.end_lo {
+        Some(ep) => Some((
+            ep.point,
+            direction(
+                ep.outward,
+                FILLET_WEDGE,
+                "an end plane's normal has zero length",
+            )?,
+        )),
+        None => None,
+    };
+    let end_hi = match wedge.end_hi {
+        Some(ep) => Some((
+            ep.point,
+            direction(
+                ep.outward,
+                FILLET_WEDGE,
+                "an end plane's normal has zero length",
+            )?,
+        )),
+        None => None,
+    };
+    let threshold = (wedge.radius - slack).max(0.0);
     Ok(points.iter().all(|p| {
         let from = *p - wedge.axis_point;
         let t = from.dot(u);
-        let radial = (from - (u * t)).length();
+        let rad_vec = from - (u * t);
+        // Scale by the largest component so large coordinates/radii never overflow `length_squared`.
+        let radial_ok = if threshold == 0.0 {
+            true
+        } else {
+            let scale = rad_vec.x.abs().max(rad_vec.y.abs()).max(rad_vec.z.abs());
+            if !scale.is_finite() || scale == 0.0 {
+                false
+            } else {
+                let (rx, ry, rz) = (rad_vec.x / scale, rad_vec.y / scale, rad_vec.z / scale);
+                (rx * rx + ry * ry + rz * rz).sqrt() >= threshold / scale
+            }
+        };
+        let ends_ok = end_lo.is_none_or(|(pt, n)| p.distance_along(pt, n) <= slack)
+            && end_hi.is_none_or(|(pt, n)| p.distance_along(pt, n) <= slack);
         p.distance_along(wedge.q_a, na) >= -slack
             && p.distance_along(wedge.q_b, nb) >= -slack
             && p.distance_along(wedge.q_a, va) >= -slack
             && p.distance_along(wedge.q_b, vb) >= -slack
-            && radial >= wedge.radius - slack
+            && radial_ok
             && t >= wedge.t_min - slack
             && t <= wedge.t_max + slack
+            && ends_ok
     }))
 }
 
@@ -3492,7 +3623,7 @@ mod tests {
         };
         let edge_a = [v(26.5, 0.0, 4.0), v(26.5, 100.0, 4.0)];
         let edge_b = [v(28.5, 0.0, 6.0), v(28.5, 100.0, 6.0)];
-        let rf = root_fillet(&k, &cyl, &floor, edge_a, &rib, edge_b, 1e-4)
+        let rf = root_fillet(&k, &cyl, &floor, edge_a, &rib, edge_b, [None, None], 1e-4)
             .unwrap()
             .expect("valid concave root fillet");
         assert!((rf.setback - 2.0).abs() < 1e-12, "{rf:?}");
@@ -3528,29 +3659,159 @@ mod tests {
             material_toward_axis: true,
             ..cyl
         };
-        assert!(root_fillet(&k, &convex, &floor, edge_a, &rib, edge_b, 1e-4)
-            .unwrap()
-            .is_none());
+        assert!(root_fillet(
+            &k,
+            &convex,
+            &floor,
+            edge_a,
+            &rib,
+            edge_b,
+            [None, None],
+            1e-4
+        )
+        .unwrap()
+        .is_none());
 
         // Non-tangent cylinder (offset by 0.5) is not a root fillet.
         let shifted = CylinderFace {
             axis_point: v(26.0, 0.0, 6.0),
             ..cyl
         };
+        assert!(root_fillet(
+            &k,
+            &shifted,
+            &floor,
+            edge_a,
+            &rib,
+            edge_b,
+            [None, None],
+            1e-4
+        )
+        .unwrap()
+        .is_none());
+
+        // Slightly tilted cylinder axis (within ang_tol) that drifts off tangency along the span
+        // is rejected across the full edge span.
+        let tilted = CylinderFace {
+            axis: v(0.001, 1.0, 0.0),
+            ..cyl
+        };
+        assert!(root_fillet(
+            &k,
+            &tilted,
+            &floor,
+            edge_a,
+            &rib,
+            edge_b,
+            [None, None],
+            1e-4
+        )
+        .unwrap()
+        .is_none());
+
+        // Remote cylinder axis origin along the axis (same cylinder) still reconstructs exact
+        // spans without floating-point rounding loss.
+        let remote_cyl = CylinderFace {
+            axis_point: v(26.5, 1e16, 6.0),
+            ..cyl
+        };
+        let short_a = [v(26.5, 0.0, 4.0), v(26.5, 5.0, 4.0)];
+        let short_b = [v(28.5, 0.0, 6.0), v(28.5, 5.0, 6.0)];
+        let remote_rf = root_fillet(
+            &k,
+            &remote_cyl,
+            &floor,
+            short_a,
+            &rib,
+            short_b,
+            [None, None],
+            1e-4,
+        )
+        .unwrap()
+        .expect("remote axis origin describes the same cylinder");
         assert!(
-            root_fillet(&k, &shifted, &floor, edge_a, &rib, edge_b, 1e-4)
+            near(remote_rf.sharp_edge[0], v(28.5, 0.0, 4.0)),
+            "{remote_rf:?}"
+        );
+        assert!(
+            near(remote_rf.sharp_edge[1], v(28.5, 5.0, 4.0)),
+            "{remote_rf:?}"
+        );
+        assert!(fillet_wedge_holds(&remote_rf.wedge, &[v(28.5, 5.0, 4.0)], 1e-6).unwrap());
+
+        // Oblique planar end cut `y = x - z` (keeping `y >= x - z`): tangent edges start at
+        // y = 2 and y = -2, while the cut meets the sharp root line at y = 0. Without the end
+        // trim plane it is rejected rather than overrunning into air; with the end trim plane the
+        // sharp edge starts at y = 0 and both strips clip cleanly to the cut plane.
+        let p_z0 = plane(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0));
+        let p_x0 = plane(v(0.0, 0.0, 0.0), v(1.0, 0.0, 0.0));
+        let cyl_ob = CylinderFace {
+            axis_point: v(2.0, 0.0, 2.0),
+            axis: v(0.0, 1.0, 0.0),
+            radius: 2.0,
+            material_toward_axis: false,
+        };
+        let ob_a = [v(2.0, 2.0, 0.0), v(2.0, 100.0, 0.0)];
+        let ob_b = [v(0.0, -2.0, 2.0), v(0.0, 100.0, 2.0)];
+        assert!(
+            root_fillet(&k, &cyl_ob, &p_z0, ob_a, &p_x0, ob_b, [None, None], 1e-4)
                 .unwrap()
                 .is_none()
         );
+        let cut_lo = plane(v(0.0, 0.0, 0.0), v(1.0, -1.0, -1.0));
+        let cut_hi = plane(v(0.0, 100.0, 0.0), v(0.0, 1.0, 0.0));
+        let ob_rf = root_fillet(
+            &k,
+            &cyl_ob,
+            &p_z0,
+            ob_a,
+            &p_x0,
+            ob_b,
+            [Some(&cut_lo), Some(&cut_hi)],
+            1e-4,
+        )
+        .unwrap()
+        .expect("oblique planar end trim establishes sharp endpoint");
+        assert!(near(ob_rf.sharp_edge[0], v(0.0, 0.0, 0.0)), "{ob_rf:?}");
+        assert!(near(ob_rf.sharp_edge[1], v(0.0, 100.0, 0.0)), "{ob_rf:?}");
+        assert!(near(ob_rf.strip_a[0], v(2.0, 2.0, 0.0)), "{ob_rf:?}");
+        assert!(near(ob_rf.strip_a[3], v(0.0, 0.0, 0.0)), "{ob_rf:?}");
+        assert!(near(ob_rf.strip_b[0], v(0.0, -2.0, 2.0)), "{ob_rf:?}");
+        assert!(near(ob_rf.strip_b[3], v(0.0, 0.0, 0.0)), "{ob_rf:?}");
+        // The wedge respects the oblique end trim: (0, -1, 0) is outside `y >= x - z`, while
+        // (0, 0, 0) is on it.
+        assert!(fillet_wedge_holds(&ob_rf.wedge, &[v(0.0, 0.0, 0.0)], 1e-6).unwrap());
+        assert!(!fillet_wedge_holds(&ob_rf.wedge, &[v(0.0, -1.0, 0.0)], 1e-6).unwrap());
 
-        // Mitred end: floor edge shortened by 2 mm at y = 0 gives a trapezoid reaching y = 0 on L.
-        let miter_a = [v(26.5, 2.0, 4.0), v(26.5, 100.0, 4.0)];
-        let miter = root_fillet(&k, &cyl, &floor, miter_a, &rib, edge_b, 1e-4)
-            .unwrap()
-            .expect("mitred root fillet");
-        assert!(near(miter.sharp_edge[0], v(28.5, 0.0, 4.0)), "{miter:?}");
-        assert!(near(miter.strip_a[0], v(26.5, 2.0, 4.0)), "{miter:?}");
-        assert!(near(miter.strip_a[3], v(28.5, 0.0, 4.0)), "{miter:?}");
+        // Shallow angle (normals 5° apart, well past 0.5° ang_tol): accepted via planes_meeting.
+        let five = 5.0_f64.to_radians();
+        let p_flat = plane(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0));
+        let n_tilt = v(-det::sin(five), 0.0, det::cos(five));
+        let p_tilt = plane(v(0.0, 0.0, 0.0), n_tilt);
+        let c5 = n_tilt.z;
+        let axis_5 = (v(0.0, 0.0, 1.0) + n_tilt) * (2.0 / (1.0 + c5));
+        let cyl_5 = CylinderFace {
+            axis_point: axis_5,
+            axis: v(0.0, 1.0, 0.0),
+            radius: 2.0,
+            material_toward_axis: false,
+        };
+        let qa_5 = axis_5 - v(0.0, 0.0, 2.0);
+        let qb_5 = axis_5 - n_tilt * 2.0;
+        let got_5 = root_fillet(
+            &k,
+            &cyl_5,
+            &p_flat,
+            [qa_5, qa_5 + v(0.0, 20.0, 0.0)],
+            &p_tilt,
+            [qb_5, qb_5 + v(0.0, 20.0, 0.0)],
+            [None, None],
+            1e-4,
+        )
+        .unwrap()
+        .expect("5-degree tangent planes pass angular tolerance");
+        let expected_5 = 2.0 * ((1.0 - c5) / (1.0 + c5)).sqrt();
+        assert!((got_5.setback - expected_5).abs() < 1e-9, "{got_5:?}");
 
         // Drafted rib (3 degrees): setback = r * tan(43.5°).
         let a = 3.0_f64.to_radians();
@@ -3574,6 +3835,7 @@ mod tests {
             [qa_d, qa_d + v(0.0, 100.0, 0.0)],
             &drafted_rib,
             [qb_d, qb_d + v(0.0, 100.0, 0.0)],
+            [None, None],
             1e-4,
         )
         .unwrap()
@@ -3581,8 +3843,37 @@ mod tests {
         assert!((got_d.setback - expected_setback).abs() < 1e-9, "{got_d:?}");
         assert!(near(got_d.sharp_edge[0], v(28.5, 0.0, 4.0)), "{got_d:?}");
 
+        // Large-radius wedge radial test must not overflow `length_squared`.
+        for r in [2.0_f64, 1e155] {
+            let big_wedge = FilletWedge {
+                axis_point: v(r, r, 0.0),
+                axis: v(0.0, 0.0, 1.0),
+                radius: r,
+                q_a: v(r, 0.0, 0.0),
+                n_a: v(0.0, 1.0, 0.0),
+                v_a: v(-1.0, 0.0, 0.0),
+                q_b: v(0.0, r, 0.0),
+                n_b: v(1.0, 0.0, 0.0),
+                v_b: v(0.0, -1.0, 0.0),
+                t_min: 0.0,
+                t_max: 10.0,
+                end_lo: None,
+                end_hi: None,
+            };
+            // `(r/2, r/2, 5)` is only `r / √2 < r` from the axis, so it lies in air.
+            assert!(
+                !fillet_wedge_holds(&big_wedge, &[v(0.5 * r, 0.5 * r, 5.0)], 0.0).unwrap(),
+                "radius {r}: point inside cylinder must fail radial test"
+            );
+            // The sharp corner `(0, 0, 5)` is `r * √2 >= r` from the axis, so it lies in the wedge.
+            assert!(
+                fillet_wedge_holds(&big_wedge, &[v(0.0, 0.0, 5.0)], 0.0).unwrap(),
+                "radius {r}: corner point must pass radial test"
+            );
+        }
+
         // Hostile inputs are refused.
-        assert!(root_fillet(&k, &cyl, &floor, edge_a, &rib, edge_b, -1.0).is_err());
+        assert!(root_fillet(&k, &cyl, &floor, edge_a, &rib, edge_b, [None, None], -1.0).is_err());
         assert!(fillet_wedge_holds(&rf.wedge, &[v(f64::NAN, 0.0, 0.0)], 0.0).is_err());
     }
 }

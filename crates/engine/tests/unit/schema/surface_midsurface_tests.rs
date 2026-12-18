@@ -486,7 +486,7 @@ fn a_drafted_wall_is_analysed_and_built_through_the_commands() {
     let p = drafted[0];
     let num = |k: &str| p.get(k).and_then(Value::as_f64).unwrap_or_else(|| panic!("{k}: {p}"));
     assert!((num("draft") - 2.0).abs() < 1e-6, "{p}");
-    // Along the bisector's normal, tilted 1 degree: the sheet's bottom end comes from the corner
+    // Along the bisector's normal, tilted 1 degree: the sheet's bottom end comes from the corne
     // (0, 0) of the face x = 0, which stands 3 cos 2 degrees in front of the drafted face; its top
     // end from the drafted face's top corner, 3 - 40 tan 2 degrees from x = 0.
     let (d, half) = (2.0_f64.to_radians(), 1.0_f64.to_radians());
@@ -641,7 +641,7 @@ fn the_drafted_isogrid_pairs_its_tapered_ribs_with_their_thickness_field() {
     for p in &ribs {
         assert!((num(p, "draft") - 6.0).abs() < 1e-9, "{p}");
         assert!((num(p, "thinnest") - (3.0 - 20.0 * k)).abs() < 1e-6 && (num(p, "thickest") - (3.0 + 20.0 * k)).abs() < 1e-6, "{p}");
-        // The field: the thickness falls 2 tan 3 per mm up, and gives 4.048 at the floor
+        // The field: the thickness falls 2 tan 3 per mm up, and gives 4.048 at the floo
         // (z = 4), 3.0 at z = 14 and 1.952 at the top (z = 24); its origin lies on the rib's
         // mid-plane, x = 0 or y = 0.
         let (o, g, t) = (vec3(p, "thickness_origin"), vec3(p, "thickness_gradient"), num(p, "thickness"));
@@ -951,9 +951,9 @@ fn the_tolerance_is_checked_and_stored() {
     assert_eq!(stored, Some(Some("0.001 mm".to_string())));
 }
 
-/// Issue #34068: a 100 x 100 x 4 floor with two 3 x 20 ribs and R2 root fillets along all four
+/// Issue #34068: a 100 x 100 x 4 floor with two 3 x 20 ribs and R2 root fillets along all fou
 /// rib-floor roots bridges the fillets to sharp T-joints, matching the sharp panel's 14,400 mm²
-/// in 1 joined shell of 5 faces, recognising both end faces as covered rims, reporting the four
+/// in 1 joined shell of 5 faces, recognising both end faces as covered rims, reporting the fou
 /// bridged fillet faces in `completeness.bridged` and the build warning, and keeping stored face
 /// picks valid across rebuild.
 #[test]
@@ -986,4 +986,27 @@ fn root_fillets_between_ribs_and_floor_bridge_to_sharp_t_joints() {
     let mid = state.body("Mid").unwrap_or_else(|| panic!("no Mid after refresh"));
     let rebuilt_area = solidcraft_kernel::measure(&mid.body).unwrap_or_else(|e| panic!("{e}")).area;
     assert!((rebuilt_area - 14400.0).abs() < 1e-3, "{rebuilt_area}");
+}
+
+/// A root fillet whose walls are both confident, but whose sheets do not meet (here because a
+/// semicircular notch on the horizontal leg gives it a curved outline that `join_flat` does not
+/// move), must not be counted in `completeness.bridged` by `surface.midsurface_analyze` o
+/// claimed as bridged to a sharp joint in the build warning.
+#[test]
+fn root_fillet_whose_sheets_do_not_meet_is_reported_not_bridged() {
+    let mut s = design(&[
+        ("solid.box", json!({"length": 40, "width": 4, "height": 20, "center": [20, 2, 10], "body_name": "Bracket"})),
+        ("solid.box", json!({"length": 4, "width": 30, "height": 20, "center": [2, 15, 10], "operation": "join", "targets": ["Bracket"]})),
+        ("solid.fillet", json!({"body": "Bracket", "radius": "2 mm", "edges": [[4, 4, 10]]})),
+        ("solid.cylinder", json!({"radius": 3, "height": 6, "center": [40, 2, 10], "axis": [0, 1, 0], "operation": "cut", "targets": ["Bracket"]})),
+    ]);
+    let (pairs, a) = analysed(&mut s, "Bracket", json!({"max_thickness": "6 mm"}));
+    assert_eq!(pairs.len(), 2, "{a}");
+    assert_eq!(leftovers_with(&a, "root_fillet"), 1, "{a}");
+    assert_eq!(a.pointer("/completeness/bridged").and_then(Value::as_u64), None, "{a}");
+    let uncovered = a.pointer("/completeness/uncovered").and_then(Value::as_array).expect("uncovered array");
+    assert!(uncovered.iter().any(|u| u.get("why").and_then(Value::as_str).is_some_and(|w| w.contains("did not meet at a sharp joint"))), "{a}");
+    let (_, warning) = midsurface_area(&mut s, "Bracket", json!({"max_thickness": "6 mm"}));
+    assert!(!warning.contains("were bridged to sharp wall joints"), "{warning}");
+    assert!(warning.contains("did not meet at a sharp joint"), "{warning}");
 }

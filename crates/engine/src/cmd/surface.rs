@@ -995,7 +995,13 @@ fn midsurface_analyze(s: &mut Session, p: &Value) -> Result<Value> {
         mid_tolerance: input.tolerance,
     };
     let a = mid::analyze(&input.body, &opts).map_err(|e| bad(cmd, e.to_string()))?;
-    let c = mid::completeness(&a, &mid::confident(&a));
+    let fjoints = mid::flat_joints(&input.body, &a)?;
+    let confident = mid::confident(&a);
+    let c = if confident.len() == a.pairs.len() {
+        mid::completeness_with_joints(&a, &confident, &fjoints)
+    } else {
+        mid::completeness_for_body(&input.body, &a, &confident)?
+    };
     let reply = MidsurfaceAnalysis {
         body: input.name,
         max_thickness: input.max,
@@ -1072,7 +1078,7 @@ fn midsurface_analyze(s: &mut Session, p: &Value) -> Result<Value> {
                 };
                 MidsurfaceJoint { pairs: j.pairs.to_vec(), kind: kind.into(), centre, radius, ends: None, warning: None, why }
             })
-            .chain(mid::flat_joints(&input.body, &a)?.into_iter().map(|j| {
+            .chain(fjoints.into_iter().map(|j| {
                 let (kind, ends, warning, why) = match j.kind {
                     mid::FlatJointKind::Made { meet, ends, warning } => {
                         let kind = match meet {

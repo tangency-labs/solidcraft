@@ -315,6 +315,10 @@ pub struct FilletWedge {
     pub t_min: f64,
     /// End of the fillet's axial span along `axis` from `axis_point`.
     pub t_max: f64,
+    /// Optional outward end trim plane at the low end (`p · n <= point · n + slack`).
+    pub end_lo: Option<OutwardPlane>,
+    /// Optional outward end trim plane at the high end (`p · n <= point · n + slack`).
+    pub end_hi: Option<OutwardPlane>,
 }
 
 /// The closed-form sharp-corner reconstruction of a concave cylindrical root fillet
@@ -709,42 +713,51 @@ pub fn join_on_circles(shared: &[Region2], filled: &[Region2], filled_over: f64,
 ///
 /// # Errors
 /// [`MidRefused`]: values the kernel refuses; always in the stub build.
+#[allow(clippy::too_many_arguments)]
 pub fn root_fillet(
     cyl: &CylinderFace,
     plane_a: &OutwardPlane,
     edge_a: [[f64; 3]; 2],
     plane_b: &OutwardPlane,
     edge_b: [[f64; 3]; 2],
+    end_planes: [Option<&OutwardPlane>; 2],
     tol: f64,
 ) -> Result<Option<RootFillet>> {
     match which(OpKind::Query) {
         #[cfg(feature = "solidcore")]
-        Which::Solidcore => mj::root_fillet(&cylinder(cyl), &plane(plane_a), edge_a, &plane(plane_b), edge_b, tol)
-            .map(|r| {
-                r.map(|rf| RootFillet {
-                    sharp_edge: rf.sharp_edge,
-                    strip_a: rf.strip_a,
-                    strip_b: rf.strip_b,
-                    probe_a: rf.probe_a,
-                    probe_b: rf.probe_b,
-                    probe_corner: rf.probe_corner,
-                    setback: rf.setback,
-                    wedge: FilletWedge {
-                        axis_point: rf.wedge.axis_point,
-                        axis: rf.wedge.axis,
-                        radius: rf.wedge.radius,
-                        q_a: rf.wedge.q_a,
-                        n_a: rf.wedge.n_a,
-                        v_a: rf.wedge.v_a,
-                        q_b: rf.wedge.q_b,
-                        n_b: rf.wedge.n_b,
-                        v_b: rf.wedge.v_b,
-                        t_min: rf.wedge.t_min,
-                        t_max: rf.wedge.t_max,
-                    },
+        Which::Solidcore => {
+            let e0 = end_planes[0].map(plane);
+            let e1 = end_planes[1].map(plane);
+            let from_ops_plane = |p: fp::OutwardPlane| OutwardPlane { point: p.point, outward: p.outward };
+            mj::root_fillet(&cylinder(cyl), &plane(plane_a), edge_a, &plane(plane_b), edge_b, [e0.as_ref(), e1.as_ref()], tol)
+                .map(|r| {
+                    r.map(|rf| RootFillet {
+                        sharp_edge: rf.sharp_edge,
+                        strip_a: rf.strip_a,
+                        strip_b: rf.strip_b,
+                        probe_a: rf.probe_a,
+                        probe_b: rf.probe_b,
+                        probe_corner: rf.probe_corner,
+                        setback: rf.setback,
+                        wedge: FilletWedge {
+                            axis_point: rf.wedge.axis_point,
+                            axis: rf.wedge.axis,
+                            radius: rf.wedge.radius,
+                            q_a: rf.wedge.q_a,
+                            n_a: rf.wedge.n_a,
+                            v_a: rf.wedge.v_a,
+                            q_b: rf.wedge.q_b,
+                            n_b: rf.wedge.n_b,
+                            v_b: rf.wedge.v_b,
+                            t_min: rf.wedge.t_min,
+                            t_max: rf.wedge.t_max,
+                            end_lo: rf.wedge.end_lo.map(from_ops_plane),
+                            end_hi: rf.wedge.end_hi.map(from_ops_plane),
+                        },
+                    })
                 })
-            })
-            .map_err(refused),
+                .map_err(refused)
+        }
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => no_kernel("root_fillet"),
     }
@@ -770,6 +783,8 @@ pub fn fillet_wedge_holds(wedge: &FilletWedge, points: &[[f64; 3]], slack: f64) 
                 v_b: wedge.v_b,
                 t_min: wedge.t_min,
                 t_max: wedge.t_max,
+                end_lo: wedge.end_lo.as_ref().map(plane),
+                end_hi: wedge.end_hi.as_ref().map(plane),
             };
             mj::fillet_wedge_holds(&w, points, slack).map_err(refused)
         }
@@ -920,7 +935,8 @@ mod tests {
         let rf_cyl = CylinderFace { axis_point: [26.5, 0.0, 6.0], axis: Y, radius: 2.0, material_toward_axis: false };
         let rf_a = OutwardPlane { point: [0.0, 0.0, 4.0], outward: Z };
         let rf_b = OutwardPlane { point: [28.5, 0.0, 4.0], outward: [-1.0, 0.0, 0.0] };
-        let rf = root_fillet(&rf_cyl, &rf_a, [[26.5, 0.0, 4.0], [26.5, 100.0, 4.0]], &rf_b, [[28.5, 0.0, 6.0], [28.5, 100.0, 6.0]], 1e-4);
+        let rf =
+            root_fillet(&rf_cyl, &rf_a, [[26.5, 0.0, 4.0], [26.5, 100.0, 4.0]], &rf_b, [[28.5, 0.0, 6.0], [28.5, 100.0, 6.0]], [None, None], 1e-4);
         assert!(rf.as_ref().is_ok_and(|r| r.is_some_and(|r| (r.setback - 2.0).abs() < 1e-9)), "{rf:?}");
         if let Ok(Some(rf)) = rf {
             assert_eq!(fillet_wedge_holds(&rf.wedge, &[rf.probe_corner, [28.0, 0.0, 4.5]], 1e-6), Ok(true));
@@ -960,8 +976,22 @@ mod tests {
         assert!(said(along_axis_to_plane(&p, X, Z).map(drop)));
         assert!(said(onto_cylinder(X, Z, 1.0, X).map(drop)));
         assert!(said(join_on_circles(&[], &[], 0.0, &[], 1e-6).map(drop)));
-        assert!(said(root_fillet(&c, &p, [X, Y], &p, [X, Y], 1e-4).map(drop)));
-        let w = FilletWedge { axis_point: [0.0; 3], axis: Z, radius: 1.0, q_a: X, n_a: X, v_a: Y, q_b: Y, n_b: Y, v_b: X, t_min: 0.0, t_max: 1.0 };
+        assert!(said(root_fillet(&c, &p, [X, Y], &p, [X, Y], [None, None], 1e-4).map(drop)));
+        let w = FilletWedge {
+            axis_point: [0.0; 3],
+            axis: Z,
+            radius: 1.0,
+            q_a: X,
+            n_a: X,
+            v_a: Y,
+            q_b: Y,
+            n_b: Y,
+            v_b: X,
+            t_min: 0.0,
+            t_max: 1.0,
+            end_lo: None,
+            end_hi: None,
+        };
         assert!(said(fillet_wedge_holds(&w, &[], 0.0).map(drop)));
         assert!(said(wall_holds(&Wall::Flat { face: p, thickness: 1.0 }, &[], 0.0).map(drop)));
         assert!(said(eroded(&[], 1.0, 1e-6).map(drop)));

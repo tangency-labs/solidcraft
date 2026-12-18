@@ -246,8 +246,9 @@ pub struct MidsurfaceLeftover {
     /// The face's index in the body.
     pub face: usize,
     /// `rim` (the thin end of a paired wall, of any surface kind: accounted for),
-    /// `root_fillet` (a concave cylindrical root fillet between flat or drafted walls that was
-    /// bridged to their sharp root corner: accounted for when both walls are built),
+    /// `root_fillet` (a concave cylindrical root fillet between flat or drafted walls whose sharp
+    /// root corner was reconstructed for joining: accounted for in `completeness.bridged` when both
+    /// walls are built and their sheets meet at the sharp joint),
     /// `not_plane_or_cylinder` (a face neither a plane nor a cylinder that no face looks back at
     /// across material within reach),
     /// `out_of_range` (a face looks back, `gap` mm away, past `max_thickness`), `too_thin` (a face
@@ -397,7 +398,7 @@ pub struct MidsurfaceCompleteness {
     pub paired: usize,
     /// Faces that are the thin ends of those walls.
     pub rims: usize,
-    /// Concave root fillet faces bridged between those walls (omitted when 0).
+    /// Concave root fillet faces whose built walls meet at a sharp joint (omitted when 0).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub bridged: usize,
     /// Every other face, with its reason: nothing is left out silently.
