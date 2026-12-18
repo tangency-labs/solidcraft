@@ -254,15 +254,14 @@ fn a_tangent_from_a_placed_point_keeps_the_side_it_was_drawn_on() {
     assert_eq!(side(&s), (1.0, true));
     let mut flipped = Vec::new();
     for (x, y) in [(12, -25), (-20, -18), (-28, 5), (-10, 26), (18, 22), (30, -12), (-30, -2), (25, 15), (5, -30), (-25, 20), (30, -12)] {
-        // A move that would turn the sketch over is refused, the values as they were (#23248):
-        // that says so as much as a warning does.
+        // Both coordinates in one change, so the point goes straight there and not through a
+        // corner one coordinate at a time. A move that would turn the sketch over is refused, the
+        // values as they were (#23248): that says so as much as a warning does.
         let mut refused = false;
-        for (name, v) in [("ex", x), ("ey", y)] {
-            match s.execute("parameters.change", &json!({"name": name, "expression": format!("{v} mm")})) {
-                Ok(_) => {}
-                Err(e) if e.to_string().contains("the values were not changed") => refused = true,
-                Err(e) => panic!("({x}, {y}): {e}"),
-            }
+        match s.execute("parameters.change", &json!({"changes": {"ex": format!("{x} mm"), "ey": format!("{y} mm")}})) {
+            Ok(_) => {}
+            Err(e) if e.to_string().contains("the values were not changed") => refused = true,
+            Err(e) => panic!("({x}, {y}): {e}"),
         }
         let (sd, on) = side(&s);
         let warned = refused || s.model.results.iter().any(|r| r.warning.is_some() || r.error.is_some());
