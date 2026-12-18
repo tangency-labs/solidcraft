@@ -6818,3 +6818,42 @@ fn command_registry_requires_classified_tool_modes_and_inputs() {
         eprintln!("Viewport registration: {note}");
     }
 }
+
+#[test]
+fn parting_draft_registration_tracks_picks_and_split_names() {
+    use solidcraft_ui_intent::NodeId;
+    use solidcraft_ui_intent::form::registration::{self, Registration};
+
+    let command = "solid.parting_draft";
+    let definition = crate::tools::REGISTRATIONS
+        .iter()
+        .copied()
+        .find(|f| matches!(f().unwrap(), Registration::Interactive { command: id, .. } if id == command))
+        .unwrap();
+    let Registration::Interactive { boundary, modes, inventory, .. } = definition().unwrap() else { panic!("expected Parting Draft tool") };
+    assert_eq!(boundary, NodeId::new("tool").unwrap());
+    assert!(inventory.is_none());
+    assert_eq!(modes.len(), 4);
+    for mode in modes {
+        for (role, field) in [("plane", "tool/pick_0"), ("body", "tool/pick_1"), ("exclude", "tool/pick_2")] {
+            assert_eq!(mode.pick(&NodeId::new(role).unwrap()), Some(&NodeId::new(field).unwrap()));
+        }
+    }
+
+    let h = Harness::new();
+    let report = registration::audit(
+        [command],
+        "",
+        &[definition],
+        |id| solidcraft_engine_app::find_command(id)?.contract.map(|contract| contract.input_schema().as_value().clone()),
+        |id| can_start_tool(&h.app, id),
+    )
+    .unwrap();
+    for key in ["create", "edit", "create_split", "edit_split"] {
+        let prefix = format!("{command}: {key}: ");
+        let notes: Vec<_> = report.iter().filter_map(|line| line.strip_prefix(&prefix)).collect();
+        assert!(notes.iter().any(|note| note.starts_with("panel-only field tool/pd_angle ")), "{key}");
+        assert_eq!(notes.iter().any(|note| note.starts_with("system input body_names[] ")), !key.ends_with("_split"), "{key}");
+        assert_eq!(notes.iter().any(|note| note.starts_with("system input name ")), key.starts_with("create"), "{key}");
+    }
+}

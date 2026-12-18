@@ -11,6 +11,8 @@ use crate::SolveApp;
 use crate::tool_modifiers::{Audit, Binding, Match, ModAction, ModifierCombo, Scope, ToolModifiers, Trigger};
 use crate::viewport::{Hit, Proj, pick_for_tool as pick, sketch_point_at};
 
+mod parting_draft;
+
 /// Every command added after the viewport inventory needs a checked form
 /// definition for its modes or a reason why it never starts a tool.
 pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition] = &[
@@ -50,6 +52,7 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
             reason: "Reports checks on an existing joint plate without starting an edit.",
         })
     },
+    parting_draft::registration,
 ];
 
 const DRAW_SCOPES: &[Scope] = &[Scope::SketchDraw, Scope::SketchDrag];
