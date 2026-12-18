@@ -6797,7 +6797,11 @@ mod tests {
             };
             assert!(moved.is_ok(), "{c1:?} first: {moved:?}");
             let v1 = volume(&k, &mut b);
-            let first_section = if n1.z == 0.0 { 600.0 - corners } else { across_z };
+            let first_section = if n1.z == 0.0 {
+                600.0 - corners
+            } else {
+                across_z
+            };
             let expected = v0 + 2.0 * first_section;
             assert!(
                 ((v1 - expected) / expected).abs() < 1e-9,
