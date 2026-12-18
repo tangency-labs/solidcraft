@@ -19,6 +19,7 @@ pub(super) struct View {
     pub caustics: Option<solidcraft_engine::render::job::CausticOptions>,
     pub aging: solidcraft_engine::doc::render_aging::SavedAgingStack,
     pub nested_media: bool,
+    pub see_through: solidcraft_engine::render::see_through::SeeThrough,
     pub texture_filtering: bool,
     pub metal_energy_compensation: bool,
     pub volume: Option<solidcraft_engine::render::job::volume::HomogeneousVolume>,
@@ -60,6 +61,7 @@ impl Default for View {
             caustics: None,
             aging: Default::default(),
             nested_media: false,
+            see_through: Default::default(),
             texture_filtering: false,
             metal_energy_compensation: false,
             volume: None,
@@ -123,6 +125,9 @@ pub(super) fn params(app: &SolveApp, params: &mut Value) -> Result<(), String> {
     params["linear_exr"] = json!(view.linear_exr);
     params["aging"] = json!(view.aging);
     params["nested_media"] = json!(view.nested_media);
+    if !view.see_through.is_default() {
+        params["see_through"] = json!(view.see_through);
+    }
     params["texture_filtering"] = json!(view.texture_filtering);
     if view.metal_energy_compensation {
         params["metal_energy_compensation"] = json!(true);

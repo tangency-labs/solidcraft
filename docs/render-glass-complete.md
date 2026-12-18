@@ -110,7 +110,7 @@ and light estimators. Equal settings do not imply equal noise or identical pixel
 | Thin-film interference, iridescence or coherent films | One lossless coherent dielectric coating is supported. Multilayer stacks, absorbing coatings and spectral anti-aliasing remain absent. |
 | Polarized transport, birefringence or anisotropic crystals | Fresnel uses averaged s/p power; no retained polarization state or tensor IOR. |
 | Heterogeneous, textured or spatially varying interior media | No heterogeneous selected-medium density or RGB scattering albedo. |
-| Fractional mixtures of opaque and transmitting closures | No fractional transmission-weight field. Scalar opacity remains a separate raster-preview property. |
+| Fractional mixtures of opaque and transmitting closures | No fractional transmission-weight field. Scalar opacity remains a separate raster-preview property; without glass settings the GPU path tracer renders it as [thin glass, opaque, or refuses](render-transmission.md#see-through-looks-without-glass-settings). |
 | General nonconvex nested parents | No general nesting proof for nonconvex enclosing parents. |
 | Arbitrarily intersecting media, touching liquid menisci or overlapping priorities | No implicit boundary repair, epsilon gap creation or medium-priority solver. |
 | Full refracted direct-light silhouettes and general caustics | Hard-source photon caustics use a finite-radius biased estimate. No general unbiased specular-chain solver or convergence guarantee. The GPU optional straight shadow connection is separately approximate. |
