@@ -533,11 +533,15 @@ pub(crate) fn inherited_untouched_curve_cusps(
     matches!(failing_check_local(body, &changed_faces, &changed_edges), Ok(None))
 }
 
-/// The near-kink curve warnings a curve carries on itself (the slow first-derivative and
-/// curvature-cusp tests of `SmBSplineCurve`): a stitch's result fails them only where the curves
-/// it sewn carried them in on, and the stitch's waiver of them is judged per curve
-/// ([`carried_curve_faults_of_stitch`]).
+/// The curve warnings a curve carries on itself (the degenerate-control-point, slow
+/// first-derivative and curvature-cusp tests of `SmBSplineCurve`): a stitch's result fails them
+/// only where the curves it sewn carried them in on, and the stitch's waiver of them is judged
+/// per curve ([`carried_curve_faults_of_stitch`]). The coincident-control-points warning belongs
+/// here because a sew's own pcurves can carry it where the curve they trim is the operands' own
+/// near-kinked one: the trim of the merged edge is made by the stitch, and the near-degeneracy
+/// it holds is the same fault the operands' curve carries, seen on the projection.
 const CURVE_SHAPE_TESTS: &[&str] = &[
+    "SmBSplineCurve::Test #4 Warn Coincident CPts",
     "SmBSplineCurve::Test #11 Bad SpeedPt",
     "SmBSplineCurve::Test #12 Bad SpeedPt",
     "SmBSplineCurve::Test #13 Bad CurveCusp",
@@ -551,29 +555,28 @@ fn has_curve_shape_failure(text: &str) -> bool {
 
 /// Whether `detail`, the check of a step's result, fails only curve tests the bodies the step was
 /// made from already fail (`operands`, their checks, as [`inherited`] takes them): the storage
-/// tests ([`STORAGE_TESTS`]) the operands' checks fail too, and the near-kink curve warnings
-/// ([`CURVE_SHAPE_TESTS`]) no more of than the operands' checks do. An operand whose check could
-/// not run refuses, as [`inherited`] does. The curve warnings are counted, not attributed to
-/// curves here; the stitch's waiver of them is [`carried_curve_faults_of_stitch`], which adds
-/// that attribution. Any other test, or a storage test the operands pass, is the step's own and
-/// refuses.
+/// tests ([`STORAGE_TESTS`]) the operands' checks fail too, and the curve warnings
+/// ([`CURVE_SHAPE_TESTS`]) no more of in total than the operands' checks do — per curve, not per
+/// test, because the merge of an operand's own near-kinked curve can surface the same fault as a
+/// sibling warning of the family (a sew's new pcurve holds the near-degeneracy as coincident
+/// control points where the operand's curve holds it as a cusp). Any other test, or a storage
+/// test the operands pass, is the step's own and refuses; the curve warnings the gate leaves
+/// through are attributed per curve by [`carried_curve_faults_of_stitch`].
 pub(crate) fn carried_curve_faults(detail: &str, operands: &[solidcraft_smlib::Result<solidcraft_smlib::CheckReport>]) -> bool {
     let Some(names) = test_names(detail).filter(|n| !n.is_empty()) else { return false };
     let Ok(checks) = operands.iter().map(|c| c.as_ref()).collect::<std::result::Result<Vec<_>, _>>() else { return false };
     let had: Vec<&str> = checks.iter().filter_map(|c| test_names(&c.text)).flatten().collect();
-    let mut carried: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     for n in &names {
         if matches_named_test(n, STORAGE_TESTS) {
             if !had.contains(n) {
                 return false;
             }
-        } else if matches_named_test(n, CURVE_SHAPE_TESTS) {
-            *carried.entry(n).or_insert(0) += 1;
-        } else {
+        } else if !matches_named_test(n, CURVE_SHAPE_TESTS) {
             return false;
         }
     }
-    carried.iter().all(|(n, &count)| had.iter().filter(|&&h| h == *n).count() >= count)
+    let shape = |names: &[&str]| names.iter().filter(|n| matches_named_test(n, CURVE_SHAPE_TESTS)).count();
+    shape(&names) <= shape(&had)
 }
 
 /// The SMLib index of record edge `e` (`SMLib`'s own order through `order`, as
@@ -605,10 +608,12 @@ fn edge_fails_curve_shape_test(body: &Body, e: usize) -> std::result::Result<Opt
 
 /// Whether `detail`, the check of the body a stitch made (`sewn`, its history `h` over
 /// `operands`' records), fails only curve faults the bodies sewn carried in on, judged per curve:
-/// [`carried_curve_faults`] takes the storage tests and the counts of the near-kink warnings, and
-/// every result curve that fails a near-kink warning must be an operand's own curve — the edge it
-/// fails on carries an operand edge in its history, and that operand edge fails the same test too
-/// (its own local check). Sewing merges the two copies of a shared edge into one curve, so the
+/// [`carried_curve_faults`] takes the storage tests and the family total of the curve warnings, and
+/// every result curve that fails a curve warning must be an operand's own curve — the edge it
+/// fails on carries an operand edge in its history, and that operand edge fails a curve warning
+/// of its own too (its own local check, which takes the edge's pcurves with it: the same
+/// near-degeneracy can surface as a sibling warning of the family on the merge's projection).
+/// Sewing merges the two copies of a shared edge into one curve, so the
 /// operands' checks count a fault on it twice where the result counts it once; per curve, a
 /// near-kink the stitch itself made cannot ride on the count the merge leaves spare. A history
 /// the stitch could not prove, an edge whose near-kink verdict cannot be had, an operand whose
@@ -1442,10 +1447,10 @@ mod tests {
         let check_of = |r: &b::Brep| SmBrep::from_record(r, true).and_then(|s| s.check_owned(CheckLevel::All));
         let spline_edge = |r: &b::Brep| r.edges.iter().position(|e| !matches!(e.curve, b::Curve::Line { .. })).unwrap();
 
-        // The merged cubic counts once where the operands' checks count it twice; the counts of
-        // the near-kink warnings alone take a further near-kink the stitch made. The rule for
-        // curves, not counts, is what refuses it: a curve the stitch made carries no operand edge
-        // in its history, however spare the counts the merge left.
+        // The merged cubic counts once where the operands' checks count it twice; the family
+        // total of the curve warnings alone takes a further near-kink the stitch made. The rule
+        // for curves, not counts, is what refuses it: a curve the stitch made carries no operand
+        // edge in its history, however spare the counts the merge left.
         let made = sewn.record().clone();
         let cubic_in_made = spline_edge(&made);
         let cubic_in_bad = spline_edge(bad.record());
@@ -1506,6 +1511,39 @@ mod tests {
         assert!(
             !crate::validation::carried_curve_faults_of_stitch(&made, Some(&history_past), &[bad.record(), side.record()], &made_detail).unwrap()
         );
+    }
+
+    #[test]
+    fn a_coincident_points_warning_on_a_carried_curve_gates_through_and_a_stitch_made_one_refuses() {
+        // The sew of stitch_takes_its_operands_curve_faults on a platform whose check names the
+        // edge: the merged cubic's warnings, plus the `Warn Coincident CPts` the stitch's own
+        // pcurve for the second face carries (its last two control points coincide where the
+        // operand's curve holds the near-kink as a cusp).
+        let report = |text: &str| solidcraft_smlib::CheckReport { failures: text.lines().count(), text: text.to_string() };
+        let cusp14 = "SmBSplineCurve::Test #14 Bad CurveCusp: 3D BSplineCurve Warning: Extremely small radius of curvature (radius= 1e-09) [owner SmBSplineCurve] [edge 2]";
+        let cusp13 = "SmBSplineCurve::Test #13 Bad CurveCusp: 2D BSplineCurve Warning: Extremely small radius of curvature (radius= 1e-09) [owner SmBSplineCurve] [edge 2]";
+        let coincident = "SmBSplineCurve::Test #4 Warn Coincident CPts: BSplineCurve's last two control points are coincident - not an error by itself, but copmmonly part of a problem. (offset=     0, tolerance= 1e-12) [owner SmBSplineCurve] [edge 2]";
+        let operand = format!("{cusp14}\n{cusp13}");
+        let operands = vec![Ok(report(&operand)), Ok(report(&operand))];
+
+        // The sewn result's family total (3) is within the operands' (4): the gate takes it, the
+        // per-curve rule deciding — including a lone curve warning the operands name none of
+        // (a stitch-made one is refused there, on the edge's history). Curve warnings beyond the
+        // family total the operands leave refuse here, as does any test outside the family the
+        // operands do not name.
+        let carried_result = format!("{cusp14}\n{cusp13}\n{coincident}");
+        assert!(crate::validation::carried_curve_faults(&carried_result, &operands), "{carried_result}");
+        let lone_coincident = "SmBSplineCurve::Test #4 Warn Coincident CPts: BSplineCurve's last two control points are coincident - not an error by itself, but copmmonly part of a problem. (offset=     0, tolerance= 1e-12) [owner SmBSplineCurve] [edge 7]";
+        assert!(crate::validation::carried_curve_faults(lone_coincident, &operands), "{lone_coincident}");
+        let made_cusp = |edge| {
+            format!(
+                "SmBSplineCurve::Test #13 Bad CurveCusp: 2D BSplineCurve Warning: Extremely small radius of curvature (radius= 1e-09) [owner SmBSplineCurve] [edge {edge}]"
+            )
+        };
+        let stitch_made = format!("{carried_result}\n{}\n{}", made_cusp(5), made_cusp(7));
+        assert!(!crate::validation::carried_curve_faults(&stitch_made, &operands), "{stitch_made}");
+        let storage = "SmBSplineCurve::Test #15 Bad Repeated CPts: BSplineCurve has repeated control points (offset= 0, tolerance= 1e-12) [owner SmBSplineCurve] [edge 2]";
+        assert!(!crate::validation::carried_curve_faults(storage, &operands), "{storage}");
     }
 
     #[test]
