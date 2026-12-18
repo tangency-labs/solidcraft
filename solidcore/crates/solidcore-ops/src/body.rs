@@ -1898,7 +1898,7 @@ mod tests {
             s.spawn(|| {
                 // the B-rep lent to the edit (open to change), which refuses: rolled back
                 let r: Result<()> = with_body("on purpose: refused", &body, |_, _| {
-                    Err(solidcore::SolidError::invalid_input("test", "refused"))
+                    Err(SolidError::invalid_input("test", "refused"))
                 });
                 assert!(r.is_err());
             })
