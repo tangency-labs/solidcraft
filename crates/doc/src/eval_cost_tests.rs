@@ -19411,3 +19411,37 @@ fn a_default_modelled_thread_builds_as_its_half_turn_flanks_do() {
         }
     }
 }
+
+/// #27041: a feature added to a design of n features walks that one feature alone. The walk of
+/// the n before it found each one unchanged, and cost more with every feature, so a session of
+/// n commands grew as n squared. Every step ends as a fresh evaluation of the design does, and
+/// what can change an earlier feature walks the whole design again: an edit of the first box, and
+/// a construction plane (a fingerprint reads constructions by name across the design). On the old
+/// evaluation `last_walked` is the design's length each time.
+#[test]
+fn a_feature_added_after_an_unchanged_design_walks_that_feature_alone() {
+    let mut doc = boxes("walk", 6, 5.0);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert_eq!(model.last_walked, 6, "the first evaluation walks the design");
+    for k in 6..10 {
+        let x = 20.0 * k as f64;
+        let b = serde_json::json!({"type": "box", "corner": [x, 0.0, 0.0], "length": "10", "width": "10", "height": "5", "operation": "new_body"});
+        doc.add_feature(serde_json::from_value(b).unwrap(), None).unwrap();
+        model.evaluate(&doc);
+        assert_eq!(model.last_walked, 1, "box {k}: only the new feature is walked");
+        assert_as_fresh(&model, &doc, &format!("box {k} added"));
+    }
+    model.evaluate(&doc);
+    assert_eq!(model.last_walked, 0, "nothing changed: nothing is walked");
+    edit_first_box(&mut doc, 0);
+    model.evaluate(&doc);
+    assert_eq!(model.last_walked, 10, "an edit of the first box walks the design");
+    assert_as_fresh(&model, &doc, "first box edited");
+    let plane =
+        serde_json::json!({"type": "construction_plane", "plane": {"type": "offset", "base": {"type": "origin", "name": "XY"}, "distance": "4"}});
+    doc.add_feature(serde_json::from_value(plane).unwrap(), None).unwrap();
+    model.evaluate(&doc);
+    assert_eq!(model.last_walked, 11, "a construction added walks the design");
+    assert_as_fresh(&model, &doc, "construction plane added");
+}
