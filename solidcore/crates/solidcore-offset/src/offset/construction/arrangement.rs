@@ -55,6 +55,7 @@ use solidcore_kernel::topology::brep::p8::{
     create_face_in_region_from_surface, make_faces_with_curves, FaceBuildEnv,
 };
 use solidcore_kernel::topology::edgeuse::p1 as eu1;
+use solidcore_kernel::topology::edgeuse::p3::TemporaryMove;
 use solidcore_kernel::topology::face::p2 as face2;
 use solidcore_kernel::topology::loopuse::notify_ref;
 use solidcore_kernel::topology::proto_topology::p1::CopyBrepMap;
@@ -722,9 +723,11 @@ fn check_ref_face_coincidence(
 /// boolean's temporary shift ([`temporary_shift_of_box`]) picks for the union box of the source
 /// `source` and every group of `Σ`, or `None` when that box's center is near the origin.
 ///
-/// Each merge's two operands lie inside that union box, so once everything has moved by it the
-/// center of any merge's operand boxes is at most the box's half-diagonal from the origin: a
-/// complex under twice the boolean's threshold across needs no temporary shift in any merge.
+/// Each merge's two operands lie inside that union box (within the tolerance growth of the
+/// merges in between), so once everything has moved by it the center of any merge's operand
+/// boxes is at most about the box's half-diagonal from the origin: a complex well under twice the
+/// boolean's threshold across needs no temporary shift in any merge, and a merge past it shifts
+/// as before.
 /// Without the frame, each merge of a far complex moved the whole accumulated complex to the
 /// origin and back (with its content digests and trim proofs), so the arrangement's work grew
 /// with the square of the number of faces.
@@ -750,10 +753,21 @@ pub fn arrangement_frame<'a>(
 }
 
 /// Translates `b` by `shift` (no scale; tolerances kept, as the boolean's temporary shift).
-fn translate_brep(k: &mut Kernel, b: &mut Brep, shift: Vec3) -> Result<()> {
+/// With `kept`, one of the two moves of a temporary move ([`bp5::transform_temporarily`]): the
+/// move back sets what the merges in between did not change back bit for bit, and proves the
+/// trims only where they changed an edge, as the boolean's own temporary shift does.
+fn translate_brep(
+    k: &mut Kernel,
+    b: &mut Brep,
+    shift: Vec3,
+    kept: Option<&mut TemporaryMove>,
+) -> Result<()> {
     let mut xfm = Axis2Placement::IDENTITY;
     xfm.translate(shift);
-    bp5::transform(k, b, &xfm, None, true)
+    match kept {
+        Some(kept) => bp5::transform_temporarily(k, b, &xfm, None, true, None, kept),
+        None => bp5::transform(k, b, &xfm, None, true),
+    }
 }
 
 /// Builds the Stage S3 surface arrangement of `∂B` (`source_brep`, `Some` for shell/solid
@@ -825,10 +839,13 @@ pub fn build_arrangement(
     // as its own B-rep, keep an untouched reference copy for multiplicity classification,
     // and sequentially `piecewise_merge` into `dest`.
     let sigma_face_breps = raw_offset_surface_to_face_breps(k, raw)?;
-    // One frame for every merge (#33598); the reference copies stay where they are.
+    // One frame for every merge (#33598); the reference copies stay where they are. `dest`
+    // moves there and back as one temporary move (its untouched geometry comes back bit for
+    // bit); each group of `Σ` moves there once and comes back as part of the complex.
     let frame = arrangement_frame(k, source_brep, sigma_face_breps.iter().map(|(b, _)| b))?;
+    let mut dest_move = TemporaryMove::default();
     if let Some(shift) = frame {
-        translate_brep(k, &mut dest, shift)?;
+        translate_brep(k, &mut dest, shift, Some(&mut dest_move))?;
     }
     let mut sigma_ref_groups: Vec<(Brep, Vec<RefFaceMeta>)> = Vec::new();
     for (mut face_brep, face_records) in sigma_face_breps {
@@ -868,7 +885,7 @@ pub fn build_arrangement(
         sigma_ref_groups.push((ref_brep, metas));
 
         if let Some(shift) = frame {
-            translate_brep(k, &mut face_brep, shift)?;
+            translate_brep(k, &mut face_brep, shift, None)?;
         }
         dest.set_editing_enabled(true);
         let outcome = piecewise_merge(k, dest, face_brep, true)?;
@@ -876,7 +893,7 @@ pub fn build_arrangement(
     }
     let mut complex = dest;
     if let Some(shift) = frame {
-        translate_brep(k, &mut complex, -shift)?;
+        translate_brep(k, &mut complex, -shift, Some(&mut dest_move))?;
     }
     complex.refresh_cached_topology();
 
