@@ -53,6 +53,11 @@ impl Settings {
             .unwrap_or_default();
         Self { path, kv }
     }
+
+    /// egui's memory as the last run saved it; `None` when there is none or it doesn't read.
+    fn saved_memory(&self) -> Option<egui::Memory> {
+        self.kv.get(EGUI_MEMORY).and_then(|m| ron::from_str::<egui::Memory>(m).ok())
+    }
 }
 
 impl eframe::Storage for Settings {
@@ -186,6 +191,9 @@ pub fn run(
     let persist_window = options.persist_window;
     let window_settings =
         if persist_window { eframe::get_value::<solidcraft_window_gpu::egui_winit::WindowSettings>(&settings, WINDOW) } else { None };
+    // In the context before the main window opens: the window's saved size is in points at the
+    // saved zoom (#33467).
+    let memory = settings.saved_memory();
     let run_options = RunOptions {
         viewport: options.viewport,
         wgpu: options.wgpu_options,
@@ -194,6 +202,7 @@ pub fn run(
         event_loop_builder,
         window_settings,
         surface_host,
+        memory,
     };
     let failed: std::rc::Rc<std::cell::RefCell<Option<String>>> = std::rc::Rc::default();
     let failed_in_create = failed.clone();
@@ -201,9 +210,6 @@ pub fn run(
     let ran = runner::run(run_options, move |created: Created| {
         let Created { ctx, render_state, waker, window, reset } = created;
         wake.set(move || waker.run_logic());
-        if let Some(memory) = settings.kv.get(EGUI_MEMORY).and_then(|m| ron::from_str::<egui::Memory>(m).ok()) {
-            ctx.memory_mut(|m| *m = memory);
-        }
         let mut cc = eframe::CreationContext::_new_kittest(ctx.clone());
         cc.storage = Some(&settings);
         cc.wgpu_render_state = render_state.clone();
@@ -266,5 +272,22 @@ mod tests {
         let read = super::Settings::open(Some(path));
         assert_eq!(eframe::Storage::get_string(&read, "key").as_deref(), Some("value"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #33467: egui's saved memory, with the interface scale's zoom in it, is read from the
+    /// settings file for the runner, which puts it in the context before the main window opens.
+    /// None saved or an entry that doesn't read: no memory, the runner starts at zoom 1.
+    #[test]
+    fn egui_memory_is_read_from_the_settings_for_the_runner() {
+        let mut memory = egui::Memory::default();
+        memory.options.zoom_factor = 1.1;
+        let mut settings = super::Settings { path: None, kv: Default::default() };
+        assert!(settings.saved_memory().is_none(), "nothing saved");
+        eframe::Storage::set_string(&mut settings, super::EGUI_MEMORY, "(not memory".into());
+        assert!(settings.saved_memory().is_none(), "an entry that doesn't read");
+        let saved = ron::to_string(&memory).unwrap_or_default();
+        eframe::Storage::set_string(&mut settings, super::EGUI_MEMORY, saved);
+        let zoom = settings.saved_memory().map(|m| m.options.zoom_factor);
+        assert!(zoom.is_some_and(|z| (z - 1.1).abs() < f32::EPSILON), "the saved zoom, got {zoom:?}");
     }
 }

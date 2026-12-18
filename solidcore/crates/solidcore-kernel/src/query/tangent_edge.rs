@@ -2169,6 +2169,49 @@ pub fn tangent_all_along(
     decide(k, b, e, max_angle, &mut Counts::default())
 }
 
+/// Points [`sampled_tangency`] reads on each piece between the pcurves' knots, its ends
+/// included.
+const SAMPLED_POINTS: usize = 9;
+
+/// "Certify geometry" off: [`decide`] from samples. At [`SAMPLED_POINTS`] even points of each
+/// piece between the pcurves' knots, the face use normals' angle: a point whose enclosed angle
+/// is past `max_angle` is a witness ([`Tangency::NotTangent`], as the proof finds one). Where
+/// both faces are `analytic` (a plane, cylinder, cone, sphere or torus: a normal that turns
+/// smoothly along the edge) and the angle seen at every point (the enclosures' middles) is within
+/// half of `max_angle`, the faces are taken as [`Tangency::Tangent`] (seen, not proved). A spline
+/// face's normal can turn at its own knot lines between the samples, so there a Tangent is
+/// always proved. `None` otherwise (an angle seen past half, a normal not seen, or a face not
+/// analytic): the caller proves it.
+///
+/// # Errors
+///
+/// Those of the evaluations; the kernel's cancelled status.
+fn sampled_tangency(
+    k: &Kernel,
+    pair: &mut Pair,
+    max_angle: f64,
+    analytic: bool,
+) -> Result<Option<Tangency>> {
+    let mut within = analytic;
+    for (r0, r1) in pieces(&pair.breaks) {
+        k.check_cancelled(OP)?;
+        for i in 0..SAMPLED_POINTS {
+            let f = i as f64 / (SAMPLED_POINTS - 1) as f64;
+            let pt = pair.node(r0 + (r1 - r0) * f)?;
+            let Some(lo) = pt.angle_lo else {
+                return Ok(None);
+            };
+            if lo > max_angle {
+                return Ok(Some(Tangency::NotTangent));
+            }
+            let p = Vec3::new(pt.p[0].mid(), pt.p[1].mid(), pt.p[2].mid());
+            let seen = det::atan2(p.length(), pt.q.mid());
+            within &= seen.is_finite() && seen <= 0.5 * max_angle;
+        }
+    }
+    Ok(within.then_some(Tangency::Tangent))
+}
+
 /// What [`decide`] counts as it goes (for tests that pin where an edge stays undecided).
 #[derive(Debug, Default)]
 pub struct Counts {
@@ -2234,6 +2277,31 @@ pub fn decide(
     let def_c_surf = pair.c.definition.take();
     let mut def_a = build_def(k, def_a_surf.as_ref())?;
     let mut def_c = build_def(k, def_c_surf.as_ref())?;
+    // "Certify geometry" off (`Kernel::uncertified`), faces with no blend definition: sampled
+    // first ([`sampled_tangency`]); where the samples do not decide it, proved as with it on.
+    if k.uncertified() && matches!((&def_a, &def_c), (CachedDef::None, CachedDef::None)) {
+        // (a sampled Tangent only between analytic faces: a spline face's normal can turn
+        // sharply between the pcurves' knots, at its own knot lines, which the samples step past)
+        let analytic = [pair.a.eu, pair.c.eu].into_iter().all(|eu| {
+            eu1::face(b, eu)
+                .ok()
+                .flatten()
+                .and_then(|f| b.face(f).ok())
+                .and_then(|f| f.surface.as_ref())
+                .is_some_and(|s| {
+                    matches!(
+                        s.kind(),
+                        SurfaceKind::Plane(_)
+                            | SurfaceKind::Cone(_)
+                            | SurfaceKind::Sphere(_)
+                            | SurfaceKind::Torus(_)
+                    )
+                })
+        });
+        if let Some(t) = sampled_tangency(k, &mut pair, max_angle, analytic)? {
+            return Ok(Some(t));
+        }
+    }
     let mut undecided: Option<Tangency> = None;
     // points since the cancel token was last polled; full, so the first point polls
     let mut since_poll = POLL_POINTS;
@@ -5832,6 +5900,48 @@ mod g2_tests {
             .expect("the tangent line's edge")
             .0;
         (k, b, e)
+    }
+
+    /// "Certify geometry" off ([`sampled_tangency`]): at the smooth-edge test's angle (0.5
+    /// degrees) every edge of a cylinder, a frustum and a wall running tangentially into a
+    /// cylinder gets the verdict it gets proved: the seams and the wall's tangent line
+    /// [`Tangency::Tangent`], the rims [`Tangency::NotTangent`].
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::field_reassign_with_default)]
+    fn sampled_tangency_agrees_with_the_proof_on_smooth_and_sharp_edges() {
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::{create_cone, create_cylinder};
+        use crate::query::api_queries::get_edges;
+        let half = 0.5_f64.to_radians();
+        let mut k = Kernel::default();
+        let o = Point3::new(0.0, 0.0, 0.0);
+        let cylinder = create_cylinder(&mut k, o, 3.0, 7.0).unwrap();
+        let frustum = create_cone(&mut k, o, 5.0, 2.0, 4.0).unwrap();
+        let (_, wall, _) = wall_into_cylinder();
+        let (mut tangent, mut sharp) = (0, 0);
+        for mut b in [cylinder, frustum, wall] {
+            for e in get_edges(&b).unwrap() {
+                let mut fast = Kernel::default();
+                fast.certify_geometry = false;
+                // (an edge use with no pcurve is refused either way)
+                let (Ok(proved), sampled) = (
+                    tangent_all_along(&k, &mut b, e, half),
+                    tangent_all_along(&fast, &mut b, e, half),
+                ) else {
+                    continue;
+                };
+                assert_eq!(sampled.unwrap(), proved, "{e:?}");
+                match proved {
+                    Some(Tangency::Tangent) => tangent += 1,
+                    Some(Tangency::NotTangent) => sharp += 1,
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            tangent >= 3 && sharp >= 3,
+            "{tangent} tangent, {sharp} sharp"
+        );
     }
 
     /// A 20 x 10 x 4 box from (0, -5, 0) united with a cylinder of radius 5, 4 high, about the

@@ -2378,6 +2378,10 @@ fn render_model(session: &solidcraft_engine::Session, cam: &Camera, mut scene: s
     if q.transparent == Some(true) && q.labels.is_some() {
         return err("ui.render: `transparent` and `labels` cannot be used together".to_string());
     }
+    match q.supersample {
+        None | Some(1 | 2) => scene.supersample = q.supersample,
+        Some(f) => return err(format!("`supersample` must be 1 or 2, not {f}")),
+    }
     let captured = match q.labels {
         None if q.transparent == Some(true) => capture::png_transparent(&mut scene, cam, w, h).map(|png| (png, None)),
         Some(params::RenderLabels::Bodies) => {
