@@ -39961,6 +39961,40 @@ mod blend_reference_hardening_tests {
         });
         assert_eq!(counts.edge_searches, 4, "{counts:?}");
     }
+
+    /// #34766: a pick's reference holds the body's exact box, not its display mesh's. A cylinder
+    /// tilted off the axes reaches its extremes between the mesh's vertices, so the mesh's box
+    /// is smaller than the body by up to the display chord. The curved rim has no direction; a
+    /// box's straight edge has its own.
+    #[test]
+    fn edge_refs_hold_the_exact_box_and_the_edge_direction() {
+        // Base at the origin, unit axis a = (1, 2, 2)/3, radius 10, height 40. Along axis e_i
+        // the body runs from its base to h·a_i, and each end disc (radius r, normal a) reaches
+        // r·√(1 − a_i²) past its centre either way.
+        let a = [1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0];
+        let (r, h) = (10.0, 40.0);
+        let solid = kernel::cylinder(Vec3::ZERO, Vec3::new(a[0], a[1], a[2]), r, h).unwrap();
+        let tol = solid.tolerance();
+        let mut st = ModelState::default();
+        st.bodies.push(ModelBody::new("Tilted".into(), solid, 1));
+        // On the top rim: h·a + r·u with u = (−2, −1, 2)/3, a unit vector normal to a.
+        let rim = Vec3::new(40.0 / 3.0 - 20.0 / 3.0, 80.0 / 3.0 - 10.0 / 3.0, 80.0 / 3.0 + 20.0 / 3.0);
+        let refs = edge_refs(&st, &None, &[rim]);
+        assert_eq!(refs.len(), 1);
+        let reach = |ai: f64| r * (1.0 - ai * ai).sqrt();
+        let want_min = Vec3::new(-reach(a[0]), -reach(a[1]), -reach(a[2]));
+        let want_max = Vec3::new(h * a[0] + reach(a[0]), h * a[1] + reach(a[1]), h * a[2] + reach(a[2]));
+        assert!(refs[0].min.dist(want_min) <= tol && refs[0].max.dist(want_max) <= tol, "{:?} against {want_min}..{want_max}", refs[0]);
+        assert_eq!(refs[0].dir, Vec3::ZERO);
+
+        let mut st = ModelState::default();
+        st.bodies.push(ModelBody::new("Box".into(), kernel::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap(), 1));
+        // On the edge x = 40, z = 10, which runs along y.
+        let refs = edge_refs(&st, &None, &[Vec3::new(40.0, 15.0, 10.0)]);
+        assert_eq!(refs.len(), 1);
+        assert_eq!((refs[0].min, refs[0].max), (Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)));
+        assert_eq!((refs[0].dir.x, refs[0].dir.y.abs(), refs[0].dir.z), (0.0, 1.0, 0.0));
+    }
 }
 
 #[cfg(test)]
