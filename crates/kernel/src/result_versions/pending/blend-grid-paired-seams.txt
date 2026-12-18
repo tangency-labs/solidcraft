@@ -1,0 +1,1 @@
+blend: roll through two tangent seams sharing a five-edge corner

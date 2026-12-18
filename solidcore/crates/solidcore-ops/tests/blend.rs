@@ -29287,7 +29287,9 @@ fn round_slot_from(
     let mut edges = tangent_chain(&cut, None, &picks, &[], PI / 360.)
         .unwrap()
         .members;
-    assert_eq!(edges.len(), 6);
+    // When the two radii coincide, the two short intervening edges
+    // collapse at the grid vertices.
+    assert_eq!(edges.len(), if floor == nose_radius { 4 } else { 6 });
     select(&cut, &mut edges);
     let made = blend(&cut, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
     assert_eq!(made.dropped, vec![false; edges.len()]);
@@ -29424,6 +29426,38 @@ fn a_tangent_grid_join_can_move_past_more_than_one_section() {
     }
     let cut = round_slot_at(5., 4., 0.5, |_, edges| edges.reverse());
     check_taper_normals(&cut, 5., 0.5);
+}
+
+/// At equal support radii each side of the slot has one five-edge
+/// vertex. The ball passes from cylinder to sphere to upright cylinder.
+/// Both contacts at both seams must survive, even when picks are reversed.
+#[test]
+fn a_tangent_grid_join_crosses_two_seams_at_one_vertex() {
+    all_fixes();
+    for (f, r) in [(4., 0.005), (3., 0.1), (4., 0.5)] {
+        let forward = round_slot_at(f, f, r, |_, _| {});
+        let record = check_taper_normals(&forward, f, r);
+        let z = 5. + f - f * (r * (2. * f + r)).sqrt() / (f + r);
+        let x = (f * (f + 2. * r)).sqrt();
+        for sign in [-1., 1.] {
+            for p in [
+                [sign * f * f / (f + r), 25., z],
+                [sign * f, 25. - f * r / (f + r), z],
+                [sign * f * x / (f + r), 25. + f * r / (f + r), 5. + f],
+                [sign * x, 25., 5. + f],
+            ] {
+                assert!(
+                    record
+                        .vertices
+                        .iter()
+                        .any(|v| Vec3::from(v.point).distance(Vec3::from(p)) < 1e-6),
+                    "floor {f}, round {r}: missing contact {p:?}"
+                );
+            }
+        }
+        let reverse = round_slot_at(f, f, r, |_, edges| edges.reverse());
+        assert_same_slot_trims(r, forward, reverse);
+    }
 }
 
 /// The largest normal turn is between sections, away from the point.

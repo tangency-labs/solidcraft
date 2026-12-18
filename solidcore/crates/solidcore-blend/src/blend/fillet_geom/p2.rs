@@ -4199,12 +4199,21 @@ impl FilletBrep {
         // A Join that moved across a tangent grid has two different side
         // edges until the partial rollover. Solve the original side first,
         // then let the round already on the continuation place the section.
+        let seam_pair = corners.corner(corner)?.seam_pair;
         let mut grid_side = None;
         if let (None, Some(g1), Some(g2)) = (opt_fg, fillet_geom1, fillet_geom2) {
             if g1 != g2 {
                 for (g, other) in [(g1, g2), (g2, g1)] {
                     let si = RailSolvers::geom_solver(self, g)?;
-                    let Some(join) = solvers.solver(si)?.grid_join else {
+                    let solver = solvers.solver(si)?;
+                    let transition = match seam_pair {
+                        Some(pair) => solver
+                            .edgeuses
+                            .contains(&Some(pair.exit_blend))
+                            .then_some(pair.passage),
+                        None => solver.grid_join,
+                    };
+                    let Some(join) = transition else {
                         continue;
                     };
                     if eu1::edge(target, join.from)? != Some(side_edge)
@@ -4681,8 +4690,15 @@ impl FilletBrep {
             // upstream dereferences a NULL side edge use there
             let side_eu2 =
                 side_eu2.ok_or_else(|| missing_set_up(OP, FilletSetUp::RadialEdgeUse))?;
+            // At a two-seam corner the near radial is on the intervening
+            // face, never on this solver. A moved grid still indexes by
+            // its original face, before following the continuation.
+            let index_use = match (seam_pair, grid_side) {
+                (Some(_), Some(join)) => join.to,
+                _ => side_eu2,
+            };
             let other_rail_index =
-                self.rail_index_of_side_eu_resolved(g2, side_eu2, target, &|id| {
+                self.rail_index_of_side_eu_resolved(g2, index_use, target, &|id| {
                     solvers.solver(id)
                 })?;
 

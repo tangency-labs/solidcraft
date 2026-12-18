@@ -48,6 +48,84 @@ use crate::topology::brep::p7::LOOP_GAP_ZONES;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId};
 
+/// A side where the first support comes to a point on the entry seam.
+/// The intermediate face belongs to neither original solver. The far
+/// solver places the common section on the exit seam.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SeamPair {
+    pub(crate) exit_blend: EdgeuseId,
+    pub(crate) passage: crate::blend::fillet_solver::p1::GridJoin,
+}
+
+pub(crate) fn seam_pair(
+    k: &Kernel,
+    b: &mut Brep,
+    vertex: crate::topology::VertexId,
+    blends: [EdgeuseId; 2],
+    ring: &[EdgeuseId],
+    tol_deg: f64,
+    join_deg: f64,
+) -> Result<Option<SeamPair>> {
+    use super::{edge_of, leaving_tangent};
+    if !crate::blend::blend_corner::side_edges_tangent(
+        k, b, vertex, &blends, ring, tol_deg, join_deg,
+    )? {
+        return Ok(None);
+    }
+    let (sides, between) = join_sides(b, &blends, ring)?;
+    // Orient both seams by their adjacent blends, independent of pick order.
+    let [first_blend, second_blend] = blends;
+    let ((&[left, right], &[single]) | (&[single], &[right, left])) =
+        (between[0].as_slice(), between[1].as_slice())
+    else {
+        return Ok(None);
+    };
+    let tangent = |eu| leaving_tangent(k, b, edge_of(b, eu)?, vertex);
+    let (Some(first_dir), Some(second_dir), Some(dl), Some(dr), Some(ds)) = (
+        tangent(first_blend)?,
+        tangent(second_blend)?,
+        tangent(left)?,
+        tangent(right)?,
+        tangent(single)?,
+    ) else {
+        return Ok(None);
+    };
+    // Exactly one cusp, using the same angular test as cusp_sides.
+    let cos_tol = det::cos(crate::geom::tol::ANG_TOL_RAD);
+    if first_dir.dot(ds) > cos_tol || second_dir.dot(ds) > cos_tol {
+        return Ok(None);
+    }
+    let (entry, first, exit, last) =
+        match (first_dir.dot(dl) > cos_tol, second_dir.dot(dr) > cos_tol) {
+            (true, false) => (first_blend, left, second_blend, right),
+            (false, true) => (second_blend, right, first_blend, left),
+            _ => return Ok(None),
+        };
+    let (Some(start), Some(to)) = (
+        find_side_edgeuse(b, entry, first)?,
+        find_side_edgeuse(b, exit, last)?,
+    ) else {
+        return Ok(None);
+    };
+    let from = radial(b, start)?;
+    let middle = eu1::face(b, from)?;
+    if middle.is_none()
+        || middle != eu1::face(b, radial(b, to)?)?
+        || sides.iter().flatten().any(|f| *f == middle)
+    {
+        return Ok(None);
+    }
+    Ok(Some(SeamPair {
+        exit_blend: exit,
+        passage: crate::blend::fillet_solver::p1::GridJoin {
+            grid: vertex,
+            shared: false,
+            from,
+            to,
+        },
+    }))
+}
+
 const OP: &str = "blend::fillet_corner::topology::join";
 
 fn invalid(reason: &'static str) -> SolidError {
@@ -1105,10 +1183,10 @@ impl FilletCorner {
                     edges.clear();
                 }
             }
-        } else if between.iter().any(|edges| edges.len() > 1) {
+        } else if self.seam_pair.is_none() && between.iter().any(|edges| edges.len() > 1) {
             return Ok(JoinTopology::RefusedAcrossEdges);
         }
-        let on_edge = [between[0].len() == 1, between[1].len() == 1];
+        let on_edge = [!between[0].is_empty(), !between[1].is_empty()];
         // lFirst = (abOnEdge[0] || !abOnEdge[1]) ? 0 : 1
         let first = usize::from(!on_edge[0] && on_edge[1]);
         let other = 1 - first;
@@ -1135,24 +1213,23 @@ impl FilletCorner {
         for (ee, &s) in [first, other].iter().enumerate() {
             let fv = new_corner_vertex(k, pseudo, corner)?;
             if on_edge.get(s).copied().unwrap_or(false) {
-                let side_eu = find_side_edgeuse(
-                    target,
-                    *solver_eus.first().ok_or_else(|| {
-                        defect(
+                let side_eu = match (between.get(s).map(Vec::as_slice), self.seam_pair) {
+                    // Start on the entry seam. Its radial belongs to the
+                    // intervening face, across which the ball must roll.
+                    (Some([_, _]), Some(pair)) => radial(target, pair.passage.from)?,
+                    (Some(&[eu]), _) => find_side_edgeuse(
+                        target,
+                        *solver_eus.first().ok_or_else(|| defect(OP, PER_BLEND))?,
+                        eu,
+                    )?
+                    .ok_or_else(|| shape_not_built(OP, CornerShape::SideEdgeNotBesideBlend))?,
+                    _ => {
+                        return Err(defect(
                             OP,
-                            "the Join has no blended edge use, though it was checked above to \
-                             have one or two",
-                        )
-                    })?,
-                    *between.get(s).and_then(|b| b.first()).ok_or_else(|| {
-                        defect(
-                            OP,
-                            "the side of the Join on an edge has no edge between the blends, \
-                             though it is on an edge where it has exactly one",
-                        )
-                    })?,
-                )?
-                .ok_or_else(|| shape_not_built(OP, CornerShape::SideEdgeNotBesideBlend))?;
+                            "missing or unclassified boundaries on the Join side",
+                        ))
+                    }
+                };
                 let v = pseudo.fillet_vertex_mut(fv)?;
                 v.set_point_class(PointClassType::Edgeuse, Some(EntityRef::Edgeuse(side_eu)));
                 v.set_fillet_vertex_type(FilletVertexType::RailXEdgeuse);

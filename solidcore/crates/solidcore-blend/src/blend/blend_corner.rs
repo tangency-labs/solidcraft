@@ -386,7 +386,7 @@ pub fn join_tolerance_deg(size: f64, tol: f64, tangency_tol_deg: f64) -> f64 {
 ///
 /// [`BlendFailure::EdgeUseWithoutEdge`] for a ring edge use without an edge (status
 /// `SM_ERR_NULL_POINTER`); those of the tangency tests.
-fn side_edges_tangent(
+pub(crate) fn side_edges_tangent(
     k: &Kernel,
     b: &mut Brep,
     vertex: VertexId,

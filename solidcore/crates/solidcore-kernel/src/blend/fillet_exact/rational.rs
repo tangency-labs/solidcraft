@@ -73,9 +73,7 @@
 use crate::math::det;
 use std::collections::VecDeque;
 
-#[cfg(test)]
-use crate::blend::fillet_exact::class::BlendSpine;
-use crate::blend::fillet_exact::class::{BlendQuadric, ExactBlend, QuadricKind};
+use crate::blend::fillet_exact::class::{BlendQuadric, BlendSpine, ExactBlend, QuadricKind};
 use crate::curve::curve::Curve;
 use crate::error::blend::{BlendFailure, NodalArc as NodalArcReason, SectionShape, WeightStep};
 use crate::error::{Result, SolidError};
@@ -1239,6 +1237,36 @@ pub fn nodal_quartic(
     })
 }
 
+/// At a node of two equal cylinders' intersection both contacts
+/// are one point. Computing the three weighted poles independently
+/// can leave the middle pole one ulp off the two rails, inventing
+/// a transverse direction at a section whose width should be zero.
+fn cylinder_node(blend: &ExactBlend, section: &mut [Point3]) -> Result<()> {
+    let [a, b] = blend.faces;
+    if blend.spine != BlendSpine::ConicPair
+        || a.kind != QuadricKind::Cylinder
+        || b.kind != QuadricKind::Cylinder
+    {
+        return Ok(());
+    }
+    // For a cylinder pair the section plane passes through the axes'
+    // intersection. Only its two common perpendiculars can give a node.
+    // Require every pole to agree with the node on both cylinders at
+    // arithmetic precision. A narrow, finite arc must keep its width.
+    let n = a.dir.cross(b.dir).unitize()?;
+    for direction in [n, -n] {
+        let point = blend.point + direction * a.radius;
+        if section.iter().all(|p| p.distance(point) <= EFF_ZERO)
+            && a.distance(point) <= EFF_ZERO
+            && b.distance(point) <= EFF_ZERO
+        {
+            section.fill(point);
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// Build the surface, rails and leader from the rational spine's segments.
 ///
 /// Both the solver and the mixed-quadric regressions use this construction, including
@@ -1464,6 +1492,15 @@ pub fn rational_spine_parts(
         let sc = 1.0 / (wmin * wmax).sqrt();
         for w in &mut wts {
             *w *= sc;
+        }
+    }
+    if arc {
+        let mut sections = cps.chunks_exact_mut(3);
+        if let Some(first) = sections.next() {
+            cylinder_node(blend, first)?;
+        }
+        if let Some(last) = sections.next_back() {
+            cylinder_node(blend, last)?;
         }
     }
     let round = BSplineSurface::create_canonical(&CanonicalSurfaceData {
@@ -1711,6 +1748,33 @@ mod tests {
     use crate::surface::procedural_blend::convert::{exact_rebuild, exact_to_record};
     use crate::surface::procedural_blend::exact::{ExactClass, ExactRound};
     use crate::surface::sphere::Sphere;
+
+    #[test]
+    fn only_a_section_at_the_common_cylinder_node_collapses() {
+        let c = Point3::new(0.0, 21.0, 9.0);
+        let faces = [Vec3::X, Vec3::Y].map(|dir| BlendQuadric {
+            kind: QuadricKind::Cylinder,
+            dir,
+            point: c,
+            radius: 4.0,
+            ..BlendQuadric::default()
+        });
+        let blend = ExactBlend {
+            spine: BlendSpine::ConicPair,
+            faces,
+            point: c,
+            ..ExactBlend::default()
+        };
+        for tip in [c - Vec3::Z * 4.0, c + Vec3::Z * 4.0] {
+            let mut row = [tip, Point3::new(tip.x, tip.y, tip.z.next_up()), tip];
+            cylinder_node(&blend, &mut row).unwrap();
+            assert_eq!(row, [tip; 3]);
+            let thin = [tip, tip + Vec3::X * 1e-9, tip + Vec3::Y * 1e-9];
+            let mut row = thin;
+            cylinder_node(&blend, &mut row).unwrap();
+            assert_eq!(row, thin);
+        }
+    }
 
     /// Balancing a round's segment weights (#23831) keeps the round: each row of each
     /// segment, reparametrised by the segment's factor, gives the same points, and the

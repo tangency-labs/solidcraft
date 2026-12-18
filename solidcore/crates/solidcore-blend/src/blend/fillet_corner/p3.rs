@@ -329,6 +329,8 @@ pub struct FilletCorner {
     /// the seam, so the section's foot on this face keeps its name in the face's natural domain,
     /// and the blend's rail ends on it are not renamed to the trim curve's side of the seam.
     pub seam_short_of_rails: Option<FaceId>,
+    /// A Join crossing a face between two tangent seams at this end only.
+    pub(crate) seam_pair: Option<super::topology::join::SeamPair>,
     /// Not upstream (#10876): the Roll-over's End across the cliff's tangent seam
     /// ([`crate::blend::blend_corner::rollover::seam_end`]), set by its topology: the end rib is
     /// two fillet edges, on the end face and on the wall, meeting at the seam, and the cap is
@@ -722,6 +724,7 @@ impl FilletCorner {
             continued_foot: None,
             roll_over: false,
             seam_short_of_rails: None,
+            seam_pair: None,
             seam_cap: None,
             end_face: None,
             end_face_mitre: None,
@@ -1492,22 +1495,61 @@ impl FilletCorner {
                             c.pinch = true;
                             Some(c)
                         }
-                        // Not upstream (tangency-labs/solidcore#3466): a concave blend whose
-                        // face narrows to the point where its rim touches the edge
-                        // tangentially, its walls and cliffs split there by smooth edges (a
-                        // mirrored or revolved boss on its plate): the section runs on through
-                        // the vertex and the cliff, continued, trims the blend
-                        _ if can_join_at_cliff => super::topology::join::tangent_cliff_join(
-                            k,
-                            b,
-                            vertex,
-                            solver_eus,
-                            &all_eus,
-                            tan_tol_deg,
-                        )?
-                        .map(|event| {
-                            blend_corner(FilletCornerKind::NByTwo, event, BlendEnd::OnEndFace)
-                        }),
+                        _ if can_join_at_cliff => {
+                            // Two continuing rounds can still have five edges in the
+                            // ring when the support between two seams ends at the Join.
+                            // The shared section is on the far seam, after a partial roll.
+                            if total_eus == 5
+                                && is_constant_round_corner
+                                && test_g1_continuity(k, b, vertex, e0, e1, tan_tol_deg)?
+                                && edge_bounds_material_linked(b, e0)?
+                                && edge_bounds_material_linked(b, e1)?
+                                && eu2::is_convex_radial_sector(k, b, eu0, 4, false, 0.0)?
+                                    == eu2::is_convex_radial_sector(k, b, eu1_, 4, false, 0.0)?
+                            {
+                                let size =
+                                    round_size(solver_of(eu0)?)?.max(round_size(solver_of(eu1_)?)?);
+                                let join_deg =
+                                    crate::blend::blend_corner::join_within_xsect_tolerance_deg(
+                                        size,
+                                        crate::topology::vertex::corner::xsect_tol_3d_of_brep(k, b),
+                                        tan_tol_deg,
+                                    );
+                                if let Some(pair) = super::topology::join::seam_pair(
+                                    k,
+                                    b,
+                                    vertex,
+                                    [eu0, eu1_],
+                                    &all_eus,
+                                    tan_tol_deg,
+                                    join_deg,
+                                )? {
+                                    let mut c = blend_corner(
+                                        FilletCornerKind::NByTwo,
+                                        BlendCornerEvent::Join,
+                                        BlendEnd::OnEndFace,
+                                    );
+                                    c.seam_pair = Some(pair);
+                                    return Ok(Some(c));
+                                }
+                            }
+                            // Not upstream (tangency-labs/solidcore#3466): a concave blend whose
+                            // face narrows to the point where its rim touches the edge
+                            // tangentially, its walls and cliffs split there by smooth edges (a
+                            // mirrored or revolved boss on its plate): the section runs on through
+                            // the vertex and the cliff, continued, trims the blend
+                            super::topology::join::tangent_cliff_join(
+                                k,
+                                b,
+                                vertex,
+                                solver_eus,
+                                &all_eus,
+                                tan_tol_deg,
+                            )?
+                            .map(|event| {
+                                blend_corner(FilletCornerKind::NByTwo, event, BlendEnd::OnEndFace)
+                            })
+                        }
                         _ => None, // MSG: Corner Case Not Implemented
                     }
                 }
