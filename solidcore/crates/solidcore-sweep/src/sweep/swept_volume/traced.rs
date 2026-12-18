@@ -533,6 +533,37 @@ fn to_singular_points(t: &Traceable<'_>, mut chain: Vec<[f64; 2]>) -> Vec<[f64; 
 /// only where the measured distance asks.
 const SEEDS: usize = 16;
 
+/// The cosine of the sharpest turn between two neighbouring chords of a chain that is not a
+/// corner (45°): grid crossings along a smooth characteristic turn far less between neighbours.
+const CORNER_COS: f64 = 0.707;
+
+/// `uv` (its points `pts`) cut into pieces at every interior point where it turns by more than
+/// 45° between its chords, each piece ending where the next starts.
+fn at_corners(pts: &[V], uv: &[[f64; 2]]) -> Vec<Vec<[f64; 2]>> {
+    let mut out = Vec::new();
+    let mut from = 0usize;
+    for (k, w) in pts.windows(3).enumerate() {
+        let &[a, b, c] = w else {
+            continue;
+        };
+        let (Some(d0), Some(d1)) = (unit(sub(b, a)), unit(sub(c, b))) else {
+            continue;
+        };
+        if dot(d0, d1) < CORNER_COS {
+            let at = k + 1;
+            if let Some(p) = uv.get(from..=at) {
+                out.push(p.to_vec());
+            }
+            from = at;
+        }
+    }
+    if let Some(p) = uv.get(from..) {
+        out.push(p.to_vec());
+    }
+    out.retain(|p| p.len() >= 2);
+    out
+}
+
 /// `uv` cut down to at most [`SEEDS`] points evenly along it by index, its ends and (for a
 /// closed chain) its closure kept.
 fn seeds(uv: &[[f64; 2]]) -> Vec<[f64; 2]> {
@@ -709,7 +740,6 @@ pub fn traced(
     };
     for chain in chains(&t).ok_or(Refusal::SurfaceKind)? {
         let uv = thinned(&t, to_singular_points(&t, chain)).ok_or(Refusal::SurfaceKind)?;
-        let uv = seeds(&uv);
         // a fragment shorter than the tolerance (where the characteristic only grazes a corner
         // of the box) cuts nothing
         let pts: Vec<V> = uv
@@ -727,11 +757,15 @@ pub fn traced(
         if length <= tolerance {
             continue;
         }
-        for (knots, points, error) in
-            fitted_pieces(&t, &uv, tolerance, SPLITS).ok_or(Refusal::SurfaceKind)?
-        {
-            out.curves.push(Curve::Spline { knots, points });
-            out.error = out.error.max(error);
+        // the chain cut at its corners (where the characteristic crosses itself a grid chain
+        // turns from one branch onto the other), each piece fitted from a few of its points
+        for piece in at_corners(&pts, &uv) {
+            for (knots, points, error) in
+                fitted_pieces(&t, &seeds(&piece), tolerance, SPLITS).ok_or(Refusal::SurfaceKind)?
+            {
+                out.curves.push(Curve::Spline { knots, points });
+                out.error = out.error.max(error);
+            }
         }
     }
     Ok(out)
