@@ -2011,3 +2011,29 @@ fn a_corner_of_rounds_swallows_a_small_cut_of_its_upright_edge() {
         );
     }
 }
+
+/// The corner of [`a_corner_of_rounds_swallows_a_small_cut_of_its_upright_edge`] with a cut too
+/// wide for the rounds to swallow (c = 1, r = 1): the corner's ball, `r` in from both faces, would
+/// reach the cut (`(2 r - c) / sqrt 2 < r` for `r < c / (2 - sqrt 2) = 1.707`), so the rounds of
+/// the part without the cut do not lie within the part, and the cut is not taken out: the corner
+/// is refused as on main, and the part is unchanged.
+#[test]
+fn a_corner_of_rounds_does_not_swallow_a_cut_its_ball_would_reach() {
+    all_fixes();
+    let (l, c, r) = (20.0, 1.0, 1.0);
+    let b = prism(&[(0.0, 0.0), (l - c, 0.0), (l, c), (l, l), (0.0, l)], l);
+    let before = b.volume(1e-12).unwrap();
+    let edges = [
+        edge_at(&b, [0.5 * l, 0.0, l]),
+        edge_at(&b, [l - 0.5 * c, 0.5 * c, l]),
+        edge_at(&b, [l, 0.5 * l, l]),
+        edge_at(&b, [l - c, 0.0, 0.5 * l]),
+        edge_at(&b, [l, c, 0.5 * l]),
+    ];
+    let refused = blend(&b, Blend::Round, &edges, &[r; 5], &[], Corners::Filled);
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(
+        (b.volume(1e-12).unwrap() - before).abs() < 1e-9 * before,
+        "the part changed"
+    );
+}
