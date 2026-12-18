@@ -880,6 +880,160 @@ fn measure_spacing_option_lists_the_gaps_of_a_row_of_holes() {
     assert_eq!(measure_picks(&h), 1);
 }
 
+#[test]
+fn measure_preserves_preselected_component_and_body_and_keeps_viewport_face_picking() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    h.app.set_origin_shown(false);
+    let occ_a = h.app.run("component.create", json!({"name": "PartA"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "BoxA"})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    let occ_b = h.app.run("component.create", json!({"name": "PartB"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30, 0, 0], "body_name": "BoxB"})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    h.call("ui.view", json!({"view": "iso"}));
+    h.call("ui.view", json!({"view": "fit"}));
+    h.frames(3);
+
+    // 1. Preselect an occurrence and press `I`: preselection is preserved in Measure and measured immediately.
+    h.app.run("select.set", json!({"items": [{"type": "occurrence", "path": [occ_a]}]})).unwrap();
+    h.call("ui.key", json!({"key": "I"}));
+    let d = h.app.dialog.as_ref().expect("Measure opens on I");
+    assert_eq!(d.inputs[0].items, vec![Sel::Occurrence { path: vec![occ_a] }]);
+    assert_eq!(result(&h)["items"][0]["type"], "occurrence");
+    assert!((result(&h)["items"][0]["volume_mm3"].as_f64().unwrap() - 1000.0).abs() < 1e-6);
+    assert!(h.app.highlighted().contains(&Sel::Occurrence { path: vec![occ_a] }));
+    let texts = painted_text(&mut h);
+    let expected_vol = crate::prefs::show_measure(&h.app, 1000.0, 3, false);
+    assert!(texts.iter().any(|t| t.contains("PartA:1")), "{texts:?}");
+    assert!(texts.iter().any(|t| t.contains(&expected_vol)), "{expected_vol}: {texts:?}");
+
+    // 2. Clicking the second occurrence in the Browser adds it and measures distance (20 mm).
+    let handle_b = format!("row:occurrence:{occ_b}");
+    h.step(&json!({"click": {"handle": &handle_b}})).unwrap();
+    h.frames(2);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[0].items, vec![Sel::Occurrence { path: vec![occ_a] }, Sel::Occurrence { path: vec![occ_b] }]);
+    assert!((result(&h)["distance_mm"].as_f64().unwrap() - 20.0).abs() < 1e-6, "{}", result(&h));
+
+    // 3. Guardrail: clicking a face in the 3D viewport while Measure is open STILL picks the face, not Sel::Body!
+    h.call("ui.key", json!({"key": "Escape"}));
+    h.app.run("select.set", json!({"items": [{"type": "occurrence", "path": [occ_a]}]})).unwrap();
+    h.call("ui.key", json!({"key": "I"}));
+    h.frames(2);
+    h.step(&json!({"click": {"world": [32.0, 2.5, 10.0]}})).unwrap();
+    h.frames(2);
+    let items = &h.app.dialog.as_ref().unwrap().inputs[0].items;
+    assert_eq!(items.len(), 2, "{items:?}");
+    assert_eq!(items[0], Sel::Occurrence { path: vec![occ_a] });
+    assert!(matches!(items[1], Sel::Face { .. }), "viewport click must pick Face, not Body/Occurrence: {items:?}");
+    assert!((result(&h)["distance_mm"].as_f64().unwrap() - 20.0).abs() < 1e-6, "{}", result(&h));
+
+    // 4. Preselecting a body directly also stays preserved when opening Measure.
+    h.call("ui.key", json!({"key": "Escape"}));
+    let body_b = h.app.session.occurrence_bodies(&[occ_b], true).unwrap()[0].clone();
+    h.app.run("select.set", json!({"items": [{"type": "body", "name": body_b}]})).unwrap();
+    h.call("ui.key", json!({"key": "I"}));
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[0].items, vec![Sel::Body { name: body_b }]);
+    assert_eq!(result(&h)["items"][0]["type"], "body");
+    assert!((result(&h)["items"][0]["volume_mm3"].as_f64().unwrap() - 1000.0).abs() < 1e-6);
+}
+
+#[test]
+fn measure_takes_a_preselected_component_as_one_item_whatever_its_body_count() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.set_origin_shown(false);
+    // Three bodies in the design itself, the root component no placement holds: 1000 + 2000 + 3000 mm³.
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "R1"})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 20, "height": 10, "corner": [20, 0, 0], "body_name": "R2", "operation": "new"})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 30, "corner": [40, 0, 0], "body_name": "R3", "operation": "new"})).unwrap();
+    assert_eq!(h.app.session.world_state().unwrap().bodies.len(), 3);
+    h.frames(2);
+
+    // The design row picked in the Browser, then I: one item, its bodies added up.
+    h.app.tree.picked_components = vec![0];
+    h.call("ui.key", json!({"key": "I"}));
+    let d = h.app.dialog.as_ref().expect("Measure opens on I");
+    assert_eq!(d.inputs[0].items, vec![Sel::Occurrence { path: Vec::new() }]);
+    let r = result(&h);
+    assert_eq!(r["items"].as_array().map(Vec::len), Some(1), "{r}");
+    assert_eq!(r["items"][0]["body_count"], 3, "{r}");
+    assert!((r["items"][0]["volume_mm3"].as_f64().unwrap() - 6000.0).abs() < 1e-6, "{r}");
+
+    // A component placed inside another is measured through its placement path from the design.
+    h.call("ui.key", json!({"key": "Escape"}));
+    let outer = h.app.run("component.create", json!({"name": "Outer"})).unwrap();
+    let inner = h.app.run("component.create", json!({"name": "Inner", "parent": outer["component"]})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 40, 0], "body_name": "IB"})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    let path = vec![outer["occurrence"].as_u64().unwrap(), inner["occurrence"].as_u64().unwrap()];
+    h.app.tree.picked_components = vec![inner["component"].as_u64().unwrap()];
+    h.call("ui.key", json!({"key": "I"}));
+    let d = h.app.dialog.as_ref().expect("Measure opens on I");
+    assert_eq!(d.inputs[0].items, vec![Sel::Occurrence { path }]);
+    let r = result(&h);
+    assert_eq!(r["items"][0]["body_count"], 1, "{r}");
+    assert!((r["items"][0]["volume_mm3"].as_f64().unwrap() - 1000.0).abs() < 1e-6, "{r}");
+}
+
+#[test]
+fn measure_panel_omits_volume_when_component_has_open_surface() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.language = "en".into();
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Box"})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "S"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[20, -5], [20, 25]], "ids": ["l1"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("surface.extrude", json!({"sketch": "S", "curves": ["l1"], "distance": 10, "body_name": "Sheet"})).unwrap();
+    h.frames(2);
+
+    h.app.tree.picked_components = vec![0];
+    h.call("ui.key", json!({"key": "I"}));
+    let r = result(&h);
+    assert_eq!(r["items"][0]["body_count"], 2, "{r}");
+    assert_eq!(r["items"][0]["closed"], false, "{r}");
+    assert!(r["items"][0].get("volume_mm3").is_none_or(Value::is_null), "{r}");
+    let lines = crate::quick_measure::item_lines(&h.app, &r["items"][0]);
+    assert!(lines.iter().any(|l| l.contains("2")), "{lines:?}");
+    assert!(!lines.iter().any(|l| l.contains("Volume")), "{lines:?}");
+}
+
+#[test]
+fn measure_takes_the_design_row_clicked_in_the_browser_as_one_item() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    h.app.set_origin_shown(false);
+    // Three bodies in the design: 1000 + 2000 + 3000 mm³.
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "R1"})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 20, "height": 10, "corner": [20, 0, 0], "body_name": "R2", "operation": "new"})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 30, "corner": [40, 0, 0], "body_name": "R3", "operation": "new"})).unwrap();
+    assert_eq!(h.app.session.world_state().unwrap().bodies.len(), 3);
+    h.frames(2);
+
+    // Measure opens empty; then the design's row is clicked in the Browser.
+    h.call("ui.key", json!({"key": "I"}));
+    h.frames(2);
+    assert!(h.app.dialog.as_ref().is_some_and(|d| matches!(d.kind, Kind::Measure { .. }) && d.inputs[0].items.is_empty()));
+    let design = crate::documents::tab_name(&h.app, &h.app.session);
+    h.step(&json!({"click": {"browser": design}})).unwrap();
+    h.frames(2);
+
+    // One item, the design with all three bodies, not its bodies one at a time (which left the last).
+    let d = h.app.dialog.as_ref().expect("Measure stays open");
+    assert_eq!(d.inputs[0].items, vec![Sel::Occurrence { path: Vec::new() }]);
+    let r = result(&h);
+    assert_eq!(r["items"].as_array().map(Vec::len), Some(1), "{r}");
+    assert_eq!(r["items"][0]["type"], "occurrence", "{r}");
+    assert_eq!(r["items"][0]["body_count"], 3, "{r}");
+    assert!((r["items"][0]["volume_mm3"].as_f64().unwrap() - 6000.0).abs() < 1e-6, "{r}");
+}
+
 /// Optional full-size evidence of the spacing measurement's panel and view labels.
 fn spacing_evidence(h: &mut Harness, name: &str) {
     let Ok(dir) = std::env::var("SOLIDCRAFT_MEASURE_SPACING_EVIDENCE") else { return };

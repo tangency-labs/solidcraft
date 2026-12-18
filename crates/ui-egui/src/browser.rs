@@ -2469,10 +2469,29 @@ fn component_rows_inner(
         // The dialog's pick is offered only when it can take bodies: building the component's body
         // list is every body of the design for the design row, which stalled the click on a large
         // assembly (56,100 names, and a world lookup each, for nothing).
-        // An arrow key moves the Browser's selection: it never hands bodies to the dialog.
-        let took = !r.keyed && dialog_takes_bodies(app) && {
-            let names = bodies_of_component(app, id);
-            offer_bodies(app, &names, Take::Toggle)
+        // Measure takes the component as one item, as when it is picked before Measure opens:
+        // offered body by body, a third body would start the measurement over (#26379). Dialogs
+        // that take components (Align, component patterns) keep reading the Browser's picks.
+        // An arrow key moves the Browser's selection: it never hands anything to the dialog.
+        let measures = app.dialog.as_ref().is_some_and(|d| d.takes_occurrences() && !d.takes_components());
+        let took = if r.keyed {
+            false
+        } else if measures {
+            match crate::dialogs::measured_component(app, id) {
+                Some(sel) => {
+                    if let Some(mut d) = app.dialog.take() {
+                        d.pick(&app.session, sel);
+                        app.dialog = Some(d);
+                    }
+                    true
+                }
+                None => false,
+            }
+        } else {
+            dialog_takes_bodies(app) && {
+                let names = bodies_of_component(app, id);
+                offer_bodies(app, &names, Take::Toggle)
+            }
         };
         if !took {
             // A key picks the row alone, Cmd/Ctrl held or not, as the Browser's selection moves.
@@ -2673,7 +2692,8 @@ fn occurrence_rows_inner(
     let own_visible = !on_screen || !app.session.occurrence_hidden(path);
     let selected = on_screen
         && (app.session.selection.iter().any(|s| matches!(s, Sel::Occurrence { path: selected } if selected == path))
-            || crate::dialogs_move::picked(app, &Sel::Occurrence { path: path.to_vec() }));
+            || crate::dialogs_move::picked(app, &Sel::Occurrence { path: path.to_vec() })
+            || app.dialog.as_ref().is_some_and(|d| d.items().iter().any(|s| matches!(s, Sel::Occurrence { path: selected } if selected == path))));
     let faded = crate::viewport::outside_work(app, crate::viewport::WorkItem::Placement(path));
     let link = app.tree.links.get(placement.component).cloned();
     // A placement a linked design made is locked where that design has it.
@@ -2804,18 +2824,18 @@ fn occurrence_rows_inner(
             let _ = app.run("browser.visibility", json!({"visible": show, "paths": paths}));
         }
     }
-    let takes_components = app.dialog.as_ref().is_some_and(|d| d.takes_components());
+    let takes_occurrences = app.dialog.as_ref().is_some_and(|d| d.takes_occurrences());
     let params = json!({"component": placement.component, "occurrence": placement.occurrence, "path": path});
     if r.radio {
         let _ = app.run("component.activate", params);
-    } else if r.double && !takes_components && !app.session.doc.parts.contains_key(&placement.component) {
+    } else if r.double && !takes_occurrences && !app.session.doc.parts.contains_key(&placement.component) {
         crate::edit_in_place::double_click_component(app, params);
     }
-    if r.double && !takes_components && app.session.doc.parts.contains_key(&placement.component) {
+    if r.double && !takes_occurrences && app.session.doc.parts.contains_key(&placement.component) {
         crate::dialogs_part_size::open(app, placement.component);
     }
     let rename_here = r.slow_rename && app.dialog.is_none();
-    if r.clicked && (takes_components || crate::dialogs_move::picks_components(app)) {
+    if r.clicked && (takes_occurrences || crate::dialogs_move::picks_components(app)) {
         if let Some(mut d) = app.dialog.take() {
             d.pick(&app.session, Sel::Occurrence { path: path.to_vec() });
             app.dialog = Some(d);
