@@ -6575,7 +6575,8 @@ mod tests {
         let (far_y, want) = tangent_up_to_minus_3();
         let a = area(s, "Sheet");
         assert!((a - want).abs() < 1e-9, "{when}: area {a} vs {want}");
-        let body = &s.world_state().unwrap().body("Sheet").unwrap().body;
+        let state = s.world_state().unwrap();
+        let body = &state.body("Sheet").unwrap().body;
         let far: Vec<_> = (0..body.vertex_count()).filter_map(|i| body.vertex_point(i)).filter(|p| (p.x + 3.0).abs() < 1e-6).collect();
         assert_eq!(far.len(), 2, "{when}: {far:?}");
         for p in &far {
