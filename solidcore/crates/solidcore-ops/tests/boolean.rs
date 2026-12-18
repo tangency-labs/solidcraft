@@ -15303,5 +15303,24 @@ fn issue_33615_near_parallel_boxes_union_and_intersection() {
             (v_ab - expected_diff).abs() < 1e-6 && (v_ba - expected_diff).abs() < 1e-6,
             "scale={scale}: diff mismatch: v_ab={v_ab}, v_ba={v_ba}, expected={expected_diff}"
         );
+        if scale == 1.0 {
+            const WANT_UNI: f64 = 117.600_611_878_130;
+            const WANT_INTER: f64 = 117.598_002_851_733;
+            const WANT_DIFF: f64 = 0.001_304_513_198_5;
+            assert!(
+                (v_uni - WANT_UNI).abs() / WANT_UNI < 1e-9
+                    && (v_uni_rev - WANT_UNI).abs() / WANT_UNI < 1e-9,
+                "scale=1 union mismatch: v_uni={v_uni:.12}, v_uni_rev={v_uni_rev:.12}, want={WANT_UNI:.12}"
+            );
+            assert!(
+                (v_inter - WANT_INTER).abs() / WANT_INTER < 1e-9
+                    && (v_inter_rev - WANT_INTER).abs() / WANT_INTER < 1e-9,
+                "scale=1 intersection mismatch: v_inter={v_inter:.12}, v_inter_rev={v_inter_rev:.12}, want={WANT_INTER:.12}"
+            );
+            assert!(
+                (v_ab - WANT_DIFF).abs() < 1e-8 && (v_ba - WANT_DIFF).abs() < 1e-8,
+                "scale=1 diff mismatch: v_ab={v_ab:.12}, v_ba={v_ba:.12}, want={WANT_DIFF:.12}"
+            );
+        }
     }
 }
