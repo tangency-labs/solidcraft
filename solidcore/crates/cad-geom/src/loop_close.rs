@@ -252,7 +252,7 @@ pub fn close_chains(
     }
 
     for hits in &mut per_loop {
-        if hits.len() % 2 != 0 {
+        if !hits.len().is_multiple_of(2) {
             return Err(ChainsRefused::EndsUnpaired);
         }
         hits.sort_by(|a, b| {
