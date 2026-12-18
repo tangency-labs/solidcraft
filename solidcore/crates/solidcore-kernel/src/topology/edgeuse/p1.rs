@@ -1255,6 +1255,7 @@ fn max_gap_sample_at(
     interval: &Extent1d,
     surface: &Surface,
 ) -> Result<(f64, Point2)> {
+    k.work_counters.add_edge_face_gap_sample();
     let mut gf = GapFunction::crv_srf(xsect_tol, curve, interval, surface, 20);
     // get max gap sample - forces lazy evaluation
     let sample = *gf.max_gap_sample(k, false)?;

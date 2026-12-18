@@ -538,6 +538,24 @@ fn prewarm_candidates(
     Ok(to_warm)
 }
 
+/// [`prewarm_candidates`], with a lookup the scan fails on left to the walk of
+/// [`validate_and_update_body`], which meets it in order, after whatever it finds first, or
+/// never: then nothing is warmed. Only a cancel or an unported step stops here.
+fn prewarm_list(
+    k: &Kernel,
+    b: &Brep,
+    faces: &[crate::topology::FaceId],
+    only: Option<&BTreeSet<EdgeId>>,
+    memo: Option<crate::geom::content::ContentId>,
+    net_gaps: bool,
+) -> Result<Vec<EdgeuseId>> {
+    match prewarm_candidates(k, b, faces, only, memo, net_gaps) {
+        Ok(list) => Ok(list),
+        Err(err) if err.is_unported_or_cancelled() => Err(err),
+        Err(_) => Ok(Vec::new()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn validate_and_update_body(
     k: &mut Kernel,
@@ -600,13 +618,7 @@ fn validate_and_update_body(
         && !crate::beside::declines(k)
         && (memo.is_none() || p9::has_screw_wall(b))
     {
-        // (a lookup the scan fails on is left to the walk below, which meets it in order, after
-        // whatever it finds first, or never; only a cancel or an unported step stops here)
-        let to_warm = match prewarm_candidates(k, b, &faces, only, memo, net_gaps.is_some()) {
-            Ok(list) => list,
-            Err(err) if err.is_unported_or_cancelled() => return Err(err),
-            Err(_) => Vec::new(),
-        };
+        let to_warm = prewarm_list(k, b, &faces, only, memo, net_gaps.is_some())?;
         if to_warm.len() >= 4 {
             let b_ref: &Brep = b;
             if let Some(made) = crate::beside::work_beside(k, to_warm.len(), |wk, idx| {
@@ -1129,5 +1141,51 @@ mod tests {
             format!("{err:?}").contains("VertexuseWithoutVertex"),
             "{err:?}"
         );
+    }
+
+    /// The prewarm's scan of that body, called as the check calls it whatever the threads the
+    /// machine has: the lookup it fails on lists nothing to warm and is left to the walk (F11).
+    #[test]
+    fn the_prewarm_scan_leaves_a_failed_lookup_to_the_walk() {
+        let mut k = Kernel::default();
+        let mut b = three_boxes(&mut k);
+        let last_face = *p1::faces(&b, None).unwrap().last().unwrap();
+        let fu = crate::topology::face::p2::upward_faceuse(&b, last_face)
+            .unwrap()
+            .unwrap();
+        let late = eu1::faceuse_edgeuses(&b, fu, false, None).unwrap()[1];
+        b.edgeuse_mut(late).unwrap().edge = None;
+        let faces = p1::faces(&b, None).unwrap();
+        assert!(
+            prewarm_candidates(&k, &b, &faces, None, None, false).is_err(),
+            "the scan meets the edge use without edge"
+        );
+        assert_eq!(
+            prewarm_list(&k, &b, &faces, None, None, false).unwrap(),
+            Vec::new()
+        );
+    }
+
+    /// An edge use's gap sample warmed with the kernel's memo off would not be kept, so the
+    /// walk would take it again: the prewarm takes none. With the memo on it takes the one the
+    /// walk then reads (F10).
+    #[test]
+    fn the_prewarm_takes_no_gap_sample_the_memo_would_not_keep() {
+        for memoize in [false, true] {
+            let mut k = Kernel {
+                memoize_curve_caches: memoize,
+                ..Kernel::default()
+            };
+            let b = three_boxes(&mut k);
+            let eu = first_walked_edgeuse(&b);
+            assert!(!b.edgeuse(eu).unwrap().max_edge_face_gap.is_init());
+            k.work_counters.reset();
+            eu1::prewarm_max_edge_face_gap(&k, &b, eu).unwrap();
+            assert_eq!(
+                k.work_counters.edge_face_gap_samples(),
+                u64::from(memoize),
+                "memo {memoize}"
+            );
+        }
     }
 }
