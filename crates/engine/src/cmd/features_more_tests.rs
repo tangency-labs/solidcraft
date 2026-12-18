@@ -3054,6 +3054,83 @@ fn a_loft_to_a_point_takes_a_tangent_tip() {
     assert_eq!(s.doc.to_json(), before);
 }
 
+/// #15860: a loft of three or more sections may start or end at a sketch point. Sections that all
+/// lie on one cone or pyramid with that point as its apex loft into that solid exactly: each wall
+/// runs through its piece of every section, placed along the loft by the distance between the
+/// sections' centres, so on a generator through the apex the rows are evenly spread along it
+/// and the skinned wall is the straight generator. A circle of radius 15 at z = 0 and of 10 at
+/// z = 10 on to the point at z = 30 are the cone of radius 15 and height 30: π · 15² · 30 / 3.
+/// A 20 mm square at z = 0 and a 10 mm one at z = 10 on to the point at z = 20 are the pyramid
+/// 400 · 20 / 3. The point first gives the same solids. Sections not on one cone (a circle to a
+/// rounded rectangle to a point) build one closed valid solid, inside the box of its sections and
+/// point. A point in the middle, two points and guide rails are refused, and leave the design as
+/// it was.
+#[test]
+fn a_loft_of_three_or_more_sections_closes_at_a_point() {
+    use std::f64::consts::PI;
+    let mut s = Session::default();
+    let plane = |z: f64| json!({"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+    for (name, z, r) in [("C0", 0.0, 15.0), ("C10", 10.0, 10.0)] {
+        run(&mut s, "sketch.create", json!({"plane": plane(z), "name": name}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": r}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    for (name, z, h) in [("S0", 0.0, 10.0), ("S10", 10.0, 5.0)] {
+        run(&mut s, "sketch.create", json!({"plane": plane(z), "name": name}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-h, -h], "p1": [h, h]}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    for (name, z) in [("P20", 20.0), ("P30", 30.0)] {
+        run(&mut s, "sketch.create", json!({"plane": plane(z), "name": name}));
+        run(&mut s, "sketch.point", json!({"point": [0, 0], "id": "apex"}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "sketch.create", json!({"plane": plane(15.0), "name": "Slot"}));
+    run(&mut s, "sketch.rectangle.rounded", json!({"p0": [-12, -5], "p1": [12, 5], "radius": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    let loft = |sections: Value, name: &str| json!({"sections": sections, "operation": "new", "body_name": name});
+    let apex = |sketch: &str| json!({"sketch": sketch, "point": "apex"});
+    let sec = |sketch: &str| json!({"sketch": sketch});
+    run(&mut s, "solid.loft", loft(json!([sec("C0"), sec("C10"), apex("P30")]), "Cone"));
+    run(&mut s, "solid.loft", loft(json!([apex("P30"), sec("C10"), sec("C0")]), "ConeFromTip"));
+    run(&mut s, "solid.loft", loft(json!([sec("S0"), sec("S10"), apex("P20")]), "Pyramid"));
+    run(&mut s, "solid.loft", loft(json!([apex("P20"), sec("S10"), sec("S0")]), "PyramidFromTip"));
+    let cone = PI * 225.0 * 30.0 / 3.0;
+    let pyramid = 400.0 * 20.0 / 3.0;
+    for (body, want) in [("Cone", cone), ("ConeFromTip", cone), ("Pyramid", pyramid), ("PyramidFromTip", pyramid)] {
+        let got = body_volume(&s, body);
+        assert!(rel(got, want) < 1e-6, "{body}: {got}, want {want}");
+    }
+    // a circle, a rounded slot and a point: one closed valid solid inside their box
+    run(&mut s, "solid.loft", loft(json!([sec("C0"), sec("Slot"), apex("P30")]), "Hull"));
+    {
+        let st = s.model.state();
+        let hull = &st.body("Hull").unwrap().body;
+        assert!(hull.validity().is_empty(), "{:?}", hull.validity());
+        let m = solidcraft_kernel::measure(hull).unwrap();
+        // under the cylinder of radius 15 and height 30 round the sections and the point
+        assert!(m.volume > 0.0 && m.volume < PI * 225.0 * 30.0, "{}", m.volume);
+    }
+    let before = s.doc.to_json();
+    for (bad, why) in [
+        (loft(json!([sec("C0"), apex("P20"), sec("C10")]), "X"), "first or last"),
+        (loft(json!([apex("P20"), sec("C10"), apex("P30")]), "X"), "first or last"),
+    ] {
+        let refusal = s.execute("solid.loft", &bad).unwrap_err().to_string();
+        assert!(refusal.contains(why), "{bad}: {refusal}");
+    }
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Rail"}));
+    run(&mut s, "sketch.line", json!({"points": [[15, 0], [0, -30]], "ids": ["edge"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let before_rail = s.doc.to_json();
+    let mut railed = loft(json!([sec("C0"), sec("C10"), apex("P30")]), "Railed");
+    railed["rails"] = json!([{"sketch": "Rail", "curves": ["edge"]}]);
+    let refusal = s.execute("solid.loft", &railed).unwrap_err().to_string();
+    assert!(refusal.contains("not supported yet: guide rails"), "{refusal}");
+    assert_eq!(s.doc.to_json(), before_rail);
+    assert_ne!(before, before_rail, "the rail sketch was added between");
+}
+
 /// #21216: a flat face of a body is a loft section, as it is Extrude's profile. The 20 mm square
 /// top of `Low` (z = 10) to the 10 mm square bottom of `High` (z = 30): a frustum of square
 /// sections, h/3 · (A₁ + A₂ + √(A₁A₂)) = 20/3 · (400 + 100 + 200). The section follows its face:

@@ -80,9 +80,9 @@ pub(crate) struct Draft {
 
 pub(crate) use imp::{
     body_from_record, curve, curve_tolerance, cylinder, extrude, extrude_drafted_with_holes, extrusion_sources, face_section, loft, loft_centerline,
-    loft_curves, loft_joined, loft_joined_end_frames, loft_many_rails, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails,
-    nearest_on_chain, path_curve, project_onto_face, rail_curves, railed_skin, revolve, screw, screw_holds_axis, screw_radial, sheet_curves,
-    skin_sections, sphere, sweep, sweep_controlled, torus,
+    loft_curves, loft_joined, loft_joined_end_frames, loft_many_rails, loft_sections_to_point, loft_to_point, loft_to_point_tangent,
+    loft_to_point_with_rails, nearest_on_chain, path_curve, project_onto_face, rail_curves, railed_skin, revolve, screw, screw_holds_axis,
+    screw_radial, sheet_curves, skin_sections, sphere, sweep, sweep_controlled, torus,
 };
 #[cfg(feature = "backend-occt")]
 pub(crate) use imp::{
@@ -3129,6 +3129,38 @@ mod imp {
         let c = curves(plane, pieces)?;
         let brep = Brep::loft_to_point(&c, p(apex)).map_err(|e| failed("loft to a point", e))?;
         name_loft_to_point(body_of(brep, "loft to a point")?, plane, pieces)
+    }
+
+    /// (#15860) A loft through the planar `sections` (matched to one piece count, the first its
+    /// base) closing at `apex` past the last: each wall skinned through its piece of every section
+    /// and shrunk onto the apex ([`Brep::loft_to_point_through`]), the rows placed along the loft
+    /// in proportion to the distance from each section's centre to the next and from the last to
+    /// the apex. Named as [`loft_to_point`], after the base's pieces.
+    pub(crate) fn loft_sections_to_point(sections: &[(Plane, Vec<Piece>)], apex: Vec3) -> Result<Body> {
+        let Some((plane, base)) = sections.first() else {
+            return Err(KernelError::Invalid("a loft to a point needs a section".into()));
+        };
+        let rows = sections.iter().map(|(pl, pieces)| curves(pl, pieces)).collect::<Result<Vec<_>>>()?;
+        let centre = |(pl, pieces): &(Plane, Vec<Piece>)| {
+            let n = pieces.len().max(1) as f64;
+            pieces.iter().fold(Vec3::ZERO, |sum, x| sum + pl.to_world(x.seg.start())) * (1.0 / n)
+        };
+        let mut stops: Vec<Vec3> = sections.iter().map(centre).collect();
+        stops.push(apex);
+        let mut along = vec![0.0];
+        for w in stops.windows(2) {
+            if let [a, b] = w {
+                let last = along.last().copied().unwrap_or(0.0);
+                along.push(last + (*b - *a).length());
+            }
+        }
+        let total = along.last().copied().unwrap_or(0.0);
+        if !(total.is_finite() && total > 0.0) || along.windows(2).any(|w| !matches!(w, [a, b] if a < b)) {
+            return Err(KernelError::Invalid("a loft to a point needs its sections and the point apart from one another".into()));
+        }
+        let along: Vec<f64> = along.iter().map(|d| d / total).collect();
+        let brep = Brep::loft_to_point_through(&rows, p(apex), &along).map_err(|e| failed("loft to a point", e))?;
+        name_loft_to_point(body_of(brep, "loft to a point")?, plane, base)
     }
 
     /// [`loft_to_point`] with a tangent tip: a dome, the base the start cap, each curved wall
