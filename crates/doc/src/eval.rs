@@ -158,6 +158,13 @@ pub struct ModelBody {
     /// every pick and size (T-4536: over half a second each on a spline rim). Shared by
     /// snapshots of this geometry; the body's shape guards direct replacement.
     blend_edge_lines: Arc<OnceLock<(Body, Option<Arc<Vec<kernel::EdgeInfo>>>)>>,
+    /// The body's exact box ([`ModelBody::exact_box`]), measured once. Shared by snapshots of this
+    /// geometry; the body guards direct replacement. It holds a handle on the body (no geometry is
+    /// copied) and a box: about 0.2 KB for each body. A body replaced in place keeps its old handle
+    /// in this slot until the `ModelBody` is dropped (the box is then measured again beside it), so a
+    /// replaced body's geometry lives as long as its `ModelBody`. Nothing outlives the model, and it does
+    /// not grow with the number of threads or of edits.
+    exact: Arc<OnceLock<(Body, Option<solidcraft_geom::Aabb3>)>>,
     /// For a mirrored copy: its faces as a world state shows them, a rigid move of the source's
     /// [`placed_mesh::OppositeHand`]. Display only: the model reads the copy's own triangles.
     mirrored_mesh: Option<Arc<placed_mesh::PlacedMesh>>,
@@ -532,6 +539,7 @@ impl ModelBody {
             edge_lines: Arc::new(OnceLock::new()),
             running_on: Arc::new(std::sync::Mutex::new(None)),
             blend_edge_lines: Arc::new(OnceLock::new()),
+            exact: Arc::new(OnceLock::new()),
             mirrored_mesh: None,
             opposite_hand: Arc::new(OnceLock::new()),
             plan: Arc::new(Default::default()),
@@ -855,6 +863,15 @@ impl ModelBody {
     /// body's exact faces, so pickers ask for it only where it changes the answer).
     pub fn running_on_ready(&self) -> bool {
         self.kept_running_on().is_some()
+    }
+
+    /// The exact box of the body ([`more::exact_box`]), measured once and shared by the snapshots
+    /// of this geometry. A modelled thread looks at the box of every body of the model, in every
+    /// state it is looked up in, and a design with a thread for each screw asks for them all many
+    /// times over; a body that replaced this one's is measured on its own.
+    pub(crate) fn exact_box(&self) -> Option<solidcraft_geom::Aabb3> {
+        let (body, measured) = self.exact.get_or_init(|| (self.body.clone(), more::exact_box(&self.body)));
+        if body.same(&self.body) { *measured } else { more::exact_box(&self.body) }
     }
 
     /// The body's edges as polylines with a chord of a thousandth of its size (at least 1 µm),
@@ -1807,6 +1824,13 @@ impl ModelState {
         self.pattern_left_out.get(&feature).map_or(&[], Vec::as_slice)
     }
 
+    /// What cut `feature` decided about the piece that keeps a split body's name, as
+    /// [`crate::Feature::name_kept_by`] stores it: the body's feature and the piece's key, or
+    /// nothing for the face order. `None` when it split no body it could decide for.
+    pub fn name_kept_by(&self, feature: u64) -> Option<&[(u64, String)]> {
+        self.name_kept_by.get(&feature).map(Vec::as_slice)
+    }
+
     pub fn pattern_body_layout(&self, feature: u64) -> Option<&PatternBodyLayout> {
         self.pattern_body_layouts.get(&feature)
     }
@@ -2014,6 +2038,10 @@ pub struct ModelState {
     /// picks its pieces were named by (by feature id, see [`crate::lineage::order_legacy_lumps`]):
     /// the state stands for the feature only while those picks are the same.
     legacy_picks: BTreeMap<u64, u64>,
+    /// For each cut that split bodies (by feature id), which piece kept the name: the body's
+    /// feature and the piece's key, or nothing for the face order ([`crate::lineage::order_lumps`]).
+    /// The session stores it in a cut whose record is empty ([`crate::Feature::name_kept_by`]).
+    pub(crate) name_kept_by: BTreeMap<u64, Vec<(u64, String)>>,
     /// Each extrude that cut or intersected a sheet made from surfaces, as drawn (by feature id):
     /// its sketch plane and the interval along the plane's normal it ran over. A pocket it leaves
     /// is as deep as the extrude ran from the panel's face (see `sheet_surface_cuts`).
@@ -2207,6 +2235,7 @@ impl ModelState {
             pattern_body_layouts,
             member_ends,
             legacy_picks,
+            name_kept_by,
             cut_extents,
             fold_runs,
             hole_start_moved,
@@ -2250,6 +2279,7 @@ impl ModelState {
             pattern_body_layouts: pattern_body_layouts.clone(),
             member_ends: member_ends.clone(),
             legacy_picks: legacy_picks.clone(),
+            name_kept_by: name_kept_by.clone(),
             cut_extents: cut_extents.clone(),
             fold_runs: fold_runs.clone(),
             hole_start_moved: hole_start_moved.clone(),
@@ -2397,13 +2427,25 @@ impl ModelState {
         let origin = Arc::new(crate::naming::NamingOrigin { feature: f.clone(), before: before.clone(), depth, mats });
         // An explicitly named split piece already owns the original body slot. Other cuts
         // order their pieces by face names or, in older designs, the saved shell order.
+        let mut kept_by = None;
         if !matches!(f.kind, FeatureKind::Split { keep_name_at: Some(_), .. }) {
             if !f.shell_piece_order {
-                crate::lineage::order_lumps(&mut self.bodies, &origin);
+                kept_by = crate::lineage::order_lumps(&mut self.bodies, &origin);
             } else {
                 crate::lineage::order_legacy_lumps(&mut self.bodies, before, doc, f);
             }
         }
+        match kept_by {
+            None => self.name_kept_by.remove(&f.id),
+            Some(kept_by) => self.name_kept_by.insert(f.id, kept_by),
+        };
+        // What a cut that split a body says, with the pieces named as they are now (#29302).
+        let names_before: Option<Vec<String>> =
+            (self.bodies.len() > before.bodies.len() && takes_material(doc, f, 0)).then(|| before.bodies.iter().map(|b| b.name.clone()).collect());
+        match names_before.and_then(|names| kernel::guard(&f.name, || Ok(cut_split_note(&names, self))).ok().flatten()) {
+            Some(note) => self.cut_splits.insert(f.id, note),
+            None => self.cut_splits.remove(&f.id),
+        };
         match crate::lineage::legacy_picks_digest(&self.bodies, before, doc, f) {
             0 => self.legacy_picks.remove(&f.id),
             d => self.legacy_picks.insert(f.id, d),
@@ -5407,6 +5449,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         shell_piece_order,
         kernel_piece_order,
         least_face_piece_order,
+        name_kept_by,
         section_face_order,
         pattern_names_in_order,
         made_component,
@@ -5443,6 +5486,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *shell_piece_order == b.shell_piece_order
         && *kernel_piece_order == b.kernel_piece_order
         && *least_face_piece_order == b.least_face_piece_order
+        && *name_kept_by == b.name_kept_by
         && *section_face_order == b.section_face_order
         && *pattern_names_in_order == b.pattern_names_in_order
         && *made_component == b.made_component
@@ -7653,6 +7697,11 @@ impl Feature {
                         target_bodies.iter().map(|n| st.bodies.iter().position(|b| b.name == n.as_ref())).collect::<Option<_>>()?;
                     read.sort_unstable();
                     read.dedup();
+                    // A modelled thread names its faces from the bodies standing in its box; a
+                    // cosmetic one makes no body.
+                    if matches!(self.kind, FeatureKind::Thread { modeled: true, .. }) {
+                        read = with_overlapping_bodies(st, read, |prev| thread_naming_box(self, prev))?;
+                    }
                     return bodies(read);
                 }
                 if !no_face_names(self) {
@@ -7839,8 +7888,6 @@ struct ModelChange {
     living_hinge: Option<living_hinge::HingeReport>,
     /// The names of the pieces a join split off.
     split_off: Option<Vec<String>>,
-    /// The pieces a cut split a body into.
-    cut_split: Option<CutSplit>,
     /// The cell count of a Cell Grid large enough to take a while.
     slow_cut: Option<usize>,
     /// A Delete Face's faces deleted beyond its pick.
@@ -8170,26 +8217,75 @@ fn local_geometric_naming(f: &Feature) -> bool {
 fn naming_bounds(f: &Feature, before_body: Option<&ModelBody>, after: &ModelBody) -> Option<solidcraft_geom::Aabb3> {
     if matches!(f.kind, FeatureKind::Thread { .. })
         && let Some(prev) = before_body
-        && let Some(bb) = more::exact_box(&prev.body)
+        && let Some(bb) = thread_naming_box(f, prev)
     {
-        // A shaft takes a thread whose span (its root to its major radius) it lies in, or the size of
-        // the series whose major diameter is nearest it (the thread service's rule), so a modelled
-        // one grows by at most the named thread's depth, or by half the step to the next size: under
-        // a tenth of the shaft's diameter, which the body's box is at least as long as.
-        let resized = matches!(f.kind, FeatureKind::Thread { modeled: true, face_as_drawn: false, .. });
-        let depth = match &f.kind {
-            FeatureKind::Thread { designation: Some(d), .. } => {
-                crate::read_thread(d).ok().and_then(|t| t.span(false).ok()).map_or(0.0, |(root, major)| (major - root).max(0.0))
-            }
-            _ => 0.0,
-        };
-        let grown = if resized { (0.1 * bb.diagonal().max(0.0)).max(depth) } else { 0.0 };
-        let tol = (prev.body.size().max(1e-6) * 1e-4).max(1e-6) + 1.0 + grown;
-        return Some(bb.inflated(tol));
+        return Some(bb);
     }
     let bb = more::exact_box(&after.body)?;
     let tol = (after.body.size().max(1e-6) * 1e-4).max(1e-6) + 1e-3;
     Some(bb.inflated(tol))
+}
+
+/// The box [`naming_bounds`] gives a Thread on the body `prev` (as it is before the thread): the
+/// body's exact box grown as far as the thread may build it up. `None` when the body has none.
+fn thread_naming_box(f: &Feature, prev: &ModelBody) -> Option<solidcraft_geom::Aabb3> {
+    let bb = prev.exact_box()?;
+    // A shaft takes a thread whose span (its root to its major radius) it lies in, or the size of
+    // the series whose major diameter is nearest it (the thread service's rule), so a modelled
+    // one grows by at most the named thread's depth, or by half the step to the next size: under
+    // a tenth of the shaft's diameter, which the body's box is at least as long as.
+    let resized = matches!(f.kind, FeatureKind::Thread { modeled: true, face_as_drawn: false, .. });
+    let depth = match &f.kind {
+        FeatureKind::Thread { designation: Some(d), .. } if resized => thread_depth(d),
+        _ => 0.0,
+    };
+    let grown = if resized { (0.1 * bb.diagonal().max(0.0)).max(depth) } else { 0.0 };
+    let tol = (prev.body.size().max(1e-6) * 1e-4).max(1e-6) + 1.0 + grown;
+    Some(bb.inflated(tol))
+}
+
+/// The depth of the named thread (its root to its major radius), 0 when it has none. Worked out
+/// once a designation: the box above is asked for every thread on every look-up of its cache.
+fn thread_depth(designation: &str) -> f64 {
+    static DEPTHS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, f64>>> = std::sync::OnceLock::new();
+    let depths = DEPTHS.get_or_init(Default::default);
+    if let Some(&known) = depths.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(designation) {
+        return known;
+    }
+    let depth = crate::read_thread(designation).ok().and_then(|t| t.span(false).ok()).map_or(0.0, |(root, major)| (major - root).max(0.0));
+    depths.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(designation.to_owned(), depth);
+    depth
+}
+
+/// `read` (body indices of `st`) and every other non-mesh body whose box meets the box `naming_box`
+/// gives one of them: the bodies a feature's geometric face naming looks at
+/// ([`local_geometric_naming`]). Reading them keeps the feature's result known by the bodies it
+/// read: left unread, a body standing in the thread's box (the plate a screw stands in) kept the
+/// change from being kept at all ([`ModelState::change_from`]), and the feature was built again
+/// after any change before it, of any body. `None` when a box can't be told.
+fn with_overlapping_bodies(
+    st: &ModelState,
+    mut read: Vec<usize>,
+    naming_box: impl Fn(&ModelBody) -> Option<solidcraft_geom::Aabb3>,
+) -> Option<Vec<usize>> {
+    let boxes = read.iter().map(|&i| st.bodies.get(i).and_then(&naming_box)).collect::<Option<Vec<_>>>()?;
+    let target_count = read.len();
+    for (j, b) in st.bodies.iter().enumerate() {
+        if b.body.is_mesh() || read[..target_count].contains(&j) {
+            continue;
+        }
+        // The same test as [`unread_bodies_clear`]: a body without a box is taken as overlapping.
+        let near = match b.exact_box() {
+            Some(bx) => boxes.iter().any(|bb| !more::boxes_apart(&Some(*bb), &Some(bx))),
+            None => true,
+        };
+        if near {
+            read.push(j);
+        }
+    }
+    read.sort_unstable();
+    read.dedup();
+    Some(read)
 }
 
 /// Whether every unread non-mesh body in `bodies` is strictly outside every box in `clear_of`.
@@ -8360,7 +8456,6 @@ impl ModelState {
             tapered: self.tapered.get(&feature).cloned(),
             kept_separate: self.kept_separate.get(&feature).copied(),
             split_off: self.split_off.get(&feature).cloned(),
-            cut_split: self.cut_splits.get(&feature).cloned(),
             slow_cut: self.slow_cuts.get(&feature).copied(),
             grown: self.grown_pick.get(&feature).cloned(),
             tab_slot: self.tab_slots.get(&feature).cloned(),
@@ -8509,10 +8604,6 @@ impl ModelState {
         next.split_off.remove(&feature);
         if let Some(names) = &change.split_off {
             next.split_off.insert(feature, names.clone());
-        }
-        next.cut_splits.remove(&feature);
-        if let Some(note) = &change.cut_split {
-            next.cut_splits.insert(feature, note.clone());
         }
         next.slow_cuts.remove(&feature);
         if let Some(cells) = change.slow_cut {
@@ -14485,6 +14576,13 @@ pub fn keeps_removed_material(kind: &FeatureKind) -> bool {
         | FeatureKind::Thicken { operation, .. } => *operation == Operation::Cut,
         _ => false,
     }
+}
+
+/// Whether feature `f` gives a body's name to the largest of the pieces it first splits the body
+/// into (#29302): a cut (a Combine's too) or a hole ([`crate::Feature::name_kept_by`]).
+pub fn names_pieces_by_size(f: &Feature) -> bool {
+    feature_operation(f) == Some(Operation::Cut)
+        || matches!(&f.kind, FeatureKind::Combine { operation: Operation::Cut, .. } | FeatureKind::Hole { .. })
 }
 
 pub fn feature_operation(f: &Feature) -> Option<Operation> {
@@ -33348,8 +33446,6 @@ fn eval_feature(
         })),
         _ => None,
     };
-    // The bodies there were before a cut, to tell which of them it split (#29302).
-    let names_before: Option<Vec<String>> = takes_material(doc, f, 0).then(|| st.bodies.iter().map(|b| b.name.clone()).collect());
     // A fillet keeping the edges past its faces that fails where rolling past them builds rolls
     // past, saying so: keeping the edge never refuses a fillet that built before (#30466).
     let keeping_edges = matches!(&f.kind, FeatureKind::Fillet { overflow: crate::FilletOverflow::KeepEdges, fit, style, .. } if fit.is_exact() && style.is_constant());
@@ -33397,14 +33493,6 @@ fn eval_feature(
     for note in JOINED_TARGETS.with(|n| std::mem::take(&mut *n.borrow_mut())) {
         append_warning(warning, note);
     }
-    match names_before.as_deref().filter(|_| result.is_ok()).and_then(|before| cut_split_note(before, st)) {
-        Some(note) => {
-            st.cut_splits.insert(f.id, note);
-        }
-        None => {
-            st.cut_splits.remove(&f.id);
-        }
-    }
     let Err(error @ DocError::WorldRevolveAxisOutsideSketchPlane { axis: world @ ("X" | "Y") }) = &result else {
         return result;
     };
@@ -33426,9 +33514,6 @@ fn eval_feature(
 /// named `<name> (n)`, said with their volumes ([`CutSplit::note`]). A script that targets the
 /// body by name then notices which piece it works on. None when no body of `before` was split.
 fn cut_split_note(before: &[String], st: &ModelState) -> Option<CutSplit> {
-    if st.bodies.len() <= before.len() {
-        return None;
-    }
     let added: Vec<&ModelBody> = st.bodies.iter().filter(|b| !before.contains(&b.name)).collect();
     let splits: Vec<(String, Vec<String>)> = before
         .iter()

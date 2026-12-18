@@ -6635,6 +6635,18 @@ pub struct Feature {
     /// names mean that order.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub least_face_piece_order: bool,
+    /// Which piece keeps a body's name when this cut splits it (#29302): the id of the feature that
+    /// made the body and the least name of the faces the cut made on that piece
+    /// (`lineage::order_lumps`), saved as `[[id, name]]`. `Some([])` on a cut made since then until
+    /// it first splits a body. If it then splits one body, its largest piece keeps the name, and the
+    /// next command that pins body names (not a drag or deferred evaluation) stores its key here,
+    /// after which the name stays on that piece; a cut whose one split body cannot be measured
+    /// (open, or the measure fails) stays `Some([])`. If it first splits several bodies, or one of
+    /// several bodies one feature made, the record becomes `None`. `None` on older cuts and other
+    /// features too. Those, and a body split only after the record was stored, have their pieces
+    /// ordered by their faces alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_kept_by: Option<Vec<(u64, String)>>,
     /// A Frame Member's tube faces are named by the section segment or cap each was built from
     /// (`<line>:face:<k>`, #23812), each tube's after its own line, instead of `face:<k>` in the
     /// kernel's face order. That order can change with a tube's length, and every tube had the
@@ -7846,6 +7858,23 @@ pub fn non_contiguous_timeline_group(features: &[Feature], groups: &[TimelineGro
 fn default_format() -> String {
     crate::format::format_string(crate::format::FORMAT)
 }
+/// A placed body's name (`KB (K:2)`, or `"KB"@occ[3/7]` when that would be ambiguous) with its
+/// source body renamed by `renames`; `None` when `name` is not a placement of a renamed body.
+fn renamed_placement(name: &str, renames: &std::collections::HashMap<&str, &str>) -> Option<String> {
+    if name.ends_with(')') {
+        // A source or occurrence name may hold " (" itself: the source is the renamed prefix.
+        for (at, _) in name.match_indices(" (") {
+            if let Some(new) = name.get(..at).and_then(|source| renames.get(source)) {
+                return Some(format!("{new}{}", name.get(at..).unwrap_or_default()));
+            }
+        }
+    }
+    let (encoded, ids) = name.split_once("@occ[")?;
+    let source: String = serde_json::from_str(encoded).ok()?;
+    let new = renames.get(source.as_str())?;
+    Some(format!("{}@occ[{ids}", serde_json::to_string(new).ok()?))
+}
+
 fn default_units() -> String {
     "mm".into()
 }
@@ -8099,13 +8128,23 @@ impl Document {
                 f.body = new.to_string();
             }
         }
-        // A saved intended contact's body side follows its body, so a body that later takes the
-        // old name is not paired in its place (#32248).
-        for side in self.assembly.intended_contacts.iter_mut().flat_map(|c| [&mut c.a, &mut c.b]) {
-            if let crate::motion::ContactSide::Body(name) = side
-                && let Some(&new) = renames.get(name.as_str())
-            {
-                *name = new.to_string();
+        // A saved intended contact's body side follows its body, also by a placed name (`KB (K:2)`
+        // becomes `KC (K:2)`), so a body that later takes the old name is not paired in its place
+        // (#32248). No body has the new name yet, so a side saved under it names a body that is
+        // gone: it stays gone rather than pairing this body, as a saved selection does.
+        if !self.assembly.intended_contacts.is_empty() {
+            let sources: std::collections::HashSet<&str> = self.features.iter().flat_map(|f| f.body_names.iter().map(String::as_str)).collect();
+            for side in self.assembly.intended_contacts.iter_mut().flat_map(|c| [&mut c.a, &mut c.b]) {
+                let crate::motion::ContactSide::Body(name) = side else { continue };
+                if let Some(&new) = renames.get(name.as_str()) {
+                    *name = new.to_string();
+                } else if targets.contains(name.as_str()) {
+                    *side = crate::motion::ContactSide::GoneBody(std::mem::take(name));
+                } else if !sources.contains(name.as_str())
+                    && let Some(placed) = renamed_placement(name, &renames)
+                {
+                    *name = placed;
+                }
             }
         }
         for column in &mut self.configs.columns {
@@ -9467,6 +9506,7 @@ impl Document {
             shell_piece_order: false,
             kernel_piece_order: false,
             least_face_piece_order: false,
+            name_kept_by: None,
             section_face_order: false,
             plate_face_history: false,
             pattern_names_in_order: false,

@@ -1290,6 +1290,9 @@ fn build_to(
         f.component = *components.get(&src_comp).ok_or_else(|| bad(CMD, "missing component mapping"))?;
         // A copied insert made the copy of the component its original made, or nothing copied.
         f.made_component = old.made_component.and_then(|made| components.get(&made).copied());
+        // A copied cut chooses anew which piece keeps a body's name (#29302): the original's
+        // record names its bodies' features and faces after the original.
+        f.name_kept_by = old.name_kept_by.as_ref().map(|_| Vec::new());
         if let Some(names) = shown.get(&old.id) {
             // Stored as `X`, `X`, `X` and built as `X`, `X (2)`, `X (3)`: the copy is stored under the
             // names of the bodies, so that it builds the names the copied features after it use.

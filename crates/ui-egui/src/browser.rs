@@ -5025,24 +5025,30 @@ pub fn dims_overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
     crate::dim_view::set_model_drawn(Vec::new());
     let shown = &app.session.visibility.shown_dimensions;
     // Edit Dimensions' sketch is usually one a feature used up, so hidden: its dimensions show anyway.
-    let edit = app.viewport.edit_dimensions.filter(|id| !shown.contains(id));
+    let edit = app.viewport.edit_dimensions;
     let annotations = !app.session.doc.annotations.planes.is_empty();
     if shown.is_empty() && edit.is_none() && !annotations {
         return;
     }
+    // Show Dimension draws the dimensions of a sketch an Extrude used up, and so hid: that is when
+    // they are asked for. A sketch the user hid with its eye, a hidden part or a hidden Sketches
+    // folder takes them away.
+    let placed = |id: &u64| {
+        !app.session.visibility.hidden_sketches.contains(id)
+            && app.session.feature_placement_visible(*id)
+            && !app.session.feature_folder_hidden(*id, "sketches")
+    };
+    let mut ids: Vec<u64> = shown.iter().copied().filter(placed).collect();
+    // A sketch both shown and under Edit Dimensions is drawn once.
+    ids.extend(edit.filter(|id| !ids.contains(id)));
     let mut drawn = Vec::new();
     let st = crate::open_meshing::still_world(app);
-    for id in shown
-        .iter()
-        .copied()
-        .filter(|id| solidcraft_engine::view::sketch_shown(&app.session, *id))
-        .chain(edit)
-        .filter(|id| app.session.active_sketch != Some(*id))
-    {
+    for id in ids.into_iter().filter(|id| app.session.active_sketch != Some(*id)) {
         let Some(ss) = st.sketch(id) else { continue };
-        // A sketch picked itself (not a feature or its face, whose values show instead), used up
-        // and so hidden: its lines under its dimensions, faint.
-        if Some(id) == edit && app.viewport.edit_feature.is_none() && !sketch_visible(app, id) {
+        // A hidden sketch: its lines under its dimensions, faint. Not under a feature's own values
+        // (Edit Dimensions on a feature or its face), unless the sketch's dimensions are shown too.
+        let feature_values = Some(id) == edit && app.viewport.edit_feature.is_some() && !shown.contains(&id);
+        if !feature_values && !sketch_visible(app, id) {
             sketch_shadow(app, painter, proj, &ss.sketch, &ss.plane);
         }
         sketch_dims(app, painter, proj, id, &ss.sketch, &ss.plane, &ss.report.failing, false, &mut drawn);
