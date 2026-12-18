@@ -51,7 +51,7 @@ pub fn legacy_name(name: &str) -> Option<&str> {
 /// Where a stored edge name was found.
 #[derive(Clone, Copy, Debug)]
 pub struct EdgeHit {
-    /// The edge (its index in the body's mesh).
+    /// The edge: its index in the body's edge order (a mesh body's, its mesh's edges).
     pub edge: usize,
     /// A point on the edge: the reference's own point when it lies on it, else the edge's middle.
     pub point: Vec3,
@@ -141,7 +141,7 @@ pub fn locate_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, Str
     let faces = naming::names(b);
     // Several edges between the same two faces are numbered by where they lie: not exact.
     let verified = |i: usize| {
-        lookup.faces.get(i).is_some_and(|fs| fs.iter().all(|f| faces.verified(*f as usize)))
+        lookup.faces_of(i).is_some_and(|fs| fs.iter().all(|f| faces.verified(*f as usize)))
             && edges.names.get(i).is_some_and(|n| strip_edge_number(n).len() == n.len())
     };
     let exact = |i: usize| -> Result<EdgeHit, String> {
@@ -158,7 +158,7 @@ pub fn locate_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, Str
     let wanted = strip_edge_number(name);
     let read = WantedEdge::read(wanted);
     let (mut best, mut loose): (Option<(Match, Vec<usize>)>, bool) = (None, false);
-    for (i, fs) in lookup.faces.iter().enumerate() {
+    for (i, fs) in lookup.faces().iter().enumerate() {
         let [fa, fb] = fs.as_slice() else { continue };
         let Some(level) = read.matches(&faces, *fa as usize, *fb as usize) else { continue };
         if exactly(level) {
@@ -181,7 +181,7 @@ pub fn locate_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, Str
             return hit;
         }
         if loose {
-            return resuffixed_edge(b, &lookup.faces, &faces, wanted, near, !numbered)
+            return resuffixed_edge(b, lookup.faces(), &faces, wanted, near, !numbered)
                 .map(resuffixed)
                 .unwrap_or_else(|| Err(format!("edge `{name}` no longer exists")));
         }
@@ -194,7 +194,7 @@ pub fn locate_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, Str
             Err(format!("edge `{name}` was one of several between its faces, and the one left is elsewhere"))
         }
         [i] => exact(*i),
-        _ => resuffixed_edge(b, &lookup.faces, &faces, wanted, near, false)
+        _ => resuffixed_edge(b, lookup.faces(), &faces, wanted, near, false)
             .map(resuffixed)
             .or_else(|| numbered.then(|| retied_piece(b, &faces, &edges.names, &cands, wanted, near)).flatten().map(|i| Ok(at_pick(i))))
             .unwrap_or_else(|| Err(format!("edge `{name}` is no longer one edge"))),
@@ -1266,36 +1266,45 @@ pub fn pick_reach(b: &ModelBody) -> f64 {
 /// mesh body has no exact edges: its edges are its mesh's, whose polylines its names follow.
 struct LookupEdges<'a> {
     b: &'a ModelBody,
-    /// The faces each edge separates, each once, in the order of the edge's uses.
-    faces: Vec<Vec<u32>>,
     /// A mesh body's mesh (`None` for a B-rep).
     mesh_body: Option<Arc<Mesh>>,
+    /// A B-rep's edge faces ([`LookupEdges::faces`]), read once a name needs them all.
+    brep_faces: std::cell::OnceCell<Vec<Vec<u32>>>,
 }
 
 impl<'a> LookupEdges<'a> {
     fn of(b: &'a ModelBody) -> Self {
-        if let Some(m) = mesh_body_edges(b) {
-            return LookupEdges { b, faces: m.edge_faces.clone(), mesh_body: Some(m) };
-        }
-        let topology = b.body.topology();
-        let faces = (0..topology.edge_count()).map(|e| topology.edge_faces(e).into_iter().filter_map(|f| u32::try_from(f).ok()).collect()).collect();
-        LookupEdges { b, faces, mesh_body: None }
+        LookupEdges { b, mesh_body: mesh_body_edges(b), brep_faces: std::cell::OnceCell::new() }
     }
 
-    /// Whether the picked point `near` lies on edge `i`, within a pick's reach ([`pick_reach`])
-    /// of its exact curve: then a reference keeps it. A periodic face's seam or a pole, which
-    /// [`solidcraft_kernel::edge_distance`] does not measure, by its exact nearest point.
+    /// The faces edge `i` separates, each once, in the order of the edge's uses; `None` past the
+    /// edges.
+    fn faces_of(&self, i: usize) -> Option<Vec<u32>> {
+        if let Some(m) = &self.mesh_body {
+            return m.edge_faces.get(i).cloned();
+        }
+        let topology = self.b.body.topology();
+        (i < topology.edge_count()).then(|| topology.edge_faces(i).into_iter().filter_map(|f| u32::try_from(f).ok()).collect())
+    }
+
+    /// The faces of every edge, as [`LookupEdges::faces_of`] gives them.
+    fn faces(&self) -> &[Vec<u32>] {
+        if let Some(m) = &self.mesh_body {
+            return &m.edge_faces;
+        }
+        self.brep_faces.get_or_init(|| (0..self.b.body.topology().edge_count()).filter_map(|i| self.faces_of(i)).collect())
+    }
+
+    /// Whether the picked point `near` lies on edge `i`, within a pick's reach ([`pick_reach`]):
+    /// on a B-rep, of its exact curve as [`solidcraft_kernel::edge_distance`] measures it (a
+    /// periodic face's seam or a pole, which it does not measure, is never near); on a mesh body,
+    /// of its polyline. Then a reference keeps it.
     fn near(&self, i: usize, near: Vec3) -> bool {
-        let b = self.b;
-        let reach = pick_reach(b);
-        let Some(m) = &self.mesh_body else {
-            let d = solidcraft_kernel::edge_distance(&b.body, i, near).ok().flatten().or_else(|| {
-                let q = solidcraft_kernel::edge_closest_point(&b.body, i, near).ok().flatten()?;
-                Some(q.dist(near))
-            });
-            return d.is_some_and(|d| d < reach);
-        };
-        m.edges.get(i).is_some_and(|e| e.windows(2).any(|w| near.dist_to_segment(w[0], w[1]) < reach))
+        let reach = pick_reach(self.b);
+        match &self.mesh_body {
+            Some(m) => m.edges.get(i).is_some_and(|e| e.windows(2).any(|w| near.dist_to_segment(w[0], w[1]) < reach)),
+            None => solidcraft_kernel::edge_distance(&self.b.body, i, near).ok().flatten().is_some_and(|d| d < reach),
+        }
     }
 
     /// The middle of edge `i`: on a B-rep, the middle of its parameter interval on its exact curve
