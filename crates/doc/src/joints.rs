@@ -4230,6 +4230,21 @@ fn held_why(j: &Joint, grounded: impl Fn(u64) -> bool, named: impl Fn(u64) -> Op
     Some(format!("both its parts are {held} ({}, {}), so it can move neither", name(a), name(b)))
 }
 
+/// Whether this joint placed B from A (true) or A from B (false).
+/// A closing edge or one with both ends fixed places neither. Read the
+/// solver's spanning tree, including flexible copies and collapsed pairs.
+pub fn placement_from_a(doc: &Document, st: &ModelState, joint: u64) -> Option<bool> {
+    let active = doc.active_assembly();
+    let doc = &*active;
+    let expanded = placed::expand(doc, st);
+    let (asm, start) = expanded.as_ref().map_or_else(|| (&doc.assembly, Start::default()), |e| (&e.assembly, e.start()));
+    let held_contents = doc.rigid_group_joints();
+    let collapsed = rigid_pairs::collapse(doc, asm, st, &Held::new(), &held_contents);
+    let asm = collapsed.as_ref().map_or(asm, |c| &c.assembly);
+    let built = build(doc, asm, st, &held_contents, &joint_values(asm), &mut Solution::default(), start);
+    built.tree.parent.values().find_map(|&(_, id, from_a)| (id == joint).then_some(from_a))
+}
+
 /// Place occurrences from the joint graph.
 pub fn solve(doc: &Document, st: &ModelState) -> Solution {
     solve_holding(doc, st, &BTreeMap::new())

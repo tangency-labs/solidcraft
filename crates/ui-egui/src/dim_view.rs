@@ -1222,7 +1222,7 @@ pub(crate) fn set_model_drawn(dims: Vec<ModelDim>) {
 }
 
 /// The finished sketch's shown dimension whose value text is under a screen position.
-fn model_hit(pos: Pos2) -> Option<ModelDim> {
+pub(crate) fn model_hit(pos: Pos2) -> Option<ModelDim> {
     MODEL.with(|m| m.borrow().iter().rev().find(|x| x.text.expand(2.0).contains(pos)).cloned())
 }
 
@@ -1255,6 +1255,17 @@ pub fn model_double_click(app: &mut SolveApp, pos: Pos2) -> bool {
 
 /// Open a finished sketch's shown dimension in the inline editor (true: always).
 fn open_model(app: &mut SolveApp, d: ModelDim) -> bool {
+    use crate::feature_dims::provider::{self, Route};
+    if d.on_plane.is_none() && app.viewport.edit_dimensions == Some(d.sketch) {
+        match provider::activate(app, false, d.sketch, &d.id) {
+            Some(Route::Revealed) => return true,
+            Some(Route::ReadOnly) => {
+                app.set_status(tr!("ui.dim_view.driven_no_value"), false);
+                return true;
+            }
+            _ => {}
+        }
+    }
     let Some(param) = d.param else {
         app.set_status(tr!("ui.dim_view.driven_no_value"), false);
         return true;

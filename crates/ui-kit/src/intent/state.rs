@@ -12,6 +12,7 @@ pub struct PresentationState {
 pub(super) struct ModuleState {
     epoch: u64,
     pub edits: HashMap<NodeId, Edit>,
+    pub attempts: HashMap<NodeId, u64>,
     pub widgets: HashMap<NodeId, egui::Id>,
     pub measured: HashMap<NodeId, egui::Rect>,
     pub open_menus: HashSet<NodeId>,

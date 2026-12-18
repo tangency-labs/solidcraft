@@ -5051,12 +5051,12 @@ fn apply_drop(app: &mut SolveApp, d: DropAction) {
 /// panels and the ribbon over the viewport cover them (#16846). A double-click on a value edits
 /// it in place without editing the sketch (`crate::dim_view::model_double_click`).
 pub fn dims_overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewport::Proj) {
-    crate::dim_view::set_model_drawn(Vec::new());
     let shown = &app.session.visibility.shown_dimensions;
     // Edit Dimensions' sketch is usually one a feature used up, so hidden: its dimensions show anyway.
     let edit = app.viewport.edit_dimensions;
     let annotations = !app.session.doc.annotations.planes.is_empty();
     if shown.is_empty() && edit.is_none() && !annotations {
+        crate::dim_view::set_model_drawn(Vec::new());
         return;
     }
     // Show Dimension draws the dimensions of a sketch an Extrude used up, and so hid: that is when
@@ -5067,12 +5067,12 @@ pub fn dims_overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
             && app.session.feature_placement_visible(*id)
             && !app.session.feature_folder_hidden(*id, "sketches")
     };
-    let mut ids: Vec<u64> = shown.iter().copied().filter(placed).collect();
-    // A sketch both shown and under Edit Dimensions is drawn once.
-    ids.extend(edit.filter(|id| !ids.contains(id)));
     let mut drawn = Vec::new();
     let st = crate::open_meshing::still_world(app);
-    for id in ids.into_iter().filter(|id| app.session.active_sketch != Some(*id)) {
+    // Edit Dimensions independently requests even a hidden source sketch.
+    // Keep the first occurrence when several requests refer to one owner.
+    let mut seen = std::collections::BTreeSet::new();
+    for id in shown.iter().copied().filter(placed).chain(edit).filter(|id| app.session.active_sketch != Some(*id) && seen.insert(*id)) {
         let Some(ss) = st.sketch(id) else { continue };
         // A hidden sketch: its lines under its dimensions, faint. Not under a feature's own values
         // (Edit Dimensions on a feature or its face), unless the sketch's dimensions are shown too.
@@ -5147,6 +5147,8 @@ pub(crate) fn sketch_dims(
         return;
     }
     let doc = &app.session.doc;
+    let selected = !annotation && app.viewport.edit_dimensions == Some(id);
+    let hover = painter.ctx().pointer_hover_pos().and_then(crate::dim_view::model_hit).filter(|m| m.sketch == id && m.on_plane.is_none());
     let asme = doc.annotations.standard_in_use(doc.sketch_component(id), units) == solidcraft_engine::geom::gdt::Standard::AsmeY14_5_2018;
     for c in sk.constraints.iter().filter(|c| !hidden.contains(c.id.as_str())) {
         let Some(frame) = crate::dim_view::shown_frame(app.preferences.ellipse_axes, sk, &c.kind, c.text) else { continue };
@@ -5161,8 +5163,14 @@ pub(crate) fn sketch_dims(
         // is boxed below.
         let reference = (c.driven && !annotation) || c.role == solidcraft_engine::sketch::DimensionRole::Auxiliary;
         let basic = c.role == solidcraft_engine::sketch::DimensionRole::Exact;
+        use solidcraft_ui_intent::manipulation::selection::Emphasis;
+        let emphasis = if selected { crate::feature_dims::provider::emphasis(app, false, id, &c.id) } else { Emphasis::Active };
+        let lit = selected && (emphasis == Emphasis::Chosen || hover.as_ref().is_some_and(|m| m.id == c.id));
+        let fade = if emphasis == Emphasis::Passive && !lit && !failing.contains(&c.id) { 0.65 } else { fade };
         let col = if failing.contains(&c.id) {
             crate::viewport::Conflict::glyph_colour(app, &tk)
+        } else if lit {
+            tk.accent
         } else {
             crate::prefs::dimension_colour(&app.preferences, reference)
         }
@@ -5193,7 +5201,14 @@ pub(crate) fn sketch_dims(
         let back = tk.viewport_top.gamma_multiply(crate::dim_view::MODEL_VALUE_BACK * fade);
         let angle = if annotation { along_plane(to, lay.text, px) } else { 0.0 };
         let r = if angle == 0.0 {
-            let r = Rect::from_center_size(tc, size);
+            let mut r = Rect::from_center_size(tc, size);
+            if selected {
+                let offset = crate::feature_dims::provider::offset(app, false, id, &c.id);
+                if offset != egui::Vec2::ZERO {
+                    r = crate::feature_dims::provider::place(rect, r, offset);
+                    painter.line_segment([tc, r.clamp(tc)], Stroke::new(crate::dim_view::MODEL_LINE_PX, col));
+                }
+            }
             crate::dim_view::paint_model_value(painter, r, galley, col, fade);
             if basic {
                 painter.rect_stroke(r, 0, Stroke::new(1.0, col), egui::StrokeKind::Inside);
@@ -5211,7 +5226,7 @@ pub(crate) fn sketch_dims(
             painter.add(text);
             r
         };
-        if rect.contains(tc) {
+        if rect.intersects(r) {
             let driven = c.driven.then(|| c.driven_param.clone()).flatten();
             let on_plane = annotation.then(|| Box::new((*plane, lay.text)));
             drawn.push(crate::dim_view::ModelDim { sketch: id, id: c.id.clone(), param: c.param.clone(), driven, text: r, on_plane });

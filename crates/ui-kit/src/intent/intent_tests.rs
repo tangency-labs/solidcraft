@@ -804,3 +804,275 @@ fn the_host_can_supply_the_visible_table_window_after_scrolling() {
     let row = measured[&NodeId::new("test/row:500").unwrap()];
     assert!((0.0..1200.0).contains(&row.center().y));
 }
+
+#[test]
+fn viewport_manipulation_editor_reuses_the_canonical_field_and_cancel_value() {
+    let cx = context();
+    let module = description(json!({"value":{"ty":"length","value":{"length":12.0},"revision":37,"availability":"enabled","commit":"on_release"}}));
+    let mut editor = manipulations::Editor::open(&module.instance, &module.root).unwrap();
+    let output = raw_frame(&cx, egui::RawInput::default(), |ui| {
+        let response = editor.show(ui);
+        assert!(response.rect.is_positive());
+    });
+    assert!(!output.shapes.is_empty());
+    editor.text = "invalid".into();
+    assert!(editor.intent(&cx, Phase::Commit).is_none());
+    editor.text = "18".into();
+    let commit = editor.intent(&cx, Phase::Commit).unwrap();
+    assert_eq!(commit.node, module.root.id);
+    assert_eq!(commit.instance, module.instance);
+    assert_eq!(commit.act.kind(), solidcraft_ui_intent::ActKind::Set);
+    assert_eq!(commit.act, Act::SetAt { revision: 37, value: ValueData::Length(18.0) });
+    assert_eq!(editor.intent(&cx, Phase::Cancel).unwrap().act, Act::SetAt { revision: 37, value: ValueData::Length(12.0) });
+}
+
+#[test]
+fn viewport_manipulation_hints_keep_gap_and_yield_to_focused_values() {
+    use egui::{Rect, pos2, vec2};
+    let mut placement = manipulations::Placement::default();
+    let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(440.0, 260.0));
+    let pivot = view.center();
+    let size = vec2(80.0, 24.0);
+    let cursor = pos2(420.0, 80.0);
+    let first = placement.place(view, pivot, cursor, size, &[]).unwrap();
+    assert!(view.contains_rect(first) && first.right() < cursor.x);
+    let delta = vec2(-3.0, 1.0);
+    let next = placement.place(view, pivot, cursor + delta, size, &[]).unwrap();
+    assert_eq!(next, first.translate(delta));
+    let alternate = placement.place(view, pivot, cursor, size, &[first]).unwrap();
+    assert!(!alternate.intersects(first));
+    assert!(placement.place(view, pivot, cursor, size, &[view]).is_none());
+    assert!(placement.place(first, pivot, cursor, size, &[]).is_none());
+    let t = solidcraft_theme::Tokens::get();
+    let mark = manipulations::Mark::Span { pivot, end: pivot, axis: vec2(1.0, 0.0), color: t.manipulator };
+    let grip = mark.grip().unwrap();
+    assert!(pivot.distance(grip) >= t.space_24);
+    let near = grip + vec2(t.space_16, 0.0);
+    assert!(mark.hit(near, PointerPrecision::Coarse));
+    assert!(!mark.hit(near, PointerPrecision::Fine));
+    let cx = context();
+    raw_frame(&cx, egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+        mark.paint(ui.painter(), true, None);
+        let mut occupied = vec![first];
+        let hint = placement.hint(ui.painter(), pivot, cursor, "12 mm".into(), &mut occupied).unwrap();
+        assert_eq!(occupied, vec![first, hint]);
+        assert!(!hint.contains(cursor) && !hint.contains(pivot));
+    });
+}
+
+#[test]
+fn viewport_manipulation_marks_survive_a_scaled_view_without_hover() {
+    use crate::test_support::{raster, textures_update};
+    use egui::{Rect, Stroke, pos2, vec2};
+    use manipulations::{Mark, Placement};
+    use solidcraft_theme::Tokens;
+    use std::collections::HashMap;
+
+    let bounds = Rect::from_min_size(egui::Pos2::ZERO, vec2(600.0, 180.0));
+    let t = Tokens::get();
+    let turn = pos2(258.0, 132.0);
+    let arc = (0..=32).map(|i| turn + egui::Vec2::angled(-std::f32::consts::FRAC_PI_2 * i as f32 / 32.0) * 80.0).collect();
+    let marks = [
+        Mark::Span { pivot: pos2(36.0, 106.0), end: pos2(148.0, 106.0), axis: vec2(1.0, 0.0), color: t.axis_x },
+        Mark::Turn { pivot: turn, arc, color: t.axis_z },
+        Mark::Plane { pivot: pos2(464.0, 118.0), axes: [vec2(1.0, 0.0), vec2(0.0, -1.0)], colors: [t.axis_x, t.axis_y] },
+    ];
+    for scale in [1.0, 2.0] {
+        let ctx = context();
+        ctx.set_pixels_per_point(scale);
+        let mut textures = HashMap::new();
+        let mut render = |show| {
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |ui| {
+                let p = ui.painter();
+                p.rect_filled(bounds, 0.0, t.dialog_body);
+                let witness = Stroke::new(1.0, t.text_dim);
+                for mark in &marks {
+                    p.circle_stroke(mark.pivot(), 4.0, witness);
+                }
+                p.line_segment([turn, turn + vec2(80.0, 0.0)], witness);
+                p.line_segment([turn, turn - vec2(0.0, 80.0)], witness);
+                if show {
+                    let mut occupied = Vec::new();
+                    for (mark, label) in marks.iter().zip(["18 mm", "90°", "2, 3 mm"]) {
+                        let grip = mark.grip().unwrap();
+                        mark.paint(p, false, None);
+                        Placement::default().hint(p, mark.pivot(), grip, label.into(), &mut occupied).unwrap();
+                    }
+                }
+            });
+            textures_update(&mut textures, &output.textures_delta);
+            output.textures_delta.clear();
+            raster(&ctx, output.shapes, output.pixels_per_point, bounds, &textures)
+        };
+        let before = render(false);
+        let after = render(true);
+        assert_eq!(before.dimensions(), after.dimensions());
+        for mark in &marks {
+            let grip = mark.grip().unwrap() * scale;
+            let at = (grip.x as u32, grip.y as u32);
+            assert!(before.enumerate_pixels().any(|(x, y, p)| x.abs_diff(at.0) < 5 && y.abs_diff(at.1) < 5 && p != after.get_pixel(x, y)));
+        }
+        if let Some(dir) = std::env::var_os("SOLIDCRAFT_VIEWPORT_EVIDENCE") {
+            std::fs::create_dir_all(&dir).unwrap();
+            for (name, image) in [("before", before), ("after", after)] {
+                image.save(std::path::Path::new(&dir).join(format!("{name}@{scale}x.png"))).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn viewport_manipulation_labels_clamp_in_their_own_pane() {
+    use egui::{Rect, pos2, vec2};
+    let mut placement = manipulations::Placement::default();
+    let pane = Rect::from_min_size(pos2(320.0, 40.0), vec2(112.0, 208.0));
+    let cursor = pane.center();
+    let pivot = pane.left_bottom();
+    let size = vec2(84.0, 24.0);
+    // Neither horizontal side can fit the label, but the upper and lower bands can.
+    let first = placement.place(pane, pivot, cursor, size, &[]).unwrap();
+    assert!(pane.contains_rect(first) && first.right() == pane.right());
+    assert_eq!(cursor.y - first.bottom(), solidcraft_theme::Tokens::get().space_12);
+    let next = placement.place(pane, pivot, cursor, size, &[first]).unwrap();
+    assert!(pane.contains_rect(next) && next.top() > cursor.y && !next.intersects(first));
+    assert!(placement.place(pane, pivot, cursor, size, &[first, next]).is_none());
+    assert!(placement.place(pane, pivot, cursor - vec2(pane.width(), 0.0), size, &[]).is_none());
+    assert!(placement.place(pane, pivot, cursor, vec2(f32::NAN, 1.0), &[]).is_none());
+}
+
+#[test]
+fn viewport_manipulation_overlay_prioritizes_grip_then_editor_and_falls_back_to_panel() {
+    use egui::{Rect, pos2, vec2};
+    use manipulations::{Editor, Label, Overlay};
+    let ctx = context();
+    let module = description(
+        json!({"value":{"label":{"user":"Slope"},"ty":"angle","value":{"angle":0.5},"revision":0,"availability":"enabled","commit":"on_submit"}}),
+    );
+    let mut editor = Editor::open(&module.instance, &module.root).unwrap();
+    let mut other = module.root.clone();
+    other.id = NodeId::new("test/other").unwrap();
+    let pane = Rect::from_min_size(pos2(320.0, 40.0), vec2(600.0, 240.0));
+    let anchor = pane.center();
+    let pivot = pane.left_center();
+    let labels = [Label { field: &other, pivot, anchor, text: "90°" }, Label { field: &module.root, pivot, anchor, text: "28.65°" }];
+    let mut overlay = Overlay::default();
+    let grip = Some((anchor, PointerPrecision::Coarse));
+    let input = egui::RawInput { screen_rect: Some(pane), focused: true, ..Default::default() };
+    raw_frame(&ctx, input, |ui| {
+        let response = overlay.show(ui, &module.instance, grip, &labels, Some(&mut editor));
+        assert!(response.panel.is_empty());
+        let field = response.editor.unwrap();
+        assert!(pane.contains_rect(field.rect) && field.rect.left() > anchor.x && field.rect.bottom() < anchor.y);
+        assert!(ui.memory(|m| m.has_focus(field.id)));
+        assert_eq!(response.values.len(), 1);
+        let (id, value) = &response.values[0];
+        assert_eq!(id, &other.id);
+        let protected = Rect::from_center_size(anchor, egui::Vec2::splat(solidcraft_theme::Tokens::get().space_24 * 2.0));
+        assert!(!protected.intersects(field.rect) && !protected.intersects(value.rect) && !field.rect.intersects(value.rect));
+        ui.set_clip_rect(Rect::from_center_size(anchor, vec2(24.0, 24.0)));
+        let small = overlay.show(ui, &module.instance, grip, &labels, Some(&mut editor));
+        assert!(small.editor.is_none() && small.values.is_empty());
+        assert_eq!(small.panel, [module.root.id.clone(), other.id.clone()]);
+    });
+    editor.text = "90".into();
+    assert_eq!(editor.intent(&ctx, Phase::Commit).unwrap().act, Act::SetAt { revision: 0, value: ValueData::Angle(std::f64::consts::FRAC_PI_2) });
+    assert_eq!(editor.intent(&ctx, Phase::Cancel).unwrap().act, Act::SetAt { revision: 0, value: ValueData::Angle(0.5) });
+    let mut changed = module.root.clone();
+    let NodeKind::Value(v) = &mut changed.kind else { unreachable!() };
+    v.revision += 1;
+    assert!(!editor.matches(&module.instance, &changed));
+}
+
+#[test]
+fn selection_dimensions_edit_one_driver_and_reveal_its_linked_result() {
+    use manipulation::{
+        Authority, Binding, Datum, EditSession, Frame, ManipulationSet, Motion, Operation,
+        selection::{Access, DimensionId, Measurement, Selection, Witness},
+    };
+
+    let module = description(
+        json!({"value":{"label":{"user":"Depth"},"ty":"length","value":{"length":12.0},"revision":41,"availability":"enabled","commit":"on_release"}}),
+    );
+    let id = |path: &str| NodeId::new(path).unwrap();
+    let mut depth = module.root;
+    depth.id = id("test/depth");
+    let mut span = depth.clone();
+    span.id = id("test/span");
+    let NodeKind::Value(v) = &mut span.kind else { panic!() };
+    v.value = ValueData::Length(24.0);
+    v.availability = Availability::Disabled(Text::User("Linked".into()));
+    let bindings = [
+        Binding::length(depth.id.clone()),
+        Binding { authority: Authority::Linked { driver: depth.id.clone() }, ..Binding::length(span.id.clone()) },
+    ];
+    let operation = Operation {
+        id: id("test/pull"),
+        datum: Datum { reference: id("test/base"), frame: Frame::World, origin_mm: [0.0; 3] },
+        motion: Motion::Span { length: depth.id.clone(), direction: [0.0, 0.0, 1.0] },
+    };
+    let fallback = Node {
+        id: id("test/fields"),
+        kind: NodeKind::Group { purpose: GroupPurpose::Section, label: None, children: vec![depth, span] },
+        hints: Hints::default(),
+    };
+    let canvas = Node {
+        id: id("test/canvas"),
+        kind: ManipulationSet::new(bindings.to_vec(), vec![operation]).canvas(fallback).unwrap(),
+        hints: Hints::default(),
+    };
+    let NodeKind::Canvas { fallback, .. } = &canvas.kind else { panic!() };
+    let NodeKind::Group { children, .. } = &fallback.kind else { panic!() };
+    let reports = bindings.each_ref().map(|b| {
+        (
+            Witness::Edge(id("edge/rim")),
+            Measurement { id: DimensionId { owner: id("feature/1"), local: b.field.clone() }, field: Some(b.field.clone()), published: false },
+        )
+    });
+    // Refresh a focused fallback. Its next submit must use the revision
+    // of the displayed value, even though focus never changed.
+    let mut test = Test::new(number("on_submit"));
+    test.d.root = canvas.clone();
+    let depth_id = children[0].id.clone();
+    test.state.apply_effects(&test.ctx, &[(test.d.instance.clone(), Effect::FocusRequest { node: depth_id.clone(), reason: FocusReason::User })]);
+    test.frame(vec![]);
+    test.frame(vec![]);
+    let NodeKind::Canvas { fallback, .. } = &mut test.d.root.kind else { panic!() };
+    let NodeKind::Group { children: refreshed, .. } = &mut fallback.kind else { panic!() };
+    let NodeKind::Value(value) = &mut refreshed[0].kind else { panic!() };
+    value.revision = 42;
+    value.value = ValueData::Length(16.0);
+    test.frame(vec![]);
+    assert!(test.ctx.memory(|m| m.has_focus(widget_id(&test.d.instance, &depth_id))));
+    test.replace_text("21");
+    test.frame(key(egui::Key::Enter));
+    let commits: Vec<_> = test.intents().into_iter().filter(|i| i.phase == Phase::Commit && matches!(i.act, Act::SetAt { .. })).collect();
+    assert_eq!(commits.len(), 1);
+    assert_eq!(commits[0].act, Act::SetAt { revision: 42, value: ValueData::Length(21.0) });
+
+    let mut selection = Selection::default();
+    let mut dims = selection.collect(&module.instance, &bindings, children, &[], reports.clone()).unwrap();
+    assert!(dims.activate(&reports[1].1.id));
+    assert!(matches!(dims.access(), Some(Access::Reveal(n)) if std::ptr::eq(n, &children[0])));
+    assert!(manipulations::Editor::open(&module.instance, &children[1]).is_none());
+    assert!(dims.activate(&reports[0].1.id));
+    let Some(Access::Edit(field)) = dims.access() else { panic!() };
+    let mut editor = manipulations::Editor::open(&module.instance, field).unwrap();
+    editor.text = "18".into();
+    let intent = editor.intent(&context(), Phase::Commit).unwrap();
+    assert_eq!(intent.act, Act::SetAt { revision: 41, value: ValueData::Length(18.0) });
+    let stale = intent.clone();
+    let mut session = EditSession::new(module.instance, &canvas, [12.0, 24.0]).unwrap();
+    session
+        .handle(HostInstance(0), intent, |draft, writes| {
+            let [(target, ValueData::Length(n))] = writes else { panic!() };
+            assert_eq!(target, &children[0].id);
+            *draft = [*n, *n * 2.0];
+            Ok(())
+        })
+        .unwrap();
+    assert!(matches!(
+        session.handle(HostInstance(0), stale, |_, _| panic!("stale editor wrote twice")),
+        Err(solidcraft_ui_intent::Rejection::Stale(_))
+    ));
+    assert_eq!(session.draft(), &[18.0, 36.0]);
+}

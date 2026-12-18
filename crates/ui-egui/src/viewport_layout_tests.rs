@@ -1630,3 +1630,635 @@ fn gizmo_orbit_keeps_tracking_after_the_cursor_hits_the_window_edge() {
     assert!(h.app.viewport.axis_drag.is_none());
     assert!(h.app.viewport.axis_warp.is_none());
 }
+
+#[cfg(feature = "solidcore")]
+#[test]
+fn viewport_manipulation_fixture_routes_only_the_chosen_view_and_rolls_back_lost_capture() {
+    use crate::viewport::Proj;
+    use crate::viewport_manipulation::{Index, Owner, Press};
+    use solidcraft_manipulation::Snap;
+    use solidcraft_ui_intent::manipulation::{Binding, Candidate, Datum, EditSession, Frame, ManipulationSet, Motion, Operation, TurnDomain};
+    use solidcraft_ui_intent::{
+        Availability, CommitPolicy, GroupPurpose, HostInstance, InstanceEpoch, IntentQueue, Node, NodeId, NodeKind, PointerPrecision, ValueData,
+        ValueNode, ValueType,
+    };
+
+    let id = |s: &str| NodeId::new(s).unwrap();
+    let node = |key: &str, kind| Node { id: id(key), kind, hints: Default::default() };
+    let field = |key: &str, ty, value| {
+        node(
+            key,
+            NodeKind::Value(ValueNode {
+                label: Some(solidcraft_ui_intent::Text::User(key.into())),
+                ty,
+                value,
+                revision: 0,
+                availability: Availability::Enabled,
+                commit: CommitPolicy::OnRelease,
+                help: None,
+            }),
+        )
+    };
+    let group = node(
+        "fixture/fields",
+        NodeKind::Group {
+            purpose: GroupPurpose::Section,
+            label: None,
+            children: vec![
+                field("fixture/depth", ValueType::Length, ValueData::Length(12.0)),
+                field("fixture/angle", ValueType::Angle, ValueData::Angle(0.0)),
+                field("fixture/x", ValueType::Length, ValueData::Length(2.0)),
+                field("fixture/y", ValueType::Length, ValueData::Length(-1.0)),
+            ],
+        },
+    );
+    let op = |key: &str, motion| Operation {
+        id: id(key),
+        datum: Datum { reference: id("fixture/base"), frame: Frame::World, origin_mm: [0.0; 3] },
+        motion,
+    };
+    let x = [1.0, 0.0, 0.0];
+    let set = ManipulationSet::new(
+        vec![
+            Binding::length(id("fixture/depth")),
+            Binding::angle(id("fixture/angle")),
+            Binding::length(id("fixture/x")),
+            Binding::length(id("fixture/y")),
+        ],
+        vec![
+            op("fixture/span", Motion::Span { length: id("fixture/depth"), direction: x }),
+            op("fixture/turn", Motion::Turn { angle: id("fixture/angle"), axis: [0.0, 0.0, 1.0], domain: TurnDomain::Sweep }),
+            op("fixture/plane", Motion::Translate { offsets: [id("fixture/x"), id("fixture/y")], directions: [x, [0.0, 1.0, 0.0]] }),
+        ],
+    );
+    let canvas = node("fixture/view", set.canvas(group).unwrap());
+    let instance = InstanceEpoch { module: "fixture".into(), instance: 1 };
+    let mut cam = Camera::default();
+    cam.set_view(StandardView::Top);
+    let rect = Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 640.0));
+    let proj = Proj { cam, vp: cam.view_proj(1.0, 100.0), rect, bounds: None };
+    let view = egui::Id::unique("left");
+    let other = egui::Id::unique("right");
+    let mut front = cam;
+    front.set_view(StandardView::Front);
+    let mut edge = Index::new(view, Proj { cam: front, vp: front.view_proj(1.0, 100.0), rect, bounds: None });
+    edge.add(&instance, &canvas).unwrap();
+    assert!(edge.marks().all(|(k, _)| k.operation != id("fixture/turn")));
+    let mut index = Index::new(view, proj);
+    assert!(index.add(&instance, &canvas.for_manipulation_version(None)).is_err());
+    let mut collision = canvas.clone();
+    collision.id = id("fixture/span");
+    assert!(index.add(&instance, &collision).is_err());
+    assert_eq!(index.marks().count(), 0);
+    index.add(&instance, &canvas.for_manipulation_version(Some(1))).unwrap();
+    assert!(index.add(&instance, &canvas).is_err());
+    let second = InstanceEpoch { instance: 2, ..instance.clone() };
+    index.add(&second, &canvas).unwrap();
+    assert_eq!(index.marks().count(), 6);
+    let off = proj.ray(rect.right_center() + vec2(2.0, 0.0)).0;
+    let on = proj.ray(rect.right_center() - vec2(6.0, 0.0)).0;
+    assert_eq!(index.first_in_view([off, on].into_iter()), Some(on));
+    assert_eq!(index.first_in_view([off].into_iter()), None);
+    let (key, span) = index.marks().next().unwrap();
+    let point = span.grip().unwrap();
+    let press = Press { view, point, owner: Owner::Primary, precision: PointerPrecision::Fine };
+    let hits = index.hits(press, |_| true);
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0], key);
+    assert_eq!(hits[1].instance, second);
+    assert_eq!(index.hits(press, |k| k.instance == instance), vec![key]);
+    assert!(index.hits(Press { view: other, ..press }, |_| true).is_empty());
+    let mut queue = IntentQueue::new();
+    let sink = queue.sink(HostInstance(1));
+    for owner in [Owner::Navigation, Owner::Selection, Owner::Tool, Owner::Overlay, Owner::PendingTouch] {
+        assert!(index.begin(Press { owner, ..press }, key, 1, &sink, |_| true).is_err());
+    }
+    // Occlusion changed after Select Other built its list.
+    assert!(index.begin(press, hits[1], 1, &sink, |k| k.instance == instance).is_err());
+    assert!(queue.drain().is_empty());
+    {
+        use crate::viewport::Hit;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.snap_points = true;
+        h.app.run("solid.box", json!({"length":36,"width":20,"height":10,"corner":[0,0,0],"body_name":"Box","operation":"new"})).unwrap();
+        h.settle();
+        let selection = h.app.session.selection.clone();
+        let choices = index.choices(&h.app, press, |_| true).unwrap();
+        assert_eq!(choices.marks, vec![key.clone(), hits[1].clone()]);
+        let model = crate::select_other::rows(&h.app, &proj, point);
+        assert!(!model.is_empty());
+        assert!(choices.model.iter().map(|r| &r.sel).eq(model.iter().map(|r| &r.sel)));
+        assert!(index.choices(&h.app, press, |_| false).is_none());
+        let visible = index.choices(&h.app, press, |k| k.instance == instance).unwrap();
+        assert_eq!(visible.marks, vec![key.clone()]);
+        let delta = vec2(20.0, 20.0);
+        h.app.viewport.boxsel = Some(crate::selection::BoxSel::from_drag(point + delta, point - delta));
+        assert!(index.choices(&h.app, press, |_| true).is_none());
+        h.app.viewport.boxsel = None;
+        assert_eq!(h.app.session.selection, selection);
+        assert!(queue.drain().is_empty());
+
+        // The active Measure point input already offers exact edge middles.
+        // Hover alone does not post an edit, even over another operation.
+        h.app.start("inspect.measure");
+        let at = proj.on_screen_at([18.0, 0.0, 10.0]).unwrap();
+        let model_hits = crate::viewport::pick_all(&h.app, &proj, at);
+        let edge = model_hits.iter().find(|hit| matches!(hit, Hit::Edge { body, .. } if body == "Box")).unwrap();
+        h.app.viewport.hover = Some(edge.clone());
+        crate::snap_wake::update(&mut h.app, &model_hits, false, Some((&proj, at)));
+        assert!(crate::snap_wake::wanted(&h.app));
+        let near = at + vec2(3.0, 0.0);
+        assert!(!crate::snap_wake::hits(&h.app, &proj, near).is_empty());
+        assert!(queue.drain().is_empty());
+        let mut drag = index.begin(press, key, 100, &sink, |k| k.instance == instance).unwrap();
+        let snapped = drag.update_with_hover(&index, &h.app, near, Snap::Free).unwrap();
+        assert!(matches!(snapped, Candidate::Span(n) if (n - 18.0).abs() < 1e-6));
+        assert_eq!(drag.active_key(), Some(key));
+        h.app.preferences.snap_points = false;
+        let unsnapped = drag.update_with_hover(&index, &h.app, near, Snap::Free).unwrap();
+        assert_ne!(unsnapped, snapped);
+        h.app.preferences.snap_points = true;
+        h.app.viewport.woken.revision = h.app.session.revision.wrapping_add(1);
+        assert_eq!(drag.release_with_hover(&index, &h.app, near, Snap::Free).unwrap(), unsnapped);
+        let sent = queue.drain();
+        assert_eq!(sent.len(), 4);
+        assert_eq!(sent[3].intent.phase, solidcraft_ui_intent::Phase::Commit);
+    }
+
+    let destination = proj.on_screen_at([18.0, 0.0, 0.0]).unwrap();
+    viewport_manipulation_input(&index, view, rect, key, point, destination);
+    let grab = point + vec2(3.0, 2.0);
+    let pointer = grab + (proj.on_screen_at([17.6, 7.0, 0.0]).unwrap() - point);
+    let mut split = Index::new(other, proj);
+    split.add(&instance, &canvas).unwrap();
+    for finish in [false, true] {
+        let mut session = EditSession::new(instance.clone(), &canvas, 12.0).unwrap();
+        let mut drag = index.begin(Press { point: grab, ..press }, key, 1, &sink, |k| k.instance == instance).unwrap();
+        assert_eq!(drag.active_key(), Some(key));
+        assert_eq!(drag.mark().grip(), Some(point));
+        let snap = Snap::Step(1.0);
+        assert_eq!(drag.update(&index, pointer, snap).unwrap(), Candidate::Span(18.0));
+        assert!(drag.mark().grip().unwrap().distance(destination) < 0.01);
+        assert!(drag.mark().grip().unwrap().distance(pointer) > 10.0);
+        let ctx = crate::fonts::test_context();
+        crate::test_support::frame(&ctx, egui::RawInput { screen_rect: Some(rect), focused: true, ..Default::default() }, |ui| {
+            index.paint(ui.painter(), None, Some(&drag));
+        });
+        if finish {
+            drag.release(&index, pointer, Snap::Step(1.0)).unwrap();
+        } else {
+            assert!(drag.release(&split, destination, Snap::Free).is_err());
+        }
+        let messages = queue.drain();
+        assert_eq!(messages.len(), 3);
+        for msg in messages {
+            session
+                .handle(msg.host, msg.intent, |depth, writes| {
+                    assert_eq!(writes, &[(id("fixture/depth"), ValueData::Length(18.0))]);
+                    *depth = 18.0;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert_eq!(*session.draft(), if finish { 18.0 } else { 12.0 });
+    }
+
+    // A replacement may reuse every node ID and the same view. The old
+    // capture must cancel once and cannot be revived by another sample.
+    let mut replacement = Index::new(view, proj);
+    replacement.add(&second, &canvas).unwrap();
+    let mut drag = index.begin(press, key, 2, &sink, |_| true).unwrap();
+    assert!(drag.update(&replacement, destination, Snap::Free).is_err());
+    assert!(drag.active_key().is_none());
+    assert!(drag.update(&index, destination, Snap::Free).is_err());
+    drop(drag);
+    let messages = queue.drain();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[1].intent.instance, instance);
+    assert_eq!(messages[1].intent.phase, solidcraft_ui_intent::Phase::Cancel);
+
+    let (turn_key, turn) = index.marks().find(|(k, _)| k.operation == id("fixture/turn")).unwrap();
+    let start = turn.grip().unwrap();
+    let mut drag = index.begin(Press { point: start, ..press }, turn_key, 3, &sink, |_| true).unwrap();
+    let radial = (start - turn.pivot()).rot90();
+    let step = std::f64::consts::FRAC_PI_2;
+    let value = drag.update(&index, turn.pivot() + radial * 1.6, Snap::Step(step)).unwrap();
+    assert!(matches!(value, Candidate::Turn(n) if (n.abs() - step).abs() < 1e-8));
+    assert!(drag.mark().grip().unwrap().distance(turn.pivot() + radial) < 0.01);
+    assert_eq!(drag.update(&index, turn.pivot(), Snap::Free).unwrap(), value);
+    assert_eq!(drag.active_key(), Some(turn_key));
+    drop(drag);
+    let messages = queue.drain();
+    assert_eq!(messages.len(), 3);
+    assert_eq!(messages[2].intent.phase, solidcraft_ui_intent::Phase::Cancel);
+
+    let invalid = index.begin(Press { point: start, ..press }, turn_key, 5, &sink, |_| true).unwrap();
+    assert!(invalid.release(&index, turn.pivot(), Snap::Free).is_err());
+    let messages = queue.drain();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[1].intent.phase, solidcraft_ui_intent::Phase::Cancel);
+
+    let (plane_key, plane) = index.marks().find(|(k, _)| k.operation == id("fixture/plane")).unwrap();
+    let start = plane.grip().unwrap();
+    let mut drag = index.begin(Press { point: start, ..press }, plane_key, 4, &sink, |_| true).unwrap();
+    let travel = proj.on_screen_at([5.2, 2.7, 0.0]).unwrap() - plane.pivot();
+    assert_eq!(drag.update(&index, start + travel, Snap::Step(1.0)).unwrap(), Candidate::Translate([5.0, 3.0]));
+    assert!(drag.mark().pivot().distance(proj.on_screen_at([5.0, 3.0, 0.0]).unwrap()) < 0.01);
+    drag.cancel().unwrap();
+    assert_eq!(queue.drain().len(), 3);
+}
+
+#[test]
+fn viewport_manipulation_navigation_owns_middle_press() {
+    use crate::viewport_manipulation::Owner;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let ctx = crate::fonts::test_context();
+    let rect = Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 640.0));
+    let events = vec![
+        egui::Event::PointerMoved(rect.center()),
+        egui::Event::PointerButton { pos: rect.center(), button: egui::PointerButton::Middle, pressed: true, modifiers: Default::default() },
+    ];
+    crate::test_support::frame(&ctx, egui::RawInput { screen_rect: Some(rect), focused: true, events, ..Default::default() }, |ui| {
+        let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+        let camera = crate::navigation::handle(&mut h.app, ui, rect, &response, crate::navigation::NavCaps::MODEL);
+        assert!(Owner::from(&camera) == Owner::Navigation);
+    });
+}
+
+#[cfg(feature = "solidcore")]
+fn viewport_manipulation_input(
+    index: &crate::viewport_manipulation::Index,
+    view: egui::Id,
+    rect: Rect,
+    key: &crate::viewport_manipulation::Key,
+    point: egui::Pos2,
+    destination: egui::Pos2,
+) {
+    use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+    use crate::test_support::pointer;
+    use crate::viewport_manipulation::input::{Input, Route, Router};
+    use egui::{Event, TouchPhase};
+    use solidcraft_manipulation::Snap;
+    use solidcraft_ui_intent::{
+        Act, HostInstance, IntentQueue,
+        manipulation::{Candidate, Edit},
+    };
+
+    let mut queue = IntentQueue::new();
+    let sink = queue.sink(HostInstance::default());
+    let mut serial = 0u32;
+    let (turn_key, turn_mark) = index.marks().find(|(k, _)| k.instance == key.instance && k.operation.as_str() == "fixture/turn").unwrap();
+    let turn = std::cell::Cell::new(false);
+    let overlap = std::cell::Cell::new(false);
+    let mut frame = |h: &mut Harness, router: &mut Router, events: Vec<Event>, pointers: PointerFrame| {
+        serial += 1;
+        let mut raw = egui::RawInput { screen_rect: Some(rect), time: Some(f64::from(serial) / 60.0), focused: true, events, ..Default::default() };
+        h.app.raw_input_hook_with_input(&h.ctx, &mut raw, pointers);
+        let mut result = None;
+        crate::test_support::frame(&h.ctx, raw, |ui| {
+            let surface = ui.interact(rect, view, egui::Sense::click_and_drag());
+            h.app.viewport.layer = Some(ui.layer_id());
+            h.app.viewport.rect = Some(rect);
+            let nav = crate::navigation::handle(&mut h.app, ui, rect, &surface, crate::navigation::NavCaps::MODEL);
+            let input = Input { app: &h.app, ui, surface: &surface, camera: (&nav).into(), sink: &sink, snap: Snap::Step(1.0) };
+            let route = router.route(index, &input, u64::from(serial), |k| overlap.get() || k == if turn.get() { turn_key } else { key }).unwrap();
+            if result.is_none() {
+                result = Some(route);
+            }
+        });
+        result.unwrap()
+    };
+    let ready = || {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        let design = crate::view_windows::focused_view(&h.app);
+        (h, Router::new(view, design))
+    };
+    let motion = |at| vec![Event::PointerMoved(at)];
+    let (mut h, mut router) = ready();
+    frame(&mut h, &mut router, motion(point), PointerFrame::default());
+    let start_serial = 2u64;
+    assert!(matches!(frame(&mut h, &mut router, pointer(point, true), PointerFrame::default()), Route::Pending));
+    assert!(queue.drain().is_empty());
+    assert!(matches!(frame(&mut h,&mut router,motion(destination),PointerFrame::default()),Route::Live(Candidate::Span(n)) if n==18.0));
+    assert_eq!(router.drag().unwrap().active_key(), Some(key));
+    assert!(matches!(frame(&mut h,&mut router,pointer(destination,false),PointerFrame::default()),Route::Commit(Candidate::Span(n)) if n==18.0));
+    let messages = queue.drain();
+    assert_eq!(messages.len(), 3);
+    let Act::Canvas(begin) = &messages[0].intent.act else { panic!("expected canvas") };
+    let Edit::Begin { capture, .. } = serde_json::from_value(begin.clone()).unwrap() else { panic!("expected begin") };
+    assert_eq!(capture.id, start_serial);
+
+    // A release can be followed by unrelated cursor motion before paint.
+    // Whether the first drag move had a frame of its own or travelled with
+    // Up, use the same release point and settle the same operation once.
+    let mouse = |phase, at| PointerEvent {
+        buttons: u16::from(phase == Phase::Down),
+        button: (phase != Phase::Move).then_some(0),
+        ..PointerEvent::new(Source::Mouse, 12, phase, at, 0.0)
+    };
+    for already_dragging in [false, true] {
+        let (mut h, mut router) = ready();
+        frame(&mut h, &mut router, motion(point), PointerFrame::default());
+        let down = PointerFrame { events: vec![mouse(Phase::Down, point)], ..Default::default() };
+        assert!(matches!(frame(&mut h, &mut router, pointer(point, true), down), Route::Pending));
+        assert_eq!(router.pending_key(), Some(key));
+        if already_dragging {
+            assert!(matches!(frame(&mut h, &mut router, motion(destination), PointerFrame::default()), Route::Live(_)));
+        }
+        let mut events = motion(destination);
+        events.extend(pointer(destination, false));
+        events.extend(motion(point));
+        let up = PointerFrame { events: vec![mouse(Phase::Up, destination), mouse(Phase::Move, point)], ..Default::default() };
+        assert!(matches!(frame(&mut h,&mut router,events,up),Route::Commit(Candidate::Span(n)) if n==18.0));
+        assert!(router.pending_key().is_none() && router.drag().is_none());
+        let messages = queue.drain();
+        assert_eq!(messages.len(), if already_dragging { 3 } else { 2 });
+        let Act::Canvas(begin) = &messages[0].intent.act else { panic!("expected canvas") };
+        let Edit::Begin { operation, capture } = serde_json::from_value(begin.clone()).unwrap() else { panic!("expected begin") };
+        assert_eq!(operation, key.operation);
+        let Act::Canvas(end) = &messages.last().unwrap().intent.act else { panic!("expected canvas") };
+        let Edit::Commit { capture: committed, value, .. } = serde_json::from_value(end.clone()).unwrap() else { panic!("expected commit") };
+        assert_eq!(committed, capture);
+        assert_eq!(value, Candidate::Span(18.));
+    }
+
+    // A whole drag in one frame must wait for the host to open its fresh queue.
+    {
+        let (mut h, mut router) = ready();
+        frame(&mut h, &mut router, motion(point), PointerFrame::default());
+        let mut events = pointer(point, true);
+        events.extend(motion(destination));
+        events.extend(pointer(destination, false));
+        events.extend(motion(point));
+        assert!(matches!(frame(&mut h, &mut router, events, PointerFrame::default()), Route::Pending));
+        assert_eq!(router.pending_key(), Some(key));
+        assert!(queue.drain().is_empty());
+        let mut fresh = IntentQueue::new();
+        let host = fresh.sink(HostInstance::default());
+        let route = router.finish_pending(index, &h.app, &host, Snap::Step(1.), |k| k == key).unwrap();
+        assert!(matches!(route,Route::Commit(Candidate::Span(n)) if n == 18.0));
+        assert!(router.pending_key().is_none() && router.drag().is_none());
+        let messages = fresh.drain();
+        assert_eq!(messages.len(), 2);
+        let Act::Canvas(begin) = &messages[0].intent.act else { panic!("expected canvas") };
+        assert!(matches!(serde_json::from_value::<Edit>(begin.clone()).unwrap(), Edit::Begin { .. }));
+        assert_eq!(messages[1].intent.phase, solidcraft_ui_intent::Phase::Commit);
+        assert!(queue.drain().is_empty());
+    }
+
+    // Only the two button edges belong to this click. Its final hover
+    // falls outside the pane, and cannot steal a verified grip click.
+    for covered in [false, true] {
+        let (mut h, mut router) = ready();
+        frame(&mut h, &mut router, motion(point), PointerFrame::default());
+        let mut events = pointer(point, true);
+        let up = point + vec2(1., 0.);
+        if covered {
+            h.app.viewport.host_confirm = Some(Rect::from_center_size(up, vec2(0.5, 0.5)));
+        }
+        events.extend(pointer(up, false));
+        events.extend(motion(rect.right_center() + vec2(30., 0.)));
+        let route = frame(&mut h, &mut router, events, PointerFrame::default());
+        if covered {
+            assert!(matches!(route, Route::Pass | Route::Cancelled));
+        } else {
+            assert!(matches!(route,Route::Exact(k) if k == *key));
+        }
+        assert!(queue.drain().is_empty());
+    }
+
+    // Up settles the previous capture, even if a new press and motion
+    // are already queued. Only the old gesture's release position counts.
+    for native in [false, true] {
+        let (mut h, mut router) = ready();
+        let pointers = |events| if native { PointerFrame { events, ..Default::default() } } else { PointerFrame::default() };
+        frame(&mut h, &mut router, motion(point), PointerFrame::default());
+        let down = pointers(vec![mouse(Phase::Down, point)]);
+        assert!(matches!(frame(&mut h, &mut router, pointer(point, true), down), Route::Pending));
+        assert!(matches!(frame(&mut h, &mut router, motion(destination), PointerFrame::default()), Route::Live(_)));
+        let mut edges = pointer(destination, false);
+        edges.extend(pointer(point, true));
+        let input = pointers(vec![mouse(Phase::Up, destination), mouse(Phase::Down, point)]);
+        assert!(matches!(frame(&mut h, &mut router, edges, input), Route::Commit(Candidate::Span(n)) if n == 18.0));
+        assert!(router.drag().is_none() && router.pending_key().is_none());
+        let messages = queue.drain();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[2].intent.phase, solidcraft_ui_intent::Phase::Commit);
+    }
+
+    // From +45 to +270 degrees in one paint. The short path between
+    // endpoints goes backwards. Preserve direction through each sample,
+    // with one posted edit, including when Up arrives in that same frame.
+    turn.set(true);
+    let centre = turn_mark.pivot();
+    let start = turn_mark.grip().unwrap();
+    let x = start - centre;
+    let y = x.rot90();
+    let a = centre + x + y;
+    let b = centre - x + y;
+    let c = centre - x - y;
+    let end = centre - y;
+    for (native, release) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (mut h, mut router) = ready();
+        frame(&mut h, &mut router, motion(start), PointerFrame::default());
+        let mut down = PointerFrame::default();
+        if native {
+            down.events.push(mouse(Phase::Down, start));
+        }
+        assert!(matches!(frame(&mut h, &mut router, pointer(start, true), down), Route::Pending));
+        let Route::Live(Candidate::Turn(first)) = frame(&mut h, &mut router, motion(a), PointerFrame::default()) else { panic!("turn") };
+        assert_eq!(queue.drain().len(), 2);
+        let mut events = Vec::new();
+        let mut input = PointerFrame::default();
+        if native {
+            let mut item = mouse(if release { Phase::Up } else { Phase::Move }, end);
+            item.coalesced = vec![mouse(Phase::Move, b).sample, mouse(Phase::Move, c).sample];
+            input.events.push(item);
+        } else {
+            events.extend([Event::PointerMoved(b), Event::PointerMoved(c)]);
+        }
+        events.extend(if release { pointer(end, false) } else { motion(end) });
+        let result = frame(&mut h, &mut router, events, input);
+        let last = match result {
+            Route::Live(Candidate::Turn(n)) if !release => n,
+            Route::Commit(Candidate::Turn(n)) if release => n,
+            _ => panic!("missing dial value"),
+        };
+        assert!(last.abs() > 4.0 && first * last > 0.0, "{first} to {last}");
+        assert_eq!(queue.drain().len(), 1);
+        if !release {
+            router.cancel().unwrap();
+            assert_eq!(queue.drain().len(), 1);
+        }
+    }
+    // The first +135 degrees arrive with Down, before Begin. The next
+    // +90 must continue that winding instead of taking the short way back.
+    for release in [false, true] {
+        let (mut h, mut router) = ready();
+        frame(&mut h, &mut router, motion(start), PointerFrame::default());
+        let mut events = pointer(start, true);
+        events.extend(motion(b));
+        assert!(matches!(frame(&mut h, &mut router, events, PointerFrame::default()), Route::Pending));
+        assert!(queue.drain().is_empty());
+        let events = if release { pointer(c, false) } else { motion(c) };
+        let route = frame(&mut h, &mut router, events, PointerFrame::default());
+        let angle = match route {
+            Route::Live(Candidate::Turn(n)) if !release => n,
+            Route::Commit(Candidate::Turn(n)) if release => n,
+            _ => panic!("missing pending turn"),
+        };
+        assert!(angle.abs() > 3.5, "{angle}");
+        assert_eq!(queue.drain().len(), 2);
+        if !release {
+            router.cancel().unwrap();
+            assert_eq!(queue.drain().len(), 1);
+        }
+    }
+    // Pausing exactly on the axis leaves the last angle live. The next
+    // valid move resumes the same operation without an intervening Begin.
+    {
+        let (mut h, mut router) = ready();
+        frame(&mut h, &mut router, motion(start), PointerFrame::default());
+        frame(&mut h, &mut router, pointer(start, true), PointerFrame::default());
+        let Route::Live(first) = frame(&mut h, &mut router, motion(a), PointerFrame::default()) else { panic!() };
+        assert_eq!(queue.drain().len(), 2);
+        assert!(matches!(frame(&mut h,&mut router,motion(centre),PointerFrame::default()),Route::Live(value) if value==first));
+        assert!(queue.drain().is_empty());
+        assert!(matches!(frame(&mut h,&mut router,motion(b),PointerFrame::default()),Route::Live(value) if value!=first));
+        assert_eq!(queue.drain().len(), 1);
+        router.cancel().unwrap();
+        assert_eq!(queue.drain().len(), 1);
+    }
+    turn.set(false);
+
+    // One-frame click followed by motion onto two overlapping marks. The
+    // reverse order also matters: a click on the marks must still open them.
+    overlap.set(true);
+    let away = point + vec2(0., 60.);
+    for (down, after, pick) in [(away, point, false), (point, away, true)] {
+        let (mut h, mut router) = ready();
+        frame(&mut h, &mut router, motion(down), PointerFrame::default());
+        let mut events = pointer(down, true);
+        events.extend(pointer(down, false));
+        events.extend(motion(after));
+        let route = frame(&mut h, &mut router, events, PointerFrame::default());
+        if pick {
+            assert!(matches!(route,Route::Choose(list) if list.marks.len()==2));
+        } else {
+            assert!(matches!(route, Route::Pass));
+        }
+        assert!(queue.drain().is_empty());
+    }
+    overlap.set(false);
+
+    for blocked in 0..4 {
+        let (mut h, mut router) = ready();
+        frame(&mut h, &mut router, motion(point), PointerFrame::default());
+        let mut events = pointer(point, true);
+        match blocked {
+            0 => h.app.viewport.host_confirm = Some(Rect::from_center_size(point, vec2(60.0, 40.0))),
+            1 => h.app.viewport.context_menu = Some(point),
+            2 => events.extend(crate::test_support::key(egui::Key::Escape)),
+            _ => router = Router::new(view, crate::view_windows::focused_view(&h.app).wrapping_add(1)),
+        }
+        assert!(matches!(frame(&mut h, &mut router, events, PointerFrame::default()), Route::Pass));
+        frame(&mut h, &mut router, motion(destination), PointerFrame::default());
+        assert!(queue.drain().is_empty());
+    }
+
+    for active in [false, true] {
+        let (mut h, mut router) = ready();
+        frame(&mut h, &mut router, motion(point), PointerFrame::default());
+        frame(&mut h, &mut router, pointer(point, true), PointerFrame::default());
+        if active {
+            frame(&mut h, &mut router, motion(destination), PointerFrame::default());
+            assert_eq!(queue.drain().len(), 2);
+        }
+        assert!(matches!(frame(&mut h, &mut router, vec![], PointerFrame { lost: true, ..Default::default() }), Route::Cancelled));
+        assert!(router.drag().is_none());
+        let tail = queue.drain();
+        if active {
+            assert_eq!(tail.len(), 1);
+            assert_eq!(tail[0].intent.phase, solidcraft_ui_intent::Phase::Cancel);
+        } else {
+            assert!(tail.is_empty());
+        }
+    }
+
+    // Egui may report a drag immediately when the press and departure
+    // arrive together. The host must open its queue before Begin.
+    {
+        let (mut h, mut router) = ready();
+        frame(&mut h, &mut router, motion(point), PointerFrame::default());
+        let mut events = pointer(point, true);
+        events.push(Event::PointerMoved(rect.right_center() + egui::vec2(30., 0.)));
+        assert!(matches!(frame(&mut h, &mut router, events, PointerFrame::default()), Route::Pending));
+        assert!(queue.drain().is_empty());
+        assert_eq!(router.pending_key(), Some(key));
+        assert!(matches!(frame(&mut h, &mut router, motion(destination), PointerFrame::default()), Route::Live(Candidate::Span(n)) if n == 18.0));
+        assert_eq!(queue.drain().len(), 2);
+        router.cancel().unwrap();
+        assert_eq!(queue.drain().len(), 1);
+    }
+    let stream = |event| PointerFrame { events: vec![event], ..Default::default() };
+    let tip = |phase| {
+        stream(PointerEvent { buttons: u16::from(phase == Phase::Down), button: Some(0), ..PointerEvent::new(Source::Pen, 1, phase, point, 0.0) })
+    };
+    let (mut h, mut router) = ready();
+    h.app.preferences.pencil_mode = true;
+    frame(&mut h, &mut router, motion(point), PointerFrame::default());
+    frame(&mut h, &mut router, pointer(point, true), tip(Phase::Down));
+    assert!(matches!(frame(&mut h,&mut router,pointer(point,false),tip(Phase::Up)),Route::Exact(k) if k==*key));
+    assert!(queue.drain().is_empty());
+
+    // A pen and a palm may both be primary on the same frame.
+    for palm_first in [false, true] {
+        let (mut h, mut router) = ready();
+        h.app.preferences.pencil_mode = true;
+        frame(&mut h, &mut router, motion(point), PointerFrame::default());
+        let mut down = tip(Phase::Down);
+        down.events.push(PointerEvent::new(Source::Touch, 7, Phase::Down, destination, 0.0));
+        if palm_first {
+            down.events.reverse();
+        }
+        assert!(matches!(frame(&mut h, &mut router, pointer(point, true), down), Route::Pending));
+        assert!(matches!(frame(&mut h, &mut router, pointer(point, false), tip(Phase::Up)), Route::Exact(k) if k == *key));
+        assert!(queue.drain().is_empty());
+    }
+
+    // A touch pointer may precede its touch stream. In Pencil mode wait
+    // for the filtered tap. While the pen is down even that tap is suppressed.
+    let tokens = solidcraft_theme::Tokens::get();
+    let coarse_only = point + vec2(0., (tokens.space_10 + tokens.space_24) * 0.5);
+    let (mut h, mut router) = ready();
+    h.app.preferences.pencil_mode = true;
+    frame(&mut h, &mut router, motion(coarse_only), PointerFrame::default());
+    let mut click = pointer(coarse_only, true);
+    click.extend(pointer(coarse_only, false));
+    assert!(matches!(frame(&mut h, &mut router, click, PointerFrame::default()), Route::Pass));
+    for (pen, finger) in [(false, point), (false, coarse_only), (true, destination)] {
+        let (mut h, mut router) = ready();
+        h.app.preferences.pencil_mode = true;
+        frame(&mut h, &mut router, motion(point), PointerFrame::default());
+        if pen {
+            frame(&mut h, &mut router, pointer(point, true), tip(Phase::Down));
+        }
+        let touch = |phase| Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(7), phase, pos: finger, force: None };
+        let down = stream(PointerEvent::new(Source::Touch, 7, Phase::Down, finger, 0.0));
+        frame(&mut h, &mut router, pointer(finger, true), down);
+        frame(&mut h, &mut router, vec![touch(TouchPhase::Start)], PointerFrame::default());
+        assert!(router.drag().is_none());
+        assert!(queue.drain().is_empty());
+        let up = stream(PointerEvent::new(Source::Touch, 7, Phase::Up, finger, 0.1));
+        let end = frame(&mut h, &mut router, vec![touch(TouchPhase::End)], up);
+        if pen {
+            assert!(!matches!(end, Route::Exact(_) | Route::Choose(_)));
+        } else {
+            assert!(matches!(end,Route::Exact(k) if k==*key));
+        }
+        assert!(queue.drain().is_empty());
+    }
+}

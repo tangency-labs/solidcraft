@@ -21,6 +21,10 @@
 use solidcraft_engine::geom::prelude::*;
 use std::sync::Arc;
 
+use cad_geom::{
+    det,
+    displacement::{Sample, Turn as Winding},
+};
 use cad_values::Vec3;
 use egui::Pos2;
 use serde_json::json;
@@ -45,7 +49,8 @@ pub struct Turn {
     pointer: f64,
     /// How far the pointer has gone round the ring, unwrapped, and how far the part has turned
     /// (the pointer's way with the sticky angles).
-    swept: f64,
+    winding: Winding,
+    proj: Proj,
     turned: f64,
     /// What Escape goes back to (`edit.checkpoint`).
     checkpoint: Option<u64>,
@@ -116,6 +121,13 @@ fn view_axis(proj: &Proj, at: Vec3) -> Option<Vec3> {
     solidcraft_viewport::nearest_axis(dir)
 }
 
+// Map the projected grip onto a canonical circle. The same turn
+// accumulator handles free occurrences and declared angular drags.
+fn sample(angle: f64) -> Sample {
+    let (s, c) = det::sin_cos(angle);
+    Sample::Point([c, s, 0.])
+}
+
 /// Begin turning the part under `a`, about its grabbed face's axis when `about_face`. True when
 /// the press is on a part that turns; a part that can't is left to `occurrence_drag::refuse`.
 pub fn start(app: &mut SolveApp, proj: &Proj, a: Pos2, about_face: bool) -> bool {
@@ -129,16 +141,30 @@ pub fn start(app: &mut SolveApp, proj: &Proj, a: Pos2, about_face: bool) -> bool
         return false;
     };
     let Some(grip) = crate::place_gizmo::ring_angle(proj, a, pivot, axis, 0.0) else { return false };
+    let Some(winding) = Winding::new([0.; 3], [0., 0., 1.], sample(grip)) else { return false };
     let checkpoint = app.session.execute("edit.checkpoint", &json!({})).ok().and_then(|r| r["checkpoint"].as_u64());
     let document = app.session.document_id.clone();
     let ghost = Arc::new(crate::occurrence_drag::moving_bodies(app, &path, &group));
-    app.viewport.occurrence_turn =
-        Some(Turn { path, pivot, axis, grip, pointer: grip, swept: 0.0, turned: 0.0, checkpoint, step: None, document, ghost, spent: false });
+    app.viewport.occurrence_turn = Some(Turn {
+        path,
+        pivot,
+        axis,
+        grip,
+        pointer: grip,
+        winding,
+        proj: *proj,
+        turned: 0.0,
+        checkpoint,
+        step: None,
+        document,
+        ghost,
+        spent: false,
+    });
     true
 }
 
 /// Turn the part as far round the ring as the pointer at `p` has gone.
-pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
+pub fn to(app: &mut SolveApp, _proj: &Proj, p: Pos2) {
     let Some(t) = app.viewport.occurrence_turn.clone().filter(|t| !t.spent) else { return };
     // Another document came up without `leave`, Assemble mode ended, or undo took the turn's
     // step mid-turn: the turn stops where it is.
@@ -149,10 +175,8 @@ pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
         stop(app);
         return;
     }
-    let Some(now) = crate::place_gizmo::ring_angle(proj, p, t.pivot, t.axis, t.pointer) else { return };
-    // The way round since last frame, the short way, so a full turn and more keeps counting.
-    let step = (now - t.pointer + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
-    let swept = t.swept + step;
+    let Some(now) = crate::place_gizmo::ring_angle(&t.proj, p, t.pivot, t.axis, t.pointer) else { return };
+    let Some((winding, swept)) = t.winding.advance(sample(now)) else { return };
     let target = crate::gizmo::sticky_angle(swept);
     let by = target - t.turned;
     let (pivot, axis) = (t.pivot, t.axis);
@@ -169,7 +193,7 @@ pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
     }
     if let Some(t) = app.viewport.occurrence_turn.as_mut() {
         t.pointer = now;
-        t.swept = swept;
+        t.winding = winding;
         t.turned = turned;
         t.step = undo;
     }

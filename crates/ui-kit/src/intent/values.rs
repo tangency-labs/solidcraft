@@ -21,7 +21,7 @@ fn reversed_bounds(ty: &ValueType) -> bool {
     }
 }
 
-fn display(value: &ValueData) -> String {
+pub(super) fn display(value: &ValueData) -> String {
     match value {
         ValueData::Number(x) | ValueData::Length(x) => x.to_string(),
         ValueData::Angle(x) => x.to_degrees().to_string(),
@@ -129,6 +129,11 @@ impl Presenter<'_> {
             edit.original = Some(v.value.clone());
             edit.editor = Default::default();
             edit.revision = v.revision;
+            // A refreshed manipulation fallback starts a new attempt.
+            // Live buffers and removed fields retain their original revision.
+            if let Some(attempt) = self.state.attempts.get_mut(&node.id) {
+                *attempt = v.revision;
+            }
         }
         edit.editor.clone().store(ui.ctx(), id);
         if !was_focused

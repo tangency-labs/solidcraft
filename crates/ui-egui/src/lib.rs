@@ -79,6 +79,7 @@ pub mod dialogs;
 pub mod dialogs_align;
 pub mod dialogs_appearance;
 pub mod dialogs_assembly;
+pub(crate) use dialogs_assembly::joint_session;
 pub mod dialogs_capture;
 pub mod dialogs_cell_grid;
 pub mod dialogs_combine;
@@ -293,9 +294,11 @@ mod extrude_auto_to_object_tests;
 #[cfg(test)]
 mod extrude_edit_tests;
 mod extrude_face_snap;
+mod extrude_fields;
 #[cfg(test)]
 mod extrude_new_sketch_tests;
 mod extrude_preview;
+mod extrude_session;
 mod file_kind_start;
 mod file_load;
 mod file_picker;
@@ -305,6 +308,7 @@ mod history_off_thread_tests;
 #[cfg(test)]
 mod insert_design_ahead_tests;
 mod move_preview;
+mod move_session;
 pub use file_load::running_summary as file_load_running_summary;
 pub use file_picker::{FilePickerFuture, FilesPickerFuture, OpenFilter};
 #[cfg(test)]
@@ -559,6 +563,7 @@ mod view_windows_tests;
 pub mod viewport;
 mod viewport_details;
 mod viewport_layout;
+pub mod viewport_manipulation;
 mod viewport_status;
 mod viewport_status_fixture;
 mod weld_figures;
@@ -1073,6 +1078,9 @@ pub struct SolveApp {
     pub(crate) ink_diameter: f64,
     pub(crate) ink_sketches: std::collections::BTreeMap<u64, u64>,
     pub dialog: Option<dialogs::Dialog>,
+    pub(crate) extrude_session: extrude_session::State,
+    pub(crate) move_session: move_session::State,
+    pub(crate) joint_session: joint_session::State,
     /// The joint dialogs' picked and hovered snaps ([`dialogs_assembly::picked_snap`]).
     pub(crate) snaps: dialogs_assembly::SnapMemo,
     /// Each command dialog's options and values as last applied (this session only).
@@ -1633,6 +1641,9 @@ impl SolveApp {
             ink_diameter: solidcraft_engine::sketch::DEFAULT_INK_DIAMETER,
             ink_sketches: Default::default(),
             dialog: None,
+            extrude_session: Default::default(),
+            move_session: Default::default(),
+            joint_session: Default::default(),
             snaps: Default::default(),
             remembered_commands: Vec::new(),
             last_fillet_radius: String::new(),

@@ -7071,3 +7071,222 @@ fn intended_pairs_stay_in_the_pair_choice_beside_many_clashes() {
         "the intended pair is offered"
     );
 }
+
+/// A rest edit goes through the dialog and its single existing command.
+/// The joint's travel value is independent of the neutral angle.
+#[test]
+fn joint_rest_tilted_hinge_round_trips_and_cancels_without_driving() {
+    use crate::joint_session as rest;
+    use solidcraft_ui_intent::{
+        NodeId, NodeKind,
+        manipulation::{Candidate, Capture, Edit, Frame, ManipulationSet, Motion},
+    };
+    for reverse in [false, true] {
+        let mut app = two_boxes();
+        let origin = |name: &str| json!({"occurrence":name,"point":[0,0,5],"z":[1,2,3]});
+        let (a, b) = if reverse { (origin("B"), origin("A")) } else { (origin("A"), origin("B")) };
+        let id = app
+            .run(
+                "joint.create",
+                json!({"type":"revolute","a":a,"b":b,"flip":reverse,"offset":"5 mm","offset_x":"2 mm","offset_y":"-3 mm","angle":"30 deg"}),
+            )
+            .unwrap()["joint"]
+            .as_u64()
+            .unwrap();
+        app.dialog = edit_joint(&app, id);
+        let before = app.session.doc.clone();
+        let current = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
+        let (epoch, node, zero) = rest::offsets(&app).unwrap();
+        assert_eq!(zero.len(), 1);
+        let NodeKind::Canvas { data, fallback, .. } = &node.kind else { panic!() };
+        let set = ManipulationSet::decode_canvas(&node.id, data, fallback).unwrap();
+        assert_eq!(set.operations.len(), 4);
+        assert!(set.operations.iter().all(|op| matches!(op.datum.frame, Frame::Joint(_))));
+        let Motion::Span { direction, .. } = set.operations.iter().find(|op| op.id.as_str() == "tool/rest_z").unwrap().motion else { panic!() };
+        let normal = Vec3::from(direction);
+        assert!(normal.x.abs() > 0.1 && normal.y.abs() > 0.1 && normal.z.abs() > 0.1);
+        let operation = NodeId::new("tool/rest_z").unwrap();
+        let capture = Capture { id: 1, revision: 0 };
+        rest::open(&mut app, &node).unwrap();
+        let post = |app: &SolveApp, edit: Edit| rest::sink(app).post(edit.intent(epoch.clone(), node.id.clone()).unwrap()).unwrap();
+        post(&app, Edit::Begin { operation, capture });
+        post(&app, Edit::Update { capture, sequence: 1, value: Candidate::Span(-7.) });
+        rest::flush(&mut app).unwrap();
+        let d = app.dialog.as_ref().unwrap();
+        assert!(!rest::can_apply(&app, d));
+        let changed = apply_commands(&app, d).unwrap();
+        assert_eq!(changed[0].0, "joint.edit");
+        assert_eq!(changed[0].1["offset"], "-7 mm");
+        assert!(changed[0].1.get("values").is_none());
+        rest::cancel(&mut app);
+        let d = app.dialog.as_ref().unwrap();
+        assert!(rest::can_apply(&app, d));
+        assert_eq!(apply_commands(&app, d).unwrap(), current);
+        assert_eq!(app.session.doc, before);
+        // Change just the displayed X on the oblique plane, then reopen
+        // through the ordinary command. Y and Z must stay where they were.
+        let Kind::Assembly(Asm::Joint(f)) = &d.kind else { panic!() };
+        let eval = |app: &SolveApp, s: &str| crate::length_input::eval(&app.session.doc, s, ValueKind::Length).unwrap();
+        let y = eval(&app, &f.offset[1]);
+        let (epoch, node, _) = rest::offsets(&app).unwrap();
+        let NodeKind::Canvas { fallback, .. } = &node.kind else { panic!() };
+        let NodeKind::Group { children, .. } = &fallback.kind else { panic!() };
+        let NodeKind::Value(v) = &children[0].kind else { panic!() };
+        let capture = Capture { id: 2, revision: v.revision };
+        rest::open(&mut app, &node).unwrap();
+        let sink = rest::sink(&app);
+        for edit in [
+            Edit::Begin { operation: NodeId::new("tool/rest_x").unwrap(), capture },
+            Edit::Commit { capture, sequence: 1, value: Candidate::Span(-12.) },
+        ] {
+            sink.post(edit.intent(epoch.clone(), node.id.clone()).unwrap()).unwrap();
+        }
+        rest::flush(&mut app).unwrap();
+        let d = app.dialog.take().unwrap();
+        assert!(rest::can_apply(&app, &d));
+        let prior = app.session.doc.assembly.joints[0].clone();
+        let undo = app.session.undo.len();
+        for (command, payload) in apply_commands(&app, &d).unwrap() {
+            app.run(&command, payload).unwrap();
+        }
+        assert_eq!(app.session.undo.len(), undo + 1);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(app.session.doc.assembly.joints[0], prior);
+        app.run("edit.redo", json!({})).unwrap();
+        let reopened = edit_joint(&app, id).unwrap();
+        let Kind::Assembly(Asm::Joint(f)) = &reopened.kind else { panic!() };
+        assert!((eval(&app, &f.offset[0]) + 12.).abs() < 1e-7);
+        assert!((eval(&app, &f.offset[1]) - y).abs() < 1e-7);
+        assert!((eval(&app, &f.offset[2]) - 5.).abs() < 1e-7);
+        let unchanged = apply_commands(&app, &reopened).unwrap();
+        assert!(unchanged[0].1.get("offset_x").is_none() && unchanged[0].1.get("offset_y").is_none());
+        let saved = app.session.doc.assembly.joints[0].clone();
+        app.dialog = None;
+        app.run("joint.drive", json!({"joint":id,"values":["20 deg"]})).unwrap();
+        let now = &app.session.doc.assembly.joints[0];
+        assert_eq!((now.offset_xy, now.offset, now.angle), (saved.offset_xy, saved.offset, saved.angle));
+    }
+}
+
+#[test]
+fn joint_rest_reverse_uses_the_same_support_through_a_rigid_joint() {
+    use solidcraft_ui_intent::{
+        NodeKind,
+        manipulation::{ManipulationSet, Motion},
+    };
+    let placement = |indirect| {
+        let mut app = two_boxes();
+        let held = if indirect {
+            app.run("component.create", json!({"name":"C","grounded":false})).unwrap();
+            app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[60,0,0]})).unwrap();
+            app.run("component.activate", json!({"component":"root"})).unwrap();
+            app.run("joint.as_built", json!({"type":"rigid","a":"A:1","b":"C:1"})).unwrap();
+            "C"
+        } else {
+            "A"
+        };
+        let origin = |name| json!({"occurrence":name,"point":[0,0,5],"z":[0,0,1]});
+        let id = app
+            .run("joint.create", json!({"type":"revolute","a":origin("B"),"b":origin(held),"offset":"3 mm","angle":"20 deg","flip":true}))
+            .unwrap()["joint"]
+            .as_u64()
+            .unwrap();
+        app.dialog = edit_joint(&app, id);
+        let (_, node, _) = crate::joint_session::offsets(&app).unwrap();
+        let NodeKind::Canvas { data, fallback, .. } = &node.kind else { panic!() };
+        let set = ManipulationSet::decode_canvas(&node.id, data, fallback).unwrap();
+        let z = set.operations.iter().find(|op| op.id.as_str() == "tool/rest_z").unwrap();
+        let angle = set.operations.iter().find(|op| op.id.as_str() == "tool/rest_angle").unwrap();
+        let Motion::Span { direction, .. } = z.motion else { panic!() };
+        let Motion::Turn { axis, .. } = angle.motion else { panic!() };
+        (direction, axis, angle.datum.origin_mm)
+    };
+    let direct = placement(false);
+    assert!(direct.0[2] < -0.99);
+    assert_eq!(direct, placement(true));
+}
+
+#[test]
+fn joint_rest_replacing_a_grounded_support_enables_the_free_side() {
+    let mut app = two_boxes();
+    app.start("joint.create");
+    let mut d = app.dialog.take().unwrap();
+    for p in [Vec3::new(10., 10., 10.), Vec3::new(40., 10., 0.)] {
+        d.pick(&app.session, face_sel(&app.session, p).unwrap());
+    }
+    crate::dialogs::run_dialog(&mut app, &d).unwrap();
+    let id = app.session.doc.assembly.joints[0].id;
+    app.run("occurrence.ground", json!({"occurrence":"B:1","grounded":true})).unwrap();
+    app.run("component.create", json!({"name":"C","grounded":false})).unwrap();
+    app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[80,0,0]})).unwrap();
+    app.run("component.activate", json!({"component":"root"})).unwrap();
+    app.dialog = edit_joint(&app, id);
+    assert!(crate::joint_session::offsets(&app).is_none());
+    let d = app.dialog.as_mut().unwrap();
+    d.active = 1;
+    d.pick(&app.session, face_sel(&app.session, Vec3::new(90., 10., 0.)).unwrap());
+    assert!(crate::joint_session::offsets(&app).is_some());
+}
+
+#[test]
+fn joint_rest_unrelated_revision_restores_only_the_live_field() {
+    use crate::joint_session as rest;
+    use solidcraft_ui_intent::{
+        NodeId,
+        manipulation::{Candidate, Capture, Edit},
+    };
+    let mut app = two_boxes();
+    let at = |name| json!({"occurrence":name,"point":[0,0,5]});
+    let id =
+        app.run("joint.create", json!({"type":"revolute","a":at("A"),"b":at("B"),"offset":"3 mm","flip":true})).unwrap()["joint"].as_u64().unwrap();
+    app.dialog = edit_joint(&app, id);
+    let initial = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
+    let (epoch, node, _) = rest::offsets(&app).unwrap();
+    rest::open(&mut app, &node).unwrap();
+    let capture = Capture { id: 1, revision: 0 };
+    for edit in
+        [Edit::Begin { operation: NodeId::new("tool/rest_z").unwrap(), capture }, Edit::Update { capture, sequence: 1, value: Candidate::Span(-7.) }]
+    {
+        rest::sink(&app).post(edit.intent(epoch.clone(), node.id.clone()).unwrap()).unwrap();
+    }
+    rest::flush(&mut app).unwrap();
+    assert_ne!(apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap(), initial);
+    app.session.execute("parameters.add", &json!({"name":"gap","expression":"2 mm"})).unwrap();
+    assert!(rest::instance(&app).is_none());
+    rest::cancel(&mut app);
+    let d = app.dialog.as_ref().unwrap();
+    assert!(rest::can_apply(&app, d));
+    assert_eq!(apply_commands(&app, d).unwrap(), initial);
+}
+
+#[test]
+fn joint_rest_create_skips_linked_offsets_and_grounded_or_derived_poses() {
+    use crate::joint_session as rest;
+    use solidcraft_ui_intent::{NodeKind, manipulation::ManipulationSet};
+    let mut app = two_boxes();
+    app.run("parameters.add", json!({"name":"gap","expression":"4 mm"})).unwrap();
+    app.start("joint.create");
+    let d = app.dialog.as_mut().unwrap();
+    for at in [Vec3::new(10., 10., 10.), Vec3::new(40., 10., 0.)] {
+        d.pick(&app.session, face_sel(&app.session, at).unwrap());
+    }
+    let Kind::Assembly(Asm::Joint(f)) = &mut d.kind else { panic!() };
+    f.offset[2] = "gap".into();
+    let (_, node, _) = rest::offsets(&app).unwrap();
+    let NodeKind::Canvas { data, fallback, .. } = &node.kind else { panic!() };
+    let set = ManipulationSet::decode_canvas(&node.id, data, fallback).unwrap();
+    assert!(set.operations.iter().any(|op| op.id.as_str() == "tool/rest_x"));
+    assert!(!set.operations.iter().any(|op| op.id.as_str() == "tool/rest_z"));
+    let mut d = app.dialog.take().unwrap();
+    let Kind::Assembly(Asm::Joint(f)) = &mut d.kind else { panic!() };
+    assert_eq!(f.offset[2], "gap");
+    f.keep_in_place = true;
+    app.dialog = Some(d);
+    assert!(rest::offsets(&app).is_none());
+    let mut d = app.dialog.take().unwrap();
+    let Kind::Assembly(Asm::Joint(f)) = &mut d.kind else { panic!() };
+    f.keep_in_place = false;
+    app.run("occurrence.ground", json!({"occurrence":"B:1","grounded":true})).unwrap();
+    app.dialog = Some(d);
+    assert!(rest::instance(&app).is_none());
+}
