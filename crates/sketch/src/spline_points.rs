@@ -237,7 +237,9 @@ impl Sketch {
                 self.curves.iter().enumerate().filter(|(_, c)| own(c) && c.kind.uses(h) && c.kind.uses(p)).map(|(i, _)| i).collect();
             self.drop_curves(&lines);
         }
-        self.drop_curves(&sides);
+        if !sides.is_empty() {
+            self.drop_curves(&sides);
+        }
         if let Some((a, b, name)) = across {
             let line = self.add_line_pts(a, b, Some(&name))?;
             if let Some(side) = self.curves.get_mut(line) {
