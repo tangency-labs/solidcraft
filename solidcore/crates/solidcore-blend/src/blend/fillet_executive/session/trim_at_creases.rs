@@ -1845,7 +1845,15 @@ impl SessionObjects<'_> {
                             }
                             None => false,
                         };
-                        continued = surface.exact && !rot_grew;
+                        // If even the near-end corners extend a partial surface of revolution
+                        // past its angular span, fall back to main's all-corners continuation
+                        // rather than introducing a new refusal.
+                        let surface = if rot_grew && corners.len() != all_corners.len() {
+                            continued_surface(k, target, end_face, &all_corners, solver_tol)?
+                        } else {
+                            surface
+                        };
+                        continued = surface.exact;
                         surface.surface
                     }
                 };
@@ -3914,8 +3922,8 @@ fn partial_revolution_rot_dir(surface: &Surface) -> Option<usize> {
 
 /// Whether `continued` extends strictly past `base` along parameter direction `dir` (`0 = u`,
 /// `1 = v`). For a partial surface of revolution end face, growing the rotational direction means
-/// even the near-end fillet runs past the end face's angular boundary onto a neighbouring face,
-/// so the continued surface does not bound the fillet there.
+/// even the near-end fillet runs past the end face's angular boundary, so the open-end
+/// continuation falls back to using all corners as on `main`.
 fn domain_grew_along(
     base: crate::geom::extent2d::Extent2d,
     continued: crate::geom::extent2d::Extent2d,
