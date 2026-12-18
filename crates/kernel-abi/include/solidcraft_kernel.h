@@ -148,6 +148,8 @@ typedef struct {
                              uint8_t (*pred)(void *ctx, const uint8_t *args, size_t args_len), void *pred_ctx, SckBytes *out, SckBytes *err);
     /* the host could not read the last CBOR answer of a call on this thread: release the handles it handed out */
     void (*abandon_handed)(void);
+    /* the library's own profiler: what 1 start afresh, 0 stop, 2 its table as UTF-8 text in out */
+    void (*profile)(uint32_t what, SckBytes *out);
 } SckKernelV1;
 
 typedef const SckKernelV1 *(*SckEntryFn)(uint32_t host_major, uint32_t host_minor, const SckHost *host);

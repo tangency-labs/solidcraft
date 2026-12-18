@@ -235,6 +235,21 @@ impl DylibKernel {
         unsafe { (self.t().ping)() == status::OK }
     }
 
+    /// Starts (afresh) or stops the library's own profiler.
+    pub fn set_profiling(&self, on: bool) {
+        // SAFETY: the table's function; a null out for these two.
+        unsafe { (self.t().profile)(u32::from(on), std::ptr::null_mut()) };
+    }
+
+    /// The library's own profile since [`DylibKernel::set_profiling`] started it, as a table.
+    #[must_use]
+    pub fn profile_table(&self) -> String {
+        let mut out = SckBytes::EMPTY;
+        // SAFETY: the table's function with a writable out.
+        unsafe { (self.t().profile)(2, &raw mut out) };
+        String::from_utf8_lossy(&take_bytes(&self.lib, out)).into_owned()
+    }
+
     /// The path the library was loaded from.
     pub fn path(&self) -> &Path {
         &self.lib.path

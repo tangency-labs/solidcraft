@@ -332,10 +332,45 @@ fn load_kernel_libraries(extra: &[String]) {
     }
     for k in loaded {
         let at = k.path().display().to_string();
+        // A profile asked for before the library loaded records inside it too.
+        if solidcraft_engine::profile::enabled() {
+            k.set_profiling(true);
+        }
+        LOADED_LIBRARIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(k.clone());
         if let Err(e) = register_kernel(std::sync::Arc::new(k)) {
             log::error!("kernel library {at}: {e}");
         }
     }
+}
+
+/// The kernel libraries this program loaded, for their profiles ([`kernel_library_profiles`]).
+#[cfg(feature = "kernel-dylib")]
+static LOADED_LIBRARIES: std::sync::Mutex<Vec<solidcraft_kernel_dylib::DylibKernel>> = std::sync::Mutex::new(Vec::new());
+
+/// Starts or stops the profilers of the kernel libraries loaded, with the program's own.
+pub(crate) fn kernel_library_profiling(on: bool) {
+    #[cfg(feature = "kernel-dylib")]
+    for k in LOADED_LIBRARIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter() {
+        k.set_profiling(on);
+    }
+    #[cfg(not(feature = "kernel-dylib"))]
+    let _ = on;
+}
+
+/// Each loaded kernel library's own profile, with its name: the time inside the library, which
+/// the program's profiler does not see.
+pub(crate) fn kernel_library_profiles() -> Vec<(String, String)> {
+    #[cfg(feature = "kernel-dylib")]
+    {
+        LOADED_LIBRARIES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|k| (k.path().display().to_string(), k.profile_table()))
+            .collect()
+    }
+    #[cfg(not(feature = "kernel-dylib"))]
+    Vec::new()
 }
 
 /// The build without `kernel-dylib` loads no kernel library.

@@ -163,6 +163,7 @@ fn table(name: &'static str, version: &'static str, build: &'static str) -> SckK
         curve_eval,
         kernel_call,
         abandon_handed,
+        profile,
     }
 }
 
@@ -1818,4 +1819,18 @@ unsafe extern "C" fn curve_eval(obj: *const SckObj, t: f64, tangent: u8, out: *m
         put(out, some(at)?);
         Ok(())
     })
+}
+
+/// The library's profiler ([`SckKernelV1::profile`]): its spans, which the host's profiler does not
+/// see, as a table the host prints beside its own.
+unsafe extern "C" fn profile(what: u32, out: *mut SckBytes) {
+    let _ = catch_unwind(AssertUnwindSafe(|| match what {
+        1 => {
+            solidcraft_profile::reset();
+            solidcraft_profile::set_enabled(true);
+        }
+        0 => solidcraft_profile::set_enabled(false),
+        2 => put(out, bytes_out(solidcraft_profile::report().table(30).into_bytes())),
+        _ => {}
+    }));
 }

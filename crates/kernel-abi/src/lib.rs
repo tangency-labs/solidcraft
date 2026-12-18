@@ -579,6 +579,9 @@ pub struct SckKernelV1 {
     /// The host could not read the last CBOR answer of a call on this thread: the bodies and
     /// objects that answer handed out are released, so none leaks.
     pub abandon_handed: unsafe extern "C" fn(),
+    /// The library's own profiler, so a host's profile shows the time inside the library: `what`
+    /// 1 starts it afresh, 0 stops it, 2 writes its table (UTF-8 text) to `out`.
+    pub profile: unsafe extern "C" fn(what: u32, out: *mut SckBytes),
 }
 
 // The table is read-only static data: its pointers are to static strings and functions.

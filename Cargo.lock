@@ -7314,6 +7314,7 @@ dependencies = [
  "serde_bytes",
  "solidcraft-kernel-abi",
  "solidcraft-kernel-api",
+ "solidcraft-profile",
 ]
 
 [[package]]

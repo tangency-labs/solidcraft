@@ -21,3 +21,5 @@ log = { workspace = true }
 serde = { workspace = true }
 ciborium = { workspace = true }
 serde_bytes = { workspace = true }
+# The library's own profiler, compiled in so a host's profile can show the time inside it.
+solidcraft-profile = { workspace = true, features = ["enabled"] }
