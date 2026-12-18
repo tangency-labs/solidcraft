@@ -96,7 +96,8 @@ fn a_loft_along_a_3d_line_or_arc_centerline_builds_as_along_the_same_curve_in_2d
 
     let h = 20.0 * std::f64::consts::FRAC_1_SQRT_2;
     run(&mut s, "sketch.create3d", json!({"name": "Arc3"}));
-    let arc = run(&mut s, "sketch.arc3d", json!({"start": [20, 0, 0], "through": [h, h, 0], "end": [0, 20, 0]}))["curves"][0].as_str().unwrap().to_string();
+    let arc =
+        run(&mut s, "sketch.arc3d", json!({"start": [20, 0, 0], "through": [h, h, 0], "end": [0, 20, 0]}))["curves"][0].as_str().unwrap().to_string();
     run(&mut s, "sketch.finish", json!({}));
     loft(&mut s, ["Start", "End"], "Elbow3", json!({"centerline": {"sketch": "Arc3", "curves": [arc]}})).unwrap();
     let want = 250.0 * PI * PI;
