@@ -429,6 +429,25 @@ fn a_hole_at_a_slant_warns_that_the_sheet_cuts_its_shadow() {
     let w = drill(15.0);
     assert!(w.contains("not square to the sheet") && w.contains("cut square through its thickness"), "{w:?}");
     assert!(drill(30.0).contains("not square to the sheet"));
+    assert_eq!(w.matches("not square to the sheet").count(), 1, "one warning for one cut: {w:?}");
+}
+
+/// A slanted hole's warning belongs to its own feature: a square hole cut after it, in the same
+/// sheet, says nothing, and a second slanted one warns once on its own.
+#[test]
+fn a_slanted_holes_warning_stays_with_its_own_feature() {
+    let mut s = plate();
+    let tilt = 20f64.to_radians();
+    let axis = [tilt.det_sin(), 0.0, tilt.det_cos()];
+    let slanted =
+        |x: f64| json!({"radius": 4.0, "height": 20, "base": [x - 10.0 * axis[0], 30.0, 1.0 - 10.0 * axis[2]], "axis": axis, "operation": "cut"});
+    let first = warning(&run(&mut s, "solid.cylinder", slanted(25.0)));
+    assert_eq!(first.matches("not square to the sheet").count(), 1, "{first:?}");
+    let square =
+        warning(&run(&mut s, "solid.cylinder", json!({"radius": 4.0, "height": 20, "base": [50, 30, -9], "axis": [0, 0, 1], "operation": "cut"})));
+    assert_eq!(square, "", "a square hole after a slanted one is silent");
+    let second = warning(&run(&mut s, "solid.cylinder", slanted(75.0)));
+    assert_eq!(second.matches("not square to the sheet").count(), 1, "{second:?}");
 }
 
 /// The same slanted hole in a plate 1500 long: the shadow reads the walls in steps of a hundredth
