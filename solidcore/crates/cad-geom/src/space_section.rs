@@ -66,18 +66,25 @@ pub fn frame_section(spans: &[PathSpan]) -> Result<FramedSection, FrameRefusal> 
     }
     // A rational span of degree three or more: refused as such, before its area (which has no
     // rounding bound) is asked.
-    let rational = |s: &PathSpan| {
+    if has_rational(spans) {
+        return Err(FrameRefusal::Rational);
+    }
+    let frame = section_frame(spans).ok_or(FrameRefusal::NoArea)?;
+    section_in_frame(spans, &frame)
+}
+
+/// Whether any of `spans` is a rational span of degree three or more, which no frame takes
+/// ([`FrameRefusal::Rational`]) and whose area [`section_frame`] has no rounding bound for (it
+/// says no area): ask this first to refuse such a section by its kind.
+#[must_use]
+pub fn has_rational(spans: &[PathSpan]) -> bool {
+    spans.iter().any(|s| {
         in_space(s).is_some_and(|pieces| {
             pieces
                 .iter()
                 .any(|p| matches!(p, PathSpan::Bezier(b) if standard(b).is_none()))
         })
-    };
-    if spans.iter().any(rational) {
-        return Err(FrameRefusal::Rational);
-    }
-    let frame = section_frame(spans).ok_or(FrameRefusal::NoArea)?;
-    section_in_frame(spans, &frame)
+    })
 }
 
 /// The closed section `spans` in the given `frame` (a flat loop's own plane, say, for a loop
@@ -502,13 +509,10 @@ pub fn close_joints(segs: &mut [Seg2], within: f64) -> bool {
 
 /// The first of `segs` no longer than a joint (1e-6 mm), or of a length that is not finite: one
 /// [`close_joints`] drew together to nothing, say (a short line after a gap as long as itself).
-/// `None` when each has a length.
+/// Decided as a framed span's collapse is ([`collapses`]). `None` when each has a length.
 #[must_use]
 pub fn short_segment(segs: &[Seg2]) -> Option<usize> {
-    segs.iter().position(|s| {
-        let length = s.length();
-        !(length.is_finite() && length > JOIN)
-    })
+    segs.iter().position(collapses)
 }
 
 /// The widest gap left open between two arcs by [`close_joints`]: the gap a section's curves

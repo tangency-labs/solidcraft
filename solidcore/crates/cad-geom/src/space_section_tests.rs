@@ -10,9 +10,9 @@ use crate::path::{PathSpan, rotate_about};
 use crate::profile::Seg2Geom;
 use crate::sketch::plane_normal;
 use crate::space_section::{
-    FrameRefusal, close_joints, farthest_off, frame_section, frame_spans, one_curve_runs,
-    points_on_one_line, section_frame, section_in_frame, short_segment, span_beziers,
-    span_in_frame, span_part, span_parts, vector_area, vector_area_and_rounding,
+    FrameRefusal, close_joints, farthest_off, frame_section, frame_spans, has_rational,
+    one_curve_runs, points_on_one_line, section_frame, section_in_frame, short_segment,
+    span_beziers, span_in_frame, span_part, span_parts, vector_area, vector_area_and_rounding,
 };
 use crate::vec_geom::{Vec2Geom as _, Vec3Geom as _};
 
@@ -1184,6 +1184,53 @@ fn a_conics_weights_scaled_together_are_the_same_conic() {
             }
         }
     }
+}
+
+/// A rational span of degree three or more is told by its kind, before its area is asked: a
+/// cubic with weights 1, 2, 2, 1 closing a 10 × 10 corner is refused as `Rational` (not as no
+/// area, though its area has no rounding bound), while a conic of weight 2 and a polynomial
+/// cubic are not rational spans in this sense.
+#[test]
+fn a_rational_cubic_is_told_by_its_kind() {
+    let cubic = |w: [f64; 4]| {
+        let pts = [
+            Vec3::new(10.0, 0.0, 0.0),
+            Vec3::new(10.0, 10.0, 0.0),
+            Vec3::new(5.0, 10.0, 0.0),
+            Vec3::new(0.0, 10.0, 0.0),
+        ];
+        PathSpan::Bezier(
+            SpaceBezier::new(&[
+                HPoint::weighted(pts[0], w[0]),
+                HPoint::weighted(pts[1], w[1]),
+                HPoint::weighted(pts[2], w[2]),
+                HPoint::weighted(pts[3], w[3]),
+            ])
+            .unwrap(),
+        )
+    };
+    let closing = |c: PathSpan| {
+        [
+            line([0.0, 0.0, 0.0], [10.0, 0.0, 0.0]),
+            c,
+            line([0.0, 10.0, 0.0], [0.0, 0.0, 0.0]),
+        ]
+    };
+    let rational = closing(cubic([1.0, 2.0, 2.0, 1.0]));
+    assert!(has_rational(&rational));
+    assert_eq!(frame_section(&rational).err(), Some(FrameRefusal::Rational));
+    let plain = closing(cubic([1.0; 4]));
+    assert!(!has_rational(&plain));
+    assert!(frame_section(&plain).is_ok());
+    let conic = PathSpan::Bezier(
+        SpaceBezier::new(&[
+            HPoint::weighted(Vec3::new(10.0, 0.0, 0.0), 1.0),
+            HPoint::weighted(Vec3::new(10.0, 10.0, 0.0), 2.0),
+            HPoint::weighted(Vec3::new(0.0, 10.0, 0.0), 1.0),
+        ])
+        .unwrap(),
+    );
+    assert!(!has_rational(&closing(conic)));
 }
 
 fn xy() -> Plane {

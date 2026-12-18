@@ -2565,7 +2565,7 @@ const LOOP_JOINT: f64 = 2e-5;
 /// [`KernelError::Failed`] ("not supported yet") for a rational curve of degree 3 or more;
 /// [`KernelError::TooLarge`] past 4096 pieces.
 pub fn flat_space_region(outer: &crate::PointPath, holes: &[crate::PointPath]) -> Result<(Plane, Region2, Vec<bool>, Vec<Vec<usize>>)> {
-    use cad_geom::space_section::{FrameRefusal, close_joints, farthest_off, section_frame, section_in_frame, short_segment};
+    use cad_geom::space_section::{FrameRefusal, close_joints, farthest_off, has_rational, section_frame, section_in_frame, short_segment};
     let loops = std::iter::once(outer).chain(holes).map(crate::point_path::path_segs_by_piece).collect::<Result<Vec<_>>>()?;
     // The points reader starts each piece it reads as points (a polyline) where the piece before
     // it ends, however far apart they are: such a joint is taken only within LOOP_JOINT, as the
@@ -2603,7 +2603,8 @@ pub fn flat_space_region(outer: &crate::PointPath, holes: &[crate::PointPath]) -
         let spans = spans_of(l);
         // A hole encloses an area of its own, as the outline does (two lines there and back do
         // not).
-        if k > 0 && section_frame(&spans).is_none() {
+        // A rational curve of degree 3 or more is refused by its kind below, not as no area.
+        if k > 0 && !has_rational(&spans) && section_frame(&spans).is_none() {
             return Err(invalid("a hole of a 3D sketch loop of a loft section encloses no area"));
         }
         let off = farthest_off(&spans, &plane, FLAT_LOOP).ok_or_else(|| invalid("a 3D sketch loop of a loft section does not evaluate"))?;
