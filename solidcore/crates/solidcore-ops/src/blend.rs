@@ -94,6 +94,7 @@ use solidcore::topology::edgeuse::p1 as eu1;
 use solidcore::topology::face::p2::outer_faceuse;
 use solidcore::topology::face::p4 as face4;
 use solidcore::topology::topology_traverser::Marks;
+use solidcore::topology::Snapshot;
 use solidcore::topology::{edge, vertex, EdgeId, FaceId, VertexId};
 use solidcore::{Brep, EntityRef, Kernel, SolidError, Vec3};
 
@@ -1524,6 +1525,39 @@ fn pass_turning_seams_sound(
         },
         |r| matches!(r, Ok(Ok(_))),
     )
+}
+
+/// The split pass ([`pass_split_at_contact_crossings`]) run from the body as it was before
+/// the first pass (`saved`), the faces the sessions logged before that pass put back first:
+/// what it made, where it builds; otherwise `None`, with the body, the face log and the
+/// kernel error noted as this call found them.
+///
+/// # Errors
+///
+/// A cancelled pass's error; the body is then left as the pass left it.
+fn split_from_before(
+    k: &mut Kernel,
+    b: &mut Brep,
+    p: &Pass<'_>,
+    saved: Snapshot,
+    log_before: Option<BlendFaceLog>,
+) -> solidcore::Result<Option<Made>> {
+    let Ok(failed) = b.snapshot() else {
+        return Ok(None);
+    };
+    let log_failed = std::mem::replace(&mut k.blend_face_log, log_before);
+    let note = crate::session::note();
+    b.restore(saved);
+    match pass_split_at_contact_crossings(k, b, p) {
+        Ok(Some(Ok(split))) => Ok(Some(split)),
+        Err(e) if e.is_cancelled() => Err(e),
+        Ok(_) | Err(_) => {
+            b.restore(failed);
+            k.blend_face_log = log_failed;
+            crate::session::note_back(note);
+            Ok(None)
+        }
+    }
 }
 
 /// The pass `p`, a constant round, run again with each of its edges split where its ball's
@@ -5485,33 +5519,17 @@ fn blend_on_body_inner(
     }
     tried.end_nested(&made);
     let mut made = made?;
-    // refused so, or stopped for blends that overflow their faces (a rail that runs off its
-    // face past the seam reads as one): built again from the body as it was, each such edge
-    // split where the contact crosses the seam, each piece rolling over whole, its faces logged
-    // after those logged before the first pass; where that does not build either, the body,
-    // the face log and the kernel error noted as the first pass left them, and its refusal or
-    // overflow
-    if let (true, Some(saved), Some(log_before)) = (
-        made.is_err() && stopped.roll_overs.is_empty(),
-        before,
-        log_before,
-    ) {
-        if let Ok(failed) = b.snapshot() {
-            let log_failed = std::mem::replace(&mut k.blend_face_log, log_before);
-            let note = crate::session::note();
-            b.restore(saved);
-            match pass_split_at_contact_crossings(k, b, &p) {
-                Ok(Some(Ok(split))) => {
-                    made = Ok(split);
-                    stopped.overflow = None;
-                    stopped.coupled.clear();
-                }
-                Err(e) if e.is_cancelled() => return Err(e),
-                Ok(_) | Err(_) => {
-                    b.restore(failed);
-                    k.blend_face_log = log_failed;
-                    crate::session::note_back(note);
-                }
+    // the body as it was before the pass and the faces logged before it, for the split pass
+    // ([`split_from_before`]) where the first pass is refused, or where it stopped for blends
+    // that overflow their faces and the overflowing rounds going first do not build either
+    let mut split_from = before.zip(log_before);
+    // refused so, with no overflow to go first: built again from the body as it was, each
+    // such edge split where the contact crosses the seam
+    if made.is_err() && stopped.roll_overs.is_empty() && stopped.overflow.is_none() {
+        if let Some((saved, log)) = split_from.take() {
+            if let Some(split) = split_from_before(k, b, &p, saved, log)? {
+                made = Ok(split);
+                stopped.coupled.clear();
             }
         }
     }
@@ -5639,7 +5657,8 @@ fn blend_on_body_inner(
         let coupled = std::mem::take(&mut stopped.coupled);
         let overflowing = stopped.overflow.take().unwrap_or_default();
         let mut first_picks = vec![false; picked.len()];
-        return match crate::attempts::run_nested("ops.session.overflow_first", || {
+        let dropped_before = dropped.clone();
+        let first = match crate::attempts::run_nested("ops.session.overflow_first", || {
             overflow_first(
                 k,
                 b,
@@ -5659,14 +5678,29 @@ fn blend_on_body_inner(
             Ok(made) => {
                 *b = made;
                 spread_dropped(&first_picks, &places, &mut dropped);
-                Ok(done(k, b, expect, contract)?.map(|()| Blended {
-                    dropped,
+                done(k, b, expect, contract)?
+            }
+            Err(e) => Err(e),
+        };
+        // the overflowing rounds going first, as main builds them, do not build: the split
+        // pass from the body as it was before the first pass, its result checked as the
+        // first pass's would be; where it does not build either, their error stands
+        if let (Err(_), true, Some((saved, log))) =
+            (&first, stopped.roll_overs.is_empty(), split_from)
+        {
+            if split_from_before(k, b, &p, saved, log)?.is_some() {
+                return Ok(done(k, b, expect, contract)?.map(|()| Blended {
+                    dropped: dropped_before,
                     holes: Vec::new(),
                     made: Vec::new(),
-                }))
+                }));
             }
-            Err(e) => Ok(Err(e)),
-        };
+        }
+        return Ok(first.map(|()| Blended {
+            dropped,
+            holes: Vec::new(),
+            made: Vec::new(),
+        }));
     }
     let made = match made {
         Ok(made) => made,
