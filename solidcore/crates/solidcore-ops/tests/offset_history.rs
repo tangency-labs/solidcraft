@@ -126,7 +126,10 @@ fn a_shelled_rounded_block_s_inner_walls_are_its_faces_offsets() {
     let (_, o) = b.to_record().unwrap();
     assert_eq!(o.faces.len(), 10);
     let top = face_at(&b, &o, [w / 2.0, d / 2.0, h]);
+    let taken = solidcore::prism::shell::routes_taken();
     let hist = recorded(&b, &o, Made::Offset, || shell(&b, &o, &[top], -t)).unwrap();
+    // the prism route made it, not the general shell after it
+    assert_eq!(solidcore::prism::shell::routes_taken(), taken + 1);
     let area = |w: f64, d: f64, r: f64| w * d - (4.0 - PI) * r * r;
     let want = area(w, d, r) * h - area(w - 2.0 * t, d - 2.0 * t, r - t) * (h - t);
     assert!(

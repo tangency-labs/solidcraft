@@ -62,10 +62,26 @@ pub fn prism_shell(
     wall: f64,
 ) -> crate::Result<Option<Brep>> {
     match route(k, b, open, wall) {
-        Ok(made) => Ok(made.ok()),
+        Ok(Ok(made)) => {
+            ROUTES_TAKEN.with(|n| n.set(n.get().saturating_add(1)));
+            Ok(Some(made))
+        }
+        Ok(Err(_)) => Ok(None),
         Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => Err(e),
         Err(_) => Ok(None),
     }
+}
+
+thread_local! {
+    /// How many shells [`prism_shell`] has built on this thread ([`routes_taken`]).
+    static ROUTES_TAKEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many shells [`prism_shell`] has built on this thread: a test that the route, not the
+/// general shell after it, made a shell reads it before and after.
+#[must_use]
+pub fn routes_taken() -> usize {
+    ROUTES_TAKEN.with(std::cell::Cell::get)
 }
 
 #[cfg(test)]
