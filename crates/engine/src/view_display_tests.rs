@@ -31,6 +31,7 @@ fn sampler_keeps_style_precedence_hidden_references_text_and_disjoint_parts() {
                 height: 2.,
                 angle: 0.,
                 font: None,
+                color: None,
                 style: Default::default(),
                 exprs: Default::default(),
             },
@@ -449,6 +450,47 @@ fn a_sketch_colour_draws_the_finished_sketch_in_it() {
     let drawn = |color| sketch_lines_in_own_color(&sk, &Plane::XY, false, &determined, color, sample);
     assert!(drawn(Some(own)).iter().all(|l| l.1 == Rgb(own[0], own[1], own[2])));
     assert!(drawn(None).iter().all(|l| l.1 == colors::SKETCH_DONE));
+}
+
+/// Custom text colours apply to finished sketches, but not while the sketch is being edited.
+#[test]
+fn text_curves_use_custom_colors_only_when_finished() {
+    let mut sk = Sketch::new();
+    line(&mut sk, 0.);
+
+    let custom = [230, 92, 161];
+    let text = sk
+        .add_link(
+            LinkKind::Text,
+            LinkSource::Text {
+                text: "A".into(),
+                at: Vec2::ZERO,
+                height: 2.,
+                angle: 0.,
+                font: None,
+                color: Some(custom),
+                style: Default::default(),
+                exprs: Default::default(),
+            },
+            &[LinkGeom::Line(Vec2::new(0., 1.), Vec2::new(2., 1.))],
+        )
+        .unwrap();
+
+    let text_curve = sk.curves.iter().position(|curve| curve.link.as_deref() == Some(text.as_str())).unwrap();
+
+    let mut text_colors = vec![None; sk.curves.len()];
+    text_colors[text_curve] = Some(custom);
+
+    let determined = vec![false; sk.curves.len()];
+    let sample = |_: &Sketch, i: usize, _: &Plane| vec![vec![Vec3::new(0., i as f64, 0.), Vec3::new(2., i as f64, 0.)]];
+
+    let finished = sketch_lines_in_own_color_and_text(&sk, &Plane::XY, false, &determined, None, &text_colors, sample);
+    assert_eq!(finished[0].1, colors::SKETCH_DONE);
+    assert_eq!(finished[1].1, Rgb(custom[0], custom[1], custom[2]));
+
+    let active = sketch_lines_in_own_color_and_text(&sk, &Plane::XY, true, &determined, None, &text_colors, sample);
+    assert_eq!(active[0].1, colors::SKETCH);
+    assert_eq!(active[1].1, colors::SKETCH);
 }
 
 /// #18115: `sketch.set_color` gives a sketch a colour and takes it away; undo and redo step

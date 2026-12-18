@@ -7588,6 +7588,7 @@ dependencies = [
  "solidcraft-io",
  "solidcraft-kernel",
  "solidcraft-look",
+ "solidcraft-sketch",
  "solidcraft-space-mouse",
  "solidcraft-theme",
  "solidcraft-ui-intent",
