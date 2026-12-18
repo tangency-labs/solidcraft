@@ -86,6 +86,12 @@ fn a_slanted_cut_warning_in_a_sheet_is_translated_in_the_timeline() {
     assert!(!mixed.contains("the profile of") && !mixed.contains("is not square"), "{mixed}");
     assert!(mixed.contains("`l1`") && mixed.contains("`a2`") && mixed.contains("`Plate`") && mixed.contains("Vent"), "{mixed}");
     assert_eq!(mixed.matches("steht nicht rechtwinklig").count(), 1, "{mixed}");
+    // Many sheets, each slanted note between profile notes: all translated, in order, in one pass.
+    let many: Vec<String> = (0..300).flat_map(|i| [profile.to_string(), warning.replace("Plate", &format!("Plate{i:04}"))]).collect();
+    let many = crate::i18n::tr_diagnostic(&many.join("; "));
+    assert!(!many.contains("the profile of") && !many.contains("is not square"), "{}", &many[..200.min(many.len())]);
+    assert_eq!(many.matches("steht nicht rechtwinklig").count(), 300);
+    assert!(many.contains("`Plate0000`") && many.contains("`Plate0299`"));
 }
 
 #[test]
