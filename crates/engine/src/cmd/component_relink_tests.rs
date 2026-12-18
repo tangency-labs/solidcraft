@@ -580,6 +580,53 @@ fn update_links_takes_another_picture_under_the_same_id() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A decal whose body is only suppressed in the linked design is still that design's: Update Links
+/// keeps it, not shown, and it is back as it was here, hidden and locked, when the body is.
+#[test]
+fn update_links_keeps_a_decal_whose_body_is_suppressed_in_the_linked_design() {
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend(20u32.to_be_bytes());
+    png.extend(10u32.to_be_bytes());
+    png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    let dir = folder("images-suppressed-between");
+    let (board, middle) = (dir.join("board.sc"), dir.join("middle.sc"));
+    let mut b = Session::default();
+    run(&mut b, "solid.box", json!({"length": 40, "width": 20, "height": 5, "name": "Board"}));
+    run(&mut b, "canvas.decal", json!({"path": crate::tests::image_file(&png), "face": [20, 10, 5], "width": 10, "name": "Top"}));
+    run(&mut b, "file.save", json!({"path": board}));
+    let mut m = Session::default();
+    run(&mut m, "solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "Post"}));
+    let feature = run(&mut m, "component.insert_design", json!({"path": board, "translate": [100, 0, 0]}))["feature"].as_u64().unwrap();
+    run(&mut m, "file.save", json!({"path": middle}));
+
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": middle}));
+    let corners = |s: &Session| {
+        let [image] = s.doc.canvases.as_slice() else { panic!("one image: {}", s.doc.canvases.len()) };
+        let (vals, _) = s.doc.param_values();
+        (image.id, image.visible, image.locked, s.doc.canvas_corners(&vals, image, &s.model.state()).ok())
+    };
+    let (here, _, _, placed) = corners(&s);
+    let placed = placed.expect("the decal is on the board");
+    run(&mut s, "canvas.edit", json!({"canvas": here, "visible": false, "locked": true}));
+
+    run(&mut m, "timeline.suppress", json!({"feature": feature, "suppressed": true}));
+    run(&mut m, "file.save", json!({"path": middle}));
+    run(&mut s, "component.update_links", json!({}));
+    assert_eq!(corners(&s), (here, false, true, None), "kept, with no place while its board is out");
+    let again = run(&mut s, "component.update_links", json!({}));
+    assert_eq!(again["updated"], json!([]), "{again}");
+
+    run(&mut m, "timeline.suppress", json!({"feature": feature, "suppressed": false}));
+    run(&mut m, "file.save", json!({"path": middle}));
+    run(&mut s, "component.update_links", json!({}));
+    let (id, visible, locked, back) = corners(&s);
+    assert_eq!((id, visible, locked), (here, false, true), "the same image, as it was here");
+    let back = back.expect("the decal is back on the board");
+    assert!(back.iter().zip(placed).all(|(p, q)| [p.x - q.x, p.y - q.y, p.z - q.z].iter().all(|d| d.abs() < 1e-6)), "{back:?} vs {placed:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 fn volume(s: &mut Session) -> f64 {
     run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap()
 }

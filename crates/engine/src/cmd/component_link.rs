@@ -1551,9 +1551,15 @@ fn read_once(
 type Linked = (String, solidcraft_io::StepFeature, Vec<Vec<String>>, solidcraft_doc::Metadata, Vec<SourceProperties>, Vec<MeshData>, Vec<String>);
 
 /// A linked design's canvases and decals, each on a plane in the design's own coordinates (the
-/// frame its linked bodies come in) and with the face it is attached to there, with what could
-/// not be carried as it is.
-type LinkedImages = (Vec<LinkedImage>, Vec<String>);
+/// frame its linked bodies come in) and with the face it is attached to there.
+#[derive(Clone, Default)]
+struct LinkedImages {
+    images: Vec<LinkedImage>,
+    /// The images the design has that have no place in it now, as one on a suppressed body.
+    unplaced: Vec<ObjectId>,
+    /// What could not be carried as it is.
+    warnings: Vec<String>,
+}
 
 #[derive(Clone)]
 struct LinkedImage {
@@ -1865,6 +1871,8 @@ struct LinkRead {
 struct SourceImages {
     /// Each image's id in the design, with a digest of its picture.
     pictures: Vec<(ObjectId, u64)>,
+    /// [`LinkedImages::unplaced`].
+    unplaced: Vec<ObjectId>,
     on_faces: ImagesOnFaces,
 }
 
@@ -1873,12 +1881,13 @@ impl SourceImages {
     /// deleted here stays deleted, and a link that records none has none to follow.
     fn same_pictures(&self, doc: &Document, comp: u64, link: &DesignLink) -> bool {
         let Some(brought) = &link.canvases else { return true };
-        brought.len() == self.pictures.len()
-            && self.pictures.iter().all(|(source, picture)| {
-                brought.iter().find(|(from, _)| from == source).is_some_and(|(_, here)| {
-                    doc.canvases.iter().find(|c| c.id == *here && c.component == comp).is_none_or(|c| picture_digest(c) == *picture)
-                })
+        brought.iter().all(|(from, here)| {
+            self.pictures.iter().any(|(source, _)| source == from) || (self.unplaced.contains(from) && waits_for_its_face(doc, comp, *here))
+        }) && self.pictures.iter().all(|(source, picture)| {
+            brought.iter().find(|(from, _)| from == source).is_some_and(|(_, here)| {
+                doc.canvases.iter().find(|c| c.id == *here && c.component == comp).is_none_or(|c| picture_digest(c) == *picture)
             })
+        })
     }
 
     /// Whether an image the design has on a face is on a fixed plane here, as links brought them
@@ -2091,11 +2100,11 @@ fn remember_images(
     step_names: Option<&str>,
     step_mode: StepImportMode,
     bytes: u64,
-    images: &[LinkedImage],
+    images: &LinkedImages,
 ) {
     let key = LinkReadKey { file: absolute(file), configuration, step_names: step_names.map(str::to_string), step_mode };
-    let pictures = images.iter().map(|image| (image.canvas.id, picture_digest(&image.canvas))).collect();
-    let images = std::sync::Arc::new(SourceImages { pictures, on_faces: images_on_faces(images) });
+    let pictures = images.images.iter().map(|image| (image.canvas.id, picture_digest(&image.canvas))).collect();
+    let images = std::sync::Arc::new(SourceImages { pictures, unplaced: images.unplaced.clone(), on_faces: images_on_faces(&images.images) });
     let Ok(mut reads) = reads_cache().lock() else { return };
     if let Some(read) = reads.peek_mut(&key).filter(|read| read.bytes == bytes) {
         read.images = Some(images);
@@ -2684,7 +2693,7 @@ fn source_bodies(
     Ok((
         (feature.name.clone(), feature, Vec::new(), Default::default(), Vec::new(), Vec::new(), Vec::new()),
         tree::SourceTree::default(),
-        (Vec::new(), Vec::new()),
+        LinkedImages::default(),
         false,
     ))
 }
@@ -3150,7 +3159,7 @@ fn evaluate_parsed_design(
             &meshes,
             &load_warnings,
         );
-        remember_images(file, configuration, None, StepImportMode::default(), digest(bytes), &images.0);
+        remember_images(file, configuration, None, StepImportMode::default(), digest(bytes), &images);
     }
     Ok(((name, feature, faces, metadata, properties, meshes, load_warnings), source_tree, images, has_failing_features))
 }
@@ -3253,7 +3262,7 @@ fn design_images(part: &Session, shown: &str) -> LinkedImages {
     use cad_values::{Plane, Vec2};
     let (vals, _) = part.doc.param_values();
     let state = part.model.state();
-    let (mut images, mut warnings) = (Vec::new(), Vec::new());
+    let LinkedImages { mut images, mut unplaced, mut warnings } = LinkedImages::default();
     for c in &part.doc.canvases {
         let mut image = c.clone();
         image.anchor = None;
@@ -3284,13 +3293,14 @@ fn design_images(part: &Session, shown: &str) -> LinkedImages {
                 Ok(plane) => image.plane = solidcraft_doc::PlaneRef::Custom { plane },
                 Err(e) => {
                     warnings.push(format!("{shown}: image `{}`: {e}: left out", c.name));
+                    unplaced.push(c.id);
                     continue;
                 }
             },
         }
         images.push(LinkedImage { canvas: image, face: part.doc.linked_canvas_face(&vals, c, &state) });
     }
-    (images, warnings)
+    LinkedImages { images, unplaced, warnings }
 }
 
 /// The name to read the STEP text of a design's bodies under: `shown`, unless its extension names a
@@ -4868,7 +4878,11 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
         too_large = true;
     }
     let (keep, structure) = if too_large { (tree::Keep { structure: false, flexible: None, occurrence: None }, false) } else { (keep, structure) };
-    let ((design_name, mut sf, faces, metadata, properties, meshes, repair_notes), source_tree, (images, image_warnings)) = taken;
+    let (
+        (design_name, mut sf, faces, metadata, properties, meshes, repair_notes),
+        source_tree,
+        LinkedImages { images, warnings: image_warnings, .. },
+    ) = taken;
     if let Some((_, notes)) = produced {
         // What `design_bodies` remembers is keyed by the bytes it read: for this link, the file's.
         if let Some(file) = source.file() {
@@ -5273,6 +5287,13 @@ fn attach_design_images(s: &Session, doc: &mut Document, comp: u64, on_faces: &I
     attached
 }
 
+/// Whether image `here` of link `comp` stays while its design has no place for it
+/// ([`LinkedImages::unplaced`]): attached to a face, it is not shown until its body is back, then
+/// as it was here. On a fixed plane it would show without its body. One deleted here stays deleted.
+fn waits_for_its_face(doc: &Document, comp: u64, here: ObjectId) -> bool {
+    doc.canvases.iter().find(|c| c.id == here && c.component == comp).is_none_or(|c| !matches!(c.plane, solidcraft_doc::PlaneRef::Custom { .. }))
+}
+
 /// The linked design's canvases and decals ([`design_images`]) made the component's own again, as
 /// Update Links reads the design: the ones the design gained are added ([`add_design_images`]) and
 /// the ones it no longer has are taken away. One that shows another picture now is the design's
@@ -5282,20 +5303,22 @@ fn attach_design_images(s: &Session, doc: &mut Document, comp: u64, on_faces: &I
 /// canvas added to the component by hand stays; a link that records none leaves every canvas as it
 /// is. Returns whether the component's images changed, with what could not be carried as it is.
 fn reconcile_design_images(s: &mut Session, comp: u64, component: &str, images: LinkedImages) -> Result<(bool, Vec<String>)> {
-    let (images, warnings) = images;
+    let LinkedImages { images, unplaced, warnings } = images;
     let Some(brought) = s.doc.links.get(&comp).and_then(|link| link.canvases.clone()) else {
         return Ok((false, warnings));
     };
     let now: std::collections::BTreeSet<ObjectId> = images.iter().map(|image| image.canvas.id).collect();
     // What the link brought and the design still has keeps its place; the rest leaves with the
     // design.
-    let mut next: Vec<(ObjectId, ObjectId)> = brought.iter().copied().filter(|(source, _)| now.contains(source)).collect();
-    let gone: Vec<ObjectId> = brought.iter().filter(|(source, _)| !now.contains(source)).map(|(_, here)| *here).collect();
+    let (mut next, gone): (Vec<(ObjectId, ObjectId)>, Vec<(ObjectId, ObjectId)>) = brought
+        .iter()
+        .copied()
+        .partition(|(source, here)| now.contains(source) || (unplaced.contains(source) && waits_for_its_face(&s.doc, comp, *here)));
     let mut changed = false;
     if !gone.is_empty() {
         let doc = s.doc_mut();
         let before = doc.canvases.len();
-        doc.canvases.retain(|c| !(gone.contains(&c.id) && c.component == comp));
+        doc.canvases.retain(|c| !(gone.iter().any(|(_, here)| *here == c.id) && c.component == comp));
         changed = doc.canvases.len() != before;
     }
     let (kept, fresh): (Vec<LinkedImage>, Vec<LinkedImage>) =
@@ -5373,7 +5396,7 @@ impl EvaluatedLink {
             properties,
             meshes,
             source: tree::SourceTree::default(),
-            images: (Vec::new(), Vec::new()),
+            images: LinkedImages::default(),
             failing,
         }
     }
@@ -5520,7 +5543,7 @@ fn apply_evaluated_link(
     ctx.link_warnings[slot].extend(eval.warnings);
     ctx.link_warnings[slot].extend(eval.repair_notes);
     // The design's canvases and decals follow it, as its bodies do.
-    let on_faces = images_on_faces(&eval.images.0);
+    let on_faces = images_on_faces(&eval.images.images);
     if !on_faces.is_empty() {
         ctx.image_queue.push((comp, on_faces));
     }
@@ -6268,7 +6291,7 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
                         &eval.metadata,
                         &eval.meshes,
                     );
-                    remember_images(&file, configuration, link.step_names.as_deref(), step_mode, bytes_hash, &eval.images.0);
+                    remember_images(&file, configuration, link.step_names.as_deref(), step_mode, bytes_hash, &eval.images);
                 }
                 // A design with a failing feature leaves no digest, as for an importer's: a save
                 // without linked bodies keeps the bodies in the file (the file would not give

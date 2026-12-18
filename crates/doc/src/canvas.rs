@@ -271,7 +271,8 @@ impl crate::Document {
                 // The other design's parameters stay there: the offset comes as its length.
                 PlaneRef::Offset { base, .. } => {
                     let (from, to) = (resolve(base)?, resolve(plane)?);
-                    let distance = (to.origin - from.origin).dot(from.normal());
+                    let (n, xyz) = (from.normal(), |p: Vec3| [p.x, p.y, p.z]);
+                    let distance = solidcraft_kernel::affine::distance_along(xyz(from.origin), [n.x, n.y, n.z], xyz(to.origin));
                     Some(PlaneRef::Offset { base: Box::new(fixed(base, depth + 1, resolve)?), distance: distance.to_string().into() })
                 }
                 _ => None,
