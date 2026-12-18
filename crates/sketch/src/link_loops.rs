@@ -118,33 +118,9 @@ fn stable_intersections(a: &Shape, b: &Shape, tol: f64) -> Vec<Vec2> {
 fn tangent_point(a: &Shape, b: &Shape, tol: f64) -> Option<Vec2> {
     let p = match (*a, *b) {
         (Shape::Line { a, b }, Shape::Round { c, r, .. }) | (Shape::Round { c, r, .. }, Shape::Line { a, b }) => {
-            let direction = (b - a).normalized()?;
-            let foot = a + direction * (c - a).dot(direction);
-            if (foot.dist(c) - r).abs() > tol {
-                return None;
-            }
-            foot
+            cad_geom::sketch::line_touches_circle(a, b, c, r, tol)?
         }
-        (Shape::Round { c: ac, r: ar, .. }, Shape::Round { c: bc, r: br, .. }) => {
-            let delta = bc - ac;
-            let distance = delta.len();
-            // Concentric curves never touch at one point: equal ones overlap, which `clear`
-            // refuses from its sampled points.
-            if distance <= tol {
-                return None;
-            }
-            let direction = delta / distance;
-            if (distance - (ar + br)).abs() <= tol {
-                // Each outside the other.
-                ac + direction * ar
-            } else if (distance - (ar - br).abs()).abs() <= tol {
-                // One inside the other: they touch on the line through both centres, on the
-                // side the inner one lies towards.
-                if ar >= br { ac + direction * ar } else { ac - direction * ar }
-            } else {
-                return None;
-            }
-        }
+        (Shape::Round { c: ac, r: ar, .. }, Shape::Round { c: bc, r: br, .. }) => cad_geom::sketch::circles_touch(ac, ar, bc, br, tol)?,
         _ => return None,
     };
     (on(a, p, tol) && on(b, p, tol)).then_some(p)

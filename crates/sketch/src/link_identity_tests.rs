@@ -2450,4 +2450,3 @@ fn circular_face_repartition_keeps_saved_profile_curve_ids() {
         .collect();
     assert!(sk.saved_circle_partition(&link, &shifted).is_none());
 }
-
