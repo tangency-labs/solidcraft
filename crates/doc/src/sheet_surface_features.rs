@@ -1497,12 +1497,7 @@ impl SurfaceSheet {
         // starting deeper in than that would start before the sheet does: its zone would take
         // more than the panel has, and the flange would stand on a base that is not there
         // (#34690). `None` where the outline's reach cannot be told: nothing is refused then.
-        let behind = self
-            .sheet
-            .panels
-            .get(edge.panel)
-            .and_then(|x| solidcraft_kernel::affine::region_extent_along(&x.region, out, 1e-9))
-            .map(|(least, _)| a.dot(out) - least);
+        let behind = self.sheet.panels.get(edge.panel).and_then(|x| solidcraft_kernel::affine::region_reach_behind(&x.region, a, out, 1e-9));
         // Each run's stretch as its bend's anchors run, from `a` to `b`: it starts at its `to`
         // (`hi`) and ends at its `from` (`lo`).
         let mut plans = Vec::with_capacity(runs.len());
