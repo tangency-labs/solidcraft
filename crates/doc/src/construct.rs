@@ -700,8 +700,8 @@ fn sketch_curves(st: &ModelState, sketch: u64, curve: &str) -> Result<Vec<(Curve
             return Ok(vec![(c.curve.clone(), c.interval)]);
         }
         if wire.fit.len() >= 3 {
-            let spline = kernel::PathPiece::Spline { fit: wire.fit.clone(), reversed: false };
-            if let Some(spans) = spline.spans()? {
+            let spline = kernel::PointPiece::Spline { fit: wire.fit.clone(), reversed: false };
+            if let Some(spans) = kernel::piece_spans(&spline)? {
                 return Ok(kernel::datum::record_curves(&spans)?);
             }
         }
@@ -983,7 +983,15 @@ fn model_line(st: &ModelState, g: &GeoRef) -> Result<(Vec3, Vec3)> {
             line_of_edge(b, i)
         }
         GeoRef::Face { at, name, body } => {
-            let (b, fi, _) = face_of(st, *at, name, body)?;
+            let (b, fi) = if let Some(name) = name {
+                let hit = crate::name_lookup::locate_axis_face(st, body.as_ref().map(|b| b.0.as_str()), name, *at)
+                    .ok_or_else(|| DocError::reselect(name))?;
+                let body = st.bodies.get(hit.body).ok_or_else(|| DocError::reselect(name))?;
+                (body, hit.face)
+            } else {
+                let (body, face, _) = face_of(st, *at, name, body)?;
+                (body, face)
+            };
             match kernel::face_surface(&b.body, fi) {
                 Some(s) => kernel::datum::surface_axis(s).map_err(|e| worded(Asked::FaceAxis, e)),
                 None => Err(bad("the face is not a cylinder, cone or torus")),
@@ -1763,7 +1771,8 @@ fn touched_surface<'a>(ctx: &Ctx<'a>, g: &GeoRef) -> Result<Touched<'a>> {
     let GeoRef::Face { at, name: Some(n), .. } = g else { return touched(ctx, g) };
     match touched(ctx, g) {
         Err(DocError::Reselect { .. }) => {
-            let hit = crate::name_lookup::whole_again_surface_face(ctx.st, n, *at)
+            let hit = crate::name_lookup::merged_surface_face(ctx.st, n, *at)
+                .or_else(|| crate::name_lookup::whole_again_surface_face(ctx.st, n, *at))
                 .or_else(|| crate::name_lookup::coplanar_level_face(ctx.st, n, *at))
                 .ok_or_else(|| DocError::reselect(n.as_str()))?;
             let b = ctx.st.bodies.get(hit.body).filter(|b| hit.face < b.body.face_count()).ok_or_else(|| DocError::reselect(n.as_str()))?;
@@ -2264,6 +2273,23 @@ impl PlaneRef {
             direction_only: false,
             pivot: None,
             through_axis: false,
+            auto_base: false,
+        }
+    }
+
+    /// A construction plane with Reverse normal (#30164): the plane seen from its other side, in
+    /// the same place, its normal and y axis reversed. What is built on it (a sketch, an offset
+    /// plane) turns over with it.
+    pub fn reversed(self) -> PlaneRef {
+        PlaneRef::Flipped { base: Box::new(self), about_y: false }
+    }
+
+    /// A construction plane's own definition and whether it is reversed ([`PlaneRef::reversed`]):
+    /// `Some(about_y)` for a plane seen from its other side, `None` for one as defined.
+    pub fn unreversed(&self) -> (&PlaneRef, Option<bool>) {
+        match self {
+            PlaneRef::Flipped { base, about_y } => (base, Some(*about_y)),
+            plane => (plane, None),
         }
     }
 

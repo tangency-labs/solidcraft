@@ -1,1 +1,0 @@
-blend: Vertex Chamfer allows a distance equal to an edge's length and two corners meeting on a shared edge (#32077)
