@@ -267,7 +267,7 @@ fn a_lines_first_end_is_at_its_first_point_whichever_way_it_runs() {
 /// either side of the angle.
 #[test]
 fn an_angles_first_end_is_on_its_first_line() {
-    let kind = |other_side| DimensionKind::Angle { a: edge(), b: edge(), reading: Reading::Projected, other_side };
+    let kind = |other_side| DimensionKind::Angle { a: edge().into(), b: edge().into(), reading: Reading::Projected, other_side };
     let (flat, steep) = ([[0.0, 0.0], [40.0, 0.0]], [[0.0, 0.0], [20.0, 34.0]]);
     let origin = view_at("1:1").to_paper(Vec3::new(0.0, 0.0, 0.0));
     for other_side in [false, true] {
