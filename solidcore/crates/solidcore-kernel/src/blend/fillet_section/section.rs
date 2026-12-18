@@ -2209,8 +2209,14 @@ impl GnSectionFsg {
         let mut blend = ProceduralBlend::create(k, &surface, &input, |order, w| {
             Self::is_valid(order as usize, w)
         })?;
-        // its bound sampled, not proved ("Certify geometry" off): marked so a reader proves it
-        if k.uncertified() {
+        // its bound sampled, not proved ("Certify geometry" off): marked so a reader proves it.
+        // A chamfer held at every station is proved either way (T-7073): its stations are
+        // solved from the feet's normals, which sampling the rails does not check
+        if k.uncertified()
+            && chamfer
+                .and_then(ChamferDefinition::station_setbacks)
+                .is_none()
+        {
             blend.mark_uncertified();
         }
         Ok(Some((Surface::from(blend), new_center)))
@@ -2240,7 +2246,9 @@ impl GnSectionFsg {
         net_law: bool,
     ) -> Result<(Vec<GnStation>, f64, usize, [usize; 2])> {
         // "Certify geometry" off: each span is decided by its sampled error, not proved
-        let uncertified = k.uncertified();
+        // "Certify geometry" off does not skip the proof of a chamfer held at every station
+        // (T-7073): sampled, its section can stand off its feet's setbacks unseen
+        let uncertified = k.uncertified() && !matches!(law, Some(GnLaw::EqualSetback(_)));
         let sampled_sys = StationSystem {
             faces,
             leader: center,

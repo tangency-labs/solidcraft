@@ -1486,6 +1486,7 @@ fn join_of_a_lobed_disc_pattern_is_not_refused() {
 
 mod barrel_join;
 mod blend_fit;
+mod chamfer_open_rim_saved;
 mod chamfer_two_distance_saved;
 mod component_frames;
 mod curvature_radius;
