@@ -3792,6 +3792,7 @@ fn blend_impl_in(
             if in_turn == InTurn::No
                 && corners == Corners::Filled
                 && edge_turns.is_empty()
+                && !any_swept(turn, edge_turns)
                 && !sizes_fitted()
             {
                 match crate::attempts::run_opt("ops.blend.consuming_faces", || {
