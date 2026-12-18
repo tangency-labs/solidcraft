@@ -2198,6 +2198,17 @@ fn try_fold_equal_pair(
     Ok(Some(apply_fold_equal_pair(k, b, env, plan)?))
 }
 
+/// A plan made outside a candidate's rollback, read as the rollback reads the candidate's
+/// errors ([`try_with_rollback`]): a cancellation stops the heal, any other error refuses the
+/// candidate (`None`), as it did when the plan was made inside the rollback.
+fn refused_on_error<T>(planned: Result<Option<T>>) -> Result<Option<T>> {
+    match planned {
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(_) => Ok(None),
+        planned => planned,
+    }
+}
+
 /// Checks if any edge in `b` directly connects distinct vertices `va` and `vb`.
 fn has_edge_between(b: &Brep, va: VertexId, vb: VertexId) -> Result<bool> {
     for e in vertex::edges(b, va, None)? {
@@ -2385,8 +2396,14 @@ fn try_vertex_close_merge_and_fold(
     }
 
     for target_p in [p_mid, p_keep, p_drop] {
-        let Some(reend_plans) =
-            plan_reend_vertex_group(k, b, v_keep, Some(v_drop), target_p, &[e_a, e_b])?
+        let Some(reend_plans) = refused_on_error(plan_reend_vertex_group(
+            k,
+            b,
+            v_keep,
+            Some(v_drop),
+            target_p,
+            &[e_a, e_b],
+        ))?
         else {
             continue;
         };
@@ -2465,14 +2482,9 @@ fn try_split_hairpin(
         let plan_as_found = if tried_as_found {
             None
         } else {
-            coincident_edges::certify_split_hairpin(k, b, face, &sides)?
+            refused_on_error(coincident_edges::certify_split_hairpin(k, b, face, &sides))?
         };
-        let reend_for_snap = if snap {
-            plan_reend_vertex_group(k, b, v_mid, None, p_snap, &[])?
-        } else {
-            None
-        };
-        if plan_as_found.is_none() && reend_for_snap.is_none() {
+        if plan_as_found.is_none() && !snap {
             continue;
         }
 
@@ -2508,13 +2520,22 @@ fn try_split_hairpin(
             .max(long_tol);
 
         let mut plan_as_found = plan_as_found;
-        let mut reend_for_snap = reend_for_snap;
         for snap_to in [None, Some(p_snap)] {
             if snap_to.is_none() && plan_as_found.is_none() {
                 continue;
             }
-            if snap_to.is_some() && reend_for_snap.is_none() {
-                continue;
+            // The snap's re-end is planned once the split as found was tried (and rolled
+            // back): its planning failing refuses the snap alone.
+            let mut reend_for_snap = None;
+            if let Some(p) = snap_to {
+                if !snap {
+                    continue;
+                }
+                reend_for_snap =
+                    refused_on_error(plan_reend_vertex_group(k, b, v_mid, None, p, &[]))?;
+                if reend_for_snap.is_none() {
+                    continue;
+                }
             }
             let mut bound_out = 0.0_f64;
             let mut collapsed_bound_out: Option<f64> = None;
@@ -2628,9 +2649,9 @@ fn fold_hairpins_round(
                     // 1. Equal-endpoint hairpin fold (`oa == ob` mutual slit OR `oa != ob` 3-face fold).
                     // Pre-screen read-only before taking a whole-body rollback snapshot or local check.
                     if edges_share_both_vertices(b, eu_a, eu_b)? {
-                        if let Some(plan) =
-                            plan_fold_equal_pair(k, b, f, loop_id, eu_a, eu_b, true)?
-                        {
+                        if let Some(plan) = refused_on_error(plan_fold_equal_pair(
+                            k, b, f, loop_id, eu_a, eu_b, true,
+                        ))? {
                             let mut eq_edges = Vec::new();
                             let mut eq_verts = Vec::new();
                             for eu in [eu_a, eu_b] {
@@ -3857,5 +3878,100 @@ mod tests {
                 assert!(d.is_some_and(|d| d <= 1.0e-13), "z {z} end {end}: {d:?}");
             }
         }
+    }
+
+    /// A split whose re-end of the moved vertex cannot be planned (edges at the vertex without a
+    /// curve) is refused, as it was when the plan ran inside the rollback, not an error that
+    /// ends the heal.
+    #[test]
+    fn a_split_whose_planning_fails_is_refused_not_an_error() {
+        use crate::geom::attribute::{AttributeStore, ObjectKey};
+        use crate::geom::object::ObjectRef;
+        use crate::topology::brep::p1;
+        use crate::topology::edge::NotifyEnv;
+        use crate::topology::edgeuse::p1 as eu1;
+        use crate::topology::face::p2 as face2;
+        use crate::topology::loopuse as lu1;
+        use crate::topology::topology::NotifyRecords;
+        use crate::topology::{vertex, vertexuse};
+
+        let mut tried = 0;
+        for fi in 0..6 {
+            for i in 0..4 {
+                for side in 0..2 {
+                    let mut k = Kernel::default();
+                    let mut b = crate::primitive::api_primitives::create_box(
+                        &mut k,
+                        Point3::ZERO,
+                        10.0,
+                        10.0,
+                        10.0,
+                    )
+                    .expect("box");
+                    let f = p1::faces(&b, None).expect("faces")[fi];
+                    let l = face2::loops(&b, f, false, None).expect("loops")[0];
+                    let (lu0, _) = lu1::loop_loopuses(&b, l).expect("loop uses");
+                    let eus = lu1::edgeuses(&b, lu0, None, None).expect("edge uses");
+                    let (eu_a, eu_b) = (eus[i], eus[(i + 1) % eus.len()]);
+                    let sides = super::coincident_edges::split_hairpin_sides(&b, f, l, eu_a, eu_b)
+                        .expect("sides");
+                    let Some(s) = sides.get(side).copied() else {
+                        continue;
+                    };
+                    let p_tip = vertex::point(&b, s.v_tip).expect("tip");
+                    let p_far = vertex::point(&b, s.v_far).expect("far");
+                    let p_mid = vertex::point(&b, s.v_mid).expect("mid");
+                    // `v_mid` beside the middle of the long edge, 1e-5 off it: the split is
+                    // tried with `v_mid` snapped half way onto the long edge.
+                    let moved = super::midpoint(p_tip, p_far) + (p_mid - p_tip) * 1.0e-6;
+                    {
+                        let v = b.vertex_mut(s.v_mid).expect("vertex");
+                        v.point = moved;
+                        v.tolerance = 1.0e-3;
+                    }
+                    // The other edges at `v_mid` lose their curves and come first, so the
+                    // re-end plan fails on them before it refuses the short edge.
+                    let (mut first, mut last) = (Vec::new(), Vec::new());
+                    for vu in vertex::vertexuses(&b, s.v_mid).expect("uses") {
+                        let e = vertexuse::edgeuse(&b, vu)
+                            .ok()
+                            .flatten()
+                            .and_then(|eu| eu1::edge(&b, eu).ok().flatten());
+                        if e == Some(s.e_short) {
+                            last.push(vu);
+                        } else {
+                            first.push(vu);
+                        }
+                    }
+                    for e in vertex::edges(&b, s.v_mid, None).expect("edges") {
+                        if e != s.e_short {
+                            b.edge_mut(e).expect("edge").curve = None;
+                        }
+                    }
+                    first.extend(last);
+                    b.vertex_mut(s.v_mid).expect("vertex").vertexuses = first;
+
+                    let mut records = NotifyRecords::new();
+                    let mut attributes = AttributeStore::default();
+                    let key_of = |_: crate::error::EntityRef| ObjectRef {
+                        type_code: crate::topology::edge::TYPE,
+                        key: ObjectKey(7),
+                    };
+                    let mut env = NotifyEnv {
+                        records: &mut records,
+                        attributes: &mut attributes,
+                        context: None,
+                        key_of: &key_of,
+                    };
+                    let r = super::try_split_hairpin(&mut k, &mut b, &mut env, f, l, eu_a, eu_b);
+                    assert!(
+                        matches!(r, Ok(None)),
+                        "face {fi} pair {i} side {side}: {r:?}"
+                    );
+                    tried += 1;
+                }
+            }
+        }
+        assert!(tried > 0, "no split was tried");
     }
 }
