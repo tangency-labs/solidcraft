@@ -191,7 +191,7 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
     let (doc, model) = (&s.doc, &s.model);
     let edge = |e: &EdgeParam| doc.edge_reference(model, &e.pick, &e.path).map_err(|why| bad(ADD, why.to_string()));
     let corner = |c: &CornerParam| {
-        doc.corner_reference_drawn(model, &c.pick, &c.path, |name| body_is_drawn(drawn.as_ref(), &c.path, name))
+        doc.corner_reference_on(model, &c.pick, &c.path, drawn.as_ref().map(|d| &d.view), |name| body_is_drawn(drawn.as_ref(), &c.path, name))
             .map_err(|why| bad(ADD, why.to_string()))
     };
     let face = |f: &FaceParam| doc.face_reference(model, &f.pick, &f.path).map_err(|why| bad(ADD, why.to_string()));
@@ -819,7 +819,7 @@ impl Slot<'_> {
         let (doc, model) = (&s.doc, &s.model);
         let finds_one = match &self {
             Slot::Edge(edge) => doc.finds_one(model, Reference::Edge(edge)),
-            Slot::Point(point) => doc.finds_one_point(model, point),
+            Slot::Point(point) => doc.finds_one_point_on(model, point, drawn.map(|d| &d.view)),
             Slot::Face(face) => doc.finds_one(model, Reference::Face(face)),
             Slot::Centre(centre) => {
                 if centre.still_there(s.drawing(cmd)?, doc, model) {
@@ -839,6 +839,7 @@ impl Slot<'_> {
                     let (path_a, path_b) = match &*point {
                         ModelPoint::Intersection(old) => (old.intersection.a.path().to_vec(), old.intersection.b.path().to_vec()),
                         ModelPoint::Body(old) => (old.path.clone(), old.path.clone()),
+                        ModelPoint::Crossing(old) => (old.crossing.edge.path.clone(), old.crossing.edge.path.clone()),
                         ModelPoint::Centre(_) => return Err(bad(cmd, CENTRE_REFERENCE)),
                     };
                     let with_path = |line: &LinePick, path: Vec<u64>| match line {
@@ -850,6 +851,7 @@ impl Slot<'_> {
                 } else {
                     let path = match &*point {
                         ModelPoint::Body(old) => old.path.clone(),
+                        ModelPoint::Crossing(old) => old.crossing.edge.path.clone(),
                         ModelPoint::Intersection(old) if old.intersection.a.path() == old.intersection.b.path() => old.intersection.a.path().to_vec(),
                         ModelPoint::Intersection(_) => {
                             return Err(bad(
@@ -859,7 +861,8 @@ impl Slot<'_> {
                         }
                         ModelPoint::Centre(_) => return Err(bad(cmd, CENTRE_REFERENCE)),
                     };
-                    *point = doc.corner_reference_drawn(model, p, &path, |name| body_is_drawn(drawn, &path, name)).map_err(named)?;
+                    *point =
+                        doc.corner_reference_on(model, p, &path, drawn.map(|d| &d.view), |name| body_is_drawn(drawn, &path, name)).map_err(named)?;
                 }
             }
             (Slot::Face(face), PickParam::Face(p)) => *face = doc.face_reference(model, p, &face.path).map_err(named)?,
@@ -1017,7 +1020,9 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
             let name = |p: &SetPointParam| match p {
                 SetPointParam::Corner(c) => s
                     .doc
-                    .corner_reference_drawn(&s.model, &c.pick, &c.path, |body| body_is_drawn(drawn.as_ref(), &c.path, body))
+                    .corner_reference_on(&s.model, &c.pick, &c.path, drawn.as_ref().map(|d| &d.view), |body| {
+                        body_is_drawn(drawn.as_ref(), &c.path, body)
+                    })
                     .map_err(|why| bad(EDIT, why.to_string())),
                 SetPointParam::Centre(pick) => centre_point(s.drawing(EDIT)?, Some(view), pick, EDIT),
             };

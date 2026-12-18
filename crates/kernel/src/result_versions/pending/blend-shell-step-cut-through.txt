@@ -1,0 +1,1 @@
+blend: a shell's step up to its opening that a wall's offset runs through is cut by it (#33621); the fillet run-out fill shares the executive

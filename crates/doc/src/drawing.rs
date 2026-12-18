@@ -1614,6 +1614,7 @@ impl Drawing {
                 }
                 // A centre annotation names no body: its own references are renamed with it.
                 ModelPoint::Centre(_) => {}
+                ModelPoint::Crossing(p) => name(&mut p.crossing.edge.body, old, new),
             }
         }
         fn anchor(a: &mut Anchor, old: &str, new: &str) {

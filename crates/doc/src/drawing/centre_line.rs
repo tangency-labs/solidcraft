@@ -145,6 +145,7 @@ impl Document {
             .map(|id| {
                 let line = drawing.centre_line(*id).ok_or_else(|| DocError::Unknown(format!("centre line {}", ids::encode(*id))))?;
                 let basis = drawing.resolve_view(line.view)?.basis;
+                // A centre line names no crossing ([`ModelPoint::Crossing`]): it reads no section's cut.
                 let found = ends_in_view(&mut lookup, &line.runs, &basis).and_then(|(points, exact)| {
                     if !solidcraft_feature_drawing::ops::paper_gaps::projected_endpoints_are_distinct(basis, points) {
                         Err(Status::Unmeasurable(COINCIDE.into()))
@@ -177,8 +178,8 @@ pub(super) fn ends_in_view(lookup: &mut Lookup<'_>, runs: &LineEnds, basis: &Pla
 pub(super) fn ends_found(lookup: &mut Lookup<'_>, runs: &LineEnds, basis: &Plane) -> std::result::Result<([Vec3; 2], [bool; 2], bool), Status> {
     match runs {
         LineEnds::Points { a, b } => {
-            let a = lookup.point(a, Some(basis))?;
-            let b = lookup.point(b, Some(basis))?;
+            let a = lookup.point(a, Some(basis), None)?;
+            let b = lookup.point(b, Some(basis), None)?;
             Ok(([a.at, b.at], [a.in_3d, b.in_3d], a.exact && b.exact))
         }
         LineEnds::Between { a, b } => {

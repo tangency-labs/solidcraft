@@ -1723,7 +1723,7 @@ fn copy_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
                     ModelPoint::Centre(CentrePoint::Mark(mark)) => renamed(&marked, &mark_copies, mark),
                     ModelPoint::Centre(CentrePoint::LineEnd { line, .. }) => renamed(&lined, &line_copies, line),
                     ModelPoint::Centre(CentrePoint::Circle(circle)) => renamed(&circled, &circle_copies, circle),
-                    ModelPoint::Body(_) | ModelPoint::Intersection(_) => Some(()),
+                    ModelPoint::Body(_) | ModelPoint::Intersection(_) | ModelPoint::Crossing(_) => Some(()),
                 };
                 let mut kind = original.kind.clone();
                 match &mut kind {
