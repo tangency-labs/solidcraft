@@ -1990,6 +1990,7 @@ impl Body {
     }
 
     /// The body's already-materialized SMLib form, if kept, without building one.
+    #[cfg(test)]
     pub(crate) fn smlib_kept(&self) -> Option<std::sync::Arc<solidcraft_smlib::Brep>> {
         if let Some(own) = self.own() {
             return own.smlib_kept();
