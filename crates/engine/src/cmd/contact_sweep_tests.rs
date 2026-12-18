@@ -109,7 +109,7 @@ fn an_unenclosed_spline_shell_keeps_the_proved_box_overlap() {
     let shell_body = &geometry.bodies.iter().find(|body| body.path == [shell]).unwrap().body;
     assert_eq!(shell_body.shell_count(), 2);
     assert!(
-        shell_body
+        solidcraft_kernel::query::Query::of(shell_body)
             .record()
             .faces
             .iter()
