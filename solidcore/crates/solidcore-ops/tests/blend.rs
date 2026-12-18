@@ -29362,18 +29362,8 @@ fn a_round_ending_at_a_notch_takes_a_new_radius_by_offset_faces() {
             let made = blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
                 .unwrap_or_else(|e| panic!("c {c} r {r}: {e:?}"));
             assert_eq!(made.dropped, [false], "c {c} r {r}");
-            // the round's face: its point at x = 5 midway round its section, the centre
-            // (yc, 4 - r) out along the bisector of the top's and the front face's normals
-            let k = NOTCH_LEAN;
-            let q1 = (1.0 + k * k).sqrt();
-            let (ny, nz) = (-1.0 / q1, 1.0 + k / q1);
-            let n = (ny * ny + nz * nz).sqrt();
-            let mid = [5.0, r * (q1 - k) + r * ny / n, 4.0 - r + r * nz / n];
             let order = b.own_order();
-            let round = b
-                .face_at(&order, mid, 1e-6)
-                .unwrap()
-                .unwrap_or_else(|| panic!("c {c} r {r}: no face at {mid:?}"));
+            let round = notch_round_face(&b, r);
             assert!(
                 made.made.contains(&round),
                 "c {c} r {r}: {round} {:?}",
@@ -29391,6 +29381,65 @@ fn a_round_ending_at_a_notch_takes_a_new_radius_by_offset_faces() {
                 rel(got, want) < 1e-9,
                 "c {c} r {r} by {distance} (to {to}): {got} vs {want}"
             );
+        }
+    }
+}
+
+/// The face of the round of radius `r` along [`notch_body`]'s front top edge: the face holding
+/// its point at x = 5 midway round its section, out from the section's centre (yc, 4 - r)
+/// along the bisector of the top's and the front face's normals.
+fn notch_round_face(b: &Body, r: f64) -> usize {
+    let k = NOTCH_LEAN;
+    let q1 = (1.0 + k * k).sqrt();
+    let (ny, nz) = (-1.0 / q1, 1.0 + k / q1);
+    let n = (ny * ny + nz * nz).sqrt();
+    let mid = [5.0, r * (q1 - k) + r * ny / n, 4.0 - r + r * nz / n];
+    b.face_at(&b.own_order(), mid, 1e-6)
+        .unwrap()
+        .unwrap_or_else(|| panic!("r {r}: no face at {mid:?}"))
+}
+
+/// SCX 187's round (tangency-labs/solidcraft#34108) taken off again: its face has five edges
+/// (the End runs onto the two faces meeting at the notch, its two end edges meeting on the
+/// notch's line), and the removal gives the sharp body back, the same faces, edges and
+/// vertices and the same volume as before it was rounded, with one sharp edge; rounding that
+/// edge at r again takes [`notch_taken`] off once more.
+#[test]
+fn removing_a_round_ending_at_a_notch_gives_the_sharp_body_back() {
+    use solidcore_ops::blend::remove_blends;
+    all_fixes();
+    for c in [7.0, 13.0] {
+        for r in [0.5, 1.0, 2.0] {
+            let b = notch_body(c);
+            let (counts, before) = (b.counts().unwrap(), volume(&b));
+            let e = nearest_edge(&b, [5.0, 0.0, 4.0]);
+            blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("c {c} r {r}: {e:?}"));
+            let round = notch_round_face(&b, r);
+            let removed = remove_blends(&b, &b.own_order(), &[round])
+                .unwrap_or_else(|e| panic!("c {c} r {r}: {e}"));
+            assert!(
+                rel(removed.radius, r) < 1e-9,
+                "c {c} r {r}: {}",
+                removed.radius
+            );
+            assert_eq!(removed.sharp.len(), 1, "c {c} r {r}");
+            let report = removed.body.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "c {c} r {r}: {}", report.text);
+            assert_eq!(removed.body.counts().unwrap(), counts, "c {c} r {r}");
+            let got = volume(&removed.body);
+            assert!(rel(got, before) < 1e-9, "c {c} r {r}: {got} vs {before}");
+            blend(
+                &removed.body,
+                Blend::Round,
+                &removed.sharp,
+                &[r],
+                &[],
+                Corners::Filled,
+            )
+            .unwrap_or_else(|e| panic!("c {c} r {r} again: {e:?}"));
+            let (got, want) = (before - volume(&removed.body), notch_taken(c, r));
+            assert!(rel(got, want) < 1e-9, "c {c} r {r} again: {got} vs {want}");
         }
     }
 }
