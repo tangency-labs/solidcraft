@@ -2401,4 +2401,62 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn trusted_record_copy_with_order_and_transform_keep_contract() {
+        let mut k = Kernel::default();
+        let src =
+            Body::from_kernel(primitives::create_cylinder(&mut k, Vec3::ZERO, 4.0, 10.0).unwrap());
+        let (rec, _) = src.to_record().unwrap();
+        let (trusted, order) = Body::from_record(&rec, true).unwrap();
+        assert!(trusted.lock().trusted_record());
+
+        let (copied, _) = trusted.copy_with_order(&order).unwrap();
+        assert!(copied.lock().trusted_record());
+        assert!(!copied.lock().validate_only());
+
+        let edge_tols = |body: &Body| -> Vec<f64> {
+            let guard = body.lock();
+            guard
+                .edge_list()
+                .iter()
+                .map(|&e| guard.edge(e).unwrap().tolerance)
+                .collect()
+        };
+
+        // Rigid translation far from the origin keeps edge tolerances bit-for-bit and restores
+        // `validate_only` to false.
+        let before_tols = edge_tols(&copied);
+        assert!(!before_tols.is_empty());
+        assert!(before_tols.iter().all(|&t| t > 0.0));
+        let before_bits: Vec<u64> = before_tols.iter().map(|t| t.to_bits()).collect();
+        let shift = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [1.0e5, -2.0e5, 3.0e5, 1.0],
+        ];
+        copied.transform(&shift).unwrap();
+        assert!(!copied.lock().validate_only());
+        let after_bits: Vec<u64> = edge_tols(&copied).iter().map(|t| t.to_bits()).collect();
+        assert_eq!(after_bits, before_bits);
+
+        // Non-rigid uniform scale still scales tolerances by the scale factor.
+        let scale = [
+            [2.0, 0.0, 0.0, 0.0],
+            [0.0, 2.0, 0.0, 0.0],
+            [0.0, 0.0, 2.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        copied.transform(&scale).unwrap();
+        assert!(!copied.lock().validate_only());
+        let scaled_tols = edge_tols(&copied);
+        assert_eq!(scaled_tols.len(), before_tols.len());
+        for (&a, &b) in before_tols.iter().zip(&scaled_tols) {
+            assert!(
+                (a * 1.99..=a * 2.01).contains(&b),
+                "expected 2x scaled tol: {a:e} -> {b:e}"
+            );
+        }
+    }
 }
