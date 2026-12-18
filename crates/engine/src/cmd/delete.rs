@@ -2102,15 +2102,16 @@ mod tests {
         assert_eq!(curves(&s), vec![first.clone()]);
         assert_eq!(s.active_sketch, Some(other));
         run(&mut s, "sketch.finish", json!({}));
-        // A curve projected into a sketch stays, and the reply says why.
+        // A curve projected into a sketch stays, and the refusal says why (the command's error,
+        // as nothing else was asked for).
         run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [50, 0, 0], "body_name": "B"}));
         let p = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}))["sketch"].as_u64().unwrap();
         run(&mut s, "sketch.project", json!({"refs": [{"edge": [52.5, 0, 0]}]}));
         run(&mut s, "sketch.finish", json!({}));
         let linked = |s: &Session| s.doc.sketch(p).unwrap().curves.iter().find(|c| c.link.is_some()).map(|c| c.id.clone());
         let projected = linked(&s).expect("a projected edge");
-        let r = run(&mut s, "selection.delete", json!({"items": [{"type": "external_sketch_curve", "sketch": p, "id": projected}]}));
-        assert!(r["skipped"].to_string().contains("projected"), "{r}");
+        let e = s.execute("selection.delete", &json!({"items": [{"type": "external_sketch_curve", "sketch": p, "id": projected}]}));
+        assert!(e.as_ref().is_err_and(|e| e.to_string().contains("projected")), "{e:?}");
         assert_eq!(linked(&s), Some(projected), "the projected edge stays");
     }
 }
