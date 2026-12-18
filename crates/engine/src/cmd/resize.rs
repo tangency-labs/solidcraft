@@ -8,7 +8,7 @@ use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_doc::expr::Kind;
 use solidcraft_doc::persistent_name::FaceName;
-use solidcraft_doc::{Expr, FeatureKind};
+use solidcraft_doc::{Expr, Feature, FeatureKind, PatternKind};
 
 use super::CommandSpec;
 use super::features::{length_operands, typed_length_unit};
@@ -92,7 +92,34 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
     let body = p.get("body").and_then(Value::as_str);
     let value = req_expr(cmd, p, "value")?;
     let behind = face_feature(s, face, body)?.ok_or_else(|| bad(cmd, "no face there, or no feature made it"))?;
-    let f = s.doc.feature(behind.feature).cloned().ok_or_else(|| bad(cmd, "the feature that made the face is gone"))?;
+    let made = s.doc.feature(behind.feature).cloned().ok_or_else(|| bad(cmd, "the feature that made the face is gone"))?;
+    // A pattern rounds its copies of a fillet or chamfer itself (#27889): their rounds are named
+    // by the pattern, so the round they copy is the pattern's one fillet or chamfer.
+    let (f, copied_by) = match &made.kind {
+        FeatureKind::Pattern { features, .. } if solidcraft_doc::persistent_name::is_blend(&behind.name) => {
+            let blends: Vec<&Feature> = features
+                .iter()
+                .filter_map(|id| s.doc.feature(id.0))
+                .filter(|f| matches!(f.kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. } | FeatureKind::VertexChamfer { .. }))
+                .collect();
+            let [one] = blends.as_slice() else {
+                return Err(bad(cmd, format!("this round is a copy {} made of one of its rounds: resize the round it copies", made.name)));
+            };
+            ((*one).clone(), Some(made.id))
+        }
+        _ => (made, behind.copied_by),
+    };
+    if let Some(what @ ("count" | "count1" | "count2")) = p.get("what").and_then(Value::as_str) {
+        // The pattern that copied the face, or else the first that copies its feature.
+        let pattern = copied_by
+            .and_then(|id| s.doc.feature(id))
+            .or_else(|| {
+                s.doc.features.iter().find(|p| matches!(&p.kind, FeatureKind::Pattern { features, .. } if features.iter().any(|id| id.0 == f.id)))
+            })
+            .cloned()
+            .ok_or_else(|| bad(cmd, format!("no pattern copies that face of {}, so it has no count", f.name)))?;
+        return set_count(s, cmd, &pattern, what, &value);
+    }
     let field = match &f.kind {
         FeatureKind::Fillet { .. } => "radius",
         FeatureKind::Chamfer { .. } | FeatureKind::VertexChamfer { .. } => "distance",
@@ -138,6 +165,39 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
         "field": field,
         "old": old.to_string(),
         "new": new,
+        "recomputed": out.get("recomputed"),
+        "restored": out.get("restored"),
+    }))
+}
+
+/// Set the count `what` of `pattern` to `value`, a whole number of at least 1.
+fn set_count(s: &mut Session, cmd: &str, pattern: &Feature, what: &str, value: &Expr) -> Result<Value> {
+    let FeatureKind::Pattern { pattern: kind, .. } = &pattern.kind else {
+        return Err(bad(cmd, format!("{} is not a pattern", pattern.name)));
+    };
+    let (field, old) = match (kind, what) {
+        (PatternKind::Rectangular { count1, .. }, "count" | "count1") => ("count1", count1),
+        (PatternKind::Rectangular { count2: Some(count2), .. }, "count2") => ("count2", count2),
+        (PatternKind::Rectangular { count2: None, .. }, _) => {
+            return Err(bad(cmd, format!("{} copies in one direction only: its count is `count1`", pattern.name)));
+        }
+        (PatternKind::Circular { count, .. } | PatternKind::Path { count, .. }, "count") => ("count", count),
+        _ => return Err(bad(cmd, format!("{} has one count: `count`", pattern.name))),
+    };
+    let n = solidcraft_doc::Document::eval_as_features(&s.doc.evaluation_values(), value, Kind::Unitless)
+        .map_err(|e| bad(cmd, format!("value: {e}")))?;
+    if !(n >= 1.0 && n.fract() == 0.0) {
+        return Err(bad(cmd, format!("the count must be a whole number of at least 1, not {n}")));
+    }
+    let old = old.to_string();
+    let edit = super::find_command("timeline.edit").ok_or_else(|| bad(cmd, "timeline.edit"))?;
+    let out = (edit.run)(s, &json!({"feature": pattern.id, "set": {"pattern": {field: value.to_string()}}}))?;
+    Ok(json!({
+        "feature": pattern.id,
+        "edited": pattern.name,
+        "field": field,
+        "old": old,
+        "new": value.to_string(),
         "recomputed": out.get("recomputed"),
         "restored": out.get("restored"),
     }))

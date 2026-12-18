@@ -5010,6 +5010,89 @@ fn resize_in_an_inch_design_keeps_a_typed_unit() {
     assert!(rel(volume(&mut s), 12000.0 - (1.0 - PI / 4.0) * 2.54 * 2.54 * 40.0) < 1e-6, "{}", volume(&mut s));
 }
 
+/// A 60 x 30 x 20 block with a 4 mm through hole `H` at x = 10, copied twice 10 mm along X by
+/// `Row`. Each bore takes pi 2² 20 mm³.
+fn row_of_holes() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 20}));
+    run(&mut s, "solid.hole", json!({"position": [10, 15, 20], "diameter": 4, "name": "H"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["H"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 10, "name": "Row"}));
+    s
+}
+
+fn count1(s: &Session) -> String {
+    let Some(solidcraft_doc::FeatureKind::Pattern { pattern: solidcraft_doc::PatternKind::Rectangular { count1, .. }, .. }) =
+        s.doc.find_feature("Row").map(|f| &f.kind)
+    else {
+        panic!("a rectangular pattern")
+    };
+    count1.to_string()
+}
+
+/// Resize on a copy's face sets the count of the pattern that copied it: a row of 3 bores becomes
+/// a row of 4, one bore more.
+#[test]
+fn resize_sets_a_patterns_count() {
+    let mut s = row_of_holes();
+    let v3 = volume(&mut s);
+    let out = run(&mut s, "solid.resize", json!({"face": [32, 15, 10], "what": "count1", "value": "4"}));
+    assert_eq!((out["edited"].as_str(), out["field"].as_str(), out["old"].as_str()), (Some("Row"), Some("count1"), Some("3")), "{out}");
+    assert_eq!(count1(&s), "4");
+    assert!(rel(v3 - volume(&mut s), PI * 4.0 * 20.0) < 1e-6, "{}", v3 - volume(&mut s));
+}
+
+/// Resize on the face of a feature a pattern copies reaches that pattern too, and `count` on a
+/// rectangular pattern is its first direction's.
+#[test]
+fn resize_from_the_seed_face_reaches_its_pattern() {
+    let mut s = row_of_holes();
+    let v3 = volume(&mut s);
+    run(&mut s, "solid.resize", json!({"face": [12, 15, 10], "what": "count", "value": "2"}));
+    assert_eq!(count1(&s), "2");
+    assert!(rel(volume(&mut s) - v3, PI * 4.0 * 20.0) < 1e-6, "{}", volume(&mut s) - v3);
+}
+
+/// On a copy of a round, Resize with no `what` sets the round's own radius, and the count stays.
+#[test]
+fn resize_without_what_on_a_patterned_fillet_resizes_the_fillet() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+    run(&mut s, "solid.hole", json!({"position": [10, 15, 20], "diameter": 4, "name": "H"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[12, 15, 20]], "radius": 0.5, "name": "Rim"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["H", "Rim"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 10, "name": "Row"}));
+    let off = 0.5 * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+    let out = run(&mut s, "solid.resize", json!({"face": [32.0 + off, 15.0, 20.0 - off], "value": "1"}));
+    assert_eq!((out["edited"].as_str(), out["field"].as_str()), (Some("Rim"), Some("radius")), "{out}");
+    assert_eq!(count1(&s), "3");
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>());
+}
+
+/// A count is a whole number of at least 1: 2.5 and 0 are refused, and the design stays as it was.
+#[test]
+fn resize_refuses_a_count_that_is_not_a_whole_number_of_at_least_1() {
+    let mut s = row_of_holes();
+    let before = s.doc.to_json();
+    for value in ["2.5", "0"] {
+        let error = s.execute("solid.resize", &json!({"face": [32, 15, 10], "what": "count1", "value": value})).unwrap_err().to_string();
+        assert!(error.contains("whole number"), "{value}: {error}");
+        assert_eq!(s.doc.to_json(), before, "{value}");
+    }
+}
+
+/// On a circular pattern's copy, `count` sets its count: 4 bores round a disc become 6.
+#[test]
+fn resize_sets_a_circular_patterns_count() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 30, "height": 10}));
+    run(&mut s, "solid.hole", json!({"position": [15, 0, 10], "diameter": 4, "name": "H"}));
+    run(&mut s, "solid.pattern.circular", json!({"features": ["H"], "axis": "Z", "count": 4, "angle": "360 deg", "name": "Ring"}));
+    let v4 = volume(&mut s);
+    // The bore turned a quarter round, 2 mm from its axis.
+    let out = run(&mut s, "solid.resize", json!({"face": [0, 17, 5], "what": "count", "value": "6"}));
+    assert_eq!((out["edited"].as_str(), out["field"].as_str(), out["new"].as_str()), (Some("Ring"), Some("count"), Some("6")), "{out}");
+    assert!(rel(v4 - volume(&mut s), 2.0 * PI * 4.0 * 10.0) < 1e-6, "{}", v4 - volume(&mut s));
+}
+
 /// Press Pull on a vertex chamfer's face changes its distances. It was refused: "that face is not a
 /// fillet's or a chamfer's".
 #[test]
