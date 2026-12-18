@@ -683,7 +683,7 @@ fn keep_body(doc: &mut Document, body: &ModelBody, removed: &[BodyName], frozen:
     let mut added = Vec::new();
     if !removed.is_empty() {
         let name = free(&next, format!("Remove {}", body.name));
-        added.push(next.add_feature(FeatureKind::Remove { bodies: removed.to_vec() }, Some(&name))?);
+        added.push(next.add_feature(FeatureKind::Remove { bodies: removed.to_vec(), body_features: Vec::new() }, Some(&name))?);
     }
     let base_name = free(&next, format!("{} Saved Model", body.name));
     let base = next.add_feature(
@@ -1133,6 +1133,7 @@ mod tests {
                 extent: serde_json::from_value(json!({"distance": "10"})).unwrap(),
                 operation: Operation::NewBody,
                 targets: Vec::new(),
+                target_features: Vec::new(),
             },
             None,
         )

@@ -62,6 +62,7 @@ use solidcraft_geom::Aabb2;
 use solidcraft_geom::cell::Projection;
 use solidcraft_geom::drawing_sheet::{self, DrawingBorderProfile};
 use solidcraft_geom::drawing_view::Scale;
+use solidcraft_geom::paper::annotate::EndStyle;
 use solidcraft_geom::paper::line::LineGroup;
 use solidcraft_geom::revision::{RevisionRecord, Tag};
 use solidcraft_geom::title_block::{TitleBlock, TitleBlockLayout};
@@ -83,6 +84,7 @@ pub mod cutting_line;
 pub mod dimension;
 pub mod fields;
 mod fill;
+pub mod flat_ref;
 pub mod fold;
 pub mod gdt;
 pub mod hardware_callout;
@@ -394,6 +396,10 @@ pub struct Sheet {
     /// Its own line group: none follows the drawing's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line_group: Option<LineGroup>,
+    /// How its dimension lines, leaders and balloons' leaders end, unless a dimension sets its own:
+    /// none is a filled arrow, as every drawing had before end styles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminator: Option<EndStyle>,
 }
 
 /// A component of one of the drawing's designs.
@@ -579,6 +585,7 @@ impl Drawing {
             documents: None,
             excluded: Excluded::default(),
             line_group: None,
+            terminator: None,
         };
         let drawing = Drawing {
             format: DRAWING.format_string(DRAWING.current()),
@@ -894,6 +901,25 @@ impl Drawing {
     /// The position of the sheet `named` names: by id, else by a name only one sheet has.
     pub fn sheet_index(&self, named: &str) -> Result<usize> {
         by_id::named_index(&self.sheets, named, "sheet", |sheet| sheet.id, |sheet| &sheet.name)
+    }
+
+    /// How the lines on the sheet at `at` in `sheets` end: its own end style, else a filled arrow.
+    pub fn sheet_terminator(&self, at: usize) -> EndStyle {
+        self.sheets.get(at).and_then(|sheet| sheet.terminator).unwrap_or_default()
+    }
+
+    /// How the dimension lines and leaders on view `view` end: its sheet's end style, else a filled
+    /// arrow.
+    pub fn view_terminator(&self, view: u64) -> EndStyle {
+        let sheet = self.view(view).map(|view| view.sheet);
+        self.sheets.iter().find(|one| Some(one.id) == sheet).and_then(|one| one.terminator).unwrap_or_default()
+    }
+
+    /// How `dimension`'s lines end at its first end and at its second: each its own end style, else
+    /// its view's ([`Drawing::view_terminator`]).
+    pub fn dimension_ends(&self, dimension: &Dimension) -> [EndStyle; 2] {
+        let sheets = self.view_terminator(dimension.view);
+        [dimension.first_end, dimension.second_end].map(|own| own.unwrap_or(sheets))
     }
 
     /// Whether `id` names an object a sheet shows.
@@ -1552,6 +1578,7 @@ impl Drawing {
                         }
                     }
                 }
+                ModelPoint::Crossing(p) => name(&mut p.crossing.edge.body, old, new),
             }
         }
         fn anchor(a: &mut Anchor, old: &str, new: &str) {
@@ -1584,8 +1611,8 @@ impl Drawing {
                 }
                 K::Length { edge, .. } | K::Radial { edge, .. } => name(&mut edge.body, old, new),
                 K::Angle { a, b, .. } => {
-                    name(&mut a.body, old, new);
-                    name(&mut b.body, old, new);
+                    name(a.body_mut(), old, new);
+                    name(b.body_mut(), old, new);
                 }
                 K::Chain { points, .. } => {
                     for p in points {
@@ -1607,6 +1634,7 @@ impl Drawing {
                     name(&mut a.face.body, old, new);
                     name(&mut b.face.body, old, new);
                 }
+                K::FlatDistance { body, .. } | K::FlatLength { body, .. } | K::FlatRadial { body, .. } => name(body, old, new),
             }
         }
         for b in self.balloons.iter_mut() {
