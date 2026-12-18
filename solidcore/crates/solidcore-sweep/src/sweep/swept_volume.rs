@@ -38,6 +38,7 @@
 //! Deviations: no upstream counterpart.
 
 pub mod moves;
+pub mod planar;
 pub mod traced;
 
 use crate::eval::geometry::{Curve, Frame, Surface};
