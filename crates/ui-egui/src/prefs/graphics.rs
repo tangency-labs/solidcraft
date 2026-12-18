@@ -85,7 +85,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         ui_kit::settings_section(ui, "edges", tr!(app, "prefs.edges"), |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui_kit::text(ui, tr!(app, "ui.anti_aliasing"), ui_kit::Text::Heading("antialiasing"));
-                if app.msaa_at_setup.is_some_and(|in_use| in_use != app.preferences.msaa) {
+                if msaa_restart_pending(app.msaa_at_setup, app.preferences.msaa, &app.msaa_supported) {
                     ui_kit::settings_badge(ui, tr!(app, "prefs.graphics_page.restart"), true);
                 }
                 ui_kit::help_icon(ui, tr!(app, "settings.msaa_applies_on_restart"));
@@ -599,6 +599,15 @@ pub(super) fn saved_graphics_card(adapters: &[(String, String)], saved: &str) ->
     }
     let find = |matches: &dyn Fn(&str) -> bool| adapters.iter().position(|(name, _)| matches(name));
     find(&|name| name == saved).or_else(|| find(&|name| name.eq_ignore_ascii_case(saved))).or_else(|| find(&|name| same_graphics_card(saved, name)))
+}
+
+/// Whether the Anti-aliasing choice `chosen` waits for a restart: the 3D view, set up with
+/// `at_setup` (None: the host did not say), would draw another level with it. Levels are compared
+/// as drawn on this device (`supported`), so a choice the device draws as the one in use (WebGL
+/// draws 1x, and offers only Off) needs no restart.
+pub(super) fn msaa_restart_pending(at_setup: Option<u32>, chosen: u32, supported: &[u32]) -> bool {
+    use crate::gpu::supported_samples;
+    at_setup.is_some_and(|in_use| supported_samples(in_use, supported) != supported_samples(chosen, supported))
 }
 
 /// The saved adapter picker retains validation, persistence and all fallback notices.

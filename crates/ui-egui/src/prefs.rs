@@ -12477,6 +12477,21 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Anti-aliasing's "Restart needed" compares the levels the device draws: on WebGL, whose
+    /// only level is 1x, Off chosen over the default 4x changes nothing drawn and needs no
+    /// restart; elsewhere another level does.
+    #[test]
+    fn msaa_restart_badge_compares_the_levels_drawn() {
+        use super::graphics::msaa_restart_pending as pending;
+        assert!(!pending(Some(4), 1, &[1]), "WebGL draws 1x either way");
+        assert!(!pending(Some(4), 4, &[1, 2, 4, 8]));
+        assert!(pending(Some(4), 1, &[1, 2, 4, 8]));
+        assert!(pending(Some(4), 2, &[1, 2, 4]));
+        assert!(!pending(Some(8), 4, &[1, 4]), "8x is drawn at 4x on this device");
+        assert!(pending(Some(4), 1, &[]), "unknown counts: the levels as chosen");
+        assert!(!pending(None, 1, &[1, 2, 4, 8]), "a host that does not say");
+    }
+
     #[test]
     fn graphics_card_preference_persists_cancels_and_resets_without_changing_backend() {
         let dir = std::env::temp_dir().join(format!("solidcraft-graphics-card-{}", std::process::id()));
