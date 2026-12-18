@@ -503,6 +503,7 @@ mod tests {
         gn_solve_station_with, nurbs_partials, span, vec3, GnStation, StationOptions,
     };
     use super::*;
+    use crate::error::SolidError;
     use crate::geom::axis2_placement::Axis2Placement;
     use crate::geom::extent2d::Extent2d;
     use crate::geom::vector3d::sqrt;
@@ -791,6 +792,48 @@ mod tests {
                 assert!(off < 1e-10, "q {q}: {off:e}");
             }
         }
+    }
+
+    /// The series leaves the coefficients a truncation does not compute at 0
+    /// (`Trunc::computing`), as every other series operation does.
+    #[test]
+    fn the_series_keeps_only_what_the_truncation_computes() {
+        let mut x = [(); 4].map(|()| Ser::constant(0.0));
+        x[2].set(1, 0, 1.0);
+        let d = [(); 3].map(|()| Ser::constant(0.0));
+        let tr = Trunc::new(1, 0).unwrap();
+        let p = SharedProfile::sample();
+        // (x2 - slope x1) scale, with x1 = 0 and the shift the constant term's alone
+        assert_eq!(p.close_series(&d, &x, tr)[2].at(1, 0), 2.5);
+        assert_eq!(p.close_series(&d, &x, tr.computing(0, 0))[2].at(1, 0), 0.0);
+    }
+
+    /// The profile's equation stands for the heights only where one ball of one radius
+    /// closes on both tubes: a pair of radii is refused, not solved as the first's.
+    #[test]
+    fn a_shared_profile_station_takes_one_radius() {
+        let case = Case::new(1.0);
+        let opts = StationOptions {
+            rule: Some(StationRule::SharedProfile(case.shared())),
+            ..StationOptions::default()
+        };
+        let solved = gn_solve_station_with(
+            &case.k,
+            case.faces.each_ref(),
+            &case.leader,
+            leader(1.0).1(0.0),
+            case.seed(0.0),
+            [1.0, 0.5],
+            case.side,
+            Trunc::new(1, 0).unwrap(),
+            1e-9,
+            opts,
+        )
+        .0;
+        assert!(
+            matches!(solved, Err(SolidError::InvalidInput { .. })),
+            "{solved:?}"
+        );
     }
 
     /// Only a pair proved to share its profile, on the branch its feet run along.
