@@ -29,9 +29,9 @@
 //! piece of the flat, and of the half of each bend's zone on the panel's side, carried back along
 //! the bend's rays onto the panel's surface under the bend, between the tangent line and the
 //! sharp; laid out again, the bend carries that into its zone, so what the cut leaves of the bend
-//! bends. Where it reaches what can't hold it so yet (a roll, a tab, a hem's zone, a panel it
-//! would part), and laid out flat, it is kept as a cut of the sheet's: what it leaves of a bend
-//! bends, or is a tab of the one panel it still joins. Unfolded, the sheet lies in one
+//! bends. Where it reaches what can't hold it so yet (a roll, a tab, a hem's zone, a bend it
+//! opens onto a panel, a panel it would part), and laid out flat, it is kept as a cut of the
+//! sheet's: what it leaves of a bend bends, or is a tab of the one panel it still joins. Unfolded, the sheet lies in one
 //! plane, and such a cut with walls square to it is what the flat's faces lost, read over the
 //! whole flat at once, up to the sheet's outline where it reaches it. Every face the cut made
 //! must be read; checking each step, the sheet built again must also weigh what the cut body
@@ -2636,8 +2636,10 @@ fn keep_as_cut(out: &mut SurfaceSheet, dev: &Development, pieces: &[(Piece, Regi
 /// bend carries into its zone again when the sheet is laid out. Each such panel's region, as
 /// [`left`] leaves it without what it holds of the cut. None where the cut reaches what can't hold
 /// it so yet, and it stays a cut of the sheet's: a roll, a tab, the zone of a bend with no band of
-/// its panels under it (a hem), a half of a zone it can't be carried back out of within the
-/// tolerance, or a panel it would part.
+/// its panels under it (a hem), a bend it opens onto a panel across a tangent line (a later tab
+/// may fill that gap flat with the panel, past the bend's middle, which needs the bend's stored
+/// ends to move), a half of a zone it can't be carried back out of within the tolerance, or a
+/// panel it would part.
 fn on_panels(
     sk: &SurfaceSheet,
     dev: &Development,
@@ -2669,6 +2671,9 @@ fn on_panels(
             }
             Piece::Zone(z) => {
                 let Some(zone) = dev.zones.get(z) else { return Ok(None) };
+                if part.iter().any(|r| crate::sheet_surface::along(r, zone.near) || crate::sheet_surface::along(r, zone.far)) {
+                    return Ok(None);
+                }
                 let [pa, pb] = zone.panels;
                 for (b, i) in [(false, pa), (true, pb)] {
                     let (true, Some(back), Some(half)) = (flat(i), back(i), zone_half(&sk.sheet, dev, z, b)) else { return Ok(None) };
