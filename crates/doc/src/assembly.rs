@@ -1061,6 +1061,23 @@ impl Document {
         out
     }
 
+    /// Active associative mirror images mapped to their source occurrence id.
+    /// Each image is kept at the mirror placement of its source (`assembly.mirrors`) when both
+    /// occurrences are active at the current history position.
+    pub fn mirror_occurrence_sources(&self) -> std::collections::BTreeMap<u64, u64> {
+        if self.assembly.mirrors.is_empty() || self.occurrences.is_empty() {
+            return std::collections::BTreeMap::new();
+        }
+        let present: std::collections::HashSet<u64> = self.active_occurrences().map(|o| o.id).collect();
+        let mut out = std::collections::BTreeMap::new();
+        for m in self.assembly.mirrors.iter().take(crate::occurrence_mirror::MAX_MIRRORS) {
+            if m.occurrence != m.source && present.contains(&m.occurrence) && present.contains(&m.source) {
+                out.entry(m.occurrence).or_insert(m.source);
+            }
+        }
+        out
+    }
+
     /// Occurrences available at the current history position, in document order.
     pub fn active_occurrences(&self) -> impl Iterator<Item = &Occurrence> {
         let inactive = self.inactive_pattern_occurrences();
