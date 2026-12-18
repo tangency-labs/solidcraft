@@ -322,6 +322,8 @@ fn an_outline_as_a_point_is_refused_by_validation_saying_only_an_angle_takes_one
         from_model: None,
         text_height: None,
         length_format: None,
+        first_end: None,
+        second_end: None,
     };
     d.add_dimensions([Arc::new(one)]);
     let why = d.validate().unwrap_err().to_string();
