@@ -2105,56 +2105,50 @@ pub fn collapse_coincident_two_edge_faces(
 ) -> Result<bool> {
     let mut any = false;
     let faces = p1::faces(b, None)?;
-    // Pre-screen two-edge faces in parallel when there are enough candidates: fast certified
-    // lower-bound rejection avoids expensive `bounds::curves` refinement on clearly separated
-    // edges, and parallel evaluation speeds up remaining candidates. Once any collapse mutates
-    // the B-rep, subsequent candidates recompute against the mutated state.
-    let mut cand_map: BTreeMap<FaceId, std::result::Result<f64, ()>> = BTreeMap::new();
+    // Two-edge faces are bounded beside each other when there are enough of them. Each face's
+    // answer is the serial loop's: the reads' errors (an edge without a curve, a dangling id)
+    // are the collapse's, met when the serial loop reaches the face. Once a collapse changes the
+    // B-rep, the faces after it are bounded again on the changed one.
+    let mut cand_map: BTreeMap<FaceId, Result<Option<f64>>> = BTreeMap::new();
     let mut cands: Vec<(FaceId, EdgeId, EdgeId, bool, f64)> = Vec::new();
     for &f in &faces {
         if b.face(f).is_err() {
             continue;
         }
-        let Some(TwoEdgeFace {
+        // a face this pass cannot read is left to the serial loop, which reports it there
+        let Ok(Some(TwoEdgeFace {
             keep,
             gone,
             reversed,
             ..
-        }) = two_edge_face(b, f)?
+        })) = two_edge_face(b, f)
         else {
             continue;
         };
-        let tol = edge::tolerance(b, keep)?;
-        if !within(edge::tolerance(b, gone)?, tol) {
+        let (Ok(tol), Ok(gone_tol)) = (edge::tolerance(b, keep), edge::tolerance(b, gone)) else {
+            continue;
+        };
+        if !within(gone_tol, tol) {
             continue;
         }
         cands.push((f, keep, gone, reversed, tol));
     }
+    // How far apart the face's two edges are, `None` where it is not enclosed.
     let eval_pair = |b_ref: &Brep,
                      keep: EdgeId,
                      gone: EdgeId,
                      reversed: bool,
                      tol: f64|
-     -> std::result::Result<f64, ()> {
-        let Ok(ik) = edge::interval(b_ref, keep) else {
-            return Err(());
-        };
-        let Ok(ig) = edge::interval(b_ref, gone) else {
-            return Err(());
-        };
-        let Ok(ck) = curve_of(b_ref, keep) else {
-            return Err(());
-        };
-        let Ok(cg) = curve_of(b_ref, gone) else {
-            return Err(());
-        };
-        let rk = [ik.min(), ik.max()];
+     -> Result<Option<f64>> {
+        let (ik, ig) = (edge::interval(b_ref, keep)?, edge::interval(b_ref, gone)?);
+        let ck = curve_of(b_ref, keep)?;
+        let cg = curve_of(b_ref, gone)?;
         let rg = if reversed {
             [ig.max(), ig.min()]
         } else {
             [ig.min(), ig.max()]
         };
-        bounds::curves_within(ck, rk, cg, rg, 0.0, tol).map_err(|_| ())
+        Ok(bounds::curves_within(ck, [ik.min(), ik.max()], cg, rg, 0.0, tol).ok())
     };
     if cands.len() >= 4 && !crate::beside::declines(k) {
         let b_ref: &Brep = b;
@@ -2192,21 +2186,17 @@ pub fn collapse_coincident_two_edge_faces(
             continue;
         }
         let (ik, _ig) = (edge::interval(b, keep)?, edge::interval(b, gone)?);
-        let d = if any {
-            eval_pair(b, keep, gone, reversed, tol)
-        } else {
-            match cand_map.remove(&f) {
-                Some(res) => res,
-                None => eval_pair(b, keep, gone, reversed, tol),
-            }
+        let d = match cand_map.remove(&f) {
+            Some(bounded) if !any => bounded?,
+            _ => eval_pair(b, keep, gone, reversed, tol)?,
         };
         let d = match d {
-            Ok(d) if d <= tol => d,
-            Ok(d) => {
+            Some(d) if d <= tol => d,
+            Some(d) => {
                 healed.refused_faces.push((f, Refusal::NotCoincident(d)));
                 continue;
             }
-            Err(()) => {
+            None => {
                 healed
                     .refused_faces
                     .push((f, Refusal::NotCoincident(f64::INFINITY)));
@@ -5228,5 +5218,74 @@ mod tests {
                 EndTrimOutcome::None => "None".to_string(),
             }
         );
+    }
+
+    /// A sphere sector of 90 degrees: its two flat half disks and its lune are each bounded by
+    /// two edges between the poles. Every edge gets one tolerance, so no face is refused for
+    /// growing a tolerance. The faces with the edges the collapse keeps and removes.
+    fn sector_with_two_edge_faces() -> (
+        crate::kernel::Kernel,
+        crate::topology::Brep,
+        Vec<(
+            crate::topology::FaceId,
+            crate::topology::EdgeId,
+            crate::topology::EdgeId,
+        )>,
+    ) {
+        use super::*;
+        let mut k = Kernel::default();
+        let mut b = crate::primitive::api_primitives::create_partial_sphere(
+            &mut k,
+            Point3::ZERO,
+            5.0,
+            0.0,
+            90.0,
+        )
+        .unwrap();
+        for e in b.edge_list().to_vec() {
+            b.edge_mut(e).unwrap().tolerance = 1.0e-6;
+        }
+        let faces: Vec<_> = p1::faces(&b, None)
+            .unwrap()
+            .into_iter()
+            .filter_map(|f| two_edge_face(&b, f).unwrap().map(|t| (f, t.keep, t.gone)))
+            .collect();
+        assert!(!faces.is_empty(), "the sector has no two-edge face");
+        (k, b, faces)
+    }
+
+    /// [`super::collapse_coincident_two_edge_faces`] on `b`, outside an edit: the tests below
+    /// end before any face is collapsed.
+    fn collapse_two_edge_faces_of(
+        k: &mut crate::kernel::Kernel,
+        b: &mut crate::topology::Brep,
+    ) -> crate::error::Result<super::Healed> {
+        use crate::geom::attribute::AttributeStore;
+        use crate::topology::topology::NotifyRecords;
+        let key_of = |_: crate::error::EntityRef| crate::geom::object::ObjectRef {
+            type_code: crate::topology::edge::TYPE,
+            key: crate::geom::attribute::ObjectKey(7),
+        };
+        let (mut records, mut attributes) = (NotifyRecords::new(), AttributeStore::default());
+        let mut env = super::NotifyEnv {
+            records: &mut records,
+            attributes: &mut attributes,
+            context: None,
+            key_of: &key_of,
+        };
+        let mut healed = super::Healed::default();
+        super::collapse_coincident_two_edge_faces(k, b, &mut env, &mut healed)?;
+        Ok(healed)
+    }
+
+    /// An edge of a two-edge face without a curve is an error of the collapse, as it was before
+    /// the faces were screened beside each other, not a face refused as infinitely far apart.
+    #[test]
+    fn a_two_edge_face_whose_edge_has_no_curve_is_an_error_not_a_refusal() {
+        let (mut k, mut b, faces) = sector_with_two_edge_faces();
+        let (_, _, gone) = faces[0];
+        b.edge_mut(gone).unwrap().curve = None;
+        let r = collapse_two_edge_faces_of(&mut k, &mut b);
+        assert!(r.is_err(), "{r:?}");
     }
 }
