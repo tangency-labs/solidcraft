@@ -1329,6 +1329,8 @@ fn a_fillet_keeps_its_geometric_limit_when_the_corner_does_not_build() {
     assert!(text.contains("geometry limits the radius to 0.5"), "{text}");
     assert!(text.contains("a smaller size may still fail at corners"), "{text}");
     assert!(!text.contains("it builds at"), "{text}");
+    // A curvature bound alone proves no successful trial radius.
+    assert!(!text.contains("largest radius that fits"), "{text}");
 }
 
 /// [`timed`] with the chamfers on its worker thread made by the ball
