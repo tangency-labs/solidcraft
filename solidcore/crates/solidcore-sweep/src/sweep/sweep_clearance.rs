@@ -34,7 +34,7 @@ use crate::Result;
 /// Those of the topology queries, the boxes, the curves' evaluations and their copies; a
 /// cancellation of a solve.
 pub fn an_end_edge_pierces_a_face(
-    k: &Kernel,
+    k: &mut Kernel,
     body: &Brep,
     profile: &[crate::curve::curve::Curve],
     path: &[crate::curve::curve::Curve],
@@ -51,6 +51,7 @@ pub fn an_end_edge_pierces_a_face(
     // the solves classify on the B-rep: a copy, made only now
     let mut copy = crate::topology::brep::p3::brep_copy(k, body)?;
     let b = &mut copy;
+    let k: &Kernel = k;
     let planes = [start, end].map(|m| {
         let o = moved(m, origin);
         let n = moved(m, origin + normal) - o;
