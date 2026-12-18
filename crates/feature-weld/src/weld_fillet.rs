@@ -293,7 +293,10 @@ impl FilletNotice {
             | Self::ThroatUnderMinimum { joint, .. }
             | Self::LegUnderMinimum { joint, .. }
             | Self::LegPastEdge { joint, .. }
-            | Self::ConcavityPastStandard { joint, .. } => joint,
+            | Self::ConcavityPastStandard { joint, .. }
+            | Self::BranchPastPrequalified { joint, .. }
+            | Self::StopsPastFilletAngle { joint, .. }
+            | Self::StopsWhereLegLeavesFace { joint, .. } => joint,
         }
     }
 }
@@ -892,7 +895,7 @@ fn tube_beta(a: &Body, f: usize, b: &Body, g: usize) -> Option<f64> {
         return None;
     };
     // parallel axes are two tubes side by side, not a branch
-    let parallel = solidcraft_kernel::directions_parallel(u.vec(), v.vec(), solidcraft_kernel::PARALLEL_ANGLE);
+    let parallel = cad_geom::affine::directions_parallel(u.vec().into(), v.vec().into(), cad_geom::affine::PARALLEL_ANGLE);
     (!parallel && r1 > 0.0 && r2 > 0.0).then(|| r1.min(r2) / r1.max(r2))
 }
 
