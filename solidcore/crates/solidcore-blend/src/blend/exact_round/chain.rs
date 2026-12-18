@@ -114,6 +114,10 @@ pub struct ChainFace {
     pub centre: V3,
     /// The net's natural normal, du x dv, points out of the material.
     pub forward: bool,
+    /// The net's v at the link's start and at its end (the sections' rows): the face's
+    /// contacts run along v between them, at u = 0 on the cap and u = 1 down the side, and its
+    /// sections along u at them.
+    pub v_span: [f64; 2],
 }
 
 /// A chain's rounds: each vertex's section (in chain order: link k starts at section k) and
@@ -555,6 +559,9 @@ pub fn chain_round(chain: &Chain<'_>) -> Option<ChainRound> {
                     o
                 };
                 let (r0, r1) = (shift(lo - 1e-6), shift(hi + 1e-6));
+                // the sections' rows in the net's v, linear along the line
+                let v_at = |s: f64| (s - (lo - 1e-6)) / ((hi + 1e-6) - (lo - 1e-6));
+                let v_span = [v_at(0.0), v_at(dot(sub(l.to, l.from), t))];
                 ChainFace {
                     cap_contact: (
                         Curve::Line {
@@ -583,6 +590,7 @@ pub fn chain_round(chain: &Chain<'_>) -> Option<ChainRound> {
                     arc: false,
                     centre,
                     forward,
+                    v_span,
                 }
             }
             Run::About(c, angle) => {
@@ -630,6 +638,8 @@ pub fn chain_round(chain: &Chain<'_>) -> Option<ChainRound> {
                     arc: true,
                     centre,
                     forward,
+                    // the contact arcs and the net turn alike, at the same weights
+                    v_span: [0.0, 1.0],
                 }
             }
         };

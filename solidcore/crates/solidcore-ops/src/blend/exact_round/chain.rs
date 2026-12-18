@@ -492,10 +492,16 @@ pub(super) fn round_chain(input: &Input<'_>, picked: &[u32], radius: f64) -> Opt
             touched.push((f, new));
         }
         let fi = idx(out.faces.len())?;
-        let use_of = |edge: u32, forward: bool| OrientedEdge {
+        // the round's pcurves, exact: its sections along u at the link's ends, its contacts
+        // along v (u = 0 on the cap, 1 down the side), each the way its edge runs
+        let [v0, v1] = face.v_span;
+        let use_of = |edge: u32, forward: bool, from: [f64; 2], to: [f64; 2]| OrientedEdge {
             edge,
             forward,
-            pcurve: bare_pcurve(),
+            pcurve: Curve2::Spline {
+                knots: vec![0.0, 0.0, 1.0, 1.0],
+                points: vec![from, to],
+            },
         };
         out.faces.push(Face {
             surface: record_surface(face.label.clone()).ok()?,
@@ -506,16 +512,13 @@ pub(super) fn round_chain(input: &Input<'_>, picked: &[u32], radius: f64) -> Opt
             domain: face.domain,
             loops: vec![Loop::Edges {
                 edges: vec![
-                    use_of(e0, true),
-                    use_of(cb, true),
-                    use_of(e1, false),
-                    use_of(ca, false),
+                    use_of(e0, true, [0.0, v0], [1.0, v0]),
+                    use_of(cb, true, [1.0, v0], [1.0, v1]),
+                    use_of(e1, false, [0.0, v1], [1.0, v1]),
+                    use_of(ca, false, [0.0, v0], [0.0, v1]),
                 ],
             }],
         });
-        for e in [e0, cb, e1, ca] {
-            touched.push((fi, e));
-        }
         let shell = out.shells.iter_mut().find_map(|s| match s {
             Shell::Faces { faces, .. } if faces.iter().any(|o| o.face == cap) => Some(faces),
             _ => None,
@@ -532,6 +535,22 @@ pub(super) fn round_chain(input: &Input<'_>, picked: &[u32], radius: f64) -> Opt
             arc: face.arc,
         });
     }
+    // the plane faces the rounds change (the cap, a plane side, a plane a seam ends on): their
+    // pcurves anew on the plane, exact, as `exact_round`'s, and their domains round their loops
+    let changed: Vec<bool> = (0..out.edges.len())
+        .map(|e| e >= rec.edges.len() || touched.iter().any(|&(_, t)| t as usize == e))
+        .collect();
+    let mut planes: Vec<u32> = touched.iter().map(|&(f, _)| f).collect();
+    planes.sort_unstable();
+    planes.dedup();
+    planes.retain(|&f| input.plane(f).is_some());
+    for &f in &planes {
+        let (plane, _) = input.plane(f)?;
+        let mut face = out.faces.get(f as usize)?.clone();
+        super::replane(&mut face, plane, &out.edges, &out.vertices, &changed, tol)?;
+        *out.faces.get_mut(f as usize)? = face;
+    }
+    touched.retain(|(f, _)| !planes.contains(f));
     finish(rec, out, &touched, &made, made_as)
 }
 
