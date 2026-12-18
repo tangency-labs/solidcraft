@@ -74,12 +74,11 @@ fn contact_depth_reads_the_solids_instead_of_their_meshes() {
     }
 }
 
-fn post_and_spline_shell_on_a_plate() -> Session {
-    let mut s = Session::default();
-    part(&mut s, "Base", &[block([0.0, 0.0, 0.0], [100.0, 40.0, 10.0], "new")]);
-    part(&mut s, "Post", &[block([10.0, 10.0, 5.0], [20.0, 20.0, 25.0], "new")]);
+/// The closed outline through these points, extruded 10 mm from z = 0 and shelled 1 mm: its
+/// offset faces carry a procedural definition, which has no depth enclosure.
+fn spline_shell(s: &mut Session) {
     part(
-        &mut s,
+        s,
         "Shell",
         &[
             ("sketch.create", json!({"plane": "XY", "name": "Outline"})),
@@ -92,11 +91,100 @@ fn post_and_spline_shell_on_a_plate() -> Session {
             ("solid.shell", json!({"faces": [], "thickness": 1, "body": "Wall"})),
         ],
     );
+}
+
+fn post_and_spline_shell_on_a_plate() -> Session {
+    let mut s = Session::default();
+    part(&mut s, "Base", &[block([0.0, 0.0, 0.0], [100.0, 40.0, 10.0], "new")]);
+    part(&mut s, "Post", &[block([10.0, 10.0, 5.0], [20.0, 20.0, 25.0], "new")]);
+    spline_shell(&mut s);
     s
 }
 
+/// The 150 x 40 plate (its top at z = 0) `extra` bodies of the part `Plate`, [`spline_shell`]
+/// resting on it, and a slider named `Rail` moving the shell along `axis`.
+fn spline_shell_on_a_plate(axis: [f64; 3], extra: &[(&'static str, Value)]) -> Session {
+    let mut s = Session::default();
+    let plate = [block([0.0, 0.0, -10.0], [150.0, 40.0, 0.0], "new")];
+    part(&mut s, "Plate", &plate.iter().chain(extra).cloned().collect::<Vec<_>>());
+    spline_shell(&mut s);
+    let at = json!({"occurrence": 0, "point": [0, 0, 0], "z": axis});
+    run(&mut s, "joint.as_built", json!({"type": "slider", "a": 0, "b": "Shell", "at": at, "name": "Rail"}));
+    s
+}
+
+/// [`spline_shell_on_a_plate`] along x, with a 4 x 2.5 x 6 peg in the shell's box beyond each tip:
+/// the left one a body of the plate the shell rests on, so that pair touches at the start with
+/// their boxes overlapping, the right one a part `Right`. The outline runs through its tips
+/// (25, 20) and (125, 20) and along its lower side through (42.1, 13.43), (75, 9) and
+/// (107.9, 13.43), so the pegs (y 9.5 to 12, x 26 to 30 and 120 to 124, z 2 to 8) stand below it
+/// and 2 mm above the plate. Between (42.1, 13.43) and (75, 9) the outline passes y = 11, inside
+/// the pegs' height, so driven 45 mm down the left peg (its face at x = 30) has been met; likewise
+/// the right one (at x = 120) driven 45 mm up.
+fn spline_shell_between_pegs() -> Session {
+    let mut s = spline_shell_on_a_plate([1.0, 0.0, 0.0], &[block([26.0, 9.5, 2.0], [30.0, 12.0, 8.0], "new")]);
+    part(&mut s, "Right", &[block([120.0, 9.5, 2.0], [124.0, 12.0, 8.0], "new")]);
+    s
+}
+
+/// Whether a stop is between the parts named `a` and `b` (`Name:1`).
+fn stopped_by(by: &Value, a: &str, b: &str) -> bool {
+    let names = [by["a"].as_str(), by["b"].as_str()];
+    let named = |n: &str| names.iter().any(|x| x.is_some_and(|x| x.split(':').next() == Some(n)));
+    named(a) && named(b)
+}
+
+/// Clear of the pegs in its box, the shell makes pairs the depth bracket cannot decide (its offset
+/// faces); their exact shared volume says clear.
 #[test]
-fn an_unenclosed_spline_shell_keeps_the_proved_box_overlap() {
+fn a_spline_shell_clear_of_parts_in_its_box_checks_clear() {
+    let mut s = spline_shell_between_pegs();
+    run(&mut s, "motion.study", json!({"name": "Nudge", "steps": 2, "keys": [{"joint": "Rail", "points": [[0, 0], [2, 1]]}]}));
+    let r = run(&mut s, "motion.interference", json!({"study": "Nudge", "occurrences": ["Shell"], "against": ["Plate", "Right"]}));
+    assert_eq!(r["collisions"], json!([]), "{r}");
+    assert_eq!((&r["clear"], &r["truncated"]), (&json!(true), &json!(false)), "{r}");
+}
+
+/// The shell slides on the plate it rests on, whose peg in the shell's box leaves their depth
+/// undecided at every sample: 1 mm up (as far as the interference study above) stays clear, and
+/// on up it stops at the right peg, never at the plate.
+#[test]
+fn a_spline_shell_resting_on_a_plate_sweeps_to_a_peg() {
+    let mut s = spline_shell_between_pegs();
+    let clear = run(&mut s, "joint.sweep", json!({"joint": "Rail", "from": 0, "to": 1, "step": 0.5}));
+    assert_eq!(clear["touching_at_start"].as_array().map(Vec::len), Some(1), "{clear}");
+    assert!(clear["stopped_by"].is_null(), "{clear}");
+    let met = run(&mut s, "joint.sweep", json!({"joint": "Rail", "from": 0, "to": 50, "step": 1}));
+    assert!(stopped_by(&met["stopped_by"], "Shell", "Right"), "{met}");
+    let at = met["stopped_at"].as_f64().unwrap_or(f64::NAN);
+    assert!(at > 0.0 && at < 45.0, "{met}");
+}
+
+/// Pushed down into the plate it rests on, the shell stops where it stands: it shares volume with
+/// the plate as soon as it goes down.
+#[test]
+fn a_spline_shell_pushed_into_the_plate_it_rests_on_stops_at_once() {
+    let mut s = spline_shell_on_a_plate([0.0, 0.0, 1.0], &[]);
+    let r = run(&mut s, "joint.sweep", json!({"joint": "Rail", "from": 0, "to": -1, "step": 0.25, "refine": 0.001}));
+    assert!(stopped_by(&r["stopped_by"], "Shell", "Plate"), "{r}");
+    let at = r["stopped_at"].as_f64().unwrap_or(f64::NAN);
+    assert!((-0.0011..=0.0).contains(&at), "{r}");
+}
+
+/// Both ways along the plate it rests on, the shell's limits are the pegs: the plate's own on the
+/// left, the part `Right` on the right.
+#[test]
+fn find_limits_of_a_spline_shell_resting_on_a_plate_are_its_pegs() {
+    let mut s = spline_shell_between_pegs();
+    let r = run(&mut s, "joint.find_limits", json!({"joint": "Rail", "step": 1}));
+    let v = &r["values"][0];
+    let (min, max) = (v["min"].as_f64().unwrap_or(f64::NAN), v["max"].as_f64().unwrap_or(f64::NAN));
+    assert!(stopped_by(&v["min_by"], "Shell", "Plate") && min > -45.0 && min < 0.0, "{r}");
+    assert!(stopped_by(&v["max_by"], "Shell", "Right") && max > 0.0 && max < 45.0, "{r}");
+}
+
+#[test]
+fn an_unenclosed_spline_shell_is_decided_by_its_shared_volume() {
     use solidcraft_kernel::api::record::brep::{Surface, blend::BlendDefinition};
 
     let s = post_and_spline_shell_on_a_plate();
@@ -117,16 +205,22 @@ fn an_unenclosed_spline_shell_keeps_the_proved_box_overlap() {
     );
 
     let (hits, complete) = geometry.hits(&s, &mut 0, usize::MAX, true).unwrap();
-    assert!(!complete);
-    let [(a, b, depth)] = hits.as_slice() else { panic!("expected one proved hit: {hits:?}") };
-    assert_eq!(member_pair(&a.0, &b.0), member_pair(&MemberKey::Occurrence(base), &MemberKey::Occurrence(post)));
+    assert!(complete, "{hits:?}");
+    let depth = |other: u64| {
+        let pair = member_pair(&MemberKey::Occurrence(base), &MemberKey::Occurrence(other));
+        hits.iter().find(|(a, b, _)| member_pair(&a.0, &b.0) == pair).map(|h| h.2)
+    };
+    assert_eq!(hits.len(), 2, "{hits:?}");
     // The bottom of the post lies halfway through the 10 mm plate. A point at
     // its centre attains 5 mm of clearance, the most any point in the plate can reach.
-    assert!((4.998..=5.0).contains(depth), "{depth}");
+    assert!(depth(post).is_some_and(|d| (4.998..=5.0).contains(&d)), "{hits:?}");
+    // The shell's wall stands in the plate (z 0 to 10, x 25 to 100 of the outline): no depth is
+    // certified for its offset faces, and its shared volume finds it.
+    assert_eq!(depth(shell), Some(0.0), "{hits:?}");
 }
 
 #[test]
-fn a_truncated_study_does_not_count_an_undecided_sample_as_checked() {
+fn a_truncated_study_counts_the_sample_its_shared_volume_decided() {
     use super::super::analysis::{checked_pairs, interference_within};
 
     let mut s = post_and_spline_shell_on_a_plate();
@@ -137,15 +231,15 @@ fn a_truncated_study_does_not_count_an_undecided_sample_as_checked() {
     let geometry = checked_pairs(&s, &p, "motion.interference").unwrap();
     let mut work = geometry.placement_work();
     let (hits, complete) = geometry.hits(&s, &mut work, usize::MAX, true).unwrap();
-    assert_eq!(hits.len(), 1);
-    assert!(!complete);
+    assert_eq!(hits.len(), 2);
+    assert!(complete);
 
     // Exactly enough work for the first sample, so the next one is never checked.
     let result = interference_within(&mut s, &p, work, None).unwrap();
     assert_eq!(result["truncated"], true, "{result}");
-    assert_eq!(result["samples"], 0, "{result}");
-    assert_eq!(result["collisions"].as_array().unwrap().len(), 1, "{result}");
-    assert!(result["checked_to"].is_null(), "{result}");
+    assert_eq!(result["samples"], 1, "{result}");
+    assert_eq!(result["collisions"].as_array().unwrap().len(), 2, "{result}");
+    assert_eq!(result["checked_to"], json!(0.0), "{result}");
 }
 
 #[test]
@@ -193,7 +287,7 @@ fn contact_depth_refuses_an_overflowing_placement() {
 }
 
 #[test]
-fn contact_depth_at_the_threshold_leaves_a_partial_check() {
+fn contact_depth_at_the_threshold_falls_back_to_the_shared_volume() {
     let s = slider();
     let mut geometry = ContactGeometry::new(&s).unwrap();
     let frames = geometry.frames(&s).unwrap();
@@ -207,8 +301,12 @@ fn contact_depth_at_the_threshold_leaves_a_partial_check() {
         cached.exact_box = cached.body.exact_bounds().unwrap();
         cached.size = 1250.0;
     }
+    // The spheres share a lens 0.125 mm deep: the bracket at that tolerance does not decide,
+    // and their exact shared volume finds them passing into each other.
     let (hits, complete) = geometry.hits(&s, &mut 0, usize::MAX, true).unwrap();
-    assert!(hits.is_empty() && !complete);
+    assert!(complete, "{hits:?}");
+    let [(_, _, depth)] = hits.as_slice() else { panic!("expected one hit: {hits:?}") };
+    assert!((0.0..=0.125 + 1e-9).contains(depth), "{hits:?}");
 }
 
 fn rail_value(s: &Session) -> f64 {
