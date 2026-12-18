@@ -618,13 +618,14 @@ fn a_plane_with_a_hole_and_the_hole_s_wall_convert_and_the_solid_keeps_its_volum
 ///
 /// The cut leaves the cylinder's seam inside the half, so the kernel splits the round side there
 /// into two faces (436.779 + 191.539 mm² on 0.66.0, the seam about 35° round from +x). The seam's
-/// place is the kernel's, so the side is picked at 0° and ±80°: whichever faces those hit (picks on
-/// one face count once), the distinct faces converted make up the whole side, and their areas sum
-/// to π·10·20.
+/// place is the kernel's, so the side is picked at 0° and ±80°: with the seam anywhere between
+/// −80° and 80°, the picks hit every piece (picks on one face count once), the distinct faces
+/// converted make up the whole side, and their areas sum to π·10·20.
 #[test]
 fn a_half_cylinder_a_hemisphere_a_torus_and_a_cone_convert_with_their_areas() {
+    use cad_geom::det::DetMath;
     use std::f64::consts::PI;
-    let (c80, s80) = (10.0 * 80.0_f64.to_radians().cos(), 10.0 * 80.0_f64.to_radians().sin());
+    let (c80, s80) = (10.0 * 80.0_f64.to_radians().det_cos(), 10.0 * 80.0_f64.to_radians().det_sin());
     let cases: [(&str, Value, Option<Value>, Value, f64); 4] = [
         (
             "solid.cylinder",
