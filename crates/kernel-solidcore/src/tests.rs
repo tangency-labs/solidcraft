@@ -5816,7 +5816,7 @@ fn a_moved_or_mirrored_rounded_tip_keeps_its_rounds_for_a_later_round() {
         ("mirrored", mirror, Vec3::new(-685.56, 952.4, -7.5)),
     ] {
         let moved = transform_matrix(&rounded, m).unwrap();
-        assert!(moved.rounds().is_some(), "{what}: the body keeps the rounds that made it");
+        assert!(moved.rounds.as_deref().and_then(crate::blend_corner::RoundsOf::get).is_some(), "{what}: the body keeps the rounds that made it");
         let got = tip_round(&moved, tip);
         assert!(rel(got, want) <= 1e-6, "{what}: {got} vs {want}");
     }

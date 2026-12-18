@@ -373,9 +373,10 @@ pub struct Body {
     pub(crate) unchecked: Option<std::sync::Arc<crate::validation::Unchecked>>,
     /// The constant-radius rounds that made this body from another, when they did
     /// ([`crate::blend_corner::Rounds`]): a later round at a corner where they meet blends them
-    /// again with it. Anything else that makes a body leaves it out, and so does every new
-    /// history: the rounds are over the body its history is over.
-    pub(crate) rounds: Option<std::sync::Arc<crate::blend_corner::Rounds>>,
+    /// again with it. A move that keeps lengths carries them ([`crate::blend_corner::moved_rounds`]);
+    /// anything else that makes a body leaves them out, and so does every new history: the rounds
+    /// are over the body its history is over, unless they carry their own step.
+    pub(crate) rounds: Option<std::sync::Arc<crate::blend_corner::RoundsOf>>,
     /// What is known of this record ([`crate::validation::Known`]): SMLib's check of it and the
     /// heals tried on it that kept nothing, made once and shared by clones, which share the
     /// record. A body made of another record starts with nothing known.
@@ -2233,16 +2234,19 @@ impl Body {
     /// radius), turning at sharp side edges as `turn` says, made it from `before`
     /// ([`crate::blend_corner::Rounds`]).
     pub(crate) fn with_rounds(mut self, before: &Body, edges: Vec<(usize, f64)>, turn: crate::FilletTurn) -> Self {
-        self.rounds = Some(std::sync::Arc::new(crate::blend_corner::Rounds { before: before.clone(), edges, turn }));
+        let rounds = crate::blend_corner::Rounds { before: before.clone(), edges, turn, step: None };
+        self.rounds = Some(std::sync::Arc::new(crate::blend_corner::RoundsOf::Made(rounds)));
         self
     }
 
     /// The constant-radius rounds that made this body, when they did: the body they were made
     /// on, each edge they rounded (its index in that body's edge order) with its radius, and how
     /// they turn at sharp side edges. A later round at a corner where they meet blends them again
-    /// with it, so a saved model keeps this with the body ([`Body::with_rounds_of`]).
+    /// with it, so a saved model keeps this with the body ([`Body::with_rounds_of`]). The rounds
+    /// of a body this one is a moved or mirrored copy of are not given: they are not over this
+    /// body's history, and a saved model does not keep them.
     pub fn rounds(&self) -> Option<(&Body, &[(usize, f64)], crate::FilletTurn)> {
-        self.rounds.as_deref().map(|r| (&r.before, r.edges.as_slice(), r.turn))
+        self.rounds.as_deref().and_then(crate::blend_corner::RoundsOf::made).map(|r| (&r.before, r.edges.as_slice(), r.turn))
     }
 
     /// This body as the rounds of `edges` (turning as `turn` says) made it from `before`, as
