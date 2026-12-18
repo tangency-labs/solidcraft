@@ -65,7 +65,7 @@ use solidcore::sweep::segments::{
     build_faces, line_placements, section_past_corner, segments_square_to, sweep_along_segments,
     sweep_round_closed_segments, turn_placements,
 };
-use solidcore::sweep::skin_ends::SkinEnd;
+use solidcore::sweep::skin_ends::{SkinEnd, SkinStarts};
 use solidcore::sweep::skin_round_walls::{arc_round_wall, walls_as_cylinders, RoundWall};
 use solidcore::topology::brep::p1::ParallelProjectionOptions;
 use solidcore::topology::brep::p3::new_brep;
@@ -2258,7 +2258,45 @@ pub fn unify_loft_curves(columns: &[Vec<LoftCurve>]) -> Result<Vec<Vec<LoftCurve
 /// [`Error::Argument`] for a section or number refused; the kernel's status; [`Error::Empty`],
 /// [`Error::NotSolid`].
 pub fn loft(sections: &[Vec<Curve>], degree: u32, cap: bool) -> Result<Body> {
-    skinned_loft(sections, degree, cap, [LoftLeave::default(); 2], false)
+    loft_with(sections, degree, cap, LoftOptions::default())
+}
+
+/// Choices for [`loft_with`]; [`LoftOptions::default`] is [`loft`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoftOptions {
+    /// A section loop that is one full circle, after a full circle on a parallel section, is
+    /// started at the angle the circle before starts at (`true`, the default and [`loft`]'s), so
+    /// where a circle was drawn from does not twist the wall between them (a bore between holed
+    /// squares, tangency-labs/solidcraft#33724). `false` keeps each circle's start as given: a
+    /// ruled loft between two circles started a quarter turn apart joins the point at angle θ
+    /// on one to θ + 90° on the other, a hyperboloid of one sheet. Other loops are not touched
+    /// either way (the kernel's `sweep::skin_ends::SkinStarts`).
+    pub align_circle_seams: bool,
+}
+
+impl Default for LoftOptions {
+    fn default() -> Self {
+        Self {
+            align_circle_seams: true,
+        }
+    }
+}
+
+/// [`loft`] with `options` ([`LoftOptions`]).
+///
+/// # Errors
+/// As [`loft`].
+pub fn loft_with(
+    sections: &[Vec<Curve>],
+    degree: u32,
+    cap: bool,
+    options: LoftOptions,
+) -> Result<Body> {
+    let starts = SkinStarts {
+        align_circle_seams: options.align_circle_seams,
+        ..SkinStarts::default()
+    };
+    skinned_loft(sections, degree, cap, [LoftLeave::default(); 2], starts)
 }
 
 /// How a loft leaves its first section and arrives at its last, against the loft with no
@@ -2356,16 +2394,17 @@ pub fn loft_leaving(
     cap: bool,
     leaves: [LoftLeave; 2],
 ) -> Result<Body> {
-    skinned_loft(sections, degree, cap, leaves, true)
+    skinned_loft(sections, degree, cap, leaves, SkinStarts::MATCHED)
 }
 
-/// The skin of [`loft`] and [`loft_leaving`]: `matched` keeps the sections' starts.
+/// The skin of [`loft`], [`loft_with`] and [`loft_leaving`], its sections started as `starts`
+/// says.
 fn skinned_loft(
     sections: &[Vec<Curve>],
     degree: u32,
     cap: bool,
     leaves: [LoftLeave; 2],
-    matched: bool,
+    starts: SkinStarts,
 ) -> Result<Body> {
     if sections.len() < 2 || sections.len() > MAX_CURVES || !(1..=3).contains(&degree) {
         return Err(Error::Argument);
@@ -2394,7 +2433,7 @@ fn skinned_loft(
             degree as usize,
             cap,
             ends,
-            matched,
+            starts,
         );
         match skin {
             Ok(r) => finish_closed(k, r.brep, if cap { Expect::SOLID } else { Expect::FACES }),
@@ -2606,7 +2645,7 @@ type Traced = Option<Vec<(FaceId, Vec<usize>)>>;
 /// degree outside 1 to 3, more than [`MAX_CURVES`] curves in all or a curve refused; the
 /// kernel's status; [`Error::Empty`].
 pub fn loft_sheet(sections: &[Vec<Curve>], degree: u32) -> Result<(Body, Option<Vec<Vec<usize>>>)> {
-    skinned_sheet(sections, degree, [SkinEnd::Free; 2], false)
+    skinned_sheet(sections, degree, [SkinEnd::Free; 2], SkinStarts::default())
 }
 
 /// [`loft_sheet`] through sections matched and started alike, leaving its first section and
@@ -2621,7 +2660,7 @@ pub fn loft_sheet_leaving(
     degree: u32,
     leaves: [LoftLeave; 2],
 ) -> Result<(Body, Option<Vec<Vec<usize>>>)> {
-    skinned_sheet(sections, degree, leave_ends(leaves), true)
+    skinned_sheet(sections, degree, leave_ends(leaves), SkinStarts::MATCHED)
 }
 
 /// [`loft_sheet_leaving`] with how it leaves its first section and arrives at its last given
@@ -2637,7 +2676,7 @@ pub fn loft_sheet_with_ends(
     sections: &[Vec<Curve>],
     ends: [LoftEnd; 2],
 ) -> Result<(Body, Option<Vec<Vec<usize>>>)> {
-    skinned_sheet(sections, 3, square_ends(ends)?, true)
+    skinned_sheet(sections, 3, square_ends(ends)?, SkinStarts::MATCHED)
 }
 
 /// `ends` as the kernel's skin takes them, checked: at least one square or drafted, each one's
@@ -2726,13 +2765,13 @@ pub fn loft_strip_without_area(
         .find_map(|(k, pair)| (0..curves).find(|j| on_a_line(pair, *j)).map(|j| (k, j)))
 }
 
-/// The skin of [`loft_sheet`], [`loft_sheet_leaving`] and [`loft_sheet_with_ends`]: `matched`
-/// keeps the sections' starts.
+/// The skin of [`loft_sheet`], [`loft_sheet_leaving`] and [`loft_sheet_with_ends`], its sections
+/// started as `starts` says.
 fn skinned_sheet(
     sections: &[Vec<Curve>],
     degree: u32,
     ends: [SkinEnd; 2],
-    matched: bool,
+    starts: SkinStarts,
 ) -> Result<(Body, Option<Vec<Vec<usize>>>)> {
     let n = sections.first().map_or(0, Vec::len);
     if sections.len() < 2
@@ -2761,7 +2800,7 @@ fn skinned_sheet(
                 degree as usize,
                 false,
                 ends,
-                matched,
+                starts,
             ) {
                 Ok(r) => r,
                 Err(e) => return Ok(Err(leave_refused(&e).unwrap_or_else(|| status(e)))),
@@ -3084,8 +3123,16 @@ pub fn skin_with_ends(
         Ok(e) => e,
         Err(e) => return Ok(Err(e)),
     };
-    create_skin_primitive_with_ends(k, counts, curves, 3, cap, kernel_ends, false)
-        .map(|r| Ok(r.brep))
+    create_skin_primitive_with_ends(
+        k,
+        counts,
+        curves,
+        3,
+        cap,
+        kernel_ends,
+        SkinStarts::default(),
+    )
+    .map(|r| Ok(r.brep))
 }
 
 /// How near its section's plane (mm) an apex lies in it, for [`apex_above`]: a distance, the

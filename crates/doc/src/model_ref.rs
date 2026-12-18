@@ -94,6 +94,65 @@ impl ModelLine {
     }
 }
 
+/// Saved wrapper for an angle's axis line: `{"axis": face}`, as [`ModelLine::Axis`] is saved. An
+/// angle doesn't take a whole [`ModelLine`], whose `{"edge": …}` would be a second saved form of
+/// the edge an angle saves bare.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AxisLine {
+    /// A cylinder or cone face whose axis the line is.
+    pub axis: ModelFace,
+}
+
+/// One line of an angle dimension (#33251): an edge, saved as angles have always saved theirs, or
+/// the axis of a cylinder or cone face ([`AxisLine`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum AngleArm {
+    /// A straight edge (or a round edge seen edge-on).
+    Edge(ModelEdge),
+    /// The axis of a cylinder or cone face.
+    Axis(AxisLine),
+}
+
+impl AngleArm {
+    /// The axis of the cylinder or cone `face` lies on.
+    pub fn axis(face: ModelFace) -> AngleArm {
+        AngleArm::Axis(AxisLine { axis: face })
+    }
+
+    /// The edge or face it names.
+    pub fn reference(&self) -> Reference<'_> {
+        match self {
+            AngleArm::Edge(edge) => Reference::Edge(edge),
+            AngleArm::Axis(line) => Reference::Face(&line.axis),
+        }
+    }
+
+    /// Its body's name, for a rename of the body.
+    pub fn body_mut(&mut self) -> &mut String {
+        match self {
+            AngleArm::Edge(edge) => &mut edge.body,
+            AngleArm::Axis(line) => &mut line.axis.body,
+        }
+    }
+}
+
+impl From<ModelEdge> for AngleArm {
+    fn from(edge: ModelEdge) -> AngleArm {
+        AngleArm::Edge(edge)
+    }
+}
+
+impl From<ModelLine> for AngleArm {
+    fn from(line: ModelLine) -> AngleArm {
+        match line {
+            ModelLine::Edge(edge) => AngleArm::Edge(edge),
+            ModelLine::Axis(face) => AngleArm::axis(face),
+        }
+    }
+}
+
 /// A point of one body: a corner, the end its named edges share, or with `centre` the centre of
 /// the circle or arc its one named edge is.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
