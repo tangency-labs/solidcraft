@@ -148,8 +148,8 @@ pub fn load(path: &Path) -> Result<DylibKernel, LoadError> {
     // Never unloaded: bodies and their code may be in use until the program ends.
     let lib: &'static libloading::Library = Box::leak(Box::new(lib));
     // SAFETY: the symbol's type is the ABI's entry type, which the library's exporter defines.
-    let entry: libloading::Symbol<'static, EntryFn> = unsafe { lib.get(ENTRY_SYMBOL) }
-        .map_err(|e| LoadError(format!("{at}: not a SolidCraft kernel library (no `solidcraft_kernel_v1`: {e})")))?;
+    let entry: libloading::Symbol<'static, EntryFn> =
+        unsafe { lib.get(ENTRY_SYMBOL) }.map_err(|e| LoadError(format!("{at}: not a SolidCraft kernel library (no `solidcraft_kernel_v1`: {e})")))?;
     // SAFETY: the entry of a library never unloaded.
     unsafe { from_entry(*entry, path) }
 }
@@ -176,7 +176,10 @@ pub unsafe fn from_entry(entry: EntryFn, path: &Path) -> Result<DylibKernel, Loa
     }
     let need = std::mem::size_of::<SckKernelV1>();
     if (h.size as usize) < need {
-        return Err(LoadError(format!("{at}: its kernel table is {} bytes, this SolidCraft needs {need} (ABI {}.{})", h.size, h.abi_major, h.abi_minor)));
+        return Err(LoadError(format!(
+            "{at}: its kernel table is {} bytes, this SolidCraft needs {need} (ABI {}.{})",
+            h.size, h.abi_major, h.abi_minor
+        )));
     }
     // SAFETY: the header's strings are static in the library.
     let (name, version, build) = unsafe { (header_str(h.name), header_str(h.version), header_str(h.build)) };
@@ -382,7 +385,13 @@ impl HeldKernel for DylibKernel {
         made(self, |out, err| unsafe { (self.t().kernel_fillet)(h, picks.as_ptr(), picks.len(), radius, turn, out, err) })
     }
 
-    fn fillet_removing(&self, body: &dyn HeldBody, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Option<Result<(Arc<dyn HeldBody>, Vec<Vec3>), BackendError>> {
+    fn fillet_removing(
+        &self,
+        body: &dyn HeldBody,
+        edges: &[Vec3],
+        radius: f64,
+        turn: FilletTurn,
+    ) -> Option<Result<(Arc<dyn HeldBody>, Vec<Vec3>), BackendError>> {
         let h = self.handle_of(body)?;
         let picks: Vec<[f64; 3]> = edges.iter().map(|&e| v3(e)).collect();
         let mut gone = SckBytes::EMPTY;
@@ -458,7 +467,14 @@ impl HeldKernel for DylibKernel {
         self.one(op::UNION_ALL, bodies, &())
     }
 
-    fn chamfer_sides(&self, body: &dyn HeldBody, edges: &[Vec3], d1: f64, side: solidcraft_kernel_api::ChamferSide, flip: bool) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+    fn chamfer_sides(
+        &self,
+        body: &dyn HeldBody,
+        edges: &[Vec3],
+        d1: f64,
+        side: solidcraft_kernel_api::ChamferSide,
+        flip: bool,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         self.one(op::CHAMFER_SIDES, &[body], &(edges, d1, side, flip))
     }
 
@@ -466,16 +482,34 @@ impl HeldKernel for DylibKernel {
         self.one(op::CHAMFER_END, &[body], &(end,))
     }
 
-    fn fillet_variable(&self, body: &dyn HeldBody, edge_at: Vec3, start: Vec3, law: &solidcraft_kernel_api::op_values::RadiusSpline) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+    fn fillet_variable(
+        &self,
+        body: &dyn HeldBody,
+        edge_at: Vec3,
+        start: Vec3,
+        law: &solidcraft_kernel_api::op_values::RadiusSpline,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         self.one(op::FILLET_VARIABLE, &[body], &(edge_at, start, law))
     }
 
-    fn fillet_variable_chain(&self, body: &dyn HeldBody, edges: &[Vec3], start: Vec3, law: &solidcraft_kernel_api::op_values::RadiusSpline) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+    fn fillet_variable_chain(
+        &self,
+        body: &dyn HeldBody,
+        edges: &[Vec3],
+        start: Vec3,
+        law: &solidcraft_kernel_api::op_values::RadiusSpline,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         self.one(op::FILLET_VARIABLE_CHAIN, &[body], &(edges, start, law))
     }
 
-    fn fillet_tapered(&self, body: &dyn HeldBody, edges: &[Vec3], radius: f64) -> Option<Result<(Arc<dyn HeldBody>, Vec<Option<solidcraft_kernel_api::op_values::Taper>>), BackendError>> {
-        let got: Result<(u64, Vec<Option<solidcraft_kernel_api::op_values::Taper>>), BackendError> = self.call(op::FILLET_TAPERED, &[body], &(edges, radius), None)?;
+    fn fillet_tapered(
+        &self,
+        body: &dyn HeldBody,
+        edges: &[Vec3],
+        radius: f64,
+    ) -> Option<Result<(Arc<dyn HeldBody>, Vec<Option<solidcraft_kernel_api::op_values::Taper>>), BackendError>> {
+        let got: Result<(u64, Vec<Option<solidcraft_kernel_api::op_values::Taper>>), BackendError> =
+            self.call(op::FILLET_TAPERED, &[body], &(edges, radius), None)?;
         Some(got.map(|(b, t)| (self.wrap(b), t)))
     }
 
@@ -487,11 +521,24 @@ impl HeldKernel for DylibKernel {
         self.one(op::FILLET_G2, &[body], &(edges, radius))
     }
 
-    fn fillet_g2_corners(&self, body: &dyn HeldBody, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)], curvature: bool) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+    fn fillet_g2_corners(
+        &self,
+        body: &dyn HeldBody,
+        edges: &[Vec3],
+        radius: f64,
+        setbacks: &[(Vec3, f64)],
+        curvature: bool,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         self.one(op::FILLET_G2_CORNERS, &[body], &(edges, radius, setbacks, curvature))
     }
 
-    fn fillet_two_distances(&self, body: &dyn HeldBody, edges: &[Vec3], distances: [f64; 2], flip: bool) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+    fn fillet_two_distances(
+        &self,
+        body: &dyn HeldBody,
+        edges: &[Vec3],
+        distances: [f64; 2],
+        flip: bool,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         self.one(op::FILLET_TWO_DISTANCES, &[body], &(edges, distances, flip))
     }
 
@@ -507,7 +554,13 @@ impl HeldKernel for DylibKernel {
         self.one(op::RAISE_BAND, &[body], &(at, width, height, outside))
     }
 
-    fn extrude_sheet(&self, plane: &solidcraft_kernel_api::Plane, chains: &[Vec<solidcraft_kernel_api::Seg2>], start: f64, end: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+    fn extrude_sheet(
+        &self,
+        plane: &solidcraft_kernel_api::Plane,
+        chains: &[Vec<solidcraft_kernel_api::Seg2>],
+        start: f64,
+        end: f64,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         self.one(op::EXTRUDE_SHEET, &[], &(plane, chains, start, end))
     }
 
@@ -565,7 +618,13 @@ impl HeldKernel for DylibKernel {
         self.one(op::JOIN_PIECES, bodies, &())
     }
 
-    fn fillet_setback(&self, body: &dyn HeldBody, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+    fn fillet_setback(
+        &self,
+        body: &dyn HeldBody,
+        edges: &[Vec3],
+        radius: f64,
+        setbacks: &[(Vec3, f64)],
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         self.one(op::FILLET_SETBACK, &[body], &(edges, radius, setbacks))
     }
 
@@ -596,11 +655,24 @@ impl HeldKernel for DylibKernel {
         self.one(op::THICKEN, &[body], &(thickness, symmetric))
     }
 
-    fn offset_tool(&self, body: &dyn HeldBody, faces: Option<&[Vec3]>, distance: f64, round: Option<f64>) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+    fn offset_tool(
+        &self,
+        body: &dyn HeldBody,
+        faces: Option<&[Vec3]>,
+        distance: f64,
+        round: Option<f64>,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         self.one(op::OFFSET_TOOL, &[body], &(faces, distance, round))
     }
 
-    fn untrim(&self, body: &dyn HeldBody, face: u64, holes: solidcraft_kernel_api::UntrimHoles<'_>, outer: bool, in_place: bool) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+    fn untrim(
+        &self,
+        body: &dyn HeldBody,
+        face: u64,
+        holes: solidcraft_kernel_api::UntrimHoles<'_>,
+        outer: bool,
+        in_place: bool,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         let holes = match holes {
             solidcraft_kernel_api::UntrimHoles::All => None,
             solidcraft_kernel_api::UntrimHoles::At(at) => Some(at),
@@ -616,11 +688,26 @@ impl HeldKernel for DylibKernel {
         self.one(op::OFFSET_FACES, &[body], &(at, distance))
     }
 
-    fn transform_face(&self, body: &dyn HeldBody, at: Vec3, translate: Vec3, origin: Vec3, axis: Vec3, angle: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+    fn transform_face(
+        &self,
+        body: &dyn HeldBody,
+        at: Vec3,
+        translate: Vec3,
+        origin: Vec3,
+        axis: Vec3,
+        angle: f64,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         self.one(op::TRANSFORM_FACE, &[body], &(at, translate, origin, axis, angle))
     }
 
-    fn draft(&self, body: &dyn HeldBody, faces: &[Vec3], neutral: &solidcraft_kernel_api::Plane, pull: Vec3, angle: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+    fn draft(
+        &self,
+        body: &dyn HeldBody,
+        faces: &[Vec3],
+        neutral: &solidcraft_kernel_api::Plane,
+        pull: Vec3,
+        angle: f64,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         self.one(op::DRAFT, &[body], &(faces, neutral, pull, angle))
     }
 
@@ -628,7 +715,10 @@ impl HeldKernel for DylibKernel {
         self.call(op::MIRROR_SYMMETRIC, parts, &(origin, normal), None)
     }
 
-    fn loft_regions(&self, sections: &[(solidcraft_kernel_api::Plane, solidcraft_kernel_api::Region2)]) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+    fn loft_regions(
+        &self,
+        sections: &[(solidcraft_kernel_api::Plane, solidcraft_kernel_api::Region2)],
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         self.one(op::LOFT_REGIONS, &[], &(sections,))
     }
 
@@ -643,7 +733,12 @@ impl HeldKernel for DylibKernel {
         self.one(op::LOFT_TO_POINT, &[], &(plane, section, apex, rails, fit))
     }
 
-    fn loft_to_point_tangent(&self, plane: &solidcraft_kernel_api::Plane, section: &solidcraft_kernel_api::Loop2, apex: Vec3) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+    fn loft_to_point_tangent(
+        &self,
+        plane: &solidcraft_kernel_api::Plane,
+        section: &solidcraft_kernel_api::Loop2,
+        apex: Vec3,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         self.one(op::LOFT_TO_POINT_TANGENT, &[], &(plane, section, apex))
     }
 
@@ -671,11 +766,22 @@ impl HeldKernel for DylibKernel {
         self.many(op::EXTRUDE, &[], &(plane, regions, start, end, code), pred)
     }
 
-    fn extrude_material(&self, plane: &solidcraft_kernel_api::Plane, regions: &[solidcraft_kernel_api::Region2], start: f64, end: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+    fn extrude_material(
+        &self,
+        plane: &solidcraft_kernel_api::Plane,
+        regions: &[solidcraft_kernel_api::Region2],
+        start: f64,
+        end: f64,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         self.one(op::EXTRUDE_MATERIAL, &[], &(plane, regions, start, end))
     }
 
-    fn extrude_tapered(&self, plane: &solidcraft_kernel_api::Plane, region: &solidcraft_kernel_api::Region2, taper: &solidcraft_kernel_api::Taper) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+    fn extrude_tapered(
+        &self,
+        plane: &solidcraft_kernel_api::Plane,
+        region: &solidcraft_kernel_api::Region2,
+        taper: &solidcraft_kernel_api::Taper,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         self.one(op::EXTRUDE_TAPERED, &[], &(plane, region, taper))
     }
 
@@ -698,7 +804,12 @@ impl HeldKernel for DylibKernel {
         self.many(op::REVOLVE, &[], &(plane, regions, axis, angle, whole, code), pred)
     }
 
-    fn split_faces(&self, body: &dyn HeldBody, faces: &[u64], tool: &solidcraft_kernel_api::HeldSplitTool<'_>) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+    fn split_faces(
+        &self,
+        body: &dyn HeldBody,
+        faces: &[u64],
+        tool: &solidcraft_kernel_api::HeldSplitTool<'_>,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         let (tool, extra) = split_tool(tool, 1);
         let bodies: Vec<&dyn HeldBody> = std::iter::once(body).chain(extra).collect();
         self.one(op::SPLIT_FACES, &bodies, &(faces, tool))
@@ -729,11 +840,19 @@ impl HeldKernel for DylibKernel {
         seam: Option<[Vec3; 2]>,
         samples: usize,
     ) -> Option<Result<(Arc<dyn HeldBody>, f64), BackendError>> {
-        let got: Result<(u64, f64), BackendError> = self.call(op::BLEND_BETWEEN, &[a, b], &(picks_a, picks_b, orders, crown, align, seam, samples), None)?;
+        let got: Result<(u64, f64), BackendError> =
+            self.call(op::BLEND_BETWEEN, &[a, b], &(picks_a, picks_b, orders, crown, align, seam, samples), None)?;
         Some(got.map(|(made, gap)| (self.wrap(made), gap)))
     }
 
-    fn patch_edges_on_face(&self, body: &dyn HeldBody, at: &[Vec3], support: &dyn HeldBody, face: u64, tolerance: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+    fn patch_edges_on_face(
+        &self,
+        body: &dyn HeldBody,
+        at: &[Vec3],
+        support: &dyn HeldBody,
+        face: u64,
+        tolerance: f64,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         self.one(op::PATCH_EDGES_ON_FACE, &[body, support], &(at, face, tolerance))
     }
 
@@ -749,13 +868,23 @@ impl HeldKernel for DylibKernel {
         self.one(op::MORPH, &[target, base, control], &(base_face, control_face, options))
     }
 
-    fn split_body(&self, body: &dyn HeldBody, tool: &solidcraft_kernel_api::HeldSplitTool<'_>) -> Option<Result<Vec<Arc<dyn HeldBody>>, BackendError>> {
+    fn split_body(
+        &self,
+        body: &dyn HeldBody,
+        tool: &solidcraft_kernel_api::HeldSplitTool<'_>,
+    ) -> Option<Result<Vec<Arc<dyn HeldBody>>, BackendError>> {
         let (tool, extra) = split_tool(tool, 1);
         let bodies: Vec<&dyn HeldBody> = std::iter::once(body).chain(extra).collect();
         self.many(op::SPLIT_BODY, &bodies, &(tool,), None)
     }
 
-    fn split_body_by_faces(&self, body: &dyn HeldBody, sheet: &dyn HeldBody, face: u64, faces: &[u64]) -> Option<Result<Vec<Arc<dyn HeldBody>>, BackendError>> {
+    fn split_body_by_faces(
+        &self,
+        body: &dyn HeldBody,
+        sheet: &dyn HeldBody,
+        face: u64,
+        faces: &[u64],
+    ) -> Option<Result<Vec<Arc<dyn HeldBody>>, BackendError>> {
         self.many(op::SPLIT_BODY_BY_FACES, &[body, sheet], &(face, faces), None)
     }
 
@@ -764,12 +893,22 @@ impl HeldKernel for DylibKernel {
         Some(got.map(|v| v.map(|hs| hs.into_iter().map(|h| self.wrap(h)).collect())))
     }
 
-    fn split_body_by_sheet_where_it_cuts(&self, body: &dyn HeldBody, sheet: &dyn HeldBody, face: u64) -> Option<Result<Option<Vec<Arc<dyn HeldBody>>>, BackendError>> {
+    fn split_body_by_sheet_where_it_cuts(
+        &self,
+        body: &dyn HeldBody,
+        sheet: &dyn HeldBody,
+        face: u64,
+    ) -> Option<Result<Option<Vec<Arc<dyn HeldBody>>>, BackendError>> {
         let got: Result<Option<Vec<u64>>, BackendError> = self.call(op::SPLIT_BODY_BY_SHEET_WHERE_IT_CUTS, &[body, sheet], &(face,), None)?;
         Some(got.map(|v| v.map(|hs| hs.into_iter().map(|h| self.wrap(h)).collect())))
     }
 
-    fn trim_keep(&self, body: &dyn HeldBody, tool: &solidcraft_kernel_api::HeldSplitTool<'_>, keep: solidcraft_kernel_api::TrimKeep<'_>) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+    fn trim_keep(
+        &self,
+        body: &dyn HeldBody,
+        tool: &solidcraft_kernel_api::HeldSplitTool<'_>,
+        keep: solidcraft_kernel_api::TrimKeep<'_>,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         let (tool, extra) = split_tool(tool, 1);
         let bodies: Vec<&dyn HeldBody> = std::iter::once(body).chain(extra).collect();
         self.one(op::TRIM_KEEP, &bodies, &(tool, keep_wire(keep)))
@@ -799,7 +938,13 @@ impl HeldKernel for DylibKernel {
         self.one(op::REVOLVE_CURVES, &[], &(profile, origin, axis, angle, cap, place))
     }
 
-    fn extrude_curves(&self, profile: &[solidcraft_kernel_api::profiles::ProfileCurve], direction: [f64; 3], distance: f64, cap: bool) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+    fn extrude_curves(
+        &self,
+        profile: &[solidcraft_kernel_api::profiles::ProfileCurve],
+        direction: [f64; 3],
+        distance: f64,
+        cap: bool,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         self.one(op::EXTRUDE_CURVES, &[], &(profile, direction, distance, cap))
     }
 
@@ -807,7 +952,12 @@ impl HeldKernel for DylibKernel {
         self.one(op::PLANAR_FACES, &[], &(loops,))
     }
 
-    fn ball(&self, center: [f64; 3], radius: f64, place: Option<&solidcraft_kernel_api::affine::Matrix>) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+    fn ball(
+        &self,
+        center: [f64; 3],
+        radius: f64,
+        place: Option<&solidcraft_kernel_api::affine::Matrix>,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         self.one(op::BALL, &[], &(center, radius, place))
     }
 }
@@ -878,8 +1028,11 @@ unsafe fn mesh_of(m: &SckMesh) -> HeldMesh {
         let edge_offsets = copied(m.edge_offsets, m.n_edges + usize::from(m.n_edges > 0));
         let edge_faces = copied(m.edge_faces, m.n_edge_faces);
         let edge_face_offsets = copied(m.edge_face_offsets, m.n_edges + usize::from(m.n_edges > 0));
-        let span = |v: &[[f64; 3]], o: &[usize], i: usize| o.get(i).zip(o.get(i + 1)).and_then(|(&a, &b)| v.get(a..b)).map(<[_]>::to_vec).unwrap_or_default();
-        let fspan = |v: &[u64], o: &[usize], i: usize| o.get(i).zip(o.get(i + 1)).and_then(|(&a, &b)| v.get(a..b)).map(<[_]>::to_vec).unwrap_or_default();
+        let span = |v: &[[f64; 3]], o: &[usize], i: usize| {
+            o.get(i).zip(o.get(i + 1)).and_then(|(&a, &b)| v.get(a..b)).map(<[_]>::to_vec).unwrap_or_default()
+        };
+        let fspan =
+            |v: &[u64], o: &[usize], i: usize| o.get(i).zip(o.get(i + 1)).and_then(|(&a, &b)| v.get(a..b)).map(<[_]>::to_vec).unwrap_or_default();
         let flags = |p: *const u8, n: usize| copied(p, n).into_iter().map(|b| b != 0).collect::<Vec<bool>>();
         HeldMesh {
             positions: copied(m.positions, m.n_positions),
@@ -1050,7 +1203,8 @@ impl HeldBody for DylibBody {
     fn edge_curve(&self, edge: u64) -> Option<Result<Box<dyn HeldCurve>, BackendError>> {
         let got: Result<(u64, [f64; 2], HeldCurveKind, Option<EdgeExact>), BackendError> = self.query(query::EDGE_CURVE, &(edge,))?;
         Some(got.map(|(obj, interval, kind, exact)| {
-            Box::new(DylibCurve { obj: DylibObj { lib: self.lib.clone(), obj: obj as usize as *mut SckObj }, interval, kind, exact }) as Box<dyn HeldCurve>
+            Box::new(DylibCurve { obj: DylibObj { lib: self.lib.clone(), obj: obj as usize as *mut SckObj }, interval, kind, exact })
+                as Box<dyn HeldCurve>
         }))
     }
 
@@ -1091,7 +1245,12 @@ impl HeldBody for DylibBody {
         self.query(query::FACE_LINE_HIT, &(face, through, direction))
     }
 
-    fn face_square_level(&self, face: u64, direction: [f64; 3], origin: [f64; 3]) -> Option<Result<Option<solidcraft_kernel_api::SquareFaceLevel>, BackendError>> {
+    fn face_square_level(
+        &self,
+        face: u64,
+        direction: [f64; 3],
+        origin: [f64; 3],
+    ) -> Option<Result<Option<solidcraft_kernel_api::SquareFaceLevel>, BackendError>> {
         self.query(query::FACE_SQUARE_LEVEL, &(face, direction, origin))
     }
 
@@ -1154,7 +1313,11 @@ impl HeldBody for DylibBody {
         self.query(query::FACE_NORMAL_AT, &(face, point))
     }
 
-    fn material_sides_at(&self, point: [f64; 3], normal: [f64; 3]) -> Option<Result<solidcraft_kernel_api::body_values::MaterialSides, BackendError>> {
+    fn material_sides_at(
+        &self,
+        point: [f64; 3],
+        normal: [f64; 3],
+    ) -> Option<Result<solidcraft_kernel_api::body_values::MaterialSides, BackendError>> {
         self.query(query::MATERIAL_SIDES_AT, &(point, normal))
     }
 
@@ -1441,7 +1604,17 @@ impl DylibKernel {
         // SAFETY: the table's function with this library's handles, readable arguments, the
         // predicate and its context alive for the call, writable outs.
         let code = unsafe {
-            (self.t().kernel_call)(which, handles.as_ptr(), handles.len(), args.as_ptr(), args.len(), pred_fn, ctx.cast_mut().cast(), &raw mut out, &raw mut err)
+            (self.t().kernel_call)(
+                which,
+                handles.as_ptr(),
+                handles.len(),
+                args.as_ptr(),
+                args.len(),
+                pred_fn,
+                ctx.cast_mut().cast(),
+                &raw mut out,
+                &raw mut err,
+            )
         };
         let bytes = take_bytes(&self.lib, out);
         Some(answer(&self.lib, code, err)?.and_then(|()| uncbor(&self.lib, &bytes)))

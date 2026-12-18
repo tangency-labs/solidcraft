@@ -16,8 +16,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, OnceLock};
 
 use solidcraft_kernel_abi::{
-    ABI_MAJOR, ABI_MINOR, SckBody, SckBytes, SckFaceHit, SckHeader, SckMass, SckMesh, SckObj, SckPredicate, SckPrimitive, SckStatus, caps,
-    op, primitive, query, status,
+    ABI_MAJOR, ABI_MINOR, SckBody, SckBytes, SckFaceHit, SckHeader, SckMass, SckMesh, SckObj, SckPredicate, SckPrimitive, SckStatus, caps, op,
+    primitive, query, status,
 };
 use solidcraft_kernel_api::{BackendError, BoolOp, FilletTurn, HeldBody, HeldCurve, HeldKernel, HeldMesh, HeldQueries, Primitive, StoredBody, Vec3};
 
@@ -37,21 +37,20 @@ macro_rules! export_kernel {
         /// The library's one entry ([`solidcraft_kernel_abi::ENTRY_SYMBOL`]).
         #[unsafe(no_mangle)]
         #[allow(unsafe_code)]
-        pub extern "C" fn solidcraft_kernel_v1(
-            host_major: u32,
-            host_minor: u32,
-            host: *const $crate::SckHost,
-        ) -> *const $crate::SckKernelV1 {
+        pub unsafe extern "C" fn solidcraft_kernel_v1(host_major: u32, host_minor: u32, host: *const $crate::SckHost) -> *const $crate::SckKernelV1 {
             $crate::set_stop_maker($stop);
-            $crate::entry(
-                host_major,
-                host_minor,
-                host,
-                concat!($name, "\0"),
-                concat!(env!("CARGO_PKG_VERSION"), "\0"),
-                concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION"), "\0"),
-                $make,
-            )
+            // SAFETY: the host passes its table, alive as long as the program, or null.
+            unsafe {
+                $crate::entry(
+                    host_major,
+                    host_minor,
+                    host,
+                    concat!($name, "\0"),
+                    concat!(env!("CARGO_PKG_VERSION"), "\0"),
+                    concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION"), "\0"),
+                    $make,
+                )
+            }
         }
     };
 }
@@ -60,7 +59,10 @@ pub use solidcraft_kernel_abi::{SckHost, SckKernelV1};
 
 /// The entry's body ([`export_kernel!`]): the table, or null for a host of another major version.
 /// The strings end in NUL.
-pub fn entry(
+///
+/// # Safety
+/// `host` is null or the host's table, alive as long as the program (the ABI's promise).
+pub unsafe fn entry(
     host_major: u32,
     _host_minor: u32,
     host: *const SckHost,
@@ -295,7 +297,7 @@ fn stoppable<R>(f: impl FnOnce() -> R) -> Option<R> {
             unsafe { (self.2.stop_end)(self.1 as *mut std::ffi::c_void) };
         }
     }
-    let _leave = Leave(id, ctx as usize, *host);
+    let _leave = Leave(id, ctx as usize, host);
     let mut f = Some(f);
     let mut out = None;
     stop.run(&mut || {
@@ -805,12 +807,7 @@ unsafe extern "C" fn body_moved(body: *const SckBody, matrix: *const [[f64; 4]; 
     })
 }
 
-unsafe extern "C" fn body_transformed(
-    body: *const SckBody,
-    matrix: *const [[f64; 4]; 4],
-    out: *mut *mut SckBody,
-    err: *mut SckBytes,
-) -> SckStatus {
+unsafe extern "C" fn body_transformed(body: *const SckBody, matrix: *const [[f64; 4]; 4], out: *mut *mut SckBody, err: *mut SckBytes) -> SckStatus {
     on_body("transformed", body, err, |b| {
         // SAFETY: the host passes a readable matrix or null.
         let m = unsafe { matrix.as_ref() }.ok_or_else(|| invalid("transformed"))?;
@@ -892,7 +889,8 @@ fn queries_of(body: &Arc<dyn HeldBody>) -> Result<Obj, Fail> {
     let queries = taken(body.queries())?;
     // SAFETY: the queries borrow the body behind the Arc, whose heap value never moves while the
     // Arc lives; the object keeps the Arc and drops the queries first.
-    let queries: Box<dyn HeldQueries + 'static> = unsafe { std::mem::transmute::<Box<dyn HeldQueries + '_>, Box<dyn HeldQueries + 'static>>(queries) };
+    let queries: Box<dyn HeldQueries + 'static> =
+        unsafe { std::mem::transmute::<Box<dyn HeldQueries + '_>, Box<dyn HeldQueries + 'static>>(queries) };
     Ok(Obj::Queries { queries, _body: body })
 }
 
@@ -1079,6 +1077,7 @@ unsafe extern "C" fn body_query(
     })
 }
 
+#[allow(clippy::type_complexity)]
 unsafe extern "C" fn obj_call(obj: *const SckObj, q: u32, args: *const u8, args_len: usize, out: *mut SckBytes, err: *mut SckBytes) -> SckStatus {
     guard("object", err, || {
         // SAFETY: a handle from `obj_number`, not yet released.
@@ -1261,7 +1260,7 @@ fn many(out: *mut SckBytes, r: Option<Result<Vec<Arc<dyn HeldBody>>, BackendErro
     given(out, taken(r)?.into_iter().map(body_number).collect::<Vec<u64>>())
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::type_complexity)]
 unsafe extern "C" fn kernel_call(
     which: u32,
     bodies: *const *const SckBody,

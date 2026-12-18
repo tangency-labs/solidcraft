@@ -81,7 +81,8 @@ fn operations_by_number_cross_whole() {
     let direct = part(&LoopbackKernel);
     // A chamfer and a shell, the operations a design runs beyond the table's own.
     let top_edge = [v(0.0, 25.0, 20.0)];
-    let (dc, cc) = (LoopbackKernel.chamfer(direct.as_ref(), &top_edge, 2.0).unwrap().unwrap(), k.chamfer(crossed.as_ref(), &top_edge, 2.0).unwrap().unwrap());
+    let (dc, cc) =
+        (LoopbackKernel.chamfer(direct.as_ref(), &top_edge, 2.0).unwrap().unwrap(), k.chamfer(crossed.as_ref(), &top_edge, 2.0).unwrap().unwrap());
     same_answers(dc.as_ref(), cc.as_ref());
     let open = [v(0.0, 0.0, 30.0)];
     let (ds, cs) = (LoopbackKernel.shell(dc.as_ref(), &open, 1.5).unwrap().unwrap(), k.shell(cc.as_ref(), &open, 1.5).unwrap().unwrap());

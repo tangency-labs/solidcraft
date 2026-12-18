@@ -21,8 +21,6 @@ impl CallStop for SolidcoreStop {
     }
 }
 
-solidcraft_kernel_abi_export::export_kernel!(
-    "solidcore-dylib",
-    || Arc::new(solidcraft_kernel_solidcore::loopback::LoopbackKernel),
-    || Some(Arc::new(SolidcoreStop(solidcraft_kernel_solidcore::Stop::new())) as Arc<dyn CallStop>)
-);
+solidcraft_kernel_abi_export::export_kernel!("solidcore-dylib", || Arc::new(solidcraft_kernel_solidcore::loopback::LoopbackKernel), || Some(
+    Arc::new(SolidcoreStop(solidcraft_kernel_solidcore::Stop::new())) as Arc<dyn CallStop>
+));

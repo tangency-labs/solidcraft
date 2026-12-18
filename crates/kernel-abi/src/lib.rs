@@ -508,8 +508,7 @@ pub struct SckKernelV1 {
     pub kernel_fillet_each:
         unsafe extern "C" fn(body: *const SckBody, edges: *const [f64; 3], radii: *const f64, n: usize, turn: u32, out: Out, err: Err) -> SckStatus,
     /// A body the kernel stored ([`SckKernelV1::body_store`]), held again.
-    pub kernel_restore:
-        unsafe extern "C" fn(version: *const u8, version_len: usize, bytes: *const u8, len: usize, out: Out, err: Err) -> SckStatus,
+    pub kernel_restore: unsafe extern "C" fn(version: *const u8, version_len: usize, bytes: *const u8, len: usize, out: Out, err: Err) -> SckStatus,
 
     // Questions about a body.
     pub body_bounds: unsafe extern "C" fn(body: *const SckBody, out: *mut [[f64; 3]; 2]) -> SckStatus,
@@ -529,7 +528,8 @@ pub struct SckKernelV1 {
     pub body_moved: unsafe extern "C" fn(body: *const SckBody, matrix: *const [[f64; 4]; 4], out: Out, err: Err) -> SckStatus,
     pub body_transformed: unsafe extern "C" fn(body: *const SckBody, matrix: *const [[f64; 4]; 4], out: Out, err: Err) -> SckStatus,
     /// The faces a ray meets, nearest first, as an array of [`SckFaceHit`] in `out` (bytes).
-    pub body_ray: unsafe extern "C" fn(body: *const SckBody, origin: *const [f64; 3], direction: *const [f64; 3], out: *mut SckBytes, err: Err) -> SckStatus,
+    pub body_ray:
+        unsafe extern "C" fn(body: *const SckBody, origin: *const [f64; 3], direction: *const [f64; 3], out: *mut SckBytes, err: Err) -> SckStatus,
 
     // Every other question, by number ([`query`]): CBOR arguments in, a CBOR answer in `out`.
     /// A question about `body` (and `other`, for the two that compare bodies; else null).
