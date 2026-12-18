@@ -633,8 +633,8 @@ fn node_joints(n: usize, edges: &[Edge], alive: &[bool], exact: &std::collection
             Some((center + Vec2::from_angle((mid - center).angle()) * radius, TANGENT_JOIN_TOL))
         })
         .collect();
-    // A crossing that lands no nearer its own node than another one is that other cut's: the
-    // loops close their own corners there.
+    // A crossing that lands no nearer its own node than another cut of the same curve, circle or
+    // line is that other cut's: the loops close their own corners there.
     let mut at_node: Vec<Option<Vec2>> = vec![None; n];
     for (e, _) in edges.iter().zip(alive).filter(|(_, a)| **a) {
         for (node, end) in [(e.u, e.seg.start()), (e.v, e.seg.end())] {
@@ -652,9 +652,17 @@ fn node_joints(n: usize, edges: &[Edge], alive: &[bool], exact: &std::collection
     for (k, joint) in joints.iter_mut().enumerate() {
         let (Some((point, reach)), Some(Some(from))) = (*joint, at_node.get(k)) else { continue };
         let moved = point.dist(*from);
-        if reach > TANGENT_JOIN_TOL
-            && grid.any_near(point, |j| j != k && at_node.get(j).copied().flatten().is_some_and(|p| p.dist(point) <= moved + MERGE_TOL))
-        {
+        if reach <= TANGENT_JOIN_TOL {
+            continue;
+        }
+        let curve = free.get(k).and_then(|through| through.first()).map(|&(ci, ..)| ci);
+        let carrier = carriers.get(k).and_then(|c| c.first()).copied();
+        // Is node `j` on the curve or the carrier that cross at node `k`?
+        let competes = |j: usize| {
+            curve.is_some_and(|ci| fragments.get(j).is_some_and(|f| f.contains(&ci)))
+                || carrier.is_some_and(|a| carriers.get(j).is_some_and(|c| c.iter().any(|&b| same_carrier(a, b))))
+        };
+        if grid.any_near(point, |j| j != k && competes(j) && at_node.get(j).copied().flatten().is_some_and(|p| p.dist(point) <= moved + MERGE_TOL)) {
             *joint = None;
         }
     }
@@ -675,12 +683,7 @@ fn exact_junction(carriers: &[Seg2], through: &[Piece], exact: &std::collections
         return None;
     }
     let (&first, rest) = carriers.split_first()?;
-    let same_carrier = |s: &Seg2| match (first, *s) {
-        (Seg2::Arc { center, radius, .. }, Seg2::Arc { center: c, radius: r, .. }) => same_circle(center, radius, c, r, MERGE_TOL),
-        (Seg2::Line { a, b }, Seg2::Line { a: c, b: d }) => cad_geom::sketch::on_one_line((a, b), (c, d), MERGE_TOL),
-        _ => false,
-    };
-    if !rest.iter().all(same_carrier) {
+    if !rest.iter().all(|&s| same_carrier(first, s)) {
         return None;
     }
     let from = first.end();
@@ -699,6 +702,15 @@ fn exact_junction(carriers: &[Seg2], through: &[Piece], exact: &std::collections
         found = Some(p);
     }
     found
+}
+
+/// Do two analytic pieces lie on one circle or on one line?
+fn same_carrier(a: Seg2, b: Seg2) -> bool {
+    match (a, b) {
+        (Seg2::Arc { center, radius, .. }, Seg2::Arc { center: c, radius: r, .. }) => same_circle(center, radius, c, r, MERGE_TOL),
+        (Seg2::Line { a, b }, Seg2::Line { a: c, b: d }) => cad_geom::sketch::on_one_line((a, b), (c, d), MERGE_TOL),
+        _ => false,
+    }
 }
 
 /// The middle of `points` (their sum over their count; for two, `(a + b) * 0.5`), `None` for none.

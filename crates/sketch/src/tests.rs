@@ -6493,16 +6493,26 @@ fn a_spline_crossing_a_shared_straight_side_once_leaves_it_shared() {
 
 #[test]
 fn a_crossing_on_the_end_chord_of_a_spline_is_shared_too() {
-    // So flat a cubic is two chords, and each crossing lies inside one of the end chords.
-    let mut sk = Sketch::default();
-    sk.add_circle(v(0.0, 0.0), 1.0, None, None).unwrap();
-    sk.add_circle(v(0.0, 0.0), 3.0, None, None).unwrap();
-    let pts = [(0.0, 0.0), (4.0 / 3.0, 0.004), (8.0 / 3.0, 0.004), (4.0, 0.0)].iter().map(|p| sk.add_point(v(p.0, p.1), None).unwrap()).collect();
-    sk.add_curve(CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap();
-    let regions: Vec<_> = find_profiles(&sk).into_iter().map(|p| p.region).collect();
-    assert_eq!(regions.len(), 2);
-    let merged = merge_regions(&regions);
-    assert_eq!(merged.len(), 1, "{merged:?}");
-    assert!(merged[0].holes.is_empty(), "{:?}", merged[0].holes);
-    assert!((merged[0].outer.signed_area().abs() - 9.0 * std::f64::consts::PI).abs() < 1e-3);
+    // So flat a cubic is two chords, and each crossing lies inside one of the end chords. The
+    // triangle clears the curve, its chords and both circles, but has a corner nearer the inner
+    // crossing than that crossing's chord node is.
+    for triangle in [false, true] {
+        let mut sk = Sketch::default();
+        sk.add_circle(v(0.0, 0.0), 1.0, None, None).unwrap();
+        sk.add_circle(v(0.0, 0.0), 3.0, None, None).unwrap();
+        let pts = [(0.0, 0.0), (4.0 / 3.0, 0.004), (8.0 / 3.0, 0.004), (4.0, 0.0)].iter().map(|p| sk.add_point(v(p.0, p.1), None).unwrap()).collect();
+        sk.add_curve(CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap();
+        if triangle {
+            let [a, b, c] = [(1.0004, 0.00265), (1.2, 0.1), (1.1, 0.2)].map(|p| sk.add_point(v(p.0, p.1), None).unwrap());
+            for (a, b) in [(a, b), (b, c), (c, a)] {
+                sk.add_curve(CurveKind::Line { a, b }, None).unwrap();
+            }
+        }
+        let regions: Vec<_> = find_profiles(&sk).into_iter().map(|p| p.region).collect();
+        assert_eq!(regions.len(), if triangle { 3 } else { 2 });
+        let merged = merge_regions(&regions);
+        assert_eq!(merged.len(), 1, "triangle {triangle}: {merged:?}");
+        assert!(merged[0].holes.is_empty(), "triangle {triangle}: {:?}", merged[0].holes);
+        assert!((merged[0].outer.signed_area().abs() - 9.0 * std::f64::consts::PI).abs() < 1e-3);
+    }
 }
