@@ -94,42 +94,25 @@ enum Plan {
     Plane,
 }
 
-/// The box face `f`'s trims reach in its surface's parameters: its own box grown to hold every
-/// control point of its pcurves (a B-spline lies in the hull of its control points, a rational
-/// one with positive weights too), so every point of its edges' pcurves is in it. A face whose
-/// pcurves stay in its box reaches its box. `None` for a pcurve weight not positive or a point
-/// not finite.
+/// The box face `f`'s trims reach in its surface's parameters ([`solidcore::eval::form::reach`]:
+/// its own box grown to hold every control point of its pcurves). `None` for a pcurve weight not
+/// positive or a point not finite.
 fn reach(f: &Face) -> Option<[[f64; 2]; 2]> {
-    let [mut u, mut v] = f.domain;
-    let mut hold = |p: [f64; 2]| {
-        if !(p[0].is_finite() && p[1].is_finite()) {
-            return None;
-        }
-        u = [u[0].min(p[0]), u[1].max(p[0])];
-        v = [v[0].min(p[1]), v[1].max(p[1])];
-        Some(())
-    };
-    for l in &f.loops {
-        let Loop::Edges { edges } = l else { continue };
-        for used in edges {
+    let controls = f
+        .loops
+        .iter()
+        .filter_map(|l| match l {
+            Loop::Edges { edges } => Some(edges),
+            Loop::Vertex { .. } => None,
+        })
+        .flatten()
+        .flat_map(|used| -> Vec<[f64; 3]> {
             match &used.pcurve {
-                Curve2::Spline { points, .. } => {
-                    for &p in points {
-                        hold(p)?;
-                    }
-                }
-                Curve2::RationalSpline { homogeneous, .. } => {
-                    for &[x, y, w] in homogeneous {
-                        if !(w.is_finite() && w > 0.0) {
-                            return None;
-                        }
-                        hold([x / w, y / w])?;
-                    }
-                }
+                Curve2::Spline { points, .. } => points.iter().map(|&[x, y]| [x, y, 1.0]).collect(),
+                Curve2::RationalSpline { homogeneous, .. } => homogeneous.clone(),
             }
-        }
-    }
-    Some([u, v])
+        });
+    solidcore::eval::form::reach(f.domain, controls)
 }
 
 /// How face `face` of `body` is converted, or why it is not.
@@ -238,5 +221,8 @@ pub fn convert_faces_unchecked(
 }
 
 #[cfg(test)]
+// The tests measure their fixtures (how far edges lie off a surface, a cone's slant); ops itself
+// computes none.
+#[allow(clippy::disallowed_methods)]
 #[path = "convert_tests.rs"]
 mod tests;

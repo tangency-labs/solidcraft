@@ -259,6 +259,36 @@ fn a_plane_s_form_is_the_plane_on_its_own_parameters() {
     }
 }
 
+/// The box a face's trims reach ([`form::reach`]) is its own box grown to the dehomogenised
+/// control points: over the box [0, 1] × [0, 2], a polynomial point (1.5, 0.5) takes u to 1.5,
+/// the rational [−1, 3, 2] is (−0.5, 1.5) and takes u down to −0.5, and [1, 5, 2] is (0.5, 2.5)
+/// and takes v up to 2.5 (all exact in binary), so the box is [−0.5, 1.5] × [0, 2.5]. Points
+/// inside leave the box as it is. A weight of zero, a negative or non-finite one, a coordinate
+/// that is not finite and a point whose division overflows give none.
+#[test]
+fn a_face_s_reach_is_its_box_grown_to_its_pcurves_control_points() {
+    let dom = [[0.0, 1.0], [0.0, 2.0]];
+    assert_eq!(
+        form::reach(dom, [[1.5, 0.5, 1.0], [-1.0, 3.0, 2.0], [1.0, 5.0, 2.0]]),
+        Some([[-0.5, 1.5], [0.0, 2.5]])
+    );
+    assert_eq!(
+        form::reach(dom, [[0.5, 1.0, 1.0], [1.0, 2.0, 2.0]]),
+        Some(dom)
+    );
+    assert_eq!(form::reach(dom, []), Some(dom));
+    for bad in [
+        [0.5, 0.5, 0.0],
+        [0.5, 0.5, -1.0],
+        [0.5, 0.5, f64::NAN],
+        [f64::INFINITY, 0.5, 1.0],
+        [0.5, f64::NAN, 1.0],
+        [1e300, 0.0, 1e-10],
+    ] {
+        assert_eq!(form::reach(dom, [bad]), None, "{bad:?}");
+    }
+}
+
 /// Each analytic kind, in closed form and as its exact NURBS form on NLib, lies on its exact
 /// surface with its exact normal and principal curvatures, to rounding. (Bench, 160 × 160
 /// samples: point ≤ 1.1e-15, normal ≤ 2.7e-15 rad, curvature ≤ 1.9e-14 per size for every

@@ -611,30 +611,38 @@ fn a_plane_with_a_hole_and_the_hole_s_wall_convert_and_the_solid_keeps_its_volum
     assert!(near(volume(&s, "Block"), 1000.0 - 40.0 * PI));
 }
 
-/// A half cylinder (R 10, 20 tall, cut along its axis plane x = 0): its round face is half a
+/// A half cylinder (R 10, 20 tall, cut along its axis plane x = 0): its round side is half a
 /// turn, π·10·20 = 628.319 mm²; a hemisphere (R 5): 2π·5² = 157.080 mm²; a torus (R 10, r 2):
 /// 4π²·10·2 = 789.568 mm²; a cone (R 10, 10 tall, to its apex): π·10·√200 = 444.288 mm². Each
-/// converts to a rational spline of the same area, the solid's volume kept.
+/// converts to rational splines of the same area, the solid's volume kept.
+///
+/// The cut leaves the cylinder's seam inside the half, so the kernel splits the round side there
+/// into two faces (436.779 + 191.539 mm² on 0.66.0, the seam about 35° round from +x). The seam's
+/// place is the kernel's, so the side is picked at 0° and ±80°: whichever faces those hit (picks on
+/// one face count once), the distinct faces converted make up the whole side, and their areas sum
+/// to π·10·20.
 #[test]
 fn a_half_cylinder_a_hemisphere_a_torus_and_a_cone_convert_with_their_areas() {
     use std::f64::consts::PI;
-    let cases: [(&str, Value, Option<Value>, [f64; 3], f64); 4] = [
+    let (c80, s80) = (10.0 * 80.0_f64.to_radians().cos(), 10.0 * 80.0_f64.to_radians().sin());
+    let cases: [(&str, Value, Option<Value>, Value, f64); 4] = [
         (
             "solid.cylinder",
             json!({"radius": 10, "height": 20, "body_name": "Half"}),
             Some(json!({"length": 30, "width": 30, "height": 40, "center": [-15, 0, 10], "operation": "cut"})),
-            [10.0, 0.0, 10.0],
+            json!([[10, 0, 10], [c80, s80, 10], [c80, -s80, 10]]),
             PI * 10.0 * 20.0,
         ),
         (
             "solid.sphere",
             json!({"radius": 5, "body_name": "Half"}),
             Some(json!({"length": 20, "width": 20, "height": 10, "center": [0, 0, -5], "operation": "cut"})),
-            [3.0, 0.0, 4.0],
+            json!([[3, 0, 4]]),
             2.0 * PI * 25.0,
         ),
-        ("solid.torus", json!({"major": 10, "minor": 2, "body_name": "Half"}), None, [12.0, 0.0, 0.0], 4.0 * PI * PI * 20.0),
-        ("solid.cone", json!({"radius": 10, "height": 10, "body_name": "Half"}), None, [5.0, 0.0, 5.0], PI * 10.0 * 200.0_f64.sqrt()),
+        ("solid.torus", json!({"major": 10, "minor": 2, "body_name": "Half"}), None, json!([[12, 0, 0]]), 4.0 * PI * PI * 20.0),
+        // √200 = 10√2, the cone's slant height.
+        ("solid.cone", json!({"radius": 10, "height": 10, "body_name": "Half"}), None, json!([[5, 0, 5]]), PI * 100.0 * std::f64::consts::SQRT_2),
     ];
     for (make, p, cut, at, want) in cases {
         let mut s = Session::default();
@@ -643,10 +651,13 @@ fn a_half_cylinder_a_hemisphere_a_torus_and_a_cone_convert_with_their_areas() {
             run(&mut s, "solid.box", c);
         }
         let v = volume(&s, "Half");
-        let r = convert(&mut s, json!({"faces": [at], "body": "Half"}));
-        let f = &r["faces"][0];
-        assert_eq!(f["now"].as_str(), Some("rational_spline"), "{make}: {r}");
-        assert!(near(f["area_mm2_before"].as_f64().unwrap(), want) && near(f["area_mm2_after"].as_f64().unwrap(), want), "{make}: {r}");
+        let r = convert(&mut s, json!({"faces": at, "body": "Half"}));
+        let faces = r["faces"].as_array().unwrap();
+        let mut seen = std::collections::BTreeSet::new();
+        assert!(faces.iter().all(|f| seen.insert(f["face"].as_u64().unwrap())), "{make}: a face twice: {r}");
+        assert!(faces.iter().all(|f| f["now"].as_str() == Some("rational_spline")), "{make}: {r}");
+        let sum = |key: &str| faces.iter().map(|f| f[key].as_f64().unwrap()).sum::<f64>();
+        assert!(near(sum("area_mm2_before"), want) && near(sum("area_mm2_after"), want), "{make}: {r}");
         assert!(near(volume(&s, "Half"), v), "{make}");
     }
 }
@@ -690,8 +701,9 @@ fn match_takes_a_converted_sheet_without_a_rebuild() {
 }
 
 /// Hostile and impossible conversions are refused with their own message and leave the design
-/// as it was: no faces, a face that is not a list, a point on no face, faces on two bodies, an
-/// unknown key.
+/// as it was: no faces, a face that is not a list, a point on no face, faces on two bodies; and,
+/// with the contract check strict, an unknown key (with the check off, the session's default, a
+/// command ignores keys it does not take, as every command does).
 #[test]
 fn hostile_conversions_are_refused_and_change_nothing() {
     let mut s = Session::default();
@@ -703,12 +715,15 @@ fn hostile_conversions_are_refused_and_change_nothing() {
         (json!({"faces": "C"}), "faces"),
         (json!({"faces": [[500, 500, 500]]}), "no face"),
         (json!({"faces": [[10, 0, 10], [50, 0, 4]]}), "one body"),
-        (json!({"faces": [[10, 0, 10]], "tolerance": 1}), "tolerance"),
     ] {
         let why = convert_refused(&mut s, p.clone());
         assert!(why.contains(says), "{p}: {why}");
         assert_eq!(s.doc.features.len(), features, "{p}");
     }
+    s.param_check = crate::schema::ParamCheck::Strict;
+    let why = convert_refused(&mut s, json!({"faces": [[10, 0, 10]], "tolerance": 1}));
+    assert!(why.contains("unknown key `tolerance`"), "{why}");
+    assert_eq!(s.doc.features.len(), features);
 }
 
 /// CodeRabbit on #34892: a B-spline face whose net is too large to show (a rebuild to 256 × 256

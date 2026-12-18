@@ -48,7 +48,7 @@ fn edges_off(record: &Brep, face: usize, surface: &Surface) -> f64 {
 }
 
 /// The surface the face's (u, v) are on: its NURBS form when it carries one, else its own.
-fn parameterised(f: &solidcore_record::brep::Face) -> &Surface {
+fn parameterised(f: &Face) -> &Surface {
     f.nurbs.as_ref().unwrap_or(&f.surface)
 }
 

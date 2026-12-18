@@ -227,6 +227,31 @@ pub fn bilinear<P>(
     Some(([u[0], u[0], u[1], u[1]], [v[0], v[0], v[1], v[1]], rows))
 }
 
+/// The box a face's trims reach in its surface's parameters: `domain` grown to hold every one of
+/// `controls`, its pcurves' control points as homogeneous `[u·w, v·w, w]` (a polynomial pcurve's
+/// with `w = 1`). A B-spline lies in the convex hull of its control points, and a rational one
+/// with positive weights in that of its dehomogenised points `(u, v)`, so every point of those
+/// pcurves is in the box; a face whose pcurves stay in its box reaches its box. The box [`plane`]
+/// takes. `None` for a weight not positive or a coordinate not finite.
+pub fn reach(
+    domain: [[f64; 2]; 2],
+    controls: impl IntoIterator<Item = [f64; 3]>,
+) -> Option<[[f64; 2]; 2]> {
+    let [mut u, mut v] = domain;
+    for [x, y, w] in controls {
+        if !(w.is_finite() && w > 0.0) {
+            return None;
+        }
+        let p = [x / w, y / w];
+        if !(p[0].is_finite() && p[1].is_finite()) {
+            return None;
+        }
+        u = [u[0].min(p[0]), u[1].max(p[0])];
+        v = [v[0].min(p[1]), v[1].max(p[1])];
+    }
+    Some([u, v])
+}
+
 /// The NURBS form of a plane over `reach` (in the plane's own parameters: the box the face's
 /// trims reach, its own box and every pcurve within it): the degree-1 B-spline whose four control
 /// points are the plane's own points ([`SurfaceEval::point`]) at the corners of `reach`
