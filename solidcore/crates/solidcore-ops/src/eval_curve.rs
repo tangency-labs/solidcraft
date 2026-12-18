@@ -75,8 +75,9 @@ impl ExactCurve {
 
     /// The parameters inside `range` where the curve, seen along `direction`, turns back on
     /// itself ([`CurveEval::folds_along`]): where a curve projected along `direction` onto a
-    /// surface crosses the surface's outline, from its near side to its far side. Ascending.
-    pub fn folds_along(&self, range: [f64; 2], direction: Vec3) -> Vec<f64> {
+    /// surface crosses the surface's outline, from its near side to its far side. Ascending;
+    /// `None` when they could not all be isolated.
+    pub fn folds_along(&self, range: [f64; 2], direction: Vec3) -> Option<Vec<f64>> {
         self.0
             .folds_along(range, solidcore_convert::vec3(direction))
     }

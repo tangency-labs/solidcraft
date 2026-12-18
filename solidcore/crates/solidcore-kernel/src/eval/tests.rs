@@ -1135,20 +1135,24 @@ fn a_curve_turns_back_where_it_runs_along_the_direction() {
     .unwrap();
     let y = Vec3::new(0., 3., 0.);
     let pi = std::f64::consts::PI;
-    let turns = circle.folds_along([-FRAC_PI_2, 3. * FRAC_PI_2], y);
+    let turns = circle.folds_along([-FRAC_PI_2, 3. * FRAC_PI_2], y).unwrap();
     assert_eq!(turns.len(), 2, "{turns:?}");
     assert!(
         turns[0].abs() < 1e-12 && (turns[1] - pi).abs() < 1e-12,
         "{turns:?}"
     );
-    let turns = circle.folds_along([0., TAU], y);
+    let turns = circle.folds_along([0., TAU], y).unwrap();
     assert_eq!(turns.len(), 1, "{turns:?}");
     assert!((turns[0] - pi).abs() < 1e-12, "{turns:?}");
     // Seen along z, square to its plane, it never runs along the direction.
     assert!(circle
         .folds_along([0., TAU], Vec3::new(0., 0., 1.))
+        .unwrap()
         .is_empty());
-    assert!(circle.folds_along([0., TAU], Vec3::ZERO).is_empty());
+    assert!(circle
+        .folds_along([0., TAU], Vec3::ZERO)
+        .unwrap()
+        .is_empty());
 
     let w = std::f64::consts::FRAC_1_SQRT_2;
     let quarter = CurveEval::new(&Curve::RationalSpline {
@@ -1156,8 +1160,10 @@ fn a_curve_turns_back_where_it_runs_along_the_direction() {
         homogeneous: vec![[2., 0., 0., 1.], [2. * w, 2. * w, 0., w], [0., 2., 0., 1.]],
     })
     .unwrap();
-    assert!(quarter.folds_along([0., 1.], y).is_empty());
-    let turns = quarter.folds_along([0., 1.], Vec3::new(-1., 1., 0.));
+    assert!(quarter.folds_along([0., 1.], y).unwrap().is_empty());
+    let turns = quarter
+        .folds_along([0., 1.], Vec3::new(-1., 1., 0.))
+        .unwrap();
     assert_eq!(turns.len(), 1, "{turns:?}");
     let p = quarter.point(turns[0]).unwrap();
     assert!(
@@ -1174,7 +1180,38 @@ fn a_curve_turns_back_where_it_runs_along_the_direction() {
         end: [1., 2., 3.],
     })
     .unwrap();
-    assert!(line.folds_along([0., 1.], Vec3::new(1., 0., 0.)).is_empty());
+    assert!(line
+        .folds_along([0., 1.], Vec3::new(1., 0., 0.))
+        .unwrap()
+        .is_empty());
+}
+
+/// Two turns closer than any sampling would part: the cubic `x = 4 (t³/3 - (p+q) t²/2 + p q t)`,
+/// `y = t` on `[0, 1]`, with `p = 513/1024` and `q = 515/1024`, seen along y. Its part across is
+/// `x' = 4 (t - p)(t - q)`, which reverses at `p` and at `q`, both between `128/256` and
+/// `129/256`. Both are found, each to rounding.
+#[test]
+fn two_turns_between_close_parameters_are_both_found() {
+    let (p, q) = (513. / 1024., 515. / 1024.);
+    // The power form a0 + a1 t + a2 t² + a3 t³ of x, and its Bernstein coefficients.
+    let (a1, a2, a3) = (4. * p * q, -2. * (p + q), 4. / 3.);
+    let x = [0., a1 / 3., (2. * a1 + a2) / 3., a1 + a2 + a3];
+    let cubic = CurveEval::new(&Curve::RationalSpline {
+        knots: vec![0., 0., 0., 0., 1., 1., 1., 1.],
+        homogeneous: vec![
+            [x[0], 0., 0., 1.],
+            [x[1], 1. / 3., 0., 1.],
+            [x[2], 2. / 3., 0., 1.],
+            [x[3], 1., 0., 1.],
+        ],
+    })
+    .unwrap();
+    let turns = cubic.folds_along([0., 1.], Vec3::new(0., 1., 0.)).unwrap();
+    assert_eq!(turns.len(), 2, "{turns:?}");
+    assert!(
+        (turns[0] - p).abs() < 1e-12 && (turns[1] - q).abs() < 1e-12,
+        "{turns:?}"
+    );
 }
 
 /// A curve's curvature vector, exactly, on every kind: a circle's is 1/R towards its centre (as

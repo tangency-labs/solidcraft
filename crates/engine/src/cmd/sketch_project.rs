@@ -1536,6 +1536,11 @@ fn project_to_surface(s: &mut Session, p: &Value) -> Result<Value> {
         let LinkSource::SketchCurve { sketch, curve } = source(s, &v, cmd)? else {
             return Err(bad(cmd, "each entry must be {sketch, curve}"));
         };
+        // A curve that is not there is a bad request, not a miss: refused before anything is
+        // projected, so it can't be listed as missing the face beside curves that land.
+        if sketch_store::read(&s.doc, sketch)?.curve_index(&curve).is_none() {
+            return Err(bad(cmd, format!("unknown curve `{curve}` in sketch {sketch}")));
+        }
         sources.push((sketch, curve));
     }
     // A curve that misses the face (it lies beside it, seen along the direction) is left out and

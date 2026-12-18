@@ -2325,16 +2325,20 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
 }
 
 /// A click with Project to Surface. A curve of another sketch is picked (clicked again, it is
-/// dropped); once curves are picked, a click on a face projects them onto it straight away. The
-/// right-click that once had to come between the curves and the face is still taken and changes
-/// nothing. A face clicked before any curve says what to click first. A projection that is
+/// dropped); once curves are picked, a click on a face projects them onto it straight away. A
+/// curve under the cursor comes before the face, unless the right-click that once had to come
+/// between the curves and the face was given: then the face comes first, so a face can be
+/// clicked where a curve of another sketch lies over it. A face clicked before any curve says
+/// what to click first. A projection that is
 /// refused keeps the curves, so another face can be tried; one that left curves out (they miss
 /// the face) says which.
 fn project_to_surface_click(app: &mut SolveApp, tool: &mut Tool, hits: &[Hit]) {
     let cmd = "sketch.project_to_surface";
-    tool.picks.retain(|x| x != "|");
+    let staged = tool.picks.last().is_some_and(|x| x == "|");
     let refs: Vec<Value> = hits.iter().filter_map(|h| model_ref(app, h)).collect();
-    if let Some(r) = refs.iter().find(|r| r.get("curve").is_some()) {
+    let face = refs.iter().find(|r| r.get("face").is_some());
+    if let Some(r) = refs.iter().find(|r| r.get("curve").is_some()).filter(|_| !(staged && face.is_some())) {
+        tool.picks.retain(|x| x != "|");
         let key = r.to_string();
         if let Some(i) = tool.picks.iter().position(|x| *x == key) {
             tool.picks.remove(i);
@@ -2344,7 +2348,8 @@ fn project_to_surface_click(app: &mut SolveApp, tool: &mut Tool, hits: &[Hit]) {
         app.set_tool_hint(project_to_surface_hint(app, tool));
         return;
     }
-    let Some(r) = refs.iter().find(|r| r.get("face").is_some()) else { return };
+    let Some(r) = face else { return };
+    tool.picks.retain(|x| x != "|");
     if tool.picks.is_empty() {
         app.set_status(tr!(app, "sketch.hint.project_to_surface.curves_first").to_string(), true);
         return;

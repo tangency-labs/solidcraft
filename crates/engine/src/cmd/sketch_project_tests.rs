@@ -2907,6 +2907,14 @@ fn project_to_surface_leaves_out_curves_that_miss_and_keeps_only_the_near_side()
     let curves: Vec<Value> = ["m0", "m1"].iter().map(|c| json!({"sketch": off, "curve": c})).collect();
     let error = s.execute("sketch.project_to_surface", &json!({"curves": curves, "face": [0, 20, 20]})).unwrap_err().to_string();
     assert!(error.contains("no curve on the face"), "{error}");
+
+    // A curve that is not in its sketch is a bad request, not a miss: the command is refused
+    // and projects nothing, though the curve beside it would land.
+    let before = s.model.state().sketch(s.active_sketch.unwrap()).unwrap().sketch.wires.len();
+    let curves = json!([{"sketch": src, "curve": "l0"}, {"sketch": src, "curve": "gone"}]);
+    let error = s.execute("sketch.project_to_surface", &json!({"curves": curves, "face": [0, 20, 20]})).unwrap_err().to_string();
+    assert!(error.contains("unknown curve `gone`"), "{error}");
+    assert_eq!(s.model.state().sketch(s.active_sketch.unwrap()).unwrap().sketch.wires.len(), before);
 }
 
 /// Project to Surface from a sketch on a pocket's floor onto a bore below it: the floor is a face
