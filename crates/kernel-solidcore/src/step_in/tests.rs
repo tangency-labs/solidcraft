@@ -6892,7 +6892,7 @@ fn a_balls_halves_with_seams_off_each_others_quarter_lines_each_form_within_one_
         // Measured on the sphere to 1e-5.
         assert!(rel(m.volume, volume) < 1e-4, "{lower_first}: volume {} vs {volume}", m.volume);
         assert!(rel(m.area, area) < 1e-4, "{lower_first}: area {} vs {area}", m.area);
-        let meshed = b.body.faces(0.005).unwrap();
+        let mesh = b.body.mesh(&crate::MeshTolerance::chord(0.005)).unwrap();
         for half in [56, 66] {
             let fi = b.face_origin.iter().position(|f| *f == half).unwrap();
             let Some(solidcore_record::brep::Surface::RationalSpline { u_knots, .. }) = &b.body.record().faces[fi].nurbs else {
@@ -6901,7 +6901,15 @@ fn a_balls_halves_with_seams_off_each_others_quarter_lines_each_form_within_one_
             assert!(u_knots[u_knots.len() - 1] - u_knots[0] <= 4.0, "{lower_first}: face #{half}'s form spans {u_knots:?}");
             // Each half is a zone of the sphere 2c high, halved: pi r 2c.
             let want = pi * r * 2.0 * c;
-            assert!(rel(meshed[fi].area, want) < 1e-2, "{lower_first}: face #{half}'s mesh has area {} of {want}", meshed[fi].area);
+            let area: f64 = mesh
+                .triangles
+                .iter()
+                .zip(&mesh.tri_face)
+                .filter(|(_, face)| **face as usize == fi)
+                .filter_map(|(t, _)| mesh.tri(t))
+                .map(|[a, b, c]| (b - a).cross(c - a).len() * 0.5)
+                .sum();
+            assert!(rel(area, want) < 1e-2, "{lower_first}: face #{half}'s mesh has area {area} of {want}");
         }
     }
 }

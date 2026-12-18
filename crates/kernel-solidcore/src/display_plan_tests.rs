@@ -862,10 +862,17 @@ fn a_ring_touching_itself_at_a_vertex_meshes_strictly() {
     };
     let stepped =
         ok(crate::boolean(&prism(Vec2::ZERO, 20.0, 0.0, 5.0), &prism(Vec2::new(10.0, 0.0), 10.0, 5.0, 15.0), crate::BoolOp::Union)).unwrap();
-    let (_, stats) = ok(plan(&record(&stepped), 1e-4, None));
+    let (plan, stats) = ok(plan(&record(&stepped), 1e-4, None));
     assert!(stats.lenient.is_empty(), "{:?}", stats.lenient.iter().map(|r| &r.reason).collect::<Vec<_>>());
-    let ring = ok(stepped.faces(1e-4)).into_iter().find(|f| (f.centroid.z - 5.0).abs() < 1e-6).unwrap();
-    assert!((ring.area - 300.0 * PI).abs() < 0.05, "ring area {}", ring.area);
+    let mesh = plan.evaluate_mesh();
+    let area: f64 = mesh
+        .triangles
+        .iter()
+        .filter_map(|t| mesh.tri(t))
+        .filter(|corners| corners.iter().all(|p| (p.z - 5.0).abs() < 1e-6))
+        .map(|[a, b, c]| (b - a).cross(c - a).len() * 0.5)
+        .sum();
+    assert!((area - 300.0 * PI).abs() < 0.05, "ring area {area}");
 }
 
 /// `rod_doubled_edge` (tests/step-regressions): one of its edges runs twice round its loop, and
