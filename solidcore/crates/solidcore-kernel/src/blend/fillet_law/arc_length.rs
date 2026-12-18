@@ -172,7 +172,9 @@ impl ArcLengthMap {
     /// The map of `curve` over the edge interval `interval`: `None` where the curve's
     /// parameter already runs in proportion to its arc length (a line; any curve of
     /// constant speed), and where the interval is empty or not finite or the curve has no
-    /// speed somewhere on it (a law there keeps the edge's parameter).
+    /// speed somewhere on it (a law there keeps the edge's parameter), and where a piece of
+    /// the table on the edge cannot be refined to an increasing map that holds the length
+    /// ([`refine`]; a curve whose weights vary wildly).
     ///
     /// `run_on` is how far past each end, as a share of the interval, the table follows
     /// the curve's continuation.
@@ -265,26 +267,37 @@ impl ArcLengthMap {
         if hi - lo <= CONSTANT_SPEED * hi {
             return Ok(None);
         }
-        // the arc length from the table's start
-        let mut s = 0.0;
-        let mut keep = nodes.len();
-        let mut previous: Option<f64> = None;
-        for (i, node) in nodes.iter_mut().enumerate() {
-            if let Some(start) = previous {
-                let Some(piece) = source.length(start, node.t)? else {
-                    // a run-on piece that does not evaluate ends the table
-                    if node.t <= t1 {
-                        return Ok(None);
+        // the arc length from the table's start, each piece refined until the interpolant
+        // is monotone and holds the length (`refine`); a run-on piece that cannot be ends the
+        // table there, a piece on the edge leaves the law on the edge's parameter
+        let mut refined: Vec<Node> = Vec::new();
+        let mut pieces = nodes.into_iter();
+        let Some(mut start) = pieces.next() else {
+            return Ok(None);
+        };
+        start.s = 0.0;
+        refined.push(start);
+        for next in pieces {
+            match refine(&source, start, next, MAX_REFINE)? {
+                Some(more) => {
+                    if let Some(&end) = more.last() {
+                        start = end;
                     }
-                    keep = i;
-                    break;
-                };
-                s += piece;
-                node.s = s;
+                    refined.extend(more);
+                }
+                None if next.t <= t1 && start.t >= t0 => return Ok(None),
+                None if start.t < t0 => {
+                    // a run-in piece that cannot be refined: the table starts after it
+                    refined.clear();
+                    let mut fresh = next;
+                    fresh.s = 0.0;
+                    refined.push(fresh);
+                    start = fresh;
+                }
+                None => break,
             }
-            previous = Some(node.t);
         }
-        nodes.truncate(keep);
+        let nodes = refined;
         let (Some(&first), Some(&last)) = (nodes.first(), nodes.last()) else {
             return Ok(None);
         };
@@ -447,7 +460,8 @@ impl FilletLaw {
     /// interval (from the law's start) it is a piecewise quintic: on each piece between the
     /// map's nodes (the curve's knots among them), the Hermite quintic of its value and first
     /// two derivatives at the piece's ends (each from inside the piece), a piece halved until it
-    /// is within `1e-12` of the radius of the law at three points inside it. The pieces join
+    /// is within `1e-12` of the radius of the law at three points inside it (`None`, the law
+    /// left on the edge's parameter, where a piece is not after [`MAX_HALVINGS`]). The pieces join
     /// with the law's value and slope, so this law has no corners. Its edge
     /// map is `[0, 1]`, and its curve runs on past the edge's ends, `run_on` of the interval
     /// at each, as the law continued along the curve's own continuation (the trace's run-on
@@ -537,7 +551,9 @@ impl FilletLaw {
             };
             let start = at(a, false)?;
             let end = at(b, true)?;
-            fit_piece(&mut at, start, end, 0, &mut pieces, &mut knots)?;
+            if !fit_piece(&mut at, start, end, 0, &mut pieces, &mut knots)? {
+                return Ok(None);
+            }
         }
         let (Some(&first), Some(last)) = (cuts.first(), pieces.last()) else {
             return Ok(None);
@@ -584,7 +600,8 @@ impl FilletLaw {
 
 /// The law between `start` and `end` (value `s` and slopes by the share): its quintic
 /// Hermite's Bezier points pushed to `pieces` and `end`'s share to `knots`, or the piece
-/// halved where the quintic is more than [`LAW_FIT`] of the radius off the law inside it.
+/// halved where the quintic is more than [`LAW_FIT`] of the radius off the law inside it;
+/// `false` (nothing to push for the law) where a piece is still off after [`MAX_HALVINGS`].
 fn fit_piece(
     at: &mut dyn FnMut(f64, bool) -> Result<Node>,
     start: Node,
@@ -592,23 +609,27 @@ fn fit_piece(
     halvings: u32,
     pieces: &mut Vec<[f64; 6]>,
     knots: &mut Vec<f64>,
-) -> Result<()> {
+) -> Result<bool> {
     let h = end.t - start.t;
     let tol = LAW_FIT * (1.0 + start.s.abs() + end.s.abs());
-    if halvings < MAX_HALVINGS {
-        let mut worst: f64 = 0.0;
-        for x in [0.25, 0.5, 0.75] {
-            let share = start.t + x * h;
-            let (fitted, _, _) = hermite(start, end, share);
-            worst = worst.max((fitted - at(share, false)?.s).abs());
+    let mut worst: f64 = 0.0;
+    for x in [0.25, 0.5, 0.75] {
+        let share = start.t + x * h;
+        let (fitted, _, _) = hermite(start, end, share);
+        worst = worst.max((fitted - at(share, false)?.s).abs());
+    }
+    // (a NaN is not within it either)
+    if worst.is_nan() || worst > tol {
+        if halvings >= MAX_HALVINGS {
+            // not held after the last halving: no law is made
+            return Ok(false);
         }
-        // (a NaN is not within it either)
-        if worst.is_nan() || worst > tol {
-            let mid = start.t + 0.5 * h;
-            let (left, right) = (at(mid, true)?, at(mid, false)?);
-            fit_piece(at, start, left, halvings + 1, pieces, knots)?;
-            return fit_piece(at, right, end, halvings + 1, pieces, knots);
+        let mid = start.t + 0.5 * h;
+        let (left, right) = (at(mid, true)?, at(mid, false)?);
+        if !fit_piece(at, start, left, halvings + 1, pieces, knots)? {
+            return Ok(false);
         }
+        return fit_piece(at, right, end, halvings + 1, pieces, knots);
     }
     let (p0, m0, a0) = (start.s, start.right.ds * h, start.right.dds * h * h);
     let (p1, m1, a1) = (end.s, end.left.ds * h, end.left.dds * h * h);
@@ -621,7 +642,73 @@ fn fit_piece(
         p1,
     ]);
     knots.push(end.t);
-    Ok(())
+    Ok(true)
+}
+
+/// How many times [`refine`] may halve a piece of the table.
+const MAX_REFINE: u32 = 12;
+
+/// The share of the arc length a piece of the table is held to ([`refine`]).
+const TABLE_FIT: f64 = 1.0e-12;
+
+/// The table's piece from `a` to `b` (`a.s` set): the nodes after `a` up to `b`, their `s`
+/// set, the piece halved until on each part the Gauss-Legendre length agrees with its halves'
+/// sum, the quintic Hermite interpolant meets the length at a quarter, the middle and three
+/// quarters, all to [`TABLE_FIT`],
+/// and its slope is positive at seven points inside (so the map is increasing); `None` where
+/// that takes more than `halvings` halvings or the curve has no speed at a middle (a curve whose
+/// weights vary wildly, whose map then is not made).
+fn refine(source: &Source<'_>, a: Node, b: Node, halvings: u32) -> Result<Option<Vec<Node>>> {
+    let m = 0.5 * (a.t + b.t);
+    let (Some(whole), Some(left), Some(right)) = (
+        source.length(a.t, b.t)?,
+        source.length(a.t, m)?,
+        source.length(m, b.t)?,
+    ) else {
+        return Ok(None);
+    };
+    let Some(mut mid) = source.node(m)? else {
+        return Ok(None);
+    };
+    mid.s = a.s + left;
+    let mut end = b;
+    end.s = a.s + left + right;
+    let tol = TABLE_FIT * (1.0 + a.s.abs() + whole.abs());
+    let (at_mid, _, _) = hermite(a, end, m);
+    let increasing = (1..8).all(|i| {
+        let (_, ds, _) = hermite(a, end, a.t + (b.t - a.t) * f64::from(i) / 8.0);
+        ds > 0.0
+    });
+    // the interpolant against the length at a quarter and three quarters too
+    let mut quarters = true;
+    for (x, from, base) in [(0.25, a.t, a.s), (0.75, m, mid.s)] {
+        let q = a.t + (b.t - a.t) * x;
+        let Some(part) = source.length(from, q)? else {
+            return Ok(None);
+        };
+        let (fitted, _, _) = hermite(a, end, q);
+        quarters &= (fitted - (base + part)).abs() <= tol;
+    }
+    let holds = quarters && (whole - left - right).abs() <= tol && (at_mid - mid.s).abs() <= tol;
+    if holds && increasing && left > 0.0 && right > 0.0 {
+        return Ok(Some(vec![end]));
+    }
+    if halvings == 0 {
+        return Ok(None);
+    }
+    let Some(mut first) = refine(source, a, mid, halvings - 1)? else {
+        return Ok(None);
+    };
+    // (the second half starts where the first half's own lengths end, not at this piece's
+    // coarser `left`)
+    if let Some(end_of_first) = first.last() {
+        mid.s = end_of_first.s;
+    }
+    let Some(second) = refine(source, mid, b, halvings - 1)? else {
+        return Ok(None);
+    };
+    first.extend(second);
+    Ok(Some(first))
 }
 
 /// The quintic Hermite interpolant of `s` between two nodes, and its first two
@@ -835,6 +922,48 @@ mod tests {
                     (dr - fd).abs() < 1e-6 * (1.0 + fd.abs()),
                     "{reverse} {t}: {dr} {fd}"
                 );
+            }
+        }
+    }
+
+    /// A straight edge as a rational line whose weights are 0.001 and 1: its point is
+    /// `x(t) = t / (0.001 (1 - t) + t)` along it, so the share of its length `x(t)` has come
+    /// is that, rising from 0 to 1. The map, where it is made, follows it to `1e-9` and never
+    /// runs backward; a linear law along the edge then reads 1 + x(t), never below 1.
+    #[test]
+    fn a_rational_line_of_uneven_weights_maps_forward_or_not_at_all() {
+        let k = Kernel::default();
+        let line = BSplineCurve::create_canonical(&CanonicalData {
+            dim: 3,
+            degree: 1,
+            control_points: &[Point3::new(0.0, 0.0, 0.0), Point3::new(1.0, 0.0, 0.0)],
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: &[2, 2],
+            knots: &[0.0, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: Some(&[0.001, 1.0]),
+            trim: None,
+        })
+        .unwrap();
+        let curve = Curve::from(line);
+        let ivl = Extent1d::from_min_max(0.0, 1.0);
+        let x = |t: f64| t / (0.001 * (1.0 - t) + t);
+        if let Some(map) = ArcLengthMap::for_edge(&k, &curve, &ivl, 0.5).unwrap() {
+            let mut last = f64::NEG_INFINITY;
+            for i in 0..=400 {
+                let t = f64::from(i) / 400.0;
+                let u = map.map(t);
+                assert!(u >= last, "{t}: {u} after {last}");
+                assert!((u - x(t)).abs() < 1e-9, "{t}: {u} vs {}", x(t));
+                last = u;
+            }
+        }
+        let law = FilletLaw::linear(1.0, 2.0, None);
+        if let Some(mut along) = law.along_arc_length(&k, &curve, &ivl, false, 0.5).unwrap() {
+            for i in 0..=400 {
+                let t = f64::from(i) / 400.0;
+                let [r, _, _] = along.evaluate(t, &ivl, false).unwrap();
+                assert!((r - (1.0 + x(t))).abs() < 1e-9, "{t}: {r}");
             }
         }
     }

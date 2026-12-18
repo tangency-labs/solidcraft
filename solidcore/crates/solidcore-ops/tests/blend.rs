@@ -29118,3 +29118,61 @@ fn a_variable_round_of_a_semicircular_rim_builds() {
         "{volumes:?}"
     );
 }
+
+/// A variable round of a straight edge reads the same in any direction: the top edge of a
+/// 10 x 10 x 10 prism rounded 1 to 2, the prism square to the axes and turned 45 degrees about
+/// z, takes the same volume to 1e-9. (The turned edge's tangent is a rounding off one unit
+/// vector at every sample; the run-on's turn test once read that as the edge turning,
+/// `VariableRadiusFs::cap_run_on`, and capped the turned edge's run-on alone.)
+#[test]
+fn a_variable_round_of_a_straight_edge_reads_the_same_turned_45_degrees() {
+    all_fixes();
+    let (c, s) = (
+        std::f64::consts::FRAC_1_SQRT_2,
+        std::f64::consts::FRAC_1_SQRT_2,
+    );
+    let prism = |turn: bool| {
+        let at = |x: f64, y: f64| {
+            if turn {
+                [c * x - s * y, s * x + c * y, 0.0]
+            } else {
+                [x, y, 0.0]
+            }
+        };
+        let p = [at(0.0, 0.0), at(10.0, 0.0), at(10.0, 10.0), at(0.0, 10.0)];
+        let profile: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: p[i],
+                end: p[(i + 1) % 4],
+            })
+            .collect();
+        let b = extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            10.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let mid = at(5.0, 0.0);
+        let e = edge_at(&b, [mid[0], mid[1], 10.0]);
+        let start = at(0.0, 0.0);
+        fillet_variable_from(
+            &b,
+            e,
+            [start[0], start[1], 10.0],
+            1,
+            &[0.0, 0.0, 1.0, 1.0],
+            &[1.0, 2.0],
+        )
+        .unwrap();
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "turned {turn}"
+        );
+        volume(&b)
+    };
+    let (square, turned) = (prism(false), prism(true));
+    assert!(rel(square, turned) < 1e-9, "{square} vs {turned}");
+}

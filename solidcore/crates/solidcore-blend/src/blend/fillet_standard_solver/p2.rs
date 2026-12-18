@@ -1664,7 +1664,8 @@ impl VariableRadiusFs {
     /// that turns half of the way to where its two continuations meet (an arc's own
     /// continuation turns on as it does, and a run-on of `(2 pi - theta) / 2` at each end
     /// closes the circle). The turn is the sum of the angles between its tangents at
-    /// [`TURN_SPANS`] + 1 points evenly spaced in its parameter.
+    /// [`TURN_SPANS`] + 1 points evenly spaced in its parameter, each taken as the atan2 of
+    /// its sine and cosine, so a straight edge in any direction turns by a rounding.
     ///
     /// On such a curved edge a law that falls toward an end runs on past it, along the
     /// curve, toward a radius of 0, where the balls shrink to nothing and the trace's
@@ -1728,7 +1729,9 @@ impl VariableRadiusFs {
                     continue;
                 };
                 if let Some(prev) = last {
-                    turn += det::acos(prev.dot(tangent).clamp(-1.0, 1.0));
+                    // (the angle by its sine and cosine: acos of a dot a rounding under 1
+                    // reads a straight edge as turning by 1e-8 a span)
+                    turn += det::atan2(prev.cross(tangent).length(), prev.dot(tangent));
                 }
                 last = Some(tangent);
             }
