@@ -30,15 +30,16 @@ use crate::topology::edgeuse::p1::{self as eu1, UvTrimCurveArg};
 use crate::topology::edgeuse::p3 as eu3;
 use crate::topology::face::p1 as fp1;
 use crate::topology::loopuse::notify_ref;
-use crate::topology::{Brep, FaceId};
+use crate::topology::{Brep, EdgeuseId, FaceId};
+use std::collections::BTreeMap;
 
-/// The corners of a natural box in `FlatCorners::flags`' order, each with the two sides it is
-/// on (the u side first).
-const CORNER_SIDES: [(u32, [BoxSide; 2]); 4] = [
-    (1, [BoxSide::UMin, BoxSide::VMin]),
-    (2, [BoxSide::UMin, BoxSide::VMax]),
-    (4, [BoxSide::UMax, BoxSide::VMin]),
-    (8, [BoxSide::UMax, BoxSide::VMax]),
+/// The corners of a natural box in `FlatCorners::flags`' order, each with its u side and its
+/// v side.
+const CORNER_SIDES: [(u32, BoxSide, BoxSide); 4] = [
+    (1, BoxSide::UMin, BoxSide::VMin),
+    (2, BoxSide::UMin, BoxSide::VMax),
+    (4, BoxSide::UMax, BoxSide::VMin),
+    (8, BoxSide::UMax, BoxSide::VMax),
 ];
 
 /// How far past its side a surface is continued, as a part of the largest distance between
@@ -58,6 +59,8 @@ const SIDE_TOL: f64 = 1e-9;
 /// Those of reading a face's surface and of continuing it.
 pub fn moved_off_flat_corners(k: &Kernel, b: &mut Brep) -> Result<Vec<FaceId>> {
     let mut moved = Vec::new();
+    // each face's edge uses, gathered once when the first face needs them
+    let mut uses: Option<BTreeMap<FaceId, Vec<EdgeuseId>>> = None;
     for f in brep_faces(b, None)? {
         let Some(surface) = b.face(f)?.surface.as_ref() else {
             continue;
@@ -70,7 +73,15 @@ pub fn moved_off_flat_corners(k: &Kernel, b: &mut Brep) -> Result<Vec<FaceId>> {
             continue;
         };
         let bx = surface.natural_uv_domain_with_nurb(k)?;
-        side_trims(k, b, f, &bx)?;
+        if uses.is_none() {
+            uses = Some(edgeuses_by_face(b)?);
+        }
+        let face_uses = uses
+            .as_ref()
+            .and_then(|m| m.get(&f))
+            .cloned()
+            .unwrap_or_default();
+        side_trims(k, b, &face_uses, &bx)?;
         let this = notify_ref(EntityRef::Face(f));
         fp1::set_surface_continued(k, b, f, this, continued)?;
         moved.push(f);
@@ -78,20 +89,28 @@ pub fn moved_off_flat_corners(k: &Kernel, b: &mut Brep) -> Result<Vec<FaceId>> {
     Ok(moved)
 }
 
-/// Gives every edge use of `f` without one a UV trim curve, made on its surface as it is, and makes each
-/// one whose ends lie on one side of the box `bx` that side's straight segment between them.
-/// The face's edges run along its box; a trim fitted through a flat corner, where the
-/// surface's map to UV is singular, comes out with coincident control points there.
-fn side_trims(k: &Kernel, b: &mut Brep, f: FaceId, bx: &Extent2d) -> Result<()> {
-    let span = (bx.u_max() - bx.u_min()).max(bx.v_max() - bx.v_min());
-    let on = |a: f64, side: f64| (a - side).abs() <= SIDE_TOL * span;
+/// The edge uses of `b` by the face they lie on.
+fn edgeuses_by_face(b: &Brep) -> Result<BTreeMap<FaceId, Vec<EdgeuseId>>> {
+    let mut out: BTreeMap<FaceId, Vec<EdgeuseId>> = BTreeMap::new();
     for eu in edgeuses(b, None)? {
         let Some(fu) = eu1::faceuse(b, eu)? else {
             continue;
         };
-        if eu1::faceuse_face(b, fu)? != Some(f) {
-            continue;
+        if let Some(f) = eu1::faceuse_face(b, fu)? {
+            out.entry(f).or_default().push(eu);
         }
+    }
+    Ok(out)
+}
+
+/// Gives every edge use in `uses` (those of one face) without one a UV trim curve, made on its surface as it is, and makes each
+/// one whose ends lie on one side of the box `bx` that side's straight segment between them.
+/// The face's edges run along its box; a trim fitted through a flat corner, where the
+/// surface's map to UV is singular, comes out with coincident control points there.
+fn side_trims(k: &Kernel, b: &mut Brep, uses: &[EdgeuseId], bx: &Extent2d) -> Result<()> {
+    let span = (bx.u_max() - bx.u_min()).max(bx.v_max() - bx.v_min());
+    let on = |a: f64, side: f64| (a - side).abs() <= SIDE_TOL * span;
+    for &eu in uses {
         if eu1::uv_trim_curve(b, eu)?.0.is_none() {
             eu3::get_or_create_uv_trim_curve(k, b, eu, false, false, true)?.status?;
         }
@@ -144,22 +163,35 @@ fn side_trims(k: &Kernel, b: &mut Brep, f: FaceId, bx: &Extent2d) -> Result<()> 
 
 /// `surface` continued past the v sides of its flat corners `flags`, else past their u sides,
 /// whichever first leaves it no flat corner; `None` when neither does.
+///
+/// # Errors
+///
+/// A stop of the continuation (cancelled, out of fuel or unported) and those of reading the
+/// surface; any other refusal of a continuation only moves on to the other sides.
 fn continued_off(k: &Kernel, surface: &Surface, flags: u32) -> Result<Option<Surface>> {
     let reach = REACH * corner_span(k, surface)?;
-    if !(reach > 0.0) {
+    if reach.is_nan() || reach <= 0.0 {
         return Ok(None);
     }
-    for along in [1, 0] {
+    for along_v in [true, false] {
         let mut sides: Vec<BoxSide> = Vec::new();
-        for (bit, on) in CORNER_SIDES {
-            if flags & bit != 0 && !sides.contains(&on[along]) {
-                sides.push(on[along]);
+        for (bit, u_side, v_side) in CORNER_SIDES {
+            let side = if along_v { v_side } else { u_side };
+            if flags & bit != 0 && !sides.contains(&side) {
+                sides.push(side);
             }
         }
-        let Ok(continued) =
-            surface.extended_sides_keeping_parameters(k, &sides, Continuity::Natural, reach)
-        else {
-            continue;
+        let continued = match surface.extended_sides_keeping_parameters(
+            k,
+            &sides,
+            Continuity::Natural,
+            reach,
+        ) {
+            Ok(continued) => continued,
+            // a stop (cancelled, out of fuel, unported) reaches the caller as it is
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            // any other refusal: try the other sides
+            Err(_) => continue,
         };
         // only a continuation that is the source over its box keeps the face where it is
         if continued.source == 0.0
@@ -185,7 +217,7 @@ fn corner_span(k: &Kernel, surface: &Surface) -> Result<f64> {
     }
     let mut span: f64 = 0.0;
     for (i, a) in corners.iter().enumerate() {
-        for c in &corners[i + 1..] {
+        for c in corners.iter().skip(i + 1) {
             span = span.max((*a - *c).length());
         }
     }

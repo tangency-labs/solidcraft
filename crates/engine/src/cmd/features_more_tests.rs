@@ -8326,7 +8326,7 @@ fn an_oloid_lofted_mirrored_and_stitched_is_one_closed_solid_of_its_volume() {
     run(&mut s, "surface.stitch", json!({"bodies": ["P", "Q", "R", "S"], "body_name": "Oloid"}));
     let m = solidcraft_kernel::measure(&s.model.state().body("Oloid").unwrap().body).unwrap();
     assert_eq!(m.shells, 1);
-    let volume = 3.052_418_468_4 * r.powi(3);
+    let volume = 3.052_418_468_4 * r * r * r;
     let area = 4.0 * std::f64::consts::PI * r * r;
     assert!((m.volume - volume).abs() < 1e-3 * volume, "volume {} vs {volume}", m.volume);
     assert!((m.area - area).abs() < 1e-3 * area, "area {} vs {area}", m.area);
