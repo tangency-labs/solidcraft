@@ -63,7 +63,7 @@ impl Form {
         let axis = CircularAxis::new(self.placement.local_point(origin), self.placement.local_vector(direction), sectors)
             .ok_or_else(|| error(format!("the axis needs a finite origin, a direction and 2 to {MAX_SECTORS} sectors")))?;
         let made = make_symmetric::repeat(&self.cage, axis, keep, tolerance).map_err(error)?;
-        self.install_base(made.cage, Some(made.symmetry))?;
+        self.install_base(made.cage, Some(made.symmetry), None)?;
         Ok(made.report)
     }
     fn check_symmetry_tool(&self, tool: &str, tolerance: f64) -> Result<()> {

@@ -152,15 +152,19 @@ fn validate_definition(definition: &Definition) -> Result<()> {
     }
     validate_frozen(definition)
 }
-/// `frozen` with the mirror partner of each point, so that a symmetric edit cannot pull a frozen
-/// point through its partner.
+/// `frozen` with every copy of each point: its mirror partner, or each of its turned copies around
+/// a circular axis, so that a symmetric edit cannot pull a frozen point through a copy.
 pub fn frozen_closure(
     mut frozen: std::collections::BTreeSet<usize>,
     symmetry: Option<&solidcraft_feature_forms::symmetry::Symmetry>,
 ) -> std::collections::BTreeSet<usize> {
     if let Some(symmetry) = symmetry {
-        let partners: Vec<_> = frozen.iter().filter_map(|&id| symmetry.partners.get(id).copied()).collect();
-        frozen.extend(partners);
+        // One step fewer than the order reaches every copy. The record may not be checked yet, so
+        // its sector count is capped where a valid one ends, which bounds the walk.
+        let steps = symmetry.order().min(solidcraft_feature_forms::MAX_SECTORS).saturating_sub(1);
+        let copies: Vec<_> =
+            frozen.iter().flat_map(|&id| std::iter::successors(Some(id), |&v| symmetry.partners.get(v).copied()).skip(1).take(steps)).collect();
+        frozen.extend(copies);
     }
     frozen
 }
@@ -169,8 +173,8 @@ pub fn frozen_closure(
 pub fn editable_control(hierarchy: Option<&solidcraft_feature_forms::hierarchy::Hierarchy>, id: usize) -> bool {
     hierarchy.is_none_or(|h| h.controls.contains_key(&id) && !h.is_retired_collapse_control(id))
 }
-/// Frozen points name points of the cage, and with symmetry on their mirror partners are frozen
-/// too. A pipe that follows its path regenerates its cage, so it has none.
+/// Frozen points name points of the cage, and with symmetry on their mirror partners or turned
+/// copies are frozen too. A pipe that follows its path regenerates its cage, so it has none.
 pub fn validate_frozen(definition: &Definition) -> Result<()> {
     let frozen = &definition.frozen;
     if frozen.is_empty() {
@@ -182,8 +186,10 @@ pub fn validate_frozen(definition: &Definition) -> Result<()> {
     if let Some(id) = frozen.iter().find(|&&id| id >= definition.cage.points.len()) {
         return Err(DocError::Invalid(format!("frozen Form point {id} is not a point of the Form")));
     }
-    if let Some(partner) = frozen_closure(frozen.clone(), definition.symmetry.as_ref()).difference(frozen).next() {
-        return Err(DocError::Invalid(format!("Form point {partner} is the mirror partner of a frozen point but is not frozen")));
+    let symmetry = definition.symmetry.as_ref();
+    if let Some(copy) = frozen_closure(frozen.clone(), symmetry).difference(frozen).next() {
+        let what = if symmetry.is_some_and(|symmetry| symmetry.circular.is_some()) { "a turned copy" } else { "the mirror partner" };
+        return Err(DocError::Invalid(format!("Form point {copy} is {what} of a frozen point but is not frozen")));
     }
     Ok(())
 }
