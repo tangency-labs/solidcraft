@@ -314,6 +314,16 @@ fn usable_place(p: egui::Pos2) -> bool {
     p.x.is_finite() && p.y.is_finite() && p.x.abs() <= 100_000.0 && p.y.abs() <= 100_000.0
 }
 
+/// The card's size, no taller than the screen the window is on less room for its title bar and a
+/// taskbar: a card measured on a taller monitor would otherwise open with its keys below the edge
+/// of a shorter one, and the window is not resizable. Its body scrolls within the window's height.
+fn on_screen(card: egui::Vec2, monitor: Option<egui::Vec2>) -> egui::Vec2 {
+    match monitor.filter(|m| m.y.is_finite() && m.y > 0.0) {
+        Some(m) => egui::vec2(card.x, card.y.min(m.y * 0.85)),
+        None => card,
+    }
+}
+
 /// The size the window is asked to take, when the card's differs from the window's by more than
 /// a point: none while they agree, so the system's rounding of a fractional size does not make
 /// the window chase it frame after frame.
@@ -428,7 +438,7 @@ pub(crate) fn show<R: Default>(
         });
         let (out, card) = draw(&ctx);
         let focused = ctx.memory(|m| m.focused());
-        let (enter, escape, outer, inner, closing) = ctx.input(|i| {
+        let (enter, escape, outer, inner, closing, monitor) = ctx.input(|i| {
             let enter = i.events.iter().find_map(|e| match e {
                 egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. }
                     if !command_enter(egui::Key::Enter, *modifiers, focused.is_some()) =>
@@ -438,9 +448,9 @@ pub(crate) fn show<R: Default>(
                 _ => None,
             });
             let viewport = i.viewport();
-            (enter, i.key_pressed(egui::Key::Escape), viewport.outer_rect, viewport.inner_rect, viewport.close_requested())
+            (enter, i.key_pressed(egui::Key::Escape), viewport.outer_rect, viewport.inner_rect, viewport.close_requested(), viewport.monitor_size)
         });
-        if let Some(size) = card.and_then(|card| resize_to(card.size(), inner.map(|r| r.size()))) {
+        if let Some(size) = card.and_then(|card| resize_to(on_screen(card.size(), monitor), inner.map(|r| r.size()))) {
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
         }
         if let Some(outer) = outer {
