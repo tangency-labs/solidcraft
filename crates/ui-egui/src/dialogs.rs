@@ -7937,7 +7937,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             let mut chords = crate::dialog_drag_undo::chords(app, &d);
             // A modal card such as "Save changes?" holds the keyboard of the whole app: the window's
             // Undo and Redo then change no value, as the main window's shortcuts skip them.
-            if crate::ui_kit::Container::modal_input_blocked(ctx) {
+            if crate::ui_kit::Container::modal_input_blocked_here_or_root(ctx) {
                 chords.undo.clear();
                 chords.redo.clear();
                 chords.undo_after_click.clear();
@@ -7949,7 +7949,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         };
         // egui's modal layer covers only the root window, so the form in its own window is drawn
         // disabled while a modal card such as "Save changes?" waits for an answer.
-        let under_modal = own_window && crate::ui_kit::Container::modal_input_blocked(ctx);
+        // The form may belong to a secondary design view: the main window's modal counts too.
+        let under_modal = own_window && crate::ui_kit::Container::modal_input_blocked_here_or_root(ctx);
         // The dialog's values before a click in its own window, for a pick that click makes.
         let mut pick_before = None;
         let mut own = own_window.then(|| (std::mem::take(&mut app.dialog_window), std::mem::take(&mut app.blur)));
@@ -8080,7 +8081,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         // keys do nothing to the docked card behind the card.
         // egui keeps a modal layer per window, so the modal does not block the window's own
         // footer: its OK, Apply, Cancel and close wait for the answer too.
-        if crate::ui_kit::Container::modal_input_blocked(ctx) {
+        if crate::ui_kit::Container::modal_input_blocked_here_or_root(ctx) {
             window_keys.enter = false;
             window_keys.enter_shift = false;
             window_keys.escape = false;
