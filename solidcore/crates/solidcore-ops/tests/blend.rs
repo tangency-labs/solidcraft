@@ -6727,6 +6727,60 @@ fn a_round_between_two_bores_stops_at_both_picked_ends() {
     assert_eq!(b.classify_point([25.2, 20.0, 12.2]).unwrap(), Outside);
 }
 
+/// The bore at x = 25.3 cuts the middle out of the flat end of the round.
+/// At x = 24.7 it leaves the whole end. A second bore can split that end
+/// in two. The round must report the band and every surviving end face.
+#[test]
+fn a_stopped_round_reports_each_piece_of_its_end() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp::Subtract;
+    use solidcore_ops::PointClass::{Inside, Outside};
+    all_fixes();
+    // Where a unit bore, 0.3 off the wall, cuts the edge at x = 25.
+    let stop = 20.0 - (1.0_f64 - 0.3 * 0.3).sqrt();
+    let d = 1.5 * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+    for (x, split) in [(24.7, false), (25.3, false), (24.7, true)] {
+        let bore = make_cylinder([x, 20.0, -1.0], 1.0, 32.0).unwrap();
+        let mut b = boolean(bored_step(false, &[]), bore, Subtract)
+            .unwrap()
+            .unwrap();
+        if split {
+            let port = make_cylinder([25.75, stop, -1.0], 0.15, 32.0).unwrap();
+            b = boolean(b, port, Subtract).unwrap().unwrap();
+        }
+        let e = edge_at(&b, [25.0, 6.0, 12.0]);
+        let made = blend(&b, Blend::Round, &[e], &[1.5], &[], Corners::Filled)
+            .unwrap()
+            .made;
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        let (k, mut solid) = kernel_copy(&b);
+        let faces = solid.face_list().to_vec();
+        let mut holder = |pt| {
+            let mut hits = (0..faces.len()).filter(|&i| {
+                solidcore::query::face::p1::point_on_face(&k, &mut solid, faces[i], pt, 1e-9)
+                    .unwrap()
+                    .is_some()
+            });
+            let face = hits.next().expect("point on a face");
+            assert!(hits.next().is_none());
+            face
+        };
+        let mut expected = vec![holder(Vec3::new(25.0 + d, 6.0, 12.0 + d))];
+        let ends: &[(f64, f64)] = if split {
+            &[(25.32, 12.25), (26.1, 12.025)]
+        } else {
+            &[(25.8, 12.06)]
+        };
+        for &(u, z) in ends {
+            let at = |y| b.classify_point([u, y, z]).unwrap();
+            assert_eq!([at(stop - 0.001), at(stop + 0.001)], [Inside, Outside]);
+            expected.push(holder(Vec3::new(u, stop, z)));
+        }
+        expected.sort_unstable();
+        assert_eq!(made, expected, "x={x} split={split}");
+    }
+}
+
 /// An intentional through selection carries the round through in either order.
 #[test]
 fn a_round_picked_either_side_of_a_bore_builds_alike_in_either_order() {
