@@ -101,9 +101,9 @@ struct FacePieces {
     /// Its form's certified distance from its definition, lost from every bound.
     slack: f64,
     pieces: Vec<Piece>,
-    /// The boxes of its own UV trim curves `[u0, u1, v0, v1]`; `None` when a trim curve or
-    /// its box is missing (then no piece is dropped).
-    trims: Option<Vec<[f64; 4]>>,
+    /// The parts of its own UV trim curves; `None` when a trim curve or its box is missing
+    /// (then no piece is dropped).
+    trims: Option<Vec<TrimPart>>,
     planar_box: Option<([f64; 3], [f64; 3])>,
 }
 
@@ -169,11 +169,58 @@ fn common_origin(k: &Kernel, a: &Brep, b: &Brep) -> Result<Point3> {
 /// that no part's box meets is proved clear of the curve.
 const TRIM_PARTS: usize = 16;
 
+/// A part of a UV trim curve: the box `[u0, u1, v0, v1]` it lies in, the points whose hull,
+/// each coordinate widened by `widen`, holds it too.
+#[derive(Debug, Clone)]
+struct TrimPart {
+    bounds: [f64; 4],
+    pts: Vec<[f64; 2]>,
+    widen: f64,
+}
+
+impl TrimPart {
+    /// Whether the part may meet the rectangle `[u0, u1, v0, v1]`: its box meets it, and no
+    /// line through two consecutive points of its hull (the last back to the first)
+    /// separates the hull from it. The box of an arc's part stands off the arc by about the
+    /// part's length where the arc runs diagonally; its hull only by the part's sagitta.
+    fn may_meet(&self, [u0, u1, v0, v1]: [f64; 4]) -> bool {
+        let [a0, a1, b0, b1] = self.bounds;
+        if a1 < u0 || a0 > u1 || b1 < v0 || b0 > v1 {
+            return false;
+        }
+        let corners = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
+        // each control point with the next, the last with the first
+        let next = self.pts.iter().skip(1).chain(self.pts.first());
+        for (p, q) in self.pts.iter().zip(next) {
+            let d = [-(q[1] - p[1]), q[0] - p[0]];
+            if !(d[0].is_finite() && d[1].is_finite()) || (d[0] == 0.0 && d[1] == 0.0) {
+                continue;
+            }
+            let along = |x: &[f64; 2]| d[0] * x[0] + d[1] * x[1];
+            let size = |x: &[f64; 2]| d[0].abs() * x[0].abs() + d[1].abs() * x[1].abs();
+            let range = |xs: &[[f64; 2]]| {
+                xs.iter().fold(
+                    (f64::INFINITY, f64::NEG_INFINITY, 0.0_f64),
+                    |(l, h, s), x| (l.min(along(x)), h.max(along(x)), s.max(size(x))),
+                )
+            };
+            let (hl, hh, hs) = range(&self.pts);
+            let (rl, rh, rs) = range(&corners);
+            // the hull's widening along d, and the products' rounding
+            let slack = self.widen * (d[0].abs() + d[1].abs()) + gamma(3) * (hs + rs);
+            if rl > hh + slack || rh < hl - slack {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 /// The boxes, `[u0, u1, v0, v1]`, of a UV trim curve's NURBS form: each Bézier segment cut in
 /// [`TRIM_PARTS`] by de Casteljau on its homogeneous points, each part in the box of its
 /// Euclidean points (its hull: positive weights), widened by the subdivision's rounding;
 /// `None` for a form whose weights are not positive.
-fn nurb_boxes(c: &crate::nurbs::crv_basic::Curve) -> Result<Option<Vec<[f64; 4]>>> {
+fn nurb_parts(c: &crate::nurbs::crv_basic::Curve) -> Result<Option<Vec<TrimPart>>> {
     use crate::nurbs::math::NOW;
     let mut out = Vec::new();
     for seg in c.decompose_bez()? {
@@ -227,9 +274,10 @@ fn nurb_boxes(c: &crate::nurbs::crv_basic::Curve) -> Result<Option<Vec<[f64; 4]>
                 cut(&rest, t)
             };
             rest = next;
+            let pts: Vec<[f64; 2]> = part.iter().map(|q| [q[0] / q[2], q[1] / q[2]]).collect();
             let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
-            for q in &part {
-                for (k, v) in [q[0] / q[2], q[1] / q[2]].into_iter().enumerate() {
+            for q in &pts {
+                for (k, &v) in q.iter().enumerate() {
                     if let (Some(l), Some(h)) = (lo.get_mut(k), hi.get_mut(k)) {
                         *l = l.min(v);
                         *h = h.max(v);
@@ -239,16 +287,25 @@ fn nurb_boxes(c: &crate::nurbs::crv_basic::Curve) -> Result<Option<Vec<[f64; 4]>
             // a quotient of coefficients within err: within err (1 + |x|) / (w - err)
             let widen = err * (1.0 + size / wmin) / (wmin - err).max(f64::MIN_POSITIVE)
                 + gamma(2) * size / wmin;
-            out.push([lo[0] - widen, hi[0] + widen, lo[1] - widen, hi[1] + widen]);
+            out.push(TrimPart {
+                bounds: [lo[0] - widen, hi[0] + widen, lo[1] - widen, hi[1] + widen],
+                pts,
+                widen,
+            });
         }
     }
     Ok(Some(out))
 }
 
 /// The boxes of face `f`'s own UV trim curves (each its NURBS form's parts,
-/// [`nurb_boxes`], or the curve's whole box where it has none); `None` where a trim curve or
+/// [`nurb_parts`], or the curve's whole box where it has none); `None` where a trim curve or
 /// its box is missing.
 pub(crate) fn trim_boxes(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Vec<[f64; 4]>>> {
+    Ok(trim_parts(k, b, f)?.map(|parts| parts.into_iter().map(|p| p.bounds).collect()))
+}
+
+/// The parts of face `f`'s own UV trim curves, as [`trim_boxes`] boxes them.
+fn trim_parts(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Vec<TrimPart>>> {
     let Some(fu) = b.face(f)?.faceuse else {
         return Ok(None);
     };
@@ -268,8 +325,8 @@ pub(crate) fn trim_boxes(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Vec<[
                 _ => None,
             };
             if let Some(n) = nurb {
-                if let Some(boxes) = nurb_boxes(n)? {
-                    out.extend(boxes);
+                if let Some(parts) = nurb_parts(n)? {
+                    out.extend(parts);
                     continue;
                 }
             }
@@ -289,7 +346,13 @@ pub(crate) fn trim_boxes(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Vec<[
             let (l, h) = (e.min(), e.max());
             // the box's own rounding, a few ulps of its size
             let r = 16.0 * f64::EPSILON * (l.x.abs() + h.x.abs() + l.y.abs() + h.y.abs());
-            out.push([l.x - r, h.x + r, l.y - r, h.y + r]);
+            let bounds = [l.x - r, h.x + r, l.y - r, h.y + r];
+            let [u0, u1, v0, v1] = bounds;
+            out.push(TrimPart {
+                bounds,
+                pts: vec![[u0, v0], [u1, v0], [u1, v1], [u0, v1]],
+                widen: 0.0,
+            });
         }
     }
     Ok(Some(out))
@@ -404,7 +467,7 @@ impl Prepared {
                 .ok_or_else(|| SolidError::invalid_input(OP, "a face without a surface"))?
                 .clone();
             let (pieces, slack) = pieces_about(k, &surface, Some(&face.uv_domain), origin)?;
-            let trims = trim_boxes(k, b, f)?;
+            let trims = trim_parts(k, b, f)?;
             let planar_box = planar_trim_box(b, f, &surface, origin)?;
             faces.push(FacePieces {
                 planar_box,
@@ -448,19 +511,48 @@ fn pair_lower(
         (Some(a), Some(b)) => boxes_lower(a, b),
         _ => 0.0,
     });
-    let Some(u) = axis else {
-        return Ok(by_box);
+    // Along each piece's normal too: where two curved faces run beside each other (a pin in
+    // its bore), the hulls' extents along it close in on the gap quadratically as the pieces
+    // shrink, where the boxes, tilted against the surfaces, close in only linearly. Any
+    // direction bounds the distance, so the normals need not be exact.
+    let by_normals = gap_along(a, b, chord_normal(a))?.max(gap_along(a, b, chord_normal(b))?);
+    let by_axis = match axis {
+        Some(u) => gap_along(a, b, u)?,
+        None => 0.0,
     };
+    Ok(by_box.max(by_normals).max(by_axis))
+}
+
+/// A direction near a piece's normal at its centre: the cross product of its chords across
+/// the middle each way; zero or not finite where the piece degenerates.
+fn chord_normal(p: &Piece) -> [f64; 3] {
+    let [x, y, z, w] = &p.h;
+    let at = |u: f64, v: f64| {
+        let wc = w.eval(u, v);
+        [x.eval(u, v) / wc, y.eval(u, v) / wc, z.eval(u, v) / wc]
+    };
+    let (u0, u1, v0, v1) = (at(0.0, 0.5), at(1.0, 0.5), at(0.5, 0.0), at(0.5, 1.0));
+    let du = [u1[0] - u0[0], u1[1] - u0[1], u1[2] - u0[2]];
+    let dv = [v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]];
+    [
+        du[1] * dv[2] - du[2] * dv[1],
+        du[2] * dv[0] - du[0] * dv[2],
+        du[0] * dv[1] - du[1] * dv[0],
+    ]
+}
+
+/// The gap between two pieces' hulls along the direction `u` (any length), rounded down:
+/// a lower bound of their distance; 0 for a direction not finite and nonzero.
+fn gap_along(a: &Piece, b: &Piece, u: [f64; 3]) -> Result<f64> {
     let len = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt() * (1.0 + gamma(4));
     if !(len > 0.0 && len.is_finite()) {
-        return Ok(by_box);
+        return Ok(0.0);
     }
     let ((a0, a1), (b0, b1)) = (a.extent_along(u)?, b.extent_along(u)?);
     let gap = (b0 - a1).max(a0 - b1).max(0.0);
     // (the difference rounded down by gamma_1 of its terms, then over the length)
     let gap = (gap - gamma(1) * (a0.abs() + a1.abs() + b0.abs() + b1.abs())).max(0.0);
-    let by_axis = gap / len * (1.0 - gamma(2));
-    Ok(by_box.max(by_axis))
+    Ok(gap / len * (1.0 - gamma(2)))
 }
 
 /// The distance of two pieces' widened boxes, rounded down.
@@ -487,9 +579,7 @@ fn piece_on_face(k: &Kernel, b: &mut Brep, fp: &FacePieces, p: &Piece) -> Result
     let [u0, u1, v0, v1] = p.uv;
     let crosses = match &fp.trims {
         None => true,
-        Some(boxes) => boxes
-            .iter()
-            .any(|t| !(t[1] < u0 || t[0] > u1 || t[3] < v0 || t[2] > v1)),
+        Some(parts) => parts.iter().any(|t| t.may_meet([u0, u1, v0, v1])),
     };
     let centre = Point2::new(0.5 * (u0 + u1), 0.5 * (v0 + v1));
     let class = match face_classify_uv(k, b, fp.face, centre) {
@@ -2388,5 +2478,81 @@ mod tests {
             meets(&k, &mut a, &mut b, 0.00346).unwrap().verdict,
             Verdict::No
         );
+    }
+
+    #[test]
+    fn a_trim_part_on_a_diagonal_arc_clears_a_rectangle_its_box_meets() {
+        // a sixteenth of a quarter circle of radius 2 about 45 degrees, as the rational
+        // quadratic's control points: its box's outer corner stands about 0.1 off the arc
+        let (t0, t1) = (
+            std::f64::consts::FRAC_PI_4,
+            std::f64::consts::FRAC_PI_4 + std::f64::consts::FRAC_PI_2 / 16.0,
+        );
+        let tm = 0.5 * (t0 + t1);
+        let r = 2.0;
+        let mid = r / (0.5 * (t1 - t0)).cos();
+        let pts = vec![
+            [r * t0.cos(), r * t0.sin()],
+            [mid * tm.cos(), mid * tm.sin()],
+            [r * t1.cos(), r * t1.sin()],
+        ];
+        let (lo, hi) =
+            pts.iter()
+                .fold(([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]), |(l, h), p| {
+                    (
+                        [l[0].min(p[0]), l[1].min(p[1])],
+                        [h[0].max(p[0]), h[1].max(p[1])],
+                    )
+                });
+        let part = TrimPart {
+            bounds: [lo[0], hi[0], lo[1], hi[1]],
+            pts,
+            widen: 0.0,
+        };
+        // a small square in the box's outer corner, 0.05 outside the circle
+        let corner = [hi[0] - 0.01, hi[0], hi[1] - 0.01, hi[1]];
+        assert!((hi[0].hypot(hi[1]) - r) > 0.05);
+        assert!(!part.may_meet(corner));
+        // and one on the arc still meets it
+        let on = [
+            r * tm.cos() - 0.005,
+            r * tm.cos() + 0.005,
+            r * tm.sin() - 0.005,
+            r * tm.sin() + 0.005,
+        ];
+        assert!(part.may_meet(on));
+    }
+
+    #[test]
+    fn contact_coaxial_cylinders_close_the_lower_bound_before_the_pair_limit() {
+        use crate::primitive::api_primitives::create_cylinder;
+        // a pin of radius r a gap inside a cylinder (#34448): each cap's plane runs on past
+        // its circle into the other's wall, and the two walls run beside each other all round
+        for (r, gap, tol) in [(2.0, 0.1, 0.0085), (32.0, 0.6, 0.029)] {
+            let mut k = Kernel::default();
+            let mut a = create_cylinder(&mut k, Point3::new(0.0, 0.0, 1.0), r, 15.0).unwrap();
+            let mut b = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), r + gap, 17.0).unwrap();
+            let origin = common_origin(&k, &a, &b).unwrap();
+            let pa = Prepared::new(&k, &a, origin).unwrap();
+            let pb = Prepared::new(&k, &b, origin).unwrap();
+            let (lower, upper, _, done) =
+                bracket(&k, &mut a, &pa, &mut b, &pb, tol, 1 << 15, &|lo, up| {
+                    up <= tol || lo > tol
+                })
+                .unwrap();
+            assert!(
+                done,
+                "r={r}: the pair limit was reached at [{lower}, {upper}]"
+            );
+            assert!(
+                lower > tol && lower <= gap && upper < gap + 1e-9,
+                "r={r}: [{lower}, {upper}]"
+            );
+            // the boundaries are apart and the cylinder encloses the pin: they meet
+            assert_eq!(
+                meets(&k, &mut a, &mut b, tol).unwrap().verdict,
+                Verdict::Yes
+            );
+        }
     }
 }
