@@ -4,7 +4,7 @@ use super::{Asm, Dialog, JOINT_OFFSETS, JointForm, Kind, SolveApp, ValueKind};
 use cad_geom::{affine, vector};
 use solidcraft_engine::{Sel, doc::expr};
 use solidcraft_ui_intent::form::registration::{Input, Route, Visit};
-use solidcraft_ui_intent::manipulation::{Binding, Datum, EditSession, Frame, ManipulationSet, Motion, Operation, TurnDomain};
+use solidcraft_ui_intent::manipulation::{Binding, Datum, EditSession, ManipulationSet, Motion, Operation, TurnDomain};
 use solidcraft_ui_intent::{
     Availability, CommitPolicy, GroupPurpose, HostInstance, InstanceEpoch, IntentQueue, IntentSink, Node, NodeId, NodeKind, Text, ValueData,
     ValueNode, ValueType,
@@ -42,22 +42,20 @@ fn texts(f: &JointForm) -> [&str; 4] {
 
 impl Transaction {
     fn matches(&self, app: &SolveApp, d: &Dialog) -> bool {
+        self.document == app.session.revision && self.same_frame(d) && form(d).is_some_and(|f| texts(f) == self.last.each_ref().map(String::as_str))
+    }
+
+    fn same_frame(&self, d: &Dialog) -> bool {
         self.opened == d.opened
-            && self.document == app.session.revision
             && form(d).is_some_and(|f| {
                 f.editing == self.editing
                     && f.kind == self.kind
                     && f.primary_order == self.order
                     && f.reverse_alignment == self.reverse
                     && f.flip == self.flip
-                    && texts(f) == self.last.each_ref().map(String::as_str)
             })
             && d.inputs.iter().map(|i| &i.items).eq(self.picks.iter())
     }
-}
-
-fn held(app: &SolveApp, occurrence: u64) -> bool {
-    occurrence == 0 || app.session.doc.occurrences.iter().find(|o| o.id == occurrence).is_none_or(|o| o.grounded)
 }
 
 fn available(app: &SolveApp, d: &Dialog) -> Option<()> {
@@ -67,7 +65,7 @@ fn available(app: &SolveApp, d: &Dialog) -> Option<()> {
     }
     if let Some(id) = f.editing {
         let j = app.session.doc.assembly.joints.iter().find(|j| j.id == id)?;
-        if j.suppressed || !f.lateral_offsets(&app.session.doc) || (held(app, j.a.occurrence) && held(app, j.b.occurrence)) {
+        if j.suppressed || !f.lateral_offsets(&app.session.doc) {
             return None;
         }
     } else if super::grounded_sides(app, f, &d.inputs).is_some() {
@@ -139,9 +137,9 @@ pub(crate) fn offsets(app: &SolveApp) -> Option<Offsets> {
         return None;
     }
     let solved = super::solved_support(&app.session, &cmd, &p, f.editing).ok()?;
-    if solved.fixed == [true, true] {
-        return None;
-    }
+    // The draft solve includes replacement picks and indirect holds.
+    // Both-held and loop-closing joints have no side placed by this edge.
+    let from_a = solved.from_a?;
     let [[xx, xy, xz, _], _, [nx, ny, nz, _], [ox, oy, oz, _]] = solved.a;
     let normal = [nx, ny, nz];
     let [u, v] = super::offset_axes(normal.into())?.map(<[f64; 3]>::from);
@@ -150,7 +148,7 @@ pub(crate) fn offsets(app: &SolveApp) -> Option<Offsets> {
     let a = [ox, oy, oz];
     let b = affine::translated_point(a, vector::scaled(normal, z));
     let lateral = if f.primary_order[0] == 0 { b } else { a };
-    let (axis, centre, zero) = if solved.fixed[1] {
+    let (axis, centre, zero) = if !from_a {
         let rotation = affine::rotation([0.; 3], normal, solved.angle).ok()?;
         (vector::scaled(normal, -1.), b, affine::apply_point(&rotation, [xx, xy, xz]))
     } else {
@@ -171,7 +169,7 @@ pub(crate) fn offsets(app: &SolveApp) -> Option<Offsets> {
         }
         let field = id(FIELDS[i])?;
         let operation = id(KEYS[i])?;
-        let datum = Datum { reference: reference.clone(), frame: Frame::Joint(reference.clone()), origin_mm: origin };
+        let datum = Datum::joint(reference.clone(), origin);
         let (binding, motion, ty, data, label) = if i == 3 {
             turns.push((operation.clone(), zero));
             (
@@ -325,17 +323,17 @@ pub(crate) fn cancel(app: &mut SolveApp) {
     // A reference or Keep in Place may have changed during the grab. Only
     // restore values still owned by this attempt. Preserve the new picks.
     let Some(d) = app.dialog.as_mut().filter(|d| d.opened == t.opened) else { return };
-    let Kind::Assembly(Asm::Joint(f)) = &mut d.kind else { return };
-    if t.document != app.session.revision || f.editing != t.editing {
+    d.drag_undo.cancel_handle();
+    if !t.same_frame(d) {
         return;
     }
+    let Kind::Assembly(Asm::Joint(f)) = &mut d.kind else { return };
     let Some(original) = before.as_ref().and_then(form) else { return };
     for (i, target) in f.offset.iter_mut().chain(std::iter::once(&mut f.angle)).enumerate() {
         if *target == t.last[i] && t.last[i] != t.initial[i] {
             *target = texts(original)[i].to_owned();
         }
     }
-    d.drag_undo.cancel_handle();
 }
 
 pub(crate) fn focus(app: &mut SolveApp, operation: &NodeId) {

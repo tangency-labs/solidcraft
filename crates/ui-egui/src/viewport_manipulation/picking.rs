@@ -21,6 +21,7 @@ pub struct Choices {
     pub(crate) precision: solidcraft_ui_intent::PointerPrecision,
     pub marks: Vec<Key>,
     pub model: Vec<select_other::Row>,
+    pub total: usize,
 }
 
 impl Index {
@@ -39,12 +40,8 @@ impl Index {
         if marks.is_empty() || crate::canvas::owns_pointer(app, &self.proj, press.point) {
             return None;
         }
-        Some(Choices {
-            point: press.point,
-            precision: press.precision,
-            marks: marks.into_iter().cloned().collect(),
-            model: select_other::rows(app, &self.proj, press.point),
-        })
+        let (model, total) = select_other::rows_capped(app, &self.proj, press.point, app.preferences.select_other_hidden);
+        Some(Choices { point: press.point, precision: press.precision, marks: marks.into_iter().cloned().collect(), model, total })
     }
 }
 

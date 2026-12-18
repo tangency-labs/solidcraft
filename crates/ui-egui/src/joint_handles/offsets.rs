@@ -76,7 +76,12 @@ impl State {
             && let Some(id) = crate::ui_kit::focused_value_field(ctx)
             && app.dialog.as_ref().and_then(|d| d.value_focus()) == Some(id)
         {
-            let press = Press { view: self.view, point, owner: Owner::Primary, precision: PointerPrecision::Fine };
+            let press = Press {
+                view: self.view,
+                point,
+                owner: Owner::Primary,
+                precision: crate::viewport_manipulation::input::press_precision(app, ui, point),
+            };
             if !self.index.hits(press, |_| true).is_empty() {
                 ctx.memory_mut(|m| m.surrender_focus(id));
             }
@@ -109,7 +114,7 @@ impl State {
                     list.marks.into_iter().map(|k| self.label(&k).map(|name| (k, name))).collect::<Option<Vec<_>>>().ok_or("missing joint label")?;
                 let held = crate::tool_modifiers::Held::from_modifiers(ui.input(|i| i.modifiers));
                 let press = Press { view: self.view, point: list.point, owner: Owner::Primary, precision: list.precision };
-                select_other::open_handles(app, press, held, revision, marks, list.model, HandleActions { available, activate });
+                select_other::open_handles(app, press, held, revision, marks, (list.model, list.total), HandleActions { available, activate });
             }
             Route::Live(value) | Route::Commit(value) => {
                 self.live = Some(value);
@@ -132,9 +137,9 @@ fn current_view(app: &SolveApp, state: &State, view: Id) -> bool {
 }
 
 /// Navigation checks the last painted grips before assigning an empty-space orbit.
-pub(crate) fn hit(app: &SolveApp, view: Id, point: egui::Pos2) -> bool {
+pub(crate) fn hit(app: &SolveApp, view: Id, point: egui::Pos2, precision: PointerPrecision) -> bool {
     let Some(state) = app.viewport.joint_offsets.as_ref() else { return false };
-    let press = Press { view, point, owner: Owner::Primary, precision: PointerPrecision::Fine };
+    let press = Press { view, point, owner: Owner::Primary, precision };
     current_view(app, state, view) && !state.index.hits(press, |_| true).is_empty()
 }
 

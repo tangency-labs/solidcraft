@@ -1,7 +1,7 @@
 //! Report declared semantic and direct routes independently of device tests.
 
-use solidcraft_ui_intent::manipulation::{ManipulationSet, Motion, VERSION};
-use solidcraft_ui_intent::{ActKind, HostCaps, InputSource, NodeId};
+use solidcraft_ui_intent::manipulation::{ManipulationSet, Motion, PairEdit, VERSION};
+use solidcraft_ui_intent::{ActKind, Availability, HostCaps, InputSource, Node, NodeId, NodeKind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Route {
@@ -14,6 +14,8 @@ pub enum Route {
 pub enum Reason {
     NoInput,
     NoSet,
+    NoSetAt,
+    NoPairActions,
     NoActivation,
     Version,
     NoPointer,
@@ -32,19 +34,56 @@ impl Report<'_> {
     }
 }
 
+/// Ordinary Set and revision-bearing SetAt share ActKind::Set.
+/// Use the module's actual pair routes for this description.
+#[derive(Clone, Copy)]
+pub struct ExactRoutes<'a> {
+    pub set_at: bool,
+    pub canvas: &'a Node,
+    pub pairs: &'a [PairEdit],
+    pub attempt_revision: u64,
+}
+
+impl ExactRoutes<'_> {
+    fn completes(&self, operation: &NodeId) -> bool {
+        let NodeKind::Canvas { fallback, .. } = &self.canvas.kind else { return false };
+        let NodeKind::Group { children, .. } = &fallback.kind else { return false };
+        let mut routes = self.pairs.iter().filter(|p| p.operation == *operation);
+        let Some(pair) = routes.next() else { return false };
+        let Ok([accept, cancel]) = pair.actions(self.attempt_revision) else { return false };
+        routes.next().is_none()
+            && accept != cancel
+            && [accept, cancel].iter().all(|id| {
+                children
+                    .iter()
+                    .any(|child| child.id == *id && matches!(&child.kind, NodeKind::Action(a) if a.availability == Availability::Enabled && !a.busy))
+            })
+    }
+}
+
 /// Evaluate a validated description before projecting the negotiated wire
 /// snapshot. A host needs a usable semantic route even when it can draw a grip.
 /// Canvas support alone says nothing about which motions its presenter handles.
-pub fn report<'a>(set: &'a ManipulationSet, caps: &HostCaps, negotiated: Option<u16>, presents: impl Fn(&Motion) -> bool) -> Report<'a> {
+pub fn report<'a>(
+    set: &'a ManipulationSet,
+    caps: &HostCaps,
+    negotiated: Option<u16>,
+    exact: ExactRoutes<'_>,
+    presents: impl Fn(&Motion) -> bool,
+) -> Report<'a> {
     let pointer = caps.inputs.iter().any(|source| match source {
         InputSource::Mouse | InputSource::Pen | InputSource::Finger | InputSource::Ray | InputSource::Hands => true,
         InputSource::Keyboard | InputSource::Agent => false,
     });
-    let route = |motion: &Motion| {
+    let route = |id: &NodeId, motion: &Motion| {
         if caps.inputs.is_empty() {
             Route::Unsupported(Reason::NoInput)
         } else if !caps.producible.contains(&ActKind::Set) {
             Route::Unsupported(Reason::NoSet)
+        } else if !exact.set_at {
+            Route::Unsupported(Reason::NoSetAt)
+        } else if matches!(motion, Motion::Translate { .. }) && !exact.completes(id) {
+            Route::Unsupported(Reason::NoPairActions)
         } else if !caps.producible.contains(&ActKind::Activate) {
             Route::Unsupported(Reason::NoActivation)
         } else if negotiated != Some(VERSION) || set.version != VERSION {
@@ -59,5 +98,5 @@ pub fn report<'a>(set: &'a ManipulationSet, caps: &HostCaps, negotiated: Option<
             Route::Direct
         }
     };
-    Report { operations: set.operations.iter().map(|op| (&op.id, route(&op.motion))).collect() }
+    Report { operations: set.operations.iter().map(|op| (&op.id, route(&op.id, &op.motion))).collect() }
 }

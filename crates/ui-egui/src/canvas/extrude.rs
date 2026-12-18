@@ -47,14 +47,35 @@ impl DraftFace {
     }
 }
 
+pub(crate) struct DraftWall {
+    key: String,
+    section: Option<(u64, Vec<cad_values::Region2>)>,
+}
+
 /// Match the builder's profile union. A shared seam is not a wall, and
 /// selecting a hole's inner disk removes that hole from the draft limits.
-/// Mixed, open or generated thin-wall sections retain exact panel entry.
+/// Thin walls use the command's generated section, including open chains.
 fn draft_support(app: &mut SolveApp, base: Vec3) -> Option<(extrude::NeutralWall, (f64, f64))> {
     let d = app.dialog.as_ref()?;
     let items = &d.inputs.first()?.items;
     let state = crate::open_meshing::session_world(&app.session);
     let (support, mut regions) = match items.as_slice() {
+        _ if matches!(d.kind, Kind::Extrude { thin: true, .. }) => {
+            if Slot::Taper.source(d).is_none() {
+                return None;
+            }
+            let (_, params) = crate::dialogs::dialog_commands(app, d).ok()?.into_iter().find(|(cmd, _)| cmd == "solid.extrude")?;
+            // Distance and angle do not change the section. Avoid rebuilding
+            // the offset curves on every pointer sample.
+            let section = ["sketch", "profiles", "curves", "whole_curves", "thickness", "thickness2", "side"].map(|k| params.get(k));
+            let key = format!("{}:{}:{section:?}", app.session.uid, app.session.revision);
+            let cache = &mut app.viewport.drag_extrude.draft_wall;
+            if cache.as_ref().is_none_or(|old| old.key != key) {
+                *cache = Some(DraftWall { key, section: solidcraft_engine::cmd::thin_extrude_section(&app.session, &params).ok() });
+            }
+            let (sketch, regions) = app.viewport.drag_extrude.draft_wall.as_ref()?.section.as_ref()?;
+            (super::profile_plane(app, *sketch)?, regions.iter().collect::<Vec<_>>())
+        }
         [Sel::Face { body, index, .. }] => {
             let cache = &mut app.viewport.drag_extrude.draft_face;
             if cache.as_ref().is_none_or(|old| old.body != *body || old.index != *index || !std::ptr::eq(old.source.as_ptr(), Arc::as_ptr(&state))) {
@@ -88,7 +109,7 @@ fn draft_support(app: &mut SolveApp, base: Vec3) -> Option<(extrude::NeutralWall
     let (right, _, back) = app.cam.basis();
     let wall = extrude::neutral_wall(&support, base, &regions, right, back)?;
     let kept = match &mut app.dialog.as_mut()?.kind {
-        Kind::Extrude { smart, thin: false, .. } => &mut smart.taper_radii,
+        Kind::Extrude { smart, .. } => &mut smart.taper_radii,
         Kind::Surface(crate::dialogs_surface::Surf::Extrude { .. }) => &mut app.viewport.drag_extrude.surface_radii,
         _ => return None,
     };
@@ -298,7 +319,7 @@ impl Controls {
                     held,
                     session::revision(app),
                     marks,
-                    choices.model,
+                    (choices.model, choices.total),
                     crate::select_other::HandleActions { available, activate },
                 );
             }
@@ -333,9 +354,9 @@ impl Controls {
 
 /// A painted arrow is not empty canvas. Check the last displayed frame
 /// before navigation assigns Ctrl+primary to orbit instead of free drag.
-pub(crate) fn hit(app: &SolveApp, view: egui::Id, point: Pos2) -> bool {
+pub(crate) fn hit(app: &SolveApp, view: egui::Id, point: Pos2, precision: PointerPrecision) -> bool {
     let Some(c) = app.viewport.drag_extrude.controls.as_ref() else { return false };
-    let press = Press { view, point, owner: Owner::Primary, precision: PointerPrecision::Fine };
+    let press = Press { view, point, owner: Owner::Primary, precision };
     current_view(app, c, view) && !c.display.index.hits(press, |k| c.display.slot(k).is_some()).is_empty()
 }
 
@@ -471,7 +492,7 @@ pub(crate) fn route(app: &mut SolveApp, ui: &egui::Ui, surface: &egui::Response,
             || id == egui::Id::unique("sc_canvas_value2")
             || app.dialog.as_ref().and_then(Dialog::value_focus) == Some(id))
     {
-        let press = Press { view, point, owner: Owner::Primary, precision: PointerPrecision::Fine };
+        let press = Press { view, point, owner: Owner::Primary, precision: crate::viewport_manipulation::input::press_precision(app, ui, point) };
         if !controls.display.index.hits(press, |_| true).is_empty() {
             ui.ctx().memory_mut(|m| m.surrender_focus(id));
         }

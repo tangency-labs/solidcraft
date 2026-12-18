@@ -1,6 +1,10 @@
 //! Captured spatial controls. The host supplies a declaration and owns
 //! the edit transaction. Motion, selection and navigation own admission.
 use super::{Change, Drag, Handle, Proj, Style, Triad, interact, mm_per_px, view_plane_basis};
+use crate::{
+    input_sources::Pointers,
+    viewport_manipulation::input::{self, Contact},
+};
 use cad_geom::{affine, det, displacement::Pair, vector};
 use cad_values::Vec3;
 use egui::{Context, Id, Painter, Pos2, Response, Stroke, Ui};
@@ -58,6 +62,7 @@ impl ViewDrag {
 type Declaration = (ManipulationSet, NodeId, Candidate);
 
 pub(crate) struct Controls<'a> {
+    pub pointers: &'a Pointers,
     pub epoch: u64,
     pub declare: &'a dyn Fn(Handle, [Vec3; 2]) -> Option<Declaration>,
 }
@@ -89,6 +94,7 @@ struct Capture {
     basis: [Vec3; 2],
     initial: Candidate,
     solver: Resolver,
+    contact: Option<Contact>,
     head: Option<(Pos2, egui::Vec2, f64)>,
 }
 
@@ -119,7 +125,17 @@ impl Capture {
         let (set, operation, initial) = (controls.declare)(handle, basis)?;
         let sample = if head.is_some() { Sample::Point(xyz(t.center)) } else { ray(proj, from) };
         let solver = Resolver::begin(&set, &operation, initial, sample).ok()?;
-        Some(Self { epoch: controls.epoch, proj: *proj, triad: *t, handle, basis, initial, solver, head })
+        Some(Self {
+            epoch: controls.epoch,
+            proj: *proj,
+            triad: *t,
+            handle,
+            basis,
+            initial,
+            solver,
+            head,
+            contact: input::grabbed(controls.pointers, from),
+        })
     }
 
     fn sample(&mut self, point: Pos2, step: f64) -> Option<(Change, Candidate)> {
@@ -222,6 +238,11 @@ pub(crate) fn show_controls(
         lost(ctx, id);
         return None;
     };
+    if matches!(handle, Handle::Ring(_)) {
+        input::wind(ctx, controls.pointers, capture.contact, at, |p| {
+            let _ = capture.sample(p, step);
+        });
+    }
     let Some((change, next)) = capture.sample(at, step) else {
         lost(ctx, id);
         return None;
@@ -259,7 +280,18 @@ struct Rotation {
     solver: Resolver,
     last: f64,
     projected: bool,
+    contact: Option<Contact>,
     grab: (Pos2, Sample),
+}
+
+impl Rotation {
+    fn advance(&mut self, at: Pos2, snap: Snap<'_>) -> Option<f64> {
+        // Keep the original branch when returning to an edge-on grab.
+        let point = if at == self.grab.0 { self.grab.1 } else { self.dial.point(&self.proj, at, self.last, self.projected)? };
+        let Candidate::Turn(angle) = self.solver.resolve_dial(point, snap).ok()? else { return None };
+        self.last = angle;
+        Some(angle)
+    }
 }
 
 impl Dial {
@@ -277,7 +309,13 @@ impl Dial {
 
     /// The caller paints and admits the grip; retain its projected branch
     /// through edge-on views and count turns in the common angular resolver.
-    pub(crate) fn sample(&self, proj: &Proj, response: &Response, declare: impl FnOnce() -> Option<Declaration>) -> Option<(Candidate, bool, bool)> {
+    pub(crate) fn sample(
+        &self,
+        proj: &Proj,
+        response: &Response,
+        pointers: &Pointers,
+        declare: impl FnOnce() -> Option<Declaration>,
+    ) -> Option<(Candidate, bool, bool)> {
         let ctx = &response.ctx;
         let id = response.id;
         let saved = ctx.data(|d| d.get_temp::<Rotation>(id));
@@ -297,7 +335,7 @@ impl Dial {
                 let projected = affine::direction_cosine(xyz(self.axis), xyz(proj.ray(from).1))?.abs() <= 0.05;
                 let sample = self.point(proj, from, last, projected)?;
                 let solver = Resolver::begin(&set, &operation, Candidate::Turn(last), sample).ok()?;
-                Rotation { dial: *self, proj: *proj, solver, last, projected, grab: (from, sample) }
+                Rotation { dial: *self, proj: *proj, solver, last, projected, grab: (from, sample), contact: input::grabbed(pointers, from) }
             }
         };
         let Some((at, done)) = position(response, started) else {
@@ -305,10 +343,10 @@ impl Dial {
             return None;
         };
         let snap = if crate::tool_modifiers::manipulator_free() { Snap::Free } else { Snap::Step(5f64.to_radians()) };
-        // Reuse the original branch of an edge-on projection on return.
-        // The resolver distinguishes a true return from a complete winding.
-        let point = if at == state.grab.0 { Some(state.grab.1) } else { state.dial.point(&state.proj, at, state.last, state.projected) };
-        let Some(Candidate::Turn(angle)) = point.and_then(|sample| state.solver.resolve_dial(sample, snap).ok()) else {
+        input::wind(ctx, pointers, state.contact, at, |p| {
+            let _ = state.advance(p, snap);
+        });
+        let Some(angle) = state.advance(at, snap) else {
             lost(ctx, id);
             return None;
         };
@@ -316,7 +354,6 @@ impl Dial {
         if done {
             cancel(ctx, id)
         } else {
-            state.last = angle;
             ctx.data_mut(|d| d.insert_temp(id, state));
         }
         Some((Candidate::Turn(angle), started, done))

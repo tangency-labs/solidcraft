@@ -7,7 +7,7 @@ use solidcraft_engine::geom::prelude::*;
 use solidcraft_manipulation::{Resolver, Sample, Snap};
 use solidcraft_ui_intent::{
     NodeId,
-    manipulation::{Binding, Candidate, Datum, Frame, ManipulationSet, Motion, Operation, TurnDomain},
+    manipulation::{Binding, Candidate, Datum, ManipulationSet, Motion, Operation, TurnDomain},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -497,7 +497,7 @@ fn drive(a: &joints::MotionAxis, proj: &Proj, at: Pos2) -> Option<Resolver> {
     let pivot = a.origin.into();
     let axis = a.axis.into();
     let reference = NodeId::new(format!("joint/j_{}/axis_{}", a.joint, a.index)).ok()?;
-    let datum = Datum { reference: reference.clone(), frame: Frame::Joint(reference), origin_mm: pivot };
+    let datum = Datum::joint(reference, pivot);
     let id = NodeId::new("joint/drive").ok()?;
     let field = NodeId::new("joint/travel").ok()?;
     let (motion, binding, initial) = if a.angular {
@@ -1022,7 +1022,8 @@ mod tests {
 
     #[test]
     fn hinge_offset_grip_over_empty_space_keeps_the_press_from_orbit() {
-        for mods in [egui::Modifiers::CTRL, egui::Modifiers::NONE] {
+        use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+        for (mods, touch) in [(egui::Modifiers::CTRL, false), (egui::Modifiers::NONE, false), (egui::Modifiers::NONE, true)] {
             let (mut h, id) = assembly("revolute", Vec3::Z, false);
             if mods.is_none() {
                 h.app.preferences.nav = crate::prefs::OPENSCAD_NAV.into();
@@ -1034,11 +1035,21 @@ mod tests {
             // Move the draft endpoint clear of both bodies in the unchanged design.
             form.offset[1] = "25 mm".into();
             h.frames(5);
-            let grip = crate::scenario::handle_at("tool/rest_y").unwrap();
+            let mut grip = crate::scenario::handle_at("tool/rest_y").unwrap();
+            if touch {
+                h.app.preferences.pencil_mode = false;
+                let tokens = Tokens::get();
+                grip += vec2((tokens.space_10 + tokens.space_24) * 0.5, 0.);
+            }
             assert!(crate::viewport::pick(&h.app, &projection(&h), grip).is_empty());
             h.frame_with(vec![egui::Event::PointerMoved(grip)]);
             let down = egui::Event::PointerButton { pos: grip, button: egui::PointerButton::Primary, pressed: true, modifiers: mods };
-            h.frame_with_modifiers(vec![down], mods);
+            if touch {
+                let event = PointerEvent::new(Source::Touch, 7, Phase::Down, grip, 0.);
+                h.frame_with_input(vec![down], PointerFrame { events: vec![event], ..Default::default() });
+            } else {
+                h.frame_with_modifiers(vec![down], mods);
+            }
             assert!(h.app.viewport.primary_nav.is_none());
             assert!(offsets::cancel(&mut h.app), "the grip owns this press with {mods:?}");
         }

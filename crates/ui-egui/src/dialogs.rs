@@ -8191,7 +8191,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     // A window still choosing its operation applies once its check is in (#6901).
     let ready = crate::extrude_session::can_apply(app, &d) && crate::move_session::can_apply(app, &d) && crate::joint_session::can_apply(app, &d);
-    let ok = crate::op_auto::hold_ok(&mut d, ok && ready, &mut apply_again, cancel);
+    let ok = crate::op_auto::hold_ok(&mut d, ok && ready, &mut apply_again, cancel, ready);
     if ready && ok && !cancel && app.applying.is_none() {
         d.repeat_after_apply = apply_again;
         // Only components picked, not moved, and Capture All Positions unticked: nothing to do.
@@ -10702,7 +10702,7 @@ pub(crate) fn reversible(command: &str) -> bool {
 
 /// The commands (id, parameters) a dialog's OK runs. A window with Target Bodies sends what the
 /// box holds with each command that takes an operation ([`targets::put`]).
-fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, String> {
+pub(crate) fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, String> {
     dialog_commands_for(app, d, false)
 }
 

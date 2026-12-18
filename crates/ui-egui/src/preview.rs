@@ -374,6 +374,8 @@ pub struct PreviewState {
     /// The command key may repeat after a drag returns to the same value.
     extrude_edit: Option<solidcraft_ui_intent::manipulation::PreviewTag>,
     running_extrude: Option<solidcraft_ui_intent::manipulation::PreviewTag>,
+    /// Rechecked against the current target and capture just before polling.
+    intermediate_extrude: bool,
     /// Asks the running job to stop between features once it is obsolete.
     running_progress: Option<Arc<Progress>>,
     /// Jobs left behind for inputs that changed to another setup (#7167): asked to stop, their
@@ -1008,7 +1010,7 @@ impl PreviewState {
                 // on showing a refusal so `update` can run a certified pass once inputs stand still.
                 if current && k == key && outcome.unretried && !was_certified {
                     self.certify_retry = Some(k);
-                } else if current && (k == key || intermediate) {
+                } else if (current && (k == key || intermediate)) || (intermediate && k != key && self.intermediate_extrude) {
                     // A held slider, a dragged arrow or an animation may advance faster than the
                     // worker. Show completed joint/distance results from the same setup, and tools
                     // built for inputs since changed, then compute the latest. Errors still require
@@ -1364,9 +1366,11 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
     };
     let revision = app.session.design_revision();
     let tag = crate::extrude_session::preview(app).cloned();
+    let intermediate = app.preview.running_extrude.as_ref().is_some_and(|old| crate::extrude_session::intermediate(app, old));
     let pv = &mut app.preview;
     pv.set_source(source, revision);
     pv.extrude_edit = tag;
+    pv.intermediate_extrude = intermediate;
     pv.typing = !ctx.input(|i| i.pointer.any_down());
     pv.poll(key, stream_key);
     // The Join is in: a tool still building for these inputs (the window's operation turned to
@@ -3410,6 +3414,24 @@ mod tests {
         assert!(finished["result"]["pose"]["generation"].as_u64().unwrap() > generation);
         assert!(Arc::ptr_eq(&h.app.session.doc, &committed));
         assert_eq!((h.app.session.undo.len(), h.app.session.redo.len()), history);
+    }
+
+    impl PreviewState {
+        pub(crate) fn stream_extrude_for_tests(app: &SolveApp, launched: &solidcraft_ui_intent::manipulation::PreviewTag, success: bool) -> bool {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut pv = Self {
+                running: Some((1, rx)),
+                running_tool: true,
+                running_extrude: Some(launched.clone()),
+                extrude_edit: crate::extrude_session::preview(app).cloned(),
+                intermediate_extrude: crate::extrude_session::intermediate(app, launched),
+                ..Default::default()
+            };
+            let result = if success { Ok(pose()) } else { Err("stale worker error".into()) };
+            tx.send(WorkerResult::settled(result)).unwrap();
+            pv.poll(2, None);
+            pv.shown_key == Some(1)
+        }
     }
 
     fn pose() -> Built {

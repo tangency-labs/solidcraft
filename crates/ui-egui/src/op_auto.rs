@@ -498,7 +498,7 @@ fn labelled_row(host: &mut impl crate::dialogs::tool_body::ToolBody, id: &str, l
 
 /// OK in a window still waiting for its check: it applies once the check is in. Returns whether
 /// OK applies now (`again`: Apply, which keeps the window open).
-pub fn hold_ok(d: &mut Dialog, ok: bool, again: &mut bool, cancel: bool) -> bool {
+pub fn hold_ok(d: &mut Dialog, ok: bool, again: &mut bool, cancel: bool, ready: bool) -> bool {
     if cancel {
         d.op_auto.ok_waiting = None;
         return false;
@@ -507,7 +507,9 @@ pub fn hold_ok(d: &mut Dialog, ok: bool, again: &mut bool, cancel: bool) -> bool
         d.op_auto.ok_waiting = Some(*again);
         return false;
     }
+    // A compact editor can still own the draft when the check finishes.
     if let Some(waiting) = d.op_auto.ok_waiting
+        && ready
         && !d.op_auto.pending
     {
         d.op_auto.ok_waiting = None;

@@ -140,6 +140,7 @@ fn editing_a_thin_extrude_keeps_its_wall() {
     h.step(&json!({"call":"ui.editFeature","params":{"feature":"Wall"}})).unwrap();
     h.frames(8);
     assert!(h.widget("Thickness Outside").is_some());
+    assert!(crate::scenario::handle_at("taper").is_some(), "one-sided thin wall keeps its draft grip");
     h.step(&json!({"widget":"OK"})).unwrap();
     assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
     let after = h.app.session.doc.find_feature("Wall").unwrap();

@@ -73,6 +73,13 @@ pub struct Datum {
     pub origin_mm: [f64; 3],
 }
 
+impl Datum {
+    /// A joint's own reference anchors both its rest offsets and its motion.
+    pub fn joint(reference: NodeId, origin_mm: [f64; 3]) -> Self {
+        Self { frame: Frame::Joint(reference.clone()), reference, origin_mm }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TurnDomain {

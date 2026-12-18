@@ -2,6 +2,7 @@
 //! Keep edits local until acceptance. The dialog owns the authored value.
 use super::{Controls, Key, Kind, Slot, SolveApp, session};
 use crate::canvas;
+use crate::ui_kit::BackingTooltipExt as _;
 use solidcraft_ui_intent::{Node, NodeKind, PointerPrecision};
 use solidcraft_ui_kit::manipulations::{Editor, Label};
 
@@ -10,6 +11,7 @@ pub(super) struct Entry {
     original: String,
     editor: Option<Editor>,
     suspended: bool,
+    rejection: Option<String>,
 }
 
 impl Entry {
@@ -50,7 +52,7 @@ pub(super) fn focus(controls: &mut Controls, app: &mut SolveApp, ctx: &egui::Con
     let Some(original) = slot.source(d).map(str::to_owned) else { return };
     d.focus = false;
     d.restore_value_focus = false;
-    controls.exact = Some(Entry { slot, original, editor: None, suspended: false });
+    controls.exact = Some(Entry { slot, original, editor: None, suspended: false, rejection: None });
     ctx.request_repaint();
 }
 
@@ -121,21 +123,25 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, controls: &mut Control
         }
         let completed = solidcraft_ui_kit::expressions(ui.ctx()).is_some_and(|adapter| adapter.complete(ui, &response, &mut editor.text));
         let dirty = editor.text != edit.original;
-        if response.lost_focus() && !completed && !resumed {
-            if dirty
-                && !ui.input(|i| i.key_pressed(egui::Key::Escape))
-                && session::commit_expression(app, &display.node, edit.slot, &editor.text).is_err()
-            {
-                response.request_focus();
-                controls.exact = Some(edit);
-            }
-        } else {
-            if dirty && edit.slot.evaluate(app, &editor.text).is_err() {
-                let t = solidcraft_theme::Tokens::get();
-                ui.painter().rect_stroke(response.rect, t.radius_sm, egui::Stroke::new(t.space_2, t.error), egui::StrokeKind::Inside);
-            }
-            controls.exact = Some(edit);
+        if response.changed() || completed {
+            edit.rejection = None;
         }
+        if response.lost_focus() && !completed && !resumed {
+            if !dirty || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                return;
+            }
+            let Err(reason) = session::commit_expression(app, &display.node, edit.slot, &editor.text) else { return };
+            edit.rejection = Some(reason);
+            response.request_focus();
+        }
+        if edit.rejection.is_some() || (dirty && edit.slot.evaluate(app, &editor.text).is_err()) {
+            let t = solidcraft_theme::Tokens::get();
+            ui.painter().rect_stroke(response.rect, t.radius_sm, egui::Stroke::new(t.space_2, t.error), egui::StrokeKind::Inside);
+        }
+        if let Some(message) = &edit.rejection {
+            response.backing_show_tooltip_text(message.as_str());
+        }
+        controls.exact = Some(edit);
         return;
     }
     if drag.is_none()
@@ -149,6 +155,10 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, controls: &mut Control
 
 #[cfg(test)]
 impl Controls {
+    pub(crate) fn exact_rejection(&self) -> Option<&str> {
+        self.exact.as_ref()?.rejection.as_deref()
+    }
+
     pub(crate) fn exact_in_test_pane(&mut self, app: &mut SolveApp, ui: &mut egui::Ui, open: Option<Slot>) {
         if let Some(slot) = open {
             focus(self, app, ui.ctx(), slot, true);

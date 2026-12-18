@@ -2047,7 +2047,7 @@ struct SolvedA {
 #[derive(Clone, Copy)]
 struct SolvedSupport {
     a: [[f64; 4]; 4],
-    fixed: [bool; 2],
+    from_a: Option<bool>,
     angle: f64,
 }
 
@@ -2086,8 +2086,8 @@ fn solve_a_frame(s: &Session, cmd: &str, p: &Value, id: Option<u64>) -> Result<S
     };
     let j = j.ok_or("the joint was not made")?;
     let a = scratch.doc.origin_world(&scratch.model.state(), &j.a).map_err(|e| e.to_string())?;
-    let fixed = [j.a.occurrence, j.b.occurrence].map(|id| id == 0 || scratch.doc.occurrences.iter().find(|o| o.id == id).is_none_or(|o| o.grounded));
-    Ok(SolvedSupport { a, fixed, angle: j.angle })
+    let from_a = solidcraft_engine::doc::joints::placement_from_a(&scratch.doc, &scratch.model.state(), j.id);
+    Ok(SolvedSupport { a, from_a, angle: j.angle })
 }
 
 /// Edit Joint: a joint's offsets as Offset X and Y show them, as expressions where they can be

@@ -581,8 +581,8 @@ fn extrude_base(s: &Session, p: &Value) -> Option<(Vec3, Vec3)> {
     let ss = st.sketch(sid)?;
     if bool_(p, "thin").unwrap_or(false) {
         let outline = thin_outline(s, p, sid, "solid.extrude").ok()?;
-        let thin = thin_param(s, p, sid, "solid.extrude", outline.as_ref()).ok()?;
-        let q = thin_regions(s, ss, &thin, outline.as_ref().unwrap_or(&ProfileSel::All)).ok()?.first()?.interior_point();
+        let (_, regions) = thin_param(s, p, sid, "solid.extrude", outline.as_ref()).ok()?;
+        let q = regions.first()?.interior_point();
         return Some((ss.plane.to_world(q), ss.plane.normal()));
     }
     let ps = &ss.profiles;
@@ -2026,7 +2026,7 @@ fn extrude_from(s: &mut Session, p: &Value, grouped: Option<FaceProfile>) -> Res
                 return Err(bad(cmd, "a thin extrude follows `curves` or the outline of `profiles`; it takes no `face`"));
             }
             outline = thin_outline(s, p, sketch, cmd)?;
-            Some(thin_param(s, p, sketch, cmd, outline.as_ref())?)
+            Some(thin_param(s, p, sketch, cmd, outline.as_ref())?.0)
         }
         _ if p.get("thin").is_some_and(|v| !v.is_boolean()) => return Err(bad(cmd, "`thin` must be true or false")),
         _ => None,
@@ -2645,7 +2645,7 @@ fn thin_outline(s: &Session, p: &Value, sketch: u64, cmd: &str) -> Result<Option
 
 /// A thin extrude's wall from its parameters: along `curves`, or with `outline` (its picked
 /// profiles) along their outline, its `curves` then the curves of that outline.
-fn thin_param(s: &Session, p: &Value, sketch: u64, cmd: &str, outline: Option<&ProfileSel>) -> Result<ThinWall> {
+fn thin_param(s: &Session, p: &Value, sketch: u64, cmd: &str, outline: Option<&ProfileSel>) -> Result<(ThinWall, Vec<cad_values::Region2>)> {
     let st = s.model.state();
     let ss = st.sketch(sketch).ok_or_else(|| bad(cmd, "the sketch is not evaluated"))?;
     let mut curves = string_list(cmd, p, "curves")?;
@@ -2682,8 +2682,17 @@ fn thin_param(s: &Session, p: &Value, sketch: u64, cmd: &str, outline: Option<&P
     };
     let thin = ThinWall { curves, thickness, side, thickness2, whole_curves, outline: outline.is_some() };
     // Refuse a wall that can't be built now, with the reason, rather than a failed feature.
-    thin_regions(s, ss, &thin, outline.unwrap_or(&ProfileSel::All)).map_err(|e| bad(cmd, e))?;
-    Ok(thin)
+    let regions = thin_regions(s, ss, &thin, outline.unwrap_or(&ProfileSel::All)).map_err(|e| bad(cmd, e))?;
+    Ok((thin, regions))
+}
+
+/// The evaluated wall section that supports the taper in a thin Extrude draft.
+pub fn thin_extrude_section(s: &Session, p: &Value) -> Result<(u64, Vec<cad_values::Region2>)> {
+    let cmd = "solid.extrude";
+    let sketch = feature_sketch(s, p, cmd)?;
+    let outline = thin_outline(s, p, sketch, cmd)?;
+    let (_, regions) = thin_param(s, p, sketch, cmd, outline.as_ref())?;
+    Ok((sketch, regions))
 }
 
 /// The regions of a thin wall in its (solved) sketch, with the current parameter values; with

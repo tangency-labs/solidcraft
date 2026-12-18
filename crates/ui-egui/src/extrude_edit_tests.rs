@@ -63,10 +63,16 @@ fn depth_gesture(h: &mut Harness, cancel: bool) -> solidcraft_ui_intent::manipul
     assert!(!edit::can_apply(&h.app, h.app.dialog.as_ref().unwrap()));
     let live = edit::preview(&h.app).unwrap().clone();
     assert_eq!(Slot::Distance.value(h.app.dialog.as_ref().unwrap(), &h.app).unwrap(), 18.0);
-    post(if cancel { Edit::Cancel { capture } } else { Edit::Commit { capture, sequence: 2, value } });
+    post(Edit::Update { capture, sequence: 2, value: Candidate::Span(19.) });
+    edit::flush(&mut h.app, None).unwrap();
+    let stream = crate::preview::PreviewState::stream_extrude_for_tests;
+    assert!(stream(&h.app, &live, true));
+    assert!(!stream(&h.app, &live, false));
+    post(if cancel { Edit::Cancel { capture } } else { Edit::Commit { capture, sequence: 3, value } });
     edit::flush(&mut h.app, None).unwrap();
     assert!(edit::can_apply(&h.app, h.app.dialog.as_ref().unwrap()));
     assert_ne!(edit::preview(&h.app), Some(&live));
+    assert!(!stream(&h.app, &live, true));
     live
 }
 
@@ -3853,6 +3859,8 @@ fn extrude_exact_entry_keeps_a_rejected_secondary_angle_for_correction() {
     h.frames(3);
     let d = h.app.dialog.as_ref().unwrap();
     assert_eq!(Slot::Taper2.source(d), Some("2 deg"));
+    let reason = h.app.viewport.drag_extrude.controls.as_ref().unwrap().exact_rejection().unwrap();
+    assert!(!reason.is_empty());
     assert_eq!(edit::revision(&h.app), revision);
     assert!(!edit::can_apply(&h.app, d));
     h.step(&json!({"key":"A","cmd":true})).unwrap();
@@ -3861,7 +3869,26 @@ fn extrude_exact_entry_keeps_a_rejected_secondary_angle_for_correction() {
     h.frames(2);
     let d = h.app.dialog.as_ref().unwrap();
     assert_eq!(Slot::Taper2.source(d), Some("3 deg"));
+    assert!(h.app.viewport.drag_extrude.controls.as_ref().unwrap().exact_rejection().is_none());
     assert!(edit::can_apply(&h.app, d));
+}
+
+#[test]
+fn extrude_exact_entry_defers_queued_apply_until_ready_or_cancelled() {
+    use crate::op_auto::hold_ok;
+    let mut h = offset_editor();
+    let d = h.app.dialog.as_mut().unwrap();
+    for cancel in [false, true] {
+        let mut again = true;
+        d.op_auto.pending = true;
+        assert!(!hold_ok(d, true, &mut again, false, true));
+        d.op_auto.pending = false;
+        again = false;
+        assert!(!hold_ok(d, false, &mut again, cancel, false));
+        assert_eq!(hold_ok(d, false, &mut again, false, true), !cancel);
+        assert_eq!(again, !cancel);
+        assert!(!hold_ok(d, false, &mut again, false, true));
+    }
 }
 
 #[test]

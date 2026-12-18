@@ -1699,6 +1699,11 @@ fn viewport_manipulation_fixture_routes_only_the_chosen_view_and_rolls_back_lost
     let proj = Proj { cam, vp: cam.view_proj(1.0, 100.0), rect, bounds: None };
     let view = egui::Id::unique("left");
     let other = egui::Id::unique("right");
+    let mut front = cam;
+    front.set_view(StandardView::Front);
+    let mut edge = Index::new(view, Proj { cam: front, vp: front.view_proj(1.0, 100.0), rect, bounds: None });
+    edge.add(&instance, &canvas).unwrap();
+    assert!(edge.marks().all(|(k, _)| k.operation != id("fixture/turn")));
     let mut index = Index::new(view, proj);
     assert!(index.add(&instance, &canvas.for_manipulation_version(None)).is_err());
     let mut collision = canvas.clone();
@@ -1841,10 +1846,18 @@ fn viewport_manipulation_fixture_routes_only_the_chosen_view_and_rolls_back_lost
     let value = drag.update(&index, turn.pivot() + radial * 1.6, Snap::Step(step)).unwrap();
     assert!(matches!(value, Candidate::Turn(n) if (n.abs() - step).abs() < 1e-8));
     assert!(drag.mark().grip().unwrap().distance(turn.pivot() + radial) < 0.01);
+    assert_eq!(drag.update(&index, turn.pivot(), Snap::Free).unwrap(), value);
+    assert_eq!(drag.active_key(), Some(turn_key));
     drop(drag);
     let messages = queue.drain();
     assert_eq!(messages.len(), 3);
     assert_eq!(messages[2].intent.phase, solidcraft_ui_intent::Phase::Cancel);
+
+    let invalid = index.begin(Press { point: start, ..press }, turn_key, 5, &sink, |_| true).unwrap();
+    assert!(invalid.release(&index, turn.pivot(), Snap::Free).is_err());
+    let messages = queue.drain();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[1].intent.phase, solidcraft_ui_intent::Phase::Cancel);
 
     let (plane_key, plane) = index.marks().find(|(k, _)| k.operation == id("fixture/plane")).unwrap();
     let start = plane.grip().unwrap();
@@ -2036,6 +2049,21 @@ fn viewport_manipulation_input(
             assert_eq!(queue.drain().len(), 1);
         }
     }
+    // Pausing exactly on the axis leaves the last angle live. The next
+    // valid move resumes the same operation without an intervening Begin.
+    {
+        let (mut h, mut router) = ready();
+        frame(&mut h, &mut router, motion(start), PointerFrame::default());
+        frame(&mut h, &mut router, pointer(start, true), PointerFrame::default());
+        let Route::Live(first) = frame(&mut h, &mut router, motion(a), PointerFrame::default()) else { panic!() };
+        assert_eq!(queue.drain().len(), 2);
+        assert!(matches!(frame(&mut h,&mut router,motion(centre),PointerFrame::default()),Route::Live(value) if value==first));
+        assert!(queue.drain().is_empty());
+        assert!(matches!(frame(&mut h,&mut router,motion(b),PointerFrame::default()),Route::Live(value) if value!=first));
+        assert_eq!(queue.drain().len(), 1);
+        router.cancel().unwrap();
+        assert_eq!(queue.drain().len(), 1);
+    }
     turn.set(false);
 
     // One-frame click followed by motion onto two overlapping marks. The
@@ -2092,6 +2120,17 @@ fn viewport_manipulation_input(
         }
     }
 
+    // Egui may report a drag immediately when the press and departure
+    // arrive together. The host must open its queue before Begin.
+    {
+        let (mut h, mut router) = ready();
+        frame(&mut h, &mut router, motion(point), PointerFrame::default());
+        let mut events = pointer(point, true);
+        events.push(Event::PointerMoved(rect.right_center() + egui::vec2(30., 0.)));
+        assert!(matches!(frame(&mut h, &mut router, events, PointerFrame::default()), Route::Pending));
+        assert!(queue.drain().is_empty());
+        assert_eq!(router.pending_key(), Some(key));
+    }
     let stream = |event| PointerFrame { events: vec![event], ..Default::default() };
     let tip = |phase| {
         stream(PointerEvent { buttons: u16::from(phase == Phase::Down), button: Some(0), ..PointerEvent::new(Source::Pen, 1, phase, point, 0.0) })

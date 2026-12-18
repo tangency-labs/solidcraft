@@ -1114,6 +1114,39 @@ fn registration_distinguishes_open_and_nullable_mode_alternatives() {
 }
 
 #[test]
+fn registration_requires_review_for_object_alternatives_without_a_mode_restriction() {
+    use form::Field;
+    use form::registration::{Input, Mode, Registration, Route, audit};
+
+    let definition = || {
+        let mut selected = 0;
+        let fields = [Field::choice("mode", "Mode", &mut selected, &["Split", "Full"])];
+        let inputs = [
+            Input { parameter: Some("mode"), route: Route::Panel(id("tool/mode")) },
+            Input { parameter: Some("width"), route: Route::System { reason: "Width from the support" } },
+        ];
+        let mode = Mode::bind(id("split"), &id("tool"), &fields, &inputs, None)?;
+        Ok(Registration::Interactive { command: "test.span", boundary: id("tool"), modes: vec![mode], inventory: None })
+    };
+    let check = |mode: serde_json::Value, other: serde_json::Value| {
+        let schema = json!({
+            "properties":{"mode":mode,"width":{"type":"number"}},
+            "anyOf":[{"properties":{"mode":{"const":"split"}}},other]
+        });
+        audit(["test.span"], "", &[definition], |_| Some(schema.clone()), |_| true)
+            .map(|report| report.iter().any(|line| line.contains("no finite discriminator")))
+    };
+    let open = json!({"type":"string"});
+    let width = json!({"required":["width"]});
+    assert!(check(open.clone(), width.clone()).unwrap());
+    assert!(check(open.clone(), json!({"properties":{"width":{"type":"number"}}})).unwrap());
+    assert!(!check(open.clone(), json!({"properties":{"mode":{"type":"null"}}})).unwrap());
+    assert!(!check(open, json!({"properties":{"width":{"type":"number"}},"additionalProperties":false})).unwrap());
+    assert!(!check(json!({"const":"split"}), width.clone()).unwrap());
+    assert!(check(json!({"enum":["split","full"]}), width).unwrap_err().contains("unclassified mode full"));
+}
+
+#[test]
 fn registration_counts_exclusive_mode_matches_before_narrowing() {
     use form::Field;
     use form::registration::{Input, Mode, Registration, Route, audit};
@@ -1138,6 +1171,14 @@ fn registration_counts_exclusive_mode_matches_before_narrowing() {
     assert!(check(open.clone()).unwrap());
     assert!(!check(json!({"allOf":[open,{"$ref":"#/$defs/both"}]})).unwrap());
     assert!(!check(json!({"allOf":[{"$ref":"#/$defs/both"},open]})).unwrap());
+    // A pattern is not an unconditional string match: "full" is
+    // admitted by the const alone. Keep the explicit review note
+    // regardless of the ordering of the enclosing allOf.
+    for restricted in [json!({"type":"string","pattern":"^split$"}), json!({"type":"string","minLength":5}), json!({"type":"string","maxLength":5})] {
+        let either = json!({"oneOf":[restricted,{"const":"full"}]});
+        assert!(check(json!({"allOf":[either,{"$ref":"#/$defs/both"}]})).unwrap());
+        assert!(check(json!({"allOf":[{"$ref":"#/$defs/both"},either]})).unwrap());
+    }
     let empty = json!({"oneOf":[{"const":"full"},{"const":"full"}]});
     assert!(!check(json!({"anyOf":[empty,{"const":"split"}]})).unwrap());
     assert!(check(empty).unwrap_err().contains("disjoint mode constraints"));

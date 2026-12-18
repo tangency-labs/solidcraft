@@ -1044,7 +1044,7 @@ fn draw_move_triad(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, p
     let Some(d) = app.dialog.as_ref() else { return (false, false) };
     let Some(t) = crate::dialogs_move::triad(app, d) else { return (false, false) };
     let declare = |h, b| move_session::controls(app, d, &t, h, b);
-    let controls = gizmo::Controls { epoch: d.opened, declare: &declare };
+    let controls = gizmo::Controls { epoch: d.opened, declare: &declare, pointers: &app.pointers };
     let sample = gizmo::show_controls(ui, painter, proj, id, &t, snap_step(app.cam.half_height()), controls);
     if gizmo::take_cancel(ui.ctx(), id) {
         move_session::cancel(app);
@@ -1079,7 +1079,7 @@ fn draw_move_rotation(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Pai
     let end = proj.to_screen(r.point(r.angle))?;
     let response = rotation_grip(ui, painter, end, name);
     let dial = gizmo::Dial { centre: r.centre, axis: r.axis, radius: r.radius, epoch: d.opened };
-    let sample = dial.sample(proj, &response, || move_session::dial_controls(app, d, r.centre, r.axis));
+    let sample = dial.sample(proj, &response, &app.pointers, || move_session::dial_controls(app, d, r.centre, r.axis));
     if gizmo::take_cancel(ui.ctx(), response.id) {
         move_session::cancel(app);
     } else if let Some((candidate, started, done)) = sample {

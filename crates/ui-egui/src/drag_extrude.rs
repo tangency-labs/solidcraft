@@ -79,6 +79,7 @@ pub struct State {
     pull: Option<Pull>,
     pub(crate) controls: Option<crate::canvas::extrude::Controls>,
     pub(crate) draft_face: Option<crate::canvas::extrude::DraftFace>,
+    pub(crate) draft_wall: Option<crate::canvas::extrude::DraftWall>,
     /// Surface Extrude has no smart-distance state to cache its profile limits.
     pub(crate) surface_radii: Option<(Vec<cad_values::Region2>, (f64, f64))>,
     /// The step of the last pull, shown in the window until it closes.
@@ -200,7 +201,11 @@ fn ray(proj: Proj, at: Pos2) -> Sample {
 
 impl Pull {
     fn begin(app: &mut SolveApp, g: &Gesture) -> Result<Self, String> {
-        let Some(Kind::Extrude { direction, .. }) = app.dialog.as_ref().map(|d| &d.kind) else { return Err("missing extrude".into()) };
+        let d = app.dialog.as_ref().ok_or("missing extrude")?;
+        let Kind::Extrude { direction, .. } = &d.kind else { return Err("missing extrude".into()) };
+        if fields::Slot::Distance.source(d).is_none() {
+            return Err("direct pull needs an editable distance".into());
+        }
         let n = if matches!(*direction, 1 | crate::dialogs::TWO_SIDES_REVERSED) { -g.normal } else { g.normal };
         let revision = session::revision(app);
         let datum = fields::datum([g.base.x, g.base.y, g.base.z])?;
@@ -324,6 +329,7 @@ mod tests {
             at,
         });
         let depth = h.app.session.undo.len();
+        let press = h.app.viewport.drag_extrude.gesture.clone().unwrap();
         to(&mut h.app, at - egui::vec2(0., START_PX - 1.));
         assert!(h.app.dialog.is_none());
         // The live camera now looks down the normal. A downward move
@@ -346,6 +352,18 @@ mod tests {
         assert!(session::can_apply(&h.app, d));
         assert_eq!(fields::Slot::Distance.value(d, &h.app).unwrap(), 18.);
         assert_eq!(h.app.session.undo.len(), depth);
+        let Kind::Extrude { all, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!() };
+        *all = true;
+        assert!(Pull::begin(&mut h.app, &press).is_err());
+        let d = h.app.dialog.as_mut().unwrap();
+        let Kind::Extrude { all, .. } = &mut d.kind else { panic!() };
+        *all = false;
+        d.extra.insert("to_next".into(), serde_json::json!(true));
+        assert!(Pull::begin(&mut h.app, &press).is_err());
+        let d = h.app.dialog.as_mut().unwrap();
+        d.extra.remove("to_next");
+        crate::dialogs::set_to_object(&mut d.inputs, &mut d.active, true);
+        assert!(Pull::begin(&mut h.app, &press).is_err());
     }
 
     #[test]

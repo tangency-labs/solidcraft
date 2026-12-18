@@ -3524,6 +3524,27 @@ fn revolute_joint_limits_triad_to_z_ring_and_drives_angle() {
 }
 
 #[test]
+fn revolute_joint_ring_preserves_a_full_turn_of_travel_to_the_stop() {
+    let (mut h, _, part, joint) = jointed_pair_harness("revolute", [0., 0., 1.]);
+    h.app.run("joint.limits", json!({"joint":joint,"min":-180,"max":180})).unwrap();
+    h.app.run("joint.drive", json!({"joint":joint,"value":-180})).unwrap();
+    h.settle();
+    open_on_occurrence(&mut h.app, vec![part], false);
+    set_angles(&mut h, ["0 deg", "0 deg", "355 deg"]);
+    let mut d = h.app.dialog.take().unwrap();
+    drag(
+        &h.app,
+        &mut d,
+        Drag { handle: gizmo::Handle::Ring(2), change: Change::Rotate { axis: 2, angle: 5_f64.to_radians() }, started: true, done: true },
+    );
+    let Kind::Move { rz, .. } = &d.kind else { panic!() };
+    assert!((ang(&h.app, rz).unwrap().to_degrees() - 360.).abs() < 1e-6);
+    let cmds = commands(&h.app, &d).unwrap();
+    let drive = cmds.iter().find(|(cmd, _)| cmd == "joint.drive").unwrap();
+    assert!((drive.1["values"][0].as_f64().unwrap() - 180.).abs() < 1e-6);
+}
+
+#[test]
 fn floating_rigid_chain_moves_together_in_move_copy() {
     let mut h = crate::scenario::Harness::new();
     let a = h.app.run("component.create", json!({"name": "A", "parent": "root", "activate": true, "grounded": false})).unwrap()["occurrence"]
@@ -4595,4 +4616,42 @@ fn move_dial_restores_off_grid_expression_when_released_at_the_grab() {
     edit::dial(&mut h.app, centre, Vec3::Z, returned, false, true).unwrap();
     let Kind::Move { angle, .. } = &h.app.dialog.as_ref().unwrap().kind else { panic!() };
     assert_eq!(angle, raw);
+}
+
+#[test]
+fn move_ring_retains_a_resolvable_near_edge_on_grab() {
+    let mut h = translated_box();
+    h.app.cam.target = Vec3::ZERO;
+    h.frames(3);
+    let mut t = gizmo::Triad::world(Vec3::ZERO, false, true);
+    t.rings = [false, false, true];
+    for (z, visible) in [(0.04, true), (0., false), (-0.04, true)] {
+        h.app.cam = h.app.cam.looking_from(Vec3::new(0., 1., z));
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        assert_eq!(gizmo::supports(&proj, &t, gizmo::Handle::Ring(2)), visible);
+    }
+}
+
+#[test]
+fn move_dial_accumulates_batched_turns_only_through_release() {
+    let mut h = translated_box();
+    h.call("ui.view", json!({"view":"top"}));
+    h.app.cam.distance = 180.;
+    let d = h.app.dialog.as_mut().unwrap();
+    d.kind = kind(ROTATE, &h.app.session.doc);
+    d.inputs = inputs(ROTATE);
+    d.inputs[0].items = vec![Sel::Body { name: "Body1".into() }];
+    d.inputs[1].items = vec![Sel::Axis { name: "Z".into(), feature: None }];
+    h.frames(5);
+    let start = h.at(&json!({"handle":"move_rotate"})).unwrap();
+    let centre = h.at(&json!({"world":[0,0,5]})).unwrap();
+    let (x, y) = (start[0] - centre[0], start[1] - centre[1]);
+    let at = |u: f64, v: f64| [centre[0] + u * x + v * y, centre[1] + u * y - v * x];
+    h.frame_with(vec![pointer_at(start)]);
+    h.frame_with(vec![pointer_button(start, true)]);
+    h.frame_with(vec![pointer_at(at(1., 1.))]);
+    h.frame_with(vec![pointer_at(at(-1., 1.)), pointer_at(at(-1., -1.)), pointer_button(at(0., -1.), false), pointer_at(start)]);
+    let d = h.app.dialog.as_ref().unwrap();
+    let Kind::Move { angle, .. } = &d.kind else { panic!() };
+    assert!((ang(&h.app, angle).unwrap().to_degrees() - 270.).abs() < 1e-6, "{angle}");
 }

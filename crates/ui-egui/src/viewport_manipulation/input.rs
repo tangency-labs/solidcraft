@@ -62,9 +62,113 @@ struct Pending {
 }
 
 #[derive(Clone, Copy)]
-struct Contact {
+pub(crate) struct Contact {
     source: Source,
     id: i64,
+}
+
+fn contact(pointers: &crate::input_sources::Pointers) -> Option<Contact> {
+    let pen = pointers.pen_down();
+    pointers
+        .frame()
+        .events
+        .iter()
+        .filter(|e| e.phase == Phase::Down && e.is_primary && e.on_canvas)
+        // Primary is per device kind. A palm arriving after the tip
+        // cannot replace it, but a touch alone still goes through
+        // the normal pencil-mode and palm rejection checks.
+        .max_by_key(|e| pen && e.source == Source::Pen)
+        .map(|e| Contact { source: e.source, id: e.id })
+}
+
+/// Navigation and admission must reserve the same target radius.
+pub(crate) fn press_precision(app: &SolveApp, ui: &Ui, point: Pos2) -> PointerPrecision {
+    if contact(&app.pointers).is_some_and(|c| c.source == Source::Touch)
+        || (ui.input(|i| i.pointer.button_released(PointerButton::Primary)) && app.viewport.fingers.replayed_tap == Some(point))
+        || (ui.input(|i| i.any_touches()) && !app.pointers.pen_down())
+    {
+        PointerPrecision::Coarse
+    } else {
+        PointerPrecision::Fine
+    }
+}
+
+/// A drag can start a frame after the press has been dispatched.
+pub(crate) fn grabbed(pointers: &crate::input_sources::Pointers, from: Pos2) -> Option<Contact> {
+    pointers.contacts().iter().find(|c| c.on_canvas && c.start == from).map(|c| Contact { source: c.source, id: c.id }).or_else(|| contact(pointers))
+}
+
+/// Feed only intermediate motion to winding accumulators. The caller
+/// resolves and posts the final point once, with its normal snap policy.
+pub(crate) fn wind(
+    ctx: &egui::Context,
+    pointers: &crate::input_sources::Pointers,
+    contact: Option<Contact>,
+    end: Pos2,
+    mut advance: impl FnMut(Pos2),
+) {
+    let mut previous = None;
+    moves(ctx, pointers, contact, |p| {
+        if let Some(last) = previous.replace(p) {
+            advance(last);
+        }
+    });
+    if let Some(last) = previous.filter(|p| *p != end) {
+        advance(last);
+    }
+}
+
+fn moves(ctx: &egui::Context, pointers: &crate::input_sources::Pointers, contact: Option<Contact>, mut advance: impl FnMut(Pos2)) {
+    if let Some(c) = contact {
+        let mut moved = false;
+        let events = &pointers.frame().events;
+        let own = |e: &crate::input_sources::PointerEvent| e.source == c.source && e.id == c.id;
+        let start = events
+            .iter()
+            .enumerate()
+            .find_map(|(i, e)| match e.phase {
+                Phase::Down if own(e) => Some(i + 1),
+                Phase::Up if own(e) => Some(0),
+                _ => None,
+            })
+            .unwrap_or(0);
+        for e in events[start..].iter().filter(|e| own(e)) {
+            if matches!(e.phase, Phase::Move | Phase::Up) {
+                for sample in &e.coalesced {
+                    advance(sample.pos);
+                    moved = true;
+                }
+            }
+            if e.phase == Phase::Up {
+                break;
+            }
+            if e.phase == Phase::Move {
+                advance(e.sample.pos);
+                moved = true;
+            }
+        }
+        if moved || matches!(c.source, Source::Pen | Source::Touch) {
+            return;
+        }
+    }
+    ctx.input(|i| {
+        let start = i
+            .events
+            .iter()
+            .enumerate()
+            .find_map(|(i, e)| match e {
+                egui::Event::PointerButton { button: PointerButton::Primary, pressed, .. } => Some(if *pressed { i + 1 } else { 0 }),
+                _ => None,
+            })
+            .unwrap_or(0);
+        for event in &i.events[start..] {
+            match event {
+                egui::Event::PointerMoved(pos) if pos.is_finite() => advance(*pos),
+                egui::Event::PointerButton { button: PointerButton::Primary, pressed: false, .. } => break,
+                _ => {}
+            }
+        }
+    });
 }
 
 impl Input<'_> {
@@ -141,21 +245,6 @@ impl Input<'_> {
         })
     }
 
-    fn contact(&self) -> Option<Contact> {
-        let pointers = &self.app.pointers;
-        let pen = pointers.pen_down();
-        pointers
-            .frame()
-            .events
-            .iter()
-            .filter(|e| e.phase == Phase::Down && e.is_primary && e.on_canvas)
-            // Primary is per device kind. A palm arriving after the tip
-            // cannot replace it, but a touch alone still goes through
-            // the normal pencil-mode and palm rejection checks.
-            .max_by_key(|e| pen && e.source == Source::Pen)
-            .map(|e| Contact { source: e.source, id: e.id })
-    }
-
     /// A turn can travel past half a revolution between frames. Advance
     /// its winding in contact order without posting intermediate edits.
     /// The ordinary update/release path owns snapping the final sample.
@@ -163,53 +252,14 @@ impl Input<'_> {
         if !matches!(drag.operation.motion, super::Motion::Turn { .. }) {
             return;
         }
-        let mut advance = |point: Pos2| {
+        let advance = |point: Pos2| {
             // A sample on the axis has no angle. A failed solve leaves
             // the last valid direction intact for the following point.
-            let _ = drag.resolve_sample(super::sample(&drag.proj, point), snap);
+            if point != drag.mark.pivot() {
+                let _ = drag.resolve_sample(super::sample(&drag.proj, point), snap);
+            }
         };
-        let mut previous = None;
-        self.moves(contact, |p| {
-            if let Some(last) = previous.replace(p) {
-                advance(last);
-            }
-        });
-        if let Some(last) = previous.filter(|p| *p != end) {
-            advance(last);
-        }
-    }
-
-    fn moves(&self, contact: Option<Contact>, mut advance: impl FnMut(Pos2)) {
-        if let Some(c) = contact {
-            let mut moved = false;
-            for e in self.app.pointers.frame().events.iter().filter(|e| e.source == c.source && e.id == c.id) {
-                if matches!(e.phase, Phase::Move | Phase::Up) {
-                    for sample in &e.coalesced {
-                        advance(sample.pos);
-                        moved = true;
-                    }
-                }
-                if e.phase == Phase::Up {
-                    break;
-                }
-                if e.phase == Phase::Move {
-                    advance(e.sample.pos);
-                    moved = true;
-                }
-            }
-            if moved || matches!(c.source, Source::Pen | Source::Touch) {
-                return;
-            }
-        }
-        self.ui.input(|i| {
-            for event in &i.events {
-                match event {
-                    egui::Event::PointerMoved(pos) if pos.is_finite() => advance(*pos),
-                    egui::Event::PointerButton { button: PointerButton::Primary, pressed: false, .. } => break,
-                    _ => {}
-                }
-            }
-        });
+        wind(self.ui.ctx(), &self.app.pointers, contact, end, advance);
     }
 
     /// The filtered egui button owns admission and release. A tracked stylus
@@ -315,7 +365,7 @@ impl Router {
             if input.camera.owner != Owner::Primary || !picking::available(app) || (!released && !input.surface.is_pointer_button_down_on()) {
                 return Ok(Route::Pass);
             }
-            let contact = input.contact();
+            let contact = contact(&app.pointers);
             let source = contact.map(|c| c.source);
             if app.pointers.frame().events.iter().any(|e| e.phase == Phase::Cancel)
                 || source == Some(Source::Eraser)
@@ -325,10 +375,7 @@ impl Router {
             }
             let point = input.edge(true);
             let Some(point) = point.filter(|p| input.uncovered(*p)) else { return Ok(Route::Pass) };
-            let coarse = source == Some(Source::Touch)
-                || (released && app.viewport.fingers.replayed_tap == Some(point))
-                || input.ui.input(|i| i.any_touches() && !app.pointers.pen_down());
-            let precision = if coarse { PointerPrecision::Coarse } else { PointerPrecision::Fine };
+            let precision = press_precision(app, input.ui, point);
             let press = Press { view: self.view, point, owner: input.camera.owner, precision };
             let Some(choices) = index.choices(app, press, &visible) else { return Ok(Route::Pass) };
             let [key] = choices.marks.as_slice() else { return Ok(Route::Choose(choices)) };
@@ -385,7 +432,9 @@ impl Router {
                     self.contact = None;
                     return Ok(Route::Cancelled);
                 }
-                if still_pen || !input.surface.dragged_by(PointerButton::Primary) {
+                // The host opens the transaction and installs a fresh sink
+                // on Pending, even if this press already left the surface.
+                if input.camera.pressed || still_pen || !input.surface.dragged_by(PointerButton::Primary) {
                     self.pending = Some(pending);
                     return Ok(Route::Pending);
                 }

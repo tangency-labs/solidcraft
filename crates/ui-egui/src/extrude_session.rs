@@ -117,6 +117,13 @@ pub(crate) fn preview(app: &SolveApp) -> Option<&PreviewTag> {
     transaction.edit.preview().or(transaction.pending.as_ref())
 }
 
+pub(crate) fn intermediate(app: &SolveApp, launched: &PreviewTag) -> bool {
+    app.extrude_session
+        .transaction
+        .as_ref()
+        .is_some_and(|t| app.dialog.as_ref().is_some_and(|d| t.matches(app, d)) && t.edit.accepts_intermediate(launched))
+}
+
 pub(crate) fn invalid(app: &SolveApp) -> bool {
     app.extrude_session.transaction.as_ref().is_some_and(|t| t.edit.error().is_some() && app.dialog.as_ref().is_some_and(|d| t.matches(app, d)))
 }
@@ -188,7 +195,11 @@ pub(crate) fn commit_expression(app: &mut SolveApp, canvas: &Node, slot: Slot, t
     // that advances the revision and the next paint would drop the buffer.
     let NodeKind::Canvas { data, fallback, .. } = &canvas.kind else { return Err("missing Extrude canvas".into()) };
     let set = ManipulationSet::decode_canvas(&canvas.id, data, fallback)?;
-    if !set.driver(&node, unit).is_some_and(|driver| driver.accepts(number)) {
+    let driver = set.driver(&node, unit).ok_or("unavailable Extrude driver")?;
+    if !driver.accepts(number) {
+        if let (Unit::Radians, Some(lo), Some(hi)) = (unit, driver.min, driver.max) {
+            return Err(tr!("ui.loft_angle_out_of_range", min = &lo.to_degrees().to_string(), max = &hi.to_degrees().to_string()));
+        }
         return Err("unavailable or out-of-range Extrude value".into());
     }
     let instance = open(app, canvas)?;

@@ -189,6 +189,22 @@ impl<D: Clone> EditSession<D> {
         self.preview.as_ref()
     }
 
+    /// A successful older drawing can be shown temporarily while a spatial
+    /// capture continues. Never use this for errors or as a settled result.
+    pub fn accepts_intermediate(&self, tag: &PreviewTag) -> bool {
+        let Some(Active { host, source: Source::Spatial { capture, .. }, .. }) = &self.active else { return false };
+        self.error.is_none()
+            && self.preview.as_ref().is_some_and(|latest| {
+                latest.capture == Some(*capture)
+                    && tag.capture == latest.capture
+                    && tag.host == *host
+                    && tag.instance == latest.instance
+                    && tag.canvas == latest.canvas
+                    && tag.revision < latest.revision
+                    && tag.request < latest.request
+            })
+    }
+
     /// Check before publishing either geometry or an error from a worker.
     pub fn accepts_preview(&self, tag: &PreviewTag) -> bool {
         self.preview.as_ref() == Some(tag)
@@ -385,11 +401,12 @@ impl<D: Clone> EditSession<D> {
     }
 
     fn reject_candidate(&mut self, host: HostInstance, phase: Phase, reason: String) -> Result<Outcome, Rejection> {
-        // A released pointer can no longer send corrections or cancellation.
-        // Restore its opening draft and advance the revision before revoking
-        // preview work. Live updates and exact fields can still be corrected.
-        if phase == Phase::Commit && matches!(&self.active, Some(Active { source: Source::Spatial { .. }, .. })) {
-            self.disconnect(host);
+        // A released pointer cannot send a correction. Disconnect replaces
+        // the live preview with one for the restored draft. Keep that request
+        // while the validation error blocks Apply.
+        if phase == Phase::Commit && matches!(&self.active, Some(Active { source: Source::Spatial { .. }, .. })) && self.disconnect(host) {
+            self.error = Some(reason);
+            return Err(Rejection::Invalid);
         }
         self.invalid(reason)
     }

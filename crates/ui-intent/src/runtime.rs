@@ -105,9 +105,8 @@ impl<Cx> Runtime<Cx> {
             }
             let root = module.describe(cx);
             match description_ids(id, &root) {
-                Ok(ids) => {
+                Ok(_) => {
                     let instance = module.instance();
-                    self.described(id, &instance, &ids);
                     frame.modules.push(Described { module: id.clone(), role: module.role(), instance, root });
                 }
                 Err(errors) => {
@@ -135,7 +134,7 @@ impl<Cx> Runtime<Cx> {
         }
         if previous.is_none_or(|old| !std::sync::Arc::ptr_eq(old, &placement)) {
             // A snapshot new to this host may have been retained before
-            // invalidation. Only a current description or fetch restores IDs.
+            // invalidation. Dispatch rechecks any revoked inline IDs.
             description_ids(module.id(), &placement.root).ok()?;
         }
         Some(placement)
@@ -149,14 +148,6 @@ impl<Cx> Runtime<Cx> {
         let window = module.rows(cx, &node.id, start, len)?;
         self.remember(module.id(), epoch, validate_window(&node.id, collection.total_rows, &window, module.id()).ok()?);
         Some(window)
-    }
-
-    fn described(&self, module: &ModuleId, epoch: &InstanceEpoch, ids: &HashSet<&NodeId>) {
-        if let Some((stored_epoch, cache)) = self.fetched.borrow_mut().get_mut(module)
-            && stored_epoch == epoch
-        {
-            cache.invalidated.retain(|node| !ids.contains(node));
-        }
     }
 
     fn remember(&self, module: &ModuleId, epoch: InstanceEpoch, ids: HashSet<&NodeId>) {
@@ -220,8 +211,9 @@ impl<Cx> Runtime<Cx> {
             }
             let id = module.id();
             let fetched = self.fetched.get_mut().get(id).filter(|(epoch, _)| epoch == &intent.instance);
-            // A retained placement can predate revocation. Only the current
-            // validated description can restore a revoked inline row.
+            // An inline row may appear for just one frame. Recheck every
+            // use against the current description until a validated fetch
+            // restores it to the cache, even after a successful dispatch.
             if fetched.is_some_and(|(_, cache)| cache.invalidated.contains(&intent.node)) {
                 let root = module.describe(cx);
                 let Ok(ids) = description_ids(id, &root) else {
@@ -232,9 +224,6 @@ impl<Cx> Runtime<Cx> {
                     report.outcomes.insert(post.sequence, IntentOutcome::Unroutable);
                     report.unroutable.push(intent);
                     continue;
-                }
-                if let Some((_, cache)) = self.fetched.get_mut().get_mut(id) {
-                    cache.invalidated.remove(&intent.node);
                 }
                 targets.insert(id.clone(), Some(node_ids(&root)));
             } else if !fetched.is_some_and(|(_, cache)| cache.ids.contains(&intent.node)) {

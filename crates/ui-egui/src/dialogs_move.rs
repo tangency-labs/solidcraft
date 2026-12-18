@@ -1845,7 +1845,7 @@ pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag) {
                 && let Some(slot) = [rx, ry, rz].into_iter().nth(i)
                 && turning
             {
-                let d_val = clamp_single_joint_delta(&j.base_values, &j.limits, j.as_b, idx, gizmo::within_turn(v0[3 + i] + angle));
+                let d_val = clamp_single_joint_delta(&j.base_values, &j.limits, j.as_b, idx, v0[3 + i] + angle);
                 *slot = deg(d_val);
             }
         }

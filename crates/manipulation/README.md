@@ -9,7 +9,9 @@ cargo test --profile ci -p solidcraft-manipulation --test resolver conformance -
 ## What the report means
 
 Pass a validated `ManipulationSet`, the host's `HostCaps`, the negotiated
-version and a predicate for supported motions to `coverage::report`.
+version, the matching `ExactRoutes` and a predicate for supported motions to `coverage::report`.
+Declare revision-bearing `SetAt` support separately from ordinary `Set`. A translation
+needs both pair actions in the same canvas at the current attempt revision.
 Evaluate the report before projecting the snapshot with
 `Node::for_manipulation_version`. Check each operation ID in the report.
 

@@ -473,6 +473,22 @@ fn invalidated_rows_cannot_return_through_old_frames_or_placements() {
     sink.post(revoke.clone()).unwrap();
     runtime.dispatch_placement(&mut cx, placement, &mut host);
 
+    // Neither observing a temporary inline row nor dispatching to it
+    // restores the fetched cache. An old frame can outlive both.
+    for dispatch in [false, true] {
+        cx.inline = Some(window.clone());
+        let temporary = runtime.describe_all(&cx);
+        if dispatch {
+            sink.post(row.clone()).unwrap();
+            assert_eq!(runtime.dispatch_presented(&mut cx, &temporary, &mut host).handled, 1);
+        }
+        cx.inline = None;
+        sink.post(row.clone()).unwrap();
+        assert_eq!(runtime.dispatch_presented(&mut cx, &frame, &mut host).unroutable, std::slice::from_ref(&row));
+        sink.post(row.clone()).unwrap();
+        assert_eq!(runtime.dispatch_placement(&mut cx, &requested, &mut host).unroutable, std::slice::from_ref(&row));
+    }
+
     // A validated description can restore the inline row. A subsequent
     // invalidation can also be lifted by fetching just that window again.
     cx.inline = Some(window);
@@ -791,7 +807,8 @@ mod manipulation_edits {
             assert_eq!(cx.draft(), &initial());
             assert_eq!(cx.revision(), TOKEN.revision + 2);
             assert!(!cx.accepts_preview(&preview));
-            assert!(cx.preview().is_none());
+            let restored = cx.preview().expect("restore the opening draft preview").clone();
+            assert!(cx.accepts_preview(&restored));
             assert!(!cx.can_apply());
             assert!(!cx.is_editing());
             assert!(cx.error().is_some());
@@ -801,6 +818,7 @@ mod manipulation_edits {
             cx.handle(SECOND, send(Edit::Begin { operation: id("panel/slide"), capture }), reduce).unwrap();
             cx.handle(SECOND, send(Edit::Commit { capture, sequence: 1, value: Candidate::Translate([6.0, 7.0]) }), reduce).unwrap();
             assert!(cx.can_apply());
+            assert!(!cx.accepts_preview(&restored));
             assert_eq!(cx.draft().xy, [6.0, 7.0]);
             assert_eq!(cx.draft().sum, 13.0);
         }
@@ -994,7 +1012,9 @@ mod manipulation_edits {
         assert_eq!(report.repaint_after_ms, Some(0));
         assert_eq!(host.frames.len(), 2);
         assert!(!cx.accepts_preview(&preview));
+        assert!(cx.accepts_preview(cx.preview().expect("restored preview")));
         assert!(cx.error().is_some());
+        assert!(!cx.can_apply());
         assert!(matches!(cx.handle(FIRST, update(2, [1.0, 1.0]), reduce), Err(Rejection::Stale(_))));
         assert_eq!(cx.draft(), &initial());
         assert!(matches!(cx.handle(FIRST, commit(4, [1.0, 1.0]), reduce), Err(Rejection::Stale(_))));

@@ -178,7 +178,7 @@ fn orientation_projects_the_excluded_arc_to_the_nearest_endpoint() {
 
 mod conformance {
     use super::{X, Y, Z, id, ray};
-    use solidcraft_manipulation::coverage::{Reason, Route, report};
+    use solidcraft_manipulation::coverage::{ExactRoutes, Reason, Route, report};
     use solidcraft_manipulation::{Resolver, Sample, Snap};
     use solidcraft_ui_intent::manipulation::{
         Binding, Candidate, Capture, Datum, Edit, EditSession, ManipulationSet, Motion, Operation, PairEdit, TurnDomain, VERSION,
@@ -525,7 +525,8 @@ mod conformance {
         let mut host = Profile { source, version, view: None, pending: vec![], effects: vec![] };
         dispatch(&mut runtime, &mut cx, &mut host, vec![], false);
         let set = decode(&view);
-        let coverage = report(&set, &host.caps(), version, |motion| match motion {
+        let exact = ExactRoutes { set_at: true, canvas: &view, pairs: &[pair(START)], attempt_revision: 1 };
+        let coverage = report(&set, &host.caps(), version, exact, |motion| match motion {
             Motion::Span { .. } | Motion::Turn { .. } | Motion::Translate { .. } => true,
         });
         let spatial = version == Some(VERSION) && !matches!(source, InputSource::Keyboard | InputSource::Agent);
@@ -584,35 +585,57 @@ mod conformance {
     }
 
     #[test]
+    fn exact_routes_require_revision_support_and_current_pair_actions() {
+        let mut view = canvas(START, 1, 1);
+        let host = caps(InputSource::Mouse);
+        let check = |view: &Node, attempt_revision, set_at, expected| {
+            let set = decode(view);
+            let exact = ExactRoutes { set_at, canvas: view, pairs: &[pair(START)], attempt_revision };
+            let coverage = report(&set, &host, Some(VERSION), exact, |_| true);
+            assert_eq!(coverage.operations[2].1, expected);
+            assert_eq!(coverage.operations[0].1, if set_at { Route::Direct } else { Route::Unsupported(Reason::NoSetAt) });
+        };
+        check(&view, 1, false, Route::Unsupported(Reason::NoSetAt));
+        check(&view, 2, true, Route::Unsupported(Reason::NoPairActions));
+        check(&view, 1, true, Route::Direct);
+        let NodeKind::Canvas { fallback, .. } = &mut view.kind else { unreachable!() };
+        let NodeKind::Group { children, .. } = &mut fallback.kind else { unreachable!() };
+        children.pop();
+        check(&view, 1, true, Route::Unsupported(Reason::NoPairActions));
+    }
+
+    #[test]
     fn unsupported_operations_and_fallbacks_never_count_as_full_spatial_support() {
-        let set = decode(&canvas(START, 1, 1));
+        let view = canvas(START, 1, 1);
+        let set = decode(&view);
+        let exact = ExactRoutes { set_at: true, canvas: &view, pairs: &[pair(START)], attempt_revision: 1 };
         let mut host = caps(InputSource::Finger);
         assert!(!host.hover);
         assert_eq!(host.pointer_precision, PointerPrecision::Coarse);
-        let partial = report(&set, &host, Some(VERSION), |motion| match motion {
+        let partial = report(&set, &host, Some(VERSION), exact, |motion| match motion {
             Motion::Span { .. } | Motion::Turn { .. } => true,
             Motion::Translate { .. } => false,
         });
         assert!(!partial.all_direct());
         assert_eq!(partial.operations[2], (&id("fixture/plane"), Route::ExactOnly(Reason::MissingPresenter)));
         for version in [None, Some(VERSION + 1)] {
-            let legacy = report(&set, &host, version, |_| true);
+            let legacy = report(&set, &host, version, exact, |_| true);
             assert!(legacy.operations.iter().all(|(_, route)| *route == Route::ExactOnly(Reason::Version)));
             assert!(!legacy.all_direct());
         }
         host.producible.remove(&ActKind::Canvas);
-        let fallback = report(&set, &host, Some(VERSION), |_| true);
+        let fallback = report(&set, &host, Some(VERSION), exact, |_| true);
         assert!(fallback.operations.iter().all(|(_, route)| *route == Route::ExactOnly(Reason::NoCanvas)));
         host.producible.remove(&ActKind::Set);
-        let missing = report(&set, &host, Some(VERSION), |_| true);
+        let missing = report(&set, &host, Some(VERSION), exact, |_| true);
         assert!(missing.operations.iter().all(|(_, route)| *route == Route::Unsupported(Reason::NoSet)));
         assert!(!missing.all_direct());
         host.producible.insert(ActKind::Set);
         host.producible.remove(&ActKind::Activate);
-        let no_actions = report(&set, &host, Some(VERSION), |_| true);
+        let no_actions = report(&set, &host, Some(VERSION), exact, |_| true);
         assert!(no_actions.operations.iter().all(|(_, route)| *route == Route::Unsupported(Reason::NoActivation)));
         host.inputs.clear();
-        let no_input = report(&set, &host, Some(VERSION), |_| true);
+        let no_input = report(&set, &host, Some(VERSION), exact, |_| true);
         assert!(no_input.operations.iter().all(|(_, route)| *route == Route::Unsupported(Reason::NoInput)));
     }
 }

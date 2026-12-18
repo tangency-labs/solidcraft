@@ -94,6 +94,8 @@ fn project(proj: &Proj, op: &Operation, initial: Candidate, zero: Option<[f64; 3
                     screen(affine::parallelogram_point(origin, u, v, radius * c, radius * s))
                 })
                 .collect::<Option<Vec<_>>>()?;
+            // Only advertise turns the grab ray can actually resolve.
+            cad_geom::displacement::Turn::new(origin, *axis, sample(proj, *arc.last()?))?;
             Some(Mark::Turn { pivot: screen(origin)?, arc, color: color(*axis) })
         }
         _ => None,
@@ -292,6 +294,7 @@ impl Index {
             zero: target.turn,
             sequence: 0,
             mark: target.mark.clone(),
+            last: target.initial,
             operation,
             start,
             active: true,
@@ -325,6 +328,7 @@ pub struct Drag {
     span: Option<Span>,
     zero: Option<[f64; 3]>,
     sequence: u64,
+    last: Candidate,
     mark: Mark,
     operation: Operation,
     start: Pos2,
@@ -360,9 +364,25 @@ impl Drag {
             self.stop()?;
             return Err("capture lost".into());
         }
+        // A projected pivot may unproject a fraction off the axis.
+        // Never infer an arbitrary direction from that rounding error.
+        if point == self.mark.pivot() && matches!(self.operation.motion, Motion::Turn { .. }) {
+            if commit {
+                return Err(solidcraft_manipulation::ResolveError::Unavailable.to_string());
+            }
+            return Ok(self.last);
+        }
         let value = match hover.and_then(|app| self.woken(index, app, point)) {
             Some(value) => value,
-            None => self.resolve_sample(sample(&self.proj, point), snap).map_err(|e| e.to_string())?,
+            None => match self.resolve_sample(sample(&self.proj, point), snap) {
+                Ok(value) => value,
+                // On the axis there is no angle. Keep the last published
+                // value and capture, without creating an edit or sequence.
+                Err(solidcraft_manipulation::ResolveError::Unavailable) if !commit && matches!(self.operation.motion, Motion::Turn { .. }) => {
+                    return Ok(self.last);
+                }
+                Err(error) => return Err(error.to_string()),
+            },
         };
         let display = match (&self.span, value) {
             (Some(span), Candidate::Span(n)) => Candidate::Span(span.map.display(n).ok_or("invalid span")?),
@@ -376,6 +396,7 @@ impl Drag {
         let capture = self.capture;
         self.key.send(&self.sink, if commit { Edit::Commit { capture, sequence, value } } else { Edit::Update { capture, sequence, value } })?;
         self.active = !commit;
+        self.last = value;
         self.mark = mark;
         self.sequence = sequence;
         Ok(value)

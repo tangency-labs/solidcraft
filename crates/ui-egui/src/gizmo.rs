@@ -374,7 +374,7 @@ fn declared_shapes(proj: &Proj, t: &Triad, l: f64) -> Option<Shapes> {
     }
     // A collapsed ring has no unique angular coordinate at the press.
     // The standalone dial, in contrast, has an explicit initial grip.
-    sh.rings.retain(|(axis, _)| affine::direction_cosine(view, controls::xyz(t.frame[*axis])).is_some_and(|cos| cos.abs() > 0.05));
+    sh.rings.retain(|(axis, _)| on_plane(proj, sh.ball, t.center, t.frame[*axis]).is_some());
     Some(sh)
 }
 

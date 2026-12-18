@@ -73,7 +73,13 @@ impl Contract {
                     if kind == "allOf" {
                         modes.intersect(branch_modes);
                     } else {
-                        alternatives.push(branch_modes);
+                        // A branch about another property can admit any
+                        // string mode, unlike a null-only mode branch.
+                        alternatives.push(if path.is_empty() && matches!(branch_modes, Modes::Absent) {
+                            Modes::Open(BTreeSet::new())
+                        } else {
+                            branch_modes
+                        });
                     }
                 }
                 // Object branches may also be distinguished by other fields.
@@ -102,6 +108,31 @@ impl Contract {
             self.visit(root, item, &format!("{path}[]"), depth + 1, remaining)?;
             nested = true;
         }
+        // An object alternative may only require an input declared by
+        // the enclosing schema. Keep auditing its slot even when this
+        // branch has no properties of its own.
+        if !nested
+            && path.is_empty()
+            && let Some(required) = schema.get("required")
+        {
+            for name in required.as_array().ok_or("invalid required list")? {
+                let name = name.as_str().ok_or("invalid required name")?;
+                if name.is_empty() || name.trim() != name || name.contains(['.', '[', ']']) {
+                    return Err(format!("ambiguous required input {name:?}"));
+                }
+                if root["properties"].get(name).is_none() {
+                    self.parameters.insert(name.to_owned());
+                }
+            }
+            nested = true;
+        }
+        // The audit does not implement JSON Schema string predicates.
+        // Counting one as a match for every string would incorrectly
+        // eliminate valid alternatives under oneOf.
+        if path == "mode" && ["pattern", "minLength", "maxLength", "format", "not"].iter().any(|k| schema.get(*k).is_some()) {
+            self.parameters.insert(path.to_owned());
+            return Ok(Modes::Review);
+        }
         if !nested && schema["type"] != "null" && !schema.get("const").is_some_and(Value::is_null) {
             let scalar = |kind: &Value| matches!(kind.as_str(), Some("string" | "boolean" | "number" | "integer" | "null"));
             if path.is_empty()
@@ -121,14 +152,23 @@ impl Contract {
             }
             self.parameters.insert(path.to_owned());
         }
+        if (path == "mode" && matches!(modes, Modes::Absent))
+            || (path.is_empty() && (schema["type"] == "null" || schema.get("const").is_some_and(Value::is_null)))
+            || (path.is_empty() && schema["additionalProperties"] == false && schema["properties"].get("mode").is_none())
+        {
+            return Ok(Modes::NoStrings);
+        }
         Ok(modes)
     }
 }
 
-// A nullable or absent alternative adds no string names. Open carries
-// exclusions, so a later allOf can narrow an open oneOf correctly.
+// An absent restriction is neutral in allOf. NoStrings explicitly
+// excludes strings. Open carries exclusions for later narrowing.
+// Review cannot be counted as either a match or a mismatch.
 enum Modes {
     Absent,
+    NoStrings,
+    Review,
     Open(BTreeSet<NodeId>),
     Finite(BTreeSet<NodeId>),
 }
@@ -141,9 +181,15 @@ impl Modes {
         let mut open = 0;
         let mut counts = BTreeMap::<NodeId, (usize, usize)>::new();
         let mut present = false;
+        let mut empty = Self::Absent;
         for branch in branches {
             match branch {
                 Self::Absent => continue,
+                Self::NoStrings => {
+                    empty = Self::NoStrings;
+                    continue;
+                }
+                Self::Review => return Self::Review,
                 Self::Open(exclusions) => {
                     open += 1;
                     for name in exclusions {
@@ -159,7 +205,7 @@ impl Modes {
             present = true;
         }
         if !present {
-            return Self::Absent;
+            return empty;
         }
         let accepts = |hits| if exclusive { hits == 1 } else { hits > 0 };
         let default = accepts(open);
@@ -170,6 +216,8 @@ impl Modes {
 
     fn intersect(&mut self, constraint: Self) {
         match (&mut *self, constraint) {
+            (Self::NoStrings, _) | (_, Self::NoStrings) => *self = Self::NoStrings,
+            (Self::Review, _) | (_, Self::Review) => *self = Self::Review,
             (Self::Finite(names), Self::Finite(other)) => names.retain(|name| other.contains(name)),
             (Self::Finite(names), Self::Open(exclusions)) => names.retain(|name| !exclusions.contains(name)),
             (Self::Open(exclusions), Self::Finite(mut names)) => {

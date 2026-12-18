@@ -7090,6 +7090,97 @@ fn joint_rest_tilted_hinge_round_trips_and_cancels_without_driving() {
 }
 
 #[test]
+fn joint_rest_reverse_uses_the_same_support_through_a_rigid_joint() {
+    use solidcraft_ui_intent::{
+        NodeKind,
+        manipulation::{ManipulationSet, Motion},
+    };
+    let placement = |indirect| {
+        let mut app = two_boxes();
+        let held = if indirect {
+            app.run("component.create", json!({"name":"C","grounded":false})).unwrap();
+            app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[60,0,0]})).unwrap();
+            app.run("component.activate", json!({"component":"root"})).unwrap();
+            app.run("joint.as_built", json!({"type":"rigid","a":"A:1","b":"C:1"})).unwrap();
+            "C"
+        } else {
+            "A"
+        };
+        let origin = |name| json!({"occurrence":name,"point":[0,0,5],"z":[0,0,1]});
+        let id = app
+            .run("joint.create", json!({"type":"revolute","a":origin("B"),"b":origin(held),"offset":"3 mm","angle":"20 deg","flip":true}))
+            .unwrap()["joint"]
+            .as_u64()
+            .unwrap();
+        app.dialog = edit_joint(&app, id);
+        let (_, node, _) = crate::joint_session::offsets(&app).unwrap();
+        let NodeKind::Canvas { data, fallback, .. } = &node.kind else { panic!() };
+        let set = ManipulationSet::decode_canvas(&node.id, data, fallback).unwrap();
+        let z = set.operations.iter().find(|op| op.id.as_str() == "tool/rest_z").unwrap();
+        let angle = set.operations.iter().find(|op| op.id.as_str() == "tool/rest_angle").unwrap();
+        let Motion::Span { direction, .. } = z.motion else { panic!() };
+        let Motion::Turn { axis, .. } = angle.motion else { panic!() };
+        (direction, axis, angle.datum.origin_mm)
+    };
+    let direct = placement(false);
+    assert!(direct.0[2] < -0.99);
+    assert_eq!(direct, placement(true));
+}
+
+#[test]
+fn joint_rest_replacing_a_grounded_support_enables_the_free_side() {
+    let mut app = two_boxes();
+    app.start("joint.create");
+    let mut d = app.dialog.take().unwrap();
+    for p in [Vec3::new(10., 10., 10.), Vec3::new(40., 10., 0.)] {
+        d.pick(&app.session, face_sel(&app.session, p).unwrap());
+    }
+    crate::dialogs::run_dialog(&mut app, &d).unwrap();
+    let id = app.session.doc.assembly.joints[0].id;
+    app.run("occurrence.ground", json!({"occurrence":"B:1","grounded":true})).unwrap();
+    app.run("component.create", json!({"name":"C","grounded":false})).unwrap();
+    app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[80,0,0]})).unwrap();
+    app.run("component.activate", json!({"component":"root"})).unwrap();
+    app.dialog = edit_joint(&app, id);
+    assert!(crate::joint_session::offsets(&app).is_none());
+    let d = app.dialog.as_mut().unwrap();
+    d.active = 1;
+    d.pick(&app.session, face_sel(&app.session, Vec3::new(90., 10., 0.)).unwrap());
+    assert!(crate::joint_session::offsets(&app).is_some());
+}
+
+#[test]
+fn joint_rest_unrelated_revision_restores_only_the_live_field() {
+    use crate::joint_session as rest;
+    use solidcraft_ui_intent::{
+        NodeId,
+        manipulation::{Candidate, Capture, Edit},
+    };
+    let mut app = two_boxes();
+    let at = |name| json!({"occurrence":name,"point":[0,0,5]});
+    let id =
+        app.run("joint.create", json!({"type":"revolute","a":at("A"),"b":at("B"),"offset":"3 mm","flip":true})).unwrap()["joint"].as_u64().unwrap();
+    app.dialog = edit_joint(&app, id);
+    let initial = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
+    let (epoch, node, _) = rest::offsets(&app).unwrap();
+    rest::open(&mut app, &node).unwrap();
+    let capture = Capture { id: 1, revision: 0 };
+    for edit in
+        [Edit::Begin { operation: NodeId::new("tool/rest_z").unwrap(), capture }, Edit::Update { capture, sequence: 1, value: Candidate::Span(-7.) }]
+    {
+        rest::sink(&app).post(edit.intent(epoch.clone(), node.id.clone()).unwrap()).unwrap();
+    }
+    rest::flush(&mut app).unwrap();
+    assert_ne!(apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap(), initial);
+    app.session.execute("parameters.add", &json!({"name":"gap","expression":"2 mm"})).unwrap();
+    assert!(rest::instance(&app).is_none());
+    rest::cancel(&mut app);
+    let d = app.dialog.as_ref().unwrap();
+    assert!(rest::can_apply(&app, d));
+    assert_eq!(apply_commands(&app, d).unwrap(), initial);
+}
+
+#[test]
 fn joint_rest_create_skips_linked_offsets_and_grounded_or_derived_poses() {
     use crate::joint_session as rest;
     use solidcraft_ui_intent::{NodeKind, manipulation::ManipulationSet};

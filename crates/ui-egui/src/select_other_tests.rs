@@ -1467,8 +1467,10 @@ fn category_filter_chips_narrow_rows_without_closing_and_show_only_across_compon
     };
     let count = popup.rows.len();
     let actions = super::HandleActions { available: crate::canvas::extrude::available, activate: crate::canvas::extrude::activate };
-    super::open_handles(&mut h.app, press, popup.held, 0, Vec::new(), popup.rows, actions);
+    // One additional candidate was omitted by the per-kind cap.
+    super::open_handles(&mut h.app, press, popup.held, 0, Vec::new(), (popup.rows, count + 1), actions);
     let flat = super::describe(&h.app);
+    assert_eq!(flat["total"], count + 1);
     assert_eq!(flat["filters"], false);
     assert_eq!(flat["grouped"], false);
     assert_eq!(flat["groups"], json!([]));

@@ -510,7 +510,7 @@ pub fn rows(app: &SolveApp, proj: &Proj, pos: Pos2) -> Vec<Row> {
 }
 
 /// [`rows`], with how many things were under the cursor in all.
-fn rows_capped(app: &SolveApp, proj: &Proj, pos: Pos2, through: bool) -> (Vec<Row>, usize) {
+pub(crate) fn rows_capped(app: &SolveApp, proj: &Proj, pos: Pos2, through: bool) -> (Vec<Row>, usize) {
     let hits = if through { crate::viewport::pick_through(app, proj, pos) } else { crate::viewport::pick_all(app, proj, pos) };
     let mut found = crate::viewport::candidates(app, &hits);
     let dialog = app.dialog.as_ref().is_some_and(|d| d.wants_picks());
@@ -1002,11 +1002,10 @@ pub(crate) fn open_handles(
     held: Held,
     revision: u64,
     handles: Vec<(Key, String)>,
-    rows: Vec<Row>,
+    (rows, total): (Vec<Row>, usize),
     actions: HandleActions,
 ) {
     close(app);
-    let total = rows.len();
     install(app, press.point, held, rows, total);
     let scene = cycle_key(app);
     let state = &mut app.viewport.select_other;
