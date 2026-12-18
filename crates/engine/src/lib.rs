@@ -5466,7 +5466,8 @@ impl Session {
                         k.sketch.constraints.iter().filter(|c| changed.contains(&c.id) || probed.contains(&c.id)).map(|c| c.id.clone()).collect();
                 }
                 // Another driving dimension in the conflict is what the person changes next (#34270).
-                let held = cmd::dimensions_holding(&k.sketch, &changed, &report.failing);
+                let expr_of = |name: &str| self.doc.param(name).map(|p| p.expr.clone());
+                let held = cmd::dimensions_holding(&k.sketch, &changed, &report.failing, &expr_of);
                 let why = report.failure(|f| match held {
                     Some(held) => format!("its constraints would conflict ({f}): {held}"),
                     None => format!("its constraints would conflict ({f})"),

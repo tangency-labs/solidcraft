@@ -1968,7 +1968,7 @@ fn a_value_that_over_constrains_a_sketch_names_what_it_conflicts_with() {
     named.sort();
     want.sort();
     assert_eq!(named, want, "{e}: the two angles and the Parallel, not the join to the origin");
-    assert!(e.contains("`A` is already set by `B`"), "{e}");
+    assert!(e.contains("(`A`) is already set by `d") && e.contains("(`B`) through"), "{e}: the angles by the names the person set");
 }
 
 /// Two lengths that vertical lines tie to one size (#34270): changing one of them alone is

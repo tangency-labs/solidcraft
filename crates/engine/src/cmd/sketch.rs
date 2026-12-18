@@ -4081,12 +4081,23 @@ pub(crate) fn conflict_probe(sk: &Sketch, new: &[String]) -> Vec<String> {
 /// For a value change that the sketch refuses: when the conflicting constraints `conflict`
 /// hold other driving dimensions than the changed ones (`changed`), a sentence that names their
 /// parameters and says what to do (#34270). Two lengths joined by vertical lines hold one size:
-/// changing `d1` alone is refused because `d2` already sets it. `None` when no other driving
+/// changing `d1` alone is refused because `d2` already sets it. `expr_of` gives a parameter's
+/// expression: a dimension driven by another parameter (`d1 = A`) is shown with it, as
+/// "`d1` (`A`)", since that is the name the person changed. `None` when no other driving
 /// dimension takes part, or a changed one has no parameter to name.
-pub(crate) fn dimensions_holding(sk: &Sketch, changed: &[String], conflict: &[String]) -> Option<String> {
-    let param = |c: &solidcraft_sketch::Constraint| c.param.as_deref().filter(|_| !c.driven).map(|p| format!("`{p}`"));
-    let mut own: Vec<String> = Vec::new();
-    let mut others: Vec<String> = Vec::new();
+pub(crate) fn dimensions_holding(sk: &Sketch, changed: &[String], conflict: &[String], expr_of: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    let is_name = |e: &str| e.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_') && e.chars().all(|c| c.is_alphanumeric() || c == '_');
+    // (the dimension's own parameter, the label the message shows)
+    let param = |c: &solidcraft_sketch::Constraint| {
+        let p = c.param.as_deref().filter(|_| !c.driven)?;
+        let label = match expr_of(p).map(|e| e.trim().to_string()) {
+            Some(e) if e != p && is_name(&e) => format!("`{p}` (`{e}`)"),
+            _ => format!("`{p}`"),
+        };
+        Some((format!("`{p}`"), label))
+    };
+    let mut own: Vec<(String, String)> = Vec::new();
+    let mut others: Vec<(String, String)> = Vec::new();
     for c in &sk.constraints {
         let Some(p) = param(c) else { continue };
         let list = if changed.contains(&c.id) {
@@ -4103,13 +4114,16 @@ pub(crate) fn dimensions_holding(sk: &Sketch, changed: &[String], conflict: &[St
     if own.is_empty() || others.is_empty() {
         return None;
     }
-    let and = |names: &[String]| match names.split_last() {
-        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
-        _ => names.concat(),
+    let and = |names: &[(String, String)]| {
+        let labels: Vec<&str> = names.iter().map(|(_, l)| l.as_str()).collect();
+        match labels.split_last() {
+            Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+            _ => labels.concat(),
+        }
     };
     let (is, them) = if own.len() == 1 { ("is", "it") } else { ("are", "them") };
     let keep_equal = match (own.as_slice(), others.as_slice()) {
-        ([a], [b]) => format!(" (set {b} to the expression {a} to keep {them} equal)"),
+        ([(a, _)], [(b, _)]) => format!(" (set {b} to the expression {a} to keep {them} equal)"),
         _ => String::new(),
     };
     Some(format!(
