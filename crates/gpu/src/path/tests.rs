@@ -8233,7 +8233,7 @@ fn eight_k_x2_maximum_controls_use_bounded_pages_without_allocating_images() {
         let limits = device_limits(hardware).unwrap();
         for adaptive_photons in [false, true] {
             let options = maximum_paged_image_options(adaptive_photons);
-            let admitted = admission_with_device_limits(&scene, &image, options, &limits).unwrap();
+            let admitted = admission_with_device_limits(&scene, &image, options, &limits, &[image.camera.target]).unwrap();
             let trace = trace_request(&image, options).unwrap();
             admit_device_resources(&scene, &trace, options, &admitted, &limits).unwrap();
             let pages = image_pages::Layout::new(trace.width, trace.height, options, 0, &limits).unwrap();
@@ -8763,6 +8763,61 @@ fn far_off_centre_orthographic_zoom_renders_like_the_camera_target_frame() {
     wide.camera.target += Vec3::new(500.0, 0.0, 0.0);
     let task = Task::new(executor.context.clone(), scene, wide, options, CancelToken::default()).unwrap();
     assert!(task.scene_cache_hit && task.origin == centre);
+}
+
+/// A 0.001 mm thin glass sheet at x = 100 m and an opaque sphere at x = -100 m, seen at 1 mm pixels:
+/// the camera is close enough to the scene centre for the centre to be kept, but there an f32 position
+/// moves in steps of 0.0078 mm and the sheet collapses to a line, which the glass certificate refuses.
+/// Main rebased on the camera target and rendered it; the job retries in that frame and renders it too.
+#[test]
+fn sub_micron_glass_far_from_the_scene_centre_renders_in_the_camera_target_frame() {
+    let Some(executor) = executor() else { return };
+    let target = Vec3::new(100_000.0, 0.0, 0.0);
+    let mut glass = glass_slab(true).meshes.remove(0);
+    glass.name = "original far thin sheet".into();
+    for point in &mut Arc::make_mut(&mut glass.mesh).positions {
+        *point = target + Vec3::new(point.x * 0.00005, point.y * 0.00005, 0.0);
+    }
+    let unit = sphere(white());
+    let mut opaque = unit.meshes[0].clone();
+    opaque.name = "original far opaque sphere".into();
+    for point in &mut Arc::make_mut(&mut opaque.mesh).positions {
+        *point += Vec3::new(-100_000.0, 0.0, 0.0);
+    }
+    let bounds = glass.mesh.bounds().union(&opaque.mesh.bounds());
+    let scene = ProductScene { meshes: vec![opaque, glass], bounds };
+    let mut image = request(16);
+    image.camera.fov = 0.0;
+    image.camera.distance = 20.0; // half height 8 mm over 16 rows: 1 mm pixels
+    image.camera.target = target;
+    let options = JobOptions { samples: 1, max_depth: 3, seed: 7, ..Default::default() };
+    let token = CancelToken::default();
+
+    // The preferred frame is the scene centre, and the scene cannot be prepared there.
+    let origins = scene::rebase_origins(&scene, target, traced_pixel_mm(&image, options), &scene::MeshMemo::default());
+    assert_eq!(origins.len(), 2, "the centre must be kept at 1 mm pixels: {origins:?}");
+    assert_eq!(origins[1], target);
+    let Err(error) = scene::flatten_with_media(&scene, origins[0], &token, options.nested_media) else {
+        panic!("the centred frame must refuse the sheet");
+    };
+    assert!(error.message.contains("collapses"), "{error}");
+    assert!(scene::flatten_with_media(&scene, target, &token, options.nested_media).is_ok());
+
+    executor.admit(&scene, &image, options).unwrap();
+    executor.validate_prepared(&scene, &image, options, &token).unwrap();
+    let mut task = Task::new(executor.context.clone(), scene.clone(), image.clone(), options, token.clone()).unwrap();
+    assert_eq!(task.origin, target, "the job must rebase on the camera target, as main did");
+    assert!(task.scene_cache_hit, "the job must reuse what validate_prepared built in the same frame");
+    task.complete_sample().unwrap();
+    assert!(task.read_linear().unwrap().iter().flatten().all(|value| value.is_finite()));
+    // A restart over the same scene goes straight to the camera target: the refused centre is not
+    // prepared again, so it cannot evict the scene prepared around the target.
+    let task = Task::new(executor.context.clone(), scene.clone(), image.clone(), options, token.clone()).unwrap();
+    assert!(task.origin == target && task.scene_cache_hit);
+    let mut pan = image;
+    pan.camera.target += Vec3::new(0.0002, 0.0, 0.0);
+    let task = Task::new(executor.context.clone(), scene, pan.clone(), options, token).unwrap();
+    assert_eq!(task.origin, pan.camera.target);
 }
 
 #[test]

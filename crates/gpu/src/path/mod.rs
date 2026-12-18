@@ -246,6 +246,10 @@ struct Context {
     resource_cache: Arc<std::sync::Mutex<ResourceCache>>,
     // Digests and vertex boxes of the meshes seen by this device, keyed by `Arc<Mesh>` identity.
     mesh_memo: scene::MeshMemo,
+    // The last preferred frame (scene key and texture key, both carrying its origin) whose
+    // preparation was refused, so a restart over the same scene goes straight to the camera
+    // target instead of failing in the centre again (see `Context::make_resident_in_frame`).
+    refused_frame: std::sync::Mutex<Option<FrameKey>>,
     // Test-only: these oracles build rays or points by hand in the camera.target frame.
     #[cfg(test)]
     rebase_on_camera_target: AtomicBool,
@@ -255,6 +259,9 @@ struct Context {
     // The film and denoiser buffers of the last finished job, for the next one of the same shape.
     film_pool: std::sync::Mutex<FilmPool>,
 }
+
+/// A prepared frame: the scene key and the texture key, both carrying the rebase origin.
+type FrameKey = (scene::PreparedKey, Option<[u8; 32]>);
 
 /// Retained GPU film storage is bounded: a job whose buffers exceed this many bytes in total
 /// leaves nothing behind, so a one-off large image never pins its working set.
@@ -405,21 +412,69 @@ impl Context {
             self.clear_scene_cache();
         }
     }
-    /// The origin geometry is uploaded relative to (see `scene::rebase_origin`) and the key of the
-    /// scene prepared around it.
-    fn identify(
-        &self,
-        scene: &ProductScene,
-        camera_target: Vec3,
-        pixel_mm: f64,
-        nested_media: bool,
-        cancel: &CancelToken,
-    ) -> Result<(Vec3, scene::PreparedKey)> {
+    /// The origins this job may rebase on, in the order they are tried (see `scene::rebase_origins`).
+    fn rebase_origins(&self, scene: &ProductScene, camera_target: Vec3, pixel_mm: f64) -> Vec<Vec3> {
         #[cfg(test)]
         if self.rebase_on_camera_target.load(Ordering::Relaxed) {
-            return Ok((camera_target, scene::PreparedKey::with_memo(scene, camera_target, nested_media, cancel, &self.mesh_memo)?));
+            return vec![camera_target];
         }
-        scene::PreparedKey::identify(scene, camera_target, pixel_mm, nested_media, cancel, &self.mesh_memo)
+        scene::rebase_origins(scene, camera_target, pixel_mm, &self.mesh_memo)
+    }
+    /// Pick the frame and make everything the job reads resident in it (see `make_resident`).
+    /// The origins of `rebase_origins` are tried in order and the first whose origin checks,
+    /// preparation and punctual certificates all pass is used: the scene centre (or its grid
+    /// point) when the scene can be prepared there, otherwise the camera target, the frame every
+    /// job used before. Only the last frame's refusal is returned. Admission, `validate_prepared`
+    /// and `Task::new` all go through the same order, so they agree on the frame. The origin used
+    /// is part of both cache keys, so what was prepared in one frame never serves the other.
+    fn make_resident_in_frame(
+        &self,
+        scene: &ProductScene,
+        request: &ImageRequest,
+        options: JobOptions,
+        pixel_mm: f64,
+        cancel: &CancelToken,
+    ) -> Result<(Vec3, Resident)> {
+        let origins = self.rebase_origins(scene, request.camera.target, pixel_mm);
+        for (index, origin) in origins.iter().copied().enumerate() {
+            let fallback = index + 1 < origins.len();
+            match self.make_resident_at(scene, request, options, origin, fallback, cancel) {
+                Ok(Some(resident)) => return Ok((origin, resident)),
+                Ok(None) => {}
+                Err(error) if fallback && frame_dependent(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(gpu("no rebase origin left to prepare the scene in"))
+    }
+    /// One frame of `make_resident_in_frame`. `None` when `fallback` (another frame follows) and
+    /// this frame was already refused for the same scene and textures.
+    fn make_resident_at(
+        &self,
+        scene: &ProductScene,
+        request: &ImageRequest,
+        options: JobOptions,
+        origin: Vec3,
+        fallback: bool,
+        cancel: &CancelToken,
+    ) -> Result<Option<Resident>> {
+        check_origin(options, origin)?;
+        let key = scene::PreparedKey::with_memo(scene, origin, options.nested_media, cancel, &self.mesh_memo)?;
+        let frame = (key, request.textures.as_deref().map(|resources| textures::cache_key(resources, scene.meshes.len(), origin)));
+        if fallback && *self.refused_frame.lock().unwrap_or_else(std::sync::PoisonError::into_inner) == Some(frame) {
+            return Ok(None);
+        }
+        let attempt = self.make_resident(scene, request, options, origin, key, cancel).and_then(|resident| {
+            photons::validate_punctual_origins(scene, origin, options, resident.scene.epsilon, cancel)?;
+            Ok(resident)
+        });
+        if let Err(error) = &attempt
+            && fallback
+            && frame_dependent(error)
+        {
+            *self.refused_frame.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(frame);
+        }
+        attempt.map(Some)
     }
     fn lookup_textures(&self, key: &[u8; 32]) -> Option<wgpu::Buffer> {
         if !self.healthy.load(Ordering::Acquire) {
@@ -749,6 +804,7 @@ impl Executor {
             film_pool: Default::default(),
             resource_cache,
             mesh_memo: scene::MeshMemo::default(),
+            refused_frame: std::sync::Mutex::new(None),
             #[cfg(test)]
             rebase_on_camera_target: AtomicBool::new(false),
             scene_pipelines: std::array::from_fn(|_| std::sync::OnceLock::new()),
@@ -942,7 +998,7 @@ fn use_opaque_pipeline(scene: &ProductScene, options: JobOptions) -> bool {
 }
 
 /// World size (mm) of one traced pixel at the camera target, `NAN` for an image that cannot be traced:
-/// what decides whether the rebase origin must follow the camera (see `scene::rebase_origin`).
+/// what decides whether the rebase origin must follow the camera (see `scene::rebase_origins`).
 fn traced_pixel_mm(request: &ImageRequest, options: JobOptions) -> f64 {
     match solidcraft_render::job::supersampled_dimensions(request.width, request.height, options.supersampling) {
         Ok((_, height)) if height > 0 => 2.0 * request.camera.half_height() / f64::from(height),
@@ -961,10 +1017,36 @@ fn admission(scene: &ProductScene, request: &ImageRequest, options: JobOptions) 
     let mut limits = wgpu::Limits::downlevel_defaults();
     limits.max_storage_buffer_binding_size = image_pages::TARGET_BUFFER_BYTES;
     limits.max_buffer_size = image_pages::TARGET_BUFFER_BYTES;
-    admission_with_device_limits(scene, request, options, &limits)
+    let origins = scene::rebase_origins(scene, request.camera.target, traced_pixel_mm(request, options), &scene::MeshMemo::default());
+    admission_with_device_limits(scene, request, options, &limits, &origins)
 }
 
-fn admission_with_device_limits(scene: &ProductScene, request: &ImageRequest, options: JobOptions, limits: &wgpu::Limits) -> Result<Admission> {
+/// The checks that read only the rebase origin: punctual lights, aging layers and the volume box
+/// must each be representable relative to it.
+fn check_origin(options: JobOptions, origin: Vec3) -> Result<()> {
+    validate_punctual_origin(options, origin)?;
+    options.aging.gpu_layers([origin.x, origin.y, origin.z])?;
+    if let Some(volume) = options.volume.filter(|volume| volume.active()) {
+        volume.relative_bounds([origin.x, origin.y, origin.z])?;
+    }
+    Ok(())
+}
+
+/// A refusal that another rebase origin may not repeat: the scene, a volume, a light or a texture
+/// frame does not fit f32 around this one. Cancellation and device failures end the job.
+fn frame_dependent(error: &JobError) -> bool {
+    matches!(error.code, ErrorCode::InvalidScene | ErrorCode::InvalidRequest | ErrorCode::LimitExceeded)
+}
+
+/// `origins` are the frames the job may rebase on, in order (see `Context::rebase_origins`): the
+/// origin checks must pass in one of them, as `Context::make_resident_in_frame` will require.
+fn admission_with_device_limits(
+    scene: &ProductScene,
+    request: &ImageRequest,
+    options: JobOptions,
+    limits: &wgpu::Limits,
+    origins: &[Vec3],
+) -> Result<Admission> {
     if request.integrator != solidcraft_render::job::Integrator::Raster || request.raytrace.is_some() {
         return Err(JobError::new(ErrorCode::InvalidRequest, "GPU path rendering does not accept CPU raytrace options"));
     }
@@ -980,13 +1062,20 @@ fn admission_with_device_limits(scene: &ProductScene, request: &ImageRequest, op
         return Err(JobError::new(ErrorCode::InvalidRequest, "studio weights require implicit studio lighting"));
     }
     options.aging.validate_scene(scene)?;
-    // The same origin the job rebases its geometry on (see scene::rebase_origin).
-    let origin = scene::rebase_origin(scene, request.camera.target, traced_pixel_mm(output, options));
+    // The same frames, in the same order, as the job (see Context::make_resident_in_frame): refused
+    // only when the last one, the camera target, is refused too.
+    let mut framed: Result<()> = Err(gpu("no rebase origin to admit the scene in"));
+    for origin in origins {
+        framed = check_origin(options, *origin);
+        if framed.is_ok() {
+            break;
+        }
+    }
+    framed?;
     if options.finishing.photographic.active() && request.transparent_background {
         return Err(JobError::new(ErrorCode::InvalidRequest, "photographic effects require opaque output; choose it explicitly"));
     }
-    if let Some(volume) = options.volume.filter(|v| v.active()) {
-        volume.relative_bounds([origin.x, origin.y, origin.z])?;
+    if options.volume.is_some_and(|v| v.active()) {
         if options.lighting.is_none() && request.environment.is_none() {
             return Err(JobError::new(ErrorCode::InvalidRequest, "volume transport requires explicit studio lighting or an HDR/sky environment"));
         }
@@ -1016,7 +1105,6 @@ fn admission_with_device_limits(scene: &ProductScene, request: &ImageRequest, op
         ));
     }
     let camera = request.camera;
-    validate_punctual_origin(options, origin)?;
     if options.lens.is_some_and(|lens| lens.aperture_radius_mm > 0.0)
         && (camera.distance < 1e-6 || !(1e-6..=1e6).contains(&(camera.half_height() / camera.distance)) || camera.fov == 0.0)
     {
@@ -1280,7 +1368,8 @@ impl ImageExecutor for Executor {
     }
     fn admit(&self, scene: &ProductScene, request: &ImageRequest, options: JobOptions) -> Result<Admission> {
         self.context.ensure_available()?;
-        let a = admission_with_device_limits(scene, request, options, &self.context.device.limits())?;
+        let origins = self.context.rebase_origins(scene, request.camera.target, traced_pixel_mm(request, options));
+        let a = admission_with_device_limits(scene, request, options, &self.context.device.limits(), &origins)?;
         let trace = trace_request(request, options)?;
         let request = &trace;
         admit_device_resources(scene, request, options, &a, &self.context.device.limits())?;
@@ -1289,21 +1378,15 @@ impl ImageExecutor for Executor {
     fn validate_prepared(&self, scene: &ProductScene, request: &ImageRequest, options: JobOptions, cancel: &CancelToken) -> Result<()> {
         self.context.ensure_available()?;
         cancel.check()?;
-        let (origin, key) = self.context.identify(scene, request.camera.target, traced_pixel_mm(request, options), options.nested_media, cancel)?;
-        validate_punctual_origin(options, origin)?;
-        options.aging.gpu_layers([origin.x, origin.y, origin.z])?;
-        if let Some(volume) = options.volume.filter(|volume| volume.active()) {
-            volume.relative_bounds([origin.x, origin.y, origin.z])?;
-        }
         if let Some(resources) = &request.textures {
             resources.validate_scene(scene)?;
         }
         // Reuse the production conversions and certificates, including retained-f32
-        // contacts, exact medium containment, map decoding and environment PDFs. What
-        // this builds is kept in the device caches (a few single-entry buffers, no host
-        // memory), so the job that follows reuses it instead of preparing it a second time.
-        let resident = self.context.make_resident(scene, request, options, origin, key, cancel)?;
-        photons::validate_punctual_origins(scene, origin, options, resident.scene.epsilon, cancel)?;
+        // contacts, exact medium containment, map decoding and environment PDFs, in the
+        // frame the job will use. What this builds is kept in the device caches (a few
+        // single-entry buffers, no host memory), so the job that follows reuses it instead
+        // of preparing it a second time.
+        let (_, resident) = self.context.make_resident_in_frame(scene, request, options, traced_pixel_mm(request, options), cancel)?;
         photons::source_distribution(
             options,
             request,
@@ -1500,9 +1583,13 @@ impl Task {
             adaptive: options.adaptive.is_some(),
         };
         let mut lease = context.lease_film(film_shape);
-        let (origin, cache_key) =
-            context.identify(&scene, request.camera.target, traced_pixel_mm(&output_request, options), options.nested_media, &cancel)?;
-        validate_punctual_origin(options, origin)?;
+        if let Some(resources) = &request.textures {
+            resources.validate_scene(&scene)?;
+        }
+        // Geometry, BVH, textures and environment, in the frame the job rebases on: cached on the
+        // device by content identity, so a restart (a camera move, or the job that follows its own
+        // validation) uploads nothing.
+        let (origin, resident) = context.make_resident_in_frame(&scene, &request, options, traced_pixel_mm(&output_request, options), &cancel)?;
         let aging = options.aging.gpu_layers([origin.x, origin.y, origin.z])?;
         let mut volume = if let Some(v) = options.volume.filter(|v| v.active()) {
             let bounds = v.relative_bounds([origin.x, origin.y, origin.z])?;
@@ -1514,19 +1601,12 @@ impl Task {
         } else {
             [[0.0; 4]; 3]
         };
-        if let Some(resources) = &request.textures {
-            resources.validate_scene(&scene)?;
-        }
-        // Geometry, BVH, textures and environment: cached on the device by content identity, so
-        // a restart (a camera move, or the job that follows its own validation) uploads nothing.
-        let resident = context.make_resident(&scene, &request, options, origin, cache_key, &cancel)?;
         request.textures = None; // GPU upload owns decoded pixels; release captured source bytes.
         let PreparedScene { active_glass_model, epsilon, root_node, photon_guide, photon_bounds, .. } = resident.scene;
         let flakes = resident.scene.flakes.clone();
         // This uniform lane was spare. Keep the material offset mask that the
         // mapped opaque shader has qualified on RADV.
         volume[2][3] = if active_glass_model { 1.0 } else { 0.0 };
-        photons::validate_punctual_origins(&scene, origin, options, epsilon, &cancel)?;
         let bvh_ms = resident.bvh_ms;
         let source_distribution =
             photons::source_distribution(options, &request, &root_node, photon_guide, environment_power(&request, resident.environment_integral))?;
