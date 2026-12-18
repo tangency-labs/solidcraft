@@ -5623,10 +5623,12 @@ struct Tail {
     rest: DesignRest,
     context: u64,
     /// The parameter values the features were evaluated with: the context leaves them out, as
-    /// each feature's fingerprint reads the ones it uses. Each must be the same now; a feature
-    /// added after them adds its own (a feature's dimensions are parameters too), which none of
-    /// the features before it can have read, since none of them failed.
+    /// each feature's fingerprint reads the ones it uses ([`param_names`]).
     vals: Arc<BTreeMap<String, Value>>,
+    /// Every name the features read ([`param_names`]): each must have the same value now, or be
+    /// as undefined as it was, since a fingerprint hashes the value of each (or its absence). A
+    /// name none of them reads, such as the dimensions of a feature added after them, may come.
+    names_read: std::collections::BTreeSet<String>,
     certify: u64,
     imports: Option<u64>,
     /// Each result's feature, fingerprint and state, as this evaluation left them.
@@ -5657,14 +5659,15 @@ impl Tail {
     ) -> bool {
         let n = self.features.len();
         imports.is_some()
-            && (Arc::ptr_eq(&self.vals, vals) || self.vals.iter().all(|(name, value)| vals.get(name) == Some(value)))
+            && (Arc::ptr_eq(&self.vals, vals) || self.names_read.iter().all(|name| self.vals.get(name) == vals.get(name)))
             && self.imports == imports
             && self.context == context
             && self.certify == certify
             && results.len() == n
             && doc.marker.is_none_or(|m| m >= doc.features.len())
             && doc.features.get(..n).is_some_and(|start| start == self.features.as_slice())
-            && !doc.features.iter().skip(n).any(|f| f.kind.is_construction())
+            && appended_alone(doc, n)
+            && (doc.text_params.is_empty() || (doc.features.len() == n && Arc::ptr_eq(&self.vals, vals)))
             && self.rest.is_of(doc)
             && results.iter().zip(&self.results).all(|(r, (id, fp, state))| {
                 r.id == *id
@@ -5676,6 +5679,48 @@ impl Tail {
                     && !(r.unretried && !fast_only)
             })
     }
+}
+
+/// Whether the features of `doc` from `n` on are ones no feature before them reads (#27041), so
+/// the results before them stand: a new body made alone (a box, cylinder, sphere, torus or cone
+/// with no reference to the model) or an in-place Move by translation or about a fixed axis. Any
+/// other feature can reach back: a construction is read by name across the design, a Rotate
+/// Member turns its frame member, a Transform Face can rename the pieces of an earlier legacy
+/// split, a Cut on a placed Mirror's copy makes the Mirror build it, and a Mirror or Pattern
+/// changes the Moves before it. A Move also builds on its bodies, so it is taken only when no
+/// Mirror, Pattern, split or frame member comes before it.
+fn appended_alone(doc: &Document, n: usize) -> bool {
+    let mut moves = false;
+    for f in doc.features.iter().skip(n) {
+        let alone = match &f.kind {
+            FeatureKind::Box { operation, .. } | FeatureKind::Sphere { operation, .. } | FeatureKind::Torus { operation, .. } => {
+                *operation == crate::Operation::NewBody
+            }
+            FeatureKind::Cylinder { operation, references, .. } | FeatureKind::Cone { operation, references, .. } => {
+                *operation == crate::Operation::NewBody && references.is_empty()
+            }
+            FeatureKind::Move { copy: false, rotate_about: None, carry, leave, .. } if carry.is_empty() && leave.is_empty() => {
+                moves = true;
+                true
+            }
+            _ => false,
+        };
+        if !alone {
+            return false;
+        }
+    }
+    !moves
+        || !doc.features.iter().take(n).any(|f| {
+            matches!(
+                f.kind,
+                FeatureKind::Mirror { .. }
+                    | FeatureKind::Pattern { .. }
+                    | FeatureKind::Split { .. }
+                    | FeatureKind::SplitFace { .. }
+                    | FeatureKind::FrameMember { .. }
+                    | FeatureKind::FrameMemberTurn { .. }
+            )
+        })
 }
 
 /// The parts of a design other than its features and parameters that the evaluation reads
@@ -5697,6 +5742,7 @@ struct DesignRest {
     canvases: Vec<crate::canvas::Canvas>,
     body_components: BTreeMap<String, u64>,
     body_offsets: BTreeMap<String, crate::Mat>,
+    text_params: Vec<crate::text_params::TextParam>,
 }
 
 impl DesignRest {
@@ -5716,6 +5762,7 @@ impl DesignRest {
             canvases: doc.canvases.clone(),
             body_components: doc.body_components.clone(),
             body_offsets: doc.body_offsets.clone(),
+            text_params: doc.text_params.clone(),
         }
     }
 
@@ -5734,6 +5781,7 @@ impl DesignRest {
             && self.canvases == doc.canvases
             && self.body_components == doc.body_components
             && self.body_offsets == doc.body_offsets
+            && self.text_params == doc.text_params
     }
 }
 
@@ -11345,6 +11393,7 @@ impl Model {
                 && t.fits(doc, (base_ctx, &base_vals, certify, imports_key), &self.results, self.preview == PreviewRigor::FastOnly)
         });
         let mut tail_features = Vec::new();
+        let mut names_read = None;
         // A tail shared with a copy of this model is left to it: this evaluation walks the design.
         if let Some(t) = tail.and_then(|t| Arc::try_unwrap(t).ok()) {
             start = t.features.len();
@@ -11356,6 +11405,7 @@ impl Model {
             before_states = t.before_states;
             out.extend(self.results.iter().cloned());
             tail_features = t.features;
+            names_read = Some(t.names_read);
             // Debug builds walk the start again for its fingerprints: each must be the one its
             // result holds, or the resume skipped a change.
             if cfg!(debug_assertions) {
@@ -12448,9 +12498,14 @@ impl Model {
             // The features of the start resumed after are kept; only the ones after are copied.
             let mut features = tail_features;
             features.truncate(resumed_at);
+            let mut names_read = names_read.unwrap_or_default();
+            for f in doc.features.iter().skip(features.len()) {
+                names_read.extend(param_names(f));
+            }
             features.extend(doc.features.iter().skip(features.len()).cloned());
             Arc::new(Tail {
                 features,
+                names_read,
                 rest: DesignRest::of(doc),
                 context: base_ctx,
                 vals: base_vals.clone(),

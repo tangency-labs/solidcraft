@@ -19445,3 +19445,58 @@ fn a_feature_added_after_an_unchanged_design_walks_that_feature_alone() {
     assert_eq!(model.last_walked, 11, "a construction added walks the design");
     assert_as_fresh(&model, &doc, "construction plane added");
 }
+
+/// #27041: what can change an earlier result is never skipped by resuming after it. A Through
+/// All cut whose distance names `later` before it exists keeps the positive side; once `later`
+/// is defined as -5 mm the cut takes the negative side, as a fresh evaluation does, so the
+/// resume compares every name the features read, the undefined ones included, not only the
+/// values they had. A box joined to the bodies before it builds on them, so it walks the design
+/// too. On the old check (each saved value unchanged) the first case resumed with the cut on the
+/// wrong side, and the joined box walked one feature.
+#[test]
+fn a_new_value_an_earlier_feature_reads_or_a_feature_built_on_it_walks_the_design() {
+    let mut doc = Document::new("reach-back");
+    let block = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::new(0.0, -5.0, 0.0)),
+                length: "30".into(),
+                width: "20".into(),
+                height: "20".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            Some("Block"),
+        )
+        .unwrap();
+    doc.feature_mut(block).unwrap().body_names = vec!["Block".into()];
+    let mut sk = solidcraft_sketch::Sketch::new();
+    // Plane::XZ: y in [-15, -5] is z in [5, 15]; the block spans y from -5 to 15.
+    let p0 = sk.add_point(Vec2::new(5.0, -15.0), None).unwrap();
+    let p1 = sk.add_point(Vec2::new(11.0, -15.0), None).unwrap();
+    let p2 = sk.add_point(Vec2::new(11.0, -5.0), None).unwrap();
+    let p3 = sk.add_point(Vec2::new(5.0, -5.0), None).unwrap();
+    for (a, b) in [(p0, p1), (p1, p2), (p2, p3), (p3, p0)] {
+        sk.add_curve(solidcraft_sketch::CurveKind::Line { a, b }, None).unwrap();
+    }
+    let sketch = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XZ".into() }, sketch: sk }, Some("Sk")).unwrap();
+    let extent: Extent = serde_json::from_value(serde_json::json!({"distance": "later", "direction": "positive", "through_all": true})).unwrap();
+    doc.add_feature(
+        FeatureKind::Extrude { sketch: SketchId(sketch), profiles: ProfileSel::All, extent, operation: Operation::Cut, targets: vec![], thin: None },
+        Some("Cut"),
+    )
+    .unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "the cut with `later` undefined builds");
+    doc.set_param("later", "-5 mm", None, None).unwrap();
+    model.evaluate(&doc);
+    assert_eq!(model.last_walked, 3, "`later` now has a value the cut reads: the design is walked");
+    assert_as_fresh(&model, &doc, "`later` defined");
+    let joined = serde_json::json!({"type": "box", "corner": [25.0, 0.0, 0.0], "length": "10", "width": "10", "height": "10", "operation": "join"});
+    doc.add_feature(serde_json::from_value(joined).unwrap(), None).unwrap();
+    model.evaluate(&doc);
+    assert_eq!(model.last_walked, 4, "a box joined to the block builds on it: the design is walked");
+    assert_as_fresh(&model, &doc, "joined box added");
+}
