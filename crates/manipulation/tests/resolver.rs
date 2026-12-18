@@ -473,8 +473,8 @@ mod conformance {
                 }
                 Route::ExactOnly(_) => {
                     let live = |key, value| {
-                        let _ = field(view, key);
-                        intent(key, Act::Set(value), Phase::Live)
+                        let revision = field(view, key).revision;
+                        intent(key, Act::SetAt { revision, value }, Phase::Live)
                     };
                     let phase = if cancel { Phase::Cancel } else { Phase::Commit };
                     match self {
@@ -661,4 +661,20 @@ fn dial_steps_snap_absolute_values_through_a_revolution_and_reverse() {
     }
     let mut wrapped = turn(TurnDomain::Orientation, 0., Sample::Point(X));
     assert_eq!(wrapped.resolve_sweep(Sample::Point(Y), step), Err(InvalidOperation));
+}
+
+#[test]
+fn dial_restores_an_off_grid_start_but_commits_a_full_revolution() {
+    let initial = 12f64.to_radians();
+    let mut dial = turn(TurnDomain::Accumulated, initial, Sample::Point(X));
+    let step = Snap::Step(5f64.to_radians());
+    for point in [Y, [-1., 0., 0.], Y] {
+        dial.resolve_dial(Sample::Point(point), step).unwrap();
+    }
+    assert_eq!(dial.resolve_dial(Sample::Point(X), step), Ok(Candidate::Turn(initial)));
+    for point in [Y, [-1., 0., 0.], [0., -1., 0.]] {
+        dial.resolve_dial(Sample::Point(point), step).unwrap();
+    }
+    let Candidate::Turn(value) = dial.resolve_dial(Sample::Point(X), step).unwrap() else { panic!() };
+    close(value, 370f64.to_radians());
 }

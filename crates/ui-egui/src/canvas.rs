@@ -1276,15 +1276,9 @@ fn offset_plane_quad(proj: &Proj, c: Vec3, n: Vec3, h: f64) -> Option<Vec<Pos2>>
     [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].iter().map(|(a, b)| proj.to_screen(c + u * (a * h) + v * (b * h))).collect()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog, base: Vec3, bs: Pos2, dir: Option<Vec3>) {
-    let t = Tokens::get();
-    let to_span = dir.and_then(|n| {
-        let plane = cad_values::Plane::from_normal(base, n)?;
-        reference_height(app, d, ObjectEnd::To, &plane, base)
-    });
-    let all_on = matches!(d.kind, Kind::Extrude { all: true, .. });
-    let all_span = if all_on {
+/// Keep the Through All taper and its legacy distance arrow on the same side and reach.
+fn through_all_span(app: &SolveApp, d: &Dialog, base: Vec3, dir: Option<Vec3>) -> Option<f64> {
+    if matches!(d.kind, Kind::Extrude { all: true, .. }) {
         dir.and_then(|n| {
             let state = crate::open_meshing::session_world(&app.session);
             let plane = match d.inputs.first()?.items.first()? {
@@ -1312,7 +1306,18 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         })
     } else {
         None
-    };
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog, base: Vec3, bs: Pos2, dir: Option<Vec3>) {
+    let t = Tokens::get();
+    let to_span = dir.and_then(|n| {
+        let plane = cad_values::Plane::from_normal(base, n)?;
+        reference_height(app, d, ObjectEnd::To, &plane, base)
+    });
+    let all_on = matches!(d.kind, Kind::Extrude { all: true, .. });
+    let all_span = through_all_span(app, d, base, dir);
     let sign = match (to_span, &d.kind) {
         (Some(span), _) => {
             if span < 0.0 {

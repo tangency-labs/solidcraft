@@ -236,7 +236,7 @@ impl<D: Clone> EditSession<D> {
                             return Err(Rejection::Invalid);
                         }
                         self.start(host, Source::Spatial { operation, capture, sequence: 0 });
-                        return Ok(Outcome::default());
+                        return Ok(wake());
                     }
                     Edit::Cancel { capture } => {
                         if !matches!(&self.active, Some(Active { source: Source::Spatial { capture: current, .. }, .. }) if *current == capture) {
@@ -266,7 +266,10 @@ impl<D: Clone> EditSession<D> {
                     }
                 }
             }
-            Act::Set(value) => {
+            Act::SetAt { revision, value } => {
+                if *revision != self.attempt_revision() {
+                    return Err(stale());
+                }
                 if let Some(active) = &self.active
                     && !matches!(&active.source, Source::Exact(field) if *field == intent.node)
                 {
@@ -323,7 +326,10 @@ impl<D: Clone> EditSession<D> {
             }
             Act::Activate if intent.phase == Phase::Commit && intent.node == accept => Phase::Commit,
             Act::Activate if intent.phase == Phase::Commit => return Err(stale()),
-            Act::Set(value) => {
+            Act::SetAt { revision, value } => {
+                if *revision != self.attempt_revision() {
+                    return Err(stale());
+                }
                 let index = fields.iter().position(|field| field == &intent.node).ok_or(Rejection::Invalid)?;
                 // A field's stable ID cannot identify which pair to cancel.
                 if intent.phase == Phase::Cancel {

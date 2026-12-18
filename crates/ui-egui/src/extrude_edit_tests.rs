@@ -100,13 +100,26 @@ fn viewport_extrude_depth_matches_set_rolls_back_expressions_and_makes_one_undo(
     let instance = edit::open(&mut h.app, &canvas).unwrap();
     let field = Slot::Distance.field(false).unwrap();
     let sink = edit::sink(&h.app);
-    sink.post(Intent { node: field.clone(), instance, phase: Phase::Live, act: Act::Set(ValueData::Length(18.0)) }).unwrap();
+    sink.post(Intent {
+        node: field.clone(),
+        instance,
+        phase: Phase::Live,
+        act: Act::SetAt { revision: edit::revision(&h.app), value: ValueData::Length(18.0) },
+    })
+    .unwrap();
     edit::flush(&mut h.app, None).unwrap();
     edit::cancel(&mut h.app);
     assert_eq!(commands(&h), original);
     let next = depth_canvas(&h);
     let instance = edit::open(&mut h.app, &next).unwrap();
-    edit::sink(&h.app).post(Intent { node: field, instance, phase: Phase::Commit, act: Act::Set(ValueData::Length(18.0)) }).unwrap();
+    edit::sink(&h.app)
+        .post(Intent {
+            node: field,
+            instance,
+            phase: Phase::Commit,
+            act: Act::SetAt { revision: edit::revision(&h.app), value: ValueData::Length(18.0) },
+        })
+        .unwrap();
     edit::flush(&mut h.app, None).unwrap();
     h.frames(2);
     assert_eq!(commands(&h), dragged);
@@ -148,8 +161,10 @@ fn viewport_extrude_taper_keeps_the_linked_end_and_rejects_wrong_units() {
     .unwrap();
     let instance = edit::open(&mut h.app, &node).unwrap();
     let sink = edit::sink(&h.app);
+    let revision = edit::revision(&h.app);
     let set = |slot: Slot, value| {
-        sink.post(Intent { node: slot.field(false).unwrap(), instance: instance.clone(), phase: Phase::Commit, act: Act::Set(value) }).unwrap()
+        sink.post(Intent { node: slot.field(false).unwrap(), instance: instance.clone(), phase: Phase::Commit, act: Act::SetAt { revision, value } })
+            .unwrap()
     };
     set(Slot::Taper2, ValueData::Angle(0.1));
     assert!(edit::flush(&mut h.app, None).is_err());
@@ -176,7 +191,13 @@ fn viewport_extrude_rejects_late_updates_after_a_mode_change() {
     let canvas = depth_canvas(&h);
     let instance = edit::open(&mut h.app, &canvas).unwrap();
     let sink = edit::sink(&h.app);
-    sink.post(Intent { node: Slot::Distance.field(false).unwrap(), instance, phase: Phase::Commit, act: Act::Set(ValueData::Length(18.0)) }).unwrap();
+    sink.post(Intent {
+        node: Slot::Distance.field(false).unwrap(),
+        instance,
+        phase: Phase::Commit,
+        act: Act::SetAt { revision: edit::revision(&h.app), value: ValueData::Length(18.0) },
+    })
+    .unwrap();
     let Kind::Extrude { direction, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("expected Extrude") };
     *direction = 1;
     assert!(edit::flush(&mut h.app, None).is_err());
@@ -3658,6 +3679,15 @@ fn extrude_exact_entry_keeps_secondary_and_surface_formulas_in_the_draft() {
     assert_eq!(Slot::StartOffset.source(d), Some("4 mm / 2"));
     assert_eq!(Slot::StartOffset.value(d, &h.app).unwrap(), 2.0);
     assert!((Slot::Taper2.value(d, &h.app).unwrap() + 3_f64.to_radians()).abs() < 1e-12);
+    submit(&mut h, Slot::Taper2, "0 deg").unwrap();
+    assert_eq!(Slot::Taper2.source(h.app.dialog.as_ref().unwrap()), Some("0 deg"));
+    submit(&mut h, Slot::Taper2, "  ").unwrap();
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(Slot::Taper2.source(d), Some(""));
+    assert_eq!(Slot::Taper2.value(d, &h.app), Slot::Taper.value(d, &h.app));
+    assert!(crate::extrude_session::preview(&h.app).is_some());
+    let (set, _) = extrude_projected_fields(&h);
+    assert!(set.driver(&Slot::Taper2.field(false).unwrap(), solidcraft_ui_intent::manipulation::Unit::Radians).is_none());
 
     h.app.dialog.as_mut().unwrap().kind = Kind::Surface(Surf::Extrude {
         distance: "12 mm".into(),
@@ -3677,9 +3707,8 @@ fn extrude_exact_entry_keeps_secondary_and_surface_formulas_in_the_draft() {
 
 /// Exercise placement failure with the live projection and a clip too small
 /// for even one editor. Keep the same host, field and revision throughout.
-fn tiny_offset_pane(h: &mut Harness, start: bool) {
+fn tiny_exact_pane(h: &mut Harness, mut open: Option<crate::extrude_fields::Slot>) {
     let mut controls = h.app.viewport.drag_extrude.controls.take().unwrap();
-    let mut open = start.then_some(crate::extrude_fields::Slot::StartOffset);
     let _ = h.ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
         ui.set_clip_rect(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::splat(1.)));
         controls.exact_in_test_pane(&mut h.app, ui, open.take());
@@ -3692,7 +3721,7 @@ fn offset_editor() -> Harness {
     h.app.run("parameters.add", json!({"name":"wallrise","expression":"3 mm"})).unwrap();
     let mut h = make_in(h, json!({"start_offset":"1 mm"}));
     open(&mut h);
-    tiny_offset_pane(&mut h, true);
+    tiny_exact_pane(&mut h, Some(crate::extrude_fields::Slot::StartOffset));
     h.frames(3);
     h
 }
@@ -3708,13 +3737,13 @@ fn extrude_exact_entry_completion_takes_enter_without_submitting() {
     assert!(h.widget("wallrise").is_some());
     h.step(&json!({"key":"Enter"})).unwrap();
     h.frames(2);
-    assert!(crate::canvas::extrude::editing(&h.app));
+    assert!(crate::canvas::extrude::editing(&h.app, h.app.dialog.as_ref().unwrap()));
     assert_eq!(Slot::StartOffset.source(h.app.dialog.as_ref().unwrap()), Some("1 mm"));
     assert_eq!(h.app.session.undo.len(), undo);
     h.step(&json!({"key":"Tab"})).unwrap();
     h.frames(2);
     assert_eq!(Slot::StartOffset.source(h.app.dialog.as_ref().unwrap()), Some("wallrise"));
-    assert!(!crate::canvas::extrude::editing(&h.app));
+    assert!(!crate::canvas::extrude::editing(&h.app, h.app.dialog.as_ref().unwrap()));
 }
 
 #[test]
@@ -3725,9 +3754,9 @@ fn extrude_exact_entry_resumes_the_stepped_draft_after_clipping() {
     h.frames(2);
     let editor = h.ctx.memory(|m| m.focused()).unwrap();
     h.step(&json!({"key":"ArrowUp"})).unwrap();
-    assert!(crate::canvas::extrude::editing(&h.app));
+    assert!(crate::canvas::extrude::editing(&h.app, h.app.dialog.as_ref().unwrap()));
     for _ in 0..3 {
-        tiny_offset_pane(&mut h, false);
+        tiny_exact_pane(&mut h, None);
         assert!(!crate::extrude_session::can_apply(&h.app, h.app.dialog.as_ref().unwrap()));
         assert_eq!(Slot::StartOffset.source(h.app.dialog.as_ref().unwrap()), Some("1 mm"));
     }
@@ -3737,7 +3766,7 @@ fn extrude_exact_entry_resumes_the_stepped_draft_after_clipping() {
     h.step(&json!({"key":"Tab"})).unwrap();
     h.frames(2);
     assert_eq!(Slot::StartOffset.source(h.app.dialog.as_ref().unwrap()), Some("3 mm"));
-    assert!(!crate::canvas::extrude::editing(&h.app));
+    assert!(!crate::canvas::extrude::editing(&h.app, h.app.dialog.as_ref().unwrap()));
 }
 
 #[test]
@@ -3745,13 +3774,108 @@ fn extrude_exact_entry_cancel_while_clipped_discards_only_the_buffer() {
     let mut h = offset_editor();
     h.step(&json!({"key":"A","cmd":true})).unwrap();
     h.step(&json!({"text":"4 mm +"})).unwrap();
-    tiny_offset_pane(&mut h, false);
-    assert!(crate::canvas::extrude::editing(&h.app));
+    tiny_exact_pane(&mut h, None);
+    assert!(crate::canvas::extrude::editing(&h.app, h.app.dialog.as_ref().unwrap()));
     assert!(crate::canvas::extrude::cancel_gesture(&mut h.app));
     h.frames(3);
     let d = h.app.dialog.as_ref().unwrap();
     assert_eq!(crate::extrude_fields::Slot::StartOffset.source(d), Some("1 mm"));
     assert!(crate::extrude_session::can_apply(&h.app, d));
+}
+
+#[test]
+fn shared_extrude_through_all_keeps_taper_without_a_distance_driver() {
+    use crate::extrude_fields::Slot;
+    let mut h = build_cut(json!({"through_all":true, "distance":"10 mm"}));
+    open(&mut h);
+    let dialog = h.app.dialog.as_ref().unwrap();
+    assert!(Slot::Distance.source(dialog).is_none());
+    assert!(crate::scenario::handle_at("arrow").is_some());
+    assert!(crate::scenario::handle_at("taper").is_some());
+    assert!(distance_and_all(&h).1);
+}
+
+#[test]
+fn shared_extrude_focus_loss_rolls_back_only_the_captured_view() {
+    let source = "6 mm + 6 mm";
+    let mut h = make(json!({"distance":source}));
+    open(&mut h);
+    let view = crate::view_windows::focused_view(&h.app);
+    hold_arrow_at(&mut h, json!({"world":[5,5,18]}));
+    crate::canvas::extrude::cancel_unfocused(&mut h.app, view);
+    assert_eq!(dialog_distance(&h), 18.);
+    crate::canvas::extrude::cancel_unfocused(&mut h.app, view.wrapping_add(1));
+    let dialog = h.app.dialog.as_ref().unwrap();
+    assert!(crate::extrude_session::can_apply(&h.app, dialog));
+    assert_eq!(crate::extrude_fields::Slot::Distance.source(dialog), Some(source));
+    let_go(&mut h);
+    assert_eq!(dialog_distance(&h), 12.);
+}
+
+#[test]
+fn shared_extrude_free_taper_keeps_the_accepted_angle_inside_the_limit() {
+    use crate::{extrude_fields as fields, extrude_fields::Slot, extrude_session as edit};
+    use solidcraft_ui_intent::manipulation::{Candidate, Capture, Edit};
+    let mut h = make(json!({"distance2":"3 mm","taper2":"0 deg"}));
+    open(&mut h);
+    let revision = edit::revision(&h.app);
+    let (lo, hi) = crate::canvas::taper_limits((5., f64::INFINITY), 5000.);
+    let limits = (lo.to_radians(), hi.to_radians());
+    let node = fields::declare_with_limits(&h.app, h.app.dialog.as_ref().unwrap(), revision, |slot| {
+        (slot == Slot::Taper2).then(|| (fields::datum([0.; 3]).unwrap(), [1., 0., 0.], Some(limits)))
+    })
+    .unwrap();
+    let instance = edit::open(&mut h.app, &node).unwrap();
+    let capture = Capture { id: 1, revision };
+    let sink = edit::sink(&h.app);
+    let angle = limits.0 + 1e-12;
+    for event in
+        [Edit::Begin { operation: Slot::Taper2.operation().unwrap(), capture }, Edit::Commit { capture, sequence: 1, value: Candidate::Turn(angle) }]
+    {
+        sink.post(event.intent(instance.clone(), node.id.clone()).unwrap()).unwrap();
+    }
+    edit::flush(&mut h.app, None).unwrap();
+    let stored = Slot::Taper2.value(h.app.dialog.as_ref().unwrap(), &h.app).unwrap();
+    assert!(stored >= limits.0 && (stored - angle).abs() < 1e-14);
+}
+
+#[test]
+fn extrude_exact_entry_keeps_a_rejected_secondary_angle_for_correction() {
+    use crate::{extrude_fields::Slot, extrude_session as edit};
+    let mut h = make(json!({"distance2":"8 mm","taper":"1 deg","taper2":"2 deg"}));
+    open(&mut h);
+    tiny_exact_pane(&mut h, Some(Slot::Taper2));
+    h.frames(3);
+    let revision = edit::revision(&h.app);
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"text":"-89 deg"})).unwrap();
+    h.step(&json!({"key":"Tab"})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(Slot::Taper2.source(d), Some("2 deg"));
+    assert_eq!(edit::revision(&h.app), revision);
+    assert!(!edit::can_apply(&h.app, d));
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"text":"3 deg"})).unwrap();
+    h.step(&json!({"key":"Tab"})).unwrap();
+    h.frames(2);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(Slot::Taper2.source(d), Some("3 deg"));
+    assert!(edit::can_apply(&h.app, d));
+}
+
+#[test]
+fn extrude_exact_entry_blocks_only_the_original_dialog() {
+    let mut h = offset_editor();
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"text":"4 mm +"})).unwrap();
+    let mut d = h.app.dialog.take().unwrap();
+    assert!(!crate::extrude_session::can_apply(&h.app, &d));
+    d.opened = d.opened.wrapping_add(1);
+    assert!(crate::extrude_session::can_apply(&h.app, &d));
+    d.opened = d.opened.wrapping_sub(1);
+    d.kind = crate::dialogs::Kind::OffsetPlane { offset: String::new() };
+    assert!(crate::extrude_session::can_apply(&h.app, &d));
 }
 
 fn coincident_extrude_handles() -> Harness {

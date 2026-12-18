@@ -13,8 +13,8 @@ pub(super) struct Entry {
 }
 
 impl Entry {
-    pub(super) fn dirty(&self) -> bool {
-        self.editor.as_ref().is_some_and(|editor| editor.text != self.original)
+    pub(super) fn dirty(&self, d: &super::Dialog) -> bool {
+        self.slot.source(d) == Some(self.original.as_str()) && self.editor.as_ref().is_some_and(|editor| editor.text != self.original)
     }
 }
 

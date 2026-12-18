@@ -463,7 +463,7 @@ fn idle_angle_matches_the_kit_angle_field_and_keeps_exact_radians_on_blur() {
     test.frame(vec![]);
     assert!(test.ctx.memory(|m| m.has_focus(widget_id(&test.d.instance, &test.d.root.id))));
     test.frame(key(egui::Key::Enter));
-    assert!(test.intents().iter().any(|i| i.phase == Phase::Commit && i.act == Act::Set(ValueData::Angle(0.5))));
+    assert!(test.intents().iter().any(|i| i.phase == Phase::Commit && i.act == Act::SetAt { revision: 0, value: ValueData::Angle(0.5) }));
 }
 
 #[test]
@@ -821,8 +821,8 @@ fn viewport_manipulation_editor_reuses_the_canonical_field_and_cancel_value() {
     let commit = editor.intent(&cx, Phase::Commit).unwrap();
     assert_eq!(commit.node, module.root.id);
     assert_eq!(commit.instance, module.instance);
-    assert_eq!(commit.act, Act::Set(ValueData::Length(18.0)));
-    assert_eq!(editor.intent(&cx, Phase::Cancel).unwrap().act, Act::Set(ValueData::Length(12.0)));
+    assert_eq!(commit.act, Act::SetAt { revision: 0, value: ValueData::Length(18.0) });
+    assert_eq!(editor.intent(&cx, Phase::Cancel).unwrap().act, Act::SetAt { revision: 0, value: ValueData::Length(12.0) });
 }
 
 #[test]
@@ -974,8 +974,8 @@ fn viewport_manipulation_overlay_prioritizes_grip_then_editor_and_falls_back_to_
         assert_eq!(small.panel, [module.root.id.clone(), other.id.clone()]);
     });
     editor.text = "90".into();
-    assert_eq!(editor.intent(&ctx, Phase::Commit).unwrap().act, Act::Set(ValueData::Angle(std::f64::consts::FRAC_PI_2)));
-    assert_eq!(editor.intent(&ctx, Phase::Cancel).unwrap().act, Act::Set(ValueData::Angle(0.5)));
+    assert_eq!(editor.intent(&ctx, Phase::Commit).unwrap().act, Act::SetAt { revision: 0, value: ValueData::Angle(std::f64::consts::FRAC_PI_2) });
+    assert_eq!(editor.intent(&ctx, Phase::Cancel).unwrap().act, Act::SetAt { revision: 0, value: ValueData::Angle(0.5) });
     let mut changed = module.root.clone();
     let NodeKind::Value(v) = &mut changed.kind else { unreachable!() };
     v.revision += 1;

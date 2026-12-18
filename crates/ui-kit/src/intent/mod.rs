@@ -36,6 +36,10 @@ impl Presenter<'_> {
     }
 
     fn post(&self, node: &NodeId, act: Act, phase: Phase) {
+        let act = match (act, self.state.attempts.get(node)) {
+            (Act::Set(value), Some(&revision)) => Act::SetAt { revision, value },
+            (other, _) => other,
+        };
         if let Err(error) = self.sink.post(Intent { node: node.clone(), instance: self.instance.clone(), act, phase }) {
             log::debug!("Desktop intent for {node}: {error}");
         }

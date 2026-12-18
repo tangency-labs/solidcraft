@@ -129,7 +129,8 @@ pub fn press(app: &mut SolveApp, proj: &Proj, at: Pos2) {
 }
 
 /// Whether the move from the press to `p` is a pull: upward, or along the normal on screen.
-fn pulls(proj: &Proj, g: &Gesture, p: Pos2) -> bool {
+fn pulls(g: &Gesture, p: Pos2) -> bool {
+    let proj = &g.projection;
     let delta = p - g.press;
     if delta.length() < START_PX {
         return false;
@@ -146,10 +147,10 @@ fn pulls(proj: &Proj, g: &Gesture, p: Pos2) -> bool {
 }
 
 /// The pointer is at `p` with the button down.
-pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
+pub fn to(app: &mut SolveApp, p: Pos2) {
     let Some(mut g) = app.viewport.drag_extrude.gesture.clone() else { return };
     if !g.started {
-        if app.dialog.is_some() || !pulls(proj, &g, p) {
+        if app.dialog.is_some() || !pulls(&g, p) {
             return;
         }
         crate::viewport::select(app, Some(g.sel.clone()), false, false);
@@ -323,10 +324,18 @@ mod tests {
             at,
         });
         let depth = h.app.session.undo.len();
-        to(&mut h.app, &proj, at - egui::vec2(0., START_PX - 1.));
+        to(&mut h.app, at - egui::vec2(0., START_PX - 1.));
         assert!(h.app.dialog.is_none());
+        // The live camera now looks down the normal. A downward move
+        // qualifies only in the frame that saw the press.
+        h.app.cam = camera.looking_from(Vec3::Z);
+        let below = proj.to_screen(base - normal * 12.).unwrap();
+        assert!(below.y > at.y);
+        to(&mut h.app, below);
+        assert!(started(&h.app));
+        assert_eq!(fields::Slot::Distance.value(h.app.dialog.as_ref().unwrap(), &h.app).unwrap(), -12.);
         for mm in [12., 18.] {
-            to(&mut h.app, &proj, proj.to_screen(base + normal * mm).unwrap());
+            to(&mut h.app, proj.to_screen(base + normal * mm).unwrap());
             assert!(started(&h.app));
             let d = h.app.dialog.as_ref().unwrap();
             assert!(!session::can_apply(&h.app, d));

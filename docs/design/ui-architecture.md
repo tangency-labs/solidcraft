@@ -166,7 +166,12 @@ labelled Value nodes. Use `manipulation_schema()` for the canvas data schema
 and `ManipulationSet::decode` for field and operation integrity checks.
 Report fallback-only support separately from direct interaction.
 
-**Editing.** Queue exact input on the original node. Direct input uses D2 phases
+**Editing.** Queue exact input on the original node. A manipulation field uses
+the revision-bearing form of Set (`Act::SetAt`). Send the observed field
+revision on the first write and keep it through Live, Commit and Cancel,
+including both fields of a pair. An unversioned Set can still serve ordinary
+fields. A host that cannot send the attempt revision must refresh or hand
+off editing to a current presenter. Direct input uses D2 phases
 with a typed Begin inside Live, absolute updates, a final value on Commit and
 a capture ID on Cancel. Preserve Begin and terminal events in queue order.
 Coalesce only intermediate updates to the same capture. Resolve targets from

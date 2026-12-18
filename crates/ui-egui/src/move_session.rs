@@ -178,6 +178,13 @@ fn submit(app: &mut SolveApp, source: Source, candidate: Candidate, done: bool) 
     if done && candidate == t.initial {
         // Returning to the press restores expressions, including a baked ring.
         cancel(app);
+        // A click can arrive as a zero-distance drag. Restoring the draft
+        // also restores the old box axis, but Up selects the clicked field.
+        if let Source::Triad(handle) = source
+            && let Some(d) = app.dialog.as_mut()
+        {
+            dialogs_move::show_handle_value(d, handle);
+        }
         return Ok(());
     }
     t.sequence = t.sequence.checked_add(1).ok_or("Move sequence exhausted")?;

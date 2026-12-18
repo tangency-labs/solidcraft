@@ -128,7 +128,7 @@ impl Presentation {
         let to = super::reference_height(app, d, ObjectEnd::To, &plane, base);
         let to2 = stop_height(app, d, &plane, base);
         let (reversed, symmetric) = match &d.kind {
-            Kind::Extrude { direction, all, .. } if !*all || to.is_some() => {
+            Kind::Extrude { direction, all, .. } if !*all || to.is_some() || *direction < 2 => {
                 (matches!(*direction, 1 | crate::dialogs::TWO_SIDES_REVERSED), *direction == 2)
             }
             Kind::Surface(crate::dialogs_surface::Surf::Extrude { direction, .. }) => (*direction == 2, *direction == 1),
@@ -154,7 +154,13 @@ impl Presentation {
         let mut turns = Vec::new();
         let first = if to.is_some() { Slot::ToOffset } else { Slot::Distance };
         let primary = SpanMap::new(scale, baseline)?;
-        let length = first.value(d, app).ok().and_then(|l| primary.endpoint(l));
+        // Through All keeps its existing distance arrow. Only use its signed
+        // reach to project and limit the taper, never as an editable Distance.
+        let length = if to.is_none() && matches!(d.kind, Kind::Extrude { all: true, .. }) {
+            super::through_all_span(app, d, base, Some(normal))
+        } else {
+            first.value(d, app).ok().and_then(|l| primary.endpoint(l))
+        };
         let length2 = Slot::Distance2.value(d, app).ok();
         let both = matches!(&d.kind, Kind::Extrude { direction, .. } if crate::dialogs::two_sided(*direction));
         let linked = matches!(&d.kind, Kind::Extrude { taper2, .. } if taper2.trim().is_empty());
@@ -362,8 +368,8 @@ pub(crate) fn activate(app: &mut SolveApp, ctx: &egui::Context, press: Press, re
     app.viewport.drag_extrude.controls = Some(c);
 }
 
-pub(crate) fn editing(app: &SolveApp) -> bool {
-    app.viewport.drag_extrude.controls.as_ref().is_some_and(|s| s.exact.as_ref().is_some_and(exact::Entry::dirty))
+pub(crate) fn editing(app: &SolveApp, d: &Dialog) -> bool {
+    app.viewport.drag_extrude.controls.as_ref().is_some_and(|s| s.instance.instance == d.opened && s.exact.as_ref().is_some_and(|e| e.dirty(d)))
 }
 
 /// Consume the tool's existing Cancel action only while the direct pull,
@@ -388,11 +394,23 @@ pub(crate) fn cancel_gesture(app: &mut SolveApp) -> bool {
     true
 }
 
+/// Painting a sibling pane is harmless. Only losing the captured view's
+/// focus invalidates its gesture, even if the router never gets another sample.
+pub(crate) fn cancel_unfocused(app: &mut SolveApp, focused: u64) {
+    if app.viewport.drag_extrude.controls.as_ref().is_some_and(|s| s.design != focused && (s.pending || s.router.drag().is_some())) {
+        cancel_gesture(app);
+    }
+}
+
 /// Invoked between the host's snap wake-up and Select Other. Return true
 /// only for the frames already owned by a manipulation.
 pub(crate) fn route(app: &mut SolveApp, ui: &egui::Ui, surface: &egui::Response, proj: &Proj, camera: Navigation, pressed: bool) -> bool {
     let design = app.viewport.compass_view.unwrap_or_else(|| app.docs.views.active().id);
-    if app.viewport.card || !crate::view_windows::shows_tool(app) || design != crate::view_windows::focused_view(app) {
+    let focused = crate::view_windows::focused_view(app);
+    if crate::view_windows::shows_tool(app) {
+        cancel_unfocused(app, focused);
+    }
+    if app.viewport.card || !crate::view_windows::shows_tool(app) || design != focused {
         return false;
     }
     let view = surface.id;

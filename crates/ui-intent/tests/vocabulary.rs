@@ -295,6 +295,7 @@ fn acts_round_trip() {
     for act in [
         Act::Activate,
         Act::Set(ValueData::Bool(true)),
+        Act::SetAt { revision: 3, value: ValueData::Length(12.) },
         Act::Select { ids: vec![id("list/row")], mode: SelectMode::Toggle },
         Act::Pick(vec!["face:1".into()]),
         Act::Move { items: vec![id("list/other")], to: target.clone() },

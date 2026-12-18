@@ -28,7 +28,13 @@ impl<'a> Field<'a> {
     fn new(app: &SolveApp, key: &'static str, label: &'static str, raw: &'a str, angle: bool) -> Option<Self> {
         let field = id(&format!("tool/{key}"))?;
         let (unit, binding) = if angle { (Quantity::Angle, Binding::angle(field)) } else { (Quantity::Length, Binding::length(field)) };
-        let value = crate::length_input::eval_or_zero(&app.session.doc, raw, unit).ok()?;
+        // Translation grips are drawn at zero while an expression is
+        // incomplete. Keep its exact spelling in the cancel snapshot.
+        let value = match crate::length_input::eval_or_zero(&app.session.doc, raw, unit) {
+            Ok(n) => n,
+            Err(_) if !angle => 0.,
+            Err(_) => return None,
+        };
         value.is_finite().then_some(Self { key, label, raw, value, binding })
     }
 }
@@ -131,11 +137,14 @@ pub(super) fn triad<'a>(app: &SolveApp, d: &'a Dialog, t: &Triad, handle: Handle
             if let Some((lo, hi)) = j.limits.get(dof).copied().flatten() {
                 let base = *j.base_values.get(dof)?;
                 let delta = |n: f64| if j.as_b { n - base } else { base - n };
-                field.binding.min = Some(delta(lo).min(delta(hi)));
-                field.binding.max = Some(delta(lo).max(delta(hi)));
-                if !field.binding.accepts(field.value) {
+                let (a, b) = (delta(lo), delta(hi));
+                if !a.is_finite() || !b.is_finite() {
                     return None;
                 }
+                let (min, max) = (a.min(b), a.max(b));
+                field.binding.min = Some(min);
+                field.binding.max = Some(max);
+                field.value = field.value.clamp(min, max);
             }
         }
         Some(field)
@@ -153,6 +162,13 @@ pub(super) fn triad<'a>(app: &SolveApp, d: &'a Dialog, t: &Triad, handle: Handle
             let (u, v) = match handle {
                 Handle::Plane(i @ 0..=2) => {
                     let (u, v) = Triad::plane_axes(i);
+                    (field(u, false)?, field(v, false)?)
+                }
+                Handle::Ball if matches!(constraint, MoveConstraint::SingleJoint(_)) && t.ball_plane().is_some() => {
+                    let (u, v) = Triad::plane_axes(t.ball_plane()?);
+                    if basis != [t.frame[u], t.frame[v]] {
+                        return None;
+                    }
                     (field(u, false)?, field(v, false)?)
                 }
                 Handle::Ball if t.translate && t.axes.into_iter().all(|on| on) => {

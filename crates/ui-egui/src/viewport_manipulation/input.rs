@@ -123,22 +123,93 @@ impl Input<'_> {
     /// events keep both edge positions even when later movement is batched.
     fn edge(&self, down: bool) -> Option<Pos2> {
         self.ui.input(|i| {
-            i.events.iter().rev().find_map(|e| match e {
+            i.events.iter().find_map(|e| match e {
                 egui::Event::PointerButton { button: PointerButton::Primary, pressed, pos, .. } if *pressed == down => Some(*pos),
                 _ => None,
             })
         })
     }
 
+    /// Releasing and pressing again can land in one frame. Only the
+    /// first primary edge belongs to an already captured gesture.
+    fn release_first(&self) -> bool {
+        self.ui.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::PointerButton { button: PointerButton::Primary, pressed, .. } => Some(!pressed),
+                _ => None,
+            }) == Some(true)
+        })
+    }
+
     fn contact(&self) -> Option<Contact> {
-        self.app
-            .pointers
+        let pointers = &self.app.pointers;
+        let pen = pointers.pen_down();
+        pointers
             .frame()
             .events
             .iter()
-            .rev()
-            .find(|e| e.phase == Phase::Down && e.is_primary && e.on_canvas)
+            .filter(|e| e.phase == Phase::Down && e.is_primary && e.on_canvas)
+            // Primary is per device kind. A palm arriving after the tip
+            // cannot replace it, but a touch alone still goes through
+            // the normal pencil-mode and palm rejection checks.
+            .max_by_key(|e| pen && e.source == Source::Pen)
             .map(|e| Contact { source: e.source, id: e.id })
+    }
+
+    /// A turn can travel past half a revolution between frames. Advance
+    /// its winding in contact order without posting intermediate edits.
+    /// The ordinary update/release path owns snapping the final sample.
+    fn wind(&self, drag: &mut Drag, contact: Option<Contact>, end: Pos2, snap: Snap<'_>) {
+        if !matches!(drag.operation.motion, super::Motion::Turn { .. }) {
+            return;
+        }
+        let mut advance = |point: Pos2| {
+            // A sample on the axis has no angle. A failed solve leaves
+            // the last valid direction intact for the following point.
+            let _ = drag.resolve_sample(super::sample(&drag.proj, point), snap);
+        };
+        let mut previous = None;
+        self.moves(contact, |p| {
+            if let Some(last) = previous.replace(p) {
+                advance(last);
+            }
+        });
+        if let Some(last) = previous.filter(|p| *p != end) {
+            advance(last);
+        }
+    }
+
+    fn moves(&self, contact: Option<Contact>, mut advance: impl FnMut(Pos2)) {
+        if let Some(c) = contact {
+            let mut moved = false;
+            for e in self.app.pointers.frame().events.iter().filter(|e| e.source == c.source && e.id == c.id) {
+                if matches!(e.phase, Phase::Move | Phase::Up) {
+                    for sample in &e.coalesced {
+                        advance(sample.pos);
+                        moved = true;
+                    }
+                }
+                if e.phase == Phase::Up {
+                    break;
+                }
+                if e.phase == Phase::Move {
+                    advance(e.sample.pos);
+                    moved = true;
+                }
+            }
+            if moved || matches!(c.source, Source::Pen | Source::Touch) {
+                return;
+            }
+        }
+        self.ui.input(|i| {
+            for event in &i.events {
+                match event {
+                    egui::Event::PointerMoved(pos) if pos.is_finite() => advance(*pos),
+                    egui::Event::PointerButton { button: PointerButton::Primary, pressed: false, .. } => break,
+                    _ => {}
+                }
+            }
+        });
     }
 
     /// The filtered egui button owns admission and release. A tracked stylus
@@ -156,6 +227,7 @@ impl Input<'_> {
                 }
                 if event.phase == Phase::Up && event.is_primary && event.button.is_none_or(|button| button == 0) {
                     up = Some(event.sample.pos);
+                    break;
                 }
             }
         }
@@ -235,7 +307,8 @@ impl Router {
         }
         let app = input.app;
         let released = input.ui.input(|i| i.pointer.button_released(PointerButton::Primary));
-        if input.camera.pressed {
+        let finishing = input.camera.pressed && released && (self.pending.is_some() || self.drag.is_some()) && input.release_first();
+        if input.camera.pressed && !finishing {
             if self.pending.is_some() || self.drag.is_some() {
                 return self.cancel();
             }
@@ -264,6 +337,7 @@ impl Router {
         }
         let Some(point) = input.point(self.contact, released).filter(|p| p.is_finite()) else { return self.cancel() };
         let free = crate::prefs::manipulator_free_held(app, input.camera.mods);
+        let contact = self.contact;
         let mut crossed_on_release = false;
         if let Some(pending) = self.pending.take() {
             // The press owns the gesture. A drag can cross a floating
@@ -298,7 +372,7 @@ impl Router {
                 // a dragged frame. Only a previously owned press can bridge
                 // this gap, and only if its own Up crossed the click slop.
                 let ctx = input.ui.ctx();
-                if input.camera.pressed
+                if (input.camera.pressed && !finishing)
                     || still_pen
                     || travel <= ctx.options(|o| o.input_options.max_click_dist)
                     || ctx.drag_stopped_id().is_some_and(|id| id != input.surface.id)
@@ -318,10 +392,14 @@ impl Router {
             }
             self.drag = Some(index.begin(pending.press, &pending.key, pending.serial, input.sink, &visible)?);
         }
+        if let Some(drag) = self.drag.as_mut() {
+            input.wind(drag, contact, point, if free { Snap::Free } else { input.snap });
+        }
         if released {
             self.contact = None;
             let Some(drag) = self.drag.take() else { return Ok(Route::Pass) };
-            if !crossed_on_release && !input.surface.drag_stopped_by(PointerButton::Primary) {
+            let repressed = finishing && input.ui.ctx().drag_stopped_id().is_none_or(|id| id == input.surface.id);
+            if !crossed_on_release && !repressed && !input.surface.drag_stopped_by(PointerButton::Primary) {
                 drag.cancel()?;
                 return Ok(Route::Cancelled);
             }

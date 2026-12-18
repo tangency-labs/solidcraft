@@ -4503,3 +4503,96 @@ fn move_projection_atomic_pair_cancel_and_retry_keep_the_original_expressions() 
     assert!(copies(d));
     assert!(edit::can_apply(&h.app, d));
 }
+
+#[test]
+fn planar_joint_ball_drives_only_the_two_joint_distances() {
+    use crate::{gizmo::Handle, move_session as edit};
+    use solidcraft_ui_intent::manipulation::{Candidate, Frame, Motion};
+    let (mut h, _, part, _) = jointed_pair_harness("planar", [0., 0., 1.]);
+    open_on_occurrence(&mut h.app, vec![part], false);
+    h.app.cam = h.app.cam.looking_from(Vec3::new(0., 1., 1.));
+    h.frames(3);
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let d = h.app.dialog.as_ref().unwrap();
+    let Kind::Move { z, .. } = &d.kind else { panic!() };
+    let locked = z.clone();
+    let t = triad(&h.app, d).unwrap();
+    assert_eq!(t.axes, [true, true, false]);
+    let handle = Handle::Ball;
+    assert!(gizmo::supports(&proj, &t, handle));
+    let basis = [t.frame[0], t.frame[1]];
+    assert!(edit::controls(&h.app, d, &t, handle, [t.frame[0], t.frame[2]]).is_none());
+    let (set, _, initial) = edit::controls(&h.app, d, &t, handle, basis).unwrap();
+    assert_eq!(initial, Candidate::Translate([0., 0.]));
+    assert!(matches!(set.operations[0].datum.frame, Frame::Joint(_)));
+    let Motion::Translate { offsets, .. } = &set.operations[0].motion else { panic!() };
+    assert_eq!(offsets.each_ref().map(|id| id.as_str()), ["tool/x_distance", "tool/y_distance"]);
+    let g = Drag { handle, change: Change::Translate(Vec3::ZERO), started: true, done: true };
+    edit::drag(&mut h.app, &t, g, Candidate::Translate([3., 4.]), basis).unwrap();
+    let Kind::Move { x, y, z, .. } = &h.app.dialog.as_ref().unwrap().kind else { panic!() };
+    assert_eq!([len(&h.app, x).unwrap(), len(&h.app, y).unwrap()], [3., 4.]);
+    assert_eq!(z, &locked);
+}
+
+fn recover_distance(mut h: crate::scenario::Harness, axis: usize, raw: &str, start: f64, next: f64) {
+    use crate::{gizmo::Handle, move_session as edit};
+    use solidcraft_ui_intent::manipulation::Candidate;
+    let Kind::Move { x, y, z, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!() };
+    *[x, y, z][axis] = raw.into();
+    let d = h.app.dialog.as_ref().unwrap();
+    let t = triad(&h.app, d).unwrap();
+    let basis = [t.frame[axis], Vec3::ZERO];
+    let handle = Handle::Axis(axis);
+    let (_, _, initial) = edit::controls(&h.app, d, &t, handle, basis).unwrap();
+    assert_eq!(initial, Candidate::Span(start));
+    for done in [false, true] {
+        let g = Drag { handle, change: Change::Translate(Vec3::ZERO), started: true, done };
+        edit::drag(&mut h.app, &t, g, Candidate::Span(next), basis).unwrap();
+        let Kind::Move { x, y, z, .. } = &h.app.dialog.as_ref().unwrap().kind else { panic!() };
+        assert_eq!(len(&h.app, [x, y, z][axis]).unwrap(), next);
+        if !done {
+            edit::cancel(&mut h.app);
+            let Kind::Move { x, y, z, .. } = &h.app.dialog.as_ref().unwrap().kind else { panic!() };
+            assert_eq!([x, y, z][axis], raw);
+        }
+    }
+}
+
+#[test]
+fn move_distance_recovers_an_incomplete_expression_from_zero() {
+    recover_distance(translated_box(), 0, "-", 0., 4.);
+}
+
+#[test]
+fn move_slider_recovers_from_the_preview_stop_on_the_first_inward_step() {
+    let (mut h, _, part, id) = jointed_pair_harness("slider", [0., 0., 1.]);
+    h.app.run("joint.limits", json!({"joint":id,"min":0.0,"max":15.0})).unwrap();
+    h.settle();
+    open_on_occurrence(&mut h.app, vec![part], false);
+    recover_distance(h, 2, "100 mm", 15., 14.);
+}
+
+#[test]
+fn move_dial_restores_off_grid_expression_when_released_at_the_grab() {
+    use crate::move_session as edit;
+    use solidcraft_manipulation::{Resolver, Sample, Snap};
+    let (mut h, centre) = turning_box();
+    let d = h.app.dialog.as_mut().unwrap();
+    d.kind = kind(ROTATE, &h.app.session.doc);
+    d.inputs = inputs(ROTATE);
+    d.inputs[0].items = vec![Sel::Body { name: "Body1".into() }];
+    let Kind::Move { angle, .. } = &mut d.kind else { panic!() };
+    let raw = "3 * 4 deg";
+    *angle = raw.into();
+    let (set, operation, initial) = edit::dial_controls(&h.app, h.app.dialog.as_ref().unwrap(), centre, Vec3::Z).unwrap();
+    let grab = Sample::Point((centre + Vec3::X).into());
+    let mut solver = Resolver::begin(&set, &operation, initial, grab).unwrap();
+    let snap = Snap::Step(5f64.to_radians());
+    let away = solver.resolve_dial(Sample::Point((centre + Vec3::Y).into()), snap).unwrap();
+    assert_ne!(away, initial);
+    edit::dial(&mut h.app, centre, Vec3::Z, away, true, false).unwrap();
+    let returned = solver.resolve_dial(grab, snap).unwrap();
+    edit::dial(&mut h.app, centre, Vec3::Z, returned, false, true).unwrap();
+    let Kind::Move { angle, .. } = &h.app.dialog.as_ref().unwrap().kind else { panic!() };
+    assert_eq!(angle, raw);
+}

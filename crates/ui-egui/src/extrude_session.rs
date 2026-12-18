@@ -5,8 +5,8 @@ use crate::dialogs::{Dialog, Kind};
 use crate::dialogs_surface::Surf;
 use crate::extrude_fields::{MODULE, Slot};
 use solidcraft_engine::Sel;
-use solidcraft_ui_intent::manipulation::{EditSession, PreviewTag};
-use solidcraft_ui_intent::{Act, HostInstance, InstanceEpoch, Intent, IntentQueue, IntentSink, Node, NodeId, Phase, Rejection, ValueData};
+use solidcraft_ui_intent::manipulation::{EditSession, ManipulationSet, PreviewTag, Unit};
+use solidcraft_ui_intent::{Act, HostInstance, InstanceEpoch, Intent, IntentQueue, IntentSink, Node, NodeId, NodeKind, Phase, Rejection, ValueData};
 
 #[derive(Default)]
 pub(crate) struct State {
@@ -106,7 +106,7 @@ pub(crate) fn sink(app: &SolveApp) -> IntentSink {
 /// Called from the existing OK boundary while the dialog is temporarily out
 /// of app.dialog. This adapter never executes a document command itself.
 pub(crate) fn can_apply(app: &SolveApp, d: &Dialog) -> bool {
-    !crate::canvas::extrude::editing(app) && app.extrude_session.transaction.as_ref().is_none_or(|t| !t.matches(app, d) || t.edit.can_apply())
+    !crate::canvas::extrude::editing(app, d) && app.extrude_session.transaction.as_ref().is_none_or(|t| !t.matches(app, d) || t.edit.can_apply())
 }
 
 pub(crate) fn preview(app: &SolveApp) -> Option<&PreviewTag> {
@@ -123,28 +123,16 @@ pub(crate) fn invalid(app: &SolveApp) -> bool {
 
 /// Existing fields and command builders own mode-specific semantics. Do not
 /// materialize the second taper while it still follows the first.
-fn write(
-    app: &SolveApp,
-    d: &mut Dialog,
-    field: &NodeId,
-    value: &ValueData,
-    step: Option<f64>,
-    spatial: bool,
-    authored: Option<&str>,
-) -> Result<(), String> {
+fn write(app: &SolveApp, d: &mut Dialog, field: &NodeId, value: &ValueData, step: Option<f64>, authored: Option<&str>) -> Result<(), String> {
     let slot = Slot::from_field(field).ok_or("unknown Extrude driver")?;
     if slot.field(matches!(d.kind, Kind::Surface(_)))? != *field {
         return Err("wrong Extrude field".into());
     }
     let text = match (slot, value) {
         (Slot::Taper | Slot::Taper2, ValueData::Angle(radians)) if radians.to_degrees().is_finite() => {
-            let degrees = radians.to_degrees();
-            if spatial {
-                let text = format!("{degrees:.1}");
-                format!("{}°", text.trim_end_matches('0').trim_end_matches('.'))
-            } else {
-                format!("{degrees}°")
-            }
+            // Rounding is for the overlay label. An inward limit can be
+            // smaller than a tenth of a degree on a long, narrow extrusion.
+            format!("{}°", radians.to_degrees())
         }
         (Slot::Taper | Slot::Taper2, _) => return Err("expected taper angle".into()),
         (_, ValueData::Length(mm)) => match step {
@@ -187,19 +175,36 @@ pub(crate) fn flush(app: &mut SolveApp, step: Option<f64>) -> Result<(), String>
 pub(crate) fn commit_expression(app: &mut SolveApp, canvas: &Node, slot: Slot, text: &str) -> Result<(), String> {
     let d = app.dialog.as_ref().ok_or("missing Extrude dialog")?;
     let node = slot.field(matches!(d.kind, Kind::Surface(_)))?;
-    if slot.source(d).is_none() || (slot == Slot::Taper2 && text.trim().is_empty()) {
+    if slot.source(d).is_none() {
         return Err("unavailable Extrude driver".into());
     }
-    let value = slot.evaluate(app, text)?;
-    let value = match slot {
-        Slot::Taper | Slot::Taper2 => ValueData::Angle(value),
-        _ => ValueData::Length(value),
+    let inherit = slot == Slot::Taper2 && text.trim().is_empty();
+    let number = if inherit { Slot::Taper.value(d, app)? } else { slot.evaluate(app, text)? };
+    let (unit, value) = match slot {
+        Slot::Taper | Slot::Taper2 => (Unit::Radians, ValueData::Angle(number)),
+        _ => (Unit::Millimetres, ValueData::Length(number)),
     };
+    // An invalid local expression must not open and disconnect an attempt:
+    // that advances the revision and the next paint would drop the buffer.
+    let NodeKind::Canvas { data, fallback, .. } = &canvas.kind else { return Err("missing Extrude canvas".into()) };
+    let set = ManipulationSet::decode_canvas(&canvas.id, data, fallback)?;
+    if !set.driver(&node, unit).is_some_and(|driver| driver.accepts(number)) {
+        return Err("unavailable or out-of-range Extrude value".into());
+    }
     let instance = open(app, canvas)?;
-    sink(app).post(Intent { instance, node, act: Act::Set(value), phase: Phase::Commit }).map_err(|_| "closed Extrude queue")?;
-    let result = drain(app, None, Some(text));
+    sink(app)
+        .post(Intent { instance, node, act: Act::SetAt { revision: revision(app), value }, phase: Phase::Commit })
+        .map_err(|_| "closed Extrude queue")?;
+    let result = drain(app, None, Some(if inherit { "" } else { text }));
     if result.is_err() {
         cancel(app);
+    } else if inherit
+        && let Some(transaction) = &mut app.extrude_session.transaction
+        && let Mode::Solid { linked, .. } = &mut transaction.mode
+    {
+        // This accepted edit itself changes the mode. Keep its preview
+        // current until the next declaration links the second field.
+        *linked = true;
     }
     result
 }
@@ -215,10 +220,9 @@ fn drain(app: &mut SolveApp, step: Option<f64>, authored: Option<&str>) -> Resul
     let batch = app.extrude_session.queue.drain();
     transaction.edit.with_draft(&mut dialog, |edit| {
         for post in batch {
-            let spatial = matches!(post.intent.act, Act::Canvas(_));
             let outcome = edit.handle(post.host, post.intent, |draft, writes| {
                 let [(field, value)] = writes else { return Err("expected a single Extrude field".into()) };
-                write(app, draft.as_mut().ok_or("missing Extrude dialog")?, field, value, step, spatial, authored)
+                write(app, draft.as_mut().ok_or("missing Extrude dialog")?, field, value, step, authored)
             });
             if let Err(rejection) = outcome {
                 result = Err(match rejection {

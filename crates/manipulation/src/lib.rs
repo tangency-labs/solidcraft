@@ -163,6 +163,19 @@ impl Resolver {
         Ok(Candidate::Turn(value))
     }
 
+    /// Absolute snapping for a dial, with a reversible grab. Preserve
+    /// off-grid input at the starting radius only before a complete turn.
+    pub fn resolve_dial(&mut self, sample: Sample, snap: Snap<'_>) -> Result<Candidate, ResolveError> {
+        let value = self.resolve_sweep(sample, snap)?;
+        if let Constraint::Turn { angle, turn, domain: TurnDomain::Accumulated } = &self.constraint
+            && turn.at_start()
+            && matches!(snap, Snap::Free | Snap::Step(_))
+        {
+            return Ok(Candidate::Turn(angle.start));
+        }
+        Ok(value)
+    }
+
     /// Resolve every ordered sample before coalescing intermediate updates.
     /// Angular travel between samples must be below half a revolution for an
     /// unambiguous winding. A rejected sample never advances the capture.

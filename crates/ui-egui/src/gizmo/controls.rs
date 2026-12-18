@@ -100,7 +100,14 @@ impl Capture {
                 let (u, v) = t.basis(i);
                 [u, v]
             }
-            Handle::Ball => view_plane_basis(proj, shapes.ball)?,
+            Handle::Ball => {
+                if let Some(i) = t.ball_plane() {
+                    let (u, v) = t.basis(i);
+                    [u, v]
+                } else {
+                    view_plane_basis(proj, shapes.ball)?
+                }
+            }
         };
         let head = if let Handle::Axis(i) = handle
             && let Some(direction) = shapes.arrows.iter().find(|a| a.0 == i)?.3
@@ -252,6 +259,7 @@ struct Rotation {
     solver: Resolver,
     last: f64,
     projected: bool,
+    grab: (Pos2, Sample),
 }
 
 impl Dial {
@@ -289,7 +297,7 @@ impl Dial {
                 let projected = affine::direction_cosine(xyz(self.axis), xyz(proj.ray(from).1))?.abs() <= 0.05;
                 let sample = self.point(proj, from, last, projected)?;
                 let solver = Resolver::begin(&set, &operation, Candidate::Turn(last), sample).ok()?;
-                Rotation { dial: *self, proj: *proj, solver, last, projected }
+                Rotation { dial: *self, proj: *proj, solver, last, projected, grab: (from, sample) }
             }
         };
         let Some((at, done)) = position(response, started) else {
@@ -297,9 +305,10 @@ impl Dial {
             return None;
         };
         let snap = if crate::tool_modifiers::manipulator_free() { Snap::Free } else { Snap::Step(5f64.to_radians()) };
-        let Some(Candidate::Turn(angle)) =
-            state.dial.point(&state.proj, at, state.last, state.projected).and_then(|sample| state.solver.resolve_sweep(sample, snap).ok())
-        else {
+        // Reuse the original branch of an edge-on projection on return.
+        // The resolver distinguishes a true return from a complete winding.
+        let point = if at == state.grab.0 { Some(state.grab.1) } else { state.dial.point(&state.proj, at, state.last, state.projected) };
+        let Some(Candidate::Turn(angle)) = point.and_then(|sample| state.solver.resolve_dial(sample, snap).ok()) else {
             lost(ctx, id);
             return None;
         };

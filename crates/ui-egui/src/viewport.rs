@@ -13551,7 +13551,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && !lost_pull
         && let Some(p) = drag_at
     {
-        crate::drag_extrude::to(app, &proj, p);
+        crate::drag_extrude::to(app, p);
     }
     if lost_pull || resp.drag_stopped() || !primary_down {
         let released =

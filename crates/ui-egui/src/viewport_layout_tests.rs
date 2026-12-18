@@ -1896,6 +1896,8 @@ fn viewport_manipulation_input(
     let mut queue = IntentQueue::new();
     let sink = queue.sink(HostInstance::default());
     let mut serial = 0u32;
+    let (turn_key, turn_mark) = index.marks().find(|(k, _)| k.instance == key.instance && k.operation.as_str() == "fixture/turn").unwrap();
+    let turn = std::cell::Cell::new(false);
     let overlap = std::cell::Cell::new(false);
     let mut frame = |h: &mut Harness, router: &mut Router, events: Vec<Event>, pointers: PointerFrame| {
         serial += 1;
@@ -1908,7 +1910,7 @@ fn viewport_manipulation_input(
             h.app.viewport.rect = Some(rect);
             let nav = crate::navigation::handle(&mut h.app, ui, rect, &surface, crate::navigation::NavCaps::MODEL);
             let input = Input { app: &h.app, ui, surface: &surface, camera: (&nav).into(), sink: &sink, snap: Snap::Step(1.0) };
-            let route = router.route(index, &input, u64::from(serial), |k| k == key || overlap.get()).unwrap();
+            let route = router.route(index, &input, u64::from(serial), |k| overlap.get() || k == if turn.get() { turn_key } else { key }).unwrap();
             if result.is_none() {
                 result = Some(route);
             }
@@ -1969,6 +1971,72 @@ fn viewport_manipulation_input(
         assert_eq!(committed, capture);
         assert_eq!(value, Candidate::Span(18.));
     }
+
+    // Up settles the previous capture, even if a new press and motion
+    // are already queued. Only the old gesture's release position counts.
+    for native in [false, true] {
+        let (mut h, mut router) = ready();
+        let pointers = |events| if native { PointerFrame { events, ..Default::default() } } else { PointerFrame::default() };
+        frame(&mut h, &mut router, motion(point), PointerFrame::default());
+        let down = pointers(vec![mouse(Phase::Down, point)]);
+        assert!(matches!(frame(&mut h, &mut router, pointer(point, true), down), Route::Pending));
+        assert!(matches!(frame(&mut h, &mut router, motion(destination), PointerFrame::default()), Route::Live(_)));
+        let mut edges = pointer(destination, false);
+        edges.extend(pointer(point, true));
+        let input = pointers(vec![mouse(Phase::Up, destination), mouse(Phase::Down, point)]);
+        assert!(matches!(frame(&mut h, &mut router, edges, input), Route::Commit(Candidate::Span(n)) if n == 18.0));
+        assert!(router.drag().is_none() && router.pending_key().is_none());
+        let messages = queue.drain();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[2].intent.phase, solidcraft_ui_intent::Phase::Commit);
+    }
+
+    // From +45 to +270 degrees in one paint. The short path between
+    // endpoints goes backwards. Preserve direction through each sample,
+    // with one posted edit, including when Up arrives in that same frame.
+    turn.set(true);
+    let centre = turn_mark.pivot();
+    let start = turn_mark.grip().unwrap();
+    let x = start - centre;
+    let y = x.rot90();
+    let a = centre + x + y;
+    let b = centre - x + y;
+    let c = centre - x - y;
+    let end = centre - y;
+    for (native, release) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (mut h, mut router) = ready();
+        frame(&mut h, &mut router, motion(start), PointerFrame::default());
+        let mut down = PointerFrame::default();
+        if native {
+            down.events.push(mouse(Phase::Down, start));
+        }
+        assert!(matches!(frame(&mut h, &mut router, pointer(start, true), down), Route::Pending));
+        let Route::Live(Candidate::Turn(first)) = frame(&mut h, &mut router, motion(a), PointerFrame::default()) else { panic!("turn") };
+        assert_eq!(queue.drain().len(), 2);
+        let mut events = Vec::new();
+        let mut input = PointerFrame::default();
+        if native {
+            let mut item = mouse(if release { Phase::Up } else { Phase::Move }, end);
+            item.coalesced = vec![mouse(Phase::Move, b).sample, mouse(Phase::Move, c).sample];
+            input.events.push(item);
+        } else {
+            events.extend([Event::PointerMoved(b), Event::PointerMoved(c)]);
+        }
+        events.extend(if release { pointer(end, false) } else { motion(end) });
+        let result = frame(&mut h, &mut router, events, input);
+        let last = match result {
+            Route::Live(Candidate::Turn(n)) if !release => n,
+            Route::Commit(Candidate::Turn(n)) if release => n,
+            _ => panic!("missing dial value"),
+        };
+        assert!(last.abs() > 4.0 && first * last > 0.0, "{first} to {last}");
+        assert_eq!(queue.drain().len(), 1);
+        if !release {
+            router.cancel().unwrap();
+            assert_eq!(queue.drain().len(), 1);
+        }
+    }
+    turn.set(false);
 
     // One-frame click followed by motion onto two overlapping marks. The
     // reverse order also matters: a click on the marks must still open them.
@@ -2034,6 +2102,21 @@ fn viewport_manipulation_input(
     frame(&mut h, &mut router, pointer(point, true), tip(Phase::Down));
     assert!(matches!(frame(&mut h,&mut router,pointer(point,false),tip(Phase::Up)),Route::Exact(k) if k==*key));
     assert!(queue.drain().is_empty());
+
+    // A pen and a palm may both be primary on the same frame.
+    for palm_first in [false, true] {
+        let (mut h, mut router) = ready();
+        h.app.preferences.pencil_mode = true;
+        frame(&mut h, &mut router, motion(point), PointerFrame::default());
+        let mut down = tip(Phase::Down);
+        down.events.push(PointerEvent::new(Source::Touch, 7, Phase::Down, destination, 0.0));
+        if palm_first {
+            down.events.reverse();
+        }
+        assert!(matches!(frame(&mut h, &mut router, pointer(point, true), down), Route::Pending));
+        assert!(matches!(frame(&mut h, &mut router, pointer(point, false), tip(Phase::Up)), Route::Exact(k) if k == *key));
+        assert!(queue.drain().is_empty());
+    }
 
     // A touch pointer may precede its touch stream. In Pencil mode wait
     // for the filtered tap. While the pen is down even that tap is suppressed.

@@ -92,12 +92,15 @@ impl Triad {
         }
     }
 
+    /// The centre grip follows a two-axis support. Only fully free
+    /// translation uses the view plane.
+    pub(crate) fn ball_plane(&self) -> Option<usize> {
+        if self.translate && self.axes.iter().filter(|on| **on).count() == 2 { self.axes.iter().position(|on| !on) } else { None }
+    }
+
     /// A free drag on the ball: in the plane of the shown arrows (a flat sketch), else the view plane.
     fn ball_normal(&self, view: Vec3) -> Vec3 {
-        match self.axes.iter().position(|on| !on) {
-            Some(i) if self.axes.iter().filter(|on| **on).count() == 2 => self.frame[i],
-            _ => view,
-        }
+        self.ball_plane().map_or(view, |i| self.frame[i])
     }
 }
 
@@ -262,15 +265,7 @@ fn shapes(proj: &Proj, t: &Triad, l: f64) -> Option<Shapes> {
         }
         for i in (0..3).filter(|i| {
             let (a, b) = Triad::plane_axes(*i);
-            // The quadrant is fixed in support coordinates. Suppress a
-            // singular patch instead of flipping it across a visible axis.
-            let (x, y) = t.basis(*i);
-            let facing = affine::direction_cosine(controls::xyz(proj.ray(ball).1), controls::xyz(t.frame[*i]));
-            t.axes[a]
-                && t.axes[b]
-                && facing.is_some_and(|cos| cos.abs() >= 0.1)
-                && affine::direction_cosine(controls::xyz(x), controls::xyz(y)).is_some_and(|cos| cos.abs() < 0.999)
-                && s.arrows.iter().filter(|(j, _, _, head)| (*j == a || *j == b) && head.is_none()).count() == 2
+            t.axes[a] && t.axes[b]
         }) {
             let (e1, e2) = t.basis(i);
             let q: Ring<Pos2> = [(0.25, 0.25), (0.45, 0.25), (0.45, 0.45), (0.25, 0.45)]
@@ -363,10 +358,22 @@ pub(crate) fn contains_pointer(proj: &Proj, t: &Triad, p: Pos2) -> bool {
 
 fn declared_shapes(proj: &Proj, t: &Triad, l: f64) -> Option<Shapes> {
     let mut sh = shapes(proj, t, l)?;
-    sh.disc = t.translate && t.axes.iter().all(|v| *v);
+    let view = controls::xyz(proj.ray(sh.ball).1);
+    // Only the declared plane resolver needs a nonsingular projected
+    // basis. Sketch triads keep their original axes and plane patches,
+    // including the two planes incident to a head-on lift arrow.
+    sh.planes.retain(|(axis, _)| {
+        let (a, b) = Triad::plane_axes(*axis);
+        let (x, y) = t.basis(*axis);
+        affine::direction_cosine(view, controls::xyz(t.frame[*axis])).is_some_and(|cos| cos.abs() >= 0.1)
+            && affine::direction_cosine(controls::xyz(x), controls::xyz(y)).is_some_and(|cos| cos.abs() < 0.999)
+            && sh.arrows.iter().filter(|(j, _, _, head)| (*j == a || *j == b) && head.is_none()).count() == 2
+    });
+    if let Some(axis) = t.ball_plane() {
+        sh.disc = on_plane(proj, sh.ball, t.center, t.frame[axis]).is_some();
+    }
     // A collapsed ring has no unique angular coordinate at the press.
     // The standalone dial, in contrast, has an explicit initial grip.
-    let view = controls::xyz(proj.ray(sh.ball).1);
     sh.rings.retain(|(axis, _)| affine::direction_cosine(view, controls::xyz(t.frame[*axis])).is_some_and(|cos| cos.abs() > 0.05));
     Some(sh)
 }

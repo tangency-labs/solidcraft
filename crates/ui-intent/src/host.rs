@@ -54,7 +54,7 @@ impl Act {
     pub fn kind(&self) -> ActKind {
         match self {
             Self::Activate => ActKind::Activate,
-            Self::Set(_) => ActKind::Set,
+            Self::Set(_) | Self::SetAt { .. } => ActKind::Set,
             Self::Select { .. } => ActKind::Select,
             Self::Pick(_) => ActKind::Pick,
             Self::Move { .. } => ActKind::Move,

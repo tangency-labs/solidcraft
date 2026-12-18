@@ -183,6 +183,7 @@ impl Pair {
 pub struct Turn {
     pivot: Triple,
     axis: Triple,
+    start: Triple,
     previous: Triple,
     radians: f64,
 }
@@ -195,9 +196,17 @@ impl Turn {
         Some(Self {
             pivot,
             axis,
+            start: previous,
             previous,
             radians: 0.0,
         })
+    }
+
+    /// A return to the original radius before winding around the axis.
+    /// Compare the radii, since summing many small steps can leave a
+    /// residual even after the pointer returns to the exact grab.
+    pub fn at_start(&self) -> bool {
+        self.previous == self.start && self.radians.abs() < std::f64::consts::PI
     }
 
     /// The next state and total travel in radians, before any rounding.
@@ -205,7 +214,16 @@ impl Turn {
     /// An exact half-turn is positive, as in [`vector::signed_unit_angle`].
     pub fn advance(&self, sample: Sample) -> Option<(Self, f64)> {
         let previous = sample.radial(self.pivot, self.axis)?;
-        let radians = self.radians + vector::signed_unit_angle(self.axis, self.previous, previous)?;
+        // Unlike a static angle, a winding needs the sign of every
+        // nonzero sine near the antipode. Only an exact half turn ties.
+        let sine = vector::dot(self.axis, vector::cross(self.previous, previous));
+        let cosine = vector::dot(self.previous, previous);
+        let step = if sine == 0. && cosine < 0. {
+            std::f64::consts::PI
+        } else {
+            crate::det::atan2(sine, cosine)
+        };
+        let radians = self.radians + step;
         radians.is_finite().then_some((
             Self {
                 previous,
@@ -280,11 +298,24 @@ pub fn quantise_bounded(value: f64, step: f64, min: Option<f64>, max: Option<f64
     let bounded = if let Some(lo) = min
         && snapped < lo
     {
-        (lo / step).ceil() * step
+        // The reconstructed tick may round just outside the interval.
+        let tick = (lo / step).ceil();
+        let point = tick * step;
+        if point < lo {
+            (tick + 1.) * step
+        } else {
+            point
+        }
     } else if let Some(hi) = max
         && snapped > hi
     {
-        (hi / step).floor() * step
+        let tick = (hi / step).floor();
+        let point = tick * step;
+        if point > hi {
+            (tick - 1.) * step
+        } else {
+            point
+        }
     } else {
         snapped
     };
@@ -411,5 +442,30 @@ mod tests {
         assert_eq!(Snap::Step(1.0).apply(0.25, -1.75, None), Some(-1.75));
         assert_eq!(quantise(1e20, 1.0), None);
         assert_eq!(quantise(1.0, 0.0), None);
+    }
+
+    #[test]
+    fn winding_preserves_a_small_negative_sine_and_exact_half_turn_ties() {
+        let turn = Turn::new([0.; 3], [0., 0., 1.], Sample::Point([1., 0., 0.])).unwrap();
+        let (near, a) = turn.advance(Sample::Point([-1., -5e-13, 0.])).unwrap();
+        assert!(a < 0. && (a + 2. * FRAC_PI_2).abs() < 1e-12);
+        let (_, b) = near.advance(Sample::Point([0., 1., 0.])).unwrap();
+        assert!((b + 3. * FRAC_PI_2).abs() < 1e-12);
+        let (_, tie) = turn.advance(Sample::Point([-1., -0., 0.])).unwrap();
+        assert_eq!(tie, 2. * FRAC_PI_2);
+    }
+
+    #[test]
+    fn bounded_ticks_move_one_step_inward_only_if_required() {
+        assert_eq!(quantise_bounded(0.6, 0.3, Some(0.9), Some(1.5)), Some(1.2));
+        assert_eq!(
+            quantise_bounded(-0.6, 0.3, Some(-1.5), Some(-0.9)),
+            Some(-1.2)
+        );
+        assert_eq!(quantise_bounded(0.6, 0.3, Some(0.9), Some(1.1)), None);
+        assert_eq!(
+            quantise_bounded(0.6, 0.3, Some(3. * 0.3), Some(1.5)),
+            Some(3. * 0.3)
+        );
     }
 }

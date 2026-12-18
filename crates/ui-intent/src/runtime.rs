@@ -220,12 +220,24 @@ impl<Cx> Runtime<Cx> {
             }
             let id = module.id();
             let fetched = self.fetched.get_mut().get(id).filter(|(epoch, _)| epoch == &intent.instance);
+            // A retained placement can predate revocation. Only the current
+            // validated description can restore a revoked inline row.
             if fetched.is_some_and(|(_, cache)| cache.invalidated.contains(&intent.node)) {
-                report.outcomes.insert(post.sequence, IntentOutcome::Unroutable);
-                report.unroutable.push(intent);
-                continue;
-            }
-            if !fetched.is_some_and(|(_, cache)| cache.ids.contains(&intent.node)) {
+                let root = module.describe(cx);
+                let Ok(ids) = description_ids(id, &root) else {
+                    report.outcomes.insert(post.sequence, IntentOutcome::Invalid);
+                    continue;
+                };
+                if !ids.contains(&intent.node) {
+                    report.outcomes.insert(post.sequence, IntentOutcome::Unroutable);
+                    report.unroutable.push(intent);
+                    continue;
+                }
+                if let Some((_, cache)) = self.fetched.get_mut().get_mut(id) {
+                    cache.invalidated.remove(&intent.node);
+                }
+                targets.insert(id.clone(), Some(node_ids(&root)));
+            } else if !fetched.is_some_and(|(_, cache)| cache.ids.contains(&intent.node)) {
                 let nodes = targets.entry(id.clone()).or_insert_with(|| {
                     if report.handled == 0 && report.repaint_after_ms.is_none() && report.invalid.iter().any(|(invalid, _)| invalid == id) {
                         None

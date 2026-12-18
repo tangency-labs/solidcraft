@@ -1073,14 +1073,22 @@ pub fn describe(app: &SolveApp) -> Value {
         None => json!({ "open": false }),
         Some(p) => {
             let counts = category_counts(&p.rows);
-            let (display, grouped) = build_display_rows(&p.rows, p.filter, &p.collapsed);
-            let visible_rows: Vec<usize> = display
-                .iter()
-                .filter_map(|d| match d {
-                    DisplayRow::Item { row_idx, .. } => Some(*row_idx),
-                    DisplayRow::Group { .. } => None,
-                })
-                .collect();
+            // The handle menu lists every model row in source order. It
+            // has neither a category bar nor collapsible groups.
+            let flat = app.viewport.select_other.handles.is_some();
+            let filters = !flat && shows_filters(&p.rows);
+            let (display, grouped) = if flat { (Vec::new(), false) } else { build_display_rows(&p.rows, p.filter, &p.collapsed) };
+            let visible_rows: Vec<usize> = if flat {
+                (0..p.rows.len()).collect()
+            } else {
+                display
+                    .iter()
+                    .filter_map(|d| match d {
+                        DisplayRow::Item { row_idx, .. } => Some(*row_idx),
+                        DisplayRow::Group { .. } => None,
+                    })
+                    .collect()
+            };
             let groups: Vec<Value> = display
                 .iter()
                 .filter_map(|d| match d {
@@ -1099,9 +1107,9 @@ pub fn describe(app: &SolveApp) -> Value {
                 "at": [p.at.x, p.at.y],
                 "hovered": p.hovered,
                 "total": p.total,
-                "filter": p.filter.filter(|_| shows_filters(&p.rows)).map(Category::key),
+                "filter": p.filter.filter(|_| filters).map(Category::key),
                 "grouped": grouped,
-                "filters": shows_filters(&p.rows),
+                "filters": filters,
                 "categories": counts.iter().map(|(c, n)| json!({ "key": c.key(), "count": n })).collect::<Vec<_>>(),
                 "visible_rows": visible_rows,
                 "groups": groups,
@@ -1135,6 +1143,9 @@ pub fn control(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
         }
         open(app, pos2(x as f32, y as f32), Held::default());
         return Ok(describe(app));
+    }
+    if app.viewport.select_other.handles.is_some() && (p.get("filter").is_some() || p.get("toggle_group").is_some()) {
+        return Err("Select Other handle menus do not support filters or groups".into());
     }
     if let Some(f) = p.get("filter") {
         let Some(pop) = app.viewport.select_other.popup.as_mut() else { return Err("Select Other is not open".into()) };

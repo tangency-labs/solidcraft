@@ -216,7 +216,7 @@ impl Editor {
 
     pub fn intent(&self, ctx: &egui::Context, phase: Phase) -> Option<Intent> {
         let value = if phase == Phase::Cancel { self.original.value.clone() } else { values::parse(ctx, &self.original, &self.text)? };
-        Some(Intent { instance: self.instance.clone(), node: self.field.clone(), act: Act::Set(value), phase })
+        Some(Intent { instance: self.instance.clone(), node: self.field.clone(), act: Act::SetAt { revision: self.original.revision, value }, phase })
     }
 }
 
