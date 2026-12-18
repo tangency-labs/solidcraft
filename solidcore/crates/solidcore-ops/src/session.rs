@@ -1193,8 +1193,13 @@ pub fn with_body<T: Answer>(
     if body.is_poisoned() {
         return Err(unfinished(call));
     }
-    run_on(call, &[("brep", body)], |k| {
+    let mut stale = false;
+    let r = run_on(call, &[("brep", body)], |k| {
         let mut b = body.lock();
+        // (not upstream) a retry that must find the body as its failed attempt left it
+        // ([`crate::body::expecting_unchanged`]) keeps nothing on a body changed since
+        let edits = b.edits();
+        stale = crate::body::changed_since_expected(body, edits);
         // the kernel puts the body back on a refusal or a panic; the panic is caught again
         // here only to release the body before it goes on
         let log_before = k.blend_face_log.clone();
@@ -1203,17 +1208,25 @@ pub fn with_body<T: Answer>(
             b.with_rollback(
                 |br| f(k, br),
                 |result| {
-                    committed = kept(result);
+                    committed = kept(result) && !stale;
                     committed
                 },
             )
         }));
         if !committed || r.is_err() {
             k.blend_face_log = log_before;
+            // put back as it was: as it was counted
+            b.reset_edits(edits);
+        } else {
+            crate::body::expected_change_kept(body);
         }
         drop(b);
         r.unwrap_or_else(|p| resume_unwind(p))
-    })
+    });
+    if stale {
+        return Err(Error::ChangedMeanwhile);
+    }
+    r
 }
 
 /// [`with_body`] for an edit that proves its input and its result (a [`crate::Contract::Proved`]
@@ -1241,8 +1254,12 @@ pub(crate) fn with_body_proof<T: Answer>(
     if body.is_poisoned() {
         return Err(unfinished(call));
     }
-    run_on(call, &[("brep", body)], |k| {
+    let mut stale = false;
+    let r = run_on(call, &[("brep", body)], |k| {
         let mut b = body.lock();
+        // (not upstream) as [`with_body`]: a retry keeps nothing on a body changed since its attempt
+        let edits = b.edits();
+        stale = crate::body::changed_since_expected(body, edits);
         let (brep, proof) = b.take_proof();
         let mut made = crate::body::Proof::default();
         let log_before = k.blend_face_log.clone();
@@ -1253,7 +1270,7 @@ pub(crate) fn with_body_proof<T: Answer>(
             brep.with_rollback(
                 |br| f(k, br, proof, &mut made),
                 |result| {
-                    committed = kept(result);
+                    committed = kept(result) && !stale;
                     committed
                 },
             )
@@ -1261,12 +1278,18 @@ pub(crate) fn with_body_proof<T: Answer>(
         if !committed || r.is_err() {
             k.blend_face_log = log_before;
             k.work_counters.set_cylinder_rings(rings_before);
+            b.reset_edits(edits);
         } else {
             b.keep_proof(made);
+            crate::body::expected_change_kept(body);
         }
         drop(b);
         r.unwrap_or_else(|p| resume_unwind(p))
-    })
+    });
+    if stale {
+        return Err(Error::ChangedMeanwhile);
+    }
+    r
 }
 
 /// [`with_body`] for a ray fire (#24499): `f` gets, beside the B-rep, the slot of the search
