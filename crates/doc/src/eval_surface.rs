@@ -165,9 +165,10 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             Ok(())
         }
-        FeatureKind::Stitch { bodies, tolerance, allow_open, form_seam: None } => {
+        FeatureKind::Stitch { bodies, body_features, tolerance, allow_open, form_seam: None } => {
             let tol = val(vals, tolerance, Kind::Length)?;
-            let idx: Vec<usize> = bodies
+            let resolved_bodies = resolve_body_inputs(doc, st, f, bodies, body_features, warning)?;
+            let idx: Vec<usize> = resolved_bodies
                 .iter()
                 .map(|n| st.bodies.iter().position(|b| &b.name == n).ok_or_else(|| DocError::Unknown(format!("body `{n}`"))))
                 .collect::<Result<_>>()?;
@@ -240,16 +241,35 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             });
             Ok(())
         }
-        FeatureKind::Thicken { bodies, thickness, symmetric, form_half_walls, form_planar_walls, operation, targets } => {
+        FeatureKind::Thicken {
+            bodies,
+            body_features,
+            thickness,
+            symmetric,
+            form_half_walls,
+            form_planar_walls,
+            operation,
+            targets,
+            target_features,
+        } => {
             let t = val(vals, thickness, Kind::Length)?;
             if form_half_walls.as_ref().is_some_and(|saved| saved.len() != bodies.len() || !*symmetric)
                 || form_planar_walls.as_ref().is_some_and(|saved| saved.len() != bodies.len())
             {
                 return Err(DocError::Invalid("Thicken has invalid saved source constructions".into()));
             }
-            let saved_for = |choices: &Option<Vec<bool>>, index| choices.as_ref().and_then(|saved| saved.get(index)).copied().unwrap_or(false);
+            let resolved_bodies = resolve_body_inputs(doc, st, f, bodies, body_features, warning)?;
+            let resolved_targets = if *operation == Operation::NewBody {
+                crate::plain(targets)
+            } else {
+                resolve_target_inputs(doc, st, f, targets, target_features, warning)?
+            };
+            let saved_for = |choices: &Option<Vec<bool>>, name: &crate::BodyName, index: usize| {
+                let slot = if body_features.is_empty() { Some(index) } else { bodies.iter().position(|b| b == name) };
+                slot.and_then(|j| choices.as_ref()?.get(j).copied()).unwrap_or(false)
+            };
             let mut tools = Vec::new();
-            for (index, n) in bodies.iter().enumerate() {
+            for (index, n) in resolved_bodies.iter().enumerate() {
                 let b = st.body(n).cloned().ok_or_else(|| DocError::Unknown(format!("body `{n}`")))?;
                 // The slab is made in the feature's component frame (a new body is kept there, and
                 // the targets of a cut or join are moved to meet it), so a sheet kept in another
@@ -280,8 +300,8 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     )));
                 }
                 let source = b.traced();
-                let planar = saved_for(form_planar_walls, index);
-                let halves = saved_for(form_half_walls, index);
+                let planar = saved_for(form_planar_walls, n, index);
+                let halves = saved_for(form_half_walls, n, index);
                 let traced = if planar {
                     if halves || form.is_none() {
                         return Err(DocError::Invalid("Thicken has invalid saved source constructions".into()));
@@ -320,7 +340,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             if tools.is_empty() {
                 return Err(DocError::Invalid("pick the surfaces to thicken".into()));
             }
-            warn_empty_cut(st, f, *operation, "a body", warning, |st| apply_traced(doc, st, f, tools, *operation, &crate::plain(targets)))
+            warn_empty_cut(st, f, *operation, "a body", warning, |st| apply_traced(doc, st, f, tools, *operation, &resolved_targets))
         }
         FeatureKind::SurfaceFillet { a, b, radius, trim, extend } => {
             let r = val(vals, radius, Kind::Length)?;
@@ -856,7 +876,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 &ss,
                 axis,
                 &*super::axis_state(doc, st, f.component, axis)?,
-                &|name| construction_axis_in(Some(doc), st, name, f.component),
+                &|id| construction_axis_unreversed_in(doc, st, id, f.component),
                 &|owner, curve| {
                     if owner == sketch.0 {
                         return sketch_line_world(&ss, curve);
@@ -2145,7 +2165,15 @@ fn mutual_trim(
     let (ta, tb) = (Traced::step(ta, &[&a.traced()]), Traced::step(tb, &[&shown]));
     if stitch {
         let sewn = kernel::stitch(&[&ta.body, &tb.body], 0.0)?;
-        if sewn.edge_count() >= ta.body.edge_count() + tb.body.edge_count() {
+        // Sewn is an edge between a face of one and a face of the other. Counting edges misses
+        // it where one cut is longer than the other: the stitch splits the longer one where the
+        // shorter ends, and the sewn body then has more edges than the two had (#32972). Where
+        // the stitch's history can't say which faces came from which, the count decides as before.
+        let met = match kernel::sewn_seams(&sewn) {
+            Ok(seams) => !seams.is_empty(),
+            Err(_) => sewn.edge_count() < ta.body.edge_count() + tb.body.edge_count(),
+        };
+        if !met {
             return Err(DocError::Invalid("the trimmed surfaces don't meet along an edge: they can't be stitched".into()));
         }
         let sewn = Traced::step(sewn, &[&ta, &tb]);
