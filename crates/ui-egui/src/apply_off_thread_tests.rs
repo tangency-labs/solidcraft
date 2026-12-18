@@ -1643,3 +1643,52 @@ fn a_cancelled_gated_model_render_with_path_says_file_may_be_written() {
         h.app.apply_gate = None;
     }
 }
+
+/// Frames until nothing computes off the window thread (a few seconds at most).
+fn until_computed(h: &mut Harness) {
+    for _ in 0..1000 {
+        if h.app.computing_since().is_none() {
+            break;
+        }
+        h.frames(1);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    h.frames(1);
+}
+
+/// Ticket 7072: a kernel switch (Preferences' Kernel) builds the shown design again off the
+/// window thread, as Compute All does, so a kernel that never answers leaves the window working:
+/// the switch returns with the rebuild computing and the window's model as it was, and the
+/// design is built anew once it is in. The design in another tab is not built on the window
+/// thread either: it is built anew, off the window thread, when it is next shown.
+#[test]
+fn a_kernel_switch_builds_the_designs_again_off_the_window_thread() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    h.frames(1);
+    let tab_a = h.app.docs.current_tab();
+    crate::documents::new_tab(&mut h.app);
+    h.app.run("solid.box", json!({"length": 20, "width": 10, "height": 10})).unwrap();
+    h.frames(1);
+    let shown = h.app.session.model.state();
+    let hidden = slot(&mut h, tab_a).session.model.state();
+    let hidden_evaluations = slot(&mut h, tab_a).session.evaluation_count();
+
+    crate::prefs::rebuild_open_designs(&mut h.app);
+    assert!(std::sync::Arc::ptr_eq(&shown, &h.app.session.model.state()), "the window thread built the shown design");
+    assert!(h.app.computing_since().is_some(), "the rebuild computes off the window thread");
+    assert_eq!(slot(&mut h, tab_a).session.evaluation_count(), hidden_evaluations, "the hidden design was built on the window thread");
+    assert!(slot(&mut h, tab_a).kernel_rebuild_owed);
+    until_computed(&mut h);
+    assert!(!std::sync::Arc::ptr_eq(&shown, &h.app.session.model.state()), "the shown design was not built anew");
+    h.step(&json!({"expect":{"bodies":1,"volume":2000}})).unwrap();
+
+    assert!(crate::documents::select_tab(&mut h.app, tab_a));
+    assert!(std::sync::Arc::ptr_eq(&hidden, &h.app.session.model.state()), "showing the design built it on the window thread");
+    assert!(h.app.computing_since().is_some(), "the design shown again is built anew off the window thread");
+    until_computed(&mut h);
+    assert!(!std::sync::Arc::ptr_eq(&hidden, &h.app.session.model.state()), "the design shown again was not built anew");
+    h.step(&json!({"expect":{"bodies":1,"volume":1000}})).unwrap();
+}
