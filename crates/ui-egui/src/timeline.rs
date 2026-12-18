@@ -139,6 +139,16 @@ pub(crate) fn transport_availability(app: &SolveApp, control: crate::ui_kit::His
     if info.enabled { Ok(()) } else { Err(info.disabled_reason.unwrap_or_else(|| info.label.to_owned())) }
 }
 
+/// Whether the History panel is a vertical list: anywhere but the bottom row, where it is the strip
+/// or the 2D Timeline.
+pub(crate) fn history_is_list(app: &SolveApp) -> bool {
+    app.panel_runtime().is_none_or(|runtime| {
+        !runtime.layout().layout().sections.iter().any(|section| {
+            section.location.zone() == solidcraft_engine::panels::Zone::Bottom && section.tabs.iter().any(|instance| instance.0 == "history")
+        })
+    })
+}
+
 /// The features the History controls step through: those the bottom bar shows (one component's
 /// and those inside it while the bar shows one, without the components kept out of the bar), or
 /// every feature for the History on the left or in the browser, or when Preferences > Layout
