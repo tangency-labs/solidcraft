@@ -944,23 +944,24 @@ impl SurfaceIntersector<'_> {
                     // For single intersection points
                     if sol.solution_type == SolutionType::SingleValue {
                         // (not upstream, #34749) the curve's parameter names a point of the
-                        // boundary only where the curve is the boundary's iso curve
-                        if let Some(t) = self.boundary_parameter(
-                            k,
-                            this,
-                            &tgt_curve,
-                            par(&sol.start, 0),
-                            &bsc_ivl,
-                            this_uv,
-                        )? {
-                            if let Some(p) = sol.start.parameters.get_mut(0) {
-                                *p = t;
-                            }
-                        }
+                        // boundary only where the curve is the boundary's iso curve: the
+                        // boundary's own parameter is used for this surface's UV, while the
+                        // solution keeps the curve's, which names the curve's point (a
+                        // touching point's `curve_point` in `use_boundary_point`)
+                        let this_t = self
+                            .boundary_parameter(
+                                k,
+                                this,
+                                &tgt_curve,
+                                par(&sol.start, 0),
+                                &bsc_ivl,
+                                this_uv,
+                            )?
+                            .unwrap_or_else(|| par(&sol.start, 0));
                         let mut uvs = [Point2::new(0.0, 0.0); 2];
                         *at_mut(&mut uvs, other) =
                             Point2::new(par(&sol.start, 1), par(&sol.start, 2));
-                        *at_mut(&mut uvs, this) = this_uv(par(&sol.start, 0));
+                        *at_mut(&mut uvs, this) = this_uv(this_t);
 
                         // skip start points which are on surface singularities
                         if surface_is_singularity(k, self.surface(this), *at(&uvs, this))?
