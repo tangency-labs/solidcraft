@@ -1952,7 +1952,7 @@ pub(super) fn sheet_eval(
             }
             Ok(())
         }
-        FeatureKind::SheetContour { sketch, curves, distance, radius, rule, orientation, symmetric, flip, reverse } => {
+        FeatureKind::SheetContour { sketch, curves, distance, radius, rule, orientation, symmetric, flip, reverse, arcs } => {
             let ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?.clone();
             // The profile as the sketch draws it, exactly, end to end, and the sketch curve each
             // of its pieces was drawn on with the piece's key, the curves put in chain order first
@@ -1991,8 +1991,28 @@ pub(super) fn sheet_eval(
             // Mirroring the sketch swaps the material side too. A sheet made from surfaces (#6748):
             // each piece pushed out along the normal is a panel of it.
             let name = new_name(st, f, 0);
-            let (sheet, solid) =
-                crate::SurfaceSheet::contour(&name, &r.name, &rule, &plane, &segs, w, depth, *symmetric, *flip != *reverse, f.id, &drawn)?;
+            let arcs_as_rolls = match arcs.as_deref() {
+                None => false,
+                Some("roll") => true,
+                Some(other) => return Err(DocError::Invalid(format!("a contour flange's arcs are `roll` or left out, not `{other}`"))),
+            };
+            let (sheet, solid, note) = crate::SurfaceSheet::contour(
+                &name,
+                &r.name,
+                &rule,
+                &plane,
+                &segs,
+                w,
+                depth,
+                *symmetric,
+                *flip != *reverse,
+                f.id,
+                &drawn,
+                arcs_as_rolls,
+            )?;
+            if let Some(note) = note {
+                append_warning(warning, note);
+            }
             st.bodies.push(new_sheet_body(name, &sheet, solid, f.id));
             st.surface_sheets.push(sheet);
             Ok(())

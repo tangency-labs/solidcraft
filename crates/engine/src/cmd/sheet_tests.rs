@@ -1301,9 +1301,9 @@ fn contour_flange_orientation_tracks_all_segments_of_a_bent_chain() {
 }
 
 /// Main's #15287, on a sheet made from surfaces (#6748): a contour flange takes tangent arcs, and a
-/// drawn arc is a rolled panel that keeps its own radius (a modelled cylinder face is a roll, a
-/// sharp corner a bend at the rule's radius), so its development is the roll's, with the numbers
-/// main gave the bend.
+/// drawn arc between two lines is a bend that keeps its own radius (#34077; a modelled cylinder
+/// face is a roll, a sharp corner a bend at the rule's radius), so its development is the
+/// bend's, which at this rule's K of 0.5 is the roll's length, with the numbers main gave it.
 #[test]
 fn contour_flange_takes_tangent_arcs_and_develops_their_bends() {
     // A 90° arc after a 30 mm line and before a 20 mm line. The chain turns toward the material,
@@ -1324,13 +1324,13 @@ fn contour_flange_takes_tangent_arcs_and_develops_their_bends() {
     let (f, [across, got]) = contour_flat(&mut s);
     let want = 50.0 + FRAC_PI_2 * (8.0 + 0.5 * 2.0);
     assert!((got - want).abs() < 1e-6 && (across - 50.0).abs() < 1e-6, "{got} vs {want}: {f}");
-    // One roll, no bend: inside radius 8, a quarter turn, as wide in the flat as its neutral arc.
-    assert_eq!(f["bends"].as_array().map(Vec::len), Some(0), "{f}");
-    let rolls = f["roll_table"].as_array().cloned().unwrap_or_default();
-    assert_eq!(rolls.len(), 1, "{f}");
-    assert!((rolls[0]["radius"].as_f64().unwrap_or(0.0) - 8.0).abs() < 1e-9, "{f}");
-    assert!((rolls[0]["angle_deg"].as_f64().unwrap_or(0.0) - 90.0).abs() < 1e-9, "{f}");
-    assert!((rolls[0]["width"].as_f64().unwrap_or(0.0) - FRAC_PI_2 * 9.0).abs() < 1e-9, "{f}");
+    // One bend, no roll: inside radius 8, a quarter turn, as wide in the flat as its neutral arc.
+    assert_eq!(f["rolls"].as_u64().unwrap_or(0), 0, "{f}");
+    let bends = f["bends"].as_array().cloned().unwrap_or_default();
+    assert_eq!(bends.len(), 1, "{f}");
+    assert!((bends[0]["radius"].as_f64().unwrap_or(0.0) - 8.0).abs() < 1e-9, "{f}");
+    assert!((bends[0]["angle_deg"].as_f64().unwrap_or(0.0) - 90.0).abs() < 1e-9, "{f}");
+    assert!((bends[0]["allowance"].as_f64().unwrap_or(0.0) - FRAC_PI_2 * 9.0).abs() < 1e-9, "{f}");
     // Main's #15364: the same chain listed out of order builds the same flange, the curves put
     // in chain order before their segments are joined.
     run(&mut s, "edit.undo", json!({}));
@@ -1379,23 +1379,58 @@ fn contour_flat(s: &mut Session) -> (Value, [f64; 2]) {
     (f, sides)
 }
 
-/// A contour flange through a tangent arc rolls the arc (#6748): a 30 mm line, a quarter turn of
-/// radius 8 tangent to it, and a 20 mm line, pushed 50 along the sketch's normal under a rule 2
-/// thick, K 0.4. The arc is a roll that keeps its own radius, joined to the lines by seams: the
+/// A contour flange's arc that ends the chain stays a roll (#6748, #34077): a 30 mm line and a quarter turn of
+/// radius 8 tangent to it, which ends the chain, pushed 50 along the sketch's normal under a rule 2
+/// thick, K 0.4. The arc is a roll that keeps its own radius, joined to the line by a seam: the
 /// flat has no bend. Its material on the right of the travel (counterclockwise round the arc) lies
 /// outside the arc, so the drawn arc is the roll's inside, R 8, and its outside R 10. The develop
 /// engine lays a roll out at its neutral surface, which for a roll lies at mid-thickness, K 0.5
 /// whatever the rule's K (`ROLL_K` in `Flatten::of`: R + 0.5·T with the material outward,
-/// R − 0.5·T inward), here 8 + 1 = 9: the flat is 30 + (π/2)·9 + 20 = 64.137167 long and 50
+/// R − 0.5·T inward), here 8 + 1 = 9: the flat is 30 + (π/2)·9 = 44.137167 long and 50
 /// across. Flipped, the material lies inside the arc: the drawn arc is the roll's outside, R 8,
-/// its inside 6, its neutral surface 7, and the flat 30 + (π/2)·7 + 20 = 60.995574 long. The
-/// folded volume is the lines' 2·50·(30 + 20) = 5000 and the roll's ring sector,
-/// (π/2)(10² − 8²)/2·50 = 450π (flipped (π/2)(8² − 6²)/2·50 = 350π): 6413.716694 (6099.557429).
+/// its inside 6, its neutral surface 7, and the flat 30 + (π/2)·7 = 40.995574 long. The
+/// folded volume is the line's 2·50·30 = 3000 and the roll's ring sector,
+/// (π/2)(10² − 8²)/2·50 = 450π (flipped (π/2)(8² − 6²)/2·50 = 350π): 3000 + 450π (3000 + 350π).
 /// With the neutral surface at mid-thickness that is the flat's area times T exactly:
-/// 2·50·(50 + 4.5π) = 5000 + 450π (flipped 2·50·(50 + 3.5π) = 5000 + 350π).
+/// 2·50·(30 + 4.5π) = 3000 + 450π (flipped 2·50·(30 + 3.5π) = 3000 + 350π).
 #[test]
 fn a_contour_flange_rolls_a_tangent_arc_at_its_own_radius() {
     for (flip, neutral, ring) in [(false, 9.0, 450.0 * PI), (true, 7.0, 350.0 * PI)] {
+        let mut s = Session::default();
+        curved_contour_rule(&mut s);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0]], "ids": ["l1"]}));
+        let arc = run(&mut s, "sketch.arc.center_point", json!({"center": [30, 8], "start": [30, 0], "sweep": 90}));
+        let arc = arc["created"]["curves"][0].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"type": "contour", "sketch": "Profile", "curves": ["l1", arc], "distance": 50, "flip": flip}));
+        let (f, sides) = contour_flat(&mut s);
+        // 30 + (π/2)·9 = 44.137167 by 50 (flipped 30 + (π/2)·7 = 40.995574 by 50).
+        let length = 30.0 + FRAC_PI_2 * neutral;
+        let mut want = [50.0, length];
+        want.sort_by(f64::total_cmp);
+        assert!((sides[0] - want[0]).abs() < 1e-6 && (sides[1] - want[1]).abs() < 1e-6, "flip {flip}: {sides:?} vs {want:?}");
+        assert_eq!(f["bends"].as_array().map(Vec::len), Some(0), "flip {flip}: {f}");
+        assert_eq!(f["rolls"].as_u64(), Some(1), "flip {flip}: {f}");
+        // 3000 + 450π (flipped 3000 + 350π), which is 2·length·50.
+        let v = volume(&mut s);
+        assert!(rel(v, 3000.0 + ring) < 1e-9, "flip {flip}: {v} vs {}", 3000.0 + ring);
+        assert!(rel(v, 2.0 * length * 50.0) < 1e-9, "flip {flip}: {v}");
+    }
+}
+
+/// A contour flange's arc between two lines it runs on into is a bend of its own radius
+/// (#34077), not a roll: the same chain as the roll above with a 20 mm line after the arc, under a
+/// rule 2 thick, K 0.4, its bend radius 2 (not the arc's). The lines run on to their virtual
+/// sharp, (38, 0), and one bend of the arc's inside radius sits there: R 8 (flipped, the
+/// material inside the arc, the drawn arc is the outside: R 8 − 2 = 6). The body is the roll's,
+/// so its volume is unchanged: 5000 + 450π (flipped 5000 + 350π). The flat differs from the
+/// roll's, laid out at K 0.5, by (K − 0.5)·T·sweep = (0.4 − 0.5)·2·(π/2) = −0.314159:
+/// 30 + (π/2)·9 + 20 − 0.314159 = 63.823008 long (flipped 60.995574 + 20 − 0.314159 = 60.681415
+/// after the 30 + (π/2)·7 + 20 = 60.995574 roll), 50 across.
+#[test]
+fn a_contour_flange_arc_between_two_lines_is_a_bend_of_its_own_radius() {
+    for (flip, neutral, ring, inside) in [(false, 9.0, 450.0 * PI, 8.0), (true, 7.0, 350.0 * PI, 6.0)] {
         let mut s = Session::default();
         curved_contour_rule(&mut s);
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
@@ -1406,17 +1441,44 @@ fn a_contour_flange_rolls_a_tangent_arc_at_its_own_radius() {
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "sheet.flange", json!({"type": "contour", "sketch": "Profile", "curves": ["l1", arc, "l2"], "distance": 50, "flip": flip}));
         let (f, sides) = contour_flat(&mut s);
-        // 30 + (π/2)·9 + 20 = 64.137167 by 50 (flipped 30 + (π/2)·7 + 20 = 60.995574 by 50).
-        let length = 30.0 + FRAC_PI_2 * neutral + 20.0;
+        let length = 30.0 + FRAC_PI_2 * neutral + 20.0 - (0.5 - 0.4) * 2.0 * FRAC_PI_2;
         assert!((sides[0] - 50.0).abs() < 1e-6 && (sides[1] - length).abs() < 1e-6, "flip {flip}: {sides:?} vs {length}");
-        assert_eq!(f["bends"].as_array().map(Vec::len), Some(0), "flip {flip}: {f}");
-        assert_eq!(f["rolls"].as_u64(), Some(1), "flip {flip}: {f}");
-        // 5000 + 450π = 6413.716694 (flipped 5000 + 350π = 6099.557429), which is
-        // 2·64.137167·50 = 6413.716694 (flipped 2·60.995574·50 = 6099.557429).
+        assert_eq!(f["bends"].as_array().map(Vec::len), Some(1), "flip {flip}: {f}");
+        assert_eq!(f["rolls"].as_u64().unwrap_or(0), 0, "flip {flip}: {f}");
+        let radius = f["bends"][0]["radius_mm"].as_f64().or_else(|| f["bends"][0]["radius"].as_f64());
+        assert!(radius.is_some_and(|r| (r - inside).abs() < 1e-6), "flip {flip}: {inside} vs {f}");
         let v = volume(&mut s);
         assert!(rel(v, 5000.0 + ring) < 1e-9, "flip {flip}: {v} vs {}", 5000.0 + ring);
-        assert!(rel(v, 2.0 * length * 50.0) < 1e-9, "flip {flip}: {v}");
     }
+}
+
+/// A design saved before #34077 (`arcs: "roll"` on its contour flange) keeps its arc a roll
+/// between two lines: no bend, the flat at K 0.5.
+#[test]
+fn a_contour_flange_saved_with_arcs_as_rolls_keeps_the_roll() {
+    let mut s = Session::default();
+    curved_contour_rule(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0]], "ids": ["l1"]}));
+    let arc = run(&mut s, "sketch.arc.center_point", json!({"center": [30, 8], "start": [30, 0], "sweep": 90}));
+    let arc = arc["created"]["curves"][0].clone();
+    run(&mut s, "sketch.line", json!({"points": [[38, 8], [38, 28]], "ids": ["l2"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"type": "contour", "sketch": "Profile", "curves": ["l1", arc, "l2"], "distance": 50}));
+    {
+        let doc = std::sync::Arc::make_mut(&mut s.doc);
+        for feature in doc.features.iter_mut() {
+            if let solidcraft_doc::FeatureKind::SheetContour { arcs, .. } = &mut feature.kind {
+                *arcs = Some("roll".into());
+            }
+        }
+    }
+    s.refresh();
+    let (f, sides) = contour_flat(&mut s);
+    let length = 30.0 + FRAC_PI_2 * 9.0 + 20.0;
+    assert!((sides[1] - length).abs() < 1e-6, "{sides:?} vs {length}");
+    assert_eq!(f["bends"].as_array().map(Vec::len), Some(0), "{f}");
+    assert_eq!(f["rolls"].as_u64(), Some(1), "{f}");
 }
 
 /// A single half turn is a half pipe (#6748): an arc of radius 20 round 180°, pushed 50, a sheet

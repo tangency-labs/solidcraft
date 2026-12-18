@@ -5303,6 +5303,11 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         *sketch = Some(*before);
         *profiles = picked.clone();
     }
+    // A contour flange keeps `arcs` (its arcs built as rolls, as designs saved before #34077 have
+    // them) through an edit: the command has no parameter for it.
+    if let (FeatureKind::SheetContour { arcs: before, .. }, FeatureKind::SheetContour { arcs, .. }) = (&old.kind, &mut new.kind) {
+        arcs.clone_from(before);
+    }
     // A Join To Object keeps its rule for the bodies it runs to through an edit that doesn't
     // say: an older design's still joins them whatever its targets say (#6424), and one from
     // before #6424 still leaves them apart (#8151). Either side can run to one: `to`, or the

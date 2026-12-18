@@ -1053,7 +1053,8 @@ fn undescribed(root: &Value, node: &Value, v: &Value, path: &str, out: &mut Vec<
 fn a_flat_pattern_reply_has_no_key_its_schema_leaves_out() {
     let schema = output_schema_for::<FlatPatternResult>();
     let schema = schema.as_value();
-    // A 90° roll between two flat panels: a contour flange along a line, an arc and a line.
+    // A 90° roll after a flat panel: a contour flange along a line and an arc that ends the chain
+    // (an arc between two lines is a bend, #34077).
     let h = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
     let mut rolled = Session::default();
     for (id, p) in [
@@ -1061,9 +1062,8 @@ fn a_flat_pattern_reply_has_no_key_its_schema_leaves_out() {
         ("sketch.create", json!({"plane": "XY", "name": "Arc"})),
         ("sketch.line", json!({"points": [[0, 0], [30, 0]], "ids": ["l1"]})),
         ("sketch.arc.three_point", json!({"start": [30, 0], "end": [40, -10], "through": [30.0 + h, -10.0 + h], "id": "a1"})),
-        ("sketch.line", json!({"points": [[40, -10], [40, -30]], "ids": ["l2"]})),
         ("sketch.finish", json!({})),
-        ("sheet.flange", json!({"sketch": "Arc", "curves": ["l1", "a1", "l2"], "distance": 50, "rule": "R"})),
+        ("sheet.flange", json!({"sketch": "Arc", "curves": ["l1", "a1"], "distance": 50, "rule": "R"})),
     ] {
         quiet(&mut rolled, id, p);
     }
