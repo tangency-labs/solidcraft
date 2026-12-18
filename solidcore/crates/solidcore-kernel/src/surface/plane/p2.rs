@@ -1395,6 +1395,18 @@ impl Plane {
         // build an output curve for every keeper interval
         let mut prev_keep: Option<u8> = None;
         let mut touches: Vec<Point3> = Vec::new();
+        // Not upstream (#33610): the ends of the kept stretches. A graze there (a side
+        // tangent at the point where the curve crosses into the domain) is on a kept
+        // curve already, and a point curve must not lie on another curve.
+        let mut kept_ends: Vec<Point3> = Vec::new();
+        if purpose != ClipPurpose::Section && !grazes.is_empty() {
+            for ((&s_param, &e_param), &keep) in starts.iter().zip(&ends).zip(&keeps) {
+                if keep == 1 {
+                    kept_ends.push(curve.evaluate_point(k, s_param)?);
+                    kept_ends.push(curve.evaluate_point(k, e_param)?);
+                }
+            }
+        }
         for ((&s_param, &e_param), &keep) in starts.iter().zip(&ends).zip(&keeps) {
             // degenerate curves for tangency intersections
             if keep == 0 && prev_keep == Some(0) {
@@ -1424,7 +1436,11 @@ impl Plane {
                             continue;
                         }
                         let point = curve.evaluate_point(k, t)?;
-                        if touches.iter().any(|q| q.distance(point) <= tol_3d) {
+                        if touches
+                            .iter()
+                            .chain(&kept_ends)
+                            .any(|q| q.distance(point) <= tol_3d)
+                        {
                             continue;
                         }
                         let bsp = BSplineCurve::create_degenerate_curve(3, point)?;
@@ -2960,6 +2976,54 @@ mod tests {
             )
             .unwrap();
         assert!(clear.is_empty());
+    }
+
+    /// #33610: a unit circle clipped to x = [0, 2], y = [-1, 1] is tangent to the top and
+    /// bottom sides at (0, ±1), where it crosses the left side. Those grazes are the ends
+    /// of the two kept arcs, so no point curve is made there: two arcs and nothing else.
+    #[test]
+    fn a_graze_at_a_kept_arc_end_is_no_touch() {
+        let k = Kernel::default();
+        let circle = Curve::from(
+            Ellipse::new_circle(
+                &k,
+                Vec3::ZERO,
+                Vec3::X,
+                Vec3::Y,
+                Extent1d::from_min_max(0.0, 360.0),
+                1.0,
+                &EllipseOptions::default(),
+            )
+            .unwrap(),
+        );
+        let tolerance = 1e-6;
+        let domain = Extent2d::from_bounds(0.0, -1.0, 2.0, 1.0);
+        let plane = rect();
+        for (name, pieces) in [
+            (
+                "trim",
+                plane
+                    .trim_curve_to_plane_domain(&k, &domain, &circle, tolerance)
+                    .unwrap(),
+            ),
+            (
+                "joined",
+                plane
+                    .trim_curve_to_plane_domain_joined(&k, &domain, &circle, tolerance)
+                    .unwrap(),
+            ),
+        ] {
+            assert_eq!(pieces.len(), 2, "{name}: the two arcs only");
+            for piece in &pieces {
+                assert!(
+                    !piece.is_degenerate(&k, tolerance, None).unwrap(),
+                    "{name}: a point curve on a kept arc's end"
+                );
+                let ivl = piece.natural_interval();
+                let mid = piece.evaluate_point(&k, ivl.mid()).unwrap();
+                assert!(mid.x > 0.5, "{name}: {mid:?} is on the kept side");
+            }
+        }
     }
 
     #[test]
