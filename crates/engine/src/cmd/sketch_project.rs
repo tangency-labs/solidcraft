@@ -369,10 +369,7 @@ fn world_body(s: &Session, name: &str, path: Option<&[u64]>) -> Option<WorldBody
 /// without a name (a first placement, or the root's) has a vertex there, or none does: the pick
 /// then goes on as before.
 fn vertex_owner(s: &Session, id: u64, world: Vec3) -> Option<String> {
-    further_owner(s, id, world, |b, p| {
-        let i = solidcraft_doc::naming::vertex_index_at(b, p)?;
-        b.body.vertex_point(i).map(|q| q.dist(p))
-    })
+    further_owner(s, id, world, |b, p| solidcraft_doc::naming::vertex_near(b, p).map(|(_, d)| d))
 }
 
 /// [`vertex_owner`] for a point on an edge: the further placement whose body has the nearest
