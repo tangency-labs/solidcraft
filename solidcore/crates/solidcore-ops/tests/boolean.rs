@@ -1377,6 +1377,53 @@ fn a_hole_whose_axis_misses_an_equal_crossing_holes_by_a_hair_cuts() {
     }
 }
 
+/// A hole of radius 1 along y beside a hole of radius 2.5 along z, its axis 3.5 − ε from the
+/// first's, so that its wall dips ε into the first hole across their axes' common
+/// perpendicular (tangency-labs/solidcraft#31988: a hole crossing the start of a round, 2e-6
+/// past its tangent wall). Up to the contact tolerance the walls touch at one point; the loop a
+/// traced curve gave round it, 2√(2 · 2.5 · ε) long, was refused at the round. Each cut is one
+/// valid solid of the block less both holes (what they share is under 1e-9 mm³).
+#[test]
+fn a_hole_whose_wall_dips_a_hair_into_a_crossing_hole_cuts_as_touching() {
+    all_fixes();
+    let (r, s) = (2.5, 1.0);
+    let want = 25.0 * 20.9 * 10.0 - PI * r * r * 10.0 - PI * s * s * 20.9;
+    for eps in [-1e-7, 1e-7, 2e-6, 1e-5] {
+        let block = make_box([0.0, -10.45, 0.0], [25.0, 20.9, 10.0]).unwrap();
+        let along_z = solidcore_ops::make_cylinder([12.5, 0.0, -1.0], r, 12.0).unwrap();
+        let first = boolean(block, along_z, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let rim = [Curve::Arc {
+            center: [12.5 + r + s - eps, -11.45, 5.0],
+            axis: [0.0, 1.0, 0.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: s,
+            start: 0.0,
+            end: TAU,
+        }];
+        let along_y = extrude(
+            &rim,
+            [0.0, 1.0, 0.0],
+            22.9,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let cut = boolean(first, along_y, BooleanOp::Subtract);
+        let cut = cut.unwrap_or_else(|e| panic!("{eps}: {e:?}")).unwrap();
+        let report = cut.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{eps}: {}", report.text);
+        assert_eq!(cut.solid_count().unwrap(), 1, "{eps}");
+        assert!(
+            near(volume(&cut), want),
+            "{eps}: {}, closed form {want}",
+            volume(&cut)
+        );
+    }
+}
+
 /// The area two circles of radius `r` whose centres are `d` apart have in common.
 #[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn lens_area(r: f64, d: f64) -> f64 {

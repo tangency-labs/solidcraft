@@ -1305,6 +1305,16 @@ impl Cone {
                 }
             }
         } else {
+            let faces = surfaces
+                .iter()
+                .all(|s| s.is_some_and(|s| s.owner_zone_tol_3d().is_some()));
+            if faces
+                && self.is_cylinder()
+                && other.is_cylinder()
+                && crossed_walls_in_contact(k, self, domain, other, other_domain, tol, out)?
+            {
+                return Ok(false);
+            }
             if !self.is_cylinder()
                 || !other.is_cylinder()
                 || (self.top_radius() - other.top_radius()).abs() > tol
@@ -1374,6 +1384,69 @@ impl Cone {
         }
         Ok(false)
     }
+}
+
+/// Not upstream (#31988): the walls of two cylinders whose axes are not parallel, both bounding
+/// faces, that overlap past touching from outside by no more than the contact tolerance
+/// (`within_contact_tol`, as parallel walls are read, WR-787) touch at one point: on the
+/// axes' common perpendicular, midway between the walls. A traced curve would instead be the
+/// small loop round that point inside which the walls lie within the overlap of each other (a
+/// hole crossing the start of a round, 2e-6 past its tangent wall, cut one 11 µm across),
+/// whose ends no edge beside it has.
+///
+/// Returns whether the contact was decided: `false` (and `out` untouched) where the walls
+/// are apart, overlap past the tolerance or one lies inside the other, or the point is
+/// outside either face, for the general intersection to decide.
+fn crossed_walls_in_contact(
+    k: &Kernel,
+    a: &Cone,
+    domain: &Extent2d,
+    b: &Cone,
+    other_domain: &Extent2d,
+    tol: f64,
+    out: &mut SurfaceIntersection,
+) -> Result<bool> {
+    let (oa, ua) = (a.rev().position().origin(), a.rev().position().z_axis());
+    let (ob, ub) = (b.rev().position().origin(), b.rev().position().z_axis());
+    let n = ua.cross(ub);
+    let nn = n.dot(n);
+    if nn <= EFF_ZERO {
+        return Ok(false);
+    }
+    let w = ob - oa;
+    let pa = oa + (w.cross(ub).dot(n) / nn) * ua;
+    let pb = ob + (w.cross(ua).dot(n) / nn) * ub;
+    let d = pa.distance(pb);
+    let (ra, rb) = (a.bot_radius(), b.bot_radius());
+    let overlap = ra + rb - d;
+    let size = pa.max_dimension().max(pb.max_dimension()) + ra.max(rb);
+    if overlap.is_nan()
+        || overlap <= 0.0
+        || d <= ra.max(rb)
+        || !within_contact_tol(overlap, contact_tol_3d(k), size)
+    {
+        return Ok(false);
+    }
+    let point = pa + (ra - 0.5 * overlap) / d * (pb - pa);
+    let zero = EFF_ZERO * (1.0 + point.max_dimension());
+    for (cone, face, radius) in [(a, domain, ra), (b, other_domain, rb)] {
+        let Some(inv) = intersection_inversion(cone, k, point, zero.max(overlap))? else {
+            return Ok(false);
+        };
+        if inv.location == LocationType::Exterior {
+            return Ok(false);
+        }
+        let uv = nurbs_uv_status_ignored(cone, k, inv.uv)?;
+        if !face.contains_point(uv, tol.max(tol / radius.max(EFF_ZERO))) {
+            return Ok(false);
+        }
+    }
+    add(
+        out,
+        Curve::from(BSplineCurve::create_degenerate_curve(3, point)?),
+        TsectCurveType::Touching,
+    );
+    Ok(true)
 }
 
 /// Not upstream: the walls of two cones with parallel axes, one of them not a cylinder, that
