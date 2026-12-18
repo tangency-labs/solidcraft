@@ -183,7 +183,7 @@ impl PartsList {
                 Quantity::Length(mm) => Some(format_length(mm, units, 2)),
                 Quantity::Unknown(_) => None,
             };
-            // Its numbers with the decimal mark of the drawing's language.
+            // Its numbers with the drawing's decimal mark (`Drawing::decimal_marker`).
             let written = |number: Option<String>| number.map(|number| marker.written(&number).into_owned());
             let values = [("quantity", written(quantity)), ("mass", written(self.mass.text(row.mass)))];
             fields.extend(values.into_iter().filter_map(|(key, value)| Some((key.to_string(), value?))));

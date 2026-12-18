@@ -1829,13 +1829,14 @@ fn a_turned_views_label_reads_its_angle() {
     assert!(d.view(front).unwrap().needs_letter(), "a turned base view");
     d.give_letter(front).unwrap();
     assert_eq!(d.label_text(front, &english).as_deref(), Some("VIEW B 90°"));
-    // In a language that writes a decimal comma, its turn does too (#19884); its letter never changes.
+    // Its turn takes the drawing's decimal mark, its profile's (#19884): a French drawing keeps the
+    // point its profile writes, and a profile that writes a comma turns it; its letter never changes.
     view_mut(&mut d, top).rotation = 22.5;
     view_mut(&mut d, top).label.as_mut().unwrap().show_letter = true;
     d.language = "fr".into();
-    assert_eq!(d.label_text(top, &english).as_deref(), Some("VIEW A 22,5°"));
-    d.language = "ja".into();
     assert_eq!(d.label_text(top, &english).as_deref(), Some("VIEW A 22.5°"));
+    d.drafting_profile = crate::drafting_profile::DraftingProfile::library().into_iter().find(|p| p.id == "iso_129_1");
+    assert_eq!(d.label_text(top, &english).as_deref(), Some("VIEW A 22,5°"));
 }
 
 /// A flat pattern view's label never gives its turn (#23254): a blank has no natural orientation, so

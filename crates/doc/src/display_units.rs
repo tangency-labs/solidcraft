@@ -66,14 +66,6 @@ impl DecimalMarker {
         }
     }
 
-    /// The decimal mark `language` (a BCP 47 tag, as a drawing stores it) writes, by its base
-    /// language: a comma for [`COMMA_LANGUAGES`], a point for any other. What a drawing's own text
-    /// prints its numbers with (#19884); a dimension's value keeps its drafting profile's mark.
-    pub fn of_language(language: &str) -> DecimalMarker {
-        let base = language.split(['-', '_']).next().unwrap_or(language);
-        if COMMA_LANGUAGES.iter().any(|comma| comma.eq_ignore_ascii_case(base)) { Self::Comma } else { Self::Point }
-    }
-
     /// `number`, written with a decimal point and no other `.` (`0.25 kg`, `2.5:1`, `30.5°`), with
     /// this mark.
     pub fn written(self, number: &str) -> Cow<'_, str> {
@@ -83,19 +75,6 @@ impl DecimalMarker {
         }
     }
 }
-
-/// The languages that write a decimal comma with Latin digits, by base language: CLDR 49's
-/// `numbers/symbols[@numberSystem="latn"]/decimal` for each language SolidCraft has a catalog in
-/// (every one of them defaults to Latin digits). [`POINT_LANGUAGES`] lists the others, so a new
-/// language is placed on purpose.
-pub const COMMA_LANGUAGES: [&str; 29] = [
-    "bg", "bs", "ca", "cs", "da", "de", "es", "eu", "fi", "fr", "gl", "hr", "hu", "id", "it", "ka", "lo", "lv", "nb", "nl", "pl", "pt", "ro", "ru",
-    "sr", "sv", "tr", "uk", "vi",
-];
-
-/// The languages that write a decimal point with Latin digits, by base language (CLDR 49, as
-/// [`COMMA_LANGUAGES`]).
-pub const POINT_LANGUAGES: [&str; 8] = ["ar", "en", "he", "hi", "ja", "ko", "ms", "zh"];
 
 /// How an exact tie in the prepared decimal digits is rounded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -950,28 +929,11 @@ mod number_tests {
     use cad_geom::det::DetMath;
     use expr::Kind::{Angle, Length, Mass, Unitless};
 
-    /// Each catalog language's decimal mark is CLDR 49's (`symbols-numberSystem-latn` `decimal`, read
-    /// 17 Dec 2026), by its exact tag or its base language; an unknown or empty tag writes a point,
-    /// and a number with a point is written with the language's mark and nothing else changed.
+    /// A number written with a point takes a comma in its place and nothing else changes; a point
+    /// leaves it as it is.
     #[test]
-    fn a_languages_decimal_mark_is_cldrs() {
+    fn a_decimal_mark_is_written_into_a_number() {
         use DecimalMarker::{Comma, Point};
-        let comma = [
-            "bg", "bs", "ca", "cs", "da", "de", "es", "eu", "fi", "fr", "gl", "hr", "hu", "id", "it", "ka", "lo", "lv", "nb", "nl", "pl", "pt-BR",
-            "pt-PT", "ro", "ru", "sr", "sr-Latn", "sv", "tr", "uk", "vi",
-        ];
-        let point = ["ar", "en", "en-GB", "he", "hi", "ja", "ko", "ms", "zh", "zh-TW"];
-        let cldr = comma.map(|language| (language, Comma)).into_iter().chain(point.map(|language| (language, Point)));
-        for (language, mark) in cldr {
-            assert_eq!(DecimalMarker::of_language(language), mark, "{language}");
-        }
-        for language in ["FR", "fr_CA", "fr-CA", "de-AT"] {
-            assert_eq!(DecimalMarker::of_language(language), Comma, "{language}: its base language's");
-        }
-        for language in ["", "xx", "-", "frx"] {
-            assert_eq!(DecimalMarker::of_language(language), Point, "{language:?}: no language listed");
-        }
-        assert!(COMMA_LANGUAGES.iter().all(|comma| !POINT_LANGUAGES.contains(comma)), "a language has one mark");
         assert_eq!(
             [Comma.written("0.25 kg"), Comma.written("2.5:1"), Comma.written("12.4 g (0.0124 kg)")],
             ["0,25 kg", "2,5:1", "12,4 g (0,0124 kg)"]

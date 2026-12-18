@@ -67,7 +67,7 @@ use solidcraft_geom::paper::line::LineGroup;
 use solidcraft_geom::revision::{RevisionRecord, Tag};
 use solidcraft_geom::title_block::{TitleBlock, TitleBlockLayout};
 
-use crate::display_units::{AlternateUnit, NumberFormat, unit_scale};
+use crate::display_units::{AlternateUnit, DecimalMarker, NumberFormat, unit_scale};
 use crate::drafting_profile::DraftingProfile;
 use crate::format::{CheckNumbers as _, DRAWING};
 use crate::ids::{self, IdSource};
@@ -667,6 +667,14 @@ impl Drawing {
             number.trailing_zeros = true;
         }
         number
+    }
+
+    /// The decimal mark the drawing's own numbers print with (a title block's mass and sheet metal
+    /// fields, its scale, a parts list's quantities, a view label's turn and scale): its drafting
+    /// profile's, as its dimensions' values (#4897). So a drawing saved before keeps the point it
+    /// printed with, whatever its language, and one whose profile writes a comma writes it everywhere.
+    pub fn decimal_marker(&self) -> DecimalMarker {
+        self.drafting_profile().number.marker
     }
 
     /// Read a drawing's JSON (any format this build knows; older ones are upgraded). A drawing

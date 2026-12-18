@@ -854,18 +854,24 @@ fn mass_cell_formats_old_default_kg_g_and_auto_for_small_part() {
     }
 }
 
-/// A drawing in a language that writes a decimal comma prints its mass with one (#19884), on paper
-/// and in `drawing.inspect`, and goes back to a point in one that doesn't; its material is as typed.
+/// A drawing's mass takes its decimal mark, its drafting profile's (#19884), on paper and in
+/// `drawing.inspect`: a profile that writes a comma writes one, and the drawing's language alone
+/// changes nothing, so an older French drawing prints as it did. Its material is as typed.
 #[test]
 fn mass_cell_writes_the_drawings_decimal_mark() {
     let (mut s, _sheet) = mass_drawing(100.0, 10.0, 10.0, Some("PLA"));
     run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": block_with_mass_unit(Some("both"))}));
-    for (language, expected) in [("fr", "12,4 g (0,0124 kg)"), ("pt-BR", "12,4 g (0,0124 kg)"), ("en-GB", "12.4 g (0.0124 kg)")] {
-        run(&mut s, "drawing.set", json!({"language": language}));
-        assert_eq!(inspect_cell_on(&mut s, 0, "mass"), expected, "{language}");
-        assert_eq!(inspect_cell_on(&mut s, 0, "material"), "PLA", "{language}");
+    for (profile, language, expected) in [
+        ("iso_decimal_point", "fr", "12.4 g (0.0124 kg)"),
+        ("iso_129_1", "fr", "12,4 g (0,0124 kg)"),
+        ("iso_129_1", "en-GB", "12,4 g (0,0124 kg)"),
+        ("asme_y14_5", "en-GB", "12.4 g (0.0124 kg)"),
+    ] {
+        run(&mut s, "drawing.set", json!({"profile": profile, "language": language}));
+        assert_eq!(inspect_cell_on(&mut s, 0, "mass"), expected, "{profile} {language}");
+        assert_eq!(inspect_cell_on(&mut s, 0, "material"), "PLA", "{profile} {language}");
     }
-    run(&mut s, "drawing.set", json!({"language": "de"}));
+    run(&mut s, "drawing.set", json!({"profile": "iso_129_1"}));
     run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": block_with_mass_unit(Some("kg"))}));
     assert_eq!(paper_cell_runs_on(&s, 0, "mass"), "0,01 kg");
 }

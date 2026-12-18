@@ -1322,8 +1322,8 @@ impl Drawing {
             if printed.is_empty() { what } else { format!("{printed} {what}") }
         };
         let scale = self.resolve_view(id).ok().map(|resolved| resolved.scale.value).filter(|scale| self.sheet_scale(view.sheet) != Some(*scale));
-        // Its numbers with the decimal mark of the drawing's language, as its words are in it.
-        let marker = crate::display_units::DecimalMarker::of_language(&self.language);
+        // Its numbers with the drawing's decimal mark, its profile's.
+        let marker = self.decimal_marker();
         let turn = view.shows_turn().then(|| format!("{}°", format!("{:.2}", view.rotation).trim_end_matches('0').trim_end_matches('.')));
         let turn = turn.map(|turn| marker.written(&turn).into_owned());
         let letter = label.show_letter.then(|| view.called(words)).flatten();
