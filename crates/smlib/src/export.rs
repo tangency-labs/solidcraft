@@ -1142,8 +1142,41 @@ fn native_ordered(arrays: &Arrays) -> Res<(b::Brep, Report, Order)> {
         }
         faces.push(Face { nurbs, surface, domain, agrees: true, loops: out, records, given });
     }
-    for face in &mut faces {
-        if outer_is_clockwise(face, &edges, largest)? {
+    let reversed: Vec<bool> = {
+        let _pool_held = ExportPoolHeld::take();
+        let workers = if _pool_held.is_some() { export_workers(faces.len()) } else { 1 };
+        if workers > 1 {
+            let chunk = faces.len().div_ceil(workers);
+            let edges_ref = &edges;
+            let groups: Res<Vec<Vec<bool>>> = std::thread::scope(|scope| {
+                let mut slices = faces.chunks(chunk);
+                let first = slices.next().unwrap_or(&[]);
+                let mut handles = Vec::new();
+                for slice in slices {
+                    let h = std::thread::Builder::new()
+                        .name("smlib-export-cw".to_owned())
+                        .stack_size(8 << 20)
+                        .spawn_scoped(scope, move || {
+                            slice.iter().map(|face| outer_is_clockwise(face, edges_ref, largest)).collect::<Res<Vec<bool>>>()
+                        })
+                        .map_err(|_| invalid("outer_is_clockwise worker spawn failed"))?;
+                    handles.push(h);
+                }
+                let mut out = Vec::with_capacity(handles.len() + 1);
+                out.push(first.iter().map(|face| outer_is_clockwise(face, edges_ref, largest)).collect::<Res<Vec<bool>>>()?);
+                for h in handles {
+                    let part = h.join().map_err(|_| invalid("outer_is_clockwise worker panicked"))??;
+                    out.push(part);
+                }
+                Ok(out)
+            });
+            groups?.into_iter().flatten().collect()
+        } else {
+            faces.iter().map(|face| outer_is_clockwise(face, &edges, largest)).collect::<Res<_>>()?
+        }
+    };
+    for (face, is_cw) in faces.iter_mut().zip(reversed) {
+        if is_cw {
             face.agrees = false;
             for l in &mut face.loops {
                 if let Loop::Edges(uses) = l {
@@ -1643,8 +1676,7 @@ fn canonical(parts: Parts, n_vertices: usize, flat: View, tolerances: &Tolerance
         let edge = edge_records.get(e as usize)?;
         Some(EdgeGeometry { curve: edge.nurbs.as_ref().unwrap_or(&edge.curve), interval: edge.interval, tolerance: edge.tolerance })
     };
-    let mut face_records = Vec::with_capacity(face_order.len());
-    for (fi, &f) in face_order.iter().enumerate() {
+    let build_face_record = |fi: usize, f: u32| -> Res<b::Face> {
         let face = faces.get(f as usize).ok_or_else(|| invalid("face"))?;
         let renumbered: Vec<Loop> = face
             .loops
@@ -1671,8 +1703,41 @@ fn canonical(parts: Parts, n_vertices: usize, flat: View, tolerances: &Tolerance
                 }
             });
         }
-        face_records.push(b::Face { nurbs: face.nurbs.clone(), surface: face.surface.clone(), domain: face.domain, loops });
-    }
+        Ok(b::Face { nurbs: face.nurbs.clone(), surface: face.surface.clone(), domain: face.domain, loops })
+    };
+    let _pool_held = ExportPoolHeld::take();
+    let workers = if _pool_held.is_some() { export_workers(face_order.len()) } else { 1 };
+    let face_records: Vec<b::Face> = if workers > 1 {
+        let chunk = face_order.len().div_ceil(workers);
+        let groups: Res<Vec<Vec<b::Face>>> = std::thread::scope(|scope| {
+            let mut slices = face_order.chunks(chunk).enumerate();
+            let first = slices.next();
+            let mut handles = Vec::new();
+            let build_ref = &build_face_record;
+            for (ci, slice) in slices {
+                let base = ci * chunk;
+                let h = std::thread::Builder::new()
+                    .name("smlib-export-face".to_owned())
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, move || slice.iter().enumerate().map(|(off, &f)| build_ref(base + off, f)).collect::<Res<Vec<b::Face>>>())
+                    .map_err(|_| invalid("export face_records worker spawn failed"))?;
+                handles.push(h);
+            }
+            let mut out = Vec::with_capacity(handles.len() + 1);
+            if let Some((ci, slice)) = first {
+                let base = ci * chunk;
+                out.push(slice.iter().enumerate().map(|(off, &f)| build_ref(base + off, f)).collect::<Res<Vec<b::Face>>>()?);
+            }
+            for h in handles {
+                let part = h.join().map_err(|_| invalid("export face_records worker panicked"))??;
+                out.push(part);
+            }
+            Ok(out)
+        });
+        groups?.into_iter().flatten().collect()
+    } else {
+        face_order.iter().enumerate().map(|(fi, &f)| build_face_record(fi, f)).collect::<Res<_>>()?
+    };
     let positions = flat.f(VERTEX_POSITION);
     let vertices = vertex_order
         .iter()
@@ -1848,6 +1913,31 @@ fn split_shared(faces: &mut [Face], edges: &mut Vec<Edge>, shells: &[Vec<(u32, b
 /// where the boundary meets itself: copies would give a face whose loop passes the point twice two
 /// coincident vertices, which SMLib also refuses (test 32). The geometry is unchanged; each copy
 /// is added to `edge_source` with its original's source.
+static EXPORT_POOL_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct ExportPoolHeld;
+
+impl ExportPoolHeld {
+    fn take() -> Option<Self> {
+        EXPORT_POOL_BUSY.compare_exchange(false, true, std::sync::atomic::Ordering::Acquire, std::sync::atomic::Ordering::Relaxed).ok().map(|_| Self)
+    }
+}
+
+impl Drop for ExportPoolHeld {
+    fn drop(&mut self) {
+        EXPORT_POOL_BUSY.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn export_workers(items: usize) -> usize {
+    if cfg!(target_arch = "wasm32") || items < 64 {
+        return 1;
+    }
+    let avail = std::thread::available_parallelism().map_or(1, usize::from);
+    let env_cap = std::env::var("RAYON_NUM_THREADS").ok().and_then(|s| s.parse::<usize>().ok()).filter(|&k| k > 0).unwrap_or(4);
+    avail.min(env_cap).min(4).min(items)
+}
+
 fn split_touching(
     faces: &mut [Face],
     edges: &mut Vec<Edge>,
@@ -1855,12 +1945,19 @@ fn split_touching(
     radial: Option<&Radial>,
     shells: &[Vec<(u32, bool)>],
 ) -> Res<usize> {
-    let in_shell = |f: usize| shells.iter().any(|s| s.iter().any(|&(sf, _)| sf as usize == f));
+    let mut in_shell = vec![false; faces.len()];
+    for s in shells {
+        for &(sf, _) in s {
+            if let Some(slot) = in_shell.get_mut(sf as usize) {
+                *slot = true;
+            }
+        }
+    }
     // The records using each edge, and where each record is: (face, loop, position).
     let mut records_of: Vec<Vec<usize>> = vec![Vec::new(); edges.len()];
     let mut place: HashMap<usize, (usize, usize, usize)> = HashMap::new();
     for (f, face) in faces.iter().enumerate() {
-        if !in_shell(f) {
+        if !in_shell.get(f).copied().unwrap_or(false) {
             continue;
         }
         for (li, (l, records)) in face.loops.iter().zip(&face.records).enumerate() {

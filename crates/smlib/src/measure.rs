@@ -69,6 +69,12 @@ impl Brep {
         core::mass_properties(self.core(), relative_accuracy)
     }
 
+    /// [`Brep::mass_properties`], also returning the exact tight bounding box computed during the
+    /// estimate so callers needing both avoid a second tight-box pass.
+    pub fn mass_properties_with_bounds(&self, relative_accuracy: f64) -> Result<(MassProperties, Option<([f64; 3], [f64; 3])>)> {
+        core::mass_properties_with_bounds(self.core(), relative_accuracy)
+    }
+
     /// The exact axis-aligned box, least corner then greatest: the extrema of every vertex, edge
     /// and face on its exact curve or surface, not grown by tolerances or control hulls.
     pub fn bounds(&self) -> Result<([f64; 3], [f64; 3])> {

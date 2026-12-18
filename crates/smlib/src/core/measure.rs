@@ -41,6 +41,13 @@ pub(crate) fn mass_properties(body: &Body, relative_accuracy: f64) -> Result<Mas
     Ok(MassProperties { area: m.area, volume: m.volume, centroid: m.centroid, moments: m.moments, products: m.products })
 }
 
+/// [`mass_properties`], also returning the exact tight bounding box computed during the estimate.
+pub(crate) fn mass_properties_with_bounds(body: &Body, relative_accuracy: f64) -> Result<(MassProperties, Option<([f64; 3], [f64; 3])>)> {
+    let accuracy = accuracy(relative_accuracy)?;
+    let (m, bounds) = ops_as("mass_properties", &[("brep", body)], measure_error, || body.mass_properties_with_bounds(accuracy))?;
+    Ok((MassProperties { area: m.area, volume: m.volume, centroid: m.centroid, moments: m.moments, products: m.products }, bounds))
+}
+
 /// `smlib_brep_area`: every face counted once ([`Body::area`]).
 pub(crate) fn area(body: &Body, relative_accuracy: f64) -> Result<f64> {
     let accuracy = accuracy(relative_accuracy)?;
