@@ -578,17 +578,33 @@ fn lex_spans(s: &str) -> Result<Vec<(Tok, usize, usize)>, DocError> {
             while cs.get(i).is_some_and(|(_, c)| c.is_alphanumeric() || *c == '_') {
                 i += 1;
             }
-            out.push((Tok::Id(s.get(at(st)..at(i)).unwrap_or_default().to_string()), at(st), at(i)));
-            // A name with dots: a point's coordinate (`p1.x`, `l1.start.x`). The dots are part
-            // of the name, so the name is never a parameter's.
+            // Only .x and .y select sketch coordinates. Keep those as member tokens
+            // even outside sketches. A qualified parameter is one identifier and one
+            // source span for lookup, dependency scans and reference rewrites.
+            let first_end = i;
+            let mut leaf = st;
             while cs.get(i).is_some_and(|(_, c)| *c == '.') && cs.get(i + 1).is_some_and(|(_, c)| c.is_alphabetic() || *c == '_') {
-                out.push((Tok::Op('.'), at(i), at(i + 1)));
                 i += 1;
-                let st = i;
+                leaf = i;
                 while cs.get(i).is_some_and(|(_, c)| c.is_alphanumeric() || *c == '_') {
                     i += 1;
                 }
-                out.push((Tok::Id(s.get(at(st)..at(i)).unwrap_or_default().to_string()), at(st), at(i)));
+            }
+            let id = |a, b| (Tok::Id(s.get(at(a)..at(b)).unwrap_or_default().to_string()), at(a), at(b));
+            if leaf != st && matches!(s.get(at(leaf)..at(i)), Some("x" | "y")) {
+                out.push(id(st, first_end));
+                let mut dot = first_end;
+                while dot < i {
+                    out.push((Tok::Op('.'), at(dot), at(dot + 1)));
+                    let start = dot + 1;
+                    dot = start;
+                    while dot < i && cs.get(dot).is_some_and(|(_, c)| *c != '.') {
+                        dot += 1;
+                    }
+                    out.push(id(start, dot));
+                }
+            } else {
+                out.push(id(st, i));
             }
         } else if c == '°' {
             out.push((Tok::Id("deg".into()), at(i), at(i + 1)));
@@ -759,7 +775,7 @@ fn scan_references(s: &str) -> Vec<String> {
 }
 
 /// The points an expression reads the coordinate of: the point's name and the coordinate
-/// (`x` or `y`), each once. A name with dots is never a parameter's.
+/// (`x` or `y`), each once. A coordinate is never a parameter reference.
 pub fn point_members(s: &str) -> Vec<(String, String)> {
     // The points are looked up on every solve, over the same expressions: the answers are kept
     // (per thread, bounded) as [`references`] keeps its.
@@ -814,7 +830,12 @@ fn scan_point_members(s: &str) -> Vec<(String, String)> {
 
 /// The expression with every reference to `old` renamed to `new` (text otherwise kept).
 pub fn rename_reference(s: &str, old: &str, new: &str) -> String {
-    rename_where(s, old, new, is_reference)
+    rename_references(s, &|name| (name == old).then_some(new))
+}
+
+/// Substitute original references simultaneously, retaining token boundaries.
+pub fn rename_references<'a>(s: &str, lookup: &dyn Fn(&str) -> Option<&'a str>) -> String {
+    rename_where(s, lookup, is_reference)
 }
 
 /// Render a diagnostic formula with its parameter names replaced. A definition or point
@@ -846,18 +867,18 @@ pub fn share_formula(s: &str, mut replace: impl FnMut(&str) -> String) -> Option
 /// `old` that isn't called is renamed (`2 g` was 2 × the parameter `g`). It renames an older
 /// design's parameter named after what is now a unit.
 pub fn rename_word(s: &str, old: &str, new: &str) -> String {
-    rename_where(s, old, new, |toks, i, _| !is_call(toks, i))
+    rename_where(s, &|name| (name == old).then_some(new), |toks, i, _| !is_call(toks, i))
 }
 
 /// `s` with each identifier `old` that `rename` (tokens, its index, `old`) picks replaced by `new`.
-fn rename_where(s: &str, old: &str, new: &str, rename: impl Fn(&[Tok], usize, &str) -> bool) -> String {
+fn rename_where<'a>(s: &str, lookup: &dyn Fn(&str) -> Option<&'a str>, rename: impl Fn(&[Tok], usize, &str) -> bool) -> String {
     let Ok(spans) = lex_spans(s) else { return s.to_string() };
     let toks: Vec<Tok> = spans.iter().map(|(t, _, _)| t.clone()).collect();
     let mut out = String::with_capacity(s.len());
     let mut last = 0;
     for (i, (t, a, b)) in spans.iter().enumerate() {
         if let Tok::Id(id) = t
-            && id == old
+            && let Some(new) = lookup(id)
             && rename(toks.as_slice(), i, id.as_str())
         {
             out.push_str(s.get(last..*a).unwrap_or_default());
@@ -998,6 +1019,12 @@ pub(crate) fn is_name_shaped(s: &str) -> bool {
     matches!(cs.next(), Some(c) if c.is_alphabetic() || c == '_') && cs.all(|c| c.is_alphanumeric() || c == '_')
 }
 
+/// The spelling of a parameter path. The two coordinate suffixes always
+/// belong to sketch points, independent of the contents of a design.
+pub(crate) fn parameter_path(s: &str) -> bool {
+    !s.ends_with(".x") && !s.ends_with(".y") && s.split('.').all(is_name_shaped)
+}
+
 /// A value typed as a definition, `name = expression` (or `#name = expression`, #2371): the name
 /// without the `#` and the text after the first `=`, both trimmed (the text may be empty). `None` for anything else, including text whose
 /// left side is not shaped like a name (`2 = 3`), which stays an ordinary expression and fails
@@ -1009,7 +1036,7 @@ pub fn definition(s: &str) -> Option<(&str, &str)> {
     let rhs = rhs.trim();
     let name = name.strip_prefix('#').unwrap_or(name);
     // `w == 3` is not a definition: a second `=` would read as a formula marker (#4681).
-    (is_name_shaped(name) && !rhs.starts_with('=')).then_some((name, rhs))
+    (parameter_path(name) && !rhs.starts_with('=')).then_some((name, rhs))
 }
 
 /// The expression without the `=` that may mark it as a formula (#4681): `=w / 2` is `w / 2`.
@@ -2660,6 +2687,28 @@ mod tests {
         assert!((v["mixed"].v - 27.4).abs() < 1e-9);
         assert!((value_in_unit(v["b"], "in") - 3.0).abs() < 1e-12);
         assert!((value_in_unit(Value::angle(std::f64::consts::PI), "deg") - 180.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn qualified_parameters_are_single_references_but_point_coordinates_are_not() {
+        let e = "servo.width + 2 * servo.mounting.hole + .5 mm + servo.width";
+        assert_eq!(references(e), ["servo.width", "servo.mounting.hole"]);
+        assert!(point_members(e).is_empty());
+        assert_eq!(rename_reference(e, "width", "other"), e);
+        let mixed = "servo.width + servo.x + line.start.y";
+        assert_eq!(references(mixed), ["servo.width"]);
+        assert_eq!(point_members(mixed), [("servo".into(), "x".into()), ("line.start".into(), "y".into())]);
+        assert_eq!(rename_reference(mixed, "servo.width", "pcb.width"), "pcb.width + servo.x + line.start.y");
+        let defs = [def("servo.width", "2.5 cm", "mm"), def("servo.mounting.hole", "1 mm", "mm"), def("answer", e, "mm")];
+        let (values, errors) = eval_params(&defs, 1.0);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(values["answer"], Value::length(52.5));
+        let cycle = [def("a.width", "b.width", "mm"), def("b.width", "a.width", "mm")];
+        assert_eq!(eval_params(&cycle, 1.0).1.len(), 2);
+        assert_eq!(definition("servo.width = 1"), Some(("servo.width", "1")));
+        for bad in ["servo.", "servo..width", ".servo.width", "servo.missing"] {
+            assert!(eval_with(bad, &|_| Err(DocError::Expr("unknown".into()))).is_err());
+        }
     }
 
     #[test]
