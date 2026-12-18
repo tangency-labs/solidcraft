@@ -9000,3 +9000,19 @@ fn a_plugin_screen_face_follows_edits_reports_when_gone_and_clears() {
     assert!(s.execute("plugin.screen_run", &json!({"plugin":"arcade","action":"rewind"})).is_err());
     assert!(s.execute("plugin.screen_run", &json!({"plugin":"Arcade!","action":"stop"})).is_err());
 }
+
+/// A live screen follows its body through a rename: the screen is still set, on the renamed body,
+/// and a body later given the old name is not drawn on in its place.
+#[test]
+fn a_plugin_screen_follows_its_body_through_a_rename() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length":40,"width":20,"height":30,"corner":[0,0,0],"body_name":"Cabinet"})).unwrap();
+    s.execute("plugin.screen", &json!({"plugin":"arcade","body":"Cabinet","point":[20, 0, 15]})).unwrap();
+    s.execute("body.rename", &json!({"body":"Cabinet","name":"Case"})).unwrap();
+    let screen = s.execute("plugin.screens", &json!({})).unwrap()["screens"][0].clone();
+    assert_eq!((screen["body"].clone(), screen["status"].clone()), (json!("Case"), json!("set")), "{screen}");
+    s.execute("solid.box", &json!({"length":40,"width":20,"height":30,"corner":[100,0,0],"body_name":"Cabinet"})).unwrap();
+    let world = s.world_state().unwrap();
+    let on = s.doc.plugin_screen(&world, "arcade").unwrap().unwrap();
+    assert_eq!(on.body.name, "Case");
+}

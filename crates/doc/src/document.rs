@@ -8120,6 +8120,12 @@ impl Document {
                 *name = new.to_string();
             }
         }
+        // A plugin's screen follows its body, so a body given the old name is not drawn on in its place.
+        for screen in self.plugin_screens.values_mut() {
+            if let Some(&new) = renames.get(screen.body.as_str()) {
+                screen.body = new.to_string();
+            }
+        }
         for column in &mut self.configs.columns {
             match column {
                 crate::config::Column::Material(body) | crate::config::Column::Appearance(body) => {
