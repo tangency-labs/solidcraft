@@ -802,6 +802,12 @@ const EXPRESSION: usize = 3;
 const VALUE: usize = 4;
 const COMMENT: usize = 5;
 
+/// A name drag belongs to one section of this opening of Change Parameters.
+struct ParameterDrag {
+    grid: egui::Id,
+    name: String,
+}
+
 /// One section's parameters as a [`ui_kit::Grid`]: the cells show the design (or an edit held for
 /// Apply), and each gesture on them comes back as one edit list, applied as one undo step.
 struct ParamGrid<'a> {
@@ -823,6 +829,38 @@ impl ParamGrid<'_> {
     }
     fn row(&self, row: usize) -> Option<&Row> {
         self.rows.get(row).copied()
+    }
+
+    fn can_drag(&self, r: &Row) -> bool {
+        r.source == "user"
+            && self.d.sort == ui_kit::Sort::Listed
+            && !self.d.redesign.ranges
+            && self.rows.iter().any(|other| other.source == "user" && other.name != r.name)
+    }
+
+    fn drop_on_row(&mut self, ui: &egui::Ui, row: usize, response: &egui::Response) {
+        if !response.container_contains_pointer() {
+            return;
+        }
+        let Some(drag) = egui::DragAndDrop::payload::<ParameterDrag>(ui.ctx()) else { return };
+        let Some(target) = self.rows.get(row) else { return };
+        if drag.grid != grid_state(self.d, self.salt) || !self.can_drag(target) || drag.name == target.name {
+            return;
+        }
+        let Some(at) = ui.ctx().pointer_interact_pos() else { return };
+        let before = at.y < response.rect.center().y;
+        // A drop back in the same gap must not create an undo step or move hidden rows.
+        let Some(from) = self.rows.iter().position(|r| r.name == drag.name) else { return };
+        if (before && from + 1 == row) || (!before && row + 1 == from) {
+            return;
+        }
+        let y = if before { response.rect.top() } else { response.rect.bottom() };
+        ui.painter().hline(response.rect.x_range(), y, egui::Stroke::new(2.0, solidcraft_theme::Tokens::get().accent));
+        if ui.input(|i| i.pointer.primary_released()) {
+            egui::DragAndDrop::clear_payload(ui.ctx());
+            let side = if before { "before" } else { "after" };
+            self.d.error = self.app.run("parameters.move", json!({"name": drag.name, side: target.name})).err();
+        }
     }
 
     /// The expression a row shows: an edit held for Apply or being typed, else one still being
@@ -975,7 +1013,7 @@ impl ui_kit::GridSource for ParamGrid<'_> {
                 // Keep long identifiers readable (#8533) without stacking the cell's own tooltip.
                 let shown = if r.unnamed.is_some() { tr!("parameters.redesign.unnamed_driven") } else { r.name.as_str() };
                 // The comment says what the parameter is for, so it comes before the rename hint (#26577).
-                let rename = solidcraft_ui_text::tr_label("Double-click to rename");
+                let rename = if self.can_drag(r) { tr!("parameters.drag_name") } else { solidcraft_ui_text::tr_label("Double-click to rename") };
                 let comment = self.d.comments.get(&r.name).unwrap_or(&r.comment).trim();
                 let hint =
                     if comment.is_empty() { std::borrow::Cow::Borrowed(rename) } else { std::borrow::Cow::Owned(format!("{comment}\n{rename}")) };
@@ -1074,6 +1112,14 @@ impl ui_kit::GridSource for ParamGrid<'_> {
             COMMENT => crate::scenario::publish_handle(&format!("param:comment:{}", r.name), response.rect.center()),
             _ => {}
         }
+        if col == NAME && !editing && self.can_drag(r) {
+            if response.hovered() && !response.dragged() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+            }
+            if response.drag_started_by(egui::PointerButton::Primary) {
+                response.dnd_set_drag_payload(ParameterDrag { grid: grid_state(self.d, self.salt), name: r.name.clone() });
+            }
+        }
         if matches!(col, NAME | VALUE) && !editing {
             redesign::select_row(ui, self.d, self.rows, row, response);
         }
@@ -1084,6 +1130,7 @@ impl ui_kit::GridSource for ParamGrid<'_> {
     }
     fn row_drawn(&mut self, ui: &egui::Ui, row: usize, response: &egui::Response) {
         redesign::select_row(ui, self.d, self.rows, row, response);
+        self.drop_on_row(ui, row, response);
     }
 }
 
@@ -1165,6 +1212,12 @@ fn visible_bands<'a>(d: &ParamsDialog, sections: &Sections<'a>) -> Vec<NamedBand
 
 /// One shared card and header; each band keeps the upstream grid's editing and virtualization.
 fn table(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, sections: &Sections<'_>, name_floor: f32, all: &[Row]) {
+    if egui::DragAndDrop::has_payload_of_type::<ParameterDrag>(ui.ctx())
+        && let Some(at) = ui.ctx().pointer_interact_pos()
+        && ui_kit::in_held_drag_reach(ui, at)
+    {
+        ui_kit::held_drag_scroll(ui, at, true);
+    }
     let t = solidcraft_theme::Tokens::get();
     let units: Vec<_> = UNITS.iter().map(|unit| unit_label(unit)).collect();
     let unit_width = ui_kit::ContentWidth::dropdown(ui, &units).max(t.space_24 * 3.0 + t.space_6);

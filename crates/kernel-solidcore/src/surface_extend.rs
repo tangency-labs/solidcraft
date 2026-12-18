@@ -4425,9 +4425,11 @@ mod tests {
     }
 
     /// The dome untrimmed: strips off its arcs x = 20 and y = 20, meeting at (20, 20, 0), each
-    /// continued naturally and tangent. Keeping its curvature, a strip can't be continued much past
-    /// 5 mm (SMLib's curvature continuation refuses 5.29 mm), and within 5 mm the two don't yet
-    /// meet right across each other: refused with both reasons.
+    /// continued naturally and tangent. Keeping its curvature they meet too (#32920; they were
+    /// refused while a strip's rounding bound stopped it near 5 mm): a valid sheet of three faces,
+    /// larger than before, the strips sharing one edge that ends at the corner. A strip continued
+    /// with its curvature is another surface for each distance, so the strips are not compared
+    /// with one continued alone, as [`curved_strips_meet`] compares the other two.
     #[test]
     fn curved_strips_on_a_spline_base_meet_at_each_other() {
         let (x_edge, y_edge, corner) = (Vec3::new(20.0, 10.0, 0.5), Vec3::new(10.0, 20.0, 0.5), Vec3::new(20.0, 20.0, 0.0));
@@ -4436,8 +4438,18 @@ mod tests {
         }
         let one = extend_surface(&dome(), &[x_edge], &law(30.0, ExtendLimit::Distance(5.0))).unwrap();
         let s = extend_surface(&one, &[y_edge], &law(15.0, ExtendLimit::Distance(8.0))).unwrap();
-        let e = extend_surface(&s, &ends_at(&s, corner), &at_each_other_in(ExtendMode::Curvature)).unwrap_err().to_string();
-        assert!(e.contains("don't meet right across each other") && e.contains("can't be continued farther"), "{e}");
+        let picks = ends_at(&s, corner);
+        let out = extend_surface(&s, &picks, &at_each_other_in(ExtendMode::Curvature)).unwrap();
+        assert!(crate::validity(&out).ok(), "{:?}", crate::validity(&out));
+        assert_eq!(out.face_count(), 3);
+        assert!(area(&out) > area(&s), "{} vs {}", area(&out), area(&s));
+        let now: Vec<usize> = picks
+            .iter()
+            .map(|pick| out.face_at(crate::surface_untrim::face_point(&s, s.face_at(*pick, 1e-6).unwrap()).unwrap(), 1e-6).unwrap())
+            .collect();
+        let joint = joints(&out, now[0], now[1]);
+        let [(_, ends)] = joint.as_slice() else { panic!("{joint:?}") };
+        assert!(ends.iter().any(|e| e.dist(corner) < 10.0 * out.tolerance()), "{ends:?} vs {corner:?}");
     }
 
     /// The quarter cylinder strip (radius 10, heights 0…20): a cone strip off its top arc and a

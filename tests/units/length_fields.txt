@@ -416,6 +416,7 @@ construct.point.vertex .point<GeoRef>.plane<Plane>.origin<PointExpr3>.z LengthEx
 construct.point.vertex .point<GeoRef>.plane<Plane>.origin<PointExpr3>[] LengthExpr
 construct.point.vertex .point<GeoRef>.point Point3
 construct.point.vertex .point<GeoRef>.vertex Point3
+doc.open .svg_placement<SvgPlacement>.at Point2
 drawing.dimension.add .line_through_mm Point2
 drawing.dimension.add .text_to_mm Point2
 drawing.dimension.edit .set<DimensionSet>.line_through_mm Point2
