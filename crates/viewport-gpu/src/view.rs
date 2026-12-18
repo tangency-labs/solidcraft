@@ -5811,9 +5811,13 @@ impl Renderer {
         // See-through surfaces are drawn without sorting where the device can (order-independent
         // transparency, in an offscreen frame); else their triangles are sorted for the view.
         // The dragged bodies' own (their blocks' glass is drawn only there with it) count too.
-        let see_through = res.oit.is_some() && (res.pic.model.see_through() || (res.pic.moving_on && res.pic.moving.see_through()));
+        let preview_glass = !cb.pv_hide && res.preview.glass.is_some();
+        let see_through = res.oit.is_some() && (res.pic.model.see_through() || (res.pic.moving_on && res.pic.moving.see_through()) || preview_glass);
         if !see_through {
             res.pic.model.sort_glass(queue, cb.back);
+            if preview_glass {
+                res.preview.sort_glass(queue, cb.back);
+            }
         }
         // The frame of its own this one is drawn into, made before the cull: only a frame drawn
         // into one may leave out what the last frame hid, and whether one can be made (a
@@ -6454,10 +6458,16 @@ impl Renderer {
         // The model's edges' depth, so the see-through faces drawn next do not blend over an edge
         // in front of them (they write no depth, and the edges were drawn before them). Only
         // where there are any: the edges are drawn a second time.
-        let see_through = m.see_through() || moving.is_some_and(|mv| mv.see_through()) || sk.trans.is_some() || h.trans.is_some();
+        let see_through =
+            m.see_through() || moving.is_some_and(|mv| mv.see_through()) || pv.glass.is_some() || sk.trans.is_some() || h.trans.is_some();
         if see_through {
             lines(pass, &res.line_depth, model_lines);
             in_moving(pass, &|pass, mv| lines(pass, &res.line_depth, &mv.lines));
+            if pv.glass.is_some() {
+                pass.set_bind_group(0, scene_bind(pv, &res.bind), &[]);
+                lines(pass, &res.line_depth, &pv.lines);
+                pass.set_bind_group(0, scene_bind(m, &res.bind), &[]);
+            }
             // And the instanced bodies' edges.
             let edge_depth = |pass: &mut wgpu::RenderPass<'static>, b: &Batches| {
                 if let (Some(e), Some(p)) = (&b.edges, &res.edge_pipes) {
@@ -6475,14 +6485,24 @@ impl Renderer {
             |pass: &mut wgpu::RenderPass<'static>, look: InstanceLook, (smooth, flat): &(wgpu::RenderPipeline, wgpu::RenderPipeline), b: &Batches| {
                 b.draw_instanced(pass, look, false, smooth, flat, tally);
             };
+        // The preview has its own palette, including each new body's opacity.
+        let preview_glass = |pass: &mut wgpu::RenderPass<'static>, pipeline: &wgpu::RenderPipeline| {
+            if pv.glass.is_some() {
+                pass.set_bind_group(0, scene_bind(pv, &res.bind), &[]);
+                tris(pass, pipeline, &pv.glass);
+                pass.set_bind_group(0, scene_bind(m, &res.bind), &[]);
+            }
+        };
         tris(pass, &res.glass_far, &m.glass);
         see_through(pass, InstanceLook::Glass, &res.glass_far_instanced, m);
         in_moving(pass, &|pass, mv| {
             tris(pass, &res.glass_far, &mv.glass);
             see_through(pass, InstanceLook::Glass, &res.glass_far_instanced, mv);
         });
+        preview_glass(pass, &res.glass_far);
         tris(pass, &res.glass_near, &m.glass);
         see_through(pass, InstanceLook::Glass, &res.glass_near_instanced, m);
+        preview_glass(pass, &res.glass_near);
         in_moving(pass, &|pass, mv| {
             tris(pass, &res.glass_near, &mv.glass);
             see_through(pass, InstanceLook::Glass, &res.glass_near_instanced, mv);
@@ -6544,12 +6564,25 @@ impl Renderer {
         lines(pass, &res.overlay, &h.overlays);
     }
 
-    /// The model's see-through surfaces into the order-independent transparency's targets, then
-    /// a drag's layer's with its own palette and uniform.
-    fn draw_see_through(&self, pass: &mut wgpu::RenderPass<'static>, p: &oit::Pipelines, tally: &Tally) {
+    /// Each visible layer's see-through surfaces in the order-independent transparency
+    /// targets, with that layer's palette and uniform.
+    fn draw_see_through(&self, cb: &Frame, pass: &mut wgpu::RenderPass<'static>, p: &oit::Pipelines, tally: &Tally) {
         Self::see_through_of(&self.pic.model, scene_bind(&self.pic.model, &self.bind), pass, p, tally);
         if self.pic.moving_on {
             Self::see_through_of(&self.pic.moving, scene_bind(&self.pic.moving, &self.moving_bind), pass, p, tally);
+        }
+        // The live preview's see-through bodies: its glass alone, which is all the sorted path
+        // draws of it too, so both paths show the same preview.
+        if !cb.pv_hide
+            && let Some(glass) = &self.preview.glass
+        {
+            pass.set_bind_group(0, scene_bind(&self.preview, &self.bind), &[]);
+            pass.set_pipeline(&p.built);
+            for (buffer, count) in &glass.parts {
+                pass.set_vertex_buffer(0, buffer.slice(..));
+                pass.draw(0..*count, 0..1);
+                tally.triangles(*count, 1);
+            }
         }
     }
 
@@ -6843,7 +6876,9 @@ impl Renderer {
             self.draw(cb, &mut first, Phase::BeforeSeeThrough, &tally);
         }
         let timer = self.timer.as_ref();
-        p.accumulate(encoder, t, ss.depth.as_ref(), stencil, timer.and_then(|t| t.writes("sc_oit")), |pass| self.draw_see_through(pass, p, &tally));
+        p.accumulate(encoder, t, ss.depth.as_ref(), stencil, timer.and_then(|t| t.writes("sc_oit")), |pass| {
+            self.draw_see_through(cb, pass, p, &tally)
+        });
         p.composite(encoder, t, &ss.color, ss.resolve.as_ref(), timer.and_then(|t| t.writes("sc_oit_composite")));
         tally.call();
         {
@@ -9192,7 +9227,7 @@ mod glass_tests {
         let (color_view, depth_view) = (color.create_view(&Default::default()), depth_tex.create_view(&Default::default()));
         let mut encoder = device.create_command_encoder(&Default::default());
         r.prepare(&device, &queue, &mut encoder, &frame);
-        if !r.pic.model.see_through() {
+        if !r.pic.model.see_through() && r.preview.glass.is_none() {
             assert!(r.pic.ss.is_none(), "opaque geometry and the ground shadow use the direct path");
         }
         {
@@ -10625,6 +10660,103 @@ mod glass_tests {
             }
         }
         sc
+    }
+
+    /// An opaque part seen through translucent stock has the same colour in the
+    /// live preview as after applying it, with either transparency path.
+    #[test]
+    fn preview_glass_blends_over_the_model_as_after_apply() {
+        let part = || {
+            let mut sc = GpuScene::default();
+            let blue = sc.color([40, 80, 220, 255]);
+            for [x, y] in [[-8.0, -8.0], [8.0, -8.0], [0.0, 8.0]] {
+                sc.tri([x, y, 0.0], [0.0, 0.0, 1.0], blue);
+            }
+            sc
+        };
+        let stock = |sc: &mut GpuScene| {
+            let amber = sc.color([245, 158, 11, 89]);
+            for [x, y] in [[-9.0, -9.0], [9.0, -9.0], [0.0, 9.0]] {
+                sc.glass_tri([x, y, 5.0], [0.0, 0.0, 1.0], amber);
+            }
+        };
+        for oit in [true, false] {
+            let Some(bare) = middle_pixel(part(), oit) else {
+                crate::test_env::skip_unless_required(crate::test_env::required(), &"no GPU adapter");
+                return;
+            };
+            let mut applied = part();
+            stock(&mut applied);
+            let expected = middle_pixel(applied, oit).unwrap();
+            assert_ne!(expected, bare, "the stock tints the part");
+            let mut preview = GpuScene::default();
+            stock(&mut preview);
+            let pixel =
+                middle_pixel_with_layers(wgpu::TextureFormat::Rgba8Unorm, None, part(), GpuScene::default(), [None, Some(preview)], oit, 1, [0.0; 4]);
+            assert_eq!(pixel, Some(expected), "preview and applied stock, OIT {oit}");
+            // A preview hidden while it is rolled back for a pick (`pv_hide`) takes its stock along.
+            let Ok((_, device, queue)) = crate::open_headless(crate::test_env::policy()) else { return };
+            let target = GpuTarget {
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                depth: Some(crate::depth_format(&device, true)),
+                samples: 1,
+                tess: false,
+                oit: false,
+                edges: false,
+            };
+            let mut r = Renderer::new(&device, target, None);
+            if !oit {
+                r.oit = None;
+            }
+            let middle = |pixels: Vec<u8>| -> Option<[u8; 4]> { pixels.get((32 * 64 + 32) * 4..)?.get(..4)?.try_into().ok() };
+            let mut preview = GpuScene::default();
+            stock(&mut preview);
+            let mut frame = test_frame(part(), 1.0);
+            frame.pv_key = 4;
+            frame.pv_slot = Arc::new(Mutex::new(Some(preview)));
+            assert_eq!(middle(render_frame(&mut r, &device, &queue, &frame, true)), Some(expected), "the same renderer shows it, OIT {oit}");
+            frame.pv_hide = true;
+            assert_eq!(middle(render_frame(&mut r, &device, &queue, &frame, true)), Some(bare), "a hidden preview's stock is not drawn, OIT {oit}");
+        }
+    }
+
+    /// A section caps the cut of a closed see-through body the live preview draws as it caps the
+    /// applied body's (#20870): the preview's `cut_glass` is in the crossing count, the fill and
+    /// the cap. Left out of it, as an open body is, the cut shows the far wall see-through.
+    #[test]
+    fn a_section_caps_closed_preview_glass_as_after_apply() {
+        // The wall of a body towards the eye (z = 5) and the one away from it (z = -5), both
+        // wound outwards, seen down -Z.
+        let walls = |closed: bool| {
+            let mut sc = GpuScene::default();
+            let amber = sc.color([245, 158, 11, 89]);
+            let near = ([[-9.0, -9.0, 5.0], [9.0, -9.0, 5.0], [0.0, 9.0, 5.0]], [0.0, 0.0, 1.0]);
+            let far = ([[-9.0, -9.0, -5.0], [0.0, 9.0, -5.0], [9.0, -9.0, -5.0]], [0.0, 0.0, -1.0]);
+            for (corners, normal) in [near, far] {
+                for p in corners {
+                    if closed {
+                        sc.closed_glass_tri(p, normal, amber, None);
+                    } else {
+                        sc.glass_tri(p, normal, amber);
+                    }
+                }
+            }
+            sc
+        };
+        // Hides everything with z > 0, the near wall with it: the middle pixel looks into the body.
+        let cut = [0.0, 0.0, 1.0, 0.0];
+        for oit in [true, false] {
+            let pixel = |model: GpuScene, preview: Option<GpuScene>| {
+                middle_pixel_with_layers(wgpu::TextureFormat::Rgba8Unorm, None, model, GpuScene::default(), [None, preview], oit, 1, cut)
+            };
+            let Some(applied) = pixel(walls(true), None) else {
+                crate::test_env::skip_unless_required(crate::test_env::required(), &"no GPU adapter");
+                return;
+            };
+            let uncapped = pixel(GpuScene::default(), Some(walls(false)));
+            assert_ne!(uncapped, Some(applied), "the cap is not what a see-through wall shows, OIT {oit}");
+            assert_eq!(pixel(GpuScene::default(), Some(walls(true))), Some(applied), "preview and applied cut, OIT {oit}");
+        }
     }
 
     /// Order-independent transparency: the same see-through layers give the same picture in
