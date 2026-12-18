@@ -4409,8 +4409,8 @@ impl Body {
     /// is retained for callers and has no effect on either measurement.
     pub fn faces(&self, _tol: f64) -> Result<Vec<FaceInfo>> {
         let body = self.own().unwrap_or(self);
-        if let Some(mesh) = &body.mesh {
-            return Ok(vec![mesh.as_face()]);
+        if let Some((points, triangles)) = body.triangle_mesh() {
+            return crate::meshbody::face_info(points, triangles).map(|face| vec![face]);
         }
         body.require_brep("faces")?;
         (0..body.record.faces.len())

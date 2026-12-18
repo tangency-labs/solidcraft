@@ -8,46 +8,6 @@ use solidcore_record::Vec3;
 use solidcore_record::brep::{Brep, Surface};
 use std::collections::HashMap;
 
-/// Total area, area centroid and common oriented normal for a mesh body treated as one face.
-/// The normal is absent where its facets face in different directions or have no normal.
-#[must_use]
-pub fn faceted_face_properties(mesh: &Mesh) -> (f64, Vec3, Option<Vec3>) {
-    use crate::vec::VecExt as _;
-
-    let mut area = 0.0;
-    let mut first_moment = Vec3::ZERO;
-    let mut normal = Vec3::ZERO;
-    let mut planar = true;
-    for &triangle in &mesh.triangles {
-        let [Some(a), Some(b), Some(c)] =
-            triangle.map(|index| mesh.positions.get(index as usize).copied())
-        else {
-            continue;
-        };
-        let cross = (b - a).cross(c - a);
-        let triangle_area = cross.len() * 0.5;
-        area += triangle_area;
-        first_moment += (a + b + c) * (triangle_area / 3.0);
-        if let Some(n) = cross.normalized() {
-            if normal == Vec3::ZERO {
-                normal = n;
-            } else if normal.dot(n) < 1.0 - 1e-6 {
-                planar = false;
-            }
-        }
-    }
-    let centroid = if area > 0.0 {
-        first_moment / area
-    } else {
-        Vec3::ZERO
-    };
-    (
-        area,
-        centroid,
-        (planar && normal != Vec3::ZERO).then_some(normal),
-    )
-}
-
 /// Whether the straight chord between `pa` and `pb` on `face_idx` lies on the exact B-rep surface
 /// with zero chord sag: any chord on a plane, an axial ruling on a cylinder, or a generator
 /// through the apex of a cone. Curved chords on cylinders, cones, spheres, tori, splines, or

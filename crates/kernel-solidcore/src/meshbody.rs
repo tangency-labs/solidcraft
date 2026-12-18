@@ -62,12 +62,6 @@ impl TriMesh {
         (m.measure(), m.bounds())
     }
 
-    /// The one face that a mesh body reports, measured on its oriented facets.
-    pub(crate) fn as_face(&self) -> FaceInfo {
-        let (area, centroid, plane_normal) = solidcore_tess::faceted_face_properties(&self.to_mesh());
-        FaceInfo { index: 0, area, centroid, plane_normal }
-    }
-
     /// Triangle count.
     pub(crate) fn face_count(&self) -> usize {
         self.triangles.len()
@@ -97,6 +91,20 @@ impl TriMesh {
             .map(|(a, b, c)| a.dot(b.cross(*c)))
             .sum()
     }
+}
+
+/// The one face that a mesh body reports, measured on its oriented facets.
+pub(crate) fn face_info(points: &[Vec3], triangles: &[[u32; 3]]) -> Result<FaceInfo> {
+    let stopped = || crate::watch::cancelled() || solidcraft_smlib::stop::token().is_some_and(|t| t.is_cancelled());
+    let measures = cad_geom::mass::faceted_area_properties(points, triangles, stopped);
+    let (area, centroid, plane_normal) = measures.ok_or_else(|| {
+        if stopped() {
+            KernelError::Stopped("mesh face measurement cancelled".into())
+        } else {
+            KernelError::Invalid("mesh face area or centroid unavailable".into())
+        }
+    })?;
+    Ok(FaceInfo { index: 0, area, centroid, plane_normal })
 }
 
 #[derive(PartialEq, Eq)]

@@ -296,6 +296,14 @@ fn face_list_keeps_the_facets_of_an_imported_mesh() {
     assert_eq!(faces[0].area, 9.0);
     assert_eq!(faces[0].centroid, Vec3::new(1.0, 2.0, 0.0));
     assert_eq!(faces[0].plane_normal, Some(Vec3::Z));
+
+    let folded = crate::mesh_body(&[Vec3::ZERO, Vec3::X * 3.0, Vec3::Y * 6.0, Vec3::Z * 6.0], &[[0, 1, 2], [0, 3, 1]]).unwrap();
+    let faces = folded.faces(0.01).unwrap();
+    // Two perpendicular triangles, each of area 9 and with the same x centroid.
+    assert_eq!(faces.len(), 1);
+    assert_eq!(faces[0].area, 18.0);
+    assert_eq!(faces[0].centroid, Vec3::new(1.0, 1.0, 1.0));
+    assert_eq!(faces[0].plane_normal, None);
 }
 
 /// #24520: the export of the issue's 20 x 10 x 5 box with its flat faces compact is the 12
