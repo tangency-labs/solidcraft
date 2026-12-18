@@ -16733,9 +16733,10 @@ fn hole_on_surface_hit_by(
 /// along the axis through the bore's open mouth).
 fn starts_on_own_bore(st: &ModelState, src: &Feature, at: Vec3, scope: &[String]) -> bool {
     let prefix = format!("F{}:", src.id);
-    st.bodies.iter().filter(|b| in_hole_scope(scope, b)).any(|b| {
-        crate::naming::face_name_at_body(b, at).is_some_and(|name| name.trim_start_matches(crate::naming::LEGACY_MARK).starts_with(&prefix))
-    })
+    st.bodies
+        .iter()
+        .filter(|b| in_hole_scope(scope, b))
+        .any(|b| crate::naming::face_name_at_body(b, at).is_some_and(|name| name.trim_start_matches(crate::naming::LEGACY_MARK).starts_with(&prefix)))
 }
 
 /// The model's scale for [`hole_axis_misses`]: a millionth of the size of its largest body (taken
@@ -29838,9 +29839,7 @@ fn replay_planned(
                         // hole and its earlier mirror across the same plane) starts where the hole
                         // started, not on the floor of that bore, so it drills the same bore again.
                         let at = if moved_spot != at && starts_on_own_bore(st, src, at, hole_scope(src)) {
-                            inputs
-                                .before(sources, src)
-                                .map_or(at, |before| hole_on_surface_in(before, moved_spot, d, hole_scope(src), from_inside))
+                            inputs.before(sources, src).map_or(at, |before| hole_on_surface_in(before, moved_spot, d, hole_scope(src), from_inside))
                         } else {
                             at
                         };
