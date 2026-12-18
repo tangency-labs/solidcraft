@@ -17695,7 +17695,7 @@ mod placement_component_table {
 /// evaluating the same plan a second time (#28219). These tests hold the function as it was
 /// ([`old_plan_mesh_at`]) as the reference: the same meshes to the bit at every level, whichever
 /// of the two meshes is asked for first, and one evaluation fewer at Normal.
-mod plan_mesh_once_tests {
+pub(in crate::eval) mod plan_mesh_once_tests {
     use super::*;
     use crate::display_quality::DisplayQuality;
     use crate::eval::placed_mesh::PlacedMesh;
@@ -17712,7 +17712,7 @@ mod plan_mesh_once_tests {
     }
 
     /// Every number of `m` by its bits, every index and flag, with the lengths between.
-    fn bits(m: &Mesh) -> Vec<u64> {
+    pub(in crate::eval) fn bits(m: &Mesh) -> Vec<u64> {
         let mut out = vec![m.positions.len() as u64];
         for p in &m.positions {
             out.extend([p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]);

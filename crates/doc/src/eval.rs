@@ -4078,7 +4078,7 @@ impl ModelState {
     pub fn warm_meshes(&self, go_on: impl Fn() -> bool + Sync) {
         // Only bodies without a mesh: starting threads just to find every mesh made costs more
         // than looking (most bodies are unchanged from one command to the next).
-        let cold: Vec<_> = self.bodies.iter().filter(|b| b.mesh.get().is_none()).collect();
+        let cold = one_copy_per_solid_first(self.bodies.iter().filter(|b| b.mesh.get().is_none()).collect());
         kernel::for_each_on_threads(&cold, 16, |b| {
             if go_on() {
                 let _ = b.mesh();
@@ -4090,7 +4090,7 @@ impl ModelState {
     pub fn warm_display(&self) {
         let q = crate::display_quality::current();
         let planned = |b: &ModelBody| b.plan.get(q.index()).is_none_or(|cell| cell.get().is_some());
-        let cold: Vec<_> = self.bodies.iter().filter(|b| b.mesh.get().is_none() || !planned(b)).collect();
+        let cold = one_copy_per_solid_first(self.bodies.iter().filter(|b| b.mesh.get().is_none() || !planned(b)).collect());
         kernel::for_each_on_threads(&cold, 16, |b| {
             b.warm_plan_in_place(q);
             let _ = b.mesh();
@@ -4102,7 +4102,7 @@ impl ModelState {
     /// requested quality. The first viewport frame then consumes initialized caches only.
     pub fn warm_display_at(&self, quality: crate::display_quality::DisplayQuality, go_on: impl Fn() -> bool + Sync) {
         let plan_ready = |b: &ModelBody| b.plan_mesh.get(quality.index()).is_none_or(|cell| cell.get().is_some());
-        let cold: Vec<_> = self.bodies.iter().filter(|b| b.mesh.get().is_none() || !plan_ready(b)).collect();
+        let cold = one_copy_per_solid_first(self.bodies.iter().filter(|b| b.mesh.get().is_none() || !plan_ready(b)).collect());
         kernel::for_each_on_threads(&cold, 16, |body| {
             if go_on() {
                 body.warm_plan_in_place(quality);
@@ -4128,6 +4128,21 @@ impl ModelState {
         let at = ss.plane.to_world(ss.sketch.point(ss.sketch.resolve_point(id)?)?);
         Some((crate::apply_point(&copy.delta, at), crate::apply_vector(&copy.delta, ss.plane.normal())))
     }
+}
+
+/// `cold` in the order the threads of [`ModelState::warm_display`] (and the other warm-ups) should
+/// take it: first one body per solid, then the rest, each part in body order. A solid is the
+/// display cells a body is drawn from ([`ModelBody::solid_id`]): its own, or for a placed copy its
+/// definition's, shared by every copy. The copies of one part sit side by side in a world state's
+/// bodies: in body order every thread took a copy of the same part and waited on its definition's
+/// plan and mesh while one thread made them, so the parts were planned one after another (as the
+/// bounds were before `cold_cells_first`, #28853). The order changes only who waits: every cell is
+/// filled with what it was, and each copy is its definition's, moved.
+fn one_copy_per_solid_first(cold: Vec<&ModelBody>) -> Vec<&ModelBody> {
+    let mut seen = std::collections::HashSet::with_capacity(cold.len());
+    let (mut first, mut rest): (Vec<_>, Vec<_>) = cold.into_iter().partition(|b| seen.insert(b.solid_id()));
+    first.append(&mut rest);
+    first
 }
 
 /// Evaluation result of one feature.
@@ -37961,6 +37976,185 @@ mod display_preparation_tests {
         assert!(body.mesh.get().is_none());
         assert!(body.plan.iter().all(|slot| slot.get().is_none()));
         assert!(body.plan_mesh.iter().all(|slot| slot.get().is_none()));
+    }
+
+    /// `copies` placements of `part` side by side, as a pattern's copies or a placed component's
+    /// sit in a world state: each drawn from `part`'s display cells, moved.
+    fn copies_of(part: &ModelBody, copies: usize, row: f64) -> Vec<ModelBody> {
+        (0..copies)
+            .map(|k| {
+                let m = crate::rigid(Vec3::new(150.0 * k as f64, row, 0.0), Vec3::ZERO, Vec3::Z, 0.1 * k as f64);
+                let mut copy = ModelBody::new(format!("{} ({})", part.name, k + 1), kernel::transform_matrix(&part.body, m).unwrap(), 1);
+                copy.mesh_placement = Some(Arc::new(placed_mesh::PlacedMesh::new(part, &m).unwrap()));
+                copy
+            })
+            .collect()
+    }
+
+    /// A scene as a design opens: `parts` plates with `holes` holes cut through each (curved faces,
+    /// slow to plan), each placed `copies` times side by side, then `simple` boxes, cylinders and
+    /// spheres drawn from cells of their own. Every call makes records of its own, so no scene finds
+    /// another's meshes in the kernel's recent meshes.
+    fn open_scene(parts: usize, holes: usize, copies: usize, simple: usize) -> ModelState {
+        let mut bodies = Vec::new();
+        for p in 0..parts {
+            let rows = holes.div_ceil(5).max(1);
+            let mut plate = kernel::box_solid(Vec3::ZERO, Vec3::new(120.0, 18.0 * rows as f64 + 8.0, 10.0)).unwrap();
+            for h in 0..holes {
+                let at = Vec3::new(15.0 + 22.5 * (h % 5) as f64, 13.0 + 18.0 * (h / 5) as f64, -1.0);
+                let hole = kernel::cylinder(at, Vec3::Z, 3.0 + 0.1 * (p % 10) as f64, 12.0).unwrap();
+                plate = kernel::boolean(&plate, &hole, BoolOp::Cut).unwrap().unwrap();
+            }
+            let part = ModelBody::new(format!("Plate{}", p + 1), plate, 1);
+            bodies.extend(copies_of(&part, copies, 100.0 * p as f64));
+        }
+        for i in 0..simple {
+            let (at, size) = (Vec3::new(10.0 * i as f64, -200.0, 0.0), 2.0 + (i % 7) as f64);
+            let body = match i % 3 {
+                0 => kernel::box_solid(at, at + Vec3::new(size, size, size)),
+                1 => kernel::cylinder(at, Vec3::Z, size / 2.0, size),
+                _ => kernel::sphere(at, size / 2.0),
+            };
+            bodies.push(ModelBody::new(format!("Simple{}", i + 1), body.unwrap(), 1));
+        }
+        ModelState { bodies, ..Default::default() }
+    }
+
+    /// [`ModelState::warm_display`] before the copies were spread: the cold bodies in body order.
+    fn warm_display_in_body_order(state: &ModelState) {
+        let q = crate::display_quality::current();
+        let planned = |b: &ModelBody| b.plan.get(q.index()).is_none_or(|cell| cell.get().is_some());
+        let cold: Vec<_> = state.bodies.iter().filter(|b| b.mesh.get().is_none() || !planned(b)).collect();
+        kernel::for_each_on_threads(&cold, 16, |b| {
+            b.warm_plan_in_place(q);
+            let _ = b.mesh();
+            let _ = b.display_plan();
+        });
+    }
+
+    /// [`ModelState::warm_display_at`] (never stopped) before the copies were spread.
+    fn warm_display_at_in_body_order(state: &ModelState, quality: crate::display_quality::DisplayQuality) {
+        let plan_ready = |b: &ModelBody| b.plan_mesh.get(quality.index()).is_none_or(|cell| cell.get().is_some());
+        let cold: Vec<_> = state.bodies.iter().filter(|b| b.mesh.get().is_none() || !plan_ready(b)).collect();
+        kernel::for_each_on_threads(&cold, 16, |body| {
+            body.warm_plan_in_place(quality);
+            let _ = body.mesh();
+            let _ = body.plan_mesh_at(quality);
+        });
+    }
+
+    /// [`ModelState::warm_meshes`] (never stopped) before the copies were spread.
+    fn warm_meshes_in_body_order(state: &ModelState) {
+        let cold: Vec<_> = state.bodies.iter().filter(|b| b.mesh.get().is_none()).collect();
+        kernel::for_each_on_threads(&cold, 16, |b| {
+            let _ = b.mesh();
+        });
+    }
+
+    fn warm_display_now(state: &ModelState) {
+        state.warm_display();
+    }
+
+    /// The warm-ups give their threads one body per solid first: the first copy of each part and a
+    /// body drawn from cells of its own, before any second copy; the rest follow in body order,
+    /// a later copy of the first part among them.
+    #[test]
+    fn warm_ups_take_one_copy_of_each_part_first() {
+        let part = |name: &str, size: f64| ModelBody::new(name.into(), kernel::box_solid(Vec3::ZERO, Vec3::new(size, size, size)).unwrap(), 1);
+        let (a, b) = (part("A", 1.0), part("B", 2.0));
+        let mut bodies = copies_of(&a, 3, 0.0);
+        bodies.extend(copies_of(&b, 3, 100.0));
+        bodies.push(part("C", 3.0));
+        bodies.extend(copies_of(&a, 1, 200.0));
+        assert!(bodies[..3].iter().chain(&bodies[7..]).all(|c| c.solid_id() == bodies[0].solid_id()), "the copies of A share A's cells");
+        let order = one_copy_per_solid_first(bodies.iter().collect());
+        let at: Vec<usize> = order.iter().map(|o| bodies.iter().position(|b| std::ptr::eq(b, *o)).unwrap()).collect();
+        assert_eq!(at, [0, 3, 6, 1, 2, 4, 5, 7]);
+    }
+
+    /// Each warm-up leaves the meshes and plan meshes warming in body order left, to the bit: two
+    /// scenes made alike, one warmed each way.
+    #[test]
+    fn warm_ups_in_the_new_order_leave_the_same_meshes() {
+        use crate::display_quality::{DisplayQuality, current};
+        let fine = DisplayQuality::Fine;
+        let warm: [(fn(&ModelState), fn(&ModelState)); 3] = [
+            (warm_display_now, warm_display_in_body_order),
+            (
+                |s: &ModelState| s.warm_display_at(DisplayQuality::Fine, || true),
+                |s: &ModelState| warm_display_at_in_body_order(s, DisplayQuality::Fine),
+            ),
+            (|s: &ModelState| s.warm_meshes(|| true), warm_meshes_in_body_order),
+        ];
+        for (new, old) in warm {
+            let (now, before) = (open_scene(3, 2, 4, 6), open_scene(3, 2, 4, 6));
+            new(&now);
+            old(&before);
+            assert!(now.bodies.iter().all(|b| b.mesh.get().is_some()), "every body warmed");
+            for (a, b) in now.bodies.iter().zip(&before.bodies) {
+                let bits = cost_tests::plan_mesh_once_tests::bits;
+                assert_eq!(bits(&a.mesh()), bits(&b.mesh()), "{}", a.name);
+                for q in [current(), fine] {
+                    assert_eq!(a.plan_mesh_at(q).map(|m| bits(&m)), b.plan_mesh_at(q).map(|m| bits(&m)), "{} {q:?}", a.name);
+                }
+            }
+        }
+    }
+
+    /// The time [`ModelState::warm_display`] takes on a scene as a design opens:
+    /// `SOLIDCRAFT_SCALE_PARTS` plates with 20 holes (default 10), each placed
+    /// `SOLIDCRAFT_SCALE_COPIES` times side by side (default 30), and `SOLIDCRAFT_SCALE_SIMPLE`
+    /// simple parts (default 150). Before: the cold bodies in body order; after: one copy of each
+    /// part first. `SOLIDCRAFT_WARM_ORDER=old` or `new` times one side only, else both, alternated,
+    /// `SOLIDCRAFT_SCALE_PASSES` times each (default 5). Every pass warms a scene of its own,
+    /// built before the clock starts.
+    /// `cargo test --release -p solidcraft-doc --lib eval::display_preparation_tests::bench_warm_display_with_copies -- --ignored --nocapture`
+    #[test]
+    #[ignore = "bench: prints the time warm_display takes, before and after one copy of each part goes first"]
+    fn bench_warm_display_with_copies() {
+        let var = |name: &str, default: usize| std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default);
+        let (parts, copies, simple) = (var("SOLIDCRAFT_SCALE_PARTS", 10), var("SOLIDCRAFT_SCALE_COPIES", 30), var("SOLIDCRAFT_SCALE_SIMPLE", 150));
+        let passes = var("SOLIDCRAFT_SCALE_PASSES", 5).max(1);
+        let (old, new): (fn(&ModelState), fn(&ModelState)) = (warm_display_in_body_order, warm_display_now);
+        let sides = match std::env::var("SOLIDCRAFT_WARM_ORDER").unwrap_or_default().trim() {
+            "old" => vec![("before", old)],
+            "new" => vec![("after", new)],
+            _ => vec![("before", old), ("after", new)],
+        };
+        let mut times = vec![Vec::new(); sides.len()];
+        for pass in 0..passes {
+            let mut turn: Vec<usize> = (0..sides.len()).collect();
+            if pass % 2 == 1 {
+                turn.reverse();
+            }
+            for side in turn {
+                let (name, warm) = sides[side];
+                let scene = open_scene(parts, 20, copies, simple);
+                let started = std::time::Instant::now();
+                warm(&scene);
+                let ms = started.elapsed().as_secs_f64() * 1e3;
+                assert!(scene.bodies.iter().all(|b| b.mesh.get().is_some()), "every body warmed");
+                println!("pass {} {name}: warm_display {ms:.1} ms", pass + 1);
+                times[side].push(ms);
+            }
+        }
+        let median = |v: &[f64]| {
+            let mut v = v.to_vec();
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        let threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        let bodies = parts * copies + simple;
+        println!(
+            "| Scene: {parts} parts x {copies} copies + {simple} simple parts ({bodies} bodies), {threads} threads | warm_display, ms (median of {passes}) |"
+        );
+        println!("|---|---|");
+        for ((name, _), t) in sides.iter().zip(&times) {
+            println!("| {name} | {:.1} |", median(t));
+        }
+        if let [before, after] = times.as_slice() {
+            println!("speedup: {:.2}x", median(before) / median(after));
+        }
     }
 }
 
