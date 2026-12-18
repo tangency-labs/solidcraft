@@ -2423,6 +2423,49 @@ fn source_alignment_keeps_both_ends_flat_for_a_curved_from_and_a_slanted_to() {
     assert_eq!(caps, 2, "the two ends are flat caps");
 }
 
+/// The planar faces of `name` with a normal along the sketch's Z: its two ends. Panics if any
+/// planar face is tilted (a normal with a Z part that is neither 0 nor ±1).
+fn assert_flat_ends(s: &Session, name: &str) -> usize {
+    use solidcraft_geom::PlaneGeom;
+
+    let state = s.model.state();
+    let body = &state.body(name).unwrap_or_else(|| panic!("no body {name}")).body;
+    let mut ends = 0;
+    for i in 0..body.face_count() {
+        let Some(face) = body.planar_face(i) else { continue };
+        let nz = face.normal().z.abs();
+        assert!(nz < EXACT || nz > 1.0 - EXACT, "{name}: a tilted end, normal z = {nz}");
+        if nz > 1.0 - EXACT {
+            ends += 1;
+        }
+    }
+    ends
+}
+
+/// Source alignment on a second side To Object on a curved face: the cylinder under the profile
+/// has its top at z = −30 + √(10² − 0²) = −20 through the profile's middle (10, 5), so the second
+/// side ends at z = −20 and the first side at z = 10. The body is 200 × 30 = 6000 mm³ between two
+/// flat ends, and the pick on the cylinder's top needs no face to be parallel to the sketch (#34126).
+#[test]
+fn source_alignment_keeps_a_second_side_on_a_curved_face_flat() {
+    let mut s = base_rectangle();
+    run(&mut s, "solid.cylinder", json!({"base": [-20, 5, -30], "axis": [1, 0, 0], "radius": 10, "height": 40, "body_name": "Bar"}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({
+            "sketch": "Base",
+            "distance": "10 mm",
+            "to2": [5, 8, -30.0 + 91.0_f64.sqrt()],
+            "to2_alignment": "source",
+            "operation": "new_body",
+            "body_name": "Post"
+        }),
+    );
+    assert_block(&mut s, "Post", (6000.0, -20.0, 10.0));
+    assert_eq!(assert_flat_ends(&s, "Post"), 2, "the two ends are flat");
+}
+
 /// Renaming the construction plane an extrude runs to keeps the extrude on it (#8527).
 #[test]
 fn extrude_to_a_renamed_construction_plane_still_follows_it() {
