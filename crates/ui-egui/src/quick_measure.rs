@@ -42,9 +42,23 @@ struct Key {
 }
 
 impl QuickMeasure {
+    /// A pointer event can replace the selection between polling and paint.
+    /// The old readout must never copy values or expose draggable labels
+    /// for the new selection.
+    fn current(&self, app: &SolveApp) -> Option<&Value> {
+        let key = self.key.as_ref()?;
+        self.result.as_ref().filter(|_| {
+            wanted(app)
+                && key.document_id == app.session.document_id
+                && key.doc == std::sync::Arc::as_ptr(&app.session.doc) as usize
+                && key.model_revision == app.session.model_revision()
+                && key.selection == app.session.selection
+        })
+    }
+
     /// The readout as shown: each line a label and its value.
     pub(crate) fn lines(&self, app: &SolveApp) -> Vec<(String, String)> {
-        let Some(r) = &self.result else { return Vec::new() };
+        let Some(r) = self.current(app) else { return Vec::new() };
         let mut rows = lines(app, r);
         if self.details
             && let Some((a, b)) = ends(r)
@@ -57,8 +71,8 @@ impl QuickMeasure {
     }
 
     /// The measurement whose X, Y and Z distances are open, for the view to draw them.
-    pub(crate) fn details(&self) -> Option<&Value> {
-        self.result.as_ref().filter(|r| self.details && ends(r).is_some())
+    pub(crate) fn details(&self, app: &SolveApp) -> Option<&Value> {
+        self.current(app).filter(|r| self.details && ends(r).is_some())
     }
 }
 

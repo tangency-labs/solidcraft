@@ -321,6 +321,17 @@ pub(crate) fn empty_prompt(d: &Dialog, inp: &SelInput) -> Option<&'static str> {
     (inp.label == TARGETS && operation(&d.kind).is_some()).then(|| tr!("dialog.targets_all"))
 }
 
+/// During a drag Smart Extrude can add, remove or replace this row as
+/// the distance changes sign. A manual change, even before the next
+/// sync, is a new selection and must still invalidate the gesture.
+pub(crate) fn follows_default(input: &SelInput, auto: &AutoTargets) -> bool {
+    input.label == TARGETS
+        && !auto.by_hand
+        && !auto.cleared
+        && input.items.len() == auto.added.len()
+        && input.items.iter().zip(&auto.added).all(|(item, added)| matches!(item, Sel::Body { name } if name == added))
+}
+
 /// Whether Target Bodies hold bodies chosen by hand, not what the window put there by itself
 /// ([`sync`]): the window then stops choosing its operation.
 pub(crate) fn picked_by_hand(inputs: &[SelInput], auto: &AutoTargets) -> bool {

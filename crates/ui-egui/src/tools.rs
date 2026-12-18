@@ -11,6 +11,41 @@ use crate::SolveApp;
 use crate::tool_modifiers::{Audit, Binding, Match, ModAction, ModifierCombo, Scope, ToolModifiers, Trigger};
 use crate::viewport::{Hit, Proj, pick_for_tool as pick, sketch_point_at};
 
+/// Every command added after the viewport inventory needs a checked form
+/// definition for its modes or a reason why it never starts a tool.
+pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition] = &[
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "form.prototype.detach_surface",
+            reason: "Makes the current Form grid independent directly in the open Form panel.",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "form.prototype.freeze",
+            reason: "Updates the selected vertices directly from the open Form panel.",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "form.prototype.isolate",
+            reason: "Changes the visibility of the active Form without starting a tool.",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "frame.joint_plate",
+            reason: "The engine builds the plate from the supplied joint and settings without opening a tool.",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "frame.joint_plate.check",
+            reason: "Reports checks on an existing joint plate without starting an edit.",
+        })
+    },
+];
+
 const DRAW_SCOPES: &[Scope] = &[Scope::SketchDraw, Scope::SketchDrag];
 
 /// Rectangles: Shift forces a square (`SquareRectangle`). Shift does not snap to a midpoint here

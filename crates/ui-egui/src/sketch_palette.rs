@@ -611,6 +611,8 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut set: Option<(String, bool)> = None;
     let hide_design_unit = app.ui.dimension_hide_design_unit;
     let mut toggle_hide_design_unit = false;
+    let mut toggle_alignment = false;
+    let mut toggle_projection = false;
     // Snap to point-cloud samples (#14352): a drawing mode, so it sits under Snap here and not in
     // Preferences; kept for the next sketch. Only a design with a point cloud shows it, so the
     // palette is as tall as before for every other design.
@@ -821,6 +823,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
                 cloud_snap_clicked = crate::ui_kit::checkbox_row(ui, "snap_to_point_clouds", tr!("ui.palette_snap_to_point_clouds"), cloud_snap);
             }
             if key == "show_dimensions" {
+                toggle_alignment =
+                    crate::ui_kit::checkbox_row(ui, "align_dimension_text", tr!("ui.align_dimension_text"), app.viewport.align_dimension_text);
+                toggle_projection = crate::ui_kit::checkbox_row(ui, "screen_dimensions", tr!("ui.screen_dimensions"), app.viewport.screen_dimensions);
                 toggle_hide_design_unit = crate::ui_kit::checkbox_row(
                     ui,
                     "dimension_hide_design_unit",
@@ -940,6 +945,12 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     if cloud_snap_clicked {
         app.preferences.sketch_snap_to_point_clouds = !cloud_snap;
     }
+    if toggle_alignment {
+        app.viewport.align_dimension_text = !app.viewport.align_dimension_text;
+    }
+    if toggle_projection {
+        app.viewport.screen_dimensions = !app.viewport.screen_dimensions;
+    }
     if toggle_hide_design_unit {
         // A view-only palette choice; never modify the sketch or its undo history.
         app.ui.dimension_hide_design_unit = !hide_design_unit;
@@ -1053,6 +1064,23 @@ pub(crate) fn body_inset() -> egui::Margin {
 mod tests {
     use super::*;
     use cad_geom::det::DetMath;
+
+    #[test]
+    fn annotation_layout_palette_compares_screen_projection_without_changing_the_sketch() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.settle();
+        let before = h.app.session.doc.to_json();
+        let undo = h.app.session.undo.len();
+        assert!(!h.app.viewport.screen_dimensions);
+        for expected in [true, false] {
+            let at = crate::scenario::handle_at("sketch_palette:toggle:screen_dimensions").unwrap();
+            h.call("ui.click", json!({"x": at.x, "y": at.y}));
+            assert_eq!(h.app.viewport.screen_dimensions, expected);
+            assert_eq!(h.app.session.doc.to_json(), before);
+            assert_eq!(h.app.session.undo.len(), undo);
+        }
+    }
 
     #[test]
     fn sketch_palette_controls_dimension_unit_suffix_without_a_saved_preference() {

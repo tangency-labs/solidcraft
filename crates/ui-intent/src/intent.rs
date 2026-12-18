@@ -54,10 +54,24 @@ pub enum GesturePhase {
 pub enum Act {
     Activate,
     Set(ValueData),
-    Select { ids: Vec<NodeId>, mode: SelectMode },
+    /// A manipulation field observed at the start of this edit attempt.
+    SetAt {
+        revision: u64,
+        value: ValueData,
+    },
+    Select {
+        ids: Vec<NodeId>,
+        mode: SelectMode,
+    },
     Pick(Vec<String>),
-    Move { items: Vec<NodeId>, to: DropTarget },
-    Drop { payload: DragPayload, to: DropTarget },
+    Move {
+        items: Vec<NodeId>,
+        to: DropTarget,
+    },
+    Drop {
+        payload: DragPayload,
+        to: DropTarget,
+    },
     Rename(String),
     Expand(bool),
     Focus,

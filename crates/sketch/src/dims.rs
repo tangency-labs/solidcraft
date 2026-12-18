@@ -642,6 +642,8 @@ fn fits(span: f64, s: f64, along: f64, arrow: f64) -> bool {
 /// Where [`dim_layout_sized`] puts a dimension's text, from its frame's origin.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DimText {
+    /// Centre the inline label on the dimension line at its saved or default position.
+    Aligned(Option<Vec2>),
     /// The default place ([`default_text_offset`]).
     Default,
     /// A place of its own.
@@ -668,15 +670,24 @@ pub fn dim_layout_reaching(f: &DimFrame, text: Option<Vec2>, px: f64, half: Vec2
     dim_layout_sized(f, text.map_or(DimText::Default, DimText::At), &DimSizes::screen(px), half, reach)
 }
 
+impl DimLayout {
+    /// Screen layout with linear labels centred on and parallel to the
+    /// dimension line. Drawing dimensions above the line retain their own style.
+    pub fn line_aligned(f: &DimFrame, text: Option<Vec2>, px: f64, half: Vec2, reach: [Option<(Vec2, Vec2)>; 2]) -> Self {
+        dim_layout_sized(f, DimText::Aligned(text), &DimSizes::screen(px), half, reach)
+    }
+}
+
 /// [`dim_layout_reaching`] with its sizes given: on paper, a drawing's in millimetres. `half` is the
 /// text box's half size in the text's own direction ([`DimLayout::text_dir`]).
 pub fn dim_layout_sized(f: &DimFrame, text: DimText, sizes: &DimSizes, half: Vec2, reach: [Option<(Vec2, Vec2)>; 2]) -> DimLayout {
+    let aligned = matches!(text, DimText::Aligned(_));
     // The text's place from the frame's origin, given its default place.
     let place = |default: Vec2| match (text, *f) {
-        (DimText::At(t), _) => t,
+        (DimText::At(t) | DimText::Aligned(Some(t)), _) => t,
         (DimText::Across(h), DimFrame::Linear { .. }) => Vec2::new(0.0, h),
         (DimText::Across(h), DimFrame::Angular { d0, sweep, .. }) => bisector(d0, sweep) * h,
-        (DimText::Default | DimText::Across(_), _) => default,
+        (DimText::Default | DimText::Aligned(None) | DimText::Across(_), _) => default,
     };
     let sizes = sizes.usable();
     let (arrow, gap, over) = (sizes.arrow, sizes.gap, sizes.overshoot);
@@ -691,7 +702,7 @@ pub fn dim_layout_sized(f: &DimFrame, text: DimText, sizes: &DimSizes, half: Vec
         DimFrame::HalfAxis { center, dir, len } => {
             let t = place(default_text_offset(f, px, half));
             let (linear, t) = half_axis_side(center, dir, len, t);
-            return dim_layout_sized(&linear, DimText::At(t), &sizes, half, reach);
+            return dim_layout_sized(&linear, if aligned { DimText::Aligned(Some(t)) } else { DimText::At(t) }, &sizes, half, reach);
         }
         DimFrame::Linear { p0, p1, dir } => {
             let n = dir.perp();
@@ -711,7 +722,7 @@ pub fn dim_layout_sized(f: &DimFrame, text: DimText, sizes: &DimSizes, half: Vec
             let len = (q1 - q0).dot(dir);
             let (lo, hi) = if len >= 0.0 { (q0, q1) } else { (q1, q0) };
             let span = len.abs();
-            let along = half_along(&sizes, dir, half);
+            let along = if aligned { half.x + gap } else { half_along(&sizes, dir, half) };
             // A text with no place along the line that doesn't fit between the arrows goes beyond the one
             // at the `dir` end, a gap past its tail.
             let beyond = span * 0.5 + arrow * TAIL + along;
@@ -720,6 +731,9 @@ pub fn dim_layout_sized(f: &DimFrame, text: DimText, sizes: &DimSizes, half: Vec
                 _ => t.x,
             };
             out.text = m + n * h + dir * s;
+            if aligned {
+                out.text_dir = dir;
+            }
             if sizes.above {
                 // Along the line, read from the bottom of the sheet or, for a vertical line, from
                 // the right, `gap` clear of the line on its upper side.
@@ -728,7 +742,7 @@ pub fn dim_layout_sized(f: &DimFrame, text: DimText, sizes: &DimSizes, half: Vec
             }
             // The line stops where it meets the text box (`meet`): `along` for text above it, the box's
             // edge along the line for level text.
-            let meet = if sizes.above { along } else { box_exit(half, dir) + gap };
+            let meet = if sizes.above || aligned { along } else { box_exit(half, dir) + gap };
             if fits(span, s, along, arrow) {
                 // Arrows inside, pointing out, the line broken around level text.
                 out.arrows.push((lo, -dir));
@@ -745,9 +759,20 @@ pub fn dim_layout_sized(f: &DimFrame, text: DimText, sizes: &DimSizes, half: Vec
                 out.arrows.push((lo, dir));
                 out.arrows.push((hi, -dir));
                 let tail = arrow * TAIL;
-                out.lines.push(vec![lo - dir * tail, hi + dir * tail]);
-                // A text outside the extension lines gets a leader along the line.
                 let tc = m + n * h + dir * s;
+                let start = lo - dir * tail;
+                let end = hi + dir * tail;
+                if aligned && s.abs() <= span * 0.5 + tail {
+                    if s + span * 0.5 + tail > meet {
+                        out.lines.push(vec![start, tc - dir * meet]);
+                    }
+                    if span * 0.5 + tail - s > meet {
+                        out.lines.push(vec![tc + dir * meet, end]);
+                    }
+                } else {
+                    out.lines.push(vec![start, end]);
+                }
+                // A text outside the extension lines gets a leader along the line.
                 let reach = (tc - m - n * h).dot(dir);
                 if reach.abs() > span * 0.5 + tail {
                     let end = if reach > 0.0 { hi + dir * tail } else { lo - dir * tail };
@@ -878,6 +903,21 @@ mod tests {
 
     fn close(a: Vec2, b: Vec2) -> bool {
         a.dist(b) < 1e-9
+    }
+
+    #[test]
+    fn annotation_layout_aligned_linear_gap_and_arrow_fit_use_text_width() {
+        let half = Vec2::new(30., 5.);
+        let frame = |height| DimFrame::Linear { p0: Vec2::ZERO, p1: Vec2::Y * height, dir: Vec2::Y };
+        let text = Some(Vec2::new(0., 12.));
+        let long = DimLayout::line_aligned(&frame(150.), text, 1., half, [None; 2]);
+        assert_eq!(long.text_dir, Vec2::Y);
+        let exits: Vec<_> = long.lines.iter().skip(long.extensions).flatten().map(|p| p.dist(long.text)).collect();
+        assert!(exits.iter().all(|d| *d >= 33.));
+        assert!(exits.contains(&33.));
+        let short = DimLayout::line_aligned(&frame(60.), text, 1., half, [None; 2]);
+        let horizontal = dim_layout_reaching(&frame(60.), text, 1., half, [None; 2]);
+        assert_eq!(short.arrows[0].1, -horizontal.arrows[0].1);
     }
 
     #[test]

@@ -785,6 +785,12 @@ fn swap_in_shown(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> Doc
     if !presenting {
         // A joint drag's shown frame stands for this design: it must not stay with the
         // session, and no drag goes on into the design that comes in.
+        // A parked dialog keeps typed input, never a live grip sample.
+        // Cancel before its session and view are swapped out.
+        crate::move_session::cancel(app);
+        if !crate::joint_handles::offsets::cancel(app) {
+            crate::joint_session::cancel(app);
+        }
         crate::joint_drag::leave(app);
         crate::occurrence_rotate::stop(app);
         crate::control_joint_drive::discard(app);

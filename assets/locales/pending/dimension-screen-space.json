@@ -1,0 +1,26 @@
+{
+  "ar": {
+    "ui.screen_dimensions": "عرض الأبعاد في مستوى الشاشة"
+  },
+  "de": {
+    "ui.screen_dimensions": "Maße in der Bildschirmebene anzeigen"
+  },
+  "en": {
+    "ui.screen_dimensions": "Show dimensions in screen space"
+  },
+  "he": {
+    "ui.screen_dimensions": "הצגת מידות במישור המסך"
+  },
+  "ja": {
+    "ui.screen_dimensions": "画面座標で寸法を表示"
+  },
+  "ko": {
+    "ui.screen_dimensions": "화면 공간에 치수 표시"
+  },
+  "vi": {
+    "ui.screen_dimensions": "Hiển thị kích thước trên mặt phẳng màn hình"
+  },
+  "zh": {
+    "ui.screen_dimensions": "在屏幕空间显示尺寸"
+  }
+}

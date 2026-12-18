@@ -713,7 +713,7 @@ fn frame_label(f: &solidcraft_engine::doc::annotations::ModelFrame, standard: gd
 /// The dimensions of every shown annotation plane (RFC 0025: they are sketch dimensions), drawn as
 /// a finished sketch's shown dimensions are, on the plane where the model has it now. The
 /// component's Annotations folder eye and each plane's own eye hide them.
-pub(crate) fn draw_dims(app: &SolveApp, painter: &egui::Painter, proj: &Proj, drawn: &mut Vec<crate::dim_view::ModelDim>) {
+pub(crate) fn draw_dims(app: &SolveApp, painter: &egui::Painter, proj: &Proj, batch: &mut crate::dim_view::labels::Batch) {
     if crate::sketch_view::active_sketch(app).is_some() {
         return;
     }
@@ -730,6 +730,6 @@ pub(crate) fn draw_dims(app: &SolveApp, painter: &egui::Painter, proj: &Proj, dr
         // Where the model has it now; a dimension whose geometry is gone stays where it was, in
         // the colour a failing dimension has.
         let (sketch, lost) = view.now.as_ref().map_or((&p.sketch, &[][..]), |n| (&n.sketch, &n.lost[..]));
-        crate::browser::sketch_dims(app, painter, proj, view.id, sketch, plane, lost, true, drawn);
+        crate::browser::sketch_dims(app, painter, proj, view.id, sketch, plane, lost, true, batch);
     }
 }

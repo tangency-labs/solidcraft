@@ -336,3 +336,26 @@ fn the_measurement_computes_off_the_window_thread() {
     crate::quick_measure::poll(&mut h.app, &h.ctx);
     assert!(!readout(&mut h).is_empty(), "then in");
 }
+
+#[test]
+fn selection_dimensions_drop_stale_quick_measure_labels_without_editing() {
+    let mut h = block();
+    let before = h.app.session.undo.len();
+    let saved = h.app.session.doc.to_json();
+    h.app.session.selection = [[0.0, 0.0, 0.0], [10.0, 20.0, 30.0]].map(|p| Sel::Vertex { body: "Body1".into(), point: p.into() }).to_vec();
+    assert!(!readout(&mut h).is_empty());
+    h.frames(2);
+    let at = crate::scenario::rect_of("measure:quick").unwrap().center();
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.frame_with(vec![egui::Event::PointerMoved(at)]);
+    h.frame_with(vec![button(true)]);
+    h.frame_with(vec![button(false)]);
+    assert!(h.output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(_))));
+    assert!(h.app.quick_measure.details(&h.app).is_some());
+    h.app.session.selection.clear();
+    // Between the pointer event and the next poll.
+    assert!(h.app.quick_measure.details(&h.app).is_none());
+    assert!(h.app.quick_measure.lines(&h.app).is_empty());
+    assert_eq!(h.app.session.doc.to_json(), saved);
+    assert_eq!(h.app.session.undo.len(), before);
+}

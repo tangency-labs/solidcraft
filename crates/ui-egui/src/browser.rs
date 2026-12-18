@@ -5053,8 +5053,7 @@ fn apply_drop(app: &mut SolveApp, d: DropAction) {
 /// viewport's own `painter` like the sketch being edited draws its own (`crate::dim_view`), so
 /// panels and the ribbon over the viewport cover them (#16846). A double-click on a value edits
 /// it in place without editing the sketch (`crate::dim_view::model_double_click`).
-pub fn dims_overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewport::Proj) {
-    crate::dim_view::set_model_drawn(Vec::new());
+pub(crate) fn dims_overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewport::Proj, batch: &mut crate::dim_view::labels::Batch) {
     let shown = &app.session.visibility.shown_dimensions;
     // Edit Dimensions' sketch is usually one a feature used up, so hidden: its dimensions show anyway.
     let edit = app.viewport.edit_dimensions;
@@ -5070,12 +5069,11 @@ pub fn dims_overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
             && app.session.feature_placement_visible(*id)
             && !app.session.feature_folder_hidden(*id, "sketches")
     };
-    let mut ids: Vec<u64> = shown.iter().copied().filter(placed).collect();
-    // A sketch both shown and under Edit Dimensions is drawn once.
-    ids.extend(edit.filter(|id| !ids.contains(id)));
-    let mut drawn = Vec::new();
     let st = crate::open_meshing::still_world(app);
-    for id in ids.into_iter().filter(|id| app.session.active_sketch != Some(*id)) {
+    // Edit Dimensions independently requests even a hidden source sketch.
+    // Keep the first occurrence when several requests refer to one owner.
+    let mut seen = std::collections::BTreeSet::new();
+    for id in shown.iter().copied().filter(placed).chain(edit).filter(|id| app.session.active_sketch != Some(*id) && seen.insert(*id)) {
         let Some(ss) = st.sketch(id) else { continue };
         // A hidden sketch: its lines under its dimensions, faint. Not under a feature's own values
         // (Edit Dimensions on a feature or its face), unless the sketch's dimensions are shown too.
@@ -5083,13 +5081,12 @@ pub fn dims_overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
         if !feature_values && !sketch_visible(app, id) {
             sketch_shadow(app, painter, proj, &ss.sketch, &ss.plane);
         }
-        sketch_dims(app, painter, proj, id, &ss.sketch, &ss.plane, &ss.report.failing, false, &mut drawn);
+        sketch_dims(app, painter, proj, id, &ss.sketch, &ss.plane, &ss.report.failing, false, batch);
     }
     // A model annotation plane's dimensions (RFC 0025) are sketch dimensions: drawn the same way.
     if annotations {
-        crate::model_annotations::draw_dims(app, painter, proj, &mut drawn);
+        crate::model_annotations::draw_dims(app, painter, proj, batch);
     }
-    crate::dim_view::set_model_drawn(drawn);
 }
 
 /// A hidden sketch's lines (`sk`, on `plane`) under the dimensions Edit Dimensions shows for it
@@ -5116,7 +5113,7 @@ fn sketch_shadow(
 }
 
 /// The dimensions of sketch `id` (`sk`, on `plane`), drawn over the model as a finished sketch's
-/// shown dimensions are, each one's value box kept in `drawn` for clicks. A dimension with a
+/// shown dimensions are, with hit boxes assigned after shared placement. A dimension with a
 /// tolerance shows it after its value. An annotation plane's (`annotation`) are driven because they
 /// measure the model, but they are the part's dimensions, so they read as normal ones: no
 /// parentheses, the normal dimension colour. Their text lies along the plane, never upside down,
@@ -5131,10 +5128,12 @@ pub(crate) fn sketch_dims(
     plane: &cad_values::Plane,
     failing: &[String],
     annotation: bool,
-    drawn: &mut Vec<crate::dim_view::ModelDim>,
+    batch: &mut crate::dim_view::labels::Batch,
 ) {
+    use crate::dim_view::labels::{self, Label, Owner};
     use cad_values::Vec2;
-    use solidcraft_engine::sketch::{DimFrame, chain_centres, default_text, dim_layout_reaching, dim_reach};
+    use solidcraft_engine::sketch::{DimFrame, chain_centres, default_text, dim_layout_reaching, dim_reach, encode_text};
+    use solidcraft_ui_kit::manipulations::Priority;
     let rect = painter.clip_rect();
     let tk = Tokens::get();
     let to = |p: Vec2| proj.to_screen(plane.to_world(p));
@@ -5150,6 +5149,8 @@ pub(crate) fn sketch_dims(
         return;
     }
     let doc = &app.session.doc;
+    let selected = !annotation && app.viewport.edit_dimensions == Some(id);
+    let hover = painter.ctx().pointer_hover_pos().and_then(crate::dim_view::model_hit).filter(|m| m.sketch == id && m.on_plane.is_none());
     let asme = doc.annotations.standard_in_use(doc.sketch_component(id), units) == solidcraft_engine::geom::gdt::Standard::AsmeY14_5_2018;
     for c in sk.constraints.iter().filter(|c| !hidden.contains(c.id.as_str())) {
         let Some(frame) = crate::dim_view::shown_frame(app.preferences.ellipse_axes, sk, &c.kind, c.text) else { continue };
@@ -5164,8 +5165,14 @@ pub(crate) fn sketch_dims(
         // is boxed below.
         let reference = (c.driven && !annotation) || c.role == solidcraft_engine::sketch::DimensionRole::Auxiliary;
         let basic = c.role == solidcraft_engine::sketch::DimensionRole::Exact;
+        use solidcraft_ui_intent::manipulation::selection::Emphasis;
+        let emphasis = if selected { crate::feature_dims::provider::emphasis(app, false, id, &c.id) } else { Emphasis::Active };
+        let lit = selected && (emphasis == Emphasis::Chosen || hover.as_ref().is_some_and(|m| m.id == c.id));
+        let fade = if emphasis == Emphasis::Passive && !lit && !failing.contains(&c.id) { 0.65 } else { fade };
         let col = if failing.contains(&c.id) {
             crate::viewport::Conflict::glyph_colour(app, &tk)
+        } else if lit {
+            tk.accent
         } else {
             crate::prefs::dimension_colour(&app.preferences, reference)
         }
@@ -5183,61 +5190,74 @@ pub(crate) fn sketch_dims(
         );
         let size = crate::dim_view::model_value_size(&galley);
         let half = Vec2::new(f64::from(size.x) * 0.5 * px, f64::from(size.y) * 0.5 * px);
-        let lay = dim_layout_reaching(&frame, c.text.or_else(|| default_text(&frame, middle, px, half)), px, half, dim_reach(sk, &c.kind));
-        for line in &lay.lines {
-            painter.add(egui::Shape::line(line.iter().filter_map(|q| to(*q)).collect(), Stroke::new(crate::dim_view::MODEL_LINE_PX, col)));
+        let reach = dim_reach(sk, &c.kind);
+        let point = selected.then(|| crate::feature_dims::provider::plane_point(app, id, &c.id)).flatten();
+        let text = point.map(|p| encode_text(&frame, p)).or(c.text).or_else(|| default_text(&frame, middle, px, half));
+        let aligned = app.viewport.align_dimension_text && !app.viewport.screen_dimensions;
+        let mut lay = if aligned {
+            solidcraft_engine::sketch::DimLayout::line_aligned(&frame, text, px, half, reach)
+        } else {
+            dim_layout_reaching(&frame, text, px, half, reach)
+        };
+        let plane_text = lay.text;
+        let mut offset = if selected { crate::feature_dims::provider::offset(app, false, id, &c.id) } else { egui::Vec2::ZERO };
+        let moved = offset != egui::Vec2::ZERO;
+        let projected = if app.viewport.screen_dimensions { labels::screen_linear(frame, lay.text, px, size, offset, to) } else { None };
+        let screen = projected.is_some();
+        let extension = if let Some(projected) = projected {
+            lay = projected;
+            offset = egui::Vec2::ZERO;
+            None
+        } else {
+            labels::witnesses(frame, &mut lay, px, half, reach)
+        };
+        let px = if screen { 1.0 } else { px };
+        let to = |p| if screen { labels::screen_point(p) } else { to(p) };
+        let stroke = Stroke::new(crate::dim_view::MODEL_LINE_PX, col);
+        for (i, line) in lay.lines.iter().enumerate() {
+            let pts: Vec<_> = line.iter().filter_map(|q| to(*q)).collect();
+            if i < lay.extensions && emphasis == Emphasis::Passive && !lit {
+                labels::dots(painter, &pts, stroke);
+            } else {
+                painter.add(egui::Shape::line(pts, stroke));
+            }
+        }
+        if let Some([a, b]) = extension
+            && let (Some(a), Some(b)) = (to(a), to(b))
+        {
+            labels::dots(painter, &[a, b], stroke);
         }
         for (tip, dir) in &lay.arrows {
             if let (Some(t), Some(back)) = (to(*tip), to(*tip - *dir * px)) {
                 crate::icons::markers::dimension_arrow(painter, t, back, col);
+                batch.reserve(Rect::from_center_size(t, vec2(8.0, 8.0)));
             }
         }
-        let Some(tc) = to(lay.text) else { continue };
-        let back = tk.viewport_top.gamma_multiply(crate::dim_view::MODEL_VALUE_BACK * fade);
-        let angle = if annotation { along_plane(to, lay.text, px) } else { 0.0 };
-        let r = if angle == 0.0 {
-            let r = Rect::from_center_size(tc, size);
-            crate::dim_view::paint_model_value(painter, r, galley, col, fade);
-            if basic {
-                painter.rect_stroke(r, 0, Stroke::new(1.0, col), egui::StrokeKind::Inside);
-            }
-            r
+        let Some(tc) = to(lay.text).filter(|p| p.is_finite() && (moved || point.is_some() || rect.contains(*p))) else { continue };
+        let angle = labels::angle(&lay, px, !aligned, to);
+        let priority = if emphasis == Emphasis::Chosen || crate::dim_view::focused_model(id, c.param.as_deref()) {
+            Priority::Focused
+        } else if annotation || moved || point.is_some() || c.text.is_some() {
+            Priority::Placed
         } else {
-            let turn = egui::emath::Rot2::from_angle(angle);
-            let h = size * 0.5;
-            let corners: Vec<Pos2> =
-                [vec2(-h.x, -h.y), vec2(h.x, -h.y), vec2(h.x, h.y), vec2(-h.x, h.y)].into_iter().map(|v| tc + turn * v).collect();
-            let r = Rect::from_points(&corners);
-            painter.add(egui::Shape::convex_polygon(corners, back, if basic { Stroke::new(1.0, col) } else { Stroke::NONE }));
-            let mut text = egui::epaint::TextShape::new(tc + turn * vec2(3.0 - h.x, 1.0 - h.y), galley, col);
-            text.angle = angle;
-            painter.add(text);
-            r
+            Priority::Normal
         };
-        if rect.contains(tc) {
-            let driven = c.driven.then(|| c.driven_param.clone()).flatten();
-            let on_plane = annotation.then(|| Box::new((*plane, lay.text)));
-            drawn.push(crate::dim_view::ModelDim { sketch: id, id: c.id.clone(), param: c.param.clone(), driven, text: r, on_plane });
-        }
-    }
-}
-
-/// The turn on screen that lays text along a plane's x direction at `at` (a point of the plane, `px`
-/// millimetres a pixel there), turned half round when that would read upside down. None (0) when
-/// the plane's x runs into the screen.
-fn along_plane(to: impl Fn(cad_values::Vec2) -> Option<Pos2>, at: cad_values::Vec2, px: f64) -> f32 {
-    let (Some(a), Some(b)) = (to(at), to(at + cad_values::Vec2::new(px * 20.0, 0.0))) else { return 0.0 };
-    let run = b - a;
-    if run.length() < 4.0 {
-        return 0.0;
-    }
-    let angle = run.angle();
-    if angle > std::f32::consts::FRAC_PI_2 {
-        angle - std::f32::consts::PI
-    } else if angle < -std::f32::consts::FRAC_PI_2 {
-        angle + std::f32::consts::PI
-    } else {
-        angle
+        let driven = c.driven.then(|| c.driven_param.clone()).flatten();
+        let on_plane = annotation.then(|| Box::new((*plane, plane_text)));
+        let dim = crate::dim_view::ModelDim {
+            sketch: id,
+            id: c.id.clone(),
+            param: c.param.clone(),
+            driven,
+            text: Rect::from_center_size(tc, size),
+            on_plane,
+        };
+        batch.add(
+            egui::Id::unique(("model_dimension", annotation, id, &c.id)),
+            tc + offset,
+            priority,
+            Label { owner: Owner::Model(dim), galley, angle, colour: col, fade, basic, leader: moved.then_some(tc) },
+        );
     }
 }
 

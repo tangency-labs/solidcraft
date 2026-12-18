@@ -1455,6 +1455,30 @@ fn category_filter_chips_narrow_rows_without_closing_and_show_only_across_compon
     let err = h.call("ui.selectOther", json!({"filter": "not_a_real_category"}));
     assert_eq!(err["ok"], false);
     assert!(super::is_open(&h.app));
+
+    // The same multi-component rows under overlapping handles appear
+    // as a flat menu. Its control channel cannot hide or regroup them.
+    let popup = h.app.viewport.select_other.popup.take().unwrap();
+    let press = super::Press {
+        view: egui::Id::unique("handle_list"),
+        point: popup.at,
+        owner: crate::viewport_manipulation::Owner::Primary,
+        precision: solidcraft_ui_intent::PointerPrecision::Fine,
+    };
+    let count = popup.rows.len();
+    let actions = super::HandleActions { available: crate::canvas::extrude::available, activate: crate::canvas::extrude::activate };
+    // One additional candidate was omitted by the per-kind cap.
+    super::open_handles(&mut h.app, press, popup.held, 0, Vec::new(), (popup.rows, count + 1), actions);
+    let flat = super::describe(&h.app);
+    assert_eq!(flat["total"], count + 1);
+    assert_eq!(flat["filters"], false);
+    assert_eq!(flat["grouped"], false);
+    assert_eq!(flat["groups"], json!([]));
+    assert_eq!(flat["visible_rows"], json!((0..count).collect::<Vec<_>>()));
+    for request in [json!({"filter":"edges"}), json!({"toggle_group":"Top"})] {
+        assert!(super::control(&mut h.app, &request).is_err());
+        assert_eq!(super::describe(&h.app), flat);
+    }
 }
 
 /// Owner, 12-09: two bodies of one component under the pointer make a plain list, front to back,

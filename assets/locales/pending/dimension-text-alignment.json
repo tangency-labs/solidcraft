@@ -1,0 +1,34 @@
+{
+  "ar": {
+    "ui.align_dimension_text": "محاذاة نص البعد مع خطه",
+    "ui.dimension_driver_unavailable": "لا يمكن عرض البعد المتحكم {name} في هذا المنظر."
+  },
+  "de": {
+    "ui.align_dimension_text": "Maßtext an der Maßlinie ausrichten",
+    "ui.dimension_driver_unavailable": "Das steuernde Maß {name} kann in dieser Ansicht nicht angezeigt werden."
+  },
+  "en": {
+    "ui.align_dimension_text": "Align text with dimension lines",
+    "ui.dimension_driver_unavailable": "The driving dimension {name} cannot be shown in this view."
+  },
+  "he": {
+    "ui.align_dimension_text": "יישור טקסט המידה לקו המידה",
+    "ui.dimension_driver_unavailable": "לא ניתן להציג את המידה הקובעת {name} בתצוגה זו."
+  },
+  "ja": {
+    "ui.align_dimension_text": "寸法線に沿って文字を配置",
+    "ui.dimension_driver_unavailable": "このビューでは駆動寸法 {name} を表示できません。"
+  },
+  "ko": {
+    "ui.align_dimension_text": "치수선에 맞춰 문자 정렬",
+    "ui.dimension_driver_unavailable": "이 뷰에서는 구동 치수 {name}을 표시할 수 없습니다."
+  },
+  "vi": {
+    "ui.align_dimension_text": "Căn văn bản theo đường kích thước",
+    "ui.dimension_driver_unavailable": "Không thể hiển thị kích thước điều khiển {name} trong khung nhìn này."
+  },
+  "zh": {
+    "ui.align_dimension_text": "沿尺寸线对齐文字",
+    "ui.dimension_driver_unavailable": "无法在此视图中显示驱动尺寸 {name}。"
+  }
+}

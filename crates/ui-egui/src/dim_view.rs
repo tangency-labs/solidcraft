@@ -24,9 +24,7 @@ use cad_values::Vec2;
 use egui::{FontId, Pos2, Rect, Shape, Stroke, vec2};
 use serde_json::json;
 use solidcraft_engine::Sel;
-use solidcraft_engine::sketch::{
-    ConstraintKind, DimFrame, LinearAxis, chain_centres, default_text, default_text_offset, dim_frame_at, dim_layout_reaching, dim_reach,
-};
+use solidcraft_engine::sketch::{ConstraintKind, DimFrame, LinearAxis, chain_centres, default_text, dim_frame_at, dim_layout_reaching, dim_reach};
 
 use crate::SolveApp;
 use crate::viewport::Proj;
@@ -52,15 +50,8 @@ pub(crate) fn model_value_size(galley: &egui::Galley) -> egui::Vec2 {
     galley.size() + MODEL_VALUE_PAD * 2.0
 }
 
-/// A value over the model in its box `r`: the view's colour at [`MODEL_VALUE_BACK`] (faded by
-/// `fade`) behind its words `galley` in `col`.
-pub(crate) fn paint_model_value(painter: &egui::Painter, r: Rect, galley: Arc<egui::Galley>, col: egui::Color32, fade: f32) {
-    let tk = Tokens::get();
-    painter.rect_filled(r, tk.radius_sm / 2, tk.viewport_top.gamma_multiply(MODEL_VALUE_BACK * fade));
-    painter.galley(r.min + MODEL_VALUE_PAD, galley, col);
-}
-
 mod gap;
+pub(crate) mod labels;
 mod name_prompt;
 pub(crate) mod tap_size;
 pub(crate) mod window;
@@ -1216,13 +1207,17 @@ pub(crate) struct ModelDim {
     pub on_plane: Option<Box<(solidcraft_kernel::api::record::Plane, Vec2)>>,
 }
 
+pub(crate) fn focused_model(sketch: u64, param: Option<&str>) -> bool {
+    EDIT.with(|e| e.borrow().as_ref().is_some_and(|e| e.sketch == Some(sketch) && Some(e.param.as_str()) == param))
+}
+
 /// Remember the finished sketches' dimensions the model view drew this frame.
 pub(crate) fn set_model_drawn(dims: Vec<ModelDim>) {
     MODEL.with(|m| *m.borrow_mut() = dims);
 }
 
 /// The finished sketch's shown dimension whose value text is under a screen position.
-fn model_hit(pos: Pos2) -> Option<ModelDim> {
+pub(crate) fn model_hit(pos: Pos2) -> Option<ModelDim> {
     MODEL.with(|m| m.borrow().iter().rev().find(|x| x.text.expand(2.0).contains(pos)).cloned())
 }
 
@@ -1255,6 +1250,17 @@ pub fn model_double_click(app: &mut SolveApp, pos: Pos2) -> bool {
 
 /// Open a finished sketch's shown dimension in the inline editor (true: always).
 fn open_model(app: &mut SolveApp, d: ModelDim) -> bool {
+    use crate::feature_dims::provider::{self, Route};
+    if d.on_plane.is_none() && app.viewport.edit_dimensions == Some(d.sketch) {
+        match provider::activate(app, false, d.sketch, &d.id) {
+            Some(Route::Revealed | Route::Unavailable) => return true,
+            Some(Route::ReadOnly) => {
+                app.set_status(tr!("ui.dim_view.driven_no_value"), false);
+                return true;
+            }
+            _ => {}
+        }
+    }
     let Some(param) = d.param else {
         app.set_status(tr!("ui.dim_view.driven_no_value"), false);
         return true;
@@ -2072,6 +2078,7 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
         Some((e.param.clone(), draft.clone()))
     });
     let placing = !editing();
+    let following = placing || live().is_some();
     // While a value is typed the whole sketch, its other dimensions included, is drawn as the
     // value would leave it (#11584); placing one only measures, so nothing moves.
     let typed = preview_world(app);
@@ -2140,9 +2147,15 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
     if let Some(source) = draft_sketch {
         constraints.extend(source.sketch.constraints.iter().filter(|c| ours(c)).map(|c| (source, c, true)));
     }
-    // Text boxes already drawn this frame, in draw order: a later dimension that would land
-    // on one of them steps clear of it (#44).
-    let mut placed: Vec<Rect> = Vec::new();
+    use solidcraft_ui_kit::manipulations::{LabelBox, LabelLayout, Priority};
+    let mut layout = LabelLayout::new(painter.clip_rect().intersect(ui.clip_rect()), tk.space_2);
+    MODEL.with(|m| {
+        for d in m.borrow().iter() {
+            layout.reserve(d.text);
+        }
+    });
+    let mut boxes = Vec::new();
+    let mut marks = Vec::new();
     let held = crate::sketch_group_canvas::held_set(&ss.sketch);
     let hidden = crate::sketch_group_canvas::hidden_set(&ss.sketch);
     for (source, c, is_draft) in constraints {
@@ -2190,24 +2203,24 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
         // Unplaced linear dimensions sit outside the shape they measure.
         let away = first_point(sk, &c.kind).and_then(|p| centres.get(p).copied()).unwrap_or(anchor);
         let reach = dim_reach(sk, &c.kind);
-        let mut text = c.text.or_else(|| default_text(&frame, away, px, half));
-        let mut lay = dim_layout_reaching(&frame, text, px, half, reach);
-        // #44: a text that would land on an already-drawn dimension's text steps to the next
-        // row — across the dimension line for a linear one, out from the centre for the rest —
-        // so stacked dimensions read as rows instead of one overwriting the next.
-        for _ in 0..6 {
-            let Some(t) = to(lay.text) else { break };
-            if !placed.iter().any(|q| q.expand(-0.5).intersects(Rect::from_center_size(t, size).expand(-0.5))) {
-                break;
-            }
-            let row = (f64::from(size.y) + 2.0) * px;
-            let base = text.unwrap_or_else(|| default_text_offset(&frame, px, half));
-            text = Some(match frame {
-                DimFrame::Linear { .. } => base + Vec2::new(0.0, row * if base.y < 0.0 { -1.0 } else { 1.0 }),
-                _ => base + base.normalized().unwrap_or(Vec2::X) * row,
-            });
-            lay = dim_layout_reaching(&frame, text, px, half, reach);
-        }
+        let text = c.text.or_else(|| default_text(&frame, away, px, half));
+        let aligned = app.viewport.align_dimension_text && !app.viewport.screen_dimensions;
+        let mut lay = if aligned {
+            solidcraft_engine::sketch::DimLayout::line_aligned(&frame, text, px, half, reach)
+        } else {
+            dim_layout_reaching(&frame, text, px, half, reach)
+        };
+        let plane_text = lay.text;
+        let projected = if app.viewport.screen_dimensions { labels::screen_linear(frame, lay.text, px, size, egui::Vec2::ZERO, to) } else { None };
+        let screen = projected.is_some();
+        let extension = if let Some(projected) = projected {
+            lay = projected;
+            None
+        } else {
+            labels::witnesses(frame, &mut lay, px, half, reach)
+        };
+        let px = if screen { 1.0 } else { px };
+        let to = |p| if screen { labels::screen_point(p) } else { to(p) };
         let stroke = Stroke::new(1.0, col);
         let rim = app.preferences.dimension_rim.then_some(tk.sketch_halo);
         let mut segs = Vec::new();
@@ -2224,6 +2237,12 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
                 painter.add(Shape::line(run, stroke));
             }
         }
+        if let Some([a, b]) = extension
+            && let (Some(a), Some(b)) = (to(a), to(b))
+        {
+            labels::dots(painter, &[a, b], stroke);
+            segs.push([a, b]);
+        }
         for (tip, dir) in &lay.arrows {
             if let (Some(t), Some(back)) = (to(*tip), to(*tip - *dir * px)) {
                 match rim {
@@ -2233,15 +2252,58 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
             }
         }
         let Some(tc) = to(lay.text) else { continue };
-        let r = Rect::from_center_size(tc, size);
-        if is_draft {
-            DRAFT_TEXT.with(|d| d.set(Some(r)));
+        let angle = labels::angle(&lay, px, !aligned, to);
+        let r = labels::bounds(tc, size, angle);
+        if !is_draft && !r.intersects(painter.clip_rect()) {
+            continue;
         }
-        placed.push(r);
-        painter.rect_filled(r, tk.radius_sm / 2, tk.viewport_top.gamma_multiply(0.85));
-        painter.galley(r.min + vec2(3.0, 1.0), galley, col);
-        if matches!(frame, DimFrame::ArcLength { .. }) {
-            // The arc-length mark over the value.
+        // While placing text, existing dimensions are reference targets.
+        // Settle them before the preview so motion cannot move the target
+        // between a hover, a press and a release.
+        let priority = if is_draft && following {
+            Priority::Preview
+        } else if is_draft || is_sel(&c.id) {
+            Priority::Focused
+        } else if c.text.is_some() {
+            Priority::Placed
+        } else {
+            Priority::Normal
+        };
+        let key = egui::Id::unique(("sketch_dimension", app.session.active_sketch, &c.id));
+        boxes.push(LabelBox::new(key, r, priority));
+        let driven = c.driven.then(|| c.driven_param.clone()).flatten();
+        let mark = Drawn { id: c.id.clone(), param: c.param.clone(), driven, text: r, segs, at: plane_text };
+        marks.push((mark, is_draft, matches!(frame, DimFrame::ArcLength { .. }), galley, col, angle));
+    }
+    let hidden = layout.arrange(&mut boxes);
+    let mut overflow = vec![false; marks.len()];
+    let rows: Vec<_> = hidden
+        .iter()
+        .map(|&i| {
+            overflow[i] = true;
+            let (d, _, _, g, _, _) = &marks[i];
+            (boxes[i].id, format!("{} · {}", d.param.as_deref().unwrap_or(&d.id), g.text()))
+        })
+        .collect();
+    labels::remember_badge(ui, painter.clip_rect(), true, layout.overflow_rect());
+    let open = layout.overflow_ui(ui, &rows);
+    let mut requested = None;
+    for (i, (b, (mut mark, is_draft, arc, galley, col, angle))) in boxes.into_iter().zip(marks).enumerate() {
+        let r = b.rect;
+        if open == Some(b.id) && !is_draft {
+            requested = Some(mark.clone());
+        }
+        if overflow[i] && !is_draft {
+            continue;
+        }
+        let tc = r.center();
+        let stroke = Stroke::new(1.0, col);
+        if !r.contains(mark.text.center()) {
+            let from = mark.text.center();
+            painter.line_segment([from, r.clamp(from)], stroke);
+        }
+        labels::paint(painter, tc, angle, galley, col, 0.85, false);
+        if arc {
             let c0 = pos2_mid_top(r);
             let pts: Vec<Pos2> = (0..=12)
                 .map(|i| {
@@ -2250,16 +2312,29 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
                 .collect();
             painter.add(Shape::line(pts, stroke));
         }
-        if is_draft && !placing {
-            EDIT.with(|edit| {
-                if let Some(e) = edit.borrow_mut().as_mut() {
-                    e.at = Some(tc);
-                }
-            });
-        } else if !is_draft {
-            let driven = c.driven.then(|| c.driven_param.clone()).flatten();
-            drawn.push(Drawn { id: c.id.clone(), param: c.param.clone(), driven, text: r, segs, at: lay.text });
+        if is_draft {
+            DRAFT_TEXT.with(|d| d.set(Some(r)));
+            if !placing {
+                EDIT.with(|edit| {
+                    if let Some(e) = edit.borrow_mut().as_mut() {
+                        // Keep the popup beside the pointer even if the
+                        // preview moved aside for a reference label.
+                        e.at = Some(if following { mark.text.center() } else { tc });
+                    }
+                });
+            }
+        } else {
+            if tc != mark.text.center()
+                && let Some(at) = on_plane(proj, &ss.plane, tc)
+            {
+                mark.at = at;
+            }
+            mark.text = r;
+            drawn.push(mark);
         }
+    }
+    if let Some(d) = requested {
+        open_drawn_editor(app, d, false);
     }
     // #25276: the hovered dimension names its parameter and expression, so it can be reused
     // without opening the value box. It sits like a constraint glyph's label, clear of the cursor.
@@ -3306,6 +3381,61 @@ pub fn drawn() -> Vec<(String, Pos2)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn annotation_layout_uses_the_arranged_plane_origin_for_a_drag() {
+        let mut h = crate::scenario::Harness::new();
+        let sketch = h.app.run("sketch.create", serde_json::json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.line", serde_json::json!({"points":[[0,0],[10,0]]})).unwrap();
+        h.call("ui.view", serde_json::json!({"view":"top"}));
+        h.settle();
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let plane = h.app.session.world_state().unwrap().sketch(sketch).unwrap().plane;
+        let mut model =
+            ModelDim { sketch, id: "d1".into(), param: None, driven: None, text: Rect::NOTHING, on_plane: Some(Box::new((plane, Vec2::ZERO))) };
+        let centre = proj.rect.center() + egui::vec2(45., 26.);
+        let r = Rect::from_center_size(centre, egui::vec2(35., 18.));
+        labels::arrange_model(&mut model, &proj, r, true);
+        assert_eq!(model.text, r);
+        let (plane, point) = *model.on_plane.unwrap();
+        assert!(proj.to_screen(plane.to_world(point)).unwrap().distance(centre) < 0.01);
+    }
+
+    #[test]
+    fn annotation_layout_points_inward_on_bores_and_clamps_to_partial_arcs() {
+        for px in [0.02, 0.25, 1.5] {
+            for arc in [None, Some((0.0, std::f64::consts::FRAC_PI_2))] {
+                let frame = DimFrame::Radial { center: Vec2::ZERO, radius: 8.0, diameter: true, arc };
+                let half = Vec2::new(8.0, 4.0) * px;
+                let mut lay = dim_layout_reaching(&frame, Some(Vec2::new(-20.0, 4.0)), px, half, [None; 2]);
+                let label = lay.text;
+                assert!(labels::witnesses(frame, &mut lay, px, half, [None; 2]).is_none());
+                let [(tip, dir)] = lay.arrows.as_slice() else { panic!() };
+                assert!((tip.len() - 8.0).abs() < 1e-8);
+                assert!(tip.dot(*dir) < 0.0);
+                if arc.is_some() {
+                    assert!(tip.dist(Vec2::new(0.0, 8.0)) < 1e-8);
+                } else {
+                    assert!(tip.x < 0.0);
+                }
+                assert_eq!(lay.text, label);
+            }
+        }
+    }
+
+    #[test]
+    fn annotation_layout_extends_angle_tangentially_and_keeps_radius_adjustable() {
+        let frame = DimFrame::Angular { vertex: Vec2::ZERO, d0: Vec2::X, sweep: std::f64::consts::FRAC_PI_2 };
+        for radius in [12.0, 27.0] {
+            let at = Vec2::new(radius, -4.0);
+            let mut lay = dim_layout_reaching(&frame, Some(at), 0.1, Vec2::X, [None; 2]);
+            let [contact, label] = labels::witnesses(frame, &mut lay, 0.1, Vec2::X, [None; 2]).unwrap();
+            assert!(contact.dist(Vec2::new(radius, 0.0)) < 1e-8);
+            assert!(label.dist(at) < 1e-8);
+            assert!(contact.dot(label - contact).abs() < 1e-8);
+            assert_eq!(lay.lines.len(), lay.extensions + 1);
+        }
+    }
 
     #[test]
     fn namespace_quick_create_checks_the_destination_in_both_editors() {

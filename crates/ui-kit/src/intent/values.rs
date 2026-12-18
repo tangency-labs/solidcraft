@@ -21,7 +21,7 @@ fn reversed_bounds(ty: &ValueType) -> bool {
     }
 }
 
-fn display(value: &ValueData) -> String {
+pub(super) fn display(value: &ValueData) -> String {
     match value {
         ValueData::Number(x) | ValueData::Length(x) => x.to_string(),
         ValueData::Angle(x) => x.to_degrees().to_string(),
@@ -124,11 +124,17 @@ impl Presenter<'_> {
         let id = widget_id(self.instance, &node.id);
         let edit = self.state.edits.entry(node.id.clone()).or_default();
         let was_focused = edit.focused;
-        if !was_focused || edit.revision < v.revision {
+        if !was_focused || (!edit.live_attempt && edit.revision < v.revision) {
+            edit.live_attempt = false;
             edit.buffer = display(&v.value);
             edit.original = Some(v.value.clone());
             edit.editor = Default::default();
             edit.revision = v.revision;
+            // A refreshed manipulation fallback starts a new attempt.
+            // Live buffers and removed fields retain their original revision.
+            if let Some(attempt) = self.state.attempts.get_mut(&node.id) {
+                *attempt = v.revision;
+            }
         }
         edit.editor.clone().store(ui.ctx(), id);
         if !was_focused
@@ -151,6 +157,12 @@ impl Presenter<'_> {
             edit.buffer = display(&original);
             edit.focused = false;
             r.surrender_focus();
+        }
+        if r.changed() && set.is_some() && v.commit != CommitPolicy::OnSubmit && self.state.attempts.contains_key(&node.id) {
+            edit.live_attempt = true;
+        }
+        if escape || lost {
+            edit.live_attempt = false;
         }
         self.value_control(&node.id, v, &r, title, Role::TextInput);
         if let Some(edit) = self.state.edits.get_mut(&node.id) {
