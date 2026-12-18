@@ -1030,21 +1030,30 @@ fn joined_knots(pieces: &[Stations]) -> (Vec<f64>, Vec<usize>) {
     (knots, mult)
 }
 
-/// Stitches and orients the B-rep under the identities its faces were made with.
-fn stitch(k: &mut Kernel, b: &mut Brep) -> Result<()> {
+/// Stitches and orients the B-rep under the identities its faces were made with, matching edges
+/// strictly within `stitch_tol` so turns separated by more than `b.tolerance()` stay separate and
+/// thin exposed walls in `(tol, 2 * tol]` are not collapsed.
+fn stitch(
+    k: &mut Kernel,
+    b: &mut Brep,
+    stitch_tol: f64,
+    split_edges_with_vertices: bool,
+) -> Result<()> {
     use crate::query::brep::BrepIdentity;
-    use crate::topology::brep::p5::{stitch_and_orient_with_identity, StitchAndOrientOptions};
+    use crate::topology::brep::p5::stitch_and_orient_exact_sweep_with;
     let key_of: &dyn Fn(EntityRef) -> crate::geom::object::ObjectRef =
         &crate::topology::loopuse::notify_ref;
     let keys = |object| crate::topology::brep::p2::caller_cache_key(key_of, object);
-    stitch_and_orient_with_identity(
+    stitch_and_orient_exact_sweep_with(
         k,
         b,
-        &StitchAndOrientOptions::default(),
         Some(BrepIdentity {
             keys: &keys,
             ..BrepIdentity::default()
         }),
+        Some(stitch_tol),
+        split_edges_with_vertices,
+        false,
     )
 }
 
@@ -2063,6 +2072,23 @@ fn sweep(
     } else {
         overlap::arrange(k, profile, m.o, m.k, m.e, m.pitch, m.turns, tol_b)?
     };
+    let split_edges_with_vertices = meeting.is_none() && walls_layout == Walls::Joined;
+    // Non-meeting turns are at least `tol_b` apart while all mating edges are exact copies, so
+    // stitching at `0.5 * tol_b` keeps separate turns apart even after multi-turn rounding.
+    // Meeting turns with dropped cuts (`<= tol_b`) can leave up to `tol_b + O(n eps)` between
+    // fused turns, so allow `1.25 * tol_b` when every arc spans well past `2 * tol_b`, and stay
+    // below half the shortest kept arc span otherwise so thin exposed walls are never collapsed.
+    let stitch_tol = match &meeting {
+        None => 0.5 * tol_b,
+        Some(section) => {
+            let min_span = section.min_arc_span();
+            if min_span > 2.5 * tol_b {
+                1.25 * tol_b
+            } else {
+                (0.5 * min_span).clamp(0.1 * tol_b, 1.25 * tol_b)
+            }
+        }
+    };
     let faces = match meeting {
         None => sweep_pieces(
             k,
@@ -2089,7 +2115,7 @@ fn sweep(
             )?
         }
     };
-    stitch(k, &mut brep)?;
+    stitch(k, &mut brep, stitch_tol, split_edges_with_vertices)?;
     brep.refresh_cached_topology();
     Ok(ScrewSweep { brep, walls: faces })
 }
