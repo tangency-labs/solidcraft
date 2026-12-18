@@ -6,7 +6,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::Vec3;
 
 use crate::ModelState;
-use crate::weld::WeldSettings;
+use crate::weld::{WeldPath, WeldPick, WeldSettings};
 use crate::weld_build::{BuiltWeld, WeldBuildRefusal};
 use crate::weld_float::FloatPath;
 use crate::weld_symbol_place::Tie;
@@ -14,7 +14,64 @@ use crate::weld_symbol_place::Tie;
 /// What a floating weld follows on `state`: its sketch curves chained and its contours' outlines,
 /// with the sketch's normal, the weld's up (Q19). `None` for a weld picked on parts.
 pub fn float_path(s: &WeldSettings, state: &ModelState) -> Option<Result<FloatPath, WeldBuildRefusal>> {
-    Some(crate::eval::weld_path(state, s.path.as_ref()?).map_err(|e| WeldBuildRefusal::Path(e.to_string())))
+    let path = s.path.as_ref()?;
+    let chained = state.sketch(path.sketch).filter(|_| s.tangent_chain).map(|solved| chained_path(path, &solved.sketch));
+    Some(crate::eval::weld_path(state, chained.as_ref().unwrap_or(path)).map_err(|e| WeldBuildRefusal::Path(e.to_string())))
+}
+
+/// `path` with Tangent Chain on (FP06, FP30): each curve it names brings every curve of `sketch`
+/// that carries it on smoothly, as the Weld panel adds them while picking; read afresh at each
+/// build, so the weld follows the chain as the sketch changes. Each curve is taken once.
+fn chained_path(path: &WeldPath, sketch: &solidcraft_sketch::Sketch) -> WeldPath {
+    let tolerance = solidcraft_geom::TANGENT_CHAIN;
+    let mut curves: Vec<String> = Vec::new();
+    for id in &path.curves {
+        let chain = match sketch.curve_index(id) {
+            Some(start) => sketch.tangent_chain(start, tolerance).into_iter().filter_map(|c| sketch.curves.get(c)).map(|c| c.id.clone()).collect(),
+            None => wire_tangent_chain(sketch, id, tolerance),
+        };
+        for id in chain {
+            if !curves.contains(&id) {
+                curves.push(id);
+            }
+        }
+    }
+    WeldPath { curves, ..path.clone() }
+}
+
+/// Tangent Chain on a weld picked on parts (FO44): each edge picked brings every edge of its part
+/// that runs on from it smoothly ([`crate::ModelBody::curve_chain`]), added to its pick group by
+/// part, index and middle, as the Weld panel adds them while picking. An edge already picked is
+/// not added again, so the panel's own list comes back as it is.
+pub fn chain_edge_picks(s: &mut WeldSettings, state: &ModelState) {
+    if !s.tangent_chain {
+        return;
+    }
+    for picks in s.picks.values_mut() {
+        let mut more: Vec<WeldPick> = Vec::new();
+        for pick in picks.iter().filter(|p| p.edge.is_some()) {
+            let (Some(name), Some(index)) = (&pick.body, pick.index) else { continue };
+            let Some(body) = state.body(name).filter(|b| !b.body.is_mesh()) else { continue };
+            for i in body.curve_chain(index).into_iter().skip(1) {
+                let taken = |p: &WeldPick| p.body.as_ref() == Some(name) && p.index == Some(i);
+                if picks.iter().chain(&more).any(taken) {
+                    continue;
+                }
+                let Ok(Some(mid)) = solidcraft_kernel::edge_middle(&body.body, i) else { continue };
+                more.push(WeldPick {
+                    point: None,
+                    edge: Some([mid.x, mid.y, mid.z]),
+                    face: None,
+                    body: Some(name.clone()),
+                    index: Some(i),
+                    name: None,
+                    from_edges: None,
+                    source: None,
+                });
+            }
+        }
+        picks.extend(more);
+    }
 }
 
 /// Whether the floating weld `s` has the same path on `was` as on `now`, so beads built on `was`

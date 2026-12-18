@@ -177,6 +177,12 @@ pub enum SpotRefusal {
     /// so the footprint cannot be checked.
     #[error("how far the edges of face {face} of sheet {sheet} lie from the spot was not found")]
     EdgeNotMeasured { sheet: usize, face: usize },
+    /// The spot is picked on a round bar or wire of `radius`, not a sheet: the part is as thick
+    /// along the spot's line as it is round, so it has no flat or sheet face to press.
+    #[error(
+        "the spot is on a round bar of radius {radius:.2} mm, not a sheet: a spot joins flat or curved sheets; join round bars with a fillet or a flare groove weld"
+    )]
+    RoundBar { radius: f64 },
     /// The kernel refused a profile's body, in its words.
     #[error(transparent)]
     Profile(#[from] profiles::ProfileRefused),
@@ -242,7 +248,8 @@ pub struct SpotMarks {
 
 /// The ball of a [`SpotStyle`]: a sphere of diameter `diameter` (a fraction of `d`) centred on the
 /// faying face. It shows on an outer face only where its radius is more than that sheet's
-/// thickness. Two sheets only.
+/// thickness, and there it is cut flush with the face: it never stands out of the sheets. Two
+/// sheets only.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SpotBall {
     pub diameter: f64,
@@ -637,7 +644,14 @@ fn local_pieces(layout: &Layout, tol: f64, place: &affine::Matrix, tilted: Optio
     let mut pieces = Vec::new();
     let inside = |body| SpotPiece { body, zone: SpotZone::Inside, side: SpotSide::Through };
     if let Some(r) = layout.ball {
-        pieces.push(inside(profiles::ball([0.0, 0.0, layout.ball_at], r, Some(place))?));
+        let mut ball = profiles::ball([0.0, 0.0, layout.ball_at], r, Some(place))?;
+        // held between the two outer faces, flush where it reaches them (guide SP16, SP02)
+        if r > t_u - layout.ball_at || r > t_l + layout.ball_at {
+            let (at, n) = (affine::apply_point(place, [0.0; 3]), [place[2][0], place[2][1], place[2][2]]);
+            ball = boolean(&ball, &column(at, n, 2.0 * r, [-t_l, t_u])?, BoolOp::Intersect)?
+                .ok_or(SpotRefusal::Invalid("a spot ball that came out empty between the outer faces"))?;
+        }
+        pieces.push(inside(ball));
     }
     if let Some((r, [upper, lower])) = layout.pin {
         pieces.push(inside(pin(r, t_u, t_l, upper, lower, tol, place)?));
@@ -1218,7 +1232,15 @@ pub fn spot_weld_on(sheets: &[&Body], site: &SpotSite, diameter: f64, style: Spo
     let mut pieces = Vec::new();
     let inside = |body| SpotPiece { body, zone: SpotZone::Inside, side: SpotSide::Through };
     if let Some(r) = layout.ball {
-        pieces.push(inside(profiles::ball(at, r, None)?));
+        // held between the two outer faces, flush where it reaches them (guide SP16)
+        let mut ball = vec![profiles::ball(at, r, None)?];
+        for (face_sheet, p) in [(&up_sheet, up_at), (&low_sheet, low_at)] {
+            if let Some(cutter) = footprint(face_sheet, p, u, 1.05 * r)? {
+                ball = split_by(ball, &cutter)?;
+            }
+        }
+        let ball = piece_holding(ball, at)?.ok_or(SpotRefusal::Invalid("a spot ball whose piece between the outer faces was not found"))?;
+        pieces.push(inside(ball));
     }
     if let Some((r, [upper_end, lower_end])) = layout.pin {
         let mut pin = curved_pin(at, u, r, [(&up_sheet, up_at), (&low_sheet, low_at)])?;

@@ -113,10 +113,12 @@ fn two_posts_on_a_plate_take_curved_beads_only_with_the_switch_on() {
     assert_eq!(roots.len(), 8, "four roots round each post");
     let on = build_weld_with(&s, &parts, true).unwrap();
     let (_, cut) = straight(&parts, &roots, Size { legs: [3.0, 5.0], finish: Finish::Flat }, &s);
-    assert!(same(&volumes(&on.bodies), &volumes(&cut)), "{:?} from the app, {:?} from the builder", volumes(&on.bodies), volumes(&cut));
-    // each bead: a triangle of 3 by 5 along 20 mm
-    assert_eq!(on.bodies.len(), 8);
-    assert!(volumes(&on.bodies).iter().all(|v| (v - 150.0).abs() < 1e-3), "{:?}", volumes(&on.bodies));
+    // each bead: a triangle of 3 by 5 along 20 mm; the app joins the beads that touch (item 18),
+    // which leaves their volume as it is
+    let total = |bodies: &[Body]| volumes(bodies).iter().sum::<f64>();
+    assert!((total(&on.bodies) - total(&cut)).abs() < 1e-3, "{:?} from the app, {:?} from the builder", volumes(&on.bodies), volumes(&cut));
+    assert!((total(&cut) - 8.0 * 150.0).abs() < 8e-3 && cut.len() == 8, "{:?}", volumes(&cut));
+    assert!((1..=8).contains(&on.bodies.len()), "{} bodies", on.bodies.len());
 
     // off: the playground's own beads, one ring round each post (both in one body), the plate found
     // under the edges picked, its legs the same way round
@@ -458,8 +460,9 @@ fn frame_holes_in_a_beam_take_beads_all_round() {
                 for note in &notes {
                     println!("APP {what}, told: {note}");
                 }
-                if built.bodies.len() < expected.len() {
-                    wrong.push(format!("{what}: {} solids for {} edges", built.bodies.len(), expected.len()));
+                // (beads that touch are joined into one: item 18)
+                if built.bodies.is_empty() {
+                    wrong.push(format!("{what}: no solids for {} edges", expected.len()));
                 }
             }
             Err(e) => wrong.push(format!("{what}: nothing built: {e}")),
@@ -512,8 +515,8 @@ fn frame_holes_in_a_beam_take_beads_all_round() {
                 match plain {
                     None => plain = Some((built.bodies.len(), volume)),
                     Some((count, whole)) => {
-                        // (a cut can leave a bead in two)
-                        if built.bodies.len() < count || volume < 0.6 * whole || shown_volume < 0.6 * whole {
+                        // (a cut can leave a bead in two; beads that touch are joined into one)
+                        if built.bodies.is_empty() || volume < 0.6 * whole || shown_volume < 0.6 * whole {
                             wrong.push(format!("{what}: {} solids of {volume:.1} mm3 ({shown} of {shown_volume:.1} shown first) against {count} of {whole:.1} square and standard", built.bodies.len()));
                         }
                     }
@@ -543,8 +546,8 @@ fn frame_holes_in_a_beam_take_beads_all_round() {
                     for note in built.notices.iter().filter_map(solidcraft_doc::weld_build::WeldNotice::text) {
                         println!("APP ends, {what}, {ends}, told: {note}");
                     }
-                    if built.bodies.len() < edges.len() {
-                        wrong.push(format!("{what}, {ends}: {} solids for {} edges", built.bodies.len(), edges.len()));
+                    if built.bodies.is_empty() {
+                        wrong.push(format!("{what}, {ends}: no solids for {} edges", edges.len()));
                     }
                     sizes.push(volumes(&built.bodies).iter().sum::<f64>());
                 }

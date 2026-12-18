@@ -7941,6 +7941,12 @@ impl Document {
                 f.body = new.to_string();
             }
         }
+        // A weld's picks follow their part's new name: by the old one the weld was lost (item 20)
+        for pick in self.welds.iter_mut().flat_map(|w| w.settings.picks.values_mut().flatten()) {
+            if let Some(&new) = pick.body.as_deref().and_then(|b| renames.get(b)) {
+                pick.body = Some(new.to_string());
+            }
+        }
         // A saved intended contact's body side follows its body, so a body that later takes the
         // old name is not paired in its place (#32248).
         for side in self.assembly.intended_contacts.iter_mut().flat_map(|c| [&mut c.a, &mut c.b]) {

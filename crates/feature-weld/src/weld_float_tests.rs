@@ -205,6 +205,19 @@ fn a_groove_prepared_as_iso_9692_1_fills_its_plates() {
     assert!(groove_sections("u", 3.0, &own, false, false).is_err(), "too shallow for its radius");
 }
 
+/// FW18: a V groove in plates 6 thick opens on the sketch and runs its depth up off it, as a
+/// fillet's second leg; Below the sketch (`flip_up`) hangs it under the sketch.
+#[test]
+fn a_groove_hangs_under_the_sketch_only_when_asked_groovebelow() {
+    let path = lines(&[v(0.0, 0.0, 0.0), v(100.0, 0.0, 0.0)]);
+    for (below, sign) in [(false, 1.0), (true, -1.0)] {
+        let sections = groove_sections("v", 6.0, &GrooveAsked::default(), false, below).unwrap();
+        let bb = one(&path, &sections[0], &flat()).0.exact_bounds().unwrap();
+        let (low, high) = if sign > 0.0 { (bb.min.z, bb.max.z) } else { (-bb.max.z, -bb.min.z) };
+        assert!(low > -1e-6 && (high - 6.0).abs() < 1e-6, "below {below}: {bb:?}");
+    }
+}
+
 /// A groove's dimensions with what is not asked filled in, the whole angle its symbol writes (a
 /// U's both flanks), its width at the top, and the angle back from that width; a root face and a
 /// radius of one's own. Every groove of the list builds at the depth it opens with. A flare's and a
@@ -374,6 +387,26 @@ fn an_arc_tighter_than_the_weld_is_refused() {
     let got = float_weld(&path, UP, &fillet(), &flat()).unwrap_err();
     let FloatRefusal::ArcTighterThanSection { piece: 0, radius, reach } = got else { panic!("{got:?}") };
     assert!((radius - 5.0).abs() < 1e-9 && (reach - LEG).abs() < 1e-9, "{radius} {reach}");
+}
+
+/// FP09, FP31, FP32, FP01: a convex face's reach is its arc's, not its whole circle's. Legs 6
+/// with a face 1 high (its circle of radius 9.5 about (-3.01, -3.01)) reach 6 toward a bend's
+/// centre, where the circle would say 6.49: an arc of radius 6.3 builds. Tapered both ends along a
+/// line 40 long, the bead runs from end to end, each ramp as long as the section is high (5.24),
+/// where the circle would put the ramps' foot 13.8 behind the root and cut 19 mm off each end.
+#[test]
+fn a_convex_face_reaches_as_far_as_its_arc_convexreach() {
+    let convex = FillOptions { face: Contour::Convex { height: 1.0 }, ..flat() };
+    let bend = [PathSeg::Arc { a: v(6.3, 0.0, 0.0), center: Vec3::ZERO, axis: v(0.0, 0.0, 1.0), angle: FRAC_PI_2 }];
+    one(&bend, &fillet(), &convex);
+    let straight = lines(&[v(0.0, 0.0, 0.0), v(40.0, 0.0, 0.0)]);
+    let got = float_weld_ended(&straight, UP, &fillet(), &convex, [End::Taper; 2]).unwrap();
+    let [body] = &got.welds[..] else { panic!("one weld: {}", got.welds.len()) };
+    check(body, "tapered convex");
+    let bb = body.exact_bounds().unwrap();
+    assert!(bb.min.x.abs() < 1e-6 && (bb.max.x - 40.0).abs() < 1e-6, "end to end: {bb:?}");
+    let section = AREA + segment(LEG * 2f64.sqrt(), 1.0);
+    assert!(volume(body) > section * (40.0 - 2.0 * 5.3), "ramps as long as the section is high: {}", volume(body));
 }
 
 #[test]

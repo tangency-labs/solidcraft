@@ -21,11 +21,12 @@
 //!   `1.2` times the zone's bottom width across.
 //!
 //! These are display proportions, as spot look A's are. A fusion seam is the same cross-section
-//! along its path: extruded along a line, turned about an arc's centre, and the spot's own bodies
-//! at every joint, each kind of body united into one, so a corner comes out round. Display only:
+//! along its path: extruded along a line, turned about an arc's centre, half the spot's own bodies
+//! at each end and a corner's outer side, each kind of body united into one, so the ends and a
+//! corner come out round. Display only:
 //! the parts are never changed, and nothing here is volume or mass.
 
-use std::f64::consts::{FRAC_PI_2, TAU};
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use solidcraft_kernel::api::record::brep::Curve as RecordCurve;
 use solidcraft_kernel::curves as curve;
@@ -178,7 +179,30 @@ pub fn fusion_weld(weld: &FusionWeld) -> Result<Fusion> {
     }
     let widest = sizes.cap.0.max(top).max(sizes.root.map_or(0.0, |r| r.0));
     let quarter = affine::rotation([0.0; 3], n, FRAC_PI_2)?;
-    let joints: Vec<[f64; 3]> = std::iter::once(weld.start).chain(laid.iter().map(|p| p.ends().1)).collect();
+    let left = |t: [f64; 3]| affine::apply_point(&quarter, t);
+    let notices = if laid.is_empty() { Vec::new() } else { corners(&laid, n, tol / w)? };
+    // the round at each joint, as (where, from which side, about which axis, how far): a spot a
+    // whole turn; a seam's start a half turn behind it, its end a half turn ahead, a corner only
+    // its outer side, as the resistance seam's nugget (each meets the swept pieces face to face:
+    // a whole turn overlapping them touches their sides along a line, which the kernel's union
+    // can fail on)
+    let mut joints: Vec<([f64; 3], [f64; 3], [f64; 3], f64)> = Vec::new();
+    match (laid.first(), laid.last()) {
+        (Some(first), Some(last)) => {
+            joints.push((first.ends().0, left(first.tangents().0), n, PI));
+            joints.push((last.ends().1, scale(left(last.tangents().1), -1.0), n, PI));
+            for notice in &notices {
+                let SeamNotice::Corner { joint, angle } = *notice;
+                let Some(before) = joint.checked_sub(1).and_then(|i| laid.get(i)) else {
+                    continue;
+                };
+                let (at, s) = (before.ends().1, left(before.tangents().1));
+                // a left turn opens on the right, a right turn on the left
+                joints.push(if angle > 0.0 { (at, scale(s, -1.0), n, angle) } else { (at, s, scale(n, -1.0), -angle) });
+            }
+        }
+        _ => joints.push((weld.start, x, n, TAU)),
+    }
 
     let mut pieces = Vec::new();
     for (kind, zone, side) in [
@@ -190,14 +214,14 @@ pub fn fusion_weld(weld: &FusionWeld) -> Result<Fusion> {
             continue;
         }
         let mut bodies = Vec::new();
-        for &at in &joints {
-            let plane = Plane { origin: at, side: x, up: n };
-            bodies.push(profiles::revolve_curves(&sizes.profile(kind, plane, false, tol)?, at, n, TAU, true, None)?);
+        for &(at, side, axis, angle) in &joints {
+            let plane = Plane { origin: at, side, up: n };
+            bodies.push(profiles::revolve_curves(&sizes.profile(kind, plane, false, tol)?, at, axis, angle, true, None)?);
         }
         for (i, piece) in laid.iter().enumerate() {
             let (a, _) = piece.ends();
             let (t0, _) = piece.tangents();
-            let plane = Plane { origin: a, side: affine::apply_point(&quarter, t0), up: n };
+            let plane = Plane { origin: a, side: left(t0), up: n };
             let across = sizes.profile(kind, plane, true, tol)?;
             bodies.push(match *piece {
                 Laid::Line { t, length, .. } => profiles::extrude_curves(&across, t, length, true)?,
@@ -211,7 +235,6 @@ pub fn fusion_weld(weld: &FusionWeld) -> Result<Fusion> {
         }
         pieces.push(SpotPiece { body: solidcraft_kernel::union_all(&bodies.iter().collect::<Vec<_>>())?, zone, side });
     }
-    let notices = if laid.is_empty() { Vec::new() } else { corners(&laid, n, tol / w)? };
     Ok(Fusion { pieces, notices })
 }
 

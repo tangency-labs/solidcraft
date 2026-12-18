@@ -874,11 +874,14 @@ impl Session {
                 }
             }
         }
+        let unfolds = self.doc.features.iter().any(|f| matches!(f.kind, solidcraft_doc::FeatureKind::SheetUnfold { .. }));
         let live: Vec<u64> = self
             .doc
             .welds
             .iter()
             .filter(|weld| !weld.suppressed && !converted.contains(&weld.id))
+            // (a weld on a sheet unfolded flat is hidden until it is refolded, WS1)
+            .filter(|weld| !unfolds || solidcraft_doc::weld_follow::hidden_in_flat(&weld.settings, &self.doc.features, self.doc.marker).is_none())
             .map(|weld| weld.id)
             .filter(|id| {
                 !held.folder_hidden && !held.hidden.contains(id) && held.built.get(id).is_some_and(|b| b.beads.as_ref().is_ok_and(|v| !v.is_empty()))

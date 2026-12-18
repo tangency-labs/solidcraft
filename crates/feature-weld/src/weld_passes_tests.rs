@@ -158,12 +158,19 @@ fn single_pass_limits_are_the_standard_s() {
     // SAW, Table 5.2: flat and horizontal only, root unlimited
     assert_eq!(l("121", Some("PA"), true), Some((f64::INFINITY, 6.0, 8.0, Some(16.0))));
     assert_eq!(l("121", Some("PF"), true), None);
-    // a hybrid by its first process; TIG, laser and no process: no limit held
+    // a hybrid by its first process; TIG and laser: no limit held
     assert_eq!(l("135+52", None, true), l("135", None, true));
     for p in ["141", "52", "15"] {
         assert_eq!(l(p, None, true), None, "{p}");
     }
-    assert_eq!(pass_limits(None, None, true), None);
+    // no process (none or blank): the panel's 135, its notice saying so (FO45: passes by themselves)
+    let bare = |l: Option<PassLimits>| l.map(|l| (l.root, l.fill, l.fillet, l.width));
+    for process in [None, Some(""), Some(" ")] {
+        assert_eq!(bare(pass_limits(process, None, true)), l("135", None, true), "{process:?}");
+        assert_eq!(bare(pass_limits(process, Some("PC"), false)), l("135", Some("PC"), false), "{process:?}");
+    }
+    assert_eq!(pass_limits(None, None, true).map(|l| l.table), Some("AWS D1.1:2025 Table 5.3, no process set: 135 taken"));
+    assert_eq!(pass_limits(Some("135"), None, true).map(|l| l.table), Some("AWS D1.1:2025 Table 5.3"));
 }
 
 #[test]

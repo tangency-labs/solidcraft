@@ -239,29 +239,48 @@ pub(super) fn contact_edges(line: &[Picked], parts: &[(&str, &Body)], all_around
         picks.into_iter().map(|p| candidate(p.part, p.index, None)).collect::<Option<_>>()?
     };
     let faces: Vec<_> = line.iter().filter(|p| !p.edge).collect();
-    match faces[..] {
-        [] => {}
-        [a, b] if a.part != b.part => {
+    // two faces of two parts name their joint; more faces name the joints between each two of them
+    // on different parts (item 26: a round tube's face and the faces of the four tubes it stands
+    // on and under, in one weld), and a pair that meets nowhere names none
+    let pairs: Vec<(&Picked, &Picked)> =
+        faces.iter().enumerate().flat_map(|(i, a)| faces.iter().skip(i + 1).map(move |b| (*a, *b))).filter(|(a, b)| a.part != b.part).collect();
+    if !faces.is_empty() && pairs.is_empty() {
+        return None;
+    }
+    let mut paired = faces.is_empty();
+    for (a, b) in pairs {
+        {
             // At a cope both parts can have a coincident trim. Only the edge
             // whose rising wall is the picked face identifies this fillet.
             let bodies: Vec<_> = parts.iter().map(|(_, body)| *body).collect();
             let edges = [(a, b), (b, a)].into_iter().find_map(|(rest, below)| {
                 let top = parts.get(rest.part)?.1.topology();
+                // The face picked below, and the faces running on from it smoothly: a round tube on a
+                // box section's top also sits on the rounded edges beside it (item 18, the frame's
+                // north arc on its rounded edge).
+                let seats: Vec<Picked> = solidcraft_kernel::tangent_face_chain_of_faces(parts.get(below.part)?.1, &[below.index], solidcraft_geom::TANGENT_CHAIN)
+                    .unwrap_or_else(|_| vec![below.index])
+                    .into_iter()
+                    .map(|index| Picked { index, ..*below })
+                    .collect();
                 // Use the same incidence query as the edge picker. A trimmed
                 // cylinder can have several loops and repeated seam uses.
                 let edges: Vec<_> = (0..top.edge_count())
                     .filter(|&edge| top.edge_face_pair(edge).is_some_and(|pair| pair.contains(&(rest.index as u32))))
-                    .filter_map(|edge| candidate(rest.part, edge, Some(below)))
+                    .filter_map(|edge| seats.iter().find_map(|seat| candidate(rest.part, edge, Some(seat))))
                     .filter(|(e, _)| {
                         let (runs, _) = contact_roots(&bodies, std::slice::from_ref(e), false);
                         runs.iter().any(|(run, _)| run.iter().any(|root| root.wall == rest.index))
                     })
                     .collect();
                 (!edges.is_empty()).then_some(edges)
-            })?;
-            seeds.extend(edges);
+            });
+            paired |= edges.is_some();
+            seeds.extend(edges.into_iter().flatten());
         }
-        _ => return None,
+    }
+    if !paired {
+        return None;
     }
     seeds.sort_by_key(|(e, _)| (e.part, e.edge));
     seeds.dedup_by_key(|(e, _)| (e.part, e.edge));

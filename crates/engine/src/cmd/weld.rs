@@ -65,7 +65,17 @@ pub static COMMANDS: &[CommandSpec] = &[
 type Symbol = solidcraft_feature_weld::symbol_drawing::Weld;
 
 fn create(s: &mut Session, p: &Value) -> Result<Value> {
-    let (settings, symbol, replace) = parse(s, p)?;
+    let (mut settings, symbol, replace) = parse(s, p)?;
+    // a butt weld with no groove named takes the one its plates are cut to, as the Weld panel
+    // reads it (BF03: square plates 6 apart were held to a V's 4 mm gap)
+    if p.get("groove").is_none_or(Value::is_null)
+        && settings.weld_type == "butt"
+        && settings.picks.values().any(|group| !group.is_empty())
+        && let Ok(state) = s.world_state()
+        && let Some(groove) = crate::weld_beads::weld_groove_shape(&settings, &state)
+    {
+        settings.groove = groove.into();
+    }
     create_parsed(s, settings, symbol, replace)
 }
 
@@ -160,6 +170,8 @@ fn create_parsed(s: &mut Session, mut settings: WeldSettings, symbol: Option<Sym
     let mut early = None;
     if settings.picks.values().any(|group| !group.is_empty()) || settings.path.is_some() {
         let state = s.world_state().map_err(|e| bad(CMD, e.to_string()))?;
+        // Tangent Chain on a pick by command, as the Weld panel's picks bring it (FO44)
+        solidcraft_doc::weld_path::chain_edge_picks(&mut settings, &state);
         // the bead the weld tool previewed for exactly this weld on this model is placed as it
         // is: building it again here would hold the window for as long as the preview took
         // (either way the weld keeps the start its From/To or intermittent lengths chose, T345)
@@ -503,6 +515,8 @@ fn to_bodies(s: &mut Session, p: &Value) -> Result<Value> {
             Err("it is suppressed".to_string())
         } else if already.contains(&id) {
             Err("it is converted already".to_string())
+        } else if let Some(why) = solidcraft_doc::weld_follow::hidden_in_flat(&weld.settings, &s.doc.features, s.doc.marker) {
+            Err(why)
         } else {
             s.built_weld_beads(id).and_then(|beads| {
                 let base = |b: &solidcraft_doc::ModelBody| bead_base(b).map(|kind| (b.name.clone(), kind)).map_err(|e| e.to_string());

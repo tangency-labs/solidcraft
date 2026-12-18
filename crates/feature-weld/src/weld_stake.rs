@@ -251,8 +251,9 @@ pub struct StakeSite {
 /// The site of a stake weld of `width` drawn from `start` along `path` on record face `face` of
 /// `skin`, over `web`. Both are read, never changed.
 ///
-/// The path is laid on the picked face, about its inward normal. Across its start, just under the
-/// web's point nearest it, the line square to the path is split where it crosses the web's faces,
+/// The path is laid on the picked face, about its inward normal. Across it a weld's width on from
+/// its start (at most half a straight first piece; on an arc, at the start), just under the web's
+/// point nearest there, the line square to the path is split where it crosses the web's faces,
 /// and each stretch is inside the web or not by the kernel's classification of its middle; the
 /// web's middle is the middle of the stretch inside it nearest the line. The path is moved there:
 /// each piece sideways (an arc to the radius the web turns at), a corner to where the moved pieces
@@ -301,8 +302,15 @@ pub fn stake_site(
         return bad("a stake weld with no path");
     };
 
-    // the skin's thickness at the start; the web across the start, just under its nearest point
-    let (t, under) = through(skin, face, start, normal, tol)?;
+    // the skin's thickness at the start; the web across the path a weld's width on from its start
+    // (at most half a straight first piece), just under its nearest point: at the start itself, a
+    // path starting over a web's corner would cross the other leg lengthwise and be moved onto
+    // its middle (SE27)
+    let look = match laid.first() {
+        Some(&Laid::Line { t: along, length, .. }) => add(start, scale(along, width.min(length / 2.0))),
+        _ => start,
+    };
+    let (t, under) = through(skin, face, look, normal, tol)?;
     let web_faces: Vec<usize> = (0..web.face_count()).collect();
     let Some(nearest) = web.closest_to_point(&web_faces, &[], under)? else {
         return Err(StakeRefusal::NoWebUnder { nearest: None });

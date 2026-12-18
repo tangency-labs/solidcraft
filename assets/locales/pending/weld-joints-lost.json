@@ -1,0 +1,5 @@
+{
+  "en": {
+    "ui.weld.notice.joints_lost": "{count} of the weld's joints are gone and were left out ({why}): the rest is built. They come back with their part."
+  }
+}

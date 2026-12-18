@@ -24,7 +24,7 @@ use crate::name_lookup::{faces_with_stem, locate_edge, locate_on};
 use crate::naming::{edge_names, face_names, face_spot};
 use crate::persistent_name::{EdgeName, FaceName, FeatureId};
 use crate::weld::{FromEdges, WeldPick, WeldSettings};
-use crate::weld_build::{BuiltWeld, TOUCH, WeldBuildRefusal, build_saving_start};
+use crate::weld_build::{BuiltWeld, TOUCH, WeldBuildRefusal, WeldNotice, build_saving_start};
 use crate::weld_fillet_apart::FilletRefusal as ApartRefusal;
 use crate::weld_fusion::FusionRefusal;
 use crate::weld_groove::GrooveRefusal;
@@ -35,7 +35,7 @@ use crate::weld_seam::SeamRefusal;
 use crate::weld_spot::SpotRefusal;
 use crate::weld_stake::StakeRefusal;
 use crate::weld_surfacing::SurfacingRefusal;
-use crate::{Document, Feature, ModelBody, ModelState};
+use crate::{Document, Feature, FeatureKind, ModelBody, ModelState};
 
 /// Where a weld stands with its parts after they changed.
 #[derive(Debug, Clone, PartialEq)]
@@ -80,7 +80,7 @@ pub fn follow_weld(settings: &WeldSettings, parts: &[&ModelBody]) -> FollowedWel
 /// [`follow_weld`], and the pick (as saved) whose face, edge or part was not found, when one was
 /// not.
 fn follow(settings: &WeldSettings, parts: &[&ModelBody]) -> (FollowedWeld, Option<Box<WeldPick>>) {
-    let mut now = match follow_picks_from(settings, parts) {
+    let (mut now, lost) = match follow_picks_dropping(settings, parts, true) {
         Ok(now) => now,
         Err((status, pick)) => return (FollowedWeld { settings: settings.clone(), status, built: None }, Some(pick)),
     };
@@ -89,9 +89,16 @@ fn follow(settings: &WeldSettings, parts: &[&ModelBody]) -> (FollowedWeld, Optio
     // the parts as they are now, so it follows them when they next move
     let result = build_saving_start(&mut now, &named);
     name_new_picks(&mut now, parts);
+    // joints left out with their part keep their picks, so they come back with it (WW1)
+    let saved = if lost.is_empty() { now } else { settings.clone() };
     let followed = match result {
-        Ok(built) => FollowedWeld { settings: now, status: WeldStatus::Built, built: Some(built) },
-        Err(refusal) => FollowedWeld { settings: now, status: refused(&refusal), built: None },
+        Ok(mut built) => {
+            if let Some(why) = lost.first() {
+                built.notices.push(WeldNotice::JointsLost { count: lost.len(), why: why.clone() });
+            }
+            FollowedWeld { settings: saved, status: WeldStatus::Built, built: Some(built) }
+        }
+        Err(refusal) => FollowedWeld { settings: saved, status: refused(&refusal), built: None },
     };
     (followed, None)
 }
@@ -149,6 +156,11 @@ pub fn follow_document(doc: &mut Document, state: &ModelState) -> Vec<DocumentWe
             followed.push(DocumentWeld { id: record.id, status, built: f.built, saved: false });
             continue;
         }
+        // a part unfolded flat: hidden, never followed onto the flat (its picks stay for the refold)
+        if let Some(why) = hidden_in_flat(&record.settings, &doc.features, doc.marker) {
+            followed.push(DocumentWeld { id: record.id, status: WeldStatus::Suppressed(why), built: None, saved: false });
+            continue;
+        }
         let (f, lost) = follow(&record.settings, &parts);
         // only the pick that was lost says why: another pick's feature being left out does not
         let status = match (f.status, lost) {
@@ -165,6 +177,34 @@ pub fn follow_document(doc: &mut Document, state: &ModelState) -> Vec<DocumentWe
         followed.push(DocumentWeld { id: record.id, status, built: f.built, saved });
     }
     followed
+}
+
+/// Why the weld `settings` describe is hidden: a part it is picked on is unfolded flat at the end
+/// of the timeline (`features`, rolled back to `marker`) by an Unfold the design keeps, with no
+/// Refold of it after (WS1, Alexander 18 Dec: welds are hidden in the flat and back on refold, and
+/// none is converted to a body while flat). `None` where none of its parts is flat.
+// shortcut: an Unfold or Refold that names no body (the design's one sheet) is not followed; name
+// the body if such a design is welded
+pub fn hidden_in_flat(settings: &WeldSettings, features: &[Feature], marker: Option<usize>) -> Option<String> {
+    let mut flat: BTreeMap<&str, &str> = BTreeMap::new();
+    for (i, f) in features.iter().enumerate() {
+        if f.suppressed || marker.is_some_and(|m| i >= m) {
+            continue;
+        }
+        if let FeatureKind::SheetUnfold { body: Some(body), refold, .. } = &f.kind {
+            if *refold {
+                flat.remove(&**body);
+            } else {
+                flat.insert(&**body, f.name.as_str());
+            }
+        }
+    }
+    if flat.is_empty() {
+        return None;
+    }
+    let part = settings.picks.values().flatten().filter_map(|p| p.body.as_deref()).find(|part| flat.contains_key(part))?;
+    let by = flat.get(part)?;
+    Some(format!("part `{part}` is unfolded flat by `{by}`: the weld is hidden until it is refolded"))
 }
 
 /// The features `features` leaves out of its model, by id: each with why (suppressed, or rolled
@@ -222,17 +262,56 @@ pub fn follow_picks(settings: &WeldSettings, parts: &[&ModelBody]) -> Result<Wel
 
 /// [`follow_picks`], its error with the pick (as saved) that was not found.
 fn follow_picks_from(settings: &WeldSettings, parts: &[&ModelBody]) -> Result<WeldSettings, (WeldStatus, Box<WeldPick>)> {
+    follow_picks_dropping(settings, parts, false).map(|(now, _)| now)
+}
+
+/// [`follow_picks_from`]; with `drop`, a pick that is lost is left out where each pick of its
+/// group is a joint of its own (a fillet's edges, all of them edges, a spot's points, a plug's holes, a stud's
+/// rings) and another of the group is found (WW1: a frame member deleted lost the whole weld,
+/// the corners that still fit too): why each was lost, the rest followed.
+fn follow_picks_dropping(
+    settings: &WeldSettings,
+    parts: &[&ModelBody],
+    drop: bool,
+) -> Result<(WeldSettings, Vec<String>), (WeldStatus, Box<WeldPick>)> {
     let mut now = settings.clone();
-    let seam = now.weld_type == "seam";
+    let mut lost = Vec::new();
+    let kind_of = now.weld_type.clone();
+    let seam = kind_of == "seam";
     for (kind, picks) in &mut now.picks {
         // picks whose points are the weld's places: a spot's, a stud's, a seam path's corners
         let places = kind == "point" || (seam && kind == "line");
-        for pick in picks.iter_mut() {
+        // (a fillet's faces pair up, two to a joint: only its edges are joints of their own)
+        let own = match (kind_of.as_str(), kind.as_str()) {
+            ("fillet", "line") => picks.iter().all(|p| p.edge.is_some()),
+            ("spot", "point") | ("plug", "hole") | ("stud", "ring") => true,
+            _ => false,
+        };
+        let alone = drop && picks.len() > 1 && own;
+        let mut kept = Vec::with_capacity(picks.len());
+        let mut first = None;
+        for mut pick in std::mem::take(picks) {
             let saved = pick.clone();
-            follow_pick(pick, places, parts).map_err(|status| (status, Box::new(saved)))?;
+            match follow_pick(&mut pick, places, parts) {
+                Ok(()) => kept.push(pick),
+                Err(WeldStatus::Lost(why)) if alone => {
+                    lost.push(why.clone());
+                    if first.is_none() {
+                        first = Some((WeldStatus::Lost(why), saved));
+                    }
+                }
+                Err(status) => return Err((status, Box::new(saved))),
+            }
         }
+        // every joint of the group gone: the weld is lost, as before
+        if kept.is_empty()
+            && let Some((status, saved)) = first
+        {
+            return Err((status, Box::new(saved)));
+        }
+        *picks = kept;
     }
-    Ok(now)
+    Ok((now, lost))
 }
 
 /// The picks of `settings` without a name (a weld just placed, which weld.create saves named so a

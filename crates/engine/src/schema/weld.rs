@@ -28,7 +28,8 @@ mod tests {
             json!({"weld_type":"fillet","ends":"round"}),
             json!({"weld_type":"spot","spot_look":"unknown"}),
             json!({"weld_type":"fillet","reference_plane":"0"}),
-            json!({"weld_type":"butt","size":{"a":3}}),
+            // (a and z are a butt's added fillet, guide BT08)
+            json!({"weld_type":"butt","size":{"d":3}}),
             json!({"weld_type":"fillet","size":{"d":5}}),
             json!({"weld_type":"fillet","spans":{"count":1.5,"length_mm":10,"pitch_mm":40}}),
             json!({"weld_type":"fillet","spans":{"count":0,"length_mm":10,"pitch_mm":40}}),
@@ -696,6 +697,76 @@ mod tests {
             assert!(s.execute("weld.create", &json!({"weld_type":"surfacing","size":{"t":2},"path":bad})).is_err(), "{bad}");
         }
     }
+
+    /// FO44: Tangent Chain on an edge picked by command. A block 40 × 20 × 10 rounded 5 at its
+    /// upright edge at (40, 0): the top's front edge brings the round's top arc and the right
+    /// side's top edge (a square corner ends the chain), each once; again, nothing more; off,
+    /// nothing.
+    #[test]
+    fn weld_tangentchain_brings_the_edges_running_on() {
+        use solidcraft_doc::weld::{WeldPick, WeldSettings};
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":40,"width":20,"height":10,"body_name":"B"})).unwrap();
+        s.execute("solid.fillet", &json!({"edges":[[40, 0, 5]],"radius":5})).unwrap();
+        let state = s.world_state().unwrap();
+        let block = &state.bodies.iter().find(|b| b.body.face_count() == 7).unwrap();
+        let edge_at = |p: [f64; 3]| block.body.nearest_edge(p.into(), 1e-6).unwrap().unwrap().0;
+        let (front, side) = (edge_at([20.0, 0.0, 10.0]), edge_at([40.0, 12.0, 10.0]));
+        let pick = WeldPick {
+            point: None,
+            edge: Some([20.0, 0.0, 10.0]),
+            face: None,
+            body: Some(block.name.clone()),
+            index: Some(front),
+            name: None,
+            from_edges: None,
+            source: None,
+        };
+        let mut settings = WeldSettings { tangent_chain: true, ..WeldSettings::default() };
+        settings.picks.insert("line".into(), vec![pick.clone()]);
+        solidcraft_doc::weld_path::chain_edge_picks(&mut settings, &state);
+        let indices = |s: &WeldSettings| s.picks["line"].iter().map(|p| p.index.unwrap()).collect::<Vec<_>>();
+        let got = indices(&settings);
+        assert!(got.len() == 3 && got[0] == front && got.contains(&side), "{got:?}");
+        solidcraft_doc::weld_path::chain_edge_picks(&mut settings, &state);
+        assert_eq!(indices(&settings), got, "taken once");
+        let mut off = WeldSettings::default();
+        off.picks.insert("line".into(), vec![pick]);
+        solidcraft_doc::weld_path::chain_edge_picks(&mut off, &state);
+        assert_eq!(indices(&off), [front], "off: the pick alone");
+    }
+
+    /// FP06, FP30: Tangent Chain on a floating weld given by command, one curve named: a line 40
+    /// long, a quarter arc of radius 40 turning left and a line 40 long, tangent end to end. From
+    /// the arc or from a line the fillet of legs 6 takes all three, 18 · (80 + 38 π / 2); without
+    /// Tangent Chain the arc alone, 18 · 38 π / 2. Its path saves the one curve named.
+    #[test]
+    fn weld_floating_tangentchain_takes_the_curves_running_on() {
+        // each weld on a fresh design, so two on one curve are not refused as one place
+        let volume = |pick: usize, chain: bool| -> f64 {
+            let mut s = Session::default();
+            let sketch = s.execute("sketch.create", &json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+            let first = |v: serde_json::Value| v["created"]["curves"].as_array().or(v["curves"].as_array()).and_then(|c| c.first().cloned()).unwrap();
+            let l1 = first(s.execute("sketch.line", &json!({"points":[[0, 0], [40, 0]]})).unwrap());
+            let arc = first(s.execute("sketch.arc.center_point", &json!({"center":[40, 40],"start":[40, 0],"end":[80, 40]})).unwrap());
+            first(s.execute("sketch.line", &json!({"points":[[80, 40], [80, 80]]})).unwrap());
+            s.execute("sketch.finish", &json!({})).unwrap();
+            let curve = if pick == 0 { l1 } else { arc };
+            let weld = json!({"weld_type":"fillet","size":{"z":6},"face":"flat","tangent_chain":chain,"path":{"sketch":sketch,"curves":[curve]}});
+            let id = s.execute("weld.create", &weld).unwrap_or_else(|e| panic!("{weld}: {e}"))["id"].as_u64().unwrap();
+            let number = s.doc.welds.iter().find(|w| w.id == id).unwrap().number;
+            assert_eq!(s.doc.welds.last().and_then(|w| w.settings.path.as_ref()).map(|p| p.curves.len()), Some(1), "saved as named");
+            let shown = s.with_weld_beads(s.world_state().unwrap());
+            shown.bodies.iter().filter(|b| b.name.starts_with(&format!("W{number} "))).map(|b| b.body.volume_at(1e-9).unwrap()).sum()
+        };
+        let quarter = 18.0 * 38.0 * std::f64::consts::FRAC_PI_2;
+        let whole = 18.0 * 80.0 + quarter;
+        // the curves: 0 the first line, 1 the arc (FP06's)
+        for (pick, chain, want) in [(1, true, whole), (0, true, whole), (1, false, quarter)] {
+            let got = volume(pick, chain);
+            assert!((got - want).abs() <= 1e-6 * want, "curve {pick} chain {chain}: {got} against {want}");
+        }
+    }
 }
 use super::types::{LengthExpr, NumberExpr, Point3};
 use schemars::JsonSchema;
@@ -1008,9 +1079,11 @@ pub struct WeldSectionParams {
     pub start: Option<LengthExpr>,
     #[serde(default)]
     pub length: Option<LengthExpr>,
-    /// Start end and last end: square, tapered or rounded. Omitted: the weld's.
+    /// This length's start end: square, tapered or rounded. Omitted: the weld's. Its last end is
+    /// `last_end`'s alone (FO32: give both to shape both ends).
     #[serde(default)]
     pub ends: Option<String>,
+    /// This length's last end: square, tapered or rounded. Omitted: the weld's last end.
     #[serde(default)]
     pub last_end: Option<String>,
     /// Left out. Default: false.
@@ -1415,7 +1488,9 @@ pub struct WeldStatusEntry {
     /// a hole, cope or notch, and is built in `stretches` stretches, `length` mm in all;
     /// hole_under_toe: a hole lies under a toe of joint `joint`'s bead in the part `part`, and the
     /// bead is built over it; concavity_past_standard: the concave face takes joint `joint`'s
-    /// throat to `throat` mm, under `size` mm, the throat of its legs, outside `source`).
+    /// throat to `throat` mm, under `size` mm, the throat of its legs, outside `source`;
+    /// joints_lost: `count` of its joints are gone with their part, face or edge, `why` the first,
+    /// and the rest is built).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<WeldStatusNote>,
 }
@@ -1425,7 +1500,8 @@ pub struct WeldStatusNote {
     pub code: String,
     pub values: std::collections::BTreeMap<String, f64>,
     /// Words the note names (hole_under_toe: `part`, the part the hole is in;
-    /// concavity_past_standard: `source`, the standard's rows).
+    /// concavity_past_standard: `source`, the standard's rows; joints_lost: `why`, the first lost
+    /// joint's reason).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub words: std::collections::BTreeMap<String, String>,
 }

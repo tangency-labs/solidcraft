@@ -297,6 +297,159 @@ mod weld_tests {
         assert!(matches!(refused, Err(EngineError::BadParams { .. })), "{refused:?}");
         assert!(s.doc.weld_bodies.is_empty());
     }
+    /// WS1 (weld test guide; Alexander 18 Dec): a weld on a sheet is hidden while the sheet is
+    /// unfolded flat, says so (not "lost"), is not converted to a body then, and is back after the
+    /// refold (weldflathidden).
+    #[test]
+    fn a_weld_on_a_sheet_unfolded_flat_is_hidden_until_it_is_refolded_weldflathidden() {
+        let mut s = Session::default();
+        s.execute("sheet.manage_rules", &json!({"name":"S2","thickness":"2 mm","k_factor":0.5,"bend_radius":"2 mm","active":true})).unwrap();
+        s.execute("sketch.create", &json!({"plane": "XY", "name": "Base"})).unwrap();
+        s.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [120, 90]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("sheet.flange", &json!({"sketch": "Base"})).unwrap();
+        s.execute("sheet.flange", &json!({"edges":[[60,0,2]],"height":"30 mm","angle":"90 deg"})).unwrap();
+        let sheet = s.model.state().bodies[0].name.clone();
+        let pick = solidcraft_doc::weld::WeldPick {
+            point: None,
+            edge: None,
+            face: Some([60.0, 45.0, 2.0]),
+            body: Some(sheet.clone()),
+            index: Some(0),
+            name: None,
+            from_edges: None,
+            source: None,
+        };
+        let mut settings = solidcraft_doc::weld::WeldSettings::default();
+        settings.picks.insert("line".into(), vec![pick]);
+        s.doc_mut().welds.push(solidcraft_doc::weld::WeldRecord {
+            id: 900,
+            number: 1,
+            label: None,
+            settings,
+            symbol: None,
+            symbol_place: None,
+            suppressed: false,
+            symbol_deleted: false,
+        });
+        s.execute("sheet.unfold", &json!({"body": sheet})).unwrap();
+        let r = s.execute("weld.status", &json!({})).unwrap();
+        let why = r["welds"][0]["why"].as_str().unwrap_or_default().to_string();
+        assert!(r["welds"][0]["status"] == "suppressed" && why.contains("unfolded flat"), "{r}");
+        let refused = s.execute("weld.to_bodies", &json!({})).map(|_| ()).unwrap_err().to_string();
+        assert!(refused.contains("unfolded flat"), "{refused}");
+        assert!(s.doc.weld_bodies.is_empty());
+        s.execute("sheet.refold", &json!({"body": sheet})).unwrap();
+        let r = s.execute("weld.status", &json!({})).unwrap();
+        assert!(!r["welds"][0]["why"].as_str().unwrap_or_default().contains("unfolded"), "{r}");
+    }
+    /// A plate and a stem standing on it (x -50..50, foot edge on y = -4), a fillet picked by that
+    /// edge, as weld.create takes it.
+    fn stem_on_plate_welded() -> Session {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":200,"width":60,"height":8,"corner":[-100,-30,-8],"operation":"new","name":"plate","body_name":"Plate"})).unwrap();
+        s.execute("solid.box", &json!({"length":100,"width":8,"height":40,"corner":[-50,-4,0],"operation":"new","name":"stem","body_name":"Stem"})).unwrap();
+        let stem = s.world_state().unwrap().body("Stem").unwrap().body.clone();
+        let (edge, _) = stem.nearest_edge([0.0, -4.0, 0.0].into(), 1e-6).unwrap().unwrap();
+        s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":4},"picks":{"line":[{"body":"Stem","index":edge,"edge":[0,-4,0]}]}}))
+            .unwrap();
+        s
+    }
+    /// The low and high corners of the one bead the design's one weld draws now.
+    fn one_bead(s: &Session) -> ([f64; 3], [f64; 3]) {
+        let world = s.world_state().unwrap();
+        let shown = s.with_weld_beads(world.clone());
+        let [bead] = &shown.bodies[world.bodies.len()..] else { panic!("{} beads", shown.bodies.len() - world.bodies.len()) };
+        let b = bead.body.exact_bounds().unwrap();
+        ([b.min.x, b.min.y, b.min.z], [b.max.x, b.max.y, b.max.z])
+    }
+    /// Item 20 (weld test guide, workflows): ordinary edits no longer lose a weld. Its part renamed:
+    /// the pick follows the new name (all 9 types were "part is gone"); a butt between square plates
+    /// keeps its arrow side when a far edge of a plate is chamfered (the smaller top face was read
+    /// as no side any more, the bottom taken: "outer face 0 is not on the arrow side")
+    /// (weldfollowsedits).
+    #[test]
+    fn a_weld_follows_a_renamed_part_and_a_butt_a_chamfered_plate_weldfollowsedits() {
+        let mut s = stem_on_plate_welded();
+        s.execute("body.rename", &json!({"body":"Stem","name":"Rib"})).unwrap();
+        assert_eq!(s.doc.welds[0].settings.picks["line"][0].body.as_deref(), Some("Rib"));
+        let r = s.execute("weld.status", &json!({})).unwrap();
+        assert_eq!(r["welds"][0]["status"], "built", "{r}");
+
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":200,"width":100,"height":10,"corner":[0,0,0],"operation":"new","body_name":"PlateA"})).unwrap();
+        s.execute("solid.box", &json!({"length":200,"width":100,"height":10,"corner":[0,102,0],"operation":"new","body_name":"PlateB"})).unwrap();
+        let a = s.world_state().unwrap().body("PlateA").unwrap().body.clone();
+        let (_, end) = a.nearest_face([100.0, 100.0, 5.0].into()).unwrap();
+        s.execute("weld.create", &json!({"weld_type":"butt","groove":"v","picks":{"groove":[{"body":"PlateA","index":end,"face":[100,100,5]}]}}))
+            .unwrap();
+        s.execute("solid.chamfer", &json!({"body":"PlateA","edges":[[100,0,10]],"distance":2})).unwrap();
+        let r = s.execute("weld.status", &json!({})).unwrap();
+        assert_eq!(r["welds"][0]["status"], "built", "{r}");
+    }
+    /// BF03 (weld test guide): a butt weld with no groove named takes the groove its plates are
+    /// cut to, as the Weld panel reads it: square plates 6 thick and 6 apart build as a square
+    /// butt (up to 8 mm), not refused at a single-V's 4 mm (buttgrooveread).
+    #[test]
+    fn a_butt_weld_with_no_groove_named_takes_the_square_its_plates_are_cut_to_buttgrooveread() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":97,"width":60,"height":6,"corner":[-100,-30,0],"operation":"new","body_name":"PlateA"})).unwrap();
+        s.execute("solid.box", &json!({"length":97,"width":60,"height":6,"corner":[3,-30,0],"operation":"new","body_name":"PlateB"})).unwrap();
+        let a = s.world_state().unwrap().body("PlateA").unwrap().body.clone();
+        let (_, end) = a.nearest_face([-3.0, 0.0, 3.0].into()).unwrap();
+        s.execute("weld.create", &json!({"weld_type":"butt","picks":{"groove":[{"body":"PlateA","index":end,"face":[-3,0,3]}]}})).unwrap();
+        assert_eq!(s.doc.welds[0].settings.groove, "square");
+        let r = s.execute("weld.status", &json!({})).unwrap();
+        assert_eq!(r["welds"][0]["status"], "built", "{r}");
+        // a V named by hand on the same plates keeps the V's limit
+        let refused = s.execute("weld.create", &json!({"weld_type":"butt","groove":"v","picks":{"groove":[{"body":"PlateA","index":end,"face":[-3,0,3]}]}}));
+        assert!(refused.is_err_and(|e| e.to_string().contains("at most 4.0 mm")), "a V on 6 mm gap is refused at 4 mm");
+    }
+    /// WW1 (weld test guide, workflows): one fillet along two stems' feet; one stem deleted, the
+    /// other joint is still built and the weld says which joint went, instead of the whole weld
+    /// lost with no word (weldjointslost).
+    #[test]
+    fn a_weld_keeps_its_other_joints_when_one_part_is_deleted_weldjointslost() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":200,"width":60,"height":8,"corner":[-100,-30,-8],"operation":"new","body_name":"Plate"})).unwrap();
+        s.execute("solid.box", &json!({"length":40,"width":8,"height":40,"corner":[-80,-4,0],"operation":"new","body_name":"Left"})).unwrap();
+        s.execute("solid.box", &json!({"length":40,"width":8,"height":40,"corner":[40,-4,0],"operation":"new","body_name":"Right"})).unwrap();
+        let world = s.world_state().unwrap();
+        let edge = |name: &str, x: f64| world.body(name).unwrap().body.nearest_edge([x, -4.0, 0.0].into(), 1e-6).unwrap().unwrap().0;
+        let picks = json!([{"body":"Left","index":edge("Left", -60.0),"edge":[-60,-4,0]},{"body":"Right","index":edge("Right", 60.0),"edge":[60,-4,0]}]);
+        s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":4},"picks":{"line":picks}})).unwrap();
+        s.execute("selection.delete", &json!({"items":[{"type":"body","name":"Right"}]})).unwrap();
+        let r = s.execute("weld.status", &json!({})).unwrap();
+        assert_eq!(r["welds"][0]["status"], "built", "{r}");
+        assert!(r["welds"][0]["notes"].as_array().is_some_and(|n| n.iter().any(|n| n["code"] == "joints_lost")), "{r}");
+        let (_, high) = one_bead(&s);
+        assert!(high[0] < 0.0, "only the left stem's joint: {high:?}");
+        assert_eq!(s.doc.welds[0].settings.picks["line"].len(), 2, "the lost joint's pick stays for its part's return");
+    }
+    /// WW6 (weld test guide, workflows): a notch cut through the plate under the bead's end (x 30
+    /// to 50, beside the stem): the fillet is built on the rest of the joint, x -50 to 30, not
+    /// refused whole as "legs up to 0.00 mm fit" (weldnotchend).
+    #[test]
+    fn a_fillet_over_a_notch_under_its_end_is_built_on_the_rest_weldnotchend() {
+        let mut s = stem_on_plate_welded();
+        s.execute("solid.box", &json!({"length":20,"width":26,"height":8,"corner":[30,-30,-8],"operation":"cut","name":"notch"})).unwrap();
+        let r = s.execute("weld.status", &json!({})).unwrap();
+        assert_eq!(r["welds"][0]["status"], "built", "{r}");
+        let (low, high) = one_bead(&s);
+        assert!((low[0] - -50.0).abs() < 1e-3 && (high[0] - 30.0).abs() < 1e-3, "{low:?} {high:?}");
+    }
+    /// SY21 (weld test guide; his ruling, 18 Dec): the plate made 4 mm thicker under the stem, which
+    /// is left sunk into it: the fillet is built where the stem comes out of the plate's new top
+    /// (z 4), the overlap told, not refused as parts "4.0 mm apart" (weldsunkweb).
+    #[test]
+    fn a_fillet_on_a_stem_sunk_into_its_thickened_plate_is_built_at_the_new_top_weldsunkweb() {
+        let mut s = stem_on_plate_welded();
+        s.execute("timeline.edit", &json!({"feature":"plate","set":{"height":12}})).unwrap();
+        let r = s.execute("weld.status", &json!({})).unwrap();
+        assert_eq!(r["welds"][0]["status"], "built", "{r}");
+        let (low, high) = one_bead(&s);
+        assert!((low[2] - 4.0).abs() < 1e-3 && high[1] <= -4.0 + 1e-6, "{low:?} {high:?}");
+    }
     /// W78: a weld converted to a body: the bead's own shape in the weld's colour, listed with the
     /// design's bodies; the weld stays and draws no bead of its own beside it. The body keeps the
     /// process's look until a feature changes its shape. Deleting the body, or undo, brings the

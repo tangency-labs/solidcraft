@@ -1331,18 +1331,28 @@ fn build(picks: [&GroovePick<'_>; 2], joint: &Joint, over: Stretch, walls: &[Vec
             None => toe.y - root.y,
         };
         let arrow = Seam { at: toe, normal: Vec2::new(0.0, 1.0), thickness, step: stepped.unwrap_or(0.0) };
-        let under = Seam { at: root, normal: Vec2::new(0.0, -1.0), thickness, step: 0.0 };
-        // the other side's seam only where both parts' undersides are flat at the root's level
+        let right_thickness = match stepped {
+            Some(s) => thickness_below(picks[1], Vec2::new(toe.x + 1.0, toe.y + s), &piece)?,
+            None => None,
+        };
+        // plates of one thickness offset (linear misalignment): each underside as far under its
+        // own outer face, so the other side's seam has the arrow side's step the other way, and
+        // its mark follows it (item 24: from 1e-4 mm on that mark was dropped with no word)
+        let (left_root, right_root) = match (stepped, right_thickness) {
+            (Some(s), Some(t)) if (t - thickness).abs() <= tol => (Vec2::new(root.x, toe.y - thickness), Vec2::new(root.x, toe.y + s - t)),
+            _ => (root, root),
+        };
+        let under = Seam { at: left_root, normal: Vec2::new(0.0, -1.0), thickness, step: left_root.y - right_root.y };
+        // the other side's seam only where both parts' undersides are flat at their roots' level
         // beside it, out to the default mark's edges (brett19's point 1 on #22504), and its mark's
-        // space is clear of both parts all over (CodeRabbit on #22504); undersides with a step
-        // between them get none (shortcut: a mark following that step too if it is asked for)
+        // space is clear of both parts all over (CodeRabbit on #22504); undersides with another
+        // step between them (plates of two thicknesses) get none
         let half = under.mark_width() / 2.0;
-        let flat = flat_under(picks[0], root, -half, &piece)? && flat_under(picks[1], root, half, &piece)?;
-        let clear = flat && clear_under(picks[0], &under, &piece)? && clear_under(picks[1], &under, &piece)?;
+        let flat = flat_under(picks[0], left_root, -half, &piece)? && flat_under(picks[1], right_root, half, &piece)?;
+        let clear = flat && clear_under(picks[0], &under, &piece)? && clear_under(picks[1], &Seam { at: right_root, ..under }, &piece)?;
         let other = clear.then_some(under);
         let mut notes = Vec::new();
         if let Some(s) = stepped {
-            let right_thickness = thickness_below(picks[1], Vec2::new(toe.x + 1.0, toe.y + s), &piece)?;
             notes.extend(right_thickness.and_then(|t| misalignment(s.abs(), [thickness, t], tol)));
         }
         return Err(GrooveRefusal::NoGroove(Box::new(NoGroove { frame, along, arrow, other, notes })));
@@ -1548,7 +1558,7 @@ impl Seam {
 impl NoGroove {
     /// The flat mark on `seam`: a strip `width` wide, centred on the seam, standing `height`
     /// off the surface, along the whole joint (or stretch). Defaults: [`Seam::mark_width`],
-    /// [`MARK_HEIGHT`]. Over a step ([`Seam::step`], on the arrow side) it lies on each plate's
+    /// [`MARK_HEIGHT`]. Over a step ([`Seam::step`], on either side) it lies on each plate's
     /// own surface, climbing the step at 45° from the higher plate's edge, and runs on over the
     /// lower plate `width / 2` from the step, or past the slope's foot by `height` (Q214).
     ///
@@ -1559,10 +1569,12 @@ impl NoGroove {
         if !(width.is_finite() && width > 0.0 && height.is_finite() && height > 0.0) {
             return Err(GrooveRefusal::Invalid("a mark's width and height must be finite and positive"));
         }
-        // the seam's normal is the frame's y or its opposite: the strip is square to the frame
-        let (x, y, s) = (seam.at.x, seam.at.y, seam.step);
-        let (lo, hi) = if seam.normal.y > 0.0 { (y, y + height) } else { (y - height, y) };
-        let corners = if seam.normal.y > 0.0 && s.abs() > 0.0 {
+        // the seam's normal is the frame's y or its opposite: the strip is square to the frame,
+        // worked out with the normal up (the other side's mirrored across the frame's x below)
+        let up = if seam.normal.y > 0.0 { 1.0 } else { -1.0 };
+        let (x, y, s) = (seam.at.x, seam.at.y * up, seam.step);
+        let (lo, hi) = (y, y + height);
+        let mut corners = if s.abs() > 0.0 {
             let (half, low) = (width / 2.0, (width / 2.0).max(s.abs() + height));
             let (left, right) = if s < 0.0 { (half, low) } else { (low, half) };
             let r = y + s;
@@ -1585,6 +1597,10 @@ impl NoGroove {
         } else {
             vec![Vec2::new(x - width / 2.0, lo), Vec2::new(x + width / 2.0, lo), Vec2::new(x + width / 2.0, hi), Vec2::new(x - width / 2.0, hi)]
         };
+        if up < 0.0 {
+            // mirrored back, its corners turned to run anticlockwise again
+            corners = corners.into_iter().rev().map(|p| Vec2::new(p.x, -p.y)).collect();
+        }
         let region = Region2 { outer: Loop2::polygon(&corners), holes: Vec::new() };
         Ok(extrude_planar_regions(&self.frame, &[region], self.along[0], self.along[1])?)
     }
@@ -1598,7 +1614,7 @@ impl NoGroove {
 /// are the two halves of one circle around a hole, not one wall (CodeRabbit on #22504). `None`
 /// for walls of other shapes. shortcut: ends, not the walls' full distance, and only walls read
 /// with the same pieces; enough to tell walls that coincide or nearly do.
-fn apart(left: &[Seg2], right: &[Seg2], tol: f64) -> Option<f64> {
+pub(crate) fn apart(left: &[Seg2], right: &[Seg2], tol: f64) -> Option<f64> {
     let (left, right) = (merged(left, tol)?, merged(right, tol)?);
     if left.len() != right.len() {
         return None;

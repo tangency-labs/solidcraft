@@ -176,6 +176,20 @@ fn a_path_with_a_corner_is_moved_to_where_its_moved_pieces_meet() {
     assert!(moved(&got).is_none() && near(got.start, [0.05, -10.0, 0.0]), "{got:?}");
 }
 
+/// A path starting over an L web's corner and running along its other leg (guide case SE27, its
+/// second leg alone): kept on that leg's middle, not moved onto the middle of the leg it starts
+/// across lengthwise.
+#[test]
+fn a_path_starting_over_a_web_s_corner_stays_on_the_leg_it_runs_along() {
+    let a = block([-0.6, -15.0, -10.0], [0.6, 0.6, 0.0]);
+    let b = block([-0.6, -0.6, -10.0], [15.0, 0.6, 0.0]);
+    let web = solidcraft_kernel::boolean(&a, &b, BoolOp::Union).unwrap().unwrap();
+    let s = skin();
+    let start = [0.0, 0.0, T];
+    let got = stake_site(&s, face_at(&s, start), &web, start, &[SeamPiece::Line { to: [10.0, 0.0, T] }], W, StakeTolerances::DEFAULT).unwrap();
+    assert!(moved(&got).is_none() && near(got.start, [0.0, 0.0, 0.0]) && near(got.path_end(), [10.0, 0.0, 0.0]), "{got:?}");
+}
+
 /// A 2 × 1 mm hole through the sheet beside the line, 0.5 mm from it, between the line's ends:
 /// a weld 1 mm wide at most. A line drawn 1.3 mm in from the sheet's edge over a web whose middle is 1.5 mm past
 /// it is snapped off the sheet: refused.

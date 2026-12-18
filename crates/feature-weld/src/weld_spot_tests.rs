@@ -101,7 +101,9 @@ fn style_volume(s: &SpotStyle, (t_u, t_l, d): (f64, f64, f64)) -> f64 {
     let mut v = 0.0;
     let ball = s.ball.map(|b| b.diameter * d / 2.0);
     if let Some(r) = ball {
-        v += 4.0 / 3.0 * PI * r.det_powi(3);
+        // less the caps past the outer faces: the ball is cut flush there
+        let cap = |t: f64| (r - t).max(0.0).det_powi(2) * PI * (2.0 * r + t) / 3.0;
+        v += 4.0 / 3.0 * PI * r.det_powi(3) - cap(t_u) - cap(t_l);
     }
     if let Some(p) = s.pin {
         let r = p.diameter * d / 2.0;
@@ -171,19 +173,19 @@ fn every_body_of_every_style_passes_the_check() {
 
 /// A ball of the spot diameter shows on a face only where its radius passes that sheet: on two
 /// 8 mm plates at the proposed `5 √8` (radius 7.07) it is hidden in both, so the marks stand in on
-/// both faces; on 1 mm over 8 mm it stands proud of the upper face only, and the marks stand in on
-/// the lower.
+/// both faces; on 1 mm over 8 mm it reaches the upper face only, cut flush there (guide SP16: it
+/// never stands out of the sheets), and the marks stand in on the lower.
 #[test]
-fn a_ball_that_does_not_reach_a_face_gets_marks_there() {
+fn a_ball_that_does_not_reach_a_face_gets_marks_there_and_one_that_does_is_cut_flush() {
     let d = proposed_spot_diameter(&[8.0, 8.0]).unwrap();
     for ((t_u, t_l), want) in [((8.0, 8.0), vec![SpotSide::Upper, SpotSide::Lower]), ((1.0, 8.0), vec![SpotSide::Lower]), ((1.0, 1.5), vec![])] {
         let got = pieces(&sized(STYLES[1], (t_u, t_l, d)));
         let ball = got.iter().find(|p| p.zone == SpotZone::Inside).unwrap();
         let (lo, hi) = extent(&ball.body);
         let r = d / 2.0;
-        assert!((hi - r).abs() < 1e-9 && (lo + r).abs() < 1e-9, "{lo}..{hi}");
-        assert_eq!(hi > t_u, !want.contains(&SpotSide::Upper));
-        assert_eq!(-lo > t_l, !want.contains(&SpotSide::Lower));
+        assert!((hi - r.min(t_u)).abs() < 1e-9 && (lo + r.min(t_l)).abs() < 1e-9, "{lo}..{hi}");
+        assert_eq!(r > t_u, !want.contains(&SpotSide::Upper));
+        assert_eq!(r > t_l, !want.contains(&SpotSide::Lower));
         let mut sides: Vec<SpotSide> = got.iter().filter(|p| p.zone == SpotZone::Core).map(|p| p.side).collect();
         sides.dedup();
         assert_eq!(sides, want, "{t_u} on {t_l}");
@@ -520,7 +522,7 @@ fn on_site(s: &SpotSite, style: SpotStyle) -> SpotWeld {
 
 /// As found, sheets 0.5 apart build with a notice naming the gap: the far marks lie on the far
 /// sheet's real face (z = 3), the picked marks on the picked face (z = 0), and a ball sits in the
-/// middle of the gap (z = 1.75).
+/// middle of the gap (z = 1.75), cut flush with the far sheet's outer face (z = 3).
 #[test]
 fn sheets_apart_build_as_found_with_the_gap_named_and_the_marks_on_the_real_faces() {
     let lower = sheet(0.0, 1.5);
@@ -543,7 +545,8 @@ fn sheets_apart_build_as_found_with_the_gap_named_and_the_marks_on_the_real_face
     let got = spot_weld_fitted(&on_site(&found.site, SpotLook::MarksSmallBall.style()), &found.fit).unwrap();
     let ball = got.iter().find(|p| p.side == SpotSide::Through).expect("a ball");
     let (lo, hi) = extent(&ball.body);
-    assert!(((lo + hi) / 2.0 - 1.75).abs() < 1e-6, "ball from {lo} to {hi}");
+    // the small ball (radius 1.5) from 0.25, held under the far face
+    assert!((lo - 0.25).abs() < 1e-6 && (hi - 3.0).abs() < 1e-6, "ball from {lo} to {hi}");
 }
 
 /// As found, sheets that overlap by 0.5 build with a notice naming the overlap; the far marks lie
@@ -808,7 +811,7 @@ fn on_flat_square_sheets_the_curved_site_and_bodies_are_the_flat_ones() {
 /// its top off the revolve seam: the line runs radially in; every mark zone is the closed-form
 /// solid between its sphere and the sphere the marks' thickness out, on the convex top and on the
 /// concave underside, each outside its sheet; the thin pin is the solid between the outer spheres
-/// within its radius; the ball is a ball.
+/// within its radius; the ball is the part of a ball between the two outer faces.
 #[test]
 fn on_a_dome_each_mark_zone_and_the_pin_are_their_closed_form() {
     let lower = dome(50.0, 51.5, 0.5);
@@ -841,7 +844,13 @@ fn on_a_dome_each_mark_zone_and_the_pin_are_their_closed_form() {
     let ball = spot_weld_on(both, &site, D, SpotLook::Ball.style()).unwrap();
     let inside: Vec<_> = ball.iter().filter(|x| x.zone == SpotZone::Inside).collect();
     assert_eq!(inside.len(), 1);
-    close(volume(&inside[0].body), 4.0 / 3.0 * PI * (D / 2.0).det_powi(3), "dome ball");
+    // cut flush with both outer faces (guide SP16): the ball's lens inside R 52.5 less its lens
+    // inside R 50, the two spheres' closed-form intersection
+    let (r, d) = (D / 2.0, site.at.iter().map(|v| v * v).sum::<f64>().sqrt());
+    let lens = |big: f64| {
+        PI * (big + r - d).det_powi(2) * (d * d + 2.0 * d * r - 3.0 * r * r + 2.0 * d * big + 6.0 * r * big - 3.0 * big * big) / (12.0 * d)
+    };
+    close(volume(&inside[0].body), lens(52.5) - lens(50.0), "dome ball");
 }
 
 /// A footprint's column runs only along the face sheet's box ([`span`]), not the sheets' boxes

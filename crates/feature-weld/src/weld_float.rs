@@ -324,7 +324,8 @@ pub fn basic_depth(groove: &str) -> f64 {
 /// # Errors
 /// As [`groove_sections`]'s.
 pub fn groove_dims(groove: &str, depth: f64, asked: &GrooveAsked) -> Result<GrooveDims> {
-    let sections = groove_sections(groove, depth, asked, false, false)?;
+    // read as drawn, hanging below the plane (flip_up), so its walls are not mirrored
+    let sections = groove_sections(groove, depth, asked, false, true)?;
     let Some(FloatSection::Groove { walls: [left, right], .. }) = sections.first() else {
         return Err(FloatRefusal::Invalid("an unknown groove"));
     };
@@ -449,15 +450,17 @@ fn preparation(groove: &str, depth: f64, asked: &GrooveAsked) -> Result<Preparat
 ///
 /// A flare groove ([`flare_section`]) lies between rounds `depth` across.
 ///
-/// The plates' top is the sketch's plane and the groove below it (above with `flip_up`); a
-/// bevel's, half-Y's, J's, K's or double J's prepared plate on the path's left (right with
-/// `flip_side`).
+/// The groove opens on the sketch's plane and runs its depth up off it, as a fillet's second leg
+/// does; with `flip_up` (the Weld panel's Below the sketch, FW18) the plates' top is the sketch's
+/// plane and the groove hangs below it. A bevel's, half-Y's, J's, K's or double J's prepared plate
+/// on the path's left (right with `flip_side`).
 ///
 /// # Errors
 /// [`FloatRefusal::Invalid`] for an unknown groove, a depth, gap or angle out of range, a square
 /// groove with no gap, or a depth no deeper than the root face, or too shallow for the radius.
 pub fn groove_sections(groove: &str, depth: f64, asked: &GrooveAsked, flip_side: bool, flip_up: bool) -> Result<Vec<FloatSection>> {
-    let (sx, sy) = (if flip_side { -1.0 } else { 1.0 }, if flip_up { -1.0 } else { 1.0 });
+    // (the sections are drawn hanging below the plane, `sy` 1)
+    let (sx, sy) = (if flip_side { -1.0 } else { 1.0 }, if flip_up { 1.0 } else { -1.0 });
     match groove {
         "flare_v" => return Ok(vec![flare_section(false, depth, asked.gap, sx, sy)?]),
         "flare_bevel" => return Ok(vec![flare_section(true, depth, asked.gap, sx, sy)?]),
@@ -1180,15 +1183,29 @@ fn left_of(t: Vec3, up: Vec3) -> Result<Vec3> {
     Ok(x.into())
 }
 
-/// How far `region` reaches along the unit 2D direction `u` (an upper bound: an arc counts as its
-/// whole circle).
+/// How far `region` reaches along the unit 2D direction `u`: an arc's farthest point is its
+/// circle's where the arc passes `u`'s direction, else one of its ends (its whole circle would
+/// overstate a convex fillet face's flat arc several times over: FP09, a 5 read as reaching 17.95,
+/// refused on bends it fits and its tapered ends cut back 20 mm).
 fn reach(region: &Region2, u: Vec2) -> Result<f64> {
     let along = |p: Vec2| p.x * u.x + p.y * u.y;
+    let tau = std::f64::consts::TAU;
     let mut most = f64::NEG_INFINITY;
     for seg in region.loops().flat_map(|l| &l.segs) {
         most = most.max(match *seg {
             Seg2::Line { a, b } => along(a).max(along(b)),
-            Seg2::Arc { center, radius, .. } => along(center) + radius,
+            Seg2::Arc { center, radius, start, sweep } => {
+                let from = if sweep < 0.0 { start + sweep } else { start };
+                if sweep.abs() >= tau || (u.y.det_atan2(u.x) - from).rem_euclid(tau) <= sweep.abs() {
+                    along(center) + radius
+                } else {
+                    let end = |angle: f64| {
+                        let (sin, cos) = angle.det_sin_cos();
+                        along(center + Vec2::new(cos, sin) * radius)
+                    };
+                    end(start).max(end(start + sweep))
+                }
+            }
             _ => return Err(FloatRefusal::Invalid("a section bounded by curves other than lines and arcs")),
         });
     }

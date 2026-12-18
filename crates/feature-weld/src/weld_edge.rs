@@ -61,7 +61,7 @@ use solidcraft_kernel::{Body, BoolOp, KernelError, affine};
 
 use crate::weld::WeldSettings;
 use crate::weld_joints::{FoundJoint, JointKind};
-use crate::weld_seam::{Laid, SeamNotice, SeamPiece, SeamRefusal, add, corners, lay, scale, sub};
+use crate::weld_seam::{Laid, SeamNotice, SeamPiece, SeamRefusal, Turn, add, corners, lay, scale, sub};
 use crate::weld_spot::positive;
 use crate::weld_tolerance::{Deviation, Joint, Level, Sizes};
 
@@ -1189,9 +1189,20 @@ pub fn edge_weld_found_as(parts: [&Body; 2], joint: &FoundJoint, asked: &EdgeAsk
     if joint.kind != JointKind::Flush {
         return Err(EdgeRefusal::Invalid("an edge weld needs a flush joint: the plates' ends side by side"));
     }
-    // The path below is the run's straight chord: round a bend it would cut inside the seam.
-    if joint.arc.is_some() {
-        return Err(EdgeRefusal::Invalid("an edge weld follows a straight run, and this joint goes round a bend"));
+    // round a bend (ED22) the cap follows the joint's arc, about its axis as the end faces see it
+    // (their normal is the joint's air); the far ends behind it are read across the run's chord,
+    // which leaves the plates round a bend
+    let piece = |end: [f64; 3]| match joint.arc {
+        None => SeamPiece::Line { to: end },
+        Some(arc) => {
+            let turn = if affine::distance_along([0.0; 3], joint.air, arc.axis) >= 0.0 { Turn::Left } else { Turn::Right };
+            SeamPiece::Arc { center: arc.centre, to: end, turn }
+        }
+    };
+    if joint.arc.is_some() && asked.side != EdgeSide::Arrow {
+        return Err(EdgeRefusal::Invalid(
+            "an edge weld round a bend is laid on the plates' ends at the joint only: their far ends behind a bend are not read, so weld the other side as a weld of its own picked there",
+        ));
     }
     let [a, b] = joint.faces;
     let (Some(&pa), Some(&pb)) = (parts.get(a.part), parts.get(b.part)) else {
@@ -1199,9 +1210,7 @@ pub fn edge_weld_found_as(parts: [&Body; 2], joint: &FoundJoint, asked: &EdgeAsk
     };
     let plates = [EdgePlate { body: pa, end: a.face }, EdgePlate { body: pb, end: b.face }];
     let [start, end] = joint.path;
-    let on = |plates: &[EdgePlate; 2], start: [f64; 3], end: [f64; 3]| {
-        edge_weld_on_as(plates, start, &[SeamPiece::Line { to: end }], asked, settings, level)
-    };
+    let on = |plates: &[EdgePlate; 2], start: [f64; 3], end: [f64; 3]| edge_weld_on_as(plates, start, &[piece(end)], asked, settings, level);
     let mut welds = Vec::new();
     if asked.side != EdgeSide::Other {
         welds.push(on(&plates, start, end)?);
@@ -1438,10 +1447,9 @@ fn meeting(a: &EdgeRun, ea: usize, b: &EdgeRun, eb: usize, corner: EdgeCorner) -
     let (Some((na, lift)), Some((nb, _))) = (foot(&a.edge.body, a.normal, at)?, foot(&b.edge.body, b.normal, at)?) else {
         return Ok(Meeting::Apart);
     };
-    let [_, out_a] = affine::orthonormal_axes(na, crate::weld_seam::sub(at, a.path[1 - ea]))?;
-    let [_, out_b] = affine::orthonormal_axes(nb, crate::weld_seam::sub(b.path[eb], b.path[1 - eb]))?;
     // both caps end square at the point (an end shaped back from it does not reach the other)
-    let (Some(end_a), Some(end_b)) = (end_face(&a.edge.body, out_a, at)?, end_face(&b.edge.body, out_b, at)?) else {
+    let (Some((out_a, end_a)), Some((out_b, end_b))) = (way_out(&a.edge.body, na, at, a.path[1 - ea])?, way_out(&b.edge.body, nb, at, b.path[1 - eb])?)
+    else {
         return Ok(Meeting::Apart);
     };
     if dot(na, nb) > SAME {
@@ -1538,6 +1546,29 @@ fn foot(cap: &Body, normal: [f64; 3], at: [f64; 3]) -> Result<Option<([f64; 3], 
         }
     }
     Ok(found)
+}
+
+/// The way out of the square end of `cap` (standing up along unit `up`) at `at`, its run's other
+/// end `from`, and that end's face: along the run's chord, or, round a bend (ED22), where the
+/// chord leaves the cap's end at a slant, the normal of the cap's flat end face through `at` that
+/// leads on from the chord. None: the cap does not end square there.
+fn way_out(cap: &Body, up: [f64; 3], at: [f64; 3], from: [f64; 3]) -> Result<Option<([f64; 3], usize)>> {
+    let [_, chord] = affine::orthonormal_axes(up, sub(at, from))?;
+    if let Some(face) = end_face(cap, chord, at)? {
+        return Ok(Some((chord, face)));
+    }
+    let dot = |u: [f64; 3], v: [f64; 3]| affine::distance_along([0.0; 3], u, v);
+    for f in 0..cap.face_count() {
+        let Some(m) = cap.face_plane_normal(f)? else { continue };
+        let out = m.value;
+        if dot(out, up).abs() > 1e-3 || dot(out, chord) <= 0.0 {
+            continue;
+        }
+        if cap.face_square_level(f, out.into(), at.into())?.is_some_and(|l| l.level.abs() <= MEET) {
+            return Ok(Some((out, f)));
+        }
+    }
+    Ok(None)
 }
 
 /// The flat face of `cap` square to `out` through `at`: where the cap ends there. None: it has

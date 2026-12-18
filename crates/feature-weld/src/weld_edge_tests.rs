@@ -609,15 +609,59 @@ fn four_runs_round_the_plates_are_one_closed_weld_with_no_ends() {
     assert_eq!(ends_left(&e.body), 0, "no end is left");
 }
 
+/// A sheet 50 high (its end on top at z 50) bent a quarter turn about the z axis between radii
+/// `r1` and `r2`: a leg along -x above the bend, the bend in the first quadrant, a leg along -y.
+fn bent_sheet(r1: f64, r2: f64) -> Body {
+    use cad_values::{Loop2, Plane, Region2, Seg2, Vec2};
+    let p = Vec2::new;
+    let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+    let outer = Loop2 {
+        segs: vec![
+            line(p(-50.0, r1), p(0.0, r1)),
+            Seg2::Arc { center: p(0.0, 0.0), radius: r1, start: FRAC_PI_2, sweep: -FRAC_PI_2 },
+            line(p(r1, 0.0), p(r1, -50.0)),
+            line(p(r1, -50.0), p(r2, -50.0)),
+            line(p(r2, -50.0), p(r2, 0.0)),
+            Seg2::Arc { center: p(0.0, 0.0), radius: r2, start: 0.0, sweep: FRAC_PI_2 },
+            line(p(0.0, r2), p(-50.0, r2)),
+            line(p(-50.0, r2), p(-50.0, r1)),
+        ],
+    };
+    solidcraft_kernel::extrude_planar_regions(&Plane::XY, &[Region2 { outer, holes: Vec::new() }], 0.0, 50.0).unwrap()
+}
+
+/// ED22: an edge weld on two sheets bent together, their ends flush on top: the joint
+/// round the bend carries its arc, and the cap follows it (its middle over the bend at 45°, where
+/// the run's chord would lie 3.8 mm inside it), joined with the caps on the legs into one weld
+/// with two free ends. The other side round a bend is refused with its reason.
 #[test]
-fn a_flush_joint_round_a_bend_is_refused() {
-    // T347: the weld's path is the run's straight chord, which round a bend would cut inside the
-    // seam: a flush joint carrying an arc is refused.
-    let (a, b) = (plate(0.0, 3.0, 0.0), plate(3.0, 6.0, 0.0));
-    let mut bend = found_at([&a, &b], [3.0, 15.0, 0.0]);
-    bend.arc = Some(solidcraft_kernel::RunArc { centre: [3.0, 15.0, -13.0], axis: [1.0, 0.0, 0.0], radius: 13.0, sweep: FRAC_PI_2 });
-    let got = edge_weld_found([&a, &b], &bend, None, [End::Square; 2], &WeldSettings::default(), Level::C);
-    assert!(matches!(got, Err(EdgeRefusal::Invalid(_))), "{got:?}");
+fn an_edge_weld_bendcap_follows_a_flush_joint_round_a_bend() {
+    let (outer, inner) = (bent_sheet(13.0, 16.0), bent_sheet(10.0, 13.0));
+    let parts = [&outer, &inner];
+    let joints = find_joints(parts, DEFAULT_REACH_MM).unwrap();
+    let bend = joints.iter().find(|j| j.kind == JointKind::Flush && j.arc.is_some() && j.air[2] > 0.5).expect("the joint round the bend");
+    let cap = edge_weld_found(parts, bend, None, [End::Square; 2], &WeldSettings::default(), Level::C).unwrap();
+    check(&cap.body, "round the bend");
+    let r = 13.0 * FRAC_PI_4.det_cos();
+    let class = cap.body.classify_point(Vec3::new(r, r, 50.05)).unwrap();
+    assert!(matches!(class, solidcraft_kernel::PointClass::Inside), "over the bend at 45°: {class:?}");
+    let bb = cap.body.exact_bounds().unwrap();
+    assert!(bb.min.x > -1e-6 && bb.min.y > -1e-6 && bb.min.z > 50.0 - 1e-6, "on the bend only: {bb:?}");
+    // with the legs' caps: one weld round the bend
+    let runs: Vec<EdgeRun> = joints
+        .iter()
+        // on top only: the bottom ends and the legs' far ends are flush joints too
+        .filter(|j| j.kind == JointKind::Flush && j.air[2] > 0.5)
+        .map(|j| EdgeRun { edge: edge_weld_found(parts, j, None, [End::Square; 2], &WeldSettings::default(), Level::C).unwrap(), path: j.path, normal: j.air })
+        .collect();
+    assert_eq!(runs.len(), 3, "two legs and the bend");
+    let got = edge_welds_joined(runs, EdgeCorner::Wrap).unwrap();
+    assert_eq!(got.len(), 1, "one weld");
+    check(&got[0].0.body, "legs and bend");
+    assert_eq!(ends_left(&got[0].0.body), 2, "only the two free ends are left");
+    let asked = EdgeAsked { side: EdgeSide::Other, ..EdgeAsked::default() };
+    let other = edge_weld_found_as(parts, bend, &asked, &WeldSettings::default(), Level::C);
+    assert!(matches!(other, Err(EdgeRefusal::Invalid(why)) if why.contains("round a bend")), "{other:?}");
 }
 
 /// T344: a concave face dips its depth in the middle and stands `FLUSH_MARK` thick there: along a

@@ -1137,8 +1137,9 @@ fn plates_of_different_thickness_get_no_misalignment_notice() {
 
 /// T202, Q214: square ends touching with a step between them are no groove. The arrow side's mark
 /// lies on each plate's own surface and climbs the step at 45° (its section the two strips, 6 wide
-/// in all, and the triangle the slope adds, step² / 2); no seam under the plates, whose undersides
-/// step too; a notice past level B (0.6 mm on 6 mm plates).
+/// in all, and the triangle the slope adds, step² / 2); the seam under the plates, whose undersides
+/// step the other way, likewise (item 24: it was dropped with no word); a notice past level B
+/// (0.6 mm on 6 mm plates).
 #[test]
 fn square_ends_touching_with_a_step_are_no_groove_their_mark_following_it() {
     for (step, notice) in [(-0.4, false), (0.4, false), (-1.0, true)] {
@@ -1149,14 +1150,21 @@ fn square_ends_touching_with_a_step_are_no_groove_their_mark_following_it() {
         let GrooveRefusal::NoGroove(no) = got else {
             panic!("{step}: not NoGroove: {got:?}");
         };
-        assert!((no.arrow.step - step).abs() < 1e-9 && (no.arrow.thickness - 6.0).abs() < 1e-9 && no.other.is_none(), "{no:?}");
-        let mark = no.mark(&no.arrow, no.arrow.mark_width(), MARK_HEIGHT).unwrap();
-        let volume = mark.volume_at(1e-9).unwrap();
+        assert!((no.arrow.step - step).abs() < 1e-9 && (no.arrow.thickness - 6.0).abs() < 1e-9, "{no:?}");
+        let under = no.other.unwrap_or_else(|| panic!("{step}: no seam under the plates: {no:?}"));
+        assert!((under.step + step).abs() < 1e-9 && (under.at.y + 6.0).abs() < 1e-9, "{under:?}");
         let want = 120.0 * (6.0 * MARK_HEIGHT + step * step / 2.0);
-        assert!((volume - want).abs() <= 1e-6 * want, "{step}: {volume} != {want}");
+        let mark = no.mark(&no.arrow, no.arrow.mark_width(), MARK_HEIGHT).unwrap();
+        let below = no.mark(&under, under.mark_width(), MARK_HEIGHT).unwrap();
+        for m in [&mark, &below] {
+            let volume = m.volume_at(1e-9).unwrap();
+            assert!((volume - want).abs() <= 1e-6 * want, "{step}: {volume} != {want}");
+        }
         let (lo, hi) = bounds(&mark);
         assert!((lo[0] + 3.0).abs() < 1e-6 && (hi[0] - 3.0).abs() < 1e-6, "{step}: {lo:?} {hi:?}");
         assert!((lo[1] - step.min(0.0)).abs() < 1e-6 && (hi[1] - (step.max(0.0) + MARK_HEIGHT)).abs() < 1e-6, "{step}: {lo:?} {hi:?}");
+        let (lo, hi) = bounds(&below);
+        assert!((lo[1] - (step.min(0.0) - 6.0 - MARK_HEIGHT)).abs() < 1e-6 && (hi[1] - (step.max(0.0) - 6.0)).abs() < 1e-6, "{step}: {lo:?} {hi:?}");
         let offset = offset_notes(&no.notes);
         assert_eq!(offset.len(), usize::from(notice), "{step}: {:?}", no.notes);
         if let Some(note) = offset.first() {

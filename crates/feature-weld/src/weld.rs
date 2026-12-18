@@ -98,8 +98,9 @@ const MAX_NUMBER: u32 = 1_000_000;
 pub fn size_keys(weld_type: &str) -> &'static [&'static str] {
     match weld_type {
         "fillet" => &["a", "z", "z1", "z2", "h", "h2", "s"],
-        // t: a floating groove's plate thickness, its depth (it has no plates to read it from)
-        "butt" => &["h", "s", "t"],
+        // t: a floating groove's plate thickness, its depth (it has no plates to read it from);
+        // a, z: an added fillet's throat or legs (`add_fillet`, guide BT08)
+        "butt" => &["h", "s", "t", "a", "z"],
         "edge" => &["w", "h", "c"],
         // (s: a stake weld's depth into the web)
         "seam" => &["w", "l", "s"],
@@ -141,7 +142,8 @@ pub struct WeldSection {
     pub start: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub length: Option<f64>,
-    /// Its start end's and last end's shapes, as the weld's `ends` and `last_end`.
+    /// Its start end's and last end's shapes, each on its own (unlike the weld's `ends`, which
+    /// shapes its last end too where `last_end` is none); none: the weld's start end and last end.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ends: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1219,7 +1221,8 @@ pub fn source_taken<'a>(welds: &'a [WeldRecord], settings: &WeldSettings) -> Opt
 /// (a symbol only).
 pub fn place_taken<'a>(welds: &'a [WeldRecord], settings: &WeldSettings) -> Option<&'a WeldRecord> {
     // each pick by its part and face or edge; a place on it (a spot's, a stud's, a tack's point)
-    // and a pick on no part by where it is too (to 0.001 mm)
+    // and a pick on no part by where it is too (to 0.001 mm); a plug's face too, where the click
+    // says which of the plate's holes (pg-guide-s2 PL16)
     let place = |s: &WeldSettings| -> BTreeSet<String> {
         let at = |p: Option<[f64; 3]>| p.map(|p| format!("{:.3},{:.3},{:.3}", p[0], p[1], p[2])).unwrap_or_default();
         s.picks
@@ -1227,7 +1230,9 @@ pub fn place_taken<'a>(welds: &'a [WeldRecord], settings: &WeldSettings) -> Opti
             .filter(|(group, _)| group.as_str() != "start")
             .flat_map(|(group, picks)| {
                 picks.iter().map(move |p| match (&p.body, p.index) {
-                    (Some(body), Some(index)) if group != "point" && p.point.is_none() => format!("{group}|{body}|{index}|{}", p.edge.is_some()),
+                    (Some(body), Some(index)) if group != "point" && p.point.is_none() && !(group == "hole" && p.edge.is_none()) => {
+                        format!("{group}|{body}|{index}|{}", p.edge.is_some())
+                    }
                     _ => format!("{group}|{:?}|{:?}|{}|{}|{}", p.body, p.index, at(p.point), at(p.edge), at(p.face)),
                 })
             })

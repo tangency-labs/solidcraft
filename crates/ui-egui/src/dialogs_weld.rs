@@ -2015,6 +2015,12 @@ pub(crate) fn built_notices(app: &SolveApp, id: Option<u64>) -> Vec<WeldNotice> 
                     let text = tr!(app, "ui.weld.notice.hole_under_toe", part = part);
                     Some(WeldNotice { kind: NoticeKind::Info, message: "ui.weld.notice.hole_under_toe", text: Some(text), action: None })
                 }
+                "joints_lost" => {
+                    let why = told.words.iter().find(|(n, _)| *n == "why").map(|(_, w)| w.as_str())?;
+                    let count = format!("{:.0}", value("count")?);
+                    let text = tr!(app, "ui.weld.notice.joints_lost", count = &count, why = why);
+                    Some(WeldNotice { kind: NoticeKind::Warn, message: "ui.weld.notice.joints_lost", text: Some(text), action: None })
+                }
                 "concavity_past_standard" => {
                     let source = told.words.iter().find(|(n, _)| *n == "source").map(|(_, w)| w.as_str())?;
                     let (throat, size) = (format!("{:.1}", value("throat")?), format!("{:.1}", value("size")?));

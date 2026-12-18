@@ -125,11 +125,14 @@ pub struct PassLimits {
 /// process: "135-D", "522+15") in ISO 6947 position `position`, from AWS D1.1/D1.1M:2025
 /// Tables 5.1 (111), 5.2 (12x, one electrode), 5.3 (131, 135) and 5.4 (132, 133, 136, 138). With
 /// no position: PB for a fillet, PA for a groove (`fillet`). None for a process the tables do
-/// not cover (TIG, beams, …), a SAW weld out of position (Table 5.2 is flat and horizontal only),
-/// or no process.
+/// not cover (TIG, beams, …) or a SAW weld out of position (Table 5.2 is flat and horizontal only).
+/// No process named (none or blank) is taken as [`DEFAULT_PROCESS`], the one the weld panel gives
+/// a new fillet or groove, so passes are laid by themselves from the size alone (12 Dec) and a
+/// weld made by command lays the passes the same weld made in the panel does.
 #[must_use]
 pub fn pass_limits(process: Option<&str>, position: Option<&str>, fillet: bool) -> Option<PassLimits> {
-    let group = process?.split(['+', '-']).next().unwrap_or("").trim();
+    let named = process.map(str::trim).filter(|p| !p.is_empty());
+    let group = named.unwrap_or(DEFAULT_PROCESS).split(['+', '-']).next().unwrap_or("").trim();
     // ISO 6947 to the tables' positions: 0 flat, 1 horizontal, 2 vertical, 3 overhead. PH/PJ are
     // a pipe's vertical up/down; PK runs round a fixed pipe through every position, so the
     // smallest of the four (overhead) holds.
@@ -149,8 +152,14 @@ pub fn pass_limits(process: Option<&str>, position: Option<&str>, fillet: bool) 
         "132" | "133" | "136" | "138" => (root, 6.0, [12.0, 10.0, 12.0, 8.0], [w16, w25, w25, w25], "AWS D1.1:2025 Table 5.4"),
         _ => return None,
     };
+    // the notice says the process was taken, not named
+    let table = if named.is_some() { table } else { "AWS D1.1:2025 Table 5.3, no process set: 135 taken" };
     Some(PassLimits { root: root[at], fill, fillet: leg[at], width: width[at], table })
 }
+
+/// The process a fillet or groove with none named is laid in passes as (ISO 4063 135, MAG): the
+/// weld panel's default for those types.
+pub const DEFAULT_PROCESS: &str = "135";
 
 /// The layout (passes per layer, root first) for a weld `height` tall across its layers and
 /// `width` wide at its top, a fillet of leg `leg` when `fillet`: none where one pass lays it.
