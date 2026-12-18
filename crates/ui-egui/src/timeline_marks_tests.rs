@@ -79,6 +79,13 @@ fn a_slanted_cut_warning_in_a_sheet_is_translated_in_the_timeline() {
     assert!(!both.contains("is not square"), "{both}");
     assert!(both.contains("`Plate`") && both.contains("`Lid`") && both.ends_with("; a later note"), "{both}");
     assert_eq!(both.matches("steht nicht rechtwinklig").count(), 2, "{both}");
+    // A profile note before and after a slanted one: all three are translated, names kept.
+    let profile =
+        "the profile of Sketch1 bounded by `l1`, `a2` is cut by another curve now; using the 3 pieces inside it (islands inside it stay holes)";
+    let mixed = crate::i18n::tr_diagnostic(&format!("{profile}; {warning}; {profile}"));
+    assert!(!mixed.contains("the profile of") && !mixed.contains("is not square"), "{mixed}");
+    assert!(mixed.contains("`l1`") && mixed.contains("`a2`") && mixed.contains("`Plate`") && mixed.contains("Vent"), "{mixed}");
+    assert_eq!(mixed.matches("steht nicht rechtwinklig").count(), 1, "{mixed}");
 }
 
 #[test]

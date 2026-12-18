@@ -551,18 +551,12 @@ impl LocaleNames for Locale {
             return format!("{before}{message}{after}");
         }
         // A slanted cut in a sheet's flat panel: the engine keeps the English wording.
-        // One cut through several sheets warns once for each, joined with "; ": translate each.
-        if solidcraft_engine::doc::slanted_cut_parts(text).is_some() {
-            let mut out = String::new();
-            let mut rest = text;
-            while let Some((before, body, feature, after)) = solidcraft_engine::doc::slanted_cut_parts(rest) {
-                let (body, feature) = (self.given_name(body), self.given_name(feature));
-                out.push_str(before);
-                out.push_str(&tr!(self, "diagnostic.sheet_slanted_cut", body = &body, feature = &feature));
-                rest = after;
-            }
-            out.push_str(rest);
-            return out;
+        // One cut through several sheets warns once for each, and a feature can carry other notes
+        // too, all joined with "; ": the text on each side is translated the same way.
+        if let Some((before, body, feature, after)) = solidcraft_engine::doc::slanted_cut_parts(text) {
+            let (body, feature) = (self.given_name(body), self.given_name(feature));
+            let message = tr!(self, "diagnostic.sheet_slanted_cut", body = &body, feature = &feature);
+            return format!("{}{message}{}", self.diagnostic(before), self.diagnostic(after));
         }
         // The profile search reuses a close profile when an exact pick is gone. The engine keeps
         // the English wording; this warning is shown in the timeline, so translate it here.
