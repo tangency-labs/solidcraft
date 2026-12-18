@@ -57,9 +57,6 @@ const MOST_CLEAN: usize = 1 << 20;
 /// The clean digests, shared by every kernel that holds the same [`CleanDigests`].
 pub type CleanDigests = Arc<Mutex<HashSet<ContentId>>>;
 
-/// The 3D loop-walk orientations, shared by every kernel that holds the same [`WalkMemo`].
-pub type WalkMemo = Arc<Mutex<HashMap<ContentId, u8>>>;
-
 /// The clean digests a kernel reads and keeps (its own, or a set it shares with other
 /// kernels: [`CheckMemo::share_clean`]), and the digests of the body its check is running on.
 #[derive(Default)]
@@ -68,10 +65,14 @@ pub struct CheckMemo {
     current: Option<Stars>,
     last_clean: [usize; 3],
     update_skips: usize,
-    /// The orientations the 3D walk of a face loop found (upstream's `SmOrientType` codes), by
-    /// the digest of what it reads ([`crate::topology::face::p3`]'s `loop_walk_key`).
-    walks: WalkMemo,
 }
+
+/// Not upstream: the orientations the 3D walk of a face loop found (upstream's `SmOrientType`
+/// codes), by the digest of what it reads ([`crate::topology::face::p3`]'s `loop_walk_key`).
+/// Kept in [`crate::kernel::Caches`]' typed memos, so kernels sharing their memos and beside
+/// workers read the same walks.
+#[derive(Default)]
+struct LoopWalks(HashMap<ContentId, u8>);
 
 impl std::fmt::Debug for CheckMemo {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -99,20 +100,11 @@ impl CheckMemo {
         Arc::clone(&self.clean)
     }
 
-    /// The 3D loop-walk orientations this memo reads and keeps, to hand to another kernel's memo
-    /// ([`CheckMemo::share_walks`]).
+    /// A memo reading and keeping the clean digests in `clean`, with no check running.
     #[must_use]
-    pub fn walk_memo(&self) -> WalkMemo {
-        Arc::clone(&self.walks)
-    }
-
-    /// A memo reading and keeping the clean digests in `clean` and loop walks in `walks`, with
-    /// no check running.
-    #[must_use]
-    pub fn sharing(clean: &CleanDigests, walks: &WalkMemo) -> Self {
+    pub fn sharing(clean: &CleanDigests) -> Self {
         CheckMemo {
             clean: Arc::clone(clean),
-            walks: Arc::clone(walks),
             ..CheckMemo::default()
         }
     }
@@ -122,12 +114,6 @@ impl CheckMemo {
     /// any kernel, so a hit from another kernel's check skips only tests that would pass.
     pub fn share_clean(&mut self, clean: &CleanDigests) {
         self.clean = Arc::clone(clean);
-    }
-
-    /// Reads and keeps the 3D loop-walk orientations in `walks` from now on, a map other kernels
-    /// and beside workers may share.
-    pub fn share_walks(&mut self, walks: &WalkMemo) {
-        self.walks = Arc::clone(walks);
     }
 
     /// How many face, edge and vertex geometry keys the last check found clean at its start.
@@ -396,19 +382,19 @@ const MOST_WALKS: usize = 65_536;
 /// Not upstream: the orientation code the 3D walk of a face loop keyed `key` found before, if
 /// kept.
 pub(crate) fn loop_walk(k: &Kernel, key: ContentId) -> Option<u8> {
-    let walks = Arc::clone(&k.check_memo.borrow().walks);
+    let walks = k.caches.typed_memos.get::<LoopWalks>();
     let guard = walks.lock().unwrap_or_else(PoisonError::into_inner);
-    guard.get(&key).copied()
+    guard.0.get(&key).copied()
 }
 
 /// Not upstream: keeps the orientation code the 3D walk of a face loop keyed `key` found.
 pub(crate) fn keep_loop_walk(k: &Kernel, key: ContentId, found: u8) {
-    let walks = Arc::clone(&k.check_memo.borrow().walks);
+    let walks = k.caches.typed_memos.get::<LoopWalks>();
     let mut guard = walks.lock().unwrap_or_else(PoisonError::into_inner);
-    if guard.len() >= MOST_WALKS {
-        guard.clear();
+    if guard.0.len() >= MOST_WALKS {
+        guard.0.clear();
     }
-    guard.insert(key, found);
+    guard.0.insert(key, found);
 }
 
 /// The geometry key of a face lacking trims: its tolerance key `tolerances` (the full key, see

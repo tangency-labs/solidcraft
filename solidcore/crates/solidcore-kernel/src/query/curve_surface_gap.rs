@@ -3427,7 +3427,8 @@ enum CachedCappedGap {
 }
 
 /// Content-keyed bounded memo for [`curve_face_gap_bound_capped`] and
-/// [`curve_face_gap_bound_within_counted`], shared across kernels via [`crate::kernel::SharedMemos`].
+/// [`curve_face_gap_bound_within_counted`], kept in [`crate::kernel::Caches`]' typed memos and shared across kernels via
+/// [`crate::kernel::SharedMemos`].
 #[derive(Debug, Default)]
 pub(crate) struct CurveFaceGapMemo {
     capped: BTreeMap<crate::geom::content::ContentId, CachedCappedGap>,
@@ -3635,7 +3636,8 @@ pub fn curve_face_gap_bound_capped(
     if let Some(key) = memo_key {
         let hit = k
             .caches
-            .curve_face_gap_memo
+            .typed_memos
+            .get::<CurveFaceGapMemo>()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_capped(key, cap);
@@ -3662,7 +3664,8 @@ pub fn curve_face_gap_bound_capped(
             (_, v) => CachedCappedGap::Exact(v),
         };
         k.caches
-            .curve_face_gap_memo
+            .typed_memos
+            .get::<CurveFaceGapMemo>()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert_capped(key, entry);
@@ -4107,7 +4110,8 @@ pub fn curve_face_gap_bound_within_counted(
     if let Some(key) = memo_key {
         let hit = k
             .caches
-            .curve_face_gap_memo
+            .typed_memos
+            .get::<CurveFaceGapMemo>()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_within(key);
@@ -4128,7 +4132,8 @@ pub fn curve_face_gap_bound_within_counted(
                     if g <= enough && g <= over {
                         if let Some(key) = memo_key {
                             k.caches
-                                .curve_face_gap_memo
+                                .typed_memos
+                                .get::<CurveFaceGapMemo>()
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                                 .insert_within(key, (Some(g), 0));
@@ -4144,7 +4149,8 @@ pub fn curve_face_gap_bound_within_counted(
     let ans = (gap, pieces.get());
     if let Some(key) = memo_key {
         k.caches
-            .curve_face_gap_memo
+            .typed_memos
+            .get::<CurveFaceGapMemo>()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert_within(key, ans);

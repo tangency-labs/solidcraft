@@ -255,8 +255,9 @@ pub(super) fn precompute_faces_readonly(
                 result.vertex_classify = face_vertex_classify_readonly(wk, b, f, face_tol);
             }
         }
-        // Prewarm the shared 3D loop-walk orientation memo (`WalkMemo`) in parallel for faces with
-        // multiple loops so `assert_test_face37` hits the cache serially without repeating walks.
+        // Prewarm the shared 3D loop-walk orientation memo (`geom::check_memo`'s `LoopWalks`) in
+        // parallel for faces with multiple loops so `assert_test_face37` hits the cache serially
+        // without repeating walks.
         if need {
             if let Ok(loops) = fp2::loops(b, f, false, None) {
                 if loops.len() >= 2 {
