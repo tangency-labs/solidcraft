@@ -381,3 +381,40 @@ fn modeled_thread_stage_builds_thread_without_short_warning() {
     assert_eq!(reply["warning"], Value::Null, "{reply}");
     assert!(!s.model.state().modelled_threads.is_empty(), "expected modelled threads on BaseBlock");
 }
+
+/// The stack's three bodies drilled with the same Ø5 bore, the block's an M6 tapped hole (its tap
+/// drill is Ø5 too, as the first test asserts), so that the bores above it are exactly the size of
+/// the one that takes the thread.
+fn same_size_bores(modeled: bool) -> Session {
+    let mut s = stack(0.0, 0.0);
+    let tapped = json!({"body": "BaseBlock", "thread": "M6", "depth": 12, "modeled": modeled});
+    let reply = run(
+        &mut s,
+        "solid.hole_series",
+        json!({"sketch": "Pts", "stages": [{"body": "TopPlate", "diameter": 5}, {"body": "MidSpacer", "diameter": 5}, tapped]}),
+    );
+    assert_eq!(reply["warning"], Value::Null, "{reply}");
+    close(volume(&s, "TopPlate"), 7200.0 - 2.0 * PI * 6.25 * 6.0, "TopPlate");
+    close(volume(&s, "MidSpacer"), 9600.0 - 2.0 * PI * 6.25 * 8.0, "MidSpacer");
+    s
+}
+
+#[test]
+fn the_cosmetic_thread_is_on_the_tapped_body_not_on_a_neighbours_bore_of_the_same_size() {
+    let s = same_size_bores(false);
+    close(volume(&s, "BaseBlock"), 24000.0 - 2.0 * PI * 6.25 * 12.0, "BaseBlock");
+    let state = s.model.state();
+    assert!(!state.threads.is_empty(), "the tapped hole has its thread");
+    let bodies: Vec<&str> = state.threads.iter().map(|t| t.body.as_str()).collect();
+    assert!(bodies.iter().all(|b| *b == "BaseBlock"), "{bodies:?}: only the tapped body has a thread, TopPlate's and MidSpacer's bores have none");
+    assert!(state.threads.iter().all(|t| t.designation.contains("M6")), "{:?}", state.threads.iter().map(|t| &t.designation).collect::<Vec<_>>());
+}
+
+#[test]
+fn the_modelled_thread_is_cut_into_the_tapped_body_and_the_neighbours_bores_keep_their_size() {
+    let s = same_size_bores(true);
+    let state = s.model.state();
+    let bodies: Vec<&str> = state.modelled_threads.values().flatten().map(|t| t.body.as_str()).collect();
+    assert!(!bodies.is_empty(), "the modelled thread is recorded");
+    assert!(bodies.iter().all(|b| *b == "BaseBlock"), "{bodies:?}");
+}

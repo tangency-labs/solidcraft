@@ -181,27 +181,36 @@ fn round_hole(shown: &ModelState, pick: &crate::HoleSeriesFace, n: usize) -> Res
     }))
 }
 
+/// The refusal for a body the kernel could not read where an axis meets it: the stage (or the
+/// series) fails with it, as a read that failed is never taken for a miss or for a start point.
+fn unread(who: &str, at: Vec3, error: kernel::KernelError) -> DocError {
+    DocError::Invalid(format!("{who}: the body could not be read where the axis through ({:.3}, {:.3}, {:.3}) meets it: {error}", at.x, at.y, at.z))
+}
+
 /// The way the series drills along an axis through `at`, `axis` or its opposite: towards the
 /// stage bodies, the way more of them lie ahead of `at`, and the nearest when as many lie each way.
-fn series_dir(bodies: &[&ModelBody], at: Vec3, axis: Vec3) -> Vec3 {
-    let score = |d: Vec3| -> (usize, f64) {
+/// A body the kernel cannot read there is the error, not "no body that way".
+fn series_dir(bodies: &[&ModelBody], at: Vec3, axis: Vec3) -> Result<Vec3> {
+    let score = |d: Vec3| -> Result<(usize, f64)> {
         let mut met = 0;
         let mut nearest = f64::INFINITY;
         for b in bodies {
-            if matches!(b.body.classify_point(at), Ok(kernel::PointClass::OnBoundary))
-                && b.body.material_sides_at(at, d).is_ok_and(|sides| sides.positive)
+            let who = format!("`{}`", b.name);
+            let read = |e| unread(&who, at, e);
+            if matches!(b.body.classify_point(at).map_err(read)?, kernel::PointClass::OnBoundary)
+                && b.body.material_sides_at(at, d).map_err(read)?.positive
             {
                 met += 1;
                 nearest = 0.0;
-            } else if let Ok(Some(hit)) = b.body.fire_ray(at, d) {
+            } else if let Some(hit) = b.body.fire_ray(at, d).map_err(read)? {
                 met += 1;
                 nearest = nearest.min(hit.depth);
             }
         }
-        (met, nearest)
+        Ok((met, nearest))
     };
-    let (ahead, behind) = (score(axis), score(-axis));
-    if behind.0 > ahead.0 || (behind.0 == ahead.0 && behind.1 < ahead.1) { -axis } else { axis }
+    let (ahead, behind) = (score(axis)?, score(-axis)?);
+    Ok(if behind.0 > ahead.0 || (behind.0 == ahead.0 && behind.1 < ahead.1) { -axis } else { axis })
 }
 
 /// The axes of the round holes picked, each once however many of its faces are picked.
@@ -221,33 +230,32 @@ fn face_axes(shown: &ModelState, faces: &[crate::HoleSeriesFace], flip: bool, st
             found.push((at, axis, i));
         }
     }
-    Ok(found
-        .into_iter()
-        .map(|(at, axis, i)| {
-            let dir = series_dir(&bodies, at, axis);
-            Axis { at, dir: if flip { -dir } else { dir }, role: format!("hole{i}") }
-        })
-        .collect())
+    let mut axes = Vec::with_capacity(found.len());
+    for (at, axis, i) in found {
+        let dir = series_dir(&bodies, at, axis)?;
+        axes.push(Axis { at, dir: if flip { -dir } else { dir }, role: format!("hole{i}") });
+    }
+    Ok(axes)
 }
 
 /// Where the axis through `at` along `dir` enters `body`: where it already lies on an entering
 /// face, back against `dir` to the surface when it is inside the body, or on along `dir` to the
-/// face it meets from outside (or past a leaving face). `None` where the axis meets the body
-/// nowhere ahead.
-fn entry_point(body: &Body, at: Vec3, dir: Vec3) -> Option<Vec3> {
-    match body.classify_point(at) {
-        Ok(kernel::PointClass::OnBoundary) => {
-            if body.material_sides_at(at, dir).is_ok_and(|sides| sides.positive) {
+/// face it meets from outside (or past a leaving face). `Ok(None)` where a ray that was read finds
+/// the axis meeting the body nowhere ahead (a real miss); `Err` where the kernel could not read
+/// the body there, which is never a miss and never `at` taken as the start.
+fn entry_point(body: &Body, at: Vec3, dir: Vec3) -> std::result::Result<Option<Vec3>, kernel::KernelError> {
+    Ok(match body.classify_point(at)? {
+        kernel::PointClass::OnBoundary => {
+            if body.material_sides_at(at, dir)?.positive {
                 Some(at)
             } else {
                 let step = (body.size() * 1e-5).max(body.tolerance() * 4.0).max(1e-5);
-                body.fire_ray(at + dir * step, dir).ok().flatten().map(|hit| hit.point)
+                body.fire_ray(at + dir * step, dir)?.map(|hit| hit.point)
             }
         }
-        Ok(kernel::PointClass::Inside) => Some(body.fire_ray(at, -dir).ok().flatten().map_or(at, |hit| hit.point)),
-        Ok(kernel::PointClass::Outside) => body.fire_ray(at, dir).ok().flatten().map(|hit| hit.point),
-        Err(_) => None,
-    }
+        kernel::PointClass::Inside => body.fire_ray(at, -dir)?.map(|hit| hit.point),
+        kernel::PointClass::Outside => body.fire_ray(at, dir)?.map(|hit| hit.point),
+    })
 }
 
 /// Every stage's tools, built on a model of its body alone: the other bodies of the stack, touching
@@ -272,7 +280,8 @@ fn plan_stages(
         let bore = tapped_bore(doc, vals, &stage_feature(f, stage), &diameter);
         let mut plan = StagePlan { tools: Vec::new(), entries: Vec::new(), missed: 0 };
         for axis in axes {
-            let Some(entry) = entry_point(&mb.body, axis.at, axis.dir) else {
+            let found = entry_point(&mb.body, axis.at, axis.dir).map_err(|e| unread(&format!("stage {} ({name})", k + 1), axis.at, e))?;
+            let Some(entry) = found else {
                 plan.missed += 1;
                 continue;
             };
@@ -418,4 +427,44 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         warn_short_thread(warning, short.get());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn block() -> Body {
+        solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap()
+    }
+
+    fn at_z(found: Option<Vec3>, z: f64) {
+        let hit = found.expect("the axis meets the body");
+        assert!((hit.z - z).abs() < 1e-6, "{hit:?} is not at z {z}");
+    }
+
+    /// A ray that was read and finds nothing is a miss; a body the kernel cannot read at the
+    /// point is an error, whichever side of the body the axis starts on.
+    #[test]
+    fn a_read_that_fails_is_an_error_and_only_a_ray_that_finds_nothing_is_a_miss() {
+        let body = block();
+        // From outside, down onto the top face; from inside, back out through it.
+        at_z(entry_point(&body, Vec3::new(5.0, 5.0, 20.0), -Vec3::Z).unwrap(), 10.0);
+        at_z(entry_point(&body, Vec3::new(5.0, 5.0, 5.0), -Vec3::Z).unwrap(), 10.0);
+        // Away from the body: a real miss.
+        assert_eq!(entry_point(&body, Vec3::new(5.0, 5.0, 20.0), Vec3::Z).unwrap(), None);
+        // A point the kernel refuses to classify is no miss, and no start.
+        let unreadable = Vec3::new(f64::NAN, 5.0, 20.0);
+        assert!(entry_point(&body, unreadable, -Vec3::Z).is_err());
+    }
+
+    #[test]
+    fn a_series_direction_that_cannot_be_read_is_an_error_not_no_body_that_way() {
+        let plate = ModelBody::new("Plate".into(), block(), 1);
+        let dir = series_dir(&[&plate], Vec3::new(5.0, 5.0, 20.0), Vec3::Z).unwrap();
+        assert!(dir.z < 0.0, "the body lies below: {dir:?}");
+        let Err(DocError::Invalid(words)) = series_dir(&[&plate], Vec3::new(f64::NAN, 5.0, 20.0), Vec3::Z) else {
+            panic!("an unreadable point must be refused")
+        };
+        assert!(words.contains("`Plate`") && words.contains("could not be read"), "{words}");
+    }
 }
