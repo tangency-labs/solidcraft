@@ -1173,6 +1173,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
         | FeatureKind::DeleteFace { .. }
         | FeatureKind::BoundingSolid { .. }
         | FeatureKind::FrameGusset { .. }
+        | FeatureKind::FrameJointPlate { .. }
         | FeatureKind::FrameEndCap { .. }
         | FeatureKind::FrameEndPlate { .. }
         | FeatureKind::FramePlate { .. }

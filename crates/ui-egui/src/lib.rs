@@ -414,6 +414,7 @@ mod render_ui;
 pub mod render_workspace;
 pub mod resume_ui;
 mod review_pins;
+pub mod revision_dialog;
 #[cfg(test)]
 mod revolve_edit_tests;
 #[cfg(test)]
@@ -1263,6 +1264,8 @@ pub struct SolveApp {
     /// An STL or OBJ file waiting for the unit its coordinates are in (`mesh_units`).
     pub mesh_units: Option<mesh_units::Ask>,
     /// A STEP, IGES, FreeCAD, Rhino or glTF file waiting for its import options (`import_options`).
+    /// Add Drawing Revision's window, while it is open.
+    pub revision_dialog: Option<revision_dialog::AddRevision>,
     pub import_options: Option<import_options::Ask>,
     /// Files waiting for the current import dialog, in the order they were received.
     pub(crate) import_options_waiting: std::collections::VecDeque<import_options::Prompt>,
@@ -1716,6 +1719,7 @@ impl SolveApp {
             recovery_discard_all: false,
             quick_measure: Default::default(),
             mesh_units: None,
+            revision_dialog: None,
             import_options: None,
             import_options_waiting: Default::default(),
             insert_design_options: None,
@@ -4056,6 +4060,11 @@ impl SolveApp {
             } else {
                 design_properties::open(self);
             }
+            return;
+        }
+        // Form mode: a tool that would change the design waits until the Form is finished.
+        if forms_prototype::waits_for_form(self, id) {
+            self.restore_command_tab();
             return;
         }
         if id == "sketch.inspect" {
@@ -6536,6 +6545,7 @@ impl SolveApp {
         // A file's import options are asked on Home too, where Open and Import start.
         import_options::show(self, ui.ctx());
         insert_design_options::show(self, ui.ctx());
+        revision_dialog::show(self, ui.ctx());
         parts_gallery::show(self, ui.ctx());
         open_meshing::show(self, ui.ctx());
         documents::prompt(self, ui.ctx());
@@ -6548,21 +6558,6 @@ impl SolveApp {
         // Settings › AI's Add agent dialog: Settings opens over Home too (#3483).
         if agent_chat::shown(self) {
             agent_chat::settings::dialog(self, ui.ctx());
-        }
-        if environment::own_view(self).is_some() {
-            // Form mode: its contextual tab in the header, then its own view and panel below.
-            panel_runtime::hide_app_host(self);
-            dim_view::set_model_drawn(Vec::new());
-            self.shell.cards.clear();
-            if !self.embedded {
-                toolbar::toolbar(self, ui);
-            }
-            ui_kit::Container::new(ui.ctx(), ui_kit::Surface::Viewport).central().show(ui, |ui| forms_prototype::show(self, ui));
-            toolbar::command_search(self, ui.ctx());
-            messages::show(self, ui.ctx());
-            prefs::show(self, ui.ctx());
-            shortcut_box::show(self, ui.ctx());
-            return;
         }
         if self.home.open {
             let workspace = ui.available_rect_before_wrap();
@@ -6704,6 +6699,11 @@ impl SolveApp {
             // The model view is not drawn, so no shown dimension can be double-clicked.
             dim_view::set_model_drawn(Vec::new());
             render_workspace::show(self, ui);
+        } else if self.session.forms_prototype.is_some() {
+            // Form mode draws the cage with the design around it in the main view, with the
+            // ribbon, browser and timeline as they are in a sketch.
+            dim_view::set_model_drawn(Vec::new());
+            forms_prototype::show(self, ui);
         } else {
             viewport::show(self, ui);
         }
