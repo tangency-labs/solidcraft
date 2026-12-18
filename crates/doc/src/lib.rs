@@ -125,6 +125,7 @@ pub use profile_refs::profile_fallback_notes;
 pub use profile_refs::profile_selection_indices;
 pub use profile_refs::profile_selection_indices_lenient;
 pub use profile_refs::{capture_profile_selection, picked_sides};
+pub use profile_refs::{default_profile_selection, material_profiles};
 pub mod plastic;
 mod plugin_screen;
 pub use plugin_screen::PluginScreen;
