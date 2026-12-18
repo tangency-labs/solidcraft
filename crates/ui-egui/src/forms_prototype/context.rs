@@ -31,6 +31,11 @@ pub(super) struct State {
     ready: Option<u64>,
     pending: Option<Pending>,
     pub entries: Vec<Entry>,
+    /// The edited Form's bodies as the features after it leave them (a join, a fillet), drawn
+    /// as edges only: a ghost of the result, never picked and never hiding the cage.
+    pub ghosts: Vec<Arc<Mesh>>,
+    /// The ghosts being built beside the context, for the context key they were asked for.
+    ghost_job: Option<(u64, std::sync::mpsc::Receiver<Vec<Arc<Mesh>>>)>,
     pub error: Option<String>,
     pub version: u64,
 }
@@ -97,6 +102,33 @@ fn browser_simple_body(body: &doc::kernel::Body) -> bool {
                 }))
         })
         && record.edges.iter().all(|edge| edge.nurbs.is_none() && matches!(edge.curve, Curve::Line { .. }))
+}
+
+/// Ghosts: when later features changed what the edited Form made (a join, a fillet), its bodies
+/// as they end up, so the edit can be judged against the finished part.
+/// The browser builds the context on the window's thread and shows no ghosts.
+#[cfg(not(target_arch = "wasm32"))]
+fn ghosts(session: &Session) -> Result<Vec<Arc<Mesh>>, String> {
+    let mut ghosts = Vec::new();
+    if let Some(edited) = session.forms_prototype.as_ref().and_then(|f| f.editing_feature)
+        && let Some(result) = session.model.result(edited)
+        && !Arc::ptr_eq(&result.state, &session.model.state())
+    {
+        let mut document = session.doc.as_ref().clone();
+        for occurrence in &mut document.occurrences {
+            if let Some(transform) = session.pending_moves.get(&occurrence.id) {
+                occurrence.transform = *transform;
+            }
+        }
+        // Every finished body holding a face the Form made, found by where its faces came from
+        // (the trace a face's double-click follows), not by name: a Form joined as a tool into
+        // another body, or split in two, is still ghosted whole.
+        let finished = doc::world_state(&document, &session.model.state()).map_err(|e| e.to_string())?;
+        for body in finished.bodies.iter().filter(|b| super::made_by(b, edited) && session.body_visible(&b.name)) {
+            ghosts.push(context_mesh(body)?);
+        }
+    }
+    Ok(ghosts)
 }
 
 fn build(session: Session, other: Option<u64>, tolerance: f64, matching: bool) -> Result<Vec<Entry>, String> {
@@ -263,9 +295,23 @@ pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         state._parts = app.session.forms_prototype.iter().flat_map(|f| f.parts.values().map(|p| p.definition.clone())).collect();
         state.desired = Some(requested);
         state.entries.clear();
+        state.ghosts.clear();
         state.error = None;
         state.ready = None;
         state.version = state.version.wrapping_add(1);
+    }
+    if let Some((key, job)) = &state.ghost_job {
+        match job.try_recv() {
+            Ok(ghosts) => {
+                if *key == requested {
+                    state.ghosts = ghosts;
+                    state.version = state.version.wrapping_add(1);
+                }
+                state.ghost_job = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => state.ghost_job = None,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
     }
     if let Some(pending) = &state.pending {
         let result = match pending.done.try_recv() {
@@ -307,8 +353,12 @@ pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let (tx, rx) = std::sync::mpsc::channel();
+        let (ghost_tx, ghost_rx) = std::sync::mpsc::channel();
+        state.ghost_job = Some((requested, ghost_rx));
         let wake = ctx.clone();
         match std::thread::Builder::new().name("form-context-preview".into()).spawn(move || {
+            // A ghost that can't be built is left out: the context still shows.
+            let _ = ghost_tx.send(ghosts(&session).unwrap_or_default());
             let _ = tx.send(build(session, other, tolerance, matching));
             wake.request_repaint();
         }) {
@@ -360,6 +410,16 @@ pub(super) fn occludes(app: &SolveApp, origin: Vec3, direction: Vec3, depth: f64
 
 pub(super) fn append(app: &SolveApp, scene: &mut GpuScene) {
     let tokens = Tokens::get();
+    let ghost = scene.color(tokens.text_dim.to_array());
+    for mesh in &app.forms_prototype.context.ghosts {
+        for (i, curve) in mesh.edges.iter().enumerate() {
+            if mesh.edge_visible(i) {
+                for pair in curve.windows(2) {
+                    scene.line(pair[0].to_f32(), pair[1].to_f32(), ghost, 1.0, false);
+                }
+            }
+        }
+    }
     let edge = scene.color(tokens.body_edge.to_array());
     for entry in render_entries(app) {
         let color = scene.color(entry.display_color(&tokens).to_array());
@@ -381,7 +441,13 @@ pub(super) fn append(app: &SolveApp, scene: &mut GpuScene) {
     }
 }
 pub(super) fn inspect(app: &SolveApp) -> serde_json::Value {
-    json!({"bodies":app.forms_prototype.context.entries.len(),"busy":busy(app),"ready":complete(app),"error":app.forms_prototype.context.error})
+    let mut ghost_bounds = solidcraft_engine::geom::Aabb3::EMPTY;
+    for p in app.forms_prototype.context.ghosts.iter().flat_map(|mesh| mesh.positions.iter()) {
+        ghost_bounds.add(*p);
+    }
+    let ghost_bounds = (!ghost_bounds.is_empty())
+        .then_some([[ghost_bounds.min.x, ghost_bounds.min.y, ghost_bounds.min.z], [ghost_bounds.max.x, ghost_bounds.max.y, ghost_bounds.max.z]]);
+    json!({"bodies":app.forms_prototype.context.entries.len(),"ghosts":app.forms_prototype.context.ghosts.len(),"ghost_bounds":ghost_bounds,"busy":busy(app),"ready":complete(app),"error":app.forms_prototype.context.error})
 }
 
 #[cfg(test)]
