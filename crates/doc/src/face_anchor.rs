@@ -224,9 +224,9 @@ impl Document {
     ///
     /// One copy for all the sources reads what a copy of its own, taken after the sources before
     /// it, read. A renewal writes only face attachments: the anchors inside the features' kinds
-    /// (`PlaneRef::Face { anchor }`, their target, coordinates and axis) and the canvases' planes, the configured face
-    /// appearances, the print faces and the face appearances (the design's and those its links
-    /// inherit). The copy is read, through [`Document::configuration_face_indices`],
+    /// (`PlaneRef::Face { anchor }`, their target, coordinates and axis) and the canvases'
+    /// planes, the configured face appearances, the print faces and the face appearances (the
+    /// design's and those its links inherit). The copy is read, through [`Document::configuration_face_indices`],
     /// [`Document::configuration_face_certificate`] and `anchor_canonical_plane` (whose anchor is
     /// the design's own, never the copy's), only for: the features' ids, names, components,
     /// `suppressed` and kinds apart from their face anchors (which kind made a face, an extrude's

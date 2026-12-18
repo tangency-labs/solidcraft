@@ -5277,10 +5277,10 @@ fn attach_design_images(s: &Session, doc: &mut Document, comp: u64, on_faces: &I
 /// Update Links reads the design: the ones the design gained are added ([`add_design_images`]) and
 /// the ones it no longer has are taken away. One that shows another picture now is the design's
 /// image again, name and place included, and stays hidden or locked as it is here: a design made
-/// again by a script can give a new image the id an old one had. Only the images this link brought go with it
-/// ([`DesignLink::canvases`]), and only while they are still the component's, so a canvas added
-/// to the component by hand stays; a link that records none leaves every canvas as it is. Returns
-/// whether the component's images changed, with what could not be carried as it is.
+/// again by a script can give a new image the id an old one had. Only the images this link brought
+/// go with it ([`DesignLink::canvases`]), and only while they are still the component's, so a
+/// canvas added to the component by hand stays; a link that records none leaves every canvas as it
+/// is. Returns whether the component's images changed, with what could not be carried as it is.
 fn reconcile_design_images(s: &mut Session, comp: u64, component: &str, images: LinkedImages) -> Result<(bool, Vec<String>)> {
     let (images, warnings) = images;
     let Some(brought) = s.doc.links.get(&comp).and_then(|link| link.canvases.clone()) else {
