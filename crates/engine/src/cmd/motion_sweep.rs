@@ -667,8 +667,8 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
         }
         Ok(Some((lo.0, lo.1, Some("bisections"))))
     };
-    // The clear samples kept for it: the earliest (with the start) and the latest, only while a
-    // pair with a curved face touches at the start.
+    // Keep the earliest and latest reached poses for the exact onset search, only
+    // while a pair with a curved face touches at the start.
     // (`rest_depth` has one depth per pair of bodies; `pair_count` counts pairs of parts.)
     let keep_steps = (0..rest_depth.len()).any(|i| resting.pair_chord(i) > 0.0);
     let mut early: Vec<(Arc<Document>, f64)> = vec![(t.doc.clone(), from)];
@@ -686,6 +686,8 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
     // Where the exact search moved the stop to (`exact_onset`).
     let mut refined_to: Option<f64> = None;
     let mut refinement_undecided = false;
+    let mut coarse_undecided = None;
+    let depth_undecided = |e: &EngineError| matches!(e, EngineError::BadParams { msg, .. } if msg == CONTACT_DEPTH_UNDECIDED);
     // The sweep's direction: an earlier value is one `sign` puts lower.
     let sign = (to - from).signum();
     let budget_stop = |v: f64| Some((v, Stop::Other(Why::Budget)));
@@ -702,16 +704,26 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
             }
             let r = drive_to(&mut t, target)?;
             let v = reached(&t);
-            let Some(found) = within(contact(&t, &mut work, &geometry), &mut ran)? else {
-                stop = budget_stop(lo_v);
-                t.doc = lo_doc.clone();
-                break 'sweep;
+            let probe = contact(&t, &mut work, &geometry);
+            let found = if probe.as_ref().is_err_and(depth_undecided) {
+                // Look for a proved stop farther along the sweep. Keep the last
+                // clear placement so an unresolved step never advances the stop.
+                coarse_undecided.get_or_insert(v);
+                None
+            } else {
+                let Some(found) = within(probe, &mut ran)? else {
+                    stop = budget_stop(lo_v);
+                    t.doc = lo_doc.clone();
+                    break 'sweep;
+                };
+                found
             };
             if let Some((mut hit, mut resting_pair)) = found {
                 // Halve the bracket from the last clear value until no part moves more than
                 // `refine` across it; each try is driven from the clear side, so loops keep their
                 // branch. A budget running out here leaves the contact found, less refined.
-                let (mut hi_doc, mut hi_v) = (t.doc.clone(), v);
+                let coarse_end = (t.doc.clone(), v);
+                let (mut hi_doc, mut hi_v) = coarse_end.clone();
                 for _ in 0..MAX_BISECTIONS {
                     if geometry.travel(&lo_doc, &hi_doc)? <= refine {
                         break;
@@ -724,8 +736,9 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
                     t.doc = lo_doc.clone();
                     drive_to(&mut t, mid)?;
                     let probe = contact(&t, &mut work, &geometry);
-                    if matches!(&probe, Err(EngineError::BadParams { msg, .. }) if msg == CONTACT_DEPTH_UNDECIDED) {
-                        // The midpoint cannot replace either end of the bracket.
+                    let past_unchecked = matches!(&probe, Ok(None)) && coarse_undecided.is_some_and(|first| (mid - first) * sign >= 0.0);
+                    if probe.as_ref().is_err_and(depth_undecided) || past_unchecked {
+                        // This midpoint cannot certify a tighter bracket.
                         // Report the contact we proved, with refinement incomplete.
                         ran = Some("bisections");
                         refinement_undecided = true;
@@ -752,10 +765,14 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
                 let mut onset: Option<(usize, Onset)> = None;
                 exact_failed.set(None);
                 let mut cut_by_time = false;
-                if lo_v != from && keep_steps {
-                    let (placements, gap) = reached_steps(&early, &late, let_go, (lo_doc.clone(), lo_v));
+                if keep_steps && (lo_v != from || coarse_undecided.is_some()) {
+                    // Across unresolved samples the upper end is the first
+                    // placement we can use to look for an earlier volume onset.
+                    let end = if coarse_undecided.is_some() { coarse_end } else { (lo_doc.clone(), lo_v) };
+                    let end_doc = end.0.clone();
+                    let (placements, gap) = reached_steps(&early, &late, let_go, end);
                     let start = placements.first().map(|(doc, _)| doc.clone());
-                    let moved = |j: usize| start.as_ref().is_none_or(|start| resting.pair_moved(j, start, &lo_doc));
+                    let moved = |j: usize| start.as_ref().is_none_or(|start| resting.pair_moved(j, start, &end_doc));
                     let candidates: Vec<usize> = resting_pair
                         .into_iter()
                         .chain((0..rest_depth.len()).filter(|&j| Some(j) != resting_pair && moved(j)))
@@ -809,7 +826,7 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
             }
             // (The drive on toward `to` past a limit stays where the last sample was.) Clear
             // here, so a budget running out measuring its gaps stops the sweep here.
-            if (v - lo_v).abs() > 1e-12 && within(record(&t, v, &mut work, &geometry), &mut ran)?.is_none() {
+            if coarse_undecided.is_none() && (v - lo_v).abs() > 1e-12 && within(record(&t, v, &mut work, &geometry), &mut ran)?.is_none() {
                 stop = budget_stop(v);
                 break 'sweep;
             }
@@ -821,16 +838,18 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
                 stop = Some((v, Stop::Other(Why::Limit)));
                 break 'sweep;
             }
-            (lo_doc, lo_v) = (t.doc.clone(), v);
+            if coarse_undecided.is_none() {
+                (lo_doc, lo_v) = (t.doc.clone(), v);
+            }
             if keep_steps {
                 if early.len() < KEPT_STEPS / 2 {
-                    early.push((lo_doc.clone(), lo_v));
+                    early.push((t.doc.clone(), v));
                 } else {
                     if late.len() >= KEPT_STEPS / 2 {
                         let _ = late.pop_front();
                         let_go = true;
                     }
-                    late.push_back((lo_doc.clone(), lo_v));
+                    late.push_back((t.doc.clone(), v));
                 }
             }
         }
@@ -893,6 +912,14 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
         } else if ran.is_none() {
             ran = cut_short(cut_by_time);
         }
+    }
+    if coarse_undecided.is_some() && !matches!(stop, Some((_, Stop::Contact { .. }))) {
+        if ran.is_none() {
+            return Err(bad(cmd, CONTACT_DEPTH_UNDECIDED));
+        }
+        // A work cap leaves the applied pose at the last clear sample.
+        stop = budget_stop(lo_v);
+        t.doc = lo_doc;
     }
     // Samples the meshes found clear past where the exact volume stops it are not clear.
     if let Some(end) = refined_to.map(shown) {
