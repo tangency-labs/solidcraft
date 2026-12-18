@@ -4838,9 +4838,14 @@ impl FilletBrep {
                     }
                 }
                 if !ivl.contains_value(edgeuse_parameter2, 0.) {
-                    self.fillet_vertex_mut(v)?
-                        .set_status(FilStatus::SolverNotConverge);
-                    return Ok(());
+                    return Err(Failure::new(
+                        OP,
+                        BlendFailure::OutsideDomain(
+                            "grid contact lies beyond the continuation edge",
+                        ),
+                    )
+                    .at(EntityRef::Edge(e))
+                    .into_error());
                 }
                 set_vertex_point(self.brep_mut(), v, contact)?;
                 let on_neighbour = eu1::radial(target, side_eu2)?

@@ -979,7 +979,9 @@ impl FilletSession<'_> {
             return Ok(());
         }
         let tolerance = self.net_tolerance(k);
-        NetScope::within_mut(k, tolerance, |k| self.do_fillet_within(k))
+        NetScope::within_mut(k, tolerance, |k| self.do_fillet_within(k))?;
+        self.grid_zones = super::tangent_rollover::GridZones::default();
+        Ok(())
     }
 
     /// The tolerance the fillet is built to, the target's approximation tolerance
@@ -1070,7 +1072,9 @@ impl FilletSession<'_> {
         NetScope::within_mut(k, tolerance, |k| {
             let (status, split_and_logged) = self.filleting_split_and_logged(k, error_out);
             status.and(split_and_logged)
-        })
+        })?;
+        self.grid_zones = super::tangent_rollover::GridZones::default();
+        Ok(())
     }
 
     /// The filleting's status, then the split at the radius law's corners and the blend
