@@ -109,6 +109,8 @@ pub enum RunOutSection {
         start: f64,
         /// The arc's turn.
         sweep: f64,
+        /// The arc's end, where the first line starts.
+        end: [f64; 2],
         /// The points the loop runs through after the arc's end, in order; the last joins the
         /// arc's start.
         then: [[f64; 2]; 5],
@@ -827,6 +829,7 @@ fn past_narrow_side(
         radius: r,
         start,
         sweep,
+        end,
         then,
         lines,
     };
@@ -861,6 +864,7 @@ fn reversed(section: RunOutSection) -> RunOutSection {
         radius,
         start,
         sweep,
+        end,
         then,
         lines,
     } = section
@@ -868,11 +872,12 @@ fn reversed(section: RunOutSection) -> RunOutSection {
         return section;
     };
     // the loop's points in order: the arc's start, its end (where the first line starts), then
-    // the lines' points; run backwards the arc starts at the last line's start
-    let end = [
-        centre[0] + radius * det::cos(start + sweep),
-        centre[1] + radius * det::sin(start + sweep),
-    ];
+    // the lines' points, the last the arc's start again; run backwards the arc runs from its end
+    // to its start, and the lines from there back through the points to its end
+    let arc_start = then.get(lines.wrapping_sub(1)).copied().unwrap_or([
+        centre[0] + radius * det::cos(start),
+        centre[1] + radius * det::sin(start),
+    ]);
     let mut pts = vec![end];
     pts.extend(then.iter().take(lines).copied());
     // pts: end, p1, ..., pn (= the arc's start); backwards: arc from end to start, then the
@@ -890,6 +895,7 @@ fn reversed(section: RunOutSection) -> RunOutSection {
         radius,
         start: start + sweep,
         sweep: -sweep,
+        end: arc_start,
         then: back,
         lines: n,
     }

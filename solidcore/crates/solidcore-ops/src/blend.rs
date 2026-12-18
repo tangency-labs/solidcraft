@@ -7189,20 +7189,17 @@ impl Prism {
                 radius,
                 start,
                 sweep,
+                end,
                 then,
                 lines,
             } => {
-                let arc_end = [
-                    centre[0] + radius * solidcore::math::det::cos(start + sweep),
-                    centre[1] + radius * solidcore::math::det::sin(start + sweep),
-                ];
                 let mut segs = vec![Seg2::Arc {
                     center: v2(centre),
                     radius,
                     start,
                     sweep,
                 }];
-                let mut from = arc_end;
+                let mut from = end;
                 for &p in then.iter().take(lines) {
                     segs.push(Seg2::Line {
                         a: v2(from),
