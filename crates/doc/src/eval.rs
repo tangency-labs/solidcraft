@@ -4413,6 +4413,17 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // beside (#31196) rebuild once, so a design that comes out differently says so.
         "sheet-return-gap-31196".hash(&mut h);
     }
+    if matches!(
+        f.kind,
+        FeatureKind::SheetFlange { corner_relief_shape: Some(_), .. }
+            | FeatureKind::SheetFlange { corner_relief: Some(_), .. }
+            | FeatureKind::SheetFlange { bend_relief_shape: Some(_), .. }
+    ) {
+        // Saved flanges with their own corner or bend relief, predating the reliefs kept on the
+        // bends they made (#34190), rebuild once: their saved sheets keep the reliefs in lists
+        // this build no longer reads.
+        "sheet-reliefs-on-bends-34190".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::TabSlot { .. } | FeatureKind::FrameEndPlate { mating: Some(_), .. }) {
         // Saved tabs and slots, and end plates with a Mating Surface, predating a face that stands
         // in a closed cavity facing the cavity (#32517) rebuild once: a plate standing on such a

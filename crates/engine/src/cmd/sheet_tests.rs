@@ -15012,3 +15012,38 @@ fn a_saved_scale_of_a_perforated_sheet_opens_with_its_holes_scaled() {
     let got = volume(&mut s);
     assert!(rel(got, want) < 1e-9, "opened: {got}, not {want}");
 }
+
+/// `sheet-own-reliefs-0.66.0.sc`, saved by 0.66.0: an L-shaped plate with `Wall` on its long
+/// edge, `Side` on its short edge and the wall's end with its own round corner relief (4 mm), and
+/// `Lip` set back 10 mm from both ends of the inner edge with its own obround bend relief. 0.66.0
+/// kept the two in lists beside the sheet, by joint. Opened, as saved and with its results at
+/// this build's numbers (where only the salt rebuilds it), each bend keeps what its feature asked
+/// for (`Side`'s two bends the round relief, `Lip`'s bend the obround one), the body stays
+/// 23593.296 mm³, and nothing is said.
+#[test]
+fn flanges_saved_by_0_66_0_keep_their_own_reliefs_on_their_bends() {
+    use solidcraft_feature_sheet_metal::{BendReliefShape, CornerRelief, JointKind};
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-own-reliefs-0.66.0.sc");
+    let dir = tempfile::tempdir().unwrap();
+    for file in [path.clone(), crate::tests::retagged(&path, dir.path())] {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": file.to_string_lossy()}));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(!said.contains("came out differently") && !said.contains("attach"), "{file:?}: {said:?}");
+        let asked: Vec<_> = s
+            .model
+            .state()
+            .surface_sheets
+            .iter()
+            .flat_map(|sk| sk.sheet.joints.iter())
+            .filter_map(|j| match &j.kind {
+                JointKind::Bend(b) => Some((b.corner_relief.map(|c| (c.relief, c.size)), b.relief_shape)),
+                _ => None,
+            })
+            .collect();
+        let round = asked.iter().filter(|a| a.0 == Some((CornerRelief::Round, 4.0))).count();
+        let obround = asked.iter().filter(|a| a.1 == Some(BendReliefShape::Obround)).count();
+        assert_eq!((round, obround), (2, 1), "{file:?}: {asked:?}");
+        assert!((volume(&mut s) - 23593.296).abs() < 0.01, "{file:?}: {}", volume(&mut s));
+    }
+}

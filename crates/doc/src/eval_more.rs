@@ -2300,22 +2300,17 @@ pub(super) fn sheet_eval(
                     }
                     _ => sk.flanges_on(edge, &runs, rr, position, offset, ends, from).map_err(named(k))?,
                 };
-                if own_k.is_some() {
-                    for &joint in &joints {
-                        if let Some(solidcraft_feature_sheet_metal::JointKind::Bend(bend)) = sk.sheet.joints.get_mut(joint).map(|j| &mut j.kind) {
+                // Each new bend keeps what the feature asks for in place of the rule.
+                for &joint in &joints {
+                    if let Some(solidcraft_feature_sheet_metal::JointKind::Bend(bend)) = sk.sheet.joints.get_mut(joint).map(|j| &mut j.kind) {
+                        if own_k.is_some() {
                             bend.k_factor = k_at(bend.angle);
                         }
+                        bend.corner_relief = own.map(|(relief, size)| solidcraft_feature_sheet_metal::OwnCornerRelief { relief, size, order });
+                        bend.relief_shape = own_bend;
                     }
                 }
                 square.push(sides);
-                if let Some((relief, size)) = own {
-                    for &joint in &joints {
-                        sk.corner_reliefs.push((joint, relief, size, order));
-                    }
-                }
-                if let Some(shape) = own_bend {
-                    sk.bend_reliefs.extend(joints.iter().map(|&joint| (joint, shape)));
-                }
                 made.push(joints);
             }
             let mut open = Vec::new();

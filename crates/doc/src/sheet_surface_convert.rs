@@ -57,8 +57,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_feature_sheet_metal::{
-    Anchor, Bend, Corner, CornerRelief, Cut, Datum, Development, Fold, Joint, JointKind, Lap, Panel, Query, Relief, Rigid2, Rigid3, Rip, Sheet,
-    Surface, Tail, ZoneEnds, curve_through, develop, fold, tear_slit,
+    Anchor, Bend, Corner, CornerRelief, Cut, Datum, Development, Fold, Joint, JointKind, Lap, OwnCornerRelief, Panel, Query, Relief, Rigid2, Rigid3,
+    Rip, Sheet, Surface, Tail, ZoneEnds, curve_through, develop, fold, tear_slit,
 };
 use solidcraft_kernel::api::record::brep::Loop as Bounds;
 use solidcraft_kernel::api::record::brep::history::FaceOrigin;
@@ -2641,6 +2641,8 @@ fn read_surfaces(
                 tails: (Tail::Keep, Tail::Keep),
                 relief: (Relief::None, Relief::None),
                 k_factor: None,
+                corner_relief: None,
+                relief_shape: None,
             };
             // A wall standing on part of the other panel's edge, its outside in one plane with
             // that edge where it runs on past the wall, bends only where it stands. Past the
@@ -2749,6 +2751,8 @@ fn read_surfaces(
             tails: (Tail::Keep, Tail::Keep),
             relief: (Relief::None, Relief::None),
             k_factor: None,
+            corner_relief: None,
+            relief_shape: None,
         };
         rip_origins.push(None);
         modelled_radii.push((joints.len(), m.inside));
@@ -4216,16 +4220,6 @@ pub struct SurfaceSheet {
     pub roll_lines: Vec<RollLine>,
     /// What the sheet's bends end with, as its rule had it.
     pub reliefs: Reliefs,
-    /// A feature's own corner relief, in place of the rule's, for a bend it made: the bend's
-    /// joint, the relief, its size, and the feature's place in the timeline. A corner takes the
-    /// relief of whichever of its two bends' features comes later in the timeline (the one
-    /// evaluated later overrides); two bends of one feature ask for one relief.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub corner_reliefs: Vec<(usize, CornerRelief, f64, usize)>,
-    /// A feature's own bend relief shape, in place of the rule's, at the free ends of a bend it
-    /// made: the bend's joint and the shape.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub bend_reliefs: Vec<(usize, BendReliefShape)>,
     /// Where the stretches of a split edge meet (`sheet.flange`'s `segments`, see
     /// [`SurfaceSheet::flanges_on`]), the two bends there: the joint of the bend that ends at the
     /// junction (at its anchors' length) and the joint of the bend that starts there (at their
@@ -4786,8 +4780,6 @@ impl SurfaceSheet {
             rolls: 0,
             roll_lines: Vec::new(),
             reliefs: c.reliefs,
-            corner_reliefs: Vec::new(),
-            bend_reliefs: Vec::new(),
             torn: Vec::new(),
             junctions: Vec::new(),
             kept_ends: Vec::new(),
@@ -4978,6 +4970,8 @@ impl SurfaceSheet {
                     tails: (Tail::Keep, Tail::Keep),
                     relief: (Relief::None, Relief::None),
                     k_factor: None,
+                    corner_relief: None,
+                    relief_shape: None,
                 })
             };
             joints.push(Joint { a: on_a, b: on_b, kind });
@@ -5024,8 +5018,6 @@ impl SurfaceSheet {
             rolls: 0,
             roll_lines: Vec::new(),
             reliefs: Reliefs::of(rule),
-            corner_reliefs: Vec::new(),
-            bend_reliefs: Vec::new(),
             torn: Vec::new(),
             junctions: Vec::new(),
             kept_ends: Vec::new(),
@@ -5854,19 +5846,23 @@ impl SurfaceSheet {
         let places: Vec<Rigid3> =
             folded.places.iter().copied().collect::<Option<_>>().ok_or_else(|| DocError::Invalid("a panel of the sheet has no place".into()))?;
         let reach = dev.panels.iter().flatten().map(|p| crate::sheet_surface_cuts::loop_box(&p.region.outer).size().len()).fold(1.0, f64::max);
-        let own = self.corner_reliefs.clone();
+        // What each bend's feature asked for in place of the rule, by the bend's joint.
+        let asked = |j: &Joint| match &j.kind {
+            JointKind::Bend(b) => (b.corner_relief, b.relief_shape),
+            _ => (None, None),
+        };
+        let (own, shapes): (Vec<Option<OwnCornerRelief>>, Vec<Option<BendReliefShape>>) = self.sheet.joints.iter().map(asked).unzip();
         // The bend whose feature comes later in the timeline overrides (never the joints' order,
         // which is when they were made); two bends of one feature ask for the same relief.
         let chosen = move |[x, y]: [usize; 2]| {
-            let of = |j: usize| own.iter().find(|(k, ..)| *k == j).copied();
+            let of = |j: usize| own.get(j).copied().flatten();
             let later = match (of(x), of(y)) {
-                (Some(a), Some(b)) if b.3 > a.3 => Some(b),
+                (Some(a), Some(b)) if b.order > a.order => Some(b),
                 (a, b) => a.or(b),
             };
-            later.map(|(_, r, s, _)| (r, s))
+            later.map(|c| (c.relief, c.size))
         };
-        let shapes = self.bend_reliefs.clone();
-        let shaped = move |joint: usize| shapes.iter().rev().find(|(j, _)| *j == joint).map(|(_, shape)| *shape);
+        let shaped = move |joint: usize| shapes.get(joint).copied().flatten();
         let junctions = self.junctions.clone();
         let butt = move |joint: usize, at_end: bool| butts(&junctions, joint, at_end);
         let mut torn = Vec::new();
@@ -6015,6 +6011,8 @@ mod tests {
             tails: (Tail::Keep, Tail::Keep),
             relief: (Relief::None, Relief::None),
             k_factor: None,
+            corner_relief: None,
+            relief_shape: None,
         };
         let edge = BendEdge {
             joint: 0,
@@ -6437,6 +6435,8 @@ mod tests {
             tails: (Tail::Keep, Tail::Keep),
             relief: (Relief::None, Relief::None),
             k_factor: None,
+            corner_relief: None,
+            relief_shape: None,
         };
         let joint = |a: usize, b: usize, at: Vec2, toward: bool| Joint {
             a: Anchor { panel: a, origin: at, dir: Vec2::X },
