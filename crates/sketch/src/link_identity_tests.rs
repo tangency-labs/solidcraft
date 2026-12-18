@@ -394,6 +394,10 @@ fn a_hole_tangent_to_another_loop_projects_and_refreshes() {
         with(rect(20.0, 30.0), &[LinkGeom::Circle(Vec2::new(15.0, 15.0), 5.0)]),
         with(vec![LinkGeom::Circle(Vec2::ZERO, 10.0)], &[LinkGeom::Circle(Vec2::new(9.0, 0.0), 1.0)]),
         with(rect(40.0, 30.0), &[LinkGeom::Circle(Vec2::new(10.0, 15.0), 5.0), LinkGeom::Circle(Vec2::new(20.0, 15.0), 5.0)]),
+        // The edge's midpoint (20, 15), and the round edge's seam point (10, 0), lie within
+        // rounding of the hole but a long way from the point of tangency: they decide nothing.
+        with(rect(20.0, 30.0), &[LinkGeom::Circle(Vec2::new(15.0, 15.0001), 5.0)]),
+        with(vec![LinkGeom::Circle(Vec2::ZERO, 10.0)], &[LinkGeom::Circle(Vec2::new(8.99999999955, 8.99999999985e-5), 1.0)]),
     ];
     for (n, geom) in faces.iter().enumerate() {
         let mut sk = Sketch::new();

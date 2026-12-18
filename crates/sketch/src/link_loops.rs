@@ -127,16 +127,21 @@ fn tangent_point(a: &Shape, b: &Shape, tol: f64) -> Option<Vec2> {
 }
 /// Whether curves `a` and `b` of a face's boundary neither cross nor overlap. They may meet
 /// at the points in `shared` (ends of both). `touch`: curves of two different loops, which may
-/// also meet at one point of tangency ([`tangent_point`]); around that point the two curves are
-/// less than `tol` apart, so the intersections found there decide nothing.
+/// also meet at one point of tangency ([`tangent_point`]).
 fn clear(a: &Shape, b: &Shape, shared: &[Vec2], tol: f64, touch: bool) -> bool {
-    let tangent = if touch { tangent_point(a, b, tol) } else { None };
+    // A tangent pair meets nowhere else, and never overlaps: a line meets a circle twice at
+    // most, two circles that are not concentric too, and both of those meetings lie where the
+    // curves are less than `tol` apart. A sampled point of one curve that lies that close to the
+    // other is then near the point of tangency, not on an overlap, even when it is a long way
+    // from the point itself (a line's midpoint beside a nearly level hole).
+    if touch && tangent_point(a, b, tol).is_some() {
+        return true;
+    }
     let allowed = |p: Vec2| {
-        tangent.is_some_and(|t| t.dist(p) <= tol)
-            || shared.iter().any(|q| {
-                let joint_tol = 1e-7 + 128.0 * f64::EPSILON * (1.0 + p.len().max(q.len()));
-                q.dist(p) <= joint_tol
-            })
+        shared.iter().any(|q| {
+            let joint_tol = 1e-7 + 128.0 * f64::EPSILON * (1.0 + p.len().max(q.len()));
+            q.dist(p) <= joint_tol
+        })
     };
     // Parallel coincident lines/circles have no isolated intersections.
     // Interior overlap is nevertheless ambiguous, including duplicate boundaries.
@@ -150,10 +155,9 @@ fn clear(a: &Shape, b: &Shape, shared: &[Vec2], tol: f64, touch: bool) -> bool {
             }
         }
     }
-    // A tangent pair meets nowhere else: a line meets a circle twice at most, two circles
-    // too, and both of those meetings lie where the curves are less than `tol` apart.
-    tangent.is_some() || stable_intersections(a, b, tol).into_iter().all(|p| !on(a, p, tol) || !on(b, p, tol) || allowed(p))
+    stable_intersections(a, b, tol).into_iter().all(|p| !on(a, p, tol) || !on(b, p, tol) || allowed(p))
 }
+
 fn contains(boundary: &Boundary, p: Vec2, tol: f64) -> Option<bool> {
     let mut crossings = 0;
     for shape in &boundary.shapes {
