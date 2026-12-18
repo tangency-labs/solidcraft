@@ -557,7 +557,8 @@ mod tests {
         let top = (0..body.face_count()).find(|&i| body.planar_face(i).is_some_and(|p| p.normal().z > 0.99)).unwrap();
         h.app.run("form.surface", json!({"body":"Support","face":top})).unwrap();
         h.frames(5);
-        assert!(h.ctx.data(|data| data.get_temp::<egui::Rect>(search)).is_none());
+        // Form mode is a contextual environment that keeps the ribbon (#33306, #33352), so its search box stays.
+        assert!(h.ctx.data(|data| data.get_temp::<egui::Rect>(search)).is_some());
         let click = |h: &mut crate::scenario::Harness, handle: &str| {
             let p = crate::scenario::handle_at(handle).unwrap();
             h.call("ui.click", json!({"x":p.x,"y":p.y}));
