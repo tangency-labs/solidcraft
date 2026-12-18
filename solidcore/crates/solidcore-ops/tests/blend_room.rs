@@ -1813,3 +1813,117 @@ fn a_round_wider_than_a_low_step_keeps_its_foot_or_rolls_past_it_onto_the_floor(
         }
     }
 }
+
+/// The section a round (or with `chamfer`, a chamfer) of size `r` on both edges of a 45 degree
+/// strip takes off, the strip cut `c` back along both sides of the corner of a top (y = 20) and
+/// a front (x = 0), both bands wider than the strip together, so they swallow it and meet each
+/// other in a crease. What the two prisms take off together is the region between the part's
+/// outline (the top from the first blend's contact `t1` to the strip's edge `(c, 20)`, the strip
+/// to `(0, 20 - c)`, the front to the second blend's contact `t2`) and the blends' faces (the
+/// second's from `t2` to their crossing `X`, the first's from `X` back to `t1`), its area by
+/// Green's theorem: half the sum of `x dy - y dx` over the loop, `x1 y2 - x2 y1` on a line and
+/// `cx r (sin b - sin a) - cy r (cos b - cos a) + r^2 (b - a)` on an arc about `(cx, cy)` from
+/// angle `a` to `b`. A round's centre lies `r` from the top (or front) and `r` from the strip's
+/// line `y - x = 20 - c`: `(c + r (sqrt 2 - 1), 20 - r)` and its mirror in `x + y = 20`,
+/// `(r, 20 - c - r (sqrt 2 - 1))`; a chamfer's contacts lie `r` along each face from its edge.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn strip_blends_taken(c: f64, r: f64, chamfer: bool) -> f64 {
+    let line = |p: (f64, f64), q: (f64, f64)| p.0 * q.1 - q.0 * p.1;
+    let (e1, e2) = ((c, 20.0), (0.0, 20.0 - c));
+    let k = 2.0_f64.sqrt() - 1.0;
+    if chamfer {
+        let s = std::f64::consts::FRAC_1_SQRT_2 * r;
+        let (t1, u1) = ((c + r, 20.0), (c - s, 20.0 - s));
+        let (t2, u2) = ((0.0, 20.0 - c - r), (s, 20.0 - c + s));
+        // the chamfers' lines t1-u1 and t2-u2 crossing
+        let (dx1, dy1, dx2, dy2) = (u1.0 - t1.0, u1.1 - t1.1, u2.0 - t2.0, u2.1 - t2.1);
+        let den = dx1 * dy2 - dy1 * dx2;
+        let t = ((t2.0 - t1.0) * dy2 - (t2.1 - t1.1) * dx2) / den;
+        let x = (t1.0 + dx1 * t, t1.1 + dy1 * t);
+        let ring = [t1, e1, e2, t2, x];
+        let twice: f64 = (0..5).map(|i| line(ring[i], ring[(i + 1) % 5])).sum();
+        return 0.5 * twice.abs();
+    }
+    let (c1, c2) = ((c + r * k, 20.0 - r), (r, 20.0 - c - r * k));
+    let (t1, t2) = ((c1.0, 20.0), (0.0, c2.1));
+    // the circles' crossing nearer the corner (0, 20): on the mirror line x + y = 20 between
+    // the centres, at the half chord from their middle
+    let (mx, my) = (0.5 * (c1.0 + c2.0), 0.5 * (c1.1 + c2.1));
+    let (dx, dy) = (c2.0 - c1.0, c2.1 - c1.1);
+    let half = (dx * dx + dy * dy).sqrt() / 2.0;
+    let along = (r * r - half * half).sqrt() / (2.0 * half);
+    let cands = [
+        (mx - dy * along, my + dx * along),
+        (mx + dy * along, my - dx * along),
+    ];
+    let near = |p: (f64, f64)| p.0 * p.0 + (20.0 - p.1) * (20.0 - p.1);
+    let x = if near(cands[0]) < near(cands[1]) {
+        cands[0]
+    } else {
+        cands[1]
+    };
+    let ang = |p: (f64, f64), o: (f64, f64)| (p.1 - o.1).atan2(p.0 - o.0);
+    // the short way round between two angles
+    let turn = |a: f64, b: f64| {
+        let mut d = b - a;
+        while d > std::f64::consts::PI {
+            d -= std::f64::consts::TAU;
+        }
+        while d < -std::f64::consts::PI {
+            d += std::f64::consts::TAU;
+        }
+        d
+    };
+    let arc = |o: (f64, f64), p: (f64, f64), q: (f64, f64)| {
+        let a = ang(p, o);
+        let b = a + turn(a, ang(q, o));
+        o.0 * r * (b.sin() - a.sin()) - o.1 * r * (b.cos() - a.cos()) + r * r * (b - a)
+    };
+    let twice = line(t1, e1) + line(e1, e2) + line(e2, t2) + arc(c2, t2, x) + arc(c1, x, t1);
+    0.5 * twice.abs()
+}
+
+/// Both edges of a narrow strip blended wider than it is (a 20 cube's corner cut `c` at 45
+/// degrees, both the strip's edges rounded or chamfered `r`): the two bands together cover the
+/// strip, so it is swallowed and the blends meet each other in a crease, what their prisms take
+/// off together. Refused before: the chamfers as their bands overlap (naming `c / sqrt 2`), the
+/// rounds failing to sew. Counts: the strip goes and the two blends come (8 faces); the strip's
+/// two edges go and each blend's rail on its other face and the crease between them come, and
+/// each end face gets the two blends' ends for the strip's one (18 edges); the strip's 4
+/// vertices go and the 6 ends of the rails and the crease come (12 vertices). The volume taken is
+/// [`strip_blends_taken`] along the 20.
+#[test]
+fn both_edges_of_a_strip_blended_wider_than_it_swallow_it_and_meet_in_a_crease() {
+    all_fixes();
+    for (c, r) in [(0.2, 1.0), (0.5, 2.0)] {
+        for kind in [Blend::Round, Blend::Chamfer] {
+            let b = prism(
+                &[
+                    (0.0, 0.0),
+                    (20.0, 0.0),
+                    (20.0, 20.0),
+                    (c, 20.0),
+                    (0.0, 20.0 - c),
+                ],
+                20.0,
+            );
+            let before = b.volume(1e-12).unwrap();
+            let edges = [
+                edge_at(&b, [c, 20.0, 10.0]),
+                edge_at(&b, [0.0, 20.0 - c, 10.0]),
+            ];
+            let label = format!("{kind:?} {r} on a strip cut {c}");
+            blend(&b, kind, &edges, &[r, r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{label}: {report}");
+            assert_eq!(b.counts().unwrap(), [8, 18, 12], "{label}");
+            let want = before - 20.0 * strip_blends_taken(c, r, kind == Blend::Chamfer);
+            let got = b.volume(1e-12).unwrap();
+            assert!(
+                (got - want).abs() < 1e-9 * want,
+                "{label}: volume {got} vs {want}"
+            );
+        }
+    }
+}

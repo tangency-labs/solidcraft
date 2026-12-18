@@ -335,15 +335,18 @@ pub fn plan_past_narrow_ends(
 /// neighbours' bands meet each other across it, which the corners of a chain do not build. As
 /// with any mitre, the blend is still what the prisms take off together: the part less the pieces
 /// of every edge's prism, found in the part as it was. That is decided here from the lines alone,
-/// before anything is built, in the frame of the shared face's plane.
+/// before anything is built, in the frame of the shared face's plane. Likewise two parallel
+/// edges of a flat strip whose bands into it together reach past its width
+/// ([`swallowed_strips`]): the strip is swallowed and the two blends meet each other in a crease
+/// along it, what their prisms take off together; neither band need end on the strip.
 ///
 /// A plan is made only where that construction is the Mitre's: every edge is straight between
 /// flat faces and convex, with only convex edges at its ends ([`straight_wedge`]); its band lies on
-/// its own two faces ([`band_on_its_faces`]); no vertex has all its edges picked (a corner the
+/// its own two faces but a swallowed strip ([`band_on_its_faces`]); no vertex has all its edges picked (a corner the
 /// blend closes with a ball or a setback, not a mitre), and no face either (a polygon the bands
 /// can take whole, which the executives size); and two edges whose lines come within
 /// their sections' reaches of each other are joined through picked edges meeting at vertices
-/// (one chain), unless they carry one prism ([`one_prism`]).
+/// (one chain) or share a swallowed strip, unless they carry one prism ([`one_prism`]).
 ///
 /// # Errors
 /// The kernel's errors from the wedges, the topology walks and the bounding box.
@@ -354,7 +357,7 @@ pub fn plan_past_swallowed_edges(
     kind: RunOutKind,
     each: &[f64],
 ) -> Result<Option<Vec<RunOut>>> {
-    if edges.len() < 3 || edges.len() != each.len() {
+    if edges.len() < 2 || edges.len() != each.len() {
         return Ok(None);
     }
     let size = calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?
@@ -378,11 +381,19 @@ pub fn plan_past_swallowed_edges(
         };
         plans.push(p);
     }
-    if !swallows(&wedges, &plans, tolerance) {
+    let strips = swallowed_strips(&wedges, &plans, tolerance);
+    if !swallows(&wedges, &plans, tolerance) && strips.is_empty() {
         return Ok(None);
     }
-    for (w, p) in wedges.iter().zip(&plans) {
-        if !band_on_its_faces(k, b, w, p.reach, tolerance)? {
+    for (i, (w, p)) in wedges.iter().zip(&plans).enumerate() {
+        // a strip the band shares with a parallel neighbour's is the neighbour's too: the band
+        // need not end on it
+        let skip: Vec<FaceId> = strips
+            .iter()
+            .filter(|&&(a, c, _)| a == i || c == i)
+            .map(|&(_, _, f)| f)
+            .collect();
+        if !band_on_its_faces(k, b, w, p.reach, tolerance, &skip)? {
             return Ok(None);
         }
         for v in w.vertices {
@@ -411,6 +422,7 @@ pub fn plan_past_swallowed_edges(
             if apart <= pa.reach + pc.reach + tolerance
                 && !one_prism([a, c], [da, dc], apart, tolerance)
                 && chain.get(i) != chain.get(j)
+                && !strips.iter().any(|&(x, y, _)| (x, y) == (i, j))
             {
                 return Ok(None);
             }
@@ -452,6 +464,35 @@ fn swallows(wedges: &[StraightWedge], plans: &[RunOut], tolerance: f64) -> bool 
         }
     }
     false
+}
+
+/// The flat faces two of `wedges` (planned as `plans`) share whose bands on it overlap
+/// ([`plan_past_swallowed_edges`]): the two edges parallel, the face a strip between them as wide
+/// as their lines lie apart, and the bands' reaches into it together more than that by more than
+/// `tolerance`. Each such strip, with the two wedges' indices (the lower first).
+fn swallowed_strips(
+    wedges: &[StraightWedge],
+    plans: &[RunOut],
+    tolerance: f64,
+) -> Vec<(usize, usize, FaceId)> {
+    let mut strips = Vec::new();
+    for (i, (a, pa)) in wedges.iter().zip(plans).enumerate() {
+        for (j, (c, pc)) in wedges.iter().zip(plans).enumerate().skip(i + 1) {
+            if a.along.cross(c.along).length() > ONE_PRISM_ANGLE {
+                continue;
+            }
+            for &face in &a.faces {
+                if !c.faces.contains(&face) {
+                    continue;
+                }
+                let apart = line_distance(a.start, a.along, c.start, c.along);
+                if apart > tolerance && pa.reach + pc.reach > apart + tolerance {
+                    strips.push((i, j, face));
+                }
+            }
+        }
+    }
+    strips
 }
 
 /// Where along the line through `p` along unit `u` it crosses the line through `q` along `v`,
@@ -1090,7 +1131,7 @@ fn fits(
     narrow_counts: bool,
 ) -> Result<bool> {
     Ok(ends_curved(k, b, w, reach, tolerance, narrow_counts)?
-        && band_on_its_faces(k, b, w, reach, tolerance)?)
+        && band_on_its_faces(k, b, w, reach, tolerance, &[])?)
 }
 
 /// [`fits`]' first test: a face at one of `w`'s ends that is not one of its two faces is curved,
@@ -1133,6 +1174,7 @@ fn band_on_its_faces(
     w: &StraightWedge,
     reach: f64,
     tolerance: f64,
+    skip: &[FaceId],
 ) -> Result<bool> {
     // an edge another edge goes on from tangentially (the section of an earlier round running
     // out along a face of it) is not one a narrow round or cove cuts across: the prism would
@@ -1152,6 +1194,9 @@ fn band_on_its_faces(
     let length = (w.end - w.start).length();
     let inset = reach.min(length * 0.5);
     for (&face, &into) in w.faces.iter().zip(&w.into) {
+        if skip.contains(&face) {
+            continue;
+        }
         if !holds_contact_line(
             k,
             b,
