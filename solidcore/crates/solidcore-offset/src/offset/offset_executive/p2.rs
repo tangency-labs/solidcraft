@@ -1986,7 +1986,9 @@ impl OffsetExecutive {
                     }
                 };
                 let extract_opts = crate::offset::construction::extract::ExtractOptions {
-                    merge_redundant_splits: input_is_manifold || options.merge_sheet_side_walls,
+                    merge_redundant_splits: input_is_manifold
+                        || options.merge_sheet_side_walls
+                        || (options.offset.merge_results && original.faces().len() == 1),
                     merge_step_walls_only: !input_is_manifold && options.merge_sheet_side_walls,
                     ..crate::offset::construction::extract::ExtractOptions::default()
                 };

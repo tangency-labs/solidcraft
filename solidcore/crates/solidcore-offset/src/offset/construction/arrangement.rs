@@ -3253,16 +3253,37 @@ fn face_internal_point(
     p_box: &Extent3d,
     coin_tol: f64,
 ) -> Result<Point3> {
+    let mut pc_init = PointClassification::<EntityRef>::new(coin_tol * 10.0);
+    let mut fallback_pt: Option<Point3> = None;
     let err = match face2::calculate_an_internal_point(k, complex, pf) {
-        Ok(pt) => return Ok(pt),
-        Err(e) => e,
+        Ok(pt) => {
+            if let Ok(Some(_)) = qf1::point_3d_classify_at(
+                k,
+                complex,
+                pf,
+                pt,
+                coin_tol * 10.0,
+                false,
+                &mut pc_init,
+                qf1::Point3dClassifyOptions::default(),
+            ) {
+                if pc_init.point_class() == PointClassType::Face {
+                    return Ok(pt);
+                }
+            }
+            fallback_pt = Some(pt);
+            failed(OffsetFailure::FaceHasNoSurface { face: pf })
+        }
+        Err(e) => {
+            if !matches!(
+                e.failure().map(|f| &f.reason),
+                Some(Reason::Topology(TopologyFailure::NoInteriorPoint))
+            ) {
+                return Err(e);
+            }
+            e
+        }
     };
-    if !matches!(
-        err.failure().map(|f| &f.reason),
-        Some(Reason::Topology(TopologyFailure::NoInteriorPoint))
-    ) {
-        return Err(err);
-    }
 
     let mut candidates: Vec<Point3> = Vec::new();
     if let SurfaceKind::Plane(pl) = p_surf.kind() {
@@ -3316,6 +3337,19 @@ fn face_internal_point(
                 0.5 * (box_mid.y + mid.y),
                 0.5 * (box_mid.z + mid.z),
             ));
+        }
+        let bmin = p_box.min();
+        let bmax = p_box.max();
+        let grid_fracs = [0.2, 0.35, 0.5, 0.65, 0.8];
+        for fx in grid_fracs {
+            for fy in grid_fracs {
+                let g = Point3::new(
+                    bmin.x + fx * (bmax.x - bmin.x),
+                    bmin.y + fy * (bmax.y - bmin.y),
+                    0.5 * (bmin.z + bmax.z),
+                );
+                candidates.push(project_to_plane(g));
+            }
         }
     } else {
         let dom = p_surf.natural_uv_domain_with_nurb(k)?;
@@ -3497,6 +3531,9 @@ fn face_internal_point(
                 }
             }
         }
+    }
+    if let Some(pt) = fallback_pt {
+        return Ok(pt);
     }
     Err(err)
 }

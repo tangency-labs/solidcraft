@@ -727,12 +727,11 @@ fn solve_rank2_vertex(
             k.check_cancelled(OP)?;
             candidates.push(super::edges::closest_param_on_curve(k, curve, ivl, guess, tol)?.1);
         }
-        for &(seam_sid, seam_curve, seam_ivl) in &seam_curves {
+        for &(sa, sb, curve, ivl) in incident_curves {
             for &sheet in incident_sheets {
                 k.check_cancelled(OP)?;
-                if sheet.id != seam_sid {
-                    if let Some(hit) =
-                        intersect_curve_with_sheet(k, seam_curve, seam_ivl, sheet, guess, tol)?
+                if sheet.id != sa && sheet.id != sb {
+                    if let Some(hit) = intersect_curve_with_sheet(k, curve, ivl, sheet, guess, tol)?
                     {
                         candidates.push(hit);
                     }
