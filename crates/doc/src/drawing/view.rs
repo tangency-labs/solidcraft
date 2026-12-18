@@ -1247,6 +1247,22 @@ impl Drawing {
         Ok(std::iter::once(id).chain(went).collect())
     }
 
+    /// The view `object` sits on, which a move of the view takes it along with: a dimension's, a
+    /// balloon's, a centre mark's, line's or circle's, a GD&T frame's or datum feature's, and a note's
+    /// or placed symbol's anchored to a view. None for a view and for what is placed on the sheet.
+    pub fn view_under(&self, object: u64) -> Option<u64> {
+        self.dimension(object)
+            .map(|d| d.view)
+            .or_else(|| self.balloons.by_id(object).map(|b| b.view))
+            .or_else(|| self.centre_mark(object).map(|m| m.view))
+            .or_else(|| self.centre_line(object).map(|l| l.view))
+            .or_else(|| self.centre_circle(object).map(|c| c.view))
+            .or_else(|| self.feature_frame(object).map(|f| f.view))
+            .or_else(|| self.datum_feature(object).map(|f| f.view))
+            .or_else(|| self.notes.by_id(object).and_then(|n| n.anchor.view()))
+            .or_else(|| self.placed_symbols.by_id(object).and_then(|p| p.anchor.view()))
+    }
+
     /// View `id` placed apart at `to`, and the views lined up with it where they keep their places
     /// beside it, each moved along its free axis as `id` moved: it first, then them in id order. The
     /// places for a view and its line-up put on another sheet, or copied there.

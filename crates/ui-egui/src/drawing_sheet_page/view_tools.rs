@@ -1,6 +1,8 @@
 //! Selection and move interaction on a drawing sheet. What is selected is the session's
 //! selection (`Sel::Drawing`), picked with the same click, Shift/Ctrl and box rules as the model,
 //! so Delete, Escape and Select All work on it through the shared paths.
+use std::collections::{BTreeMap, BTreeSet};
+
 use cad_values::Vec2;
 use egui::{Align2, PointerButton, Rect, Stroke, pos2};
 use serde_json::json;
@@ -156,25 +158,70 @@ pub(super) fn placed(kind: ObjectKind) -> bool {
 
 /// Start a drag of `items` on `drawing`'s sheet from the pointer at `pointer` on paper. It shows
 /// where they go and moves them once, on release, as a view's drag does: a move every frame
-/// rebuilt the sheet every frame (#30731).
+/// rebuilt the sheet every frame (#30731). A view in it is shown where the move puts it, with the
+/// views lined up with it and what sits on them ([`preview_moves`]).
 ///
-/// Two exceptions still move as the pointer goes, alone or in a selection:
-/// - a dimension's text: moving it lays the dimension's lines out again, and the engine can't yet lay
-///   out one dimension at a new place for a preview;
-/// - a view: moving it also moves its dimensions and the views lined up with it, and keeps a view
-///   lined up with its parent on its free axis. The preview moves only the dragged marks, by the
-///   pointer's way, so it would show a place the move doesn't make.
-///
-/// When the preview places each thing as the move does, these branches go.
+/// The one exception: a drag with a dimension's text in it, alone or in a selection, still moves
+/// as the pointer goes. Moving that text lays the dimension's lines out again, and the engine can't
+/// yet lay out one dimension at a new place for a preview. When it can, this branch goes.
 fn begin_sheet_drag(app: &SolveApp, drawing: &Drawing, items: Vec<(crate::dim_view::Dragged, Vec2)>, pointer: Vec2) {
-    let live = items
-        .iter()
-        .any(|(item, _)| matches!(item, crate::dim_view::Dragged::Drawing(id) if drawing.dimension(*id).is_some() || drawing.view(*id).is_some()));
+    let live = items.iter().any(|(item, _)| matches!(item, crate::dim_view::Dragged::Drawing(id) if drawing.dimension(*id).is_some()));
     if live {
         crate::dim_view::begin_group_drag(app, items, pointer);
     } else {
         crate::dim_view::begin_preview_drag(app, items, pointer);
     }
+}
+
+/// What a sheet drag shown as a preview moves, and how far, as the one `drawing.object.move` on
+/// release moves it: each way with the objects of `objects` that go it. The first goes the whole
+/// `way`: what of `owners` (the drag's objects) goes by itself. Then one for each view that moves,
+/// in id order: the view and what sits on it that goes with it ([`Drawing::view_under`]). The views
+/// go by [`Drawing::move_view`]'s rule, run on a copy as the move runs it, so the views lined up
+/// with a dragged one follow it and one lined up with its parent keeps to its free axis. The copy
+/// shares every record but the views it moves (the drawing's lists hold `Arc`s): no model is read
+/// and nothing is laid out, once a frame of the drag.
+pub(super) fn preview_moves(drawing: &Drawing, objects: &[SheetObject], owners: &[u64], way: Vec2) -> Vec<(Vec2, Vec<u64>)> {
+    let dragged: BTreeSet<u64> = owners.iter().copied().collect();
+    let listed: BTreeSet<u64> = dragged.iter().copied().filter(|id| drawing.view(*id).is_some()).collect();
+    // With no view in it, everything dragged goes the whole way and nothing else moves.
+    if listed.is_empty() {
+        return vec![(way, dragged.into_iter().collect())];
+    }
+    // How far each view went: each view asked for moves from where those before it left it, as
+    // `drawing.object.move` moves them.
+    let mut draft = drawing.clone();
+    let mut moved = BTreeSet::new();
+    for &id in &listed {
+        if moved.contains(&id) {
+            continue;
+        }
+        let Ok(centre) = draft.view_centre(id) else { continue };
+        if let Ok(views) = draft.move_view(id, centre + way, false) {
+            moved.extend(views);
+        }
+    }
+    let went: BTreeMap<u64, Vec2> =
+        moved.into_iter().filter_map(|view| Some((view, draft.view_centre(view).ok()? - drawing.view_centre(view).ok()?))).collect();
+    let mut whole = Vec::new();
+    let mut with: BTreeMap<u64, Vec<u64>> = went.keys().map(|&view| (view, Vec::new())).collect();
+    let mut seen = BTreeSet::new();
+    for object in objects.iter().map(|o| o.object).chain(owners.iter().copied()) {
+        if !seen.insert(object) {
+            continue;
+        }
+        // What sits on a view that moved goes with it, unless it is dragged itself and its view only
+        // followed: then it goes the whole way, as the move makes up the rest.
+        let under = drawing.view_under(object).filter(|view| went.contains_key(view));
+        let goes_with =
+            if went.contains_key(&object) { Some(object) } else { under.filter(|view| !dragged.contains(&object) || listed.contains(view)) };
+        match goes_with.and_then(|view| with.get_mut(&view)) {
+            Some(group) => group.push(object),
+            None if dragged.contains(&object) => whole.push(object),
+            None => {}
+        }
+    }
+    std::iter::once((way, whole)).chain(with.into_iter().filter_map(|(view, group)| Some((*went.get(&view)?, group)))).collect()
 }
 
 /// What a drag from `hit` moves.
@@ -516,8 +563,9 @@ impl Canvas<'_> {
     }
 
     /// Where a sheet drag shown as a preview puts what it moves, as [`Self::preview`] shows a view's:
-    /// each thing's own marks moved by `way`, in the accent colour. A balloon's arrow still ends on
-    /// its tip, and a dragged tip's arrow still starts at its balloon: a line shows each.
+    /// each thing's own marks moved as far as the move on release moves it ([`preview_moves`]), in the
+    /// accent colour. A balloon's arrow still ends on its tip, and a dragged tip's arrow still starts
+    /// at its balloon: a line shows each.
     fn preview_placed(&self, app: &SolveApp, items: &[(crate::dim_view::Dragged, Vec2)], way: Vec2, whole: Vec2) {
         use crate::dim_view::Dragged;
         let t = Tokens::get();
@@ -525,10 +573,20 @@ impl Canvas<'_> {
         let owners: Vec<u64> = items.iter().filter_map(|(item, _)| if let Dragged::Drawing(id) = item { Some(*id) } else { None }).collect();
         let labels: Vec<u64> = items.iter().filter_map(|(item, _)| if let Dragged::Label(view) = item { Some(*view) } else { None }).collect();
         if let Some(marks) = &page.marks {
-            let shifted = OnScreen { target: self.at.target - way, ..self.at };
             let ppp = self.painter.ctx().pixels_per_point();
-            let visible = shifted.visible(self.painter.clip_rect());
-            marks.paint_dragged(self.painter, &shifted, visible, ppp, &page.pictures, self.objects, &owners, &labels, t.accent);
+            let groups = preview_moves(self.drawing, self.objects, &owners, way);
+            for (slot, (went, group)) in groups.iter().enumerate() {
+                let shifted = OnScreen { target: self.at.target - *went, ..self.at };
+                let visible = shifted.visible(self.painter.clip_rect());
+                // The first group goes the whole way, with a label dragged by itself; the others go as
+                // their views went.
+                if slot == 0 {
+                    marks.paint_dragged(self.painter, &shifted, visible, ppp, &page.pictures, self.objects, group, &labels, t.accent);
+                } else {
+                    marks.paint_dragged_group(self.painter, &shifted, visible, ppp, &page.pictures, self.objects, group, &[], t.accent, slot);
+                }
+            }
+            marks.keep_dragged_groups(groups.len());
         }
         let arrow = Stroke::new(1.0, t.accent);
         let balloon = |id: u64| {

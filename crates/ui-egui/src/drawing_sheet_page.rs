@@ -1413,6 +1413,10 @@ pub(crate) struct Marks {
     /// What a sheet drag moves, kept the same way ([`Marks::paint_dragged`]): the frames after the
     /// first move the same meshes as far as the drag has gone (#30731).
     dragged: std::sync::Mutex<Option<KeptInk>>,
+    /// The groups of a sheet drag that go another way than [`Marks::dragged`]'s, kept the same way, one
+    /// each: a view in the drag goes by its line-up's rule, and what sits on it with it, so a drag of
+    /// a view and a note keeps both groups' meshes (#30731).
+    dragged_more: std::sync::Mutex<Vec<Option<KeptInk>>>,
     /// What is hovered or selected, drawn again in the accent and kept the same way
     /// ([`Marks::paint_lit`]): stroked once for the objects lit, then shown again each frame, so a
     /// selected table isn't stroked again every frame of a drag (#30733).
@@ -1735,6 +1739,7 @@ impl Marks {
             error: None,
             ink: Default::default(),
             dragged: Default::default(),
+            dragged_more: Default::default(),
             lit: Default::default(),
             lit_before: Default::default(),
         };
@@ -2066,13 +2071,54 @@ impl Marks {
         labels: &[u64],
         accent: Color32,
     ) {
+        self.paint_dragged_group(painter, at, visible, ppp, pictures, objects, owners, labels, accent, 0);
+    }
+
+    /// [`Self::paint_dragged`] for one of a drag's groups, `slot`: each group keeps its own meshes,
+    /// the first in [`Marks::dragged`], so groups going different ways don't make each other's again
+    /// every frame.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn paint_dragged_group(
+        &self,
+        painter: &egui::Painter,
+        at: &OnScreen,
+        visible: Aabb2,
+        ppp: f32,
+        pictures: &PictureTextures,
+        objects: &[SheetObject],
+        owners: &[u64],
+        labels: &[u64],
+        accent: Color32,
+        slot: usize,
+    ) {
         let only = Only { owners, labels };
+        let paint = |kept: &mut Option<KeptInk>| self.paint_kept(kept, painter, at, visible, [accent; 5], ppp, Some(only), true, KeptAs::Picture);
         // Pictures are painted from their textures in their place among the marks, as the sheet's are.
-        let Some(mut kept) = (!self.pictured(Some(only))).then(|| self.dragged.lock().ok()).flatten() else {
+        let kept = !self.pictured(Some(only))
+            && match slot.checked_sub(1) {
+                None => self.dragged.lock().map(|mut kept| paint(&mut kept)).is_ok(),
+                Some(index) => self
+                    .dragged_more
+                    .lock()
+                    .map(|mut more| {
+                        if more.len() <= index {
+                            more.resize_with(index + 1, || None);
+                        }
+                        more.get_mut(index).map(paint)
+                    })
+                    .is_ok_and(|painted| painted.is_some()),
+            };
+        if !kept {
             self.paint_some(painter, at, visible, [accent; 5], ppp, pictures, objects, Some(only), true);
-            return;
-        };
-        self.paint_kept(&mut kept, painter, at, visible, [accent; 5], ppp, Some(only), true, KeptAs::Picture);
+        }
+    }
+
+    /// Lets go of the meshes of a sheet drag's groups past its first `groups`: a drag with fewer
+    /// groups than the last one doesn't hold the others' meshes.
+    pub(crate) fn keep_dragged_groups(&self, groups: usize) {
+        if let Ok(mut more) = self.dragged_more.lock() {
+            more.truncate(groups.saturating_sub(1));
+        }
     }
 
     /// Every mark, or with `only` the marks of those objects, each in its role's colour of `colours`
