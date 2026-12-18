@@ -1,0 +1,1 @@
+boolean: a cut or join through a rounded corner bounds a joined edge's gap to a ball patch face in closed form, so the stitch's cover can prove another bound and raise the edge to another tolerance (#27726)

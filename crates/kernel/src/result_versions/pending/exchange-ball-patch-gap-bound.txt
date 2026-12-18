@@ -1,0 +1,1 @@
+exchange: the heal of an imported body bounds an edge's gap to a ball patch face in closed form, so it can prove another bound and give the edge another tolerance (#27726)
