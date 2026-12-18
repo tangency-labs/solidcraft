@@ -6031,7 +6031,7 @@ fn bars_screwed_through_a_rod_as_brep_bench_builds_them_are_cut_not_refused() {
             rect([[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]]),
             rect([[x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0]]),
         ] {
-            let tool = solidcore_ops::sweep::screw_sweep(
+            let tool = screw_sweep(
                 &section,
                 [0.0; 3],
                 [0.0, 0.0, 1.0],
@@ -6046,7 +6046,7 @@ fn bars_screwed_through_a_rod_as_brep_bench_builds_them_are_cut_not_refused() {
                 .unwrap();
         }
         // the bar where it stops (inside the rod partway up; above it otherwise)
-        let bar = solidcore_ops::make_box([x0, y0, z0], [x1 - x0, y1 - y0, z1 - z0]).unwrap();
+        let bar = make_box([x0, y0, z0], [x1 - x0, y1 - y0, z1 - z0]).unwrap();
         bar.transform(
             &solidcore_ops::affine::rotation([0.0; 3], [0.0, 0.0, 1.0], stop * PI / 180.0).unwrap(),
         )
