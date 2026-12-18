@@ -2107,10 +2107,11 @@ pub fn collapse_coincident_two_edge_faces(
     let faces = p1::faces(b, None)?;
     // Two-edge faces are bounded beside each other when there are enough of them. Each face's
     // answer is the serial loop's: the reads' errors (an edge without a curve, a dangling id)
-    // are the collapse's, met when the serial loop reaches the face. Once a collapse changes the
-    // B-rep, the faces after it are bounded again on the changed one.
+    // are the collapse's, met when the serial loop reaches the face, and the bound is the
+    // whole range's upper bound (`bounds::curves`). Once a collapse changes the B-rep, the faces
+    // after it are bounded again on the changed one.
     let mut cand_map: BTreeMap<FaceId, Result<Option<f64>>> = BTreeMap::new();
-    let mut cands: Vec<(FaceId, EdgeId, EdgeId, bool, f64)> = Vec::new();
+    let mut cands: Vec<(FaceId, EdgeId, EdgeId, bool)> = Vec::new();
     for &f in &faces {
         k.check_cancelled(OP)?;
         if b.face(f).is_err() {
@@ -2132,32 +2133,29 @@ pub fn collapse_coincident_two_edge_faces(
         if !within(gone_tol, tol) {
             continue;
         }
-        cands.push((f, keep, gone, reversed, tol));
+        cands.push((f, keep, gone, reversed));
     }
-    // How far apart the face's two edges are, `None` where it is not enclosed.
-    let eval_pair = |b_ref: &Brep,
-                     keep: EdgeId,
-                     gone: EdgeId,
-                     reversed: bool,
-                     tol: f64|
-     -> Result<Option<f64>> {
-        let (ik, ig) = (edge::interval(b_ref, keep)?, edge::interval(b_ref, gone)?);
-        let ck = curve_of(b_ref, keep)?;
-        let cg = curve_of(b_ref, gone)?;
-        let rg = if reversed {
-            [ig.max(), ig.min()]
-        } else {
-            [ig.min(), ig.max()]
+    // The upper bound of how far apart the face's two edges are, `None` where it is not
+    // enclosed.
+    let eval_pair =
+        |b_ref: &Brep, keep: EdgeId, gone: EdgeId, reversed: bool| -> Result<Option<f64>> {
+            let (ik, ig) = (edge::interval(b_ref, keep)?, edge::interval(b_ref, gone)?);
+            let ck = curve_of(b_ref, keep)?;
+            let cg = curve_of(b_ref, gone)?;
+            let rg = if reversed {
+                [ig.max(), ig.min()]
+            } else {
+                [ig.min(), ig.max()]
+            };
+            Ok(bounds::curves(ck, [ik.min(), ik.max()], cg, rg).ok())
         };
-        Ok(bounds::curves_within(ck, [ik.min(), ik.max()], cg, rg, 0.0, tol).ok())
-    };
     if cands.len() >= 4 && !crate::beside::declines(k) {
         let b_ref: &Brep = b;
         if let Some(made) = crate::beside::work_beside(k, cands.len(), |wk, idx| {
-            let &(f, keep, gone, reversed, tol) = cands.get(idx)?;
+            let &(f, keep, gone, reversed) = cands.get(idx)?;
             let bounded = wk
                 .check_cancelled(OP)
-                .and_then(|()| eval_pair(b_ref, keep, gone, reversed, tol));
+                .and_then(|()| eval_pair(b_ref, keep, gone, reversed));
             Some((f, bounded))
         }) {
             for (item, counted) in made {
@@ -2191,7 +2189,7 @@ pub fn collapse_coincident_two_edge_faces(
         let (ik, _ig) = (edge::interval(b, keep)?, edge::interval(b, gone)?);
         let d = match cand_map.remove(&f) {
             Some(bounded) if !any => bounded?,
-            _ => eval_pair(b, keep, gone, reversed, tol)?,
+            _ => eval_pair(b, keep, gone, reversed)?,
         };
         let d = match d {
             Some(d) if d <= tol => d,
@@ -3477,10 +3475,13 @@ fn prepare_clean_ellipse_edge(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Ellipse
     // Certify image movement from the stored conic BEFORE replacing it.
     let old_c = Curve::from(old_ellipse.base().clone());
     let new_c = Curve::from(rebuilt.base().clone());
+    let orientations = [[range.min(), range.max()], [range.max(), range.min()]];
     let mut certified_moved: Option<f64> = None;
-    for new_range in [[range.min(), range.max()], [range.max(), range.min()]] {
+    // An orientation rejected past the tolerance gives a witness, no bound on the movement.
+    let mut rejected = false;
+    for new_range in orientations {
         let reject = certified_moved.map_or(tol, |prev| prev.min(tol));
-        if let Ok(d) = bounds::curves_within(
+        match bounds::curves_screened(
             &old_c,
             [ivl.min(), ivl.max()],
             &new_c,
@@ -3488,11 +3489,14 @@ fn prepare_clean_ellipse_edge(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Ellipse
             0.0,
             reject,
         ) {
-            if d.is_finite() {
+            Ok(bounds::Screened::Upper(d)) if d.is_finite() => {
                 certified_moved = Some(certified_moved.map_or(d, |prev| prev.min(d)));
             }
+            Ok(bounds::Screened::Beyond(_)) => rejected = true,
+            _ => {}
         }
     }
+    let mut quadric: Option<f64> = None;
     if full_turn {
         if let (Some(old_nurb), Some(new_nurb)) = (
             old_ellipse.base().nurb.as_ref(),
@@ -3530,9 +3534,24 @@ fn prepare_clean_ellipse_edge(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Ellipse
                     let ang_gap = (Ivl::from(max_r) * Ivl::from(0.5) * Ivl::from(omitted_rad)).hi;
                     let b_quadric = (Ivl::from(d_old) + Ivl::from(d_new) + Ivl::from(ang_gap)).hi;
                     if b_quadric.is_finite() {
-                        certified_moved =
-                            Some(certified_moved.map_or(b_quadric, |prev| prev.min(b_quadric)));
+                        quadric = Some(b_quadric);
                     }
+                }
+            }
+        }
+    }
+    certified_moved = match (certified_moved, quadric) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    if rejected && !certified_moved.is_some_and(|m| within(next_up(m.max(seam_snap)), tol)) {
+        // Refused: the refusal names the upper bound of the movement, both orientations bounded
+        // without thresholds, and the full turn's bound.
+        certified_moved = quadric;
+        for new_range in orientations {
+            if let Ok(d) = bounds::curves(&old_c, [ivl.min(), ivl.max()], &new_c, new_range) {
+                if d.is_finite() {
+                    certified_moved = Some(certified_moved.map_or(d, |prev| prev.min(d)));
                 }
             }
         }
@@ -3785,11 +3804,12 @@ fn uv_accept_threshold(lip: Ivl, net2: Ivl, target_3d: f64) -> f64 {
     accept_uv
 }
 
+/// An upper bound on how far `reparamed` is from `orig_trim` in UV, knot window by knot window
+/// (each window's bound stops refining once it is `<= accept_uv`).
 fn trim_uv_diff_within(
     orig_trim: &BSplineCurve,
     reparamed: &BSplineCurve,
     accept_uv: f64,
-    reject_uv: f64,
 ) -> Result<f64> {
     let orig_ivl = orig_trim.natural_interval();
     let (orig_t0, orig_t1) = (orig_ivl.min(), orig_ivl.max());
@@ -3814,18 +3834,14 @@ fn trim_uv_diff_within(
             continue;
         };
         if ta < tb {
-            let d =
-                bounds::curves_within(&orig_c, [ta, tb], &rep_c, [ta, tb], accept_uv, reject_uv)?;
+            let d = bounds::curves_accepting(&orig_c, [ta, tb], &rep_c, [ta, tb], accept_uv)?;
             max_diff = max_diff.max(d);
-            if max_diff > reject_uv {
-                break;
-            }
         }
     }
     Ok(max_diff)
 }
 
-fn prepare_direct_trim_cleanup(
+pub(crate) fn prepare_direct_trim_cleanup(
     k: &Kernel,
     orig_trim: &BSplineCurve,
     surface: &Surface,
@@ -3924,26 +3940,8 @@ fn prepare_direct_trim_cleanup(
                         let target_3d = GAP_SHARE * edge_tol;
                         let net2 = Ivl::from(2.0) * Ivl::from(net_eps2);
                         let accept_uv = uv_accept_threshold(lip, net2, target_3d);
-                        let avail_hi = (Ivl::from(target_3d) - net2).hi;
-                        let reject_uv = if !positive(avail_hi) {
-                            0.0
-                        } else if lip.lo.is_finite() && lip.lo > 0.0 {
-                            let cand = (avail_hi / lip.lo) * 1.01;
-                            if cand.is_finite()
-                                && !within((lip * Ivl::from(cand) + net2).lo, target_3d)
-                            {
-                                cand
-                            } else {
-                                f64::INFINITY
-                            }
-                        } else {
-                            f64::INFINITY
-                        };
-                        let uv_diff_res: Result<f64> = if within(net2.hi, target_3d) {
-                            trim_uv_diff_within(orig_trim, &reparamed, accept_uv, reject_uv)
-                        } else {
-                            Ok(0.0)
-                        };
+                        // the whole trim's bound, also where it refuses: the refusal names it
+                        let uv_diff_res = trim_uv_diff_within(orig_trim, &reparamed, accept_uv);
                         if let Ok(uv_diff) = uv_diff_res {
                             let bound_3d = (lip * Ivl::from(uv_diff) + net2).hi;
                             if bound_3d.is_finite() && within(bound_3d, target_3d) {
@@ -4325,9 +4323,7 @@ fn refine_early_trim_bounds(
             break;
         }
         let accept_uv = uv_accept_threshold(et.lip, et.net2, floor_bound);
-        if let Ok(uv_diff) =
-            trim_uv_diff_within(&et.orig_trim, &et.reparamed, accept_uv, f64::INFINITY)
-        {
+        if let Ok(uv_diff) = trim_uv_diff_within(&et.orig_trim, &et.reparamed, accept_uv) {
             let refined_3d = (et.lip * Ivl::from(uv_diff) + et.net2).hi;
             if refined_3d.is_finite() {
                 if let Some(slot) = healed.cut_pieces.get_mut(et.cut_piece_idx) {
@@ -5310,5 +5306,64 @@ mod tests {
             r.as_ref().is_err_and(crate::SolidError::is_cancelled),
             "{r:?}"
         );
+    }
+
+    /// A two-edge face refused as not coincident names an upper bound on how far apart its
+    /// edges are, not a witness that they are farther apart than the tolerance. The removed
+    /// edge is a cubic `9 h s^2 (1 - s)` off the kept straight edge: `4 h / 3` at `s = 2 / 3`,
+    /// more than at any of the stations `0.25`, `0.5`, `0.75` a witness is read at.
+    #[test]
+    fn a_two_edge_face_refused_as_not_coincident_names_an_upper_bound() {
+        use super::*;
+        let (mut k, mut b, faces) = sector_with_two_edge_faces();
+        let (f, keep, gone) = faces[0];
+        let h = 0.01;
+        let ends = |b: &Brep, e: EdgeId| {
+            let (s, t) = edge::start_end_vertices(b, e).unwrap();
+            (
+                vertex::point(b, s.unwrap()).unwrap(),
+                vertex::point(b, t.unwrap()).unwrap(),
+            )
+        };
+        let (p, q) = ends(&b, keep);
+        let line = Curve::from(Line::create_line_segment(3, p, q, None).unwrap());
+        let (p, q) = ends(&b, gone);
+        let d = q - p;
+        // the axis the chord leans on least, made square to it
+        let axis = if d.x.abs() <= d.y.abs() && d.x.abs() <= d.z.abs() {
+            Vec3::new(1.0, 0.0, 0.0)
+        } else if d.y.abs() <= d.z.abs() {
+            Vec3::new(0.0, 1.0, 0.0)
+        } else {
+            Vec3::new(0.0, 0.0, 1.0)
+        };
+        let n = axis - d * (axis.dot(d) / d.dot(d));
+        let n = n * (1.0 / n.dot(n).sqrt());
+        let cpts = [
+            p,
+            p + d * (1.0 / 3.0),
+            p + d * (2.0 / 3.0) + n * (3.0 * h),
+            q,
+        ]
+        .map(CPoint::from_point)
+        .to_vec();
+        let nurb = Nurbs::new(cpts, 3, vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]).unwrap();
+        let cubic = Curve::from(BSplineCurve::from_nurb(nurb, 3, false));
+        for (e, c) in [(keep, line), (gone, cubic)] {
+            let interval = c.natural_interval();
+            let edge = b.edge_mut(e).unwrap();
+            edge.curve = Some(c);
+            edge.interval = interval;
+        }
+        let healed = collapse_two_edge_faces_of(&mut k, &mut b).unwrap();
+        let apart = healed
+            .refused_faces
+            .iter()
+            .find_map(|&(g, why)| match why {
+                Refusal::NotCoincident(d) if g == f => Some(d),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("the face is refused as not coincident: {healed:?}"));
+        assert!(apart >= 4.0 / 3.0 * h * (1.0 - 1.0e-12), "{apart}");
     }
 }
