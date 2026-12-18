@@ -764,7 +764,7 @@ pub enum Hit {
     },
     /// A visible sampled point of a point cloud (#8933).
     PointCloudPoint {
-        cloud: u64,
+        cloud: solidcraft_engine::doc::ids::ObjectId,
         cloud_name: String,
         index: usize,
         point: Vec3,
@@ -6004,6 +6004,26 @@ fn preview_points(app: &SolveApp) -> &[Vec3] {
     if app.dialog.is_some() && app.preview.active && !app.preview.rolled_back { &app.preview.points } else { &[] }
 }
 
+/// The construction axes the dialog's preview makes or moves, while that preview is shown, as
+/// segments the length a construction axis is drawn: an axis's dialog shows its axis before OK, as
+/// a plane's shows its plane.
+pub(crate) fn preview_axis_segments(app: &SolveApp) -> Vec<(Vec3, Vec3)> {
+    if app.dialog.is_none() || !app.preview.active || app.preview.rolled_back {
+        return Vec::new();
+    }
+    preview_axis_spans(app)
+}
+
+/// Each axis in the preview, from its tail to its head, the length it is drawn. Asks nothing of
+/// the dialog: the canvas takes it out of the app while it draws its arrows.
+pub(crate) fn preview_axis_spans(app: &SolveApp) -> Vec<(Vec3, Vec3)> {
+    if app.preview.axes.is_empty() {
+        return Vec::new();
+    }
+    let bb = view_bounds(app);
+    app.preview.axes.iter().map(|(o, d)| axis_span(app, &bb, *o, *d)).collect()
+}
+
 /// Construction points shown: (name, position).
 pub fn construction_points(app: &SolveApp) -> Vec<(String, Vec3)> {
     construction_points_in(&ShownSession::new(app)).into_iter().map(|(name, _, p)| (name, p)).collect()
@@ -9963,6 +9983,9 @@ fn highlight_key_with_projection_and_scene(app: &SolveApp, model_key: u64, route
     for p in preview_points(app) {
         [p.x, p.y, p.z].map(f64::to_bits).hash(&mut h);
     }
+    for (a, b) in preview_axis_segments(app) {
+        [a.x, a.y, a.z, b.x, b.y, b.z].map(f64::to_bits).hash(&mut h);
+    }
     // The routes' centrelines follow the shown placements (a drag moves them) and the routes
     // themselves (a command makes or edits one), so both belong to the key.
     routes.len().hash(&mut h);
@@ -10669,12 +10692,15 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     }
     // A round edge or face under the cursor (or picked) in an axis input shows its axis, and a
     // circle in a point input its centre, as construction geometry. The axis runs through the
-    // solid it belongs to, so it is drawn over the model.
+    // solid it belongs to, so it is drawn over the model. So does the axis an axis's dialog
+    // previews.
     let (round_axes, round_centres) = round_pick_feedback(app);
     let construction = sc.color(c4(t.construction_geom));
-    for (a, b) in round_axes {
+    for (a, b) in round_axes.into_iter().chain(preview_axis_segments(app)) {
         let len = a.dist(b);
-        let dash = view_size * 0.08;
+        // The line spans the whole model, so a close view of a large one lengthens the dashes to
+        // keep their count (each a line of the scene) bounded.
+        let dash = (view_size * 0.08).max(len / 400.0);
         let mut s = 0.0;
         while s < len {
             let e = (s + dash).min(len);

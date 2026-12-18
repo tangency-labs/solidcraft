@@ -1031,7 +1031,7 @@ fn cloned_datum_references_follow_the_copy() {
     let new_child_occ = s.doc.occurrences.iter().find(|o| o.parent == new_comp).unwrap().id;
     let axis =
         s.doc.features.iter().find(|f| f.component == new_comp && matches!(f.kind, solidcraft_doc::FeatureKind::ConstructionAxis { .. })).unwrap();
-    let solidcraft_doc::FeatureKind::ConstructionAxis { def } = &axis.kind else { panic!("expected a construction axis: {:?}", axis.kind) };
+    let solidcraft_doc::FeatureKind::ConstructionAxis { def, .. } = &axis.kind else { panic!("expected a construction axis: {:?}", axis.kind) };
     let solidcraft_doc::construct::AxisDef::TwoPoints { a, .. } = def else { panic!("expected a two-points axis: {def:?}") };
     match a {
         solidcraft_doc::construct::GeoRef::Datum { datum } => {
@@ -1053,7 +1053,7 @@ fn cloned_datum_references_follow_the_copy() {
     assert!(
         features().any(|f| matches!(
             &f.kind,
-            FeatureKind::ConstructionAxis { def: AxisDef::TwoPoints { a: GeoRef::Datum { datum }, .. } }
+            FeatureKind::ConstructionAxis { def: AxisDef::TwoPoints { a: GeoRef::Datum { datum }, .. }, .. }
                 if datum.path == [outside_occ] && datum.item == DatumItem::O
         )),
         "the copied axis keeps the outside origin point"
@@ -1126,7 +1126,7 @@ fn pasted_coil_and_datum_keep_the_selected_ancestor_occurrences() {
         };
         assert_eq!(path, &expected);
         assert_eq!(author_path, &author);
-        let FeatureKind::ConstructionAxis { def: AxisDef::TwoPoints { a: GeoRef::Datum { datum }, .. } } = &features.next().unwrap().kind else {
+        let FeatureKind::ConstructionAxis { def: AxisDef::TwoPoints { a: GeoRef::Datum { datum }, .. }, .. } = &features.next().unwrap().kind else {
             panic!("expected the copied datum axis");
         };
         assert_eq!(datum.path, expected);
@@ -1168,7 +1168,7 @@ fn pasted_coil_and_datum_go_through_the_parents_second_placement() {
         panic!("expected the copied Coil");
     };
     assert_eq!((path, author_path), (&expected, &expected));
-    let Some(FeatureKind::ConstructionAxis { def: AxisDef::TwoPoints { a: GeoRef::Datum { datum }, .. } }) = kinds.next() else {
+    let Some(FeatureKind::ConstructionAxis { def: AxisDef::TwoPoints { a: GeoRef::Datum { datum }, .. }, .. }) = kinds.next() else {
         panic!("expected the copied datum axis");
     };
     assert_eq!(datum.path, expected);
