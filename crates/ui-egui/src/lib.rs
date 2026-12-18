@@ -860,6 +860,14 @@ impl Services {
     }
 }
 
+/// How a person opens an existing sketch. The 3D brush keeps the current camera.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SketchOpen {
+    Edit,
+    InPlace,
+    KeepView,
+}
+
 /// The view before a sketch opened and the view that faced the sketch then (#7038).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PreSketchView {
@@ -4701,10 +4709,23 @@ impl SolveApp {
     }
 
     pub(crate) fn edit_sketch_at_view(&mut self, id: u64, placement: Option<(u64, &[u64])>, view: Option<u64>) {
-        self.open_sketch(id, placement, view, true);
+        self.open_sketch(id, placement, view, SketchOpen::Edit);
     }
 
-    pub(crate) fn open_sketch(&mut self, id: u64, placement: Option<(u64, &[u64])>, view: Option<u64>, turn: bool) {
+    /// A sketch past the marker or suppressed has no geometry to edit without moving the marker.
+    /// Finishing a rolled-back sketch or feature edit would restore its temporary marker.
+    pub(crate) fn can_edit_sketch_in_place(&self, id: u64) -> bool {
+        self.session.active_sketch != Some(id)
+            && self.session.sketch_restore_marker().is_none()
+            && self.pending_feature_edit.is_none()
+            && self.dialog.as_ref().is_none_or(|dialog| dialog.editing.is_none())
+            && self.session.model.state().sketch(id).is_some()
+    }
+
+    pub(crate) fn open_sketch(&mut self, id: u64, placement: Option<(u64, &[u64])>, view: Option<u64>, how: SketchOpen) {
+        if how == SketchOpen::InPlace && !self.can_edit_sketch_in_place(id) {
+            return;
+        }
         let activate = |app: &mut Self| {
             if let Some((component, path)) = placement {
                 let _ = app.run("component.activate", json!({"component": component, "occurrence": path.last(), "path": path}));
@@ -4724,7 +4745,7 @@ impl SolveApp {
         if self.session.doc.feature_index(id).is_none() {
             return;
         }
-        let marker = self.finish_sketch_for_edit();
+        let marker = if how == SketchOpen::InPlace { json!(false) } else { json!(self.finish_sketch_for_edit()) };
         if let Err(error) = crate::sketch_view::prepare_edit(self, "sketch.edit", &json!({"sketch":id})) {
             self.set_status(error, true);
             return;
@@ -4744,7 +4765,12 @@ impl SolveApp {
         let moved = (opened_in, &self.session.active_occurrence_path) != (context.0, &context.1);
         self.pre_sketch_component = moved.then_some(PreSketchComponent { sketch: id, component: context.0, path: context.1, opened_in });
         self.session.mark_sketch_entered_by_person();
-        if turn {
+        // Rolling to a sketch clears the pick in the engine. Leave the in-place editor with
+        // the same empty selection so Delete cannot act on the row that opened it.
+        if how == SketchOpen::InPlace && !self.session.selection.is_empty() {
+            let _ = self.run("select.clear", json!({}));
+        }
+        if how != SketchOpen::KeepView {
             self.open_sketch_camera(before, true);
         }
     }
