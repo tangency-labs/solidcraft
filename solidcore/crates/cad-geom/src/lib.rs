@@ -58,6 +58,7 @@ pub mod ray_frame;
 pub mod retained_triangle;
 pub mod rigid;
 pub mod ring;
+pub mod sheet_arc_bend;
 pub mod rolling_circle;
 pub mod run;
 pub mod simple_region;

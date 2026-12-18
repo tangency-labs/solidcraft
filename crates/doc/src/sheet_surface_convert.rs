@@ -4614,6 +4614,7 @@ impl Bent {
 /// another arc or turns half a turn or more stays a roll, and a note says why. An arc that does
 /// not run on into the line beside it is left for the caller to refuse.
 fn arcs_to_bends(segs: &[Seg2], curves: &[(String, String)], thickness: f64, flip: bool) -> Result<Bent> {
+    use cad_geom::sheet_arc_bend::{ArcBend, RollWhy, arc_bend};
     let n = segs.len();
     let mut notes = Vec::new();
     // Per arc: where its two neighbours' lines meet, and the bend's inside radius.
@@ -4621,40 +4622,37 @@ fn arcs_to_bends(segs: &[Seg2], curves: &[(String, String)], thickness: f64, fli
     for (i, seg) in segs.iter().enumerate() {
         let Seg2::Arc { radius, sweep, .. } = *seg else { continue };
         let id = curves.get(i).map_or("", |(c, _)| c.as_str());
-        let stays = |why: &str| format!("the arc `{id}` is a roll, not a bend: {why} (a bend needs a line on each side and less than half a turn)");
+        let stays = |why: &str| format!("the arc `{id}` is a roll, not a bend: {why} (a bend needs a line on each side and more than a hair's and less than half a turn)");
         if i == 0 || i + 1 == n {
             notes.push(stays("it ends the chain"));
             continue;
         }
-        let (Seg2::Line { a: a0, b: b0 }, Seg2::Line { a: a1, b: b1 }) = (&segs[i - 1], &segs[i + 1]) else {
-            notes.push(stays("it is beside another arc"));
-            continue;
-        };
-        if !(sweep.abs() < std::f64::consts::PI) {
-            notes.push(stays("it turns half a turn or more"));
-            continue;
+        match arc_bend(&segs[i - 1], seg, &segs[i + 1], SMOOTH) {
+            ArcBend::Bend { sharp } => {
+                // The material lies inward of the arc (the surface is its outside) as `pushed` reads it.
+                let inward = (sweep < 0.0) != flip;
+                let inside = if inward { radius - thickness } else { radius };
+                if !(inside > 0.0) {
+                    return err("a contour arc's radius is no larger than the sheet is thick");
+                }
+                sharps[i] = Some((sharp, inside));
+            }
+            // Not tangent to a line beside it: the caller refuses it, naming the arc.
+            ArcBend::Roll(RollWhy::NotTangent) => {}
+            ArcBend::Roll(RollWhy::NotBetweenLines) => notes.push(stays("it is beside another arc")),
+            ArcBend::Roll(RollWhy::NearStraight) => notes.push(stays("it turns almost nothing")),
+            ArcBend::Roll(RollWhy::HalfTurn) => notes.push(stays("it turns half a turn or more")),
+            ArcBend::Roll(RollWhy::NoSharp) => notes.push(stays("the lines beside it do not meet ahead of it")),
         }
-        // Not tangent to a line beside it: the caller refuses it, naming the arc.
-        let turn = |a: Vec2, b: Vec2| -> Option<f64> { Some(a.normalized()?.cross(b.normalized()?).abs().det_atan2(a.normalized()?.dot(b.normalized()?))) };
-        let tangent = turn(segs[i - 1].end_tangent(), seg.start_tangent()).is_some_and(|t| t <= SMOOTH)
-            && turn(seg.end_tangent(), segs[i + 1].start_tangent()).is_some_and(|t| t <= SMOOTH);
-        if !tangent || sweep.abs() <= SMOOTH {
-            continue;
+    }
+    // A line between two bends runs from one sharp to the next: not backwards.
+    for (i, seg) in segs.iter().enumerate() {
+        let Seg2::Line { a, b } = *seg else { continue };
+        let na = if i > 0 { sharps[i - 1].map_or(a, |(sharp, _)| sharp) } else { a };
+        let nb = if i + 1 < n { sharps[i + 1].map_or(b, |(sharp, _)| sharp) } else { b };
+        if !cad_geom::sheet_arc_bend::line_keeps_its_way(a, b, na, nb) {
+            return err("a contour line is too short for the bends at both its ends: no straight is left of it");
         }
-        let (Some(d0), Some(d1)) = ((*b0 - *a0).normalized(), (*b1 - *a1).normalized()) else { return err("a zero-length line in the contour") };
-        let den = d0.cross(d1);
-        if !(den.abs() > 1e-9) {
-            notes.push(stays("the lines beside it never meet"));
-            continue;
-        }
-        let sharp = *a0 + d0 * ((*a1 - *a0).cross(d1) / den);
-        // The material lies inward of the arc (the surface is its outside) as `pushed` reads it.
-        let inward = (sweep < 0.0) != flip;
-        let inside = if inward { radius - thickness } else { radius };
-        if !(inside > 0.0) {
-            return err("a contour arc's radius is no larger than the sheet is thick");
-        }
-        sharps[i] = Some((sharp, inside));
     }
     let mut out = Bent { segs: Vec::with_capacity(n), curves: Vec::with_capacity(n), radii: Vec::new(), notes };
     let mut pending = None;
