@@ -4502,6 +4502,196 @@ fn feature_body_selection_review_regressions() {
     }
 }
 
+/// `Feature::participant_features` lets `solid.hole` and primitive booleans (`solid.box`,
+/// `solid.cylinder`, `solid.sphere`, `solid.torus`, `solid.cone`, `solid.wedge`) target upstream
+/// features dynamically so downstream cuts/joins/holes follow body count changes, preserve
+/// references across edits and save/reopen, and warn/error on partial/total loss.
+#[test]
+fn feature_body_selection_participant_features_for_primitives_and_holes() {
+    let strict = || {
+        let mut s = Session::default();
+        s.param_check = crate::schema::ParamCheck::Strict;
+        s
+    };
+    let vol = |s: &Session, name: &str| {
+        let st = s.model.state();
+        let body = st.body(name).unwrap_or_else(|| {
+            let live: Vec<&str> = st.bodies.iter().map(|b| b.name.as_str()).collect();
+            panic!("missing body `{name}` (live: {live:?})")
+        });
+        solidcraft_kernel::measure(&body.body).unwrap().volume
+    };
+
+    // 1. Primitive Box Cut with `target_features` tracks pattern count growth and leaves bystanders untouched.
+    {
+        let mut s = strict();
+        s.execute("parameters.add", &json!({"name": "n", "expression": "2", "unit": ""})).unwrap();
+        // Plates along X: each 4 x 20 x 10 (volume = 800), spaced by 10 mm along X (x in [0..4], [10..14], ...).
+        s.execute("solid.box", &json!({"length": 4, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Plate", "name": "PlateBox"}))
+            .unwrap();
+        let pat_id = s
+            .execute("solid.pattern.rectangular", &json!({"bodies": ["Plate"], "dir1": [1, 0, 0], "count1": "n", "spacing1": 10, "name": "PlatePat"}))
+            .unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        // Bystander overlapping the cut box at x = [5..8], must stay untouched (volume = 3 * 20 * 10 = 600).
+        s.execute("solid.box", &json!({"length": 3, "width": 20, "height": 10, "corner": [5, 0, 0], "operation": "new", "body_name": "Bystander"}))
+            .unwrap();
+        // Cut box spanning x = [-5..60], y = [5..15] (10 mm wide), z = [5..10] (5 mm deep):
+        // cuts a U-slot removing 4 * 10 * 5 = 200 from the seed Plate and every patterned copy (leaving 600).
+        let cut_id = s
+            .execute(
+                "solid.box",
+                &json!({
+                    "length": 65,
+                    "width": 10,
+                    "height": 5,
+                    "corner": [-5, 5, 5],
+                    "operation": "cut",
+                    "targets": ["Plate"],
+                    "target_features": ["PlatePat"],
+                    "name": "SlotCut"
+                }),
+            )
+            .unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(s.doc.feature(cut_id).unwrap().participants, vec!["Plate".to_string()]);
+        assert_eq!(s.doc.feature(cut_id).unwrap().participant_features, vec![solidcraft_doc::FeatureId(pat_id)]);
+        assert!((vol(&s, "Plate") - 600.0).abs() < 1e-3, "Plate got {}", vol(&s, "Plate"));
+        assert!((vol(&s, "Plate (2)") - 600.0).abs() < 1e-3, "Plate (2) got {}", vol(&s, "Plate (2)"));
+        assert!((vol(&s, "Bystander") - 600.0).abs() < 1e-3, "bystander must not be cut");
+
+        // Growing `n` from 2 to 4 automatically cuts the 2 newly created plates too.
+        s.execute("parameters.change", &json!({"name": "n", "expression": "4"})).unwrap();
+        for name in ["Plate", "Plate (2)", "Plate (3)", "Plate (4)"] {
+            assert!((vol(&s, name) - 600.0).abs() < 1e-3, "{name} expected 600, got {}", vol(&s, name));
+        }
+        assert!((vol(&s, "Bystander") - 600.0).abs() < 1e-3);
+
+        // `timeline.redefine` changing only width keeps both `participants` and `participant_features` intact.
+        s.execute(
+            "timeline.redefine",
+            &json!({
+                "feature": cut_id,
+                "command": "solid.box",
+                "params": {"length": 65, "width": 5, "height": 5, "corner": [-5, 5, 5], "operation": "cut"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(s.doc.feature(cut_id).unwrap().participants, vec!["Plate".to_string()]);
+        assert_eq!(s.doc.feature(cut_id).unwrap().participant_features, vec![solidcraft_doc::FeatureId(pat_id)]);
+        // Now removes 4 * 5 * 5 = 100 per plate -> 700 remaining.
+        for name in ["Plate", "Plate (2)", "Plate (3)", "Plate (4)"] {
+            assert!((vol(&s, name) - 700.0).abs() < 1e-3, "{name} after redefine expected 700, got {}", vol(&s, name));
+        }
+
+        // Save/reopen round-trip preserves `participant_features`.
+        let saved = serde_json::to_string(&*s.doc).unwrap();
+        let reopened = solidcraft_doc::format::read(&saved).unwrap();
+        assert_eq!(reopened.feature(cut_id).unwrap().participant_features, vec![solidcraft_doc::FeatureId(pat_id)]);
+    }
+
+    // 2. Hole with feature-only `target_features` drills through stacked patterned plates as count
+    //    grows, leaves a collinear bystander undrilled, and warns/errors on partial/total loss.
+    {
+        let mut s = strict();
+        s.execute("parameters.add", &json!({"name": "n", "expression": "2", "unit": ""})).unwrap();
+        // Plates stacked along X: each 4 x 20 x 20 (volume = 1600), spaced by 10 mm along X.
+        let box_id = s
+            .execute("solid.box", &json!({"length": 4, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "P", "name": "PlateBox"}))
+            .unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        let pat_id = s
+            .execute("solid.pattern.rectangular", &json!({"bodies": ["P"], "dir1": [1, 0, 0], "count1": "n", "spacing1": 10, "name": "PlatePat"}))
+            .unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        // Collinear bystander at x = [5..8] (volume = 3 * 20 * 20 = 1200) must stay undrilled.
+        s.execute("solid.box", &json!({"length": 3, "width": 20, "height": 20, "corner": [5, 0, 0], "operation": "new", "body_name": "Guard"}))
+            .unwrap();
+
+        // Through-all hole along +X at (0, 10, 10), diameter 6 (radius 3) -> removes pi * 9 * 4 per plate.
+        let hole_vol = std::f64::consts::PI * 9.0 * 4.0;
+        let hole_id = s
+            .execute(
+                "solid.hole",
+                &json!({
+                    "position": [0, 10, 10],
+                    "direction": [1, 0, 0],
+                    "diameter": 6,
+                    "target_features": ["PlateBox", "PlatePat"],
+                    "name": "ThruHole"
+                }),
+            )
+            .unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        assert!(s.doc.feature(hole_id).unwrap().participants.is_empty());
+        assert_eq!(s.doc.feature(hole_id).unwrap().participant_features, vec![solidcraft_doc::FeatureId(box_id), solidcraft_doc::FeatureId(pat_id)]);
+        assert!((vol(&s, "P") - (1600.0 - hole_vol)).abs() < 1e-2);
+        assert!((vol(&s, "P (2)") - (1600.0 - hole_vol)).abs() < 1e-2);
+        assert!((vol(&s, "Guard") - 1200.0).abs() < 1e-3, "Guard must not be drilled");
+
+        // Growing `n` to 4 drills all 4 patterned plates and still spares Guard.
+        s.execute("parameters.change", &json!({"name": "n", "expression": "4"})).unwrap();
+        for name in ["P", "P (2)", "P (3)", "P (4)"] {
+            assert!((vol(&s, name) - (1600.0 - hole_vol)).abs() < 1e-2, "{name} got {}", vol(&s, name));
+        }
+        assert!((vol(&s, "Guard") - 1200.0).abs() < 1e-3);
+
+        // Suppressing PlatePat alone warns and still drills PlateBox (`P`); suppressing both errors.
+        s.execute("timeline.suppress", &json!({"feature": pat_id, "suppressed": true})).unwrap();
+        let partial = s.model.result(hole_id).unwrap();
+        assert!(partial.error.is_none(), "expected warning while PlateBox is live: {:?}", partial.error);
+        assert!(partial.warning.is_some(), "expected warning for suppressed PlatePat");
+        assert!((vol(&s, "P") - (1600.0 - hole_vol)).abs() < 1e-2);
+
+        s.execute("timeline.suppress", &json!({"feature": box_id, "suppressed": true})).unwrap();
+        assert!(s.model.result(hole_id).and_then(|r| r.error.as_ref()).is_some(), "Hole with 0 remaining live target bodies must error");
+    }
+
+    // 3. Partial-failure tolerance on a primitive Join: suppressing one referenced feature warns
+    //    and still joins the remaining live explicit target body.
+    {
+        let mut s = strict();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Keep", "name": "KeepBox"}))
+            .unwrap();
+        let drop_id = s
+            .execute(
+                "solid.box",
+                &json!({"length": 10, "width": 10, "height": 10, "corner": [30, 0, 0], "operation": "new", "body_name": "Drop", "name": "DropBox"}),
+            )
+            .unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        let cyl_id = s
+            .execute(
+                "solid.cylinder",
+                &json!({
+                    "base": [5, 5, 10],
+                    "axis": [0, 0, 1],
+                    "radius": 2,
+                    "height": 5,
+                    "operation": "join",
+                    "targets": ["Keep"],
+                    "target_features": [drop_id],
+                    "name": "PinJoin"
+                }),
+            )
+            .unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        s.execute("timeline.suppress", &json!({"feature": drop_id, "suppressed": true})).unwrap();
+        let res = s.model.result(cyl_id).unwrap();
+        assert!(res.error.is_none(), "expected warning, not error: {:?}", res.error);
+        assert!(res.warning.is_some(), "expected warning for suppressed target feature");
+        let expected = 1000.0 + std::f64::consts::PI * 4.0 * 5.0;
+        assert!((vol(&s, "Keep") - expected).abs() < 1e-2, "Keep expected {expected}, got {}", vol(&s, "Keep"));
+    }
+}
+
 /// #29925: a ball r 0.1 with a hole r 0.05 cut through it, the hole's axis 0.05001 from the
 /// centre, so it breaks out through the side by 1e-5 and leaves of the ball's seam two arcs
 /// 1e-5 long, from each pole to the hole. Moved by (100000, -200000, 50000), it measured as

@@ -1566,6 +1566,8 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
             | FeatureKind::Cone { .. }
             | FeatureKind::Wedge { .. }
     );
+    let participant_feature_cmd = primitive || matches!(kind, FeatureKind::Hole { .. });
+    let participant_features = if participant_feature_cmd { feature_body_refs(s, p, "target_features", UNKNOWN_COMMAND)? } else { Vec::new() };
     let (participants, key) = match string_list(UNKNOWN_COMMAND, p, "participants")? {
         v if v.is_empty() && primitive => (string_list(UNKNOWN_COMMAND, p, "targets")?, "targets"),
         v => (v, "participants"),
@@ -1582,6 +1584,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     let participants = if participants.is_empty()
         && !primitive
         && kind.target_features().is_empty()
+        && participant_features.is_empty()
         && (matches!(str_(p, "operation").and_then(Operation::parse), Some(Operation::Cut | Operation::Intersect))
             || matches!(&kind, FeatureKind::Extrude { operation: Operation::Cut | Operation::Intersect, .. } | FeatureKind::Hole { .. }))
         && s.cut_takes_every_body(&s.model.state())
@@ -1627,6 +1630,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         // A cut made now gives a body's name to its largest piece (#29302).
         f.name_kept_by = solidcraft_doc::names_pieces_by_size(f).then(Vec::new);
         f.participants = participants;
+        f.participant_features = participant_features;
         f.touching = touching;
         f.keep_removed = keep_removed;
         f.edge_refs = refs;
@@ -8160,10 +8164,14 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     };
     let mut p = p.clone();
     let targets = string_list(cmd, &p, "targets")?;
+    let target_features = feature_body_refs(s, &p, "target_features", cmd)?;
     if p.get("participants").is_none() {
         // The bodies to drill, as `targets` (like an extrude's): its participants.
         if !targets.is_empty() {
             p["participants"] = json!(targets);
+        } else if !target_features.is_empty() {
+            // Dynamic feature targets alone: leave static participants empty so only the
+            // resolved feature bodies are drilled.
         } else if position_in_component && let Some(body) = str_(&p, "body") {
             p["participants"] = json!([body]);
         } else if let Some(body) = points.as_ref().filter(|(sp, _, _)| !sp.single).and_then(|(sp, _, _)| sketch_face_body(s, sp.sketch.0)) {

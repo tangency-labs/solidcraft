@@ -8904,6 +8904,79 @@ fn feature_body_selection_guards_and_align_feature_picks() {
     );
 }
 
+/// Primitive boolean dialogs (`solid.box`) and `solid.hole` accept mixed `Sel::Body` and
+/// `Sel::Feature` picks in Target Bodies, emit `targets` + `target_features`, execute cleanly,
+/// and restore mixed picks intact when reopened for edit.
+#[test]
+fn feature_body_selection_primitives_and_hole_dialogs() {
+    let mut app = app_with(json!([
+        {"command": "solid.box", "params": {"length": 4, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "Plate", "name": "PlateBox"}},
+        {"command": "solid.pattern.rectangular", "params": {"bodies": ["Plate"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 10, "name": "PlatePat"}},
+        {"command": "solid.box", "params": {"length": 4, "width": 20, "height": 20, "corner": [25, 0, 0], "operation": "new", "body_name": "Extra", "name": "ExtraBox"}}
+    ]));
+    let pat_id = app.session.doc.find_feature("PlatePat").unwrap().id;
+
+    // 1. Box Cut Target Bodies accepts feature-only and mixed picks, preserves across sync,
+    //    executes cleanly, and restores on Edit.
+    app.session.selection.clear();
+    app.start("solid.box");
+    {
+        let s = &app.session;
+        let d = app.dialog.as_mut().unwrap();
+        if let crate::dialogs::Kind::Primitive { operation, fields, .. } = &mut d.kind {
+            *operation = crate::op_auto::CUT;
+            for (k, v) in fields.iter_mut() {
+                match *k {
+                    "length" => *v = "35 mm".into(),
+                    "width" => *v = "6 mm".into(),
+                    "height" => *v = "6 mm".into(),
+                    _ => {}
+                }
+            }
+        }
+        crate::dialogs::targets::sync(s, d);
+        let t_idx = d.inputs.iter().position(|i| i.label == crate::dialogs::targets::TARGETS).expect("Box Target Bodies");
+        assert_eq!(d.inputs[t_idx].accept, crate::selection::BODY_OR_FEATURE);
+        d.inputs[t_idx].items = vec![Sel::Feature { id: pat_id }];
+        crate::dialogs::targets::sync(s, d);
+        assert_eq!(d.inputs[t_idx].items, vec![Sel::Feature { id: pat_id }], "feature-only pick must survive sync");
+        d.inputs[t_idx].items.push(Sel::Body { name: "Extra".into() });
+    }
+    let box_cmds = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(box_cmds[0].0, "solid.box");
+    assert_eq!(box_cmds[0].1["targets"], json!(["Extra"]));
+    assert_eq!(box_cmds[0].1["target_features"], json!([pat_id]));
+    let box_id = app.run(&box_cmds[0].0, box_cmds[0].1.clone()).unwrap()["feature"].as_u64().unwrap();
+    app.dialog = None;
+
+    let reopened_box = crate::dialogs::for_feature(&app, box_id, None).unwrap();
+    let box_targets = reopened_box.inputs.iter().find(|i| i.label == crate::dialogs::targets::TARGETS).expect("Box Target Bodies on edit");
+    assert_eq!(box_targets.items, vec![Sel::Body { name: "Extra".into() }, Sel::Feature { id: pat_id }]);
+
+    // 2. Hole Target Bodies accepts mixed Sel::Body + Sel::Feature, emits both, executes, and restores on Edit.
+    app.session.selection.clear();
+    app.start("solid.hole");
+    {
+        let s = &app.session;
+        let d = app.dialog.as_mut().unwrap();
+        let face = crate::dialogs::face_sel(s, Vec3::new(0.0, 10.0, 10.0)).expect("Plate -X face");
+        d.inputs[0].items = vec![face];
+        let t_idx = d.inputs.iter().position(|i| i.label == crate::dialogs::targets::TARGETS).expect("Hole Target Bodies");
+        assert_eq!(d.inputs[t_idx].accept, crate::selection::BODY_OR_FEATURE);
+        d.inputs[t_idx].items = vec![Sel::Body { name: "Extra".into() }, Sel::Feature { id: pat_id }];
+    }
+    let hole_cmds = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(hole_cmds[0].0, "solid.hole");
+    assert_eq!(hole_cmds[0].1["targets"], json!(["Extra"]));
+    assert_eq!(hole_cmds[0].1["target_features"], json!([pat_id]));
+    let hole_id = app.run(&hole_cmds[0].0, hole_cmds[0].1.clone()).unwrap()["feature"].as_u64().unwrap();
+    app.dialog = None;
+
+    let reopened_hole = crate::dialogs::for_feature(&app, hole_id, None).unwrap();
+    let hole_targets = reopened_hole.inputs.iter().find(|i| i.label == crate::dialogs::targets::TARGETS).expect("Hole Target Bodies on edit");
+    assert_eq!(hole_targets.items, vec![Sel::Body { name: "Extra".into() }, Sel::Feature { id: pat_id }]);
+}
+
 /// #25827: Vertex Chamfer opens its panel with the selected corners and cuts nothing until OK,
 /// by the distance typed there; the finished feature opens in the same panel.
 #[test]
