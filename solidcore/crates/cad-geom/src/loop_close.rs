@@ -416,7 +416,7 @@ mod tests {
             &[(6.0, 0.001), (6.0, 3.0), (4.0, 3.0), (4.0, 0.002)],
             (5.0, 1.5),
         );
-        let closed = close_chains(&[near.clone()], &sheet(false), 0.01).unwrap();
+        let closed = close_chains(std::slice::from_ref(&near), &sheet(false), 0.01).unwrap();
         assert_ends(&closed.ends, &[[(6.0, 0.0), (4.0, 0.0)]]);
         assert!((area(&closed.loops[0]) - 6.0).abs() < 1e-9);
         assert_eq!(
