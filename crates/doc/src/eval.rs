@@ -4146,6 +4146,9 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // document does not say which bodies are sheets, and a mirror of solids rebuilds to the
         // same body.
         "mirror-sheet-flat-32967".hash(&mut h);
+        // And those predating the mirror's doubled faces keeping their names through a later
+        // rebuild of the sheet (the provenance record is written afresh on the mirror).
+        "mirror-sheet-provenance".hash(&mut h);
     }
     if let FeatureKind::Pattern { features, bodies, pattern: PatternKind::Path { .. }, .. } = &f.kind
         && bodies.is_empty()
@@ -7649,7 +7652,10 @@ fn names_alone(b: &ModelBody, f: &Feature) -> bool {
         l.history.faces.iter().all(|face| !face.origins.is_empty())
             && l.operands.iter().all(|operand| match operand.as_ref() {
                 Operand::Made(roles) | Operand::CopiedTool { roles, .. } | Operand::Rebuilt { roles, .. } => roles.iter().all(|r| !r.is_empty()),
-                Operand::Grown { faces, .. } => faces.iter().all(Option::is_some),
+                Operand::Grown { faces, names, .. } => {
+                    faces.iter().all(Option::is_some) && names.as_ref().is_none_or(|n| n.iter().all(Option::is_some))
+                }
+                Operand::Halves { faces } => faces.iter().all(Option::is_some),
                 Operand::Stage(stage) => exact(&stage.lineage),
                 Operand::Body(_) | Operand::Historical(_) | Operand::Copy { .. } | Operand::Inner(_) => true,
             })
@@ -13474,6 +13480,7 @@ fn absorb_sheet_cuts(
                 // Its body is no longer as it built it: what it said of the body's faces is gone.
                 if let Some(sk) = after.surface_sheets.get_mut(i) {
                     sk.parts.clear();
+                    sk.mirror_join = None;
                 }
                 if let Some(sk) = after.surface_sheets.get_mut(i).filter(|sk| sk.altered_by.is_none()) {
                     sk.altered_by = Some(f.name.clone());
@@ -13503,6 +13510,7 @@ fn absorb_sheet_cuts(
         if let Some(b) = after.bodies.iter_mut().find(|b| b.name == sk.body) {
             more::replace_traced_sheet_body(b, built, lineage, &sk.frames);
         }
+        sk.mirror_join = None;
         after.surface_sheets.set(i, sk);
     }
     note_press_in_hardware(doc, before, after, f, warning);
@@ -23437,15 +23445,119 @@ fn scale_sheet_holes(st: &mut ModelState, bodies: &[crate::BodyName], m: &crate:
 /// Only the sheet is doubled: the model body stays the joined solid, as the mirror made it, so
 /// what is built on it after (a fillet along the seam, a cut across it, an export) sees the same
 /// body it always did. The sheet is the model's own, and its flat pattern reads both halves.
-fn doubled_sheet(sheet: &crate::SurfaceSheet, joined: &Body, m: &crate::Mat) -> Option<crate::SurfaceSheet> {
-    let mut doubled = sheet.doubled(m)?;
+fn doubled_sheet(
+    sheet: &crate::SurfaceSheet,
+    source: &crate::ModelBody,
+    joined: &Body,
+    joined_lineage: Option<&crate::lineage::Lineage>,
+    feature: u64,
+    m: &crate::Mat,
+) -> Option<crate::SurfaceSheet> {
+    let (mut doubled, copy_parts) = sheet.doubled(m)?;
     let built = doubled.build().ok()?;
     let (a, b) = (solidcraft_kernel::measure_mass(&built).ok()?, solidcraft_kernel::measure_mass(joined).ok()?);
     let far = b.bbox.size().len().max(1.0);
     let near = |x: f64, y: f64| (x - y).abs() <= 1e-6 * y.abs().max(1.0);
     let at = |p: Vec3, q: Vec3| p.dist(q) <= 1e-6 * far;
-    (near(a.volume, b.volume) && a.centroid.dist(b.centroid) <= 1e-6 * far && at(a.bbox.min, b.bbox.min) && at(a.bbox.max, b.bbox.max))
-        .then_some(doubled)
+    if !(near(a.volume, b.volume) && a.centroid.dist(b.centroid) <= 1e-6 * far && at(a.bbox.min, b.bbox.min) && at(a.bbox.max, b.bbox.max)) {
+        return None;
+    }
+    // Record how the doubled build's faces came from the two halves and where the joined body
+    // keeps them, so the first later rebuild of the sheet keeps the names it had.
+    if let Some(join) = mirror_join_of(sheet, &doubled, &copy_parts, source, joined_lineage, feature) {
+        doubled.mirror_join = Some(join);
+    }
+    Some(doubled)
+}
+
+/// The mirror provenance of `doubled`, a sheet a combined mirror `feature` doubled from `sheet`:
+/// each face of its build matched to the original or copy half's parts (`copy_parts`), and to the
+/// face of the joined body its lineage says it came from. None unless every face maps.
+fn mirror_join_of(
+    sheet: &crate::SurfaceSheet,
+    doubled: &crate::SurfaceSheet,
+    copy_parts: &[Option<crate::sheet_surface_convert::SheetFace>],
+    source: &crate::ModelBody,
+    joined_lineage: Option<&crate::lineage::Lineage>,
+    feature: u64,
+) -> Option<crate::sheet_surface_convert::MirrorJoin> {
+    use crate::lineage::FaceName;
+    use crate::sheet_surface_convert::{MirrorJoin, MirrorJoinFace, SheetFace};
+    let original: Vec<(usize, &SheetFace)> =
+        sheet.parts.iter().enumerate().filter_map(|(i, p)| p.as_ref().map(|p| (i, p))).collect();
+    let copy: Vec<(usize, &SheetFace)> =
+        copy_parts.iter().enumerate().filter_map(|(i, p)| p.as_ref().map(|p| (i, p))).collect();
+    let source_names = crate::naming::names(source);
+    let suffix = format!("@F{feature}.1");
+    // Where the joined body has each original or copy half's face. A joined face merged across
+    // the seam has origins from both halves; each origin finds that joined face.
+    let mut joined_at: std::collections::HashMap<(bool, usize), Option<usize>> = std::collections::HashMap::new();
+    if let Some(lineage) = joined_lineage {
+        for (jf, face) in lineage.history.faces.iter().enumerate() {
+            for origin in &face.origins {
+                if let solidcraft_kernel::history::FaceOrigin::Face { operand, face } = *origin {
+                    let copy_side = match operand {
+                        0 => Some(false),
+                        1 => Some(true),
+                        _ => None,
+                    };
+                    if let Some(copy_side) = copy_side {
+                        joined_at
+                            .entry((copy_side, face))
+                            .and_modify(|slot| {
+                                if *slot != Some(jf) {
+                                    *slot = None;
+                                }
+                            })
+                            .or_insert(Some(jf));
+                    }
+                }
+            }
+        }
+    }
+    let mut faces = Vec::with_capacity(doubled.parts.len());
+    let mut names = Vec::with_capacity(doubled.parts.len());
+    for part in &doubled.parts {
+        let Some(part) = part.as_ref() else {
+            faces.push(None);
+            names.push(None);
+            continue;
+        };
+        let orig_hit: Vec<usize> = original.iter().filter(|(_, p)| *p == part).map(|(i, _)| *i).collect();
+        let copy_hit: Vec<usize> = copy.iter().filter(|(_, p)| *p == part).map(|(i, _)| *i).collect();
+        let (at, is_copy) = match (orig_hit.as_slice(), copy_hit.as_slice()) {
+            ([source], []) => (*source, false),
+            ([], [source]) => (*source, true),
+            _ => return None,
+        };
+        let joined = joined_at.get(&(is_copy, at)).copied().flatten();
+        faces.push(Some(MirrorJoinFace { source: at, copy: is_copy, joined }));
+        let info = source_names.info.get(at)?;
+        let name = source_names.faces.get(at)?;
+        let add = |s: &str| format!("{s}{suffix}");
+        names.push(Some(if is_copy {
+            FaceName {
+                name: format!("{name}{suffix}"),
+                aliases: info.aliases.iter().map(|a| add(a)).collect(),
+                synonyms: info.synonyms.iter().map(|a| add(a)).collect(),
+                verified: info.verified,
+                former: info.former.as_ref().map(|f| add(f)),
+            }
+        } else {
+            FaceName {
+                name: name.clone(),
+                aliases: info.aliases.clone(),
+                synonyms: info.synonyms.clone(),
+                verified: info.verified,
+                former: info.former.clone(),
+            }
+        }));
+    }
+    let mut seen = std::collections::HashSet::new();
+    if faces.iter().flatten().any(|f| !seen.insert((f.copy, f.source))) {
+        return None;
+    }
+    Some(MirrorJoin { feature, instance: 1, faces, names })
 }
 
 /// Whether scaling a body about `origin` by effective factors `eff` leaves `t` unmoved and
@@ -33323,10 +33435,10 @@ fn eval_feature_kind(
                             // `SurfaceSheet::doubled`). The body stays the joined solid; only the
                             // sheet record grows.
                             let doubled = if parts.len() == 1 {
-                                st.surface_sheets
-                                    .iter()
-                                    .position(|s| s.body == p.mb.name)
-                                    .and_then(|i| doubled_sheet(st.surface_sheets.get(i)?, &parts[0].0, &p.own).map(|s| (i, s)))
+                                st.surface_sheets.iter().position(|s| s.body == p.mb.name).and_then(|i| {
+                                    doubled_sheet(st.surface_sheets.get(i)?, &p.mb, &parts[0].0, parts[0].1.as_ref(), f.id, &p.own)
+                                        .map(|s| (i, s))
+                                })
                             } else {
                                 None
                             };
@@ -33391,10 +33503,17 @@ fn eval_feature_kind(
                     let mut outputs = vec![mb.name.clone()];
                     // The same doubling as a unique target's mirror (see above).
                     let doubled = if pieces.len() == 1 {
-                        st.surface_sheets
-                            .iter()
-                            .position(|s| s.body == mb.name)
-                            .and_then(|i| doubled_sheet(st.surface_sheets.get(i)?, &pieces[0], &p.own).map(|s| (i, s)))
+                        st.surface_sheets.iter().position(|s| s.body == mb.name).and_then(|i| {
+                            doubled_sheet(
+                                st.surface_sheets.get(i)?,
+                                &mb,
+                                &pieces[0],
+                                lineages.first().and_then(|l| l.as_ref()),
+                                f.id,
+                                &p.own,
+                            )
+                            .map(|s| (i, s))
+                        })
                     } else {
                         None
                     };

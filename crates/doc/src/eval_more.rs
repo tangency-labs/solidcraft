@@ -1306,7 +1306,14 @@ fn convert_to_sheet(
     let none = vec![None; source.body.face_count()];
     let before = match &plain {
         Some((p, traced)) => {
-            crate::lineage::SheetBefore { name: &mb.name, body: &p.body, faces: p.body.face_count(), parts: &none, made: Some(traced) }
+            crate::lineage::SheetBefore {
+                name: &mb.name,
+                body: &p.body,
+                model: &mb,
+                faces: p.body.face_count(),
+                parts: &none,
+                made: Some(traced),
+            }
         }
         None => crate::lineage::SheetBefore::found(&mb, &none),
     };
@@ -1831,6 +1838,7 @@ fn rebuild_surface_sheet(st: &mut ModelState, i: usize) -> Result<()> {
     let b = st.bodies.iter_mut().find(|b| b.name == sk.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", sk.body)))?;
     let lineage = crate::lineage::SheetBefore::of(b, &prev).and_then(|before| crate::lineage::sheet_lineage(Some(before), &sk, &solid));
     replace_traced_sheet_body(b, solid, lineage, &sk.frames);
+    sk.mirror_join = None;
     st.surface_sheets.set(i, sk);
     Ok(())
 }

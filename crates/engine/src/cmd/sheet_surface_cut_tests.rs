@@ -1125,6 +1125,11 @@ fn a_square_notch_across_a_bend_of_a_mirror_doubled_sheet_folds_with_the_flat() 
     run(&mut s, "sheet.unfold", json!({}));
     run(&mut s, "sheet.refold", json!({}));
     assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "after refold: {} vs {want}", exact_volume(&s));
+    // The first feature after the combined mirror keeps the faces of both halves named exactly,
+    // so a sketch can be drawn on a face of either half (original, copy, base and flange).
+    run(&mut s, "sketch.create", json!({"plane": {"face": [25, 30, T]}, "name": "OnOriginal"}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [-25, 30, T]}, "name": "OnCopy"}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [-25, 0, 12]}, "name": "OnFlangeCopy"}));
 }
 
 /// A fold beside a flange whose bend a notch took away, cut while the sheet was unfolded, is

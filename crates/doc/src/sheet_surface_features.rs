@@ -3112,6 +3112,7 @@ impl SurfaceSheet {
             Rigid3 { x: if mirror { x * -1.0 } else { x }, y, z, shift: crate::apply_point(m, r.shift) }
         };
         let mut out = self.clone();
+        out.mirror_join = None;
         out.body = body.to_string();
         out.places = self.places.iter().map(|p| p.map(place)).collect();
         out.flat = place(self.flat);
@@ -3138,8 +3139,12 @@ impl SurfaceSheet {
     /// already keeps a change its flat can't hold, and for a sheet with perforation fields (their
     /// grids would have to run over both halves). The body is not built here: see
     /// [`Self::build`].
-    pub fn doubled(&self, m: &crate::Mat) -> Option<SurfaceSheet> {
-        if self.altered_by.is_some() || !self.perforations.is_empty() || !self.perforation_joints.is_empty() {
+    pub fn doubled(&self, m: &crate::Mat) -> Option<(SurfaceSheet, Vec<Option<crate::sheet_surface_convert::SheetFace>>)> {
+        if self.altered_by.is_some()
+            || self.mirror_join.is_some()
+            || !self.perforations.is_empty()
+            || !self.perforation_joints.is_empty()
+        {
             return None;
         }
         let mut copy = self.copied(&self.body, m)?;
@@ -3169,6 +3174,29 @@ impl SurfaceSheet {
             fresh.insert(panel.name.clone(), name);
         }
         let key = |name: &str| fresh.get(name).cloned().unwrap_or_else(|| name.to_string());
+        // What made each panel, by its key: the copy's bend's rim and the panel a fold was parted
+        // from named by their panel's new key too.
+        let rename_part = |part: &mut SheetPart, fresh: &std::collections::HashMap<String, String>| {
+            let names: Vec<&mut String> = match part {
+                SheetPart::Cap { panel, .. }
+                | SheetPart::Rim { panel, .. }
+                | SheetPart::Bend { panel, .. }
+                | SheetPart::BendEnd { panel, .. }
+                | SheetPart::Tab { panel, .. } => vec![panel],
+                SheetPart::Relief { panels } => panels.iter_mut().collect(),
+                _ => Vec::new(),
+            };
+            for name in names {
+                if let Some(new) = fresh.get(name.as_str()) {
+                    *name = new.clone();
+                }
+            }
+        };
+        // The copy's parts as its own build reports them, with its panels' new keys.
+        let mut copy_parts = std::mem::take(&mut copy.parts);
+        for face in copy_parts.iter_mut().flatten() {
+            rename_part(&mut face.part, &fresh);
+        }
         let mut out = self.clone();
         for panel in &mut copy.sheet.panels {
             panel.name = key(&panel.name);
@@ -3239,24 +3267,6 @@ impl SurfaceSheet {
         for (j, end) in copy.kept_ends {
             out.kept_ends.push((j + jn, end));
         }
-        // What made each panel, by its key: the copy's bend's rim and the panel a fold was parted
-        // from named by their panel's new key too.
-        let rename_part = |part: &mut SheetPart, fresh: &std::collections::HashMap<String, String>| {
-            let names: Vec<&mut String> = match part {
-                SheetPart::Cap { panel, .. }
-                | SheetPart::Rim { panel, .. }
-                | SheetPart::Bend { panel, .. }
-                | SheetPart::BendEnd { panel, .. }
-                | SheetPart::Tab { panel, .. } => vec![panel],
-                SheetPart::Relief { panels } => panels.iter_mut().collect(),
-                _ => Vec::new(),
-            };
-            for name in names {
-                if let Some(new) = fresh.get(name.as_str()) {
-                    *name = new.clone();
-                }
-            }
-        };
         use crate::sheet_surface_convert::PanelMade;
         for (name, made) in &mut copy.recipes {
             *name = key(name);
@@ -3277,10 +3287,11 @@ impl SurfaceSheet {
         // them apart: the flat joins the sheet's pieces with a union, and material the copy lays
         // over the sheet's own would have the shared area counted once, leaving the blank short
         // of what one half needs. Refused then, as a mirror the flat has no room for.
+        out.mirror_join = None;
         if out.copy_overlaps_in_flat(self) {
             return None;
         }
-        Some(out)
+        Some((out, copy_parts))
     }
 
     /// Whether the copy's flat lies over the sheet's own (see [`Self::doubled`]): the flat joins
