@@ -2555,23 +2555,22 @@ impl Body {
         let (Some(n), Some(m)) = (normal_or_none(a, on_a)?, normal_or_none(b, on_b)?) else {
             return Ok(None);
         };
-        let cos: f64 = n.iter().zip(m).map(|(x, y)| x * y).sum();
-        Ok((cos.abs() < max_cos).then_some(on_a))
+        let crossing = q::normals_cross(Vec3::from_array(n), Vec3::from_array(m), max_cos);
+        Ok(crossing.then_some(on_a))
     }
 
-    /// The least side of record face `face`'s box ([`Body::face_boxes`]): a measure of the face
-    /// that a long side does not raise (a tall narrow face's width, not its height).
+    /// The least side of record face `face`'s box, the one [`Body::face_boxes`] gives it
+    /// ([`solidcore::query::api_queries::face_reach_box_least_side`]): a measure of the face that
+    /// a long side does not raise (a tall narrow face's width, not its height).
     ///
     /// # Errors
-    /// [`Error::Argument`] for an index past the faces; those of [`Body::face_boxes`].
+    /// [`Error::Argument`] for an index past the faces; the kernel's error for a face it cannot
+    /// box.
     pub fn face_box_least_side(&self, order: &Order, face: usize) -> Result<f64> {
-        let boxes = self.face_boxes(order)?;
-        let [lo, hi] = boxes.get(face).ok_or(Error::Argument)?;
-        Ok(lo
-            .iter()
-            .zip(hi)
-            .map(|(l, h)| h - l)
-            .fold(f64::INFINITY, f64::min))
+        let f = order::face(order, face)?;
+        read_body("face_box_least_side", self, |k, b| {
+            Ok(q::face_reach_box_least_side(k, b, f).map_err(status))
+        })?
     }
 
     /// Where each of record edges `edges` has its crease turn over, from convex to concave, its
