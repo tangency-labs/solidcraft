@@ -497,6 +497,64 @@ pub(crate) fn resume_document(app: &mut SolveApp) {
 pub(crate) fn source_curves_busy(app: &SolveApp) -> bool {
     curves::busy(app)
 }
+#[cfg(all(test, not(target_arch = "wasm32")))]
+/// Tests: block until the Form worker behind `done` has answered (two minutes at most) and keep the
+/// answer for the next poll.
+fn wait_for_answer<T>(done: &mut std::sync::mpsc::Receiver<T>) {
+    let (keep, answered) = std::sync::mpsc::channel();
+    match done.recv_timeout(std::time::Duration::from_secs(120)) {
+        Ok(answer) => {
+            let _ = keep.send(answer);
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("a Form worker did not answer in two minutes"),
+        // A stopped worker stays stopped: `keep` is dropped, so the next poll reads it as before.
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
+    }
+    *done = answered;
+}
+/// Tests: wait for every Form worker now running (the context, CAD preview, source curves, tool and
+/// loop previews, combined preview, a command or a repair), as [`crate::scenario::Harness::frames_after_preview`]
+/// does for a dialog: the frame drawn next shows their answers however fast they ran.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn wait_for_workers(app: &mut SolveApp) {
+    context::wait_for_worker(app);
+    live_cad::wait_for_worker(app);
+    curves::wait_for_worker(app);
+    tool_panel::wait_for_worker(app);
+    tools::wait_for_worker(app);
+    combine_preview::wait_for_worker(app);
+    finish::wait_for_worker(app);
+    if let Some(entry) = app.forms_prototype.repair_entry.as_mut() {
+        wait_for_answer(&mut entry.done);
+    }
+}
+#[cfg(all(test, not(target_arch = "wasm32")))]
+fn workers_in_flight(app: &SolveApp) -> bool {
+    context::in_flight(app)
+        || live_cad::busy(app)
+        || curves::busy(app)
+        || tool_panel::in_flight(app)
+        || tools::in_flight(app)
+        || combine_preview::in_flight(app)
+        || app.forms_prototype.pending.is_some()
+        || app.forms_prototype.repair_entry.is_some()
+}
+/// Tests: frames, each drawn once the Form workers have answered, until three in a row start none.
+/// Then the panel's rows and the view hold still, and a click lands where the last frame drew its
+/// target, however loaded the machine is.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn settle(h: &mut crate::scenario::Harness) {
+    let mut quiet = 0;
+    for _ in 0..600 {
+        wait_for_workers(&mut h.app);
+        h.frame();
+        quiet = if workers_in_flight(&h.app) { 0 } else { quiet + 1 };
+        if quiet == 3 {
+            return;
+        }
+    }
+    panic!("the Form workers kept starting for 600 frames");
+}
 pub(crate) fn background_tick(app: &mut SolveApp, ctx: &egui::Context) {
     app.forms_prototype.history = app.shell.history;
     selection::drain_region(app);
