@@ -94,7 +94,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
             crate::dialogs_surface::Surf::Ruled { .. } => "surface.ruled",
             crate::dialogs_surface::Surf::Trim { .. } => "surface.trim",
             crate::dialogs_surface::Surf::Untrim { .. } => "surface.untrim",
-            crate::dialogs_surface::Surf::SplitFace => "solid.split_face",
+            crate::dialogs_surface::Surf::SplitFace { .. } => "solid.split_face",
             _ => k.simple_metadata().map_or("", |(command, _)| command),
         }),
         Kind::Sheet(k) => match k {
@@ -456,15 +456,19 @@ fn pattern_direction_group(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolB
         let distance = pattern_distance(&d.extra, index);
         let references = !d.pattern_uses_components();
         let had_reference = d.pattern_reference_input(index).is_some();
-        let reference_choice = PATTERN_DISTANCES.len();
+        let reference_choice = SOLID_PATTERN_DISTANCES.len();
         let mut chosen = if references && had_reference {
             reference_choice
         } else {
-            PATTERN_DISTANCES.iter().position(|(kind, _)| *kind == distance).unwrap_or(0)
+            SOLID_PATTERN_DISTANCES.iter().position(|(kind, _)| *kind == distance).unwrap_or(0)
         };
-        let [first, second, third, fourth] = PATTERN_DISTANCES.map(|(_, label)| label);
-        let labels = [first, second, third, fourth, "ui.pattern_up_to_reference"];
-        let options = if references { &labels[..] } else { &labels[..reference_choice] };
+        let [first, second, total, third, fourth] = SOLID_PATTERN_DISTANCES.map(|(_, label)| label);
+        let labels = [first, second, total, third, fourth, "ui.pattern_up_to_reference"];
+        let component_labels = [first, second, third, fourth];
+        if !references && chosen >= 2 {
+            chosen = chosen.saturating_sub(1);
+        }
+        let options = if references { &labels[..] } else { &component_labels[..] };
         render(host, [Field::choice(type_key, type_label, &mut chosen, options).reveals(&[reference_label])]);
         let to_reference = chosen == reference_choice;
         if had_reference != to_reference {
@@ -490,7 +494,8 @@ fn pattern_direction_group(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolB
             d.extra.insert(key.into(), json!(offset));
             return enter;
         }
-        let distance = PATTERN_DISTANCES.get(chosen).map(|(kind, _)| *kind).unwrap_or_default();
+        let chosen = if !references && chosen >= 2 { chosen + 1 } else { chosen };
+        let distance = SOLID_PATTERN_DISTANCES.get(chosen).map(|(kind, _)| *kind).unwrap_or_default();
         if distance.is_default() {
             d.extra.remove(type_key);
         } else {
@@ -511,7 +516,15 @@ fn pattern_direction_group(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 enter |= render(host, [field]);
             }
             if distance.uses_extent() {
-                enter |= render(host, [Field::positive(extent_label, extent_label, extent, "")]);
+                let label = if distance == PatternDistance::CountTotal { "ui.pattern_total_length" } else { extent_label };
+                let field = Field::positive(if index == 0 { "extent1" } else { "extent2" }, label, extent, "");
+                // Both total-length rows share a label; publish separate automation targets.
+                let field = if distance == PatternDistance::CountTotal {
+                    field.target(if index == 0 { "dialog:extent1" } else { "dialog:extent2" })
+                } else {
+                    field
+                };
+                enter |= render(host, [field]);
             }
             if distance.uses_list() {
                 enter |=
@@ -825,6 +838,18 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     {
         render(host, [Field::hint("trim_missing_input", &reason).target("dialog:trim_missing_input")]);
     }
+    // Split Face says why OK cannot take what is picked (a direction with a plane or face tool,
+    // curves of two sketches, a curve since deleted) while it is disabled, not only once OK or
+    // Enter is pressed. What is still to pick ("select the faces to split first") the waiting
+    // pick field and the disabled OK already say, as before.
+    if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace { .. }))
+        && d.error.is_none()
+        && app.preview.error.is_none()
+        && let Err(reason) = apply_commands(app, d)
+        && !crate::dialogs::awaiting_selection(&reason)
+    {
+        render(host, [Field::hint("split_face_refusal", &reason).target("dialog:split_face_refusal")]);
+    }
     let manage_hint = match &d.kind {
         Kind::Appearance(_) => Some("manage.appearance_hint"),
         Kind::Sheet(crate::dialogs_sheet::Sm::Rules { .. }) | Kind::Plastic(crate::dialogs_plastic::Pl::Rules { .. }) => Some("manage.rules_hint"),
@@ -842,6 +867,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     }
     placement_row(d, host, app);
     delete_mode_row(app, d, host);
+    split_trim::mode(host, d);
     crate::dialogs_sweep::grow_loft_rails(d);
     if crate::hole_refs::takes(d) {
         // Each reference edge with its distance (#37, #6380).
@@ -888,6 +914,14 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     } else if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::Boundary { .. })) {
         // A list of a network's curves names each curve, with its own continuity and strength (#24168).
         enter |= crate::boundary_curves::input_rows(app, d, host);
+    } else if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace { .. })) {
+        // The faces and the splitting tool, the tool's curves one card each, then the direction.
+        crate::dialogs_surface::sync_split_tool(&app.session, &mut d.inputs);
+        picks_range(host, d, &app.session, 0..crate::dialogs_surface::SPLIT_TOOL + 1, PickLayout::Group);
+        crate::dialogs_surface::split_curve_cards(app, d, host);
+        let n = d.inputs.len();
+        picks_range(host, d, &app.session, crate::dialogs_surface::SPLIT_TOOL + 1..n, PickLayout::Group);
+        crate::command_sketch::offer_row(app, d, host);
     } else if matches!(d.kind, Kind::Frame(_)) {
         // The group switcher determines which path the pick row edits.
         crate::dialogs_frame::group_rows(host, d);
@@ -904,13 +938,14 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         let range = 0..d.inputs.len();
         picks_range(host, d, &app.session, range, PickLayout::Group);
     } else {
-        let range = 0..d.inputs.len();
+        let range = 0..d.visible_input_count();
         if !range.is_empty() {
             picks_range(host, d, &app.session, range, PickLayout::Group);
         }
         crate::command_sketch::offer_row(app, d, host);
     }
     host.advance_focus(d);
+    split_trim::piece_row(app, d, host);
     d.sync_material(&app.session);
     // The pick boxes a control shows, each presented right under the field that reveals it.
     let picks = crate::dialogs::PickSlots::new(d, &app.session, app.preferences.origin_plane_names.facing(&app.cam), host.keyboard_elsewhere());
@@ -998,7 +1033,12 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         }
         Kind::SketchModify(k) => {
             let two_parallel_lines = crate::sketch_modify_ui::picks_two_parallel_lines(app, &d.inputs);
-            enter |= crate::sketch_modify_ui::rows(host, k, &app.session.doc, two_parallel_lines);
+            let allow_spatial = !app.session.sheet_sketching();
+            enter |= crate::sketch_modify_ui::rows(host, k, &app.session.doc, two_parallel_lines, allow_spatial, &mut d.extra);
+            if matches!(k, crate::sketch_modify_ui::Mod::Move { .. }) && crate::sketch_move_ui::enabled(&d.extra) && d.active > 1 {
+                d.active = 0;
+                d.awaiting_pick = false;
+            }
         }
         Kind::Text(k) => enter |= crate::sketch_text::rows(host, k, &mut d.inputs, &mut d.active),
         Kind::TextMove(k) => enter |= crate::sketch_text_move::rows(host, k),
@@ -1447,6 +1487,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         }
         _ => enter |= additional_rows(app, d, host),
     }
+    reverse_row(d, host);
     fixed_plane_rows(app, d, host);
     if let Some(picks) = picks.take().or_else(|| host.release_picks()) {
         picks.finish(d, host, &app.session);
@@ -1869,6 +1910,14 @@ fn align_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> b
     enter
 }
 
+/// A construction plane's Reverse normal, or an axis's Reverse direction (#30164), under the
+/// method's own rows: it stays ticked whichever method the Type row or the picks choose.
+fn reverse_row(d: &mut Dialog, host: &mut impl ToolBody) {
+    let Some(command) = d.command().filter(|command| super::reversible(command)) else { return };
+    let label = if command.starts_with("construct.axis.") { tr!("ui.construct_reverse_direction") } else { tr!("ui.construct_reverse_normal") };
+    render(host, [Field::options("construct_options", vec![Field::toggle("construct_reverse", label, &mut d.reverse)])]);
+}
+
 fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> bool {
     if matches!(d.kind, Kind::ScanAlign(_)) {
         crate::dialogs_scan_align::fields(host, app, d);
@@ -2011,8 +2060,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         }
         // A face tool cuts with that face extended, with the picked faces as they are, or with
         // the whole surface body (#9305). The choice shows once a face is the tool.
-        Kind::Split { sheet } => {
-            let face_tool = d.inputs.get(1).and_then(|inp| inp.items.first()).is_some_and(|sel| matches!(sel, Sel::Face { .. }));
+        Kind::Split { sheet, trim } => {
+            let face_tool = !*trim && d.inputs.get(1).and_then(|inp| inp.items.first()).is_some_and(|sel| matches!(sel, Sel::Face { .. }));
             if face_tool {
                 let options = SPLIT_SHEETS.map(solidcraft_ui_text::tr_by_id);
                 render(
@@ -2129,7 +2178,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             if reset {
                 of.clear();
             }
-            crate::dialogs_thread::sync_inputs(&mut d.inputs, &mut d.active, options, &app.session.doc, &mut d.mode_drafts);
+            crate::dialogs_thread::sync_inputs(&mut d.inputs, &mut d.active, options, designation, &app.session.doc, &mut d.mode_drafts);
         }
         Kind::Loft { operation, .. } => {
             crate::op_auto::component_op_row(host, "lf_op", operation, &mut d.op_auto);
@@ -2522,6 +2571,7 @@ fn saved_section_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBo
         });
     }
     if let Some((cmd, params)) = act {
+        let deleted = (cmd == "inspect.section.delete").then(|| params.get("section").and_then(Value::as_str).map(str::to_string)).flatten();
         match app.run(cmd, params) {
             Ok(_) => {
                 draft.error.clear();
@@ -2531,6 +2581,20 @@ fn saved_section_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBo
                 } else {
                     draft.name.clear();
                     draft.renaming = None;
+                }
+                // The deleted section's planes left the section with it (#32599). A dialog that
+                // was editing one of them, or the section itself, goes on as a new plane: Done
+                // would otherwise replace a plane that is gone, and save the deleted name back.
+                if let Some(name) = deleted {
+                    if d.extra.get("saved").and_then(Value::as_str) == Some(name.as_str()) {
+                        d.extra.remove("saved");
+                    }
+                    let here = |id: u64| app.session.section.iter().chain(&app.session.section_hidden).any(|c| c.id == id);
+                    if let crate::dialogs::Kind::Section { edit, .. } = &mut d.kind
+                        && edit.is_some_and(|id| !here(id))
+                    {
+                        *edit = None;
+                    }
                 }
             }
             Err(e) => draft.error = e,
