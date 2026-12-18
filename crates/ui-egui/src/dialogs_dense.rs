@@ -855,6 +855,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     }
     placement_row(d, host, app);
     delete_mode_row(app, d, host);
+    split_trim::mode(host, d);
     crate::dialogs_sweep::grow_loft_rails(d);
     if crate::hole_refs::takes(d) {
         // Each reference edge with its distance (#37, #6380).
@@ -924,6 +925,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         crate::command_sketch::offer_row(app, d, host);
     }
     host.advance_focus(d);
+    split_trim::piece_row(app, d, host);
     d.sync_material(&app.session);
     // The pick boxes a control shows, each presented right under the field that reveals it.
     let picks = crate::dialogs::PickSlots::new(d, &app.session, app.preferences.origin_plane_names.facing(&app.cam), host.keyboard_elsewhere());
@@ -1465,6 +1467,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         }
         _ => enter |= additional_rows(app, d, host),
     }
+    reverse_row(d, host);
     fixed_plane_rows(app, d, host);
     if let Some(picks) = picks.take().or_else(|| host.release_picks()) {
         picks.finish(d, host, &app.session);
@@ -1887,6 +1890,14 @@ fn align_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> b
     enter
 }
 
+/// A construction plane's Reverse normal, or an axis's Reverse direction (#30164), under the
+/// method's own rows: it stays ticked whichever method the Type row or the picks choose.
+fn reverse_row(d: &mut Dialog, host: &mut impl ToolBody) {
+    let Some(command) = d.command().filter(|command| super::reversible(command)) else { return };
+    let label = if command.starts_with("construct.axis.") { tr!("ui.construct_reverse_direction") } else { tr!("ui.construct_reverse_normal") };
+    render(host, [Field::options("construct_options", vec![Field::toggle("construct_reverse", label, &mut d.reverse)])]);
+}
+
 fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> bool {
     if matches!(d.kind, Kind::ScanAlign(_)) {
         crate::dialogs_scan_align::fields(host, app, d);
@@ -2028,8 +2039,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         }
         // A face tool cuts with that face extended, with the picked faces as they are, or with
         // the whole surface body (#9305). The choice shows once a face is the tool.
-        Kind::Split { sheet } => {
-            let face_tool = d.inputs.get(1).and_then(|inp| inp.items.first()).is_some_and(|sel| matches!(sel, Sel::Face { .. }));
+        Kind::Split { sheet, trim } => {
+            let face_tool = !*trim && d.inputs.get(1).and_then(|inp| inp.items.first()).is_some_and(|sel| matches!(sel, Sel::Face { .. }));
             if face_tool {
                 let options = SPLIT_SHEETS.map(solidcraft_ui_text::tr_by_id);
                 render(
@@ -2146,7 +2157,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             if reset {
                 of.clear();
             }
-            crate::dialogs_thread::sync_inputs(&mut d.inputs, &mut d.active, options, &app.session.doc, &mut d.mode_drafts);
+            crate::dialogs_thread::sync_inputs(&mut d.inputs, &mut d.active, options, designation, &app.session.doc, &mut d.mode_drafts);
         }
         Kind::Loft { operation, .. } => {
             crate::op_auto::component_op_row(host, "lf_op", operation, &mut d.op_auto);
