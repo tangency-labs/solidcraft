@@ -176,6 +176,41 @@ fn a_thin_post_beside_a_pad_stays_solid_in_a_closed_shell() {
     }
 }
 
+/// #26775: a 1 mm plate with a closed spline outline through (500, 0), hollowed with a 0.24 mm
+/// wall, and a hole of radius 0.24 cut from its top down to z = 0.5 at the tip, where the hole's
+/// wall passes 0.0000076 from (500, 0). The cut was refused, first in the merge (a face in the
+/// wrong sector), then by the body check ("Face has Coincident Edges").
+///
+/// The hole touches the cavity: the distance from its axis to the outline offset 0.24 inward,
+/// solved on the spline, is 0.24 to rounding at y = 0.21126 (the wall is 2.2e-8 off it 1e-4 to
+/// either side, 1.9e-5 off at 3e-3), so the hole's wall is tangent to the cavity's along a line
+/// and takes nothing of the cavity. It takes the whole 0.5 mm height of the disc's part inside
+/// the outline, top wall and side wall alike: 0.5 · 0.0901838599 mm², the area of the disc
+/// inside the outline by Gauss quadrature of its chords on the spline (the same to 1.2e-10 on
+/// 2000, 4000 and 8000 panels): 0.0450919300 mm³, as 0.54.1 removed (0.0450919).
+#[test]
+fn a_hole_tangent_to_a_hollow_plates_cavity_wall_cuts_one_valid_solid() {
+    let mut commands = vec![
+        json!({"command": "sketch.create", "params": {"name": "Outline", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}}),
+        json!({"command": "sketch.spline.fit_point", "params": {"periodic": true, "points": [[500.0, 0.0], [379.0, 75.7], [0.0, 90.0], [-379.0, 75.7], [-500.0, 0.0], [-329.0, -65.7], [-0.0, -110.0], [329.0, -65.7]]}}),
+        json!({"command": "sketch.finish", "params": {}}),
+        json!({"command": "solid.extrude", "params": {"sketch": "Outline", "distance": 1.0, "operation": "new", "body_name": "Part"}}),
+        json!({"command": "solid.shell", "params": {"faces": [], "thickness": 0.24, "body": "Part"}}),
+    ];
+    let hollow = volume(&replay(&json!({ "commands": commands }).to_string()), "Part");
+    commands.push(json!({"command": "solid.cylinder", "params": {"radius": 0.24, "height": 0.5, "base": [499.97444745265375, 0.2386435107175422, 0.5], "axis": "Z", "operation": "cut", "targets": ["Part"]}}));
+    let mut s = crate::session();
+    s.run_script(&json!({ "commands": commands })).unwrap();
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let v = solidcraft_kernel::validity(&state.body("Part").unwrap().body);
+    assert!(v.ok(), "{v:?}");
+    let removed = hollow - volume(&s, "Part");
+    assert!((removed - 0.045_091_93).abs() < 1e-6, "removed {removed}");
+}
+
 /// #20585: a 65 × 50 × 28 plate whose edge y = -50 runs through the middle of a boss (a ring of
 /// radii 10 and 32.5 about (0, -50), extruded 24 mm each way from z = 14 and joined), so the plate
 /// fills half of the boss's bore. A circle of radius 10 sketched at z = 14 on the bore, cut 14 mm
