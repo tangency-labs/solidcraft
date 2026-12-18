@@ -4785,6 +4785,13 @@ fn shared_move_rotations_repair_incomplete_angles_only_after_motion() {
     let g = Drag { handle, change: Change::Rotate { axis: 0, angle: 0. }, started: true, done: false };
     edit::drag(&mut h.app, &t, g, initial, basis).unwrap();
     assert_eq!(shown_angles(&h)[0], raw);
+    // A second frame inside the same snap step still owns the capture.
+    let first = edit::progress(&h.app).unwrap();
+    edit::drag(&mut h.app, &t, Drag { started: false, ..g }, initial, basis).unwrap();
+    let second = edit::progress(&h.app).unwrap();
+    assert_eq!(first.0, second.0);
+    assert!(second.1 > first.1);
+    assert_eq!(shown_angles(&h)[0], raw);
     let quarter = Candidate::Turn(std::f64::consts::FRAC_PI_2);
     edit::drag(&mut h.app, &t, Drag { started: false, ..g }, quarter, basis).unwrap();
     assert_eq!(shown_angles(&h)[0], "90 deg");
@@ -4803,6 +4810,11 @@ fn shared_move_rotations_repair_incomplete_angles_only_after_motion() {
     let (_, _, initial) = edit::dial_controls(&h.app, h.app.dialog.as_ref().unwrap(), centre, Vec3::Z).unwrap();
     assert_eq!(initial, Candidate::Turn(0.));
     edit::dial(&mut h.app, centre, Vec3::Z, initial, true, false).unwrap();
+    let first = edit::progress(&h.app).unwrap();
+    edit::dial(&mut h.app, centre, Vec3::Z, initial, false, false).unwrap();
+    let second = edit::progress(&h.app).unwrap();
+    assert_eq!(first.0, second.0);
+    assert!(second.1 > first.1);
     let Kind::Move { angle, .. } = &h.app.dialog.as_ref().unwrap().kind else { panic!() };
     assert_eq!(angle, "-");
     edit::dial(&mut h.app, centre, Vec3::Z, quarter, false, true).unwrap();

@@ -1125,6 +1125,27 @@ fn dimension_layout_keeps_the_grip_editor_and_stable_mark_order() {
 }
 
 #[test]
+fn dimension_layout_keeps_a_reference_under_the_pointer_while_placing_text() {
+    use egui::{Id, Rect, Vec2, pos2, vec2};
+    use manipulations::{LabelBox, LabelLayout, Priority};
+
+    let view = Rect::from_min_size(pos2(100., 50.), vec2(400., 300.));
+    let target = Rect::from_center_size(view.center(), vec2(70., 18.));
+    for priority in [Priority::Normal, Priority::Placed, Priority::Focused] {
+        for delta in [vec2(-20., 0.), Vec2::ZERO, vec2(15., 4.)] {
+            let mut labels = [
+                LabelBox::new(Id::unique("preview"), target.translate(delta), Priority::Preview),
+                LabelBox::new(Id::unique("reference"), target, priority),
+            ];
+            let mut layout = LabelLayout::new(view, 2.);
+            assert!(layout.arrange(&mut labels).is_empty());
+            assert_eq!(labels[1].rect, target);
+            assert!(!labels[0].rect.intersects(target));
+        }
+    }
+}
+
+#[test]
 fn dimension_layout_protects_the_actual_overlay_editor_and_preserves_focus() {
     use egui::{Id, Rect, pos2, vec2};
     use manipulations::{Editor, Label, LabelBox, LabelLayout, Overlay, Priority};

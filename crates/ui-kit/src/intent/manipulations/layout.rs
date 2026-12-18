@@ -12,6 +12,8 @@ pub enum Priority {
     Focused,
     Placed,
     Normal,
+    /// Follows the pointer. Never move a target out from under a press.
+    Preview,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -35,6 +35,7 @@ struct Transaction {
     initial: Candidate,
     node: NodeId,
     capture: Capture,
+    samples: u64,
     sequence: u64,
     edit: EditSession<Option<Dialog>>,
 }
@@ -97,8 +98,10 @@ pub(crate) fn owns_view(app: &SolveApp) -> bool {
     app.move_session.active.as_ref().is_none_or(|t| t.design == design(app))
 }
 
+/// The canvas checks that a visible control still supplies samples. A
+/// snapped turn can stay at the grab for several frames before its first edit.
 pub(crate) fn progress(app: &SolveApp) -> Option<(u64, u64)> {
-    app.move_session.active.as_ref().map(|t| (t.capture.id, t.sequence))
+    app.move_session.active.as_ref().map(|t| (t.capture.id, t.samples))
 }
 
 pub(crate) fn cancel(app: &mut SolveApp) {
@@ -143,6 +146,7 @@ fn begin(app: &mut SolveApp, source: Source, basis: [Vec3; 2], triad: Option<&Tr
         initial,
         node: canvas.id,
         capture,
+        samples: 0,
         sequence: 0,
         edit,
     }));
@@ -175,6 +179,7 @@ fn submit(app: &mut SolveApp, source: Source, candidate: Candidate, done: bool) 
         return Err("Move target changed".into());
     }
     let t = app.move_session.active.as_mut().filter(|t| t.source == source).ok_or("stale Move grip")?;
+    t.samples = t.samples.checked_add(1).ok_or("Move sample count exhausted")?;
     // A press on an incomplete expression must not author its repair value.
     if !done && t.sequence == 0 && candidate == t.initial && matches!(candidate, Candidate::Turn(_)) {
         return Ok(());

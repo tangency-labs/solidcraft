@@ -137,7 +137,7 @@ struct Edit {
     preview: Option<f64>,
     /// The text the box opened with: Enter on it unchanged changes nothing.
     opened: String,
-    at: Pos2,
+    label: Rect,
     focused: bool,
 }
 
@@ -642,7 +642,6 @@ pub(crate) fn click(app: &mut SolveApp, pos: Pos2) -> bool {
 
 fn open(app: &mut SolveApp, s: Shown) -> bool {
     let feature = s.snapshot.feature;
-    let at = s.text.left_center();
     // A bare stored length is millimetres: it opens with its unit, so it still reads as
     // millimetres when the design's unit is another (`length_input::stored`).
     let text = match s.input.kind {
@@ -664,7 +663,9 @@ fn open(app: &mut SolveApp, s: Shown) -> bool {
     } else {
         Entry::Other(text.clone())
     };
-    EDIT.with(|e| *e.borrow_mut() = Some(Edit { snapshot: s.snapshot, input: s.input, entry, preview: None, opened: text, at, focused: false }));
+    EDIT.with(|e| {
+        *e.borrow_mut() = Some(Edit { snapshot: s.snapshot, input: s.input, entry, preview: None, opened: text, label: s.text, focused: false })
+    });
     true
 }
 
@@ -769,9 +770,17 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &Painter, proj: &
         } else {
             Priority::Normal
         };
+        // Keep the second click over the same label when opening the
+        // editor promotes it ahead of neighbouring dimensions.
+        let anchor = EDIT.with(|edit| {
+            edit.borrow()
+                .as_ref()
+                .filter(|e| e.snapshot.current(app, feature) && e.input.name == s.input.name && view.contains(e.label.center()))
+                .map_or(s.text.center(), |e| e.label.center())
+        });
         batch.add(
             egui::Id::unique(("feature_dimension", feature, &s.input.name)),
-            s.text.center(),
+            anchor,
             priority,
             Label {
                 owner: Owner::Feature(index, s.input.name.clone()),
@@ -816,7 +825,7 @@ fn edit_box(app: &mut SolveApp, ui: &egui::Ui, feature: u64) {
     let ctx = ui.ctx().clone();
     crate::ui_kit::Container::new(&ctx, crate::ui_kit::Surface::Canvas)
         .area(egui::Id::unique("feature_value_edit"))
-        .fixed_pos(edit.at)
+        .fixed_pos(edit.label.left_bottom() + vec2(0., Tokens::get().space_8))
         .order(egui::Order::Foreground)
         .show(&ctx, |ui| {
             crate::ui_kit::Container::show_backing(ui, crate::ui_kit::Container::popup_frame(ui.style()), |ui| {

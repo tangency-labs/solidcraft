@@ -2078,6 +2078,7 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
         Some((e.param.clone(), draft.clone()))
     });
     let placing = !editing();
+    let following = placing || live().is_some();
     // While a value is typed the whole sketch, its other dimensions included, is drawn as the
     // value would leave it (#11584); placing one only measures, so nothing moves.
     let typed = preview_world(app);
@@ -2256,7 +2257,12 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
         if !is_draft && !r.intersects(painter.clip_rect()) {
             continue;
         }
-        let priority = if is_draft || is_sel(&c.id) {
+        // While placing text, existing dimensions are reference targets.
+        // Settle them before the preview so motion cannot move the target
+        // between a hover, a press and a release.
+        let priority = if is_draft && following {
+            Priority::Preview
+        } else if is_draft || is_sel(&c.id) {
             Priority::Focused
         } else if c.text.is_some() {
             Priority::Placed
@@ -2311,7 +2317,9 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
             if !placing {
                 EDIT.with(|edit| {
                     if let Some(e) = edit.borrow_mut().as_mut() {
-                        e.at = Some(tc);
+                        // Keep the popup beside the pointer even if the
+                        // preview moved aside for a reference label.
+                        e.at = Some(if following { mark.text.center() } else { tc });
                     }
                 });
             }

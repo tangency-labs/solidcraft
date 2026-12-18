@@ -438,6 +438,17 @@ impl Router {
         let released = release.is_some();
         let finishing = input.camera.pressed && released && active && input.release_first();
         let ctx = input.ui.ctx();
+        // egui clears Response's down flag on any Up in a batch, even
+        // when a later Down has already acquired this same surface. Keep
+        // the new press pending only while the surface still owns it.
+        let on_surface = input.surface.is_pointer_button_down_on()
+            || (fresh
+                && !released
+                && input.camera.down
+                && input.release_first()
+                && input.camera.owner == Owner::Primary
+                && input.surface.contains_pointer()
+                && ctx.interaction_snapshot(|s| s.hovered.contains(&input.surface.id) && s.drag_stopped.is_none_or(|id| id == input.surface.id)));
         // Navigation sees the last hover, which can be outside the pane after Up.
         // Recover only verified button edges, never an intervening widget drag.
         let departed_click = input.camera.owner == Owner::Overlay
@@ -461,9 +472,7 @@ impl Router {
                 && input.camera.down
                 && input.ui.input(|i| i.pointer.interact_pos().is_some_and(|p| !input.surface.rect.contains(p)))
                 && (input.surface.is_pointer_button_down_on() || !input.ui.ctx().egui_is_using_pointer());
-            if !picking::available(app)
-                || !departed && !departed_click && (input.camera.owner != Owner::Primary || (!released && !input.surface.is_pointer_button_down_on()))
-            {
+            if !picking::available(app) || !departed && !departed_click && (input.camera.owner != Owner::Primary || (!released && !on_surface)) {
                 return Ok(Route::Pass);
             }
             let contact = contact(&app.pointers);
@@ -558,7 +567,7 @@ impl Router {
                 }
                 crossed_on_release = true;
             } else {
-                if !input.camera.down || !input.surface.is_pointer_button_down_on() {
+                if !input.camera.down || !on_surface {
                     self.contact = None;
                     return Ok(Route::Cancelled);
                 }
