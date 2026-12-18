@@ -16,6 +16,7 @@
 //! The panel and viewport reuse curve groups until the selection or document revision changes.
 //! Picks that make no curves (the command says why) list as picks, as every dialog lists them,
 //! so each can still be removed.
+//! Patch uses the same reference cards for the contour groups and their continuity settings.
 
 use crate::SolveApp;
 use crate::dialogs::tool_body::{PickLayout, ToolBody, picks_range, render};
@@ -98,13 +99,16 @@ impl Groups {
     }
 }
 
-/// Whether input `i` lists its curves (a Boundary Surface's network) instead of its picks. A loop
-/// patch lists its picks as every dialog does: the command names its curves by their ids. Picks
-/// that make no curves list as picks too, so each can be removed.
+/// Whether input `i` uses cards for its Boundary Surface curves or Patch edges. The Boundary
+/// Surface loop mode and picks that make no curves keep the ordinary pick list.
 pub(crate) fn lists_curves(groups: &Groups, s: &Session, kind: &Kind, inputs: &[SelInput], i: usize) -> bool {
     match kind {
         Kind::Surface(Surf::Boundary { join, .. }) => {
             i < 2 && crate::dialogs_surface::boundary_loop(s, *join, inputs).is_none() && groups.grouped(s, inputs, i).is_ok()
+        }
+        Kind::Surface(Surf::Patch { .. }) => {
+            let picks = items(inputs, i);
+            i == 0 && !picks.is_empty() && picks.iter().all(|pick| matches!(pick, Sel::Edge { .. }))
         }
         _ => false,
     }
@@ -121,6 +125,63 @@ pub(crate) fn curves(groups: &Groups, s: &Session, inputs: &[SelInput], i: usize
         .enumerate()
         .map(|(k, (chain, picks))| Listed { name: format!("{prefix}{}", k + 1), chain, picks })
         .collect()
+}
+
+pub(crate) fn patch_numbers(picks: &[Sel], groups: &[(Vec3, u32)], splits: &[solidcraft_engine::doc::PatchSplit]) -> Vec<u32> {
+    let mut next = groups.iter().map(|(_, n)| *n).chain(splits.iter().map(|p| p.group)).max().unwrap_or(0);
+    picks
+        .iter()
+        .filter_map(|pick| {
+            let Sel::Edge { point, .. } = pick else { return None };
+            Some(groups.iter().find(|(p, _)| p == point).map_or_else(
+                || {
+                    next = next.saturating_add(1);
+                    next
+                },
+                |(_, number)| *number,
+            ))
+        })
+        .collect()
+}
+
+/// The number of active contour groups, including the second portion of a split.
+pub(crate) fn patch_count(kind: &Kind, picks: &[Sel]) -> Option<usize> {
+    let Kind::Surface(Surf::Patch { groups, splits, .. }) = kind else { return None };
+    if picks.is_empty() || picks.iter().any(|pick| !matches!(pick, Sel::Edge { .. })) {
+        return None;
+    }
+    let mut numbers: std::collections::BTreeSet<_> = patch_numbers(picks, groups, splits).into_iter().collect();
+    numbers.extend(
+        splits
+            .iter()
+            .filter(|split| picks.iter().any(|pick| matches!(pick, Sel::Edge { point, .. } if *point == split.edge.0)))
+            .map(|split| split.group),
+    );
+    Some(numbers.len())
+}
+
+fn patch_edges(inputs: &[SelInput], groups: &[(Vec3, u32)], splits: &[solidcraft_engine::doc::PatchSplit]) -> Vec<Listed> {
+    let picks = items(inputs, 0);
+    let mut listed = std::collections::BTreeMap::new();
+    let mut numbers = patch_numbers(picks, groups, splits).into_iter();
+    for (i, pick) in picks.iter().enumerate() {
+        let Sel::Edge { body, point, .. } = pick else { continue };
+        let Some(number) = numbers.next() else { break };
+        let row = listed.entry(number).or_insert_with(|| Listed {
+            name: format!("E{number}"),
+            chain: Chain::Edges { body: body.clone(), points: Vec::new() },
+            picks: Vec::new(),
+        });
+        row.picks.push(i);
+        if let Chain::Edges { points, .. } = &mut row.chain {
+            points.push(*point);
+        }
+    }
+    listed.into_values().collect()
+}
+
+pub(crate) fn edge_order(settings: &[CurveSetting], input: usize, pick: &Sel) -> Option<Continuity> {
+    setting(settings, input, &[pick]).and_then(|s| s.continuity)
 }
 
 /// The setting a curve made of `picks` (of input `input`) reads: its first pick's that has one.
@@ -165,8 +226,8 @@ pub(crate) fn restored(input: usize, edges: &[Sel], continuity: Continuity, glob
     out
 }
 
-/// The selection inputs of a Boundary Surface, each with its list of curves under it while it is
-/// open. Whether Enter was pressed in a strength.
+/// The selection inputs of a Boundary Surface or Patch, with reference cards in the open list.
+/// Returns whether Enter was pressed in a strength field.
 pub(crate) fn input_rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> bool {
     let mut enter = false;
     for i in 0..d.inputs.len() {
@@ -199,6 +260,23 @@ pub(crate) fn input_rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBod
         }
         curves.retain(|s| items(inputs, s.input).iter().any(|x| s.holds(s.input, x)));
     }
+    if let Kind::Surface(Surf::Patch { edges, groups, splits, .. }) = &mut d.kind {
+        let picks = items(inputs, 0);
+        let numbers = patch_numbers(picks, groups, splits);
+        *groups = picks
+            .iter()
+            .filter_map(|p| match p {
+                Sel::Edge { point, .. } => Some(*point),
+                _ => None,
+            })
+            .zip(numbers)
+            .collect();
+        edges.retain(|s| picks.iter().any(|x| s.holds(0, x)));
+        splits.retain(|s| picks.iter().any(|x| matches!(x, Sel::Edge { point, .. } if *point == s.edge.0)));
+        if d.patch_tag.as_ref().is_some_and(|tag| !picks.iter().any(|x| crate::selection::same_item(x, tag))) {
+            d.patch_tag = None;
+        }
+    }
     enter
 }
 
@@ -217,24 +295,44 @@ pub(crate) fn spread(settings: &mut Vec<CurveSetting>, input: usize, picks: &[&S
     }
 }
 
-/// Input `i`'s open list: a row per curve with its remove button and, under a curve on a body's
-/// edges, its continuity and (tangent or curvature) its tangent strength. Whether Enter was
-/// pressed in a strength.
+/// Input `i`'s open list, with continuity for each picked Patch edge or Boundary Surface curve.
+/// Returns whether Enter was pressed in a Boundary Surface strength field.
 fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody, i: usize) -> bool {
     let s = &app.session;
     if d.listed != Some(i) || !lists_curves(&d.boundary_groups, s, &d.kind, &d.inputs, i) {
         return false;
     }
-    let listed = curves(&d.boundary_groups, s, &d.inputs, i);
+    let patch = matches!(&d.kind, Kind::Surface(Surf::Patch { .. }));
+    let listed = if let Kind::Surface(Surf::Patch { groups, splits, .. }) = &d.kind {
+        patch_edges(&d.inputs, groups, splits)
+    } else {
+        curves(&d.boundary_groups, s, &d.inputs, i)
+    };
     let picks: Vec<Sel> = items(&d.inputs, i).to_vec();
     let label = d.inputs.get(i).map_or("", |inp| inp.label);
-    let Kind::Surface(Surf::Boundary { continuity: global, curves: settings, .. }) = &mut d.kind else { return false };
-    let orders = crate::dialogs_surface::boundary_orders();
-    // The shared continuity picker's labels and hover text, as the Continuity row shows them.
+    let (global, settings, mut groups, mut splits) = match &mut d.kind {
+        Kind::Surface(Surf::Boundary { continuity, curves, .. }) => (continuity, curves, None, None),
+        Kind::Surface(Surf::Patch { continuity, edges, groups, splits, .. }) => (continuity, edges, Some(groups), Some(splits)),
+        _ => return false,
+    };
+    let orders = if patch { crate::dialogs_surface::patch_orders() } else { crate::dialogs_surface::boundary_orders() };
     let levels = crate::dialogs_surface::levels(&orders);
-    let (labels, tip) = (levels.labels(), crate::dialogs_surface::continuity_help(levels, None));
+    let tip = if patch { crate::dialogs_surface::patch_continuity_tip() } else { crate::dialogs_surface::continuity_help(levels, None) };
+    let mut labels = levels.labels().to_vec();
+    if patch {
+        labels.insert(0, "app_bar.default");
+    }
     let (min, max) = (solidcraft_engine::kernel::MIN_TANGENT_STRENGTH, solidcraft_engine::kernel::MAX_TANGENT_STRENGTH);
     let strength_tip = tr!("ui.boundary_strength_tip", min = &min.to_string(), max = &max.to_string());
+    let mut next_group = groups
+        .as_ref()
+        .into_iter()
+        .flat_map(|groups| groups.iter().map(|(_, n)| *n))
+        .chain(splits.as_ref().into_iter().flat_map(|splits| splits.iter().map(|p| p.group)))
+        .max()
+        .unwrap_or(0);
+    let split_orders = &orders[..orders.len().min(3)];
+    let split_labels = crate::dialogs_surface::levels(split_orders).labels();
     let mut drafts: Vec<_> = listed
         .iter()
         .map(|curve| {
@@ -254,20 +352,79 @@ fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody, i: usize) -> b
                 strength_id: format!("bo_strength_{name}"),
                 strength_label: tr!("ui.boundary_curve_strength", curve = name),
                 warning: invalid.then(|| tr!("ui.boundary_strength_out_of_range", curve = name, min = &min.to_string(), max = &max.to_string())),
-                selected: orders.iter().position(|g| *g == before).unwrap_or_default(),
+                selected: if patch {
+                    own.as_ref().and_then(|v| v.continuity).and_then(|g| orders.iter().position(|v| *v == g)).map_or(0, |j| j + 1)
+                } else {
+                    orders.iter().position(|g| *g == before).unwrap_or_default()
+                },
                 before,
                 own,
                 strength,
+                group_numbers: if patch {
+                    sels.iter()
+                        .enumerate()
+                        .filter_map(|(i, pick)| {
+                            let Sel::Edge { point, .. } = pick else { return None };
+                            let current = splits.as_ref().and_then(|list| list.iter().find(|split| split.edge.0 == *point));
+                            next_group = next_group.saturating_add(1);
+                            let g = current.map_or(before, |p| p.g);
+                            Some(PartDraft {
+                                id: format!("bo_group_{name}_{i}"),
+                                number: name.trim_start_matches('E').to_owned(),
+                                fraction: current.map_or_else(String::new, |p| p.fraction.to_string()),
+                                split: current.is_some(),
+                                second_number: current.map_or(next_group, |p| p.group).to_string(),
+                                second_order: split_orders.iter().position(|&order| order == g).unwrap_or(0),
+                                second_strength: current.and_then(|p| p.strength.as_ref()).map_or_else(String::new, ToString::to_string),
+                                split_id: format!("bo_split_{name}_{i}"),
+                                fraction_id: format!("bo_fraction_{name}_{i}"),
+                                second_number_id: format!("bo_second_group_{name}_{i}"),
+                                second_order_id: format!("bo_second_order_{name}_{i}"),
+                                second_strength_id: format!("bo_second_strength_{name}_{i}"),
+                            })
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                },
                 removed: false,
                 hovered: false,
                 focused: false,
+                activated: false,
+                order_picked: false,
             }
         })
         .collect();
     let mut fields = Vec::new();
     for (draft, curve) in drafts.iter_mut().zip(&listed) {
         if matches!(curve.chain, Chain::Edges { .. }) {
-            let mut children = vec![Field::choice(&draft.continuity_id, &draft.continuity_label, &mut draft.selected, labels).with_help(&tip)];
+            let order = if patch {
+                Field::pick_choice(&draft.continuity_id, &draft.continuity_label, &mut draft.selected, &labels, &mut draft.order_picked)
+            } else {
+                Field::choice(&draft.continuity_id, &draft.continuity_label, &mut draft.selected, &labels)
+            };
+            let mut children = vec![order.with_help(&tip)];
+            for part in &mut draft.group_numbers {
+                let show_split = part.split;
+                let show_strength = part.second_order != 0;
+                children.push(Field::text(&part.id, tr!("ui.patch_group"), &mut part.number, ""));
+                children.push(Field::toggle(&part.split_id, tr!("ui.patch_split_edge"), &mut part.split));
+                if show_split {
+                    children.push(Field::step(
+                        &part.fraction_id,
+                        tr!("ui.patch_split_fraction"),
+                        &mut part.fraction,
+                        "0.5",
+                        "0.01",
+                        &step_split_fraction,
+                    ));
+                    children.push(Field::text(&part.second_number_id, tr!("ui.patch_second_group"), &mut part.second_number, ""));
+                    children.push(Field::choice(&part.second_order_id, tr!("ui.patch_second_continuity"), &mut part.second_order, split_labels));
+                    if show_strength {
+                        children.push(Field::expr(&part.second_strength_id, tr!("ui.patch_second_strength"), &mut part.second_strength, "1"));
+                    }
+                }
+            }
             if draft.before != Continuity::G0 {
                 children.push(
                     Field::accessory(
@@ -284,8 +441,9 @@ fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody, i: usize) -> b
                 );
             }
             fields.push(
-                Field::reference_card(&draft.key, &draft.summary, "surface_boundary", true, children)
+                Field::reference_card(&draft.key, &draft.summary, if patch { "surface_patch" } else { "surface_boundary" }, true, children)
                     .with_card_hover(&mut draft.hovered)
+                    .with_card_activation(&mut draft.activated)
                     .with_card_delete(solidcraft_ui_intent::form::CardDelete {
                         tooltip: solidcraft_ui_text::tr_label("Remove"),
                         target: &draft.delete_target,
@@ -302,21 +460,96 @@ fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody, i: usize) -> b
     let enter = render(host, [Field::accessory(&format!("boundary_curves_{i}"), Accessory::Scroll { visible_rows: 10, children: fields })]);
     let mut hovered = None;
     let mut remove = None;
+    let mut activated = None;
+    let mut focused = None;
+    let mut changed_groups = Vec::new();
     for (draft, curve) in drafts.into_iter().zip(&listed) {
         let sels: Vec<_> = curve.picks.iter().filter_map(|k| picks.get(*k)).collect();
-        if draft.hovered || solidcraft_ui_registry::count_of(&format!("dialog:list:{}:hovered", draft.id)) == Some(1.0) {
+        if let (Some(groups), Some(splits)) = (groups.as_deref_mut(), splits.as_deref_mut()) {
+            for (part, pick) in draft.group_numbers.iter().zip(&sels) {
+                let Sel::Edge { point, .. } = pick else { continue };
+                if let Ok(number) = part.number.parse::<u32>()
+                    && (1..=10_000).contains(&number)
+                    && let Some(old) = groups.iter_mut().find(|(p, _)| *p == *point)
+                {
+                    old.1 = number;
+                }
+                if !part.split {
+                    splits.retain(|s| s.edge.0 != *point);
+                    continue;
+                }
+                let fraction = if part.fraction.is_empty() { Some(0.5) } else { part.fraction.parse::<f64>().ok() };
+                let (Some(fraction), Ok(group), Some(&g)) = (fraction, part.second_number.parse::<u32>(), split_orders.get(part.second_order)) else {
+                    continue;
+                };
+                if !(0.0 < fraction && fraction < 1.0 && (1..=10_000).contains(&group)) {
+                    continue;
+                }
+                let strength =
+                    (g != Continuity::G0 && !is_one(&part.second_strength)).then(|| solidcraft_engine::doc::Expr::from(part.second_strength.trim()));
+                let split = solidcraft_engine::doc::PatchSplit { edge: solidcraft_engine::doc::Position(*point), fraction, group, g, strength };
+                if let Some(previous) = splits.iter_mut().find(|p| p.edge.0 == *point) {
+                    if previous.group == split.group && (previous.g != split.g || previous.strength != split.strength) {
+                        changed_groups.push((split.group, Some(split.g), split.strength.as_ref().map(ToString::to_string).unwrap_or_default()));
+                    }
+                    *previous = split;
+                } else {
+                    splits.push(split);
+                }
+            }
+        }
+        let patch_order = draft.selected.checked_sub(1).and_then(|j| orders.get(j)).copied();
+        let own_order = draft.own.as_ref().and_then(|v| v.continuity);
+        if patch && (draft.activated || draft.order_picked || patch_order != own_order) {
+            activated = sels.first().map(|x| (*x).clone());
+        } else if patch && draft.focused {
+            focused = sels.first().map(|x| (*x).clone());
+        }
+        if !patch && (draft.hovered || solidcraft_ui_registry::count_of(&format!("dialog:list:{}:hovered", draft.id)) == Some(1.0)) {
             hovered = sels.first().map(|x| (*x).clone());
         }
         if draft.removed {
             remove = Some(sels.iter().map(|x| (*x).clone()).collect::<Vec<_>>());
         }
-        let g = orders.get(draft.selected).copied().unwrap_or(draft.before);
-        if matches!(curve.chain, Chain::Edges { .. })
-            && (g != draft.before || draft.own.as_ref().map_or("", |v| v.strength.as_str()) != draft.strength)
-        {
-            let continuity = if g == draft.before { draft.own.and_then(|v| v.continuity) } else { chosen(g, *global) };
-            set(settings, i, &sels, continuity, draft.strength);
+        if patch {
+            // Giving an inherited edge a scale makes its effective order a local setting.
+            let patch_order =
+                patch_order.or_else(|| (own_order.is_none() && !draft.strength.trim().is_empty() && *global != Continuity::G0).then_some(*global));
+            if patch_order != own_order || draft.own.as_ref().map_or("", |v| v.strength.as_str()) != draft.strength {
+                let strength = if patch_order.is_some_and(|g| g != Continuity::G0) { draft.strength } else { String::new() };
+                if let Some(number) = curve.name.strip_prefix('E').and_then(|n| n.parse::<u32>().ok()) {
+                    changed_groups.push((number, patch_order, strength.clone()));
+                }
+                set(settings, i, &sels, patch_order, strength);
+            }
+        } else {
+            let g = orders.get(draft.selected).copied().unwrap_or(draft.before);
+            if matches!(curve.chain, Chain::Edges { .. })
+                && (g != draft.before || draft.own.as_ref().map_or("", |v| v.strength.as_str()) != draft.strength)
+            {
+                let continuity = if g == draft.before { draft.own.and_then(|v| v.continuity) } else { chosen(g, *global) };
+                set(settings, i, &sels, continuity, draft.strength);
+            }
         }
+    }
+    if let (Some(groups), Some(splits)) = (groups, splits) {
+        for (number, order, strength) in changed_groups {
+            let group_picks: Vec<_> = picks
+                .iter()
+                .filter(|pick| matches!(pick, Sel::Edge { point, .. } if groups.iter().any(|(p, n)| *p == *point && *n == number)))
+                .collect();
+            set(settings, i, &group_picks, order, strength.clone());
+            for split in splits.iter_mut().filter(|split| split.group == number) {
+                split.g = order.unwrap_or(*global);
+                split.strength = (!is_one(&strength) && split.g != Continuity::G0).then(|| solidcraft_engine::doc::Expr::from(strength.trim()));
+            }
+        }
+    }
+    if let Some(edge) = activated.or(focused)
+        && d.patch_tag.as_ref().is_none_or(|tag| !crate::selection::same_item(tag, &edge))
+    {
+        d.patch_tag = Some(edge);
+        host.request_repaint();
     }
     // The row under the pointer lights its curve's first pick in the view, as an item row does.
     if hovered.is_some() || d.list_hover.as_ref().is_some_and(|(j, _)| *j == i) {
@@ -346,6 +579,26 @@ fn describe(s: &Session, chain: &Chain) -> String {
 }
 
 /// Independently bound per-curve edits, assembled before the shared list is rendered.
+fn step_split_fraction(value: &str, delta: i64) -> Option<String> {
+    let fraction = value.parse::<f64>().unwrap_or(0.5) + delta as f64 * 0.01;
+    fraction.is_finite().then(|| format!("{:.3}", fraction.clamp(0.001, 0.999)))
+}
+
+struct PartDraft {
+    id: String,
+    number: String,
+    split: bool,
+    fraction: String,
+    second_number: String,
+    second_order: usize,
+    second_strength: String,
+    split_id: String,
+    fraction_id: String,
+    second_number_id: String,
+    second_order_id: String,
+    second_strength_id: String,
+}
+
 struct CurveDraft {
     id: String,
     key: String,
@@ -360,9 +613,12 @@ struct CurveDraft {
     before: Continuity,
     own: Option<CurveSetting>,
     strength: String,
+    group_numbers: Vec<PartDraft>,
     removed: bool,
     hovered: bool,
     focused: bool,
+    activated: bool,
+    order_picked: bool,
 }
 
 /// While a list of a network's curves is open, each curve's name as a tag at its middle in the
@@ -371,22 +627,74 @@ struct CurveDraft {
 pub(crate) fn draw_tags(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewport::Proj) {
     let Some(d) = app.dialog.as_ref() else { return };
     let s = &app.session;
-    if !d.listed.is_some_and(|i| lists_curves(&d.boundary_groups, s, &d.kind, &d.inputs, i)) {
+    let patch = matches!(&d.kind, Kind::Surface(Surf::Patch { .. }));
+    let listed_open = d.listed.is_some_and(|i| lists_curves(&d.boundary_groups, s, &d.kind, &d.inputs, i));
+    if !(listed_open || patch && d.patch_tag.is_some()) {
         return;
     }
     let t = Tokens::get();
     let font = egui::FontId::proportional(t.font_small);
     for i in 0..d.inputs.len().min(2) {
         let picks = items(&d.inputs, i);
-        for c in curves(&d.boundary_groups, s, &d.inputs, i) {
+        let listed = if let Kind::Surface(Surf::Patch { groups, splits, .. }) = &d.kind {
+            if i == 0 { patch_edges(&d.inputs, groups, splits) } else { Vec::new() }
+        } else {
+            curves(&d.boundary_groups, s, &d.inputs, i)
+        };
+        let is_active = |c: &Listed| {
+            d.patch_tag.as_ref().is_some_and(|tag| c.picks.iter().filter_map(|k| picks.get(*k)).any(|pick| crate::selection::same_item(pick, tag)))
+        };
+        let mut tags = Vec::new();
+        for c in listed {
+            let active = is_active(&c);
+            if !listed_open && !active {
+                continue;
+            }
             let sels: Vec<&Sel> = c.picks.iter().filter_map(|k| picks.get(*k)).collect();
-            let Some(at) = middle(s, &sels).and_then(|p| proj.to_screen(p)) else { continue };
-            let galley = painter.layout_no_wrap(c.name.clone(), font.clone(), t.accent);
+            let Kind::Surface(Surf::Patch { splits, .. }) = &d.kind else {
+                tags.push((c.name, active, middle(s, &sels)));
+                continue;
+            };
+            if !sels.iter().any(|sel| matches!(sel, Sel::Edge { point, .. } if splits.iter().any(|split| split.edge.0 == *point))) {
+                tags.push((c.name, active, middle(s, &sels)));
+                continue;
+            }
+            let world = crate::open_meshing::session_world(s);
+            for &sel in &sels {
+                let split = match sel {
+                    Sel::Edge { body, index, point, .. } => {
+                        splits.iter().find(|split| split.edge.0 == *point).and_then(|split| Some((world.body(body)?.body.edge_curve(*index)?, split)))
+                    }
+                    _ => None,
+                };
+                if let Some((curve, split)) = split {
+                    let [a, z] = curve.interval();
+                    let at = a + (z - a) * split.fraction;
+                    tags.push((c.name.clone(), active, curve.point((a + at) * 0.5)));
+                    tags.push((format!("E{}", split.group), active, curve.point((at + z) * 0.5)));
+                } else {
+                    tags.push((c.name.clone(), active, middle(s, &[sel])));
+                }
+            }
+        }
+        // A split portion can share a number with another portion or a whole edge.
+        // Prefer a visible active tag when a number has more than one candidate.
+        let mut visible: Vec<_> = tags.into_iter().filter_map(|(name, active, point)| Some((name, active, proj.to_screen(point?)?))).collect();
+        if patch {
+            visible.sort_by_key(|(_, active, _)| !active);
+            let mut drawn = std::collections::BTreeSet::new();
+            visible.retain(|(name, _, _)| drawn.insert(name.clone()));
+            visible.sort_by_key(|(_, active, _)| *active);
+        }
+        for (name, active, at) in visible {
+            let face = if active { crate::ui_kit::type_face::bold(t.font_small) } else { font.clone() };
+            let (ink, fill) = if active { (t.on_accent, t.accent) } else { (t.accent, t.glyph_bg) };
+            let galley = painter.layout_no_wrap(name.clone(), face, ink);
             let rect = egui::Rect::from_center_size(at, galley.size() + egui::vec2(t.space_8, t.space_4));
-            painter.rect_filled(rect, t.radius_sm, t.glyph_bg);
+            painter.rect_filled(rect, t.radius_sm, fill);
             painter.rect_stroke(rect, t.radius_sm, egui::Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
-            painter.galley(rect.center() - galley.size() / 2.0, galley, t.accent);
-            crate::scenario::publish_rect(&format!("viewport:curve_tag:{}", c.name), rect);
+            painter.galley(rect.center() - galley.size() / 2.0, galley, ink);
+            crate::scenario::publish_rect(&format!("viewport:curve_tag:{name}"), rect);
         }
     }
 }

@@ -3745,11 +3745,17 @@ pub enum FeatureKind {
         crown: f64,
         /// How a patch on edges meets the faces beside its loop (G0 everywhere by default, and
         /// then not saved).
-        #[serde(default, skip_serializing_if = "PatchContinuity::is_g0")]
+        #[serde(default, skip_serializing_if = "PatchContinuity::is_default")]
         continuity: PatchContinuity,
         /// Points a patch on edges passes through.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         points: Vec<Position>,
+        /// Sketch curves the patch is fitted through.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        rails: Vec<SweepRail>,
+        /// Require one face per boundary. Older patches may already have downstream face picks.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        single_face: bool,
         /// The picks are where the source sheet, in another, moved component, is shown
         /// from this feature's component. Features saved before pick it where it is modelled.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -4863,6 +4869,23 @@ pub struct PatchContinuity {
     pub all: Continuity,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edges: Vec<EdgeContinuity>,
+    /// Group numbers in contour pick order. Equal numbers share the same controls.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub splits: Vec<PatchSplit>,
+}
+
+/// Divide the constraints of one selected edge without changing the source edge.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct PatchSplit {
+    pub edge: Position,
+    pub fraction: f64,
+    pub group: u32,
+    pub g: Continuity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[walk(unitless = "Tangent strength")]
+    pub strength: Option<Expr>,
 }
 
 /// One edge of a patch's loop (a point on it) and how the patch meets the face beside it.
@@ -4870,18 +4893,53 @@ pub struct PatchContinuity {
 pub struct EdgeContinuity {
     pub edge: Position,
     pub g: Continuity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[walk(unitless = "Tangent strength")]
+    pub strength: Option<Expr>,
 }
 
 impl Default for PatchContinuity {
     fn default() -> PatchContinuity {
-        PatchContinuity { all: Continuity::G0, edges: Vec::new() }
+        PatchContinuity { all: Continuity::G0, edges: Vec::new(), groups: Vec::new(), splits: Vec::new() }
     }
 }
 
 impl PatchContinuity {
+    pub fn is_default(&self) -> bool {
+        self.groups.is_empty() && self.splits.is_empty() && self.is_g0()
+    }
+
+    pub fn group_settings(&self, picks: &[Position]) -> std::collections::BTreeMap<u32, (Continuity, Option<&Expr>)> {
+        let mut settings = std::collections::BTreeMap::new();
+        if self.groups.len() == picks.len() {
+            for (pick, &number) in picks.iter().zip(&self.groups) {
+                if let Some(setting) = self.edges.iter().find(|setting| &setting.edge == pick) {
+                    settings.entry(number).or_insert((setting.g, setting.strength.as_ref()));
+                }
+            }
+        }
+        for split in &self.splits {
+            settings.entry(split.group).or_insert((split.g, split.strength.as_ref()));
+        }
+        settings
+    }
+
+    pub fn grouped_edges(&self, picks: &[Position]) -> Vec<EdgeContinuity> {
+        if self.groups.len() != picks.len() {
+            return self.edges.clone();
+        }
+        let order = self.group_settings(picks);
+        let mut edges = self.edges.iter().filter(|setting| !picks.contains(&setting.edge)).cloned().collect::<Vec<_>>();
+        edges.extend(picks.iter().zip(&self.groups).filter_map(|(pick, number)| {
+            let &(g, strength) = order.get(number)?;
+            Some(EdgeContinuity { edge: *pick, g, strength: strength.cloned() })
+        }));
+        edges
+    }
+
     /// G0 everywhere: the patch only meets its edges.
     pub fn is_g0(&self) -> bool {
-        self.all == Continuity::G0 && self.edges.iter().all(|e| e.g == Continuity::G0)
+        self.all == Continuity::G0 && self.edges.iter().all(|e| e.g == Continuity::G0) && self.splits.iter().all(|e| e.g == Continuity::G0)
     }
 }
 

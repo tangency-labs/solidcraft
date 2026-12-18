@@ -1252,7 +1252,15 @@ fn patch_continuity_edges(list: &Value) -> Result<(), String> {
         if e.get("edge").and_then(params::vec3).is_none() {
             return Err(whole("a `continuity` entry's `edge` must be a point [x,y,z]"));
         }
-        params::continuity(PATCH, e.get("g"), "a patch's continuity", Construction::Patch).map_err(|e| whole(message(e)))?;
+        let g = params::continuity(PATCH, e.get("g"), "a patch's continuity", Construction::Patch).map_err(|e| whole(message(e)))?;
+        if let Some(strength) = e.get("strength") {
+            if g == solidcraft_kernel::Continuity::G0 {
+                return Err(whole("edge strength requires G1 or higher continuity"));
+            }
+            if params::expr(e, "strength").is_none() {
+                return Err(whole(format!("edge strength {}", params::expr_problem(Some(strength)))));
+            }
+        }
     }
     Ok(())
 }
@@ -1290,7 +1298,7 @@ fn patch_continuity_schema(generator: &mut SchemaGenerator) -> Schema {
     let word = patch_word();
     let entry = json!({
         "type": "object",
-        "properties": {"edge": point_schema(generator), "g": word},
+        "properties": {"edge": point_schema(generator), "g": word, "strength": {"type": ["string", "number"], "description": "Cross-boundary tangent scale, 1 by default, for G1 and above."}},
         "required": ["edge", "g"],
         "additionalProperties": false
     });
@@ -1395,11 +1403,56 @@ fn patch_profiles_3d_schema(_: &mut SchemaGenerator) -> Schema {
     })
 }
 
+fn patch_rails<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    let v = Value::deserialize(d)?;
+    if v.is_null() {
+        return Ok(None);
+    }
+    if let Some(problem) = guide_rails_problem(&v, Some("patch"), false) {
+        return Err(D::Error::custom(problem));
+    }
+    Ok(Some(v))
+}
+
+fn patch_rails_schema(generator: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "type": ["array", "null"],
+        "minItems": 1,
+        "maxItems": 2,
+        "description": "Internal guide curves on an edge-bounded patch, one chain of sketch curves per guide.",
+        "items": {
+            "type": "object",
+            "properties": {"sketch": generator.subschema_for::<SketchRef>(), "curves": super::types::rail_curves_schema()},
+            "required": ["sketch", "curves"],
+            "additionalProperties": false
+        }
+    })
+}
+
+fn patch_splits_schema(generator: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "type": "array", "maxItems": MAX_PICKS,
+        "items": {"type": "object", "additionalProperties": false,
+            "required": ["edge", "fraction", "group", "g"],
+            "properties": {
+                "edge": point_schema(generator),
+                "fraction": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1},
+                "group": {"type": "integer", "minimum": 1},
+                "g": patch_word(),
+                "strength": {"type": ["string", "number"]}
+            }
+        }
+    })
+}
+
 /// A planar face on a sketch's regions or on its planar 3D-sketch loops, or one face on a closed
 /// loop of a body's edges. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PatchParams {
+    /// Require one face for each patch, with no fallback to multiple faces.
+    #[serde(default)]
+    pub single_face: bool,
     /// The sketch to patch, by id or name. Default: the active sketch, else the last sketch.
     /// Ignored when `edges` is given.
     #[serde(default, deserialize_with = "present")]
@@ -1422,9 +1475,20 @@ pub struct PatchParams {
     #[serde(default, deserialize_with = "patch_continuity", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "patch_continuity_schema")]
     pub continuity: Option<Value>,
+    /// Positive contour numbers in edge-selection order. Equal numbers form a group.
+    #[serde(default, deserialize_with = "present")]
+    pub groups: Option<Vec<u32>>,
+    /// Optional local divisions. The fraction runs from the selected edge's start to its end.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "patch_splits_schema")]
+    pub splits: Option<Value>,
     #[serde(default, deserialize_with = "patch_points", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "patch_points_schema")]
     pub points: Option<FacePoints>,
+    /// Interior sketch curves the patch follows, for a patch on an edge loop.
+    #[serde(default, deserialize_with = "patch_rails")]
+    #[schemars(schema_with = "patch_rails_schema")]
+    pub rails: Option<Value>,
     #[serde(default, deserialize_with = "patch_crown", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "patch_crown_schema")]
     pub crown: Option<f64>,
@@ -1449,12 +1513,12 @@ pub struct PatchResult {
 fn patch_continuity_reply_schema(generator: &mut SchemaGenerator) -> Schema {
     let entry = json!({
         "type": "object",
-        "properties": {"edge": point_schema(generator), "g": patch_word()},
+        "properties": {"edge": point_schema(generator), "g": patch_word(), "strength": {"type": "string"}},
         "required": ["edge", "g"]
     });
     json_schema!({
         "description": "How the patch meets the faces beside its loop: `all` when it is not g0, and the edges picked with their own `g`; `{}` when every edge is g0.",
         "type": "object",
-        "properties": {"all": patch_word(), "edges": {"type": "array", "items": entry}}
+        "properties": {"all": patch_word(), "edges": {"type": "array", "items": entry}, "groups": {"type": "array", "items": {"type": "integer", "minimum": 1}}, "splits": patch_splits_schema(generator)}
     })
 }

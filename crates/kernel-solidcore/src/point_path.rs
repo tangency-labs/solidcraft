@@ -116,6 +116,13 @@ pub(crate) fn path_segs_by_piece(path: &PointPath) -> Result<Vec<(PathSeg, usize
     Ok(out)
 }
 
+/// Samples at equal fractions of the length, on the guide's curve segments.
+pub(crate) fn patch_stations(path: &PointPath) -> Result<Vec<Vec3>> {
+    let segments = path_segs(path)?;
+    let (lengths, total) = path_lengths(&segments)?;
+    (0..=128).map(|k| path_at_length(&segments, &lengths, total * f64::from(k) / 128.0).map(|(p, _)| p)).collect()
+}
+
 /// Sweep a planar region along a path through 3D sketch curves: its splines exactly, its
 /// polylines as lines (through SMLib).
 pub fn sweep_point_path_with(plane: &Plane, region: &Region2, path: &PointPath, ctl: &SweepOptions) -> Result<Body> {
@@ -132,14 +139,23 @@ pub fn along_path(path: &[PathSeg], t: f64) -> Result<(Vec3, Vec3)> {
     if !(0.0..=1.0).contains(&t) {
         return Err(KernelError::Invalid(format!("t is {t}: a point along a path is 0 (its start) to 1 (its end) of the way along it")));
     }
+    let (lengths, total) = path_lengths(path)?;
+    path_at_length(path, &lengths, t * total)
+}
+
+fn path_lengths(path: &[PathSeg]) -> Result<(Vec<f64>, f64)> {
     let bad = || KernelError::Invalid("a segment of the path does not evaluate".into());
     let lengths: Vec<f64> = path.iter().map(|s| s.length().ok_or_else(bad)).collect::<Result<_>>()?;
     let total: f64 = lengths.iter().sum();
     if !(total > 0.0 && total.is_finite()) {
         return Err(KernelError::Invalid("the path has no length".into()));
     }
-    let mut left = t * total;
-    let live = || path.iter().zip(&lengths).filter(|(_, l)| **l > 0.0);
+    Ok((lengths, total))
+}
+
+fn path_at_length(path: &[PathSeg], lengths: &[f64], mut left: f64) -> Result<(Vec3, Vec3)> {
+    let bad = || KernelError::Invalid("a segment of the path does not evaluate".into());
+    let live = || path.iter().zip(lengths).filter(|(_, l)| **l > 0.0);
     let last = live().next_back().ok_or_else(bad)?;
     for (seg, &l) in live() {
         if left <= l || std::ptr::eq(seg, last.0) {

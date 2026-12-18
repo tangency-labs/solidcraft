@@ -1,0 +1,1 @@
+make: fit through interior points in height-field patches while retaining boundary continuity and checking the interior point tolerance

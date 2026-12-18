@@ -1,0 +1,1 @@
+make: surface patches use the adjacent face's trim to locate boundary derivatives and refine the free fit for curvature

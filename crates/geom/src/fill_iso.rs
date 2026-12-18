@@ -98,9 +98,9 @@
 //!   of order 2 … n carried over the loop's size does ([`within_order`]), or the space that way
 //!   has too few rows for the conditions from opposite sides to stay apart, the spans that way are
 //!   halved (both ways where a point is missed, a patch folds, or the patches share one space),
-//!   up to [`MAX_ISO_SPANS`] and the free points one solve takes ([`MAX_BANDED_POINTS`] for one
-//!   patch, whose system is banded, and about a centre, whose patches' banded interiors are
-//!   eliminated onto the unknowns they share, at most 4000 shared scalar coordinates). A
+//!   up to [`MAX_ISO_SPANS`] and the current solve's free-point budget. One patch uses a banded
+//!   system, a group uses elimination onto its shared coordinates, and fills above
+//!   [`MAX_BANDED_POINTS`] use a bounded sparse factorization. A
 //!   fill that then still misses the angle tolerance or a point, or folds, is refused; one that
 //!   misses only an order above G1 is the closest the finest space holds, its jumps reported
 //!   ([`Achieved::jumps`]).
@@ -118,6 +118,8 @@ use crate::prelude::*;
 use crate::spline_space::{Cond, Interpolant, Space};
 use cad_geom::det::DetMath;
 use cad_values::Vec3;
+use solidcore_nurbs::form_fill::basis::TensorBasis;
+use solidcore_nurbs::ordered_solve::{MAX_COORDINATES, MAX_SPARSE_COORDINATES};
 
 /// Most spans of the fill's space.
 pub const MAX_ISO_SPANS: usize = 64;
@@ -126,7 +128,8 @@ pub const MAX_ISO_EDGES: usize = 16;
 /// Most free control points of one solve: of one patch (its system is banded: see
 /// [`Quilt::new`]), or of the patches about a centre (each patch's interior banded, eliminated
 /// onto the unknowns the patches share: the block solver).
-const MAX_BANDED_POINTS: usize = 6000;
+const MAX_BANDED_POINTS: usize = MAX_COORDINATES / 3;
+const MAX_SPARSE_POINTS: usize = MAX_SPARSE_COORDINATES / 3;
 /// Stations per span of a side where conditions are asked and checked.
 const STATIONS_PER_SPAN: usize = 6;
 /// Stations per control point of a row.
@@ -140,6 +143,11 @@ const HERMITE_WEIGHT: f64 = 0.05;
 const ROUNDS_PER_ORDER: usize = 2;
 /// Rounds when only points are relocated.
 const ROUNDS: usize = 3;
+/// Bound the number of accepted curvature corrections on an already regular fill.
+const SPOKE_CORRECTIONS: usize = 3;
+/// Leave the seam vertices to the adjacent boundary and corner conditions.
+const SPOKE_CHECK_MARGIN: f64 = 0.05;
+const CORRECTION_STEPS: [f64; 8] = [1.0, 0.5, 0.25, 0.125, 0.0625, 0.03125, 0.015625, 0.0078125];
 /// The share of a side, from a clashing corner or the centre, whose stations are not held to
 /// the angle tolerance.
 const CLASH_SHARE: f64 = 0.15;
@@ -149,6 +157,8 @@ const CLASH_SHARE: f64 = 0.15;
 const CORNER_SHARE: f64 = 0.1;
 /// How many points each way the fold check samples.
 const FOLD_SAMPLES: usize = 24;
+/// Subdivision limit when adjacent normals on the fold grid disagree.
+const FOLD_SUBDIVISIONS: usize = 8;
 /// How far, relative to one, the corners' weights may disagree once the edges are scaled.
 const WEIGHT_TOL: f64 = 1e-9;
 /// Six-point Gauss–Legendre nodes and weights on `[−1, 1]` (exact to degree 11: the Gram
@@ -219,6 +229,8 @@ pub struct IsoSpec<'a> {
     pub corner_turn: f64,
     /// Points the fill passes through.
     pub points: &'a [Vec3],
+    /// Cross-boundary speed scales by source edge. Empty means 1 on every edge.
+    pub strengths: &'a [f64],
 }
 
 /// What a side of a patch is, running the patch's loop counter-clockwise in (u, v) from `uv[0]`
@@ -422,9 +434,14 @@ struct SidePiece {
     at: [f64; 2],
 }
 
-/// The region's sides (module docs): the chains of edges between the loop's corners, the first
-/// starting at a corner; each edge its own side when the loop has fewer than three corners. And
-/// whether it has three or more.
+/// Whether the isoparametric solver would split the contour into multiple faces.
+pub fn needs_trimmed_face(edges: &[IsoEdge], corner_turn: f64) -> bool {
+    let (sides, cornered) = loop_sides(edges, corner_turn);
+    !cornered || sides.len() > 4
+}
+
+/// The chains of edges between the loop's corners, starting at a corner. When the loop has
+/// fewer than three corners each edge is its own side, and the second result is false.
 fn loop_sides(edges: &[IsoEdge], corner_turn: f64) -> (Vec<Vec<SidePiece>>, bool) {
     let n = edges.len();
     let whole = |k: usize| SidePiece { edge: k, range: edges.get(k).map_or([0.0, 1.0], IsoEdge::domain), at: [0.0, 1.0] };
@@ -559,7 +576,7 @@ fn on_side(side: &[SidePiece], g: f64) -> Option<(usize, f64)> {
 struct Patch {
     spaces: [Space; 2],
     net: Vec<Vec3>,
-    basis: solidcore_nurbs::form_fill::basis::TensorBasis,
+    basis: TensorBasis,
     rational: bool,
     /// The patch collapses along `u = 0` (a three-sided patch).
     pole: bool,
@@ -596,14 +613,11 @@ impl Patch {
         self.basis.row([u, v], [du, dv], left).map_err(|e| SplineError::Invalid(e.to_string()))
     }
     fn eval(&self, u: f64, v: f64, du: usize, dv: usize) -> SplineResult<Vec3> {
-        self.basis
-            .apply(&self.net, &self.row(u, v, du, dv)?, |p| [p.x, p.y, p.z])
-            .map(|[x, y, z]| Vec3::new(x, y, z))
-            .map_err(|e| SplineError::Invalid(e.to_string()))
+        self.basis.apply(&self.net, &self.row(u, v, du, dv)?, |p| [p.x, p.y, p.z]).map(Vec3::from).map_err(|e| SplineError::Invalid(e.to_string()))
     }
 
     fn normal(&self, u: f64, v: f64) -> Option<Vec3> {
-        self.basis.normal(&self.net, [u, v], |p| [p.x, p.y, p.z]).map(|[x, y, z]| Vec3::new(x, y, z))
+        self.basis.normal(&self.net, [u, v], |p| [p.x, p.y, p.z]).map(Vec3::from)
     }
     fn surface(&self) -> SplineResult<NurbsSurface> {
         let [cu, cv] = self.counts();
@@ -690,6 +704,30 @@ impl Seam {
     fn gluing(&self, t: f64) -> (f64, f64) {
         let lerp = |x: [f64; 2]| x[0] + (x[1] - x[0]) * t;
         (lerp(self.alpha), lerp(self.beta))
+    }
+
+    /// Match normal curvature in the direction perpendicular to the shared edge. Freeze the
+    /// tangent frames for this solve, as for the outer boundary's linearised linkage rows.
+    fn curvature_row(&self, quilt: &Quilt, t: f64, spans: [f64; 2], taper_inner: bool) -> SplineResult<Option<(Row, f64)>> {
+        let ((pa, sa), (pb, sb)) = (self.a, self.b);
+        let (Some(a), Some(b)) = (quilt.patches.get(pa), quilt.patches.get(pb)) else { return Ok(None) };
+        let (ua, ub) = self.at(t);
+        let point = |p: &Vec3| [p.x, p.y, p.z];
+        let a = a.basis.transverse_row(&a.net, ua, sa % 2 == 0, None, point).map_err(|e| SplineError::Invalid(e.to_string()))?;
+        let Some(a) = a else { return Ok(None) };
+        let b = b.basis.transverse_row(&b.net, ub, sb % 2 == 0, Some(a.normal), point).map_err(|e| SplineError::Invalid(e.to_string()))?;
+        let Some(b) = b else { return Ok(None) };
+        let mut terms = along(pa, &a.terms, a.normal);
+        terms.extend(along(pb, &b.terms, -b.normal));
+        let across_span = (spans[0] * a.speed_squared).min(spans[1] * b.speed_squared);
+        // Ease in the curvature condition at the outside loop, where a boundary's
+        // prescribed derivatives take priority. At an interior vertex the condition
+        // stays active so the correction reaches the shared junction.
+        let from = if !taper_inner && matches!(self.ends[0], SpokeEnd::Inner(_)) { 1.0 } else { t };
+        let to = if !taper_inner && matches!(self.ends[1], SpokeEnd::Inner(_)) { 1.0 } else { 1.0 - t };
+        let fade = (from.min(to) / CORNER_SHARE).min(1.0);
+        let weight = 8.0 * across_span * fade * fade * (3.0 - 2.0 * fade);
+        Ok(Some((Row { terms, value: 0.0, weight }, a.curvature - b.curvature)))
     }
 
     /// Whether `t` is within `share` of an end inside the loop (an inner vertex).
@@ -1080,12 +1118,6 @@ impl Quilt {
         })
     }
 
-    /// Most free control points one solve takes, one patch or several about a centre.
-    fn most_unknowns(shared: bool) -> usize {
-        let _ = shared;
-        MAX_BANDED_POINTS
-    }
-
     /// Write the unknowns' values into every patch that holds them.
     fn set(&mut self, values: &[Vec3]) {
         for (patch, slots) in self.patches.iter_mut().zip(&self.slots) {
@@ -1107,12 +1139,8 @@ fn coons(spaces: [Space; 2], c0: &[HPoint], c1: &[HPoint], d0: &[HPoint], d1: &[
     let [c0, c1, d0, d1] = &sides;
     let net = solidcore_nurbs::form_fill::coons([spaces[0].degree(), spaces[1].degree()], [spaces[0].knots(), spaces[1].knots()], [c0, c1, d0, d1])
         .map_err(|e| SplineError::Unsupported(e.to_string()))?;
-    let basis = solidcore_nurbs::form_fill::basis::TensorBasis::new(
-        [spaces[0].degree(), spaces[1].degree()],
-        [spaces[0].knots().to_vec(), spaces[1].knots().to_vec()],
-        net.weights,
-    )
-    .map_err(|e| SplineError::Invalid(e.to_string()))?;
+    let basis = TensorBasis::new([spaces[0].degree(), spaces[1].degree()], [spaces[0].knots().to_vec(), spaces[1].knots().to_vec()], net.weights)
+        .map_err(|e| SplineError::Invalid(e.to_string()))?;
     let points = net.points.into_iter().map(|[x, y, z]| Vec3::new(x, y, z)).collect();
     Ok(Patch { spaces, net: points, basis, rational: net.rational, pole })
 }
@@ -1170,6 +1198,7 @@ struct Station {
     /// `t·c′ = slide`.
     speed: f64,
     slide: f64,
+    hermite_weight: f64,
 }
 
 impl Station {
@@ -1319,10 +1348,21 @@ pub fn corner_agreement(before: &Across, after: &Across, directions: [Vec3; 2], 
 /// corner agree to a lower order than asked ([`corner_orders`]), the stations within
 /// [`CLASH_SHARE`] of it ask no more than that (at least G1), and where their tangent planes
 /// disagree they are not held to the angle tolerance either: no surface can meet both better.
+/// Use [`iso_fill_with_validation`] when a modelling kernel must accept the corrected surfaces.
 pub fn iso_fill(
     edges: &[IsoEdge],
     across: &mut dyn FnMut(usize, &[f64]) -> Result<Vec<Option<Across>>, String>,
     spec: &IsoSpec,
+) -> SplineResult<IsoFill> {
+    iso_fill_with_validation(edges, across, spec, &|_| true)
+}
+
+/// Fit the loop, checking candidate spoke corrections with the caller's surface validator.
+pub fn iso_fill_with_validation(
+    edges: &[IsoEdge],
+    across: &mut dyn FnMut(usize, &[f64]) -> Result<Vec<Option<Across>>, String>,
+    spec: &IsoSpec,
+    validate_surface: &dyn Fn(&NurbsSurface) -> bool,
 ) -> SplineResult<IsoFill> {
     let n = edges.len();
     if !(3..=MAX_ISO_EDGES).contains(&n) {
@@ -1336,6 +1376,9 @@ pub fn iso_fill(
     }
     if spec.points.len() > crate::fill_general::MAX_FILL_POINTS || spec.points.iter().any(|p| !p.is_finite()) {
         return invalid("too many points, or a point that is not finite");
+    }
+    if !spec.strengths.is_empty() && (spec.strengths.len() != n || spec.strengths.iter().any(|&v| !(v.is_finite() && v > 0.0))) {
+        return invalid("a patch needs one positive finite tangent scale per edge");
     }
     for (k, e) in edges.iter().enumerate() {
         let p = e.degree;
@@ -1397,7 +1440,7 @@ pub fn iso_fill(
     let mut spans = [1usize; 2];
     loop {
         let quilt = Quilt::new(edges, &sides, !cornered, &extra, degree)?;
-        let stations = stations(edges, &quilt, &mut *across, &corners)?;
+        let stations = stations(edges, &quilt, &mut *across, &corners, spec.strengths)?;
         let spaces = quilt.patches.first().map(|p| p.spaces.clone()).ok_or_else(|| SplineError::Invalid("no patch".into()))?;
         let shared = !quilt.spokes.is_empty();
         // Rows enough for the conditions from opposite sides not to share control points, in
@@ -1408,7 +1451,7 @@ pub fn iso_fill(
             halve(&mut extra, &mut spans, &spaces, cramped, shared);
             continue;
         }
-        let (quilt, report, along) = solve(quilt, &stations, spec)?;
+        let (quilt, report, along) = solve(quilt, &stations, spec, validate_surface)?;
         let folded = quilt.patches.iter().any(folds);
         let mut wanted = along.missing(order, size, spec.angle_tol);
         if folded || report.point_deviation > spec.tol {
@@ -1449,12 +1492,13 @@ pub fn iso_fill(
 
 /// Whether the spans may be halved in the `wanted` directions (both when the patches share one
 /// space, about a centre): within [`MAX_ISO_SPANS`] each way, and the free points, doubling for
-/// each direction, within what one solve takes ([`Quilt::most_unknowns`]).
+/// each direction, within the current solve's control point budget.
 fn refinable(spans: &[usize; 2], wanted: [bool; 2], shared: bool, unknowns: usize) -> bool {
     let wanted = if shared { [true; 2] } else { wanted };
     let grows = wanted.iter().filter(|w| **w).count() as u32;
     let spans_ok = spans.iter().zip(wanted).all(|(s, w)| !w || s * 2 <= MAX_ISO_SPANS);
-    spans_ok && unknowns.saturating_mul(2usize.pow(grows)) <= Quilt::most_unknowns(shared)
+    let budget = if unknowns <= MAX_BANDED_POINTS { MAX_BANDED_POINTS } else { MAX_SPARSE_POINTS };
+    spans_ok && unknowns.saturating_mul(2usize.pow(grows)) <= budget
 }
 
 /// Halve every span of the spaces in the `wanted` directions: the breaks that do it added to
@@ -1556,6 +1600,7 @@ fn stations(
     quilt: &Quilt,
     across: &mut dyn FnMut(usize, &[f64]) -> Result<Vec<Option<Across>>, String>,
     corners: &[usize],
+    strengths: &[f64],
 ) -> SplineResult<Vec<Station>> {
     let n = corners.len();
     let mut out = Vec::new();
@@ -1587,7 +1632,13 @@ fn stations(
             // patch's cross derivative is there whatever its inside (module docs).
             let d = p.eval(uv[0], uv[1], du, dv)? * sign;
             let slide = d.dot(c.normal.cross(c.leave));
-            let speed = (d.dot(d) - slide * slide).max(0.0).sqrt();
+            // Fade only the scale change to zero at the joints between edge
+            // pieces, whose departing tangent is shared with the next piece.
+            let fraction = (x.min(1.0 - x) / (2.0 * CORNER_SHARE)).min(1.0);
+            let weight = fraction * fraction * (3.0 - 2.0 * fraction);
+            let strength = strengths.get(k).copied().unwrap_or(1.0);
+            let scale = 1.0 + weight * (strength - 1.0);
+            let speed = (d.dot(d) - slide * slide).max(0.0).sqrt() * scale;
             let tilt = edges.get(k).and_then(|e| e.tangent(param)).map_or(0.0, |d| d.dot(c.normal).abs().clamp(0.0, 1.0).det_asin());
             out.push(Station {
                 patch,
@@ -1602,6 +1653,7 @@ fn stations(
                 clear,
                 speed,
                 slide,
+                hermite_weight: HERMITE_WEIGHT / (1.0 + 8.0 * strength.det_ln().abs()),
             });
         }
     }
@@ -1609,16 +1661,20 @@ fn stations(
 }
 
 /// The fill's free control points by least squares (module docs), and what they achieve.
-fn solve(mut quilt: Quilt, stations: &[Station], spec: &IsoSpec) -> SplineResult<(Quilt, Achieved, Along)> {
+fn solve(
+    mut quilt: Quilt,
+    stations: &[Station],
+    spec: &IsoSpec,
+    validate_surface: &dyn Fn(&NurbsSurface) -> bool,
+) -> SplineResult<(Quilt, Achieved, Along)> {
     if quilt.unknowns == 0 {
         let located = spec.points.iter().map(|point| nearest(&quilt, *point)).collect::<Vec<_>>();
         let count = quilt.patches.iter().map(|patch| station_count(&patch.spaces[0])).max().unwrap_or(0);
         let (report, along) = measure(&quilt, stations, spec.points, &located, count)?;
         return Ok((quilt, report, along));
     }
-    let most = Quilt::most_unknowns(!quilt.spokes.is_empty());
-    if quilt.unknowns > most {
-        return Err(SplineError::TooLarge(format!("{} free control points (at most {most})", quilt.unknowns)));
+    if quilt.unknowns > MAX_SPARSE_POINTS {
+        return Err(SplineError::TooLarge(format!("{} free control points (at most {MAX_SPARSE_POINTS})", quilt.unknowns)));
     }
     let fairing = stations.iter().map(Station::order).max().unwrap_or(1).max(1) + 1;
     let energy: Vec<Vec<(usize, usize, f64)>> = quilt.patches.iter().map(|p| energy(p, fairing)).collect::<SplineResult<_>>()?;
@@ -1640,8 +1696,26 @@ fn solve(mut quilt: Quilt, stations: &[Station], spec: &IsoSpec) -> SplineResult
     // The free points are solved for as offsets from a point of the fill, so a fill far from
     // the origin is the one near it moved (see [`least_squares`]).
     let origin = quilt.patches.first().and_then(|p| p.net.first()).copied().unwrap_or(Vec3::ZERO);
-    for round in 0..rounds {
+    let mut solution: Option<Vec<Vec3>> = None;
+    let mut boundary_fit_done = false;
+    'fit: for round in 0..rounds + SPOKE_CORRECTIONS {
+        let improve_seams = round >= rounds;
+        if boundary_fit_done && !improve_seams {
+            continue;
+        }
+        let local_step = round > rounds;
+        let margin = if local_step { SPOKE_CHECK_MARGIN } else { CORNER_SHARE };
+        if improve_seams
+            && (top < 2
+                || quilt.spokes.is_empty()
+                || report.normal_excess > spec.angle_tol
+                || report.point_deviation > spec.tol
+                || quilt.patches.iter().any(folds))
+        {
+            break;
+        }
         let mut rows: Vec<Row> = smooth.clone();
+        let mut previous = SpokeJumps::default();
         for s in stations {
             let Some(patch) = quilt.patches.get(s.patch) else { continue };
             // The span across the side: of v for sides 0 and 2, of u for 1 and 3.
@@ -1670,6 +1744,15 @@ fn solve(mut quilt: Quilt, stations: &[Station], spec: &IsoSpec) -> SplineResult
                     Vec3::ZERO,
                     1.0,
                 );
+                if improve_seams {
+                    let Ok(condition) = seam.curvature_row(&quilt, t, [span(a)[1 - sa % 2], span(b)[1 - sb % 2]], !local_step) else { break 'fit };
+                    if let Some((row, jump)) = condition {
+                        if (margin..=1.0 - margin).contains(&t) {
+                            previous.add(t, jump);
+                        }
+                        rows.push(row);
+                    }
+                }
             }
         }
         for (p, (patch, uv)) in spec.points.iter().zip(&located) {
@@ -1677,16 +1760,217 @@ fn solve(mut quilt: Quilt, stations: &[Station], spec: &IsoSpec) -> SplineResult
             on_each_axis(&mut rows, &[(*patch, on.row(uv[0], uv[1], 0, 0)?)], *p - origin, 1.0);
         }
 
-        let solved = least_squares(&quilt, &rows, &energy, regularization, origin)?;
+        if improve_seams {
+            // A full step may fold a narrow sector. Keep the last accepted fit unless a
+            // smaller step improves the seams and preserves the exterior conditions.
+            let Some(original) = solution.as_deref() else { break };
+            let Ok(candidate) = solve_spoke_correction(&mut quilt, stations, original, &rows, &energy, regularization, origin) else { break };
+            let local = local_step.then(|| regular_spoke_step(&mut quilt, original, &candidate, validate_surface));
+            let uniform = CORRECTION_STEPS.into_iter().map(|step| original.iter().zip(&candidate).map(|(&a, &b)| a + (b - a) * step).collect());
+            for blended in local.into_iter().chain(uniform) {
+                quilt.set(&blended);
+                let candidate_points: Vec<_> = spec.points.iter().map(|p| nearest(&quilt, *p)).collect();
+                let Ok((next, directions)) = measure(&quilt, stations, spec.points, &candidate_points, spoke_count) else { continue };
+                if next.normal_excess <= spec.angle_tol
+                    && next.point_deviation <= spec.tol
+                    && next.jumps.iter().zip(report.jumps).all(|(&next, was)| next <= was + 1e-12)
+                    && quilt.patches.iter().all(|patch| regular_spoke_patch(patch, validate_surface))
+                    && spoke_curvature_jumps(&quilt, spoke_count, margin).is_ok_and(|jumps| jumps.improves(previous, local_step))
+                {
+                    solution = Some(blended);
+                    report = next;
+                    along = directions;
+                    located = candidate_points;
+                    continue 'fit;
+                }
+            }
+            quilt.set(original);
+            if local_step {
+                break;
+            }
+            // The first pass blends all sectors equally. A narrow sector may block it
+            // even when a step scaled per sector can improve the same junction.
+            continue;
+        }
+        let solved = least_squares(&quilt, &rows, &energy, regularization, origin, false)?;
+        let previous_valid = top >= 2
+            && solution.is_some()
+            && report.normal_excess <= spec.angle_tol
+            && report.point_deviation <= spec.tol
+            && !quilt.patches.iter().any(folds);
         quilt.set(&solved);
-        located = spec.points.iter().map(|p| nearest(&quilt, *p)).collect();
-        (report, along) = measure(&quilt, stations, spec.points, &located, spoke_count)?;
+        let candidate_points: Vec<_> = spec.points.iter().map(|p| nearest(&quilt, *p)).collect();
+        let (next, directions) = measure(&quilt, stations, spec.points, &candidate_points, spoke_count)?;
+        if let Some(original) = solution.as_ref().filter(|_| previous_valid)
+            && (next.normal_excess > spec.angle_tol || next.point_deviation > spec.tol || quilt.patches.iter().any(folds))
+        {
+            // The higher-order rows are linearised. Keep a valid tangent fit when a full
+            // step overshoots, and use a shorter step only if it improves curvature.
+            for step in CORRECTION_STEPS.into_iter().skip(1) {
+                let blended: Vec<_> = original.iter().zip(&solved).map(|(&a, &b)| a + (b - a) * step).collect();
+                quilt.set(&blended);
+                if quilt.patches.iter().any(folds) {
+                    continue;
+                }
+                let points: Vec<_> = spec.points.iter().map(|p| nearest(&quilt, *p)).collect();
+                let Ok((next, directions)) = measure(&quilt, stations, spec.points, &points, spoke_count) else { continue };
+                if next.normal_excess <= spec.angle_tol
+                    && next.point_deviation <= spec.tol
+                    && next.jumps.iter().zip(report.jumps).all(|(&x, y)| x <= y)
+                    && next.jumps != report.jumps
+                {
+                    solution = Some(blended);
+                    report = next;
+                    along = directions;
+                    located = points;
+                    continue 'fit;
+                }
+            }
+            quilt.set(original);
+            boundary_fit_done = true;
+            continue;
+        }
+        solution = Some(solved);
+        located = candidate_points;
+        (report, along) = (next, directions);
         let relinearise = top >= 2 || !spec.points.is_empty();
         if !relinearise && round == 0 {
             break;
         }
     }
     Ok((quilt, report, along))
+}
+
+/// Curvature corrections hold the shared controls. A narrow patch can therefore
+/// take a smaller step without limiting the displacement in the other patches.
+fn regular_spoke_step(quilt: &mut Quilt, original: &[Vec3], candidate: &[Vec3], validate_surface: &dyn Fn(&NurbsSurface) -> bool) -> Vec<Vec3> {
+    let mut result = original.to_vec();
+    for (patch, slots) in quilt.patches.iter_mut().zip(&quilt.slots) {
+        for step in CORRECTION_STEPS {
+            for (point, slot) in patch.net.iter_mut().zip(slots) {
+                if let Some((a, b)) = slot.and_then(|id| original.get(id).zip(candidate.get(id))) {
+                    *point = *a + (*b - *a) * step;
+                }
+            }
+            if regular_spoke_patch(patch, validate_surface) {
+                for (point, slot) in patch.net.iter().zip(slots) {
+                    if let Some(value) = slot.and_then(|id| result.get_mut(id)) {
+                        *value = *point;
+                    }
+                }
+                break;
+            }
+        }
+    }
+    result
+}
+
+/// Check the net and knot joins as well as sampled folds, so the result remains
+/// usable in sewing.
+fn regular_spoke_patch(patch: &Patch, validate_surface: &dyn Fn(&NurbsSurface) -> bool) -> bool {
+    !folds(patch) && patch.surface().is_ok_and(|surface| validate_surface(&surface))
+}
+
+/// Keep the outer boundary jets and each spoke's first jet at the accepted fit.
+/// The remaining controls can change curvature without moving either tangent frame.
+fn solve_spoke_correction(
+    quilt: &mut Quilt,
+    stations: &[Station],
+    current: &[Vec3],
+    rows: &[Row],
+    energy: &[Vec<(usize, usize, f64)>],
+    regularization: f64,
+    origin: Vec3,
+) -> SplineResult<Vec<Vec3>> {
+    let mut held = vec![[0usize; 4]; quilt.patches.len()];
+    for station in stations {
+        if let Some(depth) = held.get_mut(station.patch).and_then(|sides| sides.get_mut(station.side)) {
+            *depth = (*depth).max(station.order() + 1);
+        }
+    }
+    for seam in &quilt.spokes {
+        for (patch, side) in [seam.a, seam.b] {
+            if let Some(depth) = held.get_mut(patch).and_then(|sides| sides.get_mut(side)) {
+                *depth = (*depth).max(2);
+            }
+        }
+    }
+    let mut fixed = vec![false; quilt.unknowns];
+    for ((patch, slots), depth) in quilt.patches.iter().zip(&quilt.slots).zip(held) {
+        let [u, v] = patch.counts();
+        for (flat, &slot) in slots.iter().enumerate() {
+            let (i, j) = (flat % u, flat / u);
+            let distances = [j, u - 1 - i, v - 1 - j, i];
+            if distances.into_iter().zip(depth).any(|(d, h)| d < h)
+                && let Some(value) = slot.and_then(|id| fixed.get_mut(id))
+            {
+                *value = true;
+            }
+        }
+    }
+    let mut count = 0;
+    let free: Vec<_> = fixed
+        .into_iter()
+        .map(|hold| {
+            if hold {
+                None
+            } else {
+                let index = count;
+                count += 1;
+                Some(index)
+            }
+        })
+        .collect();
+    if count == 0 {
+        return Ok(current.to_vec());
+    }
+    let slots = quilt.slots.iter().map(|patch| patch.iter().map(|slot| slot.and_then(|id| free.get(id).copied().flatten())).collect()).collect();
+    let saved_slots = std::mem::replace(&mut quilt.slots, slots);
+    let saved_count = std::mem::replace(&mut quilt.unknowns, count);
+    let result = least_squares(quilt, rows, energy, regularization, origin, true);
+    quilt.slots = saved_slots;
+    quilt.unknowns = saved_count;
+    let result = result?;
+    Ok(current.iter().zip(free).map(|(&point, id)| point + id.and_then(|i| result.get(i).copied()).unwrap_or(Vec3::ZERO)).collect())
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct SpokeJumps {
+    peak: f64,
+    middle_peak: f64,
+    squared: f64,
+}
+
+impl SpokeJumps {
+    fn add(&mut self, t: f64, jump: f64) {
+        self.peak = self.peak.max(jump.abs());
+        if (0.2..=0.8).contains(&t) {
+            self.middle_peak = self.middle_peak.max(jump.abs());
+        }
+        self.squared += jump * jump;
+    }
+
+    fn improves(self, previous: Self, preserve_middle: bool) -> bool {
+        // A vertex or a held row may limit the peak while the rest of the seam improves.
+        self.peak <= previous.peak + 1e-12
+            && (!preserve_middle || self.middle_peak <= previous.middle_peak + 1e-12)
+            && self.squared < previous.squared
+    }
+}
+
+/// Sample the transverse curvature jumps away from the seam vertices.
+fn spoke_curvature_jumps(quilt: &Quilt, count: usize, margin: f64) -> SplineResult<SpokeJumps> {
+    let mut jumps = SpokeJumps::default();
+    for seam in &quilt.spokes {
+        for i in 0..count {
+            let t = (i as f64 + 0.5) / count as f64;
+            if (margin..=1.0 - margin).contains(&t) {
+                let Some((_, jump)) = seam.curvature_row(quilt, t, [1.0; 2], true)? else { return invalid("singular patch seam frame") };
+                jumps.add(t, jump);
+            }
+        }
+    }
+    Ok(jumps)
 }
 
 /// Rows that keep a patch tangent continuous across its own C0 knot lines (a break where a
@@ -1766,7 +2050,7 @@ fn linkage_rows(rows: &mut Vec<Row>, patch: &Patch, s: &Station, span: f64) -> S
     let fade = if s.full >= 1 { 1.0 } else { s.fade };
     rows.push(Row { terms: along(s.patch, first, n), value: 0.0, weight: fade });
     for (dir, value) in [(w, s.speed), (t, s.slide)] {
-        rows.push(Row { terms: along(s.patch, first, dir), value, weight: fade * HERMITE_WEIGHT });
+        rows.push(Row { terms: along(s.patch, first, dir), value, weight: fade * s.hermite_weight });
     }
     let Some(jet) = s.across.jet else { return Ok(()) };
     let c = linkage(patch, s, jet.order)?;
@@ -1815,11 +2099,14 @@ fn energy_of(patch: &Patch, m: usize) -> SplineResult<Vec<(usize, usize, f64)>> 
     let at = |g: &[Vec<Vec<f64>>], r: usize, a: usize, b: usize| g.get(r).and_then(|x| x.get(a)).and_then(|x| x.get(b)).copied().unwrap_or(0.0);
     let binom = |n: usize, k: usize| (0..k).fold(1.0, |c, i| c * (n - i) as f64 / (i + 1) as f64);
     let [cu, cv] = patch.counts();
+    let [pu, pv] = patch.spaces.each_ref().map(Space::degree);
     let mut out = Vec::new();
+    // Basis derivatives have the same local support as the basis. Disjoint pairs
+    // contribute zero to every Gram term, in both tensor directions.
     for j in 0..cv {
-        for l in 0..cv {
+        for l in j.saturating_sub(pv)..(j + pv + 1).min(cv) {
             for i in 0..cu {
-                for k in 0..cu {
+                for k in i.saturating_sub(pu)..(i + pu + 1).min(cu) {
                     let e: f64 = (0..=m).map(|r| binom(m, r) * at(&gu, r, i, k) * at(&gv, m - r, j, l)).sum();
                     if e != 0.0 {
                         out.push((i + cu * j, k + cu * l, e));
@@ -1864,10 +2151,24 @@ fn gram(s: &Space, m: usize) -> SplineResult<Vec<Vec<Vec<f64>>>> {
 /// point moves alike. Solved about the world origin instead, a fill a metre from it came out
 /// microns from the same fill near it, and millimetres off a kilometre out (the energy that
 /// decides the free points is weak against the rounding of coordinates that large).
-fn least_squares(quilt: &Quilt, rows: &[Row], energy: &[Vec<(usize, usize, f64)>], regularization: f64, origin: Vec3) -> SplineResult<Vec<Vec3>> {
+/// A displacement solve returns the increments to the accepted controls.
+fn least_squares(
+    quilt: &Quilt,
+    rows: &[Row],
+    energy: &[Vec<(usize, usize, f64)>],
+    regularization: f64,
+    origin: Vec3,
+    displacement: bool,
+) -> SplineResult<Vec<Vec3>> {
     let dim = 3 * quilt.unknowns;
     let slot = |p: usize, flat: usize| quilt.slots.get(p).and_then(|s| s.get(flat)).copied().flatten();
-    let mut a = if quilt.spokes.is_empty() { Normal::new(dim, bandwidth(quilt, rows, energy))? } else { Normal::blocks(block_owners(quilt))? };
+    let mut a = if dim > MAX_COORDINATES {
+        Normal::sparse(dim)?
+    } else if quilt.spokes.is_empty() {
+        Normal::new(dim, bandwidth(quilt, rows, energy))?
+    } else {
+        Normal::blocks(block_owners(quilt))?
+    };
     let mut b = vec![0.0; dim];
     let value = |p: usize, flat: usize| quilt.patches.get(p).and_then(|x| x.net.get(flat)).copied().unwrap_or(Vec3::ZERO) - origin;
     let mut condition_trace = 0.0;
@@ -1881,9 +2182,12 @@ fn least_squares(quilt: &Quilt, rows: &[Row], energy: &[Vec<(usize, usize, f64)>
                 if f == 0.0 {
                     continue;
                 }
-                match slot(t.patch, flat) {
-                    Some(id) => unknown.push((3 * id + k, f)),
-                    None => known += f * x,
+                let id = slot(t.patch, flat);
+                if displacement || id.is_none() {
+                    known += f * x;
+                }
+                if let Some(id) = id {
+                    unknown.push((3 * id + k, f));
                 }
             }
         }
@@ -1912,7 +2216,7 @@ fn least_squares(quilt: &Quilt, rows: &[Row], energy: &[Vec<(usize, usize, f64)>
                         a.add(3 * x + k, 3 * y + k, lambda * e);
                     }
                 }
-                None => {
+                None if !displacement => {
                     let fixed = value(p, g);
                     for (k, v) in [fixed.x, fixed.y, fixed.z].into_iter().enumerate() {
                         if let Some(cell) = b.get_mut(3 * x + k) {
@@ -1920,13 +2224,23 @@ fn least_squares(quilt: &Quilt, rows: &[Row], energy: &[Vec<(usize, usize, f64)>
                         }
                     }
                 }
+                None => {}
             }
         }
     }
+    if displacement {
+        // Anchor weakly constrained directions to the accepted fit. Scale by the mean
+        // condition diagonal so the anchor does not depend on the part's length units.
+        let anchor = condition_trace / dim as f64 * regularization.sqrt();
+        for i in 0..dim {
+            a.add(i, i, anchor);
+        }
+    }
     let x = a.solve(b)?;
+    let offset = if displacement { Vec3::ZERO } else { origin };
     Ok((0..quilt.unknowns)
         .map(|i| {
-            origin
+            offset
                 + Vec3::new(x.get(3 * i).copied().unwrap_or(0.0), x.get(3 * i + 1).copied().unwrap_or(0.0), x.get(3 * i + 2).copied().unwrap_or(0.0))
         })
         .collect())
@@ -2092,22 +2406,20 @@ fn nearest(quilt: &Quilt, p: Vec3) -> (usize, [f64; 2]) {
     (k, [u, v])
 }
 
-/// Whether a patch folds back on itself: on a grid of its parameters, its normal reverses between
-/// neighbouring points (the surface turns back over itself), or vanishes inside it. A patch may
-/// turn its normal through more than a right angle overall (a dome meeting a tube's wall, a
-/// window round more than half a cylinder): only a reversal between neighbours is a fold. The
-/// normal may vanish at a corner (where two sides run on straight, as on a closed loop's pieces)
-/// and on a three-sided patch's pole at u = 0.
+/// Look for a vanishing normal or a reversal that persists under subdivision. A regular
+/// surface can turn sharply between two grid points, so an obtuse angle alone is ambiguous.
+/// A vanishing normal is allowed at a corner and on a three-sided patch's pole at u = 0.
 fn folds(patch: &Patch) -> bool {
     let n = FOLD_SAMPLES;
     if patch.normal(0.5, 0.5).is_none() {
         return true;
     }
-    let at = |i: usize, j: usize| patch.normal(i as f64 / n as f64, j as f64 / n as f64);
+    let uv = |i, j| [i as f64 / n as f64, j as f64 / n as f64];
     let mut grid: Vec<Option<Vec3>> = Vec::with_capacity((n + 1) * (n + 1));
     for i in 0..=n {
         for j in 0..=n {
-            let normal = at(i, j);
+            let [u, v] = uv(i, j);
+            let normal = patch.normal(u, v);
             let excused = (patch.pole && i == 0) || ((i == 0 || i == n) && (j == 0 || j == n));
             if normal.is_none() && !excused {
                 return true;
@@ -2120,7 +2432,12 @@ fn folds(patch: &Patch) -> bool {
         for j in 0..=n {
             let Some(a) = get(i, j) else { continue };
             for (k, l) in [(i + 1, j), (i, j + 1)] {
-                if k <= n && l <= n && get(k, l).is_some_and(|b| a.dot(b) <= 0.0) {
+                if k <= n
+                    && l <= n
+                    && get(k, l).is_some_and(|b| {
+                        patch.basis.normal_reversal(&patch.net, (uv(i, j), a), (uv(k, l), b), FOLD_SUBDIVISIONS, &|p| [p.x, p.y, p.z])
+                    })
+                {
                     return true;
                 }
             }

@@ -12,7 +12,7 @@ fn at(s: &NurbsSurface, x: f64, y: f64) -> Vec3 {
 }
 
 fn spec(points: &[Vec3]) -> FillSpec<'_> {
-    FillSpec { tol: TOL, angle_tol: ANGLE, crown: 0.0, points }
+    FillSpec { tol: TOL, angle_tol: ANGLE, curvature_tol: f64::MAX, crown: 0.0, points }
 }
 
 /// The radial and tangential unit vectors of a cylinder about z at angle `a`.
@@ -32,7 +32,7 @@ fn tube_end(r: f64, g2: bool) -> impl FnMut(usize, &[f64]) -> Result<Vec<Station
             .map(|t| {
                 let a = t * TAU;
                 let across = Across { leave: Vec3::Z, normal: radial(a), bend: g2.then_some(Vec3::ZERO), jet: None };
-                Station { p: radial(a) * r, up: around(a).cross(Vec3::Z), across: Some(across), corner: false, clash: false }
+                Station { p: radial(a) * r, up: around(a).cross(Vec3::Z), across: Some(across), strength: 1.0, corner: false, clash: false }
             })
             .collect())
     }
@@ -53,7 +53,14 @@ fn window(r: f64, a: f64, h: f64) -> impl FnMut(usize, &[f64]) -> Result<Vec<Sta
                 };
                 let p = radial(angle) * r + Vec3::Z * z;
                 let up = tangent.cross(leave);
-                Station { p, up, across: Some(Across { leave, normal: radial(angle), bend: None, jet: None }), corner: t == 0.0, clash: false }
+                Station {
+                    p,
+                    up,
+                    across: Some(Across { leave, normal: radial(angle), bend: None, jet: None }),
+                    strength: 1.0,
+                    corner: t == 0.0,
+                    clash: false,
+                }
             })
             .collect())
     }
@@ -123,6 +130,7 @@ fn a_planar_polygon_is_its_plane_and_a_point_lifts_it() {
                     p,
                     up: Vec3::Z,
                     across: Some(Across { leave: inward, normal: Vec3::Z, bend: None, jet: None }),
+                    strength: 1.0,
                     corner: *t == 0.0,
                     clash: false,
                 }
@@ -144,6 +152,25 @@ fn a_planar_polygon_is_its_plane_and_a_point_lifts_it() {
     let f = fill_general(6, &mut g0, &spec(&point)).unwrap();
     eprintln!("L through a point: {:?} spans, off the loop {:e}, off the point {:e}", f.spans, f.deviation, f.point_deviation);
     assert!(f.deviation <= TOL && f.point_deviation <= TOL);
+
+    // Alternate G2 and position-only edges around the same six-sided plane. All three
+    // fitted G2 edges must keep zero transverse curvature as the speed targets change.
+    let tol = 1e-4;
+    let curvature_tol = 1e-8;
+    for strength in [0.5, 1.0, 1.5] {
+        let mut mixed = |k: usize, ts: &[f64]| {
+            let mut rows = stations(k, ts)?;
+            for (s, &t) in rows.iter_mut().zip(ts) {
+                s.across = s.across.filter(|_| k.is_multiple_of(2)).map(|a| Across { bend: Some(Vec3::ZERO), ..a });
+                let blend = (t.min(1.0 - t) / 0.2).clamp(0.0, 1.0);
+                s.strength = 1.0 + blend * blend * (3.0 - 2.0 * blend) * (strength - 1.0);
+            }
+            Ok(rows)
+        };
+        let fill = fill_general(6, &mut mixed, &FillSpec { tol, curvature_tol, ..spec(&[]) }).unwrap();
+        assert!(fill.deviation <= tol && fill.normal_deviation <= ANGLE && fill.curvature_mismatch <= curvature_tol);
+        assert!(at(&fill.surface, 0.5, 0.5).z.abs() < 1e-8);
+    }
 }
 
 #[test]
@@ -151,7 +178,7 @@ fn hostile_loops_and_specs_are_refused() {
     let ok = |s: &FillSpec| fill_general(1, &mut tube_end(10.0, false), s);
     for bad in [0.0, -0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         for (tol, angle_tol) in [(bad, ANGLE), (TOL, bad)] {
-            let result = ok(&FillSpec { tol, angle_tol, crown: 0.0, points: &[] });
+            let result = ok(&FillSpec { tol, angle_tol, curvature_tol: f64::MAX, crown: 0.0, points: &[] });
             assert!(
                 matches!(result, Err(SplineError::Invalid(ref message)) if message == "the fill tolerances must be positive"),
                 "tol={tol:?}, angle_tol={angle_tol:?}: {result:?}"
@@ -171,7 +198,7 @@ fn hostile_loops_and_specs_are_refused() {
     assert!(
         fill_general(
             1,
-            &mut |_, ts| Ok(vec![Station { p: Vec3::ZERO, up: Vec3::Z, across: None, corner: false, clash: false }; ts.len()]),
+            &mut |_, ts| Ok(vec![Station { p: Vec3::ZERO, up: Vec3::Z, across: None, strength: 1.0, corner: false, clash: false }; ts.len()]),
             &spec(&[])
         )
         .is_err()
@@ -180,7 +207,14 @@ fn hostile_loops_and_specs_are_refused() {
     let mut spike = |_: usize, ts: &[f64]| -> Result<Vec<Station>, String> {
         Ok(ts
             .iter()
-            .map(|t| Station { p: Vec3::X * (1.0 - (2.0 * t - 1.0f64).abs()) * 10.0, up: Vec3::Z, across: None, corner: false, clash: false })
+            .map(|t| Station {
+                p: Vec3::X * (1.0 - (2.0 * t - 1.0f64).abs()) * 10.0,
+                up: Vec3::Z,
+                across: None,
+                strength: 1.0,
+                corner: false,
+                clash: false,
+            })
             .collect())
     };
     assert!(fill_general(1, &mut spike, &spec(&[])).is_err());
@@ -190,7 +224,14 @@ fn hostile_loops_and_specs_are_refused() {
             .iter()
             .map(|t| {
                 let a = t * TAU;
-                Station { p: Vec3::new(10.0 * a.det_sin(), 5.0 * (2.0 * a).det_sin(), 0.0), up: Vec3::Z, across: None, corner: false, clash: false }
+                Station {
+                    p: Vec3::new(10.0 * a.det_sin(), 5.0 * (2.0 * a).det_sin(), 0.0),
+                    up: Vec3::Z,
+                    across: None,
+                    strength: 1.0,
+                    corner: false,
+                    clash: false,
+                }
             })
             .collect())
     };
@@ -198,7 +239,10 @@ fn hostile_loops_and_specs_are_refused() {
     // Huge and tiny loops do not panic.
     for scale in [1e300, 1e-300] {
         let mut s = |_: usize, ts: &[f64]| -> Result<Vec<Station>, String> {
-            Ok(ts.iter().map(|t| Station { p: radial(t * TAU) * scale, up: Vec3::Z, across: None, corner: false, clash: false }).collect())
+            Ok(ts
+                .iter()
+                .map(|t| Station { p: radial(t * TAU) * scale, up: Vec3::Z, across: None, strength: 1.0, corner: false, clash: false })
+                .collect())
         };
         let _ = fill_general(1, &mut s, &spec(&[]));
     }

@@ -19,7 +19,7 @@ use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::{ExactSurface, Starts};
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self as b, Curve2};
-use solidcraft_geom::bspline::{HPoint, SplineError};
+use solidcraft_geom::bspline::{HPoint, NurbsSurface, SplineError};
 use solidcraft_geom::fill_general::{Across, MAX_FILL_POINTS, Station};
 use solidcraft_geom::fill_iso::{IsoEdge, IsoFill, IsoSpec};
 use solidcraft_geom::fill_matched::{MatchedFill, MatchedSpec};
@@ -31,7 +31,7 @@ use crate::bridge::Continuity;
 use crate::history::{Change, EdgeOrigin, EdgeProv, FaceProv, History};
 use crate::sew::{PartEdge, PartFace, PartUse, Parts, assemble};
 use crate::{KernelError, Result};
-pub use solidcraft_kernel_api::op_values::{PatchReport, PatchSpec};
+pub use solidcraft_kernel_api::op_values::{PatchReport, PatchSpec, PatchSplit};
 
 mod rechart;
 
@@ -131,6 +131,11 @@ fn checked_rechart(sheet: &Body) -> Result<()> {
 /// How far (degrees) a G1 … G4 patch's normal may turn from its neighbour's along the loop.
 pub const PATCH_ANGLE_TOL_DEG: f64 = 0.05;
 
+/// Check a spoke correction with the same surface validator used by sewing.
+fn valid_iso_surface(surface: &NurbsSurface) -> bool {
+    solidcore_ops::form_fill::regularity::valid_surface(&crate::surfaces::spline_surface(surface))
+}
+
 /// A spline error as the patch reports it.
 fn spline_error(e: SplineError) -> KernelError {
     match e {
@@ -149,13 +154,11 @@ pub fn patch_edges_with(body: &Body, at: &[Vec3], spec: &PatchSpec) -> Result<Bo
 /// [`patch_edges_with`] on a loop whose picks may lie on several surfaces (each surface of a ring
 /// made by separate blends, #23659). `bodies[0]` is the body the patch names; the others are the
 /// surfaces a pick may also lie on. When some pick lies on an edge of another surface and not of
-/// the first, those surfaces and the first are sewn together (tolerance 0) and the loop is filled
-/// on that; otherwise, or with per-edge continuity (whose edges are the first body's), on the first.
+/// the first, those surfaces and the first are sewn together (tolerance 0) for the fill. The
+/// contour and per-edge continuity picks are both resolved on the resulting body.
 pub fn patch_edges_across(bodies: &[&Body], at: &[Vec3], spec: &PatchSpec) -> Result<Body> {
     let first = *bodies.first().ok_or_else(|| KernelError::Invalid("a patch needs a body".into()))?;
-    if spec.edges.is_empty()
-        && let Some(owners) = loop_owners(bodies, at)
-    {
+    if let Some(owners) = loop_owners(bodies, at) {
         let parts: Vec<&Body> = owners.iter().filter_map(|k| bodies.get(*k).copied()).collect();
         let joined = crate::surfaces::stitch(&parts, 0.0)?;
         return patch_edges_with(&joined, at, spec);
@@ -220,6 +223,24 @@ pub fn patch_edges_report(body: &Body, at: &[Vec3], spec: &PatchSpec) -> Result<
     body.require_brep("patch")?;
     let record = crate::native::brep_record(body)?;
     let chain = picked_loop(&record, at, pick_reach(body))?;
+    // A free rim closes an opening. A point on a retained face away from that rim
+    // would pull the patch back into the existing shell.
+    if !spec.points.is_empty() && chain.iter().all(|&(i, _)| record.edges.get(i).is_some_and(|edge| edge.uses.len() == 1)) {
+        let tolerance = face_tolerance(body);
+        let on_body = crate::trimmed_guides(body, &spec.points, tolerance)?;
+        for (&point, on_body) in spec.points.iter().zip(on_body) {
+            if on_body
+                && !chain.iter().filter_map(|&(i, _)| record.edges.get(i)).any(|edge| {
+                    solidcore_ops::curve::closest_point_over(edge.parameters(), edge.interval, point.into(), tolerance)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|closest| closest.distance <= tolerance)
+                })
+            {
+                return Err(KernelError::Invalid("a patch point lies on an existing face away from the contour".into()));
+            }
+        }
+    }
     let mut orders = vec![spec.continuity; chain.len()];
     for (p, g) in &spec.edges {
         let e = nearest_edge(&record, *p, pick_reach(body)).ok_or_else(|| KernelError::Invalid(format!("no edge at {p}")))?;
@@ -231,7 +252,76 @@ pub fn patch_edges_report(body: &Body, at: &[Vec3], spec: &PatchSpec) -> Result<
     if spec.crown != 0.0 && orders.iter().all(|g| *g == Continuity::G0) {
         return Err(KernelError::Invalid("not supported yet: a crown on a patch through points with no g1 or higher edge".into()));
     }
-    general_fill(body, &record, &chain, &orders, &spec.points, spec.crown)
+    let mut strengths = vec![1.0; chain.len()];
+    if spec.strengths.len() > spec.edges.len() {
+        return Err(KernelError::Invalid("each edge strength needs a continuity setting".into()));
+    }
+    for (p, strength) in &spec.strengths {
+        if !p.is_finite() || !(crate::MIN_TANGENT_STRENGTH..=crate::MAX_TANGENT_STRENGTH).contains(strength) {
+            return Err(KernelError::Invalid(format!(
+                "patch edge strength must be between {} and {}",
+                crate::MIN_TANGENT_STRENGTH,
+                crate::MAX_TANGENT_STRENGTH
+            )));
+        }
+        let edge = nearest_edge(&record, *p, pick_reach(body)).and_then(|e| chain.iter().position(|c| c.0 == e));
+        let k = edge
+            .filter(|&k| orders[k] != Continuity::G0)
+            .ok_or_else(|| KernelError::Invalid("patch edge strength needs G1 or higher on an edge of the loop".into()))?;
+        strengths[k] = *strength;
+    }
+    general_fill(body, &record, &chain, &orders, &strengths, spec)
+}
+
+/// Fit guide curve stations through the patch, refining where the trimmed face misses a station.
+pub fn patch_with_guides(bodies: &[&Body], at: &[Vec3], spec: &PatchSpec, guides: &[crate::PointPath]) -> Result<Body> {
+    let first = bodies.first().ok_or_else(|| KernelError::Invalid("a patch needs a body".into()))?;
+    let tolerance = (face_tolerance(first) * 4.0).max(0.001);
+    let mut fitted = spec.clone();
+    if !(1..=2).contains(&guides.len()) {
+        return Err(KernelError::Invalid("a patch takes one or two internal guides".into()));
+    }
+    let guides = guides.iter().map(crate::point_path::patch_stations).collect::<Result<Vec<_>>>()?;
+    let stations: Vec<_> = guides.iter().flatten().copied().collect();
+    let mut surface = patch_edges_across(bodies, at, &fitted);
+    let mut batch = 1;
+    loop {
+        let missing: Vec<_> = match &surface {
+            Ok(patch) => {
+                let covered = crate::trimmed_guides(patch, &stations, tolerance)?;
+                stations.iter().zip(covered).filter_map(|(&p, seen)| (!seen).then_some(p)).collect()
+            }
+            // Begin with one control point per guide if there is no unguided fill.
+            Err(_) if fitted.points.len() == spec.points.len() => guides.iter().filter_map(|guide| guide.get(guide.len() / 2).copied()).collect(),
+            Err(_) => return surface,
+        };
+        if missing.is_empty() {
+            return surface;
+        }
+        let before = fitted.points.len();
+        let stride = missing.len().div_ceil(batch);
+        for &p in missing.iter().skip(stride / 2).step_by(stride) {
+            if fitted.points.len() < MAX_FILL_POINTS && !fitted.points.contains(&p) {
+                fitted.points.push(p);
+            }
+        }
+        if fitted.points.len() == before {
+            return Err(KernelError::Invalid(format!("the patch misses the internal guide by more than {tolerance:.4} mm")));
+        }
+        surface = patch_edges_across(bodies, at, &fitted);
+        // Keep the accepted constraint points and try the middle of the missed
+        // interval alone if the more ambitious fit folded.
+        if surface.is_err() && fitted.points.len() > before + 1 {
+            fitted.points.truncate(before);
+            let point = missing[missing.len() / 2];
+            if fitted.points.contains(&point) {
+                return surface;
+            }
+            fitted.points.push(point);
+            surface = patch_edges_across(bodies, at, &fitted);
+        }
+        batch = (batch * 2).min(4);
+    }
 }
 
 /// The general fill of the loop `chain` of the record's edges, edge `k` meeting the face beside it
@@ -241,8 +331,8 @@ fn general_fill(
     record: &b::Brep,
     chain: &[(usize, bool)],
     orders: &[Continuity],
-    points: &[Vec3],
-    crown: f64,
+    strengths: &[f64],
+    spec: &PatchSpec,
 ) -> Result<(Body, PatchReport)> {
     if !(1..=solidcraft_geom::fill_iso::MAX_ISO_EDGES).contains(&chain.len()) {
         return Err(KernelError::Invalid(format!(
@@ -251,13 +341,19 @@ fn general_fill(
             solidcraft_geom::fill_iso::MAX_ISO_EDGES
         )));
     }
+    if !spec.splits.is_empty() {
+        return segmented_fill(body, record, chain, orders, strengths, spec);
+    }
     let pieces = loop_pieces(record, chain)?;
     let edges: Vec<IsoEdge> = pieces.iter().map(|p| iso_edge(record, p)).collect::<Result<_>>()?;
     let size = body.size().max(solidcraft_geom::LINEAR_TOL);
-    let mut beside: Vec<Option<Beside>> = Vec::with_capacity(pieces.len());
+    let mut beside: Vec<Option<Beside<'_>>> = Vec::with_capacity(pieces.len());
+    let mut scales = Vec::with_capacity(pieces.len());
     for p in &pieces {
-        let order = chain.iter().position(|&(e, _)| e == p.edge).and_then(|k| orders.get(k)).copied().unwrap_or(Continuity::G0);
+        let k = chain.iter().position(|&(e, _)| e == p.edge);
+        let order = k.and_then(|k| orders.get(k)).copied().unwrap_or(Continuity::G0);
         beside.push(if order == Continuity::G0 { None } else { Some(Beside::new(record, p.edge, p.forward, order, size)?) });
+        scales.push(k.and_then(|k| strengths.get(k)).copied().unwrap_or(1.0));
     }
     let mut across = |k: usize, ts: &[f64]| -> std::result::Result<Vec<Option<Across>>, String> {
         match beside.get(k) {
@@ -266,12 +362,61 @@ fn general_fill(
             Some(Some(side)) => ts.iter().map(|t| side.across(record, *t).map_err(|e| e.to_string())).collect(),
         }
     };
-    let spec =
-        IsoSpec { tol: face_tolerance(body), angle_tol: PATCH_ANGLE_TOL_DEG.to_radians(), crown, corner_turn: CORNER_TURN_DEG.to_radians(), points };
-    let fill = solidcraft_geom::fill_iso::iso_fill(&edges, &mut across, &spec).map_err(spline_error)?;
+    let angle_tol = PATCH_ANGLE_TOL_DEG.to_radians();
+    let corner_turn = CORNER_TURN_DEG.to_radians();
+    let trimmed = if spec.crown == 0.0
+        && chain.len() == pieces.len()
+        && (orders.iter().any(|&order| order != Continuity::G0) || (spec.single_face && !spec.points.is_empty()))
+        && orders.iter().all(|&order| continuity_order(order) <= 2)
+        && solidcraft_geom::fill_iso::needs_trimmed_face(&edges, corner_turn)
+    {
+        match trimmed_fill(body, record, chain, &scales, spec, &mut across) {
+            Ok((patch, report, target)) if report.jumps[2] <= target => return Ok((patch, report)),
+            trial => Some(trial),
+        }
+    } else {
+        None
+    };
+    let iso_spec = IsoSpec { tol: face_tolerance(body), angle_tol, crown: spec.crown, corner_turn, points: &spec.points, strengths: &scales };
+    let fill = match solidcraft_geom::fill_iso::iso_fill_with_validation(&edges, &mut across, &iso_spec, &valid_iso_surface).map_err(spline_error) {
+        Ok(fill) => fill,
+        Err(error) if spec.single_face => {
+            let reason = match trimmed {
+                Some(Ok((_, report, target))) => {
+                    format!("curvature mismatch on the trimmed face was {:.3e} mm⁻¹ against the target {:.3e} mm⁻¹", report.jumps[2], target)
+                }
+                Some(Err(error)) => error.to_string(),
+                None => "the trimmed solver does not support this combination of boundary constraints".into(),
+            };
+            return Err(KernelError::Invalid(format!("cannot build this patch as a single face: {reason}. Isoparametric fit: {error}")));
+        }
+        Err(error) => return Err(error),
+    };
+    let a = fill.achieved;
+    // The existing fill can accept a residual G2 mismatch after refinement. When a regular
+    // trimmed face already meets the position and tangent tolerances, prefer it if its worst
+    // measured transverse curvature mismatch is no greater than the existing fill's.
+    match trimmed {
+        Some(Ok((patch, report, _))) if report.jumps[2] <= a.jumps[2] => return Ok((patch, report)),
+        trial if spec.single_face && fill.patches.len() > 1 => {
+            let reason = match trial {
+                Some(Ok((_, report, _))) => format!(
+                    "curvature mismatch on the trimmed face was {:.3e} mm⁻¹ against {:.3e} mm⁻¹ on the multi-face fit",
+                    report.jumps[2], a.jumps[2]
+                ),
+                Some(Err(error)) => error.to_string(),
+                None => "the trimmed solver does not support this combination of boundary constraints".into(),
+            };
+            return Err(KernelError::Invalid(format!(
+                "cannot build this patch as a single face (the solver produced {} faces): {reason}",
+                fill.patches.len()
+            )));
+        }
+        Some(Err(error)) => log::debug!("patch: using the isoparametric fill after the trimmed fit failed: {error}"),
+        _ => {}
+    }
     let made = quilt_body(body, record, &pieces, &fill, face_tolerance(body))?;
     refuse_flat_corners(&made)?;
-    let a = fill.achieved;
     let report = PatchReport {
         general: true,
         gap: 0.0,
@@ -282,6 +427,234 @@ fn general_fill(
         point_gap: a.point_deviation,
     };
     Ok((made, report))
+}
+
+/// Divide the solver's boundary stations while retaining the original edges of the trim.
+fn segmented_fill(
+    body: &Body,
+    record: &b::Brep,
+    chain: &[(usize, bool)],
+    orders: &[Continuity],
+    strengths: &[f64],
+    spec: &PatchSpec,
+) -> Result<(Body, PatchReport)> {
+    let bad = |message: &str| KernelError::Invalid(format!("patch contour: {message}"));
+    if spec.crown != 0.0 || spec.splits.len() > chain.len() {
+        return Err(bad("split constraints require a patch without crown and at most one split per edge"));
+    }
+    let mut breaks = std::collections::BTreeMap::new();
+    for split in &spec.splits {
+        if !split.edge.is_finite()
+            || !(0.0 < split.fraction && split.fraction < 1.0)
+            || !(crate::MIN_TANGENT_STRENGTH..=crate::MAX_TANGENT_STRENGTH).contains(&split.strength)
+        {
+            return Err(bad("a split needs a point on the edge, a fraction between zero and one and a valid strength"));
+        }
+        let edge = nearest_edge(record, split.edge, pick_reach(body)).ok_or_else(|| bad("the split edge is missing"))?;
+        if !chain.iter().any(|&(e, _)| e == edge) || breaks.insert(edge, split).is_some() {
+            return Err(bad("each split must identify a different contour edge"));
+        }
+    }
+    // A logical division carrying the same constraint on both sides does not change the fit.
+    if chain
+        .iter()
+        .enumerate()
+        .all(|(i, &(edge, _))| breaks.get(&edge).is_none_or(|split| split.continuity == orders[i] && split.strength == strengths[i]))
+    {
+        let plain = PatchSpec { splits: Vec::new(), ..spec.clone() };
+        if plain.is_plain() {
+            let at = chain
+                .iter()
+                .map(|&(edge, forward)| Side::new(record, edge, forward)?.point(0.5).ok_or_else(|| bad("could not sample a contour edge")))
+                .collect::<Result<Vec<_>>>()?;
+            return patch_edges_crowned(body, &at, plain.crown).map(|patch| (patch, PatchReport::default()));
+        }
+        return general_fill(body, record, chain, orders, strengths, &plain);
+    }
+    let size = body.size().max(solidcraft_geom::LINEAR_TOL);
+    let mut sides = Vec::new();
+    let mut beside = Vec::new();
+    let mut scales = Vec::new();
+    for (i, &(edge, forward)) in chain.iter().enumerate() {
+        let (order, strength) = (orders[i], strengths[i]);
+        let original = Side::new(record, edge, forward)?;
+        let [a, z] = original.interval;
+        let mut pieces = vec![(original, order, strength)];
+        if let Some(split) = breaks.get(&edge) {
+            let at = a + (z - a) * split.fraction;
+            let part = |range| -> Result<Side> {
+                let mut side = Side::new(record, edge, forward)?;
+                side.interval = range;
+                let start = if forward { range[0] } else { range[1] };
+                let original_start = if forward { a } else { z };
+                if start != original_start {
+                    side.start = side.curve.point(start).ok_or_else(|| bad("could not sample the split point"))?;
+                }
+                Ok(side)
+            };
+            pieces = vec![(part([a, at])?, order, strength), (part([at, z])?, split.continuity, split.strength)];
+            if !forward {
+                pieces.reverse();
+            }
+        }
+        for (side, order, strength) in pieces {
+            if continuity_order(order) > 2 {
+                return Err(bad("split constraints support continuity from G0 to G2"));
+            }
+            sides.push(side);
+            beside.push(if order == Continuity::G0 { None } else { Some(Beside::new(record, edge, forward, order, size)?) });
+            scales.push(strength);
+        }
+    }
+    let mut across = |i: usize, ts: &[f64]| -> std::result::Result<Vec<Option<Across>>, String> {
+        match beside.get(i).ok_or("no such contour segment")? {
+            None => Ok(vec![None; ts.len()]),
+            Some(side) => ts.iter().map(|t| side.across(record, *t).map_err(|e| e.to_string())).collect(),
+        }
+    };
+    let (patch, report, target) = trimmed_fit(body, record, chain, sides, &scales, spec, &mut across)?;
+    if report.jumps[2] > target {
+        return Err(bad(&format!("curvature mismatch {:.3e} mm⁻¹ exceeds {:.3e} mm⁻¹", report.jumps[2], target)));
+    }
+    Ok((patch, report))
+}
+
+/// Try a regular, single surface trimmed by the original loop edges. Return its measured
+/// conditions and the nominal curvature target, so the caller can compare the candidate.
+fn trimmed_fill(
+    body: &Body,
+    record: &b::Brep,
+    chain: &[(usize, bool)],
+    strengths: &[f64],
+    spec: &PatchSpec,
+    across: &mut dyn FnMut(usize, &[f64]) -> std::result::Result<Vec<Option<Across>>, String>,
+) -> Result<(Body, PatchReport, f64)> {
+    let sides = chain.iter().map(|&(edge, forward)| Side::new(record, edge, forward)).collect::<Result<Vec<_>>>()?;
+    trimmed_fit(body, record, chain, sides, strengths, spec, across)
+}
+
+fn trimmed_fit(
+    body: &Body,
+    record: &b::Brep,
+    chain: &[(usize, bool)],
+    mut sides: Vec<Side>,
+    strengths: &[f64],
+    spec: &PatchSpec,
+    across: &mut dyn FnMut(usize, &[f64]) -> std::result::Result<Vec<Option<Across>>, String>,
+) -> Result<(Body, PatchReport, f64)> {
+    use solidcore_ops::form_fill::patch_boundary;
+    use solidcraft_geom::fill_general::{FillSpec, fill_general};
+    let fail = |s: &str| KernelError::Invalid(format!("trimmed patch: {s}"));
+    let mut rim = Vec::new();
+    for side in &mut sides {
+        for i in 0..8 {
+            rim.push(side.point(i as f64 / 8.0).ok_or_else(|| fail("could not sample the contour"))?);
+        }
+    }
+    let (up, size) = patch_boundary::rim_frame(&rim, solidcraft_geom::LINEAR_TOL).ok_or_else(|| fail("the contour encloses no projected area"))?;
+    let angle_tol = PATCH_ANGLE_TOL_DEG.to_radians();
+    let turn = CORNER_TURN_DEG.to_radians().det_cos();
+    let n = sides.len();
+    let mut corners = Vec::with_capacity(n);
+    for k in 0..n {
+        let prev = (k + n - 1) % n;
+        let directions = sides[prev].direction(1.0).zip(sides[k].direction(0.0));
+        let arriving = across(prev, &[sides[prev].parameter(1.0)]).map_err(KernelError::Invalid)?;
+        let leaving = across(k, &[sides[k].parameter(0.0)]).map_err(KernelError::Invalid)?;
+        let normals = arriving.first().copied().flatten().zip(leaving.first().copied().flatten()).map(|(a, b)| (a.normal, b.normal));
+        corners.push(patch_boundary::corner_conditions(directions, normals, turn, angle_tol.det_cos()));
+    }
+    let mut stations = |k: usize, ts: &[f64]| -> std::result::Result<Vec<Station>, String> {
+        let side = sides.get_mut(k).ok_or("no contour side")?;
+        let params: Vec<_> = ts.iter().map(|&t| side.parameter(t)).collect();
+        let conditions = across(k, &params)?;
+        let (corner, clash) = *corners.get(k).ok_or("no corner information")?;
+        let strength = strengths.get(k).copied().unwrap_or(1.0);
+        ts.iter()
+            .zip(conditions)
+            .map(|(&t, across)| {
+                let p = side.point(t).ok_or("an edge has no point there")?;
+                let up = across.and_then(|c| side.direction(t).and_then(|d| patch_boundary::station_up(d, c.leave))).unwrap_or(up);
+                let blend = (t.min(1.0 - t) / 0.2).clamp(0.0, 1.0);
+                let strength = 1.0 + blend * blend * (3.0 - 2.0 * blend) * (strength - 1.0);
+                Ok(Station { p, up, across, strength, corner: t == 0.0 && corner, clash: t == 0.0 && clash })
+            })
+            .collect()
+    };
+    let tol = face_tolerance(body);
+    let target = angle_tol / solidcraft_geom::fill_iso::turn(1.0, 2, size);
+    // A divided contour uses this one-face fit even without the output face limit.
+    let refine_curvature = spec.single_face || !spec.splits.is_empty();
+    let build = |surface, ccw, pcurves: &Pcurves, mut report: PatchReport| {
+        let patch = patch_body(body, record, chain, surface, ccw, pcurves, tol)?;
+        if patch.face_count() != 1 || patch.edge_count() != chain.len() {
+            return Err(fail("the trim did not retain one face and all contour edges"));
+        }
+        report.general = true;
+        report.normal_excess_deg = report.normal_deviation_deg;
+        Ok((patch, report, target))
+    };
+    let project = |graph: solidcraft_geom::fill_matched::MatchedFill| {
+        // A height field of a simple projected loop cannot fold in that direction. Its
+        // pcurves are exact projections of the original 3D contour curves.
+        let projection = Projection { origin: graph.fill.origin, axes: graph.fill.axes };
+        let mut report = PatchReport {
+            gap: graph.fill.deviation,
+            normal_deviation_deg: graph.normal_deviation.to_degrees(),
+            normal_deviation_all_deg: graph.normal_deviation_all.to_degrees(),
+            point_gap: graph.point_deviation,
+            ..PatchReport::default()
+        };
+        report.jumps[2] = graph.curvature_mismatch;
+        build(crate::surfaces::spline_surface(&graph.fill.surface), graph.fill.counter_clockwise, &Pcurves::Projected(&projection), report)
+    };
+    let projected = {
+        let mut fit = |curvature_tol| {
+            solidcraft_geom::fill_matched::fill_matched_patch_through(n, &mut stations, &MatchedSpec { tol, angle_tol, curvature_tol }, &spec.points)
+                .map_err(spline_error)
+                .and_then(project)
+        };
+        match fit(f64::MAX) {
+            Ok((patch, report, target)) if !refine_curvature || report.jumps[2] <= target => return Ok((patch, report, target)),
+            rough => {
+                if rough.is_ok()
+                    && let Ok(refined) = fit(target)
+                {
+                    return Ok(refined);
+                }
+                rough
+            }
+        }
+    };
+    // A projected surface can be limited by its plane or fail to build its trim. Try the
+    // free parametrization using exactly the same stations and the existing curvature target.
+    let curvature_tol = if projected.is_ok() { target } else { f64::MAX };
+    let mut fit_free = |curvature_tol| {
+        let fit =
+            fill_general(n, &mut stations, &FillSpec { tol, angle_tol, curvature_tol, crown: 0.0, points: &spec.points }).map_err(spline_error)?;
+        let mut report = PatchReport {
+            gap: fit.deviation,
+            normal_deviation_deg: fit.normal_deviation.to_degrees(),
+            normal_deviation_all_deg: fit.normal_deviation_all.to_degrees(),
+            point_gap: fit.point_deviation,
+            ..PatchReport::default()
+        };
+        report.jumps[2] = fit.curvature_mismatch;
+        build(crate::surfaces::spline_surface(&fit.surface), fit.counter_clockwise, &Pcurves::Computed, report)
+    };
+    let free = fit_free(curvature_tol);
+    if refine_curvature
+        && curvature_tol > target
+        && free.as_ref().is_ok_and(|(_, report, _)| report.jumps[2] > target)
+        && let Ok(refined) = fit_free(target)
+    {
+        return Ok(refined);
+    }
+    match (projected, free) {
+        (Ok(projected), Err(_)) => Ok(projected),
+        (Err(projected), Err(free)) => Err(fail(&format!("projected fit: {projected}; free fit: {free}"))),
+        (_, free) => free,
+    }
 }
 
 /// Refuses a general fill with a flat corner: a corner of one of its patches where the surface's
@@ -356,7 +729,7 @@ pub(crate) fn matched_patch(body: &Body, chain: &[(usize, bool)], curvature_tol:
                 let p = side.point(t).ok_or("an edge has no point there")?;
                 let across = face.across(&record, a + (z - a) * t).map_err(|e| e.to_string())?.ok_or("an edge has no tangent there")?;
                 let at_corner = t == 0.0 && corner.get(k).copied().unwrap_or(false);
-                Ok(Station { p, up: across.normal, across: Some(across), corner: at_corner, clash: false })
+                Ok(Station { p, up: across.normal, across: Some(across), strength: 1.0, corner: at_corner, clash: false })
             })
             .collect()
     };
@@ -515,8 +888,9 @@ fn iso_edge(record: &b::Brep, piece: &Piece) -> Result<IsoEdge> {
 /// (`order`: its tangent plane for G1, and its jet to that order above). `starts` keeps the
 /// surface's projection search grid, a function of the surface alone, so the stations read along
 /// the edge project from one grid instead of building it at each.
-struct Beside {
+struct Beside<'a> {
     surface: ExactSurface,
+    pcurve: &'a Curve2,
     starts: Starts,
     side: f64,
     along: bool,
@@ -526,8 +900,8 @@ struct Beside {
     reach: f64,
 }
 
-impl Beside {
-    fn new(record: &b::Brep, e: usize, forward: bool, order: Continuity, size: f64) -> Result<Beside> {
+impl<'a> Beside<'a> {
+    fn new(record: &'a b::Brep, e: usize, forward: bool, order: Continuity, size: f64) -> Result<Self> {
         let edge = record.edges.get(e).ok_or_else(|| KernelError::Failed("patch: edge reference".into()))?;
         let [u] = edge.uses.as_slice() else {
             return Err(KernelError::Invalid("an edge of the loop lies between two faces: g1 and up need the one face beside it".into()));
@@ -543,16 +917,17 @@ impl Beside {
                 _ => None,
             })
             .unwrap_or(true);
-        let used_forward = match face.loops.get(u.r#loop as usize) {
-            Some(b::Loop::Edges { edges }) => edges.get(u.position as usize).map(|x| x.forward),
+        let edge_use = match face.loops.get(u.r#loop as usize) {
+            Some(b::Loop::Edges { edges }) => edges.get(u.position as usize),
             _ => None,
         }
         .ok_or_else(|| KernelError::Failed("patch: edge use".into()))?;
         // A face's boundary runs counter-clockwise about its outward normal: the record's loops
         // run so about the natural normal, reversed where the outward side is the other.
-        let runs_forward = used_forward == outward;
+        let runs_forward = edge_use.forward == outward;
         Ok(Beside {
             surface,
+            pcurve: &edge_use.pcurve,
             starts: Starts::default(),
             side: if outward { 1.0 } else { -1.0 },
             along: runs_forward == forward,
@@ -576,9 +951,11 @@ impl Beside {
         let curve = ExactCurve::read(edge.parameters()).map_err(|e| KernelError::Invalid(e.to_string()))?;
         let Some((p, d)) = curve.derivs(tau) else { return Ok(None) };
         let Some(tangent) = (d * if self.forward { 1.0 } else { -1.0 }).normalized() else { return Ok(None) };
-        let uv = self
-            .surface
-            .project_with(&self.starts, p, None, self.reach)
+        // Start on the face's recorded trim so a nearby part of the untrimmed support does not
+        // supply the normal and curvature for this boundary station.
+        let uv = solidcore_ops::pcurve::eval(self.pcurve, tau)
+            .and_then(|near| self.surface.project_with(&self.starts, p, Some(near), self.reach))
+            .or_else(|| self.surface.project_with(&self.starts, p, None, self.reach))
             .ok_or_else(|| KernelError::Invalid("a picked edge is not on the face beside it".into()))?;
         let (_, su, sv) =
             self.surface.derivs(uv[0], uv[1]).ok_or_else(|| KernelError::Failed("patch: the face beside an edge has no derivatives".into()))?;
@@ -607,8 +984,8 @@ fn continuity_order(g: Continuity) -> usize {
 
 /// The normal curvature of a surface at `uv` along the unit tangent `w`: `n·r''` of the unit-speed
 /// curve on it leaving that way (the second fundamental form, exact second derivatives).
-fn normal_curvature(s: &ExactSurface, uv: [f64; 2], n: Vec3, w: Vec3) -> Result<f64> {
-    let fail = || KernelError::Failed("patch: the face beside an edge has no curvature there".into());
+pub(crate) fn normal_curvature(s: &ExactSurface, uv: [f64; 2], n: Vec3, w: Vec3) -> Result<f64> {
+    let fail = || KernelError::Failed("the face beside an edge has no curvature there".into());
     let (_, ru, rv) = s.derivs(uv[0], uv[1]).ok_or_else(fail)?;
     let (ruu, ruv, rvv) = s.second(uv[0], uv[1]).ok_or_else(fail)?;
     // w = ru·α + rv·β, solved in the tangent plane.
@@ -662,7 +1039,7 @@ pub(crate) fn patch_loop(body: &Body, at: &[Vec3], crown: f64) -> Result<Body> {
                 // height field's bump.
                 Err(SplineError::Unsupported(_)) if crown == 0.0 => {
                     let orders = vec![Continuity::G0; chain.len()];
-                    return general_fill(body, &record, &chain, &orders, &[], 0.0).map(|(b, _)| b);
+                    return general_fill(body, &record, &chain, &orders, &[], &PatchSpec::default()).map(|(b, _)| b);
                 }
                 Err(e) => return Err(spline_error(e)),
             };
@@ -747,6 +1124,7 @@ struct Side {
     interval: [f64; 2],
     forward: bool,
     start: Vec3,
+    full_interval: [f64; 2],
 }
 
 impl Side {
@@ -756,7 +1134,13 @@ impl Side {
         let v = edge.vertices[if forward { 0 } else { 1 }];
         let start = record.vertices.get(v as usize).map(|v| Vec3::new(v.point[0], v.point[1], v.point[2]));
         let start = start.ok_or_else(|| KernelError::Failed("patch: vertex reference".into()))?;
-        Ok(Side { curve, interval: edge.interval, forward, start })
+        Ok(Side { curve, interval: edge.interval, forward, start, full_interval: edge.interval })
+    }
+
+    fn parameter(&self, t: f64) -> f64 {
+        let [a, z] = self.interval;
+        let [start, end] = self.full_interval;
+        if self.forward { a + (z - a) * t } else { start + (end - z) + (z - a) * t }
     }
 
     fn point(&mut self, t: f64) -> Option<Vec3> {
@@ -1736,20 +2120,24 @@ mod tests {
     #[test]
     fn stations_read_from_a_kept_grid_are_those_of_a_fresh_one() {
         let size_of = |b: &Body| b.size().max(solidcraft_geom::LINEAR_TOL);
-        let mut lids = Vec::new();
+        // A `Beside` borrows its record, so every record is built before any face beside it.
+        let mut records = Vec::new();
         for (corners, inside) in [(regular(5, 0.3), Vec2::ZERO), (regular(7, 1.1), Vec2::new(1.0, -2.0))] {
             let (_, open, rim) = cup(&corners, inside);
             let lid = patch_edges(&open, &rim).unwrap();
             assert!(matches!(first_surface(&lid), b::Surface::Spline { .. } | b::Surface::RationalSpline { .. }), "{:?}", first_surface(&lid));
-            let r = record(&lid);
+            records.push((record(&lid), size_of(&lid)));
+        }
+        let mut lids = Vec::new();
+        for (r, size) in &records {
             let mut kept = Vec::new();
             for e in 0..r.edges.len() {
                 assert_eq!(r.edges[e].uses.len(), 1, "the lid on its own: one face beside each edge");
                 for forward in [true, false] {
-                    kept.push((e, forward, super::Beside::new(&r, e, forward, super::Continuity::G2, size_of(&lid)).unwrap()));
+                    kept.push((e, forward, super::Beside::new(r, e, forward, super::Continuity::G2, *size).unwrap()));
                 }
             }
-            lids.push((r, size_of(&lid), kept));
+            lids.push((r, *size, kept));
         }
         let mut read = 0;
         for k in 0..=16 {
@@ -1879,6 +2267,9 @@ mod tests {
         square(&super::patch_edges_across(&[&second, &first], &moved, &spec).unwrap());
         let on = [Vec3::new(5.0, 0.0, 5.0), Vec3::new(10.0, 5.0, 5.0), Vec3::new(5.0, 10.0, 5.0), Vec3::new(0.0, 5.0, 5.0)];
         square(&super::patch_edges_across(&[&first, &second], &on, &spec).unwrap());
+        // An explicit override on the second wall must still use the full loop.
+        let per_edge = super::PatchSpec { edges: vec![(on[2], super::Continuity::G0)], ..spec.clone() };
+        square(&super::patch_edges_across(&[&first, &second], &on, &per_edge).unwrap());
         // Past the reach of both walls: no edge there.
         let far = [Vec3::new(5.0, 1.0, 5.0), moved[1], moved[2], moved[3]];
         let e = super::patch_edges_across(&[&first, &second], &far, &spec).unwrap_err();

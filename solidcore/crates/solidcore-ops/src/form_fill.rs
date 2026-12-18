@@ -10,6 +10,7 @@ pub mod regularity;
 
 #[doc = "moved to solidcore-nurbs"]
 pub use solidcore_nurbs::form_fill::basis::TensorBasis;
+pub use solidcore_nurbs::form_fill::patch_boundary;
 #[doc = "moved to solidcore-nurbs"]
 pub use solidcore_nurbs::form_fill::{coons, guide_regularization, CoonsNet};
 

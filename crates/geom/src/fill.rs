@@ -623,7 +623,7 @@ impl Grid {
     }
 
     /// The knot average `(kᵢ₊₁ + kᵢ₊₂ + kᵢ₊₃)/3` of control point `i` in direction `d`.
-    fn average(&self, d: usize, i: usize) -> f64 {
+    pub(crate) fn average(&self, d: usize, i: usize) -> f64 {
         self.knots.get(d).map_or(0.0, |k| (1..=3).map(|t| k.get(i + t).copied().unwrap_or(0.0)).sum::<f64>() / 3.0)
     }
 

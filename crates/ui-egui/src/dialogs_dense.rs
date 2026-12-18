@@ -899,8 +899,8 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         // The cell's profile shows with the Sketch shape only.
         let shown = crate::dialogs_cell_grid::shown_picks(c);
         picks_range(host, d, &app.session, shown, PickLayout::Inline);
-    } else if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::Boundary { .. })) {
-        // A list of a network's curves names each curve, with its own continuity and strength (#24168).
+    } else if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::Boundary { .. } | crate::dialogs_surface::Surf::Patch { .. })) {
+        // The contour lists individual edges for Patch and grouped curves for Boundary Surface.
         enter |= crate::boundary_curves::input_rows(app, d, host);
     } else if matches!(d.kind, Kind::Frame(_)) {
         // The group switcher determines which path the pick row edits.

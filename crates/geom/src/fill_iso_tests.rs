@@ -51,7 +51,7 @@ const ALPHA: f64 = 0.5;
 const BETA: f64 = 0.35;
 
 fn spec() -> IsoSpec<'static> {
-    IsoSpec { tol: 1e-6, angle_tol: 0.05f64.to_radians(), crown: 0.0, corner_turn: 1f64.to_radians(), points: &[] }
+    IsoSpec { tol: 1e-6, angle_tol: 0.05f64.to_radians(), crown: 0.0, corner_turn: 1f64.to_radians(), points: &[], strengths: &[] }
 }
 
 /// The arc of the circle about `frame`'s z of radius `r` from angle `a0` to `a1`, on its NURBS
@@ -283,17 +283,128 @@ fn beside_by<'a>(
     }
 }
 
+#[test]
+fn a_spoke_compares_normal_curvature_with_different_parameter_speeds() {
+    // Both patches have height (x² + k y²)/2. Along y = 0 the transverse curvature
+    // is k / sqrt(1 + x²), independent of the shear and speed of their parameters.
+    let panel = |direction: f64, speed: f64, shear: f64, k: f64| {
+        let space = Space::new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
+        let net = (0..3)
+            .flat_map(|j| {
+                (0..3).map(move |i| {
+                    let u = i as f64 * 0.5;
+                    let v = j as f64 * 0.5;
+                    let origin = if direction > 0.0 { 0.0 } else { 1.0 };
+                    let offset = direction * u + shear * v;
+                    let uu = if i == 2 { 1.0 } else { 0.0 };
+                    let vv = if j == 2 { 1.0 } else { 0.0 };
+                    let x2 = origin * (origin + 2.0 * offset) + uu + 2.0 * direction * shear * u * v + shear * shear * vv;
+                    Vec3::new(origin + offset, speed * v, 0.5 * (x2 + k * speed * speed * vv))
+                })
+            })
+            .collect();
+        let basis = TensorBasis::new([2, 2], [space.knots().to_vec(), space.knots().to_vec()], vec![1.0; 9]).unwrap();
+        Patch { spaces: [space.clone(), space], net, basis, rational: false, pole: false }
+    };
+    let seam = Seam { a: (0, 0), b: (1, 0), alpha: [0.0; 2], beta: [1.0; 2], ends: [SpokeEnd::Inner(0), SpokeEnd::Inner(1)] };
+    for (curvature, expected) in [(0.25, 0.0), (0.75, -0.5)] {
+        let mut quilt = Quilt {
+            patches: vec![panel(1.0, 2.0, -0.5, 0.25), panel(-1.0, -3.0, 1.5, curvature)],
+            slots: vec![(0..9).map(Some).collect(), (9..18).map(Some).collect()],
+            unknowns: 18,
+            pieces: Vec::new(),
+            spokes: vec![seam],
+            inner: Vec::new(),
+            layout: Layout::Centre,
+        };
+        for t in [0.15, 0.5, 0.85] {
+            let (row, measured) = seam.curvature_row(&quilt, t, [0.5, 0.5], true).unwrap().unwrap();
+            let difference: f64 = row.terms.iter().map(|term| term.along.dot(quilt.patches[term.patch].at(term.i, term.j))).sum();
+            let expected = expected / (1.0 + t * t).sqrt();
+            assert!((difference - expected).abs() < 1e-12, "{t}: {difference} vs {expected}");
+            assert!((measured - expected).abs() < 1e-12);
+        }
+        let current: Vec<_> = quilt.patches.iter().flat_map(|p| p.net.iter().copied()).collect();
+        let conditions: Vec<_> = (1..=5).map(|i| seam.curvature_row(&quilt, i as f64 / 6.0, [0.5, 0.5], true).unwrap().unwrap().0).collect();
+        let energy: Vec<_> = quilt.patches.iter().map(|p| energy(p, 2).unwrap()).collect();
+        let corrected = solve_spoke_correction(&mut quilt, &[], &current, &conditions, &energy, 1e-12, current[0]).unwrap();
+        quilt.set(&corrected);
+        assert_eq!(&current[..6], &corrected[..6]);
+        assert_eq!(&current[9..15], &corrected[9..15]);
+        assert!(spoke_curvature_jumps(&quilt, 23, SPOKE_CHECK_MARGIN).unwrap().peak < 1e-6);
+    }
+}
+
+#[test]
+fn a_fast_normal_turn_is_distinguished_from_a_fold() {
+    let space = Space::new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
+    let basis = TensorBasis::new([2, 2], [space.knots().to_vec(), space.knots().to_vec()], vec![1.0; 9]).unwrap();
+    // The turn is halfway between two grid samples. In the first surface x = u keeps
+    // the Jacobian nonzero everywhere. With x constant it vanishes at the turn.
+    let turn = 11.5 / FOLD_SAMPLES as f64;
+    let heights = [0.0, -100.0 * turn, 100.0 * (1.0 - 2.0 * turn)];
+    let net = |width: f64| (0..3).flat_map(|j| (0..3).map(move |i| Vec3::new(width * i as f64 / 2.0, j as f64 / 2.0, heights[i]))).collect();
+    let mut patch = Patch { spaces: [space.clone(), space], net: net(1.0), basis, rational: false, pole: false };
+    let before = patch.normal(11.0 / FOLD_SAMPLES as f64, 0.5).unwrap();
+    let after = patch.normal(12.0 / FOLD_SAMPLES as f64, 0.5).unwrap();
+    assert!(before.dot(after) < 0.0, "the coarse grid sees an obtuse angle");
+    assert!(!folds(&patch), "a regular parabolic panel turns through more than 90° in one grid interval");
+    patch.net = net(0.0);
+    assert!(folds(&patch), "the two sides of the planar fold have opposite normals");
+}
+
+#[test]
+fn a_narrow_sector_does_not_limit_the_other_sectors_step() {
+    let space = Space::new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
+    let basis = TensorBasis::new([2, 2], [space.knots().to_vec(), space.knots().to_vec()], vec![1.0; 9]).unwrap();
+    let plane = Patch {
+        spaces: [space.clone(), space],
+        net: (0..9).map(|id| Vec3::new((id % 3) as f64 * 0.5, (id / 3) as f64 * 0.5, 0.0)).collect(),
+        basis,
+        rational: false,
+        pole: false,
+    };
+    let mut quilt = Quilt {
+        patches: vec![plane.clone(), plane],
+        slots: vec![(0..9).map(Some).collect(), (9..18).map(Some).collect()],
+        unknowns: 18,
+        pieces: Vec::new(),
+        spokes: Vec::new(),
+        inner: Vec::new(),
+        layout: Layout::Centre,
+    };
+    let original: Vec<_> = quilt.patches.iter().flat_map(|p| p.net.iter().copied()).collect();
+    let mut candidate = original.clone();
+    candidate[4].x = -4.0;
+    candidate[13].z = 0.125;
+    quilt.set(&candidate);
+    assert!(folds(&quilt.patches[0]));
+    assert!(!folds(&quilt.patches[1]));
+    let accepted = regular_spoke_step(&mut quilt, &original, &candidate, &valid_iso_candidate);
+    assert!(accepted[4].x > candidate[4].x && accepted[4].x < original[4].x);
+    assert_eq!(accepted[13], candidate[13]);
+    quilt.set(&accepted);
+    assert!(!quilt.patches.iter().any(folds));
+}
+
+fn record_surface(surface: &NurbsSurface) -> Surface {
+    Surface::RationalSpline {
+        u_knots: surface.knots()[0].clone(),
+        v_knots: surface.knots()[1].clone(),
+        homogeneous: (0..surface.count()[0])
+            .map(|i| (0..surface.count()[1]).map(|j| surface.point(i, j)).map(|h| [h.x, h.y, h.z, h.w]).collect())
+            .collect(),
+    }
+}
+
+fn valid_iso_candidate(surface: &NurbsSurface) -> bool {
+    solidcraft_kernel_services::form_fill::regularity::valid_surface(&record_surface(surface))
+}
+
 /// Whether any patch of the fill folds (its normal reverses between neighbouring samples).
 fn any_fold(fill: &IsoFill) -> bool {
     fill.patches.iter().any(|p| {
-        let s = ExactSurface::new(&Surface::RationalSpline {
-            u_knots: p.surface.knots()[0].clone(),
-            v_knots: p.surface.knots()[1].clone(),
-            homogeneous: (0..p.surface.count()[0])
-                .map(|i| (0..p.surface.count()[1]).map(|j| p.surface.point(i, j)).map(|h| [h.x, h.y, h.z, h.w]).collect())
-                .collect(),
-        })
-        .unwrap();
+        let s = ExactSurface::new(&record_surface(&p.surface)).unwrap();
         let n = 48;
         let normal = |i: usize, j: usize| {
             let (_, su, sv) = s.derivs(i as f64 / n as f64, j as f64 / n as f64).unwrap();
@@ -333,6 +444,42 @@ fn a_tube_end_capped_g1_holds_the_wall_and_does_not_fold() {
     let crowned = iso_fill(&edges, &mut beside_by(&edges, radial), &IsoSpec { crown: 0.1, ..s }).unwrap();
     let top = |f: &IsoFill| f.patches[4].surface.eval(0.5, 0.5).unwrap().z;
     assert!(top(&crowned) > top(&fill) + 0.5, "{} {}", top(&crowned), top(&fill));
+}
+
+#[test]
+fn a_round_fill_with_mixed_boundary_orders_keeps_the_exact_rim() {
+    let edges = circle_quarters(6.0, 8.0);
+    let sphere = ExactSurface::new(&Surface::Sphere { frame: frame(Vec3::ZERO, Vec3::X, Vec3::Y), radius: R }).unwrap();
+    let mut across = |k: usize, ts: &[f64]| {
+        ts.iter()
+            .map(|&t| {
+                if k == 0 {
+                    return Ok(None);
+                }
+                let p = eval_edge_h(&edges[k], t).unwrap().project().unwrap();
+                let uv = [p.y.det_atan2(p.x), (p.z / R).det_asin()];
+                let (_, su, sv) = sphere.derivs(uv[0], uv[1]).unwrap();
+                let normal = su.cross(sv).normalized().unwrap();
+                let leave = sv.normalized().unwrap();
+                let jet = (k > 1).then(|| surface_jet(&Exact(&sphere), uv, normal, leave, 2).unwrap());
+                Ok(Some(Across { normal, leave, bend: None, jet }))
+            })
+            .collect()
+    };
+    let fill = iso_fill(&edges, &mut across, &spec()).unwrap();
+    assert_eq!(fill.patches.len(), 5);
+    assert!(fill.achieved.normal_excess <= spec().angle_tol);
+    assert!(!any_fold(&fill));
+    for patch in &fill.patches {
+        for side in &patch.sides {
+            let IsoSide::Edge { edge, from, to, uv: [a, b] } = *side else { continue };
+            for f in [0.0, 0.13, 0.5, 0.87, 1.0] {
+                let rim = eval_edge_h(&edges[edge], from + (to - from) * f).unwrap().project().unwrap();
+                let point = patch.surface.eval(a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f).unwrap();
+                assert!(rim.dist(point) < 1e-10);
+            }
+        }
+    }
 }
 
 /// The angle (degrees) between a patch's two derivatives at a corner of its square, and their
@@ -476,7 +623,7 @@ fn a_zero_unknown_g0_patch_measures_guides_before_accepting_the_initial_surface(
     let quilt = Quilt::new(&edges, &sides, false, &[Vec::new(), Vec::new()], 1).unwrap();
     assert_eq!(quilt.unknowns, 0);
     let points = [Vec3::new(5.0, 5.0, 3.0)];
-    let (quilt, report, _) = solve(quilt, &[], &IsoSpec { points: &points, ..spec() }).unwrap();
+    let (quilt, report, _) = solve(quilt, &[], &IsoSpec { points: &points, ..spec() }, &valid_iso_candidate).unwrap();
     assert!((report.point_deviation - 1.0).abs() < 1e-10, "an unsolved guide cannot be reported as zero error");
     assert!((quilt.patches[0].eval(0.5, 0.5, 0, 0).unwrap().z - 2.0).abs() < 1e-10);
     let fill = iso_fill(&edges, &mut |_, ts| Ok(vec![None; ts.len()]), &IsoSpec { points: &points, ..spec() }).unwrap();

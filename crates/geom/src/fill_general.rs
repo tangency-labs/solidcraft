@@ -58,6 +58,7 @@ use crate::fill_solve::Band;
 use crate::prelude::*;
 use cad_geom::det::DetMath;
 use cad_values::Vec3;
+use solidcore_nurbs::form_fill::patch_constraints::{curvature_jump, leaving_derivative, projected_direction};
 
 /// Most spans of the surface along the domain's longer side.
 pub const MAX_GENERAL_SPANS: usize = 64;
@@ -110,6 +111,8 @@ pub struct Station {
     pub up: Vec3,
     /// G1 or G2 conditions (`None`: position only, G0).
     pub across: Option<Across>,
+    /// Scale of the weak tangent-plane speed target. It does not scale the continuity equations.
+    pub strength: f64,
     /// The loop has a corner here: position only (two neighbours' conditions meet).
     pub corner: bool,
     /// A corner where the neighbours' tangent planes disagree: no surface is G1 to both, so the
@@ -124,6 +127,8 @@ pub struct FillSpec<'a> {
     pub tol: f64,
     /// How far (radians) the surface's normal may turn from a G1/G2 neighbour's.
     pub angle_tol: f64,
+    /// Largest allowed jump in transverse normal curvature (1/mm) at G2 stations.
+    pub curvature_tol: f64,
     /// How full the middle is made (see [`crate::fill::fill_loop`]'s crown, between
     /// [`crate::fill::MIN_CROWN`] and [`crate::fill::MAX_CROWN`]): the bump, `crown` times the
     /// domain's diagonal at its middle, is laid along the surface's own normal, turned to the side
@@ -170,7 +175,7 @@ pub fn fill_general(
     if sides == 0 || sides.saturating_mul(16) > MAX_LOOP_POINTS / 2 {
         return Err(SplineError::TooLarge(format!("a loop of {sides} sides (at most {})", MAX_LOOP_POINTS / 32)));
     }
-    if !spec.tol.is_finite() || spec.tol <= 0.0 || !spec.angle_tol.is_finite() || spec.angle_tol <= 0.0 {
+    if [spec.tol, spec.angle_tol, spec.curvature_tol].into_iter().any(|tol| !tol.is_finite() || tol <= 0.0) {
         return invalid("the fill tolerances must be positive");
     }
     // A range test also throws out NaN.
@@ -203,7 +208,7 @@ pub fn fill_general(
         // Each side in order: fitted and checked stations alternating.
         let all: Vec<Vec<Station>> = fit.iter().zip(&check).map(|(f, c)| f.iter().zip(c).flat_map(|(a, b)| [*a, *b]).collect()).collect();
         let flat: Vec<Station> = all.iter().flatten().copied().collect();
-        match fit_round(&flat, spec, level)? {
+        match fit_round(&flat, spec, level, 2 * per)? {
             Round::Done(fill) => return Ok(*fill),
             Round::Denser(s, at) => {
                 best = best.min(s);
@@ -233,6 +238,8 @@ pub fn fill_general(
 fn finite_station(s: &Station) -> bool {
     s.p.is_finite()
         && s.up.is_finite()
+        && s.strength.is_finite()
+        && s.strength > 0.0
         && s.across.is_none_or(|a| {
             a.leave.is_finite() && a.normal.is_finite() && a.bend.is_none_or(|b| b.is_finite()) && a.jet.is_none_or(|j| j.is_finite())
         })
@@ -596,7 +603,7 @@ fn along(nu: [f64; 2], order: usize) -> Vec<(usize, usize, f64)> {
 }
 
 /// One round: develop the loop `st` (the fitted stations at even places), then try the grids.
-fn fit_round(st: &[Station], spec: &FillSpec, start: usize) -> SplineResult<Round> {
+fn fit_round(st: &[Station], spec: &FillSpec, start: usize, per_side: usize) -> SplineResult<Round> {
     let dev = develop(st)?;
     let m = st.len();
     let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
@@ -647,9 +654,13 @@ fn fit_round(st: &[Station], spec: &FillSpec, start: usize) -> SplineResult<Roun
         let cell = (grid.cell(0) * grid.cell(1)).sqrt();
         let near = Near::of(&dev.d, &corners, &rough, &clashes, CLASH_CELLS * cell);
         let (net, located) = fit_grid(&grid, st, &dev, spec, &near, &fade)?;
-        let got = measure(&net, st, &dev, spec, &located, &near, &fade)?;
+        let got = measure(&net, st, &dev, spec, &located, &near, &fade, per_side)?;
         best = best.min(got.shortfall);
-        let within = got.shortfall.deviation <= spec.tol && got.shortfall.angle <= spec.angle_tol && got.shortfall.points <= spec.tol;
+        let within = got.shortfall.deviation <= spec.tol
+            && got.shortfall.angle <= spec.angle_tol
+            && got.shortfall.points <= spec.tol
+            && got.curvature_measured
+            && got.curvature <= spec.curvature_tol;
         if within && holds {
             check_folds(&net, &dev.d, lo, hi)?;
             let ctrl: Vec<HPoint> = net.ctrl.iter().map(|p| HPoint::weighted(*p, 1.0)).collect();
@@ -803,7 +814,8 @@ fn fit_grid<'a>(
             hermite: full && !near.rough(k),
             weight,
             curvature: bend.map(|b| across.normal.dot(b)),
-            speed,
+            jet: bend.and(across.jet),
+            speed: speed * s.strength,
         });
     }
     // The fitted stations (every other one), then the points where they were last found.
@@ -813,7 +825,7 @@ fn fit_grid<'a>(
     let mut round = 0;
     loop {
         let data: Vec<([f64; 2], Vec3)> = fitted.iter().chain(&extra).copied().collect();
-        let net = if rows.is_empty() { fit_positions(grid, &data)? } else { fit_coupled(grid, &data, &mut rows, cell)? };
+        let net = if rows.is_empty() { fit_positions(grid, &data)? } else { fit_coupled(grid, &data, &rows, cell)? };
         let located = spec.points.iter().map(|p| locate(&net, &dev.d, *p)).collect::<SplineResult<Vec<_>>>()?;
         if round >= rounds {
             return Ok((net, located));
@@ -861,7 +873,9 @@ struct Hermite {
     weight: f64,
     /// G2: the neighbour's normal curvature along `leave`.
     curvature: Option<f64>,
-    /// How fast the patch leaves: first the boundary's own speed, then what the fit gives.
+    /// Full G2 data when available, including curvature in a skew cross-boundary direction.
+    jet: Option<crate::linkage::Jet>,
+    /// The weak target speed with which the surface should leave the boundary.
     speed: f64,
 }
 
@@ -888,7 +902,7 @@ const G2_ROUNDS: usize = 4;
 ///
 /// The unknowns are numbered with the grid's shorter direction fastest and the coordinates
 /// innermost, which keeps the band narrow.
-fn fit_coupled<'a>(grid: &'a Grid, data: &[([f64; 2], Vec3)], rows: &mut [Hermite], cell: f64) -> SplineResult<Net<'a>> {
+fn fit_coupled<'a>(grid: &'a Grid, data: &[([f64; 2], Vec3)], rows: &[Hermite], cell: f64) -> SplineResult<Net<'a>> {
     let [cu, cv] = grid.count;
     let n = cu * cv;
     let u_fast = cu <= cv;
@@ -922,11 +936,16 @@ fn fit_coupled<'a>(grid: &'a Grid, data: &[([f64; 2], Vec3)], rows: &mut [Hermit
     };
     let axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     let coords = |p: Vec3| [p.x, p.y, p.z];
+    // On finer grids the fit has more freedom to satisfy the geometry. Increase the
+    // boundary constraints relative to the weak speed targets, giving position priority
+    // since the final face is trimmed by the original curves.
+    let continuity_weight = cu.max(cv).saturating_sub(3) as f64 / MIN_SPANS as f64;
+    let position_weight = 1.0 + 4.0 * (continuity_weight - 1.0);
     for &(q, p) in data {
         let b = Basis::at(grid, q).ok_or_else(|| SplineError::Invalid("a station is off the grid".into()))?;
         let cells = b.cells(&[(0, 0, 1.0)]);
         for (axis, t) in axes.iter().zip(coords(p)) {
-            row(&mut band, &mut rhs, &cells, *axis, t);
+            row(&mut band, &mut rhs, &cells, axis.map(|v| v * position_weight), t * position_weight);
         }
     }
     // The right-hand side so far; the G2 rows' targets are added per round.
@@ -934,7 +953,7 @@ fn fit_coupled<'a>(grid: &'a Grid, data: &[([f64; 2], Vec3)], rows: &mut [Hermit
     for (h, r) in rows.iter().enumerate() {
         let b = Basis::at(grid, r.q).ok_or_else(|| SplineError::Invalid("a station is off the grid".into()))?;
         let first = b.cells(&along(r.nu, 1)).map(|(i, j, k)| (i, j, k * cell));
-        let held = first.map(|(i, j, k)| (i, j, k * r.weight));
+        let held = first.map(|(i, j, k)| (i, j, k * r.weight * continuity_weight));
         row(&mut band, &mut rhs, &held, coords(r.normal), 0.0);
         if r.hermite {
             let w = HERMITE_WEIGHT * r.weight;
@@ -944,7 +963,7 @@ fn fit_coupled<'a>(grid: &'a Grid, data: &[([f64; 2], Vec3)], rows: &mut [Hermit
             }
         }
         if r.curvature.is_some() {
-            let cells = b.cells(&along(r.nu, 2)).map(|(i, j, k)| (i, j, k * cell * cell));
+            let cells = b.cells(&along(r.nu, 2)).map(|(i, j, k)| (i, j, k * cell * cell * continuity_weight));
             row(&mut band, &mut rhs, &cells, coords(r.normal), 0.0);
             second.push((cells, h));
         }
@@ -958,11 +977,12 @@ fn fit_coupled<'a>(grid: &'a Grid, data: &[([f64; 2], Vec3)], rows: &mut [Hermit
     let factor = band.factor_rows()?;
     let rounds = if second.is_empty() { 1 } else { G2_ROUNDS };
     let mut net = None;
+    let mut targets: Vec<_> = rows.iter().map(|r| r.curvature.unwrap_or(0.0) * r.speed * r.speed).collect();
     for _ in 0..rounds {
         let mut b = rhs.clone();
         for (cells, h) in &second {
             let Some(r) = rows.get(*h) else { continue };
-            let target = r.curvature.unwrap_or(0.0) * r.speed * r.speed * cell * cell;
+            let target = targets.get(*h).copied().unwrap_or(0.0) * cell * cell * continuity_weight;
             for (c, w) in coords(r.normal).iter().enumerate() {
                 for &(i, j, k) in cells {
                     if let Some(slot) = b.get_mut(index(i, j, c)) {
@@ -983,13 +1003,15 @@ fn fit_coupled<'a>(grid: &'a Grid, data: &[([f64; 2], Vec3)], rows: &mut [Hermit
             })
             .collect();
         let current = net_of(grid, ctrl)?;
-        for r in rows.iter_mut().filter(|r| r.curvature.is_some()) {
+        for (r, target) in rows.iter().zip(&mut targets) {
+            let Some(curvature) = r.curvature else { continue };
             let (Some(su), Some(sv)) = (current.der(r.q, 1, 0), current.der(r.q, 0, 1)) else {
                 return invalid("the fit cannot be evaluated on the loop");
             };
-            let ahead = (su * r.nu[0] + sv * r.nu[1]).dot(r.leave);
-            if ahead > 0.0 {
-                r.speed = ahead;
+            let derivative = su * r.nu[0] + sv * r.nu[1];
+            if let Some(components @ [_, ahead]) = leaving_derivative(derivative, r.normal, r.leave) {
+                *target =
+                    r.jet.and_then(|jet| jet.targets(&[components])).and_then(|values| values.first().copied()).unwrap_or(curvature * ahead * ahead);
             }
         }
         net = Some(current);
@@ -1048,15 +1070,26 @@ struct Measured {
     shortfall: Shortfall,
     angle_all: f64,
     curvature: f64,
+    curvature_measured: bool,
 }
 
 /// Measure a fit against every station and the points.
-fn measure(net: &Net, st: &[Station], dev: &Developed, spec: &FillSpec, located: &[[f64; 2]], near: &Near, fade: &Fade) -> SplineResult<Measured> {
+fn measure(
+    net: &Net,
+    st: &[Station],
+    dev: &Developed,
+    spec: &FillSpec,
+    located: &[[f64; 2]],
+    near: &Near,
+    fade: &Fade,
+    per_side: usize,
+) -> SplineResult<Measured> {
     let off = |what: &str| SplineError::Invalid(format!("the fit cannot be evaluated {what}"));
     let sense = if dev.counter_clockwise { 1.0 } else { -1.0 };
     let (mut deviation, mut angle, mut angle_all, mut curvature) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let mut curvature_measured: Vec<_> = st.chunks(per_side).map(|side| !side.iter().any(|s| s.across.is_some_and(|a| a.bend.is_some()))).collect();
     for (k, s) in st.iter().enumerate() {
-        let (Some(&q), Some(&nu)) = (dev.d.get(k), dev.nu.get(k)) else { continue };
+        let Some(&q) = dev.d.get(k) else { continue };
         deviation = deviation.max(net.point(q).ok_or_else(|| off("on the loop"))?.dist(s.p));
         let Some(across) = s.across.filter(|_| !s.corner) else { continue };
         let (normal, su, sv) = net.frame(q).ok_or_else(|| off("on the loop"))?;
@@ -1069,13 +1102,15 @@ fn measure(net: &Net, st: &[Station], dev: &Developed, spec: &FillSpec, located:
         }
         angle = angle.max(a);
         if let Some(bend) = across.bend.filter(|_| !near.corner(k)) {
-            let first = su * nu[0] + sv * nu[1];
-            let second = net.der(q, 2, 0).zip(net.der(q, 1, 1)).zip(net.der(q, 0, 2)).ok_or_else(|| off("on the loop"))?;
-            let ((uu, uv), vv) = second;
-            let second = uu * (nu[0] * nu[0]) + uv * (2.0 * nu[0] * nu[1]) + vv * (nu[1] * nu[1]);
-            let speed2 = first.dot(first);
-            if speed2 > 0.0 {
-                curvature = curvature.max((normal.dot(second) / speed2 - want.dot(bend)).abs());
+            // Compare in the neighbour's transverse direction projected onto the fitted
+            // tangent plane. A perpendicular in UV may be sheared in 3D.
+            let direction = projected_direction([su, sv], across.leave).ok_or_else(|| off("at a G2 station"))?;
+            let ((uu, uv), vv) = net.der(q, 2, 0).zip(net.der(q, 1, 1)).zip(net.der(q, 0, 2)).ok_or_else(|| off("on the loop"))?;
+            if let Some(jump) = curvature_jump([su, sv], [uu, uv, vv], direction, [normal, want], bend) {
+                curvature = curvature.max(jump);
+                if let Some(measured) = curvature_measured.get_mut(k / per_side) {
+                    *measured = true;
+                }
             }
         }
     }
@@ -1086,7 +1121,12 @@ fn measure(net: &Net, st: &[Station], dev: &Developed, spec: &FillSpec, located:
     if ![deviation, angle, angle_all, curvature, points].iter().all(|x| x.is_finite()) {
         return invalid("the fit is not finite");
     }
-    Ok(Measured { shortfall: Shortfall { deviation, angle, points }, angle_all, curvature })
+    Ok(Measured {
+        shortfall: Shortfall { deviation, angle, points },
+        angle_all,
+        curvature,
+        curvature_measured: curvature_measured.into_iter().all(|v| v),
+    })
 }
 
 /// The fill with its crown (see [`FillSpec::crown`]).

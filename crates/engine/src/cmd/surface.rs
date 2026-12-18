@@ -57,7 +57,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_patch")
         .contract(&PATCH_CONTRACT)
         .output(output_schema_for::<PatchResult>)
-        .params("sketch?: id|name and profiles? (planar patches of sketch regions) or profiles_3d: [indices] (the sketch's planar 3D-sketch loops, each patched in its own plane, as listed by sketch.inspect) | edges: [[x,y,z]] (points on a closed loop of a body's edges: one face on them, planar when the loop is, else a smooth B-spline surface) and body?; continuity?: g0|g1|g2|g3|g4 (edges only, default g0: how the patch meets the faces beside the loop — g1 their tangent planes, g2 also their curvature across the edges, g3 also its rate of change, g4 the change of that rate) or [{edge: [x,y,z], g: g0|g1|g2|g3|g4}] (those edges so, the rest g0) or {all, edges}; points?: [[x,y,z]] (edges only, up to 64: points the patch passes through); crown?: number −0.9…3 (default 0: only a fitted patch, whose middle becomes fuller by this many times the loop's size — the bump vanishes on the loop, so the face still meets the picked edges and the continuity across them; a loop that is planar and g0 is the exact plane whatever the crown; with points, crown needs a g1 or higher edge); name?, body_name?"),
+        .params("sketch?: id|name and profiles? (planar patches of sketch regions) or profiles_3d: [indices] (the sketch's planar 3D-sketch loops, each patched in its own plane, as listed by sketch.inspect) | edges: [[x,y,z]] (points on a closed loop of a body's edges: one face on them, planar when the loop is, else a smooth B-spline surface) and body?; continuity?: g0|g1|g2|g3|g4 (edges only, default g0: how the patch meets the faces beside the loop — g1 their tangent planes, g2 also their curvature across the edges, g3 also its rate of change, g4 the change of that rate) or [{edge: [x,y,z], g: g0|g1|g2|g3|g4, strength?: expr}] (those edges so, the rest g0; strength scales the transverse tangent at G1 or above, default 1) or {all, edges}; groups?: [positive numbers] (one per selected edge, equal numbers share continuity and strength); splits?: [{edge, fraction, group, g, strength?}] (one local division per selected edge, G0 to G2, fraction strictly between 0 and 1); points?: [[x,y,z]] (edges only, up to 64: points the patch passes through); rails?: [{sketch, curves}] (one or two interior guides on an edge loop); single_face?: bool (default false; require one face per patch); crown?: number −0.9…3 (default 0: only a fitted patch, whose middle becomes fuller by this many times the loop's size — the bump vanishes on the loop, so the face still meets the picked edges and the continuity across them; a loop that is planar and g0 is the exact plane whatever the crown; with points, crown needs a g1 or higher edge); name?, body_name?"),
     CommandSpec::new("surface.stitch", "Stitch", crate::checked!("surface.stitch", stitch)).begins_edit()
         .at("SURFACE", "EDIT")
         .icon("surface_stitch")
@@ -177,10 +177,55 @@ pub static COMMANDS: &[CommandSpec] = &[
 fn patch(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.patch";
     let crown = crown_param(p, cmd)?;
-    let continuity = patch_continuity(p, cmd)?;
+    let single_face = p.get("single_face").and_then(Value::as_bool).unwrap_or_default();
+    let mut continuity = patch_continuity(p, cmd)?;
     let points: Vec<Position> = patch_points(p, cmd)?.into_iter().map(Position).collect();
     let profiles_3d = profiles_3d_param(p, cmd)?;
+    let (rails, _) = super::features::guide_rails(s, p, cmd, "patch", None)?;
     let edges: Vec<cad_values::Vec3> = p.get("edges").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
+    if let Some(groups) = p.get("groups") {
+        continuity.groups = serde_json::from_value(groups.clone()).map_err(|_| bad(cmd, "groups must be positive integers"))?;
+        if edges.is_empty() || continuity.groups.len() != edges.len() || continuity.groups.contains(&0) {
+            return Err(bad(cmd, "groups must name every selected edge with a positive number"));
+        }
+    }
+    if let Some(splits) = p.get("splits") {
+        let splits = splits.as_array().ok_or_else(|| bad(cmd, "splits must be a list of contour edge divisions"))?;
+        if splits.len() > edges.len() {
+            return Err(bad(cmd, "there may be at most one split per selected edge"));
+        }
+        let mut picked = Vec::new();
+        for split in splits {
+            let edge = split
+                .get("edge")
+                .and_then(vec3)
+                .filter(|edge| edges.contains(edge) && !picked.contains(edge))
+                .ok_or_else(|| bad(cmd, "each split must identify a different selected edge"))?;
+            let fraction = split
+                .get("fraction")
+                .and_then(Value::as_f64)
+                .filter(|t| *t > 0.0 && *t < 1.0)
+                .ok_or_else(|| bad(cmd, "the split fraction must be between zero and one"))?;
+            let group = split
+                .get("group")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| *n > 0)
+                .ok_or_else(|| bad(cmd, "the split group must be a positive number"))?;
+            let g = patch_order(split.get("g"), cmd)?;
+            let strength = split
+                .get("strength")
+                .map(|v| {
+                    if g == Continuity::G0 {
+                        return Err(bad(cmd, "edge strength requires G1 or higher continuity"));
+                    }
+                    expr(split, "strength").ok_or_else(|| bad(cmd, format!("edge strength {}", expr_problem(Some(v)))))
+                })
+                .transpose()?;
+            continuity.splits.push(solidcraft_doc::PatchSplit { edge: Position(edge), fraction, group, g, strength });
+            picked.push(edge);
+        }
+    }
     let mut v = if !edges.is_empty() {
         if !profiles_3d.is_empty() {
             return Err(bad(cmd, "`profiles_3d` is for a patch on a sketch"));
@@ -198,12 +243,14 @@ fn patch(s: &mut Session, p: &Value) -> Result<Value> {
             crown,
             continuity: continuity.clone(),
             points,
+            rails,
+            single_face,
             shown_pick: false,
         };
         add_feature(s, p, pick_frame(s, kind))?
     } else {
-        if !continuity.is_g0() || !points.is_empty() {
-            return Err(bad(cmd, "`continuity` and `points` are for a patch on a loop of edges"));
+        if !continuity.is_g0() || !points.is_empty() || !rails.is_empty() {
+            return Err(bad(cmd, "`continuity`, `points` and `rails` are for a patch on a loop of edges"));
         }
         let sketch = feature_sketch(s, p, cmd)?;
         // With only 3D loops asked for, the sketch's own-plane profiles stay untouched.
@@ -221,6 +268,8 @@ fn patch(s: &mut Session, p: &Value) -> Result<Value> {
             crown,
             continuity: PatchContinuity::default(),
             points,
+            rails,
+            single_face,
             shown_pick: false,
         };
         add_feature(s, p, kind)?
@@ -264,14 +313,24 @@ fn patch_continuity(p: &Value, cmd: &str) -> Result<PatchContinuity> {
         list.iter()
             .map(|e| {
                 let edge = e.get("edge").and_then(vec3).ok_or_else(|| bad(cmd, "a `continuity` entry's `edge` must be a point [x,y,z]"))?;
-                Ok(EdgeContinuity { edge: Position(edge), g: patch_order(e.get("g"), cmd)? })
+                let g = patch_order(e.get("g"), cmd)?;
+                let strength = e
+                    .get("strength")
+                    .map(|v| {
+                        if g == Continuity::G0 {
+                            return Err(bad(cmd, "edge strength requires G1 or higher continuity"));
+                        }
+                        crate::params::expr(e, "strength").ok_or_else(|| bad(cmd, format!("edge strength {}", crate::params::expr_problem(Some(v)))))
+                    })
+                    .transpose()?;
+                Ok(EdgeContinuity { edge: Position(edge), g, strength })
             })
             .collect()
     };
     match p.get("continuity") {
         None => Ok(PatchContinuity::default()),
-        Some(v) if v.is_string() => Ok(PatchContinuity { all: patch_order(Some(v), cmd)?, edges: Vec::new() }),
-        Some(v) if v.is_array() => Ok(PatchContinuity { all: Continuity::G0, edges: edges(v)? }),
+        Some(v) if v.is_string() => Ok(PatchContinuity { all: patch_order(Some(v), cmd)?, ..PatchContinuity::default() }),
+        Some(v) if v.is_array() => Ok(PatchContinuity { edges: edges(v)?, ..PatchContinuity::default() }),
         Some(v) if v.is_object() => {
             let all = match v.get("all") {
                 None => Continuity::G0,
@@ -281,7 +340,7 @@ fn patch_continuity(p: &Value, cmd: &str) -> Result<PatchContinuity> {
                 None => Vec::new(),
                 Some(list) => edges(list)?,
             };
-            Ok(PatchContinuity { all, edges })
+            Ok(PatchContinuity { all, edges, ..PatchContinuity::default() })
         }
         Some(_) => {
             let levels = solidcraft_kernel::continuity_levels(Construction::Patch);

@@ -1040,6 +1040,8 @@ pub struct Dialog {
     /// The listed item a plain click in the view picked again: kept, and its row lit and scrolled
     /// into sight until the pointer is on another row or item (`viewport::mark_picked_row`).
     pub(crate) marked: Option<(usize, Sel)>,
+    /// Patch contour pick whose viewport tag is emphasised.
+    pub(crate) patch_tag: Option<Sel>,
     /// Shell feedback is derived from the picks, never saved as additional face references.
     shell_chain: std::cell::RefCell<Option<ShellChain>>,
     /// The edges an Along Path's Tangent chain runs along, lit with its pick and never sent.
@@ -1475,6 +1477,7 @@ impl Dialog {
             list_hover: None,
             view_hover: None,
             marked: None,
+            patch_tag: None,
             shell_chain: Default::default(),
             path_chain: Default::default(),
             pick_listing: Default::default(),
@@ -3562,6 +3565,13 @@ impl Dialog {
             }
         }
         inp.toggle(picked);
+        if self.active == 0 && matches!(self.kind, Kind::Surface(crate::dialogs_surface::Surf::Patch { .. })) && matches!(sel, Sel::Edge { .. }) {
+            if let Some(edge) = inp.items.iter().find(|edge| selection::same_item(edge, &sel)) {
+                self.patch_tag = Some(edge.clone());
+            } else if self.patch_tag.as_ref().is_some_and(|edge| selection::same_item(edge, &sel)) {
+                self.patch_tag = None;
+            }
+        }
         self.focus = true;
         // A measurement is between two items: a third pick starts over from the last one. With
         // the panel's spacing option on, picks add up instead, as far as one measurement takes.
@@ -5858,7 +5868,11 @@ fn pick_text(
         } else if !inp.multi {
             inp.items.first().map(|item| selection_label(s, names, d, inp, item)).unwrap_or_default()
         } else {
-            let count = if i == 0 { shell_count.or(frame_rows).unwrap_or(inp.items.len()) } else { inp.items.len() };
+            let count = if i == 0 {
+                shell_count.or(frame_rows).or_else(|| crate::boundary_curves::patch_count(&d.kind, &inp.items)).unwrap_or(inp.items.len())
+            } else {
+                inp.items.len()
+            };
             tr!("dialog.selected_count", count = &count.to_string())
         }
     } else {

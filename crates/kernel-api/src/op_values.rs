@@ -947,6 +947,15 @@ pub struct FairReport {
     pub energy_trace: Vec<f64>,
 }
 
+/// A break in a patch constraint along an edge, at a fraction of its native parameter interval.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PatchSplit {
+    pub edge: Vec3,
+    pub fraction: f64,
+    pub continuity: crate::Continuity,
+    pub strength: f64,
+}
+
 /// What a patch on a loop of edges must do besides filling it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PatchSpec {
@@ -954,6 +963,9 @@ pub struct PatchSpec {
     pub continuity: crate::Continuity,
     /// Edges met otherwise: a point on the edge and its continuity.
     pub edges: Vec<(Vec3, crate::Continuity)>,
+    /// Scales of the cross-boundary tangent, keyed by a pick on the edge. Default 1.
+    pub strengths: Vec<(Vec3, f64)>,
+    pub splits: Vec<PatchSplit>,
     /// Points the patch passes through.
     pub points: Vec<Vec3>,
     /// How full the patch's middle is, `crown` times the loop's size (−0.9…3): the bump of
@@ -961,18 +973,32 @@ pub struct PatchSpec {
     /// G1/G2 neighbours' normals face) on control points clear of the loop, so the loop and the
     /// conditions across it do not move. A general fill needs a G1 or G2 edge to crown.
     pub crown: f64,
+    /// Require one face for the contour. Internal callers may still accept a quilt.
+    pub single_face: bool,
 }
 
 impl Default for PatchSpec {
     fn default() -> PatchSpec {
-        PatchSpec { continuity: crate::Continuity::G0, edges: Vec::new(), points: Vec::new(), crown: 0.0 }
+        PatchSpec {
+            continuity: crate::Continuity::G0,
+            edges: Vec::new(),
+            strengths: Vec::new(),
+            splits: Vec::new(),
+            points: Vec::new(),
+            crown: 0.0,
+            single_face: false,
+        }
     }
 }
 
 impl PatchSpec {
     /// Whether this is the plain patch of `patch_edges_crowned`: G0 everywhere, no points.
     pub fn is_plain(&self) -> bool {
-        self.continuity == crate::Continuity::G0 && self.edges.iter().all(|(_, g)| *g == crate::Continuity::G0) && self.points.is_empty()
+        self.continuity == crate::Continuity::G0
+            && self.edges.iter().all(|(_, g)| *g == crate::Continuity::G0)
+            && self.strengths.is_empty()
+            && self.splits.is_empty()
+            && self.points.is_empty()
     }
 }
 

@@ -1495,12 +1495,17 @@ fn dropdown_arrow(ui: &Ui, rect: egui::Rect, _visuals: &egui::style::WidgetVisua
 
 /// Native dropdown with kit arrow and scenario option handles. Tokens: `text_dim; scope control/font tokens`.
 pub fn dropdown(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&str]) -> Response {
-    dropdown_indexed(ui, id, selected, options, false)
+    dropdown_indexed(ui, id, selected, options, false).0
 }
 
 /// Close after keyboard or accessibility selection, return focus to the trigger, and keep
 /// the Enter that picked the option from submitting the enclosing form.
 pub fn dropdown_with_keyboard_close(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&str]) -> Response {
+    dropdown_indexed(ui, id, selected, options, true).0
+}
+
+/// A keyboard-closing dropdown that also reports a pick of the current value.
+pub fn dropdown_pick_with_keyboard_close(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&str]) -> (Response, bool) {
     dropdown_indexed(ui, id, selected, options, true)
 }
 
@@ -1527,15 +1532,17 @@ fn note_choice_width<'a>(ui: &Ui, trigger: &Response, options: impl Iterator<Ite
     });
 }
 
-fn dropdown_indexed(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&str], close_on_keyboard: bool) -> Response {
+fn dropdown_indexed(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&str], close_on_keyboard: bool) -> (Response, bool) {
     let before = *selected;
     let text = options.get(*selected).copied().map(solidcraft_ui_text::tr_label).unwrap_or("");
     let row = label(ui).to_string();
     let mut restore_focus = false;
+    let mut picked = false;
     let mut trigger = dropdown_menu(ui, id, text, |ui| {
         for (index, option) in options.iter().enumerate() {
             let response = ui.selectable_value(selected, index, solidcraft_ui_text::tr_label(option));
             solidcraft_ui_registry::publish_target(&format!("dialog:{row}:{option}"), response.rect);
+            picked |= response.clicked();
             // Non-pointer activation does not trigger the popup's click-to-close.
             if close_on_keyboard && response.clicked() && !response.clicked_by(egui::PointerButton::Primary) {
                 ui.close();
@@ -1551,7 +1558,7 @@ fn dropdown_indexed(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&str
         trigger.request_focus();
         ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
     }
-    trigger
+    (trigger, picked)
 }
 
 /// The standard dropdown with a leading application icon on the current value and each option.

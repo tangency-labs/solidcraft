@@ -119,7 +119,7 @@ pub(super) fn eval_refined_weld(
 
 pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
     match &f.kind {
-        FeatureKind::Patch { sketch, profiles, profiles_3d, body, edges, crown, continuity, points, shown_pick } => {
+        FeatureKind::Patch { sketch, profiles, profiles_3d, body, edges, crown, continuity, points, rails, single_face, shown_pick } => {
             let mut made = Vec::new();
             if let Some(sk) = sketch {
                 let ss = super::require_sketch(doc, st, sk.0, "sketch")?;
@@ -140,24 +140,67 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 for g in std::iter::once(continuity.all).chain(continuity.edges.iter().map(|e| e.g)) {
                     kernel::built_by(g, kernel::Construction::Patch).map_err(kernel::KernelError::from)?;
                 }
+                let grouped = continuity.grouped_edges(edges);
+                let group_settings = continuity.group_settings(edges);
+                let splits = continuity
+                    .splits
+                    .iter()
+                    .map(|split| {
+                        let (g, strength) = group_settings.get(&split.group).copied().unwrap_or((split.g, split.strength.as_ref()));
+                        Ok(kernel::PatchSplit {
+                            edge: split.edge.0,
+                            fraction: split.fraction,
+                            continuity: g,
+                            strength: strength.map(|v| val(vals, v, Kind::Unitless)).transpose()?.unwrap_or(1.0),
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
                 let spec = kernel::PatchSpec {
                     continuity: continuity.all,
-                    edges: continuity.edges.iter().map(|e| (e.edge.0, e.g)).collect(),
+                    edges: grouped.iter().map(|e| (e.edge.0, e.g)).collect(),
+                    strengths: grouped
+                        .iter()
+                        .filter_map(|e| e.strength.as_ref().map(|v| (e.edge.0, v)))
+                        .map(|(p, v)| Ok((p, val(vals, v, Kind::Unitless)?)))
+                        .collect::<Result<_>>()?,
+                    splits,
                     points: crate::plain(points),
                     crown: *crown,
+                    single_face: *single_face,
                 };
-                made.push(from_shown(doc, st, f, *shown_pick, |st| {
-                    let i = body_at(st, body, &crate::plain(edges))?;
-                    let b = st.bodies.get(i).ok_or_else(|| DocError::Invalid("body".into()))?;
+                let picks = crate::plain(edges);
+                made.push(from_shown(doc, st, f, *shown_pick, |shown| {
+                    let i = body_at(shown, body, &picks)?;
+                    let b = shown.bodies.get(i).ok_or_else(|| DocError::Invalid("body".into()))?;
                     // The loop's picks may also lie on the other surfaces (#23659): the kernel
                     // sews the ones they lie on to the named body for the fill.
-                    let others = st.bodies.iter().enumerate().filter(|(k, o)| *k != i && o.body.is_surface()).map(|(_, o)| &o.body);
+                    let others = shown.bodies.iter().enumerate().filter(|(k, o)| *k != i && o.body.is_surface()).map(|(_, o)| &o.body);
                     let bodies: Vec<&kernel::Body> = std::iter::once(&b.body).chain(others).collect();
-                    Ok(kernel::patch_edges_across(&bodies, &crate::plain(edges), &spec)?)
+                    if rails.is_empty() {
+                        return Ok(kernel::patch_edges_across(&bodies, &picks, &spec)?);
+                    }
+                    if rails.len() > 2 {
+                        return Err(DocError::Invalid("a patch takes at most two internal guides".into()));
+                    }
+                    let paths = super::rail_curves(doc, st, rails, f.component)?;
+                    let start = picks.first().copied().unwrap_or_default();
+                    let guides = paths
+                        .iter()
+                        .map(|curves| match path_points(curves, start)? {
+                            Some(path) => Ok(path),
+                            None => Ok(kernel::PointPath { pieces: vec![kernel::PointPiece::Spans(super::path_segments_at(curves, start, None)?)] }),
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    Ok(kernel::patch_with_guides(&bodies, &picks, &spec, &guides)?)
                 })?);
             }
             if made.is_empty() {
                 return Err(DocError::Invalid("a patch needs a sketch region, a 3D sketch loop, or a loop of edges".into()));
+            }
+            if *single_face && let Some(count) = made.iter().map(kernel::Body::face_count).find(|&count| count != 1) {
+                return Err(DocError::Invalid(format!(
+                    "cannot build this patch as a single face with the selected boundary and constraints (the solver produced {count} faces)"
+                )));
             }
             for (k, b) in made.into_iter().enumerate() {
                 let name = new_name(st, f, k);

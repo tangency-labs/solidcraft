@@ -2,6 +2,8 @@
 //! Knots and weights are validated once; applying a row visits only local controls.
 use super::{Refusal, Result};
 use crate::basis::{binomial, local_basis_array, Side};
+use cad_geom::vec_geom::Vec3Geom as _;
+use cad_values::Vec3;
 
 const OP: &str = "geom::form_fill::basis";
 const MAX_AXIS: usize = 2048;
@@ -119,7 +121,94 @@ pub struct TensorBasis {
     weights: Vec<f64>,
     rational: bool,
 }
+/// A frozen linear row for normal curvature perpendicular to a tensor side.
+pub struct TransverseRow {
+    /// Unit normal, oriented toward the optional reference.
+    pub normal: Vec3,
+    /// Control coefficients of the unit transverse second derivative.
+    pub terms: Vec<Term>,
+    /// Squared transverse speed before normalization.
+    pub speed_squared: f64,
+    /// Signed normal curvature at the current control net.
+    pub curvature: f64,
+}
+
 impl TensorBasis {
+    /// Cancel the along-side component of the cross derivative and normalize its speed.
+    /// With the resulting tangent direction fixed, curvature is the normal projection of
+    /// the directional second derivative. A supplied normal orients both sides alike.
+    pub fn transverse_row<C>(
+        &self,
+        points: &[C],
+        uv: [f64; 2],
+        along_u: bool,
+        reference: Option<Vec3>,
+        point: impl Fn(&C) -> [f64; 3],
+    ) -> Result<Option<TransverseRow>> {
+        let u = Vec3::from(self.apply(points, &self.row(uv, [1, 0], [false; 2])?, &point)?);
+        let v = Vec3::from(self.apply(points, &self.row(uv, [0, 1], [false; 2])?, &point)?);
+        let Some(mut normal) = u.cross(v).normalized() else {
+            return Ok(None);
+        };
+        if reference.is_some_and(|n| normal.dot(n) < 0.0) {
+            normal = -normal;
+        }
+        let (edge, cross, along, across) = if along_u {
+            (u, v, [2, 0], [0, 2])
+        } else {
+            (v, u, [0, 2], [2, 0])
+        };
+        let Some(tangent) = edge.normalized() else {
+            return Ok(None);
+        };
+        let speed = cross.dot(normal.cross(tangent));
+        let speed_squared = speed * speed;
+        if !speed_squared.is_finite()
+            || speed_squared <= f64::MIN_POSITIVE
+            || speed.abs() <= 1e-8 * cross.length()
+        {
+            return Ok(None);
+        }
+        let shift = -cross.dot(tangent) / edge.length();
+        let mut terms = Vec::new();
+        let mut curvature = 0.0;
+        for (orders, scale) in [(across, 1.0), ([1, 1], 2.0 * shift), (along, shift * shift)] {
+            let row = self.row(uv, orders, [false; 2])?;
+            let factor = scale / speed_squared;
+            curvature += factor * normal.dot(Vec3::from(self.apply(points, &row, &point)?));
+            terms.extend(row.into_iter().map(|(i, j, c)| (i, j, c * factor)));
+        }
+        Ok(curvature.is_finite().then_some(TransverseRow {
+            normal,
+            terms,
+            speed_squared,
+            curvature,
+        }))
+    }
+
+    /// Detect a reversal between sampled normals, refining rapid turns in parameter space.
+    pub fn normal_reversal<C>(
+        &self,
+        points: &[C],
+        a: ([f64; 2], Vec3),
+        b: ([f64; 2], Vec3),
+        remaining: usize,
+        point: &impl Fn(&C) -> [f64; 3],
+    ) -> bool {
+        if a.1.dot(b.1) > 0.0 {
+            return false;
+        }
+        if remaining == 0 {
+            return true;
+        }
+        let mid = [(a.0[0] + b.0[0]) * 0.5, (a.0[1] + b.0[1]) * 0.5];
+        let Some(normal) = self.normal(points, mid, point).map(Vec3::from) else {
+            return true;
+        };
+        self.normal_reversal(points, a, (mid, normal), remaining - 1, point)
+            || self.normal_reversal(points, (mid, normal), b, remaining - 1, point)
+    }
+
     /// Own bounded clamped axes and positive weights once, independently of coordinates.
     pub fn new(degree: [usize; 2], knots: [Vec<f64>; 2], weights: Vec<f64>) -> Result<Self> {
         let [u, v] = knots;
@@ -139,6 +228,12 @@ impl TensorBasis {
             weights,
             rational,
         })
+    }
+    /// Degrees, knot vectors and control counts of the tensor axes.
+    pub fn axes(&self) -> [(usize, &[f64], usize); 2] {
+        self.axes
+            .each_ref()
+            .map(|axis| (axis.degree, axis.knots.as_slice(), axis.count))
     }
     /// The fixed weights, U varying fastest.
     pub fn weights(&self) -> &[f64] {

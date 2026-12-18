@@ -1922,6 +1922,19 @@ pub fn patch_edges_across(_bodies: &[&Body], _at: &[Vec3], _spec: &solidcraft_ke
     refused("patch edges across")
 }
 
+/// A patch on the loop of edges at `at` as `spec` asks, constrained by internal guides.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn patch_with_guides(
+    _bodies: &[&Body],
+    _at: &[Vec3],
+    _spec: &solidcraft_kernel_api::op_values::PatchSpec,
+    _guides: &[crate::PointPath],
+) -> Result<Body> {
+    refused("patch with guides")
+}
+
 /// A patch on the loop of edges at `at` as `spec` asks, with what the general fill achieved.
 ///
 /// # Errors

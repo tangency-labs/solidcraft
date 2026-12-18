@@ -4,7 +4,7 @@
 use solidcore_ops::form_fill::rechart as geometry;
 use solidcraft_geom::bspline::{HPoint, NurbsSurface};
 use solidcraft_geom::fill_general::{Across, MAX_FILL_POINTS};
-use solidcraft_geom::fill_iso::{IsoEdge, IsoFill, IsoSpec, iso_fill};
+use solidcraft_geom::fill_iso::{IsoEdge, IsoFill, IsoSpec, iso_fill_with_validation};
 
 use crate::{KernelError, Result};
 
@@ -116,8 +116,9 @@ pub(super) fn fit(
                 crown: 0.0,
                 corner_turn: 1.0_f64.to_radians(),
                 points: guides,
+                strengths: &[],
             };
-            let fill = iso_fill(edges, &mut across, &spec).map_err(failed)?;
+            let fill = iso_fill_with_validation(edges, &mut across, &spec, &super::valid_iso_surface).map_err(failed)?;
             let fitted = fill.patches.iter().map(|patch| prepared(&patch.surface)).collect::<Result<Vec<_>>>()?;
             Ok::<_, KernelError>((fill, fitted))
         })

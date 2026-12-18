@@ -97,6 +97,7 @@ pub enum Element<'a> {
         icon: Option<&'a str>,
         attention: ReferenceAttention,
         hovered: Option<&'a mut bool>,
+        activated: Option<&'a mut bool>,
         children: Vec<Field<'a>>,
         delete: Option<CardDelete<'a>>,
     },
@@ -235,7 +236,10 @@ impl<'a> Field<'a> {
     }
 
     pub fn reference(id: &'a str, label: &'a str, children: Vec<Self>) -> Self {
-        Self::new(id, Element::Reference { label, icon: None, attention: ReferenceAttention::None, children, hovered: None, delete: None })
+        Self::new(
+            id,
+            Element::Reference { label, icon: None, attention: ReferenceAttention::None, children, hovered: None, activated: None, delete: None },
+        )
     }
 
     pub fn removable_group(id: &'a str, label: &'a str, children: Vec<Self>, delete: CardDelete<'a>) -> Self {
@@ -269,6 +273,14 @@ impl<'a> Field<'a> {
     pub fn with_card_hover(mut self, output: &'a mut bool) -> Self {
         if let Element::Reference { hovered, .. } = &mut self.element {
             *hovered = Some(output);
+        }
+        self
+    }
+
+    /// Report activation of this card's header.
+    pub fn with_card_activation(mut self, output: &'a mut bool) -> Self {
+        if let Element::Reference { activated, .. } = &mut self.element {
+            *activated = Some(output);
         }
         self
     }

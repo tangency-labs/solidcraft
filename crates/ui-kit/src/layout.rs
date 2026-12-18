@@ -654,7 +654,7 @@ pub fn card_section_with_hover<R>(
     hover: impl FnOnce(bool),
     add: impl FnOnce(&mut Ui) -> R,
 ) -> Option<R> {
-    card_section_with_trailing(ui, id, title, default_open, (summary_icon, None), hover, add)
+    card_section_with_trailing(ui, id, title, default_open, (summary_icon, None), |over, _| hover(over), add)
 }
 
 /// An independent delete target in a disclosure header.
@@ -671,7 +671,7 @@ pub fn card_section_with_trailing<R>(
     title: &str,
     default_open: bool,
     (summary_icon, delete): (Option<&str>, Option<CardDelete<'_>>),
-    hover: impl FnOnce(bool),
+    interaction: impl FnOnce(bool, bool),
     add: impl FnOnce(&mut Ui) -> R,
 ) -> Option<R> {
     let tokens = Tokens::get();
@@ -739,7 +739,7 @@ pub fn card_section_with_trailing<R>(
             header.widget_info(|| egui::WidgetInfo::selected(egui::Role::DisclosureTriangle, ui.is_enabled(), open, title));
             ui.ctx().accesskit_node_builder(header.id, |node| node.set_expanded(open));
             solidcraft_ui_registry::publish_target(&format!("dialog:card_header:{title}"), heading_rect);
-            hover(ui.rect_contains_pointer(rect));
+            interaction(ui.rect_contains_pointer(rect), header.clicked());
             open.then(|| add(ui))
         });
     solidcraft_ui_registry::publish_rect(&format!("dialog:card:{title}"), card.response.rect);

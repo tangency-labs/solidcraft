@@ -238,7 +238,9 @@ fn show(
                     *picked = response.inner;
                 }
             } else if let Some(picked) = picked {
-                *picked = kit::row(ui, label, |ui| kit::dropdown_picked(ui, id, selected, options));
+                let (response, chose) = kit::row(ui, label, |ui| kit::dropdown_pick_with_keyboard_close(ui, id, selected, options));
+                *control_rect = Some(response.rect);
+                *picked = chose;
             } else {
                 *control_rect = Some(kit::row(ui, label, |ui| kit::dropdown_with_keyboard_close(ui, id, selected, options)).rect);
             }
@@ -316,7 +318,7 @@ fn show(
             *control_rect = solidcraft_ui_registry::rect_of(&format!("dialog:heading:{label}"));
             render_fields(ui, children, scoped)
         }
-        Element::Reference { label, icon, attention, hovered, children, delete } => {
+        Element::Reference { label, icon, attention, hovered, activated, children, delete } => {
             let delete_target = delete.as_ref().map(|action| action.target);
             let enter = kit::card_section_with_trailing(
                 ui,
@@ -324,9 +326,12 @@ fn show(
                 label,
                 matches!(attention, ReferenceAttention::Fixed(true)),
                 (icon, delete.map(|action| kit::CardDelete { tooltip: action.tooltip, target: action.target, clicked: action.clicked })),
-                |over| {
+                |over, clicked| {
                     if let Some(hovered) = hovered {
                         *hovered = over;
+                    }
+                    if let Some(activated) = activated {
+                        *activated = clicked;
                     }
                 },
                 |ui| render_fields(ui, children, scoped),

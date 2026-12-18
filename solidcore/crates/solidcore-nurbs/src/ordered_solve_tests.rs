@@ -87,3 +87,37 @@ fn a_band_that_is_not_definite_is_refused_over_threads_as_alone() {
         );
     }
 }
+
+#[test]
+fn sparse_solve_above_the_banded_limit() {
+    let n = MAX_COORDINATES + 1;
+    let mut matrix = Normal::sparse(n).unwrap();
+    let mut rhs = vec![2.0; n];
+    rhs[0] = 3.0;
+    rhs[n - 1] = 3.0;
+    for i in 0..n {
+        matrix.add(i, i, 4.0);
+        if i + 1 < n {
+            matrix.add(i, i + 1, -1.0);
+            matrix.add(i + 1, i, -1.0);
+        }
+    }
+    let result = matrix.solve(rhs).unwrap();
+    assert_eq!(result.len(), n);
+    assert!(result.iter().all(|x| (x - 1.0).abs() < 1e-12));
+}
+
+#[test]
+fn sparse_solve_refuses_invalid_or_singular_input() {
+    assert!(Normal::sparse(MAX_SPARSE_COORDINATES + 1).is_err());
+    let mut invalid = Normal::sparse(2).unwrap();
+    invalid.add(2, 0, 1.0);
+    assert!(invalid.solve(vec![1.0, 1.0]).is_err());
+    let mut singular = Normal::sparse(2).unwrap();
+    for i in 0..2 {
+        for j in 0..2 {
+            singular.add(i, j, 1.0);
+        }
+    }
+    assert!(singular.solve(vec![1.0, 1.0]).is_err());
+}
