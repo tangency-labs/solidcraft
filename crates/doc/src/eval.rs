@@ -158,6 +158,13 @@ pub struct ModelBody {
     /// every pick and size (T-4536: over half a second each on a spline rim). Shared by
     /// snapshots of this geometry; the body's shape guards direct replacement.
     blend_edge_lines: Arc<OnceLock<(Body, Option<Arc<Vec<kernel::EdgeInfo>>>)>>,
+    /// The body's exact box ([`ModelBody::exact_box`]), measured once. Shared by snapshots of this
+    /// geometry; the body guards direct replacement. It holds a handle on the body (no geometry is
+    /// copied) and a box: about 0.2 KB for each body. A body replaced in place keeps its old handle
+    /// in this slot until the `ModelBody` is dropped (the box is then measured again beside it), so a
+    /// replaced body's geometry lives as long as its `ModelBody`. Nothing outlives the model, and it does
+    /// not grow with the number of threads or of edits.
+    exact: Arc<OnceLock<(Body, Option<solidcraft_geom::Aabb3>)>>,
     /// For a mirrored copy: its faces as a world state shows them, a rigid move of the source's
     /// [`placed_mesh::OppositeHand`]. Display only: the model reads the copy's own triangles.
     mirrored_mesh: Option<Arc<placed_mesh::PlacedMesh>>,
@@ -532,6 +539,7 @@ impl ModelBody {
             edge_lines: Arc::new(OnceLock::new()),
             running_on: Arc::new(std::sync::Mutex::new(None)),
             blend_edge_lines: Arc::new(OnceLock::new()),
+            exact: Arc::new(OnceLock::new()),
             mirrored_mesh: None,
             opposite_hand: Arc::new(OnceLock::new()),
             plan: Arc::new(Default::default()),
@@ -855,6 +863,15 @@ impl ModelBody {
     /// body's exact faces, so pickers ask for it only where it changes the answer).
     pub fn running_on_ready(&self) -> bool {
         self.kept_running_on().is_some()
+    }
+
+    /// The exact box of the body ([`more::exact_box`]), measured once and shared by the snapshots
+    /// of this geometry. A modelled thread looks at the box of every body of the model, in every
+    /// state it is looked up in, and a design with a thread for each screw asks for them all many
+    /// times over; a body that replaced this one's is measured on its own.
+    pub(crate) fn exact_box(&self) -> Option<solidcraft_geom::Aabb3> {
+        let (body, measured) = self.exact.get_or_init(|| (self.body.clone(), more::exact_box(&self.body)));
+        if body.same(&self.body) { *measured } else { more::exact_box(&self.body) }
     }
 
     /// The body's edges as polylines with a chord of a thousandth of its size (at least 1 µm),
@@ -7680,6 +7697,11 @@ impl Feature {
                         target_bodies.iter().map(|n| st.bodies.iter().position(|b| b.name == n.as_ref())).collect::<Option<_>>()?;
                     read.sort_unstable();
                     read.dedup();
+                    // A modelled thread names its faces from the bodies standing in its box; a
+                    // cosmetic one makes no body.
+                    if matches!(self.kind, FeatureKind::Thread { modeled: true, .. }) {
+                        read = with_overlapping_bodies(st, read, |prev| thread_naming_box(self, prev))?;
+                    }
                     return bodies(read);
                 }
                 if !no_face_names(self) {
@@ -8195,26 +8217,75 @@ fn local_geometric_naming(f: &Feature) -> bool {
 fn naming_bounds(f: &Feature, before_body: Option<&ModelBody>, after: &ModelBody) -> Option<solidcraft_geom::Aabb3> {
     if matches!(f.kind, FeatureKind::Thread { .. })
         && let Some(prev) = before_body
-        && let Some(bb) = more::exact_box(&prev.body)
+        && let Some(bb) = thread_naming_box(f, prev)
     {
-        // A shaft takes a thread whose span (its root to its major radius) it lies in, or the size of
-        // the series whose major diameter is nearest it (the thread service's rule), so a modelled
-        // one grows by at most the named thread's depth, or by half the step to the next size: under
-        // a tenth of the shaft's diameter, which the body's box is at least as long as.
-        let resized = matches!(f.kind, FeatureKind::Thread { modeled: true, face_as_drawn: false, .. });
-        let depth = match &f.kind {
-            FeatureKind::Thread { designation: Some(d), .. } => {
-                crate::read_thread(d).ok().and_then(|t| t.span(false).ok()).map_or(0.0, |(root, major)| (major - root).max(0.0))
-            }
-            _ => 0.0,
-        };
-        let grown = if resized { (0.1 * bb.diagonal().max(0.0)).max(depth) } else { 0.0 };
-        let tol = (prev.body.size().max(1e-6) * 1e-4).max(1e-6) + 1.0 + grown;
-        return Some(bb.inflated(tol));
+        return Some(bb);
     }
     let bb = more::exact_box(&after.body)?;
     let tol = (after.body.size().max(1e-6) * 1e-4).max(1e-6) + 1e-3;
     Some(bb.inflated(tol))
+}
+
+/// The box [`naming_bounds`] gives a Thread on the body `prev` (as it is before the thread): the
+/// body's exact box grown as far as the thread may build it up. `None` when the body has none.
+fn thread_naming_box(f: &Feature, prev: &ModelBody) -> Option<solidcraft_geom::Aabb3> {
+    let bb = prev.exact_box()?;
+    // A shaft takes a thread whose span (its root to its major radius) it lies in, or the size of
+    // the series whose major diameter is nearest it (the thread service's rule), so a modelled
+    // one grows by at most the named thread's depth, or by half the step to the next size: under
+    // a tenth of the shaft's diameter, which the body's box is at least as long as.
+    let resized = matches!(f.kind, FeatureKind::Thread { modeled: true, face_as_drawn: false, .. });
+    let depth = match &f.kind {
+        FeatureKind::Thread { designation: Some(d), .. } if resized => thread_depth(d),
+        _ => 0.0,
+    };
+    let grown = if resized { (0.1 * bb.diagonal().max(0.0)).max(depth) } else { 0.0 };
+    let tol = (prev.body.size().max(1e-6) * 1e-4).max(1e-6) + 1.0 + grown;
+    Some(bb.inflated(tol))
+}
+
+/// The depth of the named thread (its root to its major radius), 0 when it has none. Worked out
+/// once a designation: the box above is asked for every thread on every look-up of its cache.
+fn thread_depth(designation: &str) -> f64 {
+    static DEPTHS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, f64>>> = std::sync::OnceLock::new();
+    let depths = DEPTHS.get_or_init(Default::default);
+    if let Some(&known) = depths.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(designation) {
+        return known;
+    }
+    let depth = crate::read_thread(designation).ok().and_then(|t| t.span(false).ok()).map_or(0.0, |(root, major)| (major - root).max(0.0));
+    depths.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(designation.to_owned(), depth);
+    depth
+}
+
+/// `read` (body indices of `st`) and every other non-mesh body whose box meets the box `naming_box`
+/// gives one of them: the bodies a feature's geometric face naming looks at
+/// ([`local_geometric_naming`]). Reading them keeps the feature's result known by the bodies it
+/// read: left unread, a body standing in the thread's box (the plate a screw stands in) kept the
+/// change from being kept at all ([`ModelState::change_from`]), and the feature was built again
+/// after any change before it, of any body. `None` when a box can't be told.
+fn with_overlapping_bodies(
+    st: &ModelState,
+    mut read: Vec<usize>,
+    naming_box: impl Fn(&ModelBody) -> Option<solidcraft_geom::Aabb3>,
+) -> Option<Vec<usize>> {
+    let boxes = read.iter().map(|&i| st.bodies.get(i).and_then(&naming_box)).collect::<Option<Vec<_>>>()?;
+    let target_count = read.len();
+    for (j, b) in st.bodies.iter().enumerate() {
+        if b.body.is_mesh() || read[..target_count].contains(&j) {
+            continue;
+        }
+        // The same test as [`unread_bodies_clear`]: a body without a box is taken as overlapping.
+        let near = match b.exact_box() {
+            Some(bx) => boxes.iter().any(|bb| !more::boxes_apart(&Some(*bb), &Some(bx))),
+            None => true,
+        };
+        if near {
+            read.push(j);
+        }
+    }
+    read.sort_unstable();
+    read.dedup();
+    Some(read)
 }
 
 /// Whether every unread non-mesh body in `bodies` is strictly outside every box in `clear_of`.
@@ -13591,6 +13662,16 @@ pub(crate) fn point(vals: &BTreeMap<String, Value>, p: &crate::PointExpr) -> Res
     let [x, y, z] = p;
     let v = Vec3::new(val(vals, x, Kind::Length)?, val(vals, y, Kind::Length)?, val(vals, z, Kind::Length)?);
     if [v.x, v.y, v.z].iter().all(|c| c.is_finite() && c.abs() < 1e9) { Ok(v) } else { Err(DocError::Invalid("the position is out of range".into())) }
+}
+
+/// A Split Face's saved sweep direction as its unit vector, so its length never matters: none
+/// when it is omitted (the face's normal is used), refused when it has no direction (zero, or not
+/// finite) instead of falling back to the normal.
+fn split_face_direction(direction: &Option<crate::Dir>) -> Result<Option<Vec3>> {
+    let Some(d) = direction else { return Ok(None) };
+    crate::unit_direction(d.0)
+        .map(Some)
+        .ok_or_else(|| DocError::Invalid("Split Face: the direction is zero: give it a direction [x, y, z] that isn't [0, 0, 0]".into()))
 }
 
 /// A primitive's axis (#18822) or a hole's direction: its components evaluated as unitless
@@ -34512,7 +34593,8 @@ fn eval_feature_kind(
                         let ss = path_with_frame(ss, &crate::mat_mul(&inverse, &doc.component_transform(owner)), &inverse)?;
                         let along = crate::mat_mul(&inverse, &doc.component_transform(f.component));
                         let picked_wires = split_wires(&ss, wires)?;
-                        kernel::curves3d_tool(&mb.body, &picked, picked_wires, direction.map(|d| crate::apply_vector(&along, d.0)))?
+                        let unit = split_face_direction(direction)?;
+                        kernel::curves3d_tool(&mb.body, &picked, picked_wires, unit.map(|d| crate::apply_vector(&along, d)))?
                     }
                     (None, Some(sid)) => {
                         let ss = require_sketch(doc, st, sid.0, "sketch")?;
@@ -34540,7 +34622,9 @@ fn eval_feature_kind(
                         if curves.is_empty() {
                             return Err(DocError::Invalid(format!("sketch `{}` has no curves to split with", ss.name)));
                         }
-                        kernel::SplitTool::Curves { plane: ss.plane, curves, along: direction.map(|d| crate::apply_vector(&along, d.0)) }
+                        // The direction as its unit vector, as for 3D curves above.
+                        let unit = split_face_direction(direction)?;
+                        kernel::SplitTool::Curves { plane: ss.plane, curves, along: unit.map(|d| crate::apply_vector(&along, d)) }
                     }
                     (None, None) => {
                         let framed = if face_bodies.is_empty() {
