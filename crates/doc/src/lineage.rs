@@ -1623,8 +1623,12 @@ fn order_legacy_family(bodies: &mut [crate::ModelBody], members: &[usize], doc: 
 /// they are. A feature saved before then (`Feature::least_face_piece_order`), or one that split
 /// a body it made itself, orders its pieces by their least face name alone, as builds before
 /// then did.
+/// A join that kept touching pieces apart (`split_off`: the names of the pieces it split off,
+/// #27102) is the exception: of the pieces that hold faces of the body, those the join's own
+/// material went into come first, so the body's name stays with what it joined and a piece it
+/// only touches is the one split off.
 /// `origin` is the feature that made them, for naming their faces.
-pub(crate) fn order_lumps(bodies: &mut [crate::ModelBody], origin: &Arc<crate::naming::NamingOrigin>) {
+pub(crate) fn order_lumps(bodies: &mut [crate::ModelBody], origin: &Arc<crate::naming::NamingOrigin>, split_off: &[String]) {
     let mut families: Vec<(*const Operand, Vec<usize>)> = Vec::new();
     for (i, b) in bodies.iter().enumerate() {
         let Made::Traced(l) = &b.made else { continue };
@@ -1651,8 +1655,12 @@ pub(crate) fn order_lumps(bodies: &mut [crate::ModelBody], origin: &Arc<crate::n
         // The faces the body had before the feature, by stem (`None`: order by the least face
         // name alone).
         let had = if origin.feature.least_face_piece_order { None } else { faces_before(bodies, &members, &origin.before) };
-        let key = |b: &crate::ModelBody| piece_key(b, origin, had.as_ref());
-        let keys: Option<Vec<(PieceKey, usize)>> = members.iter().map(|i| bodies.get(*i).and_then(key).map(|k| (k, *i))).collect();
+        let touching = members.iter().any(|i| bodies.get(*i).is_some_and(|b| split_off.contains(&b.name)));
+        // `(holds none of the body's faces, left as it was, least made name, least name)`.
+        let key =
+            |b: &crate::ModelBody| piece_key(b, origin, had.as_ref()).map(|(none, made, least)| (none, touching && made.is_none(), made, least));
+        let keys: Option<Vec<((bool, bool, Option<String>, String), usize)>> =
+            members.iter().map(|i| bodies.get(*i).and_then(key).map(|k| (k, *i))).collect();
         let Some(mut keys) = keys else { continue };
         keys.sort();
         // A name moves with the feature it belongs to: in a cut's family the first name is the

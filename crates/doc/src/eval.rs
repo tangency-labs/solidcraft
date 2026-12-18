@@ -2363,7 +2363,8 @@ impl ModelState {
         // order their pieces by face names or, in older designs, the saved shell order.
         if !matches!(f.kind, FeatureKind::Split { keep_name_at: Some(_), .. }) {
             if !f.shell_piece_order {
-                crate::lineage::order_lumps(&mut self.bodies, &origin);
+                let split_off = self.split_off.get(&feature).cloned().unwrap_or_default();
+                crate::lineage::order_lumps(&mut self.bodies, &origin, &split_off);
             } else {
                 crate::lineage::order_legacy_lumps(&mut self.bodies, before, doc, f);
             }

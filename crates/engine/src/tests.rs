@@ -1285,6 +1285,23 @@ fn join_touching_along_an_edge_keeps_a_separate_body() {
     assert_eq!(s.model.state().bodies.len(), 2);
 }
 
+/// A join that keeps a touching piece apart keeps the body's name on what it joined (#27102). The
+/// body is a box and a second box apart from it; the tool joins the second and touches the first
+/// only along an edge. The first box, left as it was, is the piece split off: `Part` is the
+/// second box with the tool, 1000 + 750 less the 150 inside it, and `Part (1)` the first box.
+#[test]
+fn join_keeping_a_touching_piece_apart_keeps_the_name_on_what_it_joined() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30, 0, 10], "body_name": "Part"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "operation": "join"}));
+    let r = run(&mut s, "solid.box", json!({"length": 25, "width": 6, "height": 5, "corner": [5, 2, 5], "operation": "join"}));
+    assert_eq!(r["notice"]["contact"], "along_edge", "{r}");
+    assert_eq!(s.model.state().bodies.len(), 2, "{r}");
+    let volume_of = |s: &mut Session, name: &str| run(s, "inspect.measure", json!({"bodies": [name]}))["total"]["volume_mm3"].as_f64().unwrap();
+    assert!(rel(volume_of(&mut s, "Part"), 1600.0) < 1e-6, "{}", volume_of(&mut s, "Part"));
+    assert!(rel(volume_of(&mut s, "Part (1)"), 1000.0) < 1e-6, "{}", volume_of(&mut s, "Part (1)"));
+}
+
 /// A 1 mm floor extruded into a through hole, from the sketch the plate was extruded from: the
 /// disc's wall lies on the hole's and its foot in the plate's bottom face. A wedge extruded
 /// sideways on top keeps the plate from being a prism along Z (the 2D route would take it
