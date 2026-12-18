@@ -792,9 +792,11 @@ fn how_far_a_loop_lies_off_a_plane_is_the_curves_not_its_control_points() {
         axis: Vec3::new(0.0, 0.0, 1.0),
         angle: TAU,
     };
-    assert_eq!(
-        farthest_off(&[flat, line([0.0, 0.0, 0.0], [3.0, 4.0, 0.0])], &xy, 1e-5),
-        Some(0.0)
+    // Its rounding only (γ(172) of 5 for the circle's conics), counted.
+    let flat_off = farthest_off(&[flat, line([0.0, 0.0, 0.0], [3.0, 4.0, 0.0])], &xy, 1e-5);
+    assert!(
+        flat_off.is_some_and(|o| (0.0..1e-12).contains(&o)),
+        "{flat_off:?}"
     );
 }
 
@@ -819,6 +821,20 @@ fn a_curve_a_hair_within_the_limit_is_within_it() {
     let off = farthest_off(&[rising(1.0)], &xy(), 1e-5).unwrap();
     assert!(off <= 1e-5 && off >= top * (1.0 - 1e-12), "{off}");
     let off = farthest_off(&[rising(1.0001)], &xy(), 1e-5).unwrap();
+    assert!(off > 1e-5, "{off}");
+}
+
+/// The answer counts its rounding (from the review of #33026): a line from (0, 0, z) to
+/// (10, 0, z) has rounding γ(92) · 10 ≈ 1.02e-13 here; at z = 1e-5 − 1e-12, within the limit
+/// by more than that, it is within (z plus its rounding), and at z = 1e-5 − 1e-14, within by
+/// less, it can't be told from past and counts as past.
+#[test]
+fn how_far_a_curve_lies_off_counts_its_rounding() {
+    let at = |z: f64| farthest_off(&[line([0.0, 0.0, z], [10.0, 0.0, z])], &xy(), 1e-5).unwrap();
+    let z = 1e-5 - 1e-12;
+    let off = at(z);
+    assert!(off <= 1e-5 && off > z && off - z < 2e-13, "{off}");
+    let off = at(1e-5 - 1e-14);
     assert!(off > 1e-5, "{off}");
 }
 
