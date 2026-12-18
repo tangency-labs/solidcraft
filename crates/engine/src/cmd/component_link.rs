@@ -4415,12 +4415,15 @@ pub(super) fn settle_old_links(s: &mut Session) {
 /// properties the component lacks. Free properties are only added: a value set in this design
 /// stays, and one the design no longer has is kept. Session::execute makes this part of the
 /// command's undo step.
-fn inherit_metadata(s: &mut Session, component: u64, source: &solidcraft_doc::Metadata) -> (bool, Vec<String>) {
+///
+/// Returns whether anything changed, whether the design's named points moved (expressions here
+/// read them, so the design is evaluated again before its warnings are gathered), and the warnings.
+fn inherit_metadata(s: &mut Session, component: u64, source: &solidcraft_doc::Metadata) -> (bool, bool, Vec<String>) {
     let (source, points) = take_points(source);
     let (moved, mut warnings) = inherit_points(s, component, points);
     let (changed, more) = inherit_properties_metadata(s, component, &source);
     warnings.extend(more);
-    (changed || moved, warnings)
+    (changed || moved, moved, warnings)
 }
 
 /// Keep the linked design's named points on the link of `component` (#34665): whether they
@@ -4508,6 +4511,9 @@ const POINTS_KEY: &str = "design.points";
 /// Add the evaluated design `part`'s named points and datums (`mount`, and those of the designs it
 /// links, `sub::mount`) to its `metadata`, each as `[x, y, z]` in mm in its part's frame.
 fn put_points(metadata: &mut solidcraft_doc::Metadata, part: &Session) {
+    // Only the evaluation says where the points are: an entry the design's own saved metadata
+    // has under the key is never taken for them.
+    metadata.0.remove(POINTS_KEY);
     let live = part.model.state().driven_params();
     let mut points = serde_json::Map::new();
     for p in part.doc.published_points() {
@@ -5447,8 +5453,11 @@ fn apply_evaluated_link(
     if images_changed {
         *ctx.needs_first_refresh = true;
     }
-    let (took, kept_metadata) = inherit_metadata(ctx.s, comp, &eval.metadata);
+    let (took, points_moved, kept_metadata) = inherit_metadata(ctx.s, comp, &eval.metadata);
     ctx.link_warnings[slot].extend(kept_metadata);
+    if points_moved {
+        *ctx.needs_first_refresh = true;
+    }
     let mesh_changed = set_link_meshes(ctx.s, comp, link, &cname, &file.display().to_string(), eval.meshes)?;
     if mesh_changed {
         *ctx.needs_first_refresh = true;
@@ -5994,10 +6003,10 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
                         }
                     }
                     link_warnings[slot].extend(known);
-                    let (took, kept) = inherit_metadata(s, comp, &metadata);
+                    let (took, points_moved, kept) = inherit_metadata(s, comp, &metadata);
                     link_warnings[slot].extend(kept);
                     let threads_changed = apply_link_threads(s, link.feature, &properties);
-                    if threads_changed {
+                    if threads_changed || points_moved {
                         needs_first_refresh = true;
                     }
                     post_entries.push(PostRefreshEntry::Inherit { comp, cname, properties, changed: took || threads_changed });
@@ -6100,10 +6109,10 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
                     link_warnings[slot].extend(known);
                     // Another component or session may have evaluated this source first. Its
                     // cached geometry says nothing about this link's inherited properties.
-                    let (took, kept) = inherit_metadata(s, comp, &metadata);
+                    let (took, points_moved, kept) = inherit_metadata(s, comp, &metadata);
                     link_warnings[slot].extend(kept);
                     let threads_changed = apply_link_threads(s, link.feature, &properties);
-                    if threads_changed {
+                    if threads_changed || points_moved {
                         needs_first_refresh = true;
                     }
                     post_entries.push(PostRefreshEntry::Inherit { comp, cname, properties, changed: took || threads_changed });
@@ -8287,7 +8296,7 @@ fn take_design(
         Some(slots) => hide_hidden_source_placements(s, comp, link.feature, &properties, &[], Some(slots)),
         None => {}
     }
-    let (_, kept_metadata) = inherit_metadata(s, comp, &metadata);
+    let (_, _, kept_metadata) = inherit_metadata(s, comp, &metadata);
     warnings.extend(kept_metadata);
     s.refresh();
     // A face the new design names otherwise (its feature made again, a STEP imported again) is

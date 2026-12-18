@@ -23,6 +23,18 @@ impl crate::Document {
     }
 }
 
+/// The names the sketch's expressions of numbers (its texts' and its points', [`Sketch::text_exprs`])
+/// read from the design: parameters and the coordinates of named points (`mount.x`, #34665). A
+/// coordinate of the sketch's own point by its id (`p3.x`) is the sketch's business and is left
+/// out, even where a named point or datum of the design has that name.
+pub(crate) fn design_references(sk: &Sketch) -> Vec<String> {
+    sk.text_exprs()
+        .into_iter()
+        .flat_map(|(_, e)| expr::references(e))
+        .filter(|r| expr::split_coordinate(r).is_none_or(|(point, _)| sk.resolve_point(point).is_none()))
+        .collect()
+}
+
 /// The points whose coordinates the expressions of the point at `index` read.
 pub(crate) fn reads(sk: &Sketch, index: usize) -> Vec<String> {
     let Some(exprs) = sk.points.get(index).and_then(|p| p.exprs.as_deref()) else { return Vec::new() };

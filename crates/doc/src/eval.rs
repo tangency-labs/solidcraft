@@ -4191,10 +4191,10 @@ fn param_names(f: &Feature) -> Vec<String> {
     if let FeatureKind::Sketch { sketch, .. } = &f.kind {
         names.extend(sketch.dimension_params().into_iter().cloned());
         names.extend(sketch.patterns.iter().flat_map(|p| p.expressions.values()).flat_map(|e| expr::references(e)));
-        names.extend(sketch.text_exprs().into_iter().flat_map(|(_, e)| expr::references(e)));
+
         names.extend(sketch.text_word_exprs().into_iter().flat_map(|e| crate::text_params::references(e)));
-        // A point placed by expressions reads parameters and named points' coordinates (#34665).
-        names.extend(sketch.points.iter().filter_map(|p| p.exprs.as_deref()).flat_map(|e| e.x.iter().chain(&e.y)).flat_map(|e| expr::references(e)));
+        // Its texts and points placed by expressions read parameters and named points' coordinates (#34665).
+        names.extend(crate::point_expr::design_references(sketch));
     }
     if let FeatureKind::CapturePosition { joints, .. } = &f.kind {
         names.extend(joints.iter().flat_map(|cj| cj.exprs.iter().flatten()).flat_map(|e| expr::references(e)));
@@ -5481,9 +5481,16 @@ fn driven_tables(doc: &Document, feature_index: usize, st: &ModelState, driven_m
         } else if let Some(&v) = solved.get(&d.name) {
             available.insert(d.name.clone(), v);
         } else if d.kept
+            && d.active
             && let Some(v) = d.value
         {
             available.insert(d.name.clone(), v);
+        } else if d.kept && !d.active {
+            // A suppressed link's points are not there to read, as Parameters says (#34665).
+            unavailable.insert(
+                d.name.clone(),
+                format!("{what} (from `{}`) is unavailable because `{}` is suppressed or rolled back", d.feature_name, d.feature_name),
+            );
         } else {
             unavailable
                 .insert(d.name.clone(), format!("{what} (from `{}`) is unavailable because `{}` was not evaluated", d.feature_name, d.feature_name));

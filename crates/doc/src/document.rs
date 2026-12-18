@@ -9078,6 +9078,10 @@ impl Document {
     fn name_clash_where(&self, kind: &FeatureKind, name: &str, component: Option<u64>) -> bool {
         let is_plane = matches!(kind, FeatureKind::ConstructionPlane { .. });
         let is_sketch = matches!(kind, FeatureKind::Sketch { .. });
+        // A construction point's coordinates are read by its name anywhere in the design (#34665).
+        if matches!(kind, FeatureKind::ConstructionPoint { .. }) && self.construction_point_name_clash(name, None).is_some() {
+            return true;
+        }
         self.features.iter().filter(|f| component.is_none_or(|c| f.component == c)).any(|f| {
             let other_sketch = matches!(f.kind, FeatureKind::Sketch { .. });
             let other_plane = matches!(f.kind, FeatureKind::ConstructionPlane { .. });
@@ -9196,6 +9200,11 @@ impl Document {
             Some(n) if !n.trim().is_empty() => n.trim().to_string(),
             _ => self.unique_name(kind.base_name()),
         };
+        if matches!(kind, FeatureKind::ConstructionPoint { .. })
+            && let Some(why) = self.construction_point_name_clash(&name, None)
+        {
+            return Err(DocError::Invalid(why));
+        }
         if self.name_clash(&kind, &name, component) {
             return Err(DocError::Invalid(format!("another feature is called `{name}`")));
         }
@@ -9502,13 +9511,11 @@ impl Document {
             }
             if let FeatureKind::Sketch { sketch, .. } = &f.kind {
                 used.extend(sketch.dimension_params().into_iter().cloned());
-                used.extend(sketch.text_exprs().into_iter().flat_map(|(_, e)| expr::references(e)));
+
                 // The words of a text read parameters in their own syntax (`'Size ' + number(w)`).
                 used.extend(sketch.text_word_exprs().into_iter().flat_map(|e| crate::text_params::references(e)));
-                // A point placed by expressions (`["mount.x", 0]`, #34665).
-                used.extend(
-                    sketch.points.iter().filter_map(|p| p.exprs.as_deref()).flat_map(|e| e.x.iter().chain(&e.y)).flat_map(|e| expr::references(e)),
-                );
+                // Its texts and its points placed by expressions (`["mount.x", 0]`, #34665).
+                used.extend(crate::point_expr::design_references(sketch));
             }
             if let FeatureKind::CapturePosition { joints, .. } = &f.kind {
                 used.extend(joints.iter().flat_map(|cj| cj.exprs.iter().flatten()).flat_map(|e| expr::references(e)));
@@ -9612,9 +9619,10 @@ impl Document {
                 })
             }
         }
-        let (_, errors) = next.param_values();
-        // A named point's coordinate that only an evaluation places is no error yet (#34665).
-        if let Some(e) = errors.get(name).filter(|e| !e.ends_with(crate::datum_coords::KNOWN_ONCE_EVALUATED)) {
+        // A named point's coordinate that only an evaluation places is no error yet; the rest of
+        // the expression is still checked (#34665).
+        let (_, errors) = next.param_values_provisional();
+        if let Some(e) = errors.get(name) {
             return Err(DocError::Expr(e.clone()));
         }
         next.check_driven_timeline()?;

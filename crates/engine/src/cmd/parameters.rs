@@ -250,6 +250,12 @@ fn pending_joint_base_users(s: &Session, name: &str) -> Vec<solidcraft_doc::Para
     out
 }
 
+/// [`check_pending_move_delete`] for each coordinate of the named point `point` (#34665): a
+/// rename or an unnaming would leave what is pending reading nothing.
+pub(super) fn check_pending_point_reads(s: &Session, point: &str, cmd: &str) -> Result<()> {
+    expr::coordinate_names(point).iter().try_for_each(|n| check_pending_move_delete(s, n, cmd))
+}
+
 fn check_pending_move_delete(s: &Session, name: &str, cmd: &str) -> Result<()> {
     let mut users = pending_move_users(s, name);
     users.extend(pending_joint_base_users(s, name));
@@ -798,7 +804,12 @@ fn name_point(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => return Err(bad(cmd, "`name` must be text, or null to take the name away")),
     };
     let sk = sketch_store::read(&s.doc, sketch)?;
-    let id = sk.point_by_ref(&point).map(|q| q.id.clone()).ok_or_else(|| bad(cmd, format!("the sketch has no point `{point}`")))?;
+    let (id, old) =
+        sk.point_by_ref(&point).map(|q| (q.id.clone(), q.name.clone())).ok_or_else(|| bad(cmd, format!("the sketch has no point `{point}`")))?;
+    // A captured joint's position not yet kept may read the old name: it would come back reading nothing.
+    if let Some(old) = old.filter(|o| name.as_deref() != Some(o.as_str())) {
+        check_pending_point_reads(s, &old, cmd)?;
+    }
     s.doc_mut().set_point_name(sketch, &id, name.as_deref()).map_err(|e| bad(cmd, e.to_string()))?;
     let reads = name.as_deref().map(|n| expr::coordinate_names(n).to_vec()).unwrap_or_default();
     reply(cmd, ParamPointNamed { sketch, point: id, name, reads, param_warnings: Vec::new() })

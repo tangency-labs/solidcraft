@@ -865,6 +865,13 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
     if s.doc.feature(id).is_some_and(|f| matches!(f.kind, FeatureKind::ConstructionPlane { .. })) {
         super::features::check_plane_name(name, cmd)?;
     }
+    // A construction point's name can publish its coordinates (`mount.x`, #34665).
+    if let Some(why) = s.doc.construction_point_rename_problem(id, name) {
+        return Err(bad(cmd, why));
+    }
+    if name != old && s.doc.feature(id).is_some_and(|f| matches!(f.kind, FeatureKind::ConstructionPoint { .. })) {
+        super::parameters::check_pending_point_reads(s, &old, cmd)?;
+    }
     if name == old {
         return reply(cmd, TimelineRenameResult { feature: id, name: name.to_string(), param_warnings: Vec::new() });
     }

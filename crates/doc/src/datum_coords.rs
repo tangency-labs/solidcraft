@@ -103,7 +103,7 @@ impl Document {
                     _ => return None,
                 };
                 let at = sketch.point_by_ref(p.point_id.as_deref()?)?.pos;
-                Some(plane.origin + plane.x * at.x + plane.y * at.y)
+                Some(cad_geom::sketch::plane_to_world(&plane, at))
             }
             FeatureKind::ConstructionPoint { def: crate::construct::PointDef::At { point: crate::construct::GeoRef::Point { p } } } => Some(*p),
             _ => None,
@@ -141,6 +141,43 @@ impl Document {
         None
     }
 
+    /// Why the named point `old` can't lose its name: expressions read its coordinates, and
+    /// would be left reading nothing. A name stays until they read another.
+    fn point_read_problem(&self, old: &str) -> Option<String> {
+        let used = self.referenced_names();
+        let read: Vec<String> = expr::coordinate_names(old).into_iter().filter(|n| used.contains(n)).collect();
+        if read.is_empty() {
+            return None;
+        }
+        let list = read.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
+        Some(format!("point `{old}` is read as {list}: change the expressions that read it before renaming it or taking its name away"))
+    }
+
+    /// Why the construction point `feature` can't be renamed to `new` (#34665): its present name
+    /// publishes coordinates that expressions read, or `new` would publish coordinates under a
+    /// name another named point or datum has. `None` for any other feature.
+    pub fn construction_point_rename_problem(&self, feature: u64, new: &str) -> Option<String> {
+        let f = self.feature(feature)?;
+        if !matches!(f.kind, FeatureKind::ConstructionPoint { .. }) || f.name == new {
+            return None;
+        }
+        if publishes(&f.name)
+            && let Some(why) = self.point_read_problem(&f.name)
+        {
+            return Some(why);
+        }
+        self.construction_point_name_clash(new, Some(feature))
+    }
+
+    /// Why a construction point called `name` would make its coordinates ambiguous: another named
+    /// point or datum (`except` aside) publishes coordinates by that name. Only a name that
+    /// publishes ([`publishes`]) can clash.
+    pub fn construction_point_name_clash(&self, name: &str, except: Option<u64>) -> Option<String> {
+        let taken =
+            publishes(name) && self.published_points().iter().any(|p| p.name == name && !(p.point_id.is_none() && Some(p.feature_id) == except));
+        taken.then(|| format!("there is already a point or datum named `{name}`, whose coordinates expressions read as `{name}.x`"))
+    }
+
     /// Give the point `point` (an id such as `p3` or `l1.end`) of the sketch `sketch_id` a name
     /// its coordinates are read by (`mount.x`), or take its name away (`None`).
     pub fn set_point_name(&mut self, sketch_id: u64, point: &str, name: Option<&str>) -> Result<()> {
@@ -156,19 +193,11 @@ impl Document {
         {
             return Err(DocError::Invalid(why));
         }
-        // A name expressions read stays until they read another: they would be left reading nothing.
         if let Some(old) = sk.points.get(index).and_then(|p| p.name.clone())
             && name != Some(old.as_str())
+            && let Some(why) = self.point_read_problem(&old)
         {
-            let reads = expr::coordinate_names(&old);
-            let used = self.referenced_names();
-            let read: Vec<&String> = reads.iter().filter(|n| used.contains(*n)).collect();
-            if !read.is_empty() {
-                let list = read.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
-                return Err(DocError::Invalid(format!(
-                    "point `{old}` is read as {list}: change the expressions that read it before renaming it or taking its name away"
-                )));
-            }
+            return Err(DocError::Invalid(why));
         }
         let mut next = self.clone();
         if let Some(p) = next.sketch_mut(sketch_id)?.points.get_mut(index) {
@@ -233,7 +262,7 @@ pub(crate) fn coordinates(st: &ModelState) -> BTreeMap<String, Value> {
     for ss in &st.sketches {
         for (i, name) in ss.sketch.named_points() {
             let Some(at) = ss.sketch.points.get(i).map(|p| p.pos) else { continue };
-            put(name, ss.plane.origin + ss.plane.x * at.x + ss.plane.y * at.y);
+            put(name, cad_geom::sketch::plane_to_world(&ss.plane, at));
         }
     }
     for c in &st.construct {

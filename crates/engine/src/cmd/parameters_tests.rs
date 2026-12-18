@@ -2501,6 +2501,11 @@ fn named_points_drive_later_features_and_follow_the_geometry() {
     // A name is unique, and the sketch's own dimensions cannot read its own named point.
     let e = err(&mut s, "parameters.name_point", json!({"sketch": sketch, "point": rect["corners"]["top_left"], "name": "corner"}));
     assert!(e.contains("already a point or datum named `corner`"), "{e}");
+    let e = err(&mut s, "construct.point.vertex", json!({"point": {"vertex": [0, 0, 10]}, "name": "corner"}));
+    assert!(e.contains("already a point or datum named `corner`"), "{e}");
+    // A construction point that expressions read keeps its name until they read another.
+    let e = err(&mut s, "timeline.rename", json!({"feature": "top", "name": "lid"}));
+    assert!(e.contains("`top.z`"), "{e}");
     run(&mut s, "sketch.edit", json!({"sketch": "Outline"}));
     let own = s
         .execute("sketch.circle.center", &json!({"center": [10, 10], "radius": "corner.y / 6"}))
