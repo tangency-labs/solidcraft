@@ -719,6 +719,9 @@ fn the_profiles_schema_matches_the_contract() {
         json!({"offset_boundaries": []}),
         json!({"offset_boundaries": ["a", "a"]}),
         json!({"type": "offset_boundaries", "associations": ["a", "b"]}),
+        json!({"type": "drawn_material"}),
+        json!({"type": "drawn_material", "loops": []}),
+        json!({"type": "drawn_material", "offset_boundaries": ["a"]}),
         json!({"type": "something"}),
         serde_json::from_str("18446744073709551616").unwrap_or_default(),
         // The helper's precedence: all items with `point` are points; `curves` before `loops`;
@@ -870,8 +873,8 @@ fn face_and_edge_refs_match_the_pick_readers() {
     assert_eq!(parse::<FaceRef>(json!({"point": [1, 2, 3]})), Some(FaceRef::Point(cad_values::Vec3::new(1.0, 2.0, 3.0))));
 }
 
-/// The pick lists take 1 to 1000 picks, as `face_points` and `edge_points` do, and so do their
-/// schemas.
+/// The pick lists take 1 to 4096 faces ([`crate::schema::MAX_FACE_PICKS`], #28161) and 1 to
+/// 1000 edges, as `face_points` and `edge_points` do, and so do their schemas.
 #[test]
 fn pick_lists_match_the_list_readers() {
     let faces = input_schema_for::<FaceRefs>();
@@ -884,7 +887,6 @@ fn pick_lists_match_the_list_readers() {
         (json!(vec![point.clone(); 1000]), true),
         (json!([point, {"point": [4, 5, 6]}]), true),
         (json!([]), false),
-        (json!(vec![point.clone(); 1001]), false),
         (json!([point, [1, 2]]), false),
         (json!(point), false),
         (json!(null), false),
@@ -895,6 +897,17 @@ fn pick_lists_match_the_list_readers() {
         assert_eq!(parse::<EdgeRefs>(v.clone()).is_some(), accepted, "{v}");
         assert_eq!(conforms(edges, edges, &v), accepted, "edges {v}");
     }
+    // The limits differ: the first list longer than each one is refused, and the longest is taken.
+    let face_limit = crate::schema::MAX_FACE_PICKS;
+    for (n, face, edge) in [(1001, true, false), (face_limit, true, false), (face_limit + 1, false, false)] {
+        let v = json!(vec![point.clone(); n]);
+        assert_eq!(parse::<FaceRefs>(v.clone()).is_some(), face, "{n} faces");
+        assert_eq!(conforms(faces, faces, &v), face, "{n} faces in the schema");
+        assert_eq!(parse::<EdgeRefs>(v.clone()).is_some(), edge, "{n} edges");
+        assert_eq!(conforms(edges, edges, &v), edge, "{n} edges in the schema");
+    }
+    assert_eq!(faces["maxItems"], face_limit);
+    assert_eq!(edges["maxItems"], 1000);
     // Names are faces, not edges; `{body, index}` is an edge, not a face.
     let mixed = json!(["F1", {"body": "A", "index": 0}]);
     assert!(parse::<FaceRefs>(json!(["F1"])).is_some() && parse::<EdgeRefs>(json!(["F1"])).is_none());
@@ -982,7 +995,7 @@ fn feature_common_errors_keep_their_place() {
             "list[1].participants",
             "`list[1].participants` must be a name or a list of names",
         ),
-        (json!({"options": probe, "list": [{"radius": 1, "faces": []}]}), "list[0].faces", "select 1…1000 faces"),
+        (json!({"options": probe, "list": [{"radius": 1, "faces": []}]}), "list[0].faces", "select 1…4096 faces, not 0"),
     ] {
         let issues = c.check(&p);
         assert_eq!(messages(&issues), vec![message], "{p}");

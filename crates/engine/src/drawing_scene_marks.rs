@@ -437,7 +437,7 @@ pub(super) fn bolt_circle_group(id: u64, centre: Vec2, radius: f64, line_group: 
     Group { object: id, kind: ObjectKind::CentreMark, items }
 }
 
-fn stroke(line: cad_values::Seg2, line_group: LineGroup, iso: bool) -> Item {
+pub(super) fn stroke(line: cad_values::Seg2, line_group: LineGroup, iso: bool) -> Item {
     let (a, b) = (line.start(), line.end());
     let length = solidcraft_feature_drawing::ops::paper_gaps::straight_length([a.x, a.y], [b.x, b.y]);
     let d = LineKind::Centre.width_mm(line_group);
@@ -452,11 +452,7 @@ fn chain(length: f64, group: LineGroup, iso: bool) -> Dashes {
     let width_mm = LineKind::Centre.width_mm(group);
     let long = 20.0 * width_mm;
     let lengths_mm = vec![long, 3.0 * width_mm, width_mm, 3.0 * width_mm];
-    let period: f64 = lengths_mm.iter().sum();
-    let phase_mm = (long / 2.0 - length / 2.0).rem_euclid(period);
-    // rem_euclid can round up to the period itself, which a pattern's phase never reaches.
-    let phase_mm = if phase_mm < period { phase_mm } else { 0.0 };
-    Dashes { lengths_mm, phase_mm }
+    drawing_view::centred_dashes(lengths_mm, length)
 }
 
 /// Apply the same sheet obstacles to manual and automatic centre strokes at assembly time.

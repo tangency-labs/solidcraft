@@ -115,6 +115,7 @@ pub mod mid_sheet;
 pub mod morph;
 pub mod network;
 pub mod offset;
+pub mod offset_wall;
 pub mod order;
 pub mod ordered_solve;
 pub mod outline;
@@ -130,6 +131,8 @@ pub mod provenance;
 pub mod pull_side;
 pub mod query;
 pub mod rational_rim;
+/// The log of the construction paths each blend tries (feature `attempts`; off, nothing).
+pub use solidcore::attempts;
 #[doc(hidden)]
 pub use solidcore::eval::ray_spline;
 #[doc(hidden)]
@@ -192,6 +195,7 @@ pub use blend::chamfer_sides_ordered_with;
 pub use blend::chamfer_sides_with;
 pub use blend::edge_faces_along;
 pub use blend::edge_faces_along_ordered;
+pub use blend::edges_kept;
 pub use blend::edges_share_wedge;
 pub use blend::fill_past_rim;
 pub use blend::fill_past_rim_ordered;

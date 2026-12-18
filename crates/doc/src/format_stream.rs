@@ -712,7 +712,7 @@ impl<'de> Visitor<'de> for AppearanceFacesSeed<'_> {
             }
             if raw.get().contains("certificate") || raw.get().contains("\\u") {
                 let val = from_str_bounded(raw.get(), MAX_SMALL_VALUE_BYTES)
-                    .map_err(|_| fail::<A::Error>(self.error, DocError::Invalid("invalid certified face appearance".into())))?;
+                    .map_err(|e| fail::<A::Error>(self.error, DocError::Invalid(format!("unreadable face appearance: {e}"))))?;
                 if let Err(err) = crate::config::validate_face_appearance_value(&val) {
                     return Err(fail(self.error, err));
                 }
@@ -971,6 +971,7 @@ fn validate_profile_slice(s: &str) -> Result<()> {
         && !s.contains("sided_curves")
         && !s.contains("sides")
         && !s.contains("mixed")
+        && !s.contains("drawn_material")
         && !s.contains("\\u")
     {
         return Ok(());
@@ -2925,6 +2926,13 @@ fn validate_selection(s: &str, in_mixed: bool) -> Result<()> {
                         if let Err(err) = validate_curve_sides_str(loops_raw.get(), sides_raw.get()) {
                             return Err(fail(self.0, err));
                         }
+                    }
+                }
+                // What a feature left without `profiles` takes (#33362): the type alone, and never a
+                // pick of a mixed list, which names one profile.
+                Some("drawn_material") => {
+                    if self.1 || other_key || profiles.is_some() || associations.is_some() || links.is_some() || loops.is_some() || sides.is_some() {
+                        return Err(fail(self.0, invalid_offset_ref()));
                     }
                 }
                 Some("offset_boundaries") => {
