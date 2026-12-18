@@ -500,10 +500,11 @@ pub fn not_installed(code: i32) -> Option<NotInstalled> {
 }
 
 /// At start: the exit code a previous Windows update left in `file`, read once (the file is
-/// deleted, so the message is shown at one start only). `None` when there is no readable code.
+/// deleted, so the message is shown at one start only). `None` when there is no readable code,
+/// and when the file cannot be deleted: its message would then come back at every start.
 pub fn take_install_result(file: &Path) -> Option<i32> {
     let text = std::fs::read_to_string(file).ok()?;
-    let _ = std::fs::remove_file(file);
+    std::fs::remove_file(file).ok()?;
     text.trim().parse().ok()
 }
 
