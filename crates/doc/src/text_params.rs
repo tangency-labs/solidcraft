@@ -553,6 +553,7 @@ impl Document {
         self.text_params.retain(|p| p.name != name);
         self.user_parameter_groups.remove_member(name);
         self.favorites.remove(name);
+        self.parameter_tags.remove_param(name);
         Ok(())
     }
 }

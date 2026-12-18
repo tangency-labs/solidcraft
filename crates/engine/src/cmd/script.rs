@@ -1297,6 +1297,9 @@ fn timeline_steps(
     for name in doc.favorites.iter().filter(|n| !users.contains(n.as_str())) {
         out.push(step("parameters.favorite", json!({"name": name, "favorite": true})));
     }
+    for (name, tags) in doc.parameter_tags.entries() {
+        out.push(step("parameters.tags.set", json!({"name": name, "tags": tags})));
+    }
 
     // Materials and plastic rules of bodies, once the bodies exist. The
     // default material is no assignment (material.assign removes one) and

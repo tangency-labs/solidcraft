@@ -58,6 +58,9 @@ pub struct ParamAddParams {
     /// List it with the favourites, first. Default: false.
     #[serde(default)]
     pub favorite: Option<bool>,
+    /// Optional document-wide classification tags to assign to this parameter.
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
 }
 
 /// `expression` and `value`: a number or text, as `expr_arg` reads them. `null` is left out, as
@@ -668,6 +671,9 @@ pub struct ParamListKeys {
     /// Include the saved user groups and the group ID of each member.
     #[serde(default)]
     pub include_user_groups: bool,
+    /// Include document-wide tags on each parameter row.
+    #[serde(default)]
+    pub include_tags: bool,
     /// Only the favourites. When true, `filter` isn't read. Default: false.
     #[serde(default, deserialize_with = "list_favorites")]
     pub favorites: Option<bool>,
@@ -752,6 +758,9 @@ pub struct ParameterRow {
     /// True for read-only evaluated parameters (such as driven sketch dimensions).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_only: bool,
+    /// Document-wide classification tags assigned to this parameter, when requested.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 impl From<ParamRow> for ParameterRow {
@@ -773,6 +782,7 @@ impl From<ParamRow> for ParameterRow {
             used_by: r.used_by,
             text: r.text,
             read_only: r.read_only,
+            tags: Vec::new(),
         }
     }
 }
@@ -875,6 +885,97 @@ pub struct ParamGroupDeleted {
 pub struct ParamGroupAssigned {
     pub name: String,
     pub group: Option<u64>,
+}
+
+fn group_before_or_after(schema: &mut Schema) {
+    schema.insert(
+        "oneOf".into(),
+        json!([
+            {"required": ["before"], "properties": {"before": {"type": "integer", "minimum": 0}}},
+            {"required": ["after"], "properties": {"after": {"type": "integer", "minimum": 0}}}
+        ]),
+    );
+}
+
+/// Reorder a parameter group before or after a sibling group with the same parent. One undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = group_before_or_after)]
+pub struct ParamGroupReorder {
+    pub group: u64,
+    #[serde(default)]
+    pub before: Option<u64>,
+    #[serde(default)]
+    pub after: Option<u64>,
+}
+
+/// What `parameters.group.reorder` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ParamGroupReordered {
+    pub group: u64,
+    /// Sibling group IDs under the same parent in their new display order.
+    pub order: Vec<u64>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Set the exact list of document-wide tags on a parameter (an empty list clears them). One undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ParamTagsSet {
+    #[serde(deserialize_with = "param_name")]
+    #[schemars(length(min = 1))]
+    pub name: String,
+    pub tags: Vec<String>,
+}
+
+/// What `parameters.tags.set` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ParamTagsSaved {
+    pub name: String,
+    pub tags: Vec<String>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Rename a tag across every parameter in the design (merging cleanly if `new_tag` already exists). One undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ParamTagRename {
+    #[schemars(length(min = 1))]
+    pub old_tag: String,
+    #[schemars(length(min = 1))]
+    pub new_tag: String,
+}
+
+/// What `parameters.tags.rename` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ParamTagRenamed {
+    pub from: String,
+    pub to: String,
+    pub updated: usize,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Remove a tag from every parameter in the design. One undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ParamTagDelete {
+    #[schemars(length(min = 1))]
+    pub tag: String,
+}
+
+/// What `parameters.tags.delete` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ParamTagDeleted {
+    pub tag: String,
+    pub removed_from: usize,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
 }
 
 /// List what uses a parameter: other parameters, feature inputs, sketch dimensions,

@@ -588,6 +588,11 @@ impl Document {
             {
                 next.assign_user_parameter_group(&row.name, None)?;
             }
+            if !row.tags.is_empty() {
+                next.set_param_tags(&row.name, &row.tags)?;
+            } else if canonical.source_kind == InterchangeSourceKind::StructuredV3Json {
+                next.set_param_tags(&row.name, &[])?;
+            }
         }
 
         // 7. Re-evaluate all parameters and enforce text/timeline/group invariants atomically.
@@ -631,6 +636,7 @@ impl Document {
             } else {
                 self.user_parameter_groups.membership(&r.name).and_then(|gid| group_segment_path(self, gid))
             };
+            let tags = self.parameter_tags.get(&r.name).to_vec();
             parameters.push(InterchangeParam {
                 name: r.name,
                 expression: Some(expression),
@@ -639,7 +645,7 @@ impl Document {
                 comment: (!r.comment.is_empty()).then_some(r.comment),
                 favorite: r.favorite.then_some(true),
                 group,
-                tags: Vec::new(),
+                tags,
             });
         }
         let payload = StructuredV3Payload { schema: STRUCTURED_SCHEMA_V3.to_string(), groups, parameters };
@@ -662,6 +668,7 @@ impl Document {
                     .map(|segs| segs.join(" / "))
                     .unwrap_or_default()
             };
+            let tags = self.parameter_tags.get(&r.name).join(";");
             out += &format!(
                 "{},{},{},{},{},{},{},{}\n",
                 q(&r.name),
@@ -671,7 +678,7 @@ impl Document {
                 q(&r.comment),
                 r.favorite,
                 q(&group),
-                q("")
+                q(&tags)
             );
         }
         out
@@ -794,6 +801,8 @@ mod tests {
         doc.add_user_param("wall", "2.4 mm", Some("mm"), None).unwrap();
         doc.assign_user_parameter_group("wall", Some(enc)).unwrap();
         doc.set_favorite("servo.width", true).unwrap();
+        doc.set_param_tags("servo.width", &["Mechanical".into(), "Critical".into()]).unwrap();
+        doc.set_param_tags("wall", &["Printable".into()]).unwrap();
 
         let exported = doc.export_params_structured_json().unwrap();
         let mut fresh = Document::new("round-trip");
@@ -804,6 +813,8 @@ mod tests {
 
         let first = fresh.import_params_with_options(&exported, ImportOptions::default()).unwrap();
         assert_eq!(first.created_groups.len(), 4);
+        assert_eq!(fresh.parameter_tags.get("servo.width"), &["Critical", "Mechanical"]);
+        assert_eq!(fresh.parameter_tags.get("wall"), &["Printable"]);
         assert_eq!(fresh.export_params_structured_json().unwrap(), exported);
 
         // Idempotent second import leaves exact state untouched.
@@ -856,6 +867,7 @@ mod tests {
         doc.add_user_param("bolt", "3 mm", Some("mm"), Some("M3")).unwrap();
         doc.assign_user_parameter_group("bolt", Some(sub)).unwrap();
         doc.set_favorite("bolt", true).unwrap();
+        doc.set_param_tags("bolt", &["Critical".into(), "Mechanical".into()]).unwrap();
 
         let csv = doc.export_params_structured_csv();
         assert!(csv.starts_with("name,unit,expression,value,comment,favorite,group,tags\n"));
@@ -864,6 +876,7 @@ mod tests {
         let out = fresh.import_params_with_options(&csv, ImportOptions::default()).unwrap();
         assert_eq!(out.created_groups, vec!["Enclosure", "Enclosure / Fasteners"]);
         assert!(fresh.favorites.contains("bolt"));
+        assert_eq!(fresh.parameter_tags.get("bolt"), &["Critical", "Mechanical"]);
         let gid = fresh.user_parameter_groups.membership("bolt").unwrap();
         assert_eq!(fresh.user_parameter_groups.group(gid).unwrap().name, "Fasteners");
         assert_eq!(fresh.export_params_structured_csv(), csv);

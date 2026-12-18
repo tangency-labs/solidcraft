@@ -175,6 +175,10 @@ fn parameters(target: &mut Document, source: &Document, features: &[Feature], ma
         if let Some(comment) = source.param_comments.get(old) {
             target.param_comments.insert(new.clone(), comment.clone());
         }
+        let tags = source.parameter_tags.get(old);
+        if !tags.is_empty() {
+            let _ = target.set_param_tags(new, tags);
+        }
     }
     Ok(())
 }

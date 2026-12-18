@@ -4,29 +4,34 @@ use solidcraft_derive::json;
 use super::{
     ExprCompleteParams, ExprCompletions, ExprEvaluateParams, ExprEvaluated, ParamAddParams, ParamAdded, ParamChangeParams, ParamChanged,
     ParamChangedBody, ParamCommentParams, ParamCommented, ParamDeleted, ParamExportParams, ParamExportResult, ParamFavoriteParams, ParamFavorited,
-    ParamGraphParams, ParamGraphResult, ParamImportParams, ParamImportResult, ParamListParams, ParamListResult, ParamMoveParams, ParamMoved,
-    ParamNameParams, ParamRenameParams, ParamRenamed, ParamUsersParams, ParamUsersResult, SwitchedFeature,
+    ParamGraphParams, ParamGraphResult, ParamGroupReorder, ParamGroupReordered, ParamImportParams, ParamImportResult, ParamListParams,
+    ParamListResult, ParamMoveParams, ParamMoved, ParamNameParams, ParamRenameParams, ParamRenamed, ParamTagDelete, ParamTagDeleted, ParamTagRename,
+    ParamTagRenamed, ParamTagsSaved, ParamTagsSet, ParamUsersParams, ParamUsersResult, SwitchedFeature,
 };
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
 use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
 #[test]
 fn schemas_and_the_key_check_agree() {
-    assert_keys(input_schema_for::<ParamAddParams>(), &["comment", "expression", "favorite", "name", "unit", "value"]);
+    assert_keys(input_schema_for::<ParamAddParams>(), &["comment", "expression", "favorite", "name", "tags", "unit", "value"]);
     assert_keys(input_schema_for::<ParamRenameParams>(), &["name", "new_name"]);
     assert_keys(input_schema_for::<ParamNameParams>(), &["name"]);
     assert_keys(input_schema_for::<ParamCommentParams>(), &["comment", "name"]);
     assert_keys(input_schema_for::<ParamFavoriteParams>(), &["favorite", "name"]);
     assert_keys(input_schema_for::<ParamMoveParams>(), &["after", "before", "name"]);
+    assert_keys(input_schema_for::<ParamGroupReorder>(), &["after", "before", "group"]);
+    assert_keys(input_schema_for::<ParamTagsSet>(), &["name", "tags"]);
+    assert_keys(input_schema_for::<ParamTagRename>(), &["new_tag", "old_tag"]);
+    assert_keys(input_schema_for::<ParamTagDelete>(), &["tag"]);
     assert_keys(
         input_schema_for::<ParamChangeParams>(),
         &["changes", "comment", "delete", "expression", "favorite", "name", "new_name", "unit", "value"],
     );
-    assert_keys(input_schema_for::<ParamListParams>(), &["favorites", "filter", "include_user_groups"]);
+    assert_keys(input_schema_for::<ParamListParams>(), &["favorites", "filter", "include_tags", "include_user_groups"]);
     assert_keys(input_schema_for::<ParamUsersParams>(), &["name"]);
     assert_keys(input_schema_for::<ParamGraphParams>(), &[]);
-    assert_keys(input_schema_for::<ParamExportParams>(), &["format", "include_model", "path"]);
-    assert_keys(input_schema_for::<ParamImportParams>(), &["path", "text"]);
+    assert_keys(input_schema_for::<ParamExportParams>(), &["format", "include_model", "path", "structured"]);
+    assert_keys(input_schema_for::<ParamImportParams>(), &["create_namespace_groups", "path", "text"]);
     assert_keys(input_schema_for::<ExprEvaluateParams>(), &["expression", "kind", "unit"]);
     assert_keys(input_schema_for::<ExprCompleteParams>(), &["include_groups", "prefix"]);
 }
@@ -477,6 +482,22 @@ fn the_parameter_commands_reply_with_their_schemas() {
     assert_eq!(dotted["created_groups"], json!(["servo"]), "{dotted}");
     matches(output_schema_for::<ParamImportResult>(), "parameters.import", &dotted);
 
+    // Group sibling reordering and Global Tags commands match their output schemas.
+    let g1 = run("parameters.group.create", json!({"name": "Alpha"}))["group"]["id"].as_u64().unwrap();
+    let g2 = run("parameters.group.create", json!({"name": "Beta"}))["group"]["id"].as_u64().unwrap();
+    let reordered = run("parameters.group.reorder", json!({"group": g2, "before": g1}));
+    assert_eq!(reordered["order"], json!([g2, g1]), "{reordered}");
+    matches(output_schema_for::<ParamGroupReordered>(), "parameters.group.reorder", &reordered);
+    let tagged = run("parameters.tags.set", json!({"name": "H", "tags": ["Critical", "Mechanical"]}));
+    assert_eq!(tagged["tags"], json!(["Critical", "Mechanical"]), "{tagged}");
+    matches(output_schema_for::<ParamTagsSaved>(), "parameters.tags.set", &tagged);
+    let renamed_tag = run("parameters.tags.rename", json!({"old_tag": "Critical", "new_tag": "Priority"}));
+    assert_eq!(renamed_tag["to"], "Priority", "{renamed_tag}");
+    matches(output_schema_for::<ParamTagRenamed>(), "parameters.tags.rename", &renamed_tag);
+    let deleted_tag = run("parameters.tags.delete", json!({"tag": "Priority"}));
+    assert_eq!(deleted_tag["removed_from"], 1, "{deleted_tag}");
+    matches(output_schema_for::<ParamTagDeleted>(), "parameters.tags.delete", &deleted_tag);
+
     // Evaluate: a length, an angle, a unitless number, a definition, an error, a text.
     for p in [
         json!({"expression": "H * 2"}),
@@ -525,6 +546,7 @@ fn a_misspelt_key_is_reported_for_each_command() {
         ("parameters.graph", json!({"node": 1}), "node"),
         ("parameters.export", json!({"formt": "csv"}), "formt"),
         ("parameters.import", json!({"text": "name,expression\nQ,1", "pth": "x"}), "pth"),
+        ("parameters.tags.set", json!({"name": "W", "tags": ["Critical"], "tgs": []}), "tgs"),
         ("expr.evaluate", json!({"expression": "1", "unt": "mm"}), "unt"),
         ("parameters.complete", json!({"prefx": "W"}), "prefx"),
     ];

@@ -1645,6 +1645,33 @@ impl Document {
         qualified_group(name, &self.user_parameter_groups.namespaces()?).map(Some)
     }
 
+    /// Reorder sibling parameter group `id` to just before (or with `after`, just after) sibling
+    /// group `target` under the same parent. Allocates no IDs and triggers no geometry rebuild.
+    pub fn reorder_user_parameter_group(&mut self, id: u64, target: u64, after: bool) -> Result<Vec<u64>> {
+        if id == target {
+            return Err(DocError::Invalid("a parameter group cannot move next to itself".into()));
+        }
+        let Some(from) = self.user_parameter_groups.groups.iter().position(|g| g.id == id) else {
+            return Err(DocError::Unknown(format!("parameter group {id}")));
+        };
+        let Some(dest) = self.user_parameter_groups.groups.iter().position(|g| g.id == target) else {
+            return Err(DocError::Unknown(format!("parameter group {target}")));
+        };
+        let parent = self.user_parameter_groups.groups[from].parent;
+        if self.user_parameter_groups.groups[dest].parent != parent {
+            return Err(DocError::Invalid("parameter groups can only reorder among siblings with the same parent".into()));
+        }
+        let moving = self.user_parameter_groups.groups.remove(from);
+        let at = self
+            .user_parameter_groups
+            .groups
+            .iter()
+            .position(|g| g.id == target)
+            .map_or(self.user_parameter_groups.groups.len(), |i| if after { i + 1 } else { i });
+        self.user_parameter_groups.groups.insert(at, moving);
+        Ok(self.user_parameter_groups.groups.iter().filter(|g| g.parent == parent).map(|g| g.id).collect())
+    }
+
     pub fn delete_user_parameter_group(&mut self, id: u64) -> Result<usize> {
         let groups = &self.user_parameter_groups;
         let current = groups.group(id)?;
@@ -2513,6 +2540,7 @@ impl Document {
         self.params.retain(|p| p.name != name);
         self.user_parameter_groups.members.remove(name);
         self.favorites.remove(name);
+        self.parameter_tags.remove_param(name);
         Ok(())
     }
 
@@ -2871,6 +2899,7 @@ impl Document {
         }
         next.param_comments =
             std::mem::take(&mut next.param_comments).into_iter().map(|(key, comment)| (lookup(&key).map_or(key, str::to_owned), comment)).collect();
+        next.parameter_tags.rekey_params(lookup);
         Ok(n)
     }
 

@@ -100,6 +100,8 @@ pub mod naming;
 pub mod occurrence_mirror;
 mod occurrence_tree;
 pub mod param_interchange;
+pub mod param_tags;
+pub use param_tags::ParameterTags;
 mod params;
 pub mod persistent_name;
 pub mod physical_material;

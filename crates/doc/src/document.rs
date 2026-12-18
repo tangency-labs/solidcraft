@@ -7313,6 +7313,13 @@ pub struct Document {
         deserialize_with = "crate::params::deserialize_user_parameter_groups"
     )]
     pub user_parameter_groups: crate::params::UserParameterGroups,
+    /// Document-wide classification tags per parameter name. Expressions never read this section.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::param_tags::ParameterTags::is_empty",
+        deserialize_with = "crate::param_tags::deserialize_parameter_tags"
+    )]
+    pub parameter_tags: crate::param_tags::ParameterTags,
     #[serde(deserialize_with = "crate::format::deserialize_features")]
     pub features: Vec<Feature>,
     /// Timeline marker: features at or after this index are rolled back (not evaluated).
@@ -7522,6 +7529,8 @@ pub enum DesignPart {
     Browser,
     /// [`Document::drawings`].
     Drawings,
+    /// [`Document::parameter_tags`].
+    ParameterTags,
 }
 
 /// Every field, by [`Document::same_apart_from`] with nothing left out.
@@ -7978,6 +7987,7 @@ impl Document {
             params: Vec::new(),
             text_params: Vec::new(),
             user_parameter_groups: Default::default(),
+            parameter_tags: Default::default(),
             features: Vec::new(),
             marker: None,
             next_id: 1,
@@ -8346,6 +8356,7 @@ impl Document {
             metadata,
             params,
             user_parameter_groups,
+            parameter_tags,
             text_params,
             features,
             marker,
@@ -8465,6 +8476,7 @@ impl Document {
             && *markup_images == other.markup_images
             && *params == other.params
             && *user_parameter_groups == other.user_parameter_groups
+            && (leave(DesignPart::ParameterTags) || *parameter_tags == other.parameter_tags)
             && *text_params == other.text_params
             && *assembly == other.assembly
             && *occurrences == other.occurrences
@@ -9721,6 +9733,7 @@ impl Document {
     pub fn prune_model_params(&mut self) {
         let used = self.referenced_names();
         let favorites = &mut self.favorites;
+        let parameter_tags = &mut self.parameter_tags;
         self.params.retain(|p| {
             #[cfg(test)]
             if p.model {
@@ -9729,18 +9742,20 @@ impl Document {
             let keep = !p.model || used.contains(&p.name);
             if !keep {
                 favorites.remove(&p.name);
+                parameter_tags.remove_param(&p.name);
             }
             keep
         });
     }
 
-    /// Forget the comment and favourite of each of `inputs`, the feature inputs of deleted
+    /// Forget the comment, favourite and tags of each of `inputs`, the feature inputs of deleted
     /// features, that no longer names anything: a later feature may take the name.
     pub fn forget_input_marks(&mut self, inputs: &[String]) {
         let gone: Vec<&String> = inputs.iter().filter(|name| !self.name_taken(name)).collect();
         for name in gone {
             self.param_comments.remove(name);
             self.favorites.remove(name);
+            self.parameter_tags.remove_param(name);
         }
     }
 

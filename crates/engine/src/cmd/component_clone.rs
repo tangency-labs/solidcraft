@@ -1253,6 +1253,10 @@ fn build_to(
         if let Some(comment) = source.param_comments.get(old) {
             scratch.doc_mut().param_comments.insert(new.clone(), comment.clone());
         }
+        let tags = source.parameter_tags.get(old);
+        if !tags.is_empty() {
+            let _ = scratch.doc_mut().set_param_tags(new, tags);
+        }
         if let Some(p) = source_parameters.get(old.as_str())
             && p.model
         {

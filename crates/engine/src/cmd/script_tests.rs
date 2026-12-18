@@ -79,6 +79,7 @@ fn same(a: &mut Session, b: &mut Session) {
     assert_eq!(a.doc.marker, b.doc.marker, "marker");
     assert_eq!(a.doc.favorites, b.doc.favorites, "favourites");
     assert_eq!(a.doc.param_comments, b.doc.param_comments, "comments");
+    assert_eq!(a.doc.parameter_tags, b.doc.parameter_tags, "tags");
     assert_eq!(a.doc.materials, b.doc.materials, "materials");
     assert_eq!(a.doc.user_materials, b.doc.user_materials, "user materials");
     assert_eq!(errors(a), errors(b), "feature results");

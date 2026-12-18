@@ -519,6 +519,7 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
                 kernel: _,
                 deleted_feature_names: _,
                 user_parameter_groups: _,
+                parameter_tags: _,
                 next_id,
                 $($field),*
             } = source.as_ref();
