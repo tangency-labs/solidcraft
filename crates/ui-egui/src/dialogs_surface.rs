@@ -31,11 +31,11 @@ crate::dialog_descriptor::dialog_descriptors! {
             distance: String = "2 mm".into() => distance.to_string(),
             chain: bool = false => *chain,
         } => json!({"distance": distance});
-        Stitch("surface.stitch", "STITCH", [("Surfaces", BODIES, true)],
+        Stitch("surface.stitch", "STITCH", [("Surfaces", crate::selection::BODY_OR_FEATURE, true)],
             FeatureKind::Stitch { tolerance, .. }) {
             tolerance: String = String::new() => if tolerance.trim() == "0" { String::new() } else { tolerance.to_string() },
         } => json!({});
-        Thicken("surface.thicken", "THICKEN", [("Surfaces", BODIES, true)],
+        Thicken("surface.thicken", "THICKEN", [("Surfaces", crate::selection::BODY_OR_FEATURE, true)],
             FeatureKind::Thicken { thickness, symmetric, operation, .. }) {
             thickness: String = "2 mm".into() => thickness.to_string(),
             symmetric: bool = false => *symmetric,
@@ -1416,7 +1416,8 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
         }
         Surf::Stitch { tolerance } => {
             need(0, "the surfaces to stitch")?;
-            let mut p = json!({ "bodies": items(inputs, 0).body_names() });
+            let mut p = json!({});
+            crate::dialogs::put_bodies_and_features(&mut p, items(inputs, 0), "bodies", "body_features", None);
             put(&mut p, &[("tolerance", tolerance)]);
             ("surface.stitch", p)
         }
@@ -1447,7 +1448,9 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
         }
         Surf::Thicken { .. } => {
             need(0, "the surfaces to thicken")?;
-            ("surface.thicken", json!({"bodies": items(inputs, 0).body_names()}))
+            let mut p = json!({});
+            crate::dialogs::put_bodies_and_features(&mut p, items(inputs, 0), "bodies", "body_features", None);
+            ("surface.thicken", p)
         }
         Surf::Extend { to_object, each_other, .. } => {
             need(0, "the edges to extend")?;
@@ -1788,12 +1791,16 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             }
             (Surf::Boundary { continuity: g, join: *operation == solidcraft_engine::doc::Operation::Join, curves: settings }, fill)
         }
-        FeatureKind::SurfaceLoft { sections, rails, rail_fit, continuity, crown, connectors, leave, .. } => {
-            // What the dialog does not show is kept as it was: each end's crown, and the
-            // connectors and end leaves the canvas handles edit (#16528). Each end's continuity
-            // is the dialog's own (#20545).
+        FeatureKind::SurfaceLoft { sections, rails, rail_fit, continuity, crown, connectors, leave, sampled_sections, .. } => {
+            // What the dialog does not show is kept as it was: each end's crown, a loft saved
+            // before #32055 sampling its 3D sketch sections (so an edit, a rename too, leaves its
+            // surface as it was), and the connectors and end leaves the canvas handles edit
+            // (#16528). Each end's continuity is the dialog's own (#20545).
             if *crown != [0.0, 0.0] {
                 kept.insert("crown".into(), json!(crown));
+            }
+            if *sampled_sections {
+                kept.insert("sampled_sections".into(), json!(true));
             }
             crate::loft_handles::restore(&mut kept, connectors, leave);
             let picked: Vec<Sel> = sections
@@ -1991,19 +1998,22 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             };
             (if matches!(kind, FeatureKind::Unstitch { .. }) { Surf::Unstitch } else { Surf::ReverseNormal }, vec![sels])
         }
-        FeatureKind::Stitch { bodies, form_seam: None, .. } => {
-            (Surf::simple_restore(kind)?, vec![bodies.iter().map(|n| Sel::Body { name: n.to_string() }).collect()])
+        FeatureKind::Stitch { bodies, body_features, form_seam: None, .. } => {
+            (Surf::simple_restore(kind)?, vec![crate::dialogs::body_and_feature_sels(bodies, body_features)])
         }
-        FeatureKind::Thicken { bodies, targets, .. } => {
+        FeatureKind::Thicken { bodies, body_features, targets, target_features, .. } => {
             // An edit keeps the bodies the Thicken was told to change, as Pipe's does.
             let k = Surf::simple_restore(kind)?;
             let mut ins = inputs(&k);
             if let Some(inp) = ins.first_mut() {
-                inp.items = bodies.iter().map(|n| Sel::Body { name: n.to_string() }).collect();
+                inp.items = crate::dialogs::body_and_feature_sels(bodies, body_features);
             }
             let mut extra = Map::new();
             if !targets.is_empty() {
                 extra.insert("targets".into(), json!(targets));
+            }
+            if !target_features.is_empty() {
+                extra.insert("target_features".into(), json!(target_features.iter().map(|id| id.0).collect::<Vec<_>>()));
             }
             return Some((Kind::Surface(k), ins, extra));
         }
@@ -2087,7 +2097,15 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                     Some(body) => vec![Sel::Body { name: body.to_string() }],
                     None => match plane {
                         PlaneRef::Custom { plane } if tool.is_none() => {
-                            kept.insert("plane".into(), crate::dialogs::fixed_plane_value(frame, plane));
+                            // Surface Trim evaluates a fixed plane in the sheet's own frame,
+                            // even when a different component owns the trim (#32940). The frame
+                            // is the one the sheet is shown in, with the moves not captured yet,
+                            // as `surface.trim` takes the plane back out of it.
+                            let frames = s.placed_document().body_frames_with_source(&s.model.state());
+                            let sheet =
+                                frames.iter().find(|(world, ..)| world == body).or_else(|| frames.iter().find(|(_, source, ..)| source == body));
+                            let placed = sheet.map_or(frame, |(.., m)| m);
+                            kept.insert("plane".into(), crate::dialogs::fixed_plane_value(placed, plane));
                             Vec::new()
                         }
                         _ => tool_sel(app, plane, tool.as_ref()).into_iter().collect(),
