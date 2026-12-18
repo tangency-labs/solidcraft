@@ -4514,7 +4514,7 @@ M30
     }
 
     /// A dropped SVG shows the SVG placement window first (#34522): File Open's into an empty
-    /// design, Home's included, and Insert SVG's into a design it joins, the sketch being edited
+    /// design and over Home, and Insert SVG's into a design it joins, the sketch being edited
     /// included (its drawing tool ended, as the command ends it). The design is unchanged before
     /// OK, and Cancel leaves it unchanged. The host's Open dialog never shows for a drop, and the
     /// next Insert SVG shows it again. An SVG dropped with another file goes in as drawn, as
@@ -4597,12 +4597,23 @@ M30
         h.settle();
         assert!(h.app.dialog.is_none() && h.app.home.open, "Cancel goes back to Home");
 
-        // A design with a body and no sketch: Insert SVG's placement, about the drawing's middle;
-        // OK puts the drawing in a new sketch on XY, as Insert SVG does.
+        // Home over a design with a body: File Open's placement too, not an insert into the design
+        // Home hides; Cancel goes back to Home and leaves the design unchanged.
         h.app.home.open = false;
         h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
         h.settle();
         let before = h.app.session.doc.to_json();
+        h.app.home.open = true;
+        h.app.drop_path(&path);
+        assert_eq!(placed(&mut h, &path).destination, Destination::Open { from_home: true });
+        h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none() && h.app.home.open, "Cancel goes back to Home");
+        assert_eq!(h.app.session.doc.to_json(), before, "the design Home hides is unchanged");
+
+        // A design with a body and no sketch: Insert SVG's placement, about the drawing's middle;
+        // OK puts the drawing in a new sketch on XY, as Insert SVG does.
+        h.app.home.open = false;
         let features = h.app.session.doc.features.len();
         h.app.drop_path(&path);
         let p = placed(&mut h, &path);
@@ -4642,7 +4653,8 @@ M30
     /// A file dropped while an earlier dropped SVG is read for its placement window, or placed in
     /// it, is refused with a message naming that SVG: going in, it could open a design or start a
     /// sketch and so cancel the placement. Once the SVG is placed or cancelled, a drop goes in
-    /// again, here as a placement of its own (#34522).
+    /// again, here as a placement of its own, as it does once its read is cancelled. A feature
+    /// editor still opening keeps the drop's direct import (#34522).
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn a_drop_is_refused_while_a_dropped_svg_is_placed() {
@@ -4734,6 +4746,30 @@ M30
         h.step(&json!({"choose_file": other})).unwrap();
         h.app.start("sketch.insert_svg");
         assert_eq!(placed(&mut h, &other), Destination::Insert);
+        assert_eq!(crate::dialogs_insert_drawing::dropped_placing(&h.app), None);
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.settle();
+
+        // A dropped read cancelled from the operations panel refuses nothing while its worker
+        // finishes: the next drop replaces it with a placement of its own.
+        h.app.run("file.new", json!({})).unwrap();
+        h.app.drop_path(&path);
+        h.app.insert_read.as_mut().expect("the first file is being read").cancel();
+        assert_eq!(crate::dialogs_insert_drawing::dropped_placing(&h.app), None);
+        h.app.drop_path(&other);
+        assert_eq!(placed(&mut h, &other), Destination::Open { from_home: false });
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.settle();
+
+        // A feature editor still opening: the drop does not start a placement it could replace.
+        h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        h.settle();
+        let feature = h.app.session.doc.features[0].id;
+        h.app.prepare_feature_edit(feature, 0, None);
+        assert!(h.app.pending_feature_edit.is_some());
+        h.app.drop_path(&path);
+        assert!(h.app.insert_read.is_none() && h.app.dialog.is_none(), "no placement while the editor opens");
+        assert!(!h.app.file_load.idle(), "the file goes in directly, as before");
         assert_eq!(crate::dialogs_insert_drawing::dropped_placing(&h.app), None);
     }
 

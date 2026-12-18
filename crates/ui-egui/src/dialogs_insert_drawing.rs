@@ -137,9 +137,10 @@ impl InsertRead {
 }
 
 /// The file a drop is placing, while it is read for its placement window or placed in the window
-/// shown: another drop is refused meanwhile (`SolveApp::drop_paths`).
+/// shown: another drop is refused meanwhile (`SolveApp::drop_paths`). A read cancelled from the
+/// operations panel opens no window, so it refuses nothing while its worker finishes.
 pub(crate) fn dropped_placing(app: &SolveApp) -> Option<&str> {
-    if let Some(read) = app.insert_read.as_ref().filter(|read| read.dropped) {
+    if let Some(read) = app.insert_read.as_ref().filter(|read| read.dropped && !read.cancelled) {
         return Some(&read.path);
     }
     match app.dialog.as_ref().map(|d| &d.kind) {

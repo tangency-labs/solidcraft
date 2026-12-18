@@ -5536,26 +5536,27 @@ impl SolveApp {
     }
 
     /// The command a dropped SVG starts, with the file already picked (#34522): Insert SVG when
-    /// the drop `joins` the design shown, else File Open; each shows the SVG placement window, as
-    /// they do from the menu. `None` keeps the drop's direct import: with "Ask for a file's import
-    /// options" off, in the browser, and whenever something else is under way that the command
-    /// would refuse to start over, ask about first, or race with: a file loading or waiting, a
-    /// picker, save or disk question, another drawing being read or placed, a dialog, a question
-    /// whose answer opens, reloads or imports a file ([`Self::file_question_open`]), a Capture
-    /// Position question (pending, or one the command would ask), the Drawing workspace or Form
-    /// mode.
+    /// the drop `joins` the design shown, else File Open, which a drop on Home always starts, so
+    /// Cancel goes back to Home; each shows the SVG placement window, as they do from the menu.
+    /// `None` keeps the drop's direct import: with "Ask for a file's import options" off, in the
+    /// browser, and whenever something else is under way that the command would refuse to start
+    /// over, ask about first, or race with: a file loading or waiting, a picker, save or disk
+    /// question, another drawing being read or placed (a cancelled read no longer counts), a
+    /// dialog or a feature editor still opening, a question whose answer opens, reloads or imports
+    /// a file ([`Self::file_question_open`]), a Capture Position question (pending, or one the
+    /// command would ask), or the Drawing workspace.
     fn drop_starts_svg_command(&self, path: &str, joins: bool) -> Option<&'static str> {
-        let id = if joins { "sketch.insert_svg" } else { "doc.open" };
+        let id = if joins && !self.home.open { "sketch.insert_svg" } else { "doc.open" };
         let quiet = !self.file_load_holds()
             && !self.file_picker_busy()
             && self.file_load.idle()
-            && self.insert_read.is_none()
+            && self.insert_read.as_ref().is_none_or(|read| read.cancelled)
             && self.dialog.is_none()
+            && self.pending_feature_edit.is_none()
             && !self.file_question_open()
             && self.tree.capture_prompt.is_none()
             && !browser::needs_capture(self, id)
-            && !drawing_workspace::active(self)
-            && environment::own_view(self).is_none();
+            && !drawing_workspace::active(self);
         (self.asks_svg_placement(path) && quiet).then_some(id)
     }
 
