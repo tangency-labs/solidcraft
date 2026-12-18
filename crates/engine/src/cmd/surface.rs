@@ -7997,6 +7997,46 @@ mod tests {
         assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
     }
 
+    /// `extend-moved-part-up-to-a-body-0.67.1.sc` was saved by the SolidCraft 0.67.1 release CLI.
+    /// SheetPart holds Sheet, the 100 x 60 plane (its own x 0...100, y 0...60, z = 0), and Sheet2,
+    /// 90 x 40 at its own z = 4. The part is moved by (37, -12, 5) and turned a quarter turn about
+    /// z through that point, so its own (x, y, z) is shown at (37 - y, -12 + x, 5 + z). StopPart
+    /// holds Stop, a box 10 x 80 x 10 at its own origin, turned a quarter turn about z and moved by
+    /// (50, 98, 0): shown at x -30...50, y 98...108, z 0...10, its near face (own x = 0) at y = 98.
+    /// With the root active, Sheet's edge picked where it is shown, (7, 88, 5) (own x = 100), is
+    /// extended up to the whole of Stop, and Sheet2's, (17, 78, 9) (own x = 90), up to Stop's face
+    /// picked at (7, 98, 5). y = 98 is the sheets' own x = 110, and both sheets lie across the
+    /// box as shown (x -23...37 and -3...37, z 5 and 9), so Sheet grows to 110 x 60 = 6600 and
+    /// Sheet2 to 110 x 40 = 4400; 0.67.1 measured both.
+    ///
+    /// The file saves no `picks_on_bodies`, so its points are in the root's frame, and the design
+    /// places parts: the salt rebuilds both extensions once. The result does not move. 0.67.1 read
+    /// an extension up to a target in the root's frame, the sheet and the target as shown there;
+    /// this build takes the saved points from the root's frame into the frame of the body each
+    /// lies on and reads Stop where it is shown from the sheet. Both are the same rigid
+    /// placements, so the extensions meet the same edges at the same face: opened, the design is
+    /// shown as saved, the rebuild says nothing came out differently, and the sheets keep 6600
+    /// and 4400, each kept in its part's frame to its own x = 110.
+    #[test]
+    fn an_extension_up_to_a_moved_part_saved_by_0_67_1_from_the_root_rebuilds_to_the_same_sheets() {
+        let check = |s: &Session, when: &str| {
+            for (name, want) in [("Sheet", 6600.0), ("Sheet2", 4400.0)] {
+                assert!((area(s, name) - want).abs() < 1e-6, "{name}, {when}: {}", area(s, name));
+                assert!((bbox(s, name).max.y - 98.0).abs() < 1e-6, "{name}, {when}: shown up to y = 98: {:?}", bbox(s, name));
+                let (own, b) = own_area_and_box(s, name);
+                assert!((own - want).abs() < 1e-6 && (b.max.x - 110.0).abs() < 1e-6, "{name}, {when}: kept in its part's frame: {own} {b:?}");
+            }
+        };
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/extend-moved-part-up-to-a-body-0.67.1.sc");
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut opened, "doc.open", json!({"path": path}));
+        check(&opened, "shown as 0.67.1 saved it");
+        assert!(opened.recheck.is_some(), "0.67.1's extensions in a design with placed parts are rebuilt");
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(!said.contains("came out differently"), "{said}");
+        check(&opened, "rebuilt here");
+    }
+
     /// A U-shaped sheet (legs at x = 0 and 10, 10 high; base along y = 0; 10 deep) cut by the
     /// plane y = 5: one point keeps its side (both legs' tops, 100), a list of points the regions
     /// they pick (one leg's top, 50; the base region, 200).
