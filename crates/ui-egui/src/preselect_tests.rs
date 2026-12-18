@@ -2074,7 +2074,9 @@ fn path_pattern_editor(params: serde_json::Value) -> crate::scenario::Harness {
 }
 
 /// #32876: the window has a Distance Type choice. Extent sends the length as `distance`, the
-/// way from the first copy to the last; Spacing sends it as `spacing` again.
+/// way from the first copy to the last; Spacing sends it as `spacing` again. A pitch is not an
+/// extent (owner, 2026-12-17: a mode switch never relabels a value), so Extent starts at the
+/// dialog's own 20 mm, not the saved `pitch`, and Spacing gets `pitch` back.
 #[test]
 fn path_pattern_window_switches_between_spacing_and_extent() {
     let mut h = path_pattern_editor(json!({"bodies":["Pin"],"spacing":"pitch"}));
@@ -2086,15 +2088,22 @@ fn path_pattern_window_switches_between_spacing_and_extent() {
     assert!(sent(&h).get("distance").is_none());
     h.step(&json!({"widget":"Extent"})).unwrap();
     h.frames(3);
-    assert_eq!(sent(&h)["distance"], "pitch", "{}", sent(&h));
+    assert_eq!(sent(&h)["distance"], "20 mm", "{}", sent(&h));
     assert!(sent(&h).get("spacing").is_none(), "{}", sent(&h));
     h.step(&json!({"widget":"Spacing"})).unwrap();
     h.frames(3);
     assert_eq!(sent(&h)["spacing"], "pitch");
     assert!(sent(&h).get("distance").is_none());
-    // Extent, then OK: three copies over 10 mm, the last 10 mm from the first.
+    // Extent again finds its own 20 mm; then OK saves an extent pattern.
     h.step(&json!({"widget":"Extent"})).unwrap();
     h.frames(3);
+    assert_eq!(sent(&h)["distance"], "20 mm", "{}", sent(&h));
+    // Typed there: three copies over 10 mm, the last 10 mm from the first.
+    if let Some(crate::dialogs::Kind::PathPattern { spacing, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        *spacing = "pitch".into();
+    }
+    h.frames(2);
+    assert_eq!(sent(&h)["distance"], "pitch", "{}", sent(&h));
     h.step(&json!({"widget":"OK"})).unwrap();
     h.frames(3);
     assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
