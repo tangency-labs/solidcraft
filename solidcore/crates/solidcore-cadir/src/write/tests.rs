@@ -2210,7 +2210,8 @@ fn a_general_region_of_a_box_and_a_sheet_missing_a_face_keeps_the_box_material()
 
 /// A procedural blend's net is written with its definition's certified bound ε as its face's
 /// tolerance (the definition itself has no CADIR form), floored at its body's tolerance:
-/// a variable round of a box's edge, whose ordinary faces carry the body tolerance.
+/// a variable round of a box's edge (2 to 4 to 5: a linear law between planes is built as its
+/// cone, T-5031), whose ordinary faces carry the body tolerance.
 #[test]
 fn a_procedural_blends_net_is_written_with_its_bound_as_its_tolerance() {
     use solidcore_record::brep::Surface as S;
@@ -2219,7 +2220,7 @@ fn a_procedural_blends_net_is_written_with_its_bound_as_its_tolerance() {
         solidcore::kernel::UpstreamFixes::NAMES.iter().copied(),
     )
     .unwrap();
-    // The first edge of the box, and its end, a round from radius 2 to 5 takes.
+    // The first edge of the box, and its end, a round from radius 2 to 4 to 5 takes.
     let mut rounded = None;
     'edges: for e in 0..12 {
         for v in 0..8 {
@@ -2229,8 +2230,8 @@ fn a_procedural_blends_net_is_written_with_its_bound_as_its_tolerance() {
                 e,
                 v,
                 1,
-                &[0.0, 0.0, 1.0, 1.0],
-                &[2.0, 5.0],
+                &[0.0, 0.0, 0.5, 1.0, 1.0],
+                &[2.0, 4.0, 5.0],
             )
             .is_ok()
             {

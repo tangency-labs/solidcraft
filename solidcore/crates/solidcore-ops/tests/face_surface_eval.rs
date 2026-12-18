@@ -208,11 +208,20 @@ fn a_boss_roots_round_is_its_torus() {
 #[test]
 fn a_variable_rounds_definition_is_within_its_bound_of_its_net() {
     all_fixes();
-    // the round of radius 2 to 5 along the block's edge x = 10, z = 30 (tests/blend.rs)
+    // the round of radius 2 to 4 to 5 along the block's edge x = 10, z = 30 (tests/blend.rs;
+    // a law of two pieces: a linear law between planes is built as its cone, T-5031)
     let b = make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
     let e = edge_at(&b, [10.0, 10.0, 30.0]);
     let start = vertex_at(&b, [10.0, 0.0, 30.0]);
-    fillet_variable(&b, e, start, 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 5.0]).unwrap();
+    fillet_variable(
+        &b,
+        e,
+        start,
+        1,
+        &[0.0, 0.0, 0.5, 1.0, 1.0],
+        &[2.0, 4.0, 5.0],
+    )
+    .unwrap();
     let (record, faces) = blend_faces(&b);
     assert!(!faces.is_empty(), "the round kept no definition");
     for face in faces {
