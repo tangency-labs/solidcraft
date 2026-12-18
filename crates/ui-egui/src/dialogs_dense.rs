@@ -617,9 +617,18 @@ fn choose_fillet_type(extra: &mut serde_json::Map<String, Value>, index: usize, 
     let Some((_, key)) = FILLET_TYPES.get(index) else {
         return;
     };
-    if fillet_type(extra) == index {
+    let prior = fillet_type(extra);
+    if prior == index {
         return;
     }
+    // Variable and Spline both end at an End Radius: one typed there goes with the switch. A
+    // variable one still at its "1 mm" start, or a spline one still at the start radius, was not
+    // typed and leaves the other type's own.
+    let typed_end = match prior {
+        2 => extra.get("radius2").and_then(Value::as_str).filter(|end| *end != "1 mm").map(str::to_owned),
+        4 => extra.get("radii").and_then(Value::as_array).and_then(|r| r.last()).and_then(Value::as_str).filter(|end| *end != radius).map(str::to_owned),
+        _ => None,
+    };
     if index == 0 {
         extra.remove("type");
     } else {
@@ -627,11 +636,21 @@ fn choose_fillet_type(extra: &mut serde_json::Map<String, Value>, index: usize, 
     }
     // Each type retains its draft options; command assembly filters the inactive type.
     if index == 2 {
-        extra.entry("radius2").or_insert_with(|| json!("1 mm"));
+        match typed_end {
+            Some(end) => {
+                extra.insert("radius2".into(), json!(end));
+            }
+            None => {
+                extra.entry("radius2").or_insert_with(|| json!("1 mm"));
+            }
+        }
         extra.entry("mid").or_insert_with(|| json!([]));
     }
     if index == 4 {
-        let radii = spline_radii(extra, radius);
+        let mut radii = spline_radii(extra, radius);
+        if let (Some(end), Some(last)) = (typed_end, radii.last_mut()) {
+            *last = end;
+        }
         extra.insert("radii".into(), json!(radii));
     }
 }
@@ -1397,10 +1416,10 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             // between them keeps the one typed (owner, 2026-12-17). One still at its own default
             // (Ø9 and Ø10, `hole_defaults`) was not typed and leaves the other type's own value,
             // as Frame Member's profile switch does. Depth and angle differ.
-            let typed = |value: &String, default: &str| *value != length_default(&app.session, default);
+            use crate::dialogs_hole::carry_top_diameter;
             match (was_kind, *kind) {
-                (1, 2) if typed(cb_diameter, "9") => *cs_diameter = cb_diameter.clone(),
-                (2, 1) if typed(cs_diameter, "10") => *cb_diameter = cs_diameter.clone(),
+                (1, 2) => carry_top_diameter(opts, 1, 2, cb_diameter, &length_default(&app.session, "9"), cs_diameter, cs_angle),
+                (2, 1) => carry_top_diameter(opts, 2, 1, cs_diameter, &length_default(&app.session, "10"), cb_diameter, cb_depth),
                 _ => {}
             }
             opts.all = extent == 2;
@@ -1896,14 +1915,38 @@ fn align_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> b
     enter
 }
 
+/// Scale's Type was switched (`was_per_axis` is the type before): Uniform is Per axis with the
+/// same factor on X, Y and Z, so the factor typed goes with the switch whenever it says the same
+/// scale (owner, 2026-12-17: a mode switch keeps what was typed). Per axis -> Uniform takes the
+/// factor only when X, Y and Z are equal; three different factors are no uniform one.
+fn scale_type_switched(kind: &mut Kind, was_per_axis: bool) {
+    let Kind::Scale { factor, per_axis, factor_x, factor_y, factor_z } = kind else { return };
+    if *per_axis == was_per_axis {
+        return;
+    }
+    let even = factor_x.trim() == factor_y.trim() && factor_y.trim() == factor_z.trim();
+    if !even {
+        return;
+    }
+    if *per_axis {
+        for axis in [factor_x, factor_y, factor_z] {
+            axis.clone_from(factor);
+        }
+    } else {
+        factor.clone_from(factor_x);
+    }
+}
+
 fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> bool {
     if matches!(d.kind, Kind::ScanAlign(_)) {
         crate::dialogs_scan_align::fields(host, app, d);
         return false;
     }
     let mut enter = false;
+    let scale_was_per_axis = matches!(d.kind, Kind::Scale { per_axis: true, .. });
     if let Some(fields) = super::tool_definitions::fields(d) {
         let mut enter = render(host, fields);
+        scale_type_switched(&mut d.kind, scale_was_per_axis);
         if matches!(d.kind, Kind::Pipe { .. }) {
             enter |= crate::dialogs_new_component::name_row(d, host);
         }
@@ -3832,6 +3875,56 @@ mod tests {
             assert_eq!(fillet_option_applies(&extra, "corner"), index == FILLET_CONSTANT, "{index}");
         }
         assert!(extra.keys().all(|k| !k.contains("draft")), "no size kept aside per type: {extra:?}");
+    }
+
+    /// Scale Uniform <-> Per axis keeps the factor while it is one factor for all three axes.
+    #[test]
+    fn a_scale_type_switch_keeps_the_factor_typed() {
+        let mut kind = Kind::Scale { factor: "2.5".into(), per_axis: true, factor_x: "1".into(), factor_y: "1".into(), factor_z: "1".into() };
+        scale_type_switched(&mut kind, false);
+        assert!(matches!(&kind, Kind::Scale { factor_x, factor_y, factor_z, .. } if [factor_x, factor_y, factor_z] == ["2.5", "2.5", "2.5"]), "{kind:?}");
+        let Kind::Scale { per_axis, factor_y, .. } = &mut kind else { unreachable!() };
+        *per_axis = false;
+        *factor_y = "4".into();
+        scale_type_switched(&mut kind, true);
+        assert!(matches!(&kind, Kind::Scale { factor, .. } if factor == "2.5"), "uneven axes give no uniform factor");
+        let Kind::Scale { per_axis, factor, factor_y, .. } = &mut kind else { unreachable!() };
+        *factor_y = "2.5".into();
+        *factor = "3".into();
+        *per_axis = true;
+        scale_type_switched(&mut kind, true);
+        assert!(matches!(&kind, Kind::Scale { factor_x, .. } if factor_x == "2.5"), "no switch, nothing moves");
+        let Kind::Scale { per_axis, factor_x, factor_y, factor_z, .. } = &mut kind else { unreachable!() };
+        (*factor_x, *factor_y, *factor_z) = ("0.5".into(), "0.5".into(), "0.5".into());
+        *per_axis = false;
+        scale_type_switched(&mut kind, true);
+        assert!(matches!(&kind, Kind::Scale { factor, .. } if factor == "0.5"), "{kind:?}");
+    }
+
+    /// Variable and Spline both end at an End Radius: the one typed goes with a switch either
+    /// way, and one never typed leaves the other type's own.
+    #[test]
+    fn a_typed_end_radius_goes_between_variable_and_spline() {
+        let mut extra = serde_json::Map::new();
+        choose_fillet_type(&mut extra, 2, "3 mm");
+        assert_eq!(extra["radius2"], json!("1 mm"));
+        choose_fillet_type(&mut extra, 4, "3 mm");
+        assert_eq!(extra["radii"], json!(["3 mm", "3 mm", "3 mm", "3 mm"]), "an untyped end is not carried");
+        extra.insert("radii".into(), json!(["3 mm", "3 mm", "3 mm", "6 mm"]));
+        choose_fillet_type(&mut extra, 2, "3 mm");
+        assert_eq!(extra["radius2"], json!("6 mm"), "Spline -> Variable");
+        extra.insert("radius2".into(), json!("7 mm"));
+        choose_fillet_type(&mut extra, 0, "3 mm");
+        choose_fillet_type(&mut extra, 4, "3 mm");
+        assert_eq!(extra["radii"], json!(["3 mm", "3 mm", "3 mm", "6 mm"]), "through Constant: nothing typed on the way");
+        choose_fillet_type(&mut extra, 2, "3 mm");
+        choose_fillet_type(&mut extra, 4, "3 mm");
+        assert_eq!(extra["radii"], json!(["3 mm", "3 mm", "3 mm", "6 mm"]));
+        extra.insert("radius2".into(), json!("8 mm"));
+        choose_fillet_type(&mut extra, 4, "3 mm");
+        assert_eq!(extra["radii"], json!(["3 mm", "3 mm", "3 mm", "6 mm"]), "same type: no switch");
+        choose_fillet_type(&mut extra, 2, "3 mm");
+        assert_eq!(extra["radius2"], json!("6 mm"));
     }
 
     /// The radius typed stays in the field, labelled Radius, at Curvature (G2) and back, and
