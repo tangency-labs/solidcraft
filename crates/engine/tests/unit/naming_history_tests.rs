@@ -1038,6 +1038,67 @@ fn split_pieces_keep_their_numbers_across_evaluations() {
     }
 }
 
+/// #32314: two sizes changed in one `parameters.change` left a slot arc's end within the sketch
+/// solver's tolerance of its circle (1e-9 mm), 1.2e-10 rad from where the profile's segment ends.
+/// The cut's walls on that arc were then not matched to it, got names from geometry, and the next
+/// sketch on the flange's face was refused: "this face's history is not exact".
+#[test]
+fn hole_walls_keep_their_curves_names_when_two_sizes_change_at_once() {
+    let script: Value = serde_json::from_str(include_str!("../../../../examples/regressions/face_sketch_after_two_sizes_change.json")).unwrap();
+    let mut s = crate::session();
+    s.run_script(&script).unwrap();
+    let failed: Vec<(String, String)> = s.doc.features.iter().filter_map(|f| Some((f.name.clone(), s.model.result(f.id)?.error.clone()?))).collect();
+    assert!(failed.is_empty(), "{failed:?}");
+    let body = s.model.state().bodies.first().map(|b| b.name.clone()).expect("a body");
+    let names: Vec<String> = listed(&mut s, &body).into_iter().map(|(name, ..)| name).collect();
+    for wall in ["F5:side:a2#1", "F5:side:a2#2", "F7:side:c1#1", "F7:side:c2#2"] {
+        assert!(names.iter().any(|n| n == wall), "{wall} in {names:?}");
+    }
+}
+
+/// A design saved before #32314's fix can hold a reference to a hole wall under the name the wall
+/// had while its arc was not matched to its sketch curve: a name from geometry, here the slot
+/// wall's edge as `F3:bottom…|F3:top…#[F3:bottom…]#1`. The wall is named after its curve now
+/// (`F5:side:a2#1`), as it was on the next rebuild that solved the arc closely before the fix
+/// too. The geometric name says nothing of the curve, so the reference is not guessed at: the
+/// chamfer asks for its edge again, naming the reference, and nothing else in the design fails
+/// or moves. Picked again, it builds on the wall as a chamfer made today does.
+#[test]
+fn a_hole_wall_reference_saved_under_its_geometric_name_asks_for_the_edge_again() {
+    let script: Value = serde_json::from_str(include_str!("../../../../examples/regressions/face_sketch_after_two_sizes_change.json")).unwrap();
+    // The part with its slot cut and both sizes changed at once, without the mid holes.
+    let steps = script["commands"].as_array().unwrap();
+    let mut s = crate::session();
+    let commands: Vec<Value> = [&steps[..48], &steps[65..]].concat();
+    s.run_script(&json!({"commands": commands})).unwrap();
+    let pick = json!([-524.3354297693334, -1384.4868972701925, -12.491060009458746]);
+    run(&mut s, "solid.chamfer", json!({"edges": [pick], "distance": 0.3, "name": "WallChamfer"}));
+    let chamfer = id(&s, "WallChamfer");
+    let exact = vec!["F3:bottom:F2:side:l2|F5:side:a2#1".to_string()];
+    assert_eq!(s.doc.feature(chamfer).unwrap().edge_names, exact);
+    assert_eq!(error(&s, "WallChamfer"), None);
+    let built = volume_of(&s, "Body1");
+
+    // The name main stored for this edge after the same one-step change.
+    let stored = "F3:bottom:F2:side:l2|F3:top:F2:side:l2#[F3:bottom:F2:side:l2]#1".to_string();
+    s.doc_mut().feature_mut(chamfer).unwrap().edge_names = vec![stored.clone()];
+    s.refresh();
+    assert_eq!(reselect(&s, "WallChamfer"), Some(stored), "{:?}", error(&s, "WallChamfer"));
+    let failed: Vec<String> =
+        s.doc.features.iter().filter(|f| s.model.result(f.id).is_some_and(|r| r.error.is_some())).map(|f| f.name.clone()).collect();
+    assert_eq!(failed, ["WallChamfer"], "only the chamfer asks");
+    // No chamfer was built on another edge: the part is the one without it.
+    let without = volume_of(&s, "Body1");
+    assert!(without > built + 1e-3, "{without} vs {built}");
+
+    // Picked again it is the chamfer on the wall.
+    s.doc_mut().feature_mut(chamfer).unwrap().edge_names = exact;
+    s.refresh();
+    assert_eq!(error(&s, "WallChamfer"), None);
+    let again = volume_of(&s, "Body1");
+    assert!((again - built).abs() < 1e-9, "{again} vs {built}");
+}
+
 /// #3902: a design saved before the pieces of a face were numbered by place opens with its
 /// features marked `kernel_piece_order`, and evaluates: its pieces are named alike every time it
 /// is evaluated. (Which numbers they get is not promised to be the ones it was saved with.)
