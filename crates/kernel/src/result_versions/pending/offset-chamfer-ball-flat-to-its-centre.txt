@@ -1,0 +1,1 @@
+offset: a ball's flat face chamfered to its centre in a chamfer put back by Move/Offset Faces builds the cone to its apex, where it was refused
