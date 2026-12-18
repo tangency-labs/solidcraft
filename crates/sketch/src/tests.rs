@@ -6399,3 +6399,94 @@ fn crossing_loops_of_a_large_simple_polygon_search_for_no_curve() {
     assert_eq!(crossing_loops(&sk), Vec::new());
     assert_eq!(ID_SEARCHES.with(std::cell::Cell::get), 0, "id searches in the crossing check");
 }
+
+/// A circle of r 2.5 inside one of r 150, with `spiral` crossing both once (#34743).
+fn rings_and_spline(start_x: f64, spline_first: bool, chord: bool) -> Sketch {
+    const PTS: [(f64, f64); 20] = [
+        (0.0, 0.0),
+        (17.921, 6.152),
+        (29.904, 23.275),
+        (31.09, 47.586),
+        (18.605, 73.47),
+        (-7.823, 94.413),
+        (-45.666, 104.109),
+        (-89.829, 97.58),
+        (-133.31, 72.144),
+        (-168.201, 28.068),
+        (-186.89, -31.186),
+        (-183.301, -99.197),
+        (-153.992, -167.28),
+        (-98.944, -225.569),
+        (-21.905, -264.357),
+        (69.77, -275.514),
+        (165.812, -253.794),
+        (254.186, -197.841),
+        (322.573, -110.74),
+        (360.0, 0.0),
+    ];
+    let mut sk = Sketch::default();
+    let circles = |sk: &mut Sketch| {
+        sk.add_circle(v(0.0, 0.0), 2.5, None, None).unwrap();
+        sk.add_circle(v(0.0, 0.0), 150.0, None, None).unwrap();
+    };
+    if !spline_first {
+        circles(&mut sk);
+    }
+    let pts = PTS.iter().enumerate().map(|(i, p)| sk.add_point(v(if i == 0 { start_x } else { p.0 }, p.1), None).unwrap()).collect();
+    sk.add_curve(CurveKind::Spline { pts, control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap();
+    if spline_first {
+        circles(&mut sk);
+    }
+    if chord {
+        // Cuts the small circle left of the spline, so the arc they share is open.
+        let (a, b) = (sk.add_point(v(-1.0, -2.291_287_847_477_92), None).unwrap(), sk.add_point(v(-1.0, 2.291_287_847_477_92), None).unwrap());
+        sk.add_curve(CurveKind::Line { a, b }, None).unwrap();
+    }
+    sk
+}
+
+#[test]
+fn a_spline_crossing_two_circles_once_leaves_their_shared_edge_shared() {
+    let disc = std::f64::consts::PI * 150.0 * 150.0;
+    for (start_x, spline_first, chord) in
+        [(0.0, false, false), (1.0, false, false), (0.0, true, false), (1.0, true, false), (0.0, false, true), (0.0, true, true)]
+    {
+        let case = format!("start {start_x}, spline first {spline_first}, chord {chord}");
+        let regions: Vec<_> = find_profiles(&rings_and_spline(start_x, spline_first, chord)).into_iter().map(|p| p.region).collect();
+        assert_eq!(regions.len(), if chord { 3 } else { 2 }, "{case}");
+        if !chord {
+            let seams: Vec<Vec2> = regions
+                .iter()
+                .flat_map(|r| std::iter::once(&r.outer).chain(&r.holes))
+                .flat_map(|l| &l.segs)
+                .filter(|s| matches!(s, Seg2::Arc { radius, .. } if *radius < 3.0))
+                .map(Seg2::start)
+                .collect();
+            assert_eq!(seams.len(), 2, "{case}");
+            assert!(seams[0].dist(seams[1]) < 1e-9, "{case}: {seams:?}");
+        }
+        let merged = merge_regions(&regions);
+        assert_eq!(merged.len(), 1, "{case}: {merged:?}");
+        assert!(merged[0].holes.is_empty(), "{case}: {:?}", merged[0].holes);
+        assert!((merged[0].outer.signed_area().abs() - disc).abs() < 1e-3, "{case}: {}", merged[0].outer.signed_area());
+    }
+}
+
+#[test]
+fn a_spline_crossing_a_shared_straight_side_once_leaves_it_shared() {
+    // The square's side is shared by the square and the ring round it; only the ring's loop
+    // runs along the spline.
+    let mut sk = Sketch::default();
+    sk.add_circle(v(0.0, 0.0), 150.0, None, None).unwrap();
+    let corners: Vec<usize> = [(-2.0, -2.0), (2.0, -2.0), (2.0, 2.0), (-2.0, 2.0)].iter().map(|p| sk.add_point(v(p.0, p.1), None).unwrap()).collect();
+    for (&a, &b) in corners.iter().zip(corners.iter().cycle().skip(1)) {
+        sk.add_curve(CurveKind::Line { a, b }, None).unwrap();
+    }
+    let pts = [(0.0, 0.0), (17.921, 6.152), (90.0, 70.0), (200.0, 160.0)].iter().map(|p| sk.add_point(v(p.0, p.1), None).unwrap()).collect();
+    sk.add_curve(CurveKind::Spline { pts, control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap();
+    let regions: Vec<_> = find_profiles(&sk).into_iter().map(|p| p.region).collect();
+    assert_eq!(regions.len(), 2);
+    let merged = merge_regions(&regions);
+    assert_eq!(merged.len(), 1, "{merged:?}");
+    assert!(merged[0].holes.is_empty(), "{:?}", merged[0].holes);
+}

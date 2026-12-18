@@ -1,0 +1,1 @@
+sketch: a circle or line that a spline or other free-form curve crosses is cut at the exact crossing by every profile along it, so the regions either side of it join instead of extruding as two bodies (#34743)
