@@ -1277,12 +1277,13 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     // A left press with the preset's keys (Alias: Shift+Alt) navigates until the button is let
     // go (kept through the release frame, so the end of the drag doesn't select either).
     if primary_pressed && inside && !zoom_drag && !app.viewport.form_shift_press {
+        let press = crate::viewport_manipulation::input::primary_press(ui).or(hover);
         let empty_space = |app: &SolveApp| {
-            if hover.is_some_and(|p| crate::forms_prototype::owns_pointer(app, &projection(app, rect), p)) {
+            if press.is_some_and(|p| crate::forms_prototype::owns_pointer(app, &projection(app, rect), p)) {
                 return false;
             }
             app.viewport.context_menu.is_none()
-                && hover.is_some_and(|p| {
+                && press.is_some_and(|p| {
                     // The free canvas owns navigation, including gray letterbox. Its
                     // invisible continuation of the camera ray contains no pickable scene.
                     if !picking || !rect.contains(p) {

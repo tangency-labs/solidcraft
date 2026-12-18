@@ -112,7 +112,10 @@ pub(crate) fn sink(app: &SolveApp) -> IntentSink {
 /// Called from the existing OK boundary while the dialog is temporarily out
 /// of app.dialog. This adapter never executes a document command itself.
 pub(crate) fn can_apply(app: &SolveApp, d: &Dialog) -> bool {
-    !crate::canvas::extrude::editing(app, d) && app.extrude_session.transaction.as_ref().is_none_or(|t| !t.matches(app, d) || t.edit.can_apply())
+    // Revision or pick changes invalidate updates, but a live sample
+    // still belongs to this opening until the rollback has finished.
+    !crate::canvas::extrude::editing(app, d)
+        && app.extrude_session.transaction.as_ref().is_none_or(|t| t.session != app.session.uid || t.opened != d.opened || t.edit.can_apply())
 }
 
 pub(crate) fn preview(app: &SolveApp) -> Option<&PreviewTag> {

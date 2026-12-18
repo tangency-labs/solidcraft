@@ -235,7 +235,7 @@ pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
         end(app);
         return;
     }
-    let Some(mut target) = d.plane.target(p) else { return };
+    let Some(mut target) = d.plane.target(proj, p) else { return };
     let dir = proj.ray(p).1;
     let Ok(placement) = app.session.occurrence_placement(&d.path) else {
         end(app);

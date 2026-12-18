@@ -893,6 +893,13 @@ fn registration_checks_nested_members_and_every_finite_mode() {
     let check = |schema: serde_json::Value| audit(["test.rows"], "", &[definition], |_| Some(schema.clone()), |_| true);
     check(schema.clone()).unwrap();
     let mut changed = schema.clone();
+    changed["allOf"][0]["properties"]["origin"].as_object_mut().unwrap().remove("items");
+    assert!(check(changed.clone()).unwrap_err().contains("unconstrained tuple tail"));
+    changed["allOf"][0]["properties"]["origin"]["maxItems"] = json!(2);
+    check(changed.clone()).unwrap();
+    changed["allOf"][0]["required"] = json!(["mode", "width"]);
+    assert!(check(changed).unwrap_err().contains("width"));
+    let mut changed = schema.clone();
     changed["$defs"]["row"]["properties"]["spacing"] = json!({"type":"number"});
     assert!(check(changed).unwrap_err().contains("rows[].spacing"));
     let mut changed = schema.clone();
@@ -1164,6 +1171,10 @@ fn registration_counts_exclusive_mode_matches_before_narrowing() {
             .map(|report| report.iter().any(|line| line.contains("no finite discriminator")))
     };
     let branches = json!([{"enum":["split","full"]},{"const":"full"}]);
+    for excluded in [json!({"type":"null","enum":["full",null]}), json!({"type":["null"],"const":"full"})] {
+        let mode = json!({"oneOf":[{"enum":["split","full"]},excluded]});
+        assert!(check(mode).unwrap_err().contains("unclassified mode full"));
+    }
     assert!(!check(json!({"oneOf":branches})).unwrap());
     assert!(check(json!({"anyOf":branches})).unwrap_err().contains("unclassified mode full"));
     assert!(!check(json!({"oneOf":[{"$ref":"#/$defs/both"},{"const":"full"},{"const":"full"}]})).unwrap());
@@ -1286,6 +1297,10 @@ fn selection_dimensions_resolve_links_and_reject_ambiguous_or_stale_fields() {
         )
     };
     let reports = [report(0), report(3)];
+    let angle = node("tool/angle", value(ValueType::Angle, ValueData::Angle(1.0)));
+    let wrong = [(report(2).1.id, angle.id.clone())];
+    let axes = [bindings[2].clone(), Binding::angle(angle.id.clone())];
+    assert!(selection.collect(&instance, &axes, &[fields[2].clone(), angle], &wrong, [report(2)]).is_err());
     let mut dims = selection.collect(&instance, &bindings, &fields, &[], reports.clone()).unwrap();
     assert!(dims.activate(&reports[1].1.id));
     assert!(matches!(dims.access(), Some(Access::ReadOnly)));

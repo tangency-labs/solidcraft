@@ -175,6 +175,10 @@ fn submit(app: &mut SolveApp, source: Source, candidate: Candidate, done: bool) 
         return Err("Move target changed".into());
     }
     let t = app.move_session.active.as_mut().filter(|t| t.source == source).ok_or("stale Move grip")?;
+    // A press on an incomplete expression must not author its repair value.
+    if !done && t.sequence == 0 && candidate == t.initial && matches!(candidate, Candidate::Turn(_)) {
+        return Ok(());
+    }
     if done && candidate == t.initial {
         // Returning to the press restores expressions, including a baked ring.
         cancel(app);

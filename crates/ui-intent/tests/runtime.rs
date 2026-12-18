@@ -829,11 +829,17 @@ mod manipulation_edits {
         let mut cx = session(1);
         cx.handle(FIRST, begin(), reduce).unwrap();
         cx.handle(FIRST, update(1, [5.0, 6.0]), reduce).unwrap();
+        let revoked = cx.preview().unwrap().clone();
         assert_eq!(cx.handle(FIRST, update(2, [18.0, 9.0]), reduce), Err(Rejection::Invalid));
         assert!(cx.is_editing());
         assert_eq!(cx.draft().xy, [5.0, 6.0]);
         assert!(cx.preview().is_none());
-        cx.handle(FIRST, commit(3, [1.0, 2.0]), reduce).unwrap();
+        cx.handle(FIRST, update(3, [3., 4.]), reduce).unwrap();
+        let corrected = cx.preview().unwrap().clone();
+        cx.handle(FIRST, update(4, [4., 5.]), reduce).unwrap();
+        assert!(!cx.accepts_intermediate(&revoked));
+        assert!(cx.accepts_intermediate(&corrected));
+        cx.handle(FIRST, commit(5, [1.0, 2.0]), reduce).unwrap();
         assert!(cx.can_apply());
     }
 
@@ -964,6 +970,20 @@ mod manipulation_edits {
         cx.handle_pair(FIRST, accept, pair(), reduce).unwrap();
         assert_eq!(cx.draft(), &Draft { xy: [2.0, 1.0], expression: "1 + 1".into(), sum: 3.0 });
         assert!(cx.can_apply());
+    }
+
+    #[test]
+    fn paired_field_cancel_releases_only_the_current_host_and_attempt() {
+        let mut cx = session(1);
+        cx.handle_pair(FIRST, exact(&cx, 7., Phase::Live), pair(), reduce).unwrap();
+        let cancel = exact(&cx, 2., Phase::Cancel);
+        assert!(matches!(cx.handle_pair(SECOND, cancel.clone(), pair(), reduce), Err(Rejection::Stale(_))));
+        cx.handle_pair(FIRST, cancel.clone(), pair(), reduce).unwrap();
+        assert!(cx.can_apply());
+        assert_eq!(cx.draft(), &initial());
+        cx.handle_pair(FIRST, exact(&cx, 8., Phase::Live), pair(), reduce).unwrap();
+        assert!(matches!(cx.handle_pair(FIRST, cancel, pair(), reduce), Err(Rejection::Stale(_))));
+        assert!(!cx.can_apply());
     }
 
     #[test]

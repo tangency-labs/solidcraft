@@ -34,11 +34,10 @@ pub(super) fn guide(painter: &Painter, proj: &Proj, from: Pos2, to: Pos2) {
     painter.extend(crate::ui_kit::dashed_line(&[from - reach, from + reach], clip, Stroke::new(t.space_2, t.accent), t.space_2, t.space_4));
 }
 
-/// A free drag through the exact picked point. Keep both camera and
-/// basis from pointer-down, even when the moved occurrence is reprojected.
+/// Keep the exact picked point and plane from pointer-down. The ray
+/// follows the live camera so the grab survives zoom during a drag.
 #[derive(Clone, Debug)]
 pub(crate) struct ViewDrag {
-    proj: Proj,
     origin: Vec3,
     axes: [Vec3; 2],
     pair: Pair,
@@ -48,11 +47,11 @@ impl ViewDrag {
     pub(crate) fn begin(proj: &Proj, at: Pos2, origin: Vec3) -> Option<Self> {
         let axes = view_plane_basis(proj, at)?;
         let pair = Pair::new(xyz(origin), axes.map(xyz), ray(proj, at), solidcraft_kernel::lines::line_line_closest)?;
-        Some(Self { proj: *proj, origin, axes, pair })
+        Some(Self { origin, axes, pair })
     }
 
-    pub(crate) fn target(&self, p: Pos2) -> Option<Vec3> {
-        let [a, b] = self.pair.travel(ray(&self.proj, p))?;
+    pub(crate) fn target(&self, proj: &Proj, p: Pos2) -> Option<Vec3> {
+        let [a, b] = self.pair.travel(ray(proj, p))?;
         let [u, v] = self.axes.map(xyz);
         let point: Vec3 = affine::parallelogram_point(xyz(self.origin), u, v, a, b).into();
         point.is_finite().then_some(point)
@@ -93,6 +92,7 @@ struct Capture {
     handle: Handle,
     basis: [Vec3; 2],
     initial: Candidate,
+    last: Candidate,
     solver: Resolver,
     contact: Option<Contact>,
     head: Option<(Pos2, egui::Vec2, f64)>,
@@ -132,6 +132,7 @@ impl Capture {
             handle,
             basis,
             initial,
+            last: initial,
             solver,
             head,
             contact: input::grabbed(controls.pointers, from),
@@ -148,8 +149,17 @@ impl Capture {
         };
         let step = if matches!(self.handle, Handle::Ring(_)) { 5f64.to_radians() } else { step };
         let snap = if crate::tool_modifiers::manipulator_free() { Snap::Free } else { Snap::Step(step) };
-        let next = self.solver.resolve(sample, snap).ok()?;
-        Some((change(self.handle, self.basis, self.initial, next)?, next))
+        // A ray through the pivot carries no direction. Preserve the last
+        // accepted turn even on Up; the solver keeps the previous winding.
+        let ring = matches!(self.handle, Handle::Ring(_));
+        if !ring || self.proj.to_screen(self.triad.center) != Some(point) {
+            match self.solver.resolve(sample, snap) {
+                Ok(next) => self.last = next,
+                Err(solidcraft_manipulation::ResolveError::Unavailable) if ring => {}
+                Err(_) => return None,
+            }
+        }
+        Some((change(self.handle, self.basis, self.initial, self.last)?, self.last))
     }
 
     fn valid(&self, t: &Triad, epoch: u64) -> bool {
@@ -294,9 +304,15 @@ impl Rotation {
     fn advance(&mut self, at: Pos2, snap: Snap<'_>) -> Option<f64> {
         // Keep the original branch when returning to an edge-on grab.
         let point = if at == self.grab.0 { self.grab.1 } else { self.dial.point(&self.proj, at, self.last, self.projected)? };
-        let Candidate::Turn(angle) = self.solver.resolve_dial(point, snap).ok()? else { return None };
-        self.last = angle;
-        Some(angle)
+        if !self.projected && self.proj.to_screen(self.dial.centre) == Some(at) {
+            return Some(self.last);
+        }
+        match self.solver.resolve_dial(point, snap) {
+            Ok(Candidate::Turn(angle)) => self.last = angle,
+            Err(solidcraft_manipulation::ResolveError::Unavailable) => {}
+            _ => return None,
+        }
+        Some(self.last)
     }
 }
 

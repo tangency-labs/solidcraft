@@ -611,6 +611,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut set: Option<(String, bool)> = None;
     let hide_design_unit = app.ui.dimension_hide_design_unit;
     let mut toggle_hide_design_unit = false;
+    let mut toggle_alignment = false;
     let mut toggle_projection = false;
     // Snap to point-cloud samples (#14352): a drawing mode, so it sits under Snap here and not in
     // Preferences; kept for the next sketch. Only a design with a point cloud shows it, so the
@@ -822,6 +823,8 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
                 cloud_snap_clicked = crate::ui_kit::checkbox_row(ui, "snap_to_point_clouds", tr!("ui.palette_snap_to_point_clouds"), cloud_snap);
             }
             if key == "show_dimensions" {
+                toggle_alignment =
+                    crate::ui_kit::checkbox_row(ui, "align_dimension_text", tr!("ui.align_dimension_text"), app.viewport.align_dimension_text);
                 toggle_projection = crate::ui_kit::checkbox_row(ui, "screen_dimensions", tr!("ui.screen_dimensions"), app.viewport.screen_dimensions);
                 toggle_hide_design_unit = crate::ui_kit::checkbox_row(
                     ui,
@@ -941,6 +944,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     if cloud_snap_clicked {
         app.preferences.sketch_snap_to_point_clouds = !cloud_snap;
+    }
+    if toggle_alignment {
+        app.viewport.align_dimension_text = !app.viewport.align_dimension_text;
     }
     if toggle_projection {
         app.viewport.screen_dimensions = !app.viewport.screen_dimensions;

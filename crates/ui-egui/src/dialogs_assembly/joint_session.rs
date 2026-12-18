@@ -249,7 +249,7 @@ pub(crate) fn sink(app: &SolveApp) -> IntentSink {
 }
 
 pub(crate) fn can_apply(app: &SolveApp, d: &Dialog) -> bool {
-    app.joint_session.transaction.as_ref().is_none_or(|t| !t.matches(app, d) || t.edit.can_apply())
+    app.joint_session.transaction.as_ref().is_none_or(|t| t.opened != d.opened || t.edit.can_apply())
 }
 
 fn write(app: &SolveApp, d: &mut Dialog, field: &NodeId, value: &ValueData, initial: &[String; 4]) -> Result<(), String> {
@@ -324,9 +324,6 @@ pub(crate) fn cancel(app: &mut SolveApp) {
     // restore values still owned by this attempt. Preserve the new picks.
     let Some(d) = app.dialog.as_mut().filter(|d| d.opened == t.opened) else { return };
     d.drag_undo.cancel_handle();
-    if !t.same_frame(d) {
-        return;
-    }
     let Kind::Assembly(Asm::Joint(f)) = &mut d.kind else { return };
     let Some(original) = before.as_ref().and_then(form) else { return };
     for (i, target) in f.offset.iter_mut().chain(std::iter::once(&mut f.angle)).enumerate() {

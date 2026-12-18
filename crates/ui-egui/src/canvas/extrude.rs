@@ -52,10 +52,17 @@ pub(crate) struct DraftWall {
     section: Option<(u64, Vec<cad_values::Region2>)>,
 }
 
+#[derive(Clone, Copy)]
+struct DraftSupport {
+    wall: extrude::NeutralWall,
+    radii: (f64, f64),
+    face_on: bool,
+}
+
 /// Match the builder's profile union. A shared seam is not a wall, and
 /// selecting a hole's inner disk removes that hole from the draft limits.
 /// Thin walls use the command's generated section, including open chains.
-fn draft_support(app: &mut SolveApp, base: Vec3) -> Option<(extrude::NeutralWall, (f64, f64))> {
+fn draft_support(app: &mut SolveApp, base: Vec3) -> Option<DraftSupport> {
     let d = app.dialog.as_ref()?;
     let items = &d.inputs.first()?.items;
     let state = crate::open_meshing::session_world(&app.session);
@@ -104,15 +111,20 @@ fn draft_support(app: &mut SolveApp, base: Vec3) -> Option<(extrude::NeutralWall
         merged = solidcraft_engine::sketch::merge_regions(&regions.iter().copied().cloned().collect::<Vec<_>>());
         regions = merged.iter().collect();
     }
-    let (right, _, back) = app.cam.basis();
-    let wall = extrude::neutral_wall(&support, base, &regions, right, back)?;
+    let (right, up, back) = app.cam.basis();
+    // Looking down the extrusion, every wall section can be edge-on.
+    // Rank the same analytic rim from the side for the screen dial's foot.
+    let (wall, face_on) = match extrude::neutral_wall(&support, base, &regions, right, back) {
+        Some(wall) => (wall, false),
+        None => (extrude::neutral_wall(&support, base, &regions, right, up)?, true),
+    };
     let kept = match &mut app.dialog.as_mut()?.kind {
         Kind::Extrude { smart, .. } => &mut smart.taper_radii,
         Kind::Surface(crate::dialogs_surface::Surf::Extrude { .. }) => &mut app.viewport.drag_extrude.surface_radii,
         _ => return None,
     };
     let radii = super::taper_radii_kept(kept, &regions);
-    (radii.0.is_finite() && radii.0 > 0. && radii.1 > 0.).then_some((wall, radii))
+    (radii.0.is_finite() && radii.0 > 0. && radii.1 > 0.).then_some(DraftSupport { wall, radii, face_on })
 }
 
 /// Only independently editable sides have their own draft handle.
@@ -191,11 +203,18 @@ impl Presentation {
                 Slot::ToOffset2 => (base, if to2? < 0. { -normal } else { normal }, to2?.abs(), 1.),
                 Slot::StartOffset => (base, normal, -slot.value(d, app).ok()?, 1.),
                 Slot::Taper | Slot::Taper2 => {
-                    let (wall, radii) = draft?;
+                    let DraftSupport { wall, radii, face_on } = draft?;
                     let second = if both { Some(length2?) } else { None };
                     let height = draft_height(slot, length?, second, linked)?;
                     let (axis, l) = if slot == Slot::Taper2 || (both && linked && length?.abs() <= 1e-9) { (n2, length2?) } else { (n, length?) };
-                    let [zero, turn] = wall.turn(axis, l)?;
+                    let [zero, turn] = if face_on {
+                        // Only the presentation changes. The model still owns
+                        // the signed angle, neutral rim and both end limits.
+                        let (_, up, back) = app.cam.basis();
+                        if slot == Slot::Taper2 { [(-up).into(), back.into()] } else { [up.into(), (-back).into()] }
+                    } else {
+                        wall.turn(axis, l)?
+                    };
                     let (lo, hi) = super::taper_limits(radii, height);
                     turns.push((slot, zero));
                     return Some((fields::datum(wall.foot).ok()?, turn, Some((lo.to_radians(), hi.to_radians()))));

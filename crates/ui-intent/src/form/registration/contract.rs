@@ -43,6 +43,12 @@ impl Contract {
         // Never derive modes from captions or the current selection.
         let mut modes = Modes::Absent;
         if path == "mode" {
+            let admits_string =
+                schema.get("type").is_none_or(|ty| ty == "string" || ty.as_array().is_some_and(|types| types.iter().any(|ty| ty == "string")));
+            if !admits_string {
+                self.parameters.insert(path.to_owned());
+                return Ok(Modes::NoStrings);
+            }
             for variants in [schema["enum"].as_array().map(Vec::as_slice), schema.get("const").map(std::slice::from_ref)].into_iter().flatten() {
                 let mut constraint = BTreeSet::new();
                 for value in variants.iter().filter(|v| !v.is_null()) {
@@ -99,7 +105,11 @@ impl Contract {
             nested = true;
         }
         if let Some(tuple) = schema.get("prefixItems") {
-            for (index, item) in tuple.as_array().ok_or_else(|| format!("invalid tuple at {path}"))?.iter().enumerate() {
+            let tuple = tuple.as_array().ok_or_else(|| format!("invalid tuple at {path}"))?;
+            if schema.get("items").is_none() && schema["maxItems"].as_u64().is_none_or(|limit| limit > tuple.len() as u64) {
+                return Err(format!("unconstrained tuple tail at {path}"));
+            }
+            for (index, item) in tuple.iter().enumerate() {
                 self.visit(root, item, &format!("{path}[{index}]"), depth + 1, remaining)?;
             }
             nested = true;
@@ -111,8 +121,7 @@ impl Contract {
         // An object alternative may only require an input declared by
         // the enclosing schema. Keep auditing its slot even when this
         // branch has no properties of its own.
-        if !nested
-            && path.is_empty()
+        if path.is_empty()
             && let Some(required) = schema.get("required")
         {
             for name in required.as_array().ok_or("invalid required list")? {

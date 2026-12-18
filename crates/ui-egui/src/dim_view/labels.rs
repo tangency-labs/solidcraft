@@ -52,9 +52,11 @@ pub(crate) fn witnesses(frame: DimFrame, lay: &mut DimLayout, px: f64, half: Vec
         }
         DimFrame::Angular { vertex, d0, sweep } => {
             let leader = ArcWitness::angular_label(vertex, d0, sweep, lay.text, px)?;
-            if leader.extension {
+            if leader.extension || leader.contact != lay.text {
                 *lay = dim_layout_reaching(&frame, Some(encode_text(&frame, leader.contact)), px, half, reach);
-                lay.lines.truncate(lay.extensions + 1);
+                if leader.extension {
+                    lay.lines.truncate(lay.extensions + 1);
+                }
             }
             lay.text = leader.label;
             lay.text_dir = leader.tangent;
@@ -150,6 +152,17 @@ pub(crate) fn paint(painter: &Painter, at: Pos2, angle: f32, galley: Arc<Galley>
     }
 }
 
+/// A label displaced by layout starts a drag at its visible centre.
+pub(super) fn arrange_model(m: &mut ModelDim, proj: &crate::viewport::Proj, r: Rect, displaced: bool) {
+    if displaced
+        && let Some((plane, origin)) = m.on_plane.as_deref_mut()
+        && let Some(point) = super::on_plane(proj, plane, r.center()).filter(|p| p.is_finite())
+    {
+        *origin = point;
+    }
+    m.text = r;
+}
+
 pub(crate) struct Batch {
     layout: LabelLayout,
     boxes: Vec<LabelBox>,
@@ -173,7 +186,14 @@ impl Batch {
 
     /// The callback updates exactly the feature hit boxes used on the
     /// next frame. Rows that cannot fit remain accessible from the list.
-    pub(crate) fn finish(mut self, app: &mut SolveApp, ui: &egui::Ui, painter: &Painter, mut feature: impl FnMut(usize, Rect, bool)) {
+    pub(crate) fn finish(
+        mut self,
+        app: &mut SolveApp,
+        ui: &egui::Ui,
+        painter: &Painter,
+        proj: &crate::viewport::Proj,
+        mut feature: impl FnMut(usize, Rect, bool),
+    ) {
         let original: Vec<_> = self.boxes.iter().map(|b| b.rect.center()).collect();
         let hidden = self.layout.arrange(&mut self.boxes);
         let mut overflow = vec![false; self.labels.len()];
@@ -205,7 +225,7 @@ impl Batch {
             match label.owner {
                 Owner::Feature(index, _) => feature(index, if overflow[i] { Rect::NOTHING } else { r }, open),
                 Owner::Model(mut m) => {
-                    m.text = r;
+                    arrange_model(&mut m, proj, r, !overflow[i] && r.center() != original[i]);
                     if open {
                         super::open_model(app, m.clone());
                     }

@@ -5248,6 +5248,10 @@ fn annotation_layout_projection_keeps_the_dimension_and_its_undo_history() {
     let undo = h.app.session.undo.len();
     let value = model_text_shape(&h, "d2").galley.text().to_owned();
     assert!(!h.app.viewport.screen_dimensions);
+    assert_eq!(model_text_shape(&h, "d2").angle, 0.);
+    let align = crate::ui_kit::Item::action("ui.alignDimensionText", "Align dimension text", "dimension");
+    crate::context_menu::run_item(&mut h.app, &align, egui::Pos2::ZERO);
+    h.settle();
     let aligned = model_text_shape(&h, "d2");
     assert!((aligned.angle.abs() - std::f32::consts::FRAC_PI_2).abs() < 0.01);
     let item = crate::ui_kit::Item::action("ui.screenDimensions", "Project dimensions", "dimension");
@@ -5439,4 +5443,34 @@ fn selection_dimensions_keep_a_clamped_label_hittable_after_pan() {
     let at = egui::Pos2::from(model_text(&h, "d1"));
     assert!(rect.contains(at));
     assert_eq!(crate::dim_view::model_hit(at).unwrap().param.as_deref(), Some("d1"));
+}
+
+#[test]
+fn selection_dimensions_cancel_a_blocked_interruption_and_consume_the_label_press() {
+    use crate::feature_dims::provider::offset;
+    for lost in [false, true] {
+        let (mut h, distance) = plate_values_shown();
+        let feature = h.app.viewport.edit_feature.unwrap();
+        let from = crate::scenario::handle_at(&format!("feature_value_text:{distance}")).unwrap();
+        let to = from + egui::vec2(44., 24.);
+        let selection = h.app.session.selection.clone();
+        drag_label_preview(&mut h, from, to);
+        assert_ne!(offset(&h.app, true, feature, &distance), egui::Vec2::ZERO);
+        if lost {
+            let blocked = crate::ui_kit::input_blocked();
+            crate::ui_kit::set_input_blocked(true);
+            let input = crate::input_sources::PointerFrame { dropped: 1, ..Default::default() };
+            h.frame_with_input(Vec::new(), input);
+            crate::ui_kit::set_input_blocked(blocked);
+        } else {
+            let outside = h.app.viewport.rect.unwrap().right_center() + egui::vec2(20., 0.);
+            h.frame_with(vec![egui::Event::PointerMoved(outside)]);
+        }
+        assert_eq!(offset(&h.app, true, feature, &distance), egui::Vec2::ZERO);
+        h.frame_with(vec![egui::Event::PointerMoved(to)]);
+        assert!(h.app.viewport.boxsel.is_none());
+        h.frame_with(vec![label_button(to, false)]);
+        assert_eq!(h.app.session.selection, selection);
+        assert_eq!(offset(&h.app, true, feature, &distance), egui::Vec2::ZERO);
+    }
 }

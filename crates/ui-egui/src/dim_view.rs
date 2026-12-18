@@ -1253,7 +1253,7 @@ fn open_model(app: &mut SolveApp, d: ModelDim) -> bool {
     use crate::feature_dims::provider::{self, Route};
     if d.on_plane.is_none() && app.viewport.edit_dimensions == Some(d.sketch) {
         match provider::activate(app, false, d.sketch, &d.id) {
-            Some(Route::Revealed) => return true,
+            Some(Route::Revealed | Route::Unavailable) => return true,
             Some(Route::ReadOnly) => {
                 app.set_status(tr!("ui.dim_view.driven_no_value"), false);
                 return true;
@@ -2203,7 +2203,12 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
         let away = first_point(sk, &c.kind).and_then(|p| centres.get(p).copied()).unwrap_or(anchor);
         let reach = dim_reach(sk, &c.kind);
         let text = c.text.or_else(|| default_text(&frame, away, px, half));
-        let mut lay = dim_layout_reaching(&frame, text, px, half, reach);
+        let aligned = app.viewport.align_dimension_text && !app.viewport.screen_dimensions;
+        let mut lay = if aligned {
+            solidcraft_engine::sketch::DimLayout::line_aligned(&frame, text, px, half, reach)
+        } else {
+            dim_layout_reaching(&frame, text, px, half, reach)
+        };
         let plane_text = lay.text;
         let projected = if app.viewport.screen_dimensions { labels::screen_linear(frame, lay.text, px, size, egui::Vec2::ZERO, to) } else { None };
         let screen = projected.is_some();
@@ -2246,7 +2251,7 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
             }
         }
         let Some(tc) = to(lay.text) else { continue };
-        let angle = labels::angle(&lay, px, app.viewport.screen_dimensions, to);
+        let angle = labels::angle(&lay, px, !aligned, to);
         let r = labels::bounds(tc, size, angle);
         if !is_draft && !r.intersects(painter.clip_rect()) {
             continue;
@@ -3368,6 +3373,25 @@ pub fn drawn() -> Vec<(String, Pos2)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn annotation_layout_uses_the_arranged_plane_origin_for_a_drag() {
+        let mut h = crate::scenario::Harness::new();
+        let sketch = h.app.run("sketch.create", serde_json::json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.line", serde_json::json!({"points":[[0,0],[10,0]]})).unwrap();
+        h.call("ui.view", serde_json::json!({"view":"top"}));
+        h.settle();
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let plane = h.app.session.world_state().unwrap().sketch(sketch).unwrap().plane;
+        let mut model =
+            ModelDim { sketch, id: "d1".into(), param: None, driven: None, text: Rect::NOTHING, on_plane: Some(Box::new((plane, Vec2::ZERO))) };
+        let centre = proj.rect.center() + egui::vec2(45., 26.);
+        let r = Rect::from_center_size(centre, egui::vec2(35., 18.));
+        labels::arrange_model(&mut model, &proj, r, true);
+        assert_eq!(model.text, r);
+        let (plane, point) = *model.on_plane.unwrap();
+        assert!(proj.to_screen(plane.to_world(point)).unwrap().distance(centre) < 0.01);
+    }
 
     #[test]
     fn annotation_layout_points_inward_on_bores_and_clamps_to_partial_arcs() {

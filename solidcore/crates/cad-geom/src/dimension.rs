@@ -106,7 +106,7 @@ pub fn linear_witnesses(a: Vec2, b: Vec2, label: Vec2) -> Option<[Vec2; 2]> {
     linear_along(a, b, b - a, label)
 }
 
-/// As [linear_witnesses], with an explicit axis for a horizontal or vertical
+/// As [`linear_witnesses`], with an explicit axis for a horizontal or vertical
 /// dimension. Moving the label along the line leaves the witnesses in place.
 pub fn linear_along(a: Vec2, b: Vec2, dir: Vec2, label: Vec2) -> Option<[Vec2; 2]> {
     let normal = dir.normalized()?.perp();
@@ -170,6 +170,9 @@ impl ArcWitness {
         label: Vec2,
         minimum: f64,
     ) -> Option<Leader> {
+        if !minimum.is_finite() || minimum < 0. {
+            return None;
+        }
         let start = first.normalized()?.angle();
         Self {
             centre,
@@ -177,7 +180,7 @@ impl ArcWitness {
             start,
             sweep,
         }
-        .angle(label)
+        .angle_with_minimum(label, minimum)
     }
 
     // Nearest direction on the signed interval. Choose the starting
@@ -221,10 +224,19 @@ impl ArcWitness {
     /// component sets tangent extension. Behind the vertex keep a positive
     /// radius without reflecting the dimension to the opposite ray.
     pub fn angle(self, label: Vec2) -> Option<Leader> {
+        self.angle_with_minimum(label, 0.)
+    }
+
+    fn angle_with_minimum(self, label: Vec2, minimum: f64) -> Option<Leader> {
         let (ray, extension) = self.direction(label)?;
         let tangent = ray.perp() * self.sweep.signum();
         if !extension {
-            return Some(Leader {
+            let label = if (label - self.centre).len() < minimum {
+                self.centre + ray * minimum
+            } else {
+                label
+            };
+            return label.is_finite().then_some(Leader {
                 contact: label,
                 label,
                 tangent,
@@ -234,7 +246,7 @@ impl ArcWitness {
         let delta = label - self.centre;
         let along = delta.dot(ray);
         let radius = if along > crate::vec_geom::EPS {
-            along
+            along.max(minimum)
         } else {
             self.radius
         };
@@ -352,6 +364,31 @@ mod tests {
                     < 1e-12
             );
             assert!((leader.back(2.).unwrap().dist(leader.contact) - 2.).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn annotation_angle_applies_the_minimum_only_to_dimension_labels() {
+        for sign in [-1., 1.] {
+            let arc = ArcWitness {
+                centre: Vec2::ZERO,
+                radius: 8.,
+                start: 0.,
+                sweep: sign * TAU / 4.,
+            };
+            let at = |p| ArcWitness::angular_label(arc.centre, Vec2::X, arc.sweep, p, 2.).unwrap();
+            let cursor = Vec2::new(0.5, sign * 0.5);
+            let inside = at(cursor);
+            assert!(!inside.extension);
+            assert!(inside.contact.dist(cursor.normalized().unwrap() * 2.) < 1e-12);
+            assert_eq!(inside.label, inside.contact);
+            assert_eq!(arc.angle(cursor).unwrap().contact, cursor);
+            let outside = Vec2::new(-1., sign * 0.5);
+            let extended = at(outside);
+            assert!(extended.extension);
+            assert!(extended.contact.dist(Vec2::new(0., sign * 2.)) < 1e-12);
+            assert!(extended.label.dist(Vec2::new(-1., sign * 2.)) < 1e-12);
+            assert!(arc.angle(outside).unwrap().label.dist(outside) < 1e-12);
         }
     }
 

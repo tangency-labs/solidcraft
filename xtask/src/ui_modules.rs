@@ -311,7 +311,7 @@ fn check_handlers(rows: &[Value], previous: &[Value]) -> Result<(), String> {
     Ok(())
 }
 
-fn viewport_inventory(root: &Path, against: Option<&str>) -> Result<Vec<Value>, String> {
+fn viewport_inventory(root: &Path, against: Option<&str>, report_only: bool) -> Result<Vec<Value>, String> {
     let data = std::fs::read(root.join(VIEWPORT_INVENTORY)).map_err(|e| format!("{VIEWPORT_INVENTORY}: {e}"))?;
     let rows: Vec<Value> = serde_json::from_slice(&data).map_err(|e| format!("{VIEWPORT_INVENTORY}: {e}"))?;
     if rows.len() != 85 {
@@ -319,18 +319,25 @@ fn viewport_inventory(root: &Path, against: Option<&str>) -> Result<Vec<Value>, 
     }
     let source = fs::read_to_string(root.join(LEGACY_COMMANDS)).map_err(|e| format!("{LEGACY_COMMANDS}: {e}"))?;
     let ids = legacy_ids(&source)?;
-    let base = crate::kernel_coupling::find_base(root, false, against)?
-        .ok_or_else(|| format!("{LEGACY_COMMANDS}: fetch the base or at least two commits to check for new exemptions"))?;
+    let base = crate::kernel_coupling::find_base(root, false, against)?;
+    let base_rev = match base.as_ref() {
+        Some(base) => base.rev.as_str(),
+        None if report_only => {
+            eprintln!("{LEGACY_COMMANDS}: no historical base. Reporting against HEAD only.");
+            "HEAD"
+        }
+        None => return Err(format!("{LEGACY_COMMANDS}: fetch the base or at least two commits to check for new exemptions")),
+    };
     if let Some(previous) = previous_inventory(root, "HEAD", LEGACY_COMMANDS)? {
         check_legacy_ids(&ids, &previous)?;
     }
-    if let Some(previous) = previous_inventory(root, &base.rev, LEGACY_COMMANDS)? {
+    if let Some(previous) = previous_inventory(root, base_rev, LEGACY_COMMANDS)? {
         check_legacy_ids(&ids, &previous)?;
     } else {
         check_seed(&source)?;
-        println!("{LEGACY_COMMANDS}: initial registry snapshot, no list at {}", base.rev);
+        println!("{LEGACY_COMMANDS}: initial registry snapshot, no list at {base_rev}");
     }
-    for rev in ["HEAD", base.rev.as_str()] {
+    for rev in ["HEAD", base_rev] {
         if let Some(previous) = previous_inventory(root, rev, VIEWPORT_INVENTORY)? {
             let old: Vec<Value> = serde_json::from_str(&previous).map_err(|e| format!("{rev}:{VIEWPORT_INVENTORY}: {e}"))?;
             check_handlers(&rows, &old)?;
@@ -340,7 +347,7 @@ fn viewport_inventory(root: &Path, against: Option<&str>) -> Result<Vec<Value>, 
 }
 
 pub fn viewport_controls(root: &Path) -> Result<(), String> {
-    let rows = viewport_inventory(root, None)?;
+    let rows = viewport_inventory(root, None, true)?;
     let commands = crate::features::registry(None)?;
     let registered = commands.iter().filter_map(|c| c["id"].as_str()).collect();
     let source = fs::read_to_string(root.join(LEGACY_COMMANDS)).map_err(|e| format!("{LEGACY_COMMANDS}: {e}"))?;
@@ -358,7 +365,7 @@ pub fn viewport_controls(root: &Path) -> Result<(), String> {
 }
 
 pub fn run(root: &Path, base: Option<&str>) -> Result<(), String> {
-    audit(&viewport_inventory(root, base)?, None)?;
+    audit(&viewport_inventory(root, base, false)?, None)?;
     check_modules(&root.join("crates/ui-egui/src/modules"))?;
     let source = fs::read_to_string(root.join(INVENTORY)).map_err(|e| format!("{INVENTORY}: {e}"))?;
     let current = entries(&source)?;

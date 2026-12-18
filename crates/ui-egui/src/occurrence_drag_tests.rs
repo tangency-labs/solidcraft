@@ -877,3 +877,21 @@ fn move_projection_reversing_a_nested_drag_keeps_the_grab_offset_and_parent() {
     run(&mut h, "edit.undo", json!({}));
     assert_eq!(world(&h, &path), before);
 }
+
+#[test]
+fn assembly_drag_tracks_the_live_camera_after_zoom() {
+    let (mut h, _, free) = two_parts();
+    h.app.viewport.assemble_snap = crate::assemble_snap::Kinds { centres: false, middles: false, corners: false, axes: false, faces: false };
+    let grab = Vec3::new(23., 4., 10.);
+    let start = screen(&mut h, grab);
+    let mid = screen(&mut h, grab + Vec3::Y * 10.);
+    press_and_move(&mut h, start, mid, Default::default());
+    h.app.cam.distance *= 0.75;
+    h.frames(2);
+    let shift = Vec3::new(5., 15., 0.);
+    let end = screen(&mut h, grab + shift);
+    h.frame_with(vec![egui::Event::PointerMoved(end)]);
+    release(&mut h, end);
+    let moved = origin(&h, &[free]);
+    assert!(moved.dist(shift) < 0.5, "{moved:?}");
+}

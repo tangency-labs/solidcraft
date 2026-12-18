@@ -1023,7 +1023,13 @@ mod tests {
     #[test]
     fn hinge_offset_grip_over_empty_space_keeps_the_press_from_orbit() {
         use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
-        for (mods, touch) in [(egui::Modifiers::CTRL, false), (egui::Modifiers::NONE, false), (egui::Modifiers::NONE, true)] {
+        for (mods, touch, batched) in [
+            (egui::Modifiers::CTRL, false, false),
+            (egui::Modifiers::CTRL, false, true),
+            (egui::Modifiers::NONE, false, false),
+            (egui::Modifiers::NONE, false, true),
+            (egui::Modifiers::NONE, true, false),
+        ] {
             let (mut h, id) = assembly("revolute", Vec3::Z, false);
             if mods.is_none() {
                 h.app.preferences.nav = crate::prefs::OPENSCAD_NAV.into();
@@ -1047,6 +1053,10 @@ mod tests {
             if touch {
                 let event = PointerEvent::new(Source::Touch, 7, Phase::Down, grip, 0.);
                 h.frame_with_input(vec![down], PointerFrame { events: vec![event], ..Default::default() });
+            } else if batched {
+                let empty = grip + vec2(50., 0.);
+                assert!(crate::viewport::pick(&h.app, &projection(&h), empty).is_empty());
+                h.frame_with_modifiers(vec![down, egui::Event::PointerMoved(empty)], mods);
             } else {
                 h.frame_with_modifiers(vec![down], mods);
             }
@@ -1067,6 +1077,31 @@ mod tests {
         form.offset[1] = "10 mm".into();
         h.frames(5);
         assert_eq!(offsets::lateral_grips(&h.app), [false, true]);
+    }
+
+    #[test]
+    fn hinge_offsets_one_frame_drag_keeps_one_dialog_undo() {
+        let (mut h, id) = assembly("revolute", Vec3::Z, false);
+        h.app.run("joint.edit", json!({"joint":id,"offset_x":"5 mm","angle":"35 deg"})).unwrap();
+        h.app.dialog = crate::dialogs_assembly::edit_joint(&h.app, id);
+        h.frames(5);
+        let text = |h: &Harness| {
+            let crate::dialogs::Kind::Assembly(crate::dialogs_assembly::Asm::Joint(form)) = &h.app.dialog.as_ref().unwrap().kind else { panic!() };
+            form.offset[0].clone()
+        };
+        let before = text(&h);
+        let undo = h.app.session.undo.len();
+        let grip = crate::scenario::handle_at("tool/rest_x").unwrap();
+        let to = grip + vec2(60., 0.);
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        h.frame_with(vec![egui::Event::PointerMoved(grip)]);
+        h.frame_with(vec![button(grip, true), egui::Event::PointerMoved(to), button(to, false)]);
+        h.frames(3);
+        assert_ne!(before, text(&h));
+        h.step(&json!({"key":"z","cmd":true})).unwrap();
+        h.frames(3);
+        assert_eq!(before, text(&h));
+        assert_eq!(h.app.session.undo.len(), undo);
     }
 
     #[test]

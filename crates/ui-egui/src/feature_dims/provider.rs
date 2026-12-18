@@ -21,6 +21,8 @@ pub(crate) struct State {
     chosen_revision: Option<u64>,
     labels: BTreeMap<(u64, DimensionId), Placement>,
     grab: Option<Grab>,
+    // Cancelled label presses remain unavailable to box selection until up.
+    consumed: bool,
     scope: Option<(String, Option<u64>, Option<u64>)>,
 }
 
@@ -203,6 +205,7 @@ pub(crate) fn start_label(app: &mut SolveApp, resp: &egui::Response, proj: &crat
     let key = (view(app), id);
     let state = &mut app.viewport.dimension_selection;
     let original = state.labels.get(&key).copied().unwrap_or_default();
+    state.consumed = false;
     state.grab = Some(Grab {
         key,
         widget: resp.id,
@@ -220,15 +223,26 @@ pub(crate) fn start_label(app: &mut SolveApp, resp: &egui::Response, proj: &crat
 
 impl State {
     pub(crate) fn cancel_label(&mut self) -> bool {
-        self.grab.take().is_some()
+        let cancelled = self.grab.take().is_some();
+        self.consumed |= cancelled;
+        cancelled
     }
 }
 
 /// Keep the captured placement immutable until the owning viewport receives
 /// an actual primary release. Other tiles share the state but never sample it.
 pub(crate) fn move_label(app: &mut SolveApp, ui: &egui::Ui, resp: &egui::Response, proj: &crate::viewport::Proj, interrupted: bool) -> bool {
-    let Some(active) = &app.viewport.dimension_selection.grab else { return false };
-    if crate::ui_kit::input_blocked() || active.key.0 != view(app) {
+    let blocked = crate::ui_kit::input_blocked();
+    let Some(active) = &app.viewport.dimension_selection.grab else {
+        let consumed = &mut app.viewport.dimension_selection.consumed;
+        if !*consumed || blocked {
+            return *consumed;
+        }
+        let (pressed, down) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down()));
+        *consumed = down && !pressed;
+        return !pressed;
+    };
+    if active.key.0 != view(app) {
         return true;
     }
     let cancelled = interrupted
@@ -241,13 +255,21 @@ pub(crate) fn move_label(app: &mut SolveApp, ui: &egui::Ui, resp: &egui::Respons
         || app.viewport.context_menu.is_some()
         || crate::select_other::is_open(app)
         || app.pointers.frame().events.iter().any(|e| e.phase == crate::input_sources::Phase::Cancel);
+    let cancelled = cancelled || active.widget != resp.id || active.proj.rect != proj.rect || active.proj.vp != proj.vp;
     let state = &mut app.viewport.dimension_selection;
-    let Some(mut grab) = state.grab.take() else { return false };
-    if cancelled || grab.widget != resp.id || grab.proj.rect != proj.rect || grab.proj.vp != proj.vp {
+    if cancelled {
+        state.cancel_label();
         return true;
     }
+    if blocked {
+        return true;
+    }
+    let Some(mut grab) = state.grab.take() else { return false };
     let primary = egui::PointerButton::Primary;
     let released = resp.drag_stopped_by(primary);
+    // Any invalid position or failed plane projection below cancels the
+    // placement, without lending the same press to another interaction.
+    state.consumed = !released && ui.input(|i| i.pointer.primary_down());
     // Response::dragged_by reads the same egui input lock.
     let dragging = resp.dragged_by(primary);
     let pos = ui.input(|input| {
@@ -272,6 +294,7 @@ pub(crate) fn move_label(app: &mut SolveApp, ui: &egui::Ui, resp: &egui::Respons
             return true;
         }
     }
+    state.consumed = false;
     if released {
         state.labels.insert(grab.key, grab.preview);
     } else {
@@ -284,6 +307,7 @@ pub(crate) enum Route {
     Sketch,
     Edit(Box<Editor>),
     Revealed,
+    Unavailable,
     ReadOnly,
 }
 
@@ -369,8 +393,11 @@ pub(crate) fn activate(app: &mut SolveApp, feature: bool, owner: u64, local: &st
         Access::Edit(node) => Editor::open(&epoch, node).map(Box::new).map(Route::Edit),
         Access::Reveal(driver) => {
             let mark = dims.marks().find(|m| m.field().is_some_and(|node| node.id == driver.id)).map(|m| m.measurement.id.clone());
-            let Some(id) = mark else { return Some(Route::ReadOnly) };
             let row = by_field.get(&driver.id)?;
+            let Some(id) = mark else {
+                app.set_status(tr!("ui.dimension_driver_unavailable", name = &row.name), false);
+                return Some(Route::Unavailable);
+            };
             dims.activate(&id);
             if let Some(&(feature, sketch)) = external.get(&id) {
                 // Change only the displayed dimensions. Keep the driver

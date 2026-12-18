@@ -123,6 +123,11 @@ impl Selection {
                 };
                 // A saved field can live outside the current draft. When it
                 // is present, preserve results and links to their true driver.
+                if let Some(original) = fields.get(saved)
+                    && fields.get(field).is_some_and(|draft| original.binding.unit != draft.binding.unit)
+                {
+                    return Err(format!("dimension unit mismatch for {:?}", measurement.id));
+                }
                 if fields.get(saved).is_none_or(|bound| bound.binding.authority == super::Authority::Input) {
                     measurement.field = Some(field.clone());
                 }

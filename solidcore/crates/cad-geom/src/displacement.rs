@@ -106,9 +106,10 @@ impl Sample {
 
     fn radial(self, pivot: Triple, axis: Triple) -> Option<Triple> {
         let p = self.on_plane(pivot, axis)?;
-        let direction = vector::direction_between(pivot, p)?;
-        let [_, radial] = affine::frame_axes(axis, direction)?;
-        Some(radial)
+        // Remove axial travel before normalising. A large displacement
+        // parallel to the axis must not shrink a valid in-plane radius.
+        let tangent = vector::cross(axis, vector::sub(p, pivot));
+        affine::directed_unit(vector::cross(tangent, axis))
     }
 }
 
@@ -309,8 +310,11 @@ pub fn quantise_bounded(value: f64, step: f64, min: Option<f64>, max: Option<f64
     {
         // The reconstructed tick may round just outside the interval.
         let tick = (lo / step).ceil();
+        let adjacent = (tick - 1.) * step;
         let point = tick * step;
-        if point < lo {
+        if adjacent >= lo {
+            adjacent
+        } else if point < lo {
             (tick + 1.) * step
         } else {
             point
@@ -319,8 +323,11 @@ pub fn quantise_bounded(value: f64, step: f64, min: Option<f64>, max: Option<f64
         && snapped > hi
     {
         let tick = (hi / step).floor();
+        let adjacent = (tick + 1.) * step;
         let point = tick * step;
-        if point > hi {
+        if adjacent <= hi {
+            adjacent
+        } else if point > hi {
             (tick - 1.) * step
         } else {
             point
@@ -466,7 +473,26 @@ mod tests {
     }
 
     #[test]
+    fn turn_radius_ignores_large_axial_offsets() {
+        let turn = Turn::new([0.; 3], [0., 0., 1.], Sample::Point([0., 1., 1e15])).unwrap();
+        for z in [0., 1e15, -1e15] {
+            let (_, angle) = turn.advance(Sample::Point([1., 0., z])).unwrap();
+            assert!((angle + FRAC_PI_2).abs() < 1e-14);
+            assert!(turn.advance(Sample::Point([0., 0., z])).is_none());
+        }
+    }
+
+    #[test]
     fn bounded_ticks_move_one_step_inward_only_if_required() {
+        let bound = 3. * 0.1;
+        assert_eq!(
+            quantise_bounded(0.2, 0.1, Some(bound), Some(0.35)),
+            Some(bound)
+        );
+        assert_eq!(
+            quantise_bounded(-0.2, 0.1, Some(-0.35), Some(-bound)),
+            Some(-bound)
+        );
         assert_eq!(quantise_bounded(0.6, 0.3, Some(0.9), Some(1.5)), Some(1.2));
         assert_eq!(
             quantise_bounded(-0.6, 0.3, Some(-1.5), Some(-0.9)),

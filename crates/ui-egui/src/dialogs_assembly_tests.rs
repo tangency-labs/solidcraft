@@ -7290,3 +7290,54 @@ fn joint_rest_create_skips_linked_offsets_and_grounded_or_derived_poses() {
     app.dialog = Some(d);
     assert!(rest::instance(&app).is_none());
 }
+
+#[test]
+fn joint_rest_replaced_reference_and_tab_switch_restore_only_owned_text() {
+    use crate::joint_session as rest;
+    use solidcraft_ui_intent::{
+        NodeId,
+        manipulation::{Candidate, Capture, Edit},
+    };
+    for switch in [false, true] {
+        let mut app = two_boxes();
+        app.preferences.keep_work_on_tab_switch = true;
+        let at = |name| json!({"occurrence":name,"point":[0,0,5]});
+        let id = app.run("joint.create", json!({"type":"revolute","a":at("A"),"b":at("B"),"offset":"3 mm","flip":true})).unwrap()["joint"]
+            .as_u64()
+            .unwrap();
+        app.dialog = edit_joint(&app, id);
+        let offsets = |app: &crate::SolveApp| {
+            let Kind::Assembly(Asm::Joint(f)) = &app.dialog.as_ref().unwrap().kind else { panic!() };
+            f.offset.clone()
+        };
+        let before = offsets(&app);
+        let (epoch, node, _) = rest::offsets(&app).unwrap();
+        rest::open(&mut app, &node).unwrap();
+        let capture = Capture { id: 1, revision: 0 };
+        for edit in [
+            Edit::Begin { operation: NodeId::new("tool/rest_z").unwrap(), capture },
+            Edit::Update { capture, sequence: 1, value: Candidate::Span(-7.) },
+        ] {
+            rest::sink(&app).post(edit.intent(epoch.clone(), node.id.clone()).unwrap()).unwrap();
+        }
+        rest::flush(&mut app).unwrap();
+        assert_ne!(offsets(&app)[2], before[2]);
+        if switch {
+            crate::documents::new_design(&mut app);
+            crate::documents::switch(&mut app, 0);
+            assert_eq!(offsets(&app), before);
+        } else {
+            let d = app.dialog.as_mut().unwrap();
+            let replacement = solidcraft_engine::Sel::Plane { name: "XY".into(), feature: None };
+            d.inputs[2].items = vec![replacement.clone()];
+            let Kind::Assembly(Asm::Joint(f)) = &mut d.kind else { panic!() };
+            f.offset[0] = "2 mm + 1 mm".into();
+            assert!(rest::instance(&app).is_none());
+            assert!(!rest::can_apply(&app, app.dialog.as_ref().unwrap()));
+            rest::cancel(&mut app);
+            assert_eq!(app.dialog.as_ref().unwrap().inputs[2].items, vec![replacement]);
+            assert_eq!(offsets(&app)[0], "2 mm + 1 mm");
+            assert_eq!(offsets(&app)[2], before[2]);
+        }
+    }
+}

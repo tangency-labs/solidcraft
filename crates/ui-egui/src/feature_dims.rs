@@ -655,7 +655,7 @@ fn open(app: &mut SolveApp, s: Shown) -> bool {
                 editor.text.clone_from(&text);
                 Entry::Quantity(editor)
             }
-            Some(provider::Route::Revealed | provider::Route::ReadOnly | provider::Route::Sketch) => {
+            Some(provider::Route::Revealed | provider::Route::Unavailable | provider::Route::ReadOnly | provider::Route::Sketch) => {
                 EDIT.with(|e| e.borrow_mut().take());
                 return true;
             }
@@ -700,7 +700,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &Painter, proj: &
     let Some((feature, mut shown)) = layout(app, painter, proj) else {
         cancel();
         remember(view, frame, Vec::new());
-        batch.finish(app, ui, painter, |_, _, _| {});
+        batch.finish(app, ui, painter, proj, |_, _, _| {});
         return;
     };
     if let Some(editor) = ui.ctx().memory(|m| m.area_rect(egui::Id::unique("feature_value_edit"))).filter(|_| EDIT.with(|e| e.borrow().is_some())) {
@@ -757,7 +757,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &Painter, proj: &
             format!("{} {}", solidcraft_ui_text::tr_label(s.input.label), shown_text(app, &s.input, s.input.value))
         };
         let galley = painter.layout_no_wrap(words, crate::dim_view::model_value_font(app), colour);
-        let angle = if app.viewport.screen_dimensions {
+        let angle = if !app.viewport.align_dimension_text || app.viewport.screen_dimensions {
             0.0
         } else {
             s.tip.and_then(|(_, toward)| cad_geom::dimension::baseline([0.0; 2], scr(toward))).unwrap_or_default() as f32
@@ -785,7 +785,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &Painter, proj: &
         );
     }
     let mut open_row = None;
-    batch.finish(app, ui, painter, |index, rect, clicked| {
+    batch.finish(app, ui, painter, proj, |index, rect, clicked| {
         let Some(s) = shown.get_mut(index) else { return };
         if clicked {
             open_row = Some(s.clone());

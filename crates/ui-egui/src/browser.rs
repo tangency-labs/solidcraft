@@ -5190,7 +5190,12 @@ pub(crate) fn sketch_dims(
         let reach = dim_reach(sk, &c.kind);
         let point = selected.then(|| crate::feature_dims::provider::plane_point(app, id, &c.id)).flatten();
         let text = point.map(|p| encode_text(&frame, p)).or(c.text).or_else(|| default_text(&frame, middle, px, half));
-        let mut lay = dim_layout_reaching(&frame, text, px, half, reach);
+        let aligned = app.viewport.align_dimension_text && !app.viewport.screen_dimensions;
+        let mut lay = if aligned {
+            solidcraft_engine::sketch::DimLayout::line_aligned(&frame, text, px, half, reach)
+        } else {
+            dim_layout_reaching(&frame, text, px, half, reach)
+        };
         let plane_text = lay.text;
         let mut offset = if selected { crate::feature_dims::provider::offset(app, false, id, &c.id) } else { egui::Vec2::ZERO };
         let moved = offset != egui::Vec2::ZERO;
@@ -5225,8 +5230,8 @@ pub(crate) fn sketch_dims(
                 batch.reserve(Rect::from_center_size(t, vec2(8.0, 8.0)));
             }
         }
-        let Some(tc) = to(lay.text).filter(|p| rect.contains(*p)) else { continue };
-        let angle = labels::angle(&lay, px, app.viewport.screen_dimensions, to);
+        let Some(tc) = to(lay.text).filter(|p| p.is_finite() && (moved || point.is_some() || rect.contains(*p))) else { continue };
+        let angle = labels::angle(&lay, px, !aligned, to);
         let priority = if emphasis == Emphasis::Chosen || crate::dim_view::focused_model(id, c.param.as_deref()) {
             Priority::Focused
         } else if annotation || moved || point.is_some() || c.text.is_some() {

@@ -521,6 +521,8 @@ pub struct ViewportState {
     pub(crate) dimension_selection: crate::feature_dims::provider::State,
     /// View-only comparison. Never feed projected distances back into constraints.
     pub(crate) screen_dimensions: bool,
+    /// Optional line-aligned lettering. Screen projection keeps text level.
+    pub(crate) align_dimension_text: bool,
     /// Model notes: the callout selected and the one under the pointer (`model_notes`).
     pub(crate) notes: crate::model_notes::State,
     /// Single sketch curve selected by a pen or finger: its quick size label.
@@ -12190,6 +12192,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         hover,
         navigating_from_press,
     );
+    // A badge owns a new press, but hovering it cannot take a label
+    // drag already captured by this pane.
+    let interrupt_label = held || handle_owned;
     let held = held || overlay_owned;
     if crate::select_other::is_open(app) {
         app.viewport.hover_profile_behind = false;
@@ -13565,13 +13570,17 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     let pulling =
         resp.dragged_by(egui::PointerButton::Primary) || (resp.drag_stopped_by(egui::PointerButton::Primary) && crate::drag_extrude::started(app));
     let lost_pull = app.pointers.frame().lost || app.pointers.frame().dropped != 0 || !ui.input(|i| i.focused) || app.esc_handled;
+    let pull_blocked = crate::ui_kit::input_blocked();
     if pulling
+        && !pull_blocked
         && !lost_pull
         && let Some(p) = drag_at
     {
         crate::drag_extrude::to(app, p);
     }
-    if lost_pull || resp.drag_stopped() || !primary_down {
+    // A modal supplies neutral pointer state. Keep the grab through the
+    // block and settle a missed release on the first real pointer frame.
+    if lost_pull || (!pull_blocked && (resp.drag_stopped() || !primary_down)) {
         let released =
             !lost_pull && resp.drag_stopped_by(egui::PointerButton::Primary) && ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary));
         crate::drag_extrude::end(app, released);
@@ -13608,7 +13617,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         ui,
         &resp,
         &proj,
-        lost_pull || middle || secondary_down || primary_nav.is_some() || mode.is_some() || held,
+        lost_pull || middle || secondary_down || primary_nav.is_some() || mode.is_some() || interrupt_label,
     );
     // Box selection also follows a pen or finger moved on after a hold, including in a tool.
     // Placing the anchor never adds or removes entity picks.

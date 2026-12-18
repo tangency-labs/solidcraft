@@ -435,3 +435,29 @@ fn the_extrude_options_show_their_labels_whole() {
         }
     }
 }
+
+#[test]
+fn direct_pull_waits_for_real_input_after_blocked_release() {
+    let mut h = Harness::new();
+    h.app.preferences.direct_interaction = true;
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0]})).unwrap();
+    h.step(&json!({"call":"ui.view","params":{"view":"home"}})).unwrap();
+    h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();
+    h.settle();
+    let [a, b] = [10, 12].map(|z| h.at(&json!({"world":[10,10,z]})).unwrap()).map(|[x, y]| egui::pos2(x as f32, y as f32));
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.frame_with(vec![egui::Event::PointerMoved(a)]);
+    h.frame_with(vec![button(a, true)]);
+    h.frame_with(vec![egui::Event::PointerMoved(b)]);
+    h.frame_with(vec![egui::Event::PointerMoved(b)]);
+    assert!(crate::drag_extrude::started(&h.app));
+    let old = crate::ui_kit::input_blocked();
+    crate::ui_kit::set_input_blocked(true);
+    h.frame_with(vec![button(b, false)]);
+    let paused = crate::drag_extrude::started(&h.app);
+    crate::ui_kit::set_input_blocked(old);
+    assert!(paused);
+    h.frames(2);
+    assert!(!crate::drag_extrude::started(&h.app));
+    assert!(crate::extrude_session::can_apply(&h.app, h.app.dialog.as_ref().unwrap()));
+}

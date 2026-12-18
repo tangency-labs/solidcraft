@@ -108,6 +108,11 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, controls: &mut Control
     }
     let labels: Vec<_> = items.iter().map(|(_, node, pivot, anchor, text)| Label { field: node, pivot: *pivot, anchor: *anchor, text }).collect();
     let result = controls.overlay.show(ui, &controls.instance, protected, &labels, entry.as_mut().and_then(|e| e.editor.as_mut()));
+    let clicked = if drag.is_none() && !controls.pending {
+        result.values.iter().find(|(_, response)| response.clicked()).and_then(|(id, _)| Slot::from_field(id))
+    } else {
+        None
+    };
     if let Some(mut edit) = entry {
         let Some(response) = result.editor else {
             // No room in the pane. Keep the unsubmitted buffer and let the
@@ -126,11 +131,12 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, controls: &mut Control
         if response.changed() || completed {
             edit.rejection = None;
         }
-        if response.lost_focus() && !completed && !resumed {
-            if !dirty || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if (response.lost_focus() || clicked.is_some()) && !completed && !resumed {
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 return;
             }
-            let Err(reason) = session::commit_expression(app, &display.node, edit.slot, &editor.text) else { return };
+            let change = dirty.then_some((edit.slot, editor.text.as_str()));
+            let Err(reason) = controls.finish_exact(app, ui.ctx(), change, clicked) else { return };
             edit.rejection = Some(reason);
             response.request_focus();
         }
@@ -144,17 +150,37 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, controls: &mut Control
         controls.exact = Some(edit);
         return;
     }
-    if drag.is_none()
-        && !controls.pending
-        && let Some((id, _)) = result.values.iter().find(|(_, response)| response.clicked())
-        && let Some(slot) = Slot::from_field(id)
-    {
+    if let Some(slot) = clicked {
         focus(controls, app, ui.ctx(), slot, true);
+    }
+}
+
+impl Controls {
+    // Defer opening the next editor until show has a fresh declaration.
+    // A rejected change leaves keyboard ownership with the original field.
+    pub(crate) fn finish_exact(
+        &mut self,
+        app: &mut SolveApp,
+        ctx: &egui::Context,
+        change: Option<(Slot, &str)>,
+        next: Option<Slot>,
+    ) -> Result<(), String> {
+        if let Some((slot, text)) = change {
+            session::commit_expression(app, &self.display.node, slot, text)?;
+        }
+        if let Some(slot) = next {
+            focus(self, app, ctx, slot, true);
+        }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 impl Controls {
+    pub(crate) fn exact_slot(&self) -> Option<Slot> {
+        Some(self.exact.as_ref()?.slot)
+    }
+
     pub(crate) fn exact_rejection(&self) -> Option<&str> {
         self.exact.as_ref()?.rejection.as_deref()
     }

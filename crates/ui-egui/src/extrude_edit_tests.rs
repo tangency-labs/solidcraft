@@ -4014,6 +4014,7 @@ fn shared_extrude_stale_release_restores_the_authored_expression() {
     edit::flush(&mut h.app, None).unwrap();
     assert_eq!(dialog_distance(&h), 18.);
     h.app.session.execute("parameters.add", &json!({"name":"gap","expression":"2 mm"})).unwrap();
+    assert!(!edit::can_apply(&h.app, h.app.dialog.as_ref().unwrap()));
     let history = h.app.session.undo.len();
     post(Edit::Commit { capture, sequence: 2, value: Candidate::Span(20.) });
     assert!(edit::flush(&mut h.app, None).is_err());
@@ -4050,4 +4051,63 @@ fn shared_extrude_out_of_range_taper_keeps_a_recovery_grip() {
     assert!(accepted >= lo - 0.01 && accepted <= hi + 0.01, "{accepted}");
     assert!(edit::can_apply(&h.app, d));
     assert_eq!(h.app.session.undo.len(), history);
+}
+
+#[test]
+fn shared_extrude_top_view_taper_drag_repairs_the_same_angle() {
+    use crate::extrude_fields::Slot;
+    let mut h = new_extrude_over_a_box();
+    h.app.cam = h.app.cam.looking_from(cad_values::Vec3::Z);
+    h.app.cam.fov = 0.;
+    h.app.cam.distance = 100.;
+    h.frames(5);
+    let initial = Slot::Taper.value(h.app.dialog.as_ref().unwrap(), &h.app).unwrap();
+    drag_taper(&mut h);
+    let next = Slot::Taper.value(h.app.dialog.as_ref().unwrap(), &h.app).unwrap();
+    assert!(next > initial, "a rightward drag increases the angle: {initial} to {next}");
+}
+
+#[test]
+fn shared_extrude_linked_recovery_angle_matches_its_driver() {
+    use crate::extrude_fields::{Slot, datum, declare_with_limits};
+    use crate::ui_intent::{NodeKind, ValueData};
+    let mut h = make(json!({"distance":"12 mm","distance2":"3 mm"}));
+    open(&mut h);
+    let crate::dialogs::Kind::Extrude { taper, taper2, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!() };
+    *taper = "45 deg".into();
+    taper2.clear();
+    let d = h.app.dialog.as_ref().unwrap();
+    let node =
+        declare_with_limits(&h.app, d, 17, |slot| (slot == Slot::Taper).then(|| (datum([0.; 3]).unwrap(), [0., 0., 1.], Some((-0.3, 0.3))))).unwrap();
+    let NodeKind::Canvas { fallback, .. } = node.kind else { panic!() };
+    let NodeKind::Group { children, .. } = fallback.kind else { panic!() };
+    assert_eq!(children.len(), 2);
+    for child in children {
+        let NodeKind::Value(field) = child.kind else { panic!() };
+        assert_eq!(field.value, ValueData::Angle(0.3));
+    }
+    assert_eq!(Slot::Taper.source(d), Some("45 deg"));
+    assert_eq!(Slot::Taper2.source(d), Some(""));
+}
+
+#[test]
+fn extrude_exact_entry_switches_labels_only_after_accepting_the_first_field() {
+    use crate::extrude_fields::Slot;
+    let mut h = make(json!({"distance2":"8 mm","taper":"1 deg","taper2":"2 deg","start_offset":"1 mm"}));
+    open(&mut h);
+    tiny_exact_pane(&mut h, Some(Slot::Taper2));
+    h.frames(3);
+    let mut controls = h.app.viewport.drag_extrude.controls.take().unwrap();
+    let next = Some(Slot::StartOffset);
+    assert!(controls.finish_exact(&mut h.app, &h.ctx, Some((Slot::Taper2, "2 +")), next).is_err());
+    assert_eq!(controls.exact_slot(), Some(Slot::Taper2));
+    controls.finish_exact(&mut h.app, &h.ctx, Some((Slot::Taper2, "3 deg")), next).unwrap();
+    h.app.viewport.drag_extrude.controls = Some(controls);
+    h.frames(3);
+    let mut controls = h.app.viewport.drag_extrude.controls.take().unwrap();
+    assert_eq!(controls.exact_slot(), next);
+    assert_eq!(Slot::Taper2.source(h.app.dialog.as_ref().unwrap()), Some("3 deg"));
+    controls.finish_exact(&mut h.app, &h.ctx, None, Some(Slot::Taper2)).unwrap();
+    assert_eq!(controls.exact_slot(), Some(Slot::Taper2));
+    h.app.viewport.drag_extrude.controls = Some(controls);
 }

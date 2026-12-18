@@ -1844,7 +1844,14 @@ pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag) {
                     let delta = |stop: f64| if j.as_b { stop - base } else { base - stop };
                     clamped == delta(lo) || clamped == delta(hi)
                 });
-                *slot = if at_stop || clamped != requested { crate::length_input::model(&app.session.doc, clamped) } else { fmt_drag(clamped) };
+                *slot = if at_stop || clamped != requested {
+                    let text = crate::length_input::model(&app.session.doc, clamped);
+                    // Preserve document units whenever their normal spelling
+                    // round-trips. A mechanical stop must survive evaluation.
+                    if len(app, &text).is_ok_and(|v| v == clamped) { text } else { format!("{clamped} mm") }
+                } else {
+                    fmt_drag(clamped)
+                };
             }
         }
         (Change::Rotate { axis, angle }, MoveConstraint::SingleJoint(j)) => {

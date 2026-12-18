@@ -231,7 +231,13 @@ impl Pull {
     }
 
     fn update(&mut self, app: &mut SolveApp, projection: Proj, p: Pos2, step: Option<f64>) -> Result<(), String> {
-        let value = self.resolver.resolve(ray(projection, p), step.map_or(Snap::Free, Snap::Step)).map_err(|e| e.to_string())?;
+        let value = match self.resolver.resolve(ray(projection, p), step.map_or(Snap::Free, Snap::Step)) {
+            Ok(value) => value,
+            // A perspective ray can miss the usable part of the axis.
+            // Keep the last accepted sample and its sequence for release.
+            Err(solidcraft_manipulation::ResolveError::Unavailable) => return Ok(()),
+            Err(error) => return Err(error.to_string()),
+        };
         self.sequence = self.sequence.checked_add(1).ok_or("pull sequence overflow")?;
         self.step = step;
         self.last = value;
@@ -340,6 +346,16 @@ mod tests {
         to(&mut h.app, below);
         assert!(started(&h.app));
         assert_eq!(fields::Slot::Distance.value(h.app.dialog.as_ref().unwrap(), &h.app).unwrap(), -12.);
+        // A ray parallel to the axis has no location, but the next
+        // resolvable sample must continue this very same pull.
+        let parallel = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        h.app.viewport.drag_extrude.gesture.as_mut().unwrap().projection = parallel;
+        let sequence = h.app.viewport.drag_extrude.pull.as_ref().unwrap().sequence;
+        to(&mut h.app, below);
+        assert!(started(&h.app));
+        assert_eq!(h.app.viewport.drag_extrude.pull.as_ref().unwrap().sequence, sequence);
+        assert_eq!(fields::Slot::Distance.value(h.app.dialog.as_ref().unwrap(), &h.app).unwrap(), -12.);
+        h.app.viewport.drag_extrude.gesture.as_mut().unwrap().projection = proj;
         for mm in [12., 18.] {
             to(&mut h.app, proj.to_screen(base + normal * mm).unwrap());
             assert!(started(&h.app));

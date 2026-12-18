@@ -127,7 +127,9 @@ impl State {
             Route::Live(value) | Route::Commit(value) => {
                 self.live = Some(value);
                 session::flush(app)?;
-                crate::tool_modifiers::set_manipulator_dragging(self.router.drag().is_some());
+                // Undo observes this flag next frame. A successful Down,
+                // move and Up batch has already released its capture.
+                crate::tool_modifiers::set_manipulator_dragging(true);
             }
         }
         Ok(true)

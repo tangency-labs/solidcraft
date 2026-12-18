@@ -2030,6 +2030,26 @@ fn viewport_manipulation_input(
         assert!(queue.drain().is_empty());
     }
 
+    // An idle router sees the previous empty-space click end before the
+    // new grip press. That Up cannot finish the new transaction.
+    for native in [false, true] {
+        let (mut h, mut router) = ready();
+        let pointers = |events| if native { PointerFrame { events, ..Default::default() } } else { PointerFrame::default() };
+        let empty = point + vec2(0., 60.);
+        frame(&mut h, &mut router, motion(empty), PointerFrame::default());
+        let down = pointers(vec![mouse(Phase::Down, empty)]);
+        assert!(matches!(frame(&mut h, &mut router, pointer(empty, true), down), Route::Pass));
+        let mut edges = pointer(empty, false);
+        edges.extend(pointer(point, true));
+        let input = pointers(vec![mouse(Phase::Up, empty), mouse(Phase::Down, point)]);
+        assert!(matches!(frame(&mut h, &mut router, edges, input), Route::Pending));
+        assert!(matches!(router.finish_pending(index, &h.app, &sink, Snap::Step(1.), |k| k == key).unwrap(), Route::Pending));
+        assert!(queue.drain().is_empty());
+        let up = pointers(vec![mouse(Phase::Up, destination)]);
+        assert!(matches!(frame(&mut h,&mut router,pointer(destination,false),up),Route::Commit(Candidate::Span(n)) if n == 18.));
+        assert_eq!(queue.drain().len(), 2);
+    }
+
     // Up settles the previous capture, even if a new press and motion
     // are already queued. Only the old gesture's release position counts.
     for native in [false, true] {
@@ -2061,6 +2081,29 @@ fn viewport_manipulation_input(
     let b = centre - x + y;
     let c = centre - x - y;
     let end = centre - y;
+    // A complete loop ending at the grab is a drag, including when
+    // the entire path arrives with Down and Up in one paint.
+    for batch in [false, true] {
+        let (mut h, mut router) = ready();
+        frame(&mut h, &mut router, motion(start), PointerFrame::default());
+        let mut events = pointer(start, true);
+        if !batch {
+            assert!(matches!(frame(&mut h, &mut router, events, PointerFrame::default()), Route::Pending));
+            events = Vec::new();
+        }
+        for point in [centre + y, centre - x, centre - y] {
+            events.extend(motion(point));
+        }
+        events.extend(pointer(start, false));
+        let mut route = frame(&mut h, &mut router, events, PointerFrame::default());
+        if batch {
+            assert!(matches!(route, Route::Pending));
+            assert!(queue.drain().is_empty());
+            route = router.finish_pending(index, &h.app, &sink, Snap::Step(1.), |k| k == turn_key).unwrap();
+        }
+        assert!(matches!(route,Route::Commit(Candidate::Turn(angle)) if angle.abs()>5.9));
+        assert_eq!(queue.drain().len(), 2);
+    }
     for (native, release) in [(false, false), (false, true), (true, false), (true, true)] {
         let (mut h, mut router) = ready();
         frame(&mut h, &mut router, motion(start), PointerFrame::default());

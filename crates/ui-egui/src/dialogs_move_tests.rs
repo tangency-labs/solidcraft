@@ -4720,3 +4720,92 @@ fn a_focused_pointer_cancel_rolls_back_move_even_with_a_synthetic_up() {
         assert_eq!(x(&h), if phase == Phase::Up { live } else { original });
     }
 }
+
+#[test]
+fn move_dial_keeps_its_last_turn_at_the_pivot() {
+    for resume in [false, true] {
+        let mut h = translated_box();
+        h.call("ui.view", json!({"view":"top"}));
+        h.app.cam.distance = 180.;
+        let d = h.app.dialog.as_mut().unwrap();
+        d.kind = kind(ROTATE, &h.app.session.doc);
+        d.inputs = inputs(ROTATE);
+        d.inputs[0].items = vec![Sel::Body { name: "Body1".into() }];
+        d.inputs[1].items = vec![Sel::Axis { name: "Z".into(), feature: None }];
+        h.frames(5);
+        let start = h.at(&json!({"handle":"move_rotate"})).unwrap();
+        let (pivot, _) = crate::dialogs_move::rotation_axis(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let p = proj.to_screen(pivot).unwrap();
+        let centre = [f64::from(p.x), f64::from(p.y)];
+        let x = start[0] - centre[0];
+        let y = start[1] - centre[1];
+        let quarter = [centre[0] + y, centre[1] - x];
+        let half = [centre[0] - x, centre[1] - y];
+        let degrees = |h: &crate::scenario::Harness| {
+            let Kind::Move { angle, .. } = &h.app.dialog.as_ref().unwrap().kind else { panic!() };
+            ang(&h.app, angle).unwrap().to_degrees()
+        };
+        h.frame_with(vec![pointer_at(start)]);
+        h.frame_with(vec![pointer_button(start, true)]);
+        h.frame_with(vec![pointer_at(quarter)]);
+        h.frame_with(vec![pointer_at(centre)]);
+        assert!((degrees(&h) - 90.).abs() < 1e-6);
+        h.frame_with(vec![pointer_button(if resume { half } else { centre }, false)]);
+        let want = if resume { 180. } else { 90. };
+        assert!((degrees(&h) - want).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn shared_move_slider_round_trips_a_sub_display_stop() {
+    let (mut h, _, part, id) = jointed_pair_harness("slider", [0., 0., 1.]);
+    let stop = 14.23400000004;
+    h.app.run("joint.limits", json!({"joint":id,"min":0.0,"max":stop})).unwrap();
+    h.settle();
+    open_on_occurrence(&mut h.app, vec![part], false);
+    let h = recover_distance(h, 2, "0 mm", 0., stop);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(commands(&h.app, d).unwrap().iter().any(|(name, p)| name == "joint.drive" && p["values"] == json!([stop])));
+}
+
+#[test]
+fn shared_move_rotations_repair_incomplete_angles_only_after_motion() {
+    use crate::{gizmo::Handle, move_session as edit};
+    use solidcraft_ui_intent::manipulation::Candidate;
+    let (mut h, centre) = turning_box();
+    let raw = "10 deg +";
+    set_angles(&mut h, [raw, "0 deg", "0 deg"]);
+    let d = h.app.dialog.as_ref().unwrap();
+    let t = triad(&h.app, d).unwrap();
+    let basis = [t.frame[0], Vec3::ZERO];
+    let handle = Handle::Ring(0);
+    let (_, _, initial) = edit::controls(&h.app, d, &t, handle, basis).unwrap();
+    assert_eq!(initial, Candidate::Turn(0.));
+    let g = Drag { handle, change: Change::Rotate { axis: 0, angle: 0. }, started: true, done: false };
+    edit::drag(&mut h.app, &t, g, initial, basis).unwrap();
+    assert_eq!(shown_angles(&h)[0], raw);
+    let quarter = Candidate::Turn(std::f64::consts::FRAC_PI_2);
+    edit::drag(&mut h.app, &t, Drag { started: false, ..g }, quarter, basis).unwrap();
+    assert_eq!(shown_angles(&h)[0], "90 deg");
+    edit::cancel(&mut h.app);
+    assert_eq!(shown_angles(&h)[0], raw);
+
+    let d = h.app.dialog.as_mut().unwrap();
+    d.kind = kind(ROTATE, &h.app.session.doc);
+    d.inputs = inputs(ROTATE);
+    d.inputs[0].items = vec![Sel::Body { name: "Body1".into() }];
+    d.inputs[1].items = vec![Sel::Axis { name: "Z".into(), feature: None }];
+    let Kind::Move { angle, .. } = &mut d.kind else { panic!() };
+    *angle = "-".into();
+    h.frames(3);
+    assert!(crate::scenario::handle_at("move_rotate").is_some());
+    let (_, _, initial) = edit::dial_controls(&h.app, h.app.dialog.as_ref().unwrap(), centre, Vec3::Z).unwrap();
+    assert_eq!(initial, Candidate::Turn(0.));
+    edit::dial(&mut h.app, centre, Vec3::Z, initial, true, false).unwrap();
+    let Kind::Move { angle, .. } = &h.app.dialog.as_ref().unwrap().kind else { panic!() };
+    assert_eq!(angle, "-");
+    edit::dial(&mut h.app, centre, Vec3::Z, quarter, false, true).unwrap();
+    let Kind::Move { angle, .. } = &h.app.dialog.as_ref().unwrap().kind else { panic!() };
+    assert_eq!(angle, "90 deg");
+}

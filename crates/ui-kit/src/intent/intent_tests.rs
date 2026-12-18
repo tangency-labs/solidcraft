@@ -1044,6 +1044,15 @@ fn selection_dimensions_edit_one_driver_and_reveal_its_linked_result() {
     test.frame(vec![]);
     assert!(test.ctx.memory(|m| m.has_focus(widget_id(&test.d.instance, &depth_id))));
     test.replace_text("21");
+    let live = test.intents().into_iter().find(|i| i.phase == Phase::Live).unwrap();
+    assert_eq!(live.act, Act::SetAt { revision: 42, value: ValueData::Length(21.0) });
+    // The host echoed the preview, but has not ended this attempt.
+    let NodeKind::Canvas { fallback, .. } = &mut test.d.root.kind else { panic!() };
+    let NodeKind::Group { children: echoed, .. } = &mut fallback.kind else { panic!() };
+    let NodeKind::Value(value) = &mut echoed[0].kind else { panic!() };
+    value.revision = 43;
+    value.value = ValueData::Length(21.0);
+    test.frame(vec![]);
     test.frame(key(egui::Key::Enter));
     let commits: Vec<_> = test.intents().into_iter().filter(|i| i.phase == Phase::Commit && matches!(i.act, Act::SetAt { .. })).collect();
     assert_eq!(commits.len(), 1);

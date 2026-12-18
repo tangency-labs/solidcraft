@@ -118,6 +118,7 @@ pub struct EditSession<D> {
     active: Option<Active<D>>,
     preview: Option<PreviewTag>,
     preview_request: u64,
+    revoked_through: u64,
     error: Option<String>,
 }
 
@@ -152,7 +153,18 @@ impl<D: Clone> EditSession<D> {
         if canvas.id.first_segment() != instance.module || set.bindings.iter().any(|b| b.field.first_segment() != instance.module) {
             return Err("inconsistent manipulation owner".into());
         }
-        Ok(Self { instance, canvas: canvas.id.clone(), set, draft, revision, active: None, preview: None, preview_request: 0, error: None })
+        Ok(Self {
+            instance,
+            canvas: canvas.id.clone(),
+            set,
+            draft,
+            revision,
+            active: None,
+            preview: None,
+            preview_request: 0,
+            revoked_through: 0,
+            error: None,
+        })
     }
 
     pub fn draft(&self) -> &D {
@@ -201,6 +213,7 @@ impl<D: Clone> EditSession<D> {
                     && tag.instance == latest.instance
                     && tag.canvas == latest.canvas
                     && tag.revision < latest.revision
+                    && tag.request > self.revoked_through
                     && tag.request < latest.request
             })
     }
@@ -347,9 +360,13 @@ impl<D: Clone> EditSession<D> {
                     return Err(stale());
                 }
                 let index = fields.iter().position(|field| field == &intent.node).ok_or(Rejection::Invalid)?;
-                // A field's stable ID cannot identify which pair to cancel.
+                // Host, operation and attempt match. Only a field that
+                // contributed to this attempt can abandon the staged pair.
                 if intent.phase == Phase::Cancel {
-                    return Err(stale());
+                    if !matches!(&self.active, Some(Active { source: Source::Pair { edited, .. }, .. }) if edited[index]) {
+                        return Err(stale());
+                    }
+                    return self.disconnect(host).then(wake).ok_or_else(stale);
                 }
                 if self.active.is_none() {
                     if self.revision == u64::MAX {
@@ -416,6 +433,7 @@ impl<D: Clone> EditSession<D> {
     }
 
     fn invalid(&mut self, reason: String) -> Result<Outcome, Rejection> {
+        self.revoked_through = self.preview_request;
         self.preview = None;
         self.error = Some(reason);
         Err(Rejection::Invalid)

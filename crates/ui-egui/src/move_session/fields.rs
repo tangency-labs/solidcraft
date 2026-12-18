@@ -28,13 +28,9 @@ impl<'a> Field<'a> {
     fn new(app: &SolveApp, key: &'static str, label: &'static str, raw: &'a str, angle: bool) -> Option<Self> {
         let field = id(&format!("tool/{key}"))?;
         let (unit, binding) = if angle { (Quantity::Angle, Binding::angle(field)) } else { (Quantity::Length, Binding::length(field)) };
-        // Translation grips are drawn at zero while an expression is
-        // incomplete. Keep its exact spelling in the cancel snapshot.
-        let value = match crate::length_input::eval_or_zero(&app.session.doc, raw, unit) {
-            Ok(n) => n,
-            Err(_) if !angle => 0.,
-            Err(_) => return None,
-        };
+        // A grip starts at zero while its expression is incomplete.
+        // The dialog keeps the exact spelling for a click or cancellation.
+        let value = crate::length_input::eval_or_zero(&app.session.doc, raw, unit).unwrap_or(0.);
         value.is_finite().then_some(Self { key, label, raw, value, binding })
     }
 }

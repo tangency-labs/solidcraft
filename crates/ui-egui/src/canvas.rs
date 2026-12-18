@@ -1032,7 +1032,11 @@ fn move_rotation(app: &SolveApp, d: &Dialog, proj: &Proj) -> Option<MoveRotation
         Kind::RotateMember(c) => (&c.angle, crate::dialogs_rotate_member::dial(app, &d.inputs)?),
         _ => return None,
     };
-    let angle = crate::length_input::eval_or_zero(&app.session.doc, angle, ValueKind::Angle).ok().filter(|a| a.is_finite())?;
+    // Match the dial's repair grip without changing the incomplete expression.
+    let angle = crate::length_input::eval_or_zero(&app.session.doc, angle, ValueKind::Angle).unwrap_or(0.);
+    if !angle.is_finite() {
+        return None;
+    }
     Some(MoveRotation { centre, axis, radius: crate::gizmo::ring_radius(proj, centre)?, angle })
 }
 

@@ -34,6 +34,8 @@ pub(super) struct Edit {
     pub revision: u64,
     pub buffer: String,
     pub original: Option<super::intent::ValueData>,
+    /// Live previews may advance the draft revision without ending the attempt.
+    pub live_attempt: bool,
     // egui keeps both the caret range and the active IME region in this object.
     pub editor: egui::text_edit::TextEditState,
     pub focused: bool,
