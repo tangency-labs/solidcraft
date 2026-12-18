@@ -4846,6 +4846,94 @@ fn split_body_edit_preserves_the_saved_name_point_in_a_placed_component() {
 }
 
 #[test]
+fn split_body_keeps_all_pieces_from_several_planes_and_reopens_the_plane_list() {
+    let mut app = app_with(json!([
+        {"command":"solid.box","params":{"corner":[0,0,0],"length":20,"width":10,"height":10,"body_name":"Target"}},
+        {"command":"construct.plane.offset","params":{"base":"YZ","offset":5,"name":"First Cut"}},
+        {"command":"construct.plane.offset","params":{"base":"YZ","offset":10,"name":"Middle Cut"}},
+        {"command":"construct.plane.offset","params":{"base":"YZ","offset":15,"name":"Last Cut"}}
+    ]));
+    let names = ["First Cut", "Middle Cut", "Last Cut"];
+    let ids = names.map(|name| app.session.doc.find_feature(name).unwrap().id);
+    let planes: [Sel; 3] = std::array::from_fn(|i| Sel::Plane { name: names[i].into(), feature: Some(ids[i]) });
+    let keys: [String; 3] = std::array::from_fn(|i| Sel::pick_key(names[i], Some(ids[i])));
+    let target = Sel::Body { name: "Target".into() };
+    let mut d = start(&mut app, vec![target, planes[0].clone(), planes[1].clone()], "solid.split_body");
+    assert_eq!(d.inputs[1].items, planes[..2]);
+    d.active = 1;
+    d.pick(&app.session, planes[0].clone());
+    let single = crate::dialogs::apply_commands(&app, &d).unwrap();
+    assert_eq!(single[0].1, json!({"body":"Target","plane":keys[1]}));
+    d.pick(&app.session, planes[2].clone());
+    let commands = crate::dialogs::apply_commands(&app, &d).unwrap();
+    assert_eq!(commands.as_slice(), &[("solid.split_body".into(), json!({"body":"Target","trim_planes":keys[1..]}))]);
+    let count = app.session.doc.features.len();
+    let made = app.session.execute(&commands[0].0, &commands[0].1).unwrap();
+    assert_eq!(app.session.doc.features.len(), count + 1);
+    assert_eq!(app.session.model.state().bodies.len(), 3);
+
+    app.dialog = None;
+    app.edit_feature(made["feature"].as_u64().unwrap());
+    let mut edit = app.dialog.take().unwrap();
+    assert!(matches!(edit.kind, crate::dialogs::Kind::Split { trim: false, .. }));
+    assert_eq!(edit.inputs[1].items, planes[1..]);
+    edit.active = 1;
+    edit.remove_listed(&app.session, 1, 0, &planes[1]);
+    let remaining = crate::dialogs::apply_commands(&app, &edit).unwrap();
+    assert_eq!(remaining[0].1["params"], json!({"body":"Target","trim_planes":[keys[2]]}));
+    edit.pick(&app.session, planes[0].clone());
+    let changed = crate::dialogs::apply_commands(&app, &edit).unwrap();
+    assert_eq!(changed[0].1["params"], json!({"body":"Target","trim_planes":[keys[2],keys[0]]}));
+    crate::dialogs::run_dialog(&mut app, &edit).unwrap();
+    assert_eq!(app.session.doc.features.len(), count + 1);
+    assert_eq!(app.session.model.state().bodies.len(), 3);
+}
+
+#[test]
+fn split_body_reselecting_the_same_crossing_planes_keeps_piece_names_in_order() {
+    let mut app = app_with(json!([
+        {"command":"solid.box","params":{"corner":[-5,-5,-5],"length":10,"width":10,"height":10,"body_name":"Target"}}
+    ]));
+    let params = json!({"body":"Target","trim_planes":["XY","XZ"]});
+    let split = app.session.execute("solid.split_body", &params).unwrap();
+    assert_eq!(app.session.model.state().bodies.len(), 4);
+    app.edit_feature(split["feature"].as_u64().unwrap());
+    let mut edit = app.dialog.take().unwrap();
+    edit.active = 1;
+    let first = edit.inputs[1].items[0].clone();
+    edit.remove_listed(&app.session, 1, 0, &first);
+    edit.pick(&app.session, first);
+    let commands = crate::dialogs::apply_commands(&app, &edit).unwrap();
+    assert_eq!(commands[0].1["params"], params);
+}
+
+#[test]
+fn split_body_a_face_pick_replaces_all_plane_tools_and_a_plane_replaces_the_face() {
+    let mut app = app_with(json!([
+        {"command":"solid.box","params":{"length":20,"width":10,"height":10,"body_name":"Target"}}
+    ]));
+    let plane = |name: &str| Sel::Plane { name: name.into(), feature: None };
+    let face = Sel::Face { body: "Target".into(), index: 0, point: Vec3::new(0.0, 0.0, 0.0) };
+    let mut d = start(&mut app, vec![Sel::Body { name: "Target".into() }, plane("XY"), plane("XZ")], "solid.split_body");
+    d.active = 1;
+    d.pick(&app.session, face.clone());
+    assert_eq!(d.inputs[1].items, std::slice::from_ref(&face));
+    assert!(!d.inputs[1].multi);
+    d.take_box(&app.session, vec![Sel::Body { name: "Target".into() }, plane("XY"), face.clone(), plane("XZ")], false);
+    assert_eq!(d.inputs[1].items, [plane("XY"), plane("XZ")]);
+    d.take_box(&app.session, vec![face.clone(), plane("YZ")], true);
+    assert_eq!(d.inputs[1].items, [face]);
+    d.pick(&app.session, plane("YZ"));
+    assert_eq!(d.inputs[1].items, [plane("YZ")]);
+    d.pick(&app.session, plane("XY"));
+    assert_eq!(d.inputs[1].items, [plane("XY")]);
+    assert!(!d.inputs[1].multi);
+    d.prepare_add_pick(&app.session, &plane("XZ"));
+    d.pick(&app.session, plane("XZ"));
+    assert_eq!(d.inputs[1].items, [plane("XY"), plane("XZ")]);
+}
+
+#[test]
 fn split_body_by_a_curved_face_sends_it_as_a_tool() {
     let mut app = app_with(json!([
         {"command": "solid.box", "params": {"length": 40, "width": 30, "height": 20}},
@@ -5015,6 +5103,18 @@ fn split_body_panel_takes_a_whole_surface_body_as_its_tool() {
         d.pick(&app.session, Sel::Body { name: name.into() });
         d
     };
+
+    let mut switched = tool_pick(&mut app, "Bend");
+    switched.active = 1;
+    let planes = ["XY", "XZ"].map(|name| Sel::Plane { name: name.into(), feature: None });
+    for plane in &planes {
+        switched.prepare_add_pick(&app.session, plane);
+        switched.pick(&app.session, plane.clone());
+    }
+    switched.pick(&app.session, Sel::Body { name: "Block".into() });
+    assert_eq!(switched.inputs[1].items, planes);
+    switched.pick(&app.session, Sel::Body { name: "Bend".into() });
+    assert_eq!(switched.inputs[1].items, [Sel::Body { name: "Bend".into() }]);
 
     // The body it splits and a solid are refused, saying why, and the tool stays empty.
     for (name, why) in
@@ -5479,6 +5579,30 @@ fn plane_at_angle_from_one_preselected_axis_applies_and_reopens() {
     h.app.run("timeline.edit", json!({"feature": "Bore axis", "set": {"def.b": {"type": "point", "p": [0, 0, 50]}}})).unwrap();
     let (_, _, vertical) = solidcraft_engine::view::construction_planes(&h.app.session).into_iter().next().unwrap();
     assert!(vertical.normal().dist(Vec3::new(-3.0_f64.sqrt() / 2.0, 0.5, 0.0)) < 1e-6, "{vertical:?}");
+}
+
+/// #30164: a reversed plane made from an axis alone reopens with Reverse ticked, still needs no
+/// Plane, and keeps its rotation handle.
+#[test]
+fn a_reversed_plane_at_angle_from_one_axis_is_edited_without_a_plane() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let made = h.app.run("construct.plane.at_angle", json!({"axis": "X", "angle": "30 deg", "reverse": true})).unwrap();
+    let id = made["feature"].as_u64().unwrap();
+    h.app.edit_feature(id);
+    h.frames(4);
+    assert!(crate::scenario::handle_at("angle_plane").is_some(), "the rotation handle is shown");
+    let reopened = h.app.dialog.as_mut().unwrap();
+    assert!(reopened.reverse && reopened.inputs[0].items.is_empty(), "Reverse is ticked and no plane is picked");
+    let Kind::AnglePlane { angle, .. } = &mut reopened.kind else { panic!("expected Plane at Angle") };
+    *angle = "60 deg".into();
+    h.frames(2);
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    let (edited, _, plane) = solidcraft_engine::view::construction_planes(&h.app.session).into_iter().next().unwrap();
+    assert_eq!(edited, id);
+    let sin = 3.0_f64.sqrt() / 2.0;
+    assert!(plane.normal().dist(Vec3::new(0.0, sin, -0.5)) < 1e-6, "{plane:?}");
 }
 
 /// A hidden component datum picked in the Browser keeps its placement and Plane at Angle's
@@ -8613,6 +8737,171 @@ fn move_features_to_component_takes_the_selected_features() {
     app.start("component.move_features");
     assert_eq!(component_of(&app, boxed), part, "the selected feature moves");
     assert_ne!(component_of(&app, cylinder), part, "an unselected one stays");
+}
+
+/// Multi-body dialogs (`Combine`, `Move`, `Scale`, `Remove`, `BoundingSolid`, `Extrude` Target
+/// Bodies) accept mixed `Sel::Body` and `Sel::Feature` picks in the same input, emit the
+/// corresponding `*_features` parameters, and restore them intact when reopened for edit.
+#[test]
+fn feature_body_selection_dialogs_emit_and_restore_mixed_picks() {
+    let mut app = app_with(json!([
+        {"command": "parameters.add", "params": {"name": "n", "expression": "3", "unit": ""}},
+        {"command": "solid.box", "params": {"length": 100, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Base"}},
+        {"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "corner": [5, 5, 10], "operation": "new", "body_name": "Boss"}},
+        {"command": "solid.pattern.rectangular", "params": {"bodies": ["Boss"], "dir1": [1, 0, 0], "count1": "n", "spacing1": 20, "name": "BossPat"}}
+    ]));
+    let pat_id = app.session.doc.find_feature("BossPat").unwrap().id;
+
+    // Combine dialog: target body + mixed body & pattern feature tools.
+    app.session.selection.clear();
+    app.start("solid.combine");
+    {
+        let d = app.dialog.as_mut().unwrap();
+        assert_eq!(d.inputs[1].accept, crate::selection::BODY_OR_FEATURE);
+        d.inputs[0].items = vec![Sel::Body { name: "Base".into() }];
+        d.inputs[1].items = vec![Sel::Body { name: "Boss".into() }, Sel::Feature { id: pat_id }];
+    }
+    let cmds = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(cmds[0].0, "solid.combine");
+    assert_eq!(cmds[0].1["tools"], json!(["Boss"]));
+    assert_eq!(cmds[0].1["tool_features"], json!([pat_id]));
+    let reply = app.run(&cmds[0].0, cmds[0].1.clone()).unwrap();
+    let combine_id = reply["feature"].as_u64().unwrap();
+    app.dialog = None;
+
+    // Reopening Combine restores both Sel::Body and Sel::Feature.
+    let reopened = crate::dialogs::for_feature(&app, combine_id, None).unwrap();
+    assert_eq!(reopened.inputs[1].items, vec![Sel::Body { name: "Boss".into() }, Sel::Feature { id: pat_id }]);
+
+    // Remove dialog accepts Sel::Feature alone (no static bodies needed).
+    app.session.selection.clear();
+    app.start("solid.remove");
+    app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Feature { id: pat_id }];
+    let rem_cmds = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(rem_cmds[0].0, "solid.remove");
+    assert!(rem_cmds[0].1.get("bodies").is_none());
+    assert_eq!(rem_cmds[0].1["body_features"], json!([pat_id]));
+    app.dialog = None;
+
+    // Scale dialog accepts Sel::Feature alone.
+    app.start("solid.scale");
+    app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Feature { id: pat_id }];
+    let scale_cmds = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(scale_cmds[0].0, "solid.scale");
+    assert_eq!(scale_cmds[0].1["body_features"], json!([pat_id]));
+    app.dialog = None;
+
+    // Move dialog accepts Sel::Feature (including a modifying feature like Combine) and does NOT
+    // expand it into static `bodies` when reopened for edit!
+    app.start("solid.move");
+    {
+        let d = app.dialog.as_mut().unwrap();
+        assert_eq!(d.inputs[0].accept, crate::selection::BODY_OR_FEATURE);
+        d.inputs[0].items = vec![Sel::Feature { id: combine_id }];
+        if let crate::dialogs::Kind::Move { x, .. } = &mut d.kind {
+            *x = "5 mm".into();
+        }
+    }
+    let move_cmds = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(move_cmds[0].0, "solid.move");
+    assert_eq!(move_cmds[0].1["body_features"], json!([combine_id]));
+    let move_reply = app.run(&move_cmds[0].0, move_cmds[0].1.clone()).unwrap();
+    let move_id = move_reply["feature"].as_u64().unwrap();
+    app.dialog = None;
+
+    // Editing Move must keep only Sel::Feature and NOT expand it into static `bodies`!
+    let mut edit_move = crate::dialogs::for_feature(&app, move_id, None).unwrap();
+    edit_move.editing = Some((move_id, None));
+    assert_eq!(edit_move.inputs[0].items, vec![Sel::Feature { id: combine_id }]);
+    let edit_move_cmds = apply_commands(&app, &edit_move).unwrap();
+    let edit_params = edit_move_cmds[0].1.get("params").unwrap_or(&edit_move_cmds[0].1);
+    assert_eq!(edit_params["bodies"], json!([]));
+    assert_eq!(edit_params["body_features"], json!([combine_id]));
+}
+
+/// Multi-body feature-selection guards and Align feature resolution:
+/// - Non-body features (such as Sketch) are skipped by preselection and refused on `Dialog::pick`.
+/// - Editing a feature refuses picking itself or a downstream timeline feature.
+/// - `dialogs_align::command` resolves picked features into `moved` (enabling `from_frame` and
+///   refusing a `To` pick on a body owned by the picked feature), and `dialogs_align::world_motion`
+///   returns the eased preview transform for `body_features`-only Align commands.
+#[test]
+fn feature_body_selection_guards_and_align_feature_picks() {
+    let mut app = app_with(json!([
+        {"command": "sketch.create", "params": {"plane": "XY", "name": "BaseSketch"}},
+        {"command": "sketch.rectangle.two_point", "params": {"p0": [0, 0], "p1": [10, 10]}},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Mover", "name": "MoverBox"}},
+        {"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "body_name": "Target", "name": "TargetBox"}},
+        {"command": "solid.move", "params": {"body_features": ["MoverBox"], "translate": [0, 5, 0], "name": "EarlyMove"}},
+        {"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5, "corner": [80, 0, 0], "body_name": "Later", "name": "LaterBox"}}
+    ]));
+    let sketch_id = app.session.doc.find_feature("BaseSketch").unwrap().id;
+    let mover_id = app.session.doc.find_feature("MoverBox").unwrap().id;
+    let move_id = app.session.doc.find_feature("EarlyMove").unwrap().id;
+    let later_id = app.session.doc.find_feature("LaterBox").unwrap().id;
+
+    // 1. Preselecting a Sketch feature does not populate Move's body-or-feature input.
+    app.session.selection = vec![Sel::Feature { id: sketch_id }];
+    app.start("solid.move");
+    assert!(app.dialog.as_ref().unwrap().inputs[0].items.is_empty(), "Sketch must not preselect into Move");
+
+    // 2. Picking a Sketch feature interactively into Move is refused with a clear message.
+    {
+        let s = &app.session;
+        let d = app.dialog.as_mut().unwrap();
+        d.active = 0;
+        d.pick(s, Sel::Feature { id: sketch_id });
+        assert!(d.inputs[0].items.is_empty(), "Sketch must not be added to Move");
+        assert!(d.error.as_deref().is_some_and(|e| e.contains("produces no bodies")), "unexpected error: {:?}", d.error);
+    }
+    app.dialog = None;
+
+    // 3. Editing EarlyMove refuses picking itself or LaterBox (downstream in the timeline).
+    let mut edit_move = crate::dialogs::for_feature(&app, move_id, None).unwrap();
+    edit_move.editing = Some((move_id, None));
+    edit_move.active = 0;
+    edit_move.pick(&app.session, Sel::Feature { id: move_id });
+    assert!(edit_move.error.as_deref().is_some_and(|e| e.contains("must come before")), "self-pick error: {:?}", edit_move.error);
+    edit_move.error = None;
+    edit_move.pick(&app.session, Sel::Feature { id: later_id });
+    assert!(edit_move.error.as_deref().is_some_and(|e| e.contains("must come before")), "downstream-pick error: {:?}", edit_move.error);
+    assert_eq!(edit_move.inputs[0].items, vec![Sel::Feature { id: mover_id }]);
+
+    // 4. Align with `Sel::Feature { id: mover_id }`:
+    //    (a) a To pick on Mover's own face is refused because Mover is owned by MoverBox;
+    //    (b) a To pick on Target emits `from_frame` + `body_features` and `world_motion` returns Some.
+    app.session.selection.clear();
+    app.start("solid.align");
+    {
+        let d = app.dialog.as_mut().unwrap();
+        d.inputs[0].items = vec![Sel::Feature { id: mover_id }];
+        d.inputs[1].items = vec![Sel::Face { body: "Mover".into(), index: 0, point: Vec3::new(10.0, 10.0, 5.0) }];
+        d.inputs[2].items = vec![Sel::Face { body: "Mover".into(), index: 1, point: Vec3::new(0.0, 10.0, 5.0) }];
+        d.extra.insert("to_snap".into(), json!("origin"));
+    }
+    let self_to_err = crate::dialogs_align::command(&app, app.dialog.as_ref().unwrap()).unwrap_err();
+    assert!(self_to_err.contains("body that moves"), "expected self-target refusal, got: {self_to_err}");
+
+    {
+        let d = app.dialog.as_mut().unwrap();
+        d.extra.remove("to_snap");
+        // Align Mover's +X face (x=10, y=5..15, z=0..10 after EarlyMove +5 Y) to Target's -X face (x=40, y=0..10, z=0..10).
+        let from_face = crate::dialogs::face_sel(&app.session, Vec3::new(10.0, 10.0, 5.0)).expect("Mover +X face");
+        let to_face = crate::dialogs::face_sel(&app.session, Vec3::new(40.0, 5.0, 5.0)).expect("Target -X face");
+        d.inputs[1].items = vec![from_face];
+        d.inputs[2].items = vec![to_face];
+    }
+    let cmds = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(cmds[0].0, "solid.align");
+    assert!(cmds[0].1.get("bodies").is_none(), "feature-only align omits bodies: {}", cmds[0].1);
+    assert_eq!(cmds[0].1["body_features"], json!([mover_id]));
+    assert!(cmds[0].1.get("from_frame").is_some(), "resolved feature body must still emit from_frame: {}", cmds[0].1);
+    let preview = app.session.preview(&cmds).unwrap();
+    assert!(
+        crate::dialogs_align::world_motion(&app.session, &preview, &cmds).is_some(),
+        "Align preview world_motion must work for body_features-only picks"
+    );
 }
 
 /// #25827: Vertex Chamfer opens its panel with the selected corners and cuts nothing until OK,

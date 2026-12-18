@@ -1485,9 +1485,13 @@ impl Assembly<'_> {
     /// at both poles (a ball with a hole in it, its seam written as a bound of its own, #34295).
     /// The seam bounds the surface's whole (u, v) domain, so it is the outer bound whichever bound
     /// the file marks, and the other loops are the face's holes. Taken for a slit inside the face
-    /// it was left out ([`Self::drop_inner_slits`]), and the face became the piece cut off. A face
-    /// with a loop that crosses the slit, or winds round the axis and so must cross it, is left as
-    /// it is. On such a surface any other slit the file marks as the outer bound loses the mark.
+    /// it was left out ([`Self::drop_inner_slits`]), and the face became the piece cut off. Of
+    /// several such slits the first that the face's other loops leave clear is the seam: no
+    /// other loop reaches its angle about the axis, decided on the angles the loops' Bézier pieces
+    /// reach, widened by their rounding and the tolerance ([`Perpendicular::pieces`], as
+    /// [`Self::blocked_angles`] decides a seam). A loop that winds round the axis reaches every
+    /// angle. Where a loop reaches every such slit, the face is left as it is. On such a surface
+    /// any other slit the file marks as the outer bound loses the mark.
     fn mark_seam_outer(&mut self, fi: usize) -> R<()> {
         let Some(face) = self.faces.get(fi) else { return Ok(()) };
         let slits: Vec<(usize, Vec<(u32, bool)>)> = face
@@ -1510,7 +1514,30 @@ impl Assembly<'_> {
         if south.dist(north) <= self.tol {
             return Ok(());
         }
-        let mut seam = None;
+        // The angles about the axis the face's other loops reach.
+        let frame = Perpendicular::new(&ax);
+        let is_slit = |li: usize| slits.iter().any(|(s, _)| *s == li);
+        let mut arcs = Vec::new();
+        for (li, l) in face.loops.iter().enumerate() {
+            match l {
+                Bound::Edges(_) if is_slit(li) => {}
+                Bound::Edges(es) => {
+                    for &(e, _) in es {
+                        let edge = self.edges.get(e as usize).ok_or("edge reference")?;
+                        arcs.extend(frame.pieces(&edge.curve, edge.interval, self.tol).iter().map(Piece::blocked));
+                    }
+                }
+                Bound::Vertex(v) => {
+                    // A vertex loop at a pole is on every meridian and crosses none.
+                    let x = self.vertices.get(*v as usize).ok_or("vertex reference")?;
+                    if !ax.poles.iter().flatten().any(|p| Vec3::from(x.point).dist(*p) <= self.tol.max(x.tolerance)) {
+                        arcs.push(frame.point_arc(self.vpoint(*v)?, self.tol));
+                    }
+                }
+            }
+        }
+        let blocked = Blocked { arcs };
+        let (mut seam, mut meridians) = (None, false);
         for (li, path) in &slits {
             let (Some(&first), Some(&last)) = (path.first(), path.last()) else { continue };
             let (a, b) = (self.start(first)?, self.end(last)?);
@@ -1519,15 +1546,34 @@ impl Assembly<'_> {
                 && let Some(u) = self.meridian_of(path, &ax, &eval)?
                 && self.on_meridian_at(path, &ax, &eval, u)?
             {
-                seam = Some((*li, u));
-                break;
+                meridians = true;
+                // Its angle, at the middle of its edge farthest from the axis.
+                let mut far: Option<(f64, Vec3)> = None;
+                for &(e, _) in path {
+                    let edge = self.edges.get(e as usize).ok_or("edge reference")?;
+                    let c = CurveEval::new(&edge.curve).map_err(|m| m.to_string())?;
+                    let p = c.point(0.5 * (edge.interval[0] + edge.interval[1])).ok_or("edge point")?;
+                    let off = (p - ax.origin).cross(ax.z).len();
+                    if far.is_none_or(|(d, _)| off > d) {
+                        far = Some((off, p));
+                    }
+                }
+                if let Some((_, p)) = far
+                    && blocked.clear(frame.angle(p))
+                {
+                    seam = Some(*li);
+                    break;
+                }
             }
         }
-        let Some((seam, u)) = seam else {
+        if meridians && seam.is_none() {
+            // Every slit along a meridian from pole to pole has a loop at its angle.
+            return Ok(());
+        }
+        let Some(seam) = seam else {
             // A slit that is not the seam encloses nothing: it is no outer bound of a face that has
             // an edge loop beside it, whatever the file says, and marked so it was kept and refused
             // the face.
-            let is_slit = |li: usize| slits.iter().any(|(s, _)| *s == li);
             if let Some(face) = self.faces.get_mut(fi)
                 && face.outer.is_some_and(is_slit)
                 && face.loops.iter().enumerate().any(|(li, l)| matches!(l, Bound::Edges(_)) && !is_slit(li))
@@ -1536,47 +1582,10 @@ impl Assembly<'_> {
             }
             return Ok(());
         };
-        let poles = [south, north];
-        for (li, l) in face.loops.iter().enumerate() {
-            if let Bound::Edges(es) = l
-                && !slits.iter().any(|(s, _)| *s == li)
-                && (self.winding(&eval, es, [Some(ax.period), None], &poles)?[0] != 0 || self.crosses_meridian(es, u, ax.period, &eval, &poles)?)
-            {
-                return Ok(());
-            }
-        }
         if let Some(face) = self.faces.get_mut(fi) {
             face.outer = Some(seam);
         }
         Ok(())
-    }
-
-    /// Loop `es` crosses the meridian at `u` of a surface of period `period` round its axis: the
-    /// parameters of points along it, each taken on from the last, run past `u`, with points more
-    /// than the edge's tolerance off the meridian on both sides. Points at `poles` have no angle.
-    fn crosses_meridian(&self, es: &[(u32, bool)], u: f64, period: f64, eval: &SurfaceEval, poles: &[Vec3]) -> R<bool> {
-        let (mut last, mut side): (Option<f64>, Option<f64>) = (None, None);
-        for &(e, forward) in es {
-            let edge = self.edges.get(e as usize).ok_or("edge reference")?;
-            let c = CurveEval::new(&edge.curve).map_err(|m| m.to_string())?;
-            let ([lo, hi], reach) = (edge.interval, self.tol.max(edge.tolerance));
-            for k in 0..=SAMPLES {
-                let s = k as f64 / SAMPLES as f64;
-                let p = c.point(if forward { lo + (hi - lo) * s } else { hi - (hi - lo) * s }).ok_or("edge point")?;
-                if poles.iter().any(|q| q.dist(p) <= reach) {
-                    continue;
-                }
-                let Some(q) = eval.project(p, None, f64::INFINITY) else { continue };
-                let from = last.unwrap_or(0.0);
-                let a = from + wrap_by(q[0] - u - from, period);
-                last = Some(a);
-                let turn = (a / period).floor();
-                if eval.point([u, q[1]]).is_some_and(|m| m.dist(p) > reach) && side.replace(turn).is_some_and(|t| t != turn) {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(false)
     }
 
     /// Complete every face on a torus that is the outside of its loops into the torus less what
