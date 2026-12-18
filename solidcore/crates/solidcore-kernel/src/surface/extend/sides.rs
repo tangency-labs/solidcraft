@@ -158,15 +158,17 @@ impl Surface {
     }
 
     /// [`Surface::extended_sides`] of a cone, cylinder, sphere or torus (a revolved circle arc
-    /// too), its sides round its axis turned past the quarter of the open turn where one of
-    /// `runs` asks it: far enough to hold every run, the two sides together always short of
-    /// lapping the surface (`analytic`, **Runs**). Every other side and every other kind is
-    /// extended as [`Surface::extended_sides`] extends it.
+    /// too), its sides in `asked` round its axis turned past the quarter of the open turn where
+    /// one of `runs` asks it: far enough to hold every run that ends past one of them, the two
+    /// sides together always short of lapping the surface (`analytic`, **Runs**). A side not in
+    /// `asked` is not extended for a run: the caller asks for the sides its runs end past. Every
+    /// other side and every other kind is extended as [`Surface::extended_sides`] extends it.
     ///
     /// # Errors
     ///
     /// As [`Surface::extended_sides`]; [`ExtendRefusal::OverATurn`] where the runs together
-    /// take the whole turn the surface leaves open.
+    /// take the whole turn the surface leaves open; invalid input where a run's points or its
+    /// distance beyond are not finite.
     pub fn extended_sides_to_hold(
         &self,
         k: &Kernel,
@@ -175,6 +177,16 @@ impl Surface {
         distance: f64,
         runs: &[AxisRun],
     ) -> Result<ExtendedSides> {
+        let finite = |p: Point3| p.x.is_finite() && p.y.is_finite() && p.z.is_finite();
+        if !runs
+            .iter()
+            .all(|r| finite(r.from) && finite(r.to) && r.beyond.is_finite())
+        {
+            return Err(SolidError::invalid_input(
+                OP,
+                "a run's points or its distance beyond are not finite",
+            ));
+        }
         self.extended_sides_with(k, asked, how, distance, false, runs)
     }
 

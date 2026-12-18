@@ -226,6 +226,36 @@ fn held(
     s.extended_sides_to_hold(k, &round_sides(s), Continuity::Natural, 100.0, &runs)
 }
 
+/// A run whose point or distance beyond is not finite is refused as invalid input. It is not read
+/// as a run that asks for nothing.
+#[test]
+fn a_run_that_is_not_finite_is_refused() {
+    let k = Kernel::default();
+    let at = |deg: f64| {
+        let (sin, cos) = det::sin_cos(deg.to_radians());
+        Vec3::new(3.0 * cos, 3.0 * sin, 0.0)
+    };
+    for (kind, s) in swept_round_z(&k, 225.0) {
+        for (to, beyond) in [
+            (at(285.0), f64::NAN),
+            (at(285.0), f64::INFINITY),
+            (Vec3::new(f64::NAN, 0.0, 0.0), 0.0),
+        ] {
+            let runs = [AxisRun {
+                from: at(215.0),
+                to,
+                beyond,
+            }];
+            let sides = round_sides(&s);
+            let made = s.extended_sides_to_hold(&k, &sides, Continuity::Natural, 100.0, &runs);
+            assert!(
+                matches!(made, Err(SolidError::InvalidInput { .. })),
+                "{kind}: {made:?}"
+            );
+        }
+    }
+}
+
 /// Round its axis a surface turns on by a quarter of its open turn at each side, so that it
 /// never laps. A run that ends within that quarter (33.75 degrees of the 135 a source 225 wide
 /// leaves open) changes nothing: the points are the plain extension's, bit for bit. One that

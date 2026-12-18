@@ -95,6 +95,8 @@ fn ends_on_the_closed_face(
         return Ok(Vec::new());
     }
     let over = extended.natural_uv_domain_with_nurb(k)?;
+    // An end face that cannot be closed round its axis keeps the topology's continuation, as
+    // it did before this step: the rails are ended on that as before, not refused here.
     let closed = match OffsetSurface::closed_round_its_axis(k, own, &over) {
         Err(e) if e.is_unported_or_cancelled() => return Err(e),
         Err(_) => return Ok(Vec::new()),
