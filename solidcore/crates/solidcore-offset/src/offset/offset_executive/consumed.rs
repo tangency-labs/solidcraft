@@ -17,12 +17,13 @@ use crate::error::Result;
 use crate::geom::extent2d::Extent2d;
 use crate::intersect::point_class::PointClassType;
 use crate::kernel::Kernel;
-use crate::math::{Point3, Vec3};
+use crate::math::{det, Point3, Vec3};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::math::{gamma, CPoint, NOW};
 use crate::nurbs::nurbs_crv::crv_split;
 use crate::surface::surface::SurfaceKind;
 use crate::topology::brep::p1 as bp1;
+use crate::topology::brep::p2::is_manifold_solid;
 use crate::topology::brep::p3::with_nurb;
 use crate::topology::edge;
 use crate::topology::edgeuse::{p1 as eu, p2 as eu2};
@@ -377,6 +378,365 @@ struct Candidate {
     shoulder: Plane,
 }
 
+/// A protrusion standing on a planar shoulder whose cavity is wholly consumed by its own
+/// vertical walls together with a biting cavity cylinder (solidcraft#34938).
+struct BittenCandidate {
+    faces: Vec<FaceId>,
+    biting: Vec<FaceId>,
+    shoulder: Plane,
+}
+
+/// Clip convex 2D polygon `poly` against the closed half-plane `nx * x + ny * y <= rhs`.
+/// Returns `None` if any computed coordinate is non-finite.
+fn clip_polygon_halfplane(
+    poly: &[(f64, f64)],
+    nx: f64,
+    ny: f64,
+    rhs: f64,
+) -> Option<Vec<(f64, f64)>> {
+    if poly.is_empty() {
+        return Some(Vec::new());
+    }
+    let Some(&last) = poly.last() else {
+        return Some(Vec::new());
+    };
+    let mut prev = last;
+    let mut prev_d = nx * prev.0 + ny * prev.1 - rhs;
+    if !prev_d.is_finite() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for &curr in poly {
+        let curr_d = nx * curr.0 + ny * curr.1 - rhs;
+        if !curr_d.is_finite() {
+            return None;
+        }
+        let prev_in = prev_d <= 0.0;
+        let curr_in = curr_d <= 0.0;
+        if prev_in != curr_in {
+            let denom = prev_d - curr_d;
+            if !denom.is_finite() || denom == 0.0 {
+                return None;
+            }
+            let frac = prev_d / denom;
+            let ix = prev.0 + (curr.0 - prev.0) * frac;
+            let iy = prev.1 + (curr.1 - prev.1) * frac;
+            if !ix.is_finite() || !iy.is_finite() {
+                return None;
+            }
+            out.push((ix, iy));
+        }
+        if curr_in {
+            out.push(curr);
+        }
+        prev = curr;
+        prev_d = curr_d;
+    }
+    Some(out)
+}
+
+/// Whether the 2D convex inset polygon of `walls` (unit outward normals `(nx, ny)` and
+/// offsets `c`, bounding `group` inside `[u_lo, u_hi] x [v_lo, v_hi]`) is bounded at `d = 0`
+/// and at inset `t` is either empty or wholly covered by one of `cylinders` (`(cu, cv, r)`).
+fn inset_polygon_consumed_by_cylinder(
+    walls: &[(f64, f64, f64)],
+    cylinders: &[(f64, f64, f64)],
+    bounds: ((f64, f64), (f64, f64)),
+    t: f64,
+    tol: f64,
+) -> bool {
+    if walls.len() < 3 || cylinders.is_empty() || !t.is_finite() || t <= 0.0 {
+        return false;
+    }
+    let ((u_lo, u_hi), (v_lo, v_hi)) = bounds;
+    let span = (u_hi - u_lo).max(v_hi - v_lo).max(1.0);
+    let pad = span;
+    let mut q0 = vec![
+        (u_lo - pad, v_lo - pad),
+        (u_hi + pad, v_lo - pad),
+        (u_hi + pad, v_hi + pad),
+        (u_lo - pad, v_hi + pad),
+    ];
+    for &(nx, ny, c) in walls {
+        let Some(clipped) = clip_polygon_halfplane(&q0, nx, ny, c + tol) else {
+            return false;
+        };
+        q0 = clipped;
+        if q0.len() < 3 {
+            return false;
+        }
+    }
+    // Every vertex of Q_0 must lie strictly inside the outer padding box, proving Q_0 is bounded.
+    let half_pad = 0.5 * pad;
+    if !q0.iter().all(|&(x, y)| {
+        x > u_lo - half_pad && x < u_hi + half_pad && y > v_lo - half_pad && y < v_hi + half_pad
+    }) {
+        return false;
+    }
+    let mut qt = q0;
+    for &(nx, ny, c) in walls {
+        let Some(clipped) = clip_polygon_halfplane(&qt, nx, ny, c - t + tol) else {
+            return false;
+        };
+        qt = clipped;
+        if qt.is_empty() {
+            return true;
+        }
+    }
+    // A disk is convex, so Q_t lies inside the expanded hole disk iff every vertex of Q_t does.
+    for &(cu, cv, radius) in cylinders {
+        let r_in = radius + t;
+        if !r_in.is_finite() || r_in <= tol {
+            continue;
+        }
+        let covered = qt.iter().all(|&(vx, vy)| {
+            let d = det::hypot(vx - cu, vy - cv);
+            let mag = vx.abs() + vy.abs() + cu.abs() + cv.abs() + r_in;
+            let rounding = gamma(64) * mag;
+            d.is_finite() && rounding.is_finite() && d + rounding <= r_in + tol
+        });
+        if covered {
+            return true;
+        }
+    }
+    false
+}
+
+/// Find all protrusions standing on a planar shoulder that are bitten by one or more cavity
+/// cylinders parallel to the shoulder normal and whose entire cavity is consumed at inset `t`.
+fn bitten_candidates(
+    k: &Kernel,
+    b: &mut Brep,
+    open: &[FaceId],
+    t: f64,
+) -> Result<Vec<BittenCandidate>> {
+    let faces = bp1::faces(b, None)?;
+    let tol = b.tolerance();
+    let mut found = Vec::new();
+    for &shoulder_face in &faces {
+        k.check_cancelled(OP)?;
+        if open.contains(&shoulder_face) {
+            continue;
+        }
+        let Some(shoulder) = plane(b, shoulder_face)? else {
+            continue;
+        };
+        let mut visited_for_shoulder = BTreeSet::new();
+        for e in face4::edges(b, shoulder_face, None, false, None)? {
+            k.check_cancelled(OP)?;
+            let adj_faces = edge::faces(b, e, None)?;
+            let [f0, f1] = adj_faces.as_slice() else {
+                continue;
+            };
+            let seed = if *f0 == shoulder_face {
+                *f1
+            } else if *f1 == shoulder_face {
+                *f0
+            } else {
+                continue;
+            };
+            if seed == shoulder_face || open.contains(&seed) || visited_for_shoulder.contains(&seed)
+            {
+                continue;
+            }
+            // Must meet the shoulder at a concave, non-tangent crease.
+            let outer = face::outer_faceuse(b, seed)?;
+            let mut concave = false;
+            for edgeuse in edge::edgeuses(b, e, None, None)? {
+                if eu::face(b, edgeuse)? == Some(seed)
+                    && eu::faceuse(b, edgeuse)? == outer
+                    && !eu2::is_tangent_sector(k, b, edgeuse, 0.0, false, true)?
+                    && !eu2::is_convex_radial_sector(k, b, edgeuse, 1, false, 0.0)?
+                {
+                    concave = true;
+                    break;
+                }
+            }
+            if !concave || !beyond_shoulder(k, b, &[seed], shoulder)? {
+                continue;
+            }
+
+            // Flood-fill the entire connected protrusion wholly beyond `shoulder`.
+            let mut group = vec![seed];
+            let mut at = 0;
+            while let Some(&f) = group.get(at) {
+                k.check_cancelled(OP)?;
+                for fe in face4::edges(b, f, None, false, None)? {
+                    for next in edge::faces(b, fe, None)? {
+                        if next != shoulder_face
+                            && !open.contains(&next)
+                            && !group.contains(&next)
+                            && beyond_shoulder(k, b, &[next], shoulder)?
+                        {
+                            group.push(next);
+                        }
+                    }
+                }
+                at += 1;
+            }
+            visited_for_shoulder.extend(group.iter().copied());
+
+            // Collect all non-shoulder boundary faces adjacent to `group`.
+            let mut biting = Vec::new();
+            let mut open_neighbour = false;
+            for &f in &group {
+                for fe in face4::edges(b, f, None, false, None)? {
+                    for next in edge::faces(b, fe, None)? {
+                        if next == shoulder_face || group.contains(&next) {
+                            continue;
+                        }
+                        if open.contains(&next) {
+                            open_neighbour = true;
+                            break;
+                        }
+                        if !biting.contains(&next) {
+                            biting.push(next);
+                        }
+                    }
+                    if open_neighbour {
+                        break;
+                    }
+                }
+                if open_neighbour {
+                    break;
+                }
+            }
+            if open_neighbour || biting.is_empty() {
+                continue;
+            }
+
+            let (u, v, n) = super::clip::plane_frame(shoulder)?;
+
+            // Every biting boundary face must be a cavity cylinder parallel to `n` extending
+            // strictly below the shoulder (so its inset spans the entire height above S_t).
+            let mut cylinders = Vec::new();
+            let mut all_cavity_cylinders = true;
+            for &g in &biting {
+                let Some(cyl) = super::eliminated_strip::cylinder_support(k, b, g)? else {
+                    all_cavity_cylinders = false;
+                    break;
+                };
+                if cyl.outward >= 0.0 || cyl.axis.cross(n).length() > gamma(64) {
+                    all_cavity_cylinders = false;
+                    break;
+                }
+                let Some(pts) = hull(k, b, g, 1)? else {
+                    all_cavity_cylinders = false;
+                    break;
+                };
+                let goes_below = pts.iter().any(|pt| {
+                    if pt.w != NOW && !(pt.w > 0.0 && pt.w.is_finite()) {
+                        return false;
+                    }
+                    let q = pt.to_euclid();
+                    let z = n.dot(q - shoulder.origin);
+                    z.is_finite() && z <= -tol
+                });
+                if !goes_below {
+                    all_cavity_cylinders = false;
+                    break;
+                }
+                let d0 = cyl.origin - shoulder.origin;
+                let (cu, cv) = (d0.dot(u), d0.dot(v));
+                if !cu.is_finite() || !cv.is_finite() {
+                    all_cavity_cylinders = false;
+                    break;
+                }
+                cylinders.push((cu, cv, cyl.radius));
+            }
+            if !all_cavity_cylinders {
+                continue;
+            }
+
+            // Collect positive-weight hull points of every face in `group`.
+            let mut group_pts = Vec::new();
+            let mut hulls_ok = true;
+            for &f in &group {
+                let Some(pts) = hull(k, b, f, 1)? else {
+                    hulls_ok = false;
+                    break;
+                };
+                if pts.is_empty()
+                    || pts
+                        .iter()
+                        .any(|pt| pt.w != NOW && !(pt.w > 0.0 && pt.w.is_finite()))
+                {
+                    hulls_ok = false;
+                    break;
+                }
+                group_pts.extend(pts);
+            }
+            if !hulls_ok || group_pts.is_empty() {
+                continue;
+            }
+
+            let (mut u_lo, mut u_hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            let (mut v_lo, mut v_hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            let mut coords_ok = true;
+            for &pt in &group_pts {
+                let q = pt.to_euclid();
+                let d0 = q - shoulder.origin;
+                let (pu, pv) = (d0.dot(u), d0.dot(v));
+                if !pu.is_finite() || !pv.is_finite() {
+                    coords_ok = false;
+                    break;
+                }
+                u_lo = u_lo.min(pu);
+                u_hi = u_hi.max(pu);
+                v_lo = v_lo.min(pv);
+                v_hi = v_hi.max(pv);
+            }
+            if !(coords_ok && u_lo < u_hi && v_lo < v_hi) {
+                continue;
+            }
+
+            // Vertical planar faces of `group` whose material half-space encloses the entire
+            // control hull of `group` (certifying no overhang outside the prism Q_0).
+            let mut walls = Vec::new();
+            for &f in &group {
+                let Some(p) = plane(b, f)? else {
+                    continue;
+                };
+                if p.normal.dot(n).abs() > gamma(64) {
+                    continue;
+                }
+                if !group_pts
+                    .iter()
+                    .all(|&pt| point_in_slab(pt, p, f64::INFINITY, tol))
+                {
+                    continue;
+                }
+                let (nx_raw, ny_raw) = (p.normal.dot(u), p.normal.dot(v));
+                let len = det::hypot(nx_raw, ny_raw);
+                if !len.is_finite() || len <= 0.5 {
+                    continue;
+                }
+                let (nx, ny) = (nx_raw / len, ny_raw / len);
+                let d0 = p.origin - shoulder.origin;
+                let c = nx * d0.dot(u) + ny * d0.dot(v);
+                if c.is_finite() {
+                    walls.push((nx, ny, c));
+                }
+            }
+
+            if inset_polygon_consumed_by_cylinder(
+                &walls,
+                &cylinders,
+                ((u_lo, u_hi), (v_lo, v_hi)),
+                t,
+                tol,
+            ) {
+                found.push(BittenCandidate {
+                    faces: group,
+                    biting,
+                    shoulder,
+                });
+            }
+        }
+    }
+    Ok(found)
+}
+
 fn candidates(k: &Kernel, b: &mut Brep, open: &[FaceId], t: f64) -> Result<Vec<Candidate>> {
     let faces = bp1::faces(b, None)?;
     let mut found = Vec::new();
@@ -614,7 +974,40 @@ pub(super) fn regularize(
     for _ in 0..bound {
         let found = candidates(k, &mut source, &openings, t)?;
         if found.is_empty() {
-            break;
+            let bittens = bitten_candidates(k, &mut source, &openings, t)?;
+            let mut clipped_one = None;
+            for bitten in bittens {
+                let consumed: BTreeSet<FaceId> = bitten.faces.into_iter().collect();
+                let biting: BTreeSet<FaceId> = bitten.biting.into_iter().collect();
+                if let Some(clipped) =
+                    super::clip::clip_protrusion(k, &source, &consumed, &biting, bitten.shoulder)?
+                {
+                    clipped_one = Some((consumed, clipped));
+                    break;
+                }
+            }
+            let Some((consumed, clipped)) = clipped_one else {
+                break;
+            };
+            let old = source.clone_standing_for_self()?;
+            let before = source.face_list().len();
+            source = clipped;
+            source.refresh_cached_topology();
+            if source.face_list().len() >= before || !is_manifold_solid(&source)? {
+                return Ok(None);
+            }
+            let freed = freed_vertices(&old, &consumed, &source)?;
+            crate::topology::brep::p5::remove_topological_joins(k, &mut source, &[], &freed)?;
+            source.refresh_cached_topology();
+            openings.clear();
+            for &p in &opening_planes {
+                let Some(f) = match_plane(&source, p)? else {
+                    return Ok(None);
+                };
+                openings.push(f);
+            }
+            changed = true;
+            continue;
         }
         let mut old = source.clone_standing_for_self()?;
         let shoulder = found.first().map(|candidate| candidate.shoulder);
@@ -698,4 +1091,73 @@ pub(super) fn regularize(
         changed = true;
     }
     Ok(changed.then_some((source, openings)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::inset_polygon_consumed_by_cylinder;
+
+    /// SolidCraft #34938: 3×3 pad `[8.5, 11.5]²` bitten by a Ø2.5 (`r = 1.25`) hole at `(10, y)`.
+    /// At `y = 8.0`, the pad's inset cavity `[8.5 + t, 11.5 - t]²` still has two tiny back-corner
+    /// pockets at `t = 1.13`, and is completely swallowed by the expanded hole at `t >= 1.138738`.
+    /// At `y = 7.5, t = 1.2`, the pad cavity survives behind the expanded hole.
+    #[test]
+    fn inset_polygon_consumed_by_cylinder_separates_surviving_and_consumed_pad_cavities() {
+        let walls = [
+            (-1.0, 0.0, -8.5), // x >= 8.5
+            (1.0, 0.0, 11.5),  // x <= 11.5
+            (0.0, -1.0, -8.5), // y >= 8.5
+            (0.0, 1.0, 11.5),  // y <= 11.5
+        ];
+        let bounds = ((8.5, 11.5), (8.5, 11.5));
+        let tol = 1e-6;
+
+        // y = 8.0: surviving at 1.0 and 1.13 (tiny corner pockets), consumed at 1.14 and 1.2.
+        assert!(!inset_polygon_consumed_by_cylinder(
+            &walls,
+            &[(10.0, 8.0, 1.25)],
+            bounds,
+            1.0,
+            tol
+        ));
+        assert!(!inset_polygon_consumed_by_cylinder(
+            &walls,
+            &[(10.0, 8.0, 1.25)],
+            bounds,
+            1.13,
+            tol
+        ));
+        assert!(inset_polygon_consumed_by_cylinder(
+            &walls,
+            &[(10.0, 8.0, 1.25)],
+            bounds,
+            1.14,
+            tol
+        ));
+        assert!(inset_polygon_consumed_by_cylinder(
+            &walls,
+            &[(10.0, 8.0, 1.25)],
+            bounds,
+            1.2,
+            tol
+        ));
+
+        // y = 7.5: surviving at 1.2 (dist from (10, 7.5) to (9.7, 10.3) = 2.816 > 2.45).
+        assert!(!inset_polygon_consumed_by_cylinder(
+            &walls,
+            &[(10.0, 7.5, 1.25)],
+            bounds,
+            1.2,
+            tol
+        ));
+
+        // Unbounded walls (missing back wall) must be rejected.
+        assert!(!inset_polygon_consumed_by_cylinder(
+            &walls[..3],
+            &[(10.0, 8.0, 1.25)],
+            bounds,
+            1.2,
+            tol
+        ));
+    }
 }
