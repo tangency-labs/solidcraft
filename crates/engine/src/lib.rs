@@ -4884,10 +4884,11 @@ impl Session {
             // Pin each built body's actual evaluated name in its slot (respecting skipped Import
             // indices), so disambiguated names like `VIS (3)` stay stable when an earlier
             // same-named body or component is deleted or suppressed.
-            // An Endplate Connector keeps its names by end, past the ends it skipped, and a Mirror of
+            // An Endplate Connector keeps its names by end, past the ends it skipped, a Joint Plate by
+            // joint, plate and packer, and a Mirror of
             // bodies by body, past the bodies it left out.
             let has_skip = matches!(&f.kind, solidcraft_doc::FeatureKind::Import { skip, .. } if !skip.is_empty())
-                || matches!(f.kind, solidcraft_doc::FeatureKind::FrameEndPlate { .. })
+                || matches!(f.kind, solidcraft_doc::FeatureKind::FrameEndPlate { .. } | solidcraft_doc::FeatureKind::FrameJointPlate { .. })
                 || (matches!(f.kind, solidcraft_doc::FeatureKind::Mirror { .. }) && !left_out.is_empty());
             if !has_skip {
                 if made.len() <= f.body_names.len() && f.body_names.iter().zip(&made).all(|(slot, &name)| slot == name) {
@@ -5215,13 +5216,16 @@ impl Session {
         }
         let limit = self.doc.marker.unwrap_or(self.doc.features.len()).min(self.doc.features.len());
         for (index, f) in self.doc.features.iter().enumerate() {
-            let Some(sources) = cmd::copy_sources_of(&f.kind) else {
+            let sources = cmd::copy_sources_of(self, Some(f.id), &f.kind);
+            let is_feature_move_copy =
+                matches!(&f.kind, solidcraft_doc::FeatureKind::Move { copy: true, body_features, .. } if !body_features.is_empty());
+            if sources.is_none() && !is_feature_move_copy {
                 continue;
-            };
-            let active_pairs =
-                (index < limit && !f.suppressed && self.model.result(f.id).is_some_and(|r| r.error.is_none() && !r.skipped && !r.stale))
-                    .then(|| cmd::copy_pairs_for(self, f.id, &sources).map(|pairs| pairs.into_iter().collect()))
-                    .flatten();
+            }
+            let active_pairs = sources
+                .as_deref()
+                .filter(|_| index < limit && !f.suppressed && self.model.result(f.id).is_some_and(|r| r.error.is_none() && !r.skipped && !r.stale))
+                .and_then(|sources| cmd::copy_pairs_for(self, f.id, sources).map(|pairs| pairs.into_iter().collect()));
             out.insert(f.id, (active_pairs, f.body_names.clone()));
         }
         out
@@ -5245,7 +5249,7 @@ impl Session {
             .iter()
             .take(limit)
             .filter(|f| !f.suppressed && previous_copies.contains_key(&f.id))
-            .filter_map(|f| Some((f.id, cmd::copy_sources_of(&f.kind)?)))
+            .filter_map(|f| Some((f.id, cmd::copy_sources_of(self, Some(f.id), &f.kind)?)))
             .collect();
         if candidates.is_empty() {
             return false;

@@ -3802,6 +3802,8 @@ fn blend_impl_in(
             // cut, the opening then cut through it ([`past_opening::round_past_opening`]). Tried
             // after the rounds in turns above, main's only answer to this refusal, so a round
             // that built in turns there keeps that result
+            // (T-7369) or the vertex an opening's rim touches the chain at, which no corner
+            // builds (the floor touching itself there)
             let past_opening = in_turn == InTurn::No
                 && kind == Blend::Round
                 && corners == Corners::Filled
@@ -3810,6 +3812,9 @@ fn blend_impl_in(
                     refused,
                     Error::TooLarge {
                         why: Some(RoomReason::EndOverflowsSideEdge),
+                        ..
+                    } | Error::BlendFailed {
+                        class: solidcore::error::ErrorKind::Unsupported,
                         ..
                     }
                 );

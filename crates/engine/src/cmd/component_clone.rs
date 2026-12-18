@@ -1058,7 +1058,7 @@ fn build_to(
                     if live_in_scratch.contains(&body_name) {
                         let rem_name = unique(&format!("{body_name} External Update"), &mut used_features, false);
                         let rem_id = scratch.doc_mut().add_feature_in(
-                            FeatureKind::Remove { bodies: vec![BodyName(new_name.clone())] },
+                            FeatureKind::Remove { bodies: vec![BodyName(new_name.clone())], body_features: Vec::new() },
                             Some(&rem_name),
                             into_comp,
                         )?;
@@ -1087,7 +1087,7 @@ fn build_to(
                             let into_comp = components.get(&comp_id).copied().unwrap_or(root);
                             let rem_name = unique(&format!("{body_name} External Remove"), &mut used_features, false);
                             let rem_id = scratch.doc_mut().add_feature_in(
-                                FeatureKind::Remove { bodies: vec![BodyName(new_name)] },
+                                FeatureKind::Remove { bodies: vec![BodyName(new_name)], body_features: Vec::new() },
                                 Some(&rem_name),
                                 into_comp,
                             )?;
@@ -1127,7 +1127,7 @@ fn build_to(
                     if live_in_scratch.contains(b_key) {
                         let rem_name = unique(&format!("{b_key} External Update"), &mut used_features, false);
                         let rem_id = scratch.doc_mut().add_feature_in(
-                            FeatureKind::Remove { bodies: vec![BodyName(new_name.clone())] },
+                            FeatureKind::Remove { bodies: vec![BodyName(new_name.clone())], body_features: Vec::new() },
                             Some(&rem_name),
                             into_comp,
                         )?;
@@ -1452,6 +1452,19 @@ fn build_to(
                 }
             }
         }
+        if let (FeatureKind::FrameJointPlate { joints, .. }, FeatureKind::FrameJointPlate { joints: originals, .. }) = (&mut f.kind, &old.kind) {
+            for (joint, original) in joints.iter_mut().zip(originals) {
+                if let (Some(anchor), Some(original)) =
+                    (super::sketch::face::anchor_mut(&mut joint.plane), super::sketch::face::anchor(&original.plane))
+                {
+                    if bodies.contains_key(&original.target.body) {
+                        anchor.component = *components.get(&original.component).ok_or_else(|| bad(CMD, "joint plate face outside copied graph"))?;
+                        anchor.path = cloned_path(source, &original.path, component, &clone_path, &occurrences)?;
+                    }
+                    anchor.author_path = cloned_path(source, &original.author_path, component, &clone_path, &occurrences)?;
+                }
+            }
+        }
         if let Some(slot) = scratch.doc_mut().feature_mut(f.id) {
             *slot = f;
         }
@@ -1516,8 +1529,11 @@ fn build_to(
         .collect();
     if !moved_out.is_empty() {
         let name = unique("Assigned-out bodies", &mut used_features, origin.other_design);
-        let id =
-            scratch.doc_mut().add_feature_in(FeatureKind::Remove { bodies: moved_out.into_iter().map(BodyName).collect() }, Some(&name), root)?;
+        let id = scratch.doc_mut().add_feature_in(
+            FeatureKind::Remove { bodies: moved_out.into_iter().map(BodyName).collect(), body_features: Vec::new() },
+            Some(&name),
+            root,
+        )?;
         new_ids.push(id);
     }
     let mut left_out_face_appearances = BTreeSet::new();
@@ -1730,17 +1746,18 @@ fn build_to(
                 }
             }
         }
-        let (sketch_plane, gusset_supports) = match &feature.kind {
+        let (sketch_plane, attached): (_, Vec<&solidcraft_doc::PlaneRef>) = match &feature.kind {
             FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } | FeatureKind::FramePlate { plane, .. } => {
-                (Some(plane), &[][..])
+                (Some(plane), Vec::new())
             }
             FeatureKind::Revolve { to_ref: Some(solidcraft_doc::ObjectRef(solidcraft_doc::construct::GeoRef::Plane { plane })), .. } => {
-                (Some(plane), &[][..])
+                (Some(plane), Vec::new())
             }
-            FeatureKind::FrameGusset { supports, .. } => (None, supports.as_slice()),
-            _ => (None, &[][..]),
+            FeatureKind::FrameGusset { supports, .. } => (None, supports.iter().map(|support| &support.plane).collect()),
+            FeatureKind::FrameJointPlate { joints, .. } => (None, joints.iter().map(|joint| &joint.plane).collect()),
+            _ => (None, Vec::new()),
         };
-        for plane in sketch_plane.into_iter().chain(gusset_supports.iter().map(|support| &support.plane)) {
+        for plane in sketch_plane.into_iter().chain(attached) {
             if let Some(anchor) = super::sketch::face::anchor(plane)
                 && !bodies.contains_key(&anchor.target.body)
             {
@@ -1815,6 +1832,11 @@ fn build_to(
                 if !features.contains_key(&id.0) {
                     notices.push(format!("{} retains external feature reference {id}", feature.name));
                 }
+            }
+        }
+        for id in feature.kind.feature_body_ids() {
+            if !features.contains_key(&id.0) {
+                notices.push(format!("{} retains external feature reference {id}", feature.name));
             }
         }
         for expression in feature.kind.expressions() {
