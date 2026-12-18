@@ -2008,7 +2008,7 @@ impl std::fmt::Display for Error {
                 f,
                 "the chamfer angle {} runs past the other face: below {} fits",
                 degrees(*angle),
-                degrees(*largest)
+                degrees_down(*largest)
             ),
             Error::OffsetRefused { face, why } => match face {
                 Some(face) => write!(f, "the offset is refused at face {face}: {why}"),
@@ -3609,6 +3609,20 @@ fn degrees(radians: f64) -> String {
     )
 }
 
+/// A limit in radians, as degrees rounded down to two decimals: the limit says what fits, so a
+/// value just under it (89.996°) must not read as one that does not (90°). A sliver of float
+/// noise is allowed, so an exact 90° still reads `90°`.
+#[allow(
+    clippy::float_arithmetic,
+    reason = "message text: a unit conversion, not geometry (as `sweep::degrees`, ruled in #3145)"
+)]
+fn degrees_down(radians: f64) -> String {
+    format!(
+        "{}°",
+        ((radians * 180.0 / std::f64::consts::PI + 1e-9) * 100.0).floor() / 100.0
+    )
+}
+
 #[cfg(test)]
 mod chamfer_angle_message_tests {
     use super::Error;
@@ -3624,5 +3638,16 @@ mod chamfer_angle_message_tests {
             e.to_string(),
             "the chamfer angle 100° runs past the other face: below 90° fits"
         );
+    }
+
+    /// The limit is rounded down: 89.996° fits, and must not be shown as "below 90°".
+    #[test]
+    fn the_limit_is_rounded_down_not_to_the_nearest() {
+        let e = Error::ChamferAngleTooLarge {
+            edge: 1,
+            angle: 100f64.to_radians(),
+            largest: 89.996f64.to_radians(),
+        };
+        assert!(e.to_string().ends_with("below 89.99° fits"), "{e}");
     }
 }
