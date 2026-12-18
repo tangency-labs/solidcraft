@@ -517,6 +517,161 @@ fn build_with(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&We
         // shortcut: no start saved for a weld on both sides apart, until its sides save their own
         return Ok((built, None));
     }
+    let whole = build_parts(s, parts, task, curved);
+    // a seam between two walls of one part (a folded box's corner, a rolled tube's closing seam):
+    // where the part alone names no joint, the weld is built between its two halves either side
+    // of the seam, the part cut through the middle of the gap between the picks (pg-merge, SM01)
+    if whole.as_ref().is_ok_and(|(b, _)| !b.bodies.is_empty()) {
+        return whole;
+    }
+    // two flat faces whose planes make an inside corner, neither reaching the other (a notched
+    // corner of a folded box): the fillet in the corner of their planes, over the notch
+    if s.weld_type == "fillet"
+        && let Some(built) = planes_fillet(s, parts)
+    {
+        return Ok((built, None));
+    }
+    if let Some((name, halves, split)) = one_part_halves(s, parts) {
+        let mut all: Vec<(&str, &Body)> = parts.iter().copied().filter(|(n, _)| *n != name).collect();
+        all.extend(halves.iter().map(|(n, b)| (n.as_str(), b)));
+        if let Ok((built, start)) = build_parts(&split, &all, task, curved)
+            && !built.bodies.is_empty()
+        {
+            let whole_body = parts.iter().find(|(n, _)| *n == name).map(|(_, b)| *b);
+            let start = start.map(|mut p| {
+                if p.body.as_deref().is_some_and(|b| halves.iter().any(|(h, _)| h == b)) {
+                    p.body = Some(name.to_owned());
+                    p.name = None;
+                    if let (Some(q), Some(b)) = (p.face, whole_body) {
+                        p.index = b.nearest_face(q.into()).map(|(_, f)| f);
+                    }
+                }
+                p
+            });
+            return Ok((built, start));
+        }
+    }
+    whole
+}
+
+/// A fillet in the inside corner of the planes of the two flat faces picked in `line`, where
+/// neither face reaches the other (no joint is found between them): the section of its legs (the
+/// face asked) from the line the planes meet in, along the stretch both faces span. `None` where
+/// the picks are not two flat faces of one part making an inside corner, or the faces span no
+/// common stretch.
+/// shortcut: one straight bead, whole (no intermittent lengths, From/To or end shapes); upgrade
+/// when a notched corner is welded in lengths.
+fn planes_fillet(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<BuiltWeld> {
+    let line = picked(s, "line", parts).ok()?;
+    let [a, b] = line[..] else { return None };
+    // (two parts: the gap builder's, whose refusals stand)
+    if a.edge || b.edge || a.part != b.part {
+        return None;
+    }
+    let (pa, pb) = (a.at?, b.at?);
+    let normal = |p: &Picked| parts[p.part].1.face_plane_normal(p.index).ok().flatten().map(|n| n.value);
+    let (n1, n2) = (normal(&a)?, normal(&b)?);
+    let d = vunit(cross(n1, n2))?;
+    // the line the planes meet in, at the picks' middle
+    let (h1, h2) = (dot(n1, pa), dot(n2, pb));
+    let den = dot(n1, cross(n2, d));
+    if den.abs() < 1e-9 {
+        return None;
+    }
+    let p0 = vscale(vadd(vscale(cross(n2, d), h1), vscale(cross(d, n1), h2)), 1.0 / den);
+    let m = vscale(vadd(pa, pb), 0.5);
+    let r = vadd(p0, vscale(d, dot(vsub(m, p0), d)));
+    let across = |p: [f64; 3]| vunit(vsub(vsub(p, r), vscale(d, dot(vsub(p, r), d))));
+    let (u1, u2) = (across(pa)?, across(pb)?);
+    // an inside corner: each face in front of the other's plane
+    if dot(u1, n2) <= 1e-6 || dot(u2, n1) <= 1e-6 {
+        return None;
+    }
+    // the stretch along the corner both faces span
+    let span = |p: &Picked| {
+        let face = p.index as u32;
+        let ts: Vec<f64> = parts[p.part]
+            .1
+            .edge_faces_and_points()
+            .into_iter()
+            .filter(|(faces, _)| faces.contains(&face))
+            .flat_map(|(_, points)| points)
+            .map(|v| dot(vsub([v.x, v.y, v.z], r), d))
+            .collect();
+        let lo = ts.iter().copied().fold(f64::INFINITY, f64::min);
+        let hi = ts.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        (lo < hi).then_some((lo, hi))
+    };
+    let ((lo1, hi1), (lo2, hi2)) = (span(&a)?, span(&b)?);
+    let (t0, t1) = (lo1.max(lo2), hi1.min(hi2));
+    if t1 - t0 < 1e-6 {
+        return None;
+    }
+    let size = |k: &str| s.size.get(k).copied();
+    // equal legs from a throat at the corner's own angle, as the gap builder takes them
+    let half = ((1.0 - dot(n1, n2)) / 2.0).max(0.0).sqrt();
+    let leg = size("z").or_else(|| size("a").filter(|_| half > 1e-6).map(|a| a / half))?;
+    let (z1, z2) = (size("z1").unwrap_or(leg), size("z2").unwrap_or(leg));
+    let y = vunit(vsub(u2, vscale(u1, dot(u1, u2))))?;
+    let toe2 = vscale(u2, z2);
+    let section = straight_section(Vec2::new(0.0, 0.0), [Vec2::new(z1, 0.0), Vec2::new(dot(toe2, u1), dot(toe2, y))], fillet_face(s))?;
+    let frame = Plane { origin: Vec3::from(vadd(r, vscale(d, t0))), x: Vec3::from(u1), y: Vec3::from(y) };
+    // the frame's normal (x × y) runs along d or against it
+    let length = t1 - t0;
+    let (start, end) = if dot(cross(u1, y), d) > 0.0 { (0.0, length) } else { (-length, 0.0) };
+    let body = extrude_planar_regions(&frame, &[section], start, end).ok()?;
+    Some(BuiltWeld { bodies: vec![body], notices: vec![WeldNotice::PathLength { length }] })
+}
+
+/// What a half of a part cut for a one-part seam ([`one_part_halves`]) is called among the parts.
+fn half_name(name: &str, k: usize) -> String {
+    format!("{name} (side {k})")
+}
+
+/// For a weld whose edge and face picks all lie on one part, two or more of them apart: that
+/// part's name, its two halves either side of the plane through the middle of the two picks
+/// farthest apart (square to the line between them), and the settings with each pick moved to
+/// the half it lies on. `None` where the picks name several parts, lie together, or the cut
+/// leaves a pick on no half.
+fn one_part_halves<'p>(s: &WeldSettings, parts: &[(&'p str, &Body)]) -> Option<(&'p str, [(String, Body); 2], WeldSettings)> {
+    let picks: Vec<&WeldPick> = s.picks.values().flatten().filter(|p| p.point.is_none()).collect();
+    let at = |p: &WeldPick| p.edge.or(p.face);
+    let first = picks.first()?;
+    let name = first.body.as_deref()?;
+    if picks.iter().any(|p| p.body.as_deref() != Some(name) || at(p).is_none()) {
+        return None;
+    }
+    let (part_name, body) = parts.iter().find(|(n, _)| *n == name).copied()?;
+    let dist = |x: [f64; 3], y: [f64; 3]| dot(vsub(x, y), vsub(x, y)).sqrt();
+    let a = at(first)?;
+    let b = picks.iter().filter_map(|p| at(p)).max_by(|x, y| dist(*x, a).total_cmp(&dist(*y, a)))?;
+    // two picks less than a sheet's gap apart name no seam
+    if dist(a, b) < 0.05 {
+        return None;
+    }
+    let n = vunit(vsub(b, a))?;
+    let plane = Plane::from_normal(Vec3::from(vscale(vadd(a, b), 0.5)), Vec3::from(n))?;
+    let halves = [true, false].map(|positive| solidcraft_kernel::half_space(body, &plane, positive).ok().and_then(|(h, _)| h));
+    let [Some(h1), Some(h2)] = halves else { return None };
+    let halves = [(half_name(name, 1), h1), (half_name(name, 2), h2)];
+    let mut split = s.clone();
+    for p in split.picks.values_mut().flatten().filter(|p| p.point.is_none()) {
+        let q = Vec3::from(at(p)?);
+        let (k, index) = if p.edge.is_some() {
+            halves.iter().enumerate().filter_map(|(k, (_, h))| h.nearest_edge(q, PICK_SNAP).ok().flatten().map(|(e, d)| (k, e, d))).min_by(|x, y| x.2.total_cmp(&y.2)).map(|(k, e, _)| (k, e))?
+        } else {
+            halves.iter().enumerate().filter_map(|(k, (_, h))| h.nearest_face(q).map(|(d, f)| (k, f, d))).min_by(|x, y| x.2.total_cmp(&y.2)).map(|(k, f, _)| (k, f))?
+        };
+        p.body = Some(halves[k].0.clone());
+        p.index = Some(index);
+        p.name = None;
+    }
+    Some((part_name, halves, split))
+}
+
+/// [`build_with`] once a weld on both sides apart is split: the weld on `parts` as they are.
+fn build_parts(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&WeldTask>, curved: bool) -> Result<(BuiltWeld, Option<WeldPick>)> {
+    let s = settings;
     if curved && let Some(joint) = curved::joint(s, parts, task) {
         return Ok((curved::build(s, parts, &joint, task)?, None));
     }

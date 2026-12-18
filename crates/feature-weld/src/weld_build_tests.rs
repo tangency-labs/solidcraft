@@ -356,6 +356,28 @@ fn a_fillet_between_two_parts_builds_from_its_record() {
     same_moved(&build(false), &build(true), "fillet");
 }
 
+/// pg-merge SM01: a folded box's notched corner is two walls of ONE part, a 0.14 gap between each
+/// wall's end and the corner square: a fillet picked on the two walls' inside faces builds in the
+/// corner of their planes, over the notch (pg-merge night).
+#[test]
+fn a_fillet_in_the_corner_seam_of_one_folded_part_builds() {
+    let union = |a: Body, b: Body| solidcraft_kernel::boolean(&a, &b, BoolOp::Union).unwrap().unwrap();
+    let base = block([0.0, 0.0, 0.0], [60.0, 60.0, 2.0]);
+    let front = block([2.14, 0.0, 2.0], [60.0, 2.0, 40.0]);
+    let side = block([0.0, 2.14, 2.0], [2.0, 60.0, 40.0]);
+    let tray = union(union(base, front), side);
+    let (a, b) = ([20.0, 2.0, 20.0], [2.0, 20.0, 20.0]);
+    let line = vec![face("tray", face_at(&tray, [0.0, 1.0, 0.0], a), a), face("tray", face_at(&tray, [1.0, 0.0, 0.0], b), b)];
+    let s = saved("fillet", &[("z", 3.0)], vec![("line", line)], |_| {});
+    let beads = built(&s, &[("tray", &tray)]);
+    assert!(!beads.is_empty(), "a bead in the corner");
+    for bead in &beads {
+        let r = bead.exact_bounds().unwrap();
+        assert!(r.min.x > 1.9 && r.min.y > 1.9 && r.max.x < 6.0 && r.max.y < 6.0, "in the inside corner: {r:?}");
+        assert!(r.max.z - r.min.z > 30.0, "up the seam: {r:?}");
+    }
+}
+
 /// T264: a 20 × 6 tab through a slot 0.3 wider all round, 3 mm out on top, its four sides and the
 /// plate's top picked: one fillet across the clearance round the tab, its corners wrapped (the
 /// legs-2.5 triangle along 52 mm and turned a quarter round each corner, 178.862 mm³).
