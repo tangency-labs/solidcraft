@@ -1155,12 +1155,27 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
                 },
             );
         }
+        // Showing a placement shows the bodies hidden one by one under it too (#33539): hiding
+        // one stores its world name in `hidden_bodies`, and showing the placement used to clear
+        // only the hidden occurrences, so such a body stayed hidden under a shown component.
+        // Every shown path's bodies are expanded before anything changes, as the folder keys
+        // above are: an invalid path or an expansion over the limit leaves the state as it was.
+        let shown = if visible && !s.visibility.hidden_bodies.is_empty() {
+            let mut shown = HashSet::new();
+            for path in &paths {
+                shown.extend(s.occurrence_bodies(path, true)?);
+            }
+            shown
+        } else {
+            HashSet::new()
+        };
         for path in &paths {
             s.visibility.hidden_occurrences.retain(|p| p != path);
             if !visible {
                 s.visibility.hidden_occurrences.push(path.clone());
             }
         }
+        s.visibility.hidden_bodies.retain(|n| !shown.contains(n));
         let changed = Some(before.changed(&s.visibility));
         s.refresh_display();
         let visibility = VisibilityState::from(&s.visibility);
@@ -2652,7 +2667,7 @@ fn rename_body(s: &mut Session, p: &Value) -> Result<Value> {
     let mut owed = None;
     for (old, target) in olds.iter().zip(&targets) {
         // A removed body of that name moves aside in the design as evaluated.
-        if s.doc.features.iter().any(|f| matches!(&f.kind, FeatureKind::Remove { bodies } if bodies.iter().any(|b| b == target))) {
+        if s.doc.features.iter().any(|f| matches!(&f.kind, FeatureKind::Remove { bodies, .. } if bodies.iter().any(|b| b == target))) {
             s.finish_renames(&mut owed);
         }
         let before = s.doc.clone();
@@ -2686,7 +2701,7 @@ fn numbered_names(s: &Session, olds: &[String], name: &str) -> Vec<String> {
     // linear search per candidate would make the command cubic in the list.
     let mut taken: HashSet<&str> = st.bodies.iter().map(|b| b.name.as_str()).chain(olds.iter().map(String::as_str)).collect();
     for f in &s.doc.features {
-        if let FeatureKind::Remove { bodies } = &f.kind {
+        if let FeatureKind::Remove { bodies, .. } = &f.kind {
             taken.extend(bodies.iter().map(|b| b.0.as_str()));
         }
     }
@@ -2753,7 +2768,7 @@ fn removed_body_new_name(s: &Session, name: &str, at: usize, sources: &[String])
     let mut taken: HashSet<&str> = s.model.results.iter().flat_map(|r| r.state.bodies.iter().map(|b| b.name.as_str())).collect();
     for f in &s.doc.features {
         taken.extend(f.body_names.iter().map(String::as_str));
-        if let FeatureKind::Remove { bodies } = &f.kind {
+        if let FeatureKind::Remove { bodies, .. } = &f.kind {
             taken.extend(bodies.iter().map(|b| b.0.as_str()));
         }
     }
@@ -2776,7 +2791,7 @@ fn move_removed_body_aside(s: &mut Session, cmd: &str, name: &str, sources: &[St
         .features
         .iter()
         .enumerate()
-        .filter(|(_, f)| matches!(&f.kind, FeatureKind::Remove { bodies } if bodies.iter().any(|b| b == name)))
+        .filter(|(_, f)| matches!(&f.kind, FeatureKind::Remove { bodies, .. } if bodies.iter().any(|b| b == name)))
         .map(|(at, _)| at)
         .collect();
     let Some(&at) = holders.first() else { return Ok(Aside::Free) };
@@ -2934,6 +2949,16 @@ fn remap_feature_bodies(f: &mut solidcraft_doc::Feature, cmd: &str, renames: &BT
     if let FeatureKind::FrameGusset { supports, .. } = &mut f.kind {
         for support in supports {
             if let Some(anchor) = super::sketch::face::anchor_mut(&mut support.plane)
+                && renames.contains_key(&anchor.target.body)
+            {
+                let ids = BTreeMap::from([(anchor.target.origin_feature, anchor.target.origin_feature)]);
+                anchor.remap_target(&ids, renames)?;
+            }
+        }
+    }
+    if let FeatureKind::FrameJointPlate { joints, .. } = &mut f.kind {
+        for joint in joints {
+            if let Some(anchor) = super::sketch::face::anchor_mut(&mut joint.plane)
                 && renames.contains_key(&anchor.target.body)
             {
                 let ids = BTreeMap::from([(anchor.target.origin_feature, anchor.target.origin_feature)]);
@@ -3101,7 +3126,7 @@ fn apply_feature_body_renames(
         taken.extend(st.bodies.iter().map(|b| b.name.clone()));
         for f in &s.doc.features {
             taken.extend(f.body_names.iter().cloned());
-            if let FeatureKind::Remove { bodies } = &f.kind {
+            if let FeatureKind::Remove { bodies, .. } = &f.kind {
                 taken.extend(bodies.iter().map(|b| b.0.clone()));
             }
         }
@@ -3333,7 +3358,7 @@ pub(super) fn rename_import_bodies_batch(
     let mut live_names: HashSet<String> = st.bodies.iter().map(|b| b.name.clone()).collect();
     let mut remove_targets: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     for f in &s.doc.features {
-        if let FeatureKind::Remove { bodies } = &f.kind {
+        if let FeatureKind::Remove { bodies, .. } = &f.kind {
             for b in bodies {
                 remove_targets.entry(b.0.clone()).or_insert_with(|| f.name.clone());
             }
@@ -4908,7 +4933,7 @@ mod tests {
     /// The bodies Remove feature `remove` removes.
     fn removed_by(s: &Session, remove: &str) -> Vec<String> {
         match &s.doc.find_feature(remove).unwrap().kind {
-            solidcraft_doc::FeatureKind::Remove { bodies } => bodies.iter().map(|b| b.0.clone()).collect(),
+            solidcraft_doc::FeatureKind::Remove { bodies, .. } => bodies.iter().map(|b| b.0.clone()).collect(),
             other => panic!("{remove} is not a Remove feature: {other:?}"),
         }
     }

@@ -8824,6 +8824,92 @@ fn a_torus_cut_a_hair_inside_its_seams_tangency_keeps_its_half() {
     }
 }
 
+/// The blind coaxial cut in issue #29913 leaves one connected solid. Its two cylinder walls,
+/// two full discs and top annulus make five faces. Four circles and two cylinder seams make
+/// six edges and put one vertex on each circle.
+#[test]
+fn a_coaxial_cut_keeps_its_thin_tube_attached() {
+    all_fixes();
+    let outer_radius = 10_000.0;
+    let half_height = 15_000.0;
+    let cylinder = |center, radius, height| {
+        // `solid.cylinder` extrudes one circle with its seam away from the frame axes.
+        let seam = 0.6131;
+        let circle = Curve::Arc {
+            center,
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius,
+            start: seam,
+            end: seam + TAU,
+        };
+        extrude(
+            &[circle],
+            [0.0, 0.0, 1.0],
+            height,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap()
+    };
+    for [x, y, z] in [[100_000.0, -200_000.0, 50_000.0], [0.0; 3]] {
+        for wall in [0.0001, 0.00001, 0.000005, 0.000015] {
+            let bore_radius = outer_radius - wall;
+            let stock = cylinder([x, y, z], outer_radius, 2.0 * half_height);
+            let tool = cylinder([x, y, z + half_height], bore_radius, half_height);
+            let at = format!("wall {wall} at [{x}, {y}, {z}]");
+            let cut = boolean(stock, tool, BooleanOp::Subtract)
+                .unwrap_or_else(|error| panic!("{at}: {error}"))
+                .unwrap_or_else(|| panic!("{at}: the cut left no solid"));
+            assert_eq!(cut.solid_count().unwrap(), 1, "{at}");
+            assert_eq!(cut.counts().unwrap(), [5, 6, 4], "{at}");
+            assert!(cut.is_manifold_solid().unwrap(), "{at}");
+            let (record, _) = cut
+                .to_record()
+                .unwrap_or_else(|error| panic!("{at}: {error}"));
+            assert_eq!(record.shells.len(), 1, "{at}");
+            let slack = solidcore::nurbs::math::gamma(128)
+                * (x.abs().max(y.abs()).max(z.abs()) + outer_radius);
+            let mut radii = Vec::new();
+            let mut plane_loops = Vec::new();
+            for face in record.faces {
+                match face.surface {
+                    Surface::Cylinder { frame, radius } => {
+                        assert!((frame.origin[0] - x).abs() <= slack, "{at}");
+                        assert!((frame.origin[1] - y).abs() <= slack, "{at}");
+                        assert!(frame.x_axis[2].abs() * radius <= slack, "{at}");
+                        assert!(frame.y_axis[2].abs() * radius <= slack, "{at}");
+                        radii.push(radius);
+                    }
+                    Surface::Plane { .. } | Surface::PlaneThrough { .. } => {
+                        plane_loops.push(face.loops.len());
+                    }
+                    other => panic!("{at}: unexpected surface {other:?}"),
+                }
+            }
+            radii.sort_by(f64::total_cmp);
+            plane_loops.sort_unstable();
+            assert_eq!(plane_loops, [1, 1, 2], "{at}");
+            let [inner, outer] = radii.as_slice() else {
+                panic!("{at}: expected two cylindrical walls, got {radii:?}");
+            };
+            assert!((inner - bore_radius).abs() <= slack, "{at}");
+            assert!((outer - outer_radius).abs() <= slack, "{at}");
+            let want_area = TAU
+                * (outer_radius * outer_radius + half_height * (2.0 * outer_radius + bore_radius));
+            let want_volume = PI
+                * half_height
+                * (outer_radius * outer_radius + wall * (outer_radius + bore_radius));
+            assert!(near(cut.area(1e-8).unwrap(), want_area), "{at}");
+            assert!(
+                (volume(&cut) - want_volume).abs() <= 1e-10 * want_volume,
+                "{at}"
+            );
+        }
+    }
+}
+
 /// #19680's outline: the closed cubic spline SolidCraft fits through the eight points (chord
 /// lengths, C2 all round, closed at its first point (2, 0)), as one B-spline the way SolidCraft's
 /// profiles pass it: the Bézier pieces joined end to end, each span as long as keeps the joint C1.
@@ -15128,6 +15214,41 @@ fn issue_32272_torus_cut_near_seam_meridian_at_scale_1000() {
         failures.len(),
         failures.join("\n")
     );
+}
+
+/// tangency-labs/solidcraft#33627: two pins of radius 0.07, 0.14 apart (tangent along a line),
+/// through the bottom of a 4 x 4 x 1 block, and a box 5e-6 off the side of one pin. Each pair
+/// unites into a valid body, but the union of all of them cuts the block's bottom face with
+/// three hole loops that touch: the pins' circles at their tangent point, the box's edge within
+/// the tolerance of one circle. In exact geometry that union is not a manifold body (the pins
+/// meet along a line); it came back with the right volume and the check failing (Face test 38,
+/// loops not disjoint). It is refused by name, never returned invalid, and the pairs still
+/// build.
+#[test]
+fn a_union_whose_face_loops_would_touch_is_refused_not_returned_invalid() {
+    let scene = || {
+        let block = make_box([-2.0, -2.0, 0.0], [4.0, 4.0, 1.0]).unwrap();
+        let p1 = solidcore_ops::make_cylinder([1.5, -0.07, -0.14], 0.07, 0.3).unwrap();
+        let p2 = solidcore_ops::make_cylinder([1.5, 0.07, -0.14], 0.07, 0.3).unwrap();
+        let q = make_box([1.5 + 0.07 + 5e-6, -0.12, -0.14], [0.1, 0.1, 0.3]).unwrap();
+        (block, p1, p2, q)
+    };
+    let valid = |b: &Body| b.check(CheckLevel::All).unwrap().is_valid();
+    let u = |a: Body, b: Body| boolean(a, b, BooleanOp::Union);
+    // every pair builds a valid body
+    let (block, p1, p2, q) = scene();
+    let pq = u(p1, q).unwrap().unwrap();
+    assert!(valid(&pq));
+    let bp = u(block, p2).unwrap().unwrap();
+    assert!(valid(&bp));
+    // the union of all is refused, or a valid body
+    match u(bp, pq) {
+        Err(Error::Refused { reason, .. }) => {
+            assert!(reason.contains("two loops touching"), "{reason}");
+        }
+        Ok(Some(r)) => assert!(valid(&r), "a union returned invalid"),
+        other => panic!("{other:?}"),
+    }
 }
 
 /// The cube (-5,-5,-10)-(5,5,0) less the half-space below the plane z = s·y (a block turned
