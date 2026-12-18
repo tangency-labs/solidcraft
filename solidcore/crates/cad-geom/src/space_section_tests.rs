@@ -822,6 +822,24 @@ fn a_curve_a_hair_within_the_limit_is_within_it() {
     assert!(off > 1e-5, "{off}");
 }
 
+/// Nor by how its weights crowd its parameter (from the review of #33026): weights 1, 1e-30,
+/// 1e-60 and control points rising 0, 1.5e-5 and 0 are, in standard form (middle weight
+/// 1e-30 / √1e-60 = 1), the parabola that rises 1.5e-5 / 2 = 7.5e-6 at its middle: within
+/// 1e-5, where its own halves' hulls stayed near 1.5e-5.
+#[test]
+fn a_curve_is_within_the_limit_however_its_weights_crowd_it() {
+    let span = PathSpan::Bezier(
+        SpaceBezier::new(&[
+            HPoint::weighted(Vec3::new(0.0, 0.0, 0.0), 1.0),
+            HPoint::weighted(Vec3::new(5.0, 0.0, 1.5e-5), 1e-30),
+            HPoint::weighted(Vec3::new(10.0, 0.0, 0.0), 1e-60),
+        ])
+        .unwrap(),
+    );
+    let off = farthest_off(&[span], &xy(), 1e-5).unwrap();
+    assert!(off <= 1e-5 && off >= 7.5e-6 * (1.0 - 1e-12), "{off}");
+}
+
 /// The area a section encloses does not hang on how its spans are weighted: a 10 × 10 square of
 /// four rational lines, each with end weights 1 and 1e20 (the same straight edges), encloses
 /// 100, as the square of plain lines does, and has its frame.

@@ -2594,6 +2594,11 @@ pub fn flat_space_region(outer: &crate::PointPath, holes: &[crate::PointPath]) -
             return Err(invalid("a 3D sketch loop of a loft section is not closed"));
         }
     }
+    // A rational curve of degree 3 or more is refused by its kind first: its area and how far
+    // it lies off a plane have no bound here.
+    if loops.iter().any(|l| has_rational(&spans_of(l))) {
+        return Err(KernelError::Failed("not supported yet: a rational curve of degree 3 or more in a 3D sketch loop of a loft section".into()));
+    }
     let first = spans_of(loops.first().map_or(&[][..], Vec::as_slice));
     let plane = section_frame(&first).ok_or_else(|| invalid("a 3D sketch loop of a loft section encloses no area"))?;
     let mut lps = Vec::with_capacity(loops.len());
@@ -2603,8 +2608,7 @@ pub fn flat_space_region(outer: &crate::PointPath, holes: &[crate::PointPath]) -
         let spans = spans_of(l);
         // A hole encloses an area of its own, as the outline does (two lines there and back do
         // not).
-        // A rational curve of degree 3 or more is refused by its kind below, not as no area.
-        if k > 0 && !has_rational(&spans) && section_frame(&spans).is_none() {
+        if k > 0 && section_frame(&spans).is_none() {
             return Err(invalid("a hole of a 3D sketch loop of a loft section encloses no area"));
         }
         let off = farthest_off(&spans, &plane, FLAT_LOOP).ok_or_else(|| invalid("a 3D sketch loop of a loft section does not evaluate"))?;

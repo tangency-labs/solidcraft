@@ -1465,6 +1465,24 @@ fn loft_sheet_space_through_closed_sections_follows_them_exactly() {
 /// drawn the other way round from another corner, lofts into the square prism with a round
 /// hole, 30·(400 − 25π); a loop off its plane by more than 1e-5 mm is refused, one within it
 /// is not.
+/// A loop with a rational curve of degree 3 or more is refused by its kind, before its area or
+/// how far it lies off its plane is asked (neither has a bound for it; from the review of
+/// #33026): a 20 × 20 square with a hole of one cubic, weights 1, 2, 2, 1, closing on itself.
+#[test]
+fn flat_space_region_refuses_a_rational_cubic_by_its_kind() {
+    use cad_geom::bezier::{HPoint, SpaceBezier};
+
+    use crate::{PathSeg, PointPath, PointPiece, flat_space_region};
+
+    let c = [Vec3::new(-10.0, -10.0, 0.0), Vec3::new(10.0, -10.0, 0.0), Vec3::new(10.0, 10.0, 0.0), Vec3::new(-10.0, 10.0, 0.0)];
+    let square = PointPath { pieces: (0..4).map(|k| PointPiece::Polyline(vec![c[k], c[(k + 1) % 4]])).collect() };
+    let (o, x, y) = (Vec3::new(0.0, 0.0, 0.0), Vec3::new(5.0, 0.0, 0.0), Vec3::new(0.0, 5.0, 0.0));
+    let cubic = SpaceBezier::new(&[HPoint::weighted(o, 1.0), HPoint::weighted(x, 2.0), HPoint::weighted(y, 2.0), HPoint::weighted(o, 1.0)]).unwrap();
+    let hole = PointPath { pieces: vec![PointPiece::Spans(vec![PathSeg::Bezier(cubic)])] };
+    let err = flat_space_region(&square, &[hole]).unwrap_err().to_string();
+    assert!(err.contains("not supported yet: a rational curve of degree 3 or more"), "{err}");
+}
+
 #[test]
 fn flat_space_region_is_a_loft_section_in_its_own_plane() {
     use crate::{LoftShape, PathSeg, PointPath, PointPiece, flat_space_region, loft_regions_shaped};

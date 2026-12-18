@@ -400,6 +400,14 @@ pub fn farthest_off(spans: &[PathSpan], plane: &Plane, within: f64) -> Option<f6
     let mut most: f64 = 0.0;
     for span in spans {
         for piece in span_beziers(span)? {
+            // A rational quadratic in standard form (end weights one, the same curve): its
+            // halves' hulls close on the curve whatever its weights were (with weights 1,
+            // 1e-30, 1e-60 the parameter crowds to one end, and halving never reached the
+            // rest).
+            let piece = match standard(&piece) {
+                Some(PathSpan::Bezier(even)) => even,
+                _ => piece,
+            };
             most = most.max(hull_off(piece.ctrl(), plane.origin, normal, within, 0)?);
         }
     }
