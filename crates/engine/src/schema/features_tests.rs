@@ -1337,7 +1337,7 @@ fn converted_primitives_and_body_commands_reply_with_feature_result() {
         run("solid.bounding_solid", json!({})),
         run("solid.bounding_solid", json!({"bodies": "Peg", "body_name": "PegBox"})),
         run("solid.scale", json!({"bodies": ["Cyl"], "factors": [1, 2, "1.5"], "origin": [20, 0, 0]})),
-        run("solid.scale", json!({"bodies": "Cyl", "factors": [1, 1, 2], "factor": 3})),
+        run("solid.scale", json!({"bodies": "Cyl", "factors": [1, 1, 2]})),
         run(
             "solid.scale",
             json!({"bodies": "Peg", "factor": "3 / 2", "origin": {"x": 0, "y": -30, "z": 0}, "name": "Grow", "participants": ["Cyl"]}),
