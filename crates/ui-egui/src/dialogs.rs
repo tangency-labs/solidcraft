@@ -7961,7 +7961,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 crate::params_dialog::publish_if_typing(app, ctx);
                 // Under a modal the form is disabled: a release there is no pick and must not
                 // clear the Undo steps either (#34244 review).
-                if !under_modal && ctx.input(|i| i.pointer.any_released()) {
+                // Only the primary button, as the docked tracker starts on a primary press: a
+                // middle-button release picks nothing and changes nothing (#34244 review).
+                if !under_modal && ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary)) {
                     pick_before = Some(crate::dialog_drag_undo::before(&d));
                 }
             }
@@ -8090,11 +8092,19 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 window_keys.typed = false;
             }
         }
-        // A click in the dialog's window, or one of its fields holding the keyboard there, takes
-        // the keyboard from the Assistant's transcript (#34244 review).
-        if window_keys.clicked || (window_keys.active && window_keys.focused.is_some()) {
+        // A click in the dialog's window, or the window holding the system's keyboard focus (with a
+        // field focused or not: the OS switcher gives no press), takes the keyboard from the
+        // Assistant's transcript (#34244 review).
+        if window_keys.clicked || window_keys.active {
             crate::agent_chat::release_keyboard(app);
         }
+        // A click in the window is judged on its release, as the docked tracker judges a click: one
+        // that picked (Apply to N in a detached Endplate Connector) goes back with Undo and keeps
+        // the steps before it. It is recorded before an Undo of the same input batch, which then
+        // steps that pick back (#34244 review).
+        let released = pick_before.take();
+        let clicked_out = released.is_some();
+        let picked = released.is_some_and(|before| crate::dialog_drag_undo::picked_in_window(&mut d, before));
         // A key the dialog could not step after all goes on to the design's history, as the main
         // window's shortcuts take it for a docked card: queued, so it runs once the dialog is back
         // in the app and through the same input owners as the window's other keys.
@@ -8104,14 +8114,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         {
             app.dialog_window.keys_out.push(key.clone());
         }
-        // A click in the window is judged on its release, as the docked tracker judges a click: one
-        // that picked (Apply to N in a detached Endplate Connector) goes back with Undo and keeps
-        // the steps before it; one that picked nothing forgets the drags, and so does typing
-        // (#34244 review).
-        let released = pick_before.take();
-        let clicked_out = released.is_some();
-        let picked = released.is_some_and(|before| crate::dialog_drag_undo::picked_in_window(&mut d, before));
-        if window_keys.typed || (clicked_out && !picked) {
+        // A click that picked nothing forgets the drags, after the step above, and so does typing;
+        // Dock Dialog is no edit of the form and keeps them (#34244 review).
+        if window_keys.typed || (clicked_out && !picked && !window_pressed.get()) {
             crate::dialog_drag_undo::forget(&mut d);
         }
         if window_pressed.get() {
