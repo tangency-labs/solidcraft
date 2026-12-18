@@ -16996,6 +16996,7 @@ mod recorded_component_moves {
             ("adopt_final_only", |d, f| Model::adopt_final_only(d, f).ok()),
         ];
         for (kept, mut file) in [("every state", saved), ("the final state", thinned)] {
+            let sound = SavedModel { records: file.records.clone(), bodies: file.bodies.clone() };
             for body in file.records["model_bodies"].as_array_mut().unwrap() {
                 if body["name"] == "Body2" {
                     body["component"] = serde_json::json!(part);
@@ -17004,7 +17005,13 @@ mod recorded_component_moves {
             for (how, take) in ways {
                 let case = format!("{kept}, {how}");
                 let mut model = take(&doc, &file).expect(&case);
-                assert_eq!(model.last_recomputed, 0, "{case}: opening evaluates nothing for stale components");
+                // Only the states the file did not keep are evaluated, as for the same file with
+                // sound stamps: no kept state is evaluated again for its stale component.
+                let unkept_only = take(&doc, &sound).expect(&case).last_recomputed;
+                if kept == "the final state" && how != "adopt_final_only" {
+                    assert!(unkept_only > 0, "{case}: the file keeps a state out");
+                }
+                assert_eq!(model.last_recomputed, unkept_only, "{case}: opening evaluates nothing for stale components");
                 assert!(!model.is_current(&doc), "{case}: the saved model does not stand");
                 let before = shown(&model, &doc);
                 assert!(before.iter().any(|b| b.0 == "Body2" && b.3 == part), "{case}: shown as saved {before:?}");
