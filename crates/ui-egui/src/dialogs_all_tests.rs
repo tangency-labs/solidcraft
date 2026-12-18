@@ -6323,6 +6323,29 @@ fn reverse_normal_and_thicken_show_the_surface_normal_as_an_arrow() {
     assert_eq!(dirs(&h, &Dialog::for_command(&h.app, "surface.reverse_normal").unwrap()), [1]);
 }
 
+/// #32410: Reverse Normal and Thicken show normal arrows on curved face picks too, even when the
+/// picked point lies on the display mesh slightly off the exact curved surface.
+#[test]
+fn reverse_normal_shows_the_surface_normal_on_a_curved_face_pick() {
+    let mut h = Harness::new();
+    h.app.run("solid.cylinder", json!({"radius": 10, "height": 20, "name": "Cyl", "body_name": "Cyl"})).unwrap();
+    let st = crate::open_meshing::session_world(&h.app.session);
+    let cyl = st.body("Cyl").unwrap();
+    let side = (0..cyl.body.face_count())
+        .find(|&i| cyl.body.face_normal_at(i, Vec3::new(10.0, 0.0, 10.0)).ok().flatten().is_some_and(|n| n.x > 0.9))
+        .expect("cylindrical side face");
+    // A point slightly off the exact radius (simulating a display-mesh triangle chord hit on a curved face).
+    let mesh_hit = Vec3::new(9.95, 0.0, 10.0);
+    assert!(cyl.body.face_normal_at(side, mesh_hit).unwrap().is_none(), "raw display-mesh hit sits outside kernel tolerance");
+    let mut reverse = Dialog::for_command(&h.app, "surface.reverse_normal").unwrap();
+    reverse.inputs[0].items = vec![Sel::Face { body: "Cyl".into(), index: side, point: mesh_hit }];
+    let arrows = crate::canvas::normal_arrows(&h.app, &reverse);
+    assert_eq!(arrows.len(), 1, "expected one reversed normal arrow on the curved face, got {arrows:?}");
+    let (origin, dir) = arrows[0];
+    assert!((origin.x - 10.0).abs() < 1e-4 && (origin.z - 10.0).abs() < 1e-4, "projected onto exact surface: {origin:?}");
+    assert!(dir.x < -0.99 && dir.y.abs() < 1e-4 && dir.z.abs() < 1e-4, "reversed radial normal: {dir:?}");
+}
+
 /// A Box's Target Bodies: empty, it is All; the bodies picked there are the ones its Cut cuts,
 /// stored as its participants, and the edit shows them again (#17895).
 #[test]
