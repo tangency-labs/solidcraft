@@ -8095,7 +8095,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         // A click in the dialog's window, or the window holding the system's keyboard focus (with a
         // field focused or not: the OS switcher gives no press), takes the keyboard from the
         // Assistant's transcript (#34244 review).
-        if window_keys.clicked || window_keys.active {
+        if window_keys.clicked {
+            crate::agent_chat::release_keyboard_on_press(app, ctx);
+        } else if window_keys.active {
             crate::agent_chat::release_keyboard(app);
         }
         // A click in the window is judged on its release, as the docked tracker judges a click: one
@@ -8223,6 +8225,14 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         | crate::personal_sheet_rules::name_prompt(ctx, &mut d, &mut app.preferences.personal_sheet_rules, &app.session.doc)
         | opacity_card;
     crate::sheet_rule_library::run_request(app, &mut d);
+    // The prompt of a dialog in its own window is drawn in the main window: the system's keyboard
+    // moves there once as it opens, or the name typed and its Escape would reach the dialog's
+    // window instead (#34244 review).
+    let prompt_open = crate::hole_presets::name_prompt_open(Some(&d)) || crate::personal_sheet_rules::name_prompt_open(Some(&d));
+    if own_window && prompt_open && !app.dialog_window.prompt_focused {
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
+    }
+    app.dialog_window.prompt_focused = own_window && prompt_open;
     if preset_prompt {
         enter = false;
         ok = false;

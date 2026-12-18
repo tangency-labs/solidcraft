@@ -10,6 +10,9 @@ struct NumericEdit {
     text: String,
     edited_at: f64,
     pass: u64,
+    /// The window (viewport) the field is in: its passes count the pause, and its focus map
+    /// holds the field (a dialog in its own window, #34244 review).
+    viewport: egui::ViewportId,
 }
 
 fn numeric_edit_id() -> egui::Id {
@@ -129,7 +132,7 @@ pub fn note_numeric_edit(ui: &egui::Ui, response: &egui::Response, text: Option<
         ctx.data_mut(|data| data.remove::<NumericEdit>(numeric_edit_id()));
         return;
     };
-    let edit = NumericEdit { id: response.id, text: text.to_owned(), edited_at, pass: ctx.cumulative_pass_nr() };
+    let edit = NumericEdit { id: response.id, text: text.to_owned(), edited_at, pass: ctx.cumulative_pass_nr(), viewport: ctx.viewport_id() };
     ctx.data_mut(|data| data.insert_temp(numeric_edit_id(), edit));
 }
 
@@ -139,7 +142,11 @@ pub fn numeric_preview_ready(ctx: &egui::Context) -> bool {
     let Some(edit) = ctx.data(|data| data.get_temp::<NumericEdit>(numeric_edit_id())) else { return true };
     // The viewport schedules its preview before the dialog draws this pass, so it consumes
     // the previous pass's fields. Also allow a host that schedules after drawing its fields.
-    if ctx.cumulative_pass_nr().saturating_sub(edit.pass) > 1 || !ctx.memory(|m| m.has_focus(edit.id)) {
+    // A field in another window (a dialog in its own window) is read by that window's passes; its
+    // focus is not in this window's map, and the field drops the record itself when it loses it.
+    let here = edit.viewport == ctx.viewport_id();
+    let passes = ctx.cumulative_pass_nr_for(edit.viewport).saturating_sub(edit.pass);
+    if passes > 1 || (here && !ctx.memory(|m| m.has_focus(edit.id))) {
         return true;
     }
     // A queued edit must reach the field before an expired timer, or an Enter in the same

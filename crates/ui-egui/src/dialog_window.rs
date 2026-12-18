@@ -36,6 +36,9 @@ pub(crate) struct DialogWindow {
     /// runs the dialog commands bound to them in its next frame ([`run_keys`]), as the main
     /// window's shortcuts run them for a docked card.
     pub(crate) keys_out: Vec<String>,
+    /// A name prompt (Save Preset) of the dialog in its window is open, and the main window,
+    /// where it is drawn, was given the system's keyboard for it.
+    pub(crate) prompt_focused: bool,
 }
 
 /// How long the system may take to open the window before the dialog docks back.
@@ -323,7 +326,10 @@ pub(crate) fn show<R: Default>(
         let typed = crate::dialog_drag_undo::typed(&ctx);
         // Undo and Redo first, as the main window takes them before its fields (#22838).
         let popup = egui::Popup::is_any_open(&ctx) || crate::ui_kit::Menu::any_open(&ctx);
-        let step = (!typed && !chords.blocked && !popup)
+        // Not while the primary button is held in the window: the docked tracker refuses a step
+        // under a press, and the chord then goes nowhere (#34244 review).
+        let held = ctx.input(|i| i.pointer.primary_down());
+        let step = (!typed && !chords.blocked && !popup && !held)
             .then(|| {
                 crate::dialog_drag_undo::pressed(&ctx, chords.value_focus, |key| {
                     if chords.undo.iter().any(|k| k == key) {
@@ -343,7 +349,7 @@ pub(crate) fn show<R: Default>(
         // A frame whose press stepped the dialog's history passes on no other, as the docked
         // card's history pass returns after its step: a Redo queued after an Undo would restore
         // the drag the Undo took back.
-        if step.is_none() && !chords.blocked && !popup {
+        if step.is_none() && !chords.blocked && !popup && !held {
             let field = ctx.memory(|m| m.focused().is_some());
             let presses = ctx.input(|i| {
                 crate::keymap::chord_keys(i)
