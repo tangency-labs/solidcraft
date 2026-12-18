@@ -3233,9 +3233,14 @@ impl FootBlend {
     ///   stations `t*` reaches, the edge's points widened by the edge's and the face's
     ///   tolerances, with at least one box over those stations ([`FootBlend::strip_cover`]: the
     ///   chains' boxes, every point of the strip from the root to the toe in one of them); or
-    ///   `t*` is in an end's margin. The edge's points taken `pad` about its curve have their
-    ///   stations within `t*`'s widened by `pad |e′| / |g_t|` (the mean value form of `g` in
-    ///   `t`): the enclosure's boxes over those are asked.
+    ///   `t*` is in an end's margin. On the joint's own edge (its curve the leader itself) a
+    ///   pair is cleared too where the box of `e′` over the hull of its two pieces has a
+    ///   positive product with `e′` over the joint's piece: `(e(τ) − e(t))·e′(t)` is then zero
+    ///   at `τ = t` only, the root, and a point within `pad` of the curve is at most
+    ///   `pad (1 + |m| |e′| / (m·e′))` from its station's root, which must be under `η` too
+    ///   (else the pair is proved as any other edge's). The edge's points taken `pad` about
+    ///   its curve have their stations within `t*`'s widened by `pad |e′| / |g_t|` (the mean
+    ///   value form of `g` in `t`): the enclosure's boxes over those are asked.
     ///
     /// Each span's band's points on the strip are one connected piece (one point at each `t` and
     /// distance, [`FootBlend::prove_chain`]), on the face's surface: with no boundary in it and
@@ -3438,6 +3443,8 @@ impl FootBlend {
             let cn = NurbsCurve::of(&form)?;
             let (knots, _) = form.knots(None)?;
             let range = edge::interval(target, e)?;
+            // the joint's own edge: its curve the leader itself, its points the root's
+            let on_joint = cn == joint;
             // the edge is on the face's surface only to the edge's and the face's tolerances:
             // its points are taken that far about its curve against the strip's enclosure
             let pad = edge::tolerance(target, e)? + face_tolerance;
@@ -3445,6 +3452,26 @@ impl FootBlend {
             let pair = |ep: [f64; 2], jp: [f64; 2], span: [f64; 2]| -> Result<StripPair> {
                 let [ta, tb] = jp;
                 let [ua, ub] = ep;
+                // the joint's own edge: a point `e(τ)` is in the station plane of `t` where
+                // `g = (e(τ) − e(t))·e′(t) = 0`, and `g = (τ − t) m·e′(t)` with `m` the mean of
+                // `e′` between `t` and `τ`, inside the box of `e′` over the hull of the two
+                // pieces. Where that box's product with `e′` over the joint's piece is
+                // positive, `g` is zero only at `τ = t`, where the point is the root itself
+                // (`|w| = 0 < η`); a point taken `pad` about the curve is within the bound
+                // below of its root, so where that is under `η` no point of the pair is in the
+                // band. Without it the pairs
+                // along the diagonal `τ ≈ t` were halved until `|w|` fell under `η`: some 30000
+                // pairs of a bead round a rod, against at most a few hundred for any other edge
+                if on_joint {
+                    let hull = Ivl::new(ua.min(ta), ub.max(tb));
+                    let over_hull = curve_derivs_over(&joint, hull, 1, None)?;
+                    let over_piece = curve_derivs_over(&joint, Ivl::new(ta, tb), 1, None)?;
+                    if let (Some(&m), Some(&d)) = (over_hull.get(1), over_piece.get(1)) {
+                        if joint_pair_clears(m, d, pad, eta) {
+                            return Ok(StripPair::Clear);
+                        }
+                    }
+                }
                 let um = 0.5 * (ua + ub);
                 let o = curve.evaluate_point(k, um)?;
                 let about = [o.x, o.y, o.z];
@@ -6598,8 +6625,8 @@ fn net_in_plane(net: &BSplineSurface, plane: &crate::surface::plane::Plane, eps:
 #[cfg(test)]
 mod tests {
     use super::{
-        foot_on_cell, least_bound, on_rim, part_bound, toe_bound_over, wrapped, ArcBound,
-        BoundPiece, BoundSide, Ft, PiecePath, StripCover,
+        foot_on_cell, joint_pair_clears, least_bound, on_rim, part_bound, strip_margin,
+        toe_bound_over, wrapped, ArcBound, BoundPiece, BoundSide, Ft, PiecePath, StripCover,
     };
     use crate::blend::fillet_section::certificate::NurbsCurve;
     use crate::blend::fillet_section::interval::Ivl;
@@ -6608,6 +6635,39 @@ mod tests {
     use crate::geom::extent2d::Extent2d;
     use crate::geom::vector2d::Point2;
     use crate::math::det;
+
+    /// A pair of the joint's own edge is cleared without the generic proof only where a point
+    /// taken the pad about the curve is still within the band's margin `η` of its root:
+    /// `pad (1 + |m| |e′| / (m·e′)) < η`. A straight joint (`m = e′ = x`) with an edge's pad of
+    /// `1e-4` clears at a leg of 1 (`η = 0.01`); a loose imported edge (pad `1e-3`) at a leg of
+    /// 0.01 (`η = 1.25e-3`) does not (reach `2e-3`), nor does a joint whose `e′` turns over the
+    /// hull (`m·e′ ≥ 0.2`, `|m| ≈ 1.4`: reach `8 pad`) at a pad of `2e-4` on that leg, though it
+    /// does on the leg of 1. A box with `m·e′` not positive never clears.
+    #[test]
+    fn a_joint_pair_is_cleared_only_where_the_pad_stays_inside_the_band() {
+        let at = |v: f64| Ivl::new(v, v);
+        let x = V3 {
+            x: at(1.0),
+            y: at(0.0),
+            z: at(0.0),
+        };
+        assert!(joint_pair_clears(x, x, 1e-4, strip_margin(1.0)));
+        assert!(joint_pair_clears(x, x, 1e-3, strip_margin(1.0)));
+        assert!(!joint_pair_clears(x, x, 1e-3, strip_margin(0.01)));
+        let turning = V3 {
+            x: Ivl::new(0.2, 1.0),
+            y: Ivl::new(0.0, 0.98),
+            z: at(0.0),
+        };
+        assert!(joint_pair_clears(turning, x, 2e-4, strip_margin(1.0)));
+        assert!(!joint_pair_clears(turning, x, 2e-4, strip_margin(0.01)));
+        let across = V3 {
+            x: Ivl::new(-0.1, 1.0),
+            y: at(1.0),
+            z: at(0.0),
+        };
+        assert!(!joint_pair_clears(across, x, 0.0, strip_margin(1.0)));
+    }
 
     /// The strip's enclosure clears an edge's points only where they lie farther than the pad
     /// (the edge's and the face's tolerances) and the form's distance from the support
@@ -7790,6 +7850,27 @@ type Centred = (
     crate::blend::fillet_section::series::V3<Ivl>,
     crate::blend::fillet_section::series::V3<Ivl>,
 );
+
+/// Whether a pair of the joint's own edge holds no point of the strip's band
+/// ([`FootBlend::strip_off_faces`]): `m` the box of `e′` over the hull of the two pieces,
+/// `d` the box of `e′` over the joint's piece, `pad` how far the edge's points are taken about
+/// its curve and `eta` the band's margin. Where `m·d > 0`, `(e(τ) − e(t))·e′(t)` is zero at
+/// `τ = t` only; a point `e(τ) + δ`, `|δ| ≤ pad`, in `t`'s station plane has
+/// `|τ − t| ≤ pad |d| / (m·d)` and so lies within `pad (1 + |m| |d| / (m·d))` of the root,
+/// which must be under `eta` (else the generic proof looks at the pair).
+fn joint_pair_clears(
+    m: crate::blend::fillet_section::series::V3<Ivl>,
+    d: crate::blend::fillet_section::series::V3<Ivl>,
+    pad: f64,
+    eta: f64,
+) -> bool {
+    let md = idot(m, d).lo;
+    if md <= 0.0 || !md.is_finite() {
+        return false;
+    }
+    let reach = pad * (1.0 + ivl_norm(m) * ivl_norm(d) / md) * (1.0 + 16.0 * f64::EPSILON);
+    reach < eta
+}
 
 /// `a . b` in intervals.
 fn idot(
