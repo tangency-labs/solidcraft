@@ -33,12 +33,12 @@ use solidcore::query::api_queries::{
 use solidcore::query::brep::{BrepClassifier, BrepQuery, LazyBrep, LiveBrepObjects, Ray};
 use solidcore::query::circle_edge;
 use solidcore::query::face::p1 as face_p1;
-use solidcore::query::face_normal_angle::normal_angle_interval;
+use solidcore::query::face_normal_angle::{normal_angle_interval, normal_angle_interval_on_rounds};
 use solidcore::topology::brep::mirror::transform_matrix;
-use solidcore::topology::brep::outward_solid_failure;
 use solidcore::topology::brep::p3::{
     brep_copy_mapped, merge_brep, notify_serial, topology_ref, with_kernel_callbacks,
 };
+use solidcore::topology::brep::{outward_solid_failure, solid_allowing_kinks_failure};
 use solidcore::topology::edgeuse::p1 as eu1;
 use solidcore::topology::face::p2::{self as face_p2, face_side_regions};
 use solidcore::topology::face::p4 as face_p4;
@@ -1084,6 +1084,25 @@ impl Body {
         Ok((lo, hi))
     }
 
+    /// A box around the whole body for culling rays, with no extremum solved: [`Body::loose_bounds`]
+    /// widened by the surface box of each face that is linear in one direction
+    /// (`solidcore::query::api_queries::brep_ray_box`), so it also holds such a face where it
+    /// bulges between interior knots, which the loose box holds only by the face's edges.
+    ///
+    /// # Errors
+    /// As [`Body::bounds`].
+    pub fn ray_bounds(&self) -> Result<([f64; 3], [f64; 3])> {
+        let x = read_body("ray_bounds", self, |k, b| {
+            solidcore::query::api_queries::brep_ray_box(k, b)
+        })?;
+        let (lo, hi) = (array(x.min()), array(x.max()));
+        let finite = lo.iter().chain(&hi).all(|v| v.is_finite());
+        if !finite || lo.iter().zip(&hi).any(|(a, b)| a > b) {
+            return Err(Error::Status(crate::error::INVALID_INPUT));
+        }
+        Ok((lo, hi))
+    }
+
     /// Which way a closed shell faces, told by a ray: `Some(true)` where the first face a ray
     /// from outside [`Body::loose_bounds`] meets, inside the face (not at an edge or a vertex)
     /// and clear of grazing it (`|n . d|` above `1e-3` past the normal's bound), faces against
@@ -1316,6 +1335,22 @@ impl Body {
         })?
     }
 
+    /// [`Body::check_solid`] with kinks allowed: a face or edge kinked at a knot of its spline
+    /// passes, as a control-point edit makes one
+    /// (`solidcore::topology::brep::solid_allowing_kinks_failure`, by the checks' typed codes);
+    /// every other test, `AssertValid`'s other findings among them, is the same.
+    ///
+    /// # Errors
+    /// [`Error::NotSolidBecause`]; the kernel's error from the tests.
+    pub fn check_solid_allowing_kinks(&self) -> Result<()> {
+        measure_body("check_solid_allowing_kinks", self, |k, b| {
+            Ok(match solid_allowing_kinks_failure(k, b)? {
+                None => Ok(()),
+                Some(test) => Err(Error::NotSolidBecause(test)),
+            })
+        })?
+    }
+
     /// How many solids the body has (`SmApiBrepMaterialCensus`, its voids dropped).
     ///
     /// # Errors
@@ -1347,6 +1382,60 @@ impl Body {
             parameter: c.parameter,
             distance: c.closest.distance,
         }))
+    }
+
+    /// Whether a trimmed curve lies within `tol` of one of the given record edges. The kernel
+    /// proves coverage of the curve's whole interval, even when a short piece drops onto a
+    /// single point of an open edge.
+    ///
+    /// # Errors
+    ///
+    /// An invalid edge index, curve, interval or tolerance, or an error from the kernel query.
+    pub fn curve_on_edges(
+        &self,
+        order: &Order,
+        edges: &[usize],
+        curve: &solidcore_record::brep::Curve,
+        interval: [f64; 2],
+        tol: f64,
+    ) -> Result<bool> {
+        use solidcore::curve::from_parameters::from_parameters;
+        use solidcore::intersect::curve_class::p3::curve_within_edge;
+        use solidcore_record::brep::{check_curve, check_interval, Budget};
+
+        if !(tol.is_finite() && tol > 0.0)
+            || check_curve(curve, &mut Budget::input()).is_err()
+            || check_interval(&interval, curve.natural()).is_err()
+        {
+            return Err(Error::Argument);
+        }
+        let curve = solidcore_convert::curve(curve).map_err(|_| Error::Argument)?;
+        let ids = edges
+            .iter()
+            .map(|&i| order::edge(order, i))
+            .collect::<Result<Vec<_>>>()?;
+        read_body("curve_on_edges", self, |k, b| {
+            let curve = from_parameters(k, &curve, interval)?;
+            for id in ids {
+                k.check_cancelled("curve_on_edges")?;
+                let e = b.edge(id)?;
+                let Some(target) = e.curve.as_ref() else {
+                    continue;
+                };
+                let start = edge::start_vertex(b, id)?;
+                let closed = start.is_some() && start == edge::end_vertex(b, id)?;
+                if curve_within_edge(
+                    k,
+                    (&curve.curve, &curve.interval),
+                    (target, &e.interval),
+                    closed,
+                    tol,
+                )? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
     }
 
     /// The point of record edge `edge` nearest the ray from `origin` along `direction` (the
@@ -2079,6 +2168,40 @@ impl Body {
         })
     }
 
+    /// The faces among `among` (record indices) flush with record face `face`: on one plane with
+    /// it within the larger of the body's and the kernel's zone tolerance inside the body's loose
+    /// box, their outward sides the same way round
+    /// (`solidcore::query::faces_continue::planes_flush`), with or without an edge between them.
+    /// `face` itself and a face that is not flat are never among them. The pieces of a plate's
+    /// face that a notch or a slot splits apart (#24180 W19).
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an index past the faces; the kernel's error.
+    pub fn faces_flush_with(
+        &self,
+        order: &Order,
+        face: usize,
+        among: &[usize],
+    ) -> Result<Vec<usize>> {
+        use solidcore::query::faces_continue::{planes_flush, Continues};
+        let f = order::face(order, face)?;
+        let ids = among
+            .iter()
+            .map(|&g| order::face(order, g).map(|id| (g, id)))
+            .collect::<Result<Vec<_>>>()?;
+        read_body("faces_flush_with", self, |k, b| {
+            let region = brep_bounding_box(k, b, false)?;
+            let tol = zone_tol3d(k, solidcore::geom::tol::USE_DEFAULT).max(b.tolerance());
+            let mut flush = Vec::new();
+            for &(g, id) in &ids {
+                if id != f && planes_flush(b, f, id, tol, &region)? == Continues::Proved {
+                    flush.push(g);
+                }
+            }
+            Ok(flush)
+        })
+    }
+
     /// The loops of record face `face`, each as the record edges it runs along (through `order`),
     /// in the order the loop runs: the loops as the kernel lists them on the face's primary use,
     /// the outer loop first and then the holes. An edge a loop runs along twice (a seam) is
@@ -2105,6 +2228,106 @@ impl Body {
             }
             Ok(Ok(loops))
         })?
+    }
+
+    /// Points of the selected faces' trim curves that reach farthest in either direction along
+    /// `axis`. For a planar face and an in-plane direction the boundary contains both extrema.
+    ///
+    /// # Errors
+    /// An invalid face or axis, a missing trim curve, or a refused extrema solve.
+    pub fn face_boundary_ends(
+        &self,
+        order: &Order,
+        faces: &[usize],
+        axis: [f64; 3],
+    ) -> Result<Option<[[f64; 3]; 2]>> {
+        let axis = cad_geom::affine::directed_unit(axis).ok_or(Error::Argument)?;
+        let way = point(axis)?;
+        let faces = faces
+            .iter()
+            .map(|&f| order::face(order, f))
+            .collect::<Result<Vec<_>>>()?;
+        read_body("face_boundary_ends", self, |k, b| {
+            let mut edges = std::collections::BTreeSet::new();
+            for f in faces {
+                k.check_cancelled("face_boundary_ends")?;
+                edges.extend(q::face_get_boundary_loops(b, f)?.edges);
+            }
+            let mut span: Option<[Point3; 2]> = None;
+            for e in edges {
+                k.check_cancelled("face_boundary_ends")?;
+                let edge = b.edge(e)?;
+                let Some(curve) = edge.curve.as_ref() else {
+                    return Ok(Err(Error::Unsupported("a face trim has no curve")));
+                };
+                let [lo, hi] = curve.directional_ends(k, &edge.interval, way)?;
+                let [low, high] = span.get_or_insert([lo, hi]);
+                if cad_geom::affine::distance_along(array(*low), axis, array(lo)) < 0.0 {
+                    *low = lo;
+                }
+                if cad_geom::affine::distance_along(array(*high), axis, array(hi)) > 0.0 {
+                    *high = hi;
+                }
+            }
+            Ok(Ok(span.map(|ends| ends.map(array))))
+        })?
+    }
+
+    /// Whether a generator on the common cylinder of `faces` reaches their trimmed area.
+    /// The generator runs through `through` along `axis`; the plane normal to `plane_normal`
+    /// contains both the generator and the cylinder's axis, so it meets the cylinder in two
+    /// parallel generators. Any rim stretch in that plane is on one of those two generators.
+    /// Intersect the rims before classifying each interval, so short or disconnected stretches
+    /// are included without looking for them at regular sample points.
+    ///
+    /// # Errors
+    /// Invalid line or plane geometry, or a refused trim intersection or classification.
+    pub fn cylinder_generator_meets_faces(
+        &self,
+        order: &Order,
+        faces: &[usize],
+        through: [f64; 3],
+        axis: [f64; 3],
+        plane_normal: [f64; 3],
+        tolerance: f64,
+    ) -> Result<bool> {
+        let (min, max) = self.loose_bounds()?;
+        let [start, reference_point, end] =
+            cad_geom::affine::line_covering_box(through, axis, min, max).ok_or(Error::Argument)?;
+        let line = solidcore_record::brep::Curve::Line { start, end };
+        let segment =
+            solidcore::curve::line::Line::create_line_segment(3, point(start)?, point(end)?, None)
+                .map_err(status)?;
+        let mut cuts = self.outline_cuts_in_plane(
+            order,
+            faces,
+            &line,
+            [0.0, 1.0],
+            [reference_point, plane_normal],
+            true,
+        )?;
+        cuts.dedup();
+        let on_trim = |t| {
+            let p = array(segment.evaluate_point(t));
+            for &f in faces {
+                if self.point_on_face(order, f, p, tolerance)?.is_some() {
+                    return Ok(true);
+                }
+            }
+            Ok::<_, Error>(false)
+        };
+        for (&a, &b) in cuts.iter().zip(cuts.iter().skip(1)) {
+            if on_trim(middle(a, b))? {
+                return Ok(true);
+            }
+        }
+        // A generator can just touch a trim where its angle is an extremum of the face.
+        for t in cuts {
+            if on_trim(t)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Where the rim of record faces `faces` cuts `outline`, a curve over `interval` (the record's
@@ -2139,6 +2362,18 @@ impl Body {
         interval: [f64; 2],
         point_on: [f64; 3],
         normal: [f64; 3],
+    ) -> Result<Vec<f64>> {
+        self.outline_cuts_in_plane(order, faces, outline, interval, [point_on, normal], false)
+    }
+
+    fn outline_cuts_in_plane(
+        &self,
+        order: &Order,
+        faces: &[usize],
+        outline: &solidcore_record::brep::Curve,
+        interval: [f64; 2],
+        [point_on, normal]: [[f64; 3]; 2],
+        allow_free_edges: bool,
     ) -> Result<Vec<f64>> {
         let set = faces
             .iter()
@@ -2177,19 +2412,20 @@ impl Body {
                         let at = if stretch || end.vertex.is_some() {
                             near.parameter
                         } else {
-                            let face = match across(b, e, &set)? {
-                                Ok(face) => face,
+                            match across(b, e, &set, allow_free_edges)? {
+                                Ok(Some(face)) => q::edge_crossing_on_face(
+                                    k,
+                                    b,
+                                    e,
+                                    face,
+                                    &made.curve,
+                                    &made.interval,
+                                    near.parameter,
+                                )?,
+                                // On a free rim the trim curve itself bounds the sheet.
+                                Ok(None) => near.parameter,
                                 Err(refusal) => return Ok(Err(refusal)),
-                            };
-                            q::edge_crossing_on_face(
-                                k,
-                                b,
-                                e,
-                                face,
-                                &made.curve,
-                                &made.interval,
-                                near.parameter,
-                            )?
+                            }
                         };
                         let t = from_parameters::record_parameter(
                             &record,
@@ -2517,6 +2753,43 @@ impl Body {
         })?
     }
 
+    /// A point of record face `face` near `near` that keeps clear of the face's edges, so a pick
+    /// there finds the face alone (the nearest such point past an edge or a square corner): at
+    /// least `reach` from every edge but its seams, capped at half the room its roomiest interior
+    /// sample has
+    /// (`query::api_queries::face_point_clear_of_edges`), on the exact surface, trims and edges.
+    /// `None` when no point of the face is clear of its edges or the kernel finds no closest
+    /// point. The face's line classifications run on the body in place, so lazy UV trim curves
+    /// stay on it.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an index past the faces, a coordinate that is not finite or a
+    /// `reach` that is not finite and positive; the kernel's error.
+    pub fn face_point_clear_of_edges(
+        &self,
+        order: &Order,
+        face: usize,
+        near: [f64; 3],
+        reach: f64,
+    ) -> Result<Option<[f64; 3]>> {
+        let f = order::face(order, face)?;
+        let near = point(near)?;
+        if !(reach.is_finite() && reach > 0.0) {
+            return Err(Error::Argument);
+        }
+        let found = with_body("face_point_clear_of_edges", self, |k, b| {
+            answer(q::face_point_clear_of_edges(
+                k,
+                b,
+                BrepId::from_index(0),
+                f,
+                near,
+                reach,
+            ))
+        })?;
+        Ok(found.flatten().map(array))
+    }
+
     /// The area of record face `face` and the centroid of that area
     /// (`SmApiFaceComputeCentroid`, one integration of the area and its first moments) at
     /// `relative_accuracy`, as the kernel's contract takes it (ops passes it on as given).
@@ -2688,6 +2961,31 @@ impl Body {
                 Err(e) => return Ok(Err(e)),
             };
             Ok(Ok(normal_angle_interval(k, b, f, fu, d)?))
+        })?
+    }
+
+    /// [`Body::face_normal_angle_interval`] that also bounds a face on a ring torus by the
+    /// heights of its points over the torus's major circle
+    /// ([`solidcore::query::face_normal_angle::normal_angle_interval_on_rounds`]): a round that
+    /// runs a whole turn, on which the other proves nothing. Its own entry, so what reads the
+    /// other (a weld's footprint, an extrude to the next face) does not change.
+    ///
+    /// # Errors
+    /// Those of [`Body::face_normal_angle_interval`].
+    pub fn face_normal_angle_interval_on_rounds(
+        &self,
+        order: &Order,
+        face: usize,
+        direction: [f64; 3],
+    ) -> Result<Option<[f64; 2]>> {
+        let f = order::face(order, face)?;
+        let d = point(direction)?;
+        read_body("face_normal_angle_interval_on_rounds", self, |k, b| {
+            let fu = match outer_faceuse(b, f)? {
+                Ok(fu) => fu,
+                Err(e) => return Ok(Err(e)),
+            };
+            Ok(Ok(normal_angle_interval_on_rounds(k, b, f, fu, d)?))
         })?
     }
 
@@ -3010,6 +3308,21 @@ impl Body {
                 out.push(p);
             }
             Ok(Ok(out))
+        })?
+    }
+
+    /// Points strictly inside this solid's material, at most one under each face, from at most
+    /// `max` faces spread over its face list (the kernel's
+    /// [`solidcore::query::api_queries::material_points`]). They lie in the walls of a hollow
+    /// body too, where points from its box fall in the hole.
+    ///
+    /// # Errors
+    /// The kernel's error (a body without faces, cancellation, an unported step); the body is
+    /// rolled back on error, refusal, cancel or panic.
+    pub fn material_points(&self, max: usize) -> Result<Vec<[f64; 3]>> {
+        with_body("material_points", self, |k, b| {
+            let points = q::material_points(k, b, max)?;
+            Ok(Ok(points.into_iter().map(array).collect()))
         })?
     }
 }
@@ -3621,7 +3934,12 @@ fn material_sides_in_body(
 /// # Errors
 /// [`Error::Unsupported`] (inner) for an edge with no face across it (a sheet's free edge) or
 /// more than one (an edge of three faces or more); the kernel's errors (outer).
-fn across(b: &Brep, e: EdgeId, set: &[FaceId]) -> solidcore::Result<Result<FaceId>> {
+fn across(
+    b: &Brep,
+    e: EdgeId,
+    set: &[FaceId],
+    allow_free_edges: bool,
+) -> solidcore::Result<Result<Option<FaceId>>> {
     let mut faces = Vec::new();
     for u in edge::edgeuses(b, e, None, None)? {
         let face = match eu1::faceuse(b, u)? {
@@ -3633,7 +3951,8 @@ fn across(b: &Brep, e: EdgeId, set: &[FaceId]) -> solidcore::Result<Result<FaceI
         }
     }
     Ok(match faces.as_slice() {
-        [f] => Ok(*f),
+        [f] => Ok(Some(*f)),
+        [] if allow_free_edges => Ok(None),
         _ => Err(Error::Unsupported(
             "a rim edge without exactly one face across it",
         )),
@@ -3827,6 +4146,70 @@ pub(crate) mod tests {
 
     fn all_fixes() {
         session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
+    }
+
+    #[test]
+    fn short_curve_is_on_a_trimmed_open_edge() {
+        use solidcore_record::brep::Curve;
+
+        all_fixes();
+        let body = make_box([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]).unwrap();
+        let order = kernel_order(&body);
+        let edge = (0..order.edges.len())
+            .find(|&i| body.edge_middle(&order, i).unwrap() == [0.5, 0.0, 1.0])
+            .expect("open unit edge along x at y = 0, z = 1");
+        let tol = 1e-5;
+        let interval = [0.25, 0.250_005];
+        for (start, end) in [
+            ([0.0, 2e-5, 1.0], [1.0, 2e-5, 1.0]),
+            ([1.0, 0.0, 1.0], [2.0, 0.0, 1.0]),
+        ] {
+            let curve = Curve::Line { start, end };
+            assert_eq!(
+                body.curve_on_edges(&order, &[edge], &curve, interval, tol),
+                Ok(false)
+            );
+        }
+        // The quadratic's ends lie on the edge, but at t = 0.5 its y is 2e-5 mm.
+        let bowed = Curve::Spline {
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            points: vec![
+                [interval[0], 0.0, 1.0],
+                [0.250_002_5, 4e-5, 1.0],
+                [interval[1], 0.0, 1.0],
+            ],
+        };
+        assert_eq!(
+            body.curve_on_edges(&order, &[edge], &bowed, [0.0, 1.0], tol),
+            Ok(false)
+        );
+        let on_edge = Curve::Line {
+            start: [0.0, 0.0, 1.0],
+            end: [1.0, 0.0, 1.0],
+        };
+        // Every point of the 5e-6 mm trim lies on the box edge, with both ends inside it.
+        assert_eq!(
+            body.curve_on_edges(&order, &[edge], &on_edge, interval, tol),
+            Ok(true)
+        );
+
+        // Both ends drop onto x = 0, and the farthest point is 8e-6 mm from it.
+        let start = [-8e-6, 0.0, 1.0];
+        let end = [-3e-6, 0.0, 1.0];
+        let near_vertex = Curve::Line { start, end };
+        assert_eq!(
+            body.curve_on_edges(&order, &[edge], &near_vertex, [0.0, 1.0], tol),
+            Ok(true)
+        );
+        // The same ends do not cover the quadratic, whose midpoint is 2e-5 mm off the line.
+        let bowed_away = Curve::Spline {
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            points: vec![start, [-5.5e-6, 4e-5, 1.0], end],
+        };
+        assert_eq!(
+            body.curve_on_edges(&order, &[edge], &bowed_away, [0.0, 1.0], tol),
+            Ok(false)
+        );
     }
 
     /// Two stretches of one line overlap by their common length, whichever way each axis runs;
