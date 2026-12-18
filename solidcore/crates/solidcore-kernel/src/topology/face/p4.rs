@@ -1466,12 +1466,14 @@ pub fn find_vertex_sector(
             }
 
             // remember when Surface is singular at pEU1EndPoint->SurfaceUVPOINT. Not
-            // upstream (#32208): only where the vertex is at a pole, within the zone
-            // tolerance as the 3D branch below reads it or within its own tolerance
-            // (`within_a_pole`); a vertex beside the pole has its own sectors.
+            // upstream (#32208): only where the vertex is at a pole, within the larger of
+            // the zone tolerance (the one the branch below compares pole distances with)
+            // and its own tolerance (`within_a_pole`); a vertex beside the pole has its
+            // own sectors.
             let surface = face_surface(b, f)?;
             (on_singularity, sing_dir) = surface_is_singularity(k, b, f, &surface, eu1_uv)?;
-            if on_singularity {
+            // (a point singular in no direction failed its evaluations and stays singular)
+            if on_singularity && sing_dir != SurfParamType::Neither {
                 if !checked_poles {
                     checked_poles = true;
                     (singularities, pole_points) = surface_singularities(k, b, f, &surface)?;
