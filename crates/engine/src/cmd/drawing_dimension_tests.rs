@@ -5811,6 +5811,179 @@ fn skew_parallel_and_hostile_intersection_picks_behave_strictly() {
     assert!(note_err.contains("end-on"), "{note_err}");
 }
 
+/// Dimension `id`'s snaps (`drawing.dimension.snaps`), checked against its schema.
+fn snaps_of(s: &mut Session, id: &Value) -> Value {
+    let reply = s.execute(SNAPS, &json!({"dimension": id})).unwrap_or_else(|e| panic!("{SNAPS}: {e}"));
+    let schema = output_schema_for::<SnapsResult>();
+    assert!(conforms(schema.as_value(), schema.as_value(), &reply), "{reply}");
+    reply
+}
+
+/// The sheet point of `snaps`' across snap of `kind` (and `steps` or `[num, den]`), with its text in
+/// the middle: where its text's centre goes for its line to stand there.
+fn snap_point(snaps: &Value, kind: &str, detail: Option<Value>) -> Vec2 {
+    let unit = xy(&snaps["unit"]);
+    let find = |list: &str, kind: &str, detail: Option<&Value>| {
+        let all = snaps[list].as_array().unwrap();
+        let hit = all.iter().find(|s| s["kind"] == kind && detail.is_none_or(|d| s["steps"] == *d || s["fraction"] == *d));
+        hit.unwrap_or_else(|| panic!("no {list} snap {kind} {detail:?}: {snaps}"))["at_mm"].as_f64().unwrap()
+    };
+    let (across, along) = (find("across", kind, detail.as_ref()), find("along", "centre", None));
+    unit * along + unit.perp() * across
+}
+
+/// The offset a dimension's text dragged to `p` gives it.
+fn offset_dragged_to(s: &mut Session, id: &Value, p: Vec2) -> f64 {
+    edit(s, id, json!({"text_to_mm": [p.x, p.y]}));
+    let read = run(s, INSPECT, json!({"dimension": id}));
+    read["record"]["offset_mm"].as_f64().unwrap()
+}
+
+/// The box's top front edge, measured across the front view, `offset` above it.
+fn top_edge(s: &mut Session, view: u64, offset: f64) -> Value {
+    let kind = json!({"linear": {"a": [0, 0, 30], "b": [80, 0, 30], "direction": "horizontal"}});
+    run(s, ADD, json!({"view": ids::encode(view), "kind": kind, "offset_mm": offset}))["dimension"].clone()
+}
+
+/// A dimension alone on its sheet snaps to the part offset from what it measures, and its text to
+/// the middle between its extension lines; its text taken there gives the part offset back.
+#[test]
+fn a_dimension_alone_snaps_to_the_part_offset_and_its_middle() {
+    let (mut s, view) = front_view();
+    let id = top_edge(&mut s, view, 23.0);
+    let snaps = snaps_of(&mut s, &id);
+    let kinds: Vec<&str> = snaps["across"].as_array().unwrap().iter().filter_map(|s| s["kind"].as_str()).collect();
+    assert_eq!(kinds, ["part_offset"], "{snaps}");
+    let p = snap_point(&snaps, "part_offset", None);
+    assert!((offset_dragged_to(&mut s, &id, p) - 10.0).abs() < 1e-9);
+    // The middle along is the middle of the edge: the view's centre on the sheet.
+    let along = snaps["along"][0]["at_mm"].as_f64().unwrap();
+    assert!((along.abs() - 200.0).abs() < 1e-9, "{snaps}");
+    // Its text's centre is where the drag starts from: centred, so on the middle; its line is one piece.
+    let unit = xy(&snaps["unit"]);
+    assert!((xy(&snaps["text_mm"]).dot(unit) - along).abs() < 1e-9, "{snaps}");
+    assert_eq!(snaps["lines_mm"].as_array().map(Vec::len), Some(1), "{snaps}");
+    assert_eq!(snaps["extensions_mm"].as_array().map(Vec::len), Some(2), "{snaps}");
+}
+
+/// A dimension being placed snaps where it will once placed, beside the same neighbours; asking
+/// adds nothing and takes no undo step.
+#[test]
+fn a_dimension_being_placed_snaps_as_the_placed_one_will() {
+    let (mut s, view) = front_view();
+    top_edge(&mut s, view, 30.0);
+    let kind = json!({"linear": {"a": [0, 0, 30], "b": [80, 0, 30], "direction": "horizontal"}});
+    let params = json!({"view": ids::encode(view), "kind": kind, "offset_mm": 23});
+    let (count, steps) = (s.drawing(ADD).unwrap().dimensions.len(), s.undo.len());
+    let mut placing = preview_snaps(&s, &params).unwrap();
+    assert_eq!((s.drawing(ADD).unwrap().dimensions.len(), s.undo.len()), (count, steps), "nothing added");
+    let id = run(&mut s, ADD, params)["dimension"].clone();
+    let mut placed = snaps_of(&mut s, &id);
+    assert!(placed["across"].as_array().is_some_and(|a| a.len() > 1), "{placed}");
+    for reply in [&mut placing, &mut placed] {
+        reply.as_object_mut().unwrap().remove("dimension");
+    }
+    assert_eq!(placing, placed);
+}
+
+/// Beside two parallel dimensions, a dimension snaps a spacing short of the nearer one and to the
+/// middle of the gap between them; a vertical one on the sheet and a chain's members give nothing.
+#[test]
+fn a_dimension_snaps_to_spacings_and_fractions_of_its_parallel_neighbours() {
+    let (mut s, view) = front_view();
+    let id = top_edge(&mut s, view, 23.0);
+    top_edge(&mut s, view, 30.0);
+    top_edge(&mut s, view, 50.0);
+    run(&mut s, ADD, json!({"view": ids::encode(view), "kind": {"linear": {"a": [0, 0, 0], "b": [0, 0, 30], "direction": "vertical"}}}));
+    let snaps = snaps_of(&mut s, &id);
+    let spaced = snap_point(&snaps, "spacing", Some(json!(1)));
+    let between = snap_point(&snaps, "fraction", Some(json!([1, 2])));
+    let third = snap_point(&snaps, "fraction", Some(json!([1, 3])));
+    assert!((offset_dragged_to(&mut s, &id, spaced) - 23.0).abs() < 1e-9, "30 less 7: {snaps}");
+    assert!((offset_dragged_to(&mut s, &id, between) - 40.0).abs() < 1e-9, "half of 30 to 50: {snaps}");
+    assert!((offset_dragged_to(&mut s, &id, third) - (30.0 + 20.0 / 3.0)).abs() < 1e-9, "{snaps}");
+    // Only the horizontal ones are its neighbours: two of them give at most six spacings each.
+    let spacings = snaps["across"].as_array().unwrap().iter().filter(|s| s["kind"] == "spacing").count();
+    assert!(spacings <= 12, "{snaps}");
+}
+
+/// A dimension's spacing beside a parallel one follows its text height, as a set's line spacing
+/// does: at a 7 mm text it snaps 14 mm short of its neighbour, twice the 3.5 mm text's 7 mm.
+#[test]
+fn a_dimensions_snap_spacing_follows_its_text_height() {
+    let (mut s, view) = front_view();
+    let id = top_edge(&mut s, view, 23.0);
+    top_edge(&mut s, view, 30.0);
+    edit(&mut s, &id, json!({"text_height": 7.0}));
+    let snaps = snaps_of(&mut s, &id);
+    let spaced = snap_point(&snaps, "spacing", Some(json!(1)));
+    assert!((offset_dragged_to(&mut s, &id, spaced) - 16.0).abs() < 1e-9, "30 less 14: {snaps}");
+}
+
+/// Only dimensions on its own sheet are its neighbours, and in a turned view they still count: a
+/// view turned a quarter turn snaps the same spacing along the sheet's other axis.
+#[test]
+fn its_neighbours_are_on_its_sheet_and_turn_with_its_view() {
+    let (mut s, view) = front_view();
+    let id = top_edge(&mut s, view, 23.0);
+    top_edge(&mut s, view, 30.0);
+    let other = run(&mut s, "drawing.sheet.add", json!({"name": "Other"}))["sheet"].clone();
+    let there = run(&mut s, "drawing.view.base", json!({"sheet": other, "view": "front", "scale": "1:1", "position_mm": [200, 150]}))["view"].clone();
+    let kind = json!({"linear": {"a": [0, 0, 30], "b": [80, 0, 30], "direction": "horizontal"}});
+    run(&mut s, ADD, json!({"view": there, "kind": kind, "offset_mm": 16.0}));
+    // One neighbour on its sheet: spacings, but no gap to divide.
+    let snaps = snaps_of(&mut s, &id);
+    assert!(snaps["across"].as_array().unwrap().iter().all(|s| s["kind"] != "fraction"), "another sheet leaked in: {snaps}");
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(view), "set": {"rotation": 90.0}}));
+    let turned = snaps_of(&mut s, &id);
+    let unit = xy(&turned["unit"]);
+    assert!(unit.x.abs() < 1e-9 && (unit.y.abs() - 1.0).abs() < 1e-9, "{turned}");
+    let spaced = snap_point(&turned, "spacing", Some(json!(1)));
+    assert!((offset_dragged_to(&mut s, &id, spaced) - 23.0).abs() < 1e-9, "30 less 7, turned: {turned}");
+}
+
+/// A dimension whose text isn't dragged (a chain's members) has no snaps, and an id that isn't a
+/// dimension, or a request that isn't one, is refused in words.
+#[test]
+fn a_chain_has_no_snaps_and_a_bad_request_is_refused() {
+    let (mut s, view) = front_view();
+    let chain = add(&mut s, view, json!({"chain": {"points": [[0, 0, 0], [80, 0, 0], [80, 0, 30]]}}))["dimension"].clone();
+    let snaps = snaps_of(&mut s, &chain);
+    assert_eq!((snaps["across"].as_array().map(Vec::len), snaps["along"].as_array().map(Vec::len)), (Some(0), Some(0)), "{snaps}");
+    for bad in [json!({}), json!({"dimension": "nope"}), json!({"dimension": ids::encode(987_654)}), json!({"dimension": chain, "extra": 1})] {
+        let refused = s.execute(SNAPS, &bad).err().map(|e| e.to_string());
+        assert!(refused.as_deref().is_some_and(|why| why.contains(SNAPS)), "{bad}: {refused:?}");
+    }
+}
+
+/// An angle's text isn't dragged along a line: it asks for snaps and is given none (a radial or
+/// an ordinate one is left as it was in the same way).
+#[test]
+fn an_angle_has_no_snaps() {
+    let (mut s, view) = front_view();
+    let angle = add(&mut s, view, json!({"angle": {"a": [40, 0, 30], "b": [0, 0, 15]}}))["dimension"].clone();
+    let snaps = snaps_of(&mut s, &angle);
+    assert_eq!((snaps["across"].as_array().map(Vec::len), snaps["along"].as_array().map(Vec::len)), (Some(0), Some(0)), "{snaps}");
+}
+
+/// On a flat pattern view, at 1:1 and 1:2, the part offset a dragged dimension snaps to is where
+/// placing it puts it ([`a_flat_dimension_goes_outside_the_flat`]): 10 mm on paper past the flat's
+/// outline, on the side placing chose.
+#[test]
+fn on_a_flat_pattern_the_part_offset_snap_is_where_placing_puts_it() {
+    for (scale, factor) in [("1:1", 1.0), ("1:2", 0.5)] {
+        let (mut s, view, _) = flat_plate(scale, 0);
+        let o = flat_oracle(&mut s);
+        let blank = add_flat(&mut s, view, json!({"flat_distance": {"a": {"edge": [50, o.low]}, "b": {"edge": [50, o.high]}}}));
+        let placed = blank["record"]["offset_mm"].as_f64().unwrap_or_else(|| panic!("{blank}"));
+        let id = blank["dimension"].clone();
+        let snaps = snaps_of(&mut s, &id);
+        let snapped = offset_dragged_to(&mut s, &id, snap_point(&snaps, "part_offset", None));
+        assert!((snapped - placed).abs() < 1e-6, "{scale}: snapped {snapped}, placed {placed}: {snaps}");
+        assert!((snapped.abs() - (50.0 * factor + 10.0)).abs() < 1e-6, "{scale}: {snapped}");
+    }
+}
+
 #[test]
 fn repair_refuses_missing_occurrence_without_changing_the_sheet() {
     for deferred in [false, true] {

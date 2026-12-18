@@ -13,7 +13,7 @@ use solidcraft_engine::{
 };
 use solidcraft_theme::Tokens;
 
-use super::{HOVER_BAND, Marks, OnScreen};
+use super::{HOVER_BAND, Marks, OnScreen, text_snap::TextSnap};
 use crate::drawing_workspace::edge_pick::RELAYOUT_PX;
 use crate::{SolveApp, drawing_workspace};
 
@@ -27,6 +27,8 @@ pub(super) struct State {
     text_box: Option<(u64, u64, Vec<Aabb2>)>,
     /// The dimensions a sheet drag lays out where they go ([`live_dimensions`]), kept between frames.
     live: Vec<Live>,
+    /// Where the text of the one dimension being dragged snaps.
+    snap: Option<TextSnap>,
 }
 
 /// A dimension a sheet drag shows laid out where it goes, alone ([`Canvas::paint_live`]): made ready
@@ -324,6 +326,7 @@ pub(super) fn over_text(app: &mut SolveApp, id: u64, point: Vec2, band: f64) -> 
 /// Cancel a view's drag; the selection stays (Escape clears it next).
 pub(super) fn clear(app: &mut SolveApp) -> bool {
     let tools = &mut app.drawing_workspace.page.view_tools;
+    tools.snap = None;
     let region = tools.region.take().is_some();
     tools.drag.take().is_some() || region
 }
@@ -455,6 +458,7 @@ impl Canvas<'_> {
         if navigating {
             state.drag = None;
             state.region = None;
+            state.snap = None;
             if dragging_dimension() {
                 crate::dim_view::drag_end();
             }
@@ -499,6 +503,7 @@ impl Canvas<'_> {
         {
             // A drag from one of several selected things moves them all together by the pointer's
             // way, as a sketch drags its selected geometry: one undo step.
+            state.snap = None;
             self.begin_preview(app, items, pointer);
         } else if !navigating
             && self.response.drag_started_by(PointerButton::Primary)
@@ -511,6 +516,8 @@ impl Canvas<'_> {
             if self.drawing.has_object(hit.object) && !selected(app, self.drawing.id).contains(&hit.object) {
                 crate::viewport::select(app, Some(pick(self.drawing.id, hit.object)), false, false);
             }
+            // One dimension's text snaps as it goes ([`TextSnap`]).
+            state.snap = (hit.kind == ObjectKind::Dimension).then(|| TextSnap::ask(app, hit.object, pointer)).flatten();
             self.begin_preview(app, vec![(dragged(&hit), Vec2::ZERO)], pointer);
         } else if tool {
             // Nothing else of the sheet's own with the tool in hand: its clicks are picks.
@@ -556,13 +563,34 @@ impl Canvas<'_> {
                 if let Some(pointer) = self.response.interact_pointer_pos()
                     && (self.response.dragged_by(PointerButton::Primary) || self.response.drag_stopped())
                 {
-                    crate::dim_view::drag_to(app, self.at.paper(pointer));
+                    let paper = self.at.paper(pointer);
+                    let free = ui.input(|input| input.modifiers.alt);
+                    let to = state.snap.as_mut().map_or(paper, |snap| snap.pointer(paper, self.at, free));
+                    crate::dim_view::drag_to(app, to);
+                    // Moved across what it measures, its line snaps on that side: asked again where it is now.
+                    if let Some(old) = state.snap.take_if(|snap| snap.crossed(paper))
+                        && let Some(crate::dim_view::Dragged::Drawing(id)) = crate::dim_view::dragged()
+                    {
+                        state.snap = TextSnap::ask(app, id, paper).map(|fresh| old.asked_again(fresh));
+                    }
+                }
+                if let Some(snap) = &state.snap {
+                    let (_, paper, [ink, ..]) = super::sheet_colours(app);
+                    snap.paint(self.painter, self.at, paper, ink);
                 }
                 if self.response.drag_stopped() || !ui.input(|input| input.pointer.primary_down()) {
                     // This frame's sheet left the dimensions laid out alone out: they show where the
                     // release puts them, until the next frame draws the sheet with them there.
                     if let Some((_, way, _)) = crate::dim_view::preview() {
                         self.paint_live(app, &mut state.live, way);
+                    }
+                    // Let go on the middle, the text stays centred as the model changes.
+                    let centred = state.snap.take().is_some_and(|snap| snap.centred());
+                    if centred && let Some(crate::dim_view::Dragged::Drawing(id)) = crate::dim_view::dragged() {
+                        let set = json!({"dimension": encode(id), "set": {"text": "centred"}});
+                        if let Err(error) = crate::dim_view::finish_drag_with(app, "drawing.dimension.edit", &set) {
+                            app.set_status(error, true);
+                        }
                     }
                     crate::dim_view::drag_finish(app);
                 } else if let Some((items, way, whole)) = crate::dim_view::preview() {

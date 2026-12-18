@@ -31,8 +31,11 @@ use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, EPS};
 use solidcraft_sketch::{DimFrame, DimSizes, DimText, Outcome, PaperFonts, TextStyle, dim_layout_sized, encode_text, turned_back};
 
+/// How far a dimension's line stands past what it measures, on paper: a new one's place, and where a
+/// dragged one snaps (#29986). Until the drafting profile gives it.
+pub(crate) const PART_OFFSET_MM: f64 = 10.0;
 /// A dimension's sizes on paper, defaulting to text above an unbroken line (ISO 129-1).
-const SIZES: DimSizes = DimSizes { arrow: 3.0, gap: 1.0, overshoot: 2.0, offset: 10.0, above: true };
+const SIZES: DimSizes = DimSizes { arrow: 3.0, gap: 1.0, overshoot: 2.0, offset: PART_OFFSET_MM, above: true };
 
 /// How a linear dimension's text sits on paper: aligned with and above an unbroken dimension line
 /// (ISO 129-1), or horizontal inside a broken dimension line (unidirectional, ASME Y14.5-2018 §1.7.1).
@@ -102,7 +105,8 @@ const SAME_POINT_MM: f64 = 1e-6;
 /// follows its dimension's text height ([`stack_mm_for`]).
 const STACK_MM: f64 = 7.0;
 /// A baseline set's line spacing and an ordinate set's nearest stand-off at `text_height_mm`:
-/// [`STACK_MM`], room for a 3.5 mm text and its gaps, scaled with the text height.
+/// [`STACK_MM`], room for a 3.5 mm text and its gaps, scaled with the text height. Also the spacing
+/// a dragged dimension snaps to beside a parallel one (#29986).
 pub(crate) fn stack_mm_for(text_height_mm: f64) -> f64 {
     STACK_MM * text_height_mm / TEXT_MM
 }
@@ -1240,11 +1244,7 @@ struct Outline {
 
 impl Outline {
     fn of(shape: ViewShape<'_>, turn: Turn) -> Outline {
-        let solid = |item: &Item| match item {
-            Item::Stroke { path, pattern: None, .. } => path.iter().map(|seg| turn.back_seg(seg)).collect(),
-            _ => Vec::new(),
-        };
-        let lines: Vec<Seg2> = shape.lines.map_or_else(Vec::new, |group| group.items.iter().flat_map(solid).collect());
+        let lines: Vec<Seg2> = shape.lines.map_or_else(Vec::new, |group| solid_lines(group).map(|seg| turn.back_seg(seg)).collect());
         // The box round its solid lines on its own axes; else its box on paper, turned back, which for a
         // turned view stands out past them.
         let drawn = lines.iter().fold(Aabb2::EMPTY, |b, seg| b.union(&seg.bounds()));
@@ -1258,6 +1258,15 @@ impl Outline {
         let neighbours = shape.neighbours.iter().filter(|b| known(b)).copied().collect();
         Outline { corners, lines, neighbours }
     }
+}
+
+/// A view's visible outline: the pieces of its solid strokes, as `group` draws them. Its dashed lines
+/// (hidden lines, centre lines) and pictures are left out.
+pub(crate) fn solid_lines(group: &Group) -> impl Iterator<Item = &Seg2> {
+    group.items.iter().flat_map(|item| match item {
+        Item::Stroke { path, pattern: None, .. } => path.as_slice(),
+        _ => &[],
+    })
 }
 
 /// Where an ordinate leader from `p` running along `u` starts, clear of the view's `lines`

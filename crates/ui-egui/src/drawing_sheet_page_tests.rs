@@ -436,15 +436,21 @@ fn narrow_sheet_detail_keeps_view_outlines_but_omits_hatch_groups() {
 /// the view right of it, the front's top edge dimensioned, in the Drawing workspace, with every view
 /// drawn. Returns the harness and the front view's id.
 fn plate_sheet() -> (Harness, String) {
+    block_sheet(20.0)
+}
+
+/// [`plate_sheet`] with the block `height` mm tall: its front view, at 1:2 and centred at y = 180 on
+/// paper, stands from 180 - height / 4 to 180 + height / 4, and its top edge is dimensioned above it.
+fn block_sheet(height: f64) -> (Harness, String) {
     let mut h = Harness::new();
     h.app.home.open = false;
     h.call("ui.resize", json!({"width": 1400, "height": 900}));
-    h.app.run("solid.box", json!({"length": 100, "width": 80, "height": 20, "body_name": "Plate"})).unwrap();
+    h.app.run("solid.box", json!({"length": 100, "width": 80, "height": height, "body_name": "Plate"})).unwrap();
     h.app.run("drawing.create", json!({})).unwrap();
     let front = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [140, 180]})).unwrap();
     let front = front["view"].as_str().unwrap().to_owned();
     h.app.run("drawing.view.projected", json!({"parent": front, "side": "right"})).unwrap();
-    h.app.run("drawing.dimension.add", json!({"view": front, "kind": {"length": {"edge": [50, 0, 20]}}})).unwrap();
+    h.app.run("drawing.dimension.add", json!({"view": front, "kind": {"length": {"edge": [50, 0, height]}}})).unwrap();
     crate::drawing_workspace::enter(&mut h.app, true).unwrap();
     settle(&mut h);
     (h, front)
@@ -1659,12 +1665,25 @@ fn dimension_tool_places_a_view_edge_length() {
     h.step(&json!({"click": screen(140.0, 175.0)})).unwrap();
     assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), 1);
     h.frames(4);
-    h.step(&json!({"click": screen(140.0, 163.0)})).unwrap();
+    // With Alt held it goes where the pointer is, not on the part offset 2 mm away.
+    h.step(&json!({"click": screen(140.0, 163.0), "alt": true})).unwrap();
     let drawing = h.app.session.drawing("drawing.inspect").unwrap();
     assert_eq!(drawing.dimensions.len(), 2);
     let placed = drawing.dimensions.iter().find(|dimension| dimension.id != existing).unwrap();
     assert_eq!(solidcraft_engine::doc::ids::encode(placed.view), front);
     assert!((placed.offset_mm.abs() - 12.0).abs() < 0.75, "offset was {} mm", placed.offset_mm);
+}
+
+/// A dimension being placed snaps as a placed one's drag does: clicked 0.8 mm off the part offset,
+/// it lands on it exactly.
+#[test]
+fn dimension_tool_places_a_dimension_on_its_part_offset() {
+    let (mut h, _) = holed_plate_dimensioning();
+    let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+    click_paper(&mut h, 125.0, 175.0);
+    click_paper(&mut h, 125.0, 164.2);
+    let read = added_dimension(&mut h, &before);
+    assert!((number(&read["record"]["offset_mm"]).abs() - 10.0).abs() < 1e-9, "on the part offset: {read}");
 }
 
 /// The plate's sheet with a hole 12 across through the plate's middle, seen face on in the front
@@ -3281,6 +3300,86 @@ fn a_drawing_dimensions_text_drags_like_a_sketch_dimensions() {
     h.app.run("edit.undo", json!({})).unwrap();
     let (back, _) = text_of(&mut h, id);
     assert!((back - from).len() < 1e-6, "undo puts it back: {from:?} {back:?}");
+}
+
+/// A dimension's text dragged near its part offset lands on it exactly, while it slides freely
+/// along; with Alt held it goes where the pointer goes. Each drag is one undo step.
+#[test]
+fn a_dragged_dimension_snaps_to_its_part_offset_and_alt_drags_it_freely() {
+    let (mut h, _) = plate_sheet();
+    let id = h.app.session.drawing("drawing.inspect").unwrap().dimensions[0].id;
+    let (from, before) = text_of(&mut h, id);
+    let part_offset = number(&before["record"]["offset_mm"]);
+    let undo = h.app.session.undo.len();
+    let to = from + Vec2::new(12.0, 0.8);
+    h.step(&json!({"drag": [on_screen(from.x, from.y), on_screen(to.x, to.y)], "steps": 6})).unwrap();
+    h.frames(2);
+    let (snapped, after) = text_of(&mut h, id);
+    assert!((number(&after["record"]["offset_mm"]) - part_offset).abs() < 1e-9, "on the part offset: {after}");
+    assert!((snapped.x - to.x).abs() < 0.5, "free along: {from:?} -> {snapped:?}");
+    let to = snapped + Vec2::new(12.0, 0.8);
+    h.step(&json!({"drag": [on_screen(snapped.x, snapped.y), on_screen(to.x, to.y)], "steps": 6, "alt": true})).unwrap();
+    h.frames(2);
+    let (_, free) = text_of(&mut h, id);
+    assert!((number(&free["record"]["offset_mm"]) - (part_offset + 0.8)).abs() < 0.2, "Alt drags freely: {free}");
+    assert_eq!(h.app.session.undo.len(), undo + 2, "one undo step a drag");
+}
+
+/// A dimension's text dragged across its part snaps on the other side too: its line lands on the
+/// part offset there. The drag is one undo step.
+#[test]
+fn a_dimension_dragged_across_its_part_snaps_on_its_other_side() {
+    // A block 60 tall, 30 on paper: from y = 165 to 195. Its top edge is measured.
+    let (mut h, _) = block_sheet(60.0);
+    let (top, bottom) = (195.0, 165.0);
+    let id = h.app.session.drawing("drawing.inspect").unwrap().dimensions[0].id;
+    let (from, before) = text_of(&mut h, id);
+    let part_offset = number(&before["record"]["offset_mm"]).abs();
+    let line_at = |read: &Value| number(&read["layout"]["dimension_lines"][0][0][1]);
+    let line = line_at(&before);
+    assert!((line - (top + part_offset)).abs() < 1e-9, "on the part offset above: {before}");
+    // Past the block's bottom edge as far as it stood above the top, and 0.8 more.
+    let to = Vec2::new(from.x + 12.0, from.y + (bottom - (line - top) - 0.8 - line));
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"drag": [on_screen(from.x, from.y), on_screen(to.x, to.y)], "steps": 12})).unwrap();
+    h.frames(2);
+    let (back, after) = text_of(&mut h, id);
+    let moved = line_at(&after);
+    // One part offset clear of the outline on that side, not of the edge it measures.
+    assert!((bottom - moved - part_offset).abs() < 1e-6, "one part offset under the block: {after}");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+    // And back over the top: one part offset above it again.
+    let again = Vec2::new(back.x, back.y + (top + part_offset + 0.8 - moved));
+    h.step(&json!({"drag": [on_screen(back.x, back.y), on_screen(again.x, again.y)], "steps": 12})).unwrap();
+    h.frames(2);
+    let (_, over) = text_of(&mut h, id);
+    assert!((line_at(&over) - (top + part_offset)).abs() < 1e-6, "one part offset above the block: {over}");
+}
+
+/// A dimension's text let go near the middle of its line is centred there, so it follows the
+/// model; the drag and the centring are one undo step.
+#[test]
+fn a_dimension_text_let_go_on_the_middle_is_centred_in_one_undo_step() {
+    let (mut h, _) = plate_sheet();
+    let id = h.app.session.drawing("drawing.inspect").unwrap().dimensions[0].id;
+    let (middle, _) = text_of(&mut h, id);
+    // Off to one side and up, away from every snap: the text sits at a point of its own.
+    let aside = middle + Vec2::new(20.0, 6.0);
+    h.step(&json!({"drag": [on_screen(middle.x, middle.y), on_screen(aside.x, aside.y)], "steps": 6})).unwrap();
+    h.frames(2);
+    let (aside, placed) = text_of(&mut h, id);
+    assert!(placed["record"]["text"].get("at").is_some(), "{placed}");
+    let undo = h.app.session.undo.len();
+    let near = Vec2::new(middle.x + 1.0, aside.y);
+    h.step(&json!({"drag": [on_screen(aside.x, aside.y), on_screen(near.x, near.y)], "steps": 6})).unwrap();
+    h.frames(2);
+    let (centred, read) = text_of(&mut h, id);
+    assert_eq!(read["record"]["text"], "centred", "{read}");
+    assert!((centred.x - middle.x).abs() < 1e-6, "on the middle: {middle:?} {centred:?}");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "the drag and the centring are one undo step");
+    h.app.run("edit.undo", json!({})).unwrap();
+    let (back, read) = text_of(&mut h, id);
+    assert!(read["record"]["text"].get("at").is_some() && (back - aside).len() < 1e-6, "undo puts it back: {read}");
 }
 
 /// A note drags by the same drag: it follows the pointer, a sheet's note and a view's alike, and

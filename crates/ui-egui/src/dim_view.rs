@@ -1893,6 +1893,19 @@ pub fn drag_end() {
     DRAG.with(|g| *g.borrow_mut() = None);
 }
 
+/// Stop dragging as [`drag_finish`] does, then run `command` as the drag's last step, inside its one
+/// undo step: a preview's move lands first, so the command sees the dimension where it was let go.
+pub(crate) fn finish_drag_with(app: &mut SolveApp, command: &str, params: &serde_json::Value) -> Result<(), String> {
+    let Some(mut drag) = DRAG.with(|g| g.borrow_mut().take()) else { return Ok(()) };
+    if drag.preview && drag.moved != drag.applied {
+        let to = drag.moved;
+        move_sheet_items(app, &mut drag, to, true);
+    }
+    let done = app.session.execute(command, params).map(|_| ()).map_err(|e| e.to_string());
+    app.session.undo.truncate(drag.depth + 1);
+    done
+}
+
 /// What a sheet drag shown as a preview moves, each from where it was when the drag began, how much
 /// further than the sheet now draws it the pointer has gone, and the pointer's whole way.
 pub(crate) fn preview() -> Option<(Vec<(Dragged, Vec2)>, Vec2, Vec2)> {

@@ -31,6 +31,7 @@
 use cad_geom::det::DetMath;
 
 mod detail_region;
+pub(crate) mod text_snap;
 mod view_tools;
 
 use std::cell::RefCell;
