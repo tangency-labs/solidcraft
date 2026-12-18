@@ -43,6 +43,8 @@ fn ask_of(r: &Request, saved: bool) -> Ask {
             screenshot: flag(p, "screenshot", true),
             design: flag(p, "design", saved),
             crash: flag(p, "crash", false),
+            // the person's to tick, never an agent's
+            kernel_case: false,
         },
         kind,
         app: p.get("app").and_then(Value::as_str).filter(|a| !a.is_empty()).unwrap_or(api::DEFAULT_APP).chars().take(60).collect(),
@@ -119,7 +121,7 @@ fn start(app: &mut SolveApp, ctx: &egui::Context, r: &Request) {
     ticket.form.app.clone_from(&ask.app);
     // The design only on the person's saved choice, recorded as theirs.
     let design = ask.ticks.design && saved;
-    let ticks = payload::Ticks { design, crash: false, ..ask.ticks };
+    let ticks = payload::Ticks { design, crash: false, kernel_case: false, ..ask.ticks };
     if ticks.screenshot {
         ticket.evidence.screenshot = crate::control::view_png(app, 1280, 720).ok();
     }

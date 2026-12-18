@@ -1,0 +1,1 @@
+blend: a chamfer by two distances on a closed chain (or one between planar wedges that differ) holds both setbacks at every station, as an equal one does (T-7073)

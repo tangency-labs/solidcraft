@@ -2076,7 +2076,7 @@ fn gpu_camera_inside_volume_fails_without_publishing_fake_radiance() {
 fn engine_preflight_keeps_cpu_alpha_and_routes_physical_glass_to_the_native_host() {
     use serde_json::json;
     let Some(executor) = executor() else { return };
-    let mut s = solidcraft_engine::Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.set_render_job_host(Some(solidcraft_render::job::CpuHost::cooperative())).unwrap();
     s.execute("solid.box", &json!({"length":10,"width":10,"height":2,"body_name":"Glass"})).unwrap();
     s.execute("appearance.assign", &json!({"bodies":["Glass"],"color":"#c0e0ff","opacity":0.2})).unwrap();
@@ -6455,7 +6455,7 @@ fn engine_exports_raw_master_from_the_exact_completed_job_without_png_conversion
         return;
     };
     let host = ImageHost::with_executor(Arc::new(executor)).unwrap();
-    let mut s = solidcraft_engine::Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.register_render_job_host(host.clone()).unwrap();
     s.execute("solid.box", &json!({"length":2,"width":2,"height":1,"body_name":"Original output fixture"})).unwrap();
     let before = s.doc.to_json();
@@ -6678,11 +6678,10 @@ fn actual_gpu_dispatch_visits_workgroup_tails_and_only_the_current_tile() {
 
 #[test]
 fn real_device_loss_retires_the_executor_and_the_sessions_cached_availability() {
-    use solidcraft_engine::Session;
     let Some(executor) = executor() else { return };
     let context = executor.context.clone();
     let host = ImageHost::with_executor(Arc::new(executor)).unwrap();
-    let mut session = Session::default();
+    let mut session = solidcraft_engine_app::session();
     session.register_render_job_host(host.clone()).unwrap();
     assert!(matches!(host.descriptor().unwrap().availability, Availability::Available));
     context.device.destroy();
@@ -6775,6 +6774,63 @@ fn fixed_gpu_previews_match_complete_prefixes_with_finishing_and_final_exr() {
 }
 
 #[test]
+fn a_headless_host_builds_the_glass_program_for_the_first_glass_job_and_renders_the_same_bytes() {
+    let Some(eager) = executor() else { return };
+    let Ok((_, device, queue)) = open_headless() else { return };
+    let lazy = Executor::build(device, queue, false).unwrap();
+    let program = |executor: &Executor| executor.context.scene_pipelines[0].get().is_some();
+    assert!(program(&eager) && !program(&lazy), "only the window's host builds the non-opaque program ahead");
+    let mut glass = sphere(OpaqueSurface::new(Vec3::ZERO, 0.0, 0.1, 1.5).unwrap());
+    glass.meshes[0].transmission = Some(clear_glass());
+    let options = JobOptions { samples: 2, max_depth: 4, seed: 5, ..Default::default() };
+    let render = |executor: &Executor, scene: &ProductScene| {
+        let mut work = executor.begin(scene.clone(), request(16), options, CancelToken::default()).unwrap();
+        for _ in 0..10_000 {
+            if let TaskPoll::Complete(png) = work.step(4096).unwrap() {
+                return png;
+            }
+        }
+        panic!("the job did not complete")
+    };
+    let opaque = sphere_grid(white(), 2, 4);
+    render(&lazy, &opaque);
+    assert!(!program(&lazy), "an opaque scene runs the specialised program and never builds it");
+    assert_eq!(render(&lazy, &glass), render(&eager, &glass));
+    assert!(program(&lazy), "the first glass job built it");
+}
+
+#[test]
+fn a_job_read_for_its_final_image_only_publishes_no_pass_and_keeps_every_final_byte() {
+    let Some(executor) = executor() else { return };
+    let scene = sphere_grid(white(), 8, 16);
+    let request = request(8);
+    let options = JobOptions { samples: 6, max_depth: 3, seed: 47, linear_exr: true, ..Default::default() };
+    let silent = JobOptions { no_previews: true, ..options };
+    assert_eq!(executor.preview_samples(options), Some(6));
+    assert_eq!(executor.preview_samples(silent), None, "no preview slot is prepaid for a silent job");
+    let drive = |options: JobOptions| {
+        let mut work = executor.begin(scene.clone(), request.clone(), options, CancelToken::default()).unwrap();
+        let (mut previews, mut steps) = (0, 0);
+        for _ in 0..10_000 {
+            let poll = work.step(4096).unwrap();
+            steps += 1;
+            previews += usize::from(work.take_preview().is_some()) + usize::from(work.take_raw_preview().is_some());
+            if let TaskPoll::Complete(png) = poll {
+                return (png, work.take_linear_exr().unwrap(), previews, steps);
+            }
+        }
+        panic!("the job did not complete")
+    };
+    let (png, master, previews, steps) = drive(options);
+    let (silent_png, silent_master, silent_previews, silent_steps) = drive(silent);
+    assert_eq!(previews, 5, "every complete non-final pass is published by default");
+    assert_eq!(silent_previews, 0);
+    assert_eq!(silent_png, png, "skipping previews cannot change the final PNG");
+    assert_eq!(silent_master, master, "skipping previews cannot change the raw master");
+    assert!(silent_steps < steps, "a silent job chains its samples instead of stopping after each");
+}
+
+#[test]
 fn adaptive_gpu_checkpoint_target_includes_pilots_without_disabling_final_rendering() {
     let Some(executor) = executor() else { return };
     let options = JobOptions {
@@ -6811,7 +6867,7 @@ fn gpu_ui_box_coat_and_color_map_keep_every_raw_sample_finite() {
     };
     use solidcraft_viewport::{clear_coat::ClearCoat, surface::srgb8_to_linear};
     let Some(executor) = executor() else { return };
-    let mut session = solidcraft_engine::Session::default();
+    let mut session = solidcraft_engine_app::session();
     session.execute("solid.box", &json!({"length":10,"width":20,"height":5})).unwrap();
     let captured = solidcraft_engine::product_scene::extract(&session).unwrap();
     assert_eq!(captured.meshes.len(), 1);
