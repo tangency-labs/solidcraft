@@ -28,6 +28,15 @@ pub trait PlaneGeom {
     fn to_local(&self, p: Vec3) -> Vec2;
     /// Signed distance of `p` above the plane (along the normal).
     fn height(&self, p: Vec3) -> f64;
+    /// Whether a planar face point and unit normal agree with this oriented plane.
+    /// Alignment must exceed `min_alignment`; absolute height may equal `max_height`.
+    fn matches_oriented_face(
+        &self,
+        point: Vec3,
+        normal: Vec3,
+        min_alignment: f64,
+        max_height: f64,
+    ) -> bool;
     /// The plane moved along its normal by `d`.
     fn offset(&self, d: f64) -> Plane;
     /// The plane turned about its normal by `angle` (radians, from its x axis towards its y axis):
@@ -80,6 +89,15 @@ impl PlaneGeom for Plane {
     }
     fn height(&self, p: Vec3) -> f64 {
         (p - self.origin).dot(self.normal())
+    }
+    fn matches_oriented_face(
+        &self,
+        point: Vec3,
+        normal: Vec3,
+        min_alignment: f64,
+        max_height: f64,
+    ) -> bool {
+        normal.dot(self.normal()) > min_alignment && self.height(point).abs() <= max_height
     }
     fn offset(&self, d: f64) -> Plane {
         Plane {
@@ -535,6 +553,23 @@ mod face_onto_plane_tests {
 #[cfg(test)]
 mod flush_tests {
     use super::*;
+
+    #[test]
+    fn oriented_face_matching_preserves_alignment_and_height_boundaries() {
+        let plane = Plane {
+            origin: Vec3::new(3.0, 5.0, 7.0),
+            x: Vec3::X,
+            y: Vec3::Y,
+        };
+        // In-plane displacement is irrelevant; the height bound is inclusive.
+        assert!(plane.matches_oriented_face(Vec3::new(100.0, -20.0, 7.25), Vec3::Z, 0.5, 0.25));
+        assert!(plane.matches_oriented_face(Vec3::new(100.0, -20.0, 6.75), Vec3::Z, 0.5, 0.25));
+        assert!(!plane.matches_oriented_face(Vec3::new(3.0, 5.0, 7.5), Vec3::Z, 0.5, 0.25));
+        assert!(!plane.matches_oriented_face(plane.origin, -Vec3::Z, 0.5, 0.25));
+        // The alignment bound is strict, even at exact equality.
+        assert!(!plane.matches_oriented_face(plane.origin, Vec3::Z, 1.0, 0.25));
+        assert!(!plane.matches_oriented_face(plane.origin, Vec3::X, 0.0, 0.25));
+    }
 
     const DOWN: Vec3 = Vec3::new(0.0, 0.0, -1.0);
 

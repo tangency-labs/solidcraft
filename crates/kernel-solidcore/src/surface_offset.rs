@@ -149,7 +149,7 @@ mod tests {
     /// face closed on its seam, not a loop with a gap where the path's ends meet (#18117).
     #[test]
     fn a_wall_swept_round_a_closed_spline_keeps_its_seam() {
-        use crate::{PathPiece, PointPath, SweepControl};
+        use crate::{PointPath, PointPiece, SweepOptions};
         use solidcore_record::{Plane, Seg2, Vec2};
         let fit: Vec<Vec3> = (0..=8)
             .map(|i| {
@@ -157,10 +157,10 @@ mod tests {
                 Vec3::new(25.0 * t.det_cos(), 25.0 * t.det_sin(), if i % 2 == 0 { 10.0 } else { 6.0 })
             })
             .collect();
-        let path = PointPath { pieces: vec![PathPiece::Spline { fit, reversed: false }] };
+        let path = PointPath { pieces: vec![PointPiece::Spline { fit, reversed: false }] };
         let plane = Plane { origin: Vec3::new(0.0, 0.0, 10.0), x: Vec3::X, y: Vec3::Y };
         let line = vec![Seg2::Line { a: Vec2::new(25.0, 0.0), b: Vec2::new(31.0, 0.0) }];
-        let wall = crate::surfaces::sweep_sheet_point_path_with(&plane, &[line], &path, &SweepControl::default()).unwrap();
+        let wall = crate::surfaces::sweep_sheet_point_path_with(&plane, &[line], &path, &SweepOptions::default()).unwrap();
         assert!(wall.face_count() == 1 && edges(&wall) == 3, "{} faces, {} edges", wall.face_count(), edges(&wall));
         let out = offset_surface(&wall, &[0], 1.0, 0.01).unwrap();
         assert!(out.is_surface() && out.face_count() == 1, "{} faces", out.face_count());

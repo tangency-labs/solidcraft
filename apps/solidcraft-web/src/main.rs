@@ -322,21 +322,37 @@ mod web {
     /// The fade from the loading screen into the app.
     const LOADING_FADE_MS: i32 = 300;
 
+    /// The latest the loading screen goes after the app has started, when no animation frame comes
+    /// first: a tab in the background gets none until it is shown, and its timers still run.
+    const LOADING_HIDDEN_MS: i32 = 250;
+
     /// Take the loading screen (index.html: the logo and the download's numbers) away on the next
-    /// animation frame, after the app's first frame has painted under it: fade it, then remove it.
+    /// animation frame, after the app's first frame has painted under it, or after
+    /// `LOADING_HIDDEN_MS` in a tab that draws no frames: fade it, then remove it.
     fn dismiss_loading(el: web_sys::Element) {
         let Some(window) = web_sys::window() else {
             el.remove();
             return;
         };
-        let fade = wasm_bindgen::closure::Closure::once_into_js(move || {
-            let _ = el.set_attribute("class", "done");
-            let gone = wasm_bindgen::closure::Closure::once_into_js(move || el.remove());
-            if let Some(window) = web_sys::window() {
-                let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(gone.unchecked_ref(), LOADING_FADE_MS);
-            }
-        });
-        let _ = window.request_animation_frame(fade.unchecked_ref());
+        let on_frame = {
+            let el = el.clone();
+            wasm_bindgen::closure::Closure::once_into_js(move || fade_out_loading(el))
+        };
+        let on_timer = wasm_bindgen::closure::Closure::once_into_js(move || fade_out_loading(el));
+        let _ = window.request_animation_frame(on_frame.unchecked_ref());
+        let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(on_timer.unchecked_ref(), LOADING_HIDDEN_MS);
+    }
+
+    /// Fade the loading screen and remove it; the second of [`dismiss_loading`]'s two calls does nothing.
+    fn fade_out_loading(el: web_sys::Element) {
+        if el.get_attribute("class").as_deref() == Some("done") {
+            return;
+        }
+        let _ = el.set_attribute("class", "done");
+        let gone = wasm_bindgen::closure::Closure::once_into_js(move || el.remove());
+        if let Some(window) = web_sys::window() {
+            let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(gone.unchecked_ref(), LOADING_FADE_MS);
+        }
     }
 
     /// Seconds between autosaves of unsaved work.
@@ -1742,6 +1758,7 @@ mod web {
                     options,
                     Box::new(move |cc| {
                         solidcraft_ui_egui::install_logic_input_guard(&cc.egui_ctx);
+                        solidcraft_ui_egui::revision_dialog::set_local_offset_source(crate::browser_zone_offset);
                         solidcraft_ui_egui::fonts::setup_fonts(&cc.egui_ctx);
                         let files = Rc::new(Files::default());
                         let (panel, opener, saver, shown) = (files.clone(), files.clone(), files.clone(), files.clone());
@@ -2229,4 +2246,13 @@ mod tests {
             assert!(here.join(from).is_file(), "{served}: no {from}");
         }
     }
+}
+
+/// Seconds east of UTC now, from the browser's clock (`Date.getTimezoneOffset` gives minutes west):
+/// the date a new drawing revision gets is the user's own date.
+#[cfg(target_arch = "wasm32")]
+fn browser_zone_offset(_now: i64) -> Option<i64> {
+    let minutes_west = js_sys::Date::new_0().get_timezone_offset();
+    // A real zone is within a day of UTC; anything else is not an offset (the range makes the cast exact).
+    (minutes_west.is_finite() && minutes_west.abs() <= 1440.0).then(|| -(minutes_west.round() as i64) * 60)
 }
