@@ -133,6 +133,13 @@ pub(crate) fn drop_keys(app: &mut SolveApp) {
 pub(crate) fn run_keys(app: &mut SolveApp, ctx: &egui::Context) {
     let keys = std::mem::take(&mut app.dialog_window.keys_out);
     let Some(opened) = app.dialog.as_ref().filter(|d| shows(&app.dialog_window, d)).map(|d| d.opened) else {
+        // The window's dialog is not the one the app holds now (another design's tab is in
+        // front): its keys must not edit this design, and the status line says why they did
+        // nothing (#34244 review).
+        if !keys.is_empty() {
+            let text = crate::tr!(app, "ui.dialog_window_keys_dropped").to_owned();
+            app.set_status(text, false);
+        }
         return;
     };
     if egui::Popup::is_any_open(ctx) || crate::ui_kit::Menu::any_open(ctx) {
@@ -332,7 +339,10 @@ pub(crate) fn show<R: Default>(
         // Not while the primary button is held in the window: the docked tracker refuses a step
         // under a press, and the chord then goes nowhere (#34244 review).
         let held = ctx.input(|i| i.pointer.primary_down());
-        let released = ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary));
+        // A pick of the window (Apply to N) is a click on a button, which takes the keyboard
+        // from any field: a release in an edited value field picks nothing, and its Ctrl+Z
+        // stays the field's text undo (#34244 review).
+        let released = ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary)) && ctx.memory(|m| m.focused().is_none());
         let step = (!typed && !chords.blocked && !popup && !held)
             .then(|| {
                 crate::dialog_drag_undo::pressed(&ctx, chords.value_focus, |key| {

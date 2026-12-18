@@ -7964,7 +7964,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 // clear the Undo steps either (#34244 review).
                 // Only the primary button, as the docked tracker starts on a primary press: a
                 // middle-button release picks nothing and changes nothing (#34244 review).
-                if !under_modal && ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary)) {
+                // A form docked in a secondary design view leaves its picks to the workspace
+                // tracker, which saw the press first (#34244 review).
+                if own_window && !under_modal && ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary)) {
                     pick_before = Some(crate::dialog_drag_undo::before(&d));
                 }
             }

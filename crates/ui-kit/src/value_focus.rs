@@ -170,7 +170,17 @@ pub fn numeric_preview_ready(ctx: &egui::Context) -> bool {
     if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
         return true;
     }
-    let remaining = edit.edited_at + UNIT_PREFIX_PAUSE.as_secs_f64() - ctx.input(|i| i.time);
+    let deadline = edit.edited_at + UNIT_PREFIX_PAUSE.as_secs_f64();
+    // A field in another window: its typing is queued for that window's next pass, which this
+    // window cannot read, so the old text is released only once that window has had a pass at
+    // or after the end of the pause: a key typed before then has reached the field (#34244
+    // review).
+    if !here && ctx.input_for(edit.viewport, |i| i.time) < deadline {
+        ctx.request_repaint_of(edit.viewport);
+        ctx.request_repaint_after(UNIT_PREFIX_PAUSE / 10);
+        return false;
+    }
+    let remaining = deadline - ctx.input(|i| i.time);
     if remaining > 0.0
         && let Ok(delay) = std::time::Duration::try_from_secs_f64(remaining)
     {
