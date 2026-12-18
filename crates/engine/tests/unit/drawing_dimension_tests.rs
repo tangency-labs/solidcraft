@@ -166,6 +166,7 @@ impl Fixture {
             decimals: 2,
             override_text,
             tolerance: None,
+            role: Default::default(),
             last_good: None,
             from_model: None,
             text_height: None,
