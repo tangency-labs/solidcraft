@@ -6037,7 +6037,7 @@ mod tests {
             q.edge_points(e, 1e-4).unwrap_or_default().into_iter().map(|(_, p)| [p.x, p.y, p.z]).collect()
         };
         let length = |ps: &[[f64; 3]]| ps.windows(2).map(|w| to(w[0], w[1])).sum::<f64>();
-        let top = (0..old.record().edges.len()).find(|&e| points(&q0, e).iter().all(|p| (p[1] - 120.0).abs() < 1e-6)).unwrap();
+        let top = (0..old.try_record().unwrap().edges.len()).find(|&e| points(&q0, e).iter().all(|p| (p[1] - 120.0).abs() < 1e-6)).unwrap();
         let top_points = points(&q0, top);
         let ends = [top_points[0], top_points[top_points.len() - 1]];
         let l0 = length(&top_points);
@@ -6049,7 +6049,7 @@ mod tests {
             let st = s.world_state().unwrap();
             let body = &st.body("Sheet").unwrap().body;
             let q = solidcraft_kernel::query::Query::of(body);
-            let edges: Vec<Vec<[f64; 3]>> = (0..body.record().edges.len())
+            let edges: Vec<Vec<[f64; 3]>> = (0..body.try_record().unwrap().edges.len())
                 .map(|e| points(&q, e))
                 .filter(|ps| !ps.is_empty() && ps.iter().all(|p| p[1] > 120.0 + t / 2.0))
                 .collect();
