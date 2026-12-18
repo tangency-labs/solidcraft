@@ -425,19 +425,22 @@ fn chords_and_bulges(
     let mut sum = Ivl::from(0.0);
     for (i, &(cn, forwards)) in curves.iter().enumerate() {
         let p = cn.p;
+        let spans_whole = cn.n.checked_sub(1).and_then(|m| m.checked_rem(p));
         if !(p == 1 || p == 2)
             || cn.n < p + 1
             || cn.pw.len() != 4 * cn.n
             || cn.u.len() != cn.n + p + 1
-            || (cn.n - 1) % p != 0
+            || spans_whole != Some(0)
         {
             return None;
         }
         // clamped, and every interior knot of multiplicity exactly p: the curve is
         // continuous, and an arc's spans are its control triples
         let (first, last) = (*cn.u.first()?, *cn.u.last()?);
-        let (head, rest) = cn.u.split_at(p + 1);
-        let (interior, tail) = rest.split_at(rest.len().checked_sub(p + 1)?);
+        let interior_end = cn.u.len().checked_sub(p + 1)?;
+        let head = cn.u.get(..=p)?;
+        let tail = cn.u.get(interior_end..)?;
+        let interior = cn.u.get(p + 1..interior_end)?;
         if head.iter().any(|&x| x != first) || tail.iter().any(|&x| x != last) {
             return None;
         }
@@ -445,7 +448,7 @@ fn chords_and_bulges(
             return None;
         }
         let (sx, sy) = shift(i);
-        let mut points = Vec::with_capacity(cn.n);
+        let mut points = Vec::new();
         for c in cn.pw.chunks_exact(4) {
             let &[x, y, _, w] = c else {
                 return None;
@@ -457,17 +460,23 @@ fn chords_and_bulges(
             points.push([Ivl::from(x) / w + sx, Ivl::from(y) / w + sy]);
         }
         let mut part = Ivl::from(0.0);
-        let mut ends = points.iter().step_by(p);
-        let mut middles = points.iter().skip(1).step_by(p);
-        let mut a = *ends.next()?;
-        for &c in ends {
+        // each span from its first control point `a` (index s) to its last `c` (s + p),
+        // through `b` (s + 1) for an arc
+        let mut s = 0_usize;
+        let mut a = *points.get(s)?;
+        loop {
+            let next = s.checked_add(p)?;
+            let Some(&c) = points.get(next) else {
+                break;
+            };
             part = part + ((a[0] - x0) + (c[0] - x0)) * (c[1] - a[1]) * half;
             if p == 2 {
-                let b = *middles.next()?;
+                let b = *points.get(s.checked_add(1)?)?;
                 let t = ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])) * half;
                 part = part + Ivl::new(t.lo.min(0.0), t.hi.max(0.0));
             }
             a = c;
+            s = next;
         }
         if !forwards {
             part = Ivl::new(-part.hi, -part.lo);
