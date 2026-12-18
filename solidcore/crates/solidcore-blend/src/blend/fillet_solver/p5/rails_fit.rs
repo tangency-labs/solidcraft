@@ -411,19 +411,80 @@ fn continued_cliff_crossing(
     Ok(None)
 }
 
+/// At an open end a round can cross the rim just before the side edge it
+/// would normally end on (#32426). The two walls together close the trim:
+/// the crossed rim clips the round and the short side caps it. Require that
+/// exact sequence in the support loop and a unique convex planar corner.
+fn end_wall_past_rim(
+    k: &Kernel,
+    target: &mut Brep,
+    face: FaceId,
+    source: EdgeId,
+    rim: EdgeId,
+) -> Result<Option<(EdgeId, FaceId)>> {
+    use crate::blend::fillet_overflow::ContinuedWall;
+    let mut found = None;
+    for use_ in edge::edgeuses(target, source, None, None)? {
+        if eu::face(target, use_)? != Some(face) || !eu::is_loop_edgeuse(target, use_)? {
+            continue;
+        }
+        for step in [eu::cw_edgeuse, eu::ccw_edgeuse] {
+            let Some(next) = step(target, use_)? else {
+                continue;
+            };
+            let Some(after) = step(target, next)? else {
+                continue;
+            };
+            if eu::edge(target, after)? != Some(rim) {
+                continue;
+            }
+            let Some(side) = eu::edge(target, next)? else {
+                continue;
+            };
+            // The two orientations of the same loop visit the same side.
+            if found.is_some_and(|(previous, _)| previous == side) {
+                continue;
+            }
+            if found.is_some()
+                || side == source
+                || side == rim
+                || !edge::is_manifold(target, side)?
+                || is_concave_edge(k, target, side)?
+            {
+                return Ok(None);
+            }
+            let faces = edge::faces(target, side, None)?;
+            let wall = match faces.as_slice() {
+                [a, b] if *a == face && *b != face => *b,
+                [a, b] if *b == face && *a != face => *a,
+                _ => return Ok(None),
+            };
+            if !matches!(
+                ContinuedWall::of(k, target, wall)?,
+                Some(ContinuedWall::Plane { .. })
+            ) {
+                return Ok(None);
+            }
+            found = Some((side, wall));
+        }
+    }
+    Ok(found)
+}
+
 /// The walls a concave blend's run off its face is trimmed by (not the fork's): where the
 /// blend adds material (its edge is concave) and the run leaves `face` and comes back onto
 /// it (`ends`) across edges (rims) that are convex there, each rim's other face (its wall)
 /// is planar or an analytic cylinder or cone that continues as itself, and the run's point at
 /// `outside_param` lies past one of the walls' surfaces: each rim with its wall. `None`
-/// otherwise, and for every blend that takes material off (the cliff overflow's own case).
-fn concave_blend_walls_past(
+/// otherwise. An open round can also leave across one planar rim beside its
+/// end wall ([`end_wall_past_rim`]); the missing second crossing marks that case.
+fn concave_blend_walls_past<const N: usize>(
     solver: &FilletSolver,
     k: &Kernel,
     target: &mut Brep,
     face: FaceId,
     rail: &Curve,
-    ends: [&PointClassification<FilletClassObject>; 2],
+    ends: [&PointClassification<FilletClassObject>; N],
     outside_param: f64,
 ) -> Result<Option<Vec<(EdgeId, FaceId)>>> {
     let fil_edge = filleted_edge(solver, target)?;
@@ -453,6 +514,20 @@ fn concave_blend_walls_past(
         let Some(cliff) = crate::blend::fillet_overflow::ContinuedWall::of(k, target, wall)? else {
             return Ok(None);
         };
+        if N == 1 {
+            if !matches!(
+                cliff,
+                crate::blend::fillet_overflow::ContinuedWall::Plane { .. }
+            ) || !solver.fsg.as_ref().is_some_and(|g| {
+                g.fillet_surface_generator_type() == FilletSurfaceGeneratorType::Circular
+            }) {
+                return Ok(None);
+            }
+            let Some(cap) = end_wall_past_rim(k, target, face, fil_edge, rim)? else {
+                return Ok(None);
+            };
+            walls.push(cap);
+        }
         past |= cliff.signed_outward_distance(point) > solver.approx_tol_3d;
         if !walls.contains(&(rim, wall)) {
             walls.push((rim, wall));
@@ -1129,9 +1204,6 @@ impl FilletSolver {
                     };
                     // this run leaves past one end and comes back past the other
                     let mut wraps = false;
-                    let past_end = |point: &PointClassification<FilletClassObject>, d: f64| {
-                        leaves_past_an_end(solver.solver(), k, target, face, &curve, d, point)
-                    };
                     if closed_rail {
                         if let Some((rim, wall)) = continued_cliff_crossing(
                             solver.solver(),
@@ -1228,7 +1300,40 @@ impl FilletSolver {
                             across_cliff_join = true;
                             continue;
                         }
-                        if past_end(leave, d_leave)? {
+
+                        // A rim can clip the end section even when the crossing projects
+                        // beyond the source edge. Record both walls before skipping that run.
+                        if trims_concave_overflow
+                            && !(j == 0 && j_last + 1 == n)
+                            && !curve.is_closed(k, &natural, 0.0)?
+                        {
+                            if let Some(walls) = concave_blend_walls_past(
+                                solver.solver(),
+                                k,
+                                target,
+                                face,
+                                &curve,
+                                [leave],
+                                ivl.interval.evaluate(0.5),
+                            )? {
+                                concave_overflow_trim = true;
+                                for wall in walls {
+                                    if !continued_cliffs.contains(&wall) {
+                                        continued_cliffs.push(wall);
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                        if leaves_past_an_end(
+                            solver.solver(),
+                            k,
+                            target,
+                            face,
+                            &curve,
+                            d_leave,
+                            leave,
+                        )? {
                             let fil_edge = filleted_edge(solver.solver(), target)?;
                             if let Some(&end) =
                                 side_edge_ends(target, fil_edge, face, leave)?.first()
