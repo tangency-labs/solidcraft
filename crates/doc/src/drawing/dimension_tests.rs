@@ -1627,12 +1627,7 @@ fn overall_dimension_measures_full_depth_chamfered_cone_ends() {
     };
     let region = cad_values::Region2 { outer: slot, holes: vec![] };
     let plate = solidcraft_kernel::extrude(&Plane::XY, std::slice::from_ref(&region), 0.0, 4.0).unwrap().pop().unwrap();
-    let picks = [
-        Vec3::new(140.0, 0.0, 4.0),
-        Vec3::new(140.0, 35.0, 4.0),
-        Vec3::new(0.0, 17.5, 4.0),
-        Vec3::new(280.0, 17.5, 4.0),
-    ];
+    let picks = [Vec3::new(140.0, 0.0, 4.0), Vec3::new(140.0, 35.0, 4.0), Vec3::new(0.0, 17.5, 4.0), Vec3::new(280.0, 17.5, 4.0)];
     let chamfered = solidcraft_kernel::chamfer(&plate, &picks, 4.0).unwrap();
 
     for frame in dimension_frames() {
@@ -1667,5 +1662,125 @@ fn overall_dimension_measures_full_depth_chamfered_cone_ends() {
             let got = Lookup::new(&doc, &model).faces(&a, &b, direction, &basis).unwrap();
             assert!((got.measured.value - 280.0).abs() < 1e-6, "{name}: measured {:?}", got.measured);
         }
+    }
+
+    // One flat end at x = 0 and one full-depth chamfered cone end reaching x = 280.
+    let d_shape = cad_values::Loop2 {
+        segs: vec![
+            cad_values::Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(262.5, 0.0) },
+            cad_values::Seg2::Arc { center: Vec2::new(262.5, 17.5), radius: 17.5, start: -FRAC_PI_2, sweep: PI },
+            cad_values::Seg2::Line { a: Vec2::new(262.5, 35.0), b: Vec2::new(0.0, 35.0) },
+            cad_values::Seg2::Line { a: Vec2::new(0.0, 35.0), b: Vec2::new(0.0, 0.0) },
+        ],
+    };
+    let d_plate = solidcraft_kernel::extrude(&Plane::XY, &[cad_values::Region2 { outer: d_shape, holes: vec![] }], 0.0, 4.0).unwrap().pop().unwrap();
+    let d_chamfered = solidcraft_kernel::chamfer(&d_plate, &[Vec3::new(280.0, 17.5, 4.0)], 4.0).unwrap();
+    {
+        let mut doc = Document::new("d_shape");
+        let feature = doc
+            .add_feature(
+                crate::FeatureKind::Cylinder {
+                    base: crate::point_expr(Vec3::ZERO),
+                    axis: crate::dir_expr(Vec3::Z),
+                    radius: "17.5".into(),
+                    height: "4".into(),
+                    operation: crate::Operation::NewBody,
+                    references: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+        let mut b = ModelBody::new(BODY.into(), d_chamfered, feature);
+        b.names = crate::naming::NameCell::known(Arc::new((0..b.body.face_count()).map(|i| format!("F{feature}:face:{i}")).collect()));
+        let state = crate::ModelState::default().with_bodies(vec![b]);
+        let model = Model::showing(&doc, Arc::new(state));
+        for (name, basis) in [("top", Plane::XY), ("front", Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap())] {
+            let DimensionKind::Faces { a, b, direction } =
+                doc.overall_kind(&model, BODY, &[], &basis, false).unwrap_or_else(|e| panic!("d_shape {name}: {e}"))
+            else {
+                panic!("d_shape {name}: expected Faces");
+            };
+            let got = Lookup::new(&doc, &model).faces(&a, &b, direction, &basis).unwrap();
+            assert!((got.measured.value - 280.0).abs() < 1e-6, "d_shape {name}: {:?}", got.measured);
+        }
+    }
+
+    // Kinked right end arc through (262.5, 0), (280.178, 17.5), (262.5, 35) meeting the straight
+    // sides at a slight kink.
+    let kink_r = (17.5 * 17.5 + 17.678 * 17.678) / (2.0 * 17.678);
+    let kink_cx = 280.178 - kink_r;
+    let kink_start = (-17.5_f64).det_atan2(262.5 - kink_cx);
+    let kink_end = 17.5_f64.det_atan2(262.5 - kink_cx);
+    let kink_slot = cad_values::Loop2 {
+        segs: vec![
+            cad_values::Seg2::Line { a: Vec2::new(17.5, 0.0), b: Vec2::new(262.5, 0.0) },
+            cad_values::Seg2::Arc { center: Vec2::new(kink_cx, 17.5), radius: kink_r, start: kink_start, sweep: kink_end - kink_start },
+            cad_values::Seg2::Line { a: Vec2::new(262.5, 35.0), b: Vec2::new(17.5, 35.0) },
+            cad_values::Seg2::Arc { center: Vec2::new(17.5, 17.5), radius: 17.5, start: FRAC_PI_2, sweep: PI },
+        ],
+    };
+    let kink_plate =
+        solidcraft_kernel::extrude(&Plane::XY, &[cad_values::Region2 { outer: kink_slot, holes: vec![] }], 0.0, 4.0).unwrap().pop().unwrap();
+    let kink_chamfered = solidcraft_kernel::chamfer(
+        &kink_plate,
+        &[Vec3::new(140.0, 0.0, 4.0), Vec3::new(140.0, 35.0, 4.0), Vec3::new(0.0, 17.5, 4.0), Vec3::new(280.178, 17.5, 4.0)],
+        4.0,
+    )
+    .unwrap();
+    {
+        let mut doc = Document::new("kink");
+        let feature = doc
+            .add_feature(
+                crate::FeatureKind::Cylinder {
+                    base: crate::point_expr(Vec3::ZERO),
+                    axis: crate::dir_expr(Vec3::Z),
+                    radius: "17.5".into(),
+                    height: "4".into(),
+                    operation: crate::Operation::NewBody,
+                    references: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+        let mut b = ModelBody::new(BODY.into(), kink_chamfered, feature);
+        b.names = crate::naming::NameCell::known(Arc::new((0..b.body.face_count()).map(|i| format!("F{feature}:face:{i}")).collect()));
+        let state = crate::ModelState::default().with_bodies(vec![b]);
+        let model = Model::showing(&doc, Arc::new(state));
+        for (name, basis) in [("top", Plane::XY), ("front", Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap())] {
+            let DimensionKind::Faces { a, b, direction } =
+                doc.overall_kind(&model, BODY, &[], &basis, false).unwrap_or_else(|e| panic!("kink {name}: {e}"))
+            else {
+                panic!("kink {name}: expected Faces");
+            };
+            let got = Lookup::new(&doc, &model).faces(&a, &b, direction, &basis).unwrap();
+            assert!((got.measured.value - 280.178).abs() < 1e-6, "kink {name}: {:?}", got.measured);
+        }
+    }
+
+    // An internal countersink cone (cavity) must be refused as a face bound.
+    let block = solidcraft_kernel::box_solid(Vec3::new(-20.0, -20.0, 0.0), Vec3::new(20.0, 20.0, 10.0)).unwrap();
+    let countersink = less(block, cone_solid(2.0, 8.0, 10.0));
+    {
+        let mut doc = Document::new("cavity");
+        let feature = doc
+            .add_feature(
+                crate::FeatureKind::Cylinder {
+                    base: crate::point_expr(Vec3::ZERO),
+                    axis: crate::dir_expr(Vec3::Z),
+                    radius: "8".into(),
+                    height: "10".into(),
+                    operation: crate::Operation::NewBody,
+                    references: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+        let mut b = ModelBody::new(BODY.into(), countersink, feature);
+        b.names = crate::naming::NameCell::known(Arc::new((0..b.body.face_count()).map(|i| format!("F{feature}:face:{i}")).collect()));
+        let cone_idx = curved_of(&b).iter().position(|c| matches!(c, Some(Curved::Cone(_)))).unwrap();
+        let cone_face = dimension_face(&b, cone_idx);
+        let state = crate::ModelState::default().with_bodies(vec![b]);
+        let model = Model::showing(&doc, Arc::new(state));
+        assert!(matches!(Lookup::new(&doc, &model).bound(&cone_face), Err(Status::Unmeasurable(_))));
     }
 }

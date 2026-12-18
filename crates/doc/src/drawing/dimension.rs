@@ -1157,7 +1157,7 @@ impl Document {
         // One round surface may be split across several faces.
         let mut rounds: Vec<(Curved, Vec<usize>)> = Vec::new();
         for (f, curved) in curved_of(b).into_iter().enumerate() {
-            let Some(surface @ (Curved::Cylinder(_) | Curved::Sphere(_))) = curved else { continue };
+            let Some(surface @ (Curved::Cylinder(_) | Curved::Sphere(_) | Curved::Cone(_))) = curved else { continue };
             if b.body.face_sense(f) != Some(true) {
                 continue;
             }
@@ -1178,6 +1178,20 @@ impl Document {
                     && high.is_none_or(|(_, at, _)| to > at + tol)
                 {
                     high = Some((faces[0], to, Some(i)));
+                }
+                continue;
+            }
+            if let Curved::Cone(cone) = surface {
+                let offset = |point: Vec3| solidcraft_kernel::affine::distance_along([0.0; 3], along.into(), point.into());
+                if let Ok(Some(from)) = cone_tangent(b, frame, *cone, faces, -along, tol)
+                    && low.is_none_or(|(_, at, _)| offset(from) < at - tol)
+                {
+                    low = Some((faces[0], offset(from), Some(i)));
+                }
+                if let Ok(Some(to)) = cone_tangent(b, frame, *cone, faces, along, tol)
+                    && high.is_none_or(|(_, at, _)| offset(to) > at + tol)
+                {
+                    high = Some((faces[0], offset(to), Some(i)));
                 }
                 continue;
             }
@@ -1884,11 +1898,32 @@ fn sphere_tangent(b: &ModelBody, frame: &Mat, sphere: Sphere, faces: &[usize], w
     faces.iter().any(|&f| b.body.point_lies_on_face(f, point, tol).is_ok_and(|p| p.is_some())).then(|| apply_point(frame, point))
 }
 
+/// The furthest point on the outside cone `cone` (its `faces` on body `b`, placed by `frame`)
+/// along the unit direction `way` of the design's frame, when the cone's axis is square to `way`:
+/// the far end of the meridian in direction `way` that lies on `faces` (#34767).
+fn cone_tangent(b: &ModelBody, frame: &Mat, cone: Cone, faces: &[usize], way: Vec3, tol: f64) -> std::result::Result<Option<Vec3>, Status> {
+    let Some(to_body) = mat_inverse(frame) else { return Ok(None) };
+    let local_way = apply_vector(&to_body, way);
+    let Some(local_way) = solidcraft_kernel::affine::directed_unit(local_way.into()).map(Vec3::from) else { return Ok(None) };
+    let Ok(meridian) = cone.meridian(local_way) else { return Ok(None) };
+    let bounds = b.body.exact_bounds().map_err(|e| Status::Unmeasurable(e.to_string()))?;
+    let reach = cone.apex.dist(bounds.center()) + bounds.size().len() / 2.0;
+    if !(reach.is_finite() && reach > 0.0) {
+        return Ok(None);
+    }
+    let rim = rim(b, faces);
+    let Some((_near, far)) = ray_span_on_faces(b, cone.apex, cone.axis, meridian, reach, faces, &rim, tol)? else {
+        return Ok(None);
+    };
+    Ok(Some(apply_point(frame, cone.apex + meridian * far)))
+}
+
 /// A face a `faces` dimension measures to ([`Lookup::bound`]).
 enum Bound {
     Flat(OnPlane),
     Round(OnCylinder),
     Sphere(OnSurface, Sphere),
+    Cone(OnSurface, Cone),
 }
 
 impl Bound {
@@ -1896,17 +1931,18 @@ impl Bound {
         match self {
             Bound::Flat(flat) => flat.exact,
             Bound::Round(round) => round.exact,
-            Bound::Sphere(on, _) => on.exact,
+            Bound::Sphere(on, _) | Bound::Cone(on, _) => on.exact,
         }
     }
 
-    /// A reference point for choosing the opposite face's tangent: on a plane, on a cylinder's
-    /// axis or at a sphere's centre.
+    /// A reference point for choosing the opposite face's tangent: on a plane, on a cylinder's or
+    /// cone's axis, or at a sphere's centre.
     fn origin(&self) -> Vec3 {
         match self {
             Bound::Flat(flat) => flat.origin,
             Bound::Round(round) => round.cylinder.origin,
             Bound::Sphere(on, sphere) => apply_point(&on.frame, sphere.center),
+            Bound::Cone(on, cone) => apply_point(&on.frame, cone.apex),
         }
     }
 
@@ -1950,6 +1986,24 @@ impl Bound {
                     _ => {
                         return Err(Status::Unmeasurable(format!(
                             "face `{}` has no unique spherical tangent square to the direction in this view",
+                            face.name
+                        )));
+                    }
+                };
+                Ok((side, [side.0; 2]))
+            }
+            Bound::Cone(on, cone) => {
+                let b = state.bodies.get(on.body).ok_or_else(|| Status::lost("its body no longer exists"))?;
+                let low = cone_tangent(b, &on.frame, *cone, &on.faces, -along, on.tol)?.map(|point| (point, -along));
+                let high = cone_tangent(b, &on.frame, *cone, &on.faces, along, on.tol)?.map(|point| (point, along));
+                let gap = solidcraft_kernel::affine::distance_along(self.origin().into(), along.into(), other.origin().into());
+                let side = match (low, high) {
+                    (Some(low), Some(_)) if gap > on.tol => low,
+                    (Some(_), Some(high)) if gap < -on.tol => high,
+                    (Some(side), None) | (None, Some(side)) => side,
+                    _ => {
+                        return Err(Status::Unmeasurable(format!(
+                            "face `{}` has no unique conical extreme square to the direction in this view",
                             face.name
                         )));
                     }
@@ -2902,7 +2956,7 @@ impl<'a> Lookup<'a> {
     /// The flat face `face` names, or its outside round surface. Every face of the body on that
     /// surface must face out, so the tangent cannot come from a cavity.
     fn bound(&mut self, face: &ModelFace) -> std::result::Result<Bound, Status> {
-        let isnt = || Status::Unmeasurable(format!("face `{}` isn't flat or on the outside of a cylinder or sphere", face.name));
+        let isnt = || Status::Unmeasurable(format!("face `{}` isn't flat or on the outside of a cylinder, cone or sphere", face.name));
         match self.on_plane(face) {
             Ok(flat) => return Ok(Bound::Flat(flat)),
             Err(Status::Unmeasurable(_)) => {}
@@ -2910,17 +2964,21 @@ impl<'a> Lookup<'a> {
         }
         let bound = match self.on_cylinder(face) {
             Ok(round) => Bound::Round(round),
-            Err(Status::Unmeasurable(_)) => {
-                let (on, sphere) = self
-                    .on_surface(face, "sphere", |c| if let Curved::Sphere(s) = c { Some(*s) } else { None })
-                    .map_err(|e| if matches!(e, Status::Unmeasurable(_)) { isnt() } else { e })?;
-                Bound::Sphere(on, sphere)
-            }
+            Err(Status::Unmeasurable(_)) => match self.on_surface(face, "sphere", |c| if let Curved::Sphere(s) = c { Some(*s) } else { None }) {
+                Ok((on, sphere)) => Bound::Sphere(on, sphere),
+                Err(Status::Unmeasurable(_)) => {
+                    let (on, cone) = self
+                        .on_surface(face, "cone", |c| if let Curved::Cone(c) = c { Some(*c) } else { None })
+                        .map_err(|e| if matches!(e, Status::Unmeasurable(_)) { isnt() } else { e })?;
+                    Bound::Cone(on, cone)
+                }
+                Err(other) => return Err(other),
+            },
             Err(other) => return Err(other),
         };
         let (body, faces) = match &bound {
             Bound::Round(on) => (on.body, &on.faces),
-            Bound::Sphere(on, _) => (on.body, &on.faces),
+            Bound::Sphere(on, _) | Bound::Cone(on, _) => (on.body, &on.faces),
             Bound::Flat(_) => return Ok(bound),
         };
         let b = self.state.bodies.get(body).ok_or_else(|| Status::lost("its body no longer exists"))?;
@@ -3155,6 +3213,49 @@ fn ray_on(
         pieces.push((start, length, class == PointClass::OnBoundary));
     }
     Ok(longest_run(&pieces, false).map(|(start, length)| (start, start + length)))
+}
+
+/// The nearest start and furthest end along `apex + t * way` (`0..reach`) among stretches whose
+/// midpoint lies on one of `faces` of body `b`.
+#[allow(clippy::too_many_arguments)]
+fn ray_span_on_faces(
+    b: &ModelBody,
+    apex: Vec3,
+    axis: Vec3,
+    way: Vec3,
+    reach: f64,
+    faces: &[usize],
+    rim: &[usize],
+    tol: f64,
+) -> std::result::Result<Option<(f64, f64)>, Status> {
+    if rim.len() > MAX_RIM_EDGES {
+        return Err(Status::Unmeasurable(format!("the cone's faces end at more than {MAX_RIM_EDGES} edges: give its angle another way")));
+    }
+    let normal = way.cross(axis).normalized().ok_or_else(|| Status::Unmeasurable("the cone's silhouette runs along its axis".into()))?;
+    let ray = Curve::Line { start: apex.into(), end: (apex + way).into() };
+    let crossed = b
+        .body
+        .outline_cuts(faces, &ray, [0.0, reach], apex, normal)
+        .map_err(|why| Status::Unmeasurable(format!("the cone's faces end at an edge that doesn't read ({why}): give its angle another way")))?;
+    let mut cuts = vec![0.0, reach];
+    cuts.extend(crossed.into_iter().filter(|t| *t > 0.0 && *t < reach));
+    cuts.sort_by(f64::total_cmp);
+    cuts.dedup_by(|a, b| (*a - *b).abs() <= SAME_ANGLE * reach);
+    let mut span: Option<(f64, f64)> = None;
+    for pair in cuts.windows(2) {
+        let (start, end) = (pair[0], pair[1]);
+        if !(end - start > SAME_ANGLE * reach) {
+            continue;
+        }
+        let mid = apex + way * ((start + end) * 0.5);
+        if faces.iter().any(|&f| b.body.point_lies_on_face(f, mid, tol).is_ok_and(|p| p.is_some())) {
+            span = Some(match span {
+                Some((lo, hi)) => (lo.min(start), hi.max(end)),
+                None => (start, end),
+            });
+        }
+    }
+    Ok(span)
 }
 
 /// What a dimension of `kind` reads, where the kind says: `None` for a chain, which shows its

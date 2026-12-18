@@ -315,6 +315,19 @@ impl Cone {
         let side = |phi: f64| axis * cos + (u * phi.det_cos() + v * phi.det_sin()) * sin;
         Ok(([side(off), side(-off)], out_of_plane(basis, axis)))
     }
+
+    /// The unit direction from the apex along the cone's meridian on the side `way` (a direction
+    /// square to the cone's axis). Refused when the cone is invalid or `way` isn't square to its
+    /// axis.
+    pub fn meridian(&self, way: Vec3) -> Result<Vec3> {
+        let open = self.half_angle > EPS && self.half_angle < std::f64::consts::FRAC_PI_2 - EPS;
+        require(model_point(self.apex) && open, "a cone has its apex within 1e12 mm of the origin and a half-angle between 0 and 90°")?;
+        let axis = self.axis.normalized().ok_or(Invalid("the cone's axis is zero or not finite"))?;
+        let way = way.normalized().ok_or(Invalid("the direction to measure is zero or not finite"))?;
+        require(axis.dot(way).abs() <= solidcraft_feature_drawing::round_reach::SQUARE, "the cone's axis isn't square to the direction to measure")?;
+        let (sin, cos) = self.half_angle.det_sin_cos();
+        Ok(axis * cos + way * sin)
+    }
 }
 
 /// Which of a cylinder's two silhouettes on a view, by where another cylinder is there: the one
