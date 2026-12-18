@@ -19,7 +19,9 @@
 //! slots, so they use the key that includes them. Measuring a gap can move it to
 //! a sibling use of the same vertex and face without changing the geometry.
 //! A face lacking trims uses the full key for both checks: giving it a trim can
-//! clear a gap before the tolerance pass reads it.
+//! clear a gap before the tolerance pass reads it. Its geometry key is that full key under a
+//! tag of its own, so a check whose tolerance pass found the face clean while its walk did not
+//! keeps the face's tolerance key alone.
 //!
 //! A digest is taken under everything else the tests read: the check scope and the kernel's
 //! inputs. The check level is not in the digest but in the key kept for it ([`at_level`]): a
@@ -202,7 +204,7 @@ impl Stars {
             }
             if let Some(mut d) = face_digest(b, f, salt, &parts) {
                 if !has_trims {
-                    d.geometry = d.tolerances;
+                    d.geometry = lacking_trims_geometry(d.tolerances);
                 }
                 out.faces.insert(f, d);
             }
@@ -250,7 +252,7 @@ impl Stars {
             }
             if let Some(mut d) = face_digest(b, f, salt, &parts) {
                 if !has_trims {
-                    d.geometry = d.tolerances;
+                    d.geometry = lacking_trims_geometry(d.tolerances);
                 }
                 out.faces.insert(f, d);
             }
@@ -407,6 +409,16 @@ pub(crate) fn keep_loop_walk(k: &Kernel, key: ContentId, found: u8) {
         guard.clear();
     }
     guard.insert(key, found);
+}
+
+/// The geometry key of a face lacking trims: its tolerance key `tolerances` (the full key, see
+/// the module documentation) under a tag of its own, so that keeping the tolerance key (the
+/// tolerance pass found the face clean) does not keep the geometry key (the walk may not have).
+fn lacking_trims_geometry(tolerances: ContentId) -> ContentId {
+    let mut d = Digest::new();
+    d.tag(0x1AC7);
+    d.hashed(&tolerances);
+    d.finish()
 }
 
 /// The clean-set key of neighbourhood digest `d` for a check at `level`.
@@ -1220,4 +1232,37 @@ pub(crate) fn keep_update_clean(k: &Kernel, d: ContentId) {
         clean.clear();
     }
     clean.insert(d);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::math::Point3;
+    use crate::primitive::api_primitives::create_box;
+
+    /// A face that lacked its trims, which the tolerance pass found clean but the walk did not
+    /// (a loop test failed on it), keeps only its tolerance key from a check that failed
+    /// elsewhere (F19): the next check skips the face's tolerance tests and still runs its
+    /// geometric ones. A face clean in both is clean in both.
+    #[test]
+    fn a_lacking_face_the_walk_found_dirty_keeps_its_tolerance_key_alone() {
+        let mut k = Kernel::default();
+        let b = create_box(&mut k, Point3::ZERO, 10.0, 20.0, 30.0).unwrap();
+        let salt = salt(&k, false).unwrap();
+        let (f, g) = (b.face_list()[0], b.face_list()[1]);
+        let has_trims = |x: FaceId| x != f && x != g;
+        let mut first = Stars::of(&b, salt, 2, has_trims);
+        assert!(first.faces.contains_key(&f) && first.faces.contains_key(&g));
+        first.completed_walk = true;
+        first.completed_tolerances = true;
+        first.dirty_faces.insert(f);
+        let mut kept = Vec::new();
+        first.partial_clean_into(&first, &mut kept);
+        let clean: HashSet<ContentId> = kept.into_iter().collect();
+        let mut next = Stars::of(&b, salt, 2, has_trims);
+        next.mark(&clean);
+        assert!(next.clean_face_tolerances.contains(&f));
+        assert!(!next.clean_faces.contains(&f));
+        assert!(next.clean_face_tolerances.contains(&g) && next.clean_faces.contains(&g));
+    }
 }
