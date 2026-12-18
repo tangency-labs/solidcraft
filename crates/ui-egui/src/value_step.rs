@@ -80,11 +80,20 @@ pub(crate) fn arrows(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String
     if !(resp.has_focus() || ui.rect_contains_pointer(resp.rect)) {
         return false;
     }
-    let tenths = ui.input(|i| tenths_for(i.modifiers)).unwrap_or(10);
+    // Modifiers with no step (Ctrl, Cmd, Shift+Alt) leave the value as Up and Down do, and the
+    // arrows' accessible name says the step a click makes now.
+    let tenths = ui.input(|i| tenths_for(i.modifiers));
+    let step = match tenths {
+        Some(100) => "10",
+        Some(1) => "0.1",
+        _ => "1",
+    };
     let row = crate::ui_kit::row_label(ui).to_owned();
     let now = text.as_str();
     let new = ui
-        .push_id(resp.id, |ui| crate::ui_kit::step_arrows(ui, resp.rect, width, &row, "1", |delta| stepped(now, delta.saturating_mul(tenths))))
+        .push_id(resp.id, |ui| {
+            crate::ui_kit::step_arrows(ui, resp.rect, width, &row, step, |delta| tenths.and_then(|t| stepped(now, delta.saturating_mul(t))))
+        })
         .inner;
     let Some(new) = new else {
         return false;

@@ -369,6 +369,33 @@ fn value_field_arrows_step_the_number_on_a_click() {
     }
 }
 
+/// #6477 review: a click on an arrow with modifiers that give Up and Down no step (Ctrl here)
+/// leaves the value, as Ctrl+Up does, where it used to step by one; a plain click on the same
+/// arrow after it still steps, so the arrow was reached.
+#[test]
+fn value_field_arrows_leave_the_value_with_ctrl_as_the_up_key_does() {
+    let mut h = edge_flange(true);
+    h.step(&json!({"click": {"handle": "dialog:section:Advanced"}})).unwrap();
+    h.frames_after_preview(2);
+    h.step(&json!({"click": {"handle": "dialog:Bend Radius"}})).unwrap();
+    h.step(&json!({"text": "2 mm"})).unwrap();
+    h.frames_after_preview(2);
+    let up = json!({"handle": "dialog:Bend Radius up"});
+    let settle = |h: &mut crate::scenario::Harness| {
+        h.frames_at_rest(0.5, 0.016);
+        h.step(&json!({"move": {"handle": "dialog:Bend Radius"}})).unwrap();
+        h.frames(2);
+    };
+    settle(&mut h);
+    h.step(&json!({"click": up, "ctrl": true})).unwrap();
+    h.frames_after_preview(2);
+    assert_eq!(flange(&h).2, "2 mm", "Ctrl+click: no step");
+    settle(&mut h);
+    h.step(&json!({"click": up})).unwrap();
+    h.frames_after_preview(2);
+    assert_eq!(flange(&h).2, "3 mm", "a plain click on the same arrow steps");
+}
+
 /// The Parameters window's expression boxes step too; Enter applies the stepped expression.
 #[test]
 fn parameter_expressions_step_and_apply() {
