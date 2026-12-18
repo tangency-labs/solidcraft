@@ -1482,7 +1482,7 @@ pub fn calc_rail_x_edge_with_ops(
         .ok_or_else(|| invalid("no vertex use at the rail end"))?;
     // rTsectPnt is the vertex use's own point: written in place, also on a failure
     let mut tsect = fillets.fillet_vertexuse(vu)?.tsect_pnt().clone();
-    let mut found_intersection = false;
+    let mut crossing = None;
     for j in 1..=9u32 {
         if !have_guess_t {
             guess_param = ivl.evaluate(0.1 * f64::from(j));
@@ -1497,16 +1497,22 @@ pub fn calc_rail_x_edge_with_ops(
             &mut tsect,
         );
         fillets.fillet_vertexuse_mut(vu)?.set_tsect_pnt(&tsect);
-        found_intersection = r?.is_some();
-        if have_guess_t || found_intersection {
+        crossing = r?;
+        if have_guess_t || crossing.is_some() {
             break;
         }
     }
-    if !found_intersection {
+    let Some(t) = crossing else {
         return Err(SolidError::blend_solver(
             OP_X,
             SolverFailure::RailMissesSideEdge,
         ));
+    };
+    // UV locates the contact on the face. Keep the seam parameter
+    // from the same solve for insertion, where a vertex search can
+    // obscure the edge at either end of a short rail.
+    if fillets.fillet_vertex(vertex)?.point_class_object() == Some(EntityRef::Edge(side_edge)) {
+        fillets.fillet_vertex_mut(vertex)?.set_original_t_param(t);
     }
 
     let face = fillets.fillet_edge(rail)?.orig_face.ok_or_else(|| {

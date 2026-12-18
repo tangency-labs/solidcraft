@@ -18,7 +18,9 @@
 //! order, bounded by the initial interval count plus three (every restart removes one,
 //! or splits an interval at one of the input's two ends). Not upstream (WR-647): an
 //! E-E-E or F-F-F input that ends inside an interval it spans splits that interval at
-//! its end before it is combined, so it labels only its own extent.
+//! its end before it is combined, so it labels only its own extent. Not upstream:
+//! `FixEndPointClass` leaves a fillet end at its solved surface/surface/surface point on
+//! the edge when that point lies outside the own zone of both of the edge's vertices.
 //! Homogenization's final squeezes must reduce the count. Nonempty boundary lookups
 //! await p2, as does interval splicing/squeezing.
 //!
@@ -50,7 +52,7 @@
 
 use super::p1::{
     compute_face_point_class, compute_face_point_class_in, missing_defect, src_zone_tol_3d_of,
-    MutableParams, PointParams, ReadOnlyParams, EDGE_NO_VERTEX, EVAL_1ST,
+    MutableParams, PointParams, ReadOnlyParams, EDGE_NO_VERTEX, EVAL_1ST, PC_NO_OBJECT,
 };
 use super::p3::{
     are_coincident_maybe, classify_crv_loc_by_index, connect_intervals, point_class_loc_by_index,
@@ -659,7 +661,18 @@ impl<O: ClassObject> CurveClassification<O> {
         {
             return Ok(false);
         }
-        if open && super::change_edge_point_class_to_near_vertex(k, geometry, index, self, point)? {
+        // A fillet end at its solved surface/surface/surface point is a
+        // vertex of the edge only inside that vertex's own zone, the rule
+        // the edge's split applies (`split_at_contact`). The near-vertex
+        // snap sums the curve's zone with the vertex's.
+        let solved_apart = self.doing_fillets()
+            && pc.sss_point_flag()
+            && pc.sss_point().distance(point) <= point.scaled_zero()
+            && outside_end_vertices(k, geometry, &pc, point)?;
+        if open
+            && !solved_apart
+            && super::change_edge_point_class_to_near_vertex(k, geometry, index, self, point)?
+        {
             return Ok(true);
         }
         if index > 0 && index < self.size() {
@@ -2337,6 +2350,26 @@ fn edge_vertices<O: ClassObject>(g: &impl ClassGeometry<O>, e: O) -> Result<(O, 
         }
         _ => Err(wrong_target("handle does not name an edge")),
     }
+}
+
+/// Whether `point` lies outside the own zone of both end vertices of the
+/// edge `pc` classifies to.
+fn outside_end_vertices<O: ClassObject>(
+    k: &Kernel,
+    g: &impl ClassGeometry<O>,
+    pc: &PointClassification<O>,
+    point: Point3,
+) -> Result<bool> {
+    let edge = pc
+        .object()
+        .ok_or_else(|| missing_defect(OP, PC_NO_OBJECT))?;
+    let (first, second) = edge_vertices(g, edge)?;
+    for v in [first, second] {
+        if vertex_point(g, v)?.distance(point) <= object_zone_tol_3d(k, g, Some(v))? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn interval_degenerate<O: ClassObject>(

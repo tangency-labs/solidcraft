@@ -476,6 +476,10 @@ impl FilletSolver {
 
         // :1582-1867 build the ordered sTsectPnts on one of the two edge uses
         for which_surf in 0..2 {
+            // Never project the rolled face's UVs onto the retired trim.
+            if replaced_grid_trim(ops.solver(), which_surf) {
+                continue;
+            }
             st.tsect_pnts.clear();
             // :1587-1752 trim curve, closed test, split parameter, G1 points, rail ends
             let Some(pass) = c1_collect_points(ops, &mut cx, &mut st, which_surf)? else {
@@ -829,6 +833,12 @@ fn c1_pos_and_tangent(pv: &[Vec3]) -> Result<[Vec3; 2]> {
     }
 }
 
+/// Only the unrolled support at a grid Join still carries the
+/// selected edge in the same chart as the rail's through points.
+fn replaced_grid_trim(solver: &FilletSolver, side: usize) -> bool {
+    solver.grid_join.is_some() && solver.rolled_faces.get(side).is_some_and(Option::is_some)
+}
+
 /// :1587-1752, one pass of the `lWhichSurf` loop up to the sort: the UV trim curve
 /// of `GetEdgeuse(which_surf)` (`GetOrCreateUVTrimCurve`, `SER`); `None` when it is
 /// closed on pass 0 (`continue`), `st.do_sorting = false` when closed on pass 1; the
@@ -860,11 +870,11 @@ fn c1_collect_points(
 
     // special case: don't sort SmTsectPnts on closed UVTrimCurves
     if uv_curve.is_closed(cx.k, &st.ivl, 0.0)? {
-        if which_surf == 0 {
+        if which_surf == 0 && !replaced_grid_trim(ops.solver(), 1) {
             // try the other one.
             return Ok(None);
         }
-        // both closed
+        // No other usable trim.
         st.do_sorting = false;
     }
 
@@ -957,6 +967,9 @@ fn c1_collect_points(
     // edge use without one yet names nothing: it is not made here)
     let mut trim_ends = [None; 2];
     for (s, ends) in trim_ends.iter_mut().enumerate() {
+        if replaced_grid_trim(ops.solver(), s) {
+            continue;
+        }
         let trim = if s == which_surf {
             Some(uv_curve.clone())
         } else {

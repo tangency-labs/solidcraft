@@ -259,6 +259,31 @@ pub(crate) fn find_side_edgeuse(
     Ok((filleted_edge == eu1::edge(target, ccw)?).then_some(side))
 }
 
+/// At the free end of a grid rollover the old side can be the
+/// seam onto the new support. The rail then meets the *next* edge
+/// round the vertex. Only contract the seam if this edge and the
+/// opposite side establish a single end face.
+fn rolled_end_use(
+    target: &Brep,
+    filleted: EdgeuseId,
+    seam: EdgeuseId,
+    opposite: EdgeuseId,
+    other: EdgeuseId,
+    rolled: FaceId,
+) -> Result<Option<EdgeuseId>> {
+    if eu1::face(target, radial(target, seam)?)? != Some(rolled) {
+        return Ok(None);
+    }
+    let Some(on) = edge::edgeuse_of_face(target, edge_of(target, opposite)?, Some(rolled))? else {
+        return Ok(None);
+    };
+    let Some(other_use) = find_side_edgeuse(target, filleted, other)? else {
+        return Ok(None);
+    };
+    let end = eu1::face(target, radial(target, on)?)?;
+    Ok((end.is_some() && end == eu1::face(target, radial(target, other_use)?)?).then_some(on))
+}
+
 /// The side edge of an `NByOne` corner that leaves `vertex` along the filleted edge's tangent:
 /// the face between them comes to a point there, so its rail crosses the side edge before the
 /// vertex. A tangent seam is not one (the corner ends on it as a tangent end).
@@ -915,10 +940,10 @@ impl FilletCorner {
         let mut turned_back_past = 0.0_f64;
 
         for rail in 0..2 {
-            let side = *need(sides.get(rail), "side index")?;
+            let mut side = *need(sides.get(rail), "side index")?;
             let fv = new_corner_vertex(k, pseudo, corner)?;
             self.vertices.push(fv);
-            let (side_use, solver_rail) = if closed_side {
+            let (mut side_use, solver_rail) = if closed_side {
                 (find_closed_side_edgeuse(target, solver, side, rail)?, rail)
             } else {
                 let found = need(
@@ -930,6 +955,20 @@ impl FilletCorner {
                     solver.find_index_of_rail_x_side_edgeuse(target, found)?,
                 )
             };
+            if !mixed && total == 4 && corner_total == 4 && solver.grid_join.is_some() {
+                if let Some(rolled) = solver.rolled_faces.get(solver_rail).copied().flatten() {
+                    let opposite = *need(all.get((index + 2) % 4), "opposite edge use")?;
+                    let other = if rail == 0 { side1 } else { side0 };
+                    if let Some(on) =
+                        rolled_end_use(target, filleted, side_use, opposite, other, rolled)?
+                    {
+                        side_use = on;
+                        side = radial(target, on)?;
+                        *need(sides.get_mut(rail), "side index")? = side;
+                        corner_total -= 1;
+                    }
+                }
+            }
             pseudo
                 .fillet_vertex_mut(fv)?
                 .set_point_class(PointClassType::Edgeuse, Some(EntityRef::Edgeuse(side_use)));

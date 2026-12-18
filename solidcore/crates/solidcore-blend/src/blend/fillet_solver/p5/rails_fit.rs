@@ -1055,9 +1055,17 @@ impl FilletSolver {
                     },
                 )?;
                 let attached = fillets.fillet_edge_mut(rail)?.curve_class.replace(cc);
-                let classified = fillets.with_rail_classification(rail, |pseudo, cc| {
-                    context.classify(k, target, pseudo, face, cc)
-                });
+                let classified = fillets
+                    .with_rail_classification(rail, |pseudo, cc| {
+                        context.classify(k, target, pseudo, face, cc)
+                    })
+                    .and_then(|()| match solver.solver().grid_end {
+                        // as `TestRollOver` reads it, the seam crossing a grid's touch hides
+                        Some(grid) => {
+                            super::restore_seam_crossing(k, target, fillets, rail, face, grid)
+                        }
+                        None => Ok(()),
+                    });
                 let intervals = fillets
                     .fillet_edge(rail)?
                     .curve_class()

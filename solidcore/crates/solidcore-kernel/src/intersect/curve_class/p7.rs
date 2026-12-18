@@ -40,6 +40,12 @@
 //!   `GetOtherClassification` upstream; here the caller passes the classification the
 //!   handle names. `sm_SetDoFilletingGeometry` reads the target classification only
 //!   (upstream edits the topology it classifies to).
+//! - **A whole edge handed over.** Where both intervals of `sm_SetDoFilletingGeometry` run
+//!   from end vertex to end vertex of their open edges, paired at the same boundaries,
+//!   this edge takes the other's curve whole, not between the drops of its own ends, and
+//!   its end vertices grow over the new ends as after a point merge
+//!   (`vertex::cover_merged_ends`): a fillet rail ending at a solved contact inside a
+//!   vertex's zone keeps that end.
 //! - **`SmCrvOnSurf` in `AreCoincidentMaybe`** is built only where it is evaluated (the
 //!   edge-coincidence branch), not at the top of each pass; it has no other effect.
 //! - **`ClassifyFaceInterval`**: the `SmClassifyProblem` causes are not returned by the
@@ -1873,52 +1879,78 @@ fn set_do_filleting_geometry_with<O: ClassObject>(
         let start_end_close = this_start[0].closer_than(xsect_tol_3d, other_end[0]);
         let end_start_close = this_end[0].closer_than(xsect_tol_3d, other_start[0]);
         let end_end_close = this_end[0].closer_than(xsect_tol_3d, other_end[0]);
+        let other_closed = other_start[0].closer_than(xsect_tol_3d, other_end[0]);
 
-        // ThisStartPoint drop to OtherEdge->Curve
-        let start_guess = if start_start_close {
-            Some(other_start_guess)
-        } else if start_end_close {
-            Some(other_end_guess)
-        } else {
-            None
-        };
-        let start_drop = other_edge_curve.drop_point(
-            k,
-            &other_edge_ivl,
-            this_start[0],
-            None,
-            xsect_tol_3d,
-            start_guess,
-            SolverOperation::Minimize,
-        );
+        // Not upstream: where both intervals run from end vertex to end vertex of their
+        // open edges, paired at the same boundaries, this edge takes the other whole. Its
+        // end vertices stand for the other's ends within their zones; dropping them onto
+        // the other curve would cut a fillet rail short of its solved contact.
+        let whole = whole_edge_reversed(access.geometry(), this_edge, this_ivl)?
+            .zip(whole_edge_reversed(
+                access.geometry(),
+                other_edge,
+                other_ivl,
+            )?)
+            .map(|(this_reversed, other_reversed)| this_reversed != other_reversed)
+            .filter(|_| !other_closed && !this_start[0].closer_than(xsect_tol_3d, this_end[0]))
+            .filter(|&reversed| {
+                if reversed {
+                    start_end_close && end_start_close && !start_start_close && !end_end_close
+                } else {
+                    start_start_close && end_end_close && !start_end_close && !end_start_close
+                }
+            });
+        let (mut other_start_param, mut other_end_param) = match whole {
+            Some(false) => (other_edge_ivl.min(), other_edge_ivl.max()),
+            Some(true) => (other_edge_ivl.max(), other_edge_ivl.min()),
+            None => {
+                // ThisStartPoint drop to OtherEdge->Curve
+                let start_guess = if start_start_close {
+                    Some(other_start_guess)
+                } else if start_end_close {
+                    Some(other_end_guess)
+                } else {
+                    None
+                };
+                let start_drop = other_edge_curve.drop_point(
+                    k,
+                    &other_edge_ivl,
+                    this_start[0],
+                    None,
+                    xsect_tol_3d,
+                    start_guess,
+                    SolverOperation::Minimize,
+                );
 
-        // ThisEndPoint drop to OtherEdge->Curve
-        let end_guess = if end_end_close {
-            Some(other_end_guess)
-        } else if end_start_close {
-            Some(other_start_guess)
-        } else {
-            None
-        };
-        let end_drop = other_edge_curve.drop_point(
-            k,
-            &other_edge_ivl,
-            this_end[0],
-            None,
-            xsect_tol_3d,
-            end_guess,
-            SolverOperation::Minimize,
-        );
+                // ThisEndPoint drop to OtherEdge->Curve
+                let end_guess = if end_end_close {
+                    Some(other_end_guess)
+                } else if end_start_close {
+                    Some(other_start_guess)
+                } else {
+                    None
+                };
+                let end_drop = other_edge_curve.drop_point(
+                    k,
+                    &other_edge_ivl,
+                    this_end[0],
+                    None,
+                    xsect_tol_3d,
+                    end_guess,
+                    SolverOperation::Minimize,
+                );
 
-        // check both drops worked - do no harm
-        let (Some(start_drop), Some(end_drop)) = (ignored(start_drop)?, ignored(end_drop)?) else {
-            return Ok(());
+                // check both drops worked - do no harm
+                let (Some(start_drop), Some(end_drop)) = (ignored(start_drop)?, ignored(end_drop)?)
+                else {
+                    return Ok(());
+                };
+                if !start_drop.success || !end_drop.success {
+                    return Ok(());
+                }
+                (start_drop.parameter, end_drop.parameter)
+            }
         };
-        if !start_drop.success || !end_drop.success {
-            return Ok(());
-        }
-        let mut other_start_param = start_drop.parameter;
-        let mut other_end_param = end_drop.parameter;
 
         // Not upstream (#3683): an end of this edge on a closed other edge's seam (within
         // the tolerance of either of its ends) drops to either end of the other's interval,
@@ -1926,7 +1958,6 @@ fn set_do_filleting_geometry_with<O: ClassObject>(
         // holds its own midpoint: where the midpoint lies on the other edge, within the
         // tolerance, outside the drops' range, the end on the seam is taken at the
         // interval's other end. Elsewhere the drops stand as upstream has them.
-        let other_closed = other_start[0].closer_than(xsect_tol_3d, other_end[0]);
         let start_on_seam = other_closed && (start_start_close || start_end_close);
         let end_on_seam = other_closed && (end_start_close || end_end_close);
         if start_on_seam != end_on_seam {
@@ -1989,9 +2020,41 @@ fn set_do_filleting_geometry_with<O: ClassObject>(
 
         // Set ThisEdge->Curve from OtherEdge->Curve Copy
         access.set_edge_curve(this_edge, copy)?;
+        // the other's ends now end this edge: its vertices cover them as a merge's do
+        if whole.is_some() {
+            access.cover_edge_ends(k, this_edge)?;
+        }
     }
 
     Ok(())
+}
+
+/// Whether `span` runs from the end vertex to the start vertex of the open edge
+/// `handle`; `None` unless it runs between that edge's two vertices.
+fn whole_edge_reversed<O: ClassObject>(
+    geometry: &impl ClassGeometry<O>,
+    handle: O,
+    span: &CurveInterval<O>,
+) -> Result<Option<bool>> {
+    let (Some(first), Some(last)) = (span.start.vertex_object(), span.end.vertex_object()) else {
+        return Ok(None);
+    };
+    let (body, id) = edge_of(geometry, handle, OP_FILLET)?;
+    let (Some(start), Some(end)) = edge::start_end_vertices(body, id)? else {
+        return Ok(None);
+    };
+    if start == end {
+        return Ok(None);
+    }
+    let start = geometry.topology_handle_in(body, EntityRef::Vertex(start));
+    let end = geometry.topology_handle_in(body, EntityRef::Vertex(end));
+    Ok(if start == Some(first) && end == Some(last) {
+        Some(false)
+    } else if start == Some(last) && end == Some(first) {
+        Some(true)
+    } else {
+        None
+    })
 }
 
 // ---- classify face interval ------------------------------------------------------------
@@ -2873,6 +2936,9 @@ trait FilletAccess<O: ClassObject> {
     fn geometry(&self) -> &Self::Geometry;
     fn set_vertex_point(&mut self, k: &Kernel, vertex: O, point: Point3) -> Result<()>;
     fn set_edge_curve(&mut self, edge: O, curve: Curve) -> Result<()>;
+    /// Grows the end vertices of the edge `handle` over its curve's ends, as after a
+    /// point merge (`vertex::cover_merged_ends`).
+    fn cover_edge_ends(&mut self, k: &Kernel, handle: O) -> Result<()>;
 }
 
 /// A read-only adapter: `EdgeCurveOnClassify` and `Point3DClassify` run on a copy of
@@ -2902,6 +2968,13 @@ impl<O: ClassObject, G: ClassGeometry<O>> FilletAccess<O> for ReadOnly<'_, G> {
         // 0 hits in the green difftest sweep show none met this; Mutable and the B-rep
         // impls resolve it.
         Err(SolidError::unported("SmEdge::SetCurve", "topology.edge"))
+    }
+    fn cover_edge_ends(&mut self, _k: &Kernel, _handle: O) -> Result<()> {
+        // reached only after `set_edge_curve`, which defers on this view first
+        Err(SolidError::unported(
+            "SmVertex::SetTolerance",
+            "topology.vertex",
+        ))
     }
 }
 
@@ -3251,6 +3324,18 @@ impl<O: ClassObject, G: ClassGeometryMut<O>> FilletAccess<O> for Mutable<'_, G> 
     }
     fn set_edge_curve(&mut self, edge: O, curve: Curve) -> Result<()> {
         self.0.set_filleting_edge_curve(edge, curve)
+    }
+    fn cover_edge_ends(&mut self, k: &Kernel, handle: O) -> Result<()> {
+        match self.0.topology_entity_mut(handle) {
+            Some((b, EntityRef::Edge(e))) => {
+                let (first, last) = edge::start_end_vertices(b, e)?;
+                for v in [first, last].into_iter().flatten() {
+                    vertex::cover_merged_ends(k, b, v)?;
+                }
+                Ok(())
+            }
+            _ => ReadOnly(&*self.0).cover_edge_ends(k, handle),
+        }
     }
 }
 

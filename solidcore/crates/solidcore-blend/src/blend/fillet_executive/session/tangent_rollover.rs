@@ -272,12 +272,11 @@ impl FilletSession<'_> {
                     continue;
                 }
                 // Identify the grid by the support topology even when a
-                // small round has yet to roll past the triangular face.
-                let [_, interior @ .., _] = path.as_slice() else {
-                    continue;
-                };
+                // small round has yet to roll past the triangular face. A
+                // round at an open end of the chain can border one too: its
+                // Join moves only at the end it shares.
                 let mut grid = false;
-                for &(_, input) in interior {
+                for &(_, input) in &path {
                     if borders_grid(k, self.objects.target, input)? {
                         grid = true;
                         break;
@@ -1386,6 +1385,22 @@ fn refine_grid(k: &Kernel, target: &mut Brep, grid: VertexId, shared: bool) -> R
     Ok(())
 }
 
+struct GridContact {
+    distance: f64,
+    slope: f64,
+    speed: f64,
+    tangent: Vec3,
+}
+
+impl GridContact {
+    /// Where, to first order, the ball's contact meets this seam's smooth curve through the
+    /// grid: `distance / speed` from it, ahead along `tangent` where the distance falls that
+    /// way, else behind the grid on the edge the seam continues. Only for a positive `speed`.
+    fn on_seam(&self) -> Vec3 {
+        self.tangent * (-self.distance * self.slope.signum() / self.speed)
+    }
+}
+
 /// The last sample on a short rail can miss the part on the original
 /// support just before a four-edge crossing. Check which side owns the
 /// Join at the grid itself. Place the ball there on the original support
@@ -1401,7 +1416,7 @@ fn grid_contact(
     rail: usize,
     grid: VertexId,
     continuation: EdgeId,
-) -> Result<Option<(f64, f64, f64)>> {
+) -> Result<Option<GridContact>> {
     let Some(curve) = edge::evaluation_curve(target, continuation)? else {
         return Ok(None);
     };
@@ -1421,6 +1436,42 @@ fn grid_contact(
     let Some(tangent) = crate::geom::certified::unit(*derivative * sense) else {
         return Ok(None);
     };
+    let point = crate::topology::vertex::point(target, grid)?;
+    let Some((d, base_normal, normal)) = offset_gap(k, target, inputs, rail, point)? else {
+        return Ok(None);
+    };
+    // Estimate the travel of the contact on the seam, not the
+    // travel of the ball centre. In the seam direction the speed
+    // of the offset is scaled by 1 - offset * normal curvature.
+    let second = values
+        .get(2)
+        .ok_or_else(|| defect("the continuation returned no second derivative", SM_ERR))?;
+    let curvature = second.dot(base_normal) / derivative.length_squared();
+    let offset = *inputs
+        .offsets
+        .get(rail)
+        .ok_or_else(|| defect(SOLVER_OFFSETS, SM_ERR_NULL_POINTER))?;
+    let speed = (1. - offset * curvature).abs();
+    let slope = tangent.dot(normal);
+    Ok(Some(GridContact {
+        distance: d,
+        slope,
+        speed: speed * slope.abs(),
+        tangent,
+    }))
+}
+
+/// The ball placed on `rail`'s support at `point`: its centre's signed
+/// distance from the other side's offset, with the support's normal there
+/// and the other offset's. Zero where the ball touches both supports, so
+/// along a seam its root is the contact.
+fn offset_gap(
+    k: &Kernel,
+    target: &Brep,
+    inputs: &Inputs,
+    rail: usize,
+    point: Point3,
+) -> Result<Option<(f64, Vec3, Vec3)>> {
     let project = |side: usize, p: Point3| -> Result<Option<(Point3, Vec3)>> {
         let (Some(&face), Some(&offset)) = (inputs.faces.get(side), inputs.offsets.get(side))
         else {
@@ -1438,28 +1489,63 @@ fn grid_contact(
         let base = surface.evaluate_point(k, foot.result_uv)?;
         Ok(Some((base + normal * offset, normal)))
     };
-    let point = crate::topology::vertex::point(target, grid)?;
     let Some((centre, base_normal)) = project(rail, point)? else {
         return Ok(None);
     };
     let Some((opposite, normal)) = project(1 - rail, centre)? else {
         return Ok(None);
     };
-    // Estimate the travel of the contact on the seam, not the
-    // travel of the ball centre. In the seam direction the speed
-    // of the offset is scaled by 1 - offset * normal curvature.
-    let second = values
-        .get(2)
-        .ok_or_else(|| defect("the continuation returned no second derivative", SM_ERR))?;
-    let curvature = second.dot(base_normal) / derivative.length_squared();
-    let offset = *inputs
-        .offsets
-        .get(rail)
-        .ok_or_else(|| defect(SOLVER_OFFSETS, SM_ERR_NULL_POINTER))?;
-    let speed = (1. - offset * curvature).abs();
-    let slope = tangent.dot(normal);
-    let d = (centre - opposite).dot(normal);
-    Ok(Some((d, slope, speed * slope.abs())))
+    Ok(Some(((centre - opposite).dot(normal), base_normal, normal)))
+}
+
+/// Whether the contact on `seam`, an edge at `grid`, lies within `radius`
+/// of the grid: the offset gap, `distance` at the grid, changes sign by
+/// the seam's point that far from it. This brackets the actual contact on
+/// the actual seam, where [`grid_contact`]'s travel holds to first order.
+fn contact_within(
+    k: &Kernel,
+    target: &Brep,
+    inputs: &Inputs,
+    rail: usize,
+    (grid, distance): (VertexId, f64),
+    seam: EdgeId,
+    radius: f64,
+) -> Result<bool> {
+    let Some(curve) = edge::evaluation_curve(target, seam)? else {
+        return Ok(false);
+    };
+    let ivl = edge::interval(target, seam)?;
+    let (from, to) = match edge::start_end_vertices(target, seam)? {
+        (Some(a), _) if a == grid => (ivl.min(), ivl.max()),
+        (_, Some(b)) if b == grid => (ivl.max(), ivl.min()),
+        _ => return Ok(false),
+    };
+    let corner = crate::topology::vertex::point(target, grid)?;
+    // Step by the parameter speed at the grid, then scale the step by the
+    // chord it gave: the point `radius` from the corner, or the seam's far
+    // end where it is shorter.
+    let along = if from < to { 1. } else { -1. };
+    let bounded = |t: f64| t.max(ivl.min()).min(ivl.max());
+    let values = curve.evaluate(k, from, 1, from > to, false)?;
+    let Some(rate) = values
+        .get(1)
+        .map(|d| d.length())
+        .filter(|r| r.is_finite() && *r > 0.)
+    else {
+        return Ok(false);
+    };
+    let mut t = bounded(from + along * radius / rate);
+    let chord = curve.evaluate_point(k, t)?.distance(corner);
+    if chord.is_finite() && chord > 0. {
+        t = bounded(from + (t - from) * radius / chord);
+    }
+    let Some((gap, ..)) = offset_gap(k, target, inputs, rail, curve.evaluate_point(k, t)?)? else {
+        return Ok(false);
+    };
+    if !gap.is_finite() {
+        return Err(defect("non-finite offset at a tangent grid", SM_ERR));
+    }
+    Ok(gap * distance <= 0.)
 }
 
 /// A short round can lose its triangular support entirely. Its side edge
@@ -1468,9 +1554,12 @@ fn grid_contact(
 /// continuation of the side edge. The original end section then belongs
 /// to the adjacent round, not to this one.
 ///
-/// Only propose the change when the original rail was wholly off, both
-/// ends are joined and the new face carries a connected span through
-/// the middle from the retained end. The new end must solve on the continuation.
+/// Only propose the change when the original rail was wholly off, the
+/// end where the Join moves is joined to that adjacent round and the new
+/// face carries a connected span through the middle from the retained end.
+/// The retained end keeps its own corner: a Join, or an open end where the
+/// round meets its end face (a floor round can take a pocket's whole wall).
+/// The new end must solve on the continuation.
 /// As for every sampled proposal,
 /// the complete trimmed rail is checked by `rolled_rails_on_their_faces`.
 fn grid_rollover(
@@ -1485,11 +1574,9 @@ fn grid_rollover(
     let (Some(a), Some(b)) = edge::start_end_vertices(target, inputs.edge)? else {
         return Ok(None);
     };
-    if a == b
-        || [a, b]
-            .iter()
-            .any(|v| ends.iter().filter(|pair| pair.contains(v)).count() != 2)
-    {
+    // the rounds whose edge ends at `v`, this one among them
+    let rounds_at = |v: &VertexId| ends.iter().filter(|pair| pair.contains(v)).count();
+    if a == b || [a, b].iter().any(|v| !matches!(rounds_at(v), 1 | 2)) {
         return Ok(None);
     }
     for (rail, (&face, candidates)) in inputs.faces.iter().zip(&sides.candidates).enumerate() {
@@ -1518,6 +1605,12 @@ fn grid_rollover(
             {
                 continue;
             }
+            // The Join moves at the end away from the rolled-over seam, where the adjacent
+            // round takes over the original end section.
+            let (at, far) = if [u, v].contains(&a) { (b, a) } else { (a, b) };
+            if rounds_at(&at) != 2 {
+                continue;
+            }
             let Some(from) = edge::edgeuse_of_face(target, other.edge, Some(face))? else {
                 continue;
             };
@@ -1538,51 +1631,73 @@ fn grid_rollover(
             let Some(next) = eu1::edge(target, to)? else {
                 continue;
             };
-            let Some((distance, slope, speed)) = grid_contact(k, target, inputs, rail, grid, next)?
-            else {
+            let Some(ahead) = grid_contact(k, target, inputs, rail, grid, next)? else {
                 continue;
             };
+            let (distance, slope) = (ahead.distance, ahead.slope);
             if !distance.is_finite() || !slope.is_finite() {
                 return Err(defect("non-finite offset at a tangent grid", SM_ERR));
             }
-            // The outgoing corner has two seams. The incoming
-            // seam r.edge is tangent to the second of them, but
-            // can be straight where its continuation is curved.
-            let Some(corner_face) = eu1::face(target, beyond)? else {
-                continue;
-            };
-            let corner_edges = crate::topology::vertex::edges(target, grid, Some(corner_face))?;
-            let [first, second] = corner_edges.as_slice() else {
-                continue;
-            };
-            let exit = if *first == next {
-                *second
-            } else if *second == next {
-                *first
+            // Where the distance falls behind the grid both contacts lie on
+            // the surviving triangle: on the incoming seam that `next`
+            // continues, and on r.edge. Ahead of it the crossing lies on
+            // the other seam of the new face, tangent to r.edge but with
+            // its own curvature.
+            let behind = distance * slope >= 0.;
+            let crossing = if behind {
+                None
             } else {
-                continue;
-            };
-            let Some((_, across, across_speed)) =
-                grid_contact(k, target, inputs, rail, grid, exit)?
-            else {
-                continue;
+                let Some(corner_face) = eu1::face(target, beyond)? else {
+                    continue;
+                };
+                let corner_edges = crate::topology::vertex::edges(target, grid, Some(corner_face))?;
+                let [first, second] = corner_edges.as_slice() else {
+                    continue;
+                };
+                let exit = if *first == next {
+                    *second
+                } else if *second == next {
+                    *first
+                } else {
+                    continue;
+                };
+                let Some(crossing) = grid_contact(k, target, inputs, rail, grid, exit)? else {
+                    continue;
+                };
+                if !ahead.speed.is_finite() || !crossing.speed.is_finite() {
+                    return Err(defect("non-finite travel at a tangent grid", SM_ERR));
+                }
+                Some(crossing)
             };
             let near =
                 distance.abs() <= solver.base().approx_tol_3d + edge::tolerance(target, r.edge)?;
-            let (at, far) = if [u, v].contains(&a) { (b, a) } else { (a, b) };
-            if !speed.is_finite() || !across_speed.is_finite() {
-                return Err(defect("non-finite travel at a tangent grid", SM_ERR));
-            }
-            // Never share if the second contact is already beyond
-            // the combined query zones of the grid and the seam at
-            // part precision. The incoming vertex can still carry a
-            // much wider fit from an earlier round.
+            // The old vertex may carry a wider fit. Compare the contacts
+            // with the zones of the grid and a seam at part precision.
+            // As for the individual travel estimates, the subsequent rail
+            // solve must prove the split.
+            let reach = 2. * target.tolerance();
+            let zone = crate::topology::vertex::tolerance(target, grid)?;
             let shared = distance.abs() <= EFF_ZERO
                 || (distance.abs() <= target.tolerance()
-                    && distance.abs() <= 2. * target.tolerance() * speed.min(across_speed)
-                    && distance.abs()
-                        <= crate::topology::vertex::tolerance(target, grid)?
-                            * slope.abs().min(across.abs()));
+                    && match &crossing {
+                        // Behind the grid the vertex survives beside the
+                        // rail, so each contact is measured against it, on
+                        // its own seam and by where the gap changes sign.
+                        None => {
+                            let radius = reach.min(zone);
+                            let at = (grid, distance);
+                            contact_within(k, target, inputs, rail, at, other.edge, radius)?
+                                && contact_within(k, target, inputs, rail, at, r.edge, radius)?
+                        }
+                        // Ahead of it the round cuts the vertex off. Even
+                        // when both contacts are near it their own zones can
+                        // be disjoint, so measure them against each other.
+                        Some(crossing) => {
+                            distance.abs() <= reach * ahead.speed.min(crossing.speed)
+                                && distance.abs() <= zone * slope.abs().min(crossing.slope.abs())
+                                && ahead.on_seam().distance(crossing.on_seam()) <= reach
+                        }
+                    });
             let end = GridEnd {
                 grid,
                 at,
@@ -1594,7 +1709,7 @@ fn grid_rollover(
                 // On either side of the crossing the rail and seam can be
                 // closer than their combined fit. Resolve the short section
                 // at the part tolerance before tracing the joined rounds.
-                if distance * slope >= 0. {
+                if behind {
                     grids.push(end);
                     continue;
                 }

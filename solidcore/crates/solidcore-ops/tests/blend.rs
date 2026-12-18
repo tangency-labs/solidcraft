@@ -29244,36 +29244,60 @@ fn round_slot_from(
     select: impl FnOnce(&Body, &mut Vec<usize>),
     make_box: impl Fn([f64; 3], [f64; 3]) -> solidcore_ops::Result<Body>,
 ) -> Body {
+    round_slot_placed(floor, nose_radius, r, 11., (1., [0.; 3]), select, make_box)
+}
+
+/// The slot of [`round_slot_from`] in stock `height` high, its sizes multiplied by `scale`
+/// and moved by `at` (every argument is given unscaled).
+fn round_slot_placed(
+    floor: f64,
+    nose_radius: f64,
+    r: f64,
+    height: f64,
+    (scale, at): (f64, [f64; 3]),
+    select: impl FnOnce(&Body, &mut Vec<usize>),
+    make_box: impl Fn([f64; 3], [f64; 3]) -> solidcore_ops::Result<Body>,
+) -> Body {
     use solidcore_ops::{boolean::boolean, BooleanOp};
-    let block = make_box([-20., 10., 0.], [40., 20., 11.]).unwrap();
-    let pocket = make_box([-21., 9., 5.], [42., 16., 12.]).unwrap();
+    let p = |[x, y, z]: [f64; 3]| [at[0] + scale * x, at[1] + scale * y, at[2] + scale * z];
+    let size = |extent: [f64; 3]| extent.map(|s| scale * s);
+    let block = make_box(p([-20., 10., 0.]), size([40., 20., height])).unwrap();
+    let pocket = make_box(p([-21., 9., 5.]), size([42., 16., 12.])).unwrap();
     let body = boolean(block, pocket, BooleanOp::Subtract)
         .unwrap()
         .unwrap();
-    let e = edge_at(&body, [0., 25., 5.]);
-    blend(&body, Blend::Round, &[e], &[floor], &[], Corners::Filled).unwrap();
-    let tool = make_box(
-        [-nose_radius, 17., 5.],
-        [2. * nose_radius, 8. + nose_radius, 16.],
-    )
-    .unwrap();
-    let nose = [-nose_radius, nose_radius].map(|x| edge_at(&tool, [x, 25. + nose_radius, 12.]));
+    let e = edge_at(&body, p([0., 25., 5.]));
     blend(
-        &tool,
+        &body,
         Blend::Round,
-        &nose,
-        &[nose_radius],
+        &[e],
+        &[scale * floor],
         &[],
         Corners::Filled,
     )
     .unwrap();
-    let bottom = edge_at(&tool, [nose_radius, 20., 5.]);
+    let tool = make_box(
+        p([-nose_radius, 17., 5.]),
+        size([2. * nose_radius, 8. + nose_radius, 16.]),
+    )
+    .unwrap();
+    let nose = [-nose_radius, nose_radius].map(|x| edge_at(&tool, p([x, 25. + nose_radius, 12.])));
+    blend(
+        &tool,
+        Blend::Round,
+        &nose,
+        &[scale * nose_radius],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let bottom = edge_at(&tool, p([nose_radius, 20., 5.]));
     let chain = tangent_chain(&tool, None, &[bottom], &[], PI / 360.).unwrap();
     blend(
         &tool,
         Blend::Round,
         &chain.members,
-        &[nose_radius],
+        &[scale * nose_radius],
         &[],
         Corners::Filled,
     )
@@ -29283,15 +29307,27 @@ fn round_slot_from(
     // of both picks. Intersect that plane with the floor cylinder.
     let rise = 0.2 * nose_radius;
     let y = 25. - floor + (floor.powi(2) - (floor - rise).powi(2)).sqrt();
-    let picks = [-0.6 * nose_radius, 0.6 * nose_radius].map(|x| edge_at(&cut, [x, y, 5. + rise]));
+    let picks =
+        [-0.6 * nose_radius, 0.6 * nose_radius].map(|x| edge_at(&cut, p([x, y, 5. + rise])));
     let mut edges = tangent_chain(&cut, None, &picks, &[], PI / 360.)
         .unwrap()
         .members;
     // When the two radii coincide, the two short intervening edges
-    // collapse at the grid vertices.
-    assert_eq!(edges.len(), if floor == nose_radius { 4 } else { 6 });
+    // collapse at the grid vertices. When the floor consumes the
+    // whole wall, the two straight runs above the floor disappear.
+    let upright = usize::from(5. + floor < height);
+    let transition = usize::from(floor != nose_radius);
+    assert_eq!(edges.len(), 2 * (1 + upright + transition));
     select(&cut, &mut edges);
-    let made = blend(&cut, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
+    let made = blend(
+        &cut,
+        Blend::Round,
+        &edges,
+        &[scale * r],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
     assert_eq!(made.dropped, vec![false; edges.len()]);
     assert!(cut.check(CheckLevel::All).unwrap().is_valid());
     cut
@@ -29457,7 +29493,9 @@ fn a_tangent_grid_join_on_a_continuous_floor() {
 fn a_tangent_grid_join_with_a_short_boundary_span() {
     all_fixes();
     let crossing = 5_f64.hypot(0.5) - 5.;
-    for past in [20e-6, 21e-6, 22e-6] {
+    // At 23 nm the solved crossing falls just short of an
+    // interior spline knot. That knot cannot replace a seam.
+    for past in [20e-6, 21e-6, 22e-6, 23e-6, 24e-6] {
         check_slot_rail_contacts(5., 4.5, crossing + past);
     }
 }
@@ -29468,7 +29506,8 @@ fn a_tangent_grid_join_with_a_short_boundary_span() {
 fn a_tangent_grid_join_crosses_the_vertex_zone_between_distinct_contacts() {
     all_fixes();
     for (floor, nose, past) in [
-        (5_f64, 3_f64, 11e-6),
+        (5_f64, 3_f64, 8e-6),
+        (5., 3., 11e-6),
         (5., 3., 9e-6),
         (3., 2., 7e-6),
         (3., 2., 10.5e-6),
@@ -29506,6 +29545,36 @@ fn a_tangent_grid_round_clears_the_far_half_of_a_split_wall() {
         let first = finish(edges);
         edges.reverse();
         assert_same_slot_trims(r, first, finish(edges));
+    }
+}
+
+/// Leave 0.05 of straight wall. The two contacts lie about 5 nm
+/// and 100 nm from the grid at unit scale. The rail runs inside
+/// the seam's zone. Changing the coordinate frame can change the
+/// classifier's labels but must preserve the solved crossing.
+#[test]
+fn a_tangent_grid_join_crossing_inside_the_seam_zone_rolls_on_both_sides() {
+    all_fixes();
+    let (floor, nose) = (6_f64, 5.7_f64);
+    let r = floor.hypot(floor - nose) - floor + 5e-6;
+    for (scale, at) in [
+        (1., [0.; 3]),
+        (1., [350., -200., 110.]),
+        (0.5, [0.; 3]),
+        (2., [0.; 3]),
+    ] {
+        let slot = |select: fn(&Body, &mut Vec<usize>)| {
+            round_slot_placed(floor, nose, r, 11.05, (scale, at), select, make_box)
+        };
+        let cut = slot(|_, _| {});
+        assert_rail_contacts(&cut, scale * floor, scale * nose, scale * r, |x, dy, dz| {
+            Vec3::new(
+                at[0] + x,
+                at[1] + scale * 25. + dy,
+                at[2] + scale * (5. + nose) + dz,
+            )
+        });
+        assert_same_slot_trims(r, cut, slot(|_, edges| edges.reverse()));
     }
 }
 
@@ -29571,6 +29640,160 @@ fn assert_rail_contacts(
     }
     let (read, _) = Body::from_record(&record, true).unwrap();
     assert!(read.check(CheckLevel::All).unwrap().is_valid());
+}
+
+/// On the plane side of the crossing the corner stays. The near
+/// end of the rail can share its vertex, but projecting that corner
+/// onto the rail clips the span before it reaches the next patch.
+#[test]
+fn a_tangent_grid_round_keeps_the_whole_rail_at_a_shared_vertex() {
+    all_fixes();
+    let transition = 5_f64.hypot(1.) - 5.;
+    for (f, n, r, shared) in [
+        (5_f64, 4_f64, 0.099, false),
+        (4., 3.8, 4_f64.hypot(0.2) - 4. - 1e-6, true),
+        // A grazing pass can hide the exit in a grid vertex
+        // touch. The actual exit is outside the combined zone.
+        (5., 4., transition - 3.99e-6, true),
+        (5., 4., transition - 3.94e-6, true),
+        // At this radius the tangent estimate puts the exit just
+        // inside the zone but the seam still clears it.
+        (5., 4., transition - 3.92230e-6, true),
+        // The near contact clears the corner, but its rail passes
+        // inside the vertex zone. All the meeting rails must agree.
+        (5., 4., transition - 9.95e-6, true),
+        (5., 4., transition - 10.2e-6, false),
+    ] {
+        let d = f - n;
+        let y = ((f + r).powi(2) - d * d).sqrt() - f;
+        let z = d - ((f + r).powi(2) - f * f).sqrt();
+        let finish = |reverse| {
+            let cut = round_slot_at(f, n, r, |_, edges| {
+                if reverse {
+                    edges.reverse();
+                }
+            });
+            let (record, order) = cut.to_record().unwrap();
+            let ends = cut.edge_samples(&order, &[0., 1.]).unwrap();
+            for x in [-n, n] {
+                let a = Vec3::new(x, 25. + y, 5. + n);
+                let b = Vec3::new(x, 25., 5. + n + z);
+                let spans = |u: [f64; 3], v: [f64; 3]| {
+                    Vec3::from(u).distance(a) < 1e-8 && Vec3::from(v).distance(b) < 1e-8
+                };
+                assert!(
+                    ends.iter().any(
+                        |pair| matches!(pair.as_slice(), [u, v] if spans(*u, *v) || spans(*v, *u))
+                    ),
+                    "{r}: {a:?} to {b:?}"
+                );
+                let vertices_at = |p| {
+                    record
+                        .vertices
+                        .iter()
+                        .filter(|v| Vec3::from(v.point).distance(p) < 1e-8)
+                        .count()
+                };
+                assert_eq!(vertices_at(Vec3::new(x, 25., 5. + n)), 1, "{r}");
+                assert_eq!(vertices_at(a), usize::from(!shared), "{r}: {a:?}");
+                assert_eq!(vertices_at(b), 1, "{r}: {b:?}");
+            }
+            let (read, _) = Body::from_record(&record, true).unwrap();
+            assert!(read.check(CheckLevel::All).unwrap().is_valid());
+            cut
+        };
+        assert_same_slot_trims(r, finish(false), finish(true));
+    }
+}
+
+/// Before the crossing, a retained corner and the exit can still
+/// share one vertex. The opposite contacts on the floor are inside
+/// their combined zones too. Splitting just one rail breaks the shell.
+#[test]
+fn a_tangent_grid_round_shares_the_exit_inside_the_retained_corner() {
+    all_fixes();
+    for delta in [3.85e-6, 3.92228e-6] {
+        let r = 5_f64.hypot(1.) - 5. - delta;
+        let finish = |reverse| {
+            let body = round_slot_at(5., 4., r, |_, edges| {
+                if reverse {
+                    edges.reverse();
+                }
+            });
+            let (record, _) = body.to_record().unwrap();
+            for x in [-4., 4.] {
+                let at = Vec3::new(x, 25., 9.);
+                let mut near = record
+                    .vertices
+                    .iter()
+                    .map(|v| Vec3::from(v.point).distance(at))
+                    .filter(|&d| d < 2e-5);
+                assert!(near.next().is_some_and(|d| d < 1e-8));
+                assert!(near.next().is_none());
+            }
+            let (read, _) = Body::from_record(&record, true).unwrap();
+            assert!(read.check(CheckLevel::All).unwrap().is_valid());
+            body
+        };
+        assert_same_slot_trims(r, finish(false), finish(true));
+    }
+}
+
+/// Both contacts are within two part zones of the old vertex, but
+/// the distance *between* them exceeds two zones. They cannot share.
+#[test]
+fn a_tangent_grid_round_keeps_disjoint_contacts_near_the_grid() {
+    all_fixes();
+    let (floor, nose) = (6_f64, 5.7_f64);
+    let r = floor.hypot(floor - nose) - floor + 2e-6;
+    let body = round_slot_placed(floor, nose, r, 11., (0.5, [0.; 3]), |_, _| {}, make_box);
+    assert_rail_contacts(&body, floor / 2., nose / 2., r / 2., |x, dy, dz| {
+        Vec3::new(x, 12.5 + dy, (5. + nose) / 2. + dz)
+    });
+}
+
+/// The floor reaches the lip. Each short transition has a Join at
+/// the grid and a free end at the lip. At the latter the rail leaves
+/// the planar side for the nose and must end on the nose/lip edge.
+#[test]
+fn a_tangent_grid_round_ends_on_the_rolled_rim() {
+    all_fixes();
+    let (floor, nose) = (6_f64, 5.7);
+    let r = floor.hypot(floor - nose) - floor + 0.000005;
+    let finish = |reverse| {
+        let body = round_slot_at(floor, nose, r, |_, edges| {
+            assert_eq!(edges.len(), 4);
+            if reverse {
+                edges.reverse();
+            }
+        });
+        assert_rail_contacts(&body, floor, nose, r, |x, dy, dz| {
+            Vec3::new(x, 25. + dy, 5. + nose + dz)
+        });
+        // At the lip the rolling centre is r from the floor and
+        // nose + r from the axis of the upright cylinder.
+        let (record, _) = body.to_record().unwrap();
+        let scale = nose / (nose + r);
+        let x = ((nose + r).powi(2) - r * r).sqrt();
+        for x in [-x, x] {
+            for p in [
+                Vec3::new(x, 25., 11.),
+                Vec3::new(x * scale, 25. + r * scale, 11.),
+            ] {
+                assert_eq!(
+                    record
+                        .vertices
+                        .iter()
+                        .filter(|v| Vec3::from(v.point).distance(p) < 1e-8)
+                        .count(),
+                    1,
+                    "missing or doubled rim contact at {p:?}"
+                );
+            }
+        }
+        body
+    };
+    assert_same_slot_trims(r, finish(false), finish(true));
 }
 
 /// At equal support radii each side of the slot has one five-edge
