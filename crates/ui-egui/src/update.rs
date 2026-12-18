@@ -522,6 +522,53 @@ pub struct Release {
     pub assets: Vec<Asset>,
     /// Answered by the organization's update feed (policy `UpdateFeedUrl`), not by GitHub.
     pub from_feed: bool,
+    /// The notes in the interface language, from the release's `release-notes.<lang>.md` asset
+    /// (#7575). None when the release has no such asset for the language the check ran in.
+    pub translated_notes: Option<TranslatedNotes>,
+}
+
+/// Release notes in one interface language.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TranslatedNotes {
+    /// The interface language the notes were fetched for (a catalog id such as `pt-BR`).
+    pub language: String,
+    /// The notes (Markdown).
+    pub notes: String,
+}
+
+/// English needs no translated notes: the release's own notes are English.
+fn is_english(language: &str) -> bool {
+    language == "en" || language.starts_with("en-")
+}
+
+/// The release assets that may hold the notes in `language`, most specific first: `pt-BR` looks
+/// for `release-notes.pt-BR.md`, then `release-notes.pt.md`. English, and anything that isn't a
+/// language tag, looks for none.
+pub fn translated_notes_assets(language: &str) -> Vec<String> {
+    let tag = !language.is_empty()
+        && language.len() <= 35
+        && language.split('-').all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric()));
+    if !tag || is_english(language) {
+        return Vec::new();
+    }
+    let mut names = vec![format!("release-notes.{language}.md")];
+    if let Some((base, _)) = language.split_once('-') {
+        names.push(format!("release-notes.{base}.md"));
+    }
+    names
+}
+
+/// Cut notes longer than [`MAX_NOTES`] at a character boundary and mark the cut.
+fn bound_notes(mut notes: String) -> String {
+    if notes.len() > MAX_NOTES {
+        let mut cut = MAX_NOTES;
+        while !notes.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        notes.truncate(cut);
+        notes.push_str("\n\n…");
+    }
+    notes
 }
 
 impl Release {
@@ -557,15 +604,7 @@ impl Release {
         if parse_version(&tag).is_none() {
             return Err(FetchError::Failed(format!("the latest release's tag `{}` isn't a version", tag.chars().take(40).collect::<String>())));
         }
-        let mut notes = s("body");
-        if notes.len() > MAX_NOTES {
-            let mut cut = MAX_NOTES;
-            while !notes.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            notes.truncate(cut);
-            notes.push_str("\n\n…");
-        }
+        let notes = bound_notes(s("body"));
         let page = Some(s("html_url")).filter(|u| ours(u)).unwrap_or_else(|| RELEASES_PAGE.to_string());
         let assets = v
             .get("assets")
@@ -586,7 +625,37 @@ impl Release {
             page,
             assets,
             from_feed: false,
+            translated_notes: None,
         })
+    }
+
+    /// Fetch the notes in `language` when the release lists an asset for it
+    /// ([`translated_notes_assets`]). English, and a release without such an asset, ask nothing
+    /// more. A failed or unusable download leaves the English notes: the check itself succeeded.
+    pub fn fetch_translated_notes(&mut self, language: &str, get: &HttpGet) {
+        let names = translated_notes_assets(language);
+        let Some(asset) = names.iter().find_map(|name| self.assets.iter().find(|a| &a.name == name)) else { return };
+        if asset.size > MAX_RELEASE_BYTES as u64 {
+            log::info!("update check: {} is too large; the notes stay in English", asset.name);
+            return;
+        }
+        let notes = get(&asset.url).map_err(|e| e.to_string()).and_then(|bytes| String::from_utf8(bytes).map_err(|e| e.to_string()));
+        match notes {
+            Ok(notes) if !notes.trim().is_empty() => {
+                self.translated_notes = Some(TranslatedNotes { language: language.to_string(), notes: bound_notes(notes) })
+            }
+            Ok(_) => log::info!("update check: {} is empty; the notes stay in English", asset.name),
+            Err(e) => log::info!("update check: {} failed ({e}); the notes stay in English", asset.name),
+        }
+    }
+
+    /// The notes to show in `language`, and whether to say that they are English only: the
+    /// translated notes when they were fetched for `language`, else the release's own notes.
+    pub fn notes_in(&self, language: &str) -> (&str, bool) {
+        match &self.translated_notes {
+            Some(t) if t.language == language => (&t.notes, false),
+            _ => (&self.notes, !is_english(language) && !self.notes.trim().is_empty()),
+        }
     }
 
     /// The version without the `v`.
@@ -864,7 +933,15 @@ fn start(app: &mut SolveApp, ctx: &egui::Context, manual: bool) {
     let feed = app.updater.feed.clone();
     let http = app.services.http_get.clone();
     let feed_url = app.policy.update_feed_url().map(str::to_string);
-    let fetch = move || fetch_latest(feed.as_deref(), http.as_ref(), feed_url.as_deref());
+    // The worker has no language scope: carry the interface language to it.
+    let language = solidcraft_ui_text::effective_language(&app.preferences.language);
+    let fetch = move || -> Result<Release, FetchError> {
+        let mut release = fetch_latest(feed.as_deref(), http.as_ref(), feed_url.as_deref())?;
+        if let Some(get) = &http {
+            release.fetch_translated_notes(language, get);
+        }
+        Ok(release)
+    };
     #[cfg(not(target_arch = "wasm32"))]
     {
         let ctx = ctx.clone();
@@ -1117,6 +1194,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let managed = app.updater.managed_by().map(str::to_string);
     let arch = std::env::consts::ARCH;
     let t = Tokens::get();
+    let language = solidcraft_ui_text::effective_language(&app.preferences.language);
     let one_click = install.is_some() && !matches!(app.updater.installed, Some(Err(_)));
     let downloading = app.updater.job.is_some();
     let state = match &app.updater.installed {
@@ -1149,13 +1227,17 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         ui_kit::Window::new(id, "update", tr!("update.title")).cards(1.7).actions(ok, cancel, apply).wrap_actions().show(ctx, true, |ui| {
             ui_kit::text(ui, &tr!("update.available", version = release.version()), ui_kit::Text::Report("available", false));
             ui_kit::text(ui, &tr!("update.you_have", version = current_version()), ui_kit::Text::Note("have"));
+            let (notes, english_only) = release.notes_in(language);
+            if english_only {
+                ui_kit::text(ui, tr!("update.notes_english_only"), ui_kit::Text::Note("notes_english_only"));
+            }
             ui_kit::list_frame(ui, "release_notes", |ui| {
                 ui.set_width(ui.available_width());
                 egui::ScrollArea::vertical().max_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
-                    if release.notes.trim().is_empty() {
+                    if notes.trim().is_empty() {
                         ui_kit::text(ui, tr!("update.no_notes"), ui_kit::Text::Note("no_notes"));
                     } else {
-                        markdown(ui, &release.notes, &t);
+                        markdown(ui, notes, &t);
                     }
                 });
             });
