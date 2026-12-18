@@ -10,13 +10,14 @@ fn a_chamfer_refused_for_room_is_worded_as_a_chamfer() {
         for why in
             [RoomReason::BallDoesNotFit, RoomReason::BallsFold, RoomReason::OffsetCollapses, RoomReason::FaceConsumed, RoomReason::RailLeavesFace]
         {
-            let text = Error::TooLarge { size: 2.5, kind, at, face: None, why: Some(why), builds: false }.to_string();
+            let text = Error::TooLarge { size: 2.5, kind, at, face: None, why: Some(why), builds: false, below: None }.to_string();
             assert!(!text.contains("ball") && !text.contains("roll"), "{kind:?} {why:?}: {text}");
             assert!(text.contains("chamfer") || text.contains("offset"), "{kind:?} {why:?}: {text}");
         }
     }
     let round =
-        Error::TooLarge { size: 2.5, kind: FitKind::Radius, at, face: None, why: Some(RoomReason::BallDoesNotFit), builds: false }.to_string();
+        Error::TooLarge { size: 2.5, kind: FitKind::Radius, at, face: None, why: Some(RoomReason::BallDoesNotFit), builds: false, below: None }
+            .to_string();
     assert!(round.contains("the rolling ball does not fit a face it rolls on"), "{round}");
 }
 
@@ -30,6 +31,7 @@ fn a_sized_blend_refusal_names_the_limiting_face() {
         face: Some([5.0, 0.5, 10.0]),
         why: Some(RoomReason::BandsOverlap),
         builds: false,
+        below: None,
     };
     let text = e.to_string();
     assert!(text.contains("the edge at (5.000, 0.000, 10.000)"), "{text}");
@@ -134,7 +136,7 @@ fn in_own_process(test: &str, f: impl FnOnce()) {
 }
 
 /// Entry points that ask no kernel, so have nothing to say here.
-const NO_KERNEL: [&str; 17] = [
+const NO_KERNEL: [&str; 21] = [
     "inertia_tensor",
     "is_valid",
     "failed_tests",
@@ -152,6 +154,13 @@ const NO_KERNEL: [&str; 17] = [
     "hold_a_kernel",
     "start",
     "write_kernel_profiles",
+    // a thread's blend overflow (#30466): a setting the next blend reads, no kernel call
+    "overflow_scope",
+    "overflow",
+    // whether a blend since the scope kept edges: a thread-local count, no kernel call
+    "kept_edges",
+    // the body told checked for the next blend of it (its stamp read under its lock), no kernel call
+    "with_input_checked",
 ];
 
 const ANSWERING: &[&str] = &[
@@ -214,6 +223,7 @@ const ANSWERING: &[&str] = &[
     "split_sheet",
     "untrim_face",
     "extend_sheet",
+    "extend_distances_at_corners",
     "face_points",
     "trim_by_dropped_curves",
     "stitch",
@@ -400,6 +410,9 @@ fn every_entry_point_answers() {
     says("split_sheet", a.split_sheet(&sheet));
     says("untrim_face", sheet.untrim_face(p(5.0, 5.0, 5.0), 0.1, Holes::All, true, false));
     says("extend_sheet", sheet.extend_sheet(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural));
+    says("extend_distances_at_corners", sheet.extend_distances_at_corners(&[p(5.0, 0.0, 5.0)], 0.1, 1.0, Continuation::Natural));
+    assert!(sheet.extend_distances_at_corners(&[], 0.1, 1.0, Continuation::Natural).is_err());
+    assert!(a.extend_distances_at_corners(&[p(5.0, 10.0, 10.0)], 0.1, f64::NAN, Continuation::Natural).is_err());
     says("face_points", a.face_points());
     says("trim_by_dropped_curves", sheet.trim_by_dropped_curves(std::slice::from_ref(&lines), &[p(5.0, 5.0, 5.0)], 1e-6));
     says("stitch", sheet.stitch(0.1));
@@ -952,7 +965,7 @@ fn every_call_starts_clean_on_any_kernel() {
 /// `#[cfg(test)]` item of another kind, or a `mod name;` declaration, hides no code).
 #[test]
 fn status_sites_only_shrink() {
-    const SITES: &[(&str, usize)] = &[("core/blend.rs", 6), ("core/measure.rs", 1), ("core/ssi.rs", 1), ("core/sweep.rs", 3)];
+    const SITES: &[(&str, usize)] = &[("core/blend.rs", 2), ("core/measure.rs", 1), ("core/ssi.rs", 1), ("core/sweep.rs", 3)];
     /// The lines of `text` outside its top-level inline test modules (rustfmt closes one with a
     /// `}` alone at the start of a line).
     fn code_lines(text: &str) -> Vec<&str> {

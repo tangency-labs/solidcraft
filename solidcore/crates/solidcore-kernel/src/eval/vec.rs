@@ -1,9 +1,9 @@
-//! The vector measures the evaluator works with, on [`Vec3`].
+//! The vector measures the evaluator works with, on [`Vec3`]: the plan evaluator's
+//! (`solidcore_nurbs::plan::vec`), so the kernel's vector and the plain value vector measure
+//! with one implementation.
 
 use crate::math::Vec3;
-
-/// Below this length a vector has no direction ([`VecExt::normalized`]).
-const EPS: f64 = 1e-9;
+use solidcore_nurbs::plan::vec::VecExt as Plain;
 
 /// Lengths, distances and directions of a [`Vec3`], as the evaluator takes them.
 #[allow(clippy::len_without_is_empty)] // a vector's length, not a count
@@ -22,18 +22,21 @@ pub trait VecExt: Sized {
 }
 
 impl VecExt for Vec3 {
+    #[inline]
     fn len2(self) -> f64 {
-        self.dot(self)
+        cad_values::Vec3::from(self).len2()
     }
+    #[inline]
     fn len(self) -> f64 {
-        self.len2().sqrt()
+        cad_values::Vec3::from(self).len()
     }
+    #[inline]
     fn dist(self, o: Vec3) -> f64 {
-        (self - o).len()
+        cad_values::Vec3::from(self).dist(o.into())
     }
+    #[inline]
     fn normalized(self) -> Option<Vec3> {
-        let l = self.len();
-        (l > EPS && l.is_finite()).then(|| self / l)
+        cad_values::Vec3::from(self).normalized().map(Vec3::from)
     }
     fn is_finite(self) -> bool {
         self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
