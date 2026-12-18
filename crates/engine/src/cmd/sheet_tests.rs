@@ -15110,22 +15110,24 @@ fn a_return_flange_on_a_slightly_skewed_upstand_builds_and_unfolds() {
 /// triangular prism below the mitred corner.
 #[test]
 fn outside_edge_flange_on_mitred_flange_far_edge_leaves_one_solid() {
-    let build = |extra: Value| {
+    let build = |rule_extra: Value, extra: Value| {
         let mut s = Session::default();
-        run(
-            &mut s,
-            "sheet.manage_rules",
-            json!({
-                "name": "S25",
-                "thickness": "2.5 mm",
-                "bend_radius": "2.5 mm",
-                "k_factor": 0.44,
-                "gap": "0.2 mm",
-                "corner_relief_shape": "round",
-                "corner_relief": "8 mm",
-                "active": true
-            }),
-        );
+        let mut rule = json!({
+            "name": "S25",
+            "thickness": "2.5 mm",
+            "bend_radius": "2.5 mm",
+            "k_factor": 0.44,
+            "gap": "0.2 mm",
+            "corner_relief_shape": "round",
+            "corner_relief": "8 mm",
+            "active": true
+        });
+        if let (Some(dst), Some(src)) = (rule.as_object_mut(), rule_extra.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        run(&mut s, "sheet.manage_rules", rule);
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
         run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [200, 100]}));
         run(&mut s, "sketch.finish", json!({}));
@@ -15151,13 +15153,28 @@ fn outside_edge_flange_on_mitred_flange_far_edge_leaves_one_solid() {
         s
     };
 
-    for (label, extra) in [("outside", json!({"position": "outside"})), ("inside_offset_5", json!({"position": "inside", "offset": "5 mm"}))] {
-        let mut s = build(extra);
+    for (label, rule_extra, extra, check_loose_centroid) in [
+        ("outside", json!({}), json!({"position": "outside"}), true),
+        ("inside_offset_5", json!({}), json!({"position": "inside", "offset": "5 mm"}), true),
+        ("inside", json!({}), json!({"position": "inside"}), false),
+        ("middle", json!({}), json!({"position": "middle"}), false),
+        ("material_outside", json!({}), json!({"position": "material_outside"}), false),
+        ("outside_zero_relief", json!({"relief_width": "0 mm"}), json!({"position": "outside"}), true),
+        ("outside_tear_relief", json!({"bend_relief_shape": "tear"}), json!({"position": "outside"}), true),
+    ] {
+        let mut s = build(rule_extra, extra);
         let state = s.model.state();
         assert_eq!(state.bodies.len(), 1, "{label}");
         let body = &state.bodies[0].body;
         assert!(body.validity().is_empty(), "{label}: {:?}", body.validity());
         assert_eq!(body.shell_count(), 1, "{label}: expected a single solid, got {} shells", body.shell_count());
+        if check_loose_centroid {
+            // The old loose triangular prism sat at (1.25, -29.6, -34.17) below End's far edge.
+            let pts = json!([[1.25, -29.6, -34.17], [1.25, 50.0, -15.0], [-10.0, 50.0, -33.75]]);
+            let got = run(&mut s, "inspect.classify_points", json!({"body": "Body1", "points": pts}));
+            let classes: Vec<&str> = got["results"].as_array().into_iter().flatten().filter_map(|r| r["class"].as_str()).collect();
+            assert_eq!(classes, ["outside", "inside", "inside"], "{label}: {got}");
+        }
         let f = flat(&mut s);
         assert_eq!(f["outline"].as_array().map(Vec::len), Some(1), "{label}: flat outline: {f}");
         run(&mut s, "sheet.unfold", json!({}));
