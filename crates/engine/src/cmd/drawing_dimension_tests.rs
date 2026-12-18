@@ -4726,12 +4726,22 @@ fn a_text_waiting_for_its_font_is_not_dragged() {
     drop(hold);
 }
 
-/// The set kinds a drag holds by their line, each `(kind, what)`, on the front view of [`front_view`]'s box.
+/// [`front_view`]'s box with an 8 mm hole through it from front to back, its centre halfway along and halfway up:
+/// a set's middle point, as main finds a set's points only at corners and centres.
+fn front_view_with_a_hole() -> (Session, u64) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 42, "base": [40, -1, 15], "axis": "Y", "operation": "cut", "targets": ["Box"]}));
+    drawn_from_the_front(s)
+}
+
+/// The set kinds a drag holds by their line, each `(kind, what)`, on the front view of [`front_view_with_a_hole`]'s box.
 fn sets_on_the_front() -> [(Value, &'static str); 3] {
+    let middle = json!({"centre": [44, 0, 15]});
     [
-        (json!({"chain": {"points": [[0, 0, 0], [40, 0, 30], [80, 0, 0]], "direction": "horizontal"}}), "a chain"),
-        (json!({"baseline": {"origin": [0, 0, 0], "targets": [[40, 0, 30], [80, 0, 30]], "direction": "horizontal"}}), "a baseline set"),
-        (json!({"ordinate": {"origin": [0, 0, 0], "targets": [[40, 0, 30], [80, 0, 30]], "direction": "horizontal"}}), "an ordinate set"),
+        (json!({"chain": {"points": [[0, 0, 0], middle, [80, 0, 0]], "direction": "horizontal"}}), "a chain"),
+        (json!({"baseline": {"origin": [0, 0, 0], "targets": [middle, [80, 0, 30]], "direction": "horizontal"}}), "a baseline set"),
+        (json!({"ordinate": {"origin": [0, 0, 0], "targets": [middle, [80, 0, 30]], "direction": "horizontal"}}), "an ordinate set"),
     ]
 }
 
@@ -4751,7 +4761,7 @@ fn a_chains_line_drags_to_where_its_move_puts_it() {
     }
     for turned in [0.0, 30.0] {
         for (kind, what) in sets_on_the_front() {
-            let (mut s, view) = front_view();
+            let (mut s, view) = front_view_with_a_hole();
             if turned != 0.0 {
                 run(&mut s, "drawing.view.edit", json!({"view": ids::encode(view), "set": {"rotation": turned}}));
             }
@@ -4781,7 +4791,7 @@ fn a_chains_line_drags_to_where_its_move_puts_it() {
 /// across it changes the offset by that much.
 #[test]
 fn moving_a_chain_moves_its_line_across_only() {
-    let (mut s, view) = front_view();
+    let (mut s, view) = front_view_with_a_hole();
     let [(chain, _), ..] = sets_on_the_front();
     let added = add(&mut s, view, chain);
     let id = ids::decode(added["dimension"].as_str().unwrap()).unwrap();
@@ -4797,7 +4807,7 @@ fn moving_a_chain_moves_its_line_across_only() {
 /// own words, changes nothing and adds no undo step.
 #[test]
 fn a_set_moved_inside_what_it_measures_stays_in_its_own_words() {
-    let (mut s, view) = front_view();
+    let (mut s, view) = front_view_with_a_hole();
     let [_, (baseline, _), _] = sets_on_the_front();
     let added = add(&mut s, view, baseline);
     let id = ids::decode(added["dimension"].as_str().unwrap()).unwrap();
