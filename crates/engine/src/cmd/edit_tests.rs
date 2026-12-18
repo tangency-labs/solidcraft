@@ -2400,6 +2400,30 @@ fn a_fillet_on_a_spline_edge_fits_a_window_threads_stack() {
     assert!(built.is_ok());
 }
 
+/// Deleting a timeline folder takes the joints in it, so it takes their motion study keys and
+/// hidden marks too (as Delete Joint does). A hidden mark left on the deleted joint's number is
+/// saved with the design and would hide a joint made later that is given the same number.
+#[test]
+fn deleting_a_folder_takes_its_joints_study_keys_and_hidden_marks() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name":"Part"}));
+    let joint = run(&mut s, "joint.as_built", json!({"type":"revolute", "a":0, "b":"Part", "name":"Hinge"}))["joint"].as_u64().unwrap();
+    run(&mut s, "motion.study", json!({"name":"Swing", "steps":10, "keys":[{"joint":"Hinge", "points":[[0, 0], [10, 90]]}]}));
+    run(&mut s, "browser.visibility", json!({"joints":["Hinge"], "visible":false}));
+    let folder = new_folder(&mut s, json!({"name":"Mech", "joints":["Hinge"]}));
+    assert!(s.visibility.hidden_joints.contains(&joint));
+    run(&mut s, "timeline.delete", json!({"groups":[folder]}));
+    assert!(s.doc.assembly.joints.is_empty(), "the folder's joint is deleted");
+    let keys = run(&mut s, "motion.list", json!({}))["studies"][0]["keys"].clone();
+    assert_eq!(keys, json!([]), "the study still keys the deleted joint");
+    assert!(!s.visibility.hidden_joints.contains(&joint), "the deleted joint is still marked hidden");
+    // One undo brings the joint back with its key and its hidden mark.
+    run(&mut s, "edit.undo", json!({}));
+    let keys = run(&mut s, "motion.list", json!({}))["studies"][0]["keys"].clone();
+    assert_eq!(keys[0]["joint_name"], "Hinge", "{keys}");
+    assert!(s.visibility.hidden_joints.contains(&joint), "undo keeps the hidden mark");
+}
+
 #[test]
 fn timeline_joint_folders_are_mixed_saved_and_undoable() {
     let mut s = Session::default();
