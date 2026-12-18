@@ -26,7 +26,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(
-            "body: surface name (the body whose face is rebuilt); faces?: [[x,y,z]] (points on that face, default: the body's first); target: body name (the body the seam must meet); edges: [[x,y,z]] (points on one edge chain of the target: the rebuilt boundary takes its place); order?: g1|g2|g3 (default g2: position and tangent plane, the curvature too, or how that curvature changes along the seam). The far boundary stays where it was, the face's holes are cut again where they were (one that no longer fits is refused), and the body keeps its name",
+            "body: surface name (the body whose face is rebuilt); faces?: [[x,y,z]] (points on that face, default: the body's first); target: body name (the body the seam must meet); edges: [[x,y,z]] (points on one edge chain of the target: the rebuilt boundary takes its place); order?: g1|g2|g3 (default g2: position and tangent plane, the curvature too, or how that curvature changes along the seam). The far boundary stays where it was, the face's holes, and notches cut into the two sides rebuilt between the ends, are cut again where they were (one that no longer fits is refused), and the body keeps its name",
         ),
 ];
 
@@ -245,5 +245,40 @@ mod tests {
         // area is the flat Ø6 disc's to under 1% (1/cos of the slope, under 1.005).
         let cut = plain - area;
         assert!((cut - 9.0 * std::f64::consts::PI).abs() < 0.01 * 9.0 * std::f64::consts::PI, "the hole cut {cut} mm²");
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// #34302, the issue's own design: a 20 × 20 sheet `A` with a 4 × 4 notch trimmed into its
+    /// edge y = 0 at x 8..12 (384 mm², 8 kernel edges), its edge x = 20 matched G1 to the edge
+    /// x = 25 of the coplanar sheet `Tg`. The rebuilt surface between the two coplanar edges is the
+    /// plane over x ∈ [0, 25] (500 mm² without the notch), and its edge y = 0 is the sheet's own,
+    /// so the notch drops onto it where it was: 500 − 16 = 484 mm², the notch's three cut lines
+    /// (12 mm) each within the drop's tolerance t (a millionth of the ~40 mm size, 4e-5 mm) of the
+    /// true ones, so within 12·4e-5 < 1e-3 mm²; 8 kernel edges again (four sides, y = 0 in two
+    /// pieces, the notch's three), and no warning. On main the notch was lost: 500 mm², 4 edges.
+    #[test]
+    fn surface_match_keeps_a_notch_in_a_side_it_rebuilds() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": "S", "body_name": "A"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "N"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [8, -1], "p1": [12, 4]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.trim", json!({"body": "A", "curves": {"sketch": "N"}, "keep": [2, 10, 0]}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "T"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [25, 0], "p1": [35, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": "T", "body_name": "Tg"}));
+        let (before, before_edges) = area_and_edges(&mut s);
+        assert!((before - 384.0).abs() < 1e-6, "the notched sheet: {before} mm²");
+        assert_eq!(before_edges, 8);
+        let r = run(&mut s, "surface.match", json!({"body": "A", "target": "Tg", "edges": [[25, 10, 0]], "order": "g1"}));
+        assert!(r["warning"].is_null(), "{r}");
+        let (area, edges) = area_and_edges(&mut s);
+        println!("#34302: matched {area} mm², {edges} kernel edges");
+        assert!((area - 484.0).abs() < 1e-3, "area {area}");
+        assert_eq!(edges, 8, "four sides, y = 0 in two pieces, and the notch's three");
     }
 }

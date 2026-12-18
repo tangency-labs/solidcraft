@@ -1,0 +1,1 @@
+offset: Surface Match keeps a notch cut into a side it rebuilds between the two ends, cut again where it was on the rebuilt surface, or refuses one whose side moves at its ends (#34302)
