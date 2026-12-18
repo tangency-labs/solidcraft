@@ -2037,10 +2037,14 @@ pub(crate) fn orbit_custom_gizmo(app: &mut SolveApp, rect: Rect, dx: f64, dy: f6
     }
     let (pivot, kept) = match app.preferences.orbit_around {
         crate::prefs::OrbitAround::Origin => (Some(Vec3::ZERO), (Some(Vec3::ZERO), None)),
-        crate::prefs::OrbitAround::ViewCentre | crate::prefs::OrbitAround::Cursor => {
-            let (p, chosen_at) = kept_view_middle(app, rect, app.viewport.orbit_pivot_at.map(|s| (app.viewport.orbit_pivot, s)));
-            (p, (p, chosen_at))
-        }
+        crate::prefs::OrbitAround::ViewCentre | crate::prefs::OrbitAround::Cursor => match app.viewport.fitted_pivot {
+            // Fit framed the selection: turn about its middle until the next view change (#34648).
+            Some(p) => (Some(p), (Some(p), None)),
+            None => {
+                let (p, chosen_at) = kept_view_middle(app, rect, app.viewport.orbit_pivot_at.map(|s| (app.viewport.orbit_pivot, s)));
+                (p, (p, chosen_at))
+            }
+        },
     };
     (app.viewport.orbit_pivot, app.viewport.orbit_pivot_at) = kept;
     app.viewport.orbit_mark = orbit_mark(app, pivot);
@@ -2337,10 +2341,14 @@ fn orbit_pivot(app: &SolveApp, rect: Rect, kept: KeptPivot, at: Pos2) -> (Option
         return (Some(p), (Some(p), None));
     }
     match app.preferences.orbit_around {
-        OrbitAround::ViewCentre => {
-            let (p, chosen_at) = kept_view_middle(app, rect, kept.1.map(|s| (kept.0, s)));
-            (p, (p, chosen_at))
-        }
+        OrbitAround::ViewCentre => match app.viewport.fitted_pivot {
+            // Fit framed the selection: turn about its middle until the next view change (#34648).
+            Some(p) => (Some(p), (Some(p), None)),
+            None => {
+                let (p, chosen_at) = kept_view_middle(app, rect, kept.1.map(|s| (kept.0, s)));
+                (p, (p, chosen_at))
+            }
+        },
         OrbitAround::Origin => (Some(Vec3::ZERO), kept),
         OrbitAround::Cursor => {
             let p = kept.0.unwrap_or_else(|| pivot_under(app, &projection(app, rect), at));

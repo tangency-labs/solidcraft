@@ -495,6 +495,11 @@ pub struct ViewportState {
     /// pans and turns keep it. Each view has its own (`documents::ViewMotion`); read it through
     /// `navigation::centred_pivot`.
     pub(crate) centred_pivot: Option<Vec3>,
+    /// The middle of the selection Fit (End) framed last: with Orbit around the view's centre,
+    /// orbits turn about it until a view change (Home, Fit with nothing selected, a standard view)
+    /// lets it go, so a zoom or a pan after Fit no longer moves the orbit to the middle of the
+    /// whole design (#34648). Each view has its own (`documents::ViewMotion`).
+    pub(crate) fitted_pivot: Option<Vec3>,
     /// The same point, shared by views whose orientations are linked (not swapped per view).
     pub(crate) linked_centred_pivot: Option<Vec3>,
     /// The left or right button went down while the middle one was held, under a preset whose

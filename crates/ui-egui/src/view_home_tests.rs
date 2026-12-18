@@ -404,6 +404,54 @@ fn fit_json_frames_selection_while_home_frames_everything() {
     assert_eq!(h.app.session.undo.len(), undo);
 }
 
+/// #34648: after End frames the selection, an orbit turns about the selection's middle, also once a
+/// zoom out brings the middle of the whole design into view (which the orbit used to turn about),
+/// and the selection may be cleared. A Fit with nothing selected, and Home, let the point go.
+#[test]
+fn orbit_after_end_turns_about_the_framed_selection_until_a_view_change() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.look_at_anim = false;
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Near"})).unwrap();
+    h.app.run("solid.box", json!({"corner":[500,0,0],"length":10,"width":10,"height":10,"body_name":"Far"})).unwrap();
+    h.settle();
+    assert_eq!(h.app.preferences.orbit_around, crate::prefs::OrbitAround::ViewCentre, "the default orbit point");
+    h.app.run("select.set", json!({"items":[{"type":"body","name":"Near"}]})).unwrap();
+    h.step(&json!({"key":"End"})).unwrap();
+    h.settle();
+    let near = Vec3::new(5.0, 5.0, 5.0);
+    assert!(h.app.viewport.fitted_pivot.is_some_and(|p| p.dist(near) < 1e-9), "End keeps the selection's middle: {:?}", h.app.viewport.fitted_pivot);
+    h.app.run("select.clear", json!({})).unwrap();
+    // Zoom out until the middle of both boxes is in view.
+    h.app.cam.distance *= 80.0;
+    h.settle();
+    let rect = h.app.viewport.rect.unwrap();
+    let proj = |h: &Harness| crate::viewport::projection(&h.app, rect);
+    let whole = crate::viewport::view_bounds(&h.app).center();
+    assert!(proj(&h).to_screen(whole).is_some_and(|at| rect.contains(at)), "the design's middle is in view");
+    let before = proj(&h).to_screen(near).unwrap();
+    let (yaw, pitch) = (h.app.cam.yaw, h.app.cam.pitch);
+    // Fusion's orbit (the default preset): Shift and the middle button.
+    let p = spot(&h);
+    h.call("ui.drag", json!({"x0": p.x, "y0": p.y, "x1": p.x + 60.0, "y1": p.y + 30.0, "button": "middle", "shift": true, "steps": 6}));
+    h.settle();
+    assert!((h.app.cam.yaw - yaw).abs() > 0.1 && (h.app.cam.pitch - pitch).abs() > 0.05, "the drag orbits");
+    let after = proj(&h).to_screen(near).unwrap();
+    assert!(after.distance(before) < 1.0, "the orbit turns about the framed box: its middle went from {before:?} to {after:?}");
+    // End with nothing selected fits everything and lets the point go.
+    h.step(&json!({"key":"End"})).unwrap();
+    h.settle();
+    assert_eq!(h.app.viewport.fitted_pivot, None, "a Fit of everything lets the point go");
+    // So does Home.
+    h.app.run("select.set", json!({"items":[{"type":"body","name":"Near"}]})).unwrap();
+    h.step(&json!({"key":"End"})).unwrap();
+    h.settle();
+    assert!(h.app.viewport.fitted_pivot.is_some());
+    h.step(&json!({"key":"Home"})).unwrap();
+    h.settle();
+    assert_eq!(h.app.viewport.fitted_pivot, None, "Home lets the point go");
+}
+
 /// #18507: End frames the selection as Fit (and F6) does, and Home goes to the home view. A focused
 /// text field keeps both keys for its caret. They are ordinary shortcuts, so they can be cleared.
 #[test]
