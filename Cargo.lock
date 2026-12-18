@@ -7312,7 +7312,6 @@ dependencies = [
  "log",
  "serde",
  "serde_bytes",
- "solidcore-record",
  "solidcraft-kernel-abi",
  "solidcraft-kernel-api",
 ]
@@ -7342,11 +7341,9 @@ dependencies = [
  "libloading",
  "log",
  "serde",
- "solidcore-record",
  "solidcraft-kernel-abi",
  "solidcraft-kernel-abi-export",
  "solidcraft-kernel-api",
- "solidcraft-kernel-solidcore",
 ]
 
 [[package]]
@@ -7411,6 +7408,7 @@ version = "0.67.1"
 dependencies = [
  "solidcraft-kernel-abi-export",
  "solidcraft-kernel-api",
+ "solidcraft-kernel-dylib",
  "solidcraft-kernel-solidcore",
 ]
 
