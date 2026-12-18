@@ -667,11 +667,14 @@ fn a_box_is_two_triangles_a_face() {
 /// the display and export tolerances: the triangle counts pin the planner, and no face is named
 /// over its tolerance. Its longest side is a fifth of its extent over its vertices and its edges' points
 /// (57.3 mm); its two vertices alone, the coil's ends, lie 20.4 mm apart.
+/// (#33085) Its long boundaries go in in a randomized order: where four nodes lie on one
+/// circle the Delaunay triangulation is not unique, and the export plan now ends 6 triangles
+/// lower (30 672 against 30 678), every face within its tolerance.
 #[test]
 fn the_spline_coil_keeps_its_triangles() {
     let name = "smlib_coil_lower_half";
     let (b, size) = (crate::fixtures::fixture(name), crate::fixtures::size_of(name));
-    for (t, want) in [(crate::MeshTolerance::display_of(size), 15_392), (crate::MeshTolerance::export_of(size), 30_678)] {
+    for (t, want) in [(crate::MeshTolerance::display_of(size), 15_392), (crate::MeshTolerance::export_of(size), 30_672)] {
         let Ok((p, stats)) = plan(&b, &t, size) else { panic!("plans") };
         assert_eq!(p.evaluate().0.triangles.len(), want);
         assert!(stats.over_tolerance.is_empty(), "{:?}", stats.over_tolerance);

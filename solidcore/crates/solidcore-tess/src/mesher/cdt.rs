@@ -344,8 +344,8 @@ fn bounded(
     })
 }
 
-/// Point lists this long or longer are inserted along a Hilbert curve; shorter ones keep their
-/// order along the loop, and with it the triangles they had.
+/// Point lists this long or longer are inserted in a biased randomized order ([`brio_order`]);
+/// shorter ones keep their order along the loop, and with it the triangles they had.
 const SPREAD_ORDER: usize = 1024;
 
 /// A triangulation of `points` and each point's vertex, in the points' order. Two points at one
@@ -355,11 +355,15 @@ const SPREAD_ORDER: usize = 1024;
 /// one point at a time: one long side goes in first, then each node of the other side is joined
 /// to most of the first side's nodes and the edges between them are flipped again, so the work
 /// grows as `n²` (Guibas, Knuth and Sharir 1992, §2.1, two rows of points; a thread band of
-/// 8 000 nodes took 0.4 s, #33085). Taking the points along a space-filling curve instead keeps
-/// each new point among close neighbours on both sides (Shewchuk 2012, §5.4), so each insertion
-/// costs a few flips. The order is a sort of the points' Hilbert keys, ties by index, so the
-/// triangulation is the same on every run. Spade's bulk load is not used: it gives other
-/// triangles where points lie on one circle, and not the same ones on every run.
+/// 8 000 nodes took 0.4 s, #33085). A space-filling curve alone does not cure it on a strip: its
+/// order still runs along the strip, and a strip bent into a convex arc (half its nodes on the
+/// hull) kept 0.24-0.47 s. In a random order the expected work of each insertion is constant
+/// for any point set (Guibas, Knuth and Sharir 1992); taking the random rounds along a Hilbert
+/// curve (a biased randomized insertion order, Amenta, Choi and Rote 2003) keeps each point near
+/// the last, so the walk to it is short: those strips now take 2-19 ms. The order comes from a
+/// hash of each index, so the triangulation is the same on every run. Spade's bulk load is not
+/// used: it gives other triangles where points lie on one circle, and not the same ones on every
+/// run.
 fn vertices(points: Vec<Point2<f64>>) -> Option<(Cdt, Vec<FixedVertexHandle>)> {
     let mut cdt = Cdt::new();
     if points.len() < SPREAD_ORDER {
@@ -370,16 +374,19 @@ fn vertices(points: Vec<Point2<f64>>) -> Option<(Cdt, Vec<FixedVertexHandle>)> {
         return Some((cdt, handles));
     }
     let mut handles: Vec<Option<FixedVertexHandle>> = points.iter().map(|_| None).collect();
-    for i in hilbert_order(&points) {
+    for i in brio_order(&points) {
         let (p, slot) = (points.get(i)?, handles.get_mut(i)?);
         *slot = Some(cdt.insert(*p).ok()?);
     }
     Some((cdt, handles.into_iter().collect::<Option<Vec<_>>>()?))
 }
 
-/// The indices of `points` sorted along a Hilbert curve over their bounding box (16 bits a side),
-/// ties by index.
-fn hilbert_order(points: &[Point2<f64>]) -> Vec<usize> {
+/// The indices of `points` in rounds, each sorted along a Hilbert curve: a point's round is the
+/// count of leading zeros of a hash of its index, so about half the points fall in the last
+/// round, a quarter in the one before, and so on (Amenta, Choi and Rote 2003, BRIO); the rounds
+/// go in from the smallest. Ties by index, and the hash is fixed, so the order is the same on
+/// every run.
+fn brio_order(points: &[Point2<f64>]) -> Vec<usize> {
     let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
     for p in points {
         lo = [lo[0].min(p.x), lo[1].min(p.y)];
@@ -390,13 +397,24 @@ fn hilbert_order(points: &[Point2<f64>]) -> Vec<usize> {
         // `as` saturates: a NaN goes to 0 and anything past the box to its edge.
         (t * f64::from(u16::MAX)) as u32
     };
-    let mut keyed: Vec<(u64, usize)> = points
+    let mut keyed: Vec<(std::cmp::Reverse<u32>, u64, usize)> = points
         .iter()
         .enumerate()
-        .map(|(i, p)| (hilbert_key(cell(p.x, lo[0], hi[0]), cell(p.y, lo[1], hi[1])), i))
+        .map(|(i, p)| {
+            let round = std::cmp::Reverse(mix(u64::try_from(i).unwrap_or_default()).leading_zeros());
+            (round, hilbert_key(cell(p.x, lo[0], hi[0]), cell(p.y, lo[1], hi[1])), i)
+        })
         .collect();
     keyed.sort_unstable();
-    keyed.into_iter().map(|(_, i)| i).collect()
+    keyed.into_iter().map(|(_, _, i)| i).collect()
+}
+
+/// A fixed 64-bit mix of `x` (the SplitMix64 finaliser): its bits look random and do not
+/// depend on the run.
+fn mix(x: u64) -> u64 {
+    let x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
 }
 
 /// The distance of cell (`x`, `y`) along a Hilbert curve over a 2¹⁶ × 2¹⁶ grid.
@@ -1861,7 +1879,7 @@ mod tests {
         for i in (0..2500).rev() {
             points.push(Point2::new(f64::from(i) * 0.1 + scatter(), 0.5 + scatter()));
         }
-        assert!(points.len() >= SPREAD_ORDER, "the strip takes the Hilbert order");
+        assert!(points.len() >= SPREAD_ORDER, "the strip takes the randomized order");
         let (spread, handles) = vertices(points.clone()).expect("the strip triangulates");
         let mut one = Cdt::new();
         let in_order: Vec<FixedVertexHandle> = points.iter().map(|p| one.insert(*p).expect("inserted")).collect();
