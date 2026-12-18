@@ -23,7 +23,8 @@ use crate::Result;
 /// or any edge meets an end section's face it shares no vertex with (not upstream). In a solid whose faces do not cross, an edge meets only faces it bounds or
 /// shares a vertex with, at that vertex; a meeting with any other face is a face passing through
 /// the edge, so the faces cross (a disc swept leaning along a path that comes back behind its
-/// start, its start cap's rim through the returning tube, found by SCX's truth catalogue). Only
+/// start, its start cap's rim through the returning tube, found by SCX's truth catalogue). Where
+/// the path does not come back within reach of an end ([`path_comes_back`]) nothing is solved. Only
 /// the end sections' edges are tested, against the faces whose boxes, widened by the solve's
 /// tolerance, overlap theirs: the faces near an end, cheaply. `false` for a profile that spans no
 /// plane; a pair whose solve fails decides nothing.
@@ -36,6 +37,7 @@ pub fn an_end_edge_pierces_a_face(
     k: &Kernel,
     b: &mut Brep,
     profile: &[crate::curve::curve::Curve],
+    path: &[crate::curve::curve::Curve],
     start: &crate::math::Transform,
     end: &crate::math::Transform,
 ) -> Result<bool> {
@@ -43,6 +45,9 @@ pub fn an_end_edge_pierces_a_face(
     let Some((origin, normal)) = profile_plane(k, profile)? else {
         return Ok(false);
     };
+    if !path_comes_back(k, profile, path, [start, end], near)? {
+        return Ok(false);
+    }
     let planes = [start, end].map(|m| {
         let o = moved(m, origin);
         let n = moved(m, origin + normal) - o;
@@ -119,6 +124,83 @@ pub fn an_end_edge_pierces_a_face(
     }
     Ok(false)
 }
+
+/// Whether the path may come back within reach of either end section (not upstream): the swept
+/// solid lies within the profile's reach `r` (its farthest point from its middle) of the path,
+/// so a part of it far along the path can meet an end section only where the path comes within
+/// `2 r` of that section's middle. Each path curve is read at [`PATH_STEPS`] steps; a step's
+/// point counts once it lies more than `2 r` along the path from the end, and the path comes back
+/// where such a point lies within `2 r` plus the step's length (the most the path can come nearer
+/// between two steps) and `near` of the end's middle. `true` where it cannot tell (no points).
+fn path_comes_back(
+    k: &Kernel,
+    profile: &[crate::curve::curve::Curve],
+    path: &[crate::curve::curve::Curve],
+    ends: [&crate::math::Transform; 2],
+    near: f64,
+) -> Result<bool> {
+    use crate::math::Vec3;
+    let mut on_profile: Vec<Vec3> = Vec::new();
+    for c in profile {
+        let (t0, t1) = stretch(c);
+        for i in 0..=STEPS {
+            on_profile.push(c.evaluate_point(k, t0 + (t1 - t0) * (i as f64 / STEPS as f64))?);
+        }
+    }
+    let count = on_profile.len() as f64;
+    if count == 0.0 {
+        return Ok(true);
+    }
+    let middle = on_profile
+        .iter()
+        .fold(Vec3::new(0.0, 0.0, 0.0), |a, p| a + *p)
+        * (1.0 / count);
+    let reach = on_profile
+        .iter()
+        .map(|p| (*p - middle).length())
+        .fold(0.0_f64, f64::max);
+    let mut along: Vec<Vec3> = Vec::new();
+    for c in path {
+        let (t0, t1) = stretch(c);
+        for i in 0..=PATH_STEPS {
+            along.push(c.evaluate_point(k, t0 + (t1 - t0) * (i as f64 / PATH_STEPS as f64))?);
+        }
+    }
+    if along.len() < 2 {
+        return Ok(true);
+    }
+    let step = along
+        .windows(2)
+        .map(|w| match w {
+            [p, q] => (*q - *p).length(),
+            _ => 0.0,
+        })
+        .fold(0.0_f64, f64::max);
+    let clear = 2.0 * reach;
+    for (m, forward) in [(ends[0], true), (ends[1], false)] {
+        let c = moved(m, middle);
+        let order: Vec<Vec3> = if forward {
+            along.clone()
+        } else {
+            along.iter().rev().copied().collect()
+        };
+        let mut gone = 0.0_f64;
+        let mut prev: Option<Vec3> = None;
+        for p in order {
+            if let Some(q) = prev {
+                gone += (p - q).length();
+            }
+            prev = Some(p);
+            if gone > clear && (p - c).length() <= clear + step + near {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Points on each path curve for [`path_comes_back`]: each curve at this many steps.
+const PATH_STEPS: usize = 32;
 
 /// The plane of `profile` as given: a point on it and its Newell normal over [`STEPS`] steps of
 /// each curve; `None` where it spans none.

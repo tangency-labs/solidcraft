@@ -1502,7 +1502,7 @@ pub fn sweep_placed(
     match (body, exact) {
         (Ok(body), _) => {
             if cap {
-                ends_clear(&body, profile, &placed)?;
+                ends_clear(&body, profile, path, &placed)?;
             }
             Ok((body, placed, route))
         }
@@ -1520,19 +1520,20 @@ pub fn sweep_placed(
 ///
 /// # Errors
 /// [`Error::Refused`] for faces that cross; the kernel's status.
-fn ends_clear(body: &Body, profile: &[Curve], placed: &[Affine; 3]) -> Result<()> {
+fn ends_clear(body: &Body, profile: &[Curve], path: &[Curve], placed: &[Affine; 3]) -> Result<()> {
     use solidcore::sweep::sweep_clearance::an_end_edge_pierces_a_face;
     let [start, _, end] = placed;
     let inside = read_body("sweep clearance", body, |k, b| {
-        let made = match parse(k, profile) {
-            Ok(c) => c,
-            Err(e) => return Ok(Err(e)),
+        let (made, along) = match (parse(k, profile), parse(k, path)) {
+            (Ok(c), Ok(p)) => (c, p),
+            (Err(e), _) | (_, Err(e)) => return Ok(Err(e)),
         };
         let mut copy = solidcore::topology::brep::p3::brep_copy(k, b)?;
         Ok(Ok(an_end_edge_pierces_a_face(
             k,
             &mut copy,
             &made.curves,
+            &along.curves,
             &start.transform(),
             &end.transform(),
         )?))
@@ -1704,7 +1705,7 @@ pub fn curve_sweep(
         )
     })?;
     if cap {
-        ends_clear(&body, profile, &placed)?;
+        ends_clear(&body, profile, path, &placed)?;
     }
     Ok((body, placed))
 }
