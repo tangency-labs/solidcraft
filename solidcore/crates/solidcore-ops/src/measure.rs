@@ -13,19 +13,21 @@ use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::geom::extent3d::Extent3d;
 use solidcore::geom::object::Shape;
 use solidcore::geom::tol::{
-    brep_zone_tol_3d, context_xsect_tol_3d, tol_mul, xsect_tol_3d_from_zones, zone_tol3d,
-    SmallTopoType,
+    brep_zone_tol_3d, tol_mul, xsect_tol_3d_from_zones, zone_tol3d, SmallTopoType,
 };
-use solidcore::heal::gap::GapFunction;
 use solidcore::intersect::point_class::{PointClassType, PointClassification};
 use solidcore::mass::integrator::properties::{
     brep_area_about, brep_area_about_prepared, brep_mass_properties_estimated,
-    brep_mass_properties_estimated_prepared, edge_length, face_area, face_area_prepared,
-    face_centroid, face_centroid_prepared, region_material, AreaAbout, EstimatedMassProperties,
-    MassPropertyRequest, PropertyAttributes,
+    brep_mass_properties_estimated_prepared, brep_mass_properties_estimated_prepared_with_bounds,
+    brep_mass_properties_estimated_with_bounds, edge_length, face_area, face_area_prepared,
+    face_centroid, face_centroid_prepared, region_material, AreaAbout, MassPropertyRequest,
+    PropertyAttributes,
 };
 pub use solidcore::prism::measure::FaceRun;
 pub use solidcore::prism::measure::StraightBy;
+
+/// Axis-aligned tight bounding box `(min, max)` in mm.
+pub type TightBounds = ([f64; 3], [f64; 3]);
 use solidcore::query::api_queries::{
     self as q, brep_bounding_box, brep_is_manifold_solid, brep_material_census,
     edge_face_gap_samples, edge_trim_gap_bound, face_internal_point, face_normal_at_edge,
@@ -101,9 +103,9 @@ fn read_else_make<T>(
 
 /// Unit density over every material region, with no per-entity mass attribute (the attribute
 /// store is empty): the request [`Body::mass_properties`] measures.
-fn centroidal_properties(
-    measure: impl FnOnce(&PropertyAttributes<'_>) -> solidcore::Result<EstimatedMassProperties>,
-) -> solidcore::Result<EstimatedMassProperties> {
+fn centroidal_properties<T>(
+    measure: impl FnOnce(&PropertyAttributes<'_>) -> solidcore::Result<T>,
+) -> solidcore::Result<T> {
     let store = AttributeStore::default();
     measure(&PropertyAttributes {
         store: &store,
@@ -1044,6 +1046,56 @@ impl Body {
         })
     }
 
+    /// [`Body::mass_properties`], also returning the exact tight bounding box computed during the
+    /// estimate so callers needing both do not compute `CalculateTightBoundingBox` twice.
+    pub fn mass_properties_with_bounds(
+        &self,
+        relative_accuracy: f64,
+    ) -> Result<(MassPropertiesEstimate, Option<TightBounds>)> {
+        let request = MassPropertyRequest::centroidal();
+        let (r, bbox) = read_else_make(
+            "mass_properties",
+            self,
+            |k, b| {
+                centroidal_properties(|attrs| {
+                    brep_mass_properties_estimated_prepared_with_bounds(
+                        k,
+                        b,
+                        relative_accuracy,
+                        &request,
+                        attrs,
+                    )
+                })
+            },
+            |k, b| {
+                centroidal_properties(|attrs| {
+                    brep_mass_properties_estimated_with_bounds(
+                        k,
+                        b,
+                        relative_accuracy,
+                        &request,
+                        attrs,
+                    )
+                })
+            },
+        )??;
+        let (lo, hi) = (array(bbox.min()), array(bbox.max()));
+        let valid_box =
+            lo.iter().chain(&hi).all(|v| v.is_finite()) && !lo.iter().zip(&hi).any(|(a, b)| a > b);
+        Ok((
+            MassPropertiesEstimate {
+                requested_accuracy: r.requested_accuracy,
+                area: r.area,
+                volume: r.volume,
+                centroid: array(r.centroid),
+                moments: array(r.inertia),
+                products: array(r.products),
+                tensor: r.inertia_tensor(),
+            },
+            valid_box.then_some((lo, hi)),
+        ))
+    }
+
     /// Every face's area, each counted once (sheets, open shells and partitions between two
     /// material regions too: unlike [`MassPropertiesEstimate::area`], which leaves the
     /// partitions out), at `relative_accuracy` (the kernel's rule: finite and positive,
@@ -1238,10 +1290,10 @@ impl Body {
             if interval.max().partial_cmp(&interval.min()) != Some(std::cmp::Ordering::Greater) {
                 return Ok(Err(refused("empty edge interval")));
             }
-            // SmTol::GetXSectTol3d of the process context: it only classifies the samples
-            let tol = context_xsect_tol_3d(k, None, SmallTopoType::NormalSize);
-            let mut gaps = GapFunction::crv_srf(tol, curve, &interval, surface, 20);
-            Ok(Ok(gaps.max_gap_sample(k, false)?.length()))
+            let gap = solidcore::topology::edgeuse::p1::max_edge_face_gap_length_memoized(
+                k, curve, &interval, surface,
+            )?;
+            Ok(Ok(gap))
         })??;
         if gap.is_finite() {
             Ok(gap)

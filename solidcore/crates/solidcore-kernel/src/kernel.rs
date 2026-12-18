@@ -164,8 +164,10 @@ pub struct Caches {
     /// Not upstream: the memos modules above the kernel's base keep here, one per type
     /// ([`TypedMemos`]), so the base names none of their types (solidcore/layers.toml): the
     /// certified curve-to-face gap bounds (`query::curve_surface_gap`), reused across healing
-    /// passes and checks, and the orientations the 3D walk of a face loop found
-    /// (`geom::check_memo`). Shared as [`Self::uv_drop_memo`] is. Off when
+    /// passes and checks, the orientations the 3D walk of a face loop found
+    /// (`geom::check_memo`), and the per-face mass-property summands
+    /// (`mass::integrator::properties`), so unchanged faces between read and healed bodies
+    /// reuse their exact summands bit-for-bit. Shared as [`Self::uv_drop_memo`] is. Off when
     /// [`Kernel::memoize_curve_caches`] is false; clearing it changes no result.
     pub(crate) typed_memos: TypedMemos,
     /// Not upstream (#18166): whether a lazily built UV trim raises its edge's tolerance by
