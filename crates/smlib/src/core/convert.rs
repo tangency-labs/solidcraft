@@ -997,12 +997,12 @@ fn flat_from_brep_with_par(k: &mut Kernel, b: &mut Brep, allow_parallel: bool) -
     o.r(EXTENT).extend([lo.x, lo.y, lo.z, hi.x, hi.y, hi.z]);
     o.i(SOURCE).push(1);
 
-    let can_par = allow_parallel && !solidcore::works_alone(k);
+    let can_par = allow_parallel && !solidcore_ops::works_alone(k);
     let edge_index: HashMap<EdgeId, usize> = edge_ids.iter().enumerate().map(|(i, &e)| (e, i)).collect();
     let edge_curve = |i: usize| -> Result<Option<&Curve>> { edge::curve(b, get(&edge_ids, i)?).map_err(sc("SmEdge::GetCurve")) };
     let exports: Vec<EdgeExport> = if can_par && bd.edges.len() >= 64 {
         let chunks = chunk_ranges(bd.edges.len(), 32, 32);
-        if let Some(res) = solidcore::work_out_beside(k, chunks.len(), |wk, ci| {
+        if let Some(res) = solidcore_ops::work_out_beside(k, chunks.len(), |wk, ci| {
             let &(start, end) = chunks.get(ci).ok_or_else(|| bad("edge chunk index"))?;
             let mut part = Vec::with_capacity(end - start);
             for i in start..end {
@@ -1223,7 +1223,7 @@ fn flat_from_brep_with_par(k: &mut Kernel, b: &mut Brep, allow_parallel: bool) -
     };
     if can_par && bd.faces.len() >= 32 {
         let chunks = chunk_ranges(bd.faces.len(), 16, 32);
-        if let Some(res) = solidcore::work_out_beside(k, chunks.len(), |wk, ci| {
+        if let Some(res) = solidcore_ops::work_out_beside(k, chunks.len(), |wk, ci| {
             let &(start, end) = chunks.get(ci).ok_or_else(|| bad("face chunk index"))?;
             let mut chunk_out = Out::empty();
             let updates = export_face_range(wk, start, end, &mut chunk_out)?;
@@ -1335,7 +1335,7 @@ fn flat_from_brep_with_par(k: &mut Kernel, b: &mut Brep, allow_parallel: bool) -
     };
     if can_par && bd.edgeuses.len() >= 128 {
         let chunks = chunk_ranges(bd.edgeuses.len(), 64, 32);
-        if let Some(res) = solidcore::work_out_beside(k, chunks.len(), |wk, ci| {
+        if let Some(res) = solidcore_ops::work_out_beside(k, chunks.len(), |wk, ci| {
             let &(start, end) = chunks.get(ci).ok_or_else(|| bad("edgeuse chunk index"))?;
             let mut chunk_out = Out::empty();
             export_edgeuse_range(wk, start, end, &mut chunk_out)?;
@@ -1371,7 +1371,7 @@ fn flat_from_brep_with_par(k: &mut Kernel, b: &mut Brep, allow_parallel: bool) -
     };
     if can_par && bd.edges.len() >= 64 {
         let chunks = chunk_ranges(bd.edges.len(), 32, 32);
-        if let Some(res) = solidcore::work_out_beside(k, chunks.len(), |wk, ci| {
+        if let Some(res) = solidcore_ops::work_out_beside(k, chunks.len(), |wk, ci| {
             let &(start, end) = chunks.get(ci).ok_or_else(|| bad("edge chunk index"))?;
             let mut chunk_out = Out::empty();
             export_edge_range(wk, start, end, &mut chunk_out)?;
@@ -2892,8 +2892,8 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
         face_jobs.push(job);
     }
 
-    let built_faces = if s.faces >= 32 && !solidcore::works_alone(k) {
-        solidcore::work_out_beside(k, face_jobs.len(), |wk, idx| {
+    let built_faces = if s.faces >= 32 && !solidcore_ops::works_alone(k) {
+        solidcore_ops::work_out_beside(k, face_jobs.len(), |wk, idx| {
             face_jobs.get(idx).map_or_else(|| Err(bad("face index")), |job| build_face_surface(wk, job))
         })
     } else {
@@ -3002,7 +3002,7 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
         let e = EdgeIn::new(f, family);
         let tolerances = if offset == 0 { f.r(EDGE_TOLERANCE) } else { &[] };
         let mut c = Cursor::default();
-        if n >= 64 && !solidcore::works_alone(k) {
+        if n >= 64 && !solidcore_ops::works_alone(k) {
             struct EdgeJob {
                 ty: i64,
                 lo: f64,
@@ -3058,7 +3058,7 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
                 }
                 jobs.push(EdgeJob { ty, lo, hi, cursor, form, ed });
             }
-            if let Some(results) = solidcore::work_out_beside(k, jobs.len(), |wk, i| {
+            if let Some(results) = solidcore_ops::work_out_beside(k, jobs.len(), |wk, i| {
                 jobs.get(i).map_or_else(
                     || Err(bad("edge index")),
                     |job| {
