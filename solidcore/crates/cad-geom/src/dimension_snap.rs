@@ -135,7 +135,9 @@ pub fn snaps(dragged: Drawn<'_>, others: &[[Vec2; 2]], distances: Distances) -> 
 /// each), and the lines beside it it reads.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Work {
+    /// The straight pieces of the dragged outline read, a curve's chords each.
     pub pieces: usize,
+    /// The lines beside it read.
     pub beside: usize,
 }
 
