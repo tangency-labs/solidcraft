@@ -1,0 +1,34 @@
+{
+  "en": {
+    "cmd.import_recognize": "Recognize Imported Features",
+    "cmd.inspect_recognize": "Recognize Features"
+  },
+  "ar": {
+    "cmd.import_recognize": "التعرف على الميزات المستوردة",
+    "cmd.inspect_recognize": "التعرف على الميزات"
+  },
+  "de": {
+    "cmd.import_recognize": "Importierte Merkmale erkennen",
+    "cmd.inspect_recognize": "Merkmale erkennen"
+  },
+  "he": {
+    "cmd.import_recognize": "זיהוי פיצ'רים מיובאים",
+    "cmd.inspect_recognize": "זיהוי פיצ'רים"
+  },
+  "ja": {
+    "cmd.import_recognize": "インポートしたフィーチャーを認識",
+    "cmd.inspect_recognize": "フィーチャーを認識"
+  },
+  "ko": {
+    "cmd.import_recognize": "가져온 피처 인식",
+    "cmd.inspect_recognize": "피처 인식"
+  },
+  "vi": {
+    "cmd.import_recognize": "Nhận dạng tính năng đã nhập",
+    "cmd.inspect_recognize": "Nhận dạng tính năng"
+  },
+  "zh": {
+    "cmd.import_recognize": "识别导入的特征",
+    "cmd.inspect_recognize": "识别特征"
+  }
+}
