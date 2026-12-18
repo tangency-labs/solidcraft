@@ -713,7 +713,11 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   End of its own (cut square at the smooth vertex, or run on onto the wall where the End reads
   the edge the wall cut as turning towards the blend). A size at which that step is not built
   (the round of the closing face too large without the wall, or none of it left outside the
-  wall) is refused as too large, not as a face no size fits. The same construction carries on
+  wall) is refused as too large, not as a face no size fits. Only a wall standing outside its
+  circle is carried on so (a cavity's: the rounded edges lie within the circle, and the part
+  on the wall's side is cut away over the whole body); a wall standing within it (a post
+  across the rim) is not planned, since the box cut away round its circle would cross the
+  rounded edges and leave the round short of the wall. The same construction carries on
   an open run of planar walls with one leaning over the flat face (an overhang, T-7242), each
   wall along its own slope as a half-space, and the two kinds of feet that close no loop meet
   in three places. The plan (`solidcore-blend` `round_into_wall::plan`) settles the feet of the

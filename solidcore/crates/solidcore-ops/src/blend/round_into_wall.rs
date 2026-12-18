@@ -14,18 +14,19 @@
 //! walls carried on.
 //!
 //! (tangency-labs/solidcraft#18424) A wall's foot left open, ending at both ends on the picked
-//! edge where the face narrows to a point between them (a pocket's wall crossing a ledge's
-//! rim a few degrees off tangent), is planned too: its column is the wall's own cylinder
-//! carried on whole. The picked edges past the foot's ends lie between other faces than the
-//! part without the walls has there, so they are no edges of the first blend: they are
-//! blended next, on what the first blend left with the walls given back, and each ends at the
-//! foot's end as a blend ends alone (the kernel's End there: cut square to the edge at the
-//! vertex, or run on until it runs out on the wall). The result is a step at each end of the
-//! foot: the blend of the narrowing face stops on the wall carried on and dies out at the
-//! foot's end, and the blend past it ends there. A size at which the step is not built (the
-//! first blend too large on the part without the walls, or none of it left, all of it under
-//! the walls) is refused as too large, no size named ([`IntoWalls::TooLarge`]): smaller sizes
-//! build, so a search for the largest that fits has its answer.
+//! edge where the face narrows to a point between them (a pocket's wall crossing a ledge's rim
+//! a few degrees off tangent), is planned too: its column is the wall's own cylinder carried
+//! on whole (a wall standing outside its circle only, the picked edges within it: the kernel
+//! plans no post's). The picked edges past the foot's ends lie between other faces than the
+//! part without the walls has there, so they are no edges of the first blend: they are blended
+//! next, on what the first blend left with the walls given back, and each ends at the foot's
+//! end as a blend ends alone (the kernel's End there: cut square to the edge at the vertex, or
+//! run on until it runs out on the wall). The result is a step at each end of the foot: the
+//! blend of the narrowing face stops on the wall carried on and dies out at the foot's end,
+//! and the blend past it ends there. A size at which the step is not built (the first blend
+//! too large on the part without the walls, or none of it left, all of it under the walls) is
+//! refused as too large, no size named ([`IntoWalls::TooLarge`]): smaller sizes build, so a
+//! search for the largest that fits has its answer.
 //!
 //! (T-7242) An open run of planar walls with one leaning over the face (an overhang) is
 //! planned too, each wall carried on through the face along its own slope: its column is the
@@ -728,6 +729,111 @@ mod tests {
                     "no open run planned"
                 );
             }
+            made.unwrap_or_else(|err| panic!("fail {fail}: {err:?}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "fail {fail}");
+            assert_eq!(b.solid_count().unwrap(), 1, "fail {fail}");
+            let got = before - b.volume(1e-10).unwrap();
+            assert!(
+                ((got - expect) / expect).abs() < 1e-7,
+                "fail {fail}: took {got}, expected {expect}"
+            );
+        }
+    }
+
+    /// The post's radius, and how far along x its axis stands, of [`boss_and_post`].
+    const POST: f64 = 6.0;
+    const POST_AT: f64 = 7.0;
+
+    /// The disc and boss, and on the disc a post 3 tall whose wall crosses the disc's top rim
+    /// 43 degrees off tangent, reaching out past it: the wall stands on the disc's top along
+    /// an arc that ends on the top rim at both ends, a foot left open
+    /// (tangency-labs/solidcraft#18424) of a wall standing within its circle.
+    fn boss_and_post() -> Body {
+        let disc = make_cylinder([0.0, 0.0, 0.0], DISC, 5.0).unwrap();
+        let boss = make_cylinder([BOSS, 0.0, -3.0], BOSS, 3.0).unwrap();
+        let post = make_cylinder([POST_AT, 0.0, 5.0], POST, 3.0).unwrap();
+        let part = crate::boolean::boolean(disc, boss, BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        crate::boolean::boolean(part, post, BooleanOp::Union)
+            .unwrap()
+            .unwrap()
+    }
+
+    /// The volume a round `r` of a rim of the disc takes off outside the cylinder of radius
+    /// `radius` about an axis `at` from the disc's ([`taken`]'s section and rule): outside it
+    /// over the angle where `rho^2 - 2 at rho cos(phi) + at^2 > radius^2`.
+    fn taken_outside(r: f64, at: f64, radius: f64) -> f64 {
+        let angle = |rho: f64| {
+            let c = (rho * rho + at * at - radius * radius) / (2.0 * at * rho);
+            if c >= 1.0 {
+                std::f64::consts::TAU
+            } else {
+                std::f64::consts::TAU - 2.0 * det_acos(c)
+            }
+        };
+        let n = 400_000_u32;
+        let mut sum = 0.0;
+        for i in 0..n {
+            let theta = (f64::from(i) + 0.5) / f64::from(n) * std::f64::consts::FRAC_PI_2;
+            let (sin, cos) = (
+                solidcore::math::det::sin(theta),
+                solidcore::math::det::cos(theta),
+            );
+            let rho = DISC - r * (1.0 - sin);
+            let drho = r * cos * std::f64::consts::FRAC_PI_2;
+            sum += rho * angle(rho) * r * (1.0 - cos) * drho;
+        }
+        sum / f64::from(n)
+    }
+
+    /// The index of the edge of `b` through `q` in its edge list.
+    fn edge_through(b: &Body, q: [f64; 3]) -> usize {
+        with_body("edge_through", b, |k, brep| {
+            let q = Vec3::new(q[0], q[1], q[2]);
+            for (i, &e) in brep.edge_list().to_vec().iter().enumerate() {
+                let d = solidcore::query::api_queries::edge_closest_point(k, brep, e, q)?
+                    .closest
+                    .distance;
+                if d < 1e-9 {
+                    return Ok(Ok::<_, Error>(Some(i)));
+                }
+            }
+            Ok(Ok(None))
+        })
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    }
+
+    /// A post standing across the rim is no wall carried on as its cylinder
+    /// (tangency-labs/solidcraft#18424): its foot is left open with both ends on the top rim,
+    /// but the rim runs on outside the post's circle, so the box round the circle would cross
+    /// it, and the round built on the part without the post stopped at the box's side, 8
+    /// degrees of the rim short of the post (it took 22.57135 here where 22.82621 is right).
+    /// The plan leaves the post alone: the bottom rim's round into the boss is built through
+    /// the boss's closed loop, and the kernel ends the top rim's round on the post's wall. No
+    /// column of a foot that closes no loop is planned (forcing those to fail changes
+    /// nothing), and the bottom round is cut off by the boss's cylinder, the top round by the
+    /// post's.
+    #[test]
+    fn a_post_standing_across_the_rim_is_not_carried_on_as_its_cylinder() {
+        session::set_thread_fixes(UpstreamFixes::NAMES.iter().copied()).unwrap();
+        let expect = taken(1.0) + taken_outside(1.0, POST_AT, POST);
+        for fail in [false, true] {
+            let b = boss_and_post();
+            let before = b.volume(1e-10).unwrap();
+            let picks = [rim(&b), edge_through(&b, [-DISC, 0.0, 5.0])];
+            FAIL_OPEN_RUNS.with(|f| f.set(fail));
+            FAILED_OPEN_RUNS.with(|n| n.set(0));
+            let made =
+                crate::blend::blend(&b, Blend::Round, &picks, &[1.0, 1.0], &[], Corners::Filled);
+            FAIL_OPEN_RUNS.with(|f| f.set(false));
+            assert_eq!(
+                FAILED_OPEN_RUNS.with(std::cell::Cell::get),
+                0,
+                "fail {fail}: the post's foot was planned"
+            );
             made.unwrap_or_else(|err| panic!("fail {fail}: {err:?}"));
             assert!(b.check(CheckLevel::All).unwrap().is_valid(), "fail {fail}");
             assert_eq!(b.solid_count().unwrap(), 1, "fail {fail}");

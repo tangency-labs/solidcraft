@@ -36,18 +36,20 @@
 //! on the ledge along an arc that ends on the rim at both ends, where the ledge narrows to a
 //! point, and the rim is the picked edge. Such a foot is planned as the wall's own cylinder
 //! carried on whole ([`WallColumn::open_ends`]; a circular cylinder only, each end a vertex of
-//! a picked edge of the face): past the foot's ends the cylinder leaves the ledge's side of
-//! the rim, so within the blend's reach the column gives back only what stands behind the
-//! wall. The picked edges past those ends lie between other faces than the body without the
-//! walls has there (the face below the rim and the wall standing at the ledge's level), so
-//! they are no edges of the blend of step 2: [`second_turn`] names them, and the application
-//! blends them after step 3, on the body the first blend left. Each ends at the foot's end
-//! as a blend ends alone (`blend_corner::end`'s End: the edge runs on there, a few
-//! degrees off tangent, into the edge the wall carried on cut in the face below, so the End
-//! is the smooth vertex's, cut square to the edge, or, where it reads that edge as turning
-//! towards the blend, the blend run on until it runs out on the wall). The result is the
-//! step the two blends' different sections make at the foot's end: the ledge's blend stops
-//! on the wall and dies out where the ledge does, and the blend past it ends there.
+//! a picked edge of the face, the picked edges within its circle, as a cavity's wall has them:
+//! the box cut away is then the one over the whole body, and a post's wall, whose box round
+//! the circle would cross the picked edges, is not planned): past the foot's ends the cylinder
+//! leaves the ledge's side of the rim, so within the blend's reach the column gives back only
+//! what stands behind the wall. The picked edges past those ends lie between other faces than
+//! the body without the walls has there (the face below the rim and the wall standing at the
+//! ledge's level), so they are no edges of the blend of step 2: [`second_turn`] names them,
+//! and the application blends them after step 3, on the body the first blend left. Each ends
+//! at the foot's end as a blend ends alone (`blend_corner::end`'s End: the edge runs on there,
+//! a few degrees off tangent, into the edge the wall carried on cut in the face below, so the
+//! End is the smooth vertex's, cut square to the edge, or, where it reads that edge as turning
+//! towards the blend, the blend run on until it runs out on the wall). The result is the step
+//! the two blends' different sections make at the foot's end: the ledge's blend stops on the
+//! wall and dies out where the ledge does, and the blend past it ends there.
 //!
 //! An open run of planar walls (T-7242). A wall that is a plane need not stand square to the
 //! face, and its feet need not close a loop either: an overhang leans out over the face
@@ -172,8 +174,9 @@ pub struct WallColumn {
     pub outside: bool,
     /// Not the fork's (SolidCraft #18424): the two vertices a foot left open ends at, each on
     /// a picked edge of [`Self::face`], where the column is the wall's own cylinder carried on
-    /// past them ([`Self::pieces`] its whole circle). `None` for a foot that closes into a loop
-    /// and for an open run of planes ([`Self::half_spaces`]).
+    /// past them ([`Self::pieces`] its whole circle; the wall stands outside it,
+    /// [`Self::outside`]). `None` for a foot that closes into a loop and for an open run of
+    /// planes ([`Self::half_spaces`]).
     pub open_ends: Option<[VertexId; 2]>,
     /// Not the fork's (T-7242): an open run of feet of walls that are planes, at any slope
     /// (an overhang leaning over the face, a wall whose feet close no loop). Each wall is
@@ -715,22 +718,30 @@ const SAME_WALL: f64 = 1e-9;
 struct Carried {
     /// The wall's whole circle in the face's plane.
     circle: WallPiece,
-    /// The circle's centre and radius.
-    center: Point3,
-    radius: f64,
     /// The two vertices the foot ends at.
     ends: [VertexId; 2],
 }
 
 /// Not the fork's (SolidCraft #18424): the open chain `chain` of feet on face `f` as the
 /// circle of its wall carried on, with the two vertices it ends at: `None` unless each end is
-/// a vertex of a picked edge of `f` and every foot's wall is the same circular cylinder.
+/// a vertex of a picked edge of `f`, every foot's wall is the same circular cylinder and the
+/// picked edges of `f` lie within its circle.
 ///
 /// A wall's foot that ends on the blended edge at both ends parts the face from the wall's
 /// solid as a loop does: past each end the wall's cylinder carried on leaves the blended
 /// edge's side of the face, so the blend on the part without the wall lies within the
 /// cylinder's column only where the wall's foot is in its way.
+///
+/// Only a wall standing outside its circle is carried on (a cavity's, the picked edges within
+/// the circle). The picked edges end on the circle, so they pass through any outline drawn
+/// round it: the box cut away is then the one over the whole body
+/// ([`WallColumn::outside`]), which no picked edge crosses. A wall standing within its circle
+/// (a post's, the picked edges running on outside it) would have the box round the circle
+/// cut away, whose outline crosses the picked edges: the part without the wall has them split
+/// there, the blend through each one's middle ends at the split, short of the column, and the
+/// round between the two is not made. Such a foot is not planned.
 fn carried_on(
+    k: &Kernel,
     b: &Brep,
     f: FaceId,
     chain: &[(EdgeId, bool)],
@@ -793,6 +804,26 @@ fn carried_on(
     let Ok(reference) = (o - center).unitize() else {
         return Ok(None);
     };
+    // the walls stand outside the circle where the picked edges lie within it: read at the
+    // picked edges' point farthest from the circle (their ends are on it)
+    let mut far: Option<(f64, bool)> = None;
+    for &q in picked {
+        if !edge::faces(b, q, None)?.contains(&f) {
+            continue;
+        }
+        for i in 0..EDGE_SAMPLES {
+            let s = (f64::from(i) + 0.5) / f64::from(EDGE_SAMPLES);
+            let v = edge_point(k, b, q, s)? - center;
+            let reach = (v - up * v.dot(up)).length();
+            let gap = (reach - radius).abs();
+            if far.is_none_or(|(most, _)| gap > most) {
+                far = Some((gap, reach < radius));
+            }
+        }
+    }
+    if !far.is_some_and(|(_, within)| within) {
+        return Ok(None);
+    }
     Ok(Some(Carried {
         circle: WallPiece::Arc {
             center,
@@ -801,8 +832,6 @@ fn carried_on(
             radius,
             sweep: std::f64::consts::TAU,
         },
-        center,
-        radius,
         ends: [start, end],
     }))
 }
@@ -982,8 +1011,8 @@ fn half_space_column(
 }
 
 /// Each wall loop a blend of `size` on the edges `picked` runs into, as the column the
-/// application sweeps from it (the module docs), each wall whose foot is left open with
-/// both ends on the picked edges, as its cylinder carried on whole
+/// application sweeps from it (the module docs), each wall whose foot is left open with both
+/// ends on the picked edges and stands outside its circle, as its cylinder carried on whole
 /// ([`WallColumn::open_ends`]), and each open run of planar walls with one leaning over the
 /// face, as their half-spaces ([`WallColumn::half_spaces`]). Empty where there is none.
 ///
@@ -1047,7 +1076,7 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Ve
                 Some((closed, loose)) => {
                     let mut carried = Vec::new();
                     for chain in &loose {
-                        match carried_on(b, f, chain, &walls, picked, up)? {
+                        match carried_on(k, b, f, chain, &walls, picked, up)? {
                             Some(c) => carried.push(c),
                             None => break,
                         }
@@ -1175,36 +1204,17 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Ve
             }
             for Carried {
                 circle,
-                center,
-                radius,
                 ends: open_ends,
             } in carried
             {
                 let [start, _] = open_ends;
                 let at = vertex::point(b, start)?;
-                // the walls stand outside the circle where the picked edges lie within it: read
-                // at the picked edges' point farthest from the circle (their ends are on it)
-                let mut far: Option<(f64, bool)> = None;
-                for &q in &on_face {
-                    for i in 0..EDGE_SAMPLES {
-                        let s = (f64::from(i) + 0.5) / f64::from(EDGE_SAMPLES);
-                        let v = edge_point(k, b, q, s)? - center;
-                        let reach = (v - up * v.dot(up)).length();
-                        let gap = (reach - radius).abs();
-                        if far.is_none_or(|(most, _)| gap > most) {
-                            far = Some((gap, reach < radius));
-                        }
-                    }
-                }
-                let outside = far.is_some_and(|(_, within)| within);
-                let around = if outside {
-                    corners
-                        .iter()
-                        .map(|&c| WallPiece::Line { a: c, b: c })
-                        .collect()
-                } else {
-                    vec![circle.clone()]
-                };
+                // the walls stand outside the circle ([`carried_on`]): the box below over the
+                // whole body
+                let around: Vec<WallPiece> = corners
+                    .iter()
+                    .map(|&c| WallPiece::Line { a: c, b: c })
+                    .collect();
                 let Some(box_corners) = box_around(&around, at, up, size) else {
                     continue;
                 };
@@ -1217,7 +1227,7 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Ve
                     box_corners,
                     at,
                     tolerance,
-                    outside,
+                    outside: true,
                     open_ends: Some(open_ends),
                     half_spaces: Vec::new(),
                     convex: true,
