@@ -818,7 +818,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                 && to.is_none()
                 && references.is_empty()
                 && face_names_owned_by(doc, components, before, f, f.component)
-                && points.as_ref().is_none_or(|sp| own_sketch(doc, components, sp.sketch.0, f.component))
+                && points.as_ref().is_none_or(|sp| sp.point_features.is_empty() && own_sketch(doc, components, sp.sketch.0, f.component))
                 && boolean_targets_local(doc, components, before, f, Operation::Cut, &[])
         }
         // A thread finds its faces on its target bodies, or (an older thread without them) on its

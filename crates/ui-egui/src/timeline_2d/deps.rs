@@ -96,10 +96,15 @@ impl DependencyGraph {
         for f in &doc.features {
             let mut prereqs = BTreeSet::new();
 
-            // 1. Direct input sketches (profiles, paths, guides, holes, etc.)
+            // 1. Direct input sketches (profiles, paths, guides, holes, etc.) and dynamic point sketches
             for sketch_id in f.kind.input_sketches() {
                 if sketch_id != f.id && id_to_index.contains_key(&sketch_id) {
                     prereqs.insert(sketch_id);
+                }
+            }
+            for pf in f.kind.feature_point_ids() {
+                if pf.0 != f.id && id_to_index.contains_key(&pf.0) {
+                    prereqs.insert(pf.0);
                 }
             }
 

@@ -8296,6 +8296,14 @@ pub(crate) fn displayed_selection(app: &SolveApp, item: &Sel) -> Vec<Sel> {
                             && (inp.items.contains(item) || d.list_hover.as_ref().is_some_and(|(hi, hs)| *hi == idx && hs == item))
                     })
                 });
+                let as_feature_points = !as_feature_bodies
+                    && app.dialog.as_ref().is_some_and(|d| {
+                        d.inputs.iter().enumerate().any(|(idx, inp)| {
+                            inp.accept & crate::selection::POINTS != 0
+                                && inp.accept & crate::selection::FEATURES != 0
+                                && (inp.items.contains(item) || d.list_hover.as_ref().is_some_and(|(hi, hs)| *hi == idx && hs == item))
+                        })
+                    });
                 if as_feature_bodies {
                     let st = crate::open_meshing::shown_world(app);
                     st.feature_body_names(*id)
@@ -8303,6 +8311,16 @@ pub(crate) fn displayed_selection(app: &SolveApp, item: &Sel) -> Vec<Sel> {
                         .filter(|name| app.body_visible(name))
                         .map(|name| Sel::Body { name: name.to_string() })
                         .collect()
+                } else if as_feature_points {
+                    let st = crate::open_meshing::shown_world(app);
+                    st.sketch(*id)
+                        .map(|ss| {
+                            solidcraft_engine::doc::sketch_hole_point_ids(&ss.sketch)
+                                .into_iter()
+                                .map(|pid| Sel::SketchPoint { id: format!("{id}:{pid}") })
+                                .collect()
+                        })
+                        .unwrap_or_default()
                 } else {
                     feature_geometry(app, *id)
                 }
@@ -11239,12 +11257,27 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         .as_ref()
         .and_then(|d| d.active_input())
         .is_some_and(|inp| inp.accept & crate::selection::BODIES != 0 && inp.accept & crate::selection::FEATURES != 0);
+    let feature_point_pick = !feature_body_pick
+        && app
+            .dialog
+            .as_ref()
+            .and_then(|d| d.active_input())
+            .is_some_and(|inp| inp.accept & crate::selection::POINTS != 0 && inp.accept & crate::selection::FEATURES != 0);
     let mut hovered = app
         .viewport
         .hover_feature
         .map(|id| {
             if feature_body_pick {
                 st.feature_body_names(id).into_iter().filter(|name| app.body_visible(name)).map(|name| Sel::Body { name: name.to_string() }).collect()
+            } else if feature_point_pick {
+                st.sketch(id)
+                    .map(|ss| {
+                        solidcraft_engine::doc::sketch_hole_point_ids(&ss.sketch)
+                            .into_iter()
+                            .map(|pid| Sel::SketchPoint { id: format!("{id}:{pid}") })
+                            .collect()
+                    })
+                    .unwrap_or_default()
             } else {
                 feature_geometry(app, id)
             }

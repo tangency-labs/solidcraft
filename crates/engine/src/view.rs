@@ -1972,7 +1972,7 @@ pub(crate) struct ConsumedSketches {
 fn consumed_sketches(doc: &solidcraft_doc::Document) -> impl Iterator<Item = u64> + '_ {
     use solidcraft_doc::{FeatureKind, SketchPoints};
     sketch_work::add(doc.features.len() as u64);
-    doc.features.iter().filter_map(|f| match &f.kind {
+    doc.features.iter().flat_map(|f| match &f.kind {
         FeatureKind::Extrude { sketch, .. }
         | FeatureKind::Revolve { sketch, .. }
         | FeatureKind::CellGrid { sketch, .. }
@@ -1981,10 +1981,17 @@ fn consumed_sketches(doc: &solidcraft_doc::Document) -> impl Iterator<Item = u64
         | FeatureKind::SheetContour { sketch, .. }
         | FeatureKind::SheetTab { sketch, .. }
         | FeatureKind::SheetBead { sketch, .. }
-        | FeatureKind::Hole { points: Some(SketchPoints { sketch, single: false, .. }), .. }
         | FeatureKind::SheetPerforate { sketch: Some(sketch), .. }
-        | FeatureKind::SheetFlange { profile: Some(sketch), .. } => Some(sketch.0),
-        _ => None,
+        | FeatureKind::SheetFlange { profile: Some(sketch), .. } => vec![sketch.0],
+        FeatureKind::Hole { points: Some(SketchPoints { sketch, point_features, single: false, .. }), .. } => {
+            let mut ids = Vec::with_capacity(usize::from(sketch.0 != 0) + point_features.len());
+            if sketch.0 != 0 {
+                ids.push(sketch.0);
+            }
+            ids.extend(point_features.iter().map(|id| id.0));
+            ids
+        }
+        _ => Vec::new(),
     })
 }
 

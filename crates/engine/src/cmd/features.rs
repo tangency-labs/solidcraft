@@ -369,7 +369,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&HOLE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
-            "position: [x,y,z] (numbers, or length expressions the hole follows) on a face of a body: the hole starts at that face, its depths are measured from it, and material above it (a body over it, a taller wall beside it) is left standing; an outside position with a direction and a depth or to moves along the direction to the first face hit, and depths including cb_depth are measured from that face (the reply says how far it moved); a position on no face is otherwise refused; from_position?: bool (default false; start at position itself, measuring depths from there, with no run-on above it; give a direction, and omit to; refused when position is already on a face) | sketch + points: [sketch point ids] (one hole each, perpendicular to the sketch, into the material on whichever side of the sketch plane it is) | sketch alone (every sketch point: standalone points and circle centres); ",
+            "position: [x,y,z] (numbers, or length expressions the hole follows) on a face of a body: the hole starts at that face, its depths are measured from it, and material above it (a body over it, a taller wall beside it) is left standing; an outside position with a direction and a depth or to moves along the direction to the first face hit, and depths including cb_depth are measured from that face (the reply says how far it moved); a position on no face is otherwise refused; from_position?: bool (default false; start at position itself, measuring depths from there, with no run-on above it; give a direction, and omit to; refused when position is already on a face) | sketch + points: [sketch point ids] (one hole each, perpendicular to the sketch, into the material on whichever side of the sketch plane it is) | sketch alone (every sketch point: standalone points and circle centres) | point_features: [sketch ids|names] (upstream sketch features whose live hole-site points are resolved dynamically on every rebuild); ",
             "flip?: bool (sketch points: drill to the other side); ",
             "single?: bool (with one sketch point: a Single hole that follows the point, drilled into the face there); ",
             "direction?: [x,y,z], each a number or an expression with no unit (\"-sin(t)\") the hole follows as the parameters change (default: into the face, against its outward normal; where faces of several bodies meet there, the face of a body in `targets`; one that leaves the face is kept: the hole removes nothing and says so; ignored with sketch points unless single); ",
@@ -7720,16 +7720,34 @@ fn hole(s: &mut Session, p: &Value) -> Result<Value> {
 /// A hole: `solid.hole`'s, or the mounting hole of press-in hardware (`sheet.hardware`, #17752),
 /// which names its `hardware` and has no thread of its own.
 pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware: Option<solidcraft_doc::Hardware>) -> Result<Value> {
-    // At sketch points: the holes go perpendicular to the sketch and follow its points.
-    let points = match (p.get("sketch"), p.get("points"), p.get("position")) {
-        (Some(_), Some(_), _) | (Some(_), None, None) => {
+    // At sketch points and/or dynamic upstream sketch features (`point_features`): the holes go
+    // perpendicular to the sketch and follow its live points.
+    let mut point_features = feature_body_refs(s, p, "point_features", cmd)?;
+    for id in &point_features {
+        if let Some(f) = s.doc.feature(id.0)
+            && !f.kind.can_supply_points()
+        {
+            return Err(bad(cmd, format!("`{}` is not a sketch", f.name)));
+        }
+    }
+    let has_position = p.get("position").is_some_and(|v| !v.is_null());
+    if !point_features.is_empty() && has_position {
+        return Err(bad(cmd, "give either `position` or `point_features`, not both"));
+    }
+    let flip = p.get("flip").and_then(Value::as_bool).unwrap_or(false);
+    let single = p.get("single").and_then(Value::as_bool).unwrap_or(false);
+    if !point_features.is_empty() && single {
+        return Err(bad(cmd, "a `single` hole cannot use `point_features`"));
+    }
+    let points = match (p.get("sketch").filter(|v| !v.is_null()), p.get("points").filter(|v| !v.is_null()), has_position) {
+        (Some(_), Some(_), _) | (Some(_), None, false) if point_features.is_empty() || p.get("points").is_some_and(|v| !v.is_null()) => {
             let sketch = feature_sketch(s, p, cmd)?;
             // No points named: every sketch point (standalone points and circle centres, not
             // line or arc ends, not the origin).
-            let ids = if p.get("points").is_some() { string_list(cmd, p, "points")? } else { sketch_hole_points(s, sketch) };
+            let ids = if p.get("points").is_some_and(|v| !v.is_null()) { string_list(cmd, p, "points")? } else { sketch_hole_points(s, sketch) };
             // With no points named, an empty list is the sketch's: it is not built yet, or has
             // nothing to drill at (#31568).
-            if ids.is_empty() && p.get("points").is_none() {
+            if ids.is_empty() && p.get("points").is_none_or(Value::is_null) {
                 // A sketch not built (suppressed, or past the history marker) has no points read:
                 // it says which, and asks where neither is known.
                 if s.model.state().sketch(sketch).is_none() {
@@ -7748,7 +7766,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
                     "the sketch has no points or circle centres to drill at (line and arc ends are not hole sites): add a point where each hole goes",
                 ));
             }
-            if ids.is_empty() || ids.len() > 10_000 {
+            if (ids.is_empty() && point_features.is_empty()) || ids.len() > 10_000 {
                 return Err(bad(cmd, "`points` must list 1…10000 sketch point ids"));
             }
             let st = s.model.state();
@@ -7760,14 +7778,40 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             }
             let n = ss.plane.normal();
             let first = ids.first().and_then(|id| ss.sketch.point_by_ref(id)).map(|q| ss.plane.to_world(q.pos)).unwrap_or_default();
-            let flip = p.get("flip").and_then(Value::as_bool).unwrap_or(false);
             // A Single hole at one sketch point (#2110): it follows the point, drilled into the
             // face there rather than across the sketch.
-            let single = p.get("single").and_then(Value::as_bool).unwrap_or(false);
             if single && (ids.len() != 1 || flip) {
                 return Err(bad(cmd, "a `single` hole takes one sketch point and no `flip`"));
             }
-            Some((solidcraft_doc::SketchPoints { sketch: SketchId(sketch), ids, flip, single, legacy_face_roles: false }, first, -n))
+            Some((solidcraft_doc::SketchPoints { sketch: SketchId(sketch), ids, point_features, flip, single, legacy_face_roles: false }, first, -n))
+        }
+        (sketch_opt, None, false) if !point_features.is_empty() => {
+            if sketch_opt.is_some() {
+                let sketch = solidcraft_doc::FeatureId(feature_sketch(s, p, cmd)?);
+                if !point_features.contains(&sketch) {
+                    point_features.insert(0, sketch);
+                }
+            }
+            let st = s.model.state();
+            let mut first = Vec3::ZERO;
+            let mut normal = Vec3::Z;
+            for id in &point_features {
+                if let Some(ss) = st.sketch(id.0) {
+                    let ids = solidcraft_doc::sketch_hole_point_ids(&ss.sketch);
+                    if let Some(pid) = ids.first()
+                        && let Some(pt) = ss.sketch.point_by_ref(pid)
+                    {
+                        first = ss.plane.to_world(pt.pos);
+                        normal = ss.plane.normal();
+                        break;
+                    }
+                }
+            }
+            Some((
+                solidcraft_doc::SketchPoints { sketch: SketchId(0), ids: Vec::new(), point_features, flip, single: false, legacy_face_roles: false },
+                first,
+                -normal,
+            ))
         }
         _ => None,
     };
@@ -8551,138 +8595,7 @@ mod body_face_at_tests;
 fn sketch_hole_points(s: &Session, sketch: u64) -> Vec<String> {
     let st = s.model.state();
     let Some(ss) = st.sketch(sketch) else { return Vec::new() };
-    let mut ends: Vec<usize> = Vec::new();
-    // An arc's centre (a filleted corner's, say) is geometry of the arc, not a hole site, unless a
-    // circle or ellipse is centred there too.
-    let closed_centres: Vec<usize> = ss
-        .sketch
-        .curves
-        .iter()
-        .filter_map(|c| match &c.kind {
-            solidcraft_sketch::CurveKind::Circle { c, .. } | solidcraft_sketch::CurveKind::Ellipse { c, .. } => Some(*c),
-            _ => None,
-        })
-        .collect();
-    for c in &ss.sketch.curves {
-        match &c.kind {
-            solidcraft_sketch::CurveKind::Circle { .. } => {}
-            solidcraft_sketch::CurveKind::Arc { c, a, b } => {
-                ends.extend([*a, *b]);
-                if !closed_centres.contains(c) {
-                    ends.push(*c);
-                }
-            }
-            solidcraft_sketch::CurveKind::Line { a, b } => ends.extend([*a, *b]),
-            solidcraft_sketch::CurveKind::Ellipse { m, .. } => ends.push(*m),
-            solidcraft_sketch::CurveKind::Spline { pts, .. } => ends.extend(pts.iter().copied()),
-            solidcraft_sketch::CurveKind::Conic { a, b, apex, .. } => ends.extend([*a, *b, *apex]),
-        }
-    }
-    // A construction rectangle's centre sits at the midpoint of its construction diagonal: it is
-    // the rectangle's reference geometry, not a hole site. It counts as that only when the diagonal
-    // closes a rectangle: each of its ends has exactly two other lines, the four reach the same two
-    // corners, and every line at any of the four corners (the edges and both diagonals) is
-    // construction.
-    let lines: Vec<(&solidcraft_sketch::Curve, [usize; 2])> = ss
-        .sketch
-        .curves
-        .iter()
-        .filter_map(|c| match &c.kind {
-            solidcraft_sketch::CurveKind::Line { a, b } => Some((c, [*a, *b])),
-            _ => None,
-        })
-        .collect();
-    let at = |v: usize| lines.iter().filter(move |(_, e)| e.contains(&v));
-    let construction_rectangle_centre = |l: usize| -> bool {
-        let Some(diag) = ss.sketch.curves.get(l) else { return false };
-        let solidcraft_sketch::CurveKind::Line { a, b } = &diag.kind else { return false };
-        let (a, b) = (*a, *b);
-        let far = |v: usize| -> Vec<usize> {
-            let mut f: Vec<usize> = at(v).filter(|(_, e)| *e != [a, b] && *e != [b, a]).map(|(_, e)| if e[0] == v { e[1] } else { e[0] }).collect();
-            f.sort_unstable();
-            f
-        };
-        let (fa, fb) = (far(a), far(b));
-        fa.len() == 2 && fa == fb && !fa.contains(&a) && !fa.contains(&b) && [a, b, fa[0], fa[1]].iter().all(|&v| at(v).all(|(c, _)| c.construction))
-    };
-    for con in &ss.sketch.constraints {
-        if let solidcraft_sketch::ConstraintKind::Midpoint { p, l } = &con.kind
-            && construction_rectangle_centre(*l)
-        {
-            ends.push(*p);
-        }
-    }
-    // A circular pattern's centre (whether made for the pattern, a lone guide point, or a
-    // construction or projected circle's or ellipse's centre) is rotation reference geometry, not
-    // a hole site, unless an authored regular circle or ellipse is centred there or the point is
-    // itself patterned as a standalone point.
-    let mut circular_centres: Vec<usize> = ss
-        .sketch
-        .patterns
-        .iter()
-        .filter_map(|pat| match &pat.kind {
-            solidcraft_sketch::SketchPatternKind::Circular { center, .. } => ss.sketch.resolve_point(center),
-            solidcraft_sketch::SketchPatternKind::Rectangular { .. } => None,
-        })
-        .chain(ss.sketch.constraints.iter().filter_map(|con| match &con.kind {
-            solidcraft_sketch::ConstraintKind::PatternPoint { center: Some(c), .. } => Some(*c),
-            _ => None,
-        }))
-        .collect();
-    circular_centres.sort_unstable();
-    circular_centres.dedup();
-    let regular_closed_at = |pt: usize| {
-        ss.sketch.curves.iter().any(|cu| {
-            !cu.construction
-                && cu.link.is_none()
-                && matches!(
-                    &cu.kind,
-                    solidcraft_sketch::CurveKind::Circle { c: cc, .. } | solidcraft_sketch::CurveKind::Ellipse { c: cc, .. } if *cc == pt
-                )
-        })
-    };
-    let construction_closed_at = |pt: usize| {
-        ss.sketch.curves.iter().any(|cu| {
-            cu.construction
-                && matches!(
-                    &cu.kind,
-                    solidcraft_sketch::CurveKind::Circle { c: cc, .. } | solidcraft_sketch::CurveKind::Ellipse { c: cc, .. } if *cc == pt
-                )
-        })
-    };
-    let patterned_point =
-        |c: usize| {
-            ss.sketch.patterns.iter().any(|pat| {
-                let seeds: Vec<usize> =
-                    pat.entities.iter().filter(|id| ss.sketch.curve_index(id).is_none()).filter_map(|id| ss.sketch.resolve_point(id)).collect();
-                seeds.contains(&c)
-                    || pat.instances.iter().flat_map(|inst| &inst.points).any(|(seed, copy)| {
-                        ss.sketch.resolve_point(copy) == Some(c) && ss.sketch.resolve_point(seed).is_some_and(|s| seeds.contains(&s))
-                    })
-            }) || ss.sketch.constraints.iter().any(|con| {
-                matches!(&con.kind, solidcraft_sketch::ConstraintKind::PatternPoint { p, q, .. }
-                if (*p == c || *q == c) && !ss.sketch.curves.iter().any(|cu| cu.kind.uses(*p)))
-            })
-        };
-    for c in circular_centres {
-        if !ends.contains(&c) && !regular_closed_at(c) && !patterned_point(c) {
-            ends.push(c);
-        }
-        if let Some(pc) = ss.sketch.point(c) {
-            for (i, p) in ss.sketch.points.iter().enumerate() {
-                if solidcraft_kernel::curves::ordered_nearby_points(&[p.pos], &[pc], 1e-6, 16).unwrap_or(false)
-                    && (p.link.is_some() || construction_closed_at(i))
-                    && !ends.contains(&i)
-                    && !regular_closed_at(i)
-                    && !patterned_point(i)
-                {
-                    ends.push(i);
-                }
-            }
-        }
-    }
-    // A point marked construction (#18448) is reference geometry too.
-    ss.sketch.points.iter().enumerate().filter(|(i, p)| p.id != "origin" && !p.construction && !ends.contains(i)).map(|(_, p)| p.id.clone()).collect()
+    solidcraft_doc::sketch_hole_point_ids(&ss.sketch)
 }
 
 pub(super) fn face_points(s: &Session, p: &Value, cmd: &str) -> Result<Vec<Vec3>> {

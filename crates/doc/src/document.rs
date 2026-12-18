@@ -5043,11 +5043,18 @@ impl MeshData {
     }
 }
 
-/// Points of a sketch, by id.
+/// Points of a sketch, by id, and/or upstream sketch features whose live hole-site points are
+/// resolved dynamically on every rebuild.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 pub struct SketchPoints {
+    #[serde(default)]
     pub sketch: SketchId,
+    #[serde(default)]
     pub ids: Vec<String>,
+    /// Upstream sketch features whose live hole-site points (standalone points and circle centres)
+    /// are resolved dynamically alongside `sketch` / `ids`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub point_features: Vec<FeatureId>,
     /// Drill the other way: away from the side the holes would go into by themselves.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub flip: bool,
@@ -5059,6 +5066,143 @@ pub struct SketchPoints {
     /// Once a point is gone, those names would refer to other holes, so use point names.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub legacy_face_roles: bool,
+}
+
+/// The ids of the points in `sketch` that count as hole sites: standalone points and circle or
+/// ellipse centres, excluding line/arc/spline/conic endpoints, arc centres without a concentric
+/// circle/ellipse, construction-rectangle centres, circular-pattern centres, construction points,
+/// and the sketch origin.
+pub fn sketch_hole_point_ids(sketch: &solidcraft_sketch::Sketch) -> Vec<String> {
+    let mut ends: Vec<usize> = Vec::new();
+    // An arc's centre (a filleted corner's, say) is geometry of the arc, not a hole site, unless a
+    // circle or ellipse is centred there too.
+    let closed_centres: Vec<usize> = sketch
+        .curves
+        .iter()
+        .filter_map(|c| match &c.kind {
+            solidcraft_sketch::CurveKind::Circle { c, .. } | solidcraft_sketch::CurveKind::Ellipse { c, .. } => Some(*c),
+            _ => None,
+        })
+        .collect();
+    for c in &sketch.curves {
+        match &c.kind {
+            solidcraft_sketch::CurveKind::Circle { .. } => {}
+            solidcraft_sketch::CurveKind::Arc { c, a, b } => {
+                ends.extend([*a, *b]);
+                if !closed_centres.contains(c) {
+                    ends.push(*c);
+                }
+            }
+            solidcraft_sketch::CurveKind::Line { a, b } => ends.extend([*a, *b]),
+            solidcraft_sketch::CurveKind::Ellipse { m, .. } => ends.push(*m),
+            solidcraft_sketch::CurveKind::Spline { pts, .. } => ends.extend(pts.iter().copied()),
+            solidcraft_sketch::CurveKind::Conic { a, b, apex, .. } => ends.extend([*a, *b, *apex]),
+        }
+    }
+    // A construction rectangle's centre sits at the midpoint of its construction diagonal: it is
+    // the rectangle's reference geometry, not a hole site. It counts as that only when the diagonal
+    // closes a rectangle: each of its ends has exactly two other lines, the four reach the same two
+    // corners, and every line at any of the four corners (the edges and both diagonals) is
+    // construction.
+    let lines: Vec<(&solidcraft_sketch::Curve, [usize; 2])> = sketch
+        .curves
+        .iter()
+        .filter_map(|c| match &c.kind {
+            solidcraft_sketch::CurveKind::Line { a, b } => Some((c, [*a, *b])),
+            _ => None,
+        })
+        .collect();
+    let at = |v: usize| lines.iter().filter(move |(_, e)| e.contains(&v));
+    let construction_rectangle_centre = |l: usize| -> bool {
+        let Some(diag) = sketch.curves.get(l) else { return false };
+        let solidcraft_sketch::CurveKind::Line { a, b } = &diag.kind else { return false };
+        let (a, b) = (*a, *b);
+        let far = |v: usize| -> Vec<usize> {
+            let mut f: Vec<usize> = at(v).filter(|(_, e)| *e != [a, b] && *e != [b, a]).map(|(_, e)| if e[0] == v { e[1] } else { e[0] }).collect();
+            f.sort_unstable();
+            f
+        };
+        let (fa, fb) = (far(a), far(b));
+        fa.len() == 2 && fa == fb && !fa.contains(&a) && !fa.contains(&b) && [a, b, fa[0], fa[1]].iter().all(|&v| at(v).all(|(c, _)| c.construction))
+    };
+    for con in &sketch.constraints {
+        if let solidcraft_sketch::ConstraintKind::Midpoint { p, l } = &con.kind
+            && construction_rectangle_centre(*l)
+        {
+            ends.push(*p);
+        }
+    }
+    // A circular pattern's centre (whether made for the pattern, a lone guide point, or a
+    // construction or projected circle's or ellipse's centre) is rotation reference geometry, not
+    // a hole site, unless an authored regular circle or ellipse is centred there or the point is
+    // itself patterned as a standalone point.
+    let mut circular_centres: Vec<usize> = sketch
+        .patterns
+        .iter()
+        .filter_map(|pat| match &pat.kind {
+            solidcraft_sketch::SketchPatternKind::Circular { center, .. } => sketch.resolve_point(center),
+            solidcraft_sketch::SketchPatternKind::Rectangular { .. } => None,
+        })
+        .chain(sketch.constraints.iter().filter_map(|con| match &con.kind {
+            solidcraft_sketch::ConstraintKind::PatternPoint { center: Some(c), .. } => Some(*c),
+            _ => None,
+        }))
+        .collect();
+    circular_centres.sort_unstable();
+    circular_centres.dedup();
+    let regular_closed_at = |pt: usize| {
+        sketch.curves.iter().any(|cu| {
+            !cu.construction
+                && cu.link.is_none()
+                && matches!(
+                    &cu.kind,
+                    solidcraft_sketch::CurveKind::Circle { c: cc, .. } | solidcraft_sketch::CurveKind::Ellipse { c: cc, .. } if *cc == pt
+                )
+        })
+    };
+    let construction_closed_at = |pt: usize| {
+        sketch.curves.iter().any(|cu| {
+            cu.construction
+                && matches!(
+                    &cu.kind,
+                    solidcraft_sketch::CurveKind::Circle { c: cc, .. } | solidcraft_sketch::CurveKind::Ellipse { c: cc, .. } if *cc == pt
+                )
+        })
+    };
+    let patterned_point = |c: usize| {
+        sketch.patterns.iter().any(|pat| {
+            let seeds: Vec<usize> =
+                pat.entities.iter().filter(|id| sketch.curve_index(id).is_none()).filter_map(|id| sketch.resolve_point(id)).collect();
+            seeds.contains(&c)
+                || pat
+                    .instances
+                    .iter()
+                    .flat_map(|inst| &inst.points)
+                    .any(|(seed, copy)| sketch.resolve_point(copy) == Some(c) && sketch.resolve_point(seed).is_some_and(|s| seeds.contains(&s)))
+        }) || sketch.constraints.iter().any(|con| {
+            matches!(&con.kind, solidcraft_sketch::ConstraintKind::PatternPoint { p, q, .. }
+            if (*p == c || *q == c) && !sketch.curves.iter().any(|cu| cu.kind.uses(*p)))
+        })
+    };
+    for c in circular_centres {
+        if !ends.contains(&c) && !regular_closed_at(c) && !patterned_point(c) {
+            ends.push(c);
+        }
+        if let Some(pc) = sketch.point(c) {
+            for (i, p) in sketch.points.iter().enumerate() {
+                if solidcraft_kernel::curves::ordered_nearby_points(&[p.pos], &[pc], 1e-6, 16).unwrap_or(false)
+                    && (p.link.is_some() || construction_closed_at(i))
+                    && !ends.contains(&i)
+                    && !regular_closed_at(i)
+                    && !patterned_point(i)
+                {
+                    ends.push(i);
+                }
+            }
+        }
+    }
+    // A point marked construction (#18448) is reference geometry too.
+    sketch.points.iter().enumerate().filter(|(i, p)| p.id != "origin" && !p.construction && !ends.contains(i)).map(|(_, p)| p.id.clone()).collect()
 }
 
 /// A component: a node of the design tree that owns sketches, features and bodies. The root
@@ -6451,6 +6595,25 @@ impl FeatureKind {
                 | FeatureKind::Remove { .. }
                 | FeatureKind::FrameMemberTurn { .. }
         )
+    }
+
+    /// Whether this feature resolves any of its sketch point inputs dynamically from upstream
+    /// features (`point_features`).
+    pub fn has_feature_point_inputs(&self) -> bool {
+        !self.feature_point_ids().is_empty()
+    }
+
+    /// Upstream sketch feature ids referenced dynamically as point inputs (`point_features`).
+    pub fn feature_point_ids(&self) -> &[FeatureId] {
+        match self {
+            FeatureKind::Hole { points: Some(sp), .. } => &sp.point_features,
+            _ => &[],
+        }
+    }
+
+    /// Whether a feature of this kind can supply sketch points for downstream feature-point picks.
+    pub fn can_supply_points(&self) -> bool {
+        matches!(self, FeatureKind::Sketch { .. })
     }
 }
 

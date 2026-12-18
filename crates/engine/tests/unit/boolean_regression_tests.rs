@@ -6143,3 +6143,106 @@ fn filling_a_hex_pocket_preserves_a_side_hole_ending_at_its_corner() {
     let got = solidcraft_kernel::measure(&bodies[0].body).unwrap().volume;
     assert!((got - want).abs() < 1e-6, "{got} vs {want}");
 }
+
+/// `solid.hole` `point_features` dynamically tracks added points and growing sketch patterns
+/// across multiple upstream sketches, tolerates partial suppression/deletion with warnings, fails
+/// cleanly when 0 points remain, deduplicates mixed static+dynamic picks, and survives save/reload.
+#[test]
+fn feature_point_selection_hole_tracks_sketch_and_multi_sketch_changes() {
+    let mut s = crate::session();
+    let plate_box = s
+        .execute("solid.box", &json!({"length": 120, "width": 80, "height": 10, "corner": [0, 0, 0], "body_name": "Plate", "name": "PlateBox"}))
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+
+    // Sketch 1 on top face (Z = 10): 1 seed point + a 2-count rectangular sketch pattern -> 2 hole sites,
+    // plus a construction guide line whose endpoints must NOT be drilled.
+    let sk1 = s
+        .execute("sketch.create", &json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "HoleSk1"}))
+        .unwrap()["sketch"]
+        .as_u64()
+        .unwrap();
+    let p1 = "p1".to_string();
+    s.execute("sketch.point", &json!({"point": [15, 20], "id": p1})).unwrap();
+    s.execute("sketch.line", &json!({"points": [[5, 5], [115, 5]], "ids": ["guide"], "construction": true})).unwrap();
+    let pat =
+        s.execute("sketch.pattern.rectangular", &json!({"entities": [p1], "direction": "guide", "count": 2, "spacing": 20})).unwrap()["pattern"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    s.execute("sketch.finish", &json!({})).unwrap();
+
+    // Sketch 2 on top face (Z = 10): 1 standalone point.
+    let sk2 = s
+        .execute("sketch.create", &json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "HoleSk2"}))
+        .unwrap()["sketch"]
+        .as_u64()
+        .unwrap();
+    s.execute("sketch.point", &json!({"point": [95, 60]})).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+
+    // Refusals: non-sketch feature, combining with `position`, or combining with `single: true`.
+    assert!(s.execute("solid.hole", &json!({"point_features": [plate_box], "diameter": 6, "depth": 10})).is_err());
+    assert!(s.execute("solid.hole", &json!({"point_features": [sk1], "position": [10, 10, 10], "diameter": 6, "depth": 10})).is_err());
+    assert!(s.execute("solid.hole", &json!({"point_features": [sk1], "single": true, "diameter": 6, "depth": 10})).is_err());
+
+    // 1. Multi-sketch dynamic Hole (`point_features: [sk1, sk2]`): 2 + 1 = 3 holes.
+    let hole_id = s.execute("solid.hole", &json!({"point_features": [sk1, sk2], "diameter": 6, "depth": 10, "name": "DynHoles"})).unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+
+    let base_vol = 120.0 * 80.0 * 10.0;
+    let one_hole_vol = std::f64::consts::PI * 3.0 * 3.0 * 10.0;
+    let plate_vol = |s: &solidcraft_engine::Session| solidcraft_kernel::measure(&s.model.state().body("Plate").unwrap().body).unwrap().volume;
+    assert!((plate_vol(&s) - (base_vol - 3.0 * one_hole_vol)).abs() < 1e-2, "expected 3 holes, got vol {}", plate_vol(&s));
+
+    // 2. Grow the sketch pattern in Sk1 (count 2 -> 4) AND add a standalone point:
+    //    total holes should automatically jump from 3 -> 6 (5 in Sk1 + 1 in Sk2)!
+    s.execute("sketch.edit", &json!({"sketch": sk1})).unwrap();
+    s.execute("sketch.pattern.rectangular", &json!({"pattern": pat, "count": 4})).unwrap();
+    s.execute("sketch.point", &json!({"point": [15, 60]})).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    assert!((plate_vol(&s) - (base_vol - 6.0 * one_hole_vol)).abs() < 1e-2, "expected 6 holes after sketch edit, got vol {}", plate_vol(&s));
+
+    // 3. Partial-failure tolerance: suppressing Sk2 warns and still drills Sk1's 5 holes.
+    s.execute("timeline.suppress", &json!({"feature": sk2, "suppressed": true})).unwrap();
+    assert!((plate_vol(&s) - (base_vol - 5.0 * one_hole_vol)).abs() < 1e-2, "expected 5 holes with Sk2 suppressed, got vol {}", plate_vol(&s));
+    assert!(
+        s.model.result(hole_id).unwrap().warning.as_deref().is_some_and(|w| w.contains("suppressed")),
+        "expected suppression warning: {:?}",
+        s.model.result(hole_id).unwrap().warning
+    );
+
+    // 4. Deleting Sk2 does NOT cascade-delete DynHoles; it warns and still drills Sk1's 5 holes.
+    s.execute("timeline.delete", &json!({"feature": sk2})).unwrap();
+    assert!(s.doc.feature(hole_id).is_some(), "Hole with point_features must survive deleting one of its sketches");
+    assert!((plate_vol(&s) - (base_vol - 5.0 * one_hole_vol)).abs() < 1e-2, "expected 5 holes after deleting Sk2, got vol {}", plate_vol(&s));
+    assert!(
+        s.model.result(hole_id).unwrap().warning.as_deref().is_some_and(|w| w.contains("no longer exists")),
+        "expected missing-feature warning: {:?}",
+        s.model.result(hole_id).unwrap().warning
+    );
+
+    // 5. Suppressing the last remaining sketch (Sk1) leaves 0 points and errors cleanly.
+    s.execute("timeline.suppress", &json!({"feature": sk1, "suppressed": true})).unwrap();
+    assert!(s.model.result(hole_id).unwrap().error.as_deref().is_some_and(|e| e.contains("no sketch points remain")));
+    assert!((plate_vol(&s) - base_vol).abs() < 1e-2, "no holes should be cut when all point_features are unavailable");
+
+    // 6. Unsuppress Sk1 and verify save/reload round-trip preserves `point_features`.
+    s.execute("timeline.suppress", &json!({"feature": sk1, "suppressed": false})).unwrap();
+    let saved = serde_json::to_string(&*s.doc).unwrap();
+    let loaded = solidcraft_doc::format::read(&saved).unwrap();
+    assert_eq!(loaded.feature(hole_id).unwrap().kind.feature_point_ids(), &[solidcraft_doc::FeatureId(sk1), solidcraft_doc::FeatureId(sk2)]);
+
+    // 7. Mixed static `sketch` + `points` AND dynamic `point_features` naming the same sketch
+    //    deduplicates overlapping points cleanly (still 5 holes, never double-drilled).
+    s.execute("timeline.delete", &json!({"feature": hole_id})).unwrap();
+    let mixed_id = s
+        .execute("solid.hole", &json!({"sketch": sk1, "points": [p1], "point_features": [sk1], "diameter": 6, "depth": 10, "name": "MixedHoles"}))
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    assert!(s.model.result(mixed_id).unwrap().error.is_none());
+    assert!((plate_vol(&s) - (base_vol - 5.0 * one_hole_vol)).abs() < 1e-2, "mixed static+dynamic must deduplicate, got vol {}", plate_vol(&s));
+}

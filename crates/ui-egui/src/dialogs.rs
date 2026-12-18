@@ -793,9 +793,10 @@ fn single_hole_inputs() -> Vec<SelInput> {
     v
 }
 
-/// The Multiple hole placement's inputs: sketch points and the optional bodies to cut (#25466).
+/// The Multiple hole placement's inputs: sketch points (or upstream Sketch features) and the
+/// optional bodies to cut (#25466).
 fn multiple_hole_inputs() -> Vec<SelInput> {
-    vec![SelInput::new("Points", selection::POINTS, true), hole_targets_input()]
+    vec![SelInput::new("Points", selection::POINT_OR_FEATURE, true), hole_targets_input()]
 }
 
 /// The rest of the Hole dialog: placement, extents, tap type and drill point.
@@ -2190,6 +2191,10 @@ impl Dialog {
                 Sel::Feature { id } => s.doc.feature(*id).is_some_and(|f| f.kind.can_supply_bodies()),
                 _ => true,
             };
+            let feature_point_ok = match sel {
+                Sel::Feature { id } => s.doc.feature(*id).is_some_and(|f| f.kind.can_supply_points()),
+                _ => true,
+            };
             let takes = |i: &SelInput| {
                 fits(i.accept, sel)
                     && (as_curve.is_none() || i.accept & CURVES != 0)
@@ -2198,6 +2203,7 @@ impl Dialog {
                     && (planar_ok || i.accept & FACES != 0 || !matches!(sel, Sel::Face { .. }))
                     && (i.accept != AXIS_PICKS || takes_as_axis(s, sel))
                     && (feature_body_ok || i.accept & BODIES == 0 || i.accept & selection::FEATURES == 0)
+                    && (feature_point_ok || i.accept & selection::POINTS == 0 || i.accept & selection::FEATURES == 0)
                     && !i.rejects(sel)
             };
             if let Some(inp) = d.inputs.iter_mut().find(|i| takes(i)) {
@@ -3454,6 +3460,28 @@ impl Dialog {
                 && !f.kind.can_supply_bodies()
             {
                 self.error = Some(format!("`{}` produces no bodies", f.name));
+                return;
+            }
+            if let Some((eid, _)) = self.editing
+                && let (Some(pick_pos), Some(edit_pos)) =
+                    (s.doc.features.iter().position(|f| f.id == id), s.doc.features.iter().position(|f| f.id == eid))
+                && pick_pos >= edit_pos
+            {
+                let pick_name = s.doc.feature(id).map_or("This feature", |f| f.name.as_str());
+                let edit_name = s.doc.feature(eid).map_or("this feature", |f| f.name.as_str());
+                self.error = Some(format!("`{pick_name}` must come before `{edit_name}` in the timeline"));
+                return;
+            }
+        }
+        // A point-or-feature input only takes Sketch features, and while editing a feature it
+        // cannot reference itself or a later timeline feature.
+        if let Sel::Feature { id } = sel
+            && self.active_input().is_some_and(|i| i.accept & selection::POINTS != 0 && i.accept & selection::FEATURES != 0)
+        {
+            if let Some(f) = s.doc.feature(id)
+                && !f.kind.can_supply_points()
+            {
+                self.error = Some(format!("`{}` produces no sketch points", f.name));
                 return;
             }
             if let Some((eid, _)) = self.editing
@@ -5131,6 +5159,8 @@ pub(crate) fn hint(inp: &SelInput) -> &'static str {
         "click sketch lines"
     } else if a & CURVES != 0 {
         "click sketch curves"
+    } else if a & selection::POINTS != 0 && a & selection::FEATURES != 0 {
+        "click sketch points, or click sketches in History or the Browser to follow their points"
     } else if a & (selection::POINTS | selection::SKETCH_POINTS) != 0 {
         "click sketch points"
     } else if inp.label == "Components" {
@@ -5670,6 +5700,9 @@ pub(crate) fn selection_label(s: &Session, names: crate::prefs::OriginPlaneNames
         Sel::Feature { id } => {
             if inp.accept & BODIES != 0 && inp.accept & selection::FEATURES != 0 {
                 let (name, detail, _) = feature_body_row(s, d, *id);
+                format!("{name} · {detail}")
+            } else if inp.accept & selection::POINTS != 0 && inp.accept & selection::FEATURES != 0 {
+                let (name, detail, _) = feature_point_row(s, d, *id);
                 format!("{name} · {detail}")
             } else {
                 s.doc.feature(*id).map(|f| f.name.clone()).unwrap_or_else(|| format!("Feature {id}"))
@@ -6576,10 +6609,10 @@ fn context_refusal(app: &SolveApp, d: &Dialog, error: &str) -> bool {
     already_linked(error) || command_disabled(app, d, error) || crate::dialogs_frame::refused_pick(error) || feature_pick_refusal(error)
 }
 
-/// A body-or-feature input's refusal of a feature that produces no bodies or comes at or after the
-/// edited feature in the timeline: guidance, not a failure of the design.
+/// A body-or-feature / point-or-feature input's refusal of an incompatible feature or one that
+/// comes at or after the edited feature in the timeline: guidance, not a failure of the design.
 fn feature_pick_refusal(error: &str) -> bool {
-    error.ends_with(" produces no bodies") || error.ends_with(" in the timeline")
+    error.ends_with(" produces no bodies") || error.ends_with(" produces no sketch points") || error.ends_with(" in the timeline")
 }
 
 /// Project's or Intersect's refusal of a pick the sketch already holds ("already intersected into
@@ -6952,9 +6985,29 @@ fn feature_body_row(s: &Session, d: &Dialog, id: u64) -> (String, String, solidc
     }
 }
 
+/// Feature name, status detail, and visual tone for a picked feature in a point-or-feature input.
+fn feature_point_row(s: &Session, d: &Dialog, id: u64) -> (String, String, solidcraft_ui_intent::form::PickTone) {
+    use solidcraft_ui_intent::form::PickTone;
+    let st = match d.editing {
+        Some((eid, _)) => s.model.state_before(eid),
+        None => s.model.state(),
+    };
+    let name = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_else(|| format!("Feature {id}"));
+    match s.doc.feature(id) {
+        None => (name, "missing feature".into(), PickTone::Error),
+        Some(f) if f.suppressed => (name, "Sketch (suppressed)".into(), PickTone::Warning),
+        Some(_) => {
+            let count = st.sketch(id).map_or(0, |ss| solidcraft_engine::doc::sketch_hole_point_ids(&ss.sketch).len());
+            let unit = if count == 1 { "point" } else { "points" };
+            let tone = if count == 0 { PickTone::Warning } else { PickTone::Normal };
+            (name, format!("Sketch ({count} {unit})"), tone)
+        }
+    }
+}
+
 /// Structured `(label, detail, tone)` for a row in an expanded picked-item list.
 /// Missing static bodies and deleted features show in `PickTone::Error`, while suppressed or
-/// 0-body features show in `PickTone::Warning` so broken inputs stand out for one-click removal.
+/// empty features show in `PickTone::Warning` so broken inputs stand out for one-click removal.
 fn selection_row_parts(
     s: &Session,
     names: crate::prefs::OriginPlaneNames,
@@ -6966,6 +7019,10 @@ fn selection_row_parts(
     match item {
         Sel::Feature { id } if inp.accept & BODIES != 0 && inp.accept & selection::FEATURES != 0 => {
             let (name, detail, tone) = feature_body_row(s, d, *id);
+            (name, Some(detail), tone)
+        }
+        Sel::Feature { id } if inp.accept & selection::POINTS != 0 && inp.accept & selection::FEATURES != 0 => {
+            let (name, detail, tone) = feature_point_row(s, d, *id);
             (name, Some(detail), tone)
         }
         Sel::Body { name } if inp.accept & BODIES != 0 => {
@@ -7545,8 +7602,10 @@ pub(crate) fn sync_feature_edit(app: &mut SolveApp) {
         | FeatureKind::Revolve { sketch, .. }
         | FeatureKind::SheetBase { sketch, .. }
         | FeatureKind::SheetContour { sketch, .. }
-        | FeatureKind::SheetTab { sketch, .. }
-        | FeatureKind::Hole { points: Some(solidcraft_engine::doc::SketchPoints { sketch, single: false, .. }), .. } => Some(**sketch),
+        | FeatureKind::SheetTab { sketch, .. } => Some(**sketch),
+        FeatureKind::Hole { points: Some(solidcraft_engine::doc::SketchPoints { sketch, point_features, single: false, .. }), .. } => {
+            (sketch.0 != 0).then_some(sketch.0).or_else(|| point_features.first().map(|id| id.0))
+        }
         _ => None,
     });
     // A new Extrude or Revolve remembers the sketch of the first profile picked in it (#27727).
@@ -11923,19 +11982,27 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                         }
                     }
                 }
+                let point_features = sel_feature_ids(sels(d, 0));
                 let all_points = d.extra.get("all_points").and_then(Value::as_bool).unwrap_or(false);
                 let flip = d.extra.get("flip").and_then(Value::as_bool).unwrap_or(false);
-                places.extend(
-                    by_sketch
-                        .into_iter()
-                        .map(|(sk, ids)| if all_points { json!({ "sketch": sk }) } else { json!({"sketch": sk, "points": ids}) })
-                        .map(|mut place| {
-                            if flip {
-                                place["flip"] = json!(true);
-                            }
-                            place
-                        }),
-                );
+                if by_sketch.is_empty() && !point_features.is_empty() {
+                    let mut place = json!({"point_features": point_features});
+                    if flip {
+                        place["flip"] = json!(true);
+                    }
+                    places.push(place);
+                } else {
+                    for (idx, (sk, ids)) in by_sketch.into_iter().enumerate() {
+                        let mut place = if all_points { json!({ "sketch": sk }) } else { json!({"sketch": sk, "points": ids}) };
+                        if idx == 0 && !point_features.is_empty() {
+                            place["point_features"] = json!(point_features);
+                        }
+                        if flip {
+                            place["flip"] = json!(true);
+                        }
+                        places.push(place);
+                    }
+                }
             } else {
                 // One hole per pick: a curved surface split at its seam is picked whole (both
                 // halves, the clicked one first), but the hole goes where it was clicked only. A
@@ -14648,7 +14715,13 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     let st = crate::open_meshing::session_world(s);
                     let kept = |id: &&String| st.sketch(sp.sketch.0).is_none_or(|ss| ss.sketch.point_by_ref(id).is_some());
                     if let Some(inp) = d.inputs.first_mut() {
-                        inp.items = sp.ids.iter().filter(kept).map(|id| Sel::SketchPoint { id: format!("{}:{id}", sp.sketch) }).collect();
+                        let mut items: Vec<Sel> = if sp.sketch.0 != 0 {
+                            sp.ids.iter().filter(kept).map(|id| Sel::SketchPoint { id: format!("{}:{id}", sp.sketch) }).collect()
+                        } else {
+                            Vec::new()
+                        };
+                        items.extend(sp.point_features.iter().map(|id| Sel::Feature { id: id.0 }));
+                        inp.items = items;
                     }
                     if sp.flip {
                         d.extra.insert("flip".into(), json!(true));
@@ -14716,7 +14789,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 }
             }
             // A hole at every point of a sketch.
-            if points.as_ref().is_some_and(|sp| sp.ids.is_empty()) {
+            if points.as_ref().is_some_and(|sp| sp.ids.is_empty() && sp.point_features.is_empty()) {
                 d.extra.insert("all_points".into(), json!(true));
             }
             // Restore participating bodies into Target Bodies (#25466). A wildcard `["*"]`

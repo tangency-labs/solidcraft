@@ -6621,7 +6621,7 @@ fn cache_key(f: &Feature, chain_fp: u64, local: u64, ctx: u64, state: u64) -> u6
         FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. } => !features.is_empty(),
         _ => false,
     };
-    if replays || f.kind.has_feature_body_inputs() {
+    if replays || f.kind.has_feature_body_inputs() || f.kind.has_feature_point_inputs() {
         chain_fp.hash(&mut h);
     }
     h.finish()
@@ -7526,7 +7526,7 @@ impl Feature {
         // A sheet's record (its surfaces, bends, cuts and pockets) is not carried by a replayed
         // change, only its body: with sheets in the design, every feature is evaluated again
         // (#6748, as the flat model's sheets were).
-        if !st.surface_sheets.is_empty() || self.kind.has_feature_body_inputs() {
+        if !st.surface_sheets.is_empty() || self.kind.has_feature_body_inputs() || self.kind.has_feature_point_inputs() {
             return None;
         }
         let named = |names: &[String]| -> Option<Vec<usize>> {
@@ -7621,7 +7621,10 @@ impl Feature {
                     let src = source_feature(doc, *id).ok()?;
                     // A copy a Move carries (#32379) is placed by that Move's motion, which these
                     // reads do not hold: such a pattern is built in full.
-                    if src.kind.has_feature_body_inputs() || moves_since(doc, st, src, self.component, doc.feature_index(self.id)).is_some() {
+                    if src.kind.has_feature_body_inputs()
+                        || src.kind.has_feature_point_inputs()
+                        || moves_since(doc, st, src, self.component, doc.feature_index(self.id)).is_some()
+                    {
                         return None;
                     }
                     match &src.kind {
@@ -7863,7 +7866,7 @@ impl Feature {
                 position_in_component: false,
                 references,
                 ..
-            } if !sp.single && references.is_empty() && !self.participants.iter().any(|n| n == "*") => {
+            } if !sp.single && sp.point_features.is_empty() && references.is_empty() && !self.participants.iter().any(|n| n == "*") => {
                 let mut read = Reads { bodies: operated(self, feature_op(self))?, ..sketch(&sp.sketch)? };
                 // The bodies it cuts are moved into its tools' frame to be drilled when placed
                 // otherwise ([`targets_as_shown`]), where the bodies about its axes are not.
@@ -19122,7 +19125,7 @@ fn in_hole_scope(scope: &[String], b: &ModelBody) -> bool {
 /// the hole is not drilled there, and drilled at the points that are left.
 fn hole_points_gone<'a>(st: &ModelState, f: &'a Feature) -> Vec<&'a str> {
     let FeatureKind::Hole { points: Some(sp), .. } = &f.kind else { return Vec::new() };
-    let Some(ss) = st.sketch(sp.sketch.0).filter(|_| !sp.single) else { return Vec::new() };
+    let Some(ss) = st.sketch(sp.sketch.0).filter(|_| !sp.single && !sp.ids.is_empty()) else { return Vec::new() };
     sp.ids.iter().filter(|id| ss.sketch.point_by_ref(id).is_none()).map(String::as_str).collect()
 }
 
@@ -19134,7 +19137,7 @@ fn backticked<S: AsRef<str>>(ids: &[S]) -> String {
 /// Where a hole drills, and the sketch point it drills at (none for a hole at a position).
 pub(crate) struct HoleSpot<'a> {
     pub(crate) at: Vec3,
-    pub(crate) point: Option<&'a str>,
+    pub(crate) point: Option<std::borrow::Cow<'a, str>>,
 }
 
 fn sketch_hole_spots<'a>(points: &'a crate::SketchPoints, sketch: &crate::SolvedSketch, limit: usize) -> Vec<HoleSpot<'a>> {
@@ -19150,7 +19153,7 @@ fn sketch_hole_spots<'a>(points: &'a crate::SketchPoints, sketch: &crate::Solved
             let i = sketch.sketch.resolve_point(id).filter(|i| drilled.insert(*i))?;
             let p = sketch.sketch.points.get(i)?;
             let name = listed.get(p.id.as_str()).copied().unwrap_or(id.as_str());
-            Some(HoleSpot { at: sketch.plane.to_world(p.pos), point: Some(name) })
+            Some(HoleSpot { at: sketch.plane.to_world(p.pos), point: Some(std::borrow::Cow::Borrowed(name)) })
         })
         .take(limit)
         .collect();
@@ -19160,6 +19163,117 @@ fn sketch_hole_spots<'a>(points: &'a crate::SketchPoints, sketch: &crate::Solved
         }
     }
     spots
+}
+
+/// Resolve static `SketchPoints::ids` together with dynamic `SketchPoints::point_features` across
+/// one or more upstream Sketch features, deduplicating per `(sketch_id, point_index)`.
+fn resolve_sketch_hole_spots<'a>(
+    doc: &Document,
+    st: &ModelState,
+    f: &'a Feature,
+    sp: &'a crate::SketchPoints,
+    limit: usize,
+    error_on_all_static_gone: bool,
+    warning: Option<&mut Option<String>>,
+) -> Result<(Vec<HoleSpot<'a>>, Vec3)> {
+    if sp.point_features.is_empty() {
+        let ss = require_sketch(doc, st, sp.sketch.0, "sketch")?;
+        let v = sketch_hole_spots(sp, ss, limit);
+        if error_on_all_static_gone && v.is_empty() && !sp.ids.is_empty() {
+            return Err(DocError::Unknown(format!("sketch point(s) {} (none of the hole's points is left in its sketch)", backticked(&sp.ids))));
+        }
+        let dir = sketch_hole_dir(st, v.iter().map(|spot| spot.at), ss.plane.normal(), hole_scope(f));
+        let dir = if sp.flip { -dir } else { dir };
+        return Ok((v, dir));
+    }
+
+    let mut spots: Vec<HoleSpot<'a>> = Vec::new();
+    let mut seen_points: std::collections::BTreeSet<(u64, usize)> = std::collections::BTreeSet::new();
+    let mut primary_normal: Option<Vec3> = None;
+    let mut local_warn: Option<String> = None;
+
+    if !sp.ids.is_empty() && sp.sketch.0 != 0 {
+        if let Some(ss) = st.sketch(sp.sketch.0) {
+            let listed: std::collections::BTreeSet<&str> = sp.ids.iter().map(String::as_str).collect();
+            let mut found_static = false;
+            for id in &sp.ids {
+                if spots.len() >= limit {
+                    break;
+                }
+                let Some(idx) = ss.sketch.resolve_point(id) else { continue };
+                if !seen_points.insert((sp.sketch.0, idx)) {
+                    continue;
+                }
+                let Some(p) = ss.sketch.points.get(idx) else { continue };
+                let name = listed.get(p.id.as_str()).copied().unwrap_or(id.as_str());
+                spots.push(HoleSpot { at: ss.plane.to_world(p.pos), point: Some(std::borrow::Cow::Borrowed(name)) });
+                found_static = true;
+            }
+            if found_static {
+                primary_normal.get_or_insert_with(|| ss.plane.normal());
+            }
+        } else {
+            let target = doc.feature(sp.sketch.0).map_or_else(|| sp.sketch.0.to_string(), |g| format!("`{}`", g.name));
+            append_warning(&mut local_warn, format!("sketch {target} is unavailable and its static points were skipped"));
+        }
+    }
+
+    let multi_sketch = sp.point_features.len() > 1 || (!sp.ids.is_empty() && sp.point_features.iter().any(|id| id.0 != sp.sketch.0));
+    let in_doc = doc.features.iter().any(|g| g.id == f.id);
+    for id in &sp.point_features {
+        let Some(src) = doc.feature(id.0) else {
+            append_warning(&mut local_warn, format!("feature `{id}` no longer exists and was skipped"));
+            continue;
+        };
+        let before = !in_doc || doc.features.iter().take_while(|g| g.id != f.id).any(|g| g.id == id.0);
+        if !before {
+            return Err(DocError::Invalid(format!("feature `{}` must come before `{}` in the timeline", src.name, f.name)));
+        }
+        if src.suppressed {
+            append_warning(&mut local_warn, format!("`{}` is left out: the feature is suppressed", src.name));
+            continue;
+        }
+        if !matches!(src.kind, FeatureKind::Sketch { .. }) {
+            append_warning(&mut local_warn, format!("`{}` is not a sketch and was skipped", src.name));
+            continue;
+        }
+        let Some(ss) = st.sketch(src.id) else {
+            append_warning(&mut local_warn, format!("sketch `{}` is not evaluated and was skipped", src.name));
+            continue;
+        };
+        let hole_ids = crate::sketch_hole_point_ids(&ss.sketch);
+        let mut found_here = false;
+        for pid in hole_ids {
+            if spots.len() >= limit {
+                break;
+            }
+            let Some(idx) = ss.sketch.resolve_point(&pid) else { continue };
+            found_here = true;
+            if !seen_points.insert((src.id, idx)) {
+                continue;
+            }
+            let Some(p) = ss.sketch.points.get(idx) else { continue };
+            let role = if multi_sketch { std::borrow::Cow::Owned(format!("s{}_{}", src.id, p.id)) } else { std::borrow::Cow::Owned(p.id.clone()) };
+            spots.push(HoleSpot { at: ss.plane.to_world(p.pos), point: Some(role) });
+        }
+        if found_here {
+            primary_normal.get_or_insert_with(|| ss.plane.normal());
+        } else {
+            append_warning(&mut local_warn, format!("`{}` currently has no hole-site points", src.name));
+        }
+    }
+
+    if spots.is_empty() {
+        let detail = local_warn.as_deref().map_or_else(|| "no sketch points remain".to_string(), |w| format!("no sketch points remain: {w}"));
+        return Err(DocError::Invalid(detail));
+    }
+    if let (Some(out), Some(w)) = (warning, local_warn) {
+        append_warning(out, w);
+    }
+    let n = primary_normal.unwrap_or(Vec3::Z);
+    let dir = sketch_hole_dir(st, spots.iter().map(|spot| spot.at), n, hole_scope(f));
+    let dir = if sp.flip { -dir } else { dir };
+    Ok((spots, dir))
 }
 
 /// Point ids can come from a script or a saved sketch. Keep ordinary ids readable and encode
@@ -19193,6 +19307,16 @@ pub(crate) fn hole_spots<'a>(
     st: &ModelState,
     f: &'a Feature,
 ) -> Result<(Vec<HoleSpot<'a>>, Vec3, StartReport)> {
+    hole_spots_with_warning(doc, vals, st, f, None)
+}
+
+fn hole_spots_with_warning<'a>(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    f: &'a Feature,
+    warning: Option<&mut Option<String>>,
+) -> Result<(Vec<HoleSpot<'a>>, Vec3, StartReport)> {
     #[cfg(test)]
     hole_start_tests::spots_once::count();
     let FeatureKind::Hole { position, at, direction, points, from_position, position_in_component, to, references, .. } = &f.kind else {
@@ -19202,16 +19326,7 @@ pub(crate) fn hole_spots<'a>(
         return Err(DocError::Invalid("from_position needs a position without to, sketch points or reference edges".into()));
     }
     let (mut spots, dir) = match points {
-        Some(sp) if !sp.single => {
-            let ss = require_sketch(doc, st, sp.sketch.0, "sketch")?;
-            let v = sketch_hole_spots(sp, ss, 10_001);
-            if v.is_empty() && !sp.ids.is_empty() {
-                return Err(DocError::Unknown(format!("sketch point(s) {} (none of the hole's points is left in its sketch)", backticked(&sp.ids))));
-            }
-            let dir = sketch_hole_dir(st, v.iter().map(|spot| spot.at), ss.plane.normal(), hole_scope(f));
-            let dir = if sp.flip { -dir } else { dir };
-            (v, dir)
-        }
+        Some(sp) if !sp.single => resolve_sketch_hole_spots(doc, st, f, sp, 10_001, true, warning)?,
         _ => {
             let dir = self::direction(vals, direction, "direction")?;
             let p = single_hole_position(doc, vals, st, position, at, points)?;
@@ -19484,13 +19599,7 @@ fn hole_spots_raw<'a>(
         return Err(DocError::Invalid("not a hole".into()));
     };
     match points {
-        Some(sp) if !sp.single => {
-            let ss = require_sketch(doc, st, sp.sketch.0, "sketch")?;
-            let v = sketch_hole_spots(sp, ss, 10_000);
-            let dir = sketch_hole_dir(st, v.iter().map(|spot| spot.at), ss.plane.normal(), hole_scope(f));
-            let dir = if sp.flip { -dir } else { dir };
-            Ok((v, dir))
-        }
+        Some(sp) if !sp.single => resolve_sketch_hole_spots(doc, st, f, sp, 10_000, false, None),
         _ => {
             let dir = self::direction(vals, direction, "direction")?;
             let p = single_hole_position(doc, vals, st, position, at, points)?;
@@ -19841,7 +19950,7 @@ fn hole_feature_tools(
             (d, _) => d,
         };
         let hole = &hole_kind_shifted(vals, hole, shift)?;
-        let prefix = spot.point.map(hole_point_role);
+        let prefix = spot.point.as_deref().map(hole_point_role);
         let free = from_position.then_some(targets.as_slice());
         let reach = hole_reach(vals, st, &spot.at, dir, &diameter, &depth, hole, far, kept_inside, mesh_scope, free, starts_inside, bore, &cut)?;
         // A depth under the kernel's resolution cuts nothing, whatever the tools' run-on above the
@@ -29699,7 +29808,7 @@ fn replay_planned(
                 let moved = spots.into_iter().map(|spot| HoleSpot { at: crate::apply_point(&carry, spot.at), ..spot }).collect();
                 (moved, crate::apply_vector(&carry, dir), Some(carry))
             };
-            let prefixes: Vec<_> = spots.iter().map(|spot| spot.point.map(hole_point_role)).collect();
+            let prefixes: Vec<_> = spots.iter().map(|spot| spot.point.as_deref().map(hole_point_role)).collect();
             let shown = if inputs.named_from.is_some() { targets_as_shown(st, src, targets)? } else { from };
             let st: &ModelState = &shown;
             let to_at = hole_to_at(doc, vals, st, src)?;
@@ -34141,9 +34250,9 @@ fn eval_feature_kind(
             }
             let mut report = StartReport::default();
             let (spots, dir, found) = if *position_in_component {
-                hole_spots(doc, vals, targets_as_shown(st, f, &[])?.as_ref(), f)?
+                hole_spots_with_warning(doc, vals, targets_as_shown(st, f, &[])?.as_ref(), f, Some(warning))?
             } else {
-                hole_spots(doc, vals, st, f)?
+                hole_spots_with_warning(doc, vals, st, f, Some(warning))?
             };
             // Found on the model as the hole's tools meet it, the spots are the ones its tools
             // are drilled at: they are not worked out again (#28866).

@@ -8904,6 +8904,92 @@ fn feature_body_selection_guards_and_align_feature_picks() {
     );
 }
 
+/// Hole dialog Multiple placement accepts `POINT_OR_FEATURE` (mixed `Sel::SketchPoint` and
+/// `Sel::Feature` sketches), enforces sketch-only and timeline-order guards, emits and restores
+/// `point_features` losslessly, highlights resolved sketch points in viewport selection, and
+/// links `point_features` in the 2D timeline dependency graph.
+#[test]
+fn feature_point_selection_hole_dialog_guards_and_restore() {
+    let mut app = app_with(json!([
+        {"command": "solid.box", "params": {"length": 100, "width": 60, "height": 10, "corner": [0, 0, 0], "body_name": "Plate", "name": "PlateBox"}},
+        {"command": "sketch.create", "params": {"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Sk1"}},
+        {"command": "sketch.point", "params": {"point": [20, 20]}},
+        {"command": "sketch.point", "params": {"point": [40, 20]}},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "sketch.create", "params": {"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Sk2"}},
+        {"command": "sketch.point", "params": {"point": [70, 40]}},
+        {"command": "sketch.finish", "params": {}}
+    ]));
+    let box_id = app.session.doc.find_feature("PlateBox").unwrap().id;
+    let sk1 = app.session.doc.find_feature("Sk1").unwrap().id;
+    let sk2 = app.session.doc.find_feature("Sk2").unwrap().id;
+    let p1 = app.session.model.state().sketch(sk1).unwrap().sketch.points.iter().find(|p| p.id != "origin").unwrap().id.clone();
+
+    // 1. Open Hole and switch to Multiple placement: Points input accepts POINT_OR_FEATURE.
+    app.session.selection.clear();
+    app.start("solid.hole");
+    {
+        let s = &app.session;
+        let d = app.dialog.as_mut().unwrap();
+        let crate::dialogs::Kind::Hole { opts, .. } = &mut d.kind else { panic!("expected Hole dialog") };
+        opts.multiple = true;
+        d.inputs = vec![crate::selection::SelInput::new("Points", crate::selection::POINT_OR_FEATURE, true)];
+        d.active = 0;
+        // Non-sketch feature is refused with clear guidance.
+        d.pick(s, Sel::Feature { id: box_id });
+        assert!(d.inputs[0].items.is_empty(), "Box must not be added to Hole Points");
+        assert!(d.error.as_deref().is_some_and(|e| e.contains("produces no sketch points")), "unexpected error: {:?}", d.error);
+        d.error = None;
+        // Picking two sketches succeeds.
+        d.pick(s, Sel::Feature { id: sk1 });
+        d.pick(s, Sel::Feature { id: sk2 });
+        assert_eq!(d.inputs[0].items, vec![Sel::Feature { id: sk1 }, Sel::Feature { id: sk2 }]);
+    }
+
+    // Viewport selection expansion for picked Sketch feature resolves its live hole-site points.
+    let expanded = crate::viewport::displayed_selection(&app, &Sel::Feature { id: sk1 });
+    assert_eq!(expanded.len(), 2, "Sk1 has 2 hole-site points: {expanded:?}");
+    assert!(expanded.iter().all(|sel| matches!(sel, Sel::SketchPoint { id } if id.starts_with(&format!("{sk1}:")))));
+
+    // Emit & execute multi-sketch point_features Hole.
+    let cmds = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(cmds.len(), 1);
+    assert_eq!(cmds[0].0, "solid.hole");
+    assert!(cmds[0].1.get("sketch").is_none());
+    assert!(cmds[0].1.get("points").is_none());
+    assert_eq!(cmds[0].1["point_features"], json!([sk1, sk2]));
+    let hole_id = app.run(&cmds[0].0, cmds[0].1.clone()).unwrap()["feature"].as_u64().unwrap();
+    app.dialog = None;
+
+    // 2D timeline dependency graph links both Sk1 and Sk2 as prerequisites of the Hole.
+    let deps = crate::timeline_2d::deps::DependencyGraph::from_doc(&app.session.doc);
+    assert!(deps.direct_prereqs[&hole_id].contains(&sk1), "2D timeline should link Sk1 -> Hole");
+    assert!(deps.direct_prereqs[&hole_id].contains(&sk2), "2D timeline should link Sk2 -> Hole");
+
+    // Reopening for edit restores POINT_OR_FEATURE and both Sel::Feature items, and refuses downstream sketch.
+    app.run("sketch.create", json!({"plane": "XY", "name": "LateSk"})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    let late_sk = app.session.doc.find_feature("LateSk").unwrap().id;
+
+    let mut reopened = crate::dialogs::for_feature(&app, hole_id, None).unwrap();
+    reopened.editing = Some((hole_id, None));
+    assert_eq!(reopened.inputs[0].accept, crate::selection::POINT_OR_FEATURE);
+    assert_eq!(reopened.inputs[0].items, vec![Sel::Feature { id: sk1 }, Sel::Feature { id: sk2 }]);
+    reopened.active = 0;
+    reopened.pick(&app.session, Sel::Feature { id: late_sk });
+    assert!(reopened.error.as_deref().is_some_and(|e| e.contains("must come before")), "downstream error: {:?}", reopened.error);
+    assert_eq!(reopened.inputs[0].items, vec![Sel::Feature { id: sk1 }, Sel::Feature { id: sk2 }]);
+
+    // Mixed static SketchPoint + dynamic Sel::Feature emits both and restores both.
+    reopened.error = None;
+    reopened.inputs[0].items = vec![Sel::SketchPoint { id: format!("{sk1}:{p1}") }, Sel::Feature { id: sk2 }];
+    let mixed_cmds = apply_commands(&app, &reopened).unwrap();
+    let mixed_params = mixed_cmds[0].1.get("params").unwrap_or(&mixed_cmds[0].1);
+    assert_eq!(mixed_params["sketch"], json!(sk1));
+    assert_eq!(mixed_params["points"], json!([p1]));
+    assert_eq!(mixed_params["point_features"], json!([sk2]));
+}
+
 /// #25827: Vertex Chamfer opens its panel with the selected corners and cuts nothing until OK,
 /// by the distance typed there; the finished feature opens in the same panel.
 #[test]

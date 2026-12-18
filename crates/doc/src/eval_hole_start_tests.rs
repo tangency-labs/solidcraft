@@ -204,7 +204,7 @@ pub(super) mod spots_once {
                 (t.traced.body.face_count(), bounds, t.point_role.clone(), t.prism.is_some())
             })
             .collect();
-        let spots = spots.iter().map(|s| (bits(s.at), s.point.map(str::to_owned))).collect();
+        let spots = spots.iter().map(|s| (bits(s.at), s.point.as_deref().map(str::to_owned))).collect();
         Ok(Drilled { spots, dir: bits(dir), report, tools, slots })
     }
 
