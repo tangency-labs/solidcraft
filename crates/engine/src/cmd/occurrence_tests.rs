@@ -2659,6 +2659,68 @@ fn a_mirrored_occurrence_moved_into_a_second_placement_reports_where_its_mirror_
     near(&bbox["max"][1], 30.0);
 }
 
+/// An associative mirror image inherits its source's degrees of freedom in `joint.list`, and
+/// pattern copies of that mirror image inherit them too (#34530).
+#[test]
+fn a_mirrored_occurrence_and_its_pattern_copies_inherit_their_sources_dof() {
+    let dof_map = |s: &mut Session| -> std::collections::BTreeMap<u64, u64> {
+        run(s, "joint.list", json!({}))["dof"]
+            .as_array()
+            .expect("dof array")
+            .iter()
+            .map(|e| (e["occurrence"].as_u64().expect("occ"), e["dof"].as_u64().expect("dof")))
+            .collect()
+    };
+
+    // Exact repro from #34530: grounded Base, Pin rigidly joined to Base, mirror of Pin across YZ,
+    // circular pattern of Pin, and circular pattern of the mirror image.
+    let mut s = Session::default();
+    let base = run(&mut s, "component.create", json!({"name": "Base", "grounded": true}))["occurrence"].as_u64().expect("base");
+    run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": 6, "corner": [-50, -50, -6]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let pin = run(&mut s, "component.create", json!({"name": "Pin", "grounded": false}))["occurrence"].as_u64().expect("pin");
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Pin:1", "translate": [30, -40, 0]}));
+    run(&mut s, "joint.as_built", json!({"type": "rigid", "a": "Pin:1", "b": "Base:1"}));
+    let mirror = run(&mut s, "component.mirror", json!({"components": ["Pin:1"], "plane": "YZ"}))["mirrored"][0]["occurrence"]
+        .as_u64()
+        .expect("mirror");
+    let source_copies: Vec<u64> = run(
+        &mut s,
+        "solid.pattern.circular",
+        json!({"occurrences": [[pin]], "axis": "Z", "count": 3, "name": "Source copies"}),
+    )["occurrences"]
+        .as_array()
+        .expect("source copies")
+        .iter()
+        .map(|v| v.as_u64().expect("copy id"))
+        .collect();
+    let mirror_copies: Vec<u64> = run(
+        &mut s,
+        "solid.pattern.circular",
+        json!({"occurrences": [[mirror]], "axis": "Z", "count": 3, "name": "Mirror copies"}),
+    )["occurrences"]
+        .as_array()
+        .expect("mirror copies")
+        .iter()
+        .map(|v| v.as_u64().expect("copy id"))
+        .collect();
+    assert_eq!(source_copies.len(), 2);
+    assert_eq!(mirror_copies.len(), 2);
+
+    let dofs = dof_map(&mut s);
+    assert_eq!(dofs.get(&base), Some(&0), "base");
+    assert_eq!(dofs.get(&pin), Some(&0), "source pin");
+    for &c in &source_copies {
+        assert_eq!(dofs.get(&c), Some(&0), "source copy {c}");
+    }
+    assert_eq!(dofs.get(&mirror), Some(&0), "mirror image should inherit source dof 0: {dofs:?}");
+    for &c in &mirror_copies {
+        assert_eq!(dofs.get(&c), Some(&0), "mirror copy {c} should inherit dof 0: {dofs:?}");
+    }
+}
+
 /// A pattern of bodies made in a component copies them about its own component's axis, so
 /// moving that component's occurrence moves the copies of a body that lives elsewhere. The model
 /// kept between edits must show them where a fresh evaluation does: a root block patterned four
