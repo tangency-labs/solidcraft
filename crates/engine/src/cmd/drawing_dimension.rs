@@ -194,7 +194,7 @@ pub static COMMANDS: &[CommandSpec] = &[
              corner, across its line (along unit turned a quarter left) and along it. Across: part_offset, 10 mm past the outermost \
              point it measures; spacing (steps 1 to 3), whole 7 mm spacings either side of each parallel dimension line beside it on the \
              sheet; fraction ([num, den]: 1/2, 1/3, 2/3, 1/4, 3/4) of the gap between two of them next to each other. Along: centre, the \
-             middle between its extension lines. Only a linear, length, cylinder, silhouettes or faces dimension's text is dragged along \
+             middle between its extension lines. Only a linear, length, cylinder, silhouettes, faces, flat distance or flat length dimension's text is dragged along \
              a line: the others have none. Put its text there with drawing.dimension.edit's text_to_mm. Read-only; no model is evaluated.",
         ),
 ];
@@ -1566,6 +1566,8 @@ fn text_dragged_along_a_line(kind: &DimensionKind) -> bool {
             | DimensionKind::Cylinder { .. }
             | DimensionKind::Silhouettes { .. }
             | DimensionKind::Faces { .. }
+            | DimensionKind::FlatDistance { .. }
+            | DimensionKind::FlatLength { .. }
     )
 }
 
