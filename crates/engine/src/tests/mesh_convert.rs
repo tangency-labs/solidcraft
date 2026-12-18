@@ -1662,15 +1662,32 @@ fn open_points_a_material_library_at_its_obj() {
     };
     let error = open();
     assert!(error.contains("Open the .obj file it goes with instead"), "{error}");
+    // A folder named like the model is not it.
+    let folder = dir.join("plane.obj");
+    std::fs::create_dir_all(&folder).unwrap();
+    let error = open();
+    assert!(error.contains("Open the .obj file it goes with instead"), "{error}");
+    // Past such a folder, the model under the other case is found (where the file system tells
+    // the two names apart).
+    let upper = dir.join("plane.OBJ");
+    if !upper.exists() {
+        std::fs::write(&upper, b"mtllib plane.MTL\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+        let error = open();
+        assert!(error.contains("Open plane.OBJ beside it instead"), "{error}");
+        std::fs::remove_file(&upper).unwrap();
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
     let obj = dir.join("plane.obj");
     std::fs::write(&obj, b"mtllib plane.MTL\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
     let error = open();
     assert!(error.contains("Open plane.obj beside it instead"), "{error}");
-    // Outside the folders the caller may use, nothing is said of what lies beside it.
+    // Outside the folders the caller may use, the scope's refusal stands and nothing is said of
+    // what lies beside it.
     let refused = solidcraft_io::vfs::scoped(Some(Default::default()), || {
         Session::default().execute("doc.open", &json!({"path": mtl.to_string_lossy()})).unwrap_err().to_string()
     });
-    assert!(!refused.contains("plane.obj"), "{refused}");
+    assert!(refused.contains("outside the folders this agent may use") && refused.contains("--allow-path"), "{refused}");
+    assert!(!refused.contains("plane.obj") && !refused.contains("material library"), "{refused}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
