@@ -1934,3 +1934,494 @@ fn issue_30105_a_flank_on_a_tilted_rod_moves_as_on_a_z_rod() {
     // moved into the material by 0.05, the flank takes about 0.05 times its area
     assert!(after < before - 0.5 * 0.05 * area, "{before} -> {after}");
 }
+
+fn m6_external_thread_profile(pitch: f64, radius: f64, z0: f64) -> Vec<Curve> {
+    let h = 3.0_f64.sqrt() / 2.0 * pitch;
+    let root_r = radius - (5.0 / 8.0) * h;
+    let outer_r = radius + 0.1 * pitch;
+    let half_root = pitch / 8.0;
+    let half_outer = half_root + (outer_r - root_r) * det::tan(30.0_f64.to_radians());
+    let pts = [
+        (root_r, -half_root),
+        (outer_r, -half_outer),
+        (outer_r, half_outer),
+        (root_r, half_root),
+    ];
+    pts.iter()
+        .zip(pts.iter().cycle().skip(1))
+        .map(|(&(ar, az), &(br, bz))| {
+            Curve::from(
+                create_line_segment(Point3::new(ar, 0.0, z0 + az), Point3::new(br, 0.0, z0 + bz))
+                    .unwrap(),
+            )
+        })
+        .collect()
+}
+
+fn build_m6_16mm_thread(k: &mut Kernel, runout_turns: f64, left_hand: bool) -> (Brep, Brep) {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::primitive::api_primitives::create_cylinder;
+
+    let pitch = 1.0;
+    let radius = 3.0;
+    let length = 16.0;
+    let turns = length / pitch + 1.0;
+    let shaft = create_cylinder(k, O, radius, length).unwrap();
+    let z0 = if left_hand { length + pitch } else { -pitch };
+    let profile = m6_external_thread_profile(pitch, radius, z0);
+    let h = 3.0_f64.sqrt() / 2.0 * pitch;
+    let fade_offset = (5.0 / 8.0) * h + 0.1 * pitch;
+    let law_vec = if runout_turns > 0.0 {
+        vec![
+            (0.0, 0.0),
+            (turns - runout_turns, 0.0),
+            (turns, fade_offset),
+        ]
+    } else {
+        Vec::new()
+    };
+    let law = (!law_vec.is_empty()).then_some(law_vec.as_slice());
+    let groove = screw_sweep_with(
+        k,
+        &profile,
+        O,
+        Z,
+        if left_hand { -pitch } else { pitch },
+        turns,
+        law,
+        1e-4,
+        Walls::Joined,
+    )
+    .unwrap();
+    let cut = boolean_difference(
+        k,
+        shaft,
+        groove.clone_for_trial_keeping_definitions().unwrap(),
+    )
+    .unwrap();
+    (groove, cut)
+}
+
+/// Check direct screw-sweep assembly and cylinder sections on a 16-turn M6x1 thread
+/// with both hands and both runout settings. Face counts and volumes come from the
+/// original stitched construction.
+#[test]
+fn m6_16mm_external_thread_exact_geometry_and_runout() {
+    for &(runout, expected_tool_faces, expected_cut_faces, expected_vol) in &[
+        (0.0_f64, 72_usize, 55_usize, 367.733_643_899_f64),
+        (2.0_f64, 68_usize, 52_usize, 374.212_918_189_f64),
+    ] {
+        for left_hand in [false, true] {
+            let mut k = Kernel::default();
+            let (groove, mut cut) = build_m6_16mm_thread(&mut k, runout, left_hand);
+            assert!(p2::is_manifold_solid(&groove).unwrap());
+            assert!(p2::is_manifold_solid(&cut).unwrap());
+            assert_eq!(
+                p1::faces(&groove, None).unwrap().len(),
+                expected_tool_faces,
+                "tool faces runout={runout} left_hand={left_hand}"
+            );
+            assert_eq!(
+                p1::faces(&cut, None).unwrap().len(),
+                expected_cut_faces,
+                "cut faces runout={runout} left_hand={left_hand}"
+            );
+            let check = check_brep(&mut k, &mut cut, CheckLevel::Level2).unwrap();
+            assert!(
+                check.lines().is_empty(),
+                "Level2 check failed runout={runout} left_hand={left_hand}: {:?}",
+                check.lines()
+            );
+            let vol = volume(&k, &mut cut);
+            assert!(
+                (vol - expected_vol).abs() <= 1e-5,
+                "volume mismatch runout={runout} left_hand={left_hand}: got {vol}, expected {expected_vol}"
+            );
+        }
+    }
+}
+
+/// Verifies that the read-only parallel `check_brep(Level2)` precomputations produce exact
+/// agreement with serial execution (`CancelToken::after_polls(u64::MAX)`, which forces
+/// `beside::declines`) on both a clean multi-turn threaded solid and a perturbed defective copy.
+#[test]
+fn parallel_and_serial_level2_check_agree_on_clean_and_defective_threads() {
+    use solidcore::kernel::CancelToken;
+
+    let mut k_build = Kernel::default();
+    let (_, clean_template) = build_m6_16mm_thread(&mut k_build, 2.0, false);
+
+    // 1. Clean threaded solid: parallel and serial must both pass with zero reports.
+    let mut clean_par = clean_template
+        .clone_for_trial_keeping_definitions()
+        .unwrap();
+    let mut clean_ser = clean_template
+        .clone_for_trial_keeping_definitions()
+        .unwrap();
+    let mut k_par = Kernel::default();
+    let mut k_ser = Kernel::default();
+    k_ser.set_cancel_token(CancelToken::after_polls(u64::MAX));
+    let rep_par = check_brep(&mut k_par, &mut clean_par, CheckLevel::Level2).unwrap();
+    let rep_ser = check_brep(&mut k_ser, &mut clean_ser, CheckLevel::Level2).unwrap();
+    assert!(rep_par.lines().is_empty());
+    assert_eq!(rep_par.lines(), rep_ser.lines());
+
+    // 2. Deliberately perturbed solid (vertex displaced past tolerance): parallel and serial
+    // must report the exact same defects in the exact same order.
+    let mut bad_template = clean_template
+        .clone_for_trial_keeping_definitions()
+        .unwrap();
+    let first_v = p1::vertices(&bad_template, None).unwrap()[0];
+    bad_template.vertex_mut(first_v).unwrap().point += Vec3::new(0.05, 0.0, 0.0);
+    let mut bad_par = bad_template.clone_for_trial_keeping_definitions().unwrap();
+    let mut bad_ser = bad_template;
+    let mut k_par = Kernel::default();
+    let mut k_ser = Kernel::default();
+    k_ser.set_cancel_token(CancelToken::after_polls(u64::MAX));
+    let bad_rep_par = check_brep(&mut k_par, &mut bad_par, CheckLevel::Level2).unwrap();
+    let bad_rep_ser = check_brep(&mut k_ser, &mut bad_ser, CheckLevel::Level2).unwrap();
+    assert!(
+        !bad_rep_par.lines().is_empty(),
+        "perturbed vertex should produce Level2 validation reports"
+    );
+    assert_eq!(
+        bad_rep_par.lines(),
+        bad_rep_ser.lines(),
+        "parallel and serial Level2 reports diverged on defective body"
+    );
+}
+
+/// Verifies that the parallel and serial (`CancelToken::after_polls(u64::MAX)`, which forces
+/// `beside::declines`) Boolean paths agree on topology, volume, Level2 validation, and work
+/// counters on M6x16 external threads across both hands and both runout settings.
+#[test]
+fn parallel_and_serial_m6_thread_boolean_agree() {
+    use solidcore::kernel::CancelToken;
+
+    for runout in [0.0, 2.0] {
+        for left_hand in [false, true] {
+            let mut k_par = Kernel::default();
+            let (_, mut cut_par) = build_m6_16mm_thread(&mut k_par, runout, left_hand);
+            let mut k_ser = Kernel::default();
+            k_ser.set_cancel_token(CancelToken::after_polls(u64::MAX));
+            let (_, mut cut_ser) = build_m6_16mm_thread(&mut k_ser, runout, left_hand);
+
+            assert_eq!(
+                p1::faces(&cut_par, None).unwrap().len(),
+                p1::faces(&cut_ser, None).unwrap().len()
+            );
+            assert_eq!(
+                p1::edges(&cut_par, None).unwrap().len(),
+                p1::edges(&cut_ser, None).unwrap().len()
+            );
+            assert_eq!(
+                p1::vertices(&cut_par, None).unwrap().len(),
+                p1::vertices(&cut_ser, None).unwrap().len()
+            );
+            let vol_par = volume(&k_par, &mut cut_par);
+            let vol_ser = volume(&k_ser, &mut cut_ser);
+            assert!(
+                (vol_par - vol_ser).abs() <= 1e-11,
+                "volume diverged runout={runout} lh={left_hand}: par={vol_par} ser={vol_ser}"
+            );
+            assert_eq!(
+                k_par.work_counters.face_pairs(),
+                k_ser.work_counters.face_pairs()
+            );
+            assert_eq!(
+                k_par.work_counters.face_intersections(),
+                k_ser.work_counters.face_intersections()
+            );
+            assert_eq!(
+                k_par.work_counters.split_face_classifications(),
+                k_ser.work_counters.split_face_classifications()
+            );
+            assert!(check_brep(&mut k_ser, &mut cut_ser, CheckLevel::Level2)
+                .unwrap()
+                .lines()
+                .is_empty());
+            let chk = check_brep(&mut k_par, &mut cut_par, CheckLevel::Level2).unwrap();
+            assert!(
+                chk.lines().is_empty(),
+                "Level2 failed on parallel cut runout={runout} lh={left_hand}: {:?}",
+                chk.lines()
+            );
+        }
+    }
+}
+
+fn build_m6_16mm_operands(k: &mut Kernel, ease_out: f64, left_hand: bool) -> (Brep, Brep) {
+    use solidcore::primitive::api_primitives::create_cylinder;
+    use solidcore::threads::catalogue;
+    use solidcore::threads::types::Side;
+
+    let pitch = 1.0;
+    let radius = 3.0;
+    let length = 16.0;
+    let thread = catalogue::find("M6").unwrap();
+    let groove = thread.modelled_groove(Side::External, None).unwrap();
+    let (section_rz, _) = groove.section(radius);
+    let r0 = section_rz
+        .iter()
+        .map(|p| p[0])
+        .fold(f64::INFINITY, f64::min);
+    let s0 = -pitch;
+    let s1 = if ease_out > 0.0 {
+        length
+    } else {
+        length + pitch
+    };
+    let turns = (s1 - s0) / pitch;
+    let out = radius - r0 + 0.05 * pitch;
+    let law_vec = if ease_out > 0.0 {
+        vec![(turns - ease_out, 0.0), (turns, out)]
+    } else {
+        Vec::new()
+    };
+    let law = (!law_vec.is_empty()).then_some(law_vec.as_slice());
+
+    let shaft = create_cylinder(k, O, radius, length).unwrap();
+    let base = Point3::new(0.0, 0.0, s0);
+    let u = Vec3::new(0.0, 1.0, 0.0);
+    let pts: Vec<Point3> = section_rz
+        .iter()
+        .map(|&[r, z]| base + u * r + Z * z)
+        .collect();
+    let curves: Vec<Curve> = pts
+        .iter()
+        .zip(pts.iter().cycle().skip(1))
+        .map(|(&a, &b)| Curve::from(create_line_segment(a, b).unwrap()))
+        .collect();
+    let (axis, signed_pitch) = if left_hand { (-Z, -pitch) } else { (Z, pitch) };
+    let tool = screw_sweep_with(
+        k,
+        &curves,
+        base,
+        axis,
+        signed_pitch,
+        turns,
+        law,
+        (pitch * 1e-4).clamp(1e-6, 1e-2),
+        Walls::Joined,
+    )
+    .unwrap();
+    (shaft, tool)
+}
+
+#[test]
+fn m6_external_shaft_cut_exact_all_runouts_and_hands() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::mass::integrator::properties::face_area;
+
+    for (ease_out, expected_vol, expected_area) in [
+        (2.0, Some(373.896_936_248_765), Some(485.216_402_754_337_4)),
+        (1.0, Some(370.606_276_802_674), None),
+        (0.0, None, None),
+    ] {
+        let mut rh_measure: Option<(f64, f64)> = None;
+        for left_hand in [false, true] {
+            let mut k = Kernel {
+                fixes: solidcore::kernel::UpstreamFixes::all(),
+                ..Kernel::default()
+            };
+            let (shaft, tool) = build_m6_16mm_operands(&mut k, ease_out, left_hand);
+            let before_isects = k.work_counters.face_intersections();
+            let mut cut = boolean_difference(&mut k, shaft, tool).unwrap();
+            assert_eq!(
+                k.work_counters.face_intersections(),
+                before_isects,
+                "ease_out={ease_out} lh={left_hand} should use direct shaft cut"
+            );
+            assert!(
+                p2::is_manifold_solid(&cut).unwrap(),
+                "ease_out={ease_out} lh={left_hand} must be a manifold solid"
+            );
+            let chk = check_brep(&mut k, &mut cut, CheckLevel::Level2).unwrap();
+            assert!(
+                chk.lines().is_empty(),
+                "Level2 failed for ease_out={ease_out} lh={left_hand}: {:?}",
+                chk.lines()
+            );
+            let vol = volume(&k, &mut cut);
+            let area: f64 = p1::faces(&cut, None)
+                .unwrap()
+                .iter()
+                .map(|&f| face_area(&k, &mut cut, f, 1e-6).unwrap())
+                .sum();
+            if let Some(want_v) = expected_vol {
+                assert!(
+                    (vol - want_v).abs() <= 1e-5,
+                    "ease_out={ease_out} lh={left_hand}: vol={vol:.12} vs {want_v:.12}"
+                );
+            } else {
+                assert!(
+                    (300.0..370.6).contains(&vol),
+                    "ease_out={ease_out} lh={left_hand}: unexpected vol={vol:.12}"
+                );
+            }
+            if let Some(want_a) = expected_area {
+                assert!(
+                    (area - want_a).abs() <= 1e-4,
+                    "ease_out={ease_out} lh={left_hand}: area={area:.12} vs {want_a:.12}"
+                );
+            }
+            if let Some((rh_v, rh_a)) = rh_measure {
+                assert!(
+                    (vol - rh_v).abs() <= 1e-5,
+                    "ease_out={ease_out}: LH vol={vol:.12} vs RH vol={rh_v:.12}"
+                );
+                assert!(
+                    (area - rh_a).abs() <= 1e-4,
+                    "ease_out={ease_out}: LH area={area:.12} vs RH area={rh_a:.12}"
+                );
+            } else {
+                rh_measure = Some((vol, area));
+            }
+        }
+    }
+}
+
+#[test]
+fn m6_external_shaft_cut_preserves_attributes_and_history() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::geom::attribute::{ids, Attribute, Behavior};
+    use solidcore::EntityRef;
+
+    let mut k = Kernel {
+        fixes: solidcore::kernel::UpstreamFixes::all(),
+        ..Kernel::default()
+    };
+    let (mut shaft, mut tool) = build_m6_16mm_operands(&mut k, 2.0, false);
+
+    let shaft_faces = p1::faces(&shaft, None).unwrap();
+    for (i, &f) in shaft_faces.iter().enumerate() {
+        shaft
+            .add_attribute(
+                EntityRef::Face(f),
+                Attribute::long(ids::USER_1, 100 + i as i64, Behavior::Copy),
+            )
+            .unwrap();
+    }
+    let shaft_edges = p1::edges(&shaft, None).unwrap();
+    for (i, &e) in shaft_edges.iter().enumerate() {
+        shaft
+            .add_attribute(
+                EntityRef::Edge(e),
+                Attribute::long(ids::USER_1, 1000 + i as i64, Behavior::Copy),
+            )
+            .unwrap();
+    }
+    let tool_faces = p1::faces(&tool, None).unwrap();
+    for (i, &f) in tool_faces.iter().enumerate() {
+        tool.add_attribute(
+            EntityRef::Face(f),
+            Attribute::long(ids::USER_1, 200 + i as i64, Behavior::Copy),
+        )
+        .unwrap();
+    }
+    let tool_edges = p1::edges(&tool, None).unwrap();
+    for (i, &e) in tool_edges.iter().enumerate() {
+        tool.add_attribute(
+            EntityRef::Edge(e),
+            Attribute::long(ids::USER_1, 2000 + i as i64, Behavior::Copy),
+        )
+        .unwrap();
+    }
+
+    let before_isects = k.work_counters.face_intersections();
+    let cut = boolean_difference(&mut k, shaft, tool).unwrap();
+    assert_eq!(k.work_counters.face_intersections(), before_isects);
+
+    let mut from_shaft_faces = 0usize;
+    let mut from_tool_faces = 0usize;
+    for f in p1::faces(&cut, None).unwrap() {
+        let tag = cut
+            .entity_attributes(EntityRef::Face(f))
+            .into_iter()
+            .find(|(_, a)| a.attribute_id() == ids::USER_1)
+            .and_then(|(_, a)| a.long_value());
+        let val = tag.expect("every result face must preserve its operand attribute");
+        if (100..200).contains(&val) {
+            from_shaft_faces += 1;
+        } else if val >= 200 {
+            from_tool_faces += 1;
+        } else {
+            panic!("unexpected face attribute value {val}");
+        }
+    }
+    assert!(from_shaft_faces >= 3, "expected shaft crest + cap faces");
+    assert!(from_tool_faces >= 30, "expected tool root + flank faces");
+
+    let mut from_shaft_edges = 0usize;
+    let mut from_tool_edges = 0usize;
+    for e in p1::edges(&cut, None).unwrap() {
+        let tag = cut
+            .entity_attributes(EntityRef::Edge(e))
+            .into_iter()
+            .find(|(_, a)| a.attribute_id() == ids::USER_1)
+            .and_then(|(_, a)| a.long_value());
+        if let Some(val) = tag {
+            if (1000..2000).contains(&val) {
+                from_shaft_edges += 1;
+            } else if val >= 2000 {
+                from_tool_edges += 1;
+            } else {
+                panic!("unexpected edge attribute value {val}");
+            }
+        }
+    }
+    assert!(
+        from_shaft_edges > 0,
+        "expected carried shaft seam/cap edges"
+    );
+    assert!(
+        from_tool_edges > 0,
+        "expected carried tool root/profile edges"
+    );
+}
+
+#[test]
+fn m6_external_shaft_cut_respects_cancellation() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::kernel::CancelToken;
+
+    let mut k = Kernel {
+        fixes: solidcore::kernel::UpstreamFixes::all(),
+        ..Kernel::default()
+    };
+    let (shaft, tool) = build_m6_16mm_operands(&mut k, 2.0, false);
+    let token = CancelToken::new();
+    token.cancel();
+    k.cancel = Some(token);
+    let err = boolean_difference(&mut k, shaft, tool).unwrap_err();
+    assert!(
+        matches!(err, SolidError::Cancelled { .. }),
+        "expected Cancelled, got {err:?}"
+    );
+}
+
+#[test]
+fn m6_external_shaft_cut_falls_back_on_unsupported_shaft() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::primitive::api_primitives::create_box;
+
+    let mut k = Kernel {
+        fixes: solidcore::kernel::UpstreamFixes::all(),
+        ..Kernel::default()
+    };
+    let (shaft, tool) = build_m6_16mm_operands(&mut k, 2.0, false);
+    // Notch a flat onto the top end of the shaft so it is no longer a 3-face analytic cylinder.
+    let notch = create_box(&mut k, Point3::new(2.5, -4.0, 14.5), 2.0, 8.0, 3.0).unwrap();
+    let stepped_shaft = boolean_difference(&mut k, shaft, notch).unwrap();
+    assert!(p1::faces(&stepped_shaft, None).unwrap().len() > 3);
+
+    let before_isects = k.work_counters.face_intersections();
+    let mut cut = boolean_difference(&mut k, stepped_shaft, tool).unwrap();
+    assert!(
+        k.work_counters.face_intersections() > before_isects,
+        "non-cylindrical shaft should fall back to general boolean"
+    );
+    assert!(p2::is_manifold_solid(&cut).unwrap());
+    let chk = check_brep(&mut k, &mut cut, CheckLevel::Level2).unwrap();
+    assert!(chk.lines().is_empty(), "{:?}", chk.lines());
+}

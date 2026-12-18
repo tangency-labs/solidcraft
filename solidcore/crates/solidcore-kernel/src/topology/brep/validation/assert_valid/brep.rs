@@ -519,6 +519,83 @@ fn validate_and_update_body(
     let mut tube_reaches: BTreeMap<EdgeId, bool> = BTreeMap::new();
     let need = rep.need(0);
 
+    // Read-only parallel prewarm of `fit_gap_memo` directly on `&Brep` (no body clone, no
+    // duplicated validation pass): the serial loop below consumes the exact same memoized
+    // samples in native order.
+    // A Boolean's tolerance update has a pair memo, but a newly cut screw
+    // wall has no hits. Its curve/surface samples are independent of any
+    // vertex or edge tolerance the serial update may change. Leave the
+    // update, cache-hit decisions and all report ordering on this thread.
+    if faces.len() >= 8 && !crate::beside::declines(k) && (memo.is_none() || p9::has_screw_wall(b))
+    {
+        let mut to_warm: Vec<EdgeuseId> = Vec::new();
+        let mut scan_marked: BTreeSet<EdgeuseId> = BTreeSet::new();
+        for &f in &faces {
+            if crate::geom::check_memo::face_tolerances_clean(k, f) {
+                continue;
+            }
+            let Some(fu) = crate::topology::face::p2::upward_faceuse(b, f)? else {
+                continue;
+            };
+            let surface_net_bound = net_gaps.as_ref().and_then(|_| {
+                b.face(f)
+                    .ok()
+                    .and_then(|rec| rec.surface.as_ref())
+                    .and_then(|s| crate::heal::gap::certified_net_bound(k, s))
+            });
+            for eu in eu1::faceuse_edgeuses(b, fu, false, None)? {
+                if scan_marked.contains(&eu) {
+                    continue;
+                }
+                if let Some(only) = only {
+                    if !eu1::edge(b, eu)?.is_some_and(|e| only.contains(&e)) {
+                        continue;
+                    }
+                }
+                scan_marked.insert(eu);
+                if let Some(m) = eu1::mate(b, eu)? {
+                    scan_marked.insert(m);
+                    if let Some(salt) = memo {
+                        if crate::geom::check_memo::update_pair_digest(b, f, eu, m, salt)
+                            .is_some_and(|d| crate::geom::check_memo::update_clean(k, d))
+                        {
+                            continue;
+                        }
+                    }
+                }
+                if b.edgeuse(eu)?.max_edge_face_gap.is_init() || !eu1::has_edge_face_gap(b, eu)? {
+                    continue;
+                }
+                if let Some(bound) = surface_net_bound {
+                    if let Some(e) = eu1::edge(b, eu)? {
+                        if bound <= tedge::tolerance(b, e)? {
+                            continue;
+                        }
+                    }
+                }
+                to_warm.push(eu);
+            }
+        }
+        if to_warm.len() >= 4 {
+            let b_ref: &Brep = b;
+            if let Some(made) = crate::beside::work_beside(k, to_warm.len(), |wk, idx| {
+                let Some(&eu) = to_warm.get(idx) else {
+                    return Ok(());
+                };
+                eu1::prewarm_max_edge_face_gap(wk, b_ref, eu)
+            }) {
+                for (res, counted) in made {
+                    k.work_counters.add_counted(&counted);
+                    if let Err(err) = res {
+                        if err.is_unported_or_cancelled() {
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // for every face
     for f in faces {
         let Some(fu) = crate::topology::face::p2::upward_faceuse(b, f)? else {
@@ -940,17 +1017,20 @@ fn sub_topology(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>) -> Result<bool> {
         k.check_cancelled(OP)?;
         rtn &= shell::shell(k, b, cx, &shell_index, s)?;
     }
+    let mut pre_faces = face::precompute_faces_readonly(k, b, &faces, cx)?;
     for f in faces {
         k.check_cancelled(OP)?;
-        rtn &= face::face(k, b, cx, f)?;
+        rtn &= face::face(k, b, cx, f, pre_faces.remove(&f))?;
     }
     for l in face_loops {
         k.check_cancelled(OP)?;
         rtn &= loops::loop_(k, b, cx, l)?;
     }
+    let mut pre_edges =
+        edge::precompute_edges_readonly(k, b, &edges, cx.rep.level, cx.rep.array.is_some())?;
     for e in edges {
         k.check_cancelled(OP)?;
-        rtn &= edge::edge(k, b, cx, e)?;
+        rtn &= edge::edge(k, b, cx, e, pre_edges.remove(&e))?;
     }
     for v in vertices {
         k.check_cancelled(OP)?;

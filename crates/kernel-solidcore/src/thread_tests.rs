@@ -119,6 +119,21 @@ fn material_past_the_ends_of_a_shaft_face() {
     let above = if c.axis.z > 0.0 { (c.end + 1.5, c.end + 2.25) } else { (c.start - 2.25, c.start - 1.5) };
     assert!(crate::material_in_ring(&part, &c, 4.19, 5.0, below).unwrap(), "the collar is past the shaft's bottom end");
     assert!(!crate::material_in_ring(&part, &c, 4.19, 5.0, above).unwrap(), "nothing is past its top end");
+    let run = solidcraft_smlib::trace::Run::new();
+    let probe = |along| run.within(|| crate::material_in_ring(&part, &c, 4.19, 5.0, along));
+    let extruded = || run.take().iter().any(|e| matches!(e, solidcraft_smlib::trace::Event::Call { op: "extrude", .. }));
+    assert!(!probe(above).unwrap(), "nothing is past its top end");
+    assert!(!extruded(), "no probe solid needed beyond the bounding box");
+    assert!(probe((above.0, above.0 + 1e-8)).is_err(), "still validate the probe distance");
+    let stop = solidcraft_smlib::stop::Stop::new();
+    stop.stop();
+    assert!(stop.within(|| probe(above)).is_err(), "a cancelled clearance check cannot report a free end");
+    assert!(probe(below).unwrap(), "the collar is past the shaft's bottom end");
+    assert!(extruded(), "the shoulder needs an exact intersection");
+    let cap = at(35.0);
+    let touching = if c.axis.z > 0.0 { (cap, cap + 1.0) } else { (cap - 1.0, cap) };
+    assert!(!probe(touching).unwrap());
+    assert!(extruded(), "touching boxes need an exact intersection");
     // Along the face itself the ring is the shaft's own material.
     assert!(crate::material_in_ring(&part, &c, 4.19, 4.99, (lo + 5.0, lo + 6.0)).unwrap());
 }

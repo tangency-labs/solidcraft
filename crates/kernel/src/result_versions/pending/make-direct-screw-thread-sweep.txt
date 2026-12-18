@@ -1,0 +1,1 @@
+make: a modelled screw thread's closed linear section is swept as one body with shared edges, built directly instead of through the general sweep

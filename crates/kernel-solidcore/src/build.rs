@@ -104,9 +104,7 @@ pub(crate) fn free_form_degree(s: &Seg2) -> Option<u8> {
 }
 
 fn extrude_with(plane: &Plane, regions: &[Region2], start: f64, end: f64, one_curve: Option<&dyn Fn(&Seg2, &Seg2) -> bool>) -> Result<Vec<Body>> {
-    extrusion_plans(plane, regions, start, end, one_curve, |x| {
-        crate::smlib_sweeps::extrude(plane, &x.pieces, Some(x.region), x.from, x.distance, 1.0, None)
-    })
+    extrusion_plans(plane, regions, start, end, one_curve, |x| x.build(plane))
 }
 
 /// One region of an extrusion as the kernel sweeps it: its pieces (lines continuing one another
@@ -117,6 +115,12 @@ pub(crate) struct ExtrusionPlan<'a> {
     pub region: &'a Region2,
     pub from: f64,
     pub distance: f64,
+}
+
+impl ExtrusionPlan<'_> {
+    pub(crate) fn build(&self, plane: &Plane) -> Result<Body> {
+        crate::smlib_sweeps::extrude(plane, &self.pieces, Some(self.region), self.from, self.distance, 1.0, None)
+    }
 }
 
 /// The extrusion of `regions` from `start` to `end`, checked and planned region by region as

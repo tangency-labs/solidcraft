@@ -372,9 +372,128 @@ fn edge_curve_check(
     )
 }
 
+/// Read-only curve check results for one dirty edge, precomputed directly on `&Brep` via
+/// [`precompute_edges_readonly`] after materializing missing NURBs.
+pub(super) struct EdgeCurvesPrecomputed {
+    ends: Option<EdgeEnds>,
+    edge_curve: Option<(bool, Option<AssertArray>)>,
+    trims: BTreeMap<EdgeuseId, (bool, Option<AssertArray>)>,
+}
+
+/// Materialize the same NURBs as the serial walk before sharing the body.
+fn prepare_edge_curves(k: &Kernel, b: &mut Brep, e: EdgeId, level: u8) -> Result<()> {
+    if let Some(curve) = b.edge_mut(e)?.curve.as_mut() {
+        ensure_curve_nurb(k, curve, level)?;
+    }
+    for i in 0..b.edge(e)?.edgeuses.len() {
+        let eu = super::super::required(b.edge(e)?.edgeuses.get(i).copied())?;
+        if let Some(trim) = b.edgeuse_mut(eu)?.uv_trim_curve.as_mut() {
+            ensure_curve_nurb(k, trim, level)?;
+        }
+    }
+    Ok(())
+}
+
+/// Precomputes [`edge_ends`], 3D edge `curve_readonly`, and edgeuse UV trim `curve_readonly`
+/// for dirty edges directly on `&Brep` via [`crate::beside::work_beside`] without cloning the
+/// body or duplicating the edge validation pass.
+pub(super) fn precompute_edges_readonly(
+    k: &mut Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    level: u8,
+    keep_reports: bool,
+) -> Result<BTreeMap<EdgeId, Result<EdgeCurvesPrecomputed>>> {
+    if edges.len() < 4 || crate::beside::declines(k) {
+        return Ok(BTreeMap::new());
+    }
+    let mut prepared: Vec<EdgeId> = Vec::new();
+    for &e in edges {
+        if crate::geom::check_memo::edge_clean(k, e) {
+            continue;
+        }
+        match prepare_edge_curves(k, b, e, level) {
+            Ok(()) => prepared.push(e),
+            Err(err) if err.is_unported_or_cancelled() => return Err(err),
+            Err(_) => {} // let the serial walk diagnose this edge
+        }
+    }
+    super::precompute(k, &prepared, |wk, &e| {
+        (e, precompute_edge(wk, b, e, level, keep_reports))
+    })
+}
+
+fn precompute_edge(
+    wk: &Kernel,
+    b: &Brep,
+    e: EdgeId,
+    level: u8,
+    keep_reports: bool,
+) -> Result<EdgeCurvesPrecomputed> {
+    let rec = b.edge(e)?;
+    let has_curve = rec.curve.is_some();
+    let has_any_trim = rec
+        .edgeuses
+        .iter()
+        .any(|&eu| b.edgeuse(eu).is_ok_and(|r| r.uv_trim_curve.is_some()));
+    let ends = if has_curve || has_any_trim {
+        Some(edge_ends(wk, b, e)?)
+    } else {
+        None
+    };
+    let edge_curve = if let Some(c) = rec.curve.as_ref() {
+        let mut arr = keep_reports.then(AssertArray::new);
+        let ok = curve_readonly(
+            wk,
+            c,
+            arr.as_mut(),
+            level,
+            geometry_key(EDGE_CURVE_SPACE, e.index()),
+            geometry_key(20004, e.index()),
+            None,
+            ends.as_ref(),
+        )?;
+        Some((ok, arr))
+    } else {
+        None
+    };
+    let mut trims = BTreeMap::new();
+    for &eu in &rec.edgeuses {
+        if let Some(c) = b.edgeuse(eu)?.uv_trim_curve.as_ref() {
+            let trim_surface = match eu1::face(b, eu)? {
+                Some(f) => b.face(f)?.surface.as_ref(),
+                None => None,
+            };
+            let mut arr = keep_reports.then(AssertArray::new);
+            let ok = curve_readonly(
+                wk,
+                c,
+                arr.as_mut(),
+                level,
+                super::uv_trim_reporter(eu),
+                geometry_key(20005, eu.index()),
+                trim_surface,
+                ends.as_ref(),
+            )?;
+            trims.insert(eu, (ok, arr));
+        }
+    }
+    Ok(EdgeCurvesPrecomputed {
+        ends,
+        edge_curve,
+        trims,
+    })
+}
+
 /// `SmEdge::AssertValid(SM_NO_WALK)`.
 #[allow(clippy::too_many_lines)]
-pub(super) fn edge(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, e: EdgeId) -> Result<bool> {
+pub(super) fn edge(
+    k: &mut Kernel,
+    b: &mut Brep,
+    cx: &mut Cx<'_>,
+    e: EdgeId,
+    pre: Option<Result<EdgeCurvesPrecomputed>>,
+) -> Result<bool> {
     const C: i64 = class::EDGE;
     let this = EntityRef::Edge(e);
     let mut rtn = true;
@@ -405,7 +524,13 @@ pub(super) fn edge(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, e: EdgeId) -> 
     // Check all connected Edgeuses (precompute `edge_ends` once for the edge and all its
     // edgeuses instead of recomputing it per edgeuse).
     let edgeuses = b.edge(e)?.edgeuses.clone();
-    let shared_ends = if geo
+    let mut pre = match pre {
+        Some(res) if geo => Some(res?),
+        _ => None,
+    };
+    let shared_ends = if let Some(ref mut p) = pre {
+        p.ends.take()
+    } else if geo
         && (has_curve
             || edgeuses
                 .iter()
@@ -418,7 +543,16 @@ pub(super) fn edge(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, e: EdgeId) -> 
 
     // Check Edge->Curve
     if has_curve && geo {
-        rtn &= edge_curve_check(k, b, cx, e, shared_ends.as_ref())?;
+        if let Some((ok, arr)) = pre.as_mut().and_then(|p| p.edge_curve.take()) {
+            if let (Some(dst), Some(src)) = (cx.rep.array.as_deref_mut(), arr) {
+                for report in src.reports() {
+                    dst.add_unique_delete_duplicate(report.clone());
+                }
+            }
+            rtn &= ok;
+        } else {
+            rtn &= edge_curve_check(k, b, cx, e, shared_ends.as_ref())?;
+        }
     }
 
     // 3: Edges must have uses
@@ -429,7 +563,17 @@ pub(super) fn edge(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, e: EdgeId) -> 
     // B-rep is unwritten (see [`Binormals`])
     let mut binormals = Binormals::default();
     for &eu in &edgeuses {
-        rtn &= edgeuse(k, b, cx, eu, &mut binormals, Some(e), shared_ends.as_ref())?;
+        let trim_pre = pre.as_mut().and_then(|p| p.trims.remove(&eu));
+        rtn &= edgeuse(
+            k,
+            b,
+            cx,
+            eu,
+            &mut binormals,
+            Some(e),
+            shared_ends.as_ref(),
+            trim_pre,
+        )?;
     }
 
     let edge_tol = tedge::tolerance(b, e)?;
@@ -1175,6 +1319,7 @@ fn edgeuse(
     binormals: &mut Binormals,
     parent_edge: Option<EdgeId>,
     parent_ends: Option<&EdgeEnds>,
+    trim_pre: Option<(bool, Option<AssertArray>)>,
 ) -> Result<bool> {
     const C: i64 = class::EDGEUSE;
     let this = EntityRef::Edgeuse(eu);
@@ -1364,42 +1509,51 @@ fn edgeuse(
 
     // when Edgeuse has a UVTrimCurve - Check that it's valid
     if has_trim && geo {
-        let level = cx.rep.level;
-        // Ensure any missing NURB on the trim curve first so the check itself borrows
-        // both the curve and the face's surface immutably without cloning the surface.
-        if let Some(c) = b.edgeuse_mut(eu)?.uv_trim_curve.as_mut() {
-            ensure_curve_nurb(k, c, level)?;
-        }
-        // not upstream (WR-560): the trim is measured on its face's surface
-        // (`GetEdgeuse()->GetFace()->GetSurface()`)
-        let trim_surface = match eu1::face(b, eu)? {
-            Some(f) => b.face(f)?.surface.as_ref(),
-            None => None,
-        };
-        // not upstream (WR-668): the trim's edge (`GetEdgeuse()->GetEdge()`)
-        let eu_edge = eu1::edge(b, eu)?;
-        let computed_ends = match eu_edge {
-            Some(e) if parent_edge == Some(e) && parent_ends.is_some() => None,
-            Some(e) => Some(edge_ends(k, b, e)?),
-            None => None,
-        };
-        let ends = match eu_edge {
-            Some(e) if parent_edge == Some(e) && parent_ends.is_some() => parent_ends,
-            Some(_) => computed_ends.as_ref(),
-            None => None,
-        };
-        let list = cx.rep.array.as_deref_mut();
-        if let Some(c) = b.edgeuse(eu)?.uv_trim_curve.as_ref() {
-            rtn &= curve_readonly(
-                k,
-                c,
-                list,
-                level,
-                super::uv_trim_reporter(eu),
-                geometry_key(20005, eu.index()),
-                trim_surface,
-                ends,
-            )?;
+        if let Some((ok, arr)) = trim_pre {
+            if let (Some(dst), Some(src)) = (cx.rep.array.as_deref_mut(), arr) {
+                for report in src.reports() {
+                    dst.add_unique_delete_duplicate(report.clone());
+                }
+            }
+            rtn &= ok;
+        } else {
+            let level = cx.rep.level;
+            // Ensure any missing NURB on the trim curve first so the check itself borrows
+            // both the curve and the face's surface immutably without cloning the surface.
+            if let Some(c) = b.edgeuse_mut(eu)?.uv_trim_curve.as_mut() {
+                ensure_curve_nurb(k, c, level)?;
+            }
+            // not upstream (WR-560): the trim is measured on its face's surface
+            // (`GetEdgeuse()->GetFace()->GetSurface()`)
+            let trim_surface = match eu1::face(b, eu)? {
+                Some(f) => b.face(f)?.surface.as_ref(),
+                None => None,
+            };
+            // not upstream (WR-668): the trim's edge (`GetEdgeuse()->GetEdge()`)
+            let eu_edge = eu1::edge(b, eu)?;
+            let computed_ends = match eu_edge {
+                Some(e) if parent_edge == Some(e) && parent_ends.is_some() => None,
+                Some(e) => Some(edge_ends(k, b, e)?),
+                None => None,
+            };
+            let ends = match eu_edge {
+                Some(e) if parent_edge == Some(e) && parent_ends.is_some() => parent_ends,
+                Some(_) => computed_ends.as_ref(),
+                None => None,
+            };
+            let list = cx.rep.array.as_deref_mut();
+            if let Some(c) = b.edgeuse(eu)?.uv_trim_curve.as_ref() {
+                rtn &= curve_readonly(
+                    k,
+                    c,
+                    list,
+                    level,
+                    super::uv_trim_reporter(eu),
+                    geometry_key(20005, eu.index()),
+                    trim_surface,
+                    ends,
+                )?;
+            }
         }
     }
 
