@@ -3749,3 +3749,61 @@ fn a_hole_picked_on_a_concave_bore_facet_snaps_onto_the_face_and_drills() {
         .to_string();
     assert!(out.contains("is not on a face of a body"), "{out}");
 }
+
+/// A blind hole whose depth runs past the far side of the part is a through hole, and builds as one
+/// with the volume of one. It still says so, with the depth and the thickness, as a Deboss that
+/// cuts through does. A depth short of the thickness, one equal to it, a hole with no depth (through
+/// all), and a tapped hole or a counterbore that stops inside the part say nothing.
+#[test]
+fn a_blind_hole_deeper_than_the_part_says_it_goes_through() {
+    let kinds = [
+        ("simple", json!({"diameter": 6})),
+        ("counterbore", json!({"type": "counterbore", "diameter": 6, "cb_diameter": 12, "cb_depth": 3})),
+        ("tapped", json!({"diameter": 5, "thread": "M6"})),
+    ];
+    for (kind, extra) in kinds {
+        for (depth, through) in [(5.0, false), (9.99, false), (10.0, false), (10.5, true), (50.0, true)] {
+            let mut s = crate::session();
+            run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
+            let before = volume(&mut s);
+            let mut params = extra.clone();
+            params["position"] = json!([10, 15, 10]);
+            params["depth"] = json!(depth);
+            params["name"] = json!("H");
+            run(&mut s, "solid.hole", params);
+            let what = format!("{kind} depth={depth}: {}", said(&s, "H"));
+            if through {
+                assert!(said(&s, "H").contains(&format!("the hole is {depth} mm deep but `Plate` ends 10 mm from where it starts")), "{what}");
+            } else {
+                assert_eq!(said(&s, "H"), "", "{what}");
+            }
+            if kind == "simple" {
+                // The cut is the one it always was: a 6 mm bore as far as the plate goes.
+                let want = std::f64::consts::PI * 9.0 * f64::min(depth, 10.0);
+                assert!((before - volume(&mut s) - want).abs() < 1e-6, "{what}");
+            }
+            run(&mut s, "edit.undo", json!({}));
+            assert!((volume(&mut s) - before).abs() < 1e-9, "{what}");
+        }
+    }
+    // Through all has no depth to be past.
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [10, 15, 10], "diameter": 6, "name": "H"}));
+    assert_eq!(said(&s, "H"), "");
+    // Two spots past the part: one note counts them.
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10, "name": "HP"}));
+    run(&mut s, "sketch.point", json!({"point": [20, 8], "id": "a"}));
+    run(&mut s, "sketch.point", json!({"point": [30, 22], "id": "b"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.hole", json!({"sketch": "HP", "points": ["a", "b"], "diameter": 3, "depth": 20, "name": "H2"}));
+    assert!(said(&s, "H2").contains("2 of 2 holes are 20 mm deep but `Plate` ends 10 mm from where the first starts"), "{}", said(&s, "H2"));
+    // An inch design: the depth and the thickness are read in its unit and told in millimetres.
+    let mut inch = crate::session();
+    run(&mut inch, "document.units", json!({"units": "in"}));
+    run(&mut inch, "solid.box", json!({"length": 4, "width": 4, "height": 1, "corner": [0, 0, 0], "body_name": "Block"}));
+    run(&mut inch, "solid.hole", json!({"position": [50, 50, 25.4], "diameter": 0.25, "depth": 0.5, "name": "Short"}));
+    assert_eq!(said(&inch, "Short"), "");
+    run(&mut inch, "solid.hole", json!({"position": [80, 80, 25.4], "diameter": 0.25, "depth": 2, "name": "Long"}));
+    assert!(said(&inch, "Long").contains("ends 25.4 mm from where it starts"), "{}", said(&inch, "Long"));
+}

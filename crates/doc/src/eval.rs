@@ -27036,6 +27036,70 @@ fn cut_left_bodies_unchanged(before: &[Body], st: &ModelState) -> bool {
     })
 }
 
+/// What a blind hole says when its depth runs past the far side of the body it cuts: it is a
+/// through hole, and is built as one. Decided on the exact body as it is before the cut, from the
+/// spots drilled in the model's own frame, by the farthest face the axis meets ([`hole_axis_end`]);
+/// the cut itself is not changed. A depth equal to the thickness is a through
+/// hole typed as one, and says nothing. Silent where it cannot be told (a mesh, a body of another
+/// component, a hole To an object, from its position, mirrored or with a far seat).
+fn hole_past_body_note(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature, spots: &[HoleSpot<'_>], dir: Vec3) -> Option<String> {
+    let FeatureKind::Hole { depth: Some(depth), to: None, far: None, mirror_outward: false, from_position: false, .. } = &f.kind else {
+        return None;
+    };
+    let targets = hole_targets(st, f);
+    if targets.is_empty() || spots.is_empty() || targets.iter().any(|b| b.component != f.component || b.body.is_mesh()) {
+        return None;
+    }
+    let d = val(vals, depth, Kind::Length).ok().filter(|d| d.is_finite() && *d > 0.0)?;
+    let named = if let [only] = targets.as_slice() { format!("`{}`", only.name) } else { "the body".to_string() };
+    let mut past: Vec<f64> = Vec::new();
+    for spot in spots.iter().take(HOLE_OPENING_SPOTS) {
+        if let Some(end) = hole_axis_end(st, &targets, &spot.at, dir)
+            && d - end > 1e-6 * (1.0 + end)
+        {
+            past.push(end);
+        }
+    }
+    let end = *past.first()?;
+    Some(if spots.len() <= 1 {
+        format!(
+            "the hole is {} mm deep but {named} ends {} mm from where it starts: it goes right through, as a through hole does",
+            show_mm(d),
+            show_mm(end)
+        )
+    } else {
+        format!(
+            "{} of {} holes are {} mm deep but {named} ends {} mm from where the first starts: they go right through, as through holes do",
+            past.len(),
+            spots.len(),
+            show_mm(d),
+            show_mm(end)
+        )
+    })
+}
+
+/// How far along `dir` from `at` the farthest face of `bodies` the axis meets lies, `None` when it
+/// meets none (or a body's faces cannot be read). The faces' own surfaces are met by the ray, so
+/// no mesh and no point is classified; a face the axis only grazes can only make it farther.
+fn hole_axis_end(st: &ModelState, bodies: &[&ModelBody], at: &Vec3, dir: Vec3) -> Option<f64> {
+    let eps = hole_axis_size(st, at, dir) * 1e-6;
+    let mut end: Option<f64> = None;
+    for b in bodies {
+        if !b.body.ray_meets_exact_bounds(*at, dir) {
+            continue;
+        }
+        let hits = b.body.face_hits_by_ray([at.x, at.y, at.z], [dir.x, dir.y, dir.z]).ok()?;
+        for h in hits.into_iter().filter(|h| h.distance > eps) {
+            end = Some(end.map_or(h.distance, |e| e.max(h.distance)));
+        }
+    }
+    end
+}
+
+/// The most spots of one hole feature whose openings are looked at (a pattern of thousands is not
+/// walked spot by spot for a note).
+const HOLE_OPENING_SPOTS: usize = 200;
+
 /// Whether hole tool `tool` is clear of every body the hole cuts, by their exact boxes (#10701).
 /// Boxes only: a probe boolean for every hole of a large hole pattern would double its work. A
 /// body whose exact box is unknown, or one of another component (in another frame), leaves the
@@ -34191,6 +34255,8 @@ fn eval_feature_kind(
                 let total = tools.len();
                 let targets: Vec<String> = hole_targets(st, f).iter().map(|b| b.name.clone()).collect();
                 let before: Vec<Body> = st.bodies.iter().map(|b| b.body.clone()).collect();
+                // Whether the depth runs past the body, read before the cut, from the exact body as it is.
+                let past_body = if missed == 0 && spotted && !*position_in_component { hole_past_body_note(vals, st, f, &spots, dir) } else { None };
                 apply_traced_slotted(doc, st, f, tools, Operation::Cut, &[], &[], cut_slots)?;
                 removed_nothing = cut_left_bodies_unchanged(&before, st);
                 match (missed, total) {
@@ -34211,6 +34277,8 @@ fn eval_feature_kind(
                 let gone: Vec<&str> = targets.iter().map(String::as_str).filter(|n| st.body(n).is_none()).collect();
                 if !gone.is_empty() {
                     append_warning(warning, format!("the hole removes all of {}", gone.join(", ")));
+                } else if let Some(note) = past_body.filter(|_| !removed_nothing) {
+                    append_warning(warning, note);
                 }
             } else {
                 apply_beside_sheet_cut(doc, st, f, tools, Operation::Cut, &[], &handled)?;
