@@ -15,7 +15,8 @@ use solidcraft_doc::point_cloud::{MAX_POINTS, UNITS};
 use solidcraft_io::Format;
 
 use super::check::whole;
-use super::types::{StringList, not_blank_pattern};
+use super::sketch_import::{AngleDegrees, DrawingAlign};
+use super::types::{Point2, StringList, not_blank_pattern};
 
 /// How closely an exported mesh follows curved faces.
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
@@ -119,8 +120,16 @@ pub(crate) fn export_writer(value: Option<&Value>, format: Format) -> Result<Opt
     Ok(Some(writer))
 }
 
-/// Export bodies as a STEP file. With no `bodies`, a design with components exports as a STEP
-/// assembly, otherwise its bodies as placed. The file is STEP whatever the path's extension.
+/// How to group the bodies of a STEP export.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum StepStructureParam {
+    /// One product per placed body under a single assembly.
+    Products,
+}
+
+/// Export bodies as a STEP file. By default a design with components and no `bodies` selection
+/// exports as an assembly, otherwise as one product. The file is STEP whatever the path's extension.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ExportStepParams {
@@ -136,6 +145,10 @@ pub struct ExportStepParams {
     /// The bodies to export, by name. Default: every body.
     #[serde(default)]
     pub bodies: Option<StringList>,
+    /// True writes only the bodies the view shows, leaving hidden bodies out. Refused with a
+    /// non-empty `bodies`, and when no body is visible. Default: false, every body.
+    #[serde(default)]
+    pub visible_only: Option<bool>,
     /// Add the design's provenance stamp to the header's FILE_DESCRIPTION, for
     /// `file.verify_export`. Default: false, the header as before.
     #[serde(default)]
@@ -145,6 +158,14 @@ pub struct ExportStepParams {
     /// listed in the reply's `pmi.not_written`. Default: false, no PMI.
     #[serde(default)]
     pub pmi: Option<bool>,
+    /// `products` writes each placed body as a separate product named after it under one assembly.
+    /// Face names, PMI and `instance_suffix: false` are refused with `products`.
+    #[serde(default)]
+    pub structure: Option<StepStructureParam>,
+    /// Keep the `:1`, `:2`, ... occurrence index suffix on exported STEP assembly occurrence names.
+    /// `false` strips the trailing `:n` suffix to preserve clean base names (#31153). Default: true.
+    #[serde(default)]
+    pub instance_suffix: Option<bool>,
 }
 
 /// What `file.export_step` with `pmi: true` wrote as semantic PMI.
@@ -171,6 +192,10 @@ pub struct ExportMeshParams {
     /// The bodies to export, by name. Default: every body.
     #[serde(default)]
     pub bodies: Option<StringList>,
+    /// True writes only the bodies the view shows, leaving hidden bodies out. Refused with a
+    /// non-empty `bodies`, and when no body is visible. Default: false, every body.
+    #[serde(default)]
+    pub visible_only: Option<bool>,
     /// How closely the mesh follows curved faces. Default: standard.
     #[serde(default)]
     pub quality: Option<MeshQualityParam>,
@@ -200,6 +225,10 @@ pub struct ExportStlParams {
     /// The bodies to export, by name. Default: every body.
     #[serde(default)]
     pub bodies: Option<StringList>,
+    /// True writes only the bodies the view shows, leaving hidden bodies out. Refused with a
+    /// non-empty `bodies`, and when no body is visible. Default: false, every body.
+    #[serde(default)]
+    pub visible_only: Option<bool>,
     /// How closely the mesh follows curved faces. Default: standard.
     #[serde(default)]
     pub quality: Option<MeshQualityParam>,
@@ -253,6 +282,10 @@ pub struct Export3mfParams {
     /// The bodies to export, by name. Default: every body.
     #[serde(default)]
     pub bodies: Option<StringList>,
+    /// True writes only the bodies the view shows, leaving hidden bodies out. Refused with a
+    /// non-empty `bodies`, and when no body is visible. Default: false, every body.
+    #[serde(default)]
+    pub visible_only: Option<bool>,
     /// How closely the mesh follows curved faces. Default: standard.
     #[serde(default)]
     pub quality: Option<MeshQualityParam>,
@@ -533,6 +566,12 @@ pub struct ExportParams {
     /// complete design, so they refuse a list.
     #[serde(default)]
     pub bodies: Option<StringList>,
+    /// True writes only the bodies the view shows, leaving hidden bodies out; when a body is
+    /// hidden, a design with components is written flat, as with `bodies`. Refused with a
+    /// non-empty `bodies`, when no body is visible, for an exporter plugin, and for design JSON,
+    /// URDF, MJCF and SDF. Default: false, every body.
+    #[serde(default)]
+    pub visible_only: Option<bool>,
     /// How closely the mesh follows curved faces (STL, OBJ, 3MF, GLB, OpenUSD, Rhino, URDF and
     /// SDF). Default: standard.
     #[serde(default)]
@@ -586,6 +625,11 @@ pub struct ExportParams {
     /// SolidCraft 0.40 did). Default: true. Not read for the other formats.
     #[serde(default)]
     pub hierarchy: Option<bool>,
+    /// STEP assembly only: true, the default, keeps the `:1`, `:2`, ... occurrence index suffix on
+    /// exported occurrence names; false strips the trailing `:n` suffix to preserve clean base
+    /// names (#31153). Not read for the other formats.
+    #[serde(default)]
+    pub instance_suffix: Option<bool>,
     /// ASCII STL (`stla`) only: `face` writes one named solid for each B-rep face, as
     /// `file.export_stl` has it; refused for the other formats. Default: body.
     #[serde(default)]
@@ -707,6 +751,18 @@ fn robot_keys<E: serde::de::Error>(m: &Map<String, Value>) -> Result<(Option<boo
     Ok((expand, pose))
 }
 
+/// The refusal of `visible_only` with a list of `bodies` (#26619).
+pub(crate) const VISIBLE_ONLY_WITH_BODIES: &str = "`visible_only` and `bodies` both choose the bodies; give one of them";
+
+/// The refusal of `visible_only` for a format that does not take it.
+pub(crate) const VISIBLE_ONLY_NOT_AVAILABLE: &str = "`visible_only` is not available for design JSON, URDF, MJCF and SDF: leave it out";
+
+/// The formats `file.export` refuses `visible_only` for: design JSON, URDF and MJCF write the
+/// complete design, and SDF its own model folder.
+pub(crate) fn refuses_visible_only(format: Format) -> bool {
+    matches!(format, Format::Design | Format::Urdf | Format::Mjcf | Format::Sdf)
+}
+
 fn export_required(schema: &mut Schema) {
     super::motion::require(schema, "path");
 }
@@ -819,6 +875,7 @@ impl<'de> Deserialize<'de> for ExportParams {
             options: None,
             overwrite: None,
             bodies: None,
+            visible_only: None,
             quality: None,
             chord: None,
             objects: None,
@@ -830,6 +887,7 @@ impl<'de> Deserialize<'de> for ExportParams {
             flat_faces: None,
             curved_faces: None,
             hierarchy: None,
+            instance_suffix: None,
             solids: None,
             physics: None,
             render_setup: None,
@@ -867,6 +925,15 @@ impl<'de> Deserialize<'de> for ExportParams {
             return Ok(out);
         };
         out.bodies = names::<D::Error>(&m)?;
+        out.visible_only = flag::<D::Error>(&m, "visible_only")?;
+        if out.visible_only == Some(true) {
+            if out.bodies.as_ref().is_some_and(|b| !b.0.is_empty()) {
+                return Err(refuse(VISIBLE_ONLY_WITH_BODIES));
+            }
+            if refuses_visible_only(format) {
+                return Err(refuse(VISIBLE_ONLY_NOT_AVAILABLE));
+            }
+        }
         // a dotted `format` may name an installed exporter (`smp.json`), which the handler resolves
         // first; only it can tell that from a design JSON, so the restriction is left to it
         let dotted = out.format.as_deref().is_some_and(|f| f.contains('.'));
@@ -1016,6 +1083,12 @@ impl<'de> Deserialize<'de> for ExportParams {
             None | Some(Value::Null) => None,
             Some(Value::Bool(b)) => Some(*b),
             Some(_) => return Err(refuse("`hierarchy` must be true or false")),
+        };
+        out.instance_suffix = match m.get("instance_suffix") {
+            _ if format != Format::Step => None,
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(b)) => Some(*b),
+            Some(_) => return Err(refuse("`instance_suffix` must be true or false")),
         };
         Ok(out)
     }
@@ -1401,12 +1474,17 @@ fn kicad_representation_schema(_: &mut SchemaGenerator) -> Schema {
 /// named after it, as `file.insert_step` and `file.insert_mesh` make), or a `.ply`, `.pcd`,
 /// `.e57`, `.xyz`, `.pts` or `.asc` point cloud (a new design holding it, as `pointcloud.insert`
 /// makes). The open design is replaced, unless it is not empty: the window opens the file in a
-/// tab of its own then, and with `new_tab` it always does.
+/// tab of its own then, and `new_tab` requests one even for an empty design. When the
+/// window reuses an existing tab the reply says `already_open: true`, `reloaded: false`,
+/// and whether the tab has unsaved changes (`dirty`).
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct OpenParams {
     /// The file to open; the kind of file is read from its extension.
     pub path: OpenPath,
+    /// For an SVG opened with SolidCraft's reader: placement in the new XY sketch.
+    #[serde(default)]
+    pub svg_placement: Option<SvgPlacement>,
     /// true opens the file in a tab of its own, after the active one, and shows it, even when the
     /// active design is empty: the design that was open stays open, as it was. A design that is
     /// already open in a tab is shown instead, as the same file opened twice is. A person at the
@@ -1543,6 +1621,24 @@ pub struct OpenParams {
     pub tab: Option<u64>,
 }
 
+/// The placement and reading options shared with `sketch.insert_svg`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SvgPlacement {
+    /// Where the anchor goes, in millimetres. Default: [0, 0].
+    pub at: Option<Point2>,
+    /// Size factor. Default: 1.
+    pub scale: Option<f64>,
+    /// Counter-clockwise rotation about the anchor, in degrees. Default: 0.
+    pub angle: Option<AngleDegrees>,
+    /// The anchor: the file's origin or the drawing's middle. Default: origin.
+    pub align: Option<DrawingAlign>,
+    /// The resolution used to interpret SVG pixels. Default: 96 dpi.
+    pub dpi: Option<f64>,
+    /// How far in millimetres simplification may deviate from the outline. Default: 0.
+    pub simplify: Option<f64>,
+}
+
 /// Another SolidCraft that has the design open, from its lock file.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct OpenElsewhere {
@@ -1556,7 +1652,29 @@ pub struct OpenElsewhere {
     pub opened: u64,
 }
 
-/// What `doc.open` returns for a design.
+/// The desktop window reused an open tab. The counts describe the design in memory.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ReusedDesign {
+    /// The file the tab has open.
+    pub path: String,
+    /// How many features the tab holds, including unsaved edits.
+    pub features: usize,
+    /// How many of them failed to evaluate.
+    pub errors: usize,
+    /// The design's name in the tab.
+    pub name: String,
+    /// True when the window found the design in an existing tab.
+    pub already_open: bool,
+    /// False when the window kept the tab's design without loading the file again.
+    pub reloaded: bool,
+    /// Whether this tab has unsaved changes. A clean tab can still differ from a file changed on disk.
+    pub dirty: bool,
+    /// True when the tab is read-only. Left out otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
+}
+
+/// What `doc.open` returns when it loads a design from its file.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct OpenedDesign {
     /// The file opened.
@@ -1736,7 +1854,8 @@ pub struct OpenedPointCloud {
     /// Always 0.
     pub errors: usize,
     /// The cloud's id.
-    pub cloud: u64,
+    #[schemars(with = "u64")]
+    pub cloud: solidcraft_doc::ids::ObjectId,
     /// How many points were kept.
     pub points: usize,
     /// How many points the file has.
@@ -1825,6 +1944,8 @@ pub struct OpenedFile {
 pub enum OpenResult {
     /// A SolidCraft design.
     Design(OpenedDesign),
+    /// The desktop window reused the design already open in a tab.
+    Reused(ReusedDesign),
     /// A `.dxf` or `.svg` drawing.
     Drawing(OpenedDrawing),
     /// A point cloud.

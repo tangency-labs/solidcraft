@@ -1469,6 +1469,86 @@ fn a_dome_whose_rim_runs_through_both_poles_of_its_sphere() {
     }
 }
 
+/// A ball whose centre is on an edge of a block, less the block's part of it (#31934): what is
+/// left once a wedge of angle `w` about one of the ball's diameters is taken out, (1 - w/2π) of
+/// the ball, closed by the wedge's two half disks. On the block's bottom and top edges one pole
+/// of the sphere is a vertex of the face's bound and the other lies inside the face, at the end
+/// of the sphere's seam, which the loop runs along out and back. The way round the axis past the
+/// pole on the bound was rounding, and the face, taken for the outside of a patch with no seam,
+/// was turned to another axis with the seam it had still in its loop: refused here, and with
+/// trims made for it read as the block's part of the sphere, a dent.
+#[test]
+fn a_ball_less_a_wedge_through_its_spheres_poles_keeps_its_part() {
+    let cross = |a: V, b: V| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let (r, quarter) = (2.0, 0.5 * PI);
+    let (x, y, z): (V, V, V) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+    // The diameter, the wedge's first side, its angle, and the pole inside the face.
+    for (name, e, first, angle, inside) in [
+        ("bottom edge", x, y, quarter, Some(neg(z))),
+        ("top edge", x, neg(z), quarter, Some(z)),
+        ("flat", x, neg(z), PI, None),
+        ("inner upright edge", z, x, 3.0 * quarter, None),
+    ] {
+        for (c, split) in [([0.0; 3], true), ([10.0, 3.0, 17.0], true), ([10.0, 3.0, 17.0], false)] {
+            let at = |d: V| -> V { std::array::from_fn(|i| c[i] + r * d[i]) };
+            let up = cross(e, first);
+            let turned = |t: f64| -> V { std::array::from_fn(|i| det::cos(t) * first[i] + det::sin(t) * up[i]) };
+            let second = turned(angle);
+            let mut w = W::default();
+            let (from, to) = (w.vertex(at(neg(e))), w.vertex(at(e)));
+            let diameter = w.line_edge((from, at(neg(e))), (to, at(e)), true, r);
+            // The half circle from -e through `d` to e, with `split` in two edges where `d` is a pole.
+            let arc = |w: &mut W, d: V| -> Vec<u64> {
+                let k = w.circle(c, cross(neg(e), d), neg(e), r);
+                if split && d[2].abs() > 0.999 {
+                    let v = w.vertex(at(d));
+                    vec![w.add(format!("EDGE_CURVE('',#{from},#{v},#{k},.T.)")), w.add(format!("EDGE_CURVE('',#{v},#{to},#{k},.T.)"))]
+                } else {
+                    vec![w.add(format!("EDGE_CURVE('',#{from},#{to},#{k},.T.)"))]
+                }
+            };
+            let (a, b) = (arc(&mut w, first), arc(&mut w, second));
+            let run = |w: &mut W, edges: &[u64], forward: bool| -> Vec<u64> {
+                if forward { edges.iter().map(|e| w.oe(*e, true)).collect() } else { edges.iter().rev().map(|e| w.oe(*e, false)).collect() }
+            };
+            let mut uses = run(&mut w, &a, true);
+            if let Some(pole) = inside {
+                let k = w.circle(c, cross(e, pole), e, r);
+                let v = w.vertex(at(pole));
+                let seam = w.add(format!("EDGE_CURVE('',#{to},#{v},#{k},.T.)"));
+                uses.extend([w.oe(seam, true), w.oe(seam, false)]);
+            }
+            uses.extend(run(&mut w, &b, false));
+            let bx = w.bound(&uses, true, true);
+            let frame = w.axis(c, z, x);
+            let sphere = w.add(format!("SPHERICAL_SURFACE('',#{frame},{})", real(r)));
+            let ball = w.face(&[bx], sphere, true);
+            let mut uses = run(&mut w, &a, false);
+            uses.push(w.oe(diameter, true));
+            let bx = w.bound(&uses, true, true);
+            let plane = w.plane(c, up, e);
+            let side_a = w.face(&[bx], plane, true);
+            let mut uses = run(&mut w, &b, true);
+            uses.push(w.oe(diameter, false));
+            let bx = w.bound(&uses, true, true);
+            let plane = w.plane(c, cross(second, e), e);
+            let side_b = w.face(&[bx], plane, true);
+            let shell = closed_shell(&mut w, &[ball, side_a, side_b]);
+            let solid = w.add(format!("MANIFOLD_SOLID_BREP('{name}',#{shell})"));
+            let read = read_solids_with(&w.file(&[solid]), &FoldedTrims);
+            assert!(read.failures.is_empty(), "{name} at {c:?}: {:?}", read.failures);
+            let [s] = read.solids.as_slice() else { panic!("{name} at {c:?}: {} solids", read.solids.len()) };
+            let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
+            assert!(body.is_manifold_solid().unwrap(), "{name}");
+            let mass = body.mass_properties(1e-9).unwrap();
+            let share = 1.0 - angle / (2.0 * PI);
+            let (volume, area) = (share * 4.0 / 3.0 * PI * r * r * r, share * 4.0 * PI * r * r + PI * r * r);
+            assert!((mass.volume - volume).abs() < 1e-6 * volume, "{name} at {c:?}: {mass:?}, {volume} expected");
+            assert!((mass.area - area).abs() < 1e-6 * area, "{name} at {c:?}: {mass:?}, {area} expected");
+        }
+    }
+}
+
 /// A ball octant of radius 5: one spherical triangle (a quarter of the equator and two meridians
 /// meeting at a vertex on the north pole) and three planar quarter disks, the sphere's frame
 /// turned 15° from the first meridian, so the triangle's u range on the sphere's form does not
@@ -2369,6 +2449,34 @@ fn a_piece_half_way_round_the_axis_is_halved_for_its_arcs() {
     }
     // The four arcs cover the turn between them (each a little wider than its quarter).
     assert!((TAU..TAU + 0.1).contains(&turn), "{turn}");
+}
+
+/// A piece that stops a little short of half a turn (a cubic from angle 0 to π − 1e-9 at radius 1,
+/// as a half-turn piece of a file reads when its end angle is a rounding short): its hull is clear
+/// of the axis by 5e-10 only, less than the tolerance, where the tolerance is every angle. It was
+/// given an arc of its own widened by `tol / r` = 2000 rad, the whole turn, so its edge blocked
+/// every angle of a band's seam ("a band whose other loops leave its seam no angle"). It has no
+/// arc of its own, as a piece that reaches half a turn has none: halved, each part has.
+#[test]
+fn a_piece_within_the_tolerance_of_half_a_turn_is_halved_for_its_arcs() {
+    let frame = seams::Perpendicular::about(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+    let tol = 1e-6;
+    let short = PI - 1e-9;
+    let end = [det::cos(short), det::sin(short), 0.0];
+    assert!(frame.span(&[Vec3::new(1.0, 0.0, 0.0), Vec3::new(end[0], end[1], 0.0)], 0.0).is_some(), "under half a turn");
+    assert!(frame.span(&[Vec3::new(1.0, 0.0, 0.0), Vec3::new(end[0], end[1], 0.0)], tol).is_none(), "within the tolerance of the axis");
+    let piece =
+        BCurve::Spline { knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], points: vec![[1.0, 0.0, 0.0], [1.0, 1.3, 0.0], [-1.0, 1.3, 0.0], end] };
+    let pieces = frame.pieces(&piece, [0.0, 1.0], tol);
+    assert_eq!(pieces.len(), 2, "halved once");
+    let mut turn = 0.0;
+    for p in &pieces {
+        let [a, b] = p.blocked();
+        assert!(b - a < PI, "an arc of {} rad", b - a);
+        turn += b - a;
+    }
+    // The two arcs cover the half turn between them (each a little wider than its part).
+    assert!((short..short + 0.1).contains(&turn), "{turn}");
 }
 
 /// A control point that is not a number gives no arc (the whole turn is blocked), never one
@@ -8966,14 +9074,31 @@ fn a_spline_strip_above_4096_control_points_imports_with_every_point() {
     assert_eq!((points.len(), points[0].len()), (5001, 2));
 }
 
+/// A net of 520 × 520 points (270,400, past the evaluator's old cap of 2^18, which refused
+/// it) is a valid surface of 8.7 MB: it is taken whole, every point kept.
 #[test]
-fn a_spline_surface_of_520_by_520_control_points_is_refused() {
+fn a_spline_surface_of_520_by_520_control_points_is_taken_whole() {
     let n = 520;
     let knots = clamped_knots(n, 1);
     let net: Vec<Vec<[f64; 3]>> = (0..n).map(|i| (0..n).map(|j| [i as f64, j as f64, 0.0]).collect()).collect();
     match crate::assembly::spline_surface([1, 1], [knots.clone(), knots], &net, None) {
-        Err(err) => assert!(err.contains("520") && err.contains("control points"), "{err}"),
-        Ok(_) => panic!("a 520 by 520 net was accepted"),
+        Ok(BSurface::Spline { points, .. }) => {
+            assert_eq!((points.len(), points[0].len()), (n, n));
+            assert_eq!(points[n - 1][n - 1], [(n - 1) as f64, (n - 1) as f64, 0.0]);
+        }
+        other => panic!("a 520 by 520 net was not taken as a spline: {other:?}"),
+    }
+}
+
+/// A net past the STEP reader's own bound of `MAX_CTRL` points (1,000,000, which stays) is
+/// refused by name: 1001 × 1000 points.
+#[test]
+fn a_spline_surface_past_the_readers_point_bound_is_refused() {
+    let (nu, nv) = (1001, 1000);
+    let net: Vec<Vec<[f64; 3]>> = (0..nu).map(|i| (0..nv).map(|j| [i as f64, j as f64, 0.0]).collect()).collect();
+    match crate::assembly::spline_surface([1, 1], [clamped_knots(nu, 1), clamped_knots(nv, 1)], &net, None) {
+        Err(err) => assert!(err.contains("1001") && err.contains("control points"), "{err}"),
+        Ok(_) => panic!("a 1001 by 1000 net was accepted"),
     }
 }
 
@@ -9667,4 +9792,157 @@ fn a_trimmed_torus_sector_across_its_seam_imports_closed() {
     let expected = 2.0 * angle * major * minor * (PI + 2.0) + PI * minor * minor;
     let area = body.area(1e-7).unwrap();
     assert!((area - expected).abs() < 1e-6 * expected, "{area} versus {expected}");
+}
+
+/// STEP `RECTANGULAR_TRIMMED_SURFACE` flips its basis normal iff `usense != vsense`
+/// (ISO 10303-42 §4.4.129). Covers surface mapping, `Surface::normal`, nested
+/// `OFFSET_SURFACE` / `SURFACE_OF_LINEAR_EXTRUSION` / nested trims, an open cylinder band
+/// whose two circle loops do not uniquely pick the normal side, and a closed cylinder.
+#[test]
+fn issue_33643_rectangular_trimmed_surface_honours_senses() {
+    let step_bool = |b: bool| if b { ".T." } else { ".F." };
+
+    // 1. Direct surface mapping, eval::Surface::normal, and nested OFFSET_SURFACE / extrusion.
+    for (usense, vsense) in [(true, true), (false, true), (true, false), (false, false)] {
+        let flipped = usense != vsense;
+        let (us, vs) = (step_bool(usense), step_bool(vsense));
+
+        // Trimmed plane (basis normal +z).
+        let plane = format!("#11=PLANE('',#4);#10=RECTANGULAR_TRIMMED_SURFACE('',#11,0.,10.,0.,10.,{us},{vs});");
+        same_surface(&plane, (1.0, 9.0), (1.0, 9.0));
+        let ex = parse(&format!(
+            "#1=CARTESIAN_POINT('',(0.,0.,0.));#2=DIRECTION('',(0.,0.,1.));#3=DIRECTION('',(1.,0.,0.));#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);{plane}\n"
+        ));
+        let s = crate::read::Reader::new(&ex, crate::read::Units::default()).surface(10).unwrap();
+        let n = v3(s.normal(5.0, 5.0).unwrap());
+        let expected_z = if flipped { -1.0 } else { 1.0 };
+        assert!((n.z - expected_z).abs() < 1e-9, "plane ({us},{vs}): normal {n:?}");
+        let ext = swept::Extent { points: vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 0.0)], ..Default::default() };
+        let (_, rev) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE).unwrap();
+        assert_eq!(rev, flipped, "plane ({us},{vs}): reversed");
+
+        // Trimmed cylinder (basis normal outward +r) and an OFFSET_SURFACE(+1) over it.
+        let cyl = format!("#11=CYLINDRICAL_SURFACE('',#4,5.);#10=RECTANGULAR_TRIMMED_SURFACE('',#11,0.,6.283185307179586,0.,10.,{us},{vs});");
+        same_surface(&cyl, (0.2, 6.0), (1.0, 9.0));
+        let off = format!(
+            "#12=CYLINDRICAL_SURFACE('',#4,5.);#11=RECTANGULAR_TRIMMED_SURFACE('',#12,0.,6.283185307179586,0.,10.,{us},{vs});#10=OFFSET_SURFACE('',#11,1.,.F.);"
+        );
+        let want_r = if flipped { 4.0 } else { 6.0 };
+        assert!(
+            matches!(same_surface(&off, (0.2, 6.0), (1.0, 9.0)), BSurface::Cylinder { radius, .. } if (radius - want_r).abs() < 1e-12),
+            "offset(trimmed cyl) ({us},{vs}): want radius {want_r}"
+        );
+
+        // Trimmed extrusion of a circle along -z (canonical() already flips basis normal to inward).
+        let ext_cyl = format!(
+            "#7=DIRECTION('',(0.,0.,-1.));#8=CIRCLE('',#4,5.);#9=VECTOR('',#7,3.);#11=SURFACE_OF_LINEAR_EXTRUSION('',#8,#9);#10=RECTANGULAR_TRIMMED_SURFACE('',#11,0.,6.283185307179586,0.,3.,{us},{vs});"
+        );
+        same_surface(&ext_cyl, (0.2, 6.0), (0.2, 2.8));
+        let ext_off = ext_cyl.replace("#10=RECTANGULAR", "#12=RECTANGULAR") + "#10=OFFSET_SURFACE('',#12,1.,.F.);";
+        let want_ext_r = if flipped { 6.0 } else { 4.0 };
+        assert!(
+            matches!(same_surface(&ext_off, (0.2, 6.0), (0.2, 2.8)), BSurface::Cylinder { radius, .. } if (radius - want_ext_r).abs() < 1e-12),
+            "offset(trimmed -z extrusion) ({us},{vs}): want radius {want_ext_r}"
+        );
+    }
+
+    // Double-nested trimmed surfaces: two flips cancel back to the basis normal.
+    let double_off = "#13=CYLINDRICAL_SURFACE('',#4,5.);\
+#12=RECTANGULAR_TRIMMED_SURFACE('',#13,0.,6.283185307179586,0.,10.,.F.,.T.);\
+#11=RECTANGULAR_TRIMMED_SURFACE('',#12,0.,6.283185307179586,0.,10.,.T.,.F.);\
+#10=OFFSET_SURFACE('',#11,1.,.F.);";
+    assert!(matches!(same_surface(double_off, (0.2, 6.0), (1.0, 9.0)), BSurface::Cylinder { radius, .. } if (radius - 6.0).abs() < 1e-12));
+
+    // 2. Open cylinder band (two full circle loops, no seam edge): loops do not decide the side.
+    for outward in [true, false] {
+        for (usense, vsense) in [(true, true), (false, true), (true, false), (false, false)] {
+            let flipped = usense != vsense;
+            let (us, vs) = (step_bool(usense), step_bool(vsense));
+            let mut w = W::default();
+            let c = cylinder(&mut w, [0.0, 0.0], 5.0, [0.0, 10.0]);
+            let trimmed = w.add(format!("RECTANGULAR_TRIMMED_SURFACE('',#{},0.,6.283185307179586,0.,10.,{us},{vs})", c.surface));
+            // Outward normal (+r): bottom circle CCW (+u), top circle CW (-u).
+            let ob = w.oe(c.circles[0], outward);
+            let ot = w.oe(c.circles[1], !outward);
+            let b0 = w.bound(&[ob], true, true);
+            let b1 = w.bound(&[ot], false, true);
+            let same_sense = outward != flipped;
+            let face = w.face(&[b0, b1], trimmed, same_sense);
+            let open = w.add(format!("OPEN_SHELL('',(#{face}))"));
+            let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('band',(#{open}))"));
+            let s = one_solid(&w.file(&[model]));
+            assert!(s.sheet, "outward={outward} ({us},{vs})");
+            assert!(!s.notes.iter().any(|n| n.contains("turned over")), "outward={outward} ({us},{vs}): unexpected notes {:?}", s.notes);
+            let Shell::Faces { faces, .. } = &s.brep.shells[0] else { panic!("expected face shell") };
+            assert_eq!(faces.len(), 1);
+            let eval = SurfaceEval::new(&s.brep.faces[faces[0].face as usize].surface).unwrap();
+            let uv = eval.project(Vec3::new(5.0, 0.0, 5.0), None, f64::INFINITY).unwrap();
+            let (_, su, sv) = eval.derivs(uv[0], uv[1]).unwrap();
+            let nat = su.cross(sv).normalized().unwrap();
+            let face_n = if faces[0].forward { nat } else { -nat };
+            let want_x = if outward { 1.0 } else { -1.0 };
+            assert!(
+                (face_n.x - want_x).abs() < 1e-9 && face_n.y.abs() < 1e-9 && face_n.z.abs() < 1e-9,
+                "outward={outward} ({us},{vs}): got normal {face_n:?}, want ({want_x}, 0, 0)"
+            );
+        }
+    }
+
+    // 3. Closed cylinder whose side uses RECTANGULAR_TRIMMED_SURFACE(.F., .T.) with same_sense=.F.:
+    // reads closed with exact volume and zero "faces turned over" notes.
+    {
+        let mut w = W::default();
+        let c = cylinder(&mut w, [0.0, 0.0], 5.0, [0.0, 10.0]);
+        let trimmed = w.add(format!("RECTANGULAR_TRIMMED_SURFACE('',#{},0.,6.283185307179586,0.,10.,.F.,.T.)", c.surface));
+        let ring = [(c.circles[0], true), (c.seam, true), (c.circles[1], false), (c.seam, false)];
+        let oes: Vec<u64> = ring.iter().map(|&(e, o)| w.oe(e, o)).collect();
+        let side_bound = w.bound(&oes, true, true);
+        let side_face = w.face(&[side_bound], trimmed, false);
+        let ob = w.oe(c.circles[0], false);
+        let bottom_bound = w.bound(&[ob], true, true);
+        let bottom_plane = w.plane([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let bottom = w.face(&[bottom_bound], bottom_plane, false);
+        let ot = w.oe(c.circles[1], true);
+        let top_bound = w.bound(&[ot], true, true);
+        let top_plane = w.plane([0.0, 0.0, 10.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let top = w.face(&[top_bound], top_plane, true);
+        let shell = closed_shell(&mut w, &[bottom, side_face, top]);
+        let solid = w.add(format!("MANIFOLD_SOLID_BREP('trimmed cyl',#{shell})"));
+        let s = one_solid(&w.file(&[solid]));
+        assert!(!s.sheet);
+        assert!(s.notes.is_empty(), "unexpected notes {:?}", s.notes);
+        let (body, _) = solidcore_ops::Body::from_record(&s.brep, false).unwrap();
+        let check = body.check(solidcore_ops::CheckLevel::All).unwrap();
+        assert_eq!(check.failures, 0, "{check:?}");
+        let expected_vol = PI * 25.0 * 10.0;
+        let vol = body.volume(1e-7).unwrap();
+        assert!((vol - expected_vol).abs() < 1e-6 * expected_vol, "{vol} vs {expected_vol}");
+    }
+
+    // 4. Open cylinder band on OFFSET_SURFACE(RECTANGULAR_TRIMMED_SURFACE(CYL(R=5), .F., .T.), 1.0):
+    // offset moves inward along the trimmed surface's flipped normal to radius 4.0.
+    {
+        let mut w = W::default();
+        let band_edges = cylinder(&mut w, [0.0, 0.0], 4.0, [0.0, 10.0]);
+        let base_a = w.axis([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let base_cyl = w.add(format!("CYLINDRICAL_SURFACE('',#{base_a},5.)"));
+        let trimmed = w.add(format!("RECTANGULAR_TRIMMED_SURFACE('',#{base_cyl},0.,6.283185307179586,0.,10.,.F.,.T.)"));
+        let off = w.add(format!("OFFSET_SURFACE('',#{trimmed},1.,.F.)"));
+        let ob = w.oe(band_edges.circles[0], true);
+        let ot = w.oe(band_edges.circles[1], false);
+        let b0 = w.bound(&[ob], true, true);
+        let b1 = w.bound(&[ot], false, true);
+        let face = w.face(&[b0, b1], off, false);
+        let open = w.add(format!("OPEN_SHELL('',(#{face}))"));
+        let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('offset trimmed band',(#{open}))"));
+        let s = one_solid(&w.file(&[model]));
+        assert!(s.sheet);
+        assert!(!s.notes.iter().any(|n| n.contains("turned over")), "unexpected notes {:?}", s.notes);
+        let BSurface::Cylinder { radius, .. } = s.brep.faces[0].surface else {
+            panic!("expected cylinder, got {:?}", s.brep.faces[0].surface);
+        };
+        assert!((radius - 4.0).abs() < 1e-12, "radius {radius}");
+        let Shell::Faces { faces, .. } = &s.brep.shells[0] else { panic!("expected face shell") };
+        assert!(faces[0].forward, "expected outward face normal");
+    }
 }

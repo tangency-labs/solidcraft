@@ -29,12 +29,12 @@ pub use cad_mesh::DisplayPlan;
 /// A body's display plan as plain data: what a kernel's display plan hands the application, which
 /// it reads through [`DisplayPlan`] and gives back to the kernel to evaluate or move.
 pub use cad_mesh::TessPlan;
+/// The display mesh, the tolerance a mesher is asked for and the display mesh's facet angle
+/// (`cad-mesh`), named here so a build with no kernel crate has them.
+pub use cad_mesh::{DISPLAY_ANGLE, Mesh, MeshTolerance};
 /// Display paths on a body's faces and the mesh with them (`cad-mesh`), named here so a build
 /// without solidcore has them.
 pub use cad_mesh::{DisplayGuide, DisplayGuidePoint, GuidedMesh};
-/// The display mesh and the tolerance a mesher is asked for (`cad-mesh`), named here so a build
-/// with no kernel crate has them.
-pub use cad_mesh::{Mesh, MeshTolerance};
 /// The kernel-neutral values (points, planes, profiles): `cad-values`, which belongs to no kernel
 /// (`docs/design/kernel-layer.md` §3, "The neutral crate").
 pub use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
@@ -42,6 +42,9 @@ pub use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 /// a kernel's adapter names records, curves, surfaces and histories through it, and needs no
 /// dependency of its own on the record's crate.
 pub use solidcore_record as record;
+/// A weld bead operation's plain values (`solidcore-weld-values`), named here so a build without
+/// solidcore has them.
+pub use solidcore_weld_values as bead_values;
 
 pub mod affine;
 pub mod asked;
@@ -65,6 +68,7 @@ pub mod faces;
 pub mod fit;
 pub mod foot_blend;
 pub mod forms;
+pub mod fuzz;
 pub mod hatch;
 pub mod heal_preference;
 pub mod held;
@@ -76,14 +80,18 @@ pub mod kernel_case;
 pub mod lines;
 pub mod look;
 pub mod measure;
+pub mod mesh_export;
 pub mod mesh_fit;
 pub mod modelling;
 pub mod nets;
+/// The values of the operations kernel-api's families do not hold yet, in every build.
+pub mod op_values;
 pub mod picks;
 pub mod pipe;
 pub mod planar;
 pub mod points;
 pub mod probe;
+pub mod profile;
 pub mod profiles;
 pub mod projection;
 pub mod pull_side;
@@ -94,6 +102,7 @@ pub mod rigor;
 pub mod route;
 pub mod runtime;
 pub mod sections;
+pub mod step_export;
 pub mod sweep;
 pub mod tessellate;
 pub mod threads;
@@ -138,9 +147,12 @@ pub use points::{ClassifiedPoint, Distance, PointNormalFace, PointSetSummary, Po
 pub use probe::{BodyProbe, PointMaterial, ProbeHit, Probes, SplineNet, WallQuery, WallRun, WallScan, WallVerdict};
 pub use profiles::{ProfileCurve, ProfileRefused, Profiles};
 pub use projection::{ProjectionRefused, Projections};
-pub use query::{FaceHit, FaceSurfaceSample, MembersClosest, OutlineStretch, Queries, QueryRefused, SurfacePoint, TrimmedFace};
-pub use refusals::{CallError, CheckFailure, DomeRefusal, DomeShape, FailedTest, HealFailure, LipRefusal, RepairRefusal};
-pub use regions::{PlanarFaceOn, PlaneDirection, RegionPlace, Regions};
+pub use query::{
+    FaceHit, FaceSurfaceSample, MembersClosest, OffsetWall, OutlineStretch, Queries, QueryRefused, SurfacePoint, TrimmedFace, WallLimits,
+    WallRelation, WallSide,
+};
+pub use refusals::{CallError, CheckFailure, Checked, DomeRefusal, DomeShape, FailedTest, HealFailure, LipRefusal, NotChecked, RepairRefusal};
+pub use regions::{ParallelFace, ParallelFaces, PlanarFaceOn, PlaneDirection, RegionPlace, Regions};
 pub use runtime::{ErrorClass, ErrorCode, FailureCode, Runtime};
 pub use sections::{BlendFrame, FramesRefused, Sections, TurnRefusal};
 pub use sweep::{Helix, PathSpan, PointPath, PointPiece, RailFit, SpaceBezier, SweepOptions, SweepOrientation};
@@ -409,6 +421,9 @@ pub enum BackendError {
     /// The operation failed for a reason the kernel doesn't sort into the kinds above.
     #[error("{0}")]
     Failed(String),
+    /// The contact query could not prove whether the bodies meet.
+    #[error("{0}")]
+    ContactUndecided(String),
     /// Stopped by the cancel token.
     #[error("{0} cancelled")]
     Cancelled(String),

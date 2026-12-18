@@ -513,6 +513,12 @@ impl LocaleNames for Locale {
     }
 
     fn diagnostic(self, text: &str) -> String {
+        // A linked design's name is user text, even when it contains a backtick.
+        if let Some((before, after)) = Locale::new(&ENGLISH).text("diagnostic.bom_missing_suppressions").split_once("{design}")
+            && let Some(design) = text.strip_prefix(before).and_then(|rest| rest.strip_suffix(after))
+        {
+            return tr!(self, "diagnostic.bom_missing_suppressions", design = design);
+        }
         if let Some(message) = save_warning(self, text) {
             return message;
         }
@@ -601,7 +607,12 @@ impl LocaleNames for Locale {
         if let Some(message) = curve_pick_error(self, text) {
             return message;
         }
-        for id in ["diagnostic.pattern_circular_coordinate_range", "diagnostic.pattern_spacing_coordinate_range", "diagnostic.blend_open_rim"] {
+        for id in [
+            "diagnostic.pattern_circular_coordinate_range",
+            "diagnostic.pattern_spacing_coordinate_range",
+            "diagnostic.blend_open_rim",
+            "diagnostic.thread_flat_face",
+        ] {
             if let Some(message) = translated_detail(self, text, id) {
                 return message;
             }
@@ -678,7 +689,10 @@ pub fn tr_engine_error(error: &str) -> String {
     // `EngineError::BadParams` carries `invalid parameters for `<command>`: ` in front.
     let text = error.strip_prefix("invalid parameters for `").and_then(|rest| rest.split_once("`: ")).map_or(error, |(_, text)| text);
     let locale = solidcraft_ui_text::locale();
-    if let Some(message) = revolve_axis_hint(locale, text).or_else(|| translated_detail(locale, text, "diagnostic.blend_open_rim")) {
+    if let Some(message) = revolve_axis_hint(locale, text)
+        .or_else(|| translated_detail(locale, text, "diagnostic.blend_open_rim"))
+        .or_else(|| translated_detail(locale, text, "diagnostic.thread_flat_face"))
+    {
         return message;
     }
     for (english, id) in [
@@ -873,6 +887,23 @@ mod tests {
             assert_eq!(super::tr_engine_error(&message), translated);
             assert_eq!(Locale::for_language("de").diagnostic(&format!("Fillet1: {message}")), format!("Fillet1: {translated}"));
         }
+    }
+
+    #[test]
+    fn flat_face_thread_hint_is_translated_in_command_and_timeline_errors() {
+        install();
+        let _scope = scope("de");
+        let id = "diagnostic.thread_flat_face";
+        let english = Locale::for_language("en").text(id);
+        for language in ["de", "ja", "zh", "ko", "vi", "ar", "he"] {
+            let locale = Locale::for_language(language);
+            let translated = locale.text(id);
+            assert_ne!(english, translated, "{language}");
+            let message = format!("Thread1: invalid input: {english}");
+            assert_eq!(locale.diagnostic(&message), format!("Thread1: invalid input: {translated}"));
+            assert_eq!(Locale::for_language("en").diagnostic(&message), message);
+        }
+        assert_eq!(super::tr_engine_error(english), Locale::for_language("de").text(id));
     }
 
     #[test]
@@ -1957,9 +1988,12 @@ mod tests {
         install();
         let english = ENGLISH.messages();
         let is_weld = |id: &str| id.starts_with("ui.weld.");
+        // The joint plate's words are read by id too (#21885), so they're no label's other entry,
+        // and a label one of them shares ("Edges", "Arc") must read as the label's own too.
+        let by_id = |id: &str| is_weld(id) || id.starts_with("ui.joint_plate") || id.starts_with("ui.joint_rules");
         let mut shared: std::collections::BTreeMap<&str, (&str, Vec<&str>)> = std::collections::BTreeMap::new();
-        for (id, text) in english.iter().filter(|(id, text)| is_weld(id) && !text.contains('{')) {
-            let others: Vec<&str> = english.iter().filter(|(other, t)| *t == text && !is_weld(other)).map(|(other, _)| other.as_str()).collect();
+        for (id, text) in english.iter().filter(|(id, text)| by_id(id) && !text.contains('{')) {
+            let others: Vec<&str> = english.iter().filter(|(other, t)| *t == text && !by_id(other)).map(|(other, _)| other.as_str()).collect();
             if !others.is_empty() {
                 shared.entry(text.as_str()).or_insert((id.as_str(), others));
             }
@@ -1967,13 +2001,9 @@ mod tests {
         assert!(shared.len() > 40, "{}", shared.len());
         for catalog in LOCALES {
             let locale = Locale::new(catalog);
-            for (text, (weld_id, others)) in &shared {
+            for (text, (read_id, others)) in &shared {
                 let label = locale.label(text);
-                assert!(
-                    others.iter().any(|other| locale.text(other) == label),
-                    "{}: {text:?} reads {label:?}, the weld panel's {weld_id}",
-                    catalog.id
-                );
+                assert!(others.iter().any(|other| locale.text(other) == label), "{}: {text:?} reads {label:?}, the panel's {read_id}", catalog.id);
             }
         }
         let japanese = Locale::for_language("ja");

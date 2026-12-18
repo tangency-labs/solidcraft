@@ -15,15 +15,18 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
 #[test]
 fn schemas_and_the_key_check_agree() {
-    assert_keys(input_schema_for::<ExportStepParams>(), &["bodies", "face_names", "path", "persistent_face_names", "pmi", "stamp"]);
-    assert_keys(input_schema_for::<ExportMeshParams>(), &["bodies", "chord", "curved_faces", "flat_faces", "path", "quality"]);
+    assert_keys(
+        input_schema_for::<ExportStepParams>(),
+        &["bodies", "face_names", "instance_suffix", "path", "persistent_face_names", "pmi", "stamp", "structure", "visible_only"],
+    );
+    assert_keys(input_schema_for::<ExportMeshParams>(), &["bodies", "chord", "curved_faces", "flat_faces", "path", "quality", "visible_only"]);
     assert_keys(
         input_schema_for::<ExportStlParams>(),
-        &["ascii", "bodies", "chord", "curved_faces", "flat_faces", "lay_on_print_faces", "path", "quality", "solids"],
+        &["ascii", "bodies", "chord", "curved_faces", "flat_faces", "lay_on_print_faces", "path", "quality", "solids", "visible_only"],
     );
     assert_keys(
         input_schema_for::<Export3mfParams>(),
-        &["bodies", "chord", "curved_faces", "flat_faces", "lay_on_print_faces", "objects", "path", "quality"],
+        &["bodies", "chord", "curved_faces", "flat_faces", "lay_on_print_faces", "objects", "path", "quality", "visible_only"],
     );
     assert_keys(
         input_schema_for::<ExportUrdfParams>(),
@@ -48,6 +51,7 @@ fn schemas_and_the_key_check_agree() {
             "gravity",
             "hierarchy",
             "images",
+            "instance_suffix",
             "kinematics",
             "lay_on_print_faces",
             "mesh_prefix",
@@ -69,6 +73,7 @@ fn schemas_and_the_key_check_agree() {
             "stamp",
             "static",
             "velocity",
+            "visible_only",
             "writer",
         ],
     );
@@ -100,6 +105,7 @@ fn schemas_and_the_key_check_agree() {
             "split_folder",
             "split_to_files",
             "structure",
+            "svg_placement",
             "tab",
             "thickness",
             "units",
@@ -634,6 +640,28 @@ fn a_misspelt_or_wrong_typed_export_key_is_reported() {
     assert!(e.contains("qualty"), "{e}");
     assert!(!dir.join("c.stl").exists(), "nothing written");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The window can answer from a tab without loading the file. The counts then describe the
+/// in-memory design. A fresh load has its own fields, such as `print_faces_left_out`.
+#[test]
+fn doc_open_describes_a_reused_tab() {
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
+    let described = s.execute("engine.describe", &json!({"command": "doc.open"})).unwrap();
+    let output = &described["output"];
+    let mut reused = json!({
+        "path": "plate.sc", "name": "Plate", "features": 2, "errors": 0,
+        "already_open": true, "reloaded": false, "dirty": true
+    });
+    assert!(conforms(output, output, &reused), "{reused}");
+    reused["dirty"] = json!(false);
+    reused["read_only"] = json!(true);
+    assert!(conforms(output, output, &reused), "{reused}");
+    for key in ["already_open", "reloaded", "dirty"] {
+        let mut bad = reused.clone();
+        bad[key] = json!("true");
+        assert!(!conforms(output, output, &bad), "{bad}");
+    }
 }
 
 /// The keys the desktop window adds to a `doc.open` reply when the design opened behind the shown

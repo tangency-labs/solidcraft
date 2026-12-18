@@ -82,16 +82,20 @@ impl Form {
             .collect()
     }
     pub fn set(&mut self, indices: &[usize], positions: &[[f64; 3]], checkpoint: bool) -> Result<()> {
+        // Moving every point places the whole Form, frozen points included.
         if self.try_rigid(indices, positions, checkpoint, false)? {
             return Ok(());
         }
-        self.set_local(indices, &self.local_targets(positions), checkpoint)
+        let (indices, positions) = self.without_frozen(indices, positions)?;
+        self.set_local(&indices, &self.local_targets(&positions), checkpoint)
     }
     pub fn set_surface(&mut self, indices: &[usize], positions: &[[f64; 3]], checkpoint: bool) -> Result<()> {
+        // Moving every point places the whole Form, frozen points included.
         if self.try_rigid(indices, positions, checkpoint, true)? {
             return Ok(());
         }
-        self.set_surface_local(indices, &self.local_targets(positions), checkpoint)
+        let (indices, positions) = self.without_frozen(indices, positions)?;
+        self.set_surface_local(&indices, &self.local_targets(&positions), checkpoint)
     }
     fn try_rigid(&mut self, indices: &[usize], positions: &[[f64; 3]], checkpoint: bool, surface: bool) -> Result<bool> {
         if self.profile.is_some() {
@@ -161,6 +165,7 @@ impl Form {
             return Err(error("scaled Form controls must remain within 100000 mm"));
         }
         definition.placement = placement;
-        self.adopt_definition(definition, checkpoint)
+        // Scaling the whole Form moves its frozen points with it.
+        self.adopt_definition(definition, checkpoint, false)
     }
 }

@@ -275,6 +275,70 @@ pub fn nearest_on_polylines(lines: &[Vec<Vec2>], to: Vec2) -> Option<Vec2> {
     best.map(|(_, foot)| foot)
 }
 
+/// Runs of a polyline outside a rectangle given by its corners in order, with
+/// `gap` extra space on all sides. The boundary itself can be drawn. An empty
+/// rectangle or one with a side too short to give a direction cuts nothing.
+#[must_use]
+pub fn polyline_outside_rect(
+    points: &[Vec2],
+    [origin, right, _, top]: [Vec2; 4],
+    gap: f64,
+) -> Vec<Vec<Vec2>> {
+    let (width, height) = (right - origin, top - origin);
+    let (Some(u), Some(v)) = (width.normalized(), height.normalized()) else {
+        return vec![points.to_vec()];
+    };
+    let axes = [(u, width.len() + gap), (v, height.len() + gap)];
+    // Liang–Barsky in the rectangle's own axes. Both ends can be outside
+    // while the middle of a single segment crosses the entire rectangle.
+    let inside = |a: Vec2, b: Vec2| {
+        let (mut enter, mut exit) = (0.0_f64, 1.0_f64);
+        for (axis, high) in axes {
+            let from = (a - origin).dot(axis);
+            let delta = (b - a).dot(axis);
+            if delta == 0.0 {
+                if from <= -gap || from >= high {
+                    return None;
+                }
+                continue;
+            }
+            let t0 = (-gap - from) / delta;
+            let t1 = (high - from) / delta;
+            enter = enter.max(t0.min(t1));
+            exit = exit.min(t0.max(t1));
+            if enter >= exit {
+                return None;
+            }
+        }
+        Some((enter, exit))
+    };
+    let mut runs: Vec<Vec<Vec2>> = Vec::new();
+    let mut keep = |a, b| {
+        if a != b {
+            if let Some(run) = runs.last_mut()
+                && run.last() == Some(&a)
+            {
+                run.push(b);
+            } else {
+                runs.push(vec![a, b]);
+            }
+        }
+    };
+    for (&a, &b) in points.iter().zip(points.iter().skip(1)) {
+        if let Some((enter, exit)) = inside(a, b) {
+            if enter > 0.0 {
+                keep(a, a.lerp(b, enter));
+            }
+            if exit < 1.0 {
+                keep(a.lerp(b, exit), b);
+            }
+        } else {
+            keep(a, b);
+        }
+    }
+    runs
+}
+
 /// How far the box `min`..`max` reaches along `direction` from `origin`, as `[low, high]`: on each
 /// axis the bound farther along `direction` adds to `high` and the other to `low`, the products
 /// `(bound - origin) * direction` summed axis by axis. Numbers that are not finite give sums that
@@ -292,6 +356,62 @@ pub fn span_along(min: Vec3, max: Vec3, origin: Vec3, direction: Vec3) -> [f64; 
         high += ends[0].max(ends[1]);
     }
     [low, high]
+}
+
+/// Where the line through `p` along `dir` (any length but zero) meets the straight lines `lines`
+/// furthest from `p` each way, `p` itself being the nearest either end can be: the stretch of that
+/// line the lines span through `p`, so that what starts past its end starts clear of them all. A
+/// line along `dir` meets it nowhere. None when `dir` has no length or a number is not finite.
+#[must_use]
+pub fn span_through(lines: &[[Vec2; 2]], p: Vec2, dir: Vec2) -> Option<[Vec2; 2]> {
+    let length = det::hypot(dir.x, dir.y);
+    if !(length > 0.0 && length.is_finite() && p.x.is_finite() && p.y.is_finite()) {
+        return None;
+    }
+    let (ux, uy) = (dir.x / length, dir.y / length);
+    let (mut low, mut high) = (0.0_f64, 0.0_f64);
+    for [a, b] in lines {
+        let (ex, ey) = (b.x - a.x, b.y - a.y);
+        let across = ux * ey - uy * ex;
+        if across.abs() <= 1e-12 * det::hypot(ex, ey) {
+            continue;
+        }
+        let (wx, wy) = (a.x - p.x, a.y - p.y);
+        // p + t u = a + s e, solved for t along the line and s along the piece.
+        let t = (wx * ey - wy * ex) / across;
+        let s = (wx * uy - wy * ux) / across;
+        if t.is_finite() && (-1e-9..=1.0 + 1e-9).contains(&s) {
+            low = low.min(t);
+            high = high.max(t);
+        }
+    }
+    Some([
+        Vec2::new(p.x + ux * low, p.y + uy * low),
+        Vec2::new(p.x + ux * high, p.y + uy * high),
+    ])
+}
+
+/// How far `points` reach along `dir` (any length but zero) from the middle of `a` and `b`, as
+/// `[low, high]`: never above 0 and never below it. None when `dir` has no length or a number is not
+/// finite.
+#[must_use]
+pub fn reach_from_middle(points: &[Vec2], a: Vec2, b: Vec2, dir: Vec2) -> Option<[f64; 2]> {
+    let length = det::hypot(dir.x, dir.y);
+    if !(length > 0.0 && length.is_finite()) {
+        return None;
+    }
+    let (ux, uy) = (dir.x / length, dir.y / length);
+    let (mx, my) = ((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+    let (mut low, mut high) = (0.0_f64, 0.0_f64);
+    for p in points {
+        let d = (p.x - mx) * ux + (p.y - my) * uy;
+        if !d.is_finite() {
+            return None;
+        }
+        low = low.min(d);
+        high = high.max(d);
+    }
+    Some([low, high])
 }
 
 /// The unit direction text set along the line from `a` to `b` on paper runs in, so that it reads
@@ -327,6 +447,31 @@ pub fn end_directions(points: &[Vec2], chord: Vec2) -> (Vec2, Vec2) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_polyline_breaks_only_where_it_enters_the_padded_rectangle() {
+        let p = Vec2::new;
+        let rect = [p(-2., -1.), p(2., -1.), p(2., 1.), p(-2., 1.)];
+        let outside = |line: &[Vec2]| polyline_outside_rect(line, rect, 1.);
+        assert_eq!(
+            outside(&[p(-6., 0.), p(-5., 0.), p(5., 0.), p(6., 0.)]),
+            vec![
+                vec![p(-6., 0.), p(-5., 0.), p(-3., 0.)],
+                vec![p(3., 0.), p(5., 0.), p(6., 0.)]
+            ]
+        );
+        let along = [p(-4., 2.), p(4., 2.)];
+        assert_eq!(outside(&along), vec![along.to_vec()]);
+        assert!(outside(&[p(0., 0.), p(2., 1.)]).is_empty());
+        // Rotate the sides into a 3-4-5 frame. Each end lies within the
+        // axis-aligned bounds of the padded rectangle, but clear of its sides.
+        let u = p(0.6, 0.8);
+        let v = u.perp();
+        let tilted = rect.map(|q| u * q.x + v * q.y);
+        let runs = polyline_outside_rect(&[v * 3., Vec2::ZERO, -v * 3.], tilted, 1.);
+        assert_eq!(runs.len(), 2);
+        assert!(runs[0][1].dist(v * 2.) < 1e-12 && runs[1][0].dist(-v * 2.) < 1e-12);
+    }
 
     /// A point 3 off the z axis is 3 from it whatever the direction's length, and a direction of
     /// no length leaves the start as the foot.
@@ -474,5 +619,106 @@ mod tests {
         let no_length = [vec![point, point], vec![point], Vec::new()];
         assert_eq!(nearest_on_polylines(&no_length, Vec2::new(4.0, 7.0)), None);
         assert_eq!(nearest_on_polylines(&[], Vec2::new(4.0, 7.0)), None);
+    }
+
+    /// A 100 by 60 rectangle: a vertical line through (40, 20) leaves it at y 0 and y 60, the
+    /// stretch between them; a point outside reaches back to the far side; a horizontal line meets
+    /// the two upright sides only, not the sides it runs along.
+    #[test]
+    fn a_line_through_a_point_spans_the_lines_it_meets() {
+        let p = Vec2::new;
+        let rectangle = [
+            [p(0., 0.), p(100., 0.)],
+            [p(100., 0.), p(100., 60.)],
+            [p(100., 60.), p(0., 60.)],
+            [p(0., 60.), p(0., 0.)],
+        ];
+        assert_eq!(
+            span_through(&rectangle, p(40., 20.), p(0., 3.)),
+            Some([p(40., 0.), p(40., 60.)])
+        );
+        assert_eq!(
+            span_through(&rectangle, p(40., 80.), p(0., -1.)),
+            Some([p(40., 80.), p(40., 0.)])
+        );
+        assert_eq!(
+            span_through(&rectangle, p(40., 20.), p(1., 0.)),
+            Some([p(0., 20.), p(100., 20.)])
+        );
+        assert_eq!(
+            span_through(&rectangle, p(140., 20.), p(0., 1.)),
+            Some([p(140., 20.), p(140., 20.)]),
+            "it meets nothing"
+        );
+        assert_eq!(span_through(&rectangle, p(40., 20.), p(0., 0.)), None);
+        assert_eq!(span_through(&rectangle, p(f64::NAN, 20.), p(0., 1.)), None);
+    }
+
+    /// From the middle of (0, 10) and (0, 30), points reach 20 below and 40 above along y; along
+    /// x, 5 either way, scaled to a unit direction whatever the direction's length.
+    #[test]
+    fn points_reach_from_the_middle_each_way() {
+        let p = Vec2::new;
+        let points = [p(-5., 0.), p(5., 60.), p(0., 20.)];
+        assert_eq!(
+            reach_from_middle(&points, p(0., 10.), p(0., 30.), p(0., 2.)),
+            Some([-20., 40.])
+        );
+        assert_eq!(
+            reach_from_middle(&points, p(0., 10.), p(0., 30.), p(-1., 0.)),
+            Some([-5., 5.])
+        );
+        assert_eq!(
+            reach_from_middle(&[], p(0., 10.), p(0., 30.), p(0., 1.)),
+            Some([0., 0.])
+        );
+        assert_eq!(
+            reach_from_middle(&points, p(0., 10.), p(0., 30.), p(0., 0.)),
+            None
+        );
+    }
+}
+
+/// How far the points of a cylinder's chart (x along the axis in mm, y the angle round it in
+/// radians) lie from the straight line through the first and the last of them, in mm on the
+/// cylinder of radius `radius`: the chart unrolled, its angles made lengths. A helix on the
+/// cylinder is straight there. `None` for fewer than two points, or ends at one place.
+#[must_use]
+pub fn off_unrolled_chord(points: &[Vec2], radius: f64) -> Option<f64> {
+    let (a, b) = (points.first()?, points.last()?);
+    let (dx, dy) = (b.x - a.x, (b.y - a.y) * radius);
+    let len = det::hypot(dx, dy);
+    if points.len() < 2 || !(len.is_finite() && len > 0.0) {
+        return None;
+    }
+    Some(
+        points
+            .iter()
+            .map(|p| ((p.x - a.x) * dy - (p.y - a.y) * radius * dx).abs() / len)
+            .fold(0.0, f64::max),
+    )
+}
+
+#[cfg(test)]
+mod off_unrolled_chord_tests {
+    use super::*;
+
+    /// A helix is straight on the unrolled cylinder; a point 1e-4 rad off it on a cylinder of
+    /// radius 150 lies about 0.015 mm off the line (less by the line's slant).
+    #[test]
+    fn a_helix_is_straight_and_a_point_off_it_is_measured_in_mm() {
+        let helix: Vec<Vec2> = (0..=16)
+            .map(|i| Vec2::new(10.0 + 9.0 * f64::from(i), 0.038 * f64::from(i)))
+            .collect();
+        assert!(off_unrolled_chord(&helix, 150.0).unwrap() < 1e-9);
+        let mut bent = helix.clone();
+        bent[8].y += 1e-4;
+        let off = off_unrolled_chord(&bent, 150.0).unwrap();
+        assert!(
+            (off - 0.015 * 144.0 / det::hypot(144.0, 0.608 * 150.0)).abs() < 1e-6,
+            "{off}"
+        );
+        assert!(off_unrolled_chord(&helix[..1], 150.0).is_none());
+        assert!(off_unrolled_chord(&[helix[0], helix[0]], 150.0).is_none());
     }
 }

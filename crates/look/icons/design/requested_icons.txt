@@ -178,6 +178,7 @@ extrude	false
 extrude_cut	false
 eye	false
 fastener	false
+favorite_look	false
 feature_group	false
 fillet	false
 filter	false
@@ -229,6 +230,7 @@ line	false
 line_mid	false
 lip	false
 list	false
+living_hinge	false
 loft	false
 lookat	false
 material	false

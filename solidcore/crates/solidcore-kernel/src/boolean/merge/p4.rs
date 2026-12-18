@@ -269,6 +269,10 @@ pub trait ManifoldIntersector {
     fn mapped_vertices(&self) -> Result<Vec<VertexId>>;
     /// `GetCommonEdges`, in primary B-rep list order, paired with other mates.
     fn common_edges(&self, primary: &Brep, other: &Brep) -> Result<(Vec<EdgeId>, Vec<EdgeId>)>;
+    /// Not upstream: the 3D tolerance the face pairs were intersected at
+    /// (`m_dThisApproxTol3d`), which the joined screw wall backstop
+    /// (`boolean::screw_edge_run`) asks the closed-form section at.
+    fn approx_tol_3d(&self) -> f64;
     /// `GetCommonVertices`, in primary B-rep list order.
     fn common_vertices(
         &self,
@@ -916,7 +920,13 @@ fn cone_box_gap(
 /// trimmed extent, not only on its surface. The classification builds the face's UV trim
 /// curves, so it runs on a scratch copy of `b`. A point the classification cannot place
 /// counts as outside.
-fn points_in_face(k: &Kernel, b: &Brep, f: FaceId, points: &[Vec3], tol: f64) -> Result<bool> {
+pub(crate) fn points_in_face(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    points: &[Vec3],
+    tol: f64,
+) -> Result<bool> {
     use crate::intersect::point_class::PointClassification;
     use crate::query::face::p1::{point_3d_classify, Point3dClassifyOptions};
     let mut scratch = b.clone_sharing_surface_caches();
@@ -1668,6 +1678,16 @@ fn classify_edge_faces(
             {
                 continue;
             }
+            // Not upstream: a screw-swept wall past half a turn read as coincident with a face on
+            // an analytic surface is refused (`boolean::screw_edge_run`)
+            crate::boolean::screw_edge_run::refuse_coincident_screw_wall(
+                kernels.primary,
+                primary,
+                pf,
+                other,
+                of,
+                intersector.approx_tol_3d(),
+            )?;
             let first_equal = void(primary, pf_regions.0)? == void(other, of_regions.0)?;
             let second_equal = void(primary, pf_regions.1)? == void(other, of_regions.1)?;
             let same_side = first_equal && second_equal;
@@ -1786,9 +1806,9 @@ fn classify_edge_faces(
             // the edge from one side of the sheet to the other, so the body's faces on both
             // sides of the edge are found in it and the orientation of its face use tells no
             // side: both got the class of that face use, and neither part of a body cut
-            // through was closed. There the side is the one the face leaves the edge on
-            // (`lamina_side_at_edge`), read below for a flood set that holds the body's faces
-            // on one side of the edge only (`on_one_side`).
+            // through was closed. Read which side borders this wall in the body's
+            // material sector (`lamina_side_at_edge`), for a flood set that holds the
+            // body's faces on one side of the edge only (`on_one_side`).
             let lamina_side = if !reverse
                 && operation == BooleanOperation::Slice
                 && eu::edge_is_lamina(other, other_edge)?
@@ -1857,11 +1877,8 @@ fn classify_edge_faces(
                          sector walks only the edge uses of faces",
                     )?,
                 )? == OrientType::Same;
-                // Two cases have no side of the sheet to read and keep upstream's reading,
-                // so their results are what they were: a face that leaves the lamina edge
-                // within 10 degrees of the sheet (it lies back on the sheet or runs on in its
-                // plane past the edge), and a flood set holding the body's faces on both
-                // sides of the edge (the sheet touches the body there and parts nothing).
+                // Keep the sector's own reading when no side was resolved or the
+                // flood reaches both walls (a touch that parts nothing).
                 let faced = match lamina_side {
                     Some(faced) if on_one_side(source, &edgeuses, &collected)? => faced,
                     _ => true,

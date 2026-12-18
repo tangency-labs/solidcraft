@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
+use solidcraft_doc::ids::ObjectId;
 use solidcraft_doc::{BrowserEntry, FeatureKind, MAX_GROUP_NESTING, PlaneRef};
 
 use super::CommandSpec;
@@ -153,7 +154,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&VIEW_LIST_CONTRACT)
         .output(output_schema_for::<ViewListResult>)
-        .doc_only(),
+        .doc_only()
+        .params(
+            "no parameters → views: [{name, target, yaw, pitch, distance, fov, roll, up, frame?}] (mm and radians, as view.save takes a camera), \
+             the design's named views in the order of their last save: view.save over a name moves that view to the end",
+        ),
     CommandSpec::new("view.apply", "Restore Named View", crate::checked!("view.apply", view_apply))
         .icon("camera")
         .noundo()
@@ -320,8 +325,8 @@ fn keys(p: &Value, k: &str, cmd: &str) -> Result<Vec<String>> {
     Ok(v)
 }
 
-fn group_id(s: &Session, p: &Value, cmd: &str) -> Result<u64> {
-    let id = p.get("group").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "`group` must be a group id"))?;
+fn group_id(s: &Session, p: &Value, cmd: &str) -> Result<ObjectId> {
+    let id = p.get("group").and_then(Value::as_u64).map(ObjectId::numbered).ok_or_else(|| bad(cmd, "`group` must be a group id"))?;
     if s.doc.browser_groups.iter().any(|g| g.id == id) { Ok(id) } else { Err(bad(cmd, format!("no group {id}"))) }
 }
 
@@ -332,7 +337,7 @@ fn entries(p: &Value, k: &str, cmd: &str) -> Result<Vec<BrowserEntry>> {
             .iter()
             .map(|x| match x {
                 Value::String(s) => Some(BrowserEntry::Item(s.clone())),
-                _ => x.as_u64().map(BrowserEntry::Group),
+                _ => x.as_u64().map(|id| BrowserEntry::Group(ObjectId::numbered(id))),
             })
             .collect::<Option<Vec<_>>>(),
         None => Some(Vec::new()),
@@ -347,23 +352,23 @@ fn entries(p: &Value, k: &str, cmd: &str) -> Result<Vec<BrowserEntry>> {
 
 /// A number in a list of items or an order names a group; say so when there is none, as a sketch
 /// or plane id passed as a number is the likely mistake (item keys are strings).
-fn no_group(cmd: &str, id: u64) -> crate::EngineError {
+fn no_group(cmd: &str, id: ObjectId) -> crate::EngineError {
     bad(cmd, format!("no group {id} (a number is a group id; pass item keys as strings)"))
 }
 
 /// The group a command names under `key`, if it names one (`null` or absent: none).
-fn optional_group(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<Option<u64>> {
+fn optional_group(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<Option<ObjectId>> {
     match p.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(v) => {
-            let id = v.as_u64().ok_or_else(|| bad(cmd, format!("`{key}` must be a group id")))?;
+            let id = v.as_u64().map(ObjectId::numbered).ok_or_else(|| bad(cmd, format!("`{key}` must be a group id")))?;
             if s.doc.browser_group(id).is_some() { Ok(Some(id)) } else { Err(no_group(cmd, id)) }
         }
     }
 }
 
 /// The list a group's contents (or the folder's top level, `None`) are ordered by.
-fn holder_list<'a>(d: &'a mut solidcraft_doc::Document, component: u64, folder: &str, holder: Option<u64>) -> Option<&'a mut Vec<BrowserEntry>> {
+fn holder_list<'a>(d: &'a mut solidcraft_doc::Document, component: u64, folder: &str, holder: Option<ObjectId>) -> Option<&'a mut Vec<BrowserEntry>> {
     match holder {
         Some(g) => d.browser_groups.iter_mut().find(|x| x.id == g).map(|g| &mut g.items),
         None => Some(d.browser_order.entry(format!("{component}/{folder}")).or_default()),
@@ -372,7 +377,7 @@ fn holder_list<'a>(d: &'a mut solidcraft_doc::Document, component: u64, folder: 
 
 /// Name every group under `holder` in its list, where they are drawn, so a position among them
 /// can be found.
-fn settle(d: &mut solidcraft_doc::Document, component: u64, folder: &str, holder: Option<u64>) {
+fn settle(d: &mut solidcraft_doc::Document, component: u64, folder: &str, holder: Option<ObjectId>) {
     let all = d.ordered_entries(component, folder, holder);
     if let Some(list) = holder_list(d, component, folder, holder) {
         *list = all;
@@ -448,7 +453,7 @@ fn group(s: &mut Session, p: &Value) -> Result<Value> {
     let gone: Vec<BrowserEntry> = items.iter().map(|k| BrowserEntry::item(k)).collect();
     known_items(s, component, &folder, &gone, cmd)?;
     let d = s.doc_mut();
-    let id = d.allocate_id()?;
+    let id = d.new_object_id()?;
     let name = match str_(p, "name").map(str::trim).filter(|n| !n.is_empty()) {
         Some(n) if n.chars().count() <= 128 => n.to_string(),
         Some(_) => return Err(bad(cmd, "`name` is too long")),
@@ -539,7 +544,7 @@ fn move_items(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => None,
         Some(Value::String(k)) => Some(BrowserEntry::Item(k.clone())),
         Some(v) => {
-            let id = v.as_u64().ok_or_else(|| bad(cmd, "`before` must be an item key or a group id"))?;
+            let id = v.as_u64().map(ObjectId::numbered).ok_or_else(|| bad(cmd, "`before` must be an item key or a group id"))?;
             if s.doc.browser_group(id).is_none() {
                 return Err(no_group(cmd, id));
             }
@@ -1150,12 +1155,27 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
                 },
             );
         }
+        // Showing a placement shows the bodies hidden one by one under it too (#33539): hiding
+        // one stores its world name in `hidden_bodies`, and showing the placement used to clear
+        // only the hidden occurrences, so such a body stayed hidden under a shown component.
+        // Every shown path's bodies are expanded before anything changes, as the folder keys
+        // above are: an invalid path or an expansion over the limit leaves the state as it was.
+        let shown = if visible && !s.visibility.hidden_bodies.is_empty() {
+            let mut shown = HashSet::new();
+            for path in &paths {
+                shown.extend(s.occurrence_bodies(path, true)?);
+            }
+            shown
+        } else {
+            HashSet::new()
+        };
         for path in &paths {
             s.visibility.hidden_occurrences.retain(|p| p != path);
             if !visible {
                 s.visibility.hidden_occurrences.push(path.clone());
             }
         }
+        s.visibility.hidden_bodies.retain(|n| !shown.contains(n));
         let changed = Some(before.changed(&s.visibility));
         s.refresh_display();
         let visibility = VisibilityState::from(&s.visibility);
@@ -1455,7 +1475,7 @@ fn group_contents(s: &Session, keys: &[String], cmd: &str) -> Result<(Vec<String
         }
         let group = key
             .rsplit_once('/')
-            .and_then(|(scope, last)| Some((scope, last.strip_prefix('g')?.parse::<u64>().ok()?)))
+            .and_then(|(scope, last)| Some((scope, ObjectId::numbered(last.strip_prefix('g')?.parse::<u64>().ok()?))))
             .filter(|(_, id)| s.doc.browser_group(*id).is_some());
         let Some((scope, id)) = group else {
             return Err(bad(
@@ -1671,7 +1691,7 @@ fn category_folders(s: &Session, names: &[String], sketches: bool) -> (Vec<Strin
             || last
                 .strip_prefix('g')
                 .and_then(|id| id.parse::<u64>().ok())
-                .and_then(|id| s.doc.browser_group(id))
+                .and_then(|id| s.doc.browser_group(ObjectId::numbered(id)))
                 .is_some_and(|g| folders.contains(&g.folder.as_str()))
     };
     let keys: Vec<String> = s.visibility.hidden_folders.iter().filter(|k| ours(k)).cloned().collect();
@@ -1700,7 +1720,7 @@ enum FoldScope {
     Component(u64),
     Occurrence(Vec<u64>),
     Folder { prefix: String, component: u64, folder: &'static str },
-    Group { prefix: String, component: u64, id: u64 },
+    Group { prefix: String, component: u64, id: ObjectId },
 }
 
 const MAX_FOLD_KEYS: usize = 10_000;
@@ -1753,7 +1773,7 @@ fn fold_scope(s: &Session, p: &Value, cmd: &str) -> Result<FoldScope> {
         return Ok(FoldScope::Folder { prefix, component: comp, folder });
     }
     if has_group {
-        let id = p.get("group").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "`group` must be a group id"))?;
+        let id = p.get("group").and_then(Value::as_u64).map(ObjectId::numbered).ok_or_else(|| bad(cmd, "`group` must be a group id"))?;
         let g = s.doc.browser_group(id).ok_or_else(|| bad(cmd, format!("no group {id}")))?;
         let prefix = match (&path, component) {
             (Some(path), _) => {
@@ -1815,7 +1835,7 @@ fn collect_folder_keys(s: &Session, prefix: &str, component: u64, folder: &str, 
     }
 }
 
-fn collect_group_keys(s: &Session, prefix: &str, component: u64, id: u64, keys: &mut FoldKeys) {
+fn collect_group_keys(s: &Session, prefix: &str, component: u64, id: ObjectId, keys: &mut FoldKeys) {
     let mut sketch_ids = BTreeSet::new();
     for g in s.doc.browser_groups.iter().filter(|g| g.component == component && s.doc.group_within(g.id, id)) {
         keys.open.insert(format!("{prefix}/g{}", g.id));
@@ -2647,7 +2667,7 @@ fn rename_body(s: &mut Session, p: &Value) -> Result<Value> {
     let mut owed = None;
     for (old, target) in olds.iter().zip(&targets) {
         // A removed body of that name moves aside in the design as evaluated.
-        if s.doc.features.iter().any(|f| matches!(&f.kind, FeatureKind::Remove { bodies } if bodies.iter().any(|b| b == target))) {
+        if s.doc.features.iter().any(|f| matches!(&f.kind, FeatureKind::Remove { bodies, .. } if bodies.iter().any(|b| b == target))) {
             s.finish_renames(&mut owed);
         }
         let before = s.doc.clone();
@@ -2681,7 +2701,7 @@ fn numbered_names(s: &Session, olds: &[String], name: &str) -> Vec<String> {
     // linear search per candidate would make the command cubic in the list.
     let mut taken: HashSet<&str> = st.bodies.iter().map(|b| b.name.as_str()).chain(olds.iter().map(String::as_str)).collect();
     for f in &s.doc.features {
-        if let FeatureKind::Remove { bodies } = &f.kind {
+        if let FeatureKind::Remove { bodies, .. } = &f.kind {
             taken.extend(bodies.iter().map(|b| b.0.as_str()));
         }
     }
@@ -2748,7 +2768,7 @@ fn removed_body_new_name(s: &Session, name: &str, at: usize, sources: &[String])
     let mut taken: HashSet<&str> = s.model.results.iter().flat_map(|r| r.state.bodies.iter().map(|b| b.name.as_str())).collect();
     for f in &s.doc.features {
         taken.extend(f.body_names.iter().map(String::as_str));
-        if let FeatureKind::Remove { bodies } = &f.kind {
+        if let FeatureKind::Remove { bodies, .. } = &f.kind {
             taken.extend(bodies.iter().map(|b| b.0.as_str()));
         }
     }
@@ -2771,7 +2791,7 @@ fn move_removed_body_aside(s: &mut Session, cmd: &str, name: &str, sources: &[St
         .features
         .iter()
         .enumerate()
-        .filter(|(_, f)| matches!(&f.kind, FeatureKind::Remove { bodies } if bodies.iter().any(|b| b == name)))
+        .filter(|(_, f)| matches!(&f.kind, FeatureKind::Remove { bodies, .. } if bodies.iter().any(|b| b == name)))
         .map(|(at, _)| at)
         .collect();
     let Some(&at) = holders.first() else { return Ok(Aside::Free) };
@@ -2929,6 +2949,16 @@ fn remap_feature_bodies(f: &mut solidcraft_doc::Feature, cmd: &str, renames: &BT
     if let FeatureKind::FrameGusset { supports, .. } = &mut f.kind {
         for support in supports {
             if let Some(anchor) = super::sketch::face::anchor_mut(&mut support.plane)
+                && renames.contains_key(&anchor.target.body)
+            {
+                let ids = BTreeMap::from([(anchor.target.origin_feature, anchor.target.origin_feature)]);
+                anchor.remap_target(&ids, renames)?;
+            }
+        }
+    }
+    if let FeatureKind::FrameJointPlate { joints, .. } = &mut f.kind {
+        for joint in joints {
+            if let Some(anchor) = super::sketch::face::anchor_mut(&mut joint.plane)
                 && renames.contains_key(&anchor.target.body)
             {
                 let ids = BTreeMap::from([(anchor.target.origin_feature, anchor.target.origin_feature)]);
@@ -3096,7 +3126,7 @@ fn apply_feature_body_renames(
         taken.extend(st.bodies.iter().map(|b| b.name.clone()));
         for f in &s.doc.features {
             taken.extend(f.body_names.iter().cloned());
-            if let FeatureKind::Remove { bodies } = &f.kind {
+            if let FeatureKind::Remove { bodies, .. } = &f.kind {
                 taken.extend(bodies.iter().map(|b| b.0.clone()));
             }
         }
@@ -3328,7 +3358,7 @@ pub(super) fn rename_import_bodies_batch(
     let mut live_names: HashSet<String> = st.bodies.iter().map(|b| b.name.clone()).collect();
     let mut remove_targets: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     for f in &s.doc.features {
-        if let FeatureKind::Remove { bodies } = &f.kind {
+        if let FeatureKind::Remove { bodies, .. } = &f.kind {
             for b in bodies {
                 remove_targets.entry(b.0.clone()).or_insert_with(|| f.name.clone());
             }
@@ -3820,6 +3850,7 @@ mod tests {
         assert!(err.contains("no body `KB (K:9)`"), "{err}");
     }
 
+    #[cfg(feature = "solidcore")]
     /// #17689: a STEP part SMLib takes but whose check fails. The import says so, naming it; a
     /// join on it is refused saying the part already failed the check; and Repair runs the same
     /// check, saying what fails rather than that there is nothing to repair. The block's edge
@@ -3867,6 +3898,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(feature = "solidcore")]
     /// A script's or an agent's insert of a STEP part SMLib's check fails says so in its own
     /// reply, with the failed tests: before, the reply had only the reader's notes, and the fault
     /// showed first where the saved design was linked into an assembly. A copy of the session (a
@@ -3901,6 +3933,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(feature = "solidcore")]
     /// Cancelling while `file.insert_step` waits for SMLib's check returns the import with a
     /// warning that waiting was stopped and the check is still running, without cancelling a
     /// check shared with another session.
@@ -4104,6 +4137,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(feature = "solidcore")]
     /// In a window, a feature's result shows before SMLib's check of it ends
     /// ([`Session::set_background_checks`]). The join on the block (refused by the check, as in
     /// the test above) can show at once; a command that reads the model next reads it checked: the
@@ -4223,6 +4257,114 @@ mod tests {
     }
 
     /// Two 5 mm boxes, `A` and `B`, as the #9737 repro script makes them.
+    /// A body's hide and see-through go with it when it is deleted: the next body, which takes
+    /// its name, starts shown and opaque. Undo brings them back with the body.
+    #[test]
+    fn a_new_body_does_not_take_a_deleted_bodys_hide_or_opacity() {
+        for command in ["timeline.delete", "component.delete"] {
+            let mut s = Session::default();
+            let component = (command == "component.delete").then(|| run(&mut s, "component.create", json!({"name": "K"}))["component"].clone());
+            run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "name": "Old"}));
+            let shown = names(&s);
+            let body = s.world_state().unwrap().bodies[0].name.clone();
+            run(&mut s, "browser.opacity", json!({"percent": 30, "bodies": [body]}));
+            run(&mut s, "browser.visibility", json!({"items": [body], "visible": false}));
+            let before = s.visibility.clone();
+            match &component {
+                Some(id) => run(&mut s, command, json!({"component": id})),
+                None => run(&mut s, command, json!({"feature": "Old"})),
+            };
+            run(&mut s, "component.activate", json!({"component": 0}));
+            run(&mut s, "solid.box", json!({"length": 3, "width": 3, "height": 3, "corner": [20, 0, 0]}));
+            assert_eq!(names(&s), shown, "{command}: the new body takes the freed name");
+            assert!(s.body_visible(&body), "{command}: {:?}", s.visibility.hidden_bodies);
+            assert!(s.visibility.opacity.bodies().is_empty(), "{command}: {:?}", s.visibility.opacity);
+            while s.doc.features.iter().all(|f| f.name != "Old") {
+                run(&mut s, "edit.undo", json!({}));
+            }
+            assert_eq!(s.visibility, before, "{command}: undo gives the deleted body its hide back");
+        }
+    }
+
+    /// The same for a body whose feature is suppressed at the delete, and for a body built
+    /// outside a deleted component from a sketch inside it.
+    #[test]
+    fn a_delete_forgets_the_hide_of_a_suppressed_or_cascaded_body() {
+        for (command, suppressed) in [("timeline.delete", true), ("component.delete", true), ("component.delete", false)] {
+            let mut s = Session::default();
+            let component = run(&mut s, "component.create", json!({"name": "K"}))["component"].clone();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [5, 5]}));
+            run(&mut s, "sketch.finish", json!({}));
+            // Outside the component when it is not suppressed: deleted only for its sketch.
+            if !suppressed {
+                run(&mut s, "component.activate", json!({"component": 0}));
+            }
+            run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 5, "name": "Old"}));
+            let body = s.world_state().unwrap().bodies[0].name.clone();
+            run(&mut s, "browser.visibility", json!({"items": [body], "visible": false}));
+            if suppressed {
+                run(&mut s, "timeline.suppress", json!({"feature": "Old"}));
+            }
+            match command {
+                "component.delete" => run(&mut s, command, json!({"component": component})),
+                _ => run(&mut s, command, json!({"feature": "Old"})),
+            };
+            assert!(s.visibility.hidden_bodies.is_empty(), "{command} suppressed={suppressed}: {:?}", s.visibility.hidden_bodies);
+        }
+    }
+
+    /// Delete takes several components in one change: each one's body loses its hide, lock and
+    /// see-through with it, and Undo brings them all back.
+    #[test]
+    fn deleting_two_components_together_forgets_both_bodies_hides() {
+        let mut s = Session::default();
+        let components: Vec<Value> = ["K", "L"]
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                run(&mut s, "component.activate", json!({"component": 0}));
+                let component = run(&mut s, "component.create", json!({"name": name}))["component"].clone();
+                run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [10 * i, 0, 0]}));
+                component
+            })
+            .collect();
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let shown = names(&s);
+        let bodies: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+        assert_eq!(bodies.len(), 2);
+        run(&mut s, "browser.opacity", json!({"percent": 30, "bodies": bodies}));
+        run(&mut s, "browser.visibility", json!({"items": bodies, "visible": false}));
+        s.visibility.locked_bodies.extend(bodies.iter().cloned());
+        let before = s.visibility.clone();
+        run(&mut s, "selection.delete", json!({"components": components}));
+        assert!(s.visibility.hidden_bodies.is_empty(), "{:?}", s.visibility.hidden_bodies);
+        assert!(s.visibility.locked_bodies.is_empty(), "{:?}", s.visibility.locked_bodies);
+        assert!(s.visibility.opacity.bodies().is_empty(), "{:?}", s.visibility.opacity);
+        for i in 0..2 {
+            run(&mut s, "solid.box", json!({"length": 3, "width": 3, "height": 3, "corner": [10 * i, 20, 0]}));
+        }
+        assert_eq!(names(&s), shown, "the new bodies take the freed names");
+        assert!(bodies.iter().all(|b| s.body_visible(b)), "{:?}", s.visibility.hidden_bodies);
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.visibility, before, "undo gives the deleted bodies their hide back");
+    }
+
+    #[test]
+    fn a_world_state_that_fails_forgets_no_hide() {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "K"}));
+        s.visibility.hidden_bodies.push("Gone".to_string());
+        s.world_state().unwrap();
+        // The placed model this session holds, now one that could not be placed.
+        s.world_cache.lock().unwrap().as_mut().unwrap().world = Err("cannot place".into());
+        assert!(s.world_state().is_err());
+        s.forget_deleted_bodies(["Gone".to_string()].into());
+        assert_eq!(s.visibility.hidden_bodies, ["Gone"]);
+    }
+
     fn two_boxes(s: &mut Session) {
         run(s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "A"}));
         run(s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [10, 0, 0], "body_name": "B"}));
@@ -4791,7 +4933,7 @@ mod tests {
     /// The bodies Remove feature `remove` removes.
     fn removed_by(s: &Session, remove: &str) -> Vec<String> {
         match &s.doc.find_feature(remove).unwrap().kind {
-            solidcraft_doc::FeatureKind::Remove { bodies } => bodies.iter().map(|b| b.0.clone()).collect(),
+            solidcraft_doc::FeatureKind::Remove { bodies, .. } => bodies.iter().map(|b| b.0.clone()).collect(),
             other => panic!("{remove} is not a Remove feature: {other:?}"),
         }
     }
@@ -6599,7 +6741,7 @@ mod tests {
         run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
         let a = names(&s)[0].clone();
         run(&mut s, "browser.group", json!({"folder": "bodies", "items": [a.clone()]}));
-        s.doc_mut().browser_groups[0].id = u64::MAX;
+        s.doc_mut().browser_groups[0].id = solidcraft_doc::ids::ObjectId::numbered(u64::MAX);
         let result = s.execute("browser.group", &json!({"folder": "bodies", "items": [a]}));
         assert!(!matches!(result, Err(crate::EngineError::Internal(..))), "panicked inside the command: {result:?}");
         assert!(result.is_err(), "no id is left to give: {result:?}");
@@ -7264,6 +7406,7 @@ mod tests {
         assert!(s.visibility.hidden_bodies.is_empty());
     }
 
+    use solidcraft_doc::ids::ObjectId;
     use solidcraft_doc::{BrowserEntry, MAX_GROUP_NESTING};
 
     fn three_bodies(s: &mut Session) {
@@ -7272,9 +7415,14 @@ mod tests {
         }
     }
 
-    fn new_group(s: &mut Session, mut p: Value) -> u64 {
+    /// The group a `browser.group` reply names.
+    fn made_group(reply: &Value) -> ObjectId {
+        ObjectId::from_json(&reply["group"]).unwrap()
+    }
+
+    fn new_group(s: &mut Session, mut p: Value) -> ObjectId {
         p["folder"] = json!("bodies");
-        run(s, "browser.group", p)["group"].as_u64().unwrap()
+        made_group(&run(s, "browser.group", p))
     }
 
     fn state(s: &Session) -> (Vec<solidcraft_doc::BrowserGroup>, std::collections::BTreeMap<String, Vec<BrowserEntry>>) {
@@ -7304,7 +7452,7 @@ mod tests {
         let outer = new_group(&mut s, json!({"items": ["A"]}));
         states.push(state(&s));
         // The inner group takes its component and folder from the parent.
-        let inner = run(&mut s, "browser.group", json!({"parent": outer, "items": ["B"]}))["group"].as_u64().unwrap();
+        let inner = made_group(&run(&mut s, "browser.group", json!({"parent": outer, "items": ["B"]})));
         states.push(state(&s));
         let g = s.doc.browser_group(inner).unwrap();
         assert_eq!((g.parent, g.component, g.folder.as_str()), (Some(outer), 0, "bodies"));
@@ -7374,7 +7522,7 @@ mod tests {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"body_name": "Block", "length": 10, "width": 10, "height": 10}));
         run(&mut s, "view.save", json!({"name": "Photo", "camera": {"target": [0, 0, 0], "yaw": 0, "pitch": 0, "distance": 100}}));
-        let group = run(&mut s, "browser.group", json!({"folder": "bodies", "items": ["Block"], "name": "Held"}))["group"].as_u64().unwrap();
+        let group = made_group(&run(&mut s, "browser.group", json!({"folder": "bodies", "items": ["Block"], "name": "Held"})));
         let long = "ł".repeat(100);
         run(&mut s, "body.rename", json!({"body": "Block", "name": long}));
         assert_eq!(names(&s), vec![long.clone()]);
@@ -7397,7 +7545,7 @@ mod tests {
         let numbered = format!("{long} (2)");
         assert_eq!(names(&s), vec![long.clone(), numbered]);
         // So do the names a new group and a new view are given.
-        let made = run(&mut s, "browser.group", json!({"folder": "bodies", "items": [long], "name": long}))["group"].as_u64().unwrap();
+        let made = made_group(&run(&mut s, "browser.group", json!({"folder": "bodies", "items": [long], "name": long})));
         assert_eq!(s.doc.browser_group(made).map(|g| g.name.as_str()), Some(long.as_str()));
         let camera = json!({"target": [0, 0, 0], "yaw": 0, "pitch": 0, "distance": 100});
         let second = "ł".repeat(99);
@@ -7420,7 +7568,7 @@ mod tests {
         run(&mut s, "solid.box", json!({"body_name": "Block", "length": 10, "width": 10, "height": 10}));
         let long = "中".repeat(100);
         run(&mut s, "body.rename", json!({"body": "Block", "name": long}));
-        let group = run(&mut s, "browser.group", json!({"folder": "bodies", "items": [long]}))["group"].as_u64().unwrap();
+        let group = made_group(&run(&mut s, "browser.group", json!({"folder": "bodies", "items": [long]})));
         assert_eq!(s.doc.browser_group(group).map(|g| g.items.clone()), Some(vec![BrowserEntry::Item(long.clone())]));
         run(&mut s, "browser.ungroup", json!({"group": group}));
         run(&mut s, "browser.order", json!({"folder": "bodies", "order": [long]}));
