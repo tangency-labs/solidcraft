@@ -699,7 +699,7 @@ impl Body {
     /// # Errors
     /// Those of [`Body::copy_with_order`].
     pub(crate) fn copy_counted_with_order(&self, order: &Order) -> Result<(Body, Order, u64)> {
-        let (copy, order, edits) = read_held("SmApiBrepCopy", self, |k, held| {
+        let (copy, order, trusted_record, edits) = read_held("SmApiBrepCopy", self, |k, held| {
             let b: &Brep = held;
             let (copy, map) = brep_copy_mapped(k, b)?;
             let Some(faces) = copies_of(&map, &order.faces, EntityRef::Face, |e| match e {
@@ -734,10 +734,15 @@ impl Body {
                     edges,
                     vertices,
                 },
+                held.0.trusted_record,
                 held.0.edits,
             )))
         })??;
-        Ok((Body::new(copy), order, edits))
+        let out = Body::new(copy);
+        if trusted_record {
+            out.lock().set_trusted_record();
+        }
+        Ok((out, order, edits))
     }
 
     /// Moves this body by the affine `matrix` (`SmBrep::Transform(matrix, TRUE)`): rows 0-2 the
@@ -756,8 +761,18 @@ impl Body {
         if map.is_regular(REGULAR_RATIO) != Verdict::Yes {
             return Err(Error::Argument);
         }
+        // A body built from a trusted record keeps its stated tolerances (#19593, #21780), so
+        // skip `cover_moved_trims` and silent trim raises during the move while restoring the
+        // B-rep's prior `validate_only` flag on every exit path.
+        let trusted_record = self.lock().trusted_record();
         with_body("SmBrep::Transform", self, |k, b| {
-            Ok(transform_matrix(k, b, matrix, true).map_err(status))
+            let was = b.validate_only();
+            if trusted_record {
+                b.set_validate_only(true);
+            }
+            let res = transform_matrix(k, b, matrix, true).map_err(status);
+            b.set_validate_only(was);
+            Ok(res)
         })?
     }
 
