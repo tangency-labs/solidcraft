@@ -6568,7 +6568,7 @@
   "settings.msaa_unsupported": "No compatible con este dispositivo gráfico",
   "settings.names_from_file": "Nombrar las pestañas y la fila superior del Navegador según el archivo del diseño",
   "settings.reference_geometry_through_bodies": "Mostrar geometría de referencia a través de los cuerpos",
-  "settings.reference_geometry_through_bodies_help": "Dibujar los contornos de bocetos inactivos y los planos de referencia sobre los cuerpos sombreados",
+  "settings.reference_geometry_through_bodies_help": "Dibujar los planos, ejes y puntos de referencia sobre los cuerpos sombreados (los bocetos visibles siempre se dibujan encima)",
   "settings.reset_intro": "Estos ajustes no funcionan en este ordenador e impedirían iniciar SolidCraft, por lo que se han cambiado:",
   "settings.reset_title": "Se han cambiado los ajustes",
   "settings.snap_points": "Ajustar a los centros, puntos medios y extremos al elegir un punto",

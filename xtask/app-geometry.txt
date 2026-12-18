@@ -238,7 +238,6 @@ crates/doc/src/hole_reference.rs:ReferenceFrame::onto_plane dot=1
 crates/doc/src/hole_reference.rs:ReferenceFrame::place cross=1,distance=3,dot=2
 crates/doc/src/hole_reference.rs:ReferenceLine::distance dot=1
 crates/doc/src/hole_reference.rs:ReferenceLine::foot dot=1
-crates/doc/src/hole_reference.rs:face_side raycast=1
 crates/doc/src/hole_reference.rs:flat_face dot=5
 crates/doc/src/hole_reference.rs:reference_frame cross=2,dot=2,normalized=3
 crates/doc/src/joints.rs:frame_with_x_policy cross=1,dot=1,normalized=3
