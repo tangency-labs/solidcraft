@@ -81,7 +81,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_trim")
         .contract(&SURFACE_TRIM_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("body: surface name; plane: XY|XZ|YZ|plane name|{origin, normal} or tool: {body} (the whole bounded cutting sheet) | {body, point} (a face, its surface extended) or curves: {sketch, curves?: [curve ids] (chains of curves meeting end to end; default every curve), direction?: normal|face_normal|[x,y,z] (swept onto the surface along the sketch's normal, the default, or this direction; face_normal: projected along the surface's own normal, each point of a curve to its nearest point of the surface, and `keep` picks regions)}; keep: [x,y,z] (a point on the side to keep) or [[x,y,z], ...] (points on the regions to keep: the pieces that hang together once cut). Mutual trim: with: another surface (either or both may have several faces; leave out plane, tool and curves), keep_with: [x,y,z] or [[x,y,z], ...] (what to keep of it, as `keep` says of `body`; where the other has faces on several surfaces, each point keeps the connected piece nearest it, and a point on the cut is refused); each is cut where the other meets it: by the other's surface (extended) when the other is one face or all its faces lie on one surface (coplanar stitched patches), else by the other's whole bounded sheet as it is, which must cut it through (a sheet that meets it only inside is refused); extend?: bool (default false; only with `with`: the side of a surface that stops short of the other, nearest the other, is continued naturally up to the other's surface, or up to its sheet as it is where its faces lie on several surfaces, which is refused where part of the extension would pass beside that sheet); stitch?: bool (default false; only with `with`: the kept pieces sewn into `body`, `with` then gone; refused where they share no edge)"),
+        .params("body: surface name; plane: XY|XZ|YZ|plane name|{origin, normal} or tool: {body} (the whole bounded cutting sheet) | {body, point} (a face, its surface extended) or curves: {sketch, curves?: [curve ids] (chains of curves meeting end to end; default every curve), direction?: normal|face_normal|[x,y,z] (swept onto the surface along the sketch's normal, the default, or this direction; face_normal: projected along the surface's own normal, each point of a curve to its nearest point of the surface, and `keep` picks regions)}; keep: [x,y,z] (a point on the side to keep) or [[x,y,z], ...] (points on the regions to keep: the pieces that hang together once cut). Mutual trim: with: another surface (either or both may have several faces; leave out plane, tool and curves), or a list of surfaces [names] (every surface, `body` included, trimmed by each of the others as two are), keep_with: [x,y,z] or [[x,y,z], ...] (what to keep of it, as `keep` says of `body`; with a list in `with`, one such entry per surface, in order; where the other has faces on several surfaces, each point keeps the connected piece nearest it, and a point on the cut is refused); each is cut where the other meets it: by the other's surface (extended) when the other is one face or all its faces lie on one surface (coplanar stitched patches), else by the other's whole bounded sheet as it is, which must cut it through (a sheet that meets it only inside is refused); extend?: bool (default false; only with `with`: the side of a surface that stops short of the other, nearest the other, is continued naturally up to the other's surface, or up to its sheet as it is where its faces lie on several surfaces, which is refused where part of the extension would pass beside that sheet); stitch?: bool (default false; only with `with`: the kept pieces sewn into `body`, `with` then gone; refused where they share no edge, or where several surfaces don't all join into one)"),
     CommandSpec::new("surface.extrude", "Surface Extrude", crate::checked!("surface.extrude", surface_extrude)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_extrude")
@@ -1506,6 +1506,9 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
     )
 }
 
+/// The most surfaces one mutual trim takes in `with`.
+const MAX_TRIM_WITH: usize = 64;
+
 /// Points to keep: one `[x, y, z]`, or a list of them (at most 10 000).
 fn keep_points(v: Option<&Value>, cmd: &str, key: &str) -> Result<Vec<cad_values::Vec3>> {
     let Some(v) = v.filter(|v| !v.is_null()) else { return Ok(Vec::new()) };
@@ -1533,20 +1536,51 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
     let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
     let xy = || PlaneRef::Origin { name: "XY".into() };
     if let Some(w) = p.get("with").filter(|v| !v.is_null()) {
-        let with = w.as_str().ok_or_else(|| bad(cmd, "`with` must name a surface body"))?.to_string();
-        if with == body {
-            return Err(bad(cmd, "`with` must be another surface body"));
-        }
-        if s.model.state().body(&with).is_none() {
-            return Err(bad(cmd, format!("no body `{with}`")));
+        // One other surface, or a list of them: then every surface is trimmed by all the others
+        // (#34049), and `keep_with` lists what to keep of each.
+        let (withs, keeps_with): (Vec<String>, Vec<Vec<cad_values::Vec3>>) = match w {
+            Value::String(name) => {
+                let keep_with = keep_points(p.get("keep_with"), cmd, "keep_with")?;
+                if keep_with.is_empty() {
+                    return Err(bad(cmd, "`keep_with` must be [x, y, z] on the side of the other surface to keep"));
+                }
+                (vec![name.clone()], vec![keep_with])
+            }
+            Value::Array(names) => {
+                let names = names
+                    .iter()
+                    .map(|n| n.as_str().map(str::to_string))
+                    .collect::<Option<Vec<String>>>()
+                    .filter(|n| !n.is_empty() && n.len() <= MAX_TRIM_WITH)
+                    .ok_or_else(|| bad(cmd, format!("`with` must name a surface body, or list 1 to {MAX_TRIM_WITH} of them")))?;
+                let lists = p.get("keep_with").and_then(Value::as_array).filter(|a| a.len() == names.len()).ok_or_else(|| {
+                    bad(
+                        cmd,
+                        "with a list in `with`, `keep_with` must list what to keep of each surface, in order: [x, y, z] or a list of points each",
+                    )
+                })?;
+                let keeps = lists.iter().map(|v| keep_points(Some(v), cmd, "keep_with")).collect::<Result<Vec<_>>>()?;
+                (names, keeps)
+            }
+            _ => return Err(bad(cmd, "`with` must name a surface body, or list them")),
+        };
+        for (k, name) in withs.iter().enumerate() {
+            if *name == body || withs.iter().take(k).any(|n| n == name) {
+                return Err(bad(cmd, "`with` must name other surface bodies, each once"));
+            }
+            if s.model.state().body(name).is_none() {
+                return Err(bad(cmd, format!("no body `{name}`")));
+            }
         }
         if given("plane") || given("tool") || given("curves") {
             return Err(bad(cmd, "a mutual trim cuts each surface with the other: leave out `plane`, `tool` and `curves`"));
         }
-        let keep_with = keep_points(p.get("keep_with"), cmd, "keep_with")?;
-        if keep_with.is_empty() {
-            return Err(bad(cmd, "`keep_with` must be [x, y, z] on the side of the other surface to keep"));
-        }
+        let (mut withs, mut keeps_with) = (withs.into_iter(), keeps_with.into_iter());
+        let (Some(with), Some(keep_with)) = (withs.next(), keeps_with.next()) else {
+            return Err(bad(cmd, "`with` must name a surface body"));
+        };
+        let with_more: Vec<BodyName> = withs.map(BodyName).collect();
+        let keep_with_more: Vec<Vec<Position>> = keeps_with.map(|k| k.into_iter().map(Position).collect()).collect();
         let (stitch, extend) = (bool_(p, "stitch").unwrap_or(false), bool_(p, "extend").unwrap_or(false));
         let kind = FeatureKind::SurfaceTrim {
             body: BodyName(body),
@@ -1558,6 +1592,8 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
             curves: None,
             with: Some(BodyName(with)),
             keep_with: keep_with.into_iter().map(Position).collect(),
+            with_more,
+            keep_with_more,
             stitch,
             extend,
         };
@@ -1620,6 +1656,8 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
         curves,
         with: None,
         keep_with: Vec::new(),
+        with_more: Vec::new(),
+        keep_with_more: Vec::new(),
         stitch: false,
         extend: false,
     };
@@ -7338,6 +7376,67 @@ mod tests {
         assert!((area(&s, "Floor") - 100.0).abs() < 1e-9 && (area(&s, "Wall") - 100.0).abs() < 1e-9);
         let bb = solidcraft_kernel::measure(&s.world_state().unwrap().body("Wall").unwrap().body).unwrap().bbox;
         assert!((bb.max.z).abs() < 1e-9, "the wall's lower half: {bb:?}");
+    }
+
+    /// #34049: three 40 × 40 sheets centred on the origin, in z = 0, x = 0 and y = 0, trimmed by
+    /// one another in one feature, each keeping its quarter in the +x, +y, +z corner: three
+    /// 20 × 20 faces, 1200 in area. Stitched, they are one sheet (each face's 4 edges, the three
+    /// seams shared: 9 edges), and the two other bodies are gone; reopening rebuilds it.
+    /// Unstitched, each keeps its own 400 under its own name, whichever sheet is `body`.
+    #[test]
+    fn mutual_trim_of_three_sheets_closes_a_corner() {
+        let corner = |s: &mut Session| {
+            sheet(s, "XY", "Z0", [-20.0, -20.0], [20.0, 20.0]);
+            sheet(s, "YZ", "X0", [-20.0, -20.0], [20.0, 20.0]);
+            sheet(s, "XZ", "Y0", [-20.0, -20.0], [20.0, 20.0]);
+        };
+        let mut s = Session::default();
+        corner(&mut s);
+        run(
+            &mut s,
+            "surface.trim",
+            json!({"body": "Z0", "keep": [5, 5, 0], "with": ["X0", "Y0"], "keep_with": [[0, 5, 5], [5, 0, 5]], "stitch": true}),
+        );
+        let st = s.world_state().unwrap();
+        assert!(st.body("X0").is_none() && st.body("Y0").is_none(), "sewn into Z0");
+        let sheet3 = &st.body("Z0").unwrap().body;
+        assert!(sheet3.is_surface());
+        assert_eq!((sheet3.face_count(), sheet3.edge_count()), (3, 9), "one sheet of three faces");
+        assert!((area(&s, "Z0") - 1200.0).abs() < 1e-9, "{}", area(&s, "Z0"));
+        let bb = solidcraft_kernel::measure(sheet3).unwrap().bbox;
+        assert!(
+            bb.min.x.abs() < 1e-9
+                && bb.min.y.abs() < 1e-9
+                && bb.min.z.abs() < 1e-9
+                && (bb.max.x - 20.0).abs() < 1e-9
+                && (bb.max.z - 20.0).abs() < 1e-9,
+            "{bb:?}"
+        );
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!((area(&cold, "Z0") - 1200.0).abs() < 1e-9 && cold.world_state().unwrap().body("X0").is_none());
+
+        for (body, keep, with, keep_with) in [
+            ("Z0", json!([5, 5, 0]), json!(["X0", "Y0"]), json!([[0, 5, 5], [5, 0, 5]])),
+            ("Y0", json!([5, 0, 5]), json!(["Z0", "X0"]), json!([[5, 5, 0], [0, 5, 5]])),
+        ] {
+            let mut s = Session::default();
+            corner(&mut s);
+            run(&mut s, "surface.trim", json!({"body": body, "keep": keep, "with": with, "keep_with": keep_with}));
+            for name in ["Z0", "X0", "Y0"] {
+                assert!((area(&s, name) - 400.0).abs() < 1e-9, "{body}: {name} {}", area(&s, name));
+                let bb = solidcraft_kernel::measure(&s.world_state().unwrap().body(name).unwrap().body).unwrap().bbox;
+                assert!(bb.min.x > -1e-9 && bb.min.y > -1e-9 && bb.min.z > -1e-9, "{body}: {name} in the corner: {bb:?}");
+            }
+        }
+
+        // `keep_with` needs one entry per surface in `with`.
+        let mut s = Session::default();
+        corner(&mut s);
+        let error = s
+            .execute("surface.trim", &json!({"body": "Z0", "keep": [5, 5, 0], "with": ["X0", "Y0"], "keep_with": [[0, 5, 5]]}))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("one entry per surface") || error.contains("each surface"), "{error}");
     }
 
     /// #32972: a wall narrower than the floor it cuts (y = 2…8 against 0…10) is sewn to it: the

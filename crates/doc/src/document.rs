@@ -4294,6 +4294,13 @@ pub enum FeatureKind {
         with: Option<BodyName>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         keep_with: Vec<Position>,
+        /// A mutual trim of three or more surfaces (#34049): the surfaces after `with`, each, like
+        /// `body` and `with`, trimmed by every other.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        with_more: Vec<BodyName>,
+        /// What to keep of each of `with_more`, one list each, as `keep_with` says of `with`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        keep_with_more: Vec<Vec<Position>>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         stitch: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]

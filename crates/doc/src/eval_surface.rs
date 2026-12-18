@@ -368,12 +368,36 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             };
             round_seam(doc, st, f, [a, b], *trim, *extend, &bevel)
         }
-        FeatureKind::SurfaceTrim { body, plane, tool, tool_body, keep, keep_more, curves, with, keep_with, stitch, extend } => {
+        FeatureKind::SurfaceTrim {
+            body,
+            plane,
+            tool,
+            tool_body,
+            keep,
+            keep_more,
+            curves,
+            with,
+            keep_with,
+            with_more,
+            keep_with_more,
+            stitch,
+            extend,
+        } => {
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
             let picks: Vec<Vec3> = std::iter::once(keep.0).chain(keep_more.iter().map(|p| p.0)).collect();
             let keeps = if keep_more.is_empty() { kernel::TrimKeep::Side(keep.0) } else { kernel::TrimKeep::Regions(&picks) };
             if let Some(other) = with {
+                if !with_more.is_empty() {
+                    let picks_with: Vec<Vec<Vec3>> =
+                        std::iter::once(crate::plain(keep_with)).chain(keep_with_more.iter().map(|k| crate::plain(k))).collect();
+                    let others: Vec<(&str, &[Vec3])> = std::iter::once(other)
+                        .chain(with_more)
+                        .map(|n| &**n)
+                        .zip(picks_with.iter().map(Vec::as_slice).chain(std::iter::repeat(&[][..])))
+                        .collect();
+                    return several_trim(doc, st, i, &picks, &others, *stitch, *extend);
+                }
                 return mutual_trim(doc, st, i, other, keeps, &crate::plain(keep_with), *stitch, *extend);
             }
             // A tool face, a cutting sheet and curves are read where they are shown from this
@@ -2187,6 +2211,87 @@ fn mutual_trim(
         }
         if let Some(slot) = st.bodies.get_mut(j) {
             *slot = ModelBody::traced_new(b.name, tb, b.feature);
+        }
+    }
+    Ok(())
+}
+
+/// What a mutual trim keeps of a surface, by its points: the side of one, the regions of several.
+fn keep_of(picks: &[Vec3]) -> kernel::TrimKeep<'_> {
+    match picks {
+        [p] => kernel::TrimKeep::Side(*p),
+        ps => kernel::TrimKeep::Regions(ps),
+    }
+}
+
+/// Mutual Trim of three or more surfaces (#34049): the body at `i` (keeping `keep`) and each of
+/// `others` (keeping its points) trimmed by every other, as [`mutual_trim`] trims two. Each is
+/// cut in turn by each other surface as it was before the feature, never by one already cut, so
+/// no order between them is chosen: three sheets meeting at a corner each keep their quarter.
+/// With `stitch`, the kept pieces are sewn into the first, and the others are then gone; refused
+/// where they don't join into one body. Each other surface is cut where it is shown from the
+/// first's body, and its kept piece goes back where it was.
+fn several_trim(doc: &Document, st: &mut ModelState, i: usize, keep: &[Vec3], others: &[(&str, &[Vec3])], stitch: bool, extend: bool) -> Result<()> {
+    let Some(a) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
+    // Every surface: its slot, the body, where it is shown from the first (none: in place), the
+    // body as shown, and its points to keep.
+    let mut members = vec![(i, a.clone(), None, a.traced(), keep)];
+    for (name, picks) in others {
+        let j = st.bodies.iter().position(|b| b.name == *name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
+        if members.iter().any(|m| m.0 == j) {
+            return Err(DocError::Invalid(format!("`{name}` is named twice: a surface can't trim itself")));
+        }
+        if picks.is_empty() {
+            return Err(DocError::Invalid(format!("pick the side of `{name}` to keep")));
+        }
+        let Some(b) = st.bodies.get(j).cloned() else { return Err(DocError::Invalid("body".into())) };
+        let placed = shown_from(doc, &a, &b, false)?;
+        let shown = match placed {
+            Some(m) => Traced::step(kernel::transform_matrix(&b.body, m)?, &[&b.traced()]),
+            None => b.traced(),
+        };
+        members.push((j, b, placed, shown, *picks));
+    }
+    let mut trimmed = Vec::with_capacity(members.len());
+    for (k, (_, _, _, shown, picks)) in members.iter().enumerate() {
+        let mut cut = shown.clone();
+        for (_, (_, _, _, tool, tool_picks)) in members.iter().enumerate().filter(|(l, _)| *l != k) {
+            let (kept, _) = kernel::mutual_trim(&cut.body, &tool.body, keep_of(picks), keep_of(tool_picks), extend)?;
+            cut = Traced::step(kept, &[&cut]);
+        }
+        trimmed.push(cut);
+    }
+    if stitch {
+        let bodies: Vec<&kernel::Body> = trimmed.iter().map(|t| &t.body).collect();
+        let sewn = kernel::stitch(&bodies, 0.0)?;
+        // One body needs a seam joining each surface to the rest: at least one fewer seams than
+        // surfaces (an edge count where the stitch's history can't say, as for two).
+        let joined = match kernel::sewn_seams(&sewn) {
+            Ok(seams) => seams.len() + 1 >= trimmed.len(),
+            Err(_) => sewn.edge_count() < trimmed.iter().map(|t| t.body.edge_count()).sum::<usize>(),
+        };
+        if !joined {
+            return Err(DocError::Invalid("the trimmed surfaces don't all meet along edges: they can't be stitched into one".into()));
+        }
+        let parts: Vec<&Traced> = trimmed.iter().collect();
+        let sewn = Traced::step(sewn, &parts);
+        if let Some(slot) = st.bodies.get_mut(i) {
+            *slot = ModelBody::traced_new(a.name.clone(), sewn, a.feature);
+        }
+        let gone: Vec<String> = members.iter().skip(1).map(|m| m.1.name.clone()).collect();
+        st.bodies.retain(|x| !gone.contains(&x.name));
+        return Ok(());
+    }
+    for ((j, b, placed, _, _), cut) in members.into_iter().zip(trimmed) {
+        let cut = match placed {
+            Some(m) => {
+                let back = crate::mat_inverse(&m).ok_or_else(|| DocError::Invalid(format!("body `{}`'s placement cannot be inverted", b.name)))?;
+                Traced::step(kernel::transform_matrix(&cut.body, back)?, &[&cut])
+            }
+            None => cut,
+        };
+        if let Some(slot) = st.bodies.get_mut(j) {
+            *slot = ModelBody::traced_new(b.name, cut, b.feature);
         }
     }
     Ok(())
