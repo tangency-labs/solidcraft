@@ -537,8 +537,10 @@ pub(super) fn edge(
     // Check all connected Edgeuses (precompute `edge_ends` once for the edge and all its
     // edgeuses instead of recomputing it per edgeuse).
     let edgeuses = b.edge(e)?.edgeuses.clone();
+    // (a precomputed failure is the walk's to meet: it checks the edge itself, so the failure
+    // comes where a walk on one thread meets it, after the reports and NURBs before it)
     let mut pre = match pre {
-        Some(res) if geo => Some(res?),
+        Some(Ok(p)) if geo => Some(p),
         _ => None,
     };
     let shared_ends = if let Some(ref mut p) = pre {
@@ -1694,6 +1696,54 @@ mod tests {
             Ok(made) => assert!(made.is_empty(), "{} edges worked out", made.len()),
         }
         assert_eq!((b.write_stamps(), lacking(&b)), before);
+    }
+
+    /// [`edge`] of edge `e` on a copy of `b` at level 2 with `pre` precomputed: its result and
+    /// its reports, as text.
+    fn edge_checked(
+        k: &mut Kernel,
+        b: &Brep,
+        e: EdgeId,
+        pre: Option<Result<EdgeCurvesPrecomputed>>,
+    ) -> (String, Vec<String>) {
+        let mut b = b.clone_standing_for_self().unwrap();
+        let keys = |x: EntityRef| {
+            crate::topology::owner_identity_of(crate::topology::NamingScheme::Notify, None, x)
+        };
+        let index = base::Index::new(&b);
+        let given = BTreeSet::new();
+        let mut reports = AssertArray::new();
+        let got = {
+            let mut cx = Cx {
+                rep: super::super::Rep {
+                    array: Some(&mut reports),
+                    level: 2,
+                    stitched: false,
+                },
+                keys: &keys,
+                given: &given,
+                index,
+                edge_sets: EdgeSets::default(),
+                net_gaps: super::super::NetGapCache::default(),
+            };
+            format!("{:?}", edge(k, &mut b, &mut cx, e, pre))
+        };
+        let lines = reports.reports().iter().map(|r| format!("{r:?}")).collect();
+        (got, lines)
+    }
+
+    /// An edge whose precomputed check failed is checked by the walk itself (F14): the same
+    /// result and reports as with nothing precomputed, not the failure ahead of the reports a
+    /// walk on one thread writes before it.
+    #[test]
+    fn a_precomputed_edge_failure_is_left_to_the_walk() {
+        let mut k = Kernel::default();
+        let b = create_box(&mut k, Point3::ZERO, 10.0, 20.0, 30.0).unwrap();
+        for &e in b.edge_list() {
+            let want = edge_checked(&mut k, &b, e, None);
+            let failed = Err(crate::SolidError::invalid_input("test", "a trim check failed"));
+            assert_eq!(edge_checked(&mut k, &b, e, Some(failed)), want, "{e:?}");
+        }
     }
 
     /// The bodies of [`kept_binormals_are_the_evaluated_ones`]: a box, a cylinder, a box
