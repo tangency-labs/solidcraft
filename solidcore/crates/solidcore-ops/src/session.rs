@@ -208,6 +208,26 @@ pub fn certifying<R>(on: bool, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Runs `f` with this thread's calls building an End across a notch split along the notch's
+/// line (solidcore's `Kernel::split_ends_at_notches`, tangency-labs/solidcraft#34108),
+/// restoring the thread's own setting afterwards, also when `f` panics. Only a blend's second
+/// try after its first gave no valid body turns it on.
+pub(crate) fn splitting_ends_at_notches<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            NOTCH_SPLIT.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(NOTCH_SPLIT.with(|c| c.replace(true)));
+    f()
+}
+
+/// Whether this thread's calls split an End across a notch now ([`splitting_ends_at_notches`]).
+pub(crate) fn splits_ends_at_notches() -> bool {
+    NOTCH_SPLIT.with(Cell::get)
+}
+
 /// Sets this thread's "Certify geometry" for its calls from now on ([`certifying`] for a scope),
 /// giving the setting before, for the caller to put back.
 pub fn set_thread_certify(on: bool) -> bool {
@@ -612,6 +632,8 @@ thread_local! {
     static THREAD_FIXES: Cell<Option<UpstreamFixes>> = const { Cell::new(None) };
     /// This thread's "Certify geometry" ([`certifying`]).
     static CERTIFY: Cell<bool> = const { Cell::new(true) };
+    /// The kernel's `split_ends_at_notches` for this thread's calls ([`splitting_ends_at_notches`]).
+    static NOTCH_SPLIT: Cell<bool> = const { Cell::new(false) };
     /// How many kernel calls this thread is inside: a panic now is caught ([`run_on`]).
     static IN_CALL: Cell<u32> = const { Cell::new(0) };
     /// Whether this thread is running the failure callback.
@@ -966,6 +988,7 @@ fn run_with<T: Answer>(
     start_clean(&mut k);
     k.fixes = current_fixes();
     k.certify_geometry = certifies();
+    k.split_ends_at_notches = NOTCH_SPLIT.with(Cell::get);
     // The call's fuel: a tank the kernel's checks spend, joined with the application's token
     // so that either stops it. Counting changes nothing the kernel computes.
     let tank = crate::fuel::limit(call).map(CancelToken::with_fuel);
