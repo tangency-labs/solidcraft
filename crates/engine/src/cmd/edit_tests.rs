@@ -6299,3 +6299,34 @@ fn a_new_parameter_takes_no_comment_or_favorite_from_a_deleted_one() {
     dimensioned(&mut s, "New");
     assert_eq!(marks(&first(&mut s)), ("d1".into(), String::new(), false), "sketch dimension");
 }
+
+/// Making a component activates it, and Undo takes that back: the component being worked in is
+/// the one it was before the step, not the top of the design. Redo makes the new one active again.
+#[test]
+fn undoing_and_redoing_a_new_component_keep_the_component_being_worked_in() {
+    let active = |s: &Session| (s.active_component, s.active_occurrence_path.clone());
+    let mut s = Session::default();
+    let root = active(&s);
+    run(&mut s, "component.create", json!({"name": "Frame"}));
+    let frame = active(&s);
+    assert_ne!(frame, root, "a new component is active");
+    run(&mut s, "component.create", json!({"name": "Pin"}));
+    let pin = active(&s);
+    assert_ne!(pin, frame, "the nested component is active");
+
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(active(&s), frame, "Undo of Pin goes back into Frame, where Pin was made");
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(active(&s), pin, "Redo of Pin makes it active again");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(active(&s), root, "Undo of Frame goes back to the top of the design");
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(active(&s), frame, "Redo of Frame makes it active again");
+
+    // Whoever moved to another component since is not moved back by the step.
+    run(&mut s, "component.create", json!({"name": "Pin"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(active(&s), root, "the component chosen after the step stays");
+}
