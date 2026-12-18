@@ -307,6 +307,8 @@ pub struct JointForm {
     pub offset_shown: Option<[String; 2]>,
     /// Per joint value: limited, minimum, maximum.
     pub limits: Vec<(bool, String, String)>,
+    /// Only changes to these rows need a command in addition to joint.edit.
+    opened_values: Option<JointValueDraft>,
     /// Per-type limits and dynamics retain their angular or linear meaning across switches.
     value_drafts: std::collections::BTreeMap<usize, JointValueDraft>,
     /// Find Limits: the search under way (`joint.find_limits`'s reply lands here).
@@ -388,6 +390,7 @@ impl JointForm {
             offset: std::array::from_fn(|_| crate::length_input::default(doc, "0")),
             offset_shown: None,
             limits: Vec::new(),
+            opened_values: None,
             value_drafts: Default::default(),
             search: None,
             found: Vec::new(),
@@ -1146,6 +1149,7 @@ pub fn edit_joint(app: &SolveApp, id: u64) -> Option<Dialog> {
             *row = [fmt(d.effort), fmt(d.velocity), fmt(d.damping), fmt(d.friction)];
         }
     }
+    f.opened_values = Some(JointValueDraft { limits: f.limits.clone(), dynamics: f.dynamics.clone() });
     let mut dialog = Dialog::new(Kind::Assembly(Asm::Joint(Box::new(f))), inputs);
     resolve_alignment_order(&app.session, &mut dialog, None);
     Some(dialog)
@@ -4056,15 +4060,22 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
                     }
                 }
                 let mut out = cmd("joint.edit", p);
+                let opened = f.opened_values.as_ref().filter(|_| old.kind == jk);
                 for (i, l) in limits.iter().enumerate() {
+                    if opened.is_some_and(|v| v.limits.get(i) == f.limits.get(i)) {
+                        continue;
+                    }
                     let p = match l.as_array() {
                         Some(a) => json!({"joint": id, "index": i, "min": a.first(), "max": a.get(1)}),
                         None => json!({"joint": id, "index": i}),
                     };
                     out.push(("joint.limits".into(), p));
                 }
-                let saved = app.session.doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.dynamics.as_slice()).unwrap_or_default();
+                let saved = &old.dynamics;
                 for (i, row) in f.dynamics.iter().enumerate().take(jk.dofs().len()) {
+                    if opened.is_some_and(|v| v.dynamics.get(i) == Some(row)) {
+                        continue;
+                    }
                     if row.iter().all(|x| x.trim().is_empty()) && !saved.get(i).is_some_and(Option::is_some) {
                         continue;
                     }

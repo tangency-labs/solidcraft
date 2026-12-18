@@ -7071,9 +7071,15 @@ fn joint_rest_tilted_hinge_round_trips_and_cancels_without_driving() {
         rest::flush(&mut app).unwrap();
         let d = app.dialog.take().unwrap();
         assert!(rest::can_apply(&app, &d));
+        let prior = app.session.doc.assembly.joints[0].clone();
+        let undo = app.session.undo.len();
         for (command, payload) in apply_commands(&app, &d).unwrap() {
             app.run(&command, payload).unwrap();
         }
+        assert_eq!(app.session.undo.len(), undo + 1);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(app.session.doc.assembly.joints[0], prior);
+        app.run("edit.redo", json!({})).unwrap();
         let reopened = edit_joint(&app, id).unwrap();
         let Kind::Assembly(Asm::Joint(f)) = &reopened.kind else { panic!() };
         assert!((eval(&app, &f.offset[0]) + 12.).abs() < 1e-7);
