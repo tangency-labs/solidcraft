@@ -730,6 +730,98 @@ fn a_sections_area_does_not_hang_on_a_conics_middle_weight() {
     }
 }
 
+/// Gauss–Legendre, which takes a conic whose middle weight is in [½, 2], is exact to rounding
+/// there (from the review of #33009): a quarter circle of radius 10 (w = cos 45°) closed by its
+/// chord encloses 100 (π/4 − ½), and the hyperbolic arc (0,0) (5,5) (10,0) with w = 2 closed by
+/// its chord encloses its share s = r (r − acosh 2 / 3), r = 2/√3, of the control triangle's 25
+/// (the closed form the code takes outside [½, 2]), each to 1e-13.
+#[test]
+fn a_conics_area_is_exact_to_rounding_for_every_middle_weight() {
+    let conic = |a: Vec3, m: Vec3, b: Vec3, w: f64| {
+        PathSpan::Bezier(
+            SpaceBezier::new(&[
+                HPoint::weighted(a, 1.0),
+                HPoint::weighted(m, w),
+                HPoint::weighted(b, 1.0),
+            ])
+            .unwrap(),
+        )
+    };
+    let (from, corner, to) = (
+        Vec3::new(10.0, 0.0, 0.0),
+        Vec3::new(10.0, 10.0, 0.0),
+        Vec3::new(0.0, 10.0, 0.0),
+    );
+    let quarter = [
+        conic(from, corner, to, crate::det::sqrt(0.5)),
+        PathSpan::Line { a: to, b: from },
+    ];
+    let area = vector_area(&quarter, Vec3::ZERO).unwrap();
+    let segment = 100.0 * (PI / 4.0 - 0.5);
+    assert!(
+        (area.z - segment).abs() < 1e-13 * 100.0,
+        "{area:?} {segment}"
+    );
+    let (o, top, right) = (
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(5.0, 5.0, 0.0),
+        Vec3::new(10.0, 0.0, 0.0),
+    );
+    let hyperbola = [conic(o, top, right, 2.0), PathSpan::Line { a: right, b: o }];
+    let area = vector_area(&hyperbola, Vec3::new(5.0, 0.0, 0.0)).unwrap();
+    let r = 2.0 / crate::det::sqrt(3.0);
+    let share = r * (r - crate::det::acosh(2.0) / 3.0);
+    assert!(
+        (area.z + 25.0 * share).abs() < 1e-13 * 25.0,
+        "{area:?} {share}"
+    );
+}
+
+/// Whether a section encloses an area is decided past its rounding (from the review of
+/// #33009). An arc of radius 1e6 through 1e-5 rad (a chord of 10) has terms of about 1e7 that
+/// cancel: closed by its chord it encloses its segment R² (θ − sin θ) / 2 ≈ R² θ³ / 12 =
+/// 8.33e-5, far past their rounding, and has its frame, square to the arc's axis; the arc and
+/// then the same arc back in two halves encloses none, whatever its rounding leaves.
+#[test]
+fn whether_a_section_encloses_an_area_is_decided_past_its_rounding() {
+    let (radius, angle) = (1e6, 1e-5);
+    let center = Vec3::new(0.0, -radius, 0.0);
+    let a = Vec3::ZERO;
+    let end = rotate_about(a, center, Vec3::Z, angle);
+    let arc = PathSpan::Arc {
+        a,
+        center,
+        axis: Vec3::Z,
+        angle,
+    };
+    let segment = [arc, PathSpan::Line { a: end, b: a }];
+    let area = vector_area(&segment, Vec3::ZERO).unwrap();
+    let expected = radius * radius * angle * angle * angle / 12.0;
+    assert!(
+        (area.z - expected).abs() < 1e-3 * expected,
+        "{area:?} {expected}"
+    );
+    let frame = section_frame(&segment).unwrap();
+    assert!(plane_normal(&frame).dist(Vec3::Z) < 1e-9);
+    let middle = rotate_about(a, center, Vec3::Z, angle / 2.0);
+    let there_and_back = [
+        arc,
+        PathSpan::Arc {
+            a: end,
+            center,
+            axis: Vec3::Z,
+            angle: -angle / 2.0,
+        },
+        PathSpan::Arc {
+            a: middle,
+            center,
+            axis: Vec3::Z,
+            angle: -angle / 2.0,
+        },
+    ];
+    assert!(section_frame(&there_and_back).is_none());
+}
+
 fn xy() -> Plane {
     Plane {
         origin: Vec3::ZERO,
