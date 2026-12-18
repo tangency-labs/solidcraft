@@ -15,6 +15,8 @@ pub struct Drawing {
     /// The view being drawn (none: a picture's setup), and when it was asked for.
     view: Option<u64>,
     asked: web_time::Instant,
+    /// How far the worker has got through the stage it is in (#33179).
+    progress: std::sync::Arc<solidcraft_engine::doc::progress::Progress>,
 }
 
 /// One line in the log for each view drawn: how long its lines took to work out, how long they
@@ -29,6 +31,13 @@ fn log_view(view: u64, worked: std::time::Duration, total: std::time::Duration) 
         waited.as_secs_f64(),
         total.as_secs_f64()
     );
+}
+
+/// How far the view being drawn on a worker has got through its current stage, in percent: none
+/// while no stage has reported (#33179).
+pub fn percent(app: &SolveApp) -> Option<usize> {
+    let (_, done, total) = app.drawing_job.as_ref()?.progress.work()?;
+    Some(done.saturating_mul(100) / total.max(1))
 }
 
 /// Whether no drawing view is being drawn on a worker thread.
@@ -61,13 +70,15 @@ pub fn tick(app: &mut SolveApp) -> bool {
         let Some(job) = drawing_scene::begin(&mut app.session) else { return drawing_scene::step(&mut app.session) };
         let (tx, rx) = std::sync::mpsc::channel();
         let (view, asked) = (job.view(), web_time::Instant::now());
+        let progress = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
+        let watching = progress.clone();
         let worker = std::thread::Builder::new().name("drawing view".into()).spawn(move || {
             let began = web_time::Instant::now();
-            let done = job.run();
+            let done = solidcraft_engine::doc::progress::watch(watching, || job.run());
             let _ = tx.send((done, began.elapsed()));
         });
         if worker.is_ok() {
-            app.drawing_job = Some(Drawing { done: rx, view, asked });
+            app.drawing_job = Some(Drawing { done: rx, view, asked, progress });
             return true;
         }
         // No thread to draw on: draw here, as before.
@@ -135,5 +146,20 @@ mod tests {
         assert!(shown.stale.is_empty() && shown.stale_dimensions.is_empty() && h.app.drawing_job.is_none());
         assert_eq!(serde_json::to_string(&*shown.scene).unwrap(), serde_json::to_string(&built.scene).unwrap());
         assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), (doc, undo));
+    }
+
+    /// The sheet's hint says how far the view on the worker has got through its stage, as the
+    /// worker's watch reports it, and nothing before a stage has reported (#33179).
+    #[test]
+    fn the_view_being_drawn_says_how_far_it_has_got() {
+        let mut h = crate::scenario::Harness::new();
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let progress = Arc::new(solidcraft_engine::doc::progress::Progress::default());
+        h.app.drawing_job = Some(super::Drawing { done: rx, view: None, asked: web_time::Instant::now(), progress: progress.clone() });
+        assert_eq!(super::percent(&h.app), None);
+        solidcraft_engine::doc::progress::watch(progress, || {
+            solidcraft_engine::kernel::watch::current().unwrap().progress("dxf_occlusion", 64, 128);
+        });
+        assert_eq!(super::percent(&h.app), Some(50));
     }
 }
