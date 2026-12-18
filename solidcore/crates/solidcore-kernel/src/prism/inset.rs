@@ -62,20 +62,31 @@ fn cross(a: Vec2, b: Vec2) -> f64 {
 /// or a degenerate one.
 fn tangents(s: &Seg2) -> Option<(Vec2, Vec2, f64)> {
     match *s {
-        Seg2::Line { a, b } => {
+        Seg2::Line { a, b } if finite(a) && finite(b) => {
             let d = (b - a).unitize().ok()?;
             Some((d, d, 0.0))
         }
         Seg2::Arc {
+            center,
             radius,
             start,
             sweep,
-            ..
-        } if radius.is_finite() && radius > 0.0 && sweep.is_finite() && sweep > 0.0 => {
+        } if finite(center)
+            && radius.is_finite()
+            && radius > 0.0
+            && start.is_finite()
+            && sweep.is_finite()
+            && sweep > 0.0 =>
+        {
             Some((left(unit(start)), left(unit(start + sweep)), sweep))
         }
         _ => None,
     }
+}
+
+/// Both coordinates of `p` finite.
+fn finite(p: Point2) -> bool {
+    p.x.is_finite() && p.y.is_finite()
 }
 
 /// Where the line through `p` along `d` meets the line through `q` along `e`, when they cross.
@@ -93,6 +104,7 @@ fn meet(p: Point2, d: Vec2, q: Point2, e: Vec2) -> Option<Point2> {
 /// segment `i` of `lp`: `None` where `lp` is not a loop the module covers, or where a segment
 /// would keep no more than `tol` of length or radius, or turn round (see the module).
 #[must_use]
+#[allow(clippy::neg_cmp_op_on_partial_ord)] // each acceptance test refuses NaN too
 pub fn inset_convex_loop(lp: &Loop2, t: f64, tol: f64) -> Option<Loop2> {
     let n = lp.segs.len();
     if n == 0 || n > MAX_SEGMENTS || !(t.is_finite() && t > 0.0 && tol.is_finite() && tol > 0.0) {
@@ -111,7 +123,7 @@ pub fn inset_convex_loop(lp: &Loop2, t: f64, tol: f64) -> Option<Loop2> {
             (*tans.get(i)?, *tans.get(i + 1).or_else(|| tans.first())?);
         turning += sweep;
         let at = s.end();
-        if at.distance(next.start()) > tol {
+        if !(at.distance(next.start()) <= tol) {
             return None;
         }
         let (sin, cos) = (cross(out, into), out.dot(into));
@@ -141,7 +153,7 @@ pub fn inset_convex_loop(lp: &Loop2, t: f64, tol: f64) -> Option<Loop2> {
         let moved = match *lp.segs.get(i)? {
             Seg2::Line { a, b } => {
                 let (was, now) = (b - a, to - from);
-                if now.length() <= tol || was.dot(now) <= 0.0 {
+                if !(now.length() > tol && was.dot(now) > 0.0) {
                     return None;
                 }
                 Seg2::Line { a: from, b: to }
@@ -153,7 +165,7 @@ pub fn inset_convex_loop(lp: &Loop2, t: f64, tol: f64) -> Option<Loop2> {
                 sweep,
             } => {
                 let r = radius - t;
-                if r.is_nan() || r <= tol {
+                if !(r > tol) {
                     return None;
                 }
                 let arc = Seg2::Arc {
@@ -163,7 +175,7 @@ pub fn inset_convex_loop(lp: &Loop2, t: f64, tol: f64) -> Option<Loop2> {
                     sweep,
                 };
                 // (both its joints are tangent ones, so it ends where they moved to)
-                if arc.start().distance(from) > tol || arc.end().distance(to) > tol {
+                if !(arc.start().distance(from) <= tol && arc.end().distance(to) <= tol) {
                     return None;
                 }
                 arc
@@ -312,6 +324,34 @@ mod tests {
 
     /// Only a convex loop of lines and counter-clockwise arcs is covered: a right turn, a
     /// clockwise loop, an arc meeting a line at a corner, or a cubic is left to the general route.
+    /// A circle, a line or a rounded rectangle with a NaN or infinite coordinate is not inset:
+    /// every acceptance test rejects NaN (rev-51 on #33419).
+    #[test]
+    fn a_loop_with_a_coordinate_not_finite_is_not_inset() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let circle = Loop2 {
+                segs: vec![arc((bad, 0.0), 5.0, 0.0, TAU)],
+            };
+            assert!(inset_convex_loop(&circle, 1.0, 1e-6).is_none(), "{bad}");
+            let circle = Loop2 {
+                segs: vec![arc((0.0, bad), 5.0, 0.0, TAU)],
+            };
+            assert!(inset_convex_loop(&circle, 1.0, 1e-6).is_none(), "{bad}");
+            let mut r = rounded(20.0, 10.0, 2.0);
+            if let Some(Seg2::Arc { center, .. }) =
+                r.segs.iter_mut().find(|s| matches!(s, Seg2::Arc { .. }))
+            {
+                center.x = bad;
+            }
+            assert!(inset_convex_loop(&r, 1.0, 1e-6).is_none(), "{bad}");
+            let mut q = rectangle(20.0, 10.0);
+            if let Some(Seg2::Line { a, .. }) = q.segs.first_mut() {
+                a.y = bad;
+            }
+            assert!(inset_convex_loop(&q, 1.0, 1e-6).is_none(), "{bad}");
+        }
+    }
+
     #[test]
     fn a_loop_the_inset_does_not_cover_is_not_inset() {
         let l_shape = Loop2 {
