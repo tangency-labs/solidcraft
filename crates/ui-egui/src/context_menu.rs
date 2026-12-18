@@ -1515,7 +1515,9 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         } else {
             v.push(cmd(app, "solid.press_pull", "Press Pull"));
         }
-        v.push(cmd(app, "solid.move", "Move/Copy"));
+        // A locked body's face is not moved from here, as the body's own Move/Copy is off.
+        let locked = sel.iter().any(|s| matches!(s, Sel::Face { body, .. } if app.session.visibility.locked_bodies.contains(body)));
+        v.push(cmd(app, "solid.move", "Move/Copy").on(!locked));
         if matches!(sel, [Sel::Face { .. }]) {
             v.push(cmd(app, "solid.transform_face", "Transform Face"));
         }
@@ -1677,8 +1679,13 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         if !app.copied_ink.is_empty() {
             v.push(act("ui.paste", "Paste", "paste").key(&crate::ui_kit::chord_label("Ctrl+V")));
         }
-        v.push(cmd(app, "solid.move", "Move/Copy"));
         v.push(Item::sep());
+        // On empty space only: a plane under the pointer, or a picked plane, axis or point, keeps
+        // its own list.
+        if app.menu.plane.is_none() && app.menu.axis.is_none() && picked.is_none() {
+            v.push(cmd(app, "solid.move", "Move/Copy"));
+            v.push(Item::sep());
+        }
         v.push(act("ui.nav", "Pan", "pan").with(json!({ "mode": "pan" })));
         v.push(act("ui.nav", "Zoom", "zoom").with(json!({ "mode": "zoom" })));
         v.push(act("ui.nav", "Orbit", "orbit").with(json!({ "mode": "orbit" })));

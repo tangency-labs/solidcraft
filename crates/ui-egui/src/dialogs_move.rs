@@ -1395,11 +1395,14 @@ fn pivot_mm(v: f64) -> String {
 /// A face's pivot away from the picked point is a custom one, in exact millimetres.
 fn set_face_pivot(d: &mut Dialog, at: Vec3) {
     let picked = matches!(items(d, 0), [Sel::Face { point, .. }] if (*point - at).len() < 1e-9);
-    if let Kind::TransformFace { explicit_pivot, origin, .. } = &mut d.kind
-        && !picked
-    {
-        *origin = [at.x, at.y, at.z].map(pivot_mm);
-        *explicit_pivot = true;
+    if let Kind::TransformFace { explicit_pivot, origin, .. } = &mut d.kind {
+        if picked {
+            // A new face picked at its own point: the last face's custom pivot is not this one's.
+            *explicit_pivot = false;
+        } else {
+            *origin = [at.x, at.y, at.z].map(pivot_mm);
+            *explicit_pivot = true;
+        }
     }
 }
 
@@ -1407,6 +1410,10 @@ fn set_face_pivot(d: &mut Dialog, at: Vec3) {
 /// picks leave it there, and it goes once nothing is picked. A pick made for the Pivot row goes
 /// back to Selection. A second click on the picked face takes it out, as it does a body.
 pub(crate) fn after_model_pick(app: &mut SolveApp, point: Option<Vec3>, before: Option<BeforePick>) {
+    // While OK computes the inputs are frozen: a click then changes nothing.
+    if app.applying.is_some() {
+        return;
+    }
     let Some(before) = before else { return };
     let Some(d) = app.dialog.as_mut() else { return };
     if moving_faces(d) {

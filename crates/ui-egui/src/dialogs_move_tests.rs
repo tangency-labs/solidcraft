@@ -4406,6 +4406,23 @@ fn a_snapped_pivot_shows_without_rounding_noise() {
 }
 
 #[test]
+fn a_new_face_picked_at_its_own_point_drops_the_last_faces_custom_pivot() {
+    let mut s = solidcraft_engine_app::session();
+    s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20})).unwrap();
+    let mut app = SolveApp::new(s, Services::default());
+    app.menu.move_point = Some([10.0, 0.0, 20.0]);
+    pick_face_and_open(&mut app, [3.0, 5.0, 20.0]);
+    let Some(d) = app.dialog.as_mut() else { panic!("no dialog") };
+    assert!(matches!(d.kind, Kind::TransformFace { explicit_pivot: true, .. }), "a snapped corner is a custom pivot");
+    let side = Vec3::new(0.0, 7.0, 9.0);
+    if let Some(input) = d.inputs.first_mut() {
+        input.items = vec![Sel::Face { body: "Body1".into(), index: 0, point: side }];
+    }
+    set_face_pivot(d, side);
+    assert!(matches!(d.kind, Kind::TransformFace { explicit_pivot: false, .. }), "the new face turns about its own picked point");
+}
+
+#[test]
 fn ok_on_faces_moves_the_face() {
     let mut h = crate::scenario::Harness::new();
     h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20})).unwrap();
