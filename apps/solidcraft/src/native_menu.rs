@@ -1,279 +1,259 @@
-//! SolidCraft's macOS menu bar: its entries as kit menu items
-//! (`solidcraft_ui_egui::window_chrome::native_menu`), each with a command id or a `ui.*` id, run
-//! through the same actions as the application bar's File menu (`toolbar::FileAction`).
-//!
-//! Entries that are control actions use their ids and do the same there: `app.quit`,
-//! `ui.prefs {open}` (Settings and Keyboard Shortcuts), `ui.agent_chat {toggle}`, `ui.help {item}`. Undo and Redo are the commands
-//! `edit.undo` and `edit.redo`. The other entries' ids are defined here: `ui.file.new`,
-//! `ui.file.new_drawing`, `ui.file.open`, `ui.file.open_recent {path}`, `ui.file.clear_recent`, `ui.file.save`,
-//! `ui.file.save_as`, `ui.file.save_all`, `ui.file.revert`, `ui.file.save_json`, `ui.file.export {format}`,
-//! `ui.file.export_mesh {format}`. Menus are `menu.file`, `menu.file.recent`, `menu.edit`,
-//! `menu.window` and `menu.help`.
-//!
-//! The menu bar itself is macOS's; the entries and their ids build everywhere, so their tests run
-//! on every system.
-
+//! macOS placement of the AppMenu role. The OS owns its application and window chrome.
 use serde_json::{Value, json};
 use solidcraft_ui_egui::{
     SolveApp,
-    toolbar::FileAction,
-    ui_kit::Item,
+    ui_kit::{
+        Item,
+        present::{
+            self,
+            ui_intent::{ActionRef, Availability, Node, NodeKind, UiAction},
+        },
+    },
     window_chrome::native_menu::{self, MenuBar},
 };
 
-/// The Open Recent submenu, refilled when the recent designs change.
 const RECENT: &str = "menu.file.recent";
-const OPEN_RECENT: &str = "ui.file.open_recent";
-/// Recent designs listed.
-#[cfg(target_os = "macos")]
-const RECENT_COUNT: usize = 32;
-
-/// File > Insert entries.
-const INSERTS: [(&str, FileAction); 3] = [
-    ("Insert STEP\u{2026}", FileAction::Command("file.insert_step")),
-    ("Insert Mesh\u{2026}", FileAction::Command("file.insert_mesh")),
-    ("Insert Design", FileAction::Command("component.insert_design")),
-];
-
-/// File > Export entries.
-const EXPORTS: [(&str, FileAction); 9] = [
-    ("Export STL\u{2026}", FileAction::ExportMesh("stl")),
-    ("Export 3MF\u{2026}", FileAction::ExportMesh("3mf")),
-    ("Export STEP\u{2026}", FileAction::Export("step")),
-    ("Export Current View as DXF\u{2026}", FileAction::Command("file.export_view_dxf")),
-    ("Export OBJ\u{2026}", FileAction::Export("obj")),
-    ("Export URDF\u{2026}", FileAction::Export("urdf")),
-    ("Export MJCF\u{2026}", FileAction::Export("mjcf")),
-    ("Export SDF Model\u{2026}", FileAction::Export("sdf")),
-    ("Export Design as JSON\u{2026}", FileAction::Export("json")),
-];
-
-const DESIGN_PROPERTIES: FileAction = FileAction::Command("document.metadata");
-
-/// The other actions with a fixed id (all but Open Recent), to map an id back to its action.
-const FIXED: &[FileAction] = &[
-    FileAction::Settings,
-    FileAction::Shortcuts,
-    FileAction::Quit,
-    FileAction::New,
-    FileAction::NewDrawing,
-    FileAction::NewPart,
-    FileAction::NewAssembly,
-    FileAction::NewDrawingFile,
-    FileAction::Open,
-    FileAction::ClearRecent,
-    FileAction::Save,
-    FileAction::SaveAs,
-    FileAction::SaveAll,
-    FileAction::Revert,
-    FileAction::SaveJson,
-    FileAction::VerifySignature,
-    DESIGN_PROPERTIES,
-    FileAction::Undo,
-    FileAction::Redo,
-    FileAction::AgentChat,
-];
-
-/// The Help menu's entries: the control channel's `ui.help {item}`.
-const HELP_ID: &str = "ui.help";
-/// The Help menu's items (`help::run`), top to bottom.
-const HELP: [&str; 7] = ["docs", "updates", "shortcuts", "messages", "report", "crashes", "install_cli"];
-
-fn help_label<'a>(app: &'a SolveApp, item: &str) -> &'a str {
-    match item {
-        "docs" => app.tr_label("Documentation"),
-        "updates" => solidcraft_ui_egui::tr!(app, "update.check_for_updates"),
-        "shortcuts" => app.tr_label("Keyboard Shortcuts"),
-        "messages" => app.tr_label("Messages\u{2026}"),
-        "report" => app.tr_label("Report an Issue\u{2026}"),
-        "crashes" => app.tr_label("Crash Reports\u{2026}"),
-        _ => app.tr_label("Install solidcraft-cli command"),
-    }
-}
-
-/// What a menu entry runs.
-#[derive(Debug, PartialEq)]
-enum Entry {
-    File(FileAction),
-    Help(&'static str),
-}
-
-/// The entry's id and parameters for `action`.
-fn id_of(action: &FileAction) -> (String, Option<Value>) {
-    let fixed = |id: &str| (id.to_string(), None);
-    match action {
-        FileAction::Settings => ("ui.prefs".into(), Some(json!({ "open": "General" }))),
-        FileAction::Shortcuts => ("ui.prefs".into(), Some(json!({ "open": "Shortcuts" }))),
-        FileAction::Quit => fixed("app.quit"),
-        FileAction::New => fixed("ui.file.new"),
-        FileAction::NewDrawing => fixed("ui.file.new_drawing"),
-        FileAction::NewPart => fixed("ui.file.new_part"),
-        FileAction::NewAssembly => fixed("ui.file.new_assembly"),
-        FileAction::NewDrawingFile => fixed("ui.file.new_drawing_file"),
-        FileAction::Open => fixed("ui.file.open"),
-        FileAction::OpenRecent(path) => (OPEN_RECENT.into(), Some(json!({ "path": path }))),
-        FileAction::ClearRecent => fixed("ui.file.clear_recent"),
-        FileAction::Save => fixed("ui.file.save"),
-        FileAction::SaveAs => fixed("ui.file.save_as"),
-        FileAction::SaveAll => fixed("ui.file.save_all"),
-        FileAction::Revert => fixed("ui.file.revert"),
-        FileAction::SaveJson => fixed("ui.file.save_json"),
-        FileAction::VerifySignature => fixed("file.verify"),
-        FileAction::Export(format) => ("ui.file.export".into(), Some(json!({ "format": format }))),
-        FileAction::ExportMesh(format) => ("ui.file.export_mesh".into(), Some(json!({ "format": format }))),
-        FileAction::Command(command) => fixed(command),
-        FileAction::Undo => fixed("edit.undo"),
-        FileAction::Redo => fixed("edit.redo"),
-        FileAction::AgentChat => ("ui.agent_chat".into(), Some(json!({ "toggle": true }))),
-    }
-}
-
-/// The entry with `id` and `params`, `None` for one this menu doesn't have.
-fn entry_of(id: &str, params: Option<&Value>) -> Option<Entry> {
-    if id == OPEN_RECENT {
-        return params.and_then(|p| p.get("path")).and_then(Value::as_str).map(|path| Entry::File(FileAction::OpenRecent(path.to_string())));
-    }
-    if id == HELP_ID {
-        let item = params.and_then(|p| p.get("item")).and_then(Value::as_str);
-        return HELP.into_iter().find(|h| Some(*h) == item).map(Entry::Help);
-    }
-    let wanted = (id.to_string(), params.cloned());
-    FIXED.iter().cloned().chain(INSERTS.map(|(_, a)| a)).chain(EXPORTS.map(|(_, a)| a)).find(|a| id_of(a) == wanted).map(Entry::File)
-}
-
-/// The entries with a key, as menu accelerators.
-const SHORTCUTS: [(FileAction, &str); 8] = [
-    (FileAction::Settings, "Cmd+,"),
-    (FileAction::Quit, "Cmd+Q"),
-    (FileAction::New, "Cmd+N"),
-    (FileAction::Open, "Cmd+O"),
-    (FileAction::Save, "Cmd+S"),
-    (FileAction::SaveAs, "Cmd+Shift+S"),
-    (FileAction::Undo, "Cmd+Z"),
-    (FileAction::Redo, "Cmd+Shift+Z"),
-];
-
-fn item(label: &str, action: &FileAction) -> Item {
-    let (id, params) = id_of(action);
-    let shortcut = SHORTCUTS.iter().find(|(a, _)| a == action).map_or("", |(_, k)| *k);
-    let mut item = Item::action(&id, label, "").key(shortcut);
-    item.params = params;
-    item
-}
 
 fn submenu(id: &str, label: &str, children: Vec<Item>) -> Item {
-    let mut menu = Item::action(id, label, "");
-    menu.children = children;
-    menu
+    Item { children, ..Item::action(id, label, "") }
 }
 
-fn recent_items(app: &SolveApp, paths: &[String]) -> Vec<Item> {
-    let mut items: Vec<Item> = paths.iter().map(|path| item(path, &FileAction::OpenRecent(path.clone()))).collect();
-    items.push(Item::sep());
-    items.push(item(solidcraft_ui_egui::tr!(app, "ui.clear_recent"), &FileAction::ClearRecent));
-    items
+fn leaf(node: &Node, bindings: &solidcraft_ui_egui::MenuBindings) -> Option<Item> {
+    let NodeKind::Action(a) = &node.kind else { return None };
+    let (id, params) = match &a.action {
+        ActionRef::Command { id, params } => (id.clone(), params.clone()),
+        ActionRef::Ui(UiAction::ShowHelp { topic }) => ("ui.help".into(), Some(json!({"item":topic}))),
+        _ => return None,
+    };
+    let mut item =
+        Item::action(&id, &present::resolve(&a.label), "").alias(&format!("intent:{}", node.id)).on_if(a.availability == Availability::Enabled);
+    item.params = params;
+    if let Some(chord) = bindings.standard_chord(node.id.as_str()) {
+        item.shortcut = solidcraft_ui_egui::ui_kit::chord_label_for_platform(chord, true);
+    }
+    item.checked = a.checked;
+    Some(item)
 }
 
-fn menu_bar(app: &SolveApp, recent: &[String]) -> MenuBar {
-    let more = |key: &str| format!("{}\u{2026}", app.tr_by_id(key));
-    let mut file = vec![item(solidcraft_ui_egui::tr!(app, "ui.new_design"), &FileAction::New)];
-    file.push(item(solidcraft_ui_egui::tr!(app, "ui.new_drawing"), &FileAction::NewDrawing));
-    file.push(item(solidcraft_ui_egui::tr!(app, "ui.new_part"), &FileAction::NewPart));
-    file.push(item(solidcraft_ui_egui::tr!(app, "ui.new_assembly"), &FileAction::NewAssembly));
-    file.push(item(&format!("{}\u{2026}", solidcraft_ui_egui::tr!(app, "ui.new_drawing_file")), &FileAction::NewDrawingFile));
-    file.extend([
-        item(&more("ui.open"), &FileAction::Open),
-        submenu(RECENT, solidcraft_ui_egui::tr!(app, "ui.open_recent"), recent_items(app, recent)),
-        Item::sep(),
-    ]);
-    file.extend(INSERTS.iter().map(|(label, action)| item(app.tr_label(label), action)));
-    file.extend([
-        Item::sep(),
-        item(solidcraft_ui_egui::tr!(app, "ui.save"), &FileAction::Save),
-        item(&more("ui.save_as"), &FileAction::SaveAs),
-        item(solidcraft_ui_egui::tr!(app, "cmd.file.save_all"), &FileAction::SaveAll),
-        item(solidcraft_ui_egui::tr!(app, "ui.revert_to_saved"), &FileAction::Revert),
-        item(app.tr_label("Save As JSON\u{2026}"), &FileAction::SaveJson),
-        item(solidcraft_ui_egui::tr!(app, "cmd.file.verify"), &FileAction::VerifySignature),
-        Item::sep(),
-    ]);
-    file.extend(EXPORTS.iter().map(|(label, action)| item(app.tr_label(label), action)));
-    file.extend([Item::sep(), item(app.tr_label("Design Properties"), &DESIGN_PROPERTIES)]);
-    let edit =
-        vec![item(solidcraft_ui_egui::tr!(app, "ui.undo"), &FileAction::Undo), item(solidcraft_ui_egui::tr!(app, "ui.redo"), &FileAction::Redo)];
-    let window = vec![item(app.tr_label("Agent Chat"), &FileAction::AgentChat)];
-    // The Mac App Store build has no Check for Updates (`update::STORE_BUILD`).
-    let help = HELP
-        .iter()
-        .filter(|h| **h != "updates" || !solidcraft_ui_egui::update::STORE_BUILD)
-        .map(|h| Item::action(HELP_ID, help_label(app, h), "").with(json!({ "item": h })))
-        .collect();
-    MenuBar {
-        title: "SolidCraft".into(),
-        version: env!("CARGO_PKG_VERSION").into(),
-        app: vec![item(&more("ui.preferences"), &FileAction::Settings), item(&more("ui.keyboard_shortcuts"), &FileAction::Shortcuts)],
-        quit: item(&format!("{} SolidCraft", solidcraft_ui_egui::tr!(app, "ui.quit")), &FileAction::Quit),
-        menus: vec![
-            submenu("menu.file", solidcraft_ui_egui::tr!(app, "ui.file"), file),
-            submenu("menu.edit", app.tr_label("Edit"), edit),
-            submenu(native_menu::WINDOW, "Window", window),
-            submenu("menu.help", solidcraft_ui_egui::tr!(app, "ui.help"), help),
-        ],
+#[derive(Default)]
+struct Placement {
+    app: Vec<Item>,
+    quit: Item,
+    file: Vec<(u8, Item)>,
+}
+
+impl Placement {
+    fn file(&mut self, app: &SolveApp, node: &Node, bindings: &solidcraft_ui_egui::MenuBindings) {
+        if node.id.as_str().contains("/plugins/") {
+            return;
+        }
+        let row = node.id.as_str().rsplit('/').next().unwrap_or_default();
+        if let NodeKind::Menu { children, label, .. } = &node.kind {
+            if row == "file.open_recent" {
+                let items = children
+                    .iter()
+                    .filter_map(|n| {
+                        if matches!(n.kind, NodeKind::Separator) {
+                            return Some(Item::sep());
+                        }
+                        if n.id.as_str().ends_with("/clear_recent") {
+                            return None;
+                        }
+                        let mut item = leaf(n, bindings)?;
+                        if let Some(path) = item.params.as_ref().and_then(|p| p["path"].as_str()) {
+                            item.label = path.to_owned();
+                        }
+                        Some(item)
+                    })
+                    .collect();
+                self.file.push((0, submenu(RECENT, &present::resolve(label), items)));
+            } else {
+                for child in children {
+                    self.file(app, child, bindings);
+                }
+            }
+            return;
+        }
+        let Some(mut item) = leaf(node, bindings) else { return };
+        // These are positions in the system menu, including the long, flat format labels.
+        let position = match row {
+            "settings" | "shortcuts" => {
+                self.app.push(item);
+                return;
+            }
+            "quit" => {
+                item.label.push_str(" SolidCraft");
+                self.quit = item;
+                return;
+            }
+            "new" | "new_drawing" | "new_part" | "new_assembly" | "new_drawing_file" | "open" => 0,
+            "file.insert_step" | "file.insert_mesh" | "component.insert_design" | "file.export_view_dxf" | "document.metadata" => {
+                let Some(command) = solidcraft_engine::find_command(row) else { return };
+                let title = if matches!(row, "component.insert_design" | "document.metadata") {
+                    command.label.into()
+                } else {
+                    format!("{}…", command.label)
+                };
+                item.label = app.tr_label(&title).into();
+                match row {
+                    "file.insert_step" => 1,
+                    "file.insert_mesh" => 2,
+                    "component.insert_design" => 3,
+                    "file.export_view_dxf" => 8,
+                    _ => 14,
+                }
+            }
+            "save" | "save_as" | "save_all" | "revert" | "ui.file.save_json" | "file.verify" => 4,
+            // AppKit places the individual export formats in one flat section.
+            "ui.file.export" | "ui.file.export_mesh" => match item.params.as_ref().and_then(|p| p["format"].as_str()) {
+                Some("stl") => 5,
+                Some("3mf") => 6,
+                Some("step") => 7,
+                Some("obj") => 9,
+                Some("urdf") => 10,
+                Some("mjcf") => 11,
+                Some("sdf") => 12,
+                Some("json") => 13,
+                _ => return,
+            },
+            _ => return,
+        };
+        self.file.push((position, item));
+    }
+
+    fn file_items(&mut self) -> Vec<Item> {
+        self.file.sort_by_key(|(position, _)| *position);
+        let mut items = Vec::new();
+        let mut last = None;
+        for (position, item) in self.file.drain(..) {
+            let group = match position {
+                0 => 0,
+                1..=3 => 1,
+                4 => 2,
+                5..=13 => 3,
+                _ => 4,
+            };
+            if last.is_some_and(|g| g != group) {
+                items.push(Item::sep());
+            }
+            last = Some(group);
+            items.push(item);
+        }
+        items
     }
 }
 
-/// The menu bar, owned and updated on eframe's main thread.
+#[cfg(test)]
+fn menu_bar(app: &SolveApp, recent: &[String]) -> MenuBar {
+    build(app, recent).0
+}
+
+fn build(app: &SolveApp, recent: &[String]) -> (MenuBar, solidcraft_ui_egui::MenuBindings) {
+    let _language = solidcraft_ui_text::scope(&app.preferences.language);
+    let mut placement = Placement::default();
+    let mut menus = Vec::new();
+    let (root, bindings) = app.native_menu_description(recent).unzip();
+    let bindings = bindings.unwrap_or_default();
+    if let Some(Node { kind: NodeKind::Group { children, .. }, .. }) = &root {
+        for node in children {
+            let NodeKind::Menu { children, label, .. } = &node.kind else { continue };
+            let Some(name) = node.id.as_str().strip_prefix("app_menu/") else { continue };
+            let rows = if name == "file" {
+                placement.file(app, node, &bindings);
+                placement.file_items()
+            } else {
+                children
+                    .iter()
+                    .filter_map(|n| {
+                        let item = leaf(n, &bindings)?;
+                        if name == "help"
+                            && (item.id != "ui.help"
+                                || !item.params.as_ref().and_then(|p| p["item"].as_str()).is_some_and(|id| {
+                                    matches!(id, "docs" | "updates" | "shortcuts" | "messages" | "report" | "crashes" | "install_cli")
+                                }))
+                        {
+                            return None;
+                        }
+                        Some(item)
+                    })
+                    .collect()
+            };
+            let label = if name == "window" { "Window".into() } else { present::resolve(label) };
+            menus.push(submenu(&format!("menu.{name}"), &label, rows));
+        }
+    }
+    (MenuBar { title: "SolidCraft".into(), version: env!("CARGO_PKG_VERSION").into(), app: placement.app, quit: placement.quit, menus }, bindings)
+}
+
+fn find<'a>(items: &'a [Item], id: &str, params: Option<&Value>) -> Option<&'a Item> {
+    items.iter().find_map(|i| if i.id == id && i.params.as_ref() == params { Some(i) } else { find(&i.children, id, params) })
+}
+
+fn entry<'a>(bar: &'a MenuBar, id: &str, params: Option<&Value>) -> Option<&'a Item> {
+    find(&bar.app, id, params).or_else(|| find(std::slice::from_ref(&bar.quit), id, params)).or_else(|| find(&bar.menus, id, params))
+}
+
 #[cfg(target_os = "macos")]
 pub struct NativeMenu {
     menu: native_menu::NativeMenu,
+    bar: MenuBar,
     recent_paths: Vec<String>,
+    bindings: solidcraft_ui_egui::MenuBindings,
 }
 
 #[cfg(target_os = "macos")]
 impl NativeMenu {
     pub fn new(app: &SolveApp, ctx: &egui::Context) -> Result<Self, String> {
-        let recent_paths: Vec<String> = app.home.recent.iter().take(RECENT_COUNT).cloned().collect();
-        // The system's About and Hide entries are labelled here, outside any frame's language.
+        let recent_paths = app.home.recent.iter().take(32).cloned().collect::<Vec<_>>();
         let _language = solidcraft_ui_text::scope(&app.preferences.language);
-        let menu = native_menu::NativeMenu::new(&menu_bar(app, &recent_paths), ctx)?;
-        let native = Self { menu, recent_paths };
+        let (bar, bindings) = build(app, &recent_paths);
+        let menu = native_menu::NativeMenu::new(&bar, ctx)?;
+        let native = Self { menu, bar, recent_paths, bindings };
         native.update(app, ctx);
         Ok(native)
     }
 
+    fn focused_editor(app: &SolveApp, ctx: &egui::Context) -> bool {
+        ctx.egui_wants_keyboard_input() && !app.file_picker_busy() && !app.file_load_holds()
+    }
+
     pub fn raw_input_hook(&mut self, app: &mut SolveApp, ctx: &egui::Context, raw: &mut egui::RawInput) {
         for (id, params) in self.menu.events() {
-            match entry_of(&id, params.as_ref()) {
-                Some(Entry::Help(item)) => solidcraft_ui_egui::help::run(app, ctx, item),
-                // A focused text field takes its own Undo and Redo.
-                Some(Entry::File(action @ (FileAction::Undo | FileAction::Redo))) if ctx.egui_wants_keyboard_input() => {
-                    raw.events.push(egui::Event::Key {
-                        key: egui::Key::Z,
-                        physical_key: None,
-                        pressed: true,
-                        repeat: false,
-                        modifiers: egui::Modifiers { command: true, mac_cmd: true, shift: matches!(action, FileAction::Redo), ..Default::default() },
-                    });
-                }
-                Some(Entry::File(action)) => action.run(app),
-                None => log::warn!("native menu: no entry `{id}`"),
+            if matches!(id.as_str(), "edit.undo" | "edit.redo") && Self::focused_editor(app, ctx) {
+                raw.events.push(egui::Event::Key {
+                    key: egui::Key::Z,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers { command: true, mac_cmd: true, shift: id == "edit.redo", ..Default::default() },
+                });
+            } else if let Some(item) = entry(&self.bar, &id, params.as_ref()) {
+                let mut picked = item.clone();
+                picked.enabled = self.enabled(app, item);
+                app.activate_menu_item(ctx, &picked);
             }
         }
     }
 
+    fn enabled(&self, app: &SolveApp, item: &Item) -> bool {
+        item.aliases.iter().find_map(|s| s.strip_prefix("intent:")).is_some_and(|node| self.bindings.enabled(app, node))
+    }
+
     fn update(&self, app: &SolveApp, ctx: &egui::Context) {
-        let focus = ctx.egui_wants_keyboard_input();
-        self.menu.update(|id, params| match entry_of(id, params) {
-            Some(Entry::File(action)) => action.menu_enabled(app, focus),
-            Some(Entry::Help(item)) => solidcraft_ui_egui::help::available(app, item),
-            None => false,
+        let focus = Self::focused_editor(app, ctx);
+        self.menu.update(|id, params| {
+            entry(&self.bar, id, params).is_some_and(|i| self.enabled(app, i)) || focus && matches!(id, "edit.undo" | "edit.redo")
         });
     }
 
     pub fn tick(&mut self, app: &mut SolveApp, ctx: &egui::Context) {
-        if !self.recent_paths.iter().eq(app.home.recent.iter().take(RECENT_COUNT)) {
-            self.recent_paths = app.home.recent.iter().take(RECENT_COUNT).cloned().collect();
-            if let Err(error) = self.menu.replace(RECENT, &recent_items(app, &self.recent_paths)) {
+        let changed = !self.recent_paths.iter().eq(app.home.recent.iter().take(32));
+        if changed {
+            self.recent_paths = app.home.recent.iter().take(32).cloned().collect();
+            (self.bar, self.bindings) = build(app, &self.recent_paths);
+            if let Some(recent) = find(&self.bar.menus, RECENT, None)
+                && let Err(error) = self.menu.replace(RECENT, &recent.children)
+            {
                 app.set_status(format!("Recent designs menu: {error}"), true);
             }
         }
@@ -284,12 +264,97 @@ impl NativeMenu {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use solidcraft_ui_egui::toolbar::FileAction;
+    const OPEN_RECENT: &str = "ui.file.open_recent";
+    thread_local! {
+        static LEGACY_BAR:MenuBar=menu_bar(&SolveApp::new(Default::default(),Default::default()),&["/work/a.solidcraft".into()]);
+    }
+    fn id_of(action: &FileAction) -> (String, Option<Value>) {
+        let (id, params) = action.menu_command();
+        (id.to_owned(), params)
+    }
+    fn item(_label: &str, action: &FileAction) -> Item {
+        let (id, params) = id_of(action);
+        LEGACY_BAR.with(|bar| entry(bar, &id, params.as_ref()).cloned().expect("native menu item"))
+    }
+    /// The Help menu's entries: the control channel's `ui.help {item}`.
+    const HELP_ID: &str = "ui.help";
+    /// The Help menu's items (`help::run`), top to bottom.
+    const HELP: [&str; 7] = ["docs", "updates", "shortcuts", "messages", "report", "crashes", "install_cli"];
+
+    /// What a menu entry runs.
+    #[derive(Debug, PartialEq)]
+    enum Entry {
+        File(FileAction),
+        Help(&'static str),
+    }
+
+    /// The entries with a key, as menu accelerators.
+    const SHORTCUTS: [(FileAction, &str); 8] = [
+        (FileAction::Settings, "Cmd+,"),
+        (FileAction::Quit, "Cmd+Q"),
+        (FileAction::New, "Cmd+N"),
+        (FileAction::Open, "Cmd+O"),
+        (FileAction::Save, "Cmd+S"),
+        (FileAction::SaveAs, "Cmd+Shift+S"),
+        (FileAction::Undo, "Cmd+Z"),
+        (FileAction::Redo, "Cmd+Shift+Z"),
+    ];
+
+    /// The entry with `id` and `params`, `None` for one this menu doesn't have.
+    fn entry_of(id: &str, params: Option<&Value>) -> Option<Entry> {
+        // Only resolve entries that the actual native placement exposes.
+        if !LEGACY_BAR.with(|bar| entry(bar, id, params).is_some()) {
+            return None;
+        }
+        if id == OPEN_RECENT {
+            return params.and_then(|p| p.get("path")).and_then(Value::as_str).map(|path| Entry::File(FileAction::OpenRecent(path.to_string())));
+        }
+        if id == HELP_ID {
+            let item = params.and_then(|p| p.get("item")).and_then(Value::as_str);
+            return HELP.into_iter().find(|h| Some(*h) == item).map(Entry::Help);
+        }
+        let wanted = (id.to_string(), params.cloned());
+        actions().into_iter().find(|a| id_of(a) == wanted).map(Entry::File)
+    }
 
     /// Every action the menu offers, Open Recent with a path.
     fn actions() -> Vec<FileAction> {
-        let mut all: Vec<FileAction> = FIXED.iter().cloned().chain(INSERTS.map(|(_, a)| a)).chain(EXPORTS.map(|(_, a)| a)).collect();
-        all.push(FileAction::OpenRecent("/work/a.solidcraft".into()));
-        all
+        vec![
+            FileAction::Settings,
+            FileAction::Shortcuts,
+            FileAction::Quit,
+            FileAction::New,
+            FileAction::NewDrawing,
+            FileAction::NewPart,
+            FileAction::NewAssembly,
+            FileAction::NewDrawingFile,
+            FileAction::Open,
+            FileAction::ClearRecent,
+            FileAction::Save,
+            FileAction::SaveAs,
+            FileAction::SaveAll,
+            FileAction::Revert,
+            FileAction::SaveJson,
+            FileAction::VerifySignature,
+            FileAction::Command("document.metadata"),
+            FileAction::Undo,
+            FileAction::Redo,
+            FileAction::AgentChat,
+            FileAction::Command("file.insert_step"),
+            FileAction::Command("file.insert_mesh"),
+            FileAction::Command("component.insert_design"),
+            FileAction::ExportMesh("stl"),
+            FileAction::ExportMesh("3mf"),
+            FileAction::Export("step"),
+            FileAction::Command("file.export_view_dxf"),
+            FileAction::Export("obj"),
+            FileAction::Export("urdf"),
+            FileAction::Export("mjcf"),
+            FileAction::Export("sdf"),
+            FileAction::Export("json"),
+            FileAction::OpenRecent("/work/a.solidcraft".into()),
+        ]
     }
 
     #[test]
@@ -380,6 +445,72 @@ mod tests {
             assert!(entry_of(&item.id, item.params.as_ref()).is_some(), "`{}` {:?} runs nothing", item.id, item.params);
         }
         assert!(bar.menus.iter().all(|m| m.id.starts_with("menu.")), "menu ids are never actions");
+    }
+
+    #[test]
+    fn native_menu_places_described_nodes_with_their_labels_and_availability() {
+        fn gather<'a>(node: &'a Node, nodes: &mut std::collections::BTreeMap<String, &'a Node>) {
+            nodes.insert(format!("intent:{}", node.id), node);
+            if let NodeKind::Group { children, .. } | NodeKind::Menu { children, .. } = &node.kind {
+                for n in children {
+                    gather(n, nodes);
+                }
+            }
+        }
+        fn check(app: &SolveApp, rows: &[Item], nodes: &std::collections::BTreeMap<String, &Node>, paths: &mut Vec<String>) {
+            for item in rows {
+                if item.is_sep() {
+                    continue;
+                }
+                if !item.children.is_empty() {
+                    check(app, &item.children, nodes, paths);
+                    continue;
+                }
+                let target = item.aliases.iter().find_map(|a| nodes.get(a)).expect("native item targets a described node");
+                let NodeKind::Action(a) = &target.kind else { panic!("native item targets a non-action") };
+                assert_eq!(item.enabled, a.availability == Availability::Enabled, "{}", target.id);
+                let label = match item.id.as_str() {
+                    "ui.file.open_recent" => item.params.as_ref().unwrap()["path"].as_str().unwrap().into(),
+                    "app.quit" => format!("{} SolidCraft", present::resolve(&a.label)),
+                    "file.insert_mesh" => app.tr_label("Insert Mesh…").into(),
+                    "file.insert_step" => app.tr_label("Insert STEP…").into(),
+                    "file.export_view_dxf" => app.tr_label("Export Current View as DXF…").into(),
+                    "component.insert_design" => app.tr_label("Insert Design").into(),
+                    "document.metadata" => app.tr_label("Design Properties").into(),
+                    _ => present::resolve(&a.label),
+                };
+                assert_eq!(item.label, label, "{}", target.id);
+                assert!(!paths.contains(&target.id.to_string()));
+                paths.push(target.id.to_string());
+            }
+        }
+        let mut h = solidcraft_ui_egui::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length":2,"width":3,"height":4})).unwrap();
+        // AppKit keeps its original bindings while the document and its availability change.
+        let (_, bindings) = h.app.native_menu_description(&["/work/design.sc".into()]).unwrap();
+        for state in ["home", "design", "drawing"] {
+            h.app.home.open = state == "home";
+            if state == "drawing" {
+                FileAction::NewDrawing.run(&mut h.app);
+                assert!(h.app.session.open_drawing.is_some());
+            }
+            for recent in [vec![], vec!["/work/design.sc".to_owned()]] {
+                h.app.home.recent = recent;
+                let (description, _) = h.app.native_menu_description(&h.app.home.recent).unwrap();
+                let mut nodes = Default::default();
+                gather(&description, &mut nodes);
+                let bar = menu_bar(&h.app, &h.app.home.recent);
+                let mut paths = Vec::new();
+                check(&h.app, &bar.app, &nodes, &mut paths);
+                check(&h.app, std::slice::from_ref(&bar.quit), &nodes, &mut paths);
+                check(&h.app, &bar.menus, &nodes, &mut paths);
+                for path in &paths {
+                    let NodeKind::Action(a) = &nodes[&format!("intent:{path}")].kind else { panic!("expected a menu action") };
+                    assert_eq!(bindings.enabled(&h.app, path), a.availability == Availability::Enabled, "{path}");
+                }
+                assert_eq!(paths.len(), 39 + h.app.home.recent.len() - usize::from(solidcraft_ui_egui::update::STORE_BUILD));
+            }
+        }
     }
 
     /// The entries whose ids are control actions do over the control channel what they do in
