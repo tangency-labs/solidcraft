@@ -13,7 +13,7 @@ use solidcraft_doc::Mat;
 use solidcraft_doc::drawing::thread_lines::ThreadStroke;
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::paper::line::{LineGroup, LineKind};
-use solidcraft_geom::paper::{Dashes, Grid, Group, Item, MAX_RECORDS, ObjectKind};
+use solidcraft_geom::paper::{Dashes, Grid, Group, Item, MAX_COORDINATE_MM, MAX_RECORDS, MAX_SIDE_MM, ObjectKind};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::section::CurveAccuracy;
 use solidcraft_geom::{Aabb2, EPS, Similarity2};
@@ -34,6 +34,17 @@ pub const CHORD_RANGE: std::ops::RangeInclusive<f64> = 0.001..=1.0;
 /// The finest chord the mesh is asked for, in model millimetres: the view DXF's floor. There is no
 /// coarsest, so a small-scale view (below 1:100) keeps its chord on paper.
 pub const MIN_MODEL_CHORD_MM: f64 = 0.0001;
+/// Largest coordinate and radius a view-local paper arc may have so it still passes
+/// [`solidcraft_geom::paper::check_path`] once placed anywhere on a sheet (`±MAX_SIDE_MM`).
+const MAX_VIEW_ARC_MM: f64 = MAX_COORDINATE_MM - MAX_SIDE_MM;
+
+/// Whether `seg` is a circular arc whose centre and radius fit inside the paper scene's coordinate
+/// bound at every valid sheet placement (non-arc segments always return true). An arc past this
+/// (such as a shallow ellipse from an off-axis section cut, or a large-radius arc magnified in a
+/// detail view) is drawn as chords instead (#34580).
+pub(crate) fn paper_arc_fits(seg: &Seg2) -> bool {
+    !matches!(seg, Seg2::Arc { .. }) || seg.check(MAX_VIEW_ARC_MM).is_ok()
+}
 
 /// One source's lines in a view: a placed body's edge or silhouette.
 #[derive(Clone, Debug, PartialEq)]
@@ -311,10 +322,12 @@ fn meshed(
         let only = runs.len() == 1;
         let piece = |(is_hidden, points): &(bool, Vec<Vec2>)| {
             let visibility = if *is_hidden { Visibility::Hidden } else { Visibility::Visible };
-            match arc.and_then(|a| on_arc(a, points, only, near, join)) {
-                Some((part, whole)) => {
-                    Piece { visibility, path: vec![frame.seg_to_paper(&part)], accuracy: if whole { CurveAccuracy::Analytic } else { sampled } }
-                }
+            match arc
+                .and_then(|a| on_arc(a, points, only, near, join))
+                .map(|(part, whole)| (frame.seg_to_paper(&part), whole))
+                .filter(|(seg, _)| paper_arc_fits(seg))
+            {
+                Some((seg, whole)) => Piece { visibility, path: vec![seg], accuracy: if whole { CurveAccuracy::Analytic } else { sampled } },
                 None => Piece {
                     visibility,
                     path: points.windows(2).filter_map(|w| Some(frame.seg_to_paper(&Seg2::Line { a: *w.first()?, b: *w.get(1)? }))).collect(),
@@ -790,6 +803,21 @@ mod tests {
         assert!(matches!(chord, Some(Seg2::Line { .. })), "{chord:?}");
         let scene = solidcraft_geom::paper::Scene::new(Vec2::new(420.0, 297.0), vec![group]);
         assert!(scene.validate().is_ok());
+    }
+
+    #[test]
+    fn paper_arc_fits_rejects_arcs_past_sheet_coordinate_limit() {
+        let ok = Seg2::Arc { center: Vec2::new(-MAX_VIEW_ARC_MM, 0.0), radius: MAX_VIEW_ARC_MM, start: 0.0, sweep: 1e-4 };
+        assert!(paper_arc_fits(&ok));
+        // Still valid after moving to the farthest allowed sheet placement.
+        let placed = ok.mapped(|p| p + Vec2::new(-MAX_SIDE_MM, MAX_SIDE_MM), solidcraft_geom::ArcMap::turn(0.0, false));
+        assert!(solidcraft_geom::paper::check_path(&[placed], false).is_ok());
+
+        let too_big = Seg2::Arc { center: Vec2::new(-200_000.0, 0.0), radius: 200_000.0, start: 0.0, sweep: 1e-4 };
+        assert!(!paper_arc_fits(&too_big));
+        let off_edge = Seg2::Arc { center: Vec2::new(-(MAX_VIEW_ARC_MM + 1.0), 0.0), radius: 100.0, start: 0.0, sweep: 0.5 };
+        assert!(!paper_arc_fits(&off_edge));
+        assert!(paper_arc_fits(&Seg2::Line { a: Vec2::ZERO, b: Vec2::new(10.0, 0.0) }));
     }
 
     /// Reference lines come first, whatever order the lines are in, so the model's paint over them,
