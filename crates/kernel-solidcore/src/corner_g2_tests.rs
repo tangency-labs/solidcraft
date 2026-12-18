@@ -461,7 +461,10 @@ fn curvature_rounds_set_back_further_stay_g2_and_inside_the_box() {
         let volume = measure(&g2).unwrap().volume;
         let cube = s.det_powi(3);
         let outside = 60.0 * 40.0 * 20.0 - cube - area * (120.0 - 3.0 * s);
-        eprintln!("curvature corner set back {s}: control net past the box by {past:?}, jump clear of the corners {clear:.3e} ({n} stations), volume {volume:.4} in [{outside:.4}, {:.4}]", outside + cube);
+        eprintln!(
+            "curvature corner set back {s}: control net past the box by {past:?}, jump clear of the corners {clear:.3e} ({n} stations), volume {volume:.4} in [{outside:.4}, {:.4}]",
+            outside + cube
+        );
         if !(past.is_some_and(|(faces, p)| faces == 6 && p <= 1e-9) && n > 0 && clear <= EXACT_JUMP && volume > outside && volume < outside + cube) {
             wrong.push(format!("set back {s}: past {past:?}, jump {clear:.3e} over {n}, volume {volume}"));
         }
