@@ -5149,6 +5149,27 @@ fn images_on_faces(images: &[LinkedImage]) -> ImagesOnFaces {
 /// The images a linked design has on faces, by their ids in that design.
 type ImagesOnFaces = Vec<(ObjectId, solidcraft_doc::canvas::LinkedCanvasFace)>;
 
+/// The bodies linked Import `feature` makes, for the images on their faces, also while the
+/// feature is suppressed, as a configuration that leaves the part out has it: the model has no
+/// bodies of it then, so the feature is evaluated alone.
+fn bodies_under_images(s: &Session, doc: &Document, feature: u64) -> Option<std::sync::Arc<solidcraft_doc::ModelState>> {
+    if !doc.feature(feature)?.suppressed {
+        return s.model.result(feature).map(|r| r.state.clone());
+    }
+    let mut alone = doc.clone();
+    alone.marker = None;
+    alone.features.retain(|f| f.id == feature);
+    alone.feature_mut(feature)?.suppressed = false;
+    let mut model = solidcraft_doc::Model::default();
+    model.evaluate(&alone);
+    Some(model.state())
+}
+
+/// [`bodies_under_images`] when an image is on one of them, else the model as it is.
+fn bodies_to_rebind(s: &Session, feature: u64) -> Option<std::sync::Arc<solidcraft_doc::ModelState>> {
+    if s.doc.has_canvas_on_linked_face(feature) { bodies_under_images(s, &s.doc, feature) } else { s.model.result(feature).map(|r| r.state.clone()) }
+}
+
 /// Attaches to their faces, in `doc`, the images link `comp` brought that the linked design has
 /// on faces (`on_faces`), once the model has the link's bodies: such an image is part of its
 /// body's look, so it goes when the body does and follows its face. An image already attached
@@ -5160,7 +5181,7 @@ fn attach_design_images(s: &Session, doc: &mut Document, comp: u64, on_faces: &I
     let Some(link) = doc.links.get(&comp) else { return false };
     let feature = link.feature;
     let brought = link.canvases.clone().unwrap_or_default();
-    let state = s.model.state();
+    let Some(state) = bodies_under_images(s, doc, feature) else { return false };
     let (vals, _) = doc.param_values();
     let mut attached = false;
     for (source, face) in on_faces {
@@ -5630,7 +5651,7 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let old = (old_step.clone(), old_records.clone());
         let file = resolve(own.as_deref(), &link.path);
-        let before = s.model.result(link.feature).map(|r| r.state.clone());
+        let before = bodies_to_rebind(s, link.feature);
         if link.importer.is_some() {
             if let Some(error) = importer_file_refusal(s, &file) {
                 if !go_on {
@@ -6203,7 +6224,7 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
         if !rebind_queue.is_empty() {
             let queued: Vec<(usize, u64, std::sync::Arc<solidcraft_doc::ModelState>, std::sync::Arc<solidcraft_doc::ModelState>)> = rebind_queue
                 .into_iter()
-                .filter_map(|(slot, feature, before)| Some((slot, feature, before?, s.model.result(feature).map(|r| r.state.clone())?)))
+                .filter_map(|(slot, feature, before)| Some((slot, feature, before?, bodies_to_rebind(s, feature)?)))
                 .collect();
             let links: Vec<(u64, &solidcraft_doc::ModelState, &solidcraft_doc::ModelState)> =
                 queued.iter().map(|(_, feature, before, after)| (*feature, &**before, &**after)).collect();
@@ -8141,7 +8162,7 @@ fn take_design(
     // The model before the link's bodies are replaced: a joint that stays where it is when the
     // link starts to keep components was found on these bodies ([`tree::sync`]).
     let as_it_was = s.model.state();
-    let bodies_before = s.model.result(link.feature).map(|r| r.state.clone());
+    let bodies_before = bodies_to_rebind(s, link.feature);
     let previous_world_names: std::collections::HashMap<String, Vec<String>> = {
         let names = solidcraft_doc::WorldNames::new(&s.doc, &as_it_was);
         let mut placements_by_component: std::collections::HashMap<u64, Vec<Vec<u64>>> = std::collections::HashMap::new();
@@ -8269,7 +8290,7 @@ fn take_design(
     let (_, kept_metadata) = inherit_metadata(s, comp, &metadata);
     warnings.extend(kept_metadata);
     // An image on a face of the bodies replaced goes on that face of the new ones.
-    if let (Some(before), Some(now)) = (bodies_before, s.model.result(link.feature).map(|r| r.state.clone())) {
+    if let (Some(before), Some(now)) = (bodies_before, bodies_to_rebind(s, link.feature)) {
         warnings.extend(s.doc_mut().rebind_linked_canvases(link.feature, &before, &now));
     }
     s.refresh();

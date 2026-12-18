@@ -292,11 +292,15 @@ impl Document {
         notes
     }
 
+    /// Whether a canvas or decal is attached to a face of the bodies linked Import `feature` makes.
+    pub fn has_canvas_on_linked_face(&self, feature: u64) -> bool {
+        self.canvases.iter().any(|c| plane_face_anchor(&c.plane).is_some_and(|anchor| anchor.target.origin_feature == feature))
+    }
+
     /// [`Document::rebind_linked_faces`] for the canvases and decals alone: what else is on the
     /// linked faces stays as it is.
     pub fn rebind_linked_canvases(&mut self, feature: u64, before: &ModelState, after: &ModelState) -> Vec<String> {
-        let on_link = |c: &crate::canvas::Canvas| plane_face_anchor(&c.plane).is_some_and(|anchor| anchor.target.origin_feature == feature);
-        if !self.canvases.iter().any(on_link) {
+        if !self.has_canvas_on_linked_face(feature) {
             return Vec::new();
         }
         let mut images = self.clone();

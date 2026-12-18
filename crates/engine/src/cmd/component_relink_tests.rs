@@ -481,6 +481,15 @@ fn a_linked_designs_decals_stay_on_their_faces() {
     same(&s, &board, [100.0, 0.0, 0.0], "updated");
     assert!(corners(&s, "By hand").unwrap().iter().all(|p| (p.z - 8.0).abs() < 1e-6), "the decal added here follows its face");
 
+    // Updated while a configuration leaves the board out, they are on its faces when it is back.
+    run(&mut s, "timeline.suppress", json!({"feature": feature, "suppressed": true}));
+    let board = save_board(7.0);
+    run(&mut s, "component.update_links", json!({}));
+    assert!(["Top", "Bottom", "Lifted", "By hand"].iter().all(|name| corners(&s, name).is_none()));
+    run(&mut s, "timeline.suppress", json!({"feature": feature, "suppressed": false}));
+    same(&s, &board, [100.0, 0.0, 0.0], "updated while suppressed");
+    assert!(corners(&s, "By hand").unwrap().iter().all(|p| (p.z - 7.0).abs() < 1e-6), "the decal added here, updated while suppressed");
+
     // Saved and opened again, then moved into another component.
     let assembly = dir.join("assembly.sc");
     run(&mut s, "file.save", json!({"path": assembly}));
@@ -507,8 +516,13 @@ fn a_linked_designs_decals_stay_on_their_faces() {
     for (c, plane) in old.doc_mut().canvases.iter_mut().zip(fixed) {
         c.plane = solidcraft_doc::PlaneRef::Custom { plane };
     }
+    // The link is updated while its feature is suppressed, where the images are seen to stay.
     let board = save_board(6.0);
+    let feature = old.doc.links.values().next().unwrap().feature;
+    run(&mut old, "timeline.suppress", json!({"feature": feature, "suppressed": true}));
     run(&mut old, "component.update_links", json!({}));
+    assert!(corners(&old, "Top").is_none() && corners(&old, "Reference").is_some());
+    run(&mut old, "timeline.suppress", json!({"feature": feature, "suppressed": false}));
     same(&old, &board, [0.0; 3], "attached by Update Links");
     assert!(on_face(&old, "Top") && on_face(&old, "Bottom") && !on_face(&old, "Reference"));
     let _ = std::fs::remove_dir_all(dir);
