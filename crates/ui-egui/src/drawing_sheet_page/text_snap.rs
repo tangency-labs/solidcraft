@@ -37,6 +37,8 @@ impl TextSnap {
     /// Placed dimension `id`'s snaps for a drag pressed at `press`, once it moves `by` the way the
     /// drag has taken it without moving it yet; none for a dimension without any.
     pub(crate) fn ask(app: &mut SolveApp, id: u64, press: Vec2, by: Vec2) -> Option<TextSnap> {
+        #[cfg(test)]
+        asks::count();
         let read = app.run("drawing.dimension.snaps", json!({"dimension": encode(id), "by_mm": [by.x, by.y]})).ok()?;
         TextSnap::of_reply(&read, press)
     }
@@ -154,5 +156,24 @@ mod tests {
         assert_eq!(snap.dashed(), vec![[p(30.0, 15.0), p(70.0, 15.0)], [p(30.0, 2.0), p(30.0, 17.0)], [p(70.0, 17.0), p(70.0, 2.0)]]);
         snap.pointer(Vec2::new(52.0, 14.0), at, true);
         assert!(snap.dashed().is_empty());
+    }
+}
+
+/// Counts the `drawing.dimension.snaps` asks [`TextSnap::ask`] makes on this thread.
+#[cfg(test)]
+pub(super) mod asks {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ASKED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn count() {
+        ASKED.with(|asked| asked.set(asked.get() + 1));
+    }
+
+    /// The asks since the last take.
+    pub(crate) fn take() -> usize {
+        ASKED.with(|asked| asked.replace(0))
     }
 }

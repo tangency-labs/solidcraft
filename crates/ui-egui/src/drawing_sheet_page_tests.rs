@@ -3355,6 +3355,53 @@ fn a_dimension_dragged_across_its_part_snaps_on_its_other_side() {
     let (_, over) = text_of(&mut h, id);
     assert!((line_at(&over) - (top + part_offset)).abs() < 1e-6, "one part offset above the block: {over}");
 }
+/// A dimension's snaps are asked when its drag picks it up, then again only when it crosses what
+/// it measures: frames moving on one side ask nothing, and one crossing asks once. The drag is a
+/// lag fix (#32722), so its snaps must not cost a question per frame.
+#[test]
+fn a_dimension_drag_asks_its_snaps_only_when_it_crosses_its_part() {
+    use super::text_snap::asks;
+    // A block 60 tall, 30 on paper: from y = 165 to 195. Its top edge is measured, above it.
+    let (mut h, _) = block_sheet(60.0);
+    let bottom = 165.0;
+    let id = h.app.session.drawing("drawing.inspect").unwrap().dimensions[0].id;
+    let (from, before) = text_of(&mut h, id);
+    let line = number(&before["layout"]["dimension_lines"][0][0][1]);
+    let at = |p: Vec2| {
+        let [x, y] = on_screen(p.x, p.y);
+        egui::pos2(x, y)
+    };
+    let moved = |h: &mut Harness, p: Vec2| h.frame_with(vec![egui::Event::PointerMoved(at(p))]);
+    moved(&mut h, from);
+    h.frames(2);
+    let press = egui::Event::PointerButton { pos: at(from), button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE };
+    h.frame_with(vec![egui::Event::PointerMoved(at(from)), press]);
+    // Along and up, away from the part: the drag starts past egui's click distance.
+    let above = |k: u32| from + Vec2::new(f64::from(k), 0.5 * f64::from(k));
+    let mut k = 0;
+    while crate::dim_view::preview().is_none() && k < 10 {
+        k += 1;
+        moved(&mut h, above(k));
+    }
+    assert!(crate::dim_view::preview().is_some(), "the dimension drags");
+    assert!(asks::take() <= 1, "asked once at most, to pick it up");
+    for k in k + 1..=k + 20 {
+        moved(&mut h, above(k));
+    }
+    assert_eq!(asks::take(), 0, "twenty frames on one side ask nothing");
+    // In one step to 20 under the part, then twenty frames on further down there.
+    let last = above(k + 20);
+    let under = |j: u32| last + Vec2::new(0.0, bottom - 20.0 - (line + last.y - from.y) - 0.5 * f64::from(j));
+    moved(&mut h, under(0));
+    assert_eq!(asks::take(), 1, "one crossing asks once");
+    for j in 1..=20 {
+        moved(&mut h, under(j));
+    }
+    assert_eq!(asks::take(), 0, "twenty frames on the other side ask nothing");
+    release(&mut h, at(under(20)));
+    let (_, after) = text_of(&mut h, id);
+    assert!(number(&after["layout"]["dimension_lines"][0][0][1]) < bottom, "it went under the part: {after}");
+}
 
 /// A dimension's text let go near the middle of its line is centred there, so it follows the
 /// model; the drag and the centring are one undo step.
