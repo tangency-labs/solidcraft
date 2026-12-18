@@ -182,6 +182,24 @@ pub struct Project {
 pub struct Symmetry {
     pub axis: Option<usize>,
 }
+/// Points to freeze or unfreeze: given points, both ends of the given edges and the corners of
+/// the given logical faces, or with `all` every point.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Freeze {
+    #[serde(default)]
+    pub vertices: Vec<usize>,
+    #[serde(default)]
+    pub edges: Vec<[usize; 2]>,
+    #[serde(default)]
+    pub faces: Vec<usize>,
+    /// True freezes the points, false unfreezes them.
+    #[serde(default = "yes")]
+    pub freeze: bool,
+    /// Every point instead of the given ones; with `freeze: false` this unfreezes all.
+    #[serde(default)]
+    pub all: bool,
+}
 /// Which side of the mirror plane keeps its shape.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -472,6 +490,9 @@ pub struct Reply {
     /// frame.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub symmetry_plane: Option<serde_json::Value>,
+    /// Frozen points: logical point IDs that edits leave where they are.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frozen: Option<Vec<usize>>,
     /// What Make Symmetric did: groups (mirrored pairs), fixed (points on the plane), moved,
     /// largest_move, mismatched, deviation.
     #[serde(skip_serializing_if = "Option::is_none")]
