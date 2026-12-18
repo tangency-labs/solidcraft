@@ -154,7 +154,9 @@ pub enum RadiusRecord {
     /// ([`ChamferKindRecord::Setbacks`]). The leader is the edge itself, extended past its
     /// ends and stored as written; the seeds are the feet's (u, v) on each support.
     Edge,
-    /// The rolling radius is set by the chamfer's equal setbacks at each pair of feet.
+    /// The ball's offsets are set by the chamfer's setbacks at each pair of feet: equal ones
+    /// (one rolling radius) or, since T-7073, two that differ (each support's own offset; a
+    /// reader from before refuses those).
     EqualSetback,
 }
 
@@ -532,11 +534,11 @@ impl ProceduralBlendRecord {
                 if d.order != 0
                     || !matches!(d.chamfer.as_ref().map(|c| (c.size, c.kind)),
                     Some((ChamferSizeRecord::Distances([a, b]), ChamferKindRecord::Offsets))
-                        if a == b && a > 0.0)
+                        if a > 0.0 && b > 0.0)
                 {
                     return Err(refuse(
                         "definition.radius",
-                        "a local wedge needs an equal-setback chamfer",
+                        "a local wedge needs a chamfer of two positive setbacks",
                     ));
                 }
             }
