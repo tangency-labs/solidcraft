@@ -185,7 +185,8 @@ pub(super) fn refused(call: &'static str, e: solidcore_ops::Error, detail: Optio
         | Ops::RoundTooSmall { .. }
         | Ops::LawCornerWhereItCloses { .. }
         | Ops::ChamferAngleTooLarge { .. }
-        | Ops::RoundsCross { .. }) => Error::Refused(e),
+        | Ops::RoundsCross { .. }
+        | Ops::NoRoomBecause { .. }) => Error::Refused(e),
         e => super::call::error(call, e, detail),
     }
 }

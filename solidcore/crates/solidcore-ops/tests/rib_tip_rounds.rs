@@ -131,11 +131,22 @@ fn the_rounds_at_a_rib_tip_build_alike_at_both_ends() {
     }
 }
 
-/// At 4 mm the rib's side face has no room for its two rounds: refused so at both ends.
+/// At 4 mm the rib's side face has no room for its two rounds: refused so at both ends, a rail
+/// leaving the face it rolls on (solidcraft#32866: the kernel's reason, no size that fits).
 #[test]
 fn rounds_too_large_for_a_rib_tip_are_refused_alike_at_both_ends() {
     for side in [-1.0, 1.0] {
         let (_, made) = rounded(side, 4.0);
-        assert_eq!(made.err(), Some(Error::NoRoom), "side {side}");
+        let refused = made.err();
+        assert!(
+            matches!(
+                refused,
+                Some(Error::NoRoomBecause {
+                    why: solidcore_ops::RoomReason::RailLeavesFace,
+                    ..
+                })
+            ),
+            "side {side}: {refused:?}"
+        );
     }
 }

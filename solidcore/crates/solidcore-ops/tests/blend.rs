@@ -3846,9 +3846,16 @@ fn a_variable_round_of_a_closed_edge_whose_law_turns_where_it_closes_is_refused(
     let b = cylinder();
     let e = edge_at(&b, [0.0, -20.0, 60.0]);
     let before = b.to_record().unwrap().0;
-    assert_eq!(
-        fillet_variable_from(&b, e, [20.0, 0.0, 60.0], 1, &middle, &[2.0, 30.0, 2.0]),
-        Err(Error::NoRoom)
+    let refused = fillet_variable_from(&b, e, [20.0, 0.0, 60.0], 1, &middle, &[2.0, 30.0, 2.0]);
+    assert!(
+        matches!(
+            refused,
+            Err(Error::NoRoomBecause {
+                why: solidcore_ops::RoomReason::BallDoesNotFit,
+                ..
+            })
+        ),
+        "{refused:?}"
     );
     assert_eq!(b.to_record().unwrap().0, before);
     // one slope at both ends: built, as before

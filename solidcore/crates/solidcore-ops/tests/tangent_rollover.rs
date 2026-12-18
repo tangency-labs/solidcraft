@@ -3478,7 +3478,13 @@ fn slot_roots_on_both_sides_of_a_hole_s_seam_build_apart_or_are_refused_overlapp
         let result = blend(&b, Blend::Round, &edges, &[r; 4], &[], Corners::Filled);
         if past < 10.0 {
             assert!(
-                matches!(result, Err(Error::NoRoom)),
+                matches!(
+                    result,
+                    Err(Error::NoRoomBecause {
+                        why: RoomReason::BandsOverlap,
+                        ..
+                    })
+                ),
                 "side {past} degrees past the seam: {result:?}"
             );
             continue;
@@ -3516,7 +3522,10 @@ fn slot_roots_rolling_over_one_seam_from_both_sides_are_not_apart() {
             edges.reverse();
         }
         match blend(&b, Blend::Round, &edges, &[0.5; 4], &[], Corners::Filled) {
-            Err(Error::NoRoom) => {}
+            Err(Error::NoRoomBecause {
+                why: RoomReason::BandsOverlap,
+                ..
+            }) => {}
             other => panic!("edges reversed {reversed}: {other:?}"),
         }
     }
@@ -3555,7 +3564,10 @@ fn slot_roots_beside_a_hole_s_seam_have_their_bands_checked() {
             b.volume(1e-9).unwrap()
         });
         match result {
-            Err(Error::NoRoom) if !builds => {}
+            Err(Error::NoRoomBecause {
+                why: RoomReason::BandsOverlap,
+                ..
+            }) if !builds => {}
             Ok(v) if builds => assert!(v.is_finite() && v > 0.0, "slots {slots:?}: volume {v}"),
             other => panic!("slots {slots:?}: {other:?}"),
         }

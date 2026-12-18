@@ -1033,7 +1033,7 @@ fn a_variable_round_is_the_union_of_its_balls() {
     assert!(rel(removed(&[1.0, 3.0], [30.0, 0.0, 10.0]), linear) < 1e-8);
     let steep = [0.0, 0.0, 0.0, 0.0, 0.02, 0.04, 1.0, 1.0, 1.0, 1.0];
     let folds = fillet_variable(&b, TOP_FRONT, TOL, [0.0, 0.0, 10.0], 3, &steep, &[1.0, 1.0, 4.0, 4.0, 4.0, 4.0]).err();
-    assert_eq!(folds, Some(Error::NoRoom));
+    assert!(matches!(folds, Some(Error::Refused(solidcore_ops::Error::NoRoomBecause { why: crate::RoomReason::BallsFold, .. }))), "{folds:?}");
     // A pick that misses is still named first.
     assert_eq!(fillet_variable(&b, [90.0; 3], TOL, [0.0; 3], 1, &[0.0, 0.0, 1.0, 1.0], &[1.0, 3.0]).err(), Some(Error::NoMatch { point: 0 }));
 }
@@ -1342,8 +1342,9 @@ fn a_chamfer_ending_where_its_face_comes_to_a_point_is_refused_with_a_reason() {
     // The ledge's straight rim: the side y = -10 from the corner to the outer parabola, at z = 10.
     let side = [0.5 * (-10.0 + p0[0]), -10.0, 10.0];
     let e = blend(&body, Blend::Chamfer, &[side], &[1.0], TOL, &[], &[], Corners::Filled).map(|_| ()).unwrap_err();
-    // No room, the rail leaving its face (main: Status(1001)); a chamfer's words name no rolling ball.
-    assert_eq!(e, Error::NoRoom);
+    // No room, the rail leaving its face (main: Status(1001)); a chamfer's words name no rolling
+    // ball, nor the kernel's note of it, which speaks of a round's.
+    assert!(matches!(e, Error::Refused(solidcore_ops::Error::NoRoomBecause { why: crate::RoomReason::RailLeavesFace, said: None, .. })), "{e:?}");
     assert!(!e.to_string().contains("ball"), "{e}");
     // The wide part of the ledge takes the chamfer: one face more, 0.5 mm² along ~14 mm of parabola.
     let mid = para(a3, c3, b3, 0.5);

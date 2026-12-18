@@ -188,6 +188,23 @@ mod imp {
         crate::smlib_error(format!("SMLib {what}: {step}"), e)
     }
 
+    /// Where and why a blend has no room, as its refusal says it after "larger than the faces
+    /// beside its edges allow": the edge it was refused on (`at`, a point at its middle), the
+    /// face that limits it (`face`, a point on it) and the reason in words, each where known.
+    fn room_beside(at: Option<[f64; 3]>, face: Option<[f64; 3]>, why: Option<&str>) -> String {
+        let mut beside = match at {
+            Some([x, y, z]) => format!(", at the edge at ({x:.3}, {y:.3}, {z:.3})"),
+            None => String::new(),
+        };
+        if let Some([x, y, z]) = face {
+            beside = format!("{beside}, limited by the face containing ({x:.3}, {y:.3}, {z:.3})");
+        }
+        if let Some(why) = why {
+            beside = format!("{beside}: {why}");
+        }
+        beside
+    }
+
     /// How far a pick may lie from its edge.
     fn pick_tolerance(body: &Body) -> f64 {
         body.size() * 0.05 + 1e-3
@@ -827,22 +844,24 @@ mod imp {
                     ))
                 }
                 SmError::NoRoom => KernelError::TooLarge(format!("the {what} is larger than the faces beside its edges allow")),
+                // #32866: no size fits, but solidcore gives its reason: said as a size's refusal
+                // says it, where and why (in solidcore's own words where it states them), with no
+                // size after it
+                SmError::Refused(solidcore_ops::Error::NoRoomBecause { kind, why, said, at, face, point }) => {
+                    let near = point.map(|[x, y, z]| format!(", at ({x:.3}, {y:.3}, {z:.3})")).unwrap_or_default();
+                    let why = said.unwrap_or_else(|| why.words_for(kind).to_owned());
+                    KernelError::TooLarge(format!(
+                        "the {what} is larger than the faces beside its edges allow{}{near}: {why}",
+                        room_beside(at, face, None)
+                    ))
+                }
                 // Not a size a smaller radius fixes: solidcore builds no swept turn there.
                 SmError::TurnRefused { why, at, .. } => {
                     let at = at.map(|[x, y, z]| format!(" at ({x:.3}, {y:.3}, {z:.3})")).unwrap_or_default();
                     KernelError::Invalid(format!("the {what}'s swept corner{at} is not built: {why}"))
                 }
                 SmError::TooLarge { size, kind, at, face, why, builds, below } => {
-                    let mut beside = match at {
-                        Some([x, y, z]) => format!(", at the edge at ({x:.3}, {y:.3}, {z:.3})"),
-                        None => String::new(),
-                    };
-                    if let Some([x, y, z]) = face {
-                        beside = format!("{beside}, limited by the face containing ({x:.3}, {y:.3}, {z:.3})");
-                    }
-                    if let Some(why) = why {
-                        beside = format!("{beside}: {}", why.words_for(kind));
-                    }
+                    let beside = room_beside(at, face, why.map(|why| why.words_for(kind)));
                     // A refused estimate is only a geometric bound. Keep it out of the fit
                     // wording parsed by the app, which offers named fits as usable sizes.
                     let fits = match kind {
