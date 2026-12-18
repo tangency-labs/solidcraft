@@ -288,6 +288,20 @@ fn closed_meridian_loop(
     if !corners_apart(k, &verts, 10.0 * tol)? {
         return Ok(None);
     }
+    // The caps are built in the meridian plane through the first corner (along `e` and the
+    // axis) and given the body's tolerance, as their edges are: every control point of the
+    // profile (each curve is the segment between its two) must lie on that plane within it, or
+    // a cap's boundary would leave the cap. A section only near the plane goes the general way,
+    // which builds each cap on the section's own curves.
+    let first = *at(&verts, 0)?;
+    let across = e.cross(m.k);
+    if walls
+        .iter()
+        .flat_map(|w| &w.points)
+        .any(|&p| !((p - first).dot(across).abs() <= tol))
+    {
+        return Ok(None);
+    }
     // A loop that crosses itself has a signed area too, but caps without a corner at the
     // crossing: only a simple loop is assembled here.
     let meridian: Vec<(f64, f64)> = verts
@@ -1184,5 +1198,60 @@ mod tests {
         assert!(meridian_loop(&k, &polygon(&ring), 4.0, 1e-5)
             .unwrap()
             .is_some());
+    }
+
+    /// The caps are planes through the axis: a section whose corners pass the relative meridian
+    /// test but lie farther from that plane than the body's tolerance is not assembled directly
+    /// (its caps would not hold their edges), while one exactly in it is.
+    #[test]
+    fn a_section_off_the_cap_plane_goes_the_general_way() {
+        let k = Kernel::default();
+        let tol = 1e-5;
+        let at_y = |rz: &[(f64, f64, f64)]| -> Vec<Curve> {
+            rz.iter()
+                .zip(rz.iter().cycle().skip(1))
+                .map(|(&(ax, ay, az), &(bx, by, bz))| {
+                    Curve::from(
+                        Line::create_line_segment(
+                            3,
+                            Point3::new(ax, ay, az),
+                            Point3::new(bx, by, bz),
+                            None,
+                        )
+                        .unwrap(),
+                    )
+                })
+                .collect()
+        };
+        // the plane y = 0.0002 a hair off the axis at a reach of 1e6: its second corner is 1e-4
+        // from the meridian plane through its first
+        let offset = at_y(&[
+            (1_000_000.0, 0.0002, 0.0),
+            (2_000_000.0, 0.0002, 1.0),
+            (1_500_000.0, 0.0002, 5.0),
+        ]);
+        assert!(meridian_loop(&k, &offset, 10.0, tol).unwrap().is_none());
+        // a planar triangle tilted 5e-4 across the meridian plane y = 0
+        let tilted = at_y(&[
+            (1_000_000.0, 0.0, 0.0),
+            (999_900.0, 0.0005, 0.0),
+            (999_800.0, -0.0005, 100.0),
+        ]);
+        assert!(meridian_loop(&k, &tilted, 200.0, tol).unwrap().is_none());
+        // a long diamond in the plane y = 5e-5
+        let diamond = at_y(&[
+            (1.0, 0.000_05, 1.0),
+            (50_001.0, 0.000_05, 0.0),
+            (100_001.0, 0.000_05, 1.0),
+            (50_001.0, 0.000_05, 2.0),
+        ]);
+        assert!(meridian_loop(&k, &diamond, 4.0, tol).unwrap().is_none());
+        // the same triangle exactly in the meridian plane y = 0
+        let meridional = at_y(&[
+            (1_000_000.0, 0.0, 0.0),
+            (2_000_000.0, 0.0, 1.0),
+            (1_500_000.0, 0.0, 5.0),
+        ]);
+        assert!(meridian_loop(&k, &meridional, 10.0, tol).unwrap().is_some());
     }
 }
