@@ -135,6 +135,31 @@ fn cylinder_end_at_distinguishes_a_bore_from_a_mesh_body() {
     assert!(crate::cylinder_end_at(&triangles, Vec3::Z * 3.0).is_none());
 }
 
+/// A shaft of radius 5 along z from z = 2, its top cut by the cylinder of radius 10 about the
+/// line y = 0, z = 10 (along x): the top rim is the curve z = 10 + √(100 − y²) on x² + y² = 25,
+/// no conic, highest (z = 20) at y = 0 and lowest (10 + √75) at y = ±5, and the bottom cap is
+/// flat at z = 2 (the crossing cylinder dips to 10 − √75 < 2 there). So the shaft's wall runs
+/// exactly from 2 to 20 along z, which the traced rim gives to within the boundary query's
+/// tolerance (size × 1e-6), whatever mesh is passed.
+#[test]
+fn cylinder_face_reaches_the_peak_of_a_curved_rim_whatever_the_mesh() {
+    let shaft = cylinder(Vec3::Z * 2.0, Vec3::Z, 5.0, 28.0).unwrap();
+    let cross = cylinder(Vec3::new(-20.0, 0.0, 10.0), Vec3::X, 10.0, 40.0).unwrap();
+    let cut = boolean(&shaft, &cross, BoolOp::Intersect).unwrap().unwrap();
+    let walls = cylinder_walls(&cut);
+    let [(wall, _)] = walls.iter().copied().filter(|(_, r)| (r - 5.0).abs() < 1e-9).collect::<Vec<_>>()[..] else { panic!("{walls:?}") };
+    let tol = (cut.size() * 1e-6).max(1e-6);
+    for chord in [display_tolerance(cut.size()).chord, 0.5] {
+        let mesh = cut.mesh(&crate::MeshTolerance::chord(chord)).unwrap();
+        let c = crate::cylinder_face(&cut, &mesh, wall).unwrap();
+        assert!(c.axis.dot(Vec3::Z).abs() > 1.0 - 1e-12 && !c.internal, "{c:?}");
+        let (start, end) = (c.axis_point + c.axis * c.start, c.axis_point + c.axis * c.end);
+        let (low, high) = if start.z < end.z { (start.z, end.z) } else { (end.z, start.z) };
+        assert!((low - 2.0).abs() < 1e-9, "chord {chord}: the wall starts at z = {low}");
+        assert!((high - 20.0).abs() <= tol, "chord {chord}: the wall reaches z = {high}, the rim's peak is 20");
+    }
+}
+
 /// The faces of `body` that `face_surface` gives as cylinders, with their radii.
 fn cylinder_walls(body: &Body) -> Vec<(usize, f64)> {
     (0..body.face_count())
