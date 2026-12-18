@@ -6903,6 +6903,36 @@ mod tests {
         assert!((bb.max.z).abs() < 1e-9, "the wall's lower half: {bb:?}");
     }
 
+    /// #32972: a wall narrower than the floor it cuts (y = 2…8 against 0…10) is sewn to it: the
+    /// floor's cut runs its whole width, the wall's kept piece covers the middle 6 of it, and the
+    /// stitch splits the floor's cut edge where the wall ends (4 + 2 edges on the floor, 4 on the
+    /// wall, one shared: 9). It was refused ("don't meet along an edge") because the sewn body
+    /// has more edges than the two pieces had. A wall wider than the floor (y = -5…15) is sewn
+    /// the same way, its own cut edge split; and a wall beside the floor (y = 12…18), whose cut
+    /// shares no run with the floor's, is still refused.
+    #[test]
+    fn mutual_trim_stitches_a_wall_narrower_or_wider_than_the_floor() {
+        for (wall, wall_area) in [([2.0, 8.0], 60.0), ([-5.0, 15.0], 200.0)] {
+            let mut s = Session::default();
+            sheet(&mut s, "XY", "Floor", [-10.0, 0.0], [10.0, 10.0]);
+            sheet(&mut s, "YZ", "Wall", [wall[0], -10.0], [wall[1], 10.0]);
+            run(&mut s, "surface.trim", json!({"body": "Floor", "keep": [5, 5, 0], "with": "Wall", "keep_with": [0, 5, 5], "stitch": true}));
+            let st = s.world_state().unwrap();
+            assert!(st.body("Wall").is_none(), "{wall:?}: sewn into the floor");
+            let l = &st.body("Floor").unwrap().body;
+            assert_eq!((l.face_count(), l.edge_count()), (2, 9), "{wall:?}: one sheet, the longer cut edge in three");
+            assert!((area(&s, "Floor") - 100.0 - wall_area).abs() < 1e-9, "{wall:?}: {}", area(&s, "Floor"));
+            let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            assert!((area(&cold, "Floor") - 100.0 - wall_area).abs() < 1e-9 && cold.world_state().unwrap().body("Wall").is_none());
+        }
+        let mut s = Session::default();
+        sheet(&mut s, "XY", "Floor", [-10.0, 0.0], [10.0, 10.0]);
+        sheet(&mut s, "YZ", "Wall", [12.0, -10.0], [18.0, 10.0]);
+        let apart = json!({"body": "Floor", "keep": [5, 5, 0], "with": "Wall", "keep_with": [0, 15, 5], "stitch": true});
+        let e = s.execute("surface.trim", &apart).unwrap_err().to_string();
+        assert!(e.contains("can't be stitched"), "{e}");
+    }
+
     /// A wall that stops 3 short of the floor is refused until `extend` brings it down to meet
     /// it; then the two make the L.
     #[test]
