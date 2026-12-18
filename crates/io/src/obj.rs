@@ -42,6 +42,8 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
     let mut objects: Vec<(String, Vec<Face>, Vec<[u32; 2]>)> = vec![(default_name.to_string(), Vec::new(), Vec::new())];
     let mut warnings: Vec<String> = Vec::new();
     let mut bad_lines = 0usize;
+    // Elements that are not faces: polylines, points, and free-form curves and surfaces.
+    let (mut polylines, mut points, mut free_form) = (0usize, 0usize, 0usize);
     let mut triangles = 0usize;
     let mut named_by_o = false;
     let mut normals = Vec::<Vec3>::new();
@@ -159,11 +161,20 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
                     return Err(IoError::Invalid(format!("OBJ with more than {MAX_TRIANGLES} triangles")));
                 }
             }
+            Some("l") => polylines += 1,
+            Some("p") => points += 1,
+            Some("curv" | "curv2" | "surf") => free_form += 1,
             _ => {}
         }
     }
     if bad_lines > 0 {
         warnings.push(format!("{bad_lines} vertex or face line(s) could not be read and were left out"));
+    }
+    // Only faces make a solid: say what else the file held that was left out.
+    for (count, what) in [(polylines, "line (l)"), (points, "point (p)"), (free_form, "free-form curve or surface (curv, curv2, surf)")] {
+        if count > 0 {
+            warnings.push(format!("{count} {what} element(s) are not faces and were left out"));
+        }
     }
     let mut out = Vec::new();
     for (name, tris, diags) in objects {
@@ -214,6 +225,21 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
 mod tests {
     use super::*;
     use cad_geom::det::DetMath;
+
+    #[test]
+    fn lines_points_and_free_form_elements_are_counted_as_left_out() {
+        let src = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\nl 1 2\nl 2 3\np 1\ncurv 0 1 1 2 3\nsurf 0 1 0 1 1 2 3\n";
+        let (objs, warnings) = read_obj(src.as_bytes(), "x").unwrap();
+        assert_eq!(objs.len(), 1);
+        assert_eq!(
+            warnings,
+            [
+                "2 line (l) element(s) are not faces and were left out",
+                "1 point (p) element(s) are not faces and were left out",
+                "2 free-form curve or surface (curv, curv2, surf) element(s) are not faces and were left out"
+            ]
+        );
+    }
 
     #[test]
     fn authored_corner_normals_and_smoothing_groups_survive_import() {
