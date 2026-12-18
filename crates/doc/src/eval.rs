@@ -5598,6 +5598,13 @@ fn same_driven_tables(a: &DrivenTables, b: &DrivenTables) -> bool {
     a.1 == b.1 && a.0.len() == b.0.len() && a.0.iter().zip(&b.0).all(|((n, x), (m, y))| n == m && same_value_bits(x, y))
 }
 
+/// Whether two maps of values hold the same names with the same values to the bit: a text built
+/// from parameters can read a name no feature reads, so a design with text parameters resumes only
+/// when every value is as it was.
+fn same_values(a: &BTreeMap<String, Value>, b: &BTreeMap<String, Value>) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|((n, x), (m, y))| n == m && same_value_bits(x, y))
+}
+
 /// Whether two values are the same to the bit, with the same unit powers: `-0.0` is not `0.0`,
 /// as a fingerprint hashes a value's bits.
 fn same_value_bits(x: &Value, y: &Value) -> bool {
@@ -5707,7 +5714,7 @@ impl Tail {
             && doc.marker.is_none_or(|m| m >= doc.features.len())
             && doc.features.get(..n).is_some_and(|start| start == self.features.as_slice())
             && appended_alone(doc, n)
-            && (doc.text_params.is_empty() || (doc.features.len() == n && Arc::ptr_eq(&self.vals, vals)))
+            && (doc.text_params.is_empty() || (doc.features.len() == n && same_values(&self.vals, vals)))
             && self.rest.is_of(doc)
             && results.iter().zip(&self.results).all(|(r, (id, fp, state))| {
                 r.id == *id

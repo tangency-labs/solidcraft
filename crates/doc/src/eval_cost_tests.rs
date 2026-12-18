@@ -19525,3 +19525,27 @@ fn a_box_added_after_one_whose_name_was_pinned_walks_that_box_alone() {
     model.evaluate(&doc);
     assert_eq!(model.last_walked, 0, "the pinned design is the one evaluated: nothing is walked");
 }
+
+/// #27041: a design with text parameters resumes a repeated evaluation, and walks the design
+/// when a text changes or a feature is added. A text built from parameters can read a value no
+/// feature names, so with text parameters every value must be as it was, compared by value: each
+/// evaluation works the values out into a new map, so comparing the maps' addresses (as the
+/// first version did) never resumed at all.
+#[test]
+fn a_design_with_text_parameters_resumes_only_while_every_value_and_text_stands() {
+    let mut doc = boxes("texts", 4, 5.0);
+    doc.set_text_param("Label", "A", None).unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    model.evaluate(&doc);
+    assert_eq!(model.last_walked, 0, "the same design again: nothing is walked");
+    doc.set_text_param("Label", "B", None).unwrap();
+    model.evaluate(&doc);
+    assert_eq!(model.last_walked, 4, "a text changed: the design is walked");
+    assert_as_fresh(&model, &doc, "text changed");
+    let b = serde_json::json!({"type": "box", "corner": [100.0, 0.0, 0.0], "length": "10", "width": "10", "height": "5", "operation": "new_body"});
+    doc.add_feature(serde_json::from_value(b).unwrap(), None).unwrap();
+    model.evaluate(&doc);
+    assert_eq!(model.last_walked, 5, "a feature added beside text parameters: the design is walked");
+    assert_as_fresh(&model, &doc, "box added beside texts");
+}
