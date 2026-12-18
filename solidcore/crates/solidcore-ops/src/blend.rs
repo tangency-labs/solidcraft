@@ -107,6 +107,7 @@ use crate::tangent::Chain;
 use crate::{Error, FitKind, Result, RoomReason, Unblendable};
 
 mod attempt_features;
+mod bore_cone;
 mod carry_on;
 mod exact_round;
 mod past_opening;
@@ -7950,6 +7951,16 @@ fn chamfer_sides_impl(
         && crate::attempts::run("ops.chamfer_sides.turned_over_in_turns", || {
             sides_turned_over_in_turns(body, order, edges, along, (distance, second, contract))
         })?
+    {
+        return Ok(());
+    }
+    // (not upstream) a chamfer of the rim where a bore meets a ball that runs down the bore its
+    // whole length, which takes the bore whole: the cut by its cone from the bore's far rim to
+    // its foot on the ball, which the executives refuse ([`bore_cone::chamfer_through_bore`])
+    if crate::attempts::run_opt("ops.chamfer_sides.through_bore", || {
+        bore_cone::chamfer_through_bore(body, order, edges, along, distance, second, contract)
+    })?
+    .is_some()
     {
         return Ok(());
     }
