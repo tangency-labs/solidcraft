@@ -42,12 +42,10 @@ fn fail(s: &str) -> KernelError {
 }
 /// Why a profile clear of a partial wall's endcaps is refused: it runs past a side edge of the
 /// wall (#34336). `wall` is the width round the wall between its side edges, the planes tangent
-/// to it included when `flats`; the profile's width round the wall is that of its segments'
-/// boxes ([`seg_box`]), exact for lines and arcs.
+/// to it included when `flats`; the profile's width round the wall is its box's
+/// ([`cad_geom::profile::Region2Geom::bounds`]), which follows its curves, not their control points.
 fn past_side_edge(region: &Region2, wall: f64, flats: bool, tol: f64) -> KernelError {
-    let (x0, x1) =
-        region.loops().flat_map(|l| &l.segs).map(seg_box).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), (l, h)| (a.min(l.x), b.max(h.x)));
-    let width = x1 - x0;
+    let width = region.bounds().size().x;
     let on = if flats { "the wall with the planes tangent to it" } else { "the wall" };
     let fix = if width >= wall - 2.0 * tol { "make the profile narrower" } else { "move the profile round onto the wall" };
     fail(&format!("profile runs past a side edge of the cylindrical wall: it is {width:.2} mm wide round the wall, and {on} {wall:.2} mm; {fix}"))

@@ -1113,6 +1113,10 @@ pub trait Region2Geom {
     fn triangulate(&self, tol: f64) -> Vec<[Vec2; 3]>;
     /// The region's centre of area.
     fn centroid(&self) -> Vec2;
+    /// The smallest box round the region: its pieces' boxes ([`Seg2Geom::bounds`]) together, so
+    /// it follows a curve, not its control points (holes included, though they lie inside). Empty
+    /// for a region with no pieces.
+    fn bounds(&self) -> Aabb2;
 }
 
 /// The chord error of the polylines a point is tested against.
@@ -1264,6 +1268,11 @@ impl Region2Geom for Region2 {
         } else {
             o + c / a
         }
+    }
+    fn bounds(&self) -> Aabb2 {
+        self.loops()
+            .flat_map(|l| &l.segs)
+            .fold(Aabb2::EMPTY, |b, s| b.union(&s.bounds()))
     }
 }
 
@@ -1555,6 +1564,46 @@ mod tests {
             }),
             [0.0, 0.0, 10.0, 7.5],
         );
+    }
+
+    /// #34336: a region's box is its pieces' boxes together, so it follows a curve, not its
+    /// controls. The cubic (2,5), (14,5), (14,15), (2,15) reaches x = 2/8 + 3·14/8 + 3·14/8 + 2/8
+    /// = 11 at t = 1/2, its farthest; its controls reach 14. Closed by a line, the region is 9
+    /// wide (2..11) and 10 high (5..15); with no pieces, the box is empty.
+    #[test]
+    fn a_regions_bounds_follow_its_curves() {
+        let v = Vec2::new;
+        let region = Region2 {
+            outer: Loop2 {
+                segs: vec![
+                    Seg2::Cubic {
+                        p0: v(2.0, 5.0),
+                        p1: v(14.0, 5.0),
+                        p2: v(14.0, 15.0),
+                        p3: v(2.0, 15.0),
+                    },
+                    Seg2::Line {
+                        a: v(2.0, 15.0),
+                        b: v(2.0, 5.0),
+                    },
+                ],
+            },
+            holes: vec![],
+        };
+        let b = region.bounds();
+        let got = [b.min.x, b.min.y, b.max.x, b.max.y];
+        assert!(
+            got.iter()
+                .zip([2.0, 5.0, 11.0, 15.0])
+                .all(|(a, w)| (a - w).abs() < 1e-3),
+            "{got:?}"
+        );
+        assert!((b.size().x - 9.0).abs() < 2e-3, "{:?}", b.size());
+        let empty = Region2 {
+            outer: Loop2 { segs: vec![] },
+            holes: vec![],
+        };
+        assert!(empty.bounds().is_empty());
     }
 
     #[test]
