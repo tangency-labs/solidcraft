@@ -1964,7 +1964,16 @@ fn modelled_external_threads_m3_to_m20_volume() {
             (major, half_crest),
             (root, half_root),
         ]);
-        let mut groove = screw_sweep(&mut k, &section.curves(), O, Z, p, 4.0, p * 1e-6).unwrap();
+        let mut groove = screw_sweep(
+            &mut k,
+            &section.curves(),
+            O,
+            Z,
+            p,
+            4.0,
+            (p * 1e-6).max(1e-6),
+        )
+        .unwrap();
         // H = sqrt(3) P/2, root = d/2 - 5H/8. The groove width is
         // w(r) = P/4 + 2(r-root)tan(30 degrees). With t = r-root,
         // integral r*w(r) dr = P/4*(root*depth + depth^2/2)
