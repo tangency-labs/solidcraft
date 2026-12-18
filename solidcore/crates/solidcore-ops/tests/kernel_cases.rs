@@ -81,7 +81,7 @@ use solidcore_ops::blend::{
     BlendOptions, ChamferSecond, Corners, SetBack, Turn,
 };
 use solidcore_ops::boolean::{boolean, union_all, BooleanOp};
-use solidcore_ops::extend::{extend_sheet, Continuation};
+use solidcore_ops::extend::{extend_sheet_measured, Continuation, Measure};
 use solidcore_ops::split::{split_faces, Tool};
 use solidcore_ops::stitch::{merge_faces, stitch};
 use solidcore_ops::sweep::{
@@ -661,7 +661,19 @@ fn call_with_copy(
                     )));
                 }
             };
-            made(extend_sheet(&s.body, order, edge, distance, how))
+            // a face of a sheet grown one by one and sewn is measured at the side's middle
+            let measure = match p["measure"].as_str() {
+                None => Measure::AllAlong,
+                Some("middle") => Measure::AtMiddle,
+                Some(m) => {
+                    return Err(Stop::Unsupported(format!(
+                        "extend_sheet: measure {m} not ported"
+                    )));
+                }
+            };
+            made(
+                extend_sheet_measured(&s.body, order, edge, distance, how, measure).map(|(b, _)| b),
+            )
         }
         "split_faces" => {
             if ins.len() != 1 {

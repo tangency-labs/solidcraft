@@ -226,12 +226,12 @@ pub use solidcraft_kernel_api::hlr::OUTLINE_TRIM_SAMPLES;
 /// The values of operations kernel-api's families do not hold yet, in every build.
 pub use solidcraft_kernel_api::op_values::{
     Boundary, BridgedWalls, ChannelFill, Contact, ContactKind, Contour, CornerFill, CornerOption, CornerRefusal, CornerReport, CurveCuspHeal,
-    EdgeSpec, ExtendMode, FaceOffset, FaceSpec, FairOptions, FairReport, FillFailure, FillNote, FillOptions, FillRefusal, FillSide, Frame, GapRepair,
-    Growth, Hole, IsoLine, LoftArrowsGiven, LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown, MAX_CHAIN_DEGREE, MAX_CHAIN_POINTS,
-    MAX_FAIR_ITERATIONS, MAX_LOFT_RAILS, MAX_NETWORK_CURVES, MAX_TRIANGLES, MeetingEdge, MorphMapMode, MorphOptions, MorphProjection, OffsetFrom,
-    OpenStretch, PLANAR_FIT_TOL, PatchReport, PatchSpec, PrismSection, RadiusSpline, RebuiltFace, RefusedFace, RepairOptions, RepairReport, Ruled,
-    RuledCorners, RuledMode, RunArc, SeamHeal, SectionNearest, SewnGap, SpaceLoftSection, Straight, StraightBy, SurfSpec, SurfaceKind, Taper,
-    ToleranceHeal, UntrimHoles,
+    EdgeSpec, ExtendMode, ExtendNote, FaceOffset, FaceSpec, FairOptions, FairReport, FillFailure, FillNote, FillOptions, FillRefusal, FillSide,
+    Frame, GapRepair, Growth, Hole, IsoLine, LoftArrowsGiven, LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown, MAX_CHAIN_DEGREE,
+    MAX_CHAIN_POINTS, MAX_FAIR_ITERATIONS, MAX_LOFT_RAILS, MAX_NETWORK_CURVES, MAX_TRIANGLES, MeetingEdge, MorphMapMode, MorphOptions,
+    MorphProjection, OffsetFrom, OpenStretch, PLANAR_FIT_TOL, PatchReport, PatchSpec, PrismSection, RadiusSpline, RebuiltFace, RefusedFace,
+    RepairOptions, RepairReport, Ruled, RuledCorners, RuledMode, RunArc, SeamHeal, SectionNearest, SewnGap, SpaceLoftSection, Straight, StraightBy,
+    SurfSpec, SurfaceKind, Taper, ToleranceHeal, UntrimHoles,
 };
 /// The record's planar region boundaries and their history, as solidcore's adapter names them.
 pub use solidcraft_kernel_api::record::{BoundaryLoop, InputBoundary, RegionWithHistory};
@@ -396,7 +396,8 @@ pub mod stub;
 mod surface_ops;
 #[cfg(feature = "solidcore")]
 pub use surface_ops::{
-    blend_between, copy_faces, extend, extend_surface, morph_surface, patch_edges, patch_edges_on_face, remove_faces, reverse_faces, stitch, unstitch,
+    blend_between, copy_faces, extend, extend_surface, extend_surface_noted, morph_surface, patch_edges, patch_edges_on_face, remove_faces,
+    reverse_faces, stitch, unstitch,
 };
 #[cfg(feature = "solidcore")]
 pub mod surfaces;
@@ -478,18 +479,24 @@ mod tests {
 /// `bead` gives what the weld features call, under the same names and signatures, in both builds.
 #[cfg(test)]
 mod bead_names {
-    use crate::bead::{self, BeadFace, End, HoleUnder, JointRead, Meet, MeetRead, Placed, Run, Size};
+    use crate::bead::{
+        self, AngleRange, BeadFace, BeadStop, BeadStretch, End, HoleUnder, JointRead, Meet, MeetRead, Placed, PlacedStop, Run, Size, StopCause,
+    };
     use crate::{Body, Result};
 
     #[test]
     fn bead_gives_what_welds_call_in_both_builds() {
-        let _: fn(&Body, &[Run], BeadFace, &[[f64; 2]], [End; 2]) -> Result<Body> = bead::weld;
-        let _: fn(&[&Body], &[Placed], BeadFace, &[[f64; 2]], [End; 2]) -> Result<Body> = bead::weld_among;
+        let _: fn(&Body, &[Run], BeadFace, &[[f64; 2]], &[Option<Vec<[f64; 2]>>], [End; 2]) -> Result<Body> = bead::weld;
+        let _: fn(&[&Body], &[Placed], BeadFace, &[[f64; 2]], [End; 2], &[Option<f64>]) -> Result<(Body, Vec<PlacedStop>)> = bead::weld_among;
         let _ = |p: &[&Body], j: &[Placed], s: &[[f64; 2]]| -> Result<Vec<HoleUnder>> { bead::holes_under(p, j, BeadFace::Arc(0.0), s) };
         let _ = |p: &[&Body], j: &[Placed], s: &[[f64; 2]]| -> Result<Vec<HoleUnder>> { bead::holes_under(p, j, 0.0, s) };
         let _: fn(&Body, &[[f64; 3]]) -> Result<Vec<usize>> = bead::edges_at;
         let _: fn(&Body, usize) -> Result<Vec<[usize; 2]>> = bead::corners;
         let _: fn(&Body, usize, Option<[usize; 2]>) -> Result<f64> = bead::angle;
+        let _: fn(&Body, usize, Option<[usize; 2]>) -> Result<AngleRange> = bead::angle_range;
+        let _: fn(&Body, &Run, BeadFace, f64) -> Result<Vec<BeadStretch>> = bead::run_stretches;
+        // The weld features build a stop of their own where a joint is left out.
+        let _ = BeadStop { angle: 1.0, cause: StopCause::Angle };
         let _: fn(&[&Body], &Meet) -> Result<Option<MeetRead>> = bead::meet_read;
         let _: fn(&[&Body], &Meet) -> Result<Option<f64>> = bead::meet_angle;
         let _: Option<([f64; 2], f64)> = bead::legs_and_throat(Size::Legs([1.0, 1.0]), 1.5, 0.0);
