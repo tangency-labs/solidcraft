@@ -273,7 +273,7 @@ fn a_rational_face_is_rebuilt_to_a_polynomial_net() {
 /// circles of radius 10 (z = 0) and 12 (z = 20).
 fn whole_turn(s: &mut Session) {
     let curve = spline(s, json!("XZ"), "S", json!([[10, 0], [15, -10], [12, -20]]), false);
-    run(s, "surface.revolve", json!({"sketch": "S", "curves": [curve], "body_name": "R"}));
+    run(s, "surface.revolve", json!({"sketch": "S", "curves": [curve], "axis": "Z", "body_name": "R"}));
 }
 
 /// The certified bound a `past_tolerance` refusal names (`... its certified bound is 1.234e-1`).
