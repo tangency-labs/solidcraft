@@ -5,7 +5,7 @@
 //!
 //! | Rust | Literature |
 //! |------|------------|
-//! | [`vertex_track`] | a vertex of three planes as a ratio of determinants (Cramer) |
+//! | `vertex_track` (tests) | a vertex of three planes as a ratio of determinants (Cramer) |
 //! | `Wave` | a coefficient held exactly: Shewchuk, "Adaptive Precision Floating-Point Arithmetic and Fast Robust Geometric Predicates" (1997), through [`crate::geom::expansion`] |
 //!
 //! A motion is taken at a fraction `t` of itself: a turn by `t` times its angle about its axis,
@@ -806,9 +806,11 @@ pub fn classify_planar(
                 Facing::Plane(n, q) => (n, q),
                 Facing::NotPlane => continue,
                 Facing::Unknown => {
-                    report
-                        .unclassified
-                        .push(Unclassified::Orientation { face: g });
+                    // a neighbour of several moved faces is named once
+                    let item = Unclassified::Orientation { face: g };
+                    if !report.unclassified.contains(&item) {
+                        report.unclassified.push(item);
+                    }
                     continue;
                 }
             };
@@ -1483,12 +1485,12 @@ mod tests {
 
     #[test]
     fn an_edge_that_ends_within_tolerance_of_zero_is_an_event() {
-        // 1.1 - 0.1 rounds: the top lands within rounding of the bottom, short of it
+        // the top's z rounds: 0.1 + 1.0 is 1.1000000000000000888, so the top moved down 1.0
+        // lands at 0.10000000000000009, within rounding of the bottom at 0.1, short of it
         let mut k = Kernel::default();
-        let b = create_box(&mut k, Point3::new(0.0, 0.0, 0.1), 1.0, 1.0, 1.1 - 0.1).unwrap();
+        let b = create_box(&mut k, Point3::new(0.0, 0.0, 0.1), 1.0, 1.0, 1.0).unwrap();
         let top = face_plane_at(&b, Point3::new(0.5, 0.5, 1.1)).0;
-        let m =
-            FaceMotion::new(Vec3::new(0.0, 0.0, -(1.1 - 0.1)), Vec3::ZERO, Vec3::Z, 0.0).unwrap();
+        let m = FaceMotion::new(Vec3::new(0.0, 0.0, -1.0), Vec3::ZERO, Vec3::Z, 0.0).unwrap();
         let report = classify_planar(&k, &b, &[top], &m).unwrap();
         let edges = report
             .events
@@ -1627,9 +1629,6 @@ mod tests {
     }
 
     /// An L block 20 by 10 (x by y) with a lower step at z = 10 over x in [10, 20] and an
-    /// upper top at z = 15 over x in [0, 10]. The lower step moved up 5 lies on the upper
-    /// top's plane at the end of the move; the riser between them closes to an edge there.
-    /// An L block 20 by 10 (x by y) with a lower step at z = 10 over x in [10, 20] and an
     /// upper top at z = 15 over x in [0, 10], the riser between them at x = 10.
     fn l_block(k: &mut Kernel) -> Brep {
         use crate::curve::curve::Curve;
@@ -1655,6 +1654,8 @@ mod tests {
         crate::sweep::api_brep::create_linear_sweep(k, &refs, Vec3::Y, 10.0, true).unwrap()
     }
 
+    /// The lower step of [`l_block`] moved up 5 lies on the upper top's plane at the end of the
+    /// move; the riser between them closes to an edge there.
     #[test]
     fn a_step_face_moved_flush_becomes_one_plane_with_its_neighbour() {
         let mut k = Kernel::default();
@@ -1796,6 +1797,28 @@ mod tests {
                 "{e:?}"
             );
         }
+    }
+
+    /// The box's top and its side at x = 10 moved together, with the side at y = 0 (beside
+    /// both) given no known orientation: that side is named once, not once for each moved
+    /// face beside it.
+    #[test]
+    fn a_neighbour_of_two_moved_faces_is_named_once() {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 10.0, 15.0).unwrap();
+        let top = face_plane_at(&b, Point3::new(5.0, 5.0, 15.0)).0;
+        let east = face_plane_at(&b, Point3::new(10.0, 5.0, 7.5)).0;
+        let south = face_plane_at(&b, Point3::new(5.0, 0.0, 7.5)).0;
+        let fu = face_ops::outer_faceuse(&b, south).unwrap().unwrap();
+        b.faceuse_mut(fu).unwrap().orientation = OrientType::Unknown;
+        let motion = FaceMotion::new(Vec3::new(0.0, 0.0, -1.0), Vec3::ZERO, Vec3::Z, 0.0).unwrap();
+        let report = classify_planar(&k, &b, &[top, east], &motion).unwrap();
+        let named = report
+            .unclassified
+            .iter()
+            .filter(|u| **u == Unclassified::Orientation { face: south })
+            .count();
+        assert_eq!(named, 1, "{report:?}");
     }
 
     /// The box's side at x = 10 with a pocket cut into it has two loops: the top moved down

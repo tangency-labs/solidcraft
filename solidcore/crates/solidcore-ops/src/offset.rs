@@ -937,7 +937,7 @@ pub fn transform_face_with(
 ///
 /// let b = make_box([0.0; 3], [10.0, 10.0, 15.0]).unwrap();
 /// let order = b.to_record().unwrap().1;
-/// // the top is the face whose four vertices are all at z = 15
+/// // the top is the face whose centroid is at z = 15
 /// let top = (0..order.faces.len())
 ///     .find(|&f| b.face_centroid(&order, f, 1e-8).unwrap().centroid[2] == 15.0)
 ///     .unwrap();
