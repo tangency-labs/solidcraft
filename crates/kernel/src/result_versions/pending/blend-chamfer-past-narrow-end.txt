@@ -1,1 +1,0 @@
-blend: an equal chamfer whose edge ends on a flat face narrower than the chamfer, where that face turns into a curved wall, runs on past the face into the wall instead of being capped by a wall in the face's plane

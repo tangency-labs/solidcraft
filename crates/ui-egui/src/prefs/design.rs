@@ -216,6 +216,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 }
                 let label = tr!(app, "ui.sheet_page.colour").to_owned();
                 ui_kit::row(ui, &label, |ui| crate::drawing_sheet_page::colour_choice(app, ui));
+                crate::drawing_sheet_page::line_colour_rows(app, ui);
                 let label = tr!(app, "ui.drawing_sheets.visibility").to_string();
                 ui_kit::row(ui, &label, |ui| crate::drawing_workspace::sheets_visibility_choice(app, ui));
                 setting::drawing_calibration(app, ui);
@@ -418,6 +419,14 @@ fn export_name(app: &mut SolveApp, ui: &mut egui::Ui, label_width: f32) {
             crate::scenario::publish_target("prefs:glb_export_hierarchy", response.rect);
             if !crate::ui_kit::settings_search::suppress_chrome(ui) {
                 ui_kit::help_icon(ui, tr!(app, "ui.glb_export_hierarchy_help"));
+            }
+        });
+        // STEP assembly export occurrence `:n` index suffixes (#31153).
+        ui.horizontal_wrapped(|ui| {
+            let response = setting::step_export_instance_suffix(app, ui);
+            crate::scenario::publish_target("prefs:step_export_instance_suffix", response.rect);
+            if !crate::ui_kit::settings_search::suppress_chrome(ui) {
+                ui_kit::help_icon(ui, tr!(app, "ui.step_export_instance_suffix_help"));
             }
         });
     });

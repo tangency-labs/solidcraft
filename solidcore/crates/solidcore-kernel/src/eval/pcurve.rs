@@ -665,28 +665,30 @@ pub fn boundary_covers(
 
 /// Which of a clamped patch's four natural sides (in [`boundary_of`]'s order: the u-curve at
 /// the start of v, at its end, the v-curve at the start of u, at its end) is a single point,
-/// every control point of it at one position within 10⁻⁹ (1 + the patch's size) of the first.
-/// `None` for a patch that is not clamped.
+/// via [`NlSurface::clamped_collapsed_side`] at `10⁻⁹ + 4 ε |p|` mm (covering one-point
+/// rounding at large coordinates while keeping tiny non-collapsed edges such as 10⁻⁵ mm at
+/// 10⁶ mm uncollapsed). `None` for a patch that is not clamped.
 fn collapsed_sides(n: &Nurbs) -> Option<[bool; 4]> {
+    use crate::nurbs::srf_basic::NetSide;
+
     let nl = n.nl_surface()?;
-    let [[u0, u1], [v0, v1]] = patch_box(nl)?;
-    let sides = [
-        (Direction::U, v0),
-        (Direction::U, v1),
-        (Direction::V, u0),
-        (Direction::V, u1),
-    ];
-    let mut out = [false; 4];
-    for (flat, (dir, at)) in out.iter_mut().zip(sides) {
-        let iso = extract_iso_crv(nl, at, dir).ok()?;
-        let pts: Vec<Vec3> = iso.cpts().iter().map(point_of).collect::<Option<_>>()?;
-        let first = *pts.first()?;
-        let size = pts.iter().fold(0.0_f64, |m, p| {
-            m.max(p.x.abs()).max(p.y.abs()).max(p.z.abs())
-        });
-        *flat = pts.iter().all(|p| p.dist(first) <= 1e-9 * (1.0 + size));
-    }
-    Some(out)
+    let _ = patch_box(nl)?;
+    let (nu, nv) = (nl.n(), nl.m());
+    let side_tol = |i: usize, j: usize| -> Option<f64> {
+        let p = point_of(&nl.cpt(i, j).ok()?)?;
+        let scale = p.x.abs().max(p.y.abs()).max(p.z.abs());
+        Some(1e-9 + 4.0 * f64::EPSILON * scale)
+    };
+    Some([
+        nl.clamped_collapsed_side(NetSide::VMin, None, side_tol(0, 0)?)
+            .is_some(),
+        nl.clamped_collapsed_side(NetSide::VMax, None, side_tol(0, nv)?)
+            .is_some(),
+        nl.clamped_collapsed_side(NetSide::UMin, None, side_tol(0, 0)?)
+            .is_some(),
+        nl.clamped_collapsed_side(NetSide::UMax, None, side_tol(nu, 0)?)
+            .is_some(),
+    ])
 }
 
 /// How far outside a parameter range of a box a parameter is still inside it, as
@@ -2104,15 +2106,15 @@ pub fn eval_d1(c: &Curve2, t: f64) -> Option<([f64; 2], [f64; 2])> {
     let p = knots.len().checked_sub(count + 1)?;
     // Outside its interval, past the rounding `eval` allows at its ends, it has no point.
     find_span(knots, p, count, t)?;
-    let (first, ders) = super::plan::basis::basis_derivatives(knots, p, count, t, 1)?;
+    let (first, [values, slopes]) =
+        super::plan::basis::basis_derivatives_array::<2>(knots, p, count, t, 1)?;
     // The homogeneous point and its derivative, then the quotient rule: C' = (A' − w′C) / w.
     let (mut a, mut d) = ([0.0; 3], [0.0; 3]);
-    for (j, n) in ders.iter().enumerate() {
+    for (j, (&n0, &n1)) in values.iter().zip(&slopes).take(p + 1).enumerate() {
         let q = match c {
             Curve2::Spline { points, .. } => points.get(first + j).map(|&[u, v]| [u, v, 1.0])?,
             Curve2::RationalSpline { homogeneous, .. } => *homogeneous.get(first + j)?,
         };
-        let (n0, n1) = (*n.first()?, n.get(1).copied().unwrap_or(0.0));
         for ((ak, dk), qk) in a.iter_mut().zip(d.iter_mut()).zip(q) {
             *ak += n0 * qk;
             *dk += n1 * qk;

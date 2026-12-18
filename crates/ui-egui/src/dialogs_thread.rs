@@ -815,6 +815,8 @@ pub struct Options {
     pub ease_out: Ease,
     /// A modelled internal thread runs down to a blind hole's bottom (#22616).
     pub to_bottom: bool,
+    /// A modelled thread's radial clearance, as typed (empty: none), #4087.
+    pub clearance: String,
     pub tip: ThreadTip,
     pub chamfer_angle: String,
     pub chamfer_depth: String,
@@ -836,6 +838,7 @@ impl Default for Options {
             offset: String::new(),
             ease_out: Ease::default(),
             to_bottom: false,
+            clearance: String::new(),
             tip: ThreadTip::default(),
             chamfer_angle: String::new(),
             chamfer_depth: String::new(),
@@ -846,10 +849,15 @@ impl Default for Options {
 }
 
 impl Options {
-    /// Does the thread start at one end of the face (a length or an Up To extent, an offset, a
-    /// runout or a tip)? Then the end to start from can be picked.
-    pub fn starts_at_an_end(&self, doc: &Document) -> bool {
-        self.extent != FULL || self.has_offset(doc) || self.ease_out.fade || self.tip != ThreadTip::None
+    /// A taper has a direction even at full length. Use the actual size, since a single
+    /// series can include both tapered and parallel threads (Rc and Rp).
+    pub fn starts_at_an_end(&self, doc: &Document, designation: &str) -> bool {
+        self.extent != FULL
+            || self.has_offset(doc)
+            || self.ease_out.fade
+            || self.tip != ThreadTip::None
+            || (!designation.trim().is_empty()
+                && thread(designation).or_else(|| thread(&evaluated_designation(doc, designation))).is_some_and(|t| t.taper.is_some()))
     }
 
     /// Is an offset given? Then the thread starts inside the face, not at its end. A blank one, or
@@ -1225,9 +1233,8 @@ pub(crate) fn rows(
         }
         enter |= render(host, [Field::expr("length", "Length", length, "")]);
     }
-    // How far in from the end it starts at the thread starts: a plain stretch at that end. The end
-    // to start from, shown for an extent, an offset, a chamfer or a fade, stands under it: the last
-    // of those rows above the Ends.
+    // A plain stretch before the thread starts. When the start side matters, its optional
+    // picker goes just below the offset, above Ends.
     enter |= render(host, [Field::positive("offset", "Offset", &mut o.offset, "").reveals(&[START_END])]);
 
     // Cosmetic threads cannot cut a runout, even when the Ends section is closed.
@@ -1267,6 +1274,11 @@ pub(crate) fn rows(
         // A square end of a modelled thread can run down to a blind hole's bottom (#22616).
         if *modeled && !o.ease_out.fade {
             render(host, [Field::toggle("to_bottom", "Run to the hole's bottom", &mut o.to_bottom)]);
+        }
+        // A modelled thread's clearance moves its profile away from the material, so printed
+        // parts fit (#4087).
+        if *modeled {
+            enter |= render(host, [Field::expr("clearance", "ui.thread_clearance", &mut o.clearance, "")]);
         }
     }
     data_section(host, doc, &evaluated_designation(doc, designation), internal.unwrap_or(false));
@@ -1528,9 +1540,16 @@ fn picked_face(s: &Session, picks: &[Sel]) -> Option<(bool, f64)> {
 
 /// Add the picks the options use, and take away the others: the end to start from (optional,
 /// so it does not take the next click), and the Up To place (which does).
-pub(crate) fn sync_inputs(inputs: &mut Vec<SelInput>, active: &mut usize, o: &Options, doc: &Document, drafts: &mut crate::dialogs::ModeDrafts) {
+pub(crate) fn sync_inputs(
+    inputs: &mut Vec<SelInput>,
+    active: &mut usize,
+    o: &Options,
+    designation: &str,
+    doc: &Document,
+    drafts: &mut crate::dialogs::ModeDrafts,
+) {
     let was = *active;
-    drafts.pick(inputs, active, START_END, EDGES, o.starts_at_an_end(doc));
+    drafts.pick(inputs, active, START_END, EDGES, o.starts_at_an_end(doc, designation));
     *active = was.min(inputs.len().saturating_sub(1));
     drafts.pick(inputs, active, UP_TO, UP_TO_ACCEPT, o.extent == UP_TO_EXTENT);
 }
@@ -1583,6 +1602,9 @@ pub(crate) fn put_params(p: &mut Value, length: &str, o: &Options, inputs: &[Sel
     if o.to_bottom && !o.ease_out.fade && p.get("modeled").and_then(Value::as_bool).unwrap_or(false) {
         p["to_bottom"] = json!(true);
     }
+    if p.get("modeled").and_then(Value::as_bool).unwrap_or(false) {
+        put(p, &[("clearance", o.clearance.as_str())]);
+    }
     if o.tip != ThreadTip::None {
         p["tip"] = json!(o.tip);
         put(p, &[("chamfer_angle", o.chamfer_angle.as_str()), ("chamfer_depth", o.chamfer_depth.as_str())]);
@@ -1633,6 +1655,7 @@ pub(crate) fn reopen(d: &mut Dialog, s: &Session, feature: &Feature) {
         starts,
         ease_out,
         to_bottom,
+        clearance,
         tip,
         chamfer_angle,
         chamfer_depth,
@@ -1679,6 +1702,7 @@ pub(crate) fn reopen(d: &mut Dialog, s: &Session, feature: &Feature) {
         offset: offset.as_ref().map(expr).unwrap_or_default(),
         ease_out: Ease::of(ease_out),
         to_bottom: *to_bottom,
+        clearance: clearance.as_ref().map(expr).unwrap_or_default(),
         tip: *tip,
         chamfer_angle: chamfer_angle.as_ref().map(expr).unwrap_or_default(),
         chamfer_depth: chamfer_depth.as_ref().map(expr).unwrap_or_default(),
@@ -1717,7 +1741,10 @@ pub(crate) fn reopen(d: &mut Dialog, s: &Session, feature: &Feature) {
             .filter_map(|(slot, pick)| refill(slot, pick.0))
             .collect();
     }
-    sync_inputs(&mut d.inputs, &mut d.active, &options, &s.doc, &mut Default::default());
+    // Automatic sizes have no saved designation. Resolve the size before restoring the
+    // start edge so its input already exists when we refill the picks.
+    let size = designation.clone().or_else(|| d.inputs.first().and_then(|i| suggested(s, &i.items, &options)));
+    sync_inputs(&mut d.inputs, &mut d.active, &options, size.as_deref().unwrap_or_default(), &s.doc, &mut Default::default());
     // A place no pick finds again (the model changed) is still the place saved.
     let place = |sel: Option<Sel>, p| sel.unwrap_or(Sel::Vertex { body: String::new(), point: p });
     let set = |d: &mut Dialog, label: &str, sel: Sel| {

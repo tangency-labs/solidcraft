@@ -81,10 +81,14 @@ use crate::surface::procedural_blend::ProceduralBlend;
 use crate::surface::side::BoxSide;
 use crate::surface::surface::{Surface, SurfaceKind};
 
-/// The blend `pb` extended `distance` past side `side` of `dom` (module docs).
+/// The blend `pb` extended `distance` past side `side` of `dom` (module docs). Across the
+/// section the bound grows from `from`'s, the blend as it stood before this direction's sides
+/// grew (`pb` itself when this side is the first): `pb`'s net is `from`'s over `from`'s box,
+/// bit for bit, so `from`'s bound holds there and its t range is the source's.
 pub(super) fn blend_extended(
     k: &Kernel,
     pb: &ProceduralBlend,
+    from: &ProceduralBlend,
     dom: &Extent2d,
     at: &Extent2d,
     side: BoxSide,
@@ -129,10 +133,13 @@ pub(super) fn blend_extended(
             },
         )
     })?;
+    // the source's t range: `from`'s box across, where `from`'s bound holds (this side is
+    // still `from`'s; the opposite one may have grown already)
+    let from_dom = from.net.natural_uv_domain();
     let (lo, hi) = if side.is_u() {
-        (dom.min().x, dom.max().x)
+        (from_dom.min().x, from_dom.max().x)
     } else {
-        (dom.min().y, dom.max().y)
+        (from_dom.min().y, from_dom.max().y)
     };
     let (ta, tb) = (side.at(dom), if side.is_high() { lo } else { hi });
     let te = side.at(&grown.surface.natural_uv_domain_with_nurb(k)?);
@@ -156,7 +163,13 @@ pub(super) fn blend_extended(
     let (w_hi, w_lo) = section_weight_range(order, [t0, t1], [ts.min(te), ts.max(te)], || {
         thumbweight(k, pb)
     })?;
-    let (v_hi, _) = net_weights(source_net);
+    // the source's largest weight: `from`'s net's (`pb`'s over the source's box)
+    let from_net = from.net.gw_nurb().ok_or_else(|| {
+        Failure::new(OP, SurfaceFailure::NoNurb)
+            .with_status(SM_ERR)
+            .into_error()
+    })?;
+    let (v_hi, _) = net_weights(from_net);
     let (_, v_lo) = net_weights(out_net);
     if !(v_lo > 0.0 && v_hi.is_finite()) {
         return Err(SolidError::port_invariant(
@@ -165,8 +178,10 @@ pub(super) fn blend_extended(
         ));
     }
     let growth = growth(m, x, (w_hi, w_lo), (v_hi, v_lo));
-    let eps = pb.bound();
-    let bound = eps.max(eps * growth + grown.extension) * (1.0 + gamma(2));
+    // `from`'s bound: |S - B| over the source's t range [t0, t1], the one `growth` carries past
+    // this side; `pb`'s own bound holds over `pb`'s box, the opposite side's extension included
+    let certified = from.bound();
+    let bound = pb.bound().max(certified * growth + grown.extension) * (1.0 + gamma(2));
     if !bound.is_finite() {
         return Err(SolidError::ExtendRefused {
             operation: OP,

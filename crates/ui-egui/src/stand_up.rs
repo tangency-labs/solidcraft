@@ -95,7 +95,7 @@ fn remember(app: &mut SolveApp, answer: Answer) {
 }
 
 /// How long the note stays up when nobody is pointing at it, in seconds.
-pub const NOTE_SECONDS: f64 = 10.0;
+pub use crate::ui_kit::present::notices::STAND_UP_SECONDS as NOTE_SECONDS;
 
 // Which way a just-opened file seems to stand (`upright`). A part rests on its flat faces: the
 // planar area facing down Z (a Z-up file's base) is weighed against the larger of the planar
@@ -451,22 +451,27 @@ pub(crate) fn note_pending(app: &SolveApp) -> bool {
     app.stand_up_note && app.stand_up.is_some()
 }
 
-/// The note due this frame, as its text, for the shared toast (`viewport::transient_messages`) to
-/// draw with the buttons `note_labels`. Its clock starts the first frame it is drawn; after
+pub(crate) fn note_message(app: &SolveApp) -> Option<&'static str> {
+    note_pending(app).then_some(if app.stand_up_assembly {
+        "Did this assembly open the wrong way up?"
+    } else {
+        "Did this part open the wrong way up?"
+    })
+}
+
+/// The note's clock starts the first frame it is drawn. After
 /// `NOTE_SECONDS` without the pointer on it (`note_keep`) it goes, leaving the file as it opened.
-pub(crate) fn note_due(app: &mut SolveApp, ctx: &egui::Context) -> Option<String> {
+pub(crate) fn note_due(app: &mut SolveApp, ctx: &egui::Context) -> Option<&'static str> {
     if !note_pending(app) {
         return None;
     }
     let now = ctx.input(|i| i.time);
     let since = *app.stand_up_note_since.get_or_insert(now);
-    let shown = now - since;
-    if !shown.is_finite() || shown >= NOTE_SECONDS {
+    if crate::ui_kit::present::notices::expired(since, now, NOTE_SECONDS) {
         leave(app);
         return None;
     }
-    let text = if app.stand_up_assembly { "Did this assembly open the wrong way up?" } else { "Did this part open the wrong way up?" };
-    Some(solidcraft_ui_text::tr_label(text).to_string())
+    note_message(app)
 }
 
 /// The handles of the note's buttons, in order: the quarter turn, then turning the offer off. They
@@ -479,9 +484,7 @@ pub const NOTE_HANDLES: [&str; 2] = ["stand_up:stand", "stand_up:never"];
 pub const NOTE_CLOSE_HANDLES: [&str; 2] = ["toast:stand_up:close", "stand_up:dismiss"];
 
 /// The note's button labels, in the order of `NOTE_HANDLES`.
-pub(crate) fn note_labels() -> [String; 2] {
-    [solidcraft_ui_text::tr_label("Stand it up").to_string(), solidcraft_ui_text::tr_label("Don't ask again").to_string()]
-}
+pub(crate) const NOTE_LABELS: [&str; 2] = ["Stand it up", "Don't ask again"];
 
 /// The share of the note's time left now, 1 to 0, for the countdown ring around its close (×).
 /// Pointing at it (`note_keep`) starts its time again, so the ring is full while it is pointed at.
@@ -492,8 +495,8 @@ pub(crate) fn note_left(app: &SolveApp, ctx: &egui::Context) -> f32 {
 
 /// The note was drawn at `rect`: a pointer on it keeps it from going.
 pub(crate) fn note_keep(app: &mut SolveApp, ctx: &egui::Context, rect: egui::Rect) {
-    if ctx.input(|i| i.pointer.hover_pos()).is_some_and(|pos| rect.contains(pos)) {
-        app.stand_up_note_since = Some(ctx.input(|i| i.time));
+    if let Some(now) = crate::ui_kit::present::notices::hover_time(ctx, rect) {
+        app.stand_up_note_since = Some(now);
     }
 }
 
