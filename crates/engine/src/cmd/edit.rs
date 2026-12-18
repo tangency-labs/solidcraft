@@ -2221,6 +2221,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     resolve_feature_names(&mut v, &s.doc, f.component, cmd)?;
     let mut nf: Feature = serde_json::from_value(v.clone()).map_err(|e| bad(cmd, format!("invalid feature: {e}")))?;
     nf.id = f.id;
+    // The default pick stays with the features whose default it is, also across an edit that
+    // turns an extrude thin (#33362).
+    super::features::check_drawn_material(&nf.kind, cmd)?;
     if set.get("body_names").is_some() {
         // The names a body is made with are checked as `body.rename` and the commands that make bodies check them.
         super::features::checked_body_names(&mut nf.body_names).map_err(|e| bad(cmd, e))?;
