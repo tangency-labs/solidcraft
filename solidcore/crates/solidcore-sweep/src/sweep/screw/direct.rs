@@ -51,6 +51,16 @@ fn undefined_topo() -> TopologyData {
     }
 }
 
+/// The index after `i` of a closed loop of `n` (`i < n`): `i + 1`, or 0 after the last. The
+/// remainder `(i + 1) % n` without a divisor that could be nought.
+fn next_index(i: usize, n: usize) -> usize {
+    if i + 1 < n {
+        i + 1
+    } else {
+        0
+    }
+}
+
 /// 2D straight-line B-spline from `p0` to `p1` parameterized over `ivl`.
 fn uv_line(p0: Point2, p1: Point2, ivl: Extent1d) -> Result<Curve> {
     let pts = [Point3::new(p0.x, p0.y, 0.0), Point3::new(p1.x, p1.y, 0.0)];
@@ -101,8 +111,8 @@ fn closed_meridian_loop(
     if plane_nearest(walls, m.o, m.k, e, reach).is_none() {
         return Ok(None);
     }
-    let mut verts = Vec::with_capacity(n);
-    let mut ends_all = Vec::with_capacity(n);
+    let mut verts = Vec::new();
+    let mut ends_all = Vec::new();
     for curve in profile {
         if !matches!(
             curve.kind(),
@@ -120,7 +130,7 @@ fn closed_meridian_loop(
     }
     for i in 0..n {
         let end_i = at(&ends_all, i)?.end;
-        let next_start = at(&ends_all, (i + 1) % n)?.start;
+        let next_start = at(&ends_all, next_index(i, n))?.start;
         if (end_i - next_start).length() > tol {
             return Ok(None);
         }
@@ -234,7 +244,7 @@ impl<'a> GridBuilder<'a> {
         }
         let n_prof = self.profile.len();
         let p0_idx = c_idx;
-        let p1_idx = (c_idx + 1) % n_prof;
+        let p1_idx = next_index(c_idx, n_prof);
         let sv = self.vertex(p0_idx, b_idx)?;
         let ev = self.vertex(p1_idx, b_idx)?;
         let curve = if is_line_cyl {
@@ -335,7 +345,7 @@ pub(super) fn try_sweep_pieces_direct(
     let mut grid = GridBuilder::new(m, profile, &verts, &breaks, &pieces);
 
     // 4. Build all faces (cylinder pieces, walls, caps) with exact UV trim curves.
-    let mut pending: Vec<PendingFace> = Vec::with_capacity(n_pieces * n_prof + 2);
+    let mut pending: Vec<PendingFace> = Vec::new();
     for &(g_start, g_end) in &groups {
         let group = pieces
             .get(g_start..g_end)
@@ -349,7 +359,7 @@ pub(super) fn try_sweep_pieces_direct(
             k.check_cancelled(OP)?;
             let r = *at(radius, c)?;
             let p0_idx = c;
-            let p1_idx = (c + 1) % n_prof;
+            let p1_idx = next_index(c, n_prof);
             if r > 0.0 && const_offset {
                 let a_pt = *at(&verts, p0_idx)?;
                 let b_pt = *at(&verts, p1_idx)?;
@@ -482,7 +492,7 @@ pub(super) fn try_sweep_pieces_direct(
             let u1 = domain.u_interval().max();
             let e_start = grid.profile_edge(k, c, g_start, false)?;
             let e_end = grid.profile_edge(k, c, g_end, false)?;
-            let mut loop_edges = Vec::with_capacity(2 + 2 * (g_end - g_start));
+            let mut loop_edges = Vec::new();
             // Bottom: u0 -> u1 at v = t0
             loop_edges.push((
                 e_start,
@@ -572,7 +582,7 @@ pub(super) fn try_sweep_pieces_direct(
         let pad = 0.25 * max2(u_max - u_min, v_max - v_min) + 1e-2;
         let cap_dom = Extent2d::from_bounds(u_min - pad, v_min - pad, u_max + pad, v_max + pad);
 
-        let mut loop_edges = Vec::with_capacity(n_prof);
+        let mut loop_edges = Vec::new();
         // Swapping the cap axes at the far end reverses the winding.
         let forward = area_pos == is_start;
         for i in 0..n_prof {
@@ -734,7 +744,7 @@ pub(super) fn try_sweep_pieces_direct(
     }
 
     // Faces, loops, edgeuses & UV trim curves.
-    let mut wall_map: Vec<(usize, usize)> = Vec::with_capacity(n_faces);
+    let mut wall_map: Vec<(usize, usize)> = Vec::new();
     let mut eu_idx = 0usize;
     for (fi, f) in pending.into_iter().enumerate() {
         if let Some(c) = f.wall_curve {
@@ -812,7 +822,7 @@ pub(super) fn try_sweep_pieces_direct(
     brep.refresh_cached_topology();
 
     let face_list = brep.face_list().to_vec();
-    let mut wall_faces = Vec::with_capacity(wall_map.len());
+    let mut wall_faces = Vec::new();
     for (fi, c) in wall_map {
         let fid = *at(&face_list, fi).map_err(|_| bad("direct screw face index"))?;
         wall_faces.push((fid, c));
