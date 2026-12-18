@@ -2447,12 +2447,24 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         };
         // The bodies whose faces decide, as `solid.hole` chooses them: those named, every body for
         // `*`, else the bodies a pick at the position met.
-        let scope: Vec<String> = match (nf.participants.iter().any(|b| b == "*"), nf.participants.is_empty()) {
-            (true, _) => Vec::new(),
-            (false, true) => super::features::picked_bodies(s, spot).unwrap_or_default(),
-            (false, false) => nf.participants.clone(),
-        };
         let st = s.model.state_before(id);
+        let scope: Vec<String> = if nf.participants.iter().any(|b| b == "*") {
+            Vec::new()
+        } else if !nf.participant_features.is_empty() {
+            let mut names = nf.participants.clone();
+            for fid in &nf.participant_features {
+                for name in st.feature_body_names(fid.0) {
+                    if !names.iter().any(|n| n == name) {
+                        names.push(name.to_string());
+                    }
+                }
+            }
+            names
+        } else if nf.participants.is_empty() {
+            super::features::picked_bodies(s, spot).unwrap_or_default()
+        } else {
+            nf.participants.clone()
+        };
         let face = solidcraft_doc::hole_direction_at(&st, spot, &scope);
         *direction = solidcraft_doc::dir_expr(face.ok_or_else(|| bad(cmd, "no face at the hole's position, so it has no normal to drill along"))?);
     }
@@ -5023,7 +5035,12 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     // them changes them (#17623), rather than the old participants overriding them. An explicitly
     // empty `targets: []` on a Hole clears stored participants back to automatic scoping (#25466).
     let explicit_participants = params.get("participants").is_some();
-    let has_target_features_param = params.get("target_features").and_then(Value::as_array).is_some_and(|t| !t.is_empty());
+    let has_target_features_param = params.get("target_features").is_some_and(|v| match v {
+        Value::Array(a) => !a.is_empty(),
+        Value::Number(_) => true,
+        Value::String(s) => !s.trim().is_empty(),
+        _ => false,
+    });
     let targets_are_participants = matches!(
         old.kind,
         FeatureKind::Hole { .. }

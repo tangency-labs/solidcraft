@@ -4690,6 +4690,79 @@ fn feature_body_selection_participant_features_for_primitives_and_holes() {
         let expected = 1000.0 + std::f64::consts::PI * 4.0 * 5.0;
         assert!((vol(&s, "Keep") - expected).abs() < 1e-2, "Keep expected {expected}, got {}", vol(&s, "Keep"));
     }
+
+    // 4. Review regressions: reject `"*"` + `target_features`, scalar `target_features` on
+    //    `timeline.redefine`, `timeline.copy`/`paste` preserving `participant_features`, and
+    //    implicit Hole direction at a shared face scoped by `target_features`.
+    {
+        let mut s = strict();
+        let a_id = s
+            .execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "A", "name": "BoxA"}))
+            .unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        let b_id = s
+            .execute(
+                "solid.box",
+                &json!({"length": 10, "width": 10, "height": 10, "corner": [10, 0, 0], "operation": "new", "body_name": "B", "name": "BoxB"}),
+            )
+            .unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+
+        // Reject `"*"` combined with `target_features`.
+        let err = s
+            .execute(
+                "solid.box",
+                &json!({"length": 4, "width": 4, "height": 4, "corner": [8, 3, 3], "operation": "cut", "targets": ["*"], "target_features": [b_id]}),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("target_features"), "expected refusal for `*` + target_features, got: {err}");
+
+        // Implicit Hole direction at the shared x=10 face targeting only BoxB must drill into B (+X), not A (-X).
+        let hole_id = s
+            .execute("solid.hole", &json!({"position": [10, 5, 5], "diameter": 4, "depth": 5, "target_features": [b_id], "name": "SharedHole"}))
+            .unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        let hole_vol = std::f64::consts::PI * 4.0 * 5.0;
+        assert!((vol(&s, "A") - 1000.0).abs() < 1e-3, "A must stay untouched: {}", vol(&s, "A"));
+        assert!((vol(&s, "B") - (1000.0 - hole_vol)).abs() < 1e-2, "B must be drilled inward: {}", vol(&s, "B"));
+
+        // Redefining a cut with scalar `"target_features": "BoxB"` replaces old static `targets: ["A"]`.
+        let cut_id = s
+            .execute(
+                "solid.box",
+                &json!({"length": 6, "width": 4, "height": 4, "corner": [7, 3, 3], "operation": "cut", "targets": ["A"], "name": "ScalarCut"}),
+            )
+            .unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        s.execute(
+            "timeline.redefine",
+            &json!({
+                "feature": cut_id,
+                "command": "solid.box",
+                "params": {"length": 6, "width": 4, "height": 4, "corner": [7, 3, 3], "operation": "cut", "target_features": "BoxB"}
+            }),
+        )
+        .unwrap();
+        assert!(s.doc.feature(cut_id).unwrap().participants.is_empty(), "scalar target_features must clear old participants");
+        assert_eq!(s.doc.feature(cut_id).unwrap().participant_features, vec![solidcraft_doc::FeatureId(b_id)]);
+
+        // Same-design `timeline.copy` + `timeline.paste` preserves & remaps `participant_features`.
+        let _ = a_id;
+        s.execute("timeline.copy", &json!({"features": [hole_id]})).unwrap();
+        s.execute("timeline.paste", &json!({})).unwrap();
+        let pasted_id = s.doc.features.last().unwrap().id;
+        assert_ne!(pasted_id, hole_id);
+        assert_eq!(
+            s.doc.feature(pasted_id).unwrap().participant_features,
+            vec![solidcraft_doc::FeatureId(b_id)],
+            "timeline.paste must keep unmapped upstream participant_features"
+        );
+    }
 }
 
 /// #29925: a ball r 0.1 with a hole r 0.05 cut through it, the hole's axis 0.05001 from the
