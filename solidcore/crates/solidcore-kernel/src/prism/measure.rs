@@ -14,8 +14,8 @@
 //!   pair of rows a translation along the direction within its hull's bound). Each wall stands
 //!   on cap edges at both levels (its support read in the frame is the cap's), its other edges
 //!   lines along the direction.
-//! - **The section:** the caps' loops matched one to one; a convex straight outline or a circle
-//!   with separated round holes (the profiles the separation proof covers).
+//! - **The section:** the caps' loops matched one to one; a simple line/arc outline of
+//!   winding one with separated round holes.
 //! - **The volume:** the section's area interval, widened by the strip the corridor allows,
 //!   times the height's interval.
 //!
@@ -810,8 +810,7 @@ fn certificate(k: &Kernel, b: &Brep, size: f64, frame: &Frame, tol: f64) -> Opti
     })
 }
 
-/// The material the separation proof covers: one outer loop, a convex straight outline or a
-/// circle, with separated circular holes inside it.
+/// One simple line/arc outer loop of winding one, with separated circular holes inside it.
 fn separated_material(loops: &[CapLoop], clearance: f64, work: &mut usize) -> Option<()> {
     let mut outers = loops.iter().filter(|l| l.area.lo > 0.0);
     let outer = outers.next()?;
@@ -821,29 +820,40 @@ fn separated_material(loops: &[CapLoop], clearance: f64, work: &mut usize) -> Op
     let outer_circle = circle(&outer.segments, clearance);
     if outer_circle.is_none() {
         *work = work.checked_sub(outer.segments.len().checked_mul(outer.segments.len())?)?;
-        for s in &outer.segments {
-            let Seg2::Line { a, b } = *s else { return None };
-            let delta = b - a;
-            if delta.length() <= clearance {
-                return None;
-            }
-            for t in &outer.segments {
-                if cross2(delta, t.start() - a) < -clearance * delta.length() {
-                    return None;
-                }
-            }
+        if super::profile::loop_crosses(&outer.segments, &[], clearance) {
+            return None;
         }
+        let direction = |s: &Seg2, end: bool| -> Option<Vec2> {
+            match *s {
+                Seg2::Line { a, b } => Some(b - a),
+                Seg2::Arc { start, sweep, .. } => {
+                    let angle = start + if end { sweep } else { 0.0 };
+                    Some(Vec2::new(-det::sin(angle), det::cos(angle)) * sweep.signum())
+                }
+                _ => None,
+            }
+        };
         let mut turn = 0.0;
         let mut angular_error = 0.0;
         let next = outer.segments.iter().cycle().skip(1);
         for (i, (s, nx)) in outer.segments.iter().zip(next).enumerate() {
-            let Seg2::Line { a, b } = *s else { return None };
-            let x = b - a;
-            let y = nx.end() - nx.start();
+            let length = match *s {
+                Seg2::Line { a, b } => a.distance(b),
+                Seg2::Arc { radius, sweep, .. } => {
+                    turn += sweep;
+                    radius * sweep.abs()
+                }
+                _ => return None,
+            };
+            if length <= clearance {
+                return None;
+            }
+            let x = direction(s, true)?;
+            let y = direction(nx, false)?;
             turn += det::atan2(cross2(x, y), x.dot(y));
-            angular_error += clearance * 8.0 / x.length() + 256.0 * f64::EPSILON;
+            angular_error += clearance * 8.0 / length + 256.0 * f64::EPSILON;
             for (j, t) in outer.segments.iter().enumerate() {
-                if i != j && a.distance(t.start()) <= clearance {
+                if i != j && s.start().distance(t.start()) <= clearance {
                     return None;
                 }
             }
@@ -867,11 +877,23 @@ fn separated_material(loops: &[CapLoop], clearance: f64, work: &mut usize) -> Op
             }
         } else {
             *work = work.checked_sub(outer.segments.len())?;
-            for s in &outer.segments {
-                let Seg2::Line { a, b } = *s else { return None };
-                if cross2(b - a, center - a) / (b - a).length() <= radius + clearance {
-                    return None;
-                }
+            // A disk is inside a simple outline when its centre and boundary
+            // are inside and its expanded boundary does not meet the outline.
+            // This also works at a re-entrant tread, where supporting half-planes do not.
+            let expanded = Seg2::Arc {
+                center,
+                radius: radius + clearance,
+                start: 0.0,
+                sweep: TAU,
+            };
+            let outline = Loop2 {
+                segs: outer.segments.clone(),
+            };
+            if super::profile::loops_meet(&outer.segments, &[expanded], clearance)
+                || !outline.holds(center)?
+                || !outline.holds(expanded.start())?
+            {
+                return None;
             }
         }
         *work = work.checked_sub(holes.len())?;
@@ -1822,6 +1844,76 @@ mod tests {
             area: Interval::enclosing(800.0, 1e-8).unwrap(),
         };
         assert!(separated_material(&[doubled], 1e-6, &mut 16_000_000).is_none());
+    }
+
+    #[test]
+    fn stepped_line_and_arc_sections_have_separated_material() {
+        let p = |x: f64, y: f64| Point2::new(x, y);
+        let corners = [
+            p(0.0, 0.0),
+            p(20.0, 0.0),
+            p(20.0, 3.0),
+            p(12.0, 3.0),
+            p(12.0, 4.5),
+            p(0.0, 4.5),
+        ];
+        let planar = CapLoop {
+            segments: corners
+                .iter()
+                .zip(corners.iter().cycle().skip(1))
+                .map(|(a, b)| Seg2::Line { a: *a, b: *b })
+                .collect(),
+            area: Interval::enclosing(78.0, 1e-8).unwrap(),
+        };
+        let radial = CapLoop {
+            segments: vec![
+                Seg2::Arc {
+                    center: Vec2::ZERO,
+                    radius: 11.0,
+                    start: 0.0,
+                    sweep: PI / 2.0,
+                },
+                Seg2::Line {
+                    a: p(0.0, 11.0),
+                    b: p(0.0, 12.5),
+                },
+                Seg2::Arc {
+                    center: Vec2::ZERO,
+                    radius: 12.5,
+                    start: PI / 2.0,
+                    sweep: PI / 2.0,
+                },
+                Seg2::Line {
+                    a: p(-12.5, 0.0),
+                    b: p(11.0, 0.0),
+                },
+            ],
+            area: Interval::enclosing(277.25 * PI / 4.0, 1e-8).unwrap(),
+        };
+        for outer in [planar, radial] {
+            assert!(
+                separated_material(std::slice::from_ref(&outer), 1e-6, &mut 16_000_000).is_some()
+            );
+            for (center, radius, accepted) in [
+                (p(5.0, 1.5), 1.0, true),
+                (p(5.0, 1.5), 30.0, false),
+                (p(5.0, 1.5), 1.5, false),
+            ] {
+                let hole = CapLoop {
+                    segments: vec![Seg2::Arc {
+                        center,
+                        radius,
+                        start: 0.0,
+                        sweep: -TAU,
+                    }],
+                    area: Interval::enclosing(-PI * radius * radius, 1e-8).unwrap(),
+                };
+                assert_eq!(
+                    separated_material(&[outer.clone(), hole], 1e-6, &mut 16_000_000).is_some(),
+                    accepted
+                );
+            }
+        }
     }
 }
 
