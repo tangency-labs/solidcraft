@@ -427,10 +427,12 @@ pub fn reach(polygon: &[P2], from: P2) -> f64 {
 /// the heights along the plane's normal (`x × y`) its corners span. `faces` are the body's
 /// faces, each its surface and its outer loop's corners in order. `None` unless two faces are
 /// planes with one normal (the ends) and every other face is a plane along that normal (a
-/// side), so that every slice square to it is the same polygon.
+/// side), so that every slice square to it is the same polygon, and `moves` keeps the ends'
+/// planes on themselves.
 #[must_use]
 pub fn prism_of(
     faces: &[(crate::eval::geometry::Surface, Vec<V>)],
+    moves: &Moves,
 ) -> Option<(Plane, Vec<P2>, [f64; 2])> {
     use crate::eval::geometry::Surface;
     let normal = |s: &Surface| -> Option<(V, V, V)> {
@@ -462,10 +464,11 @@ pub fn prism_of(
     let along = |a: V, b: V| norm(cross(a, b)) <= 1e-9;
     let square = |a: V, b: V| dot(a, b).abs() <= 1e-9;
     let (end, &(origin, x, n)) = planes.iter().enumerate().find(|&(i, &(_, _, n))| {
-        planes
-            .iter()
-            .enumerate()
-            .all(|(j, &(_, _, m))| j == i || along(m, n) || square(m, n))
+        keeps_plane(moves, n)
+            && planes
+                .iter()
+                .enumerate()
+                .all(|(j, &(_, _, m))| j == i || along(m, n) || square(m, n))
             && planes.iter().filter(|&&(_, _, m)| along(m, n)).count() == 2
     })?;
     let y = cross(n, x);

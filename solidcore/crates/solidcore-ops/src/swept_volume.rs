@@ -1162,7 +1162,7 @@ pub fn swept_volume_moved(body: &Body, moves: &Moves) -> Result<Body> {
         }
         faces.push((surface_of(&face.surface)?, corners));
     }
-    let Some((plane, polygon, [low, high])) = kernel::planar::prism_of(&faces) else {
+    let Some((plane, polygon, [low, high])) = kernel::planar::prism_of(&faces, &moves) else {
         return Err(unsupported_moved());
     };
     let first = polygon.first().copied().ok_or(Error::Exception)?;
