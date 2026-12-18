@@ -317,7 +317,8 @@ pub(crate) fn show<R: Default>(
         // Typing forgets the handle drags before Undo is read, as the main window's tracker does.
         let typed = crate::dialog_drag_undo::typed(&ctx);
         // Undo and Redo first, as the main window takes them before its fields (#22838).
-        let step = (!typed && !chords.blocked)
+        let popup = egui::Popup::is_any_open(&ctx) || crate::ui_kit::Menu::any_open(&ctx);
+        let step = (!typed && !chords.blocked && !popup)
             .then(|| {
                 crate::dialog_drag_undo::pressed(&ctx, chords.value_focus, |key| {
                     if chords.undo.iter().any(|k| k == key) {
@@ -334,7 +335,7 @@ pub(crate) fn show<R: Default>(
         // run, in the main window's next frame, which is asked for here: the press and release
         // may both be handled before it, and nothing else would wake it.
         // With a field holding the keyboard, only an Enter bound with a modifier is the app's.
-        if !chords.blocked && !egui::Popup::is_any_open(&ctx) && !crate::ui_kit::Menu::any_open(&ctx) {
+        if !chords.blocked && !popup {
             let field = ctx.memory(|m| m.focused().is_some());
             let presses = ctx.input(|i| {
                 crate::keymap::chord_keys(i)

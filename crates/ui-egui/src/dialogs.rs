@@ -7856,6 +7856,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // The editor loses the keyboard while the click is still being handled, possibly in a later
     // pass of the same frame, so give it back once the pointer is idle again.
     let pointer_busy = ctx.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released());
+    // A field the dialog's own window is asked to focus, which it takes in its next pass.
+    let mut queued_focus = None;
     if d.restore_value_focus && !pointer_busy {
         d.restore_value_focus = false;
         let target = value_fields.iter().position(|(id, _)| Some(*id) == d.value_focus).or((!value_fields.is_empty()).then_some(0));
@@ -7863,6 +7865,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             d.focus = false;
             if own_window && at < form_fields && crate::dialog_window::shows(&app.dialog_window, &d) {
                 crate::dialog_window::focus_field(&mut app.dialog_window, id, length);
+                queued_focus = Some(id);
                 ctx.request_repaint();
             } else {
                 crate::dialog_window::select_field(ctx, id, length);
@@ -7877,7 +7880,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     if d.restore_value_focus {
         ctx.request_repaint();
     } else {
-        d.value_focus = focused.filter(|id| value_fields.iter().any(|(field, _)| field == id));
+        d.value_focus = queued_focus.or(focused).filter(|id| value_fields.iter().any(|(field, _)| field == id));
         // A value field clicked into: the pick field no longer waits.
         if d.value_focus.is_some() {
             d.awaiting_pick = false;
