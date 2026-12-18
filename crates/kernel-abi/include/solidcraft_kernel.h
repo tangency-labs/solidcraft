@@ -108,6 +108,8 @@ typedef struct {
     uint8_t (*stop_poll)(void *stop);    /* 1 once stopped; any thread */
     void (*stop_end)(void *stop);        /* once, after the call; never poll it after */
     uint32_t (*rigor)(void); /* the calling thread's rigor: 0 certified, 1 fast */
+    uint32_t (*validation)(void); /* the calling thread's validation scope: 0 none, 1 each step, 2 each feature, 3 off, 4 off recording */
+    void (*validation_note)(uint32_t what); /* 1 a check was left for the feature's end, 2 diverged */
 } SckHost;
 
 typedef struct {

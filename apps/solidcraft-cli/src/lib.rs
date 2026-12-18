@@ -322,6 +322,13 @@ fn load_kernel_libraries(extra: &[String]) {
     solidcraft_kernel_dylib::set_stop_source(|| {
         solidcraft_engine::kernel::stop_token().map(|t| Box::new(move || t.is_cancelled()) as Box<dyn Fn() -> bool + Send + Sync>)
     });
+    // Its steps run in the evaluation's validation scope, and leave their checks to the
+    // feature's end as solidcore's do.
+    solidcraft_kernel_dylib::set_validation_source(solidcraft_kernel_dylib::ValidationSource {
+        now: solidcraft_engine::kernel::validating_now,
+        left_for_later: solidcraft_engine::kernel::left_for_later,
+        diverged: solidcraft_engine::kernel::not_recordable,
+    });
     let dir = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|d| d.join("kernels")));
     let mut loaded = dir.map(|d| solidcraft_kernel_dylib::load_dir(&d)).unwrap_or_default();
     for path in extra {

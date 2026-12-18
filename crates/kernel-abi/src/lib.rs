@@ -50,6 +50,14 @@ pub struct SckHost {
     /// The rigor of the host's work on the calling thread ("Certify geometry"): 0 certified, 1
     /// fast. The library runs each call at it, as a compiled-in kernel reads it from its thread.
     pub rigor: unsafe extern "C" fn() -> u32,
+    /// The validation scope over the host's work on the calling thread: 0 none, 1 each step, 2
+    /// each feature, 3 off, 4 off and recording. The library runs each operation in it, as a
+    /// compiled-in kernel's steps read it from their thread.
+    pub validation: unsafe extern "C" fn() -> u32,
+    /// What the library's steps did in that scope: 1 a check was left to the end of the
+    /// feature (the host then checks the bodies the feature keeps), 2 the work diverged from
+    /// each-feature's under a recording off.
+    pub validation_note: unsafe extern "C" fn(what: u32),
 }
 
 /// What a call says: [`status::OK`], or why not.

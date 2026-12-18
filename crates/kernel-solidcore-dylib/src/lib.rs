@@ -29,5 +29,8 @@ solidcraft_kernel_abi_export::export_kernel!(
     |rigor| {
         use solidcraft_kernel_api::runtime::Runtime as _;
         solidcraft_kernel_solidcore::Solidcore.set_thread_rigor(rigor);
-    }
+    },
+    // The host's validation scope (when SMLib's checks run) reaches solidcore's steps, and what
+    // they left for the end of the feature reaches the host.
+    |mode, record, f| solidcraft_kernel_solidcore::validating_recorded(mode, record, f).1
 );

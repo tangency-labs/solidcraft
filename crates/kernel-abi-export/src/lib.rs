@@ -37,12 +37,19 @@ macro_rules! export_kernel {
         $crate::export_kernel!($name, $make, $stop, |_| {});
     };
     ($name:literal, $make:expr, $stop:expr, $rigor:expr) => {
+        $crate::export_kernel!($name, $make, $stop, $rigor, |_, _, f| {
+            f();
+            $crate::ValidationRecorded::default()
+        });
+    };
+    ($name:literal, $make:expr, $stop:expr, $rigor:expr, $validating:expr) => {
         /// The library's one entry ([`solidcraft_kernel_abi::ENTRY_SYMBOL`]).
         #[unsafe(no_mangle)]
         #[allow(unsafe_code)]
         pub unsafe extern "C" fn solidcraft_kernel_v1(host_major: u32, host_minor: u32, host: *const $crate::SckHost) -> *const $crate::SckKernelV1 {
             $crate::set_stop_maker($stop);
             $crate::set_rigor_tell($rigor);
+            $crate::set_validating($validating);
             // SAFETY: the host passes its table, alive as long as the program, or null.
             unsafe {
                 $crate::entry(
@@ -561,11 +568,62 @@ fn at_host_rigor<R>(f: impl FnOnce() -> R) -> R {
     )
 }
 
+pub use solidcraft_kernel_api::validation::{Recorded as ValidationRecorded, Validation};
+
+/// How the kernel runs an operation in a validation scope (`mode`, and whether it records under
+/// `Off`), and what its steps did there: solidcore's `validating_recorded`
+/// ([`export_kernel!`]'s fifth argument). Without one the kernel's steps run as outside any scope.
+pub type Validating = fn(Validation, bool, &mut dyn FnMut()) -> ValidationRecorded;
+static VALIDATING: OnceLock<Validating> = OnceLock::new();
+
+/// The kernel's way of running work in a validation scope ([`export_kernel!`]).
+pub fn set_validating(run: Validating) {
+    let _ = VALIDATING.set(run);
+}
+
+/// Runs `f` in the host's validation scope over the calling thread, and tells the host what its
+/// steps left for the end of the feature: as a compiled-in kernel's steps read and mark the scope
+/// on the thread they run on. `None` only if the kernel's runner never ran `f`, as
+/// [`stoppable`]'s `None`.
+fn in_host_validation<R>(f: impl FnOnce() -> Option<R>) -> Option<R> {
+    let (Some(HostRef(host)), Some(run)) = (HOST.get(), VALIDATING.get()) else { return f() };
+    // SAFETY: the host's function, on the calling thread.
+    let (mode, record) = match unsafe { (host.validation)() } {
+        1 => (Validation::EachStep, false),
+        2 => (Validation::EachFeature, false),
+        3 => (Validation::Off, false),
+        4 => (Validation::Off, true),
+        _ => return f(),
+    };
+    let mut f = Some(f);
+    let mut out = None;
+    let recorded = run(mode, record, &mut || {
+        if let Some(f) = f.take() {
+            out = Some(f());
+        }
+    });
+    // SAFETY: the host's function, on the calling thread.
+    unsafe {
+        if recorded.deferred {
+            (host.validation_note)(1);
+        }
+        if recorded.diverged {
+            (host.validation_note)(2);
+        }
+    }
+    match (out, f) {
+        (Some(out), _) => out,
+        // A runner that never ran the work: run it outside the scope.
+        (None, Some(f)) => f(),
+        (None, None) => None,
+    }
+}
+
 /// [`guard`] for an operation: run under the host's stop over the call ([`stoppable`]).
 fn guard_op(call: &str, err: *mut SckBytes, f: impl FnOnce() -> Result<(), Fail>) -> SckStatus {
     handed_reset();
     let ran = catch_unwind(AssertUnwindSafe(|| {
-        at_host_rigor(|| stoppable(f))
+        at_host_rigor(|| in_host_validation(|| stoppable(f)))
             .unwrap_or_else(|| Err(Fail::Error(BackendError::Failed(format!("{call}: the kernel's stop did not run the call")))))
     }));
     finish(call, err, ran)

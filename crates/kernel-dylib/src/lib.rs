@@ -132,6 +132,48 @@ unsafe extern "C" fn host_rigor() -> u32 {
     }
 }
 
+/// Where a library's operations find the validation scope over the host's work, and how they
+/// tell the host what their steps left for later ([`set_validation_source`]).
+#[derive(Clone, Copy, Debug)]
+pub struct ValidationSource {
+    /// The scope over this thread's work: its mode, and whether it records under `Off`.
+    pub now: fn() -> Option<(solidcraft_kernel_api::validation::Validation, bool)>,
+    /// A step left its check to the end of the feature.
+    pub left_for_later: fn(),
+    /// The work diverged from each-feature's under a recording `Off`.
+    pub diverged: fn(),
+}
+
+static VALIDATION_SOURCE: std::sync::OnceLock<ValidationSource> = std::sync::OnceLock::new();
+
+/// Where a library's operations find the host's validation scope: set once by the composition
+/// root, before the first call. Without it a library's steps run as outside any scope (no step
+/// checks its result), and the host's feature-end check never runs on their bodies.
+pub fn set_validation_source(source: ValidationSource) {
+    let _ = VALIDATION_SOURCE.set(source);
+}
+
+unsafe extern "C" fn host_validation() -> u32 {
+    use solidcraft_kernel_api::validation::Validation;
+    match VALIDATION_SOURCE.get().and_then(|s| (s.now)()) {
+        None => 0,
+        Some((Validation::EachStep, _)) => 1,
+        Some((Validation::EachFeature, _)) => 2,
+        Some((Validation::Off, false)) => 3,
+        Some((Validation::Off, true)) => 4,
+    }
+}
+
+unsafe extern "C" fn host_validation_note(what: u32) {
+    if let Some(s) = VALIDATION_SOURCE.get() {
+        match what {
+            1 => (s.left_for_later)(),
+            2 => (s.diverged)(),
+            _ => {}
+        }
+    }
+}
+
 /// The host's table every library gets.
 static HOST: SckHost = SckHost {
     size: std::mem::size_of::<SckHost>() as u32,
@@ -141,6 +183,8 @@ static HOST: SckHost = SckHost {
     stop_poll: host_stop_poll,
     stop_end: host_stop_end,
     rigor: host_rigor,
+    validation: host_validation,
+    validation_note: host_validation_note,
 };
 
 /// Loads the kernel library at `path` and checks it: its entry, its ABI major version (equal to
