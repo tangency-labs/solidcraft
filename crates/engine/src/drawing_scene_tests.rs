@@ -260,6 +260,7 @@ fn labels(record: &Sheet) -> Set {
         &Lettering {
             units: String::new(),
             length_format: Default::default(),
+            alternate_unit: None,
             number: Default::default(),
             language: String::new(),
             font: String::new(),
@@ -1576,6 +1577,21 @@ fn a_fractions_tolerance_is_checked_from_the_fraction_it_shows() {
     assert!(read(&mut s, sixteenths).1, "at halves the drawing's dimension reads 4");
 }
 
+/// A drawing's second unit is part of what its dimensions are drawn in (#22084): setting one draws
+/// the sheet's dimensions again with the second value under the first, as a fresh sheet draws them,
+/// and taking it away draws them as they were.
+#[test]
+fn changing_the_second_unit_draws_the_dimensions_again() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    run(&mut s, "drawing.dimension.add", json!({"view": ids::encode(front), "kind": {"length": {"edge": [50, 0, 20]}}}));
+    let one = settled(&mut s, sheet);
+    run(&mut s, "drawing.set", json!({"alternate_unit": {"unit": "in", "decimals": 2, "place": "below"}}));
+    let two = settled(&mut s, sheet);
+    assert_ne!(bytes(&two.scene), bytes(&one.scene), "the sheet was drawn again");
+    assert_eq!(bytes(&two.scene), bytes(&built(&s, sheet).scene), "as a fresh sheet draws it");
+    run(&mut s, "drawing.set", json!({"alternate_unit": null}));
+    assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&one.scene), "and back");
+}
 /// A view drawn again takes its dimensions with it, through the view's job: that read asks for a
 /// font too, as the window's other reads do, so a step never waits for the search. The character is
 /// this test's alone.

@@ -5841,3 +5841,34 @@ fn a_drawing_file_never_opens_a_design_on_a_refused_path() {
     run(&mut opened, "doc.open", json!({"path": file}));
     assert_eq!(opened.path.as_deref(), Some(part.as_str()), "a design beside the drawing still opens");
 }
+
+/// A drawing shows no second unit unless told (#22084). `drawing.set` sets one, `null` takes it away,
+/// and it refuses a unit that isn't a length, too many decimals or an unknown place, with nothing
+/// changed. `drawing.inspect` reads it as it is saved.
+#[test]
+fn a_drawing_sets_a_second_unit_for_its_dimensions() {
+    use solidcraft_doc::display_units::{AlternatePlacement, AlternateUnit};
+    let mut s = design();
+    run(&mut s, "drawing.create", json!({"name": "Plate", "template": "iso-a4-part", "units": "mm"}));
+    assert_eq!(
+        (open_one(&s).alternate_unit.clone(), run(&mut s, "drawing.inspect", json!({}))["alternate_unit"].clone()),
+        (None, serde_json::Value::Null)
+    );
+    let inch = json!({"unit": "in", "decimals": 3, "place": "below"});
+    run(&mut s, "drawing.set", json!({"alternate_unit": inch}));
+    assert_eq!(open_one(&s).alternate_unit, Some(AlternateUnit { unit: "in".into(), decimals: 3, place: AlternatePlacement::Below }));
+    assert_eq!(run(&mut s, "drawing.inspect", json!({}))["alternate_unit"], inch);
+    let (steps, before) = (s.undo.len(), open_one(&s));
+    for p in [
+        json!({"alternate_unit": {"unit": "kg", "decimals": 3, "place": "below"}}),
+        json!({"alternate_unit": {"unit": "in", "decimals": 9, "place": "below"}}),
+        json!({"alternate_unit": {"unit": "in", "decimals": 3, "place": "left"}}),
+        json!({"alternate_unit": {"unit": "in", "decimals": 3}}),
+        json!({"alternate_unit": "in"}),
+    ] {
+        refused(&mut s, "drawing.set", p.clone());
+        assert!(Arc::ptr_eq(&open_one(&s), &before) && s.undo.len() == steps, "{p}: nothing changed");
+    }
+    run(&mut s, "drawing.set", json!({"alternate_unit": null}));
+    assert_eq!(open_one(&s).alternate_unit, None, "null takes it away");
+}

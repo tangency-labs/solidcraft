@@ -206,6 +206,7 @@ fn placing_leaves_the_callers_dimensions_as_they_were() {
         override_text: None,
         text_height: None,
         length_format: None,
+        alternate_unit: None,
         first_end: None,
         second_end: None,
         tolerance: None,
@@ -6711,4 +6712,32 @@ fn a_crossing_the_section_draws_wins_over_a_corner_hidden_bodies_share() {
     let wall = wall_past_hidden_boxes(&[[15.0, 0.0, 0.0], [10.0, -5.0, -5.0]]);
     assert_eq!(wall["record"]["kind"]["linear"]["b"]["crossing"]["edge"]["body"], json!("Tube"), "{wall}");
     assert!((wall["value"].as_f64().unwrap() - 15.0).abs() < 1e-9, "{wall}");
+}
+
+/// A dimension takes the drawing's second unit unless it chooses (#22084): `none`, or a unit of its
+/// own, on `drawing.dimension.add` or `edit`, and `drawing` takes the drawing's again. The box's top
+/// edge, 80 mm, reads 3.15 in after it or 8.0 cm under it; an angle never shows one; a word or record
+/// it can't read is refused with nothing changed.
+#[test]
+fn a_dimension_shows_the_drawings_second_unit_or_its_own() {
+    let (mut s, view) = front_view();
+    let view = ids::encode(view);
+    run(&mut s, "drawing.set", json!({"units": "mm", "alternate_unit": {"unit": "in", "decimals": 2, "place": "brackets"}}));
+    let added = run(&mut s, ADD, json!({"view": view, "kind": {"length": {"edge": [40, 0, 30]}}, "decimals": 0}))["dimension"].clone();
+    let text = |s: &mut Session| run(s, INSPECT, json!({"dimension": added}))["text"].as_str().map(str::to_owned);
+    assert_eq!(text(&mut s).as_deref(), Some("80 [3.15 in]"), "the drawing's");
+    run(&mut s, EDIT, json!({"dimension": added, "set": {"alternate_unit": "none"}}));
+    assert_eq!(text(&mut s).as_deref(), Some("80"), "none of its own");
+    run(&mut s, EDIT, json!({"dimension": added, "set": {"alternate_unit": {"unit": "cm", "decimals": 1, "place": "below"}}}));
+    assert_eq!(text(&mut s).as_deref(), Some("80\n8.0 cm"), "its own, under the first");
+    run(&mut s, EDIT, json!({"dimension": added, "set": {"alternate_unit": "drawing"}}));
+    assert_eq!(text(&mut s).as_deref(), Some("80 [3.15 in]"), "the drawing's again");
+    let steps = s.undo.len();
+    for hostile in [json!("inches"), json!({"unit": "deg", "decimals": 1, "place": "below"}), json!({"unit": "in"}), json!(2)] {
+        refused(&mut s, EDIT, json!({"dimension": added, "set": {"alternate_unit": hostile.clone()}}));
+        assert_eq!(s.undo.len(), steps, "{hostile}: nothing changed");
+    }
+    let own = json!({"unit": "in", "decimals": 2, "place": "brackets"});
+    let angle = run(&mut s, ADD, json!({"view": view, "kind": {"angle": {"a": [40, 0, 30], "b": [0, 0, 15]}}, "decimals": 1, "alternate_unit": own}));
+    assert_eq!(run(&mut s, INSPECT, json!({"dimension": angle["dimension"]}))["text"], json!("90.0°"), "an angle shows none");
 }

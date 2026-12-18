@@ -17,6 +17,7 @@ use solidcraft_doc::drawing::measure::{LinearDirection, Reading, SilhouetteSide}
 use solidcraft_geom::paper::annotate::EndStyle;
 
 use super::Point2;
+use super::drawing::SecondUnitChoice;
 use super::drawing_view::{EndStyleParam, ViewIdParam};
 use crate::drawing_dimension_paper::LineEnd;
 use crate::params;
@@ -617,6 +618,9 @@ pub struct AddParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "u8")]
     pub fraction_denominator: Option<u8>,
+    /// Its second unit (#22084): `drawing` (the default), `none`, or `{unit, decimals, place}`.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    pub alternate_unit: Option<SecondUnitChoice>,
     /// Shown instead of the number, which is still worked out.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
@@ -703,6 +707,10 @@ pub struct DimensionSet {
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "u8")]
     pub fraction_denominator: Option<u8>,
+    /// Its second unit (#22084): `drawing` to show the drawing's again, `none`, or
+    /// `{unit, decimals, place}`.
+    #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    pub alternate_unit: Option<SecondUnitChoice>,
     /// Tolerance or ISO 286 fit code (`{plus, minus}`, `{upper, lower}`, or `{fit: "H7"}`), or
     /// `null` to remove it.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]

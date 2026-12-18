@@ -12,6 +12,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<AddParams>(),
         &[
+            "alternate_unit",
             "decimals",
             "dry_run",
             "first_end",
@@ -35,6 +36,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<DimensionSet>(),
         &[
+            "alternate_unit",
             "decimals",
             "diameter",
             "direction",

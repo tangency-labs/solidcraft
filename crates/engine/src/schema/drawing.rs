@@ -5,6 +5,8 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
+use solidcraft_doc::display_units::AlternateUnit;
+use solidcraft_doc::drawing::dimension::SecondUnit;
 use solidcraft_doc::drawing::{Units, Updates};
 use solidcraft_geom::cell::Projection;
 use solidcraft_geom::revision::Numbering;
@@ -179,8 +181,67 @@ pub struct DrawingSetParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "u8")]
     pub fraction_denominator: Option<u8>,
+    /// The second unit its dimensions' lengths show (#22084), or `null` for none.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<SecondUnitParam>")]
+    pub alternate_unit: Option<Option<SecondUnitParam>>,
 }
 
+/// The JSON schema of a second unit (#22084), as a drawing saves it.
+fn second_unit_schema() -> Schema {
+    json_schema!({"type":"object","additionalProperties":false,"required":["unit","decimals","place"],"properties":{
+        "unit":{"type":"string","description":"a length unit, such as in or mm"},
+        "decimals":{"type":"integer","minimum":0,"maximum":solidcraft_doc::display_units::MAX_DECIMALS},
+        "place":{"type":"string","enum":["brackets","below"],"description":"after the first value, in brackets, or on a line under it"}}})
+}
+
+/// A second unit (#22084), `{unit, decimals, place}` as a drawing saves it, checked as it does.
+#[derive(Clone, Debug)]
+pub struct SecondUnitParam(pub AlternateUnit);
+
+impl<'de> Deserialize<'de> for SecondUnitParam {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let unit = AlternateUnit::deserialize(d)?;
+        unit.validate().map_err(D::Error::custom)?;
+        Ok(SecondUnitParam(unit))
+    }
+}
+
+impl JsonSchema for SecondUnitParam {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "SecondUnitParam".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        second_unit_schema()
+    }
+}
+
+/// A dimension's second unit (#22084): `drawing` (the drawing's), `none`, or a unit of its own.
+#[derive(Clone, Debug)]
+pub struct SecondUnitChoice(pub Option<SecondUnit>);
+
+impl<'de> Deserialize<'de> for SecondUnitChoice {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(d)?;
+        match value.as_str() {
+            Some("drawing") => Ok(SecondUnitChoice(None)),
+            Some("none") => Ok(SecondUnitChoice(Some(SecondUnit::None))),
+            Some(_) => Err(D::Error::custom("a second unit is drawing, none or {unit, decimals, place}")),
+            None => SecondUnitParam::deserialize(value).map(|unit| SecondUnitChoice(Some(SecondUnit::Unit(unit.0)))).map_err(D::Error::custom),
+        }
+    }
+}
+
+impl JsonSchema for SecondUnitChoice {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "SecondUnitChoice".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({"oneOf":[{"type":"string","enum":["drawing","none"]}, second_unit_schema()]})
+    }
+}
 /// A checked full profile, including when the caller supplied a library id.
 #[derive(Debug)]
 pub struct ProfileParam(pub solidcraft_doc::drafting_profile::DraftingProfile);
