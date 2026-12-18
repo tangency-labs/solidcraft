@@ -128,9 +128,14 @@ fn a_rebuild_on_another_kernel_starts_the_rebuild_beside_the_window_again() {
 /// the whole saddle before #28999, opens from a file another build saved with the bead built by
 /// this build, stopped where the faces open past 135°, and weld.status says so. Beads are laid on
 /// the final state on every evaluation (`Model::lay_weld_beads`), not taken from the saved model,
-/// so the tubes come out as saved (nothing is kept as saved) and the bead's stop is told.
+/// so the tubes come out as saved (nothing is kept as saved) and the bead's stop is told. The bead
+/// is display only (#29046), so it is read from `Session::weld_beads`, after the bodies.
 #[test]
 fn a_tube_weld_another_build_saved_is_built_here_and_told_where_it_stops() {
+    let with_beads = |s: &Session| {
+        let beads = s.weld_beads().iter().map(|b| (b.name.clone(), solidcraft_kernel::measure(&b.body).unwrap().volume)).collect::<Vec<_>>();
+        [volumes(s), beads].concat()
+    };
     let dir = tempfile::tempdir().unwrap();
     let mut s = Session::default();
     s.execute("solid.cylinder", &json!({"radius": 20, "height": 120, "base": [0, 0, -60], "axis": "Z", "body_name": "Tubes"})).unwrap();
@@ -156,7 +161,7 @@ fn a_tube_weld_another_build_saved_is_built_here_and_told_where_it_stops() {
     assert_eq!(stop(&mut s), Some(135.0), "told where it stops when made");
     let saved = s.model.saved(&s.doc).unwrap();
     let path = with_stale_model(dir.path(), "tubes.sc", &s.doc, &saved);
-    let made = volumes(&s);
+    let made = with_beads(&s);
     assert_eq!(made.len(), 2, "the tubes and the bead: {made:?}");
 
     // a script's open, as a design another build saved opens: the bead is built here and told
@@ -165,7 +170,7 @@ fn a_tube_weld_another_build_saved_is_built_here_and_told_where_it_stops() {
     assert_eq!(stop(&mut opened), Some(135.0), "told where it stops on open");
     let names: Vec<&str> = opened.doc.features.iter().map(|f| f.name.as_str()).collect();
     assert_eq!(names.len(), 2, "the tubes came out the same: nothing kept as saved, {names:?}");
-    let reopened = volumes(&opened);
+    let reopened = with_beads(&opened);
     assert_eq!(reopened.len(), 2, "{reopened:?}");
     for ((n, v), (m, w)) in reopened.iter().zip(&made) {
         assert!(n == m && (v - w).abs() <= 1e-6 * w, "{reopened:?} opened, {made:?} made");
