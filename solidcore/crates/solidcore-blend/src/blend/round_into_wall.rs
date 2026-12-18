@@ -615,19 +615,17 @@ fn runs(b: &Brep, feet: &[Foot]) -> Result<Vec<Vec<Foot>>> {
     let mut groups: Vec<(Vec<VertexId>, Vec<Foot>)> = Vec::new();
     for &(g, w) in feet {
         let ends = ends(b, g)?.map_or_else(Vec::new, |e| e.to_vec());
-        let joined: Vec<usize> = groups
-            .iter()
-            .enumerate()
-            .filter(|(_, (vs, _))| ends.iter().any(|v| vs.contains(v)))
-            .map(|(i, _)| i)
-            .collect();
+        // the groups sharing an end with this foot are merged into its group, in their order
+        let (joined, mut kept): (Vec<_>, Vec<_>) = groups
+            .into_iter()
+            .partition(|(vs, _)| ends.iter().any(|v| vs.contains(v)));
         let mut merged = (ends, vec![(g, w)]);
-        for &i in joined.iter().rev() {
-            let (vs, es) = groups.remove(i);
+        for (vs, es) in joined.into_iter().rev() {
             merged.0.extend(vs);
             merged.1.extend(es);
         }
-        groups.push(merged);
+        kept.push(merged);
+        groups = kept;
     }
     Ok(groups.into_iter().map(|(_, es)| es).collect())
 }
