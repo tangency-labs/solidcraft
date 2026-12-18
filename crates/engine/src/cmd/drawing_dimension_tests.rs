@@ -6732,6 +6732,12 @@ fn a_dimension_shows_the_drawings_second_unit_or_its_own() {
     assert_eq!(text(&mut s).as_deref(), Some("80\n8.0 cm"), "its own, under the first");
     run(&mut s, EDIT, json!({"dimension": added, "set": {"alternate_unit": "drawing"}}));
     assert_eq!(text(&mut s).as_deref(), Some("80 [3.15 in]"), "the drawing's again");
+    // With a tolerance, the limits it allows, rounded inward: 79.9 to 80.1 mm is 3.146 to 3.153 in.
+    let own = json!({"unit": "in", "decimals": 3, "place": "brackets"});
+    run(&mut s, EDIT, json!({"dimension": added, "set": {"alternate_unit": own, "tolerance": {"plus": 0.1, "minus": 0.1}}}));
+    let toleranced = text(&mut s).unwrap();
+    assert!(toleranced.starts_with("80") && toleranced.ends_with(" [3.153/3.146 in]"), "{toleranced}");
+    run(&mut s, EDIT, json!({"dimension": added, "set": {"alternate_unit": "drawing", "tolerance": null}}));
     let steps = s.undo.len();
     for hostile in [json!("inches"), json!({"unit": "deg", "decimals": 1, "place": "below"}), json!({"unit": "in"}), json!(2)] {
         refused(&mut s, EDIT, json!({"dimension": added, "set": {"alternate_unit": hostile.clone()}}));

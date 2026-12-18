@@ -1702,3 +1702,25 @@ fn a_second_unit_is_saved_only_when_set() {
         assert_ne!(refused(&d, |v| dim(v, &id)["alternate_unit"] = hostile.clone()), "read", "{hostile}");
     }
 }
+
+/// A tolerance's limits in the second unit (#22084) are rounded inward at its decimals, so they never
+/// reach past the first unit's: the upper limit down, the lower up, and a limit already on a step
+/// stays there. Too few decimals to show any of the range show none.
+#[test]
+fn a_second_unit_rounds_a_tolerance_inward() {
+    let unit = |name: &str, decimals| AlternateUnit { unit: name.into(), decimals, place: AlternatePlacement::Brackets };
+    let point = NumberFormat::default();
+    let limits = |lower, upper, units, alternate: &AlternateUnit| second_limits(lower, upper, units, alternate, &point).map(|s| s.number.text);
+    // 25 ±0.1 mm is 0.98031 to 0.98819 in: inward, 0.981 to 0.988.
+    assert_eq!(limits(24.9, 25.1, "mm", &unit("in", 3)).as_deref(), Some("0.988/0.981"));
+    assert_eq!(limits(25.4, 25.654, "mm", &unit("in", 3)).as_deref(), Some("1.010/1.000"), "on a step, kept");
+    assert_eq!(limits(25.0, 25.01, "mm", &unit("in", 2)), None, "0.98425 to 0.98465 shows nothing at 2 decimals");
+    assert_eq!(limits(25.0, 25.0, "mm", &unit("in", 2)), None, "a zero range off a step");
+    assert_eq!(limits(25.4, 25.4, "mm", &unit("in", 2)).as_deref(), Some("1.00/1.00"), "a zero range on one");
+    assert_eq!(limits(24.9, 25.1, "mm", &unit("mm", 2)), None, "never the first unit");
+    assert_eq!(limits(f64::NAN, 25.1, "mm", &unit("in", 3)), None);
+    let shown = second_limits(24.9, 25.1, "mm", &unit("in", 3), &point).unwrap();
+    let mut text = "25 ±0.1".to_owned();
+    shown.push_to(&mut text);
+    assert_eq!(text, "25 ±0.1 [0.988/0.981 in]");
+}
