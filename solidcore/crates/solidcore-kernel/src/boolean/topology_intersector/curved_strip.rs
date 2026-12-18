@@ -2278,7 +2278,11 @@ mod tests {
     ///   certified and its interval dropped, so the chain branch keeps a real fixture. With
     ///   1 added, none.
     /// - G2 7.5: E is one edge, whose trim on A is kept 2D: its hulls are those of a 3D copy,
-    ///   and the curve's two intervals in A are dropped. With 1 added, none.
+    ///   and the curve in A is dropped whole. With A's second derivatives by the quotient
+    ///   rule the curve is one interval on A (Edge/Face/Vertex: it now ends on a vertex),
+    ///   where by the general path it was two intervals, each dropped; so
+    ///   the drop counts one interval, not two: the same piece of curve goes either way.
+    ///   With 1 added, none.
     #[test]
     fn a_strip_beside_a_chain_of_edges_or_a_2d_trim_is_dropped() {
         use crate::boolean::api_brep::boolean_union;
@@ -2317,7 +2321,7 @@ mod tests {
                     env!("CARGO_MANIFEST_DIR"),
                     "/tests/data/g2_band_join_kept_7_5.smb"
                 )),
-                2,
+                1,
                 false,
             ),
         ];

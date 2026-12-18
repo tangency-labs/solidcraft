@@ -2859,7 +2859,7 @@ fn by_recurrence_on_this_thread() -> bool {
 
 /// See the test build's version: always `false`.
 #[cfg(not(test))]
-#[inline(always)]
+#[inline]
 fn by_recurrence_on_this_thread() -> bool {
     false
 }
