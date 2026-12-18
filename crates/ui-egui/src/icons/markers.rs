@@ -81,9 +81,13 @@ pub(crate) fn snap_hint(painter: &egui::Painter, c: Pos2, kind: SnapKind, col: C
 
 pub(crate) fn glyph_icon(name: &str) -> Option<&'static str> {
     Some(match name {
+        "Along X" => "c_along_x",
+        "Along Y" => "c_along_y",
+        "Along Z" => "c_along_z",
         "Coincident" => "c_coincident",
         "Horizontal" => "c_horizontal",
         "Vertical" => "c_vertical",
+        "On Plane" => "c_on_plane",
         "Parallel" => "c_parallel",
         "Perpendicular" => "c_perpendicular",
         "Collinear" => "c_collinear",
