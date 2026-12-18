@@ -5979,7 +5979,7 @@ fn loft_strip_without_area_finds_curves_on_one_line() {
 
 /// brep-bench's bars screwed through a rod, built as its runner builds them: a rod of radius 5
 /// from z = 0 to 20 less the screw sweeps (6 a turn about z) of the bar's section by y = 0 and of
-/// its faces z = ±1, the bar 4 ≤ x ≤ 12, −1 ≤ z ≤ 1 and `y0` ≤ y ≤ `y1`. The faces' walls of the
+/// its faces z = ±1, and the bar where it stops, the bar 4 ≤ x ≤ 12, −1 ≤ z ≤ 1 and `y0` ≤ y ≤ `y1`. The faces' walls of the
 /// tip's edge x = 4 touch the root cylinder of radius 4 along a helix, beyond half a turn: the
 /// screw-wall rule (`screw_edge_run`) refused them, though the cut was right before it. Its
 /// walls are straight sections' and pass it. Closed forms: the bench's
@@ -6044,6 +6044,21 @@ fn bars_screwed_through_a_rod_as_brep_bench_builds_them_are_cut_not_refused() {
             rod = boolean(rod, tool, BooleanOp::Subtract)
                 .unwrap_or_else(|e| panic!("{name}: {e:?}"))
                 .unwrap();
+        }
+        // the bar where it stops (inside the rod partway up; above it otherwise)
+        let bar = solidcore_ops::make_box([x0, y0, z0], [x1 - x0, y1 - y0, z1 - z0]).unwrap();
+        bar.transform(
+            &solidcore_ops::affine::rotation([0.0; 3], [0.0, 0.0, 1.0], stop * PI / 180.0).unwrap(),
+        )
+        .unwrap();
+        bar.transform(
+            &solidcore_ops::affine::translation([0.0, 0.0, lead * stop / 360.0]).unwrap(),
+        )
+        .unwrap();
+        if let Some(r) = boolean(rod.copy().unwrap(), bar, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"))
+        {
+            rod = r;
         }
         let report = rod.check(CheckLevel::All).unwrap();
         assert!(report.is_valid(), "{name}: {}", report.text);
