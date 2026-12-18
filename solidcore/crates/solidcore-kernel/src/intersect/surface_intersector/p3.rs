@@ -956,7 +956,12 @@ impl SurfaceIntersector<'_> {
                                 par(&sol.start, 0),
                                 &bsc_ivl,
                                 this_uv,
-                            )?
+                            )
+                            // a surface that cannot be evaluated there (a collapsed pole)
+                            // keeps the curve's parameter, as before, and reaches the
+                            // singular-start check below
+                            .ok()
+                            .flatten()
                             .unwrap_or_else(|| par(&sol.start, 0));
                         let mut uvs = [Point2::new(0.0, 0.0); 2];
                         *at_mut(&mut uvs, other) =
