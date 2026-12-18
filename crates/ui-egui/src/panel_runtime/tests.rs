@@ -15462,6 +15462,8 @@ fn plugin_panels_number_draft_steps_and_types_on_while_an_older_ack_is_pending()
     assert!(shown.iter().any(|text| text.starts_with('5')), "a field left shows the value the plugin set: {shown:?}");
     let sent = edit(&[Type("2"), Units("mm"), up()]).0;
     assert!((sent[1] - 25.5).abs() < 1e-9, "in another unit the next step starts from the panel's 25.4 mm: {sent:?}");
+    let sent = edit(&[Type("2"), Units("mm"), Units("in"), up()]).0;
+    assert_eq!(inches(sent), [2.0, 1.1], "and back in inches, from the panel's 1 in, not the 2 typed before");
 }
 
 #[test]

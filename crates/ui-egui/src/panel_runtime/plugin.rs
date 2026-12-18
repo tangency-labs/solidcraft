@@ -918,8 +918,14 @@ fn form(ui: &mut egui::Ui, panel: &PanelSnapshot, spec: &model::FormSpec, action
                     model::FieldKind::Angle => "°".into(),
                     _ => String::new(),
                 };
-                // A draft is in the unit it was typed in: another unit starts from the panel's value.
-                let id = ui.scope_id().with((&path, &suffix));
+                // A draft is in the unit it was typed in: any change of units, a switch back too,
+                // starts again from the panel's value.
+                let id = ui.scope_id().with(&path);
+                let unit = id.with("unit");
+                if ui.ctx().data_mut(|data| data.get_temp::<String>(unit)).is_some_and(|was| was != suffix) {
+                    ui.ctx().data_mut(|data| data.remove::<Draft<f64>>(id));
+                }
+                ui.ctx().data_mut(|data| data.insert_temp(unit, suffix.clone()));
                 let mut draft = Draft::load(ui, id, source * scale);
                 let response = crate::ui_kit::row(ui, &field.label, |ui| {
                     crate::ui_kit::number_field(ui, &mut draft.value, f64::NEG_INFINITY..=f64::INFINITY, 0.1, &suffix)
