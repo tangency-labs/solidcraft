@@ -43,7 +43,7 @@ use crate::error::blend::{BlendFailure, SectionDegeneracy, SectionInput, Section
 use crate::error::{Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::intersect::surface_intersector::p1::TsectPnt;
-use crate::kernel::Kernel;
+use crate::kernel::{Counted, Kernel};
 use crate::math::det;
 use crate::math::{Point2, Point3, Vec3, BIG_DOUBLE, PI};
 use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
@@ -52,7 +52,9 @@ use crate::nurbs::b_spline_surface::{BSplineSurface, BSplineSurfaceForm};
 use crate::nurbs::knots::Side;
 use crate::surface::offset_surface::OffsetSurface;
 use crate::surface::procedural_blend::chamfer::ChamferDefinition;
-use crate::surface::procedural_blend::{count_area_root, BlendDefinitionInput, ProceduralBlend};
+use crate::surface::procedural_blend::{
+    count_area_root, BlendCounts, BlendDefinitionInput, ProceduralBlend,
+};
 use crate::surface::surface::{Surface, SurfaceKind};
 use core::sync::atomic::{AtomicU32, Ordering};
 use std::borrow::Cow;
@@ -324,7 +326,7 @@ pub(crate) fn section_law(
     match curve {
         Some(curve) => Ok(Some(GnLaw::of(curve)?)),
         None => Ok(chamfer
-            .and_then(ChamferDefinition::constant_setback)
+            .and_then(ChamferDefinition::station_setbacks)
             .map(GnLaw::EqualSetback)),
     }
 }
@@ -2568,6 +2570,44 @@ impl GnSectionFsg {
             }
         }
         let mut vary = varying(n, r, &stations, equal_area);
+        // a span's certificate worked out ahead ([`SpanAhead`]): without definitions to
+        // enclose (whose faces keep what they solved, as the pieces worked out ahead)
+        let ahead_on = !uncertified && !any_defs;
+        let certify_ahead = |wk: &Kernel, a: &GnStation, b: &GnStation, item: &AheadItem<'_>| {
+            let before = wk.blend_counts.get();
+            let mut copy = equal_area.then(|| item.vary.clone());
+            let mut reuse = SpanReuse {
+                inherit: item.inherit,
+                start: item.start,
+                over_is_halved: true,
+                ..SpanReuse::default()
+            };
+            let bound = gn_certify_span_reusing(
+                wk,
+                face_n,
+                &leader,
+                faces,
+                center,
+                a,
+                b,
+                r,
+                side,
+                n,
+                target,
+                copy.as_mut(),
+                law,
+                None,
+                &mut reuse,
+            );
+            SpanAhead {
+                start: item.start,
+                bound,
+                first: reuse.first,
+                kept: reuse.kept,
+                vary: copy,
+                counts: counts_since(before, wk.blend_counts.get()),
+            }
+        };
         let mut bounds = vec![-1.0_f64; stations.len().saturating_sub(1)];
         // a span's finest proved level, kept while it is over the target: its halves start
         // from its pieces (not the fork's, which certifies each half afresh)
@@ -2590,6 +2630,35 @@ impl GnSectionFsg {
             // a span's first level tried, where it inherits none (not the fork's, which
             // tries every level from 0): one coarser than the span before first proved
             let mut hint = 0_u32;
+            // this round's spans to certify, with the levels they inherit, and their
+            // certificates worked out ahead, beside each other
+            let todo: Vec<(usize, Option<Arc<CertifiedLevel>>)> = if ahead_on {
+                bounds
+                    .iter()
+                    .zip(&levels)
+                    .enumerate()
+                    .filter(|&(_, (&bj, _))| bj < 0.0)
+                    .map(|(j, (_, lj))| (j, lj.clone()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let mut ahead: BTreeMap<usize, Vec<(SpanAhead, Counted)>> = BTreeMap::new();
+            let mut ahead_here = ahead_on;
+            // "Certify geometry" off: this round's sampled errors worked out ahead, beside
+            // each other ([`sampled_errors_ahead`])
+            let mut sampled_ahead = if uncertified {
+                sampled_errors_ahead(
+                    k,
+                    &sampled_sys,
+                    &sampled_form,
+                    &stations,
+                    &bounds,
+                    &sampled_before,
+                )
+            } else {
+                BTreeMap::new()
+            };
             for (j, (bj, lj)) in bounds.iter_mut().zip(levels.iter_mut()).enumerate() {
                 k.check_cancelled(OP_CERTIFY)?;
                 if *bj < 0.0 {
@@ -2604,14 +2673,22 @@ impl GnSectionFsg {
                         ));
                     };
                     if uncertified {
-                        *bj = sampled_span_error(
-                            k,
-                            &sampled_sys,
-                            &sampled_form,
-                            a,
-                            b,
-                            &mut sampled_before,
-                        )?;
+                        *bj = match sampled_ahead.remove(&j) {
+                            Some(made) => {
+                                k.work_counters.add_counted(&made.counted);
+                                add_counts(k, &made.counts);
+                                sampled_before.extend(made.before);
+                                made.error?
+                            }
+                            None => sampled_span_error(
+                                k,
+                                &sampled_sys,
+                                &sampled_form,
+                                a,
+                                b,
+                                &mut sampled_before,
+                            )?,
+                        };
                         *lj = None;
                         if let (Some(&parent), Some(count)) = (parents.get(j), stalled.get_mut(j)) {
                             let stalled_here = match parent {
@@ -2638,25 +2715,52 @@ impl GnSectionFsg {
                         over_is_halved: true,
                         ..SpanReuse::default()
                     };
-                    *bj = gn_certify_span_reusing(
-                        k,
-                        face_n,
-                        &leader,
-                        faces,
-                        center,
-                        a,
-                        b,
-                        r,
-                        side,
-                        self.order,
-                        target,
-                        if equal_area { Some(&mut vary) } else { None },
-                        law,
-                        if any_defs { Some(&mut defs) } else { None },
-                        &mut reuse,
-                    )?;
+                    let reads = reuse.reads_start(a.s, b.s);
+                    if ahead_here && !has_ahead(&ahead, j, hint, reads) {
+                        ahead_here = work_ahead(
+                            k,
+                            &mut ahead,
+                            j,
+                            hint,
+                            &todo,
+                            &stations,
+                            &vary,
+                            &certify_ahead,
+                        );
+                    }
+                    // the span's certificate worked out ahead where it is this call's (the
+                    // same start, or one the span does not read), else made here
+                    let made = take_ahead(&mut ahead, j, hint, reads);
+                    let first = if let Some((made, counted)) = made {
+                        k.work_counters.add_counted(&counted);
+                        if let Some(copy) = made.vary {
+                            vary.absorb(&copy);
+                        }
+                        *bj = made.bound?;
+                        reuse.kept = made.kept;
+                        made.first
+                    } else {
+                        *bj = gn_certify_span_reusing(
+                            k,
+                            face_n,
+                            &leader,
+                            faces,
+                            center,
+                            a,
+                            b,
+                            r,
+                            side,
+                            self.order,
+                            target,
+                            if equal_area { Some(&mut vary) } else { None },
+                            law,
+                            if any_defs { Some(&mut defs) } else { None },
+                            &mut reuse,
+                        )?;
+                        reuse.first
+                    };
                     // the next span's first level: one coarser than this one's first proved
-                    hint = reuse.first.map_or(0, |f| f.saturating_sub(1));
+                    hint = start_after(first);
                     if let (Some(&parent), Some(count)) = (parents.get(j), stalled.get_mut(j)) {
                         // only a halving between proved (finite) bounds counts: an unproved span
                         // is left to the cap on the stations, since how many halvings its proof
@@ -2879,6 +2983,268 @@ impl GnSectionFsg {
             n + 2
         })
     }
+}
+
+/// The first level a span's certificate tries after a span whose first proved level was
+/// `first` (none proved: 0): one coarser, so the span is certified at the same level as the
+/// one before or one coarser without the levels below.
+fn start_after(first: Option<u32>) -> u32 {
+    first.map_or(0, |f| f.saturating_sub(1))
+}
+
+/// A span's certificate ([`gn_certify_span_reusing`]) worked out ahead of the section
+/// build's walk over a round's spans, beside the other spans', from a guess at the start
+/// level the walk will give it (the walk's start for a span comes from the span before's
+/// first proved level). The walk takes it only where its own call would be the same: the
+/// same start, or a start the span does not read ([`SpanReuse::reads_start`]: it inherits
+/// a level that covers it). Everything else the call reads is the walk's: the span's
+/// stations and inherited level as the round began, and the varying thumbweight's
+/// enclosures of I as a copy ([`GnVarying::absorb`] takes back what it computed; each is a
+/// function of its cell alone). So the bounds, levels and failures the walk takes are those
+/// it would have made itself, one span after another, whatever the threads did.
+struct SpanAhead {
+    /// The start level it was worked out from.
+    start: u32,
+    /// The span's bound, or the certificate's failure.
+    bound: Result<f64>,
+    /// [`SpanReuse::first`].
+    first: Option<u32>,
+    /// [`SpanReuse::kept`].
+    kept: Option<CertifiedLevel>,
+    /// Its copy of the varying thumbweight, where the section's varies.
+    vary: Option<GnVarying>,
+    /// The blend counts its worker's kernel added while working it out ([`BlendCounts`]).
+    counts: BlendCounts,
+}
+
+/// One span to work out ahead: the level it inherits, the start guessed and the
+/// thumbweight's enclosures of I to copy.
+struct AheadItem<'a> {
+    inherit: Option<&'a CertifiedLevel>,
+    start: u32,
+    vary: &'a GnVarying,
+}
+
+/// Whether the walk takes `made` for a span it certifies from `start` (`reads`: whether
+/// the span reads its start, [`SpanReuse::reads_start`]): worked out from that start, or
+/// from any where the span does not read it. Any other is not the walk's call.
+fn takes(made: &SpanAhead, start: u32, reads: bool) -> bool {
+    !reads || made.start == start
+}
+
+/// Span `j`'s certificate worked out ahead that the walk takes from `start` ([`takes`]);
+/// the span's others are dropped (the walk passes each span once a round).
+fn take_ahead(
+    ahead: &mut BTreeMap<usize, Vec<(SpanAhead, Counted)>>,
+    j: usize,
+    start: u32,
+    reads: bool,
+) -> Option<(SpanAhead, Counted)> {
+    ahead
+        .remove(&j)?
+        .into_iter()
+        .find(|(made, _)| takes(made, start, reads))
+}
+
+/// Whether span `j` has a certificate worked out ahead that the walk takes from `start`
+/// ([`takes`]).
+fn has_ahead(
+    ahead: &BTreeMap<usize, Vec<(SpanAhead, Counted)>>,
+    j: usize,
+    start: u32,
+    reads: bool,
+) -> bool {
+    ahead
+        .get(&j)
+        .is_some_and(|m| m.iter().any(|(made, _)| takes(made, start, reads)))
+}
+
+/// Works out ahead, beside each other, span `j` from the walk's start `hint` and every
+/// later span of the round (`todo`) that has no certificate worked out from its guess: the
+/// walk's rule ([`start_after`]) on the span before's latest certificate, or the guess
+/// before where it has none. Whether to go on working spans out ahead this round: not
+/// where the helper declined ([`crate::beside::work_beside`]), which leaves the spans to
+/// the walk. Each span's pieces are shared over the same workers once more, taken by those
+/// with no span left ([`crate::beside::work_beside_nesting`]): a round of a few long spans no
+/// longer certifies each one on a single thread.
+#[allow(clippy::too_many_arguments)]
+fn work_ahead(
+    k: &Kernel,
+    ahead: &mut BTreeMap<usize, Vec<(SpanAhead, Counted)>>,
+    j: usize,
+    hint: u32,
+    todo: &[(usize, Option<Arc<CertifiedLevel>>)],
+    stations: &[GnStation],
+    vary: &GnVarying,
+    certify: &(impl Fn(&Kernel, &GnStation, &GnStation, &AheadItem<'_>) -> SpanAhead + Sync),
+) -> bool {
+    let mut items: Vec<(usize, &GnStation, &GnStation, AheadItem<'_>)> = Vec::new();
+    let mut guess = hint;
+    for (i, inherit) in todo.iter().filter(|(i, _)| *i >= j) {
+        let (Some(a), Some(b)) = (stations.get(*i), stations.get(i + 1)) else {
+            continue;
+        };
+        let inherit = inherit.as_deref();
+        let reads = SpanReuse {
+            inherit,
+            ..SpanReuse::default()
+        }
+        .reads_start(a.s, b.s);
+        let made = ahead.get(i).map_or(&[][..], Vec::as_slice);
+        let fits = made.iter().find(|(s, _)| takes(s, guess, reads));
+        if fits.is_none() {
+            items.push((
+                *i,
+                a,
+                b,
+                AheadItem {
+                    inherit,
+                    start: guess,
+                    vary,
+                },
+            ));
+        }
+        if let Some((s, _)) = fits.or_else(|| made.last()) {
+            guess = start_after(s.first);
+        }
+    }
+    // (one span alone is the walk's own: made there, its pieces beside each other)
+    if items.len() < 2 {
+        return true;
+    }
+    let Some(worked) =
+        crate::beside::work_beside_nesting(k, items.len(), |wk, x| match items.get(x) {
+            Some((_, a, b, item)) => certify(wk, a, b, item),
+            None => SpanAhead {
+                start: 0,
+                bound: Err(SolidError::invalid_input(
+                    OP_CERTIFY,
+                    "a span worked out ahead past the round's",
+                )),
+                first: None,
+                kept: None,
+                vary: None,
+                counts: BlendCounts::default(),
+            },
+        })
+    else {
+        return false;
+    };
+    // the blend counts of every span worked out, taken or not: they count the work the
+    // operation did (each area sum is worked out once, in the store its copies share, by
+    // whichever span asked first), as the walk's own kernel counts the spans it certifies
+    for ((i, ..), made) in items.iter().zip(worked) {
+        add_counts(k, &made.0.counts);
+        ahead.entry(*i).or_default().push(made);
+    }
+    true
+}
+
+/// A span's sampled error worked out ahead ([`sampled_errors_ahead`]): what
+/// [`sampled_span_error`] gave, the end station it solved for its memo, and the work it
+/// counted on its worker's kernel.
+struct SampledAhead {
+    /// The span's sampled error, or the cancel or empty fuel tank that stopped it.
+    error: Result<f64>,
+    /// The memo's entries the span added (its end station's series on the pieces before it).
+    before: std::collections::HashMap<u64, GnStation>,
+    /// The kernel's work counts the span made.
+    counted: Counted,
+    /// The blend counts the span made.
+    counts: BlendCounts,
+}
+
+/// "Certify geometry" off: the sampled errors ([`sampled_span_error`]) of a round's spans
+/// still to decide (`bounds` below 0), worked out ahead on threads beside each other
+/// ([`crate::beside::work_beside`]), by span. Not upstream. A span's error reads only its
+/// two stations, the station system (whose memos cannot change a result) and the memo of
+/// end stations solved before, which a worker is given its span's entry of: so each is the
+/// error the walk would make, bit for bit, and the walk takes them in span order, adding
+/// the work of exactly those it takes. Empty where the spans are not shared (fewer than
+/// two, or the helper declines): the walk then works them out itself.
+fn sampled_errors_ahead(
+    k: &Kernel,
+    sys: &StationSystem<'_>,
+    nf: &NetForm,
+    stations: &[GnStation],
+    bounds: &[f64],
+    memo: &std::collections::HashMap<u64, GnStation>,
+) -> BTreeMap<usize, SampledAhead> {
+    let todo: Vec<usize> = bounds
+        .iter()
+        .enumerate()
+        .filter(|&(_, &bj)| bj < 0.0)
+        .map(|(j, _)| j)
+        .collect();
+    if todo.len() < 2 {
+        return BTreeMap::new();
+    }
+    let worked = crate::beside::work_beside(k, todo.len(), |wk, x| {
+        let start = wk.blend_counts.get();
+        let mut before = std::collections::HashMap::new();
+        let ends = todo
+            .get(x)
+            .and_then(|&j| Some((stations.get(j)?, stations.get(j + 1)?)));
+        let error = match ends {
+            Some((a, b)) => {
+                let key = b.s.to_bits();
+                if let Some(&st) = memo.get(&key) {
+                    before.insert(key, st);
+                }
+                sampled_span_error(wk, sys, nf, a, b, &mut before)
+            }
+            None => Err(SolidError::invalid_input(
+                OP_CERTIFY,
+                "a span sampled ahead past the round's",
+            )),
+        };
+        (error, before, counts_since(start, wk.blend_counts.get()))
+    });
+    let Some(worked) = worked else {
+        return BTreeMap::new();
+    };
+    todo.into_iter()
+        .zip(worked)
+        .map(|(j, ((error, before, counts), counted))| {
+            (
+                j,
+                SampledAhead {
+                    error,
+                    before,
+                    counted,
+                    counts,
+                },
+            )
+        })
+        .collect()
+}
+
+/// The blend counts a worker's kernel added from `before` (its copy of the caller's, as
+/// [`Kernel::metadata_view`] starts it) to `after`; the most Newton steps of one solve is
+/// `after`'s.
+fn counts_since(before: BlendCounts, after: BlendCounts) -> BlendCounts {
+    BlendCounts {
+        evaluations: after.evaluations.wrapping_sub(before.evaluations),
+        solves: after.solves.wrapping_sub(before.solves),
+        newton_steps: after.newton_steps.wrapping_sub(before.newton_steps),
+        most_newton_steps: after.most_newton_steps,
+        area_sums: after.area_sums.wrapping_sub(before.area_sums),
+        area_roots: after.area_roots.wrapping_sub(before.area_roots),
+        net_evaluations: after.net_evaluations.wrapping_sub(before.net_evaluations),
+    }
+}
+
+/// Adds `more`, a worker's blend counts ([`counts_since`]), to `k`'s.
+fn add_counts(k: &Kernel, more: &BlendCounts) {
+    let mut c = k.blend_counts.get();
+    c.evaluations = c.evaluations.wrapping_add(more.evaluations);
+    c.solves = c.solves.wrapping_add(more.solves);
+    c.newton_steps = c.newton_steps.wrapping_add(more.newton_steps);
+    c.most_newton_steps = c.most_newton_steps.max(more.most_newton_steps);
+    c.area_sums = c.area_sums.wrapping_add(more.area_sums);
+    c.area_roots = c.area_roots.wrapping_add(more.area_roots);
+    c.net_evaluations = c.net_evaluations.wrapping_add(more.net_evaluations);
+    k.blend_counts.set(c);
 }
 
 #[cfg(test)]
@@ -3399,6 +3765,184 @@ mod tests {
             2.0 * c,
         );
         (built, g)
+    }
+
+    /// The walk takes a span's certificate worked out ahead only from the start it gives
+    /// the span, where the span reads its start, and from any start where it does not
+    /// (it inherits a level that covers it); the span's other certificates are dropped.
+    #[test]
+    fn the_walk_takes_a_span_worked_out_ahead_only_from_its_own_start() {
+        let made = |start: u32, bound: f64| {
+            (
+                SpanAhead {
+                    start,
+                    bound: Ok(bound),
+                    first: Some(start + 1),
+                    kept: None,
+                    vary: None,
+                    counts: BlendCounts::default(),
+                },
+                Counted::default(),
+            )
+        };
+        let two = || BTreeMap::from([(3_usize, vec![made(0, 1.0), made(2, 2.0)])]);
+        let bound = |m: Option<(SpanAhead, Counted)>| m.map(|(s, _)| s.bound.unwrap());
+        let ahead = two();
+        assert!(has_ahead(&ahead, 3, 2, true));
+        assert!(!has_ahead(&ahead, 3, 1, true));
+        assert!(has_ahead(&ahead, 3, 1, false));
+        assert!(!has_ahead(&ahead, 4, 0, false));
+        // its own start: that one, the others dropped
+        let mut ahead = two();
+        assert_eq!(bound(take_ahead(&mut ahead, 3, 2, true)), Some(2.0));
+        assert!(ahead.is_empty());
+        // another start: none (the walk certifies the span itself)
+        let mut ahead = two();
+        assert_eq!(bound(take_ahead(&mut ahead, 3, 1, true)), None);
+        assert!(ahead.is_empty());
+        // a span that does not read its start: the first worked out
+        let mut ahead = two();
+        assert_eq!(bound(take_ahead(&mut ahead, 3, 1, false)), Some(1.0));
+        // another span's are not this one's
+        let mut ahead = two();
+        assert_eq!(bound(take_ahead(&mut ahead, 4, 0, false)), None);
+        assert_eq!(ahead.len(), 1);
+    }
+
+    /// "Certify geometry" off: a round's sampled span errors worked out ahead, beside each
+    /// other ([`sampled_errors_ahead`]), build what the walk builds sampling them one after
+    /// another: the same stations (the surface), or the same refusal, the same largest error
+    /// to the bit, the same spans, samplings and halvings, for rounds that build after
+    /// halving their spans and for one the budget refuses (16 first spans at 1e-6). The walk
+    /// alone is a kernel whose cancel token counts its polls, for which the helper works
+    /// nothing out beside ([`crate::beside::declines`]).
+    #[test]
+    fn sampled_spans_worked_out_ahead_build_as_the_walk_does() {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| {
+                let mut alone = Kernel {
+                    certify_geometry: false,
+                    ..Kernel::default()
+                };
+                alone.set_cancel_token(crate::kernel::CancelToken::after_polls(u64::MAX));
+                assert!(crate::beside::declines(&alone) && alone.uncertified());
+                let beside = Kernel {
+                    certify_geometry: false,
+                    ..Kernel::default()
+                };
+                if solidcore_par::threads() >= 2 {
+                    assert!(!crate::beside::declines(&beside));
+                }
+                let mut built_halved = 0;
+                for (knots, tol) in [(16, 1e-6), (3, 1e-7), (16, 1e-5), (16, 1e-4)] {
+                    let walk = round_at_cylinder_root(
+                        &alone,
+                        knots,
+                        tol,
+                        1.0,
+                        GN_HALVING_BUDGET,
+                        &[0.0, 1.0],
+                    );
+                    let ahead = round_at_cylinder_root(
+                        &beside,
+                        knots,
+                        tol,
+                        1.0,
+                        GN_HALVING_BUDGET,
+                        &[0.0, 1.0],
+                    );
+                    let (sw, gw) = walk;
+                    let (sa, ga) = ahead;
+                    if sw.is_ok() && gw.halvings > 0 {
+                        built_halved += 1;
+                    }
+                    assert_eq!(
+                        (
+                            ga.halvings,
+                            ga.certifications,
+                            ga.certified_spans,
+                            ga.certified_bound.to_bits()
+                        ),
+                        (
+                            gw.halvings,
+                            gw.certifications,
+                            gw.certified_spans,
+                            gw.certified_bound.to_bits()
+                        ),
+                        "{knots} {tol}"
+                    );
+                    assert_eq!(format!("{sa:?}"), format!("{sw:?}"), "{knots} {tol}");
+                }
+                assert!(built_halved > 0, "no round built after halving its spans");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// A round's spans worked out ahead, beside each other ([`SpanAhead`]), build what the
+    /// walk builds certifying them one after another: the same stations (the surface), the
+    /// same bound to the bit, the same spans, certifications and halvings. The walk alone is
+    /// a kernel whose cancel token counts its polls, for which the helper works nothing out
+    /// beside ([`crate::beside::declines`]). The ball at the root of the cylinder with 16
+    /// first spans at 1e-6 halves every first span through two levels (as
+    /// `a_round_halving_every_first_span_twice_builds_on_the_per_span_part_alone`): its later
+    /// rounds' spans inherit their parents' levels, its first round's take their start
+    /// levels from the span before.
+    #[test]
+    fn spans_worked_out_ahead_certify_as_the_walk_does() {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| {
+                let mut alone = Kernel::default();
+                alone.set_cancel_token(crate::kernel::CancelToken::after_polls(u64::MAX));
+                assert!(crate::beside::declines(&alone));
+                let beside = Kernel::default();
+                if solidcore_par::threads() >= 2 {
+                    assert!(!crate::beside::declines(&beside));
+                }
+                for (knots, tol) in [(16, 1e-6), (3, 1e-7)] {
+                    let walk = round_at_cylinder_root(
+                        &alone,
+                        knots,
+                        tol,
+                        1.0,
+                        GN_HALVING_BUDGET,
+                        &[0.0, 1.0],
+                    );
+                    let ahead = round_at_cylinder_root(
+                        &beside,
+                        knots,
+                        tol,
+                        1.0,
+                        GN_HALVING_BUDGET,
+                        &[0.0, 1.0],
+                    );
+                    let (sw, gw) = (walk.0.unwrap(), walk.1);
+                    let (sa, ga) = (ahead.0.unwrap(), ahead.1);
+                    assert!(gw.halvings > 0, "{knots} {tol}");
+                    assert_eq!(
+                        (
+                            ga.halvings,
+                            ga.certifications,
+                            ga.certified_spans,
+                            ga.certified_bound.to_bits()
+                        ),
+                        (
+                            gw.halvings,
+                            gw.certifications,
+                            gw.certified_spans,
+                            gw.certified_bound.to_bits()
+                        ),
+                        "{knots} {tol}"
+                    );
+                    assert_eq!(format!("{sa:?}"), format!("{sw:?}"), "{knots} {tol}");
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     fn work_budget_case(knots: usize, tol: f64) {

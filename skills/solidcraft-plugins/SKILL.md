@@ -5,55 +5,22 @@ description: Use when authoring, packaging or testing a SolidCraft command plugi
 
 # Author a SolidCraft plugin
 
-Read [Writing a plugin](../../docs/book/src/dev/plugins.md) for the tested Rust walkthrough,
+Read [Writing a plugin](../../docs/book/src/dev/plugins.md) for Rust instructions,
 [Plugins](../../docs/plugins.md) for packaging and importers, and
 [the runtime reference](../../docs/plugin-runtime.md) for approval, permissions and limits.
-Use the current [WIT](../../crates/craft-plugin/wit/plugin.wit) and generated command schemas
-from `solidcraft-cli commands` or `engine.describe`. Keep plugin algorithms and packages outside
-the SolidCraft host repository.
+Use [WIT](../../crates/craft-plugin/wit/plugin.wit) and generated command schemas
+from `solidcraft-cli commands` or `engine.describe`.
+Keep plugin algorithms and packages outside this repository. More: `reference/`.
 
-## Rust quickstart
+## Language quickstarts
 
-Create a `cdylib` crate with `wit-bindgen` and copy the current WIT into its `wit` folder.
-Generate the `command-plugin` world, implement the exported guest and export it:
+For Rust bindings or TypeScript component packaging, read
+[the language quickstarts](references/quickstarts.md).
 
-```rust
-wit_bindgen::generate!({ path: "wit", world: "command-plugin" });
-struct Plugin;
-impl exports::craft::plugin::entry::Guest for Plugin {
-    fn execute(_: String, _: String) -> Result<String, craft::plugin::types::PluginError> {
-        craft::plugin::commands::run("solid.box", r#"{"length":20,"width":10,"height":3}"#)?;
-        Ok("{}".into())
-    }
-}
-export!(Plugin);
-```
-
-Build for `wasm32-unknown-unknown`, then wrap the module with `wasm-tools component new`.
-Use the book's manifest and build steps; build no WASI dependency.
-
-## TypeScript quickstart
-
-Generate bindings with `jco types` from the same WIT. Compile this entry module to JavaScript:
-
-```typescript
-import { run } from 'craft:plugin/commands@0.2.0';
-export const entry = {
-  execute(_entry: string, _params: string): string {
-    run('solid.box', JSON.stringify({ length: 20, width: 10, height: 3 }));
-    return '{}';
-  }
-};
-```
-
-Use `jco componentize` with world `command-plugin` and the current WIT; disable its `stdio`,
-`random`, `clocks`, `http` and `fetch-event` WASI features. Run the host's package check to
-verify the resulting imports. The component contains its JavaScript engine; the host permits
-no network imports.
 
 ## Manifest, budgets and consent
 
-The package folder matches its `id` and holds `plugin.json` plus the named component.
+The package folder matches its `id`, holding `plugin.json` and the named component.
 Declare `commands@0.2`, exact command ids, entry schemas and only required permissions.
 Folder names and command groups request access; only the user's grants authorize it.
 
@@ -64,12 +31,31 @@ or the `--plugin-limits` file. Changing a request changes the content hash: insp
 and obtain approval. Never treat an inspected hash as consent or retry automatically.
 One successful run is one undo step; any refusal discards the transaction, even if caught.
 
+## Panel toolbar buttons
+
+Declare docked panels through `runtime.ui` and return the same declarations from the
+component's describe export. Both a `button` and each `toolbar` item may set `enabled` to
+`true`, `false`, or a panel-data binding such as `{"bind": "/picked"}`. Omission keeps
+existing buttons enabled. A binding enables the button only when its value is boolean
+`true`; anything else disables it. Disabled buttons use
+the host's disabled style and clicks run no entry. Set `/picked` with `ui.set-data` using
+`flag(true)` or `flag(false)` as the selection changes. Set `min_host_version` to a host
+that supports the field; older hosts refuse it. For typed declarations, use the current WIT's
+`panel-plugin-v2` or `panel-dialog-plugin-v2` world. These add `ui-v2` and `ui-provider-v2`
+within `craft:plugin@0.2`, preserving the original panel worlds and their compiled plugins.
+Return matching declarations from `ui-provider-v2.describe`; its `enabled` field is an
+`option<bindable-bool>` with `literal(bool)` and `bind(string)` cases.
+
 ## Check, test and package
 
 Run `solidcraft-cli plugin check <package>` before execution. Put synthetic JSON cases in
 the package's tests folder, then run `solidcraft-cli plugin test <package> --json --require-cases`.
-Assert model measurements and failures, including default-ceiling refusal and an approved
-raised ceiling for larger requests. An `over_ceiling` names host policy; `exhausted` names
+Assert model measurements and failures, including default-ceiling refusal and approved
+raised ceilings. An `over_ceiling` names host policy; `exhausted` names
 the manifest budget. Follow each error's named limit instead of raising unrelated budgets.
 Ship a zip containing the manifest and component, without source or tests. Review its
 dry-run installation result before authorized installation or execution.
+
+Entry dialogs with supported fields offer **Restore defaults** to reset entry values and edits
+without running the entry. If the entry declares a dialog hook, it refreshes hook suggestions
+once before updating live preview. Without a hook, live preview updates directly.
