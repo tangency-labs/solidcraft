@@ -848,10 +848,10 @@ fn a_spline_profile_follows_a_straight_rail_to_the_apex() {
 /// and 3 guide rails (#15367): both Scale and Stretch follow every section and guide rail.
 #[test]
 fn loft_sheet_space_follows_one_two_and_three_rails() {
-    use crate::{PathPiece, PointPath, SpaceLoftSection, loft_sheet_space_with_rails};
+    use crate::{PointPath, PointPiece, SpaceLoftSection, loft_sheet_space_with_rails};
 
     let s1 = SpaceLoftSection::Space(PointPath {
-        pieces: vec![PathPiece::Spline {
+        pieces: vec![PointPiece::Spline {
             fit: vec![
                 Vec3::new(-40.0, 0.0, -4.0),
                 Vec3::new(-20.0, 0.0, -1.0),
@@ -863,7 +863,7 @@ fn loft_sheet_space_follows_one_two_and_three_rails() {
         }],
     });
     let s2 = SpaceLoftSection::Space(PointPath {
-        pieces: vec![PathPiece::Spline {
+        pieces: vec![PointPiece::Spline {
             fit: vec![
                 Vec3::new(-40.0, 40.0, -4.0),
                 Vec3::new(-20.0, 40.0, -1.0),
@@ -1234,4 +1234,159 @@ fn tangent_joints_between_drawn_curves_do_not_crease() {
         let crease = worst_crease(&b);
         assert!(crease < 1e-3, "the walls crease by {crease}°");
     }
+}
+
+/// The ellipse about `c` with half-axes `a` along the plane's x and `b` along its y, as the
+/// sketch's ellipse goes to the loft: four quarter conics from the end of its major axis, one
+/// drawn curve.
+fn ellipse_quarters(c: Vec2, a: f64, b: f64) -> Vec<Seg2> {
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let at = |sx: f64, sy: f64| c + Vec2::new(sx * a, sy * b);
+    // Each quarter's start, its corner (the conic's apex) and its end, counter-clockwise.
+    [
+        ((1.0, 0.0), (1.0, 1.0), (0.0, 1.0)),
+        ((0.0, 1.0), (-1.0, 1.0), (-1.0, 0.0)),
+        ((-1.0, 0.0), (-1.0, -1.0), (0.0, -1.0)),
+        ((0.0, -1.0), (1.0, -1.0), (1.0, 0.0)),
+    ]
+    .iter()
+    .map(|&(s, k, e)| Seg2::Conic { a: at(s.0, s.1), apex: at(k.0, k.1), b: at(e.0, e.1), w })
+    .collect()
+}
+
+/// #25084: a fuselage of three sections (half-axes 22 by 20, then circles of radius 40 and 10)
+/// along four fit point rails, over its top, its bottom and both its sides, each section one
+/// drawn curve: an ellipse (four quarter conics), or a closed fit point spline through 8, 12 and
+/// 16 points of it (as many cubic spans, the four where the rails cross among them). Along one
+/// or two rails each drawn curve goes to the skin as one curve (#17014); along three or more it
+/// does too now, so the wall is as smooth as its sections: no knot line of it and not its seam
+/// turns.
+#[test]
+fn a_fuselage_of_one_curve_a_section_along_four_rails_does_not_crease() {
+    let station = |x: f64| Plane { origin: Vec3::new(x, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
+    // Each section's station, centre height, half-axes and fit point count.
+    let shapes: [(f64, f64, f64, f64, u32); 3] = [(30.0, 0.0, 22.0, 20.0, 8), (150.0, 5.0, 40.0, 40.0, 12), (380.0, 5.0, 10.0, 10.0, 16)];
+    let ellipses: Vec<(Plane, Loop2)> =
+        shapes.iter().map(|&(x, z, a, b, _)| (station(x), Loop2 { segs: ellipse_quarters(Vec2::new(0.0, z), a, b) })).collect();
+    // Each spline through the four points where the rails cross its section (its sides on the
+    // plane z = 0, its top and bottom) and as many again between each two of them, counter-
+    // clockwise from the side the ellipse starts at.
+    let splines: Vec<(Plane, Loop2)> = shapes
+        .iter()
+        .map(|&(x, z, a, b, n)| {
+            let side = (-z / b).det_asin();
+            let marks = [side, 0.5 * PI, PI - side, 1.5 * PI, side + 2.0 * PI];
+            let m = n / 4;
+            let points: Vec<Vec2> = marks
+                .windows(2)
+                .flat_map(|w| (0..m).map(move |j| w[0] + (w[1] - w[0]) * f64::from(j) / f64::from(m)))
+                .map(|t| Vec2::new(a * t.det_cos(), z + b * t.det_sin()))
+                .collect();
+            (station(x), Loop2 { segs: fit_cubics(&points, true) })
+        })
+        .collect();
+    // Each rail a fit point spline in the XZ plane (over the top and the bottom) or the XY plane
+    // (both sides).
+    let rail = |points: &[[f64; 2]], xz: bool| {
+        let pts: Vec<Vec2> = points.iter().map(|p| Vec2::new(p[0], p[1])).collect();
+        let lift = |p: Vec2| if xz { [p.x, 0.0, p.y] } else { [p.x, p.y, 0.0] };
+        let pieces: Vec<[[f64; 3]; 4]> = fit_cubics(&pts, false)
+            .into_iter()
+            .map(|s| match s {
+                Seg2::Cubic { p0, p1, p2, p3 } => [lift(p0), lift(p1), lift(p2), lift(p3)],
+                other => panic!("a fit that is not cubic: {other:?}"),
+            })
+            .collect();
+        cubic_rail(&pieces)
+    };
+    let side = 1575f64.sqrt();
+    let stern = 75f64.sqrt();
+    let rails = [
+        rail(&[[30.0, 20.0], [80.0, 42.0], [150.0, 45.0], [260.0, 35.0], [380.0, 15.0]], true),
+        rail(&[[30.0, -20.0], [90.0, -38.0], [150.0, -35.0], [270.0, -15.0], [380.0, -5.0]], true),
+        rail(&[[30.0, 22.0], [90.0, 40.0], [150.0, side], [260.0, 26.0], [380.0, stern]], false),
+        rail(&[[30.0, -22.0], [90.0, -40.0], [150.0, -side], [260.0, -26.0], [380.0, -stern]], false),
+    ];
+    // Along the top and bottom rails alone each drawn curve already goes to the skin as one curve
+    // (#17014): along all four the wall has as many faces as along those two.
+    for (name, sections) in [("ellipses", &ellipses), ("splines", &splines)] {
+        let joins: Vec<bool> = sections.iter().flat_map(|(_, l)| (0..l.segs.len()).map(|i| i > 0)).collect();
+        let two = crate::loft_with_rails_joined(sections, &joins, &rails[..2], RailFit::Scale).unwrap();
+        let b = crate::loft_with_rails_joined(sections, &joins, &rails, RailFit::Scale).unwrap();
+        let crease = knot_crease(&b);
+        eprintln!("{name}: {} faces ({} along two rails), worst crease {crease:.3e} deg", b.face_count(), two.face_count());
+        assert_eq!(b.face_count(), two.face_count(), "{name}");
+        // The crease measure's own floor is some 1e-5° (as in the test above).
+        assert!(crease < 1e-3, "{name}: the wall creases by {crease}°");
+    }
+}
+
+/// A surface loft through 3D sketch sections with no guide rails runs through the sections' own
+/// curves, exactly (#32055): two V-shaped polylines one above the other make the two flat strips
+/// between them, corner to corner, with none of a sampled blend's overshoot. A strip with no area
+/// and a section too large for the skin are typed refusals, which a caller may build another way.
+#[test]
+fn loft_sheet_space_without_rails_follows_the_sections_exactly() {
+    use crate::{PointPath, PointPiece, SpaceLoftSection, loft_sheet_space_with_rails};
+
+    // Each section: (0, 0) → (10, 10) → (20, 0) in x/y, at height z. The loft between z = 0 and
+    // z = 30 is two planar strips, each 30 by √200: area 2 · 30 · √200.
+    let v = |z: f64| {
+        SpaceLoftSection::Space(PointPath {
+            pieces: vec![PointPiece::Polyline(vec![Vec3::new(0.0, 0.0, z), Vec3::new(10.0, 10.0, z), Vec3::new(20.0, 0.0, z)])],
+        })
+    };
+    for fit in [RailFit::Scale, RailFit::Stretch] {
+        let b = loft_sheet_space_with_rails(&[v(0.0), v(30.0)], &[], fit).unwrap();
+        assert!(b.is_surface());
+        let m = measure(&b).unwrap();
+        // 2 · 30 · √200.
+        let want = 848.528_137_423_857_1;
+        assert!(close(m.area, want, 1e-9), "{fit:?}: area {} vs {want}", m.area);
+        // Never past the sections: the corner line stays at (10, 10) and nothing leaves x ∈ [0, 20], y ≥ 0.
+        assert!(m.bbox.min.x.abs() < 1e-6 && (m.bbox.max.x - 20.0).abs() < 1e-6 && m.bbox.min.y.abs() < 1e-6, "{:?}", m.bbox);
+        assert!((m.bbox.max.y - 10.0).abs() < 1e-6, "{:?}", m.bbox);
+        for z in [0.0, 7.5, 15.0, 30.0] {
+            assert!(off(&b, Vec3::new(10.0, 10.0, z)) < 1e-9, "corner at z = {z}");
+        }
+    }
+
+    // An L moved 10 along its first leg: that leg's two copies lie on the x axis, a strip with no
+    // area. Refused by its kind (curve 1 of sections 1 and 2), not by the skin failing.
+    let ell = |dx: f64| {
+        SpaceLoftSection::Space(PointPath {
+            pieces: vec![PointPiece::Polyline(vec![Vec3::new(dx, 0.0, 0.0), Vec3::new(dx + 10.0, 0.0, 0.0), Vec3::new(dx + 10.0, 10.0, 0.0)])],
+        })
+    };
+    let flat = loft_sheet_space_with_rails(&[ell(0.0), ell(10.0)], &[], RailFit::Scale).unwrap_err();
+    assert_eq!(flat, KernelError::DegenerateStrip { section: 0, curve: 0, column: false });
+    assert!(flat.to_string().contains("curve 1 of sections 1 and 2"), "{flat}");
+    // Three copies along the leg: skinned at degree 2 through the whole column of legs, every
+    // section's on the line, so the refusal names the column, not a pair of its sections.
+    let column = loft_sheet_space_with_rails(&[ell(0.0), ell(10.0), ell(20.0)], &[], RailFit::Scale).unwrap_err();
+    assert_eq!(column, KernelError::DegenerateStrip { section: 0, curve: 0, column: true });
+    assert!(column.to_string().contains("curve 1 of every section"), "{column}");
+    // A third section off the line: skinned at degree 2 across all three, the strip between the
+    // two copies of the leg bends off it, so it has area and the loft builds.
+    let lifted = SpaceLoftSection::Space(PointPath {
+        pieces: vec![PointPiece::Polyline(vec![Vec3::new(20.0, 0.0, 10.0), Vec3::new(30.0, 0.0, 10.0), Vec3::new(30.0, 10.0, 10.0)])],
+    });
+    let three = loft_sheet_space_with_rails(&[ell(0.0), ell(10.0), lifted], &[], RailFit::Scale).unwrap();
+    assert!(measure(&three).unwrap().area > 0.0);
+    // Moved across it instead, every strip has area.
+    let across = |dy: f64| {
+        SpaceLoftSection::Space(PointPath {
+            pieces: vec![PointPiece::Polyline(vec![Vec3::new(0.0, dy, 0.0), Vec3::new(10.0, dy, 0.0), Vec3::new(10.0, dy + 10.0, 1.0)])],
+        })
+    };
+    assert!(loft_sheet_space_with_rails(&[across(0.0), across(-10.0)], &[], RailFit::Scale).is_ok());
+
+    // More pieces in a section than the exact loft takes: TooLarge, not an invalid input.
+    let zigzag = |z: f64| {
+        SpaceLoftSection::Space(PointPath {
+            pieces: vec![PointPiece::Polyline((0..=4097).map(|i| Vec3::new(f64::from(i), f64::from(i % 2), z)).collect())],
+        })
+    };
+    let refused = loft_sheet_space_with_rails(&[zigzag(0.0), zigzag(10.0)], &[], RailFit::Scale).unwrap_err();
+    assert!(matches!(refused, KernelError::TooLarge(_)), "{refused:?}");
 }

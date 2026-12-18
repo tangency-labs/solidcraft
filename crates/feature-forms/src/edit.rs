@@ -58,16 +58,25 @@ impl Cage {
         Ok((self, remap))
     }
     pub fn delete_faces(&self, selected: &[usize]) -> Result<Self> {
+        self.delete_faces_with_map(selected).map(|(cage, _)| cage)
+    }
+    /// [`Cage::delete_faces`], with where each kept point went: points used by no face are dropped.
+    pub fn delete_faces_with_map(&self, selected: &[usize]) -> Result<(Self, BTreeMap<usize, usize>)> {
         let selected = self.selected_faces(selected)?;
         let mut out = self.clone();
         out.faces = self.faces.iter().enumerate().filter(|(i, _)| !selected.contains(i)).map(|(_, f)| f.clone()).collect();
-        out.finish_edit()
+        out.finish_edit_with_map()
     }
     /// Extrude a connected or disconnected face region, retaining its internal connectivity.
     pub fn extrude_faces(&self, selected: &[usize], delta: Vec3) -> Result<Self> {
+        self.extrude_faces_with_map(selected, delta).map(|(cage, _)| cage)
+    }
+    /// [`Cage::extrude_faces`], with where each kept point went: points inside the extruded region
+    /// are dropped.
+    pub fn extrude_faces_with_map(&self, selected: &[usize], delta: Vec3) -> Result<(Self, BTreeMap<usize, usize>)> {
         self.validate()?;
         let selected = self.selected_faces(selected)?;
-        if !solidcraft_geom::form_services::form_subdivision::extrusion_delta(delta) {
+        if !solidcraft_kernel::form_services::form_subdivision::extrusion_delta(delta) {
             return Err(bad("extrusion needs a finite nonzero displacement"));
         }
         let mut out = self.clone();
@@ -78,7 +87,7 @@ impl Cage {
             for &v in face {
                 if let std::collections::btree_map::Entry::Vacant(entry) = duplicates.entry(v) {
                     entry.insert(out.points.len());
-                    out.points.push(solidcraft_geom::form_services::form_cage::displaced(self.point(v)?, delta).map_err(|e| bad(&e.to_string()))?);
+                    out.points.push(solidcraft_kernel::form_services::form_cage::displaced(self.point(v)?, delta).map_err(|e| bad(&e.to_string()))?);
                 }
             }
             for (&a, &b) in face.iter().zip(face.iter().cycle().skip(1)).take(face.len()) {
@@ -92,11 +101,11 @@ impl Cage {
             out.faces.push(vec![a, b, duplicates[&b], duplicates[&a]]);
         }
         out.copy_creases(self, &duplicates);
-        out.finish_edit()
+        out.finish_edit_with_map()
     }
     pub fn extrude_edges(&self, selected: &[[usize; 2]], delta: Vec3) -> Result<Self> {
         let topology = self.topology()?;
-        if selected.is_empty() || selected.len() > self.points.len() || !solidcraft_geom::form_services::form_subdivision::extrusion_delta(delta) {
+        if selected.is_empty() || selected.len() > self.points.len() || !solidcraft_kernel::form_services::form_subdivision::extrusion_delta(delta) {
             return Err(bad("select boundary edges and a nonzero extrusion"));
         }
         let mut out = self.clone();
@@ -114,7 +123,7 @@ impl Cage {
             for v in [a, b] {
                 if let std::collections::btree_map::Entry::Vacant(entry) = duplicates.entry(v) {
                     entry.insert(out.points.len());
-                    out.points.push(solidcraft_geom::form_services::form_cage::displaced(self.point(v)?, delta).map_err(|e| bad(&e.to_string()))?);
+                    out.points.push(solidcraft_kernel::form_services::form_cage::displaced(self.point(v)?, delta).map_err(|e| bad(&e.to_string()))?);
                 }
             }
             let face = &self.faces[edge.faces[0]];
@@ -218,6 +227,11 @@ impl Cage {
         out.finish_edit()
     }
     pub fn weld(&self, selected: &[usize]) -> Result<Self> {
+        self.weld_with_map(selected).map(|(cage, _)| cage)
+    }
+    /// [`Cage::weld`], with where each kept point went. The welded points become the lowest of them; the
+    /// others are absent from the map, so a frozen one counts as removed.
+    pub fn weld_with_map(&self, selected: &[usize]) -> Result<(Self, BTreeMap<usize, usize>)> {
         self.validate()?;
         let set: BTreeSet<_> = selected.iter().copied().collect();
         if set.len() < 2 || set.len() != selected.len() {
@@ -225,7 +239,7 @@ impl Cage {
         }
         let first = *set.first().ok_or_else(|| bad("empty weld"))?;
         let controls = set.iter().map(|&id| self.point(id)).collect::<Result<Vec<_>>>()?;
-        let center = solidcraft_geom::form_services::form_subdivision::centroid(controls.into_iter()).map_err(|e| bad(&e.to_string()))?;
+        let center = solidcraft_kernel::form_services::form_subdivision::centroid(controls.into_iter()).map_err(|e| bad(&e.to_string()))?;
         let mut out = self.clone();
         out.points[first] = center;
         for f in &mut out.faces {
@@ -257,10 +271,15 @@ impl Cage {
         }
         out.edge_creases = edge_weights.into_iter().map(|((a, b), sharpness)| super::EdgeCrease { edge: [a, b], sharpness }).collect();
         out.vertex_creases = vertex_weights.into_iter().map(|(vertex, sharpness)| super::VertexCrease { vertex, sharpness }).collect();
-        out.finish_edit()
+        out.finish_edit_with_map()
     }
     /// Detach a face region into a separate connected component, keeping its shape.
     pub fn unweld(&self, selected: &[usize]) -> Result<Self> {
+        self.unweld_with_map(selected).map(|(cage, _)| cage)
+    }
+    /// [`Cage::unweld`], with where each kept point went: points inside the detached region are
+    /// dropped.
+    pub fn unweld_with_map(&self, selected: &[usize]) -> Result<(Self, BTreeMap<usize, usize>)> {
         self.validate()?;
         let selected = self.selected_faces(selected)?;
         let mut out = self.clone();
@@ -281,7 +300,7 @@ impl Cage {
             out.faces[fi] = face;
         }
         out.copy_creases(self, &duplicates);
-        out.finish_edit()
+        out.finish_edit_with_map()
     }
     pub fn thicken(&self, distance: f64, sharp: bool) -> Result<Self> {
         self.validate()?;
@@ -299,7 +318,7 @@ impl Cage {
         if self.points.len().saturating_mul(2) > super::MAX_POINTS || self.faces.len().saturating_mul(2) + walls > super::MAX_FACES {
             return Err(bad("thickened cage exceeds the editing budget"));
         }
-        let moved = solidcraft_geom::form_services::form_cage::offset_controls(&self.points, &self.faces, distance)
+        let moved = solidcraft_kernel::form_services::form_cage::offset_controls(&self.points, &self.faces, distance)
             .map_err(|error| bad(&error.to_string()))?;
         let mut out = self.clone();
         let n = self.points.len();
@@ -468,8 +487,8 @@ mod tests {
         let after = solidcraft_geom::tess::nurbs_surface(&basis.fit(&result).unwrap()[far]);
         for u in [0.0, 0.5, 1.0] {
             for v in [0.0, 0.5, 1.0] {
-                let a = solidcraft_geom::tess::SurfaceJet::from_kernel(before.jet(u, v).unwrap());
-                let b = solidcraft_geom::tess::SurfaceJet::from_kernel(after.jet(u, v).unwrap());
+                let a = before.jet(u, v).unwrap();
+                let b = after.jet(u, v).unwrap();
                 for (p, q) in [a.point, a.du, a.dv, a.duu, a.duv, a.dvv].into_iter().zip([b.point, b.du, b.dv, b.duu, b.duv, b.dvv]) {
                     assert!(p.dist(q) < 1e-10);
                 }
@@ -703,9 +722,9 @@ mod tests {
             let fraction = i as f64 / 16.0;
             let u = a + (b - a) * fraction;
             let uv = [end[0] + (begin[0] - end[0]) * fraction, end[1] + (begin[1] - end[1]) * fraction];
-            let parent = solidcraft_geom::tess::SurfaceJet::from_kernel(skin.jet(uv[0], uv[1]).unwrap());
+            let parent = skin.jet(uv[0], uv[1]).unwrap();
             for v in [0.0, 0.25, 0.5, 1.0] {
-                let child = solidcraft_geom::tess::SurfaceJet::from_kernel(surface.jet(u, v).unwrap());
+                let child = surface.jet(u, v).unwrap();
                 assert!(child.point.dist(parent.point + delta * v) < 1e-10);
                 assert!(child.dv.dist(delta) < 1e-10);
                 let tangent = if vary == 0 { parent.du } else { parent.dv };
@@ -870,8 +889,8 @@ mod tests {
         let after = solidcraft_geom::tess::nurbs_surface(&basis.fit(&result.cage).unwrap()[far]);
         for u in [0.0, 0.3, 0.5, 0.7, 1.0] {
             for v in [0.0, 0.3, 0.5, 0.7, 1.0] {
-                let a = solidcraft_geom::tess::SurfaceJet::from_kernel(before.jet(u, v).unwrap());
-                let b = solidcraft_geom::tess::SurfaceJet::from_kernel(after.jet(u, v).unwrap());
+                let a = before.jet(u, v).unwrap();
+                let b = after.jet(u, v).unwrap();
                 for (x, y) in [a.point, a.du, a.dv, a.duu, a.duv, a.dvv].into_iter().zip([b.point, b.du, b.dv, b.duu, b.duv, b.dvv]) {
                     assert!(x.dist(y) < 1e-10);
                 }
@@ -967,7 +986,7 @@ mod tests {
     #[test]
     fn matched_openings_are_checked_between_constraints_and_keep_editable_topology() {
         use super::super::matching::{Config, Target, Tolerances, match_opening, quadratic_extension};
-        use solidcraft_geom::tess::{EvalSurface, SurfaceJet, to_kernel};
+        use solidcraft_geom::tess::EvalSurface;
         for order in 0..=2 {
             let mut cage = if order == 2 {
                 let box_cage = Parameters { dimensions: [2.0; 3], segments: [3; 3], ..Default::default() }.build().unwrap();
@@ -991,24 +1010,14 @@ mod tests {
             cage = cage.with_creases(&[], &corners, 10.0).unwrap();
             let source = cage.clone();
             let z = 2.0;
-            let plane = EvalSurface::Plane {
-                origin: to_kernel(cad_values::Vec3::Z * z),
-                du: to_kernel(cad_values::Vec3::X),
-                dv: to_kernel(cad_values::Vec3::Y),
-            };
+            let plane = EvalSurface::Plane { origin: cad_values::Vec3::Z * z, du: cad_values::Vec3::X, dv: cad_values::Vec3::Y };
             let target = |fraction: f64| {
                 let at = fraction * ring.len() as f64;
                 let i = (at.floor() as usize).min(ring.len() - 1);
                 let (a, b) = (source.points[ring[i]], source.points[ring[(i + 1) % ring.len()]]);
                 let mut point = a.lerp(b, at - i as f64);
                 point.z = z;
-                Ok(Target {
-                    corner: false,
-                    point,
-                    tangent: b - a,
-                    normal: cad_values::Vec3::Z,
-                    support: SurfaceJet::from_kernel(plane.jet(point.x, point.y).unwrap()),
-                })
+                Ok(Target { corner: false, point, tangent: b - a, normal: cad_values::Vec3::Z, support: plane.jet(point.x, point.y).unwrap() })
             };
             let config = Config {
                 edge: [ring[0], ring[1]],
@@ -1040,7 +1049,7 @@ mod tests {
     fn smooth_g2_match_uses_a_noneditable_quadratic_ring_and_checks_the_fitted_surface_jets() {
         use super::super::matching::{Config, Target, Tolerances, match_opening, quadratic_extension};
         use cad_values::Vec3;
-        use solidcraft_geom::tess::{EvalSurface, SurfaceJet, to_kernel};
+        use solidcraft_geom::tess::EvalSurface;
         let source = Parameters { kind: "cylinder".into(), dimensions: [2.0; 3], segments: [4, 3, 1], ..Default::default() }.build().unwrap();
         let top: Vec<_> =
             source.faces.iter().enumerate().filter(|(_, f)| f.iter().all(|&i| (source.points[i].z - 1.0).abs() < 1e-10)).map(|(i, _)| i).collect();
@@ -1073,12 +1082,12 @@ mod tests {
                     closed: [false, false],
                 }
             } else {
-                EvalSurface::Plane { origin: to_kernel(Vec3::Z * 2.0), du: to_kernel(Vec3::X), dv: to_kernel(Vec3::Y) }
+                EvalSurface::Plane { origin: Vec3::Z * 2.0, du: Vec3::X, dv: Vec3::Y }
             };
             let target = |fraction: f64| {
                 let (s, c) = (fraction * tau).det_sin_cos();
                 let point = Vec3::new(c, s, if curved { 0.2 } else { 2.0 });
-                let jet = SurfaceJet::from_kernel(if curved { support.jet((c + 2.0) / 4.0, (s + 2.0) / 4.0) } else { support.jet(c, s) }.unwrap());
+                let jet = if curved { support.jet((c + 2.0) / 4.0, (s + 2.0) / 4.0) } else { support.jet(c, s) }.unwrap();
                 Ok(Target { corner: false, point, tangent: Vec3::new(-s, c, 0.0), normal: jet.normal().unwrap(), support: jet })
             };
             let result = match_opening(&cage, &config, target, 0.01).unwrap_or_else(|e| panic!("curved={curved}: {e}"));
@@ -1109,8 +1118,8 @@ mod tests {
                 let new = solidcraft_geom::tess::nurbs_surface(new);
                 for u in [0.0, 0.25, 0.5, 0.75, 1.0] {
                     for v in [0.0, 0.25, 0.5, 0.75, 1.0] {
-                        let old = solidcraft_geom::tess::SurfaceJet::from_kernel(old.jet(u, v).unwrap());
-                        let new = solidcraft_geom::tess::SurfaceJet::from_kernel(new.jet(u, v).unwrap());
+                        let old = old.jet(u, v).unwrap();
+                        let new = new.jet(u, v).unwrap();
                         for (a, b) in [old.point, old.du, old.dv, old.duu, old.duv, old.dvv]
                             .into_iter()
                             .zip([new.point, new.du, new.dv, new.duu, new.duv, new.dvv])
@@ -1184,6 +1193,62 @@ mod tests {
         assert!(inserted.boundary_loops().unwrap().is_empty());
         assert!(cage.insert_edge_ring(seed, f64::NAN).is_err());
         assert!(cage.insert_edge_ring([usize::MAX, 0], 0.5).is_err());
+    }
+    #[test]
+    fn a_mirrored_ring_cuts_its_image_too_wherever_the_mirror_plane_lies() {
+        use super::super::symmetry::Symmetry;
+        let sheet = |points: &[[f64; 2]], faces: &[[usize; 4]]| Cage {
+            points: points.iter().map(|&[x, y]| Vec3::new(x, y, 0.0)).collect(),
+            faces: faces.iter().map(|f| f.to_vec()).collect(),
+            ..Default::default()
+        };
+        // The new points by position, and the seams between them by theirs.
+        let cut = |cage: &Cage, symmetry: &Symmetry, seed, fraction| {
+            let (out, seams) = cage.insert_mirrored_edge_ring(seed, fraction, symmetry).unwrap();
+            symmetry.rederive(&out).unwrap().validate_reflection(&out).unwrap();
+            assert_eq!(&out.points[..cage.points.len()], cage.points.as_slice());
+            let at = |id: usize| [out.points[id].x, out.points[id].y].map(|v| (v * 1e9).round() / 1e9);
+            let mut points: Vec<_> = (cage.points.len()..out.points.len()).map(at).collect();
+            let mut seams: Vec<_> = seams.iter().map(|&[a, b]| if at(a) < at(b) { [at(a), at(b)] } else { [at(b), at(a)] }).collect();
+            points.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            seams.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            (points, seams)
+        };
+        // Two faces that meet on the plane: the ring is in one, its image in the other.
+        let pair = sheet(&[[-4.0, 0.0], [0.0, 0.0], [4.0, 0.0], [-4.0, 2.0], [0.0, 2.0], [4.0, 2.0]], &[[0, 1, 4, 3], [1, 2, 5, 4]]);
+        let symmetry = Symmetry::new(&pair, 0).unwrap();
+        // The two cuts round the sharpness 0.7 x 0.3 of the creased corners differently.
+        for pair in [pair.clone(), pair.with_creases(&[], &[0, 2], 0.7).unwrap()] {
+            let expected = (vec![[-1.2, 0.0], [-1.2, 2.0], [1.2, 0.0], [1.2, 2.0]], vec![[[-1.2, 0.0], [-1.2, 2.0]], [[1.2, 0.0], [1.2, 2.0]]]);
+            assert_eq!(cut(&pair, &symmetry, [1, 2], 0.3), expected);
+            assert_eq!(cut(&pair, &symmetry, [2, 1], 0.3), expected, "the fraction starts at the lower vertex ID in either order");
+        }
+        // One face across the plane: the ring runs against its image, so each crossed edge has two cuts.
+        let across = sheet(&[[-4.0, 0.0], [4.0, 0.0], [4.0, 2.0], [-4.0, 2.0]], &[[0, 1, 2, 3]]);
+        let symmetry = Symmetry::new(&across, 0).unwrap();
+        for fraction in [0.25, 0.75] {
+            let expected = (vec![[-2.0, 0.0], [-2.0, 2.0], [2.0, 0.0], [2.0, 2.0]], vec![[[-2.0, 0.0], [-2.0, 2.0]], [[2.0, 0.0], [2.0, 2.0]]]);
+            assert_eq!(cut(&across, &symmetry, [0, 1], fraction), expected);
+        }
+        let middle = (vec![[0.0, 0.0], [0.0, 2.0]], vec![[[0.0, 0.0], [0.0, 2.0]]]);
+        assert_eq!(cut(&across, &symmetry, [0, 1], 0.5), middle, "the middle lies on the plane");
+        // A ring and its image need the room every cut needs, a millionth of the edge it cuts. At 0.5000002 of these
+        // 8 mm the image would lie 3.2e-6 mm from the ring, 0.8 millionths of the part it cuts: both are refused.
+        assert!(across.insert_mirrored_edge_ring([0, 1], 0.5000002, &symmetry).is_err());
+        let beside = (vec![[-8e-6, 0.0], [-8e-6, 2.0], [8e-6, 0.0], [8e-6, 2.0]], vec![[[-8e-6, 0.0], [-8e-6, 2.0]], [[8e-6, 0.0], [8e-6, 2.0]]]);
+        assert_eq!(cut(&across, &symmetry, [0, 1], 0.500001), beside);
+        // A ring along the plane's normal direction is its own image at every fraction.
+        let along = (vec![[-4.0, 0.5], [4.0, 0.5]], vec![[[-4.0, 0.5], [4.0, 0.5]]]);
+        assert_eq!(cut(&across, &symmetry, [1, 2], 0.25), along);
+        // A plane through two opposite corners: the image crosses the ring and splits its seam.
+        let square = sheet(&[[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]], &[[0, 1, 2, 3]]);
+        let diagonal = cad_geom::symmetry::MirrorPlane::new(Vec3::new(1.0, -1.0, 0.0).normalized().unwrap(), 0.0).unwrap();
+        let symmetry = Symmetry::of(diagonal, vec![0, 3, 2, 1]);
+        let expected = (
+            vec![[0.0, 1.0], [1.0, 0.0], [1.0, 1.0], [1.0, 4.0], [4.0, 1.0]],
+            vec![[[0.0, 1.0], [1.0, 1.0]], [[1.0, 0.0], [1.0, 1.0]], [[1.0, 1.0], [1.0, 4.0]], [[1.0, 1.0], [4.0, 1.0]]],
+        );
+        assert_eq!(cut(&square, &symmetry, [0, 1], 0.25), expected);
     }
     #[test]
     fn quad_fill_modes_and_erasing_an_extrusion_preserve_unrelated_openings() {

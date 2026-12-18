@@ -262,26 +262,32 @@ target_point!(
     "must be a point [x, y, z] on the face, vertex or point to extrude to"
 );
 
+/// The saved reference types (`solidcraft_doc::construct::GeoRef`) an `object_target!`
+/// takes, as its reader does.
+const OBJECT_TARGET_SAVED_REFS: &[&str] = &["plane", "construct_point", "sketch_point", "origin"];
+
 /// Extrude's `to`, `from` and `to2` and Revolve's `to`: a [`Point3`], or a construction plane or
-/// point the feature follows (#8527), as `object_param` reads them. Kept as given, for the handler.
-/// The schema says what a plane and a construction point do: by default, for an extrude's `to`.
+/// point (#8527) or a sketch point (#29553) the feature follows, as `object_param` reads them.
+/// Kept as given, for the handler. The schema says what a plane, a construction point and a
+/// sketch point do: by default, for an extrude's `to`.
 macro_rules! object_target {
     ($(#[$doc:meta])* $name:ident, $message:literal) => {
         object_target!(
             $(#[$doc])* $name,
             $message,
             "A plane the extent follows when it moves: XY, XZ, YZ or a construction plane's name. A plane parallel to the sketch ends the extrude on it; a plane at a slant cuts the end along it; a plane the extrusion runs along is refused.",
-            "A construction point by name: the extrude ends on the plane through it, parallel to the sketch, and follows it when it moves."
+            "A construction point by name: the extrude ends on the plane through it, parallel to the sketch, and follows it when it moves.",
+            "A point of another sketch, by the sketch's id or name and the point's id: the extrude ends on the plane through it, parallel to the sketch, and follows it (and its part) when it moves."
         );
     };
-    ($(#[$doc:meta])* $name:ident, $message:literal, $plane:literal, $point:literal) => {
+    ($(#[$doc:meta])* $name:ident, $message:literal, $plane:literal, $point:literal, $sketch:literal) => {
         $(#[$doc])*
         #[derive(Clone, Debug, PartialEq)]
         pub struct $name(pub Value);
 
         impl<'de> Deserialize<'de> for $name {
             fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-                use crate::cmd::GeoForm;
+                use crate::cmd::{GeoForm, SketchPart};
                 use solidcraft_doc::construct::GeoRef;
                 let v = Value::deserialize(d)?;
                 let fits = params::vec3(&v).is_some()
@@ -289,7 +295,11 @@ macro_rules! object_target {
                         && match crate::cmd::geo_form(&v) {
                             Ok(GeoForm::Plane(plane)) => plane_problem(plane).is_none(),
                             Ok(GeoForm::ConstructPoint(_)) => true,
-                            Ok(GeoForm::Saved(g)) => matches!(g, GeoRef::Plane { .. } | GeoRef::ConstructPoint { .. } | GeoRef::Origin),
+                            // A sketch by its id or name, as the handler reads it.
+                            Ok(GeoForm::Sketch { part: Some(SketchPart::Point(_)), .. }) => crate::cmd::sketch_key(v.get("sketch")).is_some(),
+                            Ok(GeoForm::Saved(g)) => {
+                                matches!(g, GeoRef::Plane { .. } | GeoRef::ConstructPoint { .. } | GeoRef::SketchPoint { .. } | GeoRef::Origin)
+                            }
                             _ => false,
                         };
                 if fits { Ok($name(v)) } else { Err(D::Error::custom($message)) }
@@ -311,7 +321,9 @@ macro_rules! object_target {
                         point,
                         {"type": "object", "properties": {"plane": plane}, "required": ["plane"], "description": $plane},
                         {"type": "object", "properties": {"construct_point": {"type": "string"}}, "required": ["construct_point"], "description": $point},
-                        {"type": "string", "description": "A plane's name, as {plane: name}."}
+                        {"type": "object", "properties": {"sketch": {"type": ["integer", "string"]}, "point": {"type": "string"}}, "required": ["sketch", "point"], "description": $sketch},
+                        {"type": "string", "description": "A plane's name, as {plane: name}."},
+                        {"type": "object", "properties": {"type": {"enum": OBJECT_TARGET_SAVED_REFS}}, "required": ["type"], "description": "A target as saved ({\"type\": …}, as timeline.inspect gives it back in `to_ref`): a plane, a construction point, a sketch point or the origin."}
                     ]
                 })
             }
@@ -320,30 +332,91 @@ macro_rules! object_target {
 }
 
 object_target!(
-    /// Extrude's `to`: a point, a plane or a construction point, with the handler's message.
+    /// Extrude's `to`: a point, a plane, a construction point or a sketch point, with the handler's message.
     ToObject,
-    "must be a point [x, y, z] on the face, vertex or point to extrude to, a plane ({plane: XY|name}) or a construction point ({construct_point: name})"
+    "must be a point [x, y, z] on the face, vertex or point to extrude to, a plane ({plane: XY|name}), a construction point ({construct_point: name}) or a sketch point ({sketch, point})"
 );
 object_target!(
-    /// Extrude's `from`: a point, a plane or a construction point, with the handler's message.
+    /// Extrude's `from`: a point, a plane, a construction point or a sketch point, with the handler's message.
     FromObject,
-    "must be a point [x, y, z] on the face or point to start from, a plane ({plane: XY|name}) or a construction point ({construct_point: name})"
+    "must be a point [x, y, z] on the face or point to start from, a plane ({plane: XY|name}), a construction point ({construct_point: name}) or a sketch point ({sketch, point})"
 );
 object_target!(
-    /// Extrude's `to2`: a point, a plane or a construction point, with the handler's message.
+    /// Extrude's `to2`: a point, a plane, a construction point or a sketch point, with the handler's message.
     ToObject2,
-    "must be a point [x, y, z] on the face, vertex or point the second side extrudes to, a plane ({plane: XY|name}) or a construction point ({construct_point: name})",
+    "must be a point [x, y, z] on the face, vertex or point the second side extrudes to, a plane ({plane: XY|name}), a construction point ({construct_point: name}) or a sketch point ({sketch, point})",
     "A plane the second side follows when it moves: XY, XZ, YZ or a construction plane's name. A plane parallel to the sketch ends the second side on it; a plane at a slant or one the extrusion runs along is refused.",
-    "A construction point by name: the second side ends on the plane through it, parallel to the sketch, and follows it when it moves."
+    "A construction point by name: the second side ends on the plane through it, parallel to the sketch, and follows it when it moves.",
+    "A point of another sketch, by the sketch's id or name and the point's id: the second side ends on the plane through it, parallel to the sketch, and follows it (and its part) when it moves."
 );
 
 object_target!(
-    /// Revolve's `to`: a point, a plane or a construction point, with the handler's message.
-    RevolveToPoint,
-    "must be a point [x, y, z] to turn to, a plane ({plane: XY|name}) or a construction point ({construct_point: name})",
-    "A plane through the revolve's axis, followed when it moves: XY, XZ, YZ or a construction plane's name. The revolve stops at the first half of the plane it meets, turning its own way; a plane that does not hold the axis is refused.",
-    "A construction point by name: the revolve turns to it, and follows it when it moves."
+    /// Hole's `to`: a point, a plane, a construction point or a sketch point, with the handler's message.
+    HoleToObject,
+    "must be a point [x, y, z] on the face to drill to, a plane ({plane: XY|name}), a construction point ({construct_point: name}) or a sketch point ({sketch, point})",
+    "A plane the hole follows when it moves: XY, XZ, YZ or a construction plane's name. The hole is drilled to where its axis meets the plane; a plane the hole runs along is refused.",
+    "A construction point by name: the hole is drilled level with it, along its axis, and follows it when it moves.",
+    "A point of another sketch, by the sketch's id or name and the point's id: the hole is drilled level with it, along its axis, and follows it when it moves."
 );
+object_target!(
+    /// Revolve's `to` other than a planar face: a point, a plane, a construction point or a sketch
+    /// point, with the handler's message.
+    RevolveToObject,
+    "must be a point [x, y, z] to turn to, a plane ({plane: XY|name}), a construction point ({construct_point: name}), a sketch point ({sketch, point}) or a planar face ({face: [x, y, z]})",
+    "A plane, followed when it moves: XY, XZ, YZ or a construction plane's name. A plane through the revolve's axis stops it at the first half of the plane it meets, turning its own way; a plane that does not hold the axis ends the solid in that plane, each point of the profile turning until it meets it.",
+    "A construction point by name: the revolve turns to it, and follows it when it moves.",
+    "A point of another sketch, by the sketch's id or name and the point's id: the revolve turns to it, and follows it (and its part) when it moves."
+);
+
+/// Revolve's `to`: a [`RevolveToObject`], or a planar face of a body (`{face: [x, y, z]}`, as
+/// `sketch::face::capture` reads it) whose plane the solid ends in. Kept as given, for the handler.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RevolveToPoint(pub Value);
+
+impl<'de> Deserialize<'de> for RevolveToPoint {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        if v.get("face").is_some() && params::vec3(&v).is_none() {
+            return match crate::cmd::face_pick_form(&v) {
+                Ok(_) => Ok(RevolveToPoint(v)),
+                Err(why) => Err(D::Error::custom(whole(why))),
+            };
+        }
+        RevolveToObject::deserialize(v).map(|RevolveToObject(v)| RevolveToPoint(v)).map_err(D::Error::custom)
+    }
+}
+
+impl JsonSchema for RevolveToPoint {
+    fn schema_name() -> Cow<'static, str> {
+        "RevolveToPoint".into()
+    }
+    fn inline_schema() -> bool {
+        true
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let object = generator.subschema_for::<RevolveToObject>();
+        let point = generator.subschema_for::<Point3>();
+        let index_max = u64::try_from(usize::MAX).unwrap_or(u64::MAX);
+        json_schema!({
+            "anyOf": [
+                object,
+                {
+                    "type": "object",
+                    "description": "A planar face of a body {\"face\": [x, y, z] in world coordinates, \"body\"?, \"index\"?, \"path\"?, \"fixed\"?}: the solid ends in the face's plane, each point of the profile turning until it meets it, and follows the face as the model changes (\"fixed\": true keeps the plane where the face is now). \"body\" and \"index\" pick the face exactly and go together; \"path\" is the occurrence path of the body's placement, at most 64 ids.",
+                    "properties": {
+                        "face": point,
+                        "fixed": {"type": "boolean"},
+                        "body": {"type": "string", "minLength": 1},
+                        "index": {"type": "integer", "minimum": 0, "maximum": index_max},
+                        "path": {"type": "array", "maxItems": 64, "items": {"type": "integer", "minimum": 1, "maximum": u64::MAX}}
+                    },
+                    "required": ["face"],
+                    "anyOf": [{"required": ["body", "index"]}, {"not": {"anyOf": [{"required": ["body"]}, {"required": ["index"]}]}}]
+                }
+            ]
+        })
+    }
+}
 
 target_point!(
     /// Emboss's `face`: a [`Point3`], with the handler's message.
@@ -758,6 +831,41 @@ impl JsonSchema for StringList {
     }
 }
 
+/// One upstream feature reference (id or name) or a list of them, at most 10 000.
+/// `MIN_ONE` requires at least one entry when the key is given.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FeatureRefList<const MIN_ONE: bool = false>(pub Vec<Value>);
+
+impl<'de, const MIN_ONE: bool> Deserialize<'de> for FeatureRefList<MIN_ONE> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let is_ref = |v: &Value| v.as_u64().is_some() || v.is_string();
+        let fail = || D::Error::custom("must be a feature id/name or a list of feature ids or names");
+        match Value::deserialize(d)? {
+            v if is_ref(&v) => Ok(FeatureRefList(vec![v])),
+            Value::Array(a) if a.len() > 10_000 => Err(D::Error::custom("must have at most 10000 items")),
+            Value::Array(a) if MIN_ONE && a.is_empty() => Err(D::Error::custom("must list at least one feature")),
+            Value::Array(a) if a.iter().all(is_ref) => Ok(FeatureRefList(a)),
+            _ => Err(fail()),
+        }
+    }
+}
+
+impl<const MIN_ONE: bool> JsonSchema for FeatureRefList<MIN_ONE> {
+    fn schema_name() -> Cow<'static, str> {
+        if MIN_ONE { "FeatureRefListNonEmpty" } else { "FeatureRefList" }.into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        let item = json!({"description": "A feature by id (a whole number) or by name.", "type": ["integer", "string"], "minimum": 0});
+        json_schema!({
+            "description": "Upstream feature(s), by id or name, whose live created bodies are dynamically selected.",
+            "anyOf": [
+                item,
+                {"type": "array", "items": item, "minItems": usize::from(MIN_ONE), "maxItems": 10000}
+            ]
+        })
+    }
+}
+
 /// A sweep's path (#16168): curve ids of the path's sketch, or `{"sketch", "curve"}` entries for
 /// curves of other sketches. Accepted exactly when the handler reads it; kept as the raw values.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -956,7 +1064,7 @@ keyword_param!(
     "fillet type",
     &["constant", "rolling_ball", "chord", "chord_length", "curvature", "g2", "variable", "spline", "two_distance"],
     "constant, chord, two_distance, variable, spline or curvature",
-    "The round's section: constant (the default; rolling_ball is an alias), chord (`radius` is the width across; alias chord_length), curvature (alias g2: curvature-continuous between planar faces along straight edges, `radius` the equivalent circular setback), variable (`radius` at the end nearest `start`, `radius2` at the other) two_distance (a tangent conic between `distance` and `distance2`), or spline (the radius a clamped B-spline from `start`: `radius`, then `radii`, over `knots`). Matching ignores case."
+    "The round's section: constant (the default; rolling_ball is an alias), chord (`radius` is the width across; alias chord_length), curvature (alias g2: matches the curvature of both faces, including along a closed spline edge or between lofted spline faces, `radius` sets the equivalent circular setback), variable (`radius` at the end nearest `start`, `radius2` at the other) two_distance (a tangent conic between `distance` and `distance2`), or spline (the radius a clamped B-spline from `start`: `radius`, then `radii`, over `knots`). Matching ignores case."
 );
 keyword_param!(
     /// `solid.fillet`'s `fit`.
@@ -973,6 +1081,14 @@ keyword_param!(
     &["rolling", "g2"],
     "rolling or g2",
     "What fills a corner where three rounded edges meet: rolling (the default), the rolling ball's sphere, or g2, a set-back patch meeting the rounds to the second order (type: constant, fit: exact only). Matching ignores case."
+);
+keyword_param!(
+    /// `solid.fillet`'s `overflow`.
+    FilletOverflowParam,
+    "overflow",
+    &["keep_edges", "roll_past"],
+    "keep_edges or roll_past",
+    "What a round bigger than a face beside its edge does at that face's far edge: keep_edges (the default for a new fillet) ends the round on that edge, so the edge and the face beyond it stay where they are; roll_past rolls the round past the edge on the face continued and swallows it, as fillets were built before the option (and as a fillet in a design saved without it rebuilds). Applies to a lone constant round; other fillets roll past. Matching ignores case."
 );
 keyword_param!(
     /// `solid.fillet`'s `turn`.
@@ -1233,7 +1349,8 @@ impl<'de> Deserialize<'de> for ExtentKeyword {
         match Value::deserialize(d)? {
             Value::String(s) if s.eq_ignore_ascii_case("through_all") => Ok(ExtentKeyword::ThroughAll),
             Value::String(s) if s.eq_ignore_ascii_case("to_next") => Ok(ExtentKeyword::ToNext),
-            _ => Err(D::Error::custom("must be through_all or to_next")),
+            // The same hint as `extent_param`, so every route answers alike (#31759).
+            _ => Err(D::Error::custom("must be through_all or to_next; give the distance and taper at the top level (`distance`, `taper`)")),
         }
     }
 }
@@ -1396,7 +1513,7 @@ impl JsonSchema for ProfilesParam {
             "not": {"items": {"type": "object", "required": ["point"]}}
         });
         json_schema!({
-            "description": "Which sketch profiles to use: \"all\" (the default, any case), an index, or a list of indices, of {\"point\": [x, y]} inside a profile, or of curve selections (a list of curve ids, {\"curves\": [ids]} or {\"loops\": [...]}), or a list mixing those picks, read with the feature's sketch. Picks by index or point are stored by the curves around the profile.",
+            "description": "Which sketch profiles to use: \"all\" (every drawn profile, drawn holes filled, letters keeping their counters; any case), an index, or a list of indices, of {\"point\": [x, y]} inside a profile, or of curve selections (a list of curve ids, {\"curves\": [ids]} or {\"loops\": [...]}), or a list mixing those picks, read with the feature's sketch. Picks by index or point are stored by the curves around the profile. Left out, a solid feature takes every drawn profile, a loop inside another its hole, projected edges neither adding nor cutting; where the sketch has such a loop that is usually saved as {\"type\": \"drawn_material\"}, worked out again on every rebuild (a sketch past the size the nesting is worked out within saves \"all\", and whole faces a projection outlines keep their face pick).",
             "anyOf": [
                 {"type": "string", "pattern": "^[Aa][Ll][Ll]$"},
                 index.clone(),
@@ -1408,6 +1525,7 @@ impl JsonSchema for ProfilesParam {
                     "description": "Internal selections written by the app.",
                     "anyOf": [
                         {"type": "object", "properties": {"type": {"enum": ["whole_boundaries"]}}, "required": ["type"]},
+                        {"type": "object", "properties": {"type": {"enum": ["drawn_material"]}}, "required": ["type"], "additionalProperties": false},
                         {"type": "object", "properties": {"type": {"enum": ["text_regions"]}, "links": associations}, "required": ["type", "links"]},
                         {"type": "object", "properties": {"type": {"enum": ["linked_faces"]}, "links": associations}, "required": ["type", "links"]},
                         {
@@ -1426,7 +1544,7 @@ impl JsonSchema for ProfilesParam {
                         },
                         {
                             "type": "object", "properties": {"offset_boundaries": associations}, "required": ["offset_boundaries"],
-                            "not": {"properties": {"type": {"enum": ["whole_boundaries"]}}, "required": ["type"]}
+                            "not": {"properties": {"type": {"enum": ["whole_boundaries", "drawn_material"]}}, "required": ["type"]}
                         },
                         {
                             "type": "object", "properties": {"type": {"enum": ["offset_boundaries"]}, "associations": associations},
@@ -1519,14 +1637,36 @@ impl JsonSchema for EdgeRef {
     }
 }
 
-/// A list of 1 to 1000 picks, with the handler's messages for the list itself. Like the handler,
+/// The most faces one command takes in a `faces` list (#28161). A finely faceted body, such as a
+/// converted mesh, has thousands of small faces in one region, so the limit is far above what a
+/// user picks. It is the most faces SMLib's Shell, Offset Face and Draft open or move
+/// (`MAX_POINTS`, checked in `crates/smlib/src/core/offset.rs`): a longer list would pass here and
+/// then be refused by the kernel without saying why. It stays a limit because input is hostile.
+pub const MAX_FACE_PICKS: usize = 4096;
+
+/// The refusal for a `faces` list of `sent` items, when it is empty or longer than
+/// [`MAX_FACE_PICKS`]. The handler (`features::face_points`) and [`FaceRefs`] both give it.
+pub fn face_count_message(sent: usize) -> String {
+    format!("select 1…{MAX_FACE_PICKS} faces, not {sent}")
+}
+
+/// The refusal for an `edges` list that is empty or longer than [`MAX_EDGE_PICKS`].
+fn edge_count_message(_sent: usize) -> String {
+    "select 1…1000 edges".into()
+}
+
+/// The most edges one command takes in an `edges` list.
+const MAX_EDGE_PICKS: usize = 1000;
+
+/// A list of 1 to `$max` picks, with the handler's messages for the list itself: `$count` gives
+/// the message for a list of the wrong length from the number of items sent. Like the handler,
 /// it refuses `null`: an optional field of this type takes `present`.
 ///
 /// The handler looks each pick up in the design before reading the next, so a call with a pick
 /// that finds nothing and a later malformed one fails today on the first and in strict on the
 /// second.
 macro_rules! pick_list {
-    ($(#[$doc:meta])* $name:ident, $item:ty, $not_list:literal, $count:literal, $description:literal) => {
+    ($(#[$doc:meta])* $name:ident, $item:ty, $not_list:literal, $max:expr, $count:expr, $description:literal) => {
         $(#[$doc])*
         #[derive(Clone, Debug, PartialEq)]
         pub struct $name(pub Vec<$item>);
@@ -1535,8 +1675,8 @@ macro_rules! pick_list {
             fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
                 let v = Value::deserialize(d)?;
                 let items = v.as_array().ok_or_else(|| D::Error::custom(whole($not_list)))?;
-                if items.is_empty() || items.len() > 1000 {
-                    return Err(D::Error::custom(whole($count)));
+                if items.is_empty() || items.len() > $max {
+                    return Err(D::Error::custom(whole($count(items.len()))));
                 }
                 items.iter().map(|item| <$item>::deserialize(item).map_err(D::Error::custom)).collect::<Result<_, _>>().map($name)
             }
@@ -1548,7 +1688,7 @@ macro_rules! pick_list {
             }
             fn json_schema(generator: &mut SchemaGenerator) -> Schema {
                 let item = generator.subschema_for::<$item>();
-                json_schema!({"description": $description, "type": "array", "items": item, "minItems": 1, "maxItems": 1000})
+                json_schema!({"description": $description, "type": "array", "items": item, "minItems": 1, "maxItems": $max})
             }
         }
     };
@@ -1561,15 +1701,17 @@ pick_list!(
     FaceRefs,
     FaceRef,
     "`faces` must be a list of points or face names",
-    "select 1…1000 faces",
-    "The faces, 1 to 1000."
+    MAX_FACE_PICKS,
+    face_count_message,
+    "The faces, 1 to 4096."
 );
 pick_list!(
     /// The `edges` of `solid.fillet` and `solid.chamfer`, as `features::edge_points` reads them.
     EdgeRefs,
     EdgeRef,
     "`edges` must be a list",
-    "select 1…1000 edges",
+    MAX_EDGE_PICKS,
+    edge_count_message,
     "The edges, 1 to 1000."
 );
 
@@ -1719,6 +1861,14 @@ pub(super) fn guide_rails_problem(v: &Value, count_for: Option<&str>, default_sk
             Err(crate::EngineError::BadParams { msg, .. }) => return Some(whole(msg)),
             Err(e) => return Some(whole(e)),
         }
+        if let Some(pieces) = rail.get("curves").and_then(Value::as_array) {
+            for (j, piece) in pieces.iter().enumerate() {
+                if let Some(key) = piece.as_object().and_then(|o| o.keys().find(|k| !matches!(k.as_str(), "sketch" | "curve"))) {
+                    let key = super::check::truncate(key, 64);
+                    return Some(whole(format!("unknown key `{key}` in `rails[{i}].curves[{j}]`: a piece takes `sketch` and `curve`")));
+                }
+            }
+        }
         if let Some(key) = rail.as_object().and_then(|o| o.keys().find(|k| !matches!(k.as_str(), "sketch" | "curves"))) {
             let key = super::check::truncate(key, 64);
             return Some(whole(format!("unknown key `{key}` in `rails[{i}]`: a rail takes `sketch` and `curves`")));
@@ -1732,7 +1882,7 @@ pub(super) fn guide_rails_problem(v: &Value, count_for: Option<&str>, default_sk
 pub(super) fn rail_curves_schema() -> Value {
     let piece = json!({"anyOf": [
         {"type": "string"},
-        {"type": "object", "required": ["sketch", "curve"], "properties": {
+        {"type": "object", "required": ["sketch", "curve"], "additionalProperties": false, "properties": {
             "sketch": {"description": "The sketch the curve is in.", "type": ["number", "string"]},
             "curve": {"type": "string"}
         }}
@@ -2071,6 +2221,7 @@ impl<'de> Deserialize<'de> for AxisLine {
                         None
                     }
                 }
+                Value::Object(_) if crate::cmd::stored_axis_key(&v).is_some() => None,
                 Value::Object(_) => crate::cmd::axis_line_object(&v).err().map(whole),
                 _ => Some(whole("`axis` is required")),
             }
@@ -2092,7 +2243,7 @@ impl JsonSchema for AxisLine {
         let origin = generator.subschema_for::<PointExpr3>();
         let saved = json!({"required": ["type"], "properties": {"type": {"enum": ["edge", "face"]}}});
         json_schema!({
-            "description": "An axis: X, Y or Z (any case), a construction axis's name (the plane follows it as it moves), {\"origin\"?: [x, y, z] of numbers in mm or length expressions such as \"r - 2 mm\" (default: the origin; the plane follows the expressions as the parameters change), \"dir\": [x, y, z] that isn't zero}, or a straight or circular edge, or a cylinder, cone or torus face, of a body ({\"edge\": [x, y, z]} or {\"face\": [x, y, z]}, a point on it, or as saved: {\"type\": \"edge\" or \"face\", \"at\", \"name\"?}), whose axis the plane follows as the model changes.",
+            "description": "An axis: X, Y or Z (any case), a construction axis's name (the plane follows it as it moves), {\"origin\"?: [x, y, z] of numbers in mm or length expressions such as \"r - 2 mm\" (default: the origin; the plane follows the expressions as the parameters change), \"dir\": [x, y, z] that isn't zero}, a construction or origin axis as saved ({\"type\": \"axis\", \"feature\"} or {\"type\": \"datum\", …}), or a straight or circular edge, or a cylinder, cone or torus face, of a body ({\"edge\": [x, y, z]} or {\"face\": [x, y, z]}, a point on it, or as saved: {\"type\": \"edge\" or \"face\", \"at\", \"name\"?}), whose axis the plane follows as the model changes.",
             "anyOf": [
                 {"type": "string"},
                 {
@@ -2103,7 +2254,8 @@ impl JsonSchema for AxisLine {
                 },
                 picked_at("face", &point),
                 picked_at("edge", &point),
-                {"type": "object", "properties": {"type": {"enum": ["edge", "face"]}}, "required": ["type"]}
+                {"type": "object", "properties": {"type": {"enum": ["edge", "face"]}}, "required": ["type"]},
+                {"type": "object", "properties": {"type": {"enum": ["axis", "datum"]}}, "required": ["type"]}
             ]
         })
     }
@@ -2391,6 +2543,28 @@ pub struct PlaneCommon {
     /// construction feature changes no body, whatever this lists.
     #[serde(default)]
     pub participants: Option<StringList>,
+    /// Reverse normal (#30164): the plane, in the same place, faces the other way (its normal and
+    /// y axis reversed), so a sketch on it turns over and an offset plane from it goes to the
+    /// other side. Default false.
+    #[serde(default)]
+    pub reverse: Option<bool>,
+}
+
+/// [`ConstructionCommon`] for a construction axis, which can be reversed.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema)]
+pub struct AxisCommon {
+    /// The feature's name in the timeline.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The bodies taking part, which every feature records; each an existing body or `*`. A
+    /// construction feature changes no body, whatever this lists.
+    #[serde(default)]
+    pub participants: Option<StringList>,
+    /// Reverse direction (#30164): the axis points the other way, so a circular pattern or a
+    /// plane at an angle about it turns the other way; a revolve keeps its own direction option.
+    /// Default false.
+    #[serde(default)]
+    pub reverse: Option<bool>,
 }
 
 /// The keys `features::add_feature` reads for every feature command, whatever else it takes:

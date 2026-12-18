@@ -350,6 +350,36 @@ fn eyes_hide_and_show_joints_and_the_folder_keeps_their_state() {
     assert!(!h.app.session.folder_hidden("c0/joints"));
 }
 
+/// #31863: dimming alone cannot distinguish a suppressed joint when every row is dim.
+#[test]
+fn hidden_joints_folder_explains_placement_eyes_and_keeps_suppression_visible() {
+    let mut h = harness();
+    h.ctx.global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
+    let b = occurrence(&h, "B:1");
+    h.app.tree.expanded.insert(format!("o:{b}/joints"));
+    h.app.run("joint.edit", json!({"joint":"Hinge","suppressed":true})).unwrap();
+    h.settle();
+    click(&mut h, "eye:Joints");
+    assert!(drawn(&h).is_empty());
+    h.step(&json!({"move":{"handle":"eye:Hinge"}})).unwrap();
+    h.frames(6);
+    let mut labels = Vec::new();
+    for clipped in &h.shapes {
+        crate::test_support::each_shape(&clipped.shape, &mut |shape| {
+            if let egui::Shape::Text(text) = shape {
+                labels.push(text.galley.job.text.clone());
+            }
+        });
+    }
+    assert!(labels.iter().any(|s| s.contains("Hidden by the folder Joints")), "{labels:?}");
+    assert_eq!(labels.iter().filter(|s| *s == "Suppressed").count(), 2, "root and placement rows, only for Hinge");
+    click(&mut h, "eye:Hinge");
+    assert!(!h.app.session.joint_visible(id(&h, "Hinge")));
+    assert!(h.app.session.folder_hidden("c0/joints"));
+    click(&mut h, "eye:Joints");
+    assert_eq!(drawn(&h), [(id(&h, "Glue"), false)]);
+}
+
 #[test]
 fn a_hidden_joint_still_drives_and_shows_while_picked() {
     let mut h = harness();
@@ -444,8 +474,21 @@ fn each_placement_lists_the_joints_that_attach_it() {
 
     // The folders start closed: only the root's lists rows.
     let rows = |label: &str| crate::browser::drawn_rows().into_iter().filter(|r| r.0 == label).map(|r| r.1.center().y).collect::<Vec<_>>();
-    assert_eq!(rows("Joints").len(), 4, "the root's Joints folder and one per placement");
+    // A placement's folder is named after the design the joints belong to.
+    let joints_in = format!("Joints in {}", crate::documents::tab_name(&h.app, &h.app.session));
+    assert_eq!((rows("Joints").len(), rows(&joints_in).len()), (1, 3), "the root's Joints row and a folder per placement");
     assert_eq!(rows("Hinge").len(), 1);
+    // Each folder heads its tree: the root's is above the design's Origin, and a placement's
+    // closed folder is the row just above its own Origin.
+    let order: Vec<String> = crate::browser::drawn_rows().into_iter().map(|r| r.0).collect();
+    let origin = order.iter().position(|l| l == "Origin");
+    assert!(
+        origin.is_some_and(|o| order.iter().position(|l| l == "Joints").is_some_and(|j| j < o)),
+        "the root's Joints row is above Origin: {order:?}"
+    );
+    for (i, _) in order.iter().enumerate().filter(|(_, l)| **l == joints_in) {
+        assert_eq!(order.get(i + 1).map(String::as_str), Some("Origin"), "a placement's Joints folder is above its Origin: {order:?}");
+    }
 
     // Opened, B's folder lists Hinge a second time, below the root's.
     h.app.tree.expanded.insert(format!("o:{b}/joints"));
@@ -487,7 +530,65 @@ fn each_placement_lists_the_joints_that_attach_it() {
     h.frames(3);
     assert!(h.app.session.doc.assembly.joints.iter().all(|j| j.id != hinge));
     assert!(listed(&h, b).is_empty());
-    assert_eq!(rows("Joints").len(), 3, "the root's, A's and C's");
+    assert_eq!((rows("Joints").len(), rows(&joints_in).len()), (1, 2), "the root's, then A's and C's");
+}
+
+/// A subassembly lists the joints between its own parts in a Joints row of its own, and the
+/// design's Joints row lists only the design's: a joint from the design to a part inside the
+/// subassembly is the design's, and the part lists each in a folder named after its assembly.
+#[test]
+fn a_subassembly_lists_its_own_joints_apart_from_the_designs() {
+    let mut h = harness();
+    let mut run = |id: &str, p: serde_json::Value| h.app.run(id, p).unwrap();
+    run("component.activate", json!({"component": "root"}));
+    let s = run("component.create", json!({"name": "S"}));
+    let (s_component, s_occurrence) = (s["component"].as_u64().unwrap(), s["occurrence"].as_u64().unwrap());
+    run("component.create", json!({"name": "P"}));
+    run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 40, 0]}));
+    run("component.activate", json!({"component": s_component}));
+    run("component.create", json!({"name": "Q"}));
+    run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [30, 40, 0]}));
+    run("component.activate", json!({"component": "root"}));
+    run(
+        "joint.create",
+        json!({"type": "slider", "name": "Slide", "a": {"occurrence": "P:1", "face": [10, 50, 10]}, "b": {"occurrence": "Q:1", "face": [40, 50, 0]}}),
+    );
+    run(
+        "joint.create",
+        json!({"type": "rigid", "name": "Bolt", "a": {"occurrence": "C:1", "face": [70, 20, 5]}, "b": {"occurrence": "P:1", "face": [10, 40, 5]}}),
+    );
+    h.frames(3);
+
+    let doc = h.app.session.doc.clone();
+    let p = occurrence(&h, "P:1");
+    assert_eq!(doc.occurrences.iter().find(|o| o.id == p).map(|o| o.parent), Some(s_component), "P is inside S");
+    for joint in ["Hinge", "Glue", "Bolt"] {
+        assert!(crate::dialogs_assembly::design_owns_joint(&doc, id(&h, joint)), "{joint} is the design's");
+    }
+    assert!(!crate::dialogs_assembly::design_owns_joint(&doc, id(&h, "Slide")), "Slide is S's");
+    let owned: Vec<String> = crate::dialogs_assembly::owned_joints(&doc, &[s_occurrence], s_component).into_iter().map(|j| j.name).collect();
+    assert_eq!(owned, ["Slide"]);
+    let at_p: Vec<String> = crate::dialogs_assembly::placement_joints(&doc, &[s_occurrence, p]).iter().map(|j| j.name.clone()).collect();
+    assert_eq!(at_p, ["Slide", "Bolt"], "P's folders list the joints that attach it, from S and from the design");
+    // One folder for each: "Joints in S" and "Joints in" the open design.
+    let labels: Vec<String> = crate::browser::drawn_rows().into_iter().map(|r| r.0).collect();
+    let design = format!("Joints in {}", crate::documents::tab_name(&h.app, &h.app.session));
+    assert!(labels.iter().any(|l| l == "Joints in S") && labels.contains(&design), "{labels:?}");
+
+    // The design's row lists Bolt but not Slide; S's own row, opened, lists Slide above its Origin.
+    let rows = |label: &str| crate::browser::drawn_rows().into_iter().filter(|r| r.0 == label).count();
+    assert_eq!((rows("Bolt"), rows("Slide")), (1, 0));
+    // A link to Slide (an assistant's answer) opens S and its own Joints row, even with S closed.
+    h.app.tree.expanded.remove(&format!("o:{s_occurrence}"));
+    h.app.tree.collapsed.insert(format!("o:{s_occurrence}"));
+    let slide_id = id(&h, "Slide");
+    assert_eq!(h.app.session.doc.assembly.joints.iter().find(|j| j.id == slide_id).unwrap().owner_path(&doc), [s_occurrence]);
+    crate::browser::reveal_joint(&mut h.app, slide_id);
+    h.frames(3);
+    assert_eq!(rows("Slide"), 1);
+    let order: Vec<String> = crate::browser::drawn_rows().into_iter().map(|r| r.0).collect();
+    let slide = order.iter().position(|l| l == "Slide").unwrap();
+    assert_eq!((order[slide - 1].as_str(), order[slide + 1].as_str()), ("Joints", "Origin"), "{order:?}");
 }
 
 /// A joint lights the faces it was picked on (#27919): each side's face on its own placement's
@@ -786,7 +887,8 @@ mod delete {
         h.app.ui.show_browser = false;
         h.app.preferences.timeline_left = true;
         let feature = h.app.session.doc.features[0].id;
-        let group = h.app.run("timeline.group", json!({"name": "History", "features": [feature]})).unwrap()["group"].as_u64().unwrap();
+        let reply = h.app.run("timeline.group", json!({"name": "History", "features": [feature]})).unwrap();
+        let group = solidcraft_engine::doc::ids::ObjectId::from_json(&reply["group"]).unwrap();
         h.app.tree.picked_timeline_groups.push(group);
         h.frames(3);
         let before = features(&h);
@@ -1079,6 +1181,35 @@ fn a_joint_in_error_is_marked_in_the_browser_and_the_history() {
     h.frames(3);
     assert!(h.app.session.joint_issues().is_empty(), "{:?}", h.app.session.joint_issues());
     assert!(crate::scenario::handles("status:error:").is_empty(), "every mark goes: {:?}", crate::scenario::handles("status:"));
+}
+
+/// #31221: an annotation plane on XY offset by `1 - w` in an inch design (`w` at 0.2 in) is drawn
+/// where the features would put that plane, 0.8 in (20.32 mm) up, not at the millimetre reading
+/// (-4.08 mm).
+#[test]
+fn an_annotation_plane_offset_beside_a_parameter_is_drawn_in_the_designs_unit() {
+    use solidcraft_engine::doc::annotations::{AnnotationPlane, PlaneSource};
+    let mut h = Harness::new();
+    h.app.run("document.units", json!({"units": "in"})).unwrap();
+    h.app.run("parameters.add", json!({"name": "w", "expression": "0.2"})).unwrap();
+    let doc = h.app.session.doc_mut();
+    let id = doc.allocate_id().unwrap();
+    let on = solidcraft_engine::doc::PlaneRef::Offset {
+        base: Box::new(solidcraft_engine::doc::PlaneRef::Origin { name: "XY".into() }),
+        distance: solidcraft_engine::doc::expr::Expr::new("1 - w"),
+    };
+    doc.annotations.planes.push(AnnotationPlane {
+        id,
+        component: 0,
+        name: "Shelf".into(),
+        on: PlaneSource::Plane { plane: on },
+        sketch: solidcraft_engine::doc::sketch::Sketch::new(),
+        frames: Vec::new(),
+        datums: Vec::new(),
+        hidden: false,
+    });
+    let z = crate::model_annotations::plane_of(&h.app, id).map_or(f64::NAN, |p| p.origin.z);
+    assert!((z - 20.32).abs() < 1e-9, "the annotation plane is drawn at z {z}");
 }
 
 /// RFC 0025: beside Joints, a component with annotation planes gets an Annotations folder; each
@@ -1653,6 +1784,46 @@ fn a_plane_dimension_fades_edge_on_and_its_text_drags_on_its_plane() {
     assert!(crate::dim_view::model_drawn().iter().all(|d| d.0 != plane), "{:?}", crate::dim_view::model_drawn());
 }
 
+/// The arrow keys reach joints (#27402 follow-up): a joint's row is an item, so Down and Up pick
+/// the joints in turn, Up from the first stops on the Joints folder without changing the pick,
+/// and a key back onto the joint picked alone keeps it picked, where a second plain click would
+/// unpick it. Left goes out to the folder and closes it; Enter on a joint edits it.
+#[test]
+fn the_arrow_keys_pick_joints_and_stop_on_their_folder() {
+    let mut h = harness();
+    let (hinge, glue) = (id(&h, "Hinge"), id(&h, "Glue"));
+    let key = |h: &mut Harness, key: &str| {
+        h.step(&json!({"key": key})).unwrap();
+        h.frames(2);
+    };
+    click(&mut h, "row:Hinge");
+    assert_eq!(h.app.tree.picked_joints, [hinge]);
+    // A motion link picked as well is let go: the joint a key moves onto is the pick alone.
+    h.app.tree.picked_links = vec![0];
+    key(&mut h, "ArrowDown");
+    assert_eq!(h.app.tree.picked_joints, [glue], "Down picks the next joint");
+    assert!(h.app.tree.picked_links.is_empty(), "alone: the link is let go");
+    key(&mut h, "ArrowUp");
+    assert_eq!(h.app.tree.picked_joints, [hinge]);
+    key(&mut h, "ArrowUp");
+    assert_eq!(h.app.tree.picked_joints, [hinge], "on the Joints folder the pick stays");
+    key(&mut h, "ArrowDown");
+    assert_eq!(h.app.tree.picked_joints, [hinge], "back onto the joint picked alone: still picked");
+    key(&mut h, "ArrowLeft");
+    assert_eq!(h.app.tree.picked_joints, [hinge], "out to the folder");
+    key(&mut h, "ArrowLeft");
+    assert!(crate::scenario::handle_at("row:Hinge").is_none(), "Left again closes the folder");
+    key(&mut h, "ArrowRight");
+    key(&mut h, "ArrowRight");
+    assert_eq!(h.app.tree.picked_joints, [hinge], "Right opens it and goes in to Hinge");
+    key(&mut h, "Enter");
+    let editing = match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(crate::dialogs::Kind::Assembly(crate::dialogs_assembly::Asm::Joint(f))) => f.editing,
+        _ => None,
+    };
+    assert_eq!(editing, Some(hinge), "Enter edits the joint, as a double click does");
+}
+
 /// A joint picked in the browser is no part of the view's selection, yet Delete takes it: the
 /// ring's Delete and a mouse gesture's are on whenever the Delete key has something to act on.
 #[test]
@@ -1669,4 +1840,32 @@ fn the_rings_delete_is_on_for_a_joint_picked_in_the_browser() {
     crate::context_menu::run_item(&mut h.app, &ring, egui::pos2(300.0, 300.0));
     h.frames(3);
     assert!(h.app.session.doc.assembly.joints.iter().all(|j| j.id != hinge));
+}
+
+/// A note selected, then a joint picked in the browser: Delete takes the joint, and the note stays.
+#[test]
+fn delete_after_picking_a_joint_leaves_the_note_that_was_selected() {
+    let mut h = harness();
+    let hinge = id(&h, "Hinge");
+    let note = h.app.run("note.add", json!({"anchor": [0, 0, 10], "text": "Keep me"})).unwrap()["note"].as_u64().unwrap();
+    h.frames(3);
+    crate::model_notes::select(&mut h.app, Some(note));
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "row:Hinge"}})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.tree.picked_joints, [hinge]);
+    h.step(&json!({"key": "Delete"})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.session.doc.notes.len(), 1, "the note stays");
+    assert!(h.app.session.doc.assembly.joints.iter().all(|j| j.id != hinge), "the joint goes");
+    // In a workspace with no model view, nothing has let the note go before the key.
+    let glue = id(&h, "Glue");
+    crate::model_notes::select(&mut h.app, Some(note));
+    h.app.tree.picked_joints = vec![glue];
+    crate::delete::delete_selection(&mut h.app);
+    assert_eq!(h.app.session.doc.notes.len(), 1, "the note still stays");
+    // A History folder picked earlier goes when a note is selected: Delete takes the note.
+    h.app.tree.picked_timeline_groups = vec![solidcraft_engine::doc::ids::ObjectId::numbered(1)];
+    crate::model_notes::select(&mut h.app, Some(note));
+    assert!(h.app.tree.picked_timeline_groups.is_empty());
 }

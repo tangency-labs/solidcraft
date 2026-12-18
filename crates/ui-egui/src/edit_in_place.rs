@@ -928,7 +928,9 @@ fn finish_with(app: &mut SolveApp, save: bool) -> Result<bool, String> {
             return Err(tr!("ui.edit_in_place_not_saved").to_string());
         }
         let activated = if let Some((restore_id, restore_name)) = restore_needed {
-            app.session.execute("config.activate", &json!({"row": restore_id})).map_err(|e| {
+            // Finishing never leaves the part on a row the edit broke (#28994): refused, it stays
+            // on the link's row.
+            app.session.execute("config.activate", &json!({"row": restore_id, "refuse_failures": true})).map_err(|e| {
                 tr!(
                     lang,
                     "ui.edit_in_place_configuration_restore_failed",
@@ -950,7 +952,7 @@ fn finish_with(app: &mut SolveApp, save: bool) -> Result<bool, String> {
     if needs_restore_save {
         if save {
             let activated = if let Some((restore_id, restore_name)) = restore_needed {
-                app.session.execute("config.activate", &json!({"row": restore_id})).map_err(|e| {
+                app.session.execute("config.activate", &json!({"row": restore_id, "refuse_failures": true})).map_err(|e| {
                     tr!(
                         lang,
                         "ui.edit_in_place_configuration_restore_failed",
@@ -983,7 +985,7 @@ fn finish_with(app: &mut SolveApp, save: bool) -> Result<bool, String> {
             return Err(tr!("document.read_only_save").to_string());
         }
         let activated = if let Some((restore_id, restore_name)) = restore_needed {
-            app.session.execute("config.activate", &json!({"row": restore_id})).map_err(|e| {
+            app.session.execute("config.activate", &json!({"row": restore_id, "refuse_failures": true})).map_err(|e| {
                 tr!(
                     lang,
                     "ui.edit_in_place_configuration_restore_failed",
