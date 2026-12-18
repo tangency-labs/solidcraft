@@ -5029,10 +5029,14 @@ pub fn dims_overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
     if shown.is_empty() && edit.is_none() && !annotations {
         return;
     }
-    // Show Dimension draws a sketch's dimensions whether its own lines are drawn or not: after an
-    // Extrude the sketch is used up and hidden, and that is when its dimensions are asked for. Only
-    // a hidden part or a hidden Sketches folder takes them away.
-    let placed = |id: &u64| app.session.feature_placement_visible(*id) && !app.session.feature_folder_hidden(*id, "sketches");
+    // Show Dimension draws the dimensions of a sketch an Extrude used up, and so hid: that is when
+    // they are asked for. A sketch the user hid with its eye, a hidden part or a hidden Sketches
+    // folder takes them away.
+    let placed = |id: &u64| {
+        !app.session.visibility.hidden_sketches.contains(id)
+            && app.session.feature_placement_visible(*id)
+            && !app.session.feature_folder_hidden(*id, "sketches")
+    };
     let mut ids: Vec<u64> = shown.iter().copied().filter(placed).collect();
     // A sketch both shown and under Edit Dimensions is drawn once.
     ids.extend(edit.filter(|id| !ids.contains(id)));

@@ -2888,12 +2888,25 @@ fn toggle_sketch_dimensions(h: &mut Harness, sketch: u64) {
     h.settle();
 }
 
+/// The plate of [`shown_dimensions`] as the extrude leaves it: its sketch used up, and so hidden,
+/// with neither eye set by the user, and no dimensions shown. Returns the harness and the sketch.
+fn plate_used_up() -> (Harness, u64) {
+    let (mut h, sketch) = shown_dimensions();
+    let v = &mut h.app.session.visibility;
+    v.shown_sketches.retain(|x| *x != sketch);
+    v.hidden_sketches.retain(|x| *x != sketch);
+    v.shown_dimensions.clear();
+    h.settle();
+    assert!(!crate::browser::sketch_visible(&h.app, sketch), "the extrude hid its sketch");
+    assert!(crate::dim_view::model_drawn().is_empty());
+    (h, sketch)
+}
+
 /// Show Dimension on a sketch an Extrude used up, and so hid, draws its dimensions: that is when
 /// they are asked for. Hide Dimension takes them away again.
 #[test]
 fn show_dimension_on_a_used_up_sketch_draws_its_dimensions() {
-    let (mut h, _) = plate_without_dimensions();
-    let sketch = plate_sketch(&h);
+    let (mut h, sketch) = plate_used_up();
     assert!(!crate::browser::sketch_visible(&h.app, sketch), "the extrude hid its sketch");
     toggle_sketch_dimensions(&mut h, sketch);
     assert_eq!(h.app.session.visibility.shown_dimensions, [sketch]);
@@ -2907,12 +2920,27 @@ fn show_dimension_on_a_used_up_sketch_draws_its_dimensions() {
     assert!(crate::dim_view::model_drawn().is_empty(), "Hide Dimension hides them");
 }
 
+/// A sketch the user hid with its eye keeps its dimensions hidden too, Show Dimension on or not;
+/// showing the sketch again draws them.
+#[test]
+fn show_dimension_on_a_sketch_hidden_with_its_eye_draws_nothing() {
+    let (mut h, _) = plate_without_dimensions();
+    let sketch = plate_sketch(&h);
+    assert!(h.app.session.visibility.hidden_sketches.contains(&sketch), "the eye hid it");
+    toggle_sketch_dimensions(&mut h, sketch);
+    assert_eq!(h.app.session.visibility.shown_dimensions, [sketch]);
+    assert!(crate::dim_view::model_drawn().is_empty(), "the eye-hidden sketch draws no dimensions");
+    crate::browser::set_sketch_visible(&mut h.app, sketch, true);
+    h.settle();
+    assert_eq!(crate::dim_view::model_drawn().len(), 2, "shown again, its dimensions draw");
+}
+
 /// Edit Dimensions on the extrude whose used-up sketch already has Show Dimension on draws the
 /// sketch's dimensions with the extrude's own Distance, and Esc leaves the shown ones drawn.
 #[test]
 fn edit_dimensions_on_a_feature_keeps_its_shown_sketch_dimensions() {
-    let (mut h, extrude) = plate_without_dimensions();
-    let sketch = plate_sketch(&h);
+    let (mut h, sketch) = plate_used_up();
+    let extrude = h.app.session.doc.features.last().unwrap().id;
     toggle_sketch_dimensions(&mut h, sketch);
     let items = crate::context_menu::items(&h.app, &crate::context_menu::Target::Feature { id: extrude });
     edit_dimensions(&mut h, &items);
