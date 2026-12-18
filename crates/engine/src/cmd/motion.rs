@@ -3,17 +3,16 @@
 use solidcraft_geom::prelude::*;
 #[cfg(any(test, feature = "test-support"))]
 use std::cell::Cell;
-use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcraft_doc::{IDENTITY, Mat};
 use solidcraft_doc::joints::{self, JointKind};
 use solidcraft_doc::motion::{ContactSet, ExplodedView, MotionStudy, StudyKey};
+use solidcraft_doc::{Mat, ModelState};
 use solidcraft_geom::Aabb3;
-use solidcraft_kernel::{Body, KernelError};
 use solidcraft_kernel::api::body_values::Penetration;
+use solidcraft_kernel::{Body, KernelError};
 
 use super::CommandSpec;
 use super::joints::{apply_solution, cannot_move, drive_solution, effective_values, joint_id, link_sets, occurrence_id, value};
@@ -351,14 +350,19 @@ fn occurrences_in(s: &Session, p: &Value, cmd: &str, allow_root: bool) -> Result
 
 /// The placed bodies of the design, each with the occurrences it sits in.
 fn placed(s: &Session) -> Vec<(Vec<u64>, Body)> {
-    placed_named(s).into_iter().filter_map(|(path, _, body)| Some((path, body.ok()?))).collect()
+    let st = s.model.state();
+    placed_named(s, &st)
+        .into_iter()
+        .filter_map(|(path, _, placement)| {
+            let (body, frame) = placement.ok()?;
+            Some((path, solidcraft_kernel::transform_matrix(body, frame).ok()?))
+        })
+        .collect()
 }
 
-/// Every body placed through an occurrence: its occurrence path, its name, and the body in world
-/// place, or why it can't be checked for contact (a mesh body, or a placement the kernel
-/// refused).
-fn placed_named(s: &Session) -> Vec<(Vec<u64>, String, std::result::Result<Body, NotChecked>)> {
-    let st = s.model.state();
+/// Each occurrence path, body name, and source body with its world frame. Contact passes the
+/// frame to the kernel so it can remove the pair's common translation before moving the solids.
+fn placed_named<'a>(s: &Session, st: &'a ModelState) -> Vec<(Vec<u64>, String, std::result::Result<(&'a Body, Mat), NotChecked>)> {
     let mut out = Vec::new();
     for (comp, path, m) in s.doc.placements() {
         if comp == 0 {
@@ -373,8 +377,8 @@ fn placed_named(s: &Session) -> Vec<(Vec<u64>, String, std::result::Result<Body,
             // offset from its authoring frame. Contact and explode centres must use that
             // same offset as display and physical properties.
             let frame = s.doc.model_body_offset(b).map(|offset| solidcraft_doc::mat_mul(&m, offset)).unwrap_or(m);
-            let placed = solidcraft_kernel::transform_matrix(&b.body, frame).map_err(|_| NotChecked::Placement);
-            out.push((path.clone(), b.name.clone(), placed));
+            let placement = if frame.iter().flatten().all(|value| value.is_finite()) { Ok((&b.body, frame)) } else { Err(NotChecked::Placement) };
+            out.push((path.clone(), b.name.clone(), placement));
         }
     }
     out
@@ -385,7 +389,7 @@ fn placed_named(s: &Session) -> Vec<(Vec<u64>, String, std::result::Result<Body,
 pub enum NotChecked {
     /// A mesh body.
     Mesh,
-    /// The kernel refused its placement.
+    /// Its placement contains non-finite coordinates.
     Placement,
     /// The kernel could not measure a pair involving this body to the contact tolerance.
     Overlap,
@@ -439,7 +443,8 @@ fn collisions(s: &Session) -> Result<(Vec<(String, String, f64)>, Vec<Unchecked>
     } else {
         a.contact_sets.iter().filter(|c| !c.suppressed).map(|c| c.occurrences.clone()).collect()
     };
-    let bodies = placed_named(s);
+    let st = s.model.state();
+    let bodies = placed_named(s, &st);
     let name = |id: u64| s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.name.clone()).unwrap_or_default();
     let mut out = Vec::new();
     let mut unchecked = Vec::new();
@@ -452,7 +457,6 @@ fn collisions(s: &Session) -> Result<(Vec<(String, String, f64)>, Vec<Unchecked>
     // Enable All Contact checks the bodies of every component against each other. A body in no
     // component (made in the root) is named rather than left out with no word.
     if a.contact_all {
-        let st = s.model.state();
         for b in st.bodies.iter().filter(|b| s.doc.model_body_component(b) == 0) {
             skip(0, &b.name, NotChecked::NotInComponent);
         }
@@ -460,13 +464,13 @@ fn collisions(s: &Session) -> Result<(Vec<(String, String, f64)>, Vec<Unchecked>
     for set in &sets {
         // The member of the set each body belongs to (its innermost occurrence in the set).
         let member = |path: &Vec<u64>| path.iter().rev().find(|o| set.contains(o)).copied();
-        let mut tagged: Vec<(u64, &Body)> = Vec::new();
+        let mut tagged = Vec::new();
         let mut names: Vec<&str> = Vec::new();
         for (path, body_name, body) in &bodies {
             let Some(o) = member(path) else { continue };
             match body {
-                Ok(b) => {
-                    tagged.push((o, b));
+                Ok((body, frame)) => {
+                    tagged.push((o, *body, frame));
                     names.push(body_name);
                 }
                 Err(why) => skip(o, body_name, *why),
@@ -477,7 +481,7 @@ fn collisions(s: &Session) -> Result<(Vec<(String, String, f64)>, Vec<Unchecked>
             out.push((name(a), name(b), v));
         }
         for (i, why) in unchecked_here {
-            if let (Some((o, _)), Some(body_name)) = (tagged.get(i), names.get(i)) {
+            if let (Some((o, _, _)), Some(body_name)) = (tagged.get(i), names.get(i)) {
                 skip(*o, body_name, why);
             }
         }
@@ -486,14 +490,12 @@ fn collisions(s: &Session) -> Result<(Vec<(String, String, f64)>, Vec<Unchecked>
 }
 
 /// The confirmed collisions of one contact set, in pair order, and the indices of bodies
-/// in pairs without a complete measurement. Cache each exact box to skip distant pairs.
-fn collide_set(tagged: &[(u64, &Body)]) -> Result<(Vec<(u64, u64, f64)>, Vec<(usize, NotChecked)>)> {
-    let boxes: Vec<OnceCell<Option<Aabb3>>> = tagged.iter().map(|_| OnceCell::new()).collect();
-    let exact = |i: usize| *boxes[i].get_or_init(|| tagged[i].1.exact_bounds().ok());
+/// in pairs without a complete measurement. The kernel rejects distant pairs using exact boxes.
+fn collide_set(tagged: &[(u64, &Body, &Mat)]) -> Result<(Vec<(u64, u64, f64)>, Vec<(usize, NotChecked)>)> {
     let mut out = Vec::new();
     let mut unchecked = BTreeSet::new();
-    for (i, (oa, ba)) in tagged.iter().enumerate() {
-        for (j, (ob, bb)) in tagged.iter().enumerate().skip(i + 1) {
+    for (i, (oa, ba, fa)) in tagged.iter().enumerate() {
+        for (j, (ob, bb, fb)) in tagged.iter().enumerate().skip(i + 1) {
             if solidcraft_doc::progress::cancelled() {
                 return Err(crate::EngineError::Cancelled("contact.check".into()));
             }
@@ -501,13 +503,11 @@ fn collide_set(tagged: &[(u64, &Body)]) -> Result<(Vec<(u64, u64, f64)>, Vec<(us
                 continue;
             }
             let tol = 1e-4 * ba.size().max(bb.size()).max(1.0);
-            if apart_by_exact_boxes(exact(i), exact(j), tol) {
-                continue;
-            }
-            #[cfg(test)]
-            DEPTH_QUERIES.with(|count| count.set(count.get() + 1));
             let mut work_left = usize::MAX;
-            let measured = match solidcraft_kernel::penetration_at(ba, &IDENTITY, bb, &IDENTITY, tol, &mut work_left) {
+            let depth = solidcraft_kernel::penetration_at(ba, fa, bb, fb, tol, &mut work_left);
+            #[cfg(test)]
+            DEPTH_QUERIES.with(|count| count.set(count.get() + usize::from(work_left < usize::MAX)));
+            let measured = match depth {
                 Ok(Penetration::Bracket([lower, upper])) if lower > tol => {
                     // A witness proves the collision even if its maximum depth remains open.
                     out.push((*oa, *ob, lower));
@@ -524,16 +524,6 @@ fn collide_set(tagged: &[(u64, &Body)]) -> Result<(Vec<(u64, u64, f64)>, Vec<(us
         }
     }
     Ok((out, unchecked.into_iter().collect()))
-}
-
-/// Grow the exact boxes by the rounding margin before testing for possible penetration.
-/// A missing or non-finite box leaves the pair for the kernel query.
-fn apart_by_exact_boxes(ea: Option<Aabb3>, eb: Option<Aabb3>, tol: f64) -> bool {
-    let finite = |b: &Aabb3| b.min.is_finite() && b.max.is_finite() && !b.is_empty();
-    match (ea.filter(finite), eb.filter(finite)) {
-        (Some(ea), Some(eb)) if tol.is_finite() => !ea.inflated(tol * 0.25).may_penetrate(&eb.inflated(tol * 0.25), tol),
-        _ => false,
-    }
 }
 
 /// The fixed skew direction of [`inside`]'s ray.

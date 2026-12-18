@@ -1,10 +1,16 @@
 //! Pair selection and depth checks for `collide_set`.
 
 use super::*;
+use solidcraft_doc::IDENTITY;
 use solidcraft_kernel::box_solid;
 
 fn cube(x: f64, y: f64, z: f64, e: f64) -> Body {
     box_solid(Vec3::new(x, y, z), Vec3::new(x + e, y + e, z + e)).unwrap()
+}
+
+fn collide_set(tagged: &[(u64, &Body)]) -> Result<(Vec<(u64, u64, f64)>, Vec<(usize, NotChecked)>)> {
+    let tagged: Vec<_> = tagged.iter().map(|&(member, body)| (member, body, &IDENTITY)).collect();
+    super::collide_set(&tagged)
 }
 
 #[test]
@@ -111,40 +117,29 @@ mod exact_boxes_first {
     }
 
     #[test]
-    fn a_mesh_lies_in_its_exact_box_grown_by_a_quarter_of_the_tolerance() {
+    fn distant_shapes_spend_no_depth_work_at_different_placements() {
+        let cube = cube(0.0, 0.0, 0.0, 10.0);
         for s in shapes() {
             for (t, turned) in [([0.0; 3], false), ([1e4, -3e3, 250.0], false), ([40.0, 7.0, -3.0], true), ([-2e4, 5e3, 1e3], true)] {
-                let b = solidcraft_kernel::transform_matrix(&s, placement(t, turned)).unwrap();
-                let exact = b.exact_bounds().unwrap();
-                // The least margin a pair gives: this body's own tolerance (a pair takes the larger).
-                let grown = exact.inflated(1e-4 * b.size().max(1.0) * 0.25);
-                let mesh = b.mesh(&solidcraft_kernel::MeshTolerance::chord((b.size() * 1e-3).max(1e-3))).unwrap();
-                assert!(!mesh.positions.is_empty());
-                let out = mesh.positions.iter().filter(|p| !grown.contains(**p)).count();
-                assert_eq!(out, 0, "{out} of {} vertices outside the grown exact box {grown:?}", mesh.positions.len());
+                let fa = placement(t, turned);
+                let fb = placement([t[0], t[1], t[2] + 100.0], false);
+                DEPTH_QUERIES.with(|count| count.set(0));
+                assert_eq!(super::super::collide_set(&[(1, &s, &fa), (2, &cube, &fb)]).unwrap(), (Vec::new(), Vec::new()));
+                assert_eq!(DEPTH_QUERIES.with(Cell::get), 0);
             }
         }
     }
 
     #[test]
-    fn a_missing_or_non_finite_box_keeps_the_pair() {
-        let unit = |x: f64| Some(Aabb3 { min: Vec3::new(x, 0.0, 0.0), max: Vec3::new(x + 1.0, 1.0, 1.0) });
-        let tol = 1e-4;
-        assert!(apart_by_exact_boxes(unit(0.0), unit(5.0), tol));
-        // Face to face stays clear. The rounding margin leaves the next pair to the depth query.
-        assert!(apart_by_exact_boxes(unit(0.0), unit(1.0), tol));
-        assert!(!apart_by_exact_boxes(unit(0.0), unit(1.0 - 0.6 * tol), tol));
-        let (nan, inf) = (f64::NAN, f64::INFINITY);
-        for bad in [
-            None,
-            Some(Aabb3::EMPTY),
-            Some(Aabb3 { min: Vec3::new(nan, 0.0, 0.0), max: Vec3::new(1.0, 1.0, 1.0) }),
-            Some(Aabb3 { min: Vec3::ZERO, max: Vec3::new(inf, 1.0, 1.0) }),
-        ] {
-            assert!(!apart_by_exact_boxes(bad, unit(5.0), tol));
-            assert!(!apart_by_exact_boxes(unit(5.0), bad, tol));
+    fn a_non_finite_frame_leaves_the_pair_unchecked() {
+        let a = cube(0.0, 0.0, 0.0, 10.0);
+        let b = cube(9.0, 0.0, 0.0, 10.0);
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let frame = placement([bad, 0.0, 0.0], false);
+            let (pairs, unchecked) = super::super::collide_set(&[(1, &a, &IDENTITY), (2, &b, &frame)]).unwrap();
+            assert!(pairs.is_empty(), "{pairs:?}");
+            assert_eq!(unchecked, [(0, NotChecked::Overlap), (1, NotChecked::Overlap)]);
         }
-        assert!(!apart_by_exact_boxes(unit(0.0), unit(5.0), nan));
     }
 
     #[test]
