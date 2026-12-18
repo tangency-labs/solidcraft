@@ -68,7 +68,7 @@ impl Family {
             | OpKind::Revolve
             | OpKind::Sweep
             | OpKind::Loft => Some(Family::Make),
-            OpKind::Boolean => Some(Family::Boolean),
+            OpKind::Boolean | OpKind::Knurl => Some(Family::Boolean),
             OpKind::Fillet | OpKind::Chamfer => Some(Family::Blend),
             OpKind::Shell | OpKind::Thicken | OpKind::OffsetFaces | OpKind::TransformFace | OpKind::Draft => Some(Family::Offset),
             OpKind::Split => Some(Family::Split),

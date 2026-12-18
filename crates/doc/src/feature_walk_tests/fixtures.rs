@@ -200,6 +200,12 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
                 "orientation": {"direction": [0, 1, 0]}, "twist": "sweep.twist", "scale": "sweep.scale"}),
         ),
         ("shell", json!({"type": "shell", "faces": [o], "thickness": "shell.thickness"})),
+        (
+            "knurl",
+            json!({"type": "knurl", "body": "Part1", "face": o,
+            "pitch": "knurl.pitch", "depth": "knurl.depth", "angle": "knurl.angle",
+            "offset": "knurl.offset", "length": "knurl.length"}),
+        ),
         ("dome", json!({"type": "dome", "face": o, "height": "dome.height"})),
         ("draft", json!({"type": "draft", "faces": [o], "angle": "draft.angle", "neutral": plane("draft_neutral"), "pull": [0, 0, 1]})),
         ("construction_plane", json!({"type": "construction_plane", "plane": plane("cplane")})),
@@ -469,8 +475,8 @@ pub(super) fn with_refs(name: &str, mut v: Value) -> Value {
         "thicken" => json!({"body_features": [7], "targets": ["B"], "target_features": [8]}),
         "living_hinge" => json!({"targets": ["B"]}),
         "fillet_constant" | "fillet_chord" | "fillet_curvature" | "fillet_variable" | "fillet_spline" | "chamfer" | "vertex_chamfer" | "shell"
-        | "dome" | "draft" | "offset_face" | "delete_face" | "replace_face" | "sheet_flange" | "sheet_hem" | "sheet_perforate" | "sheet_path"
-        | "sheet_tab" | "sheet_unfold" | "boss" | "lip" | "snap_fit" | "rest" | "surface_offset" | "surface_midsurface" => {
+        | "knurl" | "dome" | "draft" | "offset_face" | "delete_face" | "replace_face" | "sheet_flange" | "sheet_hem" | "sheet_perforate"
+        | "sheet_path" | "sheet_tab" | "sheet_unfold" | "boss" | "lip" | "snap_fit" | "rest" | "surface_offset" | "surface_midsurface" => {
             json!({"body": "B"})
         }
         "sheet_bead" => json!({"body": "B"}),

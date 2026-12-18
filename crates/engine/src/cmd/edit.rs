@@ -4467,6 +4467,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         .chain(super::living_hinge::COMMANDS)
         .chain(super::tab_slot::COMMANDS)
         .chain(super::shaft_spline::COMMANDS)
+        .chain(super::knurl::COMMANDS)
         .chain(super::vertex_chamfer::COMMANDS)
         .chain(super::construct::COMMANDS)
         .chain(super::surface::COMMANDS)
@@ -4509,6 +4510,10 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, format!("`{cid}` does not make a feature")));
     }
     let mut params = p.get("params").cloned().unwrap_or_else(|| json!({}));
+    if cid == super::knurl::CMD {
+        // Refuse the pattern before replaying the stock for the constructor.
+        super::knurl::pattern_from_params(&params)?;
+    }
     rename_the_one_body_first(s, cmd, id, &params);
     let idx = s.doc.feature_index(id).ok_or_else(|| bad(cmd, "feature"))?;
     let old = s.doc.feature(id).cloned().ok_or_else(|| bad(cmd, "feature"))?;

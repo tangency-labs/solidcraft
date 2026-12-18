@@ -1,7 +1,60 @@
 //! Points on a cylinder's wall, on `[x, y, z]` points.
 
+use cad_values::{Plane, Vec2, Vec3};
+
 use crate::det::DetMath;
+use crate::plane_geom::PlaneGeom;
 use crate::vector::{add, cross, dot, scaled, sub};
+
+/// Maximum change in signed height above `reference` on a circle in `ring`,
+/// measured from the circle centre's height.
+pub fn ring_height_amplitude(reference: &Plane, ring: &Plane, radius: f64) -> f64 {
+    let z = reference.height(ring.origin);
+    let rise = |p| reference.height(ring.to_world(p)) - z;
+    rise(Vec2::new(radius, 0.0)).det_hypot(rise(Vec2::new(0.0, radius)))
+}
+
+/// Largest absolute height above `reference` attained by the circle.
+pub fn ring_plane_offset(reference: &Plane, ring: &Plane, radius: f64) -> f64 {
+    reference.height(ring.origin).abs() + ring_height_amplitude(reference, ring, radius)
+}
+
+/// Distance from `point` to the axis normal to `frame` through its origin.
+pub fn radial_distance(frame: &Plane, point: Vec3) -> f64 {
+    let p = frame.to_local(point);
+    p.x.det_hypot(p.y)
+}
+
+/// Upper bound on radial distance given independent projected coordinate bounds.
+pub fn projected_radial_bound([x0, x1]: [f64; 2], [y0, y1]: [f64; 2]) -> f64 {
+    x0.abs().max(x1.abs()).det_hypot(y0.abs().max(y1.abs()))
+}
+
+/// Ordered heights above `reference` of the endpoints of an axial interval.
+pub fn axial_heights(reference: &Plane, axis: &Plane, range: [f64; 2]) -> [f64; 2] {
+    let [a, b] = range.map(|z| reference.height(axis.offset(z).origin));
+    if a <= b { [a, b] } else { [b, a] }
+}
+
+/// Maximum distance from the finite `axis` interval to the `reference` axis.
+pub fn axis_radial_deviation(reference: &Plane, axis: &Plane, range: [f64; 2]) -> f64 {
+    let [a, b] = range.map(|z| radial_distance(reference, axis.offset(z).origin));
+    if a.is_finite() && b.is_finite() {
+        a.max(b)
+    } else {
+        f64::INFINITY
+    }
+}
+
+/// Whether the circle frame's positive normal points toward increasing height.
+pub fn ring_axis_agrees(reference: &Plane, ring: &Plane) -> bool {
+    reference.height(ring.offset(1.0).origin) > reference.height(ring.origin)
+}
+
+/// Arc-length discrepancy between an angular span and a complete turn.
+pub fn full_turn_error(angle: f64, radius: f64) -> f64 {
+    (angle - std::f64::consts::TAU).abs() * radius
+}
 
 /// A point of the generator in the unit radial direction `way`, and the normal of the plane
 /// through that generator and the cylinder axis. `axis` and `way` are in the same frame.
@@ -142,6 +195,26 @@ mod tests {
     use super::*;
 
     const Z: [f64; 3] = [0.0, 0.0, 1.0];
+
+    #[test]
+    fn tilted_ring_height_is_centre_height_plus_projected_radius() {
+        let reference = Plane::from_normal(Vec3::new(20.0, -9.0, 3.0), Vec3::Z).unwrap();
+        let centre = Vec3::new(20.0, -9.0, 7.0);
+        let ring = Plane::new(centre, Vec3::new(0.6, 0.0, 0.8), Vec3::Y).unwrap();
+        assert!((ring_height_amplitude(&reference, &ring, 5.0) - 4.0).abs() < 1e-12);
+        assert!((ring_plane_offset(&reference, &ring, 5.0) - 8.0).abs() < 1e-12);
+        assert!(ring_axis_agrees(&reference, &ring));
+        assert!(!ring_axis_agrees(&reference, &ring.flipped(false)));
+    }
+
+    #[test]
+    fn radial_bounds_cover_both_sides_and_offset_axes() {
+        assert!((projected_radial_bound([-3.0, 1.0], [-2.0, 4.0]) - 5.0).abs() < 1e-12);
+        let reference = Plane::from_normal(Vec3::new(10.0, 20.0, 30.0), Vec3::X).unwrap();
+        let axis = Plane::from_normal(Vec3::new(10.0, 23.0, 34.0), -Vec3::X).unwrap();
+        assert!((axis_radial_deviation(&reference, &axis, [2.0, 7.0]) - 5.0).abs() < 1e-12);
+        assert_eq!(axial_heights(&reference, &axis, [2.0, 7.0]), [-7.0, -2.0]);
+    }
 
     #[test]
     fn a_point_beside_the_wall_lands_on_it_and_a_rim_pick_moves_in() {

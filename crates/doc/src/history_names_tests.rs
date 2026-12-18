@@ -991,3 +991,275 @@ mod one_pass_lineage {
         assert_eq!(same(&history(1, vec![prov(vec![face(0, 3)], Change::Kept)], Vec::new()), &[&identity]), None);
     }
 }
+
+mod knurl {
+    use crate::knurl::KnurlPattern;
+    use crate::{Document, FacePick, FeatureKind, Model, Operation, dir_expr, point_expr};
+    use cad_values::Vec3;
+    use serde_json::{Value, json};
+
+    fn knurl_stock() -> (Document, Model, u64, u64, String) {
+        let mut doc = Document::new("Knurl upstream references");
+        for (name, expression) in [("stock_diameter", "30 mm"), ("stock_height", "28 mm")] {
+            doc.add_user_param(name, expression, Some("mm"), None).unwrap();
+        }
+        let cylinder = doc
+            .add_feature(
+                FeatureKind::Cylinder {
+                    base: point_expr(Vec3::ZERO),
+                    axis: dir_expr(Vec3::Z),
+                    radius: "stock_diameter / 2".into(),
+                    height: "stock_height".into(),
+                    operation: Operation::NewBody,
+                    references: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let stock = model.state();
+        let body = &stock.bodies[0];
+        let pick = Vec3::new(15.0, 0.0, 14.0);
+        let index = body.body.face_at_point(pick).unwrap().unwrap();
+        let target = crate::naming::face_names(body)[index].clone();
+        let knurl = doc
+            .add_feature(
+                FeatureKind::Knurl {
+                    pattern: KnurlPattern::Straight,
+                    body: body.name.clone().into(),
+                    face: FacePick(pick),
+                    pitch: "4.7 mm".into(),
+                    depth: "0.3 mm".into(),
+                    angle: "90 deg".into(),
+                    offset: "3 mm".into(),
+                    length: Some("20 mm".into()),
+                },
+                None,
+            )
+            .unwrap();
+        doc.feature_mut(knurl).unwrap().face_names.push(target.clone());
+        (doc, model, cylinder, knurl, target)
+    }
+
+    #[test]
+    fn knurl_pattern_metadata_agrees_with_native_identifiers() {
+        let expected = ["straight", "diagonal_left", "diagonal_right", "diamond_raised", "diamond_recessed", "cross_raised", "cross_recessed"];
+        assert_eq!(KnurlPattern::ALL.map(KnurlPattern::id), expected);
+        assert_eq!(KnurlPattern::default(), KnurlPattern::Straight);
+        for (pattern, id) in KnurlPattern::ALL.into_iter().zip(expected) {
+            assert_eq!(KnurlPattern::from_id(id), Some(pattern));
+            assert_eq!(serde_json::to_value(pattern).unwrap(), json!(id));
+            assert_eq!(serde_json::from_value::<KnurlPattern>(json!(id)).unwrap(), pattern);
+            assert_eq!(pattern.is_available(), pattern == KnurlPattern::Straight);
+            assert_eq!(pattern.unavailable_label_key().is_none(), pattern.is_available());
+            assert_eq!(pattern.label_key(), format!("knurl.pattern.{id}"));
+        }
+        for bad in [json!(""), json!("future_knurl"), json!(null), json!(1)] {
+            assert!(serde_json::from_value::<KnurlPattern>(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn knurl_native_pattern_defaults_and_never_substitutes_unavailable_geometry() {
+        let (doc, mut model, _, knurl, source) = knurl_stock();
+        let text = doc.to_json();
+        let mut native: Value = serde_json::from_str(&text).unwrap();
+        let knurl_index = doc.feature_index(knurl).unwrap();
+        assert_eq!(native["features"][knurl_index]["pattern"], "straight");
+        let saved = Document::from_json(&text).unwrap();
+
+        native["features"][knurl_index].as_object_mut().unwrap().remove("pattern");
+        let before_pattern = Document::from_json(&native.to_string()).unwrap();
+        assert_eq!(before_pattern.feature(knurl), saved.feature(knurl));
+        assert_eq!(before_pattern.feature(knurl).unwrap().face_names, [source]);
+        assert!(matches!(&before_pattern.feature(knurl).unwrap().kind,
+            FeatureKind::Knurl { pattern: KnurlPattern::Straight, pitch, .. } if pitch.as_ref() == "4.7 mm"));
+        model.evaluate(&before_pattern);
+        assert!(model.result(knurl).unwrap().error.is_none());
+        let valid_volume = solidcraft_kernel::measure(&model.state().bodies[0].body).unwrap().volume;
+
+        native["features"][knurl_index]["pattern"] = json!("diagonal_left");
+        let unavailable = Document::from_json(&native.to_string()).unwrap();
+        model.evaluate(&unavailable);
+        let failure = model.result(knurl).unwrap().error.as_deref().unwrap();
+        assert!(failure.contains("diagonal_left") && failure.contains("not implemented"), "{failure}");
+        assert!(!model.state().knurl_reports.contains_key(&knurl));
+        let stock = model.state();
+        assert_eq!(stock.bodies.len(), 1);
+        let stock_volume = solidcraft_kernel::measure(&stock.bodies[0].body).unwrap().volume;
+        assert!((stock_volume - std::f64::consts::PI * 15.0f64.powi(2) * 28.0).abs() < 1e-6);
+        assert!(stock_volume > valid_volume);
+        let saved_unavailable: Value = serde_json::from_str(&unavailable.to_json()).unwrap();
+        assert_eq!(saved_unavailable["features"][knurl_index]["pattern"], "diagonal_left");
+        model.evaluate(&saved);
+        assert!(model.result(knurl).unwrap().error.is_none());
+        assert!((solidcraft_kernel::measure(&model.state().bodies[0].body).unwrap().volume - valid_volume).abs() < 1e-6);
+
+        native["features"][knurl_index]["pattern"] = json!("future_knurl");
+        let error = Document::from_json(&native.to_string()).unwrap_err().to_string();
+        assert!(error.contains("future_knurl"), "{error}");
+        native["format"] = json!(crate::format::format_string(crate::format::FORMAT + 1));
+        let newer = Document::from_json(&native.to_string()).unwrap();
+        assert!(matches!(newer.feature(knurl).unwrap().kind, FeatureKind::NewerFileFeature { .. }));
+        let saved_newer: Value = serde_json::from_str(&newer.to_json()).unwrap();
+        assert_eq!(saved_newer["features"][knurl_index]["pattern"], "future_knurl");
+    }
+
+    #[test]
+    fn knurl_keeps_the_selected_cylinder_when_upstream_size_and_pose_change() {
+        let (mut doc, mut model, cylinder, knurl, target) = knurl_stock();
+        for (diameter, count) in [(30.0, 20), (32.0, 21), (40.0, 27), (30.0, 20)] {
+            doc.set_param("stock_diameter", &format!("{diameter} mm"), Some("mm"), None).unwrap();
+            model.evaluate(&doc);
+            assert!(model.result(knurl).unwrap().error.is_none(), "{:?}", model.result(knurl).unwrap().error);
+            let state = model.state();
+            let actual = state.knurl_reports[&knurl];
+            let radius = diameter / 2.0;
+            let root = radius - 0.3;
+            assert_eq!(actual.groove_count, count);
+            assert!((actual.effective_pitch - std::f64::consts::TAU * radius / f64::from(count)).abs() < 1e-9);
+            assert!((actual.root_diameter - 2.0 * root).abs() < 1e-9);
+            assert_eq!(doc.feature(knurl).unwrap().face_names, [target.as_str()]);
+            // In a radial section, each flank meets the circle at (root + y, ±y).
+            // The circular sector less the triangle from the axis to the two mouths and root
+            // has area r² asin(y/r) - root*y.
+            let mouth_half = ((2.0 * radius * radius - root * root).sqrt() - root) / 2.0;
+            let groove_area = radius * radius * (mouth_half / radius).asin() - root * mouth_half;
+            let expected = std::f64::consts::PI * radius * radius * 28.0 - groove_area * 20.0 * f64::from(count);
+            let [body] = state.bodies.as_slice() else { panic!("one stock solid expected") };
+            assert_eq!(body.body.material_region_count(), 1);
+            assert!(body.body.validity().is_empty());
+            assert!((solidcraft_kernel::measure(&body.body).unwrap().volume - expected).abs() < 1e-6);
+        }
+
+        doc.set_param("stock_height", "35 mm", Some("mm"), None).unwrap();
+        let origin = Vec3::new(50.0, 25.0, -10.0);
+        let FeatureKind::Cylinder { base, axis, .. } = &mut doc.feature_mut(cylinder).unwrap().kind else { unreachable!() };
+        (*base, *axis) = (point_expr(origin), dir_expr(Vec3::X));
+        model.evaluate(&doc);
+        assert!(model.result(knurl).unwrap().error.is_none(), "{:?}", model.result(knurl).unwrap().error);
+        let state = model.state();
+        assert_eq!(state.knurl_reports[&knurl].groove_count, 20);
+        let body = &state.bodies[0];
+        let middle_root = root_edge(body, knurl, 20, Vec3::ZERO).1.point;
+        assert!((middle_root.x - 63.0).abs() < 1e-8);
+        assert!(((middle_root.y - origin.y).hypot(middle_root.z - origin.z) - 14.7).abs() < 1e-8);
+
+        let FeatureKind::Knurl { length, offset, .. } = &mut doc.feature_mut(knurl).unwrap().kind else { unreachable!() };
+        (*length, *offset) = (None, "0 mm".into());
+        for (height, centre) in [(35, 67.5), (38, 69.0)] {
+            doc.set_param("stock_height", &format!("{height} mm"), Some("mm"), None).unwrap();
+            model.evaluate(&doc);
+            assert!(model.result(knurl).unwrap().error.is_none(), "{:?}", model.result(knurl).unwrap().error);
+            let state = model.state();
+            let (_, edge) = root_edge(&state.bodies[0], knurl, 20, Vec3::ZERO);
+            assert!((edge.point.x - centre).abs() < 1e-8);
+            assert_eq!(doc.feature(knurl).unwrap().face_names, [target.as_str()]);
+        }
+    }
+
+    fn root_edge(body: &crate::ModelBody, feature: u64, count: u32, near: Vec3) -> (String, crate::naming::EdgeHit) {
+        let segment = 2 * count * (count - 1);
+        let name = format!("F{feature}:knurl:{segment}|F{feature}:knurl:{}", segment + 1);
+        let picked = crate::naming::locate_edge(body, &name, near).unwrap();
+        (name, picked)
+    }
+
+    #[test]
+    fn knurl_retires_topology_that_a_new_groove_count_or_band_removes() {
+        use crate::naming::{edge_names, face_names, locate_edge, locate_face_on_body, locate_one};
+        let (mut doc, mut model, _, knurl, cylinder_side) = knurl_stock();
+        model.evaluate(&doc);
+        let original = model.state();
+        let b = &original.bodies[0];
+        let (root, old_edge) = root_edge(b, knurl, 20, Vec3::ZERO);
+        let flank = format!("F{knurl}:knurl:760");
+        let end = format!("F{knurl}:knurl:762");
+        let cap = face_names(b).iter().find(|name| name.ends_with(":top")).unwrap().clone();
+        let check = |st: &crate::ModelState, name: &str| locate_face_on_body(st, Some(&b.name), name, Vec3::ZERO);
+        assert!(old_edge.verified);
+        assert!(check(&original, &flank).unwrap().verified);
+        assert!(check(&original, &end).is_some());
+        assert!(check(&original, &cap).is_some());
+        let side = locate_one(&original, Some(&b.name), &cylinder_side).expect("the periodic stock skin retains the whole-cylinder reference");
+        assert!(side.verified);
+        assert_eq!(face_names(b)[side.face], cylinder_side);
+        let unchanged_count = [
+            ("4.8 mm", "0.2 mm", "0 mm", Some("20 mm"), 10.0, false),
+            ("4.7 mm", "0.3 mm", "0 mm", None, 14.0, false),
+            ("4.7 mm", "0.3 mm", "3 mm", Some("20 mm"), 13.0, true),
+        ];
+        for (pitch_expr, depth_expr, start, span, edge_z, cap_present) in unchanged_count {
+            let FeatureKind::Knurl { pitch, depth, offset, length, .. } = &mut doc.feature_mut(knurl).unwrap().kind else { unreachable!() };
+            (*pitch, *depth, *offset, *length) = (pitch_expr.into(), depth_expr.into(), start.into(), span.map(Into::into));
+            model.evaluate(&doc);
+            assert!(model.result(knurl).unwrap().error.is_none(), "{:?}", model.result(knurl).unwrap().error);
+            let st = model.state();
+            let next = locate_edge(&st.bodies[0], &root, Vec3::ZERO).unwrap();
+            assert!(next.verified);
+            assert!((next.point.z - edge_z).abs() < 1e-8);
+            assert!(check(&st, &flank).unwrap().verified);
+            assert_eq!(check(&st, &end).is_some(), cap_present);
+            assert!(check(&st, &cap).is_some());
+        }
+
+        let FeatureKind::Knurl { pitch, .. } = &mut doc.feature_mut(knurl).unwrap().kind else { unreachable!() };
+        *pitch = "4.5 mm".into();
+        model.evaluate(&doc);
+        let changed = model.state();
+        assert_eq!(changed.knurl_reports[&knurl].groove_count, 21);
+        assert!(check(&changed, &flank).is_none());
+        assert!(check(&changed, &end).is_none());
+        assert!(locate_edge(&changed.bodies[0], &root, old_edge.point).is_err());
+        let saved = Document::from_json(&doc.to_json()).unwrap();
+        let mut reopened = Model::new();
+        reopened.evaluate(&saved);
+        assert_eq!(face_names(&changed.bodies[0]), face_names(&reopened.state().bodies[0]));
+        assert_eq!(edge_names(&changed.bodies[0]), edge_names(&reopened.state().bodies[0]));
+    }
+
+    #[test]
+    fn knurl_reports_which_face_to_reselect_after_the_upstream_face_is_removed() {
+        let (mut doc, mut model, cylinder, knurl, target) = knurl_stock();
+        doc.marker = doc.features.iter().position(|feature| feature.id == knurl);
+        let independent = doc
+            .add_feature(
+                FeatureKind::Cylinder {
+                    base: point_expr(Vec3::new(50.0, 0.0, 0.0)),
+                    axis: dir_expr(Vec3::Z),
+                    radius: "15 mm".into(),
+                    height: "28 mm".into(),
+                    operation: Operation::NewBody,
+                    references: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+        doc.marker = None;
+        model.evaluate(&doc);
+        assert!(model.state().knurl_reports.contains_key(&knurl));
+        let original = doc.feature(cylinder).unwrap().kind.clone();
+        doc.feature_mut(cylinder).unwrap().kind = FeatureKind::Box {
+            corner: point_expr(Vec3::new(-15.0, -15.0, 0.0)),
+            length: "30 mm".into(),
+            width: "30 mm".into(),
+            height: "28 mm".into(),
+            operation: Operation::NewBody,
+            centred: false,
+            turn: None,
+        };
+        model.evaluate(&doc);
+        let error = model.result(knurl).unwrap().error.as_deref().unwrap();
+        assert_eq!(crate::reselect_parts(error).map(|(_, name)| name), Some(target.as_str()), "{error}");
+        let state = model.state();
+        assert!(!state.knurl_reports.contains_key(&knurl));
+        assert_eq!(state.bodies.len(), 2);
+        let other = state.bodies.iter().find(|body| body.feature == independent).unwrap();
+        assert!((solidcraft_kernel::measure(&other.body).unwrap().volume - std::f64::consts::PI * 15.0f64.powi(2) * 28.0).abs() < 1e-6);
+        doc.feature_mut(cylinder).unwrap().kind = original;
+        model.evaluate(&doc);
+        assert!(model.result(knurl).unwrap().error.is_none());
+        assert_eq!(model.state().knurl_reports[&knurl].groove_count, 20);
+    }
+}

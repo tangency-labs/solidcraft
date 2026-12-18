@@ -65,6 +65,14 @@ pub fn chamfer(_body: &Body, _edges: &[Vec3], _distance: f64) -> Result<Body> {
     refused("chamfer")
 }
 
+/// Cut straight grooves on the external cylinder at the given canonical face index.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn straight_knurl(_body: &Body, _face: usize, _request: crate::KnurlRequest) -> Result<crate::KnurlResult> {
+    refused("straight knurl")
+}
+
 /// `chamfer`, and where a single concave chamfer runs off the flat face it rolls on, that face
 /// carried on.
 ///

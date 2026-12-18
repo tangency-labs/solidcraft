@@ -1205,6 +1205,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
         | FeatureKind::Dogbone { .. }
         | FeatureKind::FingerJoint { .. }
         | FeatureKind::Dome { .. }
+        | FeatureKind::Knurl { .. }
         | FeatureKind::SplitFace { .. }
         | FeatureKind::OffsetFace { .. }
         | FeatureKind::TransformFace { .. }

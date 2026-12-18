@@ -1322,7 +1322,7 @@ pub(super) fn check_expr(s: &Session, e: &str, kind: Kind, cmd: &str, what: &str
 /// A number or an expression under `key` that may be left out: `None` when absent, null or blank
 /// (a dialog sends an empty field). A value given that is neither (a number past 1e9, `true`, a
 /// list) is refused naming it, never read as left out, which would build the default instead.
-fn optional_expr(p: &Value, key: &str, cmd: &str) -> Result<Option<Expr>> {
+pub(super) fn optional_expr(p: &Value, key: &str, cmd: &str) -> Result<Option<Expr>> {
     match p.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(t)) if t.trim().is_empty() => Ok(None),
@@ -1539,7 +1539,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
                 return Err(EngineError::Other("selected cylinder face has no persistent identity".into()));
             }
             names
-        } else if let FeatureKind::TransformFace { body, face, .. } = &kind {
+        } else if let FeatureKind::TransformFace { body, face, .. } | FeatureKind::Knurl { body, face, .. } = &kind {
             // Never recapture a named pick from a point or borrow an unnamed face's identity
             // from a coincident neighbour. Store the name on the input body alone.
             let name = str_(p, "face").map(str::to_owned).or_else(|| {
@@ -1547,7 +1547,8 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
                 let index = owner.body.face_at_point(face.0).ok().flatten()?;
                 solidcraft_doc::naming::face_names(owner).get(index).filter(|name| !name.is_empty()).cloned()
             });
-            vec![name.ok_or_else(|| bad("solid.transform_face", "the picked face has no persistent name"))?]
+            let cmd = if matches!(kind, FeatureKind::Knurl { .. }) { super::knurl::CMD } else { "solid.transform_face" };
+            vec![name.ok_or_else(|| bad(cmd, "the picked face has no persistent name"))?]
         } else if pts.is_empty() {
             Vec::new()
         } else if matches!(kind, FeatureKind::Hole { .. }) {
@@ -9887,7 +9888,7 @@ fn transform_face(s: &mut Session, p: &Value) -> Result<Value> {
     let (translate, rotate_axis, origin, angle) = transform_face_motion(s, p)?;
     let input = s.model.state();
     let pick = p.get("face").ok_or_else(|| bad(cmd, "`face` is required"))?;
-    let owner = super::face::transform_face_owner(&input, pick, str_(p, "body"))?;
+    let owner = super::face::single_face_owner(&input, pick, str_(p, "body"), cmd)?;
     // A nested constructor also receives component-local picks. Look up a named face in this
     // input state even when the enclosing command has no coordinate mapping of its own.
     let _local = crate::frames::local_geometry();

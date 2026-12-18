@@ -505,6 +505,22 @@ pub fn chamfer(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
     }
 }
 
+/// Cut straight V grooves on the external cylinder at the given canonical face index.
+///
+/// # Errors
+/// The selected face or dimensions are invalid, or the body cannot be knurled safely.
+pub fn straight_knurl(body: &Body, face: usize, request: crate::KnurlRequest) -> Result<crate::KnurlResult> {
+    // An index belongs to this body's canonical B-rep. Importing a held body
+    // into another kernel cannot silently reinterpret it or lose stock lineage.
+    if body.held_body().is_some() {
+        return Err(crate::KernelError::Invalid("Knurl: use a solid owned by the SolidCore kernel".into()));
+    }
+    crate::result_versions::mark(OpKind::Extrude);
+    match which(OpKind::Knurl) {
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Knurl.name(), || Solidcore.straight_knurl(body, face, request)),
+    }
+}
+
 /// A chamfer with different setbacks on the two faces of each edge: `d1` along the first face
 /// (the one facing up most, the other with `flip`), the second side by distance or angle.
 ///
