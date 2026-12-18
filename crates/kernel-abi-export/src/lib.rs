@@ -34,11 +34,15 @@ macro_rules! export_kernel {
         $crate::export_kernel!($name, $make, || None);
     };
     ($name:literal, $make:expr, $stop:expr) => {
+        $crate::export_kernel!($name, $make, $stop, |_| {});
+    };
+    ($name:literal, $make:expr, $stop:expr, $rigor:expr) => {
         /// The library's one entry ([`solidcraft_kernel_abi::ENTRY_SYMBOL`]).
         #[unsafe(no_mangle)]
         #[allow(unsafe_code)]
         pub unsafe extern "C" fn solidcraft_kernel_v1(host_major: u32, host_minor: u32, host: *const $crate::SckHost) -> *const $crate::SckKernelV1 {
             $crate::set_stop_maker($stop);
+            $crate::set_rigor_tell($rigor);
             // SAFETY: the host passes its table, alive as long as the program, or null.
             unsafe {
                 $crate::entry(
@@ -474,13 +478,47 @@ impl From<BackendError> for Fail {
 /// Runs `f`, catching a panic, and writes an error's message to `err`. A body question: never
 /// stopped mid-call.
 fn guard(call: &str, err: *mut SckBytes, f: impl FnOnce() -> Result<(), Fail>) -> SckStatus {
-    finish(call, err, catch_unwind(AssertUnwindSafe(f)))
+    finish(call, err, catch_unwind(AssertUnwindSafe(|| at_host_rigor(f))))
+}
+
+/// How the kernel is told the rigor its work on this thread runs at, as it is set and as it is
+/// restored (solidcore's `set_thread_rigor`): [`export_kernel!`]'s fourth argument. Without one
+/// the kernel reads kernel-api's thread rigor alone.
+pub type RigorTell = fn(solidcraft_kernel_api::Rigor);
+static RIGOR_TELL: OnceLock<RigorTell> = OnceLock::new();
+
+/// The kernel's way of being told the rigor ([`export_kernel!`]).
+pub fn set_rigor_tell(tell: RigorTell) {
+    let _ = RIGOR_TELL.set(tell);
+}
+
+/// Runs `f` at the rigor of the host's work on the calling thread, as a compiled-in kernel reads it
+/// from the thread it is called on. A host without the service leaves the thread's own rigor
+/// (certified, the default).
+fn at_host_rigor<R>(f: impl FnOnce() -> R) -> R {
+    let Some(HostRef(host)) = HOST.get() else { return f() };
+    // SAFETY: the host's function, on the calling thread.
+    let rigor = match unsafe { (host.rigor)() } {
+        1 => solidcraft_kernel_api::Rigor::Fast,
+        _ => solidcraft_kernel_api::Rigor::Certified,
+    };
+    let tell = RIGOR_TELL.get().copied();
+    solidcraft_kernel_api::rigor::with_rigor_told(
+        rigor,
+        |r| {
+            if let Some(tell) = tell {
+                tell(r);
+            }
+        },
+        f,
+    )
 }
 
 /// [`guard`] for an operation: run under the host's stop over the call ([`stoppable`]).
 fn guard_op(call: &str, err: *mut SckBytes, f: impl FnOnce() -> Result<(), Fail>) -> SckStatus {
     let ran = catch_unwind(AssertUnwindSafe(|| {
-        stoppable(f).unwrap_or_else(|| Err(Fail::Error(BackendError::Failed(format!("{call}: the kernel's stop did not run the call")))))
+        at_host_rigor(|| stoppable(f))
+            .unwrap_or_else(|| Err(Fail::Error(BackendError::Failed(format!("{call}: the kernel's stop did not run the call")))))
     }));
     finish(call, err, ran)
 }

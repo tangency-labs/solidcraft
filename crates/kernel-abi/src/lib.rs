@@ -30,7 +30,8 @@ pub const ENTRY_SYMBOL: &[u8] = b"solidcraft_kernel_v1\0";
 /// table out (null: the library cannot serve this host). `host` lives as long as the program.
 pub type EntryFn = unsafe extern "C" fn(host_major: u32, host_minor: u32, host: *const SckHost) -> *const SckKernelV1;
 
-/// What the host does for the library: its log, and the stop over the call running now.
+/// What the host does for the library: its log, the stop over the call running now, and the rigor
+/// the call runs at.
 ///
 /// Stop: at the start of each operation the library asks `stop_begin` (on the calling thread) for
 /// the host's stop over this call; null means none. While the operation runs, the library polls
@@ -46,6 +47,9 @@ pub struct SckHost {
     pub stop_begin: unsafe extern "C" fn() -> *mut c_void,
     pub stop_poll: unsafe extern "C" fn(stop: *mut c_void) -> u8,
     pub stop_end: unsafe extern "C" fn(stop: *mut c_void),
+    /// The rigor of the host's work on the calling thread ("Certify geometry"): 0 certified, 1
+    /// fast. The library runs each call at it, as a compiled-in kernel reads it from its thread.
+    pub rigor: unsafe extern "C" fn() -> u32,
 }
 
 /// What a call says: [`status::OK`], or why not.

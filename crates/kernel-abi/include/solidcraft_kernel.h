@@ -107,6 +107,7 @@ typedef struct {
     void *(*stop_begin)(void);           /* the host's stop over this call; NULL: none */
     uint8_t (*stop_poll)(void *stop);    /* 1 once stopped; any thread */
     void (*stop_end)(void *stop);        /* once, after the call; never poll it after */
+    uint32_t (*rigor)(void); /* the calling thread's rigor: 0 certified, 1 fast */
 } SckHost;
 
 typedef struct {

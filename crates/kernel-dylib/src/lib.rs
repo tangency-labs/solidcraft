@@ -125,6 +125,13 @@ unsafe extern "C" fn host_stop_end(stop: *mut std::ffi::c_void) {
     }
 }
 
+unsafe extern "C" fn host_rigor() -> u32 {
+    match solidcraft_kernel_api::rigor::rigor() {
+        solidcraft_kernel_api::Rigor::Certified => 0,
+        solidcraft_kernel_api::Rigor::Fast => 1,
+    }
+}
+
 /// The host's table every library gets.
 static HOST: SckHost = SckHost {
     size: std::mem::size_of::<SckHost>() as u32,
@@ -133,6 +140,7 @@ static HOST: SckHost = SckHost {
     stop_begin: host_stop_begin,
     stop_poll: host_stop_poll,
     stop_end: host_stop_end,
+    rigor: host_rigor,
 };
 
 /// Loads the kernel library at `path` and checks it: its entry, its ABI major version (equal to
