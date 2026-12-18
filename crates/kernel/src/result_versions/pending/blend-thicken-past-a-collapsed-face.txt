@@ -1,0 +1,1 @@
+blend: the offset executive's sheet side walls close a collapsed face's open edges on one point (offset_executive/p1.rs, coupled to the fillet run-out fill; no fillet takes the new path)
