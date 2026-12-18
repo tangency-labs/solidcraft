@@ -5831,6 +5831,30 @@ fn a_new_pattern_of_a_components_first_placement_is_a_timeline_feature() {
     assert!(p.get("components").is_none(), "{p}");
 }
 
+/// #34451: the Pattern window says two placements of one part are placed once only when the
+/// engine places them once: not at the root, where they are one pattern, but with a component
+/// placed moved active, where the engine keeps no pattern of picked placements. A part's first
+/// placement alone is sent by its name, so it is a pattern either way.
+#[test]
+fn the_placed_once_note_follows_the_active_components_frame() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let comp = h.app.run("component.create", json!({"name": "Peg"})).unwrap()["component"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "PegBody"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let first = h.app.session.doc.occurrence_of(comp).unwrap().id;
+    let second = h.app.run("occurrence.copy", json!({"component": comp, "translate": [0, 50, 0]})).unwrap()["occurrence"].as_u64().unwrap();
+    let both = [Sel::Occurrence { path: vec![first] }, Sel::Occurrence { path: vec![second] }];
+    assert!(!crate::dialogs::placements_are_placed_once(&h.app.session, &both), "at the root they are one pattern");
+    h.app.run("component.create", json!({"name": "Holder", "grounded": false})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "HolderBody"})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": "Holder:1", "translate": [50, 0, 0], "capture": true})).unwrap();
+    assert!(!solidcraft_engine::doc::is_identity(&h.app.session.active_component_frame()), "Holder is active, placed moved");
+    assert!(crate::dialogs::placements_are_placed_once(&h.app.session, &both), "with a moved component active they are placed once");
+    let first_only = [Sel::Occurrence { path: vec![first] }];
+    assert!(!crate::dialogs::placements_are_placed_once(&h.app.session, &first_only), "a part's first placement is sent by name");
+}
+
 /// Editing a body pattern can switch it to a component: OK redefines the same feature, without
 /// the body copies' options (#22942).
 #[test]

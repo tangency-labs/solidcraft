@@ -5090,13 +5090,14 @@ fn object_type_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody, s: &Sess
         crate::pattern_components::offer_row(d, host, s);
     }
     // Placements in a subassembly, or placed by another pattern, are placed once, with no
-    // timeline feature. Two placements of one component give one (#34451).
+    // timeline feature; so are any but components' first placements (sent by component) when a
+    // component placed moved or turned is active. Two placements of one component give one (#34451).
     if components
         && !mirror
         && ty == 2
         && let Some(inp) = d.inputs.first()
         && !inp.items.is_empty()
-        && !placements_are_kept_as_a_pattern(s, &inp.items)
+        && placements_are_placed_once(s, &inp.items)
     {
         host.show([crate::tool_form::Field::hint("component_once_note", tr!("pattern.components_placed_once"))]);
     }
@@ -12195,10 +12196,21 @@ fn placements_are_first_of_their_components(s: &Session, objects: &[Sel]) -> boo
     !seen.is_empty()
 }
 
-/// Whether a new pattern of the picked objects is kept as a timeline feature, as the engine's
-/// `root_placements` decides: every pick is a placement at the root, none a copy a pattern
-/// places. Two placements of one component are, and so is a component's later placement.
+/// Whether a new pattern of the picked objects places them once, as free placements with no
+/// timeline feature (the Pattern window says so): they are neither components' first placements,
+/// sent by component, nor placements the engine keeps a pattern of.
+pub(crate) fn placements_are_placed_once(s: &Session, objects: &[Sel]) -> bool {
+    !placements_are_first_of_their_components(s, objects) && !placements_are_kept_as_a_pattern(s, objects)
+}
+
+/// Whether a new pattern of the picked objects, sent as placements, is kept as a timeline feature,
+/// as the engine's `root_placements` decides: every pick is a placement at the root, none a copy a
+/// pattern places, and no component placed moved or turned is active. Two placements of one
+/// component are, and so is a component's later placement.
 fn placements_are_kept_as_a_pattern(s: &Session, objects: &[Sel]) -> bool {
+    if s.active_component != 0 && !solidcraft_engine::doc::is_identity(&s.active_component_frame()) {
+        return false;
+    }
     let copies: std::collections::HashSet<u64> = s
         .doc
         .features
