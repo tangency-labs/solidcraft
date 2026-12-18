@@ -499,7 +499,10 @@ pub(super) fn interference_within(s: &mut Session, p: &Value, budget: usize, sec
     let mut geometry = checked_pairs(s, p, cmd)?;
     // Pairs declared intended, for the session or saved in the design (#32248), are not checked:
     // listed apart, with why.
-    let intended = set_aside_intended(s, &mut geometry);
+    let mut intended = set_aside_intended(s, &mut geometry);
+    // Each pair listed, in either order, so one a rebuild sets aside again is listed once.
+    let mut listed: std::collections::HashSet<(String, String)> =
+        intended.iter().flat_map(|x| [(x.a.clone(), x.b.clone()), (x.b.clone(), x.a.clone())]).collect();
     let mut found: BTreeMap<(MemberKey, MemberKey), Collision> = BTreeMap::new();
     let (mut work, mut checked, mut truncated) = (0usize, 0usize, false);
     let mut booleans = MAX_BOOLEANS;
@@ -518,7 +521,14 @@ pub(super) fn interference_within(s: &mut Session, p: &Value, budget: usize, sec
         }
         if rebuilt || (k == 0 && m.has_model_keys()) || follows {
             geometry = checked_pairs(t, p, cmd)?;
-            set_aside_intended(t, &mut geometry);
+            // A pair a rebuild brings in (a body a study's configuration turns on) is listed
+            // too, once.
+            for pair in set_aside_intended(t, &mut geometry) {
+                if listed.insert((pair.a.clone(), pair.b.clone())) {
+                    listed.insert((pair.b.clone(), pair.a.clone()));
+                    intended.push(pair);
+                }
+            }
         }
         if follows {
             for f in t.doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::CableBody { .. }) && !f.suppressed) {
