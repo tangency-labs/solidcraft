@@ -5539,7 +5539,7 @@ fn simulated_pilot_selection_dimensions_reveal_cancel_and_edit_one_driver() {
                         h.frame_with_input(vec![label_button(at, pressed)], input);
                     }
                 }
-                Keyboard | Agent => unreachable!(),
+                Keyboard | Agent => panic!("exact profile requested a spatial gesture"),
             }
         }
         h.frames(2);

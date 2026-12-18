@@ -7423,7 +7423,7 @@ fn simulated_pilot_hinge_replays_rest_fields_without_driving() {
         let (text, unit, expected) = match end {
             Candidate::Span(n) => (&form.offset[index], ValueKind::Length, n),
             Candidate::Turn(n) => (&form.angle, ValueKind::Angle, n),
-            Candidate::Translate(_) => unreachable!(),
+            Candidate::Translate(_) => panic!("expected a scalar driver"),
         };
         let actual = crate::length_input::eval(&app.session.doc, text, unit).unwrap();
         assert!((actual - expected).abs() < 1e-7, "{key}: {actual}");

@@ -4156,7 +4156,7 @@ fn simulated_pilot_extrude_replays_extent_and_taper_modes() {
         assert_eq!(crate::dialogs::apply_commands(&h.app, d).unwrap(), payload);
         let expected = match end {
             Span(n) | Turn(n) => n,
-            Translate(_) => unreachable!(),
+            Translate(_) => panic!("expected a scalar driver"),
         };
         assert!((slot.value(d, &h.app).unwrap() - expected).abs() < 1e-9, "{params}");
         if slot == Slot::Taper {

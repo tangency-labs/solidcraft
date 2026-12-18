@@ -4828,7 +4828,7 @@ mod exact_move_pairs {
     use cad_geom::{affine, vector};
     use solidcraft_manipulation::coverage::{self, Reason, Route};
     use solidcraft_manipulation::{Resolver, Sample, Snap};
-    use solidcraft_ui_intent::manipulation::{Candidate, Motion, VERSION};
+    use solidcraft_ui_intent::manipulation::{Motion, VERSION};
     use solidcraft_ui_intent::{
         Act, HostInstance, InputSource, Intent, IntentQueue, NodeKind, Phase, Rejection, ValueData, manipulation::ManipulationSet,
     };

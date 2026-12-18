@@ -313,7 +313,7 @@ pub(crate) mod replay {
                 let rotation = affine::rotation(centre, axis, n).unwrap();
                 (affine::apply_point(&rotation, affine::translated_point(centre, side)), axis)
             }
-            Motion::Translate { .. } => unreachable!(),
+            Motion::Translate { .. } => panic!("expected a scalar driver"),
         };
         match source {
             InputSource::Hands => Sample::Point(point),
@@ -388,7 +388,7 @@ pub(crate) mod replay {
                     let mut resolve = |n| match end {
                         Candidate::Span(_) => resolver.resolve_endpoint(at(n), self.map, Snap::Step(0.5), |_| None).unwrap(),
                         Candidate::Turn(_) => resolver.resolve(at(n), Snap::Targets { values: &[n], tolerance: 1e-10 }).unwrap(),
-                        Candidate::Translate(_) => unreachable!(),
+                        Candidate::Translate(_) => panic!("expected a scalar driver"),
                     };
                     let middle = resolve(from.midpoint(to));
                     let value = resolve(to);
