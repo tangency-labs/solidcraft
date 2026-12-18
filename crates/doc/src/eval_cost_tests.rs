@@ -19550,6 +19550,34 @@ fn a_design_with_text_parameters_resumes_only_while_every_value_and_text_stands(
     assert_as_fresh(&model, &doc, "box added beside texts");
 }
 
+/// #27041: a box added with the id a suppressed Pattern names walks the design. The Pattern's
+/// fingerprint reads its sources whether or not it is suppressed, so the box changes it: a resume
+/// would keep the Pattern's old fingerprint (the debug check below stops on it). A box with any
+/// other id still resumes, walking only itself.
+#[test]
+fn a_box_added_with_an_id_an_earlier_feature_names_walks_the_design() {
+    let mut doc = boxes("named", 3, 5.0);
+    let first = doc.features[0].id;
+    let pattern = doc.add_feature(pattern_along_x(first), None).unwrap();
+    let ahead = doc.next_model_id() + 1;
+    let f = doc.feature_mut(pattern).unwrap();
+    f.kind = pattern_along_x(ahead);
+    f.suppressed = true;
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let b = serde_json::json!({"type": "box", "corner": [100.0, 0.0, 0.0], "length": "10", "width": "10", "height": "5", "operation": "new_body"});
+    let other = doc.add_feature(serde_json::from_value(b.clone()).unwrap(), None).unwrap();
+    assert_ne!(other, ahead, "the first box takes another id");
+    model.evaluate(&doc);
+    assert_eq!(model.last_walked, 1, "a box no feature names: only it is walked");
+    assert_as_fresh(&model, &doc, "unnamed box");
+    let named = doc.add_feature(serde_json::from_value(b).unwrap(), None).unwrap();
+    assert_eq!(named, ahead, "the second box takes the id the Pattern names");
+    model.evaluate(&doc);
+    assert_eq!(model.last_walked, doc.features.len(), "a box the Pattern names: the design is walked");
+    assert_as_fresh(&model, &doc, "named box");
+}
+
 /// #27041: a name a pin reserves is not given to the next new body of a resumed evaluation.
 /// The design's reservations are where a walk starts its names from; when a pin adds one (the
 /// counted `BodyN` it made), the tail takes it too. Here the name the next box would get is

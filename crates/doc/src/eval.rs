@@ -5642,6 +5642,11 @@ struct Tail {
     /// its absence). A
     /// name none of them reads, such as the dimensions of a feature added after them, may come.
     names_read: std::collections::BTreeSet<String>,
+    /// The feature ids and feature names the features refer to ([`FeatureKind::referenced_features`],
+    /// [`FeatureKind::referenced_feature_names`]), a suppressed one's included: a feature added
+    /// with one of them is read by an earlier feature's fingerprint, so the design is walked.
+    ids_named: std::collections::BTreeSet<u64>,
+    features_named: std::collections::BTreeSet<String>,
     certify: u64,
     imports: Option<u64>,
     /// Each result's feature, fingerprint and state, as this evaluation left them.
@@ -5717,6 +5722,7 @@ impl Tail {
             && doc.marker.is_none_or(|m| m >= doc.features.len())
             && doc.features.get(..n).is_some_and(|start| start == self.features.as_slice())
             && appended_alone(doc, n)
+            && doc.features.iter().skip(n).all(|f| !self.ids_named.contains(&f.id) && !self.features_named.contains(&f.name))
             && (doc.text_params.is_empty() || (doc.features.len() == n && same_values(&self.vals, vals)))
             && self.rest.is_of(doc)
             && results.iter().zip(&self.results).all(|(r, (id, fp, state))| {
@@ -11448,6 +11454,7 @@ impl Model {
         });
         let mut tail_features = Vec::new();
         let mut names_read = None;
+        let mut named = None;
         // A tail shared with a copy of this model is left to it: this evaluation walks the design.
         if let Some(t) = tail.and_then(|t| Arc::try_unwrap(t).ok()) {
             start = t.features.len();
@@ -11460,6 +11467,7 @@ impl Model {
             out.extend(self.results.iter().cloned());
             tail_features = t.features;
             names_read = Some(t.names_read);
+            named = Some((t.ids_named, t.features_named));
             // Debug builds walk the start again for its fingerprints: each must be the one its
             // result holds, or the resume skipped a change.
             if cfg!(debug_assertions) {
@@ -12554,13 +12562,18 @@ impl Model {
             let mut features = tail_features;
             features.truncate(resumed_at);
             let mut names_read = names_read.unwrap_or_default();
+            let (mut ids_named, mut features_named) = named.unwrap_or_default();
             for f in doc.features.iter().skip(features.len()) {
                 names_read.extend(param_names(f));
+                ids_named.extend(f.kind.referenced_features());
+                features_named.extend(f.kind.referenced_feature_names());
             }
             features.extend(doc.features.iter().skip(features.len()).cloned());
             Arc::new(Tail {
                 features,
                 names_read,
+                ids_named,
+                features_named,
                 rest: DesignRest::of(doc),
                 context: base_ctx,
                 vals: base_vals.clone(),
