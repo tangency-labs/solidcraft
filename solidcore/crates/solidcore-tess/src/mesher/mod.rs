@@ -445,12 +445,12 @@ fn plan_with_stations(
                     }
                     None => Purpose::Display,
                 };
-                // A display face may halve its turned sides until the rounds run out or a side it
-                // asked for lay on no edge (`kept`) or an edge refused a node (`capped`).
-                let may_split = shape.is_none()
-                    && !last
-                    && !kept.get(fi).copied().unwrap_or(true)
-                    && capped.get(fi) != Some(&true);
+                // A display face halves its turned sides in the first round only. One halving
+                // takes the node the chord passed (#33085); a fold left after it is one that more
+                // nodes on that side do not mend either, and each further round plans every face of
+                // the edges again: on the reporter's ball screw, 17 faces asking round after round
+                // took the display plan from 0.28 s to 9 s, against 0.46 s with one round.
+                let may_split = shape.is_none() && round == 0;
                 plan_one(fi, purpose, &boundaries, may_split)
             },
         );
