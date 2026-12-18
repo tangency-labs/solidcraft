@@ -1840,6 +1840,10 @@ pub struct PrefsWindow {
     applied_profile: Option<bool>,
     /// The Kernel preference the router last switched to ([`apply_kernel`]).
     applied_kernel: Option<String>,
+    /// The shown design still owes its rebuild on the kernel switched to: it could not start yet
+    /// (a file being opened or picked, or the command refused), and is started on a later frame
+    /// ([`rebuild_open_designs_shown`]).
+    kernel_rebuild_owed: bool,
     /// The display quality this window's frame set up its views with ([`apply`]), so a result
     /// waiting for it is adopted by what this window set, not by what the process-wide level
     /// reads (another window in the process may have set it since).
@@ -2025,7 +2029,9 @@ pub(crate) fn committed_agent_instructions(app: &SolveApp) -> Option<&str> {
 /// Every setting the dialog changes, for Cancel and Restore Defaults.
 #[derive(Clone)]
 pub struct Snapshot {
-    prefs: Prefs,
+    pub(crate) prefs: Prefs,
+    pub(crate) policy_chosen: std::collections::BTreeSet<&'static str>,
+    pub(crate) policy_untouched: std::collections::BTreeMap<&'static str, crate::policy::Setting>,
     panel_layout: Option<serde_json::Value>,
     panel_layout_state: crate::panel_runtime::PanelLayoutSnapshot,
     panel_visibility: crate::panel_runtime::PanelVisibilitySnapshot,
@@ -2057,6 +2063,8 @@ impl Snapshot {
         let panel_layout_deferred = panel_layout.is_none().then(|| app.panel_layout_preferences.clone());
         Snapshot {
             prefs: app.preferences.clone(),
+            policy_chosen: app.policy.chosen.clone(),
+            policy_untouched: app.policy.untouched.clone(),
             panel_layout,
             panel_layout_state: crate::panel_runtime::panel_layout_snapshot(app),
             panel_visibility: crate::panel_runtime::PanelVisibilitySnapshot::capture(app),
@@ -2101,6 +2109,8 @@ impl Snapshot {
         let library_places = std::mem::take(&mut app.preferences.library_places);
         let my_library_folder = std::mem::take(&mut app.preferences.my_library_folder);
         app.preferences = self.prefs;
+        app.policy.chosen = self.policy_chosen;
+        app.policy.untouched = self.policy_untouched;
         app.preferences.plugin_grants = plugin_grants;
         app.preferences.plugin_importer_options = plugin_importer_options;
         app.preferences.view_window_setups = view_window_setups;
@@ -2150,6 +2160,8 @@ impl Snapshot {
     fn matches(&self, app: &SolveApp) -> bool {
         let Snapshot {
             prefs,
+            policy_chosen,
+            policy_untouched,
             panel_layout: _,
             panel_layout_state,
             panel_visibility: _,
@@ -2186,6 +2198,8 @@ impl Snapshot {
             held == app.preferences
         };
         same_prefs
+            && *policy_chosen == app.policy.chosen
+            && *policy_untouched == app.policy.untouched
             && crate::panel_runtime::panel_layout_matches(app, panel_layout_state)
             && panel_layout_deferred.as_ref().is_none_or(|deferred| *deferred == app.panel_layout_preferences)
             && *dark == app.ui.dark
@@ -2499,6 +2513,11 @@ pub fn desktop_prefers_dark(appearance: Option<u32>, gnome: Option<&str>, gtk_th
 /// The display quality this window's views are drawn at this frame: what its last [`apply`] set
 /// (the process-wide level before the first).
 pub(crate) fn drawn_quality(app: &SolveApp) -> solidcraft_engine::doc::display_quality::DisplayQuality {
+    // Reuse the ready reference buffers during the progressive preview. A
+    // separate quality plan would tessellate each part again on the UI thread.
+    if crate::file_load::browser_preview(app) {
+        return solidcraft_engine::doc::display_quality::DisplayQuality::Normal;
+    }
     app.prefs_window.drawn_quality.unwrap_or_else(solidcraft_engine::doc::display_quality::current)
 }
 
@@ -2598,6 +2617,9 @@ pub(crate) fn kernel_shown<'a>(pref: &str, offered: &[&'a str]) -> Option<&'a st
 pub(crate) fn apply_kernel(app: &mut SolveApp) {
     let pref = app.preferences.kernel.trim().to_owned();
     if app.prefs_window.applied_kernel.as_deref() == Some(pref.as_str()) {
+        if app.prefs_window.kernel_rebuild_owed {
+            rebuild_open_designs_shown(app);
+        }
         return;
     }
     app.prefs_window.applied_kernel = Some(pref.clone());
@@ -2629,11 +2651,37 @@ pub(crate) fn apply_kernel(app: &mut SolveApp) {
     rebuild_open_designs(app);
 }
 
-/// Every open design built again on the kernel the program switched to.
-fn rebuild_open_designs(app: &mut SolveApp) {
-    app.session.rebuild_on_kernel();
+/// Every open design built again on the kernel the program switched to, off the window thread:
+/// the shown one at once, as Compute All runs (its progress shows, and Cancel stops it), the
+/// others when they are next shown ([`crate::documents::DocSlot::kernel_rebuild_owed`]). Built on
+/// the window thread, a kernel that never answered froze the app (ticket 7072). A rebuild beside
+/// the window (an open's recheck) stops: its model would be the old kernel's, and the design is
+/// built from nothing on the new one anyway.
+pub(crate) fn rebuild_open_designs(app: &mut SolveApp) {
+    rebuild_open_designs_shown(app);
     for slot in app.docs.background_mut() {
-        slot.session.rebuild_on_kernel();
+        slot.session.drop_recheck();
+        slot.kernel_rebuild_owed = true;
+    }
+}
+
+/// The shown design built from nothing on the kernel the program switched to, off the window
+/// thread ([`rebuild_open_designs`]).
+/// One that cannot start now (a file being opened or picked would run it on the window thread;
+/// a command may be refused) stays owed and starts on a later frame: the design is never left
+/// built on the kernel it was switched from without the switch's rebuild pending.
+pub(crate) fn rebuild_open_designs_shown(app: &mut SolveApp) {
+    app.session.drop_recheck();
+    if app.file_load_holds() || app.file_picker.is_some() {
+        app.prefs_window.kernel_rebuild_owed = true;
+        return;
+    }
+    let was_owed = std::mem::replace(&mut app.prefs_window.kernel_rebuild_owed, false);
+    if let Err(e) = app.run_heavy("timeline.compute_all", serde_json::json!({})) {
+        if !was_owed {
+            log::warn!("the design is not built again on the new kernel yet: {e}; it will be once it can");
+        }
+        app.prefs_window.kernel_rebuild_owed = true;
     }
 }
 
@@ -2677,11 +2725,15 @@ pub fn new_drawing_params(app: &SolveApp, params: Value) -> Value {
     new_drawing_params_for(&app.session.doc, &app.preferences, params)
 }
 
+/// The saved template preference that applies to this design, without reading a template file.
+pub(crate) fn new_drawing_template<'a>(doc: &solidcraft_engine::doc::Document, prefs: &'a Prefs) -> &'a str {
+    if template::is_assembly(doc) { &prefs.assembly_drawing_template } else { &prefs.part_drawing_template }
+}
+
 pub(crate) fn new_drawing_params_for(doc: &solidcraft_engine::doc::Document, p: &Prefs, mut params: Value) -> Value {
     let Some(given) = params.as_object_mut() else { return params };
     if !given.contains_key("template") {
-        let chosen = if template::is_assembly(doc) { &p.assembly_drawing_template } else { &p.part_drawing_template };
-        given.insert("template".into(), json!(chosen));
+        given.insert("template".into(), json!(new_drawing_template(doc, p)));
         given.entry("projection").or_insert_with(|| json!(p.default_projection));
         let font = p.ui_font.trim();
         if solidcraft_engine::sketch::check_family(font).is_ok() {
@@ -2859,15 +2911,17 @@ pub fn show_mm(app: &SolveApp, v: f64, power: i32) -> String {
     format!("{:.*} {u}{sup}", length_precision(value, &app.session.doc.units, app.preferences.length_decimals), value)
 }
 
-/// Measure's optional second unit. Metric designs add inches; inch/foot designs add mm.
-/// Conversion uses the original value, including the appropriate power for area and volume.
-pub(crate) fn show_measure(app: &SolveApp, v: f64, power: i32, dual: bool) -> String {
-    let primary = show_mm(app, v, power);
-    if !dual {
-        return primary;
-    }
+/// The unit symbol paired with the design's primary unit when Dual units is on:
+/// metric designs add inches; inch/foot designs add mm.
+pub(crate) fn dual_measure_unit(app: &SolveApp) -> &'static str {
     let (_, unit) = unit_scale(&app.session.doc.units);
-    let secondary = if matches!(unit, "in" | "inch" | "ft" | "foot") { "mm" } else { "in" };
+    if matches!(unit, "in" | "inch" | "ft" | "foot") { "mm" } else { "in" }
+}
+
+/// Measure's optional second unit value alone, without brackets or the primary value.
+/// Conversion uses the original value, including the appropriate power for area and volume.
+pub(crate) fn show_measure_secondary(app: &SolveApp, v: f64, power: i32) -> String {
+    let secondary = dual_measure_unit(app);
     let (scale, suffix) = unit_scale(secondary);
     let value = v * scale.det_powi(power);
     let precision = length_precision(value, secondary, app.preferences.length_decimals);
@@ -2876,7 +2930,17 @@ pub(crate) fn show_measure(app: &SolveApp, v: f64, power: i32, dual: bool) -> St
         3 => "³",
         _ => "",
     };
-    format!("{primary} [{value:.precision$} {suffix}{sup}]")
+    format!("{value:.precision$} {suffix}{sup}")
+}
+
+/// Measure's optional second unit. Metric designs add inches; inch/foot designs add mm.
+/// Conversion uses the original value, including the appropriate power for area and volume.
+pub(crate) fn show_measure(app: &SolveApp, v: f64, power: i32, dual: bool) -> String {
+    let primary = show_mm(app, v, power);
+    if !dual {
+        return primary;
+    }
+    format!("{primary} [{}]", show_measure_secondary(app, v, power))
 }
 
 /// Numbers in millimetres, in the design's units without the unit name.
@@ -3071,6 +3135,12 @@ const WINDOWS_SMOOTH_WINDOW_DRAG_UNAVAILABLE: &str =
 
 /// `ui.prefs` refuses `windows_smooth_window_drag` where it doesn't exist (`available`:
 /// [`WINDOWS_SMOOTH_WINDOW_DRAG_AVAILABLE`]).
+/// Preferences this version no longer has, which a request may still send: accepted and ignored,
+/// so a script or MCP client written for an older version keeps working and the other settings in
+/// the same request still apply. A saved file's removed keys are read past like any unknown one.
+/// - `cosmetic_threads`: cosmetic thread markings are always shown (owner, 2026-12-14).
+pub(crate) const RETIRED_PREFERENCES: &[&str] = &["cosmetic_threads"];
+
 fn refuse_unavailable_preferences(p: &serde_json::Value, available: bool) -> Result<(), String> {
     if !available && p.get("windows_smooth_window_drag").is_some() {
         return Err(WINDOWS_SMOOTH_WINDOW_DRAG_UNAVAILABLE.into());
@@ -3865,6 +3935,7 @@ pub fn control(app: &mut SolveApp, p: &serde_json::Value) -> Result<serde_json::
         check_graphics_restart(app)?;
     }
     let stand_up = rest.remove("stand_up").and_then(|v| v.as_bool());
+    let ignored: Vec<&str> = RETIRED_PREFERENCES.iter().copied().filter(|k| rest.remove(*k).is_some()).collect();
     let forget = match rest.remove("forget_stand_up") {
         None => false,
         Some(serde_json::Value::Bool(true)) => true,
@@ -3995,6 +4066,9 @@ pub fn control(app: &mut SolveApp, p: &serde_json::Value) -> Result<serde_json::
         out = preferences_reply(&app.preferences)?;
     }
     if let Some(o) = out.as_object_mut() {
+        if !ignored.is_empty() {
+            o.insert("ignored".into(), json!(ignored));
+        }
         if let serde_json::Value::Object(options) = serde_json::to_value(theme_options_reply(app)).map_err(|e| e.to_string())? {
             o.extend(options);
         }
@@ -4837,9 +4911,13 @@ pub fn migrate(mut p: Prefs) -> Prefs {
             p.accent.clear();
         }
     }
-    // Every saved file carries the old default limit; it reads as no limit.
-    if p.agent_chat_turn_limit == crate::agent_chat::gate::OLD_DEFAULT_TURN_LIMIT {
-        p.agent_chat_turn_limit = 0;
+    // Every file saved while 24 was the default limit carries it, chosen or not; it reads as no
+    // limit, once. 24 chosen from then on (what "Limited" starts at) stays.
+    if !p.agent_chat_turn_limit_migrated {
+        if p.agent_chat_turn_limit == crate::agent_chat::gate::OLD_DEFAULT_TURN_LIMIT {
+            p.agent_chat_turn_limit = 0;
+        }
+        p.agent_chat_turn_limit_migrated = true;
     }
     // Every file saved while Themed was the custom navigator's default carries `themed`, chosen or
     // not; it reads as the new default, Modeled, once. The next save says so, and Themed chosen
@@ -5040,9 +5118,40 @@ fn pop_out_window_defaults<'de, D: serde::Deserializer<'de>>(deserializer: D) ->
     serde_json::from_value(value).map_err(serde::de::Error::custom)
 }
 
+/// The entries of a saved list or table that still read, each tried on its own, so one from a newer
+/// release (an agent kind, a theme base) doesn't empty the others. `None` when the setting is no list
+/// or table (`default` tells which it is), or `saved` is the other shape.
+fn entries_that_read(key: &str, saved: &serde_json::Value, default: Option<&serde_json::Value>) -> Option<serde_json::Value> {
+    use serde_json::Value;
+    const MAX_ENTRIES: usize = 10_000;
+    let reads = |one: Value| {
+        let read = serde_json::from_value::<Prefs>(Value::Object([(key.to_owned(), one)].into_iter().collect()));
+        if let Err(error) = &read {
+            log::warn!("preferences: an entry of `{key}` can't be read ({error}); leaving it out");
+        }
+        read.is_ok()
+    };
+    match (default?, saved) {
+        (Value::Array(_), Value::Array(list)) => {
+            Some(Value::Array(list.iter().take(MAX_ENTRIES).filter(|entry| reads(Value::Array(vec![(*entry).clone()]))).cloned().collect()))
+        }
+        // A table is empty by default; a group of named settings (the navigation bar) is not.
+        (Value::Object(empty), Value::Object(table)) if empty.is_empty() => Some(Value::Object(
+            table
+                .iter()
+                .take(MAX_ENTRIES)
+                .filter(|(name, entry)| reads(Value::Object([((*name).clone(), (*entry).clone())].into_iter().collect())))
+                .map(|(name, entry)| (name.clone(), entry.clone()))
+                .collect(),
+        )),
+        _ => None,
+    }
+}
+
 /// Saved preferences, keeping every one that still reads. A value this version doesn't
 /// understand (a setting a newer or older release saved differently, a hand edit) falls back to
-/// its default on its own instead of discarding all of them.
+/// its default on its own instead of discarding all of them; a list or table keeps the entries
+/// that read.
 pub fn lenient(saved: &serde_json::Value) -> Prefs {
     if let Ok(p) = serde_json::from_value::<Prefs>(saved.clone()) {
         return limit_toolbar_tabs(limit_disabled_plugins(migrate(p)));
@@ -5050,6 +5159,7 @@ pub fn lenient(saved: &serde_json::Value) -> Prefs {
     let Ok(mut cur) = serde_json::to_value(Prefs::default()) else { return Prefs::default() };
     if let (Some(o), Some(src)) = (cur.as_object_mut(), saved.as_object()) {
         // Saved before the key existed, as the strict read takes it.
+        o.insert("agent_chat_turn_limit_migrated".into(), serde_json::Value::Bool(false));
         o.insert("navigator_texture_migrated".into(), serde_json::Value::Bool(false));
         o.insert("escape_twice_migrated".into(), serde_json::Value::Bool(false));
         for (k, v) in src.iter().take(1000) {
@@ -5059,6 +5169,12 @@ pub fn lenient(saved: &serde_json::Value) -> Prefs {
             }
             let old = o.insert(k.clone(), v.clone());
             if serde_json::from_value::<Prefs>(serde_json::Value::Object(o.clone())).is_err() {
+                if let Some(kept) = entries_that_read(k, v, old.as_ref()) {
+                    o.insert(k.clone(), kept);
+                    if serde_json::from_value::<Prefs>(serde_json::Value::Object(o.clone())).is_ok() {
+                        continue;
+                    }
+                }
                 log::warn!("preferences: `{k}` is not understood by this version; using its default");
                 if let Some(old) = old {
                     o.insert(k.clone(), old);
@@ -5092,6 +5208,9 @@ fn prepare_preferences(
     let mut asked_places = None;
     if let (Some(o), Some(src)) = (cur.as_object_mut(), p.as_object()) {
         for (k, v) in src {
+            if RETIRED_PREFERENCES.contains(&k.as_str()) {
+                continue;
+            }
             if !o.contains_key(k) {
                 return Err(format!("unknown preference `{k}`"));
             }
@@ -5498,7 +5617,14 @@ fn apply_preferences(app: &mut SolveApp, new: Prefs, p: &serde_json::Value) -> R
         up_axis_changed(app);
     }
     follow_view_fov(app);
-    preferences_reply(&app.preferences)
+    let result = preferences_reply(&app.preferences)?;
+    for lock in crate::policy::LOCKS {
+        if p.get(lock.pref).is_some() && !app.policy.locks(lock.pref) {
+            app.policy.chosen.insert(lock.pref);
+            app.policy.untouched.remove(lock.pref);
+        }
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -5880,6 +6006,8 @@ mod tests {
             ("geometry_kernel", json!("solidcore")),
             ("metric_tap_drill_major_less_pitch", json!(true)),
             ("surface_extrude_symmetric_per_side", json!(true)),
+            ("cosmetic_threads", json!(false)),
+            ("cosmetic_threads", json!(true)),
         ] {
             let saved = json!({"length_decimals": 4, removed: value});
             let p = serde_json::from_value::<super::Prefs>(saved.clone()).unwrap();
@@ -6223,6 +6351,25 @@ mod tests {
         let limited = super::lenient(&json!({"navigation_bar":{"slots":ids}}));
         assert_eq!(limited.navigation_bar.slots.len(), crate::navigation_bar::MAX_SLOTS);
         assert_eq!(limited.navigation_bar.slots.last().map(String::as_str), Some("future_14"));
+    }
+
+    #[test]
+    fn one_saved_list_entry_this_version_cannot_read_keeps_the_others() {
+        use serde_json::json;
+        let agent = |id: &str, kind: &str| json!({"id": id, "name": id, "kind": kind});
+        let theme = |id: &str, base: &str| json!({"id": id, "name": id, "base": base, "colors": {}});
+        let read = super::lenient(&json!({
+            "agents": [agent("first", "api"), agent("newer", "a_later_kind"), agent("last", "acp")],
+            "custom_themes": [theme("mine", "dark"), theme("newer", "a_later_base"), 7],
+            "network_hosts": ["files.example", 7],
+            "agent_always_allow": {"first": ["x"], "newer": 7},
+        }));
+        assert_eq!(read.agents.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["first", "last"]);
+        assert_eq!(read.custom_themes.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["mine"]);
+        assert_eq!(read.network_hosts, ["files.example"]);
+        assert_eq!(read.agent_always_allow.keys().collect::<Vec<_>>(), ["first"]);
+        // A list that is no list at all still reads as the default.
+        assert!(super::lenient(&json!({"agents": {"first": agent("first", "api")}})).agents.is_empty());
     }
 
     #[test]
@@ -9981,6 +10128,48 @@ mod tests {
         }
     }
 
+    /// #9083: every built-in theme's name shows whole on its card at 1280 x 720 (one line, no
+    /// ellipsis), paging the row from start to end.
+    #[test]
+    fn every_built_in_theme_name_shows_whole_on_its_card() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width":1280,"height":720}));
+        h.call("ui.prefs", json!({"theme":"dark","language":"en","open":"Appearance"}));
+        h.frames(4);
+        let choices = theme_choices(&h.app);
+        for _ in 0..=choices.len() {
+            if crate::scenario::rect_of("prefs:theme_previous").is_none() {
+                break;
+            }
+            h.step(&json!({"click":{"handle":"prefs:theme_previous"}})).unwrap();
+            h.frames(3);
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..=choices.len() {
+            for shape in &h.shapes {
+                crate::test_support::each_shape(&shape.shape, &mut |shape| {
+                    if let egui::Shape::Text(text) = shape
+                        && let Some((id, name)) = choices.iter().find(|(_, name)| *name == text.galley.job.text)
+                        && let Some(card) = crate::scenario::rect_of(&format!("prefs:theme:{id}"))
+                        && card.contains(text.pos + text.galley.size() / 2.0)
+                    {
+                        let rows: Vec<_> = text.galley.rows.iter().map(|row| row.text()).collect();
+                        assert_eq!(rows, [name.as_str()], "{id}: one line, no ellipsis");
+                        seen.insert(id.clone());
+                    }
+                });
+            }
+            if crate::scenario::rect_of("prefs:theme_next").is_none() {
+                break;
+            }
+            h.step(&json!({"click":{"handle":"prefs:theme_next"}})).unwrap();
+            h.frames(3);
+        }
+        assert_eq!(seen, choices.into_iter().map(|(id, _)| id).collect(), "every card's name was checked");
+        h.call("ui.prefs", json!({"button":"cancel"}));
+    }
+
     /// #11445: the theme row opens on the theme in use each time Preferences or its page shows it,
     /// and the arrows still move it freely while it stays in view.
     #[test]
@@ -10034,6 +10223,32 @@ mod tests {
         h.frames(5);
         assert!(shows(&far), "clearing a search shows the theme in use: {far}");
         assert_eq!(h.app.preferences.theme, far, "showing a theme never chooses one");
+        h.call("ui.prefs", json!({"button":"cancel"}));
+    }
+
+    /// #33482: the gradient's colours and its Middle color option stood against each other, with
+    /// no space between them. Each part keeps a gap to the next, on one line.
+    #[test]
+    fn the_gradient_colours_and_the_middle_option_stand_apart() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width":1600,"height":1100}));
+        h.call("ui.prefs", json!({"language":"en"}));
+        h.call(
+            "ui.prefs",
+            json!({"viewport_background": [250, 200, 120], "viewport_background_middle": [90, 160, 60], "viewport_background_bottom": [20, 40, 90]}),
+        );
+        h.call("ui.prefs", json!({"open":"Interface"}));
+        h.frames(3);
+        super::reveal_preference(&mut h, "prefs:viewport_gradient:bottom");
+        h.frames(2);
+        let gap = solidcraft_theme::Tokens::get().space_6;
+        let parts =
+            ["top", "middle_option", "middle", "bottom"].map(|name| crate::scenario::rect_of(&format!("prefs:viewport_gradient:{name}")).unwrap());
+        for pair in parts.windows(2) {
+            assert!((pair[0].center().y - pair[1].center().y).abs() < pair[0].height() / 2.0, "one line: {parts:?}");
+            assert!(pair[1].left() - pair[0].right() >= gap - 0.5, "a gap of {gap} between the parts: {parts:?}");
+        }
         h.call("ui.prefs", json!({"button":"cancel"}));
     }
 
@@ -11650,6 +11865,20 @@ mod tests {
         assert_eq!(serde_json::to_value(super::lenient(&saved)).unwrap()["sketch_halo"], true);
         super::defaults(&mut app, super::PAGE_GRAPHICS);
         assert_eq!(serde_json::to_value(&app.preferences).unwrap()["sketch_halo"], false);
+    }
+
+    #[test]
+    fn adaptive_mesh_detail_round_trips_independently_of_supersampling() {
+        use serde_json::json;
+        let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        assert!(app.preferences.adaptive_mesh_detail);
+        assert!(super::lenient(&json!({"supersampling_adaptive": false})).adaptive_mesh_detail);
+        let saved = super::set(&mut app, &json!({"adaptive_mesh_detail": false})).unwrap();
+        assert_eq!(saved["adaptive_mesh_detail"], false);
+        assert!(!super::lenient(&saved).adaptive_mesh_detail);
+        assert!(app.preferences.supersampling_adaptive);
+        super::defaults(&mut app, super::PAGE_GRAPHICS);
+        assert!(app.preferences.adaptive_mesh_detail);
     }
 
     /// Supersampling (#1288): off by default, adaptive, set by factor and checked.
@@ -14319,33 +14548,44 @@ mod tests {
         assert!(app.docs.background().all(|s| s.single_surface_analysis()));
     }
 
+    /// Cosmetic thread markings are always shown (owner, 2026-12-14): there is no setting. Preferences
+    /// saved with the old key still load, and a request still sending it is accepted, the key ignored
+    /// and the rest of the request applied.
+    // Test change: replaces `cosmetic_threads_default_off_and_follow_preferences_transactions`, which
+    // pinned the removed setting's default-off value, its checkbox and its Cancel/Apply/Defaults
+    // round-trip. That the markings show with no setting is pinned in viewport.rs
+    // (`cosmetic_threads_mark_internal_and_external_threads_with_no_setting_…`).
     #[test]
-    fn cosmetic_threads_default_off_and_follow_preferences_transactions() {
-        assert!(!Prefs::default().cosmetic_threads);
-        let old: Prefs = serde_json::from_value(json!({"theme":"light","msaa":4})).unwrap();
-        assert!(!old.cosmetic_threads && old.theme == "light" && old.msaa == 4);
-        let malformed = lenient(&json!({"cosmetic_threads":"yes","theme":"light"}));
-        assert!(!malformed.cosmetic_threads && malformed.theme == "light");
+    fn cosmetic_threads_setting_is_gone_and_old_files_and_requests_still_work() {
+        assert!(serde_json::to_value(Prefs::default()).unwrap().get("cosmetic_threads").is_none());
+        for old in [json!(false), json!(true), json!("yes")] {
+            let saved = json!({"cosmetic_threads": old, "theme":"light", "msaa": 4});
+            let strict: Prefs = serde_json::from_value(saved.clone()).unwrap();
+            assert!(strict.theme == "light" && strict.msaa == 4, "{old}");
+            let read = lenient(&saved);
+            assert!(read.theme == "light" && read.msaa == 4, "{old}");
+            assert!(serde_json::to_value(&read).unwrap().get("cosmetic_threads").is_none(), "{old} is not written back");
+            let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+            app.load_prefs(&json!({"preferences": saved}).to_string());
+            assert_eq!(app.preferences.theme, "light", "{old}: a saved file with the old key loads");
+            let written: serde_json::Value = serde_json::from_str(&app.prefs()).unwrap();
+            assert!(written["preferences"].get("cosmetic_threads").is_none());
+        }
         let mut h = crate::scenario::Harness::new();
         let design = h.app.session.doc.to_json();
+        let reply = h.call("ui.prefs", json!({"cosmetic_threads":false, "sketch_tab_always":true}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert!(h.app.preferences.sketch_tab_always, "the other settings in the request still apply");
+        assert_eq!(reply["result"]["ignored"], json!(["cosmetic_threads"]), "{reply}");
+        assert!(reply["result"].get("cosmetic_threads").is_none(), "the reply lists no such setting");
+        assert!(super::set(&mut h.app, &json!({"cosmetic_threads":true, "sketch_tab_always":false})).is_ok());
+        assert!(!h.app.preferences.sketch_tab_always);
+        assert!(h.call("ui.prefs", json!({"sketch_tab_always":false}))["result"].get("ignored").is_none(), "nothing ignored, no list");
         h.call("ui.prefs", json!({"open":"Graphics"}));
-        super::reveal_preference(&mut h, "prefs:cosmetic_threads");
-        let checkbox = crate::scenario::handle_at("prefs:cosmetic_threads").unwrap();
-        h.call("ui.click", json!({"x":checkbox.x,"y":checkbox.y}));
-        assert!(h.app.preferences.cosmetic_threads, "the actual checkbox enables the optional markings");
-        let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
-        restored.load_prefs(&h.app.prefs());
-        assert!(!restored.preferences.cosmetic_threads, "a change that was not applied is not saved (#9730)");
+        // The row that followed it in Surfaces and edges is on screen; the checkbox is not.
+        super::reveal_preference(&mut h, "prefs:fade_other_component_sketches");
+        assert!(crate::scenario::handle_at("prefs:cosmetic_threads").is_none(), "the Graphics row is gone");
         h.call("ui.prefs", json!({"button":"cancel"}));
-        assert!(!h.app.preferences.cosmetic_threads);
-        h.call("ui.prefs", json!({"open":"Graphics","cosmetic_threads":true,"button":"apply"}));
-        h.call("ui.prefs", json!({"button":"defaults"}));
-        assert!(!h.app.preferences.cosmetic_threads, "Graphics defaults restore the default-off policy");
-        h.call("ui.prefs", json!({"button":"cancel"}));
-        assert!(h.app.preferences.cosmetic_threads, "Cancel restores the last Apply");
-        h.call("ui.prefs", json!({"cosmetic_threads":false}));
-        restored.load_prefs(&h.app.prefs());
-        assert!(!restored.preferences.cosmetic_threads, "an explicitly disabled value also survives reload");
         assert_eq!(h.app.session.doc.to_json(), design);
         assert!(h.app.session.undo.is_empty());
     }
@@ -15425,6 +15665,14 @@ mod tests {
         assert_eq!(Prefs::default().agent_chat_turn_limit, 0);
         assert_eq!(migrate(lenient(&json!({"agent_chat_turn_limit": 24}))).agent_chat_turn_limit, 0, "the old default reads as no limit");
         assert_eq!(lenient(&json!({"agent_chat_turn_limit": 10})).agent_chat_turn_limit, 10);
+        assert_eq!(lenient(&json!({"agent_chat_turn_limit": 24, "msaa": "lots"})).agent_chat_turn_limit, 0);
+        // 24 is what "Limited" starts at: chosen now, it is still there after a restart.
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        control(&mut app, &json!({"agent_chat_turn_limit": crate::agent_chat::gate::SEEDED_TURN_LIMIT})).unwrap();
+        let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        restored.load_prefs(&app.prefs());
+        assert_eq!(restored.preferences.agent_chat_turn_limit, 24, "a chosen limit stays on");
+        assert_eq!(lenient(&json!({"agent_chat_turn_limit": 24, "agent_chat_turn_limit_migrated": true, "msaa": "lots"})).agent_chat_turn_limit, 24);
     }
 
     #[test]
@@ -16011,6 +16259,8 @@ mod graphics_preset_tests {
             let active_samples = h.app.viewport.gpu.as_ref().map(|gpu| gpu.samples);
             h.call("ui.prefs", json!({"theme":theme,"language":"en","frame_rate_details":true}));
             h.call("ui.prefs", json!({"open":"Graphics"}));
+            click_graphics(&mut h, "Adaptive mesh detail", "prefs:adaptive_mesh_detail");
+            assert!(!h.app.preferences.adaptive_mesh_detail);
             click_graphics(&mut h, "Anti-aliasing", "prefs:msaa:8");
             assert_eq!(h.app.preferences.msaa, 4, "an unavailable card cannot coerce MSAA");
             assert!(h.widget("Restart needed").is_some());
@@ -16039,6 +16289,7 @@ mod graphics_preset_tests {
             assert!(!h.app.preferences.frame_rate_details, "enabling Frame rate enables its details checkbox");
             h.call("ui.prefs", json!({"button":"cancel"}));
             assert_eq!(h.app.preferences.msaa, 4);
+            assert!(h.app.preferences.adaptive_mesh_detail, "Cancel restores adaptive mesh detail");
             assert!(h.app.preferences.frame_rate_details);
             let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
             assert_eq!(saved["msaa"], 4, "Cancel restores startup persistence too");

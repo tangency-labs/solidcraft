@@ -331,11 +331,6 @@ fn remap_plane(
                 remap_geo(g, ids, bodies, depth + 1, placements, frozen_body_imports, frozen_faces)?;
             }
         }
-        PlaneRef::Sketch { sketch } => {
-            if let Some(new) = ids.get(&sketch.0) {
-                sketch.0 = *new;
-            }
-        }
         PlaneRef::Face { name, anchor, .. } => {
             if let Some(anchor) = anchor {
                 if let Some(name) = name {
@@ -604,6 +599,12 @@ impl crate::Feature {
         frozen_faces: &BTreeMap<String, Option<String>>,
     ) -> crate::Result<()> {
         use FeatureKind as K;
+        // A revolve To a planar face keeps the face's anchor, as a sketch on that face does.
+        if let K::Revolve { to_ref: Some(crate::ObjectRef(crate::construct::GeoRef::Plane { plane: plane @ PlaneRef::Face { .. } })), .. } =
+            &self.kind
+        {
+            checked_plane(plane, 0)?;
+        }
         match &self.kind {
             K::Sketch { plane, sketch } => {
                 checked_plane(plane, 0)?;
@@ -637,9 +638,21 @@ impl crate::Feature {
                     checked_plane(&support.plane, 0)?;
                 }
             }
+            K::FrameJointPlate { joints, .. } => {
+                for joint in joints {
+                    checked_plane(&joint.plane, 0)?;
+                }
+            }
+            K::Split { plane, plane_trim, .. } => {
+                checked_plane(plane, 0)?;
+                if let Some(trim) = plane_trim {
+                    for plane in &trim.planes {
+                        checked_plane(plane, 0)?;
+                    }
+                }
+            }
             K::FramePlate { plane, .. }
             | K::ConstructionPlane { plane }
-            | K::Split { plane, .. }
             | K::SplitFace { plane, .. }
             | K::Mirror { plane, .. }
             | K::SurfaceTrim { plane, .. } => checked_plane(plane, 0)?,
@@ -647,7 +660,7 @@ impl crate::Feature {
             K::ReplaceFace { target, .. } => checked_plane(target, 0)?,
             K::SurfaceExtend { up_to: Some(crate::ExtendTo::Plane(plane)), .. } => checked_plane(plane, 0)?,
             K::Thread { up_to: Some(crate::ThreadLimit::Plane(plane)), .. } => checked_plane(plane, 0)?,
-            K::ConstructionAxis { def } => {
+            K::ConstructionAxis { def, .. } => {
                 for r in def.refs() {
                     checked_geo(r, 0)?;
                 }
@@ -676,8 +689,8 @@ impl crate::Feature {
             K::Scale { about: Some(crate::ScaleAbout::Pick { at }), .. } => checked_geo(at, 0)?,
             _ => {}
         }
-        // Feature names are remapped once here; the geometry pass below handles only
-        // sketch ids and topology, so a copy whose new name is also an old key is not remapped twice.
+        // Typed feature references are remapped once here. The geometry pass handles
+        // occurrence paths, topology and sketch IDs embedded in geometry references.
         self.kind.remap_refs(ids, names);
         for n in &mut self.body_names {
             mapped_name(n, bodies);
@@ -693,6 +706,11 @@ impl crate::Feature {
         }
         self.kind.clone_expressions(parameters);
         self.kind.remap_bodies(bodies);
+        if let K::Revolve { to_ref: Some(crate::ObjectRef(crate::construct::GeoRef::Plane { plane: plane @ PlaneRef::Face { .. } })), .. } =
+            &mut self.kind
+        {
+            remap_plane(plane, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;
+        }
         match &mut self.kind {
             K::Form { definition, .. } => {
                 if let Some(pipe) = &mut definition.pipe {
@@ -777,9 +795,21 @@ impl crate::Feature {
                     remap_plane(&mut support.plane, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;
                 }
             }
+            K::FrameJointPlate { joints, .. } => {
+                for joint in joints {
+                    remap_plane(&mut joint.plane, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;
+                }
+            }
+            K::Split { plane, plane_trim, .. } => {
+                remap_plane(plane, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;
+                if let Some(trim) = plane_trim {
+                    for plane in &mut trim.planes {
+                        remap_plane(plane, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;
+                    }
+                }
+            }
             K::FramePlate { plane, .. }
             | K::ConstructionPlane { plane }
-            | K::Split { plane, .. }
             | K::SplitFace { plane, .. }
             | K::Mirror { plane, .. }
             | K::SurfaceTrim { plane, .. } => remap_plane(plane, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?,
@@ -791,7 +821,7 @@ impl crate::Feature {
             K::Thread { up_to: Some(crate::ThreadLimit::Plane(plane)), .. } => {
                 remap_plane(plane, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?
             }
-            K::ConstructionAxis { def } => {
+            K::ConstructionAxis { def, .. } => {
                 for r in def.refs_mut() {
                     remap_geo(r, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;
                 }

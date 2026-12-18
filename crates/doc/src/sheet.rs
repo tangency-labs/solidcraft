@@ -11,7 +11,7 @@
 //! keep ([`sheet_face_name`]) are read here too; no sheet names a face so now.
 
 use cad_geom::det::DetMath;
-use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
+use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, Ring};
@@ -781,6 +781,8 @@ pub struct BendInfo {
     pub radius: f64,
     pub up: bool,
     pub allowance: f64,
+    /// The bend's own K-factor, where it unfolds by another than the sheet's (#32315).
+    pub k_factor: Option<f64>,
     pub length: f64,
     /// Center line in flat coordinates, from `start` to `end`. A bend row runs along the bend with
     /// the material of the panel the bend was made on (the joint's `a` panel) on the left of its
@@ -931,6 +933,30 @@ pub fn plane_sheet_face(plane: &crate::PlaneRef) -> Option<&str> {
         | crate::PlaneRef::Flipped { base, .. } => plane_sheet_face(base),
         _ => None,
     }
+}
+
+/// Recover an obsolete sheet attachment only when its saved geometry identifies exactly one
+/// current, history-verified face. Panel numbers are not face indices and must never be used
+/// as such. Keeping the saved axes also keeps sketch coordinates unchanged.
+pub(crate) fn recover_face_plane(st: &crate::ModelState, name: &str, picked: &Plane, at: Vec3) -> Option<Plane> {
+    let (body, _) = split_sheet_face_name(name)?;
+    if !at.is_finite() || !st.surface_sheets.iter().any(|sheet| sheet.body == body) {
+        return None;
+    }
+    let mut bodies = st.bodies.iter().filter(|b| b.name == body);
+    let (Some(body), None) = (bodies.next(), bodies.next()) else { return None };
+    if body.body.is_mesh() {
+        return None;
+    }
+    let names = crate::naming::names(body);
+    let tolerance = (body.body.size() * 1e-9).max(1e-7);
+    let mut candidates = (0..body.body.face_count()).filter(|&index| {
+        names.info.get(index).is_some_and(|info| info.verified)
+            && body.body.planar_face(index).is_some_and(|face| picked.matches_oriented_face(face.origin, face.normal(), 1.0 - 1e-9, tolerance))
+            && body.body.point_lies_on_face(index, at, tolerance).ok().flatten().is_some()
+    });
+    let (Some(_), None) = (candidates.next(), candidates.next()) else { return None };
+    Plane::new(picked.origin, picked.x, picked.y)
 }
 
 /// The body and the `<panel>:<side>` of a [`sheet_face_name`].
@@ -1361,6 +1387,7 @@ mod tests {
                 radius: 2.5,
                 up: true,
                 allowance: 0.0,
+                k_factor: None,
                 length: 100.0,
                 start: Vec2::ZERO,
                 end: Vec2::new(100.0, 0.0),

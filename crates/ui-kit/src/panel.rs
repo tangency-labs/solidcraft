@@ -1622,16 +1622,16 @@ impl<'a> Window<'a> {
         });
         if let Some(shown) = &shown {
             solidcraft_ui_registry::publish_rect("dialog:window", shown.response.rect);
-            if let Some(before) = before.filter(|state| state.pivot_pos.is_some() && state.size.is_some()) {
-                // `Area::end` re-derived the response around the old centre with the new size;
-                // the card itself drew from the top-left it had, and that is the corner to keep.
-                let rect = shown.response.rect;
-                let top_left = if before.size == Some(rect.size()) { rect.min } else { before.left_top_pos() };
-                if let Some(mut state) = egui::containers::AreaState::load(ctx, self.id) {
-                    state.set_left_top_pos(top_left);
-                    let layer = shown.response.layer_id;
-                    ctx.memory_mut(|mem| mem.areas_mut().set_state(layer, state));
-                }
+            if let Some(before) = before.filter(|state| state.pivot_pos.is_some() && state.size.is_some())
+                && let Some(mut state) = egui::containers::AreaState::load(ctx, self.id)
+            {
+                // Area::begin constrained the window and snapped its corner to a pixel.
+                // Area::end kept that pivot but replaced the size. Recover the painted
+                // corner with the previous size so a resize keeps the snap (#33158).
+                let drawn = egui::containers::AreaState { size: before.size, ..state };
+                state.set_left_top_pos(drawn.left_top_pos());
+                let layer = shown.response.layer_id;
+                ctx.memory_mut(|mem| mem.areas_mut().set_state(layer, state));
             }
         }
         shown.and_then(|r| r.inner).unwrap_or((false, super::Action::None))
