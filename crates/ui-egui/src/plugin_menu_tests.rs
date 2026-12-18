@@ -4682,12 +4682,16 @@ mod native {
         let inspected = h.app.run("plugin.inspect", json!({"path":folder.to_string_lossy()})).unwrap();
         h.frames(3);
         let keys = |h: &crate::scenario::Harness| crate::operations::current(&h.app).into_iter().map(|r| r.key).collect::<Vec<_>>();
-        let age = |h: &mut crate::scenario::Harness| {
+        // The runs' times are set, not waited for: a slow machine changes nothing.
+        let asked = |h: &mut crate::scenario::Harness, at: web_time::Instant| {
             for run in &mut h.app.plugin_menu.panel_runs {
-                run.asked = run.asked.checked_sub(PANEL_RUN_SHOWN_AFTER).unwrap();
+                run.asked = at;
             }
         };
+        let recent = |h: &mut crate::scenario::Harness| asked(h, web_time::Instant::now() + std::time::Duration::from_secs(600));
+        let age = |h: &mut crate::scenario::Harness| asked(h, web_time::Instant::now().checked_sub(PANEL_RUN_SHOWN_AFTER).unwrap());
         run_panel(&mut h.app, "sample.make".into(), json!({"approval":inspected["approval"],"params":{}})).unwrap();
+        recent(&mut h);
         let (other, _reply) = solidcraft_control::ControlRequest::new("engine.execute", json!({"command":"solid.box","params":{}}));
         let others = format!("agent:held:{}", other.serial);
         let panels = format!("agent:held:{}", h.app.plugin_menu.panel_runs[0].serial);
@@ -4697,12 +4701,11 @@ mod native {
         assert_eq!(keys(&h), [panels, others], "a panel's run that waited long shows");
         h.app.control_held.pop_back();
 
-        h.app.plugin_menu.panel_runs[0].asked = web_time::Instant::now() + std::time::Duration::from_secs(600);
+        recent(&mut h);
         h.frames(1);
         assert!(h.app.agent_computing().is_some(), "the run is on its worker");
         assert!(keys(&h).is_empty(), "a quick run shows no row");
         assert!(crate::scenario::rect_of("agent:chip").is_none(), "nor the chip that stands in for one");
-        h.app.plugin_menu.panel_runs[0].asked = web_time::Instant::now();
         age(&mut h);
         assert_eq!(keys(&h), ["agent"], "a long one does");
         settle(&mut h);
