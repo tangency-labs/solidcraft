@@ -5133,17 +5133,27 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         && trial.doc.is_component_pattern(made)
     {
         copied_from.extend(seeds.iter().copied().filter(|seed| trial.doc.occurrences.iter().any(|o| o.id == *seed && after.contains(&o.component))));
-        let mut listed = Vec::with_capacity(after.len());
-        for &component in after.iter() {
-            let times = before.iter().filter(|c| **c == component).count();
-            let named = after.iter().filter(|c| **c == component).count();
-            let placed = copied_from.iter().filter(|seed| trial.doc.occurrences.iter().any(|o| o.id == **seed && o.component == component)).count();
-            listed.push(component);
-            if named == 1 && times > 1 {
-                listed.extend(std::iter::repeat_n(component, times.min(placed).saturating_sub(1)));
+        if solidcraft_doc::Document::lists_a_component_twice(before) {
+            // How many times each named component is listed: as often as before for one named once
+            // that was listed more than once (each of its placements still copied), else as named.
+            let listings = |component: u64| {
+                let times = before.iter().filter(|c| **c == component).count();
+                let named = after.iter().filter(|c| **c == component).count();
+                let placed =
+                    copied_from.iter().filter(|seed| trial.doc.occurrences.iter().any(|o| o.id == **seed && o.component == component)).count();
+                if named == 1 && times > 1 { times.min(placed).max(1) } else { named }
+            };
+            // The listings kept stay in their old order, so the copies of each keep their block
+            // (and their ids and joints) through an edit of the spacing or count; a component newly
+            // named follows them.
+            let mut listed: Vec<u64> = Vec::with_capacity(before.len().max(after.len()));
+            for &component in before.iter().chain(after.iter()) {
+                if after.contains(&component) && listed.iter().filter(|c| **c == component).count() < listings(component) {
+                    listed.push(component);
+                }
             }
+            *after = listed;
         }
-        *after = listed;
     }
     // The trial turned to the reference to see that the revolve builds. The feature keeps the
     // reference as it is stored, and its point.

@@ -11562,6 +11562,34 @@ fn a_pattern_of_a_pattern_of_a_later_placement_follows_that_placement_in_the_joi
     }
 }
 
+/// #34451: a pattern of a part's two placements picked around another part's (`[Shaft, Plate,
+/// Shaft]`), redefined with a new spacing by the parts' names (as the Pattern dialog sends an edit,
+/// each part named once), keeps its listings in their order: its copies keep their ids, and a joint
+/// on one of them stays. Before, the edit listed the part's two placements together (`[Shaft,
+/// Shaft, Plate]`), so it removed every copy, and the joints on them, and placed new ones.
+#[test]
+fn a_spacing_edit_of_a_pattern_listing_a_part_around_another_keeps_its_copies_and_joints() {
+    let (mut s, plate, component, first, second) = shaft_placed_twice_one_on_a_slider();
+    let p = json!({"occurrences": [[first], [plate], [second]], "dir1": [1, 0, 0], "count1": 2, "spacing1": 104, "name": "Shafts"});
+    let r = run(&mut s, "solid.pattern.rectangular", p);
+    let feature = r["feature"].as_u64().unwrap_or_else(|| panic!("a timeline feature: {r}"));
+    let listed = |s: &Session| match s.doc.feature(feature).map(|f| &f.kind) {
+        Some(solidcraft_doc::FeatureKind::Pattern { components, .. }) => components.clone(),
+        _ => Vec::new(),
+    };
+    let plate_component = s.doc.occurrences.iter().find(|o| o.id == plate).map(|o| o.component).expect("the plate's part");
+    assert_eq!(listed(&s), [component, plate_component, component]);
+    let copies = pattern_copies(&s.doc, feature);
+    assert_eq!(copies.len(), 3, "{r}");
+    run(&mut s, "joint.as_built", json!({"type": "rigid", "a": first, "b": copies[0], "name": "Pin"}));
+    let params = json!({"components": ["Shaft", "Plate"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 120});
+    run(&mut s, "timeline.redefine", json!({"feature": feature, "command": "solid.pattern.rectangular", "params": params}));
+    assert_eq!(listed(&s), [component, plate_component, component]);
+    assert_eq!(pattern_seeds_of(&s.doc, feature), [first, second]);
+    assert_eq!(pattern_copies(&s.doc, feature), copies, "the edit keeps the copies' ids");
+    assert!(s.doc.assembly.joints.iter().any(|j| j.name == "Pin"), "the joint on a copy stays");
+}
+
 /// #34451: a pattern of a pattern that copies two placements of one part (one grounded, one on
 /// the slider) ties each chained copy to the placement its source follows: the copies of the
 /// first placement and of its copy stay put with no degree of freedom, those of the second and its
