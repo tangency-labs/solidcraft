@@ -47,7 +47,8 @@ impl LinkedDesigns for RobotDesigns {
             && let Some(row) = selected.row
             && doc.configs.row_identity(row) != selected.identity
         {
-            return Err(format!("{shown}: configuration `{row}` was replaced; select a configuration again"));
+            let why = super::configuration_mismatch(&doc, row);
+            return Err(format!("{shown}: configuration `{row}` {why}; select a configuration again"));
         }
         let (mut part, _) = Session::opened_at_validating_with_repairs(doc, saved.as_ref(), Some(&shown), self.validation);
         if let Some(selected) = selected {

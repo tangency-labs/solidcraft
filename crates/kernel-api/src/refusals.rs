@@ -2,7 +2,23 @@
 //! words: a lip's band ([`LipRefusal`]), a repair with nothing to do ([`RepairRefusal`], with the
 //! check's failure it names, [`CheckFailure`]) and a heal that gave no answer ([`HealFailure`]).
 //! They are the interface's, so a build without a kernel has the same types and words; the
-//! adapter makes them from its kernel's own answers.
+//! adapter makes them from its kernel's own answers. A dome's refusal ([`DomeRefusal`]) and the
+//! shape asked for ([`DomeShape`]) are `cad-refusals`', re-exported here.
+
+pub use cad_refusals::{DomeRefusal, DomeShape};
+
+use crate::KernelError;
+
+/// Why an emboss on a freeform face has no slab of only the part of the face under its profiles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoCroppedSlab {
+    /// A piece of the face under the profiles reaches a pole, where the face cannot be offset.
+    Pole,
+    /// The pick is as near two sides of the body under a profile.
+    TwoSides,
+    /// No piece of the face was found under the profiles, or no slab came of those found.
+    NoPiece,
+}
 
 /// Why a band cannot be raised where it would leave no sound face beside it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -44,9 +60,15 @@ pub struct FailedTest {
     pub number: Option<u32>,
     /// The kinds of entity it failed on (`SmVertex`), each once, when the check names them.
     pub owners: Vec<String>,
+    /// The edges it failed on, each once, in the order the check first reported them, by the
+    /// index of the edge in the checked body's edge arena (`EdgeId::index`): the check's `[edge N]`.
+    pub edges: Vec<u32>,
     /// How many times it failed.
     pub times: usize,
 }
+
+/// The edges a failed test's line names before it says how many more.
+const EDGES_SHOWN: usize = 8;
 
 impl std::fmt::Display for CheckFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -54,7 +76,18 @@ impl std::fmt::Display for CheckFailure {
         write!(f, "{} failed test{s}: ", self.failures)?;
         for (i, t) in self.tests.iter().enumerate() {
             let sep = if i == 0 { "" } else { "; " };
-            if t.times > 1 { write!(f, "{sep}{} (×{})", t.name, t.times)? } else { write!(f, "{sep}{}", t.name)? }
+            if t.times > 1 {
+                write!(f, "{sep}{} (×{})", t.name, t.times)?
+            } else {
+                write!(f, "{sep}{}", t.name)?
+            }
+            if !t.edges.is_empty() {
+                let shown: Vec<String> = t.edges.iter().take(EDGES_SHOWN).map(u32::to_string).collect();
+                write!(f, " on edge{} {}", if t.edges.len() == 1 { "" } else { "s" }, shown.join(", "))?;
+                if t.edges.len() > EDGES_SHOWN {
+                    write!(f, " and {} more", t.edges.len() - EDGES_SHOWN)?;
+                }
+            }
         }
         Ok(())
     }
@@ -115,8 +148,14 @@ mod tests {
         CheckFailure {
             failures: 3,
             tests: vec![
-                FailedTest { name: "SmEdge::Test #7 Bad Edge Length".into(), number: Some(7), owners: vec!["SmEdge".into()], times: 2 },
-                FailedTest { name: "SmLoop::Test #2 Bad Loop Orient".into(), number: Some(2), owners: Vec::new(), times: 1 },
+                FailedTest {
+                    name: "SmEdge::Test #7 Bad Edge Length".into(),
+                    number: Some(7),
+                    owners: vec!["SmEdge".into()],
+                    edges: Vec::new(),
+                    times: 2,
+                },
+                FailedTest { name: "SmLoop::Test #2 Bad Loop Orient".into(), number: Some(2), owners: Vec::new(), edges: Vec::new(), times: 1 },
             ],
         }
     }
@@ -149,6 +188,88 @@ mod tests {
         ];
         for (said, text) in words {
             assert_eq!(said, text);
+        }
+    }
+}
+
+/// What SMLib's check of a body found (the adapter's `failing_check`): it passed,
+/// it failed, or it did not run on the body at all. A check that did not run says nothing for
+/// or against the body: a step that keeps a result only once its check passes takes
+/// [`Checked::NotChecked`] as not verified ([`Checked::gate`]), and what reports the check says
+/// "not checked" (or "not applicable"), never "valid".
+#[derive(Clone, Debug, PartialEq)]
+pub enum Checked {
+    /// The check ran and passed.
+    Passed,
+    /// The check ran and failed: what it found.
+    Failed(CheckFailure),
+    /// The check did not run on the body: why.
+    NotChecked(NotChecked),
+}
+
+/// Why SMLib's check did not run on a body ([`Checked::NotChecked`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum NotChecked {
+    /// A mesh body: SMLib's check is of a B-rep, and does not apply.
+    Mesh,
+    /// SMLib refuses the body outright (the adapter's `Body::smlib_refusal`): why, as it words it. The body
+    /// may still be a valid solidcore body that SMLib cannot take.
+    Refused(String),
+}
+
+impl std::fmt::Display for NotChecked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NotChecked::Mesh => write!(f, "not applicable: a mesh body has no B-rep for SMLib's check"),
+            NotChecked::Refused(why) => write!(f, "not checked: SMLib refuses the body ({why})"),
+        }
+    }
+}
+
+impl std::fmt::Display for Checked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Checked::Passed => write!(f, "SMLib's check passes it"),
+            Checked::Failed(failure) => write!(f, "SMLib's check fails it: {failure}"),
+            Checked::NotChecked(why) => write!(f, "{why}"),
+        }
+    }
+}
+
+impl Checked {
+    /// The check's failure, when it ran and failed.
+    pub fn failure(&self) -> Option<&CheckFailure> {
+        match self {
+            Checked::Failed(failure) => Some(failure),
+            Checked::Passed | Checked::NotChecked(_) => None,
+        }
+    }
+
+    /// [`Checked::failure`], taken.
+    pub fn into_failure(self) -> Option<CheckFailure> {
+        match self {
+            Checked::Failed(failure) => Some(failure),
+            Checked::Passed | Checked::NotChecked(_) => None,
+        }
+    }
+
+    /// Whether the check ran and passed. A check that did not run did not pass.
+    pub fn passed(&self) -> bool {
+        matches!(self, Checked::Passed)
+    }
+
+    /// The check as a step that keeps a result only once it passes reads it: `None` when it
+    /// passed, the failure when it failed, and the error why when it did not run on a B-rep
+    /// (SMLib refuses the body), so the step does not take an unchecked result as verified. A
+    /// mesh body reads as it always has, `None`: SMLib's check does not apply to it.
+    ///
+    /// # Errors
+    /// SMLib refuses the body, so its check did not run.
+    pub fn gate(self) -> Result<Option<CheckFailure>, KernelError> {
+        match self {
+            Checked::Passed | Checked::NotChecked(NotChecked::Mesh) => Ok(None),
+            Checked::Failed(failure) => Ok(Some(failure)),
+            Checked::NotChecked(why @ NotChecked::Refused(_)) => Err(KernelError::Failed(format!("SMLib's check did not run: {why}"))),
         }
     }
 }

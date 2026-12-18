@@ -1,6 +1,30 @@
 use super::*;
 use crate::{scenario::Harness, ui_kit::LayoutMode};
 
+use crate::ui_kit::toast::{
+    self, Action as ToastKind, Lead as ToastLead, action_spots as toast_action_spots, action_spots_trailing as toast_action_spots_trailing,
+    countdown_arc,
+};
+
+fn paint_toast(ui: &egui::Ui, free: Rect, text: String, error: bool, computing: bool) -> Option<Rect> {
+    let lead = if computing { ToastLead::Spinner } else { ToastLead::Dot(error) };
+    paint_toast_with(ui, free, text, lead, &[]).map(|(rect, _, _)| rect)
+}
+
+fn paint_toast_with(
+    ui: &egui::Ui,
+    free: Rect,
+    text: String,
+    lead: ToastLead,
+    actions: &[(&str, ToastKind)],
+) -> Option<(Rect, Option<usize>, Vec<Rect>)> {
+    let place = match ToastPlace::current(ui.ctx()) {
+        ToastPlace::Corner => toast::Place::Corner,
+        ToastPlace::Centre => toast::Place::Centre,
+    };
+    toast::show(ui, free, place, text, lead, actions, Default::default()).map(|shown| (shown.rect, shown.clicked, shown.buttons))
+}
+
 fn any_popup_open(ctx: &egui::Context) -> bool {
     egui::Popup::is_any_open(ctx) || crate::ui_kit::Menu::any_open(ctx)
 }
@@ -54,8 +78,9 @@ fn thickness_details_edit_each_limit_in_mm() {
     h.app.run("inspect.thickness", json!({"min":2})).unwrap();
     let effect = h.app.session.status_items().remove(0);
     let details = crate::viewport_details::description(&h.app, &effect);
-    assert_eq!(details.settings.len(), 3);
-    assert_eq!(details.key.len(), 3);
+    assert_eq!(details.settings.len(), 6);
+    assert_eq!(details.key.len(), 4);
+    assert!(details.key[0].pattern, "below-min legend row is hatched");
     // Without a thickest wall the card shows where the colours end: twice the thinnest.
     assert!(matches!(details.settings[1].value, V::Check(false)));
     assert!(matches!(details.settings[2].value, V::Length { value, .. } if value == 4.0));
@@ -65,16 +90,37 @@ fn thickness_details_edit_each_limit_in_mm() {
     let params = crate::viewport_details::edit_params(&h.app, &effect, "max", &inch).unwrap();
     assert_eq!(params, json!({"min": "2 mm", "max": "25.4 mm"}));
     h.app.run(&effect.command, params).unwrap();
-    assert_eq!(h.app.session.analysis, Some(solidcraft_engine::SurfaceAnalysis::Thickness { min: 2.0, max: Some(25.4) }));
+    assert_eq!(
+        h.app.session.analysis,
+        Some(solidcraft_engine::SurfaceAnalysis::Thickness {
+            min: 2.0,
+            max: Some(25.4),
+            method: solidcraft_engine::ThicknessMethod::Ray,
+            focus: false,
+            edge_margin: 0.0,
+        })
+    );
     let effect = h.app.session.status_items().remove(0);
+    let with_max = crate::viewport_details::description(&h.app, &effect);
+    assert_eq!(with_max.key.len(), 5, "above-max hatched row appears when max is set");
+    assert!(with_max.key[4].pattern, "above-max legend row is hatched");
     let params = crate::viewport_details::edit_params(&h.app, &effect, "min", &V::Length { value: 1.5, units: "mm".into(), decimals: 2 }).unwrap();
     assert_eq!(params, json!({"min": "1.5 mm", "max": "25.4 mm"}));
     // Unchecking the limit takes the thickest wall away and keeps the thinnest.
-    assert!(matches!(crate::viewport_details::description(&h.app, &effect).settings[1].value, V::Check(true)));
+    assert!(matches!(with_max.settings[1].value, V::Check(true)));
     let params = crate::viewport_details::edit_params(&h.app, &effect, "limit", &V::Check(false)).unwrap();
     assert_eq!(params, json!({"min": "2 mm"}));
     h.app.run(&effect.command, params).unwrap();
-    assert_eq!(h.app.session.analysis, Some(solidcraft_engine::SurfaceAnalysis::Thickness { min: 2.0, max: None }));
+    assert_eq!(
+        h.app.session.analysis,
+        Some(solidcraft_engine::SurfaceAnalysis::Thickness {
+            min: 2.0,
+            max: None,
+            method: solidcraft_engine::ThicknessMethod::Ray,
+            focus: false,
+            edge_margin: 0.0,
+        })
+    );
 }
 
 #[test]
@@ -2348,7 +2394,7 @@ fn analysis_status_escape_owner_survives_egui_layout_repasses() {
         // One tap, like ui.key, rather than a held Escape that makes the next press a repeat.
         let mut escape = crate::test_support::key(egui::Key::Escape);
         escape.push(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: false, repeat: false, modifiers: Default::default() });
-        let _output = h.ctx.run_ui(
+        let mut output = h.ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(h.ctx.content_rect()),
                 time: Some(h.ctx.input(|input| input.time) + 1.0 / 60.0),
@@ -2365,6 +2411,7 @@ fn analysis_status_escape_owner_survives_egui_layout_repasses() {
                 }
             },
         );
+        output.textures_delta.clear();
         assert!(passes >= 2, "the frame must actually repeat its layout");
         assert_eq!(h.app.session.status_items(), before, "{owner} owns one Escape over every pass");
         assert!(!h.app.prefs_window.shell.open && h.app.dialog.is_none() && h.app.tool.is_none() && !h.app.ui.palette_open);
@@ -2487,7 +2534,7 @@ fn analysis_escape_relayout_frame(h: &mut Harness, mut first_pass: impl FnMut(&c
     let mut tap = crate::test_support::key(egui::Key::Escape);
     tap.push(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: false, repeat: false, modifiers: Default::default() });
     let mut passes = 0;
-    let _output = ctx.run_ui(
+    let mut output = ctx.run_ui(
         egui::RawInput {
             screen_rect: Some(ctx.content_rect()),
             time: Some(ctx.input(|input| input.time) + 1.0 / 60.0),
@@ -2505,6 +2552,7 @@ fn analysis_escape_relayout_frame(h: &mut Harness, mut first_pass: impl FnMut(&c
             }
         },
     );
+    output.textures_delta.clear();
     assert!(passes >= 2, "the policy transition must actually cross a layout re-pass");
 }
 
@@ -3709,4 +3757,71 @@ fn a_curve_picked_from_another_sketch_stays_lit() {
     assert!(paint(&h).shapes.iter().any(|s| lit(&s.shape, sel, middle)), "the picked curve is lit");
     h.app.tool.as_mut().unwrap().picks.push("|".into());
     assert!(paint(&h).shapes.iter().any(|s| lit(&s.shape, sel, middle)), "and stays lit after the right-click");
+}
+
+#[test]
+fn notices_stack_status_above_safe_graphics_in_both_placements() {
+    for place in [ToastPlace::Corner, ToastPlace::Centre] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.toast_place = place;
+        h.app.safe_graphics = true;
+        h.frames(3);
+        let alone = crate::scenario::rect_of("toast:safe_graphics").unwrap();
+        h.app.set_status("Opened", false);
+        h.frames(2);
+        let bottom = crate::scenario::rect_of("toast:safe_graphics").unwrap();
+        let top = crate::scenario::rect_of("toast").unwrap();
+        assert_eq!(alone, bottom);
+        assert!((bottom.top() - top.bottom() - Tokens::get().space_8).abs() < 0.01);
+        let alignment = match place {
+            ToastPlace::Corner => bottom.right() - top.right(),
+            ToastPlace::Centre => bottom.center().x - top.center().x,
+        };
+        assert!(alignment.abs() < 0.01);
+    }
+}
+
+#[test]
+fn viewport_overlay_describes_the_anchored_status_fixture_and_render_message() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.viewport_analysis_status = true;
+    h.app.run("inspect.zebra", json!({"stripes":14.5})).unwrap();
+    crate::viewport_status_fixture::control(&mut h.app, &json!({"preset":"row"})).unwrap();
+    h.app.viewport.gpu_preparing = true;
+    let reply = h.call("ui.describe", json!({"module":"viewport_overlay"}));
+    let module = &reply["result"]["modules"][0];
+    assert_eq!(module["role"], "viewport_overlay");
+    let children = module["root"]["kind"]["group"]["children"].as_array().unwrap();
+    let zebra = children.iter().find(|n| n["id"].as_str().unwrap().starts_with("viewport_overlay/status/")).unwrap();
+    assert_eq!(zebra["kind"]["status_item"]["value"]["msg"]["id"], "ui.viewport_status_stripes");
+    assert_eq!(zebra["hints"]["anchor"], json!({"viewport":"top_centre"}));
+    let statuses: Vec<_> = children.iter().filter(|n| n["id"].as_str().unwrap().starts_with("viewport_overlay/fixture/")).collect();
+    assert_eq!(statuses.len(), 2);
+    assert_eq!(statuses[0]["id"], "viewport_overlay/fixture/zebra");
+    assert_eq!(statuses[1]["kind"]["status_item"]["value"]["user"], "Z 20 mm");
+    assert!(statuses.iter().all(|n| n["hints"]["anchor"] == json!({"viewport":"top_centre"})));
+    let preparing = children.iter().find(|n| n["id"] == "viewport_overlay/preparing").unwrap();
+    assert_eq!(preparing["kind"]["text"]["text"]["msg"]["id"], "starting.view");
+    assert_eq!(preparing["hints"]["anchor"], json!({"viewport":"centre"}));
+}
+
+/// #7961: an edge's highlight looked up the normals beside it with one pass over every vertex of
+/// the body's mesh per edge (a thread's edge of 296 pieces held a hover 7.6 s). With the mesh's
+/// lookup kept ([`edge_normals_of`]), every edge of a box costs no further pass, and each gets
+/// the normals the one-edge lookup finds, bit for bit.
+#[test]
+fn a_kept_lookup_lights_every_edge_of_a_mesh_from_one_pass() {
+    let mut s = solidcraft_engine_app::session();
+    s.execute("solid.box", &serde_json::json!({"length": 40, "width": 20, "height": 10})).unwrap();
+    let m = s.world_state().unwrap().bodies[0].mesh();
+    assert!(m.edges.len() >= 12, "a box's edges");
+    let fresh: Vec<_> = m.edges.iter().map(|e| edge_normal_lookup(&m, [e.as_slice()])(e)).collect();
+    MESH_PASSES.with(|c| c.set(0));
+    edge_normals_of(&m);
+    edge_normals_of(&m);
+    let kept: Vec<_> = m.edges.iter().map(|e| edge_normals(&m, e)).collect();
+    assert_eq!(MESH_PASSES.with(std::cell::Cell::get), 1, "one pass for every edge");
+    assert_eq!(kept, fresh, "the same normals as the one-edge lookup");
 }

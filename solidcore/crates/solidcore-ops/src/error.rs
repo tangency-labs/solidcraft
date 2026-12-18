@@ -46,6 +46,20 @@ pub enum Error {
         /// What was wrong with it.
         reason: &'static str,
     },
+    /// Mesh reduction could not classify a source triangle's orientation.
+    MeshReductionTriangleUncertain {
+        /// Zero-based input triangle index.
+        triangle: usize,
+        /// The three input vertex indices.
+        vertices: [u32; 3],
+    },
+    /// A zero-area triangle is needed to avoid creating a boundary edge.
+    MeshReductionBoundarySeal {
+        /// Zero-based input triangle index.
+        triangle: usize,
+        /// The three input vertex indices.
+        vertices: [u32; 3],
+    },
     /// An argument refused before the kernel saw it: not finite, out of range, or an index
     /// past its list.
     Argument,
@@ -73,11 +87,10 @@ pub enum Error {
     /// that leaves none is [`Error::WallLeavesNoRoom`].
     NoRoom,
     /// A shell's inward wall for which the kernel's room test shows no cavity, with its sizes
-    /// (solidcraft#27213): the wall; how far in from the faces it is offset from a point of the
-    /// body had to be shown to be (more than this: the wall and half the thinnest cavity kept,
-    /// five times the body's tolerance, so a cavity ten tolerances across); the deepest point the
-    /// test's search reached (by its closest-point solves, not a proof; `None` where it reached
-    /// none); and whether it reached one that deep but could not prove its distance. Its
+    /// (solidcraft#27213): the wall and the required depth from the offset faces. The depth is
+    /// the wall plus half the body's zone tolerance for a closed shell, or five times the
+    /// tolerance for an open shell. The error also gives the search's deepest point (`None`
+    /// if it reached none) and whether a point deep enough was found without a certificate. Its
     /// [`Error::name`] is [`Error::NoRoom`]'s: the same refusal, with sizes.
     WallLeavesNoRoom {
         /// The wall asked for (positive).
@@ -143,6 +156,16 @@ pub enum Error {
     /// The kernel cannot build this exactly yet (a variable radius that is zero inside its
     /// edge): what it cannot.
     Unsupported(&'static str),
+    /// A plate's section by a plane whose curves do not join into closed loops (Tab and Slot's
+    /// tab plate read across a slot plate's face, `solidcore::error::OPEN_SECTION`):
+    /// the point in model space where the loop stays open, and the joint it was read for, by
+    /// index into the joints given, where the call names joints.
+    SectionOpen {
+        /// Where the section's loop stays open.
+        at: [f64; 3],
+        /// The joint whose plates were read, when known.
+        joint: Option<usize>,
+    },
     /// A blend's edges meet at a vertex of a kind no blend corner builds yet: the kernel's
     /// reason and the vertex's point, where its session notes them.
     CornerUnsupported {
@@ -450,11 +473,30 @@ pub enum Error {
         /// How many nearest points the wider solve found.
         found: usize,
     },
+    /// A revolution whose axis is square to the profile's plane (the kernel's
+    /// `PrimitiveFailure::AxisNormalToProfile`): the turn keeps the profile in its plane and
+    /// encloses no volume, so no solid can be made of it, whatever the angle. Change the axis or
+    /// the profile (#31048). Status `SM_ERR`.
+    AxisNormalToProfile,
+    /// A loft between sections that have different numbers of loops (the kernel's
+    /// `PrimitiveFailure::SectionLayersDiffer`): a section with a hole cannot be skinned to one
+    /// without (#31048). Status `SM_ERR`.
+    SectionLayersDiffer {
+        /// The first section's loops.
+        first: usize,
+        /// The section whose count differs.
+        this: usize,
+    },
     /// A Boolean whose intersection loop is left open across the cut: the curves where the
     /// operands' boundaries meet do not close, and the faces flooded across the gap cannot take
     /// one class (`docs/booleans.md` §8). The operation refuses rather than return a body
     /// that keeps or drops a face set wholesale. Status `SM_ERR`.
     LoopLeftOpen(OpenLoop),
+    /// A Boolean of two manifold solids kept faces that bound no material: every region of
+    /// the result is void, so its volume is 0 though faces are left (the kernel's
+    /// `BooleanFailure::ResultBoundsNoMaterial`, `solid_result_holds`, solidcraft#31708).
+    /// Status `SM_ERR`.
+    ResultBoundsNoMaterial,
     /// A record the conversion cannot carry to the kernel, and why.
     Record(String),
     /// The kernel panicked; the session caught it: the call, then the panic's message.
@@ -658,6 +700,8 @@ impl Error {
         match self {
             Error::Status(..) => "Status",
             Error::Refused { .. } => "Refused",
+            Error::MeshReductionTriangleUncertain { .. } => "MeshReductionTriangleUncertain",
+            Error::MeshReductionBoundarySeal { .. } => "MeshReductionBoundarySeal",
             Error::Argument => "Argument",
             Error::Mesh(..) => "Mesh",
             Error::Empty => "Empty",
@@ -671,6 +715,7 @@ impl Error {
             Error::BlendNotCertified { .. } => "BlendNotCertified",
             Error::WallFolds { .. } => "WallFolds",
             Error::Unsupported(..) => "Unsupported",
+            Error::SectionOpen { .. } => "SectionOpen",
             Error::CornerUnsupported { .. } => "CornerUnsupported",
             Error::FaceClosesToPoint { .. } => "FaceClosesToPoint",
             Error::TurnRefused { .. } => "TurnRefused",
@@ -713,7 +758,10 @@ impl Error {
             Error::Reentered => "Reentered",
             Error::ChangedMeanwhile => "ChangedMeanwhile",
             Error::NotOneFoot { .. } => "NotOneFoot",
+            Error::AxisNormalToProfile => "AxisNormalToProfile",
+            Error::SectionLayersDiffer { .. } => "SectionLayersDiffer",
             Error::LoopLeftOpen(..) => "LoopLeftOpen",
+            Error::ResultBoundsNoMaterial => "ResultBoundsNoMaterial",
             Error::Record(..) => "Record",
             Error::Internal(..) => "Internal",
             Error::Unported(..) => "Unported",
@@ -781,6 +829,7 @@ impl Error {
             // a missed intersection, a caught panic, and a failure the kernel marks as its own
             // fault whatever its kind
             Error::EmptyRefuted { .. }
+            | Error::ResultBoundsNoMaterial
             | Error::Internal(..)
             | Error::Invariant { defect: true, .. } => Some(Remedy::Report),
             Error::OutOfFuel { .. } => Some(Remedy::MoreFuel),
@@ -788,6 +837,7 @@ impl Error {
             // what this kernel does not build: its own words say so
             Error::WallsTouch
             | Error::Unsupported(..)
+            | Error::SectionOpen { .. }
             | Error::CornerUnsupported { .. }
             | Error::Dome(DomeRefusal::ReverseNotSupported)
             | Error::TurnRefused { room: false, .. }
@@ -867,6 +917,10 @@ impl Error {
                 OffsetRefusal::PastSide { largest } => {
                     resize(*largest, Distance, Bound::AtMost, true, None)
                 }
+                // the crossing bosses' insets meet at every wall under `below`, never at it
+                OffsetRefusal::BossInsetsPart { below, .. } => {
+                    resize(*below, Wall, Bound::AtMost, false, None)
+                }
                 // a thread land first closes inside `limit`: a magnitude below its lower end keeps
                 // every land open (the refusal's own advice)
                 OffsetRefusal::SectionOrderLost { limit: [lo, _], .. } => {
@@ -907,6 +961,8 @@ impl Error {
             | Error::Profile(..)
             | Error::Declined { .. }
             | Error::Degenerate
+            | Error::MeshReductionTriangleUncertain { .. }
+            | Error::MeshReductionBoundarySeal { .. }
             | Error::UnsureRegion { .. }
             | Error::PathUndecided { .. }
             | Error::PathGap { .. }
@@ -925,6 +981,8 @@ impl Error {
             | Error::Reentered
             | Error::ChangedMeanwhile
             | Error::NotOneFoot { .. }
+            | Error::AxisNormalToProfile
+            | Error::SectionLayersDiffer { .. }
             | Error::LoopLeftOpen(..)
             | Error::LawCornerWhereItCloses { .. }
             | Error::Record(..)
@@ -999,6 +1057,15 @@ pub enum OffsetRefusal {
         /// The largest wall that fits.
         largest: f64,
     },
+    /// An inward shell's wall at which the insets of two bosses whose sides cross miss each
+    /// other (solidcraft#18284): where the sides cross there is no edge of the offset left.
+    /// Every wall thinner than `below` keeps the insets crossing; `below` itself does not.
+    BossInsetsPart {
+        /// The wall asked for.
+        distance: f64,
+        /// The wall must be thinner than this.
+        below: f64,
+    },
     /// Loops of the face's offset cross in a way the offset does not resolve: how.
     LoopsCross {
         /// How they cross.
@@ -1028,7 +1095,9 @@ pub enum OffsetRefusal {
     FacesApart,
     /// In a local operation, the face moves past where the curved face beside it ends (a
     /// sphere's cap moved past the sphere's top): no extension of that face meets it there.
-    /// `largest` is how far the face could move and still meet it.
+    /// `largest` is how far the face could move and still meet it. Also a flat face moved past
+    /// where two curved faces beside it no longer cross in it (a cone's top raised past the end of
+    /// a notch in its rim).
     PastSide {
         /// How far the face could move and still meet the face beside it.
         largest: f64,
@@ -1165,12 +1234,21 @@ impl std::fmt::Display for OffsetRefusal {
             }
             OffsetRefusal::Collapses { distance, radius } => write!(
                 f,
-                "its offset by {distance} collapses (a radius of curvature {radius})"
+                "its offset by {} collapses (a radius of curvature {})",
+                Length(*distance),
+                Length(*radius)
             ),
             OffsetRefusal::WallsMeetAcross { largest, .. } => write!(
                 f,
                 "the wall reaches half the width between two opposite faces of a boss; the \
-                 largest wall that fits is {largest}"
+                 largest wall that fits is {}",
+                Length(*largest)
+            ),
+            OffsetRefusal::BossInsetsPart { below, .. } => write!(
+                f,
+                "the wall parts the insets of two bosses whose sides cross, so there is no \
+                 offset where the sides meet; a wall must be thinner than {}",
+                Length(*below)
             ),
             OffsetRefusal::LoopsCross { crossing } => write!(
                 f,
@@ -1491,6 +1569,9 @@ pub enum RoomReason {
     /// No geometry was found for a corner where the rounds meet at this size (the fillet
     /// executive's "Unable to Compute Geometry"); a smaller size may build.
     CornerNotBuilt,
+    /// The round's end misses the edge it should end on: a contact line runs past where its
+    /// face meets the face the round ends on (an opening cut beside the round's end).
+    EndOverflowsSideEdge,
 }
 
 /// What the largest size that builds a refused blend ([`Error::TooLarge`]) sizes.
@@ -1508,6 +1589,11 @@ pub enum FitKind {
     Leg,
     /// A bead's sagitta: how far the middle of its arc stands off the chord (`solidcore_ops::bead`).
     Sagitta,
+    /// The sagitta of the first half of a bead's face of two halves, at the first leg's toe
+    /// (`solidcore_ops::bead::BeadFace`).
+    SagittaFirstHalf,
+    /// The sagitta of the second half of a bead's face of two halves, at the second leg's toe.
+    SagittaSecondHalf,
 }
 
 impl RoomReason {
@@ -1540,6 +1626,9 @@ impl RoomReason {
             }
             RoomReason::CornerNotBuilt => {
                 "no corner where its rounds meet could be built at this size"
+            }
+            RoomReason::EndOverflowsSideEdge => {
+                "the round runs past the edge where it should end, into an opening beside its end"
             }
         }
     }
@@ -1576,6 +1665,8 @@ impl FitKind {
             FitKind::Chord => "chord width",
             FitKind::Leg => "leg",
             FitKind::Sagitta => "sagitta",
+            FitKind::SagittaFirstHalf => "first half's sagitta",
+            FitKind::SagittaSecondHalf => "second half's sagitta",
         }
     }
 
@@ -1589,6 +1680,8 @@ impl FitKind {
             FitKind::Chord => FitMeasure::Chord,
             FitKind::Leg => FitMeasure::Leg,
             FitKind::Sagitta => FitMeasure::Sagitta,
+            FitKind::SagittaFirstHalf => FitMeasure::SagittaFirstHalf,
+            FitKind::SagittaSecondHalf => FitMeasure::SagittaSecondHalf,
         }
     }
 }
@@ -1605,6 +1698,14 @@ impl std::fmt::Display for Error {
             Error::Datum(refusal) => write!(f, "{refusal}"),
             Error::Develop(refusal) => write!(f, "{refusal}"),
             Error::Refused { operation, reason } => write!(f, "{operation}: {reason}"),
+            Error::MeshReductionTriangleUncertain { triangle, vertices } => write!(
+                f,
+                "mesh.reduce: numerically uncertain triangle at input index {triangle} (zero-based), vertices {vertices:?}"
+            ),
+            Error::MeshReductionBoundarySeal { triangle, vertices } => write!(
+                f,
+                "mesh.reduce: removing zero-area triangles would expose a boundary edge at input index {triangle} (zero-based), vertices {vertices:?}"
+            ),
             Error::Argument => write!(f, "invalid argument"),
             Error::Empty => write!(f, "the result is empty"),
             Error::EmptyRefuted { at: [x, y, z] } => write!(
@@ -1659,12 +1760,24 @@ impl std::fmt::Display for Error {
                 kind,
                 builds: true,
                 ..
-            } => {
-                write!(f, "too large: it builds at a {kind:?} of {size}")
-            }
-            Error::TooLarge { size, kind, .. } if *size > 0.0 => {
-                write!(f, "too large: the largest {kind:?} that fits is {size}")
-            }
+            } => match kind {
+                FitKind::SagittaFirstHalf | FitKind::SagittaSecondHalf => {
+                    write!(f, "too large: it builds at a {} of {size}", kind.word())
+                }
+                _ => write!(f, "too large: it builds at a {kind:?} of {size}"),
+            },
+            // a half's sagitta in words, naming the half; the other kinds as they always read
+            Error::TooLarge { size, kind, .. } if *size > 0.0 => match kind {
+                FitKind::SagittaFirstHalf | FitKind::SagittaSecondHalf => {
+                    write!(f, "too large: the largest {} that fits is {size}", kind.word())
+                }
+                _ => write!(f, "too large: the largest {kind:?} that fits is {size}"),
+            },
+            // a half with no size named still names the half
+            Error::TooLarge {
+                kind: kind @ (FitKind::SagittaFirstHalf | FitKind::SagittaSecondHalf),
+                ..
+            } => write!(f, "too large: the {}", kind.word()),
             Error::TooLarge { .. } => write!(f, "too large"),
             Error::BlendNotCertified { halvings, stations } => write!(
                 f,
@@ -1820,15 +1933,31 @@ impl std::fmt::Display for Error {
             Error::LoopLeftOpen(_) => f.write_str(
                 solidcore::error::boolean::BooleanFailure::LOOP_LEFT_OPEN,
             ),
+            Error::ResultBoundsNoMaterial => f.write_str(
+                solidcore::error::boolean::BooleanFailure::RESULT_BOUNDS_NO_MATERIAL,
+            ),
             Error::NotOneFoot { found } => write!(
                 f,
                 "a classification found {found} nearest points on the face's surface, where one is needed"
+            ),
+            Error::AxisNormalToProfile => f.write_str(
+                "the revolution axis is square to the profile's plane, so the turn keeps \
+                 the profile in that plane and encloses no volume",
+            ),
+            Error::SectionLayersDiffer { first, this } => write!(
+                f,
+                "the sections have different numbers of loops: {first} in the first, {this} in this one"
             ),
             Error::Record(w) => write!(f, "record: {w}"),
             Error::Internal(e) => write!(f, "solidcore failed internally in {e}"),
             Error::Unsupported(what) | Error::Unported(what) => {
                 write!(f, "not supported yet: {what}")
             }
+            Error::SectionOpen { at: [x, y, z], .. } => write!(
+                f,
+                "not supported yet: {} near ({x:.2}, {y:.2}, {z:.2})",
+                solidcore::error::OPEN_SECTION
+            ),
             Error::EdgeNotBlendable { edge, reason } => {
                 write!(f, "edge {edge} has no blend ({reason:?})")
             }
@@ -1927,16 +2056,33 @@ pub fn status(e: SolidError) -> Error {
     crate::session::noted_as(kind.code(), operation, class, typed(e))
 }
 
+/// Where the section `e` refuses stays open: `Some` only for
+/// the kernel's `IntersectFailure::SectionNotClosed` sited at a point.
+fn open_section_at(e: &SolidError) -> Option<[f64; 3]> {
+    let f = e.failure()?;
+    match f.reason {
+        solidcore::error::Reason::Intersect(
+            solidcore::error::intersect::IntersectFailure::SectionNotClosed,
+        ) => f.site.at.map(|p| [p.x, p.y, p.z]),
+        _ => None,
+    }
+}
+
 /// [`status`]'s typing of the kernel error `e`.
 #[allow(deprecated)] // a kernel failure ops has no type for passes on as its status
 fn typed(e: SolidError) -> Error {
     use solidcore::error::boolean::BooleanFailure;
     use solidcore::error::intersect::IntersectFailure;
     use solidcore::error::mass::MassFailure;
+    use solidcore::error::primitive::PrimitiveFailure;
     use solidcore::error::{SM_ERR, SM_ERR_NOT_CONVERGING};
     if let Some(d) = e.datum_failure() {
         use crate::datum::DatumRefusalExt as _;
         return Error::Datum(crate::datum::DatumRefusal::of_kernel(d));
+    }
+    // a plate section left open, with the point where it stays open (#25109)
+    if let Some(at) = open_section_at(&e) {
+        return Error::SectionOpen { at, joint: None };
     }
     if let Some(d) = e.develop_failure() {
         return Error::Develop(crate::develop::DevelopRefusal {
@@ -1946,6 +2092,12 @@ fn typed(e: SolidError) -> Error {
     }
     match e {
         SolidError::InvalidInput { operation, reason } => Error::Refused { operation, reason },
+        SolidError::MeshReductionTriangleUncertain { triangle, vertices } => {
+            Error::MeshReductionTriangleUncertain { triangle, vertices }
+        }
+        SolidError::MeshReductionBoundarySeal { triangle, vertices } => {
+            Error::MeshReductionBoundarySeal { triangle, vertices }
+        }
         e @ SolidError::MeshTopology { .. } => Error::Mesh(e.to_string().into()),
         SolidError::NotConverged { .. } => Error::Status(SM_ERR_NOT_CONVERGING),
         SolidError::NotFound { .. } => Error::Status(SM_ERR),
@@ -1978,6 +2130,33 @@ fn typed(e: SolidError) -> Error {
             Error::Refused {
                 operation: e.operation(),
                 reason: MassFailure::MESH_VOLUME_SIGN_UNCERTAIN_REASON,
+            }
+        }
+        // a Boolean of two solids that kept faces bounding no material (#31708)
+        e if matches!(
+            e.boolean_failure(),
+            Some(BooleanFailure::ResultBoundsNoMaterial)
+        ) =>
+        {
+            Error::ResultBoundsNoMaterial
+        }
+        // a Boolean whose result face's loops touch within the tolerance (#33627)
+        e if matches!(e.boolean_failure(), Some(BooleanFailure::FaceLoopsTouch)) => {
+            Error::Refused {
+                operation: e.operation(),
+                reason: BooleanFailure::FACE_LOOPS_TOUCH,
+            }
+        }
+        // a Boolean along an edge of a screw-swept wall longer than half a turn, which the merge
+        // was measured to classify wrong (`screw_edge_run`)
+        e if matches!(
+            e.boolean_failure(),
+            Some(BooleanFailure::ScrewWallEdgeRun { .. })
+        ) =>
+        {
+            Error::Refused {
+                operation: e.operation(),
+                reason: BooleanFailure::SCREW_WALL_EDGE_RUN,
             }
         }
         // a Boolean whose intersection loop is left open across the cut, by its type
@@ -2017,6 +2196,23 @@ fn typed(e: SolidError) -> Error {
                 unreachable!("matched above")
             };
             Error::NotOneFoot { found: *found }
+        }
+        // a turn about an axis square to the profile, and a loft between sections with different
+        // numbers of loops: the kernel names them, so they are not a bare status (#31048)
+        e if matches!(
+            e.primitive_failure(),
+            Some(
+                PrimitiveFailure::AxisNormalToProfile
+                    | PrimitiveFailure::SectionLayersDiffer { .. }
+            )
+        ) =>
+        {
+            match e.primitive_failure() {
+                Some(&PrimitiveFailure::SectionLayersDiffer { first, this }) => {
+                    Error::SectionLayersDiffer { first, this }
+                }
+                _ => Error::AxisNormalToProfile,
+            }
         }
         // the kernel's statuses (Upstream, Failed, the refusals the families map further), and any
         // kind the kernel adds by the status it stands for
@@ -2127,6 +2323,51 @@ pub fn is_axis_inside_face(e: &SolidError) -> bool {
     )
 }
 
+/// The kernel-to-ops typing of the two primitive refusals ops names (#31048).
+#[cfg(test)]
+mod named_primitive_refusal_tests {
+    use super::{status, Error};
+    use solidcore::error::{primitive::PrimitiveFailure, Failure, Reason};
+
+    fn typed(failure: PrimitiveFailure) -> Error {
+        status(
+            Failure::new(
+                "primitive::primitive_creation::p3",
+                Reason::Primitive(failure),
+            )
+            .into_error(),
+        )
+    }
+
+    #[test]
+    fn a_turn_square_to_its_profile_is_refused_by_name_not_as_a_bare_status() {
+        let e = typed(PrimitiveFailure::AxisNormalToProfile);
+        assert_eq!(e, Error::AxisNormalToProfile);
+        assert!(!e.is_generic_kernel_failure());
+        assert!(
+            e.to_string().contains("square to the profile's plane"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_loft_between_sections_with_different_loop_counts_says_how_many() {
+        let e = typed(PrimitiveFailure::SectionLayersDiffer { first: 2, this: 1 });
+        assert_eq!(e, Error::SectionLayersDiffer { first: 2, this: 1 });
+        assert!(!e.is_generic_kernel_failure());
+        assert!(
+            e.to_string().contains("2 in the first, 1 in this one"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn the_other_primitive_refusals_keep_their_status() {
+        assert!(typed(PrimitiveFailure::AxisInsideFace).is_axis_inside_face());
+        assert!(typed(PrimitiveFailure::SectionLoopNoInterval).is_generic_kernel_failure());
+    }
+}
+
 /// The kernel-to-ops typing of `compute_point_parameters`' ambiguous point solve: the typed
 /// refusal carries its count and keeps its status; the `union_all` retry in SolidCraft fires on
 /// it and on nothing else.
@@ -2147,6 +2388,22 @@ mod not_one_foot_tests {
         assert_eq!(
             typed.to_string(),
             "a classification found 2 nearest points on the face's surface, where one is needed"
+        );
+    }
+
+    #[test]
+    fn result_bounds_no_material_becomes_the_typed_error() {
+        let e = Failure::new(
+            "boolean::api_brep::boolean",
+            Reason::Boolean(solidcore::error::boolean::BooleanFailure::ResultBoundsNoMaterial),
+        )
+        .into_error();
+        let typed = status(e);
+        assert_eq!(typed, Error::ResultBoundsNoMaterial);
+        assert!(!typed.is_generic_kernel_failure());
+        assert_eq!(
+            typed.to_string(),
+            solidcore::error::boolean::BooleanFailure::RESULT_BOUNDS_NO_MATERIAL
         );
     }
 }
@@ -3053,6 +3310,8 @@ mod remedy_tests {
             (Error::Reentered, None),
             (Error::ChangedMeanwhile, None),
             (Error::NotOneFoot { found: 2 }, None),
+            (Error::AxisNormalToProfile, None),
+            (Error::SectionLayersDiffer { first: 2, this: 1 }, None),
             (
                 Error::LoopLeftOpen(OpenLoop::EdgeOverreaches {
                     needed: 0.1,
@@ -3060,6 +3319,8 @@ mod remedy_tests {
                 }),
                 None,
             ),
+            // a Boolean of solids keeping faces with every region void: the kernel's fault
+            (Error::ResultBoundsNoMaterial, REPORT),
             (Error::Record("why".into()), None),
             // a panic: the kernel's fault
             (Error::Internal("fillet: panicked".into()), REPORT),
@@ -3294,7 +3555,7 @@ mod remedy_tests {
         }
     }
 
-    /// Each variant's remedy, as its doc comment says; the rows name all 72 variants.
+    /// Each variant's remedy, as its doc comment says; the rows name all 75 variants.
     #[test]
     fn every_variant_says_what_to_do_about_it() {
         let rows = rows();
@@ -3305,7 +3566,7 @@ mod remedy_tests {
             .iter()
             .map(|(e, _)| std::mem::discriminant(e))
             .collect();
-        assert_eq!(variants.len(), 72);
+        assert_eq!(variants.len(), 75);
     }
 
     /// A variant that carries the kernel's kind has that kind's remedy, whatever the kind.

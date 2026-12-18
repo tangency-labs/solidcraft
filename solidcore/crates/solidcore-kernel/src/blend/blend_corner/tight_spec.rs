@@ -36,7 +36,9 @@ const UV_LIFT_REL_TOL: f64 = 1.0e-12;
 
 /// The exact geometric specification of a tight-corner corner patch where a floor round of
 /// radius `round_radius` (`R >= r`) crosses a concave vertical cylinder of radius
-/// `corner_radius` (`r`) between two planar walls square to the floor plane.
+/// `corner_radius` (`r`) between two planar walls square to the floor plane; a chamfer of
+/// distance `R` there (#12127) takes the same spec, its corner the patch's chord surface
+/// ([`Self::chord_patch_for_rails`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TightCornerSpec {
     /// Point `O_r` on the vertical concave cylinder's axis, lying in the floor plane `F`.
@@ -782,6 +784,218 @@ impl TightCornerSpec {
             .curve;
         let crv_ivl1 = rail_crv1.natural_interval();
 
+        Ok(FilletGeomParts {
+            surface,
+            rails: [rail_crv0, rail_crv1],
+            rail_intervals: [Some(crv_ivl0), Some(crv_ivl1)],
+            center_line: None,
+        })
+    }
+
+    /// The chamfer's corner (#12127): the chord surface of [`Self::patch_from_points`], each of
+    /// whose sections `U(u) -> P` is the chord of the round's (the conic from the top arc on `Cr`
+    /// through the base to `P`). It is ruled from the depth-`R` arc `U_1 -> U_2` on `Cr` straight
+    /// to the base apex `P`: an exact oblique cone with its apex at `P`, rational of degree
+    /// `(2, 1)`. Where the chamfer's setback `R` on the base passes the corner cylinder's radius
+    /// `r`, its rail on the base is the offset of the walls by `R`, which comes to the sharp
+    /// corner `P`; the arc's rail on `Cr` stays at depth `R`. Along `U_i -> P` the cone's tangent
+    /// plane holds the arc's tangent at `U_i` (along wall `W_i`) and `P - U_i`, so it is the
+    /// flanking chamfer's plane: the corner is G1 to both flanks, as the chain it chamfers, and
+    /// its rail on `Cr` (the arc) is G1 to the flanks' rails on the walls; it meets `Cr` itself
+    /// and the base at sharp edges, as any chamfer meets its faces. At `R = r` it is the right
+    /// cone of the chamfer of the arc alone, with its apex on the base.
+    ///
+    /// `u in [0, 1]` runs from `V_1` to `V_2` as [`Self::patch_for_rails`]; when `base_is_rail0`
+    /// is `false`, `v = 0` is the arc and `v = 1` the apex `P`, else the other way round.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::sharp_corner`], [`Self::base_apex`], and [`BSplineSurface::create_canonical`].
+    pub fn chord_patch_for_rails(&self, base_is_rail0: bool) -> Result<BSplineSurface> {
+        let v_sharp = self.sharp_corner()?;
+        let p_apex = self.base_apex()?;
+        self.chord_patch_from_points(base_is_rail0, v_sharp, p_apex)
+    }
+
+    /// [`Self::chord_patch_for_rails`] from an explicit virtual sharp corner `v_sharp` and base
+    /// apex `p_apex` derived from the actual support faces.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`BSplineSurface::create_canonical`].
+    pub fn chord_patch_from_points(
+        &self,
+        base_is_rail0: bool,
+        v_sharp: Point3,
+        p_apex: Point3,
+    ) -> Result<BSplineSurface> {
+        let ch = self.half_turn_cos();
+        let [v0, v1] = self.wall_contacts();
+        let up = self.base_normal * self.round_radius;
+        // the arc on `Cr` at depth `R`: the rational quadratic of the corner turn, weights
+        // `[1, c_h, 1]`; the apex row carries the same weights so every `u` section is the
+        // straight segment from the arc's point to `P`
+        let top_row = [v0 + up, v_sharp + up, v1 + up];
+        let wu = [1.0, ch, 1.0];
+        // control points in u-major order: index = i * 2 + j
+        let mut points = [Point3::default(); 6];
+        let mut weights = [0.0_f64; 6];
+        let mut slots = points.iter_mut().zip(weights.iter_mut());
+        for (&top_p, &w_u) in top_row.iter().zip(&wu) {
+            let cols = if base_is_rail0 {
+                [p_apex, top_p]
+            } else {
+                [top_p, p_apex]
+            };
+            for pt in cols {
+                if let Some((p_slot, w_slot)) = slots.next() {
+                    *p_slot = pt;
+                    *w_slot = w_u;
+                }
+            }
+        }
+        let knots = [0.0, 1.0];
+        BSplineSurface::create_canonical(&CanonicalSurfaceData {
+            u_degree: 2,
+            v_degree: 1,
+            control_points: &points,
+            form: BSplineSurfaceForm::Unspecified,
+            u_multiplicities: &[3, 3],
+            v_multiplicities: &[2, 2],
+            u_knots: &knots,
+            v_knots: &knots,
+            knot_type: KnotType::PiecewiseBezierKnots,
+            weights: Some(&weights),
+            uv_domain: None,
+        })
+    }
+
+    /// The chamfer's seam along `side` (`0` = `V_1`, `1` = `V_2`): the straight segment
+    /// `U_i -> P` on `[0, 1]` (from `P` when `from_wall_to_floor` is `false`), the section of
+    /// [`Self::chord_patch_for_rails`] at that end and a line of the flanking chamfer's plane.
+    /// [`Self::patch_seam_uv_curve`] is its trim on the chord patch, pointwise.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` if `side > 1`; those of [`Self::base_apex`] and curve creation.
+    pub fn chord_seam_curve(&self, side: usize, from_wall_to_floor: bool) -> Result<BSplineCurve> {
+        let [u0, u1] = self.wall_rail_ends();
+        let u_pt = match side {
+            0 => u0,
+            1 => u1,
+            _ => {
+                return Err(SolidError::invalid_input(
+                    OP_CREATE,
+                    "tight-corner seam side must be 0 or 1",
+                ))
+            }
+        };
+        let p_apex = self.base_apex()?;
+        if from_wall_to_floor {
+            BSplineCurve::create_line_segment(3, u_pt, p_apex)
+        } else {
+            BSplineCurve::create_line_segment(3, p_apex, u_pt)
+        }
+    }
+
+    /// Exact 2D UV trim curve of the straight seam `seam_3d` on a flanking chamfer's surface
+    /// `flank_surface`, parameterized on `seam_3d.natural_interval()`: the straight UV segment
+    /// between the feet of the seam's ends. A chamfer between two planes is ruled between two
+    /// parallel straight rails, an affine image of its parameter plane, so a line on it lifts
+    /// to a line; the lift is kept only where the surface maps it onto the seam within
+    /// `1e-12 * size` at every sample, else `Ok(None)` (the caller then refuses the corner,
+    /// and the session falls back to the refusal the chain had without the bridge). The
+    /// dropped UV curve only seeds the feet's Newton search; its direction does not matter.
+    ///
+    /// # Errors
+    ///
+    /// Those of surface evaluation, curve drop, foot solving, and curve creation.
+    pub fn line_seam_uv_curve(
+        k: &Kernel,
+        flank_surface: &Surface,
+        seam_3d: &Curve,
+        tol: f64,
+    ) -> Result<Option<BSplineCurve>> {
+        let curve_ivl = seam_3d.natural_interval();
+        let domain = flank_surface.natural_uv_domain_with_nurb(k)?;
+        let dropped = flank_surface
+            .drop_curve::<NoObject>(k, &domain, seam_3d, &curve_ivl, tol, false, None, true)?;
+        let ([drop], false) = (dropped.uv_curves.as_slice(), dropped.max_drop_to_surf > tol) else {
+            return Ok(None);
+        };
+        let mut ends = [Point2::default(); 2];
+        for (slot, s_at) in ends.iter_mut().zip([0.0, 1.0]) {
+            let guess = drop.evaluate_point(k, drop.natural_interval().evaluate(s_at))?;
+            let p = seam_3d.evaluate_point(k, curve_ivl.evaluate(s_at))?;
+            let Some(found) = foot_on_surface(k, flank_surface, p, Point2::new(guess.x, guess.y))?
+            else {
+                return Ok(None);
+            };
+            *slot = found;
+        }
+        let [a, b] = ends;
+        let line = BSplineCurve::create_line_segment(
+            2,
+            Point3::new(a.x, a.y, 0.0),
+            Point3::new(b.x, b.y, 0.0),
+        )?;
+        let mut max_coord = 0.0_f64;
+        let at_s = [0.0, 0.5, 1.0, 0.25, 0.75, 0.125, 0.875];
+        let mut on = [Point3::default(); 7];
+        for (slot, &s_at) in on.iter_mut().zip(&at_s) {
+            let p = seam_3d.evaluate_point(k, curve_ivl.evaluate(s_at))?;
+            max_coord = max_coord.max(p.max_dimension());
+            *slot = p;
+        }
+        let size = 1.0 + max_coord;
+        for (&s_at, &want) in at_s.iter().zip(&on) {
+            let w_pt = line.evaluate_point(line.natural_interval().evaluate(s_at))?;
+            let on_flank = flank_surface.evaluate_point(k, Point2::new(w_pt.x, w_pt.y))?;
+            if on_flank.distance(want) > UV_LIFT_REL_TOL * size {
+                return Ok(None);
+            }
+        }
+        Ok(Some(line))
+    }
+
+    /// [`Self::build_fillet_geom_parts`] for a chamfer: the chord patch
+    /// ([`Self::chord_patch_for_rails`]) derived from the four actual support surfaces. The
+    /// patch is an exact rational cone, its own definition, so it carries no procedural one.
+    ///
+    /// # Errors
+    ///
+    /// Those of support derivation, patch creation and iso-curve extraction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_chord_geom_parts(
+        &self,
+        k: &Kernel,
+        base: &Surface,
+        cylinder: &Surface,
+        walls: [&Surface; 2],
+        base_is_rail0: bool,
+        tol: f64,
+    ) -> Result<FilletGeomParts> {
+        let (derived, v_sharp, p_apex) = Self::derive_from_supports(
+            k,
+            base,
+            cylinder,
+            walls,
+            self.round_radius,
+            self.base_normal,
+            self.wall_normals,
+            tol,
+        )?;
+        let net = derived.chord_patch_from_points(base_is_rail0, v_sharp, p_apex)?;
+        let surface = Surface::from(net);
+        let uv_domain = surface.natural_uv_domain_with_nurb(k)?;
+        let rail_crv0 = surface
+            .create_iso_parametric_curve(k, SurfParamType::V, uv_domain.min.y, 0.0, None, false)?
+            .curve;
+        let crv_ivl0 = rail_crv0.natural_interval();
+        let rail_crv1 = surface
+            .create_iso_parametric_curve(k, SurfParamType::V, uv_domain.max.y, 0.0, None, false)?
+            .curve;
+        let crv_ivl1 = rail_crv1.natural_interval();
         Ok(FilletGeomParts {
             surface,
             rails: [rail_crv0, rail_crv1],
