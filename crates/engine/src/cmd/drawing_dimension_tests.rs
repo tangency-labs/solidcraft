@@ -6740,7 +6740,7 @@ fn a_dimension_shows_the_drawings_second_unit_or_its_own() {
     run(&mut s, EDIT, json!({"dimension": added, "set": {"alternate_unit": "drawing", "tolerance": null}}));
     let steps = s.undo.len();
     for hostile in [json!("inches"), json!({"unit": "deg", "decimals": 1, "place": "below"}), json!({"unit": "in"}), json!(2)] {
-        refused(&mut s, EDIT, json!({"dimension": added, "set": {"alternate_unit": hostile.clone()}}));
+        assert!(s.execute(EDIT, &json!({"dimension": added, "set": {"alternate_unit": hostile.clone()}})).is_err(), "{hostile}: accepted");
         assert_eq!(s.undo.len(), steps, "{hostile}: nothing changed");
     }
     let own = json!({"unit": "in", "decimals": 2, "place": "brackets"});

@@ -65,6 +65,7 @@ fn read(points: &[[f64; 2]], text: &str) -> Resolved {
         number: None,
         label: None,
         tolerance: None,
+        second_line: None,
         warnings: Vec::new(),
         members: Vec::new(),
         exact: true,
