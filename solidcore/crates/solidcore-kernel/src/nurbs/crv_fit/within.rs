@@ -8,6 +8,7 @@
 //! |--------------------|----------|
 //! | [`WithinFit`]      | none     |
 //! | [`refit_within`]   | none     |
+//! | [`refit_to_count`] | none     |
 //!
 //! The search starts with one span (two even spans for degree 2 with both directions given:
 //! one span of degree 2 has a single inner control point, which cannot lie on both end
@@ -23,7 +24,8 @@
 //! its knots are among the tighter one's. The search stops when every span is within the
 //! tolerance and every reach is positive, or when the next knots would need more control
 //! points than allowed, or a middle has no floating-point room inside its span. It makes one
-//! fit and one certificate for every span it adds. A tolerance below what the certificate's
+//! fit and one certificate for every span it adds. [`refit_to_count`] runs the same search with
+//! no tolerance, until the fit has the control points asked. A tolerance below what the certificate's
 //! rounding terms come to for the source ([`certified_distance_floor`]) is one no span's
 //! bound can come within: the search then stops after its first fit.
 //!
@@ -146,6 +148,40 @@ pub fn refit_within(
             "a tolerance not finite and positive",
         ));
     }
+    search(source, p, Some(tolerance), start, end, most)
+}
+
+/// `source` refitted as [`refit_within`] refits it, with no tolerance: the same halving search
+/// run until the fit has `count` control points (the first fit's when `count` is below what
+/// the next round needs), and the certified bound that fit reaches. A looser count's knots are
+/// the first knots a larger count takes, as a looser tolerance's are a tighter one's. The
+/// search stops short of `count` only where a middle has no floating-point room inside its
+/// span or the samples outgrow what the kernel allocates.
+///
+/// # Errors
+///
+/// Those of [`refit_within`] but the tolerance's; `InvalidInput` for a `count` below the first
+/// fit's control points (`p + 1`, or four for degree 2 with both directions).
+pub fn refit_to_count(
+    source: &Curve,
+    p: usize,
+    count: usize,
+    start: Option<Vec3>,
+    end: Option<Vec3>,
+) -> Result<WithinFit> {
+    search(source, p, None, start, end, count)
+}
+
+/// The search of the module docs, to `tolerance` where it is given (else until `most` control
+/// points), for [`refit_within`] and [`refit_to_count`].
+fn search(
+    source: &Curve,
+    p: usize,
+    tolerance: Option<f64>,
+    start: Option<Vec3>,
+    end: Option<Vec3>,
+    most: usize,
+) -> Result<WithinFit> {
     if p == 0 || p > MAX_DEGREE {
         return Err(SolidError::invalid_input(
             OP,
@@ -282,13 +318,15 @@ pub fn refit_within(
         // Within the tolerance with every reach positive: the search is over. A leg that the
         // rounding of its end point's coordinates has taken off its direction stays as it is
         // (`ends_held` tells): more knots would only shorten it.
-        if !start_short && !end_short && worst.iter().all(|&w| w <= tolerance) {
-            return Ok(done);
-        }
-        // Under the floor of the source's own rounding no span's bound comes within the
-        // tolerance, whatever is halved.
-        if floor > tolerance {
-            return Ok(done);
+        if let Some(tolerance) = tolerance {
+            if !start_short && !end_short && worst.iter().all(|&w| w <= tolerance) {
+                return Ok(done);
+            }
+            // Under the floor of the source's own rounding no span's bound comes within the
+            // tolerance, whatever is halved.
+            if floor > tolerance {
+                return Ok(done);
+            }
         }
         // The span to halve: the first when the start's reach is not positive, else the last
         // when the end's is not, else the span with the largest bound (the first of equals).
@@ -686,6 +724,29 @@ mod tests {
     }
 
     /// Degree 2 with both directions starts on two spans: it is refitted, its reaches positive.
+    /// A count is reached exactly: each round adds one break, so a fit of degree `p` stops on
+    /// `count` control points (`count - p` spans), and the knots of a smaller count are the
+    /// first a larger count takes (the halving choice does not look at the count). Its bound is
+    /// the certificate's, at least the same-parameter gap sampled on the fit's parameters.
+    #[test]
+    fn a_count_is_reached_exactly_and_a_smaller_counts_knots_come_first() {
+        let source = through(involute, 0.0, 1.5, 30);
+        let small = refit_to_count(&source, 3, 7, None, None).unwrap();
+        let large = refit_to_count(&source, 3, 12, None, None).unwrap();
+        assert_eq!(small.curve.cpts().len(), 7);
+        assert_eq!(large.curve.cpts().len(), 12);
+        for k in small.curve.knots() {
+            assert!(large.curve.knots().contains(k), "{k} of the smaller count is not taken by the larger");
+        }
+        assert!(large.bound < small.bound, "{} {}", large.bound, small.bound);
+        for i in 0..=200 {
+            let t = 1.5 * f64::from(i) / 200.0;
+            let gap = (source.eval(t, Side::Left).unwrap() - large.curve.eval(t, Side::Left).unwrap()).length();
+            assert!(gap <= large.bound, "{gap} past {}", large.bound);
+        }
+        assert!(refit_to_count(&source, 3, 3, None, None).is_err(), "below the first fit's four control points");
+    }
+
     #[test]
     fn a_quadratic_with_both_directions_starts_on_two_spans() {
         let source = through(arc, 0.0, 2.0, 30);

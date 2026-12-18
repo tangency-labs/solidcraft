@@ -16,7 +16,7 @@ use solidcore::nurbs::crv_deviation::{certified_distance, interpolation_bound};
 use solidcore::nurbs::crv_fit::end_directions::{interp_end_directions, square_to_plane};
 use solidcore::nurbs::crv_fit::p1::{approx_knots, param_values, DerivEnd, ParamMethod};
 use solidcore::nurbs::crv_fit::p2::interp;
-use solidcore::nurbs::crv_fit::within::refit_within;
+use solidcore::nurbs::crv_fit::within::{refit_to_count, refit_within};
 use solidcore::nurbs::geom::Interval;
 use solidcore::nurbs::knots::{clamped_uniform, periodic_uniform, KnotVector, Side, MAX_DEGREE};
 use solidcore::topology::edge::create_trimmed_nurbs_curve;
@@ -416,6 +416,96 @@ pub fn rebuild_within(
         }
         // Onto [0, 1], as every curve of this module. The rebuilt curve's own knots are
         // mapped; two of them rounded together would lose a span of it.
+        let bound = fit.bound;
+        let mut unit = fit.curve;
+        let before = spans(unit.knots());
+        unit.reparam_to_interval(Interval { ul: 0.0, ur: 1.0 })?;
+        if spans(unit.knots()) != before {
+            return Ok(Err(Error::Unsupported(
+                "a rebuilt curve whose knots cannot be kept apart on [0, 1]",
+            )));
+        }
+        Ok(record_of(&unit).map(|c| (c, bound)))
+    })?
+}
+
+/// `curve` (a clamped spline) rebuilt as a clamped spline of `degree` on `[0, 1]` with as few
+/// control points as keep it within `tolerance` of `curve` at every parameter, at most `most`;
+/// or, with no tolerance, with `most` control points; and the kernel's certified bound of how
+/// far it is from `curve`. The kernel's halving search makes both ([`refit_within`],
+/// [`refit_to_count`]): least squares on simple knots through `curve`'s two ends, the span with
+/// the largest bound halved, so a smaller count's knots are the first a larger one takes. From
+/// degree 2 each end leaves (or is reached) along `curve`'s own tangent there, where it has
+/// one: a rebuilt curve joined tangent to another stays tangent, and a closed curve (its ends
+/// one point, its end tangents one direction) closes tangent. As [`rebuild_within`], the fit is
+/// made on `curve`'s own domain and then mapped onto `[0, 1]`.
+///
+/// # Errors
+/// [`Error::Argument`] for a curve that is not a valid clamped spline, a degree of 0 or past
+/// the record's most ([`MAX_SPLINE_DEGREE`]), a tolerance not finite or not positive, or `most`
+/// below the first fit's control points or past 4096; [`Error::Unsupported`] for a rational
+/// spline (its refit has no certified bound yet), an end the fit cannot bring to leave along
+/// its tangent, or knots that `[0, 1]` cannot keep apart; [`Error::PastTolerance`] with the
+/// bound reached when `most` control points do not reach the tolerance; the kernel's status
+/// otherwise.
+pub fn rebuild_spline(
+    curve: &Curve,
+    degree: usize,
+    tolerance: Option<f64>,
+    most: usize,
+) -> Result<(Curve, f64)> {
+    if matches!(curve, Curve::RationalSpline { .. }) {
+        return Err(Error::Unsupported(
+            "a rational spline, whose refit has no certified bound yet",
+        ));
+    }
+    let nurb = nurb_of(curve)?;
+    if !matches!(curve, Curve::Spline { .. })
+        || degree == 0
+        || degree > MAX_SPLINE_DEGREE
+        || most > 4096
+        || tolerance.is_some_and(|t| !t.is_finite() || t <= 0.0)
+    {
+        return Err(Error::Argument);
+    }
+    let spans = |knots: &[f64]| {
+        knots
+            .windows(2)
+            .filter(|w| matches!(w, [a, b] if a < b))
+            .count()
+    };
+    run("curve_fit::rebuild_spline", |_| {
+        let (Some(&lo), Some(&hi)) = (nurb.knots().first(), nurb.knots().last()) else {
+            return Ok(Err(Error::Argument));
+        };
+        // the curve's own tangent at an end, from degree 2 (a vanishing one holds no direction)
+        let tangent = |u: f64, side: Side| -> solidcore::Result<Option<Vec3>> {
+            if degree < 2 {
+                return Ok(None);
+            }
+            let d = nurb.derivs(u, side, 1)?;
+            Ok(d.get(1)
+                .copied()
+                .filter(|t| t.length_and_unit().is_some()))
+        };
+        let (start, end) = (tangent(lo, Side::Right)?, tangent(hi, Side::Left)?);
+        let searched = match tolerance {
+            Some(t) => refit_within(&nurb, degree, t, start, end, most),
+            None => refit_to_count(&nurb, degree, most, start, end),
+        };
+        let fit = match searched {
+            Ok(fit) => fit,
+            Err(SolidError::InvalidInput { .. }) => return Ok(Err(Error::Argument)),
+            Err(e) => return Err(e),
+        };
+        if tolerance.is_some_and(|t| fit.bound > t) {
+            return Ok(Err(Error::PastTolerance { bound: fit.bound }));
+        }
+        if !fit.ends_held() {
+            return Ok(Err(Error::Unsupported(
+                "an end the fit cannot bring to leave along the curve's own tangent",
+            )));
+        }
         let bound = fit.bound;
         let mut unit = fit.curve;
         let before = spans(unit.knots());

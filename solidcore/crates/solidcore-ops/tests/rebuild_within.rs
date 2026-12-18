@@ -14,7 +14,7 @@
 
 use solidcore::math::det;
 use solidcore_ops::curve_fit::{
-    closed_cv_curve, curve_distance, ep_curve, ep_curve_with_ends, rebuild_within,
+    closed_cv_curve, curve_distance, ep_curve, ep_curve_with_ends, rebuild_spline, rebuild_within,
 };
 use solidcore_ops::Error;
 use solidcore_record::brep::{Curve, Natural, MAX_SPLINE_DEGREE};
@@ -335,4 +335,115 @@ fn curve_distance_between_two_rebuilds_is_within_their_tolerances() {
         curve_distance(&coarse, &line),
         Err(Error::Argument)
     ));
+}
+
+/// The 201 points of two sine periods (50 mm long, amplitude 5) of #34065, through which the
+/// interpolating cubic is the dense spline to rebuild.
+fn dense_sine() -> Curve {
+    let pts: Vec<[f64; 3]> = (0..=200)
+        .map(|i| {
+            let t = f64::from(i) / 200.0;
+            [50.0 * t, 5.0 * det::sin(4.0 * std::f64::consts::PI * t), 0.0]
+        })
+        .collect();
+    ep_curve(&pts, 3).unwrap().0
+}
+
+/// The unit direction of `c`'s first leg (`end` false) or last leg.
+fn end_leg(c: &Curve, end: bool) -> [f64; 3] {
+    let (_, p) = spline(c);
+    let (a, b) = if end { (p[p.len() - 2], p[p.len() - 1]) } else { (p[0], p[1]) };
+    let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    [d[0] / l, d[1] / l, d[2] / l]
+}
+
+/// #34065: the 201-point spline rebuilt to a cubic within 0.01 mm takes well under 40 control
+/// points. Cubic splines on spans of length h come within h^4 max|f''''| / 384 of a smooth f
+/// (de Boor's bound for the cubic interpolant, so a best fit too); f = 5 sin(4πx/50) has
+/// max|f''''| = 5 (4π/50)^4 = 0.01995, so h = (0.01 · 384 / 0.01995)^(1/4) = 3.72 mm, 14 spans.
+/// The halving search leaves no span more than twice as short as it needs, so at most 28
+/// spans: 31 control points. Its ends are the source's, its end legs run along the source's
+/// end tangents, and the bound is the certificate's.
+#[test]
+fn a_dense_spline_is_rebuilt_with_few_points_ends_and_end_tangents_kept() {
+    let source = dense_sine();
+    let (rebuilt, bound) = rebuild_spline(&source, 3, Some(0.01), 500).unwrap();
+    clamped_on_unit(&rebuilt, 3);
+    let (_, p) = spline(&rebuilt);
+    assert!(p.len() <= 31, "{} control points", p.len());
+    assert!(bound <= 0.01, "{bound}");
+    assert_eq!(p[0], [0.0, 0.0, 0.0]);
+    assert!((p[p.len() - 1][0] - 50.0).abs() < 1e-12 && p[p.len() - 1][1].abs() < 1e-12, "{:?}", p[p.len() - 1]);
+    // held to the source's own end tangents (its end legs: a clamped spline leaves along its
+    // first leg), within the kernel's angle zero, a ten-thousandth of a degree (1.75e-6 rad)
+    for end in [false, true] {
+        let (got, want) = (end_leg(&rebuilt, end), end_leg(&source, end));
+        assert!((got[0] - want[0]).abs() < 2e-6 && (got[1] - want[1]).abs() < 2e-6, "{got:?} {want:?}");
+    }
+}
+
+/// A count alone gives that many control points and reports the bound; a count with a
+/// tolerance it cannot reach is refused with the bound reached, the same search's.
+#[test]
+fn a_count_gives_its_points_and_a_count_too_small_for_the_tolerance_is_refused_with_its_bound() {
+    let source = dense_sine();
+    let (rebuilt, bound) = rebuild_spline(&source, 3, None, 8).unwrap();
+    assert_eq!(spline(&rebuilt).1.len(), 8);
+    // 5 spans over two periods: h = 10 mm, past the 3.72 mm that 0.01 mm needs (above)
+    assert!(bound > 0.01, "{bound}");
+    match rebuild_spline(&source, 3, Some(0.01), 8) {
+        Err(Error::PastTolerance { bound: reached }) => assert_eq!(reached, bound),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A closed curve (its ends one point with one tangent: an ellipse 20 by 10 through 24
+/// points, both ends held to +y) is rebuilt closed and tangent at its seam: both end legs run
+/// along +y. A periodic record (unclamped knots) is refused; degree 1 holds no direction.
+#[test]
+fn a_closed_spline_is_rebuilt_closed_and_tangent_at_its_seam() {
+    let mut ring: Vec<[f64; 3]> = (0..24)
+        .map(|i| {
+            let t = f64::from(i) / 24.0 * 2.0 * std::f64::consts::PI;
+            [20.0 * det::cos(t), 10.0 * det::sin(t), 0.0]
+        })
+        .collect();
+    ring.push(ring[0]);
+    let source = ep_curve_with_ends(&ring, 3, Some([0.0, 1.0, 0.0]), Some([0.0, 1.0, 0.0])).unwrap().0;
+    let (rebuilt, bound) = rebuild_spline(&source, 3, Some(1e-3), 500).unwrap();
+    assert!(bound <= 1e-3, "{bound}");
+    let (_, p) = spline(&rebuilt);
+    assert_eq!(p[0], p[p.len() - 1], "closed");
+    for end in [false, true] {
+        let d = end_leg(&rebuilt, end);
+        assert!(d[0].abs() < 1e-9 && (d[1] - 1.0).abs() < 1e-9, "{d:?}");
+    }
+    let periodic = closed_cv_curve(&arc_points(), 3).unwrap();
+    assert!(rebuild_spline(&periodic, 3, Some(1e-3), 500).is_err());
+    let (linear, _) = rebuild_spline(&source, 1, Some(0.05), 500).unwrap();
+    clamped_on_unit(&linear, 1);
+}
+
+/// Hostile requests are refused, never a panic: degree 0 or past the most, a tolerance not
+/// positive or not finite, a count past 4096 or below the first fit's, a rational spline.
+#[test]
+fn rebuild_spline_refuses_what_it_cannot_do() {
+    let source = dense_sine();
+    for (degree, tol, most) in [
+        (0, Some(0.01), 500),
+        (MAX_SPLINE_DEGREE + 1, Some(0.01), 500),
+        (3, Some(0.0), 500),
+        (3, Some(f64::NAN), 500),
+        (3, None, 5000),
+        (3, None, 3),
+    ] {
+        assert!(rebuild_spline(&source, degree, tol, most).is_err(), "{degree} {tol:?} {most}");
+    }
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let quarter = Curve::RationalSpline {
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        homogeneous: vec![[10.0, 0.0, 0.0, 1.0], [10.0 * w, 10.0 * w, 0.0, w], [0.0, 10.0, 0.0, 1.0]],
+    };
+    assert!(matches!(rebuild_spline(&quarter, 3, Some(0.01), 500), Err(Error::Unsupported(_))));
 }
