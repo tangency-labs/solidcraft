@@ -15727,6 +15727,124 @@ fn delete_fillet_chain_takes_a_tapered_slot_end_to_the_corner_solve() {
     }
 }
 
+/// `record`'s cylinder face `f` (a cone of half angle 0, as the blend writes it) turned by
+/// `angle` (radians) about the line through its frame's
+/// origin along its frame's x axis: its definition and its NURBS form alike, its edges left
+/// where they are. A tilt of 1e-10 moves the surface by under 1e-9 over the part, far inside
+/// the edges' tolerance, as the axis of a cylinder read from a STEP file stands off true by
+/// such roundings.
+fn tilt_cylinder(record: &mut Record, f: usize, angle: f64) {
+    use solidcore_record::brep::Surface as S;
+    let face = &mut record.faces[f];
+    let frame = match &mut face.surface {
+        S::Cylinder { frame, .. } => frame,
+        S::Cone {
+            frame, half_angle, ..
+        } if *half_angle == 0.0 => frame,
+        other => panic!("face {f} is no cylinder: {other:?}"),
+    };
+    let (o, x) = (frame.origin, frame.x_axis);
+    let (c, s) = (det::cos(angle), det::sin(angle));
+    // Rodrigues about the unit x axis through o
+    let turn = |p: [f64; 3]| {
+        let v = [p[0] - o[0], p[1] - o[1], p[2] - o[2]];
+        let d = v[0] * x[0] + v[1] * x[1] + v[2] * x[2];
+        let k = [
+            x[1] * v[2] - x[2] * v[1],
+            x[2] * v[0] - x[0] * v[2],
+            x[0] * v[1] - x[1] * v[0],
+        ];
+        [0, 1, 2].map(|i| o[i] + v[i] * c + k[i] * s + x[i] * d * (1.0 - c))
+    };
+    let y = frame.y_axis;
+    let p = turn([o[0] + y[0], o[1] + y[1], o[2] + y[2]]);
+    frame.y_axis = [p[0] - o[0], p[1] - o[1], p[2] - o[2]];
+    match &mut face.nurbs {
+        Some(S::Spline { points, .. }) => {
+            for p in points.iter_mut().flatten() {
+                *p = turn(*p);
+            }
+        }
+        Some(S::RationalSpline { homogeneous, .. }) => {
+            for h in homogeneous.iter_mut().flatten() {
+                let p = turn([h[0] / h[3], h[1] / h[3], h[2] / h[3]]);
+                *h = [p[0] * h[3], p[1] * h[3], p[2] * h[3], h[3]];
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A pocket's floor rounded all round where its upright corners are rounded 4, one corner's
+/// cylinder then turned by 1e-10 (as an imported part's axes stand off true by roundings),
+/// and the floor's chain of rounds taken off. The sharp edge at that corner is worked out on
+/// the supports and lies on the turned cylinder only within about 1e-9, far inside the rails'
+/// tolerance: it is accepted and the floor comes back sharp, with the pocket's closed-form
+/// volume (the square less its corners' spandrels, over its depth). On main it was refused as
+/// supports that never meet.
+#[test]
+fn delete_fillet_chain_takes_a_floor_chain_off_a_corner_cylinder_just_off_true() {
+    use solidcore_record::brep::Surface as S;
+    all_fixes();
+    let (w, depth, corner) = (20.0, 5.0, 4.0);
+    let plate = make_box([0.0; 3], [40.0, 40.0, 10.0]).unwrap();
+    let cut = make_box([10.0, 10.0, 10.0 - depth], [w, w, 2.0 * depth]).unwrap();
+    let b = solidcore_ops::boolean::boolean(plate, cut, solidcore_ops::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let uprights: Vec<usize> = [[10.0, 10.0], [30.0, 10.0], [30.0, 30.0], [10.0, 30.0]]
+        .iter()
+        .map(|&[x, y]| nearest_edge(&b, [x, y, 7.5]))
+        .collect();
+    blend(
+        &b,
+        Blend::Round,
+        &uprights,
+        &[corner; 4],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let floor = nearest_edge(&b, [20.0, 10.0, 5.0]);
+    let chain = tangent_chain(&b, None, &[floor], &[], PI / 90.0)
+        .unwrap()
+        .members;
+    blend(&b, Blend::Round, &chain, &[1.0; 8], &[], Corners::Filled).unwrap();
+    let (mut record, _) = b.to_record().unwrap();
+    // the upright corners' cylinders: their axes at (14 or 26, 14 or 26)
+    let corner_axis = |surface: &S| match surface {
+        S::Cylinder { frame, .. } | S::Cone { frame, .. } => {
+            let near = |v: f64| (v - 14.0).abs() < 1e-9 || (v - 26.0).abs() < 1e-9;
+            near(frame.origin[0]) && near(frame.origin[1])
+        }
+        _ => false,
+    };
+    let cylinders: Vec<usize> = (0..record.faces.len())
+        .filter(|&i| corner_axis(&record.faces[i].surface))
+        .collect();
+    assert_eq!(cylinders.len(), 4, "{cylinders:?}");
+    tilt_cylinder(&mut record, cylinders[0], 1e-10);
+    let (tilted, order) = Body::from_record(&record, true).unwrap();
+    let rounds: Vec<usize> = (0..record.faces.len())
+        .filter(|&i| {
+            let s = &record.faces[i].surface;
+            !matches!(s, S::Plane { .. } | S::PlaneThrough { .. }) && !corner_axis(s)
+        })
+        .collect();
+    assert_eq!(rounds.len(), 8, "{rounds:?}");
+    let removed = blend::delete_fillet_chain(&tilted, &order, &rounds)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .expect("a removable chain");
+    let (back, _) = Body::from_record(&removed.record, true).unwrap();
+    let report = back.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert!(back.is_manifold_solid().unwrap());
+    let pocket = (w * w - (4.0 - PI) * corner * corner) * depth;
+    let want = 40.0 * 40.0 * 10.0 - pocket;
+    let v = back.volume(1e-10).unwrap();
+    assert!(rel(v, want) < 1e-9, "{v} {want}");
+}
+
 /// The record faces of `b` that `keep` takes, with the record and its order.
 fn record_faces_where(
     b: &Body,
