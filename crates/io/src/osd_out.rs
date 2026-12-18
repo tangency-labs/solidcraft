@@ -2,7 +2,7 @@
 //! with identity placement. Source-file transforms must not be applied a second time.
 use super::{IoError, Mesh, Result, Vec3};
 use solidcraft_doc::ModelBody;
-use solidcraft_kernel::osd::export;
+use solidcraft_osd::export;
 use solidcraft_kernel::{Body, FaceSurface};
 
 pub(super) fn verified_planar_mesh(body: &Body, chord: f64) -> Option<Mesh> {
@@ -76,9 +76,9 @@ impl Stream {
         if let Some(FaceSurface::Plane { point, normal }) = face.and_then(|id| solidcraft_kernel::face_surface(body, id as usize)) {
             if boundaries && let Some(id) = face {
                 for edge in export::plane_boundaries(body.record(), id as usize, normal.vec()) {
-                    let values = edge.map_err(|reason| IoError::Invalid(reason.into()))?;
+                    let edge = edge.map_err(|reason| IoError::Invalid(reason.into()))?;
                     self.record(&[9])?;
-                    self.doubles(values)?;
+                    self.doubles(edge.start.into_iter().chain(edge.end).chain(edge.inward))?;
                 }
             }
             self.record(&[8])?;
@@ -199,7 +199,7 @@ pub(super) fn write(items: &[(&ModelBody, Mesh)], notes: &mut Vec<String>) -> Re
         stream.record(&[5, 0])?;
         stream.triple(4, [0.1; 3])?;
         stream.edges(body, mesh, &planar, true, !polygonal)?;
-        if stream.bytes.len() - start > solidcraft_kernel::osd::MAX_BYTES - 299 {
+        if stream.bytes.len() - start > solidcraft_osd::MAX_BYTES - 299 {
             return Err(IoError::Invalid(format!("OSD drawing for {} exceeds 16 MiB. Choose a coarser mesh quality.", model.name)));
         }
     }

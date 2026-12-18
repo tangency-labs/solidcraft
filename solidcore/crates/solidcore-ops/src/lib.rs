@@ -36,8 +36,8 @@
 #![deny(clippy::disallowed_methods)]
 #![cfg_attr(not(test), deny(clippy::float_arithmetic))]
 
-/// OSD stream decoding and shape recovery.
-pub use solidcore_osd as osd;
+/// Recover shapes from faceted models.
+pub use solidcore_facet_recovery as facet_recovery;
 pub mod affine;
 pub mod axial_section;
 pub mod bead;
@@ -132,6 +132,8 @@ pub mod provenance;
 pub mod pull_side;
 pub mod query;
 pub mod rational_rim;
+/// The log of the construction paths each blend tries (feature `attempts`; off, nothing).
+pub use solidcore::attempts;
 #[doc(hidden)]
 pub use solidcore::eval::ray_spline;
 #[doc(hidden)]

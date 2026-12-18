@@ -288,7 +288,9 @@ fn open_own_headless(policy: select::Policy) -> Result<(wgpu::Adapter, wgpu::Dev
 fn open_device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue)> {
     pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("headless device"),
-        required_features: depth_features(adapter),
+        // As the window's device: the adapter's own sample counts (8x where it has them, not only
+        // WebGPU's guaranteed 1x and 4x), so headless pictures get the best anti-aliasing too.
+        required_features: depth_features(adapter) | (adapter.features() & wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES),
         // Never more than the adapter offers: older drivers report fewer colour attachments
         // (2 on Debian 11's Mesa 20.3) than the downlevel defaults' 8; the viewport uses 2.
         required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()).or_worse_values_from(&adapter.limits()),

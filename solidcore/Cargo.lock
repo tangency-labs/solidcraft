@@ -564,6 +564,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcore-facet-recovery"
+version = "0.1.0"
+dependencies = [
+ "cad-geom",
+ "cad-mesh",
+ "earcutr",
+ "i_overlay",
+ "solidcore-record",
+]
+
+[[package]]
 name = "solidcore-faceted"
 version = "1.0.1"
 dependencies = [
@@ -663,24 +674,11 @@ dependencies = [
  "serde_json",
  "solidcore",
  "solidcore-convert",
+ "solidcore-facet-recovery",
  "solidcore-failure",
  "solidcore-nurbs",
- "solidcore-osd",
  "solidcore-record",
  "solidcore-weld-values",
-]
-
-[[package]]
-name = "solidcore-osd"
-version = "0.1.0"
-dependencies = [
- "cad-geom",
- "cad-mesh",
- "earcutr",
- "i_overlay",
- "serde",
- "serde_json",
- "solidcore-record",
 ]
 
 [[package]]

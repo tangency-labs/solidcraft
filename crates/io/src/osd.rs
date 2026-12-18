@@ -1,7 +1,7 @@
 //! Build an editable SolidCraft document from a SprutCAM OSD stream.
 use serde_json::{Value, json};
 use solidcraft_doc::Document;
-use solidcraft_kernel::osd::{
+use solidcraft_osd::{
     Mesh,
     attributes::{self, Attributes},
     bores, bosses, interface, planar, repair, revolution, rim, sheets, solid, turned,
@@ -9,8 +9,8 @@ use solidcraft_kernel::osd::{
 
 // Large single drawings have a separate, bounded mesh path. Assemblies still
 // use the reconstruction budget per drawing and the original combined limit.
-pub const MAX_BYTES: usize = solidcraft_kernel::osd::MAX_MESH_BYTES;
-pub(super) const MAX_ASSEMBLY_BYTES: usize = 4 * solidcraft_kernel::osd::MAX_BYTES;
+pub const MAX_BYTES: usize = solidcraft_osd::MAX_MESH_BYTES;
+pub(super) const MAX_ASSEMBLY_BYTES: usize = 4 * solidcraft_osd::MAX_BYTES;
 
 /// Read the selected representation and report any recovery or retained open geometry.
 pub fn read(bytes: &[u8], file: &str, solid: bool) -> Result<(Document, Value), String> {
@@ -30,7 +30,7 @@ fn read_document(bytes: &[u8], file: &str, solid: bool) -> Result<(Document, Val
         }
         return read_parts(bytes, file, solid, &parts);
     }
-    if bytes.len() > solidcraft_kernel::osd::MAX_BYTES {
+    if bytes.len() > solidcraft_osd::MAX_BYTES {
         return large_mesh_document(bytes, file, solid);
     }
     let (design, report) = design(bytes, file, solid)?;
@@ -42,7 +42,7 @@ fn read_document(bytes: &[u8], file: &str, solid: bool) -> Result<(Document, Val
 // million triangles can carry nine million floating-point normal components.
 fn large_mesh_document(bytes: &[u8], file: &str, solid: bool) -> Result<(Document, Value), String> {
     let name = std::path::Path::new(file).file_stem().and_then(|s| s.to_str()).unwrap_or("OSD");
-    let groups = solidcraft_kernel::osd::decode_large_mesh(bytes, name)?;
+    let groups = solidcraft_osd::decode_large_mesh(bytes, name)?;
     let mut meshes = Vec::with_capacity(groups.len());
     let mut count = 0;
     for mut group in groups {
@@ -151,7 +151,7 @@ fn read_parts(bytes: &[u8], file: &str, solid: bool, parts: &[std::ops::Range<us
     let mut items = Vec::new();
     let mut param = 0;
     for (i, range) in parts.iter().enumerate() {
-        if range.len() > solidcraft_kernel::osd::MAX_BYTES - prefix.len() {
+        if range.len() > solidcraft_osd::MAX_BYTES - prefix.len() {
             return Err(format!("OSD drawing {} exceeds the 16 MiB limit", i + 1));
         }
         let mut block = prefix.to_vec();
@@ -209,11 +209,11 @@ fn planar_step(faces: &sheets::DrawnPolygons) -> Option<String> {
     };
     // Small departures from the face plane need the normal import tolerance.
     // Try finer sewing only if the kernel actually opened the verified shell.
-    let standard = faces.to_step(false);
+    let standard = sheets::to_step(faces, false);
     if !faces.closed || reads_closed(&standard) {
         return Some(standard);
     }
-    let fine = faces.to_step(true);
+    let fine = sheets::to_step(faces, true);
     reads_closed(&fine).then_some(fine)
 }
 
@@ -222,7 +222,7 @@ fn design(bytes: &[u8], file: &str, solid: bool) -> Result<(Value, Value), Strin
 }
 
 fn design_part(bytes: &[u8], file: &str, solid: bool, grouped: bool) -> Result<(Value, Value), String> {
-    let (mesh, circles, arcs, attrs) = solidcraft_kernel::osd::decode(bytes)?;
+    let (mesh, circles, arcs, attrs) = solidcraft_osd::decode(bytes)?;
     let name = std::path::Path::new(file).file_stem().and_then(|s| s.to_str()).unwrap_or("Mesh");
     let mut looks = serde_json::Map::new();
     let mut face_looks = Vec::new();
@@ -382,7 +382,7 @@ fn design_part(bytes: &[u8], file: &str, solid: bool, grouped: bool) -> Result<(
         }
         let start_id = 5 + holes.len() + bosses.len();
         for (i, rim) in rims.iter().enumerate() {
-            document["features"].as_array_mut().ok_or_else(|| "Invalid feature list".to_owned())?.extend(rim.features(start_id + 2 * i, name));
+            document["features"].as_array_mut().ok_or_else(|| "Invalid feature list".to_owned())?.extend(rim::features(rim, start_id + 2 * i, name));
         }
         document["next_id"] = json!(start_id + 2 * rims.len());
     }
@@ -497,7 +497,7 @@ fn surface_document(
         if let Some(rgb) = sheet.color {
             colors.insert(label.clone(), json!({"name":format!("OSD #{:02X}{:02X}{:02X}",rgb[0],rgb[1],rgb[2]),"color":rgb}));
         }
-        surface_features.push(json!({"id":4+converted.len()+i,"name":label,"body_names":[label],"type":"import","component":1,"inserted":true,"file":"OSD surfaces.step","step":sheet.step}));
+        surface_features.push(json!({"id":4+converted.len()+i,"name":label,"body_names":[label],"type":"import","component":1,"inserted":true,"file":"OSD surfaces.step","step":sheet.geometry}));
     }
     if !colors.is_empty() {
         header["appearances"] = json!({"bodies":colors,"faces":[]});

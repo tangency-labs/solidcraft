@@ -6,7 +6,7 @@ members = ["crates/*", "crates/kernel/services", "apps/*", "xtask"]
 exclude = ["solidcore", "vendor"]
 
 [workspace.package]
-version = "0.67.0"
+version = "0.67.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.98"
@@ -62,6 +62,7 @@ solidcraft-gpu = { path = "crates/gpu" }
 solidcraft-doc = { path = "crates/doc", default-features = false }
 # Versioned file formats: the format tag, the version registry and its upgrade, a newer file told
 solidcraft-format = { path = "crates/format" }
+solidcraft-osd = { path = "crates/osd" }
 solidcraft-io = { path = "crates/io", default-features = false }
 # FreeCAD, Rhino, OpenUSD and IGES read through cadmpeg (RFC 0021)
 # Without its default `cadir` (exact shapes through solidcore-cadir): solidcraft-io's `cadir` turns
