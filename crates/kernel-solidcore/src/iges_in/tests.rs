@@ -720,6 +720,26 @@ fn a_root_surface_that_cannot_be_read_is_named_in_a_warning() {
     assert!(imp.warnings.iter().any(|w| w.contains("DE 3 (type 118 form 1)")), "{:?}", imp.warnings);
 }
 
+/// Curves, points and notes that nothing points at are not read: the import says how many and
+/// where the first is. The curves a trimmed surface's boundary uses are in use and are not counted.
+#[test]
+fn free_wireframe_geometry_is_counted_in_a_warning() {
+    let mut ents = Vec::new();
+    trimmed_box(&mut ents, 0.0);
+    let used = ents.len();
+    ents.push((110, 0, "0.,0.,0.,50.,0.,0.".into()));
+    ents.push((100, 0, "0.,0.,0.,5.,0.,-5.,0.".into()));
+    ents.push((116, 0, "1.,2.,3.,0".into()));
+    ents.push((212, 0, "1,1,1.,1.,1,0.,0,0,0.,0.,0.,5HHello".into()));
+    let imp = iges_import(&iges_file(&ents)).unwrap();
+    assert_eq!(imp.bodies.len(), 1);
+    let first = 2 * used + 1;
+    let want = format!(
+        "2 free curves, 1 free point, 1 annotation not read: IGES import reads solids and surfaces (the first is DE {first} (type 110 form 0))"
+    );
+    assert_eq!(imp.warnings, [want]);
+}
+
 /// A B-spline surface whose u or v knots decrease (0, 9.8, 9.3, 1) is refused with a warning that
 /// names it, as a curve is, and the good patch beside it still comes in. It used to panic on an
 /// inverted clamp while its natural boundary was evaluated (#30880).
