@@ -29034,21 +29034,27 @@ fn a_cavity_walls_foot_rounded_past_a_pocket_touching_it_runs_on_across_the_pock
     }
 }
 
+/// The plate of [`a_bore_touching_the_top_of_a_bevel_rounds_through_both_ball_contacts`], on
+/// the side of y = 0 that `sign` names.
+fn bevel_with_a_touching_bore(sign: f64) -> Body {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    let y0 = if sign > 0.0 { 0.0 } else { -20.0 };
+    let plate = make_box([-20., y0, 0.], [40., 20., 15.]).unwrap();
+    let edge = edge_at(&plate, [0., 0., 15.]);
+    blend(&plate, Blend::Chamfer, &[edge], &[4.], &[], Corners::Filled).unwrap();
+    let bore = make_cylinder([0., 0., -1.], 4., 17.).unwrap();
+    boolean(plate, bore, BooleanOp::Subtract).unwrap().unwrap()
+}
+
 /// The 45-degree bevel z = 11 + y meets the top at y = 4. A bore of
 /// radius 4 at the origin touches that upper edge at one point. Reflecting
 /// the plate changes the order in which the four edges meet there.
 #[test]
 fn a_bore_touching_the_top_of_a_bevel_rounds_through_both_ball_contacts() {
-    use solidcore_ops::{boolean::boolean, BooleanOp};
     use solidcore_record::brep::Surface;
     all_fixes();
     for sign in [1.0, -1.0] {
-        let y0 = if sign > 0.0 { 0.0 } else { -20.0 };
-        let plate = make_box([-20., y0, 0.], [40., 20., 15.]).unwrap();
-        let edge = edge_at(&plate, [0., 0., 15.]);
-        blend(&plate, Blend::Chamfer, &[edge], &[4.], &[], Corners::Filled).unwrap();
-        let bore = make_cylinder([0., 0., -1.], 4., 17.).unwrap();
-        let body = boolean(plate, bore, BooleanOp::Subtract).unwrap().unwrap();
+        let body = bevel_with_a_touching_bore(sign);
         let pick = edge_at(&body, [2.4, sign * 3.2, 14.2]);
         let chain = tangent_chain(&body, None, &[pick], &[], PI / 360.).unwrap();
         assert_eq!(chain.members.len(), 4);
@@ -29101,4 +29107,98 @@ fn a_bore_touching_the_top_of_a_bevel_rounds_through_both_ball_contacts() {
         let (read, _) = Body::from_record(&record, true).unwrap();
         assert!(read.check(CheckLevel::All).unwrap().is_valid());
     }
+}
+
+/// A finish judge runs on another thread while the fillet is built on a copy. Move the
+/// original 100 mm in x during that window. The newer body must survive the refused
+/// installation, and an ordered retry on the moved body must succeed.
+#[test]
+fn a_touching_bore_round_keeps_a_concurrent_move() {
+    use solidcore_ops::body::FinishJudge;
+    use solidcore_record::brep::Surface;
+    use std::sync::OnceLock;
+
+    static SUBJECT: OnceLock<Body> = OnceLock::new();
+    /// The least x of the moved body, as the judge measured it after its move.
+    static MOVED: OnceLock<f64> = OnceLock::new();
+    fn min_x(body: &Body) -> f64 {
+        let (_, order) = body.to_record().unwrap();
+        body.edge_samples(&order, &[0., 1.])
+            .unwrap()
+            .into_iter()
+            .flatten()
+            .map(|p| p[0])
+            .reduce(f64::min)
+            .unwrap()
+    }
+    // (the judge's signature; a panic in it is swallowed, so the test asserts what it stored)
+    #[allow(clippy::needless_pass_by_value)]
+    fn moves(_: Body) -> Option<bool> {
+        if MOVED.get().is_none() {
+            let body = SUBJECT.get().unwrap();
+            body.transform(&[
+                [1., 0., 0., 0.],
+                [0., 1., 0., 0.],
+                [0., 0., 1., 0.],
+                [100., 0., 0., 1.],
+            ])
+            .unwrap();
+            MOVED.set(min_x(body)).unwrap();
+        }
+        None
+    }
+
+    all_fixes();
+    let body = SUBJECT.get_or_init(|| bevel_with_a_touching_bore(1.));
+    let faces = body.counts().unwrap()[0];
+    assert!((min_x(body) + 20.).abs() < 1e-8);
+    let chain_at = |x: f64| {
+        let pick = edge_at(body, [x + 2.4, 3.2, 14.2]);
+        let chain = tangent_chain(body, None, &[pick], &[], PI / 360.).unwrap();
+        assert_eq!(chain.members.len(), 4);
+        chain.members
+    };
+    let got = blend_with(
+        body,
+        Blend::Round,
+        &chain_at(0.),
+        &[0.2],
+        &[],
+        Corners::Filled,
+        BlendOptions {
+            judge: Some(FinishJudge(moves)),
+            ..BlendOptions::default()
+        },
+    );
+    let moved = MOVED.get().copied();
+    assert!(
+        moved.is_some_and(|x| (x - 80.).abs() < 1e-8),
+        "the judge's move: {moved:?}"
+    );
+    assert!(matches!(got, Err(Error::ChangedMeanwhile)), "{got:?}");
+    assert_eq!(
+        body.counts().unwrap()[0],
+        faces,
+        "the body as the move left it"
+    );
+    assert!((min_x(body) - 80.).abs() < 1e-8);
+    let made = blend_ordered(
+        body,
+        &body.own_order(),
+        Blend::Round,
+        &chain_at(100.),
+        &[0.2],
+        &[],
+        Corners::Filled,
+        BlendOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(made.dropped, vec![false; 4]);
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+    let (record, _) = body.to_record().unwrap();
+    let bridge = Vec3::new(100., 0., 14.8);
+    assert!(record.faces.iter().any(|face| matches!(
+        &face.surface,
+        Surface::Torus { frame, .. } if (Vec3::from(frame.origin) - bridge).length() < 1e-8
+    )));
 }

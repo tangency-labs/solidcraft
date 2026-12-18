@@ -4023,6 +4023,8 @@ fn crossing_in_turns(
 /// rails with two end edges, or an asked edge is not found again. The rounds are not built
 /// together there: that corner is not the rolling ball's, and builds or fails the result's
 /// check as the radius changes. A cancellation, and the session running out of fuel.
+/// [`Error::ChangedMeanwhile`] if the body changed between resolving the picked edges and
+/// installing the result. The newer edit stays in the body.
 fn touching_faces_first(
     body: &Body,
     asked: Asked<'_>,
@@ -4035,6 +4037,9 @@ fn touching_faces_first(
         edge_turns,
     } = asked;
     let stop = |e: &Error| matches!(e, Error::Cancelled | Error::OutOfFuel { .. });
+    // Picks and the touching plan read the body separately. A copy keeps native edge
+    // positions, but they name the planned edges only while the B-rep is unchanged.
+    let before = body.stamp();
     let Some(places) = native_places(body, order, edges)? else {
         return Ok(None);
     };
@@ -4068,7 +4073,10 @@ fn touching_faces_first(
     let Some(first_round) = rounds.first() else {
         return Ok(None);
     };
-    let mut out = body.copy()?;
+    let (mut out, seen) = body.copy_counted()?;
+    if body.stamp() != before {
+        return Err(Error::ChangedMeanwhile);
+    }
     with_body("blend_touching_faces", &out, |_, b| {
         let native = b.edge_list().to_vec();
         for (i, place) in places.iter().enumerate() {
@@ -4260,7 +4268,9 @@ fn touching_faces_first(
         made.sort_unstable();
         Ok(Ok::<_, Error>(made))
     })??;
-    body.take_from(&out);
+    if !body.take_from_unchanged(&out, seen) {
+        return Err(Error::ChangedMeanwhile);
+    }
     // an asked edge is dropped where a larger round took all that the cut left of it
     let dropped = (0..edges.len())
         .map(|i| {
