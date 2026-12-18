@@ -107,6 +107,7 @@ mod attempt_features;
 mod carry_on;
 mod exact_round;
 mod past_opening;
+mod past_voids;
 mod resize;
 mod rim_cone;
 mod room;
@@ -3665,6 +3666,41 @@ fn blend_impl_in(
                 }
                 // a vertex whose plan cannot be read: the kernel's refusal stands
                 Ok(None) | Err(_) => Err(refused),
+            }
+        }
+        other => other,
+    };
+    let blended = match blended {
+        // (not upstream, tangency-labs/solidcraft#34666) a blend refused because its band would
+        // break through into a void (a closed hollow inside the part): the blend on the part
+        // with its voids filled, the voids cut again ([`past_voids::blend_past_voids`])
+        Err(
+            refused @ Error::TooLarge {
+                why: Some(RoomReason::BreaksThrough),
+                ..
+            },
+        ) if matches!(kind, Blend::Round | Blend::Chamfer)
+            && in_turn == InTurn::No
+            && corners == Corners::Filled
+            && setbacks.is_empty()
+            && edge_turns.is_empty() =>
+        {
+            let note = crate::session::note();
+            match past_voids::blend_past_voids(body, order, kind, edges, &each, options) {
+                Ok(Some(made)) => {
+                    return Ok(Blended {
+                        dropped: vec![false; edges.len()],
+                        holes: Vec::new(),
+                        made,
+                    });
+                }
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                    return Err(e)
+                }
+                Ok(None) | Err(_) => {
+                    crate::session::note_back(note);
+                    Err(refused)
+                }
             }
         }
         other => other,
