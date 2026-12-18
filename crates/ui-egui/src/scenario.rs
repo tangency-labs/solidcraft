@@ -224,7 +224,11 @@ fn new_app() -> Box<SolveApp> {
     app.preferences.my_library_folder.clear();
     // Nor does a frame read the developer's own opt-out: a scenario starts with statistics as a
     // user who set nothing has them (#34469).
-    app.usage.env_off = false;
+    #[cfg(feature = "usage-stats")]
+    #[cfg(feature = "usage-stats")]
+    {
+        app.usage.env_off = false;
+    }
     app
 }
 
