@@ -126,6 +126,52 @@ pub enum TriangleError {
     Collapsed,
 }
 
+fn rounded(p: Vec3) -> Vec3 {
+    Vec3::from(p.to_f32().map(f64::from))
+}
+
+// A non-degenerate fill triangle defines a plane. As soon as any other
+// surviving corner is outside it the fill spans three dimensions. Ignore
+// unused positions and triangles that the stream will omit.
+fn spans_volume(mesh: &Mesh, encode: fn(Vec3) -> Vec3) -> bool {
+    let mut plane = None;
+    for tri in &mesh.triangles {
+        let Some(points) = mesh.tri(tri) else {
+            continue;
+        };
+        let [a, b, c] = points.map(encode);
+        let (u, v) = (b - a, c - a);
+        let normal = u.cross(v);
+        if normal == Vec3::ZERO {
+            continue;
+        }
+        let (origin, n, bounds): (Vec3, Vec3, Vec3) = *plane.get_or_insert_with(|| {
+            // Bound the rounding error of the scalar triple product even
+            // when the two terms of a cross product component nearly cancel.
+            let bounds = Vec3::new(
+                (u.y * v.z).abs() + (u.z * v.y).abs(),
+                (u.z * v.x).abs() + (u.x * v.z).abs(),
+                (u.x * v.y).abs() + (u.y * v.x).abs(),
+            );
+            (a, normal, bounds)
+        });
+        for p in [a, b, c] {
+            let d = p - origin;
+            let scale = d.x.abs() * bounds.x + d.y.abs() * bounds.y + d.z.abs() * bounds.z;
+            if d.dot(n).abs() > 16. * f64::EPSILON * scale {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// A thin solid can round to coincident sheets in any orientation. A fill
+/// that was already planar is still a valid surface.
+pub fn loses_thickness(mesh: &Mesh) -> bool {
+    !spans_volume(mesh, rounded) && spans_volume(mesh, std::convert::identity)
+}
+
 /// Corners and unit shading normals in stream order. Missing normals use the triangle plane.
 /// Flag the zero-area triangles that the reader would discard at single precision.
 pub fn fill_triangles(
@@ -134,7 +180,7 @@ pub fn fill_triangles(
     mesh.triangles.iter().map(|tri| {
         let pts = mesh.tri(tri).ok_or(TriangleError::InvalidIndex)?;
         let [a, b, c] = pts;
-        let [x, y, z] = pts.map(|p| Vec3::from(p.to_f32().map(f64::from)));
+        let [x, y, z] = pts.map(rounded);
         if (y - x).cross(z - x) == Vec3::ZERO {
             return Err(TriangleError::Collapsed);
         }
@@ -262,6 +308,39 @@ mod tests {
             export::TriangleError::InvalidIndex
         );
         assert!(!export::covers_planar_faces(&mesh, 1, |_| Some(3.)));
+    }
+
+    #[test]
+    fn export_checks_thickness_normal_to_an_oblique_plane() {
+        use solidcore_record::Vec3;
+        let prism = |base: f64, offset: f64| {
+            let cap = [
+                Vec3::new(base, base, 0.),
+                Vec3::new(base + 16., base + 16., 0.),
+                Vec3::new(base + 16., base + 16., 16.),
+                Vec3::new(base, base, 16.),
+            ];
+            let delta = Vec3::new(offset, -offset, 0.);
+            let mut mesh = cad_mesh::Mesh {
+                positions: cap.into_iter().chain(cap.map(|p| p + delta)).collect(),
+                triangles: vec![[0, 1, 2], [0, 2, 3], [4, 6, 5], [4, 7, 6]],
+                ..Default::default()
+            };
+            for a in 0..4 {
+                let b = (a + 1) % 4;
+                mesh.triangles.extend([[a, a + 4, b], [b, a + 4, b + 4]]);
+            }
+            mesh
+        };
+        let mut mesh = prism(16_777_216., 0.25);
+        mesh.positions.push(Vec3::new(1., 2., 3.)); // unused
+        assert!(export::loses_thickness(&mesh));
+        mesh.triangles.truncate(4); // both caps survive, no collapsed triangles
+        assert!(export::loses_thickness(&mesh));
+        mesh.triangles.truncate(2);
+        assert!(!export::loses_thickness(&mesh));
+        assert!(!export::loses_thickness(&prism(0., 0.25)));
+        assert!(!export::loses_thickness(&prism(16_777_216., 4.)));
     }
 
     #[test]

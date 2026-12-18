@@ -90,9 +90,17 @@ fn weld(mesh: &Mesh, eps: f64, min_height: f64) -> (Vec<P>, Vec<(T, Color)>) {
     }
     (points, faces)
 }
+const MAX_STITCH_CANDIDATES: usize = 4_000_000;
+
 // Split boundary triangles where another boundary vertex lies on their side.
-// Restrict the search interval to the dominant axis of each segment.
-fn stitch(points: &[P], faces: &mut Vec<(T, Color)>, eps: f64) {
+// Charge every visit to the shared budget, including vertices rejected by the
+// bounding box. Drawings with many overlapping bounds can still be expensive.
+fn stitch(
+    points: &[P],
+    faces: &mut Vec<(T, Color)>,
+    eps: f64,
+    remaining: &mut usize,
+) -> Option<()> {
     for _ in 0..8 {
         let edges = incidences(faces);
         let mut ids = Vec::new();
@@ -104,7 +112,7 @@ fn stitch(points: &[P], faces: &mut Vec<(T, Color)>, eps: f64) {
         ids.sort_unstable();
         ids.dedup();
         if ids.is_empty() {
-            return;
+            return Some(());
         }
         let sorted: [Vec<usize>; 3] = std::array::from_fn(|k| {
             let mut v = ids.clone();
@@ -119,17 +127,29 @@ fn stitch(points: &[P], faces: &mut Vec<(T, Color)>, eps: f64) {
             }
             let delta = sub(points[b], points[a]);
             let l = dot(delta, delta);
-            let k = (0..3)
-                .max_by(|&i, &j| delta[i].abs().total_cmp(&delta[j].abs()))
-                .unwrap_or(0);
-            let min = points[a][k].min(points[b][k]) - eps;
-            let max = points[a][k].max(points[b][k]) + eps;
-            let order = &sorted[k];
+            let min: P = std::array::from_fn(|k| points[a][k].min(points[b][k]) - eps);
+            let max: P = std::array::from_fn(|k| points[a][k].max(points[b][k]) + eps);
+            let windows = sorted
+                .each_ref()
+                .into_iter()
+                .enumerate()
+                .filter_map(|(k, order)| {
+                    let start = order.partition_point(|&i| points[i][k] < min[k]);
+                    let end = order.partition_point(|&i| points[i][k] <= max[k]);
+                    order.get(start..end)
+                });
+            let candidates = windows.min_by_key(|window| window.len())?;
+            if candidates.len() > *remaining {
+                *remaining = 0;
+                return None;
+            }
+            *remaining -= candidates.len();
             let mut chain = Vec::new();
-            for &m in &order[order.partition_point(|&i| points[i][k] < min)
-                ..order.partition_point(|&i| points[i][k] <= max)]
-            {
-                if m == a || m == b {
+            for &m in candidates {
+                if m == a
+                    || m == b
+                    || (0..3).any(|k| points[m][k] < min[k] || points[m][k] > max[k])
+                {
                     continue;
                 }
                 let d = sub(points[m], points[a]);
@@ -150,7 +170,7 @@ fn stitch(points: &[P], faces: &mut Vec<(T, Color)>, eps: f64) {
             let Some(&c) = tri.iter().find(|&&x| x != a && x != b) else {
                 continue;
             };
-            chain.sort_by(|x, y| x.0.total_cmp(&y.0));
+            chain.sort_by(|x, y| x.0.total_cmp(&y.0).then_with(|| x.1.cmp(&y.1)));
             let mut last = a;
             let mut replacement = Vec::new();
             for (_, m) in chain.into_iter().chain(std::iter::once((1., b))) {
@@ -168,10 +188,11 @@ fn stitch(points: &[P], faces: &mut Vec<(T, Color)>, eps: f64) {
             }
         }
         if add.is_empty() {
-            return;
+            return Some(());
         }
         faces.extend(add);
     }
+    Some(())
 }
 fn parts(points: &[P], faces: &[(T, Color)]) -> Option<Vec<Part>> {
     if faces.is_empty() {
@@ -238,10 +259,19 @@ fn parts(points: &[P], faces: &[(T, Color)]) -> Option<Vec<Part>> {
         if balance.values().any(|&v| v != (2, 0)) || vol.abs() < 1e-12 || queue.len() > 50000 {
             return None;
         }
+        // The flood fill uses either orientation according to its seed. Recover
+        // the orientation most input faces support before interpreting volume.
+        let kept = queue.len() - flipped;
+        if flipped == kept {
+            return None;
+        }
+        let source_volume = if flipped > kept { -vol } else { vol };
+        if source_volume < 0. && queue.len() != faces.len() {
+            // A mostly inward shell may enclose a void. These parts are converted
+            // independently, so emitting it here could fill a design's cavity.
+            return None;
+        }
         if vol < 0. {
-            if flipped * 2 < queue.len() && queue.len() != faces.len() {
-                return None;
-            }
             for t in m.indices.as_chunks_mut::<3>().0 {
                 t.swap(1, 2);
             }
@@ -254,6 +284,11 @@ fn parts(points: &[P], faces: &[(T, Color)]) -> Option<Vec<Part>> {
     Some(parts)
 }
 pub fn shells(mesh: &Mesh) -> Option<Vec<Part>> {
+    let mut remaining = MAX_STITCH_CANDIDATES;
+    shells_with_budget(mesh, &mut remaining)
+}
+
+fn shells_with_budget(mesh: &Mesh, remaining: &mut usize) -> Option<Vec<Part>> {
     // Vertex coincidence and triangle height have different meanings. A long,
     // very narrow facet may still be the only wall along a machined edge.
     for (eps, min_height) in [
@@ -266,7 +301,7 @@ pub fn shells(mesh: &Mesh) -> Option<Vec<Part>> {
         (0.0025, 1e-8),
     ] {
         let (points, mut faces) = weld(mesh, eps, min_height);
-        stitch(&points, &mut faces, eps);
+        stitch(&points, &mut faces, eps, remaining)?;
         // A split can emit a collinear child even if its parent was sound.
         // On the narrow-facet path reject children too small for the kernel.
         if min_height < eps
@@ -324,7 +359,9 @@ fn cancel_pairs(mesh: &Mesh) -> Option<Mesh> {
 /// Recover a single drawing with verified closed plane boundaries. Preserve
 /// disconnected shells as regions of the same body, with independent indices.
 pub fn closed_drawing(mesh: &Mesh) -> Option<Part> {
-    let parts = shells(mesh).or_else(|| shells(&cancel_pairs(mesh)?))?;
+    let mut remaining = MAX_STITCH_CANDIDATES;
+    let parts = shells_with_budget(mesh, &mut remaining)
+        .or_else(|| shells_with_budget(&cancel_pairs(mesh)?, &mut remaining))?;
     let mut joined = Mesh::default();
     for part in parts {
         let offset = joined.points.len();
@@ -366,6 +403,58 @@ fn closed_drawing_keeps_both_shells_and_cancels_only_opposite_pairs() {
     assert!(part.mesh.indices[12..].iter().all(|&i| (4..8).contains(&i)));
     mesh.indices.swap(27, 28);
     assert!(cancel_pairs(&mesh).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn stitch_prunes_shared_coordinate_spans_and_charges_repeated_queries() {
+    let mut points = Vec::new();
+    let mut faces = Vec::new();
+    for i in 0..128 {
+        let y = f64::from(i) * 4.;
+        let n = points.len();
+        points.extend([[0., y, 0.], [100., y, 0.], [50., y + 1., 0.]]);
+        faces.push(([n, n + 1, n + 2], None));
+    }
+    let original = faces.clone();
+    let mut remaining = 9 * faces.len();
+    assert_eq!(stitch(&points, &mut faces, 0.001, &mut remaining), Some(()));
+    assert_eq!(faces, original);
+    // Sharing this budget across a retry keeps the total number of visits
+    // bounded even when several tolerances inspect the same drawing.
+    assert_eq!(stitch(&points, &mut faces, 0.005, &mut remaining), None);
+    assert_eq!(remaining, 0);
+    assert_eq!(faces, original);
+}
+
+#[cfg(test)]
+#[test]
+fn shell_majority_keeps_a_cavity_from_becoming_a_solid_in_any_face_order() {
+    let points = [
+        [0., 0., 0.],
+        [10., 0., 0.],
+        [0., 10., 0.],
+        [0., 0., 10.],
+        [1., 1., 1.],
+        [2., 1., 1.],
+        [1., 2., 1.],
+        [1., 1., 2.],
+    ];
+    let outward = [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]];
+    let outer = outward.map(|face| (face, None));
+    let mut cavity = outward.map(|[a, b, c]| ([a + 4, c + 4, b + 4], None));
+    cavity[0].0.swap(1, 2);
+    let mut solid = outward.map(|face| (face, None));
+    solid[0].0.swap(1, 2);
+    for _ in 0..4 {
+        let drawing: Vec<_> = outer.into_iter().chain(cavity).collect();
+        assert!(parts(&points, &drawing).is_none());
+        assert_eq!(parts(&points, &solid).unwrap().len(), 1);
+        cavity.rotate_left(1);
+        solid.rotate_left(1);
+    }
+    solid[1].0.swap(1, 2);
+    assert!(parts(&points, &solid).is_none());
 }
 
 pub fn edge_defects(mesh: &Mesh) -> (usize, usize, Vec<[[f32; 3]; 2]>) {
@@ -510,6 +599,7 @@ pub fn independent_solids(mesh: &Mesh) -> (Vec<usize>, BTreeMap<usize, Mesh>) {
         return (labels, repaired);
     }
     let mut n = 0;
+    let mut remaining = MAX_STITCH_CANDIDATES;
     for (&id, (faces, lo, hi)) in &groups {
         if faces.len() < 4
             || faces.len() > 50000
@@ -580,7 +670,7 @@ pub fn independent_solids(mesh: &Mesh) -> (Vec<usize>, BTreeMap<usize, Mesh>) {
                 }
                 local.colors.push(mesh.colors[face]);
             }
-            let Some(mut parts) = shells(&local) else {
+            let Some(mut parts) = shells_with_budget(&local, &mut remaining) else {
                 continue;
             };
             if parts.len() != 1 {

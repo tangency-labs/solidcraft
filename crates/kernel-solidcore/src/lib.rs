@@ -614,14 +614,14 @@ pub use sew::sew_touching;
 pub use sew::sew_touching_traced;
 pub use solidcore_ops::edge_contacts::{EdgeOnFace, FlushEdges, SideEdges, flush_edges};
 pub use solidcore_ops::error::{DomeRefusal, DomeShape};
+/// Format-independent geometry recovery from faceted models.
+pub use solidcore_ops::facet_recovery;
 pub use solidcore_ops::measure::angle_between_deg;
 pub use solidcore_ops::measure::coaxial_overlap;
 pub use solidcore_ops::measure::cone_radius;
 pub use solidcore_ops::measure::distance_to_line;
 pub use solidcore_ops::measure::frame_z_deviation;
 pub use solidcore_ops::measure::rigid_pose_delta;
-/// Format-independent geometry recovery from faceted models.
-pub use solidcore_ops::facet_recovery;
 pub use solidcore_tess::DisplayGuide;
 pub use solidcore_tess::DisplayGuidePoint;
 pub use solidcore_tess::GuidedMesh;

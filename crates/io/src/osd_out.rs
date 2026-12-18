@@ -2,8 +2,8 @@
 //! with identity placement. Source-file transforms must not be applied a second time.
 use super::{IoError, Mesh, Result, Vec3};
 use solidcraft_doc::ModelBody;
-use solidcraft_osd::export;
 use solidcraft_kernel::{Body, FaceSurface};
+use solidcraft_osd::export;
 
 pub(super) fn verified_planar_mesh(body: &Body, chord: f64) -> Option<Mesh> {
     let record = body.record();
@@ -128,9 +128,7 @@ impl Stream {
                 self.vertex(p)?;
             }
         }
-        // Two opposite faces can survive rounding as coincident sheets even when
-        // the entire thickness of the body has disappeared along one axis.
-        if first || (collapsed != 0 && lost_axis(mesh)) {
+        if first || export::loses_thickness(mesh) {
             return Err(IoError::Invalid("An OSD body collapsed at float32 precision. Move the model closer to the origin.".into()));
         }
         self.record(&[1])?;
@@ -169,14 +167,6 @@ impl Stream {
         }
         Ok(())
     }
-}
-
-fn lost_axis(mesh: &Mesh) -> bool {
-    let Some(&first) = mesh.positions.first() else { return false };
-    let original = <[f64; 3]>::from(first);
-    let encoded = first.to_f32();
-    (0..3)
-        .any(|i| mesh.positions.iter().all(|p| p.to_f32()[i] == encoded[i]) && mesh.positions.iter().any(|&p| <[f64; 3]>::from(p)[i] != original[i]))
 }
 
 pub(super) fn write(items: &[(&ModelBody, Mesh)], notes: &mut Vec<String>) -> Result<Vec<u8>> {

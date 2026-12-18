@@ -1973,6 +1973,9 @@ pub(crate) struct Checkpoint {
     pub id: u64,
     pub document_id: String,
     pub doc: Arc<Document>,
+    // The original import (possibly older than this checkpoint) and the bytes it represents.
+    opened_import: Option<Arc<Document>>,
+    imported_osd: Option<Arc<[u8]>>,
     // Absent until a Form command needs to preserve this checkpoint's editor.
     form: Option<Arc<Option<Box<forms_prototype::Form>>>>,
     pub active_sketch: Option<u64>,
@@ -6336,6 +6339,8 @@ impl Session {
             id,
             document_id: self.document_id.clone(),
             doc: self.doc.clone(),
+            opened_import: self.opened_import.clone(),
+            imported_osd: self.imported_osd.clone(),
             form: None,
             active_sketch: self.active_sketch,
             sketching_view: self.sketching_view,
@@ -6397,6 +6402,8 @@ impl Session {
         });
         self.doc_generation = self.doc_generation.wrapping_add(1);
         self.doc = c.doc;
+        self.opened_import = c.opened_import;
+        self.imported_osd = c.imported_osd;
         self.document_id = c.document_id;
         self.design_revision = solidcraft_doc::ids::new_design_revision();
         // A row put on the design after the checkpoint is gone with it.

@@ -361,17 +361,128 @@ pub struct DrawnPolygons {
     pub closed: bool,
 }
 
+type Boundary = BTreeMap<(usize, usize), i32>;
+
+// Orient every triangle alike and cancel internal edges. The remaining
+// contours have the same winding field as the union of the triangles.
+fn fill_boundary(mesh: &Mesh, group: &[usize], project: impl Fn(Point) -> [f64; 2]) -> Boundary {
+    let mut balance = Boundary::new();
+    for tri in group.as_chunks::<3>().0 {
+        let mut tri = *tri;
+        let [a, b, c] = tri.map(|i| project(mesh.points[i].map(f64::from)));
+        let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        if area == 0. {
+            continue;
+        }
+        if area < 0. {
+            tri.swap(1, 2);
+        }
+        for (a, b) in sides(tri) {
+            *balance.entry((a.min(b), a.max(b))).or_default() += if a < b { 1 } else { -1 };
+        }
+    }
+
+    balance.retain(|_, count| *count != 0);
+    balance
+}
+
+// Most drawings encode exactly the same boundary at stream precision. Compare
+// directed edges independently of loop start, without intersecting thousands
+// of coincident segments or charging them to the overlay budget.
+fn outline_boundary(
+    mesh: &Mesh,
+    points: &[Point],
+    rings: &Loops,
+    forward: bool,
+) -> Option<Boundary> {
+    let vertex = |i: usize| {
+        let key = Mesh::vertex_key(points.get(i)?.map(|x| x as f32));
+        mesh.ids.get(&key).copied()
+    };
+    let mut outline = Boundary::new();
+    for ring in rings {
+        for (&i, &j) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+            let (a, b) = (vertex(i)?, vertex(j)?);
+            if a == b {
+                return None;
+            }
+            let sign = if (a < b) == forward { 1 } else { -1 };
+            if outline.insert((a.min(b), a.max(b)), sign).is_some() {
+                return None;
+            }
+        }
+    }
+    Some(outline)
+}
+
+fn projected_fill(
+    mesh: &Mesh,
+    balance: Boundary,
+    project: impl Fn(Point) -> [f64; 2],
+    edge_limit: usize,
+) -> Option<(Vec<Vec<[f64; 2]>>, usize)> {
+    let mut next = BTreeMap::<usize, Vec<usize>>::new();
+    let mut edges = 0;
+    for ((a, b), count) in balance {
+        edges += count.unsigned_abs() as usize;
+        if edges > edge_limit {
+            return None;
+        }
+        let (from, to) = if count > 0 { (a, b) } else { (b, a) };
+        next.entry(from)
+            .or_default()
+            .extend(std::iter::repeat_n(to, count.unsigned_abs() as usize));
+    }
+    let mut contours = Vec::new();
+    while let Some((&start, _)) = next.first_key_value() {
+        let mut contour = Vec::new();
+        let mut a = start;
+        loop {
+            contour.push(project(mesh.points[a].map(f64::from)));
+            let outgoing = next.get_mut(&a)?;
+            let b = outgoing.pop()?;
+            if outgoing.is_empty() {
+                next.remove(&a);
+            }
+            a = b;
+            if a == start {
+                break;
+            }
+        }
+        contours.push(contour);
+    }
+    (!contours.is_empty()).then_some((contours, edges))
+}
+
+fn twice_area_2d(ring: &[[f64; 2]]) -> f64 {
+    let Some(&[x, y]) = ring.first() else {
+        return 0.;
+    };
+    ring.iter()
+        .zip(ring.iter().cycle().skip(1))
+        .map(|(&[a, b], &[c, d])| (a - x) * (d - y) - (b - y) * (c - x))
+        .sum()
+}
+
 /// Recover polygon trim loops from ordered double-precision line records.
 /// Only accept a complete set of faces. Each outline must close and account
-/// for the plane, extents and signed area of its own triangle draw call.
+/// for the plane and covered region of its own triangle draw call.
 pub fn drawn_polygons(
     mesh: &Mesh,
     draw_ends: &[usize],
     polygon_edges: &[(usize, Vec<[Point; 2]>)],
 ) -> Option<DrawnPolygons> {
+    use i_overlay::{
+        core::{fill_rule::FillRule, overlay_rule::OverlayRule},
+        float::single::SingleFloatOverlay,
+    };
     if draw_ends.len() != polygon_edges.len() || draw_ends.is_empty() {
         return None;
     }
+    // Bound the worst-case pairwise intersections of overlapping contours.
+    // Over-budget drawings can still use the original triangle geometry.
+    const MAX_OVERLAY_EDGES: usize = 2048;
+    let mut overlay_budget = 8 * MAX_OVERLAY_EDGES * MAX_OVERLAY_EDGES;
     let mut ids = HashMap::new();
     let mut points = Vec::new();
     let mut patches = Vec::new();
@@ -404,6 +515,13 @@ pub fn drawn_polygons(
         let eps = lo.into_iter().chain(hi).map(f64::abs).fold(1., f64::max)
             * f64::from(f32::EPSILON)
             * 4.;
+        let in_plane = |p| (-eps..=eps).contains(&dot(sub(p, origin), normal));
+        if group
+            .iter()
+            .any(|&i| !in_plane(mesh.points[i].map(f64::from)))
+        {
+            return None;
+        }
         let mut rings = Vec::new();
         let mut ring = Vec::new();
         let mut last = None;
@@ -415,7 +533,7 @@ pub fn drawn_polygons(
                 low[k] = low[k].min(a[k]);
                 high[k] = high[k].max(a[k]);
             }
-            if dot(sub(a, origin), normal).abs() > eps {
+            if !in_plane(a) {
                 return None;
             }
             let mut index = |p: Point| {
@@ -470,6 +588,47 @@ pub fn drawn_polygons(
         {
             return None;
         }
+        let drop = (0..3).max_by(|&a, &b| normal[a].abs().total_cmp(&normal[b].abs()))?;
+        let (u, v) = ((drop + 1) % 3, (drop + 2) % 3);
+        let project = |p: Point| [p[u] - origin[u], p[v] - origin[v]];
+        let boundary = fill_boundary(mesh, group, project);
+        if outline_boundary(mesh, &points, &rings, normal[drop] > 0.).as_ref() != Some(&boundary) {
+            let (fill, fill_edges) = projected_fill(
+                mesh,
+                boundary,
+                project,
+                MAX_OVERLAY_EDGES.checked_sub(edges.len())?,
+            )?;
+            let outline: Vec<Vec<_>> = rings
+                .iter()
+                .map(|ring| ring.iter().map(|&i| project(points[i])).collect())
+                .collect();
+            let overlay_edges = fill_edges + edges.len();
+            overlay_budget = overlay_budget.checked_sub(overlay_edges * overlay_edges)?;
+            let difference = fill.overlay_as::<i64>(&outline, OverlayRule::Xor, FillRule::NonZero);
+            let twice_difference: f64 = difference
+                .iter()
+                .map(|shape| {
+                    shape
+                        .iter()
+                        .map(|ring| twice_area_2d(ring))
+                        .sum::<f64>()
+                        .abs()
+                })
+                .sum();
+            // Use the same f32 rounding allowance along each retained axis.
+            // The offset along the dropped axis cannot change the footprint.
+            let axis_eps =
+                |k: usize| lo[k].abs().max(hi[k].abs()).max(1.) * f64::from(f32::EPSILON) * 4.;
+            let (eps_u, eps_v) = (axis_eps(u), axis_eps(v));
+            let tolerance: f64 = edges
+                .iter()
+                .map(|&[a, b]| (a[v] - b[v]).abs() * eps_u + (a[u] - b[u]).abs() * eps_v)
+                .sum();
+            if twice_difference > tolerance {
+                return None;
+            }
+        }
         for r in &rings {
             for (&a, &b) in r.iter().zip(r.iter().cycle().skip(1)) {
                 let e = topology.entry((a.min(b), a.max(b))).or_default();
@@ -488,4 +647,93 @@ pub fn drawn_polygons(
         patches,
         closed,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn triangle(mesh: &mut Mesh, points: [Point; 3]) {
+        let [a, b, c] = points.map(|p| mesh.vertex(p.map(|x| x as f32)));
+        mesh.triangle(a, b, c);
+    }
+
+    fn quad(mesh: &mut Mesh, [a, b, c, d]: [Point; 4]) {
+        triangle(mesh, [a, b, c]);
+        triangle(mesh, [a, c, d]);
+    }
+
+    fn draw(mesh: &Mesh, rings: &[&[Point]]) -> Option<DrawnPolygons> {
+        let edges = rings
+            .iter()
+            .flat_map(|ring| ring.iter().zip(ring.iter().cycle().skip(1)))
+            .map(|(&a, &b)| [a, b])
+            .collect();
+        let end = mesh.indices.len() / 3;
+        drawn_polygons(mesh, &[end], &[(end, edges)])
+    }
+
+    #[test]
+    fn verifies_a_long_matching_outline_without_a_quadratic_overlay() {
+        let mut mesh = Mesh::default();
+        let at = |i: i32, y| [f64::from(i), y, 0.];
+        for i in 0..1439 {
+            quad(
+                &mut mesh,
+                [at(i, 0.), at(i, 1.), at(i + 1, 1.), at(i + 1, 0.)],
+            );
+        }
+        let mut ring: Vec<_> = (0..=1439)
+            .map(|i| at(i, 0.))
+            .chain((0..=1439).rev().map(|i| at(i, 1.)))
+            .collect();
+        ring.rotate_left(300);
+        assert!(draw(&mesh, &[&ring]).is_some());
+        ring[0][1] = 0.5;
+        assert!(draw(&mesh, &[&ring]).is_none());
+    }
+
+    #[test]
+    fn rejects_a_folded_fill_inside_a_planar_outline() {
+        let outline = [[0., 0., 0.], [4., 0., 4.], [4., 4., 4.], [0., 4., 0.]];
+        let mut mesh = Mesh::default();
+        for (&a, &b) in outline.iter().zip(outline.iter().cycle().skip(1)) {
+            triangle(&mut mesh, [a, b, [2., 2., 3.]]);
+        }
+        assert!(draw(&mesh, &[&outline]).is_none());
+    }
+
+    #[test]
+    fn rejects_a_different_outline_with_the_same_area_and_bounds() {
+        for z in [0., 100_000_000.] {
+            let rect = |x, y| [[x, 0., z], [y, 0., z], [y, 4., z], [x, 4., z]];
+            let mut mesh = Mesh::default();
+            quad(&mut mesh, rect(0., 1.));
+            quad(&mut mesh, rect(3., 4.));
+            let diamond = [[0., 2., z], [2., 0., z], [4., 2., z], [2., 4., z]];
+            assert!(draw(&mesh, &[&diamond]).is_none());
+        }
+    }
+
+    #[test]
+    fn accepts_the_same_holed_region_with_split_edges_and_rounding() {
+        // Double-precision outline coordinates round on the triangle path.
+        let point = |x, y| [12500.0002 + x, y, 0.];
+        let rect = |l, b, r, t| [point(l, b), point(r, b), point(r, t), point(l, t)];
+        let mut mesh = Mesh::default();
+        for r in [
+            rect(0., 0., 1., 4.),
+            rect(3., 0., 4., 4.),
+            rect(1., 0., 3., 1.),
+            rect(1., 3., 3., 4.),
+        ] {
+            quad(&mut mesh, r);
+        }
+        let outline = rect(0., 0., 4., 4.);
+        let mut hole = rect(1., 1., 3., 3.);
+        hole.reverse();
+        let face = draw(&mesh, &[&outline, &hole]).unwrap();
+        assert_eq!(face.patches[0].len(), 2);
+        assert!(!face.closed);
+    }
 }

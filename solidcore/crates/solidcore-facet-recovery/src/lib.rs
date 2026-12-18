@@ -25,8 +25,11 @@ impl Mesh {
     pub fn release_vertex_index(&mut self) {
         self.ids = HashMap::new();
     }
+    fn vertex_key(p: [f32; 3]) -> [u32; 3] {
+        p.map(|x| if x == 0.0 { 0 } else { x.to_bits() })
+    }
     pub fn vertex(&mut self, p: [f32; 3]) -> usize {
-        let key = p.map(|x| if x == 0.0 { 0 } else { x.to_bits() });
+        let key = Self::vertex_key(p);
         *self.ids.entry(key).or_insert_with(|| {
             self.points.push(p);
             self.points.len() - 1

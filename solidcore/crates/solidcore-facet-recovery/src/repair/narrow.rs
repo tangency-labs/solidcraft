@@ -90,10 +90,11 @@ pub(super) fn close_seams(points: &[P], faces: &mut Vec<(T, Color)>, tol: f64) {
 }
 
 pub(super) fn recover(mesh: &Mesh) -> Option<Vec<Part>> {
+    let mut remaining = MAX_STITCH_CANDIDATES;
     for eps in [0.001, 0.005, 0.0001] {
         let (p, mut f) = weld(mesh, eps, 1e-8);
         close_seams(&p, &mut f, 0.005);
-        stitch(&p, &mut f, eps);
+        stitch(&p, &mut f, eps, &mut remaining)?;
         close_seams(&p, &mut f, 0.005);
         if let Some(result) = parts(&p, &f) {
             return Some(result);

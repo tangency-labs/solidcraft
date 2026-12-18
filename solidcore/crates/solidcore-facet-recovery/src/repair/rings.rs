@@ -102,9 +102,10 @@ pub(super) fn recover(mesh: &Mesh, arcs: &[Circle]) -> Option<Vec<Part>> {
     if arcs.is_empty() {
         return None;
     }
+    let mut remaining = MAX_STITCH_CANDIDATES;
     for eps in [0.001, 0.005] {
         let (points, mut faces) = weld(mesh, eps, 1e-8);
-        stitch(&points, &mut faces, eps);
+        stitch(&points, &mut faces, eps, &mut remaining)?;
         if split(&points, &mut faces, arcs)? == 0 {
             continue;
         }
@@ -114,7 +115,7 @@ pub(super) fn recover(mesh: &Mesh, arcs: &[Circle]) -> Option<Vec<Part>> {
             }
         }
         narrow::close_seams(&points, &mut faces, 0.005);
-        stitch(&points, &mut faces, eps);
+        stitch(&points, &mut faces, eps, &mut remaining)?;
         if let Some(result) = parts(&points, &faces) {
             return Some(result);
         }

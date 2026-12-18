@@ -263,11 +263,28 @@ fn design_part(bytes: &[u8], file: &str, solid: bool, grouped: bool) -> Result<(
             json!({"summary":if closed {"Closed solid from verified planar boundaries"} else {"Surface from verified planar boundaries"},"items":[report]}),
         ));
     }
-    if grouped && attrs.polygon_edges.is_empty() && attrs.edges.is_empty() && arcs.is_empty() && attrs.planar_triangles == 0 {
-        return surface_document(mesh, attrs, name, file, report, None);
-    }
     let mut repaired_shells = repaired.is_some();
     let mut assembly = if large { solid::assembly(&mesh) } else { repaired };
+    // Mesh bodies export a fill and an ordinary outline without analytic hints.
+    // Test each drawing independently, but don't invent relief or convert an
+    // open drawing into a set of unrelated sheets.
+    let plain = grouped && attrs.polygon_edges.is_empty() && attrs.edges.is_empty() && arcs.is_empty() && attrs.planar_triangles == 0;
+    let prepared = if plain && assembly.is_none() {
+        let Ok(result @ (_, 0)) = solid::prepare(&mesh) else {
+            let reason = if large {
+                "The drawing exceeds the solid converter limit of 50,000 triangles."
+            } else {
+                "The drawing has no verified closed triangle shell."
+            };
+            let warning = repair::surface_report(&mesh, name, reason);
+            let (document, mut loss) = surface_document(mesh, attrs, name, file, report, None)?;
+            loss["items"].as_array_mut().ok_or("Invalid OSD loss report")?.push(warning);
+            return Ok((document, loss));
+        };
+        Some(result)
+    } else {
+        prepared
+    };
     if large && assembly.is_none() {
         return surface_document(mesh, attrs, name, file, report, Some("The model exceeds the solid converter limit of 50,000 triangles."));
     }

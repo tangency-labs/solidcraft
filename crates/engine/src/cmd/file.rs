@@ -7332,6 +7332,67 @@ Shape { geometry Box { size 2 2 2 } }",
     }
 
     #[test]
+    fn osd_checkpoint_restores_the_source_only_for_its_original_design() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tetra.osd");
+        let copy = dir.path().join("copy.osd");
+        let bytes = osd_tetrahedron([[0., 0., 0.], [6., 0., 0.], [0., 6., 0.], [0., 0., 6.]]);
+        std::fs::write(&path, &bytes).unwrap();
+        let mut session = Session::default();
+        let blank = session.checkpoint();
+        session.execute("doc.open", &json!({"path":path})).unwrap();
+        let original = session.checkpoint();
+        session.execute("solid.box", &json!({"corner":[20,0,0],"length":1,"width":1,"height":1})).unwrap();
+        let edited = session.checkpoint();
+        session.execute("file.new", &json!({})).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        session.restore_checkpoint(edited).unwrap();
+        session.execute("file.export", &json!({"path":copy})).unwrap();
+        assert_ne!(std::fs::read(&copy).unwrap(), bytes);
+        session.restore_checkpoint(original).unwrap();
+        session.execute("file.export", &json!({"path":copy})).unwrap();
+        assert_eq!(std::fs::read(copy).unwrap(), bytes);
+        session.restore_checkpoint(blank).unwrap();
+        assert!(session.imported_osd.is_none());
+        assert!(!session.unchanged_import());
+    }
+
+    #[test]
+    fn osd_grouped_fills_convert_only_closed_meshes_in_solid_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("parts.osd");
+        let copy = dir.path().join("exported.osd");
+        let a = osd_tetrahedron([[0., 0., 0.], [6., 0., 0.], [0., 6., 0.], [0., 0., 6.]]);
+        let b = osd_tetrahedron([[10., 0., 0.], [16., 0., 0.], [10., 6., 0.], [10., 0., 6.]]);
+        let mut bytes = a[..299].to_vec();
+        for drawing in [&a, &b] {
+            bytes.extend([5, 1]);
+            bytes.extend_from_slice(&drawing[299..]);
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        let mut session = Session::default();
+        session.execute("doc.open", &json!({"path":path,"osd_geometry":"mesh"})).unwrap();
+        assert_eq!(session.model.state().bodies.len(), 2);
+        assert!(session.model.state().bodies.iter().all(|b| b.body.is_mesh()));
+        session.execute("file.export", &json!({"path":copy,"curved_faces":"shaped"})).unwrap();
+        let opened = session.execute("doc.open", &json!({"path":copy,"osd_geometry":"solid"})).unwrap();
+        assert_eq!(opened["errors"], 0);
+        assert_eq!(session.model.state().bodies.len(), 2);
+        for b in &session.model.state().bodies {
+            assert!(!b.body.is_mesh() && !b.body.is_surface());
+            assert!((solidcraft_kernel::measure_mass(&b.body).unwrap().volume - 36.).abs() < 1e-6);
+        }
+        // Remove the last triangle of the second fill, retaining its outline.
+        let end = bytes.len() - 9;
+        bytes.drain(end - 3 * 13..end);
+        std::fs::write(&path, bytes).unwrap();
+        let opened = session.execute("doc.open", &json!({"path":path})).unwrap();
+        assert!(opened["loss_report"]["items"].as_array().unwrap().iter().any(|i| i["code"] == "preserved_source_surface"));
+        assert_eq!(session.model.state().bodies.len(), 2);
+        assert_eq!(session.model.state().bodies.iter().filter(|b| b.body.is_mesh()).count(), 1);
+    }
+
+    #[test]
     fn osd_precision_failure_preserves_the_existing_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("existing.osd");
