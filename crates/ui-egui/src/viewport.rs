@@ -16577,7 +16577,7 @@ mod tests {
             assert!(h.app.docs.views.unshow(owner));
             let events = vec![egui::Event::WindowFocused(false), egui::Event::PointerGone];
             if native {
-                h.app.raw_input_hook_with_pointers(&h.ctx, &mut egui::RawInput::default(), PointerFrame { lost: true, ..Default::default() });
+                h.app.raw_input_hook_with_input(&h.ctx, &mut egui::RawInput::default(), PointerFrame { lost: true, ..Default::default() });
                 h.frame_with(events);
             } else {
                 h.frame_with_input(events, PointerFrame { lost: true, ..Default::default() });
@@ -17222,6 +17222,26 @@ mod tests {
         h.frame_with(vec![button(end, false), egui::Event::PointerGone, touch(egui::TouchPhase::End, end)]);
         h.frames(2);
         assert_eq!(h.app.session.selection, selected, "lifting a navigation drag must not replay a selection click");
+    }
+
+    /// Pencil mode: a finger down when the window loses the focus never lifts, so it holds the
+    /// mouse's clicks back no longer.
+    #[test]
+    fn pencil_mode_a_lost_finger_frees_the_mouse() {
+        use egui::{Event, Modifiers, PointerButton, TouchPhase};
+        let mut h = pencil_box();
+        let ctx = h.ctx.clone();
+        let at = screen(&mut h, [5.0, 5.0, 10.0]);
+        let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let touch = Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase: TouchPhase::Start, pos: at, force: None };
+        let mut down = egui::RawInput { time: Some(1.0), events: vec![button(true), touch], ..Default::default() };
+        crate::pencil::filter(&mut h.app, &ctx, &mut down, &crate::pencil::PlatformTaps { finger_down: Some(at), ..Default::default() });
+        assert!(!down.events.iter().any(|e| matches!(e, Event::PointerButton { .. })), "the finger's press is held back");
+        let mut lost = egui::RawInput { time: Some(1.1), ..Default::default() };
+        crate::pencil::filter(&mut h.app, &ctx, &mut lost, &crate::pencil::PlatformTaps { lost: true, ..Default::default() });
+        let mut click = egui::RawInput { time: Some(1.2), events: vec![button(true), button(false)], ..Default::default() };
+        crate::pencil::filter(&mut h.app, &ctx, &mut click, &Default::default());
+        assert_eq!(click.events.iter().filter(|e| matches!(e, Event::PointerButton { .. })).count(), 2, "{:?}", click.events);
     }
 
     /// A viewport press cannot become a new widget press when its release leaves the open view.
