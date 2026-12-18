@@ -392,8 +392,8 @@ neighbours' offsets meet directly where the lens was, the edges between them at 
 vertices running on into each other along one curve.
 
 The second shape is a plane strip between two plane faces, a chamfer
-(`offset_executive/eliminated_strip.rs`): a plane face of one loop of four edges, two opposite
-edges of it (its rails) convex and on two plane faces N1 and N2 that both move and are not
+(`offset_executive/eliminated_strip.rs`): a plane face of one loop with two edges (its rails)
+convex and on two plane faces N1 and N2 that both move and are not
 parallel, the three planes parallel to one direction. Its inset is the part of its plane between
 the lines its neighbours' insets cut on it, which move towards each other at a constant rate:
 the edge event of a straight skeleton's wavefront [14]. With unit outward normals
@@ -412,6 +412,15 @@ the edge they would have had without the chamfer
 (`a_shell_thicker_than_a_chamfer_drops_the_chamfer_from_its_cavity`,
 `solidcore-ops/src/offset/tests.rs`). Between parallel faces (a rib's top) there is no such
 edge, and that event is the walls meeting across the rib.
+
+A four-edge strip has opposite rails. A strip with a clipped end can have more edges. For a merged
+inset of a solid, a single pair of straight rail edges must enclose all its trimmed boundary
+segments. An interval bound on the normal component along the ridge proves that the inset wedge
+stays inside the strip's inset over the body's box. Where a surviving planar face ends against
+one or more eliminated strips, its end run can still have length. Its endpoints must lie apart on
+the inset of a common surviving rail face, with the provisional trims and intermediate vertices on
+or outside that plane. The merge clips the run to the intersection line of the surviving faces,
+leaving their new edge (`a_shell_drops_chamfer_strips_where_their_ends_meet_another_bevel`).
 
 The third shape is a band a local operation closes, a face between two faces whose three
 surfaces are planes, cylinders and cones about one axis (a ring between a countersink's cone and
@@ -683,6 +692,28 @@ normal points away from its own axis: once a bore moves sideways toward the old 
 more than its radius, that middle lies across the new axis and the normal at the nearest point
 opposes the old one though both face their axes. Where that sign is not clear (its product with the
 radial offset under half the radius) or a point does not evaluate, the nearest-point rule decides.
+
+**A full turn given a coaxial cone or cylinder.** A moved face's UV loops are
+copied onto the surface it takes, so they keep the old surface's parameters. A cylinder's sweep
+parameter is its arc length, of period `2π r`: a side of radius 1 copied onto a coaxial cylinder
+of radius 1.5 runs two thirds of the way round, and its seam's two lines lift to two rulings, so
+the seam has no edge (`keeps_seams` refuses it as `OffsetFailure::SeamOpened`). A face that meets
+itself across its seam, on a bare cone or cylinder, given a bare coaxial one of its semi-angle
+(another radius), takes its own surface offset onto the given one instead
+(`coaxial_cone_on_own_parameters`): `Cone::create_offset_surface` keeps the net's knots and
+weights, so each parameter lands at its own angle and the loops and the seam lift whole. The
+offset is taken only where its net, cut to the face's domain, is proved within the body's
+tolerance of the given cone's equation (`implicit::off_surface_bound`), and for a cone on its own
+nappe (`implicit::cone_radius_floor`). A cone of another semi-angle is no offset of the face's
+surface and stays refused. A face that does not meet itself keeps its given surface: its edges
+are made again by the mitre, which gives them UV curves from their mates.
+
+The partial-round case is covered by
+`tangent_edges_a_round_given_a_wider_coaxial_cylinder_meets_its_sides_on_the_corner_side`
+in `solidcore-offset`'s `topology/brep/local_operation.rs` tests. It gives a 10 mm cube's
+r 2 round coaxial cylinders of r 2.3 and r 2.05 through `local_operation`, with both
+default and all fix sets, and checks a manifold solid against the closed-form volume
+`10 (96 + A)`, where `A` is the area of the corner square inside the new circle.
 
 **Moving faces** (`offset/offset_faces.rs`, `OffsetFacesExecutive`): the tangent blends on the
 named faces are taken off, the faces moved by a local operation onto their offset surfaces, and the

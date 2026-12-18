@@ -209,7 +209,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "bodies/faces/components: appearance.assign targets, and no look keys: the look is the one appearance.copy put in the clipboard. \
              Applies it atomically in one undo step; no dialogs.",
         ),
-    CommandSpec::new("appearance.favorite", "Favorite Look", crate::checked!("appearance.favorite", appearance_gestures::favorite)).icon("star").noundo().doc_only()
+    CommandSpec::new("appearance.favorite", "Favorite Look", crate::checked!("appearance.favorite", appearance_gestures::favorite)).icon("favorite_look").noundo().doc_only()
         .contract(&FAVORITE_CONTRACT).output(crate::schema::output_schema_for::<AppearanceFavoriteResult>)
         .params("look: appearance.assign look keys (appearance, or color/name/opacity/pbr); favorite: true to mark, false to unmark → the validated look and the preference; UI library preference only, no document change or dialogs."),
     CommandSpec::new("appearance.chain", "Appearance Chain", crate::checked!("appearance.chain", appearance_chain::chain)).icon("inspect").noundo()
@@ -256,6 +256,13 @@ pub static COMMANDS: &[CommandSpec] = &[
              then the runtime entries of the installed plugins. params is the command's description as prose; enabled says whether it can run now, \
              and disabled_reason why not (null when it can). engine.describe gives one command's schemas",
         ),
+    CommandSpec::new("engine.script_types", "Script Types", crate::checked!("engine.script_types", script_types)).any_part()
+        .icon("list")
+        .noundo()
+        .doc_only()
+        .contract(&SCRIPT_TYPES_CONTRACT)
+        .output(crate::schema::output_schema_for::<crate::schema::inspect::ScriptTypesResult>)
+        .params("commands?: [ids or families, e.g. \"solid.box\", \"sketch\"]. Returns {declarations, commands}: the TypeScript declarations (.d.ts) of what a run_script script can call, generated from the command registry: each command as a function taking its parameters as one object (its input schema as the type) and returning its result (its output schema), plus check, expect and cmd. Left out, every command (over a megabyte); give the families you use. Read-only."),
     CommandSpec::new("engine.describe", "Describe Command", crate::checked!("engine.describe", describe)).any_part()
         .icon("list")
         .noundo()
@@ -1132,7 +1139,8 @@ pub(super) fn face_rows(b: &solidcraft_doc::ModelBody) -> Result<Vec<ModelFace>>
                 Some(x) => x.surface,
                 None => solidcraft_kernel::face_surface(&b.body, f.index),
             };
-            let SurfaceFields { surface_type, cylinder, cone, sphere, torus } = surface_fields(FaceSurfaceKind::of_found(&b.body, f.index, found));
+            let SurfaceFields { surface_type, cylinder, cone, sphere, torus } =
+                surface_fields(solidcraft_kernel::face_surface_kind_of_found(&b.body, f.index, found));
             ModelFace {
                 index: f.index,
                 name: names.get(f.index).cloned(),
@@ -1193,6 +1201,24 @@ fn surface_fields(kind: FaceSurfaceKind) -> SurfaceFields {
         FaceSurfaceKind::Spline => only(SurfaceType::Spline),
         FaceSurfaceKind::Other => only(SurfaceType::Other),
     }
+}
+
+const SCRIPT_TYPES_CONTRACT: crate::schema::TypedContract<crate::schema::inspect::ScriptTypesParams> = crate::schema::TypedContract::new();
+
+/// The `.d.ts` of a code-mode script's globals (`crate::script_api::declarations`).
+fn script_types(_s: &mut Session, p: &Value) -> Result<Value> {
+    let p: crate::schema::inspect::ScriptTypesParams = serde_json::from_value(p.clone()).map_err(|e| bad("engine.script_types", e.to_string()))?;
+    let only: Vec<String> = p.commands.unwrap_or_default();
+    for o in &only {
+        if crate::script_api::selected(&[o.as_str()]).is_empty() {
+            let o = o.trim_end_matches('.');
+            return Err(bad("engine.script_types", format!("`{o}` is no command or command family a script can call{}", super::did_you_mean(o))));
+        }
+    }
+    let only: Vec<&str> = only.iter().map(String::as_str).collect();
+    let declarations = crate::script_api::declarations(&only);
+    let commands = crate::script_api::selected(&only).len();
+    typed_reply("engine.script_types", crate::schema::inspect::ScriptTypesResult { declarations, commands })
 }
 
 const DESCRIBE_CONTRACT: crate::schema::TypedContract<crate::schema::inspect::DescribeParams> = crate::schema::TypedContract::new();
@@ -1908,7 +1934,7 @@ fn face_kernel_info(s: &mut Session, p: &Value) -> Result<Value> {
         .ok_or_else(|| bad(CMD, format!("`{}` has {} faces; there is no face {face}", b.name, b.body.face_count())))?;
     let name = solidcraft_doc::naming::face_names(b).get(face).cloned().filter(|n| !n.is_empty());
     let found = if b.body.is_mesh() { None } else { solidcraft_kernel::face_surface(&b.body, face) };
-    let SurfaceFields { cylinder, cone, sphere, torus, .. } = surface_fields(FaceSurfaceKind::of_found(&b.body, face, found));
+    let SurfaceFields { cylinder, cone, sphere, torus, .. } = surface_fields(solidcraft_kernel::face_surface_kind_of_found(&b.body, face, found));
     let feature_time = |id: u64| {
         let name = s.doc.feature(id)?.name.clone();
         Some(KernelFeatureTime { id, name, ms: s.model.result(id).map(|r| r.ms) })
