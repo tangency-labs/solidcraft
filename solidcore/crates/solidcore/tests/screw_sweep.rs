@@ -2508,6 +2508,59 @@ fn a_screw_sections_deviation_covers_the_walls_definition() {
     assert!(widest > 1e-6, "{widest}");
 }
 
+/// Where the cylinder's seam cut falls within a knot's snap of the rail's knot, the space curve
+/// is trimmed to the knot; the wall's line runs over the same turn, so the two meet at their
+/// ends (the wall's net at the line's ends is the rail's ends).
+#[test]
+fn a_screw_sections_wall_line_ends_where_its_rail_does() {
+    let mut k = Kernel::default();
+    let flanks = m10_joined_flanks(&mut k, 3.0);
+    // the seam turned a hair off the profile's half-plane: the cuts fall just past the knots at
+    // the whole turns
+    let d = 3e-9;
+    let (s, c) = (det::sin(d), det::cos(d));
+    let cyl = cylinder_along(
+        O + Z * -2.0,
+        Vec3::new(c, s, 0.0),
+        Vec3::new(-s, c, 0.0),
+        4.5,
+        10.0,
+    );
+    let cyl_dom = cyl.natural_uv_domain_with_nurb(&k).unwrap();
+    let mut ends = 0;
+    for wall in &flanks {
+        let wall_dom = wall.natural_uv_domain_with_nurb(&k).unwrap();
+        k.work_counters.reset();
+        let (out, status) = wall.global_surface_intersect_with_partial(
+            &k,
+            &wall_dom,
+            &cyl,
+            &cyl_dom,
+            [true, true],
+            None,
+            None,
+        );
+        assert!(status.is_ok(), "{status:?}");
+        assert_eq!(k.work_counters.ssi_starts_solved(), 0, "the closed form");
+        assert_eq!(out.curves_3d.len(), 3, "one rail piece per turn");
+        for (i, curve) in out.curves_3d.iter().enumerate() {
+            let on_wall = out.surface1_uv_curves[i].as_ref().unwrap();
+            let ivl = curve.natural_interval();
+            for t in [ivl.min(), ivl.max()] {
+                let rail = curve.evaluate_point(&k, t).unwrap();
+                let uv = on_wall.evaluate_point(&k, t).unwrap();
+                let net =
+                    NetScope::with_net(&k, || wall.evaluate_point(&k, Point2::new(uv.x, uv.y)))
+                        .unwrap();
+                let gap = rail.distance(net);
+                assert!(gap <= 1e-12, "rail {i} at {t}: line end {gap} off");
+                ends += 1;
+            }
+        }
+    }
+    assert_eq!(ends, 12);
+}
+
 /// A cylinder tilted off the screw's axis within a thousandth of the tolerance over the wall's
 /// reach, but not over the heights its face covers: the closed form either declines or reports
 /// a deviation that holds every rail point's distance from the tilted cylinder. A coaxial one

@@ -587,13 +587,15 @@ pub(crate) fn intersect(
                 curve_3d.reverse_parameterization(k, &stretch)?;
             }
             let turn = Extent1d::from_min_max(qa, qb);
+            // The wall's line runs over the turn the space curve was trimmed to, a knot it
+            // snapped to included, so the two meet at their ends.
             let mut uv = if normal {
                 None
             } else {
                 Some(wall_iso_trim(
                     swapped,
                     p0,
-                    turn,
+                    Extent1d::from_min_max(trim_ivl.min(), trim_ivl.max()),
                     reversed,
                     curve_3d.natural_interval(),
                     None,
