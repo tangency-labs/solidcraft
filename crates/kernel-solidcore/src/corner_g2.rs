@@ -26,8 +26,9 @@
 //! rows and an interior map of least bending energy held to the faces, so they are G2 to every
 //! neighbour exactly (solidcore's `blend_setback`, tangency-labs/smlib#104). The patch fitted
 //! here is that corner's fallback only: a least-squares fit, it meets curvature only as closely
-//! as its grid resolves the hole, and between curvature rounds no grid up to
-//! [`solidcraft_geom::fill_matched::MAX_MATCHED_SPANS`] did (tangency-labs/solidcraft#34121).
+//! as its rows' weights against its fairness let it, and between curvature rounds no grid it
+//! searched did (tangency-labs/solidcraft#34121: 1.61e-3 against 1e-3 at 64 spans, where the
+//! station cap stops a nine-sided hole).
 
 use solidcraft_geom::fill_matched::MatchedFill;
 
