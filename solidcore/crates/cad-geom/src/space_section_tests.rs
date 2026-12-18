@@ -12,7 +12,7 @@ use crate::sketch::plane_normal;
 use crate::space_section::{
     FrameRefusal, close_joints, farthest_off, frame_section, frame_spans, one_curve_runs,
     points_on_one_line, section_frame, section_in_frame, short_segment, span_beziers,
-    span_in_frame, span_part, span_parts, vector_area,
+    span_in_frame, span_part, span_parts, vector_area, vector_area_and_rounding,
 };
 use crate::vec_geom::{Vec2Geom as _, Vec3Geom as _};
 
@@ -961,14 +961,14 @@ fn a_conics_area_is_exact_to_rounding_for_every_middle_weight() {
     );
 }
 
-/// Whether a section encloses an area is decided past its rounding (from the review of
-/// #33009). An arc of radius 1e6 through 1e-5 rad (a chord of 10) has terms of about 1e7 that
-/// cancel: closed by its chord it encloses its segment R² (θ − sin θ) / 2 ≈ R² θ³ / 12 =
-/// 8.33e-5, far past their rounding, and has its frame, square to the arc's axis; the arc and
-/// then the same arc back in two halves encloses none, whatever its rounding leaves.
+/// Whether a section encloses an area is decided past a proved bound on its rounding (from the
+/// review of #33009). An arc of radius 1e3 through 1e-2 rad (a chord of 10) closed by its chord
+/// encloses its segment R² (θ − sin θ) / 2 ≈ R² θ³ / 12 = 0.0833, far past the bound (about
+/// 3.4e-7 here), and has its frame, square to the arc's axis; the arc and then the same arc back
+/// in two halves encloses none, whatever its rounding leaves.
 #[test]
 fn whether_a_section_encloses_an_area_is_decided_past_its_rounding() {
-    let (radius, angle) = (1e6, 1e-5);
+    let (radius, angle) = (1e3, 1e-2);
     let center = Vec3::new(0.0, -radius, 0.0);
     let a = Vec3::ZERO;
     let end = rotate_about(a, center, Vec3::Z, angle);
@@ -1004,6 +1004,186 @@ fn whether_a_section_encloses_an_area_is_decided_past_its_rounding() {
         },
     ];
     assert!(section_frame(&there_and_back).is_none());
+}
+
+/// The bound holds for the loft's most pieces, 4096, and is what decides (from the review of
+/// #33009). A quarter annulus between radii 10 and 10 − δ about the origin, each rim in 2048
+/// arcs and closed by two radial lines, encloses π/4 (100 − (10 − δ)²) = π/4 (20 δ − δ²). Its
+/// bound about the centre, f0 = 2 γ(4098+256) Σ M with M = 3 r (|c − o| + r) + r² θ, is about
+/// 1.2e-6; about the centroid the frame takes (|c − o| ≤ 9) it is at most 1.9 f0. So with δ
+/// for 4 f0 of area it has its frame and with δ for f0 / 4 it has none, whatever the rounding
+/// (far smaller) left. And the bound is the section's own size's: a circle of radius 10 in
+/// 4096 arcs about (1e6, −2e6, 3e5) encloses 100π, within 1e-8 of it, with a bound under 1e-8
+/// of it, and has its frame.
+#[test]
+fn a_section_of_4096_pieces_is_decided_by_its_bound() {
+    let quarter = |delta: f64| {
+        let (n, h) = (2048_u32, FRAC_PI_2 / 2048.0);
+        let at = |r: f64, k: u32| {
+            let (sin, cos) = crate::det::sin_cos(h * f64::from(k));
+            Vec3::new(r * cos, r * sin, 0.0)
+        };
+        let inner = 10.0 - delta;
+        let mut spans: Vec<PathSpan> = (0..n)
+            .map(|k| PathSpan::Arc {
+                a: at(10.0, k),
+                center: Vec3::ZERO,
+                axis: Vec3::Z,
+                angle: h,
+            })
+            .collect();
+        spans.push(PathSpan::Line {
+            a: at(10.0, n),
+            b: at(inner, n),
+        });
+        spans.extend((0..n).map(|k| PathSpan::Arc {
+            a: at(inner, n - k),
+            center: Vec3::ZERO,
+            axis: Vec3::Z * -1.0,
+            angle: h,
+        }));
+        spans.push(PathSpan::Line {
+            a: at(inner, 0),
+            b: at(10.0, 0),
+        });
+        spans
+    };
+    let (_, f0) = vector_area_and_rounding(&quarter(1e-3), Vec3::ZERO).unwrap();
+    assert!(f0 > 1e-6 && f0 < 1.5e-6, "{f0}");
+    let enclosing = |area: f64| area / (5.0 * PI);
+    let above = quarter(enclosing(4.0 * f0));
+    let area = vector_area(&above, Vec3::ZERO).unwrap();
+    assert!((area.z - 4.0 * f0).abs() < 0.05 * f0, "{area:?} {f0}");
+    let frame = section_frame(&above).unwrap();
+    assert!(plane_normal(&frame).dist(Vec3::Z) < 1e-6, "{frame:?}");
+    assert!(section_frame(&quarter(enclosing(f0 / 4.0))).is_none());
+    // far from the origin
+    let center = Vec3::new(1e6, -2e6, 3e5);
+    let h = TAU / 4096.0;
+    let circle: Vec<PathSpan> = (0..4096_u32)
+        .map(|k| {
+            let (sin, cos) = crate::det::sin_cos(h * f64::from(k));
+            PathSpan::Arc {
+                a: center + Vec3::new(10.0 * cos, 10.0 * sin, 0.0),
+                center,
+                axis: Vec3::Z,
+                angle: h,
+            }
+        })
+        .collect();
+    let (area, bound) = vector_area_and_rounding(&circle, center).unwrap();
+    assert!((area.z - 100.0 * PI).abs() < 1e-8 * 100.0 * PI, "{area:?}");
+    assert!(bound < 1e-8 * 100.0 * PI, "{bound}");
+    let frame = section_frame(&circle).unwrap();
+    assert!(plane_normal(&frame).dist(Vec3::Z) < 1e-9);
+}
+
+/// A span's projection collapses only when bounds or its length say so (from the review of
+/// #33009): the lens of two conics (0,0) (5,5) (10,0) and back by (5,−5), weights 1, 1e20, 1,
+/// is framed with both conics, their ends 10 apart (a quadrature of such a conic sees only its
+/// apex). One closed cubic, (0,0) (30,0) (0,30) back to (0,0), is framed too, its ends one point
+/// and its middle 11.25·√2 = 15.9 away (the cubic at ½ is (11.25, 11.25)). A line of 1e-7 between
+/// them collapses: `Square` names it.
+#[test]
+fn a_span_collapses_only_where_its_bounds_or_length_say_so() {
+    let conic = |a: Vec3, m: Vec3, b: Vec3, w: f64| {
+        PathSpan::Bezier(
+            SpaceBezier::new(&[
+                HPoint::weighted(a, 1.0),
+                HPoint::weighted(m, w),
+                HPoint::weighted(b, 1.0),
+            ])
+            .unwrap(),
+        )
+    };
+    let (o, top, right, bottom) = (
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(5.0, 5.0, 0.0),
+        Vec3::new(10.0, 0.0, 0.0),
+        Vec3::new(5.0, -5.0, 0.0),
+    );
+    let lens = [conic(o, top, right, 1e20), conic(right, bottom, o, 1e20)];
+    let framed = frame_section(&lens).unwrap();
+    assert_eq!(framed.segs.len(), 2);
+    let cubic = |pts: [Vec3; 4]| {
+        PathSpan::Bezier(SpaceBezier::new(&pts.map(|p| HPoint::weighted(p, 1.0))).unwrap())
+    };
+    let loop_ = [cubic([
+        o,
+        Vec3::new(30.0, 0.0, 0.0),
+        Vec3::new(0.0, 30.0, 0.0),
+        o,
+    ])];
+    let framed = frame_section(&loop_).unwrap();
+    assert_eq!(framed.segs.len(), 1);
+    assert!((at(&loop_[0], 0.5).dist(o) - 11.25 * crate::det::sqrt(2.0)).abs() < 1e-12);
+    let tiny = Vec3::new(1e-7, 0.0, 0.0);
+    let with_tiny = [
+        conic(o, top, right, 1.0),
+        line([10.0, 0.0, 0.0], [10.0 - 1e-7, 0.0, 0.0]),
+        conic(right - tiny, bottom, o, 1.0),
+    ];
+    assert_eq!(
+        frame_section(&with_tiny).err(),
+        Some(FrameRefusal::Square(1))
+    );
+}
+
+/// A span the matched piece only touches gives no part (from the review of #33009): lines on x
+/// from −10000 to 0 and from 0 to 10000, and the piece the second line, cut at 0, 0 and 1, give
+/// that line alone.
+#[test]
+fn a_span_a_piece_only_touches_gives_no_part() {
+    let spans = [
+        line([-10_000.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+        line([0.0, 0.0, 0.0], [10_000.0, 0.0, 0.0]),
+    ];
+    let sources: Vec<(PathSpan, Seg2)> = spans
+        .iter()
+        .map(|s| (*s, span_in_frame(s, &xy()).unwrap()))
+        .collect();
+    let piece = Seg2::Line {
+        a: Vec2::new(0.0, 0.0),
+        b: Vec2::new(10_000.0, 0.0),
+    };
+    let parts = span_parts(&sources, &piece, false).unwrap();
+    assert_eq!(parts.len(), 1);
+    assert!(at(&parts[0], 0.0).dist(Vec3::ZERO) < 1e-9);
+    assert!(at(&parts[0], 1.0).dist(Vec3::new(10_000.0, 0.0, 0.0)) < 1e-9);
+}
+
+/// A rational quadratic's weights scaled together are the same conic, at any scale (from the
+/// review of #33009): weights 1e200, 5e199, 1e200 and 1e-200, 5e-201, 1e-200 frame as 1, ½, 1
+/// do, to the same plane segment.
+#[test]
+fn a_conics_weights_scaled_together_are_the_same_conic() {
+    let conic = |s: f64| {
+        PathSpan::Bezier(
+            SpaceBezier::new(&[
+                HPoint::weighted(Vec3::new(0.0, 0.0, 0.0), s),
+                HPoint::weighted(Vec3::new(5.0, 5.0, 0.0), 0.5 * s),
+                HPoint::weighted(Vec3::new(10.0, 0.0, 0.0), s),
+            ])
+            .unwrap(),
+        )
+    };
+    let one = frame_spans(&[conic(1.0)], &xy()).unwrap();
+    for s in [1e200, 1e-200] {
+        let scaled = frame_spans(&[conic(s)], &xy()).unwrap();
+        assert_eq!(scaled.len(), one.len());
+        for (a, b) in scaled.iter().zip(&one) {
+            let (sa, sb) = (
+                span_in_frame(a, &xy()).unwrap(),
+                span_in_frame(b, &xy()).unwrap(),
+            );
+            for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                assert!(
+                    sa.point_at(t).dist(sb.point_at(t)) < 1e-12,
+                    "{s}: {sa:?} {sb:?}"
+                );
+            }
+        }
+    }
 }
 
 fn xy() -> Plane {
