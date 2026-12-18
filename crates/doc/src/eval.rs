@@ -25936,14 +25936,16 @@ fn source_pattern_transforms(
             }
             let from = from.unwrap_or(0.0);
             let closed = chain_closed(&segs, total);
+            // Refused for any count, a single instance too: even spacing spreads over the path
+            // after the start point, and there is none.
+            if *even_spacing && !closed && total - from <= 1e-9 {
+                return Err(DocError::Invalid("no path remains after the start point; flip the direction or change the start".into()));
+            }
             let step = if n <= 1 {
                 0.0
             } else if *even_spacing && closed {
                 total / n as f64
             } else if *even_spacing {
-                if total - from <= 1e-9 {
-                    return Err(DocError::Invalid("no path remains after the start point; flip the direction or change the start".into()));
-                }
                 (total - from) / (n - 1) as f64
             } else if *extent {
                 d / (n - 1) as f64

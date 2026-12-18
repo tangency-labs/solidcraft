@@ -6025,7 +6025,11 @@ fn path_pattern_input(s: &Session, p: &Value) -> Result<PatternInput> {
     };
     let count = req_expr(cmd, p, "count")?;
     check_count(s, &count, cmd, "count")?;
-    let even_spacing = bool_(p, "even_spacing").unwrap_or(false);
+    let even_spacing = match p.get("even_spacing") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(bad(cmd, "`even_spacing` must be true or false")),
+    };
     let (spacing, extent) = match (optional_expr(p, "spacing", cmd)?, optional_expr(p, "distance", cmd)?) {
         (None, None) if even_spacing => ("0".into(), false),
         _ if even_spacing => return Err(bad(cmd, "even_spacing replaces spacing and distance")),

@@ -2627,6 +2627,30 @@ fn path_pattern_does_not_use_an_arc_step_as_a_straight_distance() {
     assert!(message.contains("even spacing measures along the path"), "{message}");
 }
 
+/// Even spacing with the start point at the open path's end has no path to spread over: refused
+/// for a single instance as for three.
+#[test]
+fn even_path_pattern_refuses_a_start_at_the_path_end_for_any_count() {
+    for count in [1, 3] {
+        let mut s = ball_on_half_circle(0.0);
+        let params = json!({"bodies": ["Ball"], "path_sketch": "Arc", "path": ["a1"], "count": count, "even_spacing": true, "start_fraction": 1});
+        let message = match s.execute("solid.pattern.path", &params) {
+            Ok(_) => s.model.results.last().and_then(|r| r.error.clone()).unwrap_or_default(),
+            Err(e) => e.to_string(),
+        };
+        assert!(message.contains("no path remains after the start point"), "count {count}: {message}");
+    }
+}
+
+/// `even_spacing` is a switch: a string is refused, not read as off with a spacing beside it.
+#[test]
+fn even_path_pattern_refuses_a_non_boolean_switch() {
+    let mut s = ball_on_half_circle(0.0);
+    let params = json!({"bodies": ["Ball"], "path_sketch": "Arc", "path": ["a1"], "count": 3, "even_spacing": "true", "spacing": 10});
+    let message = s.execute("solid.pattern.path", &params).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(message.contains("`even_spacing` must be true or false"), "{message}");
+}
+
 /// On an open path, copies spaced in a straight line must still fit on it: each takes more of a
 /// bend than its spacing. From 2.5 mm along the half circle of radius 20 (62.832 mm long), six
 /// steps of 10 mm along the path end at 62.5 mm and fit; six straight 10 mm steps take
