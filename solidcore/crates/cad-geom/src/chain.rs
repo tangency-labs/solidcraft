@@ -3,6 +3,9 @@
 
 use crate::vector::{add, dot, max_dimension, scaled, sub};
 
+/// A pair of curve ends that lie within the tolerance: how far apart, where each ranks, and which ends.
+type Candidate = (f64, (usize, usize), (usize, usize), usize, usize);
+
 /// A point and a unit direction there.
 pub type PointDir = ([f64; 3], [f64; 3]);
 
@@ -133,7 +136,7 @@ pub fn pair_chain_walk(
     let points: Vec<[f64; 2]> = ends.iter().flat_map(|e| [e.0, e.1]).collect();
     let place = |e: usize| (rank.get(e / 2).copied().unwrap_or(usize::MAX), e % 2);
     let dist = |a: usize, b: usize| match (points.get(a), points.get(b)) {
-        (Some(p), Some(q)) => (p[0] - q[0]).hypot(p[1] - q[1]),
+        (Some(p), Some(q)) => crate::det::hypot(p[0] - q[0], p[1] - q[1]),
         _ => f64::INFINITY,
     };
     let cell = 2.0 * tol;
@@ -144,7 +147,7 @@ pub fn pair_chain_walk(
         && points
             .iter()
             .all(|p| p[0].abs() < limit && p[1].abs() < limit);
-    let mut candidates: Vec<(f64, (usize, usize), (usize, usize), usize, usize)> = Vec::new();
+    let mut candidates: Vec<Candidate> = Vec::new();
     let mut add = |i: usize, j: usize| {
         let d = dist(i, j);
         if i / 2 != j / 2 && d < tol {

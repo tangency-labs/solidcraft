@@ -87,7 +87,7 @@ pub fn arc_bend(before: &Seg2, arc: &Seg2, after: &Seg2, smooth: f64) -> ArcBend
         return ArcBend::Roll(RollWhy::HalfTurn);
     }
     let den = d0.cross(d1);
-    if !(den.abs() > 1e-9) {
+    if den.is_nan() || den.abs() <= 1e-9 {
         return ArcBend::Roll(RollWhy::NoSharp);
     }
     let ahead = (a1 - a0).cross(d1) / den;
