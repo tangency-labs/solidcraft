@@ -2677,3 +2677,22 @@ fn namespace_dimensions_define_qualified_users_and_reserve_roots_for_driven_name
     let opened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
     assert_eq!(opened.user_parameter_groups.membership("servo.width"), Some(group));
 }
+
+/// `1 000` read 0 and `2 500` read 1000, `1,000.5` read 0.5: a thousands separator typed in a
+/// value was taken for a product, and no command said so. Each is refused, and a refusal changes nothing.
+#[test]
+fn a_value_typed_with_a_thousands_separator_is_refused_and_changes_nothing() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "20 mm"}));
+    let before = run(&mut s, "parameters.list", json!({}));
+    for typed in ["1 000", "2 500 mm", "1,000.5 mm"] {
+        let added = err(&mut s, "parameters.add", json!({"name": "q", "expression": typed}));
+        assert!(added.contains("write the digits without a space") || added.contains("one decimal mark"), "{typed}: {added}");
+        let changed = err(&mut s, "parameters.change", json!({"name": "w", "expression": typed}));
+        assert_eq!(added, changed, "{typed}");
+        err(&mut s, "solid.box", json!({"length": typed, "width": 10, "height": 10}));
+    }
+    assert_eq!(run(&mut s, "parameters.list", json!({})), before);
+    assert_eq!(run(&mut s, "expr.evaluate", json!({"expression": "1000"}))["value"], json!(1000.0));
+    assert_eq!(volume(&mut s), 0.0);
+}
