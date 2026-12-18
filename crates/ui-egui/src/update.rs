@@ -525,6 +525,9 @@ pub struct Release {
     /// The notes in the interface language, from the release's `release-notes.<lang>.md` asset
     /// (#7575). None when the release has no such asset for the language the check ran in.
     pub translated_notes: Option<TranslatedNotes>,
+    /// The translated notes' download met GitHub's rate limit, which asked to wait this many
+    /// seconds. The release itself came, and the window shows its English notes.
+    pub notes_retry_after_s: Option<u64>,
 }
 
 /// Release notes in one interface language.
@@ -626,6 +629,7 @@ impl Release {
             assets,
             from_feed: false,
             translated_notes: None,
+            notes_retry_after_s: None,
         })
     }
 
@@ -639,7 +643,15 @@ impl Release {
             log::info!("update check: {} is too large; the notes stay in English", asset.name);
             return;
         }
-        let notes = get(&asset.url).map_err(|e| e.to_string()).and_then(|bytes| String::from_utf8(bytes).map_err(|e| e.to_string()));
+        let bytes = match get(&asset.url) {
+            Err(FetchError::RateLimited { retry_after_s }) => {
+                log::info!("update check: {} met GitHub's rate limit; the notes stay in English", asset.name);
+                self.notes_retry_after_s = Some(retry_after_s);
+                return;
+            }
+            other => other,
+        };
+        let notes = bytes.map_err(|e| e.to_string()).and_then(|bytes| String::from_utf8(bytes).map_err(|e| e.to_string()));
         match notes {
             Ok(notes) if !notes.trim().is_empty() => {
                 self.translated_notes = Some(TranslatedNotes { language: language.to_string(), notes: bound_notes(notes) })
@@ -738,15 +750,19 @@ impl Memo {
 
     /// [`Memo::checked`] with `interval_s` after a success; a failure and a rate limit wait as before.
     pub fn checked_every(&mut self, now: f64, result: &Result<Release, FetchError>, interval_s: f64) {
+        let wait = |retry_after_s: u64| (retry_after_s as f64).clamp(60.0, CHECK_INTERVAL_S);
         self.last_check = now;
         self.next_check = now
             + match result {
-                Ok(_) => interval_s,
+                Ok(release) => release.notes_retry_after_s.map_or(interval_s, |s| interval_s.max(wait(s))),
                 Err(FetchError::Failed(_)) => RETRY_AFTER_FAILURE_S,
-                Err(FetchError::RateLimited { retry_after_s }) => (*retry_after_s as f64).clamp(60.0, CHECK_INTERVAL_S),
+                Err(FetchError::RateLimited { retry_after_s }) => wait(*retry_after_s),
             };
-        if let Err(FetchError::RateLimited { .. }) = result {
-            self.rate_limited_until = self.next_check;
+        match result {
+            Err(FetchError::RateLimited { retry_after_s }) => self.rate_limited_until = now + wait(*retry_after_s),
+            // The release came, but its translated notes met the rate limit: honour it too.
+            Ok(Release { notes_retry_after_s: Some(s), .. }) => self.rate_limited_until = now + wait(*s),
+            _ => {}
         }
     }
 }

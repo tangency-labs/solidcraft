@@ -1920,6 +1920,26 @@ fn notes_that_fail_to_download_or_are_empty_leave_the_english_notes() {
 }
 
 #[test]
+fn a_rate_limited_notes_download_keeps_the_release_and_holds_the_next_request() {
+    let mut release = release_with_translated_notes(&["de"]);
+    let get: HttpGet = Arc::new(|_| Err(FetchError::RateLimited { retry_after_s: 1800 }));
+    release.fetch_translated_notes("de", &get);
+    assert_eq!(release.notes_retry_after_s, Some(1800));
+    assert_eq!(release.notes_in("de"), ("- Faster rebuilds.", true), "the English notes, said so");
+    let mut memo = Memo::default();
+    memo.checked_every(1000.0, &Ok(release.clone()), CHECK_INTERVAL_S);
+    assert_eq!(memo.rate_limited_until, 1000.0 + 1800.0, "no request before GitHub's wait is over");
+    assert_eq!(memo.next_check, 1000.0 + CHECK_INTERVAL_S);
+    // A policy interval shorter than the wait still waits.
+    memo.checked_every(1000.0, &Ok(release), 600.0);
+    assert_eq!(memo.next_check, 1000.0 + 1800.0);
+    // Without a rate limit nothing is held, as before.
+    let mut memo = Memo::default();
+    memo.checked_every(1000.0, &Ok(release_with_translated_notes(&[])), CHECK_INTERVAL_S);
+    assert_eq!(memo.rate_limited_until, 0.0);
+}
+
+#[test]
 fn translated_notes_show_only_in_the_language_they_were_fetched_for() {
     let mut release = release_with_translated_notes(&["de"]);
     release.fetch_translated_notes("de", &notes_server(Arc::default()));

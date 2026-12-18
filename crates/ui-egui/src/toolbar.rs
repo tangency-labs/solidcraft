@@ -5270,6 +5270,7 @@ mod header_report_tests {
             assets: Vec::new(),
             from_feed: false,
             translated_notes: None,
+            notes_retry_after_s: None,
         });
         h.call("ui.resize", json!({"width":320,"height":720}));
         h.frames(3);

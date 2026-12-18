@@ -81,6 +81,7 @@ fn release_with(assets: &[(&str, usize)]) -> Release {
         assets: assets.iter().map(|(n, size)| Asset { name: n.to_string(), url: format!("{BASE}{n}"), size: *size as u64 }).collect(),
         from_feed: false,
         translated_notes: None,
+        notes_retry_after_s: None,
     }
 }
 
