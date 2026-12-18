@@ -16970,24 +16970,36 @@ fn picked_bodies(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) 
     }
 }
 
-/// References for edges picked at `pts` on the bodies a blend would go on (the state before it).
+/// References for edges picked at `pts` on the bodies a blend would go on (the state before it):
+/// the body's exact box ([`kernel::Body::exact_bounds`]), and the direction of the edge nearest
+/// the pick, measured on the edges' own curves ([`kernel::edge_distance`]), when that edge is one
+/// straight line ([`kernel::Body::edge_line`]). Nothing is read off a mesh, so the reference
+/// does not change with the tessellation.
 pub fn edge_refs(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) -> Vec<EdgeRef> {
     let Some(on) = picked_bodies(st, body, pts) else { return Vec::new() };
-    let mut seen: BTreeMap<usize, Option<(Arc<Vec<kernel::EdgeInfo>>, solidcraft_geom::Aabb3)>> = BTreeMap::new();
+    let mut boxes: BTreeMap<usize, Option<(Vec3, Vec3)>> = BTreeMap::new();
     let mut out = Vec::with_capacity(pts.len());
     for (p, ti) in pts.iter().zip(on) {
-        let found = seen.entry(ti).or_insert_with(|| {
-            let mb = st.bodies.get(ti)?;
-            Some((mb.blend_edge_lines()?, mb.mesh().bounds()))
-        });
-        let Some((edges, bb)) = found else { return Vec::new() };
-        let e = edges.iter().min_by(|x, y| {
-            let d = |e: &kernel::EdgeInfo| e.points.windows(2).map(|w| p.dist_to_segment(w[0], w[1])).fold(f64::INFINITY, f64::min);
-            d(x).total_cmp(&d(y))
-        });
-        out.push(EdgeRef { dir: e.map(edge_dir).unwrap_or(Vec3::ZERO), min: bb.min, max: bb.max });
+        let Some(mb) = st.bodies.get(ti) else { return Vec::new() };
+        let Some((min, max)) = *boxes.entry(ti).or_insert_with(|| mb.body.exact_bounds().ok().map(|bb| (bb.min, bb.max))) else { return Vec::new() };
+        out.push(EdgeRef { dir: nearest_edge_direction(&mb.body, *p), min, max });
     }
     out
+}
+
+/// The unit direction of the edge of `b` nearest `p` on its own curve (the first of equally near
+/// ones), start to end; zero when that edge is not one straight line, or no edge is measured (a
+/// mesh body, a seam).
+fn nearest_edge_direction(b: &Body, p: Vec3) -> Vec3 {
+    let mut best: Option<(f64, usize)> = None;
+    for e in 0..b.edge_count() {
+        if let Ok(Some(d)) = kernel::edge_distance(b, e, p)
+            && best.is_none_or(|(bd, _)| d < bd)
+        {
+            best = Some((d, e));
+        }
+    }
+    best.and_then(|(_, e)| b.edge_line(e)).map_or(Vec3::ZERO, |line| line.direction)
 }
 
 /// Persistent names of the edges picked at `pts`, each on the body it lies on (see
