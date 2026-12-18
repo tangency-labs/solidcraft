@@ -971,6 +971,7 @@ fn validate_profile_slice(s: &str) -> Result<()> {
         && !s.contains("sided_curves")
         && !s.contains("sides")
         && !s.contains("mixed")
+        && !s.contains("drawn_material")
         && !s.contains("\\u")
     {
         return Ok(());
@@ -2925,6 +2926,13 @@ fn validate_selection(s: &str, in_mixed: bool) -> Result<()> {
                         if let Err(err) = validate_curve_sides_str(loops_raw.get(), sides_raw.get()) {
                             return Err(fail(self.0, err));
                         }
+                    }
+                }
+                // What a feature left without `profiles` takes (#33362): the type alone, and never a
+                // pick of a mixed list, which names one profile.
+                Some("drawn_material") => {
+                    if self.1 || other_key || profiles.is_some() || associations.is_some() || links.is_some() || loops.is_some() || sides.is_some() {
+                        return Err(fail(self.0, invalid_offset_ref()));
                     }
                 }
                 Some("offset_boundaries") => {
